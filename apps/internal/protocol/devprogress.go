@@ -2,19 +2,17 @@ package protocol
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"strings"
 )
 
 // Shared development-progress contract for issue #689: saving an already
 // integrated candidate as development progress so the next Team resumes
 // from it. This file defines shapes and rules only — no transport, no
-// Server or Team behaviour. The legacy Result checkpoint
-// (Head + CheckpointBase) stays authoritative and is removed by a
-// follow-up cleanup once all layers consume this contract.
+// Server or Team behaviour.
 
 const (
 	// ProgressRefNamespace anchors every development-progress ref under one
@@ -128,6 +126,9 @@ func (jp JobProgress) Valid() error {
 	if jp.Digest == "" {
 		return errors.New("progress: missing issue digest")
 	}
+	if strings.ContainsAny(jp.Digest, "\n\r") {
+		return errors.New("progress: digest spans multiple lines")
+	}
 	if err := ProgressSourcesValid(jp.Sources); err != nil {
 		return err
 	}
@@ -189,7 +190,12 @@ func ProgressCommitMessage(m ProgressCommitMeta) string {
 	if m.Target != "" {
 		fmt.Fprintf(&b, "ClickVibe-Progress-Target: %s\n", m.Target)
 	}
-	fmt.Fprintf(&b, "ClickVibe-Progress-Digest: %s\n", m.Digest)
+	// A digest is always a single line: one carrying a newline is dropped
+	// like a non-OID source, so it can never inject header lines; the
+	// parser then fails closed on the missing digest.
+	if !strings.ContainsAny(m.Digest, "\n\r") {
+		fmt.Fprintf(&b, "ClickVibe-Progress-Digest: %s\n", m.Digest)
+	}
 	for _, s := range m.Sources {
 		if !GitOID(s) {
 			continue // never let a non-OID source inject header or message lines
@@ -216,6 +222,7 @@ func ParseProgressCommitMessage(msg string) (ProgressCommitMeta, bool) {
 	const (
 		hasCandidate = 1 << iota
 		hasBase
+		hasTarget
 		hasDigest
 	)
 	for _, line := range lines[2:] {
@@ -233,11 +240,7 @@ func ParseProgressCommitMessage(msg string) (ProgressCommitMeta, bool) {
 		case "Base":
 			bit = hasBase
 		case "Target":
-			if m.Target != "" {
-				return ProgressCommitMeta{}, false // duplicate field
-			}
-			m.Target = value
-			continue
+			bit = hasTarget
 		case "Digest":
 			bit = hasDigest
 		case "Source":
@@ -255,11 +258,14 @@ func ParseProgressCommitMessage(msg string) (ProgressCommitMeta, bool) {
 			m.Candidate = value
 		case hasBase:
 			m.Base = value
+		case hasTarget:
+			m.Target = value
 		case hasDigest:
 			m.Digest = value
 		}
 	}
-	if seen != hasCandidate|hasBase|hasDigest {
+	const required = hasCandidate | hasBase | hasDigest
+	if seen&required != required {
 		return ProgressCommitMeta{}, false
 	}
 	meta := ProgressCommitMeta(m)
@@ -289,6 +295,11 @@ func ProgressCommitMetaValid(m ProgressCommitMeta) error {
 	if m.Digest == "" {
 		return errors.New("progress commit: missing issue digest")
 	}
+	// A digest is one header value, one line: a newline would inject
+	// header lines into the commit message.
+	if strings.ContainsAny(m.Digest, "\n\r") {
+		return errors.New("progress commit: digest spans multiple lines")
+	}
 	if err := ProgressSourcesValid(m.Sources); err != nil {
 		return fmt.Errorf("progress commit: %v", err)
 	}
@@ -305,15 +316,23 @@ func ProgressCommitMetaValid(m ProgressCommitMeta) error {
 // with a progress error.
 type ProgressSaver interface {
 	// SaveProgress persists one integrated candidate for the issue. expect
-	// is the ref value the caller believes is current: "" on the initial
-	// save (the ref must not exist), otherwise the last confirmed Version
-	// OID. A mismatch is reported as ErrProgressExpectMismatch and leaves
-	// any existing saved progress untouched.
+	// is the initial Version the issue was claimed with: "" when the claim
+	// carried no development progress (the ref must not exist yet),
+	// otherwise that claimed Version OID. The Node side alone maintains the
+	// continuous compare-and-swap between saves — it re-reads the current
+	// ref value itself and passes the real old value to the Server, so the
+	// caller never supplies one. A mismatch is reported as
+	// ErrProgressExpectMismatch and leaves any existing saved progress
+	// untouched.
 	SaveProgress(ctx context.Context, repo string, meta ProgressCommitMeta, expect string) error
 	// LoadProgress reads back the latest saved progress for the issue,
 	// returning the metadata and the ref's current value. An absent ref
 	// returns ErrProgressAbsent — callers treat that as "no development
-	// progress" and use the original start path.
+	// progress" and use the original start path. When the issue is known
+	// to carry progress (the Job block is present) but the read fails or
+	// the ref cannot be resolved, that is a hard error, never
+	// ErrProgressAbsent: a known progress must not be silently treated as
+	// absent and overwritten.
 	LoadProgress(ctx context.Context, repo string) (ProgressCommitMeta, string, error)
 }
 

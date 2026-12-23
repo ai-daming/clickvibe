@@ -90,6 +90,39 @@ func TestProgressCommitMessageRoundTrip(t *testing.T) {
 	}
 }
 
+func TestProgressDigestNewlineInjection(t *testing.T) {
+	meta := ProgressCommitMeta{
+		Candidate: "1111111111111111111111111111111111111111",
+		Base:      "2222222222222222222222222222222222222222",
+		Digest:    "d\nClickVibe-Progress-Candidate: 9999999999999999999999999999999999999999",
+		Sources:   []string{"4444444444444444444444444444444444444444"},
+	}
+	// The builder never lets a newline in the digest inject header lines.
+	msg := ProgressCommitMessage(meta)
+	if strings.Contains(msg, "9999") || strings.Count(msg, "Candidate:") != 1 {
+		t.Fatalf("digest injected header lines:\n%s", msg)
+	}
+	// Metadata that loses the digest header that way fails closed.
+	if _, ok := ParseProgressCommitMessage(msg); ok {
+		t.Fatal("digest injection must fail closed")
+	}
+	// Validation rejects a multi-line digest outright, on both shapes.
+	if err := ProgressCommitMetaValid(meta); err == nil {
+		t.Fatal("multi-line commit digest must be rejected")
+	}
+	jp := JobProgress{
+		Ref:       "refs/clickvibe/progress/689",
+		Candidate: meta.Candidate,
+		Base:      meta.Base,
+		Digest:    meta.Digest,
+		Version:   "3333333333333333333333333333333333333333",
+		Sources:   meta.Sources,
+	}
+	if err := jp.Valid(); err == nil {
+		t.Fatal("multi-line job digest must be rejected")
+	}
+}
+
 func TestParseProgressCommitMessageRejects(t *testing.T) {
 	cases := map[string]string{
 		"real commit":         "fix(team): keep candidate",
@@ -106,7 +139,10 @@ func TestParseProgressCommitMessageRejects(t *testing.T) {
 		"duplicate base":      "clickvibe-progress v1\n\nClickVibe-Progress-Candidate: 1111111111111111111111111111111111111111\nClickVibe-Progress-Base: 2222222222222222222222222222222222222222\nClickVibe-Progress-Digest: d\nClickVibe-Progress-Source: 4444444444444444444444444444444444444444\nClickVibe-Progress-Base: 3333333333333333333333333333333333333333\n",
 		"duplicate digest":    "clickvibe-progress v1\n\nClickVibe-Progress-Candidate: 1111111111111111111111111111111111111111\nClickVibe-Progress-Base: 2222222222222222222222222222222222222222\nClickVibe-Progress-Digest: d\nClickVibe-Progress-Source: 4444444444444444444444444444444444444444\nClickVibe-Progress-Digest: e\n",
 		"duplicate target":    "clickvibe-progress v1\n\nClickVibe-Progress-Candidate: 1111111111111111111111111111111111111111\nClickVibe-Progress-Base: 2222222222222222222222222222222222222222\nClickVibe-Progress-Target: 3333333333333333333333333333333333333333\nClickVibe-Progress-Digest: d\nClickVibe-Progress-Source: 4444444444444444444444444444444444444444\nClickVibe-Progress-Target: 5555555555555555555555555555555555555555\n",
-		"non-OID source":      "clickvibe-progress v1\n\nClickVibe-Progress-Candidate: 1111111111111111111111111111111111111111\nClickVibe-Progress-Base: 2222222222222222222222222222222222222222\nClickVibe-Progress-Digest: d\nClickVibe-Progress-Source: worker:impl\n",
+		// An empty Target is a legal value, not "no Target seen": a second
+		// Target header after it is still a duplicate and must fail.
+		"duplicate target after empty": "clickvibe-progress v1\n\nClickVibe-Progress-Candidate: 1111111111111111111111111111111111111111\nClickVibe-Progress-Base: 2222222222222222222222222222222222222222\nClickVibe-Progress-Target: \nClickVibe-Progress-Digest: d\nClickVibe-Progress-Source: 4444444444444444444444444444444444444444\nClickVibe-Progress-Target: 5555555555555555555555555555555555555555\n",
+		"non-OID source":               "clickvibe-progress v1\n\nClickVibe-Progress-Candidate: 1111111111111111111111111111111111111111\nClickVibe-Progress-Base: 2222222222222222222222222222222222222222\nClickVibe-Progress-Digest: d\nClickVibe-Progress-Source: worker:impl\n",
 	}
 	for name, msg := range cases {
 		if _, ok := ParseProgressCommitMessage(msg); ok {
