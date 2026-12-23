@@ -467,6 +467,22 @@ func (t *team) acceptReviewConclusion(ctx context.Context, m *member, op *operat
 	if err != nil {
 		return fmt.Errorf("record %s: %v", op.Action, err)
 	}
+	if rec.Decision == "approve" {
+		basis, berr := t.approvalBasis(ctx, cand)
+		if berr != nil {
+			fail := fmt.Errorf("record approve: review basis: %v", berr)
+			t.note("lead", fmt.Sprintf("%s's formal approve did not record: the review basis or mandatory-evidence snapshot could not be fixed (%s). Nothing was recorded; correct the cause and restate the handoff.", m.id, protocol.Diagnostic(fail.Error())))
+			op.recordErr = fail
+			return fail
+		}
+		rec.Basis = basis
+		if verr := rec.Validate(); verr != nil {
+			fail := fmt.Errorf("record approve: %v", verr)
+			t.note("lead", fmt.Sprintf("%s's formal approve did not record: %s. Nothing was recorded.", m.id, protocol.Diagnostic(fail.Error())))
+			op.recordErr = fail
+			return fail
+		}
+	}
 	recovered, perr := t.persistRoundConfirmed(ctx, rec)
 	if perr != nil {
 		t.markReviewGap(rec, perr)
