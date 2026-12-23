@@ -880,9 +880,11 @@ func TestProgressFinalizeBoundsAndRevocation(t *testing.T) {
 		job.Base = base
 		job.Branch = "clickvibe/progress-finalize-timeout"
 		job.Digest = "digest-finalize-timeout"
+		saveEntered := make(chan time.Time, 1)
 		canceled := make(chan struct{})
 		sink := &progressSink{memSink: &memSink{repo: repo}}
 		sink.onSave = func(ctx context.Context, repo string, meta p.ProgressCommitMeta, expect string) error {
+			saveEntered <- time.Now()
 			<-ctx.Done()
 			close(canceled)
 			return ctx.Err()
@@ -895,9 +897,22 @@ func TestProgressFinalizeBoundsAndRevocation(t *testing.T) {
 		worker := fakeModelIn(t, bin, "dev", `echo x > feature.txt`, []string{
 			`{"name":"cv_done","arguments":{"summary":"done"}}`,
 		})
+		// Measure the finalization window through Run's synchronous return,
+		// starting from a timestamp recorded inside onSave so setup and fake
+		// agent work are excluded without racing cleanup.
 		res, err := Run(t.Context(), job, p.Models{Lead: lead, Worker: worker, TimeoutSeconds: 30}, dir, sink)
+		var ts time.Time
+		select {
+		case ts = <-saveEntered:
+		default:
+			t.Fatalf("progress save never started: saves=%d leadEvents=%v", len(sink.savesSnapshot()), sink.kinds())
+		}
+		elapsed := time.Since(ts)
 		if err == nil || !strings.Contains(err.Error(), "original finalization failure") {
 			t.Fatalf("original cause must survive finalization timeout: %v %+v", err, res)
+		}
+		if elapsed > 5*time.Second {
+			t.Fatalf("finalization was not bounded: %v", elapsed)
 		}
 		// At Run return the timed-out save must already be cancelled, and the
 		// original failure plus the bounded diagnostic must survive.
