@@ -128,6 +128,19 @@ describe('board poster content', () => {
     expect(posterExcerpt('参考/abc@example.com', [0, 7])).toBe('参考/…')
   })
 
+  it('protects extension and multi-segment paths even after a Han prefix, whole post and selections', () => {
+    const leaks = ['机密项目/secret.txt', '机密项目\\secret.txt', '机密项目/secret.txt\\private']
+    for (const leak of leaks) {
+      expect(posterExcerpt('凭据在 ' + leak + ' 里。')).toBe('凭据在 … 里。')
+      expect(posterExcerpt('凭据在 ' + leak + ' 里。', [4, 4 + leak.length])).toBe('')
+      expect(posterExcerpt(leak + '，请勿外传。', [0, 4])).toBe('')
+      expect(posterExcerpt('首段如下。\n\n' + leak + ' 在后段。', [5, 5 + leak.length])).toBe('')
+    }
+    const body = '背景交代。\n\n凭据在 机密项目/secret.txt 里。'
+    expect(posterExcerpt(body, [0, body.indexOf('secret') + 6])).toBe('背景交代。\n\n凭据在 …')
+    expect(posterExcerpt('机密项目/secret.txt')).toBe('')
+  })
+
   it('redacts bare IPv6 addresses while keeping ordinary times and dates', () => {
     expect(posterExcerpt('连接 2001:db8::1 成功。')).toBe('连接 … 成功。')
     expect(posterExcerpt('地址 fe80::1ff:fe23:4567:890a 和 ::1。')).toBe('地址 … 和 …。')
