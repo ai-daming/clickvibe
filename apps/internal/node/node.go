@@ -437,25 +437,25 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 	}
 	if err != nil {
 		result.Status = "failed"
-		result.Summary = "execution: " + cleanFailure(err.Error(), token)
+		result.Summary = "execution: " + p.ExecutionDiagnosticText(err.Error(), c.Runtime, c.Server, j.Claim, token)
 	}
-	data, e := json.Marshal(result)
-	if e != nil {
-		return e
-	}
-	if e = client.Log(work, p.Event{ID: "node.finish", Role: "runner", Agent: "runner", Kind: "decision", Session: session, Text: string(data)}); e != nil {
-		return e
-	}
-	// flush handles reconnects. Pending events remain on disk for the next drain.
-	if e = client.flush(work); e != nil {
-		if errors.Is(e, ErrRevoked) {
+	if e = client.archiveResult(work, session, result); e != nil {
+		if !result.HasCheckpoint() || work.Err() != nil || errors.Is(e, ErrRevoked) {
 			return e
 		}
-		return fmt.Errorf("archive pending: %w", e)
+		// A checkpoint carries no approval receipt. The event spool can
+		// drain independently while the candidate still has a live claim.
+		tlog.Warn("checkpoint result archive pending", "err", client.localFailure(e))
 	}
-	if result.Status == "ready" {
-		e = client.submitGit(work, j, result)
-	} else {
+	switch {
+	case result.Status == "ready":
+		_, e = client.submitGit(work, j, result)
+	case result.HasCheckpoint():
+		e = client.submitCheckpoint(work, j, result)
+		if e != nil && err != nil {
+			return runFailure{errors.Join(err, e)}
+		}
+	default:
 		e = client.post(work, "result", result, nil)
 	}
 	if e != nil {
@@ -468,4 +468,24 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 		return errors.New("team reported failure; check execution log")
 	}
 	return nil
+}
+
+func (c *Client) archiveResult(ctx context.Context, session string, r p.Result) error {
+	if r.HasCheckpoint() {
+		attempt, cancel := context.WithTimeout(ctx, p.ArtifactTimeout)
+		defer cancel()
+		ctx = attempt
+	}
+	data, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	if err := c.Log(ctx, p.Event{ID: "node.finish", Role: "runner", Agent: "runner", Kind: "decision", Session: session, Text: string(data)}); err != nil {
+		return err
+	}
+	// flush handles reconnects. Pending events remain on disk for the next drain.
+	if err = c.flush(ctx); err != nil && !errors.Is(err, ErrRevoked) {
+		return fmt.Errorf("archive pending: %w", err)
+	}
+	return err
 }
