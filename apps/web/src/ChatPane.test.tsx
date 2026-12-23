@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ChatPane from './components/ChatPane'
 import SafeMarkdown from './components/SafeMarkdown'
@@ -10,21 +10,15 @@ afterEach(() => {
 })
 
 function renderChat(conv = makeConv(), item?: ReturnType<typeof makeItem>) {
-  const onRefresh = vi.fn()
-  render(
-    <ChatPane
-      conv={conv}
-      item={item}
-      modelEnabled={true}
-      actionBusy={false}
-      onActionBusyChange={vi.fn()}
-      approveIntent={{ current: null }}
-      onConflict={vi.fn()}
-      onApprovalError={vi.fn()}
-      onRefresh={onRefresh}
-    />,
+  const callbacks = {
+    onRefresh: vi.fn(), onActionBusyChange: vi.fn(), onConflict: vi.fn(), onApprovalError: vi.fn(), onLocate: vi.fn(),
+  }
+  const approveIntent = { current: null }
+  const pane = (nextConv: typeof conv, nextItem = item) => (
+    <ChatPane conv={nextConv} item={nextItem} modelEnabled actionBusy={false} approveIntent={approveIntent} {...callbacks} />
   )
-  return onRefresh
+  const view = render(pane(conv))
+  return { ...callbacks, update: (nextConv: typeof conv, nextItem = item) => view.rerender(pane(nextConv, nextItem)) }
 }
 
 describe('ChatPane: no-fragmentation flow', () => {
@@ -174,7 +168,7 @@ describe('ChatPane: decision cards', () => {
   it('shows the waiting-for-you decision card above the composer', () => {
     const item = makeItem({ status: 'needs_input', question_id: 'q1', detail: '请确认范围' })
     renderChat(makeConv({ issue_id: '42' }), item)
-    expect(screen.getByTestId('decision-waiting')).toHaveTextContent('Lead 正在等待你的答复')
+    expect(screen.getByTestId('decision-waiting')).toHaveTextContent('答复后等待领取')
   })
 })
 
@@ -188,6 +182,126 @@ describe('ChatPane: more menu', () => {
     expect(menu).toHaveTextContent('暂停')
     expect(menu).toHaveTextContent('取消工单')
     expect(screen.queryByRole('menuitem', { name: '记录部分交付' })).not.toBeInTheDocument()
+  })
+})
+
+describe('#835 composer recipients and operation scope', () => {
+  it('keeps the private draft when the same conversation binds to an issue', () => {
+    const privateConv = makeConv()
+    const view = renderChat(privateConv)
+    expect(screen.getByText('需求讨论 · 私有')).toBeVisible()
+    const input = screen.getByLabelText('需求讨论输入框')
+    fireEvent.change(input, { target: { value: '补充一个边界情况' } })
+    view.update({ ...privateConv, issue_id: '42' }, makeItem())
+    expect(screen.getByText('Lead · 同步至工单评论')).toBeVisible()
+    expect(screen.getByLabelText('开发对话输入框')).toHaveValue('补充一个边界情况')
+  })
+
+  it.each([
+    ['running', '方案与开发验证', 'Lead · 同步至工单评论', '等待 Lead 回复'],
+    ['running', '独立审查中', 'Lead · 同步至工单评论', '等待 Lead 回复'],
+    ['running', '等待合入', '工单留言', '合并队列'],
+    ['available', '待领取', '工单留言', '等待团队领取'],
+    ['starting', '启动中', '工单留言', '等待团队启动'],
+    ['paused', '已暂停', '工单留言', '留言不会恢复'],
+    ['approval', '等待批准', '工单留言', '留言不会批准交付或暂停合并'],
+  ])('routes %s / %s using the visible recipient and consequence', async (status, stage, recipient, effect) => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+    const view = renderChat(makeConv({ issue_id: '42' }), makeItem({ status, progress: { stage, pulse: '', needs_action: false } }))
+    expect(screen.getByText(recipient)).toBeVisible()
+    fireEvent.change(screen.getByLabelText('开发对话输入框'), { target: { value: '请确认当前进展' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    expect(await screen.findByText(new RegExp(effect))).toBeVisible()
+    expect(fetchMock.mock.calls).toHaveLength(1)
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/conversations/talk')
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ project: 'demo', issue: '42', text: '请确认当前进展' })
+    await vi.waitFor(() => expect(view.onRefresh).toHaveBeenCalled())
+  })
+
+  it('stops showing the Lead waiting hint when an actual reply arrives', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ ok: true })))
+    const conv = makeConv({ issue_id: '42' })
+    const view = renderChat(conv, makeItem())
+    fireEvent.change(screen.getByLabelText('开发对话输入框'), { target: { value: '进度怎么样？' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    expect(await screen.findByText(/等待 Lead 回复/)).toBeVisible()
+    view.update({ ...conv, messages: [{ role: 'lead', text: '已开始复核', at: '2026-06-21T00:00:00Z' }] })
+    expect(screen.queryByText(/等待 Lead 回复/)).not.toBeInTheDocument()
+    expect(screen.getByText('已开始复核')).toBeVisible()
+  })
+
+  it.each([['other', '42'], ['demo', '43']])('keeps late failures and attachments out of %s#%s', async (project, issue) => {
+    let fail!: (reason: Error) => void
+    const fetchMock = vi.fn(() => new Promise<Response>((_, reject) => { fail = reject }))
+    vi.stubGlobal('fetch', fetchMock)
+    const view = renderChat(makeConv({ issue_id: '42' }), makeItem())
+    const input = screen.getByLabelText('开发对话输入框')
+    fireEvent.change(input, { target: { value: '只属于 demo 的评论' } })
+    fireEvent.paste(input, { clipboardData: { files: [new File(['shot'], 'draft.png', { type: 'image/png' })] } })
+    expect(screen.getByRole('button', { name: '移除 draft.png' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    view.update(makeConv({ project, issue_id: issue }), makeItem({
+      project, issue: { id: issue, title: '另一张工单', body: '' },
+    }))
+    await act(async () => fail(new TypeError('Failed to fetch')))
+    expect(screen.getByLabelText('开发对话输入框')).toHaveValue('')
+    expect(screen.queryByRole('button', { name: '移除 draft.png' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('keeps an external issue draft when the server assigns a conversation ID', () => {
+    const external = makeConv({ id: 'external', issue_id: '42', kind: 'development' })
+    const view = renderChat(external, makeItem())
+    const input = screen.getByLabelText('开发对话输入框')
+    fireEvent.change(input, { target: { value: '原工单草稿' } })
+    fireEvent.paste(input, { clipboardData: { files: [new File(['shot'], 'draft.png', { type: 'image/png' })] } })
+    view.update({ ...external, id: 'server-id' })
+    expect(screen.getByLabelText('开发对话输入框')).toHaveValue('原工单草稿')
+    expect(screen.getByRole('button', { name: '移除 draft.png' })).toBeVisible()
+  })
+
+  it('keeps an unconfirmed pause separate from chat and marks the original request for review', async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => { throw new TypeError('Failed to fetch') })
+    vi.stubGlobal('fetch', fetchMock)
+    const view = renderChat(makeConv({ issue_id: '42' }), makeItem())
+    const input = screen.getByLabelText('开发对话输入框')
+    fireEvent.change(input, { target: { value: '保留原聊天草稿' } })
+    fireEvent.click(screen.getByRole('button', { name: '更多操作' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '暂停' }))
+    expect(await screen.findByText(/暂停工单结果未确认/)).toBeVisible()
+    const [path, init] = fetchMock.mock.calls[0]
+    const action = JSON.parse(String(init?.body))
+    expect(path).toBe('/api/actions')
+    expect(action).toMatchObject({ action: 'pause', expected_status: 'running' })
+    expect(action).not.toHaveProperty('text')
+    expect(screen.getByText(`请求 ID ${action.request_id}`)).toBeVisible()
+    expect(input).toHaveValue('保留原聊天草稿')
+    const more = screen.getByRole('button', { name: '更多操作' })
+    if (more.getAttribute('aria-expanded') === 'false') fireEvent.click(more)
+    const pause = screen.getByRole('menuitem', { name: '暂停' })
+    expect(pause).toBeDisabled()
+    fireEvent.click(pause)
+    expect(view.onRefresh).toHaveBeenCalledOnce()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not answer a changed hold when an attachment upload completes late', async () => {
+    let uploaded!: (response: Response) => void
+    const fetchMock = vi.fn((_path: string, _init?: RequestInit) => new Promise<Response>((resolve) => { uploaded = resolve }))
+    vi.stubGlobal('fetch', fetchMock)
+    const conv = makeConv({ issue_id: '42' })
+    const view = renderChat(conv, makeItem({ status: 'needs_input', detail: '旧问题' }))
+    const input = screen.getByLabelText('开发对话输入框')
+    fireEvent.change(input, { target: { value: '选原来的方案' } })
+    fireEvent.paste(input, { clipboardData: { files: [new File(['shot'], 'draft.png', { type: 'image/png' })] } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    view.update(conv, makeItem({ status: 'needs_input', detail: '新的问题' }))
+    await act(async () => uploaded(jsonResponse({ ok: true })))
+    expect(screen.getByRole('alert')).toHaveTextContent('附件已送达。工单状态已变化')
+    expect(screen.getByTestId('sent-attachments')).toHaveTextContent('draft.png')
+    expect(input).toHaveValue('选原来的方案')
+    expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(['/api/conversations/talk'])
   })
 })
 

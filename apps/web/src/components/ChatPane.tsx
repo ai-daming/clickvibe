@@ -1,13 +1,14 @@
-import { useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { apiPost, apiTalk, discussionTimeout } from '../api/client'
 import type { ConvView, Item, Message } from '../api/types'
 import AttachmentEditor, { addPastedFiles, type AttachmentSet } from './AttachmentEditor'
 import { newClientRef } from '../lib/attachments'
-import { conflictMessage, sameFiles, type PendingIntent } from '../lib/writeintent'
+import { conflictMessage, outcomeUnknown, sameFiles, type PendingIntent } from '../lib/writeintent'
 import { safePRUrl } from '../lib/url'
 import ApproveButton, { type ApprovalProps } from './ApproveButton'
 import ChatHeader from './ChatHeader'
 import ChatTimeline from './ChatTimeline'
+import type { OpsLocateTarget } from './ops/contracts'
 
 export { devDividerApplies, devDividerIndex } from './ChatTimeline'
 
@@ -23,16 +24,44 @@ interface Props extends ApprovalProps {
   // null/undefined falls back to the snapshot's own messages.
   issueMessages?: Message[] | null
   item?: Item
+  onLocate?: (target: OpsLocateTarget) => void
   modelEnabled: boolean
   roundTimeoutMs?: number
 }
 
-export default function ChatPane({ conv, issueMessages, item, modelEnabled, roundTimeoutMs, ...approval }: Props) {
+export default function ChatPane(props: Props) {
+  const { conv, item } = props
+  const issue = conv.issue_id ?? ''
+  // An external issue can acquire a conversation ID after its first
+  // comment. A private conversation can acquire its first issue in place.
+  const source = JSON.stringify([conv.project, conv.kind === 'development' ? '' : conv.id])
+  const [selection, setSelection] = useState({ source, issue, revision: 0 })
+  if (selection.source !== source || selection.issue !== issue) {
+    const changed = selection.source !== source || !!selection.issue
+    setSelection({ source, issue, revision: selection.revision + Number(changed) })
+  }
+  const currentItem = item?.project === conv.project && item.issue.id === issue ? item : undefined
+  return <ConversationPane key={selection.revision} {...props} item={currentItem} />
+}
+
+const ACTION_LABELS: Record<string, string> = {
+  pause: '暂停工单',
+  resume: '恢复工单',
+  cancel: '取消工单',
+  partial: '记录部分交付',
+  adopt_body: '采纳正文修改',
+  reject_body: '拒绝正文修改',
+}
+
+function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeoutMs, onLocate, ...approval }: Props) {
   const { actionBusy, onActionBusyChange, onConflict, onRefresh } = approval
   const [text, setText] = useState('')
   const [atts, setAtts] = useState<AttachmentSet>({ files: [], refs: [] })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
+  const [pendingAction, setPendingAction] = useState<{ action: string; requestId: string } | null>(null)
+  const [waitingForLead, setWaitingForLead] = useState<string | null>(null)
   // Attachments already delivered by a successful files-only talk of the
   // pending reply. The reply action cannot carry files, so when it fails
   // after the upload succeeded, a retry must resubmit only the reply
@@ -51,7 +80,9 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, roun
   // retries the same upload id instead of re-generating one (duplicate
   // upload). Editing the reply text never changes it; replacing the File
   // objects or the valid references does.
-  const [pendingUpload, setPendingUpload] = useState<{ requestId: string; refsJson: string; files: File[] } | null>(null)
+  const [pendingUpload, setPendingUpload] = useState<{
+    requestId: string; refsJson: string; files: File[]; replyHold: string | null
+  } | null>(null)
 
   // Preserve typed input across refreshes: ChatPane re-renders when the
   // discussion updates but is not remounted (keyed by the selected view),
@@ -72,14 +103,25 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, roun
     intent.refsJson === refsJson && sameFiles(intent.files, files)
   const retryReply = intent?.kind === 'reply' && intent.text === trimmed
   const replying = devMode && (retryUpload || retryReply || (!retryTalk && item?.status === 'needs_input'))
+  const activeLead = item?.status === 'running' && item.progress?.stage !== '等待合入'
+  const recipient = composerRecipient(devMode, item, activeLead)
+  const lastLead = [...(issueMessages ?? conv.messages)].reverse().find((message) => message.role === 'lead')
+  const leadReceipt = JSON.stringify([lastLead?.at, lastLead?.text])
+  useEffect(() => {
+    setWaitingForLead((baseline) => baseline === leadReceipt && activeLead ? baseline : null)
+  }, [activeLead, leadReceipt])
+  const replyHold = item?.status === 'needs_input' ? item.detail ?? '' : null
+  const currentReplyHold = useRef(replyHold)
+  useLayoutEffect(() => { currentReplyHold.current = replyHold }, [replyHold])
   const approvalPRUrl = safePRUrl(item?.pr)
+  const sending = useRef(false)
 
   const submitTalk = (payload: Record<string, unknown>) => apiTalk(payload, files, roundTimeoutMs)
 
   const send = async () => {
-    if (busy) return
+    if (busy || sending.current) return
     setError(null)
-    for (let i = 0; i < rows.length; i++) {
+    for (let i = 0; !retryReply && i < rows.length; i++) {
       if (!!rows[i].name !== !!rows[i].ref) {
         setError(`第 ${i + 1} 条引用的名称与地址必须同时填写`)
         return
@@ -93,18 +135,22 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, roun
       setError('答复需要文字内容，请先输入答复正文')
       return
     }
+    sending.current = true
     setBusy(true)
+    let phase = replying ? '答复' : devMode ? '工单留言' : '需求讨论'
     try {
       if (replying) {
         // The reply action cannot carry files. When valid attachments are
         // pending, they ride a files-only dev talk comment first; the
         // text itself goes through the reply action exactly once, so
         // neither the attachments nor the reply text is duplicated.
-        if (atts.files.length || validRefs.length) {
+        if (!retryReply && (atts.files.length || validRefs.length)) {
+          phase = '附件发送'
           const uploadId = retryUpload ? pendingUpload.requestId : newClientRef()
+          const originalHold = retryUpload ? pendingUpload.replyHold : replyHold
           // Saved before the request: a lost receipt retries this exact
           // upload round instead of creating a duplicate one.
-          setPendingUpload({ requestId: uploadId, refsJson, files })
+          setPendingUpload({ requestId: uploadId, refsJson, files, replyHold: originalHold })
           await submitTalk({
             project: conv.project,
             text: '',
@@ -121,6 +167,11 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, roun
           ])
           setAtts({ files: [], refs: [] })
           setPendingUpload(null)
+          if (originalHold === null || currentReplyHold.current !== originalHold) {
+            setError('附件已送达。工单状态已变化，请按当前收件人核对后发送草稿。')
+            onRefresh()
+            return
+          }
         }
         // The reply intent carries its original identity: same text is the
         // same reply (same id, always bound to needs_input); edited text is
@@ -131,6 +182,7 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, roun
             ? intent
             : { requestId: newClientRef(), kind: 'reply' as const, text: trimmed }
         setIntent(replyIntent)
+        phase = '答复'
         await apiPost('/api/actions', {
           project: conv.project,
           issue: conv.issue_id,
@@ -160,9 +212,12 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, roun
           payload.conversation_id = conv.id
         }
         await submitTalk(payload)
+        if (activeLead) setWaitingForLead(leadReceipt)
       }
       setText('')
-      setAtts({ files: [], refs: [] })
+      // An unresolved reply only reconciles its original text. Files added
+      // afterwards remain available for a separate send.
+      if (!retryReply) setAtts({ files: [], refs: [] })
       setSentAtts(null)
       setIntent(null)
       setPendingUpload(null)
@@ -174,14 +229,24 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, roun
         // body is never echoed; the intent and ids are kept so a retry
         // reconciles the same operation, the ticket is refreshed, and a
         // failed refresh keeps the composer and this diagnostic intact.
-        setError(conflict)
+        setError(`${phase}失败。${conflict}`)
         onRefresh()
       } else {
         // Failure keeps the typed text and pending attachments — and the
         // request identities — untouched for a reconciled retry.
-        setError(err instanceof Error ? err.message : '发送失败，请稍后重试')
+        const unknown = outcomeUnknown(err)
+        const cause = err instanceof Error ? err.message : '发送失败'
+        if (!unknown) {
+          setIntent(null)
+          setPendingUpload(null)
+        }
+        setError(!devMode && unknown
+          ? `需求讨论结果未确认。请在原会话记录核对消息和附件。${cause}`
+          : `${phase}${unknown ? '结果未确认' : '失败'}。${cause}`)
+        if (unknown) onRefresh()
       }
     } finally {
+      sending.current = false
       setBusy(false)
     }
   }
@@ -222,63 +287,65 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, roun
     }
   }
 
-  const doAction = async (action: string) => {
-    if (!item || actionBusy) return
-    setError(null)
+  const submitAction = async (action: string, path: string, fields: Record<string, unknown>) => {
+    if (!item || actionBusy || pendingAction) return false
+    setActionError(null)
     onActionBusyChange(true)
+    const requestId = newClientRef()
     try {
-      const body: Record<string, unknown> = {
+      await apiPost(path, {
         project: item.project,
         issue: item.issue.id,
-        action,
-        expected_status: item.status,
-        head: item.pr?.head,
-      }
-      await apiPost('/api/actions', body)
+        ...fields,
+        request_id: requestId,
+      })
       onRefresh()
+      return true
     } catch (err) {
       const conflict = conflictMessage(err)
       if (conflict) {
-        // Keep the original id (the server reconciles on retry); surface
-        // the conflict through the Workspace notice so it survives a head
-        // change and never renders as a stale entry-local error.
         onConflict(conflict)
         onRefresh()
       } else {
-        const message = err instanceof Error ? err.message : '操作失败，请稍后重试'
-        setError(message)
+        const cause = err instanceof Error ? err.message : '操作失败'
+        setActionError(`${ACTION_LABELS[action] ?? '工单操作'}。${cause}`)
+        if (outcomeUnknown(err)) {
+          // These actions have audit IDs, but the Server does not replay
+          // them idempotently. Refresh the original issue and let the
+          // operator inspect the original request before any new action.
+          setPendingAction({ action, requestId })
+          onRefresh()
+        }
       }
+      return false
     } finally {
       onActionBusyChange(false)
     }
+  }
+
+  const doAction = async (action: string, actionText?: string) => {
+    await submitAction(action, '/api/actions', {
+      action,
+      expected_status: item?.status,
+      head: item?.pr?.head,
+      ...(actionText ? { text: actionText } : {}),
+    })
   }
 
   const decideBody = async (accept: boolean) => {
     if (!item?.proposal) return
-    setError(null)
-    onActionBusyChange(true)
-    try {
-      await apiPost('/api/issues/body', {
-        project: item.project,
-        issue: item.issue.id,
-        accept,
-        digest: item.proposal.id ?? item.proposal.digest,
-      })
-      onRefresh()
-    } catch (err) {
-      const message = err instanceof Error ? err.message : '操作失败，请稍后重试'
-      setError(message)
-    } finally {
-      onActionBusyChange(false)
-    }
+    await submitAction(accept ? 'adopt_body' : 'reject_body', '/api/issues/body', {
+      accept,
+      digest: item.proposal.id ?? item.proposal.digest,
+    })
   }
 
   return (
     <section aria-label="对话" className="flex h-full min-h-0 flex-col">
-      <ChatHeader conv={conv} item={item} modelEnabled={modelEnabled} actionBusy={actionBusy} onAction={doAction} />
-      <ChatTimeline conv={conv} issueMessages={issueMessages} hideLastDraftText={draft?.isLast ?? false} />
+      <ChatHeader conv={conv} item={item} modelEnabled={modelEnabled} actionBusy={actionBusy || !!pendingAction} onAction={doAction} />
+      <ChatTimeline conv={conv} issueMessages={issueMessages} hideLastDraftText={draft?.isLast ?? false} {...{ item, onLocate }} />
 
-      <div className="space-y-2 border-t border-line px-4 py-3">
+      <div className="max-h-[55dvh] shrink-0 space-y-2 overflow-y-auto border-t border-line px-4 py-3">
         {draft && (
           <div className="rounded-xl bg-surfaceRaised p-3 ring-1 ring-line" data-testid="draft-card">
             <div className="flex items-center justify-between">
@@ -330,9 +397,10 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, roun
             </button>
           </div>
         )}
-        {(item?.question_id || item?.status === 'needs_input') && (
+        {item && (item.status === 'needs_input' || (activeLead && item.question_id)) && (
           <div className="rounded-xl bg-danger/10 px-3 py-2 text-sm text-danger" role="status" data-testid="decision-waiting">
-            Lead 正在等待你的答复：{item.detail || '请在下方输入框直接回复，发送后开发团队将继续。'}
+            {item.status === 'needs_input' ? '团队已交回工单，答复后等待领取。' : 'Lead 正在等待你的答复。'}
+            {item.detail && <p>{item.detail}</p>}
           </div>
         )}
         {item?.proposal && (
@@ -347,13 +415,32 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, roun
               </div>
             </details>
             <div className="mt-2 flex gap-2">
-              <button type="button" disabled={actionBusy} onClick={() => void decideBody(true)} className="rounded-lg bg-accent px-3 py-1 text-sm text-white">
+              <button type="button" disabled={actionBusy || !!pendingAction} onClick={() => void decideBody(true)} className="rounded-lg bg-accent px-3 py-1 text-sm text-white">
                 采纳修改
               </button>
-              <button type="button" disabled={actionBusy} onClick={() => void decideBody(false)} className="rounded-lg border border-line px-3 py-1 text-sm">
+              <button type="button" disabled={actionBusy || !!pendingAction} onClick={() => void decideBody(false)} className="rounded-lg border border-line px-3 py-1 text-sm">
                 拒绝修改
               </button>
             </div>
+          </div>
+        )}
+        {actionError && (
+          <div role="alert" className="space-y-1 rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
+            {pendingAction && (
+              <p>{ACTION_LABELS[pendingAction.action]}结果未确认。请结合原操作记录和工单状态核对。</p>
+            )}
+            <p>{actionError}</p>
+            {pendingAction && (
+              <>
+                <p>请求 ID {pendingAction.requestId}</p>
+                <button type="button" className="underline" onClick={() => {
+                  setPendingAction(null)
+                  setActionError(null)
+                }}>
+                  已核对，允许新操作
+                </button>
+              </>
+            )}
           </div>
         )}
         {item?.status === 'approval' && item.pr?.head && (
@@ -391,7 +478,7 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, roun
         )}
         {(retryTalk || retryReply || retryUpload) && !busy && (
           <div className="flex items-center justify-between rounded-xl bg-accentSoft px-3 py-2 text-sm" role="status" data-testid="intent-pending">
-            <span>结果未确认，重试将核对原操作。</span>
+            <span>结果未确认，重试将核对原操作。{retryReply ? '原操作为答复。' : retryUpload ? '原操作为附件发送。' : '原操作为工单留言。'}</span>
             <button
               type="button"
               data-testid="intent-reset"
@@ -411,9 +498,17 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, roun
             {error}
           </div>
         )}
+        <div id="composer-recipient" className="text-xs text-inkMuted">
+          <p className="font-medium text-ink">{recipient.label}</p>
+          {recipient.detail && <p>{recipient.detail}</p>}
+        </div>
+        {activeLead && waitingForLead === leadReceipt && (
+          <p role="status" className="text-xs text-inkMuted">已写入工单评论，等待 Lead 回复。</p>
+        )}
         <textarea
           aria-label={devMode ? '开发对话输入框' : '需求讨论输入框'}
-          placeholder={devMode ? '向开发团队发送对话，将写入 Issue 评论' : '继续描述或补充需求…'}
+          aria-describedby="composer-recipient"
+          placeholder={replying ? '输入答复…' : recipient.placeholder}
           value={text}
           disabled={busy}
           onChange={(e) => setText(e.target.value)}
@@ -441,6 +536,23 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, roun
       </div>
     </section>
   )
+}
+
+function composerRecipient(devMode: boolean, item: Item | undefined, activeLead: boolean) {
+  if (!devMode) return { label: '需求讨论 · 私有', placeholder: '继续描述或补充需求…' }
+  if (activeLead) return { label: 'Lead · 同步至工单评论', placeholder: '给 Lead 留言…' }
+  if (item?.status === 'needs_input') return { label: '答复 · 同步至工单评论', placeholder: '输入答复…' }
+
+  const detail = item?.progress?.stage === '等待合入' ? '当前在合并队列。留言不会立即暂停合并。' : {
+    available: '当前无活跃团队，等待团队领取。',
+    starting: '已领取，等待团队启动。',
+    blocked: '当前受阻，暂无活跃团队。',
+    paused: '工单已暂停。留言不会恢复工单。',
+    approval: '当前待批准。留言不会批准交付或暂停合并。',
+    closed: '工单已关闭。',
+    cancelled: '工单已取消。',
+  }[item?.status ?? ''] ?? '当前团队状态待确认。'
+  return { label: '工单留言', detail: [detail, item?.detail].filter(Boolean).join(' '), placeholder: '在工单中留言…' }
 }
 
 function DraftConfirmButton({ onConfirm, busy, ackRequired }: { onConfirm: () => void; busy: boolean; ackRequired?: boolean }) {
