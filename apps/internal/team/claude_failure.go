@@ -2,6 +2,7 @@ package team
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 )
 
@@ -131,39 +132,45 @@ func claudeFailureFromWriter(w interface{}) (claudeFailureEvidence, bool) {
 	return claudeFailureEvidence{}, false
 }
 
-// claudeHideEncodedSegments conservatively hides any whitespace-delimited
-// token that still carries a backslash escape. Untrusted encoded content can
-// hide a credential separator behind escapes; rather than restoring a
-// decoder, hide that token outright. Ordinary provider wording stays visible.
+// claudeSecretPattern is the Claude-only extension of exec.go's shared
+// secretPattern: structured Claude error text is machine-serialized, so a
+// credential keyword may be followed by a quote, a tab or a newline before
+// the value, and "api key" may carry a space. Codex/Pi stderr keeps the
+// narrower shared pattern; only this path pays for the wider match.
+var claudeSecretPattern = regexp.MustCompile(`(?i)\b(bearer|token|password|passwd|secret|api[ _-]?key)\b["':=\s]*[A-Za-z0-9._~+/=-]{4,}`)
+
+// claudeRedactSecrets is the Claude-path redaction: the extended structured-
+// text pattern plus the same configured CV_*/CLICKVIBE_* pass the shared
+// redactSecrets runs, so both entry points stay one behavior.
+func claudeRedactSecrets(s string) string {
+	s = claudeSecretPattern.ReplaceAllString(s, "$1 [redacted]")
+	return redactConfiguredEnvValues(s)
+}
+
+// claudeIsSpace bounds a display token for the encoded-segment pass.
+func claudeIsSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+// claudeHideEncodedSegments conservatively hides the ambiguous tail of a
+// diagnostic once a whitespace-delimited token still carries a backslash
+// escape. Untrusted encoded content can hide a credential separator and its
+// value behind escapes in ways no single decoder round-trip covers, so from
+// the first escaped token on, the label before the escape stays visible and
+// everything after it — the escaped remainder plus any plain value joined to
+// it — is hidden outright. Ordinary provider wording, codes and reset times
+// live before the credential and stay intact; rather than restoring a
+// decoder, the ambiguous tail is dropped.
 func claudeHideEncodedSegments(s string) string {
-	if !strings.ContainsRune(s, '\\') {
+	i := strings.IndexByte(s, '\\')
+	if i < 0 {
 		return s
 	}
-	isSpace := func(b byte) bool {
-		return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+	prefix := strings.TrimRight(s[:i], " \t")
+	if prefix == "" {
+		return "[redacted]"
 	}
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); {
-		j := i
-		for j < len(s) && !isSpace(s[j]) {
-			j++
-		}
-		if j > i {
-			seg := s[i:j]
-			if strings.ContainsRune(seg, '\\') {
-				b.WriteString("[redacted]")
-			} else {
-				b.WriteString(seg)
-			}
-		}
-		for j < len(s) && isSpace(s[j]) {
-			b.WriteByte(s[j])
-			j++
-		}
-		i = j
-	}
-	return b.String()
+	return prefix + " [redacted]"
 }
 
 func claudeFlatten(s string) string {
@@ -178,7 +185,7 @@ func claudeFlatten(s string) string {
 // claudeDisplayText is the single redaction normalisation shared by both
 // Claude stdout failure paths, applied before any truncation.
 func claudeDisplayText(s string) string {
-	s = redactSecrets(s)
+	s = claudeRedactSecrets(s)
 	s = claudeHideEncodedSegments(s)
 	s = sanitizeUTF8(claudeFlatten(s))
 	return s
@@ -227,11 +234,4 @@ func claudeFailureDiagnostic(exitSource string, ev claudeFailureEvidence) string
 	}
 	exitPart := claudeBoundTail(exitClean, exitBudget)
 	return exitPart + "; " + label
-}
-
-// classifyClaudeStreamFailure joins a one-shot run's process failure with the
-// recorded stdout evidence and classifies the combined raw cause through the
-// single existing path.
-func classifyClaudeStreamFailure(argv []string, processErr error, ev claudeFailureEvidence) error {
-	return classifyCommandFailureWithEvidence(argv, argv, processErr, nil, ev, true)
 }

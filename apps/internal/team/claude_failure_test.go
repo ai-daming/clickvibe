@@ -139,10 +139,10 @@ func TestClaudeStreamExtractorFailureEvidence(t *testing.T) {
 func TestClassifyClaudeStreamFailure(t *testing.T) {
 	t.Run("stdout quota error with reset delay drives failover and retry time", func(t *testing.T) {
 		now := time.Now()
-		err := classifyClaudeStreamFailure([]string{"claude", "-p"},
-			errors.New("exit status 1"),
+		err := classifyCommandFailureWithEvidence([]string{"claude", "-p"}, []string{"claude", "-p"},
+			errors.New("exit status 1"), nil,
 			claudeFailureEvidence{Source: claudeFailureResult,
-				Text: "API error: 429 usage limit, try again in 30m 0s"})
+				Text: "API error: 429 usage limit, try again in 30m 0s"}, true)
 		me, ok := err.(*modelCommandError)
 		if !ok {
 			t.Fatalf("got %T (%v), want modelCommandError", err, err)
@@ -156,10 +156,10 @@ func TestClassifyClaudeStreamFailure(t *testing.T) {
 	})
 
 	t.Run("explicit refusal wording in the evidence keeps permanent priority", func(t *testing.T) {
-		err := classifyClaudeStreamFailure([]string{"claude", "-p"},
-			errors.New("exit status 1"),
+		err := classifyCommandFailureWithEvidence([]string{"claude", "-p"}, []string{"claude", "-p"},
+			errors.New("exit status 1"), nil,
 			claudeFailureEvidence{Source: claudeFailureResult,
-				Text: "error: 429 after invalid api key sk-abc123456"})
+				Text: "error: 429 after invalid api key sk-abc123456"}, true)
 		if _, ok := err.(*modelCommandError); ok {
 			t.Fatalf("got modelCommandError (%v), want plain error for permanent refusal", err)
 		}
@@ -174,12 +174,34 @@ func TestClassifyClaudeStreamFailure(t *testing.T) {
 	t.Run("configured CV_ secret value never survives into the cause", func(t *testing.T) {
 		secret := "cv-token-value-7fa39b"
 		t.Setenv("CV_REVIEW_TOKEN", secret)
-		err := classifyClaudeStreamFailure([]string{"claude", "-p"},
-			errors.New("exit status 1"),
+		err := classifyCommandFailureWithEvidence([]string{"claude", "-p"}, []string{"claude", "-p"},
+			errors.New("exit status 1"), nil,
 			claudeFailureEvidence{Source: claudeFailureErrorEvent,
-				Text: "upstream rejected token " + secret})
+				Text: "upstream rejected token " + secret}, true)
 		if strings.Contains(err.Error(), secret) {
 			t.Fatalf("cause %q leaked the configured CV_ token", err.Error())
 		}
 	})
+}
+
+func TestClaudeDisplayTextKeepsCredentialLabel(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, sep string }{
+		{"literal backslash n", "\\n"},
+		{"literal backslash t", "\\t"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reason := "API Error: 429 1308 Authorization: Bearer" + tc.sep + " SYNTHETIC123456"
+			got := claudeDisplayText(reason)
+			if strings.Contains(got, "SYNTHETIC123456") {
+				t.Fatalf("claudeDisplayText(%q) = %q, leaked the credential value", reason, got)
+			}
+			if !strings.Contains(got, "Bearer") {
+				t.Fatalf("claudeDisplayText(%q) = %q, lost the credential label", reason, got)
+			}
+			if !strings.Contains(got, "429 1308") {
+				t.Fatalf("claudeDisplayText(%q) = %q, lost the failure facts", reason, got)
+			}
+		})
+	}
 }
