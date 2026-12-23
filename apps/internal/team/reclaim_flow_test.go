@@ -470,7 +470,8 @@ func TestReclaimFlowHandbackWriteFailure(t *testing.T) {
 // Both claims use the Team tools. The second claim's summaries model the
 // Server projection of the first claim's observed assign and done records.
 func TestReclaimFlowContinuedHandback(t *testing.T) {
-	for _, mode := range []string{"handback", "adoption", "changed digest", "verify without edit", "second round", "withdraw successor", "full handed-back source", "full draft source"} {
+	for _, mode := range []string{"handback", "adoption", "changed digest", "verify without edit", "second round", "withdraw successor",
+		"full handed-back source", "full draft without adoption evidence", "full draft with adoption evidence"} {
 		t.Run(mode, func(t *testing.T) {
 			repo, bin, dir := progressTeamFixture(t)
 			base := headSHA(t, repo)
@@ -536,7 +537,9 @@ func TestReclaimFlowContinuedHandback(t *testing.T) {
 			}
 			saved := saves[len(saves)-1].meta
 			old := saved.Workers[0]
-			if old.Head != original.Head || old.HandedBack != original.HandedBack {
+			wantOriginal := original
+			wantOriginal.AdoptedBy = old.AdoptedBy
+			if old != wantOriginal {
 				t.Fatalf("rewrote original contribution: %+v", old)
 			}
 			nextSource := p.WorkerSource{Session: assign.Session, Member: assign.To, Delegation: assign.Delegation}
@@ -563,6 +566,16 @@ func TestReclaimFlowContinuedHandback(t *testing.T) {
 			}
 			if adopted {
 				reclaimAssertTree(t, repo, saved.Candidate, map[string]string{"draft.txt": "original", "fixed.txt": "fixed"})
+				if mode == "full draft with adoption evidence" {
+					// The Server projects this exact omitted continuation as
+					// summary adoption while the original remains a draft in Git.
+					adopt := reclaimAssertEvent(t, sink.memSink, "adopt", original.Member, original.Source())
+					if adopt.Session != assign.Session || adopt.Delegation != last.Delegation ||
+						adopt.Candidate != saved.Candidate || !slices.Equal(adopt.Commits, last.Commits) {
+						t.Fatalf("adopt does not name the omitted continuation handback: %+v", adopt)
+					}
+					summaries[0].AdoptedBy = adopt.Candidate
+				}
 			} else if saved.ResumeHead() != base {
 				t.Fatalf("handback changed the candidate: %+v", saved)
 			}
@@ -583,6 +596,9 @@ func TestReclaimFlowContinuedHandback(t *testing.T) {
 			fetched, ok := p.ParseProgressCommitMessage(privateGitTestRun(t, nextRepo, "show", "-s", "--format=%B", version))
 			if !ok {
 				t.Fatal("invalid fetched snapshot")
+			}
+			if full && (len(fetched.Workers) != p.ProgressMaxSources || fetched.Workers[0] != old) {
+				t.Fatalf("reclaimed snapshot changed the capacity or the original source: %+v", fetched)
 			}
 			nextSink := &progressSink{memSink: &memSink{repo: nextRepo, issue: &nextJob.Issue}, loadVersion: version, loadMeta: fetched}
 			nextTurns := []string{reclaimQuery(workerSourceSelector(original.Source())), reclaimReview, move}
@@ -615,7 +631,7 @@ func TestReclaimFlowContinuedHandback(t *testing.T) {
 				}
 				return
 			}
-			if mode == "changed digest" || mode == "full draft source" {
+			if mode == "changed digest" || mode == "full draft without adoption evidence" {
 				reclaimAssertVisible(t, nextSink.memSink, original.Head, "needs continuation")
 				assertAsked(t, nextSink.memSink, res, err, "move the claim")
 				if hasPublish(nextSink.memSink) || len(adoptions) != 0 {
@@ -630,6 +646,11 @@ func TestReclaimFlowContinuedHandback(t *testing.T) {
 			}
 			if err != nil || res.Status != "ready" || !strings.Contains(res.Evidence, short(original.Head)) {
 				t.Fatalf("delivery missed original contribution evidence: %+v, %v; notes: %+v", res, err, eventsOfKind(t, nextSink.memSink, "note"))
+			}
+			if mode == "full draft with adoption evidence" {
+				if res.Head != saved.Candidate || strings.Count(res.Evidence, "recovered contribution "+workerSourceSelector(original.Source())) != 1 {
+					t.Fatalf("delivery changed the candidate or duplicated the original contribution: %+v", res)
+				}
 			}
 			if adopted && len(adoptions) != 0 || !adopted && (len(adoptions) != 1 || !slices.Contains(adoptions[0].Commits, last.Commits[0])) {
 				t.Errorf("reclaimed claim repeated or missed adoption: %+v", adoptions)

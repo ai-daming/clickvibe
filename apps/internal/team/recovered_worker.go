@@ -16,8 +16,10 @@ func recoveredWorkerResult(job p.Job, version string, w p.ProgressWorker) workRe
 	summary, _ := job.WorkerProgressFor(version, w.Source())
 	r := workResult{
 		id: w.Member, deleg: w.Delegation, source: w.Source(), task: summary.Task,
-		base: w.Start, head: w.Head, adopted: w.AdoptedBy != "",
+		base: w.Start, head: w.Head, adopted: w.AdoptedBy != "" || summary.AdoptedBy != "",
 	}
+	// Summary adoption is projected from a verified continuation outside
+	// the snapshot. Keep the original revisions and handback bit on save.
 	// A stop closes pending work. Adoption is already in the candidate.
 	r.withdrawn = !r.adopted && summary.Withdrawn
 	if !r.withdrawn {
