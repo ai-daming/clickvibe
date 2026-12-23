@@ -201,11 +201,18 @@ func (t *team) memberFor(s reviewerSlot, brief, object, objectDigest string) (*m
 	var prof *specialist
 	var argv []string
 	var archived map[string]string
+	var launchSeq int
+	var lastLaunch launchRef
 	if prior != nil {
 		// The frozen identity and the published artifacts are inherited as
 		// copies: the earlier member object stays untouched for whatever
 		// still reads it.
 		prof, argv = prior.prof, prior.argv
+		// #784: the launch sequence is per actual member identity across the
+		// whole run, not per member object. A reconstruction that dropped it
+		// would re-derive an earlier round's archive identities and collide
+		// with the already-archived evidence of the same member.
+		launchSeq, lastLaunch = prior.launchSeq, prior.lastLaunch
 		for k, v := range prior.archived {
 			if archived == nil {
 				archived = make(map[string]string, len(prior.archived))
@@ -218,6 +225,7 @@ func (t *team) memberFor(s reviewerSlot, brief, object, objectDigest string) (*m
 	if prior != nil {
 		m.prof, m.argv = prof, argv
 		m.archived = archived
+		m.launchSeq, m.lastLaunch = launchSeq, lastLaunch
 	}
 	if s.sp != nil {
 		m.prof, m.argv = s.sp, s.argv

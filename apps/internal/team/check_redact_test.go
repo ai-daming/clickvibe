@@ -304,6 +304,9 @@ func TestCheckRedactorWithholdsPartialSecretsLive(t *testing.T) {
 }
 
 func TestCheckEvidenceLiveFragmentsAreRedacted(t *testing.T) {
+	// This literal occurs inside the redacted stderr original's digest.
+	// The reader below must still open it under the recorded reference.
+	t.Setenv("CV_COLLISION_SECRET", "1373")
 	tm, sink, journal, repo, claim := checkCredentialFixture(t)
 	t.Setenv("CV_LIVE_CHECK_SECRET", "LIVE-ENV-SECRET-777")
 	base := headSHA(t, repo)
@@ -575,5 +578,24 @@ func TestArchiveBoundaryIgnoresGitEditorAndPagerValues(t *testing.T) {
 	}
 	if !strings.Contains(scrub("tok "+os.Getenv("GITHUB_TOKEN")), "[redacted]") {
 		t.Fatalf("a genuine credential value must still be redacted")
+	}
+}
+
+func TestGitConfigArchiveControlValues(t *testing.T) {
+	// Git accepts both global options and settings scoped to one URL.
+	for index, option := range map[string]string{
+		"0": "credential.https://example.test.useHttpPath",
+		"1": "http.followRedirects",
+		"2": "http.https://example.test.extraHeader",
+	} {
+		t.Setenv("GIT_CONFIG_KEY_"+index, option)
+		t.Setenv("GIT_CONFIG_VALUE_"+index, "false")
+		key := "GIT_CONFIG_VALUE_" + index
+		if archiveControlEnv(key) != (index != "2") || !checkCredentialEnv(key) {
+			t.Errorf("incorrect archive or subprocess classification for %s", option)
+		}
+	}
+	if got := scrubTextWith(archiveSecretsFor("", ""))("value=false"); got != "value=[redacted]" {
+		t.Fatalf("identical value from a sensitive setting must still be protected: %q", got)
 	}
 }

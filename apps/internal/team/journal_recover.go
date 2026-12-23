@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -46,7 +47,7 @@ func (j *durableJournal) core() *journalCore {
 		claimDir: j.t.dir,
 		publish:  j.t.publishArtifact,
 		session:  j.t.session,
-		sink:     j.t.logEvent,
+		sink:     j.t.logOutboundEvent,
 		note:     j.t.note,
 		scrub:    j.t.archiveScrubText,
 	}
@@ -137,14 +138,23 @@ func (c *journalCore) redactClaim(text string) string {
 
 // outbound prepares a summary for the JournalKind event: the private CLI
 // state dir's path is local recovery metadata only, and any claim-scoped
-// path a diagnostic quoted is replaced. The event keeps every identity,
-// timing, outcome, file listing and worded gap — the facts a reader
-// needs — without the paths that would leak the claim.
+// path a free-text field quotes is replaced. The event keeps every identity,
+// timing, outcome, digest, size and file listing — the facts a reader needs
+// — without the paths or credential values that would leak the claim.
 func (c *journalCore) outbound(m protocol.JournalSummary) protocol.JournalSummary {
 	m.NativeSource = ""
+	// Redact before marshaling to preserve structural fields. Copy the
+	// slices so handoff still uses the original file paths.
 	m.Cause = c.redactClaim(m.Cause)
+	m.Model = c.redactClaim(m.Model)
+	m.CLI = c.redactClaim(m.CLI)
+	m.Gaps = slices.Clone(m.Gaps)
 	for i, g := range m.Gaps {
 		m.Gaps[i] = c.redactClaim(g)
+	}
+	m.Files = slices.Clone(m.Files)
+	for i, f := range m.Files {
+		m.Files[i].Rel = c.redactClaim(f.Rel)
 	}
 	return m
 }
