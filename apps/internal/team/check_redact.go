@@ -27,6 +27,7 @@ type checkSecret struct {
 // A check subprocess may still filter them out, for example to prevent Git
 // from invoking the host's editor. Genuine credentials can have any value.
 func archiveControlEnv(key string) bool {
+	key = envKey(key)
 	switch key {
 	case "GITHUB_ACTIONS", "GITHUB_REF_PROTECTED", "GITHUB_RUN_NUMBER", "GIT_EDITOR":
 		return true

@@ -9,9 +9,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 )
+
+func mustMkdir(t *testing.T, p string) string {
+	t.Helper()
+	if err := os.MkdirAll(p, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
 
 func newQuerySession(t *testing.T) (*team, *member, *toolSession) {
 	t.Helper()
@@ -141,19 +148,13 @@ func TestTeamQueryArtifactRejected(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	link := func(target, path string) {
-		t.Helper()
-		if err := os.Symlink(target, path); err != nil {
-			t.Fatal(err)
-		}
-	}
 	outside := filepath.Join(tm.dir, "secret.txt")
 	write(outside)
 	write(filepath.Join(lead, "plain.txt"))
 	write(filepath.Join(dev, "机密.txt"))
-	link(outside, filepath.Join(lead, "absolute"))
-	link("../../secret.txt", filepath.Join(lead, "relative"))
-	if err := mkFifo(filepath.Join(lead, "pipe")); err != nil {
+	absolute := testArtifactLink(t, outside, filepath.Join(lead, "absolute"))
+	relative := testArtifactLink(t, "../../secret.txt", filepath.Join(lead, "relative"))
+	if err := testArtifactSpecial(filepath.Join(lead, "pipe")); err != nil {
 		t.Fatal(err)
 	}
 	reject := func(args string) {
@@ -163,7 +164,7 @@ func TestTeamQueryArtifactRejected(t *testing.T) {
 			t.Fatalf("unsafe query %s: %q %v", args, out, err)
 		}
 	}
-	for _, name := range []string{"../secret.txt", "../dev/机密.txt", "/etc/passwd", "absolute", "relative", "sub/../plain.txt", "pipe"} {
+	for _, name := range []string{"../secret.txt", "../dev/机密.txt", "/etc/passwd", absolute, relative, "sub/../plain.txt", "pipe"} {
 		reject(`{"member":"lead","artifact":` + quoteJSON(name) + `}`)
 	}
 	reject(`{"member":"lead","artifact":"plain.txt","offset":-1}`)
@@ -178,7 +179,7 @@ func TestTeamQueryArtifactRejected(t *testing.T) {
 	if err := os.Rename(dev, filepath.Join(tm.dir, "private")); err != nil {
 		t.Fatal(err)
 	}
-	link("../private", dev)
+	testArtifactLink(t, "../private", dev)
 	reject(`{"member":"dev","artifact":"机密.txt"}`)
 	if err := os.Remove(dev); err != nil {
 		t.Fatal(err)
@@ -189,7 +190,7 @@ func TestTeamQueryArtifactRejected(t *testing.T) {
 	if err := os.Rename(root, filepath.Join(tm.dir, "hidden")); err != nil {
 		t.Fatal(err)
 	}
-	link("hidden", root)
+	testArtifactLink(t, "hidden", root)
 	reject(`{"member":"dev"}`)
 	reject(`{"member":"dev","artifact":"机密.txt"}`)
 }
@@ -226,8 +227,4 @@ func pageBody(t *testing.T, page string) string {
 func quoteJSON(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
-}
-
-func mkFifo(path string) error {
-	return syscall.Mkfifo(path, 0o644)
 }

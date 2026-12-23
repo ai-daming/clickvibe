@@ -98,13 +98,13 @@ func (c *Client) syncGit(ctx context.Context, base string) error {
 }
 
 func (c *Client) withGitCache(ctx context.Context, g *claimGit, base string, use func() error) error {
-	lock, err := os.OpenFile(g.cache+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	lock, err := gitlockOpen(g.cache + ".lock")
 	if err != nil {
 		return fmt.Errorf("open Git cache lock: %s", redact(filepath.Dir(g.cache), err))
 	}
 	defer lock.Close()
 	for {
-		err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err := gitlockTry(lock)
 		if err == nil {
 			break
 		}

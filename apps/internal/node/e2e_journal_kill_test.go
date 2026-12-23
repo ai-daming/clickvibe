@@ -82,10 +82,9 @@ func TestE2EJournalStrongKillChain(t *testing.T) {
 
 	// ---- Phase 1: real Team launch, SIGKILL mid-stream. ----
 	eventsA := filepath.Join(root, "events-a.jsonl")
-	launchCmd := exec.Command(buildTeamTestBinary(t),
+	launchCmd := storageJournalCommand(t, buildTeamTestBinary(t),
 		"-test.run", "^TestE2EJournalChild$", "-test.timeout", "20m")
 	launchCmd.Env = childEnv("E2E_CHILD=launch", "CV_E2E_EVENTS="+eventsA)
-	launchCmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	launchCmd.Stderr = os.Stderr
 	if err := launchCmd.Start(); err != nil {
 		t.Fatal(err)
@@ -93,7 +92,7 @@ func TestE2EJournalStrongKillChain(t *testing.T) {
 	killed := false
 	t.Cleanup(func() {
 		if !killed && launchCmd.Process != nil {
-			syscall.Kill(-launchCmd.Process.Pid, syscall.SIGKILL)
+			stopStorageProcess(launchCmd)
 			launchCmd.Wait()
 		}
 	})
@@ -156,13 +155,11 @@ func TestE2EJournalStrongKillChain(t *testing.T) {
 
 	// The kill: the whole process group, SIGKILL — no defer, no graceful
 	// handoff, exactly the boundary the journal must survive.
-	syscall.Kill(-launchCmd.Process.Pid, syscall.SIGKILL)
+	stopStorageProcess(launchCmd)
 	err = launchCmd.Wait()
 	killed = true
-	ws, ok := err.(*exec.ExitError)
-	st, _ := ws.Sys().(syscall.WaitStatus)
-	if !ok || !st.Signaled() || st.Signal() != syscall.SIGKILL {
-		t.Fatalf("the runner/team process must die by SIGKILL, got %v", err)
+	if !storageProcessKilled(err) {
+		t.Fatalf("the runner/team process must die by forced termination, got %v", err)
 	}
 	os.WriteFile(stop, nil, 0o600)
 	if _, err := os.Stat(filepath.Join(sp, "bodies", "stdout.raw")); err != nil {
