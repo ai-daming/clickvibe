@@ -500,6 +500,16 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		}
 	case l.Job.Claim != "":
 		x.Status = "starting"
+	case autoWaiting(&d) && !admits(s.projects[n], i):
+		// A persisted auto-wait whose issue no longer admits (#793): the
+		// backoff stays the schedule, but the explanation tracks the
+		// current labels — a confirmed exclusion never presents the due
+		// retry as a guaranteed continuation, and a historical wait reads
+		// through today's admission facts. The structured wait fields stay
+		// unset: no notice promises the due retry while the labels keep
+		// the issue out of the claim pool.
+		x.Status = "blocked"
+		x.Detail = waitEligibilityDetail(s.projects[n], i, d.Wait, nil)
 	case autoWaiting(&d):
 		// A persisted auto-wait — running, or already due but not yet
 		// re-scheduled — reads as an automatic wait with its absolute next
