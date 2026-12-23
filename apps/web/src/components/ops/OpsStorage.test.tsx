@@ -121,6 +121,9 @@ describe('OpsStorage', () => {
     expect(trend).toHaveTextContent('总量 11 GiB')
     expect(trend).toHaveTextContent('构建缓存 未知')
     expect(trend).toHaveTextContent('磁盘 80%')
+    expect(trend).toHaveTextContent('Server 与各 Runner 运行目录加去重共享缓存')
+    expect(trend).toHaveTextContent('各 Runner 中的最大使用率')
+    expect(screen.getByTestId('storage-inventory-source')).toHaveTextContent('目录清单由 Server 采集')
 
     // Reclaim records: deploy fact and git fact, redacted reason mapping.
     const reclaim = screen.getByTestId('storage-reclaim')
@@ -330,19 +333,24 @@ describe('OpsStorage project scope (lockedProject)', () => {
 
   it('shows only project-attributable details and hides machine/shared sections', async () => {
     renderProject('demo')
-    await screen.findByRole('region', { name: '按项目和类型查看占用' })
+    await screen.findByRole('region', { name: '当前项目占用明细' })
 
-    // Title and scope note match the current project.
-    expect(screen.getByRole('heading', { name: '存储与回收 · demo' })).toBeInTheDocument()
+    // Heading plus adjacent project title and scope note match the project.
+    expect(screen.getByRole('heading', { name: '存储与回收' })).toBeInTheDocument()
+    expect(screen.getByTestId('storage-project-title')).toHaveTextContent('demo')
     expect(screen.getByTestId('storage-project-scope')).toHaveTextContent(
-      '整机、Server、Runner 与共享缓存占用不计入项目',
+      'Server 与各 Runner 运行目录及共享缓存占用不计入项目',
     )
-    // Attributable total: only demo groups count (1 GiB + 4 KiB).
+    expect(screen.getByTestId('storage-project-scope')).toHaveTextContent('目录清单由 Server 采集')
+    expect(screen.getByTestId('storage-inventory-source')).toHaveTextContent('目录清单由 Server 采集')
+    // Attributable total: only demo groups count (1 GiB + 4 KiB). The
+    // fixture inventory is stale, so the total states it is a snapshot.
     expect(screen.getByTestId('storage-project-total')).toHaveTextContent('1 GiB')
+    expect(screen.getByTestId('storage-project-total')).toHaveTextContent('采集已过期，为上次快照')
     expect(screen.getByTestId('storage-project-total')).not.toHaveTextContent('未知')
 
     // Inventory: no global groups and nothing from the other project.
-    const inventory = screen.getByRole('region', { name: '按项目和类型查看占用' })
+    const inventory = screen.getByRole('region', { name: '当前项目占用明细' })
     expect(inventory).not.toHaveTextContent('other')
 
     // Failures, history and cleanup batches only where scope.project === demo.
@@ -366,14 +374,15 @@ describe('OpsStorage project scope (lockedProject)', () => {
 
   it('switching project updates title, numbers and details to the current object', async () => {
     const { props, rerender } = renderProject('demo')
-    await screen.findByRole('region', { name: '按项目和类型查看占用' })
+    await screen.findByRole('region', { name: '当前项目占用明细' })
     rerender(<OpsStorage {...props} project="other" />)
 
-    expect(screen.getByRole('heading', { name: '存储与回收 · other' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: '存储与回收' })).toBeInTheDocument()
+    expect(screen.getByTestId('storage-project-title')).toHaveTextContent('other')
     expect(screen.getByTestId('storage-project-scope')).toHaveTextContent('项目 other')
     // other has one group with unknown allocated bytes: it shows, and the
     // total honestly reports the unknown part instead of a fabricated 0.
-    const inventory = screen.getByRole('region', { name: '按项目和类型查看占用' })
+    const inventory = screen.getByRole('region', { name: '当前项目占用明细' })
     expect(inventory).not.toHaveTextContent('demo #643')
     expect(screen.getByTestId('storage-project-total')).toHaveTextContent('未知')
   })
@@ -394,21 +403,274 @@ describe('OpsStorage project scope (lockedProject)', () => {
       '/api/storage': () => fail ? jsonResponse({ error: 'boom' }, 500) : jsonResponse(storageResponse(detailedStorage)),
     }))
     render(<OpsStorage projects={['demo']} project="demo" onProjectChange={() => {}} onOpenIssue={() => {}} lockedProject />)
-    await screen.findByRole('region', { name: '按项目和类型查看占用' })
+    await screen.findByRole('region', { name: '当前项目占用明细' })
 
     fail = true
     await userEvent.setup().click(screen.getByRole('button', { name: '手动刷新' }))
     await waitFor(() => expect(screen.getAllByRole('alert').length).toBeGreaterThanOrEqual(2))
-    expect(screen.getByRole('region', { name: '按项目和类型查看占用' })).toHaveTextContent('demo #643')
+    expect(screen.getByRole('region', { name: '当前项目占用明细' })).toHaveTextContent('demo #643')
     expect(screen.getByTestId('storage-project-total')).toBeInTheDocument()
   })
 
-  it('labels machine scope on the system view', async () => {
+  it('labels machine scope on the system view without calling it Server-local or whole-machine', async () => {
     vi.stubGlobal('fetch', stubFetch({ '/api/storage': () => jsonResponse(storageResponse()) }))
     render(<OpsStorage projects={[]} project="" onProjectChange={() => {}} onOpenIssue={() => {}} />)
     await screen.findByTestId('storage-trend')
-    expect(screen.getByText(/整机总占用（Server 本机，跨项目共享）/)).toBeInTheDocument()
-    expect(screen.getByTestId('storage-trend')).toHaveTextContent('整机范围，含共享缓存，不归属单一项目')
-    expect(screen.getByTestId('storage-reclaim')).toHaveTextContent('回收记录（Server 本机回收事实）')
+    const total = screen.getByTestId('storage-system-total')
+    expect(total).toHaveTextContent('系统共享总占用（Server 与各 Runner 运行目录 + 去重后共享缓存）')
+    expect(total).toHaveTextContent('Server 目录清单由 Server 采集')
+    expect(total).toHaveTextContent('Runner 运行目录由各 Runner 上报')
+    expect(total).not.toHaveTextContent('整机总占用')
+    expect(total).not.toHaveTextContent('Server 本机')
+    const trend = screen.getByTestId('storage-trend')
+    expect(trend).toHaveTextContent('总量为 Server 与各 Runner 运行目录加去重共享缓存')
+    expect(trend).toHaveTextContent('磁盘与 inode 取各 Runner 中的最大使用率')
+    expect(trend).not.toHaveTextContent('整机范围')
+    expect(screen.getByTestId('storage-reclaim')).toHaveTextContent('回收记录（Server 维护的部署与 Git 回收事实）')
+    expect(screen.getByTestId('storage-reclaim')).not.toHaveTextContent('Server 本机回收事实')
+    expect(screen.getByText(/Runner 存储明细（各 Runner 上报的运行目录与磁盘）/)).toBeInTheDocument()
+  })
+
+  it('does not fall back to the system view when locked without a project', async () => {
+    const fetchMock = stubFetch({ '/api/storage': () => jsonResponse(storageResponse(detailedStorage)) })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<OpsStorage projects={['demo']} project="" onProjectChange={() => {}} onOpenIssue={() => {}} lockedProject />)
+    expect(screen.getByTestId('storage-locked-no-project')).toHaveTextContent(
+      '不显示系统或共享存储数据',
+    )
+    expect(screen.getByTestId('storage-project-title')).toHaveTextContent('未选择项目')
+    expect(screen.queryByTestId('storage-alerts')).toBeNull()
+    expect(screen.queryByTestId('storage-system-total')).toBeNull()
+    expect(screen.queryByTestId('storage-inventory-source')).toBeNull()
+    expect(screen.queryByTestId('storage-trend')).toBeNull()
+    expect(screen.queryByTestId('storage-reclaim')).toBeNull()
+    expect(screen.queryByText(/Runner 存储明细/)).toBeNull()
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('clears a previous project locate when switching projects', async () => {
+    const { props, rerender } = renderProject('demo')
+    await screen.findByRole('region', { name: '当前项目占用明细' })
+    const user = userEvent.setup()
+    await user.click(within(screen.getByTestId('storage-alerts')).getByRole('button', { name: '查看清理预览' }))
+    expect(screen.getByText(/定位范围：Server 本机 · demo/)).toBeInTheDocument()
+
+    rerender(<OpsStorage {...props} project="other" />)
+    expect(screen.queryByText(/定位范围/)).toBeNull()
+    const preview = screen.getByRole('region', { name: '清理预览' })
+    expect(preview).not.toHaveTextContent('demo #643')
+    expect(preview).toHaveTextContent('other #9')
+  })
+
+  it('holds project totals honest for partial and stale group data', async () => {
+    const partial = storageResponse({
+      ...detailedStorage,
+      inventory: {
+        at: '2025-06-02T10:00:00+08:00',
+        stale: true,
+        truncated: false,
+        groups: [
+          { scope: { source: 'server', project: 'demo' }, kind: 'issue_archive', allocated_bytes: 2 * 1024 ** 3 },
+          { scope: { source: 'server', project: 'demo' }, kind: 'temporary_copy', allocated_bytes: null },
+          { scope: { source: 'server', project: 'other' }, kind: 'cache', allocated_bytes: 5 * 1024 ** 3 },
+        ],
+        entries: [],
+      },
+    })
+    vi.stubGlobal('fetch', stubFetch({ '/api/storage': () => jsonResponse(partial) }))
+    render(
+      <OpsStorage projects={['demo']} project="demo" onProjectChange={() => {}} onOpenIssue={() => {}} lockedProject />,
+    )
+    await screen.findByRole('region', { name: '当前项目占用明细' })
+    const total = screen.getByTestId('storage-project-total')
+    expect(total).toHaveTextContent('至少 2 GiB（部分分组实占未知，未计入合计）')
+    expect(total).toHaveTextContent('采集已过期，为上次快照')
+    expect(total).not.toHaveTextContent('5 GiB')
+  })
+
+  it('shows an unknown project total when inventory or its groups are missing', async () => {
+    const noGroups = storageResponse({
+      ...detailedStorage,
+      inventory: {
+        at: '2025-06-02T10:00:00+08:00', stale: false, truncated: false, entries: [],
+      } as unknown as StorageResponse['inventory'],
+    })
+    vi.stubGlobal('fetch', stubFetch({ '/api/storage': () => jsonResponse(noGroups) }))
+    const first = render(
+      <OpsStorage projects={['demo']} project="demo" onProjectChange={() => {}} onOpenIssue={() => {}} lockedProject />,
+    )
+    expect(await screen.findByTestId('storage-project-total')).toHaveTextContent(
+      '未知（分组清单未随本次采集返回）',
+    )
+    expect(screen.getByTestId('storage-project-total')).not.toHaveTextContent('0 B')
+    first.unmount()
+
+    const noInventory = storageResponse({ ...detailedStorage, inventory: undefined })
+    vi.stubGlobal('fetch', stubFetch({ '/api/storage': () => jsonResponse(noInventory) }))
+    render(
+      <OpsStorage projects={['demo']} project="demo" onProjectChange={() => {}} onOpenIssue={() => {}} lockedProject />,
+    )
+    expect(await screen.findByTestId('storage-project-total')).toHaveTextContent(
+      '未知（当前接口未提供目录清单）',
+    )
+    expect(screen.getByTestId('storage-project-total')).not.toHaveTextContent('0 B')
+  })
+
+  it('preserves missing activity lists and guards empty rows in project mode, hiding global notes', async () => {
+    const base = storageResponse(detailedStorage)
+    const withMissing = {
+      ...base,
+      notes: ['全局提示：服务器目录占用已过期'],
+      inventory: {
+        ...base.inventory!,
+        groups: undefined,
+        entries: [null, base.inventory!.entries![0], base.inventory!.entries![3]],
+      },
+      retention: { ...base.retention!, batches: undefined, runs: undefined },
+      history: { ...base.history!, events: undefined },
+      failures: [null, ...(base.failures ?? [])],
+      alerts: [null, ...(base.alerts ?? [])],
+    } as unknown as StorageResponse
+    vi.stubGlobal('fetch', stubFetch({ '/api/storage': () => jsonResponse(withMissing) }))
+    render(
+      <OpsStorage projects={['demo']} project="demo" onProjectChange={() => {}} onOpenIssue={() => {}} lockedProject />,
+    )
+    await screen.findByRole('region', { name: '当前项目占用明细' })
+    expect(screen.getByTestId('storage-project-total')).toHaveTextContent(
+      '未知（分组清单未随本次采集返回）',
+    )
+    expect(screen.getByRole('region', { name: '系统与回收历史' })).toHaveTextContent('历史事件列表缺失')
+    expect(screen.getByRole('region', { name: '清理预览' })).toHaveTextContent('清理预览列表缺失')
+    expect(screen.getByRole('region', { name: '清理执行记录' })).toHaveTextContent('清理执行记录列表缺失')
+    expect(screen.getByTestId('storage-alerts')).toHaveTextContent('磁盘读数 95%')
+    expect(screen.getByTestId('ops-storage')).not.toHaveTextContent('全局提示：服务器目录占用已过期')
+    expect(screen.getByRole('region', { name: '当前项目占用明细' })).not.toHaveTextContent('other')
+  })
+
+  it('guards against empty rows while filtering project data', async () => {
+    const base = storageResponse(detailedStorage)
+    const withEmptyRows = {
+      ...base,
+      inventory: {
+        ...base.inventory!,
+        groups: [null, ...base.inventory!.groups],
+        entries: [null, ...base.inventory!.entries],
+      },
+      retention: {
+        ...base.retention!,
+        batches: [null, ...base.retention!.batches],
+        runs: [null, ...base.retention!.runs],
+      },
+      history: { ...base.history!, events: [null, ...base.history!.events] },
+      failures: [null, ...(base.failures ?? [])],
+      alerts: [null, ...(base.alerts ?? [])],
+    } as unknown as StorageResponse
+    vi.stubGlobal('fetch', stubFetch({ '/api/storage': () => jsonResponse(withEmptyRows) }))
+    render(
+      <OpsStorage projects={['demo']} project="demo" onProjectChange={() => {}} onOpenIssue={() => {}} lockedProject />,
+    )
+    await screen.findByRole('region', { name: '当前项目占用明细' })
+    expect(screen.getByTestId('storage-alerts')).toHaveTextContent('磁盘读数 95%')
+    expect(screen.getByRole('region', { name: '清理预览' })).toHaveTextContent('demo #643')
+    expect(screen.getByRole('region', { name: '清理执行记录' })).toHaveTextContent('cleanup-demo')
+    expect(screen.getByRole('region', { name: '系统与回收历史' })).toHaveTextContent('进程故障')
+    expect(screen.getByTestId('ops-storage')).not.toHaveTextContent('other #9')
+  })
+})
+
+describe('OpsStorage legacy fields, delay and single-day samples', () => {
+  it('keeps one measured day but states it is insufficient to judge a trend, and surfaces stale notes', async () => {
+    const gib = 1024 ** 3
+    vi.stubGlobal('fetch', stubFetch({
+      '/api/storage': () => jsonResponse(storageResponse({
+        server: {
+          at: '2025-06-02T09:00:00+08:00',
+          stale: true,
+          total_bytes: 3 * gib,
+          state: 'measured',
+          dirs: [],
+        },
+        trend: [{
+          at: '2025-06-02T09:00:00+08:00',
+          total_bytes: 11 * gib,
+          admin_bytes: 4 * gib,
+          build_cache_bytes: null,
+          cache_state: 'unknown',
+          disk_used_pct: 80,
+          inode_used_pct: 40,
+          disk_state: 'measured',
+          inode_state: 'measured',
+          total_state: 'measured',
+        }],
+        notes: ['1 个日历日的趋势，7 天未满按实际采集展示', '服务器目录占用已过期，等待下一轮采集'],
+      })),
+    }))
+    render(<OpsStorage projects={[]} project="" onProjectChange={() => {}} onOpenIssue={() => {}} />)
+    const trend = await screen.findByTestId('storage-trend')
+    expect(trend).toHaveTextContent('总量 11 GiB')
+    expect(trend).toHaveTextContent('磁盘 80%')
+    expect(trend).toHaveTextContent('覆盖天数 1/7 天')
+    expect(trend).toHaveTextContent('无采样（缺失）')
+    expect(screen.getByTestId('storage-trend-insufficient')).toHaveTextContent(
+      '仅 1 天有实测样本，已保留该日实测值，但不足以判断趋势',
+    )
+    expect(screen.getByTestId('storage-notes')).toHaveTextContent('服务器目录占用已过期')
+    expect(screen.getByTestId('storage-system-total')).toHaveTextContent('Server 目录采集已过期')
+  })
+
+  it('handles missing legacy fields without fabricating zero values', async () => {
+    const raw = {
+      generated_at: '2025-06-02T10:00:00+08:00',
+      total_bytes: 5 * 1024 ** 3,
+      runners: [
+        null,
+        {
+          id: 'r-missing',
+          at: '2025-06-02T09:50:00+08:00',
+          stale: false,
+          admin_bytes: null,
+          admin_state: 'unknown',
+          workspaces: [],
+          disk: null,
+          consecutive_failures: 0,
+          last_reclaim_at: null,
+          freed_bytes: null,
+          truncated: false,
+        },
+      ],
+      deploy: null,
+      git: {},
+      trend: [
+        { at: '2025-06-02T09:00:00+08:00' },
+        {
+          at: '2025-06-01T09:00:00+08:00',
+          total_bytes: 11,
+          admin_bytes: 4,
+          total_state: 'unknown',
+          build_cache_bytes: 1024,
+          cache_state: 'unknown',
+          disk_used_pct: 99,
+          disk_state: 'unknown',
+          inode_used_pct: 99,
+          inode_state: 'unknown',
+        },
+      ],
+      alerts: undefined,
+      notes: undefined,
+    } as unknown as StorageResponse
+    vi.stubGlobal('fetch', stubFetch({ '/api/storage': () => jsonResponse(raw) }))
+    render(<OpsStorage projects={[]} project="" onProjectChange={() => {}} onOpenIssue={() => {}} />)
+    const trend = await screen.findByTestId('storage-trend')
+    expect(screen.getByTestId('storage-system-total')).toHaveTextContent('总量（实测）：5 GiB')
+    expect(trend).toHaveTextContent('总量 未知')
+    expect(trend).toHaveTextContent('构建缓存 未知')
+    expect(trend).toHaveTextContent('磁盘 未知')
+    expect(trend).toHaveTextContent('inode 未知')
+    expect(trend).not.toHaveTextContent('99%')
+    const section = screen.getByTestId('ops-storage')
+    expect(section).toHaveTextContent('Runner r-missing')
+    expect(section).toHaveTextContent('磁盘 未知')
+    expect(section).toHaveTextContent('运行目录总占用（未知）')
+    expect(section).toHaveTextContent('磁盘 未知 · 磁盘余量 未知 · inode 未知')
   })
 })
