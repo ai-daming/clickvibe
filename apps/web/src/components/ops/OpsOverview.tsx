@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { apiGet } from '../../api/client'
 import type { Item, ItemsResponse } from '../../api/types'
 import type { OpsViewProps } from './contracts'
 import OpsItemCard from './OpsItemCard'
+import { downstreamCounts, hasRunClock, itemKey } from './overviewModel'
 
 // 工单总览 (issues #628, #677): reads GET /api/items behind the shared
 // project filter, shows each item's card (two-micro-row header, blocked
@@ -16,13 +17,6 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
   const [error, setError] = useState<string | null>(null)
   const [now, setNow] = useState(() => Date.now())
   const gen = useRef(0)
-
-  // One shared wall-clock tick advances every running card's extrapolated
-  // run time; the server's run_seconds/run_started_at stay authoritative.
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [])
 
   const path = project ? `/api/items?project=${encodeURIComponent(project)}` : '/api/items'
 
@@ -58,7 +52,29 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
 
   // Defensive client-side guard: the Server already filters by project, and
   // keeping the filter here preserves the selected scope for any response.
-  const visible = project ? items.filter((it) => it.project === project) : items
+  const visible = useMemo(
+    () => (project ? items.filter((it) => it.project === project) : items),
+    [items, project],
+  )
+
+  // Downstream counts are summarised once per visible-list change rather
+  // than scanning the whole list from every card on every render.
+  const downstreamByKey = useMemo(() => downstreamCounts(visible), [visible])
+
+  // Only run the shared wall-clock tick while at least one visible card
+  // actually shows a run clock; the server's run_seconds/run_started_at
+  // stay authoritative.
+  const liveClock = useMemo(
+    () => visible.some((it) => it.status === 'running' && hasRunClock(it)),
+    [visible],
+  )
+
+  useEffect(() => {
+    if (!liveClock) return
+    setNow(Date.now())
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [liveClock])
 
   return (
     <section aria-label="工单总览" className="space-y-4">
@@ -110,8 +126,13 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
       {visible.length > 0 && (
         <ul className="space-y-2">
           {visible.map((it) => (
-            <li key={`${it.project}#${it.issue.id}`}>
-              <OpsItemCard item={it} items={visible} now={now} onOpen={onOpenIssue} />
+            <li key={itemKey(it)}>
+              <OpsItemCard
+                item={it}
+                downstream={downstreamByKey.get(itemKey(it)) ?? 0}
+                now={now}
+                onOpen={onOpenIssue}
+              />
             </li>
           ))}
         </ul>

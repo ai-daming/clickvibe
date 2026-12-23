@@ -1,10 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import OpsOverview from './components/ops/OpsOverview'
 import {
+  ACTIVE_MEMBER_LIMIT,
   activeMembers,
+  allActiveMembers,
   blockedKind,
   dependencyReason,
+  downstreamCount,
+  downstreamCounts,
   formatRunSeconds,
   hasRunClock,
   itemStatusLabel,
@@ -55,6 +59,7 @@ async function settle() {
 
 afterEach(() => {
   vi.useRealTimers()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
   localStorage.clear()
 })
@@ -151,6 +156,20 @@ describe('#677 card top two micro rows', () => {
     expect(within(c1).getByTestId('dependency-counts')).toHaveTextContent('↑1 ↓0')
     expect(within(c2).getByTestId('dependency-counts')).toHaveTextContent('↑0 ↓2')
     expect(within(c3).getByTestId('dependency-counts')).toHaveTextContent('↑1 ↓0')
+
+    // One-pass summary matches the per-item lookup, including self refs.
+    const selfRef = card({
+      project: 'demo',
+      issue: { id: '4', title: '自引用', body: '' },
+      status: 'blocked',
+      blocked_by: ['demo#4'],
+    })
+    const all = [first, second, third, selfRef]
+    const counts = downstreamCounts(all)
+    expect(counts.get('demo#2')).toBe(2)
+    expect(counts.get('demo#4')).toBeUndefined()
+    expect(downstreamCount(all, second)).toBe(2)
+    expect(downstreamCount(all, selfRef)).toBe(0)
   })
 })
 
@@ -441,9 +460,150 @@ describe('#677 Team progress caps and fallbacks', () => {
         ],
       },
     })
+    expect(ACTIVE_MEMBER_LIMIT).toBe(3)
+    expect(allActiveMembers(item).map((m) => m.id)).toEqual(['L', 'W1', 'W2', 'R'])
     expect(activeMembers(item).map((m) => m.id)).toEqual(['L', 'W1', 'W2'])
     expect(memberOverflow(item)).toBe(1)
     expect(activeMembers(card({ status: 'running' }))).toEqual([])
     expect(memberOverflow(card({ status: 'running', progress: rawProgress({ stage: '', pulse: '', needs_action: false, members: null }) }))).toBe(0)
+  })
+})
+
+describe('#677 overview memoized counts and clock gating', () => {
+  it('updates downstream counts and the live clock after project switch and refresh', async () => {
+    vi.useFakeTimers()
+    const base = new Date('2026-12-23T12:00:00Z')
+    vi.setSystemTime(base)
+
+    const initial = [
+      card({
+        project: 'demo',
+        issue: { id: '1', title: 'demo 依赖', body: '' },
+        status: 'running',
+        run_seconds: 1470,
+        run_started_at: new Date(base.getTime() - 30_000).toISOString(),
+        blocked_by: ['demo#2', 'other#4'],
+      }),
+      card({
+        project: 'demo',
+        issue: { id: '2', title: 'demo 基础', body: '' },
+        status: 'available',
+      }),
+      card({
+        project: 'other',
+        issue: { id: '4', title: 'other 运行', body: '' },
+        status: 'running',
+        run_seconds: 60,
+        run_started_at: new Date(base.getTime() - 5_000).toISOString(),
+      }),
+      card({
+        project: 'other',
+        issue: { id: '5', title: 'other 下游', body: '' },
+        status: 'available',
+        blocked_by: ['other#4'],
+      }),
+    ]
+    const refreshed = [
+      initial[0],
+      initial[1],
+      card({
+        project: 'other',
+        issue: { id: '4', title: 'other 运行', body: '' },
+        status: 'running',
+        run_seconds: 180,
+        run_started_at: new Date(base.getTime() - 5_000).toISOString(),
+      }),
+      card({
+        project: 'other',
+        issue: { id: '5', title: 'other 下游', body: '' },
+        status: 'available',
+      }),
+    ]
+    let isRefreshed = false
+    const fetchMock = vi.fn(async (path: string) => {
+      if (path.startsWith('/api/items')) {
+        // Even a filtered request may return the unfiltered body; the
+        // overview must count only the visible items it renders.
+        return jsonResponse(itemsResponse(isRefreshed ? refreshed : initial))
+      }
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const props = {
+      projects: ['demo', 'other'],
+      project: '',
+      onProjectChange: () => {},
+      onOpenIssue: () => {},
+    }
+    const { rerender } = render(<OpsOverview {...props} />)
+    await settle()
+
+    expect(within(screen.getByTestId('ops-item-demo-1')).getByTestId('dependency-counts')).toHaveTextContent('↑2 ↓0')
+    expect(within(screen.getByTestId('ops-item-demo-2')).getByTestId('dependency-counts')).toHaveTextContent('↑0 ↓1')
+    expect(within(screen.getByTestId('ops-item-other-4')).getByTestId('dependency-counts')).toHaveTextContent('↑0 ↓2')
+    expect(within(screen.getByTestId('ops-item-other-5')).getByTestId('dependency-counts')).toHaveTextContent('↑1 ↓0')
+    expect(within(screen.getByTestId('ops-item-other-4')).getByTestId('run-time')).toHaveTextContent('累计运行 1m')
+
+    await act(async () => {
+      vi.advanceTimersByTime(60_000)
+    })
+    expect(within(screen.getByTestId('ops-item-other-4')).getByTestId('run-time')).toHaveTextContent('累计运行 2m')
+
+    rerender(<OpsOverview {...props} project="other" />)
+    await settle()
+    expect(screen.queryByTestId('ops-item-demo-1')).toBeNull()
+    // demo#1 is outside the visible list, so other#4 now has one dependent.
+    expect(within(screen.getByTestId('ops-item-other-4')).getByTestId('dependency-counts')).toHaveTextContent('↑0 ↓1')
+    expect(within(screen.getByTestId('ops-item-other-5')).getByTestId('dependency-counts')).toHaveTextContent('↑1 ↓0')
+    expect(fetchMock).toHaveBeenLastCalledWith(expect.stringContaining('/api/items?project=other'), expect.anything())
+
+    isRefreshed = true
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await settle()
+    expect(within(screen.getByTestId('ops-item-other-4')).getByTestId('dependency-counts')).toHaveTextContent('↑0 ↓0')
+    expect(within(screen.getByTestId('ops-item-other-5')).getByTestId('dependency-counts')).toHaveTextContent('↑0 ↓0')
+    // 180s persisted + 65s elapsed since run_started_at at base+60s.
+    expect(within(screen.getByTestId('ops-item-other-4')).getByTestId('run-time')).toHaveTextContent('累计运行 4m')
+
+    await act(async () => {
+      vi.advanceTimersByTime(60_000)
+    })
+    expect(within(screen.getByTestId('ops-item-other-4')).getByTestId('run-time')).toHaveTextContent('累计运行 5m')
+  })
+
+  it('does not start the per-second tick when no visible card shows a run clock', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-23T12:00:00Z'))
+    const intervalSpy = vi.spyOn(window, 'setInterval')
+    const items = [
+      card({
+        project: 'demo',
+        issue: { id: '1', title: '等待', body: '' },
+        status: 'blocked',
+        waiting_for: ['demo#2'],
+        blocked_by: ['demo#2'],
+      }),
+      // Legacy running row with neither run_seconds nor run_started_at:
+      // its clock is hidden, so it must not keep the shared tick alive.
+      card({
+        project: 'demo',
+        issue: { id: '2', title: '旧运行记录', body: '' },
+        status: 'running',
+      }),
+    ]
+    const fetchMock = renderWith(items)
+    await settle()
+
+    expect(screen.getByTestId('ops-item-demo-1')).toBeInTheDocument()
+    const legacy = screen.getByTestId('ops-item-demo-2')
+    expect(within(legacy).getByTestId('dependency-counts')).toHaveTextContent('↑0 ↓1')
+    expect(within(legacy).queryByTestId('run-time')).toBeNull()
+    expect(intervalSpy).not.toHaveBeenCalled()
+
+    await act(async () => {
+      vi.advanceTimersByTime(10_000)
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(intervalSpy).not.toHaveBeenCalled()
   })
 })

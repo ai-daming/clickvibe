@@ -1,14 +1,12 @@
 import type { Item } from '../../api/types'
 import {
-  activeMembers,
+  ACTIVE_MEMBER_LIMIT,
+  allActiveMembers,
   blockedKind,
-  downstreamCount,
   formatRunSeconds,
   hasRunClock,
-  hiddenActiveMembers,
   itemStatusLabel,
   memberCapsuleText,
-  memberOverflow,
   memberTitle,
   runSecondsAt,
   stageText,
@@ -40,12 +38,12 @@ function badgeClass(it: Item): string {
 
 export default function OpsItemCard({
   item,
-  items,
+  downstream,
   now,
   onOpen,
 }: {
   item: Item
-  items: Item[]
+  downstream: number
   now: number
   onOpen: (project: string, issue: string) => void
 }) {
@@ -54,11 +52,12 @@ export default function OpsItemCard({
   const activeAt = typeof item.progress?.active_at === 'string' ? item.progress.active_at.trim() : ''
   const reason = stallLine(item)
   const branch = typeof item.pr?.branch === 'string' ? item.pr.branch.trim() : ''
-  const members = running ? activeMembers(item) : []
-  const overflow = running ? memberOverflow(item) : 0
-  const hidden = overflow > 0 ? hiddenActiveMembers(item) : []
+  const active = running ? allActiveMembers(item) : []
+  const members = active.slice(0, ACTIVE_MEMBER_LIMIT)
+  const overflow = Math.max(0, active.length - ACTIVE_MEMBER_LIMIT)
+  const hidden = active.slice(ACTIVE_MEMBER_LIMIT)
   const up = upstreamCount(item)
-  const down = downstreamCount(items, item)
+  const down = downstream
 
   return (
     <button

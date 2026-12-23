@@ -190,7 +190,11 @@ export interface MemberCapsule {
   elapsed: number
 }
 
-function activeMemberList(it: Item): MemberCapsule[] {
+export const ACTIVE_MEMBER_LIMIT = 3
+
+/** All active members (running / queued only), uncapped. Card rendering
+ *  builds this array once and slices it for capsules and overflow. */
+export function allActiveMembers(it: Item): MemberCapsule[] {
   const raw = it.progress?.members
   if (!Array.isArray(raw)) return []
   const out: MemberCapsule[] = []
@@ -215,17 +219,17 @@ function activeMemberList(it: Item): MemberCapsule[] {
 /** Active members (running / queued only), capped at the 3 visible capsules.
  *  Only ProgressSummary whitelisted member fields are read. */
 export function activeMembers(it: Item): MemberCapsule[] {
-  return activeMemberList(it).slice(0, 3)
+  return allActiveMembers(it).slice(0, ACTIVE_MEMBER_LIMIT)
 }
 
 /** Active members beyond the 3 visible capsules (`+N` overflow). */
 export function memberOverflow(it: Item): number {
-  return Math.max(0, activeMemberList(it).length - 3)
+  return Math.max(0, allActiveMembers(it).length - ACTIVE_MEMBER_LIMIT)
 }
 
 /** The hidden members represented by the `+N` overflow capsule. */
 export function hiddenActiveMembers(it: Item): MemberCapsule[] {
-  return activeMemberList(it).slice(3)
+  return allActiveMembers(it).slice(ACTIVE_MEMBER_LIMIT)
 }
 
 /** Visible capsule label: whitelisted role plus whitelisted activity; a
@@ -247,20 +251,33 @@ export function memberTitle(m: MemberCapsule): string {
 
 // ---- #677 dependency counts ----
 
+/** Stable project#issue identity for dependency reference counting. */
+export function itemKey(it: Item): string {
+  return `${it.project}#${it.issue.id}`
+}
+
 /** Upstream dependency count for the card header. */
 export function upstreamCount(it: Item): number {
   return dependencyRefs(it).length
 }
 
-/** How many other listed items depend on this one (downstream `↓` count),
- *  computed over the items the view can authoritatively see. */
-export function downstreamCount(items: Item[], it: Item): number {
-  const self = `${it.project}#${it.issue.id}`
-  let n = 0
+/** One pass over the visible items summarising downstream (`↓`) counts by
+ *  project#issue reference. The overview recomputes this only when the
+ *  visible list changes, never on the per-second run-clock tick. */
+export function downstreamCounts(items: Item[]): Map<string, number> {
+  const counts = new Map<string, number>()
   for (const other of items) {
-    if (other === it) continue
-    if (other.project === it.project && other.issue.id === it.issue.id) continue
-    if (dependencyRefs(other).includes(self)) n++
+    const self = itemKey(other)
+    for (const ref of dependencyRefs(other)) {
+      if (ref === self) continue
+      counts.set(ref, (counts.get(ref) ?? 0) + 1)
+    }
   }
-  return n
+  return counts
+}
+
+/** Single-item downstream lookup over the listed items (convenience wrapper
+ *  around the one-pass summary). */
+export function downstreamCount(items: Item[], it: Item): number {
+  return downstreamCounts(items).get(itemKey(it)) ?? 0
 }
