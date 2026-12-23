@@ -350,14 +350,18 @@ function readAudit(raw: unknown, report: ReportProblem): AuditPreservationView |
     report('审计待补记录列表格式异常')
   }
   const invalid = (label: string) => report(`审计${label}格式异常`)
+  function readAuditField<T>(value: unknown, check: (input: unknown) => input is T, label: string): T | undefined {
+    if (value === null) invalid(label)
+    return readField(value, check, label, invalid)
+  }
   return {
     pending: raw.pending,
     complete: raw.complete,
     gaps,
-    truncated: readField(raw.truncated, isBoolean, '待补截断状态', invalid),
-    unpreserved: readField(raw.unpreserved, isCount, '无法保全计数', invalid),
-    last_unpreserved: readField(raw.last_unpreserved, validAuditGap, '最近无法保全记录', invalid),
-    diagnostic: readField(raw.diagnostic, isString, '诊断', invalid),
+    truncated: readAuditField(raw.truncated, isBoolean, '待补截断状态'),
+    unpreserved: readAuditField(raw.unpreserved, isCount, '无法保全计数'),
+    last_unpreserved: readAuditField(raw.last_unpreserved, validAuditGap, '最近无法保全记录'),
+    diagnostic: readAuditField(raw.diagnostic, isString, '诊断'),
   }
 }
 

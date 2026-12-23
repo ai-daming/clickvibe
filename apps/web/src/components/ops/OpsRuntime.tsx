@@ -167,7 +167,7 @@ export default function OpsRuntime({
       {warnings.length > 0 && (
         <div role="alert" className="space-y-2 rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
           <div className="flex flex-wrap items-center gap-2">
-            <span>GET /api/status 部分状态不可用</span>
+            <span>GET /api/status {page.id === 'audit' ? '审计留证数据异常' : '部分状态不可用'}</span>
             <button
               type="button"
               onClick={() => void load()}
