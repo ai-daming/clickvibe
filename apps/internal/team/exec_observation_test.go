@@ -86,14 +86,16 @@ func TestNilTeamObservationAPIsAreSafe(t *testing.T) {
 // bounded redacted command, the result and started flag land, while version
 // facts stay absent because no pre-exec snapshot was read.
 func TestRunCheckEvidenceRecordsObservationNilJournal(t *testing.T) {
+	useSandboxStandinIfNestedDenied(t)
 	tm, _, _, repo := checkEvidenceFixture(t)
-	argv := []string{"sh", "-c", "exit 3", "check", "token=ghp_CheckSecretValue123"}
+	const marker = "nil-journal-check-ran"
+	argv := []string{"sh", "-c", `printf '%s' "$1"; exit 3`, "check", marker, "token=ghp_CheckSecretValue123"}
 	out, err := tm.runCheckEvidence(context.Background(), argv, repo, nil, checkEvidenceIdent(1), checkEvidenceMeta(2, "review", ""))
 	if err == nil {
 		t.Fatal("a nonzero check must still fail")
 	}
-	if !strings.Contains(out, "filler") && out != "" {
-		t.Fatalf("unexpected stdout: %q", out)
+	if out != marker {
+		t.Fatalf("check stdout = %q, want %q (error: %v)", out, marker, err)
 	}
 	snap := tm.execObservations()
 	if len(snap) != 1 {
@@ -130,6 +132,7 @@ func TestRunCheckEvidenceRecordsObservationNilJournal(t *testing.T) {
 // commit plus dirty state — and any named capture gaps carry into the
 // observation verbatim.
 func TestRunCheckEvidenceObservationCarriesVersionAndGaps(t *testing.T) {
+	useSandboxStandinIfNestedDenied(t)
 	tm, _, journal, repo := checkEvidenceFixture(t)
 	base := headSHA(t, repo)
 	if err := os.WriteFile(filepath.Join(repo, "dirty.txt"), []byte("dirty\n"), 0o644); err != nil {
@@ -157,6 +160,7 @@ func TestRunCheckEvidenceObservationCarriesVersionAndGaps(t *testing.T) {
 // The cv_exec producer records the same fact shape from its own finalized
 // report, under the tool entry, and stays safe with a nil journal.
 func TestRunExecEvidenceRecordsObservationNilJournal(t *testing.T) {
+	useSandboxStandinIfNestedDenied(t)
 	tm, _, _, repo := checkEvidenceFixture(t)
 	argv := []string{"sh", "-c", "printf hi"}
 	stdout, _, _, err := tm.runExecEvidence(context.Background(), argv, repo, nil, nil, checkEvidenceIdent(7), strings.Join(argv, " "), nil, nil)
@@ -188,6 +192,7 @@ func TestRunExecEvidenceRecordsObservationNilJournal(t *testing.T) {
 // A known-bad identity is a different known fact from an absent journal,
 // and both reach the handoff gaps without implying any archive happened.
 func TestRunCheckEvidenceObservationNamesUnusableIdentity(t *testing.T) {
+	useSandboxStandinIfNestedDenied(t)
 	tm, _, journal, repo := checkEvidenceFixture(t)
 	bad := checkEvidenceIdent(1)
 	bad.Member = ""
@@ -208,6 +213,7 @@ func TestRunCheckEvidenceObservationNamesUnusableIdentity(t *testing.T) {
 // observation without such a gap is not read as an archive success claim
 // beyond what the record actually shows.
 func TestRunCheckEvidenceObservationCarriesNoJournalGapWhenAttached(t *testing.T) {
+	useSandboxStandinIfNestedDenied(t)
 	tm, _, journal, repo := checkEvidenceFixture(t)
 	if _, err := tm.runCheckEvidence(context.Background(), []string{"sh", "-c", "exit 0"}, repo, journal, checkEvidenceIdent(1), checkEvidenceMeta(0, "checks", "")); err != nil {
 		t.Fatalf("clean command failed: %v", err)
