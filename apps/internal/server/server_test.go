@@ -198,10 +198,7 @@ func testRepo(t *testing.T) string {
 		// re-run the schema DDL, which is the dominant single cost of this
 		// package under -race. Seeding the initialized file lets the server
 		// take the cheap already-initialized schema path instead.
-		tmp, err := os.MkdirTemp("", "cv-index-template")
-		if err != nil {
-			t.Fatal(err)
-		}
+		tmp := t.TempDir()
 		db, err := openLogIndex(filepath.Join(tmp, logIndexDirName, logIndexDBName), true)
 		if err != nil {
 			t.Fatal(err)
@@ -212,7 +209,6 @@ func testRepo(t *testing.T) string {
 		if seed.indexInit, err = os.ReadFile(filepath.Join(tmp, logIndexDirName, logIndexDBName)); err != nil {
 			t.Fatal(err)
 		}
-		_ = os.RemoveAll(tmp)
 	})
 	if err := os.CopyFS(d, seed.files); err != nil {
 		t.Fatal(err)
