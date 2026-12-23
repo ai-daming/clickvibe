@@ -110,14 +110,14 @@ func (t *team) approvalBasis(ctx context.Context, cand string) (*protocol.Review
 		collected = true
 		pending = append([]protocol.EvidenceItem{}, items...)
 	}
-	reviewItems := reviewerLaunchItems(claim, launches)
-	if len(reviewItems) > 0 {
-		if !collected {
-			collected = true
-		}
-		pending = append(pending, reviewItems...)
-	}
+	// The reviewer launch identities only name the reviewer originals; the
+	// collected snapshot is what proves which delivery evidence the round
+	// must archive. Without a PendingEvidenceReader there is no snapshot to
+	// take, so Pending stays nil (uncollected) even when reviewer launches
+	// exist: listing the launches alone would present an uncollected
+	// snapshot as collected, and recovery rightly refuses such a basis.
 	if collected {
+		pending = append(pending, reviewerLaunchItems(claim, launches)...)
 		if pending == nil {
 			pending = []protocol.EvidenceItem{}
 		}
@@ -317,7 +317,10 @@ func (t *team) tryDeliveryRecovery(ctx context.Context) (protocol.Result, bool, 
 		if cerr != nil {
 			t.note("lead", fmt.Sprintf("Recovery could not verify current human feedback (%s); the Lead judges it before reuse.", protocol.Diagnostic(cerr.Error())))
 			feedbackChanged = true
-		} else if len(cs) > 0 && protocol.HumanFeedbackDigest(t.job.Issue.ID, cs) != basis.FeedbackHuman {
+		} else if protocol.HumanFeedbackDigest(t.job.Issue.ID, cs) != basis.FeedbackHuman {
+			// Comparing against the digest itself, not only when new comments
+			// exist: deleting every comment is a change to the feedback basis
+			// too, so it must reach the Lead instead of looking unchanged.
 			feedbackChanged = true
 		}
 	}

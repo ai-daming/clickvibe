@@ -44,6 +44,18 @@ func (s *pendingProgressSink) callCount() int {
 	return s.calls
 }
 
+// snapshotRecSink adds the PendingEvidenceReader seam to the recorded-review
+// sink for tests whose approval must record a collected snapshot; recSink
+// itself stays a producer without the seam, like a sink that skipped it.
+type snapshotRecSink struct {
+	*recSink
+	pending []p.EvidenceItem
+}
+
+func (s *snapshotRecSink) PendingEvidence(context.Context) ([]p.EvidenceItem, error) {
+	return append([]p.EvidenceItem{}, s.pending...), nil
+}
+
 func recoveryApproval(t *testing.T, job *p.Job, cand, base string) p.Review {
 	t.Helper()
 	feedback := p.HumanFeedbackDigest(job.Issue.ID, nil)
@@ -83,14 +95,15 @@ func TestApprovalRecordsVerifiableBasisAndPendingSnapshot(t *testing.T) {
 	reviewer := fakeModelIn(t, bin, "review", "test -f feature.txt", []string{
 		`{"name":"cv_approve","arguments":{"summary":"matches the plan"}}`,
 	})
-	sink := &recSink{memSink: memSink{repo: repo, artifactRoot: t.TempDir()}}
+	records := &recSink{memSink: memSink{repo: repo, artifactRoot: t.TempDir()}}
+	sink := &snapshotRecSink{recSink: records}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	res, err := Run(ctx, job, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}, dir, sink)
 	if err != nil || res.Status != "ready" {
 		t.Fatalf("Run: %v %+v kinds=%v", err, res, sink.kinds())
 	}
-	recs := rounds(sink)
+	recs := rounds(records)
 	if len(recs) != 1 || recs[0].Basis == nil {
 		t.Fatalf("approval did not record its basis: %+v", recs)
 	}
@@ -119,7 +132,7 @@ func TestApprovalRecordsVerifiableBasisAndPendingSnapshot(t *testing.T) {
 		}
 	}
 	found := false
-	for _, e := range eventsOfKind(t, &sink.memSink, p.JournalKind) {
+	for _, e := range eventsOfKind(t, &records.memSink, p.JournalKind) {
 		if e.Agent != "review" {
 			continue
 		}
@@ -129,6 +142,39 @@ func TestApprovalRecordsVerifiableBasisAndPendingSnapshot(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("basis pending lacks the reviewer launch summary anchor: pending=%+v events=%v", basis.Pending, sink.kinds())
+	}
+}
+
+func TestApprovalBasisWithoutPendingReaderLeavesSnapshotUncollected(t *testing.T) {
+	repo, bin, dir := parallelFixture(t)
+	base := headSHA(t, repo)
+	job := baseJob(repo)
+	job.Base, job.Digest, job.Branch = base, p.Digest(job.Issue), "clickvibe/no-pending-reader"
+	lead := fakeModelIn(t, bin, "lead", "", []string{
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"add feature"}]}}`,
+		`{"name":"cv_review","arguments":{}}`,
+	})
+	worker := fakeModelIn(t, bin, "w", "echo feature > feature.txt", []string{
+		`{"name":"cv_done","arguments":{"summary":"implemented"}}`,
+	})
+	reviewer := fakeModelIn(t, bin, "review", "test -f feature.txt", []string{
+		`{"name":"cv_approve","arguments":{"summary":"matches the plan"}}`,
+	})
+	// recSink has no PendingEvidenceReader; the reviewer launch identities
+	// exist, but that alone must not produce a collected snapshot.
+	sink := &recSink{memSink: memSink{repo: repo, artifactRoot: t.TempDir()}}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	res, err := Run(ctx, job, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}, dir, sink)
+	if err != nil || res.Status != "ready" {
+		t.Fatalf("Run: %v %+v kinds=%v", err, res, sink.kinds())
+	}
+	recs := rounds(sink)
+	if len(recs) != 1 || recs[0].Basis == nil {
+		t.Fatalf("approval did not record its basis: %+v", recs)
+	}
+	if recs[0].Basis.Pending != nil {
+		t.Fatalf("uncollected snapshot was disguised as collected: pending=%+v", recs[0].Basis.Pending)
 	}
 }
 
@@ -413,6 +459,31 @@ func TestRecoveryRejectsLegacyApprovalWithoutBasis(t *testing.T) {
 	}
 }
 
+func TestRecoveryRejectsApprovalWithoutCollectedSnapshot(t *testing.T) {
+	repo, bin, dir := progressTeamFixture(t)
+	base := headSHA(t, repo)
+	job := reclaimJob(repo, base)
+	cand := commitFiles(t, repo, base, "reviewed", map[string]string{"feature.txt": "reviewed\n"})
+	rec := recoveryApproval(t, &job, cand, base)
+	rec.Basis.Pending = nil // no PendingEvidenceReader collected a snapshot
+	job.Rounds = []p.Review{rec}
+	job.Recovery = &p.DeliveryRecovery{Head: cand}
+	job, sink := reclaimInput(t, repo, job, p.ProgressCommitMeta{
+		Start: base, Base: base, Candidate: cand, Digest: job.Digest,
+	})
+	lead := fakeModelIn(t, bin, "lead", "", []string{
+		`{"name":"cv_needs_input","arguments":{"summary":"uncollected approval needs fresh review"}}`,
+	})
+	res, err := Run(t.Context(), job, p.Models{Lead: lead, TimeoutSeconds: 30}, dir, sink)
+	assertAsked(t, sink.memSink, res, err, "uncollected approval needs fresh review")
+	if hasPublish(sink.memSink) {
+		t.Fatalf("approval without a collected snapshot was reused: %v", sink.kinds())
+	}
+	if !sink.hasEvent("note", "mandatory-evidence snapshot is not verifiable") {
+		t.Fatalf("Lead did not receive the uncollected-snapshot diagnosis: %v", sink.kinds())
+	}
+}
+
 func TestRecoveryMissingWithEmptyLocalPendingStillFails(t *testing.T) {
 	repo, _, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
@@ -490,6 +561,50 @@ func TestRecoveryFeedbackChangedWithMissingEvidenceCarryFails(t *testing.T) {
 	}
 }
 
+func TestRecoveryDetectsAllFeedbackDeleted(t *testing.T) {
+	repo, bin, dir := progressTeamFixture(t)
+	base := headSHA(t, repo)
+	job := reclaimJob(repo, base)
+	cand := commitFiles(t, repo, base, "reviewed candidate", map[string]string{"feature.txt": "reviewed\n"})
+	initial := []p.Comment{{ID: "c-user-1", Role: "user", Author: "pm", Text: "freed disk space, continue"}}
+	job.FeedbackHuman = p.HumanFeedbackDigest(job.Issue.ID, initial)
+	rec := recoveryApproval(t, &job, cand, base)
+	job.Rounds = []p.Review{rec}
+	job.Recovery = &p.DeliveryRecovery{Head: cand}
+	job, sink := reclaimInput(t, repo, job, p.ProgressCommitMeta{
+		Start: base, Base: base, Candidate: cand, Digest: job.Digest,
+	})
+	// The comment thread existed at claim time, then every comment was
+	// deleted before recovery reads the channel.
+	sink.comments = append([]p.Comment(nil), initial...)
+	cleared := false
+	sink.onRead = func(int) {
+		if !cleared {
+			sink.comments = nil
+			cleared = true
+		}
+	}
+	lead := fakeModelIn(t, bin, "lead", "", []string{
+		`{"name":"cv_review","arguments":{"carry":true}}`,
+	})
+	res, err := Run(t.Context(), job, p.Models{Lead: lead, TimeoutSeconds: 30}, dir, sink)
+	if err != nil || res.Status != "ready" || res.Head != cand {
+		t.Fatalf("deleted feedback judged by Lead: %v %+v", err, res)
+	}
+	if !sink.hasEvent("note", "human feedback changed") {
+		t.Fatalf("deleting all feedback did not reach the Lead as a change: %v", sink.kinds())
+	}
+	if n := modelTurns(sink.memSink, "lead"); n != 1 {
+		t.Fatalf("Lead must judge the deletion before reuse, got %d Lead turns", n)
+	}
+	if len(sink.reviewRounds) != 0 {
+		t.Fatalf("Lead carry must not add a review round: %+v", sink.reviewRounds)
+	}
+	if !sink.hasEvent("note", "Carried the standing approval") {
+		t.Fatalf("Lead carry did not publish the standing approval: %v", sink.kinds())
+	}
+}
+
 func TestApprovalBasisExcludesUnreadFeedbackArrivingDuringReview(t *testing.T) {
 	repo, bin, dir := parallelFixture(t)
 	base := headSHA(t, repo)
@@ -562,14 +677,15 @@ func TestApprovalPendingCoversParallelReviewerLaunches(t *testing.T) {
 			{ID: "s2", Model: s2},
 		},
 	}
-	sink := &recSink{memSink: memSink{repo: repo, artifactRoot: t.TempDir()}}
+	records := &recSink{memSink: memSink{repo: repo, artifactRoot: t.TempDir()}}
+	sink := &snapshotRecSink{recSink: records}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	res, err := Run(ctx, job, models, dir, sink)
 	if err != nil || res.Status != "ready" {
 		t.Fatalf("parallel review run: %v %+v kinds=%v", err, res, sink.kinds())
 	}
-	recs := rounds(sink)
+	recs := rounds(records)
 	if len(recs) == 0 {
 		t.Fatal("no approvals recorded")
 	}
@@ -588,7 +704,7 @@ func TestApprovalPendingCoversParallelReviewerLaunches(t *testing.T) {
 		}
 		for _, member := range []string{"r1", "r2"} {
 			found := false
-			for _, e := range eventsOfKind(t, &sink.memSink, p.JournalKind) {
+			for _, e := range eventsOfKind(t, &records.memSink, p.JournalKind) {
 				if e.Agent == member && refs[p.ArchiveEventID(job.Claim, e.ID)] {
 					found = true
 				}
