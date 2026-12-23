@@ -141,7 +141,7 @@ export default function OpsRuntime({ lockedProject, project }: OpsViewProps) {
       {!status && error && <p className="text-sm text-inkMuted">未显示运行态数据，可点击重试。</p>}
       {status && (lockedProject ? (
         <>
-          <ProjectQueue project={selected}>
+          <ProjectQueue project={selected} projectName={project}>
             {selected && <QueueRows entries={selected.queue} />}
           </ProjectQueue>
           <p className="text-xs text-inkMuted" data-testid="runtime-meta">{meta}</p>
