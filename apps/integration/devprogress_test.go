@@ -1,12 +1,10 @@
 package integration
 
-// Cross-Runner development-progress regressions for #689: an already
-// integrated candidate is saved as development progress the moment the
-// integration succeeds (via cv_integrate or the direct cv_review path),
-// before checks and Reviewer. Any later interruption — model failure,
-// timeout, formal changes, machine switch — lets the next Runner resume
-// from the saved candidate under an ordinary claim, without touching the
-// formal task branch, Job.Head, the Handoff or the delivery record.
+// Cross-Runner development-progress regressions for #689 and #803.
+// The Worker handback is saved before Lead integration. Adoption saves the
+// integrated candidate through cv_integrate or the direct cv_review path.
+// A later interruption lets the next Runner resume an ordinary claim from
+// that candidate, leaving the formal head and approval state intact.
 //
 // Every test drives the real Server, Runner and Team entry points
 // (node.Serve with team.Run), real Git and deterministic model CLIs. The
@@ -20,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -27,6 +26,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -83,12 +84,39 @@ func progressPartUpload(t *testing.T, body []byte, contentType string) (p.Progre
 // serveCaptureProgress starts the desk behind a proxy that records every
 // progress upload on the existing bundle endpoint without changing its
 // behaviour. The returned func snapshots the uploads recorded so far.
-func serveCaptureProgress(t *testing.T, desk *server.Server) (*httptest.Server, func() []progressUploadRecord) {
+func serveCaptureProgress(t *testing.T, desk *server.Server, legacy bool) (*httptest.Server, func() []progressUploadRecord) {
 	t.Helper()
 	handler := desk.Handler("secret", "admin", "test", http.NotFoundHandler())
 	var mu sync.Mutex
 	var uploads []progressUploadRecord
+	changed := make(chan struct{})
 	proxy := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if n, ok := strings.CutPrefix(r.URL.Path, "/fixture/progress/"); ok {
+			want, err := strconv.Atoi(n)
+			if err != nil || want < 1 {
+				http.Error(w, "invalid fixture progress count", http.StatusBadRequest)
+				return
+			}
+			for {
+				mu.Lock()
+				if len(uploads) >= want {
+					status := uploads[want-1].status
+					mu.Unlock()
+					w.WriteHeader(status)
+					return
+				}
+				next := changed
+				mu.Unlock()
+				select {
+				case <-next:
+				case <-r.Context().Done():
+					return
+				}
+			}
+		}
+		if legacy && r.URL.Path == "/api/v1/exec/claim" {
+			r.Header.Del(p.ProgressCapabilityHeader)
+		}
 		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/exec/"+p.ExecBundlePath {
 			b, err := io.ReadAll(r.Body)
 			if err == nil {
@@ -101,11 +129,13 @@ func serveCaptureProgress(t *testing.T, desk *server.Server) (*httptest.Server, 
 							w.Header().Add(k, v)
 						}
 					}
-					w.WriteHeader(rec.Code)
-					_, _ = w.Write(rec.Body.Bytes())
 					mu.Lock()
 					uploads = append(uploads, progressUploadRecord{upload: up, status: rec.Code})
+					close(changed)
+					changed = make(chan struct{})
 					mu.Unlock()
+					w.WriteHeader(rec.Code)
+					_, _ = w.Write(rec.Body.Bytes())
 					return
 				}
 				r.Body = io.NopCloser(bytes.NewReader(b))
@@ -201,93 +231,60 @@ func devProgressIssueRef(t *testing.T, issueID string) string {
 	return ref
 }
 
-// devProgressTip reads the progress ref for the issue and verifies the
-// internal commit's gates: empty tree, single real-candidate parent whose
-// own message is a code commit, parseable metadata. It returns the commit
-// OID (the confirmed Version) and its metadata.
-func devProgressTip(t *testing.T, pr p.Project, issueID string) (string, p.ProgressCommitMeta) {
+// devProgressMeta verifies the accepted Git object independently of its
+// HTTP summary. Pending Worker heads are direct parents until adoption.
+func devProgressMeta(t *testing.T, pr p.Project, version string) p.ProgressCommitMeta {
 	t.Helper()
-	ref := devProgressIssueRef(t, issueID)
-	out, err := gitE(t, pr.Path, "rev-parse", "--verify", ref)
-	if err != nil {
-		t.Fatalf("progress ref %s absent: %v", ref, err)
+	if tree := git(t, pr.Path, "rev-parse", version+"^{tree}"); tree != p.EmptyTreeOID {
+		t.Fatalf("internal progress commit %s carries tree %s, want the empty tree", version, tree)
 	}
-	tip := strings.TrimSpace(out)
-	if tree := git(t, pr.Path, "rev-parse", tip+"^{tree}"); tree != p.EmptyTreeOID {
-		t.Fatalf("internal progress commit %s carries tree %s, want the empty tree", tip, tree)
-	}
-	parent := git(t, pr.Path, "rev-parse", tip+"^")
-	msg := git(t, pr.Path, "log", "-1", "--format=%B", tip)
+	msg := git(t, pr.Path, "show", "-s", "--format=%B", version)
 	meta, ok := p.ParseProgressCommitMessage(msg)
 	if !ok {
-		t.Fatalf("internal progress commit %s message is not progress metadata: %q", tip, msg)
-	}
-	if meta.Candidate != parent {
-		t.Fatalf("internal progress commit parent = %s, want the candidate %s", parent, meta.Candidate)
+		t.Fatalf("internal progress commit %s message is not progress metadata: %q", version, msg)
 	}
 	if err := p.ProgressCommitMetaValid(meta); err != nil {
 		t.Fatalf("invalid progress commit metadata: %v", err)
 	}
-	if meta.Target != "" {
-		t.Fatalf("internal progress commit records Target %s, want it left empty this wave", meta.Target)
+	for _, parent := range meta.Parents() {
+		codeMsg := git(t, pr.Path, "show", "-s", "--format=%B", parent)
+		if strings.HasPrefix(codeMsg, p.ProgressMessageType) {
+			t.Fatalf("progress parent %s is itself an internal progress commit", parent)
+		}
 	}
-	codeMsg := git(t, pr.Path, "log", "-1", "--format=%B", parent)
-	if strings.HasPrefix(strings.TrimSpace(codeMsg), p.ProgressMessageType) {
-		t.Fatalf("candidate %s is itself an internal progress commit; history must stay the project's real history", parent)
+	parents := strings.Fields(git(t, pr.Path, "show", "-s", "--format=%P", version))
+	if !slices.Equal(parents, meta.Parents()) {
+		t.Fatalf("progress %s parents = %v, want %v", version, parents, meta.Parents())
 	}
-	return tip, meta
+	return meta
 }
 
-// devProgressAbsent asserts no development progress exists for the issue.
+func assertProgressRef(t *testing.T, pr p.Project, ref, version string) {
+	t.Helper()
+	if got := git(t, pr.Path, "rev-parse", "--verify", ref); got != version {
+		t.Fatalf("progress ref %s = %s, want %s", ref, got, version)
+	}
+}
+
 func devProgressAbsent(t *testing.T, pr p.Project, issueID string) {
 	t.Helper()
 	ref := devProgressIssueRef(t, issueID)
 	if _, err := gitE(t, pr.Path, "rev-parse", "--verify", ref); err == nil {
-		t.Fatalf("progress ref %s exists although no candidate was integrated", ref)
+		t.Fatalf("unexpected progress ref %s", ref)
 	}
 }
 
-// devProgressSources asserts the recorded contribution sources carry this
-// round's real contributions: at least one and at most
-// protocol.ProgressMaxSources entries, each a unique full OID and an
-// ancestor of the candidate, and every one of this round's worker commits
-// (the non-merge "task: worker" commits between the recorded base and the
-// candidate) included. Sources are not required to equal the whole
-// base..candidate range: commits the candidate may have picked up from a
-// historical PR or the Lead's alignment merge are not forced into the
-// list, and a contribution range wider than the bound is the producer's
-// truncation, not an error.
-func devProgressSources(t *testing.T, pr p.Project, base, candidate string, sources []string) {
+func assertProgressAncestor(t *testing.T, pr p.Project, ancestor, descendant string) {
 	t.Helper()
-	if _, err := gitE(t, pr.Path, "merge-base", "--is-ancestor", base, candidate); err != nil {
-		t.Fatalf("candidate %s does not descend from recorded base %s: %v", candidate, base, err)
+	if out, err := gitE(t, pr.Path, "merge-base", "--is-ancestor", ancestor, descendant); err != nil {
+		t.Fatalf("%s is not an ancestor of %s: %v %s", ancestor, descendant, err, out)
 	}
-	if len(sources) == 0 || len(sources) > p.ProgressMaxSources {
-		t.Fatalf("progress has %d sources, outside the 1..%d bound", len(sources), p.ProgressMaxSources)
-	}
-	seen := make(map[string]bool, len(sources))
-	for _, s := range sources {
-		if !p.GitOID(s) {
-			t.Fatalf("progress source %q is not a full commit OID", s)
-		}
-		if seen[s] {
-			t.Fatalf("progress source %s is recorded twice", s)
-		}
-		seen[s] = true
-		if _, err := gitE(t, pr.Path, "merge-base", "--is-ancestor", s, candidate); err != nil {
-			t.Fatalf("progress source %s is not an ancestor of candidate %s: %v", s, candidate, err)
-		}
-	}
-	round := strings.Fields(git(t, pr.Path, "rev-list", "--no-merges", "--fixed-strings",
-		"--grep", "task: worker", base+".."+candidate))
-	if len(round) == 0 {
-		t.Fatalf("no worker commits between recorded base %s and candidate %s", base, candidate)
-	}
-	for _, c := range round {
-		if !seen[c] {
-			t.Fatalf("this round's worker commit %s is missing from the progress sources %v", c, sources)
-		}
-	}
+}
+
+// waitForProgress gives the handback its own observable upload before
+// letting the Lead adopt it. The product is free to coalesce pending saves.
+func waitForProgress(httpd *httptest.Server, n int) string {
+	return fmt.Sprintf("curl -fsS --noproxy '*' --max-time 15 %s/fixture/progress/%d >/dev/null", httpd.URL, n)
 }
 
 // resumeAfterInterrupt requeues the issue after an interrupted claim. The
@@ -344,7 +341,7 @@ func readLeadFile(t *testing.T, runtime, claim, name string) string {
 // turn is handed back, so the turn that requests it ends without reading
 // HEAD (an earlier same-turn read recorded the pre-merge head) and the
 // next turn records the integrated candidate before interrupting.
-func integrateThenInterruptModels(t *testing.T, bin string) p.Models {
+func integrateThenInterruptModels(t *testing.T, bin, beforeIntegration string) p.Models {
 	t.Helper()
 	leadPre := `
 call() { curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "$1" "$CLICKVIBE_MCP" >/dev/null || exit 24; }
@@ -357,6 +354,7 @@ if [ -f "$TMPDIR/assigned" ]; then
     exit 25
   fi
   if [ -f "$TMPDIR/waited" ]; then
+    ` + beforeIntegration + `
     touch "$TMPDIR/integrated"
     call '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cv_integrate","arguments":{}}}' || exit 24
     exit 0
@@ -369,32 +367,17 @@ fi
 	return reviewRunnerModels(t, bin, leadPre, "printf integrated > feature.txt\n", "unexpected approval")
 }
 
-// resumeCheckModels builds models whose Lead verifies, on its first turn
-// after the workers, that the resumed workspace carries the saved
-// candidate's files (check must exit nonzero otherwise and may capture
-// git rev-parse HEAD), then stops with a fixture marker.
+// resumeCheckModels checks the restored Lead checkout on its first turn.
+// Deliberate failures make a new, read-only claim stop at a known point.
 func resumeCheckModels(t *testing.T, bin, check, marker string) p.Models {
 	t.Helper()
 	lead := fake(t, bin, "lead", `cat >/dev/null
-call() { curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "$1" "$CLICKVIBE_MCP" >/dev/null || exit 23; }
-if [ -f "$TMPDIR/assigned" ]; then
-  `+check+` || exit 26
-  echo '`+marker+`' >&2
-  exit 27
-fi
-touch "$TMPDIR/assigned"
-call '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_assign","arguments":{"assignments":[{"id":"worker","task":"verify resumed progress"}],"spec":"resume from saved progress"}}}'
+`+check+` || exit 26
+echo '`+marker+`' >&2
+exit 27
 `)
-	// The worker signals completion through the same tool the real flow
-	// uses, so the Lead's cv_wait returns deterministically instead of the
-	// fixture riding out the model timeout.
-	worker := fake(t, bin, "worker", `cat >/dev/null
-curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_done","arguments":{"summary":"verified"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
-`)
-	reviewer := fake(t, bin, "reviewer", `cat >/dev/null
-curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_approve","arguments":{"summary":"unexpected approval"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
-`)
-	return p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}
+	unexpected := fake(t, bin, "unexpected", "echo 'read-only claim invoked a Worker or Reviewer' >&2\nexit 28\n")
+	return p.Models{Lead: lead, Worker: unexpected, Reviewer: unexpected, TimeoutSeconds: 30}
 }
 
 // advanceTarget commits a new upstream file on the target branch and
@@ -466,59 +449,89 @@ func verifyDeliveredContent(t *testing.T, pr p.Project, issue, archive, branch, 
 	}
 }
 
-// assertJobProgress asserts the resumed claim carries the saved progress
-// block and nothing else: no synthesized approval, no upload-only fields.
-func assertJobProgress(t *testing.T, job p.Job, ref, candidate, savedBase, digest, version string) {
+func assertProgressSummary(t *testing.T, got *p.JobProgress, ref, version, expect string, meta p.ProgressCommitMeta) {
 	t.Helper()
-	got := job.Progress
 	if got == nil {
-		t.Fatal("claim carries no Job.Progress although a candidate was saved")
-	}
-	if got.Ref != ref {
-		t.Fatalf("Progress.Ref = %q, want %q", got.Ref, ref)
-	}
-	if got.Candidate != candidate {
-		t.Fatalf("Progress.Candidate = %q, want the saved candidate %q", got.Candidate, candidate)
-	}
-	if got.Base != savedBase {
-		t.Fatalf("Progress.Base = %q, want the integration target %q", got.Base, savedBase)
-	}
-	if got.Target != "" {
-		t.Fatalf("Progress.Target = %q, want it left empty this wave", got.Target)
-	}
-	if got.Digest != digest {
-		t.Fatalf("Progress.Digest = %q, want the issue digest %q", got.Digest, digest)
-	}
-	if got.Version != version {
-		t.Fatalf("Progress.Version = %q, want the confirmed tip %q", got.Version, version)
-	}
-	if got.Expect != "" {
-		t.Fatalf("Progress.Expect = %q on the claim side, want it reserved for uploads", got.Expect)
+		t.Fatal("missing progress block")
 	}
 	if err := got.Valid(); err != nil {
-		t.Fatalf("claimed progress block is invalid: %v", err)
+		t.Fatalf("invalid progress block: %v", err)
 	}
-	if job.Handoff != nil {
-		t.Fatalf("progress synthesized a Handoff: %+v — progress never grants approval", job.Handoff)
+	if got.Ref != ref || got.Version != version || got.Expect != expect ||
+		got.Start != meta.Start || got.Candidate != meta.Candidate || got.Base != meta.Base ||
+		got.Digest != meta.Digest || got.Target != "" || len(got.Sources) != 0 {
+		t.Fatalf("progress = %+v, want Ref=%s Version=%s Expect=%q and metadata %+v", got, ref, version, expect, meta)
 	}
 }
 
-// assertProgressUpload asserts one captured upload matches the repo facts.
-func assertProgressUpload(t *testing.T, rec progressUploadRecord, ref, candidate, savedBase, digest, version, expect string) {
+func assertJobProgress(t *testing.T, job p.Job, ref, version string, meta p.ProgressCommitMeta) {
 	t.Helper()
-	if rec.status != http.StatusOK {
-		t.Fatalf("progress upload answered %d, want 200", rec.status)
+	if job.ProgressFormat != p.ProgressFormatV2 {
+		t.Fatalf("claim progress format = %q, want v2", job.ProgressFormat)
 	}
-	up := rec.upload
-	if err := up.Progress.Valid(); err != nil {
-		t.Fatalf("uploaded progress invalid: %v", err)
+	assertProgressSummary(t, job.Progress, ref, version, "", meta)
+	if job.Handoff != nil {
+		t.Fatalf("progress synthesized a formal Handoff: %+v", job.Handoff)
 	}
-	if up.Progress.Ref != ref || up.Progress.Candidate != candidate ||
-		up.Progress.Base != savedBase || up.Progress.Digest != digest ||
-		up.Progress.Version != version || up.Progress.Expect != expect || up.Progress.Target != "" {
-		t.Fatalf("uploaded progress = %+v, want Ref=%s Candidate=%s Base=%s Digest=%s Version=%s Expect=%q Target=",
-			up.Progress, ref, candidate, savedBase, digest, version, expect)
+}
+
+// assertProgressRound follows the two real v2 commits for one Worker
+// delegation. Both save the same Worker head, with adoption binding it to
+// the actual integrated candidate. The initial CAS expectation is empty
+// or the preceding claim's confirmed version.
+func assertProgressRound(t *testing.T, pr p.Project, records []progressUploadRecord, job p.Job,
+	start, priorCandidate, candidate, digest, expect, content string, priorWorkers []p.ProgressWorker,
+) (string, p.ProgressCommitMeta) {
+	t.Helper()
+	if job.ProgressFormat != p.ProgressFormatV2 {
+		t.Fatalf("initial claim progress format = %q, want v2", job.ProgressFormat)
 	}
+	if len(records) != 2 {
+		t.Fatalf("got %d progress uploads, want Worker handback and candidate adoption", len(records))
+	}
+	ref := devProgressIssueRef(t, job.Issue.ID)
+	workerCommits := strings.Fields(git(t, pr.Path, "rev-list", "--no-merges", "--fixed-strings",
+		"--grep", "task: worker", start+".."+candidate))
+	if len(workerCommits) != 1 {
+		t.Fatalf("worker commits from %s to %s = %v, want exactly one", start, candidate, workerCommits)
+	}
+	worker := p.ProgressWorker{
+		Session: p.RunSession(job.Claim), Member: "worker", Delegation: 1,
+		Start: start, Head: workerCommits[0], HandedBack: true,
+	}
+	assertProgressAncestor(t, pr, job.Base, start)
+	assertProgressAncestor(t, pr, start, worker.Head)
+	assertProgressAncestor(t, pr, worker.Head, candidate)
+	for _, head := range []string{worker.Head, candidate} {
+		if got := git(t, pr.Path, "show", head+":feature.txt"); got != content {
+			t.Fatalf("%s:feature.txt = %q, want %q", head, got, content)
+		}
+	}
+	var version string
+	var meta p.ProgressCommitMeta
+	for i, rec := range records {
+		if rec.status != http.StatusOK {
+			t.Fatalf("progress upload %d answered %d, want 200: %+v", i+1, rec.status, rec.upload.Progress)
+		}
+		want := p.ProgressCommitMeta{Start: start, Candidate: priorCandidate, Base: job.Base, Digest: digest}
+		if i == 1 {
+			worker.AdoptedBy = candidate
+			want.Candidate = candidate
+		}
+		want.Workers = append(slices.Clone(priorWorkers), worker)
+		version = rec.upload.Progress.Version
+		if version == expect {
+			t.Fatalf("progress upload %d reused preceding version %s", i+1, expect)
+		}
+		assertProgressSummary(t, &rec.upload.Progress, ref, version, expect, want)
+		meta = devProgressMeta(t, pr, version)
+		if meta.Start != want.Start || meta.Candidate != want.Candidate || meta.Base != want.Base ||
+			meta.Digest != want.Digest || meta.Target != "" || !slices.Equal(meta.Workers, want.Workers) {
+			t.Fatalf("progress metadata at %s = %+v, want %+v", version, meta, want)
+		}
+		expect = version
+	}
+	return version, meta
 }
 
 // TestDevProgressResumesIntegratedCandidateOnFreshRunner covers the first
@@ -536,12 +549,12 @@ func TestDevProgressResumesIntegratedCandidateOnFreshRunner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	httpd, uploads := serveCaptureProgress(t, desk)
+	httpd, uploads := serveCaptureProgress(t, desk, false)
 	defer httpd.Close()
 
 	oldRuntime := t.TempDir()
 	oldCap := &progressTeamCapture{}
-	cfg := node.Config{Server: httpd.URL, Runtime: oldRuntime, Capacity: 1, PollSeconds: 1, Models: integrateThenInterruptModels(t, t.TempDir())}
+	cfg := node.Config{Server: httpd.URL, Runtime: oldRuntime, Capacity: 1, PollSeconds: 1, Models: integrateThenInterruptModels(t, t.TempDir(), waitForProgress(httpd, 1))}
 	if err := node.Serve(ctx, cfg, "secret", "", true, oldCap.run); err == nil ||
 		!strings.Contains(err.Error(), "fixture interrupted after integration") {
 		t.Fatalf("original failure did not surface after integration: %v", err)
@@ -557,19 +570,9 @@ func TestDevProgressResumesIntegratedCandidateOnFreshRunner(t *testing.T) {
 	}
 
 	ref := devProgressIssueRef(t, issue.ID)
-	tip, meta := devProgressTip(t, project, issue.ID)
-	devProgressSources(t, project, oldJob.Base, candidate, meta.Sources)
-	if meta.Base != oldJob.Base || meta.Digest != oldJob.Digest || meta.Candidate != candidate {
-		t.Fatalf("progress metadata = %+v, want Base=%s Digest=%s Candidate=%s",
-			meta, oldJob.Base, oldJob.Digest, candidate)
-	}
+	tip, meta := assertProgressRound(t, project, uploads(), oldJob, oldJob.Base, "", candidate, oldJob.Digest, "", "integrated", nil)
+	assertProgressRef(t, project, ref, tip)
 	assertFormalUntouched(t, project, oldJob.Branch, candidate)
-
-	got := uploads()
-	if len(got) != 1 {
-		t.Fatalf("captured %d progress uploads, want exactly the one save", len(got))
-	}
-	assertProgressUpload(t, got[0], ref, candidate, oldJob.Base, oldJob.Digest, tip, "")
 
 	// The next Runner starts on an empty machine and an advanced target.
 	newBase := advanceTarget(t, project)
@@ -588,7 +591,7 @@ func TestDevProgressResumesIntegratedCandidateOnFreshRunner(t *testing.T) {
 		t.Fatalf("new claim did not resume with an empty formal head and the current target: Claim=%s Head=%q Base=%q, want %q Base=%q; Runner: %v",
 			job.Claim, job.Head, job.Base, oldJob.Claim, newBase, err)
 	}
-	assertJobProgress(t, job, ref, candidate, oldJob.Base, oldJob.Digest, tip)
+	assertJobProgress(t, job, ref, tip, meta)
 	if err == nil || !strings.Contains(err.Error(), resumedMarker) {
 		t.Fatalf("new Team did not start from the saved code and current target: %v", err)
 	}
@@ -603,11 +606,9 @@ func TestDevProgressResumesIntegratedCandidateOnFreshRunner(t *testing.T) {
 		t.Fatalf("resumed Lead alignment proof = %v, want a HEAD distinct from candidate %s whose merge-bases with it and target %s are exactly those two sides", proof, candidate, newBase)
 	}
 	assertFormalUntouched(t, project, oldJob.Branch, candidate)
-	if tip2, _ := devProgressTip(t, project, issue.ID); tip2 != tip {
-		t.Fatalf("resumption moved the progress ref to %s, want %s untouched", tip2, tip)
-	}
-	if got := uploads(); len(got) != 1 {
-		t.Fatalf("resumption uploaded progress %d more times without a new integration", len(got)-1)
+	assertProgressRef(t, project, ref, tip)
+	if got := uploads(); len(got) != 2 {
+		t.Fatalf("read-only resumption added %d unexpected progress uploads", len(got)-2)
 	}
 }
 
@@ -626,12 +627,12 @@ func TestDevProgressKeepsExistingPRHead(t *testing.T) {
 		t.Fatal(err)
 	}
 	desk, branch, prHead := seedFormalHead(t, desk, ctx, project, archive)
-	httpd, uploads := serveCaptureProgress(t, desk)
+	httpd, uploads := serveCaptureProgress(t, desk, false)
 	defer httpd.Close()
 
 	oldRuntime := t.TempDir()
 	oldCap := &progressTeamCapture{}
-	cfg := node.Config{Server: httpd.URL, Runtime: oldRuntime, Capacity: 1, PollSeconds: 1, Models: integrateThenInterruptModels(t, t.TempDir())}
+	cfg := node.Config{Server: httpd.URL, Runtime: oldRuntime, Capacity: 1, PollSeconds: 1, Models: integrateThenInterruptModels(t, t.TempDir(), waitForProgress(httpd, 1))}
 	err = node.Serve(ctx, cfg, "secret", "", true, oldCap.run)
 	resumeAfterInterrupt(t, desk, ctx, project, issue.ID, "fixture interrupted after integration", err)
 	oldJob := oldCap.last(t)
@@ -642,27 +643,22 @@ func TestDevProgressKeepsExistingPRHead(t *testing.T) {
 	if err := os.RemoveAll(oldRuntime); err != nil {
 		t.Fatal(err)
 	}
-	tip, meta := devProgressTip(t, project, issue.ID)
-	devProgressSources(t, project, oldJob.Base, candidate, meta.Sources)
+	ref := devProgressIssueRef(t, issue.ID)
+	tip, meta := assertProgressRound(t, project, uploads(), oldJob, prHead, "", candidate, oldJob.Digest, "", "integrated", nil)
+	assertProgressRef(t, project, ref, tip)
 	assertFormalUntouchedExcept(t, project, branch, prHead, candidate)
-	if got := uploads(); len(got) != 1 {
-		t.Fatalf("captured %d progress uploads, want exactly the one save", len(got))
-	}
 
-	if err := desk.Act(ctx, p.Action{Action: "resume", Project: project.Name, Issue: issue.ID}); err != nil {
-		t.Fatal(err)
-	}
 	const resumedMarker = "fixture verified resumed progress beside existing pr"
-	check := `test "$(cat feature.txt)" = integrated && git rev-parse HEAD > "$TMPDIR/resumed-head"`
+	check := `test "$(cat feature.txt)" = integrated && test "$(cat prhead.txt)" = "reserved pr head" && git rev-parse HEAD > "$TMPDIR/resumed-head"`
 	newCap := &reviewJobCapture{}
 	cfg.Runtime = t.TempDir()
 	cfg.Models = resumeCheckModels(t, t.TempDir(), check, resumedMarker)
 	err = node.Serve(ctx, cfg, "secret", "", true, newCap.run)
 	job := newCap.last(t)
-	if job.Head != prHead {
-		t.Fatalf("resumed claim Head = %q, want the untouched PR head %q", job.Head, prHead)
+	if job.Claim == oldJob.Claim || job.Head != prHead {
+		t.Fatalf("resumed claim did not get a new lease at unchanged PR head %s: Head=%q", prHead, job.Head)
 	}
-	assertJobProgress(t, job, devProgressIssueRef(t, issue.ID), candidate, oldJob.Base, oldJob.Digest, tip)
+	assertJobProgress(t, job, ref, tip, meta)
 	if err == nil || !strings.Contains(err.Error(), resumedMarker) {
 		t.Fatalf("new Team did not resume from the saved candidate: %v", err)
 	}
@@ -670,6 +666,10 @@ func TestDevProgressKeepsExistingPRHead(t *testing.T) {
 		t.Fatalf("Lead workspace HEAD = %s, want the saved candidate %s", head, candidate)
 	}
 	assertFormalUntouchedExcept(t, project, branch, prHead, candidate)
+	assertProgressRef(t, project, ref, tip)
+	if got := uploads(); len(got) != 2 {
+		t.Fatalf("read-only resumption added %d unexpected progress uploads", len(got)-2)
+	}
 }
 
 // assertFormalUntouchedExcept is assertFormalUntouched for an issue that
@@ -701,7 +701,7 @@ func TestDevProgressSurvivesFormalChangesThenRedelivers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	httpd, uploads := serveCaptureProgress(t, desk)
+	httpd, uploads := serveCaptureProgress(t, desk, false)
 	defer httpd.Close()
 
 	bin := t.TempDir()
@@ -712,6 +712,7 @@ if [ -f "$TMPDIR/reviewed" ]; then
   exit 25
 fi
 if [ -f "$TMPDIR/assigned" ]; then
+  ` + waitForProgress(httpd, 1) + `
   touch "$TMPDIR/reviewed"
   call '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_review","arguments":{"summary":"review the feature"}}}'
   exit $?
@@ -722,30 +723,24 @@ fi
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_changes","arguments":{"summary":"missing docs"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 `)
 	oldCap := &progressTeamCapture{}
-	cfg := node.Config{Server: httpd.URL, Runtime: t.TempDir(), Capacity: 1, PollSeconds: 1, Models: models}
+	oldRuntime := t.TempDir()
+	cfg := node.Config{Server: httpd.URL, Runtime: oldRuntime, Capacity: 1, PollSeconds: 1, Models: models}
 	if err := node.Serve(ctx, cfg, "secret", "", true, oldCap.run); err == nil ||
 		!strings.Contains(err.Error(), "fixture interrupted after formal changes") {
 		t.Fatalf("original failure did not surface after the formal changes: %v", err)
 	}
 	oldJob := oldCap.last(t)
-	// devProgressTip returns the internal empty-tree meta commit and its
-	// metadata; the real candidate is the recorded parent, never the tip.
-	tip, meta := devProgressTip(t, project, issue.ID)
-	candidate := meta.Candidate
-	if meta.Base != oldJob.Base || meta.Digest != oldJob.Digest || meta.Candidate != candidate || meta.Candidate == tip {
-		t.Fatalf("progress metadata = %+v, want Base=%s Digest=%s", meta, oldJob.Base, oldJob.Digest)
+	history := reviewHistory(t, httpd.URL, project.Name, issue.ID)
+	if len(history) != 1 || history[0].Decision != "changes" || history[0].Base != oldJob.Base || history[0].Digest != oldJob.Digest {
+		t.Fatalf("formal changes not recorded against the first candidate: %+v", history)
 	}
-	devProgressSources(t, project, oldJob.Base, candidate, meta.Sources)
+	candidate := history[0].Head
+	ref := devProgressIssueRef(t, issue.ID)
+	tip, meta := assertProgressRound(t, project, uploads(), oldJob, oldJob.Base, "", candidate, oldJob.Digest, "", "integrated", nil)
+	assertProgressRef(t, project, ref, tip)
 	assertFormalUntouched(t, project, oldJob.Branch, candidate)
-	first := uploads()
-	if len(first) != 1 {
-		t.Fatalf("captured %d progress uploads in round one, want one", len(first))
-	}
-	if first[0].upload.Progress.Version != tip {
-		t.Fatalf("round-one upload Version = %s, want the confirmed tip %s", first[0].upload.Progress.Version, tip)
-	}
-	if h := reviewHistory(t, httpd.URL, project.Name, issue.ID); len(h) != 1 || h[0].Decision != "changes" {
-		t.Fatalf("formal changes not recorded: %+v", h)
+	if err := os.RemoveAll(oldRuntime); err != nil {
+		t.Fatal(err)
 	}
 
 	if err := desk.Act(ctx, p.Action{Action: "resume", Project: project.Name, Issue: issue.ID}); err != nil {
@@ -769,11 +764,13 @@ if [ -f "$TMPDIR/assigned" ]; then
   if [ -f "$TMPDIR/integrated" ]; then
     # Only after the hand-back integrate does the worker's file exist here.
     test "$(cat feature.txt)" = integrated-docs || exit 26
+    git rev-parse HEAD > "$TMPDIR/review-head"
     touch "$TMPDIR/reviewed"
     call '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_review","arguments":{"summary":"review the documented feature"}}}'
     exit $?
   fi
   if [ -f "$TMPDIR/waited" ]; then
+    ` + waitForProgress(httpd, 3) + `
     touch "$TMPDIR/integrated"
     call '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cv_integrate","arguments":{}}}' || exit 24
     exit 0
@@ -784,44 +781,46 @@ if [ -f "$TMPDIR/assigned" ]; then
 fi
 # The workspace must have resumed from the saved candidate before any of
 # this round's work: the round-one content is what the worker builds on.
-test "$(cat feature.txt)" = integrated || exit 26
+test "$(cat feature.txt)" = integrated && test "$(git rev-parse HEAD)" = ` + candidate + ` || exit 26
 touch "$TMPDIR/assigned"
 call '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_assign","arguments":{"assignments":[{"id":"worker","task":"add the docs"}],"spec":"resume"}}}'
 exit $?
 `
-	models2 := reviewRunnerModels(t, bin2, leadPre2, "printf integrated-docs > feature.txt\n", approvedSummary)
+	models2 := reviewRunnerModels(t, bin2, leadPre2, `test "$(cat feature.txt)" = integrated
+printf integrated-docs > feature.txt
+`, approvedSummary)
+	models2.Reviewer = fake(t, bin2, "reviewer", fmt.Sprintf(`cat >/dev/null
+test "$(cat feature.txt)" = integrated-docs
+curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_approve","arguments":{"summary":%q}}}' "$CLICKVIBE_MCP" >/dev/null
+`, approvedSummary))
 	newCap := &reviewJobCapture{}
 	cfg.Runtime, cfg.Models = t.TempDir(), models2
 	if err := node.Serve(ctx, cfg, "secret", "", true, newCap.run); err != nil {
 		t.Fatalf("resumed claim did not complete delivery: %v", err)
 	}
 	job := newCap.last(t)
-	// The claim side still carries the state as of the claim: the saved
-	// candidate from round one, before the new work existed.
-	assertJobProgress(t, job, devProgressIssueRef(t, issue.ID), candidate, oldJob.Base, oldJob.Digest, tip)
-	// The second round produced a genuinely new candidate and compare-and-
-	// swapped the ref from the first confirmed version.
-	second := uploads()
-	if len(second) != 2 {
-		t.Fatalf("captured %d progress uploads, want the round-one save plus the round-two save of the new candidate", len(second))
+	if job.Claim == oldJob.Claim || job.Head != "" || job.Base != oldJob.Base || job.Digest != oldJob.Digest {
+		t.Fatalf("resumed claim has unexpected formal head, baseline or digest: Head=%q Base=%s Digest=%s", job.Head, job.Base, job.Digest)
 	}
-	// Serve completed the formal delivery, so the progress ref is already
-	// cleaned up on the Server — the round-two ref value and metadata can
-	// only be read from the second upload's success response, never from
-	// the project repo after the fact.
-	up2 := second[1].upload.Progress
-	tip2, newCandidate := up2.Version, up2.Candidate
+	assertJobProgress(t, job, ref, tip, meta)
+	records := uploads()
+	if len(records) != 4 {
+		t.Fatalf("got %d progress uploads, want one handback and one adoption in each round", len(records))
+	}
+	newCandidate := readLeadFile(t, cfg.Runtime, job.Claim, "review-head")
 	if newCandidate == candidate {
-		t.Fatalf("round-two candidate %s equals the round-one candidate; the rollback round did no real work", newCandidate)
+		t.Fatal("the second round reviewed the original candidate")
 	}
-	assertProgressUpload(t, second[1], devProgressIssueRef(t, issue.ID), newCandidate, oldJob.Base, oldJob.Digest, tip2, tip)
-	devProgressSources(t, project, oldJob.Base, newCandidate, up2.Sources)
-	// The formal changes conclusion is not an approval: the Reviewer judged
-	// the new candidate fresh and only then delivered.
-	history := reviewHistory(t, httpd.URL, project.Name, issue.ID)
-	if len(history) != 2 || history[0].Decision != "changes" || history[1].Decision != "approve" || history[1].Head != newCandidate {
+	assertProgressRound(t, project, records[2:], job, candidate, candidate, newCandidate, oldJob.Digest, tip, "integrated-docs", meta.Workers)
+	// The formal changes conclusion is followed by a fresh approval of the
+	// candidate the Lead sent, and that code reaches the target.
+	history = reviewHistory(t, httpd.URL, project.Name, issue.ID)
+	if len(history) != 2 || history[0].Decision != "changes" || history[0].Head != candidate ||
+		history[1].Decision != "approve" || history[1].Head != newCandidate ||
+		history[1].Base != job.Base || history[1].Digest != job.Digest {
 		t.Fatalf("review history after resumption: %+v", history)
 	}
+	assertProgressAncestor(t, project, newCandidate, git(t, project.Path, "rev-parse", "main"))
 	verifyDeliveredContent(t, project, issue.ID, archive, job.Branch, "integrated-docs")
 	// Formal acceptance with no pending work cleans the progress up by the
 	// expected old value; the delivered history stays the project's own.
@@ -829,10 +828,14 @@ exit $?
 }
 
 // TestDevProgressWithoutIntegrationKeepsOriginalPath is the no-progress
-// control (#791): an interruption before any integration saves nothing, so
-// the next Runner takes the original start path with the reusable formal
-// head — no progress block, no synthesized work, no task-branch movement.
+// control (#791). A legacy handback or a v2 interruption before dispatch
+// leaves no progress. The next Runner starts at the reusable formal head.
 func TestDevProgressWithoutIntegrationKeepsOriginalPath(t *testing.T) {
+	t.Run("legacy_worker_handback", func(t *testing.T) { testDevProgressWithoutIntegration(t, true) })
+	t.Run("v2_before_dispatch", func(t *testing.T) { testDevProgressWithoutIntegration(t, false) })
+}
+
+func testDevProgressWithoutIntegration(t *testing.T, legacy bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	project := repo(t)
@@ -843,35 +846,50 @@ func TestDevProgressWithoutIntegrationKeepsOriginalPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	desk, branch, prHead := seedFormalHead(t, desk, ctx, project, archive)
-	httpd, uploads := serveCaptureProgress(t, desk)
+	httpd, uploads := serveCaptureProgress(t, desk, legacy)
 	defer httpd.Close()
 
-	oldCap := &progressTeamCapture{}
-	cfg := node.Config{Server: httpd.URL, Runtime: t.TempDir(), Capacity: 1, PollSeconds: 1,
-		Models: reviewRunnerModels(t, t.TempDir(), `
+	const interruptMarker = "fixture interrupted before integration"
+	models := resumeCheckModels(t, t.TempDir(), `test "$(cat prhead.txt)" = "reserved pr head"`, interruptMarker)
+	wantFormat := p.ProgressFormatV2
+	if legacy {
+		wantFormat = ""
+		models = reviewRunnerModels(t, t.TempDir(), `
 if [ -f "$TMPDIR/assigned" ]; then
-  echo 'fixture interrupted before integration' >&2
+  if [ ! -f "$TMPDIR/waited" ]; then
+    touch "$TMPDIR/waited"
+    curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cv_wait","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null
+    exit 0
+  fi
+  echo '`+interruptMarker+`' >&2
   exit 25
 fi
-`, ":\n", "unexpected approval")}
+`, ":\n", "unexpected approval")
+	}
+	oldCap := &progressTeamCapture{}
+	cfg := node.Config{Server: httpd.URL, Runtime: t.TempDir(), Capacity: 1, PollSeconds: 1, Models: models}
 	err = node.Serve(ctx, cfg, "secret", "", true, oldCap.run)
-	resumeAfterInterrupt(t, desk, ctx, project, issue.ID, "fixture interrupted before integration", err)
+	resumeAfterInterrupt(t, desk, ctx, project, issue.ID, interruptMarker, err)
+	oldJob := oldCap.last(t)
+	if oldJob.ProgressFormat != wantFormat || oldJob.Progress != nil || oldJob.Head != prHead {
+		t.Fatalf("initial claim Head=%q Format=%q Progress=%+v, want %s %q nil", oldJob.Head, oldJob.ProgressFormat, oldJob.Progress, prHead, wantFormat)
+	}
+	if err := os.RemoveAll(cfg.Runtime); err != nil {
+		t.Fatal(err)
+	}
 	devProgressAbsent(t, project, issue.ID)
 	if got := uploads(); len(got) != 0 {
 		t.Fatalf("an empty run uploaded progress %d times", len(got))
 	}
 	assertFormalUntouchedExcept(t, project, branch, prHead, "")
 
-	if err := desk.Act(ctx, p.Action{Action: "resume", Project: project.Name, Issue: issue.ID}); err != nil {
-		t.Fatal(err)
-	}
 	const originalMarker = "fixture verified original start path"
 	newCap := &reviewJobCapture{}
 	cfg.Runtime = t.TempDir()
-	cfg.Models = resumeCheckModels(t, t.TempDir(), `test ! -e feature.txt`, originalMarker)
+	cfg.Models = resumeCheckModels(t, t.TempDir(), `test ! -e feature.txt && test "$(cat prhead.txt)" = "reserved pr head" && test "$(git rev-parse HEAD)" = `+prHead, originalMarker)
 	err = node.Serve(ctx, cfg, "secret", "", true, newCap.run)
 	job := newCap.last(t)
-	if job.Head != prHead || job.Progress != nil {
+	if job.Claim == oldJob.Claim || job.Head != prHead || job.Progress != nil || job.ProgressFormat != wantFormat {
 		t.Fatalf("no-progress resume changed the start path: Head=%q Progress=%+v, want Head=%s nil", job.Head, job.Progress, prHead)
 	}
 	if err == nil || !strings.Contains(err.Error(), originalMarker) {
@@ -879,6 +897,9 @@ fi
 	}
 	assertFormalUntouchedExcept(t, project, branch, prHead, "")
 	devProgressAbsent(t, project, issue.ID)
+	if got := uploads(); len(got) != 0 {
+		t.Fatalf("read-only resumption uploaded progress %d times", len(got))
+	}
 }
 
 // TestDevProgressUploadFailureKeepsOriginalFailure covers the upload
@@ -899,7 +920,7 @@ func TestDevProgressUploadFailureKeepsOriginalFailure(t *testing.T) {
 	defer httpd.Close()
 
 	oldCap := &progressTeamCapture{}
-	cfg := node.Config{Server: httpd.URL, Runtime: t.TempDir(), Capacity: 1, PollSeconds: 1, Models: integrateThenInterruptModels(t, t.TempDir())}
+	cfg := node.Config{Server: httpd.URL, Runtime: t.TempDir(), Capacity: 1, PollSeconds: 1, Models: integrateThenInterruptModels(t, t.TempDir(), "")}
 	err = node.Serve(ctx, cfg, "secret", "", true, oldCap.run)
 	oldJob := oldCap.last(t)
 	candidate := ""
