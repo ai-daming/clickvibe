@@ -3,7 +3,9 @@ package team
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -254,14 +256,24 @@ func TestResetRotatesActiveWorkers(t *testing.T) {
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/rotate-worker"
-	lead := fakeModelIn(t, bin, "lead", "", []string{
+	// File-signal barrier: the final needs_input turn must not cancel the
+	// worker's post-reset reply round before that round has started, which
+	// is racy when the second talk queues behind a still-finishing first
+	// reply. The worker creates a marker at the start of its post-reset reply
+	// round; the Lead waits boundedly for that marker before asking the
+	// question, so the assertion never relies on an unbounded sleep.
+	marker := filepath.Join(bin, "post-reset-reply.started")
+	leadPre := fmt.Sprintf(`if [ "$n" = 5 ]; then i=0; while [ ! -e %q ] && [ $i -lt 600 ]; do sleep 0.02; i=$((i+1)); done; test -e %q || exit 18; fi`, marker, marker)
+	workerPre := fmt.Sprintf(`echo x > f.txt
+if [ "$n" = 3 ]; then : > %q || exit 18; fi`, marker)
+	lead := fakeModelIn(t, bin, "lead", leadPre, []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"add it"}]}}`,
 		`{"name":"cv_talk","arguments":{"to":"dev","message":"how is it going?"}}`,
 		`{"name":"cv_reset","arguments":{"summary":"systematic rework needed","findings":[{"severity":"reset","title":"retry rule broken"}]}}`,
 		`{"name":"cv_talk","arguments":{"to":"dev","message":"continue on the rework"}}`,
 		`{"name":"cv_needs_input","arguments":{"summary":"waiting for direction"}}`,
 	})
-	worker := fakeModelIn(t, bin, "dev", `echo x > f.txt`, []string{
+	worker := fakeModelIn(t, bin, "dev", workerPre, []string{
 		`{"name":"cv_done","arguments":{"summary":"did it"}}`,
 		`{"name":"cv_talk","arguments":{"to":"lead","message":"first reply, done with the feature"}}`,
 		`{"name":"cv_talk","arguments":{"to":"lead","message":"second reply, on the rework now"}}`,
@@ -274,13 +286,23 @@ func TestResetRotatesActiveWorkers(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("the run must stop at the sink's designed cancel after the question: %v", err)
 	}
-	if countEvents(sink, "context_rotation", "design reset") < 2 {
-		t.Fatal("missing per-member rotations on design reset")
+	if got := countEvents(sink, "context_rotation", "design reset"); got != 2 {
+		t.Fatalf("design reset must rotate each of the two members exactly once, got %d", got)
 	}
-	// The worker's first reply round still carries its earlier chat line.
+	// The worker must run exactly its initial execution, the pre-reset reply
+	// and the post-reset reply: no coalesced or extra round can satisfy both
+	// sides of the reset boundary.
+	if got := modelTurns(sink, "dev"); got != 3 {
+		t.Fatalf("the worker must run exactly three rounds (initial, pre-reset reply, post-reset reply), got %d", got)
+	}
+	// The worker's first reply round still carries its earlier chat line and
+	// predates the reset note.
 	first, ok := modelInOf(sink, "dev", 2)
 	if !ok || !strings.Contains(first, "Completed the tool request") {
 		t.Fatalf("the pre-reset reply round carries the session history: ok=%v", ok)
+	}
+	if strings.Contains(first, "Design reset recorded") {
+		t.Fatal("the pre-reset reply round must precede the design reset")
 	}
 	// The reply round after the reset starts from the reset note: no stale
 	// chat memory, identity and task intact.
@@ -293,6 +315,9 @@ func TestResetRotatesActiveWorkers(t *testing.T) {
 	}
 	if !strings.Contains(second, "Agent: dev") {
 		t.Fatal("identity continues unchanged across the reset rotation")
+	}
+	if !strings.Contains(second, "continue on the rework") {
+		t.Fatal("the post-reset round must carry the current rework instruction")
 	}
 }
 
