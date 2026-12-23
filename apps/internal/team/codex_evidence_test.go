@@ -118,3 +118,112 @@ func TestCodexCommandSuccessWithSkillWarningsRemainsSuccess(t *testing.T) {
 		t.Fatalf("successful codex run with skill warnings must stay successful: %v", err)
 	}
 }
+
+// fakeCodexEchoCLI writes a `codex` that echoes its stdin to stderr after
+// the given suffix (the CLI's own records), then exits with code. This is
+// how a real codex exec run mixes the prompt text into the failure log.
+func fakeCodexEchoCLI(t *testing.T, suffix string, code int) string {
+	t.Helper()
+	dir := t.TempDir()
+	suffixPath := filepath.Join(dir, "suffix.txt")
+	if err := os.WriteFile(suffixPath, []byte(suffix), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(dir, "codex")
+	sh := fmt.Sprintf(`#!/bin/sh
+cat
+cat %q >&2
+exit %d
+`, suffixPath, code)
+	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return script
+}
+
+// TestCodexCommandEchoedPromptCannotDecideFailure reproduces the follow-up
+// overlay round through the real command path: the CLI echoes the known
+// prompt (whose lines carry failure keywords, even "ERROR:" wording) and
+// fails without any real error frame. The echo must not decide the
+// classification, trigger wait/failover, or leak into the diagnostic.
+func TestCodexCommandEchoedPromptCannotDecideFailure(t *testing.T) {
+	t.Run("timeout wording only in the echoed prompt", func(t *testing.T) {
+		prompt := "user\nPlease investigate workspace routing discovery timed out\n"
+		suffix := "WARN codex_skills_extension: Operation not permitted\n"
+		script := fakeCodexEchoCLI(t, suffix, 1)
+		raw := []string{script, "exec", "-"}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		_, err := runModelCommandWithStdout(ctx, raw, raw, t.TempDir(), prompt, nil, nil, nil, nil, nil)
+		if err == nil {
+			t.Fatal("non-zero codex exit must fail")
+		}
+		if mf, ok := modelFailureOf(err); ok && (mf.Waitable() || mf.ShouldFailover()) {
+			t.Fatalf("echo-only failure must not wait or fail over: %+v", mf)
+		}
+		msg := diagnosticShape(t, err)
+		if strings.Contains(msg, "Please investigate") || strings.Contains(msg, "timed out") {
+			t.Fatalf("diagnostic kept the echoed task: %q", msg)
+		}
+	})
+
+	t.Run("billing wording only in the echoed prompt", func(t *testing.T) {
+		prompt := "user\nPlease investigate billing_hard_limit_reached\n"
+		suffix := "unrecognized command format\n"
+		script := fakeCodexEchoCLI(t, suffix, 1)
+		raw := []string{script, "exec", "-"}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		_, err := runModelCommandWithStdout(ctx, raw, raw, t.TempDir(), prompt, nil, nil, nil, nil, nil)
+		if err == nil {
+			t.Fatal("non-zero codex exit must fail")
+		}
+		if mf, ok := modelFailureOf(err); ok && mf.Kind == "billing" {
+			t.Fatalf("echoed billing wording must not classify billing: %+v", mf)
+		}
+		msg := diagnosticShape(t, err)
+		if !strings.Contains(msg, "unrecognized command format") {
+			t.Fatalf("diagnostic lost the real unknown-error line: %q", msg)
+		}
+		if strings.Contains(msg, "billing_hard_limit_reached") || strings.Contains(msg, "Please investigate") {
+			t.Fatalf("diagnostic kept the echoed task: %q", msg)
+		}
+	})
+
+	t.Run("echoed prompt line containing ERROR wording is dropped", func(t *testing.T) {
+		prompt := "context\nERROR: this wording comes from the task, not the CLI\nend of context\n"
+		suffix := "2026-12-23T07:10:02Z ERROR codex_api: request failed: HTTP 401 Unauthorized\n"
+		script := fakeCodexEchoCLI(t, suffix, 1)
+		raw := []string{script, "exec", "-"}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		_, err := runModelCommandWithStdout(ctx, raw, raw, t.TempDir(), prompt, nil, nil, nil, nil, nil)
+		if err == nil {
+			t.Fatal("non-zero codex exit must fail")
+		}
+		if mf, ok := modelFailureOf(err); ok && mf.ShouldFailover() {
+			t.Fatalf("real 401 refusal must stay permanent: %+v", mf)
+		}
+		msg := diagnosticShape(t, err)
+		if !strings.Contains(msg, "401 Unauthorized") || strings.Contains(msg, "comes from the task") {
+			t.Fatalf("diagnostic should keep only the terminal refusal, got %q", msg)
+		}
+	})
+
+	t.Run("unknown failure diagnostic shows the real tail, not the prompt", func(t *testing.T) {
+		prompt := strings.Repeat("工单正文 echoes billing_hard_limit_reached and permission denied\n", 20)
+		suffix := "codex: some unrecognized internal failure\n"
+		script := fakeCodexEchoCLI(t, suffix, 1)
+		raw := []string{script, "exec", "-"}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		_, err := runModelCommandWithStdout(ctx, raw, raw, t.TempDir(), prompt, nil, nil, nil, nil, nil)
+		if err == nil {
+			t.Fatal("non-zero codex exit must fail")
+		}
+		msg := diagnosticShape(t, err)
+		if !strings.Contains(msg, "unrecognized internal failure") || strings.Contains(msg, "工单正文") {
+			t.Fatalf("unknown-failure diagnostic must show the real tail only: %q", msg)
+		}
+	})
+}

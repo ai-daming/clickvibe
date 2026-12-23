@@ -123,3 +123,42 @@ func TestSelectModelFailureEvidenceLeavesOtherCLIsUnchanged(t *testing.T) {
 		}
 	}
 }
+
+// TestCodexOverlayProseKeywordLinesNeverAnchor covers the follow-up overlay
+// round: a wrapper `exit status 1` prefix plus echoed task lines that merely
+// mention failure keywords must not manufacture an anchor or trim real
+// evidence; only explicit error frames decide.
+func TestCodexOverlayProseKeywordLinesNeverAnchor(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 23, 7, 11, 0, 0, time.UTC)
+
+	// Only the trailing skill-warning noise is dropped; the echoed prose
+	// lines stay in the text but never anchor or trim real evidence, and the
+	// CLI path (team) removes them with the known stdin.
+	overlay := "exit status 1\nuser\nPlease investigate workspace routing discovery timed out\nWARN codex_skills_extension: Operation not permitted\n"
+	wantOverlay := "exit status 1\nuser\nPlease investigate workspace routing discovery timed out"
+	if got := SelectModelFailureEvidence([]string{"codex", "exec"}, overlay); got != wantOverlay {
+		t.Fatalf("overlay evidence = %q, want %q", got, wantOverlay)
+	}
+
+	billingEcho := "exit status 1\nuser\nPlease investigate billing_hard_limit_reached\nunrecognized command format\n"
+	if got := SelectModelFailureEvidence([]string{"codex", "exec"}, billingEcho); got != "exit status 1\nuser\nPlease investigate billing_hard_limit_reached\nunrecognized command format" {
+		t.Fatalf("billing echo evidence changed without an error frame: %q", got)
+	}
+
+	// With no error frame the selector only drops noise records; a bare
+	// timeout line among noise still carries its wording to the classifier.
+	noisyBare := "WARN codex_skills_extension: Operation not permitted\nworkspace routing discovery timed out\n"
+	if got := SelectModelFailureEvidence([]string{"codex"}, noisyBare); got != "workspace routing discovery timed out" {
+		t.Fatalf("noise-filtered bare timeout changed: %q", got)
+	}
+	if f := ClassifyModelFailure([]string{"codex"}, noisyBare, now); f.Kind != ModelFailureTransient || !f.Waitable() {
+		t.Fatalf("bare timeout beside noise classified %+v, want waitable transient", f)
+	}
+
+	// A real terminal frame still wins over surrounding prose keywords.
+	mixed := "user\nPlease investigate billing_hard_limit_reached\nERROR: workspace routing discovery timed out\n"
+	if f := ClassifyModelFailure([]string{"codex"}, mixed, now); f.Kind != ModelFailureTransient || !f.Waitable() {
+		t.Fatalf("echo before a real timeout frame classified %+v, want waitable transient", f)
+	}
+}

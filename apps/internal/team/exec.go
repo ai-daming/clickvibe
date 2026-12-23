@@ -139,7 +139,7 @@ func runDuplex(ctx context.Context, argv, rawArgv []string, dir, stdin string, e
 		}
 		if err != nil {
 			ev, hasEv := claudeFailureFromWriter(stdoutW)
-			return stdout.String(), classifyCommandFailureWithEvidence(argv, rawArgv, err, bounded.bytes(), ev, hasEv)
+			return stdout.String(), classifyCommandFailureWithEvidence(argv, rawArgv, err, bounded.bytes(), ev, hasEv, stdin)
 		}
 		return stdout.String(), nil
 	}
@@ -151,7 +151,7 @@ func runDuplex(ctx context.Context, argv, rawArgv []string, dir, stdin string, e
 	errc := make(chan error, 1)
 	err = cmd.Start()
 	if err != nil {
-		return "", fmt.Errorf("start: %w", classifyCommandFailure(argv, rawArgv, err, nil))
+		return "", fmt.Errorf("start: %w", classifyCommandFailure(argv, rawArgv, err, nil, stdin))
 	}
 	if notify != nil {
 		notify(cmd.Process.Pid)
@@ -182,7 +182,7 @@ func runDuplex(ctx context.Context, argv, rawArgv []string, dir, stdin string, e
 		if err == nil {
 			return tail(), fmt.Errorf("%s: stdin write: %s", filepath.Base(argv[0]), cause)
 		}
-		return tail(), fmt.Errorf("stdin write: %s: %w", cause, classifyCommandFailure(argv, rawArgv, err, bounded.bytes()))
+		return tail(), fmt.Errorf("stdin write: %s: %w", cause, classifyCommandFailure(argv, rawArgv, err, bounded.bytes(), stdin))
 	}
 	if err != nil {
 		// Flush a trailing partial NDJSON line into the parser before the
@@ -191,7 +191,7 @@ func runDuplex(ctx context.Context, argv, rawArgv []string, dir, stdin string, e
 		if send != nil {
 			_, _ = claudeFailureFromWriter(stdoutW)
 		}
-		return tail(), classifyCommandFailure(argv, rawArgv, err, bounded.bytes())
+		return tail(), classifyCommandFailure(argv, rawArgv, err, bounded.bytes(), stdin)
 	}
 	return tail(), nil
 }
@@ -199,15 +199,41 @@ func runDuplex(ctx context.Context, argv, rawArgv []string, dir, stdin string, e
 // classifyCommandFailure keeps the single judgment the one-shot path
 // always made: the command's real cause decides, the kept message carries
 // the stderr tail, and transient wording maps to a retryable failure.
-func classifyCommandFailure(argv, rawArgv []string, err error, stderrTail []byte) error {
-	return classifyCommandFailureWithEvidence(argv, rawArgv, err, stderrTail, claudeFailureEvidence{}, false)
+func classifyCommandFailure(argv, rawArgv []string, err error, stderrTail []byte, stdin string) error {
+	return classifyCommandFailureWithEvidence(argv, rawArgv, err, stderrTail, claudeFailureEvidence{}, false, stdin)
+}
+
+// stripStdinEcho removes lines of a failure text that the CLI echoed back
+// from the prompt it was given. The prompt is the one input the runner
+// knows verbatim, so any output line identical (trimmed) to a prompt line
+// — including lines that carry "ERROR:" or failure wording — is echo, not
+// evidence. A truncated tail may cut the echo mid-line; such a partial
+// first line simply does not match and stays, which is safe because the
+// selector only anchors on explicit error frames.
+func stripStdinEcho(stdin, text string) string {
+	if strings.TrimSpace(stdin) == "" || text == "" {
+		return text
+	}
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" && strings.Contains(stdin, trimmed) {
+			continue
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "\n")
 }
 
 // classifyCommandFailureWithEvidence is the same single classification path
 // with optional Claude structured stdout evidence: the raw evidence joins the
 // classifier input before any display truncation, while the displayed cause
-// is redacted before cutting and stays bounded and single-line.
-func classifyCommandFailureWithEvidence(argv, rawArgv []string, err error, stderrTail []byte, ev claudeFailureEvidence, hasEv bool) error {
+// is redacted before cutting and stays bounded and single-line. For the
+// Codex CLI the known prompt is used to drop echoed task lines first, so
+// neither the classification nor the user-facing diagnostic is decided by
+// what the task text happens to contain.
+func classifyCommandFailureWithEvidence(argv, rawArgv []string, err error, stderrTail []byte, ev claudeFailureEvidence, hasEv bool, stdin string) error {
 	if ee, ok := err.(*exec.ExitError); ok {
 		ee.Stderr = stderrTail
 	}
@@ -221,10 +247,15 @@ func classifyCommandFailureWithEvidence(argv, rawArgv []string, err error, stder
 		causeSource += "\nclaude stdout " + string(ev.Source) + ": " + ev.Text
 	}
 	// Codex failure logs can mix echoed task text, nonfatal skill warnings,
-	// reconnect progress and the terminal error. Classification and the
-	// diagnostic judge the same selected exit evidence; every other CLI
-	// keeps the complete cause text.
-	evidenceSource := protocol.SelectModelFailureEvidence(rawArgv, causeSource)
+	// reconnect progress and the terminal error. The known stdin removes the
+	// echoed task lines; classification and the diagnostic then judge the
+	// same selected exit evidence. Every other CLI keeps the complete cause
+	// text and its existing behavior.
+	judgeSource := causeSource
+	if isCodexCLI(rawArgv) {
+		judgeSource = stripStdinEcho(stdin, causeSource)
+	}
+	evidenceSource := protocol.SelectModelFailureEvidence(rawArgv, judgeSource)
 	label := filepath.Base(argv[0])
 	if isCodexCLI(rawArgv) {
 		label = filepath.Base(rawArgv[0])
@@ -234,7 +265,7 @@ func classifyCommandFailureWithEvidence(argv, rawArgv []string, err error, stder
 		e = fmt.Errorf("%s: %s", label, authNote)
 	} else if hasEvidence {
 		e = fmt.Errorf("%s: %s", label, claudeFailureDiagnostic(exitSource, ev))
-	} else if evidenceSource != causeSource {
+	} else if evidenceSource != judgeSource {
 		display := evidenceSource
 		if display == "" {
 			display = err.Error()
@@ -243,10 +274,10 @@ func classifyCommandFailureWithEvidence(argv, rawArgv []string, err error, stder
 		}
 		e = fmt.Errorf("%s: %s", label, tailLine(redactSecrets(display)))
 	} else {
-		e = fmt.Errorf("%s: %s", label, redactSecrets(tailLine(causeSource)))
+		e = fmt.Errorf("%s: %s", label, redactSecrets(tailLine(judgeSource)))
 	}
 	if len(rawArgv) > 0 {
-		mf := protocol.ClassifyModelFailure(rawArgv, causeSource, time.Now())
+		mf := protocol.ClassifyModelFailure(rawArgv, judgeSource, time.Now())
 		if mf.Kind != protocol.ModelFailureNone && mf.Kind != protocol.ModelFailurePermanent {
 			return &modelCommandError{err: e, failure: mf}
 		}
