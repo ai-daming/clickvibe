@@ -45,15 +45,6 @@ exit %d
 	return script
 }
 
-// quietCredentialEnv removes ambient harness variables whose short values
-// (e.g. CLICKVIBE_STEER=1) are exact secrets by name alone: redactSecrets
-// would otherwise blank every matching digit inside the diagnostics under
-// test, hiding the classification evidence these regressions assert on.
-func quietCredentialEnv(t *testing.T) {
-	t.Helper()
-	t.Setenv("CLICKVIBE_STEER", "")
-}
-
 func zhipuArgv(extra ...string) []string {
 	return append([]string{"claude", "-p", "--model", "glm-5.3", "--provider", "zhipu"}, extra...)
 }
@@ -63,7 +54,6 @@ func zhipuArgv(extra ...string) []string {
 // extractor owns stdout, and classifyCommandFailure types the failure.
 func runSingleShotClaude(t *testing.T, bin string) (string, error) {
 	t.Helper()
-	quietCredentialEnv(t)
 	raw := zhipuArgv()
 	raw[0] = bin
 	args, ok := claudeStreamArgv(raw)
@@ -87,7 +77,6 @@ func runSingleShotClaude(t *testing.T, bin string) (string, error) {
 // parses the stream and the failure must be recognized (#695 scope).
 func runSingleShotClaudeExplicit(t *testing.T, bin string) error {
 	t.Helper()
-	quietCredentialEnv(t)
 	raw := zhipuArgv("--output-format", "stream-json", "--verbose")
 	raw[0] = bin
 	ex := newClaudeStreamExtractor()
@@ -103,7 +92,6 @@ func runSingleShotClaudeExplicit(t *testing.T, bin string) error {
 // the combined reason.
 func runDuplexClaude(t *testing.T, bin, initial string) error {
 	t.Helper()
-	quietCredentialEnv(t)
 	tm, _, _ := journalTeam(t)
 	s := newSession(t.Context(), tm, tm.members["api"], false)
 	raw := zhipuArgv()
@@ -498,6 +486,16 @@ func TestClaudeCommandCredentialRedactionBoundedSingleLine(t *testing.T) {
 			name:   "odd quotes before bearer value",
 			reason: facts + `" "secret" \\n"Bearer"SYNTHODD0123456789`,
 			secret: "SYNTHODD0123456789",
+		},
+		{
+			// Command-level repro: a literal backslash-n right after the
+			// Bearer keyword and a space before the token — the decode-layer
+			// write-back re-emits the two-character \n sequence with space
+			// delimiters, so the plain text secretPattern must still catch
+			// the token on both command entries.
+			name:   "bearer literal backslash n space",
+			reason: facts + `Authorization: Bearer\n SYNTHETIC123456`,
+			secret: "SYNTHETIC123456",
 		},
 	}
 	sources := []struct {

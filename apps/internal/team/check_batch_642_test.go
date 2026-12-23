@@ -474,7 +474,11 @@ func TestCheckEvidenceLargeOutputSpoolsLiveBeforeExit(t *testing.T) {
 while [ $i -lt 900 ]; do printf 'live large filler %04d: 0123456789abcdefghijklmnopqrstuvwxyz0123456789\n' "$i"; i=$((i+1)); done
 : > large-ready
 sleep 30`
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Cancel explicitly after the live spool evidence has been observed,
+	// not on a fixed short timeout: under full-suite load the fixed window
+	// could expire before the command reached its ready point (same root
+	// cause as the cv_exec live-spool regression below).
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan checkRunResult, 1)
 	go func() {
@@ -511,7 +515,7 @@ sleep 30`
 		if res.err == nil {
 			t.Fatal("cancelled check must fail")
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("cancelled check did not return promptly")
 	}
 	t.Logf("check live large output: spooled=%d bytes before exit", liveBytes)
@@ -527,7 +531,12 @@ func TestExecEvidenceLiveSpoolVisibleWhileRunning(t *testing.T) {
 	me := &member{id: "api", role: "worker", wt: repo, argv: []string{"bash"}}
 	tm.members["api"] = me
 	tm.launch = journal
-	ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+	// Cancel explicitly after the live spool evidence has been observed,
+	// not on a fixed short timeout: under full-suite load the fixed window
+	// could expire before the command reached its ready point, making the
+	// ready/spool observation a race with the cancellation instead of a
+	// synchronized sequence (ready -> live fragments -> cancel -> failure).
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sess := newSession(ctx, tm, me, false)
 	script := `echo run >> .live-runs
@@ -567,13 +576,14 @@ sleep 30`
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	cancel()
 	select {
 	case res := <-done:
 		if !res.isErr {
-			t.Fatal("timed-out cv_exec must fail")
+			t.Fatal("cancelled cv_exec must fail")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed-out cv_exec did not return promptly")
+	case <-time.After(10 * time.Second):
+		t.Fatal("cancelled cv_exec did not return promptly")
 	}
 	requireRunsOnce(t, filepath.Join(repo, ".live-runs"))
 	t.Logf("cv_exec live short output: spooled while running")
