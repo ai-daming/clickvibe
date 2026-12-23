@@ -406,7 +406,7 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
         )}
         {item && (item.status === 'needs_input' || (activeLead && item.question_id)) && (
           <div className="rounded-xl bg-danger/10 px-3 py-2 text-sm text-danger" role="status" data-testid="decision-waiting">
-            {item.status === 'needs_input' ? '团队已交回工单，答复后等待领取。' : 'Lead 正在等待你的答复。'}
+            {item.status === 'needs_input' ? '团队已交回工单。工单正在等待你的答复，答复后等待领取。' : 'Lead 正在等待你的答复。'}
             {item.detail && <p>{item.detail}</p>}
           </div>
         )}
