@@ -178,7 +178,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 				}
 			}
 		}
-		return s.release(key, i, &d)
+		return s.release(ctx, key, i, &d)
 	}
 	// Retain a verified candidate across a transient platform read, so the
 	// next claim can resume it after the Server's existing delivery backoff.
@@ -191,7 +191,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		if err := s.armWaitResult(ctx, pr, i, &d, Safe(cause), r); err != nil {
 			return err
 		}
-		return s.release(key, i, &d)
+		return s.release(ctx, key, i, &d)
 	}
 	// Only the exact interrupted delivery may use a claim-time round.
 	// Re-read the archive and the current history before accepting it.
@@ -237,7 +237,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		// otherwise miss. The round releases so the next claim reads the
 		// new basis; the old result and lease handling stay conservative.
 		if r.Status == "failed" && digest(fresh) != j.Digest {
-			return s.release(key, i, &d)
+			return s.release(ctx, key, i, &d)
 		}
 		if r.Status == "ready" && d.Proposal != nil {
 			if d.Proposal.Status == "applying" {
@@ -298,12 +298,12 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 			// The returned round's conclusion joins the issue's review
 			// history with its handoff facts.
 			d.Rounds = appendRound(d.Rounds, r.Review)
-			defer s.release(key, i, &d)
+			defer s.release(ctx, key, i, &d)
 			d.Ready = nil
 			d.Handoff = roundFromResult(r, reviewed, j.Issue, commentArrived)
 			return s.returnToLead(ctx, pr, i, &d, commentArrived)
 		}
-		return s.release(key, i, &d)
+		return s.release(ctx, key, i, &d)
 	}
 	if r.Status != "ready" {
 		switch r.Status {
@@ -325,13 +325,13 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		if e := d.save(ctx, pr, i.ID); e != nil {
 			return e
 		}
-		return s.release(key, i, &d)
+		return s.release(ctx, key, i, &d)
 	}
 	if err := s.eligible(ctx, pr, fresh); err != nil {
 		if p.IsTransient(err) {
 			return waitResult(err)
 		}
-		_ = s.release(key, fresh, &d)
+		_ = s.release(ctx, key, fresh, &d)
 		return fmt.Errorf("submission: %w", err)
 	}
 	base, e := s.projectBase(ctx, pr)
@@ -361,7 +361,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 			}
 		}
 		d.Rounds = appendRound(d.Rounds, r.Review)
-		defer s.release(key, i, &d)
+		defer s.release(ctx, key, i, &d)
 		d.Handoff = roundFromResult(r, reviewed, j.Issue, issueEdited)
 		return s.returnToLead(ctx, pr, i, &d, issueEdited)
 	}
@@ -377,7 +377,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 			}
 		}
 		d.Rounds = appendRound(d.Rounds, r.Review)
-		defer s.release(key, i, &d)
+		defer s.release(ctx, key, i, &d)
 		d.Handoff = roundFromResult(r, reviewed, j.Issue, reason)
 		return s.returnToLead(ctx, pr, i, &d, reason)
 	}
@@ -399,7 +399,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		if err := s.parkCandidate(ctx, pr, i, &d, j, r, feedback, acceptCandidate); err != nil {
 			return err
 		}
-		return s.release(key, i, &d)
+		return s.release(ctx, key, i, &d)
 	}
 	old, e := h.Lookup(ctx, i.ID, j.Branch)
 	if e != nil {
@@ -452,7 +452,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	// Publish, the review record and the completion announcement describe
 	// the platform's current version, never the copy the claim carried: a
 	// correction adopted mid-run must not leak stale text outward.
-	defer s.release(key, fresh, &d)
+	defer s.release(ctx, key, fresh, &d)
 	return s.publishCandidate(ctx, pr, fresh, i, &d, false)
 }
 

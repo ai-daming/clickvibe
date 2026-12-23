@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
@@ -209,8 +210,25 @@ func (s *Server) dropLease(key string) error {
 		return nil
 	}
 	s.leases.Lock()
-	defer s.leases.Unlock()
-	return s.dropLeaseLocked(key)
+	l := s.active[key]
+	err := s.dropLeaseLocked(key)
+	s.leases.Unlock()
+	if err == nil && l != nil {
+		// The drop is this lease's run-round boundary: settle its elapsed
+		// time into the decision at the lease's own expiry line, so downtime
+		// after the lease died never charges the issue. Every dropLease caller
+		// holds the issue's keyed lock, and the failed settlement never fails
+		// the drop. The lease is already gone, so a later release of the same
+		// lease can never count the interval again.
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		end := l.Until
+		if now := s.now(); end.After(now) {
+			end = now
+		}
+		s.settleRoundBestEffort(ctx, l.Job.Project, l.Job.Issue.ID, l, end)
+	}
+	return err
 }
 
 // A host's open-issue listing can omit closed issues and issues that
@@ -248,6 +266,9 @@ func (s *Server) cleanIneligibleLeases(ctx context.Context, pr p.Project, expire
 			unlock()
 			continue
 		}
+		// The drop inside s.dropLease settles this expired lease's round at
+		// the lease's own expiry line: the reclaim can neither lose the round
+		// nor charge the downtime after it.
 		if err := s.dropLease(key); err != nil {
 			failures = errors.Join(failures, err)
 			unlock()

@@ -400,7 +400,7 @@ func (s *Server) locked(ctx context.Context, key string) (p.Job, func(), error) 
 
 // Caller holds mu. Announce the result only once the project decision
 // has been saved and the claim has actually been released.
-func (s *Server) release(key string, issue p.Issue, d *decision) error {
+func (s *Server) release(ctx context.Context, key string, issue p.Issue, d *decision) error {
 	if key == "" {
 		return nil
 	}
@@ -425,6 +425,10 @@ func (s *Server) release(key string, issue p.Issue, d *decision) error {
 		return err
 	}
 	s.leases.Unlock()
+	// The round's lease is gone and the release is the round boundary: settle
+	// its elapsed time into the decision's atomic save before announcing. A
+	// failed settlement never fails the release — it is bounded bookkeeping.
+	s.settleRoundBestEffort(ctx, l.Job.Project, issue.ID, l, s.now())
 	it := s.releaseItem(l.Job.Project.Name, issue, d)
 	s.progressChanged(it.Project, issue, false)
 	// The finish prefix names a genuinely ended run: a release that hands
@@ -564,6 +568,20 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 	}
 	summary := progress(view, l.snapshot, l.observed, d.Rounds)
 	x.Progress = &summary
+	// Run timing (issue #677): the settled total is authoritative even
+	// outside the running view (a closed or parked card keeps its total);
+	// the current round's start rides only on a live executing lease, so
+	// readers extrapolate a running clock only while execution is real.
+	// A corrupt negative total clamps to 0 and a zero/missing claim stamp
+	// leaves RunStartedAt unset — readers fall back to RunSeconds alone.
+	x.RunSeconds = d.RunSeconds
+	if x.RunSeconds < 0 {
+		x.RunSeconds = 0
+	}
+	if (view.Status == "running" || view.Status == "queue") && !l.ClaimedAt.IsZero() {
+		start := l.ClaimedAt.UTC()
+		x.RunStartedAt = &start
+	}
 	return x
 }
 func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
@@ -758,32 +776,48 @@ func (s *Server) admit(ctx context.Context, j p.Job) error {
 	now := s.now().UTC()
 	runner, _ := ctx.Value(claimRunnerKey{}).(runnerIdentity)
 	l := &lease{Job: j, BranchMissing: j.BranchMissing, ClaimedAt: now, Until: now.Add(ttl), RunnerID: runner.id, RunnerName: runner.name}
-	s.leases.Lock()
-	defer s.leases.Unlock()
-	// Archive routing outlives a lease. No historical record can
-	// restore permission to act on the issue.
-	if err := s.atomicWrite(filepath.Join(s.root, "origins", hash(j.Claim)), origin{Project: name, Issue: id, Profiles: j.Project.WorkerProfiles}); err != nil {
-		return err
-	}
 	var replaced *lease
-	for _, old := range s.active {
-		if !old.matchesIssue(name, id) {
-			continue
-		}
-		if s.now().Before(old.Until) {
-			return ErrStale
-		}
-		replaced = old
-	}
-	if replaced == nil {
-		if err := s.persist(l); err != nil {
+	announceOld := false
+	lockErr := func() error {
+		s.leases.Lock()
+		defer s.leases.Unlock()
+		// Archive routing outlives a lease. No historical record can
+		// restore permission to act on the issue.
+		if err := s.atomicWrite(filepath.Join(s.root, "origins", hash(j.Claim)), origin{Project: name, Issue: id, Profiles: j.Project.WorkerProfiles}); err != nil {
 			return err
 		}
-	} else if err := s.replaceLeaseLocked(replaced, l); err != nil {
-		return err
+		for _, old := range s.active {
+			if !old.matchesIssue(name, id) {
+				continue
+			}
+			if s.now().Before(old.Until) {
+				return ErrStale
+			}
+			replaced = old
+		}
+		if replaced == nil {
+			if err := s.persist(l); err != nil {
+				return err
+			}
+		} else if err := s.replaceLeaseLocked(replaced, l); err != nil {
+			return err
+		}
+		s.active[j.Claim] = l
+		announceOld = replaced != nil && replaced.Started
+		return nil
+	}()
+	if lockErr != nil {
+		return lockErr
 	}
-	s.active[j.Claim] = l
-	if replaced != nil && replaced.Started {
+	// An expiry replacement is the old round's boundary. Settle at the
+	// lease's own expiry line — not the replacement moment — so downtime
+	// after the lease died never charges the issue. The old lease is already
+	// gone here, so the settled interval can never be counted again by a
+	// later release of that same lease.
+	if replaced != nil {
+		s.settleRoundBestEffort(ctx, j.Project, id, replaced, replaced.Until)
+	}
+	if announceOld {
 		it := p.Item{Project: name, Issue: replaced.Job.Issue}
 		s.progressChanged(name, replaced.Job.Issue, false)
 		s.announce(replaced.Job.Claim, "finish", it, "#"+id+" 原 Team 的领取权已过期，本轮尚未确认交付。")
@@ -1226,5 +1260,5 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if err := d.save(ctx, pr, i.ID); err != nil {
 		return err
 	}
-	return s.release(s.issueLeaseKey(pr.Name, i.ID), i, &d)
+	return s.release(ctx, s.issueLeaseKey(pr.Name, i.ID), i, &d)
 }
