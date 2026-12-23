@@ -24,7 +24,7 @@ import (
 // the absent workers, and the never-reached finish instruction is not
 // executed.
 func TestIdleWaitsCountAcrossEmptyInboxQueries(t *testing.T) {
-	repo, bin, dir := idleWaitFixture(t)
+	repo, bin, dir := sandboxAwareLaunchFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/idle-interleave-abort"
@@ -79,7 +79,7 @@ func TestIdleWaitsCountAcrossEmptyInboxQueries(t *testing.T) {
 // processed, the worker result integrates, and the run finishes normally.
 // Prior fruitless rounds must never mis-stop a run that has moved on.
 func TestGenuineWorkAfterIdleWaitsProceeds(t *testing.T) {
-	repo, bin, dir := idleWaitFixture(t)
+	repo, bin, dir := sandboxAwareLaunchFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/idle-then-real-work"
@@ -128,7 +128,7 @@ func TestGenuineWorkAfterIdleWaitsProceeds(t *testing.T) {
 // The comment is injected deterministically on the third channel read (one
 // read per Lead turn), so no sleeps or timing assumptions are involved.
 func TestFreshUserCommentAfterIdleWaitsResetsStreak(t *testing.T) {
-	repo, bin, dir := idleWaitFixture(t)
+	repo, bin, dir := sandboxAwareLaunchFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/idle-comment-reset"
@@ -190,7 +190,7 @@ func TestFreshUserCommentAfterIdleWaitsResetsStreak(t *testing.T) {
 // with the same bound. assign waits for the first worker result before it
 // returns, so the three waits that follow are deterministically idle.
 func TestIdleWaitsStillCountAfterGenuineWork(t *testing.T) {
-	repo, bin, dir := idleWaitFixture(t)
+	repo, bin, dir := sandboxAwareLaunchFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/idle-after-work"
