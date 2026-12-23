@@ -53,7 +53,8 @@ if [ "$n" = 3 ]; then touch %q/release; fi`, mark, mark), []string{
 }
 
 func TestUnintegratedWorkBlocksNoChanges(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	useSandboxStandinIfNestedDenied(t)
+	repo, bin, dir := serialFixture(t)
 	job := baseJob(repo)
 	job.Base = headSHA(t, repo)
 	job.Branch = "clickvibe/late"
