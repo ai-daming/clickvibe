@@ -38,17 +38,19 @@ type devProgress struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	mu           sync.Mutex
-	pending      *protocol.ProgressCommitMeta
-	pendingKey   string
-	lastSavedKey string
-	started      chan struct{} // closed when the loop begins the next save attempt
-	running      bool
-	reporting    bool
-	sealing      bool
-	timedOut     bool
-	wake         chan struct{}
-	done         chan struct{}
+	mu            sync.Mutex
+	pending       *protocol.ProgressCommitMeta
+	pendingKey    string
+	pendingGuards map[protocol.WorkerSource]workerProgressRound
+	lastSavedKey  string
+	runningKey    string
+	started       chan struct{} // closed when the loop begins the next save attempt
+	running       bool
+	reporting     bool
+	sealing       bool
+	timedOut      bool
+	wake          chan struct{}
+	done          chan struct{}
 }
 
 func newDevProgress(parent context.Context, t *team, saver protocol.ProgressSaver, repo, expect string) *devProgress {
@@ -83,16 +85,48 @@ func (p *devProgress) closeStartedLocked() {
 // network save never blocks checks or Reviewer; when an earlier save is
 // still running the request is queued behind it.
 func (p *devProgress) request(meta protocol.ProgressCommitMeta) {
+	p.requestWithGuards(meta, nil)
+}
+
+// requestWithGuards is request with the member rounds that were live when
+// the snapshot was built. The confirmation callback uses them to verify
+// the clone and delegation round before advancing a member's confirmed
+// boundary.
+func (p *devProgress) requestWithGuards(meta protocol.ProgressCommitMeta, guards map[protocol.WorkerSource]workerProgressRound) {
 	key := protocol.ProgressCommitMessage(meta)
 	meta.Sources = slices.Clone(meta.Sources)
 	meta.Workers = slices.Clone(meta.Workers)
+	var copiedGuards map[protocol.WorkerSource]workerProgressRound
+	if len(guards) > 0 {
+		copiedGuards = make(map[protocol.WorkerSource]workerProgressRound, len(guards))
+		for k, v := range guards {
+			copiedGuards[k] = v
+		}
+	}
 	p.mu.Lock()
-	if p.sealing || p.ctx.Err() != nil || p.lastSavedKey == key {
+	if p.sealing || p.ctx.Err() != nil {
+		p.mu.Unlock()
+		return
+	}
+	// A snapshot equal to the last confirmed version is a no-op only when
+	// nothing newer is pending or running. Otherwise the newer request must
+	// replace it: A confirmed -> B in flight/pending -> A again (for example
+	// after a withdrawal) must never let B land after A was requested.
+	if p.lastSavedKey == key && p.pending == nil && !p.running {
+		p.mu.Unlock()
+		return
+	}
+	if p.running && p.runningKey == key && p.pending == nil {
+		p.mu.Unlock()
+		return
+	}
+	if p.pending != nil && p.pendingKey == key {
 		p.mu.Unlock()
 		return
 	}
 	p.pending = &meta
 	p.pendingKey = key
+	p.pendingGuards = copiedGuards
 	var wait <-chan struct{}
 	if !p.running && !p.reporting {
 		if p.started == nil {
@@ -140,12 +174,14 @@ func (p *devProgress) run() {
 		}
 		meta := *p.pending
 		key := p.pendingKey
-		p.pending, p.pendingKey = nil, ""
+		guards := p.pendingGuards
+		p.pending, p.pendingKey, p.pendingGuards = nil, "", nil
 		started := p.started
 		p.started = nil
 		skip := key == p.lastSavedKey
 		if !skip {
 			p.running = true
+			p.runningKey = key
 		}
 		p.mu.Unlock()
 
@@ -158,13 +194,14 @@ func (p *devProgress) run() {
 		err := p.save(meta)
 		p.mu.Lock()
 		p.running = false
+		p.runningKey = ""
 		if err == nil {
 			p.lastSavedKey = key
 		}
 		timedOut := p.timedOut
 		p.reporting = true
 		p.mu.Unlock()
-		p.report(meta, err, timedOut)
+		p.report(meta, guards, err, timedOut)
 		p.mu.Lock()
 		p.reporting = false
 		p.mu.Unlock()
@@ -177,7 +214,7 @@ func (p *devProgress) save(meta protocol.ProgressCommitMeta) error {
 	return p.saver.SaveProgress(ctx, p.repo, meta, p.expect)
 }
 
-func (p *devProgress) report(meta protocol.ProgressCommitMeta, err error, timedOut bool) {
+func (p *devProgress) report(meta protocol.ProgressCommitMeta, guards map[protocol.WorkerSource]workerProgressRound, err error, timedOut bool) {
 	if timedOut {
 		return
 	}
@@ -187,16 +224,26 @@ func (p *devProgress) report(meta protocol.ProgressCommitMeta, err error, timedO
 		// the run's own exit and the finalization diagnostic already cover it.
 		return
 	}
+	p.t.onProgressSaveResult(meta, guards, err)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	subject := fmt.Sprintf("candidate %s", short(meta.Candidate))
+	if meta.Candidate == "" {
+		subject = fmt.Sprintf("Worker progress at %s (%d sources)", short(meta.ResumeHead()), len(meta.Workers))
+	}
 	if err != nil {
-		cause := protocol.DiagnosticTail(p.t.failureCauseText(err.Error()))
+		cause := workerProgressFailure("upload", errors.New(p.t.failureCauseText(err.Error())))
 		p.t.logBestEffort(ctx, "team", "system", "note", "",
-			fmt.Sprintf("development progress save failed for candidate %s: %s", short(meta.Candidate), cause))
+			fmt.Sprintf("development progress save failed for %s: %s", subject, cause))
+		return
+	}
+	if meta.Candidate == "" {
+		p.t.logBestEffort(ctx, "team", "system", "note", "",
+			fmt.Sprintf("development progress saved for %s on %s", subject, short(meta.Base)))
 		return
 	}
 	p.t.logBestEffort(ctx, "team", "system", "note", "",
-		fmt.Sprintf("development progress saved for candidate %s on %s", short(meta.Candidate), short(meta.Base)))
+		fmt.Sprintf("development progress saved for %s on %s", subject, short(meta.Base)))
 }
 
 // progressSourcesLocked merges the sources loaded with saved progress and
@@ -232,13 +279,6 @@ func (t *team) progressSourcesLocked() []string {
 // the newest integrated candidate, and that candidate must replace the
 // saved one so a resumed claim never revives the revoked contribution.
 func (t *team) recordProgressCandidate(ctx context.Context, cand, target string) {
-	t.recordProgress(ctx, cand, target, nil)
-}
-
-// A recovered continuation's handback also needs a snapshot before the Lead
-// adopts it. Serialize that request with updates from the Lead so a Worker
-// finishing alongside integration cannot overwrite the newer candidate.
-func (t *team) recordProgress(ctx context.Context, cand, target string, handback *workResult) {
 	if t.job.Queue != nil || t.progressSaver == nil {
 		return
 	}
@@ -248,23 +288,16 @@ func (t *team) recordProgress(ctx context.Context, cand, target string, handback
 		return
 	}
 	t.mu.Lock()
-	parallel := t.progressInitial.Start != ""
-	if handback != nil {
-		if !parallel {
-			t.mu.Unlock()
-			return
-		}
-		cand, target = t.base, t.job.Base
+	parallel := t.progressV2EnabledLocked()
+	if parallel {
+		t.mu.Unlock()
+		t.requestV2ProgressLocked(ctx)
+		return
 	}
 	digest := t.job.Digest
 	sources := t.progressSourcesLocked()
-	workers, full := t.updateProgressWorkersLocked(handback)
 	t.mu.Unlock()
-	if full {
-		t.note("lead", fmt.Sprintf("development progress holds %d Worker sources; cannot save continuation %s at %s",
-			protocol.ProgressMaxSources, workerSourceSelector(handback.origin), handback.head))
-	}
-	if cand == "" || target == "" || (!parallel && (cand == target || len(sources) == 0)) {
+	if cand == "" || target == "" || cand == target || len(sources) == 0 {
 		return
 	}
 	meta := protocol.ProgressCommitMeta{
@@ -285,24 +318,11 @@ func (t *team) recordProgress(ctx context.Context, cand, target string, handback
 			return
 		}
 	}
-	if parallel {
-		if cand == t.progressStart && slices.Equal(workers, t.progressInitial.Workers) {
-			return
-		}
-		meta.Start = t.progressStart
-		if cand == target {
-			meta.Start, meta.Candidate = cand, ""
-		}
-		meta.Sources = nil
-		meta.Workers = workers
-	}
 	if protocol.ProgressCommitMetaValid(meta) != nil {
 		return
 	}
-	if t.progress == nil {
-		t.progress = newDevProgress(t.progressParent, t, t.progressSaver, t.repo, t.progressExpect)
-	}
-	t.progress.request(meta)
+	p := t.ensureProgressLocked()
+	p.request(meta)
 }
 
 // resumeProgressHead restores the real code tip while keeping the formal
@@ -438,55 +458,30 @@ func (t *team) loadSavedProgress(ctx, parent context.Context) (protocol.Progress
 	return meta, version, nil
 }
 
-// updateProgressWorkersLocked carries forward every queued v2 source. A
-// resumed source keeps its original revisions and handback bit. A successor
-// is appended only after its own exact handback has been logged.
-func (t *team) updateProgressWorkersLocked(handback *workResult) ([]protocol.ProgressWorker, bool) {
-	if t.progressInitial.Start == "" {
-		return nil, false
-	}
-	workers := slices.Clone(t.progressWorkers)
-	if workers == nil {
-		workers = slices.Clone(t.progressInitial.Workers)
-	}
-	index := make(map[protocol.WorkerSource]int, len(workers))
-	for i, w := range workers {
-		index[w.Source()] = i
-	}
-	add := func(r *workResult) bool {
-		source := protocol.WorkerSource{Session: t.session, Member: r.id, Delegation: r.deleg}
-		if i, ok := index[source]; ok {
-			if r.adoptedAt != "" {
-				workers[i].AdoptedBy = r.adoptedAt
-			}
-			return true
-		}
-		if len(workers) == protocol.ProgressMaxSources {
-			return false
-		}
-		index[source] = len(workers)
-		workers = append(workers, protocol.ProgressWorker{
-			Session: source.Session, Member: source.Member, Delegation: source.Delegation,
-			Start: r.start, Head: r.head, HandedBack: true, AdoptedBy: r.adoptedAt,
-		})
-		return true
-	}
-	for _, r := range t.adopted {
-		if r.adoptedAt == "" {
-			continue
-		}
-		if i, ok := index[r.source]; ok {
-			workers[i].AdoptedBy = r.adoptedAt
-		} else if r.origin.Valid() && !add(&r) {
-			// At capacity the actual integration still incorporates the
-			// predecessor's Git head. Record that adoption only if its
-			// original round had already handed back that exact head.
-			if i, ok := index[r.origin]; ok && workers[i].HandedBack && workers[i].AdoptedBy == "" {
-				workers[i].AdoptedBy = r.adoptedAt
-			}
+// ensureProgressLocked creates the claim's serial progress saver once. The
+// first claimed snapshot is already server-confirmed, so seeding the saver's
+// lastSavedKey keeps an identical cleared/unchanged snapshot from being
+// re-uploaded while still allowing a later request to supersede an in-flight
+// snapshot (see requestWithGuards). The caller holds t.progressMu.
+func (t *team) ensureProgressLocked() *devProgress {
+	if t.progress == nil {
+		t.progress = newDevProgress(t.progressParent, t, t.progressSaver, t.repo, t.progressExpect)
+		if msg := t.initialProgressKeyLocked(); msg != "" {
+			t.progress.mu.Lock()
+			t.progress.lastSavedKey = msg
+			t.progress.mu.Unlock()
 		}
 	}
-	full := handback != nil && !add(handback)
-	t.progressWorkers = workers
-	return workers, full
+	return t.progress
+}
+
+func (t *team) initialProgressKeyLocked() string {
+	meta := t.progressInitial
+	// Only v2 snapshots are deduplicated against the claimed snapshot; v1
+	// keeps its historical behaviour of saving the candidate again so the
+	// Server receives the current issue digest and candidate binding.
+	if meta.Start == "" || protocol.ProgressCommitMetaValid(meta) != nil {
+		return ""
+	}
+	return protocol.ProgressCommitMessage(meta)
 }

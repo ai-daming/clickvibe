@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1280,8 +1281,15 @@ func TestParallelProgressResumeStartsAtCodeAndKeepsPendingSources(t *testing.T) 
 			res, err := Run(t.Context(), job, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}, dir, sink)
 			saves := sink.savesSnapshot()
 			if mode == "no changes" {
-				if err != nil || res.Status != "no_changes" || len(saves) != 0 {
-					t.Fatalf("empty run must leave the saved snapshot alone: result %+v, err %v, saves %+v", res, err, saves)
+				// The explicit stop clears the only pending source; that
+				// withdrawal itself is the real state change to save.
+				if err != nil || res.Status != "no_changes" || len(saves) != 1 {
+					t.Fatalf("empty run must save only the cleared snapshot: result %+v, err %v, saves %+v", res, err, saves)
+				}
+				cleared := saves[0].meta
+				if cleared.Candidate != "" || len(cleared.Workers) != 0 || cleared.Start != base ||
+					cleared.Base != base || cleared.Digest != job.Digest || !sink.hasEvent("stop", "withdraw unintegrated draft") {
+					t.Fatalf("withdrawal did not clear the last pending source: %+v", cleared)
 				}
 				return
 			}
@@ -1295,11 +1303,63 @@ func TestParallelProgressResumeStartsAtCodeAndKeepsPendingSources(t *testing.T) 
 				}
 				return
 			}
-			if len(saves) != 1 || saves[0].meta.Candidate != res.Head || saves[0].meta.Start == "" ||
-				len(saves[0].meta.Workers) != 1 || saves[0].meta.Workers[0] != meta.Workers[0] {
-				t.Fatalf("resave lost the actual start or pending origin: %+v", saves)
+			oldSource := meta.Workers[0].Source()
+			devSource := p.WorkerSource{Session: p.RunSession(job.Claim), Member: "dev", Delegation: 1}
+			findWorker := func(m p.ProgressCommitMeta, source p.WorkerSource) (p.ProgressWorker, bool) {
+				i := slices.IndexFunc(m.Workers, func(w p.ProgressWorker) bool { return w.Source() == source })
+				if i < 0 {
+					return p.ProgressWorker{}, false
+				}
+				return m.Workers[i], true
 			}
-			if ok, err := gitIsAncestor(t.Context(), repo, start, saves[0].meta.Start); err != nil || !ok {
+			// Before the withdrawal the pending recovered source and the new
+			// Worker's confirmed handback are both present in one snapshot.
+			beforeStop := -1
+			for i, save := range saves {
+				oldW, hasOld := findWorker(save.meta, oldSource)
+				devW, hasDev := findWorker(save.meta, devSource)
+				if hasOld && oldW == meta.Workers[0] && hasDev && devW.HandedBack {
+					beforeStop = i
+					break
+				}
+			}
+			if beforeStop < 0 {
+				t.Fatalf("no snapshot retained the pending recovered source together with the new handback: %+v", saves)
+			}
+			// Withdrawal clears the recovered source; no later snapshot may
+			// resurrect it. The final adopted snapshot carries the candidate
+			// and the live Worker contribution on the actual recovered start.
+			clearedAt := -1
+			for i := beforeStop + 1; i < len(saves); i++ {
+				if _, hasOld := findWorker(saves[i].meta, oldSource); hasOld {
+					t.Fatalf("snapshot after withdrawal resurrected %+v: %+v", oldSource, saves[i].meta)
+				}
+				if clearedAt < 0 && saves[i].meta.Candidate == "" {
+					clearedAt = i
+				}
+			}
+			if clearedAt < 0 {
+				t.Fatalf("withdrawal did not save a cleared snapshot before adoption: %+v", saves)
+			}
+			cleared := saves[clearedAt].meta
+			if len(cleared.Workers) != 1 {
+				t.Fatalf("cleared snapshot keeps only the live Worker: %+v", cleared)
+			}
+			if w, ok := findWorker(cleared, devSource); !ok || !w.HandedBack || w.AdoptedBy != "" {
+				t.Fatalf("cleared snapshot lost the live handback: %+v", cleared)
+			}
+			final := saves[len(saves)-1].meta
+			if final.Candidate != res.Head || final.Start == "" {
+				t.Fatalf("final resave lost the adopted candidate or actual start: %+v", final)
+			}
+			if _, hasOld := findWorker(final, oldSource); hasOld {
+				t.Fatalf("final snapshot resurrected the withdrawn source: %+v", final)
+			}
+			w, ok := findWorker(final, devSource)
+			if !ok || !w.HandedBack || w.AdoptedBy != res.Head || w.Head != res.Head {
+				t.Fatalf("final snapshot lost the adopted Worker provenance: %+v", final)
+			}
+			if ok, err := gitIsAncestor(t.Context(), repo, start, final.Start); err != nil || !ok {
 				t.Fatalf("saved start excludes recovered code %s: %v", start, err)
 			}
 		})
