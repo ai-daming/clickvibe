@@ -515,7 +515,7 @@ sleep 30`
 		if res.err == nil {
 			t.Fatal("cancelled check must fail")
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("cancelled check did not return promptly")
 	}
 	t.Logf("check live large output: spooled=%d bytes before exit", liveBytes)
@@ -582,7 +582,7 @@ sleep 30`
 		if !res.isErr {
 			t.Fatal("cancelled cv_exec must fail")
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("cancelled cv_exec did not return promptly")
 	}
 	requireRunsOnce(t, filepath.Join(repo, ".live-runs"))
