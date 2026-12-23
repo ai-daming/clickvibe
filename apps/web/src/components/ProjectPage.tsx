@@ -7,6 +7,7 @@ import OpsLogs from './ops/OpsLogs'
 import OpsUsage from './ops/OpsUsage'
 import OpsItemCard from './ops/OpsItemCard'
 import OpsRuntime from './ops/OpsRuntime'
+import OpsStorage from './ops/OpsStorage'
 import { downstreamCounts, itemKey } from './ops/overviewModel'
 import { ProjectIdentity, projectReadNotices } from './projectIdentity'
 import ProjectRules from './ProjectRules'
@@ -47,8 +48,8 @@ export default function ProjectPage({
     return () => clearInterval(timer)
   }, [page])
   if (page === 'config') return <ProjectConfig scope={scope} />
-  if (page === 'logs' || page === 'usage' || page === 'queue') {
-    const View = page === 'logs' ? OpsLogs : page === 'queue' ? OpsRuntime : OpsUsage
+  if (page === 'logs' || page === 'usage' || page === 'queue' || page === 'storage') {
+    const View = page === 'logs' ? OpsLogs : page === 'queue' ? OpsRuntime : page === 'storage' ? OpsStorage : OpsUsage
     return (
       <View
         projects={[project]}
