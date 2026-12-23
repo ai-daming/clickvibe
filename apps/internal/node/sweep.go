@@ -228,8 +228,9 @@ func sweepRuntimeFacts(c Config, now time.Time, note func(string), remove func(s
 }
 
 // reclaimOwnClaim is the normal-exit recovery path: after a Team process
-// or a one-shot run finished successfully and released its spool lock,
-// this very process applies the periodic sweep's per-claim checks to just
+// ended normally and its parent Runner observed that exit (cmd.Wait
+// success while still serving), or a one-shot run returned cleanly, the
+// parent applies the periodic sweep's per-claim checks to just its own
 // its own claim — spool lock, stray sessions, failure scenes, unarchived
 // events, artifact and team-diagnostics confirmation — and bypasses only
 // the startup grace bound, because the end of this team was observed
@@ -242,6 +243,13 @@ func reclaimOwnClaim(c Config, token, claim string) {
 		return // not a Server-minted claim name: only the sweep may judge it
 	}
 	dir := filepath.Join(c.Runtime, claim)
+	// Only a real directory is this system's claim state: a symlink (to a
+	// directory or anything else) or a missing path is foreign state that
+	// only the sweep may judge, and the exit path must never follow the
+	// link to reclamation actions against its target.
+	if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
+		return
+	}
 	if c.diagnostics == nil {
 		client := NewClient(c.Server, token, claim, dir)
 		client.setRunner(c)

@@ -29,8 +29,13 @@ func TestMain(m *testing.M) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		err := Child(ctx, cfg, "secret", os.Stdin, func(ctx context.Context, j p.Job, _ p.Models, dir string, sink p.Sink, _ ...team.RunOption) (p.Result, error) {
-			if e := sink.Log(ctx, p.Event{ID: "working", Agent: "worker", Role: "worker", Kind: "running"}); e != nil {
-				return p.Result{}, e
+			if os.Getenv("CV_TEST_TEAM_FAIL") != "" {
+				return p.Result{}, errors.New("injected team failure")
+			}
+			if os.Getenv("CV_TEST_TEAM_QUIET") == "" {
+				if e := sink.Log(ctx, p.Event{ID: "working", Agent: "worker", Role: "worker", Kind: "running"}); e != nil {
+					return p.Result{}, e
+				}
 			}
 			for ctx.Err() == nil {
 				if _, e := os.Stat(filepath.Join(cfg.Runtime, "continue")); e == nil {
@@ -180,11 +185,18 @@ func TestRunnerReplacementKeepsTeam(t *testing.T) {
 	if nodeStarts.Load() != 1 || nodeFinishes.Load() != 1 {
 		t.Fatalf("node events over HTTP: start=%d finish=%d", nodeStarts.Load(), nodeFinishes.Load())
 	}
-	// A team that ends normally has already reclaimed its own workspace
-	// on exit — the exit path skips only the sweep's grace bound — so the
-	// periodic sweep has nothing left to recycle, team.log included.
+	// The team that replaced the parent is a hot upgrade: the exit
+	// notification was lost with the old process, so the original
+	// recovery applies — the periodic sweep recycles the dead team's
+	// claim directory together with its team.log.
+	notes = nil
+	ageDir(t, filepath.Join(runtime, claim), 2*time.Second)
+	sweepRuntime(cfg, time.Now(), func(msg string) { notes = append(notes, msg) })
 	if _, err := os.Stat(filepath.Join(runtime, claim)); !os.IsNotExist(err) {
-		t.Fatalf("the finished team's directory must be reclaimed on exit, team.log included, without waiting for the sweep: %v", err)
+		t.Fatalf("the dead team's directory must be recycled, team.log included: %v", err)
+	}
+	if got := failNotes(notes); len(got) != 0 {
+		t.Fatalf("reclamation must be clean: %v", got)
 	}
 	if _, err := os.Stat(filepath.Join(runtime, "teams.log")); !os.IsNotExist(err) {
 		t.Fatalf("no shared teams.log may exist at any point: %v", err)

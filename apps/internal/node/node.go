@@ -273,7 +273,7 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 				}
 				return e
 			}
-			err = start(logger, configPath, job, lock, func(err error) { faults.note("team process", err) })
+			err = start(ctx, logger, configPath, job, lock, c, token, func(err error) { faults.note("team process", err) })
 			lock.Close()
 			if err != nil {
 				return err
@@ -294,7 +294,7 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 	}
 	return nil
 }
-func start(logger *slog.Logger, configPath string, j p.Job, lock *os.File, report func(error)) error {
+func start(ctx context.Context, logger *slog.Logger, configPath string, j p.Job, lock *os.File, c Config, token string, report func(error)) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -318,7 +318,21 @@ func start(logger *slog.Logger, configPath string, j p.Job, lock *os.File, repor
 		if e := cmd.Wait(); e != nil {
 			report(fmt.Errorf("session %s: %w", p.RunSession(j.Claim), e))
 			logger.Warn("team exit", "project", j.Project.Name, "issue", j.Issue.ID, "session", p.RunSession(j.Claim), "err", e)
+			return // an abnormal exit keeps the claim for the periodic sweep
 		}
+		if ctx.Err() != nil {
+			// The parent stopped serving before the exit was observed —
+			// a hot upgrade replaces the whole process — so the exit
+			// notification is treated as lost and the periodic sweep's
+			// original recovery applies unchanged.
+			return
+		}
+		logger.Info("team exit", "project", j.Project.Name, "issue", j.Issue.ID, "session", p.RunSession(j.Claim), "err", nil)
+		// The team ended normally and released its spool lock: reclaim
+		// this claim at once, skipping only the sweep's startup grace
+		// bound. An unconfirmed archive keeps the directory for the drain
+		// and the periodic sweep, unchanged.
+		reclaimOwnClaim(c, token, j.Claim)
 	}()
 	return nil
 }
@@ -344,15 +358,7 @@ func Child(ctx context.Context, c Config, token string, stdin io.Reader, run Run
 	if e != nil || !os.SameFile(info, actual) {
 		return errors.New("team owner descriptor mismatch")
 	}
-	err := Execute(ctx, c, token, job, run)
-	if err == nil {
-		// The team process ended normally and released its spool lock:
-		// reclaim this claim at once, skipping only the sweep's startup
-		// grace bound. An unconfirmed archive keeps the directory for
-		// the drain and the periodic sweep, unchanged.
-		reclaimOwnClaim(c, token, job.Claim)
-	}
-	return err
+	return Execute(ctx, c, token, job, run)
 }
 func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) (err error) {
 	if j.Claim == "" || filepath.Base(j.Claim) != j.Claim || strings.HasPrefix(j.Claim, ".") {

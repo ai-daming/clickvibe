@@ -4,12 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -133,99 +134,183 @@ func TestExitReclaimKeepsClaimWithPendingEvents(t *testing.T) {
 }
 
 const (
-	envExitRuntime = "CV_TEST_EXIT_RUNTIME"
-	envExitClaim   = "CV_TEST_EXIT_CLAIM"
+	envParentRuntime = "CV_TEST_PARENT_RUNTIME"
+	envParentClaim   = "CV_TEST_PARENT_CLAIM"
+	envParentMode    = "CV_TEST_PARENT_MODE"
 )
 
-// TestChildNormalExitReclaimsOwnClaim: through the real team-child entry
-// point — Child, the executable's own `team` mode, run in a separate
-// process exactly as start does — a run that finishes normally removes its
-// own claim directory right away, without the sweep's grace wait, and a
-// concurrently live claim's workspace is untouched.
-func TestChildNormalExitReclaimsOwnClaim(t *testing.T) {
-	if runtime := os.Getenv(envExitRuntime); runtime != "" {
-		childNormalExitBody(t, runtime)
-		return
-	}
+// TestResidentNormalExitReclaimsOwnClaim: through the real resident entry
+// points — a parent Runner (Serve, resident mode) launching the hidden
+// team process exactly as start does, and observing cmd.Wait succeed —
+// a team that finishes normally has its claim reclaimed by the parent
+// right away, without the sweep's grace wait, while a concurrently live
+// claim's workspace is untouched.
+func TestResidentNormalExitReclaimsOwnClaim(t *testing.T) {
 	runtime := t.TempDir()
 	claim := hexClaim("cafe")
-	// A concurrently live claim must survive the child's exit reclaim.
+	// A concurrently live claim must survive the parent's exit reclaim.
 	witness := newClaimDir(t, runtime, hexClaim("d00d"))
 	witnessLock, err := Lock(filepath.Join(witness, "spool.lock"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer witnessLock.Close()
-	c := Config{Server: "http://unused", Runtime: runtime}
-	j := p.Job{Claim: claim, Project: p.Project{Name: "exit-child", Path: t.TempDir()}, Issue: p.Issue{ID: "1"}}
-	slot, err := lockTask(teamPath(c, j))
+	// The hidden team finishes at once: the continue file already exists.
+	if e := os.WriteFile(filepath.Join(runtime, "continue"), nil, 0600); e != nil {
+		t.Fatal(e)
+	}
+	out, err := runResidentParent(t, runtime, claim, "normal")
 	if err != nil {
-		t.Fatal(err)
-	}
-	defer slot.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestChildNormalExitReclaimsOwnClaim$", "-test.v")
-	cmd.Env = append(os.Environ(), envExitRuntime+"="+runtime, envExitClaim+"="+claim)
-	cmd.ExtraFiles = []*os.File{slot}
-	input, err := cmd.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &out
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	if err := json.NewEncoder(input).Encode(j); err != nil {
-		t.Error(err)
-	}
-	input.Close()
-	if err := cmd.Wait(); err != nil {
-		t.Fatalf("child failed: %v\n%s", err, &out)
+		t.Fatalf("resident parent failed: %v\n%s", err, out)
 	}
 	if _, err := os.Stat(filepath.Join(runtime, claim)); !os.IsNotExist(err) {
-		t.Fatalf("the child's own claim must be reclaimed right after its normal exit, stat err: %v", err)
+		t.Fatalf("the claim must be reclaimed right after the resident team's normal exit, stat err: %v", err)
 	}
 	if _, err := os.Stat(witness); err != nil {
-		t.Fatalf("a concurrent live claim must survive the child's exit reclaim: %v", err)
+		t.Fatalf("a concurrent live claim must survive the parent's exit reclaim: %v", err)
 	}
 }
 
-// childNormalExitBody runs inside the child process: a real Child call
-// over fd 3 and stdin, with the run finishing normally. The claim
-// directory must be gone by the time Child returns.
-func childNormalExitBody(t *testing.T, runtime string) {
+// TestResidentAbnormalExitKeepsClaim: a resident team that exits with a
+// failure keeps its claim for the periodic sweep — the parent must not
+// reclaim on cmd.Wait error — and the original recovery then recycles it.
+func TestResidentAbnormalExitKeepsClaim(t *testing.T) {
+	runtime := t.TempDir()
+	claim := hexClaim("bad0")
+	out, err := runResidentParent(t, runtime, claim, "fail")
+	if err != nil {
+		t.Fatalf("resident parent failed: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(runtime, claim)); err != nil {
+		t.Fatalf("an abnormal team exit must keep the claim for the sweep: %v", err)
+	}
+	// The original recovery: an aged sweep recycles the failed team's
+	// directory once its events are archived.
+	ageDir(t, filepath.Join(runtime, claim), 2*time.Second)
+	sweepRuntime(Config{Server: "http://unused", Runtime: runtime, SweepAfterSeconds: 1}, time.Now(), func(string) {})
+	if _, err := os.Stat(filepath.Join(runtime, claim)); !os.IsNotExist(err) {
+		t.Fatalf("the sweep must recycle the failed team's directory: %v", err)
+	}
+}
+
+// runResidentParent spawns the test executable running
+// TestResidentParentBody: a real resident Serve that launches the hidden
+// team process (the same binary's `team` mode) and observes its exit.
+func runResidentParent(t *testing.T, runtime, claim, mode string) ([]byte, error) {
 	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestResidentParentBody$", "-test.v")
+	cmd.Env = append(os.Environ(),
+		envParentRuntime+"="+runtime,
+		envParentClaim+"="+claim,
+		envParentMode+"="+mode,
+		// The hidden team finishes at once and never fails on its own.
+		"CV_TEST_TEAM_QUIET=1")
+	if mode == "fail" {
+		cmd.Env = append(cmd.Env, "CV_TEST_TEAM_FAIL=1")
+	}
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
+	err := cmd.Run()
+	return out.Bytes(), err
+}
+
+// TestResidentParentBody runs inside the parent process: a real resident
+// Serve over a live Server stub; the hidden team process is the same
+// executable's `team` mode, exactly as start launches it.
+func TestResidentParentBody(t *testing.T) {
+	runtime := os.Getenv(envParentRuntime)
+	if runtime == "" {
+		return
+	}
+	residentParentBody(t, runtime, os.Getenv(envParentClaim), os.Getenv(envParentMode))
+}
+
+func residentParentBody(t *testing.T, runtime, claim, mode string) {
+	t.Helper()
+	proj := t.TempDir()
+	if e := os.Mkdir(filepath.Join(proj, ".git"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	j := p.Job{Claim: claim, Issue: p.Issue{ID: "1"}, Project: p.Project{Name: "demo", Path: proj}}
+	var claims atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/exec/claim" {
+			if claims.Add(1) == 1 {
+				_ = json.NewEncoder(w).Encode(j)
+				return
+			}
+			w.WriteHeader(204)
+			return
+		}
 		w.Write([]byte("{}"))
 	}))
 	defer srv.Close()
-	claim := os.Getenv(envExitClaim)
-	c := Config{Server: srv.URL, Runtime: runtime, Capacity: 1,
+	c := Config{Server: srv.URL, Runtime: runtime, Capacity: 1, PollSeconds: 1, SweepAfterSeconds: 1,
 		Models: p.Models{Lead: []string{"x"}, Worker: []string{"x"}, Reviewer: []string{"x"}}}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	path := filepath.Join(runtime, "runner.json")
+	if err := store(path, c); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	ran := false
-	err := Child(ctx, c, "secret", os.Stdin, func(ctx context.Context, j p.Job, m p.Models, dir string, s p.Sink, _ ...team.RunOption) (p.Result, error) {
-		ran = true
-		if _, err := os.Stat(filepath.Join(runtime, claim)); err != nil {
-			fmt.Fprintf(os.Stderr, "workspace must exist while the team runs: %v\n", err)
-			os.Exit(1)
+	serve := make(chan error, 1)
+	go func() { serve <- Serve(ctx, c, "secret", path, false, nil) }()
+	if mode == "fail" {
+		// The team fails at once: wait for its slot to be released, then
+		// give any (wrong) exit reclaim ample time to surface.
+		for limit := time.Now().Add(10 * time.Second); ; {
+			n, e := activeCount(runtime)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if n == 0 {
+				break
+			}
+			if time.Now().After(limit) {
+				t.Fatal("the failed team's slot was not released")
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
-		return p.Result{Status: "no_changes"}, nil
-	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "child run failed: %v\n", err)
-		os.Exit(1)
+		time.Sleep(500 * time.Millisecond)
+		if _, e := os.Stat(filepath.Join(runtime, claim)); e != nil {
+			t.Fatalf("an abnormal team exit must keep the claim: %v", e)
+		}
+	} else {
+		// The team finishes at once: the parent's exit reclaim must remove
+		// the claim without any grace wait.
+		for limit := time.Now().Add(10 * time.Second); ; {
+			if _, e := os.Stat(filepath.Join(runtime, claim)); os.IsNotExist(e) {
+				break
+			}
+			if time.Now().After(limit) {
+				t.Fatal("the claim was not reclaimed after the resident team's normal exit")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
-	if !ran {
-		fmt.Fprintln(os.Stderr, "the run never executed")
-		os.Exit(1)
+	cancel()
+	if e := <-serve; e != nil && !errors.Is(e, context.Canceled) && !errors.Is(e, context.DeadlineExceeded) {
+		t.Fatalf("serve failed: %v", e)
 	}
-	if _, err := os.Stat(filepath.Join(runtime, claim)); !os.IsNotExist(err) {
-		fmt.Fprintf(os.Stderr, "claim not reclaimed after normal exit: %v\n", err)
-		os.Exit(1)
+}
+
+// TestExitReclaimRefusesSymlinkedClaim: a claim-named entry in the
+// runtime that is a symlink instead of a real directory is foreign state
+// — the exit path must refuse it and never follow the link to reclamation
+// actions against its target, even when the target itself looks like a
+// fully finished claim that the sweep would reclaim.
+func TestExitReclaimRefusesSymlinkedClaim(t *testing.T) {
+	runtime := t.TempDir()
+	claim := hexClaim("9999")
+	// The link target is a finished claim tree: released spool lock and
+	// nothing pending, so reclaimClaimOnce would remove it if followed.
+	target := newClaimDir(t, t.TempDir(), claim)
+	if err := os.Symlink(target, filepath.Join(runtime, claim)); err != nil {
+		t.Fatal(err)
+	}
+	reclaimOwnClaim(Config{Server: "http://reclaim.invalid", Runtime: runtime}, "tok", claim)
+	if _, err := os.Stat(filepath.Join(target, "spool.lock")); err != nil {
+		t.Fatalf("a symlinked claim entry must be refused, never followed to its target: %v", err)
 	}
 }
 
