@@ -428,6 +428,8 @@ if [ -n "$params" ]; then mcp "$params"; fi
 const recAssign = `{"name":"cv_assign","arguments":{"assignments":[{"id":"a","task":"Implement slice A"},{"id":"b","task":"Implement slice B"}]}}`
 
 func TestE2EWorkerProgressCrossRunnerRecovery(t *testing.T) {
+	// The stand-in changes the Team package's sandbox path for this serial test.
+	useTeamSandboxStandin(t)
 	for _, mode := range []string{"before integration", "partial integration", "reviewer startup failure"} {
 		t.Run(mode, func(t *testing.T) {
 			runRecRecovery(t, mode)
