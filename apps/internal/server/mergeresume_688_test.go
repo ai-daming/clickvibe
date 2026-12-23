@@ -469,9 +469,11 @@ func TestOffListTransientGetKeepsBreakpointInert(t *testing.T) {
 	if d.Hold != "needs_input" || d.Wait != nil || !d.Delivery.PreMerge || d.Delivery.Pending != "merge" {
 		t.Fatalf("the pause must stay inert without a backoff: hold=%s wait=%+v", d.Hold, d.Wait)
 	}
-	// The pause holds even after every backoff window would have spent:
+	// The pause holds even after every retry budget would have spent:
 	// a due claim pass with no Act must still not auto-drive the merge.
-	advanceClock(t, s, maxWaitWindow+time.Hour)
+	// The #743 budget is per-attempt counts over a bounded backoff, so one
+	// day outruns any chain it could arm.
+	advanceClock(t, s, 24*time.Hour)
 	if _, err := s.Claim(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -502,8 +504,9 @@ func TestBreakpointPauseIndependentOfResidualWait(t *testing.T) {
 	ctx := t.Context()
 	j := breakpoint(t, s, f, pr)
 	d, _ := readDecision(ctx, pr, j.Issue.ID)
-	// A stale wait record, already due: the shape a pre-#688 scan armed.
-	d.Wait = &extWait{Kind: "merge", First: s.now().Add(-maxWaitWindow - time.Hour), Next: s.now().Add(-time.Hour), Count: 1}
+	// A stale wait record, already due well past any budget: the shape a
+	// pre-#688 scan armed.
+	d.Wait = &extWait{Kind: "merge", First: s.now().Add(-24*time.Hour), Next: s.now().Add(-time.Hour), Count: 1}
 	if err := d.save(ctx, pr, j.Issue.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -615,11 +618,15 @@ func TestResumedMergeTransientPreWritePauseStillResumes(t *testing.T) {
 	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "resume"}); err != nil {
 		t.Fatalf("resume: %v", err)
 	}
-	// Every pass past the spent window pauses before the due step could
-	// write past it; the breakpoint identity never degrades.
-	advanceClock(t, s, maxWaitWindow+time.Hour)
-	if _, err := s.Claim(ctx); err != nil {
-		t.Fatal(err)
+	// Every due pass past the spent budget pauses before the due step
+	// could write past it; the breakpoint identity never degrades. The
+	// #743 budget counts merge attempts, so drive the due passes until
+	// the chain exhausts maxWaitCount.
+	for i := 0; i < maxWaitCount+2; i++ {
+		advanceClock(t, s, waitBackoff(i+1, "merge")+time.Minute)
+		if _, err := s.Claim(ctx); err != nil {
+			t.Fatalf("claim %d: %v", i+1, err)
+		}
 	}
 	d, _ := readDecision(ctx, pr, j.Issue.ID)
 	if f.merges != 0 || d.Hold != "paused" || d.Delivery == nil || d.Delivery.Pending != "merge" || !d.Delivery.PreMerge {
