@@ -280,23 +280,45 @@ func TestActApproveHoldsMergeGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.blockMerge(r1.Head)
+	// Merge parks unconditionally on its gate, so any test failure before
+	// the explicit release would otherwise leave A blocked forever (and
+	// leak a goroutine into later subtests with -count>1). Make the release
+	// idempotent-safe: if the test already released, this is a no-op.
+	defer g.releaseMerge(r1.Head)
 	// One bounded timer covers the whole concurrent phase — both approvals
-	// running, the release, and the final collection. It only fires on an
-	// actual hang; every other path unblocks through the result channels.
+	// running, the pre-release observations, the release, and the final
+	// collection — measured from the moment it starts, not from the
+	// release. Every path, including a failing assertion, unblocks through
+	// the result channels or the deferred release; the timer only fires on
+	// an actual hang beyond that budget.
 	dead := time.NewTimer(30 * time.Second)
 	defer dead.Stop()
+	// waitDead polls an observable condition under the same 30s budget,
+	// instead of stacking short waitFor deadlines on top of it.
+	waitDead := func(desc string, ok func() bool) {
+		if ok() {
+			return
+		}
+		for {
+			select {
+			case <-dead.C:
+				t.Fatalf("%s was not observed within the 30s budget", desc)
+			case <-time.After(10 * time.Millisecond):
+			}
+			if ok() {
+				return
+			}
+		}
+	}
 
 	aDone := make(chan error, 1)
 	go func() {
 		aDone <- s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: r1.Head,
 			Source: "web", Actor: "web:basic:alice", RequestID: "req-a"})
 	}()
-	waitFor(t, "A to reach the merge write", func() bool {
-		return g.entered("opaque") > 0
-	})
-	waitFor(t, "A to reach the merge write", func() bool {
+	waitDead("A reaching the merge write with head "+r1.Head, func() bool {
 		heads := g.reachedHeads()
-		return len(heads) == 1 && heads[0] == r1.Head
+		return g.entered("opaque") > 0 && len(heads) == 1 && heads[0] == r1.Head
 	})
 
 	bDone := make(chan error, 1)
@@ -311,7 +333,7 @@ func TestActApproveHoldsMergeGuard(t *testing.T) {
 	}
 	// The guard's waiter queue proves B is parked exactly on the merge
 	// guard; the heads snapshot proves B has not written ahead of A.
-	waitFor(t, "B to park on the merge guard", func() bool {
+	waitDead("B parking on the merge guard", func() bool {
 		return mergeWaiters(s, pr.Name) == 1
 	})
 	if heads := g.reachedHeads(); len(heads) != 1 {
@@ -329,7 +351,7 @@ func TestActApproveHoldsMergeGuard(t *testing.T) {
 				t.Fatalf("approval %d failed: %v", i+1, err)
 			}
 		case <-dead.C:
-			t.Fatal("approvals did not finish within 30s after the guard was released")
+			t.Fatal("concurrent approval phase did not finish within its 30s budget")
 		}
 	}
 	heads := g.reachedHeads()
