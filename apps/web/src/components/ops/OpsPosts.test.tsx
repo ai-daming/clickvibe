@@ -566,6 +566,81 @@ describe('OpsPosts', () => {
     expect(bodies[2].textContent).toBe('引甲\n\n\n引乙')
   })
 
+  it('keeps source blank lines around and between escaped raw HTML blocks (post and quote)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          posts: [
+            // raw HTML before a paragraph, one blank line
+            makePost({ id: 'p1', text: '<div>日志</div>\n\n结果' }),
+            // same shape with three blank lines, plus the same pair in quotes
+            makePost({
+              id: 'p2',
+              text: '<div>日志</div>\n\n\n\n结果',
+              quotes: [
+                '<div>引日志</div>\n\n引用结果',
+                '<div>引日志</div>\n\n\n\n引用结果',
+              ],
+            }),
+            // raw HTML after a paragraph
+            makePost({ id: 'p3', text: '结果\n\n<div>日志</div>' }),
+            // two adjacent raw HTML blocks separated by blank lines
+            makePost({ id: 'p4', text: '<div>甲</div>\n\n\n\n<div>乙</div>' }),
+          ],
+        } satisfies PostsResponse),
+      ),
+    )
+    render(<OpsPosts {...props()} />)
+
+    await screen.findAllByText('结果')
+    const bodies = document.querySelectorAll('.ops-post-markdown')
+    // 4 post bodies + 2 quote bodies.
+    expect(bodies).toHaveLength(6)
+    // One blank line must stay distinct from three blank lines; the old
+    // behavior collapsed both raw-HTML gaps to a single newline.
+    expect(bodies[0].textContent).toBe('<div>日志</div>\n结果')
+    expect(bodies[1].textContent).toBe('<div>日志</div>\n\n\n结果')
+    expect(bodies[2].textContent).toBe('<div>引日志</div>\n引用结果')
+    expect(bodies[3].textContent).toBe('<div>引日志</div>\n\n\n引用结果')
+    expect(bodies[4].textContent).toBe('结果\n<div>日志</div>')
+    expect(bodies[5].textContent).toBe('<div>甲</div>\n\n\n<div>乙</div>')
+    // Raw HTML stays escaped literal text, never a live element.
+    for (const body of bodies) {
+      expect(body.querySelector('div')).toBeNull()
+      expect(body.querySelector('span')).toBeNull()
+    }
+  })
+
+  it('keeps real whitespace and newlines around inline raw HTML (post and quote)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          posts: [
+            makePost({
+              id: 'p1',
+              text: '前文 <span> </span> 后文\n\n另一段',
+              quotes: ['引用 <span> </span> 后文'],
+            }),
+          ],
+        } satisfies PostsResponse),
+      ),
+    )
+    render(<OpsPosts {...props()} />)
+
+    await screen.findByText(/前文/)
+    const bodies = document.querySelectorAll('.ops-post-markdown')
+    expect(bodies).toHaveLength(2)
+    // The space and soft newline inside/around inline raw tags are real
+    // source text (with positions), so they must not be stripped as if they
+    // were synthetic block separators.
+    expect(bodies[0].textContent).toBe('前文 <span> </span> 后文\n另一段')
+    expect(bodies[1].textContent).toBe('引用 <span> </span> 后文')
+    expect(bodies[0].querySelector('span')).toBeNull()
+    expect(bodies[1].querySelector('span')).toBeNull()
+  })
+
   it('keeps unused link definitions verbatim from the source (post and quote)', async () => {
     const statusLine = '[日志]:   <完成>'
     vi.stubGlobal(

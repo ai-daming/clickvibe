@@ -81,30 +81,24 @@ function remarkUnusedDefinitionsAsText() {
   }
 }
 
-// Inline elements that a whitespace-only text node may legitimately separate
-// (e.g. the spaces in "a *x* *y* b"). br is intentionally absent: a hard
-// break plus a following newline would render as a duplicate line break
-// under whitespace-pre-wrap.
-const PHRASING = new Set([
-  'a', 'abbr', 'b', 'bdi', 'bdo', 'cite', 'code', 'data', 'del', 'dfn', 'em', 'i', 'img',
-  'ins', 'kbd', 'mark', 'q', 's', 'samp', 'small', 'span', 'strong', 'sub', 'sup', 'time',
-  'u', 'var', 'wbr',
-])
-
-// rehype plugin: replace the whitespace-only newlines remark-rehype inserts
-// between block nodes with the source gap's extra blank lines (newline count
-// in the gap minus the one synthetic newline). Under whitespace-pre-wrap this
-// renders exactly the blank lines the post had, without duplicating the
-// single break between tightly adjacent blocks (list items, hard breaks).
-// Code (pre/code subtrees) is left untouched so blank lines in fenced code
-// blocks survive; text nodes that also carry real content are never touched.
+// rehype plugin: replace the newline remark-rehype synthesizes between block
+// nodes (and around loose block containers) with the source gap's extra blank
+// lines (newline count in the gap minus the one synthetic newline). Under
+// whitespace-pre-wrap this renders exactly the blank lines the post had,
+// without duplicating the single break between tightly adjacent blocks (list
+// items, hard breaks).
+//
+// Synthetic newlines are the only newline-only text nodes without a source
+// position: real whitespace text (including inside raw inline HTML such as
+// "<span> </span>") carries its source position and stays untouched. This
+// also treats escaped raw HTML blocks as block boundaries, so a gap after
+// "<div>日志</div>" keeps its blank lines. Code (pre/code subtrees) is left
+// untouched so blank lines in fenced code blocks survive.
 function rehypeFaithfulGaps() {
   const newlineCount = (value: string): number => (value.match(/\n/g) ?? []).length
   const sourceOf = (file?: { value?: unknown }): string =>
     typeof file?.value === 'string' ? file.value : String(file?.value ?? '')
   let source = ''
-  const isBlockBoundary = (node: RootContent | undefined): boolean =>
-    node === undefined || (node.type === 'element' && !PHRASING.has(node.tagName))
   const visit = (parent: HastRoot | Element): void => {
     if (parent.type === 'element' && (parent.tagName === 'pre' || parent.tagName === 'code')) return
     const children = parent.children as RootContent[]
@@ -120,7 +114,11 @@ function rehypeFaithfulGaps() {
           // duplicate under whitespace-pre-wrap
           child.value = child.value.replace(/^[ \t]*\n/, '')
           if (child.value === '') continue
-        } else if (/^\s*$/.test(child.value) && isBlockBoundary(prev) && isBlockBoundary(next)) {
+        } else if (
+          child.position === undefined &&
+          /^\s*$/.test(child.value) &&
+          child.value.includes('\n')
+        ) {
           const prevEnd = prev?.position?.end.offset
           const nextStart = next?.position?.start.offset
           if (typeof prevEnd === 'number' && typeof nextStart === 'number') {
