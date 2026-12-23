@@ -45,6 +45,45 @@ func decodeCollaboration(t *testing.T, body []byte) collaborationReport {
 	return rep
 }
 
+// projectDelivery projects pending as the Server's owed step verbatim —
+// internal waits (gate, checks, lane) included — and keeps an inherited
+// approval bound to its recorded head/base rather than the current PR head.
+func TestProjectDeliveryKeepsPendingStepAndApprovalBinding(t *testing.T) {
+	t.Parallel()
+	for _, step := range []string{"publish", "review", "merge", "close", "gate", "checks", "lane"} {
+		d := decision{Delivery: &delivery{Pending: step}}
+		got := projectDelivery(d)
+		if got == nil || got.Pending != step {
+			t.Fatalf("pending %q must be projected as the owed step: %+v", step, got)
+		}
+	}
+	oldHead := strings.Repeat("a", 40)
+	prHead := strings.Repeat("b", 40)
+	base := strings.Repeat("d", 40)
+	d := decision{
+		Hold: "queue",
+		Delivery: &delivery{
+			Pending:  "lane",
+			PR:       p.PR{ID: "pr-1", Branch: "b", Head: prHead, Base: base, Merged: true},
+			Approval: &approvalTrace{Head: oldHead, Base: base, Source: "web", Actor: "web:basic:alice", RequestID: "req-old"},
+		},
+		HumanApprovals: []humanApproval{{
+			Project: "demo",
+			Trace:   approvalTrace{Head: strings.Repeat("c", 40), Base: base, Source: "web", Actor: "web:basic:alice", RequestID: "req-hist"},
+		}},
+	}
+	got := projectDelivery(d)
+	if got == nil || got.Pending != "lane" || got.PR == nil || got.PR.Head != prHead || !got.PR.Merged {
+		t.Fatalf("delivery facts must stay as recorded: %+v", got)
+	}
+	if got.Approval == nil || got.Approval.Head != oldHead || got.Approval.Base != base {
+		t.Fatalf("inherited approval must stay bound to its recorded candidate: %+v", got.Approval)
+	}
+	if len(got.Approvals) != 1 || got.Approvals[0].Head != strings.Repeat("c", 40) {
+		t.Fatalf("retained historical approvals are projected separately: %+v", got.Approvals)
+	}
+}
+
 func TestCollaborationWithdrawsBothDelegationsWhenStoppingContinuation(t *testing.T) {
 	t.Parallel()
 	oldSession, current := p.RunSession("old"), p.RunSession("current")
