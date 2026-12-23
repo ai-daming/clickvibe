@@ -1,3 +1,5 @@
+import TurnIcon, { displayPhase } from '../TurnIcon'
+import { turnOf } from '../../lib/derive'
 import type { Item } from '../../api/types'
 import {
   ACTIVE_MEMBER_LIMIT,
@@ -21,14 +23,13 @@ import {
 // ProgressSummary stage and active-member capsules. Rows read purely from
 // the Item contract and fall back safely for legacy or incomplete data.
 
-function badgeClass(it: Item): string {
+function badgeClass(it: Item, phase: ReturnType<typeof displayPhase>): string {
   const kind = blockedKind(it)
   if (kind === 'dependency') return 'bg-amber-100 text-amber-800'
   if (kind === 'checks' || kind === 'retry') return 'bg-accentSoft text-accent'
   if (kind === 'block') return 'bg-danger/10 text-danger'
-  if (it.question_id || it.status === 'needs_input' || it.status === 'approval') {
-    return 'bg-danger/10 text-danger'
-  }
+  if (phase === 'waiting_you') return 'bg-amber-100 text-amber-800'
+  if (phase === 'approving') return 'bg-violet-100 text-violet-800'
   if (it.status === 'closed') return 'bg-ok/10 text-ok'
   if (it.status === 'paused' || it.status === 'cancelled') {
     return 'bg-inkMuted/10 text-inkMuted'
@@ -48,6 +49,7 @@ export default function OpsItemCard({
   onOpen: (project: string, issue: string) => void
 }) {
   const issueId = item.issue.id
+  const phase = displayPhase(turnOf({ issue_id: issueId }, item).phase, item)
   const running = item.status === 'running'
   const activeAt = typeof item.progress?.active_at === 'string' ? item.progress.active_at.trim() : ''
   const reason = stallLine(item)
@@ -86,8 +88,8 @@ export default function OpsItemCard({
       </span>
 
       <span className="mt-1 flex flex-wrap items-center gap-2 text-xs">
-        <span className={`rounded px-1.5 py-0.5 text-xs ${badgeClass(item)}`} data-testid="status-badge">
-          {itemStatusLabel(item)}
+        <span className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs ${badgeClass(item, phase)}`} data-testid="status-badge">
+          <TurnIcon phase={phase} />{itemStatusLabel(item)}
         </span>
         {running && hasRunClock(item) && (
           <span className="text-inkMuted" data-testid="run-time">

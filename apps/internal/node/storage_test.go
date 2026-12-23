@@ -99,7 +99,7 @@ func TestCollectStorageMeasuresAndClassifies(t *testing.T) {
 	// Non-claim runtime payload is measured in the total, not as a workspace.
 	mk(t, filepath.Join(runtime, "logs"), 500)
 	// A symlinked payload must not be followed into the numbers.
-	if err := os.Symlink("/etc", filepath.Join(runtime, "etc-link")); err != nil {
+	if err := storageTestLink(t, "/etc", filepath.Join(runtime, "etc-link")); err != nil {
 		t.Fatal("symlinks are mandatory on macOS and Linux:", err)
 	}
 

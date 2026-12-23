@@ -13,7 +13,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
@@ -104,10 +103,10 @@ func TestQueueVerifySynthesizesChecksAndImportsWithoutMovingRefs(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer probe.Close()
-	if err := syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := tryLockTestFileExclusive(probe); err != nil {
 		t.Fatalf("the queue verification must release its cache lease when it ends: %v", err)
 	}
-	syscall.Flock(int(probe.Fd()), syscall.LOCK_UN)
+	_ = unlockStateFile(probe)
 	if parents := gitOut2(t, repo, "log", "--format=%P", "-1", res.Head); parents != main+" "+cand {
 		t.Fatalf("the synthesis merges the current tip with the candidate: %q", parents)
 	}

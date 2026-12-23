@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ClipboardEvent } from 'react'
+import { Paperclip } from 'lucide-react'
 import { formatBytes } from '../lib/derive'
 import {
   MAX_ATTACHMENT_COUNT,
@@ -22,9 +23,10 @@ interface Props {
   onChange: (next: AttachmentSet) => void
   onError: (message: string) => void
   disabled?: boolean
+  compact?: boolean
 }
 
-export default function AttachmentEditor({ value, onChange, onError, disabled }: Props) {
+export default function AttachmentEditor({ value, onChange, onError, disabled, compact }: Props) {
   const [dragOver, setDragOver] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
 
@@ -83,7 +85,8 @@ export default function AttachmentEditor({ value, onChange, onError, disabled }:
       onDrop={(e) => {
         e.preventDefault()
         setDragOver(false)
-        addFiles(e.dataTransfer.files)
+        e.stopPropagation()
+        if (!disabled) addFiles(e.dataTransfer.files)
       }}
       className={dragOver ? 'rounded-lg border-2 border-dashed border-accent p-2' : 'rounded-lg border-2 border-dashed border-line p-2'}
     >
@@ -94,22 +97,22 @@ export default function AttachmentEditor({ value, onChange, onError, disabled }:
           onClick={() => fileInput.current?.click()}
           className="rounded-md border border-line bg-surfaceRaised px-2 py-1 text-xs text-ink hover:bg-surface"
         >
-          添加文件
+          {compact ? <><Paperclip size={18} /><span className="sr-only">添加文件</span></> : '添加文件'}
         </button>
-        <button
+        {!compact && <button
           type="button"
           disabled={disabled}
           onClick={addRef}
           className="rounded-md border border-line bg-surfaceRaised px-2 py-1 text-xs text-ink hover:bg-surface"
         >
           添加引用
-        </button>
+        </button>}
         {total > 0 && (
           <span className="text-xs text-inkMuted">
             {value.files.length + value.refs.length} 项 · {formatBytes(total)}
           </span>
         )}
-        <span className="text-xs text-inkMuted">最多 10 项（含引用），合计 50 MiB</span>
+        {!compact && <span className="text-xs text-inkMuted">最多 10 项（含引用），合计 50 MiB</span>}
         <input
           ref={fileInput}
           type="file"
@@ -244,3 +247,9 @@ function FileThumb({ pending }: { pending: PendingFile }) {
 }
 
 export { MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_COUNT }
+
+export function addDroppedFiles(files: FileList, value: AttachmentSet,
+  change: (v: AttachmentSet) => void, error: (msg: string) => void) {
+  const next = appendFiles(value, Array.from(files), error)
+  if (next) change(next)
+}

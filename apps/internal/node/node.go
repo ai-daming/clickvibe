@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -59,7 +58,7 @@ func (c *Config) removeFunc() func(string) error {
 	if c.removeOverride != nil {
 		return c.removeOverride
 	}
-	return os.RemoveAll
+	return removeClaimTree
 }
 
 func (c *Config) Validate() error {
@@ -305,13 +304,11 @@ func start(ctx context.Context, logger *slog.Logger, configPath string, j p.Job,
 	}
 	cmd := exec.Command(exe, "team", "-config", configPath)
 	cmd.Stdin = strings.NewReader(string(b))
-	cmd.ExtraFiles = []*os.File{lock}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	// No parent-side log handle at all: the child records its own bounded,
 	// redacted team.log under its spool lock, raw child stdout is discarded
 	// so private chat and model output never reach disk unfiltered, and a
 	// hot upgrade never depends on opening a file here.
-	if e = cmd.Start(); e != nil {
+	if e = startTeamProcess(cmd, lock); e != nil {
 		return e
 	}
 	go func() {
@@ -340,12 +337,11 @@ func Child(ctx context.Context, c Config, token string, stdin io.Reader, run Run
 	if e := c.Validate(); e != nil {
 		return e
 	}
-	lock := os.NewFile(3, "team")
-	if lock == nil {
-		return errors.New("missing owner descriptor")
+	lock, err := inheritedTeamLock()
+	if err != nil {
+		return err
 	}
 	defer lock.Close()
-	syscall.CloseOnExec(3)
 	var job p.Job
 	if err := json.NewDecoder(stdin).Decode(&job); err != nil {
 		return err

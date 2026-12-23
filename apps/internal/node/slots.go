@@ -9,17 +9,16 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 func Lock(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	f, err := openSlotFile(path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
 	}
-	if e := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
+	if e := trySlotLock(f); e != nil {
 		f.Close()
 		return nil, e
 	}
@@ -36,7 +35,7 @@ const taskLockAttempts = 3
 type lockOpener = func(string, int, os.FileMode) (*os.File, error)
 
 func lockTask(path string) (*os.File, error) {
-	return claimLock(path, os.OpenFile)
+	return claimLock(path, openSlotFile)
 }
 
 // claimLock takes a slot lock for a real claim. Flocking alone is not
@@ -52,11 +51,11 @@ func lockTask(path string) (*os.File, error) {
 func claimLock(path string, open lockOpener) (*os.File, error) {
 	var last error
 	for i := 0; i < taskLockAttempts; i++ {
-		f, err := open(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+		f, err := open(path, os.O_CREATE|os.O_RDWR|slotNoFollow, 0o600)
 		if err != nil {
 			return nil, err
 		}
-		e := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		e := trySlotLock(f)
 		if e != nil {
 			f.Close()
 			return nil, e // EWOULDBLOCK: a live team holds the slot
@@ -82,9 +81,9 @@ func claimLock(path string, open lockOpener) (*os.File, error) {
 // reclamation restarts with this claim. Probing activity in activeCount
 // never calls it. lockTask has already confirmed under the flock that the
 // descriptor is the file at the path, and the refresh is applied through
-// the descriptor itself — Futimes never follows a symlink out of the
-// runtime root. The error is reported, never silent: the flock still
-// guards the team, so only the timestamp may go stale.
+// the descriptor itself — the platform touchTime never follows a
+// symlink out of the runtime root. The error is reported, never silent:
+// the lock still guards the team, so only the timestamp may go stale.
 func touchTeamLock(path string, lock *os.File) error {
 	held, err := lock.Stat()
 	if err != nil {
@@ -97,20 +96,22 @@ func touchTeamLock(path string, lock *os.File) error {
 	if !os.SameFile(held, cur) {
 		return errors.New("team lock no longer at its path")
 	}
-	tv := syscall.NsecToTimeval(time.Now().UnixNano())
-	return syscall.Futimes(int(lock.Fd()), []syscall.Timeval{tv, tv})
+	return touchTime(lock)
 }
 
 // Each active team owns a lock inherited across exec. A new runner counts
 // the live processes before claiming more work. An empty lock file is inert.
 // countActive opens existing lock files only — never O_CREATE: a lock the
 // sweeper unlinked between listing and opening must not be resurrected as
-// an inert file here, and O_NOFOLLOW keeps a symlinked name from standing
-// in for a lock. A lock that cannot be opened at all is neither held by
-// this runner nor readable as zero activity: an unknown is reported as an
-// error, so capacity is never silently overstated.
+// an inert file here, and slotNoFollow keeps a symlinked name from
+// standing in for a lock. On Windows contention can also surface from
+// the open itself — a live holder's share mode refuses the second open
+// with a sharing violation reported as EWOULDBLOCK — so it is counted
+// the same as a failed probe lock. Only that known conflict counts as
+// occupancy (slotOpenBusy); every other open failure is an unknown and
+// is reported as an error, so capacity is never silently overstated.
 func activeCount(dir string) (int, error) {
-	return countActive(dir, os.OpenFile)
+	return countActive(dir, openSlotFile)
 }
 
 func countActive(dir string, open lockOpener) (int, error) {
@@ -123,14 +124,18 @@ func countActive(dir string, open lockOpener) (int, error) {
 		if !strings.HasSuffix(f.Name(), ".team") {
 			continue
 		}
-		l, e := open(filepath.Join(dir, f.Name()), os.O_RDWR|syscall.O_NOFOLLOW, 0)
+		l, e := open(filepath.Join(dir, f.Name()), os.O_RDWR|slotNoFollow, 0)
 		if e != nil {
 			if errors.Is(e, os.ErrNotExist) {
 				continue
 			}
+			if slotOpenBusy(e) {
+				count++ // live holder refused the open itself
+				continue
+			}
 			return 0, e
 		}
-		e = syscall.Flock(int(l.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		e = trySlotLock(l)
 		l.Close()
 		if e == nil {
 			continue // free: nobody holds the slot

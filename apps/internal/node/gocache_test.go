@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -236,7 +235,7 @@ func TestTrimSkippedWhileStraySessionLive(t *testing.T) {
 	// The stray group is this test's own process group — alive by the
 	// sweep's groupAlive fact — and the start marker is injected so the
 	// record matches without needing ps inside the sandbox.
-	pgid := syscall.Getpgrp()
+	pgid := storageTestSessionID()
 	if err := os.WriteFile(filepath.Join(claim, p.SessionsFile), []byte(p.FormatSessionRecord(pgid, "started-marker")), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -284,12 +283,7 @@ func TestTrimSkippedWhileStraySessionLive(t *testing.T) {
 // is reported redacted, without disclosing the cache path.
 func TestTrimNotesStatFailure(t *testing.T) {
 	t.Setenv("GOCACHE", "")
-	base := t.TempDir()
-	dir := filepath.Join(base, "cache", "go-build")
-	if err := os.MkdirAll(filepath.Join(base, "cache"), 0o000); err != nil {
-		t.Fatal(err)
-	}
-	defer os.Chmod(filepath.Join(base, "cache"), 0o700)
+	dir := storageUnstatableCache(t)
 	var notes []string
 	trimGoBuildCache(Config{GoBuildCache: dir}, time.Now(), func(s string) { notes = append(notes, s) })
 	joined := strings.Join(notes, "\n")
@@ -309,7 +303,7 @@ func TestTrimSkipsSuspiciousSessionFiles(t *testing.T) {
 	t.Setenv("GOCACHE", "")
 	old := time.Now().Add(-2 * time.Hour)
 	dead := p.FormatSessionRecord(999999, "gone")
-	live := p.FormatSessionRecord(syscall.Getpgrp(), "started-marker")
+	live := p.FormatSessionRecord(storageTestSessionID(), "started-marker")
 	var notes []string
 	note := func(s string) { notes = append(notes, s) }
 
@@ -368,7 +362,7 @@ func TestTrimSkipsSuspiciousSessionFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	claim := filepath.Join(linkRuntime, strings.Repeat("ef", 24))
-	if err := os.Symlink(target, filepath.Join(claim, p.SessionsFile)); err != nil {
+	if err := storageTestLink(t, target, filepath.Join(claim, p.SessionsFile)); err != nil {
 		t.Fatal(err)
 	}
 	ageClaim(linkRuntime, strings.Repeat("ef", 24))
@@ -378,7 +372,7 @@ func TestTrimSkipsSuspiciousSessionFiles(t *testing.T) {
 	// ever being opened for reading — this sample only runs once the
 	// implementation Lstats before opening, or it would block here.
 	fifoRuntime := sample(strings.Repeat("ab", 24), "")
-	if err := syscall.Mkfifo(filepath.Join(fifoRuntime, strings.Repeat("ab", 24), p.SessionsFile), 0o600); err != nil {
+	if err := storageTestSpecial(filepath.Join(fifoRuntime, strings.Repeat("ab", 24), p.SessionsFile), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ageClaim(fifoRuntime, strings.Repeat("ab", 24))

@@ -20,7 +20,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -80,25 +79,6 @@ func entryNamed(t *testing.T, l Layout, shard, name string, age time.Duration, s
 	return p
 }
 
-// dirEntry writes a real Go "-d" cache entry: a directory holding exactly
-// one executable file.
-func dirEntry(t *testing.T, l Layout, shard string, age time.Duration, size int) string {
-	t.Helper()
-	d := filepath.Join(l.Path, shard, shard+hex62+"-d")
-	if err := os.MkdirAll(d, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	bin := filepath.Join(d, shard+hex62)
-	if err := os.WriteFile(bin, make([]byte, size), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	old := time.Now().Add(-age)
-	if err := os.Chtimes(d, old, old); err != nil {
-		t.Fatal(err)
-	}
-	return d
-}
-
 // entryMtime writes a fake cache entry with an exact absolute mtime, so a
 // boundary test can pin the retention comparison to the instant.
 func entryMtime(t *testing.T, l Layout, shard string, mtime time.Time, size int) string {
@@ -116,42 +96,94 @@ func noteLines() (func(string), *[]string) {
 }
 
 func TestResolveEnvCacheIsNeverManaged(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	l, err := Resolve("/tmp/user-cache/go-build", "")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	external := filepath.Join(t.TempDir(), "user-cache", "go-build")
+	if err := os.MkdirAll(external, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	foreign := filepath.Join(external, "user-data")
+	if err := os.WriteFile(foreign, []byte("user data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	l, err := Resolve(external, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if l.Managed {
 		t.Fatal("explicit GOCACHE must not be adopted for cleanup")
 	}
-	if l.Path != "/tmp/user-cache/go-build" {
+	if l.Path != external {
 		t.Fatalf("path changed: %s", l.Path)
+	}
+	// Ensure and Trim must never take over an external GOCACHE.
+	if err := l.Ensure(); err != nil {
+		t.Fatalf("ensure of an external GOCACHE must be a no-op: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(external, Marker)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("ensure must not write a marker into an external GOCACHE")
+	}
+	note, lines := noteLines()
+	Trim(l, Options{}, time.Now(), note)
+	if len(*lines) != 0 {
+		t.Fatalf("trim of an external GOCACHE must not touch it: %q", strings.Join(*lines, "\n"))
+	}
+	if data, err := os.ReadFile(foreign); err != nil || string(data) != "user data" {
+		t.Fatalf("external GOCACHE content must stay untouched: %q %v", data, err)
 	}
 }
 
 func TestResolveConfiguredPathIsManaged(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	l, err := Resolve("", "/tmp/other/cv-go-cache")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	cfg := filepath.Join(t.TempDir(), "other", "cv-go-cache")
+	l, err := Resolve("", cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !l.Managed || l.Path != "/tmp/other/cv-go-cache" {
+	if !l.Managed || l.Path != cfg {
 		t.Fatalf("configured path must be managed, got %+v", l)
 	}
 	// The environment beats the configuration: an inherited GOCACHE keeps
-	// its original behaviour untouched by any configured cache.
-	l, err = Resolve("/tmp/env-cache", "/tmp/other/cv-go-cache")
+	// its original behaviour untouched by any configured cache. Ensure and
+	// Trim must never take it over.
+	envCache := filepath.Join(t.TempDir(), "env-cache")
+	if err := os.MkdirAll(envCache, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	foreign := filepath.Join(envCache, "user-data")
+	if err := os.WriteFile(foreign, []byte("user data"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	l, err = Resolve(envCache, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if l.Managed || l.Path != "/tmp/env-cache" {
+	if l.Managed || l.Path != envCache {
 		t.Fatalf("env GOCACHE must win and stay unmanaged, got %+v", l)
+	}
+	if err := l.Ensure(); err != nil {
+		t.Fatalf("ensure of an external GOCACHE must be a no-op: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(envCache, Marker)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("ensure must not write a marker into an external GOCACHE")
+	}
+	note, lines := noteLines()
+	Trim(l, Options{}, time.Now(), note)
+	if len(*lines) != 0 {
+		t.Fatalf("trim of an external GOCACHE must not touch it: %q", strings.Join(*lines, "\n"))
+	}
+	if data, err := os.ReadFile(foreign); err != nil || string(data) != "user data" {
+		t.Fatalf("external GOCACHE content must stay untouched: %q %v", data, err)
 	}
 	if _, err := Resolve("", "relative/path"); err == nil {
 		t.Fatal("a configured relative cache path must be rejected")
 	}
 	t.Run("unresolvable home", func(t *testing.T) {
 		t.Setenv("HOME", "")
+		t.Setenv("USERPROFILE", "")
 		if _, err := Resolve("", ""); err == nil {
 			t.Fatal("an unresolvable home must be an error")
 		}
@@ -161,6 +193,7 @@ func TestResolveConfiguredPathIsManaged(t *testing.T) {
 func TestResolveDefaultUnderHome(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	l, err := Resolve("", "")
 	if err != nil {
 		t.Fatal(err)
@@ -168,6 +201,14 @@ func TestResolveDefaultUnderHome(t *testing.T) {
 	want := filepath.Join(home, ".local", "clickvibe", "cache", "go-build")
 	if !l.Managed || l.Path != want {
 		t.Fatalf("default: %+v, want %s", l, want)
+	}
+	// The resolved default cache must be usable as ours: ensure succeeds
+	// and the ownership check confirms the installed marker.
+	if err := l.Ensure(); err != nil {
+		t.Fatalf("ensure of the default cache: %v", err)
+	}
+	if err := l.Owned(); err != nil {
+		t.Fatalf("the ensured default cache must be owned: %v", err)
 	}
 }
 
@@ -203,7 +244,8 @@ func TestEnsureRefusesForeignMarkerShapes(t *testing.T) {
 	}
 	// A symlinked marker is never adopted.
 	l := mk(func(dir string) error {
-		return os.Symlink("/etc/passwd", filepath.Join(dir, Marker))
+		testSymlink(t, "/etc/passwd", filepath.Join(dir, Marker))
+		return nil
 	})
 	if err := l.Ensure(); err == nil {
 		t.Fatal("a symlinked marker must not be adopted")
@@ -252,9 +294,7 @@ func TestEnsureRefusesForeignMarkerShapes(t *testing.T) {
 func TestEnsureRefusesSymlinkedPathComponents(t *testing.T) {
 	outside := t.TempDir()
 	link := filepath.Join(t.TempDir(), "link")
-	if err := os.Symlink(outside, link); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, outside, link)
 	l := Layout{Path: filepath.Join(link, "cache", "go-build"), Managed: true}
 	if err := l.Ensure(); err == nil {
 		t.Fatal("a cache path through a symlinked directory must be refused")
@@ -296,15 +336,14 @@ func TestTrimKeepsDEntryWithNonRegularSingleObject(t *testing.T) {
 	if err := os.MkdirAll(d, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("../elsewhere", filepath.Join(d, "ab"+hex62)); err != nil {
-		t.Fatal(err)
-	}
+	inner := filepath.Join(d, dEntryInnerFile("ab"))
+	testSymlink(t, "../elsewhere", inner)
 	old := time.Now().Add(-30 * 24 * time.Hour)
 	if err := os.Chtimes(d, old, old); err != nil {
 		t.Fatal(err)
 	}
 	Trim(l, Options{}, time.Now(), func(string) {})
-	if _, err := os.Lstat(filepath.Join(d, "ab"+hex62)); err != nil {
+	if _, err := os.Lstat(inner); err != nil {
 		t.Fatal("a -d entry's non-regular inner object must never be removed")
 	}
 	if _, err := os.Lstat(d); err != nil {
@@ -505,21 +544,16 @@ func TestTrimNeverFollowsSymlinks(t *testing.T) {
 	if err := os.WriteFile(outside, []byte("user data"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, filepath.Join(l.Path, "ab", "link")); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, outside, filepath.Join(l.Path, "ab", "link"))
 	linkedDir := filepath.Join(l.Path, "zz-escape")
-	if err := os.Symlink(t.TempDir(), linkedDir); err != nil {
-		t.Fatal(err)
-	}
+	escaped := t.TempDir()
+	testSymlink(t, escaped, linkedDir)
 	// A symlinked shard directory must not be traversed either.
 	realShard := filepath.Join(t.TempDir(), "realshard")
 	if err := os.MkdirAll(realShard, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(realShard, filepath.Join(l.Path, "cd")); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, realShard, filepath.Join(l.Path, "cd"))
 	Trim(l, Options{}, time.Now(), func(string) {})
 	if data, err := os.ReadFile(outside); err != nil || string(data) != "user data" {
 		t.Fatal("a symlinked target must never be touched")
@@ -582,9 +616,7 @@ func TestLeaseRefusesLinkedOrSpecialLeaseFile(t *testing.T) {
 	if err := os.Remove(filepath.Join(l.Path, LeaseName)); err != nil && !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, filepath.Join(l.Path, LeaseName)); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, outside, filepath.Join(l.Path, LeaseName))
 	if _, err := l.SharedLease(); err == nil {
 		t.Fatal("a symlinked lease file must be refused")
 	}
@@ -596,7 +628,7 @@ func TestLeaseRefusesLinkedOrSpecialLeaseFile(t *testing.T) {
 	if err := os.Remove(fifo); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+	if err := testSpecial(fifo); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
@@ -643,9 +675,7 @@ func TestOwnedRefusesInternalSymlinkAndFifoMarker(t *testing.T) {
 	if err := os.Remove(filepath.Join(l.Path, Marker)); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("innocent", filepath.Join(l.Path, Marker)); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, "innocent", filepath.Join(l.Path, Marker))
 	if err := l.Ensure(); err == nil {
 		t.Fatal("an internal symlinked marker must not be adopted")
 	}
@@ -658,7 +688,7 @@ func TestOwnedRefusesInternalSymlinkAndFifoMarker(t *testing.T) {
 	if err := os.Remove(filepath.Join(l.Path, Marker)); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Mkfifo(filepath.Join(l.Path, Marker), 0o600); err != nil {
+	if err := testSpecial(filepath.Join(l.Path, Marker)); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
@@ -671,7 +701,7 @@ func TestOwnedRefusesInternalSymlinkAndFifoMarker(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("a FIFO marker must be refused without blocking")
 	}
-	if fi, err := os.Lstat(filepath.Join(l.Path, Marker)); err != nil || fi.Mode()&os.ModeNamedPipe == 0 {
+	if fi, err := os.Lstat(filepath.Join(l.Path, Marker)); err != nil || !specialMode(fi) {
 		t.Fatalf("the FIFO must stay untouched: %v %v", fi, err)
 	}
 }
@@ -789,7 +819,7 @@ func TestTrimCountsInnerBytesWhenDirRemovalFails(t *testing.T) {
 	if _, err := os.Lstat(d); err != nil {
 		t.Fatal("the entry directory must stay for the retry")
 	}
-	if _, err := os.Lstat(filepath.Join(d, "ab"+hex62)); !os.IsNotExist(err) {
+	if _, err := os.Lstat(filepath.Join(d, dEntryInnerFile("ab"))); !os.IsNotExist(err) {
 		t.Fatal("the executable itself must be gone")
 	}
 }
@@ -833,7 +863,7 @@ func TestEnsureConcurrentLeafCreationMarksOnce(t *testing.T) {
 	if err != nil || !fi.Mode().IsRegular() {
 		t.Fatalf("marker: %v", err)
 	}
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Nlink != 1 {
+	if n := testLinkCount(t, filepath.Join(path, Marker), fi); n != 1 {
 		t.Fatal("exactly one marker must exist")
 	}
 }
@@ -870,13 +900,7 @@ func TestLeaseKeepsCloseOnExec(t *testing.T) {
 	// clearing the flag leaks the lock into every future child of the
 	// whole process. The lease is held by the team process itself, not
 	// across exec.
-	flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, lease.f.Fd(), syscall.F_GETFD, 0)
-	if errno != 0 {
-		t.Fatal(errno)
-	}
-	if flags&syscall.FD_CLOEXEC == 0 {
-		t.Fatal("the lease fd must keep close-on-exec: clearing it leaks the lock process-wide")
-	}
+	testLeaseNoInherit(t, lease.f)
 	// A second shared holder is fine; an exclusive acquirer is blocked.
 	second, err := l.SharedLease()
 	if err != nil {
@@ -888,9 +912,7 @@ func TestLeaseKeepsCloseOnExec(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer other.Close()
-	if err := syscall.Flock(int(other.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
-		t.Fatal("an exclusive acquirer must be blocked by the shared lease")
-	}
+	testExclusiveBlocked(t, other)
 }
 
 func TestRealGoBuildCacheHitAndTrimSafety(t *testing.T) {
@@ -1011,7 +1033,7 @@ func programNameDEntry(t *testing.T, l Layout, name, content string, age time.Du
 // reclaimable like any other.
 func TestTrimRemovesDEntryWithRealProgramName(t *testing.T) {
 	l := tempCache(t)
-	d := programNameDEntry(t, l, "cv-check-1.2.3", "real program bytes", 30*24*time.Hour)
+	d := programNameDEntry(t, l, cvCheckProgramName, "real program bytes", 30*24*time.Hour)
 	Trim(l, Options{}, time.Now(), func(string) {})
 	if _, err := os.Lstat(d); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("a -d entry whose program-name file hashes to the entry's OutputID must be reclaimed")
@@ -1027,7 +1049,7 @@ func TestTrimKeepsDEntryWithMismatchedContent(t *testing.T) {
 	if err := os.MkdirAll(d, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(d, "cv-check-1.2.3"), []byte("wrong bytes"), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(d, cvCheckProgramName), []byte("wrong bytes"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	old := time.Now().Add(-30 * 24 * time.Hour)
@@ -1090,9 +1112,7 @@ func TestSharedLeaseRefusesSwappedSymlinkRoot(t *testing.T) {
 	if err := os.Rename(l.Path, real); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(real, l.Path); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, real, l.Path)
 	if _, err := l.SharedLease(); err == nil {
 		t.Fatal("a swapped symlink root must be refused a lease")
 	}
@@ -1113,9 +1133,7 @@ func TestTrimRefusesSwappedSymlinkRoot(t *testing.T) {
 	if err := os.Rename(l.Path, real); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(real, l.Path); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, real, l.Path)
 	note, lines := noteLines()
 	Trim(l, Options{}, time.Now(), note)
 	joined := strings.Join(*lines, "\n")
@@ -1207,9 +1225,7 @@ func TestPublishMarkerRefusesPreexistingStaging(t *testing.T) {
 	// The staging-name shape of the previous implementation, planted as a
 	// symlink to a file outside the cache.
 	legacy := filepath.Join(l.Path, Marker+".publish")
-	if err := os.Symlink(outside, legacy); err != nil {
-		t.Fatal(err)
-	}
+	testSymlink(t, outside, legacy)
 	if err := l.Ensure(); err == nil {
 		t.Fatal("a pre-existing staging symlink must abort publication")
 	}
@@ -1456,7 +1472,7 @@ func TestEnsureRefusesHardLinkedMarkerWithStagingShapedTwin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Nlink != 2 {
+	if n := testLinkCount(t, filepath.Join(l.Path, Marker), fi); n != 2 {
 		t.Fatalf("precondition: the marker must be two-linked, got %v", fi)
 	}
 	if err := l.Ensure(); err == nil {
@@ -1468,7 +1484,7 @@ func TestEnsureRefusesHardLinkedMarkerWithStagingShapedTwin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Nlink != 2 {
+	if n := testLinkCount(t, filepath.Join(l.Path, Marker), fi); n != 2 {
 		t.Fatalf("the refused marker must stay untouched: %v", fi)
 	}
 	if b, err := os.ReadFile(filepath.Join(l.Path, Marker)); err != nil || string(b) != markerContent {
@@ -1495,7 +1511,7 @@ func TestEnsureRefusesHardLinkedMarkerOutsideTheCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Nlink != 2 {
+	if n := testLinkCount(t, filepath.Join(l.Path, Marker), fi); n != 2 {
 		t.Fatalf("the refused marker must stay untouched: %v", fi)
 	}
 	if b, err := os.ReadFile(outside); err != nil || string(b) != markerContent {
