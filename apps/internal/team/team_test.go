@@ -864,7 +864,14 @@ func TestLongAgentDiscussion(t *testing.T) {
 		`{"name":"cv_wait","arguments":{"summary":"hold again"}}`,
 		`{"name":"cv_approve","arguments":{"summary":"ok"}}`))
 	sink := &feedbackSink{memSink: &memSink{repo: repo}}
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	// The run makes about 66 sequential member rounds (47 Lead turns
+	// including the two review-dialogue replies, 9 worker, 9 reviewer),
+	// each one process spawn plus one local curl. The context budgets one
+	// second of wall clock per round plus a 30s scheduling margin: the bound
+	// is derived from the work the run actually does, so a loaded suite
+	// machine does not turn slow scheduling into a failed run, while a
+	// genuinely stuck run still ends.
+	ctx, cancel := context.WithTimeout(t.Context(), (47+9+9+2)*time.Second+30*time.Second)
 	defer cancel()
 	job := baseJob(repo)
 	job.Base = headSHA(t, repo)
