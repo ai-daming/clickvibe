@@ -58,6 +58,8 @@ type checkReport struct {
 	Role         string   `json:"role,omitempty"`
 	Delegation   int      `json:"delegation,omitempty"`
 	Baseline     string   `json:"baseline,omitempty"`
+	HostOS       string   `json:"host_os,omitempty"`   // runtime.GOOS of the launcher process that actually spawned the command (#824)
+	HostArch     string   `json:"host_arch,omitempty"` // runtime.GOARCH of the launcher process that actually spawned the command (#824)
 	Command      string   `json:"command,omitempty"`
 	Argv         []string `json:"argv,omitempty"`
 	Workdir      string   `json:"workdir,omitempty"`
@@ -400,6 +402,7 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 		ctx = context.Background()
 	}
 	startedAt := time.Now()
+	hostOS, hostArch := localLaunchPlatform()
 	gaps := &checkGapRecorder{}
 	useJournal := journal != nil && validEvidenceIdent(ident)
 	var captureJournal EvidenceJournal
@@ -436,6 +439,8 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 		Role:       ident.Role,
 		Delegation: ident.Deleg,
 		Baseline:   oneLine(t.redactCheckText(meta.Baseline)),
+		HostOS:     hostOS,
+		HostArch:   hostArch,
 		Command:    oneLine(t.redactCheckText(strings.Join(argv, " "))),
 		Workdir:    t.checkWorkdirLabel(wt),
 		Commit:     commit,

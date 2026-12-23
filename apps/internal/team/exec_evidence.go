@@ -43,6 +43,7 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 		ctx = context.Background()
 	}
 	startedAt := time.Now()
+	hostOS, hostArch := localLaunchPlatform()
 	gaps := &checkGapRecorder{}
 	useJournal := journal != nil && validEvidenceIdent(ident)
 	var captureJournal EvidenceJournal
@@ -85,6 +86,8 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 		Member:     ident.Member,
 		Role:       ident.Role,
 		Delegation: ident.Deleg,
+		HostOS:     hostOS,
+		HostArch:   hostArch,
 		Command:    oneLine(t.redactCheckText(strings.Join(argv, " "))),
 		Workdir:    t.checkWorkdirLabel(wt),
 		Commit:     commit,
