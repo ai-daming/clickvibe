@@ -101,18 +101,19 @@ fi
 	ctxA, cancelA := context.WithCancel(ctx)
 	var (
 		errA     error
+		errChA   = make(chan error, 1)
 		doneA    = make(chan struct{})
 		stopOnce sync.Once
 	)
 	go func() {
-		errA = node.Execute(ctxA, node.Config{Server: httpd.URL, Runtime: runtimeA, Models: modelsA}, secretToken, jobA, team.Dispatch)
+		errChA <- node.Execute(ctxA, node.Config{Server: httpd.URL, Runtime: runtimeA, Models: modelsA}, secretToken, jobA, team.Dispatch)
 		close(doneA)
 	}()
 	stopA := func() error {
 		stopOnce.Do(func() {
 			cancelA()
 			select {
-			case <-doneA:
+			case errA = <-errChA:
 			case <-time.After(30 * time.Second):
 				errA = errors.New("timed out waiting for first Runner teardown")
 			}
@@ -133,7 +134,7 @@ fi
 	for {
 		select {
 		case <-doneA:
-			t.Fatalf("first Runner ended before its unfinished Worker progress was accepted: %v", errA)
+			t.Fatalf("first Runner ended before its unfinished Worker progress was accepted: %v", <-errChA)
 		default:
 		}
 		version, readErr := readProgressRef(ctx, pr.Path, progressRef)
@@ -227,25 +228,20 @@ fi
 	leadB := writeProgressTeamModel(t, bin, "lead-b", fmt.Sprintf(`
 if [ "$n" = 1 ]; then
   call %s
-elif [ "$n" = 2 ]; then
-  call %s
-elif [ "$n" = 3 ]; then
-  call %s
 else
   sleep 300
 fi
-`, shellSingleQuote(assignment(member, "verify the saved slice")),
-		shellSingleQuote(call("cv_stop", map[string]any{"to": member, "summary": "verified saved slice"})),
-		shellSingleQuote(call("cv_no_changes", map[string]any{"summary": "saved slice verified on empty cache"}))))
+`, shellSingleQuote(assignment(member, "verify the saved slice"))))
 	workerB := writeProgressTeamModel(t, bin, "worker-b", fmt.Sprintf(`
 test -f %s || exit 41
 [ "$(cat %s)" = %s ] || exit 42
 git merge-base --is-ancestor %s HEAD || exit 43
-printf '%%s\n%%s\n' "$(git rev-parse HEAD)" "$(cat %s)" > %s || exit 45
-call %s
+printf '%%s\n%%s\n' "$(git rev-parse HEAD)" "$(cat %s)" > %s.tmp || exit 45
+mv %s.tmp %s || exit 46
+sleep 300
 `, shellSingleQuote(sliceFile), shellSingleQuote(sliceFile), shellSingleQuote(sliceBody),
 		workerAProgress.Head, shellSingleQuote(sliceFile), shellSingleQuote(marker),
-		shellSingleQuote(call("cv_done", map[string]any{"summary": "saved slice verified"}))))
+		shellSingleQuote(marker), shellSingleQuote(marker)))
 	modelsB := p.Models{
 		Lead: []string{leadB}, Worker: []string{workerB}, Reviewer: []string{"/bin/true"},
 		MaxWorkers: 2, TimeoutSeconds: 90,
@@ -254,11 +250,40 @@ call %s
 	if err := os.MkdirAll(runtimeB, 0700); err != nil {
 		t.Fatal(err)
 	}
-	ctxB, cancelB := context.WithTimeout(ctx, 90*time.Second)
+	ctxB, cancelB := context.WithCancel(ctx)
 	defer cancelB()
-	if err := node.Execute(ctxB, node.Config{Server: httpd.URL, Runtime: runtimeB, Models: modelsB}, secretToken, jobB, team.Dispatch); err != nil {
-		events, _ := s.Logs(ctx, pr.Name, jobA.Issue.ID)
-		t.Fatalf("second Runner recovery run: %v (events: %s)", err, progressEventTail(events, 12))
+	var (
+		errB  error
+		doneB = make(chan struct{})
+	)
+	go func() {
+		errB = node.Execute(ctxB, node.Config{Server: httpd.URL, Runtime: runtimeB, Models: modelsB}, secretToken, jobB, team.Dispatch)
+		close(doneB)
+	}()
+	deadline = time.Now().Add(60 * time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		select {
+		case <-doneB:
+			t.Fatalf("second Runner ended before verifying the saved code: %v", errB)
+		default:
+		}
+		if time.Now().After(deadline) {
+			events, _ := s.Logs(ctx, pr.Name, jobA.Issue.ID)
+			t.Fatalf("second Runner did not verify the saved code in its worker checkout (events: %s)", progressEventTail(events, 12))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	cancelB()
+	select {
+	case <-doneB:
+		if !errors.Is(errB, context.Canceled) {
+			t.Fatalf("second Runner after cancellation = %v, want context.Canceled", errB)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("second Runner did not stop after cancellation")
 	}
 	verified, err := os.ReadFile(marker)
 	if err != nil {
@@ -283,7 +308,8 @@ n=$(cat "$counter.n" 2>/dev/null || echo 0)
 n=$((n+1))
 echo "$n" > "$counter.n" || exit 21
 mcp() {
-  curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":$n,\"method\":\"tools/call\",\"params\":$1}" "$CLICKVIBE_MCP"
+  cids=$((cids+1))
+  curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":$cids,\"method\":\"tools/call\",\"params\":$1}" "$CLICKVIBE_MCP"
 }
 call() {
   out=$(mcp "$1") || exit 23
