@@ -454,7 +454,7 @@ describe('Workspace issue body proposal decisions', () => {
   })
 
   it('rejects the proposal from the body tab and keeps the current body after refresh', async () => {
-    const kept = makeItem({ status: 'running' })
+    const kept = makeItem({ status: 'running', issue: { id: '42', title: '登录页记住我', body: '现行正文内容' } })
     const s = bodyScenario({ convs: [makeConv({ id: 'c1', issue_id: '42' })], items: [itemWithProposal()] })
     const user = userEvent.setup()
     render(<Workspace />)
@@ -467,6 +467,7 @@ describe('Workspace issue body proposal decisions', () => {
 
     s.releaseRefresh([kept])
     await bodyPanel()
+    await vi.waitFor(() => expect(screen.getByRole('tabpanel', { name: '工单正文' })).not.toHaveTextContent('提案正文内容'))
     await vi.waitFor(() => expect(s.itemReads()).toBeGreaterThanOrEqual(2))
     const panel = within(screen.getByRole('tabpanel', { name: '工单正文' }))
     expect(screen.getByRole('tabpanel', { name: '工单正文' })).toHaveTextContent('现行正文内容')
