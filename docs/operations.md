@@ -146,7 +146,7 @@ Standard Ubuntu installation root: `~/.local/clickvibe/` with user units `clickv
 
 ## 7. Incident Triage & Recovery Rules
 
-- **Automatic backoff vs. immediate pause**: Transient external errors (HTTP 429/5xx, pending required CI, model rate limits) enter persisted exponential backoff (30s doubling up to 16m, max 6 retries / 1h per delivery chain) and release Runner capacity. Deterministic errors (auth, permission, invalid config, billing) surface immediately.
+- **Automatic backoff vs. immediate pause**: Transient external errors (HTTP 429/5xx, model rate limits) enter persisted exponential backoff (30s doubling up to 16m, max 6 retries / 1h per delivery chain) and release Runner capacity. Pending GitHub checks have a separate polling budget (30 retries with delays capped at 2 minutes). Cancelled or timed-out checks pause delivery for recovery. Deterministic errors (auth, permission, invalid config, billing) surface immediately.
 - **Unknown external write outcomes**: Never blindly replay an external write (PR publish, review, merge, close) when the response is lost. ClickVibe persists the pending receipt and reconciles via read-only queries first; operators doing manual intervention should follow the same rule.
 - **Distinguishing environment failures from regressions**: When verifying a candidate without CI on a constrained host, create a clean baseline `git worktree` under `$TMPDIR`, run the failing package on both baseline and candidate, strip durations (`sed 's/ ([0-9.]*s)//'`), and diff the `--- FAIL:` sets. Matching failure sets reliably attribute failures to the host environment rather than relying on flaky failure counts.
 

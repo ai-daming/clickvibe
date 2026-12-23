@@ -193,7 +193,6 @@ type Project struct {
 	ProtectedPaths    []string           `json:"protected_paths,omitempty"`
 	ProtectedBranches []string           `json:"protected_branches,omitempty"`
 	RequireSpec       bool               `json:"require_spec,omitempty"`
-	RequiredCI        []string           `json:"required_ci,omitempty"`
 	// Guardrails overrides the job-level unattended-run hard-stop
 	// thresholds for this project; nil keeps the node-level configuration
 	// and the safe defaults. A pointer keeps the projection (and the lease
@@ -228,6 +227,10 @@ type PR struct {
 	Base   string `json:"base"` // SHA
 	Merged bool   `json:"merged"`
 	Closed bool   `json:"closed"`
+
+	// CIRecheck applies only to this read. The Server derives it from the
+	// candidate's existing poll or approval, never from a remote PR.
+	CIRecheck bool `json:"-"`
 }
 
 // Proposal is the Lead's proposed correction of an Issue body, bound to the
@@ -367,9 +370,9 @@ type CIDiagnoser interface {
 
 // CIVerdict is implemented by hosts whose merge gate reads hosted checks:
 // a read-only verdict of one exact candidate before any approval or merge
-// write. It returns nil when every required check passes, or the same
+// write. It returns nil when all reported checks pass, or the same
 // typed verdict the merge gate returns — pending while checks are still
-// running or unreported, failed once a required check failed. It never
+// running or unreported, failed on explicit failure, interrupted on cancellation or timeout. It never
 // issues a merge; hosts without a hosted merge gate do not implement it.
 type CIVerdict interface {
 	CIVerdict(ctx context.Context, pr PR) error
@@ -634,7 +637,7 @@ type Host interface {
 	Lookup(ctx context.Context, issueID, branch string) (PR, error) // empty PR if absent
 	Publish(ctx context.Context, issue Issue, branch, head, base, summary string) (PR, error)
 	RecordReview(ctx context.Context, pr PR, review Review) error
-	Merge(ctx context.Context, pr PR) error // verify exact head/base and configured checks
+	Merge(ctx context.Context, pr PR) error // verify exact head/base and hosted checks
 	Close(ctx context.Context, id string) error
 }
 

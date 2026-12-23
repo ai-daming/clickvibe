@@ -29,13 +29,11 @@ var (
 	commandTimeout = 60 * time.Second
 )
 
-// ciStateError reports why a required CI check blocks the merge. Its
-// CIState is exactly "pending" (missing or still running) or "failed"
-// (completed unsuccessfully).
+// ciStateError describes a pending, failed or interrupted hosted check.
 type ciStateError struct {
 	job   string   // the primary job the gate judged
 	jobs  []string // every known job of this state, in gate order
-	state string   // pending or failed
+	state string
 	cause string
 	// waitText, when set, replaces the rendered wait cause with the
 	// verdict's own desensitized user-facing reason.
@@ -43,7 +41,7 @@ type ciStateError struct {
 }
 
 func (e *ciStateError) Error() string {
-	return "github verify merge state: required check " + e.job + " " + e.cause
+	return "github verify merge state: check " + e.job + " " + e.cause
 }
 
 // CIWaitText renders a pending verdict as the user-facing wait cause: the
@@ -66,7 +64,10 @@ func (e *ciStateError) CIWaitText() string {
 	for i, j := range jobs {
 		quoted[i] = "“" + j + "”"
 	}
-	return "必需检查 " + strings.Join(quoted, "、") + " 尚未上报或仍在运行"
+	if e.cause == "is still running" {
+		return "检查 " + strings.Join(quoted, "、") + " 正在排队或运行"
+	}
+	return "必需检查 " + strings.Join(quoted, "、") + " 尚未上报"
 }
 
 func (e *ciStateError) CIState() string { return e.state }
@@ -86,11 +87,11 @@ func (e *ciStateError) CIRefusalText() string {
 	}
 }
 
-// CIJob names the required check whose state the gate judged, so a
+// CIJob names the check whose state the gate judged, so a
 // diagnosis that cannot fetch evidence still carries the known job name.
 func (e *ciStateError) CIJob() string { return e.job }
 
-// CIJobs lists every known job of the judged state — all failed required
+// CIJobs lists every known job of the judged state — all failed
 // jobs of a failed gate, all pending ones of a pending gate — so a
 // diagnosis names every failing job even when it can only fetch the first.
 // A draft or conflict refusal keeps its merge-state semantics and lists
@@ -281,7 +282,7 @@ func (c ghCheck) checkName() string {
 	return c.Context
 }
 
-// verdict reports ok / failed / pending for one rollup entry, supporting
+// verdict reports ok / failed / interrupted / pending for one rollup entry, supporting
 // both check runs (status + conclusion) and commit statuses (state).
 func (c ghCheck) verdict() string {
 	if c.State != "" { // StatusContext
@@ -297,10 +298,14 @@ func (c ghCheck) verdict() string {
 	if c.Status != "COMPLETED" {
 		return "pending"
 	}
-	if c.Conclusion == "SUCCESS" {
+	switch c.Conclusion {
+	case "SUCCESS", "SKIPPED", "NEUTRAL":
 		return "ok"
+	case "FAILURE":
+		return "failed"
+	default:
+		return "interrupted"
 	}
-	return "failed"
 }
 
 // Host is bound to exactly one GitHub project.
@@ -883,7 +888,7 @@ type mergeView struct {
 // Merge merges the PR only after re-verifying its identity on this repo's
 // branch, base and head SHA, that it is open, not a draft and free of
 // conflicts, that GitHub reports no blocking state, and that every
-// required CI check passes. An already merged PR is success. Issues are
+// reported check passes. An already merged PR is success. Issues are
 // never closed automatically.
 func (h *Host) Merge(ctx context.Context, pr protocol.PR) error {
 	view, err := h.mergeState(ctx, pr)
@@ -902,9 +907,7 @@ func (h *Host) Merge(ctx context.Context, pr protocol.PR) error {
 	if view.Mergeable == "CONFLICTING" || view.MergeStateStatus == "DIRTY" {
 		return &ciStateError{job: "merge state", state: "failed", cause: "PR has conflicts with the base branch"}
 	}
-	// Required CI is diagnosed before the generic blocked and not-yet-written
-	// states so the caller sees which check is pending or failed.
-	if err := h.checkRequiredCI(view.StatusCheckRollup); err != nil {
+	if err := h.hostedChecks(ctx, pr, view, false); err != nil {
 		return err
 	}
 	if view.MergeStateStatus == "BLOCKED" {
@@ -977,6 +980,9 @@ func (h *Host) mergeState(ctx context.Context, pr protocol.PR) (mergeView, error
 		return view, &failure{phase: "verify merge state",
 			cause: fmt.Sprintf("PR number is %d, expected %s", view.Number, pr.ID)}
 	}
+	if view.StatusCheckRollup == nil && view.State == "OPEN" {
+		return view, &failure{phase: "verify merge state", cause: "missing status check rollup"}
+	}
 	if view.HeadRefName != pr.Branch {
 		return view, &failure{phase: "verify merge state",
 			cause: fmt.Sprintf("PR head branch is %s, expected %s", view.HeadRefName, pr.Branch)}
@@ -1001,26 +1007,8 @@ func (h *Host) mergeState(ctx context.Context, pr protocol.PR) (mergeView, error
 	return view, nil
 }
 
-// GitHub documents (GraphQL PullRequest.mergeStateStatus) BLOCKED as the
-// merge being blocked — by failing or missing required status checks, by a
-// missing required review or another protection rule, or by an unverified
-// signature. Every merge-state branch here is inspected for premature
-// success: a closed or merged PR is reconciled by the delivery itself; a
-// conflicting PR fails; configured required_ci is judged first; a BLOCKED
-// state is classified against per-entry requiredness (blockedVerdict);
-// UNKNOWN, BEHIND and an unknown mergeable are pending; and a writable
-// state (CLEAN, UNSTABLE, HAS_HOOKS) is a pass — GitHub never leaves a
-// failed or unreported required check writable, so no non-BLOCKED state
-// can hide one. The gate therefore reads the authoritative requiredness
-// of the PR's own check entries (GraphQL isRequired, scoped to this PR's
-// base branch requirements, covering classic protection, rulesets and
-// GitHub-App-pinned requirements alike) instead of matching rollup names
-// against a separately read required set. A block no required check
-// explains — a required review or another rule — is a human or repository
-// rule, not a CI verdict: the gate passes, the candidate reaches the
-// approval hold it was bound for, and the remaining non-CI blocker
-// surfaces in the existing merge write flow if the approval does not
-// resolve it.
+// CIVerdict applies the merge gate before requesting approval. Only a
+// non-CI block (e.g. a required review) can be resolved by that approval.
 func (h *Host) CIVerdict(ctx context.Context, pr protocol.PR) error {
 	view, err := h.mergeState(ctx, pr)
 	if err != nil {
@@ -1034,11 +1022,8 @@ func (h *Host) CIVerdict(ctx context.Context, pr protocol.PR) error {
 	if view.Mergeable == "CONFLICTING" || view.MergeStateStatus == "DIRTY" {
 		return &ciStateError{job: "merge state", state: "failed", cause: "PR has conflicts with the base branch"}
 	}
-	if err := h.checkRequiredCI(view.StatusCheckRollup); err != nil {
+	if err := h.hostedChecks(ctx, pr, view, true); err != nil {
 		return err
-	}
-	if view.MergeStateStatus == "BLOCKED" {
-		return h.blockedVerdict(ctx, pr)
 	}
 	if view.MergeStateStatus == "UNKNOWN" || view.MergeStateStatus == "BEHIND" || view.Mergeable == "UNKNOWN" {
 		return &ciStateError{job: "merge state", state: "pending",
@@ -1047,58 +1032,10 @@ func (h *Host) CIVerdict(ctx context.Context, pr protocol.PR) error {
 	return nil
 }
 
-// blockedVerdict classifies a BLOCKED merge state for the pre-approval
-// gate against the requiredness GitHub itself reports per check entry of
-// this PR (GraphQL isRequired — the authoritative judgment for classic
-// protection, rulesets and GitHub-App-pinned requirements alike): a
-// required check that already failed enters the CI repair loop, one still
-// running keeps the checks wait, and a required one that passed — including
-// one GitHub counts as satisfied via a SKIPPED or NEUTRAL conclusion — does
-// not block. Because GitHub lists only checks that have reported, an absent
-// requirement cannot come from this read: the branch's `protected` boolean,
-// the branch rules and the classic protection reads then name the
-// requirements the rollup lacks — and, when a protected branch's required
-// set is unreadable, the fact that some requirement may hide unreported.
-// A block a pending review decision explains is not a CI verdict at all:
-// the gate passes so the candidate reaches the approval hold it was on its
-// way to (the human approval is exactly the resolution a required review
-// asks for). A pending review decision opens the gate only when the
-// branch's readable evidence rules a hidden required check out: a required
-// review coexists with required checks under the same protection, so on a
-// protected branch whose required set is unreadable the gate keeps the
-// checks wait — the wait timeout then pauses with a clear desensitized
-// reason — whether a review explains the block or not. On a branch with no
-// classic protection and no ruleset requirement, nothing CI-shaped can
-// hide, and the gate passes, leaving any remaining non-CI merge blocker to
-// the existing merge write flow, never as a CI state the checks wait or
-// the repair loop would chase.
-func (h *Host) blockedVerdict(ctx context.Context, pr protocol.PR) error {
-	roll, err := h.prCheckRollup(ctx, pr)
-	if err != nil {
-		return err
-	}
-	var failed, pending []string
-	for _, c := range roll.checks {
-		if !c.Required {
-			continue // optional: never explains BLOCKED
-		}
-		switch c.requirementVerdict() {
-		case "failed":
-			failed = append(failed, c.checkName())
-		case "pending":
-			pending = append(pending, c.checkName())
-		}
-	}
-	switch {
-	case len(failed) > 0:
-		return &ciStateError{job: failed[0], jobs: failed, state: "failed", cause: "completed unsuccessfully"}
-	case len(pending) > 0:
-		return &ciStateError{job: pending[0], jobs: pending, state: "pending", cause: "is still running"}
-	}
-	// Every required check GitHub reports for this PR has passed (or none
-	// is reported): the block may still come from a required check absent
-	// from the rollup, which only the branch rules and classic protection
-	// reads can name — the PR-scoped rollup lists reported checks only.
+// For approval, a BLOCKED PR may still owe checks absent from the
+// rollup. Only GitHub's isRequired can distinguish a pinned requirement
+// from a same-named job posted by a different App.
+func (h *Host) missingRequirements(ctx context.Context, roll prRollup) error {
 	required, err := h.branchRequiredChecks(ctx)
 	if err != nil {
 		return err
@@ -1151,18 +1088,6 @@ type ghGQLCheck struct {
 	Required bool `json:"isRequired"`
 }
 
-// requirementVerdict judges one rollup entry as a branch requirement.
-// GitHub counts a required check concluded SKIPPED or NEUTRAL as satisfied
-// — such a conclusion cannot explain the block. Commit statuses have no
-// such conclusions; everything else is the plain verdict.
-func (c ghGQLCheck) requirementVerdict() string {
-	if c.State == "" && c.Status == "COMPLETED" &&
-		(c.Conclusion == "SKIPPED" || c.Conclusion == "NEUTRAL") {
-		return "ok"
-	}
-	return c.verdict()
-}
-
 // prRollup is the PR-scoped requiredness read's result: every reported
 // rollup entry with the platform's own requiredness judgment, plus the
 // PR's review decision (REVIEW_REQUIRED, CHANGES_REQUESTED, APPROVED, or
@@ -1180,7 +1105,7 @@ type prRollup struct {
 // the verdict fields, alongside the PR's review decision — the second
 // non-admin discriminator that says what a BLOCKED state is about.
 const prRollupQuery = "query($after:String,$name:String!,$number:Int!,$owner:String!){" +
-	"repository(owner:$owner,name:$name){pullRequest(number:$number){reviewDecision " +
+	"repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid reviewDecision " +
 	"statusCheckRollup{contexts(first:100,after:$after){nodes{" +
 	"__typename ... on StatusContext{context state isRequired(pullRequestNumber:$number)} " +
 	"... on CheckRun{name status conclusion isRequired(pullRequestNumber:$number)}}" +
@@ -1214,6 +1139,7 @@ func (h *Host) prCheckRollup(ctx context.Context, pr protocol.PR) (prRollup, err
 			Data struct {
 				Repository struct {
 					PullRequest struct {
+						Head              string `json:"headRefOid"`
 						ReviewDecision    string `json:"reviewDecision"`
 						StatusCheckRollup struct {
 							Contexts struct {
@@ -1231,9 +1157,12 @@ func (h *Host) prCheckRollup(ctx context.Context, pr protocol.PR) (prRollup, err
 		if err := json.Unmarshal([]byte(out), &body); err != nil {
 			return prRollup{}, &failure{phase: "read pr required checks", cause: "unparsable PR rollup response"}
 		}
-		pr := body.Data.Repository.PullRequest
-		roll.reviewDecision = pr.ReviewDecision
-		rollup := pr.StatusCheckRollup.Contexts
+		pagePR := body.Data.Repository.PullRequest
+		if pagePR.Head != pr.Head {
+			return roll, &failure{phase: "read pr required checks", cause: "missing or changed PR head"}
+		}
+		roll.reviewDecision = pagePR.ReviewDecision
+		rollup := pagePR.StatusCheckRollup.Contexts
 		roll.checks = append(roll.checks, rollup.Nodes...)
 		if !rollup.PageInfo.HasNextPage {
 			return roll, nil
@@ -1337,47 +1266,6 @@ func (h *Host) branchRequiredChecks(ctx context.Context) (branchRequirements, er
 		return req, err
 	}
 	return req, nil
-}
-
-// checkRequiredCI examines every rollup entry of a required job; a single
-// failed or still-running entry blocks the merge even when another entry
-// of the same name already succeeded. The refusal lists every job it
-// judged: all failed required jobs of a failed gate, every pending one
-// (unreported before still running) of a pending gate.
-func (h *Host) checkRequiredCI(rollup []ghCheck) error {
-	var failed, missing, running []string
-required:
-	for _, required := range h.project.RequiredCI {
-		found, pending := false, false
-		for _, c := range rollup {
-			if c.checkName() != required {
-				continue
-			}
-			found = true
-			switch c.verdict() {
-			case "failed":
-				failed = append(failed, required)
-				continue required
-			case "pending":
-				pending = true
-			}
-		}
-		if !found {
-			missing = append(missing, required)
-		} else if pending {
-			running = append(running, required)
-		}
-	}
-	switch {
-	case len(failed) > 0:
-		return &ciStateError{job: failed[0], jobs: failed, state: "failed", cause: "completed unsuccessfully"}
-	case len(missing) > 0:
-		jobs := append(append([]string(nil), missing...), running...)
-		return &ciStateError{job: missing[0], jobs: jobs, state: "pending", cause: "is not reported by GitHub"}
-	case len(running) > 0:
-		return &ciStateError{job: running[0], jobs: running, state: "pending", cause: "is still running"}
-	}
-	return nil
 }
 
 // Close closes the issue and reads the state back. It is a single attempt;
