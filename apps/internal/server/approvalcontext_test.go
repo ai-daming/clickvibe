@@ -166,8 +166,12 @@ func TestApprovalContextMissingStatsDoesNotStopApproval(t *testing.T) {
 	// The failure keeps the candidate binding and existing facts, explains why
 	// the file detail is missing, and never echoes Git's stderr.
 	if a.Head != r.Head || a.Base != j.Base || a.Files != nil || a.DetailUnavailable == "" ||
-		!strings.Contains(a.DetailUnavailable, "逐文件变更") {
+		!strings.Contains(a.DetailUnavailable, "无法读取该候选的逐文件变更：") {
 		t.Fatalf("expected an explained per-file detail gap for the same candidate: %+v", a)
+	}
+	// The hint must not point at facts that may also be missing.
+	if strings.Contains(a.DetailUnavailable, "变更统计") || strings.Contains(a.DetailUnavailable, "PR") {
+		t.Fatalf("the detail gap must not reference possibly-missing stats or PR: %q", a.DetailUnavailable)
 	}
 	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: j.Issue.ID, Head: r.Head}); err != nil || h.merges != 1 {
 		t.Fatalf("stats failure stopped approval: %v", err)
