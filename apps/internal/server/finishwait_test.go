@@ -138,14 +138,11 @@ func TestQueueFinishTransientReadRequeuesWithoutDrift(t *testing.T) {
 	s, f, pr, _ := setup(t, false)
 	gate := &gated{fixture: f}
 	s.hosts[pr.Name] = gate
-	j, r := readyFor(t, s, "opaque", "one.txt")
-	advance(t, f, pr, "base0", "0")
 	ctx := t.Context()
-	if err := s.Finish(ctx, j.Claim, r); err != nil {
-		t.Fatal(err)
-	}
+	j, r := parkReworkWithStandingPR(t, s, f, pr)
+	standing := f.pr
 	vj, err := s.Claim(ctx)
-	if err != nil || vj.Queue == nil {
+	if err != nil || vj.Queue == nil || vj.PriorPR != standing {
 		t.Fatal(vj, err)
 	}
 	syn := synth(t, pr, vj.Base, r.Head, j.Branch)
@@ -166,14 +163,14 @@ func TestQueueFinishTransientReadRequeuesWithoutDrift(t *testing.T) {
 	if slot := laneOf(t, pr, "opaque"); slot == nil || slot.Stage != laneWait || slot.Claim != "" {
 		t.Fatalf("the slot returned to the parked wait: %+v", slot)
 	}
-	if f.merges != 0 {
-		t.Fatal(f)
+	if f.pr != standing || f.merges != 0 || f.closes != 0 {
+		t.Fatalf("no remote write after the lost read: PR %+v, merges %d, closes %d", f.pr, f.merges, f.closes)
 	}
 	// The due pass re-dispatches the synthesis after a long queue delay.
 	advanceClock(t, s, 73*time.Minute)
 	s.hosts[pr.Name] = gate
 	vj2, err := s.Claim(ctx)
-	if err != nil || vj2.Queue == nil {
+	if err != nil || vj2.Queue == nil || vj2.PriorPR != standing {
 		t.Fatalf("the due pass re-dispatches the re-verification: %+v %v", vj2, err)
 	}
 	if err := s.Finish(ctx, vj2.Claim, verifyResult(r, syn)); err != nil {
