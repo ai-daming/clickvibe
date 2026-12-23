@@ -71,7 +71,7 @@ describe('OpsArea cross-entry navigation', () => {
       target: { view: 'logs', locate: { project: 'demo', issue: '42' } },
       nonce: 1,
     })
-    await waitFor(() => expect(logCalls(calls)).toEqual(['/api/logs?project=demo&issue=42']))
+    await waitFor(() => expect(logCalls(calls)).toEqual(['/api/logs?project=demo&issue=42&page=1']))
   })
 
   it('switching sub-tabs away and back does not revive the locate', async () => {
@@ -84,7 +84,7 @@ describe('OpsArea cross-entry navigation', () => {
     await user.click(screen.getByRole('tab', { name: '原始日志' }))
     // The locate is gone with the remount, so no located query is re-fired —
     // still the single original call, and the inherited filters are empty.
-    expect(logCalls(calls)).toEqual(['/api/logs?project=demo&issue=42'])
+    expect(logCalls(calls)).toEqual(['/api/logs?project=demo&issue=42&page=1'])
     expect(screen.getByLabelText('日志工单号筛选')).toHaveProperty('value', '')
   })
 
@@ -98,7 +98,7 @@ describe('OpsArea cross-entry navigation', () => {
     await user.selectOptions(screen.getByLabelText('日志项目筛选'), 'other')
     // The locate is cleared without any follow-up fetch: still one query,
     // and the inherited issue filter was dropped with the old scope.
-    expect(logCalls(calls)).toEqual(['/api/logs?project=demo&issue=42'])
+    expect(logCalls(calls)).toEqual(['/api/logs?project=demo&issue=42&page=1'])
     expect(screen.getByLabelText('日志工单号筛选')).toHaveProperty('value', '')
   })
 
