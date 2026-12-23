@@ -34,7 +34,7 @@ func (s *Server) validateWorkerProgressEvent(key string, target origin, e p.Even
 			if !acting.Valid() {
 				return errors.New("Worker continuation needs an acting delegation")
 			}
-		case workerStop(e), e.Kind == "adopt" && e.Agent == "team" && e.Role == "system":
+		case workerStop(e), workerAdopt(e):
 			if !acting.Valid() && !(e.Delegation == 0 && e.To == e.WorkerSource.Member) {
 				return errors.New("Worker operation has an invalid target")
 			}
@@ -63,6 +63,10 @@ func workerDone(e p.Event) bool {
 	return e.Kind == "done" && e.Role == "worker"
 }
 
+func workerAdopt(e p.Event) bool {
+	return e.Kind == "adopt" && e.Agent == "team" && e.Role == "system"
+}
+
 func workerEventSource(e p.Event, member string) p.WorkerSource {
 	return p.WorkerSource{Session: e.Session, Member: member, Delegation: e.Delegation}
 }
@@ -81,6 +85,8 @@ type workerProgressFacts struct {
 	assigned   int
 	done       p.Event
 	handbacks  int
+	adoption   p.Event
+	adoptions  int
 	withdrawn  bool
 	continued  bool
 }
@@ -106,15 +112,21 @@ func (s *Server) claimWorkerProgress(ctx context.Context, job p.Job) ([]p.Worker
 		indices[worker.Source()] = i
 		latestAssignment[sessionMember{worker.Session, worker.Member}] = 0
 	}
+	// With an integrated candidate, a linked adoption may name a delegation
+	// outside the Worker table. Keep the structured events needed to match it.
 	events, err := s.logsQuery(ctx, p.LogQuery{Project: job.Project.Name, Issue: job.Issue.ID}, func(e p.Event) bool {
 		switch {
 		case workerAssign(e):
 			_, sameMember := latestAssignment[sessionMember{e.Session, e.To}]
-			return sameMember || e.WorkerSource != nil && facts[*e.WorkerSource] != nil
+			return meta.Candidate != "" || sameMember || e.WorkerSource != nil && facts[*e.WorkerSource] != nil
 		case workerStop(e):
-			return facts[workerEventSource(e, e.To)] != nil || e.WorkerSource != nil && facts[*e.WorkerSource] != nil
+			return meta.Candidate != "" || facts[workerEventSource(e, e.To)] != nil || e.WorkerSource != nil && facts[*e.WorkerSource] != nil
 		case workerDone(e):
-			return facts[workerEventSource(e, e.Agent)] != nil
+			return meta.Candidate != "" || facts[workerEventSource(e, e.Agent)] != nil
+		case workerAdopt(e):
+			acting := workerEventSource(e, e.To)
+			return meta.Candidate != "" && e.WorkerSource != nil && facts[*e.WorkerSource] != nil &&
+				acting.Valid() && facts[acting] == nil
 		default:
 			return false
 		}
@@ -124,6 +136,21 @@ func (s *Server) claimWorkerProgress(ctx context.Context, job p.Job) ([]p.Worker
 		// evidence cannot authorize integration, withdrawal or coverage.
 		s.issueArchNote("Worker progress "+job.Project.Name+"#"+job.Issue.ID, err)
 		events = nil
+	}
+	var omitted []p.WorkerSource
+	for _, e := range events {
+		if !workerAdopt(e) {
+			continue
+		}
+		acting := workerEventSource(e, e.To)
+		f := facts[acting]
+		if f == nil {
+			f = &workerProgressFacts{}
+			facts[acting] = f
+			omitted = append(omitted, acting)
+		}
+		f.adoption = e
+		f.adoptions++
 	}
 	for _, e := range events {
 		switch {
@@ -151,9 +178,10 @@ func (s *Server) claimWorkerProgress(ctx context.Context, job p.Job) ([]p.Worker
 				}
 			}
 		case workerDone(e):
-			f := facts[workerEventSource(e, e.Agent)]
-			f.done = e
-			f.handbacks++
+			if f := facts[workerEventSource(e, e.Agent)]; f != nil {
+				f.done = e
+				f.handbacks++
+			}
 		}
 	}
 	out := make([]p.WorkerProgressSummary, 0, len(meta.Workers))
@@ -170,29 +198,32 @@ func (s *Server) claimWorkerProgress(ctx context.Context, job p.Job) ([]p.Worker
 		}
 		out = append(out, item)
 	}
-	// A terminal result can cover a chain of resumptions. Follow confirmed
-	// assignments and verify each predecessor head against the terminal Git
-	// head. Prefer adopted successors over pending ones.
-	for i, worker := range meta.Workers {
-		applicable := out[i].ApplicableDigest != "" && out[i].ApplicableDigest == job.Digest
-		if out[i].Withdrawn || (worker.AdoptedBy == "" && !applicable) {
-			continue
+	contains := func(ancestor, head string) bool {
+		covered, err := progressCandidateContained(ctx, job.Project, ancestor, head)
+		if err != nil {
+			s.issueArchNote("Worker continuation "+job.Project.Name+"#"+job.Issue.ID, err)
 		}
+		return err == nil && covered
+	}
+	// Both a recorded result and an omitted adoption can cover a chain of
+	// resumptions. Check each predecessor against the terminal handback.
+	coverPredecessors := func(source p.WorkerSource, head, adoption string) {
+		_, recorded := indices[source]
 		cover := func(old int) {
-			if out[old].Withdrawn || meta.Workers[old].AdoptedBy != "" ||
-				(out[old].CoveredBy.Valid() && worker.AdoptedBy == "") {
+			item := &out[old]
+			if item.Withdrawn || meta.Workers[old].AdoptedBy != "" || item.AdoptedBy != "" ||
+				(item.CoveredBy.Valid() && adoption == "") || !contains(meta.Workers[old].Head, head) {
 				return
 			}
-			covered, err := progressCandidateContained(ctx, job.Project, meta.Workers[old].Head, worker.Head)
-			if err != nil {
-				s.issueArchNote("Worker continuation "+job.Project.Name+"#"+job.Issue.ID, err)
-			} else if covered {
-				out[old].CoveredBy = worker.Source()
+			if recorded {
+				item.CoveredBy = source
+			} else {
+				item.AdoptedBy = adoption
+				item.CoveredBy = p.WorkerSource{}
 			}
 		}
-		for current, traversed := i, 0; traversed < len(meta.Workers); traversed++ {
-			round := meta.Workers[current]
-			f := facts[round.Source()]
+		for round, traversed := source, 0; traversed < len(meta.Workers); traversed++ {
+			f := facts[round]
 			if f.assigned != 1 || f.assignment.WorkerSource == nil {
 				break
 			}
@@ -209,12 +240,57 @@ func (s *Server) claimWorkerProgress(ctx context.Context, job p.Job) ([]p.Worker
 				}
 			}
 			old, exists := indices[origin]
-			if !exists || old == i || out[old].Withdrawn {
+			if !exists || origin == source || out[old].Withdrawn {
 				break
 			}
 			cover(old)
-			current = old
+			round = origin
 		}
 	}
+	for i, worker := range meta.Workers {
+		applicable := out[i].ApplicableDigest != "" && out[i].ApplicableDigest == job.Digest
+		if !out[i].Withdrawn && (worker.AdoptedBy != "" || applicable) {
+			coverPredecessors(worker.Source(), worker.Head, worker.AdoptedBy)
+		}
+	}
+	for _, source := range omitted {
+		f := facts[source]
+		head, adoption := f.omittedAdoption()
+		if head == "" {
+			continue
+		}
+		old := indices[*f.adoption.WorkerSource]
+		if out[old].Withdrawn || !contains(adoption, meta.Candidate) ||
+			!contains(head, adoption) || !contains(meta.Workers[old].Head, head) {
+			continue
+		}
+		// An event may only name actual commit objects. Git ancestry also
+		// accepts tag objects, which are not adoption or handback revisions.
+		if !workerProgressCommit(ctx, job.Project.Path, head) || !workerProgressCommit(ctx, job.Project.Path, adoption) {
+			continue
+		}
+		coverPredecessors(source, head, adoption)
+	}
 	return out, nil
+}
+
+// An omitted successor has no snapshot Head to match. Its exact acting
+// delegation must link the same origin in both assign and adopt, and the
+// adoption must name the non-empty result from the formal handback.
+func (f *workerProgressFacts) omittedAdoption() (head, adoption string) {
+	if f.withdrawn || f.assigned != 1 || f.handbacks != 1 || f.adoptions != 1 ||
+		f.assignment.WorkerSource == nil || *f.assignment.WorkerSource != *f.adoption.WorkerSource ||
+		len(f.done.Commits) == 0 || !slices.Equal(f.done.Commits, f.adoption.Commits) {
+		return "", ""
+	}
+	head, adoption = f.done.Commits[len(f.done.Commits)-1], f.adoption.Candidate
+	if !validCandidateRevision(head) || !validCandidateRevision(adoption) {
+		return "", ""
+	}
+	return head, adoption
+}
+
+func workerProgressCommit(ctx context.Context, repo, oid string) bool {
+	kind, err := git(ctx, repo, nil, "cat-file", "-t", oid)
+	return err == nil && kind == "commit"
 }
