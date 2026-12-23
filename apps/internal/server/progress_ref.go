@@ -6,20 +6,12 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// Development-progress lifecycle on the Server side (#689). An ordinary
-// claim reads the issue's single progress ref under the issue lock and
-// hands the saved candidate to the Team as Job.Progress; a ref that is
-// known to exist but cannot be read back fails the claim with a bounded,
-// redacted cause instead of being treated as no progress. Progress whose
-// candidate is already contained in the formal task head is obsolete (the
-// work was formally received, or a previous cleanup was lost): it is
-// retired by compare-and-swap against its exact confirmed version, never
-// handed out as a start point. Only a formally received delivery with no
-// pending work, or a confirmed cancel/close, removes a still-pending ref.
+var errProgressCapability = errors.New("claim requires parallel development progress support")
 
 // currentProgressVersion reads one ref's exact current value through the
 // shared Git read helper. An empty value means the ref does not exist; any
@@ -56,7 +48,9 @@ func progressCandidateContained(ctx context.Context, pr p.Project, candidate, fo
 // never proof that the ref is gone.
 func deleteProgressRefVersion(ctx context.Context, pr p.Project, ref, expected string) (superseded bool, err error) {
 	if _, err := git(ctx, pr.Path, nil, "update-ref", "--no-deref", "-d", ref, expected); err != nil {
-		cur, readErr := currentProgressVersion(ctx, pr, ref)
+		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		cur, readErr := currentProgressVersion(readCtx, pr, ref)
 		if readErr != nil {
 			return false, fmt.Errorf("progress cleanup: read back ref: %w", readErr)
 		}
@@ -72,56 +66,120 @@ func deleteProgressRefVersion(ctx context.Context, pr p.Project, ref, expected s
 	return false, nil
 }
 
-// deleteProgressVersion is deleteProgressRefVersion for one issue's ref.
-func deleteProgressVersion(ctx context.Context, pr p.Project, issueID, expected string) (bool, error) {
-	ref, err := p.ProgressRef(issueID)
-	if err != nil {
-		return false, fmt.Errorf("progress cleanup: %w", err)
-	}
-	return deleteProgressRefVersion(ctx, pr, ref, expected)
-}
-
-// claimProgress reads one issue's saved development progress for an
-// ordinary claim under the issue's keyed lock. A missing ref is (nil, nil).
-// A read or validation failure fails the claim instead of being reported
-// as no progress. Progress whose candidate is already contained in the
-// formal head is obsolete: it is retired by exact confirmed version before
-// the claim is handed out, and the claim yields no start point. If that
-// retirement cannot be confirmed (or another version replaced it while it
-// ran), the claim fails too — the next Team must never receive an upload
-// basis whose ref still holds an old value.
-func claimProgress(ctx context.Context, pr p.Project, issueID, formalHead string) (*p.JobProgress, error) {
-	jp, err := readJobProgress(ctx, pr.Path, issueID)
+// claimProgress runs under the issue lock. Any pending v2 work requires a
+// compatible Runner before dispatch can replace the current lease.
+func (s *Server) claimProgress(ctx context.Context, job p.Job) (*p.JobProgress, error) {
+	jp, err := readJobProgress(ctx, job.Project.Path, job.Issue.ID)
 	if err != nil {
 		return nil, fmt.Errorf("claim progress: %w", err)
 	}
 	if jp == nil {
 		return nil, nil
 	}
-	contained, err := progressCandidateContained(ctx, pr, jp.Candidate, formalHead)
+	formal := job.Head
+	if jp.Start != "" && formal == "" {
+		// A new task branch (including after partial delivery) starts on
+		// the current target. It has no old task ref to use for coverage.
+		formal = job.Base
+	}
+	rewrite, obsolete, err := progressCoverage(ctx, job.Project, jp, formal)
 	if err != nil {
 		return nil, fmt.Errorf("claim progress: %w", err)
 	}
-	if !contained {
-		return jp, nil
+	if jp.Start != "" && !obsolete && job.ProgressFormat != p.ProgressFormatV2 {
+		return nil, errProgressCapability
 	}
-	superseded, err := deleteProgressVersion(ctx, pr, issueID, jp.Version)
+	jp, err = s.applyProgressCoverage(ctx, job.Project, jp, rewrite, obsolete)
 	if err != nil {
-		return nil, fmt.Errorf("claim progress: stale cleanup: %w", err)
+		return nil, fmt.Errorf("claim progress: %w", err)
 	}
-	if superseded {
-		return nil, fmt.Errorf("claim progress: ref changed during stale cleanup")
-	}
-	return nil, nil
+	return jp, nil
 }
 
-// retireProgressContained clears a saved progress ref when its candidate
-// is already contained in the formal task head, and never touches progress
-// that still carries work outside that head. It is called under the issue
-// lock right after a formal acceptance or a partial merge; the delete is
-// CAS on the exact confirmed version, and failures stay one bounded,
-// redacted line — the next claim re-recognizes the obsolete ref.
-func (s *Server) retireProgressContained(ctx context.Context, pr p.Project, issueID, formalHead string) {
+// progressCoverage computes the remaining work by ancestry. An adopted
+// Worker can still matter when its integrated candidate was only partly
+// received. Its exact head must be covered for that record to disappear.
+func progressCoverage(ctx context.Context, pr p.Project, jp *p.JobProgress, formalHead string) (rewrite *p.ProgressCommitMeta, obsolete bool, err error) {
+	if formalHead == "" {
+		return nil, false, nil
+	}
+	if jp.Start == "" {
+		covered, err := progressCandidateContained(ctx, pr, jp.Candidate, formalHead)
+		return nil, covered, err
+	}
+	meta, err := parseProgressCommit(ctx, pr.Path, jp.Version)
+	if err != nil {
+		return nil, false, err
+	}
+	resume := meta.ResumeHead()
+	resumeCovered, err := progressCandidateContained(ctx, pr, resume, formalHead)
+	if err != nil {
+		return nil, false, err
+	}
+	remaining := make([]p.ProgressWorker, 0, len(meta.Workers))
+	for _, worker := range meta.Workers {
+		covered, err := progressCandidateContained(ctx, pr, worker.Head, formalHead)
+		if err != nil {
+			return nil, false, err
+		}
+		if !covered {
+			remaining = append(remaining, worker)
+		}
+	}
+	if resumeCovered && len(remaining) == 0 {
+		return nil, true, nil
+	}
+	if len(remaining) == len(meta.Workers) && (!resumeCovered || resume == formalHead && meta.Candidate == "") {
+		return nil, false, nil
+	}
+	meta.Workers = remaining
+	if resumeCovered {
+		meta.Start = formalHead
+		meta.Candidate = ""
+	}
+	return &meta, false, nil
+}
+
+// applyProgressCoverage changes only the exact version coverage was
+// calculated against. A rewrite uses code parents and keeps the original
+// requirement, baseline and source records for all remaining work.
+func (s *Server) applyProgressCoverage(ctx context.Context, pr p.Project, jp *p.JobProgress, rewrite *p.ProgressCommitMeta, obsolete bool) (*p.JobProgress, error) {
+	if obsolete {
+		superseded, err := deleteProgressRefVersion(ctx, pr, jp.Ref, jp.Version)
+		if superseded {
+			return nil, fmt.Errorf("progress cleanup: %w", p.ErrProgressExpectMismatch)
+		}
+		return nil, err
+	}
+	if rewrite == nil {
+		return jp, nil
+	}
+	message := p.ProgressCommitMessage(*rewrite)
+	if message == "" {
+		return nil, errors.New("progress cleanup: invalid remaining metadata")
+	}
+	args := []string{"-c", "user.name=ClickVibe Server", "-c", "user.email=server@clickvibe", "-c", "commit.gpgsign=false", "commit-tree", p.EmptyTreeOID}
+	for _, parent := range rewrite.Parents() {
+		args = append(args, "-p", parent)
+	}
+	version, err := git(ctx, pr.Path, []byte(message), args...)
+	if err != nil {
+		return nil, fmt.Errorf("progress cleanup: write remaining commit: %w", err)
+	}
+	if _, err := git(ctx, pr.Path, nil, "update-ref", "--no-deref", jp.Ref, version, jp.Version); err != nil {
+		if err := s.progressWriteUncertain(ctx, pr, jp.Ref, version, jp.Version, err); err != nil {
+			return nil, fmt.Errorf("progress cleanup: update remaining ref: %w", err)
+		}
+	}
+	next := *jp
+	next.Version, next.Start, next.Candidate = version, rewrite.Start, rewrite.Candidate
+	return &next, nil
+}
+
+// retireDeliveredProgress runs after a formal acceptance or merge, under
+// the issue lock. A failed retirement is retried on a later ordinary claim.
+// A confirmed close also clears v1, preserving its terminal behavior.
+func (s *Server) retireDeliveredProgress(ctx context.Context, pr p.Project, issueID, formalHead string, closed bool) {
 	if formalHead == "" || ctx.Err() != nil {
 		return
 	}
@@ -133,15 +191,15 @@ func (s *Server) retireProgressContained(ctx context.Context, pr p.Project, issu
 	if jp == nil {
 		return
 	}
-	contained, err := progressCandidateContained(ctx, pr, jp.Candidate, formalHead)
+	var rewrite *p.ProgressCommitMeta
+	obsolete := closed && jp.Start == ""
+	if !obsolete {
+		rewrite, obsolete, err = progressCoverage(ctx, pr, jp, formalHead)
+	}
+	if err == nil {
+		_, err = s.applyProgressCoverage(ctx, pr, jp, rewrite, obsolete)
+	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "server progress: retire:", Safe(err))
-		return
-	}
-	if !contained {
-		return
-	}
-	if _, err := deleteProgressVersion(ctx, pr, issueID, jp.Version); err != nil {
 		fmt.Fprintln(os.Stderr, "server progress: retire:", Safe(err))
 	}
 }
@@ -170,11 +228,7 @@ func clearProgressRef(ctx context.Context, pr p.Project, issueID string) error {
 	return nil
 }
 
-// clearProgressBestEffort runs one cleanup round where the surrounding
-// transition is already final — a formally received delivery or a
-// confirmed cancel/close. A leftover ref only wastes space and cannot
-// resurrect work, so a failure is reported as one bounded, redacted line
-// and never fails the transition that already succeeded.
+// clearProgressBestEffort discards saved work after a confirmed cancel.
 func (s *Server) clearProgressBestEffort(ctx context.Context, pr p.Project, issueID string) {
 	if err := ctx.Err(); err != nil {
 		return

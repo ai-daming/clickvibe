@@ -149,7 +149,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		// progress it already contains is no longer pending work: retire it
 		// by its confirmed version here, before rework, queue or partial
 		// delivery can carry the old candidate into a later claim.
-		s.retireProgressContained(ctx, pr, j.Issue.ID, r.Head)
+		s.retireDeliveredProgress(ctx, pr, j.Issue.ID, r.Head, false)
 		return nil
 	}
 	i := j.Issue
@@ -1420,7 +1420,7 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 		// A partial receipt keeps the issue open: only progress already
 		// contained in the merged formal head is retired; progress still
 		// holding unreceived work stays for the resumed claim.
-		s.retireProgressContained(ctx, pr, i.ID, x.PR.Head)
+		s.retireDeliveredProgress(ctx, pr, i.ID, x.PR.Head, false)
 		return nil
 	}
 	fresh, e := h.Get(ctx, i.ID)
@@ -1502,11 +1502,7 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	// receipt recovery and a reconciliation of a pre-close issue copy all
 	// converge on this path, so every real closure marks the same way.
 	s.markIssueEnd(pr.Name, i.ID, s.now())
-	// The delivery is formally received with nothing pending: the saved
-	// development progress has served its purpose. The cleanup is CAS and
-	// best-effort — a leftover ref cannot resurrect delivered work, and its
-	// failure must not reopen a settled delivery.
-	s.clearProgressBestEffort(ctx, pr, i.ID)
+	s.retireDeliveredProgress(ctx, pr, i.ID, x.PR.Head, true)
 	if d.FinishNotice != "" && x.ApprovalMessage == "" {
 		// No approval receipt will report this terminal: the notice goes out
 		// here. When a receipt exists, resolvePending emits it and carries

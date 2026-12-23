@@ -904,31 +904,27 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 			return p.Job{}, e
 		}
 	}
-	comments, e := teamComments(ctx, h, i.ID, d)
-	if e != nil {
-		return p.Job{}, e
-	}
 	// Hand over the recorded plan together with the digest it was recorded
 	// against: the taking-over Team keeps it applicable on a match and shows
 	// it as superseded context on a mismatch. The previous round's facts
 	// travel with it, and so does the issue's full review history, so the
 	// new Lead and Reviewer can judge what a change invalidated, what
 	// previous reviewers found, and what is still unresolved.
-	human := humanFeedbackDigest(i.ID, comments)
-	job := p.Job{PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, BranchMissing: branchMissing, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Rounds: d.Rounds, Feedback: p.Transcript(comments), FeedbackHuman: human, Board: s.board}
-	// An already integrated candidate saved for this issue travels with the
-	// claim as Job.Progress: the Team resumes from the real candidate and
-	// still passes through the normal integration, checks and review. It
-	// never changes Job.Head, the task branch or any approval fact, and a
-	// read failure fails the claim — an unreadable saved candidate is never
-	// reported as no progress. Progress already contained in the formal
-	// head is obsolete: it is retired before the claim is handed out, so an
-	// old candidate can never be resumed over work the platform accepted.
-	jp, e := claimProgress(ctx, pr, i.ID, head)
+	job := p.Job{PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, BranchMissing: branchMissing, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Rounds: d.Rounds, Board: s.board}
+	job.ProgressFormat, _ = ctx.Value(claimProgressFormatKey{}).(string)
+	// Read and reconcile the saved ref while dispatch still holds issue
+	// authority, before an incompatible Runner could replace a retained lease.
+	jp, e := s.claimProgress(ctx, job)
 	if e != nil {
 		return p.Job{}, e
 	}
 	job.Progress = jp
+	comments, e := teamComments(ctx, h, i.ID, d)
+	if e != nil {
+		return p.Job{}, e
+	}
+	job.Feedback = p.Transcript(comments)
+	job.FeedbackHuman = humanFeedbackDigest(i.ID, comments)
 	// Archived-approval resume is only offered when no new development
 	// progress exists: saved progress is work the old approval never
 	// judged. Without new work the original approved-delivery recovery is
