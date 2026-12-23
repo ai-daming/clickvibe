@@ -359,7 +359,12 @@ fi
 touch "$TMPDIR/assigned"
 call '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_assign","arguments":{"assignments":[{"id":"worker","task":"verify resumed progress"}],"spec":"resume from saved progress"}}}'
 `)
-	worker := fake(t, bin, "worker", "cat >/dev/null\n:\n")
+	// The worker signals completion through the same tool the real flow
+	// uses, so the Lead's cv_wait returns deterministically instead of the
+	// fixture riding out the model timeout.
+	worker := fake(t, bin, "worker", `cat >/dev/null
+curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_done","arguments":{"summary":"verified"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
+`)
 	reviewer := fake(t, bin, "reviewer", `cat >/dev/null
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_approve","arguments":{"summary":"unexpected approval"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 `)
@@ -546,7 +551,7 @@ func TestDevProgressResumesIntegratedCandidateOnFreshRunner(t *testing.T) {
 		t.Fatal(err)
 	}
 	const resumedMarker = "fixture verified resumed progress and advanced target"
-	check := `test "$(cat feature.txt)" = integrated && test "$(cat upstream.txt)" = 'new target' && git rev-parse HEAD > "$TMPDIR/resumed-head"`
+	check := `test "$(cat feature.txt)" = integrated && test "$(cat upstream.txt)" = 'new target' && git merge-base --is-ancestor ` + candidate + ` HEAD && git merge-base --is-ancestor ` + newBase + ` HEAD && { git rev-parse HEAD; git merge-base ` + candidate + ` HEAD; git merge-base ` + newBase + ` HEAD; } > "$TMPDIR/resumed-head"`
 	newRuntime := t.TempDir()
 	newCap := &reviewJobCapture{}
 	cfg.Runtime = newRuntime
@@ -561,8 +566,15 @@ func TestDevProgressResumesIntegratedCandidateOnFreshRunner(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), resumedMarker) {
 		t.Fatalf("new Team did not start from the saved code and current target: %v", err)
 	}
-	if head := readLeadFile(t, newRuntime, job.Claim, "resumed-head"); head != candidate {
-		t.Fatalf("Lead workspace HEAD = %s, want the saved candidate %s", head, candidate)
+	// The target advanced between the Runners, so the resumed workspace is
+	// a fresh alignment, not the old candidate. The alignment HEAD only
+	// exists in the Lead's own workspace — it is not pushed anywhere the
+	// project repo can see — so the ancestry proof is produced inside the
+	// Lead script (its merge-base checks gate the marker above) and the
+	// proof file carries HEAD plus the two merge-bases for assertion here.
+	proof := strings.Fields(readLeadFile(t, newRuntime, job.Claim, "resumed-head"))
+	if len(proof) != 3 || !p.GitOID(proof[0]) || proof[0] == candidate || proof[1] != candidate || proof[2] != newBase {
+		t.Fatalf("resumed Lead alignment proof = %v, want a HEAD distinct from candidate %s whose merge-bases with it and target %s are exactly those two sides", proof, candidate, newBase)
 	}
 	assertFormalUntouched(t, project, oldJob.Branch, candidate)
 	if tip2, _ := devProgressTip(t, project, issue.ID); tip2 != tip {
@@ -690,8 +702,11 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 		t.Fatalf("original failure did not surface after the formal changes: %v", err)
 	}
 	oldJob := oldCap.last(t)
-	candidate, meta := devProgressTip(t, project, issue.ID)
-	if meta.Base != oldJob.Base || meta.Digest != oldJob.Digest {
+	// devProgressTip returns the internal empty-tree meta commit and its
+	// metadata; the real candidate is the recorded parent, never the tip.
+	tip, meta := devProgressTip(t, project, issue.ID)
+	candidate := meta.Candidate
+	if meta.Base != oldJob.Base || meta.Digest != oldJob.Digest || meta.Candidate != candidate || meta.Candidate == tip {
 		t.Fatalf("progress metadata = %+v, want Base=%s Digest=%s", meta, oldJob.Base, oldJob.Digest)
 	}
 	devProgressSources(t, project, oldJob.Base, candidate, meta.Sources)
@@ -700,6 +715,9 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	if len(first) != 1 {
 		t.Fatalf("captured %d progress uploads in round one, want one", len(first))
 	}
+	if first[0].upload.Progress.Version != tip {
+		t.Fatalf("round-one upload Version = %s, want the confirmed tip %s", first[0].upload.Progress.Version, tip)
+	}
 	if h := reviewHistory(t, httpd.URL, project.Name, issue.ID); len(h) != 1 || h[0].Decision != "changes" {
 		t.Fatalf("formal changes not recorded: %+v", h)
 	}
@@ -707,44 +725,61 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	if err := desk.Act(ctx, p.Action{Action: "resume", Project: project.Name, Issue: issue.ID}); err != nil {
 		t.Fatal(err)
 	}
-	const approvedSummary = "docs verified on resumed candidate"
+	const approvedSummary = "docs verified on the new candidate"
 	bin2 := t.TempDir()
+	// The rollback conclusion is real feedback: the second round truly
+	// changes the file and goes through review again, producing a new
+	// candidate on top of the saved one.
 	leadPre2 := `
 call() { curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "$1" "$CLICKVIBE_MCP" >/dev/null || exit 23; }
 if [ -f "$TMPDIR/assigned" ]; then
-  test "$(cat feature.txt)" = integrated || exit 26
-  git rev-parse HEAD > "$TMPDIR/resumed-head" || exit 26
-  call '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_review","arguments":{"summary":"re-review the resumed feature"}}}'
+  test "$(cat feature.txt)" = integrated-docs || exit 26
+  call '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_review","arguments":{"summary":"review the documented feature"}}}'
   exit $?
 fi
+# The workspace must have resumed from the saved candidate before any of
+# this round's work: the round-one content is what the worker builds on.
+test "$(cat feature.txt)" = integrated || exit 26
 touch "$TMPDIR/assigned"
-call '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_assign","arguments":{"assignments":[{"id":"worker","task":"keep the feature"}],"spec":"resume"}}}'
+call '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_assign","arguments":{"assignments":[{"id":"worker","task":"add the docs"}],"spec":"resume"}}}'
 `
-	models2 := reviewRunnerModels(t, bin2, leadPre2, ":\n", approvedSummary)
+	models2 := reviewRunnerModels(t, bin2, leadPre2, "printf integrated-docs > feature.txt\n", approvedSummary)
 	newCap := &reviewJobCapture{}
 	cfg.Runtime, cfg.Models = t.TempDir(), models2
 	if err := node.Serve(ctx, cfg, "secret", "", true, newCap.run); err != nil {
 		t.Fatalf("resumed claim did not complete delivery: %v", err)
 	}
 	job := newCap.last(t)
-	assertJobProgress(t, job, devProgressIssueRef(t, issue.ID), candidate, oldJob.Base, oldJob.Digest, first[0].upload.Progress.Version)
-	if head := readLeadFile(t, cfg.Runtime, job.Claim, "resumed-head"); head != candidate {
-		t.Fatalf("Lead workspace HEAD = %s, want the saved candidate %s", head, candidate)
-	}
-	// The formal changes conclusion is not an approval: the Reviewer judged
-	// the resumed candidate fresh and only then delivered.
-	history := reviewHistory(t, httpd.URL, project.Name, issue.ID)
-	if len(history) != 2 || history[0].Decision != "changes" || history[1].Decision != "approve" || history[1].Head != candidate {
-		t.Fatalf("review history after resumption: %+v", history)
-	}
-	// The second claim re-sent the latest consistent state and compare-and-
-	// swapped against the first confirmed version.
+	// The claim side still carries the state as of the claim: the saved
+	// candidate from round one, before the new work existed.
+	assertJobProgress(t, job, devProgressIssueRef(t, issue.ID), candidate, oldJob.Base, oldJob.Digest, tip)
+	// The second round produced a genuinely new candidate and compare-and-
+	// swapped the ref from the first confirmed version.
 	second := uploads()
 	if len(second) != 2 {
-		t.Fatalf("captured %d progress uploads, want the round-one save plus the round-two claim send", len(second))
+		t.Fatalf("captured %d progress uploads, want the round-one save plus the round-two save of the new candidate", len(second))
 	}
-	assertProgressUpload(t, second[1], devProgressIssueRef(t, issue.ID), candidate, oldJob.Base, oldJob.Digest, first[0].upload.Progress.Version, first[0].upload.Progress.Version)
-	verifyDeliveredContent(t, project, issue.ID, archive, job.Branch, "integrated")
+	// Serve completed the formal delivery, so the progress ref is already
+	// cleaned up on the Server — the round-two ref value and metadata can
+	// only be read from the second upload's success response, never from
+	// the project repo after the fact.
+	up2 := second[1].upload.Progress
+	tip2, newCandidate := up2.Version, up2.Candidate
+	if newCandidate == candidate {
+		t.Fatalf("round-two candidate %s equals the round-one candidate; the rollback round did no real work", newCandidate)
+	}
+	assertProgressUpload(t, second[1], devProgressIssueRef(t, issue.ID), newCandidate, oldJob.Base, oldJob.Digest, tip2, tip)
+	devProgressSources(t, project, oldJob.Base, newCandidate, up2.Sources)
+	// The formal changes conclusion is not an approval: the Reviewer judged
+	// the new candidate fresh and only then delivered.
+	history := reviewHistory(t, httpd.URL, project.Name, issue.ID)
+	if len(history) != 2 || history[0].Decision != "changes" || history[1].Decision != "approve" || history[1].Head != newCandidate {
+		t.Fatalf("review history after resumption: %+v", history)
+	}
+	verifyDeliveredContent(t, project, issue.ID, archive, job.Branch, "integrated-docs")
+	// Formal acceptance with no pending work cleans the progress up by the
+	// expected old value; the delivered history stays the project's own.
+	devProgressAbsent(t, project, issue.ID)
 }
 
 // TestDevProgressWithoutIntegrationKeepsOriginalPath is the no-progress
