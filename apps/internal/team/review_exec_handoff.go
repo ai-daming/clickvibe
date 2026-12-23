@@ -40,7 +40,7 @@ func execHandoffNotes(obs []ExecObservation) string {
 		shown = shown[len(shown)-execHandoffKeep:]
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "\n\nRecent execution records (%d of %d kept, program-observed when each command was launched; a declared build target, the dispatching machine or a model's self-description is not an execution fact; launcher identity comes only from the process that spawned the command):", len(shown), len(obs))
+	fmt.Fprintf(&b, "\n\nRecent execution records (%d of %d kept, program-observed when each command was launched; a declared build target, the dispatching machine or a model's self-description is not an execution fact; launcher identity comes only from the process that spawned the command; command and cause are the producer's free text shown quoted, every other field is program-observed):", len(shown), len(obs))
 	for _, o := range shown {
 		b.WriteString("\n- " + execHandoffLine(o))
 		if len(o.Gaps) > 0 {
@@ -55,7 +55,7 @@ func execHandoffNotes(obs []ExecObservation) string {
 			}
 		}
 	}
-	b.WriteString("\nA command that ran a wrapper, a replacement or a cross-compile covers only what it actually ran: the original or replaced path stays untested unless a record shows it ran. Records that conflict stay unresolved — name the source you can verify, and never mark an unverified item as passed.")
+	b.WriteString("\nA command that ran a wrapper, a replacement or a cross-compile covers only what it actually ran: the original or replaced path stays untested unless a record shows it ran. The commit facts are the pre-exec snapshot taken at launch, not the reviewed candidate — compare them against the candidate yourself. Records that conflict stay unresolved — name the source you can verify, and never mark an unverified item as passed.")
 	return b.String()
 }
 
@@ -78,13 +78,19 @@ func execHandoffLine(o ExecObservation) string {
 		}
 		add("member=%s", who)
 	}
+	if o.Session != "" {
+		add("session=%s", oneLine(o.Session))
+	}
+	if o.Delegation != 0 {
+		add("deleg=%d", o.Delegation)
+	}
 	if o.Seq != 0 {
 		add("run#%d", o.Seq)
 	}
 	if o.HostOS != "" || o.HostArch != "" {
 		add("launcher=%s/%s", oneLine(o.HostOS), oneLine(o.HostArch))
 	} else {
-		add("launcher unknown (no platform fact from the launching process)")
+		add("launcher unknown (no platform fact from the launching process; it may have run nested or remotely)")
 	}
 	if o.Started != nil && *o.Started {
 		add("started")
@@ -95,10 +101,10 @@ func execHandoffLine(o ExecObservation) string {
 		add("outcome=%s", oneLine(o.Outcome))
 	}
 	if o.Cause != "" {
-		add("cause=%s", oneLine(o.Cause))
+		add("cause=%q", oneLine(o.Cause))
 	}
 	if o.Command != "" {
-		add("command: %s", oneLine(o.Command))
+		add("command: %q", oneLine(o.Command))
 	}
 	if o.Commit != "" {
 		version := "pre-exec " + oneLine(o.Commit)
