@@ -448,19 +448,12 @@ func runRecRecovery(t *testing.T, mode string) {
 	claimA, claimB := strings.Repeat("aa", 24), strings.Repeat("bb", 24)
 	f := newRecFixture(t, repo, branch, base)
 	f.issue = issue
-	// The fixture models live in the sandbox-writable build-cache root the
-	// team suite uses for its fake bins (newFixtureDirIn): when GOCACHE is
-	// inherited, member processes can write their turn counters there,
-	// while the managed temp roots stay read-only inside the run sandbox.
-	binRoot := os.Getenv("GOCACHE")
-	if binRoot == "" {
-		binRoot = root
-	}
-	bin, err0 := os.MkdirTemp(binRoot, "cv-rec-fixture-")
-	if err0 != nil {
-		t.Fatal(err0)
-	}
-	t.Cleanup(func() { os.RemoveAll(bin) })
+	// Both Runs need to write fixture counters and observations from inside
+	// the filesystem sandbox. Give them a test-owned writable directory via
+	// GOCACHE, including on CI where the Go tool's default cache is not
+	// exported to the test process.
+	bin := t.TempDir()
+	t.Setenv("GOCACHE", bin)
 
 	// ---- machine A fixture model: the shared worker script dispatches on
 	// the member id. The interruption point is the scenario itself: in the
@@ -594,10 +587,11 @@ case "$n" in
 		t.Fatalf("ordinary claim: %v %+v", err, got)
 	}
 
-	if err := os.MkdirAll(filepath.Join(root, "runner-a"), 0o700); err != nil {
+	runtimeA, runtimeB := filepath.Join(root, "runner-a"), filepath.Join(root, "runner-b")
+	if err := os.MkdirAll(runtimeA, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(root, "runner-b"), 0o700); err != nil {
+	if err := os.MkdirAll(runtimeB, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	ctxA, cancelA := context.WithCancel(ctx)
@@ -605,19 +599,19 @@ case "$n" in
 	doneA := make(chan struct{})
 	go func() {
 		defer close(doneA)
-		errA = Execute(ctxA, Config{Server: f.srv.URL, Runtime: filepath.Join(root, "runner-a"), Models: modelsA},
+		errA = Execute(ctxA, Config{Server: f.srv.URL, Runtime: runtimeA, Models: modelsA},
 			recToken, got, team.Dispatch)
 	}()
-	// Machine A never outlives the test — even a failed assertion cancels
-	// the run and waits out the team teardown, so TempDir cleanup never
-	// races live processes.
-	teardownA := func() {
+	// Cancel and join machine A before cleaning up its temporary files,
+	// including when an assertion fails while the Lead is parked.
+	teardownA := sync.OnceFunc(func() {
 		cancelA()
 		select {
 		case <-doneA:
 		case <-time.After(30 * time.Second):
+			t.Fatal("machine A did not stop after cancellation")
 		}
-	}
+	})
 	defer teardownA()
 
 	// ---- the durable boundary: the Server holds the committed work at a
@@ -643,6 +637,11 @@ case "$n" in
 	uploadsBeforeA := 0
 	if mode != "reviewer startup failure" {
 		waitFor(t, 120*time.Second, "the incremental Worker sync to publish both committed heads with the scripted handback bits", func() error {
+			select {
+			case <-doneA:
+				t.Fatalf("machine A stopped before reaching the saved progress boundary: %v", errA)
+			default:
+			}
 			_, meta, ok := recRefState(t, repo, issue.ID)
 			if !ok {
 				return fmt.Errorf("no progress ref yet")
@@ -659,18 +658,12 @@ case "$n" in
 			return nil
 		})
 		uploadsBeforeA = len(f.uploadsSnapshot())
-		// machine A is lost: cancel the Execute context hard after the
-		// boundary, so the run's own teardown never completes — the crash
-		// shape the recovery must survive. The cancel reaches the whole
-		// team process tree the way a dead Runner's context would.
+		// Interrupt machine A after the Server has saved the progress.
+		// Cancellation stops the parked Lead and joins Execute before the
+		// test discards A's runtime.
 		teardownA()
-		select {
-		case <-doneA:
-			if !errors.Is(errA, context.Canceled) {
-				t.Fatalf("machine A ended with %v, want the cancellation", errA)
-			}
-		default:
-			t.Fatal("machine A did not stop after cancellation")
+		if !errors.Is(errA, context.Canceled) {
+			t.Fatalf("machine A ended with %v, want the cancellation", errA)
 		}
 	} else {
 		select {
@@ -767,6 +760,9 @@ case "$n" in
 	}
 
 	// ---- machine B: a fresh Runner with an empty cache claims and resumes ----
+	if err := os.RemoveAll(runtimeA); err != nil {
+		t.Fatalf("remove machine A runtime before recovery: %v", err)
+	}
 	ref, metaA, ok := recRefState(t, repo, issue.ID)
 	if !ok {
 		t.Fatal("the Server lost the saved progress before machine B claimed")
@@ -920,7 +916,7 @@ git rev-parse HEAD > %s || exit 31
 		Reviewer: reviewerB, MaxWorkers: 2, TimeoutSeconds: 150,
 		ShellFallback: []string{filepath.Join(bin, "worker-b2")},
 	}
-	if err := Execute(ctx, Config{Server: f.srv.URL, Runtime: filepath.Join(root, "runner-b"), Models: modelsB},
+	if err := Execute(ctx, Config{Server: f.srv.URL, Runtime: runtimeB, Models: modelsB},
 		recToken, gotB, team.Dispatch); err != nil {
 		t.Fatalf("machine B recovery run: %v", err)
 	}
