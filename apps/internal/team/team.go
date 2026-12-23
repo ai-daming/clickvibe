@@ -2284,8 +2284,10 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 	lastReview := t.lastReview
 	view := m.view
 	var recoveredWork string
+	var returnedWork []string
 	if m.role == "lead" {
 		recoveredWork = strings.Join(t.recoveredRosterLocked(true), "\n")
+		returnedWork = t.returnedWorkerLinesLocked()
 	} else if m.recovered != nil {
 		recoveredWork = t.recoveredDetailLocked(m.recovered)
 	}
@@ -2311,7 +2313,7 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 			// The Lead staffs against the live roster: each worker's visible
 			// state, current batch item and delegation round are team facts
 			// read under the same lock as the roles themselves.
-			r += " [" + memberState(mm, t.busy[id])
+			r += " [" + t.memberStatusLocked(id)
 			if mm.item != "" {
 				r += fmt.Sprintf(", item %s, round %d", mm.item, mm.deleg)
 			}
@@ -2507,6 +2509,15 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 		if recoveredWork != "" {
 			fmt.Fprintf(&b, "\n# Recovered Worker results\n\n%s\n", recoveredWork)
 			fmt.Fprintln(&b, "These results take no worker slots. Use the listed selectors in the team tools to inspect the original task and revisions, integrate confirmed results, continue work or withdraw pending results.")
+		}
+		// Returned results are persisted team facts too: every Lead turn
+		// sees which current worker results still await integration, even
+		// after history rotation or continuation rounds (#871).
+		if len(returnedWork) > 0 {
+			fmt.Fprintf(&b, "\n# Returned work (awaiting integration)\n\n")
+			for _, l := range returnedWork {
+				fmt.Fprintf(&b, "- %s\n", l)
+			}
 		}
 		// The integrated result versions are persisted team facts, not chat
 		// memory: a rotated Lead session still sees exactly which member

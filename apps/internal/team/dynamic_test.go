@@ -689,11 +689,12 @@ func TestWorkerAnswerQueuesBehindCapacity(t *testing.T) {
 	if err != nil || r.Status != "ready" {
 		t.Fatalf("Run: %v %+v\nlast events:\n%s", err, r, eventTail(t, sink, 200))
 	}
-	// While a held the only slot, the roster showed a working, b idle; after
-	// the question the answer round is genuinely queued: counted as active
-	// beyond the capacity and visible as queued, not working.
+	// While a held the only slot, the roster showed a working and b with a
+	// returned result awaiting integration; after the question the answer
+	// round is genuinely queued: counted as active beyond the capacity and
+	// visible as queued, not working.
 	first := teamResult(t, sink, "a", 1)
-	for _, want := range []string{"workers active: 1, capacity: 1", "a (worker, working, specialist s1)", "b (worker, idle, specialist s2)"} {
+	for _, want := range []string{"workers active: 1, capacity: 1", "a (worker, working, specialist s1)", "b (worker, returned, awaiting integration, specialist s2)"} {
 		if !strings.Contains(first, want) {
 			t.Fatalf("roster before the question misses %q:\n%s", want, first)
 		}
@@ -952,9 +953,10 @@ func TestLeadCanStopQueuedReply(t *testing.T) {
 		t.Fatalf("Run: %v %+v\nlast events:\n%s", err, r, eventTail(t, sink, 200))
 	}
 	// While a held the only slot, the Lead's roster showed a working and b
-	// idle; after the Lead's question the answer round is genuinely queued.
+	// integrated; after the Lead's question the answer round is genuinely
+	// queued.
 	first := teamResult(t, sink, "lead", 1)
-	for _, want := range []string{"workers active: 1, capacity: 1", "a (worker, working, specialist s1)", "b (worker, idle, specialist s2)"} {
+	for _, want := range []string{"workers active: 1, capacity: 1", "a (worker, working, specialist s1)", "b (worker, integrated, specialist s2)"} {
 		if !strings.Contains(first, want) {
 			t.Fatalf("roster before the question misses %q:\n%s", want, first)
 		}
