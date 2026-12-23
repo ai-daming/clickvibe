@@ -175,6 +175,12 @@ type delivery struct {
 	// Manual records that the candidate's policy required a human approval,
 	// including when the matching protected change was already approved.
 	Manual bool `json:",omitempty"`
+	// GatePassed records that this exact head's hosted checks were read and
+	// satisfied by the candidate's own pre-approval gate. An approval-
+	// inherited candidate starts without it: its new head's first empty
+	// check snapshot must arm the normal wait, never pass as a re-read of
+	// an approved candidate that already judged its checks.
+	GatePassed bool `json:",omitempty"`
 	// FeedbackDigest identifies the human feedback the delivering round had
 	// verified as read: a queue re-park carries it into its slot, so the
 	// lane dispatch never silently marks later human comments as read.

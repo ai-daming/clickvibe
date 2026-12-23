@@ -756,12 +756,14 @@ func (s *Server) afterReview(ctx context.Context, pr p.Project, i p.Issue, d *de
 }
 
 // The first empty read uses the normal persisted CI wait (30s). A
-// transient read alone never counts. An approved manual candidate already
-// passed this same gate, but still has to read the latest checks.
+// transient read alone never counts. Only an approved candidate whose own
+// pre-approval gate already judged this head's checks may treat an empty
+// snapshot as final — an approval-inherited head is new and owes its own
+// first read.
 func (d *decision) gatePR() p.PR {
 	x, w := d.Delivery, d.Wait
 	pr := x.PR
-	pr.CIRecheck = (w != nil && !w.Progress && (w.isCI() || w.CIPolls > 0)) || (x.Manual && x.Authorized)
+	pr.CIRecheck = (w != nil && !w.Progress && (w.isCI() || w.CIPolls > 0)) || (x.Manual && x.Authorized && x.GatePassed)
 	return pr
 }
 
@@ -787,6 +789,7 @@ func (s *Server) approvalGate(ctx context.Context, pr p.Project, i p.Issue, d *d
 	x := d.Delivery
 	err := v.CIVerdict(ctx, d.gatePR())
 	if err == nil {
+		x.GatePassed = true
 		s.auditDelivery(pr, i, d, "checks", attemptPassed, "托管门禁通过：候选转入人工审批。")
 		if e := s.gateFresh(ctx, pr, i, d, resumed); e != nil {
 			return e
