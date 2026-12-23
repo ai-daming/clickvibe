@@ -335,13 +335,14 @@ describe('Workspace issue body proposal decisions', () => {
     projects?: string[]
     convs: ConvView[]
     items: Item[]
-    postScript?: Array<'ok' | { status: number; error: string }>
+    postScript?: Array<'ok' | 'disconnect' | { status: number; error: string }>
   }) {
     const projects = opts.projects ?? ['demo']
     let itemsNow = opts.items
     let posts: Record<string, unknown>[] = []
     let itemReads = 0
     let detailReads = 0
+    let discussionReads = 0
     let gated = false
     const pending = new Map<string, (v: Response) => void>()
 
@@ -362,6 +363,7 @@ describe('Workspace issue body proposal decisions', () => {
       const convDetail = base.startsWith('/api/conversations/') && convOf(base.split('/')[3])
       if (convDetail || base === '/api/issues/discussion') {
         const n = detailReads++
+        if (base === '/api/issues/discussion') discussionReads++
         const payload = () => {
           if (base === '/api/issues/discussion') {
             return { item: itemFor(query.get('project'), query.get('issue')), messages: [] }
@@ -377,6 +379,7 @@ describe('Workspace issue body proposal decisions', () => {
       if (base === '/api/issues/body') {
         posts.push(JSON.parse(String(init?.body)))
         const step = opts.postScript?.[posts.length - 1] ?? 'ok'
+        if (step === 'disconnect') throw new TypeError('Failed to fetch')
         return step === 'ok' ? jsonResponse({ ok: true }) : jsonResponse({ error: step.error }, step.status)
       }
       if (base === '/api/logs/collaboration') {
@@ -389,8 +392,17 @@ describe('Workspace issue body proposal decisions', () => {
     return {
       posts: () => posts,
       itemReads: () => itemReads,
-      // Park every detail read after the first until releaseRefresh.
+      detailReads: () => detailReads,
+      discussionReads: () => discussionReads,
+      // Park every detail read after the first until releaseRefresh/failRefresh.
       holdRefresh: () => { gated = true },
+      // Let the parked detail reads fail, as a failed write-follow-up read.
+      failRefresh: () => {
+        gated = false
+        const parked = [...pending.values()]
+        pending.clear()
+        for (const resolve of parked) resolve(jsonResponse({ error: 'detail unavailable' }, 503))
+      },
       // Install refreshed data, then let the parked detail reads finish.
       releaseRefresh: (next: Item[]) => {
         itemsNow = next
@@ -535,5 +547,135 @@ describe('Workspace issue body proposal decisions', () => {
     expect(panel.queryByRole('button', { name: '采纳修改' })).toBeNull()
     expect(panel.queryByRole('button', { name: '拒绝修改' })).toBeNull()
     expect(s.posts()).toHaveLength(0)
+  })
+
+  it('keeps a 409 proposal locked while the follow-up detail read hangs, fails, or reloads the same p9', async () => {
+    const s = bodyScenario({
+      convs: [makeConv({ id: 'c1', issue_id: '42' })],
+      items: [itemWithProposal()],
+      postScript: [{ status: 409, error: '提案已更新、已处理或已失效' }],
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+    await openBodyTab(user, /#42 登录页记住我/)
+    const card = () => within(screen.getByRole('tabpanel', { name: '工单正文' }))
+    const status = () => card().getByTestId('body-decision-status')
+    const decisionsLocked = () => {
+      const accept = card().getByRole('button', { name: '采纳修改' })
+      const reject = card().getByRole('button', { name: '拒绝修改' })
+      expect(accept).toBeDisabled()
+      expect(reject).toBeDisabled()
+      fireEvent.click(accept)
+      fireEvent.click(reject)
+      expect(screen.queryByRole('button', { name: '已核对，允许重新决定' })).toBeNull()
+      expect(s.posts()).toHaveLength(1)
+    }
+
+    const readsBefore = s.detailReads()
+    s.holdRefresh()
+    await user.click(card().getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(s.posts()).toHaveLength(1))
+    expect(s.posts()[0]).toMatchObject({ project: 'demo', issue: '42', accept: true, digest: 'p9' })
+    await vi.waitFor(() => expect(s.detailReads()).toBeGreaterThan(readsBefore))
+    await vi.waitFor(() => expect(status()).toHaveTextContent('未提交到新提案'))
+    // A 409 never offers an unlock action; the old token stays locked while
+    // the follow-up detail read hangs.
+    decisionsLocked()
+
+    s.failRefresh()
+    await vi.waitFor(() =>
+      expect(screen.getAllByRole('alert').some((el) => /服务暂时不可用/.test(el.textContent ?? ''))).toBe(true),
+    )
+    // A failed detail read does not clear the protection either.
+    decisionsLocked()
+
+    // Re-reading the same p9 keeps the old version locked; the read itself
+    // is the recovery path and never authorizes a decision on p9.
+    expect(status()).toHaveTextContent('提案已更新')
+    const discussionBefore = s.discussionReads()
+    await user.click(within(status()).getByRole('button', { name: '重新读取工单' }))
+    await vi.waitFor(() => expect(s.discussionReads()).toBeGreaterThan(discussionBefore))
+    await vi.waitFor(() => expect(screen.queryByText(/服务暂时不可用/)).not.toBeInTheDocument())
+    expect(card().getByTestId('decision-proposal')).toHaveTextContent('提案正文内容')
+    decisionsLocked()
+  })
+
+  it('keeps the original request id and locks a disconnected decision across a hanging or failed reread, then unlocks only after a successful reread and explicit acknowledgement', async () => {
+    const s = bodyScenario({
+      convs: [makeConv({ id: 'c1', issue_id: '42' })],
+      items: [itemWithProposal()],
+      postScript: ['disconnect'],
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+    await openBodyTab(user, /#42 登录页记住我/)
+    const card = () => within(screen.getByRole('tabpanel', { name: '工单正文' }))
+    const status = () => card().getByTestId('body-decision-status')
+    const acknowledge = () => within(status()).getByRole('button', { name: '已核对，允许重新决定' })
+    const decisionsLocked = () => {
+      expect(card().getByRole('button', { name: '采纳修改' })).toBeDisabled()
+      expect(card().getByRole('button', { name: '拒绝修改' })).toBeDisabled()
+      fireEvent.click(card().getByRole('button', { name: '采纳修改' }))
+      fireEvent.click(card().getByRole('button', { name: '拒绝修改' }))
+      expect(s.posts()).toHaveLength(1)
+    }
+
+    const readsBefore = s.detailReads()
+    s.holdRefresh()
+    await user.click(card().getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(s.posts()).toHaveLength(1))
+    const first = s.posts()[0]
+    expect(first).toMatchObject({ project: 'demo', issue: '42', accept: true, digest: 'p9' })
+    const requestId = String(first.request_id)
+    expect(requestId).not.toBe('')
+    await vi.waitFor(() => expect(s.detailReads()).toBeGreaterThan(readsBefore))
+    await vi.waitFor(() => expect(status()).toHaveTextContent('结果未确认'))
+    expect(status()).toHaveTextContent('原操作：采纳修改')
+    expect(status()).toHaveTextContent(`请求 ID ${requestId}`)
+    expect(status()).toHaveTextContent('不会自动重复写入')
+
+    // While the write-follow-up read hangs, acknowledgement and deciding stay
+    // blocked and the unknown request identity remains visible.
+    expect(acknowledge()).toBeDisabled()
+    decisionsLocked()
+    fireEvent.click(acknowledge())
+    expect(acknowledge()).toBeDisabled()
+    expect(status()).toHaveTextContent(`请求 ID ${requestId}`)
+    expect(s.posts()).toHaveLength(1)
+
+    s.failRefresh()
+    await vi.waitFor(() =>
+      expect(screen.getAllByRole('alert').some((el) => /服务暂时不可用/.test(el.textContent ?? ''))).toBe(true),
+    )
+    // A failed detail read keeps the same protection and request identity.
+    expect(acknowledge()).toBeDisabled()
+    decisionsLocked()
+    fireEvent.click(acknowledge())
+    expect(acknowledge()).toBeDisabled()
+    expect(status()).toHaveTextContent(`请求 ID ${requestId}`)
+    expect(s.posts()).toHaveLength(1)
+
+    // Only a detail read started after the failed write and completed
+    // successfully makes acknowledgement available — it still does not
+    // release the decision buttons until the user explicitly confirms.
+    expect(within(status()).getByRole('button', { name: '重新读取工单' })).toBeEnabled()
+    const discussionBefore = s.discussionReads()
+    await user.click(within(status()).getByRole('button', { name: '重新读取工单' }))
+    await vi.waitFor(() => expect(s.discussionReads()).toBeGreaterThan(discussionBefore))
+    await vi.waitFor(() => expect(acknowledge()).toBeEnabled())
+    expect(card().getByRole('button', { name: '采纳修改' })).toBeDisabled()
+    expect(card().getByRole('button', { name: '拒绝修改' })).toBeDisabled()
+    expect(status()).toHaveTextContent(`请求 ID ${requestId}`)
+    decisionsLocked()
+
+    await user.click(acknowledge())
+    expect(card().getByRole('button', { name: '采纳修改' })).toBeEnabled()
+    expect(card().getByRole('button', { name: '拒绝修改' })).toBeEnabled()
+    await user.click(card().getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(s.posts()).toHaveLength(2))
+    const second = s.posts()[1]
+    expect(second).toMatchObject({ project: 'demo', issue: '42', accept: true, digest: 'p9' })
+    expect(typeof second.request_id).toBe('string')
+    expect(second.request_id).not.toBe(requestId)
   })
 })
