@@ -197,6 +197,9 @@ func (m *archiveMockDesk) IntakeRecords(_ context.Context, f protocol.IntakeArch
 		if f.Kind != "" && rec.Kind != f.Kind {
 			continue
 		}
+		if f.Key != "" && rec.Key != f.Key {
+			continue
+		}
 		rows = append(rows, rec)
 	}
 	sort.SliceStable(rows, func(i, j int) bool {

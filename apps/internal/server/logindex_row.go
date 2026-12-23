@@ -23,6 +23,8 @@ type logQuery struct {
 	Cursor                        string
 	Call, Provider, Model, Result string
 	PR, Candidate, Commit         string
+	To, Digest, MessageID         string
+	Delegation                    int
 	Text                          string
 	ExplicitIndex                 bool
 }
@@ -33,8 +35,9 @@ func normalizeLogQuery(q p.LogQuery) logQuery {
 		Kind: q.Kind, Agent: q.Agent, Session: q.Session,
 		Since: q.Since, Until: q.Until, Limit: q.Limit, Cursor: q.Cursor,
 		Call: q.Call, Provider: q.Provider, Model: q.Model, Result: q.Result,
-		PR: q.PR, Candidate: q.Candidate, Commit: q.Commit, Text: q.Text,
-		ExplicitIndex: q.UsesIndex(),
+		PR: q.PR, Candidate: q.Candidate, Commit: q.Commit,
+		To: q.To, Digest: q.Digest, MessageID: q.MessageID, Delegation: q.Delegation,
+		Text: q.Text, ExplicitIndex: q.UsesIndex(),
 	}
 }
 

@@ -90,6 +90,24 @@ func queryLogIndexRows(ctx context.Context, db *sql.DB, lq logQuery, snap logInd
 		where = append(where, "instr(candidates, ?) > 0")
 		args = append(args, "\n"+strings.ReplaceAll(lq.Candidate, "\n", " ")+"\n")
 	}
+	if lq.To != "" {
+		where = append(where, "json_extract(meta, '$.to') = ?")
+		args = append(args, lq.To)
+	}
+	if lq.Digest != "" {
+		where = append(where, "orig_digest = ?")
+		args = append(args, lq.Digest)
+	}
+	if lq.MessageID != "" {
+		// Exact recorded platform/receipt message correlation only; an
+		// older event without the audit field never matches.
+		where = append(where, "json_extract(meta, '$.audit.message_id') = ?")
+		args = append(args, lq.MessageID)
+	}
+	if lq.Delegation > 0 {
+		where = append(where, "json_extract(meta, '$.delegation') = ?")
+		args = append(args, lq.Delegation)
+	}
 	if lq.Commit != "" {
 		where = append(where, "(instr(commits, ?) > 0 OR instr(candidates, ?) > 0)")
 		v := "\n" + strings.ReplaceAll(lq.Commit, "\n", " ") + "\n"
@@ -168,6 +186,9 @@ func logRowMatches(r logIndexRow, lq logQuery) bool {
 		return false
 	}
 	if lq.PR != "" && !multiMatch(r.PRIDs, lq.PR) {
+		return false
+	}
+	if lq.Digest != "" && r.OrigDigest != lq.Digest {
 		return false
 	}
 	return true
