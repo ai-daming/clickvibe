@@ -110,6 +110,7 @@ type Server struct {
 	logSegmentDecodes atomic.Int64
 	notifyMu          sync.Mutex
 	notify            []notifySink
+	approval          []approvalSink
 	finishMu          sync.Mutex
 	finishPending     map[string]bool
 	runnersMu         sync.Mutex
@@ -704,6 +705,18 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 			*failures = errors.Join(*failures, err)
 		}
 		return
+	}
+	// A resting approval with an owed approval notice replays it here,
+	// before any recovery: the crash window between the approval save and
+	// the emission, or a channel receipt that never confirmed, left the
+	// identifier armed, and the restart or duplicate pass announces the
+	// same id once more — the channels dedupe on it, never the human. The
+	// recovery still runs after the replay, so an externally merged or
+	// changed candidate is judged on its facts, not held by a notice.
+	if d.Hold == "approval" && d.Delivery != nil && d.Delivery.Pending == "" && d.ApprovalNotice != "" {
+		if err := s.approvalNotice(ctx, pr, i, d); err != nil {
+			*failures = errors.Join(*failures, err)
+		}
 	}
 	defer s.progressOnSave(pr.Name, i, d, d.revision)
 	receipt := d.Delivery.ApprovalMessage
