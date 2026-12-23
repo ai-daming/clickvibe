@@ -224,7 +224,12 @@ function DeliveryFacts({
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <span>平台记录状态：</span>
               {pr.merged === true && <Badge tone="ok">已合入</Badge>}
-              {pr.merged === false && <Badge tone="info">尚未合入</Badge>}
+              {pr.merged === false && delivery.pending === 'merge' && (
+                <Badge tone="warn">合入结果待核实</Badge>
+              )}
+              {pr.merged === false && delivery.pending !== 'merge' && (
+                <Badge tone="info">尚未合入</Badge>
+              )}
               {pr.merged === undefined && <Badge tone="info">合入状态未记录</Badge>}
               {pr.closed === true && <Badge tone="info">工单已关闭</Badge>}
               {pr.closed === undefined && <Badge tone="info">关闭状态未记录</Badge>}

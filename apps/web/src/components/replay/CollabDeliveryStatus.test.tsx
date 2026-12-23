@@ -11,6 +11,7 @@ import type { ReplayReport } from './contracts'
 const HEAD = 'a'.repeat(40)
 const OLD = 'b'.repeat(40)
 const BASE = 'd'.repeat(40)
+const OTHER_BASE = 'e'.repeat(40)
 
 function report(partial: Partial<ReplayReport>): ReplayReport {
   return {
@@ -44,7 +45,7 @@ describe('CollabDelivery status strip (#846)', () => {
         report={report({
           delivery: {
             hold: 'approval',
-            approval: { head: OLD },
+            approval: { head: OLD, base: BASE },
             pr: { id: '#9', branch: 'b', head: HEAD, base: BASE, merged: false, closed: false },
           },
         })}
@@ -52,30 +53,64 @@ describe('CollabDelivery status strip (#846)', () => {
     )
     const strip = screen.getByTestId('collab-delivery-status')
     expect(strip).toHaveTextContent('等待人工批准')
-    expect(strip).toHaveTextContent('可能为旧候选保留')
-    expect(strip).toHaveTextContent('不判作当前已批准')
-    expect(strip).not.toHaveTextContent('绑定当前候选')
+    expect(strip).toHaveTextContent(OLD.slice(0, 12))
+    expect(strip).toHaveTextContent(BASE.slice(0, 12))
+    expect(strip).not.toHaveTextContent('已批准（')
     // The recorded delivery details below the strip stay viewable.
     expect(screen.getByTestId('collab-delivery')).toBeInTheDocument()
     expect(screen.getByTestId('collab-approval')).toHaveTextContent(OLD)
   })
 
-  it('names the inherited approval binding when it differs from the current candidate', () => {
+  it('states the approved binding head and base even when the current head matches', () => {
     render(
       <CollabDelivery
         report={report({
           delivery: {
-            approval: { head: OLD },
+            approval: { head: HEAD, base: OTHER_BASE },
             pr: { id: '#9', branch: 'b', head: HEAD, base: BASE, merged: false, closed: false },
           },
         })}
       />,
     )
     const strip = screen.getByTestId('collab-delivery-status')
-    expect(strip).toHaveTextContent(OLD.slice(0, 12))
     expect(strip).toHaveTextContent(HEAD.slice(0, 12))
-    expect(strip).toHaveTextContent('不同')
-    expect(strip).toHaveTextContent('按继承/旧候选核对')
+    expect(strip).toHaveTextContent(OTHER_BASE.slice(0, 12))
+    expect(strip).not.toHaveTextContent('当前候选')
+    expect(screen.getByTestId('collab-approval')).toHaveTextContent(OTHER_BASE)
+  })
+
+  it('states a missing approval base explicitly without inferring current validity', () => {
+    render(
+      <CollabDelivery
+        report={report({
+          delivery: {
+            approval: { head: HEAD },
+            pr: { id: '#9', branch: 'b', head: HEAD, base: BASE, merged: false, closed: false },
+          },
+        })}
+      />,
+    )
+    const strip = screen.getByTestId('collab-delivery-status')
+    expect(strip).toHaveTextContent(HEAD.slice(0, 12))
+    expect(strip).toHaveTextContent('基线 未记录')
+    expect(strip).not.toHaveTextContent('当前候选')
+  })
+
+  it('marks the merge result pending verification for pending=merge with pr.merged=false', () => {
+    render(
+      <CollabDelivery
+        report={report({
+          delivery: {
+            pending: 'merge',
+            pr: { id: '#9', branch: 'b', head: HEAD, base: BASE, merged: false, closed: false },
+          },
+        })}
+      />,
+    )
+    const strip = screen.getByTestId('collab-delivery-status')
+    expect(strip).toHaveTextContent('合入结果待核实')
+    expect(strip).not.toHaveTextContent('尚未合入')
+    expect(screen.getByTestId('collab-delivery-pr')).not.toHaveTextContent('尚未合入')
   })
 
   it('shows queue re-verification and an internal pending step without claiming a platform receipt is unknown', () => {
@@ -90,7 +125,7 @@ describe('CollabDelivery status strip (#846)', () => {
     const strip = screen.getByTestId('collab-delivery-status')
     expect(strip).toHaveTextContent('等待合并（队列重验中）')
     expect(strip).toHaveTextContent('待办步骤「checks」')
-    expect(strip).toHaveTextContent('不表示平台回执未知')
+    expect(strip).toHaveTextContent('等待托管检查')
     expect(strip).not.toHaveTextContent('待核实')
   })
 
@@ -122,7 +157,7 @@ describe('CollabDelivery status strip (#846)', () => {
       />,
     )
     const strip = screen.getByTestId('collab-delivery-status')
-    expect(strip).toHaveTextContent('已合入（平台记录）；队列记录仍在（队列重验中）')
+    expect(strip).toHaveTextContent('已合入（平台记录）；残留队列记录（队列重验中）')
     expect(strip).not.toHaveTextContent('等待合并')
     const lane = screen.getByTestId('collab-lane')
     expect(lane).toHaveTextContent('队列记录（平台已合入）')

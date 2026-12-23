@@ -249,25 +249,17 @@ type collabReview struct {
 type collabDelivery struct {
 	Hold    string `json:"hold,omitempty"`
 	Partial string `json:"partial,omitempty"`
-	// Pending names only the step the Server still owes: a platform write
-	// awaiting reconciliation (publish, review, merge, close) or an internal
-	// wait (gate, checks, lane). It is never by itself a platform-receipt
-	// unknown.
 	Pending string `json:"pending,omitempty"`
 	PR      *p.PR  `json:"pr,omitempty"`
 	// Review is the delivered round's recorded review, display-redacted.
 	Review *p.Review `json:"review,omitempty"`
-	// Approval is the exact recorded human approval the delivery chain
-	// carries, when one exists. Its Head/Base bind the candidate the human
-	// approved, which after a queue re-verification may be an earlier head
-	// inherited by the current delivery — never assumed equal to PR.Head.
-	// Nil means no recorded/verified approval trace — never inferred from a
-	// review conclusion.
+	// Approval is the exact recorded human approval the current delivery
+	// chain carries, when one exists. Nil means no recorded/verified
+	// approval trace — never inferred from a review conclusion.
 	Approval *collabApproval `json:"approval,omitempty"`
 	// Approvals are the issue's retained human approval records (for
 	// example protected-path approvals surviving candidate replacement),
-	// each with its exact bound head/base and channel credentials. They are
-	// history, never proof that the current delivery is approved. The
+	// each with its exact bound head/base and channel credentials. The
 	// protected delta bytes are never displayed.
 	Approvals []collabApproval `json:"approvals,omitempty"`
 }
@@ -719,12 +711,9 @@ func trackerState(rounds []p.Review) []p.Finding {
 }
 
 // projectDelivery reads the recorded delivery facts, separated from the
-// review-derived facts above. Approval and merge are never inferred: PR is
-// the platform fact the Server recorded, and Pending names only the step
-// the Server still owes — internal steps (gate, checks, lane) are that
-// to-do, never a platform-receipt unknown. A re-verification may retain an
-// earlier candidate's approval trace, so an approval is served bound to its
-// recorded head/base, never equated to the current delivery being approved.
+// review-derived facts above. Approval and merge are never inferred: the
+// PR is the platform fact the Server recorded, and Pending names only the
+// step the Server still owes.
 func projectDelivery(d decision) *collabDelivery {
 	x := d.Delivery
 	if x == nil {
