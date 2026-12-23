@@ -30,7 +30,7 @@ func TestProtectedApprovalRework761(t *testing.T) {
 			const issue, request = "667", "web-approve-761"
 			pr := p.Project{Name: "demo", Kind: "local", Path: testRepo(t), Base: "main",
 				ProtectedPaths: []string{"AGENTS.md", "docs/issue-contract.md", ".github/**"},
-				Checks: [][]string{{"git", "diff", "--check", "HEAD^", "HEAD"}}}
+				Checks:         [][]string{{"git", "diff", "--check", "HEAD^", "HEAD"}}}
 			f := &fixture{issues: []p.Issue{{ID: issue, Title: "Preserve approval", Body: "Reuse the protected-path approval."}}, base: seed.base}
 			advance(t, f, pr, "AGENTS.md", "original policy\n")
 			host := &reworkHost761{fixture: f, project: pr}
