@@ -425,7 +425,7 @@ func (s *Server) release(key string, issue p.Issue, d *decision) error {
 		return err
 	}
 	s.leases.Unlock()
-	it := s.item(l.Job.Project.Name, issue, *d)
+	it := s.releaseItem(l.Job.Project.Name, issue, d)
 	s.progressChanged(it.Project, issue, false)
 	// The finish prefix names a genuinely ended run: a release that hands
 	// the issue back while an automatic wait (CI checks, backoff, queue)
@@ -510,26 +510,18 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		// the issue out of the claim pool.
 		x.Status = "blocked"
 		x.Detail = waitEligibilityDetail(s.projects[n], i, d.Wait, nil)
-	case autoWaiting(&d) && d.Wait.Elig != "":
-		// The handoff already annotated this wait against the eligibility
-		// it read — confirmed exclusion or unconfirmed (#793) — and the
-		// persisted Detail carries that honest wording. The issue copy here
-		// is the claim-time snapshot: it may read as claimable (it was
-		// claimed) or miss a mid-run exclusion, so re-rendering the plain
-		// wait line with its WaitNext would promise a continuation the
-		// annotated state never confirmed; keep the annotated line, without
-		// the schedule. A due re-drive or the next failure observation
-		// re-opens the record, and a fresh Item read — which fetches the
-		// issue live — shows the current exclusion above or, once the
-		// labels admit again, the automatic reading.
-		x.Status = "blocked"
-		x.Detail = d.Detail
 	case autoWaiting(&d):
 		// A persisted auto-wait — running, or already due but not yet
 		// re-scheduled — reads as an automatic wait with its absolute next
-		// retry. The approval, question or queue marker the wait
-		// interrupted stays beneath it: an automatic wait never presents a
-		// human to-do, not even for the moment between due and re-drive.
+		// retry. The issue copy here is fresh (Item and List both read the
+		// host live), so the render always honors the current labels (#793):
+		// an exclusion renders above, a removed label or a recovered lookup
+		// restores the automatic reading. The approval, question or queue
+		// marker the wait interrupted stays beneath it: an automatic wait
+		// never presents a human to-do, not even for the moment between due
+		// and re-drive. The release announcement is the one render from the
+		// stale claim-time copy — releaseItem keeps the handoff annotation
+		// there.
 		x.Status = "blocked"
 		x.WaitKind = d.Wait.Kind
 		next := d.Wait.Next.UTC()

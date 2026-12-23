@@ -8,6 +8,7 @@ package server
 
 import (
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,9 +33,10 @@ func waitHandback(t *testing.T, s *Server, j p.Job) {
 	}
 }
 
-// The Feishu retry notification body is the item's Reply text (see
-// Server.release): trace all three handoff shapes through it, so the
-// wording a user actually receives is checked, not just the stored fields.
+// The Feishu retry notification body is the item's Reply text emitted by
+// Server.release — rendered from the stale claim-time issue copy through
+// releaseItem: trace all three handoff shapes through that actual path, so
+// the wording a user actually receives is checked, not just the stored fields.
 func TestWaitHandoffReplyNotificationShapes(t *testing.T) {
 	t.Parallel()
 	build := func(t *testing.T, labels []string, failGet int) p.Item {
@@ -45,7 +47,7 @@ func TestWaitHandoffReplyNotificationShapes(t *testing.T) {
 		f.failGet = failGet
 		waitHandback(t, s, j)
 		d := readDecisionOr(t, t.Context(), s.projects["demo"], j.Issue.ID)
-		return s.item("demo", j.Issue, d)
+		return s.releaseItem("demo", j.Issue, &d)
 	}
 	// Confirmed exclusion: the notification names the exclusion, keeps the
 	// wait cause, and never carries the due-retry sentence.
@@ -195,16 +197,135 @@ func TestWaitHandoffLookupFailedStaysUnknown(t *testing.T) {
 	if r := []rune(d.Detail); len(r) > waitBudget {
 		t.Fatalf("the unknown line stays within the budget: %d runes", len(r))
 	}
+	// A fresh read re-derives the admission (#793): the lookup here
+	// recovers against a claimable issue, so the item renders the
+	// automatic wait with its schedule — never a replayed uncertainty.
 	it, err := s.Item(ctx, pr.Name, j.Issue.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if it.Status != "blocked" || it.WaitKind != "" || it.WaitNext != nil || !strings.Contains(it.Detail, "无法确认") {
-		t.Fatalf("an unknown admission promises no schedule and keeps the uncertainty: %+v", it)
+	if it.Status != "blocked" || it.WaitKind == "" || it.WaitNext == nil ||
+		!strings.Contains(it.Detail, "正在自动退避重试") || strings.Contains(it.Detail, "无法确认") {
+		t.Fatalf("a recovered lookup renders the automatic reading, not the uncertainty: %+v", it)
 	}
 	// The due claim still resumes a claimable issue.
 	s.now = func() time.Time { return d.Wait.Next.Add(time.Minute) }
 	if j2, err := s.Claim(ctx); err != nil || j2.Claim == "" {
 		t.Fatalf("the due claim resumes: %+v %v", j2, err)
 	}
+}
+
+// F1: the handoff annotation is not a persisted state the reads replay —
+// every fresh read re-derives the admission from the live labels, and the
+// release announcement (the only render from the stale claim-time copy)
+// keeps the annotated wording. Both arms drive the actual Finish → release
+// path and end with a due claim on the armed schedule.
+func TestWaitFreshReadsHonorCurrentLabelsAfterHandoff(t *testing.T) {
+	t.Parallel()
+	sink := func(t *testing.T, s *Server) func() []string {
+		t.Helper()
+		var mu sync.Mutex
+		var msgs []string
+		s.OnIssueMessage(func(it p.Item, c p.Comment) {
+			mu.Lock()
+			msgs = append(msgs, c.Text)
+			mu.Unlock()
+		})
+		return func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return msgs
+		}
+	}
+
+	// Excluded at handoff: the release announcement names the exclusion
+	// without a due-retry promise; the fresh Item read renders the same
+	// exclusion; removing the label restores the automatic reading with
+	// its schedule, and the due claim re-claims.
+	t.Run("excluded", func(t *testing.T) {
+		t.Parallel()
+		s, f, pr, _ := setup(t, false)
+		ctx := t.Context()
+		msgs := sink(t, s)
+		j := waitClaim(t, s)
+		f.issues[0].Labels = []string{"clickvibe:ignore"} // added mid-run
+		waitHandback(t, s, j)
+		waitText := func() string {
+			for i := 0; i < 100; i++ {
+				if m := msgs(); len(m) > 0 {
+					return strings.Join(m, "\n")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			t.Fatal("no release announcement arrived")
+			return ""
+		}()
+		if !strings.Contains(waitText, "排除标签 clickvibe:ignore") || !strings.Contains(waitText, "不会自动重新领取") ||
+			strings.Contains(waitText, "将于") {
+			t.Fatalf("the excluded release announcement keeps the exclusion without a promise: %q", waitText)
+		}
+		it, err := s.Item(ctx, pr.Name, j.Issue.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if it.Status != "blocked" || it.WaitNext != nil || !strings.Contains(it.Detail, "排除标签 clickvibe:ignore") {
+			t.Fatalf("the fresh read honors the current labels: %+v", it)
+		}
+		f.issues[0].Labels = nil // the exclusion is lifted mid-backoff
+		it, err = s.Item(ctx, pr.Name, j.Issue.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if it.WaitKind == "" || it.WaitNext == nil || !strings.Contains(it.Detail, "正在自动退避重试") {
+			t.Fatalf("removing the label restores the automatic reading without record repair: %+v", it)
+		}
+		d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+		s.now = func() time.Time { return d.Wait.Next.Add(time.Minute) }
+		if j2, err := s.Claim(ctx); err != nil || j2.Claim == "" || j2.Issue.ID != j.Issue.ID {
+			t.Fatalf("the due claim resumes the recovered issue: %+v %v", j2, err)
+		}
+	})
+
+	// Unknown at handoff: the release announcement stays uncertain without
+	// a promise either way; once a fresh read succeeds against a claimable
+	// issue, the automatic reading and its schedule return and the due
+	// claim resumes.
+	t.Run("unknown-recovers", func(t *testing.T) {
+		t.Parallel()
+		s, f, pr, _ := setup(t, false)
+		ctx := t.Context()
+		msgs := sink(t, s)
+		j := waitClaim(t, s)
+		f.failGet = 1 // the handoff eligibility read fails
+		waitHandback(t, s, j)
+		waitText := func() string {
+			for i := 0; i < 100; i++ {
+				if m := msgs(); len(m) > 0 {
+					return strings.Join(m, "\n")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			t.Fatal("no release announcement arrived")
+			return ""
+		}()
+		if !strings.Contains(waitText, "无法确认") || strings.Contains(waitText, "将于") ||
+			strings.Contains(waitText, "不会自动重新领取") {
+			t.Fatalf("the unknown release announcement stays uncertain without a promise: %q", waitText)
+		}
+		// The lookup recovers during the armed backoff: the fresh read
+		// renders the automatic wait, never a replayed uncertainty.
+		it, err := s.Item(ctx, pr.Name, j.Issue.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if it.WaitKind == "" || it.WaitNext == nil || !strings.Contains(it.Detail, "正在自动退避重试") ||
+			strings.Contains(it.Detail, "无法确认") {
+			t.Fatalf("a recovered lookup restores the automatic reading: %+v", it)
+		}
+		d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+		s.now = func() time.Time { return d.Wait.Next.Add(time.Minute) }
+		if j2, err := s.Claim(ctx); err != nil || j2.Claim == "" {
+			t.Fatalf("the due claim resumes after the unknown recovers: %+v %v", j2, err)
+		}
+	})
 }

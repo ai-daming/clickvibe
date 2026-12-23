@@ -67,6 +67,16 @@ func (s *Server) sendProgress(key [2]string, w *progressWake) {
 		if err != nil {
 			log.Print("progress: 读取工单决策失败")
 		} else {
+			// The card must read the current labels (#793): the enqueued issue
+			// copy may be the claim-time snapshot — an exclusion added mid-run
+			// or a removed one would render a schedule the claim would refuse.
+			// A failed fresh read keeps the enqueued copy; the card degrades,
+			// it never invents an admission either way.
+			if h := s.hosts[project]; h != nil {
+				if fresh, gerr := h.Get(ctx, id); gerr == nil {
+					i = fresh
+				}
+			}
 			it := s.displayItem(project, i, d, l)
 			// The milestone stream reads outside every Server lock: this is
 			// the async progress goroutine, never the heartbeat path. A

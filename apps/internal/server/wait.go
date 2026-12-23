@@ -79,17 +79,6 @@ type extWait struct {
 	// a different interrupted step then opens a fresh segment: the completed
 	// stage never passes its retry budget to the next one.
 	Progress bool `json:"progress,omitempty"`
-	// Elig records that this wait's user-facing explanation was annotated
-	// against the issue's eligibility at handoff (#793): "excluded" — a
-	// confirmed label exclusion read fresh — or "unknown" — the read itself
-	// failed. Either way the persisted Detail already carries the honest
-	// wording, so the release announcement must not re-render the plain
-	// wait line with its automatic-continuation schedule on top: the
-	// schedule stays armed and the due claim still re-checks admission;
-	// only the promise is withheld. A later failure observation re-opens
-	// the record and clears the annotation, and the next handoff annotates
-	// again.
-	Elig string `json:"elig,omitempty"`
 	// Approval marks a checks-kind wait that guards a human approval gate:
 	// the candidate waits for the hosted CI to pass before anyone is asked
 	// to approve, so the user-facing line names the approval next instead
@@ -254,25 +243,39 @@ func (s *Server) armCIApprovalWait(ctx context.Context, pr p.Project, i p.Issue,
 // annotateWaitEligibility re-renders an armed wait's detail against the
 // issue's current admission and records the eligibility check in the
 // delivery audit (#793). The schedule the backoff armed stays untouched —
-// only the user-facing explanation tracks the current labels. The record
-// keeps the annotation fact (extWait.Elig) so a release announcement and
-// the queryable item never re-render the plain wait line — with its
-// automatic-continuation schedule — on top of it. The save is skipped
-// when the rendered line is unchanged.
+// only the user-facing explanation tracks the current labels. The save is
+// skipped when the rendered line is unchanged; an annotated line always
+// differs from the plain wait line, so a fresh handoff observation
+// annotates again.
 func (s *Server) annotateWaitEligibility(ctx context.Context, pr p.Project, i p.Issue, d *decision, fresh p.Issue, gerr error) error {
 	detail := waitEligibilityDetail(pr, fresh, d.Wait, gerr)
-	if detail == d.Detail && d.Wait.Elig != "" {
+	if detail == d.Detail {
 		return nil
 	}
 	if gerr != nil {
-		d.Wait.Elig = "unknown"
 		s.auditDelivery(pr, i, d, d.Wait.Kind, attemptWaiting, "领取资格暂时无法确认，按未知处理，不误报排除也不保证恢复："+p.Diagnostic(gerr.Error()))
 	} else {
-		d.Wait.Elig = "excluded"
 		s.auditDelivery(pr, i, d, d.Wait.Kind, attemptWaiting, "当前不符合领取条件，退避到期不会自动重新领取："+p.Diagnostic(detail))
 	}
 	d.Detail = detail
 	return d.save(ctx, pr, i.ID)
+}
+
+// releaseItem renders the release announcement's item from the claim-time
+// issue copy (#793). The copy is stale — labels may have moved since the
+// claim — so this render cannot re-derive the admission the way a fresh
+// Item or list read does. A wait whose persisted detail the handoff
+// annotated (a confirmed exclusion, or a failed eligibility read) keeps
+// that honest wording and carries no due-retry schedule; any other armed
+// wait re-renders the automatic line the schedule backs.
+func (s *Server) releaseItem(n string, i p.Issue, d *decision) p.Item {
+	it := s.item(n, i, *d)
+	if autoWaiting(d) && d.Detail != "" && d.Detail != waitLine(d.Wait) {
+		it.Status = "blocked"
+		it.Detail = d.Detail
+		it.WaitKind, it.WaitNext = "", nil
+	}
+	return it
 }
 
 func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind, reason string, proof writeProof, retryAt time.Time, fault, approval bool) error {
@@ -293,7 +296,6 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 		w.Approval = true
 	}
 	w.Progress = false
-	w.Elig = "" // a fresh failure observation re-opens the record; the next handoff annotates again
 	w.Kind, w.Reason = kind, reason
 	w.Fault = fault
 	limit := maxWaitCount
