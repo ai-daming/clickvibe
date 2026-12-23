@@ -852,3 +852,334 @@ describe('#845 approval failure lock survives switching records', () => {
     expect(await screen.findByTestId('approval-notice')).toHaveTextContent('已批准')
   })
 })
+
+describe('#845 approval recovery survives project A→B→A switches (same issue number and candidate)', () => {
+  function multiProjectDesk(options: {
+    items: () => Record<'demo' | 'beta', Item>
+    onAction: (body: Record<string, unknown>, counts: { demo: number; beta: number }) => Response | Promise<Response>
+    failRead?: (project: 'demo' | 'beta') => boolean
+    gateRead?: (path: string, project: 'demo' | 'beta') => Promise<void> | null
+  }) {
+    const demoConv = makeConv({ id: 'cd', project: 'demo', issue_id: '42' })
+    const betaConv = makeConv({ id: 'cb', project: 'beta', issue_id: '42' })
+    const counts = { demo: 0, beta: 0 }
+    const mock = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path.endsWith('/api/status')) return jsonResponse({ projects: [] })
+      if (path.endsWith('/api/projects')) return jsonResponse({ projects: ['demo', 'beta'], model_enabled: true })
+      if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [demoConv, betaConv] })
+      if (path === '/api/actions') {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        const project = body.project === 'beta' ? 'beta' : 'demo'
+        counts[project]++
+        return options.onAction(body, counts)
+      }
+      const project: 'demo' | 'beta' = path.includes('project=beta') || path.includes('/api/conversations/cb')
+        ? 'beta'
+        : 'demo'
+      if (options.failRead?.(project)) {
+        return new Response('{"error":"read failed"}', { status: 503, headers: { 'Content-Type': 'application/json' } })
+      }
+      const gate = options.gateRead?.(path, project)
+      if (gate) await gate
+      const items = options.items()
+      if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [items.demo] })
+      if (path.endsWith('/api/items?project=beta')) return jsonResponse({ items: [items.beta] })
+      if (path.includes('/api/conversations/cd')) return jsonResponse(demoConv)
+      if (path.includes('/api/conversations/cb')) return jsonResponse(betaConv)
+      if (path.startsWith('/api/issues/discussion')) {
+        const conv = project === 'beta' ? betaConv : demoConv
+        return jsonResponse({ ...conv, project, issue_id: '42', messages: [], item: items[project] })
+      }
+      if (path.startsWith('/api/logs/collaboration')) {
+        return jsonResponse({ project, issue: '42', members: [], review: { rounds: [], ready: false } })
+      }
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', mock)
+    return { mock, counts }
+  }
+
+  function candidate(project: 'demo' | 'beta', status: 'approval' | 'queue' = 'approval') {
+    const title = project === 'demo' ? 'Demo 审批工单' : 'Beta 审批工单'
+    return approvalItem({
+      project,
+      issue: { id: '42', title, body: '' },
+      status,
+      approval: { reason: `${title} 要求人工批准`, head: 'abcd0123456789', base: 'base1111' },
+    })
+  }
+
+  it('keeps A read-only and its request id across A→B→A, while B approves independently', async () => {
+    let demoStatus: 'approval' | 'queue' = 'approval'
+    let betaStatus: 'approval' | 'queue' = 'approval'
+    let failDemo = false
+    const demoWrites: Record<string, unknown>[] = []
+    const betaWrites: Record<string, unknown>[] = []
+    multiProjectDesk({
+      items: () => ({ demo: candidate('demo', demoStatus), beta: candidate('beta', betaStatus) }),
+      failRead: (project) => project === 'demo' && failDemo,
+      onAction: (body) => {
+        if (body.project === 'demo') {
+          demoWrites.push(body)
+          if (demoWrites.length === 1) {
+            failDemo = true
+            return new Response('{"error":"boom"}', { status: 500, headers: { 'Content-Type': 'application/json' } })
+          }
+          demoStatus = 'queue'
+          return jsonResponse({ ok: true })
+        }
+        betaWrites.push(body)
+        betaStatus = 'queue'
+        return jsonResponse({ ok: true })
+      },
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+
+    // A: unknown receipt and failed readback → read-only lock on the candidate.
+    await user.click(await screen.findByRole('button', { name: /#42 Demo 审批工单/ }))
+    await user.click((await screen.findAllByRole('button', { name: '批准交付' }))[0])
+    await waitFor(() => expect(demoWrites).toHaveLength(1))
+    expect(await screen.findByTestId('approval-read-check')).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: '批准交付' })[0]).toBeDisabled()
+
+    // B has the same issue number and head/base, but is an independent project.
+    failDemo = false
+    await user.selectOptions(screen.getByLabelText('选择项目'), 'beta')
+    await user.click(await screen.findByRole('button', { name: /#42 Beta 审批工单/ }))
+    const betaApprove = await screen.findAllByRole('button', { name: '批准交付' })
+    expect(screen.queryByTestId('approval-read-check')).not.toBeInTheDocument()
+    await waitFor(() => expect(betaApprove[0]).toBeEnabled())
+    await user.click(betaApprove[0])
+    await waitFor(() => expect(betaWrites).toHaveLength(1))
+    expect(betaWrites[0].request_id).not.toBe(demoWrites[0].request_id)
+
+    // Return to A through the ordinary conversation list: still locked.
+    await user.selectOptions(screen.getByLabelText('选择项目'), 'demo')
+    await user.click(await screen.findByRole('button', { name: /#42 Demo 审批工单/ }))
+    expect(await screen.findByTestId('approval-read-check')).toBeInTheDocument()
+    const lockedApprove = screen.getAllByRole('button', { name: '批准交付' })
+    expect(lockedApprove[0]).toBeDisabled()
+    fireEvent.click(lockedApprove[0])
+    await pause()
+    expect(demoWrites).toHaveLength(1)
+    expect(await screen.findByRole('alert')).toHaveTextContent('读取工单最新状态失败')
+
+    // Explicit read-only check succeeds, then the next approve reuses the
+    // original unconfirmed request identity.
+    await user.click(screen.getByTestId('approval-read-check'))
+    await waitFor(() => expect(screen.queryByTestId('approval-read-check')).not.toBeInTheDocument())
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('已重新读取工单，当前仍待批准')
+    const retry = screen.getAllByRole('button', { name: '批准交付' })
+    await waitFor(() => expect(retry[0]).toBeEnabled())
+    await user.click(retry[0])
+    await waitFor(() => expect(demoWrites).toHaveLength(2))
+    expect(demoWrites[1].request_id).toBe(demoWrites[0].request_id)
+    await waitFor(() => expect(screen.queryAllByRole('button', { name: '批准交付' })).toHaveLength(0))
+    expect(await screen.findByTestId('approval-notice')).toHaveTextContent('已批准')
+  })
+
+  it('cannot resubmit while A POST is in flight across A→B→A and keeps B independent', async () => {
+    let releaseAction!: (response: Response) => void
+    const pendingAction = new Promise<Response>((resolve) => {
+      releaseAction = resolve
+    })
+    let demoStatus: 'approval' | 'queue' = 'approval'
+    let betaStatus: 'approval' | 'queue' = 'approval'
+    let failDemo = false
+    const demoWrites: Record<string, unknown>[] = []
+    const betaWrites: Record<string, unknown>[] = []
+    multiProjectDesk({
+      items: () => ({ demo: candidate('demo', demoStatus), beta: candidate('beta', betaStatus) }),
+      failRead: (project) => project === 'demo' && failDemo,
+      onAction: (body) => {
+        if (body.project === 'demo') {
+          demoWrites.push(body)
+          return pendingAction
+        }
+        betaWrites.push(body)
+        betaStatus = 'queue'
+        return jsonResponse({ ok: true })
+      },
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+
+    await user.click(await screen.findByRole('button', { name: /#42 Demo 审批工单/ }))
+    await user.click((await screen.findAllByRole('button', { name: '批准交付' }))[0])
+    await waitFor(() => expect(demoWrites).toHaveLength(1))
+
+    // B approves independently while A's POST is still pending.
+    await user.selectOptions(screen.getByLabelText('选择项目'), 'beta')
+    await user.click(await screen.findByRole('button', { name: /#42 Beta 审批工单/ }))
+    const betaApprove = await screen.findAllByRole('button', { name: '批准交付' })
+    await user.click(betaApprove[0])
+    await waitFor(() => expect(betaWrites).toHaveLength(1))
+    await waitFor(() => expect(screen.queryAllByRole('button', { name: '批准交付' })).toHaveLength(0))
+
+    // Back to A while the original POST is still in flight: no second POST.
+    await user.selectOptions(screen.getByLabelText('选择项目'), 'demo')
+    await user.click(await screen.findByRole('button', { name: /#42 Demo 审批工单/ }))
+    const pendingApprove = await screen.findAllByRole('button', { name: '批准交付' })
+    expect(pendingApprove[0]).toBeDisabled()
+    fireEvent.click(pendingApprove[0])
+    await pause()
+    expect(demoWrites).toHaveLength(1)
+
+    // The old page's late failure still locks A for the new page.
+    failDemo = true
+    await act(async () => {
+      releaseAction(new Response('{"error":"boom"}', { status: 500, headers: { 'Content-Type': 'application/json' } }))
+    })
+    expect(await screen.findByTestId('approval-read-check')).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: '批准交付' })[0]).toBeDisabled()
+    expect(demoWrites).toHaveLength(1)
+  })
+
+  it('cannot resubmit while A readback is in flight across A→B→A and keeps B independent', async () => {
+    let demoStatus: 'approval' | 'queue' = 'approval'
+    let betaStatus: 'approval' | 'queue' = 'approval'
+    let holdDemoReads = false
+    let allowNewDemoReads = false
+    let readStarted = false
+    let releaseReads!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseReads = resolve
+    })
+    const demoWrites: Record<string, unknown>[] = []
+    const betaWrites: Record<string, unknown>[] = []
+    multiProjectDesk({
+      items: () => ({ demo: candidate('demo', demoStatus), beta: candidate('beta', betaStatus) }),
+      gateRead: (path, project) => {
+        if (
+          holdDemoReads && !allowNewDemoReads && project === 'demo' &&
+          (path.includes('/api/conversations/cd') || path.endsWith('/api/items?project=demo') || path.startsWith('/api/issues/discussion'))
+        ) {
+          readStarted = true
+          return gate
+        }
+        return null
+      },
+      onAction: (body) => {
+        if (body.project === 'demo') {
+          demoWrites.push(body)
+          holdDemoReads = true
+          return jsonResponse({ ok: true })
+        }
+        betaWrites.push(body)
+        betaStatus = 'queue'
+        return jsonResponse({ ok: true })
+      },
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+
+    await user.click(await screen.findByRole('button', { name: /#42 Demo 审批工单/ }))
+    await user.click((await screen.findAllByRole('button', { name: '批准交付' }))[0])
+    await waitFor(() => expect(demoWrites).toHaveLength(1))
+    await waitFor(() => expect(readStarted).toBe(true))
+
+    // B approves independently while A's readback is still pending.
+    await user.selectOptions(screen.getByLabelText('选择项目'), 'beta')
+    await user.click(await screen.findByRole('button', { name: /#42 Beta 审批工单/ }))
+    const betaApprove = await screen.findAllByRole('button', { name: '批准交付' })
+    await user.click(betaApprove[0])
+    await waitFor(() => expect(betaWrites).toHaveLength(1))
+    await waitFor(() => expect(screen.queryAllByRole('button', { name: '批准交付' })).toHaveLength(0))
+
+    // New A reads are allowed again, but the old pending readback still keeps
+    // the candidate busy so no second POST can be sent.
+    allowNewDemoReads = true
+    await user.selectOptions(screen.getByLabelText('选择项目'), 'demo')
+    await user.click(await screen.findByRole('button', { name: /#42 Demo 审批工单/ }))
+    const pendingApprove = await screen.findAllByRole('button', { name: '批准交付' })
+    expect(pendingApprove[0]).toBeDisabled()
+    fireEvent.click(pendingApprove[0])
+    await pause()
+    expect(demoWrites).toHaveLength(1)
+
+    await act(async () => {
+      releaseReads()
+      await gate
+    })
+    await waitFor(() => expect(screen.getAllByRole('button', { name: '批准交付' })[0]).toBeEnabled())
+    expect(demoWrites).toHaveLength(1)
+  })
+
+  it('does not let an old page read-check unlock the current still-unverified A page', async () => {
+    let demoStatus: 'approval' | 'queue' = 'approval'
+    let betaStatus: 'approval' | 'queue' = 'approval'
+    let failDemo = false
+    let holdRecheckReads = false
+    let allowNewDemoReads = false
+    let readStarted = false
+    let releaseReads!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseReads = resolve
+    })
+    const demoWrites: Record<string, unknown>[] = []
+    multiProjectDesk({
+      items: () => ({ demo: candidate('demo', demoStatus), beta: candidate('beta', betaStatus) }),
+      failRead: (project) => project === 'demo' && failDemo,
+      gateRead: (path, project) => {
+        if (
+          holdRecheckReads && !allowNewDemoReads && project === 'demo' &&
+          (path.includes('/api/conversations/cd') || path.endsWith('/api/items?project=demo') || path.startsWith('/api/issues/discussion'))
+        ) {
+          readStarted = true
+          return gate
+        }
+        return null
+      },
+      onAction: (body) => {
+        demoWrites.push(body)
+        failDemo = true
+        return new Response('{"error":"boom"}', { status: 500, headers: { 'Content-Type': 'application/json' } })
+      },
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+
+    // Establish A's read-only lock.
+    await user.click(await screen.findByRole('button', { name: /#42 Demo 审批工单/ }))
+    await user.click((await screen.findAllByRole('button', { name: '批准交付' }))[0])
+    await waitFor(() => expect(demoWrites).toHaveLength(1))
+    expect(await screen.findByTestId('approval-read-check')).toBeInTheDocument()
+
+    // Start a read-check on the old A page, then switch away while its
+    // readback is pending.
+    failDemo = false
+    holdRecheckReads = true
+    await user.click(screen.getByTestId('approval-read-check'))
+    await waitFor(() => expect(readStarted).toBe(true))
+    await user.selectOptions(screen.getByLabelText('选择项目'), 'beta')
+    await screen.findByRole('button', { name: /#42 Beta 审批工单/ })
+
+    // Return to A: the host lock is still in force while the old readback runs.
+    allowNewDemoReads = true
+    await user.selectOptions(screen.getByLabelText('选择项目'), 'demo')
+    await user.click(await screen.findByRole('button', { name: /#42 Demo 审批工单/ }))
+    const readCheck = await screen.findByTestId('approval-read-check')
+    expect(readCheck).toBeDisabled()
+    expect(screen.getAllByRole('button', { name: '批准交付' })[0]).toBeDisabled()
+
+    // The old page's late readback succeeds, but must not unlock the new page.
+    await act(async () => {
+      releaseReads()
+      await gate
+    })
+    await waitFor(() => expect(screen.getByTestId('approval-read-check')).toBeEnabled())
+    expect(screen.getByTestId('approval-read-check')).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: '批准交付' })[0]).toBeDisabled()
+    expect(screen.queryByTestId('approval-notice')).not.toBeInTheDocument()
+    expect(await screen.findByRole('alert')).toHaveTextContent('读取工单最新状态失败')
+
+    // Only the current page's explicit read-only check clears the lock.
+    await user.click(screen.getByTestId('approval-read-check'))
+    await waitFor(() => expect(screen.queryByTestId('approval-read-check')).not.toBeInTheDocument())
+    expect(await screen.findByRole('alert')).toHaveTextContent('已重新读取工单，当前仍待批准')
+    expect(screen.getAllByRole('button', { name: '批准交付' })[0]).toBeEnabled()
+    expect(demoWrites).toHaveLength(1)
+  })
+})

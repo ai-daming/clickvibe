@@ -19,7 +19,8 @@ import Canvas from './Canvas'
 import ChatPane from './ChatPane'
 import ConversationList from './ConversationList'
 import StartPage from './StartPage'
-import type { ApprovalLock } from './ApproveButton'
+import { approvalCandidateKey, type ApprovalHost } from './ApproveButton'
+import { useApprovalHost } from './approvalRecovery'
 
 // Workspace owns the workbench data: projects, the conversation list, the
 // selected conversation's snapshot and the desk items of bound issues.
@@ -69,6 +70,9 @@ function discussionError(err: unknown, project: string, issue: string) {
 
 export default function Workspace(props: WorkspaceProps) {
   const state = useProjectScope(props.focusIssue)
+  // Approval recovery (request identity, failed-readback lock and in-flight
+  // state) outlives the per-project ProjectDesk remount, keyed by candidate.
+  const approvalHost = useApprovalHost()
   // Preserve which project page was open, never its project-specific data.
   const [page, setPage] = useState<Page>('desk')
   const scope = {
@@ -103,7 +107,8 @@ export default function Workspace(props: WorkspaceProps) {
     )
   // Changing project disposes the entire old selection including write intents,
   // file previews and in-flight callbacks before rendering the new project.
-  return <ProjectDesk key={scope.project} scope={scope} page={page} setPage={setPage} {...props} />
+  // Approval recovery state stays in the Workspace-level host above.
+  return <ProjectDesk key={scope.project} scope={scope} page={page} setPage={setPage} approvalHost={approvalHost} {...props} />
 }
 
 function ProjectDesk({
@@ -116,7 +121,8 @@ function ProjectDesk({
   active = true,
   onNavigate,
   onReturnToSystem,
-}: WorkspaceProps & { scope: ProjectScope; page: Page; setPage: (page: Page) => void }) {
+  approvalHost,
+}: WorkspaceProps & { scope: ProjectScope; page: Page; setPage: (page: Page) => void; approvalHost: ApprovalHost }) {
   const { project: current, directory } = scope
   const modelEnabled = directory?.model_enabled !== false
   const roundTimeoutMs = directory?.round_timeout_ms
@@ -184,11 +190,9 @@ function ProjectDesk({
   const [discussionReadError, setDiscussionReadError] = useState<string | null>(null)
   const [listError, setListError] = useState<string | null>(null)
   const [listLoaded, setListLoaded] = useState(false)
-  // One shared in-flight state for every desk action (approve, pause, reply…):
-  // the left decision card and the right delivery card each render an
-  // approve entry, and both must disable together so an in-flight
-  // /api/actions request can never be submitted twice.
-  const [actionBusy, setActionBusy] = useState(false)
+  // Non-approval desk actions (pause, reply, body decisions) stay isolated
+  // to this project mount; approval in-flight state lives in approvalHost.
+  const [deskActionBusy, setDeskActionBusy] = useState(false)
 
   const convGen = useRef(0)
   const loadingDetail = useRef(false)
@@ -202,26 +206,6 @@ function ProjectDesk({
   const selectedIdRef = useRef<string | null>(null)
   // A failed refresh of the displayed view keeps its snapshot and composer.
   const displayedIdRef = useRef<string | null>(null)
-  const [approvalError, setApprovalError] = useState<{ intent: object; message: string } | null>(null)
-  // Real approval receipt notice, scoped to the candidate (head/base) so it
-  // survives the status moving to queue/merged but never crosses candidates.
-  const [approvalNotice, setApprovalNotice] = useState<{ key: string; message: string } | null>(null)
-  // Failed-readback approval locks live in the workspace keyed by candidate
-  // identity so switching collaboration records (which remounts the timeline)
-  // and returning cannot silently drop the lock.
-  const [approvalLocks, setApprovalLocks] = useState<Record<string, ApprovalLock>>({})
-  const onApprovalLockChange = useCallback((key: string, lock: ApprovalLock | null) => {
-    setApprovalLocks((prev) => {
-      if (lock) return prev[key] === lock ? prev : { ...prev, [key]: lock }
-      if (!(key in prev)) return prev
-      const next = { ...prev }
-      delete next[key]
-      return next
-    })
-  }, [])
-  // Preserve the request identity of an unconfirmed approval across a record
-  // switch so a later retry reconciles the same write instead of duplicating it.
-  const approveIntents = useRef(new Map<string, { current: string | null }>())
   // Conflict (409) notice from the desk approve entries. It must survive
   // a head change and entry remounts, so it lives here and only clears
   // on the next approve attempt, a selection change or a new requirement.
@@ -285,10 +269,10 @@ function ProjectDesk({
     setDetailError(null)
     setDiscussionReadError(null)
     setDeskNotice(null)
-    setApprovalNotice(null)
+    approvalHost.clearNotices()
     setIssueTarget(null)
     setDiscussionItem(null)
-  }, [])
+  }, [approvalHost])
 
   const openConv = useCallback(
     async (id: string): Promise<boolean> => {
@@ -468,14 +452,14 @@ function ProjectDesk({
     setIssueTarget(null)
     setIssueDiscussion(null)
     setDeskNotice(null)
-    setApprovalNotice(null)
+    approvalHost.clearNotices()
     setDetailError(null)
     setDiscussionReadError(null)
     setDiscussionItem(null)
     setError(null)
     setDetails(false)
     setPage('desk')
-  }, [])
+  }, [approvalHost])
 
   const onCreated = useCallback(
     (turn: TalkTurn) => {
@@ -586,48 +570,39 @@ function ProjectDesk({
 
   const selectedTurn = useMemo(() => (selectedId && conv ? itemOf(conv) : undefined), [selectedId, conv, itemOf])
 
-  // Candidate identity for approval receipts: status is deliberately left
-  // out so the real "approved" receipt survives the queue/merge readback,
-  // while a new head/base or selection starts a fresh identity.
-  const candidateKey = useMemo(
-    () => JSON.stringify([selectedId, project, issue, selectedTurn?.pr?.head ?? '', selectedTurn?.pr?.base ?? '']),
-    [selectedId, project, issue, selectedTurn?.pr?.head, selectedTurn?.pr?.base],
+  // Unified approval candidate identity (project+issue+head+base): status,
+  // conversation id and selection are deliberately left out so locks,
+  // unconfirmed request identities and reads survive record/project switches
+  // for the same candidate and never cross candidates.
+  const approvalKey = useMemo(
+    () => selectedTurn
+      ? approvalCandidateKey(selectedTurn.project, selectedTurn.issue.id, selectedTurn.pr?.head ?? '', selectedTurn.pr?.base ?? '')
+      : '',
+    [selectedTurn],
   )
-  useEffect(() => {
-    setApprovalNotice(null)
-  }, [candidateKey])
-  const approveIntentKey = JSON.stringify([
-    selectedId, project ?? '', issue ?? '', selectedTurn?.pr?.head ?? '', selectedTurn?.pr?.base ?? '', selectedTurn?.status ?? '',
-  ])
-  const approveIntent = useMemo(() => {
-    const existing = approveIntents.current.get(approveIntentKey)
-    if (existing) return existing
-    const created = { current: null as string | null }
-    approveIntents.current.set(approveIntentKey, created)
-    return created
-  }, [approveIntentKey])
+  const approveIntent = approvalHost.intent(approvalKey)
+  const approvalBusy = selectedTurn ? approvalHost.busy(approvalKey) : false
+  const actionBusy = deskActionBusy || approvalBusy
   const readError = detailError ?? discussionReadError ?? itemsError
   const approval = {
     approveIntent,
     actionBusy,
-    onActionBusyChange: setActionBusy,
+    onActionBusyChange: setDeskActionBusy,
     onConflict: (message: string | null) => {
       if (selectedIdRef.current === selectedId) setDeskNotice(message)
     },
-    onApprovalError: (message: string | null) => {
-      if (selectedIdRef.current === selectedId)
-        setApprovalError(message ? { intent: approveIntent, message } : null)
-    },
-    onApproved: (message: string | null) => {
-      if (selectedIdRef.current === selectedId)
-        setApprovalNotice(message ? { key: candidateKey, message } : null)
-    },
+    // Host-aware ApproveButton writes through approvalHost with its owner/op
+    // token; these fallbacks keep the legacy ApprovalProps contract complete.
+    onApprovalError: (_message: string | null) => {},
+    onApproved: (_message: string | null) => {},
     onRefresh: () => refreshSelected(selectedId ?? undefined),
     readError,
-    approvalLocks,
-    onApprovalLockChange,
+    approvalHost,
   }
-  const approvalMessage = approvalError?.intent === approveIntent ? approvalError.message : null
+  // An approval warning only applies while the candidate is still waiting
+  // for approval; a readback that moved it to queue/merged is settled state.
+  const approvalMessage = selectedTurn?.status === 'approval' ? approvalHost.error(approvalKey) : null
+  const approvalNotice = approvalHost.notice(approvalKey)
   const notice = approvalMessage ?? detailError ?? discussionReadError
 
   const openItem = (target: string, id: string) => {
@@ -768,9 +743,9 @@ function ProjectDesk({
           </div>
         )}
         <div className={desk ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
-          {approvalNotice?.key === candidateKey && (
+          {approvalNotice && (
             <div role="status" data-testid="approval-notice" className="rounded-lg bg-ok/10 px-3 py-2 text-sm text-ok">
-              {approvalNotice.message}
+              {approvalNotice}
             </div>
           )}
           {notice && (

@@ -1,15 +1,35 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ApiError, apiPost } from '../api/client'
 import { newClientRef } from '../lib/attachments'
 import { conflictMessage, outcomeUnknown } from '../lib/writeintent'
 
 // The approve action operates on one candidate. Workspace keeps the request
-// identity and failure lock per candidate/record, so a late result only
-// touches its own request identity.
+// identity, failure lock and in-flight state in a host that outlives project
+// switches, keyed uniformly by project+issue+head+base, so a late result only
+// touches its own candidate.
 export interface ApprovalLock {
   key: string
   kind: 'unknown' | 'success' | 'conflict'
   reason: string
+}
+
+export interface ApprovalHost {
+  intent(key: string): { current: string | null }
+  busy(key: string): boolean
+  lock(key: string): ApprovalLock | null
+  error(key: string): string | null
+  notice(key: string): string | null
+  claim(key: string, owner: symbol): () => void
+  begin(key: string, owner: symbol): symbol | null
+  end(key: string, op: symbol): void
+  setLock(key: string, lock: ApprovalLock | null, owner: symbol, op: symbol | null): boolean
+  setError(key: string, message: string | null, owner: symbol, op?: symbol | null): void
+  setNotice(key: string, message: string | null, owner: symbol, op?: symbol | null): void
+  clearNotices(): void
+}
+
+export function approvalCandidateKey(project: string, issue: string, head: string, base?: string): string {
+  return JSON.stringify([project, issue, head, base ?? ''])
 }
 
 export interface ApprovalProps {
@@ -32,9 +52,12 @@ export interface ApprovalProps {
   // a failed readback means a later read-only check succeeded.
   readError?: string | null
   // Host-owned locks keyed by candidate identity, so switching a
-  // collaboration record and returning cannot drop a failed-readback lock.
+  // collaboration record/project and returning cannot drop a failed-readback
+  // lock. Retained for older callers; Workspace passes approvalHost.
   approvalLocks?: Readonly<Record<string, ApprovalLock>>
   onApprovalLockChange?: (key: string, lock: ApprovalLock | null) => void
+  // Workspace-level recovery state shared across project remounts.
+  approvalHost?: ApprovalHost
 }
 
 type Props = ApprovalProps & { project: string; issue: string; head: string }
@@ -62,20 +85,42 @@ function confirmedApprovalReceipt(value: unknown): boolean {
 
 export default function ApproveButton({
   project, issue, head, base, actionBusy, onActionBusyChange, approveIntent, onConflict, onApprovalError,
-  onRefresh, onApproved, readError, approvalLocks, onApprovalLockChange,
+  onRefresh, onApproved, readError, approvalLocks, onApprovalLockChange, approvalHost: host,
 }: Props) {
   const inFlight = useRef(false)
-  const candidateKey = JSON.stringify([project, issue, head, base ?? ''])
+  const candidateKey = approvalCandidateKey(project, issue, head, base)
   const activeKey = useRef(candidateKey)
   activeKey.current = candidateKey
+  const ownerRef = useRef<symbol | null>(null)
+  if (ownerRef.current === null) ownerRef.current = Symbol('approval-owner')
+  const owner = ownerRef.current
   const [localLock, setLocalLock] = useState<ApprovalLock | null>(null)
   const controlledLock = typeof onApprovalLockChange === 'function'
-  const locked = controlledLock ? (approvalLocks?.[candidateKey] ?? null) : localLock
+  const locked = host
+    ? host.lock(candidateKey)
+    : controlledLock ? (approvalLocks?.[candidateKey] ?? null) : localLock
   const lockedHere = locked?.key === candidateKey
+  const busy = actionBusy || (host ? host.busy(candidateKey) : false)
   const observedReadError = useRef<string | null>(null)
-  const updateLock = (next: ApprovalLock | null, key: string) => {
+
+  useLayoutEffect(() => {
+    if (!host) return
+    return host.claim(candidateKey, owner)
+  }, [host, candidateKey, owner])
+
+  const updateLock = (next: ApprovalLock | null, key: string, op: symbol | null): boolean => {
+    if (host) return host.setLock(key, next, owner, op)
     if (controlledLock) onApprovalLockChange(key, next)
     else setLocalLock(next)
+    return true
+  }
+  const reportError = (message: string | null, op: symbol | null = null) => {
+    if (host) host.setError(candidateKey, message, owner, op)
+    else onApprovalError(message)
+  }
+  const reportNotice = (message: string | null, op: symbol | null = null) => {
+    if (host) host.setNotice(candidateKey, message, owner, op)
+    else onApproved?.(message)
   }
 
   // A later successful read-only check (the host's 重试读取 or our own
@@ -91,10 +136,10 @@ export default function ApproveButton({
     }
     if (observedReadError.current !== locked.key) return
     observedReadError.current = null
-    updateLock(null, locked.key)
-    if (locked.kind === 'unknown') onApprovalError(unknownReconciledMessage(locked.reason))
-    else onApprovalError(null)
-  }, [candidateKey, locked, readError, onApprovalError, onApprovalLockChange])
+    if (!updateLock(null, locked.key, null)) return
+    if (locked.kind === 'unknown') reportError(unknownReconciledMessage(locked.reason))
+    else reportError(null)
+  }, [candidateKey, locked, readError, host, owner, onApprovalError, onApprovalLockChange, controlledLock])
 
   async function readBack(): Promise<boolean> {
     try {
@@ -105,13 +150,15 @@ export default function ApproveButton({
   }
 
   async function approve() {
-    if (actionBusy || inFlight.current || lockedHere) return
+    if (busy || inFlight.current || lockedHere) return
     const key = candidateKey
+    const op = host ? host.begin(key, owner) : null
+    if (host && !op) return
     inFlight.current = true
-    onActionBusyChange(true)
+    if (!host) onActionBusyChange(true)
     onConflict(null)
-    onApprovalError(null)
-    onApproved?.(null)
+    reportError(null, op)
+    reportNotice(null, op)
     try {
       approveIntent.current ??= newClientRef()
       const seenBase = typeof base === 'string' ? base.trim() : ''
@@ -120,16 +167,19 @@ export default function ApproveButton({
       })
       if (!confirmedApprovalReceipt(receipt)) throw new ApiError(200, '服务返回了无法确认的批准回执')
       approveIntent.current = null
-      onApproved?.(`已收到批准回执：项目 ${project} 工单 #${issue} 候选 ${head.slice(0, 10)} 已批准。`)
+      reportNotice(`已收到批准回执：项目 ${project} 工单 #${issue} 候选 ${head.slice(0, 10)} 已批准。`, op)
       // Stay busy until the ticket readback completes: a second click while
       // the receipt is being reconciled must never issue another POST.
       const readOk = await readBack()
       if (activeKey.current !== key) return
       if (!readOk) {
-        updateLock({ key, kind: 'success', reason: '' }, key)
-        onApprovalError('已收到批准回执，但读取工单最新状态失败；请只读核对工单状态，确认前不要再次批准。')
-      } else {
-        updateLock(null, key)
+        if (updateLock({ key, kind: 'success', reason: '' }, key, op))
+          reportError('已收到批准回执，但读取工单最新状态失败；请只读核对工单状态，确认前不要再次批准。', op)
+      } else if (!updateLock(null, key, op)) {
+        // The readback succeeded on a page that is no longer current: it
+        // cannot unlock the page now on screen, which must verify itself.
+        updateLock({ key, kind: 'success', reason: '' }, key, op)
+        reportError('已收到批准回执，但当前页面尚未核对最新状态；请只读核对工单状态，确认前不要再次批准。', op)
       }
     } catch (err) {
       const conflict = conflictMessage(err)
@@ -141,10 +191,11 @@ export default function ApproveButton({
         const readOk = await readBack()
         if (activeKey.current !== key) return
         if (!readOk) {
-          updateLock({ key, kind: 'conflict', reason: '' }, key)
-          onApprovalError('状态冲突后读取最新工单失败；请先只读核对工单状态，确认前不要再次批准。')
-        } else {
-          updateLock(null, key)
+          if (updateLock({ key, kind: 'conflict', reason: '' }, key, op))
+            reportError('状态冲突后读取最新工单失败；请先只读核对工单状态，确认前不要再次批准。', op)
+        } else if (!updateLock(null, key, op)) {
+          updateLock({ key, kind: 'conflict', reason: '' }, key, op)
+          reportError('状态冲突后当前页面尚未核对最新工单；请先只读核对工单状态，确认前不要再次批准。', op)
         }
         return
       }
@@ -154,7 +205,7 @@ export default function ApproveButton({
         // reached the delivery pipeline: drop the identity so a later
         // attempt starts a fresh request instead of reconciling a dead one.
         approveIntent.current = null
-        onApprovalError(err instanceof Error ? err.message : '批准失败，请稍后重试')
+        reportError(err instanceof Error ? err.message : '批准失败，请稍后重试', op)
         return
       }
       // The receipt is unusable (timeout, network, 5xx, odd 2xx): the
@@ -165,36 +216,47 @@ export default function ApproveButton({
       const readOk = await readBack()
       if (activeKey.current !== key) return
       if (!readOk) {
-        updateLock({ key, kind: 'unknown', reason }, key)
-        onApprovalError(`批准结果未确认（${reason}），且读取工单最新状态失败。请只读核对工单状态，确认前不要再次批准。`)
+        if (updateLock({ key, kind: 'unknown', reason }, key, op))
+          reportError(`批准结果未确认（${reason}），且读取工单最新状态失败。请只读核对工单状态，确认前不要再次批准。`, op)
+      } else if (updateLock(null, key, op)) {
+        reportError(unknownReconciledMessage(reason), op)
       } else {
-        updateLock(null, key)
-        onApprovalError(unknownReconciledMessage(reason))
+        updateLock({ key, kind: 'unknown', reason }, key, op)
+        reportError(`批准结果未确认（${reason}），且当前页面尚未核对最新状态。请只读核对工单状态，确认前不要再次批准。`, op)
       }
     } finally {
       inFlight.current = false
-      onActionBusyChange(false)
+      if (host) {
+        if (op) host.end(key, op)
+      } else {
+        onActionBusyChange(false)
+      }
     }
   }
 
   async function recheck() {
-    if (actionBusy || inFlight.current || !locked || locked.key !== candidateKey) return
+    if (busy || inFlight.current || !locked || locked.key !== candidateKey) return
     const currentLock = locked
     const key = candidateKey
+    const op = host ? host.begin(key, owner) : null
+    if (host && !op) return
     inFlight.current = true
-    onActionBusyChange(true)
-    let readOk = false
+    if (!host) onActionBusyChange(true)
     try {
-      readOk = await readBack()
+      const readOk = await readBack()
+      if (!readOk || activeKey.current !== key) return
+      observedReadError.current = null
+      if (!updateLock(null, key, op)) return
+      if (currentLock.kind === 'unknown') reportError(unknownReconciledMessage(currentLock.reason), op)
+      else reportError(null, op)
     } finally {
       inFlight.current = false
-      onActionBusyChange(false)
+      if (host) {
+        if (op) host.end(key, op)
+      } else {
+        onActionBusyChange(false)
+      }
     }
-    if (!readOk || activeKey.current !== key) return
-    observedReadError.current = null
-    updateLock(null, key)
-    if (currentLock.kind === 'unknown') onApprovalError(unknownReconciledMessage(currentLock.reason))
-    else onApprovalError(null)
   }
 
   if (lockedHere) {
@@ -205,7 +267,7 @@ export default function ApproveButton({
         </button>
         <button
           type="button"
-          disabled={actionBusy}
+          disabled={busy}
           onClick={() => void recheck()}
           data-testid="approval-read-check"
           className="rounded-lg border border-line px-3 py-1 text-sm"
@@ -216,7 +278,7 @@ export default function ApproveButton({
     )
   }
   return (
-    <button type="button" disabled={actionBusy} onClick={() => void approve()} className="rounded-lg bg-accent px-3 py-1 text-sm text-white">
+    <button type="button" disabled={busy} onClick={() => void approve()} className="rounded-lg bg-accent px-3 py-1 text-sm text-white">
       批准交付
     </button>
   )
