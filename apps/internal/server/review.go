@@ -390,6 +390,13 @@ func (s *Server) deliveredRound(ctx context.Context, d *decision, j p.Job, r p.R
 	}
 	if v.Round > 0 {
 		if v.Round <= snap {
+			if j.Recovery != nil && j.Recovery.Head == r.Head {
+				// The recovery claim resubmits the recorded approval it was
+				// handed: re-verify the basis and the named evidence gaps
+				// against the Server's current truth instead of demanding a
+				// complete receipt that never existed (#820).
+				return s.verifyRecovery(ctx, j, *d, r)
+			}
 			return s.verifyResume(ctx, j, *d, r)
 		}
 		var prev *p.Review
@@ -411,6 +418,13 @@ func (s *Server) deliveredRound(ctx context.Context, d *decision, j p.Job, r p.R
 		}
 		if !sameReview(rec, v) {
 			return fmt.Errorf("submission: review round %d is superseded by recorded round %d; only the latest delivery conclusion the history supports can publish", v.Round, rec.Round)
+		}
+		// A fresh delivery of a newly recorded approval also needs its own
+		// review session fully archived: the approval's basis binds journal
+		// summaries whose Files originals must all sit in the archive
+		// (#820).
+		if err := s.verifyApprovalEvidence(ctx, j, rec); err != nil {
+			return err
 		}
 		return nil
 	}
