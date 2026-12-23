@@ -693,10 +693,13 @@ func (s *Server) Create(ctx context.Context, name, title, body, id string) (p.Is
 // resolvePending resolves one pending delivery and emits the approval
 // receipt it completed. Caller holds the issue's keyed lock.
 func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d *decision, failures *error) {
-	if d.Hold == "paused" || d.Hold == "cancelled" {
+	if d.Hold == "paused" || d.Hold == "cancelled" || preMergeHold(d) {
 		// A human-held record never auto-recovers — not even a pending
 		// merge, review or close receipt. The resume drives the same
-		// reconciliation under the human's decision.
+		// reconciliation under the human's decision. A pre-merge breakpoint
+		// (#688) holds the same way: its spent-wait check below must never
+		// pause the record over a residual wait, and the due pass must
+		// never re-drive land past the human.
 		return
 	}
 	if waiting(d, s.now()) {
@@ -951,8 +954,27 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if d.Hold == "cancelled" && a.Action != "cancel" {
 		return s.refuseEffect(a, "work on this issue was cancelled", "hold=cancelled")
 	}
+	if a.Action == "resume" && preMergeHold(&d) {
+		// A pre-merge failure left a resumable breakpoint (#688): the human's
+		// resume reconciles the remote read-only and continues the merge —
+		// never a fresh Team over the unchanged candidate. land re-judges
+		// every gate: a changed issue, policy, baseline, a real conflict or
+		// an externally merged PR still follows the existing rules.
+		if err := s.auditAction(a, "accepted", "", "恢复合入断点：核对远端状态后直接续接合入，不再重拉整轮 Team"); err != nil {
+			return err
+		}
+		d.Hold = "approval"
+		return s.recover(ctx, pr, i, &d)
+	}
 	if d.Delivery != nil && d.Delivery.Pending != "" && d.Delivery.Pending != "checks" && d.Delivery.Pending != "gate" {
 		if a.Action != "resume" {
+			if preMergeHold(&d) {
+				// No merge write was ever issued at this breakpoint (#688):
+				// the generic unverified-write wording would misstate the
+				// fact. The human pause asks for the resume that continues
+				// the merge.
+				return s.refuseEffect(a, "合入前检查已暂停，请先点击「恢复」继续合入", "pending="+d.Delivery.Pending)
+			}
 			return s.refuseEffect(a, "上一次交付写入结果未核实，请先恢复以核对实际结果", "pending="+d.Delivery.Pending)
 		}
 		if d.Hold == "paused" {
