@@ -155,6 +155,15 @@ type projectView struct {
 	RequireSpec bool             `json:"require_spec"`
 	Queue       []queueEntryView `json:"queue"`
 	QueueError  bool             `json:"queue_error,omitempty"`
+	Repo        *string          `json:"repo,omitempty"`
+	Approval    *approvalView    `json:"approval,omitempty"`
+}
+
+type approvalView struct {
+	Mode              string   `json:"mode"`
+	ProtectedBranches []string `json:"protected_branches"`
+	ProtectedPaths    []string `json:"protected_paths"`
+	Error             *string  `json:"error,omitempty"`
 }
 
 type statusView struct {
