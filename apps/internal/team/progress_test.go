@@ -1074,3 +1074,143 @@ func TestResumeAfterInterruptedChecksContinuesFromSavedCandidate(t *testing.T) {
 		t.Fatalf("resumed save metadata = %+v", rsaves[0].meta)
 	}
 }
+
+// adoptFailSink fails only the adopt event write, so the run ends exactly
+// where an event-write failure used to drop an integrated candidate.
+type adoptFailSink struct {
+	*progressSink
+}
+
+func (s *adoptFailSink) Log(ctx context.Context, ev p.Event) error {
+	if ev.Kind == "adopt" {
+		return errors.New("adopt event unavailable")
+	}
+	return s.progressSink.Log(ctx, ev)
+}
+
+// TestProgressSavedBeforeAdoptLogFailure: the progress request is queued
+// when the candidate and adopted set become consistent, before the adopt
+// and candidate event writes, so a failed event write cannot drop the
+// integrated candidate's progress and still names its own failure.
+func TestProgressSavedBeforeAdoptLogFailure(t *testing.T) {
+	repo, bin, dir := serialFixture(t)
+	base := headSHA(t, repo)
+	job := baseJob(repo)
+	job.Base = base
+	job.Digest = "digest-adopt-fail"
+	job.Branch = "clickvibe/progress-adopt-fail"
+	lead := fakeModelIn(t, bin, "lead", "", []string{
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"add feature"}]}}`,
+		`{"name":"cv_wait","arguments":{}}`,
+		`{"name":"cv_integrate","arguments":{"integrate":["dev"]}}`,
+	})
+	worker := fakeModelIn(t, bin, "dev", `echo kept > feature.txt`, []string{
+		`{"name":"cv_done","arguments":{"summary":"added feature"}}`,
+	})
+	inner := &progressSink{memSink: &memSink{repo: repo}}
+	sink := &adoptFailSink{progressSink: inner}
+	res, err := Run(t.Context(), job, p.Models{Lead: lead, Worker: worker, TimeoutSeconds: 30}, dir, sink)
+	if err == nil || !strings.Contains(err.Error(), "adopt event unavailable") {
+		t.Fatalf("the adopt log failure must end the run with its own cause: %v %+v", err, res)
+	}
+	if inner.hasEvent("candidate", "") {
+		t.Fatalf("the run must end at the adopt write; candidate event recorded: %v", inner.kinds())
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for len(inner.savesSnapshot()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the integrated candidate's progress was dropped by the adopt log failure: %v", inner.kinds())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	save := inner.savesSnapshot()[0]
+	if save.meta.Base != base || save.meta.Candidate == "" || save.meta.Candidate == base || len(save.meta.Sources) != 1 {
+		t.Fatalf("saved progress metadata = %+v, want base %s and the worker candidate", save.meta, base)
+	}
+}
+
+// TestProgressSavedOnObjectReviewWithAdoptedCode: an object review that also
+// integrates code takes the same early progress save before its early
+// return, so the adopted candidate is saved even though no checks or
+// candidate review run.
+func TestProgressSavedOnObjectReviewWithAdoptedCode(t *testing.T) {
+	repo, bin, dir := serialFixture(t)
+	base := headSHA(t, repo)
+	job := baseJob(repo)
+	job.Base = base
+	job.Digest = "digest-object"
+	job.Branch = "clickvibe/progress-object"
+	lead := fakeModelIn(t, bin, "lead", `printf '%s\n' "the design" > "$CV_ARTIFACT_DIR/design.md"`, []string{
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"add feature"}]}}`,
+		`{"name":"cv_wait","arguments":{}}`,
+		`{"name":"cv_review","arguments":{"integrate":["dev"],"object":"design.md","summary":"review the design and the code"}}`,
+		`{"name":"cv_needs_input","arguments":{"summary":"design and code reviewed"}}`,
+	})
+	worker := fakeModelIn(t, bin, "dev", `echo object > feature.txt`, []string{
+		`{"name":"cv_done","arguments":{"summary":"added feature"}}`,
+	})
+	reviewer := fakeModelIn(t, bin, "review", "", []string{
+		`{"name":"cv_approve","arguments":{"summary":"the design holds","object":"design.md"}}`,
+	})
+	sink := &progressSink{memSink: &memSink{repo: repo}}
+	sink.memSink.artifactRoot = t.TempDir()
+	res, err := Run(t.Context(), job, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}, dir, sink)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run: %v %+v", err, res)
+	}
+	if res.Status == "ready" {
+		t.Fatalf("an object review never publishes: %+v", res)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for len(sink.savesSnapshot()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the object review path dropped the integrated candidate's progress")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	save := sink.savesSnapshot()[0]
+	if save.meta.Base != base || save.meta.Candidate == "" || save.meta.Candidate == base || len(save.meta.Sources) != 1 {
+		t.Fatalf("saved progress metadata = %+v, want base %s and the worker candidate", save.meta, base)
+	}
+	if got := privateGitTestRun(t, repo, "for-each-ref", "refs/heads/"+job.Branch); got != "" {
+		t.Fatalf("progress must not touch the formal task branch: %s", got)
+	}
+}
+
+// TestProgressSavesTreeEqualCandidateWithAdoptedSources: a candidate that
+// revokes an earlier adopted contribution can land on the same tree as its
+// integration target while still being the newest integrated candidate.
+// The save decision never consults a net diff — cand != target with real
+// adopted sources qualifies, so a resumed claim continues from the newest
+// candidate instead of reviving the revoked contribution.
+func TestProgressSavesTreeEqualCandidateWithAdoptedSources(t *testing.T) {
+	repo, _, _ := serialFixture(t)
+	base := headSHA(t, repo)
+	target := commitFiles(t, repo, base, "add feature", map[string]string{"feature.txt": "v1\n"})
+	// A second integration revokes the feature: same tree as the target,
+	// a different commit.
+	cand := commitFiles(t, repo, base, "revoke feature", map[string]string{"feature.txt": "v1\n"})
+	tm := &team{
+		job:            p.Job{Digest: "digest-tree-equal"},
+		dir:            t.TempDir(),
+		repo:           repo,
+		inbox:          map[string][]msg{},
+		sink:           &memSink{repo: repo},
+		progressParent: context.Background(),
+		progressSaver:  &progressSink{memSink: &memSink{repo: repo}},
+		adopted:        []workResult{{id: "dev", commits: []string{cand}, adopted: true}},
+	}
+	tm.recordProgressCandidate(context.Background(), cand, target)
+	sink := tm.progressSaver.(*progressSink)
+	deadline := time.Now().Add(5 * time.Second)
+	for len(sink.savesSnapshot()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("a tree-equal newest candidate with adopted sources must still be saved")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	save := sink.savesSnapshot()[0]
+	if save.meta.Candidate != cand || save.meta.Base != target {
+		t.Fatalf("saved progress = %+v, want candidate %s on target %s", save.meta, cand, target)
+	}
+}

@@ -1083,8 +1083,9 @@ func (t *team) assign(ctx context.Context, out operation) error {
 	// Build the roster serially: register each member and create its detached
 	// worktree at the snapshot base before any model session starts.
 	type spawn struct {
-		a assignment
-		m *member
+		a     assignment
+		m     *member
+		deleg int // the round this spawn answers, read once under t.mu
 	}
 	roster := make([]spawn, 0, len(valid))
 	for _, a := range valid {
@@ -1187,9 +1188,14 @@ func (t *team) assign(ctx context.Context, out operation) error {
 			t.finishWorker(ctx, r)
 			continue
 		}
+		// Publish the execution workspace and its base under the team lock:
+		// roster, status and snapshot readers read these fields under the
+		// same lock, so an unlocked write here is a data race.
+		t.mu.Lock()
 		m.wt = wt
 		m.start = start
-		roster = append(roster, spawn{a, m})
+		t.mu.Unlock()
+		roster = append(roster, spawn{a, m, d})
 	}
 	// Bind the whole roster before any session starts: the synchronous
 	// push names every new member in the Server's board binding, so a
@@ -1228,7 +1234,7 @@ func (t *team) assign(ctx context.Context, out operation) error {
 					case t.sem <- struct{}{}:
 						defer func() { <-t.sem }()
 					case <-work.Done():
-						t.finishWorker(ctx, &workResult{id: s.a.ID, base: baseSnap, err: errStoppedQueued, item: s.a.item, deleg: s.m.deleg})
+						t.finishWorker(ctx, &workResult{id: s.a.ID, base: baseSnap, err: errStoppedQueued, item: s.a.item, deleg: s.deleg})
 						return
 					}
 				}
@@ -1245,7 +1251,7 @@ func (t *team) assign(ctx context.Context, out operation) error {
 			}
 			t.mu.Unlock()
 			if gone {
-				t.finishWorker(ctx, &workResult{id: s.a.ID, base: baseSnap, err: errStoppedQueued, item: s.a.item, deleg: s.m.deleg})
+				t.finishWorker(ctx, &workResult{id: s.a.ID, base: baseSnap, err: errStoppedQueued, item: s.a.item, deleg: s.deleg})
 				return
 			}
 			// Running from here on: record the execution directory and the real
@@ -1509,6 +1515,11 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 	// this moment, so later restores of the old values cannot revive it.
 	t.invalidateApproval()
 	t.mu.Unlock()
+	// The candidate and adopted set are now consistent: queue the progress
+	// save here, before any adopt/candidate event write can end this turn.
+	// A failed logEvent or logf below must not drop an integrated candidate's
+	// progress, and the object-review early return below still saves.
+	t.recordProgressCandidate(ctx, cand, target)
 	for _, n := range notes {
 		// The adoption record binds the result to the exact candidate it
 		// entered and to the delegation round that produced it.
@@ -1531,12 +1542,6 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 			t.note("lead", err.Error())
 			return protocol.Result{}, false, nil
 		}
-	}
-	// Both explicit integration and direct review share this success path:
-	// immediately initiate the async serial save of the latest consistent
-	// candidate before checks and Reviewer can start.
-	t.recordProgressCandidate(ctx, cand, target)
-	if out.Action == "review" {
 		return t.reviewCandidate(ctx, cand, out.Summary, out.Carry, out.Reviewers)
 	}
 	t.note("lead", fmt.Sprintf("synced target %s, local candidate %s. Request review when ready to deliver.", short(target), short(cand)))
