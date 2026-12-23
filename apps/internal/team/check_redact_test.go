@@ -557,11 +557,12 @@ func TestRedactSecretsKeepsBareControlWordsWithoutCredentialEnv(t *testing.T) {
 }
 
 // A suite runs inside a live worker environment whose CLICKVIBE_* control
-// flags ("1", "0") travel in os.Environ(). The failure-cause redactor must
-// not treat such a one-character value as a credential: it would rewrite
-// every digit of ordinary diagnostics ("HTTP 401" becoming "HTTP 40[redacted]")
-// and inflate the bounded causes past their limits. A credential of four or
-// more characters on the same variable stays an exact secret.
+// flags ("1", "0") travel in os.Environ(). The steer flags are known
+// non-secret controls, so their values never enter the exact-secret table:
+// otherwise a one-character value would rewrite every digit of ordinary
+// diagnostics ("HTTP 401" becoming "HTTP 40[redacted]") and inflate the
+// bounded causes past their limits. A credential value on any other
+// variable, whatever its length, stays an exact secret.
 func TestRedactSecretsKeepsAmbientControlFlags(t *testing.T) {
 	t.Setenv("CLICKVIBE_STEER", "1")
 	t.Setenv("CV_STEER", "0")
@@ -575,6 +576,25 @@ func TestRedactSecretsKeepsAmbientControlFlags(t *testing.T) {
 	t.Setenv("CLICKVIBE_TOOLS", "kv8816")
 	if got := redactSecrets("see kv8816 here"); got != "see [redacted] here" {
 		t.Fatalf("a credential-length value stays an exact secret: %q", got)
+	}
+}
+
+// No length threshold exempts a credential value in the failure-cause
+// redactor: the steer flags are the only name-based exemptions, so even a
+// one- or two-character credential value on any other CV_*/CLICKVIBE_*
+// variable is an exact secret, whatever literal it carries.
+func TestRedactSecretsRedactsShortCredentialValues(t *testing.T) {
+	t.Setenv("CV_SERVER_TOKEN", "x")
+	t.Setenv("CLICKVIBE_TOOLS", "kv")
+	if got := redactSecrets("tok=" + os.Getenv("CV_SERVER_TOKEN")); got != "tok=[redacted]" {
+		t.Fatalf("a one-character credential value must be redacted: %q", got)
+	}
+	if got := redactSecrets("tools=" + os.Getenv("CLICKVIBE_TOOLS")); got != "tools=[redacted]" {
+		t.Fatalf("a short CLICKVIBE_ credential value must be redacted: %q", got)
+	}
+	t.Setenv("CV_ADMIN_PASSWORD", "true")
+	if got := redactSecrets("pw=" + os.Getenv("CV_ADMIN_PASSWORD")); got != "pw=[redacted]" {
+		t.Fatalf("a control-word credential value must stay redacted: %q", got)
 	}
 }
 
