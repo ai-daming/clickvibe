@@ -428,7 +428,13 @@ if [ -n "$params" ]; then mcp "$params"; fi
 const recAssign = `{"name":"cv_assign","arguments":{"assignments":[{"id":"a","task":"Implement slice A"},{"id":"b","task":"Implement slice B"}]}}`
 
 func TestE2EWorkerProgressCrossRunnerRecovery(t *testing.T) {
-	for _, mode := range []string{"before integration", "partial integration", "reviewer startup failure"} {
+	// The two #825 modes reproduce #805: both Workers have handed back and
+	// the Server confirmed the progress, then the Lead's real model process
+	// exits after a nonfatal system-skill permission warning. The routing
+	// timeout must end the run as an automatic wait (no human answer) that
+	// a second Runner recovers through the ordinary claim; a real
+	// permission denial must instead fail the run without ever waiting.
+	for _, mode := range []string{"before integration", "partial integration", "reviewer startup failure", "lead routing timeout", "lead permission denial"} {
 		t.Run(mode, func(t *testing.T) {
 			runRecRecovery(t, mode)
 		})
@@ -471,7 +477,7 @@ func runRecRecovery(t *testing.T, mode string) {
 	switch mode {
 	case "partial integration":
 		handBack["a"] = true
-	case "reviewer startup failure":
+	case "reviewer startup failure", "lead routing timeout", "lead permission denial":
 		handBack["a"], handBack["b"] = true, true
 	}
 	aHand, bHand := "exit 0", "exit 0"
@@ -559,6 +565,15 @@ case "$n" in
 	leadAPre += "esac\n"
 	leadA := writeRecScript(t, bin, "lead-a", leadAPre,
 		fmt.Sprintf(`if [ "$n" -ge %d ]; then park; fi`, leadAParkFrom), leadALines)
+	if mode == "lead routing timeout" || mode == "lead permission denial" {
+		// The Lead is a Codex CLI: the production launch passes the MCP
+		// endpoint through `-c mcp_servers.clickvibe.url=…` argv config
+		// (not CLICKVIBE_MCP), and the terminal turn is the model process
+		// exit itself — first the nonfatal system-skill permission warning,
+		// then the error. The codex argv is what makes the exit evidence be
+		// judged by the Codex selection rules, exactly like production.
+		leadA = writeRecCodexLead(t, bin, recLeadCause(mode))
+	}
 
 	revScript := filepath.Join(bin, "reviewer-a")
 	if err := os.WriteFile(revScript, []byte("#!/bin/sh\nexit 15\n"), 0o755); err != nil {
@@ -624,7 +639,7 @@ case "$n" in
 	switch mode {
 	case "partial integration":
 		wantHandedBack["a"] = true
-	case "reviewer startup failure":
+	case "reviewer startup failure", "lead routing timeout", "lead permission denial":
 		wantHandedBack["a"], wantHandedBack["b"] = true, true
 	}
 	handbackOf := func(meta p.ProgressCommitMeta) map[string]bool {
@@ -635,7 +650,107 @@ case "$n" in
 		return out
 	}
 	uploadsBeforeA := 0
-	if mode != "reviewer startup failure" {
+	if mode == "lead routing timeout" || mode == "lead permission denial" {
+		select {
+		case <-doneA:
+			// The integrated candidate and both handbacks stay saved: the
+			// failure happened after the durable boundary, never across it.
+			refDeadline := time.Now().Add(30 * time.Second)
+			for {
+				_, meta, ok := recRefState(t, repo, issue.ID)
+				hb := handbackOf(meta)
+				bound := ok && meta.Candidate != ""
+				for m, want := range wantHandedBack {
+					if hb[m] != want {
+						bound = false
+					}
+				}
+				if bound {
+					break
+				}
+				if time.Now().After(refDeadline) {
+					t.Logf("machine A ended with: %v", errA)
+					for _, res := range f.resultsSnapshot() {
+						t.Logf("result %s head=%s summary=%.300s", res.Status, res.Head, res.Summary)
+					}
+					for _, e := range f.eventsSnapshot() {
+						t.Logf("event %s to=%s agent=%s text=%.200s", e.Kind, e.To, e.Agent, e.Text)
+					}
+					t.Fatalf("the saved progress never recorded both handbacks and the integrated candidate: ok=%v meta=%+v", ok, meta)
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			if mode == "lead routing timeout" {
+				// The routing timeout is transient after the #806 evidence
+				// selection: the run ends as an automatic wait — never as a
+				// failure — and the summary carries the concrete cause while
+				// stating plainly that unconfirmed in-flight work is not
+				// claimed as recovered.
+				if errA != nil {
+					t.Fatalf("the routing timeout must end as an automatic wait, got error: %v", errA)
+				}
+				waits := 0
+				for _, res := range f.resultsSnapshot() {
+					if res.Status == "failed" {
+						t.Fatalf("the routing timeout must not end the run as a failure: %+v", res)
+					}
+					if res.Status != "wait" {
+						continue
+					}
+					waits++
+					for _, want := range []string{
+						"模型服务暂时不可用", "无需人工介入",
+						"workspace routing discovery timed out",
+						"尚未记录的进行中工作不会保留",
+					} {
+						if !strings.Contains(res.Summary, want) {
+							t.Fatalf("the wait summary must tell the truth about the cause and the unconfirmed boundary, missing %q: %+.200s", want, res.Summary)
+						}
+					}
+					// RetryAt stays zero when the CLI named no reset time: the
+					// Server then applies its own backoff plan, so the absence
+					// of an explicit retry instant never blocks the wait.
+					if !res.RetryAt.IsZero() && res.RetryAt.Before(time.Now().Add(-24*time.Hour)) {
+						t.Fatalf("the automatic wait retry time is in the past: %v", res.RetryAt)
+					}
+				}
+				if waits != 1 {
+					t.Fatalf("exactly one automatic wait result expected, got %d: %+v", waits, f.resultsSnapshot())
+				}
+			} else {
+				// A real permission refusal is deterministic: it must fail the
+				// run instead of arming an automatic wait, even with the same
+				// nonfatal skill warning in front of it.
+				if errA == nil {
+					t.Fatal("a real permission denial must fail the run, not end as an automatic wait")
+				}
+				failed, waited := false, false
+				for _, res := range f.resultsSnapshot() {
+					if res.Status == "wait" {
+						waited = true
+					}
+					if res.Status == "failed" {
+						failed = true
+						if !strings.Contains(res.Summary, "permission denied") {
+							t.Fatalf("the failure summary must keep the real refusal: %+.200s", res.Summary)
+						}
+					}
+				}
+				if !failed || waited {
+					t.Fatalf("a real permission denial must record exactly a failed result: failed=%v wait=%v %+v", failed, waited, f.resultsSnapshot())
+				}
+			}
+		case <-time.After(150 * time.Second):
+			for _, e := range f.eventsSnapshot() {
+				t.Logf("event %s to=%s agent=%s text=%.160s", e.Kind, e.To, e.Agent, e.Text)
+			}
+			for _, res := range f.resultsSnapshot() {
+				t.Logf("result %s head=%s summary=%.200s", res.Status, res.Head, res.Summary)
+			}
+			t.Fatalf("machine A did not conclude after the lead model exit (%s)", mode)
+		}
+		uploadsBeforeA = len(f.uploadsSnapshot())
+	} else if mode != "reviewer startup failure" {
 		waitFor(t, 120*time.Second, "the incremental Worker sync to publish both committed heads with the scripted handback bits", func() error {
 			select {
 			case <-doneA:
@@ -760,6 +875,12 @@ case "$n" in
 	}
 
 	// ---- machine B: a fresh Runner with an empty cache claims and resumes ----
+	// A real permission denial ends the regression by design: the run
+	// failed, no automatic wait was armed, and nothing reclaims the job
+	// without human action.
+	if mode == "lead permission denial" {
+		return
+	}
 	if err := os.RemoveAll(runtimeA); err != nil {
 		t.Fatalf("remove machine A runtime before recovery: %v", err)
 	}
@@ -881,7 +1002,7 @@ mcp "{\"name\":\"cv_done\",\"arguments\":{\"summary\":\"slice $id verified from 
 		turn(fmt.Sprintf("call '%s' as\n", bAssignB))
 		turn("wait_ready b\n" + fmt.Sprintf("call '%s' ig\n", bIntB))
 		turn(fmt.Sprintf("call '%s' rv\n", bReview))
-	case "reviewer startup failure":
+	case "reviewer startup failure", "lead routing timeout":
 		turn(bCheck(bTeamA, "c1", "adopted"))
 		turn(bCheck(bTeamB, "c2", "adopted"))
 		turn(fmt.Sprintf("call '%s' rv\n", bReview))
@@ -1038,6 +1159,70 @@ git rev-parse HEAD > %s || exit 31
 			t.Fatalf("machine B never re-dispatched %s with its original source %v", member, sources[member])
 		}
 	}
+}
+
+// writeRecCodexLead installs the Codex fixture Lead for the #825 modes.
+// Turn 1 assigns both slices, turn 2 waits for both Workers to go idle and
+// integrates every handed-back slice, and turn 3 is the model process's
+// terminal exit: the nonfatal system-skill permission warning on stderr,
+// then the given error line, then a nonzero exit. Like the real CLI, the
+// fixture discovers the MCP endpoint from its own `-c
+// mcp_servers.clickvibe.url=…` launch config and writes a native session
+// file under CODEX_HOME so the session spool capture succeeds.
+func writeRecCodexLead(t *testing.T, bin, cause string) []string {
+	t.Helper()
+	data := filepath.Join(bin, "codex-lead.lines")
+	lines := []string{
+		recAssign,
+		`{"name":"cv_integrate","arguments":{}}`,
+	}
+	if err := os.WriteFile(data, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sh := fmt.Sprintf(`#!/bin/sh
+cat >/dev/null
+url=
+prev=
+for a in "$@"; do
+  if [ "$prev" = "-c" ]; then
+    case "$a" in mcp_servers.clickvibe.url=*) url=$(printf %%s "${a#mcp_servers.clickvibe.url=}" | tr -d '"');; esac
+  fi
+  prev=$a
+done
+[ -n "$url" ] || { echo "no mcp url in launch config" >&2; exit 22; }
+if [ -n "$CODEX_HOME" ]; then
+  mkdir -p "$CODEX_HOME/sessions/2026"
+  printf '%%s\n' '{"type":"session_meta","id":"rec-lead-rollout","model":"fixture","cli":"codex"}' > "$CODEX_HOME/sessions/2026/rollout-rec.jsonl"
+fi
+d=%q
+n=$(cat "$d.n" 2>/dev/null || echo 0); n=$((n+1))
+echo "$n" > "$d.n" || exit 21
+q=$n
+mcp() { q=$((q+1)); curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":$q,\"method\":\"tools/call\",\"params\":$1}" "$url" > "$d.out-$n.json" || exit 23; grep -q '"isError":true' "$d.out-$n.json" && { echo "tool error: $1" >&2; cat "$d.out-$n.json" >&2; exit 26; }; return 0; }
+wait_idle() { i=0; while [ $i -lt 2400 ]; do mcp "{\"name\":\"cv_team\",\"arguments\":{\"member\":\"$1\"}}" || exit 23; grep -q ', idle)' "$d.out-$n.json" && return 0; i=$((i+1)); sleep 0.05; done; exit 28; }
+params=$(sed -n "${n}p" %q)
+case "$n" in
+1) [ -n "$params" ] && mcp "$params" ;;
+2) wait_idle a; wait_idle b; [ -n "$params" ] && mcp "$params" ;;
+3) echo 'WARN codex_skills_extension: Operation not permitted' >&2; echo 'ERROR: %s' >&2; exit 12 ;;
+*) exit 20 ;;
+esac
+`, data, data, cause)
+	path := filepath.Join(bin, "codex")
+	if err := os.WriteFile(path, []byte(sh), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return []string{path}
+}
+
+// recLeadCause names the terminal error the Lead's model process exits
+// with in the two #825 modes: the same nonfatal skill warning sits in
+// front of both, so only the terminal line may decide the classification.
+func recLeadCause(mode string) string {
+	if mode == "lead permission denial" {
+		return "permission denied"
+	}
+	return "workspace routing discovery timed out"
 }
 
 func readRec(t *testing.T, path string) string {
