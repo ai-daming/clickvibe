@@ -174,15 +174,9 @@ func TestTouchTeamLockRefreshesActivity(t *testing.T) {
 	if time.Since(fresh.ModTime()) > time.Minute {
 		t.Fatalf("a real claim must refresh the lock's activity time: %v", fresh.ModTime())
 	}
-	// A swapped path is never refreshed: the descriptor holds the old
-	// inode, the path names a stranger's file, and the refresh fails
-	// visibly instead of silently refreshing a stranger.
-	swapped := filepath.Join(runtime, fmt.Sprintf("%064x.team", 8))
-	if err := os.Rename(path, swapped); err != nil {
-		t.Fatal(err)
-	}
-	stranger := idleTeamLock(t, runtime, idleAge)
-	if err := touchTeamLock(path, lock); err == nil {
+	// A stale descriptor must never refresh a stranger's lock.
+	stranger := foreignTeamLock(t, path)
+	if err := touchTeamLock(stranger, lock); err == nil {
 		t.Fatal("refreshing a swapped path must fail visibly")
 	}
 	si, err := os.Stat(stranger)
@@ -347,7 +341,12 @@ func TestTeamLockClaimConfirmsInode(t *testing.T) {
 	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	stale, err := os.Open(path)
+	// The injected first opener allows unlinking an open file on both
+	// platforms. Every retry uses the same opener as a real claim.
+	root, err := os.OpenRoot(runtime)
+	must(t, err)
+	defer root.Close()
+	stale, err := root.Open(filepath.Base(path))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,12 +360,15 @@ func TestTeamLockClaimConfirmsInode(t *testing.T) {
 	}
 	first := true
 	open := func(name string, flag int, perm os.FileMode) (*os.File, error) {
-		f, err := os.OpenFile(name, flag, perm)
-		if err == nil && first {
+		if !first {
+			return openSlotFile(name, flag, perm)
+		}
+		f, err := root.OpenFile(filepath.Base(name), flag, perm)
+		if err == nil {
 			first = false
 			// The sweeper's unlink lands between this open and the
 			// flock: the returned descriptor guards a detached inode.
-			if e := os.Remove(name); e != nil {
+			if e := root.Remove(filepath.Base(name)); e != nil {
 				f.Close()
 				return nil, e
 			}
@@ -406,7 +408,7 @@ func TestTeamLockClaimConfirmsInode(t *testing.T) {
 func TestTeamLockClaimNeverFollowsSymlink(t *testing.T) {
 	runtime := t.TempDir()
 	path := filepath.Join(runtime, fmt.Sprintf("%064x.team", 4))
-	if err := os.Symlink(filepath.Join(runtime, "nowhere"), path); err != nil {
+	if err := storageTestLink(t, filepath.Join(runtime, "nowhere"), path); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := lockTask(path); err == nil {
@@ -433,7 +435,7 @@ func TestReclaimIdleTeamLockRejectsFreshlyTouchedLock(t *testing.T) {
 	}
 	now := fresh.Add(time.Minute)
 	var notes []string
-	if reclaimIdleTeamLock(path, now, func(msg string) { notes = append(notes, msg) }, os.OpenFile) {
+	if reclaimIdleTeamLock(path, now, func(msg string) { notes = append(notes, msg) }, openSlotFile) {
 		t.Fatal("a lock touched after the listing snapshot must be kept")
 	}
 	if _, err := os.Stat(path); err != nil {
@@ -448,7 +450,7 @@ func TestReclaimIdleTeamLockRejectsFreshlyTouchedLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	notes = nil
-	if !reclaimIdleTeamLock(path, time.Now(), func(msg string) { notes = append(notes, msg) }, os.OpenFile) {
+	if !reclaimIdleTeamLock(path, time.Now(), func(msg string) { notes = append(notes, msg) }, openSlotFile) {
 		t.Fatal("an idle lock past the bound must be reclaimed")
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -462,7 +464,8 @@ func TestReclaimIdleTeamLockRejectsFreshlyTouchedLock(t *testing.T) {
 func TestTeamLockIdleBoundaryIsStrict(t *testing.T) {
 	runtime := t.TempDir()
 	c := Config{Runtime: runtime}
-	now := time.Now()
+	// NTFS stores timestamps in 100 ns ticks. Use an exactly representable boundary.
+	now := time.Now().Truncate(100 * time.Nanosecond)
 	path := filepath.Join(runtime, fmt.Sprintf("%064x.team", 13))
 	edge := now.Add(-teamLockIdleAfter)
 	if err := os.WriteFile(path, nil, 0o600); err != nil {
@@ -538,7 +541,7 @@ func TestTeamLockPermissionFailureVisibleKeepsClaiming(t *testing.T) {
 		if name == bad {
 			return nil, &os.PathError{Op: "open", Path: name, Err: syscall.EACCES}
 		}
-		return os.OpenFile(name, flag, perm)
+		return openSlotFile(name, flag, perm)
 	}
 	entries, err := os.ReadDir(runtime)
 	if err != nil {
@@ -569,7 +572,7 @@ func TestTeamLockPermissionFailureVisibleKeepsClaiming(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := sweepIdleTeamLocks(runtime, entries, time.Now(), func(msg string) { notes = append(notes, msg) }, os.OpenFile); n != 1 {
+	if n := sweepIdleTeamLocks(runtime, entries, time.Now(), func(msg string) { notes = append(notes, msg) }, openSlotFile); n != 1 {
 		t.Fatalf("the idle lock must be reclaimed once the fault clears, reclaimed %d", n)
 	}
 	if _, err := os.Stat(bad); !os.IsNotExist(err) {

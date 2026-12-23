@@ -137,7 +137,7 @@ func claimDiagnostics(dir string) (files []teamDiagObject, total int64, err erro
 		if err != nil {
 			return nil, 0, err
 		}
-		if !fi.Mode().IsRegular() || !owned(fi) || !tempwrite.SameUser(fi) {
+		if !fi.Mode().IsRegular() || !owned(path, fi) || !tempwrite.SameUserAt(path, fi) {
 			return nil, 0, errors.New("team log file is not a managed regular file")
 		}
 		gz := name != teamLogName
@@ -163,7 +163,7 @@ func ensureDiagnosticsRoot(root string) error {
 	if err != nil {
 		return err
 	}
-	if !fi.IsDir() || !tempwrite.SameUser(fi) {
+	if !fi.IsDir() || !tempwrite.SameUserAt(root, fi) {
 		return errors.New("diagnostics root is not a managed directory")
 	}
 	return nil
@@ -200,7 +200,7 @@ func preserveTeamDiagnostics(c Config, dir, claim string, now time.Time) (preser
 			return false, err
 		}
 		fi, err = os.Lstat(dest)
-		if err != nil || !fi.IsDir() || !tempwrite.SameUser(fi) {
+		if err != nil || !fi.IsDir() || !tempwrite.SameUserAt(dest, fi) {
 			return false, errors.New("diagnostics destination is not a managed directory")
 		}
 		if err := os.Chtimes(dest, now, now); err != nil {
@@ -208,7 +208,7 @@ func preserveTeamDiagnostics(c Config, dir, claim string, now time.Time) (preser
 		}
 	} else if err != nil {
 		return false, err
-	} else if !fi.IsDir() || !tempwrite.SameUser(fi) {
+	} else if !fi.IsDir() || !tempwrite.SameUserAt(dest, fi) {
 		return false, errors.New("diagnostics destination is not a managed directory")
 	}
 	moved := false
@@ -246,7 +246,7 @@ func sweepTeamDiagnostics(c Config, now time.Time, note func(string), fail func(
 		fail(sweepNote(root, "team diagnostics", "team diagnostics root unreadable, keeping it: %v", err))
 		return
 	}
-	if !info.IsDir() || !tempwrite.SameUser(info) {
+	if !info.IsDir() || !tempwrite.SameUserAt(root, info) {
 		fail(sweepNote(root, "team diagnostics", "%s", diagReasonRootInvalid))
 		return
 	}
@@ -266,7 +266,7 @@ func sweepTeamDiagnostics(c Config, now time.Time, note func(string), fail func(
 			fail(sweepNote(root, "team diagnostics", "team diagnostics %s unreadable, keeping it: %v", label, err))
 			continue
 		}
-		if !fi.IsDir() || !tempwrite.SameUser(fi) {
+		if !fi.IsDir() || !tempwrite.SameUserAt(dir, fi) {
 			fail(sweepNote(root, "team diagnostics", "team diagnostics %s is not a managed directory, keeping it", label))
 			continue
 		}
@@ -322,7 +322,7 @@ func diagnosticsEntries(cfg Config, now time.Time) []p.StorageEntry {
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	if err != nil || !info.IsDir() || !tempwrite.SameUser(info) {
+	if err != nil || !info.IsDir() || !tempwrite.SameUserAt(root, info) {
 		return []p.StorageEntry{{
 			Label: "runtime other", Kind: p.StorageRuntimeOther, State: p.StorageUnknown,
 			Reason: diagReasonRootInvalid,
@@ -347,7 +347,7 @@ func diagnosticsEntries(cfg Config, now time.Time) []p.StorageEntry {
 			State: p.StorageMeasured,
 		}
 		fi, err := os.Lstat(dir)
-		if err != nil || !fi.IsDir() || !tempwrite.SameUser(fi) {
+		if err != nil || !fi.IsDir() || !tempwrite.SameUserAt(dir, fi) {
 			entry.State = p.StorageUnknown
 			entry.Reason = diagReasonEntryInvalid
 			out = append(out, entry)

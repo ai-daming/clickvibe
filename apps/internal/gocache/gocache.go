@@ -18,12 +18,9 @@ import (
 	"io"
 	"io/fs"
 	"os"
-
-	"golang.org/x/sys/unix"
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -140,7 +137,7 @@ func validateManagedPath(p string) error {
 	if !filepath.IsAbs(clean) {
 		return fmt.Errorf("cache path %q is not absolute", p)
 	}
-	if clean == string(filepath.Separator) {
+	if filepath.Dir(clean) == clean {
 		return errors.New("refusing the filesystem root as a cache path")
 	}
 	real, err := resolveAlias(clean)
@@ -151,7 +148,7 @@ func validateManagedPath(p string) error {
 	// missing one is checked, so a missing leaf never hides an upper
 	// symlink or non-directory.
 	var comps []string
-	for cur := real; cur != string(filepath.Separator); cur = filepath.Dir(cur) {
+	for cur := real; filepath.Dir(cur) != cur; cur = filepath.Dir(cur) {
 		comps = append(comps, cur)
 	}
 	for i := len(comps) - 1; i >= 0; i-- {
@@ -221,7 +218,11 @@ func ownedMarker(root *os.Root, path string) error {
 	if !fi.Mode().IsRegular() {
 		return fmt.Errorf("go build cache %s holds a non-regular ownership marker", path)
 	}
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Nlink != 1 {
+	single, err := singleLink(f, fi)
+	if err != nil {
+		return err
+	}
+	if !single {
 		return fmt.Errorf("go build cache %s holds a %w", path, errHardLinkedMarker)
 	}
 	b, err := io.ReadAll(io.LimitReader(f, int64(len(markerContent))+1))
@@ -312,7 +313,8 @@ const markerTempPrefix = Marker + ".publish-"
 // this publisher created (O_CREAT|O_EXCL, so a pre-existing staging name —
 // a symlink, a hard link, anything — is refused, never followed or
 // truncated). Where the platform has an atomic no-replace move (Linux
-// renameat2 RENAME_NOREPLACE, macOS renamex_np RENAME_EXCL) the staging
+// renameat2 RENAME_NOREPLACE, macOS renamex_np RENAME_EXCL, Windows
+// MoveFileEx without MOVEFILE_REPLACE_EXISTING) the staging
 // file is moved onto Marker with it: the marker appears fully formed with
 // exactly one link or not at all, so no interleaving can expose an empty,
 // partial or two-linked marker, and an interrupted publisher leaves at
@@ -328,21 +330,9 @@ const markerTempPrefix = Marker + ".publish-"
 // file is always removed again; on the rename path it is already gone by
 // then.
 func publishMarker(root *os.Root, path string) error {
-	if noReplaceSupported {
-		// The production publication never injects a seam: the no-replace
-		// move and the staging removal both go through the cache root that
-		// validated the path, and the move itself is anchored to the
-		// directory descriptor opened with O_NOFOLLOW.
-		return publishMarkerWith(root, path, func(staging, marker string) error {
-			dirfd, err := openCacheDir(path)
-			if err != nil {
-				return fmt.Errorf("mark go build cache %s: %w", path, err)
-			}
-			defer unix.Close(dirfd)
-			return renameNoReplace(dirfd, staging, marker)
-		})
-	}
-	return publishMarkerWith(root, path, root.Link)
+	return publishMarkerWith(root, path, func(staging, marker string) error {
+		return installNoReplace(root, staging, marker)
+	})
 }
 
 func publishMarkerWith(root *os.Root, path string, install func(oldname, newname string) error) error {
@@ -431,7 +421,7 @@ func waitOwnedMarked(l Layout) error {
 	return errors.New("cache stayed unmarked")
 }
 
-// Lease is a held flock on the cache's lease file. The team process holds
+// Lease is a held file lock on the cache's lease file. The team process holds
 // it shared for its lifetime; the fd keeps close-on-exec, because
 // stripping that flag would leak the lock into every future child of the
 // whole process. The lock therefore guards at process granularity: while
@@ -444,7 +434,7 @@ var errLeaseBusy = errors.New("lease busy")
 
 // SharedLease acquires a shared lease on an already-ensured cache.
 func (l Layout) SharedLease() (*Lease, error) {
-	return acquireLease(l, syscall.LOCK_SH)
+	return acquireLease(l, leaseShared)
 }
 
 func acquireLease(l Layout, how int) (*Lease, error) {
@@ -477,14 +467,11 @@ func leaseOn(root *os.Root, how int) (*Lease, error) {
 		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 			return nil, fmt.Errorf("lease is not a regular file, refusing")
 		}
-		if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Nlink != 1 {
+		if !lstatSingle(fi) {
 			return nil, fmt.Errorf("lease is hard-linked, refusing")
 		}
 	}
-	f, err := root.OpenFile(LeaseName, os.O_RDWR, 0o600)
-	if errors.Is(err, fs.ErrNotExist) {
-		f, err = root.OpenFile(LeaseName, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
-	}
+	f, err := openLeaseFile(root)
 	if err != nil {
 		return nil, fmt.Errorf("open lease: %w", err)
 	}
@@ -502,14 +489,15 @@ func leaseOn(root *os.Root, how int) (*Lease, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("lease is not a regular file, refusing")
 	}
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Nlink != 1 {
+	single, err := singleLink(f, fi)
+	if err != nil {
+		return nil, fmt.Errorf("stat lease: %w", err)
+	}
+	if !single {
 		return nil, fmt.Errorf("lease is hard-linked, refusing")
 	}
-	if err := syscall.Flock(int(f.Fd()), how|syscall.LOCK_NB); err != nil {
-		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, errLeaseBusy
-		}
-		return nil, fmt.Errorf("lock lease: %w", err)
+	if err := lockLease(f, how); err != nil {
+		return nil, err
 	}
 	// Close-on-exec stays set: the Go runtime already set it and clearing
 	// it would leak this lock fd into every future child of the process.
@@ -622,7 +610,7 @@ func trimWith(l Layout, o Options, now time.Time, note func(string), remove func
 	// Lease priority: a shared lease held by any active team beats both
 	// the age and the capacity rules. Contention is a skip, retried by the
 	// next sweep; an I/O failure is reported with its redacted cause.
-	ex, err := leaseOn(root, syscall.LOCK_EX)
+	ex, err := leaseOn(root, leaseExclusive)
 	if errors.Is(err, errLeaseBusy) {
 		note("go build cache trim skipped: an active lease is held")
 		return 0, false, nil
@@ -700,7 +688,7 @@ func trimWith(l Layout, o Options, now time.Time, note func(string), remove func
 			note(fmt.Sprintf("go build cache stat %s: %s", filepath.Base(p), oneLineErr(err)))
 			return nil
 		}
-		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink != 1 {
+		if !singleEntry(root, filepath.Join(shard, d.Name()), info) {
 			return nil // a hard link may share bytes with unknown data outside: never removed
 		}
 		entries = append(entries, entry{path: p, size: info.Size(), mtime: info.ModTime()})
@@ -761,21 +749,16 @@ func trimWith(l Layout, o Options, now time.Time, note func(string), remove func
 			var innerInfo fs.FileInfo
 			if regular {
 				innerInfo, err = inner[0].Info()
-				if err == nil && innerInfo.Mode().IsRegular() && innerInfo.Mode().Perm()&0o111 != 0 {
-					linked := true
-					if st, sok := innerInfo.Sys().(*syscall.Stat_t); sok {
-						linked = st.Nlink == 1
-					}
-					if linked {
-						if inner[0].Name() == hash {
-							ok = true
-						} else if verifyDEntryOutputID(root, filepath.Join(relDir, inner[0].Name()), hash) {
-							// Go's PutExecutable copies the built output
-							// under the program's own name: a non-hash
-							// inner name belongs to this entry only when
-							// its bytes hash to the entry's OutputID.
-							ok = true
-						}
+				if err == nil && innerInfo.Mode().IsRegular() && executable(inner[0].Name(), innerInfo) &&
+					singleEntry(root, filepath.Join(relDir, inner[0].Name()), innerInfo) {
+					if inner[0].Name() == hash {
+						ok = true
+					} else if verifyDEntryOutputID(root, filepath.Join(relDir, inner[0].Name()), hash) {
+						// Go's PutExecutable copies the built output
+						// under the program's own name: a non-hash
+						// inner name belongs to this entry only when
+						// its bytes hash to the entry's OutputID.
+						ok = true
 					}
 				}
 			}

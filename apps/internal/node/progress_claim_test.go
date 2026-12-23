@@ -236,13 +236,12 @@ func TestChildReceivesNegotiatedProgressFields(t *testing.T) {
 			cmd.Env = append(os.Environ(),
 				childProgressRuntime+"="+runtime,
 				childProgressServer+"="+srv.URL)
-			cmd.ExtraFiles = []*os.File{lock}
 			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 			input, err := cmd.StdinPipe()
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := cmd.Start(); err != nil {
+			if err := startTeamProcess(cmd, lock); err != nil {
 				t.Fatal(err)
 			}
 			if err := json.NewEncoder(input).Encode(job); err != nil {
