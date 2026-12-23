@@ -1,13 +1,11 @@
 package node
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"mime/multipart"
 	"net/http"
 	"strings"
 
@@ -29,53 +27,18 @@ func (c *Client) uploadProgress(ctx context.Context, meta p.ProgressCommitMeta, 
 	if err != nil {
 		return progressUploadRejected, "", fmt.Errorf("encode progress: %w", err)
 	}
-	if len(metaJSON) > p.MaxGitResultBytes {
-		return progressUploadRejected, "", errors.New("progress metadata exceeds size limit")
-	}
-	var envelope bytes.Buffer
-	w := multipart.NewWriter(&envelope)
-	part, err := w.CreateFormField(p.ExecBundleProgressPart)
+	resp, cleanup, err := c.postBundle(ctx, "progress", p.ExecBundleProgressPart, "progress.bundle", metaJSON, bundlePath)
 	if err != nil {
-		return progressUploadRejected, "", err
-	}
-	if _, err := part.Write(metaJSON); err != nil {
-		return progressUploadRejected, "", err
-	}
-	f, st, err := openLocalArtifact(bundlePath)
-	if err != nil {
-		return progressUploadRejected, "", err
-	}
-	defer f.Close()
-	size := st.Size()
-	if size > p.MaxGitBundleBytes {
-		return progressUploadRejected, "", errors.New("progress bundle exceeds size limit")
-	}
-	if _, err := w.CreateFormFile("bundle", "progress.bundle"); err != nil {
-		return progressUploadRejected, "", err
-	}
-	prefix := bytes.Clone(envelope.Bytes())
-	envelope.Reset()
-	if err := w.Close(); err != nil {
-		return progressUploadRejected, "", err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.server+"/api/v1/exec/"+p.ExecBundlePath,
-		io.MultiReader(bytes.NewReader(prefix), f, &envelope))
-	if err != nil {
-		return progressUploadRejected, "", errors.New("create progress request")
-	}
-	req.ContentLength = int64(len(prefix)+envelope.Len()) + size
-	req.Header.Set("Content-Type", w.FormDataContentType())
-	req.Header.Set("Authorization", "Bearer "+c.token)
-	req.Header.Set("X-ClickVibe-Claim", c.key)
-	req.Header.Set("Expect", "100-continue")
-	resp, err := c.http.Do(req)
-	if err != nil {
-		if ctx.Err() != nil {
-			return progressUploadUnknown, "", errors.New("progress upload timed out")
+		var transport *bundleTransportError
+		if errors.As(err, &transport) {
+			if ctx.Err() != nil {
+				return progressUploadUnknown, "", errors.New("progress upload timed out")
+			}
+			return progressUploadUnknown, "", transport.err
 		}
-		return progressUploadUnknown, "", err
+		return progressUploadRejected, "", err
 	}
-	defer resp.Body.Close()
+	defer cleanup()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	detail := fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	if resp.StatusCode == http.StatusOK {

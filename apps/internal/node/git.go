@@ -27,7 +27,6 @@ type claimGit struct {
 }
 
 func (c *Client) prepareGit(ctx context.Context, runtime string, j p.Job) error {
-	c.initProgress(j)
 	if !p.GitOID(j.Base) || (j.Head != "" && !p.GitOID(j.Head)) {
 		return errors.New("prepare Git: invalid claim revision")
 	}
@@ -217,10 +216,9 @@ func (c *Client) gitFailure(ctx context.Context, phase string, err error, diag *
 	return c.localFailure(fmt.Errorf("%s: %w: %s", phase, err, cause))
 }
 
-// submitGit reports whether failure is known to precede Finish.
-func (c *Client) submitGit(ctx context.Context, j p.Job, r p.Result) (rejected bool, err error) {
+func (c *Client) submitGit(ctx context.Context, j p.Job, r p.Result) error {
 	if c.git == nil || !p.GitOID(r.Head) {
-		return true, errors.New("candidate delivery: invalid Git result")
+		return errors.New("candidate delivery: invalid Git result")
 	}
 	bundle := ""
 	base := r.Review.Base
@@ -229,80 +227,98 @@ func (c *Client) submitGit(ctx context.Context, j p.Job, r p.Result) (rejected b
 	}
 	if r.Head != j.Head {
 		if !p.GitOID(base) || base == r.Head {
-			return true, errors.New("candidate delivery: invalid bundle baseline")
+			return errors.New("candidate delivery: invalid bundle baseline")
 		}
 		bundle = filepath.Join(c.dir, "candidate.bundle")
 		packCtx, cancel := context.WithTimeout(ctx, p.GitTransferTimeout)
 		defer cancel()
 		const ref = "refs/clickvibe/bundle"
 		if err := c.runGit(packCtx, "pin bundle candidate", "-C", c.git.repo, "update-ref", ref, r.Head); err != nil {
-			return true, err
+			return err
 		}
 		args := []string{"-C", c.git.repo, "bundle", "create", bundle, ref, "^" + base}
 		if j.Head != "" && j.Head != base {
 			args = append(args, "^"+j.Head)
 		}
 		if err := c.runGit(packCtx, "create candidate bundle", args...); err != nil {
-			return true, err
+			return err
 		}
 		defer os.Remove(bundle)
 	}
-	rejected, err = c.uploadBundle(ctx, r, bundle)
+	err := c.uploadBundle(ctx, r, bundle)
 	if errors.Is(err, errLeaseExpired) {
 		if err := c.tick(ctx); err != nil {
-			return false, err
+			return err
 		}
-		rejected, err = c.uploadBundle(ctx, r, bundle)
+		err = c.uploadBundle(ctx, r, bundle)
 		if errors.Is(err, errLeaseExpired) {
-			return false, ErrRevoked
+			return ErrRevoked
 		}
 	}
-	return rejected, err
+	return err
 }
 
-func (c *Client) uploadBundle(ctx context.Context, r p.Result, bundle string) (rejected bool, err error) {
+// bundleTransportError marks a bundle upload whose failure happened before
+// the Server produced a response, so neither formal delivery nor a progress
+// save knows whether the write landed.
+type bundleTransportError struct{ err error }
+
+func (e *bundleTransportError) Error() string { return e.err.Error() }
+
+func (e *bundleTransportError) Unwrap() error { return e.err }
+
+// postBundle uploads the multipart shape shared by formal result delivery and
+// progress saves — a JSON meta field followed by one bundle file part,
+// streamed from disk. Callers own the response semantics and the context
+// budget; the helper only builds the request and performs the exchange.
+func (c *Client) postBundle(ctx context.Context, phase, field, filename string, meta []byte, bundlePath string) (*http.Response, func(), error) {
+	if len(meta) > p.MaxGitResultBytes {
+		return nil, nil, fmt.Errorf("%s: metadata exceeds size limit", phase)
+	}
 	var envelope bytes.Buffer
 	w := multipart.NewWriter(&envelope)
-	meta, err := w.CreateFormField("result")
+	part, err := w.CreateFormField(field)
 	if err != nil {
-		return true, err
+		return nil, nil, fmt.Errorf("%s: %w", phase, err)
 	}
-	if err := json.NewEncoder(meta).Encode(r); err != nil {
-		return true, err
-	}
-	if envelope.Len() > p.MaxGitResultBytes {
-		return true, errors.New("candidate delivery: result exceeds size limit")
+	if _, err := part.Write(meta); err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", phase, err)
 	}
 	var payload io.Reader = http.NoBody
 	var size int64
-	if bundle != "" {
-		f, st, err := openLocalArtifact(bundle)
+	var f *os.File
+	if bundlePath != "" {
+		var st os.FileInfo
+		f, st, err = openLocalArtifact(bundlePath)
 		if err != nil {
-			return true, c.localFailure(err)
+			return nil, nil, c.localFailure(err)
 		}
-		defer f.Close()
 		size = st.Size()
 		if size > p.MaxGitBundleBytes {
-			return true, errors.New("candidate delivery: bundle exceeds size limit")
+			f.Close()
+			return nil, nil, fmt.Errorf("%s: bundle exceeds size limit", phase)
 		}
-		if _, err := w.CreateFormFile("bundle", "candidate.bundle"); err != nil {
-			return true, err
+		if _, err := w.CreateFormFile("bundle", filename); err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", phase, err)
 		}
 		payload = f
 	}
 	prefix := bytes.Clone(envelope.Bytes())
 	envelope.Reset()
 	if err := w.Close(); err != nil {
-		return true, err
+		if f != nil {
+			f.Close()
+		}
+		return nil, nil, fmt.Errorf("%s: %w", phase, err)
 	}
-
-	// Delivery still has the normal result route's budget for publication.
-	ctx, cancel := context.WithTimeout(ctx, 31*time.Minute)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.server+"/api/v1/exec/"+p.ExecBundlePath,
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		c.server+"/api/v1/exec/"+p.ExecBundlePath,
 		io.MultiReader(bytes.NewReader(prefix), payload, &envelope))
 	if err != nil {
-		return true, errors.New("create bundle request")
+		if f != nil {
+			f.Close()
+		}
+		return nil, nil, fmt.Errorf("create %s request", phase)
 	}
 	req.ContentLength = int64(len(prefix)+envelope.Len()) + size
 	req.Header.Set("Content-Type", w.FormDataContentType())
@@ -317,21 +333,45 @@ func (c *Client) uploadBundle(ctx context.Context, r p.Result, bundle string) (r
 	req.Header.Set("Expect", "100-continue")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return false, c.localFailure(fmt.Errorf("bundle delivery: %w", err))
+		if f != nil {
+			f.Close()
+		}
+		return nil, nil, &bundleTransportError{err}
 	}
-	defer resp.Body.Close()
+	return resp, func() {
+		if f != nil {
+			f.Close()
+		}
+		resp.Body.Close()
+	}, nil
+}
+
+func (c *Client) uploadBundle(ctx context.Context, r p.Result, bundle string) error {
+	meta, err := json.Marshal(r)
+	if err != nil {
+		return fmt.Errorf("candidate delivery: encode result: %w", err)
+	}
+	// Delivery still has the normal result route's budget for publication.
+	ctx, cancel := context.WithTimeout(ctx, 31*time.Minute)
+	defer cancel()
+	resp, cleanup, err := c.postBundle(ctx, "candidate delivery", "result", "candidate.bundle", meta, bundle)
+	if err != nil {
+		var transport *bundleTransportError
+		if errors.As(err, &transport) {
+			return c.localFailure(fmt.Errorf("bundle delivery: %w", transport.err))
+		}
+		return err
+	}
+	defer cleanup()
 	if resp.StatusCode == http.StatusConflict {
 		if resp.Header.Get("X-ClickVibe-Lease-Expired") == "1" {
-			return false, errLeaseExpired
+			return errLeaseExpired
 		}
-		return false, ErrRevoked
+		return ErrRevoked
 	}
 	if resp.StatusCode != http.StatusOK {
 		diag, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		// 422 rejects a candidate permanently; 413 rejects the upload before
-		// dispatch. Other failures may have saved it.
-		rejected := resp.StatusCode == http.StatusUnprocessableEntity || resp.StatusCode == http.StatusRequestEntityTooLarge
-		return rejected, c.localFailure(fmt.Errorf("bundle delivery: HTTP %d: %s", resp.StatusCode, diag))
+		return c.localFailure(fmt.Errorf("bundle delivery: HTTP %d: %s", resp.StatusCode, diag))
 	}
-	return false, nil
+	return nil
 }

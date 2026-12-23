@@ -1009,9 +1009,10 @@ func TestExecuteProgressIsIndependentOfResultDeliveryAndLeaseRenewal(t *testing.
 			if after := f.gitReadCount(); after != before {
 				t.Errorf("progress save on HTTP 200 performed unexpected Git readback: %d -> %d", before, after)
 			}
-			// A legacy checkpoint-shaped result from an older caller must
-			// not trigger the removed checkpoint upload path.
-			return p.Result{Status: "failed", Summary: "original failure", Head: candidate, CheckpointBase: base}, original
+			// A failed result carrying the candidate head must be reported
+			// through the plain result route with the original error intact;
+			// progress is only ever written through SaveProgress.
+			return p.Result{Status: "failed", Summary: "original failure", Head: candidate}, original
 		})
 	if savedErr != nil {
 		t.Fatalf("SaveProgress through sink: %v", savedErr)
@@ -1026,7 +1027,7 @@ func TestExecuteProgressIsIndependentOfResultDeliveryAndLeaseRenewal(t *testing.
 	if len(results) != 1 {
 		t.Fatalf("plain results = %d, want 1", len(results))
 	}
-	if results[0].Status != "failed" || !strings.Contains(results[0].Summary, "model session failed") {
+	if results[0].Status != "failed" || !strings.Contains(results[0].Summary, "model session failed") || results[0].Head != candidate {
 		t.Fatalf("result lost original failure: %+v", results[0])
 	}
 }
