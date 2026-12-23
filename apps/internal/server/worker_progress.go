@@ -178,18 +178,10 @@ func (s *Server) claimWorkerProgress(ctx context.Context, job p.Job) ([]p.Worker
 		if out[i].Withdrawn || (worker.AdoptedBy == "" && !applicable) {
 			continue
 		}
-		for current, traversed := i, 0; traversed < len(meta.Workers); traversed++ {
-			f := facts[meta.Workers[current].Source()]
-			if f.assigned != 1 || f.assignment.WorkerSource == nil {
-				break
-			}
-			old, exists := indices[*f.assignment.WorkerSource]
-			if !exists || old == i || out[old].Withdrawn {
-				break
-			}
-			current = old
-			if meta.Workers[old].AdoptedBy != "" || (out[old].CoveredBy.Valid() && worker.AdoptedBy == "") {
-				continue
+		cover := func(old int) {
+			if out[old].Withdrawn || meta.Workers[old].AdoptedBy != "" ||
+				(out[old].CoveredBy.Valid() && worker.AdoptedBy == "") {
+				return
 			}
 			covered, err := progressCandidateContained(ctx, job.Project, meta.Workers[old].Head, worker.Head)
 			if err != nil {
@@ -197,6 +189,31 @@ func (s *Server) claimWorkerProgress(ctx context.Context, job p.Job) ([]p.Worker
 			} else if covered {
 				out[old].CoveredBy = worker.Source()
 			}
+		}
+		for current, traversed := i, 0; traversed < len(meta.Workers); traversed++ {
+			round := meta.Workers[current]
+			f := facts[round.Source()]
+			if f.assigned != 1 || f.assignment.WorkerSource == nil {
+				break
+			}
+			origin := *f.assignment.WorkerSource
+			// Reassignments in the same session still link to the recovered
+			// origin. Their earlier rounds can also be in the terminal head.
+			for prior, worker := range meta.Workers {
+				if worker.Session != round.Session || worker.Member != round.Member || worker.Delegation >= round.Delegation {
+					continue
+				}
+				f := facts[worker.Source()]
+				if f.assigned == 1 && f.assignment.WorkerSource != nil && *f.assignment.WorkerSource == origin {
+					cover(prior)
+				}
+			}
+			old, exists := indices[origin]
+			if !exists || old == i || out[old].Withdrawn {
+				break
+			}
+			cover(old)
+			current = old
 		}
 	}
 	return out, nil

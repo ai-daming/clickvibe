@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -252,7 +253,7 @@ func TestWorkerProgressClaimAcrossMachines(t *testing.T) {
 }
 
 func TestWorkerProgressVerifiedContinuationWithoutNewCommit(t *testing.T) {
-	s, _, pr, _ := setup(t, false)
+	s, host, pr, _ := setup(t, false)
 	claim := func() p.Job {
 		t.Helper()
 		return progressClaimHTTP(t, s, p.ClaimWork, p.ProgressFormatV2, http.StatusOK)
@@ -284,8 +285,11 @@ func TestWorkerProgressVerifiedContinuationWithoutNewCommit(t *testing.T) {
 	repo := progressClone(t, pr, first.Base)
 	draft := p.ProgressWorker{Session: p.RunSession(first.Claim), Member: "draft", Delegation: 1, Start: first.Base,
 		Head: progressCommitFile(t, repo, "draft.txt", "test to verify")}
+	other := draft
+	other.Member = "other"
 	log(t, first, p.Event{ID: "assign-draft", Kind: "assign", Agent: "lead", Role: "lead", To: draft.Member, Delegation: 1})
-	meta := p.ProgressCommitMeta{Base: first.Base, Start: first.Base, Digest: first.Digest, Workers: []p.ProgressWorker{draft}}
+	log(t, first, p.Event{ID: "assign-other", Kind: "assign", Agent: "lead", Role: "lead", To: other.Member, Delegation: 1})
+	meta := p.ProgressCommitMeta{Base: first.Base, Start: first.Base, Digest: first.Digest, Workers: []p.ProgressWorker{draft, other}}
 	firstVersion, w := save(t, first, repo, meta, "")
 	if w.Code != http.StatusOK {
 		t.Fatalf("save draft: HTTP %d %s", w.Code, w.Body)
@@ -300,13 +304,38 @@ func TestWorkerProgressVerifiedContinuationWithoutNewCommit(t *testing.T) {
 	gitTest(t, repo, "checkout", "--detach", second.Progress.Start)
 	gitTest(t, repo, "merge", "--ff", "--no-edit", draft.Head)
 	start := gitTest(t, repo, "rev-parse", "HEAD")
-	resumed := p.ProgressWorker{Session: p.RunSession(second.Claim), Member: draft.Member, Delegation: 1,
+	earlierHead := progressCommitFile(t, repo, "earlier.txt", "earlier round edits")
+	gitTest(t, repo, "checkout", "--detach", start)
+	divergentHead := progressCommitFile(t, repo, "divergent.txt", "different round edits")
+	session := p.RunSession(second.Claim)
+	for i, round := range []struct {
+		id     string
+		origin p.WorkerSource
+		head   string
+	}{
+		{"different-source", other.Source(), earlierHead},
+		{"divergent", draft.Source(), divergentHead},
+		{"earlier", draft.Source(), earlierHead},
+	} {
+		log(t, second, p.Event{ID: "assign-" + round.id, Kind: "assign", Agent: "lead", Role: "lead",
+			To: draft.Member, Delegation: i + 1, WorkerSource: &round.origin})
+		meta.Workers = append(meta.Workers, p.ProgressWorker{Session: session, Member: draft.Member, Delegation: i + 1, Start: start, Head: round.head})
+	}
+	otherRound, divergent, earlier := meta.Workers[2], meta.Workers[3], meta.Workers[4]
+	earlierVersion, w := save(t, second, repo, meta, firstVersion)
+	if w.Code != http.StatusOK {
+		t.Fatalf("save the earlier rounds: HTTP %d %s", w.Code, w.Body)
+	}
+	gitTest(t, repo, "checkout", "--detach", start)
+	gitTest(t, repo, "merge", "--ff", "--no-edit", earlier.Head)
+	start = gitTest(t, repo, "rev-parse", "HEAD")
+	resumed := p.ProgressWorker{Session: session, Member: draft.Member, Delegation: 4,
 		Start: start, Head: start, HandedBack: true}
 	original := draft.Source()
-	log(t, second, p.Event{ID: "assign-resumed", Kind: "assign", Agent: "lead", Role: "lead", To: resumed.Member, Delegation: 1,
+	log(t, second, p.Event{ID: "assign-resumed", Kind: "assign", Agent: "lead", Role: "lead", To: resumed.Member, Delegation: resumed.Delegation,
 		WorkerSource: &original, Text: "verify the draft"})
 	// Team captures against the lead base, so the clean Worker still hands back its starting commit.
-	log(t, second, p.Event{ID: "done-resumed", Kind: "done", Agent: resumed.Member, Role: "worker", Delegation: 1,
+	log(t, second, p.Event{ID: "done-resumed", Kind: "done", Agent: resumed.Member, Role: "worker", Delegation: resumed.Delegation,
 		Commits: []string{start}, WorkerDigest: second.Digest})
 
 	empty := p.ProgressWorker{Session: resumed.Session, Member: "empty", Delegation: 1,
@@ -328,14 +357,15 @@ func TestWorkerProgressVerifiedContinuationWithoutNewCommit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			invalid := resumed
 			invalid.Member = tc.name
-			log(t, second, p.Event{ID: "assign-" + tc.name, Kind: "assign", Agent: "lead", Role: "lead", To: invalid.Member, Delegation: 1})
+			invalid.Delegation = 1
+			log(t, second, p.Event{ID: "assign-" + tc.name, Kind: "assign", Agent: "lead", Role: "lead", To: invalid.Member, Delegation: invalid.Delegation})
 			if tc.kind != "" {
 				log(t, second, p.Event{ID: "result-" + tc.name, Kind: tc.kind, Agent: invalid.Member, Role: "worker",
-					Delegation: 1, Commits: tc.commits, WorkerDigest: tc.digest})
+					Delegation: invalid.Delegation, Commits: tc.commits, WorkerDigest: tc.digest})
 			}
 			rejected := meta
-			rejected.Workers = []p.ProgressWorker{draft, invalid}
-			_, w := save(t, second, repo, rejected, firstVersion)
+			rejected.Workers = append(slices.Clone(meta.Workers), invalid)
+			_, w := save(t, second, repo, rejected, earlierVersion)
 			if w.Code == http.StatusOK || !strings.Contains(w.Body.String(), "Worker handoff does not match the recorded result") {
 				t.Fatalf("save invalid handoff: HTTP %d %s", w.Code, w.Body)
 			}
@@ -343,7 +373,7 @@ func TestWorkerProgressVerifiedContinuationWithoutNewCommit(t *testing.T) {
 	}
 
 	meta.Workers = append(meta.Workers, resumed, empty)
-	secondVersion, w := save(t, second, repo, meta, firstVersion)
+	secondVersion, w := save(t, second, repo, meta, earlierVersion)
 	if w.Code != http.StatusOK {
 		t.Fatalf("save verified continuation: HTTP %d %s", w.Code, w.Body)
 	}
@@ -359,8 +389,36 @@ func TestWorkerProgressVerifiedContinuationWithoutNewCommit(t *testing.T) {
 			t.Errorf("reclaimed handoff %q: %+v (%t), want applicable digest %s", worker.Member, got, ok, third.Digest)
 		}
 	}
-	if got, ok := third.WorkerProgressFor(secondVersion, original); !ok || got.CoveredBy != resumed.Source() {
-		t.Errorf("reclaimed draft: %+v (%t), want covered by %+v", got, ok, resumed.Source())
+	for _, worker := range []p.ProgressWorker{draft, earlier, other, otherRound, divergent} {
+		want := p.WorkerSource{}
+		if worker == draft || worker == earlier {
+			want = resumed.Source()
+		}
+		got, ok := third.WorkerProgressFor(secondVersion, worker.Source())
+		if !ok || got.CoveredBy != want {
+			t.Errorf("reclaimed draft %+v: %+v (%t), want covered by %+v", worker.Source(), got, ok, want)
+		}
+	}
+
+	// Team withdraws the selected handoff and the predecessors confirmed by this claim.
+	for _, item := range third.WorkerProgress {
+		if item.Source == resumed.Source() || item.CoveredBy == resumed.Source() {
+			source := item.Source
+			log(t, third, p.Event{ID: "withdraw-" + source.Session + "-" + source.Member + "-" + strconv.Itoa(source.Delegation),
+				Kind: "stop", Agent: "lead", Role: "lead", To: source.Member, WorkerSource: &source})
+		}
+	}
+	expire(third)
+	host.issues[0].Body = "a subsequent requirement change"
+	fourth := claim()
+	if fourth.Digest == third.Digest || fourth.Progress == nil || fourth.Progress.Version != secondVersion {
+		t.Fatalf("claim did not recover the snapshot with the changed requirement: %+v", fourth.Progress)
+	}
+	for _, worker := range meta.Workers {
+		wantWithdrawn := worker == resumed || worker == draft || worker == earlier
+		if got, ok := fourth.WorkerProgressFor(secondVersion, worker.Source()); !ok || got.Withdrawn != wantWithdrawn {
+			t.Errorf("reclaimed withdrawal %+v: %+v (%t), want withdrawn %t", worker.Source(), got, ok, wantWithdrawn)
+		}
 	}
 }
 
