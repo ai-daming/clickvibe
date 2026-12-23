@@ -17,6 +17,8 @@ package node_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,19 +43,292 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
+// rrArtifactGate is the network boundary for streamed originals in the
+// missing-original scenario. Until blockNext arms it, originals reach the
+// Server and are confirmed by an actual HTTP response. After the Worker's
+// work is adopted — so every Worker progress event is already archived, not
+// queued behind the outage — it refuses the next original and leaves that
+// original and everything queued behind it pending. A successful upload is
+// recorded only after the Server's actual response; a refused or rejected
+// upload stays pending in the Runner's spool, while a confirmed one is
+// retired there and must never be offered again.
+type rrArtifactGate struct {
+	mu        sync.Mutex
+	armed     bool
+	blocked   string
+	attempts  map[string]int
+	successes map[string]int
+}
+
+func newRRArtifactGate() *rrArtifactGate {
+	return &rrArtifactGate{
+		attempts:  map[string]int{},
+		successes: map[string]int{},
+	}
+}
+
+func (g *rrArtifactGate) blockNext() {
+	g.mu.Lock()
+	g.armed = true
+	g.mu.Unlock()
+}
+
+type rrGateSnapshot struct {
+	Blocked   string
+	Attempts  map[string]int
+	Successes map[string]int
+}
+
+func rrUploadKey(event, digest string) string { return event + "\x00" + digest }
+
+func (g *rrArtifactGate) serve(w http.ResponseWriter, r *http.Request, next http.Handler) {
+	q := r.URL.Query()
+	event, digest := q.Get("event"), q.Get("digest")
+	key := rrUploadKey(event, digest)
+	g.mu.Lock()
+	block := false
+	if g.armed {
+		if g.blocked == "" {
+			g.blocked = digest
+		}
+		if g.blocked == digest {
+			block = true
+		}
+	}
+	if block {
+		g.attempts[key]++
+		g.mu.Unlock()
+		http.Error(w, "original archive unavailable", http.StatusInternalServerError)
+		return
+	}
+	g.mu.Unlock()
+	rec := &rrResponseRecorder{ResponseWriter: w}
+	next.ServeHTTP(rec, r)
+	status := rec.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	g.mu.Lock()
+	g.attempts[key]++
+	if status >= 200 && status < 300 {
+		g.successes[key]++
+	}
+	g.mu.Unlock()
+}
+
+func (g *rrArtifactGate) blockedDigest() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.blocked
+}
+
+func (g *rrArtifactGate) unblock() {
+	g.mu.Lock()
+	g.armed = false
+	g.mu.Unlock()
+}
+
+func (g *rrArtifactGate) snapshot() rrGateSnapshot {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := rrGateSnapshot{Blocked: g.blocked, Attempts: map[string]int{}, Successes: map[string]int{}}
+	for k, v := range g.attempts {
+		out.Attempts[k] = v
+	}
+	for k, v := range g.successes {
+		out.Successes[k] = v
+	}
+	return out
+}
+
+type rrResponseRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *rrResponseRecorder) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *rrResponseRecorder) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+func (w *rrResponseRecorder) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+// rrDecisionWait mirrors the persisted automatic-wait record the Server
+// writes on the issue decision. The E2E test reads it to verify a failed
+// recovery arms the real backoff and to expire that persisted wait when
+// exercising the takeover after the archive is complete.
+type rrDecisionWait struct {
+	Kind          string    `json:"kind"`
+	Reason        string    `json:"reason"`
+	Count         int       `json:"count"`
+	First         time.Time `json:"first"`
+	Next          time.Time `json:"next"`
+	ExplicitUntil time.Time `json:"explicit_until"`
+}
+
+type rrDecision struct {
+	Hold   string          `json:"hold"`
+	Detail string          `json:"detail"`
+	Wait   *rrDecisionWait `json:"wait"`
+}
+
+func rrDecisionRef(issue string) string {
+	sum := sha256.Sum256([]byte(issue))
+	return "refs/clickvibe/decisions/" + hex.EncodeToString(sum[:])
+}
+
+func rrReadDecision(t *testing.T, repo, issue string) (rrDecision, string) {
+	t.Helper()
+	ref := rrDecisionRef(issue)
+	rev, err := rrGitOut(repo, "rev-parse", ref)
+	if err != nil {
+		t.Fatalf("read decision ref %s: %v", ref, err)
+	}
+	raw, err := rrGitOut(repo, "cat-file", "blob", strings.TrimSpace(rev))
+	if err != nil {
+		t.Fatalf("read decision blob %s: %v", ref, err)
+	}
+	var d rrDecision
+	if err := json.Unmarshal([]byte(raw), &d); err != nil {
+		t.Fatalf("decode decision %s: %v", ref, err)
+	}
+	return d, strings.TrimSpace(rev)
+}
+
+func rrExpireWait(t *testing.T, repo, issue string) rrDecisionWait {
+	t.Helper()
+	ref := rrDecisionRef(issue)
+	d, rev := rrReadDecision(t, repo, issue)
+	if d.Wait == nil {
+		t.Fatalf("decision %s carries no persisted wait to expire", ref)
+	}
+	raw, err := rrGitOut(repo, "cat-file", "blob", rev)
+	if err != nil {
+		t.Fatalf("re-read decision %s: %v", ref, err)
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+		t.Fatalf("decode raw decision %s: %v", ref, err)
+	}
+	var wait map[string]json.RawMessage
+	if err := json.Unmarshal(obj["wait"], &wait); err != nil {
+		t.Fatalf("decode raw wait %s: %v", ref, err)
+	}
+	past, _ := json.Marshal(time.Now().Add(-time.Minute).UTC())
+	wait["next"] = past
+	if _, ok := wait["explicit_until"]; ok {
+		wait["explicit_until"] = past
+	}
+	rawWait, err := json.Marshal(wait)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj["wait"] = rawWait
+	out, err := json.Marshal(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRev, err := rrGitIn(repo, out, "hash-object", "-w", "--stdin")
+	if err != nil {
+		t.Fatalf("write expired wait %s: %v", ref, err)
+	}
+	if out, err := rrGitOut(repo, "update-ref", ref, newRev, rev); err != nil {
+		t.Fatalf("update expired wait %s: %v %s", ref, err, out)
+	}
+	return *d.Wait
+}
+
+func rrGitIn(dir string, stdin []byte, args ...string) (string, error) {
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Stdin = bytes.NewReader(stdin)
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+func rrSummaryNamesItem(summary string, item p.EvidenceItem) bool {
+	if item.Digest != "" && strings.Contains(summary, item.Digest) {
+		return true
+	}
+	if item.Event != "" && strings.Contains(summary, item.Event) {
+		return true
+	}
+	if note := strings.TrimSpace(item.Note); note != "" && strings.Contains(summary, note) {
+		return true
+	}
+	return false
+}
+
+func rrHasOriginalDigest(items []p.EvidenceItem, digest string) bool {
+	for _, it := range items {
+		if it.Kind == p.OriginalKind && it.Digest == digest {
+			return true
+		}
+	}
+	return false
+}
+
+func rrHasReviewItem(items []p.EvidenceItem) bool {
+	for _, it := range items {
+		if it.Kind == p.EvidenceKindReview {
+			return true
+		}
+	}
+	return false
+}
+
+func rrEvidenceItemConfirmed(t *testing.T, archive, project, issue string, it p.EvidenceItem) bool {
+	t.Helper()
+	switch it.Kind {
+	case p.OriginalKind:
+		return rrArchivedOriginal(t, archive, it.Digest) != ""
+	case p.EvidenceKindReview:
+		logdir := filepath.Join(archive, "events", fmt.Sprintf("%x", sha256.Sum256([]byte(project+"\x00"+issue))))
+		b, err := os.ReadFile(filepath.Join(logdir, it.Event+".json"))
+		if err != nil {
+			return false
+		}
+		var ev p.Event
+		if json.Unmarshal(b, &ev) != nil || ev.Kind != p.JournalKind {
+			return false
+		}
+		var summary p.JournalSummary
+		if json.Unmarshal([]byte(ev.Text), &summary) != nil {
+			return false
+		}
+		for _, f := range summary.Files {
+			if rrArchivedOriginal(t, archive, f.Digest) == "" {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // TestE2EReviewRecoveryMissingOriginalBlocksDelivery covers #820's
-// missing-original path: the network blocks one required original (the
-// reviewer transcript) so its archive stays unconfirmed while the formal
-// approval persists. A replacement machine that holds no copy of the
-// original must fail explicitly — the approval stays valid, no re-review,
-// no delivery over missing evidence — and the old machine completes the
-// archive from its durable spool and resumes the delivery on the original
-// round: the confirmed material is never re-sent, the original review round
-// and its check survive, and the Server accepts the recovered delivery.
-// The recovery reuse itself (the Recovery block and its team-side honouring)
-// is pending joint verification with the reclaim/contract workers; on the
-// current baseline the reclaiming run takes the ordinary flow and the test
-// documents the divergence at the first unmet contract.
+// missing-original path on the production entry points: a real Server, the
+// real Node Serve loop, the real Team run path and deterministic model CLIs.
+// Once the Worker's contribution is adopted, the network boundary refuses
+// the next required original upload while the formal approval persists (a
+// large reviewer transcript and the review summary queue behind it). The
+// approval fixes its unconfirmed delivery-evidence snapshot; originals
+// already confirmed by real Server responses stay archived and are never
+// offered again. A replacement machine with no copy of the refused original
+// must fail explicitly with the full fixed missing set, a RetryAt and the
+// named reason — keeping the approval, without re-reviewing, running the
+// check again or publishing. The old machine then completes the archive
+// from its durable spool (only the approval-bound pending entries), waits
+// out the real persisted backoff, and resumes the delivery on the original
+// approval round: every successful upload is confirmed once and never
+// re-sent, the original review round and its check survive, and the Server
+// accepts the recovered delivery.
 func TestE2EReviewRecoveryMissingOriginalBlocksDelivery(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 180*time.Second)
 	defer cancel()
@@ -66,43 +341,7 @@ func TestE2EReviewRecoveryMissingOriginalBlocksDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	baseHandler := desk.Handler("secret", "admin", "test", http.NotFoundHandler())
-
-	// PUT accounting for streamed originals plus the one blocked digest.
-	var putMu sync.Mutex
-	putAttempts, putOK := map[string]int{}, map[string]int{}
-	var blocked atomic.Value // string: the digest whose archive stays unconfirmed
-	var blocking atomic.Bool
-	blocking.Store(true)
-	countOriginalPUT := func(digest string, ok bool) {
-		putMu.Lock()
-		defer putMu.Unlock()
-		putAttempts[digest]++
-		if ok {
-			putOK[digest]++
-		}
-	}
-	artifactGate := func(w http.ResponseWriter, r *http.Request) bool {
-		if r.Method != http.MethodPut || r.URL.Query().Get("kind") != p.OriginalKind {
-			return true
-		}
-		digest := r.URL.Query().Get("digest")
-		if !blocking.Load() {
-			countOriginalPUT(digest, true)
-			return true
-		}
-		first, _ := blocked.Load().(string)
-		if first == "" {
-			blocked.Store(digest)
-			first = digest
-		}
-		if first != digest {
-			countOriginalPUT(digest, true)
-			return true
-		}
-		countOriginalPUT(digest, false)
-		http.Error(w, "original archive unavailable", http.StatusServiceUnavailable)
-		return false
-	}
+	gate := newRRArtifactGate()
 
 	reviewReq := make(chan p.Review, 1)
 	allowReview := make(chan struct{})
@@ -145,15 +384,31 @@ func TestE2EReviewRecoveryMissingOriginalBlocksDelivery(t *testing.T) {
 			}
 			return
 		}
-		if r.URL.Path == "/api/v1/exec/artifact" && !artifactGate(w, r) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/exec/event" {
+			body, _ := io.ReadAll(r.Body)
+			r.Body.Close()
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			var ev p.Event
+			_ = json.Unmarshal(body, &ev)
+			rec := &rrResponseRecorder{ResponseWriter: w}
+			baseHandler.ServeHTTP(rec, r)
+			if ev.Kind == "adopt" && ev.Agent == "team" && ev.Role == "system" && rec.status >= 200 && rec.status < 300 {
+				gate.blockNext()
+			}
+			return
+		}
+		if r.Method == http.MethodPut && r.URL.Path == "/api/v1/exec/artifact" && r.URL.Query().Get("kind") == p.OriginalKind {
+			gate.serve(w, r, baseHandler)
 			return
 		}
 		baseHandler.ServeHTTP(w, r)
 	})
 	httpd := httptest.NewServer(proxy)
 
-	// ---- First Runner: the reviewer transcript original is produced and its
-	// upload is blocked; the approval persists, the original does not. ----
+	// ---- First Runner: originals before the Worker's adoption confirm by
+	// real Server responses; the next required original is refused while the
+	// formal approval persists, leaving it and everything queued behind it
+	// pending in the durable spool. ----
 	oldRuntime := t.TempDir()
 	oldModels := rrModels(t, t.TempDir(), true)
 	oldCap := &rrCapture{}
@@ -202,19 +457,15 @@ func TestE2EReviewRecoveryMissingOriginalBlocksDelivery(t *testing.T) {
 		t.Fatal("old runner never reached the post-review interruption point")
 	}
 
-	// The original upload attempt happens when the reviewer launch closes;
-	// wait for it so the unconfirmed gap is real before the takeover.
+	// The required original after adoption is refused while approval exists.
 	deadline = time.Now().Add(30 * time.Second)
-	for {
-		if d, _ := blocked.Load().(string); d != "" {
-			break
-		}
+	for gate.blockedDigest() == "" {
 		if time.Now().After(deadline) {
-			t.Fatal("the reviewer transcript original was never offered for archive")
+			t.Fatal("the required original after adoption was never offered for archive")
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	missingDigest, _ := blocked.Load().(string)
+	missingDigest := gate.blockedDigest()
 
 	history := rrReviewHistory(t, httpd.URL, pr.Name, issue.ID)
 	if len(history) != 1 {
@@ -223,6 +474,16 @@ func TestE2EReviewRecoveryMissingOriginalBlocksDelivery(t *testing.T) {
 	approval := history[0]
 	if approval.Round != 1 || approval.Decision != "approve" || approval.Head != requested.Head || approval.Member != "review" {
 		t.Fatalf("unexpected persisted approval: %+v", approval)
+	}
+	if err := approval.Validate(); err != nil {
+		t.Fatalf("persisted approval is malformed: %v", err)
+	}
+	if approval.Basis == nil || approval.Basis.Pending == nil {
+		t.Fatalf("approval did not fix its pending-evidence snapshot: %+v", approval.Basis)
+	}
+	if !rrHasOriginalDigest(approval.Basis.Pending, missingDigest) || !rrHasReviewItem(approval.Basis.Pending) || len(approval.Basis.Pending) < 2 {
+		t.Fatalf("approval-time pending snapshot lacks the blocked original %s or the review evidence: %+v",
+			shortDigestText(missingDigest), approval.Basis.Pending)
 	}
 
 	cancelOld()
@@ -237,32 +498,68 @@ func TestE2EReviewRecoveryMissingOriginalBlocksDelivery(t *testing.T) {
 	}
 	httpd.Close()
 
-	jobs, _ := oldCap.snapshot()
+	jobs, results := oldCap.snapshot()
 	if len(jobs) != 1 || jobs[0].Claim == "" {
 		t.Fatalf("old runner claims = %+v, want exactly one", jobs)
 	}
 	oldJob := jobs[0]
-	// The approval persisted, the required original did not: the Server's
-	// archive holds no copy, while the old machine's durable spool still
-	// holds the unconfirmed material under its original event IDs. A stalled
-	// original upload holds the spool queue, so the material produced after
-	// it stays unconfirmed beside it — the honest picture a takeover reads.
-	if named := rrArchivedOriginal(t, archive, missingDigest); named != "" {
-		t.Fatalf("unconfirmed original %s must not sit in the Server archive: %s", shortDigestText(missingDigest), named)
+
+	stageA := gate.snapshot()
+	confirmedDigests := map[string]bool{}
+	confirmedEvents := map[string]bool{}
+	for key, n := range stageA.Successes {
+		if n == 0 {
+			continue
+		}
+		event, digest, _ := strings.Cut(key, "\x00")
+		if n != 1 {
+			t.Fatalf("original event %s was confirmed %d times before interruption, want once", event, n)
+		}
+		confirmedEvents[event] = true
+		confirmedDigests[digest] = true
+		if got := rrArchivedOriginal(t, archive, digest); got == "" {
+			t.Fatalf("confirmed original %s is absent from the Server archive", shortDigestText(digest))
+		}
 	}
-	pend := rrPendingEntries(t, oldRuntime)
-	if len(pend) == 0 {
+	if len(confirmedEvents) == 0 {
+		t.Fatal("no earlier original was confirmed by a real Server response before the blocked transcript; confirmed-vs-pending reuse is not exercised")
+	}
+	if got := rrArchivedOriginal(t, archive, missingDigest); got != "" {
+		t.Fatalf("unconfirmed original %s must not sit in the Server archive: %s", shortDigestText(missingDigest), got)
+	}
+	stageAPending := rrPendingEntries(t, oldRuntime)
+	if len(stageAPending) == 0 {
 		t.Fatal("old machine spool lost the unconfirmed material")
 	}
-	unconfirmed := map[string]bool{}
-	for _, e := range pend {
-		if e.Kind != p.OriginalKind {
-			t.Fatalf("spool entry %s is not an original: %+v", e.Path, e)
+	pendingEvent := map[string]rrPendingEntry{}
+	pendingDigest := map[string]bool{}
+	for _, e := range stageAPending {
+		if e.Kind != p.OriginalKind || e.Event == "" || e.Digest == "" {
+			t.Fatalf("spool entry %s is not a bound original: %+v", e.Path, e)
 		}
-		unconfirmed[e.Digest] = true
+		if confirmedEvents[e.Event] {
+			t.Fatalf("confirmed original event %s is still present in the old machine's spool", e.Event)
+		}
+		pendingEvent[e.Event] = e
+		pendingDigest[e.Digest] = true
 	}
-	if !unconfirmed[missingDigest] {
-		t.Fatalf("old machine spool lost the blocked original %s: %+v", shortDigestText(missingDigest), pend)
+	if !pendingDigest[missingDigest] {
+		t.Fatalf("old machine spool lost the blocked original %s: %+v", shortDigestText(missingDigest), stageAPending)
+	}
+	for _, it := range approval.Basis.Pending {
+		if it.Kind != p.OriginalKind {
+			continue
+		}
+		found := false
+		for _, e := range stageAPending {
+			if p.ArchiveEventID(oldJob.Claim, e.Event) == it.Event && e.Digest == it.Digest {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("approval pending original %+v is not among the surviving unconfirmed spool entries", it)
+		}
 	}
 	if _, err := rrGitOut(pr.Path, "show", "main:feature.txt"); err == nil {
 		t.Fatal("interrupted old runner must not publish feature.txt to the target branch")
@@ -277,137 +574,227 @@ func TestE2EReviewRecoveryMissingOriginalBlocksDelivery(t *testing.T) {
 		t.Fatalf("old runner project check runs = %d, want 1", n)
 	}
 
-	missingJob := oldJob
-	{
-		// ---- Replacement machine: no copy of the original. The recovery must
-		// name the gap and fail explicitly instead of re-reviewing or delivering. ----
-		rrExpireLease(t, archive, oldJob.Claim)
-		newRuntime := t.TempDir()
-		desk2, host2 := rrOpen(t, pr, archive)
-		httpd2 := httptest.NewServer(desk2.Handler("secret", "admin", "test", http.NotFoundHandler()))
-		defer httpd2.Close()
-		if got := rrReviewHistory(t, httpd2.URL, pr.Name, issue.ID); len(got) != 1 || !reflect.DeepEqual(got[0], approval) {
-			t.Fatalf("reopened Server lost the durable approval: %+v", got)
-		}
-		newCap := &rrCapture{}
-		newCfg := node.Config{
-			Name: "review-recovery-original-new", Server: httpd2.URL, Runtime: newRuntime,
-			Capacity: 1, PollSeconds: 1, Models: rrModels(t, t.TempDir(), true),
-		}
-		if err := node.Serve(ctx, newCfg, "secret", "", true, newCap.run); err != nil {
-			t.Fatalf("reclaiming runner failed: %v", err)
-		}
+	// ---- Replacement machine: no copy of the transcript. The takeover must
+	// fail explicitly with the full missing set and a RetryAt, keeping the
+	// approval without re-reviewing, re-checking or publishing. ----
+	rrExpireLease(t, archive, oldJob.Claim)
+	newRuntime := t.TempDir()
+	desk2, host2 := rrOpen(t, pr, archive)
+	httpd2 := httptest.NewServer(desk2.Handler("secret", "admin", "test", http.NotFoundHandler()))
+	defer httpd2.Close()
+	if got := rrReviewHistory(t, httpd2.URL, pr.Name, issue.ID); len(got) != 1 || !reflect.DeepEqual(got[0], approval) {
+		t.Fatalf("reopened Server lost the durable approval: %+v", got)
+	}
+	newCap := &rrCapture{}
+	newCfg := node.Config{
+		Name: "review-recovery-original-new", Server: httpd2.URL, Runtime: newRuntime,
+		Capacity: 1, PollSeconds: 1, Models: rrModels(t, t.TempDir(), true),
+	}
+	serveStart := time.Now().UTC()
+	serveErr := node.Serve(ctx, newCfg, "secret", "", true, newCap.run)
+	serveEnd := time.Now().UTC()
+	if serveErr == nil {
+		t.Fatal("takeover without the required original reported success instead of a failed recovery")
+	}
 
-		jobs, results := newCap.snapshot()
-		if len(jobs) != 1 || jobs[0].Claim == "" || jobs[0].Claim == oldJob.Claim {
-			t.Fatalf("reclaiming claims = %+v, want one fresh claim", jobs)
-		}
-		missingJob = jobs[0]
-		missingResult := p.Result{Status: ""}
-		if len(results) == 1 {
-			missingResult = results[0]
-		}
-		// The takeover keeps the approval alive and names the gap. On the current
-		// baseline the Server cannot offer a recovery (the recorded approval
-		// carries no review basis) and the team re-reviews and delivers — the
-		// checks below are the contract the reclaim/contract integration must
-		// meet, and this test pins them.
-		if missingJob.Recovery == nil || missingJob.Recovery.Head != approval.Head {
-			t.Fatalf("pending joint verification: reclaimed job carries no recovery for the recorded approval %s: %+v", shortDigestText(approval.Head), missingJob.Recovery)
-		}
-		if len(missingJob.Recovery.Missing) != 1 || missingJob.Recovery.Missing[0].Kind != p.OriginalKind || missingJob.Recovery.Missing[0].Digest != missingDigest {
-			t.Fatalf("recovery must name exactly the unconfirmed original %s: %+v", shortDigestText(missingDigest), missingJob.Recovery.Missing)
-		}
-		if missingResult.Status != "failed" {
-			t.Fatalf("pending joint verification: reclaiming without the original must fail explicitly, got %+v", missingResult)
-		}
-		if got := rrReviewHistory(t, httpd2.URL, pr.Name, issue.ID); len(got) != 1 || !reflect.DeepEqual(got[0], approval) {
-			t.Fatalf("takeover without the original must not re-review: history = %+v, want unchanged %+v", got, approval)
-		}
-		if n := rrMarkerLines(t, newRuntime, "reviewer-calls"); n != 0 {
-			t.Fatalf("takeover without the original invoked the Reviewer %d times, want 0", n)
-		}
-		if n := rrMarkerLines(t, newRuntime, "check-runs"); n != 0 {
-			t.Fatalf("takeover without the original ran the project check %d times, want 0", n)
-		}
-		if closed, err := host2.Get(ctx, issue.ID); err != nil || closed.Closed {
-			t.Fatalf("takeover without the original must not deliver: closed=%+v err=%v", closed, err)
-		}
-		if _, err := rrGitOut(pr.Path, "show", "main:feature.txt"); err == nil {
-			t.Fatal("takeover without the original must not publish feature.txt to the target branch")
-		}
-		if tip, cand, err := rrProgressCandidate(pr.Path, issue.ID); err != nil || cand != approval.Head {
-			t.Fatalf("failed takeover must not change the saved progress: tip=%q cand=%q err=%v", tip, cand, err)
-		}
-		if pend := rrPendingEntries(t, oldRuntime); len(pend) == 0 || !unconfirmed[missingDigest] {
-			t.Fatalf("failed takeover must not touch the old machine's spool: %+v", pend)
+	jobs, results = newCap.snapshot()
+	if len(jobs) != 1 || jobs[0].Claim == "" || jobs[0].Claim == oldJob.Claim {
+		t.Fatalf("reclaiming claims = %+v, want one fresh claim (serve error: %v)", jobs, serveErr)
+	}
+	if len(results) != 1 {
+		t.Fatalf("takeover Team results = %d, want 1 (serve error: %v)", len(results), serveErr)
+	}
+	missingJob := jobs[0]
+	missingResult := results[0]
+	if missingResult.Status != "failed" {
+		t.Fatalf("takeover without the original must fail explicitly, got %+v", missingResult)
+	}
+	if missingJob.Recovery == nil || missingJob.Recovery.Head != approval.Head {
+		t.Fatalf("takeover job did not carry the verified recovery for approval %s: %+v", shortDigestText(approval.Head), missingJob.Recovery)
+	}
+	if err := missingJob.Recovery.Valid(); err != nil {
+		t.Fatalf("takeover recovery block is malformed: %v", err)
+	}
+	if !reflect.DeepEqual(missingJob.Recovery.Missing, approval.Basis.Pending) {
+		t.Fatalf("takeover recovery Missing = %+v, want the full approval-time unconfirmed snapshot %+v",
+			missingJob.Recovery.Missing, approval.Basis.Pending)
+	}
+	if !rrHasOriginalDigest(missingJob.Recovery.Missing, missingDigest) || !rrHasReviewItem(missingJob.Recovery.Missing) {
+		t.Fatalf("takeover recovery Missing omits the blocked original or review evidence: %+v", missingJob.Recovery.Missing)
+	}
+	if missingResult.RetryAt.IsZero() || !missingResult.RetryAt.After(serveStart) || missingResult.RetryAt.After(serveEnd.Add(time.Minute)) {
+		t.Fatalf("failed recovery RetryAt = %v, want a positive retry moment from this run (%v..%v)", missingResult.RetryAt, serveStart, serveEnd)
+	}
+	if !strings.Contains(strings.ToLower(missingResult.Summary), "missing") {
+		t.Fatalf("failed recovery summary does not name missing evidence: %q", missingResult.Summary)
+	}
+	for _, it := range approval.Basis.Pending {
+		if !rrSummaryNamesItem(missingResult.Summary, it) {
+			t.Fatalf("failed recovery summary does not name missing item %+v: %q", it, missingResult.Summary)
 		}
 	}
-	// ---- Old machine: complete the archive from its durable spool and
-	// resume the delivery on the original round. ----
+	wait, _ := rrReadDecision(t, pr.Path, issue.ID)
+	if wait.Wait == nil || wait.Wait.Kind != "model" || wait.Wait.Count < 1 || wait.Hold != "" {
+		t.Fatalf("failed recovery did not arm the automatic model backoff: %+v", wait.Wait)
+	}
+	if !wait.Wait.Next.After(missingResult.RetryAt) || wait.Wait.Next.Sub(missingResult.RetryAt) > time.Minute {
+		t.Fatalf("persisted wait Next=%v does not follow failed RetryAt=%v", wait.Wait.Next, missingResult.RetryAt)
+	}
+	reasonNamed := false
+	for _, it := range approval.Basis.Pending {
+		if rrSummaryNamesItem(wait.Wait.Reason, it) {
+			reasonNamed = true
+			break
+		}
+	}
+	if !reasonNamed {
+		t.Fatalf("persisted wait reason names none of the missing evidence: %q", wait.Wait.Reason)
+	}
+	if got := rrReviewHistory(t, httpd2.URL, pr.Name, issue.ID); len(got) != 1 || !reflect.DeepEqual(got[0], approval) {
+		t.Fatalf("takeover without the original must not re-review: history = %+v, want unchanged %+v", got, approval)
+	}
+	if n := rrMarkerLines(t, newRuntime, "reviewer-calls"); n != 0 {
+		t.Fatalf("takeover without the original invoked the Reviewer %d times, want 0", n)
+	}
+	if n := rrMarkerLines(t, newRuntime, "check-runs"); n != 0 {
+		t.Fatalf("takeover without the original ran the project check %d times, want 0", n)
+	}
+	if closed, err := host2.Get(ctx, issue.ID); err != nil || closed.Closed {
+		t.Fatalf("takeover without the original must not deliver: closed=%+v err=%v", closed, err)
+	}
+	if _, err := rrGitOut(pr.Path, "show", "main:feature.txt"); err == nil {
+		t.Fatal("takeover without the original must not publish feature.txt to the target branch")
+	}
+	if tip, cand, err := rrProgressCandidate(pr.Path, issue.ID); err != nil || cand != approval.Head {
+		t.Fatalf("failed takeover must not change the saved progress: tip=%q cand=%q err=%v", tip, cand, err)
+	}
+	// Re-read the old machine's spool now: a failed takeover must leave every
+	// bound entry exactly as it was, including the blocked original.
+	takeoverPending := rrPendingEntries(t, oldRuntime)
+	if !reflect.DeepEqual(takeoverPending, stageAPending) {
+		t.Fatalf("failed takeover changed the old machine's spool:\n got %+v\nwant %+v", takeoverPending, stageAPending)
+	}
+	if got := rrArchivedOriginal(t, archive, missingDigest); got != "" {
+		t.Fatalf("the replacement machine must not archive the missing original: %s", got)
+	}
+
+	// ---- Old machine: complete the archive from the durable spool. The real
+	// persisted backoff still gates the claim during the first pass; only the
+	// surviving pending events upload, and already-confirmed events stay put. ----
 	rrExpireLease(t, archive, missingJob.Claim)
-	desk3, host3 := rrOpen(t, pr, archive)
+	gate.unblock()
 	var httpd3 *httptest.Server
-	serveResume := func() *httptest.Server {
+	var desk3 *server.Server
+	var host3 p.Host
+	openResume := func() string {
 		if httpd3 != nil {
 			httpd3.Close()
 		}
 		desk3, host3 = rrOpen(t, pr, archive)
+		served := desk3.Handler("secret", "admin", "test", http.NotFoundHandler())
 		httpd3 = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/api/v1/exec/artifact" && !artifactGate(w, r) {
+			if r.Method == http.MethodPut && r.URL.Path == "/api/v1/exec/artifact" && r.URL.Query().Get("kind") == p.OriginalKind {
+				gate.serve(w, r, served)
 				return
 			}
-			desk3.Handler("secret", "admin", "test", http.NotFoundHandler()).ServeHTTP(w, r)
+			served.ServeHTTP(w, r)
 		}))
-		return httpd3
+		return httpd3.URL
 	}
-	httpd3 = serveResume()
-	defer func() { httpd3.Close() }()
-	blocking.Store(false)
+	defer func() {
+		if httpd3 != nil {
+			httpd3.Close()
+		}
+	}()
 	resumeCap := &rrCapture{}
-	resumeCtx, cancelResume := context.WithTimeout(ctx, 120*time.Second)
-	defer cancelResume()
 	resumeCfg := node.Config{
-		Name: "review-recovery-original-resume", Server: httpd3.URL, Runtime: oldRuntime,
+		Name: "review-recovery-original-resume", Runtime: oldRuntime,
 		Capacity: 1, PollSeconds: 1, Models: rrModels(t, t.TempDir(), true),
 	}
-	// The first pass completes the archive: the startup drain re-sends the
-	// surviving spool entries under their original event IDs, which briefly
-	// re-activates the old lease on the live Server. The reclaim pass then
-	// runs against a fresh Server read, where the expired lease is reclaimable.
-	if err := node.Serve(resumeCtx, resumeCfg, "secret", "", true, resumeCap.run); err != nil {
-		t.Fatalf("resuming runner failed: %v", err)
+	resumeCfg.Server = openResume()
+	if err := node.Serve(ctx, resumeCfg, "secret", "", true, resumeCap.run); err != nil {
+		t.Fatalf("archive-completion pass failed: %v", err)
 	}
-	jobs, results := resumeCap.snapshot()
-	if len(jobs) == 0 {
-		rrExpireLease(t, archive, oldJob.Claim)
-		rrExpireLease(t, archive, missingJob.Claim)
-		resumeCfg.Server = serveResume().URL
-		for pass := 0; len(jobs) == 0 && pass < 3 && resumeCtx.Err() == nil; pass++ {
-			if err := node.Serve(resumeCtx, resumeCfg, "secret", "", true, resumeCap.run); err != nil {
-				t.Fatalf("resuming runner failed: %v", err)
+	jobs, results = resumeCap.snapshot()
+	if len(jobs) != 0 || len(results) != 0 {
+		t.Fatalf("the persisted backoff did not gate the claim while archive completed: jobs=%+v results=%+v", jobs, results)
+	}
+	leftAfterDrain := rrPendingEntries(t, oldRuntime)
+	for _, it := range approval.Basis.Pending {
+		if !rrEvidenceItemConfirmed(t, archive, pr.Name, issue.ID, it) {
+			t.Fatalf("archive-completion pass left approval evidence unconfirmed %+v; remaining spool=%+v", it, leftAfterDrain)
+		}
+		if it.Kind == p.OriginalKind {
+			for _, e := range leftAfterDrain {
+				if e.Digest == it.Digest {
+					t.Fatalf("approval pending original %+v is still pending in the spool after archive completion", it)
+				}
 			}
-			jobs, results = resumeCap.snapshot()
 		}
 	}
+	afterDrain := gate.snapshot()
+	for key, n := range stageA.Successes {
+		if n > 0 && afterDrain.Attempts[key] != stageA.Attempts[key] {
+			t.Fatalf("confirmed original event %q was re-sent during archive completion (attempts %d -> %d)",
+				key, stageA.Attempts[key], afterDrain.Attempts[key])
+		}
+	}
+	for _, it := range approval.Basis.Pending {
+		if it.Kind != p.OriginalKind {
+			continue
+		}
+		matched := false
+		for _, e := range stageAPending {
+			if p.ArchiveEventID(oldJob.Claim, e.Event) == it.Event && e.Digest == it.Digest {
+				matched = true
+				key := rrUploadKey(e.Event, e.Digest)
+				if afterDrain.Successes[key] != 1 {
+					t.Fatalf("approval pending original event %s (digest %s) confirmed %d times during archive completion, want 1",
+						e.Event, shortDigestText(e.Digest), afterDrain.Successes[key])
+				}
+			}
+		}
+		if !matched {
+			t.Fatalf("approval pending original %+v no longer matches a surviving spool entry", it)
+		}
+	}
+	if still, _ := rrReadDecision(t, pr.Path, issue.ID); still.Wait == nil {
+		t.Fatal("the wait cleared before it was due; the archive pass did not exercise the persisted backoff")
+	}
+	if got := rrReviewHistory(t, resumeCfg.Server, pr.Name, issue.ID); len(got) != 1 || !reflect.DeepEqual(got[0], approval) {
+		t.Fatalf("archive completion changed review history: %+v", got)
+	}
+	if closed, err := host3.Get(ctx, issue.ID); err != nil || closed.Closed {
+		t.Fatalf("archive completion must not deliver before the backoff is due: closed=%+v err=%v", closed, err)
+	}
+
+	// The persisted wait reaches its due moment: the next claim re-verifies
+	// the recovered archive and delivers the recorded approval unchanged.
+	expired := rrExpireWait(t, pr.Path, issue.ID)
+	if expired.Kind != "model" {
+		t.Fatalf("persisted wait kind = %q, want model", expired.Kind)
+	}
+	resumeCfg.Server = openResume()
+	if err := node.Serve(ctx, resumeCfg, "secret", "", true, resumeCap.run); err != nil {
+		t.Fatalf("resuming delivery failed: %v", err)
+	}
+	jobs, results = resumeCap.snapshot()
 	if len(jobs) != 1 || jobs[0].Claim == "" || jobs[0].Claim == oldJob.Claim || jobs[0].Claim == missingJob.Claim {
 		t.Fatalf("resuming claims = %+v, want one fresh claim", jobs)
 	}
-	resumeJob := jobs[0]
 	if len(results) != 1 {
 		t.Fatalf("resuming Team results = %d, want 1", len(results))
 	}
+	resumeJob := jobs[0]
 	result := results[0]
 	if result.Status != "ready" || result.Head != approval.Head {
 		t.Fatalf("resumed delivery did not deliver the recorded candidate: %+v", result)
 	}
-	// The original round and its check survive: no re-review, no repeated
-	// check, no new review round, no second archive of the original.
-	if result.Review.Round != 1 || result.Review.Head != approval.Head || result.Review.Decision != "approve" {
-		t.Fatalf("resumed result did not reuse the original approval round: %+v", result.Review)
-	}
 	if resumeJob.Recovery == nil || resumeJob.Recovery.Head != approval.Head || len(resumeJob.Recovery.Missing) != 0 {
-		t.Fatalf("pending joint verification: resuming job must carry the recovery with nothing missing: %+v", resumeJob.Recovery)
+		t.Fatalf("resuming job must carry the recovery with nothing missing: %+v", resumeJob.Recovery)
+	}
+	if !reflect.DeepEqual(result.Review, approval) {
+		t.Fatalf("resumed result did not reuse the original approval round: got %+v want %+v", result.Review, approval)
 	}
 	if n := rrMarkerLines(t, oldRuntime, "reviewer-calls"); n != 1 {
 		t.Fatalf("Reviewer invoked %d times across interruption and resume, want 1 (no duplicate review)", n)
@@ -415,28 +802,58 @@ func TestE2EReviewRecoveryMissingOriginalBlocksDelivery(t *testing.T) {
 	if n := rrMarkerLines(t, oldRuntime, "check-runs"); n != 1 {
 		t.Fatalf("project check ran %d times across interruption and resume, want 1 (reuse verified checks)", n)
 	}
-	if got := rrReviewHistory(t, httpd3.URL, pr.Name, issue.ID); len(got) != 1 || !reflect.DeepEqual(got[0], approval) {
+	if got := rrReviewHistory(t, resumeCfg.Server, pr.Name, issue.ID); len(got) != 1 || !reflect.DeepEqual(got[0], approval) {
 		t.Fatalf("review history after resumed delivery = %+v, want unchanged original approval %+v", got, approval)
 	}
-	putMu.Lock()
-	var unconfirmedOK, missingOK, missingAttempts int
-	for d := range unconfirmed {
-		if putOK[d] == 0 {
-			t.Logf("original %s still unconfirmed after resume", shortDigestText(d))
-		} else {
-			unconfirmedOK++
+	finalGate := gate.snapshot()
+	for key, n := range stageA.Successes {
+		if n > 0 && finalGate.Attempts[key] != stageA.Attempts[key] {
+			t.Fatalf("confirmed original event %q was re-sent during recovery (attempts %d -> %d)",
+				key, stageA.Attempts[key], finalGate.Attempts[key])
 		}
 	}
-	missingOK, missingAttempts = putOK[missingDigest], putAttempts[missingDigest]
-	putMu.Unlock()
-	if unconfirmedOK != len(unconfirmed) {
-		t.Fatalf("resumed delivery confirmed %d of %d unconfirmed originals", unconfirmedOK, len(unconfirmed))
+	for key, n := range finalGate.Successes {
+		if n != 1 {
+			t.Fatalf("original upload %q was confirmed %d times, want exactly one confirmed archive", key, n)
+		}
 	}
-	if missingOK < 1 || missingAttempts < 1 {
-		t.Fatalf("original %s archive attempts=%d successes=%d, want at least one confirmed archive (retries re-verify, never duplicate)", shortDigestText(missingDigest), missingAttempts, missingOK)
+	blockedKey := ""
+	for key := range finalGate.Successes {
+		_, digest, _ := strings.Cut(key, "\x00")
+		if digest == missingDigest {
+			blockedKey = key
+		}
 	}
-	if pend := rrPendingEntries(t, oldRuntime); len(pend) != 0 {
-		t.Fatalf("resumed delivery left unconfirmed material in the old machine's spool: %+v", pend)
+	if blockedKey == "" || finalGate.Successes[blockedKey] != 1 {
+		t.Fatalf("blocked original %s was not confirmed exactly once after recovery: %+v", shortDigestText(missingDigest), finalGate.Successes)
+	}
+	// The approval's fixed mandatory evidence and its review launch Files are
+	// confirmed; any supplementary evidence outside that ledger stays visibly
+	// pending rather than being claimed archived, and never re-sends a
+	// confirmed event.
+	for _, it := range approval.Basis.Pending {
+		if !rrEvidenceItemConfirmed(t, archive, pr.Name, issue.ID, it) {
+			t.Fatalf("resumed delivery left approval evidence unconfirmed: %+v", it)
+		}
+	}
+	finalPending := rrPendingEntries(t, oldRuntime)
+	for _, e := range finalPending {
+		if confirmedEvents[e.Event] {
+			t.Fatalf("resumed delivery re-spooled already-confirmed original event %s", e.Event)
+		}
+		if finalGate.Successes[rrUploadKey(e.Event, e.Digest)] > 0 {
+			t.Fatalf("resumed delivery left an already-confirmed original pending in the spool: %+v", e)
+		}
+	}
+	for _, it := range approval.Basis.Pending {
+		if it.Kind != p.OriginalKind {
+			continue
+		}
+		for _, e := range finalPending {
+			if e.Digest == it.Digest {
+				t.Fatalf("resumed delivery left approval pending original %+v in the spool", it)
+			}
+		}
 	}
 
 	// The Server accepted the recovered delivery on the original approval:
@@ -772,9 +1189,6 @@ func rrFake(t *testing.T, dir, name, script string) []string {
 
 func rrModels(t *testing.T, bin string, bigReviewer bool) p.Models {
 	t.Helper()
-	if bigReviewer {
-		t.Setenv("CV_BIG_TRANSCRIPT", "1")
-	}
 	lead := rrFake(t, bin, "lead", `
 in=$(mktemp "$TMPDIR/lead-in-XXXXXXXX")
 cat > "$in"
@@ -794,19 +1208,24 @@ echo call >> "$TMPDIR/worker-calls"
 echo complete > feature.txt
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_done","arguments":{"summary":"implemented feature.txt"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 `)
+	transcript := ""
+	if bigReviewer {
+		transcript = `head -c 13000000 /dev/zero | tr '\0' x`
+	}
 	reviewer := rrFake(t, bin, "reviewer", `
 cat >/dev/null
-if [ "${CV_BIG_TRANSCRIPT:-}" = 1 ]; then head -c 13000000 /dev/zero | tr '\0' x; fi
+`+transcript+`
 echo call >> "$TMPDIR/reviewer-calls"
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_approve","arguments":{"summary":"verified feature.txt","evidence":"feature.txt content is complete"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 `)
 	return p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, MaxWorkers: 2, TimeoutSeconds: 30}
 }
 
-// rrPendingEntry describes one unconfirmed spool entry: the material family
-// and content digest its durable event record carries.
+// rrPendingEntry describes one unconfirmed spool entry: the event identity,
+// material family and content digest its durable event record carries.
 type rrPendingEntry struct {
 	Path   string
+	Event  string
 	Kind   string
 	Digest string
 }
@@ -834,7 +1253,7 @@ func rrPendingEntries(t *testing.T, root string) []rrPendingEntry {
 		if err := json.Unmarshal(b, &ev); err != nil {
 			return err
 		}
-		out = append(out, rrPendingEntry{Path: path, Kind: ev.Kind, Digest: ev.To})
+		out = append(out, rrPendingEntry{Path: path, Event: ev.ID, Kind: ev.Kind, Digest: ev.To})
 		return filepath.SkipDir
 	})
 	if err != nil && !os.IsNotExist(err) {
