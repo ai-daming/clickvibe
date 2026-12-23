@@ -36,7 +36,7 @@ import {
 
 const REFRESH_MS = 10_000
 
-export default function OpsRuntime({ lockedProject, project }: OpsViewProps) {
+export default function OpsRuntime({ lockedProject, project, onOpenIssue }: OpsViewProps) {
   const title = lockedProject ? '合并队列' : '运行态'
   const [status, setStatus] = useState<StatusResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -142,11 +142,20 @@ export default function OpsRuntime({ lockedProject, project }: OpsViewProps) {
       {status && (lockedProject ? (
         <>
           <ProjectQueue project={selected} projectName={project}>
-            {selected && <QueueRows entries={selected.queue} />}
+            {selected && (
+              <QueueRows
+                projectName={selected.name}
+                entries={selected.queue}
+                onOpenIssue={onOpenIssue}
+              />
+            )}
           </ProjectQueue>
           <p className="text-xs text-inkMuted" data-testid="runtime-meta">{meta}</p>
+          <p className="text-xs text-inkMuted" data-testid="runtime-queue-note">
+            队列只表示当前合并顺序；已批准、等待合并、实际合入和平台回执请在来源工单的交付记录中核对，队列中没有记录不等于已合入。
+          </p>
         </>
-      ) : <RuntimeData status={status} />)}
+      ) : <RuntimeData status={status} onOpenIssue={onOpenIssue} />)}
     </section>
   )
 }
@@ -172,14 +181,20 @@ function Badge({ children, tone }: { children: string; tone?: 'ok' | 'off' | 'wa
   return <span className={`rounded-full px-2 py-0.5 text-xs ${cls}`}>{children}</span>
 }
 
-function RuntimeData({ status }: { status: StatusResponse }) {
+function RuntimeData({
+  status,
+  onOpenIssue,
+}: {
+  status: StatusResponse
+  onOpenIssue: OpsViewProps['onOpenIssue']
+}) {
   return (
     <div className="space-y-5" data-testid="runtime-data">
       <p className="text-sm font-medium" data-testid="runtime-summary">
         {summaryLine(status.runners)}
       </p>
       <RunnerTeamSection runners={status.runners} teams={status.teams} />
-      <ProjectSection projects={status.projects} />
+      <ProjectSection projects={status.projects} onOpenIssue={onOpenIssue} />
       <ChannelSection channels={status.channels} />
       <AuditPreservationSection audit={status.audit_preservation} />
     </div>
@@ -405,7 +420,13 @@ function TeamCard({ team: tm }: { team: TeamStatusView }) {
   )
 }
 
-function ProjectSection({ projects }: { projects: ProjectStatusView[] }) {
+function ProjectSection({
+  projects,
+  onOpenIssue,
+}: {
+  projects: ProjectStatusView[]
+  onOpenIssue: OpsViewProps['onOpenIssue']
+}) {
   return (
     <section aria-label="项目与合并队列" className="space-y-2">
       <h3 className="text-sm font-semibold">项目与合并队列</h3>
@@ -415,7 +436,11 @@ function ProjectSection({ projects }: { projects: ProjectStatusView[] }) {
         <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,16rem),1fr))] items-start gap-3">
           {projects.map((project) => (
             <RuntimeProjectCard key={project.name} project={project}>
-              <QueueRows entries={project.queue} />
+              <QueueRows
+                projectName={project.name}
+                entries={project.queue}
+                onOpenIssue={onOpenIssue}
+              />
             </RuntimeProjectCard>
           ))}
         </div>
@@ -424,13 +449,37 @@ function ProjectSection({ projects }: { projects: ProjectStatusView[] }) {
   )
 }
 
-function QueueRows({ entries }: { entries: QueueEntryView[] }) {
+function QueueRows({
+  projectName,
+  entries,
+  onOpenIssue,
+}: {
+  projectName: string
+  entries: QueueEntryView[]
+  onOpenIssue: OpsViewProps['onOpenIssue']
+}) {
   return entries.map((entry, index) => (
-    <QueueRow key={`${entry.issue}-${index}`} entry={entry} position={index + 1} />
+    <QueueRow
+      key={`${entry.issue}-${index}`}
+      projectName={projectName}
+      entry={entry}
+      position={index + 1}
+      onOpenIssue={onOpenIssue}
+    />
   ))
 }
 
-function QueueRow({ entry, position }: { entry: QueueEntryView; position: number }) {
+function QueueRow({
+  projectName,
+  entry,
+  position,
+  onOpenIssue,
+}: {
+  projectName: string
+  entry: QueueEntryView
+  position: number
+  onOpenIssue: OpsViewProps['onOpenIssue']
+}) {
   const wait = entry.wait
   const ciWait = !!wait && wait.kind === 'checks' && !wait.fault
   const stage = ciWait ? 'checks' : entry.stage
@@ -444,16 +493,35 @@ function QueueRow({ entry, position }: { entry: QueueEntryView; position: number
     if (wait.reason) waitDetail += ` · 原因：${wait.reason}`
   }
   return (
-    <div data-testid="runtime-queue-row" className="rounded-md bg-surface p-2 text-xs">
+    <div
+      data-testid="runtime-queue-row"
+      data-project={projectName}
+      data-issue={entry.issue}
+      className="min-w-0 rounded-md bg-surface p-2 text-xs"
+    >
       <div className="flex flex-wrap items-center gap-1.5">
-        <span className="text-inkMuted">第 {position} 位</span>
-        <code className="break-all">#{entry.issue}</code>
+        <span className="shrink-0 text-inkMuted">第 {position} 位</span>
+        <button
+          type="button"
+          onClick={() => onOpenIssue(projectName, entry.issue)}
+          aria-label={`打开工单 ${projectName} #${entry.issue}`}
+          title={`打开工单 ${projectName} #${entry.issue}`}
+          data-testid={`queue-open-issue-${entry.issue}`}
+          className="inline-flex shrink-0 items-center rounded-md border border-line px-2 py-0.5 font-mono text-xs text-accent hover:bg-accentSoft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+        >
+          #{entry.issue}
+        </button>
         <Badge>{knownName(STAGE_NAMES, stage)}</Badge>
-        <span className="text-inkMuted">连续失败 {entry.drifts} 次</span>
-        {entry.note && <span className="break-words">说明：{entry.note}</span>}
+        <span className="shrink-0 text-inkMuted">连续失败 {entry.drifts} 次</span>
+        {entry.note && <span className="min-w-0 break-words">说明：{entry.note}</span>}
       </div>
       {waitDetail && (
-        <div className={ciWait ? 'mt-1 text-inkMuted' : 'mt-1 text-danger'}>{waitDetail}</div>
+        <div
+          data-testid="runtime-queue-wait"
+          className={`mt-1 min-w-0 break-words ${ciWait ? 'text-inkMuted' : 'text-danger'}`}
+        >
+          {waitDetail}
+        </div>
       )}
     </div>
   )
