@@ -1079,4 +1079,202 @@ describe('Workspace issue body decision recovery across workbench switches', () 
     expect(second).toMatchObject({ project: 'demo', issue: '42', accept: true, digest: 'pD' })
     expect(second.request_id).not.toBe(requestId)
   })
+
+  // #838 F4: when /api/items keeps returning the old p9 list snapshot while
+  // this ticket's detail returns the replacement p10, the page must show the
+  // detail the user is confirming against and only ever submit p10 afterwards.
+  it('shows detail p10 before confirmation, keeps the original p9 request, then submits only p10', async () => {
+    const old = ticket('demo', '42', { proposal: proposalOf('p9', '旧提案正文') })
+    const fresh = ticket('demo', '42', {
+      issue: { id: '42', title: '详情新标题', body: '详情新正文' },
+      proposal: proposalOf('p10', '新提案正文'),
+    })
+    let afterWrite = false
+    let calls = 0
+    const s = workbench({
+      convs: [makeConv({ id: 'c42', issue_id: '42' })],
+      items: [old],
+      discussion: (project, issue) => project === 'demo' && issue === '42'
+        ? { item: afterWrite ? fresh : old, messages: [] }
+        : { messages: [] },
+      onBody: () => {
+        calls += 1
+        if (calls === 1) {
+          afterWrite = true
+          throw new TypeError('Failed to fetch')
+        }
+        return jsonResponse({ ok: true })
+      },
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+    await openBody(user, /#42 demo 工单 42/, '#42 demo 工单 42')
+    expect(panelElement()).toHaveTextContent('旧提案正文')
+
+    const readsBefore = s.readsOf('demo', '42')
+    await user.click(panel().getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(s.postsOf('demo', '42')).toHaveLength(1))
+    const first = s.postsOf('demo', '42')[0]
+    expect(first).toMatchObject({ project: 'demo', issue: '42', accept: true, digest: 'p9' })
+    const requestId = String(first.request_id)
+    await vi.waitFor(() => expect(s.readsOf('demo', '42')).toBeGreaterThan(readsBefore))
+    await vi.waitFor(() => expect(statusBox()).toHaveTextContent('结果未确认'))
+    expect(statusBox()).toHaveTextContent('原操作：采纳修改')
+    expect(statusBox()).toHaveTextContent(`请求 ID ${requestId}`)
+
+    // The visible title, body and proposal match the fresh detail rather than
+    // the stale /api/items snapshot.
+    await vi.waitFor(() => expect(panelElement()).toHaveTextContent('详情新标题'))
+    expect(panelElement()).toHaveTextContent('详情新正文')
+    expect(panelElement()).toHaveTextContent('新提案正文')
+    expect(panelElement()).toHaveTextContent('原因 p10')
+    expect(panelElement()).not.toHaveTextContent('旧提案正文')
+    expect(panelElement()).not.toHaveTextContent('demo 工单 42 现行正文')
+    expect(statusBox()).toHaveTextContent(`请求 ID ${requestId}`)
+    expect(status().getByRole('button', { name: '已核对，允许重新决定' })).toBeEnabled()
+    expectDecisionsLocked(s, 'demo', '42')
+
+    await user.click(status().getByRole('button', { name: '已核对，允许重新决定' }))
+    await user.click(panel().getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(s.postsOf('demo', '42')).toHaveLength(2))
+    const posts = s.postsOf('demo', '42')
+    expect(posts.map((p) => p.digest)).toEqual(['p9', 'p10'])
+    expect(posts[1]).toMatchObject({ project: 'demo', issue: '42', accept: true, digest: 'p10' })
+    expect(posts[1].request_id).not.toBe(requestId)
+  })
+
+  // #838 F4: a detail that already processed the write and has no proposal
+  // must be shown with no decision entry, never the stale list p9.
+  it('shows a processed body without a proposal from detail and never resends stale p9', async () => {
+    const old = ticket('demo', '42', { proposal: proposalOf('p9', '旧提案正文') })
+    const processed = ticket('demo', '42', {
+      status: 'running',
+      issue: { id: '42', title: '已处理新标题', body: '已处理新版正文' },
+      proposal: undefined,
+    })
+    let afterWrite = false
+    let calls = 0
+    const s = workbench({
+      convs: [makeConv({ id: 'c42', issue_id: '42' })],
+      items: [old],
+      discussion: (project, issue) => project === 'demo' && issue === '42'
+        ? { item: afterWrite ? processed : old, messages: [] }
+        : { messages: [] },
+      onBody: () => {
+        calls += 1
+        if (calls === 1) {
+          afterWrite = true
+          throw new TypeError('Failed to fetch')
+        }
+        return jsonResponse({ ok: true })
+      },
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+    await openBody(user, /#42 demo 工单 42/, '#42 demo 工单 42')
+
+    const readsBefore = s.readsOf('demo', '42')
+    await user.click(panel().getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(s.postsOf('demo', '42')).toHaveLength(1))
+    const first = s.postsOf('demo', '42')[0]
+    expect(first).toMatchObject({ project: 'demo', issue: '42', accept: true, digest: 'p9' })
+    const requestId = String(first.request_id)
+    await vi.waitFor(() => expect(s.readsOf('demo', '42')).toBeGreaterThan(readsBefore))
+    await vi.waitFor(() => expect(statusBox()).toHaveTextContent('结果未确认'))
+
+    await vi.waitFor(() => expect(panelElement()).toHaveTextContent('已处理新标题'))
+    expect(panelElement()).toHaveTextContent('已处理新版正文')
+    expect(within(panelElement()).queryByTestId('decision-proposal')).toBeNull()
+    expect(within(panelElement()).queryByRole('button', { name: '采纳修改' })).toBeNull()
+    expect(within(panelElement()).queryByRole('button', { name: '拒绝修改' })).toBeNull()
+    expect(panelElement()).not.toHaveTextContent('旧提案正文')
+    expect(statusBox()).toHaveTextContent('原操作：采纳修改')
+    expect(statusBox()).toHaveTextContent(`请求 ID ${requestId}`)
+    expect(status().getByRole('button', { name: '已核对，允许重新决定' })).toBeEnabled()
+
+    await user.click(status().getByRole('button', { name: '已核对，允许重新决定' }))
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
+    expect(s.postsOf('demo', '42')).toHaveLength(1)
+    expect(within(panelElement()).queryByTestId('decision-proposal')).toBeNull()
+    expect(within(panelElement()).queryByRole('button', { name: '采纳修改' })).toBeNull()
+    expect(within(panelElement()).queryByRole('button', { name: '拒绝修改' })).toBeNull()
+  })
+
+  // #838 F3: after fresh detail p10 was read, leaving before confirmation
+  // and returning to a comments-only detail must not let the stale /api/items
+  // p9 be resent as a new request.
+  it('does not resend stale list p9 when returning to a comments-only detail before confirmation', async () => {
+    const old = ticket('demo', '42', { proposal: proposalOf('p9', '旧提案正文') })
+    const fresh = ticket('demo', '42', {
+      issue: { id: '42', title: '已读到的新标题', body: '已读到的新正文' },
+      proposal: proposalOf('p10', '新提案正文'),
+    })
+    const d43 = ticket('demo', '43', { proposal: proposalOf('p43', '43 提案正文') })
+    let phase: 'old' | 'fresh' | 'commentsOnly' = 'old'
+    let calls = 0
+    const s = workbench({
+      convs: [
+        makeConv({ id: 'c42', issue_id: '42' }),
+        makeConv({ id: 'c43', issue_id: '43' }),
+      ],
+      items: [old, d43],
+      discussion: (project, issue) => {
+        if (project === 'demo' && issue === '42') {
+          if (phase === 'commentsOnly') {
+            return { messages: [{ at: '', role: 'lead', text: '返回后仅返回评论' }] }
+          }
+          return { item: phase === 'fresh' ? fresh : old, messages: [] }
+        }
+        if (project === 'demo' && issue === '43') return { item: d43, messages: [] }
+        return { messages: [] }
+      },
+      onBody: () => {
+        calls += 1
+        if (calls === 1) {
+          phase = 'fresh'
+          throw new TypeError('Failed to fetch')
+        }
+        return jsonResponse({ ok: true })
+      },
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+    await openBody(user, /#42 demo 工单 42/, '#42 demo 工单 42')
+
+    const readsBefore = s.readsOf('demo', '42')
+    await user.click(panel().getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(s.postsOf('demo', '42')).toHaveLength(1))
+    const first = s.postsOf('demo', '42')[0]
+    expect(first).toMatchObject({ project: 'demo', issue: '42', accept: true, digest: 'p9' })
+    const requestId = String(first.request_id)
+    await vi.waitFor(() => expect(s.readsOf('demo', '42')).toBeGreaterThan(readsBefore))
+    await vi.waitFor(() => expect(statusBox()).toHaveTextContent(`请求 ID ${requestId}`))
+    // The post-write detail read returned fresh p10 and enables confirmation;
+    // the user leaves before confirming.
+    await vi.waitFor(() => expect(status().getByRole('button', { name: '已核对，允许重新决定' })).toBeEnabled())
+
+    await openBody(user, /#43 demo 工单 43/, '#43 demo 工单 43')
+    phase = 'commentsOnly'
+    const readsBeforeReturn = s.readsOf('demo', '42')
+    await openBody(user, /#42 demo 工单 42/, '#42 demo 工单 42')
+    await vi.waitFor(() => expect(s.readsOf('demo', '42')).toBeGreaterThan(readsBeforeReturn))
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
+
+    expect(statusBox()).toHaveTextContent('结果未确认')
+    expect(statusBox()).toHaveTextContent('原操作：采纳修改')
+    expect(statusBox()).toHaveTextContent(`请求 ID ${requestId}`)
+
+    // Take every enabled confirmation/decision path still offered; only p10
+    // (or no decision entry) is allowed, never another POST of p9.
+    const confirm = status().queryByRole('button', { name: '已核对，允许重新决定' })
+    if (confirm && !(confirm as HTMLButtonElement).disabled) await user.click(confirm)
+    const accept = panel().queryByRole('button', { name: '采纳修改' })
+    if (accept && !(accept as HTMLButtonElement).disabled) await user.click(accept)
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)) })
+
+    const posts = s.postsOf('demo', '42')
+    expect(posts.filter((p) => p.digest === 'p9')).toHaveLength(1)
+    for (const post of posts.slice(1)) expect(post.digest).toBe('p10')
+    expect(posts.length).toBeLessThanOrEqual(2)
+  })
 })
