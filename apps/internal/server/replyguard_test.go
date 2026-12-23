@@ -13,6 +13,7 @@ import (
 // idempotently without writing again and without clearing a new round's
 // question. The audit keeps one accepted record.
 func TestWebReplyReplaySameRequestIsIdempotent(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, _ := ready(t, s)
@@ -76,6 +77,7 @@ func TestWebReplyReplaySameRequestIsIdempotent(t *testing.T) {
 // silent write; a reply comment present while the hold it answered is still
 // set means the original action never finished, so the retry conflicts too.
 func TestWebReplyReplayConflictsOnMismatchedTextOrUnfinishedHold(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, _ := ready(t, s)
@@ -129,6 +131,7 @@ func TestWebReplyReplayConflictsOnMismatchedTextOrUnfinishedHold(t *testing.T) {
 // caller learns a recognizable 503-class error with a sanitized cause and
 // nothing is written.
 func TestWebReplyReplayUnknownOnReadFailure(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, _ := ready(t, s)
@@ -163,6 +166,7 @@ func TestWebReplyReplayUnknownOnReadFailure(t *testing.T) {
 // A stale expected status on a Web reply is a state conflict the console
 // resolves by refreshing, not a generic refusal.
 func TestWebReplyStaleExpectedStatusConflicts(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	j, _ := ready(t, s)

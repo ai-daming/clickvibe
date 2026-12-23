@@ -77,6 +77,7 @@ func ev646NDJSON(t *testing.T, rec *httptest.ResponseRecorder) []p.Event {
 // filter asking for it, and a cursor cannot be replayed under another
 // filter.
 func TestEvidence646LogFiltersExactAndSharedWithExport(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	j, _ := ready(t, s)
 	project, issue, claim := pr.Name, j.Issue.ID, j.Claim
@@ -305,6 +306,7 @@ func ev646GetUnauthed(t *testing.T, h http.Handler, path string) *httptest.Respo
 // cited Team original is readable through the existing authenticated
 // journal/artifact routes with verified bytes.
 func TestEvidence646UsageDrilldownToArchivedOriginals(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	j, _ := ready(t, s)
 	ctx := t.Context()
@@ -432,6 +434,7 @@ func TestEvidence646UsageDrilldownToArchivedOriginals(t *testing.T) {
 // the owner-only archive read supports exact key filtering inside the same
 // scope and never crosses conversations.
 func TestEvidence646IntakeUsageAndOwnerArchiveKey(t *testing.T) {
+	t.Parallel()
 	s := intakeEnvFor(t)
 	ctx := t.Context()
 	scope := intakeScope("conv-usage-646")
@@ -516,6 +519,7 @@ func TestEvidence646IntakeUsageAndOwnerArchiveKey(t *testing.T) {
 // without leaking protected diff bytes or credentials, and leaves both
 // absent (never fabricated zero) for records that never stored them.
 func TestEvidence646CollaborationApprovalAndWait(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	ctx := t.Context()
 	head, base := sha('a'), sha('b')

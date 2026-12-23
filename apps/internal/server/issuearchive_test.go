@@ -121,6 +121,7 @@ func authoredEvents(es []p.Event) []p.Event {
 // A merged, closed delivery with no pending state marks the real end; an
 // active, paused or undelivered issue is never marked.
 func TestIssueEndMarkProtection(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	finishIssue(t, s, f)
 	if _, ok := s.readIssueEnd("demo", "opaque"); !ok {
@@ -161,6 +162,7 @@ func TestIssueEndMarkProtection(t *testing.T) {
 // deduped without any further write, a same-ID different-content replay is
 // a conflict.
 func TestIssueArchiveCompression(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	e := logEvent(t, s, j.Claim, "e1", "done", "result", seed.head)
@@ -217,6 +219,7 @@ func TestIssueArchiveCompression(t *testing.T) {
 // delivered issue title, a rebuildable summary joins the record, and
 // conflict detection survives on the fingerprints.
 func TestIssueArchiveCompaction(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	logEvent(t, s, j.Claim, "e1", "done", "final result", seed.head)
@@ -270,6 +273,7 @@ func TestIssueArchiveCompaction(t *testing.T) {
 // A late supplement after compaction lands online, the next sweep merges
 // it into the archive, and the merged query never crosses projects.
 func TestIssueArchiveLateSupplement(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	logEvent(t, s, j.Claim, "e1", "done", "final result", seed.head)
@@ -323,6 +327,7 @@ func TestIssueArchiveLateSupplement(t *testing.T) {
 // next sweep recognizes it as a replay of the archived record, deletes
 // exactly that copy and never duplicates the event.
 func TestIssueArchiveSourceReclaimInterrupted(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	logEvent(t, s, j.Claim, "e1", "done", "result", seed.head)
@@ -359,6 +364,7 @@ func TestIssueArchiveSourceReclaimInterrupted(t *testing.T) {
 // the phase reports corruption, queries fail loudly and the late event
 // stays online for the next healthy round.
 func TestIssueArchiveCRCTailCorruption(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	logEvent(t, s, j.Claim, "e1", "done", "final result")
@@ -409,6 +415,7 @@ func TestIssueArchiveCRCTailCorruption(t *testing.T) {
 // issue's data: the scoped query refuses it, the unscoped search never
 // returns it for the wrong project and the sweep stops for the issue.
 func TestIssueArchiveWrongScope(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	logEvent(t, s, j.Claim, "e1", "done", "final result")
@@ -455,6 +462,7 @@ func TestIssueArchiveWrongScope(t *testing.T) {
 // archival before anything is reclaimed: the mark is cleared and the
 // online record stays untouched.
 func TestIssueArchiveExternalReopen(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	logEvent(t, s, j.Claim, "e1", "done", "final result")
@@ -478,6 +486,7 @@ func TestIssueArchiveExternalReopen(t *testing.T) {
 // A legacy end mark without a time keeps the issue protected for the full
 // window from the first trusted confirmation, which the sweep stamps once.
 func TestIssueArchiveLegacyMarkNoTime(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	logEvent(t, s, j.Claim, "e1", "done", "final result")
@@ -506,6 +515,7 @@ func TestIssueArchiveLegacyMarkNoTime(t *testing.T) {
 // The automatic trigger runs on the server's own lifecycle: it archives
 // without any click or new log, and the goroutine ends with the context.
 func TestIssueArchiveLifecycleTrigger(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	logEvent(t, s, j.Claim, "e1", "done", "final result")
@@ -541,6 +551,7 @@ func TestIssueArchiveLifecycleTrigger(t *testing.T) {
 // Concurrent audits and queries under the archive lock never corrupt the
 // record or race the sweep (run with -race).
 func TestIssueArchiveConcurrentAuditAndQuery(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	for i := 0; i < 5; i++ {
@@ -635,6 +646,7 @@ func TestIssueArchiveConcurrentAuditAndQuery(t *testing.T) {
 // project's archive joins one query, filters and limits apply, and a
 // non-hosted project's archive never leaks.
 func TestIssueArchiveSearchAndExport(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	logEvent(t, s, j.Claim, "e1", "done", "unique-result-token", seed.head)
