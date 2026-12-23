@@ -313,18 +313,13 @@ type waitNote struct {
 	waitingFor []string
 }
 
-func (s *Server) wait(name, id string) string {
+// waitNote returns the whole display note under one lock, so the reason
+// text and its dependency references always come from the same write and
+// a concurrent claim update can never pair a new reason with old refs.
+func (s *Server) waitNote(name, id string) waitNote {
 	s.waitsMu.Lock()
 	defer s.waitsMu.Unlock()
-	return s.waits[hash(name, id)].text
-}
-
-// waitingFor returns the normalized dependency references the item is
-// actually waiting on, carried by the same failed-claim note as wait.
-func (s *Server) waitingFor(name, id string) []string {
-	s.waitsMu.Lock()
-	defer s.waitsMu.Unlock()
-	return s.waits[hash(name, id)].waitingFor
+	return s.waits[hash(name, id)]
 }
 
 func (s *Server) setWait(name, id, text string) {
@@ -520,7 +515,7 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		x.PR = pr
 		x.TargetBranch = s.projects[n].Base
 	}
-	wait := s.wait(n, i.ID)
+	note := s.waitNote(n, i.ID)
 	switch {
 	case i.Closed:
 		x.Status = "closed"
@@ -560,14 +555,17 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		x.WaitNext = &next
 		x.Detail = waitLine(d.Wait)
 	case d.Hold != "":
-	case wait != "":
+	case note.text != "":
 		x.Status = "blocked"
-		x.Detail = wait
 		// A dependency note only describes current waiting while the issue
 		// still admits claims: once an exclusion or required-label rule
-		// intercepts it, the block is an ordinary interception, not a wait.
+		// intercepts it, the block is an ordinary interception, not a wait,
+		// and the reason tracks the current admission facts instead of the
+		// stale claim-time dependency text. The note is read as one record,
+		// so reason and references can never disagree.
 		if admits(s.projects[n], i) {
-			x.WaitingFor = s.waitingFor(n, i.ID)
+			x.Detail = note.text
+			x.WaitingFor = note.waitingFor
 		}
 	case !admits(s.projects[n], i):
 		x.Status = "blocked"

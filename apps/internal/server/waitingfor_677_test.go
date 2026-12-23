@@ -171,6 +171,12 @@ func TestWaitingForClearsOnInterceptionAndResolvedDependency(t *testing.T) {
 	if it.WaitingFor != nil {
 		t.Fatalf("an intercepted issue is not waiting on dependencies: %v", it.WaitingFor)
 	}
+	if strings.Contains(it.Detail, "waiting for dependency") {
+		t.Fatalf("an intercepted issue keeps the stale dependency detail: %q", it.Detail)
+	}
+	if !strings.Contains(it.Detail, "clickvibe:ignore") {
+		t.Fatalf("the intercepted detail names the current admission reason: %q", it.Detail)
+	}
 
 	// Removing the interception resumes the real dependency wait.
 	f.issues[1].Labels = nil
