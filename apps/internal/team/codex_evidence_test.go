@@ -131,7 +131,7 @@ func fakeCodexEchoCLI(t *testing.T, suffix string, code int) string {
 	}
 	script := filepath.Join(dir, "codex")
 	sh := fmt.Sprintf(`#!/bin/sh
-cat
+cat >&2
 cat %q >&2
 exit %d
 `, suffixPath, code)
@@ -139,6 +139,118 @@ exit %d
 		t.Fatal(err)
 	}
 	return script
+}
+
+// TestCodexCommandEchoedStderrTailScenarios covers the stderr-echo overlay
+// round: the CLI writes the whole prompt to stderr before its own records,
+// and the bounded tail may hold only part of it. Echo recognition must
+// remove only the contiguous echo segment, keeping real errors that repeat
+// prompt wording outside it.
+func TestCodexCommandEchoedStderrTailScenarios(t *testing.T) {
+	run := func(t *testing.T, prompt, suffix string) error {
+		t.Helper()
+		script := fakeCodexEchoCLI(t, suffix, 1)
+		raw := []string{script, "exec", "-"}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		_, err := runModelCommandWithStdout(ctx, raw, raw, t.TempDir(), prompt, nil, nil, nil, nil, nil)
+		if err == nil {
+			t.Fatal("non-zero codex exit must fail")
+		}
+		return err
+	}
+
+	t.Run("echoed backticked error must not hide the real repeated timeout", func(t *testing.T) {
+		prompt := "user\n工单包含 `ERROR: workspace routing discovery timed out`\n"
+		suffix := "WARN codex_skills_extension: Operation not permitted\nERROR: workspace routing discovery timed out\n"
+		err := run(t, prompt, suffix)
+		mf, ok := modelFailureOf(err)
+		if !ok || mf.Kind != "transient" || !mf.Waitable() {
+			t.Fatalf("real timeout outside the echo must stay waitable transient, got (%+v, %v): %v", mf, ok, err)
+		}
+		msg := diagnosticShape(t, err)
+		if !strings.Contains(msg, "workspace routing discovery timed out") {
+			t.Fatalf("diagnostic lost the real timeout: %q", msg)
+		}
+		for _, unwanted := range []string{"工单包含", "codex_skills_extension"} {
+			if strings.Contains(msg, unwanted) {
+				t.Fatalf("diagnostic kept noise %q: %q", unwanted, msg)
+			}
+		}
+	})
+
+	t.Run("tail window holding only a prompt suffix does not decide", func(t *testing.T) {
+		var b strings.Builder
+		for i := 0; i < 100; i++ {
+			b.WriteString("上下文行：核对权限、计费与重连记录。\n")
+		}
+		for i := 0; i < 220; i++ {
+			b.WriteString("ERROR: workspace routing discovery timed out\n")
+		}
+		prompt := b.String() // error block alone exceeds the 8 KiB tail
+		err := run(t, prompt, "")
+		if mf, ok := modelFailureOf(err); ok && (mf.Waitable() || mf.ShouldFailover()) {
+			t.Fatalf("echo-only tail must not wait or fail over: %+v", mf)
+		}
+	})
+
+	t.Run("prompt line identical to the real error then the same error repeated", func(t *testing.T) {
+		prompt := "user\nERROR: workspace routing discovery timed out\nend of context\n"
+		suffix := "WARN codex_skills_extension: Operation not permitted\nERROR: workspace routing discovery timed out\n"
+		err := run(t, prompt, suffix)
+		mf, ok := modelFailureOf(err)
+		if !ok || mf.Kind != "transient" || !mf.Waitable() {
+			t.Fatalf("real recurrence of an echoed error line must stay waitable transient, got (%+v, %v): %v", mf, ok, err)
+		}
+		if msg := diagnosticShape(t, err); !strings.Contains(msg, "workspace routing discovery timed out") {
+			t.Fatalf("diagnostic lost the real repeated timeout: %q", msg)
+		}
+	})
+
+	t.Run("echoed timeout followed by a real refusal stays permanent", func(t *testing.T) {
+		prompt := "user\n工单提到 workspace routing discovery timed out\n"
+		suffix := "ERROR: workspace routing discovery timed out\nERROR: codex_api: request failed: HTTP 401 Unauthorized\n"
+		err := run(t, prompt, suffix)
+		if mf, ok := modelFailureOf(err); ok && (mf.Waitable() || mf.ShouldFailover()) {
+			t.Fatalf("real refusal after a real timeout must stay permanent: %+v", mf)
+		}
+		msg := diagnosticShape(t, err)
+		if !strings.Contains(msg, "401 Unauthorized") || strings.Contains(msg, "workspace routing discovery timed out") {
+			t.Fatalf("diagnostic should keep only the terminal refusal, got %q", msg)
+		}
+	})
+}
+
+// TestStripStdinEcho removes only the contiguous echo segment; scattered
+// repeats of prompt wording outside it stay.
+func TestStripStdinEcho(t *testing.T) {
+	t.Run("real error after echo survives substring overlap with the prompt", func(t *testing.T) {
+		stdin := "user\n工单包含 `ERROR: workspace routing discovery timed out`\n"
+		text := "exit status 1\nuser\n工单包含 `ERROR: workspace routing discovery timed out`\nWARN codex_skills_extension: Operation not permitted\nERROR: workspace routing discovery timed out\n"
+		got := stripStdinEcho(stdin, text)
+		want := "exit status 1\nWARN codex_skills_extension: Operation not permitted\nERROR: workspace routing discovery timed out\n"
+		if got != want {
+			t.Fatalf("stripStdinEcho = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("no echo leaves the text unchanged", func(t *testing.T) {
+		text := "exit status 1\nERROR: permission denied\n"
+		if got := stripStdinEcho("user\n工单包含 `ERROR: permission denied`\n", text); got != text {
+			t.Fatalf("stripStdinEcho = %q, want unchanged %q", got, text)
+		}
+	})
+
+	t.Run("truncated tail with only a prompt suffix strips the echoed block", func(t *testing.T) {
+		stdin := "head line\nERROR: workspace routing discovery timed out\nERROR: workspace routing discovery timed out\n"
+		// Tail cut mid-line: the first visible line is a partial echo line.
+		text := "exit status 1\nOR: workspace routing discovery timed out\nERROR: workspace routing discovery timed out\n"
+		got := stripStdinEcho(stdin, text)
+		want := "exit status 1\nOR: workspace routing discovery timed out\n"
+		if got != want {
+			t.Fatalf("stripStdinEcho = %q, want %q", got, want)
+		}
+	})
 }
 
 // TestCodexCommandEchoedPromptCannotDecideFailure reproduces the follow-up

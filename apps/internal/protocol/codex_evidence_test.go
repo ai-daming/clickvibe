@@ -43,6 +43,27 @@ func TestClassifyCodexMixedLogUsesTerminalExitEvidence(t *testing.T) {
 	}
 }
 
+// TestClassifyCodexProgressLineCarryingErrorKeepsTheError: reconnect
+// padding and the real terminal error can share one line; dropping the
+// line wholesale would hide the actual exit cause and the rate-limit
+// classification.
+func TestClassifyCodexProgressLineCarryingErrorKeepsTheError(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 23, 7, 11, 0, 0, time.UTC)
+	text := "ISSUE806-SWITCH-BODY\n" +
+		"Authorization: Bearer sk-testsecretvalue0123456789\n" +
+		strings.Repeat("reconnect padding ", 20) +
+		"API Error: 429 Too Many Requests: rate limit exceeded"
+	f := ClassifyModelFailure([]string{"codex", "exec", "-"}, text, now)
+	if f.Kind != ModelFailureRateLimit {
+		t.Fatalf("mixed progress+error line classified %+v, want rate limit", f)
+	}
+	ev := SelectModelFailureEvidence([]string{"codex"}, text)
+	if !strings.Contains(ev, "429 Too Many Requests") {
+		t.Fatalf("selected evidence lost the shared-line error: %q", ev)
+	}
+}
+
 func TestClassifyCodexStandaloneTimeoutStillTransient(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 23, 7, 11, 0, 0, time.UTC)

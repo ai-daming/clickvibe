@@ -203,23 +203,50 @@ func classifyCommandFailure(argv, rawArgv []string, err error, stderrTail []byte
 	return classifyCommandFailureWithEvidence(argv, rawArgv, err, stderrTail, claudeFailureEvidence{}, false, stdin)
 }
 
-// stripStdinEcho removes lines of a failure text that the CLI echoed back
-// from the prompt it was given. The prompt is the one input the runner
-// knows verbatim, so any output line identical (trimmed) to a prompt line
-// — including lines that carry "ERROR:" or failure wording — is echo, not
-// evidence. A truncated tail may cut the echo mid-line; such a partial
-// first line simply does not match and stays, which is safe because the
-// selector only anchors on explicit error frames.
+// stripStdinEcho removes the contiguous segment of a failure text that the
+// CLI echoed back from the prompt it was given. codex exec writes the whole
+// prompt to stderr as one block before its own records, so the echo is
+// identifiable as a run of output lines equal, in order, to the prompt's
+// lines (the run may begin anywhere in the prompt when the tail window
+// truncated the stream). A later line outside that run that merely repeats
+// prompt wording — including the real terminal error repeating what the
+// task mentioned — is kept, because the echo segment ends at the first
+// non-matching line.
 func stripStdinEcho(stdin, text string) string {
 	if strings.TrimSpace(stdin) == "" || text == "" {
 		return text
 	}
+	// A truncated tail may cut the echo mid-line; the visible remainder is
+	// still inside the echo segment, so matching may sync on any prompt line
+	// while unsynced (j == 0) and must then proceed strictly in order. The
+	// segment ends at the first non-matching line; later repeats of prompt
+	// wording — including the real terminal error — stay.
+	echo := strings.Split(stdin, "\n")
 	lines := strings.Split(text, "\n")
 	out := make([]string, 0, len(lines))
+	j := 0 // next prompt line the echo segment must still match; j > 0 once synced
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if trimmed != "" && strings.Contains(stdin, trimmed) {
+		if trimmed == "" {
+			out = append(out, line)
 			continue
+		}
+		if j > 0 && j < len(echo) && trimmed == strings.TrimSpace(echo[j]) {
+			j++ // inside the contiguous echo segment
+			continue
+		}
+		if j == 0 {
+			for k := range echo {
+				if strings.TrimSpace(echo[k]) == trimmed {
+					j = k + 1
+					break
+				}
+			}
+			if j > 0 {
+				continue
+			}
+		} else {
+			j = len(echo) // segment ended
 		}
 		out = append(out, line)
 	}
