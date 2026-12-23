@@ -310,13 +310,14 @@ func (c *captureCall) persist() error {
 	if c == nil {
 		return nil
 	}
+	// The envelope contains a shared *IntakeCall. Keep it locked through
+	// validation and encoding while tool handlers can still append results.
 	c.mu.Lock()
-	env := c.env
-	c.mu.Unlock()
-	if env.Record.Call != nil && env.Record.Call.Kind == "" {
+	defer c.mu.Unlock()
+	if c.env.Record.Call != nil && c.env.Record.Call.Kind == "" {
 		return errors.New("call record without kind")
 	}
-	err := persistSpoolEnvelope(c.dir, env)
+	err := persistSpoolEnvelope(c.dir, c.env)
 	if err == nil {
 		if c.root != "" {
 			// A successful primary write supersedes any deferred copy from
@@ -332,7 +333,7 @@ func (c *captureCall) persist() error {
 	// rename blocked) while the spool root is still writable. Keep the
 	// complete latest record in a durable pending sidecar so a later drain
 	// can merge it into the call directory without re-running the model.
-	if ferr := persistPendingEnvelope(c.root, c.dir, env); ferr != nil {
+	if ferr := persistPendingEnvelope(c.root, c.dir, c.env); ferr != nil {
 		return fmt.Errorf("persist call record: %w (pending sidecar: %v)", err, ferr)
 	}
 	return nil
@@ -346,12 +347,8 @@ func (c *captureCall) salvage() error {
 		return nil
 	}
 	c.mu.Lock()
-	env := c.env
-	c.mu.Unlock()
-	_, err := salvageCLIState(c.dir, &env)
-	c.mu.Lock()
-	c.env.Record = env.Record
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	_, err := salvageCLIState(c.dir, &c.env)
 	return err
 }
 
