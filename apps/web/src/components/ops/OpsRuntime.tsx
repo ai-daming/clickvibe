@@ -1,3 +1,5 @@
+import { RefreshCw } from 'lucide-react'
+import ProjectQueue, { RuntimeProjectCard } from './ProjectQueue'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiGet } from '../../api/client'
 import type {
@@ -34,7 +36,8 @@ import {
 
 const REFRESH_MS = 10_000
 
-export default function OpsRuntime(_props: OpsViewProps) {
+export default function OpsRuntime({ lockedProject, project }: OpsViewProps) {
+  const title = lockedProject ? '合并队列' : '运行态'
   const [status, setStatus] = useState<StatusResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [meta, setMeta] = useState('运行态每 10 秒自动刷新。')
@@ -97,19 +100,24 @@ export default function OpsRuntime(_props: OpsViewProps) {
     }
   }, [load, clearTimer])
 
+  const selected = lockedProject ? status?.projects.find(p => p.name === project) : undefined
   return (
-    <section aria-label="运行态" className="space-y-4">
+    <section aria-label={title} className="space-y-4">
       <div className="flex flex-wrap items-center gap-2">
-        <h2 className="text-base font-semibold">运行态</h2>
-        <span className="text-xs text-inkMuted" data-testid="runtime-meta">
-          {meta}
-        </span>
+        <h2 className="text-base font-semibold">{title}</h2>
+        {selected && !selected.queue_error && (
+          <span className="rounded-md bg-surface px-2 py-0.5 text-sm font-medium tabular-nums text-inkMuted">
+            {selected.queue.length}
+          </span>
+        )}
+        {!lockedProject && <span className="text-xs text-inkMuted" data-testid="runtime-meta">{meta}</span>}
         <button
           type="button"
           onClick={() => void load()}
-          aria-label="手动刷新运行态"
-          className="ml-auto rounded-lg border border-line px-3 py-1 text-sm hover:bg-surface"
+          aria-label={lockedProject ? '刷新合并队列' : '手动刷新运行态'}
+          className="ml-auto flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-sm hover:bg-surface"
         >
+          {lockedProject && <RefreshCw size={14} />}
           刷新
         </button>
       </div>
@@ -131,7 +139,14 @@ export default function OpsRuntime(_props: OpsViewProps) {
       )}
       {!status && !error && <p className="text-sm text-inkMuted">正在加载运行态…</p>}
       {!status && error && <p className="text-sm text-inkMuted">未显示运行态数据，可点击重试。</p>}
-      {status && <RuntimeData status={status} />}
+      {status && (lockedProject ? (
+        <>
+          <ProjectQueue project={selected}>
+            {selected && <QueueRows entries={selected.queue} />}
+          </ProjectQueue>
+          <p className="text-xs text-inkMuted" data-testid="runtime-meta">{meta}</p>
+        </>
+      ) : <RuntimeData status={status} />)}
     </section>
   )
 }
@@ -397,35 +412,22 @@ function ProjectSection({ projects }: { projects: ProjectStatusView[] }) {
       {!projects.length ? (
         <p className="text-sm text-inkMuted">暂无项目。</p>
       ) : (
-        <div className="grid gap-2 sm:grid-cols-2">
-          {projects.map((p, i) => (
-            <div
-              key={`${p.name}-${i}`}
-              data-testid="runtime-project"
-              className="rounded-lg bg-surfaceRaised p-3 ring-1 ring-line"
-            >
-              <div className="mb-1 text-sm font-medium break-all">{p.name}</div>
-              <Kv label="类型" value={p.kind} />
-              <Kv label="目标分支" value={p.base} />
-              <Kv label="人工审批" value={p.manual ? '是' : '否'} />
-              <Kv label="要求实施说明" value={p.require_spec ? '是' : '否'} />
-              {p.queue_error ? (
-                <div className="mt-2 text-xs text-danger">合并队列暂不可用。</div>
-              ) : !p.queue.length ? (
-                <div className="mt-2 text-xs text-inkMuted">队列为空。</div>
-              ) : (
-                <div className="mt-2 space-y-2">
-                  {p.queue.map((q, idx) => (
-                    <QueueRow key={`${q.issue}-${idx}`} entry={q} position={idx + 1} />
-                  ))}
-                </div>
-              )}
-            </div>
+        <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,16rem),1fr))] items-start gap-3">
+          {projects.map((project) => (
+            <RuntimeProjectCard key={project.name} project={project}>
+              <QueueRows entries={project.queue} />
+            </RuntimeProjectCard>
           ))}
         </div>
       )}
     </section>
   )
+}
+
+function QueueRows({ entries }: { entries: QueueEntryView[] }) {
+  return entries.map((entry, index) => (
+    <QueueRow key={`${entry.issue}-${index}`} entry={entry} position={index + 1} />
+  ))
 }
 
 function QueueRow({ entry, position }: { entry: QueueEntryView; position: number }) {

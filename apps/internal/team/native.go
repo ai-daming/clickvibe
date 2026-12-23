@@ -29,7 +29,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -455,7 +454,7 @@ func openNativeFile(file nativeFile) (*os.File, error) {
 	if file.path == "" {
 		return nil, errors.New("native file path unavailable")
 	}
-	f, err := os.OpenFile(file.path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := openReadNoFollow(file.path)
 	if err != nil {
 		return nil, err
 	}

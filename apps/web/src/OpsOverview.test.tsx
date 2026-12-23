@@ -293,7 +293,7 @@ describe('OpsOverview jumps into the requirement workspace', () => {
     const user = userEvent.setup()
     render(<App />)
 
-    await user.click(screen.getByRole('tab', { name: '运维与观察' }))
+    await user.click(screen.getByRole('tab', { name: '系统中心' }))
     await user.click(await screen.findByTestId('ops-item-demo-42'))
 
     expect(await screen.findByText('工单42的会话内容')).toBeInTheDocument()
@@ -328,7 +328,7 @@ describe('OpsOverview jumps into the requirement workspace', () => {
     const user = userEvent.setup()
     render(<App />)
 
-    await user.click(screen.getByRole('tab', { name: '运维与观察' }))
+    await user.click(screen.getByRole('tab', { name: '系统中心' }))
     await user.click(await screen.findByTestId('ops-item-demo-99'))
 
     expect(await screen.findByText('Lead 提问：是否兼容旧接口？')).toBeInTheDocument()

@@ -74,7 +74,7 @@ it('answers a paused ticket and a live question from the workbench', async () =>
   }
   try {
     let app = render(<App />)
-    const projects = screen.getByLabelText('选择项目')
+    const projects = await screen.findByLabelText('选择项目', {}, timeout)
     await user.selectOptions(projects, await within(projects).findByRole('option', { name: 'example' }, timeout))
     await user.type(screen.getByLabelText('需求描述'), '请支持分页')
     await user.keyboard('{Control>}{Enter}{/Control}')

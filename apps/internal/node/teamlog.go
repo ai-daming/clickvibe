@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"syscall"
 
 	"github.com/ai-daming/clickvibe/apps/internal/obs"
 )
@@ -196,7 +195,7 @@ type teamLogger struct {
 // and is never written through.
 func newTeamLog(dir, claim string, cap int64, keep int, compress func(string, string) error) (*teamLogger, error) {
 	l := &teamLogger{dir: dir, label: claimLabel(claim), cap: cap, keep: keep, compress: compress}
-	if fi, err := os.Lstat(filepath.Join(dir, teamLogName)); err == nil && !owned(fi) {
+	if fi, err := os.Lstat(filepath.Join(dir, teamLogName)); err == nil && !owned(filepath.Join(dir, teamLogName), fi) {
 		l.note("live log of %s is not a regular file, keeping it untouched", l.label)
 		return nil, errNotRegular
 	}
@@ -217,8 +216,7 @@ func (l *teamLogger) openAppend() error {
 		l.f.Close()
 		l.f = nil
 	}
-	const openFlags = os.O_WRONLY | os.O_CREATE | os.O_APPEND | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
-	f, err := os.OpenFile(filepath.Join(l.dir, teamLogName), openFlags, 0600)
+	f, err := openLiveLog(l.dir)
 	if err != nil {
 		return err
 	}
@@ -227,7 +225,7 @@ func (l *teamLogger) openAppend() error {
 		f.Close()
 		return err
 	}
-	if !owned(info) {
+	if !owned(f.Name(), info) {
 		f.Close()
 		return errNotRegular
 	}
@@ -256,14 +254,13 @@ func (l *teamLogger) note(format string, args ...any) {
 // regular file with exactly one link. Symlinks, directories, devices and
 // hard links (other holders of the same inode) are foreign state and are
 // never moved, replaced or written through.
-func owned(fi os.FileInfo) bool {
+func owned(path string, fi os.FileInfo) bool {
 	if !fi.Mode().IsRegular() {
 		return false
 	}
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		return st.Nlink == 1
-	}
-	return true
+	key, links, err := storageIdentity(path, fi)
+	// Preserve the Unix fallback for a regular file without Stat_t.
+	return err == nil && (key == "" || links == 1)
 }
 
 // Write rotates before the write that would cross the cap. In stuck mode
@@ -331,7 +328,7 @@ func (l *teamLogger) keepLive() {
 		return
 	}
 	info, err := l.f.Stat()
-	if err != nil || !owned(info) {
+	if err != nil || !owned(l.f.Name(), info) {
 		l.f.Close()
 		l.f = nil
 	}
@@ -372,7 +369,7 @@ func (l *teamLogger) rotate() (before, archived int64, stage string, err error) 
 	live := filepath.Join(l.dir, teamLogName)
 	before, liveSize := int64(0), int64(0)
 	if fi, serr := os.Lstat(live); serr == nil {
-		if !owned(fi) {
+		if !owned(live, fi) {
 			return 0, 0, "the live log is not a regular file", errNotRegular
 		}
 		liveSize = fi.Size()
@@ -389,7 +386,7 @@ func (l *teamLogger) rotate() (before, archived int64, stage string, err error) 
 		if serr != nil {
 			return 0, 0, fmt.Sprintf("archive %d is unreadable", i), serr
 		}
-		if !owned(fi) {
+		if !owned(path, fi) {
 			return 0, 0, fmt.Sprintf("archive %d is not a regular file", i), errNotRegular
 		}
 		// A same-name object without this program's provenance marker is

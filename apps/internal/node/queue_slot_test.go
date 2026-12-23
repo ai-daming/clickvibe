@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
 
@@ -167,10 +166,10 @@ func TestQueueSlotBusyAndInvalid(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("foreign", path); err != nil {
+	if err := storageTestLink(t, "foreign", path); err != nil {
 		t.Fatal(err)
 	}
-	if _, l, err := c.claimSlot(t.Context(), cfg, 1); !errors.Is(err, syscall.ELOOP) || l != nil || calls != 2 {
+	if _, l, err := c.claimSlot(t.Context(), cfg, 1); !isQueueLinkRejection(err) || l != nil || calls != 2 {
 		t.Fatal("bad queue lock must fail before polling", err, calls)
 	}
 }
@@ -193,14 +192,13 @@ func TestQueueSlotReplacement(t *testing.T) {
 		defer lock.Close()
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestQueueSlotReplacement$")
 		cmd.Env = append(os.Environ(), env+"="+runtime)
-		cmd.ExtraFiles = []*os.File{lock}
 		var out bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &out, &out
 		input, err := cmd.StdinPipe()
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := cmd.Start(); err != nil {
+		if err := startTeamProcess(cmd, lock); err != nil {
 			t.Fatal(err)
 		}
 		lock.Close()

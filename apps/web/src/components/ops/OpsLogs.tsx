@@ -142,6 +142,7 @@ export default function OpsLogs({
   projects,
   project,
   onProjectChange,
+  lockedProject,
   onOpenIssue,
   onLocate,
   initialLocate,
@@ -405,6 +406,7 @@ export default function OpsLogs({
           <select
             aria-label="日志项目筛选"
             value={project}
+            disabled={lockedProject}
             onChange={(e) => onProjectChange(e.target.value)}
             className="ml-1 rounded-md border border-line bg-surface px-2 py-1 text-sm"
           >

@@ -1,13 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type ComponentType } from 'react'
+import { Activity, ChartNoAxesColumn, Database, List, MessagesSquare, Server, SquareTerminal } from 'lucide-react'
 import { apiGet } from '../../api/client'
 import type { ProjectsResponse } from '../../api/types'
 import type { LogLocate, UsageLocate } from './locate'
-import {
-  OPS_SUBVIEWS,
-  type OpsLocateTarget,
-  type OpsSubview,
-  type OpsViewProps,
-} from './contracts'
+import { OPS_SUBVIEWS, type OpsLocateTarget, type OpsSubview, type OpsViewProps } from './contracts'
 import OpsLogs from './OpsLogs'
 import OpsOverview from './OpsOverview'
 import OpsPosts from './OpsPosts'
@@ -40,6 +36,9 @@ export default function OpsArea({
   onOpenIssue,
   entry,
   onEntryConsumed,
+  scope,
+  onScopeChange,
+  onNavigate,
 }: {
   onOpenIssue: (project: string, issue: string) => void
   /**
@@ -54,17 +53,21 @@ export default function OpsArea({
    * its query.
    */
   onEntryConsumed?: () => void
+  scope?: { project: string; page: OpsSubview }
+  onScopeChange?: (value: { project: string; page: OpsSubview }) => void
+  onNavigate?: () => void
 }) {
   // The first entry is folded into the initial state so the target subview
   // is the first thing ever mounted — no placeholder subview flashes or
   // fetches on the way to the requested one.
   const first = entry?.target
   const [subview, setSubview] = useState<OpsSubview>(() =>
-    first ? (first.view === 'collab' ? 'logs' : first.view) : 'overview',
+    first ? (first.view === 'collab' ? 'logs' : first.view) : (scope?.page ?? 'overview'),
   )
+  const [version, setVersion] = useState('')
   const [projects, setProjects] = useState<string[]>([])
   const [project, setProject] = useState(() =>
-    first ? (first.view === 'collab' ? first.project : first.locate.project ?? '') : '',
+    first ? (first.view === 'collab' ? first.project : (first.locate.project ?? '')) : (scope?.project ?? ''),
   )
   const [locate, setLocate] = useState<LogLocate | UsageLocate | null>(() =>
     first && first.view !== 'collab' ? first.locate : null,
@@ -76,6 +79,11 @@ export default function OpsArea({
   const [appliedNonce, setAppliedNonce] = useState(entry?.nonce ?? 0)
   const [error, setError] = useState<string | null>(null)
   const gen = useRef(0)
+
+  // Keep manual system navigation independent from a one-shot deep link.
+  useEffect(() => {
+    if (!locate && !collab) onScopeChange?.({ page: subview, project })
+  }, [subview, project, locate, collab, onScopeChange])
 
   // The delivered entry belongs to this mount: report it consumed so App
   // clears it and a later manual re-entry cannot replay an old target.
@@ -89,6 +97,7 @@ export default function OpsArea({
       .then((d) => {
         if (mine !== gen.current) return
         setProjects(d.projects ?? [])
+        setVersion(d.version ?? '')
         setError(null)
       })
       .catch((err) => {
@@ -162,34 +171,54 @@ export default function OpsArea({
   }
   const View = VIEWS[subview]
 
+  const icons = {
+    overview: List,
+    runtime: Activity,
+    posts: MessagesSquare,
+    logs: SquareTerminal,
+    storage: Database,
+    usage: ChartNoAxesColumn,
+  }
   return (
-    <section aria-label="运维与观察" className="flex-1 overflow-y-auto px-4 py-6">
-      <div role="tablist" aria-label="运维子视图" className="flex flex-wrap gap-1">
-        {OPS_SUBVIEWS.map((t) => (
-          <button
-            key={t.id}
-            role="tab"
-            type="button"
-            aria-selected={subview === t.id}
-            onClick={() => selectSubview(t.id)}
-            className={
-              subview === t.id
-                ? 'rounded-md bg-accent px-3 py-1 text-sm text-white'
-                : 'rounded-md px-3 py-1 text-sm text-inkMuted hover:text-ink'
-            }
-          >
-            {t.label}
-          </button>
-        ))}
-      </div>
-      {error && (
-        <div role="alert" className="mt-3 rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
-          {error}
+    <>
+      <aside className="cv-side" aria-label="系统导航">
+        <div className="cv-group">系统观察</div>
+        <div role="tablist" aria-label="运维子视图" aria-orientation="vertical">
+          {OPS_SUBVIEWS.map((t) => {
+            const Icon = icons[t.id]
+            return (
+              <button
+                key={t.id}
+                role="tab"
+                className="cv-link"
+                aria-selected={subview === t.id}
+                onClick={() => {
+                  selectSubview(t.id)
+                  onNavigate?.()
+                }}
+              >
+                <Icon />
+                {t.label}
+              </button>
+            )
+          })}
         </div>
-      )}
-      <div className="mt-4">
-        <View key={navKey} {...props} />
-      </div>
-    </section>
+        {version && <div className="cv-version">ClickVibe · {version}</div>}
+      </aside>
+      <main aria-label="运维与观察" className="cv-main">
+        <div className="cv-bar">
+          <Server size={17} /> 系统中心 <span>/</span>
+          <b>{OPS_SUBVIEWS.find((t) => t.id === subview)?.label}</b>
+        </div>
+        <div className="cv-page">
+          {error && (
+            <div role="alert" className="cv-error">
+              {error}
+            </div>
+          )}
+          <View key={navKey} {...props} />
+        </div>
+      </main>
+    </>
   )
 }

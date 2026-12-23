@@ -37,7 +37,7 @@ describe('issueTarget refresh after focus consumed', () => {
       vi.fn(async (path: string) => {
         if (path === '/api/projects') return jsonResponse(projectsResponse())
         if (path === '/api/conversations') return jsonResponse({ conversations: [] })
-        if (path === '/api/items') return jsonResponse({ items: [] })
+        if (path === '/api/items?project=demo') return jsonResponse({ items: [] })
         if (path.startsWith('/api/issues/discussion?project=demo&issue=99')) {
           discussionCalls.push(Date.now())
           return jsonResponse({

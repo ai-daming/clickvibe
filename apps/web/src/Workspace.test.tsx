@@ -28,15 +28,9 @@ describe('ConversationList', () => {
       <ConversationList
         conversations={convs}
         itemOf={itemOf}
-        projects={['demo']}
-        projectFilter=""
-        onFilterChange={() => {}}
         selectedId={null}
         onSelect={() => {}}
-        onNew={() => {}}
         modelEnabled={true}
-        open={true}
-        onClose={() => {}}
       />,
     )
     const entries = screen.getAllByRole('listitem')
@@ -49,22 +43,15 @@ describe('ConversationList', () => {
 
   it('filters by project', async () => {
     const user = userEvent.setup()
-    render(
-      <ConversationList
-        conversations={[makeConv({ id: 'a', project: 'demo' }), makeConv({ id: 'b', project: 'beta' })]}
-        itemOf={() => undefined}
-        projects={['demo', 'beta']}
-        projectFilter="beta"
-        onFilterChange={() => {}}
-        selectedId={null}
-        onSelect={() => {}}
-        onNew={() => {}}
-        modelEnabled={true}
-        open={true}
-        onClose={() => {}}
-      />,
-    )
-    expect(screen.getByText('全部项目').closest('select')).toHaveValue('beta')
+    localStorage.setItem('cv-workbench-project','beta')
+    vi.stubGlobal('fetch', vi.fn(async (path:string) => {
+      if(path === '/api/projects') return jsonResponse({projects:['demo','beta']})
+      if(path === '/api/conversations') return jsonResponse({conversations:[makeConv({id:'a',project:'demo'}),makeConv({id:'b',project:'beta'})]})
+      return jsonResponse({items:[]})
+    }))
+    render(<Workspace/>)
+    expect(await screen.findByLabelText('选择项目')).toHaveValue('beta')
+    await screen.findByRole('listitem')
     expect(screen.getAllByRole('listitem').length).toBe(1)
     expect(screen.getByRole('button', { name: /新建需求/ })).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: /新建需求/ }))
@@ -82,7 +69,7 @@ describe('Workspace: stale response guard', () => {
     const fetchMock = vi.fn(async (path: string) => {
       if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
       if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [convA, convB] })
-      if (path.endsWith('/api/items')) return jsonResponse({ items: [] })
+      if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [] })
       if (path.includes('/api/conversations/a')) return slow
       if (path.includes('/api/conversations/b')) return jsonResponse(convB)
       throw new Error('unexpected: ' + path)
@@ -112,7 +99,7 @@ describe('Workspace: stale response guard', () => {
       vi.fn(async (path: string) => {
         if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
         if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [conv] })
-        if (path.endsWith('/api/items')) return jsonResponse({ items: [item] })
+        if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [item] })
         if (path.includes('/api/conversations/c1')) return jsonResponse(conv)
         if (path.startsWith('/api/issues/discussion?')) return jsonResponse({ item, messages: [] })
         if (path.startsWith('/api/logs/collaboration')) {
@@ -143,7 +130,7 @@ describe('Workspace: stale response guard', () => {
         if (path.endsWith('/api/conversations')) {
           return new Response('{"error":"x"}', { status: 500, headers: { 'Content-Type': 'application/json' } })
         }
-        if (path.endsWith('/api/items')) return jsonResponse({ items: [] })
+        if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [] })
         throw new Error('unexpected: ' + path)
       }),
     )

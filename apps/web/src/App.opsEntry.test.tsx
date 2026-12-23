@@ -59,10 +59,10 @@ describe('App ops entry consumption', () => {
     expect(screen.getByLabelText('日志工单号筛选')).toHaveProperty('value', '42')
 
     // Back to the workspace via the main navigation: the ops half unmounts.
-    await user.click(screen.getByRole('tab', { name: '需求工作台' }))
+    await user.click(screen.getByRole('tab', { name: '项目工作台' }))
     // Manually enter 运维与观察: the old entry must be gone — the shell
     // lands on 工单总览 and never re-fires the locate query.
-    await user.click(screen.getByRole('tab', { name: '运维与观察' }))
+    await user.click(screen.getByRole('tab', { name: '系统中心' }))
     expect(screen.getByRole('tab', { name: '工单总览', selected: true })).toBeTruthy()
     expect(logCalls(calls)).toEqual([LOG_QUERY])
     expect(screen.queryByText(/协作与审查复盘/)).toBeNull()
@@ -78,7 +78,7 @@ describe('App ops entry consumption', () => {
     await waitFor(() => expect(logCalls(calls)).toEqual([LOG_QUERY]))
     // Deliberate re-locate: back to the workspace and fire the same target
     // again — a fresh nonce, exactly one additional query.
-    await user.click(screen.getByRole('tab', { name: '需求工作台' }))
+    await user.click(screen.getByRole('tab', { name: '项目工作台' }))
     await user.click(screen.getByRole('button', { name: '复盘内定位日志' }))
     expect(screen.getByRole('tab', { name: '原始日志', selected: true })).toBeTruthy()
     await waitFor(() => expect(logCalls(calls)).toEqual([LOG_QUERY, LOG_QUERY]))

@@ -119,7 +119,7 @@ func cacheInUse(c Config, now time.Time, note func(string)) bool {
 	if c.Runtime == "" {
 		return false // no runtime facts to consult
 	}
-	return cacheInUseWith(c, now, note, p.ProcessStart)
+	return cacheInUseWith(c, now, note, nil)
 }
 
 func cacheInUseWith(c Config, now time.Time, note func(string), start func(int) (string, error)) bool {
@@ -159,7 +159,7 @@ func cacheInUseWith(c Config, now time.Time, note func(string), start func(int) 
 			note(p.Diagnostic(fmt.Sprintf("go build cache skip: %s spool lock is not a regular file", label)))
 			return true
 		}
-		lock, err := lockTask(spool)
+		lock, err := lockSweepSpool(spool)
 		if errors.Is(err, syscall.EWOULDBLOCK) {
 			return true // a live team holds the lock
 		}
@@ -209,7 +209,7 @@ func straySessionsLive(dir, label string, note func(string), start func(int) (st
 	// swapped-in link outright, O_NONBLOCK fails a FIFO instead of
 	// hanging. The descriptor is then checked against the Lstat: only the
 	// same plain file counts as a fact.
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := openNoFollow(path)
 	if err != nil {
 		note(p.Diagnostic(fmt.Sprintf("go build cache skip: %s session log unreadable", label)))
 		return true
@@ -220,7 +220,7 @@ func straySessionsLive(dir, label string, note func(string), start func(int) (st
 		note(p.Diagnostic(fmt.Sprintf("go build cache skip: %s session log unreadable", label)))
 		return true
 	}
-	if !fi2.Mode().IsRegular() || !sameFile(fi, fi2) {
+	if !fi2.Mode().IsRegular() || !os.SameFile(fi, fi2) {
 		note(p.Diagnostic(fmt.Sprintf("go build cache skip: %s session log is a symlink", label)))
 		return true
 	}
@@ -235,10 +235,10 @@ func straySessionsLive(dir, label string, note func(string), start func(int) (st
 		return true
 	}
 	for _, rec := range recs {
-		if !groupAlive(rec.Pgid) {
+		got, alive, err := probeSession(rec.Pgid, start)
+		if !alive {
 			continue
 		}
-		got, err := start(rec.Pgid)
 		if err != nil {
 			note(p.Diagnostic(fmt.Sprintf("go build cache skip: %s holds unverifiable session group %d: %s", label, rec.Pgid, p.Diagnostic(err.Error()))))
 			return true
@@ -249,17 +249,6 @@ func straySessionsLive(dir, label string, note func(string), start func(int) (st
 		}
 	}
 	return false
-}
-
-// sameFile reports whether the two stat results name one file, comparing
-// device and inode when the platform carries them.
-func sameFile(a, b fs.FileInfo) bool {
-	sa, aok := a.Sys().(*syscall.Stat_t)
-	sb, bok := b.Sys().(*syscall.Stat_t)
-	if !aok || !bok {
-		return os.SameFile(a, b)
-	}
-	return sa.Dev == sb.Dev && sa.Ino == sb.Ino
 }
 
 // sessionDataTrusted reports whether the parsed records faithfully represent
