@@ -152,10 +152,11 @@ func (t *team) sampleLocked(now time.Time, used time.Duration, paused bool) *pro
 			ContextBytes: m.contextBytes,
 			Rotations:    m.histGen,
 			// Current-model facts (#832): only what this member's in-flight
-			// launch explicitly names. finishLaunch clears them with the
-			// launch, so a finished round, a fallback switch or a stopped
-			// member never leaves a residual model behind, and a CLI default
-			// or an older report is never shown as current.
+			// launch explicitly names. endLaunchObservation clears them the
+			// moment the CLI exits — ahead of archive, log and journal — so a
+			// finished round, a fallback switch or a stopped member never
+			// leaves a residual model behind, and a CLI default or an older
+			// report is never shown as current.
 			Model:    m.curModel,
 			Provider: m.curProvider,
 		}

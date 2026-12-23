@@ -175,21 +175,33 @@ type launchSpan struct {
 	capture  *launchCapture
 }
 
+// endLaunchObservation clears the tick snapshot's current-model observation
+// the moment the CLI process behind the span exits — before archiving, log
+// or the launch record run (#832). Whether the post-run archive, model_out
+// log or journal seal succeeds or fails, and even if they are skipped
+// entirely, the snapshot can no longer name a model the member is not
+// running. A span already replaced by a newer launch leaves that launch's
+// facts alone. Safe on a nil span.
+func (t *team) endLaunchObservation(span *launchSpan) {
+	if span == nil || span.mem == nil {
+		return
+	}
+	t.mu.Lock()
+	if span.mem.curLaunch == span {
+		span.mem.curLaunch = nil
+		span.mem.curModel = ""
+		span.mem.curProvider = ""
+	}
+	t.mu.Unlock()
+}
+
 // finish seals the span and hands it to the journal. Safe on a nil span.
 func (t *team) finishLaunch(span *launchSpan, outcome, cause, finalText string, usedTools bool) {
-	// The live model observation ends with the launch itself: the tick
-	// snapshot never keeps reporting a model after the round, switch or end
-	// that owned it (#832). A late seal of an already replaced span leaves a
-	// newer launch's facts alone.
-	if span != nil && span.mem != nil {
-		t.mu.Lock()
-		if span.mem.curLaunch == span {
-			span.mem.curLaunch = nil
-			span.mem.curModel = ""
-			span.mem.curProvider = ""
-		}
-		t.mu.Unlock()
-	}
+	// Defensive idempotence: endLaunchObservation already ran at the CLI's
+	// actual exit; this only covers paths that seal a span whose launch may
+	// still own the observation, and a late seal of an already replaced span
+	// leaves a newer launch's facts alone.
+	t.endLaunchObservation(span)
 	if span == nil || t.launch == nil {
 		return
 	}
