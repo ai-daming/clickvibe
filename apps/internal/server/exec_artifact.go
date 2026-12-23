@@ -29,6 +29,17 @@ func (s *Server) execArtifact(w http.ResponseWriter, r *http.Request, claim stri
 		return
 	}
 	j, err := s.current(claim, false)
+	drain, stale := false, error(nil)
+	if err != nil && r.Method == http.MethodPut && errors.Is(err, ErrStale) {
+		// A stale claim's drain may still owe the issue bound delivery
+		// evidence (#820): the Runner re-sends surviving spool entries
+		// under the original claim key and event IDs. The origin record
+		// survives lease revocation and re-resolves the issue; only the
+		// evidence the persisted formal approval binds may pass.
+		if pr, issue, derr := s.drainOrigin(claim); derr == nil {
+			j, drain, stale, err = p.Job{Project: pr, Issue: p.Issue{ID: issue}}, true, err, nil
+		}
+	}
 	if err != nil {
 		execArtifactError(w, err)
 		return
@@ -66,7 +77,15 @@ func (s *Server) execArtifact(w http.ResponseWriter, r *http.Request, claim stri
 	}
 	body := http.MaxBytesReader(w, r.Body, p.MaxArtifactBytes)
 	defer body.Close()
-	err = s.acceptExecArtifact(ctx, claim, adir, kind, digest, rel, id, body)
+	if drain {
+		if err := s.verifyDrainEvidence(ctx, j, claim, kind, digest, rel, id); err != nil {
+			// The claim itself stays stale: an expired one keeps the
+			// tick-recovery header, and the upload is never accepted.
+			execArtifactError(w, stale)
+			return
+		}
+	}
+	err = s.acceptExecArtifact(ctx, claim, adir, kind, digest, rel, id, body, drain)
 	if err != nil {
 		execArtifactError(w, err)
 		return
@@ -96,7 +115,7 @@ func execArtifactError(w http.ResponseWriter, err error) {
 	}
 }
 
-func (s *Server) acceptExecArtifact(ctx context.Context, claim, adir, kind, digest, rel, id string, body io.Reader) error {
+func (s *Server) acceptExecArtifact(ctx context.Context, claim, adir, kind, digest, rel, id string, body io.Reader, drain bool) error {
 	lock, tmp, err := tempwrite.Create(filepath.Dir(adir), tempwrite.DirPrefix)
 	if errors.Is(err, fs.ErrNotExist) {
 		if err = ensureManagedDirUnder(s.root, filepath.Dir(adir)); err != nil {
@@ -164,12 +183,14 @@ func (s *Server) acceptExecArtifact(ctx context.Context, claim, adir, kind, dige
 	if err := ensureManagedDirUnder(adir, pdir); err != nil {
 		return err
 	}
-	s.leases.Lock()
-	defer s.leases.Unlock()
-	if l := s.active[claim]; l == nil || l.Released {
-		return ErrStale
-	} else if !s.now().Before(l.Until) {
-		return errLeaseExpired
+	if !drain {
+		s.leases.Lock()
+		defer s.leases.Unlock()
+		if l := s.active[claim]; l == nil || l.Released {
+			return ErrStale
+		} else if !s.now().Before(l.Until) {
+			return errLeaseExpired
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
