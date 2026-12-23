@@ -47,14 +47,12 @@ describe('ChatPane: no-fragmentation flow', () => {
   })
 
   it('shows the draft card with duplicates, gating new-issue confirmation on the ack', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (path: string, init?: RequestInit) => {
-        expect(path).toBe('/api/conversations/confirm')
-        expect(JSON.parse(String(init?.body))).toMatchObject({ conversation_id: 'c1', version: 2, ack: ['7'] })
-        return jsonResponse({ issue: { id: '42', title: '', body: '' } })
-      }),
-    )
+    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+      expect(path).toBe('/api/conversations/confirm')
+      expect(JSON.parse(String(init?.body))).toMatchObject({ conversation_id: 'c1', version: 2, ack: ['7'] })
+      return jsonResponse({ issue: { id: '42', title: '', body: '' } })
+    })
+    vi.stubGlobal('fetch', fetchMock)
     const conv = makeConv({
       messages: [{ at: '', role: 'assistant', text: '', draft_version: 2 }],
       drafts: [
@@ -68,15 +66,19 @@ describe('ChatPane: no-fragmentation flow', () => {
       ],
     })
     const user = userEvent.setup()
-    renderChat(conv)
+    const view = renderChat(conv)
     expect(screen.getByTestId('draft-card')).toHaveTextContent('草稿 v2')
     expect(screen.getByTestId('draft-card')).toHaveTextContent('相似的旧需求')
-    // No ack → confirm is blocked with a visible nudge, no request is sent.
+    // No ack → confirm is disabled and no request is sent.
     await user.click(screen.getByTestId('draft-confirm-new'))
+    expect(fetchMock).not.toHaveBeenCalled()
     expect(screen.getByLabelText('已核对相似 Issue，确认为不同需求')).not.toBeChecked()
     await user.click(screen.getByLabelText('已核对相似 Issue，确认为不同需求'))
     await user.click(screen.getByTestId('draft-confirm-new'))
-    await vi.waitFor(() => expect(screen.getByRole('button', { name: '发送' })).not.toBeDisabled())
+    expect(await screen.findByText(/已收到 Issue #42 的回执/)).toBeVisible()
+    expect(screen.getByTestId('draft-confirm-new')).toBeDisabled()
+    view.update({ ...conv, issue_id: '42' })
+    expect(screen.getByRole('button', { name: '发送' })).toBeEnabled()
   })
 
   it('adds a pasted file to the pending list in development talk', () => {
