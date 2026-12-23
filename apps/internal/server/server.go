@@ -866,7 +866,9 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	// new Lead and Reviewer can judge what a change invalidated, what
 	// previous reviewers found, and what is still unresolved.
 	human := humanFeedbackDigest(i.ID, comments)
-	return p.Job{PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, BranchMissing: branchMissing, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Rounds: d.Rounds, Feedback: p.Transcript(comments), FeedbackHuman: human, Board: s.board}, nil
+	job := p.Job{PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, BranchMissing: branchMissing, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Rounds: d.Rounds, Feedback: p.Transcript(comments), FeedbackHuman: human, Board: s.board}
+	s.offerResume(&job, d)
+	return job, nil
 }
 func (s *Server) Act(ctx context.Context, a p.Action) error {
 	pr, ok := s.projects[a.Project]

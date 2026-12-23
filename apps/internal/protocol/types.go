@@ -286,10 +286,12 @@ type Job struct {
 	// oldest first: every recorded conclusion with its round number,
 	// reviewer identity, guidance version, scope, findings and evidence. It
 	// lets a changed or re-formed team restore what previous reviewers
-	// found, on what basis, and what is still unresolved. It informs
-	// independent judgment; it never authorizes anything.
-	Rounds   []Review `json:"rounds,omitempty"`
-	Feedback string   `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
+	// found, on what basis, and what is still unresolved.
+	Rounds []Review `json:"rounds,omitempty"`
+	// ResumeEvidence is the verified delivery evidence for the standing
+	// approval of this exact job. Empty means ordinary Team execution.
+	ResumeEvidence string `json:"resume_evidence,omitempty"`
+	Feedback       string `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
 	// FeedbackHuman is the claim-time digest of the thread's human feedback,
 	// persisted with the lease so a failed round can tell its own progress
 	// conversation apart from late user feedback after a restart. It is a
