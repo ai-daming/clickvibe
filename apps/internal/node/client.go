@@ -536,7 +536,18 @@ func (c *Client) sendLogs(ctx context.Context, wait bool) error {
 				return err
 			}
 		}
-		if err := c.send(ctx, "event", event, nil, wait); err != nil {
+		var err = c.send(ctx, "event", event, nil, wait)
+		if errors.Is(err, ErrRevoked) {
+			// A plain event the Server declines (its claim no longer holds,
+			// e.g. a worker-done event rejected by validateWorkerProgressEvent
+			// after a cross-machine takeover) must not block the drain
+			// either: the entry stays durably pending, later evidence
+			// continues, and the refusal is reported at the end — the same
+			// semantics as the declined artifact above.
+			refused = err
+			continue
+		}
+		if err != nil {
 			return err
 		}
 		if publish && event.Kind == "artifact" {
