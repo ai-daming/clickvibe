@@ -25,6 +25,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -112,6 +113,14 @@ type nativeCapturePlan struct {
 	PreviousProvider string
 	PreviousModel    string
 	SwitchReason     string
+	// HostOS/HostArch are the runtime platform of the process that built
+	// this plan — the launcher that actually spawned the CLI (#824). They
+	// are recorded at launch time from the launcher's own runtime, never
+	// from a compile target, dispatch machine label or model self-report,
+	// and never backfilled: the recovery path builds its plan without
+	// them, so a salvaged spool keeps them absent.
+	HostOS   string
+	HostArch string
 	// Launch is the spool's own dispatch identity. It is archived inside
 	// usage.json so two launches with identical facts never share one
 	// content digest across the original store.
@@ -255,6 +264,11 @@ func planNativeCapture(argv []string, stateDir string) nativeCapturePlan {
 		Roots:         nativeJournalRoots(cli),
 		DisabledFlags: flags,
 		Persistence:   cli != "" && len(flags) == 0,
+		// The launcher's own platform, read in the process that is about
+		// to exec the CLI (#824). A cross-compiled CLI on this host still
+		// records this host, because this host is what actually ran it.
+		HostOS:   runtime.GOOS,
+		HostArch: runtime.GOARCH,
 	}
 	for _, flag := range flags {
 		p.Notes = append(p.Notes, fmt.Sprintf("legacy persistence-disable flag %s keeps native session capture unavailable; raw stream capture continues; remove %s to persist native sessions", flag, flag))
