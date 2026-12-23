@@ -869,7 +869,17 @@ type Item struct {
 	// blockers plus declared dependencies), normalized to "<project>#<id>"
 	// for configured projects or the raw reference otherwise.
 	BlockedBy []string `json:"blocked_by,omitempty"`
-	PR        PR       `json:"pr"`
+	// WaitingFor carries only the dependency references this item is
+	// actually waiting on right now — the real errBlocked sources passed
+	// through from the claim eligibility check, never the rendered detail
+	// text. Same normalization as BlockedBy ("<project>#<id>" for
+	// configured projects). Set only on a dependency wait: an admission or
+	// label block, a hosted-CI wait or an automatic retry leaves it unset
+	// even when BlockedBy lists open items, and a closed dependency never
+	// appears. Optional and additive: records persisted before the field
+	// existed deserialize as nil, which readers render as not waiting.
+	WaitingFor []string `json:"waiting_for,omitempty"`
+	PR         PR       `json:"pr"`
 	// Proposal is the open body correction awaiting the original proposer's
 	// explicit accept or reject; nil when none is pending.
 	Proposal *Proposal `json:"proposal,omitempty"`
@@ -878,6 +888,21 @@ type Item struct {
 	Approval *ApprovalContext `json:"approval,omitempty"`
 
 	Progress *ProgressSummary `json:"progress,omitempty"`
+
+	// RunSeconds is the issue's accumulated actually-executing time across
+	// all runs (running and merge-queue verification), excluding waits,
+	// pauses, approvals and unanswered questions, in settled whole seconds.
+	// Optional and additive: records persisted before the field existed
+	// deserialize as 0, which readers render as no accumulated time. The
+	// decision record's atomic state transitions — never heartbeats — are
+	// the only writers.
+	RunSeconds int `json:"run_seconds,omitempty"`
+	// RunStartedAt is the current execution round's start instant (RFC3339
+	// in JSON). Set only while the issue is actively executing; nil (or
+	// absent) otherwise — including on records persisted before the field
+	// existed — so readers fall back to RunSeconds alone and never
+	// extrapolate a running clock without an authoritative start.
+	RunStartedAt *time.Time `json:"run_started_at,omitempty"`
 
 	// The configured destination for delivery notices. PR.Base is a commit.
 	TargetBranch string `json:"-"`
