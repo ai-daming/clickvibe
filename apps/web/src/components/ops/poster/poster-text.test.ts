@@ -48,4 +48,15 @@ describe('board poster content', () => {
     expect(posterExcerpt('请看 /board/posts/93 和 /Users/me/log.txt')).toBe('请看 … 和 …')
     expect(posterExcerpt('https://example.org/private', [10, 19])).toBe('')
   })
+
+  it('redacts repo-prefixed issue references, relative paths and half-cut selections', () => {
+    expect(posterExcerpt('修好 clickvibe#653 再说。')).toBe('修好 … 再说。')
+    expect(posterExcerpt('repo#123 已处理，见 me/repo#12。')).toBe('… 已处理，见 …。')
+    expect(posterExcerpt('改动在 apps/web/src/index.ts 和 src/lib/util.go 完成。')).toBe('改动在 … 和 … 完成。')
+    expect(posterExcerpt('日志在 /var/log/app.log，代码在 /a/b/c。')).toBe('日志在 …，代码在 …。')
+    const body = '详见 apps/web/src/main.ts 结尾。'
+    expect(posterExcerpt(body, [0, body.indexOf(' 结尾')])).toBe('详见 …')
+    expect(posterExcerpt('上线时间 2024/05/06 定了。')).toBe('上线时间 2024/05/06 定了。')
+    expect(posterExcerpt('普通文字与中文，标点！不受影响。')).toBe('普通文字与中文，标点！不受影响。')
+  })
 })

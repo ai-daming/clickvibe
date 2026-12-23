@@ -1,8 +1,11 @@
 export type Passage = readonly [number, number]
 
 // Match against the entire post BEFORE slicing: a user can select part of a URL.
+// Issue references may carry a repo prefix (repo#123), paths may be relative
+// (apps/web/src) or absolute (/etc/hosts), and the letter lookahead keeps
+// digit-only runs such as the date 2024/05/06 visible.
 const address =
-  /(?:[a-z][\w+.-]*:\/\/|mailto:|cv-artifact:|www\.)[^\s，。；！？、（）【】《》“”"'<>]+|(?:[\w.+-]+@)?(?:[\w-]+\.)+[a-z]{2,63}\b(?::\d+)?(?:[/?#][^\s，。；！？、（）【】《》“”"'<>]*)?|(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|\[[a-f\d:]+\])(?::\d+)?(?:\/[^\s，。；！？、（）【】《》“”"'<>]*)?|(?:[\w.-]+\/[\w.-]+)?#\d+|(?:\/[\w.-]+){2,}/gi
+  /(?:[a-z][\w+.-]*:\/\/|mailto:|cv-artifact:|www\.)[^\s，。；！？、（）【】《》“”"'<>]+|(?:[\w.+-]+@)?(?:[\w-]+\.)+[a-z]{2,63}\b(?::\d+)?(?:[/?#][^\s，。；！？、（）【】《》“”"'<>]*)?|(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|\[[a-f\d:]+\])(?::\d+)?(?:\/[^\s，。；！？、（）【】《》“”"'<>]*)?|(?:[\w.-]+(?:\/[\w.-]+)*)?#\d+|(?=[\w./-]*[A-Za-z_])(?:(?:\/|[\w.-]+\/)[\w.-]+){2,}/gi
 
 function graphemes(s: string) {
   if (typeof Intl.Segmenter !== 'function') return Array.from(s)
