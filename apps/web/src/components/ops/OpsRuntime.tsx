@@ -34,7 +34,8 @@ import {
 
 const REFRESH_MS = 10_000
 
-export default function OpsRuntime(_props: OpsViewProps) {
+export default function OpsRuntime({ lockedProject, project }: OpsViewProps) {
+  const title = lockedProject ? '合并队列' : '运行态'
   const [status, setStatus] = useState<StatusResponse | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [meta, setMeta] = useState('运行态每 10 秒自动刷新。')
@@ -98,16 +99,16 @@ export default function OpsRuntime(_props: OpsViewProps) {
   }, [load, clearTimer])
 
   return (
-    <section aria-label="运行态" className="space-y-4">
+    <section aria-label={title} className="space-y-4">
       <div className="flex flex-wrap items-center gap-2">
-        <h2 className="text-base font-semibold">运行态</h2>
+        <h2 className="text-base font-semibold">{title}</h2>
         <span className="text-xs text-inkMuted" data-testid="runtime-meta">
           {meta}
         </span>
         <button
           type="button"
           onClick={() => void load()}
-          aria-label="手动刷新运行态"
+          aria-label={lockedProject ? '刷新合并队列' : '手动刷新运行态'}
           className="ml-auto rounded-lg border border-line px-3 py-1 text-sm hover:bg-surface"
         >
           刷新
@@ -131,7 +132,9 @@ export default function OpsRuntime(_props: OpsViewProps) {
       )}
       {!status && !error && <p className="text-sm text-inkMuted">正在加载运行态…</p>}
       {!status && error && <p className="text-sm text-inkMuted">未显示运行态数据，可点击重试。</p>}
-      {status && <RuntimeData status={status} />}
+      {status && (lockedProject
+        ? <ProjectSection projects={status.projects.filter(p => p.name === project)} />
+        : <RuntimeData status={status} />)}
     </section>
   )
 }

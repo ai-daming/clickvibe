@@ -58,6 +58,7 @@ export type OpsLocateTarget =
  * the view for a new target.
  */
 export interface OpsViewProps {
+  lockedProject?: boolean
   projects: string[]
   project: string
   onProjectChange: (project: string) => void

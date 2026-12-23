@@ -56,6 +56,7 @@ export default function OpsUsage({
   projects,
   project,
   onProjectChange,
+  lockedProject,
   onOpenIssue,
   onLocate,
   initialLocate,
@@ -227,6 +228,7 @@ export default function OpsUsage({
           <select
             aria-label="用量项目筛选"
             value={project}
+            disabled={lockedProject}
             onChange={(e) => onProjectChange(e.target.value)}
             className="ml-1 rounded-md border border-line bg-surface px-2 py-1 text-sm"
           >

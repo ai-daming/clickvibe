@@ -1,8 +1,9 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Menu, PanelLeftClose, PanelLeftOpen } from 'lucide-react'
 import Logo from './components/Logo'
 import NavTabs, { type View } from './components/NavTabs'
 import OpsArea from './components/ops/OpsArea'
-import type { FocusIssue, OpsLocateTarget } from './components/ops/contracts'
+import type { FocusIssue, OpsLocateTarget, OpsSubview } from './components/ops/contracts'
 import Workspace from './components/Workspace'
 
 // App is the two-half shell from #626: the requirement workspace (#627)
@@ -20,6 +21,39 @@ import Workspace from './components/Workspace'
 export default function App() {
   const [view, setView] = useState<View>('workspace')
   const [focusIssue, setFocusIssue] = useState<FocusIssue | null>(null)
+  const [collapsed, setCollapsed] = useState(false)
+  const [drawer, setDrawer] = useState(false)
+  const [systemScope, setSystemScope] = useState({ project: '', page: 'overview' as OpsSubview })
+  const menu = useRef<HTMLButtonElement>(null)
+  const collapseButton = useRef<HTMLButtonElement>(null)
+  const closeDrawer = useCallback(() => {
+    setDrawer(false)
+    menu.current?.focus()
+  }, [])
+  useEffect(() => {
+    if (!drawer) return
+    const body = menu.current?.parentElement?.querySelectorAll<HTMLElement>('main')
+    body?.forEach((pane) => {
+      pane.inert = true
+    })
+    collapseButton.current?.focus()
+    const wide = window.matchMedia('(min-width: 781px)')
+    const resize = () => {
+      if (wide.matches) setDrawer(false)
+    }
+    wide.addEventListener('change', resize)
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') closeDrawer()
+    }
+    document.addEventListener('keydown', escape)
+    return () => {
+      body?.forEach((pane) => {
+        pane.inert = false
+      })
+      wide.removeEventListener('change', resize)
+      document.removeEventListener('keydown', escape)
+    }
+  }, [drawer, closeDrawer])
   const focusNonce = useRef(0)
   const [opsEntry, setOpsEntry] = useState<{ target: OpsLocateTarget; nonce: number } | null>(null)
   const opsNonce = useRef(0)
@@ -47,25 +81,65 @@ export default function App() {
     [openIssue],
   )
 
+  const system = view === 'ops'
   return (
-    <div className="flex h-screen flex-col">
-      <header className="flex items-center gap-3 border-b border-line px-4 py-3">
-        <Logo className="h-8 w-8" />
-        <div className="flex flex-col">
-          <span className="text-sm font-semibold">ClickVibe</span>
-          <span className="text-xs text-inkMuted">需求工作台</span>
+    <div className={`cv-app${collapsed ? ' compact' : ''}${drawer ? ' show-menu' : ''}`}>
+      <button
+        className="cv-icon cv-menu"
+        ref={menu}
+        aria-label="打开导航"
+        aria-expanded={drawer}
+        onClick={() => {
+          if (window.matchMedia('(max-width: 780px)').matches) setDrawer(true)
+          else setCollapsed(false)
+        }}
+      >
+        <Menu />
+      </button>
+      {drawer && <button aria-label="关闭导航" className="cv-backdrop" onClick={closeDrawer} />}
+      <header className="cv-brand">
+        <div className="flex items-center gap-2">
+          <Logo className="h-7 w-7" />
+          <strong>ClickVibe</strong>
+          <button
+            ref={collapseButton}
+            className="cv-icon ml-auto"
+            aria-label={drawer ? '收起导航' : collapsed ? '展开侧栏' : '收起侧栏'}
+            onClick={() => {
+              if (drawer) closeDrawer()
+              else setCollapsed((v) => !v)
+            }}
+          >
+            {collapsed ? <PanelLeftOpen /> : <PanelLeftClose />}
+          </button>
         </div>
-        <nav aria-label="主导航" className="ml-auto">
-          <NavTabs view={view} onChange={setView} />
-        </nav>
+        <NavTabs
+          view={view}
+          onChange={(v) => {
+            setView(v)
+            setDrawer(false)
+          }}
+        />
       </header>
-      <main className="flex min-h-0 flex-1 flex-col">
-        {view === 'workspace' ? (
-          <Workspace focusIssue={focusIssue} onFocusConsumed={focusConsumed} onLocate={onLocate} />
-        ) : (
-          <OpsArea onOpenIssue={openIssue} entry={opsEntry} onEntryConsumed={entryConsumed} />
-        )}
-      </main>
+      <div hidden={system} className={system ? undefined : 'contents'}>
+        <Workspace
+          focusIssue={focusIssue}
+          onFocusConsumed={focusConsumed}
+          onLocate={onLocate}
+          active={!system}
+          onNavigate={() => setDrawer(false)}
+        />
+      </div>
+      {system && (
+        <OpsArea
+          onOpenIssue={openIssue}
+          entry={opsEntry}
+          onEntryConsumed={entryConsumed}
+          scope={systemScope}
+          onScopeChange={setSystemScope}
+          onNavigate={() => setDrawer(false)}
+        />
+      )}
     </div>
   )
 }

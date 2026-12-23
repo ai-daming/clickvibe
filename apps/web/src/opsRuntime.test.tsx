@@ -1030,3 +1030,17 @@ describe('runtime status validation', () => {
     expect(isValidTeamSnapshot('bad-snapshot-is-a-card-level-issue')).toBe(false)
   })
 })
+
+it('isolates a project queue and refreshes it without showing system resources', async () => {
+  const data = makeStatus()
+  data.projects.push({ ...data.projects[0], name: 'bar', base: 'private-branch' })
+  const fetchMock = stubStatus(data)
+  render(<OpsRuntime {...props} project="foo" lockedProject />)
+  expect(await screen.findByText('foo')).toBeVisible()
+  expect(screen.queryByText('private-branch')).toBeNull()
+  expect(screen.queryByText(/runner-a/)).toBeNull()
+  data.projects[0].queue = []
+  fireEvent.click(screen.getByRole('button', { name: '刷新合并队列' }))
+  expect(await screen.findByText('队列为空。')).toBeVisible()
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+})

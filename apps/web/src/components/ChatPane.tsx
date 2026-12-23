@@ -1,3 +1,4 @@
+import TurnIcon, { displayPhase } from './TurnIcon'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { apiPost, apiTalk, discussionTimeout } from '../api/client'
 import type { ConvView, Item, Message } from '../api/types'
@@ -29,6 +30,8 @@ interface Props extends ApprovalProps {
 export default function ChatPane({ conv, issueMessages, item, modelEnabled, roundTimeoutMs, ...approval }: Props) {
   const { actionBusy, onActionBusyChange, onConflict, onRefresh } = approval
   const turn = turnOf(conv, item, modelEnabled)
+  const phase = displayPhase(turn.phase, item)
+  const title = conv.issue_id && (item?.issue.title || conv.drafts[conv.drafts.length - 1]?.title)
   const [text, setText] = useState('')
   const [atts, setAtts] = useState<AttachmentSet>({ files: [], refs: [] })
   const [busy, setBusy] = useState(false)
@@ -290,9 +293,17 @@ export default function ChatPane({ conv, issueMessages, item, modelEnabled, roun
   return (
     <section aria-label="对话" className="flex h-full min-h-0 flex-col">
       <header className="flex items-center gap-2 border-b border-line px-4 py-2">
-        <TurnBadge phase={turn.phase} label={turn.label} />
+        {title && (
+          <h1 title={title} className="min-w-0 truncate text-lg font-semibold max-sm:text-base">
+            {title}
+          </h1>
+        )}
+        <span className={`cv-badge shrink-0 tone-${phase}`}>
+          <TurnIcon phase={phase} />
+          {turn.label}
+        </span>
         {conv.archived_at && <span className="text-xs text-inkMuted">已归档</span>}
-        <div className="relative ml-auto">
+        <div className="relative ml-auto shrink-0">
           <button
             type="button"
             aria-label="更多操作"
@@ -660,9 +671,4 @@ function RoundStream({ conv }: { conv: ConvView }) {
       )}
     </div>
   )
-}
-
-function TurnBadge({ phase, label }: { phase: string; label: string }) {
-  void phase
-  return <span className="rounded-full bg-surfaceRaised px-2.5 py-0.5 text-xs font-medium text-ink ring-1 ring-line">{label}</span>
 }
