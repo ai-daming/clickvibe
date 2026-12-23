@@ -9,6 +9,7 @@ import {
   fetchLogJson,
   loadFailureMessage,
   omitKey,
+  originalScopeLabel,
   validateOriginal,
   type ItemState,
 } from './logOriginalModel'
@@ -48,6 +49,8 @@ export default function LogOriginal({ event, index, onPin }: LogOriginalProps) {
   const project = event.project ?? ''
   const issue = event.issue ?? ''
   const id = event.id ?? ''
+  const scopeLabel = originalScopeLabel(project, issue, id)
+  const missingScope = [!project && '项目', !issue && '工单号', !id && '事件 ID'].filter(Boolean)
   const [loadKey, setLoadKey] = useState(0)
   const [state, setState] = useState<LoadState>({ status: 'loading' })
   const [pinnedOverrides, setPinnedOverrides] = useState<Record<string, boolean>>({})
@@ -90,7 +93,10 @@ export default function LogOriginal({ event, index, onPin }: LogOriginalProps) {
 
     if (!project || !issue || !id) {
       clearTimeout(timer)
-      setState({ status: 'error', message: '缺少项目、工单或事件 ID，无法展开原文' })
+      setState({
+        status: 'error',
+        message: `缺少${missingScope.join('、') || '项目、工单或事件 ID'}，无法展开原文（定位范围：${scopeLabel}）`,
+      })
       return () => {
         alive = false
         clearTimeout(timer)
@@ -134,7 +140,7 @@ export default function LogOriginal({ event, index, onPin }: LogOriginalProps) {
       ctrl.abort()
       if (loadCtrl.current === ctrl) loadCtrl.current = null
     }
-  }, [project, issue, id, loadKey])
+  }, [project, issue, id, loadKey, scopeLabel, missingScope.join('、')])
 
   const cancelLoad = useCallback(() => {
     userCancelled.current = true
@@ -220,8 +226,11 @@ export default function LogOriginal({ event, index, onPin }: LogOriginalProps) {
   return (
     <div
       data-testid="log-original"
-      className="mt-2 space-y-2 rounded-md bg-surface p-2 text-xs ring-1 ring-line"
+      className="mt-2 min-w-0 space-y-2 rounded-md bg-surface p-2 text-xs ring-1 ring-line"
     >
+      <p className="break-words text-inkMuted" data-testid="log-original-scope">
+        定位范围：{scopeLabel}
+      </p>
       {state.status === 'loading' && (
         <div role="status" className="flex flex-wrap items-center gap-2 text-inkMuted">
           <span>正在读取原文…</span>
@@ -244,7 +253,7 @@ export default function LogOriginal({ event, index, onPin }: LogOriginalProps) {
       )}
       {state.status === 'error' && (
         <div role="alert" className="flex flex-wrap items-center gap-2 text-danger">
-          <span>{state.message}</span>
+          <span className="break-words">{state.message}</span>
           <button type="button" className="rounded border border-line px-2 py-0.5 hover:text-ink" onClick={reload}>
             重试
           </button>

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Search } from 'lucide-react'
 import type { Item } from '../api/types'
 import type { OpsLocateTarget } from './ops/contracts'
+import type { LogLocate, UsageLocate } from './ops/locate'
 import OpsLogs from './ops/OpsLogs'
 import OpsUsage from './ops/OpsUsage'
 import OpsItemCard from './ops/OpsItemCard'
@@ -18,9 +19,20 @@ interface Props {
   refresh: () => void
   openIssue: (project: string, id: string) => void
   onLocate?: (target: OpsLocateTarget) => void
+  initialLocate?: LogLocate | UsageLocate | null
 }
 
-export default function ProjectPage({ page, scope, items, error, loading, refresh, openIssue, onLocate }: Props) {
+export default function ProjectPage({
+  page,
+  scope,
+  items,
+  error,
+  loading,
+  refresh,
+  openIssue,
+  onLocate,
+  initialLocate,
+}: Props) {
   const [query, setQuery] = useState('')
   const [now, setNow] = useState(Date.now)
   const { project } = scope
@@ -39,6 +51,7 @@ export default function ProjectPage({ page, scope, items, error, loading, refres
         lockedProject
         onOpenIssue={openIssue}
         onLocate={onLocate}
+        initialLocate={initialLocate ?? null}
       />
     )
   }

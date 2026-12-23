@@ -8,6 +8,7 @@ import {
   EMPTY_USAGE_FILTERS,
   USAGE_STATES,
   detailInRow,
+  detailKey,
   gapWindowText,
   locateToUsageQuery,
   normalizeUsageReport,
@@ -203,7 +204,7 @@ export default function OpsUsage({
   )
 
   return (
-    <section aria-label="模型用量" className="space-y-4" aria-busy={loading}>
+    <section aria-label="模型用量" className="min-w-0 space-y-4" aria-busy={loading}>
       <h2 className="text-base font-semibold">模型用量</h2>
 
       {locateNotice && (
@@ -224,7 +225,7 @@ export default function OpsUsage({
         }}
       >
         <label className="text-sm">
-          项目
+          {lockedProject ? '当前项目' : '来源项目'}
           <select
             aria-label="用量项目筛选"
             value={project}
@@ -232,7 +233,7 @@ export default function OpsUsage({
             onChange={(e) => onProjectChange(e.target.value)}
             className="ml-1 rounded-md border border-line bg-surface px-2 py-1 text-sm"
           >
-            <option value="">全部项目</option>
+            {!lockedProject && <option value="">全部项目</option>}
             {project && !projects.includes(project) && (
               <option value={project}>{project}</option>
             )}
@@ -370,7 +371,11 @@ export default function OpsUsage({
           )}
 
           {report.rows.length === 0 ? (
-            <p className="text-sm text-inkMuted">没有符合条件的聚合用量记录。</p>
+            <p className="text-sm text-inkMuted" data-testid="usage-rows-empty">
+              {report.gaps.length > 0
+                ? '已读取范围内没有符合条件的聚合用量记录；上述读取缺口未计入，不能据此判断为零用量或没有执行。'
+                : '本次查询范围内没有符合条件的聚合用量记录。'}
+            </p>
           ) : (
             <UsageTable rows={report.rows} selectedKey={selectedRow} onSelect={setSelectedRow} />
           )}
@@ -393,16 +398,22 @@ export default function OpsUsage({
               )}
             </div>
             {report.details.length === 0 ? (
-              <p className="text-sm text-inkMuted">没有可显示的单次请求明细。</p>
+              <p className="text-sm text-inkMuted" data-testid="usage-details-empty">
+                {report.gaps.length > 0
+                  ? '已读取范围内没有可展开的单次请求明细；读取缺口范围未计入，不能据此判断为未执行或零用量。'
+                  : '本次查询范围内没有可显示的单次请求明细。'}
+              </p>
             ) : filteredDetails.length === 0 ? (
               <p className="text-sm text-inkMuted" data-testid="usage-details-empty-row">
-                当前返回的明细中没有该聚合的请求（可能被 limit 截断）；可清除或增大条数后重新查询。
+                当前返回的明细中没有该聚合的请求（可能被 limit
+                截断，或该聚合对应的调用未随本次返回）。本次可定位范围：返回{' '}
+                {report.details.length} 条明细；可清除下钻或增大条数后重新查询，不能据此判断该聚合未执行或为零用量。
               </p>
             ) : (
               <ol aria-label="用量明细列表" className="space-y-2">
-                {filteredDetails.map((d, i) => (
+                {filteredDetails.map((d) => (
                   <UsageDetailCard
-                    key={`${d.date}-${d.fact.request_id ?? d.fact.message_id ?? d.fact.index ?? i}`}
+                    key={detailKey(d)}
                     detail={d}
                     onLocate={onLocate}
                     onOpenIssue={onOpenIssue}
