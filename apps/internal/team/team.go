@@ -155,6 +155,7 @@ type member struct {
 	item            string      // batch identity (request/position) of the member's current delegation
 	discussionFrom  string      // non-empty only while a worker answers a discussion; protected by t.mu
 	answerOf        *workResult // only a clean answer may retain the immediately preceding result; guarded by t.mu
+	syncedBase      string      // #691 delivery and cv_sync baseline: the round base on resume, advanced by cv_sync; guarded by t.mu
 	// kind is the organizational role the Lead invited this reviewer with
 	// (empty delivery, specialist, consult), mustObject binds an
 	// object-only review: every formal handoff of that review must name
@@ -1199,6 +1200,9 @@ func (t *team) assign(ctx context.Context, out operation) error {
 		t.mu.Lock()
 		m.wt = wt
 		m.start = start
+		// The fresh checkout stands on start, so a previous baseline does
+		// not carry over (#691).
+		m.syncedBase = ""
 		t.mu.Unlock()
 		roster = append(roster, spawn{a, m, d})
 	}
@@ -1619,6 +1623,10 @@ func (t *team) workerTurn(ctx context.Context, m *member, base string, inputs []
 		}
 		t.mu.Lock()
 		m.start = head
+		// The round base is the checkout's trusted baseline for delivery
+		// and cv_sync: a stale synced baseline must not survive adoption,
+		// and sync needs a commit the trusted repository knows (#691).
+		m.syncedBase = base
 		t.mu.Unlock()
 		_ = t.logMemberEvent(ctx, m, protocol.Event{Kind: "worker_started", Text: res.item})
 	}
@@ -1665,7 +1673,15 @@ func (t *team) workerTurn(ctx context.Context, m *member, base string, inputs []
 			return
 		}
 		if out.Action == "done" {
-			commits, err := captureCommits(ctx, t.repo, m.wt, base, m.id)
+			// Pack against the checkout's effective baseline (#691): the
+			// round base unless cv_sync advanced it. Skipping history up to
+			// the synced baseline keeps the worker's own earlier commits
+			// through the merge commit's first-parent chain.
+			t.mu.Lock()
+			effective := captureBaseLocked(m, base)
+			t.mu.Unlock()
+			res.base = effective
+			commits, err := captureCommits(ctx, t.repo, m.wt, effective, m.id)
 			if err != nil {
 				res.err = err
 				return
@@ -1674,7 +1690,7 @@ func (t *team) workerTurn(ctx context.Context, m *member, base string, inputs []
 			if len(commits) > 0 {
 				res.head = commits[len(commits)-1]
 			} else {
-				res.head = base
+				res.head = effective
 			}
 			// The result record carries the exact delivered commits, so the
 			// adoption and the projection can bind them without parsing the
@@ -1686,6 +1702,16 @@ func (t *team) workerTurn(ctx context.Context, m *member, base string, inputs []
 }
 
 var errUnconfirmedDone = errors.New("worker exited after cv_done, delivery not confirmed")
+
+// captureBaseLocked returns the baseline a member's checkout stands on for
+// delivery capture: its cv_sync baseline when one applies, else the
+// delegation's round base. The caller holds t.mu.
+func captureBaseLocked(m *member, base string) string {
+	if m.syncedBase != "" {
+		return m.syncedBase
+	}
+	return base
+}
 
 // A partial approval covers only the integrated candidate.
 func (t *team) outstanding() bool {

@@ -166,7 +166,7 @@ func (s *Server) acceptExecArtifact(ctx context.Context, claim, adir, kind, dige
 	}
 	s.leases.Lock()
 	defer s.leases.Unlock()
-	if l := s.active[claim]; l == nil {
+	if l := s.active[claim]; l == nil || l.Released {
 		return ErrStale
 	} else if !s.now().Before(l.Until) {
 		return errLeaseExpired
