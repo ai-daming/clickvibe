@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -125,9 +126,27 @@ func TestQueueTurnConcurrentTurnsDispatchOnce(t *testing.T) {
 // outcome: no double failure charge, no ghost lease, no resurrected claim.
 func TestQueueReclaimVsCancelHandoff(t *testing.T) {
 	t.Parallel()
+	// Prepare the parked decision through Claim and Finish once. Each race
+	// gets a private repository, host, server root, and verification lease.
+	template, host, project, _ := setup(t, false)
+	parkOne(t, template, host, project)
 	for round := 0; round < 20; round++ {
-		s, f, pr, _ := setup(t, false)
-		parkOne(t, s, f, pr)
+		repo := t.TempDir()
+		if err := os.CopyFS(repo, os.DirFS(project.Path)); err != nil {
+			t.Fatal(err)
+		}
+		s, f, pr, _ := setupRepo(t, repo, false)
+		f.base = host.base
+		ctx := t.Context()
+		d := readDecisionOr(t, ctx, pr, "opaque")
+		if d.Lane == nil || d.Lane.Stage != laneWait {
+			t.Fatalf("round %d: missing parked template position: %+v", round, d.Lane)
+		}
+		// The persisted policy also identifies the repository path.
+		d.Lane.Policy = policy(pr)
+		if err := d.save(ctx, pr, "opaque"); err != nil {
+			t.Fatal(err)
+		}
 		vj, err := s.queueTurn(t.Context(), pr, false, false)
 		if err != nil || vj.Claim == "" {
 			t.Fatalf("dispatch: %+v %v", vj, err)
@@ -135,7 +154,6 @@ func TestQueueReclaimVsCancelHandoff(t *testing.T) {
 		// The Runner died without a result: the lease expires untouched.
 		live := s.now
 		s.now = func() time.Time { return live().Add(2 * time.Hour) }
-		ctx := t.Context()
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() { defer wg.Done(); _, _ = s.queueTurn(ctx, pr, false, false) }()
@@ -146,7 +164,7 @@ func TestQueueReclaimVsCancelHandoff(t *testing.T) {
 		if slot == nil {
 			t.Fatalf("round %d: the parked position must survive the handoff", round)
 		}
-		d := readDecisionOr(t, ctx, pr, "opaque")
+		d = readDecisionOr(t, ctx, pr, "opaque")
 		if d.Drifts > 1 {
 			t.Fatalf("round %d: at most one interruption may be charged, got %d", round, d.Drifts)
 		}

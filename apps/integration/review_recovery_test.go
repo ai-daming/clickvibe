@@ -116,7 +116,10 @@ func expireLeaseFile(t *testing.T, archive, claim string) {
 
 func reviewRunnerModels(t *testing.T, bin, leadPre, workerScript, reviewerSummary string) p.Models {
 	t.Helper()
-	lead := fake(t, bin, "lead", fmt.Sprintf(`cat > "$TMPDIR/lead-in-$$"
+	// Linux gives each model launch its own PID namespace, so separate
+	// Lead launches in the same round can see the same shell PID.
+	lead := fake(t, bin, "lead", fmt.Sprintf(`in=$(mktemp "$TMPDIR/lead-in-XXXXXXXX")
+cat > "$in"
 %s
 call() { curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "$1" "$CLICKVIBE_MCP" >/dev/null || exit 23; }
 if [ -f "$TMPDIR/assigned" ]; then
