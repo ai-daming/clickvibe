@@ -66,7 +66,16 @@ jobs:
           (CV_SKIP_WEB_BUILD=1 go vet ./... && CV_SKIP_WEB_BUILD=1 ./build.sh) &
           vet_build_pid=$!
 
-          (go list ./cmd/... ./internal/... | grep -v '/internal/host' | xargs go test -race -timeout 240s) &
+          (
+            core_status=0
+            go list ./cmd/... ./internal/... |
+              grep -Ev '/internal/(host|server$|team$)' |
+              xargs -r go test -race -timeout 240s || core_status=1
+
+            # These suites exceeded the 4-minute package limit on hosted runners.
+            go test -race -timeout 10m ./internal/server ./internal/team || core_status=1
+            exit "$core_status"
+          ) &
           core_tests_pid=$!
 
           go test -timeout 240s ./internal/host/... ./integration &
