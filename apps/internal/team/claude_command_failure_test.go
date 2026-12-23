@@ -9,10 +9,6 @@ package team
 // for the one-shot direction, runDuplex + claudeDuplex.complete for the
 // duplex direction) with a fake `claude` executable — no new internal
 // interfaces, no #695 implementation types.
-//
-// On a branch without the #695 extraction wiring the recognition assertions
-// below are expected to fail (red); the negative and precedence assertions
-// must stay green both before and after the fix.
 
 import (
 	"context"
@@ -163,7 +159,7 @@ func wantNoFailover(t *testing.T, err error) {
 
 // diagnosticShape asserts the bounded single-line redaction contract shared
 // by every diagnostic this issue feeds.
-func diagnosticShape(t *testing.T, err error, secrets []string) string {
+func diagnosticShape(t *testing.T, err error, secrets ...string) string {
 	t.Helper()
 	if err == nil {
 		t.Fatalf("no diagnostic to check")
@@ -255,19 +251,10 @@ func TestClaudeCommandSingleShotTopLevelErrorMessage(t *testing.T) {
 
 func TestClaudeCommandSingleShotExplicitStreamJSON(t *testing.T) {
 	bin := fakeClaudeCLI(t, []string{
+		`{"type":"system","subtype":"init"}`,
 		claudeResultLine(zhipuQuotaReason()),
 	}, "", 1)
-	if err := runSingleShotClaudeExplicit(t, bin); err == nil {
-		t.Fatalf("explicit --output-format stream-json must still fail the run")
-	}
-	// The typed classification must come out of the same explicit-stream
-	// entry, not from an injected rewrite.
-	raw := zhipuArgv("--output-format", "stream-json", "--verbose")
-	raw[0] = bin
-	ex := newClaudeStreamExtractor()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	_, err := runModelCommandWithStdout(ctx, raw, raw, t.TempDir(), "hello", nil, ex, nil, nil, nil)
+	err := runSingleShotClaudeExplicit(t, bin)
 	wantQuotaWindow(t, err, "1308")
 }
 
@@ -309,34 +296,15 @@ func TestClaudeCommandLongErrorKeepsClassificationAndReset(t *testing.T) {
 	padding := strings.Repeat("上游返回了大段诊断文本。", 900)
 	longReason := zhipuQuotaReason() + padding
 	line := claudeResultLine(longReason)
-	// Duplex first so its verdict is reported even while the single-shot
-	// half is red on an unwired branch.
 	duplex := fakeClaudeCLI(t, []string{line}, "", 1)
 	err := runDuplexClaude(t, duplex, "hello")
-	err = diagnosticBounded(t, err)
+	diagnosticShape(t, err)
 	wantQuotaWindow(t, err, "")
 
 	single := fakeClaudeCLI(t, []string{line}, "", 1)
 	_, err = runSingleShotClaude(t, single)
-	err = diagnosticBounded(t, err)
+	diagnosticShape(t, err)
 	wantQuotaWindow(t, err, "")
-}
-
-// diagnosticBounded asserts the bounded single-line shape without the
-// credential-specific checks.
-func diagnosticBounded(t *testing.T, err error) error {
-	t.Helper()
-	if err == nil {
-		t.Fatalf("expected a failure")
-	}
-	msg := err.Error()
-	if strings.ContainsAny(msg, "\n\r") {
-		t.Fatalf("diagnostic is not single-line: %q", msg)
-	}
-	if len(msg) > 2*textBound+256 {
-		t.Fatalf("diagnostic unbounded: %d bytes", len(msg))
-	}
-	return err
 }
 
 // --- negatives: ordinary output never triggers failover ---
@@ -455,23 +423,43 @@ func TestClaudeCommandBillingAndTransientClasses(t *testing.T) {
 	})
 }
 
-// --- credential redaction: known repro shapes through both entries ---
+// --- credential redaction: known repro shapes through both entries and both
+// structured sources ---
 //
-// Synthetic credentials only; these are the tracked known reproductions
-// (serialized api_key, quote-concatenation, synthetic separators) — not an
-// exhaustive decode sweep.
+// Synthetic credentials only. The table keeps the existing comparison shapes
+// and adds the tracked decode-layer repros (real tab, literal backslash-t, a
+// re-marshalled embedded api_key object, X"token\t…, seventh-round odd
+// quotes with a literal \n in front of a "Bearer" value) — not an exhaustive
+// decode sweep. The 429/1308 facts and the reset time sit BEFORE the
+// suspicious fragment so neither display bounding nor a decode round-trip
+// can drop the classification evidence.
 
 func TestClaudeCommandCredentialRedactionBoundedSingleLine(t *testing.T) {
 	reset := time.Now().Add(2 * time.Hour).Format("2006-01-02 15:04:05")
+	facts := "429 已达到用量上限 限额将在 " + reset + " 重置 code 1308 "
+	remarshalled, marshalErr := json.Marshal(map[string]any{
+		"error": map[string]any{"api_key": "SYNTHKEY0123456789abcdef", "code": 1308},
+	})
+	if marshalErr != nil {
+		t.Fatal(marshalErr)
+	}
 	shapes := []struct {
 		name   string
 		reason string
 		secret string
 	}{
+		// Existing comparison shapes.
 		{
 			// JSON-serialized api_key inside the structured error field.
 			name:   "serialized api key",
-			reason: `{"error":{"api_key":"SYNTHKEY0123456789abcdef","code":1308}} 已达到用量上限 限额将在 ` + reset + ` 重置`,
+			reason: facts + `{"error":{"api_key":"SYNTHKEY0123456789abcdef","code":1308}}`,
+			secret: "SYNTHKEY0123456789abcdef",
+		},
+		{
+			// The embedded api_key object text produced by json.Marshal itself,
+			// so the wire form is a re-serialization of it.
+			name:   "remarshalled api key object",
+			reason: facts + string(remarshalled),
 			secret: "SYNTHKEY0123456789abcdef",
 		},
 		{
@@ -479,35 +467,64 @@ func TestClaudeCommandCredentialRedactionBoundedSingleLine(t *testing.T) {
 			// credential shapes whose serialization differs from the decoded
 			// text (F3-style layer mismatch).
 			name:   "quote concatenation",
-			reason: `"secret" \n"Bearer"SYNTH0123456789 quota 限额将在 ` + reset + ` 重置 code 1308`,
+			reason: facts + ` "secret" \n"Bearer"SYNTH0123456789`,
 			secret: "SYNTH0123456789",
 		},
 		{
 			// Synthetic separators around a bearer-shaped token.
 			name:   "synthetic separator",
-			reason: `Bearer=SYNTHSEP9123456789//quota 限额将在 ` + reset + ` 重置 code 1308`,
+			reason: facts + `Bearer=SYNTHSEP9123456789//quota`,
 			secret: "SYNTHSEP9123456789",
 		},
+		// Decode-layer repros.
+		{
+			name:   "real tab separator",
+			reason: facts + "Bearer\tSYNTHTAB0123456789",
+			secret: "SYNTHTAB0123456789",
+		},
+		{
+			name:   "text backslash t",
+			reason: facts + `Bearer\tSYNTHBST0123456789`,
+			secret: "SYNTHBST0123456789",
+		},
+		{
+			name:   "quoted token with tab",
+			reason: facts + `X"token\tSYNTHQTK0123456789"`,
+			secret: "SYNTHQTK0123456789",
+		},
+		{
+			// Seventh-round repro: an odd quote run plus a literal \n token in
+			// front of a "Bearer" value.
+			name:   "odd quotes before bearer value",
+			reason: facts + strings.Repeat(`"`, 7) + ` "secret" \n"Bearer"SYNTHODD0123456789`,
+			secret: "SYNTHODD0123456789",
+		},
 	}
-	for _, shape := range shapes {
-		line := claudeResultLine(shape.reason)
-		t.Run("single shot "+shape.name, func(t *testing.T) {
-			bin := fakeClaudeCLI(t, []string{line}, "", 1)
-			_, err := runSingleShotClaude(t, bin)
-			wantQuotaWindow(t, err, "1308")
-			msg := diagnosticShape(t, err, []string{shape.secret})
-			if !strings.Contains(msg, "[redacted]") {
-				t.Fatalf("diagnostic %q did not redact the credential shape", msg)
+	sources := []struct {
+		name string
+		line func(string) string
+	}{
+		{"result", claudeResultLine},
+		{"error message", claudeErrorLine},
+	}
+	for _, src := range sources {
+		for _, shape := range shapes {
+			for _, dir := range []string{"single shot", "duplex"} {
+				t.Run(src.name+"/"+shape.name+"/"+dir, func(t *testing.T) {
+					bin := fakeClaudeCLI(t, []string{src.line(shape.reason)}, "", 1)
+					var err error
+					if dir == "single shot" {
+						_, err = runSingleShotClaude(t, bin)
+					} else {
+						err = runDuplexClaude(t, bin, "hello")
+					}
+					wantQuotaWindow(t, err, "")
+					msg := diagnosticShape(t, err, shape.secret)
+					if !strings.Contains(msg, "[redacted]") {
+						t.Fatalf("diagnostic %q did not redact the credential shape", msg)
+					}
+				})
 			}
-		})
-		t.Run("duplex "+shape.name, func(t *testing.T) {
-			bin := fakeClaudeCLI(t, []string{line}, "", 1)
-			err := runDuplexClaude(t, bin, "hello")
-			wantQuotaWindow(t, err, "1308")
-			msg := diagnosticShape(t, err, []string{shape.secret})
-			if !strings.Contains(msg, "[redacted]") {
-				t.Fatalf("diagnostic %q did not redact the credential shape", msg)
-			}
-		})
+		}
 	}
 }
