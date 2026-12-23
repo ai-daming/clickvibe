@@ -33,15 +33,16 @@ function ChannelRow({
   atLabel,
 }: {
   label: string
-  channel: ChannelStatusView
+  channel?: ChannelStatusView
   names: Record<string, string>
   atLabel: string
 }) {
-  const stateName = knownName(names, channel.state)
+  const state = channel?.state
+  const stateName = state === undefined ? '未收到状态' : knownName(names, state)
   const tone =
-    channel.state === 'ok' || channel.state === 'connected' || channel.state === 'webhook'
+    state === 'ok' || state === 'connected' || state === 'webhook'
       ? 'ok'
-      : channel.state === 'error' || channel.state === 'disconnected'
+      : state === 'error' || state === 'disconnected'
         ? 'off'
         : undefined
   return (
@@ -51,7 +52,7 @@ function ChannelRow({
     >
       <span className="text-sm">{label}</span>
       <Badge tone={tone}>{stateName}</Badge>
-      {channel.at && <Kv label={atLabel} value={formatTime(channel.at)} />}
+      {channel?.at && <Kv label={atLabel} value={formatTime(channel.at)} />}
     </div>
   )
 }

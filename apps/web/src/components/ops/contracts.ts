@@ -6,7 +6,7 @@
 // each other through `OpsLocateTarget` (see ./locate.ts for the model).
 
 import type { LogLocate, UsageLocate } from './locate'
-import type { StatusResponse } from '../../api/types'
+import type { RuntimeStatus } from './runtimeModel'
 
 export const RUNTIME_SUBVIEWS = [
   { id: 'runtime', label: '系统总览' },
@@ -91,6 +91,6 @@ export interface OpsViewProps {
 /** Runtime pages share the full snapshot. The system project filter is
  * separate from the project and issue passed to the workspace jump.
  */
-export interface RuntimeViewProps extends Pick<OpsViewProps, 'project' | 'onOpenIssue'> {
-  status: StatusResponse
+export interface RuntimeViewProps extends Pick<OpsViewProps, 'project' | 'onOpenIssue' | 'onLocate'> {
+  status: RuntimeStatus
 }
