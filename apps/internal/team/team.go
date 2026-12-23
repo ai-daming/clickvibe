@@ -2063,6 +2063,46 @@ func presentableCIDiagnosis(hand *protocol.Handoff) *protocol.CIDiagnosis {
 	return hand.CI
 }
 
+// modelCallCauseRunes bounds the actual cause carried into user-facing
+// failure and switch records. It is deliberately shorter than the
+// protocol's diagnostic bound so the phase prefix and the tail root cause
+// always survive together in a wait summary, paused detail or launch
+// switch record without carrying a long stderr log.
+const modelCallCauseRunes = 240
+
+// modelCallError wraps a model-call failure with its phase and a short,
+// single-line, redacted actual cause that keeps the root cause at the
+// tail. The original error stays reachable through Unwrap, so the typed
+// model failure, transient marker and context classes still drive wait,
+// failover and cancellation decisions.
+type modelCallError struct {
+	cause string
+	err   error
+}
+
+func (e *modelCallError) Error() string { return "phase model-call: " + e.cause }
+func (e *modelCallError) Unwrap() error { return e.err }
+
+// modelCallCause returns the bounded, redacted actual cause of one model
+// command failure: the tail is kept because a long failure log carries its
+// root cause at the end.
+func (t *team) modelCallCause(err error) string {
+	cause := protocol.DiagnosticTail(t.failureCauseText(err.Error()))
+	if r := []rune(cause); len(r) > modelCallCauseRunes {
+		return "…" + string(r[len(r)-modelCallCauseRunes+1:])
+	}
+	return cause
+}
+
+// modelCallFailure attaches the phase and bounded actual cause to a model
+// call failure while preserving the typed error chain underneath.
+func (t *team) modelCallFailure(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &modelCallError{cause: t.modelCallCause(err), err: err}
+}
+
 func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand string, reply bool) (op operation, err error) {
 	t.mu.Lock()
 	base, target, spec, superseded, fb := t.base, t.job.Base, t.spec, t.priorSpec, t.job.Feedback
@@ -2417,12 +2457,13 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 				err:     rawErr,
 				failure: protocol.ModelFailure{Kind: protocol.ModelFailureRateLimit, RetryAt: earliestRetry},
 			}
+			phaseErr := t.modelCallFailure(waitErr)
 			if ctx.Err() == nil {
-				t.markExtWaitAt(waitErr, earliestRetry)
+				t.markExtWaitAt(phaseErr, earliestRetry)
 			}
-			return operation{}, fmt.Errorf("phase model-call: %w", waitErr)
+			return operation{}, phaseErr
 		}
-		return operation{}, fmt.Errorf("phase model-call: all configured models are in billing/quota cooldown: %s", protocol.DiagnosticTail(reasonText))
+		return operation{}, t.modelCallFailure(fmt.Errorf("all configured models are in billing/quota cooldown: %s", protocol.DiagnosticTail(reasonText)))
 	}
 
 	var feedback *activeFeedback
@@ -2536,24 +2577,25 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 				}
 			}
 			if watchCause != "" {
-				return operation{}, fmt.Errorf("phase model-call: %s", watchCause)
+				return operation{}, t.modelCallFailure(errors.New(watchCause))
 			}
 			// A round that ran into its hard timeout says so plainly: the cause
 			// names the bound and the terminated process group, so the Lead (and
 			// the log reader) never mistakes a killed CLI for a model that
 			// simply failed.
 			if timedOut {
-				return operation{}, fmt.Errorf("phase model-call: the member round timed out after %s; the member's whole process group was terminated", timeout)
+				return operation{}, t.modelCallFailure(fmt.Errorf("the member round timed out after %s; the member's whole process group was terminated", timeout))
 			}
 			if ctx.Err() != nil {
-				return operation{}, fmt.Errorf("phase model-call: %w", err)
+				return operation{}, t.modelCallFailure(err)
 			}
 			mf, ok := modelFailureOf(err)
 			if ok && mf.ShouldFailover() {
 				attemptNow := time.Now()
+				cause := t.modelCallCause(err)
 				if useCooldown {
 					until := cooldownUntil(mf, attemptNow)
-					t.cooldowns.mark(candArgv, until, protocol.DiagnosticTail(err.Error()), mf.Waitable(), attemptNow)
+					t.cooldowns.mark(candArgv, until, cause, mf.Waitable(), attemptNow)
 				}
 				lastErr = err
 				if mf.Waitable() {
@@ -2566,7 +2608,7 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 					}
 				}
 				if i+1 < len(ready) {
-					lastSwitchCause = string(mf.Kind) + ": " + protocol.DiagnosticTail(err.Error())
+					lastSwitchCause = string(mf.Kind) + ": " + cause
 					_ = t.logf(ctx, m.id, m.role, "note", "", fmt.Sprintf("model %s unavailable (%s); failing over to %s", modelLabel(candArgv), mf.Kind, modelLabel(ready[i+1])))
 					continue
 				}
@@ -2574,10 +2616,11 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 				break
 			}
 			// Non-failover error (permanent/unknown): preserve existing behavior.
+			phaseErr := t.modelCallFailure(err)
 			if protocol.IsTransient(err) && ctx.Err() == nil {
-				t.markExtWait(err)
+				t.markExtWait(phaseErr)
 			}
-			return operation{}, fmt.Errorf("phase model-call: %w", err)
+			return operation{}, phaseErr
 		}
 		if feedback != nil {
 			if readErr := feedback.finish(t, &out, inbox, read); readErr != nil {
@@ -2606,10 +2649,14 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 		if !protocol.IsTransient(targetErr) && waitableErr != nil {
 			targetErr = waitableErr
 		}
+		phaseErr := t.modelCallFailure(targetErr)
 		if ctx.Err() == nil {
-			t.markExtWaitAt(targetErr, earliestRetry)
+			t.markExtWaitAt(phaseErr, earliestRetry)
 		}
-		return operation{}, fmt.Errorf("phase model-call: %w", targetErr)
+		return operation{}, phaseErr
 	}
-	return operation{}, fmt.Errorf("phase model-call: %w", lastErr)
+	if lastErr == nil {
+		return operation{}, t.modelCallFailure(errors.New("no model candidate produced a result"))
+	}
+	return operation{}, t.modelCallFailure(lastErr)
 }

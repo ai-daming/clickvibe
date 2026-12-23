@@ -139,7 +139,7 @@ func runDuplex(ctx context.Context, argv, rawArgv []string, dir, stdin string, e
 		}
 		if err != nil {
 			ev, hasEv := claudeFailureFromWriter(stdoutW)
-			return stdout.String(), classifyCommandFailureWithEvidence(argv, rawArgv, err, bounded.bytes(), ev, hasEv)
+			return stdout.String(), classifyCommandFailureWithEvidence(argv, rawArgv, err, bounded.bytes(), ev, hasEv, stdin)
 		}
 		return stdout.String(), nil
 	}
@@ -151,7 +151,7 @@ func runDuplex(ctx context.Context, argv, rawArgv []string, dir, stdin string, e
 	errc := make(chan error, 1)
 	err = cmd.Start()
 	if err != nil {
-		return "", fmt.Errorf("start: %w", classifyCommandFailure(argv, rawArgv, err, nil))
+		return "", fmt.Errorf("start: %w", classifyCommandFailure(argv, rawArgv, err, nil, stdin))
 	}
 	if notify != nil {
 		notify(cmd.Process.Pid)
@@ -182,7 +182,7 @@ func runDuplex(ctx context.Context, argv, rawArgv []string, dir, stdin string, e
 		if err == nil {
 			return tail(), fmt.Errorf("%s: stdin write: %s", filepath.Base(argv[0]), cause)
 		}
-		return tail(), fmt.Errorf("stdin write: %s: %w", cause, classifyCommandFailure(argv, rawArgv, err, bounded.bytes()))
+		return tail(), fmt.Errorf("stdin write: %s: %w", cause, classifyCommandFailure(argv, rawArgv, err, bounded.bytes(), stdin))
 	}
 	if err != nil {
 		// Flush a trailing partial NDJSON line into the parser before the
@@ -191,7 +191,7 @@ func runDuplex(ctx context.Context, argv, rawArgv []string, dir, stdin string, e
 		if send != nil {
 			_, _ = claudeFailureFromWriter(stdoutW)
 		}
-		return tail(), classifyCommandFailure(argv, rawArgv, err, bounded.bytes())
+		return tail(), classifyCommandFailure(argv, rawArgv, err, bounded.bytes(), stdin)
 	}
 	return tail(), nil
 }
@@ -199,15 +199,77 @@ func runDuplex(ctx context.Context, argv, rawArgv []string, dir, stdin string, e
 // classifyCommandFailure keeps the single judgment the one-shot path
 // always made: the command's real cause decides, the kept message carries
 // the stderr tail, and transient wording maps to a retryable failure.
-func classifyCommandFailure(argv, rawArgv []string, err error, stderrTail []byte) error {
-	return classifyCommandFailureWithEvidence(argv, rawArgv, err, stderrTail, claudeFailureEvidence{}, false)
+func classifyCommandFailure(argv, rawArgv []string, err error, stderrTail []byte, stdin string) error {
+	return classifyCommandFailureWithEvidence(argv, rawArgv, err, stderrTail, claudeFailureEvidence{}, false, stdin)
+}
+
+// stripStdinEcho removes the block that the CLI echoed back from the prompt
+// it was given. codex exec writes the whole prompt to stderr as one block
+// before its own records, so the echo is recognizable as a complete
+// contiguous run of stderr lines equal, in order and byte for byte, to the
+// prompt's lines — blank lines included — and that whole-block match runs
+// first in every window, full or short. No prompt line may sync on its own:
+// a stderr line that merely repeats prompt wording — including the real
+// terminal error repeating what the task mentioned — is kept, because the
+// full prompt block is absent.
+// The caller passes the stderr tail only, so the process error line never
+// participates in the removal. Only when the whole block is absent and the
+// window fills the whole bound — so the tail was truncated and may begin
+// somewhere inside the echoed block — does the longest suffix of the prompt
+// that the window replays from its very first byte count as the echo. That
+// one contiguous overlap is removed whether the cut fell mid-line or on a
+// line boundary; nothing past it is matched and no residual line is ever
+// inferred.
+func stripStdinEcho(stdin, text string) string {
+	if strings.TrimSpace(stdin) == "" || text == "" {
+		return text
+	}
+	echo := strings.TrimSuffix(stdin, "\n")
+	echoLines := strings.Split(echo, "\n")
+	lines := strings.Split(text, "\n")
+	if i := indexEchoBlock(echoLines, lines); i >= 0 {
+		kept := make([]string, 0, len(lines))
+		kept = append(kept, lines[:i]...)
+		kept = append(kept, lines[i+len(echoLines):]...)
+		return strings.Join(kept, "\n")
+	}
+	if len(text) >= textBound {
+		n := min(len(echo), len(text))
+		for l := n; l > 0; l-- {
+			if text[:l] == echo[len(echo)-l:] {
+				return text[l:]
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// indexEchoBlock returns the position of the complete contiguous prompt
+// block (blank lines preserved) inside the stderr lines, or -1.
+func indexEchoBlock(echo, lines []string) int {
+	if len(echo) == 0 || len(lines) < len(echo) {
+		return -1
+	}
+next:
+	for i := 0; i+len(echo) <= len(lines); i++ {
+		for k := range echo {
+			if lines[i+k] != echo[k] {
+				continue next
+			}
+		}
+		return i
+	}
+	return -1
 }
 
 // classifyCommandFailureWithEvidence is the same single classification path
 // with optional Claude structured stdout evidence: the raw evidence joins the
 // classifier input before any display truncation, while the displayed cause
-// is redacted before cutting and stays bounded and single-line.
-func classifyCommandFailureWithEvidence(argv, rawArgv []string, err error, stderrTail []byte, ev claudeFailureEvidence, hasEv bool) error {
+// is redacted before cutting and stays bounded and single-line. For the
+// Codex CLI the known prompt is used to drop echoed task lines first, so
+// neither the classification nor the user-facing diagnostic is decided by
+// what the task text happens to contain.
+func classifyCommandFailureWithEvidence(argv, rawArgv []string, err error, stderrTail []byte, ev claudeFailureEvidence, hasEv bool, stdin string) error {
 	if ee, ok := err.(*exec.ExitError); ok {
 		ee.Stderr = stderrTail
 	}
@@ -220,16 +282,45 @@ func classifyCommandFailureWithEvidence(argv, rawArgv []string, err error, stder
 	if hasEvidence {
 		causeSource += "\nclaude stdout " + string(ev.Source) + ": " + ev.Text
 	}
+	// Codex failure logs can mix echoed task text, nonfatal skill warnings,
+	// reconnect progress and the terminal error. The known stdin removes the
+	// echoed task block from the stderr tail only — the process error line
+	// is not part of the echo removal — and classification and the
+	// diagnostic then judge the same selected exit evidence. Every other
+	// CLI keeps the complete cause text and its existing behavior.
+	judgeSource := causeSource
+	if isCodexCLI(rawArgv) {
+		judgeSource = err.Error()
+		if stripped := stripStdinEcho(stdin, string(stderrTail)); stripped != "" {
+			judgeSource += "\n" + stripped
+		}
+		if hasEvidence {
+			judgeSource += "\nclaude stdout " + string(ev.Source) + ": " + ev.Text
+		}
+	}
+	evidenceSource := protocol.SelectModelFailureEvidence(rawArgv, judgeSource)
+	label := filepath.Base(argv[0])
+	if isCodexCLI(rawArgv) {
+		label = filepath.Base(rawArgv[0])
+	}
 	var e error
-	if authNote := codexAuthFailureNote(rawArgv, causeSource); authNote != "" {
-		e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), authNote)
+	if authNote := codexAuthFailureNote(rawArgv, evidenceSource); authNote != "" {
+		e = fmt.Errorf("%s: %s", label, authNote)
 	} else if hasEvidence {
-		e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), claudeFailureDiagnostic(exitSource, ev))
+		e = fmt.Errorf("%s: %s", label, claudeFailureDiagnostic(exitSource, ev))
+	} else if evidenceSource != judgeSource {
+		display := evidenceSource
+		if display == "" {
+			display = err.Error()
+		} else if !strings.Contains(display, err.Error()) {
+			display = err.Error() + "\n" + display
+		}
+		e = fmt.Errorf("%s: %s", label, tailLine(redactSecrets(display)))
 	} else {
-		e = fmt.Errorf("%s: %s", filepath.Base(argv[0]), redactSecrets(tailLine(causeSource)))
+		e = fmt.Errorf("%s: %s", label, redactSecrets(tailLine(judgeSource)))
 	}
 	if len(rawArgv) > 0 {
-		mf := protocol.ClassifyModelFailure(rawArgv, causeSource, time.Now())
+		mf := protocol.ClassifyModelFailure(rawArgv, judgeSource, time.Now())
 		if mf.Kind != protocol.ModelFailureNone && mf.Kind != protocol.ModelFailurePermanent {
 			return &modelCommandError{err: e, failure: mf}
 		}

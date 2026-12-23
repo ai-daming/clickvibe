@@ -438,7 +438,7 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 	}
 	if err != nil {
 		result.Status = "failed"
-		result.Summary = "execution: " + p.ExecutionDiagnosticText(err.Error(), c.Runtime, c.Server, j.Claim, token)
+		result.Summary = executionFailureSummary(err, c.Runtime, c.Server, j.Claim, token)
 	}
 	if e = client.archiveResult(work, session, result); e != nil {
 		return e
