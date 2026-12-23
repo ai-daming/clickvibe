@@ -322,6 +322,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		d.Hold = "needs_input"
 		d.Detail = r.Status + ": " + r.Summary
 		d.Wait = nil
+		s.applyLeaseRunToDecision(&d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 		if e := d.save(ctx, pr, i.ID); e != nil {
 			return e
 		}
@@ -670,6 +671,7 @@ func (s *Server) uncertain(pr p.Project, i p.Issue, d *decision, cause error) er
 	d.Wait = nil
 	d.Hold = "needs_input"
 	d.Detail = d.Delivery.Pending + ": " + Safe(cause)
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if e := d.save(context.Background(), pr, i.ID); e != nil {
 		return errors.Join(e, cause)
 	}
@@ -791,6 +793,7 @@ func (s *Server) pauseInterruptedCI(ctx context.Context, pr p.Project, i p.Issue
 	d.Hold = "paused"
 	d.Detail = p.Diagnostic("托管 CI 未完成，请在 GitHub 核对并重跑后恢复：" + Safe(err))
 	s.auditDelivery(pr, i, d, "checks", attemptPaused, d.Detail)
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	return d.save(ctx, pr, i.ID)
 }
 
@@ -870,6 +873,7 @@ func (s *Server) restGateRead(ctx context.Context, pr p.Project, i p.Issue, d *d
 	d.Wait = nil
 	d.Hold = "needs_input"
 	d.Detail = "checks: " + Safe(err)
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return errors.Join(e, err)
 	}
@@ -939,6 +943,7 @@ func (s *Server) awaitApproval(ctx context.Context, pr p.Project, i p.Issue, d *
 	d.Wait = nil
 	d.Hold = "approval"
 	d.Detail = x.Summary
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return e
 	}
@@ -1026,6 +1031,7 @@ func (s *Server) returnToLeadDiag(ctx context.Context, pr p.Project, i p.Issue, 
 	laneClear(d)
 	d.Hold = ""
 	d.Detail = reason
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	return d.save(ctx, pr, i.ID)
 }
 
@@ -1360,6 +1366,7 @@ func (s *Server) landRead(ctx context.Context, pr p.Project, i p.Issue, d *decis
 	}
 	d.Hold = "needs_input"
 	d.Detail = "merge: " + Safe(err)
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return errors.Join(e, err)
 	}
@@ -1394,6 +1401,7 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 		d.Detail = "Partial delivery: " + d.Partial
 		x.Pending = ""
 		d.Wait = nil
+		s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 		return d.save(ctx, pr, i.ID)
 	}
 	fresh, e := h.Get(ctx, i.ID)
@@ -1466,6 +1474,7 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	if key, _ := s.ownedLease(pr.Name, i.ID); key == "" && d.FinishNotice == "" {
 		d.FinishNotice = hash(pr.Name+"/"+i.ID, "finish")
 	}
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return e
 	}

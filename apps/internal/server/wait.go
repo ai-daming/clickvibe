@@ -280,6 +280,9 @@ func (s *Server) releaseItem(n string, i p.Issue, d *decision) p.Item {
 
 func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind, reason string, proof writeProof, retryAt time.Time, fault, approval bool) error {
 	now := s.now().UTC()
+	// Arming a wait ends the executing round: fold the live/expired lease's
+	// elapsed time into the same persisted wait transition.
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), now)
 	w := d.Wait
 	switch {
 	case w == nil, w.Progress:
@@ -371,6 +374,7 @@ func (s *Server) pauseWait(ctx context.Context, pr p.Project, i p.Issue, d *deci
 	tail := "可通过恢复入口继续（系统会先核对实际远端状态再继续交付链，不重复已完成的写入），或取消任务。"
 	d.Detail = head + tailWithin(w.Reason, waitBudget-len([]rune(head))-len([]rune(tail))) + tail
 	s.auditDelivery(pr, i, d, w.Kind, attemptPaused, d.Detail)
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	return d.save(ctx, pr, i.ID)
 }
 

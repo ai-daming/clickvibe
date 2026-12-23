@@ -40,7 +40,7 @@ import (
 // issue's lock and never waits for another issue's; the network reads of
 // the recheck run under the head's issue authority alone. The caller holds
 // no lock.
-func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expiredOnly bool) (p.Job, error) {
+func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expiredOnly bool) (res p.Job, err error) {
 	lane, err := s.laneScan(ctx, pr)
 	if err != nil || len(lane) == 0 {
 		return p.Job{}, err
@@ -84,6 +84,7 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 		return p.Job{}, nil
 	}
 	if explicitWaitSpent(&d, s.now()) {
+		s.applyLeaseRunToDecision(&d, expiredKey, s.now())
 		if err := s.pauseWait(ctx, pr, p.Issue{ID: head.id}, &d, d.Wait); err != nil {
 			return p.Job{}, err
 		}
@@ -103,9 +104,15 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 	}
 	defer s.progressOnSave(pr.Name, fresh, &d, d.revision)
 	if !admits(pr, fresh) {
-		if err := s.dropLease(expiredKey); err != nil {
-			return p.Job{}, err
-		}
+		// The following state transition (lane clear or withdrawal) saves
+		// the decision; carry the expired round into that same save and
+		// drop the lease once the transition has persisted it.
+		s.applyLeaseRunToDecision(&d, expiredKey, s.now())
+		defer func() {
+			if dropErr := s.dropLease(expiredKey); dropErr != nil {
+				err = errors.Join(err, dropErr)
+			}
+		}()
 	}
 	if fresh.Closed {
 		laneClear(&d)
@@ -284,6 +291,7 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 		Board: s.board,
 	}
 	if slot.Stage == laneVerify {
+		s.applyLeaseRunToDecision(&d, expiredKey, s.now())
 		paused, err := s.queueCharge(ctx, pr, fresh, &d, "重验任务在 Runner 上中断，未能给出结果。", "")
 		if err != nil || paused {
 			if paused && err == nil {
@@ -377,12 +385,23 @@ func laneCarriesFormalBasis(rounds []p.Review) bool {
 func (s *Server) queueReclaim(ctx context.Context, pr p.Project, head laneRef) (p.Job, error) {
 	s.leases.Lock()
 	l := s.active[head.d.Lane.Claim]
-	live := l != nil && s.now().Before(l.Until)
+	live := l != nil && !l.Released && s.now().Before(l.Until)
+	var expired *lease
+	if l != nil && !live {
+		cp := *l
+		expired = &cp
+	}
 	s.leases.Unlock()
 	if live {
 		return p.Job{}, nil // the dispatched job is still running
 	}
 	d := head.d
+	if expired != nil {
+		// The lease expired without a result: the interrupted verification
+		// is charged only up to its own expiry line, into the same state
+		// transition this reclaim saves below.
+		applyLeaseRun(&d, expired, s.now())
+	}
 	i, err := s.hosts[pr.Name].Get(ctx, head.id)
 	if err != nil {
 		if p.IsTransient(err) {
@@ -508,6 +527,7 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 		d.resetQueueFailures()
 		d.Hold = "queue"
 		d.Detail = "已进入合并队列：重验期间目标分支再次推进，将重新合成。"
+		s.applyLeaseRunToDecision(&d, key, s.now())
 		if err := d.save(ctx, pr, i.ID); err != nil {
 			return err
 		}

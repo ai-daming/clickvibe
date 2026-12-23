@@ -358,6 +358,9 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 		return p.Job{}, nil
 	}
 	if explicitWaitSpent(&d, s.now()) {
+		// Fold the expired lease's round into this pause transition so the
+		// pause save and the timing settle together.
+		s.applyLeaseRunToDecision(&d, expiredKey, s.now())
 		if err := s.pauseWait(ctx, pr, i, &d, d.Wait); err != nil {
 			*failures = errors.Join(*failures, err)
 		} else {
@@ -518,7 +521,7 @@ func (s *Server) retainedExpired(project, issue, key string) bool {
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	l := s.active[key]
-	return l != nil && l.matchesIssue(project, issue) && !s.now().Before(l.Until)
+	return l != nil && l.matchesIssue(project, issue) && (l.Released || !s.now().Before(l.Until))
 }
 
 // A cancelled dispatch never reached a team. Remove just that lease, with
