@@ -149,10 +149,13 @@ type member struct {
 	wt              string
 	start           string // real base of the member's worktree
 	hist            []string
-	histGen         int       // bumped on every context rotation; a finishing call with an older generation never writes back
-	launchSeq       int       // this member's actual CLI launches across the run, 1-based; guarded by t.mu
-	lastLaunch      launchRef // latest actual CLI launch, for native tool correlation; guarded by t.mu
-	sessionNoteDone bool      // the no-session persistence note was already logged once (t.mu)
+	histGen         int         // bumped on every context rotation; a finishing call with an older generation never writes back
+	launchSeq       int         // this member's actual CLI launches across the run, 1-based; guarded by t.mu
+	lastLaunch      launchRef   // latest actual CLI launch, for native tool correlation; guarded by t.mu
+	curLaunch       *launchSpan // the member's in-flight CLI launch; guarded by t.mu
+	curModel        string      // that launch's explicitly named model; cleared with it; guarded by t.mu
+	curProvider     string      // that launch's explicitly named provider; cleared with it; guarded by t.mu
+	sessionNoteDone bool        // the no-session persistence note was already logged once (t.mu)
 	stop            context.CancelFunc
 	item            string          // batch identity (request/position) of the member's current delegation
 	discussionFrom  string          // non-empty only while a worker answers a discussion; protected by t.mu

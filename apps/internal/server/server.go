@@ -167,7 +167,10 @@ type Server struct {
 	copyTrendRestoreFault    func() error
 	// runSaveFault makes the next run-timing decision save fail, so a test
 	// can exercise durable residue recovery and idempotent retry.
-	runSaveFault            func(project, issue string) error
+	runSaveFault func(project, issue string) error
+	// itemEventReadHook, when set by a test, observes each visible issue
+	// event record the list runtime batch reads; nil in production.
+	itemEventReadHook       func(project, issue string)
 	serverStorage           *serverStorageScope
 	storageInstallDir       string
 	localRunner             *localRunnerScope
@@ -572,12 +575,20 @@ func (s *Server) Item(ctx context.Context, name, id string) (p.Item, error) {
 	return s.item(name, issue, d), nil
 }
 func (s *Server) item(n string, i p.Issue, d decision) p.Item {
+	it, _, _ := s.itemWithLease(n, i, d)
+	return it
+}
+
+// itemWithLease builds one display item and returns the adjusted decision and
+// the single lease snapshot it rendered, so a list's runtime projection agrees
+// with the run clock shown on the same item instead of reading the lease twice.
+func (s *Server) itemWithLease(n string, i p.Issue, d decision) (p.Item, decision, lease) {
 	if d.revision == "" && historical(i, s.pl(n).enrolledAt()) {
 		d.Hold = "paused"
 		d.Detail = "接入前已存在的工单，确认交办后可恢复执行。"
 	}
 	_, l := s.ownedLease(n, i.ID)
-	return s.displayItem(n, i, d, l)
+	return s.displayItem(n, i, d, l), d, l
 }
 
 // displayItem is also used by read-only progress observers. The caller
@@ -735,6 +746,7 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 		return nil, errors.New("unknown project")
 	}
 	items := []p.Item{}
+	rows := []itemRuntimeRow{}
 	for _, n := range s.Projects() {
 		if name != "" && name != n {
 			continue
@@ -748,8 +760,13 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 			return nil, e
 		}
 		for _, i := range issues {
-			items = append(items, s.item(n, i, records[decisionRef(i.ID)]))
+			it, d, l := s.itemWithLease(n, i, records[decisionRef(i.ID)])
+			items = append(items, it)
+			rows = append(rows, itemRuntimeRow{project: n, issue: i.ID, d: d, l: l})
 		}
+	}
+	if err := s.wireItemRuntime(ctx, items, rows); err != nil {
+		return nil, err
 	}
 	return items, nil
 }
