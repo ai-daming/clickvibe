@@ -679,6 +679,7 @@ export interface PostView {
   time: string
   project: string
   issue: string
+  profile?: { id?: string; name?: string } | null
   author_display?: string
   quote_previews?: BoardQuoteView[]
   next_before?: string
