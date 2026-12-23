@@ -19,18 +19,30 @@ package node
 //     that must never enter the saved work. The Lead assigns both and —
 //     per scenario — integrates nothing, integrates only a, or integrates
 //     both and hits a Reviewer whose model process fails at startup.
+//     The interruption point is deterministic: in the before/partial
+//     modes the Workers that must be recovered never hand back (a idles
+//     out after a failing cv_exec, b idles out with the scratch removed),
+//     so the snapshot records their committed heads with handed_back=
+//     false and machine B must re-dispatch to verify. In the partial
+//     mode a handed back and was integrated (adopted work is taken over
+//     directly); in the reviewer-failure mode both handed back.
 //  2. machine A is lost: scenarios one and two cancel the Execute context
 //     strictly after the Server confirmed the durable boundary (the
-//     progress ref holds both committed heads, plus the candidate for the
-//     partial case), so the kill never races a pending save. The
-//     reviewer-failure scenario ends the run by itself with a failed
-//     result; the progress ref stays untouched on the Server.
+//     progress ref holds both committed heads with the exact handback
+//     bits, plus the candidate for the partial case), so the kill never
+//     races a pending save. The reviewer-failure scenario ends the run by
+//     itself with a failed result; the progress ref stays untouched on
+//     the Server.
 //  3. machine B: a fresh Runner (its own empty runtime root) claims the
 //     job through the ordinary claim endpoint, receives the progress
 //     block, fetches every object from the isolated Server over the Git
-//     endpoint, and the re-dispatched Workers verify their original
-//     commits are ancestors with the exact file contents — nothing is
-//     redone and no uncommitted experiment resurfaced.
+//     endpoint, and the Lead continues per the real semantics: cv_team
+//     shows each recovered Worker as adopted (taken over directly) or in
+//     need of continuation, the Lead assigns the continuations, waits for
+//     their live handback, then integrates. The re-dispatched Workers
+//     verify their original commits are ancestors with the exact file
+//     contents — nothing is redone and no uncommitted experiment
+//     resurfaced.
 //  4. formal delivery: the Lead integrates exactly what is still pending,
 //     the real review runs, the candidate is bundled and published to the
 //     delivery branch, and the Server side shows both original Worker
@@ -42,10 +54,8 @@ package node
 // callbacks after withdrawal and stale writes of an old claim are covered
 // by the dedicated progress CAS/redaction and lifecycle suites and are not
 // repeated here; heartbeat blocking, reflog tracking and in-flight command
-// interruption are non-goals of #803. Scenarios one and two require the
-// wave-2/3 incremental Worker sync to pass; they fail at their boundary
-// wait until that lands. Machine-specific git failure wording is matched
-// on the production host by the dedicated suites.
+// interruption are non-goals of #803. Machine-specific git failure wording
+// is matched on the production host by the dedicated suites.
 
 import (
 	"context"
@@ -60,6 +70,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -380,7 +391,10 @@ func recRefState(t *testing.T, repo, issueID string) (string, p.ProgressCommitMe
 
 // writeRecScript installs one fixture model script that reads its identity
 // from the prompt's first line and its scripted tool calls from per-turn
-// lines, exactly like the team suite's fixture models.
+// lines, exactly like the team suite's fixture models. Once the scripted
+// actions are exhausted the script fails fast (exit 20) instead of
+// returning empty replies — an idle model must never spin the team run.
+// The post hook still runs first, so a deliberate park can hold the turn.
 func writeRecScript(t *testing.T, bin, name, pre, post string, lines []string) []string {
 	t.Helper()
 	if err := os.MkdirAll(bin, 0o755); err != nil {
@@ -395,11 +409,14 @@ d=%q
 n=$(cat "$d.n" 2>/dev/null || echo 0); n=$((n+1))
 echo "$n" > "$d.n" || exit 21
 id=$(sed -n '1s/^Agent: //p'); [ -n "$id" ] || { echo "missing id" >&2; exit 1; }
-mcp() { curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":$n,\"method\":\"tools/call\",\"params\":$1}" "$CLICKVIBE_MCP" > "$d.out-$id-$n.json" || exit 23; }
+q=$n
+# every call carries a unique request id and fails fast on a tool error
+mcp() { q=$((q+1)); curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":$q,\"method\":\"tools/call\",\"params\":$1}" "$CLICKVIBE_MCP" > "$d.out-$id-$n.json" || exit 23; grep -q '"isError":true' "$d.out-$id-$n.json" && { echo "tool error: $1" >&2; cat "$d.out-$id-$n.json" >&2; exit 26; }; return 0; }
 %s
 params=$(sed -n "${n}p" %q)
 if [ -n "$params" ]; then mcp "$params"; fi
 %s
+[ -n "$params" ] || { echo "scripted actions exhausted" >&2; exit 20; }
 `, data, pre, data, post)
 	path := filepath.Join(bin, name)
 	if err := os.WriteFile(path, []byte(sh), 0o755); err != nil {
@@ -446,9 +463,31 @@ func runRecRecovery(t *testing.T, mode string) {
 	t.Cleanup(func() { os.RemoveAll(bin) })
 
 	// ---- machine A fixture model: the shared worker script dispatches on
-	// the member id. a: two consecutive native commits, then a failing
-	// cv_exec, then done. b: one cv_exec commit, an untracked scratch file,
-	// then done. ----
+	// the member id. The interruption point is the scenario itself: in the
+	// before/partial modes the recovered Workers never hand back, so the
+	// model script has no cv_done for them and they idle out after their
+	// last tool call — a worker that stops without a reply records a
+	// failure result but never a handback. a: two consecutive native
+	// commits (only the latest reachable head may travel) then a failing
+	// cv_exec so the failure exit is observed too; b: one cv_exec commit
+	// and an untracked scratch file that must never enter the saved work,
+	// removed before the script ends. In the partial mode a formally hands
+	// back (the Lead integrates handed-back work only); in the
+	// reviewer-failure mode both do. ----
+	handBack := map[string]bool{"a": false, "b": false}
+	switch mode {
+	case "partial integration":
+		handBack["a"] = true
+	case "reviewer startup failure":
+		handBack["a"], handBack["b"] = true, true
+	}
+	aHand, bHand := "exit 0", "exit 0"
+	if handBack["a"] {
+		aHand = `mcp '{"name":"cv_done","arguments":{"summary":"A landed two commits"}}'`
+	}
+	if handBack["b"] {
+		bHand = `mcp '{"name":"cv_done","arguments":{"summary":"B landed"}}'`
+	}
 	workerScript := fmt.Sprintf(`#!/bin/sh
 bin=%q
 id=$(sed -n '1s/^Agent: //p'); [ -n "$id" ] || { echo "missing id" >&2; exit 1; }
@@ -456,7 +495,11 @@ id=$(sed -n '1s/^Agent: //p'); [ -n "$id" ] || { echo "missing id" >&2; exit 1; 
 d=$bin/worker.lines-$id
 n=$(cat "$d.n" 2>/dev/null || echo 0); n=$((n+1))
 echo "$n" > "$d.n" || exit 21
-mcp() { curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":$n,\"method\":\"tools/call\",\"params\":$1}" "$CLICKVIBE_MCP" > "$d.out-$id-$n.json" || exit 23; }
+q=$n
+# every call carries a unique request id and fails fast on a tool error;
+# raw() is for the one scripted call whose failure exit is the test point
+mcp() { q=$((q+1)); curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":$q,\"method\":\"tools/call\",\"params\":$1}" "$CLICKVIBE_MCP" > "$d.out-$id-$n.json" || exit 23; grep -q '"isError":true' "$d.out-$id-$n.json" && { echo "tool error: $1" >&2; cat "$d.out-$id-$n.json" >&2; exit 26; }; return 0; }
+raw() { q=$((q+1)); curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":$q,\"method\":\"tools/call\",\"params\":$1}" "$CLICKVIBE_MCP" > "$d.out-$id-$n.json" || exit 23; }
 case "$id-$n" in
 a-1)
   echo from-A > a.txt
@@ -464,14 +507,13 @@ a-1)
   printf 'more\n' >> a.txt
   git commit -qam a2 || exit 25
   git rev-parse HEAD > %s || exit 25
-  mcp '{"name":"cv_exec","arguments":{"command":"test -f a-never-here"}}'
+  raw '{"name":"cv_exec","arguments":{"command":"test -f a-never-here"}}'
   ;;
 a-2)
   mcp '{"name":"cv_exec","arguments":{"command":"git rev-parse HEAD"}}'
   ;;
 a-3)
-  mcp '{"name":"cv_done","arguments":{"summary":"A landed two commits"}}'
-  touch %s
+  %s
   ;;
 b-1)
   mcp '{"name":"cv_exec","arguments":{"command":"echo from-B > b.txt && git add b.txt && git commit -qm b1 && git rev-parse HEAD > %s"}}'
@@ -484,35 +526,46 @@ b-2)
   ;;
 b-3)
   rm scratch.txt
-  git rev-parse HEAD > %s
-  mcp '{"name":"cv_done","arguments":{"summary":"B landed"}}'
-  touch %s
+  %s
   ;;
 *) exit 0 ;;
 esac
-`, bin, filepath.Join(bin, "a.head"), filepath.Join(bin, "a.done"), filepath.Join(bin, "b.head"),
-		filepath.Join(bin, "b.head"), filepath.Join(bin, "b.done"))
+`, bin, filepath.Join(bin, "a.head"), aHand, filepath.Join(bin, "b.head"), bHand)
 	if err := os.WriteFile(filepath.Join(bin, "worker-a"), []byte(workerScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	integrate := map[string]string{
-		"before integration":       "",
-		"partial integration":      `{"name":"cv_integrate","arguments":{"integrate":["a"]}}`,
-		"reviewer startup failure": `{"name":"cv_integrate","arguments":{}}`,
-	}
-	park := mode != "reviewer startup failure"
-	leadA := writeRecScript(t, bin, "lead-a", fmt.Sprintf(`
-wait_done() { i=0; while [ ! -f %[1]q ] && [ $i -lt 2400 ]; do sleep 0.05; i=$((i+1)); done; [ -f %[1]q ] || exit 24
-             i=0; while [ ! -f %[2]q ] && [ $i -lt 2400 ]; do sleep 0.05; i=$((i+1)); done; [ -f %[2]q ] || exit 24; }
-park() { i=0; while [ ! -f %[3]q ] && [ $i -lt 1800 ]; do sleep 0.05; i=$((i+1)); done; exit 24; }
+	// The machine A Lead assigns both slices and — per scenario — parks
+	// after integrating what has been handed back. Integration waits until
+	// the member's round is fully finished (cv_team reports idle), because
+	// a handback becomes an integrable result only when the worker session
+	// has closed. Every scripted lead run is bounded and stops deliberately
+	// if the test has not cancelled it by then.
+	leadALines := []string{recAssign}
+	// before: park after the assign; partial: park after integrating a;
+	// reviewer-failure: no park — the failed review must conclude the run
+	// by itself, and if the lead is ever prompted again the exhausted
+	// script fails fast instead.
+	leadAParkFrom := 99
+	leadAPre := `
+park() { i=0; while [ $i -lt 2400 ]; do sleep 0.05; i=$((i+1)); done; exit 24; }
+wait_idle() { i=0; while [ $i -lt 2400 ]; do mcp "{\"name\":\"cv_team\",\"arguments\":{\"member\":\"$1\"}}" "$d.out-$id-$n.json" || exit 23; grep -q ', idle)' "$d.out-$id-$n.json" && return 0; i=$((i+1)); sleep 0.05; done; exit 28; }
 case "$n" in
-2) wait_done ;;
-esac
-if [ "$n" -ge 3 ]; then %s; fi
-`, filepath.Join(bin, "a.done"), filepath.Join(bin, "b.done"), filepath.Join(bin, "gate"),
-		map[bool]string{true: "park", false: ":"}[park]),
-		"", []string{recAssign, integrate[mode], `{"name":"cv_review","arguments":{}}`})
+`
+	switch mode {
+	case "partial integration":
+		leadALines = append(leadALines, `{"name":"cv_integrate","arguments":{"integrate":["a"]}}`)
+		leadAPre += "2) wait_idle a ;;\n"
+		leadAParkFrom = 3
+	case "reviewer startup failure":
+		leadALines = append(leadALines,
+			`{"name":"cv_integrate","arguments":{}}`,
+			`{"name":"cv_review","arguments":{}}`)
+		leadAPre += "2) wait_idle a; wait_idle b ;;\n"
+	}
+	leadAPre += "esac\n"
+	leadA := writeRecScript(t, bin, "lead-a", leadAPre,
+		fmt.Sprintf(`if [ "$n" -ge %d ]; then park; fi`, leadAParkFrom), leadALines)
 
 	revScript := filepath.Join(bin, "reviewer-a")
 	if err := os.WriteFile(revScript, []byte("#!/bin/sh\nexit 15\n"), 0o755); err != nil {
@@ -567,10 +620,29 @@ if [ "$n" -ge 3 ]; then %s; fi
 	}
 	defer teardownA()
 
-	// ---- the durable boundary: the Server holds the committed work ----
+	// ---- the durable boundary: the Server holds the committed work at a
+	// deterministic interruption point. The snapshot must record exactly
+	// the handback bits the scenario prescribes: in the before/partial
+	// modes the recovered Workers stay un-handed-back (machine B must
+	// re-dispatch and verify), while handed-back-and-integrated work is
+	// already in the candidate. ----
+	wantHandedBack := map[string]bool{"a": false, "b": false}
+	switch mode {
+	case "partial integration":
+		wantHandedBack["a"] = true
+	case "reviewer startup failure":
+		wantHandedBack["a"], wantHandedBack["b"] = true, true
+	}
+	handbackOf := func(meta p.ProgressCommitMeta) map[string]bool {
+		out := map[string]bool{}
+		for _, w := range meta.Workers {
+			out[w.Member] = w.HandedBack
+		}
+		return out
+	}
 	uploadsBeforeA := 0
 	if mode != "reviewer startup failure" {
-		waitFor(t, 120*time.Second, "the incremental Worker sync to publish both committed heads", func() error {
+		waitFor(t, 120*time.Second, "the incremental Worker sync to publish both committed heads with the scripted handback bits", func() error {
 			_, meta, ok := recRefState(t, repo, issue.ID)
 			if !ok {
 				return fmt.Errorf("no progress ref yet")
@@ -578,12 +650,11 @@ if [ "$n" -ge 3 ]; then %s; fi
 			if mode == "partial integration" && meta.Candidate == "" {
 				return fmt.Errorf("candidate not integrated yet")
 			}
-			heads := map[string]string{}
-			for _, w := range meta.Workers {
-				heads[w.Member] = w.Head
-			}
-			if heads["a"] == "" || heads["b"] == "" {
-				return fmt.Errorf("worker heads missing: %v", heads)
+			hb := handbackOf(meta)
+			for m, want := range wantHandedBack {
+				if seen, recorded := hb[m]; !recorded || seen != want {
+					return fmt.Errorf("worker %s handback %v (want %v): %v", m, seen, want, hb)
+				}
 			}
 			return nil
 		})
@@ -607,6 +678,12 @@ if [ "$n" -ge 3 ]; then %s; fi
 			t.Logf("machine A ended with: %v", errA)
 			if errA == nil {
 				t.Fatal("machine A must fail after the reviewer startup failure")
+			}
+			// The failed result must be the review failing, not the Lead's
+			// scripted run ending or some other phase: the reviewer model
+			// process must be the thing that died at startup.
+			if !strings.Contains(errA.Error(), "review phase") || !strings.Contains(errA.Error(), "exit status 15") {
+				t.Fatalf("machine A must fail in the review phase with the reviewer's exit status, got: %v", errA)
 			}
 			failed := false
 			for _, res := range f.resultsSnapshot() {
@@ -637,6 +714,10 @@ if [ "$n" -ge 3 ]; then %s; fi
 		}
 		uploadsBeforeA = len(f.uploadsSnapshot())
 	}
+	// Both Workers recorded their committed heads on machine A by now, in
+	// every scenario.
+	aHead := strings.TrimSpace(readRec(t, filepath.Join(bin, "a.head")))
+	bHead := strings.TrimSpace(readRec(t, filepath.Join(bin, "b.head")))
 
 	// ---- machine A upload facts: strictly serial compare-and-swap, and
 	// only each Worker's latest reachable head travels ----
@@ -659,8 +740,6 @@ if [ "$n" -ge 3 ]; then %s; fi
 			t.Fatalf("upload %d broke the serial CAS chain: expect %q, want %q", i, up.Progress.Expect, want)
 		}
 	}
-	aHead := strings.TrimSpace(readRec(t, filepath.Join(bin, "a.head")))
-	bHead := strings.TrimSpace(readRec(t, filepath.Join(bin, "b.head")))
 	aHeads, bHeads := map[string]bool{}, map[string]bool{}
 	for _, meta := range metas[:uploadsBeforeA] {
 		for _, w := range meta.Workers {
@@ -692,6 +771,33 @@ if [ "$n" -ge 3 ]; then %s; fi
 	if !ok {
 		t.Fatal("the Server lost the saved progress before machine B claimed")
 	}
+	// The saved session identity is the derived, non-secret run session,
+	// never the claim key; the recovery facts below all key off the meta.
+	if len(metaA.Workers) < 2 {
+		t.Fatalf("the saved progress lost a worker entry: %+v", metaA.Workers)
+	}
+	sessionA := metaA.Workers[0].Session
+	for _, w := range metaA.Workers {
+		if w.Session != sessionA || (w.Member != "a" && w.Member != "b") {
+			t.Fatalf("unexpected saved worker entry %v in %+v", w, metaA.Workers)
+		}
+	}
+	if sessionA == claimA || sessionA != p.RunSession(claimA) {
+		t.Fatalf("saved session %q must be the derived run session of the claim, not the claim key", sessionA)
+	}
+	hb := handbackOf(metaA)
+	for m, want := range wantHandedBack {
+		if hb[m] != want {
+			t.Fatalf("worker %s handed back %v, want %v at the interruption point: %v", m, hb[m], want, hb)
+		}
+	}
+	if mode == "partial integration" {
+		for _, w := range metaA.Workers {
+			if w.Member == "a" && w.AdoptedBy != metaA.Candidate {
+				t.Fatalf("adopted slice a not bound to the candidate at its head: %+v candidate %s", w, metaA.Candidate)
+			}
+		}
+	}
 	jobB := jobBase
 	jobB.Claim = claimB
 	jobB.Progress = &p.JobProgress{
@@ -718,7 +824,9 @@ id=$(sed -n '1s/^Agent: //p'); [ -n "$id" ] || { echo "missing id" >&2; exit 1; 
 d=$bin/worker-b2.lines-$id
 n=$(cat "$d.n" 2>/dev/null || echo 0); n=$((n+1))
 echo "$n" > "$d.n" || exit 21
-mcp() { curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":$n,\"method\":\"tools/call\",\"params\":$1}" "$CLICKVIBE_MCP" > "$d.out-$id-$n.json" || exit 23; }
+q=$n
+# every call carries a unique request id and fails fast on a tool error
+mcp() { q=$((q+1)); curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":$q,\"method\":\"tools/call\",\"params\":$1}" "$CLICKVIBE_MCP" > "$d.out-$id-$n.json" || exit 23; grep -q '"isError":true' "$d.out-$id-$n.json" && { echo "tool error: $1" >&2; cat "$d.out-$id-$n.json" >&2; exit 26; }; return 0; }
 case "$id" in
 a)
   git merge-base --is-ancestor %[2]s HEAD || exit 43
@@ -735,32 +843,80 @@ mcp "{\"name\":\"cv_done\",\"arguments\":{\"summary\":\"slice $id verified from 
 	if err := os.WriteFile(filepath.Join(bin, "worker-b2"), []byte(workerBScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	leadBActions := map[string][]string{
-		"before integration": []string{
-			`{"name":"cv_team","arguments":{"member":"a"}}`,
-			`{"name":"cv_team","arguments":{"member":"b"}}`,
-			`{"name":"cv_integrate","arguments":{}}`,
-			`{"name":"cv_review","arguments":{}}`,
-		},
-		"partial integration": []string{
-			`{"name":"cv_team","arguments":{"member":"a"}}`,
-			`{"name":"cv_team","arguments":{"member":"b"}}`,
-			`{"name":"cv_integrate","arguments":{"integrate":["b"]}}`,
-			`{"name":"cv_review","arguments":{}}`,
-		},
-		"reviewer startup failure": []string{
-			`{"name":"cv_team","arguments":{"member":"a"}}`,
-			`{"name":"cv_team","arguments":{"member":"b"}}`,
-			`{"name":"cv_no_changes","arguments":{"summary":"both slices are already adopted"}}`,
-			`{"name":"cv_review","arguments":{}}`,
-		},
+	// The machine B Lead continues per the real semantics: inspect each
+	// recovered Worker (adopted slices are taken over directly), assign the
+	// un-handed-back rounds for continuation, wait for their live handback,
+	// integrate, review. Every step asserts the observed team state, every
+	// wait is bounded, and running past the scripted turns fails fast
+	// (exit 20) instead of idling the run.
+	const (
+		bAssignAB = `{"name":"cv_assign","arguments":{"assignments":[{"id":"a","task":"Verify and finish slice A from the saved progress"},{"id":"b","task":"Verify and finish slice B from the saved progress"}]}}`
+		bAssignB  = `{"name":"cv_assign","arguments":{"assignments":[{"id":"b","task":"Verify and finish slice B from the saved progress"}]}}`
+		bTeamA    = `{"name":"cv_team","arguments":{"member":"a"}}`
+		bTeamB    = `{"name":"cv_team","arguments":{"member":"b"}}`
+		bIntAll   = `{"name":"cv_integrate","arguments":{}}`
+		bIntB     = `{"name":"cv_integrate","arguments":{"integrate":["b"]}}`
+		bReview   = `{"name":"cv_review","arguments":{}}`
+	)
+	bCheck := func(json, tag, expect string) string {
+		return fmt.Sprintf("call '%s' %s\ngrep -q %q \"$d.out.%s\" || { cat \"$d.out.%s\" >&2; exit 25; }\n", json, tag, expect, tag, tag)
 	}
-	leadB := writeRecScript(t, bin, "lead-b", "", "", leadBActions[mode])
+	bWait := `wait_ready() { i=0; while [ $i -lt 2400 ]; do call "{\"name\":\"cv_team\",\"arguments\":{\"member\":\"$1\"}}" w; grep -q ', idle)' "$d.out.w" && return 0; i=$((i+1)); sleep 0.05; done; exit 27; }
+`
+	arms := ""
+	maxTurn := 0
+	turn := func(body string) {
+		maxTurn++
+		arms += fmt.Sprintf("%d)\n%s;;\n", maxTurn, body)
+	}
+	switch mode {
+	// An assign request only takes effect when the turn ends, so the
+	// assignment gets its own turn and the follow-up turn waits for the
+	// live continuations before integrating.
+	case "before integration":
+		turn(bCheck(bTeamA, "c1", "needs continuation"))
+		turn(bCheck(bTeamB, "c2", "needs continuation"))
+		turn(fmt.Sprintf("call '%s' as\n", bAssignAB))
+		turn("wait_ready a\nwait_ready b\n" + fmt.Sprintf("call '%s' ig\n", bIntAll))
+		turn(fmt.Sprintf("call '%s' rv\n", bReview))
+	case "partial integration":
+		turn(bCheck(bTeamA, "c1", "adopted"))
+		turn(bCheck(bTeamB, "c2", "needs continuation"))
+		turn(fmt.Sprintf("call '%s' as\n", bAssignB))
+		turn("wait_ready b\n" + fmt.Sprintf("call '%s' ig\n", bIntB))
+		turn(fmt.Sprintf("call '%s' rv\n", bReview))
+	case "reviewer startup failure":
+		turn(bCheck(bTeamA, "c1", "adopted"))
+		turn(bCheck(bTeamB, "c2", "adopted"))
+		turn(fmt.Sprintf("call '%s' rv\n", bReview))
+	}
+	leadB := filepath.Join(bin, "lead-b")
+	leadBScript := fmt.Sprintf(`#!/bin/sh
+d=%q
+id=$(sed -n '1s/^Agent: //p'); [ -n "$id" ] || { echo "missing id" >&2; exit 1; }
+n=$(cat "$d.n" 2>/dev/null || echo 0); n=$((n+1))
+echo "$n" > "$d.n" || exit 21
+q=$n
+# every call carries a unique request id and fails fast on a tool error
+call() { q=$((q+1)); curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":$q,\"method\":\"tools/call\",\"params\":$1}" "$CLICKVIBE_MCP" > "$d.out.$2" || exit 23; grep -q '"isError":true' "$d.out.$2" && { echo "tool error: $1" >&2; cat "$d.out.$2" >&2; exit 26; }; return 0; }
+%s
+case "$n" in
+%s*) echo "scripted actions exhausted" >&2; exit 20 ;;
+esac
+`, leadB, bWait, arms)
 	reviewerB := writeRecScript(t, bin, "reviewer-b",
-		"test -f a.txt && test -f b.txt || exit 31", "", []string{
+		// The reviewer verifies the real review object: the delivered tree
+		// must be present and the reviewed head is recorded for the test to
+		// compare against the published delivery.
+		fmt.Sprintf(`test -f a.txt && test -f b.txt || exit 31
+git rev-parse HEAD > %s || exit 31
+`, filepath.Join(bin, "review.head")), "", []string{
 			`{"name":"cv_approve","arguments":{"summary":"both slices verified"}}`})
+	if err := os.WriteFile(leadB, []byte(leadBScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	modelsB := p.Models{
-		Lead: leadB, Worker: []string{filepath.Join(bin, "worker-b2")},
+		Lead: []string{leadB}, Worker: []string{filepath.Join(bin, "worker-b2")},
 		Reviewer: reviewerB, MaxWorkers: 2, TimeoutSeconds: 150,
 		ShellFallback: []string{filepath.Join(bin, "worker-b2")},
 	}
@@ -782,6 +938,15 @@ mcp "{\"name\":\"cv_done\",\"arguments\":{\"summary\":\"slice $id verified from 
 	if delivered.Review.Member != "review" || delivered.Review.Round < 1 {
 		t.Fatalf("the review must have run for real: %+v", delivered.Review)
 	}
+	if delivered.Review.Decision != "approve" {
+		t.Fatalf("the review must have approved the delivery: %+v", delivered.Review)
+	}
+	if delivered.Review.Head != delivered.Head {
+		t.Fatalf("the review judged head %s, not the delivered head %s", delivered.Review.Head, delivered.Head)
+	}
+	if got := strings.TrimSpace(readRec(t, filepath.Join(bin, "review.head"))); got != delivered.Head {
+		t.Fatalf("the reviewer's checkout head %s differs from the delivered head %s", got, delivered.Head)
+	}
 	if head := progressRefValue(t, repo, "refs/heads/"+branch); head != delivered.Head {
 		t.Fatalf("published branch %s != delivered head %s", head, delivered.Head)
 	}
@@ -799,33 +964,82 @@ mcp "{\"name\":\"cv_done\",\"arguments\":{\"summary\":\"slice $id verified from 
 	if got := strings.TrimSpace(gitRun(t, repo, "ls-tree", "--name-only", "refs/heads/"+branch, "--", "scratch.txt")); got != "" {
 		t.Fatalf("the uncommitted scratch file entered the delivery: %q", got)
 	}
-	for _, path := range []string{"a.txt", "b.txt"} {
+	// a.txt carries both original commits (integrate fast-forwards, so the
+	// original revisions survive), b.txt exactly its one.
+	wantCounts := map[string]int{"a.txt": 2, "b.txt": 1}
+	for path, want := range wantCounts {
 		out, err := exec.Command("git", "-C", repo, "rev-list", "--count", base+".."+delivered.Head, "--", path).Output()
-		if err != nil || strings.TrimSpace(string(out)) != "1" {
-			t.Fatalf("%s was committed %q times on the delivery (want exactly once): %v", path, strings.TrimSpace(string(out)), err)
+		if err != nil || strings.TrimSpace(string(out)) != strconv.Itoa(want) {
+			t.Fatalf("%s was committed %q times on the delivery (want exactly %d): %v", path, strings.TrimSpace(string(out)), want, err)
 		}
 	}
 
 	// ---- adoption and resume identity facts across both machines ----
+	// The session identity travels in the saved meta, never as the claim
+	// key; every provenance assertion keys off the meta's WorkerSource.
 	events := f.eventsSnapshot()
+	sessionB := p.RunSession(claimB)
+	sources := map[string]p.WorkerSource{}
+	for _, w := range metaA.Workers {
+		sources[w.Member] = w.Source()
+	}
+	// On machine A a plain Worker result carries no source, so its adopt
+	// event names none; a continuation adopted on machine B must link the
+	// original machine A source.
+	adoptOnB := map[string]bool{}
+	switch mode {
+	case "before integration":
+		adoptOnB["a"], adoptOnB["b"] = true, true
+	case "partial integration":
+		adoptOnB["b"] = true
+	}
 	for member, head := range map[string]string{"a": aHead, "b": bHead} {
-		source := p.WorkerSource{Session: claimA, Member: member, Delegation: 1}
+		src := sources[member]
 		adopts := 0
 		for _, e := range events {
-			if e.Kind == "adopt" && e.WorkerSource != nil && *e.WorkerSource == source {
-				adopts++
-				if !slices.Contains(e.Commits, head) {
-					t.Fatalf("adoption of %s lacks the original commit %s: %+v", member, head, e)
+			if e.Kind != "adopt" || e.To != member {
+				continue
+			}
+			adopts++
+			// The adoption preserves the original head exactly when it was
+			// taken over as-is; a continuation on machine B rebases the saved
+			// work onto the current baseline and carries the original head as
+			// an ancestor of its own commits.
+			preserved := slices.Contains(e.Commits, head)
+			for _, c := range e.Commits {
+				if !preserved {
+					if _, err := runGitOut(repo, "merge-base", "--is-ancestor", head, c); err == nil {
+						preserved = true
+					}
 				}
+			}
+			if !preserved || len(e.Commits) == 0 {
+				t.Fatalf("adoption of %s preserves neither %s nor a continuation containing it: %+v", member, head, e)
+			}
+			if e.Candidate == "" {
+				t.Fatalf("adoption of %s records no candidate: %+v", member, e)
+			}
+			if e.WorkerSource != nil && *e.WorkerSource != src {
+				t.Fatalf("adoption of %s names the wrong source %+v, want %v", member, *e.WorkerSource, src)
+			}
+			if adoptOnB[member] && (e.WorkerSource == nil || *e.WorkerSource != src) {
+				t.Fatalf("machine B adopted %s without linking the original source %v: %+v", member, src, e)
 			}
 		}
 		if adopts != 1 {
 			t.Fatalf("worker %s was adopted %d times across the recovery (want exactly once)", member, adopts)
 		}
 	}
-	for _, e := range events {
-		if e.Kind == "assign" && e.Session != claimA && e.WorkerSource != nil && e.WorkerSource.Session != claimA {
-			t.Fatalf("machine B resumed without linking the original source: %+v", e)
+	// each re-dispatched continuation was assigned under its original source
+	for member := range adoptOnB {
+		linked := false
+		for _, e := range events {
+			if e.Kind == "assign" && e.Session == sessionB && e.WorkerSource != nil && *e.WorkerSource == sources[member] {
+				linked = true
+			}
+		}
+		if !linked {
+			t.Fatalf("machine B never re-dispatched %s with its original source %v", member, sources[member])
 		}
 	}
 }
