@@ -67,7 +67,7 @@ func (s *Server) saveReadyReceipt(ctx context.Context, key string, event p.Event
 // Called under the issue lock both at dispatch and before accepting the
 // result. Only an interrupted delivery can resume. The active issue's
 // immutable online archive is authoritative, not the log search index.
-func (s *Server) archivedReady(j p.Job, d decision) (p.Result, error) {
+func (s *Server) archivedReady(ctx context.Context, j p.Job, d decision) (p.Result, error) {
 	ref := d.Ready
 	if ref == nil || !artifactDigest(ref.Event) || ref.Fingerprint == "" {
 		return p.Result{}, errors.New("no archived ready receipt")
@@ -101,6 +101,11 @@ func (s *Server) archivedReady(j p.Job, d decision) (p.Result, error) {
 	if err := validate(j, r); err != nil {
 		return p.Result{}, err
 	}
+	// The approval's own review session must be fully archived too: a
+	// complete receipt never bypasses the journal-evidence check (#820).
+	if err := s.verifyApprovalEvidence(ctx, j, rec); err != nil {
+		return p.Result{}, err
+	}
 	if _, err := reviewedVersion(j.Issue.ID, r); err != nil {
 		return p.Result{}, err
 	}
@@ -110,20 +115,22 @@ func (s *Server) archivedReady(j p.Job, d decision) (p.Result, error) {
 	return r, nil
 }
 
-func (s *Server) offerResume(j *p.Job, d decision) {
+func (s *Server) offerResume(ctx context.Context, j *p.Job, d decision) {
 	if d.Ready == nil || j.Head == "" || liveProposal(&d, j.Issue) {
 		return
 	}
-	ready, err := s.archivedReady(*j, d)
+	ready, err := s.archivedReady(ctx, *j, d)
 	if err != nil {
-		slog.Info("review must run again", "project", j.Project.Name, "issue", j.Issue.ID, "reason", Safe(err))
+		// A recorded receipt that cannot resume does not by itself condemn
+		// the recorded approval: recovery re-verifies its basis next.
+		slog.Info("archived ready receipt cannot resume", "project", j.Project.Name, "issue", j.Issue.ID, "reason", Safe(err))
 		return
 	}
 	j.ResumeEvidence = ready.Evidence
 }
 
 func (s *Server) verifyResume(ctx context.Context, j p.Job, d decision, r p.Result) error {
-	ready, err := s.archivedReady(j, d)
+	ready, err := s.archivedReady(ctx, j, d)
 	if err != nil {
 		return fmt.Errorf("submission: claim-time snapshot cannot resume: %w", err)
 	}

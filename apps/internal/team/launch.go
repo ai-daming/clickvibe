@@ -280,6 +280,9 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDi
 				}
 			}
 		}
+		if m.role == "reviewer" {
+			t.addReviewLaunchLocked(span.ident)
+		}
 	}
 	t.mu.Unlock()
 	if flag != "" {

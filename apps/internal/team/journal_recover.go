@@ -242,17 +242,17 @@ func (c *journalCore) settle(ctx context.Context, dir, name string) {
 	}
 	// The spool's own listing is authoritative, exactly as in Record: the
 	// recovered metadata may predate the last captured file, and the
-	// ledger still decides what is already handed off.
-	if err := c.handoff(ctx, dir, spoolFileEntries(dir), metaIdent(meta), meta.Role, meta.Kind); err != nil {
+	// ledger still decides what is already handed off. The summary event
+	// lands before its originals are published, matching Record: an upload
+	// that waits for the summary event can proceed, and a retry after a
+	// failed handoff re-logs the same deterministic summary event ID.
+	files := spoolFileEntries(dir)
+	meta.Files = files
+	c.logMeta(ctx, meta)
+	if err := c.handoff(ctx, dir, files, metaIdent(meta), meta.Role, meta.Kind); err != nil {
 		c.note(meta.Member, "Journal handoff for launch "+name+" not confirmed; the spool is kept: "+c.redactClaim(protocol.Diagnostic(err.Error())))
 		return
 	}
-	// The summary must match the one the completing run logged under the
-	// same standing event ID: its Files come from the authoritative disk
-	// listing, exactly as in Record — never from the persisted body, whose
-	// list predates the metadata's own write.
-	meta.Files = spoolFileEntries(dir)
-	c.logMeta(ctx, meta)
 	if journalArchivedMode(dir) != "store" {
 		return // no store: ended, the sweep may reclaim the claim
 	}
@@ -331,11 +331,15 @@ func (c *journalCore) salvage(ctx context.Context, dir, name string) {
 	}
 	files = spoolFileEntries(dir)
 	meta.Files = files
+	// Log the summary before publishing its originals, exactly as Record
+	// does: an upload that depends on the summary event does not deadlock,
+	// and a retry after an interrupted handoff re-logs the same
+	// deterministic summary ID.
+	c.logMeta(ctx, meta)
 	if err := c.handoff(ctx, dir, files, metaIdent(meta), meta.Role, meta.Kind); err != nil {
 		c.note(meta.Member, "Journal handoff for interrupted launch "+name+" not confirmed; the spool is kept: "+c.redactClaim(protocol.Diagnostic(err.Error())))
 		return
 	}
-	c.logMeta(ctx, meta)
 	if journalArchivedMode(dir) != "store" {
 		return // no store: ended, the sweep may reclaim the claim
 	}
