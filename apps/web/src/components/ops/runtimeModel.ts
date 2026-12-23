@@ -182,11 +182,15 @@ export type RuntimeTeam = Omit<TeamStatusView, TeamObservation | 'snapshot'> &
   Partial<Pick<TeamStatusView, TeamObservation>> & { snapshot?: unknown }
 type StatusArea = 'runners' | 'teams' | 'projects' | 'channels' | 'audit'
 type ReportProblem = (message: string) => void
+type AuditSummaryFields = 'pending' | 'complete'
+export type RuntimeAudit = Omit<AuditPreservationView, AuditSummaryFields> &
+  Partial<Pick<AuditPreservationView, AuditSummaryFields>>
 
-export interface RuntimeStatus extends Omit<StatusResponse, 'runners' | 'teams' | 'channels'> {
+export interface RuntimeStatus extends Omit<StatusResponse, 'runners' | 'teams' | 'channels' | 'audit_preservation'> {
   runners: RuntimeRunner[]
   teams: RuntimeTeam[]
   channels: Partial<StatusResponse['channels']>
+  audit_preservation?: RuntimeAudit
   problems?: Partial<Record<StatusArea, string[]>>
   incompleteLists?: Partial<Record<'runners' | 'teams' | 'projects', true>>
 }
@@ -333,9 +337,9 @@ function readChannel(raw: unknown, names: Record<string, string>, label: string,
   }
 }
 
-function readAudit(raw: unknown, report: ReportProblem): AuditPreservationView | undefined {
+function readAudit(raw: unknown, report: ReportProblem): RuntimeAudit | undefined {
   if (raw === undefined) return undefined
-  if (!isRecord(raw) || !isCount(raw.pending) || !isBoolean(raw.complete)) {
+  if (!isRecord(raw)) {
     report('审计留证状态格式异常')
     return undefined
   }
@@ -350,13 +354,15 @@ function readAudit(raw: unknown, report: ReportProblem): AuditPreservationView |
     report('审计待补记录列表格式异常')
   }
   const invalid = (label: string) => report(`审计${label}格式异常`)
+  if (raw.pending === undefined) report('审计保全暂存计数未返回')
+  if (raw.complete === undefined) report('审计留证完整状态未返回')
   function readAuditField<T>(value: unknown, check: (input: unknown) => input is T, label: string): T | undefined {
     if (value === null) invalid(label)
     return readField(value, check, label, invalid)
   }
   return {
-    pending: raw.pending,
-    complete: raw.complete,
+    pending: readAuditField(raw.pending, isCount, '保全暂存计数'),
+    complete: readAuditField(raw.complete, isBoolean, '留证完整状态'),
     gaps,
     truncated: readAuditField(raw.truncated, isBoolean, '待补截断状态'),
     unpreserved: readAuditField(raw.unpreserved, isCount, '无法保全计数'),

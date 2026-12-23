@@ -52,8 +52,9 @@ function RuntimeExceptions({ status, onOpenIssue }: RuntimeViewProps) {
   for (const project of projects) {
     if (project.queue_error) otherIssues.push(`${project.name} 合并队列暂不可用`)
   }
-  if (audit?.pending) otherIssues.push(`审计待补 ${audit.pending} 条`)
+  if (audit?.pending) otherIssues.push(`审计保全暂存 ${audit.pending} 条`)
   if (audit?.unpreserved) otherIssues.push(`审计无法保全 ${audit.unpreserved} 条`)
+  else if (audit?.last_unpreserved) otherIssues.push('存在审计无法保全记录')
   if (audit?.diagnostic) otherIssues.push('审计留证有异常诊断')
 
   const issues = [...machineIssues, ...otherIssues]

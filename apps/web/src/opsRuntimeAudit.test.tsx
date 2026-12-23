@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import OpsRuntime from './components/ops/OpsRuntime'
-import { RUNTIME_SUBVIEWS } from './components/ops/contracts'
+import { RUNTIME_SUBVIEWS, type RuntimeSubview } from './components/ops/contracts'
 import type { StatusResponse } from './api/types'
 import { jsonResponse } from './test/helpers'
 
@@ -35,7 +35,11 @@ function clone<T>(v: T): T {
   return JSON.parse(JSON.stringify(v)) as T
 }
 
-async function renderLoaded(status: unknown = makeStatus()) {
+async function renderLoaded(
+  status: unknown = makeStatus(),
+  page: RuntimeSubview = RUNTIME_SUBVIEWS[4],
+  onOpenIssue = props.onOpenIssue,
+) {
   vi.stubGlobal(
     'fetch',
     vi.fn(async (path: string, init?: RequestInit) => {
@@ -44,7 +48,7 @@ async function renderLoaded(status: unknown = makeStatus()) {
       return jsonResponse(status)
     }),
   )
-  render(<OpsRuntime {...props} page={RUNTIME_SUBVIEWS[4]} />)
+  render(<OpsRuntime {...props} page={page} onOpenIssue={onOpenIssue} />)
   await screen.findByTestId('runtime-audit')
 }
 
@@ -88,7 +92,7 @@ describe('审计留证 (runtime view, ported from status_test.mjs)', () => {
     await renderLoaded(d)
     const box = screen.getByTestId('runtime-audit')
     expect(screen.getByTestId('runtime-audit-pending')).toHaveTextContent(
-      '审计待补 3 条：事实已保全，归档恢复后自动补齐，不重做外部动作。',
+      '审计保全暂存 3 条',
     )
     expect(box).toHaveTextContent('demo#12')
     expect(box).toHaveTextContent('evt-1')
@@ -97,7 +101,7 @@ describe('审计留证 (runtime view, ported from status_test.mjs)', () => {
     expect(box).toHaveTextContent('未归属 · 系统范围')
     expect(box).toHaveTextContent('evt-2')
     expect(box).toHaveTextContent('未路由事实待补')
-    expect(screen.getByTestId('runtime-audit-truncated')).toHaveTextContent('本次显示 2 条可读记录')
+    expect(screen.getByTestId('runtime-audit-truncated')).toHaveTextContent('本次显示 2 条明细')
     expect(box).not.toHaveTextContent('审计留证完整')
     expect(box).not.toHaveTextContent('审计无法保全')
     // An unrouted gap must never invent a project or issue.
@@ -158,6 +162,75 @@ describe('审计留证 (runtime view, ported from status_test.mjs)', () => {
     preserved_at: '2026-12-20T00:00:00Z',
     reason: '待补',
   }
+
+  it('shows a damaged system record without claiming that the fact can be supplemented', async () => {
+    const damaged = { scope: '*', reason: '审计保全记录损坏' }
+    await renderLoaded({
+      ...makeStatus(),
+      audit_preservation: { pending: 1, complete: false, gaps: [damaged] },
+    }, RUNTIME_SUBVIEWS[0])
+    const box = screen.getByTestId('runtime-audit')
+    expect(screen.getByRole('region', { name: '需关注' })).toHaveTextContent('审计保全暂存 1 条')
+    expect(box).toHaveTextContent('审计保全记录损坏')
+    expect(box).toHaveTextContent('未归属 · 系统范围')
+    expect(box).not.toHaveTextContent(/已保全待补|自动补齐|审计无法保全/)
+    expect(within(box).queryByRole('button', { name: '打开来源工单' })).not.toBeInTheDocument()
+  })
+
+  it('keeps verified, unreadable and unpreserved records distinct in a truncated snapshot', async () => {
+    await renderLoaded({
+      ...makeStatus(),
+      audit_preservation: {
+        pending: 3, complete: false, truncated: true, unpreserved: 1,
+        gaps: [goodGap, { scope: '*', reason: '审计保全记录不可读: permission denied' }],
+      },
+    })
+    const [preserved, unreadable] = screen.getAllByTestId('runtime-audit-gap')
+    expect(preserved).toHaveTextContent('已保全待补')
+    expect(unreadable).toHaveTextContent('保全状态未确认')
+    expect(unreadable).toHaveTextContent('未归属 · 系统范围')
+    expect(unreadable).toHaveTextContent('审计保全记录不可读')
+    expect(screen.getByTestId('runtime-audit-unpreserved')).toHaveTextContent('审计无法保全 1 条')
+    expect(screen.getByTestId('runtime-audit-truncated')).toHaveTextContent('本次显示 2 条明细')
+    expect(screen.getByTestId('runtime-audit')).not.toHaveTextContent('自动补齐')
+  })
+
+  it.each([
+    [{ complete: false }, '审计保全暂存计数未返回'],
+    [{ pending: -1, complete: false }, '审计保全暂存计数格式异常'],
+    [{ pending: 2 }, '审计留证完整状态未返回'],
+    [{ pending: 2, complete: 'true' }, '审计留证完整状态格式异常'],
+  ])('keeps independent audit facts with summary %j', async (summary, problem) => {
+    const onOpenIssue = vi.fn()
+    await renderLoaded({
+      ...makeStatus(),
+      audit_preservation: {
+        ...summary,
+        gaps: [goodGap],
+        unpreserved: 2,
+        diagnostic: '保全目录不可读',
+        last_unpreserved: { scope: 'alpha#12', at: '2026-12-20T00:02:00Z', reason: '归档与保全均失败' },
+      },
+    }, RUNTIME_SUBVIEWS[0], onOpenIssue)
+    expect(screen.getByRole('alert')).toHaveTextContent(problem)
+    expect(screen.getByRole('region', { name: '需关注' })).toHaveTextContent('审计无法保全 2 条')
+    const box = screen.getByTestId('runtime-audit')
+    expect(within(box).getByTestId('runtime-audit-unpreserved')).toHaveTextContent('审计无法保全 2 条')
+    expect(within(box).getByTestId('runtime-audit-diagnostic')).toHaveTextContent('保全目录不可读')
+    const [gap, last] = within(box).getAllByTestId('runtime-audit-gap')
+    expect(gap).toHaveTextContent('evt-1')
+    expect(last).toHaveTextContent('alpha#12')
+    expect(last).toHaveTextContent('归档与保全均失败')
+    fireEvent.click(within(last).getByRole('button', { name: '打开来源工单' }))
+    expect(onOpenIssue).toHaveBeenCalledWith('alpha', '12')
+    expect(box).not.toHaveTextContent(/未收到审计留证快照|审计留证完整：/)
+    if ('pending' in summary && summary.pending === 2) {
+      expect(within(box).getByTestId('runtime-audit-pending')).toHaveTextContent('审计保全暂存 2 条')
+    } else {
+      expect(within(box).getByTestId('runtime-audit-pending')).toHaveTextContent('审计保全暂存明细')
+      expect(within(box).getByTestId('runtime-audit-pending')).not.toHaveTextContent(/\d+ 条/)
+    }
+  })
   const bads: Array<[string, (d: Record<string, unknown>) => void]> = [
     ['null audit_preservation', (d) => { d.audit_preservation = null }],
     ['array audit_preservation', (d) => { d.audit_preservation = [] }],
@@ -199,7 +272,7 @@ describe('审计留证 (runtime view, ported from status_test.mjs)', () => {
       ...makeStatus(),
       audit_preservation: { pending: 2, complete: false, gaps: [null, goodGap] },
     })
-    expect(screen.getByTestId('runtime-audit')).toHaveTextContent('审计待补 2 条')
+    expect(screen.getByTestId('runtime-audit')).toHaveTextContent('审计保全暂存 2 条')
     expect(screen.getByTestId('runtime-audit-gap')).toHaveTextContent('evt-1')
     expect(screen.getByRole('alert')).toHaveTextContent('审计留证第 1 条待补记录格式异常')
     expect(screen.getAllByText('审计留证第 1 条待补记录格式异常')).toHaveLength(1)
