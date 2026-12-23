@@ -295,6 +295,7 @@ func (s *toolSession) observeTool(report modeltools.ToolReport) bool {
 		output := tailCut(nativeToolResultText(report.Result), 2048)
 		pending := s.observeCommandSnap(command, stage, output, nil)
 		s.nativeToolFinishedReport(report)
+		s.observeWorkerToolReturn()
 		return pending
 	}
 	s.prog.touch()
@@ -308,8 +309,22 @@ func (s *toolSession) observeTool(report modeltools.ToolReport) bool {
 		}
 	} else {
 		s.nativeToolFinishedReport(report)
+		s.observeWorkerToolReturn()
 	}
 	return pending
+}
+
+// observeWorkerToolReturn carries the #803 incremental progress observation
+// across every native tool completion this session reports: a worker's own
+// native shell or native file edit can commit, and the observation must fire
+// on completed and failed reports alike. Discussion and verification reply
+// rounds never sync, and the observation stays fail-open — it never changes
+// the tool's return or the pending-inbox signal.
+func (s *toolSession) observeWorkerToolReturn() {
+	if s.reply {
+		return
+	}
+	s.team.observeWorkerTool(s.ctx, s.me)
 }
 
 func nativeToolName(name string) string {

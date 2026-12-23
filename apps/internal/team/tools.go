@@ -400,6 +400,14 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 	}
 	reply := modeltools.Reply(text, err)
 	s.receipts[id] = receipt{key, reply}
+	if !s.reply {
+		// #803: a tool returned — success or failure alike — and the member
+		// may have committed in its own checkout. Observe the executing
+		// worker's clone once per return; discussion and verification reply
+		// rounds never sync. The observation is fail-open and never awaited:
+		// it neither changes this result nor delays the next model turn.
+		t.observeWorkerTool(s.ctx, m)
+	}
 	// One evidence record per invocation, paired with it by the
 	// pre-allocated sequence: the redacted arguments, the result and — for
 	// cv_exec — the full output before the reply bound.
