@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "test": "vitest run",
+    "test": "node ./node_modules/vitest/vitest.mjs run",
+    "pretest": "node ./scripts/check-deps.mjs",
     "preview": "vite preview"
   },
   "dependencies": {
