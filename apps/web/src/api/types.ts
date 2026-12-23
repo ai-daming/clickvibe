@@ -533,6 +533,28 @@ export interface LogProfileView {
   description?: string
 }
 
+// Frozen member identity recorded on an event (protocol.MemberInstance):
+// the definition ID and content version identify guidance; the name is
+// display only.
+export interface LogMemberView {
+  specialist?: string
+  name?: string
+  version?: string
+}
+
+export interface LogCIFailureView {
+  job: string
+  cause?: string
+  log?: string
+  url?: string
+}
+
+export interface LogCIDiagnosisView {
+  head: string
+  failed?: LogCIFailureView[]
+  note?: string
+}
+
 export interface LogAuditView {
   source?: string
   entry?: string
@@ -543,11 +565,17 @@ export interface LogAuditView {
   outcome?: string
   reason?: string
   effect?: string
+  ci?: LogCIDiagnosisView
 }
 
+// One bounded, redacted scope that was not scanned or could not be read.
+// From/To bound the affected range when the archive proves it; an empty
+// pair means the range is unknown (never a substituted query time).
 export interface LogGapView {
   scope: string
   reason: string
+  from?: string
+  to?: string
 }
 
 export interface LogCoverageView {
@@ -556,6 +584,7 @@ export interface LogCoverageView {
 }
 
 export interface LogOriginView {
+  // online, archive, segment, artifact, original or missing
   storage: string
   phase?: string
   archive?: string
@@ -576,6 +605,43 @@ export interface LogAttachmentView {
   download_url?: string
 }
 
+// One file cited by a journal summary, with the resolved availability of
+// its content-addressed original (online, missing or corrupt). A
+// download_url exists only for an online original.
+export interface LogJournalFileView {
+  rel: string
+  digest: string
+  size?: number
+  status: string
+  download_url?: string
+}
+
+// Read-only projection of one `kind=journal` summary event. Empty kind
+// names a CLI launch; lifecycle/message/tool/check/scene name shared
+// evidence producers. Delegation and Attempt are distinct recorded facts:
+// delegation is the member's dispatch round, attempt is the actual launch
+// attempt; a missing value is unknown, never inferred from the other.
+export interface LogJournalView {
+  version?: number
+  kind?: string
+  session?: string
+  member?: string
+  role?: string
+  delegation?: number
+  instance?: string
+  launch?: number
+  attempt?: number
+  cli?: string
+  model?: string
+  argv_key?: string
+  started_at?: string
+  ended_at?: string
+  outcome?: string
+  cause?: string
+  gaps?: string[]
+  files?: LogJournalFileView[]
+}
+
 export interface LogEventView {
   id: string
   time: string
@@ -589,6 +655,7 @@ export interface LogEventView {
   to?: string
   session?: string
   delegation?: number
+  member?: LogMemberView
   commits?: string[]
   candidate?: string
   review_round?: number
@@ -601,15 +668,30 @@ export interface LogEventView {
   artifact_status?: string
   artifact_pinned?: boolean
   audit?: LogAuditView
+  // Additive index-list projection (GET /api/logs index mode). `summary`
+  // is bounded and `text_omitted` says the full body lives in `origin`;
+  // it is never a silent truncation.
   summary?: string
   text_omitted?: boolean
   origin?: LogOriginView
   attachments?: LogAttachmentView[]
 }
 
+// GET /api/logs/event expands one scoped event: the full authoritative
+// body, where it lives and the published attachments it references. A
+// journal summary event also carries its additive structured projection.
+export interface LogOriginalView {
+  event: LogEventView
+  origin: LogOriginView
+  attachments?: LogAttachmentView[]
+  journal?: LogJournalView
+}
+
 export interface LogsResponse {
   // Legacy full-body reads return {events}; index reads (page/cursor/q or
   // an additive filter) add coverage/complete/incomplete and next_cursor.
+  // Index items keep the LogEventView metadata plus summary/text_omitted
+  // /origin/attachments.
   events: LogEventView[]
   next_cursor?: string
   coverage?: LogCoverageView
