@@ -2097,9 +2097,6 @@ func (t *team) call(ctx context.Context, m *member, inbox []msg, task, cand stri
 	if len(p.ProtectedPaths) > 0 {
 		fmt.Fprintf(&b, "Protected paths: %s\n", strings.Join(p.ProtectedPaths, ", "))
 	}
-	if len(p.RequiredCI) > 0 {
-		fmt.Fprintf(&b, "Required CI: %s\n", strings.Join(p.RequiredCI, ", "))
-	}
 	for _, c := range p.Checks {
 		fmt.Fprintf(&b, "Check: %s\n", checkCommand(c))
 	}

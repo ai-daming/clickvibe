@@ -758,6 +758,27 @@ func (s *Server) afterReview(ctx context.Context, pr p.Project, i p.Issue, d *de
 	return s.awaitApproval(ctx, pr, i, d, resumed)
 }
 
+// The first empty read uses the normal persisted CI wait (30s). A
+// transient read alone never counts. An approved manual candidate already
+// passed this same gate, but still has to read the latest checks.
+func (d *decision) gatePR() p.PR {
+	x, w := d.Delivery, d.Wait
+	pr := x.PR
+	pr.CIRecheck = (w != nil && !w.Progress && (w.isCI() || w.CIPolls > 0)) || (x.Manual && x.Authorized)
+	return pr
+}
+
+// A cancelled or timed-out run needs attention, not a code repair.
+// Release the queue position and resume through the same gate.
+func (s *Server) pauseInterruptedCI(ctx context.Context, pr p.Project, i p.Issue, d *decision, err error) error {
+	laneClear(d)
+	d.Wait = nil
+	d.Hold = "paused"
+	d.Detail = p.Diagnostic("托管 CI 未完成，请在 GitHub 核对并重跑后恢复：" + Safe(err))
+	s.auditDelivery(pr, i, d, "checks", attemptPaused, d.Detail)
+	return d.save(ctx, pr, i.ID)
+}
+
 // approvalGate reads the hosted-CI verdict of the exact candidate before
 // the approval hold: pass opens the approval gate, pending arms the same
 // persisted checks wait the merge gate uses (re-read on its backoff
@@ -767,7 +788,7 @@ func (s *Server) afterReview(ctx context.Context, pr p.Project, i p.Issue, d *de
 // gate stage.
 func (s *Server) approvalGate(ctx context.Context, pr p.Project, i p.Issue, d *decision, v p.CIVerdict, resumed bool) error {
 	x := d.Delivery
-	err := v.CIVerdict(ctx, x.PR)
+	err := v.CIVerdict(ctx, d.gatePR())
 	if err == nil {
 		s.auditDelivery(pr, i, d, "checks", attemptPassed, "托管门禁通过：候选转入人工审批。")
 		if e := s.gateFresh(ctx, pr, i, d, resumed); e != nil {
@@ -792,6 +813,10 @@ func (s *Server) approvalGate(ctx context.Context, pr p.Project, i p.Issue, d *d
 		// record — surfaces with its real cause instead of masquerading as
 		// a CI verdict.
 		return s.restGateRead(ctx, pr, i, d, err)
+	}
+	if ci.CIState() == "interrupted" {
+		x.Pending = "gate"
+		return s.pauseInterruptedCI(ctx, pr, i, d, err)
 	}
 	if ci.CIState() == "pending" {
 		x.Pending = "gate"
@@ -1159,9 +1184,9 @@ func (s *Server) landLocked(ctx context.Context, pr p.Project, i p.Issue, d *dec
 		return false, e
 	}
 	s.auditOpen(pr, i, d, "merge", "合入 PR "+x.PR.ID+"（head "+x.PR.Head+"）到 "+base+"，回执待核对")
-	writeErr := h.Merge(ctx, x.PR)
-	if writeErr == nil && len(pr.RequiredCI) > 0 {
-		// The gate's own pre-merge read saw every required check green —
+	writeErr := h.Merge(ctx, d.gatePR())
+	if _, hosted := h.(p.CIVerdict); hosted && writeErr == nil {
+		// The gate's own pre-merge read saw all reported checks satisfied —
 		// a passing verdict has its own history, bound to the candidate,
 		// not just the failing ones.
 		s.auditDelivery(pr, i, d, "checks", attemptPassed, "托管门禁通过：合入调用未被所需检查拒绝。")
@@ -1173,6 +1198,9 @@ func (s *Server) landLocked(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	var ci interface{ CIState() string }
 	if errors.As(writeErr, &ci) {
 		x.Pending = ""
+		if ci.CIState() == "interrupted" {
+			return false, s.pauseInterruptedCI(ctx, pr, i, d, writeErr)
+		}
 		if ci.CIState() == "pending" {
 			x.Pending = "checks"
 			d.Hold = "blocked"

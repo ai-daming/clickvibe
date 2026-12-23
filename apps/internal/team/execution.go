@@ -37,7 +37,17 @@ func runIsolatedModelWithStdout(ctx context.Context, argv, rawArgv []string, dir
 // caller streams input batches over stdin; otherwise the whole input
 // string is fed at Start.
 func runModelIsolated(ctx context.Context, argv, rawArgv []string, dir, input string, env, endpoint []string, stdoutW io.Writer, capture *launchCapture, notify func(pid int), onOutput func(), send func(context.Context, io.Writer) error) (string, error) {
-	boxed, err := sandboxArgv(argv, dir, writableDirs(env))
+	writable := writableDirs(env)
+	scratch, err := claudeScratch(rawArgv)
+	if err != nil {
+		return "", fmt.Errorf("prepare Claude temporary directory: %w", err)
+	}
+	if scratch != "" {
+		defer os.RemoveAll(scratch)
+		env = append(env, "CLAUDE_CODE_TMPDIR="+scratch)
+		writable = append(writable, scratch)
+	}
+	boxed, err := sandboxArgv(argv, dir, writable)
 	if err != nil {
 		return "", fmt.Errorf("filesystem isolation: %w", err)
 	}
