@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import OpsPosts from './OpsPosts'
 import type { OpsViewProps } from './contracts'
@@ -474,6 +474,481 @@ describe('OpsPosts', () => {
     ok = true
     await user.click(screen.getByRole('button', { name: '刷新' }))
     expect(await screen.findByText('恢复后的留言')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+
+  // --- #652: safe Markdown rendering of post bodies and quotes ---
+
+  it('renders common Markdown: headings, emphasis, lists, code, quotes and safe links', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          posts: [
+            makePost({
+              text: [
+                '# 部署说明',
+                '',
+                '**加粗** 和 *斜体* 与 `inline code`',
+                '',
+                '- 项目一',
+                '- 项目二',
+                '',
+                '1. 第一步',
+                '2. 第二步',
+                '',
+                '> 引用一句话',
+                '',
+                '```js',
+                'const x = 1',
+                '```',
+                '',
+                '详见 [文档](https://example.com/docs)。',
+              ].join('\n'),
+            }),
+          ],
+        } satisfies PostsResponse),
+      ),
+    )
+    render(<OpsPosts {...props()} />)
+
+    const heading = await screen.findByRole('heading', { name: '部署说明' })
+    const md = heading.closest('.ops-post-markdown')
+    expect(md).not.toBeNull()
+    const body = md!
+    expect(body.querySelector('strong')).toHaveTextContent('加粗')
+    expect(body.querySelector('em')).toHaveTextContent('斜体')
+    expect(body.querySelector('p code')).toHaveTextContent('inline code')
+    expect(body.querySelector('pre code')).toHaveTextContent('const x = 1')
+    expect(body.querySelector('pre code')).toHaveClass('language-js')
+
+    const ul = body.querySelector('ul')
+    expect(ul).toHaveClass('list-disc')
+    expect(ul!.querySelectorAll(':scope > li')).toHaveLength(2)
+    const ol = body.querySelector('ol')
+    expect(ol).toHaveClass('list-decimal')
+    expect(ol!.querySelectorAll(':scope > li')).toHaveLength(2)
+
+    const quote = body.querySelector('blockquote')
+    expect(quote).toHaveTextContent('引用一句话')
+    expect(quote).toHaveClass('border-l-2')
+
+    const link = screen.getByRole('link', { name: '文档' })
+    expect(link).toHaveAttribute('href', 'https://example.com/docs')
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+  })
+
+  it('distinguishes the number of consecutive blank lines in historical plain text (post and quote)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          posts: [
+            makePost({ id: 'p1', text: '甲\n\n乙' }),
+            makePost({ id: 'p2', text: '甲\n\n\n\n乙', quotes: ['引甲\n\n\n\n引乙'] }),
+          ],
+        } satisfies PostsResponse),
+      ),
+    )
+    render(<OpsPosts {...props()} />)
+
+    await screen.findAllByText('甲')
+    const bodies = document.querySelectorAll('.ops-post-markdown')
+    // 2 post bodies + 1 quote body, each rendered through OpsPostMarkdown.
+    expect(bodies).toHaveLength(3)
+    // The one-blank-line gap keeps exactly one line break beyond the block
+    // boundary; the three-blank-line gap keeps three. They must not collapse
+    // to the same output.
+    expect(bodies[0].textContent).toBe('甲\n乙')
+    expect(bodies[1].textContent).toBe('甲\n\n\n乙')
+    // The quote keeps its own gap count too.
+    expect(bodies[2].textContent).toBe('引甲\n\n\n引乙')
+  })
+
+  it('keeps source blank lines around and between escaped raw HTML blocks (post and quote)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          posts: [
+            // raw HTML before a paragraph, one blank line
+            makePost({ id: 'p1', text: '<div>日志</div>\n\n结果' }),
+            // same shape with three blank lines, plus the same pair in quotes
+            makePost({
+              id: 'p2',
+              text: '<div>日志</div>\n\n\n\n结果',
+              quotes: [
+                '<div>引日志</div>\n\n引用结果',
+                '<div>引日志</div>\n\n\n\n引用结果',
+              ],
+            }),
+            // raw HTML after a paragraph
+            makePost({ id: 'p3', text: '结果\n\n<div>日志</div>' }),
+            // two adjacent raw HTML blocks separated by blank lines
+            makePost({ id: 'p4', text: '<div>甲</div>\n\n\n\n<div>乙</div>' }),
+          ],
+        } satisfies PostsResponse),
+      ),
+    )
+    render(<OpsPosts {...props()} />)
+
+    await screen.findAllByText('结果')
+    const bodies = document.querySelectorAll('.ops-post-markdown')
+    // 4 post bodies + 2 quote bodies.
+    expect(bodies).toHaveLength(6)
+    // One blank line must stay distinct from three blank lines; raw text
+    // provides no break of its own, so the full source newline count is
+    // kept (2 for one blank line, 4 for three), unlike element pairs which
+    // keep gap minus one.
+    expect(bodies[0].textContent).toBe('<div>日志</div>\n\n结果')
+    expect(bodies[1].textContent).toBe('<div>日志</div>\n\n\n\n结果')
+    expect(bodies[2].textContent).toBe('<div>引日志</div>\n\n引用结果')
+    expect(bodies[3].textContent).toBe('<div>引日志</div>\n\n\n\n引用结果')
+    expect(bodies[4].textContent).toBe('结果\n\n<div>日志</div>')
+    // Four source LFs between two raw blocks are kept exactly; both sides
+    // render as plain text, so none of them may be absorbed as a "block
+    // boundary" newline.
+    expect(bodies[5].textContent).toBe('<div>甲</div>\n\n\n\n<div>乙</div>')
+    // Raw HTML stays escaped literal text, never a live element.
+    for (const body of bodies) {
+      expect(body.querySelector('div')).toBeNull()
+      expect(body.querySelector('span')).toBeNull()
+    }
+  })
+
+  it('keeps one and two source LFs between adjacent escaped raw blocks (post and quote)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          posts: [
+            makePost({
+              id: 'p1',
+              text: '<script>1</script>\n<script>2</script>',
+              quotes: ['<script>引1</script>\n<script>引2</script>'],
+            }),
+            makePost({
+              id: 'p2',
+              text: '<div>甲</div>\n\n<div>乙</div>',
+              quotes: ['<div>引甲</div>\n\n<div>引乙</div>'],
+            }),
+          ],
+        } satisfies PostsResponse),
+      ),
+    )
+    render(<OpsPosts {...props()} />)
+
+    await screen.findAllByText(/乙/)
+    const bodies = document.querySelectorAll('.ops-post-markdown')
+    expect(bodies).toHaveLength(4)
+    // Both raw blocks render as plain text, so the source newline count is
+    // preserved exactly (one LF and two LFs), instead of being collapsed to
+    // a single break or dropped entirely.
+    expect(bodies[0].textContent).toBe('<script>1</script>\n<script>2</script>')
+    expect(bodies[1].textContent).toBe('<script>引1</script>\n<script>引2</script>')
+    expect(bodies[2].textContent).toBe('<div>甲</div>\n\n<div>乙</div>')
+    expect(bodies[3].textContent).toBe('<div>引甲</div>\n\n<div>引乙</div>')
+    // Escaped raw HTML never executes and never becomes a real element.
+    for (const body of bodies) {
+      expect(body.querySelector('script')).toBeNull()
+      expect(body.querySelector('div')).toBeNull()
+    }
+  })
+
+  it('keeps real whitespace and newlines around inline raw HTML (post and quote)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          posts: [
+            makePost({
+              id: 'p1',
+              text: '前文 <span> </span> 后文\n\n另一段',
+              quotes: ['引用 <span> </span> 后文'],
+            }),
+          ],
+        } satisfies PostsResponse),
+      ),
+    )
+    render(<OpsPosts {...props()} />)
+
+    await screen.findByText(/前文/)
+    const bodies = document.querySelectorAll('.ops-post-markdown')
+    expect(bodies).toHaveLength(2)
+    // The space and soft newline inside/around inline raw tags are real
+    // source text (with positions), so they must not be stripped as if they
+    // were synthetic block separators.
+    expect(bodies[0].textContent).toBe('前文 <span> </span> 后文\n另一段')
+    expect(bodies[1].textContent).toBe('引用 <span> </span> 后文')
+    expect(bodies[0].querySelector('span')).toBeNull()
+    expect(bodies[1].querySelector('span')).toBeNull()
+  })
+
+  it('keeps unused link definitions verbatim from the source (post and quote)', async () => {
+    const statusLine = '[日志]:   <完成>'
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          posts: [
+            makePost({ id: 'p1', text: statusLine }),
+            makePost({ id: 'p2', text: `段落一\n\n${statusLine}`, quotes: [statusLine] }),
+          ],
+        } satisfies PostsResponse),
+      ),
+    )
+    render(<OpsPosts {...props()} />)
+
+    await screen.findByText(/段落一/)
+    const bodies = document.querySelectorAll('.ops-post-markdown')
+    expect(bodies).toHaveLength(3)
+    // Angle brackets and inner spacing survive exactly as written, not
+    // rebuilt into the collapsed "[日志]: 完成" from parsed fields.
+    const paragraphs = Array.from(bodies).map((body) =>
+      Array.from(body.querySelectorAll('p')),
+    )
+    expect(paragraphs[0].map((p) => p.textContent)).toEqual([statusLine])
+    expect(paragraphs[1].map((p) => p.textContent)).toEqual(['段落一', statusLine])
+    expect(bodies[2].textContent).toBe(statusLine)
+  })
+
+  it('keeps the original newlines and blank lines of historical plain-text posts', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          posts: [makePost({ text: '第一行\n第二行\n\n第三行：结论' })],
+        } satisfies PostsResponse),
+      ),
+    )
+    render(<OpsPosts {...props()} />)
+
+    await screen.findByText(/第一行/)
+    const md = document.querySelector('.ops-post-markdown')
+    expect(md).not.toBeNull()
+    const body = md!
+    // whitespace-pre-wrap keeps the soft line break visible; the blank line
+    // becomes a second paragraph without losing either line.
+    expect(body).toHaveClass('whitespace-pre-wrap')
+    const paragraphs = body.querySelectorAll('p')
+    expect(paragraphs).toHaveLength(2)
+    expect(paragraphs[0].textContent).toBe('第一行\n第二行')
+    expect(paragraphs[1].textContent).toBe('第三行：结论')
+  })
+
+  it('renders unused link definitions as readable literal text', async () => {
+    const statusLine = '[日志]: 完成'
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          posts: [
+            makePost({ id: 'p1', text: statusLine }),
+            makePost({ id: 'p2', text: `段落一\n\n${statusLine}` }),
+            makePost({ id: 'p3', text: `> ${statusLine}` }),
+            makePost({ id: 'p4', text: `- 已完成\n- ${statusLine}`, quotes: [statusLine] }),
+          ],
+        } satisfies PostsResponse),
+      ),
+    )
+    render(<OpsPosts {...props()} />)
+
+    await screen.findByText(/段落一/)
+    // Every post and quote keeps the definition line readable instead of
+    // letting react-markdown swallow it as an unused link definition.
+    // 4 post bodies plus one quote body, all rendered through OpsPostMarkdown.
+    const bodies = document.querySelectorAll('.ops-post-markdown')
+    expect(bodies).toHaveLength(5)
+    for (const body of bodies) {
+      expect(body.textContent).toContain(statusLine)
+    }
+    expect(bodies[0].querySelector('p')).toHaveTextContent(statusLine)
+    expect(bodies[1].querySelectorAll('p')).toHaveLength(2)
+    expect(bodies[2].querySelector('blockquote p')).toHaveTextContent(statusLine)
+    const items = bodies[3].querySelectorAll('li')
+    expect(items).toHaveLength(2)
+    expect(items[1]).toHaveTextContent(statusLine)
+    expect(screen.getByRole('list', { name: '引用内容' })).toHaveTextContent(statusLine)
+  })
+
+  it('keeps the start number of an ordered list', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({ posts: [makePost({ text: '3. 测试\n4. 四' })] } satisfies PostsResponse),
+      ),
+    )
+    render(<OpsPosts {...props()} />)
+
+    const ol = await screen.findByText('测试').then((el) => el.closest('ol'))
+    expect(ol).not.toBeNull()
+    expect(ol!).toHaveAttribute('start', '3')
+    expect(ol!.querySelectorAll(':scope > li')).toHaveLength(2)
+  })
+
+  it('keeps only real line breaks: no duplicate break after <br> or around lists, blank lines in code survive', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          posts: [
+            makePost({
+              id: 'p1',
+              text: '第一行  \n第二行\n\n- 甲\n- 乙\n\n```text\n代码行\n\n\n结束\n```\n\na *x* *y* b',
+            }),
+          ],
+        } satisfies PostsResponse),
+      ),
+    )
+    render(<OpsPosts {...props()} />)
+
+    await screen.findByText(/第一行/)
+    const body = document.querySelector('.ops-post-markdown')!
+    // After a hard break (<br>) the synthetic newline is stripped so
+    // whitespace-pre-wrap does not double the line break.
+    const hardBreakP = Array.from(body.querySelectorAll('p')).find((p) =>
+      p.querySelector('br'),
+    )
+    expect(hardBreakP).not.toBeNull()
+    expect(hardBreakP!.textContent).toBe('第一行第二行')
+    // List items carry no synthetic leading/trailing newlines.
+    const items = body.querySelectorAll('li')
+    expect(items).toHaveLength(2)
+    expect(items[0].textContent).toBe('甲')
+    expect(items[1].textContent).toBe('乙')
+    // Blank lines inside a fenced code block survive intact.
+    const code = body.querySelector('pre code')!
+    expect(code.textContent).toBe('代码行\n\n\n结束\n')
+    // Spaces separating inline elements are preserved.
+    const inlineP = Array.from(body.querySelectorAll('p')).find((p) =>
+      p.querySelector('em'),
+    )
+    expect(inlineP).not.toBeNull()
+    expect(inlineP!.textContent).toBe('a x y b')
+  })
+
+  it('renders quotes separately from the body without losing their content', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          posts: [
+            makePost({
+              text: '回复如下：**同意**',
+              quotes: ['原帖：请确认部署窗口', '补充：`v2` 已推送'],
+            }),
+          ],
+        } satisfies PostsResponse),
+      ),
+    )
+    render(<OpsPosts {...props()} />)
+
+    expect(await screen.findByText('同意')).toBeInTheDocument()
+    const quoteList = screen.getByRole('list', { name: '引用内容' })
+    expect(quoteList).toHaveClass('border-l-2')
+    expect(quoteList.className).toContain('text-xs')
+    const items = within(quoteList).getAllByRole('listitem')
+    expect(items).toHaveLength(2)
+    expect(items[0]).toHaveTextContent('原帖：请确认部署窗口')
+    expect(items[1].querySelector('code')).toHaveTextContent('v2')
+
+    // The body wrapper is separate from the quote list.
+    const body = document.querySelector('.ops-post-markdown')!
+    expect(body).toHaveTextContent('回复如下：同意')
+    expect(body.contains(quoteList)).toBe(false)
+  })
+
+  it('escapes raw HTML and refuses dangerous link protocols', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          posts: [
+            makePost({
+              text:
+                '正文 <script>window.__xss=1</script> <img src=x onerror=window.__xss=1>\n\n' +
+                '<div onclick="window.__xss=1">块内容</div>\n\n' +
+                '[脚本](javascript:alert(1)) [数据](data:text/html,%3Cb%3Ex%3C/b%3E) ' +
+                '[文件](file:///etc/passwd)\n\n' +
+                '![外链图](https://example.com/pixel.png) ' +
+                '[安全](https://example.com/a) [邮件](mailto:ops@example.com)',
+              quotes: ['引用 <img src=x onerror=window.__xss=1> [坏](javascript:alert(2))'],
+            }),
+          ],
+        } satisfies PostsResponse),
+      ),
+    )
+    render(<OpsPosts {...props()} />)
+
+    await screen.findByText(/正文/)
+    expect(window).not.toHaveProperty('__xss')
+    const bodyCards = document.querySelectorAll('.ops-post-markdown')
+    expect(bodyCards.length).toBe(2)
+    for (const md of bodyCards) {
+      expect(md.querySelector('script')).toBeNull()
+      expect(md.querySelector('img')).toBeNull()
+      const anchors = Array.from(md.querySelectorAll('a'))
+      for (const a of anchors) {
+        expect(a.getAttribute('href')).toMatch(/^(https?:\/\/|mailto:)/)
+      }
+    }
+    const body = bodyCards[0]
+    // Raw HTML stays readable as escaped text instead of executing or
+    // disappearing, and dangerous links keep their label as plain text.
+    expect(body.textContent).toContain('<script>window.__xss=1</script>')
+    expect(body.textContent).toContain('<img src=x onerror=window.__xss=1>')
+    expect(body.textContent).toContain('块内容')
+    expect(body.textContent).toContain('脚本')
+    expect(body.textContent).toContain('数据')
+    expect(body.textContent).toContain('文件')
+    expect(body.textContent).toContain('外链图')
+    expect(body.querySelectorAll('a')).toHaveLength(2)
+    expect(screen.getByRole('link', { name: '安全' })).toHaveAttribute(
+      'href',
+      'https://example.com/a',
+    )
+    expect(screen.getByRole('link', { name: '邮件' })).toHaveAttribute(
+      'href',
+      'mailto:ops@example.com',
+    )
+    expect(screen.queryByRole('link', { name: '脚本' })).toBeNull()
+    expect(screen.queryByRole('link', { name: '坏' })).toBeNull()
+    // The quoted raw HTML/link is also inert and visible.
+    expect(bodyCards[1].textContent).toContain('<img src=x onerror=window.__xss=1>')
+    expect(bodyCards[1].textContent).toContain('坏')
+    expect(bodyCards[1].querySelectorAll('a')).toHaveLength(0)
+  })
+
+  it('degrades malformed Markdown to readable text without crashing', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          posts: [
+            makePost({
+              id: 'p1',
+              text: '开头正常\n```js\nconst unclosed = true\n**未闭合加粗',
+            }),
+            makePost({
+              id: 'p2',
+              text: '独立的 **未闭合强调 和 [未闭合链接',
+            }),
+          ],
+        } satisfies PostsResponse),
+      ),
+    )
+    render(<OpsPosts {...props()} />)
+
+    await screen.findByText(/开头正常/)
+    await screen.findByText(/独立的/)
+    const cards = document.querySelectorAll('.ops-post-markdown')
+    expect(cards).toHaveLength(2)
+    expect(cards[0].textContent).toContain('开头正常')
+    expect(cards[0].textContent).toContain('const unclosed = true')
+    expect(cards[0].textContent).toContain('**未闭合加粗')
+    expect(cards[1].textContent).toContain('**未闭合强调')
+    expect(cards[1].textContent).toContain('[未闭合链接')
     expect(screen.queryByRole('alert')).toBeNull()
   })
 })
