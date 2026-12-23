@@ -41,7 +41,7 @@ export function RuntimeProjectCard({ project, children }: { project: ProjectStat
         </div>
         <code
           title={`目标分支：${base || '未知'}`}
-          className="inline-flex min-w-0 items-center gap-1 rounded-md bg-surface px-2 py-1 text-xs text-inkMuted"
+          className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-md bg-surface px-2 py-1 text-xs text-inkMuted"
         >
           <GitBranch size={13} aria-hidden="true" />
           <span className="sr-only">目标分支：</span>
@@ -75,14 +75,14 @@ function QueueRules({ project }: { project: ProjectStatusView }) {
   return (
     <details className="group border-b border-line">
       <summary className="flex cursor-pointer list-none flex-wrap items-center gap-2 px-4 py-3.5 text-[13px] text-inkMuted hover:bg-surface sm:px-5 [&::-webkit-details-marker]:hidden">
-        <GitBranch size={16} />
+        <GitBranch size={16} className="shrink-0" />
         <span className="break-all font-medium text-ink">{project.name}</span>
         {repo && <code className="min-w-0 break-all text-xs">{repo}</code>}
         {!repo && project.kind === 'github' && (
           <span className="text-xs text-danger">未返回仓库标识</span>
         )}
         <span className="shrink-0">目标分支</span>
-        <code className="min-w-0 break-all rounded bg-accentSoft px-1.5 py-0.5 text-accent">
+        <code className="min-w-0 max-w-full break-all rounded bg-accentSoft px-1.5 py-0.5 text-accent">
           {project.base || '未知'}
         </code>
         <span className="ml-auto flex shrink-0 items-center gap-1.5 text-ink">
@@ -116,7 +116,9 @@ function EmptyQueue() {
         </span>
       </div>
       <h3 className="text-base font-semibold">暂无待合并工单</h3>
-      <p className="mt-2 text-sm leading-6 text-inkMuted">工单进入队列后，可以在这里查看合并顺序和等待原因。</p>
+      <p className="mt-2 px-1 text-sm leading-6 text-inkMuted">
+        工单进入队列后，可以在这里查看合并顺序和等待原因；队列为空不代表已合入。
+      </p>
     </div>
   )
 }
@@ -141,7 +143,7 @@ export default function ProjectQueue({
     <div className="overflow-hidden rounded-xl border border-line bg-surfaceRaised">
       {project && <QueueRules project={project} />}
       {missing || !project ? (
-        <p role="alert" className="flex items-center justify-center gap-2 px-4 py-12 text-center text-sm text-danger">
+        <p role="alert" className="flex flex-wrap items-center justify-center gap-2 px-4 py-12 text-center text-sm text-danger">
           <TriangleAlert size={16} className="shrink-0" /> {missing}
         </p>
       ) : project.queue.length === 0 ? (
