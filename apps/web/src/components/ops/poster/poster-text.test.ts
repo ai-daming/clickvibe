@@ -103,6 +103,21 @@ describe('board poster content', () => {
     expect(posterExcerpt(body)).toBe('详见 参考/… 与 项目/…。')
   })
 
+  it('redacts explicit relative paths and local-address usernames, whole post and mid-path selections', () => {
+    for (const leak of ['../secret', './config', '.ssh/id_rsa', 'src/Makefile']) {
+      expect(posterExcerpt('配置在 ' + leak + ' 里。')).toBe('配置在 … 里。')
+      expect(posterExcerpt('配置在 ' + leak + ' 里。', [4, 4 + leak.length])).toBe('')
+    }
+    const body = '改动在 src/Makefile 与 .ssh/id_rsa。'
+    expect(posterExcerpt(body, [body.indexOf('src'), body.indexOf(' 与')])).toBe('')
+    expect(posterExcerpt(body, [body.indexOf('.ssh'), body.length])).toBe('…。')
+    expect(posterExcerpt('服务器 user@localhost:8000 已启动。')).toBe('服务器 … 已启动。')
+    expect(posterExcerpt('联系 abc@192.168.1.1 即可。')).toBe('联系 … 即可。')
+    const mail = '写邮件到 user@localhost:8000 或 abc@192.168.1.1。'
+    expect(posterExcerpt(mail, [mail.indexOf('user'), mail.indexOf(' 或')])).toBe('')
+    expect(posterExcerpt(mail, [mail.indexOf('abc'), mail.length])).toBe('…。')
+  })
+
   it('redacts bare IPv6 addresses while keeping ordinary times and dates', () => {
     expect(posterExcerpt('连接 2001:db8::1 成功。')).toBe('连接 … 成功。')
     expect(posterExcerpt('地址 fe80::1ff:fe23:4567:890a 和 ::1。')).toBe('地址 … 和 …。')
