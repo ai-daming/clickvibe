@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
 
@@ -41,6 +42,9 @@ func (c *Client) validateProgressMeta(ctx context.Context, repo string, meta p.P
 	}
 	if meta.Target != "" {
 		return errors.New("progress: target must be empty")
+	}
+	if meta.Start != "" {
+		return c.validateParallelProgress(ctx, repo, meta)
 	}
 	if len(meta.Sources) == 0 {
 		return errors.New("progress: missing contribution sources")
@@ -84,9 +88,66 @@ func (c *Client) validateProgressMeta(ctx context.Context, repo string, meta p.P
 	return nil
 }
 
+func (c *Client) validateParallelProgress(ctx context.Context, repo string, meta p.ProgressCommitMeta) error {
+	seen := make(map[string]bool)
+	checkCode := func(oid, role string) error {
+		if seen[oid] {
+			return nil
+		}
+		if err := c.requireProgressCommit(ctx, repo, oid, role); err != nil {
+			return err
+		}
+		message, err := c.localGitOutput(ctx, "inspect progress "+role, "-C", repo, "show", "-s", "--format=%s", oid)
+		if err != nil {
+			return err
+		}
+		if strings.HasPrefix(message, p.ProgressMessageType+" ") {
+			return fmt.Errorf("progress: %s is an internal progress commit", role)
+		}
+		seen[oid] = true
+		return nil
+	}
+	type relation struct{ ancestor, aRole, descendant, dRole string }
+	relations := []relation{{meta.Base, "baseline", meta.ResumeHead(), "resume head"}}
+	if meta.Candidate != "" {
+		relations = append(relations, relation{meta.Start, "start", meta.Candidate, "candidate"})
+	}
+	for i, worker := range meta.Workers {
+		name := fmt.Sprintf("Worker %d ", i)
+		relations = append(relations, relation{worker.Start, name + "start", worker.Head, name + "head"})
+		if worker.AdoptedBy != "" {
+			relations = append(relations,
+				relation{worker.Head, name + "head", worker.AdoptedBy, name + "adoption"},
+				relation{worker.AdoptedBy, name + "adoption", meta.Candidate, "candidate"})
+		}
+	}
+	for _, r := range relations {
+		if err := checkCode(r.ancestor, r.aRole); err != nil {
+			return err
+		}
+		if err := checkCode(r.descendant, r.dRole); err != nil {
+			return err
+		}
+		if r.ancestor == r.descendant {
+			continue
+		}
+		ok, err := c.isAncestor(ctx, repo, r.ancestor, r.descendant)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("progress: %s is not an ancestor of %s", r.aRole, r.dRole)
+		}
+	}
+	return nil
+}
+
 func (c *Client) requireProgressCommit(ctx context.Context, repo, rev, role string) error {
 	out, err := c.localGitOutput(ctx, "inspect progress "+role, "-C", repo, "cat-file", "-t", rev)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("progress: %s is not present as a commit", role)
 	}
 	if strings.TrimSpace(out) != "commit" {
@@ -125,6 +186,9 @@ func (c *Client) localGitOutput(ctx context.Context, phase string, args ...strin
 		}
 		return "", fmt.Errorf("%s: %w: %s", phase, err, diag.String())
 	}
+	if out.Len() == out.limit {
+		return "", fmt.Errorf("%s: output exceeds limit", phase)
+	}
 	return out.String(), nil
 }
 
@@ -136,9 +200,13 @@ func (c *Client) localGitRun(ctx context.Context, phase string, args ...string) 
 func (c *Client) packProgress(ctx context.Context, repo string, meta p.ProgressCommitMeta) (version, bundle string, cleanup func(), err error) {
 	cleanup = func() {}
 	msg := p.ProgressCommitMessage(meta)
-	cmd := gitexec.Command(ctx, "-C", repo,
+	args := []string{"-C", repo,
 		"-c", "user.name=clickvibe", "-c", "user.email=clickvibe@local", "-c", "commit.gpgsign=false",
-		"commit-tree", p.EmptyTreeOID, "-p", meta.Candidate, "-F", "-")
+		"commit-tree", p.EmptyTreeOID}
+	for _, parent := range meta.Parents() {
+		args = append(args, "-p", parent)
+	}
+	cmd := gitexec.Command(ctx, append(args, "-F", "-")...)
 	cmd.Stdin = strings.NewReader(msg)
 	var out limitedBuffer
 	out.limit = progressMaxLocalBytes
@@ -205,37 +273,52 @@ func (c *Client) readProgressCommit(ctx context.Context, repo, version string) (
 	if strings.TrimSpace(kind) != "commit" {
 		return p.ProgressCommitMeta{}, errors.New("progress tip is not a commit")
 	}
-	parents, err := c.localGitOutput(ctx, "inspect progress parent", "-C", repo, "rev-list", "--parents", "-n", "1", version)
+	raw, err := c.localGitOutput(ctx, "read progress commit", "-C", repo, "cat-file", "commit", version)
 	if err != nil {
 		return p.ProgressCommitMeta{}, err
 	}
-	fields := strings.Fields(parents)
-	if len(fields) != 2 || fields[0] != version {
-		return p.ProgressCommitMeta{}, errors.New("progress commit must have exactly one parent")
+	header, message, found := strings.Cut(raw, "\n\n")
+	if !found {
+		return p.ProgressCommitMeta{}, errors.New("progress commit message is missing")
 	}
-	parent := fields[1]
-	tree, err := c.localGitOutput(ctx, "inspect progress tree", "-C", repo, "show", "-s", "--format=%T", version)
-	if err != nil {
-		return p.ProgressCommitMeta{}, err
+	var trees int
+	var parents []string
+	for _, line := range strings.Split(header, "\n") {
+		switch field, value, _ := strings.Cut(line, " "); field {
+		case "tree":
+			trees++
+			if value != p.EmptyTreeOID {
+				return p.ProgressCommitMeta{}, errors.New("progress commit must use the empty tree")
+			}
+		case "parent":
+			parents = append(parents, value)
+		}
 	}
-	if strings.TrimSpace(tree) != p.EmptyTreeOID {
-		return p.ProgressCommitMeta{}, errors.New("progress commit must use the empty tree")
-	}
-	message, err := c.localGitOutput(ctx, "read progress message", "-C", repo, "show", "-s", "--format=%B", version)
-	if err != nil {
-		return p.ProgressCommitMeta{}, err
+	if trees != 1 {
+		return p.ProgressCommitMeta{}, errors.New("progress commit must record one empty tree")
 	}
 	meta, ok := p.ParseProgressCommitMessage(message)
 	if !ok {
 		return p.ProgressCommitMeta{}, errors.New("progress commit metadata is invalid")
 	}
-	if meta.Candidate != parent {
-		return p.ProgressCommitMeta{}, errors.New("progress candidate does not match the commit parent")
+	if !slices.Equal(parents, meta.Parents()) {
+		return p.ProgressCommitMeta{}, errors.New("progress commit parents differ from its metadata")
 	}
 	return meta, nil
 }
 
-func (c *Client) readProgressRef(ctx context.Context, repo string) (string, bool, error) {
+func (c *Client) readProgressRef(ctx context.Context) (string, bool, error) {
+	var oid string
+	var exists bool
+	err := c.withProgressGitLease(ctx, func() error {
+		var err error
+		oid, exists, err = c.readProgressRefOnce(ctx)
+		return err
+	})
+	return oid, exists, err
+}
+
+func (c *Client) readProgressRefOnce(ctx context.Context) (string, bool, error) {
 	if c.progressRef == "" {
 		return "", false, errors.New("progress ref unavailable")
 	}
@@ -253,26 +336,44 @@ func (c *Client) readProgressRef(ctx context.Context, repo string) (string, bool
 			return "", false, ctx.Err()
 		}
 		if strings.Contains(diag.String(), "The requested URL returned error: 409") {
-			return "", false, ErrRevoked
+			return "", false, errLeaseExpired
 		}
 		if attempt.Err() != nil {
 			return "", false, errors.New("read progress ref: timed out")
 		}
 		return "", false, fmt.Errorf("read progress ref: %w: %s", err, diag.String())
 	}
-	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 2 && fields[1] == c.progressRef {
-			if !p.GitOID(fields[0]) {
-				return "", false, errors.New("progress ref has invalid revision")
-			}
-			return fields[0], true, nil
-		}
+	line := strings.TrimSuffix(out.String(), "\n")
+	if line == "" {
+		return "", false, nil
 	}
-	return "", false, nil
+	oid, ref, ok := strings.Cut(line, "\t")
+	if !ok || ref != c.progressRef || !p.GitOID(oid) {
+		return "", false, errors.New("invalid progress ref advertisement")
+	}
+	return oid, true, nil
 }
 
 func (c *Client) fetchProgressRef(ctx context.Context, repo string) error {
+	return c.withProgressGitLease(ctx, func() error { return c.fetchProgressRefOnce(ctx, repo) })
+}
+
+func (c *Client) withProgressGitLease(ctx context.Context, run func() error) error {
+	err := run()
+	if !errors.Is(err, errLeaseExpired) {
+		return err
+	}
+	if err := c.tick(ctx); err != nil {
+		return err
+	}
+	if err := run(); errors.Is(err, errLeaseExpired) {
+		return ErrRevoked
+	} else {
+		return err
+	}
+}
+
+func (c *Client) fetchProgressRefOnce(ctx context.Context, repo string) error {
 	attempt, cancel := context.WithTimeout(ctx, p.GitTransferTimeout)
 	defer cancel()
 	url := c.server + "/api/v1/exec/" + strings.TrimSuffix(p.ExecGitPath, "/")
@@ -298,7 +399,7 @@ func (c *Client) runGitRemote(ctx context.Context, phase string, args ...string)
 			return ctx.Err()
 		}
 		if strings.Contains(diag.String(), "The requested URL returned error: 409") {
-			return ErrRevoked
+			return errLeaseExpired
 		}
 		return fmt.Errorf("%s: %w: %s", phase, err, diag.String())
 	}

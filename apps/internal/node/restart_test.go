@@ -301,7 +301,7 @@ func TestExecutionRequestDeadlines(t *testing.T) {
 				}
 				return httptest.NewRecorder().Result(), nil
 			})
-			if err := c.doOnce(t.Context(), op, nil, nil); err != nil {
+			if err := c.doOnce(t.Context(), op, nil, nil, false); err != nil {
 				t.Fatal(err)
 			}
 		}

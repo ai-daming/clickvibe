@@ -21,6 +21,14 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
+func issue806Fixture(t *testing.T) (repo, bin, dir string) {
+	t.Helper()
+	if useSandboxStandinIfNestedDenied(t) {
+		return serialFixture(t)
+	}
+	return parallelFixture(t)
+}
+
 // failingStderrModel builds a model CLI that reads its prompt, writes the
 // given stderr fixture verbatim and exits 1. Unlike failingModelIn's echo,
 // the file form keeps large mixed logs and credential-shaped fixtures
@@ -43,7 +51,7 @@ func failingStderrModel(t *testing.T, bin, name, stderr string) []string {
 }
 
 func TestIssue806TransientRouteTimeoutAutoWaitsWithPhaseAndTailCause(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := issue806Fixture(t)
 	base := headSHA(t, repo)
 	bodyMarker := "ISSUE806-BODY-MARKER"
 	secret := "sk-issue806secretvalue"
@@ -111,7 +119,7 @@ func TestIssue806PermanentRefusalAfterTimeoutLogStaysFailed(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			repo, bin, dir := parallelFixture(t)
+			repo, bin, dir := issue806Fixture(t)
 			base := headSHA(t, repo)
 			lead := failingStderrModel(t, bin, "codex", tc.stderr)
 			models := protocol.Models{Lead: lead, Worker: []string{"true"}, Reviewer: []string{"true"}, TimeoutSeconds: 30}
@@ -142,7 +150,7 @@ func TestIssue806PermanentRefusalAfterTimeoutLogStaysFailed(t *testing.T) {
 }
 
 func TestIssue806FallbackSwitchKeepsShortRedactedCause(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := issue806Fixture(t)
 	base := headSHA(t, repo)
 	bodyMarker := "ISSUE806-SWITCH-BODY"
 	secret := "sk-issue806switchsecret"
@@ -202,7 +210,7 @@ func TestIssue806FallbackSwitchKeepsShortRedactedCause(t *testing.T) {
 }
 
 func TestIssue806FallbackPermanentRefusalDoesNotInheritWait(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := issue806Fixture(t)
 	base := headSHA(t, repo)
 	primary := failingStderrModel(t, bin, "codex", "API Error: 429 Too Many Requests: rate limit exceeded\n")
 	fallback := failingStderrModel(t, bin, "fallback", "API Error: 401 Unauthorized: invalid api key\n")

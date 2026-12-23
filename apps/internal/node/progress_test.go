@@ -874,6 +874,18 @@ func TestLoadProgressFetchesRealCandidateAndTracksObservedVersion(t *testing.T) 
 	} else if tip == "" {
 		t.Fatal("progress ref not materialized")
 	}
+	t.Run("negotiated reader accepts an existing v1 snapshot", func(t *testing.T) {
+		negotiated := NewClient(f.srv.URL, token, claim, t.TempDir())
+		negotiated.initProgress(p.Job{Issue: p.Issue{ID: "689"}, ProgressFormat: p.ProgressFormatV2, Progress: &p.JobProgress{
+			Ref: ref, Candidate: candidate, Base: base, Digest: meta.Digest, Version: seedVersion, Sources: meta.Sources,
+		}})
+		empty := t.TempDir()
+		gitRun(t, empty, "init", "--bare", "-q")
+		got, version, err := negotiated.LoadProgress(t.Context(), empty)
+		if err != nil || version != seedVersion || got.ResumeHead() != candidate || !slices.Equal(got.Sources, meta.Sources) {
+			t.Fatalf("load v1 after negotiation = %+v %s %v", got, version, err)
+		}
+	})
 
 	// Node now knows the observed version as its CAS old value even though
 	// the claim's initial Job.Progress carried the earlier seed version.
