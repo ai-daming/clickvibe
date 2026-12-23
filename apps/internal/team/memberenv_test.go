@@ -18,8 +18,9 @@ func envValue(env []string, key string) string {
 }
 
 var toolCacheKeys = []string{
-	"GOMODCACHE", "npm_config_cache", "PIP_CACHE_DIR", "PNPM_CONFIG_STORE_DIR",
-	"YARN_CACHE_FOLDER", "GRADLE_USER_HOME", "MAVEN_OPTS",
+	"GOMODCACHE", "npm_config_cache", "npm_config_store_dir", "PIP_CACHE_DIR",
+	"PNPM_CONFIG_STORE_DIR", "YARN_CACHE_FOLDER", "YARN_GLOBAL_FOLDER",
+	"GRADLE_USER_HOME", "MAVEN_USER_HOME", "MAVEN_OPTS",
 }
 
 func TestMemberEnvPerMemberWritable(t *testing.T) {
@@ -69,8 +70,11 @@ func TestMemberEnvPerMemberWritable(t *testing.T) {
 					t.Fatalf("%s: %s=%q not under member TMPDIR %s", id, key, v, tmp)
 				}
 			}
-			if maven := envValue(env, "MAVEN_OPTS"); !strings.Contains(maven, "-Dmaven.repo.local="+filepath.Join(tmp, "maven")) {
+			if maven := envValue(env, "MAVEN_OPTS"); !strings.Contains(maven, "-Dmaven.repo.local="+filepath.Join(tmp, "maven-repo")) {
 				t.Fatalf("%s: MAVEN_OPTS=%q does not redirect the local repo", id, maven)
+			}
+			if home := envValue(env, "MAVEN_USER_HOME"); !strings.HasPrefix(home, tmp+string(filepath.Separator)) {
+				t.Fatalf("%s: MAVEN_USER_HOME=%q not under member TMPDIR", id, home)
 			}
 			if sharedCache == "" {
 				sharedCache = cache

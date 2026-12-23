@@ -39,26 +39,33 @@ func (t *team) memberEnv(m *member) ([]string, error) {
 
 // toolCacheEnv pins each toolchain's writable cache under tmp. The caches
 // sit inside the member's TMPDIR, so the sandbox already grants write
-// access to them and the task's reclamation removes them. An ambient
-// MAVEN_OPTS keeps its other settings; only the local repository is
-// redirected. PNPM_CONFIG_STORE_DIR pins the pnpm store; pnpm 12 ignores
-// npm_config_store_dir, so the pnpm-specific variable is preferred over a
-// global XDG_DATA_HOME change that could affect other installed tools.
+// access to them and the task's reclamation removes them. Yarn 4 (Berry)
+// keeps its metadata cache-dir under the global folder, so YARN_CACHE_FOLDER
+// alone still leaves files in ~/.yarn/berry/cache; YARN_GLOBAL_FOLDER pins
+// that folder as well. pnpm 10 ignores PNPM_CONFIG_STORE_DIR and honours
+// npm_config_store_dir, while pnpm 12 honours the dedicated variable, so
+// both are set; a global XDG_DATA_HOME change is avoided because it would
+// affect other installed tools. Maven wrapper dists follow MAVEN_USER_HOME
+// (default ~/.m2) while MAVEN_OPTS only redirects the local repository, so
+// both are set and an ambient MAVEN_OPTS keeps its other settings.
 // GOCACHE itself is
 // handled separately by buildCache, which carries over an explicitly set
 // personal cache for cross-task reuse.
 func toolCacheEnv(tmp string) []string {
-	maven := "-Dmaven.repo.local=" + filepath.Join(tmp, "maven")
+	maven := "-Dmaven.repo.local=" + filepath.Join(tmp, "maven-repo")
 	if base := os.Getenv("MAVEN_OPTS"); base != "" {
 		maven = base + " " + maven
 	}
 	return []string{
 		"GOMODCACHE=" + filepath.Join(tmp, "go-mod"),
 		"npm_config_cache=" + filepath.Join(tmp, "npm"),
+		"npm_config_store_dir=" + filepath.Join(tmp, "pnpm"),
 		"PIP_CACHE_DIR=" + filepath.Join(tmp, "pip"),
 		"PNPM_CONFIG_STORE_DIR=" + filepath.Join(tmp, "pnpm"),
-		"YARN_CACHE_FOLDER=" + filepath.Join(tmp, "yarn"),
+		"YARN_CACHE_FOLDER=" + filepath.Join(tmp, "yarn", "cache"),
+		"YARN_GLOBAL_FOLDER=" + filepath.Join(tmp, "yarn"),
 		"GRADLE_USER_HOME=" + filepath.Join(tmp, "gradle"),
+		"MAVEN_USER_HOME=" + filepath.Join(tmp, "maven"),
 		"MAVEN_OPTS=" + maven,
 	}
 }
