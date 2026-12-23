@@ -374,7 +374,7 @@ func TestSweepKeepsForeignResidue(t *testing.T) {
 			ext := external(t, runtime)
 			mod := filepath.Join(dir, "tmp", "review", "go-mod", "golang.org", "x", "tools@v0.1.2")
 			must(t, os.Chmod(mod, 0o700))
-			must(t, os.Symlink(ext, filepath.Join(mod, "link")))
+			must(t, storageTestLink(t, ext, filepath.Join(mod, "link")))
 			must(t, os.Chmod(mod, 0o500))
 		}},
 		{"hardlink to a file outside the claim", true, false, func(t *testing.T, dir, runtime string) {
@@ -418,16 +418,17 @@ func TestSweepKeepsForeignResidue(t *testing.T) {
 			if rerr != nil || string(data) != "shared" {
 				t.Fatalf("external link target content changed: %v", rerr)
 			}
-			if fi.Mode().Perm() != 0o600 {
+			if fi.Mode().Perm() != storagePrivateFileMode {
 				t.Fatalf("external link target mode changed: %v", fi.Mode())
 			}
-			s := fi.Sys().(*syscall.Stat_t)
+			_, links, err := storageIdentity(ext, fi)
+			must(t, err)
 			want := 1
 			if tc.hardlink {
 				want = 2
 			}
-			if int(s.Nlink) != want {
-				t.Fatalf("external file nlink=%d, want %d", s.Nlink, want)
+			if links != want {
+				t.Fatalf("external file nlink=%d, want %d", links, want)
 			}
 			if n := failNotes(notes); len(n) > 0 {
 				t.Fatalf("foreign residue must stay silent, got notes: %v", n)
@@ -602,7 +603,8 @@ func TestSweepKeepsSpoolOnFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	beforeStat := before.Sys().(*syscall.Stat_t)
+	beforeID, _, err := storageIdentity(spool, before)
+	must(t, err)
 
 	remove := func(p string) error {
 		if strings.HasSuffix(p, "wt") {
@@ -620,8 +622,9 @@ func TestSweepKeepsSpoolOnFailure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the spool lock was dropped by the failed reclamation: %v (notes: %v)", err, notes)
 	}
-	afterStat := after.Sys().(*syscall.Stat_t)
-	if afterStat.Ino != beforeStat.Ino || afterStat.Dev != beforeStat.Dev {
+	afterID, _, err := storageIdentity(spool, after)
+	must(t, err)
+	if beforeID == "" || afterID != beforeID {
 		t.Fatal("the spool lock was recreated instead of preserved")
 	}
 	claim := filepath.Base(dir)
@@ -687,11 +690,11 @@ func TestSweepResidueLockRaceKeepsLock(t *testing.T) {
 	_, dir, c := residueClaim(t)
 	spool := filepath.Join(dir, "spool.lock")
 	// Simulate the concurrent reclaimer: it created the lock and holds it.
-	other, err := os.OpenFile(spool, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	other, err := openSlotFile(spool, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Flock(int(other.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := trySlotLock(other); err != nil {
 		t.Fatal(err)
 	}
 
