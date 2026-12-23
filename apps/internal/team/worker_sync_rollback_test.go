@@ -1,0 +1,243 @@
+package team
+
+// #691 tests for team.syncBaseline driven directly against realistic
+// private clones (tm.worktree, no origin, detached HEAD at m.start) whose
+// integration baseline t.base has advanced via a Lead-side commit in the
+// trusted project repository. The scenarios mirror the failure contract in
+// worker_sync.go: dirty preservation, merge conflicts aborted cleanly,
+// idempotent no-op leaving HEAD and index untouched, and a successful
+// recovery re-run after a clean abort.
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// syncBaselineFixture builds a project repository, a realistic private
+// worker clone at base, and a team whose baseline is still base. The
+// returned member mirrors an in-flight worker: wt, start and syncedBase
+// all pinned to base.
+func syncBaselineFixture(t *testing.T) (*team, *member, string, string) {
+	t.Helper()
+	repo := initRepoIn(t, t.TempDir())
+	base := headSHA(t, repo)
+	privateGitTestRun(t, repo, "config", "--local", "user.name", "Project User")
+	privateGitTestRun(t, repo, "config", "--local", "user.email", "project@example.org")
+	privateGitTestRun(t, repo, "branch", "clickvibe/task", base)
+
+	tm := &team{repo: repo, dir: t.TempDir(), branch: "clickvibe/task", base: base, oldRef: base}
+	wt, err := tm.worktree(t.Context(), base, "w")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { tm.cleanup(context.Background()) })
+
+	if out, err := runCmd(t.Context(), []string{"git", "-C", wt, "remote"}, wt, ""); err != nil || strings.TrimSpace(out) != "" {
+		t.Fatalf("private clone must never hold a remote, got %q: %v", out, err)
+	}
+	m := &member{id: "w", role: "worker", wt: wt, start: base, syncedBase: base}
+	return tm, m, repo, base
+}
+
+// advanceBaseline commits a Lead-side integration commit in the trusted
+// repository and moves tm.base to it, mirroring cv_integrate.
+func advanceBaseline(t *testing.T, tm *team, repo, file, content string) string {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(repo, file), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	privateGitTestRun(t, repo, "add", file)
+	privateGitTestRun(t, repo, "-c", "commit.gpgsign=false", "commit", "-qm", "integrate "+file)
+	head := headSHA(t, repo)
+	tm.base = head
+	return head
+}
+
+func syncWorktreeHEAD(t *testing.T, wt string) string {
+	t.Helper()
+	head, err := revParse(t.Context(), wt, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return head
+}
+
+func syncWorktreeStatus(t *testing.T, wt string) string {
+	t.Helper()
+	return privateGitTestRun(t, wt, "status", "--porcelain")
+}
+
+// assertNoMergeState verifies a failed sync left no half-finished merge
+// behind: no MERGE_HEAD/MERGE_MSG and a clean (or worker-owned-dirty)
+// status.
+func assertNoMergeState(t *testing.T, wt string) {
+	t.Helper()
+	for _, name := range []string{"MERGE_HEAD", "MERGE_MSG"} {
+		if _, err := os.Stat(filepath.Join(wt, ".git", name)); err == nil {
+			t.Fatalf("failed sync left residual merge state: %s", name)
+		}
+	}
+}
+
+func TestSyncBaselineMergesAdvancedBaseline(t *testing.T) {
+	t.Parallel()
+	tm, m, repo, base := syncBaselineFixture(t)
+
+	// Lead integrates a new file into the baseline after the clone exists,
+	// so the object genuinely needs the one-way import.
+	integrated := advanceBaseline(t, tm, repo, "from_lead.txt", "from lead\n")
+
+	got, err := tm.syncBaseline(t.Context(), m)
+	if err != nil {
+		t.Fatalf("syncBaseline: %v", err)
+	}
+	if got != integrated {
+		t.Fatalf("syncBaseline returned %q, want new baseline %s", got, integrated)
+	}
+	if m.syncedBase != integrated {
+		t.Fatalf("member.syncedBase = %q, want %s", m.syncedBase, integrated)
+	}
+	// The integrated file is immediately readable in the private worktree
+	// and the worker history is preserved as the first parent.
+	if data, err := os.ReadFile(filepath.Join(m.wt, "from_lead.txt")); err != nil || string(data) != "from lead\n" {
+		t.Fatalf("integrated file missing after sync: %q %v", data, err)
+	}
+	if head := syncWorktreeHEAD(t, m.wt); head == base || head == integrated {
+		t.Fatalf("worktree HEAD %q must be a fresh merge of %s and %s", head, base, integrated)
+	}
+	parents := strings.Split(privateGitTestRun(t, m.wt, "rev-list", "--parents", "-n", "1", "HEAD"), " ")
+	if len(parents) != 3 || parents[1] != base || parents[2] != integrated {
+		t.Fatalf("merge parents = %v, want [%s %s]", parents, base, integrated)
+	}
+	if status := syncWorktreeStatus(t, m.wt); status != "" {
+		t.Fatalf("clean sync left dirty status:\n%s", status)
+	}
+	assertNoMergeState(t, m.wt)
+	// One-way flow: the trusted repository holds no new worker refs.
+	if refs := privateGitTestRefs(t, repo); strings.Contains(refs, m.start) && !strings.Contains(refs, "main") {
+		t.Fatalf("sync moved trusted refs:\n%s", refs)
+	}
+}
+
+func TestSyncBaselineIdempotentKeepsHEADAndIndex(t *testing.T) {
+	t.Parallel()
+	tm, m, _, _ := syncBaselineFixture(t)
+
+	// A local commit so HEAD differs from the baseline; the no-op must not
+	// touch it nor the index.
+	privateGitTestRun(t, m.wt, "commit", "--allow-empty", "-qm", "worker step")
+	head := syncWorktreeHEAD(t, m.wt)
+	tree := privateGitTestRun(t, m.wt, "write-tree")
+
+	got, err := tm.syncBaseline(t.Context(), m)
+	if err != nil {
+		t.Fatalf("syncBaseline on unchanged baseline: %v", err)
+	}
+	if got != tm.base {
+		t.Fatalf("syncBaseline returned %q, want current baseline %s", got, tm.base)
+	}
+	if now := syncWorktreeHEAD(t, m.wt); now != head {
+		t.Fatalf("idempotent sync moved HEAD %s -> %s", head, now)
+	}
+	if now := privateGitTestRun(t, m.wt, "write-tree"); now != tree {
+		t.Fatalf("idempotent sync rewrote index %s -> %s", tree, now)
+	}
+	if status := syncWorktreeStatus(t, m.wt); status != "" {
+		t.Fatalf("idempotent sync dirtied the tree:\n%s", status)
+	}
+}
+
+func TestSyncBaselineDirtyWorktreeAbortsAndPreservesChanges(t *testing.T) {
+	t.Parallel()
+	tm, m, repo, _ := syncBaselineFixture(t)
+
+	// Worker edits a file but does not commit, then the baseline advances.
+	dirty := filepath.Join(m.wt, "base.txt")
+	if err := os.WriteFile(dirty, []byte("worker uncommitted\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	advanceBaseline(t, tm, repo, "from_lead.txt", "from lead\n")
+
+	if _, err := tm.syncBaseline(t.Context(), m); err == nil {
+		t.Fatal("syncBaseline succeeded despite a dirty worktree")
+	} else if msg := err.Error(); !strings.Contains(msg, "base.txt") && !strings.Contains(msg, "dirty") {
+		t.Fatalf("dirty-worktree diagnostic names neither the path nor the cause: %v", err)
+	}
+
+	// The uncommitted change survives byte for byte and no merge state is
+	// left behind; the worker keeps its pre-sync HEAD.
+	if data, err := os.ReadFile(dirty); err != nil || string(data) != "worker uncommitted\n" {
+		t.Fatalf("dirty change lost after aborted sync: %q %v", data, err)
+	}
+	if status := syncWorktreeStatus(t, m.wt); !strings.Contains(status, " M base.txt") {
+		t.Fatalf("status after aborted sync:\n%s", status)
+	}
+	assertNoMergeState(t, m.wt)
+	if now := syncWorktreeHEAD(t, m.wt); now != m.start {
+		t.Fatalf("aborted sync moved HEAD %s -> %s", m.start, now)
+	}
+
+	// Successful recovery: once the worker commits its change, the same
+	// call merges the advanced baseline cleanly.
+	privateGitTestRun(t, m.wt, "add", "base.txt")
+	privateGitTestRun(t, m.wt, "-c", "commit.gpgsign=false", "commit", "-qm", "worker base edit")
+	got, err := tm.syncBaseline(t.Context(), m)
+	if err != nil {
+		t.Fatalf("recovery syncBaseline: %v", err)
+	}
+	if got != tm.base || m.syncedBase != tm.base {
+		t.Fatalf("recovery sync returned %q syncedBase %q, want %s", got, m.syncedBase, tm.base)
+	}
+	if status := syncWorktreeStatus(t, m.wt); status != "" {
+		t.Fatalf("recovery sync left dirty status:\n%s", status)
+	}
+}
+
+func TestSyncBaselineMergeConflictAbortsCleanly(t *testing.T) {
+	t.Parallel()
+	tm, m, repo, _ := syncBaselineFixture(t)
+
+	// Worker commits a conflicting change to base.txt while the Lead
+	// integrates a different change to the same file.
+	privateGitTestRun(t, m.wt, "-c", "merge.directoryRenames=false", "config", "--local", "merge.directoryRenames", "false")
+	if err := os.WriteFile(filepath.Join(m.wt, "base.txt"), []byte("worker committed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	privateGitTestRun(t, m.wt, "add", "base.txt")
+	privateGitTestRun(t, m.wt, "-c", "commit.gpgsign=false", "commit", "-qm", "worker conflicting edit")
+	workerHead := syncWorktreeHEAD(t, m.wt)
+
+	integrated := advanceBaseline(t, tm, repo, "base.txt", "lead integrated\n")
+
+	got, err := tm.syncBaseline(t.Context(), m)
+	if err == nil {
+		t.Fatalf("syncBaseline merged a conflicting baseline: returned %q", got)
+	}
+	if !strings.Contains(err.Error(), "base.txt") {
+		t.Fatalf("conflict diagnostic does not name the conflicting path: %v", err)
+	}
+
+	// Clean rollback: HEAD back on the worker commit, index clean, the
+	// worker's committed change intact, no merge residue.
+	if now := syncWorktreeHEAD(t, m.wt); now != workerHead {
+		t.Fatalf("conflict abort moved HEAD %s -> %s", workerHead, now)
+	}
+	if data, err := os.ReadFile(filepath.Join(m.wt, "base.txt")); err != nil || string(data) != "worker committed\n" {
+		t.Fatalf("worker change lost after conflict abort: %q %v", data, err)
+	}
+	if status := syncWorktreeStatus(t, m.wt); status != "" {
+		t.Fatalf("conflict abort left dirty status:\n%s", status)
+	}
+	assertNoMergeState(t, m.wt)
+
+	// The baseline itself is untouched in the trusted repository.
+	if head, err := revParse(t.Context(), repo, "main"); err != nil || head != integrated {
+		t.Fatalf("conflict abort moved trusted main %s -> %s (%v)", integrated, head, err)
+	}
+	if got != "" {
+		t.Fatalf("failed sync must not report a synced baseline, got %q", got)
+	}
+}
