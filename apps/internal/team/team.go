@@ -294,7 +294,7 @@ type team struct {
 	commentRetryWindow   time.Duration
 
 	cooldowns *modelCooldownStore // shared per-model cooldown across runs
-	idleWaits int                 // consecutive Lead cv_wait calls with no active workers (Lead goroutine only)
+	idleWaits int                 // consecutive Lead cv_wait calls with no active workers and no new input (Lead goroutine only)
 
 	sessMu   sync.Mutex     // serializes the claim directory's session record file
 	sceneMu  sync.Mutex     // serializes exception-scene evidence capture (sequence allocation and spool open)
@@ -696,7 +696,11 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			t.note("lead", "Supply the required implementation plan in the spec argument of cv_review.")
 			continue
 		}
-		if out.Action != "wait" {
+		// Only a real decision counts as progress: a turn that merely read
+		// its inbox — or answered in plain text — without deciding anything
+		// must not restart an idle-wait streak (#867). Genuine input that
+		// arrives midturn resets the streak where it is delivered, never here.
+		if out.Action != "" && out.Action != "wait" {
 			t.idleWaits = 0
 		}
 		switch out.Action {
@@ -709,12 +713,16 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		case "wait":
 			t.mu.Lock()
 			act := t.active
-			in := len(t.inbox["lead"]) > 0
+			// The Lead's own guidance notes are not pending input: waiting on
+			// them with nobody running is the same idle spin the breaker
+			// exists to stop (#867). Only direct input from a person or a
+			// member makes the wait waitable.
+			in := hasDirectInput(t.inbox["lead"])
 			t.mu.Unlock()
 			if act == 0 && !in {
 				t.idleWaits++
 				if t.idleWaits >= maxIdleWaits {
-					return protocol.Result{}, t.failf(ctx, "lead", "lead called cv_wait %d consecutive times with no active workers; aborting idle loop", t.idleWaits)
+					return protocol.Result{}, t.failf(ctx, "lead", "lead called cv_wait %d consecutive times with no active workers and no new input; aborting idle loop", t.idleWaits)
 				}
 				t.note("lead", "No workers are currently running, so cv_wait cannot wait for work. Assign a worker with cv_assign, ask the human with cv_needs_input, or finish this run.")
 				continue
