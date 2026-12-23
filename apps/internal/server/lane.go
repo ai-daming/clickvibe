@@ -360,6 +360,7 @@ func (s *Server) queueCharge(ctx context.Context, pr p.Project, i p.Issue, d *de
 	laneClear(d)
 	d.Hold = "paused"
 	d.Detail = reason + " 请排查失败原因后通过恢复入口继续（将按交接上下文重新组织审查），或取消任务。本暂停不消耗审查轮次。"
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	return true, d.save(ctx, pr, i.ID)
 }
 
@@ -419,6 +420,7 @@ func (s *Server) parkCandidateLocked(ctx context.Context, pr p.Project, i p.Issu
 	// described an interrupted step that no longer exists, and a stale one
 	// would mask the queue state or gate the turn on an old schedule.
 	d.Wait = nil
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	return d.save(ctx, pr, i.ID)
 }
 
@@ -485,6 +487,7 @@ func (s *Server) parkDeliveryLocked(ctx context.Context, pr p.Project, i p.Issue
 	// described an interrupted step that no longer exists, and a stale one
 	// would mask the queue state or gate the turn on an old schedule.
 	d.Wait = nil
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	return d.save(ctx, pr, i.ID)
 }
 
@@ -499,6 +502,7 @@ func (s *Server) queueWithdraw(ctx context.Context, pr p.Project, i p.Issue, d *
 	laneClear(d)
 	d.Hold = ""
 	d.Detail = reason
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	return d.save(ctx, pr, i.ID)
 }
 
