@@ -3,7 +3,7 @@ import { render, screen, within } from '@testing-library/react'
 import { useState } from 'react'
 import userEvent from '@testing-library/user-event'
 import { StorageInventory } from './StorageInventory'
-import type { StorageInventoryView } from '../../api/types'
+import type { StorageInventoryEntry, StorageInventoryGroup, StorageInventoryView } from '../../api/types'
 
 // StorageInventory attribution tests (issue #850): the system view keeps a
 // project filter separate from the full-range group totals, and the project
@@ -136,5 +136,65 @@ describe('StorageInventory attribution', () => {
     renderView({ inventory: undefined })
     expect(screen.getByText('当前接口未提供项目、类型和工单占用明细。')).toBeInTheDocument()
     expect(groupTable).toThrow()
+  })
+
+  it('historical rows without scope keep their other fields and stay out of project filters', async () => {
+    const user = userEvent.setup()
+    renderView({
+      inventory: inventory({
+        groups: [
+          { kind: 'cache', allocated_bytes: 3 * gib } as StorageInventoryGroup,
+          { scope: { source: 'server', project: 'demo' }, kind: 'issue_archive', allocated_bytes: gib },
+        ],
+        entries: [
+          { kind: 'cache', retention: 'unknown', reason: '',
+            logical_bytes: null, stored_bytes: null, allocated_bytes: 3 * gib } as StorageInventoryEntry,
+          { scope: { source: 'server', project: 'demo', issue: '643' }, kind: 'issue_archive',
+            retention: 'permanent', reason: 'archived_issue_evidence',
+            logical_bytes: 1024, stored_bytes: 576, allocated_bytes: gib },
+        ],
+      }),
+    })
+    // Full range: the scope-less historical rows are still listed, without
+    // crashing on the missing scope, alongside the attributed rows.
+    expect(within(groupTable()).getByText('范围未指定')).toBeInTheDocument()
+    expect(within(entryTable()).getByText('范围未指定')).toBeInTheDocument()
+    expect(within(groupTable()).getByText('Server 本机 · demo')).toBeInTheDocument()
+    // The project selector gains no bogus empty-name option from them.
+    const options = within(screen.getByLabelText('项目')).getAllByRole('option')
+    expect(options.map((o) => o.textContent)).toEqual(['全部项目', 'demo', 'other'])
+    // Filtering by a project must not admit the scope-less rows.
+    await user.selectOptions(screen.getByLabelText('项目'), 'demo')
+    expect(within(groupTable()).queryByText('范围未指定')).toBeNull()
+    expect(within(entryTable()).queryByText('范围未指定')).toBeNull()
+  })
+
+  it('lockedProject with no current project admits no rows instead of all of them', () => {
+    renderView({ project: '', lockedProject: true })
+    expect(within(groupTable()).getByText('当前项目暂无可核实归属的分组占用。')).toBeInTheDocument()
+    expect(within(entryTable()).getByText('当前项目暂无可核实归属的占用明细。共享缓存与系统占用不归入单个项目。')).toBeInTheDocument()
+    expect(within(groupTable()).queryByText('Server 本机 · demo')).toBeNull()
+  })
+
+  it('growth text follows the sampling rule: single day or unknown span is not credible', () => {
+    renderView({
+      inventory: inventory({
+        groups: [
+          { scope: { source: 'server', project: 'demo' }, kind: 'issue_archive', allocated_bytes: gib,
+            growth: { days_7: { measured_days: 1, bytes_per_day: 1024 }, days_30: { measured_days: 2, bytes_per_day: 2048 } } },
+          { scope: { source: 'runner-1', project: 'demo' }, kind: 'workspace', allocated_bytes: gib,
+            growth: { days_7: { measured_days: undefined, bytes_per_day: 512 } as never, days_30: { measured_days: 0, bytes_per_day: 256 } } },
+        ],
+        entries: [],
+      }),
+    })
+    const groups = within(groupTable())
+    // One measured day backs no daily average, even with a numeric rate.
+    expect(groups.getByText('样本不足（实测 1 天）')).toBeInTheDocument()
+    // Two measured days are enough; the rate is shown with its coverage.
+    expect(groups.getByText('+2 KiB/天（实测 2 天）')).toBeInTheDocument()
+    // A numeric rate without measured_days, and a zero-day window, are not credible.
+    expect(groups.getAllByText('未知（样本不足，实测天数未知）').length).toBe(1)
+    expect(groups.getByText('未知（样本不足，实测 0 天）')).toBeInTheDocument()
   })
 })

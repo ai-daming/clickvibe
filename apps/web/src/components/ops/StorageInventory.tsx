@@ -30,11 +30,20 @@ const RETENTION_NAMES: Record<string, string> = {
 function growthText(window?: StorageGrowthWindow): string {
   if (!window) return '未知'
   const { bytes_per_day: rate, measured_days: days } = window
-  const coverage = `实测 ${days} 天`
-  const amount = typeof rate === 'number' ? fmtBytes(Math.abs(rate)) : '未知'
-  if (rate === null || amount === '未知') return `未知（样本不足，${coverage}）`
+  // Same sampling rule as the collector: a daily rate only becomes credible
+  // once the first and last samples are at least a day apart, so a single
+  // measured day can never back one. Historical rows may omit measured_days;
+  // a numeric rate without a known span is likewise not a credible average.
+  const measured = typeof days === 'number' && Number.isFinite(days) ? days : null
+  const trusted = typeof rate === 'number' && Number.isFinite(rate) && measured !== null && measured >= 2
+  const coverage = measured !== null ? `实测 ${measured} 天` : '实测天数未知'
+  if (!trusted) {
+    return measured === 1
+      ? `样本不足（${coverage}）`
+      : `未知（样本不足，${coverage}）`
+  }
   const sign = rate < 0 ? '−' : rate > 0 ? '+' : ''
-  return `${sign}${amount}/天（${coverage}）`
+  return `${sign}${fmtBytes(Math.abs(rate))}/天（${coverage}）`
 }
 
 export function LogBudget({ budget }: { budget?: StorageLogBudgetView }) {
@@ -112,10 +121,15 @@ export function StorageInventory({ inventory, projects, project, onProjectChange
   const groups = asArray(inventory?.groups)
   const entries = asArray(inventory?.entries)
   const rows = [...groups, ...entries]
-  const projectOptions = [...new Set([...projects, project, ...rows.map(({ scope }) => scope.project ?? '')])]
+  // Historical rows may lack scope entirely; they keep their other known
+  // fields and are shown only under the full range, never attributed to a
+  // project. With lockedProject an empty project admits no rows at all.
+  const projectOptions = [...new Set([...projects, project, ...rows.map((row) => row.scope?.project ?? '')])]
     .filter(Boolean).sort()
   const match = (row: (typeof rows)[number]) =>
-    (!project || row.scope.project === project) && (!kind || row.kind === kind)
+    (lockedProject
+      ? project !== '' && row.scope?.project === project
+      : (!project || row.scope?.project === project)) && (!kind || row.kind === kind)
   const visibleGroups = groups.filter(match)
   const matchingEntries = entries.filter(match)
   const reasonOptions = [...new Set(matchingEntries.map((entry) => entry.reason).filter(Boolean))]
@@ -202,7 +216,7 @@ export function StorageInventory({ inventory, projects, project, onProjectChange
           <InventoryTable title="最大工单及其他占用明细"
             columns={['来源与工单', '类型', '压缩前', '压缩后／当前文件', '实际占盘', '留存与积压']}>
             {visibleEntries.map((row) => {
-              const { project: p, issue } = row.scope
+              const { project: p, issue } = row.scope ?? {}
               return (
                 <tr key={JSON.stringify([row.scope, row.kind, row.retention, row.reason, row.expires_at])}>
                   <td>
