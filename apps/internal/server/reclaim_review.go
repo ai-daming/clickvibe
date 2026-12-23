@@ -121,7 +121,9 @@ func (s *Server) offerResume(ctx context.Context, j *p.Job, d decision) {
 	}
 	ready, err := s.archivedReady(ctx, *j, d)
 	if err != nil {
-		slog.Info("review must run again", "project", j.Project.Name, "issue", j.Issue.ID, "reason", Safe(err))
+		// A recorded receipt that cannot resume does not by itself condemn
+		// the recorded approval: recovery re-verifies its basis next.
+		slog.Info("archived ready receipt cannot resume", "project", j.Project.Name, "issue", j.Issue.ID, "reason", Safe(err))
 		return
 	}
 	j.ResumeEvidence = ready.Evidence

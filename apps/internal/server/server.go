@@ -1106,17 +1106,19 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	job.Feedback = p.Transcript(comments)
 	job.FeedbackHuman = humanFeedbackDigest(i.ID, comments)
 	// Archived-approval resume is only offered when no new development
-	// progress exists: saved progress is work the old approval never
-	// judged. Without new work the original approved-delivery recovery is
-	// preserved unchanged.
+	// progress exists: saved progress is work the old approval never judged.
 	if jp == nil {
 		s.offerResume(ctx, &job, d)
 	}
-	// A job whose complete receipt still travels keeps the existing resume
-	// path. Recovery covers only the interrupted, no-receipt delivery: the
-	// recorded approval is re-verified and only the missing evidence is
-	// named (#820).
-	if job.ResumeEvidence == "" && d.Ready == nil {
+	// The complete receipt keeps its precedence: while it resumes, the job
+	// carries ResumeEvidence and recovery stays out. Otherwise — a missing
+	// receipt, or a recorded receipt that cannot resume because the
+	// progress is retained, the receipt's log original is gone or the human
+	// feedback moved — recovery re-verifies the recorded approval's basis
+	// against the actual recovery candidate and names it only when that
+	// basis still verifies; an unverifiable basis takes the ordinary flow
+	// (#820).
+	if job.ResumeEvidence == "" {
 		s.offerRecovery(ctx, &job, jp, d)
 	}
 	return job, nil

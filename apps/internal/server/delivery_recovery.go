@@ -19,9 +19,14 @@ import (
 // or the saved development progress — the next dispatch names, in the
 // Job's Recovery block, the recorded approval it could still verify, so
 // the taking-over team reuses that approval and produces only the
-// mandatory delivery evidence Missing lists. Recovery never covers a job
-// whose complete receipt still travels: that path stays in ResumeEvidence
-// exactly as before. Approval of an unverifiable basis is never presumed:
+// mandatory delivery evidence Missing lists. The complete receipt keeps
+// its precedence: while it resumes, the job travels as ResumeEvidence and
+// no recovery is named. A recorded receipt that cannot resume — the
+// progress is retained, the receipt's log original is gone, the human
+// feedback moved — does not by itself invalidate the recorded approval;
+// recovery re-verifies its basis and names it only when that basis still
+// supports the actual recovery candidate. Approval of an unverifiable
+// basis is never presumed:
 // any mismatched plan, check list, superseding conclusion or unknown basis
 // takes the ordinary flow.
 //
@@ -31,10 +36,11 @@ import (
 // when the approval judged work that only progress holds.
 
 // offerRecovery runs at dispatch, under the issue lock, after the complete
-// receipt path had its chance: a job still without ResumeEvidence and
-// carrying no persisted ready receipt may name a verifiable recorded
-// approval instead. A live body proposal keeps the acceptance basis
-// undecided, so it blocks recovery like it blocks the receipt path.
+// receipt path had its chance: a job whose claim carries no ResumeEvidence
+// — no receipt at all, or a recorded receipt that cannot resume — may
+// name a verifiable recorded approval instead. A live body proposal keeps
+// the acceptance basis undecided, so it blocks recovery like it blocks the
+// receipt path.
 func (s *Server) offerRecovery(ctx context.Context, j *p.Job, jp *p.JobProgress, d decision) {
 	if j.Recovery != nil || j.ResumeEvidence != "" || liveProposal(&d, j.Issue) {
 		return
@@ -56,19 +62,21 @@ func (s *Server) offerRecovery(ctx context.Context, j *p.Job, jp *p.JobProgress,
 	}
 }
 
-// recoveryCandidates lists the candidate heads a recovery could name, the
-// formal task branch first. A saved progress candidate joins only when it
-// differs from the formal head: the approval may judge work that only the
-// progress ref still holds.
+// recoveryCandidates names the actual recovery candidate: the saved
+// progress candidate when the progress ref holds work beyond the formal
+// head — that state, not the old formal head, is what a takeover would
+// recover — and the formal head only when no differing progress exists.
+// The old formal head never substitutes for an uncovered candidate and
+// never falls back over unreviewed progress: the recorded approval must
+// bind the actual recovery candidate or recovery is refused (#820).
 func recoveryCandidates(j p.Job, jp *p.JobProgress) []string {
-	var cands []string
-	if j.Head != "" {
-		cands = append(cands, j.Head)
-	}
 	if jp != nil && jp.Candidate != "" && jp.Candidate != j.Head {
-		cands = append(cands, jp.Candidate)
+		return []string{jp.Candidate}
 	}
-	return cands
+	if j.Head != "" {
+		return []string{j.Head}
+	}
+	return nil
 }
 
 // recoveryPlan verifies, against the Server's persisted facts, that the
@@ -91,6 +99,9 @@ func (s *Server) recoveryPlan(ctx context.Context, j p.Job, candidate string, d 
 		return p.Review{}, nil, false, errors.New("the recorded approval carries no review basis; it cannot be re-checked")
 	}
 	if rec.Head != candidate || rec.Base != j.Base || rec.Digest != j.Digest {
+		// The candidate asked about is not the one the approval judged —
+		// most notably an unreviewed progress candidate the old approval
+		// never covered. No fallback to any other recorded head.
 		return p.Review{}, nil, false, errors.New("the recorded approval binds another candidate, baseline or issue version")
 	}
 	if err := rec.Basis.Valid(); err != nil {
@@ -239,6 +250,14 @@ func (s *Server) verifyRecovery(ctx context.Context, j p.Job, d decision, r p.Re
 	if err != nil {
 		return fmt.Errorf("submission: the recovered approval no longer verifies: %w", err)
 	}
+	// The named gaps are the recovery's own contract: every item the
+	// dispatch named must be confirmed in the archive before the recorded
+	// approval may deliver. Checking them first keeps the refusal specific
+	// and avoids re-reading what recoveryPlan already verified.
+	if len(missing) > 0 {
+		return fmt.Errorf("submission: mandatory delivery evidence is still missing (%s); the approval stays valid but cannot deliver over named gaps",
+			evidenceNames(missing))
+	}
 	if err := s.verifyApprovalEvidence(ctx, j, rec); err != nil {
 		return err
 	}
@@ -251,17 +270,24 @@ func (s *Server) verifyRecovery(ctx context.Context, j p.Job, d decision, r p.Re
 	if (d.SpecDigest == j.Digest && r.Spec != d.Spec) || (d.SpecDigest != j.Digest && r.Spec != "") {
 		return errors.New("submission: reviewed plan changed")
 	}
-	if len(missing) > 0 {
-		return fmt.Errorf("submission: mandatory delivery evidence is still missing (%s); the approval stays valid but cannot deliver over named gaps",
-			evidenceNames(missing))
-	}
-	// Development progress saved after this claim is work the approval
-	// never judged. Progress the approval already covers — contained in the
-	// delivered candidate — is the recovery's own resumed work; anything
-	// beyond it refuses the old credential.
+	// Development progress is work the approval must have judged — the
+	// claim's own saved progress as much as anything saved later. Progress
+	// the approval already covers — contained in the delivered candidate —
+	// is the recovery's own resumed work; anything beyond it refuses the
+	// old credential, so no submission can fall back over unreviewed
+	// progress that dispatch refused to cover (#820).
 	now, err := readJobProgress(ctx, j.Project.Path, j.Issue.ID)
 	if err != nil {
 		return fmt.Errorf("submission: check development progress before resuming: %w", err)
+	}
+	if j.Progress != nil && j.Progress.Candidate != "" {
+		contained, err := progressCandidateContained(ctx, j.Project, j.Progress.Candidate, r.Head)
+		if err != nil {
+			return fmt.Errorf("submission: check development progress before resuming: %w", err)
+		}
+		if !contained {
+			return errors.New("submission: development progress holds work the recovered approval never judged")
+		}
 	}
 	if now != nil && (j.Progress == nil || now.Version != j.Progress.Version) {
 		contained, err := progressCandidateContained(ctx, j.Project, now.Candidate, r.Head)
