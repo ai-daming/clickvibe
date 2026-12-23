@@ -1,6 +1,7 @@
 package server
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -137,6 +139,54 @@ func TestExecGitParallelProgressUpload(t *testing.T) {
 			t.Fatalf("snapshot did not contain %s", file)
 		}
 	}
+
+	// Two valid writers present the same confirmed version with distinct
+	// descendants. Prepare their bundles before starting either request.
+	var versions []string
+	var requests []*http.Request
+	for _, file := range []string{"candidate-a.txt", "candidate-b.txt"} {
+		gitTest(t, repo, "checkout", "--detach", meta.Candidate)
+		update := meta
+		update.Start = meta.Candidate
+		update.Candidate = progressCommitFile(t, repo, file, file)
+		tip := parallelProgressCommit(t, repo, update, update.Parents())
+		bundle := progressBundleBytes(t, repo, "refs/clickvibe/bundle", tip, j.Base)
+		upload := progressUploadFor(t, j, update, tip, next)
+		upload.Progress.Start = update.Start
+		versions = append(versions, tip)
+		requests = append(requests, progressRequest(t, j.Claim, upload, bundle))
+	}
+	type result struct {
+		version string
+		code    int
+		body    string
+	}
+	results := make(chan result, len(requests))
+	for i, req := range requests {
+		go func() {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			results <- result{versions[i], w.Code, w.Body.String()}
+		}()
+	}
+	var winner string
+	for range requests {
+		r := <-results
+		switch r.code {
+		case http.StatusOK:
+			if winner != "" {
+				t.Fatal("both competing progress writes succeeded")
+			}
+			winner = r.version
+		case http.StatusPreconditionFailed:
+		default:
+			t.Fatalf("competing progress upload: HTTP %d %q", r.code, r.body)
+		}
+	}
+	if got := gitTest(t, pr.Path, "rev-parse", ref); winner == "" || got != winner {
+		t.Fatalf("progress ref after competition = %s, want %s", got, winner)
+	}
+
 	if got := gitTest(t, pr.Path, "for-each-ref", "--format=%(objectname)", "refs/heads/"+j.Branch); got != "" {
 		t.Fatalf("progress moved task branch to %s", got)
 	}
@@ -144,6 +194,45 @@ func TestExecGitParallelProgressUpload(t *testing.T) {
 	if err != nil || d.Handoff != nil || d.Delivery != nil || f.pr.ID != "" || s.owner(pr.Name, j.Issue.ID) != j.Claim {
 		t.Fatalf("progress touched delivery or lease: %+v, %v", d, err)
 	}
+
+	// The request gets past the initial claim check, then the claim
+	// expires during transfer. The save must recheck under the issue lock.
+	meta.Start = meta.Candidate
+	meta.Candidate = progressCommitFile(t, repo, "late.txt", "late")
+	tip := parallelProgressCommit(t, repo, meta, meta.Parents())
+	bundle := progressBundleBytes(t, repo, "refs/clickvibe/bundle", tip, j.Base)
+	upload := progressUploadFor(t, j, meta, tip, winner)
+	upload.Progress.Start = meta.Start
+	req := progressRequest(t, j.Claim, upload, bundle)
+	req.Body = &expireProgressBody{ReadCloser: req.Body, expire: func() {
+		s.leases.Lock()
+		defer s.leases.Unlock()
+		s.active[j.Claim].Until = s.now().Add(-time.Second)
+	}}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusConflict || w.Header().Get("X-ClickVibe-Lease-Expired") != "1" {
+		t.Fatalf("expired in-flight upload: HTTP %d %v %q", w.Code, w.Header(), w.Body)
+	}
+	if got := gitTest(t, pr.Path, "rev-parse", ref); got != winner {
+		t.Fatalf("expired upload changed %s to %s", winner, got)
+	}
+	if err := exec.Command("git", "-C", pr.Path, "cat-file", "-e", tip).Run(); err == nil {
+		t.Fatal("expired upload installed its new snapshot")
+	}
+}
+
+type expireProgressBody struct {
+	io.ReadCloser
+	expire func()
+}
+
+func (b *expireProgressBody) Read(data []byte) (int, error) {
+	if b.expire != nil {
+		b.expire()
+		b.expire = nil
+	}
+	return b.ReadCloser.Read(data)
 }
 
 func TestExecGitDeliveryRejectsProgressAncestor(t *testing.T) {
