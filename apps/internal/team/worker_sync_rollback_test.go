@@ -38,7 +38,10 @@ func syncBaselineFixture(t *testing.T) (*team, *member, string, string) {
 	if out, err := runCmd(t.Context(), []string{"git", "-C", wt, "remote"}, wt, ""); err != nil || strings.TrimSpace(out) != "" {
 		t.Fatalf("private clone must never hold a remote, got %q: %v", out, err)
 	}
-	m := &member{id: "w", role: "worker", wt: wt, start: base, syncedBase: base}
+	// Mirror a real in-flight worker: worker role, running session, and
+	// its effective baseline pinned to the start SHA it was cloned from.
+	m := &member{id: "w", role: "worker", running: true, wt: wt, start: base, syncedBase: base}
+	tm.members = map[string]*member{m.id: m}
 	return tm, m, repo, base
 }
 
@@ -94,8 +97,8 @@ func TestSyncBaselineMergesAdvancedBaseline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("syncBaseline: %v", err)
 	}
-	if got != integrated {
-		t.Fatalf("syncBaseline returned %q, want new baseline %s", got, integrated)
+	if !strings.Contains(got, integrated) {
+		t.Fatalf("syncBaseline status %q does not name new baseline %s", got, integrated)
 	}
 	if m.syncedBase != integrated {
 		t.Fatalf("member.syncedBase = %q, want %s", m.syncedBase, integrated)
@@ -136,8 +139,8 @@ func TestSyncBaselineIdempotentKeepsHEADAndIndex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("syncBaseline on unchanged baseline: %v", err)
 	}
-	if got != tm.base {
-		t.Fatalf("syncBaseline returned %q, want current baseline %s", got, tm.base)
+	if !strings.Contains(got, tm.base) || !strings.Contains(strings.ToLower(got), "up to date") {
+		t.Fatalf("idempotent sync status %q must name baseline %s and say up to date", got, tm.base)
 	}
 	if now := syncWorktreeHEAD(t, m.wt); now != head {
 		t.Fatalf("idempotent sync moved HEAD %s -> %s", head, now)
@@ -188,8 +191,8 @@ func TestSyncBaselineDirtyWorktreeAbortsAndPreservesChanges(t *testing.T) {
 	if err != nil {
 		t.Fatalf("recovery syncBaseline: %v", err)
 	}
-	if got != tm.base || m.syncedBase != tm.base {
-		t.Fatalf("recovery sync returned %q syncedBase %q, want %s", got, m.syncedBase, tm.base)
+	if !strings.Contains(got, tm.base) || m.syncedBase != tm.base {
+		t.Fatalf("recovery sync status %q syncedBase %q, want baseline %s", got, m.syncedBase, tm.base)
 	}
 	if status := syncWorktreeStatus(t, m.wt); status != "" {
 		t.Fatalf("recovery sync left dirty status:\n%s", status)
