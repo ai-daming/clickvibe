@@ -122,12 +122,18 @@ type queueDecisionView struct {
 	Hold     string `json:"hold"`
 	Detail   string `json:"detail"`
 	Delivery *struct {
-		Review p.Review
-		PR     p.PR
-		Queue  *struct {
-			Origin     string
-			OriginBase string
-			Synth      string
+		Review     p.Review
+		PR         p.PR
+		Authorized bool
+		Approval   *struct {
+			Head      string
+			RequestID string
+		} `json:",omitempty"`
+		Queue *struct {
+			Origin       string
+			OriginBase   string
+			Synth        string
+			ApprovalHead string `json:",omitempty"`
 		} `json:",omitempty"`
 	} `json:",omitempty"`
 }

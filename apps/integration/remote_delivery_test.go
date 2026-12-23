@@ -248,15 +248,208 @@ func TestRemoteRunnerQueueVerify(t *testing.T) {
 	default:
 		t.Fatal("idle Runner did not upload an incremental bundle")
 	}
+	// A queue synthesis never auto-merges on its own: the unapproved park
+	// carries no approval evidence, so the verified, unprotected synthesis
+	// fails closed to a fresh human approval (#667) waiting on the exact
+	// synthesized head, with the bounded refusal recorded in the audit.
+	if got := git(t, f.project.Path, "rev-parse", "main"); got != head.result.Head {
+		t.Fatalf("the unapproved synthesis must not merge: main=%s", got)
+	}
+	it, err = f.desk.Item(f.ctx, f.project.Name, second.ID)
+	if err != nil || it.Status != "approval" || it.PR.Merged || it.PR.Head == tail.result.Head {
+		t.Fatalf("the unapproved synthesis must wait for a fresh approval: %+v %v", it, err)
+	}
+	synth := it.PR.Head
+	decision, ok := queueDecision(t, f.project, tail.result.Head)
+	if !ok || decision.Delivery == nil || decision.Delivery.Authorized || decision.Delivery.Approval != nil ||
+		decision.Delivery.PR.Head != synth || decision.Delivery.Queue == nil ||
+		decision.Delivery.Queue.Origin != tail.result.Head || decision.Delivery.Queue.Synth != synth {
+		t.Fatalf("the fail-closed hold must record the unapproved derivation: %+v", decision)
+	}
+	refused := false
+	es, e := f.desk.LogsQuery(f.ctx, p.LogQuery{Project: f.project.Name, Issue: second.ID, Kind: "delivery"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, ev := range es {
+		if strings.Contains(ev.Text, "不沿用原批准") && strings.Contains(ev.Text, "未携带人工批准凭据") {
+			refused = true
+		}
+	}
+	if !refused {
+		t.Fatal("the fail-closed refusal must be recorded in the audit")
+	}
+	// The real human approval of the exact synthesized head completes the
+	// delivery; no approval was invented for the candidate on its own.
+	if err := f.desk.Act(f.ctx, p.Action{Action: "approve", Project: f.project.Name, Issue: second.ID, Head: synth,
+		Source: "web", Actor: "web:basic:alice", RequestID: "human-synth"}); err != nil {
+		t.Fatal(err)
+	}
 	if got := git(t, f.project.Path, "log", "-1", "--format=%P", "main"); got != head.result.Head+" "+tail.result.Head {
 		t.Fatalf("synthesis parents: %s", got)
 	}
 	if !hHas(t, f.host, second.ID) || git(t, f.project.Path, "show", "main:second.txt") != "second" {
 		t.Fatal("verified queue candidate did not merge and close")
 	}
-	decision, ok := queueDecision(t, f.project, tail.result.Head)
+	decision, ok = queueDecision(t, f.project, tail.result.Head)
 	if !ok || decision.Delivery.Review.Head != tail.result.Head || decision.Delivery.Review.Base != tail.job.Base {
 		t.Fatal("mechanical verification did not preserve the reviewed candidate and baseline")
+	}
+	if !decision.Delivery.Authorized || decision.Delivery.Approval == nil ||
+		decision.Delivery.Approval.Head != synth || decision.Delivery.Approval.RequestID != "human-synth" {
+		t.Fatalf("the merged synthesis must carry the exact fresh approval: %+v", decision.Delivery)
+	}
+}
+
+// The positive path of the same remote queue turn: a candidate whose
+// original human approval was given on the unchanged baseline parks in the
+// merge queue carrying its approval trace, and the synthesized head that
+// the third Runner stages over real HTTP inherits that approval and merges
+// with no second human approval. The audit names the origin candidate, the
+// synthesized commit and the inherited credentials.
+func TestRemoteRunnerQueueVerifyInheritsApproval(t *testing.T) {
+	pr := queueRepo(t, [][]string{{"sh", "-c", "test -f first.txt && test -f second.txt"}}, true)
+	f := newRemoteFixture(t, pr, nil)
+	a, b := f.runner("mac"), f.runner("ubuntu")
+	first := f.issue("inherit head", "add the first file")
+	headWake, tailWake := make(chan struct{}), make(chan struct{})
+	head, headDone := startRemoteCandidate(f, a, "first.txt", "first", func(ctx context.Context, _ p.Sink) error {
+		return waitRemoteResume(ctx, headWake)
+	})
+	second := f.issue("inherit follower", "add the second file")
+	tail, tailDone := startRemoteCandidate(f, b, "second.txt", "second", func(ctx context.Context, _ p.Sink) error {
+		return waitRemoteResume(ctx, tailWake)
+	})
+	// Both candidates reach the manual approval hold on the unchanged
+	// baseline before any merge moves the target.
+	close(headWake)
+	if err := f.finished(headDone); err != nil {
+		t.Fatal(err)
+	}
+	close(tailWake)
+	if err := f.finished(tailDone); err != nil {
+		t.Fatal(err)
+	}
+	// The head is approved first and merges in lane order.
+	if err := f.desk.Act(f.ctx, p.Action{Action: "approve", Project: f.project.Name, Issue: first.ID, Head: head.result.Head,
+		Source: "web", Actor: "web:basic:alice", RequestID: "human-head"}); err != nil {
+		t.Fatal(err)
+	}
+	f.merged(head, first)
+	// The follower's original authenticated approval, given on its own
+	// baseline, parks it in the merge queue with the carried trace.
+	if err := f.desk.Act(f.ctx, p.Action{Action: "approve", Project: f.project.Name, Issue: second.ID, Head: tail.result.Head,
+		Source: "web", Actor: "web:basic:alice", RequestID: "human-tail"}); err != nil {
+		t.Fatal(err)
+	}
+	it, err := f.desk.Item(f.ctx, f.project.Name, second.ID)
+	if err != nil || it.Status != "queue" || it.PR.Head != tail.result.Head || it.PR.Merged {
+		t.Fatalf("the approved follower must park for re-verification: %+v %v", it, err)
+	}
+
+	// Third Runner: empty cache, no model CLI, observed HTTP transport and
+	// an isolated staged queueverify job, exactly as in the fail-closed test.
+	var fetched atomic.Bool
+	bundles := make(chan string, 1)
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == execAPI+p.ExecGitPath+"git-upload-pack" {
+			fetched.Store(true)
+		}
+		if r.URL.Path == execAPI+p.ExecBundlePath {
+			data, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+				w.WriteHeader(400)
+				return
+			}
+			_ = r.Body.Close()
+			r.Body = io.NopCloser(bytes.NewReader(data))
+			select {
+			case bundles <- string(data):
+			default:
+				t.Error("unexpected duplicate queue bundle upload")
+			}
+		}
+		f.handler.ServeHTTP(w, r)
+	}))
+	defer gateway.Close()
+	c := f.runner("third")
+	c.Server = gateway.URL
+	dispatch := func(ctx context.Context, j p.Job, models p.Models, dir string, sink p.Sink, opts ...team.RunOption) (p.Result, error) {
+		if j.Queue == nil || j.Issue.ID != second.ID || j.Project.Path != "" || j.LocalRepo != filepath.Join(dir, "repo.git") {
+			return p.Result{}, errors.New("third Runner did not receive an isolated queueverify job")
+		}
+		return team.Dispatch(ctx, j, models, dir, sink, opts...)
+	}
+	if err := node.Serve(f.ctx, c, "secret", "", true, dispatch); err != nil {
+		t.Fatal(err)
+	}
+	if !fetched.Load() {
+		t.Fatal("idle Runner did not fetch Git objects over Smart HTTP")
+	}
+	select {
+	case bundle := <-bundles:
+		for _, parent := range []string{head.result.Head, tail.result.Head} {
+			if !strings.Contains(bundle, "\n-"+parent+" ") {
+				t.Fatalf("incremental bundle missing prerequisite %s", parent)
+			}
+		}
+	default:
+		t.Fatal("idle Runner did not upload an incremental bundle")
+	}
+
+	// The synthesized head inherited the original approval: it merged with
+	// no second human approval, on the exact staged parents.
+	decision, ok := queueDecision(t, f.project, tail.result.Head)
+	if !ok || decision.Delivery == nil || !decision.Delivery.Authorized {
+		t.Fatalf("the synthesized candidate must inherit the original approval: %+v", decision)
+	}
+	synth := decision.Delivery.PR.Head
+	if synth == tail.result.Head || decision.Delivery.Queue == nil ||
+		decision.Delivery.Queue.Origin != tail.result.Head || decision.Delivery.Queue.Synth != synth ||
+		decision.Delivery.Queue.ApprovalHead != tail.result.Head {
+		t.Fatalf("the derivation must name the origin and the synthesis: %+v", decision.Delivery)
+	}
+	if decision.Delivery.Approval == nil || decision.Delivery.Approval.Head != tail.result.Head ||
+		decision.Delivery.Approval.RequestID != "human-tail" {
+		t.Fatalf("the trace must still name the true human origin: %+v", decision.Delivery)
+	}
+	if got := git(t, f.project.Path, "rev-parse", "refs/heads/"+tail.job.Branch); got != synth {
+		t.Fatalf("the synthesized commit must stand on the task branch: %s", got)
+	}
+	if got := git(t, f.project.Path, "log", "-1", "--format=%P", "main"); got != head.result.Head+" "+tail.result.Head {
+		t.Fatalf("synthesis parents: %s", got)
+	}
+	if !hHas(t, f.host, second.ID) || git(t, f.project.Path, "show", "main:second.txt") != "second" {
+		t.Fatal("the inherited synthesis did not merge and close")
+	}
+	if decision.Delivery.Review.Head != tail.result.Head || decision.Delivery.Review.Base != tail.job.Base {
+		t.Fatal("the inherited delivery must keep the original reviewed binding")
+	}
+	// The audit records the inheritance derivation and exactly one human
+	// approval — the original one; the synthesis never minted its own.
+	es, e := f.desk.LogsQuery(f.ctx, p.LogQuery{Project: f.project.Name, Issue: second.ID, Kind: "delivery"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	inherited := false
+	for _, ev := range es {
+		if strings.Contains(ev.Text, "沿用原人工批准") && strings.Contains(ev.Text, synth) {
+			inherited = true
+		}
+		if strings.Contains(ev.Text, "不沿用原批准") {
+			t.Fatalf("a proven inheritance must not record a refusal: %+v", ev)
+		}
+	}
+	if !inherited {
+		t.Fatal("the inheritance derivation must be recorded in the audit")
+	}
+	approves, e := f.desk.LogsQuery(f.ctx, p.LogQuery{Project: f.project.Name, Issue: second.ID, Kind: "approve"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if len(approves) != 1 || approves[0].Candidate != tail.result.Head {
+		t.Fatalf("exactly the original approval must exist: %+v", approves)
 	}
 }
 
