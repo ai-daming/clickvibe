@@ -18,6 +18,7 @@ import (
 )
 
 func TestInheritedApprovalFirstEmptyCheckWaitsObserving(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"ordinary rework", "queue synthesis"} {
 		t.Run(scenario, func(t *testing.T) {
 			s, f, pr, root := setup(t, false)

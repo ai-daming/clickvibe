@@ -157,7 +157,13 @@ fi`, []string{
 		`{"name":"cv_approve","arguments":{"summary":"everything checked"}}`,
 	})
 	sink := &memSink{repo: repo}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	// The marker already synchronizes the slow worker with the Lead's second
+	// review; this bound only guards the whole run against a hung member.
+	// It matches the 30s whole-run bound the other full-flow tests use
+	// (rotation_test.go, the git ancestry checks above): the intrinsic flow
+	// costs ~3s best case but 5-7s with fixture cache builds, and a 10s cap
+	// expired under package load, SIGKILLing git mid worktree-add.
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	r, err := Run(ctx, j, p.Models{Lead: lead, Worker: slowFastWorker(t, bin, marker), Reviewer: review, MaxWorkers: 2}, dir, sink)
 	if err != nil || r.Status != "ready" || !strings.Contains(r.Summary, "everything checked") || !sink.hasEvent("note", "fast only") {

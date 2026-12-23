@@ -150,6 +150,7 @@ func progressBundleRequestWithParts(t *testing.T, claim string, upload p.Progres
 // version. The saved ref is fetchable through the existing Smart HTTP Git
 // channel with the claim.
 func TestExecGitProgressSaveReclaimAndFetch(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, f, pr, _ := setup(t, false)
 	j, err := s.Claim(ctx)
@@ -276,6 +277,7 @@ func TestExecGitProgressSaveReclaimAndFetch(t *testing.T) {
 // progress ref: the task branch stays at the formal head and the saved
 // candidate is usable as the next integration starting point.
 func TestExecGitProgressKeepsExistingTaskHead(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, f, pr, _ := setup(t, false)
 	b := branch("opaque")
@@ -314,6 +316,7 @@ func TestExecGitProgressKeepsExistingTaskHead(t *testing.T) {
 // progress unchanged, installs no candidate object and keeps the original
 // lease alive so a plain Finish or a corrected upload can still proceed.
 func TestExecGitProgressRefusals(t *testing.T) {
+	t.Parallel()
 	type refusalCase struct {
 		name       string
 		mutate     func(t *testing.T, c *progressRefusalState)
@@ -488,6 +491,7 @@ type progressRefusalState struct {
 // request itself exceeds the endpoint's fixed size limit); they never touch
 // any ref or install objects.
 func TestExecGitProgressMalformedRequests(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		body   string
@@ -537,6 +541,7 @@ func TestExecGitProgressMalformedRequests(t *testing.T) {
 // A candidate that drops the claimed formal head is refused even when it
 // descends from the claimed baseline.
 func TestExecGitProgressPreservesClaimedHead(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, f, pr, _ := setup(t, false)
 	head := gitTest(t, pr.Path, "commit-tree", f.base+"^{tree}", "-p", f.base, "-m", "existing formal head")
@@ -565,6 +570,7 @@ func TestExecGitProgressPreservesClaimedHead(t *testing.T) {
 // An expired lease, a re-claimed issue's old claim and a merge-queue
 // verification cannot save progress; only the live ordinary claim may.
 func TestExecGitProgressLeaseAndQueueRejection(t *testing.T) {
+	t.Parallel()
 	t.Run("expired lease", func(t *testing.T) {
 		ctx := t.Context()
 		s, _, pr, _ := setup(t, false)
@@ -676,6 +682,7 @@ func TestExecGitProgressLeaseAndQueueRejection(t *testing.T) {
 // (temporary, retryable only after the caller reads the ref back) and after
 // the lock clears the same upload succeeds against the same old version.
 func TestExecGitProgressRetryAfterLockedRef(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, _, pr, _ := setup(t, false)
 	j, err := s.Claim(ctx)
@@ -739,6 +746,7 @@ func TestExecGitProgressRetryAfterLockedRef(t *testing.T) {
 // progress: absent is (nil, nil), while a ref pointing at code or broken
 // metadata is an error so the caller never treats it as no progress.
 func TestReadJobProgressValidation(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, _, pr, _ := setup(t, false)
 	j, err := s.Claim(ctx)
@@ -833,6 +841,7 @@ func TestReadJobProgressValidation(t *testing.T) {
 // maps to the 412 mismatch sentinel, a still-expected ref with a temporary
 // lock is retryable, and an unreadable ref is an unknown 500 outcome.
 func TestProgressWriteUncertainOutcomes(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	s, f, pr, _ := setup(t, false)
 	base := f.base
@@ -888,6 +897,7 @@ func TestProgressWriteUncertainOutcomes(t *testing.T) {
 // 409 only for an inactive lease, 500 for unknown/retryable write outcomes,
 // 408 for timeouts, 413 for oversize, and 422 for permanent validation.
 func TestProgressErrorStatusMapping(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		err    error
