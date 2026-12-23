@@ -244,26 +244,30 @@ func TestCleanup768LeaseArrivedDuringReadKeepsRecords(t *testing.T) {
 	s.leases.Unlock()
 }
 
-// A formal reference that arrived during the host read still blocks the
-// reclaim exactly as it does serially: the phase-two decision re-read
-// sees it and the referenced content survives the confirmed round.
+// A formal reference that arrived during the host read makes the durable
+// decision's revision move while A verifies: the gate refuses the round
+// conservatively — the referenced content survives untouched, and the
+// next round re-plans against the newer authority.
 func TestCleanup768NewReferenceDuringReadBlocksReclaim(t *testing.T) {
 	s, f, j, _, _ := setupTwoIssues(t)
 	digest, body := cleanup768ExpiredArtifact(t, s, j)
 	gh := newCleanupGateHost(f, j.Issue.ID)
 	s.hosts["demo"] = gh
-	cleanupAtGate(t, s, gh, j.Issue.ID)
-
+	done := make(chan error, 1)
+	go func() { _, err := s.ExecuteArtifactCleanup(t.Context(), "demo", j.Issue.ID); done <- err }()
+	deadline := time.Now().Add(5 * time.Second)
+	for gh.entered.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if gh.entered.Load() == 0 {
+		t.Fatal("cleanup never reached the host read")
+	}
 	ret640SaveDecision(t, s, func(d *decision) {
 		d.Rounds = append(d.Rounds, p.Review{Round: 1, Decision: "approve", Message: "late", Object: "x", ObjectDigest: digest})
 	})
 	gh.releaseGate()
-	run := <-waitCleanupRecord(t, s, j.Issue.ID)
-	if run.State != "completed" || run.ReleasedBytes != 0 {
-		t.Fatalf("reference round record: %+v", run)
-	}
-	if e := ret640Entry(t, run, digest); e.Reason != "formal_review" {
-		t.Fatalf("late reference not honored: %+v", e)
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "changed while verifying") {
+		t.Fatalf("reference round not refused: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(s.artifactDir("demo", j.Issue.ID), digest))
 	if err != nil || string(got) != body {
@@ -322,4 +326,59 @@ func waitCleanupRecord(t *testing.T, s *Server, issue string) <-chan p.CleanupBa
 		ch <- p.CleanupBatch{}
 	}()
 	return ch
+}
+
+// An end mark that exists but cannot be read is never collapsed into an
+// absent one: the manual entry refuses up front with the bounded cause
+// and keeps every artifact and record.
+func TestCleanup768CorruptMarkBeforeVerificationKeepsRecords(t *testing.T) {
+	s, _, j, _, _ := setupTwoIssues(t)
+	digest, _ := cleanup768ExpiredArtifact(t, s, j)
+	if err := os.WriteFile(s.endmarkPath("demo", j.Issue.ID), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runsBefore := len(s.ArtifactRetentionRuns("demo", j.Issue.ID))
+	_, err := s.ExecuteArtifactCleanup(t.Context(), "demo", j.Issue.ID)
+	if err == nil || !strings.Contains(err.Error(), "decode end mark") {
+		t.Fatalf("corrupt mark diagnostic: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.artifactDir("demo", j.Issue.ID), digest)); err != nil {
+		t.Fatalf("corrupt-mark round reclaimed the artifact: %v", err)
+	}
+	if got := len(s.ArtifactRetentionRuns("demo", j.Issue.ID)); got != runsBefore {
+		t.Fatalf("corrupt-mark round wrote an execution record: %d -> %d", runsBefore, got)
+	}
+}
+
+// A mark that turns unreadable while the host read is in flight makes the
+// gate's second pass refuse instead of collapsing into "changed": the
+// round reports the cause and keeps every record.
+func TestCleanup768CorruptMarkDuringHostReadKeepsRecords(t *testing.T) {
+	s, f, j, _, _ := setupTwoIssues(t)
+	digest, _ := cleanup768ExpiredArtifact(t, s, j)
+	gh := newCleanupGateHost(f, j.Issue.ID)
+	s.hosts["demo"] = gh
+	done := make(chan error, 1)
+	go func() { _, err := s.ExecuteArtifactCleanup(t.Context(), "demo", j.Issue.ID); done <- err }()
+	deadline := time.Now().Add(5 * time.Second)
+	for gh.entered.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if gh.entered.Load() == 0 {
+		t.Fatal("cleanup never reached the host read")
+	}
+	// The mark's document is corrupted while A verifies the remote.
+	if err := os.WriteFile(s.endmarkPath("demo", j.Issue.ID), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gh.releaseGate()
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "decode end mark") {
+		t.Fatalf("unreadable-mark round diagnostic: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(s.artifactDir("demo", j.Issue.ID), digest)); err != nil {
+		t.Fatalf("unreadable-mark round reclaimed the artifact: %v", err)
+	}
+	if runs := s.ArtifactRetentionRuns("demo", j.Issue.ID); len(runs) > 0 && runs[len(runs)-1].State == "failed" {
+		t.Fatalf("unreadable-mark round wrote an execution record: %+v", runs[len(runs)-1])
+	}
 }

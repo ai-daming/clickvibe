@@ -227,9 +227,9 @@ func (s *Server) reconcileCleanupRun(run *p.CleanupBatch, later []p.CleanupBatch
 
 // settleStartedRuns settles every still-started execution record of one
 // issue, oldest first, from the real disk state and persists the result.
-// Callers hold the issue's terminal authority (the periodic sweep's
-// project lock or the explicit execution's keyed issue authority) and the
-// archive lock, so a batch that is being
+// Callers hold the issue's terminal authority (the shared terminal
+// gate's held issue lock, for the periodic sweep and the explicit
+// execution alike) and the archive lock, so a batch that is being
 // settled can never race a batch that is about to act: with settlement
 // serialized ahead of every execution entry (periodic sweep and explicit
 // execution alike), the disk delta observed while settling a started run
@@ -444,7 +444,15 @@ func (s *Server) ExecuteArtifactCleanup(ctx context.Context, project, issue stri
 	if _, ok := s.projects[project]; !ok || issue == "" {
 		return p.CleanupBatch{}, os.ErrNotExist
 	}
-	m, have := s.readIssueEnd(project, issue)
+	// A mark that exists but cannot be trusted — read error, corrupt
+	// document, foreign identity — is never collapsed into an absent one:
+	// the round refuses with the redactable cause and keeps every record,
+	// exactly like the periodic sweep does.
+	m, have, merr := s.readIssueEndTrust(project, issue)
+	if merr != nil {
+		preview, _ := s.ArtifactRetentionPreview(ctx, project, issue)
+		return preview, merr
+	}
 	if !have {
 		preview, _ := s.ArtifactRetentionPreview(ctx, project, issue)
 		return preview, errors.New("issue has no confirmed terminal time")
@@ -468,6 +476,15 @@ func (s *Server) ExecuteArtifactCleanup(ctx context.Context, project, issue stri
 		return refuse(fmt.Errorf("verify issue state: %s", Safe(res.Err)))
 	case terminalDecisionError:
 		return refuse(fmt.Errorf("verify issue state: %s", Safe(res.Err)))
+	case terminalMarkUnreadable:
+		// The mark that bound this round cannot be trusted any more: the
+		// cause is the diagnostic, not a collapsed "changed" verdict.
+		return refuse(res.Err)
+	case terminalDecisionChanged:
+		// The decision's revision moved during the host read while still
+		// reading terminal: neither observation is the one the host
+		// answered for, so the round refuses and the next one re-plans.
+		return refuse(errors.New("issue changed while verifying; nothing reclaimed"))
 	case terminalReopened:
 		return refuse(errors.New("issue was reopened; nothing reclaimed"))
 	case terminalNotTerminal:
@@ -479,11 +496,11 @@ func (s *Server) ExecuteArtifactCleanup(ctx context.Context, project, issue stri
 	}
 	defer res.Unlock()
 	// The reclaim is local, bounded file work under the archive lock, with
-	// the held issue authority standing in for the periodic sweep's project
-	// lock: the shared gate it carries still excludes every legacy project
-	// writer and makes the sweep's TryLock skip this issue, and the issue
-	// keyed authority keeps a fresh claim out of a half-reclaimed record.
-	// Reference safety stays with the planner's reflock re-checks.
+	// the held issue authority standing in for a project lock: a concurrent
+	// sweep round for the same issue fails its own gate pass as busy, and
+	// every legacy project writer stays excluded by the same authority, so
+	// only one batch ever runs for one issue. Reference safety stays with
+	// the planner's reflock re-checks.
 	d := res.Decision
 	s.archive.Lock()
 	a, have, err := loadArchive(filepath.Join(s.iaDir(project, issue), issueArchiveFile))
