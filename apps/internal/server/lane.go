@@ -85,6 +85,9 @@ type laneSlot struct {
 	// state — stays legitimate through this snapshot; anything else that
 	// appeared or moved is external and returns the round.
 	PriorPR p.PR `json:"prior_pr,omitempty"`
+	// Dispatched makes PriorPR binding across retries of a re-verification.
+	// Before the first dispatch the parked candidate can already be on the PR.
+	Dispatched bool `json:"dispatched,omitempty"`
 	// FeedbackDigest identifies the human feedback the round had verified
 	// as read when it parked: a queue dispatch never silently marks later
 	// human comments as read.
@@ -445,11 +448,14 @@ func (s *Server) parkDeliveryLocked(ctx context.Context, pr p.Project, i p.Issue
 	}
 	x := d.Delivery
 	slot := &laneSlot{Stage: laneWait, Issue: i.ID, Note: note,
-		PriorPR: x.PR, FeedbackDigest: x.FeedbackDigest}
+		PriorPR: x.PR, Dispatched: x.Queue != nil, FeedbackDigest: x.FeedbackDigest}
+	if x.PR.ID == "" && x.PriorPR != nil {
+		slot.PriorPR = *x.PriorPR
+	}
 	s.auditDelivery(pr, i, d, "lane", attemptNoted, "候选 "+x.PR.Head+" 进入合并队列："+note)
 	if verifyNext {
 		d.resetQueueFailures()
-		// The carried candidate is the published head with its exact
+		// The carried candidate is the accepted head with its exact
 		// baseline and its exact policy snapshot: a delivery rule adopted
 		// since the publish still surfaces at the queue turn, which judges
 		// policy(pr) against this slot. The recorded review keeps its
