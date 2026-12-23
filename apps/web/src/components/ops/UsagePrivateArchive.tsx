@@ -10,6 +10,7 @@ import {
   RelatedArchiveSections,
   TargetArchiveRecord,
 } from './PrivateArchiveRelatedView'
+import { usageLocatorRangeText } from './usageModel'
 
 // UsagePrivateArchive is the Web-private-conversation drill-down mounted by
 // the usage view for one UsageDetail record (#646). It is deliberately
@@ -82,6 +83,15 @@ export default function UsagePrivateArchive(props: UsagePrivateArchiveProps) {
   const isWeb = channel === 'web'
   const usable = isWeb && conversation !== '' && key !== ''
   const locatorId = [channel, conversation, key].join('\u001f')
+  const locatorRange = usageLocatorRangeText({
+    project: props.project,
+    issue: props.issue,
+    recordChannel: channel,
+    recordConversation: conversation,
+    recordKey: key,
+    recordKind,
+    occurredAt: props.recordTime,
+  })
 
   const targetGen = useRef(0)
   const relatedGen = useRef(0)
@@ -294,6 +304,9 @@ export default function UsagePrivateArchive(props: UsagePrivateArchiveProps) {
         <p className="text-xs text-inkMuted" data-testid="private-archive-channel-note">
           {note}
         </p>
+        <p className="text-xs text-inkMuted" data-testid="private-archive-locator-range">
+          可定位范围：{locatorRange}。
+        </p>
       </section>
     )
   }
@@ -304,6 +317,9 @@ export default function UsagePrivateArchive(props: UsagePrivateArchiveProps) {
         <h3 className="text-sm font-medium">私有会话归档原文</h3>
         <p className="text-xs text-inkMuted" data-testid="private-archive-locator-missing">
           该用量明细缺少 Web 私有会话或记录定位信息，无法读取归档原文。
+        </p>
+        <p className="text-xs text-inkMuted" data-testid="private-archive-locator-range">
+          可定位范围：{locatorRange}。
         </p>
       </section>
     )

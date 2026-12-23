@@ -46,7 +46,12 @@ function networkError(): ApiError {
 // (old Safari): the helper falls back to AbortController + setTimeout with
 // the same duration, so the first request can never hang forever and a
 // timeout stays distinguishable from a plain network failure.
-async function apiFetch<T>(path: string, init?: RequestInit, timeoutMs = TIMEOUT_MS): Promise<T> {
+async function apiFetch<T>(
+  path: string,
+  init?: RequestInit,
+  timeoutMs = TIMEOUT_MS,
+  read: (res: Response) => Promise<T> = readJson<T>,
+): Promise<T> {
   const nativeTimeout = typeof AbortSignal.timeout === 'function'
   const ctrl = nativeTimeout ? null : new AbortController()
   const timer = ctrl
@@ -69,7 +74,13 @@ async function apiFetch<T>(path: string, init?: RequestInit, timeoutMs = TIMEOUT
       }
       throw networkError()
     }
-    return await readJson(res)
+    if (!res.ok) {
+      // Error bodies can contain private diagnostics and need not finish for
+      // the caller to receive a status.
+      void res.body?.cancel().catch(() => {})
+      throw new ApiError(res.status, friendly(res.status))
+    }
+    return await read(res)
   } finally {
     // The fallback timer must not outlive the response body read.
     if (timer !== null) clearTimeout(timer)
@@ -77,13 +88,6 @@ async function apiFetch<T>(path: string, init?: RequestInit, timeoutMs = TIMEOUT
 }
 
 async function readJson<T>(res: Response): Promise<T> {
-  if (!res.ok) {
-    // Return the local wording immediately: the error body is never awaited
-    // or parsed, so a slow or non-contractual error body cannot delay or
-    // influence the failure. The connection is released without reading it.
-    void res.body?.cancel().catch(() => {})
-    throw new ApiError(res.status, friendly(res.status))
-  }
   const ct = res.headers.get('Content-Type') ?? ''
   if (!ct.includes('json')) {
     void res.body?.cancel().catch(() => {})
@@ -104,6 +108,24 @@ async function readJson<T>(res: Response): Promise<T> {
 
 export async function apiGet<T>(path: string, init?: RequestInit): Promise<T> {
   return apiFetch<T>(path, init)
+}
+
+export function apiGetNDJSON(path: string): Promise<Blob> {
+  return apiFetch(path, { headers: { Accept: 'application/x-ndjson' } }, undefined, async (res) => {
+    const type = res.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()
+    if (type !== 'application/x-ndjson') {
+      void res.body?.cancel().catch(() => {})
+      throw new ApiError(res.status, '服务返回了无法下载的数据格式')
+    }
+    try {
+      return await res.blob()
+    } catch (err) {
+      if (err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+        throw timeoutError()
+      }
+      throw networkError()
+    }
+  })
 }
 
 export async function apiPost<T>(

@@ -738,8 +738,8 @@ describe('OpsRuntime failure paths', () => {
     // The failure stays inside the runtime subview; navigation still works
     // and the shell's project-list alert remains visible. The posts read is
     // stubbed to succeed (empty) so it cannot add its own alert.
-    fireEvent.click(screen.getByRole('tab', { name: '留言板' }))
-    expect(screen.getByLabelText('留言板')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: 'Agent 留言板' }))
+    expect(screen.getByLabelText('Agent 留言板')).toBeInTheDocument()
     expect(screen.queryByTestId('runtime-error')).not.toBeInTheDocument()
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0))

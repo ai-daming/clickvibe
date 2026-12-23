@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { apiGet } from '../api/client'
 import type { ConvView, Item, ItemsResponse, Message, TalkTurn } from '../api/types'
 import { GitBranch, Layers, PanelRight, X } from 'lucide-react'
@@ -14,6 +14,7 @@ import {
 import ProjectPage from './ProjectPage'
 import { normalizeConvView } from '../lib/derive'
 import type { FocusIssue, OpsLocateTarget } from './ops/contracts'
+import type { LogLocate, UsageLocate } from './ops/locate'
 import Canvas from './Canvas'
 import ChatPane from './ChatPane'
 import ConversationList from './ConversationList'
@@ -59,8 +60,9 @@ async function readDiscussion(project: string, issue: string) {
   return data
 }
 
-function discussionError(err: unknown) {
-  return err instanceof Error ? `读取工单讨论失败：${err.message}` : '读取工单讨论失败'
+function discussionError(err: unknown, project: string, issue: string) {
+  const scope = `读取工单讨论失败（${project} #${issue}）`
+  return err instanceof Error ? `${scope}：${err.message}` : scope
 }
 
 export default function Workspace(props: WorkspaceProps) {
@@ -118,29 +120,40 @@ function ProjectDesk({
   const [itemsError, setItemsError] = useState<string | null>(null)
   const [itemsLoading, setItemsLoading] = useState(true)
   const [details, setDetails] = useState(false)
+  const [wideDetails, setWideDetails] = useState(false)
+  const railId = useId()
   const conversation = useRef<HTMLElement>(null)
   const detailButton = useRef<HTMLButtonElement>(null)
   const closeButton = useRef<HTMLButtonElement>(null)
   const closeDetails = useCallback(() => {
     setDetails(false)
-    detailButton.current?.focus()
+    detailButton.current?.focus({ preventScroll: true })
+  }, [])
+  useEffect(() => {
+    const wide = window.matchMedia?.('(min-width: 1140px)')
+    if (!wide) return
+    const resize = () => {
+      setWideDetails(wide.matches)
+      if (wide.matches) setDetails(false)
+    }
+    resize()
+    wide.addEventListener('change', resize)
+    return () => wide.removeEventListener('change', resize)
   }, [])
   useEffect(() => {
     if (!details) return
     const pane = conversation.current
     if (pane) pane.inert = true
     closeButton.current?.focus()
-    const wide = window.matchMedia('(min-width: 1140px)')
-    const resize = () => {
-      if (wide.matches) setDetails(false)
-    }
-    wide.addEventListener('change', resize)
     return () => {
       if (pane) pane.inert = false
-      wide.removeEventListener('change', resize)
     }
   }, [details])
   const [railHidden, setRailHidden] = useState(false)
+  const [projectLocate, setProjectLocate] = useState<{
+    locate: LogLocate | UsageLocate
+    nonce: number
+  } | null>(null)
   const [convs, setConvs] = useState<ConvView[]>([])
   const [items, setItems] = useState<Item[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -178,6 +191,7 @@ function ProjectDesk({
   const loadingDetail = useRef(false)
   const listGen = useRef(0)
   const itemsGen = useRef(0)
+  const locateNonce = useRef(0)
   // The conversation the user intends to view, updated the moment a
   // selection is made (not on render): refreshes started by an older
   // view must follow the new target, never reopen the old conversation
@@ -246,6 +260,7 @@ function ProjectDesk({
     setDiscussionReadError(null)
     setDeskNotice(null)
     setIssueTarget(null)
+    setDiscussionItem(null)
   }, [])
 
   const openConv = useCallback(
@@ -272,11 +287,11 @@ function ProjectDesk({
             if (mine !== convGen.current) return
             const msgs = Array.isArray(d.messages) ? d.messages : []
             setIssueDiscussion({ convId: id, project: c.project, issueId: c.issue_id, messages: msgs })
-            setDiscussionItem(d.item ?? null)
+            if (d.item) setDiscussionItem(d.item)
             setDiscussionReadError(null)
           } catch (err) {
             if (mine !== convGen.current) return
-            setDiscussionReadError(discussionError(err))
+            setDiscussionReadError(discussionError(err, c.project, c.issue_id))
           }
         } else {
           setIssueDiscussion(null)
@@ -316,6 +331,7 @@ function ProjectDesk({
       // keyed by the issue throughout so that assigning the ID keeps the draft.
       const selection = discussionConvId(project, issue)
       beginSelection(selection)
+      setIssueTarget({ project, issue })
       try {
         const d = await readDiscussion(project, issue)
         if (mine !== convGen.current) return
@@ -332,26 +348,18 @@ function ProjectDesk({
         setConv(view)
         setSelectedId(selection)
         displayedIdRef.current = selection
-        setIssueTarget({ project: targetProject, issue: targetIssue })
         setIssueDiscussion(null)
-        setDiscussionItem(d.item ?? null)
+        if (d.item) setDiscussionItem(d.item)
         setDetailError(null)
         setDiscussionReadError(null)
         setError(null)
       } catch (err) {
         if (mine !== convGen.current) return
         if (displayedIdRef.current === selection) {
-          setDiscussionReadError(discussionError(err))
+          setDiscussionReadError(discussionError(err, project, issue))
           return
         }
-        setConv(null)
-        setSelectedId(null)
-        selectedIdRef.current = null
-        displayedIdRef.current = null
-        setIssueTarget(null)
-        setIssueDiscussion(null)
-        setDiscussionItem(null)
-        setError(discussionError(err))
+        setError(discussionError(err, project, issue))
       } finally {
         if (mine === convGen.current) loadingDetail.current = false
       }
@@ -363,6 +371,7 @@ function ProjectDesk({
     (id: string) => {
       setDeskNotice(null)
       setDetailError(null)
+      setProjectLocate(null)
       onFocusConsumed?.()
       void openConv(id)
       setPage('desk')
@@ -370,6 +379,29 @@ function ProjectDesk({
       onNavigate?.()
     },
     [openConv, onNavigate, onFocusConsumed],
+  )
+
+  // Project observation keeps issue/member/call locates inside the current
+  // project instead of bouncing to the system center. A locate belongs to
+  // its recorded project: a foreign project is handed to the shell, and a
+  // project switch remounts ProjectDesk so no old locate survives.
+  const handleLocate = useCallback(
+    (target: OpsLocateTarget) => {
+      setDetails(false)
+      if (target.view === 'collab') {
+        onLocate?.(target)
+        return
+      }
+      const targetProject = target.locate.project?.trim()
+      if (targetProject && targetProject !== current) {
+        onLocate?.(target)
+        return
+      }
+      setProjectLocate({ locate: target.locate, nonce: ++locateNonce.current })
+      setPage(target.view)
+      onNavigate?.()
+    },
+    [current, onLocate, onNavigate],
   )
 
   const refreshSelected = useCallback(
@@ -391,6 +423,7 @@ function ProjectDesk({
   const newRequirement = useCallback(() => {
     convGen.current++ // in-flight detail responses die here
     loadingDetail.current = false
+    setProjectLocate(null)
     selectedIdRef.current = null
     displayedIdRef.current = null
     setSelectedId(null)
@@ -449,6 +482,7 @@ function ProjectDesk({
   // session" — the request stays pending and is retried on the next load.
   useEffect(() => {
     if (!focusIssue || focusIssue.project !== current) return
+    setProjectLocate(null)
     const match = convs.find((c) => c.project === focusIssue.project && c.issue_id === focusIssue.issue)
     if (match) {
       void openConv(match.id)
@@ -498,10 +532,10 @@ function ProjectDesk({
         } else {
           setIssueDiscussion({ convId: selectedId, project, issueId: issue, messages })
         }
-        setDiscussionItem(d.item ?? null)
+        if (d.item) setDiscussionItem(d.item)
         setDiscussionReadError(null)
       } catch (err) {
-        if (current()) setDiscussionReadError(discussionError(err))
+        if (current()) setDiscussionReadError(discussionError(err, project, issue))
       } finally {
         reading = false
       }
@@ -536,6 +570,7 @@ function ProjectDesk({
 
   const openItem = (target: string, id: string) => {
     if (target !== current) return
+    setProjectLocate(null)
     const linked = convs.find((c) => c.issue_id === id)
     if (linked) select(linked.id)
     else {
@@ -548,6 +583,7 @@ function ProjectDesk({
   const go = (next: Page) => {
     onFocusConsumed?.()
     setDetails(false)
+    setProjectLocate(null)
     if (next === 'desk') newRequirement()
     else setPage(next)
     onNavigate?.()
@@ -555,6 +591,7 @@ function ProjectDesk({
   const search = useCallback(() => {
     onFocusConsumed?.()
     setDetails(false)
+    setProjectLocate(null)
     setPage('list')
     onNavigate?.()
     requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.cv-search input')?.focus())
@@ -625,9 +662,12 @@ function ProjectDesk({
               ref={detailButton}
               className="cv-icon cv-toggle"
               aria-label="进展与详情面板"
+              aria-controls={railId}
+              aria-expanded={wideDetails ? !railHidden : details}
               onClick={() => {
-                if (window.matchMedia('(max-width: 1139px)').matches) setDetails((v) => !v)
-                else setRailHidden((v) => !v)
+                if (wideDetails) setRailHidden((v) => !v)
+                else if (details) closeDetails()
+                else setDetails(true)
               }}
             >
               <PanelRight />
@@ -637,7 +677,7 @@ function ProjectDesk({
         {!desk && active && (
           <div className="cv-page">
             <ProjectPage
-              key={page}
+              key={`${page}:${projectLocate?.nonce ?? 0}`}
               page={page}
               scope={scope}
               items={items}
@@ -645,7 +685,8 @@ function ProjectDesk({
               loading={itemsLoading}
               refresh={() => void refreshItems()}
               openIssue={openItem}
-              onLocate={onLocate}
+              onLocate={handleLocate}
+              initialLocate={projectLocate?.locate ?? null}
             />
           </div>
         )}
@@ -653,6 +694,11 @@ function ProjectDesk({
           {notice && (
             <div role="alert" className="cv-error">
               {notice}
+              {(detailError || discussionReadError) && (
+                <button type="button" className="ml-2 underline" onClick={() => void refreshSelected()}>
+                  重试读取
+                </button>
+              )}
             </div>
           )}
           {deskNotice && (
@@ -677,11 +723,31 @@ function ProjectDesk({
                   }
                   modelEnabled={modelEnabled}
                   roundTimeoutMs={roundTimeoutMs}
+                  onLocate={handleLocate}
                   {...approval}
                 />
               </section>
-              {details && <button className="cv-veil" aria-label="返回对话" onClick={closeDetails} />}
-              <div className={`cv-rail${details ? ' opened' : ''}${railHidden ? ' tucked' : ''}`}>
+              {details && <button type="button" tabIndex={-1} className="cv-veil" aria-label="返回对话" onClick={closeDetails} />}
+              <div
+                id={railId}
+                className={`cv-rail${details ? ' opened' : ''}${railHidden ? ' tucked' : ''}`}
+                role={details ? 'dialog' : undefined}
+                aria-label={details ? '进展与详情' : undefined}
+                aria-modal={details || undefined}
+                onKeyDown={(event) => {
+                  if (!details || event.key !== 'Tab') return
+                  const controls = Array.from(
+                    event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], summary'),
+                  ).filter((control) => control.offsetParent !== null)
+                  const first = controls[0]
+                  const last = controls[controls.length - 1]
+                  const edge = event.shiftKey ? first : last
+                  if (document.activeElement !== edge) return
+                  event.preventDefault()
+                  const next = event.shiftKey ? last : first
+                  next?.focus()
+                }}
+              >
                 <button
                   className="cv-icon cv-close"
                   aria-label="关闭详情"
@@ -690,12 +756,21 @@ function ProjectDesk({
                 >
                   <X />
                 </button>
-                <Canvas conv={conv} item={selectedTurn} onLocate={onLocate} {...approval} />
+                <Canvas
+                  key={selectedId}
+                  conv={conv}
+                  item={selectedTurn}
+                  onLocate={handleLocate}
+                  {...approval}
+                />
               </div>
             </div>
           ) : error ? (
             <div role="alert" className="cv-error">
               {error}
+              <button type="button" className="ml-2 underline" onClick={() => void refreshSelected()}>
+                重试读取
+              </button>
             </div>
           ) : selectedId || focusIssue ? (
             <p role="status" className="m-auto text-sm text-inkMuted">

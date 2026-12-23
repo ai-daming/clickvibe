@@ -31,7 +31,7 @@ describe('OpsArea sub-navigation', () => {
 
     const tablist = screen.getByRole('tablist', { name: '运维子视图' })
     expect(tablist).toBeInTheDocument()
-    for (const label of ['工单总览', '运行态', '留言板', '原始日志', '存储与回收']) {
+    for (const label of ['工单总览', '运行态', 'Agent 留言板', '原始日志', '存储与回收']) {
       expect(screen.getByRole('tab', { name: label })).toBeInTheDocument()
     }
     // 工单总览 is the default subview.
@@ -61,8 +61,8 @@ describe('OpsArea sub-navigation', () => {
     // The shell's shared project-list read fails once and stays visible.
     expect(await screen.findByRole('alert')).toHaveTextContent('服务暂时不可用，请稍后重试')
 
-    await user.click(screen.getByRole('tab', { name: '留言板' }))
-    const postsView = screen.getByLabelText('留言板')
+    await user.click(screen.getByRole('tab', { name: 'Agent 留言板' }))
+    const postsView = screen.getByLabelText('Agent 留言板')
     // OpsPosts mounts its own redacted /api/posts error (500) without
     // leaking the server body, while the shell alert persists alongside it.
     const postsAlert = await within(postsView).findByRole('alert')
@@ -73,7 +73,7 @@ describe('OpsArea sub-navigation', () => {
     expect(alerts).toHaveLength(2)
     const texts = alerts.map((a) => a.textContent)
     expect(texts).toContain('服务暂时不可用，请稍后重试')
-    expect(texts).toContain('服务出现内部错误，请稍后重试')
+    expect(texts).toContain('留言加载失败：服务出现内部错误，请稍后重试')
 
     // Leaving the posts tab drops its own alert but keeps the shell error,
     // and switching subviews is not blocked by either error.

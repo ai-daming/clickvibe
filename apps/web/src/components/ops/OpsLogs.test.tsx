@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import OpsLogs from './OpsLogs'
 import { describeLocate, locateToLogFilters, logLocateToQuery } from './locate'
@@ -906,5 +906,261 @@ describe('OpsLogs scope hygiene (issue #646)', () => {
     const last = String(fetchFn.mock.calls[fetchFn.mock.calls.length - 1][0])
     expect(last).toContain('project=other')
     expect(last).toContain('page=1')
+  })
+})
+
+describe('OpsLogs project and system scope (issue #848)', () => {
+  it('locks a project view query/export to the current project without offering all projects', async () => {
+    const user = userEvent.setup()
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock')
+    const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    const fetchFn = vi.fn(async (path: string) => {
+      if (path.startsWith('/api/logs/export?')) return ndjsonResponse('{"id":"e1"}\n')
+      if (path.startsWith('/api/logs?')) return jsonResponse(indexPage({}, [makeEvent()]))
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchFn)
+    render(
+      <OpsLogs
+        projects={['demo', 'other']}
+        project="demo"
+        lockedProject
+        onProjectChange={() => {}}
+        onOpenIssue={() => {}}
+      />,
+    )
+    expect(screen.getByTestId('logs-scope')).toHaveTextContent('项目观察 · 当前项目：demo')
+    const select = screen.getByLabelText('日志项目筛选') as HTMLSelectElement
+    expect(select).toBeDisabled()
+    expect(select).toHaveValue('demo')
+    expect(within(select).queryByRole('option', { name: '全部项目' })).not.toBeInTheDocument()
+    expect(within(select).queryByRole('option', { name: 'other' })).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: '查询日志' }))
+    expect(await screen.findByText('日志正文内容')).toBeInTheDocument()
+    const logCall = fetchFn.mock.calls.find(([p]) => String(p).startsWith('/api/logs?'))?.[0]
+    expect(String(logCall)).toContain('project=demo')
+    expect(String(logCall)).not.toContain('project=other')
+
+    await user.click(screen.getByRole('button', { name: '导出 NDJSON' }))
+    await waitFor(() => expect(createObjectURL).toHaveBeenCalled())
+    const exportCall = fetchFn.mock.calls.find(([p]) => String(p).startsWith('/api/logs/export?'))?.[0]
+    expect(String(exportCall)).toContain('project=demo')
+    expect(String(exportCall)).toContain('page=1')
+    createObjectURL.mockRestore()
+    revoke.mockRestore()
+  })
+
+  it('blocks project-scoped queries when no project is available instead of falling back to all projects', async () => {
+    const fetchFn = vi.fn(async () => {
+      throw new Error('fetch should not be called')
+    })
+    vi.stubGlobal('fetch', fetchFn)
+    render(
+      <OpsLogs
+        projects={[]}
+        project=""
+        lockedProject
+        onProjectChange={() => {}}
+        onOpenIssue={() => {}}
+      />,
+    )
+    expect(await screen.findByRole('alert')).toHaveTextContent('当前项目不可用')
+    expect(screen.getByRole('button', { name: '查询日志' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '导出 NDJSON' })).toBeDisabled()
+    expect(fetchFn).not.toHaveBeenCalled()
+  })
+
+  it('filters the system view by source project and clears an inapplicable locate when the source changes', async () => {
+    const user = userEvent.setup()
+    const fetchFn = vi.fn(async (path: string) => {
+      if (path.startsWith('/api/logs?')) return jsonResponse(indexPage({}, [makeEvent()]))
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchFn)
+    const initialLocate = { project: 'demo', issue: '42', agent: 'alice', attempt: 2 }
+    let selectedSource = ''
+    const onProjectChange = (p: string) => {
+      selectedSource = p
+    }
+    const view = render(
+      <OpsLogs
+        projects={['demo', 'other']}
+        project="demo"
+        onProjectChange={onProjectChange}
+        onOpenIssue={() => {}}
+        initialLocate={initialLocate}
+      />,
+    )
+    expect(await screen.findByText('日志正文内容')).toBeInTheDocument()
+    expect(screen.getByText(/定位：/)).toHaveTextContent('尝试 2')
+    expect(screen.getByLabelText('日志工单号筛选')).toHaveValue('42')
+    expect(screen.getByLabelText('日志Agent筛选')).toHaveValue('alice')
+    expect(screen.getByTestId('logs-query-scope')).toHaveTextContent(
+      '项目 demo · 工单 #42 · 成员 alice',
+    )
+
+    // The parent source changed without clearing the old initialLocate prop:
+    // this view must still drop the old targeting and its conditions.
+    view.rerender(
+      <OpsLogs
+        projects={['demo', 'other']}
+        project="other"
+        onProjectChange={onProjectChange}
+        onOpenIssue={() => {}}
+        initialLocate={initialLocate}
+      />,
+    )
+    expect(screen.queryByText(/定位：/)).not.toBeInTheDocument()
+    expect(screen.getByLabelText('日志工单号筛选')).toHaveValue('')
+    expect(screen.getByLabelText('日志Agent筛选')).toHaveValue('')
+    expect(screen.queryByText('日志正文内容')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('logs-query-scope')).not.toBeInTheDocument()
+
+    // Selecting a source in system scope is handed to the shared scope owner.
+    await user.selectOptions(screen.getByLabelText('日志项目筛选'), 'demo')
+    expect(selectedSource).toBe('demo')
+  })
+
+  it('shows explicit validation diagnostics for unscoped body search and invalid ranges without fetching', async () => {
+    const user = userEvent.setup()
+    const fetchFn = vi.fn(async () => jsonResponse(indexPage({}, [])))
+    vi.stubGlobal('fetch', fetchFn)
+    render(
+      <OpsLogs projects={['demo']} project="" onProjectChange={() => {}} onOpenIssue={() => {}} />,
+    )
+    await user.type(screen.getByLabelText('日志正文搜索筛选'), 'needle')
+    await user.click(screen.getByRole('button', { name: '查询日志' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      '搜索日志正文前，请先选择来源项目或填写工单号。',
+    )
+    expect(fetchFn).not.toHaveBeenCalled()
+
+    await user.click(screen.getByRole('button', { name: '重置筛选' }))
+    await user.type(screen.getByLabelText('日志起始时间筛选'), '2025-06-02T00:00:00Z')
+    await user.type(screen.getByLabelText('日志截止时间筛选'), '2025-06-01T00:00:00Z')
+    await user.click(screen.getByRole('button', { name: '查询日志' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('截止时间不能早于起始时间')
+    expect(fetchFn).not.toHaveBeenCalled()
+  })
+
+  it('reports the actual query scope when an exact locate returns no records, never as no execution', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        if (path.startsWith('/api/logs?')) return jsonResponse(indexPage({}, []))
+        throw new Error('unexpected fetch: ' + path)
+      }),
+    )
+    render(
+      <OpsLogs
+        projects={['demo']}
+        project="demo"
+        onProjectChange={() => {}}
+        onOpenIssue={() => {}}
+        initialLocate={{ project: 'demo', issue: '42', call: 'call-9', attempt: 3 }}
+      />,
+    )
+    expect(await screen.findByText('没有符合条件的日志。')).toBeInTheDocument()
+    expect(screen.getByTestId('logs-query-scope')).toHaveTextContent(
+      '项目 demo · 工单 #42 · 调用 call-9',
+    )
+    expect(screen.getByText(/不代表该范围内没有执行记录/)).toBeInTheDocument()
+    expect(screen.getByText(/精确定位未命中/)).toBeInTheDocument()
+    expect(screen.getByText(/定位：/)).toHaveTextContent('尝试 3')
+  })
+
+  it('keeps a read failure scoped to the request and preserves loaded rows on a failed continuation', async () => {
+    const user = userEvent.setup()
+    let call = 0
+    const fetchFn = vi.fn(async (path: string) => {
+      if (!path.startsWith('/api/logs?')) throw new Error('unexpected fetch: ' + path)
+      call++
+      if (call === 1) {
+        return jsonResponse(
+          indexPage({ next_cursor: 'tok-1' }, [makeEvent({ id: 'e1', text: '已加载的记录' })]),
+        )
+      }
+      return jsonResponse({}, 499)
+    })
+    vi.stubGlobal('fetch', fetchFn)
+    render(
+      <OpsLogs projects={['demo']} project="demo" onProjectChange={() => {}} onOpenIssue={() => {}} />,
+    )
+    await user.type(screen.getByLabelText('日志工单号筛选'), '42')
+    await user.click(screen.getByRole('button', { name: '查询日志' }))
+    expect(await screen.findByText('已加载的记录')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '加载更早的记录' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('查询已取消')
+    expect(alert).toHaveTextContent('上方已加载的记录仍保留')
+    expect(alert).toHaveTextContent('请求 GET /api/logs · 查询范围：项目 demo · 工单 #42')
+    expect(screen.getByText('已加载的记录')).toBeInTheDocument()
+  })
+
+  it('scopes export failures and shows gap ranges without treating them as no execution', async () => {
+    const user = userEvent.setup()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        if (path.startsWith('/api/logs/export?')) return jsonResponse({}, 503)
+        if (path.startsWith('/api/logs?')) {
+          return jsonResponse(
+            indexPage(
+              {
+                complete: false,
+                incomplete: [
+                  { scope: 'demo #42', reason: '归档缺失', from: '2025-06-01T08:00:00Z', to: '2025-06-01T09:00:00Z' },
+                ],
+              },
+              [makeEvent()],
+            ),
+          )
+        }
+        throw new Error('unexpected fetch: ' + path)
+      }),
+    )
+    render(
+      <OpsLogs projects={['demo']} project="demo" onProjectChange={() => {}} onOpenIssue={() => {}} />,
+    )
+    await user.type(screen.getByLabelText('日志工单号筛选'), '42')
+    await user.click(screen.getByRole('button', { name: '查询日志' }))
+    expect(await screen.findByText('日志正文内容')).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'demo #42（2025-06-01T08:00:00Z – 2025-06-01T09:00:00Z）：归档缺失',
+    )
+    expect(screen.getByRole('status')).toHaveTextContent('未覆盖范围不代表没有执行')
+    await user.click(screen.getByRole('button', { name: '导出 NDJSON' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      '导出失败（503），请稍后重试（导出范围：项目 demo · 工单 #42）',
+    )
+  })
+
+  it('clears the locate banner, filters and results on reset, then queries the current project', async () => {
+    const user = userEvent.setup()
+    const fetchFn = vi.fn(async (path: string) => {
+      if (path.startsWith('/api/logs?')) return jsonResponse(indexPage({}, [makeEvent()]))
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchFn)
+    render(
+      <OpsLogs
+        projects={['demo']}
+        project="demo"
+        onProjectChange={() => {}}
+        onOpenIssue={() => {}}
+        initialLocate={{ project: 'demo', issue: '42', call: 'call-7' }}
+      />,
+    )
+    expect(await screen.findByText('日志正文内容')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '重置筛选' }))
+    expect(screen.queryByText(/定位：/)).not.toBeInTheDocument()
+    expect(screen.queryByText('日志正文内容')).not.toBeInTheDocument()
+    expect(screen.getByLabelText('日志工单号筛选')).toHaveValue('')
+    await user.click(screen.getByRole('button', { name: '查询日志' }))
+    expect(await screen.findByText('日志正文内容')).toBeInTheDocument()
+    const last = String(fetchFn.mock.calls[fetchFn.mock.calls.length - 1][0])
+    expect(last).toContain('project=demo')
+    expect(last).not.toContain('issue=42')
   })
 })
