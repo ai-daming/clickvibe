@@ -143,6 +143,14 @@ function factLine(name: string, f: ReclaimFact): string {
   return s
 }
 
+function isCollectionFailure(f: {
+  kind?: string
+  scope?: StorageScopeRef | null
+} | null | undefined): boolean {
+  return f != null &&
+    (f.kind === 'collection_failed' || f.kind === 'collection_stale' || f.kind === 'permission_denied')
+}
+
 export default function OpsStorage(props: OpsViewProps) {
   // Project mode (lockedProject + a selected project) shows only the
   // occupancy that the storage API attributes to this project. Shared
@@ -282,19 +290,31 @@ export default function OpsStorage(props: OpsViewProps) {
       projectTotal = '未知（分组清单未随本次采集返回）'
     } else if (!projectGroupRows.length) {
       // An empty group list alone does not prove the project uses 0 bytes:
-      // per-entry records or a failed collection both leave the total unknown.
-      // Only a complete listing with neither groups nor entries is a real 0.
+      // missing per-entry records, a failed collection, or a stale snapshot
+      // all leave the current total unknown. Server-wide collection failures
+      // carry no project scope and are filtered out of the project failure
+      // list, so inspect the original failure list too. Only a complete, fresh
+      // listing with neither groups nor entries is a real 0.
       const projectEntries = Array.isArray(inventory.entries)
         ? inventory.entries.filter((e) => e != null).length
         : null
-      const collectionBroken = Array.isArray(failures) && failures.some(
-        (f) => f != null &&
-          (f.kind === 'collection_failed' || f.kind === 'collection_stale' || f.kind === 'permission_denied'))
-      projectTotal = projectEntries && projectEntries > 0
-        ? `未知（无分组合计，但清单中存在该项目的 ${projectEntries} 条实占条目）`
-        : collectionBroken
-          ? '未知（该项目采集未成功，不能确认 0 占用）'
-          : '0 B（当前目录清单中无该项目的实占分组）'
+      const rawFailures = Array.isArray(data.failures) ? data.failures : []
+      const projectCollectionBroken = rawFailures.some(
+        (f) => isCollectionFailure(f) && inProject(f.scope))
+      const serverCollectionBroken = rawFailures.some(
+        (f) => isCollectionFailure(f) &&
+          f.scope?.source === 'server' && !f.scope?.project)
+      const collectionBroken =
+        projectCollectionBroken || serverCollectionBroken || !!inventory.stale
+      projectTotal = projectEntries === null
+        ? '未知（占用明细未随本次采集返回，不能确认 0 占用）'
+        : projectEntries > 0
+          ? `未知（无分组合计，但清单中存在该项目的 ${projectEntries} 条实占条目）`
+          : collectionBroken
+            ? projectCollectionBroken
+              ? '未知（该项目采集未成功，不能确认 0 占用）'
+              : '未知（Server 目录采集未成功或已过期，不能确认 0 占用）'
+            : '0 B（当前目录清单中无该项目的实占分组）'
     } else {
       let known = 0
       let knownGroups = 0
@@ -412,10 +432,7 @@ export default function OpsStorage(props: OpsViewProps) {
             目录清单由 Server 采集，实占按来源与 inode 去重；远程 Runner 另显示其各自上报的运行目录总量。
           </p>
           <StorageFailures failures={failures} onJump={setLocation} />
-          {/* The listing stays a project-filtered view ("按项目和类型查看占用")
-              so the accessible heading keeps matching the storage entry nav;
-              OpsStorage has already narrowed rows to verifiable project scope. */}
-          <StorageInventory inventory={inventory} {...props} lockedProject={false} />
+          <StorageInventory inventory={inventory} {...props} />
           <StorageCleanup retention={retention} id={`${sectionId}-preview`}
             location={location?.section === 'preview' ? location : null} onClear={clearLocation} />
           <StorageHistory history={history} runs={retention?.runs} id={`${sectionId}-history`}
