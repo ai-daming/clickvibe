@@ -61,7 +61,8 @@ func exitConfig(server, runtime string) Config {
 // claim stay untouched.
 func TestExitReclaimRemovesOwnClaimImmediately(t *testing.T) {
 	runtime := t.TempDir()
-	mine := newClaimDir(t, runtime, hexClaim("abcd"))
+	myClaim := hexClaim("abcd")
+	mine := newClaimDir(t, runtime, myClaim)
 	other := newClaimDir(t, runtime, hexClaim("beef")) // another live team, lock held
 	otherLock, err := Lock(filepath.Join(other, "spool.lock"))
 	if err != nil {
@@ -70,13 +71,18 @@ func TestExitReclaimRemovesOwnClaimImmediately(t *testing.T) {
 	defer otherLock.Close()
 	stale := newClaimDir(t, runtime, hexClaim("feed")) // still inside the sweep grace window
 
+	// The claim directory must exist before the reclaim, so a pass is not
+	// vacuous: a wrong claim or path would otherwise skip all work silently.
+	if fi, err := os.Lstat(mine); err != nil || !fi.IsDir() {
+		t.Fatalf("the claim directory must exist before the exit reclaim: %v", err)
+	}
 	c := exitConfig("http://reclaim.invalid", runtime)
 	before := time.Now()
-	reclaimOwnClaim(c, mine)
+	reclaimOwnClaim(c, myClaim)
 	if time.Since(before) > 10*time.Second {
 		t.Fatalf("the exit reclaim must not wait for the grace period")
 	}
-	if _, err := os.Stat(filepath.Join(runtime, mine)); !os.IsNotExist(err) {
+	if _, err := os.Stat(mine); !os.IsNotExist(err) {
 		t.Fatalf("the finished claim must be reclaimed immediately, stat err: %v", err)
 	}
 	if _, err := os.Stat(other); err != nil {
@@ -414,6 +420,10 @@ func TestExitReclaimRefusesSymlinkedClaim(t *testing.T) {
 func TestOnceNormalExitReclaimsOwnClaim(t *testing.T) {
 	runtime := t.TempDir()
 	claim := hexClaim("7777")
+	// The run callback must actually execute on the claimed directory, so
+	// the reclaim after it is not vacuous.
+	ran := false
+	sawDir := false
 	c := Config{Server: "http://unused", Runtime: runtime, Capacity: 1,
 		Models: p.Models{Lead: []string{"x"}, Worker: []string{"x"}, Reviewer: []string{"x"}}}
 	j := p.Job{Claim: claim, Project: p.Project{Name: "once", Path: t.TempDir()}, Issue: p.Issue{ID: "1"}}
@@ -433,8 +443,24 @@ func TestOnceNormalExitReclaimsOwnClaim(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err := Serve(ctx, c, "tok", "unused-config-path", true, func(ctx context.Context, j p.Job, m p.Models, dir string, s p.Sink, _ ...team.RunOption) (p.Result, error) {
+		ran = true
+		if dir != filepath.Join(runtime, claim) {
+			t.Errorf("the callback must run on the claimed directory %q, got %q", filepath.Join(runtime, claim), dir)
+		}
+		// At callback time the claim workspace and its spool lock still
+		// exist; the reclaim happens only after the run returns cleanly.
+		if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+			t.Errorf("the claim workspace must exist while the run executes: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "spool.lock")); err != nil {
+			t.Errorf("the claim's spool lock must exist while the run executes: %v", err)
+		}
+		sawDir = true
 		return p.Result{Status: "no_changes"}, nil
 	})
+	if !ran || !sawDir {
+		t.Fatal("the run callback never executed; the reclaim check is vacuous")
+	}
 	if err != nil {
 		t.Fatalf("the once run must finish cleanly: %v", err)
 	}
