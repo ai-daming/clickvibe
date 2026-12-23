@@ -1,3 +1,4 @@
+import { useLayoutEffect, useRef, useState } from 'react'
 import type { Item } from '../api/types'
 import type { ApprovalProps } from './ApproveButton'
 import ApproveButton from './ApproveButton'
@@ -23,6 +24,13 @@ interface Props extends ApprovalProps {
   onOpenReview?: () => void
 }
 
+interface ApprovalCandidate {
+  project: string
+  issue: string
+  head: string
+  base: string
+}
+
 export default function DeliveryApprovalCard({ item, targetBranch, onOpenReview, ...approval }: Props) {
   const approving = item.status === 'approval'
   const head = typeof item.pr?.head === 'string' ? item.pr.head : ''
@@ -39,7 +47,35 @@ export default function DeliveryApprovalCard({ item, targetBranch, onOpenReview,
   const staleEvidence = approving && (headMismatch || baseMismatch)
   const prUrl = safePRUrl(item.pr)
   const approveProps = base ? { ...approval, base } : approval
-  const short = (value: string) => <code className="rounded bg-surface px-1">{value.slice(0, 12)}</code>
+  const shortText = (value: string) => value.slice(0, 12)
+  const short = (value: string) => <code className="rounded bg-surface px-1">{shortText(value)}</code>
+
+  // Remember the candidate the operator already saw for this issue. A poll
+  // that moves approval from A to B — even when only the baseline changed and
+  // B's evidence matches B — must prompt a re-read and fold the new details.
+  // The project and issue are part of the key so another project's same
+  // issue number starts fresh.
+  const [changedFrom, setChangedFrom] = useState<ApprovalCandidate | null>(null)
+  const lastApprovalCandidate = useRef<ApprovalCandidate | null>(null)
+  useLayoutEffect(() => {
+    if (!approving) {
+      setChangedFrom(null)
+      return
+    }
+    const current = { project: item.project, issue: item.issue.id, head, base }
+    const previous = lastApprovalCandidate.current
+    if (!previous || previous.project !== current.project || previous.issue !== current.issue) {
+      lastApprovalCandidate.current = current
+      setChangedFrom(null)
+      return
+    }
+    if (previous.head !== current.head || previous.base !== current.base) {
+      lastApprovalCandidate.current = current
+      setChangedFrom(previous)
+    }
+  }, [approving, item.project, item.issue.id, head, base])
+  const candidateSwitch = approving ? changedFrom : null
+  const showCandidateChanged = !!candidateSwitch || staleEvidence
   return (
     <section
       data-testid="delivery-approval-card"
@@ -54,14 +90,22 @@ export default function DeliveryApprovalCard({ item, targetBranch, onOpenReview,
       </div>
       <p className="text-inkMuted">
         项目 {item.project} · Issue #{item.issue.id} ·{' '}
-        <span data-testid="delivery-target-branch">目标分支 {branch || '暂不可用'}</span>
+        <span data-testid="delivery-target-branch" className="[overflow-wrap:anywhere]">目标分支 {branch || '暂不可用'}</span>
       </p>
       {head && (
         <p>候选 head：{short(head)}</p>
       )}
-      {staleEvidence && (
-        <p role="alert" data-testid="candidate-changed" className="whitespace-pre-wrap text-danger">
-          审批依据对应旧候选：候选 {short(evidenceHead || '未记录')} / 基线 {short(evidenceBase || '未记录')}，与当前候选 {short(head || '未记录')} / 基线 {short(base || '未记录')} 不一致。旧依据不适用于当前候选，请刷新后重新核对；当前候选的旧依据已隔离。
+      {showCandidateChanged && (
+        <p
+          role={staleEvidence ? 'alert' : 'status'}
+          data-testid="candidate-changed"
+          className="whitespace-pre-wrap text-danger [overflow-wrap:anywhere]"
+        >
+          {candidateSwitch && staleEvidence
+            ? `审批候选已更新：旧候选 ${shortText(candidateSwitch.head || '未记录')} / 基线 ${shortText(candidateSwitch.base || '未记录')} → 当前候选 ${shortText(head || '未记录')} / 基线 ${shortText(base || '未记录')}。当前审批依据对应旧候选：候选 ${shortText(evidenceHead || '未记录')} / 基线 ${shortText(evidenceBase || '未记录')}，与当前候选不一致。旧依据不适用于当前候选，请刷新后重新核对；当前候选的旧依据已隔离。`
+            : candidateSwitch
+              ? `审批候选已更新：旧候选 ${shortText(candidateSwitch.head || '未记录')} / 基线 ${shortText(candidateSwitch.base || '未记录')} → 当前候选 ${shortText(head || '未记录')} / 基线 ${shortText(base || '未记录')}。旧依据不适用于当前候选，请重新核对当前候选的审批依据后再批准。`
+              : `审批依据对应旧候选：候选 ${shortText(evidenceHead || '未记录')} / 基线 ${shortText(evidenceBase || '未记录')}，与当前候选 ${shortText(head || '未记录')} / 基线 ${shortText(base || '未记录')} 不一致。旧依据不适用于当前候选，请刷新后重新核对；当前候选的旧依据已隔离。`}
         </p>
       )}
       {approving && (
@@ -94,7 +138,7 @@ export default function DeliveryApprovalCard({ item, targetBranch, onOpenReview,
           )}
         </div>
       ) : (
-        <details className="mt-2">
+        <details key={`${item.project}:${item.issue.id}:${head}:${base}`} className="mt-2">
           <summary className="cursor-pointer text-xs text-accent">展开审批依据（变更统计、逐文件变更、保护路径、审查与 CI）</summary>
           <ApprovalEvidence approval={evidence} pr={item.pr} onOpenReview={onOpenReview} />
         </details>
