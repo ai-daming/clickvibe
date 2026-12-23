@@ -231,6 +231,21 @@ describe('#835 composer recipients and operation scope', () => {
     expect(screen.getByText('已开始复核')).toBeVisible()
   })
 
+  it('keeps a Lead reply that arrived before the original send was reconciled', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ ok: true })).mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    vi.stubGlobal('fetch', fetchMock)
+    const conv = makeConv({ issue_id: '42' })
+    const view = renderChat(conv, makeItem())
+    fireEvent.change(screen.getByLabelText('开发对话输入框'), { target: { value: '请确认进度' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    expect(await screen.findByTestId('intent-pending')).toBeVisible()
+    view.update({ ...conv, messages: [{ role: 'lead', text: '正在跑检查', at: '2026-06-21T00:00:00Z' }] })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    await vi.waitFor(() => expect(screen.getByLabelText('开发对话输入框')).toHaveValue(''))
+    expect(screen.getByText('正在跑检查')).toBeVisible()
+    expect(screen.queryByText(/等待 Lead 回复/)).not.toBeInTheDocument()
+  })
+
   it.each([['other', '42'], ['demo', '43']])('keeps late failures and attachments out of %s#%s', async (project, issue) => {
     let fail!: (reason: Error) => void
     const fetchMock = vi.fn(() => new Promise<Response>((_, reject) => { fail = reject }))

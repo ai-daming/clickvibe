@@ -201,6 +201,7 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
           text: trimmed,
           attachments: validRefs,
         }
+        let previousLeadReply: string | null = null
         if (devMode) {
           // Bound dev talk carries the request identity (same text +
           // attachments = same intent); the pre-binding intake talk
@@ -209,14 +210,18 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
           const talkIntent =
             retryTalk
               ? intent
-              : { requestId: newClientRef(), kind: 'talk' as const, scope, text: trimmed, refsJson, files }
+              : {
+                requestId: newClientRef(), kind: 'talk' as const, scope, text: trimmed, refsJson, files,
+                leadReceipt: activeLead ? leadReceipt : null,
+              }
           payload.request_id = talkIntent.requestId
+          previousLeadReply = talkIntent.leadReceipt
           setIntent(talkIntent)
         } else {
           payload.conversation_id = conv.id
         }
         await submitTalk(payload)
-        if (activeLead) setWaitingForLead(leadReceipt)
+        if (previousLeadReply !== null) setWaitingForLead(previousLeadReply)
       }
       setText('')
       // An unresolved reply only reconciles its original text. Files added
