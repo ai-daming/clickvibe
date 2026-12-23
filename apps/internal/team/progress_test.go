@@ -912,8 +912,9 @@ func TestProgressFinalizeBoundsAndRevocation(t *testing.T) {
 		// Real finalization entry: a genuine newDevProgress with a blocking
 		// save. Boundedness is timed on the finishProgress call itself — from
 		// just before invoking it until it returns — so waiting done before
-		// the cancellation cannot dilute the bound. The production cap of 5s
-		// still applies to the whole entry, and cancellation is confirmed.
+		// the cancellation cannot dilute the bound. This test uses a 150ms
+		// finalization timeout and a 150ms cancellation grace. The 5s check
+		// is an elapsed-time ceiling for the entry point.
 		tt := &team{session: "finalize-bounds", sink: sink}
 		mp := newDevProgress(t.Context(), tt, sink, repo, "expect")
 		defer mp.cancel()
