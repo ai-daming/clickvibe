@@ -46,6 +46,7 @@ func TestProtectedApprovalRework761(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				t.Cleanup(func() { drainReworkNotices761(t, s) })
 				ui, err := connector.New(s, connector.Config{DataDir: connectorDir, Feishu: connector.FeishuConfig{
 					BaseURL: feishu.url, AppID: "app", AppSecret: "secret", VerificationToken: "verify",
 					Project: pr.Name, AllowedUsers: []string{"ou_alice"}, Approvers: []string{"ou_alice"},
@@ -387,6 +388,23 @@ func drainReworkNotices761(t *testing.T, s *Server) {
 		case <-delivered:
 		case <-deadline:
 			t.Fatal("connector did not finish delivering notices")
+		}
+	}
+	// The callback also triggers persistence of the completion receipt.
+	// Wait for that write before the test cleans up its Git object store.
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		s.notifyMu.Lock()
+		progressPending := len(s.pendingProgress) != 0
+		s.notifyMu.Unlock()
+		if !progressPending && !pendingMarked(s, "demo/667") {
+			return
+		}
+		select {
+		case <-tick.C:
+		case <-deadline:
+			t.Fatal("Server did not settle notification or progress work")
 		}
 	}
 }
