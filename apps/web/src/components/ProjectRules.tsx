@@ -207,7 +207,7 @@ export default function ProjectRules({
     rows.push(['仓库', rules.repoText])
     rows.push(['目标分支', project.base || '未知'])
   }
-  rows.push(['实施说明', project.require_spec ? '需要提供' : '无需提供'])
+  rows.push(['实施说明', project.require_spec === true ? '需要提供' : project.require_spec === false ? '无需提供' : '未确认'])
 
   return (
     <section
