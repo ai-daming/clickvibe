@@ -14,5 +14,5 @@ func claudeScratch(argv []string) (string, error) {
 	if len(argv) == 0 || filepath.Base(argv[0]) != "claude" {
 		return "", nil
 	}
-	return os.MkdirTemp("/private/tmp", "cv-")
+	return os.MkdirTemp(claudeScratchRoot, "cv-")
 }

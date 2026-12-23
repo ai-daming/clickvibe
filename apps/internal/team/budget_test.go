@@ -112,7 +112,7 @@ func TestBudgetInterruptsLongMemberCall(t *testing.T) {
 // reads the clock at entry instead of at return), the run would halt right
 // after the answer instead of asking the next question.
 func TestBudgetExcludesRealHumanWait(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := waitFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/halt-wait"
