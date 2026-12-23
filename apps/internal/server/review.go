@@ -382,7 +382,7 @@ func appendRound(rounds []p.Review, r p.Review) []p.Review {
 // or evidence gap is still open, an unnumbered approval must not publish.
 // Consult conclusions never gate, so they cannot block a legacy delivery
 // either.
-func (s *Server) deliveredRound(d *decision, j p.Job, r p.Result) error {
+func (s *Server) deliveredRound(ctx context.Context, d *decision, j p.Job, r p.Result) error {
 	snap := len(j.Rounds)
 	v := r.Review
 	if v.Object != "" {
@@ -390,7 +390,7 @@ func (s *Server) deliveredRound(d *decision, j p.Job, r p.Result) error {
 	}
 	if v.Round > 0 {
 		if v.Round <= snap {
-			return s.verifyResume(j, *d, r)
+			return s.verifyResume(ctx, j, *d, r)
 		}
 		var prev *p.Review
 		for i := range d.Rounds {

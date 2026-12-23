@@ -123,3 +123,69 @@ func TestIssue806ExecutionFailureSummaryShortAndRedacted(t *testing.T) {
 		t.Fatalf("failure summary lost phase or cause: %q", got)
 	}
 }
+
+func TestIssue806ExecutionFailureSummarySanitizesExecutionSecrets(t *testing.T) {
+	runtime := "/home/agent/.local/clickvibe/runtime/" + strings.Repeat("ab", 24)
+	server := "https://runner.internal.example:8443"
+	claim := strings.Repeat("cd", 24)
+	token := "tok-issue806-merge-secret"
+	secret := "sk-issue806-merge-tail-secret"
+	longErr := fmt.Errorf("phase model-call: %s %s %s %s %s Authorization: Bearer %s workspace routing discovery timed out",
+		runtime, server, claim, token, strings.Repeat("padding ", 60), secret)
+	got := executionFailureSummary(longErr, runtime, server, claim, token)
+	if n := len([]rune(got)); n > 400 {
+		t.Fatalf("execution summary must stay within 400 runes, got %d: %q", n, got)
+	}
+	if strings.ContainsAny(got, "\r\n") {
+		t.Fatalf("execution summary must stay single-line: %q", got)
+	}
+	for _, want := range []string{"execution: ", "phase model-call:", "workspace routing discovery timed out"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("execution summary lost %q: %q", want, got)
+		}
+	}
+	for _, forbidden := range []string{runtime, server, claim, token, secret} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("execution summary leaked %q: %q", forbidden, got)
+		}
+	}
+}
+
+func TestIssue806ExecuteFailureSummarySanitizesRuntimeServerClaimToken(t *testing.T) {
+	const token = "tok-issue806-execute-secret"
+	claim := strings.Repeat("cd", 24)
+	runtime := t.TempDir()
+	var posted p.Result
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/exec/result" {
+			if err := json.NewDecoder(r.Body).Decode(&posted); err != nil {
+				t.Errorf("decode posted result: %v", err)
+			}
+		}
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer srv.Close()
+	longErr := fmt.Errorf("phase model-call: %s %s %s %s %s Authorization: Bearer sk-issue806-execute-tail workspace routing discovery timed out",
+		runtime, srv.URL, claim, token, strings.Repeat("padding ", 60))
+	err := Execute(context.Background(), Config{Server: srv.URL, Runtime: runtime}, token,
+		p.Job{Claim: claim, Project: p.Project{Name: "demo", Path: t.TempDir()}, Issue: p.Issue{ID: "806"}},
+		func(context.Context, p.Job, p.Models, string, p.Sink, ...team.RunOption) (p.Result, error) {
+			return p.Result{}, longErr
+		})
+	if err == nil {
+		t.Fatalf("failed run must surface its error")
+	}
+	if posted.Status != "failed" || posted.Summary == "" {
+		t.Fatalf("failed result was not archived/posted: %+v", posted)
+	}
+	for _, want := range []string{"execution: ", "phase model-call:", "workspace routing discovery timed out"} {
+		if !strings.Contains(posted.Summary, want) {
+			t.Fatalf("posted summary lost %q: %q", want, posted.Summary)
+		}
+	}
+	for _, forbidden := range []string{runtime, srv.URL, claim, token, "sk-issue806-execute-tail"} {
+		if strings.Contains(posted.Summary, forbidden) {
+			t.Fatalf("posted summary leaked %q: %q", forbidden, posted.Summary)
+		}
+	}
+}

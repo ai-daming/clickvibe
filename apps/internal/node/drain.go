@@ -25,46 +25,16 @@ func cleanFailure(msg, token string) string {
 // carry only the phase and the short actual cause; for any longer error the
 // summary keeps both ends — the failure phase at the head and the root cause
 // at the tail — inside the protocol diagnostic bound, so a long stderr log
-// can never push the real exit reason out of the user-visible result.
-func executionFailureSummary(err error, token string) string {
+// can never push the real exit reason out of the user-visible result. The
+// shared execution sanitization redacts claim paths, credentials and the
+// explicit runtime, server, claim and token secrets.
+func executionFailureSummary(err error, secrets ...string) string {
 	if err == nil {
 		return ""
 	}
 	const prefix = "execution: "
 	const budget = 400
-	msg := err.Error()
-	if token != "" {
-		msg = strings.ReplaceAll(msg, token, "[redacted]")
-	}
-	bodyBudget := budget - len([]rune(prefix))
-	tail := p.ExecutionDiagnosticText(msg, token)
-	if !strings.HasPrefix(tail, "…") {
-		r := []rune(tail)
-		if len(r) <= bodyBudget {
-			return prefix + tail
-		}
-		headBudget := bodyBudget / 3
-		tailBudget := bodyBudget - headBudget - 1
-		return prefix + string(r[:headBudget]) + "…" + string(r[len(r)-tailBudget:])
-	}
-	head := p.ExecutionDiagnosticText(p.Diagnostic(msg), token)
-	hr := []rune(strings.TrimSuffix(head, "…"))
-	tr := []rune(strings.TrimPrefix(tail, "…"))
-	headBudget := bodyBudget / 3
-	if headBudget > len(hr) {
-		headBudget = len(hr)
-	}
-	tailBudget := bodyBudget - headBudget - 1
-	if tailBudget > len(tr) {
-		tailBudget = len(tr)
-	}
-	if tailBudget <= 0 {
-		if len(tr) > bodyBudget {
-			tr = tr[len(tr)-bodyBudget:]
-		}
-		return prefix + string(tr)
-	}
-	return prefix + string(hr[:headBudget]) + "…" + string(tr[len(tr)-tailBudget:])
+	return prefix + p.ExecutionDiagnosticSummary(err.Error(), budget-len([]rune(prefix)), secrets...)
 }
 
 // validClaimName reports whether a runtime directory name is a claim this

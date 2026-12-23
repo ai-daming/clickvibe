@@ -506,7 +506,7 @@ func TestBreakpointPauseIndependentOfResidualWait(t *testing.T) {
 	d, _ := readDecision(ctx, pr, j.Issue.ID)
 	// A stale wait record, already due well past any budget: the shape a
 	// pre-#688 scan armed.
-	d.Wait = &extWait{Kind: "merge", First: s.now().Add(-24*time.Hour), Next: s.now().Add(-time.Hour), Count: 1}
+	d.Wait = &extWait{Kind: "merge", First: s.now().Add(-24 * time.Hour), Next: s.now().Add(-time.Hour), Count: 1}
 	if err := d.save(ctx, pr, j.Issue.ID); err != nil {
 		t.Fatal(err)
 	}

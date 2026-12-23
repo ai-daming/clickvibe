@@ -61,7 +61,7 @@ func (h *Handler) archiveRecords(w http.ResponseWriter, r *http.Request, user st
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	records, err := h.eng.archiveRecords(ctx, scope, kind, limit, q.Get("after"))
+	records, err := h.eng.archiveRecords(ctx, scope, kind, q.Get("key"), limit, q.Get("after"))
 	if err != nil {
 		writeErr(w, classifyArchiveErr(err))
 		return
@@ -86,7 +86,7 @@ func (h *Handler) archiveAttachment(w http.ResponseWriter, r *http.Request, user
 	ref := r.PathValue("ref")
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	records, err := h.eng.archiveRecords(ctx, scope, protocol.IntakeKindAttachment, 0, "")
+	records, err := h.eng.archiveRecords(ctx, scope, protocol.IntakeKindAttachment, "", 0, "")
 	if err != nil {
 		writeErr(w, classifyArchiveErr(err))
 		return

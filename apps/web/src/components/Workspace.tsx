@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { apiGet } from '../api/client'
 import type { ConvView, Item, ItemsResponse, Message, ProjectsResponse, TalkTurn } from '../api/types'
 import { normalizeConvView } from '../lib/derive'
-import type { FocusIssue } from './ops/contracts'
+import type { FocusIssue, OpsLocateTarget } from './ops/contracts'
 import Canvas from './Canvas'
 import ChatPane from './ChatPane'
 import ConversationList from './ConversationList'
@@ -24,13 +24,15 @@ import StartPage from './StartPage'
 interface WorkspaceProps {
   focusIssue?: FocusIssue | null
   onFocusConsumed?: () => void
+  /** Issue #646: forward the replay's cross-entry locates to the shell. */
+  onLocate?: (target: OpsLocateTarget) => void
 }
 
 function discussionConvId(project: string, issue: string): string {
   return `issue:${project}#${issue}`
 }
 
-export default function Workspace({ focusIssue, onFocusConsumed }: WorkspaceProps) {
+export default function Workspace({ focusIssue, onFocusConsumed, onLocate }: WorkspaceProps) {
   const [projects, setProjects] = useState<string[]>([])
   const [modelEnabled, setModelEnabled] = useState(true)
   const [convs, setConvs] = useState<ConvView[]>([])
@@ -409,6 +411,7 @@ export default function Workspace({ focusIssue, onFocusConsumed }: WorkspaceProp
             <Canvas
               conv={conv}
               item={selectedTurn}
+              onLocate={onLocate}
               {...approval}
             />
           </div>
