@@ -84,6 +84,9 @@ type decision struct {
 	Spec       string    `json:"spec,omitempty"`
 	SpecDigest string    `json:"spec_digest,omitempty"`
 	Delivery   *delivery `json:"delivery,omitempty"`
+	// HumanApprovals survives replacement of the candidate and queue slot.
+	// Each entry records a distinct, directly approved protected change.
+	HumanApprovals []humanApproval `json:"human_approvals,omitempty"`
 	// Handoff is the previous delivery round's verifiable context, handed to
 	// the next claim's Job. It informs the next Lead and Reviewer; it never
 	// authorizes anything.
@@ -152,6 +155,8 @@ func policy(pr p.Project) string {
 type delivery struct {
 	// Destination of the original approval if checks finish asynchronously.
 	ApprovalMessage string `json:",omitempty"`
+	// ApprovalReason explains why the verified candidate needs fresh human approval.
+	ApprovalReason string `json:",omitempty"`
 
 	// Issue is the issue this delivery belongs to. The decision ref is
 	// keyed by a one-way hash, so a scanned record maps back to its issue
@@ -175,9 +180,15 @@ type delivery struct {
 	// merge receipt keeps PreMerge unset, so it never replays a write.
 	PreMerge bool `json:",omitempty"`
 	// Manual records that this delivery required a human approval by
-	// project rule or protected path. A queue-synthesized head never
-	// inherits the approval of the old candidate when this is set.
+	// project rule or protected path, including when the matching
+	// protected change was already approved and inherited.
 	Manual bool `json:",omitempty"`
+	// GatePassed records that this exact head's hosted checks were read and
+	// satisfied by the candidate's own pre-approval gate. An approval-
+	// inherited candidate starts without it: its new head's first empty
+	// check snapshot must arm the normal wait, never pass as a re-read of
+	// an approved candidate that already judged its checks.
+	GatePassed bool `json:",omitempty"`
 	// FeedbackDigest identifies the human feedback the delivering round had
 	// verified as read: a queue re-park carries it into its slot, so the
 	// lane dispatch never silently marks later human comments as read.
@@ -188,6 +199,11 @@ type delivery struct {
 	// a handoff keeps it verbatim so the next claim sees what was judged.
 	IssueTitle string `json:",omitempty"`
 	IssueBody  string `json:",omitempty"`
+	// Approval is the evidence of the human approval that set Authorized:
+	// the exact head it bound to, the baseline it stood on and the approval
+	// credentials. A queue park carries it into the lane slot; cancel and
+	// any unauthorized park leave it empty.
+	Approval *approvalTrace `json:",omitempty"`
 	// Queue documents a merge queue's mechanical derivation of the merged
 	// candidate: the reviewed candidate it stands on and the synthesized
 	// candidate the checks re-ran on. It is a diagnosis, not an
@@ -203,6 +219,32 @@ type queueTrace struct {
 	OriginBase string
 	Synth      string
 	SynthBase  string
+	// ApprovalHead and ApprovalBase are the authoritative human approval
+	// the carried chain inherits from — the exact commit and baseline the
+	// human approved, kept verbatim through every further inherited
+	// synthesis so repeated advances stay bound to one human decision.
+	// They are distinct from the model-review Origin above, which names
+	// the reviewed candidate, not the approval. Legacy records without
+	// them still inherit through the origin or prior-synthesis bindings;
+	// anything unprovable fails closed.
+	ApprovalHead string `json:",omitempty"`
+	ApprovalBase string `json:",omitempty"`
+}
+
+// approvalTrace is the evidence of the original human approval a candidate
+// carries: the exact commit the approval bound to, the baseline that
+// candidate stood on (the comparison input for a later protected-path
+// re-verification), and the approval credentials — entry channel, actor and
+// request/message identifiers as the authenticated channel supplied them.
+// It is captured when the human approves. Reuse also requires proof of the
+// approved scope or the original queue derivation.
+type approvalTrace struct {
+	Head      string
+	Base      string
+	Source    string `json:",omitempty"`
+	Actor     string `json:",omitempty"`
+	RequestID string `json:",omitempty"`
+	MessageID string `json:",omitempty"`
 }
 
 // derivation presents the trace in the protocol's handoff form.
@@ -433,35 +475,77 @@ func (s *Server) checkDependencies(ctx context.Context, pr p.Project, refs []str
 	return nil
 }
 
-func protected(ctx context.Context, pr p.Project, base, head string) (bool, error) {
+// approvalRequirement judges whether the change from base to head falls
+// under a human-approval gate — the globally manual project rule, a
+// protected target branch, or a changed protected path. branchWide is true
+// when the gate covers the whole change (global manual or protected target
+// branch) rather than only the protected paths, so approval inheritance must
+// compare the whole tree delta there. Malformed protected patterns and
+// unreadable diffs are returned to the caller, never swallowed.
+func approvalRequirement(ctx context.Context, pr p.Project, base, head string) (needs, branchWide bool, err error) {
+	if wide, err := branchApprovalRequirement(pr); wide || err != nil {
+		return true, wide, err
+	}
+	if len(pr.ProtectedPaths) == 0 {
+		return false, false, nil
+	}
+	if e := validateProtectedPaths(pr); e != nil {
+		return true, false, e
+	}
+	paths, e := git(ctx, pr.Path, nil, "diff", "--no-renames", "--name-only", "-z", base, head, "--")
+	if e != nil {
+		return true, false, e
+	}
+	for _, name := range strings.Split(paths, "\x00") {
+		if hit, e := protectedPathHit(pr, name); e != nil || hit {
+			return true, false, e
+		}
+	}
+	return false, false, nil
+}
+
+func branchApprovalRequirement(pr p.Project) (bool, error) {
 	if pr.Manual {
 		return true, nil
 	}
 	for _, v := range pr.ProtectedBranches {
-		if ok, e := filepath.Match(v, pr.Base); e != nil || ok {
-			return ok, e
+		if _, e := filepath.Match(v, ""); e != nil {
+			return true, e
 		}
 	}
-	if len(pr.ProtectedPaths) == 0 {
-		return false, nil
+	for _, v := range pr.ProtectedBranches {
+		if ok, _ := filepath.Match(v, pr.Base); ok {
+			return true, nil
+		}
 	}
-	paths, e := git(ctx, pr.Path, nil, "diff", "--no-renames", "--name-only", "-z", base, head, "--")
-	if e != nil {
-		return false, e
+	return false, nil
+}
+
+// validateProtectedPaths rejects malformed protected-path patterns before
+// any comparison can swallow them as a non-match.
+func validateProtectedPaths(pr p.Project) error {
+	for _, v := range pr.ProtectedPaths {
+		if _, e := filepath.Match(v, ""); e != nil {
+			return e
+		}
 	}
-	for _, name := range strings.Split(paths, "\x00") {
-		for _, v := range pr.ProtectedPaths {
-			prefix := strings.TrimSuffix(strings.TrimSuffix(v, "/**"), "/")
-			if ok, e := filepath.Match(v, name); e != nil || ok || strings.HasPrefix(name, prefix+"/") || name == prefix {
-				return true, e
-			}
+	return nil
+}
+
+// protectedPathHit reports whether one changed path hits a protected-path
+// pattern; a malformed pattern counts as a hit with its error.
+func protectedPathHit(pr p.Project, name string) (bool, error) {
+	for _, v := range pr.ProtectedPaths {
+		prefix := strings.TrimSuffix(strings.TrimSuffix(v, "/**"), "/")
+		if ok, e := filepath.Match(v, name); e != nil || ok || strings.HasPrefix(name, prefix+"/") || name == prefix {
+			return true, e
 		}
 	}
 	return false, nil
 }
 func verify(ctx context.Context, pr p.Project, head, base string) error {
 	for _, sha := range []string{head, base} {
-		if b, e := hex.DecodeString(sha); e != nil || (len(b) != 20 && len(b) != 32) {
+		if !validCandidateRevision(sha) {
 			return errors.New("invalid candidate revision")
 		}
 	}
@@ -472,6 +556,11 @@ func verify(ctx context.Context, pr p.Project, head, base string) error {
 		return errors.New("candidate has no new commits")
 	}
 	return nil
+}
+
+func validCandidateRevision(sha string) bool {
+	b, err := hex.DecodeString(sha)
+	return err == nil && (len(b) == 20 || len(b) == 32)
 }
 
 func verifyObject(ctx context.Context, dir, sha string) error {

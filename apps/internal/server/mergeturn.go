@@ -612,15 +612,10 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 	if err := laneReviewBasis(&d); err != nil {
 		return errors.Join(s.queueWithdraw(ctx, pr, fresh, &d, err.Error()), s.release(key, fresh, &d))
 	}
-	// Accept: bind the delivery to the exact synthesized head and re-enter
-	// the normal chain — publish, approval hold, merge. The recorded review
-	// stays the original round with its original binding; the derivation is
-	// documented in the queue trace, and the protected-path/manual decision
-	// is re-judged for the synthesized head. No approval is inherited.
-	needsApproval, err := protected(ctx, candidate, base, r.Head)
-	if err != nil {
-		return err
-	}
+	// Apply the current human gate after proving an unchanged reviewed
+	// patch on the new baseline. The staged repository can already read
+	// the synthesized head and its parents before the pack is promoted.
+	judgment := judgeHumanApproval(ctx, candidate, &d, base, r.Head, slot)
 	spec := ""
 	if d.Spec != "" && d.SpecDigest == slot.Digest {
 		spec = d.Spec
@@ -648,7 +643,8 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 		Policy: slot.Policy, Review: slot.Review,
 		PR:       p.PR{Branch: slot.Branch, Head: r.Head, Base: base},
 		Evidence: r.Evidence, Spec: spec, Summary: slot.Summary,
-		Pending: "publish", Authorized: !needsApproval, Manual: needsApproval,
+		Pending: "publish", Authorized: !judgment.NeedsApproval, Manual: judgment.NeedsApproval || judgment.Inherited != nil,
+		Approval: judgment.Inherited, ApprovalReason: judgment.Reason,
 		IssueTitle: slot.Title, IssueBody: slot.Body,
 		FeedbackDigest: slot.FeedbackDigest,
 	}
@@ -660,9 +656,16 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 		origin, originBase = slot.Queue.Origin, slot.Queue.OriginBase
 	}
 	x.Queue = &queueTrace{Origin: origin, OriginBase: originBase, Synth: r.Head, SynthBase: base}
+	if inherited := judgment.Inherited; inherited != nil {
+		// The chain carries the authoritative approval provenance — the
+		// exact human-approved commit and its baseline — separately from
+		// the model-review origin, so every further inherited synthesis
+		// stays bound to the same single human decision.
+		x.Queue.ApprovalHead, x.Queue.ApprovalBase = inherited.Head, inherited.Base
+	}
 	d.resetQueueFailures()
 	d.Delivery = x
-	if needsApproval {
+	if judgment.NeedsApproval {
 		// The synthesized head waits for a fresh approval outside the lane:
 		// a human gate never holds the position.
 		laneClear(&d)
@@ -671,6 +674,7 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 	if err := d.save(ctx, pr, i.ID); err != nil {
 		return err
 	}
+	s.auditApprovalJudgment(pr, fresh, &d, "queue", judgment)
 	defer s.release(key, fresh, &d)
 	// The same idempotent publish path the fresh delivery uses: its
 	// pre-write waits, its receipt reads and its base-drift parking are
