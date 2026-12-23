@@ -254,11 +254,33 @@ func TestApprovalGateStaleIssueNeverReachesApproval(t *testing.T) {
 	}
 }
 
-// The synthesized merge-queue candidate takes the same gate: a manual
-// candidate waits for the hosted CI before its fresh approval, and the
-// approval of the exact synthesized head merges.
-func TestQueueManualSynthesisAlsoWaitsForCIPass(t *testing.T) {
-	s, f, pr, _ := setup(t, true)
+// When a synthesis needs human approval, hosted CI must pass before the
+// Server requests approval of the exact synthesized head.
+func TestQueueSynthesisAlsoWaitsForCIPass(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		manual bool
+	}{
+		{name: "whole change", manual: true},
+		{name: "protected path"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testQueueSynthesisApprovalGate(t, tc.manual)
+		})
+	}
+}
+
+func testQueueSynthesisApprovalGate(t *testing.T, manual bool) {
+	t.Helper()
+	s, f, pr, root := setup(t, manual)
+	if !manual {
+		pr.ProtectedPaths = []string{"one.txt"}
+		var err error
+		s, err = New(root, []p.Project{pr}, map[string]p.Host{pr.Name: f}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	gate(t, s, f)
 	candidateFile(t, pr, "one.txt", "one")
 	j, r := readyFor(t, s, "opaque", "one.txt")
@@ -291,6 +313,10 @@ func TestQueueManualSynthesisAlsoWaitsForCIPass(t *testing.T) {
 	}
 	if d, _ = readDecision(ctx, pr, "opaque"); d.Hold != "approval" || d.Wait != nil {
 		t.Fatalf("the pass opens the approval hold for the synthesized head: %+v", d)
+	}
+	it, err := s.Item(ctx, pr.Name, j.Issue.ID)
+	if err != nil || it.Status != "approval" || !strings.Contains(it.Detail, "批准凭据") {
+		t.Fatalf("the hold must expose the missing approval evidence after CI passes: %+v %v", it, err)
 	}
 	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: "opaque", Head: syn}); err != nil {
 		t.Fatal(err)

@@ -18,11 +18,17 @@ import (
 )
 
 type fixture struct {
-	comments                map[string][]p.Comment
-	commentErr              error
-	issues                  []p.Issue
-	base                    string
-	pr                      p.PR
+	comments   map[string][]p.Comment
+	commentErr error
+	issues     []p.Issue
+	base       string
+	pr         p.PR
+	// prOwner names the issue whose Publish produced f.pr, and prs keeps
+	// every issue's published PR: a host lookup is keyed by the issue, so
+	// one issue's PR can never leak into another's merge checks when two
+	// candidates rest in the lane at once.
+	prOwner                 string
+	prs                     map[string]p.PR
 	publishedIssue          p.Issue // issue payload the last Publish received
 	merges, records, closes int
 	loseAck, failMerge      bool
@@ -79,25 +85,53 @@ func (f *fixture) FindCreate(_ context.Context, requestID string) (p.Issue, bool
 	return p.Issue{}, false, nil
 }
 func (f *fixture) Base(context.Context) (string, error) { return f.base, nil }
-func (f *fixture) Lookup(context.Context, string, string) (p.PR, error) {
+func (f *fixture) Lookup(_ context.Context, id string, _ string) (p.PR, error) {
 	if f.failLookupOnceMerged && f.pr.Merged {
 		f.failLookupOnceMerged = false
 		return p.PR{}, errors.New("lookup lost")
+	}
+	// The fixture's single mutable slot is the current truth for the issue
+	// that published last (or, before any publish, the only truth there
+	// is); other issues read the PR their own publish recorded, and an
+	// issue that never published has no PR at all.
+	if f.prOwner == "" {
+		return f.pr, nil
+	}
+	if id != f.prOwner {
+		if p, ok := f.prs[id]; ok {
+			return p, nil
+		}
+		return p.PR{}, nil
 	}
 	return f.pr, nil
 }
 func (f *fixture) Publish(_ context.Context, i p.Issue, b, h, a, s string) (p.PR, error) {
 	f.publishedIssue = i
 	f.pr = p.PR{ID: "pr", Head: h, Base: a, Branch: b}
-	return f.pr, nil
+	f.prOwner = i.ID
+	if f.prs == nil {
+		f.prs = make(map[string]p.PR)
+	}
+	f.prs[i.ID] = f.pr
+	return f.prs[i.ID], nil
 }
 func (f *fixture) RecordReview(context.Context, p.PR, p.Review) error { f.records++; return nil }
-func (f *fixture) Merge(context.Context, p.PR) error {
+func (f *fixture) Merge(_ context.Context, x p.PR) error {
 	f.merges++
 	if f.failMerge {
 		return errors.New("merge unknown")
 	}
-	f.pr.Merged = true
+	if f.prs != nil {
+		for id, p := range f.prs {
+			if p.Head == x.Head && p.ID == x.ID {
+				p.Merged = true
+				f.prs[id] = p
+			}
+		}
+	}
+	if f.pr.ID == x.ID && f.pr.Head == x.Head {
+		f.pr.Merged = true
+	}
 	if f.loseAck {
 		return errors.New("response lost")
 	}

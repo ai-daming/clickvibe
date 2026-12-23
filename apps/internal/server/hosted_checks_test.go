@@ -13,10 +13,14 @@ type observingHost struct {
 	*fixture
 	reads       []bool
 	interrupted bool
+	verdict     string
 }
 
 func (h *observingHost) CIVerdict(_ context.Context, pr p.PR) error {
 	h.reads = append(h.reads, pr.CIRecheck)
+	if h.verdict != "" {
+		return checkError(h.verdict)
+	}
 	if h.interrupted {
 		return checkError("interrupted")
 	}

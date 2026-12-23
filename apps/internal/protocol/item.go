@@ -83,7 +83,7 @@ func (it Item) description() string {
 		msg = "状态暂时无法确认。"
 	}
 	switch it.Status {
-	case "blocked", "needs_input", "paused", "cancelled", "available", "queue":
+	case "approval", "blocked", "needs_input", "paused", "cancelled", "available", "queue":
 		if detail := strings.TrimSpace(Diagnostic(it.Detail)); detail != "" {
 			// An automatic wait shows the common transient causes as the
 			// short Chinese summary while keeping the wait line's head —
