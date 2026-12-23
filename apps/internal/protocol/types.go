@@ -290,7 +290,13 @@ type Job struct {
 	// independent judgment; it never authorizes anything.
 	Rounds   []Review `json:"rounds,omitempty"`
 	Feedback string   `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
-	Board    bool     `json:"board"`
+	// FeedbackHuman is the claim-time digest of the thread's human feedback,
+	// persisted with the lease so a failed round can tell its own progress
+	// conversation apart from late user feedback after a restart. It is a
+	// digest, never the raw transcript — the full Feedback stays the Team's
+	// to read. Ready and wait results keep comparing the full transcript.
+	FeedbackHuman string `json:"feedback_human,omitempty"`
+	Board         bool   `json:"board"`
 }
 
 // Handoff carries one finished delivery round's facts to the next claim.
