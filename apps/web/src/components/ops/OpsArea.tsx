@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type ComponentType } from 'react'
 import { apiGet } from '../../api/client'
 import type { ProjectsResponse } from '../../api/types'
+import type { LogLocate, UsageLocate } from './locate'
 import {
   OPS_SUBVIEWS,
+  type OpsLocateTarget,
   type OpsSubview,
   type OpsViewProps,
 } from './contracts'
@@ -11,14 +13,19 @@ import OpsOverview from './OpsOverview'
 import OpsPosts from './OpsPosts'
 import OpsRuntime from './OpsRuntime'
 import OpsStorage from './OpsStorage'
+import OpsUsage from './OpsUsage'
 
 // OpsArea is the shell of the 运维与观察 half of the console. It owns the
 // sub-tab navigation and the shared project filter, fetches the project
 // list once for all subviews, and renders the designated subview
-// component. The five subviews are placeholders in this wave (issue #628
-// upstream split); their data wiring lands in the downstream waves, but
-// the props contract (OpsViewProps) and the workspace jump
-// (onOpenIssue) are already fixed here.
+// component. Issue #646 adds the cross-entry locate wiring: OpsArea is
+// the SINGLE resolver of OpsLocateTarget — a collab target opens the
+// specified issue's replay (closed issues included) on the logs subview's
+// inline CollabView, a logs/usage target switches the subview and hands
+// over the locate. A manual tab or project switch clears the previous
+// locate/replay so it cannot revive, and remounts consume the delivered
+// target exactly once — one navigation, one query. Props contract
+// (OpsViewProps) and the workspace jump (onOpenIssue) are fixed here.
 
 const VIEWS: Record<OpsSubview, ComponentType<OpsViewProps>> = {
   overview: OpsOverview,
@@ -26,18 +33,55 @@ const VIEWS: Record<OpsSubview, ComponentType<OpsViewProps>> = {
   posts: OpsPosts,
   logs: OpsLogs,
   storage: OpsStorage,
+  usage: OpsUsage,
 }
 
 export default function OpsArea({
   onOpenIssue,
+  entry,
+  onEntryConsumed,
 }: {
   onOpenIssue: (project: string, issue: string) => void
+  /**
+   * Incoming cross-half locate (issue #646), nonce-stamped by App so the
+   * same target can be re-fired. Resolved exactly once per nonce.
+   */
+  entry?: { target: OpsLocateTarget; nonce: number } | null
+  /**
+   * Called once the delivered entry has been consumed, so App can drop it:
+   * the entry belongs to this mount only. Without this, leaving the ops
+   * half and re-entering manually would replay the old target and re-fire
+   * its query.
+   */
+  onEntryConsumed?: () => void
 }) {
-  const [subview, setSubview] = useState<OpsSubview>('overview')
+  // The first entry is folded into the initial state so the target subview
+  // is the first thing ever mounted — no placeholder subview flashes or
+  // fetches on the way to the requested one.
+  const first = entry?.target
+  const [subview, setSubview] = useState<OpsSubview>(() =>
+    first ? (first.view === 'collab' ? 'logs' : first.view) : 'overview',
+  )
   const [projects, setProjects] = useState<string[]>([])
-  const [project, setProject] = useState('')
+  const [project, setProject] = useState(() =>
+    first ? (first.view === 'collab' ? first.project : first.locate.project ?? '') : '',
+  )
+  const [locate, setLocate] = useState<LogLocate | UsageLocate | null>(() =>
+    first && first.view !== 'collab' ? first.locate : null,
+  )
+  const [collab, setCollab] = useState<{ project: string; issue: string } | null>(() =>
+    first?.view === 'collab' ? { project: first.project, issue: first.issue } : null,
+  )
+  const [navKey, setNavKey] = useState(first ? 1 : 0)
+  const [appliedNonce, setAppliedNonce] = useState(entry?.nonce ?? 0)
   const [error, setError] = useState<string | null>(null)
   const gen = useRef(0)
+
+  // The delivered entry belongs to this mount: report it consumed so App
+  // clears it and a later manual re-entry cannot replay an old target.
+  useEffect(() => {
+    if (entry) onEntryConsumed?.()
+  }, [entry, onEntryConsumed])
 
   useEffect(() => {
     const mine = ++gen.current
@@ -56,9 +100,66 @@ export default function OpsArea({
     }
   }, [])
 
-  const onProjectChange = useCallback((p: string) => setProject(p), [])
+  const onProjectChange = useCallback((p: string) => {
+    setProject(p)
+    // A shared-project change invalidates the previous locate and a replay
+    // opened for another project; clearing without a navKey bump keeps the
+    // subview mounted — one state flip, no refetch and no revived locate.
+    setLocate(null)
+    setCollab(null)
+  }, [])
 
-  const props: OpsViewProps = { projects, project, onProjectChange, onOpenIssue }
+  // Single resolver of cross-entry locates: a collab target opens the
+  // specified issue's replay through the logs subview's inline CollabView
+  // (closed historical issues included), a logs or usage target switches
+  // the subview and delivers the locate. Views never import each other;
+  // recursion is structurally impossible.
+  const applyTarget = useCallback((target: OpsLocateTarget) => {
+    if (target.view === 'collab') {
+      setCollab({ project: target.project, issue: target.issue })
+      setLocate(null)
+      setSubview('logs')
+      if (target.project) setProject(target.project)
+    } else {
+      setCollab(null)
+      setLocate(target.locate)
+      setSubview(target.view)
+      if (target.locate.project) setProject(target.locate.project)
+    }
+    // Remount the target view so a mount-time initialLocate / initialCollab
+    // is consumed exactly once — one navigation, one query, never two.
+    setNavKey((k) => k + 1)
+  }, [])
+
+  // Resolve a fresh entry while already mounted (React's "adjust state"
+  // pattern): the target subview replaces the current one in the same
+  // render pass, so nothing else ever mounts in between.
+  if (entry && entry.nonce !== appliedNonce) {
+    setAppliedNonce(entry.nonce)
+    applyTarget(entry.target)
+  }
+
+  // Manual tab switch: a fresh mount of the destination subview, with the
+  // previous locate and replay cleared so the old targeting cannot revive.
+  const selectSubview = useCallback((t: OpsSubview) => {
+    setSubview((cur) => {
+      if (cur !== t) {
+        setLocate(null)
+        setCollab(null)
+      }
+      return t
+    })
+  }, [])
+
+  const props: OpsViewProps = {
+    projects,
+    project,
+    onProjectChange,
+    onOpenIssue,
+    onLocate: applyTarget,
+    initialLocate: locate,
+    initialCollab: collab,
+  }
   const View = VIEWS[subview]
 
   return (
@@ -70,7 +171,7 @@ export default function OpsArea({
             role="tab"
             type="button"
             aria-selected={subview === t.id}
-            onClick={() => setSubview(t.id)}
+            onClick={() => selectSubview(t.id)}
             className={
               subview === t.id
                 ? 'rounded-md bg-accent px-3 py-1 text-sm text-white'
@@ -87,7 +188,7 @@ export default function OpsArea({
         </div>
       )}
       <div className="mt-4">
-        <View {...props} />
+        <View key={navKey} {...props} />
       </div>
     </section>
   )
