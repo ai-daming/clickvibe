@@ -247,24 +247,45 @@ func devProgressAbsent(t *testing.T, pr p.Project, issueID string) {
 	}
 }
 
-// devProgressSources asserts the recorded contribution sources are exactly
-// the candidate's own commits on top of the recorded base (at least one,
-// full OIDs, at most 32) and that the candidate descends from that base.
+// devProgressSources asserts the recorded contribution sources carry this
+// round's real contributions: at least one and at most
+// protocol.ProgressMaxSources entries, each a unique full OID and an
+// ancestor of the candidate, and every one of this round's worker commits
+// (the non-merge "task: worker" commits between the recorded base and the
+// candidate) included. Sources are not required to equal the whole
+// base..candidate range: commits the candidate may have picked up from a
+// historical PR or the Lead's alignment merge are not forced into the
+// list, and a contribution range wider than the bound is the producer's
+// truncation, not an error.
 func devProgressSources(t *testing.T, pr p.Project, base, candidate string, sources []string) {
 	t.Helper()
 	if _, err := gitE(t, pr.Path, "merge-base", "--is-ancestor", base, candidate); err != nil {
 		t.Fatalf("candidate %s does not descend from recorded base %s: %v", candidate, base, err)
 	}
-	want := strings.Fields(git(t, pr.Path, "rev-list", base+".."+candidate))
-	if len(want) == 0 || len(want) > 32 {
-		t.Fatalf("contribution range %s..%s has %d commits, outside the 1..32 bound", base, candidate, len(want))
+	if len(sources) == 0 || len(sources) > p.ProgressMaxSources {
+		t.Fatalf("progress has %d sources, outside the 1..%d bound", len(sources), p.ProgressMaxSources)
 	}
-	if len(sources) != len(want) {
-		t.Fatalf("progress sources %v, want the %d contribution commits %v", sources, len(want), want)
+	seen := make(map[string]bool, len(sources))
+	for _, s := range sources {
+		if !p.GitOID(s) {
+			t.Fatalf("progress source %q is not a full commit OID", s)
+		}
+		if seen[s] {
+			t.Fatalf("progress source %s is recorded twice", s)
+		}
+		seen[s] = true
+		if _, err := gitE(t, pr.Path, "merge-base", "--is-ancestor", s, candidate); err != nil {
+			t.Fatalf("progress source %s is not an ancestor of candidate %s: %v", s, candidate, err)
+		}
 	}
-	for i, oid := range want {
-		if sources[i] != oid {
-			t.Fatalf("progress source[%d] = %s, want %s; all: %v", i, sources[i], oid, sources)
+	round := strings.Fields(git(t, pr.Path, "rev-list", "--no-merges", "--fixed-strings",
+		"--grep", "task: worker", base+".."+candidate))
+	if len(round) == 0 {
+		t.Fatalf("no worker commits between recorded base %s and candidate %s", base, candidate)
+	}
+	for _, c := range round {
+		if !seen[c] {
+			t.Fatalf("this round's worker commit %s is missing from the progress sources %v", c, sources)
 		}
 	}
 }
@@ -332,8 +353,10 @@ if [ -f "$TMPDIR/assigned" ]; then
   if [ -f "$TMPDIR/waited" ]; then
     call '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cv_integrate","arguments":{}}}' || exit 24
     git rev-parse HEAD > "$TMPDIR/integrated" || exit 24
-    echo 'fixture interrupted after integration' >&2
-    exit 25
+    # End the turn normally so cv_integrate and its progress save actually
+    # complete; the interruption is simulated only on the next turn.
+    call '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"cv_wait","arguments":{}}}'
+    exit $?
   fi
   touch "$TMPDIR/waited"
   call '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cv_wait","arguments":{}}}'
@@ -733,8 +756,20 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	leadPre2 := `
 call() { curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "$1" "$CLICKVIBE_MCP" >/dev/null || exit 23; }
 if [ -f "$TMPDIR/assigned" ]; then
-  test "$(cat feature.txt)" = integrated-docs || exit 26
-  call '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_review","arguments":{"summary":"review the documented feature"}}}'
+  if [ -f "$TMPDIR/reviewed" ]; then
+    # cv_review already returned and the delivery went through; stay idle.
+    call '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cv_wait","arguments":{}}}'
+    exit $?
+  fi
+  if [ -f "$TMPDIR/waited" ]; then
+    # Only after cv_wait returned does the worker's integrated-docs exist.
+    test "$(cat feature.txt)" = integrated-docs || exit 26
+    touch "$TMPDIR/reviewed"
+    call '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_review","arguments":{"summary":"review the documented feature"}}}'
+    exit $?
+  fi
+  touch "$TMPDIR/waited"
+  call '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cv_wait","arguments":{}}}'
   exit $?
 fi
 # The workspace must have resumed from the saved candidate before any of
@@ -742,6 +777,7 @@ fi
 test "$(cat feature.txt)" = integrated || exit 26
 touch "$TMPDIR/assigned"
 call '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_assign","arguments":{"assignments":[{"id":"worker","task":"add the docs"}],"spec":"resume"}}}'
+exit $?
 `
 	models2 := reviewRunnerModels(t, bin2, leadPre2, "printf integrated-docs > feature.txt\n", approvedSummary)
 	newCap := &reviewJobCapture{}
