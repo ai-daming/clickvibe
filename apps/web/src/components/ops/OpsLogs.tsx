@@ -453,7 +453,7 @@ export default function OpsLogs({
                 ['commit', 'Commit', ''],
                 ['candidate', '候选 SHA', ''],
                 ['digest', '原件 digest', ''],
-                ['delegation', '尝试 (delegation)', ''],
+                ['delegation', '派工轮次 (delegation)', ''],
                 ['messageId', '消息 ID', ''],
                 ['q', '正文搜索', '需配合工单号或项目范围'],
               ] as [keyof LogFilters, string, string][]

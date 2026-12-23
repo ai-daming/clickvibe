@@ -344,6 +344,7 @@ describe('OpsLogs index path and pagination (issue #646)', () => {
     await user.type(screen.getByLabelText('日志模型筛选'), 'model-x')
     await user.type(screen.getByLabelText('日志供应商筛选'), 'prov-1')
     await user.type(screen.getByLabelText('日志候选 SHA筛选'), 'c'.repeat(64))
+    await user.type(screen.getByLabelText('日志派工轮次 (delegation)筛选'), '3')
     await user.type(screen.getByLabelText('日志正文搜索筛选'), '原文片段')
     await user.click(screen.getByRole('button', { name: '查询日志' }))
 
@@ -357,6 +358,8 @@ describe('OpsLogs index path and pagination (issue #646)', () => {
     expect(last[0]).toContain('model=model-x')
     expect(last[0]).toContain('provider=prov-1')
     expect(last[0]).toContain('candidate=' + 'c'.repeat(64))
+    // The label reads 派工轮次; filling it still queries the delegation key.
+    expect(last[0]).toContain('delegation=3')
     expect(last[0]).toContain('q=')
     expect(last[1]?.cache).toBe('no-store')
     // The partial result never pretends to be complete.
