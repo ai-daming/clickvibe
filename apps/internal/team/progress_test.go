@@ -880,19 +880,13 @@ func TestProgressFinalizeBoundsAndRevocation(t *testing.T) {
 		job.Branch = "clickvibe/progress-finalize-timeout"
 		job.Digest = "digest-finalize-timeout"
 		canceled := make(chan struct{})
-		var canceledAt time.Time
 		sink := &progressSink{memSink: &memSink{repo: repo}}
 		sink.onSave = func(ctx context.Context, repo string, meta p.ProgressCommitMeta, expect string) error {
 			<-ctx.Done()
-			canceledAt = time.Now()
 			close(canceled)
 			return ctx.Err()
 		}
-		// Controlled pre-finalize delay on the first Lead attempt: dispatch,
-		// Git work and model turns before the save must never leak into the
-		// boundedness assertion below, which times only the finalization
-		// window (from the pending save's cancellation to Run returning).
-		lead := fakeModelIn(t, bin, "lead", `[ "$n" -le 1 ] && sleep 2; if [ "$n" -gt 3 ]; then echo 'original finalization failure' >&2; exit 1; fi`, []string{
+		lead := fakeModelIn(t, bin, "lead", `if [ "$n" -gt 3 ]; then echo 'original finalization failure' >&2; exit 1; fi`, []string{
 			`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"add feature"}]}}`,
 			`{"name":"cv_wait","arguments":{}}`,
 			`{"name":"cv_integrate","arguments":{"integrate":["dev"]}}`,
@@ -904,21 +898,50 @@ func TestProgressFinalizeBoundsAndRevocation(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "original finalization failure") {
 			t.Fatalf("original cause must survive finalization timeout: %v %+v", err, res)
 		}
-		// The finalization wait itself is what must be bounded: the pending
-		// save is cancelled by finishProgress, and the run must return shortly
-		// afterwards (diagnostic note, cancel grace and cleanup), regardless
-		// of how long the earlier phases took. Keep the original 5s bound.
+		// At Run return the timed-out save must already be cancelled, and the
+		// original failure plus the bounded diagnostic must survive.
 		select {
 		case <-canceled:
-		case <-time.After(5 * time.Second):
+		default:
 			t.Fatal("timed-out save was not cancelled")
-		}
-		elapsed := time.Since(canceledAt)
-		if elapsed > 5*time.Second {
-			t.Fatalf("finalization was not bounded: %v", elapsed)
 		}
 		if !sink.hasEvent("note", "finalization timed out") || sink.hasEvent("note", "progress saved") {
 			t.Fatalf("timed-out finalization must log bounded diagnostic without claiming saved: %v", sink.kinds())
+		}
+		// Real finalization entry: a genuine newDevProgress with a blocking
+		// save. Boundedness is timed on the finishProgress call itself — from
+		// just before invoking it until it returns — so waiting done before
+		// the cancellation cannot dilute the bound. The production cap of 5s
+		// still applies to the whole entry, and cancellation is confirmed.
+		tt := &team{session: "finalize-bounds", sink: sink}
+		mp := newDevProgress(t.Context(), tt, sink, repo, "expect")
+		defer mp.cancel()
+		tt.progress = mp
+		entered := make(chan struct{})
+		uncancelled := make(chan struct{})
+		once := new(sync.Once)
+		cancelOnce := new(sync.Once)
+		sink.onSave = func(ctx context.Context, repo string, meta p.ProgressCommitMeta, expect string) error {
+			once.Do(func() { close(entered) })
+			<-ctx.Done()
+			cancelOnce.Do(func() { close(uncancelled) })
+			return ctx.Err()
+		}
+		mp.request(p.ProgressCommitMeta{})
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("progress save never started")
+		}
+		start := time.Now()
+		tt.finishProgress(true)
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Fatalf("finalization was not bounded: %v", elapsed)
+		}
+		select {
+		case <-uncancelled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed-out save was not cancelled by the real finalization entry")
 		}
 	})
 	t.Run("revoked claim cancels pending save", func(t *testing.T) {
