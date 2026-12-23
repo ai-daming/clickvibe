@@ -112,6 +112,9 @@ func TestApprovalGateWaitsForCIPassBeforeApproval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if it.Approval != nil {
+		t.Fatalf("pending hosted checks exposed approval context: %+v", it.Approval)
+	}
 	if reply := it.Reply(); !strings.Contains(reply, "人工审批") || strings.Contains(reply, "自动合入") || strings.Contains(reply, "复检") || strings.Count(reply, "正在等待 CI 检查完成") != 1 {
 		t.Fatalf("the rendered gate wait keeps the approval wording once: %q", reply)
 	}
@@ -148,6 +151,12 @@ func TestApprovalGateWaitsForCIPassBeforeApproval(t *testing.T) {
 	d, _ = readDecision(ctx, pr, j.Issue.ID)
 	if d.Hold != "approval" || d.Wait != nil || d.Delivery.Pending != "" {
 		t.Fatalf("the CI pass opens the approval hold: %+v", d)
+	}
+	it, err = restart(t, s, pr).Item(ctx, pr.Name, j.Issue.ID)
+	if err != nil || it.Approval == nil || it.Approval.CIStatus != "passed" ||
+		it.Approval.Source != "首次交付" || !strings.Contains(it.Approval.Reason, "全局") ||
+		it.Approval.ReapprovalReason != "" || it.Approval.Stats == nil {
+		t.Fatalf("expected persisted facts for the candidate whose CI passed: %+v, %v", it.Approval, err)
 	}
 	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: j.Issue.ID, Head: r.Head}); err != nil {
 		t.Fatal(err)

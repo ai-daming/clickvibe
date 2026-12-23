@@ -102,6 +102,7 @@ func TestQueueInheritsOriginalApprovalAcrossRepeatedAdvances(t *testing.T) {
 func TestQueueLegacySlotWithoutApprovalFailsClosed(t *testing.T) {
 	s, f, pr, _ := setup(t, true)
 	ctx := t.Context()
+	candidateFile(t, pr, "one.txt", "reviewed candidate change\n")
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	if err := s.Finish(ctx, j.Claim, r); err != nil {
 		t.Fatal(err)
@@ -132,6 +133,13 @@ func TestQueueLegacySlotWithoutApprovalFailsClosed(t *testing.T) {
 	if d.Hold != "approval" || d.Delivery == nil || d.Delivery.Authorized || d.Delivery.PR.Head != syn ||
 		d.Delivery.Approval != nil {
 		t.Fatalf("the legacy synthesis must wait for a fresh approval: %+v", d)
+	}
+	it, err := restart(t, s, pr).Item(ctx, pr.Name, "opaque")
+	if err != nil || it.PR.Head != syn || it.PR.Base != vj.Base ||
+		it.Approval == nil || it.Approval.Source != "合并队列重验" ||
+		!strings.Contains(it.Approval.ReapprovalReason, "未携带人工批准凭据") ||
+		it.Approval.Stats == nil || it.Approval.Stats.Files != 1 {
+		t.Fatalf("expected approval information for the synthesized candidate: %+v / %+v, %v", it, it.Approval, err)
 	}
 	found := false
 	for _, e := range deliveryAuditEvents(t, s, pr, "opaque") {
