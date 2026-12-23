@@ -15,6 +15,8 @@ package server
 import (
 	"context"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,15 +26,35 @@ import (
 // approvalSubscriber records the approval notices it received and answers
 // with a configurable receipt class.
 type approvalSubscriber struct {
+	mu     sync.Mutex
 	got    []p.Comment
 	status p.NoticeReceiptStatus
 }
 
 func (a *approvalSubscriber) register(s *Server) {
 	s.OnApprovalNotice(func(it p.Item, c p.Comment) p.NoticeReceipt {
+		a.mu.Lock()
 		a.got = append(a.got, c)
-		return p.NoticeReceipt{Notice: c.RequestID, Status: a.status}
+		status := a.status
+		a.mu.Unlock()
+		return p.NoticeReceipt{Notice: c.RequestID, Status: status}
 	})
+}
+
+// snapshot returns a safe copy of the notices received so far; every
+// assertion reads through it instead of touching the slice live.
+func (a *approvalSubscriber) snapshot() []p.Comment {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]p.Comment(nil), a.got...)
+}
+
+// setStatus changes the receipt class the subscriber answers with; the
+// callback reads it under the same lock, so a mid-flight switch is safe.
+func (a *approvalSubscriber) setStatus(st p.NoticeReceiptStatus) {
+	a.mu.Lock()
+	a.status = st
+	a.mu.Unlock()
 }
 
 // waitForApprovalSettle polls until the owed identifier reaches the wanted
@@ -52,13 +74,43 @@ func waitForApprovalSettle(t *testing.T, ctx context.Context, s *Server, pr p.Pr
 	}
 }
 
+// testClock is a race-free simulated clock: the Server keeps one stable
+// closure for its whole life and the tests move the offset atomically, so
+// a live settlement goroutine reading s.now never races the simulated
+// time's advance the way swapping the s.now field itself would.
+type testClock struct {
+	real func() time.Time
+	off  atomic.Int64 // nanoseconds ahead of real time
+}
+
+func (c *testClock) Now() time.Time          { return c.real().Add(time.Duration(c.off.Load())) }
+func (c *testClock) advance(d time.Duration) { c.off.Add(int64(d)) }
+
+// armClock installs a testClock on the server before any goroutine runs.
+func armClock(s *Server) *testClock {
+	c := &testClock{real: time.Now}
+	s.now = c.Now
+	return c
+}
+
+// dueReconcile783 is the local shape of dueReconcile: it moves the
+// testClock past the armed wait and re-drives the interrupted step with no
+// live claim, without ever touching the s.now field.
+func dueReconcile783(t *testing.T, s *Server, clk *testClock, n int) {
+	t.Helper()
+	clk.advance(waitBackoff(n, "checks") + time.Minute)
+	if job, err := s.Claim(t.Context()); err != nil || job.Claim != "" {
+		t.Fatal(err, job)
+	}
+}
+
 // gatePassToApproval moves the candidate past the pending hosted-CI gate on
 // the due re-drive and returns the decision resting in the approval hold
 // with its armed identifier.
-func gatePassToApproval(t *testing.T, ctx context.Context, s *Server, h *gateHost, pr p.Project, id string) decision {
+func gatePassToApproval(t *testing.T, ctx context.Context, s *Server, h *gateHost, clk *testClock, pr p.Project, id string) decision {
 	t.Helper()
 	h.verdict = ""
-	dueReconcile(t, s, 1)
+	dueReconcile783(t, s, clk, 1)
 	d := readDecisionOr(t, ctx, pr, id)
 	if d.Hold != "approval" || d.Delivery == nil || d.Delivery.Pending != "" {
 		t.Fatalf("the gate pass opened the approval hold: %+v", d)
@@ -69,6 +121,7 @@ func gatePassToApproval(t *testing.T, ctx context.Context, s *Server, h *gateHos
 func TestApprovalNotice783EmitsOnceAfterGatePasses(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, true)
+	clk := armClock(s)
 	h := gate(t, s, f)
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -81,21 +134,22 @@ func TestApprovalNotice783EmitsOnceAfterGatePasses(t *testing.T) {
 	if d.Hold != "blocked" || d.Delivery.Pending != "gate" || d.ApprovalNotice != "" {
 		t.Fatalf("the blocked gate owes no approval notice: %+v", d)
 	}
-	if len(sub.got) != 0 {
-		t.Fatalf("no approval notice while the gate is pending, got %d", len(sub.got))
+	if len(sub.snapshot()) != 0 {
+		t.Fatalf("no approval notice while the gate is pending, got %d", len(sub.snapshot()))
 	}
 	// The gate passes on the due re-drive: the recovery path opens the
 	// approval hold and emits exactly one notice bound to the head.
-	d = gatePassToApproval(t, ctx, s, h, pr, j.Issue.ID)
+	d = gatePassToApproval(t, ctx, s, h, clk, pr, j.Issue.ID)
 	want := approvalNoticeID(pr.Name, j.Issue.ID, d.Delivery.PR.Head)
-	if len(sub.got) != 1 {
-		t.Fatalf("exactly one approval notice after the gate pass, got %d: %+v", len(sub.got), sub.got)
+	got := sub.snapshot()
+	if len(got) != 1 {
+		t.Fatalf("exactly one approval notice after the gate pass, got %d: %+v", len(got), got)
 	}
-	if sub.got[0].RequestID != want {
-		t.Fatalf("the notice carries the stable identifier %q: %+v", want, sub.got[0])
+	if got[0].RequestID != want {
+		t.Fatalf("the notice carries the stable identifier %q: %+v", want, got[0])
 	}
-	if !strings.Contains(sub.got[0].Text, d.Delivery.PR.Head) || !strings.Contains(sub.got[0].Text, "等待批准") {
-		t.Fatalf("the notice binds the candidate head: %q", sub.got[0].Text)
+	if !strings.Contains(got[0].Text, d.Delivery.PR.Head) || !strings.Contains(got[0].Text, "等待批准") {
+		t.Fatalf("the notice binds the candidate head: %q", got[0].Text)
 	}
 	// The confirmed receipt settles the identifier.
 	d = waitForApprovalSettle(t, ctx, s, pr, j.Issue.ID, false)
@@ -104,15 +158,16 @@ func TestApprovalNotice783EmitsOnceAfterGatePasses(t *testing.T) {
 	}
 
 	// A duplicate reconciliation pass of the settled record owes nothing.
-	dueReconcile(t, s, 2)
-	if len(sub.got) != 1 {
-		t.Fatalf("a duplicate pass re-announces nothing, got %d", len(sub.got))
+	dueReconcile783(t, s, clk, 2)
+	if len(sub.snapshot()) != 1 {
+		t.Fatalf("a duplicate pass re-announces nothing, got %d", len(sub.snapshot()))
 	}
 }
 
 func TestApprovalNotice783ReplaysSameIDAfterRestartAndUnconfirmedReceipts(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, true)
+	clk := armClock(s)
 	h := gate(t, s, f)
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -121,10 +176,10 @@ func TestApprovalNotice783ReplaysSameIDAfterRestartAndUnconfirmedReceipts(t *tes
 	if err := s.Finish(ctx, j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
-	d := gatePassToApproval(t, ctx, s, h, pr, j.Issue.ID)
+	d := gatePassToApproval(t, ctx, s, h, clk, pr, j.Issue.ID)
 	want := approvalNoticeID(pr.Name, j.Issue.ID, d.Delivery.PR.Head)
-	if len(sub.got) != 1 || sub.got[0].RequestID != want {
-		t.Fatalf("the unknown receipt still received the notice once: %+v", sub.got)
+	if got := sub.snapshot(); len(got) != 1 || got[0].RequestID != want {
+		t.Fatalf("the unknown receipt still received the notice once: %+v", got)
 	}
 	d = waitForApprovalSettle(t, ctx, s, pr, j.Issue.ID, true)
 	if d.ApprovalNotice != want {
@@ -146,22 +201,24 @@ func TestApprovalNotice783ReplaysSameIDAfterRestartAndUnconfirmedReceipts(t *tes
 	// A restarted Server over the same records replays the very same
 	// identifier; the not_sent receipt keeps it owed with its own audit.
 	s2 := restart(t, s, pr)
+	s2.now = clk.Now
 	sub2 := approvalSubscriber{status: p.ReceiptNotSent}
 	sub2.register(s2)
 	// Each reconciliation pass is an at-least-once replay attempt; the
 	// pass scheduling may defer one, so drive until the replay lands.
-	for n := 1; len(sub2.got) == 0 && n <= 4; n++ {
-		dueReconcile(t, s2, n)
+	for n := 1; len(sub2.snapshot()) == 0 && n <= 4; n++ {
+		dueReconcile783(t, s2, clk, n)
 	}
 	// A pass may reach the replay through both the lane head and the
 	// receipt scan: every replay carries the very same stable id and the
 	// channels dedupe on it.
-	if len(sub2.got) == 0 {
+	got := sub2.snapshot()
+	if len(got) == 0 {
 		t.Fatal("the restart never replayed the owed notice")
 	}
-	for _, c := range sub2.got {
+	for _, c := range got {
 		if c.RequestID != want {
-			t.Fatalf("the restart replays the same stable id: %+v", sub2.got)
+			t.Fatalf("the restart replays the same stable id: %+v", got)
 		}
 	}
 	waitForApprovalSettle(t, ctx, s2, pr, j.Issue.ID, true)
@@ -185,14 +242,14 @@ func TestApprovalNotice783ReplaysSameIDAfterRestartAndUnconfirmedReceipts(t *tes
 
 	// The definite failure releases the channel's own claim on its side;
 	// here the replay finally confirms and the identifier settles.
-	sub2.status = p.ReceiptConfirmed
+	sub2.setStatus(p.ReceiptConfirmed)
 	for n := 5; n <= 8; n++ {
 		if d := readDecisionOr(t, ctx, pr, j.Issue.ID); d.ApprovalNotice == "" {
 			break
 		}
-		dueReconcile(t, s2, n)
-		if len(sub2.got) > 1 && sub2.got[len(sub2.got)-1].RequestID != want {
-			t.Fatalf("the replay carries the same stable id again: %+v", sub2.got)
+		dueReconcile783(t, s2, clk, n)
+		if got := sub2.snapshot(); len(got) > 1 && got[len(got)-1].RequestID != want {
+			t.Fatalf("the replay carries the same stable id again: %+v", got)
 		}
 	}
 	waitForApprovalSettle(t, ctx, s2, pr, j.Issue.ID, false)
@@ -201,6 +258,7 @@ func TestApprovalNotice783ReplaysSameIDAfterRestartAndUnconfirmedReceipts(t *tes
 func TestApprovalNotice783LegacyRecordOwesNothing(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, true)
+	clk := armClock(s)
 	h := gate(t, s, f)
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -209,10 +267,10 @@ func TestApprovalNotice783LegacyRecordOwesNothing(t *testing.T) {
 	if err := s.Finish(ctx, j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
-	gatePassToApproval(t, ctx, s, h, pr, j.Issue.ID)
+	gatePassToApproval(t, ctx, s, h, clk, pr, j.Issue.ID)
 	waitForApprovalSettle(t, ctx, s, pr, j.Issue.ID, false)
-	if len(sub.got) != 1 {
-		t.Fatalf("the live transition emits once: %+v", sub.got)
+	if len(sub.snapshot()) != 1 {
+		t.Fatalf("the live transition emits once: %+v", sub.snapshot())
 	}
 
 	// A legacy record resting in approval never carried the armed
@@ -222,15 +280,16 @@ func TestApprovalNotice783LegacyRecordOwesNothing(t *testing.T) {
 	if err := d.save(ctx, pr, j.Issue.ID); err != nil {
 		t.Fatal(err)
 	}
-	dueReconcile(t, s, 1)
-	if len(sub.got) != 1 {
-		t.Fatalf("a legacy approval record never re-announces, got %d", len(sub.got))
+	dueReconcile783(t, s, clk, 1)
+	if len(sub.snapshot()) != 1 {
+		t.Fatalf("a legacy approval record never re-announces, got %d", len(sub.snapshot()))
 	}
 }
 
 func TestApprovalNotice783FallbackOrdinaryEmitSettles(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, true)
+	clk := armClock(s)
 	h := gate(t, s, f)
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -245,7 +304,7 @@ func TestApprovalNotice783FallbackOrdinaryEmitSettles(t *testing.T) {
 	if err := s.Finish(ctx, j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
-	gatePassToApproval(t, ctx, s, h, pr, j.Issue.ID)
+	gatePassToApproval(t, ctx, s, h, clk, pr, j.Issue.ID)
 	select {
 	case c := <-ordinary:
 		if !strings.Contains(c.Text, "等待批准合并") {
@@ -259,7 +318,7 @@ func TestApprovalNotice783FallbackOrdinaryEmitSettles(t *testing.T) {
 		t.Fatal("the fallback ordinary emit never carried the approval line")
 	}
 	// The settled fallback owes nothing on the duplicate pass.
-	dueReconcile(t, s, 2)
+	dueReconcile783(t, s, clk, 2)
 	if len(ordinary) != 0 {
 		t.Fatalf("the fallback announces once: %+v", ordinary)
 	}
@@ -273,6 +332,7 @@ func TestApprovalNotice783FallbackOrdinaryEmitSettles(t *testing.T) {
 func TestApprovalNotice783DefectiveReceiptsNeverSettle(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, true)
+	clk := armClock(s)
 	h := gate(t, s, f)
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -291,7 +351,7 @@ func TestApprovalNotice783DefectiveReceiptsNeverSettle(t *testing.T) {
 	if err := s.Finish(ctx, j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
-	d := gatePassToApproval(t, ctx, s, h, pr, j.Issue.ID)
+	d := gatePassToApproval(t, ctx, s, h, clk, pr, j.Issue.ID)
 	want := approvalNoticeID(pr.Name, j.Issue.ID, d.Delivery.PR.Head)
 	if len(mismatch) != 1 || len(zero) != 1 {
 		t.Fatalf("both channels received the notice once: %+v / %+v", mismatch, zero)
@@ -309,23 +369,24 @@ func TestApprovalNotice783DefectiveReceiptsNeverSettle(t *testing.T) {
 	// The replay carries the same id; with genuine evidence from both
 	// channels the identifier settles exactly once.
 	s2 := restart(t, s, pr)
+	s2.now = clk.Now
 	sub := approvalSubscriber{status: p.ReceiptConfirmed}
 	sub.register(s2)
-	for n := 1; len(sub.got) == 0 && n <= 4; n++ {
-		dueReconcile(t, s2, n)
+	for n := 1; len(sub.snapshot()) == 0 && n <= 4; n++ {
+		dueReconcile783(t, s2, clk, n)
 	}
-	if len(sub.got) == 0 || sub.got[0].RequestID != want {
-		t.Fatalf("the replay carries the stable id with genuine evidence: %+v", sub.got)
+	if got := sub.snapshot(); len(got) == 0 || got[0].RequestID != want {
+		t.Fatalf("the replay carries the stable id with genuine evidence: %+v", got)
 	}
 	d = waitForApprovalSettle(t, ctx, s2, pr, j.Issue.ID, false)
 	if d.Hold != "approval" {
 		t.Fatalf("the settled candidate still rests in approval: %+v", d)
 	}
 	for n := 1; n <= 2; n++ {
-		dueReconcile(t, s2, n)
+		dueReconcile783(t, s2, clk, n)
 	}
-	if len(sub.got) != 1 {
-		t.Fatalf("the settled notice never re-announces, got %d", len(sub.got))
+	if len(sub.snapshot()) != 1 {
+		t.Fatalf("the settled notice never re-announces, got %d", len(sub.snapshot()))
 	}
 }
 
@@ -336,6 +397,7 @@ func TestApprovalNotice783DefectiveReceiptsNeverSettle(t *testing.T) {
 func TestApprovalNotice783ForeignIdentifierNeverReplays(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, true)
+	clk := armClock(s)
 	h := gate(t, s, f)
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -344,10 +406,10 @@ func TestApprovalNotice783ForeignIdentifierNeverReplays(t *testing.T) {
 	if err := s.Finish(ctx, j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
-	d := gatePassToApproval(t, ctx, s, h, pr, j.Issue.ID)
+	d := gatePassToApproval(t, ctx, s, h, clk, pr, j.Issue.ID)
 	waitForApprovalSettle(t, ctx, s, pr, j.Issue.ID, false)
-	if len(sub.got) != 1 {
-		t.Fatalf("the live transition emits once: %+v", sub.got)
+	if len(sub.snapshot()) != 1 {
+		t.Fatalf("the live transition emits once: %+v", sub.snapshot())
 	}
 	// Overwrite the record with a foreign identifier — a stock value left
 	// over from an earlier candidate head. Re-read first: the settlement
@@ -358,10 +420,10 @@ func TestApprovalNotice783ForeignIdentifierNeverReplays(t *testing.T) {
 		t.Fatal(err)
 	}
 	for n := 1; n <= 3; n++ {
-		dueReconcile(t, s, n)
+		dueReconcile783(t, s, clk, n)
 	}
-	if len(sub.got) != 1 {
-		t.Fatalf("a foreign identifier never replays a notice, got %d", len(sub.got))
+	if len(sub.snapshot()) != 1 {
+		t.Fatalf("a foreign identifier never replays a notice, got %d", len(sub.snapshot()))
 	}
 	cur := readDecisionOr(t, ctx, pr, j.Issue.ID)
 	if cur.ApprovalNotice != d.ApprovalNotice {
@@ -379,6 +441,7 @@ func TestApprovalNotice783ForeignIdentifierNeverReplays(t *testing.T) {
 func TestApprovalNotice783AuditPhasesStayDistinct(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, true)
+	clk := armClock(s)
 	h := gate(t, s, f)
 	ctx := t.Context()
 	j, r := ready(t, s)
@@ -387,7 +450,7 @@ func TestApprovalNotice783AuditPhasesStayDistinct(t *testing.T) {
 	if err := s.Finish(ctx, j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
-	d := gatePassToApproval(t, ctx, s, h, pr, j.Issue.ID)
+	d := gatePassToApproval(t, ctx, s, h, clk, pr, j.Issue.ID)
 	want := approvalNoticeID(pr.Name, j.Issue.ID, d.Delivery.PR.Head)
 	waitForApprovalSettle(t, ctx, s, pr, j.Issue.ID, true)
 
@@ -416,10 +479,11 @@ func TestApprovalNotice783AuditPhasesStayDistinct(t *testing.T) {
 
 	// The confirmed phase records its own distinct fact beside them.
 	s2 := restart(t, s, pr)
+	s2.now = clk.Now
 	sub2 := approvalSubscriber{status: p.ReceiptConfirmed}
 	sub2.register(s2)
-	for n := 1; len(sub2.got) == 0 && n <= 4; n++ {
-		dueReconcile(t, s2, n)
+	for n := 1; len(sub2.snapshot()) == 0 && n <= 4; n++ {
+		dueReconcile783(t, s2, clk, n)
 	}
 	waitForApprovalSettle(t, ctx, s2, pr, j.Issue.ID, false)
 	var confirmedID string
