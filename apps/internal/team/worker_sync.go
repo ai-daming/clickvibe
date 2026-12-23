@@ -10,27 +10,22 @@ import (
 
 // cv_sync's one-way baseline sync. The team Lead advances the integration
 // baseline t.base through cv_integrate; an in-flight worker pulls that
-// baseline into its own private clone through this file's helpers:
-// syncBaseline (tool entry point), importBaselineCommits (one-way pack,
-// mirror of importPrivateCommits) and abortBaselineMerge (clean rollback).
-// Invariants: the private clone never regains a writable origin; the merge
-// runs entirely in the sandbox; a dirty worktree or conflict aborts with no
-// residual merge state; t.base unchanged is an idempotent no-op; git never
-// runs under t.mu.
+// baseline into its own private clone through syncBaseline (tool entry
+// point) and importBaselineCommits (one-way pack, mirror of
+// importPrivateCommits). Invariants: the private clone never regains a
+// writable origin; the merge runs entirely in the sandbox; a dirty worktree
+// or conflict aborts with no residual merge state; t.base unchanged is an
+// idempotent no-op; git never runs under t.mu.
 
-// syncBaseline is the entry point the cv_sync tool invocation reaches for a
-// worker session. It reads the team's current integration baseline t.base
+// syncBaseline reads the team's current integration baseline t.base
 // and, when it has advanced past the member's effective baseline
 // (m.syncedBase, initially m.start), imports the new baseline commits
 // one-way into the member's private clone and merges them into its
 // worktree branch. It returns a human-readable English status naming the
 // effective baseline SHA; a no-op when t.base has not advanced reports
-// "up to date" at the current baseline.
-//
-// Failure contract: a dirty worktree or a merge conflict aborts cleanly —
-// no merge state is left behind and the error names the cause and the
-// conflicting paths. Cancellation propagates: the merge rollback runs on a
-// detached context so a cancelled sync still leaves no residual state.
+// "up to date" at the current baseline. A dirty worktree or merge conflict
+// aborts cleanly — no merge state is left behind — and the rollback runs on
+// a detached context so a cancelled sync still leaves no residual state.
 func (t *team) syncBaseline(ctx context.Context, m *member) (string, error) {
 	if m == nil {
 		return "", errors.New("cv_sync requires a member session")
@@ -113,7 +108,7 @@ func mergeBaseline(ctx context.Context, wt, into string) error {
 		}
 	}
 	if len(dirty) != 0 {
-		return fmt.Errorf("cv_sync: dirty with uncommitted changes to %s; commit them or hand off with cv_done before syncing", oneLine(strings.Join(dirty, "; ")))
+		return fmt.Errorf("cv_sync: dirty with uncommitted changes to %s; commit them before syncing", oneLine(strings.Join(dirty, "; ")))
 	}
 	// A pre-existing merge state belongs to the worker (an earlier crashed
 	// sync or its own merge): refuse instead of silently clobbering it.
@@ -173,17 +168,27 @@ func mergeBaseline(ctx context.Context, wt, into string) error {
 	if merr == nil {
 		return nil
 	}
-	// A refusal without MERGE_HEAD (untracked overwrites, lock failures, ...)
-	// left nothing to roll back: report git's own diagnostic as-is.
-	if _, probeErr := privateGit(ctx, wt, "", "rev-parse", "-q", "--verify", "MERGE_HEAD"); probeErr != nil {
+	return resolveMergeFailure(ctx, wt, into, merr)
+}
+
+// resolveMergeFailure handles a failed baseline merge: the whole
+// post-failure sequence — MERGE_HEAD probe, conflict collection, rollback —
+// runs on one bounded detached context so a cancelled sync still leaves no
+// residual merge state. A refusal without merge state (untracked
+// overwrites, lock failures, ...) left nothing to roll back and keeps git's
+// own cause; a conflict reports the conflicting paths after a clean abort.
+func resolveMergeFailure(ctx context.Context, wt, into string, merr error) error {
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
+	defer cancel()
+	if _, probeErr := privateGit(dctx, wt, "", "rev-parse", "-q", "--verify", "MERGE_HEAD"); probeErr != nil {
 		return fmt.Errorf("cv_sync: merge baseline %s: %s", short(into), privateGitCommandFailure("merge", merr, ""))
 	}
 	// Collect the conflict paths before the rollback clears the index.
-	conflicts, cerr := privateGit(ctx, wt, "", "diff", "--name-only", "--diff-filter=U", "-z")
+	conflicts, cerr := privateGit(dctx, wt, "", "diff", "--name-only", "--diff-filter=U", "-z")
 	if cerr != nil {
 		conflicts = ""
 	}
-	if abortErr := abortBaselineMerge(ctx, wt); abortErr != nil {
+	if abortErr := abortMergeState(dctx, wt); abortErr != nil {
 		return fmt.Errorf("cv_sync: merge baseline %s failed and the rollback failed (%s)%s", short(into), abortErr, conflictHint(conflicts))
 	}
 	if hint := conflictHint(conflicts); hint != "" {
@@ -208,19 +213,13 @@ func conflictHint(conflicts string) string {
 	return " in " + oneLine(strings.Join(names, "; "))
 }
 
-// abortBaselineMerge rolls back the merge cv_sync itself started (merge
-// head, MERGE_MSG, index) with git merge --abort so a failed sync leaves
-// the tree exactly as the worker had it. It only ever touches state that
-// MERGE_HEAD proves is a merge in progress — never a destructive reset —
-// and the rollback runs on a context detached from a possibly cancelled
-// sync; an abort failure is reported as-is for the worker to act on.
-func abortBaselineMerge(ctx context.Context, wt string) error {
-	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	defer cancel()
-	if _, err := privateGit(dctx, wt, "", "rev-parse", "-q", "--verify", "MERGE_HEAD"); err != nil {
-		return errors.New("no merge in progress to roll back")
-	}
-	if _, err := privateGit(dctx, wt, "", "merge", "--abort"); err != nil {
+// abortMergeState runs git merge --abort on an already verified merge
+// state, reporting git's own diagnostic on failure. Callers probe
+// MERGE_HEAD themselves (resolveMergeFailure on its detached context), so
+// only state MERGE_HEAD proves is a merge in progress is ever touched —
+// never a destructive reset.
+func abortMergeState(ctx context.Context, wt string) error {
+	if _, err := privateGit(ctx, wt, "", "merge", "--abort"); err != nil {
 		return fmt.Errorf("%s", privateGitCommandFailure("merge --abort", err, ""))
 	}
 	return nil

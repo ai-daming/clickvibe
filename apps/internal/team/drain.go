@@ -65,7 +65,7 @@ func attachDrain(cmd *exec.Cmd, stdout, stderr io.Writer) (*drainWatch, error) {
 		errW.Close()
 		return nil, err
 	}
-	w.wg.Add(2)
+		w.wg.Add(2)
 	// Drop the parent's copies of the write ends: only the child holds them
 	// now, so a finished process yields EOF on the read ends instead of a
 	// never-completing drain.

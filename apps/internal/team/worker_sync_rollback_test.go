@@ -11,6 +11,7 @@ package team
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -71,6 +72,16 @@ func syncWorktreeHEAD(t *testing.T, wt string) string {
 func syncWorktreeStatus(t *testing.T, wt string) string {
 	t.Helper()
 	return privateGitTestRun(t, wt, "status", "--porcelain")
+}
+
+// privateGitTestRunErr runs git unsandboxed like privateGitTestRun but
+// returns the combined output and error, for calls expected to fail.
+func privateGitTestRunErr(t *testing.T, dir string, args ...string) error {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	_, err := cmd.CombinedOutput()
+	return err
 }
 
 // assertNoMergeState verifies a failed sync left no half-finished merge
@@ -211,6 +222,90 @@ func TestSyncBaselineDirtyWorktreeAbortsAndPreservesChanges(t *testing.T) {
 	}
 	if status := syncWorktreeStatus(t, m.wt); status != "" {
 		t.Fatalf("recovery sync left dirty status:\n%s", status)
+	}
+}
+
+// TestResolveMergeFailureAbortsConflictedStateWithCancelledCaller
+// reproduces the cancellation window this handler exists for: a real
+// conflicted checkout whose merge already stopped leaving MERGE_HEAD, then
+// a cancelled caller context. The old probe ran on that cancelled context,
+// misread the merge state as absent and never aborted; the detached probe
+// must run the rollback and name the conflicts.
+func TestResolveMergeFailureAbortsConflictedStateWithCancelledCaller(t *testing.T) {
+	t.Parallel()
+	tm, m, repo, _ := syncBaselineFixture(t)
+
+	// Worker commits a conflicting change to base.txt while the Lead
+	// integrates a different change to the same file.
+	if err := os.WriteFile(filepath.Join(m.wt, "base.txt"), []byte("worker committed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	privateGitTestRun(t, m.wt, "add", "base.txt")
+	privateGitTestRun(t, m.wt, "-c", "commit.gpgsign=false", "commit", "-qm", "worker conflicting edit")
+	workerHead := syncWorktreeHEAD(t, m.wt)
+	integrated := advanceBaseline(t, tm, repo, "base.txt", "lead integrated\n")
+	if err := importBaselineCommits(t.Context(), repo, m.wt, m.syncedBase, integrated); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run the exact merge mergeBaseline runs, with a live context, and
+	// leave it in the state a conflict leaves behind.
+	merr := privateGitTestRunErr(t, m.wt, "-c", "user.name=clickvibe", "-c", "user.email=clickvibe@local", "-c", "merge.autostash=false", "merge", "--no-edit", "--ff", "--commit", "--no-overwrite-ignore", integrated)
+	if merr == nil {
+		t.Fatal("conflicting merge unexpectedly succeeded")
+	}
+	if _, err := os.Stat(filepath.Join(m.wt, ".git", "MERGE_HEAD")); err != nil {
+		t.Fatalf("conflicted merge left no merge state to recover from: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := resolveMergeFailure(ctx, m.wt, integrated, merr)
+	if err == nil {
+		t.Fatal("resolveMergeFailure unexpectedly succeeded")
+	}
+	if !strings.Contains(err.Error(), "base.txt") || !strings.Contains(err.Error(), "conflicts") {
+		t.Fatalf("diagnostic does not name the conflict: %v", err)
+	}
+
+	// The rollback ran despite the cancellation: clean tree on the worker's
+	// own commit, no merge residue, worker change intact.
+	assertNoMergeState(t, m.wt)
+	if now := syncWorktreeHEAD(t, m.wt); now != workerHead {
+		t.Fatalf("rollback moved HEAD %s -> %s", workerHead, now)
+	}
+	if data, rerr := os.ReadFile(filepath.Join(m.wt, "base.txt")); rerr != nil || string(data) != "worker committed\n" {
+		t.Fatalf("worker change lost after rollback: %q %v", data, rerr)
+	}
+	if status := syncWorktreeStatus(t, m.wt); status != "" {
+		t.Fatalf("rollback left dirty status:\n%s", status)
+	}
+}
+
+// TestSyncBaselineCancelledCallerLeavesWorktreeUntouched proves a caller
+// cancelled before the sync starts disturbs nothing and keeps the failure
+// diagnostic rather than a bare cancellation error.
+func TestSyncBaselineCancelledCallerLeavesWorktreeUntouched(t *testing.T) {
+	t.Parallel()
+	tm, m, repo, _ := syncBaselineFixture(t)
+	privateGitTestRun(t, m.wt, "commit", "--allow-empty", "-qm", "worker step")
+	workerHead := syncWorktreeHEAD(t, m.wt)
+	advanceBaseline(t, tm, repo, "from_lead.txt", "from lead\n")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := tm.syncBaseline(ctx, m); err == nil {
+		t.Fatal("syncBaseline succeeded with a cancelled caller")
+	}
+	assertNoMergeState(t, m.wt)
+	if now := syncWorktreeHEAD(t, m.wt); now != workerHead {
+		t.Fatalf("cancelled sync moved HEAD %s -> %s", workerHead, now)
+	}
+	if status := syncWorktreeStatus(t, m.wt); status != "" {
+		t.Fatalf("cancelled sync left dirty status:\n%s", status)
+	}
+	if m.syncedBase != m.start {
+		t.Fatalf("cancelled sync advanced syncedBase to %s", m.syncedBase)
 	}
 }
 

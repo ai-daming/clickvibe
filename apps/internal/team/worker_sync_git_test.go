@@ -1,6 +1,8 @@
 package team
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -204,31 +206,51 @@ func TestImportBaselineCommitsRejectsInvalidSHAs(t *testing.T) {
 	}
 }
 
-func TestAbortBaselineMergeRefusesWithoutMergeState(t *testing.T) {
+// TestResolveMergeFailureRefusalKeepsGitCauseOnCancelledCaller covers the
+// refusal branch of the failure handler with no merge in progress: the
+// simulated merge error's original git cause must reach the worker even
+// though the caller context is already cancelled.
+func TestResolveMergeFailureRefusalKeepsGitCauseOnCancelledCaller(t *testing.T) {
 	t.Parallel()
-	_, wt, _ := syncTestWorkspace(t)
-	// No merge is in progress: the rollback must report and never run a
+	_, m, _, _ := syncBaselineFixture(t)
+	// No merge is in progress: the handler must refuse and never run a
 	// reset --hard over arbitrary worktree state.
-	os.WriteFile(filepath.Join(wt, "wip.txt"), []byte("worker work\n"), 0o644)
-	if err := abortBaselineMerge(t.Context(), wt); err == nil {
-		t.Fatal("rollback unexpectedly ran without a merge in progress")
+	os.WriteFile(filepath.Join(m.wt, "wip.txt"), []byte("worker work\n"), 0o644)
+	cause := errors.New("git merge: fatal: untracked working tree files would be overwritten")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := resolveMergeFailure(ctx, m.wt, strings.Repeat("a", 40), cause)
+	if err == nil {
+		t.Fatal("resolveMergeFailure unexpectedly succeeded")
 	}
-	if body, rerr := os.ReadFile(filepath.Join(wt, "wip.txt")); rerr != nil || string(body) != "worker work\n" {
-		t.Fatalf("worker's uncommitted change disturbed by rollback: %v %q", rerr, body)
+	if msg := err.Error(); !strings.Contains(msg, cause.Error()) {
+		t.Fatalf("refusal diagnostic lost git's original cause: %v", err)
+	}
+	if body, rerr := os.ReadFile(filepath.Join(m.wt, "wip.txt")); rerr != nil || string(body) != "worker work\n" {
+		t.Fatalf("worker's uncommitted change disturbed by refusal handling: %v %q", rerr, body)
 	}
 }
 
-func TestAbortBaselineMergeClearsResidualMergeState(t *testing.T) {
+// TestResolveMergeFailureClearsResidualMergeStateOnCancelledCaller covers
+// the rollback branch: a simulated crashed merge (MERGE_HEAD set and an
+// index moved past HEAD) is rolled back even with a cancelled caller, and
+// the diagnostic names the conflict paths.
+func TestResolveMergeFailureClearsResidualMergeStateOnCancelledCaller(t *testing.T) {
 	t.Parallel()
-	_, wt, base := syncTestWorkspace(t)
+	_, m, _, base := syncBaselineFixture(t)
 	// Simulate the state a crashed merge can leave: MERGE_HEAD set and an
 	// index moved past HEAD.
-	next := base // any resolvable object works for the rollback probe
-	gitDir := syncTestRun(t, wt, "rev-parse", "--git-dir")
-	os.WriteFile(filepath.Join(wt, gitDir, "MERGE_HEAD"), []byte(next+"\n"), 0o644)
-	os.WriteFile(filepath.Join(wt, gitDir, "MERGE_MSG"), []byte("merge\n"), 0o644)
-	if err := abortBaselineMerge(t.Context(), wt); err != nil {
-		t.Fatal(err)
+	gitDir := syncTestRun(t, m.wt, "rev-parse", "--git-dir")
+	os.WriteFile(filepath.Join(m.wt, gitDir, "MERGE_HEAD"), []byte(base+"\n"), 0o644)
+	os.WriteFile(filepath.Join(m.wt, gitDir, "MERGE_MSG"), []byte("merge\n"), 0o644)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := resolveMergeFailure(ctx, m.wt, base, errors.New("git merge: conflict simulated"))
+	if err == nil {
+		t.Fatal("resolveMergeFailure unexpectedly succeeded")
 	}
-	syncTestWorktreeClean(t, wt)
+	if msg := err.Error(); !strings.Contains(msg, "conflict simulated") {
+		t.Fatalf("diagnostic lost the simulated merge cause: %v", err)
+	}
+	syncTestWorktreeClean(t, m.wt)
 }
