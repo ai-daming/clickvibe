@@ -97,14 +97,6 @@ func runFSBox(t *testing.T, dir string, writable []string, argv []string, stdin 
 	return out.String(), errb.String(), err
 }
 
-func mustMkdir(t *testing.T, p string) string {
-	t.Helper()
-	if err := os.MkdirAll(p, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	return p
-}
-
 func TestFSBoxValidationRejectsUnsafeInputs(t *testing.T) {
 	base := t.TempDir()
 	dir := mustMkdir(t, filepath.Join(base, "work"))
