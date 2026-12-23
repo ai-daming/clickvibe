@@ -275,6 +275,11 @@ type team struct {
 	halt    *haltReason // the fired breaker, set once under mu and never cleared
 	extWait *extSignal  // the fired transient model-service signal, set once under mu and never cleared
 
+	// Comment-channel polling period for this run; non-positive falls back to
+	// commentPoll. Tests override it per run to exercise the real polling
+	// loops without waiting out production intervals.
+	commentPoll time.Duration
+
 	// Bounded in-place short backoff for transient external reads — comments
 	// (#687), project base and issue (#742). Defaults come from
 	// commentRetryAttempts / defaultCommentRetryBackoff; tests shrink them.
@@ -965,7 +970,7 @@ func (t *team) awaitReply(ctx context.Context) (string, error) {
 		select {
 		case <-ctx.Done():
 			return "", ctx.Err()
-		case <-time.After(commentPoll):
+		case <-time.After(t.commentPollInterval()):
 		}
 	}
 }
@@ -1405,7 +1410,7 @@ func (t *team) reserveFollowLocked(m *member) bool {
 // (sanitized) as the typed signal that ends the run's wait. Stale
 // wakeups are tolerated: the predicate is rechecked under the mutex.
 func (t *team) waitWorkers(ctx context.Context, all bool) bool {
-	ticker := time.NewTicker(commentPoll)
+	ticker := time.NewTicker(t.commentPollInterval())
 	defer ticker.Stop()
 	for {
 		t.mu.Lock()

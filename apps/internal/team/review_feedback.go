@@ -56,7 +56,7 @@ func (t *team) watchReviewDialogue(ctx context.Context, brief, cand string) func
 			select {
 			case <-poll.Done():
 				return
-			case <-time.After(commentPoll):
+			case <-time.After(t.commentPollInterval()):
 			}
 			cs, err := t.readReviewComments(poll)
 			if poll.Err() != nil {

@@ -24,6 +24,13 @@ type reviewConversationSink struct {
 
 const firstReviewReply = "评审仍在进行，已收到空间恢复的消息。"
 
+// withCommentPollForTest shortens only this Run's comment polling period so
+// the real review conversation loop runs promptly; production cadence is
+// untouched for every run that does not opt in.
+func withCommentPollForTest(d time.Duration) RunOption {
+	return func(t *team) { t.commentPoll = d }
+}
+
 func (s *reviewConversationSink) Log(ctx context.Context, e p.Event) error {
 	if e.Kind == "review_invite" {
 		s.mu.Lock()
@@ -137,7 +144,7 @@ test -f %q || { echo "review ended without two replies" >&2; exit 38; }`, releas
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Duration(40+10*failWrites)*time.Second)
 	defer cancel()
-	r, err := Run(ctx, j, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, ShellFallback: lead, TimeoutSeconds: 35 + 10*failWrites}, dir, sink)
+	r, err := Run(ctx, j, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, ShellFallback: lead, TimeoutSeconds: 35 + 10*failWrites}, dir, sink, withCommentPollForTest(25*time.Millisecond))
 	if err != nil || r.Status != "ready" {
 		t.Fatalf("both replies must arrive before the reviewer can conclude: result=%+v err=%v writes=%+v", r, err, sink.firstWrites)
 	}
@@ -169,6 +176,7 @@ type reviewRecoverySink struct {
 	attempts  []p.Comment
 	readBack  int
 	finished  bool
+	concluded chan struct{}
 }
 
 func (s *reviewRecoverySink) Log(ctx context.Context, e p.Event) error {
@@ -195,27 +203,38 @@ func (s *reviewRecoverySink) Comments(ctx context.Context) ([]p.Comment, error) 
 	return s.recSink.Comments(ctx)
 }
 
-func (s *reviewRecoverySink) Comment(_ context.Context, c p.Comment) error {
+func (s *reviewRecoverySink) Comment(ctx context.Context, c p.Comment) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	n := len(s.attempts)
 	s.attempts = append(s.attempts, c)
 	if s.readBack != n || c.RequestID == "" || c != s.attempts[0] {
+		s.mu.Unlock()
 		return errors.New("reply replayed without checking the exact original request")
 	}
 	switch n {
 	case 0:
+		s.mu.Unlock()
 		return errors.New("tracker write unavailable")
 	case 1:
 		// The comment reached the tracker, but the Server may not have
-		// confirmed it or enqueued a channel notification. The reviewer
-		// now concludes before the next poll.
+		// confirmed it or enqueued a channel notification. Hold this
+		// ambiguous attempt until the reviewer concludes so recovery
+		// ordering does not depend on reviewer poll latency.
 		s.comments = append(s.comments, c)
 		if err := os.WriteFile(s.release, nil, 0600); err != nil {
+			s.mu.Unlock()
 			return err
+		}
+		concluded := s.concluded
+		s.mu.Unlock()
+		select {
+		case <-concluded:
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 		return errors.New("comment acknowledgment dropped")
 	case 2:
+		defer s.mu.Unlock()
 		if !s.finished {
 			return errors.New("expected recovery after the reviewer concluded")
 		}
@@ -226,6 +245,7 @@ func (s *reviewRecoverySink) Comment(_ context.Context, c p.Comment) error {
 		}
 		return nil
 	default:
+		s.mu.Unlock()
 		return errors.New("duplicate comment")
 	}
 }
@@ -238,6 +258,13 @@ func (s *reviewRecoverySink) RecordReview(ctx context.Context, r p.Review) error
 		s.mu.Lock()
 		s.finished = true
 		s.comments = append(s.comments, p.Comment{ID: "end", Role: "user", Text: "发布前请补一个说明文件"})
+		if s.concluded != nil {
+			select {
+			case <-s.concluded:
+			default:
+				close(s.concluded)
+			}
+		}
 		s.mu.Unlock()
 	}
 	return nil
@@ -286,10 +313,10 @@ fi`, release, release), []string{
 		`{"name":"cv_approve","arguments":{"summary":"baseline feature verified"}}`,
 		`{"name":"cv_approve","arguments":{"summary":"updated v2 and guide verified"}}`,
 	})
-	sink := &reviewRecoverySink{recSink: recSink{memSink: memSink{repo: repo}}, release: release}
+	sink := &reviewRecoverySink{recSink: recSink{memSink: memSink{repo: repo}}, release: release, concluded: make(chan struct{})}
 	ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
 	defer cancel()
-	r, err := Run(ctx, j, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 55}, dir, sink)
+	r, err := Run(ctx, j, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 55}, dir, sink, withCommentPollForTest(500*time.Millisecond))
 	if err != nil || r.Status != "ready" {
 		t.Fatalf("the recovered reply and both changes must be handled: result=%+v err=%v", r, err)
 	}
