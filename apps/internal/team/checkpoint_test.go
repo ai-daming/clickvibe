@@ -43,7 +43,10 @@ func TestRunCheckpoint(t *testing.T) {
 		{name: "target refresh only", turns: []string{refresh}, reason: leadFailure},
 		{name: "only refresh a resumed candidate", turns: []string{refresh}, reason: leadFailure, resumed: true},
 		{name: "dirty lead", turns: []string{assign, review}, reviewTurns: []string{changes},
-			leadEdit: "echo draft > ghp_DraftSecretValue123", reason: leadFailure},
+			leadEdit: "echo draft > draft.txt || exit 42", status: "failed", reason: leadFailure, checkpoint: "done-1"},
+		{name: "lead head advances", turns: []string{assign, review}, reviewTurns: []string{changes},
+			leadEdit: "echo draft > draft.txt && git add draft.txt && git -c user.name=test -c user.email=test@example.com commit -m draft || exit 42",
+			status:   "failed", reason: leadFailure, checkpoint: "done-1"},
 		{name: "normal delivery", turns: []string{assign, review}, reviewTurns: []string{`{"name":"cv_approve","arguments":{"summary":"looks good"}}`},
 			status: "ready", reason: "looks good"},
 	} {
@@ -99,9 +102,6 @@ func TestRunCheckpoint(t *testing.T) {
 				if res.Head != "" || res.CheckpointBase != "" {
 					t.Fatalf("unexpected checkpoint: %+v", res)
 				}
-				if tc.leadEdit != "" && (!sink.hasEvent("note", "worktree dirty") || sink.hasEvent("note", "ghp_DraftSecretValue123")) {
-					t.Fatal("dirty candidate diagnostic must carry the cause and redact the secret")
-				}
 				return
 			}
 			if !res.HasCheckpoint() || res.CheckpointBase != target || res.Head == target || res.Review.Decision != "" {
@@ -110,12 +110,18 @@ func TestRunCheckpoint(t *testing.T) {
 			if got := privateGitTestRun(t, repo, "show", res.Head+":feature.txt"); got != tc.checkpoint {
 				t.Fatalf("checkpoint feature in source repository: %q, want %q", got, tc.checkpoint)
 			}
+			if got := privateGitTestRun(t, repo, "diff", "--name-only", target, res.Head); got != "feature.txt" {
+				t.Fatalf("checkpoint contains unexpected changes: %q", got)
+			}
 			privateGitTestRun(t, repo, "merge-base", "--is-ancestor", target, res.Head)
 			if got := privateGitTestRun(t, repo, "for-each-ref", "refs/heads/"+job.Branch); got != "" {
 				t.Fatalf("interrupted candidate entered the ready publication ref: %s", got)
 			}
 			if len(tc.reviewTurns) > 0 && len(sink.reviewRounds) != 1 {
 				t.Fatalf("review did not record changes before the failure: %+v", sink.reviewRounds)
+			}
+			if tc.leadEdit != "" && res.Head != sink.reviewRounds[0].Head {
+				t.Fatalf("checkpoint head = %s, want integrated head %s", res.Head, sink.reviewRounds[0].Head)
 			}
 			if slices.Contains(tc.turns, review) && invocations(t, bin, "reviewer") != 1 {
 				t.Fatalf("review did not start before the interruption: %v", sink.kinds())
