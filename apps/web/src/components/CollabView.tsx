@@ -165,7 +165,7 @@ function ScopedCollabView({ project, issue, onLocate }: Props) {
     return (
       <div className="space-y-2" data-testid="collab-view">
         <div role="alert" className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
-          {error}
+          项目 {project} · 工单 #{issue} · 协作记录读取失败：{error}。协作记录暂不可用，交付回执暂不可用，请重试。
         </div>
         <button
           type="button"
