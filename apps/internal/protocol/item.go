@@ -31,6 +31,9 @@ func (it Item) Created() string {
 }
 
 func (it Item) description() string {
+	if it.WaitText != "" {
+		return it.withPRLink(it.WaitText)
+	}
 	var msg string
 	switch it.Status {
 	case "available":
@@ -100,6 +103,10 @@ func (it Item) description() string {
 			msg += "\n" + detail
 		}
 	}
+	return it.withPRLink(msg)
+}
+
+func (it Item) withPRLink(msg string) string {
 	if it.PR.URL != "" {
 		msg += "\n" + it.PR.URL
 	}
