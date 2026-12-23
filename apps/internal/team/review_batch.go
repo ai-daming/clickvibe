@@ -59,6 +59,11 @@ func (t *team) runReviewerRoster(ctx context.Context, roster []reviewerSlot, bri
 		t.mu.Unlock()
 	}
 	sessions := make([]reviewSession, 0, len(roster))
+	// #824: the brief carries the bounded execution facts the program
+	// observed, snapshot once here so every invited reviewer of the batch
+	// judges the same window — frozen at invitation time like the history
+	// view. An empty window leaves the brief unchanged.
+	execNotes := execHandoffNotes(t.execObservations())
 	for _, s := range roster {
 		m, fresh := t.memberFor(s, brief, object, objectDigest)
 		wt, err := t.worktree(ctx, wtBase, s.id)
@@ -66,7 +71,7 @@ func (t *team) runReviewerRoster(ctx context.Context, roster []reviewerSlot, bri
 			return nil, t.failf(ctx, "review", "workspace for reviewer %s: %v", s.id, err)
 		}
 		m.wt = wt
-		sessions = append(sessions, reviewSession{slot: s, m: m, brief: reviewerBrief(brief, s, object, objectDigest), fresh: fresh})
+		sessions = append(sessions, reviewSession{slot: s, m: m, brief: reviewerBrief(brief, s, object, objectDigest) + execNotes, fresh: fresh})
 	}
 	// One atomic invitation event opens the whole batch before any session
 	// starts: it is validated against the record contract, persisted once,
