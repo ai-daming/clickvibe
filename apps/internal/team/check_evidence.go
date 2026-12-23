@@ -58,6 +58,8 @@ type checkReport struct {
 	Role         string   `json:"role,omitempty"`
 	Delegation   int      `json:"delegation,omitempty"`
 	Baseline     string   `json:"baseline,omitempty"`
+	HostOS       string   `json:"host_os,omitempty"`   // runtime.GOOS of the launcher process that actually spawned the command (#824)
+	HostArch     string   `json:"host_arch,omitempty"` // runtime.GOARCH of the launcher process that actually spawned the command (#824)
 	Command      string   `json:"command,omitempty"`
 	Argv         []string `json:"argv,omitempty"`
 	Workdir      string   `json:"workdir,omitempty"`
@@ -400,8 +402,17 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 		ctx = context.Background()
 	}
 	startedAt := time.Now()
+	hostOS, hostArch := localLaunchPlatform()
 	gaps := &checkGapRecorder{}
 	useJournal := journal != nil && validEvidenceIdent(ident)
+	// Archive availability is a known fact here, so it lands in the gaps
+	// instead of being read later as an implied success: an absent journal
+	// and an unusable identity are named differently.
+	if journal == nil {
+		gaps.add("evidence journal unavailable: archive capture disabled")
+	} else if !validEvidenceIdent(ident) {
+		gaps.add("invalid evidence identity: archive capture disabled")
+	}
 	var captureJournal EvidenceJournal
 	if useJournal {
 		captureJournal = journal
@@ -436,6 +447,8 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 		Role:       ident.Role,
 		Delegation: ident.Deleg,
 		Baseline:   oneLine(t.redactCheckText(meta.Baseline)),
+		HostOS:     hostOS,
+		HostArch:   hostArch,
 		Command:    oneLine(t.redactCheckText(strings.Join(argv, " "))),
 		Workdir:    t.checkWorkdirLabel(wt),
 		Commit:     commit,
@@ -484,6 +497,11 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 		stderrTap.flush()
 		report.Gaps = gaps.snapshot()
 		if !useJournal {
+			// The execution fact is recorded from the finalized report itself;
+			// no archive exists to write, and the journal-unavailable gap added
+			// above is already in the report, so the observation never reads as
+			// an implied archive success.
+			t.recordExecObservation(observationFromReport(&report))
 			return
 		}
 		bodies := map[string]string{}
@@ -509,6 +527,11 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 			Bodies:    bodies,
 			Gaps:      gaps.snapshot(),
 		})
+		// Recorded after the archive writes so the observation carries every
+		// post-report gap the archive pass named. EvidenceRecord reports no
+		// error, so the named gaps stay the only archive signal and no
+		// archive success is inferred.
+		t.recordExecObservation(observationFromReport(&report))
 	}
 	startFailure := func(err error) {
 		outcome, ctxCause, _ := checkInterruption(ctx)

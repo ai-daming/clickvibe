@@ -16,6 +16,17 @@ import (
 // kept as the original JSON object so explicit zeros survive and absent
 // fields stay absent.
 type nativeEvidence struct {
+	// LaunchHostOS/LaunchHostArch (#824): the runtime platform of the
+	// process that launched this CLI, recorded directly at launch. They
+	// are the archive's own fact about where the CLI actually ran — not a
+	// compile target, not a dispatch-machine label, and independent of
+	// anything the CLI or its nested tools or remote payload claim. A
+	// cross-compiled CLI executed here records this host. They stay absent
+	// for evidence without a launch-time record (recovery-salvaged spools,
+	// legacy archives); an unknown platform stays unknown and is never
+	// backfilled from the recovering or reading machine.
+	LaunchHostOS    string             `json:"launch_host_os,omitempty"`
+	LaunchHostArch  string             `json:"launch_host_arch,omitempty"`
 	CLI             string             `json:"cli,omitempty"`
 	Format          string             `json:"format,omitempty"`
 	CLIVersion      string             `json:"cli_version,omitempty"`
@@ -132,6 +143,8 @@ type nativeTerminal struct {
 func buildNativeEvidence(plan nativeCapturePlan, files []nativeFile, rawStdout []byte, discoveryGaps []nativeGap) nativeEvidence {
 	ev := nativeEvidence{
 		CLI:              plan.CLI,
+		LaunchHostOS:     plan.HostOS,
+		LaunchHostArch:   plan.HostArch,
 		Attempt:          plan.Attempt,
 		PreviousProvider: plan.PreviousProvider,
 		PreviousModel:    plan.PreviousModel,

@@ -34,6 +34,7 @@ func waitForEnter(t *testing.T, ch chan struct{}) {
 // project merge guard across the whole delivery, so everything after the
 // first gate wait hung and the test failed on its timeouts.
 func TestFinishSlowPublishLeavesSameProjectIndependent(t *testing.T) {
+	t.Parallel()
 	d := t.TempDir()
 	h := newFifoHost(t, d, "1", "2", "3")
 	// b.txt is protected: issue 2's delivery stops at its human approval
@@ -129,6 +130,7 @@ func TestFinishSlowPublishLeavesSameProjectIndependent(t *testing.T) {
 // wait, the merges then run one at a time in sequence order, and no two
 // merges ever overlap.
 func TestConcurrentLaneEntryDistinctSequencesOrderedMerge(t *testing.T) {
+	t.Parallel()
 	d := t.TempDir()
 	h := newFifoHost(t, d, "1", "2")
 	pr := fifoProject("alpha", h)
@@ -235,6 +237,7 @@ func TestConcurrentLaneEntryDistinctSequencesOrderedMerge(t *testing.T) {
 // never overlap. The sequence assignment and the direct merge's lane
 // judgment share one merge-guard hold, so no same-sequence window opens.
 func TestDirectMergeConcurrentParkNoSameSequence(t *testing.T) {
+	t.Parallel()
 	d := t.TempDir()
 	h := newFifoHost(t, d, "1", "2")
 	pr := fifoProject("alpha", h)
