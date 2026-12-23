@@ -1195,6 +1195,10 @@ func (t *team) assign(ctx context.Context, out operation) error {
 		t.mu.Lock()
 		m.wt = wt
 		m.start = start
+		// The fresh worktree stands exactly on start: no baseline merge has
+		// happened in it yet, so any synced baseline from the member's
+		// previous checkout no longer applies (#691).
+		m.syncedBase = ""
 		t.mu.Unlock()
 		roster = append(roster, spawn{a, m, d})
 	}
@@ -1661,7 +1665,18 @@ func (t *team) workerTurn(ctx context.Context, m *member, base string, inputs []
 			return
 		}
 		if out.Action == "done" {
-			commits, err := captureCommits(ctx, t.repo, m.wt, base, m.id)
+			// The checkout's true baseline, not the delegation's round base:
+			// a cv_sync advanced the private clone onto a newer integrated
+			// baseline, so the incremental pack and the recorded version base
+			// must exclude everything up to that synced baseline (#691) —
+			// including the worker's own pre-sync local commits, which stay in
+			// the delivery as the merge commit's first-parent chain. An unsynced
+			// worker keeps the round base, so no existing behaviour changes.
+			t.mu.Lock()
+			effective := captureBaseLocked(m, base)
+			t.mu.Unlock()
+			res.base = effective
+			commits, err := captureCommits(ctx, t.repo, m.wt, effective, m.id)
 			if err != nil {
 				res.err = err
 				return
@@ -1670,7 +1685,7 @@ func (t *team) workerTurn(ctx context.Context, m *member, base string, inputs []
 			if len(commits) > 0 {
 				res.head = commits[len(commits)-1]
 			} else {
-				res.head = base
+				res.head = effective
 			}
 			// The result record carries the exact delivered commits, so the
 			// adoption and the projection can bind them without parsing the
@@ -1682,6 +1697,17 @@ func (t *team) workerTurn(ctx context.Context, m *member, base string, inputs []
 }
 
 var errUnconfirmedDone = errors.New("worker exited after cv_done, delivery not confirmed")
+
+// captureBaseLocked returns the baseline a member's private checkout is
+// actually standing on for delivery capture: the last cv_sync'd integration
+// baseline when one applies, the delegation's round base otherwise. The
+// caller holds t.mu.
+func captureBaseLocked(m *member, base string) string {
+	if m.syncedBase != "" {
+		return m.syncedBase
+	}
+	return base
+}
 
 // A partial approval covers only the integrated candidate.
 func (t *team) outstanding() bool {
