@@ -437,7 +437,7 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 	}
 	if err != nil {
 		result.Status = "failed"
-		result.Summary = "execution: " + cleanFailure(err.Error(), token)
+		result.Summary = executionFailureSummary(err, token)
 	}
 	data, e := json.Marshal(result)
 	if e != nil {
