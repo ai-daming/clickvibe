@@ -172,7 +172,7 @@ type delivery struct {
 	Spec       string
 	Pending    string
 	Authorized bool
-// PreMerge records that the pending merge breakpoint precedes any
+	// PreMerge records that the pending merge breakpoint precedes any
 	// merge write: a pre-merge read failure parked the delivery in
 	// needs_input while the candidate, review and approval stayed valid.
 	// A human resume may continue the merge from this breakpoint — fully
