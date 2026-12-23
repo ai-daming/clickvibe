@@ -15,18 +15,25 @@ import (
 )
 
 func (f *fixture) Comments(_ context.Context, id string) ([]p.Comment, error) {
-	return f.comments[id], f.commentErr
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]p.Comment(nil), f.comments[id]...), f.commentErr
 }
 func (f *fixture) Comment(ctx context.Context, id string, c p.Comment) error {
+	f.mu.Lock()
 	if id == f.gateIssue && f.commentGate != nil {
-		if f.commentEntered != nil {
-			close(f.commentEntered)
+		entered, gate := f.commentEntered, f.commentGate
+		f.mu.Unlock()
+		if entered != nil {
+			close(entered)
 		}
-		<-f.commentGate
+		<-gate
+		f.mu.Lock()
 		// Only the first gated write blocks; later writes pass through.
 		f.commentGate = nil
 		f.gateIssue = ""
 	}
+	defer f.mu.Unlock()
 	if f.commentErr != nil {
 		return f.commentErr
 	}
