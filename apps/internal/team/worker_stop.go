@@ -78,6 +78,7 @@ func (t *team) stopWorker(ctx context.Context, out operation) {
 			member.stop()
 			member.stop = nil
 		}
+		t.interruptBoardLocked(member.id)
 		member.stopped = true
 		// The live claim window closes with the member: a revived
 		// session binds its own, so a stopped session's late receipts

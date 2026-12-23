@@ -24,15 +24,19 @@ import (
 func (t *team) memberEnv(m *member) ([]string, error) {
 	tmp := filepath.Join(t.dir, "tmp", m.id)
 	art := filepath.Join(t.dir, "artifacts", m.id)
+	return t.envDirs(m.id, tmp, art)
+}
+
+func (t *team) envDirs(id, tmp, art string) ([]string, error) {
 	for _, d := range []string{tmp, art} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
-			return nil, fmt.Errorf("member %s env: %s", m.id, redactSecrets(oneLine(fmt.Sprintf("create %s: %v", d, err))))
+			return nil, fmt.Errorf("member %s env: %s", id, redactSecrets(oneLine(fmt.Sprintf("create %s: %v", d, err))))
 		}
 	}
 	env := []string{"TMPDIR=" + tmp, "CV_ARTIFACT_DIR=" + art}
 	cache, err := t.buildCache()
 	if err != nil {
-		return nil, fmt.Errorf("member %s env: %s", m.id, redactSecrets(oneLine(err.Error())))
+		return nil, fmt.Errorf("member %s env: %s", id, redactSecrets(oneLine(err.Error())))
 	}
 	return append(env, append(toolCacheEnv(tmp), "GOCACHE="+cache)...), nil
 }

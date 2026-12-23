@@ -1212,6 +1212,6 @@ func (s *toolSession) observeCommandSnap(command, stage, output string, snap *na
 	}
 	pending := len(t.inbox[m.id]) > 0
 	t.mu.Unlock()
-	_ = t.logMemberEvent(s.ctx, m, protocol.Event{Kind: "command", Text: line})
+	_ = t.logMemberEvent(s.logContext(), m, protocol.Event{Kind: "command", Text: line})
 	return pending
 }
