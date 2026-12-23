@@ -109,7 +109,7 @@ func TestJournalLaunchHandoffByteExact(t *testing.T) {
 	if originals != len(js.Files) {
 		t.Fatalf("original events=%d, recorded files=%d", originals, len(js.Files))
 	}
-	if len(js.Files) != 6 || len(js.Gaps) != 0 { // meta + 3 bodies + 1 native file + evidence.json
+	if len(js.Files) != 7 || len(js.Gaps) != 0 { // meta + 3 bodies + 1 native file + evidence.json + usage.json
 		t.Fatalf("summary files=%d gaps=%v", len(js.Files), js.Gaps)
 	}
 	// Every recorded file is readable back from the original store
@@ -463,7 +463,7 @@ func TestJournalHandoffRefusalKeepsSpoolForSweep(t *testing.T) {
 	sink.artifactRoot = t.TempDir()
 	newDurableJournal(tm)
 	summary, originals := journalKinds(sink)
-	if len(summary) != 2 || originals != 5 { // meta + input + final + native file + evidence.json
+	if len(summary) != 2 || originals != 6 { // meta + input + final + native file + evidence.json + usage.json
 		t.Fatalf("recovery after refusal: summaries=%d originals=%d", len(summary), originals)
 	}
 	if _, err := os.Stat(sp); !os.IsNotExist(err) {

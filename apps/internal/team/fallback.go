@@ -31,7 +31,23 @@ func modelLabel(argv []string) string {
 	if len(argv) == 0 {
 		return "unknown"
 	}
-	var provider, model string
+	provider, model := modelPartsOf(argv)
+	switch {
+	case provider != "" && model != "":
+		return provider + "/" + model
+	case model != "":
+		return model
+	case provider != "":
+		return provider
+	default:
+		return filepath.Base(argv[0])
+	}
+}
+
+// modelPartsOf extracts the secret-safe provider and model labels of a
+// model command argv — the same fields modelLabel composes and the same
+// fields a fallback switch record cites.
+func modelPartsOf(argv []string) (provider, model string) {
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
 		if arg == "--" {
@@ -50,18 +66,17 @@ func modelLabel(argv []string) string {
 			model = strings.TrimPrefix(arg, "--model=")
 		}
 	}
-	provider = redactSecrets(strings.TrimSpace(provider))
-	model = redactSecrets(strings.TrimSpace(model))
-	switch {
-	case provider != "" && model != "":
-		return provider + "/" + model
-	case model != "":
-		return model
-	case provider != "":
-		return provider
-	default:
-		return filepath.Base(argv[0])
-	}
+	return redactSecrets(strings.TrimSpace(provider)), redactSecrets(strings.TrimSpace(model))
+}
+
+// launchSwitch records that this launch is a fallback attempt: which
+// provider and model ran immediately before it, and the bounded redacted
+// cause of that candidate's failure. The zero value means the launch is
+// the round's first candidate, not a fallback — nothing is invented.
+type launchSwitch struct {
+	PreviousProvider string
+	PreviousModel    string
+	SwitchReason     string
 }
 
 type cooldownEntry struct {
