@@ -296,8 +296,11 @@ func (c *Client) Claim(ctx context.Context, op string, supportsParallelProgress 
 	return
 }
 
+// claim is the Runner's ordinary claim path. The Node and its Team recover v2
+// development progress, so ordinary claims advertise that support; queue-only
+// polls never carry the capability header (Claim gates it to ClaimAny/Work).
 func (c *Client) claim(ctx context.Context, op string) (p.Job, error) {
-	return c.Claim(ctx, op, false)
+	return c.Claim(ctx, op, true)
 }
 
 // SetTeamSnapshot registers (fn non-nil) or withdraws (nil) the sampler the

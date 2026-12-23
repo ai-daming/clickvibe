@@ -110,11 +110,38 @@ func (s *Server) verifyParallelProgressUpdate(ctx context.Context, repo string, 
 	for _, worker := range next.Workers {
 		after[worker.Source()] = worker
 	}
+	var removedPending []p.ProgressWorker
 	for _, worker := range previous.Workers {
 		source := worker.Source()
 		before[source] = worker
 		if _, exists := after[source]; !exists && worker.AdoptedBy == "" && !progressAncestor(ctx, repo, worker.Head, j.Head) {
-			return errors.New("snapshot would discard a pending Worker head")
+			removedPending = append(removedPending, worker)
+		}
+	}
+	var evidence *workerProgressEvidence
+	readEvidence := func() (*workerProgressEvidence, error) {
+		if evidence != nil {
+			return evidence, nil
+		}
+		ev, err := s.readWorkerProgressEvidence(ctx, j, removedPending)
+		if err != nil {
+			return nil, fmt.Errorf("read Worker source evidence: %w", err)
+		}
+		evidence = ev
+		return evidence, nil
+	}
+	// Dropping a pending Worker from the snapshot is only safe when a
+	// confirmed withdrawal recorded against that exact delegation retired
+	// it. Any other omission would silently discard recoverable work.
+	if len(removedPending) > 0 {
+		ev, err := readEvidence()
+		if err != nil {
+			return err
+		}
+		for _, worker := range removedPending {
+			if !ev.stops[worker.Source()] {
+				return errors.New("snapshot would discard a pending Worker head")
+			}
 		}
 	}
 
@@ -146,39 +173,85 @@ func (s *Server) verifyParallelProgressUpdate(ctx context.Context, repo string, 
 			handoffs = append(handoffs, worker)
 		}
 	}
-	return s.verifyWorkerProgressEvidence(ctx, j, session, newSources, handoffs)
-}
-
-func (s *Server) verifyWorkerProgressEvidence(ctx context.Context, j p.Job, session string, sources, handoffs []p.ProgressWorker) error {
-	if len(sources) == 0 && len(handoffs) == 0 {
+	if len(newSources) == 0 && len(handoffs) == 0 {
 		return nil
 	}
-	events, err := s.LogsQuery(ctx, p.LogQuery{Project: j.Project.Name, Issue: j.Issue.ID, Session: session})
+	ev, err := readEvidence()
 	if err != nil {
-		return fmt.Errorf("read Worker source evidence: %w", err)
+		return err
 	}
-	assignments := make(map[p.WorkerSource]bool)
-	handoffCommits := make(map[p.WorkerSource][][]string)
-	for _, event := range events {
-		switch {
-		case workerAssign(event):
-			assignments[workerEventSource(event, event.To)] = true
-		case workerDone(event):
-			source := workerEventSource(event, event.Agent)
-			handoffCommits[source] = append(handoffCommits[source], event.Commits)
-		}
-	}
-	for _, worker := range sources {
-		if !assignments[worker.Source()] {
+	for _, worker := range newSources {
+		if !ev.assignments[worker.Source()] {
 			return errors.New("Worker source has no confirmed delegation in this claim")
 		}
 	}
 	for _, worker := range handoffs {
-		if !slices.ContainsFunc(handoffCommits[worker.Source()], func(commits []string) bool {
+		if !slices.ContainsFunc(ev.handoffCommits[worker.Source()], func(commits []string) bool {
 			return workerHandoffMatches(worker, commits)
 		}) {
 			return errors.New("Worker handoff does not match the recorded result")
 		}
 	}
 	return nil
+}
+
+// workerProgressEvidence indexes the durable issue events that decide
+// whether a Worker snapshot may add, hand back or drop a delegation. The
+// query keeps only this claim's assign/done events and stop events for the
+// delegations being dropped; a confirmed withdrawal recorded for an exact
+// delegation remains authoritative across later claims without scanning
+// unrelated issue history.
+type workerProgressEvidence struct {
+	assignments    map[p.WorkerSource]bool
+	handoffCommits map[p.WorkerSource][][]string
+	stops          map[p.WorkerSource]bool
+}
+
+func (s *Server) readWorkerProgressEvidence(ctx context.Context, j p.Job, removed []p.ProgressWorker) (*workerProgressEvidence, error) {
+	session := p.RunSession(j.Claim)
+	removedSources := make(map[p.WorkerSource]bool, len(removed))
+	for _, worker := range removed {
+		removedSources[worker.Source()] = true
+	}
+	events, err := s.logsQuery(ctx, p.LogQuery{Project: j.Project.Name, Issue: j.Issue.ID}, func(e p.Event) bool {
+		switch {
+		case workerAssign(e), workerDone(e):
+			return e.Session == session
+		case workerStop(e):
+			if len(removedSources) == 0 {
+				return false
+			}
+			if removedSources[workerEventSource(e, e.To)] {
+				return true
+			}
+			return e.WorkerSource != nil && removedSources[*e.WorkerSource]
+		default:
+			return false
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	ev := &workerProgressEvidence{
+		assignments:    make(map[p.WorkerSource]bool),
+		handoffCommits: make(map[p.WorkerSource][][]string),
+		stops:          make(map[p.WorkerSource]bool),
+	}
+	for _, event := range events {
+		switch {
+		case workerAssign(event):
+			ev.assignments[workerEventSource(event, event.To)] = true
+		case workerDone(event):
+			source := workerEventSource(event, event.Agent)
+			ev.handoffCommits[source] = append(ev.handoffCommits[source], event.Commits)
+		case workerStop(event):
+			if acting := workerEventSource(event, event.To); acting.Valid() {
+				ev.stops[acting] = true
+			}
+			if event.WorkerSource != nil && event.WorkerSource.Valid() {
+				ev.stops[*event.WorkerSource] = true
+			}
+		}
+	}
+	return ev, nil
 }

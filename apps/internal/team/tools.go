@@ -477,6 +477,14 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 	if err == nil {
 		s.used = true
 	}
+	// #803: a tool returned — success or failure alike — and the member may
+	// have committed in its own checkout. Observe the executing worker's
+	// clone once per return after the evidence record closed; discussion and
+	// verification reply rounds never sync. The observation is synchronous
+	// only through the enqueue point, never waits for the upload, stays
+	// fail-open, and never changes this result. Receipt replays return above
+	// without observing twice.
+	s.observeWorkerToolReturn()
 	return reply
 }
 

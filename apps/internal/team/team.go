@@ -151,11 +151,12 @@ type member struct {
 	lastLaunch      launchRef // latest actual CLI launch, for native tool correlation; guarded by t.mu
 	sessionNoteDone bool      // the no-session persistence note was already logged once (t.mu)
 	stop            context.CancelFunc
-	item            string      // batch identity (request/position) of the member's current delegation
-	discussionFrom  string      // non-empty only while a worker answers a discussion; protected by t.mu
-	recovered       *workResult // historical work carried by the current live delegation
-	answerOf        *workResult // only a clean answer may retain the immediately preceding result; guarded by t.mu
-	syncedBase      string      // #691 delivery and cv_sync baseline: the round base on resume, advanced by cv_sync; guarded by t.mu
+	item            string          // batch identity (request/position) of the member's current delegation
+	discussionFrom  string          // non-empty only while a worker answers a discussion; protected by t.mu
+	recovered       *workResult     // historical work carried by the current live delegation
+	answerOf        *workResult     // only a clean answer may retain the immediately preceding result; guarded by t.mu
+	syncedBase      string          // #691 delivery and cv_sync baseline: the round base on resume, advanced by cv_sync; guarded by t.mu
+	sync            workerSyncState // #803 incremental progress sync; guarded by t.mu; reset per delegation round
 	// kind is the organizational role the Lead invited this reviewer with
 	// (empty delivery, specialist, consult), mustObject binds an
 	// object-only review: every formal handoff of that review must name
@@ -305,15 +306,16 @@ type team struct {
 	// optional ProgressSaver seam once at startup; expect stays the claim's
 	// initial progress version (or empty) for every save, while Node tracks
 	// consecutive confirmed versions internally.
-	progressSaver   protocol.ProgressSaver
-	progressExpect  string
-	progressParent  context.Context
-	progressInitial protocol.ProgressCommitMeta
-	progressStart   string
-	progressMu      sync.Mutex // serializes snapshot requests and finalization
-	progressClosed  bool
-	progressWorkers []protocol.ProgressWorker
-	progress        *devProgress
+	progressSaver     protocol.ProgressSaver
+	progressExpect    string
+	progressParent    context.Context
+	progressInitial   protocol.ProgressCommitMeta
+	progressStart     string
+	progressMu        sync.Mutex // serializes snapshot requests and finalization
+	progressClosed    bool
+	progressWorkers   []protocol.ProgressWorker
+	progressWithdrawn map[protocol.WorkerSource]bool
+	progress          *devProgress
 }
 
 // RunOption adjusts one Run's process-local wiring without changing the
@@ -544,6 +546,7 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			return protocol.Result{}, err
 		}
 		t.progressInitial = meta
+		t.progressWorkers = append([]protocol.ProgressWorker{}, meta.Workers...)
 		t.restoreWorkerResults(meta, version)
 		t.base, err = t.resumeProgressHead(ctx, meta.ResumeHead())
 		if err != nil {
@@ -1324,6 +1327,39 @@ func (t *team) finishWorker(ctx context.Context, r *workResult) bool {
 	if m != nil && m.recovered != nil && !m.stopped {
 		m.recovered.err = r.err
 	}
+	var handbackSync bool
+	var fullNote string
+	var answerMarker bool
+	var markerDeleg int
+	if r.err == nil && r.answerOnly && m != nil && m.role == "worker" &&
+		m.answerOf != nil && t.progressV2EnabledLocked() {
+		// A validated answer-only round must be excluded from the Server's
+		// newerRound/continued logic; the v2 round start already logged its
+		// assign event. Old protocol never emits this marker.
+		answerMarker = true
+		markerDeleg = r.deleg
+	}
+	if r.err == nil && !r.answerOnly && m != nil && m.role == "worker" &&
+		!m.stopped && m.wt != "" && t.job.Queue == nil && t.progressSaver != nil &&
+		t.progressV2EnabledLocked() {
+		start, head := r.start, r.head
+		if start == "" {
+			start = m.start
+		}
+		if head == "" {
+			head = start
+		}
+		source := protocol.WorkerSource{Session: t.session, Member: m.id, Delegation: r.deleg}
+		if _, full := t.upsertProgressWorkerLocked(source, start, head, true); full {
+			origin := r.origin
+			if !origin.Valid() {
+				origin = source
+			}
+			fullNote = fmt.Sprintf("development progress holds %d Worker sources; cannot save continuation %s at %s",
+				protocol.ProgressMaxSources, workerSourceSelector(origin), head)
+		}
+		handbackSync = true
+	}
 	follow := r.err == nil && ctx.Err() == nil && t.reserveFollowLocked(m)
 	if !follow {
 		delete(t.busy, r.id)
@@ -1332,8 +1368,14 @@ func (t *team) finishWorker(ctx context.Context, r *workResult) bool {
 		}
 	}
 	t.mu.Unlock()
-	if r.err == nil && !r.answerOnly && r.origin.Valid() {
-		t.recordProgress(ctx, "", "", r)
+	if fullNote != "" {
+		t.note("lead", fullNote)
+	}
+	if answerMarker && m != nil {
+		t.logWorkerAnswerBestEffort(ctx, m, markerDeleg)
+	}
+	if handbackSync {
+		t.queueV2Progress(ctx)
 	}
 	// The state end: done with its summary, commits and base, or failed with
 	// its cause. One record per end, so the dispatch-to-end timeline closes.
@@ -1396,6 +1438,7 @@ func (t *team) reserveFollowLocked(m *member) bool {
 				m.answerOf = nil
 			}
 			m.deleg++
+			m.sync = workerSyncState{}
 			if v.item != "" {
 				m.item = v.item
 			}
@@ -1686,17 +1729,28 @@ func (t *team) workerTurn(ctx context.Context, m *member, base string, inputs []
 		t.mu.Lock()
 		m.start, res.start = head, head
 		task := m.task
+		v2Progress := t.progressV2EnabledLocked()
 		// The round base is the checkout's trusted baseline for delivery
 		// and cv_sync: a stale synced baseline must not survive adoption,
 		// and sync needs a commit the trusted repository knows (#691).
 		m.syncedBase = base
+		m.sync = workerSyncState{}
 		t.mu.Unlock()
-		if res.origin != (protocol.WorkerSource{}) {
-			// A follow-up gets its own round. Its work can only be recovered
-			// through that round's assignment and exact handback, even if a
-			// prior turn used the same clone or received a private message.
-			_ = t.logEvent(ctx, protocol.Event{Agent: "lead", Role: "lead", Kind: "assign", To: m.id,
-				Text: protocol.Diagnostic(task), Delegation: res.deleg, WorkerSource: &res.origin})
+		// One assign event per delegation round, written once at the round's
+		// start. v2 progress covers every continuation round (including a
+		// Lead talk resume) so a later handback has its session's dispatch
+		// evidence; a successful pure reply is marked separately. Old
+		// protocol keeps its original event shape (recovered only). An
+		// uncertain write is never retried under a fresh event ID: a
+		// duplicate assignment would invalidate this round's handback.
+		if res.origin != (protocol.WorkerSource{}) || v2Progress {
+			ev := protocol.Event{Agent: "lead", Role: "lead", Kind: "assign", To: m.id,
+				Text: protocol.Diagnostic(task), Delegation: res.deleg}
+			if res.origin != (protocol.WorkerSource{}) {
+				origin := res.origin
+				ev.WorkerSource = &origin
+			}
+			_ = t.logEvent(ctx, ev)
 		}
 		_ = t.logMemberEvent(ctx, m, protocol.Event{Kind: "worker_started", Text: res.item})
 	}
