@@ -304,7 +304,14 @@ type Job struct {
 	// ResumeEvidence is the verified delivery evidence for the standing
 	// approval of this exact job. Empty means ordinary Team execution.
 	ResumeEvidence string `json:"resume_evidence,omitempty"`
-	Feedback       string `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
+	// Recovery names a formal approval the Server could verify against its
+	// persisted review record whose delivery evidence is incomplete
+	// (#820): the team reuses that approval and produces only what
+	// Recovery.Missing names. Unverified approvals leave it unset and take
+	// ordinary execution; complete ready receipts keep travelling in
+	// ResumeEvidence.
+	Recovery *DeliveryRecovery `json:"recovery,omitempty"`
+	Feedback string            `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
 	// FeedbackHuman is the claim-time digest of the thread's human feedback,
 	// persisted with the lease so a failed round can tell its own progress
 	// conversation apart from late user feedback after a restart. It is a
