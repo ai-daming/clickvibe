@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -162,6 +163,7 @@ var seed struct {
 	once       sync.Once
 	files      fstest.MapFS
 	base, head string
+	indexInit  []byte
 }
 
 func testRepo(t *testing.T) string {
@@ -191,6 +193,22 @@ func testRepo(t *testing.T) string {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Build one pre-initialized log-index database and keep its bytes.
+		// Every test server would otherwise open a fresh SQLite file and
+		// re-run the schema DDL, which is the dominant single cost of this
+		// package under -race. Seeding the initialized file lets the server
+		// take the cheap already-initialized schema path instead.
+		tmp := t.TempDir()
+		db, err := openLogIndex(filepath.Join(tmp, logIndexDirName, logIndexDBName), true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if seed.indexInit, err = os.ReadFile(filepath.Join(tmp, logIndexDirName, logIndexDBName)); err != nil {
+			t.Fatal(err)
+		}
 	})
 	if err := os.CopyFS(d, seed.files); err != nil {
 		t.Fatal(err)
@@ -204,6 +222,15 @@ func setup(t *testing.T, manual bool) (*Server, *fixture, p.Project, string) {
 	project := p.Project{Name: "demo", Kind: "local", Path: d, Base: "main", Manual: manual}
 	f := &fixture{issues: []p.Issue{{ID: "opaque", Title: "work", Body: "goal"}}, base: seed.base}
 	root := t.TempDir()
+	// Seed the pre-initialized log index so the server takes the cheap
+	// already-initialized schema path instead of re-running the SQLite
+	// DDL for every fresh test server under -race.
+	if err := os.MkdirAll(filepath.Join(root, logIndexDirName), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, logIndexDirName, logIndexDBName), seed.indexInit, 0600); err != nil {
+		t.Fatal(err)
+	}
 	s, err := New(root, []p.Project{project}, map[string]p.Host{"demo": f}, true)
 	if err != nil {
 		t.Fatal(err)

@@ -100,6 +100,7 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 		add("no_changes", "Report that the original target already satisfies the request.", "summary")
 	case "worker":
 		add("done", "Submit your work and describe the result and checks. The harness records the commits. A reply to a follow-up question without edits can use cv_talk alone.", "summary")
+		add("sync", "Merge the team's latest integration baseline one-way into your own private checkout. Call it when the Lead has integrated finished teammate work with cv_integrate and your checkout needs that new code. Takes no arguments. Reports the sync status as-is: the merge is skipped as already up to date when the baseline has not advanced; a dirty worktree or a merge conflict aborts cleanly and keeps your uncommitted changes and branch exactly as they were, with the cause and conflicting paths in the error. Your checkout never gains a writable remote.")
 	case "reviewer":
 		reviewFields := func(required ...string) []string {
 			return append(required, "scope?", "acceptance?", "evidence?", "architecture?", "object?", "object_digest?", "findings?")
@@ -579,6 +580,14 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			id = s.me.id
 		}
 		return s.team.queryTeam(id, req.Artifact, req.Offset)
+	}
+	if name == "cv_sync" {
+		// The worker-owned baseline sync is a direct call, not a recorded
+		// handoff: it changes only the member's own checkout and returns the
+		// sync status string as-is. Only a worker's non-reply session reaches
+		// here — the reply set returns before the role switch offers it, and
+		// the reviewer role never declares it.
+		return s.team.syncBaseline(s.ctx, s.me)
 	}
 	var op operation
 	decoder := json.NewDecoder(bytes.NewReader(args))
