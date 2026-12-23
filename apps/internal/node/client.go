@@ -503,6 +503,13 @@ func (c *Client) sendLogs(ctx context.Context, wait bool) error {
 	if e != nil {
 		return e
 	}
+	// A refused entry must not hold the queue: the spool is drained oldest
+	// first, so one archive the Server declines — an old claim's PUT for
+	// evidence it has not registered as pending — would otherwise keep
+	// every later entry undelivered forever. The declined entry stays
+	// durably pending (its content is never written, so it can never be
+	// published as saved) and the refusal is still reported at the end.
+	var refused error
 	for _, f := range files {
 		if !pendingEntry(f.Name()) {
 			continue
@@ -522,6 +529,10 @@ func (c *Client) sendLogs(ctx context.Context, wait bool) error {
 		}
 		if publish {
 			if err := c.uploadArtifact(ctx, event, path, wait); err != nil {
+				if errors.Is(err, ErrRevoked) {
+					refused = err
+					continue
+				}
 				return err
 			}
 		}
@@ -543,7 +554,7 @@ func (c *Client) sendLogs(ctx context.Context, wait bool) error {
 			return err
 		}
 	}
-	return nil
+	return refused
 }
 
 func (c *Client) retryPendingLogs(ctx context.Context) {
