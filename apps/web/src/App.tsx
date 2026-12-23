@@ -24,6 +24,7 @@ export default function App() {
   const [collapsed, setCollapsed] = useState(false)
   const [drawer, setDrawer] = useState(false)
   const [systemScope, setSystemScope] = useState({ project: '', page: 'overview' as OpsSubview })
+  const [fromSystem, setFromSystem] = useState(false)
   const [boardScope, setBoardScope] = useState(DEFAULT_BOARD_SCOPE)
   const menu = useRef<HTMLButtonElement>(null)
   const collapseButton = useRef<HTMLButtonElement>(null)
@@ -64,6 +65,17 @@ export default function App() {
     setView('workspace')
   }, [])
 
+  const openSystemIssue = useCallback((project: string, issue: string) => {
+    setFromSystem(true)
+    openIssue(project, issue)
+  }, [openIssue])
+
+  const returnToSystem = useCallback(() => {
+    setFromSystem(false)
+    setDrawer(false)
+    setView('ops')
+  }, [])
+
   const focusConsumed = useCallback(() => setFocusIssue(null), [])
   const entryConsumed = useCallback(() => setOpsEntry(null), [])
 
@@ -77,9 +89,9 @@ export default function App() {
         return
       }
       setOpsEntry({ target, nonce: ++opsNonce.current })
-      setView('ops')
+      returnToSystem()
     },
-    [openIssue],
+    [openIssue, returnToSystem],
   )
 
   const system = view === 'ops'
@@ -117,8 +129,11 @@ export default function App() {
         <NavTabs
           view={view}
           onChange={(v) => {
-            setView(v)
-            setDrawer(false)
+            if (v === 'ops') returnToSystem()
+            else {
+              setView(v)
+              setDrawer(false)
+            }
           }}
         />
       </header>
@@ -129,11 +144,12 @@ export default function App() {
           onLocate={onLocate}
           active={!system}
           onNavigate={() => setDrawer(false)}
+          onReturnToSystem={fromSystem ? returnToSystem : undefined}
         />
       </div>
       {system && (
         <OpsArea
-          onOpenIssue={openIssue}
+          onOpenIssue={openSystemIssue}
           entry={opsEntry}
           onEntryConsumed={entryConsumed}
           scope={systemScope}

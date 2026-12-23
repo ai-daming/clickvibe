@@ -164,7 +164,7 @@ describe('OpsRuntime data rendering', () => {
     expect(fetchMock.mock.calls[0][0]).toBe('/api/status')
     expect((fetchMock.mock.calls[0][1] as RequestInit).cache).toBe('no-store')
 
-    expect(screen.getByLabelText('运行态')).toBeInTheDocument()
+    expect(screen.getByLabelText('系统总览')).toBeInTheDocument()
     expect(screen.getByTestId('runtime-meta')).toHaveTextContent('更新于')
     expect(screen.getByTestId('runtime-meta')).toHaveTextContent('每 10 秒自动刷新')
     expect(screen.getByTestId('runtime-summary')).toHaveTextContent(
@@ -285,6 +285,40 @@ describe('OpsRuntime data rendering', () => {
       .getAllByTestId('runtime-runner')
       .find((el) => el.textContent?.includes('r-c'))
     expect(over).toHaveTextContent('剩余容量：0')
+  })
+
+  it('exposes two titled sources on the same shared machine and opens their own projects', async () => {
+    const status = makeStatus()
+    status.teams[1] = {
+      ...status.teams[1], issue: '12', title: 'Other project work', runner_id: 'runner-a',
+    }
+    const onOpenIssue = vi.fn()
+    stubStatus(status)
+    render(<OpsRuntime {...props} project="foo" page={{ id: 'runner-team', label: 'Runner 与 Team' }} onOpenIssue={onOpenIssue} />)
+
+    const [shared, other] = await screen.findAllByTestId('runtime-runner')
+    expect(shared).toHaveTextContent('整机共享')
+    expect(shared).toHaveTextContent('当前运行尚未上报运行状态')
+    expect(other).not.toHaveTextContent('Other project work')
+    fireEvent.click(within(shared).getByRole('button', { name: 'foo · #12 · feat: demo' }))
+    fireEvent.click(within(shared).getByRole('button', { name: 'bar · #12 · Other project work' }))
+    expect(onOpenIssue.mock.calls).toEqual([['foo', '12'], ['bar', '12']])
+  })
+
+  it('places verified resource and service exceptions at the top of the overview', async () => {
+    const status = makeStatus()
+    status.runners[0].active = 3
+    delete status.teams[1].runner_id
+    status.channels.intake.state = 'error'
+    await renderLoaded(status)
+
+    const exceptions = screen.getByRole('region', { name: '需关注' })
+    expect(exceptions).toHaveTextContent('runner-b')
+    expect(exceptions).toHaveTextContent('槽位已用满')
+    expect(exceptions).toHaveTextContent('bar · #13')
+    expect(exceptions).toHaveTextContent('未归属 Runner')
+    expect(exceptions).toHaveTextContent('快照未上报')
+    expect(exceptions).toHaveTextContent('Intake 讨论服务异常')
   })
 
   it('renders merge queue waits: normal hosted CI, fault retry steps and legacy entries', async () => {
@@ -500,6 +534,61 @@ describe('OpsRuntime data rendering', () => {
   })
 })
 
+it('routes the system runtime tabs to their own content using one status read', async () => {
+  const status = makeStatus()
+  status.projects.push({ ...status.projects[0], name: 'bar', queue: [] })
+  status.audit_preservation = { complete: true, pending: 0 }
+  const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path === '/api/projects') return jsonResponse({ projects: ['foo', 'bar'], version: 'v1.0' })
+    if (path === '/api/items') return jsonResponse({ items: [] })
+    if (path === '/api/status') {
+      expect(init?.cache).toBe('no-store')
+      return jsonResponse(status)
+    }
+    throw new Error('unexpected fetch: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const onOpenIssue = vi.fn()
+  const onScopeChange = vi.fn()
+  render(<OpsArea onOpenIssue={onOpenIssue} onScopeChange={onScopeChange} />)
+  const navigate = (label: string) => {
+    fireEvent.click(screen.getByRole('tab', { name: label }))
+    expect(screen.getByRole('tab', { name: label, selected: true })).toBeInTheDocument()
+  }
+
+  expect(await screen.findByText('ClickVibe · v1.0')).toBeVisible()
+  navigate('系统总览')
+  expect(await screen.findByTestId('runtime-summary')).toBeVisible()
+
+  navigate('Runner 与 Team')
+  expect(screen.getByRole('button', { name: 'foo · #12 · feat: demo' })).toBeVisible()
+  expect(screen.queryByTestId('runtime-channel')).toBeNull()
+
+  navigate('项目运行状态')
+  expect(screen.getByRole('article', { name: 'foo' })).toBeVisible()
+  expect(screen.getByRole('article', { name: 'bar' })).toBeVisible()
+  expect(screen.queryByTestId('runtime-runner')).toBeNull()
+  fireEvent.change(screen.getByLabelText('系统项目筛选'), { target: { value: 'bar' } })
+  expect(screen.queryByRole('article', { name: 'foo' })).toBeNull()
+  expect(onScopeChange).toHaveBeenLastCalledWith({ page: 'project-runtime', project: 'bar' })
+  expect(onOpenIssue).not.toHaveBeenCalled()
+
+  navigate('渠道健康')
+  expect(screen.getByText('飞书')).toBeVisible()
+  expect(screen.getByText('Intake 讨论服务')).toBeVisible()
+  expect(screen.queryByRole('article', { name: 'bar' })).toBeNull()
+
+  navigate('审计留证')
+  expect(screen.getByTestId('runtime-audit')).toBeVisible()
+  expect(screen.queryByTestId('runtime-channel')).toBeNull()
+
+  navigate('Runner 与 Team')
+  expect(screen.getByRole('button', { name: 'foo · #12 · feat: demo' })).toBeVisible()
+  navigate('项目运行状态')
+  expect(screen.getByLabelText('系统项目筛选')).toHaveValue('bar')
+  expect(fetchMock.mock.calls.filter(([path]) => path === '/api/status')).toHaveLength(1)
+})
+
 describe('OpsRuntime refresh lifecycle', () => {
   it('auto-refreshes every 10 seconds, supports manual refresh and stops on unmount', async () => {
     vi.useFakeTimers()
@@ -689,7 +778,7 @@ describe('OpsRuntime failure paths', () => {
     expect(alert).not.toHaveTextContent('CV_SERVER_TOKEN')
   })
 
-  it('clears the old snapshot and reports malformed status data without crashing', async () => {
+  it('keeps the known queue entry and runner when the refreshed wait details are malformed', async () => {
     let call = 0
     const fetchMock = vi.fn(async () => {
       call++
@@ -711,10 +800,50 @@ describe('OpsRuntime failure paths', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '手动刷新运行态' }))
     const alert = await screen.findByRole('alert')
-    expect(alert).toHaveTextContent('运行态数据异常，已清除旧数据')
-    expect(screen.queryByText('runner-a')).not.toBeInTheDocument()
-    expect(screen.getByText('未显示运行态数据，可点击重试。')).toBeInTheDocument()
+    expect(alert).toHaveTextContent('GET /api/status')
+    expect(alert).toHaveTextContent('foo · #12')
+    expect(alert).toHaveTextContent('等待详情')
+    expect(screen.getByText('runner-a')).toBeInTheDocument()
+    expect(screen.getAllByTestId('runtime-queue-row')).toHaveLength(2)
     expect(screen.getByRole('button', { name: '重试' })).toBeInTheDocument()
+  })
+
+  it('keeps a runner and its teams visible when one machine counter is malformed', async () => {
+    const data = makeStatus()
+    data.runners[0].capacity = -1
+    await renderLoaded(data)
+    const alert = screen.getByRole('alert')
+    expect(alert).toHaveTextContent('runner-a')
+    expect(alert).toHaveTextContent('容量')
+    const [runner] = screen.getAllByTestId('runtime-runner')
+    expect(runner).toHaveTextContent('活跃 / 容量：1 / 未上报')
+    expect(runner).toHaveTextContent('foo · #12')
+    expect(runner).not.toHaveTextContent('剩余容量：')
+    expect(screen.getByTestId('runtime-summary')).toHaveTextContent('在线槽位统计不完整')
+    expect(screen.getByTestId('runtime-summary')).not.toHaveTextContent('运行中 1 / 0')
+  })
+
+  it('distinguishes missing runtime sections from confirmed empty Go slices', async () => {
+    await renderLoaded({ teams: null, projects: null, channels: { feishu: { state: 'connected' } } })
+    expect(screen.getByRole('alert')).toHaveTextContent('Runner 列表未返回')
+    expect(screen.getByTestId('runtime-summary')).toHaveTextContent('Runner 状态不可用')
+    expect(screen.getByTestId('runtime-summary')).not.toHaveTextContent('0 台')
+    expect(screen.getByText('长连接已连接')).toBeInTheDocument()
+  })
+
+  it('keeps confirmed project facts without guessing a missing implementation rule or queue position', async () => {
+    const data = makeStatus()
+    delete data.projects[0].require_spec
+    data.projects[0].queue[0].stage = 'invalid'
+    await renderLoaded(data)
+
+    const project = within(screen.getByRole('article', { name: 'foo' }))
+    expect(project.getByText('未确认')).toBeVisible()
+    expect(project.getByTitle('目标分支：main')).toBeVisible()
+    expect(screen.getByRole('alert')).toHaveTextContent('foo · #12')
+    expect(normalizeStatus(data)?.projects[0]).toMatchObject({
+      queue_partial: true, queue: [expect.objectContaining({ issue: '13', position: 2 })],
+    })
   })
 
   it('keeps the ops shell project alert visible when the runtime view fails', async () => {
@@ -736,7 +865,7 @@ describe('OpsRuntime failure paths', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('服务暂时不可用，请稍后重试')
     expect(fetchMock.mock.calls.some(([p]) => String(p).startsWith('/api/items'))).toBe(true)
 
-    fireEvent.click(screen.getByRole('tab', { name: '运行态' }))
+    fireEvent.click(screen.getByRole('tab', { name: '系统总览' }))
     const runtimeAlert = await screen.findByTestId('runtime-error')
     expect(runtimeAlert).toHaveTextContent('运行态读取失败')
     await waitFor(() => expect(screen.getAllByRole('alert')).toHaveLength(2))
@@ -823,13 +952,25 @@ describe('Runtime snapshot and safety', () => {
       cleanup()
       await renderLoaded(s)
       const teams = screen.getAllByTestId('runtime-team')
-      expect(teams[0]).toHaveTextContent('运行状态内容异常，已拒绝展示。')
+      expect(teams[0]).toHaveTextContent(/运行状态内容异常|诊断设置缺失或格式异常|成员 x 的运行记录格式异常/)
       expect(teams[0]).not.toHaveTextContent('本轮耗时')
       expect(teams[0]).not.toHaveTextContent('-1')
       expect(teams[1]).toHaveTextContent('当前运行尚未上报运行状态')
       expect(screen.getByText('runner-a')).toBeInTheDocument()
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     }
+  })
+
+  it('keeps healthy member observations in a snapshot with one malformed member', async () => {
+    const data = makeStatus()
+    data.teams[0].snapshot!.members[0].elapsed_seconds = -1
+    await renderLoaded(data)
+
+    const team = screen.getAllByTestId('runtime-team')[0]
+    expect(team).toHaveTextContent('worker-a')
+    expect(team).toHaveTextContent('已运行 / 时长上限：1 分钟 / 10 分钟')
+    expect(team).toHaveTextContent('成员 lead 的运行记录格式异常')
+    expect(team).not.toHaveTextContent('-1 秒')
   })
 
   it('treats a null snapshot as not yet reported', async () => {
@@ -1033,7 +1174,7 @@ describe('runtime status validation', () => {
     ],
   ]
 
-  it('rejects malformed payloads instead of guessing values', () => {
+  it('rejects non-objects and identifies the affected part of partial responses', () => {
     for (const [name, mutate] of badCases) {
       if (name === 'non-object') {
         expect(normalizeStatus('status')).toBeNull()
@@ -1043,7 +1184,10 @@ describe('runtime status validation', () => {
       }
       const d = clone(makeStatus()) as unknown as Record<string, unknown>
       mutate(d)
-      expect(normalizeStatus(d), name).toBeNull()
+      const normalized = normalizeStatus(d)
+      expect(Object.values(normalized?.problems ?? {}).flat(), name).not.toHaveLength(0)
+      expect(normalized?.runners.some(runner => runner.id === 'runner-b'), name).toBe(true)
+      expect(normalized?.channels.feishu?.state ?? normalized?.channels.intake?.state, name).toBeTruthy()
     }
   })
 
@@ -1308,16 +1452,7 @@ describe('project merge queue (#846)', () => {
               { status: 503, headers: { 'Content-Type': 'application/json' } },
             )
           }
-          const bad = clone(data) as unknown as {
-            projects: { queue: { wait: Record<string, unknown> }[] }[]
-          }
-          bad.projects[0].queue[0].wait = {
-            kind: 'toString',
-            fault: false,
-            count: 1,
-            next: '2026-12-22T09:50:03Z',
-          }
-          return jsonResponse(bad)
+          return jsonResponse('not-a-status-document')
         }
         return jsonResponse(data)
       })
@@ -1341,7 +1476,7 @@ describe('project merge queue (#846)', () => {
       expect(screen.getByText('未显示运行态数据，可点击重试。')).toBeVisible()
 
       fireEvent.click(within(alert).getByRole('button', { name: '重试' }))
-      expect(await screen.findByText('#12')).toBeVisible()
+      expect(await screen.findByRole('button', { name: '打开工单 foo #12' })).toBeVisible()
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     },
   )
@@ -1365,7 +1500,7 @@ describe('project merge queue (#846)', () => {
     render(
       <OpsRuntime {...props} project="foo" lockedProject onOpenIssue={() => {}} />,
     )
-    expect(await screen.findByText('#12')).toBeVisible()
+    expect(await screen.findByRole('button', { name: '打开工单 foo #12' })).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: '刷新合并队列' }))
     const alert = await screen.findByRole('alert')
     expect(alert).toHaveTextContent('运行态读取失败：服务暂时不可用，请稍后重试')
@@ -1375,7 +1510,7 @@ describe('project merge queue (#846)', () => {
     expect(screen.getByText('未显示运行态数据，可点击重试。')).toBeVisible()
 
     fireEvent.click(screen.getByRole('button', { name: '重试' }))
-    expect(await screen.findByText('#12')).toBeVisible()
+    expect(await screen.findByRole('button', { name: '打开工单 foo #12' })).toBeVisible()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
