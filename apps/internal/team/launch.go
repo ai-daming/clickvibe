@@ -160,6 +160,7 @@ type launchRef struct {
 // raw capture buffers are allocated only when a journal is attached.
 type launchSpan struct {
 	ident    LaunchIdent
+	mem      *member // the owning member; lets finish clear the snapshot's live model
 	role     string
 	cli      string
 	model    string
@@ -176,6 +177,19 @@ type launchSpan struct {
 
 // finish seals the span and hands it to the journal. Safe on a nil span.
 func (t *team) finishLaunch(span *launchSpan, outcome, cause, finalText string, usedTools bool) {
+	// The live model observation ends with the launch itself: the tick
+	// snapshot never keeps reporting a model after the round, switch or end
+	// that owned it (#832). A late seal of an already replaced span leaves a
+	// newer launch's facts alone.
+	if span != nil && span.mem != nil {
+		t.mu.Lock()
+		if span.mem.curLaunch == span {
+			span.mem.curLaunch = nil
+			span.mem.curModel = ""
+			span.mem.curProvider = ""
+		}
+		t.mu.Unlock()
+	}
 	if span == nil || t.launch == nil {
 		return
 	}
@@ -222,6 +236,7 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDi
 			Launch:  m.launchSeq,
 			Attempt: attempt,
 		},
+		mem:     m,
 		role:    m.role,
 		start:   time.Now(),
 		input:   input,
@@ -234,6 +249,12 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDi
 		span.cli = filepath.Base(argv[0])
 	}
 	span.model = modelLabel(argv)
+	// The snapshot's current-model observation (#832): only the model and
+	// provider this launch's own argv explicitly names are provable. A CLI
+	// launched without --model/--provider runs on its configured default —
+	// real for the launch, but never reported as a named current model.
+	m.curProvider, m.curModel = modelPartsOf(argv)
+	m.curLaunch = span
 	// Keep the latest actual launch facts on the member so later native tool
 	// evidence can correlate each call to the CLI launch hosting it.
 	wrapper := ""

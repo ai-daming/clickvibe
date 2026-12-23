@@ -125,6 +125,14 @@ func (t *team) sampleLocked(now time.Time, used time.Duration, paused bool) *pro
 		WatchdogSeconds: int(t.guard.noProgress / time.Second),
 		RotateBytes:     t.guard.rotateBytes,
 		Members:         []protocol.MemberSnapshot{},
+		// The run association (#832): the same identities the launch journal
+		// already scopes every fact with. The instance stays empty when this
+		// run has no journal to derive it from; the Server sanitizes both by
+		// omission, never by rewriting.
+		Session: t.session,
+	}
+	if dj, ok := t.launch.(interface{ journalInstance() string }); ok {
+		snap.Instance = dj.journalInstance()
 	}
 	ids := make([]string, 0, len(t.members))
 	for id := range t.members {
@@ -143,6 +151,13 @@ func (t *team) sampleLocked(now time.Time, used time.Duration, paused bool) *pro
 			Activity:     m.activity,
 			ContextBytes: m.contextBytes,
 			Rotations:    m.histGen,
+			// Current-model facts (#832): only what this member's in-flight
+			// launch explicitly names. finishLaunch clears them with the
+			// launch, so a finished round, a fallback switch or a stopped
+			// member never leaves a residual model behind, and a CLI default
+			// or an older report is never shown as current.
+			Model:    m.curModel,
+			Provider: m.curProvider,
 		}
 		if ms.State == "working" {
 			ms.State = "running"
