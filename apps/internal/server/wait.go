@@ -20,6 +20,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -98,7 +99,7 @@ func (w *extWait) isCI() bool {
 
 func resultWaitFailure(r p.Result) p.WaitFailure {
 	if r.Wait == nil {
-		return p.WaitFailure{Reason: r.Summary}
+		return p.WaitFailure{Reason: legacyWaitDiagnostic(r.Summary)}
 	}
 	failure := *r.Wait
 	switch failure.Stage {
@@ -204,15 +205,16 @@ func waitCause(w *extWait) string {
 	return reason
 }
 
-// waitAdmissionLine renders a confirmed label exclusion over a persisted
-// auto-wait (#793): the reason stays, the promise does not — the backoff
-// remains the retry schedule, and the line explains why a due retry cannot
-// claim, and that removing the exclusion resumes only when the issue then
-// meets the claim rules. The whole line stays within the wait budget.
+// waitAdmissionLine explains why the issue cannot be claimed when the
+// persisted backoff falls due while retaining the original failure cause.
 func waitAdmissionLine(w *extWait, why string) string {
 	head := "已记录自动退避，但当前" + why + "，不符合领取条件，退避到期不会自动重新领取："
-	tail := "解除排除且其他领取条件满足后按原退避计划继续，以实际领取结果为准。"
+	tail := "当前限制解除且其他领取条件满足后，以实际领取结果为准。"
 	return composeWaitLine(w, head, waitCause(w), tail)
+}
+
+func waitNeedsClaim(d *decision) bool {
+	return d.Hold == "" && (d.Delivery == nil || d.Delivery.Pending == "")
 }
 
 // waitUnknownEligibilityLine renders the handoff wait whose eligibility
@@ -240,6 +242,10 @@ func waitEligibilityDetail(pr p.Project, fresh p.Issue, w *extWait, lookupErr er
 		}
 		if pr.RequiredLabel != "" && !hasRequiredLabel(pr, fresh) {
 			return waitAdmissionLine(w, "缺少所需标签 "+pr.RequiredLabel)
+		}
+		if len(fresh.OpenBlockers) != 0 {
+			refs := tailWithin(p.Diagnostic(strings.Join(fresh.OpenBlockers, "、")), waitBudget/4)
+			return waitAdmissionLine(w, "有未解除的原生阻塞工单 "+refs)
 		}
 		return waitLine(w)
 	}
@@ -287,7 +293,7 @@ func (s *Server) armCIApprovalWait(ctx context.Context, pr p.Project, i p.Issue,
 // annotateWaitEligibility re-renders an armed wait's detail against the
 // issue's current admission and records the eligibility check in the
 // delivery audit (#793). The schedule the backoff armed stays untouched —
-// only the user-facing explanation tracks the current labels.
+// only the user-facing explanation tracks the current admission.
 func (s *Server) annotateWaitEligibility(ctx context.Context, pr p.Project, i p.Issue, d *decision, fresh p.Issue, gerr error) error {
 	detail := waitEligibilityDetail(pr, fresh, d.Wait, gerr)
 	if gerr != nil {
@@ -304,7 +310,7 @@ func (s *Server) annotateWaitEligibility(ctx context.Context, pr p.Project, i p.
 // issue copy (#793). The copy is stale — labels may have moved since the
 // claim — so this render cannot re-derive the admission the way a fresh
 // Item or list read does. A wait whose persisted detail the handoff
-// annotated (a confirmed exclusion, or a failed eligibility read) keeps
+// annotated (a confirmed block or a failed eligibility read) keeps
 // that honest wording and carries no due-retry schedule; any other armed
 // wait re-renders the automatic line the schedule backs.
 func (s *Server) releaseItem(n string, i p.Issue, d *decision) p.Item {
@@ -400,9 +406,21 @@ var legacyWaitPromises = strings.NewReplacer(
 	"；系统将按退避计划自动重新领取并继续，无需人工介入。", "",
 )
 
+// Old Runner summaries have a separate provider hint before the cause.
+// Persisted reasons and pause details may already have collapsed newlines.
+var legacyRecoveryHint = regexp.MustCompile(`(?:^…?|\s+)预计恢复时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\s+原因：`)
+
+func legacyWaitDiagnostic(text string) string {
+	return legacyRecoveryHint.ReplaceAllString(legacyWaitPromises.Replace(text), " 原因：")
+}
+
+func isLegacyRunnerWait(w *extWait) bool {
+	return w != nil && w.Kind == "model" && w.Stage == ""
+}
+
 func waitDiagnostic(w *extWait) string {
-	if w.Kind == "model" && w.Stage == "" {
-		return legacyWaitPromises.Replace(w.Reason)
+	if isLegacyRunnerWait(w) {
+		return legacyWaitDiagnostic(w.Reason)
 	}
 	return w.Reason
 }

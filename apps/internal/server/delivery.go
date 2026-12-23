@@ -171,17 +171,14 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		if e := s.armWaitUntil(ctx, pr, i, &d, "model", resultWaitFailure(r), proofUnknown, r.RetryAt, false, false); e != nil {
 			return e
 		}
-		// The handoff note of a live automatic wait must state the current
-		// admission, not the claim-time snapshot: the exclusion may have
-		// been added during the run (#793). A fresh read decides; a failed
-		// read stays unknown — never a confirmed exclusion, never a
-		// guaranteed recovery. The schedule the backoff armed stays
-		// untouched. An exhausted wait returned as a human pause keeps its
-		// own recovery wording: no automatic wait is left to annotate, and
-		// the extra admission read would overwrite the pause's reason with
-		// automatic-wait phrasing.
+		// The handoff describes current admission. Labels and native
+		// blockers can change while Runner owns the issue.
 		if autoWaiting(&d) {
-			if fresh, gerr := h.Get(ctx, i.ID); gerr != nil || !admits(pr, fresh) {
+			fresh, gerr := h.Get(ctx, i.ID)
+			if gerr == nil && admits(pr, fresh) {
+				fresh.OpenBlockers, gerr = s.openBlockers(ctx, pr, fresh)
+			}
+			if gerr != nil || !admits(pr, fresh) || len(fresh.OpenBlockers) != 0 {
 				if e := s.annotateWaitEligibility(ctx, pr, i, &d, fresh, gerr); e != nil {
 					return e
 				}
