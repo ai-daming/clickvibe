@@ -189,11 +189,6 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 		}
 		if e != nil {
 			log.cause = log.SafeError(e.Error())
-			var checkpoint *checkpointOutcomeError
-			if errors.As(e, &checkpoint) {
-				http.Error(w, log.cause, http.StatusInternalServerError)
-				return
-			}
 			// A stale claim conflicts before anything else: the Runner first
 			// learns its claim is gone. The three read-only operations then
 			// mark typed transient failures for the Runner's bounded wait —
