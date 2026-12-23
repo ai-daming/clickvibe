@@ -1,7 +1,9 @@
 import ApproveButton, { type ApprovalProps } from './ApproveButton'
+import ApprovalEvidence from './ApprovalEvidence'
 import type { ConvView, Item } from '../api/types'
 import CollabView from './CollabView'
 import { statusText } from '../lib/derive'
+import { safePRUrl } from '../lib/url'
 // Canvas is the right-hand context pane that evolves with the phase:
 // drafting shows a plain-language summary plus the collapsible full
 // contract; development shows the progress card and collapsible
@@ -47,6 +49,7 @@ function CanvasBody({ conv, item, ...approval }: Props) {
   const progress = item?.progress
   const approving = item?.status === 'approval'
   const delivered = item?.status === 'closed'
+  const prUrl = safePRUrl(item?.pr)
   return (
     <div className="space-y-3 text-sm" data-testid="canvas-issue">
       {approving || delivered ? (
@@ -60,8 +63,8 @@ function CanvasBody({ conv, item, ...approval }: Props) {
               候选 head：<code className="rounded bg-surface px-1">{item.pr.head.slice(0, 12)}</code>
             </p>
           )}
-          {item?.pr?.url && (
-            <a href={item.pr.url} target="_blank" rel="noopener noreferrer" className="text-accent underline">
+          {prUrl && (
+            <a href={prUrl} target="_blank" rel="noopener noreferrer" className="text-accent underline">
               查看 PR
             </a>
           )}
@@ -77,6 +80,7 @@ function CanvasBody({ conv, item, ...approval }: Props) {
               <ApproveButton {...approval} project={item.project} issue={item.issue.id} head={item.pr.head} />
             </div>
           )}
+          {approving && <ApprovalEvidence approval={item?.approval} pr={item?.pr} />}
           <details className="mt-2">
             <summary className="cursor-pointer text-inkMuted">完整协作与审查记录</summary>
             <CollabView project={conv.project} issue={conv.issue_id} />
