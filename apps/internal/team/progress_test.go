@@ -15,6 +15,13 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
+// Progress tests run controlled fake models through the Team entry point.
+func progressTeamFixture(t *testing.T) (repo, bin, dir string) {
+	t.Helper()
+	withoutNamespaceSandbox(t)
+	return serialFixture(t)
+}
+
 // commitFiles creates a commit on parent with the given files through a
 // temporary index, leaving the source repo's checkout untouched.
 func commitFiles(t *testing.T, repo, parent, msg string, files map[string]string) string {
@@ -139,7 +146,7 @@ func progressRefFor(t *testing.T, id string) string {
 }
 
 func TestProgressSavedOnExplicitIntegrateBeforeExitFailure(t *testing.T) {
-	repo, bin, dir := serialFixture(t)
+	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	job := baseJob(repo)
 	job.Base = base
@@ -188,7 +195,7 @@ func TestProgressSavedOnExplicitIntegrateBeforeExitFailure(t *testing.T) {
 }
 
 func TestProgressSavedBeforeChecksAndReviewerAsync(t *testing.T) {
-	repo, bin, dir := serialFixture(t)
+	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	marker := filepath.Join(bin, "save-progress.marker")
 	entered := make(chan struct{})
@@ -270,7 +277,7 @@ func TestProgressSavedBeforeChecksAndReviewerAsync(t *testing.T) {
 }
 
 func TestProgressSavesAreSerialAndKeepLatest(t *testing.T) {
-	repo, bin, dir := serialFixture(t)
+	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	firstEntered := make(chan struct{})
 	releaseFirst := make(chan struct{})
@@ -382,7 +389,7 @@ esac`, []string{
 }
 
 func TestResumeFromProgressFirstDevelopmentHead(t *testing.T) {
-	repo, bin, dir := serialFixture(t)
+	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	savedCandidate := commitFiles(t, repo, base, "saved candidate", map[string]string{"feature.txt": "saved\n"})
 	target := commitFiles(t, repo, base, "target advance", map[string]string{"target.txt": "advanced\n"})
@@ -443,7 +450,7 @@ func TestResumeFromProgressFirstDevelopmentHead(t *testing.T) {
 }
 
 func TestResumeFromProgressPreservesFormalHeadHistoryAndHandoff(t *testing.T) {
-	repo, bin, dir := serialFixture(t)
+	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	formalHead := commitFiles(t, repo, base, "formal PR head", map[string]string{"formal.txt": "formal\n"})
 	savedCandidate := commitFiles(t, repo, formalHead, "saved progress", map[string]string{"feature.txt": "saved\n"})
@@ -531,7 +538,7 @@ fi`, []string{
 }
 
 func TestResumeStartupConflictKeepsCandidateForWorker(t *testing.T) {
-	repo, bin, dir := serialFixture(t)
+	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	savedCandidate := commitFiles(t, repo, base, "saved candidate", map[string]string{
 		"base.txt": "candidate\n", "feature.txt": "kept\n",
@@ -604,7 +611,7 @@ git add base.txt`, target), []string{
 func TestProgressLoadFailureRefusesWithoutOverwrite(t *testing.T) {
 	const secret = "ghp_ProgressLoadSecret123"
 	t.Run("load error", func(t *testing.T) {
-		repo, bin, dir := serialFixture(t)
+		repo, bin, dir := progressTeamFixture(t)
 		base := headSHA(t, repo)
 		job := baseJob(repo)
 		job.Base = base
@@ -643,7 +650,7 @@ func TestProgressLoadFailureRefusesWithoutOverwrite(t *testing.T) {
 		}
 	})
 	t.Run("missing candidate", func(t *testing.T) {
-		repo, bin, dir := serialFixture(t)
+		repo, bin, dir := progressTeamFixture(t)
 		base := headSHA(t, repo)
 		job := baseJob(repo)
 		job.Base = base
@@ -669,7 +676,7 @@ func TestProgressLoadFailureRefusesWithoutOverwrite(t *testing.T) {
 		}
 	})
 	t.Run("sink lacks progress saver", func(t *testing.T) {
-		repo, bin, dir := serialFixture(t)
+		repo, bin, dir := progressTeamFixture(t)
 		base := headSHA(t, repo)
 		job := baseJob(repo)
 		job.Base = base
@@ -692,7 +699,7 @@ func TestProgressLoadFailureRefusesWithoutOverwrite(t *testing.T) {
 func TestProgressSaveFailurePreservesOriginalCauseAndRedacts(t *testing.T) {
 	const secret = "ghp_ProgressSaveSecret456"
 	t.Run("after integration failure", func(t *testing.T) {
-		repo, bin, dir := serialFixture(t)
+		repo, bin, dir := progressTeamFixture(t)
 		base := headSHA(t, repo)
 		job := baseJob(repo)
 		job.Base = base
@@ -738,7 +745,7 @@ func TestProgressSaveFailurePreservesOriginalCauseAndRedacts(t *testing.T) {
 		}
 	})
 	t.Run("reviewer interruption", func(t *testing.T) {
-		repo, bin, dir := serialFixture(t)
+		repo, bin, dir := progressTeamFixture(t)
 		base := headSHA(t, repo)
 		job := baseJob(repo)
 		job.Base = base
@@ -777,7 +784,7 @@ func TestProgressSaveFailurePreservesOriginalCauseAndRedacts(t *testing.T) {
 
 func TestProgressEmptyAndFormalHeadRefreshDoNotSave(t *testing.T) {
 	t.Run("empty no_changes run", func(t *testing.T) {
-		repo, bin, dir := serialFixture(t)
+		repo, bin, dir := progressTeamFixture(t)
 		base := headSHA(t, repo)
 		job := baseJob(repo)
 		job.Base = base
@@ -795,7 +802,7 @@ func TestProgressEmptyAndFormalHeadRefreshDoNotSave(t *testing.T) {
 		}
 	})
 	t.Run("existing formal head refresh only", func(t *testing.T) {
-		repo, bin, dir := serialFixture(t)
+		repo, bin, dir := progressTeamFixture(t)
 		base := headSHA(t, repo)
 		formalHead := commitFiles(t, repo, base, "formal head", map[string]string{"formal.txt": "f\n"})
 		target := commitFiles(t, repo, base, "advanced target", map[string]string{"target.txt": "t\n"})
@@ -829,7 +836,7 @@ func TestProgressFinalizeBoundsAndRevocation(t *testing.T) {
 		progressFinalizeTimeout, progressCancelGrace = oldTimeout, oldGrace
 	})
 	t.Run("valid claim waits for initiated save", func(t *testing.T) {
-		repo, bin, dir := serialFixture(t)
+		repo, bin, dir := progressTeamFixture(t)
 		base := headSHA(t, repo)
 		job := baseJob(repo)
 		job.Base = base
@@ -866,7 +873,7 @@ func TestProgressFinalizeBoundsAndRevocation(t *testing.T) {
 	t.Run("finalization is bounded", func(t *testing.T) {
 		progressFinalizeTimeout = 150 * time.Millisecond
 		progressCancelGrace = 150 * time.Millisecond
-		repo, bin, dir := serialFixture(t)
+		repo, bin, dir := progressTeamFixture(t)
 		base := headSHA(t, repo)
 		job := baseJob(repo)
 		job.Base = base
@@ -906,7 +913,7 @@ func TestProgressFinalizeBoundsAndRevocation(t *testing.T) {
 		}
 	})
 	t.Run("revoked claim cancels pending save", func(t *testing.T) {
-		repo, bin, dir := serialFixture(t)
+		repo, bin, dir := progressTeamFixture(t)
 		base := headSHA(t, repo)
 		job := baseJob(repo)
 		job.Base = base
@@ -967,7 +974,7 @@ func TestProgressFinalizeBoundsAndRevocation(t *testing.T) {
 }
 
 func TestResumeAfterInterruptedChecksContinuesFromSavedCandidate(t *testing.T) {
-	repo, bin, dir := serialFixture(t)
+	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	branch := "clickvibe/progress-roundtrip"
 	digest := "digest-roundtrip"
@@ -1093,7 +1100,7 @@ func (s *adoptFailSink) Log(ctx context.Context, ev p.Event) error {
 // and candidate event writes, so a failed event write cannot drop the
 // integrated candidate's progress and still names its own failure.
 func TestProgressSavedBeforeAdoptLogFailure(t *testing.T) {
-	repo, bin, dir := serialFixture(t)
+	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	job := baseJob(repo)
 	job.Base = base
@@ -1134,7 +1141,7 @@ func TestProgressSavedBeforeAdoptLogFailure(t *testing.T) {
 // return, so the adopted candidate is saved even though no checks or
 // candidate review run.
 func TestProgressSavedOnObjectReviewWithAdoptedCode(t *testing.T) {
-	repo, bin, dir := serialFixture(t)
+	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	job := baseJob(repo)
 	job.Base = base
@@ -1184,7 +1191,7 @@ func TestProgressSavedOnObjectReviewWithAdoptedCode(t *testing.T) {
 // adopted sources qualifies, so a resumed claim continues from the newest
 // candidate instead of reviving the revoked contribution.
 func TestProgressSavesTreeEqualCandidateWithAdoptedSources(t *testing.T) {
-	repo, _, _ := serialFixture(t)
+	repo, _, _ := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	target := commitFiles(t, repo, base, "add feature", map[string]string{"feature.txt": "v1\n"})
 	// A second integration revokes the feature: same tree as the target,
@@ -1212,5 +1219,85 @@ func TestProgressSavesTreeEqualCandidateWithAdoptedSources(t *testing.T) {
 	save := sink.savesSnapshot()[0]
 	if save.meta.Candidate != cand || save.meta.Base != target {
 		t.Fatalf("saved progress = %+v, want candidate %s on target %s", save.meta, cand, target)
+	}
+}
+
+func TestParallelProgressResumeStartsAtCodeAndKeepsPendingSources(t *testing.T) {
+	for _, mode := range []string{"first", "formal advance", "formal and saved diverge", "unresolved conflict", "no changes"} {
+		t.Run(mode, func(t *testing.T) {
+			repo, bin, dir := progressTeamFixture(t)
+			base := headSHA(t, repo)
+			start := commitFiles(t, repo, base, "real start", map[string]string{"start.txt": "start\n"})
+			if mode == "no changes" {
+				start = base
+			}
+			pending := commitFiles(t, repo, start, "unintegrated", map[string]string{"pending.txt": "pending\n"})
+			job := baseJob(repo)
+			job.Branch, job.Base, job.Digest = "clickvibe/parallel-resume", base, strings.Repeat("e", 64)
+			if mode != "first" && mode != "no changes" {
+				parent := start
+				files := map[string]string{"formal.txt": "formal\n"}
+				if mode == "formal and saved diverge" || mode == "unresolved conflict" {
+					parent = base
+				}
+				if mode == "unresolved conflict" {
+					files["start.txt"] = "formal version\n"
+				}
+				job.Head = commitFiles(t, repo, parent, "formal advance", files)
+				privateGitTestRun(t, repo, "update-ref", "refs/heads/"+job.Branch, job.Head)
+			}
+			version := strings.Repeat("b", 40)
+			meta := p.ProgressCommitMeta{Start: start, Base: base, Digest: job.Digest, Workers: []p.ProgressWorker{
+				{Session: strings.Repeat("a", 32), Member: "old-worker", Delegation: 1, Start: start, Head: pending},
+			}}
+			job.ProgressFormat = p.ProgressFormatV2
+			job.Progress = &p.JobProgress{Ref: progressRefFor(t, job.Issue.ID), Version: version, Start: start, Base: base, Digest: job.Digest}
+			sink := &progressSink{memSink: &memSink{repo: repo}, loadMeta: meta, loadVersion: version}
+			script := "test -f start.txt && test ! -e pending.txt || exit 17"
+			if job.Head != "" {
+				script += "\ngit merge-base --is-ancestor " + job.Head + " HEAD || exit 19"
+			}
+			turns := []string{
+				`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"add feature"}]}}`,
+				`{"name":"cv_wait","arguments":{}}`,
+				`{"name":"cv_review","arguments":{"summary":"review"}}`,
+			}
+			if mode == "no changes" {
+				script = "test ! -e pending.txt || exit 17"
+				turns = []string{`{"name":"cv_no_changes","arguments":{"summary":"nothing new"}}`}
+			}
+			lead := fakeModelIn(t, bin, "lead", script, turns)
+			worker := fakeModelIn(t, bin, "dev", "echo x > feature.txt", []string{
+				`{"name":"cv_done","arguments":{"summary":"added feature"}}`,
+			})
+			reviewer := fakeModelIn(t, bin, "review", "test ! -e pending.txt && test -f feature.txt || exit 18", []string{
+				`{"name":"cv_approve","arguments":{"summary":"approved"}}`,
+			})
+			res, err := Run(t.Context(), job, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}, dir, sink)
+			saves := sink.savesSnapshot()
+			if mode == "no changes" {
+				if err != nil || res.Status != "no_changes" || len(saves) != 0 {
+					t.Fatalf("empty run must leave the saved snapshot alone: result %+v, err %v, saves %+v", res, err, saves)
+				}
+				return
+			}
+			if err != nil || res.Status != "ready" {
+				t.Fatalf("Run = %+v %v", res, err)
+			}
+			if mode == "unresolved conflict" {
+				contains, ancestryErr := gitIsAncestor(t.Context(), repo, job.Head, res.Head)
+				if ancestryErr != nil || !contains || len(saves) != 0 || !sink.hasEvent("note", "conflict") {
+					t.Fatalf("unresolved conflict must retain saved progress and formal ancestry: %+v, %v, saves %+v", res, ancestryErr, saves)
+				}
+				return
+			}
+			if len(saves) != 1 || saves[0].meta.Candidate != res.Head || saves[0].meta.Start == "" ||
+				len(saves[0].meta.Workers) != 1 || saves[0].meta.Workers[0] != meta.Workers[0] {
+				t.Fatalf("resave lost the actual start or pending origin: %+v", saves)
+			}
+			if ok, err := gitIsAncestor(t.Context(), repo, start, saves[0].meta.Start); err != nil || !ok {
+				t.Fatalf("saved start excludes recovered code %s: %v", start, err)
+			}
+		})
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -40,11 +41,37 @@ func (c *Client) initProgress(j p.Job) {
 		c.progressRef = ""
 	}
 	initial := ""
+	c.progressFormat = j.ProgressFormat
+	c.progressClaimed = nil
+	c.progressParallel = false
 	if j.Progress != nil {
 		initial = j.Progress.Version
+		claimed := *j.Progress
+		claimed.Sources = slices.Clone(claimed.Sources)
+		c.progressClaimed = &claimed
+		c.progressParallel = claimed.Start != ""
 	}
 	c.progressExpected = initial
 	c.progressConfigured = true
+}
+
+func (c *Client) validateProgressClaim() error {
+	switch c.progressFormat {
+	case "":
+		if c.progressClaimed != nil && c.progressClaimed.Start != "" {
+			return errors.New("parallel progress was not negotiated")
+		}
+	case p.ProgressFormatV2:
+		if claimed := c.progressClaimed; claimed != nil {
+			if claimed.Ref != c.progressRef || claimed.Expect != "" {
+				return errors.New("invalid claimed progress reference")
+			}
+			return claimed.Valid()
+		}
+	default:
+		return errors.New("unsupported claim progress format")
+	}
+	return nil
 }
 
 func (c *Client) progressSecrets(extra ...string) []string {
@@ -132,8 +159,8 @@ func progressConflictDetail(detail, current string, exists bool, expected string
 	return b.String()
 }
 
-// SaveProgress persists one integrated candidate. It validates and packs an
-// empty-tree metadata commit whose parent is the candidate, uploads the
+// SaveProgress persists a development snapshot. It validates and packs an
+// empty-tree metadata commit whose parents retain the code heads, uploads the
 // progress JSON plus a single-head bundle through the existing Git bundle
 // endpoint, and advances the claim's internal expected version only after the
 // Server confirmed the write (HTTP 200 or exact Git-channel readback of this
@@ -152,6 +179,15 @@ func (c *Client) SaveProgress(ctx context.Context, repo string, meta p.ProgressC
 	if repo == "" {
 		return c.progressError("save", repo, errors.New("missing repository"))
 	}
+	if err := c.validateProgressClaim(); err != nil {
+		return c.progressError("save", repo, err)
+	}
+	if meta.Start != "" && c.progressFormat != p.ProgressFormatV2 {
+		return c.progressError("save", repo, errors.New("parallel progress was not negotiated"))
+	}
+	if meta.Start == "" && c.progressParallel {
+		return c.progressError("save", repo, errors.New("cannot replace parallel progress with v1"))
+	}
 	_ = expect // the claim's initial version is captured in initProgress
 	if err := c.validateProgressMeta(ctx, repo, meta); err != nil {
 		return c.progressError("save", repo, err)
@@ -163,12 +199,27 @@ func (c *Client) SaveProgress(ctx context.Context, repo string, meta p.ProgressC
 	defer cleanup()
 	expected := c.progressExpected
 
+	renewed := false
 	for attempt := 1; attempt <= progressMaxAttempts; attempt++ {
 		attemptCtx, cancel := context.WithTimeout(ctx, p.GitTransferTimeout)
 		outcome, detail, uploadErr := c.uploadProgress(attemptCtx, meta, version, expected, bundle)
 		cancel()
+		if errors.Is(uploadErr, errLeaseExpired) {
+			if renewed {
+				return c.progressError("save", repo, ErrRevoked)
+			}
+			if err := c.tick(ctx); err != nil {
+				return c.progressError("save renew lease", repo, err)
+			}
+			renewed = true
+			// The expired-lease response explicitly rejected this attempt
+			// before the write. Retry the same payload after renewal.
+			attempt--
+			continue
+		}
 		if outcome == progressUploadSaved {
 			c.progressExpected = version
+			c.progressParallel = meta.Start != ""
 			return nil
 		}
 		if ctx.Err() != nil {
@@ -180,7 +231,7 @@ func (c *Client) SaveProgress(ctx context.Context, repo string, meta p.ProgressC
 
 		// 412 and unknown outcomes are reconciled by reading the real ref
 		// through the Git channel before deciding anything.
-		current, exists, readErr := c.readProgressRef(ctx, repo)
+		current, exists, readErr := c.readProgressRef(ctx)
 		if readErr != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -189,6 +240,7 @@ func (c *Client) SaveProgress(ctx context.Context, repo string, meta p.ProgressC
 		}
 		if exists && current == version {
 			c.progressExpected = version
+			c.progressParallel = meta.Start != ""
 			return nil
 		}
 		if !progressMatchesExpected(current, exists, expected) {
@@ -211,11 +263,9 @@ func (c *Client) SaveProgress(ctx context.Context, repo string, meta p.ProgressC
 	return c.progressError("save", repo, errors.New("progress save retries exhausted"))
 }
 
-// LoadProgress fetches the current progress ref through Smart HTTP into repo,
-// parses the metadata commit, and verifies the real candidate (and its
-// ancestry) is present in that repository. An absent ref is the normal
-// ErrProgressAbsent state; every other failure is reported and never treated
-// as "no progress".
+// LoadProgress verifies the saved code heads through Smart HTTP. Negotiated
+// claims pin the exact ref revision and summary issued by the Server. Legacy
+// claims retain the existing latest-ref behavior.
 func (c *Client) LoadProgress(ctx context.Context, repo string) (p.ProgressCommitMeta, string, error) {
 	c.progressMu.Lock()
 	defer c.progressMu.Unlock()
@@ -228,17 +278,31 @@ func (c *Client) LoadProgress(ctx context.Context, repo string) (p.ProgressCommi
 	if repo == "" {
 		return p.ProgressCommitMeta{}, "", c.progressError("load", repo, errors.New("missing repository"))
 	}
-	_, exists, err := c.readProgressRef(ctx, repo)
+	if err := c.validateProgressClaim(); err != nil {
+		return p.ProgressCommitMeta{}, "", c.progressError("load", repo, err)
+	}
+	claimed := c.progressClaimed
+	if c.progressFormat == p.ProgressFormatV2 && claimed == nil {
+		return p.ProgressCommitMeta{}, "", p.ErrProgressAbsent
+	}
+	current, exists, err := c.readProgressRef(ctx)
 	if err != nil {
 		return p.ProgressCommitMeta{}, "", c.progressError("load", repo, err)
 	}
 	if !exists {
+		if claimed != nil {
+			return p.ProgressCommitMeta{}, "", c.progressError("load", repo, errors.New("claimed progress ref is absent"))
+		}
 		return p.ProgressCommitMeta{}, "", p.ErrProgressAbsent
+	}
+	exact := c.progressFormat == p.ProgressFormatV2
+	if exact && current != claimed.Version {
+		return p.ProgressCommitMeta{}, "", c.progressError("load", repo, p.ErrProgressExpectMismatch)
 	}
 	if err := c.fetchProgressRef(ctx, repo); err != nil {
 		return p.ProgressCommitMeta{}, "", c.progressError("load", repo, err)
 	}
-	version, err := c.localGitOutput(ctx, "resolve progress ref", "-C", repo, "rev-parse", "--verify", c.progressRef+"^{commit}")
+	version, err := c.localGitOutput(ctx, "resolve progress ref", "-C", repo, "rev-parse", "--verify", c.progressRef)
 	if err != nil {
 		return p.ProgressCommitMeta{}, "", c.progressError("load", repo, err)
 	}
@@ -246,9 +310,20 @@ func (c *Client) LoadProgress(ctx context.Context, repo string) (p.ProgressCommi
 	if !p.GitOID(version) {
 		return p.ProgressCommitMeta{}, "", c.progressError("load", repo, errors.New("progress ref has invalid revision"))
 	}
+	if exact && version != claimed.Version {
+		return p.ProgressCommitMeta{}, "", c.progressError("load", repo, p.ErrProgressExpectMismatch)
+	}
 	meta, err := c.readProgressCommit(ctx, repo, version)
 	if err != nil {
 		return p.ProgressCommitMeta{}, "", c.progressError("load", repo, err)
+	}
+	if !exact && meta.Start != "" {
+		return p.ProgressCommitMeta{}, "", c.progressError("load", repo, errors.New("parallel progress was not negotiated"))
+	}
+	if exact && (meta.Start != claimed.Start || meta.Candidate != claimed.Candidate ||
+		meta.Base != claimed.Base || meta.Target != claimed.Target || meta.Digest != claimed.Digest ||
+		!slices.Equal(meta.Sources, claimed.Sources)) {
+		return p.ProgressCommitMeta{}, "", c.progressError("load", repo, errors.New("progress commit differs from claim summary"))
 	}
 	if err := c.validateProgressMeta(ctx, repo, meta); err != nil {
 		return p.ProgressCommitMeta{}, "", c.progressError("load", repo, err)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,16 +24,6 @@ var (
 	progressCancelGrace     = time.Second
 	progressSaveTimeout     = protocol.GitTransferTimeout
 )
-
-// progressMetaKey identifies one exact progress snapshot so an unchanged
-// candidate, target, issue version and contribution set is not re-saved on
-// every review pass.
-func progressMetaKey(m protocol.ProgressCommitMeta) string {
-	return strings.Join([]string{
-		m.Candidate, m.Base, m.Target, m.Digest,
-		strings.Join(m.Sources, "\x00"),
-	}, "\x01")
-}
 
 // devProgress serializes async saves for one claim. Only the latest
 // requested snapshot is kept pending, so concurrent integrations coalesce
@@ -92,8 +83,9 @@ func (p *devProgress) closeStartedLocked() {
 // network save never blocks checks or Reviewer; when an earlier save is
 // still running the request is queued behind it.
 func (p *devProgress) request(meta protocol.ProgressCommitMeta) {
-	key := progressMetaKey(meta)
-	meta.Sources = append([]string(nil), meta.Sources...)
+	key := protocol.ProgressCommitMessage(meta)
+	meta.Sources = slices.Clone(meta.Sources)
+	meta.Workers = slices.Clone(meta.Workers)
 	p.mu.Lock()
 	if p.sealing || p.ctx.Err() != nil || p.lastSavedKey == key {
 		p.mu.Unlock()
@@ -211,7 +203,7 @@ func (p *devProgress) report(meta protocol.ProgressCommitMeta, err error, timedO
 // the commits of every contribution adopted in this run, preserving order,
 // keeping only full OIDs and bounding the list to 32. The caller holds t.mu.
 func (t *team) progressSourcesLocked() []string {
-	raw := append([]string(nil), t.progressInitialSources...)
+	raw := append([]string(nil), t.progressInitial.Sources...)
 	for _, r := range t.adopted {
 		raw = append(raw, r.commits...)
 	}
@@ -239,7 +231,7 @@ func (t *team) progressSourcesLocked() []string {
 // contribution and land on the same tree as the target while still being
 // the newest integrated candidate, and that candidate must replace the
 // saved one so a resumed claim never revives the revoked contribution.
-func (t *team) recordProgressCandidate(_ context.Context, cand, target string) {
+func (t *team) recordProgressCandidate(ctx context.Context, cand, target string) {
 	if t.job.Queue != nil || t.progressSaver == nil || cand == "" || target == "" || cand == target {
 		return
 	}
@@ -247,7 +239,7 @@ func (t *team) recordProgressCandidate(_ context.Context, cand, target string) {
 	digest := t.job.Digest
 	sources := t.progressSourcesLocked()
 	t.mu.Unlock()
-	if len(sources) == 0 {
+	if len(sources) == 0 && t.progressInitial.Start == "" {
 		return
 	}
 	meta := protocol.ProgressCommitMeta{
@@ -256,6 +248,26 @@ func (t *team) recordProgressCandidate(_ context.Context, cand, target string) {
 		Digest:    digest,
 		Sources:   sources,
 	}
+	if saved := t.progressInitial.ResumeHead(); saved != "" && saved != cand {
+		contains, err := gitIsAncestor(ctx, t.repo, saved, cand)
+		if err != nil {
+			t.note("lead", "development progress save: "+t.failureCauseText(err.Error()))
+			return
+		}
+		if !contains {
+			// A startup conflict left the original snapshot recoverable.
+			// Keep it until a later integration contains that history.
+			return
+		}
+	}
+	if t.progressInitial.Start != "" {
+		if cand == t.progressStart {
+			return
+		}
+		meta.Start = t.progressStart
+		meta.Sources = nil
+		meta.Workers = t.progressInitial.Workers
+	}
 	if protocol.ProgressCommitMetaValid(meta) != nil {
 		return
 	}
@@ -263,6 +275,36 @@ func (t *team) recordProgressCandidate(_ context.Context, cand, target string) {
 		t.progress = newDevProgress(t.progressParent, t, t.progressSaver, t.repo, t.progressExpect)
 	}
 	t.progress.request(meta)
+}
+
+// resumeProgressHead restores the real code tip while keeping the formal
+// task head in the ancestry of every result. A divergent snapshot that
+// conflicts with the formal head remains available to resolve and save later.
+func (t *team) resumeProgressHead(ctx context.Context, saved string) (string, error) {
+	formal := t.job.Head
+	if formal == "" || formal == saved {
+		return saved, nil
+	}
+	contains, err := gitIsAncestor(ctx, t.repo, formal, saved)
+	if err != nil {
+		return "", err
+	}
+	if contains {
+		return saved, nil
+	}
+	contains, err = gitIsAncestor(ctx, t.repo, saved, formal)
+	if err != nil {
+		return "", err
+	}
+	if contains {
+		return formal, nil
+	}
+	head, err := integrate(ctx, t.repo, t.dir, formal, []string{saved})
+	if errors.Is(err, errConflict) {
+		t.note("lead", err.Error())
+		return formal, nil
+	}
+	return head, err
 }
 
 // finishProgress finalizes the async saver before private cleanup: a valid
@@ -352,12 +394,13 @@ func (t *team) loadSavedProgress(ctx, parent context.Context) (protocol.Progress
 	if err := protocol.ProgressCommitMetaValid(meta); err != nil {
 		return fail(err, err.Error())
 	}
-	typ, err := runCmd(lctx, []string{"git", "-C", t.repo, "cat-file", "-t", meta.Candidate}, t.dir, "")
+	head := meta.ResumeHead()
+	typ, err := runCmd(lctx, []string{"git", "-C", t.repo, "cat-file", "-t", head}, t.dir, "")
 	if err != nil || strings.TrimSpace(typ) != "commit" {
 		if err == nil {
-			err = fmt.Errorf("candidate %s is not a commit in the claim repository", short(meta.Candidate))
+			err = fmt.Errorf("resume head %s is not a commit in the claim repository", short(head))
 		} else {
-			err = fmt.Errorf("candidate %s is not present in the claim repository: %w", short(meta.Candidate), err)
+			err = fmt.Errorf("resume head %s is not present in the claim repository: %w", short(head), err)
 		}
 		return fail(err, err.Error())
 	}
