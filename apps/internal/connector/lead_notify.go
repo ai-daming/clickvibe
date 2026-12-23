@@ -85,6 +85,25 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 	h.notifyIssueTracked(it, c, nil)
 }
 
+// noticeNotSent reports a bounded audit fact for a tracked approval notice
+// that left the delivery path before any provider-bound request and then
+// marks the notice track not_sent: the exit is a provable non-send (a
+// foreign project this hub never serves, a missing update target, or no
+// available topic), so the Server's next reconciliation may safely retry.
+// The untracked ordinary notification path (tr == nil) is untouched.
+func (h *feishuHub) noticeNotSent(it protocol.Item, c protocol.Comment, tr *noticeTrack, reason string) {
+	if tr == nil {
+		return
+	}
+	auditProject, auditIssue := "", ""
+	if it.Project == h.cfg.Project {
+		auditProject, auditIssue = it.Project, it.Issue.ID
+	}
+	h.audit(auditFact{Project: auditProject, Issue: auditIssue, Entry: auditEntryTopicReply,
+		RequestID: c.RequestID, Candidate: it.PR.Head, Outcome: auditSkipped, Reason: reason})
+	tr.add(protocol.ReceiptNotSent)
+}
+
 // notifyIssueTracked delivers one notice and, when tr is non-nil or the
 // notice is an approval notice (#783), accumulates the three-class send
 // receipt of its parts into tr. A nil tr is replaced for an approval-shaped
@@ -96,6 +115,10 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 	}
 	project, issue := it.Project, it.Issue.ID
 	if project != h.cfg.Project {
+		// A foreign project is provably never served by this hub: nothing
+		// was sent, so a tracked approval notice must report not_sent and
+		// keep the Server's identifier armed for a later retry.
+		h.noticeNotSent(it, c, tr, "project_mismatch")
 		return
 	}
 	h.delivery.Lock()
@@ -108,6 +131,7 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 		if _, ok := h.eng.st.st.Events[fsDedupMid+c.ID]; !ok {
 			h.eng.mu.Unlock()
 			h.delivery.Unlock()
+			h.noticeNotSent(it, c, tr, "update_target_missing")
 			return
 		}
 	}
@@ -148,6 +172,10 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 	// running outside it (#624).
 	h.delivery.Unlock()
 	if root == "" {
+		// No topic was available and the notice never reached the provider:
+		// a tracked approval notice reports not_sent so the Server retries
+		// once a topic exists, while the ordinary path stays silent.
+		h.noticeNotSent(it, c, tr, "no_topic_available")
 		return
 	}
 	if update {

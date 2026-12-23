@@ -246,3 +246,121 @@ func TestGateStatusStillSkipsCard(t *testing.T) {
 	case <-time.After(300 * time.Millisecond):
 	}
 }
+
+// auditSkipsOf filters the recorded channel audit events down to the
+// provable non-send skips of one notification identifier.
+func auditSkipsOf(t *testing.T, d *approvalDesk, requestID, reason string) []protocol.Event {
+	t.Helper()
+	var out []protocol.Event
+	for _, e := range d.mockDesk.auditSnapshot() {
+		if e.Audit != nil && e.Audit.RequestID == requestID &&
+			e.Audit.Outcome == auditSkipped && e.Audit.Reason == reason {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// A tracked approval notice for a project this hub does not serve provably
+// sends nothing: the receipt must be not_sent — never confirmed — so the
+// Server keeps its armed identifier instead of settling on a delivery that
+// never happened, one bounded audit names the skip, and the ordinary
+// (untracked) notification path stays silent and unchanged.
+func TestApprovalNoticeForeignProjectReportsNotSent(t *testing.T) {
+	t.Parallel()
+	d, f, _, hub := approvalSetup(t, t.TempDir())
+	it := approvalItem()
+	it.Project = "other"
+	cm := approvalNotice("approval:cand-f")
+
+	if rc := d.approval(it, cm); rc.Notice != "approval:cand-f" || rc.Status != protocol.ReceiptNotSent {
+		t.Fatalf("a foreign-project approval notice must report not_sent: %+v", rc)
+	}
+	if skips := auditSkipsOf(t, d, "approval:cand-f", "project_mismatch"); len(skips) != 1 {
+		t.Fatalf("exactly one bounded project_mismatch audit expected: %+v", d.mockDesk.auditSnapshot())
+	}
+
+	// Nothing reached the platform, so nothing was claimed: a replay — here
+	// after the project matches — delivers the full notice exactly once.
+	d.approval(approvalItem(), cm)
+	if rep := f.waitReply(t); rep.rootID != "original" {
+		t.Fatalf("reply after the project matches: %+v", rep)
+	}
+	if card := f.waitCard(t); !strings.Contains(card.content, "ou_"+approverTail) {
+		t.Fatalf("approval card with @ after the project matches: %+v", card)
+	}
+
+	// The ordinary untracked path is untouched: a foreign-project ordinary
+	// notice stays silent and writes no skip audit.
+	before := len(d.mockDesk.auditSnapshot())
+	hub.notifyIssue(it, cm)
+	approvalNoTextReply(t, f)
+	if after := len(d.mockDesk.auditSnapshot()); after != before {
+		t.Fatalf("the ordinary foreign-project path must not gain audit facts: %d → %d", before, after)
+	}
+}
+
+// An approval notice for a served project with no available topic also
+// provably sends nothing: not_sent, one bounded audit, no card or @. Once
+// a topic exists, the replayed same identifier delivers the full notice
+// with its approver @, and a further replay stays silent.
+func TestApprovalNoticeNoTopicReportsNotSentThenDelivers(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	f := newFakeFeishu("secret-appr")
+	cfg := Config{DataDir: dir, Feishu: FeishuConfig{
+		AppID: "test", AppSecret: f.secret, VerificationToken: "token",
+		BaseURL: f.server(t).URL, AllowedUsers: []string{"uid"}, Project: "demo",
+		Approvers: []string{"ou_" + approverTail}}}
+	d := &approvalDesk{mockDesk: newMockDesk()}
+	e, err := newEngine(d, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := newFeishuHub(e, cfg.Feishu) // wires both subscriptions
+	if d.approval == nil {
+		t.Fatal("the receipt-bearing approval-notice subscription is not wired")
+	}
+	_ = hub
+	it, cm := approvalItem(), approvalNotice("approval:cand-notopic")
+
+	if rc := d.approval(it, cm); rc.Status != protocol.ReceiptNotSent {
+		t.Fatalf("an approval notice with no topic must report not_sent: %+v", rc)
+	}
+	if skips := auditSkipsOf(t, d, cm.RequestID, "no_topic_available"); len(skips) != 1 {
+		t.Fatalf("exactly one bounded no_topic audit expected: %+v", d.mockDesk.auditSnapshot())
+	}
+	approvalNoTextReply(t, f)
+
+	// The ordinary untracked path without a topic also stays silent and
+	// writes no skip audit.
+	before := len(d.mockDesk.auditSnapshot())
+	d.send(it, cm)
+	approvalNoTextReply(t, f)
+	if after := len(d.mockDesk.auditSnapshot()); after != before {
+		t.Fatalf("the ordinary no-topic path must not gain audit facts: %d → %d", before, after)
+	}
+
+	// The topic appears (an original Feishu topic is bound); the replayed
+	// same identifier now delivers the full approval notice exactly once.
+	c := e.lockedConversation("", "demo", fsIdentity(fsChatGrp, "group", "original", "uid"), "group", "original")
+	c.IssueID = it.Issue.ID
+	if rc := d.approval(it, cm); rc.Status != protocol.ReceiptConfirmed {
+		t.Fatalf("delivery after the topic exists: %+v", rc)
+	}
+	if rep := f.waitReply(t); rep.rootID != "original" || !strings.Contains(rep.text, "等待批准合并") {
+		t.Fatalf("reply after the topic exists: %+v", rep)
+	}
+	if card := f.waitCard(t); !strings.Contains(card.content, "ou_"+approverTail) {
+		t.Fatalf("approval card with @ after the topic exists: %+v", card)
+	}
+	if rc := d.approval(it, cm); rc.Status != protocol.ReceiptConfirmed {
+		t.Fatalf("replay receipt after delivery: %+v", rc)
+	}
+	approvalNoTextReply(t, f)
+	select {
+	case c := <-f.cards:
+		t.Fatalf("a duplicate approval card landed: %+v", c)
+	case <-time.After(300 * time.Millisecond):
+	}
+}
