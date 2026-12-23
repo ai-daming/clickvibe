@@ -540,6 +540,7 @@ func assertProgressRound(t *testing.T, pr p.Project, records []progressUploadRec
 // target, the formal branch never appears, and the next Runner's real Lead
 // workspace holds the candidate's files together with the advanced target.
 func TestDevProgressResumesIntegratedCandidateOnFreshRunner(t *testing.T) {
+	useDevProgressSandboxStandin(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	project := repo(t)
@@ -617,6 +618,7 @@ func TestDevProgressResumesIntegratedCandidateOnFreshRunner(t *testing.T) {
 // work, the PR head stays exactly where it was, and the progress save
 // never publishes to the task branch.
 func TestDevProgressKeepsExistingPRHead(t *testing.T) {
+	useDevProgressSandboxStandin(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	project := repo(t)
@@ -692,6 +694,7 @@ func assertFormalUntouchedExcept(t *testing.T, pr p.Project, branch, prHead, can
 // the issue completes a normal delivery. The re-save on the second claim
 // compare-and-swaps against the first confirmed version.
 func TestDevProgressSurvivesFormalChangesThenRedelivers(t *testing.T) {
+	useDevProgressSandboxStandin(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 	defer cancel()
 	project := repo(t)
@@ -844,6 +847,7 @@ func TestDevProgressWithoutIntegrationKeepsOriginalPath(t *testing.T) {
 }
 
 func testDevProgressWithoutIntegration(t *testing.T, legacy bool) {
+	useDevProgressSandboxStandin(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	project := repo(t)
@@ -915,6 +919,7 @@ fi
 // original exit reason still surfaces, nothing is falsely reported as
 // saved, and the next Runner takes the original start path.
 func TestDevProgressUploadFailureKeepsOriginalFailure(t *testing.T) {
+	useDevProgressSandboxStandin(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	project := repo(t)

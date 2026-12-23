@@ -15,7 +15,7 @@ package integration
 // review and checks.
 //
 // Both Runs drive the real Server, Runner and Team entry points
-// (node.Serve with team.Dispatch) over a real local Git repository; the
+// (node.Serve with team.Run) over a real local Git repository; the
 // old Runner runtime is deleted before the recovery so it can never depend
 // on the original machine's local files.
 //
@@ -284,6 +284,7 @@ func handbackWorker(t *testing.T, meta p.ProgressCommitMeta, member string) p.Pr
 }
 
 func TestDevProgressTwoHandbacksAutoWaitAcrossRunners(t *testing.T) {
+	useDevProgressSandboxStandin(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 180*time.Second)
 	defer cancel()
 	project := repo(t)
@@ -409,7 +410,6 @@ if [ ! -f "$TMPDIR/integrated" ]; then
   echo 'I finished this turn.'
   exit 0
 fi
-git rev-parse HEAD > "$TMPDIR/candidate" || exit 24
 call '{"name":"cv_review","arguments":{"summary":"review both handed-back slices"}}'
 echo 'I finished this turn.'
 `, original["a"], original["b"]))
@@ -528,6 +528,7 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 }
 
 func TestDevProgressLeadPermissionDenialFailsInsteadOfWait(t *testing.T) {
+	useDevProgressSandboxStandin(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 	defer cancel()
 	project := repo(t)
