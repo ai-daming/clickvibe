@@ -294,7 +294,7 @@ type team struct {
 	commentRetryWindow   time.Duration
 
 	cooldowns *modelCooldownStore // shared per-model cooldown across runs
-	idleWaits int                 // consecutive Lead cv_wait calls with no active workers and no new input (Lead goroutine only)
+	idleWaits int                 // consecutive Lead cv_wait calls with no active workers (Lead goroutine only)
 
 	sessMu   sync.Mutex     // serializes the claim directory's session record file
 	sceneMu  sync.Mutex     // serializes exception-scene evidence capture (sequence allocation and spool open)
@@ -713,11 +713,7 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		case "wait":
 			t.mu.Lock()
 			act := t.active
-			// The Lead's own guidance notes are not pending input: waiting on
-			// them with nobody running is the same idle spin the breaker
-			// exists to stop (#867). Only direct input from a person or a
-			// member makes the wait waitable.
-			in := hasDirectInput(t.inbox["lead"])
+			in := len(t.inbox["lead"]) > 0
 			t.mu.Unlock()
 			if act == 0 && !in {
 				t.idleWaits++
