@@ -139,24 +139,33 @@ func claudeFailureFromWriter(w interface{}) (claudeFailureEvidence, bool) {
 // narrower shared pattern; only this path pays for the wider match.
 var claudeSecretPattern = regexp.MustCompile(`(?i)\b(bearer|token|password|passwd|secret|api[ _-]?key)\b["':=\s]*[A-Za-z0-9._~+/=-]{4,}`)
 
-// claudeRedactSecrets is the Claude-path redaction: the extended structured-
-// text pattern plus the same configured CV_*/CLICKVIBE_* pass the shared
-// redactSecrets runs, so both entry points stay one behavior.
+// claudeBearerPattern protects a bare "Bearer <value>" before the wider
+// keyword pattern runs: without it, an adjacent credential label (e.g.
+// "Access token: Bearer x") matches first with "Bearer" consumed as the
+// other keyword's value, leaving the real credential in plain text.
+var claudeBearerPattern = regexp.MustCompile(`(?i)\bbearer\b["':=\s]*[A-Za-z0-9._~+/=-]{4,}`)
+
+// claudeBearerSentinel holds a protected "Bearer <value>" redaction while
+// the wider keyword pattern runs, so the preserved label cannot itself be
+// consumed as another keyword's value.
+const claudeBearerSentinel = "\x00bearer-redacted\x00"
+
+// claudeRedactSecrets is the Claude-path redaction: the Bearer protection,
+// the extended structured-text pattern, and the same configured CV_*/
+// CLICKVIBE_* pass the shared redactSecrets runs, so both entry points stay
+// one behavior.
 func claudeRedactSecrets(s string) string {
+	s = claudeBearerPattern.ReplaceAllString(s, claudeBearerSentinel)
 	s = claudeSecretPattern.ReplaceAllString(s, "$1 [redacted]")
+	s = strings.ReplaceAll(s, claudeBearerSentinel, "Bearer [redacted]")
 	return redactConfiguredEnvValues(s)
 }
 
-// claudeIsSpace bounds a display token for the encoded-segment pass.
-func claudeIsSpace(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
-}
-
 // claudeHideEncodedSegments conservatively hides the ambiguous tail of a
-// diagnostic once a whitespace-delimited token still carries a backslash
-// escape. Untrusted encoded content can hide a credential separator and its
+// diagnostic once the text still carries a backslash escape. Untrusted
+// encoded content can hide a credential separator and its
 // value behind escapes in ways no single decoder round-trip covers, so from
-// the first escaped token on, the label before the escape stays visible and
+// the first escape on, the label before it stays visible and
 // everything after it — the escaped remainder plus any plain value joined to
 // it — is hidden outright. Ordinary provider wording, codes and reset times
 // live before the credential and stay intact; rather than restoring a

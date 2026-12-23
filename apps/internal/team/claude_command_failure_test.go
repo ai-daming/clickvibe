@@ -488,6 +488,16 @@ func TestClaudeCommandCredentialRedactionBoundedSingleLine(t *testing.T) {
 			secret: "SYNTHODD0123456789",
 		},
 		{
+			// Command-level repro: an adjacent credential label ("Access
+			// token") used to match the wider keyword pattern first with
+			// "Bearer" consumed as its value, leaving the real credential
+			// in plain text. A bare Bearer value must be protected before
+			// the wider pattern runs.
+			name:   "auth token label before bearer",
+			reason: facts + "Access token: Bearer SYNTHNORMAL12345",
+			secret: "SYNTHNORMAL12345",
+		},
+		{
 			// Command-level repro: a literal backslash-n right after the
 			// Bearer keyword and a space before the token — the decode-layer
 			// write-back re-emits the two-character \n sequence with space
