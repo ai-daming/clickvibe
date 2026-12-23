@@ -164,7 +164,10 @@ type Server struct {
 	copyTrendRestoreFault    func() error
 	// runSaveFault makes the next run-timing decision save fail, so a test
 	// can exercise durable residue recovery and idempotent retry.
-	runSaveFault            func(project, issue string) error
+	runSaveFault func(project, issue string) error
+	// itemEventReadHook, when set by a test, observes each visible issue
+	// event record the list runtime batch reads; nil in production.
+	itemEventReadHook       func(project, issue string)
 	serverStorage           *serverStorageScope
 	storageInstallDir       string
 	localRunner             *localRunnerScope
@@ -569,12 +572,20 @@ func (s *Server) Item(ctx context.Context, name, id string) (p.Item, error) {
 	return s.item(name, issue, d), nil
 }
 func (s *Server) item(n string, i p.Issue, d decision) p.Item {
+	it, _, _ := s.itemWithLease(n, i, d)
+	return it
+}
+
+// itemWithLease builds one display item and returns the adjusted decision and
+// the single lease snapshot it rendered, so a list's runtime projection agrees
+// with the run clock shown on the same item instead of reading the lease twice.
+func (s *Server) itemWithLease(n string, i p.Issue, d decision) (p.Item, decision, lease) {
 	if d.revision == "" && historical(i, s.pl(n).enrolledAt()) {
 		d.Hold = "paused"
 		d.Detail = "接入前已存在的工单，确认交办后可恢复执行。"
 	}
 	_, l := s.ownedLease(n, i.ID)
-	return s.displayItem(n, i, d, l)
+	return s.displayItem(n, i, d, l), d, l
 }
 
 // displayItem is also used by read-only progress observers. The caller
@@ -732,6 +743,7 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 		return nil, errors.New("unknown project")
 	}
 	items := []p.Item{}
+	rows := []itemRuntimeRow{}
 	for _, n := range s.Projects() {
 		if name != "" && name != n {
 			continue
@@ -745,8 +757,13 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 			return nil, e
 		}
 		for _, i := range issues {
-			items = append(items, s.item(n, i, records[decisionRef(i.ID)]))
+			it, d, l := s.itemWithLease(n, i, records[decisionRef(i.ID)])
+			items = append(items, it)
+			rows = append(rows, itemRuntimeRow{project: n, issue: i.ID, d: d, l: l})
 		}
+	}
+	if err := s.wireItemRuntime(ctx, items, rows); err != nil {
+		return nil, err
 	}
 	return items, nil
 }
@@ -1237,16 +1254,22 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		// body write records its instruction before the external write.
 		return s.decideBody(ctx, pr, i, &d, a)
 	case "approve":
-		if d.Hold != "approval" || d.Delivery == nil || a.Head == "" || a.Head != d.Delivery.PR.Head {
+		headMismatch := d.Delivery == nil || a.Head == "" || a.Head != d.Delivery.PR.Head
+		baseMismatch := d.Delivery != nil && a.Base != "" && a.Base != d.Delivery.PR.Base
+		if d.Hold != "approval" || headMismatch || baseMismatch {
 			cur, hold := "", d.Hold
 			if d.Delivery != nil {
 				cur = d.Delivery.PR.Head
 			}
 			effect := candidateEffect(cur)
-			if hold != "" && hold != "approval" {
+			reason := "approval requires the currently reviewed head"
+			if d.Hold == "approval" && !headMismatch && baseMismatch {
+				reason = "approval requires the currently reviewed candidate baseline"
+				effect = candidateEffect(cur) + "; 当前基线 " + d.Delivery.PR.Base
+			} else if hold != "" && hold != "approval" {
 				effect += "; 当前 hold=" + hold
 			}
-			return s.refuseEffect(a, "approval requires the currently reviewed head", effect)
+			return s.refuseEffect(a, reason, effect)
 		}
 		if d.Wait != nil {
 			// The candidate sits inside an automatic backoff: an approve here

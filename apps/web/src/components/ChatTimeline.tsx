@@ -1,10 +1,12 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ConvView, Item, Message } from '../api/types'
 import { formatTime, mergeTimeline, roleName } from '../lib/derive'
 import ChatIssueBody from './ChatIssueBody'
+import DeliveryApprovalCard, { isDeliveryPhase } from './DeliveryApprovalCard'
 import { chatIssueStatus, isReviewing, scopedChatItem } from './chatIssueState'
 import CollabView from './CollabView'
 import MaterialView from './MaterialView'
+import type { ApprovalProps } from './ApproveButton'
 import type { OpsLocateTarget } from './ops/contracts'
 import { dependencyRefs, waitingRefs, waitNextLabel, waitNextText } from './ops/overviewModel'
 import SafeMarkdown from './SafeMarkdown'
@@ -15,6 +17,10 @@ interface Props {
   onLocate?: (target: OpsLocateTarget) => void
   issueMessages?: Message[] | null
   hideLastDraftText: boolean
+  // Approve action plumbing passed through from ChatPane; the delivery
+  // approval card in the execution timeline is the single approve entry.
+  approvalProps?: ApprovalProps
+  targetBranch?: string
 }
 
 const tabs = ['执行动态', '协作记录', '工单正文']
@@ -25,7 +31,7 @@ export default function ChatTimeline(props: Props) {
   return <Thread key={key} {...props} />
 }
 
-function Thread({ conv, item: candidate, onLocate, issueMessages, hideLastDraftText }: Props) {
+function Thread({ conv, item: candidate, onLocate, issueMessages, hideLastDraftText, approvalProps, targetBranch }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const originRef = useRef<HTMLDivElement>(null)
   const stuckToBottom = useRef(true)
@@ -46,20 +52,45 @@ function Thread({ conv, item: candidate, onLocate, issueMessages, hideLastDraftT
   const waitNext = item && waitNextText(item)
   const hasDependencies = !!item && (dependencyRefs(item).length > 0 || waitingRefs(item).length > 0)
 
-  useEffect(() => {
+  const changeTab = (index: number) => {
+    setTab(index)
+    tablist.current?.querySelectorAll('button')[index]?.focus()
+  }
+
+  // Entering a pending approval brings the delivery card at the top of the
+  // execution flow into the first screen, even with a long history behind
+  // it. Ordinary chat keeps following the newest message.
+  const approvalAnchor = item?.status === 'approval'
+    ? `${item.project}#${item.issue.id}:${item.pr?.head ?? ''}:${item.pr?.base ?? ''}`
+    : null
+  const shownApproval = useRef<string | null>(null)
+  useLayoutEffect(() => {
+    if (tab !== 0) return
     const el = scrollRef.current
-    if (tab === 0 && el && stuckToBottom.current) el.scrollTop = el.scrollHeight
-  }, [conv.messages, issueMessages, origin?.at, currentStart?.at, tab])
+    if (!el) return
+    if (approvalAnchor && shownApproval.current !== approvalAnchor) {
+      shownApproval.current = approvalAnchor
+      stuckToBottom.current = false
+      el.scrollTop = 0
+      return
+    }
+    shownApproval.current = approvalAnchor
+    if (stuckToBottom.current) el.scrollTop = el.scrollHeight
+  }, [conv.messages, issueMessages, origin?.at, currentStart?.at, tab, approvalAnchor])
 
   const flow = (
     <div
       ref={scrollRef}
+      data-testid="chat-flow"
       onScroll={(e) => {
         const el = e.currentTarget
         stuckToBottom.current = el.scrollTop + el.clientHeight >= el.scrollHeight - 24
       }}
       className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3"
     >
+      {item && isDeliveryPhase(item) && approvalProps && (
+        <DeliveryApprovalCard item={item} {...approvalProps} targetBranch={targetBranch} onOpenReview={conv.issue_id ? () => changeTab(1) : undefined} />
+      )}
       {(reviewing || waiting || hasDependencies) && (
         <section className="space-y-1 rounded-lg border border-line p-3 text-sm" aria-label="当前执行状态">
           {reviewing && <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
@@ -91,10 +122,6 @@ function Thread({ conv, item: candidate, onLocate, issueMessages, hideLastDraftT
 
   const issue = conv.issue_id
   if (!issue) return flow
-  const changeTab = (index: number) => {
-    setTab(index)
-    tablist.current?.querySelectorAll('button')[index]?.focus()
-  }
   return (
     <>
       <div

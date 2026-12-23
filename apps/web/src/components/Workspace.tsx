@@ -681,7 +681,11 @@ function ProjectDesk({
           <span className="cv-mark">
             <Layers />
           </span>
-          <span className="truncate" title={current}>
+          <span
+            className="truncate"
+            data-testid="workspace-project-name"
+            title={scope.info?.repo ? `${current} · ${scope.info.repo}` : current}
+          >
             {current}
           </span>
           <span>/</span>
@@ -764,6 +768,7 @@ function ProjectDesk({
                   modelEnabled={modelEnabled}
                   roundTimeoutMs={roundTimeoutMs}
                   onLocate={handleLocate}
+                  targetBranch={scope.info?.base}
                   {...approval}
                 />
               </section>
@@ -820,6 +825,8 @@ function ProjectDesk({
             <div className="cv-start">
               <StartPage
                 project={current}
+                info={scope.info}
+                read={scope.read}
                 modelEnabled={modelEnabled}
                 roundTimeoutMs={roundTimeoutMs}
                 onCreated={onCreated}
