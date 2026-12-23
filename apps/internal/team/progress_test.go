@@ -1260,11 +1260,15 @@ func TestParallelProgressResumeStartsAtCodeAndKeepsPendingSources(t *testing.T) 
 			turns := []string{
 				`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"add feature"}]}}`,
 				`{"name":"cv_wait","arguments":{}}`,
+				`{"name":"cv_stop","arguments":{"to":"old-worker","summary":"withdraw unintegrated draft"}}`,
 				`{"name":"cv_review","arguments":{"summary":"review"}}`,
 			}
 			if mode == "no changes" {
 				script = "test ! -e pending.txt || exit 17"
-				turns = []string{`{"name":"cv_no_changes","arguments":{"summary":"nothing new"}}`}
+				turns = []string{
+					`{"name":"cv_stop","arguments":{"to":"old-worker","summary":"withdraw unintegrated draft"}}`,
+					`{"name":"cv_no_changes","arguments":{"summary":"nothing new"}}`,
+				}
 			}
 			lead := fakeModelIn(t, bin, "lead", script, turns)
 			worker := fakeModelIn(t, bin, "dev", "echo x > feature.txt", []string{
