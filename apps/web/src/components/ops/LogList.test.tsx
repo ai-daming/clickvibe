@@ -789,3 +789,92 @@ describe('LogList locate facts (candidate SHA vs original digest, delegation vs 
     expect(locate.attempt).toBeUndefined()
   })
 })
+
+describe('LogList project/system source facts (issue #848)', () => {
+  it('shows member, call, model, source and archive state on the row and locates by call/message', async () => {
+    const user = userEvent.setup()
+    const event = makeEvent({
+      kind: 'model_call',
+      agent: 'dev',
+      member: { name: '同名成员', specialist: 'worker', version: 'v2' },
+      call: 'call-7',
+      model: 'model-x',
+      provider: 'prov-y',
+      result: 'ok',
+      artifact_status: 'archived',
+      audit: { message_id: 'msg-9' },
+    })
+    const onLocate = vi.fn()
+    render(<LogList events={[event]} onLocate={onLocate} />)
+    const rowEl = row('e1')
+    expect(within(rowEl).getByText('成员 同名成员 · worker')).toBeInTheDocument()
+    expect(within(rowEl).getByText('调用 call-7')).toBeInTheDocument()
+    expect(within(rowEl).getByText('模型 model-x')).toBeInTheDocument()
+    expect(within(rowEl).getByText('供应商 prov-y')).toBeInTheDocument()
+    expect(within(rowEl).getByText('结果 ok')).toBeInTheDocument()
+    expect(within(rowEl).getByText('原件 已归档（可下载）')).toBeInTheDocument()
+
+    await user.click(within(rowEl).getByRole('button', { name: '按此行定位' }))
+    expect(onLocate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        project: 'demo',
+        issue: '42',
+        agent: 'dev',
+        call: 'call-7',
+        model: 'model-x',
+        provider: 'prov-y',
+        result: 'ok',
+        messageId: 'msg-9',
+      }),
+    )
+  })
+
+  it('keeps same-number issues in different projects distinguishable and opens the row project', async () => {
+    const user = userEvent.setup()
+    const alpha = makeEvent({ id: 'a1', project: 'alpha', issue: '42', text: 'alpha row' })
+    const beta = makeEvent({ id: 'b1', project: 'beta', issue: '42', text: 'beta row' })
+    const onOpenIssue = vi.fn()
+    render(<LogList events={[alpha, beta]} onOpenIssue={onOpenIssue} />)
+    expect(within(row('a1', 'alpha', '42')).getByText('alpha #42')).toBeInTheDocument()
+    expect(within(row('b1', 'beta', '42')).getByText('beta #42')).toBeInTheDocument()
+    await user.click(within(row('b1', 'beta', '42')).getByRole('button', { name: '打开工单' }))
+    expect(onOpenIssue).toHaveBeenCalledWith('beta', '42')
+  })
+
+  it('shows the actual locatable range when a row lacks the scope needed to expand its original', () => {
+    render(
+      <LogList
+        events={[makeEvent({ id: 'e1', project: 'demo', issue: '', summary: '有摘要但缺工单' })]}
+      />,
+    )
+    const rowEl = row('e1', 'demo', '')
+    expect(within(rowEl).getByText('摘要：有摘要但缺工单')).toBeInTheDocument()
+    expect(within(rowEl).queryByRole('button', { name: '展开原文' })).not.toBeInTheDocument()
+    expect(within(rowEl).getByText(/缺少工单号/)).toHaveTextContent(
+      '缺少工单号，无法展开原文；当前可定位范围：项目 demo · 事件 e1。',
+    )
+  })
+
+  it('shows the request scope while loading/failing an original and its metadata after expansion', async () => {
+    const user = userEvent.setup()
+    const indexEvent = makeEvent({ id: 'e1', time: '2025-06-01T08:00:00Z' })
+    const fetchFn = vi.fn(async () =>
+      jsonResponse({
+        event: { ...indexEvent, text: '完整原文', text_omitted: undefined, summary: undefined },
+        origin: { storage: 'online' },
+        attachments: [],
+      }),
+    )
+    vi.stubGlobal('fetch', fetchFn)
+    render(<LogList events={[indexEvent]} />)
+    await user.click(screen.getByRole('button', { name: '展开原文' }))
+    const panel = await screen.findByTestId('log-original')
+    expect(within(panel).getByTestId('log-original-scope')).toHaveTextContent(
+      '定位范围：项目 demo · 工单 #42 · 事件 e1',
+    )
+    expect(await within(panel).findByText('完整原文')).toBeInTheDocument()
+    expect(within(panel).getByText('2025-06-01T08:00:00Z')).toBeInTheDocument()
+    expect(within(panel).getByText('demo #42')).toBeInTheDocument()
+    expect(within(panel).getByText('e1')).toBeInTheDocument()
+  })
+})
