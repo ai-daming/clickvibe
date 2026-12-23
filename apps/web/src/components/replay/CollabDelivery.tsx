@@ -308,7 +308,7 @@ function DeliveryFacts({
       <div className="border-t border-line pt-2">
         <div className="text-xs font-medium">平台回执与交付链审计（位于日志历史）</div>
         <p className="text-xs text-inkMuted">
-          交付链审计与渠道回执记录在原始日志中：写入窗口/请求（attempt）不等于回执，未确认（unconfirmed）待读取核对，只有已确认（confirmed）才是读取核实的平台结果。
+          交付链审计与渠道回执记录在原始日志中：写入窗口（attempt）仅表示发起请求，请求不等于回执，未确认（unconfirmed）待读取核对，只有已确认（confirmed）才是读取核实的平台结果。
         </p>
         <div className="mt-1 flex flex-wrap gap-2">
           <LocateBtn
