@@ -274,6 +274,15 @@ func (s *Server) verifyRecovery(ctx context.Context, j p.Job, d decision, r p.Re
 	if err != nil {
 		return fmt.Errorf("submission: the recovered approval no longer verifies: %w", err)
 	}
+	// The named gaps converge first: a still-missing item is the recovery's
+	// own refusal and keeps the approval alive for the next recovery —
+	// never a re-review, and never a delivery over missing evidence. Only
+	// a complete ledger reaches the archive re-check below, so the same
+	// items are not read twice.
+	if len(missing) > 0 {
+		return fmt.Errorf("submission: mandatory delivery evidence is still missing (%s); the approval stays valid but cannot deliver over named gaps",
+			evidenceNames(missing))
+	}
 	if err := s.verifyApprovalEvidence(ctx, j, rec); err != nil {
 		return err
 	}
@@ -285,10 +294,6 @@ func (s *Server) verifyRecovery(ctx context.Context, j p.Job, d decision, r p.Re
 	}
 	if (d.SpecDigest == j.Digest && r.Spec != d.Spec) || (d.SpecDigest != j.Digest && r.Spec != "") {
 		return errors.New("submission: reviewed plan changed")
-	}
-	if len(missing) > 0 {
-		return fmt.Errorf("submission: mandatory delivery evidence is still missing (%s); the approval stays valid but cannot deliver over named gaps",
-			evidenceNames(missing))
 	}
 	// Development progress saved after this claim is work the approval
 	// never judged. Progress the approval already covers — contained in the
