@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -32,13 +33,34 @@ import (
 //     never a zero: unstarted (execution never entered), unproven
 //     (execution happened but no usable start fact survived) or
 //     archive-unreadable (the caller's read gaps say the scope could not
-//     be scanned).
+//     be scanned). A valid archived CLI launch summary or a non-empty
+//     settled-round marker proves execution even at zero recorded seconds
+//     — neither ever fills a start instant, and the launch summary's own
+//     session stays its round association.
 //
 // The caller hands in events already scoped to the project+issue, the
 // issue's decision and live lease when available, and the bounded gaps its
 // event read produced. This projection only fills FirstStart/StartMissing,
 // Runs and Gaps; usage reads, member aggregation and endpoint wiring stay
 // downstream.
+
+// cliLaunchSession reports whether one already-scoped event is a valid
+// archived CLI launch summary (not a producer spool and not unparseable),
+// returning its proven session association when it carries one. It reads
+// only the event body the caller already supplied — never the archive.
+func cliLaunchSession(ev p.Event) (string, bool) {
+	if ev.Kind != p.JournalKind || ev.Text == "" {
+		return "", false
+	}
+	var sum p.JournalSummary
+	if json.Unmarshal([]byte(ev.Text), &sum) != nil || sum.Kind != "" {
+		return "", false
+	}
+	if sum.Session != "" {
+		return sum.Session, true
+	}
+	return ev.Session, true
+}
 
 // projectRuntimeStarts projects one issue's start and run-round facts.
 // events must already be scoped to the project+issue (the caller owns the
@@ -54,7 +76,8 @@ func projectRuntimeStarts(events []p.Event, d *decision, l *lease, gaps []p.LogG
 	// round: no surviving fact distinguishes legacy rounds further, so they
 	// merge under the empty marker rather than being dropped or guessed.
 	// Every round here is execution-proven by construction: a round exists
-	// only because a Team start event or the live lease recorded it.
+	// only because a Team start event, a valid CLI launch summary or the
+	// live lease recorded it.
 	type round struct {
 		session  string
 		start    *p.FirstStart
@@ -116,9 +139,22 @@ func projectRuntimeStarts(events []p.Event, d *decision, l *lease, gaps []p.LogG
 		}
 	}
 
+	// Archived CLI launch summaries prove execution without supplying a
+	// start time. Their proven session association joins the round list
+	// after the Team-start/lease rounds, so a launch never changes which
+	// proven Team start is the issue's first start.
+	for _, ev := range events {
+		if session, ok := cliLaunchSession(ev); ok {
+			addRound(session)
+		}
+	}
+
 	// Execution happened somewhere in this issue's history when the settled
-	// total, the live lease or any recorded round says so.
-	executed := (d != nil && d.RunSeconds > 0) || (l != nil && leaseHasTiming(l)) || len(rounds) > 0
+	// total or settled-round marker, the live lease, an archived CLI launch
+	// or any recorded round says so. A settled round rounded down to zero
+	// seconds still proves it ran.
+	executed := (d != nil && (d.RunSeconds > 0 || d.RunSettled != "")) ||
+		(l != nil && leaseHasTiming(l)) || len(rounds) > 0
 
 	for _, r := range rounds {
 		facts := p.RunFacts{Session: r.session}
