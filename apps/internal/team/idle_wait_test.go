@@ -8,18 +8,8 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-func idleWaitFixture(t *testing.T) (repo, bin, dir string) {
-	t.Helper()
-	// The stand-in replaces a package global until cleanup, so run serially
-	// when it is needed. Otherwise keep the real sandbox and parallel fixture.
-	if useSandboxStandinIfNestedDenied(t) {
-		return launchFixture(t)
-	}
-	return parallelFixture(t)
-}
-
 func TestIdleWaitSpinBreakerAbortsOnThirdConsecutiveWait(t *testing.T) {
-	repo, bin, dir := idleWaitFixture(t)
+	repo, bin, dir := sandboxAwareLaunchFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/idle-wait-abort"
@@ -61,7 +51,7 @@ func TestIdleWaitSpinBreakerAbortsOnThirdConsecutiveWait(t *testing.T) {
 }
 
 func TestIdleWaitCounterResetsOnAssign(t *testing.T) {
-	repo, bin, dir := idleWaitFixture(t)
+	repo, bin, dir := sandboxAwareLaunchFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/idle-wait-reset"
