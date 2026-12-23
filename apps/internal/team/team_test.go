@@ -844,7 +844,13 @@ func commitTree(t *testing.T, repo, parent, msg string) string {
 }
 
 func TestLongAgentDiscussion(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	// Same fixture as parallelFixture but without t.Parallel: with ~66
+	// sequential rounds the test is long enough that simultaneous fixture
+	// launches from parallel tests distort its scheduling, so it runs
+	// serially against the original 45s guard.
+	t.Setenv("GOCACHE", t.TempDir())
+	bin, dir := newFixtureDir(t)
+	repo := initRepoIn(t, t.TempDir())
 	// Keep discussing past the old per-role and per-member caps.
 	discuss := func(count int, actions ...string) []string {
 		lines := make([]string, count)
@@ -864,14 +870,10 @@ func TestLongAgentDiscussion(t *testing.T) {
 		`{"name":"cv_wait","arguments":{"summary":"hold again"}}`,
 		`{"name":"cv_approve","arguments":{"summary":"ok"}}`))
 	sink := &feedbackSink{memSink: &memSink{repo: repo}}
-	// The run makes about 66 sequential member rounds (47 Lead turns
-	// including the two review-dialogue replies, 9 worker, 9 reviewer),
-	// each one process spawn plus one local curl. The context budgets one
-	// second of wall clock per round plus a 30s scheduling margin: the bound
-	// is derived from the work the run actually does, so a loaded suite
-	// machine does not turn slow scheduling into a failed run, while a
-	// genuinely stuck run still ends.
-	ctx, cancel := context.WithTimeout(t.Context(), (47+9+9+2)*time.Second+30*time.Second)
+	// 45s outer guard: the run stays serial and isolated (no t.Parallel
+	// above), so slow scheduling from simultaneous fixture launches does not
+	// eat into this budget; a genuinely stuck run still ends.
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	job := baseJob(repo)
 	job.Base = headSHA(t, repo)
