@@ -304,7 +304,12 @@ type Job struct {
 	// ResumeEvidence is the verified delivery evidence for the standing
 	// approval of this exact job. Empty means ordinary Team execution.
 	ResumeEvidence string `json:"resume_evidence,omitempty"`
-	Feedback       string `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
+	// ResumeUnavailableReason is a short, safe Server explanation of why
+	// this claim did not use archived delivery recovery. It is display-only
+	// and must never affect recovery or delivery decisions. Empty means no
+	// explanation was supplied, including by older Servers.
+	ResumeUnavailableReason string `json:"resume_unavailable_reason,omitempty"`
+	Feedback                string `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
 	// FeedbackHuman is the claim-time digest of the thread's human feedback,
 	// persisted with the lease so a failed round can tell its own progress
 	// conversation apart from late user feedback after a restart. It is a
