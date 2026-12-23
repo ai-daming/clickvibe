@@ -41,10 +41,22 @@ func TestClaudeStreamArgv(t *testing.T) {
 			wantFlag: false,
 		},
 		{
-			name:     "explicit --output-format=stream-json is respected",
+			name:     "explicit --output-format=stream-json keeps argv and attaches the extractor",
 			argv:     []string{"claude", "-p", "--output-format=stream-json", "--verbose"},
 			want:     []string{"claude", "-p", "--output-format=stream-json", "--verbose"},
-			wantFlag: false,
+			wantFlag: true,
+		},
+		{
+			name:     "explicit --output-format stream-json keeps argv and attaches the extractor",
+			argv:     []string{"claude", "-p", "--output-format", "stream-json"},
+			want:     []string{"claude", "-p", "--output-format", "stream-json"},
+			wantFlag: true,
+		},
+		{
+			name:     "output-format value after -- separator is not a format flag",
+			argv:     []string{"claude", "-p", "--", "--output-format=stream-json"},
+			want:     []string{"claude", "--output-format", "stream-json", "--verbose", "-p", "--", "--output-format=stream-json"},
+			wantFlag: true,
 		},
 		{
 			name:     "non-print claude is untouched",

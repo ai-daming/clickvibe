@@ -64,16 +64,23 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 		return operation{}, "", fmt.Errorf("CLI state: %s", redactSecrets(oneLine(err.Error())))
 	}
 	args := writableArgv(ep.Args, env)
+	explicitStream := claudeExplicitFormat(args)
 	args, streamClaude := claudeStreamArgv(args)
 	var extractor *claudeStreamExtractor
+	var explicitTee *claudeStreamTee
 	var stdoutW io.Writer
 	var dpx *claudeDuplex
 	if streamClaude {
 		extractor = newClaudeStreamExtractor()
-		stdoutW = extractor
 		if claudeDuplexArgv(argv) {
 			args = claudeDuplexInputArgv(args)
 			dpx = newClaudeDuplex(s, input, extractor)
+			stdoutW = extractor
+		} else if explicitStream {
+			explicitTee = newClaudeStreamTee(extractor)
+			stdoutW = explicitTee
+		} else {
+			stdoutW = extractor
 		}
 	}
 	// One span per actual CLI launch: the raw streams are captured before
@@ -84,8 +91,10 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	span := s.team.startLaunch(s.me, argv, s.attempt, input, state, sw)
 	s.launch = span
 	if span != nil && span.capture != nil && streamClaude && dpx == nil {
-		// The extractor still sees its bytes; the capture taps them first.
-		stdoutW = &tappedLaunchWriter{w: extractor, cap: span.capture, stream: "stdout"}
+		// The launch capture taps the already-chosen writer (the explicit
+		// stream-json tee or the implicit extractor) so its bytes still flow
+		// through it; the tap must never replace the tee or the extractor.
+		stdoutW = &tappedLaunchWriter{w: stdoutW, cap: span.capture, stream: "stdout"}
 	}
 	keepState := false
 	if state != "" {
@@ -128,6 +137,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	stdout, err := func() (string, error) {
 		if dpx != nil {
 			_, err := runIsolatedModelDuplex(s.ctx, args, argv, dir, env, ep.Env, extractor, spanCapture(span), notify, dpx.send)
+			extractor.flushLine()
 			return "", dpx.complete(argv, err)
 		}
 		if launch, ok := mapCodexAppArgs(args); ok {
@@ -156,7 +166,11 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 			s.prog.touch()
 		})
 	}()
-	if extractor != nil && (dpx == nil || err == nil) {
+	if explicitTee != nil {
+		// Explicit --output-format stream-json keeps its pre-existing raw
+		// successful output; the observer only feeds failure classification.
+		stdout = explicitTee.raw.String()
+	} else if extractor != nil && (dpx == nil || err == nil) {
 		stdout = extractor.Text()
 	}
 	s.mu.Lock()

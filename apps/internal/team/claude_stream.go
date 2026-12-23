@@ -20,29 +20,23 @@ const (
 )
 
 // claudeStreamArgv enables realtime NDJSON streaming on `claude -p` / `--print`
-// invocations unless the caller already specified `--output-format`. Streaming
-// lets the member watchdog observe progress during built-in tool loops (Read,
-// Grep, Glob, Bash, Edit, Write) without requiring runner.json edits.
+// invocations unless the caller already specified a different
+// `--output-format`. Streaming lets the member watchdog observe progress
+// during built-in tool loops (Read, Grep, Glob, Bash, Edit, Write) without
+// requiring runner.json edits. A caller that already asked for
+// `stream-json` explicitly keeps its argv untouched but still gets the
+// extractor attached, so structured failure extraction (#695) covers the
+// explicit form too.
 func claudeStreamArgv(argv []string) ([]string, bool) {
 	if len(argv) == 0 || filepath.Base(argv[0]) != "claude" {
 		return argv, false
 	}
-	var printMode, hasOutputFormat, hasVerbose bool
-	for _, a := range argv[1:] {
-		if a == "--" {
-			break
-		}
-		switch {
-		case a == "-p" || a == "--print":
-			printMode = true
-		case a == "--output-format" || strings.HasPrefix(a, "--output-format="):
-			hasOutputFormat = true
-		case a == "--verbose":
-			hasVerbose = true
-		}
-	}
-	if !printMode || hasOutputFormat {
+	printMode, hasFormat, hasVerbose, format := claudeStreamOptions(argv)
+	if !printMode {
 		return argv, false
+	}
+	if hasFormat {
+		return argv, strings.EqualFold(format, "stream-json")
 	}
 	out := make([]string, 0, len(argv)+3)
 	out = append(out, argv[0], "--output-format", "stream-json")
@@ -51,6 +45,44 @@ func claudeStreamArgv(argv []string) ([]string, bool) {
 	}
 	out = append(out, argv[1:]...)
 	return out, true
+}
+
+// claudeStreamOptions parses the print/output-format/verbose flags before a
+// `--` separator. The original argv is never modified.
+func claudeStreamOptions(argv []string) (printMode, hasFormat, hasVerbose bool, format string) {
+	for i := 1; i < len(argv); i++ {
+		a := argv[i]
+		if a == "--" {
+			break
+		}
+		switch {
+		case a == "-p" || a == "--print":
+			printMode = true
+		case a == "--output-format":
+			hasFormat = true
+			if i+1 < len(argv) {
+				i++
+				format = argv[i]
+			}
+		case strings.HasPrefix(a, "--output-format="):
+			hasFormat = true
+			format = strings.TrimPrefix(a, "--output-format=")
+		case a == "--verbose":
+			hasVerbose = true
+		}
+	}
+	return printMode, hasFormat, hasVerbose, format
+}
+
+// claudeExplicitFormat reports whether argv already asks for stream-json
+// output. Such an invocation keeps its argv untouched and stays one-shot,
+// while still attaching the failure observer.
+func claudeExplicitFormat(argv []string) bool {
+	if len(argv) == 0 || filepath.Base(argv[0]) != "claude" {
+		return false
+	}
+	printMode, hasFormat, _, format := claudeStreamOptions(argv)
+	return printMode && hasFormat && strings.EqualFold(format, "stream-json")
 }
 
 type claudeStreamEvent struct {
@@ -67,7 +99,9 @@ type claudeStreamEvent struct {
 // claudeStreamExtractor parses `claude -p --output-format stream-json --verbose`
 // NDJSON lines on the fly and extracts only the final text output, discarding
 // intermediate tool_result payloads so raw JSON never leaks into model logs or
-// member history.
+// member history. Explicit structured error events (#695) are recorded as
+// failure evidence for the classification path; ordinary output mentioning
+// 429 or quota wording is never evidence.
 type claudeStreamExtractor struct {
 	lineBuf        []byte
 	oversizedLine  bool
@@ -77,6 +111,8 @@ type claudeStreamExtractor struct {
 	assistantTexts []string
 	assistantBytes int
 	rawFallback    bytes.Buffer
+	failureSeen    bool
+	failure        claudeFailureEvidence
 	// onLine, when set (#739 duplex), sees every non-empty NDJSON line for
 	// lightweight side-channel parsing; it must never block stdout.
 	onLine func([]byte)
@@ -88,6 +124,28 @@ func newClaudeStreamExtractor() *claudeStreamExtractor {
 
 func (e *claudeStreamExtractor) setOnLine(fn func([]byte)) {
 	e.onLine = fn
+}
+
+// claudeStreamTee keeps the caller's explicit stream-json stdout byte-for-byte
+// while observing the same lines for structured failure evidence. It exists so
+// handling an explicit --output-format stream-json changes neither the argv nor
+// the successful output.
+type claudeStreamTee struct {
+	raw       bytes.Buffer
+	extractor *claudeStreamExtractor
+}
+
+func newClaudeStreamTee(ex *claudeStreamExtractor) *claudeStreamTee {
+	return &claudeStreamTee{extractor: ex}
+}
+
+func (t *claudeStreamTee) Write(p []byte) (int, error) {
+	t.raw.Write(p)
+	return t.extractor.Write(p)
+}
+
+func (t *claudeStreamTee) failureEvidence() (claudeFailureEvidence, bool) {
+	return t.extractor.failureEvidence()
 }
 
 func (e *claudeStreamExtractor) Write(p []byte) (int, error) {
@@ -131,6 +189,12 @@ func (e *claudeStreamExtractor) flushLine() {
 	if e.onLine != nil {
 		e.onLine(line)
 	}
+	if ev, ok := claudeFailureFromLine(line); ok && !e.failureSeen {
+		// The first structured error wins, matching the duplex path; later
+		// events never overwrite it.
+		e.failureSeen = true
+		e.failure = ev
+	}
 	var ev claudeStreamEvent
 	if err := json.Unmarshal(line, &ev); err == nil && ev.Type != "" {
 		e.sawStreamEvent = true
@@ -167,6 +231,17 @@ func (e *claudeStreamExtractor) flushLine() {
 			e.rawFallback.Write(line)
 		}
 	}
+}
+
+// failureEvidence flushes any trailing partial line (a final NDJSON line
+// without its newline still counts) and returns the first structured
+// failure recorded on stdout, if any.
+func (e *claudeStreamExtractor) failureEvidence() (claudeFailureEvidence, bool) {
+	e.flushLine()
+	if !e.failureSeen {
+		return claudeFailureEvidence{}, false
+	}
+	return e.failure, true
 }
 
 // Text flushes any trailing partial line and returns the extracted final text.
