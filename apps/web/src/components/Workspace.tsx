@@ -75,6 +75,12 @@ export default function Workspace(props: WorkspaceProps) {
   // project + issue, so switching tickets or projects keeps an unknown
   // write scoped to its ticket without browser persistence.
   const [bodyDecisionStore] = useState(createBodyDecisionStore)
+  // The detail-read sequence shares this Workspace lifetime with the
+  // decision store, so a pending write's baseline stays comparable after a
+  // project switch remounts ProjectDesk.
+  const detailReadSeq = useRef(0)
+  const startDetailRead = useCallback(() => ++detailReadSeq.current, [])
+  const detailReadStarted = useCallback(() => detailReadSeq.current, [])
   const scope = {
     ...state,
     select: (project: string) => {
@@ -107,7 +113,18 @@ export default function Workspace(props: WorkspaceProps) {
     )
   // Changing project disposes the entire old selection including write intents,
   // file previews and in-flight callbacks before rendering the new project.
-  return <ProjectDesk key={scope.project} scope={scope} page={page} setPage={setPage} bodyDecisionStore={bodyDecisionStore} {...props} />
+  return (
+    <ProjectDesk
+      key={scope.project}
+      scope={scope}
+      page={page}
+      setPage={setPage}
+      bodyDecisionStore={bodyDecisionStore}
+      startDetailRead={startDetailRead}
+      detailReadStarted={detailReadStarted}
+      {...props}
+    />
+  )
 }
 
 function ProjectDesk({
@@ -115,12 +132,21 @@ function ProjectDesk({
   setPage,
   scope,
   bodyDecisionStore,
+  startDetailRead,
+  detailReadStarted,
   focusIssue,
   onFocusConsumed,
   onLocate,
   active = true,
   onNavigate,
-}: WorkspaceProps & { scope: ProjectScope; page: Page; setPage: (page: Page) => void; bodyDecisionStore: BodyDecisionStore }) {
+}: WorkspaceProps & {
+  scope: ProjectScope
+  page: Page
+  setPage: (page: Page) => void
+  bodyDecisionStore: BodyDecisionStore
+  startDetailRead: () => number
+  detailReadStarted: () => number
+}) {
   const { project: current, directory } = scope
   const modelEnabled = directory?.model_enabled !== false
   const roundTimeoutMs = directory?.round_timeout_ms
@@ -200,9 +226,7 @@ function ProjectDesk({
   // read started, so the body decision can require a read that began after
   // the write outcome instead of accepting an old in-flight poll or another
   // ticket's refresh.
-  const detailReadSeq = useRef(0)
   const [lastDetailRead, setLastDetailRead] = useState<DetailReadSignal | null>(null)
-  const detailReadStarted = useCallback(() => detailReadSeq.current, [])
   const detailRead = useMemo(() => ({ started: detailReadStarted, last: lastDetailRead }), [detailReadStarted, lastDetailRead])
   const listGen = useRef(0)
   const itemsGen = useRef(0)
@@ -297,7 +321,7 @@ function ProjectDesk({
           // messages plus status templates; the Lead's questions and the
           // issue-side discussion live in /api/issues/discussion, which the
           // server merges with this conversation's own server notices.
-          const detailSeq = ++detailReadSeq.current
+          const detailSeq = startDetailRead()
           try {
             const d = await readDiscussion(c.project, c.issue_id)
             if (mine !== convGen.current) return
@@ -333,7 +357,7 @@ function ProjectDesk({
         if (mine === convGen.current) loadingDetail.current = false
       }
     },
-    [current, beginSelection],
+    [current, beginSelection, startDetailRead],
   )
 
   // The conversation-less entry: /api/issues/discussion answers for any
@@ -351,7 +375,7 @@ function ProjectDesk({
       const selection = discussionConvId(project, issue)
       beginSelection(selection)
       setIssueTarget({ project, issue })
-      const detailSeq = ++detailReadSeq.current
+      const detailSeq = startDetailRead()
       try {
         const d = await readDiscussion(project, issue)
         if (mine !== convGen.current) return
@@ -387,7 +411,7 @@ function ProjectDesk({
         if (mine === convGen.current) loadingDetail.current = false
       }
     },
-    [beginSelection],
+    [beginSelection, startDetailRead],
   )
 
   const select = useCallback(
@@ -545,7 +569,7 @@ function ProjectDesk({
       const mine = convGen.current
       const current = () => !stopped && mine === convGen.current
       reading = true
-      const detailSeq = ++detailReadSeq.current
+      const detailSeq = startDetailRead()
       try {
         const d = await readDiscussion(project, issue)
         if (!current()) return
@@ -571,7 +595,7 @@ function ProjectDesk({
       stopped = true
       clearInterval(timer)
     }
-  }, [active, project, issue, selectedId, directDiscussion])
+  }, [active, project, issue, selectedId, directDiscussion, startDetailRead])
 
   const selectedTurn = useMemo(() => (selectedId && conv ? itemOf(conv) : undefined), [selectedId, conv, itemOf])
 

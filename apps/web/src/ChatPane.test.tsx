@@ -389,16 +389,27 @@ describe('ChatPane: decision cards', () => {
 
     // A newer proposal is decidable on its own token, but a late stale poll
     // returning p9 later still keeps p9 locked.
-    view.update(conv, makeItem({
+    const p10 = makeItem({
       status: 'needs_input',
       proposal: { title: '再改', body: '另一版正文', digest: 'd0', id: 'p10' },
-    }))
+    })
+    view.update(conv, p10)
     expect(screen.getByRole('button', { name: '采纳修改' })).toBeEnabled()
     view.update(conv, p9)
     expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
     expect(screen.queryByRole('button', { name: '已核对，允许重新决定' })).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '采纳修改' }))
     expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // The real newest p10 returning after the brief stale p9 was never
+    // marked old: it is decidable again on its own token.
+    view.update(conv, p10)
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeEnabled()
+    await user.click(screen.getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({
+      accept: true, digest: 'p10',
+    })
   })
 
   it('keeps an unknown same-proposal decision locked until this ticket is reread and ignores old polls or other tickets', async () => {
@@ -467,6 +478,19 @@ describe('ChatPane: decision cards', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('提案已更新')
     expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
     expect(fetchMock).not.toHaveBeenCalled()
+    // A brief late snapshot of the old p9 is still protected as stale, but
+    // it must not erase p10's pending review or let p10 bypass confirmation.
+    view.update(conv, makeItem({
+      status: 'needs_input',
+      proposal: { title: '改', body: '新正文', digest: 'd0', id: 'p9' },
+    }))
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: '已核对，允许重新决定' })).not.toBeInTheDocument()
+    view.update(conv, makeItem({
+      status: 'needs_input',
+      proposal: { title: '再改', body: '另一版正文', digest: 'd0', id: 'p10' },
+    }))
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
     await user.click(screen.getByRole('button', { name: '已核对，允许重新决定' }))
     expect(screen.getByRole('button', { name: '采纳修改' })).toBeEnabled()
     await user.click(screen.getByRole('button', { name: '采纳修改' }))
@@ -663,6 +687,16 @@ describe('ChatPane: decision cards', () => {
     expect(screen.queryByRole('button', { name: '已核对，允许重新决定' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
     expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // Returning to the real newest p10 after that brief stale p9 snapshot
+    // must not leave p10 marked superseded: it decides on its own token.
+    view.update(conv42, p10)
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeEnabled()
+    await user.click(screen.getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({
+      project: 'demo', issue: '42', accept: true, digest: 'p10',
+    })
   })
 
   it('keeps a successful decision deduplicated across switching away and back', async () => {
