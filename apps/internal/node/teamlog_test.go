@@ -22,7 +22,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/ai-daming/clickvibe/apps/internal/obs"
@@ -323,7 +322,7 @@ func TestTeamLogRotationRefusesForeignObjects(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "foreign"), []byte("keep me"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(dir, "foreign"), foreign); err != nil {
+	if err := storageTestLink(t, filepath.Join(dir, "foreign"), foreign); err != nil {
 		t.Fatal(err)
 	}
 	l, err := newTeamLog(dir, "claim", capBytes, keep, gzipFile)
@@ -469,7 +468,7 @@ func TestTeamLogOpenAppendRefusesSwappedLive(t *testing.T) {
 			if err := os.WriteFile(v, []byte(victim), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Symlink(v, filepath.Join(dir, teamLogName)); err != nil {
+			if err := storageTestLink(t, v, filepath.Join(dir, teamLogName)); err != nil {
 				t.Fatal(err)
 			}
 		},
@@ -483,7 +482,7 @@ func TestTeamLogOpenAppendRefusesSwappedLive(t *testing.T) {
 			}
 		},
 		"fifo": func(t *testing.T, dir string) {
-			if err := syscall.Mkfifo(filepath.Join(dir, teamLogName), 0600); err != nil {
+			if err := storageTestSpecial(filepath.Join(dir, teamLogName), 0600); err != nil {
 				t.Fatal(err)
 			}
 		},
@@ -497,7 +496,10 @@ func TestTeamLogOpenAppendRefusesSwappedLive(t *testing.T) {
 			defer l.Close()
 			// The logger holds its own fd; the on-disk object is swapped
 			// underneath it.
-			os.Remove(filepath.Join(dir, teamLogName))
+			root, err := os.OpenRoot(dir)
+			must(t, err)
+			defer root.Close()
+			must(t, root.Remove(teamLogName))
 			swap(t, dir)
 			var fallback bytes.Buffer
 			l.diag = &fallback

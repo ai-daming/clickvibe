@@ -5,10 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -168,12 +166,9 @@ func TestSessionRecordRoundTrip(t *testing.T) {
 // from a reused pid.
 func TestProcessStartMatchesSameProcess(t *testing.T) {
 	t.Parallel()
-	cmd := exec.Command("sh", "-c", "sleep 30")
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
+	cmd := startTestSleeper(t)
 	defer func() {
-		_ = syscall.Kill(cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Process.Kill()
 		_, _ = cmd.Process.Wait()
 	}()
 	pid := cmd.Process.Pid
@@ -185,7 +180,7 @@ func TestProcessStartMatchesSameProcess(t *testing.T) {
 	if err != nil || second != first {
 		t.Fatalf("the start marker must be stable: %q vs %q (%v)", first, second, err)
 	}
-	if _, err := p.ProcessStart(pid + 100000); err == nil {
+	if _, err := p.ProcessStart(2147483647); err == nil {
 		t.Fatalf("a non-existent process must yield an error")
 	}
 }
@@ -216,12 +211,9 @@ func TestSessionRecordAppendOnly(t *testing.T) {
 func TestRecordSessionFailureIsReported(t *testing.T) {
 	t.Parallel()
 	// A process group whose leader is already reaped: ProcessStart fails.
-	cmd := exec.Command("sh", "-c", "sleep 30")
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
+	cmd := startTestSleeper(t)
 	pid := cmd.Process.Pid
-	_ = syscall.Kill(pid, syscall.SIGKILL)
+	_ = cmd.Process.Kill()
 	_, _ = cmd.Process.Wait()
 	tr := &team{dir: t.TempDir(), sink: &memSink{}}
 	tr.recordSession(pid)
@@ -284,7 +276,7 @@ func TestRunCheckRecordsProcessGroup(t *testing.T) {
 	}
 	alive := false
 	for _, rec := range recs {
-		if err := syscall.Kill(-rec.Pgid, 0); err == nil {
+		if probeTestGroup(t, rec.Pgid) == nil {
 			if st, e := p.ProcessStart(rec.Pgid); e == nil && st == rec.Started {
 				alive = true
 			}
@@ -457,12 +449,11 @@ func TestWatchdogProbeErrorDegradesSafelyAndKillsHung(t *testing.T) {
 	// surviving sleep 30 would stay alive far beyond this bound.
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		killErr := syscall.Kill(-pgid, 0)
-		if errors.Is(killErr, syscall.ESRCH) {
+		if testGroupGone(probeTestGroup(t, pgid)) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("process group %d must be terminated after watchdog kill (err=%v)", pgid, killErr)
+			t.Fatalf("process group %d must be terminated after watchdog kill", pgid)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

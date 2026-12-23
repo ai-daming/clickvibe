@@ -402,7 +402,7 @@ func TestTeamDiagnosticsUnverifiableCopiesAndTimes(t *testing.T) {
 	if err := os.Remove(filepath.Join(dir, "team.log")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outside, filepath.Join(dir, "team.log")); err != nil {
+	if err := storageTestLink(t, outside, filepath.Join(dir, "team.log")); err != nil {
 		t.Fatal(err)
 	}
 	oldClaimTime := now.Add(-2 * time.Hour)

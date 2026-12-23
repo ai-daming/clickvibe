@@ -63,7 +63,7 @@ func Create(dir, prefix string) (*os.File, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	marker, err := os.OpenFile(filepath.Join(tmp, MarkerName), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	marker, err := createMarker(filepath.Join(tmp, MarkerName))
 	if err != nil {
 		os.Remove(tmp)
 		return nil, "", err
@@ -73,7 +73,7 @@ func Create(dir, prefix string) (*os.File, string, error) {
 		releaseTemp(tmp)
 		return nil, "", err
 	}
-	if err := flock(marker); err != nil {
+	if err := lockMarker(marker); err != nil {
 		marker.Close()
 		releaseTemp(tmp)
 		return nil, "", err
@@ -89,26 +89,17 @@ func releaseTemp(tmp string) {
 }
 
 // Unlock closes the lock file of a temp directory. The kernel releases
-// the flock on close; an explicit LOCK_UN is deliberately avoided so a
+// the lock on close — the flock on Unix, the share mode of the marker
+// handle on Windows; an explicit unlock is deliberately avoided so a
 // descriptor inherited by a child keeps its lock for the child's
 // lifetime and a reclaimer never sees the residue as free too early.
 func Unlock(lock *os.File) { lock.Close() }
 
-func flock(f *os.File) error {
-	return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-}
-
-// SameUser reports whether info belongs to the current effective user.
-func SameUser(info fs.FileInfo) bool {
-	st, ok := info.Sys().(*syscall.Stat_t)
-	return ok && st.Uid == uint32(os.Geteuid())
-}
-
 // MarkMatches reports whether tmpPath carries this mechanism's marker:
-// a regular file — never a symlink (O_NOFOLLOW) — whose content is the
-// directory's own name and nothing more.
+// a regular file — never a symlink or a reparse point — whose content is
+// the directory's own name and nothing more.
 func MarkMatches(tmpPath string) bool {
-	f, err := os.OpenFile(filepath.Join(tmpPath, MarkerName), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := openMarkerRO(filepath.Join(tmpPath, MarkerName))
 	if err != nil {
 		return false
 	}
@@ -250,7 +241,7 @@ func ReclaimWith(dir, prefix string, interior func(string) bool, remove func(*os
 			note(warn, "scan", cause(err))
 			continue
 		}
-		if !info.Mode().IsDir() || !SameUser(info) {
+		if !info.Mode().IsDir() || !SameUserAt(path, info) {
 			continue
 		}
 		if now.Sub(info.ModTime()) <= ReclaimAfter {
@@ -356,26 +347,7 @@ func CleanupWith(tmp string, lock *os.File, remove func(*os.Root, string) error)
 	if !os.SameFile(mark, markNow) {
 		return fail("unowned")
 	}
-	// The production removal unlinks the marker — never descends into
-	// it — while an injected remove stays on the same path for the
-	// failure tests.
-	if err := remove(root, MarkerName); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return redact(err)
-	}
-	// The final step removes an empty directory by name only: it must
-	// still be the very inode this cleanup opened, and RemoveAll is
-	// deliberately avoided so a swapped-in directory is never descended.
-	fresh, err = os.Lstat(tmp)
-	if err != nil {
-		return redact(err)
-	}
-	if !os.SameFile(info, fresh) {
-		return fail("changed")
-	}
-	if err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return redact(err)
-	}
-	return nil
+	return finishCleanup(tmp, root, info, lock, remove)
 }
 
 // rootRemove is the production removal of one anchored entry: the
@@ -383,7 +355,7 @@ func CleanupWith(tmp string, lock *os.File, remove func(*os.Root, string) error)
 // removed recursively.
 func rootRemove(root *os.Root, name string) error {
 	if name == MarkerName {
-		return root.Remove(name)
+		return removeMarker(root)
 	}
 	return root.RemoveAll(name)
 }
@@ -455,28 +427,30 @@ func readRoot(dir string, warn func(string)) ([]os.DirEntry, error) {
 	return entries, nil
 }
 
-// claim takes the marker's flock and re-verifies every ownership fact
+// claim takes the marker's lock and re-verifies every ownership fact
 // under the lock: the marker is a regular file of this user read bounded
-// through the locked descriptor (never through a FIFO or a symlink), the
-// path still resolves to that very file (os.SameFile), the directory is
-// unchanged, and — strictly re-checked — still past ReclaimAfter. Any
-// doubt leaves the residue untouched.
+// through the locked descriptor (never through a FIFO, a symlink or a
+// reparse point), the path still resolves to that very file
+// (os.SameFile), the directory is unchanged, and — strictly re-checked —
+// still past ReclaimAfter. Any doubt leaves the residue untouched.
 func claim(dir, path string, info fs.FileInfo, interior func(string) bool, now time.Time, warn func(string)) (*os.File, string, bool) {
-	own := info.Sys().(*syscall.Stat_t)
 	markerPath := filepath.Join(path, MarkerName)
-	// O_NONBLOCK so a marker replaced by a FIFO can never wedge the scan.
-	lock, err := os.OpenFile(markerPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	lock, err := claimMarker(markerPath)
 	if err != nil {
-		note(warn, "open", cause(err))
+		if isLockErr(err) {
+			note(warn, "reclaim", "locked")
+		} else {
+			note(warn, "open", cause(err))
+		}
 		return nil, "", false
 	}
-	if err := flock(lock); err != nil {
+	if err := lockMarker(lock); err != nil {
 		Unlock(lock)
 		note(warn, "reclaim", "locked")
 		return nil, "", false // an active writer holds it
 	}
 	mark, err := lock.Stat()
-	if err != nil || !mark.Mode().IsRegular() || !SameUser(mark) {
+	if err != nil || !mark.Mode().IsRegular() || !SameUserAt(markerPath, mark) {
 		Unlock(lock)
 		note(warn, "reclaim", "unowned")
 		return nil, "", false
@@ -493,7 +467,7 @@ func claim(dir, path string, info fs.FileInfo, interior func(string) bool, now t
 		return nil, "", false
 	}
 	fresh, err := os.Lstat(path)
-	if err != nil || !fresh.Mode().IsDir() || !SameUser(fresh) || fresh.Sys().(*syscall.Stat_t).Dev != own.Dev || fresh.Sys().(*syscall.Stat_t).Ino != own.Ino || now.Sub(fresh.ModTime()) <= ReclaimAfter {
+	if err != nil || !fresh.Mode().IsDir() || !SameUserAt(path, fresh) || !os.SameFile(info, fresh) || now.Sub(fresh.ModTime()) <= ReclaimAfter {
 		Unlock(lock)
 		note(warn, "reclaim", "changed")
 		return nil, "", false
@@ -536,7 +510,7 @@ func cause(err error) string {
 	switch {
 	case errors.Is(err, os.ErrPermission):
 		return "denied"
-	case errors.Is(err, syscall.EWOULDBLOCK):
+	case errors.Is(err, syscall.EWOULDBLOCK) || isLockErr(err):
 		return "locked"
 	case errors.Is(err, fs.ErrNotExist):
 		return "gone"
