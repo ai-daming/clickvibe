@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 332 88" width="332" height="88" role="img" aria-label="ClickVibe">
+  <defs>
+    <linearGradient id="cv-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#5346F5"/>
+      <stop offset="48%" stop-color="#1459EC"/>
+      <stop offset="100%" stop-color="#00A88F"/>
+    </linearGradient>
+    <linearGradient id="cv-vibe-dark" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#34E096"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(4, 4) scale(0.15625)">
+    <rect width="512" height="512" rx="112" ry="112" fill="url(#cv-bg)"/>
+    <circle cx="158" cy="256" r="40" fill="#34E096"/>
+    <path
+      d="M 218 106
+         Q 232 92 246 106
+         L 378 238
+         Q 396 256 378 274
+         L 246 406
+         Q 232 420 218 406
+         L 180 368
+         Q 166 354 180 340
+         L 224 296
+         Q 252 256 224 216
+         L 180 172
+         Q 166 158 180 144
+         Z"
+      fill="#FFFFFF"
+    />
+  </g>
+  <text
+    x="104"
+    y="61"
+    font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
+    font-size="48"
+    letter-spacing="-1.2"
+  >
+    <tspan font-weight="700" fill="#F8FAFC">Click</tspan><tspan font-weight="500" fill="url(#cv-vibe-dark)">Vibe</tspan>
+  </text>
+</svg>
