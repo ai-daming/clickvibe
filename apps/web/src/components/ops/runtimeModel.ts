@@ -328,6 +328,8 @@ export function isValidTeamSnapshot(snap: unknown): snap is TeamSnapshotView {
   ) {
     return false
   }
+  if (snap.session !== undefined && typeof snap.session !== 'string') return false
+  if (snap.instance !== undefined && typeof snap.instance !== 'string') return false
   if (typeof snap.paused !== 'boolean' || !Array.isArray(snap.members)) return false
   for (const m of snap.members) {
     if (!isRecord(m)) return false
@@ -340,6 +342,8 @@ export function isValidTeamSnapshot(snap: unknown): snap is TeamSnapshotView {
       return false
     }
     if (m.activity !== undefined && typeof m.activity !== 'string') return false
+    if (m.model !== undefined && typeof m.model !== 'string') return false
+    if (m.provider !== undefined && typeof m.provider !== 'string') return false
     if (
       !isCount(m.elapsed_seconds) ||
       !isCount(m.idle_seconds) ||

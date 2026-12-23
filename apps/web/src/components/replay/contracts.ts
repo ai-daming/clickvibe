@@ -1,7 +1,20 @@
 // Read-only collaboration replay contracts (issue #646). Every field is
 // the Server projection's own field name; optional fields stay optional so
 // an older Server omits them rather than inventing zeros.
-import type { PR, ProgressSummary, TeamSnapshotView } from '../../api/types'
+import type {
+  CollabAction,
+  CollabMessage,
+  PR,
+  ProgressSummary,
+  RuntimeReport,
+  TeamSnapshotView,
+} from '../../api/types'
+
+/** One member's own recent action (#831), mirroring collabAction. */
+export type ReplayAction = CollabAction
+
+/** One viewable message locator (#831), mirroring collabMessage. */
+export type ReplayMessage = CollabMessage
 
 export interface ReplayFinding {
   id?: string
@@ -123,6 +136,8 @@ export interface ReplayMember {
   adoptions?: ReplayAdoption[]
   artifacts?: ReplayArtifact[]
   messages?: ReplayMessageLink[]
+  actions?: ReplayAction[]
+  conversation?: ReplayMessage[]
   reviews?: number[]
 }
 
@@ -169,12 +184,14 @@ export interface ReplayReport {
   issue: string
   members: ReplayMember[]
   unattributed?: number
+  archive_incomplete?: boolean
   active_session?: string
   review: ReplayReviewData
   delivery?: ReplayDelivery
   progress?: ReplayProgress
   latest_event?: { time?: string; agent?: string; kind?: string }
   snapshot?: TeamSnapshotView
+  runtime?: RuntimeReport
   recap?: ReplayRecap
   wait?: ReplayWait
   lane?: ReplayLane

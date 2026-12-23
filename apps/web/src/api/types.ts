@@ -2,6 +2,8 @@
 // are optional-friendly: older servers may omit derived fields and the UI
 // must still render from what exists.
 
+import type { UsageDetailView, UsageRowView } from '../components/ops/usageContract'
+
 export interface Issue {
   id: string
   title: string
@@ -50,6 +52,78 @@ export interface MemberProgress {
   elapsed_seconds?: number
 }
 
+// ---- shared runtime & reported usage facts (issue #832) ----
+// Mirrors protocol/runtime_facts.go. Optional fields stay optional so older
+// servers and pre-existing records decode cleanly: absent means unproven,
+// never zero, stopped or unexecuted.
+
+export type FirstStartKind = 'team-start' | 'queue-verification'
+export type StartMissingReason = 'unstarted' | 'unproven' | 'archive-unreadable'
+export type LatestModelSource = 'snapshot' | 'last-reported'
+
+export interface FirstStart {
+  started_at: string
+  kind: FirstStartKind
+  session?: string
+}
+
+// LatestModel names one provable model observation. Only source "snapshot"
+// may be displayed as the current model; "last-reported" is historical.
+export interface LatestModel {
+  model: string
+  provider?: string
+  source: LatestModelSource
+  occurred_at?: string
+  session?: string
+  instance?: string
+}
+
+// RunFacts is one run round's display skeleton. Start and start_missing are
+// exclusive; seconds nil/absent means unprovable, a present 0 is measured.
+export interface RunFacts {
+  session?: string
+  instance?: string
+  start?: FirstStart
+  start_missing?: StartMissingReason
+  seconds?: number
+}
+
+// UsageSummary reuses the existing /api/usage row shape for a compact scoped
+// total. Gaps lists archive scopes that could not be read.
+export interface UsageSummary extends UsageRowView {
+  gaps?: LogGapView[]
+}
+
+// MemberFacts is keyed by (session, id), never by member name alone.
+export interface MemberFacts {
+  session?: string
+  id: string
+  role?: string
+  seconds?: number
+  usage?: UsageSummary
+  latest_model?: LatestModel
+}
+
+// Raw wire shape of the embedded /api/usage report (protocol.UsageReport);
+// details/gaps are omitted when empty. The usage view normalizes it with
+// normalizeUsageReport into UsageReportView before display.
+export interface RuntimeUsageReport {
+  generated: string
+  time_zone: string
+  rows: UsageRowView[]
+  details?: UsageDetailView[]
+  gaps?: LogGapView[]
+}
+
+export interface RuntimeReport {
+  first_start?: FirstStart
+  start_missing?: StartMissingReason
+  runs?: RunFacts[]
+  members?: MemberFacts[]
+  usage?: RuntimeUsageReport
+  gaps?: LogGapView[]
+}
+
 export interface ApprovalStats {
   files: number
   additions: number
@@ -88,6 +162,12 @@ export interface Item {
   // is no running clock — fall back to run_seconds alone, never extrapolate
   // without it.
   run_started_at?: string
+  // Optional shared runtime facts (#832): the issue's first provable start
+  // or why no start is shown (unstarted/unproven/archive-unreadable), and
+  // the compact deduplicated issue usage summary. Absent on older servers.
+  first_start?: FirstStart
+  start_missing?: StartMissingReason
+  usage?: UsageSummary
   // Dependency references the item is actually waiting on right now, same
   // format as blocked_by. Present only on a dependency wait: an admission
   // or label block, a CI wait or a retry leaves it unset even when
@@ -213,10 +293,60 @@ export interface ConfirmResult {
 
 export interface CollabDelegation {
   round?: number
+  assigned?: boolean
+  done?: boolean
   task?: string
+  summary?: string
+  // Legacy alias kept for older payloads, mirroring the replay parser.
   result?: string
   commits?: string[]
+  failures?: number
+  stopped?: boolean
   commands?: number
+}
+
+// One member's own recent action (#831). ID is the archived event locator;
+// text is empty when no displayable summary was recorded (command output and
+// private message bodies never enter it).
+export interface CollabAction {
+  id?: string
+  time: string
+  kind: string
+  text?: string
+  to?: string
+  round?: number
+}
+
+// One viewable message's display facts (#831). The body stays in the archive
+// and is read through /api/logs/event; empty ID/time or missing marks facts
+// that cannot be located, shown or read.
+export interface CollabMessage {
+  id?: string
+  time?: string
+  from: string
+  to: string
+  missing?: boolean
+}
+
+export interface CollabAdoption {
+  round?: number
+  candidate?: string
+  commits?: string[]
+}
+
+export interface CollabArtifact {
+  file?: string
+  digest?: string
+  round?: number
+  status?: string
+  artifact_status?: string
+  artifact_pinned?: boolean
+}
+
+export interface CollabLink {
+  with: string
+  sent?: number
+  received?: number
 }
 
 export interface CollabMember {
@@ -225,8 +355,17 @@ export interface CollabMember {
   role?: string
   specialist?: string
   name?: string
+  version?: string
   active?: boolean
   rounds?: CollabDelegation[]
+  adoptions?: CollabAdoption[]
+  artifacts?: CollabArtifact[]
+  messages?: CollabLink[]
+  // Own recent meaningful actions, newest first, server caps at 3 (#831).
+  actions?: CollabAction[]
+  // Viewable messages involving this member, newest first (#831).
+  conversation?: CollabMessage[]
+  reviews?: number[]
 }
 
 export interface ReviewRound {
@@ -267,10 +406,13 @@ export interface CollabReport {
   issue: string
   members: CollabMember[]
   unattributed?: number
+  archive_incomplete?: boolean
   active_session?: string
   review: CollabReview
   delivery?: CollabDelivery
   progress?: ProgressSummary
+  snapshot?: TeamSnapshotView
+  runtime?: RuntimeReport
   latest_event?: { time: string; agent: string; kind: string }
 }
 
@@ -342,9 +484,16 @@ export interface MemberSnapshotView {
   tool_active: boolean
   context_bytes: number
   rotations: number
+  // Live current-model observation only; absent means unproven, never carried
+  // over from a last-reported usage fact (#832).
+  model?: string
+  provider?: string
 }
 
 export interface TeamSnapshotView {
+  // Optional run association proven by the snapshot (#832).
+  session?: string
+  instance?: string
   used_seconds: number
   limit_seconds: number
   paused: boolean
