@@ -17,8 +17,7 @@ func (w ProgressWorker) Source() WorkerSource {
 }
 
 // WorkerProgressSummary supplements a fetched ProgressWorker with facts
-// from structured collaboration records. Git revisions, handback and
-// adoption come from the validated progress commit.
+// from structured collaboration records and the validated progress commit.
 type WorkerProgressSummary struct {
 	Source WorkerSource `json:"source"`
 	Task   string       `json:"task,omitempty"` // redacted original assign text
@@ -30,6 +29,9 @@ type WorkerProgressSummary struct {
 	// CoveredBy identifies a linked successor in the same snapshot whose
 	// confirmed handback or adoption retains the original Head.
 	CoveredBy WorkerSource `json:"covered_by,omitzero"`
+	// AdoptedBy is the integrated commit that adopted a verified continuation
+	// absent from the snapshot. It leaves the original handback unchanged.
+	AdoptedBy string `json:"adopted_by,omitempty"`
 }
 
 // WorkerProgressFor attaches at most one summary to a Worker from the

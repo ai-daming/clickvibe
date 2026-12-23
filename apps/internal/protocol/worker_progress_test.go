@@ -13,7 +13,7 @@ func TestWorkerProgressClaimSummary(t *testing.T) {
 	job := Job{
 		Progress: &JobProgress{Version: version},
 		WorkerProgress: []WorkerProgressSummary{
-			{Source: first, Task: "implement", ApplicableDigest: strings.Repeat("b", 64)},
+			{Source: first, Task: "implement", ApplicableDigest: strings.Repeat("b", 64), AdoptedBy: strings.Repeat("c", 40)},
 			{Source: second, Task: "verify", Withdrawn: true},
 		},
 	}

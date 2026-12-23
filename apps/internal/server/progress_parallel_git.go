@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -156,18 +157,15 @@ func (s *Server) verifyWorkerProgressEvidence(ctx context.Context, j p.Job, sess
 	if err != nil {
 		return fmt.Errorf("read Worker source evidence: %w", err)
 	}
-	type handedBackHead struct {
-		source p.WorkerSource
-		head   string
-	}
 	assignments := make(map[p.WorkerSource]bool)
-	returns := make(map[handedBackHead]bool)
+	handoffCommits := make(map[p.WorkerSource][][]string)
 	for _, event := range events {
 		switch {
 		case workerAssign(event):
 			assignments[workerEventSource(event, event.To)] = true
 		case workerDone(event):
-			returns[handedBackHead{workerEventSource(event, event.Agent), workerDoneHead(event)}] = true
+			source := workerEventSource(event, event.Agent)
+			handoffCommits[source] = append(handoffCommits[source], event.Commits)
 		}
 	}
 	for _, worker := range sources {
@@ -176,7 +174,9 @@ func (s *Server) verifyWorkerProgressEvidence(ctx context.Context, j p.Job, sess
 		}
 	}
 	for _, worker := range handoffs {
-		if !returns[handedBackHead{worker.Source(), workerHandoffHead(worker)}] {
+		if !slices.ContainsFunc(handoffCommits[worker.Source()], func(commits []string) bool {
+			return workerHandoffMatches(worker, commits)
+		}) {
 			return errors.New("Worker handoff does not match the recorded result")
 		}
 	}
