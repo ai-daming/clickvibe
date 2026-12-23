@@ -486,3 +486,45 @@ func TestItemsRuntimePartialArchiveKeepsVerifiedOnlineFacts(t *testing.T) {
 		t.Fatalf("verified online usage lost beside archive gap: %+v", u)
 	}
 }
+
+// Through the real list entry, an issue with only a valid CLI launch archive
+// (and no Team start or timing) reads unproven rather than unstarted, keeping
+// its reported usage; a settled round recorded as zero seconds does the same.
+func TestItemsRuntimeExecutedWithoutStartIsUnproven(t *testing.T) {
+	t.Parallel()
+	t.Run("cli launch archive only", func(t *testing.T) {
+		t.Parallel()
+		s, _, _, _ := setup(t, false)
+		j, _ := ready(t, s)
+		fact := factPtr()
+		fact.NativeSessionID, fact.RequestID = "cli-no-start", "req-no-start"
+		d, n := itemUsageOriginal(t, s, "demo", "opaque", p.JournalUsage{
+			Facts:  []usage.Fact{fact},
+			Counts: p.JournalUsageCounts{Requests: 1, Reported: 1},
+		})
+		itemJournalSummary(t, s, j.Claim, "journal-no-start", "team-no-start", "w1", 1, 1, d, n)
+
+		it := itemsByProjectAndID(t, s, "demo")["demo#opaque"]
+		if it.FirstStart != nil || it.StartMissing != p.StartMissingUnproven {
+			t.Fatalf("CLI launch only: %+v %q", it.FirstStart, it.StartMissing)
+		}
+		if it.Usage == nil || it.Usage.Requests != 1 || it.Usage.Reported != 1 || len(it.Usage.Gaps) != 0 {
+			t.Fatalf("verified usage lost beside unproven start: %+v", it.Usage)
+		}
+	})
+	t.Run("settled under one second", func(t *testing.T) {
+		t.Parallel()
+		s, _, pr, _ := setup(t, false)
+		d := decision{RunSettled: "claim-zero-round"}
+		if err := d.save(t.Context(), pr, "opaque"); err != nil {
+			t.Fatal(err)
+		}
+		it := itemsByProjectAndID(t, s, "demo")["demo#opaque"]
+		if it.FirstStart != nil || it.StartMissing != p.StartMissingUnproven {
+			t.Fatalf("settled zero-second round: %+v %q", it.FirstStart, it.StartMissing)
+		}
+		if it.RunSeconds != 0 || it.RunStartedAt != nil {
+			t.Fatalf("settled marker fabricated run clock: %+v", it)
+		}
+	})
+}

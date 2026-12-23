@@ -290,3 +290,52 @@ func TestProjectStartWireShape(t *testing.T) {
 		t.Fatalf("absent facts leaked: %s", data)
 	}
 }
+
+// A valid archived CLI launch summary proves execution even without a Team
+// start event or any timing: the issue reads unproven, never unstarted, and
+// the launch's own session stays a run association without inventing a
+// start instant from the call.
+func TestProjectStartCliLaunchWithoutStartIsUnproven(t *testing.T) {
+	summary := `{"version":1,"session":"sess-launch","member":"w1","role":"worker","launch":1,"attempt":1,"instance":"inst-1","cli":"codex","started_at":"2026-07-14T14:00:00Z","ended_at":"2026-07-14T14:01:00Z"}`
+	events := []p.Event{{ID: "journal-1", Agent: "w1", Role: "worker", Kind: p.JournalKind, Text: summary}}
+	report := projectRuntimeStarts(events, &decision{}, nil, nil, t0(60))
+	if report.FirstStart != nil || report.StartMissing != p.StartMissingUnproven {
+		t.Fatalf("CLI launch without start: %+v %q", report.FirstStart, report.StartMissing)
+	}
+	if len(report.Runs) != 1 || report.Runs[0].Session != "sess-launch" ||
+		report.Runs[0].Start != nil || report.Runs[0].StartMissing != p.StartMissingUnproven ||
+		report.Runs[0].Seconds != nil {
+		t.Fatalf("launch session association lost or start fabricated: %+v", report.Runs)
+	}
+
+	// A later real Team start of the same session fills that same round.
+	withStart := append(events, startFact("ev-start", "sess-launch", t0(0).Format(time.RFC3339Nano)))
+	report = projectRuntimeStarts(withStart, &decision{}, nil, nil, t0(60))
+	if len(report.Runs) != 1 || report.Runs[0].Start == nil ||
+		!report.Runs[0].Start.StartedAt.Equal(t0(0)) || report.StartMissing != "" {
+		t.Fatalf("Team start did not fill the launch round: %+v %q", report.Runs, report.StartMissing)
+	}
+
+	// A producer spool or an unparseable body is not a CLI launch fact.
+	for _, ev := range []p.Event{
+		{ID: "journal-tool", Kind: p.JournalKind, Text: `{"version":1,"kind":"tool","session":"sess-tool"}`},
+		{ID: "journal-bad", Kind: p.JournalKind, Text: `{`},
+	} {
+		report = projectRuntimeStarts([]p.Event{ev}, &decision{}, nil, nil, t0(60))
+		if report.FirstStart != nil || report.StartMissing != p.StartMissingUnstarted || len(report.Runs) != 0 {
+			t.Fatalf("non-launch journal %s read as execution: %+v", ev.ID, report)
+		}
+	}
+}
+
+// A settled round marker proves execution even when its recorded seconds
+// rounded down to zero; it never becomes a start or a session marker.
+func TestProjectStartSettledZeroSecondIsUnproven(t *testing.T) {
+	report := projectRuntimeStarts(nil, &decision{RunSettled: "claim-round-token"}, nil, nil, t0(60))
+	if report.FirstStart != nil || report.StartMissing != p.StartMissingUnproven {
+		t.Fatalf("settled zero-second round read as unstarted: %+v %q", report.FirstStart, report.StartMissing)
+	}
+	if len(report.Runs) != 0 {
+		t.Fatalf("settled token leaked as a run association: %+v", report.Runs)
+	}
+}
