@@ -7,19 +7,21 @@ import SafeMarkdown from './SafeMarkdown'
 export interface PendingBodyDecision {
   accept: boolean
   requestId: string
-  token: string
+  refreshed: boolean
 }
 
 export interface BodyDecisionView {
   busy: boolean
   error: string | null
   notice: string | null
-  stale: string | null
   settled: string | null
-  needsReview: string | null
+  decideBlocked: boolean
+  acknowledge: 'ready' | 'waiting-read' | null
+  needsReread: boolean
   pending: PendingBodyDecision | null
   onDecide: (accept: boolean) => void
   onAcknowledge: () => void
+  onRetryRead: () => void
 }
 
 export default function ChatIssueBody({
@@ -36,8 +38,7 @@ export default function ChatIssueBody({
   const refs = item ? [...new Set([...dependencyRefs(item), ...waiting])] : []
   const proposal = item?.proposal
   const token = proposalToken(proposal)
-  const blocked = !!proposal && (!decision || !token || decision.busy || !!decision.pending ||
-    decision.stale === token || decision.settled === token || decision.needsReview === token)
+  const blocked = !!proposal && (!decision || !token || decision.decideBlocked)
 
   return (
     <div className="min-w-0 space-y-4" data-testid="issue-body-page">
@@ -66,11 +67,28 @@ export default function ChatIssueBody({
                   原操作：{decision.pending.accept ? '采纳修改' : '拒绝修改'} · 请求 ID {decision.pending.requestId}
                 </p>
               )}
-              {(decision.pending || decision.stale || decision.needsReview) && (
-                <button type="button" onClick={decision.onAcknowledge} className="underline">
-                  已核对，允许重新决定
-                </button>
+              {decision.pending && !decision.pending.refreshed && (
+                <p className="break-words text-xs [overflow-wrap:anywhere]">
+                  尚未成功重读本工单详情，暂不能解除保护。
+                </p>
               )}
+              <div className="flex flex-wrap items-center gap-3">
+                {decision.acknowledge && (
+                  <button
+                    type="button"
+                    disabled={decision.acknowledge !== 'ready'}
+                    onClick={decision.onAcknowledge}
+                    className="underline disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    已核对，允许重新决定
+                  </button>
+                )}
+                {decision.needsReread && (
+                  <button type="button" onClick={decision.onRetryRead} className="underline">
+                    重新读取工单
+                  </button>
+                )}
+              </div>
             </div>
           )}
           {decision.notice && (

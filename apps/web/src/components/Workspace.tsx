@@ -17,6 +17,7 @@ import type { FocusIssue, OpsLocateTarget } from './ops/contracts'
 import type { LogLocate, UsageLocate } from './ops/locate'
 import Canvas from './Canvas'
 import ChatPane from './ChatPane'
+import type { DetailReadSignal } from './chatIssueState'
 import ConversationList from './ConversationList'
 import StartPage from './StartPage'
 
@@ -189,6 +190,14 @@ function ProjectDesk({
 
   const convGen = useRef(0)
   const loadingDetail = useRef(false)
+  // Successful detail reads of a ticket carry the sequence assigned when the
+  // read started, so the body decision can require a read that began after
+  // the write outcome instead of accepting an old in-flight poll or another
+  // ticket's refresh.
+  const detailReadSeq = useRef(0)
+  const [lastDetailRead, setLastDetailRead] = useState<DetailReadSignal | null>(null)
+  const detailReadStarted = useCallback(() => detailReadSeq.current, [])
+  const detailRead = useMemo(() => ({ started: detailReadStarted, last: lastDetailRead }), [detailReadStarted, lastDetailRead])
   const listGen = useRef(0)
   const itemsGen = useRef(0)
   const locateNonce = useRef(0)
@@ -282,12 +291,16 @@ function ProjectDesk({
           // messages plus status templates; the Lead's questions and the
           // issue-side discussion live in /api/issues/discussion, which the
           // server merges with this conversation's own server notices.
+          const detailSeq = ++detailReadSeq.current
           try {
             const d = await readDiscussion(c.project, c.issue_id)
             if (mine !== convGen.current) return
             const msgs = Array.isArray(d.messages) ? d.messages : []
             setIssueDiscussion({ convId: id, project: c.project, issueId: c.issue_id, messages: msgs })
-            if (d.item) setDiscussionItem(d.item)
+            if (d.item) {
+              setDiscussionItem(d.item)
+              setLastDetailRead({ project: c.project, issue: c.issue_id, seq: detailSeq })
+            }
             setDiscussionReadError(null)
           } catch (err) {
             if (mine !== convGen.current) return
@@ -332,6 +345,7 @@ function ProjectDesk({
       const selection = discussionConvId(project, issue)
       beginSelection(selection)
       setIssueTarget({ project, issue })
+      const detailSeq = ++detailReadSeq.current
       try {
         const d = await readDiscussion(project, issue)
         if (mine !== convGen.current) return
@@ -349,7 +363,10 @@ function ProjectDesk({
         setSelectedId(selection)
         displayedIdRef.current = selection
         setIssueDiscussion(null)
-        if (d.item) setDiscussionItem(d.item)
+        if (d.item) {
+          setDiscussionItem(d.item)
+          setLastDetailRead({ project, issue, seq: detailSeq })
+        }
         setDetailError(null)
         setDiscussionReadError(null)
         setError(null)
@@ -522,6 +539,7 @@ function ProjectDesk({
       const mine = convGen.current
       const current = () => !stopped && mine === convGen.current
       reading = true
+      const detailSeq = ++detailReadSeq.current
       try {
         const d = await readDiscussion(project, issue)
         if (!current()) return
@@ -532,7 +550,10 @@ function ProjectDesk({
         } else {
           setIssueDiscussion({ convId: selectedId, project, issueId: issue, messages })
         }
-        if (d.item) setDiscussionItem(d.item)
+        if (d.item) {
+          setDiscussionItem(d.item)
+          setLastDetailRead({ project, issue, seq: detailSeq })
+        }
         setDiscussionReadError(null)
       } catch (err) {
         if (current()) setDiscussionReadError(discussionError(err, project, issue))
@@ -728,6 +749,7 @@ function ProjectDesk({
                   modelEnabled={modelEnabled}
                   roundTimeoutMs={roundTimeoutMs}
                   onLocate={handleLocate}
+                  detailRead={detailRead}
                   {...approval}
                 />
               </section>

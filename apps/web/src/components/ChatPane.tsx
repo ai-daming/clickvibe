@@ -8,7 +8,7 @@ import { safePRUrl } from '../lib/url'
 import ApproveButton, { type ApprovalProps } from './ApproveButton'
 import ChatHeader from './ChatHeader'
 import ChatTimeline from './ChatTimeline'
-import { scopedChatItem } from './chatIssueState'
+import { scopedChatItem, type DetailReadTracker } from './chatIssueState'
 import { useBodyDecision } from './useBodyDecision'
 import type { OpsLocateTarget } from './ops/contracts'
 
@@ -29,6 +29,7 @@ interface Props extends ApprovalProps {
   onLocate?: (target: OpsLocateTarget) => void
   modelEnabled: boolean
   roundTimeoutMs?: number
+  detailRead?: DetailReadTracker
 }
 
 export default function ChatPane(props: Props) {
@@ -54,7 +55,7 @@ const ACTION_LABELS: Record<string, string> = {
   reject_body: '拒绝正文修改',
 }
 
-function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeoutMs, onLocate, ...approval }: Props) {
+function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeoutMs, onLocate, detailRead, ...approval }: Props) {
   const { actionBusy, onActionBusyChange, onConflict, onRefresh } = approval
   const [text, setText] = useState('')
   const [atts, setAtts] = useState<AttachmentSet>({ files: [], refs: [] })
@@ -345,6 +346,7 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
     actionBusy,
     onActionBusyChange,
     onRefresh,
+    detailRead,
   })
 
   return (

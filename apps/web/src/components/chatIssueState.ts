@@ -30,3 +30,18 @@ export function chatIssueStatus(item?: Item): string {
 export function proposalToken(proposal?: { id?: string } | null): string {
   return proposal?.id?.trim() ?? ''
 }
+
+// A successful read of one ticket's detail, tagged with the identity and the
+// sequence assigned when that read started. Workspace hands this to the body
+// decision so an old poll or another ticket can never satisfy the post-write
+// reread requirement.
+export interface DetailReadSignal {
+  project: string
+  issue: string
+  seq: number
+}
+
+export interface DetailReadTracker {
+  started: () => number
+  last: DetailReadSignal | null
+}
