@@ -260,7 +260,9 @@ func inviteBrief(brief, object string) string {
 // judges a non-code artifact — including how to read the material — and the
 // organizational kind with its formal scope. The kind line states exactly
 // what the conclusion will mean for the delivery — nothing the model can
-// renegotiate.
+// renegotiate. The caller appends the frozen execution-facts section (#824)
+// so the brief the session receives also states where and how recent
+// executions actually ran.
 func reviewerBrief(brief string, s reviewerSlot, object, objectDigest string) string {
 	var b strings.Builder
 	b.WriteString(strings.TrimSpace(brief))
