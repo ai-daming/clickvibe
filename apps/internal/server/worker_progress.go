@@ -63,6 +63,10 @@ func workerDone(e p.Event) bool {
 	return e.Kind == "done" && e.Role == "worker"
 }
 
+func workerAnswer(e p.Event) bool {
+	return e.Kind == "worker_answer" && e.Role == "worker" && e.Agent != "" && e.To == "lead" && e.Delegation > 0
+}
+
 func workerAdopt(e p.Event) bool {
 	return e.Kind == "adopt" && e.Agent == "team" && e.Role == "system"
 }
@@ -123,6 +127,8 @@ func (s *Server) claimWorkerProgress(ctx context.Context, job p.Job) ([]p.Worker
 			return meta.Candidate != "" || facts[workerEventSource(e, e.To)] != nil || e.WorkerSource != nil && facts[*e.WorkerSource] != nil
 		case workerDone(e):
 			return meta.Candidate != "" || facts[workerEventSource(e, e.Agent)] != nil
+		case workerAnswer(e):
+			return true
 		case workerAdopt(e):
 			acting := workerEventSource(e, e.To)
 			return meta.Candidate != "" && e.WorkerSource != nil && facts[*e.WorkerSource] != nil &&
@@ -138,7 +144,12 @@ func (s *Server) claimWorkerProgress(ctx context.Context, job p.Job) ([]p.Worker
 		events = nil
 	}
 	var omitted []p.WorkerSource
+	answered := make(map[p.WorkerSource]bool)
 	for _, e := range events {
+		if workerAnswer(e) {
+			answered[workerEventSource(e, e.Agent)] = true
+			continue
+		}
 		if !workerAdopt(e) {
 			continue
 		}
@@ -156,17 +167,20 @@ func (s *Server) claimWorkerProgress(ctx context.Context, job p.Job) ([]p.Worker
 		switch {
 		case workerAssign(e):
 			member := sessionMember{e.Session, e.To}
-			if prior, exists := latestAssignment[member]; exists && e.Delegation > prior {
-				latestAssignment[member] = e.Delegation
+			source := workerEventSource(e, e.To)
+			if !answered[source] {
+				if prior, exists := latestAssignment[member]; exists && e.Delegation > prior {
+					latestAssignment[member] = e.Delegation
+				}
+				if e.WorkerSource != nil {
+					if f := facts[*e.WorkerSource]; f != nil {
+						f.continued = true
+					}
+				}
 			}
-			if f := facts[workerEventSource(e, e.To)]; f != nil {
+			if f := facts[source]; f != nil {
 				f.assignment = e
 				f.assigned++
-			}
-			if e.WorkerSource != nil {
-				if f := facts[*e.WorkerSource]; f != nil {
-					f.continued = true
-				}
 			}
 		case workerStop(e):
 			if f := facts[workerEventSource(e, e.To)]; f != nil {
@@ -209,10 +223,10 @@ func (s *Server) claimWorkerProgress(ctx context.Context, job p.Job) ([]p.Worker
 	// resumptions. Check each predecessor against the terminal handback.
 	coverPredecessors := func(source p.WorkerSource, head, adoption string) {
 		_, recorded := indices[source]
-		cover := func(old int) {
+		cover := func(old int, contained bool) {
 			item := &out[old]
 			if item.Withdrawn || meta.Workers[old].AdoptedBy != "" || item.AdoptedBy != "" ||
-				(item.CoveredBy.Valid() && adoption == "") || !contains(meta.Workers[old].Head, head) {
+				(item.CoveredBy.Valid() && adoption == "") || !contained {
 				return
 			}
 			if recorded {
@@ -224,26 +238,43 @@ func (s *Server) claimWorkerProgress(ctx context.Context, job p.Job) ([]p.Worker
 		}
 		for round, traversed := source, 0; traversed < len(meta.Workers); traversed++ {
 			f := facts[round]
-			if f.assigned != 1 || f.assignment.WorkerSource == nil {
-				break
-			}
-			origin := *f.assignment.WorkerSource
-			// Reassignments in the same session still link to the recovered
-			// origin. Their earlier rounds can also be in the terminal head.
+			// Same-session rounds link by member and delegation: ordinary
+			// continuations without WorkerSource cover earlier ordinary
+			// rounds, and reassignments of a recovered source keep linking
+			// to the same origin. Their earlier rounds can also be in the
+			// terminal head.
 			for prior, worker := range meta.Workers {
 				if worker.Session != round.Session || worker.Member != round.Member || worker.Delegation >= round.Delegation {
 					continue
 				}
-				f := facts[worker.Source()]
-				if f.assigned == 1 && f.assignment.WorkerSource != nil && *f.assignment.WorkerSource == origin {
-					cover(prior)
+				pf := facts[worker.Source()]
+				if pf.assigned != 1 || f.assigned != 1 {
+					continue
 				}
+				var linked bool
+				if f.assignment.WorkerSource == nil {
+					linked = pf.assignment.WorkerSource == nil
+				} else {
+					linked = pf.assignment.WorkerSource != nil && *pf.assignment.WorkerSource == *f.assignment.WorkerSource
+				}
+				if !linked {
+					continue
+				}
+				contained := contains(meta.Workers[prior].Head, head)
+				if !contained && adoption != "" && f.assignment.WorkerSource == nil {
+					contained = contains(meta.Workers[prior].Head, adoption)
+				}
+				cover(prior, contained)
 			}
+			if f.assigned != 1 || f.assignment.WorkerSource == nil {
+				break
+			}
+			origin := *f.assignment.WorkerSource
 			old, exists := indices[origin]
 			if !exists || origin == source || out[old].Withdrawn {
 				break
 			}
-			cover(old)
+			cover(old, contains(meta.Workers[old].Head, head))
 			round = origin
 		}
 	}

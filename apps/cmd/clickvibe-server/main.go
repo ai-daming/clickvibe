@@ -49,7 +49,7 @@ func main() {
 		os.Exit(1)
 	}
 }
-func serve(file string) error {
+func serve(file string) (serveErr error) {
 	f, e := os.Open(file)
 	if e != nil {
 		return e
@@ -153,14 +153,15 @@ func serve(file string) error {
 		return e
 	}
 	// #644 低频归档转存：显式配置的授权文件系统目标；默认本地保留。
-	if dest := os.Getenv("CV_TIER_DEST"); dest != "" {
+	tierDest, tierRelease := os.Getenv("CV_TIER_DEST"), os.Getenv("CV_TIER_RELEASE") == "1"
+	if dest := tierDest; dest != "" {
 		if e = s.TierSetDestination(dest); e != nil {
 			return fmt.Errorf("tier destination: %w", e)
 		}
-		if os.Getenv("CV_TIER_RELEASE") == "1" {
+		if tierRelease {
 			s.TierSetReleaseEnabled(true)
 		}
-	} else if os.Getenv("CV_TIER_RELEASE") == "1" {
+	} else if tierRelease {
 		return errors.New("CV_TIER_RELEASE requires CV_TIER_DEST")
 	}
 	enroll, stopEnroll := context.WithTimeout(context.Background(), 60*time.Second)
@@ -186,6 +187,17 @@ func serve(file string) error {
 		return e
 	}
 	slog.Info("listening", "address", ln.Addr().String())
+	var feishuMode string
+	if cfg.Socket != nil {
+		feishuMode = "socket"
+	} else if channels.Feishu.AppID != "" {
+		feishuMode = "webhook"
+	}
+	finishStorageProcess := s.BeginStorageProcess(server.StorageProcessConfig{
+		Listen: cfg.Listen, FeishuMode: feishuMode, IntakeEndpoint: channels.Intake.URL,
+		IntakeTimeout: channels.Intake.Timeout, TierDestination: tierDest, TierRelease: tierRelease,
+	})
+	defer func() { finishStorageProcess(serveErr) }()
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer cancel()
 	// #597: the read-only storage scope collector runs off its own

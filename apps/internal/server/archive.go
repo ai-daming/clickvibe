@@ -208,6 +208,7 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 				s.issueArchNote("artifact pending "+target.Project+"#"+target.Issue, e)
 			}
 		}
+		s.recordTeamStorageDiagnostic(old)
 		return nil
 	} else if !os.IsNotExist(e) {
 		return e
@@ -256,6 +257,7 @@ func (s *Server) archiveEvent(key string, event p.Event) error {
 	if err := s.atomicWrite(path, event); err != nil {
 		return err
 	}
+	s.recordTeamStorageDiagnostic(event)
 	if event.Kind == "profile" {
 		s.bindRegisteredMember(key, event.Agent, event.Role)
 	}
