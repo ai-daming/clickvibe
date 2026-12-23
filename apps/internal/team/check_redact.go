@@ -28,8 +28,16 @@ type checkSecret struct {
 // from invoking the host's editor. Genuine credentials can have any value.
 func archiveControlEnv(key string) bool {
 	switch key {
-	case "GITHUB_ACTIONS", "GITHUB_REF_PROTECTED", "GIT_EDITOR":
+	case "GITHUB_ACTIONS", "GITHUB_REF_PROTECTED", "GITHUB_RUN_NUMBER", "GIT_EDITOR":
 		return true
+	}
+	// Git passes scoped config through paired KEY_n / VALUE_n variables.
+	// The option name distinguishes a switch from a sensitive value such
+	// as http.extraHeader. Both still stay out of the check subprocess.
+	if index, ok := strings.CutPrefix(key, "GIT_CONFIG_VALUE_"); ok {
+		option := strings.ToLower(os.Getenv("GIT_CONFIG_KEY_" + index))
+		return (strings.HasPrefix(option, "credential.") && strings.HasSuffix(option, ".usehttppath")) ||
+			(strings.HasPrefix(option, "http.") && strings.HasSuffix(option, ".followredirects"))
 	}
 	return false
 }
