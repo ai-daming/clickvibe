@@ -84,6 +84,9 @@ type decision struct {
 	Spec       string    `json:"spec,omitempty"`
 	SpecDigest string    `json:"spec_digest,omitempty"`
 	Delivery   *delivery `json:"delivery,omitempty"`
+	// HumanApprovals survives replacement of the candidate and queue slot.
+	// Each entry records a distinct, directly approved protected change.
+	HumanApprovals []humanApproval `json:"human_approvals,omitempty"`
 	// Handoff is the previous delivery round's verifiable context, handed to
 	// the next claim's Job. It informs the next Lead and Reviewer; it never
 	// authorizes anything.
@@ -219,9 +222,8 @@ type queueTrace struct {
 // candidate stood on (the comparison input for a later protected-path
 // re-verification), and the approval credentials — entry channel, actor and
 // request/message identifiers as the authenticated channel supplied them.
-// It is captured once when the human approves and is a fact, not an
-// authorization by itself: only the queue turn may derive authorization
-// from it, and a missing trace means no approval to inherit (fail closed).
+// It is captured when the human approves. Reuse also requires proof of the
+// approved scope or the original queue derivation.
 type approvalTrace struct {
 	Head      string
 	Base      string
@@ -472,18 +474,8 @@ func protected(ctx context.Context, pr p.Project, base, head string) (bool, erro
 // compare the whole tree delta there. Malformed protected patterns and
 // unreadable diffs are returned to the caller, never swallowed.
 func approvalRequirement(ctx context.Context, pr p.Project, base, head string) (needs, branchWide bool, err error) {
-	if pr.Manual {
-		return true, true, nil
-	}
-	for _, v := range pr.ProtectedBranches {
-		if _, e := filepath.Match(v, ""); e != nil {
-			return true, true, e
-		}
-	}
-	for _, v := range pr.ProtectedBranches {
-		if ok, _ := filepath.Match(v, pr.Base); ok {
-			return true, true, nil
-		}
+	if wide, err := branchApprovalRequirement(pr); wide || err != nil {
+		return true, wide, err
 	}
 	if len(pr.ProtectedPaths) == 0 {
 		return false, false, nil
@@ -501,6 +493,23 @@ func approvalRequirement(ctx context.Context, pr p.Project, base, head string) (
 		}
 	}
 	return false, false, nil
+}
+
+func branchApprovalRequirement(pr p.Project) (bool, error) {
+	if pr.Manual {
+		return true, nil
+	}
+	for _, v := range pr.ProtectedBranches {
+		if _, e := filepath.Match(v, ""); e != nil {
+			return true, e
+		}
+	}
+	for _, v := range pr.ProtectedBranches {
+		if ok, _ := filepath.Match(v, pr.Base); ok {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // validateProtectedPaths rejects malformed protected-path patterns before
@@ -527,7 +536,7 @@ func protectedPathHit(pr p.Project, name string) (bool, error) {
 }
 func verify(ctx context.Context, pr p.Project, head, base string) error {
 	for _, sha := range []string{head, base} {
-		if b, e := hex.DecodeString(sha); e != nil || (len(b) != 20 && len(b) != 32) {
+		if !validCandidateRevision(sha) {
 			return errors.New("invalid candidate revision")
 		}
 	}
@@ -538,6 +547,11 @@ func verify(ctx context.Context, pr p.Project, head, base string) error {
 		return errors.New("candidate has no new commits")
 	}
 	return nil
+}
+
+func validCandidateRevision(sha string) bool {
+	b, err := hex.DecodeString(sha)
+	return err == nil && (len(b) == 20 || len(b) == 32)
 }
 
 func verifyObject(ctx context.Context, dir, sha string) error {

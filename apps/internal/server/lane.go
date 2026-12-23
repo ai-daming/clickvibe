@@ -29,6 +29,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"sort"
 	"strconv"
@@ -581,11 +582,11 @@ func laneAffectedScope(ctx context.Context, pr p.Project, reviewBase, carriedBas
 }
 
 // rawTreeDelta is the rename-free, full-hash raw delta between two
-// commits. Equal deltas mean identical paths, modes and blob content on
-// both sides — the safe proof that one state carries exactly the other's
-// changes.
+// commits. Equal deltas mean identical paths, modes and objects on both sides.
+// Ignore repository display settings that can hide or reorder entries.
 func rawTreeDelta(ctx context.Context, pr p.Project, from, to string) (string, error) {
-	out, err := git(ctx, pr.Path, nil, "diff", "--no-renames", "--raw", "-z", "--no-abbrev", from, to, "--")
+	out, err := git(ctx, pr.Path, nil, "diff", "--no-renames", "--raw", "-z", "--no-abbrev",
+		"--no-ext-diff", "--no-relative", "--ignore-submodules=none", "-O"+os.DevNull, from, to, "--")
 	if err != nil {
 		return "", fmt.Errorf("merge queue: %w", err)
 	}
