@@ -31,5 +31,6 @@ v1.x 版本保留在 [`main` 分支](https://github.com/ai-daming/clickvibe/tree
 - [apps/README.md](apps/README.md)
 - [独立版设计](docs/design/standalone.md)
 - [独立版团队设计](docs/design/standalone-team.md)
+- [原生 Windows 适配设计（提案）](docs/design/windows-native.zh-CN.md)
 - [Issue 契约](docs/issue-contract.md)
 - [运维指南（中文）](docs/operations.zh-CN.md) / [Operations Guide (EN)](docs/operations.md)
