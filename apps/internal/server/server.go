@@ -865,7 +865,8 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	// travel with it, and so does the issue's full review history, so the
 	// new Lead and Reviewer can judge what a change invalidated, what
 	// previous reviewers found, and what is still unresolved.
-	return p.Job{PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, BranchMissing: branchMissing, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Rounds: d.Rounds, Feedback: p.Transcript(comments), Board: s.board}, nil
+	human := humanFeedbackDigest(i.ID, comments)
+	return p.Job{PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, BranchMissing: branchMissing, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Rounds: d.Rounds, Feedback: p.Transcript(comments), FeedbackHuman: human, Board: s.board}, nil
 }
 func (s *Server) Act(ctx context.Context, a p.Action) error {
 	pr, ok := s.projects[a.Project]
@@ -902,8 +903,25 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if _, paged := s.hosts[pr.Name].(p.IssuePager); paged && historical(i, s.pl(pr.Name).enrolledAt()) {
 		d.Prior = &priorIssue{ID: i.ID, CreatedAt: i.CreatedAt}
 	}
-	if a.ExpectedStatus != "" && a.ExpectedStatus != s.item(pr.Name, i, d).Status {
-		return s.refuseEffect(a, "工单状态已变化，请核对最新状态", "当前状态 "+s.item(pr.Name, i, d).Status)
+	// A Web reply that carries its request ID is verified against the issue's
+	// real comment thread before any status check or write: a retry whose
+	// response was lost stays idempotent and never clears a new round's
+	// question or hold. Non-web calls and replies without an ID keep the
+	// ordinary path.
+	if a.Action == "reply" && a.Source == "web" && a.RequestID != "" {
+		done, e := s.webReplyReplay(ctx, s.hosts[pr.Name], i.ID, d.Hold, a)
+		if e != nil || done {
+			return e
+		}
+	}
+	if a.ExpectedStatus != "" {
+		if status := s.item(pr.Name, i, d).Status; a.ExpectedStatus != status {
+			e := s.refuseEffect(a, "工单状态已变化，请核对最新状态", "当前状态 "+status)
+			if a.Source == "web" && a.Action == "reply" {
+				return fmt.Errorf("%w（%s）", p.ErrReplyConflict, e)
+			}
+			return e
+		}
 	}
 	if a.ExpectedStatus == "approval" && a.Action == "reply" && (d.Delivery == nil || a.Head == "" || d.Delivery.PR.Head != a.Head) {
 		cur := ""

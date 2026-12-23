@@ -18,8 +18,10 @@ function renderChat(conv = makeConv(), item?: ReturnType<typeof makeItem>) {
       modelEnabled={true}
       actionBusy={false}
       onActionBusyChange={vi.fn()}
+      approveIntent={{ current: null }}
+      onConflict={vi.fn()}
+      onApprovalError={vi.fn()}
       onRefresh={onRefresh}
-      onActionError={vi.fn()}
     />,
   )
   return onRefresh

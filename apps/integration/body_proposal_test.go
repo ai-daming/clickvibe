@@ -17,15 +17,8 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/server"
 )
 
-// The full proposer chain on a real local GitSocial service: the original
-// proposer creates the issue through the Web console entry, the Lead proposes
-// a body correction on its claim, and only the proposer's explicit Web
-// confirmation changes the body in GitSocial. The generic action endpoint and
-// requests without an explicit accept or proposal token are all refused.
-func TestBodyProposalProposerChainOnLocal(t *testing.T) {
-	ctx := t.Context()
-	pr := repo(t)
-	desk, h := open(t, pr, t.TempDir())
+func draftConsole(t *testing.T, desk *server.Server) http.Handler {
+	t.Helper()
 	// A real requirement session backs the discussion: the model hands the
 	// draft to the user, and only the user's explicit confirmation creates
 	// the issue bound to that session.
@@ -43,7 +36,19 @@ echo 草稿已交给你确认。`, "draft", draftJSON}
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(desk.Handler("exec", "admin", "pw", ui))
+	return desk.Handler("exec", "admin", "pw", ui)
+}
+
+// The full proposer chain on a real local GitSocial service: the original
+// proposer creates the issue through the Web console entry, the Lead proposes
+// a body correction on its claim, and only the proposer's explicit Web
+// confirmation changes the body in GitSocial. The generic action endpoint and
+// requests without an explicit accept or proposal token are all refused.
+func TestBodyProposalProposerChainOnLocal(t *testing.T) {
+	ctx := t.Context()
+	pr := repo(t)
+	desk, h := open(t, pr, t.TempDir())
+	srv := httptest.NewServer(draftConsole(t, desk))
 	defer srv.Close()
 
 	// The console identity is the deployment's single authenticated user; the

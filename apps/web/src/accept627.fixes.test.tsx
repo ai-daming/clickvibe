@@ -94,8 +94,10 @@ describe('waiting-for-reply uses the real hold', () => {
         modelEnabled={true}
         actionBusy={false}
         onActionBusyChange={vi.fn()}
+        approveIntent={{ current: null }}
+        onConflict={vi.fn()}
+        onApprovalError={vi.fn()}
         onRefresh={vi.fn()}
-        onActionError={vi.fn()}
       />,
     )
     const card = screen.getByTestId('decision-waiting')
@@ -130,8 +132,10 @@ describe('waiting-for-reply uses the real hold', () => {
         modelEnabled={true}
         actionBusy={false}
         onActionBusyChange={vi.fn()}
+        approveIntent={{ current: null }}
+        onConflict={vi.fn()}
+        onApprovalError={vi.fn()}
         onRefresh={vi.fn()}
-        onActionError={vi.fn()}
       />,
     )
     await user.type(screen.getByLabelText('开发对话输入框'), '部署范围仅限演示环境')

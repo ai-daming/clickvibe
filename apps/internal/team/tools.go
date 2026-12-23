@@ -51,6 +51,8 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 						"specialist": map[string]string{"type": "string", "description": "specialist definition ID this reviewer runs with"},
 						"scope":      map[string]string{"type": "string", "description": "what this reviewer formally judges"},
 					}}}
+			case "evidence":
+				props[key] = map[string]string{"type": "string", "description": "verification basis of this conclusion; record never-filed already-fixed background facts here so they stay in the evidence without becoming tracked findings"}
 			case "findings":
 				props[key] = map[string]any{"type": "array", "items": map[string]any{
 					"type": "object", "additionalProperties": false, "required": []string{"severity", "title"},
@@ -59,7 +61,7 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 						"severity": map[string]string{"type": "string", "description": "blocker, suggestion, gap (only missing evidence the current Runner or an authorized environment could supply), or reset for a systemic defect — the same business rule failing across entry points, where patching the current case is not the fix"},
 						"title":    map[string]string{"type": "string"},
 						"detail":   map[string]string{"type": "string", "description": "location, trigger, impact, reproduction basis"},
-						"status":   map[string]string{"type": "string", "description": "open, resolved or overturned"},
+						"status":   map[string]string{"type": "string", "description": "Use open for a new finding. To mark a finding resolved or overturned, supply its recorded id and this round's basis."},
 						"basis":    map[string]string{"type": "string", "description": "evidence behind this round's judgment"},
 					}}}
 			default:
@@ -585,7 +587,15 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 	}
 	op.Action = strings.TrimPrefix(name, "cv_")
 	t, m := s.team, s.me
+	// A refused reviewer handoff records only the redacted arguments in the
+	// member's own history, so the correction in the next call restates the
+	// exact input; every other request keeps its normal summary line.
+	refusedArgs := ""
 	defer func() {
+		if refusedArgs != "" {
+			t.rememberCurrent(m, s.gen, name+" request — "+refusedArgs)
+			return
+		}
 		var details []string
 		for _, a := range op.Assignments {
 			details = append(details, a.ID+" — "+a.Task)
@@ -675,7 +685,12 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			// visible gap, never an accepted conclusion kept only in this
 			// process for a later claim to guess at.
 			if err := t.validateReviewHandoff(m, &op); err != nil {
-				return "", err
+				refusedArgs = redactSecrets(string(args))
+				// A refused handoff is not a formal round and not a record
+				// failure: the Lead learns no conclusion exists, and the
+				// reviewer restates the complete corrected handoff here.
+				t.note("lead", fmt.Sprintf("%s's formal %s handoff was refused and nothing was recorded: %s. Text before an accepted handoff is not a formal receipt.", m.id, op.Action, protocol.Diagnostic(err.Error())))
+				return "", fmt.Errorf("%v Refused — nothing was recorded; correct and restate the whole handoff in this session.", err)
 			}
 			if err := t.acceptReviewConclusion(s.ctx, m, &op, s.cand); err != nil {
 				if op.recordErr != nil || op.recordGap != nil {

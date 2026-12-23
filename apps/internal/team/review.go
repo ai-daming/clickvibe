@@ -94,8 +94,11 @@ func (t *team) validateReviewHandoff(m *member, op *operation) error {
 	seen := map[string]bool{}
 	for i := range op.Findings {
 		f := op.Findings[i]
+		if f.ID == "" && (f.Status == protocol.StatusResolved || f.Status == protocol.StatusOverturned) {
+			return fmt.Errorf("finding %d (%s): a new finding enters the tracker open; a judged finding needs its recorded id with this round's basis, and never-filed fixed background belongs in the evidence, not a %s finding without an id", i+1, f.Title, f.Status)
+		}
 		if err := f.Validate(); err != nil {
-			return fmt.Errorf("finding %d: %v", i+1, err)
+			return fmt.Errorf("finding %d (%s): %v", i+1, f.Title, err)
 		}
 		if f.ID != "" {
 			if seen[f.ID] {
@@ -105,8 +108,6 @@ func (t *team) validateReviewHandoff(m *member, op *operation) error {
 			if prev, ok := tracked[f.ID]; ok && prev.Severity != f.Severity {
 				return fmt.Errorf("finding %q stays %s: a restatement cannot change the severity it was recorded with", f.ID, prev.Severity)
 			}
-		} else if f.Status == protocol.StatusResolved || f.Status == protocol.StatusOverturned {
-			return fmt.Errorf("a new finding enters the tracker open; state its id to judge one the history holds: %q", f.Title)
 		}
 	}
 	// A design reset is settled only by a formal review — the same shared

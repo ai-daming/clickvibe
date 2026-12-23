@@ -288,11 +288,17 @@ type Job struct {
 	// lets a changed or re-formed team restore what previous reviewers
 	// found, on what basis, and what is still unresolved. It informs
 	// independent judgment; it never authorizes anything.
-	Rounds        []Review `json:"rounds,omitempty"`
-	Feedback      string   `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
-	Board         bool     `json:"board"`
-	LocalRepo     string   `json:"-"` // Runner-only repository for this claim.
-	BranchMissing bool     `json:"-"` // Server-only: Head came from a PR with no local task ref.
+	Rounds   []Review `json:"rounds,omitempty"`
+	Feedback string   `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
+	// FeedbackHuman is the claim-time digest of the thread's human feedback,
+	// persisted with the lease so a failed round can tell its own progress
+	// conversation apart from late user feedback after a restart. It is a
+	// digest, never the raw transcript — the full Feedback stays the Team's
+	// to read. Ready and wait results keep comparing the full transcript.
+	FeedbackHuman string `json:"feedback_human,omitempty"`
+	Board         bool   `json:"board"`
+	LocalRepo     string `json:"-"` // Runner-only repository for this claim.
+	BranchMissing bool   `json:"-"` // Server-only: Head came from a PR with no local task ref.
 }
 
 // Handoff carries one finished delivery round's facts to the next claim.
