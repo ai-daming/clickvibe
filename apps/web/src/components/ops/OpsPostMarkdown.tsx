@@ -90,10 +90,14 @@ function remarkUnusedDefinitionsAsText() {
 //
 // Synthetic newlines are the only newline-only text nodes without a source
 // position: real whitespace text (including inside raw inline HTML such as
-// "<span> </span>") carries its source position and stays untouched. This
-// also treats escaped raw HTML blocks as block boundaries, so a gap after
-// "<div>日志</div>" keeps its blank lines. Code (pre/code subtrees) is left
-// untouched so blank lines in fenced code blocks survive.
+// "<span> </span>") carries its source position and stays untouched. The
+// number of newlines to keep follows the actual render boundary: hast "raw"
+// nodes (raw HTML before escaping) render as plain text with no break of
+// their own, so a gap touching a raw node keeps the full source newline
+// count; a gap between two elements keeps gap minus one because the two
+// element boundaries provide one break between them (tight list items with
+// a single-LF gap still drop the separator). Code (pre/code subtrees) is
+// left untouched so blank lines in fenced code blocks survive.
 function rehypeFaithfulGaps() {
   const newlineCount = (value: string): number => (value.match(/\n/g) ?? []).length
   const sourceOf = (file?: { value?: unknown }): string =>
@@ -122,7 +126,14 @@ function rehypeFaithfulGaps() {
           const prevEnd = prev?.position?.end.offset
           const nextStart = next?.position?.start.offset
           if (typeof prevEnd === 'number' && typeof nextStart === 'number') {
-            const extra = newlineCount(source.slice(prevEnd, nextStart)) - 1
+            // Baseline break the two neighbours already provide: an element
+            // boundary between two elements renders as one line break, a
+            // raw node (escaped to literal text) provides none.
+            const baseline =
+              prev !== undefined && prev.type === 'element' && next !== undefined && next.type === 'element'
+                ? 1
+                : 0
+            const extra = newlineCount(source.slice(prevEnd, nextStart)) - baseline
             if (extra > 0) {
               child.value = '\n'.repeat(extra)
             } else {

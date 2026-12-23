@@ -597,18 +597,62 @@ describe('OpsPosts', () => {
     const bodies = document.querySelectorAll('.ops-post-markdown')
     // 4 post bodies + 2 quote bodies.
     expect(bodies).toHaveLength(6)
-    // One blank line must stay distinct from three blank lines; the old
-    // behavior collapsed both raw-HTML gaps to a single newline.
-    expect(bodies[0].textContent).toBe('<div>日志</div>\n结果')
-    expect(bodies[1].textContent).toBe('<div>日志</div>\n\n\n结果')
-    expect(bodies[2].textContent).toBe('<div>引日志</div>\n引用结果')
-    expect(bodies[3].textContent).toBe('<div>引日志</div>\n\n\n引用结果')
-    expect(bodies[4].textContent).toBe('结果\n<div>日志</div>')
-    expect(bodies[5].textContent).toBe('<div>甲</div>\n\n\n<div>乙</div>')
+    // One blank line must stay distinct from three blank lines; raw text
+    // provides no break of its own, so the full source newline count is
+    // kept (2 for one blank line, 4 for three), unlike element pairs which
+    // keep gap minus one.
+    expect(bodies[0].textContent).toBe('<div>日志</div>\n\n结果')
+    expect(bodies[1].textContent).toBe('<div>日志</div>\n\n\n\n结果')
+    expect(bodies[2].textContent).toBe('<div>引日志</div>\n\n引用结果')
+    expect(bodies[3].textContent).toBe('<div>引日志</div>\n\n\n\n引用结果')
+    expect(bodies[4].textContent).toBe('结果\n\n<div>日志</div>')
+    // Four source LFs between two raw blocks are kept exactly; both sides
+    // render as plain text, so none of them may be absorbed as a "block
+    // boundary" newline.
+    expect(bodies[5].textContent).toBe('<div>甲</div>\n\n\n\n<div>乙</div>')
     // Raw HTML stays escaped literal text, never a live element.
     for (const body of bodies) {
       expect(body.querySelector('div')).toBeNull()
       expect(body.querySelector('span')).toBeNull()
+    }
+  })
+
+  it('keeps one and two source LFs between adjacent escaped raw blocks (post and quote)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({
+          posts: [
+            makePost({
+              id: 'p1',
+              text: '<script>1</script>\n<script>2</script>',
+              quotes: ['<script>引1</script>\n<script>引2</script>'],
+            }),
+            makePost({
+              id: 'p2',
+              text: '<div>甲</div>\n\n<div>乙</div>',
+              quotes: ['<div>引甲</div>\n\n<div>引乙</div>'],
+            }),
+          ],
+        } satisfies PostsResponse),
+      ),
+    )
+    render(<OpsPosts {...props()} />)
+
+    await screen.findAllByText(/乙/)
+    const bodies = document.querySelectorAll('.ops-post-markdown')
+    expect(bodies).toHaveLength(4)
+    // Both raw blocks render as plain text, so the source newline count is
+    // preserved exactly (one LF and two LFs), instead of being collapsed to
+    // a single break or dropped entirely.
+    expect(bodies[0].textContent).toBe('<script>1</script>\n<script>2</script>')
+    expect(bodies[1].textContent).toBe('<script>引1</script>\n<script>引2</script>')
+    expect(bodies[2].textContent).toBe('<div>甲</div>\n\n<div>乙</div>')
+    expect(bodies[3].textContent).toBe('<div>引甲</div>\n\n<div>引乙</div>')
+    // Escaped raw HTML never executes and never becomes a real element.
+    for (const body of bodies) {
+      expect(body.querySelector('script')).toBeNull()
+      expect(body.querySelector('div')).toBeNull()
     }
   })
 
