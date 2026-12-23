@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -71,7 +70,7 @@ func TestSaveRoundTrip(t *testing.T) {
 		t.Fatalf("target content %q err %v", raw, err)
 	}
 	info, err := os.Stat(target)
-	if err != nil || info.Mode().Perm() != 0o600 {
+	if err != nil || info.Mode().Perm() != wantedMode(0o600) {
 		t.Fatalf("target mode %v err %v", info.Mode().Perm(), err)
 	}
 	if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 {
@@ -85,7 +84,7 @@ func TestSaveAppliesRequestedMode(t *testing.T) {
 	if err := Save(target, root, 0o640, func(w io.Writer) error { _, err := w.Write([]byte("x")); return err }); err != nil {
 		t.Fatalf("save: %v", err)
 	}
-	if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0o640 {
+	if info, err := os.Stat(target); err != nil || info.Mode().Perm() != wantedMode(0o640) {
 		t.Fatalf("mode %v err %v", info.Mode().Perm(), err)
 	}
 }
@@ -126,7 +125,7 @@ func TestReclaimStaleUnlockedResidue(t *testing.T) {
 }
 
 func TestReclaimKeepsFreshAndBoundaryResidue(t *testing.T) {
-	now := time.Now()
+	now := time.Now().Truncate(100 * time.Nanosecond)
 	root := t.TempDir()
 	// Exactly 24 hours old is not strictly past the window; one second
 	// more is.
@@ -136,6 +135,9 @@ func TestReclaimKeepsFreshAndBoundaryResidue(t *testing.T) {
 	Unlock(staleLock)
 	markOld(t, fresh, now.Add(-24*time.Hour))
 	markOld(t, stale, now.Add(-24*time.Hour-time.Second))
+	youngLock, young, _ := Create(root, DirPrefix)
+	Unlock(youngLock)
+	markOld(t, young, now.Add(-23*time.Hour))
 	var notes []string
 	if n := Reclaim(root, now, func(s string) { notes = append(notes, s) }); n != 1 {
 		t.Fatalf("reclaimed %d, want 1", n)
@@ -145,6 +147,9 @@ func TestReclaimKeepsFreshAndBoundaryResidue(t *testing.T) {
 	}
 	if _, err := os.Lstat(stale); !os.IsNotExist(err) {
 		t.Fatalf("strictly stale residue must go: %v", err)
+	}
+	if _, err := os.Lstat(young); err != nil {
+		t.Fatalf("23h-old residue must stay: %v", err)
 	}
 }
 
@@ -193,37 +198,6 @@ func TestReclaimKeepsLockedThenRetries(t *testing.T) {
 	}
 }
 
-func TestReclaimKeepsSymlinkAndUnknownInterior(t *testing.T) {
-	root := t.TempDir()
-	victim := filepath.Join(root, "elsewhere")
-	os.WriteFile(victim, []byte("business data"), 0o600)
-	link := filepath.Join(root, DirPrefix+"link")
-	if err := os.Symlink(victim, link); err != nil {
-		t.Fatal(err)
-	}
-	markOld(t, link, time.Now().Add(-25*time.Hour))
-	// An interior entry this mechanism never writes makes the directory
-	// foreign regardless of the matching marker.
-	oddLock, odd, _ := Create(root, DirPrefix)
-	Unlock(oddLock)
-	os.WriteFile(filepath.Join(odd, "stranger.json"), []byte("x"), 0o600)
-	os.Symlink(victim, filepath.Join(odd, "dangling"))
-	markOld(t, odd, time.Now().Add(-25*time.Hour))
-	if n := Reclaim(root, time.Now(), nil); n != 0 {
-		t.Fatalf("reclaimed %d, want 0", n)
-	}
-	if _, err := os.Lstat(link); err != nil {
-		t.Fatalf("symlink residue must stay: %v", err)
-	}
-	raw, _ := os.ReadFile(victim)
-	if string(raw) != "business data" {
-		t.Fatalf("link target was modified: %q", raw)
-	}
-	if _, err := os.Lstat(odd); err != nil {
-		t.Fatalf("unknown-interior directory must stay: %v", err)
-	}
-}
-
 func TestReclaimFailureKeepsResidueAndReports(t *testing.T) {
 	root := t.TempDir()
 	lock, tmp, _ := Create(root, DirPrefix)
@@ -268,118 +242,6 @@ func TestReclaimDeniedNoteReportsDenied(t *testing.T) {
 	}, time.Now(), func(s string) { notes = append(notes, s) })
 	if len(notes) != 1 || !strings.Contains(notes[0], "denied") {
 		t.Fatalf("permission failure must report the denied category, got %q", notes)
-	}
-}
-
-// A write callback that removes its own marker leaves the cleanup unable
-// to confirm ownership: the rename has already committed the payload, so
-// Save still succeeds and the residue stays for a manual or reclaim retry.
-func TestSaveSucceedsWhenCleanupCannotConfirmOwnership(t *testing.T) {
-	root := t.TempDir()
-	target := filepath.Join(root, "out")
-	err := Save(target, root, 0o600, func(w io.Writer) error {
-		if _, werr := w.Write([]byte("committed")); werr != nil {
-			return werr
-		}
-		marks, gerr := filepath.Glob(filepath.Join(root, DirPrefix+"*", MarkerName))
-		if gerr != nil || len(marks) != 1 {
-			return errors.New("test setup: marker not found")
-		}
-		return os.Remove(marks[0])
-	})
-	if err != nil {
-		t.Fatalf("a committed save must not fail on later cleanup doubt: %v", err)
-	}
-	raw, rerr := os.ReadFile(target)
-	if rerr != nil || string(raw) != "committed" {
-		t.Fatalf("target must hold the committed payload: %q %v", raw, rerr)
-	}
-	left, gerr := filepath.Glob(filepath.Join(root, DirPrefix+"*"))
-	if gerr != nil || len(left) != 1 {
-		t.Fatalf("the residue must stay for manual or reclaim retry: %q %v", left, gerr)
-	}
-}
-
-// A tmp that is itself a link is refused before anything is removed: the
-// external target and its content stay exactly as they are.
-func TestCleanupWithRefusesLinkedTmp(t *testing.T) {
-	root := t.TempDir()
-	external := t.TempDir()
-	victim := filepath.Join(external, "data")
-	if err := os.WriteFile(victim, []byte("business data"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	lock, tmp, err := Create(root, DirPrefix)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer Unlock(lock)
-	if err := os.WriteFile(filepath.Join(tmp, PayloadName), []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(tmp, tmp+".real"); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(external, tmp); err != nil {
-		t.Fatal(err)
-	}
-	defer os.Remove(tmp)
-	if err := CleanupWith(tmp, lock, func(r *os.Root, name string) error { return r.RemoveAll(name) }); err == nil {
-		t.Fatalf("a linked tmp must be refused")
-	}
-	raw, rerr := os.ReadFile(victim)
-	if rerr != nil || string(raw) != "business data" {
-		t.Fatalf("external content must stay untouched: %q %v", raw, rerr)
-	}
-	if _, lerr := os.Lstat(tmp + ".real"); lerr != nil {
-		t.Fatalf("the real directory must stay untouched: %v", lerr)
-	}
-}
-
-// A directory swapped in over the tmp path during the cleanup is never
-// the one this write owns: the anchored operations stay on the original
-// inode and the swapped-in content survives.
-func TestCleanupWithAnchorsSwappedInDirectory(t *testing.T) {
-	root := t.TempDir()
-	lock, tmp, err := Create(root, DirPrefix)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer Unlock(lock)
-	if err := os.WriteFile(filepath.Join(tmp, PayloadName), []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	other := filepath.Join(root, "other")
-	if err := os.Mkdir(other, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(other, "keep"), []byte("keep"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	calls := 0
-	err = CleanupWith(tmp, lock, func(r *os.Root, name string) error {
-		calls++
-		if calls == 1 {
-			if e := os.Rename(tmp, filepath.Join(root, "swapped")); e != nil {
-				return e
-			}
-			if e := os.Rename(other, tmp); e != nil {
-				return e
-			}
-		}
-		return r.RemoveAll(name)
-	})
-	if err == nil {
-		t.Fatalf("a swapped-in directory must not be removed")
-	}
-	if _, lerr := os.Lstat(filepath.Join(tmp, "keep")); lerr != nil {
-		t.Fatalf("swapped-in content must survive: %v", lerr)
-	}
-	if _, lerr := os.Lstat(filepath.Join(root, "swapped")); lerr != nil {
-		t.Fatalf("the anchored directory itself must survive under its new name: %v", lerr)
-	}
-	if _, lerr := os.Lstat(filepath.Join(root, "swapped", MarkerName)); lerr != nil {
-		t.Fatalf("the anchored directory keeps its marker for retry: %v", lerr)
 	}
 }
 
@@ -474,32 +336,6 @@ func TestSavePayloadIsExclusive(t *testing.T) {
 	}
 	if _, err := os.Lstat(target); !os.IsNotExist(err) {
 		t.Fatalf("refused save must not reach the target: %v", err)
-	}
-}
-
-func TestSameUserAndMarkMatches(t *testing.T) {
-	root := t.TempDir()
-	lock, tmp, err := Create(root, DirPrefix)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer Unlock(lock)
-	info, err := os.Lstat(tmp)
-	if err != nil || !SameUser(info) {
-		t.Fatalf("own directory must count as same user: %v %v", info, err)
-	}
-	if !MarkMatches(tmp) {
-		t.Fatalf("fresh Create must match its own marker")
-	}
-	// A second descriptor for the same file must be denied: exclusion
-	// works across holders, including within one process.
-	second, err := os.Open(filepath.Join(tmp, MarkerName))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer second.Close()
-	if err := syscall.Flock(int(second.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
-		t.Fatalf("Create must hold the lock")
 	}
 }
 

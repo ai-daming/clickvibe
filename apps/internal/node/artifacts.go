@@ -8,7 +8,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"syscall"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
@@ -38,7 +37,7 @@ func localArtifactFiles(dir string) (files []string, has bool, unverifiable bool
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, false, false
 	}
-	if err != nil || !fi.IsDir() || !tempwrite.SameUser(fi) {
+	if err != nil || !fi.IsDir() || !tempwrite.SameUserAt(root, fi) {
 		return nil, true, true
 	}
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -55,7 +54,7 @@ func localArtifactFiles(dir string) (files []string, has bool, unverifiable bool
 		if ierr != nil {
 			return ierr
 		}
-		if !info.Mode().IsRegular() || !owned(info) || !tempwrite.SameUser(info) {
+		if !info.Mode().IsRegular() || !owned(path, info) || !tempwrite.SameUserAt(path, info) {
 			return errors.New("unverifiable local artifact entry")
 		}
 		files = append(files, path)
@@ -87,7 +86,7 @@ func fileDigest(path string) (string, error) {
 }
 
 func openLocalArtifact(path string) (*os.File, os.FileInfo, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := openNoFollow(path)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -130,11 +129,12 @@ func confirmClaimArtifacts(dir string) (artifactCopyStatus, error) {
 		if err != nil {
 			return artifactCopyUnconfirmed, err
 		}
-		fi, err := os.Lstat(filepath.Join(root, digest))
+		receipt := filepath.Join(root, digest)
+		fi, err := os.Lstat(receipt)
 		if errors.Is(err, os.ErrNotExist) {
 			return artifactCopyUnconfirmed, nil
 		}
-		if err != nil || !fi.Mode().IsRegular() || fi.Size() != 0 || !owned(fi) || !tempwrite.SameUser(fi) {
+		if err != nil || !fi.Mode().IsRegular() || fi.Size() != 0 || !owned(receipt, fi) || !tempwrite.SameUserAt(receipt, fi) {
 			return artifactCopyCorrupt, err
 		}
 	}

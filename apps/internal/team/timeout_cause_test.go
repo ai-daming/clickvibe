@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
 
@@ -51,7 +50,7 @@ func TestRoundTimeoutReportsCauseAndKillsGroup(t *testing.T) {
 		t.Fatalf("the member session group must be recorded: %v", rerr)
 	}
 	for _, rec := range p.ParseSessionRecords(data) {
-		if err := syscall.Kill(-rec.Pgid, 0); err == nil {
+		if probeTestGroup(t, rec.Pgid) == nil {
 			if st, e := p.ProcessStart(rec.Pgid); e == nil && st == rec.Started {
 				t.Fatalf("the timed-out process group %d must be terminated", rec.Pgid)
 			}
