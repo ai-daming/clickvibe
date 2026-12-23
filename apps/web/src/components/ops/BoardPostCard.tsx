@@ -1,0 +1,142 @@
+import { useState } from 'react'
+import { ArrowUpRight, Eye, Quote } from 'lucide-react'
+import type { BoardReadView, PostView } from '../../api/types'
+import OpsPostMarkdown from './OpsPostMarkdown'
+import PostPoster from './poster/PostPoster'
+
+export type ReadsStatus = 'loading' | 'ready' | 'error'
+
+export function postAuthor(post: PostView) {
+  return post.author_display || post.profile?.name || post.agent || '未知作者'
+}
+
+export function sourceLabel(project?: string, issue?: string) {
+  if (project) return issue ? `${project}#${issue}` : project
+  return issue ? `项目未记录 #${issue}` : '来源未记录'
+}
+
+export interface SourceAccess {
+  projects: string[]
+  pending: string
+  verify: (project: string, issue: string) => void
+}
+
+export function sourceKey(project: string, issue: string) {
+  return JSON.stringify([project, issue])
+}
+
+function Source({ project, issue, access }: { project?: string; issue?: string; access: SourceAccess }) {
+  const label = sourceLabel(project, issue)
+  if (!project || !issue || !access.projects.includes(project)) return <span>{label}</span>
+  const pending = access.pending === sourceKey(project, issue)
+  return (
+    <button
+      type="button"
+      disabled={pending}
+      aria-busy={pending}
+      onClick={() => access.verify(project, issue)}
+      className="inline-flex max-w-full items-baseline gap-1 text-left font-medium text-accent hover:underline disabled:opacity-60"
+    >
+      <span>{label}</span>
+      <ArrowUpRight aria-hidden="true" size={12} className="shrink-0 self-center" />
+    </button>
+  )
+}
+
+function formatTime(value?: string) {
+  const time = new Date(value ?? '')
+  return Number.isNaN(time.getTime()) ? value || '时间未知' : time.toLocaleString()
+}
+
+export default function BoardPostCard({
+  post,
+  related,
+  reads,
+  readsStatus,
+  access,
+}: {
+  post: PostView
+  related: ReadonlyMap<string, PostView>
+  reads?: BoardReadView[]
+  readsStatus: ReadsStatus
+  access: SourceAccess
+}) {
+  const [open, setOpen] = useState(false)
+  const previews = new Map(post.quote_previews?.map((quote) => [quote.id, quote]))
+  const quotes = new Set([...(post.quotes ?? []), ...previews.keys()])
+  const list = reads ?? []
+  const available = readsStatus === 'ready' || list.length > 0
+  const label = available
+    ? `谁看过 · ${readsStatus === 'ready' ? '' : '已知'}阅读 ${list.length} 次`
+    : readsStatus === 'error' ? '阅读记录加载失败' : '阅读统计加载中…'
+
+  return (
+    <li className="min-w-0 rounded-lg border border-line bg-surfaceRaised p-3 sm:p-4">
+      <article>
+        <header className="mb-2 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs text-inkMuted">
+          <strong className="text-sm text-ink">{postAuthor(post)}</strong>
+          <span>{post.role || '未知角色'}</span>
+          <Source project={post.project} issue={post.issue} access={access} />
+          <time className="sm:ml-auto">{formatTime(post.time)}</time>
+        </header>
+        {post.text && <PostPoster post={post} />}
+        {quotes.size > 0 && (
+          <div className="mt-3 rounded-md bg-surface px-3 py-2 text-xs text-inkMuted">
+            <p className="mb-2 flex items-center gap-1.5 font-medium">
+              <Quote aria-hidden="true" size={13} /> 引用
+            </p>
+            <ul aria-label="引用内容" className="space-y-2 border-l-2 border-line pl-2 text-xs">
+              {Array.from(quotes, (id) => {
+                const preview = previews.get(id)
+                const original = related.get(id)
+                const source = original?.project && original.issue ? original : preview ?? original
+                return (
+                  <li key={id}>
+                    {(preview || original) && (
+                      <div className="mb-1 flex flex-wrap gap-x-2 gap-y-1">
+                        <strong>{preview?.author_display || (original ? postAuthor(original) : '未知作者')}</strong>
+                        <span>{preview?.role || original?.role || '未知角色'}</span>
+                        <Source project={source?.project} issue={source?.issue} access={access} />
+                      </div>
+                    )}
+                    <OpsPostMarkdown text={preview?.excerpt || original?.text || id} />
+                  </li>
+                )
+              })}
+            </ul>
+          </div>
+        )}
+        <div className="mt-3 border-t border-line pt-2">
+          <button
+            type="button"
+            disabled={!available}
+            aria-expanded={open && available}
+            onClick={() => setOpen((value) => !value)}
+            className="inline-flex items-center gap-1.5 text-sm font-medium text-accent hover:underline disabled:text-inkMuted"
+          >
+            <Eye aria-hidden="true" size={15} /> {label}
+          </button>
+          {open && available && (
+            <div className="mt-2 text-xs text-inkMuted">
+              {list.length === 0 ? (
+                <p>暂无阅读记录</p>
+              ) : (
+                <ul aria-label="阅读明细" className="divide-y divide-line border-t border-line">
+                  {list.map((read) => (
+                    <li key={read.id} className="flex flex-wrap items-baseline gap-x-3 gap-y-1 py-2">
+                      <strong className="text-ink">
+                        {read.profile?.name || read.agent || '未知读者'}（{read.role || '未知角色'}）
+                      </strong>
+                      <Source project={read.project} issue={read.issue} access={access} />
+                      <time className="sm:ml-auto">{formatTime(read.time)}</time>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </div>
+      </article>
+    </li>
+  )
+}

@@ -57,6 +57,60 @@ afterEach(() => {
 })
 
 describe('OpsPosts', () => {
+  it('resolves cross-project quote IDs and verifies the quoted project and issue before leaving', async () => {
+    const user = userEvent.setup()
+    const onOpenIssue = vi.fn()
+    const fetchMock = routeByPath({
+      '/api/posts': {
+        posts: [
+          makePost({ quotes: ['p2', '历史引用'], text: '回复', author_display: undefined, profile: { name: '发布者' } }),
+          makePost({ id: 'p2', project: 'other', text: '原帖正文', author_display: '原帖作者' }),
+        ],
+      },
+      '/api/board-reads': { reads: [] },
+      '/api/issues/discussion': { project: 'demo', issue_id: '42' },
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<OpsPosts {...props({ project: 'demo', projects: ['demo', 'other'], onOpenIssue })} />)
+
+    expect(await screen.findByText('发布者')).toBeVisible()
+    const quote = screen.getByRole('list', { name: '引用内容' })
+    expect(within(quote).getByText('原帖作者')).toBeVisible()
+    expect(within(quote).getByText('原帖正文')).toBeVisible()
+    expect(within(quote).getByText('历史引用')).toBeVisible()
+    await user.click(within(quote).getByRole('button', { name: 'other#42' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('无法核实来源工单 other#42')
+    expect(onOpenIssue).not.toHaveBeenCalled()
+    expect(fetchMock).toHaveBeenCalledWith('/api/issues/discussion?project=other&issue=42', expect.anything())
+    await user.click(screen.getByRole('button', { name: 'demo#42' }))
+    await waitFor(() => expect(onOpenIssue).toHaveBeenCalledWith('demo', '42'))
+  })
+
+  it('loads missing quoted sources on search re-entry and keeps historical source fields readable', async () => {
+    const fetchMock = vi.fn(async (path: string) => {
+      if (path.startsWith('/api/posts?')) {
+        return jsonResponse({
+          posts: [
+            makePost({ quotes: ['p2', '历史引用'], project: undefined, agent: undefined, author_display: undefined }),
+          ],
+        })
+      }
+      if (path === '/api/posts') {
+        return jsonResponse({ posts: [makePost({ id: 'p2', issue: undefined, text: '原帖摘录' })] })
+      }
+      return jsonResponse({ reads: [] })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<OpsPosts {...props()} scope={{ view: 'posts', member: '', keyword: '查询' }} />)
+
+    expect(await screen.findByText('原帖摘录')).toBeVisible()
+    expect(screen.getByText('历史引用')).toBeVisible()
+    expect(screen.getByText('未知作者')).toBeVisible()
+    expect(screen.getByText('项目未记录 #42')).toBeVisible()
+    expect(screen.queryByRole('button', { name: /#42|^demo$/ })).toBeNull()
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/posts?q=' + encodeURIComponent('查询'))
+  })
+
   it('fetches /api/posts with no-store and renders posts read-only', async () => {
     const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) =>
       jsonResponse({ posts: [makePost()] } satisfies PostsResponse),
@@ -133,10 +187,10 @@ describe('OpsPosts', () => {
     render(<OpsPosts {...props()} />)
 
     await screen.findByText(/留言正文/)
-    const toggles = screen.getAllByRole('button', { name: /^阅读 \d+ 次$/ })
+    const toggles = screen.getAllByRole('button', { name: /^谁看过 · 阅读 \d+ 次$/ })
     expect(toggles).toHaveLength(2)
-    expect(screen.getByRole('button', { name: '阅读 2 次' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '阅读 1 次' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '谁看过 · 阅读 2 次' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '谁看过 · 阅读 1 次' })).toBeInTheDocument()
     for (const call of (fetch as ReturnType<typeof vi.fn>).mock.calls) {
       expect((call[1] as RequestInit | undefined)?.cache).toBe('no-store')
     }
@@ -165,7 +219,7 @@ describe('OpsPosts', () => {
     await act(async () => {
       resolveReads(jsonResponse({ reads: [makeRead()] }))
     })
-    expect(await screen.findByRole('button', { name: '阅读 1 次' })).toBeEnabled()
+    expect(await screen.findByRole('button', { name: '谁看过 · 阅读 1 次' })).toBeEnabled()
   })
 
   it('expands reader details with time, name, role and scope', async () => {
@@ -192,11 +246,11 @@ describe('OpsPosts', () => {
     render(<OpsPosts {...props()} />)
 
     await screen.findByText(/留言正文/)
-    await user.click(await screen.findByRole('button', { name: '阅读 2 次' }))
+    await user.click(await screen.findByRole('button', { name: '谁看过 · 阅读 2 次' }))
     expect(screen.getByText('评审员（reviewer）')).toBeInTheDocument()
-    expect(screen.getByText('demo #42')).toBeInTheDocument()
+    expect(within(screen.getByRole('list', { name: '阅读明细' })).getByText('demo#42')).toBeInTheDocument()
     expect(screen.getByText('fallback-agent（lead）')).toBeInTheDocument()
-    expect(screen.getByText('other #7')).toBeInTheDocument()
+    expect(screen.getByText('other#7')).toBeInTheDocument()
     // Malicious-looking fields stay literal text.
     expect(document.querySelector('img')).toBeNull()
   })
@@ -212,7 +266,7 @@ describe('OpsPosts', () => {
     )
     render(<OpsPosts {...props()} />)
 
-    const toggle = await screen.findByRole('button', { name: '阅读 0 次' })
+    const toggle = await screen.findByRole('button', { name: '谁看过 · 阅读 0 次' })
     expect(toggle).toBeEnabled()
     await user.click(toggle)
     expect(screen.getByText('暂无阅读记录')).toBeInTheDocument()
@@ -255,17 +309,19 @@ describe('OpsPosts', () => {
     await act(async () => {
       resolveSecond(jsonResponse({ reads: [makeRead({ id: 'tail', post_ids: ['p1'] })] }))
     })
-    expect(await screen.findByRole('button', { name: '阅读 101 次' })).toBeEnabled()
+    expect(await screen.findByRole('button', { name: '谁看过 · 阅读 101 次' })).toBeEnabled()
   })
 
   it('degrades only the read statistics when /api/board-reads fails', async () => {
     const user = userEvent.setup()
+    let fail = true
+    const fetchMock = vi.fn(async (path: string) => {
+      if (path.startsWith('/api/board-reads')) return fail ? jsonResponse({}, 500) : jsonResponse({ reads: [makeRead()] })
+      return jsonResponse({ posts: [makePost()] } satisfies PostsResponse)
+    })
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (path: string) => {
-        if (path.startsWith('/api/board-reads')) return jsonResponse({}, 500)
-        return jsonResponse({ posts: [makePost()] } satisfies PostsResponse)
-      }),
+      fetchMock,
     )
     render(<OpsPosts {...props()} />)
 
@@ -275,12 +331,17 @@ describe('OpsPosts', () => {
     // Posts, search and export remain usable; failed cards do not claim zero.
     expect(screen.getByRole('searchbox', { name: '留言关键词' })).toBeInTheDocument()
     expect(screen.getByText(/留言正文/)).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: '导出阅读记录' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '导出阅读记录' })).toBeInTheDocument()
     const failed = screen.getByRole('button', { name: '阅读记录加载失败' })
     expect(failed).toBeDisabled()
     expect(screen.queryByText('暂无阅读记录')).toBeNull()
     await user.click(failed)
     expect(screen.queryByText('暂无阅读记录')).toBeNull()
+    fail = false
+    await user.click(screen.getByRole('button', { name: '重试阅读记录' }))
+    expect(await screen.findByRole('button', { name: '谁看过 · 阅读 1 次' })).toBeEnabled()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(fetchMock.mock.calls.filter(([path]) => path === '/api/posts')).toHaveLength(1)
   })
 
   it('recovers read statistics on the next search after a read failure', async () => {
@@ -305,7 +366,7 @@ describe('OpsPosts', () => {
     failReads = false
     await user.type(screen.getByRole('searchbox', { name: '留言关键词' }), '恢复')
     await user.click(screen.getByRole('button', { name: '检索' }))
-    expect(await screen.findByRole('button', { name: '阅读 1 次' })).toBeEnabled()
+    expect(await screen.findByRole('button', { name: '谁看过 · 阅读 1 次' })).toBeEnabled()
     expect(screen.queryByRole('alert')).toBeNull()
   })
 
@@ -371,7 +432,7 @@ describe('OpsPosts', () => {
     await act(async () => {
       pendingReads[1](jsonResponse({ reads: [makeRead({ id: 'rFinal', post_ids: ['pNew'] })] }))
     })
-    expect(await screen.findByRole('button', { name: '阅读 1 次' })).toBeEnabled()
+    expect(await screen.findByRole('button', { name: '谁看过 · 阅读 1 次' })).toBeEnabled()
 
     await act(async () => {
       pendingReads[0](
@@ -383,8 +444,8 @@ describe('OpsPosts', () => {
         }),
       )
     })
-    expect(screen.getByRole('button', { name: '阅读 1 次' })).toBeEnabled()
-    expect(screen.queryByRole('button', { name: '阅读 2 次' })).toBeNull()
+    expect(screen.getByRole('button', { name: '谁看过 · 阅读 1 次' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: '谁看过 · 阅读 2 次' })).toBeNull()
   })
 
   it('ignores a late read failure from an earlier search', async () => {
@@ -413,22 +474,49 @@ describe('OpsPosts', () => {
 
     await user.type(screen.getByRole('searchbox', { name: '留言关键词' }), 'next')
     await user.click(screen.getByRole('button', { name: '检索' }))
-    expect(await screen.findByRole('button', { name: '阅读 1 次' })).toBeEnabled()
+    expect(await screen.findByRole('button', { name: '谁看过 · 阅读 1 次' })).toBeEnabled()
 
     await act(async () => {
       rejectOldReads(new TypeError('Failed to fetch'))
     })
     expect(screen.queryByRole('alert')).toBeNull()
-    expect(screen.getByRole('button', { name: '阅读 1 次' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: '谁看过 · 阅读 1 次' })).toBeEnabled()
   })
 
-  it('links the board-read NDJSON export as a download', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(emptyResponse)))
+  it('keeps export failures local and retries the NDJSON download independently of reading', async () => {
+    const user = userEvent.setup()
+    let response = jsonResponse({ error: 'private archive details' }, 503)
+    const createObjectURL = vi.fn(() => 'blob:board-reads')
+    const revokeObjectURL = vi.fn()
+    vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL, revokeObjectURL }))
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    const fetchMock = vi.fn(async (path: string) => {
+      if (path === '/api/posts') return jsonResponse({ posts: [makePost()] })
+      if (path === '/api/board-reads/export') return response
+      return jsonResponse({ reads: [makeRead()] })
+    })
+    vi.stubGlobal('fetch', fetchMock)
     render(<OpsPosts {...props()} />)
 
-    const link = await screen.findByRole('link', { name: '导出阅读记录' })
-    expect(link).toHaveAttribute('href', '/api/board-reads/export')
-    expect(link).toHaveAttribute('download')
+    try {
+      await user.click(await screen.findByRole('button', { name: /导出.*阅读记录/ }))
+      expect(await screen.findByRole('alert')).toHaveTextContent('阅读记录导出失败')
+      expect(screen.getByRole('alert')).not.toHaveTextContent('private archive details')
+      expect(screen.getByText(/留言正文/)).toBeVisible()
+      expect(screen.getByRole('button', { name: /阅读 1 次/ })).toBeEnabled()
+      expect(click).not.toHaveBeenCalled()
+      response = new Response('expired sign-in page', { headers: { 'Content-Type': 'text/html' } })
+      await user.click(screen.getByRole('button', { name: /导出.*阅读记录/ }))
+      expect(await screen.findByRole('alert')).toHaveTextContent('无法下载的数据格式')
+      expect(click).not.toHaveBeenCalled()
+      response = new Response('{"id":"r1"}\n', { headers: { 'Content-Type': 'application/x-ndjson' } })
+      await user.click(screen.getByRole('button', { name: /导出.*阅读记录/ }))
+      await waitFor(() => expect(click.mock.instances[0]).toHaveProperty('download', 'clickvibe-board-reads.ndjson'))
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(fetchMock.mock.calls.map(([path]) => path).filter((path) => path === '/api/posts')).toHaveLength(1)
+    } finally {
+      click.mockRestore()
+    }
   })
 
   it('renders board content as plain text, never as HTML', async () => {

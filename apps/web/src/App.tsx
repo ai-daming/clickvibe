@@ -3,7 +3,7 @@ import { Menu, PanelLeftClose, PanelLeftOpen } from 'lucide-react'
 import Logo from './components/Logo'
 import NavTabs, { type View } from './components/NavTabs'
 import OpsArea from './components/ops/OpsArea'
-import type { FocusIssue, OpsLocateTarget, OpsSubview } from './components/ops/contracts'
+import { DEFAULT_BOARD_SCOPE, type FocusIssue, type OpsLocateTarget, type OpsSubview } from './components/ops/contracts'
 import Workspace from './components/Workspace'
 
 // App is the two-half shell from #626: the requirement workspace (#627)
@@ -24,6 +24,7 @@ export default function App() {
   const [collapsed, setCollapsed] = useState(false)
   const [drawer, setDrawer] = useState(false)
   const [systemScope, setSystemScope] = useState({ project: '', page: 'overview' as OpsSubview })
+  const [boardScope, setBoardScope] = useState(DEFAULT_BOARD_SCOPE)
   const menu = useRef<HTMLButtonElement>(null)
   const collapseButton = useRef<HTMLButtonElement>(null)
   const closeDrawer = useCallback(() => {
@@ -137,6 +138,8 @@ export default function App() {
           onEntryConsumed={entryConsumed}
           scope={systemScope}
           onScopeChange={setSystemScope}
+          boardScope={boardScope}
+          onBoardScopeChange={setBoardScope}
           onNavigate={() => setDrawer(false)}
         />
       )}

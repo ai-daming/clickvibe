@@ -1,31 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
-import { apiGet } from '../../api/client'
-import type { BoardReadView, BoardReadsResponse, PostView, PostsResponse } from '../../api/types'
-import OpsPostMarkdown from './OpsPostMarkdown'
-import type { OpsViewProps } from './contracts'
-import PostPoster from './poster/PostPoster'
-
-// OpsPosts is the read-only 留言板 subview (issue #628): it pulls the
-// shared message board through GET /api/posts (no-store via apiGet),
-// supports keyword search by passing the query to the server (`q`),
-// narrows the result by the shell's shared project filter, and renders
-// post bodies and quotes through OpsPostMarkdown — no
-// dangerouslySetInnerHTML, no HTML string injection, so board content can
-// never execute in the page. Common Markdown renders (paragraphs, headings,
-// emphasis, lists, code, blockquotes and http/https/mailto links) while
-// historical plain-text newlines stay visible via whitespace-pre-wrap.
-// Failures surface as a redacted ApiError message only.
-// Ported from #699: per-post read statistics load independently from
-// GET /api/board-reads (paginated along the `before` cursor) after the
-// posts themselves; a reads failure only degrades the read statistics and
-// never blocks posts, quotes, search or the NDJSON export link.
-
-function formatTime(t: string): string {
-  const d = new Date(t)
-  return Number.isNaN(d.getTime()) ? t || '时间未知' : d.toLocaleString()
-}
-
-type ReadsStatus = 'loading' | 'ready' | 'error'
+import { apiGet, apiGetNDJSON } from '../../api/client'
+import type { BoardReadView, BoardReadsResponse, ConvView, PostView, PostsResponse } from '../../api/types'
+import BoardPostCard, { postAuthor, sourceKey, sourceLabel, type ReadsStatus } from './BoardPostCard'
+import { DEFAULT_BOARD_SCOPE, type BoardScope, type OpsViewProps } from './contracts'
 
 const BOARD_READ_PAGE_LIMIT = 100
 
@@ -75,201 +52,321 @@ function groupBoardReads(reads: BoardReadView[]): Map<string, BoardReadView[]> {
   return byPost
 }
 
-function PostCard({
-  post,
-  reads,
-  readsStatus,
-}: {
-  post: PostView
-  reads?: BoardReadView[]
-  readsStatus: ReadsStatus
-}) {
-  const [open, setOpen] = useState(false)
-  const list = reads ?? []
-  const pending = readsStatus === 'loading'
-  const failed = readsStatus === 'error'
-  const label = failed
-    ? '阅读记录加载失败'
-    : pending
-      ? '阅读统计加载中…'
-      : `阅读 ${list.length} 次`
-  return (
-    <li className="rounded-lg border border-line px-3 py-2">
-      <div className="flex flex-wrap items-baseline gap-x-2 text-xs text-inkMuted">
-        <span>{formatTime(post.time)}</span>
-        <span>{post.author_display || post.agent}</span>
-        <span>{post.role}</span>
-        {post.project && (
-          <span>
-            {post.project}
-            {post.issue ? `#${post.issue}` : ''}
-          </span>
-        )}
-      </div>
-      {post.text && <PostPoster post={post} />}
-      {post.quotes && post.quotes.length > 0 && (
-        <ul
-          aria-label="引用内容"
-          className="mt-2 space-y-1 border-l-2 border-line pl-2 text-xs text-inkMuted"
-        >
-          {post.quotes.map((q, i) => (
-            <li key={i}>
-              <OpsPostMarkdown text={q} />
-            </li>
-          ))}
-        </ul>
-      )}
-      <div className="mt-1">
-        <button
-          type="button"
-          disabled={pending || failed}
-          aria-expanded={open && !pending && !failed}
-          onClick={() => setOpen((v) => !v)}
-          className="text-xs text-inkMuted hover:text-ink disabled:cursor-default disabled:opacity-70"
-        >
-          {label}
-        </button>
-        {open && !pending && !failed && (
-          <div className="mt-1 text-xs text-inkMuted">
-            {list.length === 0 ? (
-              <p>暂无阅读记录</p>
-            ) : (
-              <ul>
-                {list.map((r) => (
-                  <li key={r.id}>
-                    <span>{formatTime(r.time)}</span>{' '}
-                    <span>{r.profile?.name || r.agent || '未知读者'}（{r.role || '未知角色'}）</span>{' '}
-                    <span>
-                      {r.project || '未知项目'}
-                      {r.issue ? ` #${r.issue}` : ''}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
-      </div>
-    </li>
-  )
+function memberKey(post: PostView): string {
+  if (post.profile?.id) return JSON.stringify(['profile', post.profile.id])
+  // A team-local name alone is not a shared identity across projects.
+  return JSON.stringify(['source', post.project, post.issue, post.role, post.agent || postAuthor(post)])
 }
 
-export default function OpsPosts({ project }: OpsViewProps) {
-  const [query, setQuery] = useState('')
-  const [posts, setPosts] = useState<PostView[] | null>(null)
-  const [error, setError] = useState<string | null>(null)
-  const [readsByPost, setReadsByPost] = useState<Map<string, BoardReadView[]>>(new Map())
-  const [readsStatus, setReadsStatus] = useState<ReadsStatus>('ready')
-  const [readsError, setReadsError] = useState<string | null>(null)
-  const gen = useRef(0)
+function postIndex(posts: PostView[]) {
+  return new Map(posts.map((post) => [post.id, post]))
+}
 
-  const load = (q: string) => {
-    const mine = ++gen.current
-    const keyword = q.trim()
+function message(error: unknown, fallback: string): string {
+  return error instanceof Error ? error.message : fallback
+}
+
+export default function OpsPosts({
+  projects,
+  project,
+  onProjectChange,
+  onOpenIssue,
+  scope,
+  onScopeChange,
+}: OpsViewProps & { scope?: BoardScope; onScopeChange?: (scope: BoardScope) => void }) {
+  const [localScope, setLocalScope] = useState(DEFAULT_BOARD_SCOPE)
+  const current = scope ?? localScope
+  const updateScope = onScopeChange ?? setLocalScope
+  const [query, setQuery] = useState(current.keyword)
+  const [posts, setPosts] = useState<PostView[] | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [postsError, setPostsError] = useState('')
+  const [quoteError, setQuoteError] = useState('')
+  const [related, setRelated] = useState(new Map<string, PostView>())
+  const allPosts = useRef(new Map<string, PostView>())
+
+  const [readsByPost, setReadsByPost] = useState(new Map<string, BoardReadView[]>())
+  const [readsStatus, setReadsStatus] = useState<ReadsStatus>('loading')
+  const [readsError, setReadsError] = useState('')
+  const [exporting, setExporting] = useState(false)
+  const [exportError, setExportError] = useState('')
+  const [checking, setChecking] = useState('')
+  const [sourceError, setSourceError] = useState('')
+
+  const postRequest = useRef(0)
+  const readRequest = useRef(0)
+  const sourceRequest = useRef(0)
+
+  function clearSourceCheck() {
+    sourceRequest.current++
+    setChecking('')
+    setSourceError('')
+  }
+
+  async function verifySource(sourceProject: string, issue: string) {
+    const mine = ++sourceRequest.current
+    const label = sourceLabel(sourceProject, issue)
+    setChecking(sourceKey(sourceProject, issue))
+    setSourceError('')
+    try {
+      const params = new URLSearchParams({ project: sourceProject, issue })
+      const result = await apiGet<ConvView>(`/api/issues/discussion?${params}`)
+      const matchesItem = result.item?.project === sourceProject && result.item.issue?.id === issue
+      const matchesDiscussion = result.project === sourceProject && result.issue_id === issue
+      if (
+        (result.item && !matchesItem) ||
+        (result.project && result.project !== sourceProject) ||
+        (result.issue_id && result.issue_id !== issue) ||
+        (!matchesItem && !matchesDiscussion)
+      ) {
+        throw new Error('返回的讨论未确认该项目与工单')
+      }
+      if (mine === sourceRequest.current) onOpenIssue(sourceProject, issue)
+    } catch (error) {
+      if (mine === sourceRequest.current) {
+        setSourceError(`无法核实来源工单 ${label}：${message(error, '请求失败')}`)
+      }
+    } finally {
+      if (mine === sourceRequest.current) setChecking('')
+    }
+  }
+
+  async function loadReads() {
+    const mine = ++readRequest.current
+    setReadsStatus('loading')
+    setReadsError('')
+    try {
+      const reads = await fetchAllBoardReads()
+      if (mine !== readRequest.current) return
+      setReadsByPost(groupBoardReads(reads))
+      setReadsStatus('ready')
+    } catch (error) {
+      if (mine !== readRequest.current) return
+      setReadsError(message(error, '请求失败'))
+      setReadsStatus('error')
+    }
+  }
+
+  async function load(keyword: string) {
+    const mine = ++postRequest.current
     const path = keyword ? `/api/posts?q=${encodeURIComponent(keyword)}` : '/api/posts'
-    setReadsError(null)
-    apiGet<PostsResponse>(path)
-      .then((d) => {
-        if (mine !== gen.current) return
-        const loaded = d.posts ?? []
-        setPosts(loaded)
-        setError(null)
-        // Read statistics load independently after the posts: a failure here
-        // only degrades the read counts, never the posts themselves.
-        if (loaded.length === 0) {
-          setReadsByPost(new Map())
-          setReadsError(null)
-          setReadsStatus('ready')
-          return
-        }
-        setReadsByPost(new Map())
-        setReadsError(null)
-        setReadsStatus('loading')
-        fetchAllBoardReads()
-          .then((reads) => {
-            if (mine !== gen.current) return
-            setReadsByPost(groupBoardReads(reads))
-            setReadsError(null)
-            setReadsStatus('ready')
+    setLoading(true)
+    setPostsError('')
+    try {
+      const data = await apiGet<PostsResponse>(path)
+      if (mine !== postRequest.current) return
+      const loaded = data.posts ?? []
+      const found = postIndex(loaded)
+      if (!keyword) allPosts.current = found
+      const index = keyword ? new Map([...allPosts.current, ...found]) : found
+      setRelated(index)
+      setQuoteError('')
+      setPosts(loaded)
+      if (loaded.length) void loadReads()
+
+      // The Web endpoint returns quote IDs. Keyword search can omit their
+      // source posts, so only resolve missing quotes from the authorised feed.
+      const needsSources = keyword && loaded.some((post) =>
+        post.quotes?.some((id) => !index.has(id) && !post.quote_previews?.some((quote) => quote.id === id)),
+      )
+      if (needsSources) {
+        apiGet<PostsResponse>('/api/posts')
+          .then((sources) => {
+            if (mine !== postRequest.current) return
+            allPosts.current = postIndex(sources.posts ?? [])
+            setRelated(new Map([...allPosts.current, ...found]))
           })
-          .catch((err) => {
-            if (mine !== gen.current) return
-            setReadsError(err instanceof Error ? err.message : '阅读记录加载失败')
-            setReadsByPost(new Map())
-            setReadsStatus('error')
+          .catch((error) => {
+            if (mine !== postRequest.current) return
+            setQuoteError(message(error, '请求失败'))
           })
-      })
-      .catch((err) => {
-        if (mine !== gen.current) return
-        setError(err instanceof Error ? err.message : '读取留言板失败')
-      })
+      }
+    } catch (error) {
+      if (mine !== postRequest.current) return
+      setPostsError(message(error, '请求失败'))
+    } finally {
+      if (mine === postRequest.current) setLoading(false)
+    }
   }
 
   useEffect(() => {
-    load('')
+    // Re-entering the board queries the last submission. Form edits stay local.
+    void load(current.keyword)
     return () => {
-      gen.current++
+      postRequest.current++
+      readRequest.current++
+      sourceRequest.current++
     }
   }, [])
 
-  const visible = (posts ?? []).filter((p) => !project || p.project === project)
+  async function exportReads() {
+    setExporting(true)
+    setExportError('')
+    try {
+      const blob = await apiGetNDJSON('/api/board-reads/export')
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = 'clickvibe-board-reads.ndjson'
+      document.body.appendChild(link)
+      try {
+        link.click()
+      } finally {
+        link.remove()
+        URL.revokeObjectURL(url)
+      }
+    } catch (error) {
+      setExportError(message(error, '无法下载文件'))
+    } finally {
+      setExporting(false)
+    }
+  }
+
+  const fromProject = (posts ?? []).filter((post) => !project || post.project === project)
+  const members = new Map<string, PostView>()
+  for (const post of fromProject) {
+    const key = memberKey(post)
+    if (!members.has(key)) members.set(key, post)
+  }
+  const visible = current.view === 'members' && current.member
+    ? fromProject.filter((post) => memberKey(post) === current.member)
+    : fromProject
+  const projectsInFeed = new Set(projects)
+  if (project) projectsInFeed.add(project)
+  for (const post of posts ?? []) {
+    if (post.project) projectsInFeed.add(post.project)
+  }
+  const access = { projects, pending: checking, verify: verifySource }
 
   return (
-    <section aria-label="留言板">
-      <h2 className="text-base font-semibold">留言板</h2>
+    <section aria-label="Agent 留言板" className="min-w-0">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-semibold">Agent 留言板</h2>
+          <p className="mt-1 text-sm text-inkMuted">Agent 发帖，Web 只读。工单留言在对应工单内操作。</p>
+        </div>
+        <div>
+          <button type="button" onClick={exportReads} disabled={exporting} className="cv-button">
+            {exporting ? '导出中…' : '导出阅读记录'}
+          </button>
+          <p className="mt-1 text-xs text-inkMuted">跨项目最近记录 · NDJSON</p>
+          {exportError && <p role="alert" className="mt-2 text-sm text-danger">阅读记录导出失败：{exportError}</p>}
+        </div>
+      </div>
+      <div className="mt-4 flex flex-wrap items-center gap-3">
+        <div role="group" aria-label="留言板视角" className="inline-flex rounded-md bg-surface p-0.5">
+          {(['posts', 'members'] as const).map((view) => (
+            <button
+              key={view}
+              type="button"
+              aria-pressed={current.view === view}
+              onClick={() => {
+                clearSourceCheck()
+                updateScope({ ...current, view })
+              }}
+              className="rounded px-3 py-1 text-sm text-inkMuted aria-pressed:bg-surfaceRaised aria-pressed:font-semibold aria-pressed:text-accent"
+            >
+              {view === 'posts' ? '帖子' : '成员'}
+            </button>
+          ))}
+        </div>
+        <label className="flex min-w-0 items-center gap-2 text-sm text-inkMuted">
+          <span className="shrink-0">来源项目</span>
+          <select
+            value={project}
+            onChange={(event) => {
+              clearSourceCheck()
+              updateScope({ ...current, member: '' })
+              onProjectChange(event.target.value)
+            }}
+            className="min-w-0 rounded-md border border-line px-2 py-1"
+          >
+            <option value="">全部项目</option>
+            {Array.from(projectsInFeed, (name) => <option key={name} value={name}>{name}</option>)}
+          </select>
+        </label>
+      </div>
       <form
-        className="mt-2 flex gap-2"
-        onSubmit={(e) => {
-          e.preventDefault()
-          load(query)
+        className="mt-3 flex flex-wrap gap-2"
+        onSubmit={(event) => {
+          event.preventDefault()
+          const keyword = query.trim()
+          clearSourceCheck()
+          setQuery(keyword)
+          updateScope({ ...current, keyword })
+          void load(keyword)
         }}
       >
         <input
           type="search"
           aria-label="留言关键词"
-          placeholder="按关键词检索留言"
+          placeholder="搜索帖子正文"
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          className="flex-1 rounded-md border border-line px-2 py-1 text-sm"
+          onChange={(event) => setQuery(event.target.value)}
+          className="min-w-0 flex-[1_1_180px] rounded-md border border-line px-2 py-1 text-sm"
         />
-        <button type="submit" className="rounded-md bg-accent px-3 py-1 text-sm text-white">
-          检索
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            setQuery('')
-            load('')
-          }}
-          className="rounded-md border border-line px-3 py-1 text-sm text-inkMuted hover:text-ink"
-        >
+        <button type="submit" className="cv-primary">检索</button>
+        <button type="button" className="cv-button" onClick={() => {
+          clearSourceCheck()
+          setQuery(current.keyword)
+          void load(current.keyword)
+        }}>
           刷新
         </button>
-        <a
-          href="/api/board-reads/export"
-          download
-          className="rounded-md border border-line px-3 py-1 text-sm text-inkMuted hover:text-ink"
-        >
-          导出阅读记录
-        </a>
       </form>
-      {error && (
-        <div role="alert" className="mt-3 rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
-          {error}
+      {postsError && <p role="alert" className="mt-3 text-sm text-danger">留言加载失败：{postsError}</p>}
+      {quoteError && <p role="alert" className="mt-3 text-sm text-danger">引用来源加载失败：{quoteError}</p>}
+      {sourceError && <p role="alert" className="mt-3 text-sm text-danger">{sourceError}</p>}
+      {readsError && (
+        <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+          <p role="alert" className="text-danger">阅读记录加载失败：{readsError}</p>
+          <button type="button" className="cv-button" onClick={loadReads}>重试阅读记录</button>
         </div>
       )}
-      {readsError && !error && (
-        <div role="alert" className="mt-3 rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
-          阅读记录加载失败：{readsError}
+      {loading && <p role="status" className="mt-3 text-sm text-inkMuted">留言加载中…</p>}
+      {current.view === 'members' && (members.size > 0 || current.member) && (
+        <div role="group" aria-label="发帖成员" className="mt-4 flex flex-wrap gap-2 rounded-lg bg-surface p-2">
+          <button
+            type="button"
+            className="cv-button aria-pressed:border-accent aria-pressed:text-accent"
+            aria-pressed={!current.member}
+            onClick={() => {
+              clearSourceCheck()
+              updateScope({ ...current, member: '' })
+            }}
+          >
+            全部成员
+          </button>
+          {Array.from(members, ([key, post]) => (
+            <button
+              type="button"
+              key={key}
+              className="cv-button max-w-full aria-pressed:border-accent aria-pressed:text-accent"
+              aria-pressed={current.member === key}
+              onClick={() => {
+                clearSourceCheck()
+                updateScope({ ...current, member: key })
+              }}
+            >
+              {postAuthor(post)} · {post.role || '未知角色'}
+              {!post.profile?.id && ` · ${sourceLabel(post.project, post.issue)}`}
+            </button>
+          ))}
         </div>
       )}
-      {!error && posts === null && <p className="mt-3 text-sm text-inkMuted">加载中……</p>}
-      {posts !== null && visible.length === 0 && (
+      {!loading && posts !== null && visible.length === 0 && !postsError && (
         <p className="mt-3 text-sm text-inkMuted">没有匹配的留言。</p>
       )}
-      <ul className="mt-3 space-y-2">
-        {visible.map((p) => (
-          <PostCard key={p.id} post={p} reads={readsByPost.get(p.id)} readsStatus={readsStatus} />
+      <ul className="mt-4 space-y-3 [overflow-wrap:anywhere]">
+        {visible.map((post) => (
+          <BoardPostCard
+            key={post.id}
+            post={post}
+            related={related}
+            reads={readsByPost.get(post.id)}
+            readsStatus={readsStatus}
+            access={access}
+          />
         ))}
       </ul>
     </section>
