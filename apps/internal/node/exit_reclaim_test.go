@@ -91,7 +91,7 @@ func TestExitReclaimRemovesOwnClaimImmediately(t *testing.T) {
 	if _, err := os.Stat(stale); err != nil {
 		t.Fatalf("a claim inside the grace window is the sweep's business, not the exit path's: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(runtime, mine, "spool.lock")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(mine, "spool.lock")); !os.IsNotExist(err) {
 		t.Fatalf("the spool lock must go with the workspace: %v", err)
 	}
 }
