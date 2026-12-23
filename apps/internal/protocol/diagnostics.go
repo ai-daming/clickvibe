@@ -45,7 +45,10 @@ type ExecutionDiagnostic struct {
 
 var claimDiagnosticPath = regexp.MustCompile(`(?i)(?:[^\s"'<>]*[/\\])?[a-f0-9]{48}(?:[/\\][^\s"'<>]*)?`)
 
-func ExecutionDiagnosticText(text string, secrets ...string) string {
+// executionDiagnosticLine applies the shared execution-diagnostic
+// sanitization: claim paths, credential patterns and explicit secrets are
+// redacted, then whitespace is collapsed so the text stays single-line.
+func executionDiagnosticLine(text string, secrets ...string) string {
 	text = claimDiagnosticPath.ReplaceAllString(text, "[claim]")
 	text = credentials.ReplaceAllString(text, "[redacted]")
 	for _, secret := range secrets {
@@ -53,5 +56,37 @@ func ExecutionDiagnosticText(text string, secrets ...string) string {
 			text = strings.ReplaceAll(text, secret, "[redacted]")
 		}
 	}
-	return DiagnosticTail(text)
+	return strings.Join(strings.Fields(text), " ")
+}
+
+// ExecutionDiagnosticText renders one bounded, redacted execution
+// diagnostic keeping the tail, where a long failure log carries its real
+// exit cause.
+func ExecutionDiagnosticText(text string, secrets ...string) string {
+	msg := executionDiagnosticLine(text, secrets...)
+	if r := []rune(msg); len(r) > 400 {
+		return "…" + string(r[len(r)-400:])
+	}
+	return msg
+}
+
+// ExecutionDiagnosticSummary renders one bounded, redacted diagnostic
+// keeping both ends when text exceeds limit runes: the failure phase stays
+// at the head and the actual exit cause stays at the tail. It uses the
+// same sanitization as ExecutionDiagnosticText.
+func ExecutionDiagnosticSummary(text string, limit int, secrets ...string) string {
+	if limit <= 0 {
+		return ""
+	}
+	msg := executionDiagnosticLine(text, secrets...)
+	r := []rune(msg)
+	if len(r) <= limit {
+		return msg
+	}
+	if limit == 1 {
+		return "…"
+	}
+	head := limit / 3
+	tail := limit - head - 1
+	return string(r[:head]) + "…" + string(r[len(r)-tail:])
 }

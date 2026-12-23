@@ -142,7 +142,7 @@ func TestClassifyClaudeStreamFailure(t *testing.T) {
 		err := classifyCommandFailureWithEvidence([]string{"claude", "-p"}, []string{"claude", "-p"},
 			errors.New("exit status 1"), nil,
 			claudeFailureEvidence{Source: claudeFailureResult,
-				Text: "API error: 429 usage limit, try again in 30m 0s"}, true)
+				Text: "API error: 429 usage limit, try again in 30m 0s"}, true, "")
 		me, ok := err.(*modelCommandError)
 		if !ok {
 			t.Fatalf("got %T (%v), want modelCommandError", err, err)
@@ -159,7 +159,7 @@ func TestClassifyClaudeStreamFailure(t *testing.T) {
 		err := classifyCommandFailureWithEvidence([]string{"claude", "-p"}, []string{"claude", "-p"},
 			errors.New("exit status 1"), nil,
 			claudeFailureEvidence{Source: claudeFailureResult,
-				Text: "error: 429 after invalid api key sk-abc123456"}, true)
+				Text: "error: 429 after invalid api key sk-abc123456"}, true, "")
 		if _, ok := err.(*modelCommandError); ok {
 			t.Fatalf("got modelCommandError (%v), want plain error for permanent refusal", err)
 		}
@@ -177,7 +177,7 @@ func TestClassifyClaudeStreamFailure(t *testing.T) {
 		err := classifyCommandFailureWithEvidence([]string{"claude", "-p"}, []string{"claude", "-p"},
 			errors.New("exit status 1"), nil,
 			claudeFailureEvidence{Source: claudeFailureErrorEvent,
-				Text: "upstream rejected token " + secret}, true)
+				Text: "upstream rejected token " + secret}, true, "")
 		if strings.Contains(err.Error(), secret) {
 			t.Fatalf("cause %q leaked the configured CV_ token", err.Error())
 		}

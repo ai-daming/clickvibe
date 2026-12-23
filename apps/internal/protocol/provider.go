@@ -147,6 +147,7 @@ var (
 // detect the provider and now as the reference time for parsing RetryAt.
 func ClassifyModelFailure(argv []string, text string, now time.Time) ModelFailure {
 	prov := DetectProvider(argv)
+	text = SelectModelFailureEvidence(argv, text)
 
 	// 1. Deterministic auth/permission/validation/missing-resource refusals.
 	if modelAuthPermanentPatterns.MatchString(text) {
