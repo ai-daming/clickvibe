@@ -264,6 +264,92 @@ it('opens a new discussion only after reading its snapshot and retries the read 
   expect(fetchMock.mock.calls.filter(([path]) => path === '/api/conversations/talk')).toHaveLength(1)
 })
 
+it('shows a recovered issue binding in Workspace while an older conversation list is in flight', async () => {
+  const at = '2026-12-24T00:00:00Z'
+  const original = makeConv({
+    id: 'recover-confirm-list',
+    messages: [
+      { at, role: 'user', text: '原始私有需求' },
+      { at, role: 'assistant', text: '请核对草稿', draft_version: 1 },
+    ],
+    drafts: [{ at, version: 1, title: '需求草稿', body: '契约正文', duplicates: [{ id: '41', title: '相似需求' }] }],
+    round: { state: 'done' },
+  })
+  const item = makeItem({ issue: { id: '88', title: '核对后创建的工单', body: '契约正文' }, status: 'available' })
+  const bound = { ...original, issue_id: '88', confirms: { '1': { at, issue_id: '88' } } }
+  const detailPath = `/api/conversations/${original.id}`
+  let current = original
+  let boundOnServer = false
+  let finishOldList!: (response: Response) => void
+  const oldList = new Promise<Response>((resolve) => { finishOldList = resolve })
+  let finishNewList!: (response: Response) => void
+  const newList = new Promise<Response>((resolve) => { finishNewList = resolve })
+  const list = vi.fn()
+    .mockImplementationOnce(() => jsonResponse({ conversations: [] }))
+    .mockImplementationOnce(() => jsonResponse({ conversations: [current] })) // First-send ref lookup.
+    .mockImplementationOnce(() => jsonResponse({ conversations: [current] }))
+    .mockReturnValueOnce(oldList) // List refresh triggered by the detail retry.
+    .mockReturnValue(newList)
+  const read = vi.fn()
+    .mockImplementationOnce(() => jsonResponse({}, 503))
+    .mockImplementation(() => jsonResponse(boundOnServer ? bound : current))
+  const readItems = vi.fn(() => jsonResponse({ items: boundOnServer ? [item] : [] }))
+  const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path === '/api/projects') return jsonResponse(projectsResponse())
+    if (path === '/api/conversations') return list()
+    if (path === '/api/items?project=demo') return readItems()
+    if (path === detailPath) return read()
+    if (path === '/api/conversations/talk') {
+      const { client_ref } = JSON.parse(String(init?.body))
+      current = { ...original, round: { state: 'done', ref: client_ref } }
+      return jsonResponse({}, 503)
+    }
+    if (path === '/api/conversations/confirm') {
+      boundOnServer = true
+      return jsonResponse({}, 503)
+    }
+    if (path === '/api/issues/discussion?project=demo&issue=88') return jsonResponse({ item, messages: [] })
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  render(<Workspace />)
+  const side = () => within(screen.getByRole('complementary', { name: '会话列表' }))
+  const main = () => within(screen.getByTestId('workspace'))
+
+  fireEvent.change(await screen.findByLabelText('需求描述'), { target: { value: '原始私有需求' } })
+  await user.click(screen.getByRole('button', { name: /开始讨论/ }))
+  await user.click(await screen.findByRole('button', { name: '打开原会话' }))
+  await user.click(await screen.findByRole('button', { name: '重试读取' }))
+  expect(await side().findByRole('button', { name: /原始私有需求.*讨论中/ })).toHaveAttribute('aria-current', 'true')
+  expect(list).toHaveBeenCalledTimes(4)
+  await user.click(screen.getByRole('checkbox', { name: '已核对相似 Issue，确认为不同需求' }))
+  await user.click(screen.getByRole('button', { name: '确认新建' }))
+  await user.click(await screen.findByRole('button', { name: '核对原操作' }))
+
+  expect(await screen.findByLabelText('开发对话输入框')).toBeVisible()
+  expect(side().getByRole('button', { name: /#88/ })).toHaveAttribute('aria-current', 'true')
+  expect(read).toHaveBeenCalledTimes(3)
+  await user.click(side().getByRole('button', { name: '全部会话' }))
+  await user.type(screen.getByRole('searchbox', { name: '搜索会话' }), '#88')
+  expect(main().getByRole('button', { name: /#88/ })).toBeVisible()
+
+  await act(async () => finishOldList(jsonResponse({ conversations: [current] })))
+  expect(main().getByRole('button', { name: /#88/ })).toBeVisible()
+  await user.click(main().getByRole('button', { name: /#88/ }))
+  expect(await screen.findByLabelText('对话')).toHaveTextContent('原始私有需求')
+  expect(side().getByRole('button', { name: /#88/ })).toHaveAttribute('aria-current', 'true')
+  expect(read).toHaveBeenCalledTimes(4)
+
+  await user.click(side().getByRole('button', { name: '工单列表' }))
+  expect(await main().findByText('核对后创建的工单')).toBeVisible()
+  expect(readItems).toHaveBeenCalledTimes(3)
+  expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST').map(([path]) => path)).toEqual([
+    '/api/conversations/talk', '/api/conversations/confirm',
+  ])
+  await act(async () => finishNewList(jsonResponse({ conversations: [bound] })))
+})
+
 it.each([false, true])('keeps the second unsent message after a failed refresh (file=%s)', async (withFile) => {
   const original = makeConv({ id: `stale-talk-${withFile}`, messages: [{ at: '', role: 'user', text: '原讨论' }] })
   const detailPath = `/api/conversations/${original.id}`

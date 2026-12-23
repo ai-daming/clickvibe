@@ -313,6 +313,17 @@ function ProjectDesk({
         displayedIdRef.current = id
         rememberConversation(current, id)
         setError(null)
+        if (checking) {
+          // Publish the verified row while refreshing the project collections.
+          // The new list generation discards any pre-check response still in flight.
+          if (snapshot.kind !== 'development') {
+            setConvs((previous) => previous.some((entry) => entry.id === id)
+              ? previous.map((entry) => entry.id === id ? snapshot : entry)
+              : [snapshot, ...previous])
+          }
+          void refreshList()
+          void refreshItems()
+        }
         if (c.issue_id && c.project) {
           // The bound conversation snapshot carries only the user's own
           // messages plus status templates; the Lead's questions and the
@@ -353,7 +364,7 @@ function ProjectDesk({
         if (mine === convGen.current) loadingDetail.current = false
       }
     },
-    [current, beginSelection, rememberConversation],
+    [current, beginSelection, refreshItems, refreshList, rememberConversation],
   )
 
   const readIntakeSnapshot = useCallback(async (id: string) => {
@@ -640,6 +651,7 @@ function ProjectDesk({
   const desk = page === 'desk' || !!focusIssue
   const heading = !desk ? pages[page] : issue ? '#' + issue : conv ? '需求讨论' : pages.desk
   const conversationList = { conversations: convs, itemOf, selectedId: desk ? selectedId : null, onSelect: select, modelEnabled }
+  const showConversations = listLoaded || convs.length > 0
   return (
     <>
       {active && (
@@ -658,7 +670,7 @@ function ProjectDesk({
                   {listError}
                 </p>
               )}
-              {listLoaded && <ConversationList {...conversationList} recentIds={recentIds} />}
+              {showConversations && <ConversationList {...conversationList} recentIds={recentIds} />}
             </ProjectNav>
           </div>
           {directory?.version && <div className="cv-version">ClickVibe · {directory.version}</div>}
@@ -704,7 +716,7 @@ function ProjectDesk({
         {!desk && active && (
           <div className="cv-page">
             {page === 'conversations' ? (
-              <ConversationHistory {...conversationList} loaded={listLoaded} error={listError} refresh={refreshList} />
+              <ConversationHistory {...conversationList} loaded={showConversations} error={listError} refresh={refreshList} />
             ) : (
               <ProjectPage
                 key={`${page}:${projectLocate?.nonce ?? 0}`}
