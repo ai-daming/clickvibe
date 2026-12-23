@@ -382,6 +382,71 @@ func TestActionsApproveRejectsStaleOrMissingHead(t *testing.T) {
 	}
 }
 
+func TestActionsApproveBindsOptionalBase(t *testing.T) {
+	desk := newAuditDesk()
+	head, base := "abc123def456", "base123456789"
+	desk.addItem("demo", protocol.Item{
+		Status: "approval",
+		Issue:  protocol.Issue{ID: "d1", Title: "t"},
+		PR:     protocol.PR{ID: "pr1", Branch: "cv/d1", Head: head, Base: base},
+	})
+	h, err := New(desk, testConfig(t, ""))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	c := newClient(t, srv)
+	post := func(sentHead, sentBase, requestID string, includeBase bool) (*http.Response, []byte) {
+		payload := map[string]any{"project": "demo", "issue": "d1", "action": "approve",
+			"head": sentHead, "request_id": requestID}
+		if includeBase {
+			payload["base"] = sentBase
+		}
+		body, _ := json.Marshal(payload)
+		return c.do("POST", "/api/actions", "application/json", string(body), "alice")
+	}
+
+	// A supplied baseline must match the current candidate even when the head
+	// still matches; the mismatch keeps the existing 409 refusal and audit.
+	for name, sent := range map[string]string{"stale": "oldbase000000", "padded": base + "x"} {
+		res, raw := post(head, sent, "req-base-"+name, true)
+		if res.StatusCode != http.StatusConflict {
+			t.Fatalf("%s base: must 409, got %d body %s", name, res.StatusCode, raw)
+		}
+		if acts := desk.actSnapshot(); len(acts) != 0 {
+			t.Fatalf("%s base: desk.Act must not run, got %+v", name, acts)
+		}
+	}
+	audits := desk.auditEvents()
+	if len(audits) != 2 {
+		t.Fatalf("base refusals audits = %d, want 2: %+v", len(audits), audits)
+	}
+	for _, ev := range audits {
+		if ev.Candidate != head || ev.Audit == nil || ev.Audit.Outcome != "rejected" ||
+			!strings.Contains(ev.Audit.Reason, "base") || !strings.Contains(ev.Audit.Reason, "基线") ||
+			!strings.Contains(ev.Audit.Effect, head) || !strings.Contains(ev.Audit.Effect, base) {
+			t.Fatalf("base refusal audit facts: %+v %+v", ev, ev.Audit)
+		}
+	}
+
+	// Omitting the base keeps the legacy head-only approval path.
+	res, raw := post(head, "", "req-base-legacy", false)
+	if res.StatusCode != 200 {
+		t.Fatalf("legacy approve status %d body %s", res.StatusCode, raw)
+	}
+	// A matching seen baseline is forwarded to the Server for its lock check.
+	res, raw = post(head, base, "req-base-ok", true)
+	if res.StatusCode != 200 {
+		t.Fatalf("matching base approve status %d body %s", res.StatusCode, raw)
+	}
+	acts := desk.actSnapshot()
+	if len(acts) != 2 || acts[0].Head != head || acts[0].Base != "" ||
+		acts[1].Head != head || acts[1].Base != base {
+		t.Fatalf("approve base forwarding: %+v", acts)
+	}
+}
+
 func TestContentTypeStrictAndTrailingJSON(t *testing.T) {
 	srv := newTestServer(t, nil, "")
 	c := newClient(t, srv)

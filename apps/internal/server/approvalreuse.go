@@ -31,7 +31,8 @@ type approvalJudgment struct {
 func recordHumanApproval(ctx context.Context, pr p.Project, d *decision, a p.Action) error {
 	x := d.Delivery
 	if a.Action != "approve" || x == nil || d.Hold != "approval" ||
-		a.Project != pr.Name || a.Issue == "" || a.Issue != x.Issue || a.Head == "" || a.Head != x.PR.Head {
+		a.Project != pr.Name || a.Issue == "" || a.Issue != x.Issue || a.Head == "" || a.Head != x.PR.Head ||
+		(a.Base != "" && a.Base != x.PR.Base) {
 		return errors.New("批准与当前待审候选不符")
 	}
 	if x.Policy != policy(pr) {
