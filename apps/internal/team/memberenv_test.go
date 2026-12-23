@@ -18,7 +18,7 @@ func envValue(env []string, key string) string {
 }
 
 var toolCacheKeys = []string{
-	"GOMODCACHE", "npm_config_cache", "PIP_CACHE_DIR", "XDG_DATA_HOME",
+	"GOMODCACHE", "npm_config_cache", "PIP_CACHE_DIR", "PNPM_CONFIG_STORE_DIR",
 	"YARN_CACHE_FOLDER", "GRADLE_USER_HOME", "MAVEN_OPTS",
 }
 

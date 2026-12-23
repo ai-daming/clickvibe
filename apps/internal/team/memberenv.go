@@ -41,10 +41,10 @@ func (t *team) memberEnv(m *member) ([]string, error) {
 // sit inside the member's TMPDIR, so the sandbox already grants write
 // access to them and the task's reclamation removes them. An ambient
 // MAVEN_OPTS keeps its other settings; only the local repository is
-// redirected. XDG_DATA_HOME pins the pnpm store (pnpm 12 does not read
-// npm_config_store_dir) and stays under the member's TMPDIR so model
-// CLI state configured through dedicated variables — PI_CODING_AGENT_DIR,
-// CODEX_HOME and CLAUDE_CONFIG_DIR — keeps precedence. GOCACHE itself is
+// redirected. PNPM_CONFIG_STORE_DIR pins the pnpm store; pnpm 12 ignores
+// npm_config_store_dir, so the pnpm-specific variable is preferred over a
+// global XDG_DATA_HOME change that could affect other installed tools.
+// GOCACHE itself is
 // handled separately by buildCache, which carries over an explicitly set
 // personal cache for cross-task reuse.
 func toolCacheEnv(tmp string) []string {
@@ -56,7 +56,7 @@ func toolCacheEnv(tmp string) []string {
 		"GOMODCACHE=" + filepath.Join(tmp, "go-mod"),
 		"npm_config_cache=" + filepath.Join(tmp, "npm"),
 		"PIP_CACHE_DIR=" + filepath.Join(tmp, "pip"),
-		"XDG_DATA_HOME=" + filepath.Join(tmp, "xdg-data"),
+		"PNPM_CONFIG_STORE_DIR=" + filepath.Join(tmp, "pnpm"),
 		"YARN_CACHE_FOLDER=" + filepath.Join(tmp, "yarn"),
 		"GRADLE_USER_HOME=" + filepath.Join(tmp, "gradle"),
 		"MAVEN_OPTS=" + maven,
