@@ -26,18 +26,19 @@ import (
 //
 //   - A's unintegrated commit is invisible to B: git cat-file cannot read
 //     the shared SHA and a.txt is absent in B's private worktree.
-//   - Boundary before integration without knowing any SHA: B's cv_sync is
-//     an up-to-date no-op that reveals nothing about A's private work.
+//   - The pre-integration cv_sync of B and of dirty, still-uncommitted z
+//     is an up-to-date no-op that reveals nothing about A's private work.
 //   - After the Lead integrates A, the advanced baseline first rejects B's
 //     untracked b-pre.txt with a diagnostic naming the file, and B's edit
 //     survives the rejection untouched; once B commits, cv_sync merges the
-//     baseline, A's commit becomes readable, and B reads a.txt.
+//     baseline, A's commit becomes readable, and B reads a.txt. z does the
+//     same on its own gate and reads A's actual a.txt contents.
 //   - Isolation inspected after the successful sync: B's private clone has
 //     no origin and no remote refs.
 //   - Delivery: B's pre-sync and post-sync edits each land exactly once
 //     alongside A's slice, the shared repository gains no ref writes
 //     beyond the published delivery branch, and its HEAD never moves.
-//   - Withdrawal: in-flight z syncs successfully first, then cv_stop still
+//   - Withdrawal: z's successful sync strictly precedes cv_stop, which
 //     cleanly withdraws it mid-journey and the Lead is told.
 func TestWorkerSyncJourney(t *testing.T) {
 	repo, bin, dir := parallelFixture(t)
@@ -49,7 +50,6 @@ func TestWorkerSyncJourney(t *testing.T) {
 	syncFinal := filepath.Join(bin, "b.sync-final.json")
 	boundaryDone := filepath.Join(bin, "b.boundary.done")
 	gate := filepath.Join(bin, "b.go")
-	bDone := filepath.Join(bin, "b.done")
 	aSeen := filepath.Join(bin, "b.a-seen.txt")
 	remoteOut := filepath.Join(bin, "b.remotes.txt")
 	remoteRefs := filepath.Join(bin, "b.remote-refs.txt")
@@ -63,6 +63,9 @@ func TestWorkerSyncJourney(t *testing.T) {
 	// Lead withdraws it with cv_stop mid-journey.
 	wScript := filepath.Join(bin, "worker")
 	never := filepath.Join(bin, "z.never")
+	zSync := filepath.Join(bin, "z.sync-boundary.json")
+	zSync2 := filepath.Join(bin, "z.sync-final.json")
+	zBoundary := filepath.Join(bin, "z.boundary.done")
 	zSynced := filepath.Join(bin, "z.synced")
 	wSh := fmt.Sprintf(`#!/bin/sh
 id=$(sed -n '1s/^Agent: //p'); [ -n "$id" ] || { echo "missing id" >&2; exit 1; }
@@ -71,16 +74,20 @@ case "$id" in
 a)
   # only commit once B's private clone exists, so the invisibility check
   # below is deterministic: A's commit can never already be in B's clone
-  i=0; while [ ! -f %[14]q ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done
-  [ -f %[14]q ] || exit 24
+  i=0; while [ ! -f %[15]q ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done
+  [ -f %[15]q ] || exit 24
   echo from-A > a.txt
   git add a.txt && git commit -qm a || exit 25
   git rev-parse HEAD > %[1]q
+  # B's boundary sync must land before anything integrates: A may only
+  # finish once B has proven it, and B waits on A's SHA first — no cycle
+  i=0; while [ ! -f %[4]q ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done
+  [ -f %[4]q ] || exit 24
   curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_done","arguments":{"summary":"A landed"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
   echo 'A finished this turn.' ;;
 b)
   # B's own private clone backs this worktree: mark it before A commits
-  touch %[14]q
+  touch %[15]q
   echo pre-b > b-pre.txt
   i=0; while [ ! -s %[1]q ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done
   [ -s %[1]q ] || exit 24
@@ -88,7 +95,7 @@ b)
   # A's unintegrated commit is invisible in B's private clone
   git cat-file -e "$sha" 2>/dev/null && exit 27
   [ ! -e a.txt ] || exit 28
-  # boundary: sync before the Lead integrates anything, without any SHA
+  # boundary: sync before the Lead integrates anything
   sync_call > %[2]q || exit 23
   case $(cat %[2]q) in *'"isError":true'*) exit 29 ;; esac
   touch %[4]q
@@ -111,34 +118,53 @@ b)
   # isolation facts collected from inside the private clone, after sync
   git remote > %[8]q
   git for-each-ref refs/remotes > %[9]q
-  touch %[10]q
   echo 'B finished this turn.' ;;
 z)
+  # z's boundary runs on a dirty untracked file while the baseline is
+  # still untouched; the done marker proves it completed before the Lead
+  # integrates anything
   echo z > z.txt
+  sync_call > %[10]q || exit 23
+  case $(cat %[10]q) in *'"isError":true'*) exit 29 ;; esac
+  touch %[12]q
+  git add z.txt && git commit -qm z || exit 25
+  i=0; while [ ! -f %[5]q ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done
+  [ -f %[5]q ] || exit 24
   sync_call > %[11]q || exit 23
   case $(cat %[11]q) in *'"isError":true'*) exit 29 ;; esac
-  touch %[12]q
-  i=0; while [ ! -f %[13]q ] && [ $i -lt 1800 ]; do sleep 0.05; i=$((i+1)); done
-  [ -f %[13]q ] || exit 24
-  curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_done","arguments":{"summary":"z landed"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
+  [ "$(cat a.txt)" = "from-A" ] || exit 35
+  touch %[13]q
+  i=0; while [ ! -f %[14]q ] && [ $i -lt 1800 ]; do sleep 0.05; i=$((i+1)); done
+  [ -f %[14]q ] || exit 24
   echo 'z finished this turn.' ;;
 esac
-`, aSHA, syncBoundary, syncDirty, boundaryDone, gate, syncFinal, aSeen, remoteOut, remoteRefs, bDone, filepath.Join(bin, "z.sync.json"), zSynced, never, bCloned)
+`, aSHA, syncBoundary, syncDirty, boundaryDone, gate, syncFinal, aSeen, remoteOut, remoteRefs, zSync, zSync2, zBoundary, zSynced, never, bCloned)
 	if err := os.WriteFile(wScript, []byte(wSh), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
 	// The Lead drives the journey in fixed action order. Each turn's guard
-	// pins the cross-member ordering the journey requires: turn 2 waits for
-	// B's boundary sync (so the boundary is proven before any integration
-	// exists), turn 3 opens B's gate and waits for B's done, and turn 4
-	// stops z only after z's own sync succeeded.
-	leadPre := fmt.Sprintf(`case "$n" in
-2) i=0; while [ ! -f %[1]q ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done; [ -f %[1]q ] || exit 24 ;;
+	// pins the cross-member ordering the journey requires, and because the
+	// host captures a result only when the worker session ends — after any
+	// in-script marker — the guards for the integrating turns poll cv_team
+	// for the captured result summary instead of a file marker, so
+	// cv_integrate can never see "no completed result". (cv_wait cannot be
+	// used here: it waits for every active worker, and z parks mid-journey
+	// until its withdrawal.) Turn 2 also waits for z's boundary marker, so
+	// both boundary syncs are proven before any integration exists; turn 3
+	// opens the shared gate and waits for B's captured result; turn 4 stops
+	// z only after z's own successful sync is recorded.
+	leadPre := fmt.Sprintf(`poll() { i=0; while [ $i -lt 1200 ]; do
+  curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cv_team\",\"arguments\":{\"member\":\"$1\"}}}" "$CLICKVIBE_MCP" 2>/dev/null | grep -qF "$2" && return 0
+  sleep 0.05; i=$((i+1)); done; return 1; }
+wait_file() { i=0; while [ ! -f "$1" ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done; [ -f "$1" ]; }
+case "$n" in
+2) wait_file %[1]q || exit 24
+   poll a 'A landed' || exit 24 ;;
 3) touch %[2]q
-   i=0; while [ ! -f %[3]q ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done; [ -f %[3]q ] || exit 24 ;;
-4) i=0; while [ ! -f %[4]q ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done; [ -f %[4]q ] || exit 24 ;;
-esac`, boundaryDone, gate, bDone, zSynced)
+   poll b 'B landed on the synced baseline' || exit 24 ;;
+4) wait_file %[3]q || exit 24 ;;
+esac`, zBoundary, gate, zSynced)
 	lead := fakeModelIn(t, bin, "lead", leadPre, []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"a","task":"slice a"},{"id":"b","task":"slice b"},{"id":"z","task":"maybe z"}]}}`,
 		`{"name":"cv_integrate","arguments":{"integrate":["a"]}}`,
@@ -166,7 +192,7 @@ esac`, boundaryDone, gate, bDone, zSynced)
 		t.Fatalf("status %+v\nlast events:\n%s", res, eventTail(t, sink, 120))
 	}
 
-	// --- boundary before integration, without knowing any SHA ---
+	// --- the pre-integration sync of B and dirty z is an up-to-date no-op ---
 	pre := readFile(t, syncBoundary)
 	low := strings.ToLower(pre)
 	if !strings.Contains(low, "up to date") {
@@ -178,6 +204,15 @@ esac`, boundaryDone, gate, bDone, zSynced)
 	// The no-op reveals nothing about A's still-private work.
 	if strings.Contains(pre, "from-A") || strings.Contains(pre, "a.txt") {
 		t.Fatalf("pre-integration cv_sync leaked unintegrated work: %s", pre)
+	}
+
+	zPre := readFile(t, zSync)
+	zLow := strings.ToLower(zPre)
+	if !strings.Contains(zLow, "up to date") || strings.Contains(zLow, "unavailable") {
+		t.Fatalf("dirty pre-integration cv_sync of z must be the up-to-date no-op, got: %s", zPre)
+	}
+	if strings.Contains(zPre, "from-A") {
+		t.Fatalf("pre-integration cv_sync of z leaked unintegrated work: %s", zPre)
 	}
 
 	// --- the advanced baseline rejects the untracked edit cleanly ---
@@ -196,6 +231,11 @@ esac`, boundaryDone, gate, bDone, zSynced)
 	}
 	if got := strings.TrimSpace(readFile(t, aSeen)); got != "from-A" {
 		t.Fatalf("worker B did not read A's integrated code after cv_sync: %q", got)
+	}
+	// z merged the same baseline behind its own gate and read A's code too.
+	zFinal := readFile(t, zSync2)
+	if strings.Contains(zFinal, `"isError":true`) {
+		t.Fatalf("post-gate cv_sync of z failed: %s", zFinal)
 	}
 
 	// --- isolation, inspected after the successful sync ---
