@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -164,6 +165,47 @@ func TestWorkerProgressClaimAcrossMachines(t *testing.T) {
 	log(second, p.Event{ID: "adopt-a", Kind: "adopt", Agent: "team", Role: "system", To: a.Member, WorkerSource: &oldA, Commits: []string{a.Head}, Candidate: a.Head})
 	log(second, p.Event{ID: "adopt-new-e", Kind: "adopt", Agent: "team", Role: "system", To: e.Member, Delegation: 1,
 		WorkerSource: &oldE, Commits: []string{newE}, Candidate: meta.Candidate})
+	t.Run("collaboration attributes recovered operations", func(t *testing.T) {
+		w := collaborationGet(t, s, "admin", "pass", pr.Name, second.Issue.ID)
+		if w.Code != http.StatusOK {
+			t.Fatalf("collaboration: HTTP %d %s", w.Code, w.Body)
+		}
+		report := decodeCollaboration(t, w.Body.Bytes())
+		current := p.RunSession(second.Claim)
+		members := make(map[[2]string]collabMember)
+		for _, m := range report.Members {
+			members[[2]string{m.Session, m.ID}] = m
+		}
+		if m, exists := members[[2]string{current, a.Member}]; exists {
+			t.Errorf("direct adoption created a member in the active session: %+v", m)
+		}
+		for _, tc := range []struct {
+			source    p.WorkerSource
+			stopped   bool
+			commit    string
+			candidate string
+		}{
+			{source: oldA, commit: a.Head, candidate: a.Head},
+			{source: oldC, stopped: true},
+			{source: p.WorkerSource{Session: current, Member: c.Member, Delegation: 1}},
+			{source: oldE},
+			{source: newESource, commit: newE, candidate: meta.Candidate},
+		} {
+			m := members[[2]string{tc.source.Session, tc.source.Member}]
+			if m.Active != (tc.source.Session == current) || len(m.Rounds) != 1 ||
+				m.Rounds[0].Round != tc.source.Delegation || m.Rounds[0].Stopped != tc.stopped {
+				t.Errorf("source %+v: unexpected membership or withdrawal: %+v", tc.source, m)
+			}
+			if tc.commit == "" {
+				if len(m.Adoptions) != 0 {
+					t.Errorf("source %+v: unexpected adoptions: %+v", tc.source, m.Adoptions)
+				}
+			} else if len(m.Adoptions) != 1 || m.Adoptions[0].Round != tc.source.Delegation ||
+				m.Adoptions[0].Candidate != tc.candidate || !slices.Equal(m.Adoptions[0].Commits, []string{tc.commit}) {
+				t.Errorf("source %+v: expected adoption of %s into %s, got %+v", tc.source, tc.commit, tc.candidate, m.Adoptions)
+			}
+		}
+	})
 	wantCandidate := meta.Candidate
 	meta.Workers = append(meta.Workers, p.ProgressWorker{
 		Session: p.RunSession(second.Claim), Member: c.Member, Delegation: 1, Start: meta.Start, Head: newC, HandedBack: true,
