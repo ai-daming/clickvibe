@@ -29,11 +29,10 @@ const address = new RegExp(
     String.raw`(?:localhost|${ipv4})(?::\d+)?(?:/${tail}*)?`,
     String.raw`(?<![\w])(?:${ipv6})(?:%[0-9a-z_.-]+)?(?![\w:])(?:/${tail}*)?`,
     String.raw`(?:[\w.-]+(?:/[\w.-]+)*)?#\d+`,
-    // The capture marks path matches, so ordinary prose can be skipped below.
-    `(${path})`,
   ].join('|'),
   'giu',
 )
+const pathAddress = new RegExp(String.raw`((?:[A-Za-z]:)?${sep}*${segment}(?:${sep}${segment})+)`, 'giu')
 const pathSeparator = new RegExp(sep)
 
 function isOrdinaryProse(text: string) {
@@ -52,6 +51,31 @@ function isOrdinaryProse(text: string) {
   return false
 }
 
+// Identify path spans and other addresses independently, drop only the ordinary
+// prose exceptions of paths (dates, two-option wording), then merge the remaining
+// overlapping spans: a prose exception must not shield an address it overlaps.
+function sensitiveSpans(body: string, start: number, end: number) {
+  const spans: Array<[number, number]> = []
+  for (const match of body.matchAll(address)) {
+    spans.push([match.index, match.index + match[0].length])
+  }
+  for (const match of body.matchAll(pathAddress)) {
+    if (isOrdinaryProse(match[1])) continue
+    spans.push([match.index, match.index + match[0].length])
+  }
+  spans.sort((a, b) => a[0] - b[0] || b[1] - a[1])
+  const merged: Array<[number, number]> = []
+  for (const span of spans) {
+    const [from, to] = span
+    if (to <= start) continue
+    if (from >= end) break
+    const last = merged[merged.length - 1]
+    if (last && from <= last[1]) last[1] = Math.max(last[1], to)
+    else merged.push([Math.max(from, start), Math.min(to, end)])
+  }
+  return merged
+}
+
 function graphemes(s: string) {
   if (typeof Intl.Segmenter !== 'function') return Array.from(s)
   return Array.from(new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(s), (part) => part.segment)
@@ -61,13 +85,9 @@ export function posterExcerpt(body: string, selection?: Passage): string {
   const [start, end] = selection ?? [0, body.length]
   let text = '',
     cursor = start
-  for (const match of body.matchAll(address)) {
-    if (match[1] && isOrdinaryProse(match[1])) continue
-    const stop = match.index + match[0].length
-    if (stop <= start) continue
-    if (match.index >= end) break
-    text += body.slice(cursor, match.index) + '…'
-    cursor = stop
+  for (const [from, to] of sensitiveSpans(body, start, end)) {
+    text += body.slice(cursor, from) + '…'
+    cursor = to
   }
   text = (text + body.slice(cursor, end)).trim()
   if (!text.replace(/[\s…]/g, '')) return ''

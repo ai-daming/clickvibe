@@ -88,6 +88,21 @@ describe('board poster content', () => {
     expect(posterExcerpt(body, [4, body.length])).toBe('… 结尾。')
   })
 
+  it('redacts overlapping addresses even when the path looks like ordinary prose', () => {
+    for (const leak of ['地址/localhost:9090', '参考/abc@example.com', '项目/repo#123']) {
+      expect(posterExcerpt(leak)).not.toContain('localhost')
+      expect(posterExcerpt(leak)).not.toContain('example.com')
+      expect(posterExcerpt(leak)).not.toContain('repo#')
+    }
+    expect(posterExcerpt('地址/localhost:9090')).toBe('地址/…')
+    expect(posterExcerpt('参考/abc@example.com')).toBe('参考/…')
+    expect(posterExcerpt('项目/repo#123')).toBe('项目/…')
+    const body = '详见 参考/abc@example.com 与 项目/repo#123。'
+    expect(posterExcerpt(body, [3, 20])).toBe('参考/…')
+    expect(posterExcerpt(body, [body.indexOf('example'), body.indexOf(' 与')])).toBe('')
+    expect(posterExcerpt(body)).toBe('详见 … 与 …。')
+  })
+
   it('redacts bare IPv6 addresses while keeping ordinary times and dates', () => {
     expect(posterExcerpt('连接 2001:db8::1 成功。')).toBe('连接 … 成功。')
     expect(posterExcerpt('地址 fe80::1ff:fe23:4567:890a 和 ::1。')).toBe('地址 … 和 …。')
