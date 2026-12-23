@@ -1,95 +1,247 @@
 package team
 
-// #803 worker incremental progress sync, black-box lifecycle tests.
+// #803 worker incremental progress sync, lifecycle tests.
 //
-// Every scenario drives the member through the real behavior surface —
-// workerTurn with scripted cv_done rounds, the tool-return observation
-// entry point, the send callback, the lifecycle reset points — and
-// asserts on the complete snapshots the progress saver received and on
-// the diagnostics the sink recorded. No test inspects member.sync or any
-// other skeleton-internal field: the saved ProgressCommitMeta (sources,
-// base, digest, expect) and the sink notes are the observable contract.
+// Every scenario uses the real lifecycle surface: workerTurn/finishWorker for
+// a completed delegation (including cv_done's automatic capture commit),
+// deliver/finishWorker for a follow-up round, assign for a new dispatch,
+// integrateResults for adoption and stopWorker for withdrawal. Tool-return
+// observations go through observeWorkerTool. Assertions read only the saved
+// v2 ProgressCommitMeta snapshots (Start/Base/Candidate/Digest/Workers,
+// always without v1 Sources) and the diagnostics recorded by the sink;
+// no test reads or mutates member.sync or calls the wave-1 reset/confirm
+// placeholders.
 //
-// Covered scenarios:
-//
-//   - cv_done's automatic capture commit syncs even when the Worker never
-//     committed itself; discussion/verification-style members never sync;
-//     an unchanged HEAD and status after confirmation never resends.
-//   - Same-SHA lifecycle states: finish, reclaim continuation (追加续派),
-//     adoption with an advanced baseline, and withdrawal of the last item
-//     each leave the re-claim state correct even though the clone HEAD is
-//     unchanged — a cleared or unchanged diff is a real state, not a skip.
-//   - A new commit landing while an upload is in flight: observations
-//     coalesce, the saver stays serialized, and the latest reachable head
-//     of the consecutive run is what ends up confirmed.
-//   - A late success callback after withdrawal or re-dispatch drops and
-//     never revives a cleared round.
-//   - An upload failure keeps the previous confirmed version and the
-//     original task result, reports a bounded redacted phase+cause note,
-//     and the next observation still resends (local committed vs server
-//     confirmed stay distinct).
+// Covered states:
+//   - cv_done's automatic capture commit syncs as handed back; an unchanged
+//     confirmed HEAD/status never resends; non-dispatched copies never sync.
+//   - Same-HEAD finish and follow-up continuation update the Worker table
+//     (new delegation source, HandedBack, retained old source).
+//   - integrateResults keeps the adopted Worker (AdoptedBy) and all
+//     remaining pending Workers under the new Candidate; withdrawing the
+//     remaining and then the adopted last Worker sends an empty Workers list
+//     while preserving the Candidate.
+//   - Withdrawing the last Worker sends an empty Workers list both before a
+//     blocked in-flight confirmation completes and after confirmation.
+//   - A late success callback after withdrawal cannot revive the stopped
+//     round when the same member ID is dispatched again through assign.
+//   - Consecutive commits during an in-flight upload coalesce to the latest
+//     reachable head through one serialized saver.
+//   - An upload failure preserves the previous confirmed version and the
+//     Worker task's original failure, logs a bounded redacted phase+cause,
+//     and the next observation resends the locally committed head.
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// progressLifecycleFixture builds the trusted repository, one live worker
-// member with a scripted multi-round model (pre runs on every invocation;
-// the turn counter $n selects the round's shell work), a progressSink and
-// the team's devProgress wired to it. The member starts a live round on
-// base with deleg 1.
-func progressLifecycleFixture(t *testing.T, pre string, lines []string) (*team, *member, *progressSink, string) {
+// progressLifecycle is a realistic v2 claim fixture: real dispatch metadata
+// (48-hex claim, derived RunSession, issue digest, negotiated v2 format), a
+// trusted project repository, a Lead checkout and the claim's serial
+// progress saver. Workers start in the dispatched state and then move only
+// through real lifecycle entries.
+type progressLifecycle struct {
+	t       *testing.T
+	tm      *team
+	sink    *progressSink
+	repo    string
+	bin     string
+	dir     string
+	base    string
+	branch  string
+	session string
+	digest  string
+}
+
+func newProgressLifecycle(t *testing.T) *progressLifecycle {
 	t.Helper()
 	parallelSyncTest(t)
 	repo, bin, dir := serialFixture(t)
 	base := headSHA(t, repo)
+	job := baseJob(repo)
+	job.Base = base
+	job.Branch = "clickvibe/progress-803"
+	job.Claim = strings.Repeat("ab", 24)
+	job.Digest = p.Digest(job.Issue)
+	job.ProgressFormat = p.ProgressFormatV2
 	sink := &progressSink{memSink: &memSink{repo: repo}}
 	ctx := t.Context()
-	job := baseJob(repo)
-	job.Base, job.Digest = base, "digest-803"
+	wctx, cancel := context.WithCancel(ctx)
 	tm := &team{
-		repo: repo, dir: dir, branch: "clickvibe/progress-803",
+		repo: repo, dir: dir, branch: job.Branch,
 		base: base, oldRef: base, job: job, sink: sink,
-		progressSaver: sink, progressExpect: "", progressParent: ctx,
-		members: map[string]*member{}, res: map[string]*workResult{},
-		inbox: map[string][]msg{}, busy: map[string]bool{},
+		session:         p.RunSession(job.Claim),
+		progressSaver:   sink,
+		progressParent:  ctx,
+		progressStart:   base,
+		models:          p.Models{TimeoutSeconds: 30},
+		wctx:            wctx,
+		cancel:          cancel,
+		wake:            make(chan struct{}, 1),
+		members:         map[string]*member{},
+		res:             map[string]*workResult{},
+		inbox:           map[string][]msg{},
+		busy:            map[string]bool{},
+		order:           []string{},
+		skills:          map[string][]skill{},
+		specs:           map[string]boundWorker{},
+		rspecs:          map[string]boundWorker{},
+		progressInitial: p.ProgressCommitMeta{},
 	}
-	wt, err := tm.worktree(ctx, base, "w")
+	leadWT, err := tm.worktree(ctx, base, "lead")
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := &member{
-		id: "w", role: "worker", running: true, wt: wt, start: base, deleg: 1,
-		argv: fakeModelIn(t, bin, "worker", pre, lines),
+	tm.members["lead"] = &member{id: "lead", role: "lead", wt: leadWT, start: base}
+	t.Cleanup(func() {
+		cancel()
+		tm.cleanup(context.Background())
+	})
+	return &progressLifecycle{
+		t: t, tm: tm, sink: sink, repo: repo, bin: bin, dir: dir,
+		base: base, branch: job.Branch,
+		session: tm.session, digest: job.Digest,
 	}
-	tm.members[m.id] = m
-	tm.progress = newDevProgress(ctx, tm, sink, repo, "")
-	t.Cleanup(func() { tm.cleanup(context.Background()) })
-	return tm, m, sink, base
 }
 
-// progressWaitSaves waits until at least n progress saves reached the
-// saver, then returns a snapshot of all of them.
-func progressWaitSaves(t *testing.T, sink *progressSink, n int) []progressSave {
+// addWorker registers one dispatched Worker member on its own private clone
+// with the same identity fields assign creates before running a round.
+func (f *progressLifecycle) addWorker(id string, argv []string) *member {
+	f.t.Helper()
+	wt, err := f.tm.worktree(f.t.Context(), f.tm.base, id)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	_, stop := context.WithCancel(f.t.Context())
+	m := &member{
+		id: id, role: "worker", running: true, wt: wt, start: f.tm.base,
+		deleg: 1, item: "item/" + id, task: "task for " + id, argv: argv, stop: stop,
+	}
+	f.tm.mu.Lock()
+	f.tm.members[id] = m
+	f.tm.order = append(f.tm.order, id)
+	f.tm.busy[id] = true
+	f.tm.active++
+	f.tm.mu.Unlock()
+	f.t.Cleanup(stop)
+	return m
+}
+
+func (f *progressLifecycle) dispatchWorker(id, pre string, lines []string) *member {
+	f.t.Helper()
+	return f.addWorker(id, fakeModelIn(f.t, f.bin, id, pre, lines))
+}
+
+func (f *progressLifecycle) bindWorkerModel(argv []string) {
+	f.t.Helper()
+	f.tm.models = p.Models{Worker: argv, TimeoutSeconds: 30}
+	binds, err := bindRoles(f.tm.models, nil)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.tm.binds = binds
+}
+
+func doneLine(summary string) string {
+	return `{"name":"cv_done","arguments":{"summary":"` + summary + `"}}`
+}
+
+func wtHeadSHA(t *testing.T, m *member) string {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	head, err := revParse(t.Context(), m.wt, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return head
+}
+
+func wtStatus(t *testing.T, wt string) string {
+	t.Helper()
+	return privateGitTestRun(t, wt, "status", "--porcelain")
+}
+
+func wtCommitFile(t *testing.T, wt, name, content string) string {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(wt, name), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	privateGitTestRun(t, wt, "add", name)
+	privateGitTestRun(t, wt, "-c", "user.name=w", "-c", "user.email=w@w", "commit", "-qm", "add "+name)
+	head, err := revParse(t.Context(), wt, "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return head
+}
+
+// ---- progress saver observation helpers ----
+
+// progressWaitIdle waits until no SaveProgress call is active and the save
+// count has stayed unchanged briefly, so confirmation callbacks have run.
+func progressWaitIdle(t *testing.T, sink *progressSink) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	last, stable := -1, 0
 	for time.Now().Before(deadline) {
-		if saves := sink.savesSnapshot(); len(saves) >= n {
-			return saves
+		sink.mu.Lock()
+		active, n := sink.active, len(sink.saves)
+		sink.mu.Unlock()
+		if active == 0 && n == last {
+			stable++
+			if stable >= 3 {
+				return
+			}
+		} else {
+			last, stable = n, 0
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("expected %d progress saves, got %d", n, len(sink.savesSnapshot()))
+	t.Fatal("progress saver did not become idle")
+}
+
+// progressWait waits until ok accepts the recorded saves, then waits for the
+// saver to become idle and re-checks the settled snapshot.
+func progressWait(t *testing.T, sink *progressSink, desc string, ok func([]progressSave) bool) []progressSave {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		saves := sink.savesSnapshot()
+		if ok(saves) {
+			progressWaitIdle(t, sink)
+			saves = sink.savesSnapshot()
+			if ok(saves) {
+				return saves
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	saves := sink.savesSnapshot()
+	var last p.ProgressCommitMeta
+	if len(saves) > 0 {
+		last = saves[len(saves)-1].meta
+	}
+	t.Fatalf("timed out waiting for %s; %d saves, last meta: %+v", desc, len(saves), last)
 	return nil
+}
+
+// progressWaitLatest waits until the latest recorded save satisfies pred.
+func progressWaitLatest(t *testing.T, sink *progressSink, desc string, pred func(progressSave) bool) []progressSave {
+	t.Helper()
+	return progressWait(t, sink, desc, func(saves []progressSave) bool {
+		return len(saves) > 0 && pred(saves[len(saves)-1])
+	})
 }
 
 // progressWaitNoMoreSaves proves no additional save lands within a short
@@ -98,15 +250,26 @@ func progressWaitNoMoreSaves(t *testing.T, sink *progressSink, count int) {
 	t.Helper()
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		if len(sink.savesSnapshot()) > count {
-			t.Fatalf("unexpected extra progress save: want %d, got %d", count, len(sink.savesSnapshot()))
+		if n := len(sink.savesSnapshot()); n > count {
+			t.Fatalf("unexpected extra progress save: want %d, got %d", count, n)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 }
 
-// progressWaitNote waits until some sink event mentions substr, and
-// returns every recorded event text.
+func progressEventTexts(t *testing.T, sink *progressSink) []string {
+	t.Helper()
+	sink.memSink.mu.Lock()
+	defer sink.memSink.mu.Unlock()
+	out := make([]string, 0, len(sink.events))
+	for _, e := range sink.events {
+		out = append(out, e.Kind+": "+e.Text)
+	}
+	return out
+}
+
+// progressWaitNote waits until some sink event mentions substr, and returns
+// every recorded event text.
 func progressWaitNote(t *testing.T, sink *progressSink, substr string) []string {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -123,355 +286,597 @@ func progressWaitNote(t *testing.T, sink *progressSink, substr string) []string 
 	return nil
 }
 
-func progressEventTexts(t *testing.T, sink *progressSink) []string {
-	t.Helper()
-	sink.mu.Lock()
-	defer sink.mu.Unlock()
-	out := make([]string, 0, len(sink.events))
-	for _, e := range sink.events {
-		out = append(out, e.Kind+": "+e.Text)
+// ---- snapshot assertions ----
+
+func workersEqual(got, want []p.ProgressWorker) bool {
+	if len(got) != len(want) {
+		return false
 	}
-	return out
+	remaining := append([]p.ProgressWorker(nil), got...)
+	for _, w := range want {
+		i := slices.Index(remaining, w)
+		if i < 0 {
+			return false
+		}
+		remaining = append(remaining[:i], remaining[i+1:]...)
+	}
+	return len(remaining) == 0
 }
 
-// wtHeadSHA reads the member clone's full HEAD SHA through git.
-func wtHeadSHA(t *testing.T, m *member) string {
-	t.Helper()
-	head, err := revParse(t.Context(), m.wt, "HEAD")
-	if err != nil {
-		t.Fatal(err)
+func hasWorkerHead(meta p.ProgressCommitMeta, member string, delegation int, head string) bool {
+	for _, w := range meta.Workers {
+		if w.Member == member && w.Delegation == delegation && w.Head == head {
+			return true
+		}
 	}
-	return head
+	return false
 }
 
-// wtCommitFile commits one file in the member clone, the way a Worker's
-// own shell would, and returns the new full HEAD.
-func wtCommitFile(t *testing.T, m *member, name, content string) string {
-	t.Helper()
-	if err := os.WriteFile(filepath.Join(m.wt, name), []byte(content), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	privateGitTestRun(t, m.wt, "add", name)
-	privateGitTestRun(t, m.wt, "-c", "user.name=w", "-c", "user.email=w@w", "commit", "-qm", "add "+name)
-	return wtHeadSHA(t, m)
-}
-
-// assertWorkerSnapshot pins the complete per-worker snapshot contract:
-// sources carry exactly the observed head, base names the effective round
-// baseline, digest binds the claim, and expect is the claim's version.
-func assertWorkerSnapshot(t *testing.T, save progressSave, wantBase, wantDigest, wantHead string) {
+// assertProgressMeta pins the complete valid v2 worker snapshot contract:
+// always v2 with no v1 Sources, exact Start/Base/Candidate/Digest and
+// Workers entries.
+func assertProgressMeta(t *testing.T, save progressSave, wantStart, wantBase, wantCandidate, wantDigest string, wantWorkers []p.ProgressWorker) {
 	t.Helper()
 	meta := save.meta
-	if meta.Base != wantBase {
-		t.Fatalf("snapshot base %q, want round base %q (full meta: %+v)", meta.Base, wantBase, meta)
+	if err := p.ProgressCommitMetaValid(meta); err != nil {
+		t.Fatalf("invalid progress metadata: %v\nmeta: %+v", err, meta)
 	}
 	if meta.Digest != wantDigest {
-		t.Fatalf("snapshot digest %q, want claim digest %q", meta.Digest, wantDigest)
+		t.Fatalf("snapshot digest %q, want %q", meta.Digest, wantDigest)
 	}
-	if len(meta.Sources) != 1 || meta.Sources[0] != wantHead {
-		t.Fatalf("snapshot sources %v, want exactly the observed head %s", meta.Sources, wantHead)
+	if meta.Start != wantStart {
+		t.Fatalf("snapshot start %q, want %q (meta: %+v)", meta.Start, wantStart, meta)
+	}
+	if meta.Base != wantBase {
+		t.Fatalf("snapshot base %q, want %q (meta: %+v)", meta.Base, wantBase, meta)
+	}
+	if meta.Candidate != wantCandidate {
+		t.Fatalf("snapshot candidate %q, want %q (meta: %+v)", meta.Candidate, wantCandidate, meta)
+	}
+	if meta.Target != "" {
+		t.Fatalf("snapshot target %q, want empty (meta: %+v)", meta.Target, meta)
+	}
+	if len(meta.Sources) != 0 {
+		t.Fatalf("v2 snapshot carries v1 sources %v, want Workers only", meta.Sources)
+	}
+	if !workersEqual(meta.Workers, wantWorkers) {
+		t.Fatalf("snapshot workers:\n got: %+v\nwant: %+v", meta.Workers, wantWorkers)
+	}
+	if save.expect != "" {
+		t.Fatalf("snapshot expect %q, want the claim's empty initial version", save.expect)
 	}
 }
 
-// TestWorkerProgressSyncsDoneAutoCommit: the Worker never runs git itself;
-// cv_done's automatic capture commit must sync after the tool returns, a
-// non-worker copy never syncs, and the confirmed same-HEAD state never
-// resends.
-func TestWorkerProgressSyncsDoneAutoCommit(t *testing.T) {
-	tm, m, sink, base := progressLifecycleFixture(t,
-		`echo written > auto.txt`,
-		[]string{`{"name":"cv_done","arguments":{"summary":"auto commit"}}`})
-	ctx := t.Context()
+func (f *progressLifecycle) worker(id string, deleg int, start, head string, handedBack bool) p.ProgressWorker {
+	return p.ProgressWorker{
+		Session: f.session, Member: id, Delegation: deleg,
+		Start: start, Head: head, HandedBack: handedBack,
+	}
+}
 
-	res := tm.workerTurn(ctx, m, base, nil)
+// ---- tests ----
+
+// TestWorkerProgressSyncsDoneAutoCommit: the Worker never commits itself,
+// cv_done's automatic capture commit syncs as handed back, a non-worker copy
+// never syncs, and the confirmed same-HEAD state never resends.
+func TestWorkerProgressSyncsDoneAutoCommit(t *testing.T) {
+	f := newProgressLifecycle(t)
+	ctx := t.Context()
+	m := f.dispatchWorker("w", `echo written > auto.txt`, []string{doneLine("auto commit")})
+
+	res := f.tm.workerTurn(ctx, m, f.base, nil)
 	if res.err != nil {
 		t.Fatalf("worker turn: %v", res.err)
 	}
 	if res.summary != "auto commit" {
 		t.Fatalf("task summary disturbed: %+v", res)
 	}
-	if st := privateGitTestRun(t, m.wt, "status", "--porcelain"); st != "" {
+	if st := wtStatus(t, m.wt); st != "" {
 		t.Fatalf("cv_done left the worktree dirty, capture commit missing:\n%s", st)
 	}
 	head := wtHeadSHA(t, m)
-
-	// A discussion-style copy over the same clone must never sync.
-	other := &member{id: "d", role: "review", wt: m.wt, start: base, deleg: 1}
-	tm.members[other.id] = other
-
-	tm.observeWorkerTool(ctx, m)
-	tm.observeWorkerTool(ctx, other)
-
-	saves := progressWaitSaves(t, sink, 1)
-	assertWorkerSnapshot(t, saves[0], base, "digest-803", head)
-	if saves[0].expect != "" {
-		t.Fatalf("snapshot expect %q, want the claim's empty initial version", saves[0].expect)
+	if head == f.base {
+		t.Fatal("cv_done did not create the automatic capture commit")
+	}
+	if f.tm.finishWorker(ctx, res) {
+		t.Fatal("finishWorker unexpectedly scheduled a follow-up round")
 	}
 
-	// Same HEAD, same cleanliness after confirmation: no resend, and the
-	// ineligible member never produced anything.
-	tm.observeWorkerTool(ctx, m)
-	tm.observeWorkerTool(ctx, other)
-	progressWaitNoMoreSaves(t, sink, 1)
+	want := f.worker("w", 1, f.base, head, true)
+	saves := progressWaitLatest(t, f.sink, "handed-back auto commit snapshot", func(s progressSave) bool {
+		return workersEqual(s.meta.Workers, []p.ProgressWorker{want})
+	})
+	last := saves[len(saves)-1]
+	assertProgressMeta(t, last, f.base, f.base, "", f.digest, []p.ProgressWorker{want})
+	if last.repo != f.repo {
+		t.Fatalf("snapshot saved to repo %q, want %q", last.repo, f.repo)
+	}
+	count := len(saves)
+
+	// A non-dispatched verification/discussion copy over its own clone with
+	// a real commit must never enter the Worker snapshot.
+	otherWT, err := f.tm.worktree(ctx, f.base, "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherHead := wtCommitFile(t, otherWT, "discussion.txt", "experiment\n")
+	other := &member{id: "other", role: "reviewer", wt: otherWT, start: f.base, deleg: 1}
+	f.tm.observeWorkerTool(ctx, other)
+	// Same confirmed HEAD and cleanliness: observing the Worker again is a
+	// no-op, not a resend.
+	f.tm.observeWorkerTool(ctx, m)
+	progressWaitNoMoreSaves(t, f.sink, count)
+	for _, s := range f.sink.savesSnapshot() {
+		for _, w := range s.meta.Workers {
+			if w.Member == "other" || w.Head == otherHead {
+				t.Fatalf("non-worker copy entered progress: %+v", s.meta)
+			}
+		}
+	}
 }
 
-// TestWorkerProgressSameSHALifecycleStates walks finish → 追加续派 →
-// adoption with an advanced baseline → withdrawal of the last item. Every
-// round after the first leaves the clone HEAD unchanged, and the saved
-// state must still be correct: a re-dispatched round re-syncs at the same
-// SHA, the adopted round names the new baseline, and a withdrawn member is
-// no longer observed at all.
-func TestWorkerProgressSameSHALifecycleStates(t *testing.T) {
-	tm, m, sink, base := progressLifecycleFixture(t,
-		`case $n in
-1) echo one > w.txt; git add w.txt && git commit -qm one ;;
-2) : ;;
-3) : ;;
-esac`,
-		[]string{
-			`{"name":"cv_done","arguments":{"summary":"first slice"}}`,
-			`{"name":"cv_done","arguments":{"summary":"nothing more"}}`,
-			`{"name":"cv_done","arguments":{"summary":"follow-up done"}}`,
-		})
+// TestWorkerProgressSameSHAFinishAndContinuation: round 1 finishes at a new
+// commit, then a real follow-up continuation reopens the same clone. With the
+// clone HEAD unchanged, the new delegation source must still sync and the old
+// source must be retained.
+func TestWorkerProgressSameSHAFinishAndContinuation(t *testing.T) {
+	f := newProgressLifecycle(t)
 	ctx := t.Context()
-	const digest = "digest-803"
+	m := f.dispatchWorker("w",
+		`case $n in 1) echo one > w.txt; git add w.txt && git commit -qm one ;; esac`,
+		[]string{doneLine("first slice"), doneLine("nothing more")})
 
-	// Round 1: the Worker commits itself and finishes; the head confirms.
-	res := tm.workerTurn(ctx, m, base, nil)
+	res := f.tm.workerTurn(ctx, m, f.base, nil)
 	if res.err != nil {
 		t.Fatalf("round 1: %v", res.err)
 	}
 	head := wtHeadSHA(t, m)
-	tm.observeWorkerTool(ctx, m)
-	assertWorkerSnapshot(t, progressWaitSaves(t, sink, 1)[0], base, digest, head)
+	if head == f.base {
+		t.Fatal("round 1 produced no commit")
+	}
+	if f.tm.finishWorker(ctx, res) {
+		t.Fatal("round 1 unexpectedly kept the slot for a queued follow-up")
+	}
+	first := f.worker("w", 1, f.base, head, true)
+	saves := progressWaitLatest(t, f.sink, "round 1 handed back", func(s progressSave) bool {
+		return workersEqual(s.meta.Workers, []p.ProgressWorker{first})
+	})
+	assertProgressMeta(t, saves[len(saves)-1], f.base, f.base, "", f.digest, []p.ProgressWorker{first})
+	before := len(saves)
 
-	// 追加续派: a new delegation round on the same clone at the same SHA.
-	// The state was reset, so the empty diff must sync again even though
-	// the head is unchanged.
-	m.deleg = 2
-	tm.resetWorkerProgress(m)
-	res = tm.workerTurn(ctx, m, base, nil)
-	if res.err != nil {
-		t.Fatalf("reclaim continuation: %v", res.err)
-	}
-	if wtHeadSHA(t, m) != head {
-		t.Fatalf("continuation moved the clone HEAD: %s -> %s", head, wtHeadSHA(t, m))
-	}
-	tm.observeWorkerTool(ctx, m)
-	assertWorkerSnapshot(t, progressWaitSaves(t, sink, 2)[1], base, digest, head)
-
-	// Adoption: the Lead integrates the worker's commits and then a
-	// teammate's, advancing the integration baseline past the clone HEAD.
-	first, err := captureCommits(ctx, tm.repo, m.wt, base, m.id)
-	if err != nil || len(first) != 1 {
-		t.Fatalf("capture for adoption: %v %v", first, err)
-	}
-	adopted, err := integrate(ctx, tm.repo, tm.dir, base, first)
+	// deliver() resumes the delivered Worker checkout through the real
+	// follow-up path; its next round runs on the same clone and has no new
+	// commit, so the clone HEAD stays exactly the same.
+	resumed, err := f.tm.deliver(ctx, "lead", "w", "please continue")
 	if err != nil {
-		t.Fatalf("adopt: %v", err)
+		t.Fatalf("follow-up deliver: %v", err)
 	}
-	tw, err := tm.worktree(ctx, adopted, "teammate")
-	if err != nil {
-		t.Fatal(err)
+	if !resumed {
+		t.Fatal("deliver did not resume the delivered Worker")
 	}
-	if err := os.WriteFile(filepath.Join(tw, "teammate.txt"), []byte("teammate"), 0o600); err != nil {
-		t.Fatal(err)
+	second := f.worker("w", 2, head, head, true)
+	saves = progressWaitLatest(t, f.sink, "same-SHA continuation snapshot", func(s progressSave) bool {
+		return workersEqual(s.meta.Workers, []p.ProgressWorker{first, second})
+	})
+	if len(saves) <= before {
+		t.Fatalf("continuation did not trigger a new snapshot: before %d, after %d", before, len(saves))
 	}
-	teammate, err := captureCommits(ctx, tm.repo, tw, adopted, "a")
-	if err != nil || len(teammate) != 1 {
-		t.Fatalf("teammate capture: %v %v", teammate, err)
+	assertProgressMeta(t, saves[len(saves)-1], f.base, f.base, "", f.digest, []p.ProgressWorker{first, second})
+	if got := wtHeadSHA(t, m); got != head {
+		t.Fatalf("continuation moved the clone HEAD: %s -> %s", head, got)
 	}
-	roundBase, err := integrate(ctx, tm.repo, tm.dir, adopted, teammate)
-	if err != nil {
-		t.Fatalf("teammate integrate: %v", err)
-	}
-	tm.base = roundBase
 
-	// Follow-up on the adopted baseline, clone HEAD still unchanged: the
-	// snapshot must carry the new round base, not the stale one.
-	m.deleg = 3
-	tm.resetWorkerProgress(m)
-	res = tm.workerTurn(ctx, m, roundBase, nil)
-	if res.err != nil {
-		t.Fatalf("follow-up round: %v", res.err)
-	}
-	tm.observeWorkerTool(ctx, m)
-	assertWorkerSnapshot(t, progressWaitSaves(t, sink, 3)[2], roundBase, digest, head)
-
-	// Withdrawal of the last item: the stopped member is no longer
-	// observed, and its state is cleared.
-	m.stopped = true
-	tm.resetWorkerProgress(m)
-	tm.observeWorkerTool(ctx, m)
-	progressWaitNoMoreSaves(t, sink, 3)
+	count := len(saves)
+	f.tm.observeWorkerTool(ctx, m)
+	progressWaitNoMoreSaves(t, f.sink, count)
 }
 
-// TestWorkerProgressNewCommitDuringInFlightUpload: the first upload blocks
-// mid-flight, a second commit lands, and the observation that runs during
-// the in-flight upload must coalesce so the latest reachable head of the
-// consecutive run is what ends up saved — through one serialized saver.
-func TestWorkerProgressNewCommitDuringInFlightUpload(t *testing.T) {
-	tm, m, sink, base := progressLifecycleFixture(t,
-		`echo a > f1.txt; git add f1.txt && git commit -qm c1`,
-		[]string{`{"name":"cv_done","arguments":{"summary":"slice"}}`})
+// TestWorkerProgressAdoptionCandidateAndRemainingWorkers: integrating A keeps
+// A in the Worker table with AdoptedBy, preserves the remaining pending
+// Worker B, and withdrawing B then the adopted A clears the table while the
+// integrated Candidate stays saved.
+func TestWorkerProgressAdoptionCandidateAndRemainingWorkers(t *testing.T) {
+	f := newProgressLifecycle(t)
 	ctx := t.Context()
+	a := f.dispatchWorker("a", `echo a > a.txt`, []string{doneLine("A slice")})
+	b := f.dispatchWorker("b", `:`, []string{doneLine("unused")})
+
+	resA := f.tm.workerTurn(ctx, a, f.base, nil)
+	if resA.err != nil {
+		t.Fatalf("worker A turn: %v", resA.err)
+	}
+	headA := wtHeadSHA(t, a)
+	if f.tm.finishWorker(ctx, resA) {
+		t.Fatal("finishWorker(A) unexpectedly scheduled a follow-up")
+	}
+	wantA := f.worker("a", 1, f.base, headA, true)
+	saves := progressWaitLatest(t, f.sink, "A handed back", func(s progressSave) bool {
+		return workersEqual(s.meta.Workers, []p.ProgressWorker{wantA})
+	})
+	assertProgressMeta(t, saves[len(saves)-1], f.base, f.base, "", f.digest, []p.ProgressWorker{wantA})
+
+	// B is a dispatched Worker whose committed work has been observed but
+	// not handed back yet.
+	headB := wtCommitFile(t, b.wt, "b.txt", "b\n")
+	f.tm.observeWorkerTool(ctx, b)
+	wantB := f.worker("b", 1, f.base, headB, false)
+	saves = progressWaitLatest(t, f.sink, "A handed back + B pending", func(s progressSave) bool {
+		return workersEqual(s.meta.Workers, []p.ProgressWorker{wantA, wantB})
+	})
+	assertProgressMeta(t, saves[len(saves)-1], f.base, f.base, "", f.digest, []p.ProgressWorker{wantA, wantB})
+	beforeAdopt := len(saves)
+
+	// Real integration adopts A on the current target.
+	if _, done, err := f.tm.integrateResults(ctx, operation{Action: "integrate", Integrate: []string{"a"}}); err != nil {
+		t.Fatalf("integrateResults: %v", err)
+	} else if done {
+		t.Fatal("integration unexpectedly finished the issue")
+	}
+	f.tm.mu.Lock()
+	cand := f.tm.base
+	f.tm.mu.Unlock()
+	if cand == "" || cand == f.base {
+		t.Fatalf("adoption produced no new candidate: %q", cand)
+	}
+	adoptedA := wantA
+	adoptedA.AdoptedBy = cand
+	saves = progressWaitLatest(t, f.sink, "adopted candidate + remaining B", func(s progressSave) bool {
+		return s.meta.Candidate == cand && workersEqual(s.meta.Workers, []p.ProgressWorker{adoptedA, wantB})
+	})
+	if len(saves) <= beforeAdopt {
+		t.Fatalf("adoption did not save a new snapshot: before %d, after %d", beforeAdopt, len(saves))
+	}
+	assertProgressMeta(t, saves[len(saves)-1], f.base, f.base, cand, f.digest, []p.ProgressWorker{adoptedA, wantB})
+	beforeStopB := len(saves)
+
+	// Withdrawing pending B leaves the adopted A and the candidate.
+	f.tm.stopWorker(ctx, operation{Action: "stop", To: "b", Summary: "withdraw pending B"})
+	saves = progressWaitLatest(t, f.sink, "stop B leaves adopted A", func(s progressSave) bool {
+		return s.meta.Candidate == cand && workersEqual(s.meta.Workers, []p.ProgressWorker{adoptedA})
+	})
+	if len(saves) <= beforeStopB {
+		t.Fatalf("stopping B did not save a new snapshot: before %d, after %d", beforeStopB, len(saves))
+	}
+	assertProgressMeta(t, saves[len(saves)-1], f.base, f.base, cand, f.digest, []p.ProgressWorker{adoptedA})
+	beforeStopA := len(saves)
+
+	// Withdrawing the adopted last Worker still sends the empty Workers
+	// list; the already integrated Candidate remains preserved.
+	f.tm.stopWorker(ctx, operation{Action: "stop", To: "a", Summary: "withdraw adopted A"})
+	saves = progressWaitLatest(t, f.sink, "stop adopted last worker sends empty workers", func(s progressSave) bool {
+		return s.meta.Candidate == cand && len(s.meta.Workers) == 0
+	})
+	if len(saves) <= beforeStopA {
+		t.Fatalf("stopping A did not save an empty Workers snapshot: before %d, after %d", beforeStopA, len(saves))
+	}
+	assertProgressMeta(t, saves[len(saves)-1], f.base, f.base, cand, f.digest, nil)
+}
+
+// TestWorkerProgressWithdrawInFlightSendsEmptyWorkers: stopping the only
+// Worker while its first save is still in flight cancels the late
+// confirmation and still syncs the empty Workers list.
+func TestWorkerProgressWithdrawInFlightSendsEmptyWorkers(t *testing.T) {
+	f := newProgressLifecycle(t)
+	ctx := t.Context()
+	m := f.dispatchWorker("w", `:`, []string{doneLine("unused")})
+	head := wtCommitFile(t, m.wt, "old.txt", "old\n")
 
 	entered := make(chan struct{})
 	gate := make(chan struct{})
-	var once sync.Once
-	sink.onSave = func(_ context.Context, _ string, _ protocol.ProgressCommitMeta, _ string) error {
-		once.Do(func() {
+	var blockOnce, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(gate) }) }
+	defer release()
+	f.sink.onSave = func(context.Context, string, p.ProgressCommitMeta, string) error {
+		blockOnce.Do(func() {
 			close(entered)
 			<-gate
 		})
 		return nil
 	}
 
-	res := tm.workerTurn(ctx, m, base, nil)
-	if res.err != nil {
-		t.Fatalf("worker turn: %v", res.err)
-	}
-	head1 := wtHeadSHA(t, m)
-
-	tm.observeWorkerTool(ctx, m)
+	f.tm.observeWorkerTool(ctx, m)
 	select {
 	case <-entered:
 	case <-time.After(10 * time.Second):
-		t.Fatal("first save never started")
+		t.Fatal("first worker progress save never started")
 	}
 
-	// A consecutive commit lands while the upload is still in flight; the
-	// tool returned again, so observation runs once more.
-	head2 := wtCommitFile(t, m, "f2.txt", "b\n")
-	if head2 == head1 {
-		t.Fatal("consecutive commit did not advance the clone HEAD")
+	stopped := make(chan struct{})
+	go func() {
+		f.tm.stopWorker(ctx, operation{Action: "stop", To: "w", Summary: "withdraw in-flight worker"})
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stopWorker blocked on the in-flight progress save")
 	}
-	tm.observeWorkerTool(ctx, m)
+	release()
 
-	close(gate)
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		saves := sink.savesSnapshot()
-		if len(saves) > 0 && len(saves[len(saves)-1].meta.Sources) == 1 && saves[len(saves)-1].meta.Sources[0] == head2 {
-			break
+	saves := progressWaitLatest(t, f.sink, "empty Workers after in-flight withdrawal", func(s progressSave) bool {
+		return len(s.meta.Workers) == 0
+	})
+	last := saves[len(saves)-1]
+	assertProgressMeta(t, last, f.base, f.base, "", f.digest, nil)
+	if len(saves) < 2 {
+		t.Fatalf("expected the stale in-flight save plus the empty snapshot, got %d", len(saves))
+	}
+	if f.sink.maxConcurrent() != 1 {
+		t.Fatalf("progress saves overlapped: maxActive %d, want 1", f.sink.maxConcurrent())
+	}
+	foundStale := false
+	for _, s := range saves[:len(saves)-1] {
+		if hasWorkerHead(s.meta, "w", 1, head) {
+			foundStale = true
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("latest reachable head %s never confirmed; saves: %+v", head2, saves)
-		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	if sink.maxActive != 1 {
-		t.Fatalf("progress saves overlapped: maxActive %d, want serial", sink.maxActive)
+	if !foundStale {
+		t.Fatalf("in-flight save never carried the pre-withdrawal Worker head %s: %+v", head, saves)
 	}
 
-	// The latest head is confirmed; further unchanged observation is quiet.
-	tm.observeWorkerTool(ctx, m)
-	progressWaitNoMoreSaves(t, sink, len(sink.savesSnapshot()))
+	count := len(saves)
+	f.tm.observeWorkerTool(ctx, m)
+	progressWaitNoMoreSaves(t, f.sink, count)
 }
 
-// TestWorkerProgressLateCallbackAfterWithdraw: a withdrawn round's late
-// success callback must drop, and the re-dispatched round must still sync
-// its own new head — a stale confirmation never revives cleared state.
-func TestWorkerProgressLateCallbackAfterWithdraw(t *testing.T) {
-	tm, m, sink, base := progressLifecycleFixture(t,
-		`case $n in
-1) echo one > w.txt; git add w.txt && git commit -qm one ;;
-2) echo two > w2.txt; git add w2.txt && git commit -qm two ;;
-esac`,
-		[]string{
-			`{"name":"cv_done","arguments":{"summary":"first slice"}}`,
-			`{"name":"cv_done","arguments":{"summary":"second slice"}}`,
-		})
+// TestWorkerProgressWithdrawConfirmedSendsEmptyWorkers: a confirmed
+// handed-back last Worker still produces an empty Workers snapshot on
+// withdrawal, and the stopped member never resends afterwards.
+func TestWorkerProgressWithdrawConfirmedSendsEmptyWorkers(t *testing.T) {
+	f := newProgressLifecycle(t)
 	ctx := t.Context()
-	const digest = "digest-803"
+	m := f.dispatchWorker("w", `echo one > w.txt; git add w.txt && git commit -qm one`, []string{doneLine("slice")})
 
-	res := tm.workerTurn(ctx, m, base, nil)
+	res := f.tm.workerTurn(ctx, m, f.base, nil)
 	if res.err != nil {
-		t.Fatalf("round 1: %v", res.err)
+		t.Fatalf("worker turn: %v", res.err)
 	}
-	head1 := wtHeadSHA(t, m)
-	tm.observeWorkerTool(ctx, m)
-	assertWorkerSnapshot(t, progressWaitSaves(t, sink, 1)[0], base, digest, head1)
-
-	// Withdrawal clears the round; a late callback from that round must be
-	// dropped even though it reports success.
-	staleDeleg, staleWt := m.deleg, m.wt
-	m.stopped = true
-	tm.resetWorkerProgress(m)
-	tm.confirmWorkerProgress(m, staleDeleg, staleWt, head1, true, nil)
-
-	// The member is re-dispatched (fresh round), commits again, and the
-	// new head must sync: nothing was revived into a false confirmation.
-	m.stopped = false
-	m.deleg = staleDeleg + 1
-	res = tm.workerTurn(ctx, m, base, nil)
-	if res.err != nil {
-		t.Fatalf("re-dispatched round: %v", res.err)
+	head := wtHeadSHA(t, m)
+	if f.tm.finishWorker(ctx, res) {
+		t.Fatal("finishWorker unexpectedly scheduled a follow-up")
 	}
-	head2 := wtHeadSHA(t, m)
-	if head2 == head1 {
+	want := f.worker("w", 1, f.base, head, true)
+	saves := progressWaitLatest(t, f.sink, "confirmed handed-back snapshot", func(s progressSave) bool {
+		return workersEqual(s.meta.Workers, []p.ProgressWorker{want})
+	})
+	assertProgressMeta(t, saves[len(saves)-1], f.base, f.base, "", f.digest, []p.ProgressWorker{want})
+	before := len(saves)
+
+	f.tm.stopWorker(ctx, operation{Action: "stop", To: "w", Summary: "withdraw confirmed worker"})
+	saves = progressWaitLatest(t, f.sink, "empty Workers after confirmed withdrawal", func(s progressSave) bool {
+		return len(s.meta.Workers) == 0
+	})
+	if len(saves) <= before {
+		t.Fatalf("withdrawal did not save a new empty snapshot: before %d, after %d", before, len(saves))
+	}
+	assertProgressMeta(t, saves[len(saves)-1], f.base, f.base, "", f.digest, nil)
+
+	count := len(saves)
+	f.tm.observeWorkerTool(ctx, m)
+	progressWaitNoMoreSaves(t, f.sink, count)
+}
+
+// TestWorkerProgressLateCallbackAfterWithdrawAndRedispatch: an old round's
+// late success callback cannot revive its cleared Worker entry after the same
+// member ID is dispatched again through assign.
+func TestWorkerProgressLateCallbackAfterWithdrawAndRedispatch(t *testing.T) {
+	f := newProgressLifecycle(t)
+	ctx := t.Context()
+	workerArgv := fakeModelIn(t, f.bin, "w-redispatch",
+		`echo fresh > fresh.txt; git add fresh.txt && git commit -qm fresh`,
+		[]string{doneLine("re-dispatched")})
+	f.bindWorkerModel(workerArgv)
+	old := f.addWorker("w", workerArgv)
+	oldHead := wtCommitFile(t, old.wt, "old.txt", "old\n")
+
+	entered := make(chan struct{})
+	gate := make(chan struct{})
+	var blockOnce, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(gate) }) }
+	defer release()
+	f.sink.onSave = func(context.Context, string, p.ProgressCommitMeta, string) error {
+		blockOnce.Do(func() {
+			close(entered)
+			<-gate
+		})
+		return nil
+	}
+
+	f.tm.observeWorkerTool(ctx, old)
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("old round progress save never started")
+	}
+
+	f.tm.stopWorker(ctx, operation{Action: "stop", To: "w", Summary: "withdraw old round"})
+	// The production worker goroutine ends its cancelled round through
+	// finishWorker, releasing the busy slot before the member is revived.
+	f.tm.finishWorker(ctx, &workResult{id: "w", deleg: 1, base: f.base, err: context.Canceled})
+
+	if err := f.tm.assign(ctx, operation{
+		Action: "assign", assignID: "batch-redispatch",
+		Assignments: []assignment{{ID: "w", Task: "fresh dispatch after withdrawal"}},
+	}); err != nil {
+		t.Fatalf("re-dispatch assign: %v", err)
+	}
+	// The new round runs while the old save is still blocked; wait for its
+	// real finishWorker note before releasing the stale callback.
+	progressWaitNote(t, f.sink, "worker w done: re-dispatched")
+	newM := f.tm.members["w"]
+	newHead := wtHeadSHA(t, newM)
+	if newHead == oldHead {
 		t.Fatal("re-dispatched round produced no new commit")
 	}
-	tm.observeWorkerTool(ctx, m)
-	assertWorkerSnapshot(t, progressWaitSaves(t, sink, 2)[1], base, digest, head2)
+	release()
+
+	want := f.worker("w", 2, f.base, newHead, true)
+	saves := progressWaitLatest(t, f.sink, "re-dispatched round replaces cleared worker", func(s progressSave) bool {
+		return workersEqual(s.meta.Workers, []p.ProgressWorker{want})
+	})
+	last := saves[len(saves)-1]
+	assertProgressMeta(t, last, f.base, f.base, "", f.digest, []p.ProgressWorker{want})
+	for _, s := range saves[1:] {
+		if hasWorkerHead(s.meta, "w", 1, oldHead) {
+			t.Fatalf("late callback revived the withdrawn round %s: %+v", oldHead, s.meta)
+		}
+	}
+
+	count := len(saves)
+	f.tm.observeWorkerTool(ctx, newM)
+	progressWaitNoMoreSaves(t, f.sink, count)
 }
 
-// TestWorkerProgressUploadFailureKeepsConfirmedAndTaskError: an upload
-// failure keeps the previous confirmed version, the next observation still
-// resends the locally committed head (local committed vs server confirmed
-// stay distinct), a bounded redacted diagnostic names the failure, and the
-// worker's own task result is never masked.
-func TestWorkerProgressUploadFailureKeepsConfirmedAndTaskError(t *testing.T) {
-	tm, m, sink, base := progressLifecycleFixture(t,
-		`case $n in
-1) echo one > w.txt; git add w.txt && git commit -qm one ;;
-2) echo two > w2.txt; git add w2.txt && git commit -qm two ;;
-esac`,
-		[]string{
-			`{"name":"cv_done","arguments":{"summary":"first slice"}}`,
-			`{"name":"cv_done","arguments":{"summary":"second slice"}}`,
-		})
+// TestWorkerProgressNewCommitDuringInFlightUpload: while the first upload is
+// blocked, two more consecutive commits land and one observation collapses
+// them to the latest reachable head through a single serialized saver.
+func TestWorkerProgressNewCommitDuringInFlightUpload(t *testing.T) {
+	f := newProgressLifecycle(t)
 	ctx := t.Context()
-	const digest = "digest-803"
-	const secret = "ghp_FailSecret999"
+	m := f.dispatchWorker("w", `:`, []string{doneLine("unused")})
+	head1 := wtCommitFile(t, m.wt, "f1.txt", "a\n")
 
-	res := tm.workerTurn(ctx, m, base, nil)
-	if res.err != nil {
-		t.Fatalf("round 1: %v", res.err)
+	entered := make(chan struct{})
+	gate := make(chan struct{})
+	var blockOnce, releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(gate) }) }
+	defer release()
+	f.sink.onSave = func(context.Context, string, p.ProgressCommitMeta, string) error {
+		blockOnce.Do(func() {
+			close(entered)
+			<-gate
+		})
+		return nil
+	}
+
+	f.tm.observeWorkerTool(ctx, m)
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("first progress save never started")
+	}
+
+	// Two consecutive commits while the first upload is in flight; the later
+	// observation must collapse them to head3, never uploading head2.
+	head2 := wtCommitFile(t, m.wt, "f2.txt", "b\n")
+	head3 := wtCommitFile(t, m.wt, "f3.txt", "c\n")
+	if head1 == head2 || head2 == head3 {
+		t.Fatalf("commits did not advance: %s %s %s", head1, head2, head3)
+	}
+	f.tm.observeWorkerTool(ctx, m)
+	release()
+
+	want := f.worker("w", 1, f.base, head3, false)
+	saves := progressWaitLatest(t, f.sink, "latest reachable head after in-flight upload", func(s progressSave) bool {
+		return workersEqual(s.meta.Workers, []p.ProgressWorker{want})
+	})
+	last := saves[len(saves)-1]
+	assertProgressMeta(t, last, f.base, f.base, "", f.digest, []p.ProgressWorker{want})
+	if f.sink.maxConcurrent() != 1 {
+		t.Fatalf("progress saves overlapped: maxActive %d, want serial", f.sink.maxConcurrent())
+	}
+	for _, s := range saves {
+		if hasWorkerHead(s.meta, "w", 1, head2) {
+			t.Fatalf("intermediate reachable head %s was uploaded instead of collapsing to %s: %+v", head2, head3, s.meta)
+		}
+	}
+
+	count := len(saves)
+	f.tm.observeWorkerTool(ctx, m)
+	progressWaitNoMoreSaves(t, f.sink, count)
+}
+
+// TestWorkerProgressUploadFailureKeepsConfirmedAndTaskError: a failed upload
+// keeps the earlier confirmed version, preserves the Worker task's original
+// failure, reports a bounded redacted phase+cause diagnostic, and the next
+// observation resends the locally committed head.
+func TestWorkerProgressUploadFailureKeepsConfirmedAndTaskError(t *testing.T) {
+	f := newProgressLifecycle(t)
+	ctx := t.Context()
+	const secret = "ghp_FailSecret999"
+	marker := filepath.Join(f.bin, "failure.marker")
+	release := filepath.Join(f.bin, "failure.release")
+	t.Cleanup(func() { _ = os.WriteFile(release, []byte("cleanup\n"), 0o644) })
+	pre := fmt.Sprintf(`case $n in
+1) echo one > w.txt; git add w.txt && git commit -qm one ;;
+2) echo two > w2.txt; git add w2.txt && git commit -qm two; touch %q
+   i=0; while [ ! -e %q ] && [ $i -lt 600 ]; do sleep 0.025; i=$((i+1)); done
+   [ -e %q ] || exit 9
+   echo TASKERR >&2; exit 7 ;;
+esac`, marker, release, release)
+	m := f.dispatchWorker("w", pre, []string{doneLine("first slice"), doneLine("second slice")})
+
+	res1 := f.tm.workerTurn(ctx, m, f.base, nil)
+	if res1.err != nil {
+		t.Fatalf("round 1: %v", res1.err)
 	}
 	head1 := wtHeadSHA(t, m)
-	tm.observeWorkerTool(ctx, m)
-	assertWorkerSnapshot(t, progressWaitSaves(t, sink, 1)[0], base, digest, head1)
+	if f.tm.finishWorker(ctx, res1) {
+		t.Fatal("finishWorker round 1 unexpectedly scheduled a follow-up")
+	}
+	first := f.worker("w", 1, f.base, head1, true)
+	saves := progressWaitLatest(t, f.sink, "round 1 confirmed", func(s progressSave) bool {
+		return workersEqual(s.meta.Workers, []p.ProgressWorker{first})
+	})
+	assertProgressMeta(t, saves[len(saves)-1], f.base, f.base, "", f.digest, []p.ProgressWorker{first})
 
-	// Every later upload fails the way a remote would.
-	sink.onSave = func(_ context.Context, _ string, _ protocol.ProgressCommitMeta, _ string) error {
+	var failUpload atomic.Bool
+	failUpload.Store(true)
+	f.sink.onSave = func(_ context.Context, _ string, _ p.ProgressCommitMeta, _ string) error {
+		if !failUpload.Load() {
+			return nil
+		}
 		return errors.New("pre-receive hook declined: token=" + secret + " rejected push")
 	}
 
-	res = tm.workerTurn(ctx, m, base, nil)
-	if res.err != nil {
-		t.Fatalf("upload failure masked the task result: %v", res.err)
+	// Deliver a second round on the same clone. It commits head2, then waits
+	// before failing the Worker task so the committed head can be observed
+	// through the real running-round entry while the upload fails.
+	if resumed, err := f.tm.deliver(ctx, "lead", "w", "second slice"); err != nil || !resumed {
+		t.Fatalf("deliver second round: resumed=%v err=%v", resumed, err)
 	}
-	if res.summary != "second slice" {
-		t.Fatalf("task summary disturbed by the upload failure: %+v", res)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("second round did not commit and reach the marker")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	head2 := wtHeadSHA(t, m)
+	if head2 == head1 {
+		t.Fatal("failed second round produced no committed head")
+	}
+	wantSecond := f.worker("w", 2, head1, head2, false)
 
-	// The locally committed head is not confirmed: observation resends it.
-	tm.observeWorkerTool(ctx, m)
-	saves := progressWaitSaves(t, sink, 2)
-	assertWorkerSnapshot(t, saves[1], base, digest, head2)
+	// Observe the locally committed head while the round is active under
+	// the failing saver.
+	f.tm.observeWorkerTool(ctx, m)
+	saves = progressWaitLatest(t, f.sink, "failed upload attempt for head2", func(s progressSave) bool {
+		return workersEqual(s.meta.Workers, []p.ProgressWorker{first, wantSecond})
+	})
+	failedAttempts := 0
+	for _, s := range saves {
+		if workersEqual(s.meta.Workers, []p.ProgressWorker{first, wantSecond}) {
+			failedAttempts++
+		}
+	}
+	if failedAttempts == 0 {
+		t.Fatal("no upload attempt for the locally committed head2")
+	}
 
-	// A bounded, redacted diagnostic reports the failure phase and cause.
-	texts := progressWaitNote(t, sink, "progress")
+	// A bounded, redacted phase+cause diagnostic reports the upload failure.
+	texts := progressWaitNote(t, f.sink, "pre-receive")
 	var notes []string
 	for _, txt := range texts {
-		if strings.HasPrefix(txt, "note: ") && strings.Contains(txt, "progress") {
+		if strings.HasPrefix(txt, "note: ") && strings.Contains(txt, "progress") && strings.Contains(txt, "pre-receive") {
 			notes = append(notes, txt)
 		}
 	}
 	if len(notes) == 0 {
-		t.Fatalf("no upload-failure diagnostic:\n%s", strings.Join(texts, "\n"))
+		t.Fatalf("no worker progress upload-failure diagnostic:\n%s", strings.Join(texts, "\n"))
 	}
 	for _, txt := range notes {
 		if strings.Contains(txt, secret) {
@@ -482,6 +887,48 @@ esac`,
 		}
 		if !strings.Contains(txt, "pre-receive") {
 			t.Fatalf("diagnostic lost the failure cause: %s", txt)
+		}
+	}
+
+	// Local committed and server confirmed stay distinct: after the saver
+	// recovers, the next observation while the round is still active
+	// resends the same head2 snapshot.
+	beforeResend := len(f.sink.savesSnapshot())
+	failUpload.Store(false)
+	f.tm.observeWorkerTool(ctx, m)
+	saves = progressWait(t, f.sink, "resend after recovered upload", func(ss []progressSave) bool {
+		if len(ss) <= beforeResend {
+			return false
+		}
+		last := ss[len(ss)-1]
+		return workersEqual(last.meta.Workers, []p.ProgressWorker{first, wantSecond})
+	})
+	last := saves[len(saves)-1]
+	assertProgressMeta(t, last, f.base, f.base, "", f.digest, []p.ProgressWorker{first, wantSecond})
+	resendSaves := 0
+	for _, s := range saves {
+		if workersEqual(s.meta.Workers, []p.ProgressWorker{first, wantSecond}) {
+			resendSaves++
+		}
+	}
+	if resendSaves <= failedAttempts {
+		t.Fatalf("recovered observation did not resend head2: attempts %d -> %d", failedAttempts, resendSaves)
+	}
+
+	// Let the Worker task fail with its own error; the upload failure and
+	// its diagnostic never mask the original task failure.
+	if err := os.WriteFile(release, []byte("go\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	texts = progressWaitNote(t, f.sink, "worker w failed:")
+	if !slices.ContainsFunc(texts, func(txt string) bool {
+		return strings.HasPrefix(txt, "note: worker w failed:") && strings.Contains(txt, "TASKERR")
+	}) {
+		t.Fatalf("upload failure masked the original task error:\n%s", strings.Join(texts, "\n"))
+	}
+	for _, txt := range progressEventTexts(t, f.sink) {
+		if strings.HasPrefix(txt, "note: worker w failed:") && strings.Contains(txt, secret) {
+			t.Fatalf("task failure diagnostic leaked the upload secret: %s", txt)
 		}
 	}
 }
