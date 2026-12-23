@@ -48,11 +48,13 @@ type storageDirFact struct {
 
 // serverStorageScope is one finished server-side collection.
 type serverStorageScope struct {
-	At         time.Time        `json:"at"`
-	Stale      bool             `json:"stale"`
-	TotalBytes int64            `json:"total_bytes"`
-	State      string           `json:"state"`
-	Dirs       []storageDirFact `json:"dirs"`
+	At         time.Time             `json:"at"`
+	Stale      bool                  `json:"stale"`
+	TotalBytes int64                 `json:"total_bytes"`
+	State      string                `json:"state"`
+	Dirs       []storageDirFact      `json:"dirs"`
+	Inventory  *storageInventoryView `json:"-"`
+	Failures   []storageFailureView  `json:"-"`
 	// LocalLogAllocatedBytes belongs to this completed snapshot at At.
 	// Nil means no complete physical reading. A measured zero is valid.
 	// The collector publishes it once and trend consumers read it as immutable.
@@ -285,7 +287,11 @@ func (s *Server) RunStorageCollector(ctx context.Context, configFile string) {
 		interval = 10 * time.Minute
 	}
 	sample := func() {
-		s.setServerStorage(collectServerStorage(s.storageRoots(install)))
+		snapshot := s.collectDetailedStorage(ctx, install)
+		if ctx.Err() != nil {
+			return
+		}
+		s.setServerStorage(snapshot)
 		s.recordStorageTrend()
 	}
 	timer := time.NewTimer(first)

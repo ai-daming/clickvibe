@@ -58,7 +58,8 @@ func (s *Server) ensureCleanupDir() error {
 
 // saveCleanupRun upserts one batch execution record by its batch id,
 // keeping a bounded history so an old run never grows the server forever.
-func (s *Server) saveCleanupRun(run p.CleanupBatch) error {
+func (s *Server) saveCleanupRun(run p.CleanupBatch) (saveErr error) {
+	defer func() { s.noteCleanupPersistence(saveErr, []p.CleanupBatch{run}) }()
 	if err := s.ensureCleanupDir(); err != nil {
 		return err
 	}
@@ -66,19 +67,9 @@ func (s *Server) saveCleanupRun(run p.CleanupBatch) error {
 	if err != nil {
 		return err
 	}
-	found := false
-	for i := range hist.Runs {
-		if hist.Runs[i].Batch == run.Batch {
-			hist.Runs[i] = run
-			found = true
-			break
-		}
-	}
-	if !found {
-		hist.Runs = append(hist.Runs, run)
-	}
-	if len(hist.Runs) > artifactCleanupMaxRun {
-		hist.Runs = hist.Runs[len(hist.Runs)-artifactCleanupMaxRun:]
+	hist.Runs, err = upsertCleanupHistory(hist.Runs, run, artifactCleanupMaxRun, s.recordStorageReclaim)
+	if err != nil {
+		return err
 	}
 	return s.atomicWrite(s.cleanupHistoryPath(run.Project, run.Issue), hist)
 }
@@ -215,7 +206,7 @@ func (s *Server) reconcileCleanupRun(run *p.CleanupBatch, later []p.CleanupBatch
 	}
 	run.Reconciled = true
 	run.State = "reconciled"
-	recomputeBatchReleased(run)
+	recomputeCleanupReleased(run)
 	for i := range run.Entries {
 		if run.Entries[i].Failure != "" {
 			run.Failure = run.Entries[i].Failure
@@ -242,21 +233,23 @@ func (s *Server) settleStartedRuns(project, issue string) error {
 	if err != nil {
 		return fmt.Errorf("settle previous cleanup records: %w", err)
 	}
-	changed := false
+	changed := []p.CleanupBatch{}
 	for i := range hist.Runs {
 		if hist.Runs[i].State == "started" && !hist.Runs[i].Reconciled {
 			if s.reconcileCleanupRun(&hist.Runs[i], hist.Runs[i+1:]) {
-				changed = true
+				changed = append(changed, hist.Runs[i])
 			}
 		}
 	}
-	if !changed {
+	if len(changed) == 0 {
 		return nil
 	}
-	if err := s.ensureCleanupDir(); err != nil {
-		return fmt.Errorf("settle previous cleanup records: %w", err)
+	err = s.ensureCleanupDir()
+	if err == nil {
+		err = s.atomicWrite(s.cleanupHistoryPath(project, issue), hist)
 	}
-	if err := s.atomicWrite(s.cleanupHistoryPath(project, issue), hist); err != nil {
+	s.noteCleanupPersistence(err, changed)
+	if err != nil {
 		return fmt.Errorf("settle previous cleanup records: %w", err)
 	}
 	return nil
@@ -295,21 +288,24 @@ func (s *Server) reconcileArtifactCleanup() error {
 			}
 			continue
 		}
-		changed := false
+		changed := []p.CleanupBatch{}
 		for i := range hist.Runs {
 			if hist.Runs[i].State == "started" && !hist.Runs[i].Reconciled {
-				s.reconcileCleanupRun(&hist.Runs[i], hist.Runs[i+1:])
-				changed = true
+				if s.reconcileCleanupRun(&hist.Runs[i], hist.Runs[i+1:]) {
+					changed = append(changed, hist.Runs[i])
+				}
 			}
 		}
-		if !changed {
+		if len(changed) == 0 {
 			continue
 		}
-		if err := s.ensureCleanupDir(); err == nil {
+		err = s.ensureCleanupDir()
+		if err == nil {
 			err = s.atomicWrite(path, hist)
-			if err != nil && firstErr == nil {
-				firstErr = err
-			}
+		}
+		s.noteCleanupPersistence(err, changed)
+		if err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
 	return firstErr
@@ -327,10 +323,14 @@ func (s *Server) executeArtifactPlan(plan artifactPlan, now time.Time) error {
 	run.Failure = ""
 	for i := range run.Entries {
 		run.Entries[i].ReleasedBytes = 0
+		if plan.actions[i].action == "" || plan.err != nil {
+			run.Entries[i].ReleasedAllocatedBytes = new(int64)
+		}
 	}
 	if plan.err != nil {
 		run.State = "failed"
 		run.Failure = Safe(plan.err)
+		recomputeCleanupReleased(&run)
 		if err := s.saveCleanupRun(run); err != nil {
 			return fmt.Errorf("%v; recording cleanup failure: %w", Safe(plan.err), err)
 		}
@@ -344,7 +344,10 @@ func (s *Server) executeArtifactPlan(plan artifactPlan, now time.Time) error {
 		e := &run.Entries[idx]
 		e.Failure = Safe(err)
 		e.Action = ""
-		recomputeBatchReleased(&run)
+		for i := idx + 1; i < len(run.Entries); i++ {
+			run.Entries[i].ReleasedAllocatedBytes = new(int64)
+		}
+		recomputeCleanupReleased(&run)
 		run.State = "failed"
 		run.Failure = Safe(err)
 		if serr := s.saveCleanupRun(run); serr != nil {
@@ -361,11 +364,13 @@ func (s *Server) executeArtifactPlan(plan artifactPlan, now time.Time) error {
 		digest := act.digest
 		unlock, err := holdReflock(adir)
 		if err != nil {
+			entry.ReleasedAllocatedBytes = new(int64)
 			return fail(i, fmt.Errorf("artifact %s protection: %w", digest, err))
 		}
 		pending, perr := hasArtifactPendingLocked(adir, digest)
 		if perr != nil {
 			unlock.Close()
+			entry.ReleasedAllocatedBytes = new(int64)
 			return fail(i, fmt.Errorf("artifact %s pending check: %w", digest, perr))
 		}
 		if pending {
@@ -374,7 +379,8 @@ func (s *Server) executeArtifactPlan(plan artifactPlan, now time.Time) error {
 			entry.Action = ""
 			entry.Reclaimable = false
 			entry.EligibleAt = nil
-			recomputeBatchReleased(&run)
+			entry.ReleasedAllocatedBytes = new(int64)
+			recomputeCleanupReleased(&run)
 			if err := s.saveCleanupRun(run); err != nil {
 				return fmt.Errorf("recording cleanup state: %w", err)
 			}
@@ -387,7 +393,8 @@ func (s *Server) executeArtifactPlan(plan artifactPlan, now time.Time) error {
 			entry.Reclaimable = false
 			entry.EligibleAt = nil
 			entry.Failure = ""
-			recomputeBatchReleased(&run)
+			entry.ReleasedAllocatedBytes = new(int64)
+			recomputeCleanupReleased(&run)
 			if err := s.saveCleanupRun(run); err != nil {
 				return fmt.Errorf("recording cleanup state: %w", err)
 			}
@@ -395,6 +402,8 @@ func (s *Server) executeArtifactPlan(plan artifactPlan, now time.Time) error {
 		}
 		entry.Failure = ""
 		before := digestFileBytes(adir, digest)
+		paths := artifactAllocationFootprint(adir, digest)
+		allocation := observeAllocation(paths)
 		switch act.action {
 		case "compress":
 			err = s.compressOne(adir, digest)
@@ -402,6 +411,8 @@ func (s *Server) executeArtifactPlan(plan artifactPlan, now time.Time) error {
 			err = s.reclaimOne(adir, filepath.Join(adir, digest), digest, act.category)
 		}
 		after := digestFileBytes(adir, digest)
+		entry.ReleasedAllocatedBytes = allocation.released(paths)
+		allocation.close()
 		unlock.Close()
 		if err != nil {
 			if before > after {
@@ -415,14 +426,14 @@ func (s *Server) executeArtifactPlan(plan artifactPlan, now time.Time) error {
 		}
 		entry.Action = ""
 		entry.Reclaimable = false
-		recomputeBatchReleased(&run)
+		recomputeCleanupReleased(&run)
 		if err := s.saveCleanupRun(run); err != nil {
 			return fmt.Errorf("recording cleanup result: %w", err)
 		}
 	}
 	run.State = "completed"
 	run.Failure = ""
-	recomputeBatchReleased(&run)
+	recomputeCleanupReleased(&run)
 	if err := s.saveCleanupRun(run); err != nil {
 		return fmt.Errorf("recording cleanup completion: %w", err)
 	}
