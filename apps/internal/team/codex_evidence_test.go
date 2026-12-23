@@ -220,6 +220,23 @@ func TestCodexCommandEchoedStderrTailScenarios(t *testing.T) {
 		}
 	})
 
+	t.Run("full window whose complete echo block sits behind startup logs does not wait", func(t *testing.T) {
+		// Issue #806: a full 8 KiB tail window can cut inside the startup logs,
+		// leaving the complete echoed block entirely inside the window. The
+		// whole-block match must run first there too, so the echoed timeout is
+		// removed and only the nonfatal warning remains.
+		cause := "ERROR: workspace routing discovery timed out"
+		prompt := "context\n" + cause + "\nend\n"
+		suffix := strings.Repeat("startup\n", textBound/8) + "user\n" + prompt + "WARN codex_skills_extension: Operation not permitted\n"
+		err := run(t, prompt, suffix)
+		if mf, ok := modelFailureOf(err); ok && (mf.Waitable() || mf.ShouldFailover()) {
+			t.Fatalf("echoed timeout behind startup logs must not wait or fail over: %+v", mf)
+		}
+		if msg := diagnosticShape(t, err); strings.Contains(msg, "timed out") {
+			t.Fatalf("diagnostic kept the echoed timeout as a cause: %q", msg)
+		}
+	})
+
 	// Issue #806 reverse misjudgments: the echoed prompt block carries the
 	// timeout wording, and the same wording appears alone as a real error.
 	// Both real-tail regressions below run a prompt whose echo block alone

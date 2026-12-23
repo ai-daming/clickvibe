@@ -205,26 +205,34 @@ func classifyCommandFailure(argv, rawArgv []string, err error, stderrTail []byte
 
 // stripStdinEcho removes the block that the CLI echoed back from the prompt
 // it was given. codex exec writes the whole prompt to stderr as one block
-// before its own records, so when the stderr text starts at the stream's
-// first byte the echo is recognizable as a complete contiguous run of
-// stderr lines equal, in order and byte for byte, to the prompt's lines —
-// blank lines included. No prompt line may sync on its own: a stderr line
-// that merely repeats prompt wording — including the real terminal error
-// repeating what the task mentioned — is kept, because the full prompt
-// block is absent.
+// before its own records, so the echo is recognizable as a complete
+// contiguous run of stderr lines equal, in order and byte for byte, to the
+// prompt's lines — blank lines included — and that whole-block match runs
+// first in every window, full or short. No prompt line may sync on its own:
+// a stderr line that merely repeats prompt wording — including the real
+// terminal error repeating what the task mentioned — is kept, because the
+// full prompt block is absent.
 // The caller passes the stderr tail only, so the process error line never
-// participates in the removal. A window that fills the whole bound was
-// truncated: it then begins somewhere inside the echoed block, and the echo
-// survives in it only as the longest suffix of the prompt that the window
-// replays from its very first byte. That one contiguous overlap is removed
-// whether the cut fell mid-line or on a line boundary; nothing past it is
-// matched and no residual line is ever inferred.
+// participates in the removal. Only when the whole block is absent and the
+// window fills the whole bound — so the tail was truncated and may begin
+// somewhere inside the echoed block — does the longest suffix of the prompt
+// that the window replays from its very first byte count as the echo. That
+// one contiguous overlap is removed whether the cut fell mid-line or on a
+// line boundary; nothing past it is matched and no residual line is ever
+// inferred.
 func stripStdinEcho(stdin, text string) string {
 	if strings.TrimSpace(stdin) == "" || text == "" {
 		return text
 	}
 	echo := strings.TrimSuffix(stdin, "\n")
 	echoLines := strings.Split(echo, "\n")
+	lines := strings.Split(text, "\n")
+	if i := indexEchoBlock(echoLines, lines); i >= 0 {
+		kept := make([]string, 0, len(lines))
+		kept = append(kept, lines[:i]...)
+		kept = append(kept, lines[i+len(echoLines):]...)
+		return strings.Join(kept, "\n")
+	}
 	if len(text) >= textBound {
 		n := min(len(echo), len(text))
 		for l := n; l > 0; l-- {
@@ -232,14 +240,6 @@ func stripStdinEcho(stdin, text string) string {
 				return text[l:]
 			}
 		}
-		return text
-	}
-	lines := strings.Split(text, "\n")
-	if i := indexEchoBlock(echoLines, lines); i >= 0 {
-		kept := make([]string, 0, len(lines))
-		kept = append(kept, lines[:i]...)
-		kept = append(kept, lines[i+len(echoLines):]...)
-		return strings.Join(kept, "\n")
 	}
 	return strings.Join(lines, "\n")
 }
