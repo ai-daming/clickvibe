@@ -30,6 +30,8 @@ const (
 	StorageTeamDiagnostics = "team_diagnostics"
 	StorageGoBuildCache    = "go_build_cache"
 	StorageRuntimeOther    = "runtime_other"
+	StorageGitCache        = "git_cache"
+	StorageGitCacheLabel   = "Git repository cache"
 )
 
 // A StorageEntry is one bounded fact about one directory class. The label
