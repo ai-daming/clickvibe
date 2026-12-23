@@ -1,7 +1,9 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiGet, apiPost } from '../../api/client'
 import type { LogAttachmentView, LogEventView, LogsResponse } from '../../api/types'
 import CollabView from '../CollabView'
+import LogList from './LogList'
+import { locateToLogFilters } from './locate'
 import type { OpsViewProps } from './contracts'
 
 // 原始日志 view (issue #628): GET /api/logs with the project / issue /
@@ -13,6 +15,12 @@ import type { OpsViewProps } from './contracts'
 // redacted-error contract; the export download issues its own no-store
 // fetch because the payload is NDJSON, not JSON. All rendering goes
 // through React text nodes — no raw HTML injection anywhere.
+//
+// Issue #646 wave 1: the row rendering moved into the shared LogList so
+// the usage / per-issue drill-down views reuse the same list, and this
+// view accepts `initialLocate` (from another entry via the shell) plus
+// `onLocate` to emit drill-downs. Drill-down replaces the parameters of
+// this single top-level list — rows never nest another list.
 
 /** The text filters this view exposes on top of the shared project filter. */
 interface LogFilters {
@@ -53,8 +61,18 @@ function buildQuery(project: string, f: LogFilters): string {
   return v.toString()
 }
 
-export default function OpsLogs({ projects, project, onProjectChange, onOpenIssue }: OpsViewProps) {
-  const [filters, setFilters] = useState<LogFilters>(EMPTY_FILTERS)
+export default function OpsLogs({
+  projects,
+  project,
+  onProjectChange,
+  onOpenIssue,
+  onLocate,
+  initialLocate,
+}: OpsViewProps) {
+  const [filters, setFilters] = useState<LogFilters>(() => ({
+    ...EMPTY_FILTERS,
+    ...locateToLogFilters(initialLocate ?? {}),
+  }))
   const [query, setQuery] = useState<string | null>(null)
   const [events, setEvents] = useState<LogEventView[]>([])
   const [error, setError] = useState<string | null>(null)
@@ -63,6 +81,17 @@ export default function OpsLogs({ projects, project, onProjectChange, onOpenIssu
   const [pinBanner, setPinBanner] = useState<{ ok: boolean; text: string } | null>(null)
   const [collab, setCollab] = useState<{ project: string; issue: string } | null>(null)
   const gen = useRef(0)
+
+  // A locate handed in by another entry (global logs / single issue /
+  // usage) pre-fills the filters; run one search on mount for it.
+  const located = useRef(initialLocate ?? null)
+  useEffect(() => {
+    if (located.current) {
+      located.current = null
+      void search()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   const setFilter = (key: keyof LogFilters) => (raw: string) =>
     setFilters((f) => ({ ...f, [key]: raw }))
@@ -280,75 +309,24 @@ export default function OpsLogs({ projects, project, onProjectChange, onOpenIssu
         <p className="text-sm text-inkMuted">没有符合条件的日志。</p>
       )}
 
-      <ol aria-label="日志列表" className="space-y-2">
-        {events.map((ev, i) => (
-          <LogRow key={ev.id || `${ev.time}-${i}`} ev={ev} index={i} onPin={pin} onOpenIssue={onOpenIssue} />
-        ))}
-      </ol>
+      <LogList
+        events={events}
+        onPin={pin}
+        onOpenIssue={onOpenIssue}
+        onLocate={
+          onLocate
+            ? (locate) => {
+                // Same-list drill-down stays in place; cross-view jumps go
+                // through the shell so no other log list is mounted here.
+                if (project && (!locate.project || locate.project === project)) {
+                  setFilters((f) => ({ ...f, ...locateToLogFilters(locate) }))
+                  void search()
+                }
+                onLocate({ view: 'logs', locate })
+              }
+            : undefined
+        }
+      />
     </section>
-  )
-}
-
-function LogRow({
-  ev,
-  index,
-  onPin,
-  onOpenIssue,
-}: {
-  ev: LogEventView
-  index: number
-  onPin: (ev: LogEventView, att: LogAttachmentView, index: number) => Promise<void>
-  onOpenIssue: (project: string, issue: string) => void
-}) {
-  const scope = [ev.project, ev.issue].filter(Boolean).join(' #')
-  return (
-    <li className="rounded-lg bg-surfaceRaised p-3 ring-1 ring-line">
-      <div className="flex flex-wrap items-center gap-2 text-xs text-inkMuted">
-        <span>{ev.time}</span>
-        <span className="rounded bg-surface px-1.5 py-0.5 font-mono">{ev.kind}</span>
-        <span>
-          {ev.agent}
-          {ev.role ? ` · ${ev.role}` : ''}
-        </span>
-        {scope && <span>{scope}</span>}
-        {ev.session && <span className="font-mono">{ev.session}</span>}
-        {ev.profile?.name && <span>档案：{ev.profile.name}</span>}
-        {ev.project && ev.issue && (
-          <button
-            type="button"
-            className="rounded border border-line px-2 py-0.5 hover:text-ink"
-            onClick={() => onOpenIssue(ev.project as string, ev.issue as string)}
-          >
-            打开工单
-          </button>
-        )}
-      </div>
-      <p className="mt-1 whitespace-pre-wrap break-words text-sm">{ev.text}</p>
-      {ev.text_omitted && (
-        <p className="mt-1 text-xs text-inkMuted">正文过长已截断，完整内容请导出后查看。</p>
-      )}
-      {ev.attachments && ev.attachments.length > 0 && (
-        <ul className="mt-2 space-y-1">
-          {ev.attachments.map((att) => (
-            <li key={att.digest} className="flex flex-wrap items-center gap-2 text-xs text-inkMuted">
-              <span className="font-mono">附件 {att.digest.slice(0, 12)}</span>
-              {att.kind && <span>{att.kind}</span>}
-              {att.status && <span>{att.status}</span>}
-              {att.pinned ? (
-                <span className="text-ink">已长期保留</span>
-              ) : (
-                <button
-                  type="button"
-                  className="rounded border border-line px-2 py-0.5 hover:text-ink"
-                  onClick={() => void onPin(ev, att, index)}
-                >
-                  置顶长期保留
-                </button>
-              )}
-            </li>
-          ))}
-        </ul>
-      )}
-    </li>
   )
 }

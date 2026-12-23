@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type ComponentType } from 'react'
 import { apiGet } from '../../api/client'
 import type { ProjectsResponse } from '../../api/types'
+import type { LogLocate, UsageLocate } from './locate'
 import {
   OPS_SUBVIEWS,
+  type OpsLocateTarget,
   type OpsSubview,
   type OpsViewProps,
 } from './contracts'
@@ -11,14 +13,17 @@ import OpsOverview from './OpsOverview'
 import OpsPosts from './OpsPosts'
 import OpsRuntime from './OpsRuntime'
 import OpsStorage from './OpsStorage'
+import OpsUsage from './OpsUsage'
 
 // OpsArea is the shell of the 运维与观察 half of the console. It owns the
 // sub-tab navigation and the shared project filter, fetches the project
 // list once for all subviews, and renders the designated subview
-// component. The five subviews are placeholders in this wave (issue #628
-// upstream split); their data wiring lands in the downstream waves, but
-// the props contract (OpsViewProps) and the workspace jump
-// (onOpenIssue) are already fixed here.
+// component. Issue #646 adds the cross-entry locate wiring: onLocate
+// resolves an OpsLocateTarget here — switching the subview and handing
+// the locate to the target view — so the global logs, single-issue
+// collab and usage entries stay mutually locatable without any of them
+// importing or nesting another. Props contract (OpsViewProps) and the
+// workspace jump (onOpenIssue) are fixed here.
 
 const VIEWS: Record<OpsSubview, ComponentType<OpsViewProps>> = {
   overview: OpsOverview,
@@ -26,6 +31,7 @@ const VIEWS: Record<OpsSubview, ComponentType<OpsViewProps>> = {
   posts: OpsPosts,
   logs: OpsLogs,
   storage: OpsStorage,
+  usage: OpsUsage,
 }
 
 export default function OpsArea({
@@ -36,6 +42,7 @@ export default function OpsArea({
   const [subview, setSubview] = useState<OpsSubview>('overview')
   const [projects, setProjects] = useState<string[]>([])
   const [project, setProject] = useState('')
+  const [locate, setLocate] = useState<LogLocate | UsageLocate | null>(null)
   const [error, setError] = useState<string | null>(null)
   const gen = useRef(0)
 
@@ -58,7 +65,24 @@ export default function OpsArea({
 
   const onProjectChange = useCallback((p: string) => setProject(p), [])
 
-  const props: OpsViewProps = { projects, project, onProjectChange, onOpenIssue }
+  // Single resolver of cross-entry locates: a collab target reuses the
+  // existing 协作复盘 entry (CollabView stays the single replay view), a
+  // logs or usage target switches the subview and delivers the locate.
+  // Views never import each other; recursion is structurally impossible.
+  const onLocate = useCallback((target: OpsLocateTarget) => {
+    if (target.view === 'collab') return // CollabView is opened inline by OpsLogs today
+    setLocate(target.locate)
+    setSubview(target.view)
+  }, [])
+
+  const props: OpsViewProps = {
+    projects,
+    project,
+    onProjectChange,
+    onOpenIssue,
+    onLocate,
+    initialLocate: locate,
+  }
   const View = VIEWS[subview]
 
   return (
@@ -87,7 +111,7 @@ export default function OpsArea({
         </div>
       )}
       <div className="mt-4">
-        <View {...props} />
+        <View key={locate ? JSON.stringify(locate) : 'no-locate'} {...props} />
       </div>
     </section>
   )
