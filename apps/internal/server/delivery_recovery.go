@@ -171,9 +171,26 @@ func (s *Server) confirmedEvidence(ctx context.Context, j p.Job, item p.Evidence
 		if json.Unmarshal([]byte(event.Text), &summary) != nil || summary.Version != 1 {
 			return fmt.Errorf("journal summary %s is unreadable", shortDigest(item.Event))
 		}
+		// An empty Files list describes a launch that archived nothing: it
+		// is not a proof of preservation. A reviewer launch's summary always
+		// names at least the model bodies its session produced, and every
+		// entry must be a well-formed original the store can re-check.
+		if len(summary.Files) == 0 {
+			return fmt.Errorf("journal summary %s names no archived files", shortDigest(item.Event))
+		}
 		for _, f := range summary.Files {
-			if _, err := openOriginalManifest(adir, f.Digest); err != nil {
+			if !p.ArtifactDigest(f.Digest) {
+				return fmt.Errorf("journal original of summary %s does not name a content digest", shortDigest(item.Event))
+			}
+			m, err := openOriginalManifest(adir, f.Digest)
+			if err != nil {
 				return fmt.Errorf("journal original %s of summary %s is not archived", shortDigest(f.Digest), shortDigest(item.Event))
+			}
+			if f.Size >= 0 && m.Size != f.Size {
+				return fmt.Errorf("journal original %s of summary %s holds %d bytes, the summary says %d", shortDigest(f.Digest), shortDigest(item.Event), m.Size, f.Size)
+			}
+			if err := confirmedOriginalSegments(adir, m); err != nil {
+				return fmt.Errorf("journal original %s of summary %s is not fully archived: %w", shortDigest(f.Digest), shortDigest(item.Event), err)
 			}
 		}
 		return nil
@@ -198,13 +215,31 @@ func (s *Server) confirmedEvidence(ctx context.Context, j p.Job, item p.Evidence
 				if event.Kind != "artifact" || item.Digest != "" && event.To != item.Digest {
 					return fmt.Errorf("archived event %s is not the artifact %s", shortDigest(item.Event), shortDigest(item.Digest))
 				}
+				// An event-only entry binds no digest of its own: the event's
+				// published content is the material, so the archive must
+				// actually hold it — an event that describes nothing is a gap.
+				if item.Digest == "" {
+					if err := verifyArchivedObject(adir, "artifact", event.To); err != nil {
+						return fmt.Errorf("artifact anchored by event %s is not archived: %v", shortDigest(item.Event), Safe(err))
+					}
+				}
 			}
+		} else if item.Kind == p.EvidenceKindArtifact && item.Digest == "" {
+			// An event-only artifact entry has no content digest to fall
+			// back on: the anchor event is the only proof the material was
+			// ever archived, so a missing anchor is a named gap, never a
+			// silent pass.
+			return fmt.Errorf("artifact anchored by event %s is not archived", shortDigest(item.Event))
 		}
 	}
 	switch item.Kind {
 	case p.OriginalKind:
-		if _, err := openOriginalManifest(adir, item.Digest); err != nil {
+		m, err := openOriginalManifest(adir, item.Digest)
+		if err != nil {
 			return fmt.Errorf("original %s is not archived", shortDigest(item.Digest))
+		}
+		if err := confirmedOriginalSegments(adir, m); err != nil {
+			return fmt.Errorf("original %s is not fully archived: %w", shortDigest(item.Digest), err)
 		}
 	case p.EvidenceKindArtifact:
 		if item.Digest != "" {
@@ -239,6 +274,15 @@ func (s *Server) verifyRecovery(ctx context.Context, j p.Job, d decision, r p.Re
 	if err != nil {
 		return fmt.Errorf("submission: the recovered approval no longer verifies: %w", err)
 	}
+	// The named gaps converge first: a still-missing item is the recovery's
+	// own refusal and keeps the approval alive for the next recovery —
+	// never a re-review, and never a delivery over missing evidence. Only
+	// a complete ledger reaches the archive re-check below, so the same
+	// items are not read twice.
+	if len(missing) > 0 {
+		return fmt.Errorf("submission: mandatory delivery evidence is still missing (%s); the approval stays valid but cannot deliver over named gaps",
+			evidenceNames(missing))
+	}
 	if err := s.verifyApprovalEvidence(ctx, j, rec); err != nil {
 		return err
 	}
@@ -250,10 +294,6 @@ func (s *Server) verifyRecovery(ctx context.Context, j p.Job, d decision, r p.Re
 	}
 	if (d.SpecDigest == j.Digest && r.Spec != d.Spec) || (d.SpecDigest != j.Digest && r.Spec != "") {
 		return errors.New("submission: reviewed plan changed")
-	}
-	if len(missing) > 0 {
-		return fmt.Errorf("submission: mandatory delivery evidence is still missing (%s); the approval stays valid but cannot deliver over named gaps",
-			evidenceNames(missing))
 	}
 	// Development progress saved after this claim is work the approval
 	// never judged. Progress the approval already covers — contained in the
@@ -275,6 +315,35 @@ func (s *Server) verifyRecovery(ctx context.Context, j p.Job, d decision, r p.Re
 	return nil
 }
 
+// confirmedOriginalSegments checks, cheaply and without decompressing,
+// that every segment a streamed original's manifest describes is actually
+// present on disk: a regular file per index, holding exactly the stored
+// byte count the manifest records. A manifest alone never proves the
+// original survived — a missing or truncated segment is a corrupt
+// original, a named gap, never a presumed preservation.
+func confirmedOriginalSegments(adir string, m p.OriginalManifest) error {
+	if len(m.Segments) == 0 {
+		return errors.New("the manifest describes no segments")
+	}
+	for _, seg := range m.Segments {
+		info, err := os.Lstat(filepath.Join(adir, p.OriginalsRoot, m.Digest, p.OriginalSegmentFile(seg.Index)))
+		if err != nil {
+			return fmt.Errorf("segment %d is missing", seg.Index)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("segment %d is not a regular file", seg.Index)
+		}
+		stored := seg.Stored
+		if m.Compression != p.OriginalCompressionZstd && stored == 0 {
+			stored = seg.Size
+		}
+		if info.Size() != stored {
+			return fmt.Errorf("segment %d holds %d stored bytes, the manifest says %d", seg.Index, info.Size(), stored)
+		}
+	}
+	return nil
+}
+
 // evidenceNames bounds a missing-evidence refusal to the entries' own
 // anchors: kind, digest and the single-line note, no event hashes.
 func evidenceNames(items []p.EvidenceItem) string {
@@ -285,23 +354,26 @@ func evidenceNames(items []p.EvidenceItem) string {
 	return strings.Join(parts, "; ")
 }
 
-// verifyApprovalEvidence re-checks the review-evidence entries a recorded
-// approval collected in its basis — each one a deterministic journal
-// summary whose Files originals must all be archived. Every path that
-// delivers on that approval runs it: the recovery reuse, the complete
-// receipt's resume and the fresh delivery of a newly recorded round. An
-// approval whose own review session is not fully archived yet cannot
-// deliver — the team waits for the spool drain, never a substitute proof.
+// verifyApprovalEvidence re-checks the mandatory-evidence entries a
+// recorded approval collected in its basis: a review entry is a
+// deterministic journal summary whose Files originals must all be
+// archived, an original or artifact entry must sit in the archive with
+// its content actually present. Every path that delivers on that approval
+// runs it: the recovery reuse, the complete receipt's resume and the
+// fresh delivery of a newly recorded round. No entry kind is skipped — an
+// approval whose own review session or whose named delivery material is
+// not fully archived yet cannot deliver — the team waits for the spool
+// drain, never a substitute proof.
 func (s *Server) verifyApprovalEvidence(ctx context.Context, j p.Job, rec p.Review) error {
 	if rec.Basis == nil {
 		return nil
 	}
 	for _, item := range rec.Basis.Pending {
-		if item.Kind != p.EvidenceKindReview {
-			continue
-		}
 		if err := s.confirmedEvidence(ctx, j, item); err != nil {
-			return fmt.Errorf("submission: the approval's review evidence is not fully archived yet (%s); wait for the spool drain before delivering", Safe(err))
+			if item.Kind == p.EvidenceKindReview {
+				return fmt.Errorf("submission: the approval's review evidence is not fully archived yet (%s); wait for the spool drain before delivering", Safe(err))
+			}
+			return fmt.Errorf("submission: the approval's evidence is not archived yet (%s)", Safe(err))
 		}
 	}
 	return nil
