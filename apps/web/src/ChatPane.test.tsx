@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ChatPane from './components/ChatPane'
 import SafeMarkdown from './components/SafeMarkdown'
@@ -179,7 +179,7 @@ describe('ChatPane: decision cards', () => {
 })
 
 describe('ChatPane: more menu', () => {
-  it('collects low-frequency engineering actions and never exposes partial delivery', async () => {
+  it('collects execution actions separately from the composer', async () => {
     const item = makeItem({ status: 'running' })
     const user = userEvent.setup()
     renderChat(makeConv({ issue_id: '42' }), item)
@@ -187,7 +187,7 @@ describe('ChatPane: more menu', () => {
     const menu = screen.getByRole('menu')
     expect(menu).toHaveTextContent('暂停')
     expect(menu).toHaveTextContent('取消工单')
-    expect(screen.queryByRole('menuitem', { name: '记录部分交付' })).not.toBeInTheDocument()
+    expect(within(menu).getByRole('menuitem', { name: '记录部分交付' })).toBeVisible()
   })
 })
 
