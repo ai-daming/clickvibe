@@ -264,6 +264,78 @@ it('opens a new discussion only after reading its snapshot and retries the read 
   expect(fetchMock.mock.calls.filter(([path]) => path === '/api/conversations/talk')).toHaveLength(1)
 })
 
+it.each([false, true])('keeps the second unsent message after a failed refresh (file=%s)', async (withFile) => {
+  const original = makeConv({ id: `stale-talk-${withFile}`, messages: [{ at: '', role: 'user', text: '原讨论' }] })
+  const detailPath = `/api/conversations/${original.id}`
+  const talkPath = '/api/conversations/talk'
+  const message = '请补充这个场景'
+  const firstFile = new File(['one'], 'report.txt')
+  const nextFile = new File(['two'], 'report.txt')
+  const recorded: ConvView = { ...original, messages: [...original.messages, {
+    role: 'user', at: '2026-12-24T00:00:00Z', text: message, request_id: 'server-first',
+    attachments: withFile ? [{ id: 'first', name: firstFile.name, size: firstFile.size, ref: `${detailPath}/materials/first` }] : [],
+  }] }
+  const read = vi.fn()
+    .mockResolvedValueOnce(jsonResponse(original))
+    .mockResolvedValueOnce(jsonResponse({}, 503))
+    .mockImplementation(() => jsonResponse(recorded))
+  const post = vi.fn()
+    .mockResolvedValueOnce(jsonResponse({ conversation_id: original.id }))
+    .mockRejectedValueOnce(new TypeError('offline'))
+    .mockImplementation(() => jsonResponse({ conversation_id: original.id }))
+  const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path === '/api/projects') return jsonResponse(projectsResponse())
+    if (path === '/api/conversations') return jsonResponse({ conversations: [original] })
+    if (path === '/api/items?project=demo') return jsonResponse({ items: [] })
+    if (path === detailPath) return read()
+    if (path === talkPath) return post(init?.body)
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  render(<Workspace />)
+  await user.click(await screen.findByRole('button', { name: /原讨论/ }))
+  const composer = await screen.findByRole('textbox', { name: '需求讨论输入框' })
+  const chat = within(screen.getByRole('region', { name: '对话' }))
+  const fill = (file: File) => {
+    fireEvent.change(composer, { target: { value: message } })
+    if (withFile) fireEvent.paste(composer, { clipboardData: { files: [file], items: [] } })
+  }
+  const send = () => user.click(chat.getByRole('button', { name: '发送' }))
+  fill(firstFile)
+  await send()
+  expect(await screen.findByRole('button', { name: '重试读取' })).toBeVisible()
+  expect(chat.queryByText(message)).not.toBeInTheDocument()
+  expect(composer).toHaveValue('')
+  fill(nextFile)
+  await send()
+  expect(await chat.findByRole('alert')).toHaveTextContent('结果未确认')
+  expect(chat.getByRole('button', { name: '发送' })).toBeDisabled()
+  await user.click(chat.getByRole('button', { name: '核对原操作' }))
+  expect(await chat.findByText(message, { selector: 'p' })).toBeVisible()
+  expect(composer).toHaveValue(message)
+  if (withFile) expect(chat.getByRole('button', { name: '移除 report.txt' })).toBeDisabled()
+  expect(chat.queryByText(/已在原会话核实消息与材料送达/)).not.toBeInTheDocument()
+  expect(chat.getByRole('button', { name: '发送' })).toBeDisabled()
+  await user.click(chat.getByRole('button', { name: '已核对，继续编辑' }))
+  expect(composer).toHaveValue(message)
+  expect(post).toHaveBeenCalledTimes(2)
+  if (withFile) expect(chat.getByRole('button', { name: '移除 report.txt' })).toBeEnabled()
+  await send()
+  await waitFor(() => expect(composer).toHaveValue(''))
+  expect(fetchMock.mock.calls.filter(([path]) => path === detailPath || path === talkPath).map(([path, init]) => [
+    init?.method ?? 'GET', path,
+  ])).toEqual([
+    ['GET', detailPath], ['POST', talkPath], ['GET', detailPath], ['POST', talkPath],
+    ['GET', detailPath], ['GET', detailPath], ['POST', talkPath], ['GET', detailPath],
+  ])
+  if (withFile) {
+    expect((post.mock.calls[0][0] as FormData).get('files')).toBe(firstFile)
+    expect((post.mock.calls[1][0] as FormData).get('files')).toBe(nextFile)
+    expect((post.mock.calls[2][0] as FormData).get('files')).toBe(nextFile)
+  }
+})
+
 describe('Workspace issue details', () => {
   const item = makeItem({
     blocked_by: ['demo#41', 'beta#42'],

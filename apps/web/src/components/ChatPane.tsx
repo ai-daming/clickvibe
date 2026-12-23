@@ -9,7 +9,7 @@ import ApproveButton, { type ApprovalProps } from './ApproveButton'
 import ChatHeader from './ChatHeader'
 import ChatTimeline from './ChatTimeline'
 import { scopedChatItem } from './chatIssueState'
-import { draftKey, pendingDraft, useIntakeOperation } from './intakeOperation'
+import { draftKey, pendingDraft, pendingTalk, useIntakeOperation } from './intakeOperation'
 import type { OpsLocateTarget } from './ops/contracts'
 
 export { devDividerApplies, devDividerIndex } from './ChatTimeline'
@@ -57,8 +57,11 @@ const ACTION_LABELS: Record<string, string> = {
 
 function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeoutMs, onLocate, ...approval }: Props) {
   const { actionBusy, onActionBusyChange, onConflict, onRefresh } = approval
-  const [text, setText] = useState('')
-  const [atts, setAtts] = useState<AttachmentSet>({ files: [], refs: [] })
+  const [text, setText] = useState(() => pendingTalk(conv)?.text ?? '')
+  const [atts, setAtts] = useState<AttachmentSet>(() => {
+    const talk = pendingTalk(conv)
+    return { files: talk?.files.map((file) => ({ file })) ?? [], refs: talk?.refs ?? [] }
+  })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
@@ -141,13 +144,12 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
       return
     }
     if (!devMode) {
-      const sent = await intake.send(trimmed, files, validRefs, async () => {
+      await intake.send(text, files, atts.refs, async () => {
         const turn = await apiTalk<TalkTurn>({
           project: conv.project, conversation_id: conv.id, text: trimmed, attachments: validRefs,
         }, files, roundTimeoutMs)
         if (turn?.conversation_id !== conv.id) throw new Error('未收到原会话回执')
       })
-      if (sent) clearComposer()
       return
     }
     if (replying && !trimmed && !retryUpload) {
@@ -466,7 +468,7 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
                     if (original && original.kind !== 'talk') void intake.decide(original)
                   }}>重试原操作</button>
               )}
-              {intake.pending.state === 'review' && (
+              {!intake.running && intake.pending.state === 'review' && (
                 <button type="button" className="text-accent underline" onClick={intake.continueEditing}>已核对，继续编辑</button>
               )}
             </div>
@@ -551,7 +553,10 @@ function DraftCard({ draft, locked, modelEnabled, onConfirm }: {
             {duplicates.map((duplicate) => (
               <li key={duplicate.id} className="flex flex-wrap items-baseline gap-x-2">
                 <span className="min-w-0 break-words">#{duplicate.id} {duplicate.title}</span>
-                <button type="button" disabled={locked} onClick={() => onConfirm(duplicate.id)}
+                <button type="button" disabled={locked} onClick={() => {
+                  setAcknowledged(false)
+                  onConfirm(duplicate.id)
+                }}
                   className="text-accent underline disabled:opacity-50">沿用已有单 #{duplicate.id}</button>
               </li>
             ))}

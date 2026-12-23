@@ -646,7 +646,7 @@ describe('#729 request identity across unknown outcomes', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
     await user.click(screen.getByRole('button', { name: '核对原操作' }))
-    expect(await screen.findByText(/原会话暂无可确认的送达记录/)).toBeVisible()
+    expect(await screen.findByText(/无法确认本次消息和材料是否送达/)).toBeVisible()
     expect(send).toBeDisabled()
     await user.click(send)
     expect(fetchMock).toHaveBeenCalledTimes(2)
