@@ -183,7 +183,7 @@ type Project struct {
 	WorkerProfiles    map[string]Profile `json:"worker_profiles,omitempty"`
 	Name              string             `json:"name"`
 	Kind              string             `json:"kind"`           // local or github
-	Path              string             `json:"path"`           // absolute path of an existing local checkout
+	Path              string             `json:"path,omitempty"` // Server checkout, omitted from execution jobs
 	Repo              string             `json:"repo,omitempty"` // GitHub owner/name
 	Base              string             `json:"base"`
 	Checks            [][]string         `json:"checks"`                   // argv, run on the candidate
@@ -288,9 +288,11 @@ type Job struct {
 	// lets a changed or re-formed team restore what previous reviewers
 	// found, on what basis, and what is still unresolved. It informs
 	// independent judgment; it never authorizes anything.
-	Rounds   []Review `json:"rounds,omitempty"`
-	Feedback string   `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
-	Board    bool     `json:"board"`
+	Rounds        []Review `json:"rounds,omitempty"`
+	Feedback      string   `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
+	Board         bool     `json:"board"`
+	LocalRepo     string   `json:"-"` // Runner-only repository for this claim.
+	BranchMissing bool     `json:"-"` // Server-only: Head came from a PR with no local task ref.
 }
 
 // Handoff carries one finished delivery round's facts to the next claim.
