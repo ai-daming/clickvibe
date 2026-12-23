@@ -18,7 +18,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"syscall"
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -49,20 +48,20 @@ func sweepResidue(dir, label string, now time.Time, grace time.Duration, note fu
 		return
 	}
 	spool := filepath.Join(dir, "spool.lock")
-	f, err := os.OpenFile(spool, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	f, err := openSlotFile(spool, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
-		if !errors.Is(err, os.ErrExist) {
+		if !errors.Is(err, os.ErrExist) && !slotOpenBusy(err) {
 			note(sweepNote(dir, label, "spool lock of %s: %v", label, err))
 		}
 		return // ErrExist: another reclaimer just created it and may hold it
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := trySlotLock(f); err != nil {
 		// Never remove the lock here: another process may hold it right now.
 		f.Close()
 		return
 	}
 	freedN, measured := treeSize(dir)
-	if err := reclaimClaim(dir, remove); err != nil {
+	if err := reclaimClaim(dir, remove, f); err != nil {
 		f.Close()
 		// A failed cleanup is a real failed reclamation: the round's
 		// failure fact carries the bounded, redacted line.
@@ -82,7 +81,7 @@ func sweepResidue(dir, label string, now time.Time, grace time.Duration, note fu
 // and the claim directory are unlinked only once every child is gone. A
 // removal failure therefore never leaves the tree without its lock — the
 // next sweep retries through the normal mechanism.
-func reclaimClaim(dir string, remove func(string) error) error {
+func reclaimClaim(dir string, remove func(string) error, lock *os.File) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
@@ -95,10 +94,7 @@ func reclaimClaim(dir string, remove func(string) error) error {
 			return err
 		}
 	}
-	if err := os.Remove(filepath.Join(dir, "spool.lock")); err != nil {
-		return err
-	}
-	return os.Remove(dir)
+	return removeClaimDirectory(dir, lock)
 }
 
 // removeTree removes one child tree of a claim under its spool lock. The
@@ -157,7 +153,7 @@ func validateResidue(dir string) bool {
 	// The residue is only ever the current user's own dead claim; a root
 	// owned by anyone else — another account, or root itself — is foreign
 	// state and is rejected before anything else is even looked at.
-	if rootSt.Uid != uint32(os.Geteuid()) {
+	if !residueUser(dir, rootSt) {
 		return false
 	}
 	entries, err := os.ReadDir(dir)
@@ -205,7 +201,7 @@ func validateResidue(dir string) bool {
 // with no symlinks and no multiply-linked files, and at least one version
 // directory in the cache directly holds a go.mod — an old module without
 // one is fine, a whole cache without any evidence is not.
-func readOnlyCache(cache string, root *syscall.Stat_t) bool {
+func readOnlyCache(cache string, root *residueInfo) bool {
 	st, err := lstatDir(cache)
 	if err != nil || !sameOwnerDev(st, root) {
 		return false
@@ -218,7 +214,7 @@ func readOnlyCache(cache string, root *syscall.Stat_t) bool {
 // whether some version directory below it directly holds a go.mod.
 // inModule says regular files may live at this level — only inside a
 // module version directory.
-func checkCacheDir(dir string, root *syscall.Stat_t, inModule bool) (evidence, ok bool) {
+func checkCacheDir(dir string, root *residueInfo, inModule bool) (evidence, ok bool) {
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) == 0 {
 		return false, false // an empty path is no cache, no module, nothing
@@ -232,7 +228,7 @@ func checkCacheDir(dir string, root *syscall.Stat_t, inModule bool) (evidence, o
 		if !fi.Mode().IsRegular() && !fi.Mode().IsDir() {
 			return false, false // symlink or other foreign kind
 		}
-		s, okStat := fi.Sys().(*syscall.Stat_t)
+		s, okStat := residueIdentity(path, fi)
 		if !okStat || !sameOwnerDev(s, root) {
 			return false, false // foreign owner or device
 		}
@@ -287,22 +283,16 @@ func checkCacheDir(dir string, root *syscall.Stat_t, inModule bool) (evidence, o
 }
 
 // lstatDir lstats path and requires a directory, returning its stat.
-func lstatDir(path string) (*syscall.Stat_t, error) {
+func lstatDir(path string) (*residueInfo, error) {
 	fi, err := os.Lstat(path)
 	if err != nil || !fi.IsDir() {
 		return nil, errors.New("not a directory")
 	}
-	s, ok := fi.Sys().(*syscall.Stat_t)
+	s, ok := residueIdentity(path, fi)
 	if !ok {
 		return nil, errors.New("stat unsupported")
 	}
 	return s, nil
-}
-
-// sameOwnerDev reports whether two stats belong to the same owner on the
-// same device.
-func sameOwnerDev(a, b *syscall.Stat_t) bool {
-	return a.Uid == b.Uid && a.Dev == b.Dev
 }
 
 // grantTreeDirWrite adds owner write to every directory directly under
@@ -344,7 +334,7 @@ func grantOwnerWrite(path string, listed fs.DirEntry) error {
 	if !now.Mode().IsDir() || now.Mode().Perm()&0o200 != 0 {
 		return nil
 	}
-	if s, ok := now.Sys().(*syscall.Stat_t); !ok || s.Uid != uint32(os.Getuid()) {
+	if !canGrantDirWrite(f, now) {
 		return nil // never widen a directory this process does not own
 	}
 	return f.Chmod(now.Mode() | 0o200)

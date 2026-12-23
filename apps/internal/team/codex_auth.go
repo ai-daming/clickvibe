@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -233,10 +232,10 @@ func withCodexAuthLock(codexDir, fallbackLockDir string, fn func() error) error 
 		return fn()
 	}
 	defer f.Close()
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockStateFile(f); err != nil {
 		return fn()
 	}
-	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	defer unlockStateFile(f)
 	return fn()
 }
 

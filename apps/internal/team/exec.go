@@ -15,7 +15,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -397,19 +396,10 @@ func (b *boundedTail) bytes() []byte {
 }
 
 func newCommand(ctx context.Context, argv []string, dir string, env []string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd := commandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
 	cmd.Env = append(scrubEnv(), env...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil {
-			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		if cmd.Process != nil {
-			return cmd.Process.Kill()
-		}
-		return nil
-	}
+	configureProcessGroup(cmd)
 	cmd.WaitDelay = 2 * time.Second
 	return cmd
 }
@@ -444,7 +434,7 @@ func redactConfiguredEnvValues(s string) string {
 		if i <= 0 {
 			continue
 		}
-		k, v := kv[:i], kv[i+1:]
+		k, v := envKey(kv[:i]), kv[i+1:]
 		if v == "" || k == "CLICKVIBE_STEER" || k == "CV_STEER" {
 			continue
 		}
@@ -457,7 +447,7 @@ func redactConfiguredEnvValues(s string) string {
 
 // gitIsAncestor reports whether a is an ancestor of (or equal to) b.
 func gitIsAncestor(ctx context.Context, repo, a, b string) (bool, error) {
-	cmd := exec.CommandContext(ctx, "git", "-C", repo, "merge-base", "--is-ancestor", a, b)
+	cmd := commandContext(ctx, "git", "-C", repo, "merge-base", "--is-ancestor", a, b)
 	cmd.Env = scrubEnv()
 	err := cmd.Run()
 	if ee, ok := err.(*exec.ExitError); ok && ee.ExitCode() == 1 {
@@ -471,7 +461,7 @@ func gitIsAncestor(ctx context.Context, repo, a, b string) (bool, error) {
 
 // revParse resolves a ref to a SHA, or "" when it does not exist.
 func revParse(ctx context.Context, repo, ref string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", "-C", repo, "rev-parse", "-q", "--verify", ref)
+	cmd := commandContext(ctx, "git", "-C", repo, "rev-parse", "-q", "--verify", ref)
 	cmd.Env = scrubEnv()
 	out, err := cmd.Output()
 	if ee, ok := err.(*exec.ExitError); ok && ee.ExitCode() == 1 {
@@ -490,7 +480,7 @@ func scrubEnv() []string {
 		if i <= 0 {
 			continue
 		}
-		k := kv[:i]
+		k := envKey(kv[:i])
 		if strings.HasPrefix(k, "CV_") || strings.HasPrefix(k, "CLICKVIBE_") {
 			continue
 		}

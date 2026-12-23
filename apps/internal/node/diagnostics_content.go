@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
@@ -37,7 +36,7 @@ func validateTeamDiagnostics(dir string, deep bool) (int64, error) {
 		if err != nil {
 			return 0, err
 		}
-		if !fi.Mode().IsRegular() || !owned(fi) || !tempwrite.SameUser(fi) {
+		if !fi.Mode().IsRegular() || !owned(path, fi) || !tempwrite.SameUserAt(path, fi) {
 			return 0, errors.New("not a managed regular file")
 		}
 		if e.Name() != teamLogName {
@@ -71,7 +70,7 @@ func scanTeamLogContent(dir string) (hasFailure, unverifiable bool, err error) {
 			return false, true, errors.New("unrecognized entry")
 		}
 		path := filepath.Join(dir, e.Name())
-		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		f, err := openNoFollow(path)
 		if err != nil {
 			return false, true, err
 		}
@@ -170,7 +169,7 @@ func rawJSONString(raw json.RawMessage) string {
 // verifyTeamLogGzip reads one compressed history end to end, checking this
 // program's provenance marker and the gzip CRC before the sweep deletes it.
 func verifyTeamLogGzip(path string) error {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := openNoFollow(path)
 	if err != nil {
 		return err
 	}
