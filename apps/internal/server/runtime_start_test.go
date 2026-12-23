@@ -339,3 +339,81 @@ func TestProjectStartSettledZeroSecondIsUnproven(t *testing.T) {
 		t.Fatalf("settled token leaked as a run association: %+v", report.Runs)
 	}
 }
+
+// A CLI-only round with reliable time evidence strictly earlier than a
+// later re-claim's Team start proves execution ran before it: that Team
+// start stays its own round's fact and can never be the issue's first
+// start — the issue reads unproven, and the call's time never fills a
+// start instant. Evidence after the start, or no reliable evidence at all,
+// leaves the proven Team start the issue's first start.
+func TestProjectStartEarlierCliLaunchKeepsReclaimOutOfFirstStart(t *testing.T) {
+	cli := func(id, text string) p.Event {
+		return p.Event{ID: id, Agent: "w1", Role: "worker", Kind: p.JournalKind, Text: text}
+	}
+	start := startFact("ev-b", "sess-b", t0(20).Format(time.RFC3339Nano))
+
+	// The A-round launch provably ended at 14:00, before B's 14:20 start.
+	ended := `{"version":1,"session":"sess-a","member":"w1","role":"worker","launch":1,"attempt":1,"instance":"inst-1","cli":"codex","started_at":"2026-07-14T13:58:00Z","ended_at":"2026-07-14T14:00:00Z"}`
+	report := projectRuntimeStarts([]p.Event{cli("journal-a", ended), start}, &decision{}, nil, nil, t0(60))
+	if report.FirstStart != nil || report.StartMissing != p.StartMissingUnproven {
+		t.Fatalf("reclaim start impersonated the first start past earlier CLI calls: %+v %q", report.FirstStart, report.StartMissing)
+	}
+	if len(report.Runs) != 2 {
+		t.Fatalf("rounds: %+v", report.Runs)
+	}
+	bySess := map[string]p.RunFacts{report.Runs[0].Session: report.Runs[0], report.Runs[1].Session: report.Runs[1]}
+	if a := bySess["sess-a"]; a.Start != nil || a.StartMissing != p.StartMissingUnproven {
+		t.Fatalf("CLI-only round grew a start: %+v", a)
+	}
+	if b := bySess["sess-b"]; b.Start == nil || !b.Start.StartedAt.Equal(t0(20)) || b.Start.Kind != p.StartTeam {
+		t.Fatalf("B round lost its own proven start: %+v", b)
+	}
+
+	// A started time alone also proves the call existed before B's start,
+	// even when no ended time was recorded.
+	startedOnly := `{"version":1,"session":"sess-a","member":"w1","role":"worker","launch":1,"attempt":1,"instance":"inst-1","cli":"codex","started_at":"2026-07-14T14:10:00Z"}`
+	report = projectRuntimeStarts([]p.Event{cli("journal-a", startedOnly), start}, &decision{}, nil, nil, t0(60))
+	if report.FirstStart != nil || report.StartMissing != p.StartMissingUnproven {
+		t.Fatalf("earlier started call did not block the reclaim start: %+v %q", report.FirstStart, report.StartMissing)
+	}
+	// When a call began before B but ended after it, the started instant
+	// is still reliable evidence that execution preceded B's start.
+	crossing := `{"version":1,"session":"sess-a","member":"w1","role":"worker","launch":1,"attempt":1,"instance":"inst-1","cli":"codex","started_at":"2026-07-14T14:10:00Z","ended_at":"2026-07-14T14:30:00Z"}`
+	report = projectRuntimeStarts([]p.Event{cli("journal-a", crossing), start}, &decision{}, nil, nil, t0(60))
+	if report.FirstStart != nil || report.StartMissing != p.StartMissingUnproven {
+		t.Fatalf("earlier crossing call did not block the reclaim start: %+v %q", report.FirstStart, report.StartMissing)
+	}
+	// A launch whose only reliable instants lie after B's start does not
+	// disqualify it.
+	after := `{"version":1,"session":"sess-a","member":"w1","role":"worker","launch":1,"attempt":1,"instance":"inst-1","cli":"codex","started_at":"2026-07-14T14:25:00Z","ended_at":"2026-07-14T14:30:00Z"}`
+	report = projectRuntimeStarts([]p.Event{cli("journal-a", after), start}, &decision{}, nil, nil, t0(60))
+	if report.FirstStart == nil || !report.FirstStart.StartedAt.Equal(t0(20)) || report.StartMissing != "" {
+		t.Fatalf("later launch stripped the proven first start: %+v %q", report.FirstStart, report.StartMissing)
+	}
+	// Unparseable evidence is not reliable evidence.
+	broken := `{"version":1,"session":"sess-a","member":"w1","role":"worker","launch":1,"attempt":1,"instance":"inst-1","cli":"codex","ended_at":"nope"}`
+	report = projectRuntimeStarts([]p.Event{cli("journal-a", broken), start}, &decision{}, nil, nil, t0(60))
+	if report.FirstStart == nil || !report.FirstStart.StartedAt.Equal(t0(20)) || report.StartMissing != "" {
+		t.Fatalf("unreliable evidence stripped the proven first start: %+v %q", report.FirstStart, report.StartMissing)
+	}
+}
+
+// A null body or an empty object is no CLI launch fact: it proves no
+// execution and associates no round.
+func TestProjectStartEmptyJournalIsNotALaunch(t *testing.T) {
+	start := startFact("ev-b", "sess-b", t0(20).Format(time.RFC3339Nano))
+	for _, text := range []string{`null`, `{}`, `{"version":1}`} {
+		ev := p.Event{ID: "journal-empty", Session: "sess-ambient", Agent: "w1", Role: "worker", Kind: p.JournalKind, Text: text}
+		report := projectRuntimeStarts([]p.Event{ev}, &decision{}, nil, nil, t0(60))
+		if report.FirstStart != nil || report.StartMissing != p.StartMissingUnstarted || len(report.Runs) != 0 {
+			t.Fatalf("empty journal %q read as a launch: %+v", text, report)
+		}
+		// Beside a proven Team start an empty body neither adds a round
+		// nor disqualifies that start.
+		report = projectRuntimeStarts([]p.Event{ev, start}, &decision{}, nil, nil, t0(60))
+		if report.FirstStart == nil || !report.FirstStart.StartedAt.Equal(t0(20)) ||
+			report.StartMissing != "" || len(report.Runs) != 1 {
+			t.Fatalf("empty journal %q disturbed a proven start: %+v", text, report)
+		}
+	}
+}

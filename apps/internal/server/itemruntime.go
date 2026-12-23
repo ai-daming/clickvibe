@@ -17,6 +17,8 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"sort"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -154,12 +156,31 @@ func (s *Server) scanIssueEventsLocked(project, issue string) ([]p.Event, []erro
 	if have {
 		if archive.Project != project || archive.Issue != issue {
 			// The archive header names another scope despite its path:
-			// serve nothing from it instead of its foreign content.
+			// serve nothing from it instead of its foreign content — and
+			// say so: a silent drop would masquerade as an issue that
+			// never started when its facts live in that unreadable record.
+			detail := fmt.Errorf("archive header %s#%s does not match %s#%s",
+				archive.Project, archive.Issue, project, issue)
+			gaps = append(gaps, fmt.Errorf("工单归档范围不匹配: %s", Safe(detail)))
 			have = false
 			archive = issueArchive{}
 		} else {
 			events = append(events, archive.Events...)
 		}
+	}
+	// The list must agree with the detail view it shares these facts with:
+	// Logs orders one issue's merged record by a stable event-time sort,
+	// while the files here carry write order. Without the same sort, a
+	// retransmitted summary written out of order leaves "last summary per
+	// launch" reading the stale copy the list keeps and the newer copy the
+	// detail shows. Same stable sort, same unparseable-time placement
+	// (zero time, earliest) as Logs' keepNewest.
+	sortEvents := func() {
+		sort.SliceStable(events, func(a, b int) bool {
+			x, _ := time.Parse(time.RFC3339Nano, events[a].Time)
+			y, _ := time.Parse(time.RFC3339Nano, events[b].Time)
+			return x.Before(y)
+		})
 	}
 	var online []p.Event
 	var conflict error
@@ -185,11 +206,15 @@ func (s *Server) scanIssueEventsLocked(project, issue string) ([]p.Event, []erro
 	}); err != nil {
 		// Drop the partial online pass; the verified archive stays.
 		gaps = append(gaps, err)
+		sortEvents()
 		return events, gaps
 	}
 	if conflict != nil {
 		gaps = append(gaps, conflict)
+		sortEvents()
 		return events, gaps
 	}
-	return append(events, online...), gaps
+	events = append(events, online...)
+	sortEvents()
+	return events, gaps
 }

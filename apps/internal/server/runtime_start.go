@@ -36,7 +36,11 @@ import (
 //     be scanned). A valid archived CLI launch summary or a non-empty
 //     settled-round marker proves execution even at zero recorded seconds
 //     — neither ever fills a start instant, and the launch summary's own
-//     session stays its round association.
+//     session stays its round association. When such a launch-only round
+//     carries reliable time evidence strictly earlier than a later round's
+//     proven Team start, that start stays the later round's own fact and
+//     never becomes the issue's first start — the issue reads unproven,
+//     never a call-time start.
 //
 // The caller hands in events already scoped to the project+issue, the
 // issue's decision and live lease when available, and the bounded gaps its
@@ -46,20 +50,43 @@ import (
 
 // cliLaunchSession reports whether one already-scoped event is a valid
 // archived CLI launch summary (not a producer spool and not unparseable),
-// returning its proven session association when it carries one. It reads
+// returning its proven session association and its earliest reliable time
+// evidence (started or ended, whichever proves the launch existed first);
+// nil when neither is a proven instant. A null body or an empty object is
+// no launch fact: without any launch metadata it proves nothing. It reads
 // only the event body the caller already supplied — never the archive.
-func cliLaunchSession(ev p.Event) (string, bool) {
+func cliLaunchSession(ev p.Event) (string, *time.Time, bool) {
 	if ev.Kind != p.JournalKind || ev.Text == "" {
-		return "", false
+		return "", nil, false
 	}
 	var sum p.JournalSummary
 	if json.Unmarshal([]byte(ev.Text), &sum) != nil || sum.Kind != "" {
-		return "", false
+		return "", nil, false
 	}
-	if sum.Session != "" {
-		return sum.Session, true
+	if sum.Session == "" && sum.Member == "" && sum.Role == "" && sum.Instance == "" &&
+		sum.Delegation == 0 && sum.Launch == 0 && sum.Attempt == 0 &&
+		sum.CLI == "" && sum.Model == "" && sum.ArgvKey == "" && sum.NativeSource == "" &&
+		sum.StartedAt == "" && sum.EndedAt == "" && sum.Outcome == "" && sum.Cause == "" &&
+		len(sum.Files) == 0 && len(sum.Gaps) == 0 {
+		return "", nil, false
 	}
-	return ev.Session, true
+	var proof *time.Time
+	for _, raw := range []string{sum.StartedAt, sum.EndedAt} {
+		at, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil || at.IsZero() {
+			continue
+		}
+		at = at.UTC()
+		if proof == nil || at.Before(*proof) {
+			at := at
+			proof = &at
+		}
+	}
+	session := sum.Session
+	if session == "" {
+		session = ev.Session
+	}
+	return session, proof, true
 }
 
 // projectRuntimeStarts projects one issue's start and run-round facts.
@@ -82,6 +109,11 @@ func projectRuntimeStarts(events []p.Event, d *decision, l *lease, gaps []p.LogG
 		session  string
 		start    *p.FirstStart
 		startMis string
+		// cliProof is a CLI-only round's earliest reliable time evidence:
+		// the round provably existed by this instant. It never fills a
+		// start — it only proves execution preceded a later round's Team
+		// start when this instant lies before that start.
+		cliProof *time.Time
 	}
 	rounds := []*round{}
 	bySession := map[string]*round{}
@@ -144,8 +176,11 @@ func projectRuntimeStarts(events []p.Event, d *decision, l *lease, gaps []p.LogG
 	// after the Team-start/lease rounds, so a launch never changes which
 	// proven Team start is the issue's first start.
 	for _, ev := range events {
-		if session, ok := cliLaunchSession(ev); ok {
-			addRound(session)
+		if session, proof, ok := cliLaunchSession(ev); ok {
+			r := addRound(session)
+			if r.start == nil && proof != nil && (r.cliProof == nil || proof.Before(*r.cliProof)) {
+				r.cliProof = proof
+			}
 		}
 	}
 
@@ -194,6 +229,21 @@ func projectRuntimeStarts(events []p.Event, d *decision, l *lease, gaps []p.LogG
 		}
 		if first == nil || r.start.StartedAt.Before(first.StartedAt) {
 			first = r.start
+		}
+	}
+	// A CLI-only round with reliable time evidence strictly earlier than the
+	// earliest Team start proves execution ran before it without a proven
+	// start (any one provably earlier call is enough, so the round keeps its
+	// earliest evidence): that Team start stays its own round's fact in Runs
+	// and can never be the issue's first start — the issue reads unproven,
+	// and the call's time never fills the start instant. With the earliest
+	// start disqualified, no later one can qualify either.
+	if first != nil {
+		for _, r := range rounds {
+			if r.start == nil && r.cliProof != nil && r.cliProof.Before(first.StartedAt) {
+				first = nil
+				break
+			}
 		}
 	}
 	report.FirstStart = first

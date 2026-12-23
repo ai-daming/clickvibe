@@ -6,6 +6,7 @@ package server
 // number issues, partial read failures and missing-vs-zero usage distinct.
 
 import (
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -60,12 +61,12 @@ func itemUsageOriginal(t *testing.T, s *Server, project, issue string, ju p.Jour
 	return digest, int64(len(body))
 }
 
-func itemJournalSummary(t *testing.T, s *Server, key, eventID, session, member string, launch, attempt int, digest string, size int64) {
+func itemJournalSummary(t *testing.T, s *Server, key, eventID, session, member string, launch, attempt int, digest string, size int64, started time.Time) {
 	t.Helper()
 	sum, err := json.Marshal(p.JournalSummary{
 		Version: 1, Session: session, Member: member, Role: "worker",
 		Launch: launch, Attempt: attempt, Instance: "inst-1", CLI: "codex", Model: "gpt-x",
-		StartedAt: "2026-07-14T14:00:00Z", EndedAt: "2026-07-14T14:01:00Z", Outcome: "ok",
+		StartedAt: started.UTC().Format(time.RFC3339Nano), EndedAt: started.UTC().Add(time.Minute).Format(time.RFC3339Nano), Outcome: "ok",
 		Files: []p.JournalEntry{{Rel: p.JournalUsageName, Digest: digest, Size: size}},
 	})
 	if err != nil {
@@ -197,7 +198,7 @@ func TestItemsRuntimeCrossProjectSameIssueNumber(t *testing.T) {
 		Facts:  []usage.Fact{factA},
 		Counts: p.JournalUsageCounts{Requests: 1, Reported: 1},
 	})
-	itemJournalSummary(t, s, jA.Claim, "journal-alpha", "team-alpha", "w1", 1, 1, dA, nA)
+	itemJournalSummary(t, s, jA.Claim, "journal-alpha", "team-alpha", "w1", 1, 1, dA, nA, base)
 	if err := s.Act(ctx, p.Action{Project: "alpha", Issue: "42", Action: "pause"}); err != nil {
 		t.Fatal(err)
 	}
@@ -220,7 +221,7 @@ func TestItemsRuntimeCrossProjectSameIssueNumber(t *testing.T) {
 		Facts:  []usage.Fact{zeroFact},
 		Counts: p.JournalUsageCounts{Requests: 1, TrueZero: 1},
 	})
-	itemJournalSummary(t, s, jB.Claim, "journal-beta", "team-beta", "w2", 1, 1, dB, nB)
+	itemJournalSummary(t, s, jB.Claim, "journal-beta", "team-beta", "w2", 1, 1, dB, nB, base.Add(5*time.Minute))
 	if err := s.Act(ctx, p.Action{Project: "beta", Issue: "42", Action: "pause"}); err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +287,7 @@ func TestItemsRuntimePartialArchiveFailureKeepsOtherItems(t *testing.T) {
 		Facts:  []usage.Fact{fact},
 		Counts: p.JournalUsageCounts{Requests: 1, Reported: 1},
 	})
-	itemJournalSummary(t, s, j.Claim, "journal-good", "team-good", "w1", 1, 1, d, n)
+	itemJournalSummary(t, s, j.Claim, "journal-good", "team-good", "w1", 1, 1, d, n, base)
 
 	f.issues = []p.Issue{
 		{ID: "good", Title: "good work", Body: "goal"},
@@ -365,11 +366,11 @@ func TestItemsRuntimeUsageStaysPartialAndDistinct(t *testing.T) {
 		Facts:  []usage.Fact{reported, trueZero},
 		Counts: p.JournalUsageCounts{Requests: 3, Reported: 1, TrueZero: 1, Missing: 1},
 	})
-	itemJournalSummary(t, s, j.Claim, "journal-ok", "team-list", "w1", 1, 1, d, n)
+	itemJournalSummary(t, s, j.Claim, "journal-ok", "team-list", "w1", 1, 1, d, n, base)
 	// The same missing-original launch is reported twice with different
 	// event IDs; launch dedup makes it one gap, not two reads.
-	itemJournalSummary(t, s, j.Claim, "journal-gap-1", "team-gap", "w2", 1, 1, "beef", 4)
-	itemJournalSummary(t, s, j.Claim, "journal-gap-2", "team-gap", "w2", 1, 1, "beef", 4)
+	itemJournalSummary(t, s, j.Claim, "journal-gap-1", "team-gap", "w2", 1, 1, "beef", 4, base)
+	itemJournalSummary(t, s, j.Claim, "journal-gap-2", "team-gap", "w2", 1, 1, "beef", 4, base)
 
 	it := itemsByProjectAndID(t, s, "demo")["demo#opaque"]
 	u := it.Usage
@@ -392,11 +393,12 @@ func TestItemsRuntimeUsageStaysPartialAndDistinct(t *testing.T) {
 func TestItemsRuntimeMissingUsageIsNotZero(t *testing.T) {
 	t.Parallel()
 	s, _, _, _ := setup(t, false)
+	base := time.Date(2026, 7, 14, 14, 0, 0, 0, time.UTC)
 	j, _ := ready(t, s)
 	d, n := itemUsageOriginal(t, s, "demo", "opaque", p.JournalUsage{
 		Counts: p.JournalUsageCounts{Requests: 2, Missing: 2},
 	})
-	itemJournalSummary(t, s, j.Claim, "journal-missing", "team-missing", "w1", 1, 1, d, n)
+	itemJournalSummary(t, s, j.Claim, "journal-missing", "team-missing", "w1", 1, 1, d, n, base)
 
 	it := itemsByProjectAndID(t, s, "demo")["demo#opaque"]
 	u := it.Usage
@@ -426,7 +428,7 @@ func TestItemsRuntimeReadsArchivedIssue(t *testing.T) {
 		Facts:  []usage.Fact{fact},
 		Counts: p.JournalUsageCounts{Requests: 1, Reported: 1},
 	})
-	itemJournalSummary(t, s, j.Claim, "journal-archived", "team-archived", "w1", 1, 1, d, n)
+	itemJournalSummary(t, s, j.Claim, "journal-archived", "team-archived", "w1", 1, 1, d, n, base)
 	if err := s.Finish(t.Context(), j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
@@ -495,6 +497,7 @@ func TestItemsRuntimeExecutedWithoutStartIsUnproven(t *testing.T) {
 	t.Run("cli launch archive only", func(t *testing.T) {
 		t.Parallel()
 		s, _, _, _ := setup(t, false)
+		base := time.Date(2026, 7, 14, 14, 0, 0, 0, time.UTC)
 		j, _ := ready(t, s)
 		fact := factPtr()
 		fact.NativeSessionID, fact.RequestID = "cli-no-start", "req-no-start"
@@ -502,7 +505,7 @@ func TestItemsRuntimeExecutedWithoutStartIsUnproven(t *testing.T) {
 			Facts:  []usage.Fact{fact},
 			Counts: p.JournalUsageCounts{Requests: 1, Reported: 1},
 		})
-		itemJournalSummary(t, s, j.Claim, "journal-no-start", "team-no-start", "w1", 1, 1, d, n)
+		itemJournalSummary(t, s, j.Claim, "journal-no-start", "team-no-start", "w1", 1, 1, d, n, base)
 
 		it := itemsByProjectAndID(t, s, "demo")["demo#opaque"]
 		if it.FirstStart != nil || it.StartMissing != p.StartMissingUnproven {
@@ -527,4 +530,134 @@ func TestItemsRuntimeExecutedWithoutStartIsUnproven(t *testing.T) {
 			t.Fatalf("settled marker fabricated run clock: %+v", it)
 		}
 	})
+}
+
+// A retransmitted launch summary written out of write-order (the stale copy
+// lands in the online directory after the fresh one) must not split list and
+// detail: both read the newest summary per launch identity, because the list
+// applies the same stable event-time sort Logs does. Without it, last-wins
+// dedup would keep the stale copy on the list and the fresh one on detail.
+func TestItemsRuntimeListMatchesDetailOnOutOfOrderRetransmission(t *testing.T) {
+	t.Parallel()
+	s, _, _, _ := setup(t, false)
+	base := time.Date(2026, 7, 14, 14, 0, 0, 0, time.UTC)
+	s.now = runClock(base)
+	_, _ = ready(t, s)
+
+	sum := func(model string, at time.Time, digest string, size int64, id string) p.Event {
+		text, err := json.Marshal(p.JournalSummary{
+			Version: 1, Session: "team-reorder", Member: "w1", Role: "worker",
+			Launch: 1, Attempt: 1, Instance: "inst-1", CLI: "codex", Model: model,
+			StartedAt: at.UTC().Format(time.RFC3339Nano), EndedAt: at.UTC().Add(time.Minute).Format(time.RFC3339Nano), Outcome: "ok",
+			Files: []p.JournalEntry{{Rel: p.JournalUsageName, Digest: digest, Size: size}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p.Event{ID: id, Time: at.UTC().Format(time.RFC3339Nano),
+			Agent: "w1", Role: "worker", Kind: p.JournalKind, Text: string(text)}
+	}
+	// Write order is file order: the stale summary lands second even though
+	// its event time is earlier. The usage originals both exist.
+	staleDigest, staleSize := itemUsageOriginal(t, s, "demo", "opaque", p.JournalUsage{
+		Facts: func() []usage.Fact {
+			f := factPtr()
+			f.NativeSessionID, f.RequestID, f.Model = "cli-reorder", "req-gpt-old", "gpt-old"
+			f.InputTokens = int64p(1)
+			return []usage.Fact{f}
+		}(),
+		Counts: p.JournalUsageCounts{Requests: 1, Reported: 1},
+	})
+	freshDigest, freshSize := itemUsageOriginal(t, s, "demo", "opaque", p.JournalUsage{
+		Facts: func() []usage.Fact {
+			f := factPtr()
+			f.NativeSessionID, f.RequestID, f.Model = "cli-reorder", "req-gpt-new", "gpt-new"
+			f.InputTokens = int64p(200)
+			return []usage.Fact{f}
+		}(),
+		Counts: p.JournalUsageCounts{Requests: 1, Reported: 1},
+	})
+	itemWriteOnline(t, s, "demo", "opaque", "000", sum("gpt-new", base.Add(time.Minute), freshDigest, freshSize, "journal-reorder-new"))
+	itemWriteOnline(t, s, "demo", "opaque", "001", sum("gpt-old", base, staleDigest, staleSize, "journal-reorder-old"))
+
+	it := itemsByProjectAndID(t, s, "demo")["demo#opaque"]
+	u := it.Usage
+	if u == nil || u.Requests != 1 || u.Reported != 1 || u.InputTokens == nil || *u.InputTokens != 200 {
+		t.Fatalf("list kept the stale retransmission: %+v", u)
+	}
+	// The detail read — Logs' time-sorted record through the same
+	// readTeamLaunches dedup — must agree with the list exactly.
+	es, err := s.LogsQuery(t.Context(), p.LogQuery{Project: "demo", Issue: "opaque"})
+	if err != nil {
+		t.Fatalf("detail log read: %v", err)
+	}
+	entries, launches, gaps := s.teamUsageFromEvents(t.Context(), es, "demo", "opaque")
+	if len(launches) != 1 || launches[0].digest != freshDigest {
+		t.Fatalf("detail did not keep the newest launch summary: %+v", launches)
+	}
+	detail := usageSummaryFor(entries, gaps, nil)
+	if detail.Requests != u.Requests || detail.Reported != u.Reported ||
+		(detail.InputTokens == nil) != (u.InputTokens == nil) ||
+		(u.InputTokens != nil && *detail.InputTokens != *u.InputTokens) ||
+		len(detail.Gaps) != len(u.Gaps) {
+		t.Fatalf("list and detail disagree: list %+v detail %+v", u, detail)
+	}
+	if len(u.Gaps) != 0 {
+		t.Fatalf("retransmission invented gaps: %+v", u.Gaps)
+	}
+}
+
+// An archive whose header names another scope serves nothing from its
+// foreign content — and says so: the issue keeps a bounded gap and its
+// start reason stays archive-unreadable, never a masquerading "unstarted".
+func TestItemsRuntimeForeignArchiveHeaderIsABoundedGap(t *testing.T) {
+	t.Parallel()
+	s, _, _, _ := setup(t, false)
+	base := time.Date(2026, 7, 14, 14, 0, 0, 0, time.UTC)
+	s.now = runClock(base)
+
+	foreignEvent := p.Event{
+		ID: "foreign-start", Project: "other", Issue: "elsewhere",
+		Time: base.Format(time.RFC3339Nano), Agent: "team", Role: "system",
+		Kind: "start", Text: "foreign start",
+	}
+	foreign := issueArchive{
+		Project: "other", Issue: "elsewhere", Phase: "compressed",
+		Events: []p.Event{foreignEvent},
+		Prints: map[string]string{"foreign-start": eventFingerprint(foreignEvent)},
+	}
+	dir := s.iaDir("demo", "opaque")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, issueArchiveFile)
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz := gzip.NewWriter(f)
+	if err := json.NewEncoder(gz).Encode(foreign); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	it := itemsByProjectAndID(t, s, "demo")["demo#opaque"]
+	if it.FirstStart != nil || it.StartMissing != p.StartMissingArchive {
+		t.Fatalf("foreign archive header start reason: %+v %q", it.FirstStart, it.StartMissing)
+	}
+	if it.Usage == nil || len(it.Usage.Gaps) == 0 || it.Usage.Requests != 0 {
+		t.Fatalf("foreign archive header read as a clean nothing: %+v", it.Usage)
+	}
+	if !startsWith(it.Usage.Gaps[0].Scope, "events:demo#opaque") {
+		t.Fatalf("foreign archive gap scope: %+v", it.Usage.Gaps)
+	}
+	// Logs keeps its strict failure contract for the same scoped record.
+	if _, err := s.LogsQuery(t.Context(), p.LogQuery{Project: "demo", Issue: "opaque"}); err == nil {
+		t.Fatal("scoped Logs accepted a foreign archive header")
+	}
 }
