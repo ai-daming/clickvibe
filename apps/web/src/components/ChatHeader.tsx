@@ -1,0 +1,155 @@
+import { useRef, useState } from 'react'
+import type { ConvView, Item } from '../api/types'
+import { convTitle, turnOf } from '../lib/derive'
+import { safeHttpUrl } from '../lib/url'
+import { chatIssueStatus, isReviewing, scopedChatItem } from './chatIssueState'
+import TurnIcon, { displayPhase } from './TurnIcon'
+
+interface Props {
+  conv: ConvView
+  item?: Item
+  modelEnabled: boolean
+  actionBusy: boolean
+  onAction: (action: string, text?: string) => Promise<boolean | void>
+}
+
+export default function ChatHeader({ conv, item: candidate, modelEnabled, actionBusy, onAction }: Props) {
+  const item = scopedChatItem(conv, candidate)
+  const turn = turnOf(conv, item, modelEnabled)
+  const phase = displayPhase(turn.phase, item)
+  const title = conv.issue_id ? convTitle(conv, item) : '需求讨论'
+  const status = conv.issue_id ? chatIssueStatus(item) : turn.label
+  const fallbackStage = item?.status === 'running' ? (item.question_id ? '等待你答复' : '开发中') : ''
+  const stage = isReviewing(item) ? '独立评审中' : item?.progress?.stage || fallbackStage
+
+  return (
+    <header className="flex shrink-0 items-start gap-2 border-b border-line px-4 py-2">
+      <div className="min-w-0 flex-1">
+        <h1 title={title} className="line-clamp-2 break-words text-lg font-semibold max-sm:text-base">{title}</h1>
+        <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-inkMuted">
+          {stage && stage !== status && <span>{stage}</span>}
+          <span className={`cv-badge tone-${phase}`}>
+            <TurnIcon phase={phase} />
+            {status}
+          </span>
+          {conv.archived_at && <span>已归档</span>}
+        </div>
+      </div>
+      {conv.issue_id && (
+        <IssueActionMenu
+          key={JSON.stringify([conv.project, conv.issue_id])}
+          item={item}
+          issueUrl={safeHttpUrl(item?.issue.url || conv.issue_url)}
+          actionBusy={actionBusy}
+          onAction={onAction}
+        />
+      )}
+    </header>
+  )
+}
+
+const menuItem = 'block w-full px-3 py-1.5 text-left text-sm hover:bg-surface disabled:opacity-50'
+
+function IssueActionMenu({ item, issueUrl, actionBusy, onAction }: Pick<Props, 'item' | 'actionBusy' | 'onAction'> & { issueUrl: string | null }) {
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [partialScope, setPartialScope] = useState<string | null>(null)
+  const [remaining, setRemaining] = useState('')
+  const trigger = useRef<HTMLButtonElement>(null)
+  const status = item?.status ?? ''
+  const canChange = !!item && !item.issue.closed && !['closed', 'cancelled'].includes(status)
+  const canPause = canChange && ['available', 'starting', 'running', 'blocked', 'approval', 'queue'].includes(status)
+  const canResume = canChange && ['paused', 'needs_input'].includes(status)
+  const currentScope = JSON.stringify([status, item?.pr?.head])
+  const editingPartial = partialScope !== null
+  const partialChanged = partialScope !== currentScope
+
+  const close = () => {
+    setMenuOpen(false)
+    setPartialScope(null)
+    trigger.current?.focus()
+  }
+  const act = (action: string) => {
+    close()
+    void onAction(action)
+  }
+  const submitPartial = async () => {
+    const text = remaining.trim()
+    if (!canChange || actionBusy || partialChanged || !text) return
+    if (await onAction('partial', text) === true) {
+      setRemaining('')
+      close()
+    }
+  }
+
+  return (
+    <div className="relative shrink-0" onKeyDown={(event) => {
+      if (event.key === 'Escape' && (menuOpen || editingPartial)) {
+        event.stopPropagation()
+        close()
+      }
+    }}>
+      <button
+        ref={trigger}
+        type="button"
+        aria-label="更多操作"
+        aria-expanded={menuOpen || editingPartial}
+        onClick={() => {
+          if (menuOpen || editingPartial) close()
+          else setMenuOpen(true)
+        }}
+        className="rounded-md border border-line px-2 py-1 text-sm text-inkMuted hover:bg-surfaceRaised"
+      >
+        工单操作
+      </button>
+      {menuOpen && (
+        <div role="menu" className="absolute right-0 z-20 mt-1 w-48 rounded-lg bg-surfaceRaised py-1 shadow-lg ring-1 ring-line">
+          {issueUrl && <a role="menuitem" href={issueUrl} target="_blank" rel="noopener noreferrer" className={menuItem}>查看 GitHub Issue</a>}
+          {canPause && <button role="menuitem" type="button" disabled={actionBusy} onClick={() => act('pause')} className={menuItem}>暂停</button>}
+          {canResume && <button role="menuitem" type="button" disabled={actionBusy} onClick={() => act('resume')} className={menuItem}>恢复</button>}
+          {canChange && (
+            <>
+              <button role="menuitem" type="button" disabled={actionBusy} onClick={() => {
+                setMenuOpen(false)
+                setPartialScope(currentScope)
+              }} className={menuItem}>记录部分交付</button>
+              <button role="menuitem" type="button" disabled={actionBusy} onClick={() => {
+                if (window.confirm('确认取消该工单？')) act('cancel')
+              }} className={`${menuItem} text-danger`}>取消工单</button>
+            </>
+          )}
+          {!canChange && !issueUrl && <span className="block px-3 py-1.5 text-xs text-inkMuted">当前无可用工单操作</span>}
+        </div>
+      )}
+      {editingPartial && (
+        <form
+          aria-label="记录部分交付"
+          className="absolute right-0 z-20 mt-1 max-h-[min(24rem,65dvh)] w-[min(19rem,calc(100vw-2rem))] space-y-2 overflow-y-auto rounded-lg bg-surfaceRaised p-3 text-sm shadow-lg ring-1 ring-line"
+          onSubmit={(event) => {
+            event.preventDefault()
+            void submitPartial()
+          }}
+        >
+          <p className="text-xs text-inkMuted">提交后，工单等待团队重新领取。{item?.pr?.head && !item.pr.merged && '当前候选将退回重新处理。'}部分改动合入后，工单保留并暂停，等待确认下一步。</p>
+          <label className="block">
+            剩余事项
+            <textarea
+              autoFocus
+              rows={3}
+              value={remaining}
+              disabled={actionBusy}
+              onChange={(event) => setRemaining(event.target.value)}
+              className="mt-1 block w-full rounded border border-line bg-surface p-2"
+            />
+          </label>
+          {partialChanged && <p className="text-xs text-danger">工单状态或候选已变化，请重新打开操作核对。</p>}
+          <div className="flex flex-wrap justify-end gap-2">
+            <button type="button" onClick={close} className="rounded border border-line px-2 py-1">返回</button>
+            <button type="submit" disabled={!canChange || partialChanged || actionBusy || !remaining.trim()} className="rounded bg-accent px-2 py-1 text-white disabled:opacity-50">
+              确认记录部分交付
+            </button>
+          </div>
+        </form>
+      )}
+    </div>
+  )
+}
