@@ -1,0 +1,221 @@
+package connector
+
+import (
+	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+// historyDesk extends mockDesk with a protocol.HistoryReader capability whose
+// pages and failures are scripted by cursor. Every received (project, cursor)
+// pair is recorded so tests can assert opaque cursor pass-through and project
+// scoping.
+type historyDesk struct {
+	*mockDesk
+	pages      map[string]protocol.HistoryPage // keyed by cursor, "" is the first page
+	failCursor string                          // cursor whose read fails
+	err        error
+	seen       [][2]string // recorded (project, cursor) reads
+}
+
+func (d *historyDesk) History(_ context.Context, project, cursor string) (protocol.HistoryPage, error) {
+	d.seen = append(d.seen, [2]string{project, cursor})
+	if cursor == d.failCursor && d.err != nil {
+		return protocol.HistoryPage{}, d.err
+	}
+	page, ok := d.pages[cursor]
+	if !ok {
+		page = protocol.HistoryPage{}
+	}
+	return page, nil
+}
+
+func newHistoryServer(t *testing.T, d *historyDesk) (*httptest.Server, *client) {
+	t.Helper()
+	h, err := New(d, testConfig(t, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	return srv, newClient(t, srv)
+}
+
+func decodeHistory(t *testing.T, raw []byte) protocol.HistoryPage {
+	t.Helper()
+	var page protocol.HistoryPage
+	if err := json.Unmarshal(raw, &page); err != nil {
+		t.Fatalf("decode history page: %v (%s)", err, raw)
+	}
+	return page
+}
+
+// The endpoint requires a project: a missing project is a redacted, locatable
+// 400 that never falls through to an unscoped read.
+func TestHistoryRequiresProject(t *testing.T) {
+	_, c := newHistoryServer(t, &historyDesk{mockDesk: newMockDesk()})
+	res, raw := c.do("GET", "/api/items/history", "", "", "alice")
+	if res.StatusCode != 400 {
+		t.Fatalf("missing project: status %d body %s", res.StatusCode, raw)
+	}
+	if !strings.Contains(string(raw), "project") {
+		t.Fatalf("missing project: error not locatable: %s", raw)
+	}
+}
+
+// A desk without the HistoryReader capability answers with an explicit
+// bounded 501, never a silent empty list.
+func TestHistoryUnavailable(t *testing.T) {
+	h, err := New(newMockDesk(), testConfig(t, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	c := newClient(t, srv)
+	res, raw := c.do("GET", "/api/items/history?project=demo", "", "", "alice")
+	if res.StatusCode != 501 {
+		t.Fatalf("no capability: status %d body %s", res.StatusCode, raw)
+	}
+	if !strings.Contains(string(raw), "历史工单查询") {
+		t.Fatalf("no capability: error not locatable: %s", raw)
+	}
+}
+
+// The first page returns items, the opaque next_cursor, partial and reason
+// verbatim; empty items serialize as [] and omitted fields stay absent.
+func TestHistoryPageShape(t *testing.T) {
+	d := &historyDesk{
+		mockDesk: newMockDesk(),
+		pages: map[string]protocol.HistoryPage{
+			"": {Items: []protocol.Item{
+				{Issue: protocol.Issue{ID: "9", Title: "已交付历史单"}, Outcome: protocol.OutcomeDelivered},
+				{Issue: protocol.Issue{ID: "10", Title: "仅关闭"}, Outcome: protocol.OutcomeClosed},
+				{Issue: protocol.Issue{ID: "11", Title: "已取消"}, Outcome: protocol.OutcomeCancelled},
+			}, NextCursor: "opaque-token-2", Partial: true, Reason: "来源仅覆盖前 100 条"},
+		},
+	}
+	_, c := newHistoryServer(t, d)
+	res, raw := c.do("GET", "/api/items/history?project=demo", "", "", "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("first page: status %d body %s", res.StatusCode, raw)
+	}
+	page := decodeHistory(t, raw)
+	if len(page.Items) != 3 {
+		t.Fatalf("first page items: %d, want 3 (%s)", len(page.Items), raw)
+	}
+	if page.NextCursor != "opaque-token-2" {
+		t.Fatalf("next_cursor %q, want opaque-token-2", page.NextCursor)
+	}
+	if !page.Partial || page.Reason != "来源仅覆盖前 100 条" {
+		t.Fatalf("partial/reason lost: %+v", page)
+	}
+	if page.Items[0].Outcome != protocol.OutcomeDelivered ||
+		page.Items[1].Outcome != protocol.OutcomeClosed ||
+		page.Items[2].Outcome != protocol.OutcomeCancelled {
+		t.Fatalf("outcome lost: %+v", page.Items)
+	}
+}
+
+// An empty final page still serializes items as [] (never null) and omits
+// next_cursor.
+func TestHistoryEmptyPageArray(t *testing.T) {
+	d := &historyDesk{mockDesk: newMockDesk(), pages: map[string]protocol.HistoryPage{"": {}}}
+	_, c := newHistoryServer(t, d)
+	res, raw := c.do("GET", "/api/items/history?project=demo", "", "", "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("empty page: status %d body %s", res.StatusCode, raw)
+	}
+	if !strings.Contains(string(raw), `"items":[]`) {
+		t.Fatalf("empty page items not an array: %s", raw)
+	}
+	if strings.Contains(string(raw), "next_cursor") {
+		t.Fatalf("empty page must not carry next_cursor: %s", raw)
+	}
+}
+
+// The cursor is an opaque token passed verbatim to the reader, scoped to the
+// requested project.
+func TestHistoryCursorPassThrough(t *testing.T) {
+	d := &historyDesk{mockDesk: newMockDesk()}
+	_, c := newHistoryServer(t, d)
+	res, raw := c.do("GET", "/api/items/history?project=demo&cursor=b64%2BaWQ9NDI%3D", "", "", "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("cursor read: status %d body %s", res.StatusCode, raw)
+	}
+	if len(d.seen) != 1 || d.seen[0][0] != "demo" || d.seen[0][1] != "b64+aWQ9NDI=" {
+		t.Fatalf("reader saw %v, want project demo with verbatim decoded cursor", d.seen)
+	}
+}
+
+// The clickvibe:ignore boundary matches GET /api/items but is applied inside
+// the page: the continuation cursor survives untouched so paging keeps its
+// place across filtered rows.
+func TestHistoryHideIgnoreKeepsCursor(t *testing.T) {
+	d := &historyDesk{
+		mockDesk: newMockDesk(),
+		pages: map[string]protocol.HistoryPage{
+			"": {Items: []protocol.Item{
+				{Issue: protocol.Issue{ID: "1", Title: "普通历史单"}},
+				{Issue: protocol.Issue{ID: "2", Title: "暂缓单", Labels: []string{"clickvibe:ignore"}}},
+			}, NextCursor: "keep-me"},
+		},
+	}
+	_, c := newHistoryServer(t, d)
+	res, raw := c.do("GET", "/api/items/history?project=demo", "", "", "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("filtered page: status %d body %s", res.StatusCode, raw)
+	}
+	page := decodeHistory(t, raw)
+	if len(page.Items) != 1 || page.Items[0].Issue.ID != "1" {
+		t.Fatalf("filtered items: %+v", page.Items)
+	}
+	if page.NextCursor != "keep-me" {
+		t.Fatalf("next_cursor lost under ignore filter: %+v", page)
+	}
+}
+
+// A failed continuation is an explicit redacted JSON error that keeps the
+// loaded records client-side: it is never reported as an empty or complete
+// page, and the old GET /api/items route keeps its original shape.
+func TestHistoryContinuationFailureAndOldRoute(t *testing.T) {
+	d := &historyDesk{
+		mockDesk:   newMockDesk(),
+		pages:      map[string]protocol.HistoryPage{"": {Items: []protocol.Item{{Issue: protocol.Issue{ID: "1"}}}, NextCursor: "broken"}},
+		failCursor: "broken",
+		err:        context.DeadlineExceeded,
+	}
+	_, c := newHistoryServer(t, d)
+
+	res, raw := c.do("GET", "/api/items?project=demo", "", "", "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("old route changed: status %d body %s", res.StatusCode, raw)
+	}
+	var old struct {
+		Items []protocol.Item `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &old); err != nil {
+		t.Fatalf("old route decode: %v", err)
+	}
+
+	res, raw = c.do("GET", "/api/items/history?project=demo&cursor=broken", "", "", "alice")
+	if res.StatusCode == 200 {
+		t.Fatalf("failed continuation must not answer 200: %s", raw)
+	}
+	if res.StatusCode != 500 {
+		t.Fatalf("failed continuation: status %d body %s", res.StatusCode, raw)
+	}
+	var fail struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &fail); err != nil || fail.Error == "" {
+		t.Fatalf("failed continuation must carry a redacted error: %s (%v)", raw, err)
+	}
+	if strings.Contains(fail.Error, "secret") {
+		t.Fatalf("failed continuation leaked detail: %s", fail.Error)
+	}
+}
