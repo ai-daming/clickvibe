@@ -39,6 +39,10 @@ func runIsolatedModelWithStdout(ctx context.Context, argv, rawArgv []string, dir
 // construction failure is reported as the boundary built it and the command
 // is never run unwrapped.
 func runModelIsolated(ctx context.Context, argv, rawArgv []string, dir, input string, env, endpoint []string, stdoutW io.Writer, capture *launchCapture, notify func(pid int), onOutput func(), send func(context.Context, io.Writer) error) (string, error) {
+	return runModelIsolatedMode(ctx, argv, rawArgv, dir, input, env, endpoint, stdoutW, capture, notify, onOutput, send, false)
+}
+
+func runModelIsolatedMode(ctx context.Context, argv, rawArgv []string, dir, input string, env, endpoint []string, stdoutW io.Writer, capture *launchCapture, notify func(pid int), onOutput func(), send func(context.Context, io.Writer) error, readOnlyDir bool) (string, error) {
 	writable := writableDirs(env)
 	scratch, err := claudeScratch(rawArgv)
 	if err != nil {
@@ -51,7 +55,7 @@ func runModelIsolated(ctx context.Context, argv, rawArgv []string, dir, input st
 	}
 	dctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd, waitStarted, err := sandboxCommand(dctx, argv, dir, writable, append(append(scrubEnv(), endpoint...), env...), send != nil)
+	cmd, waitStarted, err := sandboxCommandReadOnly(dctx, argv, dir, writable, append(append(scrubEnv(), endpoint...), env...), send != nil, readOnlyDir)
 	if err != nil {
 		return "", err
 	}

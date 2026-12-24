@@ -9,11 +9,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -503,14 +505,20 @@ func TestIdleBoardVisitYieldsToWork(t *testing.T) {
 3) call cv_review '{}' ;;`)
 	worker := stagedScript(t, bin, filepath.Join(data, "worker"), `1) call cv_done '{"summary":"first done"}' ;;
 2) grep -q cv_board_post "$d/in-2.md" || exit 31
-   if grep -q private-task-marker "$d/in-2.md" || test -e .git; then exit 32; fi
+   grep -q 'first done' "$d/in-2.md" || exit 36
+   grep -q 'do not fabricate' "$d/in-2.md" || exit 37
+   if grep -q private-task-marker "$d/in-2.md"; then exit 32; fi
+   test -e .git || exit 38
+   if echo forbidden > bad.txt 2>/dev/null; then exit 39; fi
    tools=$(curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$CLICKVIBE_MCP") || exit 33
-   if echo "$tools" | grep -Eq '"name":"cv_(done|exec|talk|inbox|sync)"'; then exit 34; fi
+   if ! echo "$tools" | grep -q '"name":"cv_talk"'; then exit 40; fi
+   if echo "$tools" | grep -Eq '"name":"cv_(done|exec|inbox|sync|assign|review|approve|changes|wait)"'; then exit 34; fi
    call cv_board_read '{}'
    call cv_board_post '{"message":"anyone up for tea?"}'
    touch "$d/posted"
    sleep 25 ;;
 3) grep -q 'real follow-up' "$d/in-3.md" || exit 35
+   if test -e bad.txt; then exit 41; fi
    echo hello > hello.txt
    call cv_done '{"summary":"second done"}' ;;`)
 	reviewer := stagedScript(t, bin, filepath.Join(data, "reviewer"), `1) call cv_approve '{"summary":"verified"}' ;;`)
@@ -572,7 +580,281 @@ func TestIdleBoardVisitEligibilityAndFailure(t *testing.T) {
 	tm.visitIdleBoard(now)
 	tm.visitIdleBoard(now.Add(time.Hour))
 	if len(eventsOfKind(t, sink, "model_in")) != 1 || !sink.hasEvent("note", "idle board visit") ||
-		tm.extWait != nil || tm.firstLogErr() != nil || tm.active != 0 || len(tm.inbox[m.id]) != 0 || len(tm.res) != 0 {
-		t.Fatalf("failed visit looped or affected delivery: %v", sink.kinds())
+		tm.extWait != nil || tm.firstLogErr() != nil || tm.active != 0 || len(tm.inbox[m.id]) != 0 || len(tm.res) != 0 || len(m.hist) != 0 {
+		t.Fatalf("failed visit looped or affected delivery: %v hist=%v", sink.kinds(), m.hist)
+	}
+}
+
+func TestIdleBoardContinuityMemoryAndCompactSummary(t *testing.T) {
+	repo, bin, dir := parallelFixture(t)
+	job := baseJob(repo)
+	job.Base, job.Board, job.Branch = headSHA(t, repo), true, "clickvibe/idle-continuity"
+	job.Issue.Body = "secret-issue-body"
+	data := filepath.Join(bin, "rounds")
+	doneFile := filepath.Join(data, "board_visit_finished")
+	lead := stagedScript(t, bin, filepath.Join(data, "lead"), `1) call cv_assign '{"assignments":[{"id":"api","task":"create greeting"}]}' ;;
+2) while ! test -f "$d/../board_visit_finished"; do sleep 0.05; done
+   call cv_assign '{"assignments":[{"id":"api","task":"check continuity"}]}' ;;
+3) call cv_review '{}' ;;`)
+	worker := stagedScript(t, bin, filepath.Join(data, "worker"), `1) echo hello > hello.txt
+   call cv_done '{"summary":"created hello.txt cleanly"}' ;;
+2) grep -q 'created hello.txt cleanly' "$d/in-2.md" || exit 31
+   grep -q 'Workspace (read-only)' "$d/in-2.md" || exit 32
+   if grep -q 'secret-issue-body' "$d/in-2.md"; then exit 33; fi
+   grep -q 'hello' hello.txt || exit 34
+   if echo mutate > hello.txt 2>/dev/null; then exit 35; fi
+   call cv_board_read '{}'
+   call cv_board_post '{"message":"verified hello.txt is read-only"}'
+   call cv_talk '{"to":"lead","message":"spotted nothing broken while browsing"}'
+   echo "Remembered a useful tip from post p-19; $(printf 'x%.0s' $(seq 1 400))" ;;
+3) grep -q 'idle board visit: posted p-idle-1; read 1x; messaged lead' "$d/in-3.md" || exit 36
+   if grep -q 'BULK_BOARD_NOISE_' "$d/in-3.md"; then exit 37; fi
+   grep -q 'Remembered a useful tip' "$d/in-3.md" || exit 38
+   call cv_done '{"summary":"continuity verified"}' ;;`)
+	reviewer := stagedScript(t, bin, filepath.Join(data, "reviewer"), `1) call cv_approve '{"summary":"verified"}' ;;`)
+	sink := &memSink{repo: repo, onBoard: func(r p.BoardRequest) ([]p.Post, error) {
+		if r.Op == "read" {
+			posts := make([]p.Post, 0, 20)
+			for i := 1; i <= 20; i++ {
+				posts = append(posts, p.Post{
+					BoardRequest: p.BoardRequest{
+						ID:    fmt.Sprintf("p-%d", i),
+						Agent: "other",
+						Role:  "worker",
+						Op:    "post",
+						Text:  fmt.Sprintf("BULK_BOARD_NOISE_%d %s", i, strings.Repeat("y", 120)),
+					},
+					Time: "2026-01-01T00:00:00Z", Project: "beta",
+				})
+			}
+			return posts, nil
+		}
+		return []p.Post{{BoardRequest: p.BoardRequest{ID: "p-idle-1", Agent: r.Agent, Role: r.Role, Op: "post", Text: r.Text}}}, nil
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	var visitSummary string
+	res, err := Run(ctx, job, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, MaxWorkers: 1, TimeoutSeconds: 20}, dir, sink, func(tm *team) {
+		tm.boardIdleDelay = 100 * time.Millisecond
+		go func() {
+			tk := time.NewTicker(20 * time.Millisecond)
+			defer tk.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tk.C:
+					if !sink.hasEvent("board", "post verified hello.txt is read-only") {
+						continue
+					}
+					tm.mu.Lock()
+					busy := tm.boardVisitor != ""
+					var hist []string
+					if m := tm.members["api"]; m != nil {
+						hist = slices.Clone(m.hist)
+					}
+					tm.mu.Unlock()
+					if busy {
+						continue
+					}
+					for _, h := range hist {
+						if strings.HasPrefix(h, "idle board visit: ") {
+							visitSummary = h
+							_ = os.WriteFile(doneFile, []byte("ok"), 0o600)
+							return
+						}
+					}
+				}
+			}
+		}()
+	})
+	if err != nil || res.Status != "ready" || !sink.hasEvent("board", "post verified hello.txt is read-only") || !sink.hasEvent("message", "spotted nothing broken while browsing") || !sink.hasEvent("done", "continuity verified") {
+		t.Fatalf("delivery: %+v %v\n%s", res, err, eventTail(t, sink, 20))
+	}
+	if visitSummary == "" || len(visitSummary) > idleBoardSummaryCap || !utf8.ValidString(visitSummary) || strings.Contains(visitSummary, "BULK_BOARD_NOISE_") {
+		t.Fatalf("unexpected compact summary: len=%d %q", len(visitSummary), visitSummary)
+	}
+}
+
+func TestIdleBoardVisitFailurePaths(t *testing.T) {
+	t.Run("missing_and_overlapping_worktree_fallback", func(t *testing.T) {
+		base := t.TempDir()
+		scratch := filepath.Join(base, "board", "dev")
+		if got, ok := resolveIdleBoardWT("", scratch); ok || got != scratch {
+			t.Fatalf("empty origWT: got (%q, %v)", got, ok)
+		}
+		if got, ok := resolveIdleBoardWT(filepath.Join(base, "missing"), scratch); ok || got != scratch {
+			t.Fatalf("missing origWT: got (%q, %v)", got, ok)
+		}
+		if err := os.MkdirAll(scratch, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := resolveIdleBoardWT(base, scratch); ok || got != scratch {
+			t.Fatalf("parent origWT overlapping scratch: got (%q, %v)", got, ok)
+		}
+		origWT := filepath.Join(base, "wt", "dev-1")
+		if err := os.MkdirAll(origWT, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := resolveIdleBoardWT(origWT, scratch); !ok || got != origWT {
+			t.Fatalf("valid disjoint origWT: got (%q, %v)", got, ok)
+		}
+	})
+
+	t.Run("cancel_timeout_and_stale_generation_preserve_history", func(t *testing.T) {
+		sink := &memSink{}
+		tm, _ := boardSession(t, sink, "dev")
+		tm.dir = t.TempDir()
+		tm.wctx = t.Context()
+		tm.sem = make(chan struct{}, 1)
+		tm.busy = map[string]bool{}
+		m := tm.members["dev"]
+		m.hist = []string{"existing work line"}
+		m.histGen = 1
+		m.wt = filepath.Join(tm.dir, "missing-wt")
+
+		// Preempted visit leaves history untouched and logs clear note.
+		ctxCancel, cancel := context.WithCancel(t.Context())
+		cancel()
+		tm.runBoardVisit(ctxCancel, m, &member{id: m.id, role: m.role}, m.wt, m.hist, m.histGen, "", []string{"/bin/sleep", "5"}, map[string]bool{"cv_board_post": true})
+		if !slices.Equal(m.hist, []string{"existing work line"}) {
+			t.Fatalf("preempted visit mutated history: %v", m.hist)
+		}
+
+		// Timed-out visit leaves history untouched and logs timeout diagnostic.
+		ctxTO, cancelTO := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancelTO()
+		tm.runBoardVisit(ctxTO, m, &member{id: m.id, role: m.role}, m.wt, m.hist, m.histGen, "", []string{"/bin/sleep", "5"}, map[string]bool{"cv_board_post": true})
+		if !slices.Equal(m.hist, []string{"existing work line"}) || !sink.hasEvent("note", "idle board visit timed out") {
+			t.Fatalf("timeout path failed: hist=%v events=%s", m.hist, eventTail(t, sink, 10))
+		}
+
+		// Rotation during visit discards the stale summary via histGen.
+		m.histGen = 2
+		tm.runBoardVisit(t.Context(), m, &member{id: m.id, role: m.role}, m.wt, []string{"old"}, 1, "", []string{"/bin/echo", "stale insight"}, map[string]bool{"cv_board_post": true})
+		if !slices.Equal(m.hist, []string{"existing work line"}) {
+			t.Fatalf("stale generation summary leaked into rotated history: %v", m.hist)
+		}
+
+		// Matching generation records a single compact bounded UTF-8 summary.
+		longNote := strings.Repeat("启", 400)
+		tm.runBoardVisit(t.Context(), m, &member{id: m.id, role: m.role}, m.wt, []string{"old"}, 2, "", []string{"/bin/echo", longNote}, map[string]bool{"cv_board_post": true})
+		if len(m.hist) != 2 {
+			t.Fatalf("expected 1 compact summary appended, got %v", m.hist)
+		}
+		got := m.hist[1]
+		if !strings.HasPrefix(got, "idle board visit: browsed without posting; note: ") || len(got) > idleBoardSummaryCap || !utf8.ValidString(got) {
+			t.Fatalf("summary bound/utf8 violated: len=%d valid=%v got=%q", len(got), utf8.ValidString(got), got)
+		}
+	})
+
+	t.Run("sandbox_readonly_dir_blocks_writes_and_rejects_overlap", func(t *testing.T) {
+		origWT := t.TempDir()
+		scratch := t.TempDir()
+		if err := os.WriteFile(filepath.Join(origWT, "hello.txt"), []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Reject a writable path inside readOnlyDir.
+		nested := filepath.Join(origWT, "sub")
+		if err := os.MkdirAll(nested, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sandboxPathsReadOnly([]string{"/bin/echo"}, origWT, []string{nested}, true); err == nil {
+			t.Fatal("expected sandboxPathsReadOnly to reject writable dir inside read-only dir")
+		}
+		if _, err := sandboxPathsReadOnly([]string{"/bin/echo"}, origWT, []string{origWT}, true); err == nil {
+			t.Fatal("expected sandboxPathsReadOnly to reject writable dir equal to read-only dir")
+		}
+		// Running inside read-only sandbox allows reading origWT and writing scratch, denies writing origWT.
+		cmd, _, err := sandboxCommandReadOnly(t.Context(), []string{"/bin/sh", "-c", "cat hello.txt && echo ok > \"$SCRATCH/ok.txt\" && (echo bad > bad.txt 2>/dev/null && exit 9 || exit 0)"}, origWT, []string{scratch}, []string{"SCRATCH=" + scratch}, false, true)
+		if err != nil {
+			t.Fatalf("sandboxCommandReadOnly: %v", err)
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "ok") {
+			t.Fatalf("read-only sandbox probe failed: %v %s", err, out)
+		}
+		if _, err := os.Stat(filepath.Join(origWT, "bad.txt")); !os.IsNotExist(err) {
+			t.Fatalf("write leaked into read-only dir: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(scratch, "ok.txt")); err != nil {
+			t.Fatalf("scratch dir should remain writable: %v", err)
+		}
+	})
+}
+
+func TestReadOnlyBoardArgv(t *testing.T) {
+	cases := []struct {
+		name string
+		in   []string
+		want []string
+	}{
+		{
+			name: "claude_default_adds_readonly_tools",
+			in:   []string{"claude", "-p", "--model", "opus"},
+			want: []string{"claude", "-p", "--model", "opus", "--tools", "Read,Grep,Glob"},
+		},
+		{
+			name: "claude_narrows_tools_and_allowedTools",
+			in:   []string{"claude", "-p", "--tools", "Read,Grep,Bash,Edit,Write", "--allowedTools", "Read,Grep,Bash,Skill"},
+			want: []string{"claude", "-p", "--tools", "Read,Grep", "--allowedTools", "Read,Grep"},
+		},
+		{
+			name: "claude_allowedTools_only_space_separated",
+			in:   []string{"claude", "-p", "--allowedTools", "Read", "Bash", "Write", "mcp__x__y", "--model", "opus"},
+			want: []string{"claude", "-p", "--allowedTools", "Read", "mcp__x__y", "--model", "opus", "--tools", "Read"},
+		},
+		{
+			name: "claude_write_only_becomes_empty",
+			in:   []string{"claude", "-p", "--tools", "Bash,Edit,Write"},
+			want: []string{"claude", "-p", "--tools", ""},
+		},
+		{
+			name: "codex_runner_to_readonly",
+			in:   []string{"codex", "exec", "--sandbox", "runner", "-"},
+			want: []string{"codex", "exec", "--sandbox", "read-only", "-"},
+		},
+		{
+			name: "codex_workspace_write_and_bypass_dropped",
+			in:   []string{"codex", "exec", "--full-auto", "--dangerously-bypass-approvals-and-sandbox", "--sandbox=workspace-write", "-"},
+			want: []string{"codex", "exec", "--sandbox=read-only", "-"},
+		},
+		{
+			name: "codex_missing_sandbox_inserts_after_exec",
+			in:   []string{"codex", "exec", "--skip-git-repo-check", "-"},
+			want: []string{"codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check", "-"},
+		},
+		{
+			name: "pi_default_adds_readonly_tools",
+			in:   []string{"pi", "-p"},
+			want: []string{"pi", "-p", "--tools", "read,grep,find,ls"},
+		},
+		{
+			name: "pi_narrows_tools",
+			in:   []string{"pi", "--tools", "read,bash,edit,write", "-p"},
+			want: []string{"pi", "--tools", "read", "-p"},
+		},
+		{
+			name: "pi_short_flag_and_equals",
+			in:   []string{"pi", "-t", "read,grep,bash", "--tools=bash,write"},
+			want: []string{"pi", "-t", "read,grep", "--tools="},
+		},
+		{
+			name: "wrapper_unchanged",
+			in:   []string{"/opt/bin/wrapper", "--flag"},
+			want: []string{"/opt/bin/wrapper", "--flag"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			orig := slices.Clone(tc.in)
+			got := readOnlyBoardArgv(tc.in)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+			if !slices.Equal(tc.in, orig) {
+				t.Fatalf("input mutated: %q", tc.in)
+			}
+		})
 	}
 }

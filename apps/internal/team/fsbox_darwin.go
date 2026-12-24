@@ -14,7 +14,11 @@ var fsboxToolPath = "/usr/bin/sandbox-exec"
 // engineering activity but denies all file writes except the working
 // directory, the extra writable directories and the basic device nodes.
 func sandboxArgv(argv []string, dir string, writable []string) ([]string, error) {
-	paths, err := sandboxPaths(argv, dir, writable)
+	return sandboxArgvReadOnly(argv, dir, writable, false)
+}
+
+func sandboxArgvReadOnly(argv []string, dir string, writable []string, readOnlyDir bool) ([]string, error) {
+	paths, err := sandboxPathsReadOnly(argv, dir, writable, readOnlyDir)
 	if err != nil {
 		return nil, err
 	}

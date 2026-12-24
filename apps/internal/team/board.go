@@ -80,7 +80,12 @@ func (s *toolSession) invokeBoard(name string, args json.RawMessage) (string, er
 		}
 	}
 	// Keep the request context in the member's history, like every other tool.
+	// Idle board visits record one compact summary back to the real member at
+	// the end instead of appending raw tool arguments or full board pages.
 	defer func() {
+		if s.idleBoard {
+			return
+		}
 		details := []string{req.Message, req.Query, req.Project, req.Issue, req.Worker, req.Before, req.ID}
 		if !read {
 			details = append(details, strings.Join(req.Quotes, ", "))
@@ -113,8 +118,14 @@ func (s *toolSession) invokeBoard(name string, args json.RawMessage) (string, er
 		if len(posts) == 0 || posts[0].ID == "" {
 			return "", fmt.Errorf("board post returned no id")
 		}
+		if s.idleBoard && s.boardVisit != nil {
+			s.boardVisit.recordPost(posts[0].ID)
+		}
 		out, e := json.Marshal(map[string]string{"id": posts[0].ID})
 		return string(out), e
+	}
+	if s.idleBoard && s.boardVisit != nil {
+		s.boardVisit.recordRead()
 	}
 	view := boardReadView{Posts: make([]boardPostView, 0, len(posts))}
 	for _, post := range posts {
