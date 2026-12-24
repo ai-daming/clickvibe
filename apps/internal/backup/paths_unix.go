@@ -40,12 +40,58 @@ func deviceID(info os.FileInfo) uint64 {
 	return 0
 }
 
-// pathsOverlap reports whether two cleaned absolute paths overlap.
-// The comparison is literal: on Linux there is no case folding, short
-// names or joins to fold away, so a plain separator-boundary prefix
-// comparison is the verdict.
-func pathsOverlap(t, s string) bool {
+// lexicalOverlap is the separator-boundary prefix comparison between
+// two cleaned absolute paths. A bare "/" root contains any absolute
+// path.
+func lexicalOverlap(t, s string) bool {
+	t = strings.TrimSuffix(t, string(filepath.Separator))
+	s = strings.TrimSuffix(s, string(filepath.Separator))
 	ts := t + string(filepath.Separator)
 	ss := s + string(filepath.Separator)
 	return strings.HasPrefix(ts, ss) || strings.HasPrefix(ss, ts)
+}
+
+// canonicalPath resolves the deepest existing ancestor of a cleaned
+// absolute path with EvalSymlinks and reattaches the not-yet-created
+// tail as one join. Failure to resolve is reported as false so callers
+// can fail closed.
+func canonicalPath(p string) (string, bool) {
+	cur := filepath.Clean(p)
+	for {
+		_, err := os.Lstat(cur)
+		if err == nil {
+			break
+		}
+		if !os.IsNotExist(err) {
+			return "", false
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	real, err := filepath.EvalSymlinks(cur)
+	if err != nil {
+		return "", false
+	}
+	return filepath.Clean(filepath.Join(real, strings.TrimPrefix(p, cur))), true
+}
+
+// pathsOverlap reports whether two cleaned absolute paths overlap.
+// The literal separator-boundary comparison is the primary verdict; a
+// canonical comparison through the resolved deepest existing ancestor
+// additionally catches a target that reaches a live path through a
+// directory link. Any path that cannot be resolved is treated as
+// overlapping: restore fails closed instead of risking a live source.
+func pathsOverlap(t, s string) bool {
+	if lexicalOverlap(t, s) {
+		return true
+	}
+	tc, tok := canonicalPath(t)
+	sc, sok := canonicalPath(s)
+	if !tok || !sok {
+		return true
+	}
+	return lexicalOverlap(tc, sc)
 }

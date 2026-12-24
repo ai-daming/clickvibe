@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -25,15 +26,24 @@ type RestoreOptions struct {
 // produced by normal Server startup, and Git repositories are usable as
 // plain clones with all local refs intact.
 func Restore(dest, manifestRef, target string, opts RestoreOptions) (*Manifest, error) {
-	if filepath.Clean(dest) == filepath.Clean(target) {
-		return nil, fmt.Errorf("restore target must differ from the destination")
-	}
 	m, err := resolveManifest(dest, manifestRef)
 	if err != nil {
 		return nil, err
 	}
-	if err := checkIsolation(m, target); err != nil {
+	if err := checkIsolation(m, dest, target); err != nil {
 		return nil, err
+	}
+	// Pre-flight: every entry path must be legal on this platform and
+	// every existing directory component below the target must be a
+	// real directory, all before the target is touched at all.
+	for _, e := range m.Entries {
+		p, err := localizeEntryPath(e.Path)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkTargetComponents(target, p); err != nil {
+			return nil, err
+		}
 	}
 	// Pre-flight: every object must exist and verify before the target
 	// is touched at all.
@@ -100,26 +110,76 @@ func resolveManifest(dest, ref string) (*Manifest, error) {
 
 func manifestName(m *Manifest) string { return "manifest-" + m.ID + ".json" }
 
-// checkIsolation refuses a target that overlaps any recorded source
-// path: restore must never rewrite the live installation it came from.
-// The pairwise verdict is the shared pathsOverlap hook: a plain prefix
-// check on Unix, and filesystem-identity resolution on Windows so case
-// aliases, 8.3 short names and joins cannot smuggle a target into a
-// live source — any unresolvable path fails closed.
-func checkIsolation(m *Manifest, target string) error {
+// checkIsolation refuses a target that overlaps the backup destination
+// or any recorded source path: restore must never rewrite what it
+// reads, nor land inside the destination it restores from. The pairwise
+// verdict is the shared pathsOverlap hook: a plain prefix check plus
+// canonical ancestor resolution on Unix, and filesystem-identity
+// resolution on Windows so case aliases, 8.3 short names and joins
+// cannot smuggle a target into a live source — any unresolvable path
+// fails closed.
+func checkIsolation(m *Manifest, dest, target string) error {
 	abs, err := filepath.Abs(target)
 	if err != nil {
 		return err
 	}
 	abs = filepath.Clean(abs)
-	live := append([]string{m.Source.DataDir}, projectPaths(m)...)
+	live := append([]string{dest, m.Source.DataDir}, projectPaths(m)...)
 	for _, src := range live {
 		s := filepath.Clean(mustAbs(src))
 		if pathsOverlap(abs, s) {
-			return fmt.Errorf("%w: target %s overlaps source %s", ErrOverlap, target, src)
+			return fmt.Errorf("%w: target %s overlaps %s", ErrOverlap, target, src)
 		}
 	}
 	return nil
+}
+
+// drivePrefix matches a leading absolute Windows drive form such as
+// C:/ or D:\ — but not the relative C:foo — which is never a legal
+// relative entry path on any platform.
+var drivePrefix = regexp.MustCompile(`^[A-Za-z]:[/\\]`)
+
+// localizeEntryPath converts a manifest slash path to a local path and
+// refuses paths that are empty, denote the root itself, or carry a
+// leading Windows drive form; a colon or backslash inside a Unix file
+// name stays legal.
+func localizeEntryPath(slash string) (string, error) {
+	p, err := filepath.Localize(slash)
+	if err != nil {
+		return "", fmt.Errorf("entry path %q: %w", slash, err)
+	}
+	if filepath.Clean(p) == "." {
+		return "", fmt.Errorf("entry path %q denotes the restore root", slash)
+	}
+	if drivePrefix.MatchString(p) {
+		return "", fmt.Errorf("entry path %q uses a Windows drive form", slash)
+	}
+	return p, nil
+}
+
+// checkTargetComponents rejects links and non-directories in existing
+// parents below the offline target. Missing directories are created later,
+// and renameReplace handles the file itself.
+func checkTargetComponents(target, local string) error {
+	cur := target
+	for {
+		seg, rest, ok := strings.Cut(local, string(filepath.Separator))
+		if !ok {
+			return nil
+		}
+		local = rest
+		cur = filepath.Join(cur, seg)
+		info, err := os.Lstat(cur)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("restore target path %s: %w", cur, err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("restore target path %s is not a directory", cur)
+		}
+	}
 }
 
 func projectPaths(m *Manifest) []string {
