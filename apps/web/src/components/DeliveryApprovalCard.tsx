@@ -22,6 +22,9 @@ interface Props extends ApprovalProps {
   // Full target branch name from the project's status (PR.base is a baseline SHA).
   targetBranch?: string
   onOpenReview?: () => void
+  // #847: entry to the project's rules/config page; the host records the
+  // return-to-issue target, so the page can lead back here.
+  onOpenProjectRules?: () => void
 }
 
 interface ApprovalCandidate {
@@ -31,7 +34,7 @@ interface ApprovalCandidate {
   base: string
 }
 
-export default function DeliveryApprovalCard({ item, targetBranch, onOpenReview, ...approval }: Props) {
+export default function DeliveryApprovalCard({ item, targetBranch, onOpenReview, onOpenProjectRules, ...approval }: Props) {
   // #843: a legacy approval status carrying a terminal outcome is history —
   // it must never offer 批准交付, matching the canvas gating.
   const approving = item.status === 'approval' && !item.outcome
@@ -125,6 +128,16 @@ export default function DeliveryApprovalCard({ item, targetBranch, onOpenReview,
           <span className="text-xs text-inkMuted">
             批准仅对当前候选 {head.slice(0, 10)} 生效；工单留言不会批准交付。
           </span>
+          {onOpenProjectRules && (
+            <button
+              type="button"
+              data-testid="open-project-rules"
+              className="text-xs text-accent underline"
+              onClick={onOpenProjectRules}
+            >
+              查看项目交付规则与试算
+            </button>
+          )}
         </div>
       )}
       {approving && (staleEvidence ? (

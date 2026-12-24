@@ -302,6 +302,10 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			s.serveEvents(w, r)
 			return
 		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/approval/preview" {
+			s.serveApprovalPreview(w, r)
+			return
+		}
 		if r.Method == http.MethodGet && r.URL.Path == "/api/status" {
 			s.serveStatus(w, r, desk)
 			return

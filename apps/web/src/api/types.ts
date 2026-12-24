@@ -500,6 +500,40 @@ export interface ApprovalView {
   error?: string
 }
 
+// One candidate's trial delivery judgment (#847, GET /api/approval/preview).
+// A trial computation only: it never writes configuration and never stands
+// in for the effective rule or an approval. mode 'unknown' carries a bounded
+// error reason instead of a guess.
+export interface ApprovalPreviewView {
+  project: string
+  target_branch: string
+  head?: string
+  base?: string
+  mode: 'manual' | 'branch' | 'paths' | 'auto' | 'unknown'
+  branch_wide?: boolean
+  reason?: string
+  protected_paths_hit?: string[]
+  error?: string
+  comparison?: ApprovalComparisonView
+}
+
+// One hypothetical mode's trial for the same verified candidate (#847
+// scenario 15). mode 'unknown' carries a bounded error reason instead of a
+// guess, and no trial ever reads as a saved or effective setting.
+export interface ApprovalTrialView {
+  mode: 'manual' | 'branch' | 'paths' | 'auto' | 'unknown'
+  branch_wide?: boolean
+  reason?: string
+  protected_paths_hit?: string[]
+  error?: string
+}
+
+export interface ApprovalComparisonView {
+  auto: ApprovalTrialView
+  rules: ApprovalTrialView
+  manual: ApprovalTrialView
+}
+
 export interface RunnerStatusView {
   id: string
   name?: string

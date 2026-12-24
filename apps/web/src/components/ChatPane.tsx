@@ -32,6 +32,8 @@ interface Props extends ApprovalProps {
   // Full target branch name from the selected project's status; PR.base is a
   // baseline SHA and must not stand in for it.
   targetBranch?: string
+  // #847: entry from the delivery approval card to the project's rules page.
+  onOpenProjectRules?: () => void
   modelEnabled: boolean
   roundTimeoutMs?: number
   detailRead?: DetailReadTracker
@@ -72,7 +74,7 @@ const ACTION_LABELS: Record<string, string> = {
   reject_body: '拒绝正文修改',
 }
 
-function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, roundTimeoutMs, onLocate, detailRead, bodyDecisionStore, readIntakeSnapshot, bodyTabHint, targetBranch, ...approval }: Props) {
+function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, roundTimeoutMs, onLocate, detailRead, bodyDecisionStore, readIntakeSnapshot, bodyTabHint, targetBranch, onOpenProjectRules, ...approval }: Props) {
   const { actionBusy, onActionBusyChange, onConflict, onRefresh } = approval
   const devMode = !!conv.issue_id
   const [inputOwner, setInputOwner] = useState<'private-draft' | 'private-talk' | 'issue'>(() =>
@@ -533,6 +535,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         hideLastDraftText={draft?.isLast ?? false}
         approvalProps={approval}
         targetBranch={targetBranch}
+        onOpenProjectRules={onOpenProjectRules}
         answerBusy={busy}
         optionIntent={activeOptionIntent}
         onAnswerOption={(questionId, option) => void answerOption(questionId, option)}

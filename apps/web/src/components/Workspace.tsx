@@ -76,13 +76,41 @@ function discussionError(err: unknown, project: string, issue: string) {
   return err instanceof Error ? `${scope}：${err.message}` : scope
 }
 
+// #847: the rules-page origin survives a browser refresh through session
+// storage — same tab only, no cross-tab or cross-window leak. A stored
+// origin that is malformed is dropped; the origin itself never names a
+// substitute issue.
+const CONFIG_RETURN_KEY = 'cv.config-return'
+
+function readConfigReturn(): { project: string; issue: string } | null {
+  try {
+    const raw = window.sessionStorage?.getItem(CONFIG_RETURN_KEY)
+    if (!raw) return null
+    const v = JSON.parse(raw) as { project?: unknown; issue?: unknown }
+    if (typeof v.project !== 'string' || typeof v.issue !== 'string' || !v.project || !v.issue) return null
+    return { project: v.project, issue: v.issue }
+  } catch {
+    return null
+  }
+}
+
+function writeConfigReturn(value: { project: string; issue: string } | null) {
+  try {
+    if (value) window.sessionStorage?.setItem(CONFIG_RETURN_KEY, JSON.stringify(value))
+    else window.sessionStorage?.removeItem(CONFIG_RETURN_KEY)
+  } catch {
+    // Storage being unavailable (private mode, quota) only loses the
+    // convenience of returning to the issue; nothing else depends on it.
+  }
+}
+
 export default function Workspace(props: WorkspaceProps) {
   const state = useProjectScope(props.focusIssue)
   // Approval recovery (request identity, failed-readback lock and in-flight
   // state) outlives the per-project ProjectDesk remount, keyed by candidate.
   const approvalHost = useApprovalHost()
   // Keep the page and each project's recent visits across project switches.
-  const [page, setPage] = useState<Page>('desk')
+  const [page, setPage] = useState<Page>(() => (readConfigReturn() ? 'config' : 'desk'))
   // Body-decision recovery lives for this Workspace lifetime, keyed by
   // project + issue, so switching tickets or projects keeps an unknown
   // write scoped to its ticket without browser persistence.
@@ -94,6 +122,24 @@ export default function Workspace(props: WorkspaceProps) {
   const startDetailRead = useCallback(() => ++detailReadSeq.current, [])
   const detailReadStarted = useCallback(() => detailReadSeq.current, [])
   const [recent, setRecent] = useState(() => new Map<string, string[]>())
+  // #847: the project rules page remembers the approval card it was opened
+  // from, so 返回工单 leads back to the exact issue across the project switch
+  // and across a refresh of the same tab. The stored origin is cleared on
+  // any navigation away; a missing candidate falls back without opening
+  // another issue.
+  const [configReturn, setConfigReturnRaw] = useState(readConfigReturn)
+  const setConfigReturn = useCallback((value: { project: string; issue: string } | null) => {
+    writeConfigReturn(value)
+    setConfigReturnRaw(value)
+  }, [])
+  const openProjectRules = useCallback(
+    (project: string, issue: string) => {
+      setConfigReturn({ project, issue })
+      if (project && project !== state.project) state.select(project)
+      setPage('config')
+    },
+    [state, setConfigReturn],
+  )
   // The composer unmounts on navigation. Keep unresolved first sends for this workbench.
   const [firstSends] = useState<FirstSends>(() => new Map())
   const rememberConversation = useCallback((project: string, id: string) => {
@@ -150,6 +196,9 @@ export default function Workspace(props: WorkspaceProps) {
       rememberConversation={rememberConversation}
       firstSends={firstSends}
       approvalHost={approvalHost}
+      configReturn={configReturn}
+      onClearConfigReturn={() => setConfigReturn(null)}
+      onOpenProjectRules={openProjectRules}
       {...props}
     />
   )
@@ -173,6 +222,9 @@ function ProjectDesk({
   recentIds,
   rememberConversation,
   firstSends,
+  configReturn,
+  onClearConfigReturn,
+  onOpenProjectRules,
 }: WorkspaceProps & {
   scope: ProjectScope
   page: Page
@@ -184,6 +236,9 @@ function ProjectDesk({
   recentIds: string[]
   rememberConversation: (project: string, id: string) => void
   firstSends: FirstSends
+  configReturn: { project: string; issue: string } | null
+  onClearConfigReturn: () => void
+  onOpenProjectRules: (project: string, issue: string) => void
 }) {
   const { project: current, directory } = scope
   const modelEnabled = directory?.model_enabled !== false
@@ -957,6 +1012,7 @@ function ProjectDesk({
     setTeamDialog(null)
     setDetails(false)
     setProjectLocate(null)
+    onClearConfigReturn()
     if (next === 'desk') newRequirement()
     else setPage(next)
     onNavigate?.()
@@ -1074,6 +1130,14 @@ function ProjectDesk({
                 loading={itemsLoading}
                 refresh={() => void refreshItems()}
                 openIssue={openItem}
+                configReturn={configReturn}
+                onClearConfigReturn={onClearConfigReturn}
+                onReturnToIssue={(project, issue) => {
+                  onClearConfigReturn()
+                  setPage('desk')
+                  if (project === current) openItem(project, issue)
+                  else onOpenIssue?.(project, issue)
+                }}
                 onOpenTeam={(target, id) => openTeam(target, id)}
                 onGraphOpenTeam={(target, id) => openTeam(target, id, undefined, true)}
                 onLocate={handleLocate}
@@ -1126,6 +1190,11 @@ function ProjectDesk({
                   readIntakeSnapshot={readIntakeSnapshot}
                   onLocate={handleLocate}
                   targetBranch={scope.info?.base}
+                  onOpenProjectRules={
+                    conv.project && conv.issue_id
+                      ? () => onOpenProjectRules(conv.project, conv.issue_id as string)
+                      : undefined
+                  }
                   detailRead={detailRead}
                   bodyTabHint={
                     bodyTabHint && conv.project === bodyTabHint.project && conv.issue_id === bodyTabHint.issue

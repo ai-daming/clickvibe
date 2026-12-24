@@ -20,6 +20,7 @@ import { itemKey } from './ops/overviewModel'
 import { matchesStatus, statusOptions } from './ops/projectListModel'
 import { ProjectIdentity, projectReadNotices } from './projectIdentity'
 import ProjectRules from './ProjectRules'
+import ProjectDeliveryPreview from './ProjectDeliveryPreview'
 import TodoPage from './TodoPage'
 import { pages, type ProjectPage as Page, type ProjectScope } from './ProjectNav'
 
@@ -41,6 +42,12 @@ interface Props {
   onGraphOpenTeam?: (project: string, id: string) => void
   onLocate?: (target: OpsLocateTarget) => void
   initialLocate?: LogLocate | UsageLocate | null
+  // #847: the approval card that opened this project's rules page and the
+  // callback leading back to it. Return behavior stays explicit: without a
+  // recorded origin the config page shows no 返回工单 entry.
+  configReturn?: { project: string; issue: string } | null
+  onClearConfigReturn?: () => void
+  onReturnToIssue?: (project: string, issue: string) => void
 }
 
 export default function ProjectPage({
@@ -56,6 +63,9 @@ export default function ProjectPage({
   onGraphOpenTeam = onOpenTeam,
   onLocate,
   initialLocate,
+  configReturn = null,
+  onClearConfigReturn,
+  onReturnToIssue,
 }: Props) {
   const [query, setQuery] = useState('')
   // Issue #842: status filter over the current project's open list. '' keeps
@@ -108,7 +118,16 @@ export default function ProjectPage({
   const searchLimited = historyScope && needle !== '' && history.hasMore
   // Stable scope array for the graph: the graph's model memo depends on it.
   const graphScope = useMemo(() => [project], [project])
-  if (page === 'config') return <ProjectConfig scope={scope} />
+  if (page === 'config')
+    return (
+      <ProjectConfig
+        scope={scope}
+        items={items}
+        configReturn={configReturn}
+        onClearConfigReturn={onClearConfigReturn}
+        onReturnToIssue={onReturnToIssue}
+      />
+    )
   if (page === 'logs' || page === 'usage' || page === 'queue' || page === 'storage') {
     const View = page === 'logs' ? OpsLogs : page === 'queue' ? OpsRuntime : page === 'storage' ? OpsStorage : OpsUsage
     return (
@@ -349,8 +368,31 @@ export default function ProjectPage({
 // fields would look like an effective rule. A successful legacy response that
 // includes the project without approval still renders ProjectRules and its
 // explicit missing-rule notice.
-function ProjectConfig({ scope }: { scope: ProjectScope }) {
+function ProjectConfig({
+  scope,
+  items,
+  configReturn,
+  onClearConfigReturn,
+  onReturnToIssue,
+}: {
+  scope: ProjectScope
+  items: Item[]
+  configReturn: { project: string; issue: string } | null
+  onClearConfigReturn?: () => void
+  onReturnToIssue?: (project: string, issue: string) => void
+}) {
   const { project, info, read } = scope
+  // #847: the trial candidate is a real candidate of this project, verified
+  // from the return target when present, otherwise the pending approval.
+  // A candidate without a verifiable head offers no preview at all — the
+  // rule value above stays the effective truth either way.
+  const withCandidate = items.filter((it) => !it.outcome && typeof it.pr?.head === 'string' && it.pr.head)
+  const candidate =
+    (configReturn && configReturn.project === project
+      ? withCandidate.find((it) => it.issue.id === configReturn.issue)
+      : undefined) ??
+    withCandidate.find((it) => it.status === 'approval') ??
+    withCandidate[0]
   const notices = projectReadNotices(project, info, read, 'config')
   const historicalOnly =
     Boolean(read.error) || (read.loaded && !read.returned.includes(project))
@@ -360,14 +402,27 @@ function ProjectConfig({ scope }: { scope: ProjectScope }) {
         <div className="min-w-0">
           <h1 className="text-2xl font-semibold">项目配置</h1>
           <p className="mt-1 text-xs text-inkMuted">
-            只读查看当前项目与生效交付规则，不替代交付审批，也不保存或切换规则。
+            查看当前项目与生效交付规则，并按现有交付判断试算候选；不替代交付审批。
           </p>
         </div>
+        {configReturn && configReturn.project === project && onReturnToIssue && (
+          <button
+            type="button"
+            data-testid="config-return-issue"
+            className="cv-button"
+            onClick={() => onReturnToIssue(configReturn.project, configReturn.issue)}
+          >
+            返回工单 #{configReturn.issue}
+          </button>
+        )}
         <button
           type="button"
           className="cv-button ml-auto"
           disabled={read.loading}
-          onClick={scope.retry}
+          onClick={() => {
+            onClearConfigReturn?.()
+            scope.retry()
+          }}
         >
           刷新项目资料
         </button>
@@ -389,7 +444,10 @@ function ProjectConfig({ scope }: { scope: ProjectScope }) {
         </div>
       )}
       {info && !historicalOnly ? (
-        <ProjectRules project={info} />
+        <>
+          <ProjectRules project={info} />
+          <ProjectDeliveryPreview project={project} candidate={candidate} />
+        </>
       ) : (
         <div
           data-testid="project-config-known"
