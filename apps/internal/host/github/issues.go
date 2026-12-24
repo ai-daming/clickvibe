@@ -2,12 +2,14 @@ package github
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"iter"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -194,6 +196,68 @@ func (h *Host) openPage(ctx context.Context, since time.Time, after string) ([]p
 		if next == "" || next == after {
 			return nil, "", listFailure("invalid issue cursor")
 		}
+	}
+	page := make([]protocol.Issue, 0, len(r.Issues.Nodes))
+	for _, node := range r.Issues.Nodes {
+		i, err := node.issue()
+		if err != nil {
+			return nil, "", err
+		}
+		page = append(page, i)
+	}
+	return page, next, nil
+}
+
+// HistoryIssues reads one page of a project's issues in every host state,
+// oldest first (#843). cursor is "" for the first page and an opaque
+// NextCursor token afterwards; "" with no further page means the listing
+// is complete. The caller decides which issues are historical: this source
+// stays a plain paged read, so a cancelled issue that is still open on the
+// host can still reach the Server's terminal-state judgment.
+func (h *Host) HistoryIssues(ctx context.Context, cursor string) ([]protocol.Issue, string, error) {
+	var after string
+	if cursor != "" {
+		decoded, err := base64.RawURLEncoding.DecodeString(cursor)
+		if err != nil || !utf8.Valid(decoded) {
+			return nil, "", listFailure("invalid history cursor")
+		}
+		after = string(decoded)
+	}
+	var vars []string
+	labelDecl, labels := "", ""
+	if h.project.RequiredLabel != "" {
+		labelDecl = ", $label: String!"
+		labels = ", labels: [$label]"
+		vars = append(vars, "label="+h.project.RequiredLabel)
+	}
+	if after != "" {
+		vars = append(vars, "after="+after)
+	}
+	query := `query($owner: String!, $name: String!, $after: String` + labelDecl + `) {
+ repository(owner: $owner, name: $name) {
+ issues(first: 50, after: $after, orderBy: {field: CREATED_AT, direction: ASC},
+ filterBy: {states: [OPEN, CLOSED]` + labels + `}) {
+ nodes { ` + issueFields + ` } pageInfo { hasNextPage endCursor }
+ } } }`
+	var r struct {
+		Issues struct {
+			Nodes    []issueNode
+			PageInfo *pageInfo
+		}
+	}
+	if err := h.graphIssues(ctx, query, &r, vars...); err != nil {
+		return nil, "", err
+	}
+	info := r.Issues.PageInfo
+	if info == nil || r.Issues.Nodes == nil {
+		return nil, "", listFailure("incomplete issue page")
+	}
+	next := ""
+	if info.HasNextPage {
+		if info.EndCursor == "" || info.EndCursor == after {
+			return nil, "", listFailure("invalid issue cursor")
+		}
+		next = base64.RawURLEncoding.EncodeToString([]byte(info.EndCursor))
 	}
 	page := make([]protocol.Issue, 0, len(r.Issues.Nodes))
 	for _, node := range r.Issues.Nodes {
