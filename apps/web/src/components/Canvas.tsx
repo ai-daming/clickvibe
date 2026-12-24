@@ -4,10 +4,24 @@ import type { OpsLocateTarget } from './ops/contracts'
 import { dependencyRefs, itemStatusLabel, stallLine, waitingRefs } from './ops/overviewModel'
 import { knownName, MEMBER_STATE_NAMES, ROLE_NAMES } from './ops/runtimeModel'
 import { safeHttpUrl, safePRUrl } from '../lib/url'
+import TeamRail from './team/TeamRail'
+import type { TeamDetailData, TeamMemberKey } from './team/contracts'
+
+export interface CanvasTeamProps {
+  data?: TeamDetailData | null
+  loading?: boolean
+  error?: string | null
+  onRetry?: () => void
+  onOpenTeam?: () => void
+  onSelectMember?: (member: TeamMemberKey) => void
+}
+
 interface Props extends ApprovalProps {
   conv: ConvView
   item?: Item
   onLocate?: (target: OpsLocateTarget) => void
+  /** Issue #841: team detail read shared with the standalone team dialog. */
+  team?: CanvasTeamProps
 }
 
 export default function Canvas(props: Props) {
@@ -18,7 +32,7 @@ export default function Canvas(props: Props) {
   )
 }
 
-function CanvasBody({ conv, item, onLocate }: Props) {
+function CanvasBody({ conv, item, onLocate, team }: Props) {
   if (!conv.issue_id) {
     const draft = conv.drafts[conv.drafts.length - 1]
     return (
@@ -74,23 +88,26 @@ function CanvasBody({ conv, item, onLocate }: Props) {
               execution timeline (DeliveryApprovalCard in ChatTimeline). */}
         </div>
       )}
-      <section className="border-b border-line pb-3">
-        <h2 className="font-semibold">团队</h2>
-        {members.length ? (
-          <ul className="mt-2 space-y-2">
-            {members.map((member, index) => (
-              <li key={member.id + ':' + index}>
-                <p>{knownName(ROLE_NAMES, member.role) || '成员'} <span className="text-inkMuted">{member.id}</span></p>
-                <p className="text-xs text-inkMuted">
-                  {knownName(MEMBER_STATE_NAMES, member.state) || '状态未记录'}{member.activity && ' · ' + member.activity}
-                </p>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="mt-1 text-inkMuted">暂无团队成员记录</p>
-        )}
-      </section>
+      {team ? (
+        <>
+          {members.length > 0 && !hasDetailedTeam(team.data) && (
+            <LegacyTeamSummary members={members} />
+          )}
+          <TeamRail
+            project={conv.project}
+            issue={conv.issue_id}
+            data={team.data}
+            loading={team.loading}
+            error={team.error}
+            onRetry={team.onRetry}
+            onOpenTeam={team.onOpenTeam ?? (() => {})}
+            onSelectMember={team.onSelectMember}
+            onLocate={onLocate}
+          />
+        </>
+      ) : (
+        <LegacyTeamSummary members={members} />
+      )}
       {dependencies.length > 0 && (
         <details>
           <summary className="cursor-pointer font-semibold">依赖</summary>
@@ -120,5 +137,35 @@ function CanvasBody({ conv, item, onLocate }: Props) {
         </section>
       )}
     </div>
+  )
+}
+
+function hasDetailedTeam(data?: TeamDetailData | null): boolean {
+  if (!data) return false
+  if (Array.isArray(data.groups) && data.groups.some((group) => (group.members?.length ?? 0) > 0)) return true
+  return (data.snapshot?.members?.length ?? 0) > 0
+}
+
+type LegacyMember = NonNullable<NonNullable<Item['progress']>['members']>[number]
+
+function LegacyTeamSummary({ members }: { members: LegacyMember[] }) {
+  return (
+    <section className="border-b border-line pb-3">
+      <h2 className="font-semibold">团队</h2>
+      {members.length ? (
+        <ul className="mt-2 space-y-2">
+          {members.map((member, index) => (
+            <li key={member.id + ':' + index}>
+              <p>{knownName(ROLE_NAMES, member.role) || '成员'} <span className="text-inkMuted">{member.id}</span></p>
+              <p className="text-xs text-inkMuted">
+                {knownName(MEMBER_STATE_NAMES, member.state) || '状态未记录'}{member.activity && ' · ' + member.activity}
+              </p>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="mt-1 text-inkMuted">暂无团队成员记录</p>
+      )}
+    </section>
   )
 }

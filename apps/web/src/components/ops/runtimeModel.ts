@@ -423,7 +423,9 @@ function hasTeamSnapshotTotals(snap: unknown): snap is Omit<TeamSnapshotView, 'm
     isCount(snap.limit_seconds) &&
     isCount(snap.watchdog_seconds) &&
     isCount(snap.rotate_bytes) &&
-    typeof snap.paused === 'boolean'
+    typeof snap.paused === 'boolean' &&
+    (snap.session === undefined || typeof snap.session === 'string') &&
+    (snap.instance === undefined || typeof snap.instance === 'string')
 }
 
 export function isValidMemberSnapshot(member: unknown): member is MemberSnapshotView {
@@ -432,6 +434,8 @@ export function isValidMemberSnapshot(member: unknown): member is MemberSnapshot
     typeof member.role === 'string' &&
     typeof member.state === 'string' &&
     (member.activity === undefined || typeof member.activity === 'string') &&
+    (member.model === undefined || typeof member.model === 'string') &&
+    (member.provider === undefined || typeof member.provider === 'string') &&
     isCount(member.elapsed_seconds) &&
     isCount(member.idle_seconds) &&
     isCount(member.context_bytes) &&

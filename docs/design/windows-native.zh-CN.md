@@ -1,6 +1,6 @@
 # ClickVibe 原生 Windows 适配设计
 
-**设计提案。本次只做 Windows 原生适配，整体架构、三端共用的业务规则和 macOS、Linux 的现有行为均不变。** 本文给出四个程序的适配方案、交付顺序和验收方法。Runner 的实机进展见[第二阶段工单验收](windows-runner-stage2-acceptance.zh-CN.md)和[第三阶段常驻热升级验收](windows-runner-stage3-acceptance.zh-CN.md)。
+**设计提案。本次只做 Windows 原生适配，整体架构、三端共用的业务规则和 macOS、Linux 的现有行为均不变。** 本文给出四个程序的适配方案、交付顺序和验收方法。Runner 的实机进展见[第二阶段工单验收](windows-runner-stage2-acceptance.zh-CN.md)、[第三阶段常驻热升级验收](windows-runner-stage3-acceptance.zh-CN.md)和[第四阶段双向接管验收](windows-runner-stage4-acceptance.zh-CN.md)。
 
 目标是在 Windows 本机直接运行 `clickvibe-runner.exe`、`clickvibe-server.exe`、`clickvibe-intake.exe` 和 `clickvibe-backup.exe`，无需 WSL、虚拟机或 Docker。第一步让 Windows 测试机上的 Runner 连接独立的测试 Server。最终验证 Windows 单机运行和与现有 macOS、Linux 机器混合运行。
 
