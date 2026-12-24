@@ -1,13 +1,17 @@
 package node
 
 // Platform-verify runner-side tests (#828): the idle claim poll, the exact
-// head fetch through a local dumb-HTTP Git remote, isolated command
-// execution and the receipt posting, plus the failure paths (fetch failure,
-// failing command, credential-free command environment).
+// head fetch through a lease-scoped Smart HTTP Git channel that mirrors the
+// Server's upload-pack contract (every want line must name the pinned
+// candidate head), isolated command execution and the receipt posting, plus
+// the failure paths (fetch failure, failing command, closed lease window,
+// revoked runner, credential-free command environment).
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -42,19 +46,33 @@ func TestVerifyCommandEnvScrubsCredentials(t *testing.T) {
 }
 
 // verifyFixture builds a two-commit bare repository under tmp and serves it
-// over dumb HTTP under the Server's Git path, mirroring the ordinary claim
-// fetch channel.
+// over the Server's Git path as a lease-scoped Smart HTTP upload-pack
+// channel, mirroring the Server's contract: Bearer authentication, the
+// verification lease header, and want lines limited to the pinned candidate
+// head of the served request.
 type verifyFixture struct {
-	srv    *httptest.Server
-	client *Client
-	base   string
-	head   string
+	t       testing.TB
+	srv     *httptest.Server
+	client  *Client
+	bare    string
+	base    string
+	headOID string
 
 	mu       sync.Mutex
 	claims   int
 	receipts []p.PlatformVerifyReceipt
 	leases   []string
 	claimAck func() (int, any)
+	// reqHead is the pinned candidate head of the served request; every
+	// upload-pack want line must name it.
+	reqHead string
+	// wants records each fetch request's want lines; protocols records the
+	// Git-Protocol header values seen, so tests can prove the fetch never
+	// opens a want-less version-2 negotiation the channel would reject.
+	wants     [][]string
+	protocols []string
+	// problems collects contract violations the Git handler rejected.
+	problems []string
 }
 
 func runGit(t *testing.T, dir string, args ...string) string {
@@ -71,25 +89,22 @@ func runGit(t *testing.T, dir string, args ...string) string {
 // newVerifyFixture prepares the candidate repository (base commit with a
 // file, head commit editing it) and the fake Server: platform-verify/claim
 // returns claimAck's answer, platform-verify/receipt records the receipt and
-// the lease header, and the Git path serves the bare repository over dumb
-// HTTP.
+// the lease header, and the Git path serves the bare repository through a
+// lease-scoped upload-pack channel.
 func newVerifyFixture(t *testing.T, issue string) (*verifyFixture, p.PlatformVerifyRequest) {
 	t.Helper()
 	ctx := t.Context()
 	tmp := t.TempDir()
-	gitDir := filepath.Join(tmp, "api", "v1", "exec", p.ExecGitPath)
-	if err := os.MkdirAll(gitDir, 0o755); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	runGit(t, gitDir, "init", "-q", "--bare", "--template=", "--object-format=sha1", ".")
+	bare := filepath.Join(tmp, "bare.git")
+	runGit(t, tmp, "init", "-q", "--bare", "--template=", "--object-format=sha1", bare)
 	blobPath := filepath.Join(tmp, "file.txt")
 	if err := os.WriteFile(blobPath, []byte("base\n"), 0o644); err != nil {
 		t.Fatalf("write blob: %v", err)
 	}
-	blob := runGit(t, gitDir, "hash-object", "-w", blobPath)
+	blob := runGit(t, bare, "hash-object", "-w", blobPath)
 	commitEnv := []string{"-c", "user.name=test", "-c", "user.email=test@example.invalid"}
 	mktree := gitexec.Command(ctx, "mktree")
-	mktree.Dir = gitDir
+	mktree.Dir = bare
 	mktree.Stdin = strings.NewReader("100644 blob " + blob + "\tfile.txt\n")
 	treeOut, err := mktree.Output()
 	if err != nil {
@@ -97,19 +112,25 @@ func newVerifyFixture(t *testing.T, issue string) (*verifyFixture, p.PlatformVer
 	}
 	tree := strings.TrimSpace(string(treeOut))
 	commit := func(msg string) string {
-		return runGit(t, gitDir, append(append(commitEnv, "commit-tree", "-m", msg), tree)...)
+		return runGit(t, bare, append(append(commitEnv, "commit-tree", "-m", msg), tree)...)
 	}
 	baseOID, headOID := commit("base"), commit("head")
 	if baseOID == headOID {
 		t.Fatalf("distinct commits required, both %s", baseOID)
 	}
-	runGit(t, gitDir, "update-server-info")
+	// A real project repository carries refs; the smart advertisement of an
+	// empty repository would answer nothing.
+	runGit(t, bare, "update-ref", "refs/heads/candidate", headOID)
 
-	f := &verifyFixture{}
+	f := &verifyFixture{t: t, bare: bare, headOID: headOID, reqHead: headOID}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/exec/"+p.PlatformVerifyClaimPath, func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer test" || r.Header.Get("X-ClickVibe-Claim") != "" {
 			http.Error(w, "unexpected authentication", http.StatusUnauthorized)
+			return
+		}
+		if r.Header.Get("X-ClickVibe-Runner-ID") == "" {
+			http.Error(w, "runner identity required", http.StatusBadRequest)
 			return
 		}
 		var poll p.PlatformVerifyClaimPoll
@@ -132,6 +153,7 @@ func newVerifyFixture(t *testing.T, issue string) (*verifyFixture, p.PlatformVer
 			}
 			return
 		}
+		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("/api/v1/exec/"+p.PlatformVerifyReceiptPath, func(w http.ResponseWriter, r *http.Request) {
 		lease := r.Header.Get(p.PlatformVerifyLeaseHeader)
@@ -150,11 +172,13 @@ func newVerifyFixture(t *testing.T, issue string) (*verifyFixture, p.PlatformVer
 		f.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(p.PlatformVerifyReceiptAck{Outcome: p.PlatformVerifyReceiptAccepted, Status: validVerifyStatus(t, receiptBindingRequest(receipt))})
 	})
-	mux.Handle("/api/v1/exec/", http.FileServer(http.Dir(tmp)))
+	mux.HandleFunc("/api/v1/exec/"+p.ExecGitPath, f.serveVerifyGit)
 	f.srv = httptest.NewServer(mux)
 	t.Cleanup(f.srv.Close)
 	f.client = NewClient(f.srv.URL, "test", "", filepath.Join(tmp, "runtime"))
-	f.base, f.head = baseOID, headOID
+	f.client.runnerID = "runner-a"
+	f.client.runnerName = "Runner A"
+	f.base = baseOID
 
 	session := p.RunSession("origin-claim")
 	ref, err := p.ProgressRef(issue)
@@ -183,8 +207,150 @@ func newVerifyFixture(t *testing.T, issue string) (*verifyFixture, p.PlatformVer
 	return f, req
 }
 
+// parseVerifyWants mirrors the Server's lease-scoped upload-pack want scan:
+// one stateless request body's want lines, with malformed pkt-lines making
+// the whole request unparseable.
+func parseVerifyWants(body []byte) ([]string, bool) {
+	var wants []string
+	for i := 0; i+4 <= len(body); {
+		n := 0
+		for _, c := range body[i : i+4] {
+			switch {
+			case c >= '0' && c <= '9':
+				n = n*16 + int(c-'0')
+			case c >= 'a' && c <= 'f':
+				n = n*16 + int(c-'a') + 10
+			default:
+				return nil, false
+			}
+		}
+		if n == 0 {
+			break // flush-pkt: the wants are complete
+		}
+		if n < 4 || i+n > len(body) {
+			return nil, false
+		}
+		line := bytes.TrimRight(body[i+4:i+n], "\n")
+		if fields := strings.Fields(string(line)); len(fields) > 0 && fields[0] == "want" {
+			if len(fields) < 2 {
+				return nil, false
+			}
+			wants = append(wants, fields[1])
+		}
+		i += n
+	}
+	return wants, true
+}
+
+// serveVerifyGit is the fixture's lease-scoped Git Smart HTTP channel. It
+// answers the advertisement and the fetch of the bare repository exactly
+// like the Server: read-only upload-pack under the verification lease, and
+// every want line must name the served request's pinned candidate head.
+func (f *verifyFixture) serveVerifyGit(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") != "Bearer test" {
+		http.Error(w, "unexpected authentication", http.StatusUnauthorized)
+		return
+	}
+	if lease := r.Header.Get(p.PlatformVerifyLeaseHeader); lease == "" {
+		http.Error(w, "verification lease is not active", http.StatusForbidden)
+		return
+	}
+	advertise := strings.HasSuffix(r.URL.Path, "/info/refs")
+	if (advertise && r.Method != http.MethodGet) || (!advertise && r.Method != http.MethodPost) {
+		http.Error(w, "Git method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	f.mu.Lock()
+	if v := r.Header.Get("Git-Protocol"); v != "" {
+		f.protocols = append(f.protocols, v)
+	}
+	f.mu.Unlock()
+	reply := &gitHTTPFixture{w: w, prefix: "001e# service=git-upload-pack\n0000"}
+	var input io.Reader
+	if advertise {
+		if r.URL.Query().Get("service") != "git-upload-pack" {
+			http.Error(w, "only git-upload-pack is available", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+	} else {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "Git request read failed", http.StatusBadRequest)
+			return
+		}
+		wants, ok := parseVerifyWants(body)
+		f.mu.Lock()
+		f.wants = append(f.wants, wants)
+		head := f.reqHead
+		f.mu.Unlock()
+		if !ok || len(wants) == 0 {
+			f.note("upload-pack request without parseable wants")
+			http.Error(w, "verification fetch must want the pinned candidate", http.StatusForbidden)
+			return
+		}
+		for _, want := range wants {
+			if want != head {
+				f.note("upload-pack want outside the pinned candidate: " + want)
+				http.Error(w, "verification fetch is limited to the pinned candidate head", http.StatusForbidden)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
+		reply.prefix = ""
+		input = bytes.NewReader(body)
+	}
+	f.mu.Lock()
+	bare := f.bare
+	f.mu.Unlock()
+	args := []string{"-c", "uploadpack.allowAnySHA1InWant=true", "upload-pack", "--stateless-rpc"}
+	if advertise {
+		args = append(args, "--advertise-refs")
+	}
+	cmd := gitexec.Command(r.Context(), append(args, "--", bare)...)
+	cmd.Stdin, cmd.Stdout = input, reply
+	if v := r.Header.Get("Git-Protocol"); v == "version=2" || v == "version=1" {
+		cmd.Env = append(cmd.Env, "GIT_PROTOCOL="+v)
+	}
+	var diag bytes.Buffer
+	cmd.Stderr = &diag
+	if err := cmd.Run(); err != nil {
+		phase := "fetch"
+		if advertise {
+			phase = "advertise"
+		}
+		f.note(phase + " upload-pack failed: err=" + err.Error() + " diag=" + diag.String() + " bare=" + bare)
+	}
+}
+
+// gitHTTPFixture prepends the smart-HTTP service header to the first write.
+type gitHTTPFixture struct {
+	w      http.ResponseWriter
+	prefix string
+}
+
+func (g *gitHTTPFixture) Write(data []byte) (int, error) {
+	if g.prefix != "" {
+		if _, err := io.WriteString(g.w, g.prefix); err != nil {
+			return 0, err
+		}
+		g.prefix = ""
+	}
+	return g.w.Write(data)
+}
+
+func (f *verifyFixture) note(problem string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.problems = append(f.problems, problem)
+}
+
+// claimResponse builds the fixture's claim answer and repins the served
+// candidate head. The caller already holds f.mu (the claim handler) or is
+// the only goroutine touching the fixture.
 func (f *verifyFixture) claimResponse(t *testing.T, req p.PlatformVerifyRequest, attempt int) any {
 	t.Helper()
+	f.reqHead = req.Binding.Head
 	until := time.Now().Add(time.Minute).UTC()
 	return p.PlatformVerifyClaim{
 		Request: req, Attempt: attempt,
@@ -236,9 +402,23 @@ func TestPlatformVerifyClaimPoll(t *testing.T) {
 	}
 }
 
-// TestPlatformVerifyEndToEnd runs a whole attempt: claim, exact-head fetch
-// through the Git channel, command execution on the checkout, receipt post
-// with the lease.
+// TestPlatformVerifyClaimRevokedStopsPolling proves a 409 on the
+// platform-verify channel classifies as a genuine revocation, the signal the
+// poll loop uses to stop beside the ordinary claim loop.
+func TestPlatformVerifyClaimRevokedStopsPolling(t *testing.T) {
+	f, _ := newVerifyFixture(t, "issue-1")
+	f.mu.Lock()
+	f.claimAck = func() (int, any) { return http.StatusConflict, nil }
+	f.mu.Unlock()
+	_, err := f.client.claimPlatformVerify(t.Context())
+	if !errors.Is(err, ErrRevoked) {
+		t.Fatalf("claim poll error: %v, want ErrRevoked", err)
+	}
+}
+
+// TestPlatformVerifyEndToEnd runs a whole attempt against the lease-scoped
+// Smart HTTP channel: claim, single-want exact-head fetch, command execution
+// on the checkout, receipt post with the lease, workspace cleanup.
 func TestPlatformVerifyEndToEnd(t *testing.T) {
 	f, req := newVerifyFixture(t, "issue-1")
 	f.mu.Lock()
@@ -257,6 +437,19 @@ func TestPlatformVerifyEndToEnd(t *testing.T) {
 	defer f.mu.Unlock()
 	if len(f.receipts) != 1 || len(f.leases) != 1 || f.leases[0] != "lease0001" {
 		t.Fatalf("receipt postings: %d receipts, leases %v", len(f.receipts), f.leases)
+	}
+	// The fetch wanted exactly the pinned head — never the base, never a
+	// want-less version-2 negotiation round the channel would reject.
+	if len(f.wants) != 1 || len(f.wants[0]) != 1 || f.wants[0][0] != req.Binding.Head {
+		t.Fatalf("upload-pack wants: %v, want exactly [%s]", f.wants, req.Binding.Head)
+	}
+	for _, proto := range f.protocols {
+		if proto == "version=2" {
+			t.Fatalf("fetch opened a version-2 negotiation the lease channel rejects: %v", f.protocols)
+		}
+	}
+	if len(f.problems) != 0 {
+		t.Fatalf("git channel contract violations: %v", f.problems)
 	}
 	r := f.receipts[0]
 	if err := r.ValidateFor(req, 1); err != nil {
@@ -356,6 +549,45 @@ func TestPlatformVerifyFailingCommandRecordsFacts(t *testing.T) {
 	}
 	if strings.Contains(r.Cause, f.srv.URL) {
 		t.Fatalf("receipt cause carries the server URL: %q", r.Cause)
+	}
+}
+
+// TestPlatformVerifyLeaseWindowClosedPostsUntested proves a lease whose
+// window no longer admits a command is answered honestly: the command is
+// reported unstarted with an explicit gap, never passed or silently failed.
+func TestPlatformVerifyLeaseWindowClosedPostsUntested(t *testing.T) {
+	f, req := newVerifyFixture(t, "issue-5")
+	f.mu.Lock()
+	f.claimAck = func() (int, any) {
+		f.reqHead = req.Binding.Head
+		return http.StatusOK, p.PlatformVerifyClaim{
+			Request: req, Attempt: 1,
+			Lease: "lease0001", LeaseUntil: time.Now().Add(5 * time.Second).UTC(),
+		}
+	}
+	f.mu.Unlock()
+
+	cfg := Config{Runtime: filepath.Join(t.TempDir(), "runtime")}
+	got, err := f.client.runPlatformVerify(t.Context(), cfg, mustClaim(t, f, req))
+	if err != nil {
+		t.Fatalf("runPlatformVerify: %v", err)
+	}
+	if got != p.PlatformVerifyReceiptAccepted {
+		t.Fatalf("receipt ack: %s", got)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r := f.receipts[0]
+	if r.Outcome != p.PlatformVerifyUntested {
+		t.Fatalf("outcome: %s, want untested", r.Outcome)
+	}
+	if len(r.Gaps) != 1 || !strings.Contains(r.Gaps[0], "not started on this platform: "+req.Commands[0].Name) {
+		t.Fatalf("receipt gaps: %v", r.Gaps)
+	}
+	for _, c := range r.Commands {
+		if c.Outcome != p.PlatformVerifyUntested || c.Cause == "" || !c.StartedAt.IsZero() {
+			t.Fatalf("command not honestly untested: %+v", c)
+		}
 	}
 }
 
