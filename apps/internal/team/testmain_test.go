@@ -29,5 +29,7 @@ func TestMain(m *testing.M) {
 			_ = flag.Set("test.parallel", strconv.Itoa(testParallelFloor))
 		}
 	}
-	os.Exit(m.Run())
+	code := m.Run()
+	cleanupRepoTemplate()
+	os.Exit(code)
 }

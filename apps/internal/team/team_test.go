@@ -27,30 +27,72 @@ func initRepo(t *testing.T) string {
 	return initRepoIn(t, t.TempDir())
 }
 
+// repoTemplate builds one base repository per test process: a git init,
+// base commit and tracked file identical for every fixture. Each fixture
+// copies its private .git tree (a few small files) instead of spawning four
+// git processes, removing thousands of spawns across the package while each
+// test keeps an isolated repository with the same base commit and config.
+var repoTemplate struct {
+	once sync.Once
+	dir  string
+	err  error
+}
+
+func repoTemplateDir() (string, error) {
+	repoTemplate.once.Do(func() {
+		dir, err := os.MkdirTemp("", "cv-team-repo-template-")
+		if err != nil {
+			repoTemplate.err = err
+			return
+		}
+		run := func(args ...string) error {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				return fmt.Errorf("git %v: %s: %w", args, out, err)
+			}
+			return nil
+		}
+		steps := []func() error{
+			func() error { return run("init", "-q", "-b", "main") },
+			// Keep Git maintenance from racing TempDir cleanup.
+			func() error { return run("config", "--local", "maintenance.autoDetach", "false") },
+			func() error { return os.WriteFile(filepath.Join(dir, "base.txt"), []byte("base\n"), 0o644) },
+			func() error { return run("add", ".") },
+			func() error { return run("commit", "-qm", "base") },
+		}
+		for _, step := range steps {
+			if err := step(); err != nil {
+				os.RemoveAll(dir)
+				repoTemplate.err = err
+				return
+			}
+		}
+		repoTemplate.dir = dir
+	})
+	return repoTemplate.dir, repoTemplate.err
+}
+
+func cleanupRepoTemplate() {
+	if dir := repoTemplate.dir; dir != "" {
+		os.RemoveAll(dir)
+	}
+}
+
 // initRepoIn creates the fixture repo under root without touching the
 // process environment, so a parallel test passes its own private temporary
 // directory and never shares repo paths with another test.
 func initRepoIn(t *testing.T, root string) string {
 	t.Helper()
-	repo := filepath.Join(root, "repo")
-	if err := os.MkdirAll(repo, 0o755); err != nil {
+	template, err := repoTemplateDir()
+	if err != nil {
 		t.Fatal(err)
 	}
-	run := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = repo
-		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %s", args, out)
-		}
+	repo := filepath.Join(root, "repo")
+	if err := os.CopyFS(repo, os.DirFS(template)); err != nil {
+		t.Fatalf("copy fixture repo: %v", err)
 	}
-	run("init", "-q", "-b", "main")
-	// Keep Git maintenance from racing TempDir cleanup.
-	run("config", "--local", "maintenance.autoDetach", "false")
-	os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o644)
-	run("add", ".")
-	run("commit", "-qm", "base")
 	return repo
 }
 
