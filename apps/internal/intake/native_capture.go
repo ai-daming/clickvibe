@@ -23,8 +23,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 
+	"github.com/ai-daming/clickvibe/apps/internal/fileopen"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -60,7 +60,7 @@ func intakePrivateCLI(parent string, argv []string) (key, state string, err erro
 	if len(argv) == 0 {
 		return "", "", nil
 	}
-	name := filepath.Base(argv[0])
+	name := protocol.CommandName(argv)
 	var defaultDir string
 	var files []string
 	switch name {
@@ -101,20 +101,7 @@ func intakePrivateCLI(parent string, argv []string) (key, state string, err erro
 		}
 		dest := filepath.Join(state, file)
 		if err == nil {
-			if name == intakeNativePi && file == "auth.json" {
-				// Pi locks the real path beside its credential store; a
-				// symlink would ask it to write in the read-only host config.
-				var data []byte
-				if data, err = os.ReadFile(path); err == nil {
-					if err = os.MkdirAll(filepath.Dir(dest), 0o700); err == nil {
-						err = os.WriteFile(dest, data, 0o600)
-					}
-				}
-			} else {
-				if err = os.MkdirAll(filepath.Dir(dest), 0o700); err == nil {
-					err = os.Symlink(path, dest)
-				}
-			}
+			err = installCLIState(name, file, path, dest)
 		}
 		if err != nil {
 			os.RemoveAll(state)
@@ -141,7 +128,7 @@ func nativeCLIFor(argv []string) string {
 	if len(argv) == 0 {
 		return ""
 	}
-	switch name := filepath.Base(argv[0]); name {
+	switch name := protocol.CommandName(argv); name {
 	case intakeNativeCodex, intakeNativeClaude, intakeNativePi:
 		return name
 	}
@@ -207,7 +194,7 @@ func nativeCLIForArgv(argv []string) string {
 	if len(argv) == 0 {
 		return ""
 	}
-	return filepath.Base(argv[0])
+	return protocol.CommandName(argv)
 }
 
 func nativeJournalRoots(cli string) []string {
@@ -375,7 +362,7 @@ func openNativeFile(file nativeFile) (*os.File, error) {
 	if file.path == "" {
 		return nil, errors.New("native file path unavailable")
 	}
-	f, err := os.OpenFile(file.path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := fileopen.ReadNoFollow(file.path)
 	if err != nil {
 		return nil, err
 	}

@@ -34,8 +34,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 
+	"github.com/ai-daming/clickvibe/apps/internal/winbatch"
 	"golang.org/x/sys/windows"
 )
 
@@ -216,12 +216,6 @@ func runMXCInner(argv []string) int {
 	return mxcExitInnerStartFailed
 }
 
-// mxcCMDPath names the trusted Windows command interpreter; it is only ever
-// started from the container environment, where SystemRoot is ensured.
-func mxcCMDPath() string {
-	return filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe")
-}
-
 // mxcInnerCommand resolves the approved tool — through PATH and PATHEXT for
 // bare names and through PATHEXT suffixing for extension-less absolute paths
 // — before classifying it by the resolved suffix, never by the raw argv[0].
@@ -234,45 +228,25 @@ func mxcInnerCommand(tool []string) (*exec.Cmd, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve the approved command: %v", mxcSanitizeCause(err))
 	}
+	cmd := exec.Command(resolved, tool[1:]...) //nolint:gosec // argv is authorized by the caller
+	cmd.Args[0] = tool[0]
 	switch strings.ToLower(filepath.Ext(resolved)) {
 	case ".cmd", ".bat":
 		abs, err := filepath.Abs(resolved)
 		if err != nil {
 			return nil, fmt.Errorf("resolve the approved command: %v", mxcSanitizeCause(err))
 		}
-		for _, a := range append([]string{abs}, tool...) {
-			if mxcCMDArgLossy(a) {
-				return nil, errors.New("the cmd interpreter cannot pass the arguments losslessly")
-			}
+		if err := winbatch.Configure(cmd, abs); err != nil {
+			return nil, fmt.Errorf("start the approved batch script: %v", err)
 		}
-		return mxcBatchCommand(abs, tool[1:]), nil
-	default:
-		cmd := exec.Command(resolved, tool[1:]...) //nolint:gosec // argv is authorized by the caller
-		cmd.Args[0] = tool[0]
-		return cmd, nil
 	}
-}
-
-// mxcBatchCommand builds the cmd.exe launch for one resolved batch script:
-// /d /v:off /s /c followed by one outer quoted string that wraps the fully
-// quoted absolute script path and every argument — empty strings included,
-// each manually double-quoted, no CRT backslash escaping — exactly as
-// cmd.exe itself parses them.
-func mxcBatchCommand(script string, args []string) *exec.Cmd {
-	cmdPath := mxcCMDPath()
-	cmd := exec.Command(cmdPath) //nolint:gosec // the trusted system interpreter
-	line := windows.ComposeCommandLine([]string{cmdPath}) + ` /d /v:off /s /c ""` +
-		strings.Join(append([]string{script}, args...), `" "`) + `""`
-	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: line}
-	return cmd
+	return cmd, nil
 }
 
 // mxcCMDArgLossy reports whether the cmd interpreter would consume part of
-// the argument: metacharacters and newlines are refused, while backslashes
-// and ordinary text (including a normal .cmd path and non-ASCII arguments)
-// stay allowed.
+// the argument; the refusal set lives in the winbatch package.
 func mxcCMDArgLossy(a string) bool {
-	return strings.ContainsAny(a, "%\"^&|<>\r\n")
+	return winbatch.Lossy(a)
 }
 
 // mxcWriteStatus records the inner pid as the start confirmation. The file

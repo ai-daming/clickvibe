@@ -15,7 +15,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -430,34 +429,14 @@ func (e *Engine) readMaterialForArchive(id string, size int64) (data []byte, mis
 		return nil, false, err
 	}
 	defer root.Close()
-	info, err := root.Lstat(id)
-	if os.IsNotExist(err) {
-		return nil, true, nil
-	}
+	f, missing, err := openMaterialFile(root, id)
 	if err != nil {
 		return nil, false, err
 	}
-	if !info.Mode().IsRegular() {
+	if missing {
 		return nil, true, nil
-	}
-	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
-		return nil, true, nil
-	}
-	f, err := root.OpenFile(id, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, true, nil
-		}
-		return nil, false, err
 	}
 	defer f.Close()
-	opened, err := f.Stat()
-	if err != nil {
-		return nil, false, err
-	}
-	if again, lerr := root.Lstat(id); lerr != nil || !os.SameFile(again, opened) {
-		return nil, true, nil
-	}
 	limit := int64(64 << 20)
 	if size > 0 && size < limit {
 		limit = size

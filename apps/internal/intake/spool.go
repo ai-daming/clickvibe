@@ -16,8 +16,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 
+	"github.com/ai-daming/clickvibe/apps/internal/fileopen"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -255,7 +255,7 @@ func appendMissingRecord(rec *protocol.IntakeRecord, gap string) {
 }
 
 func verifySpoolFile(path string, want protocol.JournalEntry) error {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := fileopen.ReadNoFollow(path)
 	if err != nil {
 		return err
 	}

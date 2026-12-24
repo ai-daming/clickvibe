@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -319,8 +320,8 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	reclaimModelTemp(os.TempDir(), time.Now(), modelTempNote)
 	// Keep the checkout out of the working directory. The snapshot tools
 	// resolve paths against the bound project, independent of the CLI.
-	// The marked directory carries a flock the model subprocess inherits
-	// through ExtraFiles, so a parent crash cannot make a live run look
+	// The marked directory carries a lock the model subprocess inherits
+	// through startModel's platform handle handoff, so a parent crash cannot make a live run look
 	// abandoned; a failed call cleans up, a killed one leaves a marked,
 	// reclaimable directory.
 	lock, dir, err := tw.Create(os.TempDir(), modelTempPrefix)
@@ -346,9 +347,6 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	cmd.Env = env
 	cmd.Dir = dir
 	cmd.Stdin = bytes.NewReader([]byte(prompt))
-	// fd 3: the marker lock. As long as the CLI lives, the directory it
-	// works in stays locked even if this process dies.
-	cmd.ExtraFiles = []*os.File{lock}
 	var out, errBuf bytes.Buffer
 	// One extra byte is buffered past the limit so an over-limit output is
 	// detected even if the CLI exits successfully.
@@ -377,7 +375,10 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 			cmd.Env = env
 		}
 	}
-	runErr := cmd.Run()
+	runErr := startModel(cmd, lock)
+	if runErr == nil {
+		runErr = cmd.Wait()
+	}
 	rawOut := out.String()
 
 	reply := ""
@@ -495,8 +496,13 @@ func envWithout(env []string, key string) []string {
 }
 
 // Do not pass channel, repository or inter-service credentials to the CLI.
+// Windows environment variable names are case-insensitive, so the key is
+// upper-cased there before matching the same prefix list as Unix.
 func credential(kv string) bool {
 	key, _, _ := strings.Cut(kv, "=")
+	if runtime.GOOS == "windows" {
+		key = strings.ToUpper(key)
+	}
 	for _, prefix := range []string{"CV_", "CLICKVIBE_", "FEISHU_", "GH_", "GITHUB_", "GIT_", "SSH_"} {
 		if strings.HasPrefix(key, prefix) {
 			return true
