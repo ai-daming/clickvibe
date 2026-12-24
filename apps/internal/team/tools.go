@@ -169,6 +169,7 @@ type toolSession struct {
 	launch        *launchSpan       // one actual CLI launch; nil without an attached journal
 	answeredLead  bool              // this session sent a private message to the lead
 	execIdent     EvidenceIdent     // cv_exec's preallocated evidence identity; Kind empty otherwise
+	conclIdent    EvidenceIdent     // the formal conclusion record's preallocated identity; Seq 0 otherwise
 	execBodies    map[string]string // cv_exec's run bodies (exit report, full stdout); nil otherwise
 	execGaps      []string          // cv_exec's capture gaps (version, start, interruption, drain); nil otherwise
 }
@@ -425,6 +426,15 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 	if err := t.logEvent(s.logContext(), call); err != nil {
 		return modeltools.Reply("", err)
 	}
+	// A reviewer's formal conclusion tool call is itself review evidence:
+	// preallocate the tool record's identity before acceptance, so the
+	// approval snapshot binds exactly the summary this call emits. Without
+	// a journal no record is emitted and nothing may be bound.
+	if m.role == "reviewer" && t.evidenceJournalOf() != nil &&
+		(name == "cv_approve" || name == "cv_changes" || name == "cv_wait") {
+		s.conclIdent = t.evidenceIdent(EvidenceTool, m)
+		s.conclIdent.Seq = t.nextEvidenceSeq(EvidenceTool, m.id)
+	}
 	started := time.Now()
 	text, err := s.invoke(name, args)
 	if err == nil && name == "cv_assign" {
@@ -436,7 +446,6 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 	// One evidence record per invocation, paired with it by the
 	// pre-allocated sequence: the redacted arguments, the result and — for
 	// cv_exec — the full output before the reply bound.
-	kind := EvidenceTool
 	outcome, cause := "ok", ""
 	if err != nil {
 		outcome, cause = "error", oneLine(protocol.Diagnostic(err.Error()))
@@ -451,10 +460,16 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 	if resultCut {
 		gaps = append(gaps, "bodies/result.txt truncated at the archive cap")
 	}
+	kind := EvidenceTool
 	ident := s.execIdent
-	if name != "cv_exec" {
-		ident = s.team.evidenceIdent(kind, s.me)
-	} else {
+	switch {
+	case s.conclIdent.Seq > 0:
+		// The formal conclusion's record pairs with the identity its
+		// approval snapshot already bound: same sequence, same standing IDs.
+		ident, s.conclIdent = s.conclIdent, EvidenceIdent{}
+	case name != "cv_exec":
+		ident = t.evidenceIdent(kind, m)
+	default:
 		// The exec run's structured exit facts and the complete redacted
 		// stdout join the arguments and result in the same record: exactly
 		// one record per invocation, no duplicated archive.
@@ -767,7 +782,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 				t.note("lead", fmt.Sprintf("%s's formal %s handoff was refused and nothing was recorded: %s. Text before an accepted handoff is not a formal receipt.", m.id, op.Action, protocol.Diagnostic(err.Error())))
 				return "", fmt.Errorf("%v Refused — nothing was recorded; correct and restate the whole handoff in this session.", err)
 			}
-			if err := t.acceptReviewConclusion(s.ctx, m, &op, s.cand); err != nil {
+			if err := t.acceptReviewConclusion(s.ctx, m, &op, s.cand, s.conclIdent); err != nil {
 				if op.recordErr != nil || op.recordGap != nil {
 					s.next = op // stop this session: the attempted conclusion is settled (failed gap or fatal gap)
 				}

@@ -207,6 +207,15 @@ type Review struct {
 	// batch's invitation. A conclusion never carries assignments — it
 	// judges, it organizes nobody.
 	Assignments []ReviewAssignment `json:"assignments,omitempty"`
+	// Basis is the optional verifiable basis a formal conclusion records
+	// with its judgment: the plan, feedback and check facts it rested on
+	// and the mandatory-evidence snapshot still pending (see ReviewBasis,
+	// #820). Optional everywhere, so older records keep the legacy shape;
+	// an invitation and a reset state no judgment and refuse one. Because
+	// the field lives on the record itself, a sameReview comparison over
+	// reflect.DeepEqual and a retry that re-reports the same basis stay
+	// equal without any special handling.
+	Basis *ReviewBasis `json:"basis,omitempty"`
 }
 
 // Assignment returns the invitation's assignment for the named member, or
@@ -245,6 +254,11 @@ func (r Review) Validate() error {
 		return r.validateReset()
 	default:
 		return fmt.Errorf("decision %q is not approve, changes, wait, %s or %s", r.Decision, DecisionInvite, DecisionReset)
+	}
+	if r.Basis != nil {
+		if err := r.Basis.Valid(); err != nil {
+			return fmt.Errorf("review basis: %w", err)
+		}
 	}
 	switch r.Kind {
 	case "", KindSpecialist, KindConsult:
@@ -326,6 +340,8 @@ func (r Review) validateInvite() error {
 		return errors.New("an invitation binds each reviewer's definition and guidance version inside its assignments, not at the record level")
 	case r.Scope != "" || r.Assigned != "":
 		return errors.New("an invitation binds each specialist's formal scope inside its assignments, not at the record level")
+	case r.Basis != nil:
+		return errors.New("an invitation states no judgment, so it records no review basis")
 	}
 	if r.Round < 1 {
 		return errors.New("an invitation event needs its program-assigned round")
