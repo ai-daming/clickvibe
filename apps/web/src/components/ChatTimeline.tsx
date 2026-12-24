@@ -27,6 +27,8 @@ interface Props {
   // approval card in the execution timeline is the single approve entry.
   approvalProps?: ApprovalProps
   targetBranch?: string
+  // #847: entry from the approval card to the project's rules/config page.
+  onOpenProjectRules?: () => void
   bodyDecision?: BodyDecisionView
   round?: ConvView['round']
   bodyTabHint?: BodyTabHint | null
@@ -43,7 +45,7 @@ export default function ChatTimeline(props: Props) {
   return <Thread key={key} {...props} />
 }
 
-function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issueMessages, hideLastDraftText, approvalProps, targetBranch, round = conv.round, bodyDecision, bodyTabHint, answerBusy, optionIntent, onAnswerOption }: Props) {
+function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issueMessages, hideLastDraftText, approvalProps, targetBranch, onOpenProjectRules, round = conv.round, bodyDecision, bodyTabHint, answerBusy, optionIntent, onAnswerOption }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const originRef = useRef<HTMLDivElement>(null)
   const stuckToBottom = useRef(true)
@@ -111,7 +113,7 @@ function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issu
       className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3"
     >
       {item && isDeliveryPhase(item) && approvalProps && (
-        <DeliveryApprovalCard item={item} {...approvalProps} targetBranch={targetBranch} onOpenReview={conv.issue_id ? () => changeTab(1) : undefined} />
+        <DeliveryApprovalCard item={item} {...approvalProps} targetBranch={targetBranch} onOpenReview={conv.issue_id ? () => changeTab(1) : undefined} onOpenProjectRules={onOpenProjectRules} />
       )}
       {(reviewing || waiting || hasDependencies) && (
         <section className="space-y-1 rounded-lg border border-line p-3 text-sm" aria-label="当前执行状态">

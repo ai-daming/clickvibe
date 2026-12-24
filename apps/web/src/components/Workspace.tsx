@@ -94,6 +94,17 @@ export default function Workspace(props: WorkspaceProps) {
   const startDetailRead = useCallback(() => ++detailReadSeq.current, [])
   const detailReadStarted = useCallback(() => detailReadSeq.current, [])
   const [recent, setRecent] = useState(() => new Map<string, string[]>())
+  // #847: the project rules page remembers the approval card it was opened
+  // from, so 返回工单 leads back to the exact issue across the project switch.
+  const [configReturn, setConfigReturn] = useState<{ project: string; issue: string } | null>(null)
+  const openProjectRules = useCallback(
+    (project: string, issue: string) => {
+      setConfigReturn({ project, issue })
+      if (project && project !== state.project) state.select(project)
+      setPage('config')
+    },
+    [state],
+  )
   // The composer unmounts on navigation. Keep unresolved first sends for this workbench.
   const [firstSends] = useState<FirstSends>(() => new Map())
   const rememberConversation = useCallback((project: string, id: string) => {
@@ -150,6 +161,9 @@ export default function Workspace(props: WorkspaceProps) {
       rememberConversation={rememberConversation}
       firstSends={firstSends}
       approvalHost={approvalHost}
+      configReturn={configReturn}
+      onClearConfigReturn={() => setConfigReturn(null)}
+      onOpenProjectRules={openProjectRules}
       {...props}
     />
   )
@@ -173,6 +187,9 @@ function ProjectDesk({
   recentIds,
   rememberConversation,
   firstSends,
+  configReturn,
+  onClearConfigReturn,
+  onOpenProjectRules,
 }: WorkspaceProps & {
   scope: ProjectScope
   page: Page
@@ -184,6 +201,9 @@ function ProjectDesk({
   recentIds: string[]
   rememberConversation: (project: string, id: string) => void
   firstSends: FirstSends
+  configReturn: { project: string; issue: string } | null
+  onClearConfigReturn: () => void
+  onOpenProjectRules: (project: string, issue: string) => void
 }) {
   const { project: current, directory } = scope
   const modelEnabled = directory?.model_enabled !== false
@@ -957,6 +977,7 @@ function ProjectDesk({
     setTeamDialog(null)
     setDetails(false)
     setProjectLocate(null)
+    onClearConfigReturn()
     if (next === 'desk') newRequirement()
     else setPage(next)
     onNavigate?.()
@@ -1074,6 +1095,14 @@ function ProjectDesk({
                 loading={itemsLoading}
                 refresh={() => void refreshItems()}
                 openIssue={openItem}
+                configReturn={configReturn}
+                onClearConfigReturn={onClearConfigReturn}
+                onReturnToIssue={(project, issue) => {
+                  onClearConfigReturn()
+                  setPage('desk')
+                  if (project === current) openItem(project, issue)
+                  else onOpenIssue?.(project, issue)
+                }}
                 onOpenTeam={(target, id) => openTeam(target, id)}
                 onGraphOpenTeam={(target, id) => openTeam(target, id, undefined, true)}
                 onLocate={handleLocate}
@@ -1126,6 +1155,11 @@ function ProjectDesk({
                   readIntakeSnapshot={readIntakeSnapshot}
                   onLocate={handleLocate}
                   targetBranch={scope.info?.base}
+                  onOpenProjectRules={
+                    conv.project && conv.issue_id
+                      ? () => onOpenProjectRules(conv.project, conv.issue_id as string)
+                      : undefined
+                  }
                   detailRead={detailRead}
                   bodyTabHint={
                     bodyTabHint && conv.project === bodyTabHint.project && conv.issue_id === bodyTabHint.issue
