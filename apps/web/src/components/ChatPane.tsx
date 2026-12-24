@@ -107,6 +107,20 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   const [pendingUpload, setPendingUpload] = useState<{
     requestId: string; refsJson: string; files: File[]; replyHold: string | null
   } | null>(null)
+  // Direct option answers carry their own identity, separate from the
+  // composer intent: clicking an option never consumes or clears the typed
+  // draft or unsent attachments, and an unknown outcome retries the exact
+  // same question/answer request. The intent is scoped to the question it
+  // answers, so a changed or answered question can never reuse it.
+  const [optionIntent, setOptionIntent] = useState<{
+    requestId: string
+    project: string
+    issue: string
+    questionId: string
+    text: string
+    accepted?: boolean
+  } | null>(null)
+  const [optionError, setOptionError] = useState<{ questionId: string; message: string } | null>(null)
 
   if (devMode && inputOwner !== 'issue') {
     // A first binding keeps an ordinary unsent draft. Once used for a
@@ -152,6 +166,29 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   const currentReplyHold = useRef(replyHold)
   useLayoutEffect(() => { currentReplyHold.current = replyHold }, [replyHold])
   const approvalPRUrl = safePRUrl(item?.pr)
+  const currentQuestionId = item?.question_id ?? ''
+  const convIssueId = conv.issue_id ?? ''
+  const activeOptionIntent =
+    optionIntent &&
+    currentQuestionId &&
+    optionIntent.questionId === currentQuestionId &&
+    optionIntent.project === conv.project &&
+    optionIntent.issue === convIssueId
+      ? optionIntent
+      : null
+  const optionErrorText =
+    optionError && currentQuestionId && optionError.questionId === currentQuestionId ? optionError.message : null
+
+  useEffect(() => {
+    if (!item || !optionIntent) return
+    if (
+      optionIntent.questionId !== currentQuestionId ||
+      optionIntent.project !== conv.project ||
+      optionIntent.issue !== convIssueId
+    ) {
+      setOptionIntent(null)
+    }
+  }, [item, currentQuestionId, conv.project, convIssueId, optionIntent])
   const sending = useRef(false)
 
   const submitTalk = (payload: Record<string, unknown>) => apiTalk(payload, files, roundTimeoutMs)
@@ -294,6 +331,59 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     }
   }
 
+  const answerOption = async (questionId: string, optionText: string) => {
+    if (busy || !item || !devMode) return
+    if (!questionId || item.question_id !== questionId || optionText.trim() === '') return
+    if (item.project !== conv.project || item.issue.id !== convIssueId) return
+    const pending = activeOptionIntent
+    if (pending?.accepted) return
+    if (pending && pending.text !== optionText) {
+      setOptionError({ questionId, message: '上一次选项答复结果尚未确认，请先重试原选项或改为新答复' })
+      return
+    }
+    const requestId = pending ? pending.requestId : newClientRef()
+    const nextIntent = {
+      requestId,
+      project: item.project,
+      issue: item.issue.id,
+      questionId,
+      text: optionText,
+    }
+    setOptionError(null)
+    setOptionIntent(nextIntent)
+    setBusy(true)
+    try {
+      await apiPost('/api/actions', {
+        project: item.project,
+        issue: item.issue.id,
+        action: 'reply',
+        text: optionText,
+        question_id: questionId,
+        expected_status: item.status,
+        request_id: requestId,
+      })
+      setOptionIntent({ ...nextIntent, accepted: true })
+      onRefresh()
+    } catch (err) {
+      const conflict = conflictMessage(err)
+      if (conflict) {
+        // A definite 409 means the request was rejected — the outcome is
+        // known, not unknown. Drop the pending intent immediately so the
+        // "结果未确认" banner never appears and re-choosing is not
+        // blocked while the refresh is still in flight; the conflict
+        // notice and the refresh stay.
+        setOptionIntent(null)
+        setOptionError({ questionId, message: conflict })
+        onRefresh()
+      } else {
+        // Unknown outcome (network failure / 503): keep the same request
+        // identity so a retry reconciles the original request.
+        setOptionError({ questionId, message: err instanceof Error ? err.message : '发送失败，请稍后重试' })
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
   const submitAction = async (action: string, path: string, fields: Record<string, unknown>) => {
     if (!item || actionBusy || pendingAction) return false
     setActionError(null)
@@ -362,6 +452,9 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         onLocate={onLocate}
         issueMessages={issueMessages}
         hideLastDraftText={draft?.isLast ?? false}
+        answerBusy={busy}
+        optionIntent={activeOptionIntent}
+        onAnswerOption={(questionId, option) => void answerOption(questionId, option)}
         bodyDecision={bodyDecision}
         bodyTabHint={bodyTabHint}
       />
@@ -441,6 +534,32 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             ) : null}
           </div>
         )}
+        {activeOptionIntent && (
+          <div
+            className="flex items-center justify-between rounded-xl bg-accentSoft px-3 py-2 text-sm"
+            role="status"
+            data-testid={activeOptionIntent.accepted ? 'option-intent-accepted' : 'option-intent-pending'}
+          >
+            <span>
+              {activeOptionIntent.accepted
+                ? `已提交选项答复「${activeOptionIntent.text}」，正在刷新结果。`
+                : `选项答复「${activeOptionIntent.text}」结果未确认，重试将核对原操作。`}
+            </span>
+            {!activeOptionIntent.accepted && (
+              <button
+                type="button"
+                data-testid="option-intent-reset"
+                onClick={() => {
+                  setOptionIntent(null)
+                  setOptionError(null)
+                }}
+                className="ml-3 shrink-0 rounded-md border border-line px-2 py-0.5 text-xs text-ink hover:bg-surface"
+              >
+                改为新答复
+              </button>
+            )}
+          </div>
+        )}
         {(retryTalk || retryReply || retryUpload) && !busy && (
           <div className="flex items-center justify-between rounded-xl bg-accentSoft px-3 py-2 text-sm" role="status" data-testid="intent-pending">
             <span>结果未确认，重试将核对原操作。{retryReply ? '原操作为答复。' : retryUpload ? '原操作为附件发送。' : '原操作为工单留言。'}</span>
@@ -461,6 +580,11 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         {error && (
           <div role="alert" className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
             {error}
+          </div>
+        )}
+        {optionErrorText && (
+          <div role="alert" className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
+            {optionErrorText}
           </div>
         )}
         {!devMode && !modelEnabled && (
