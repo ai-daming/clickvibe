@@ -30,7 +30,6 @@ func newQuerySession(t *testing.T) (*team, *member, *toolSession) {
 }
 
 func TestTeamQueryMemberStatus(t *testing.T) {
-	t.Parallel()
 	tm, _, sess := newQuerySession(t)
 	tm.members["dev"].task = "修复登录表单"
 	tm.busy = map[string]bool{"dev": true}
@@ -82,7 +81,6 @@ func TestTeamQueryMemberStatus(t *testing.T) {
 }
 
 func TestTeamQueryArtifactPagination(t *testing.T) {
-	t.Parallel()
 	tm, _, sess := newQuerySession(t)
 	tm.members["成员"] = &member{id: "成员", role: "worker"}
 	for _, tc := range []struct {
@@ -140,7 +138,6 @@ func TestTeamQueryArtifactPagination(t *testing.T) {
 }
 
 func TestTeamQueryArtifactRejected(t *testing.T) {
-	t.Parallel()
 	tm, _, sess := newQuerySession(t)
 	root := filepath.Join(tm.dir, "artifacts")
 	lead := mustMkdir(t, filepath.Join(root, "lead"))

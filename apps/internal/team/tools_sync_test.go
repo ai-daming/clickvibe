@@ -13,7 +13,6 @@ import (
 // TestSyncToolVisibility: only a worker's non-reply round is offered cv_sync.
 // Reviewers, leads and reply rounds never see it.
 func TestSyncToolVisibility(t *testing.T) {
-	t.Parallel()
 	worker := toolsFor("worker", false, false)
 	found := false
 	for _, d := range worker {
@@ -52,7 +51,6 @@ func TestSyncToolVisibility(t *testing.T) {
 // cv_sync existed — and one that names it — both bind for the worker role,
 // and narrowing only removes.
 func TestSyncAllowlistCompatibility(t *testing.T) {
-	t.Parallel()
 	legacy := []string{"cv_team", "cv_talk", "cv_inbox", "cv_done"}
 	sp, err := bindSpecialist(p.Models{Specialists: []p.Specialist{{ID: "legacy-worker", Tools: legacy}}}, "legacy-worker", map[string][]skill{})
 	if err != nil {
@@ -80,7 +78,6 @@ func TestSyncAllowlistCompatibility(t *testing.T) {
 // TestSyncPromptOwnership: a worker that owns cv_sync is told how to use it;
 // a narrowed worker and the reviewer are never told the tool exists.
 func TestSyncPromptOwnership(t *testing.T) {
-	t.Parallel()
 	full := memberInstructions(&team{}, &member{id: "w", role: "worker"})
 	if !strings.Contains(full, "cv_sync") || !strings.Contains(full, "integration baseline") {
 		t.Fatal("a full worker keeps the sync paragraph", full)
@@ -105,7 +102,6 @@ func TestSyncPromptOwnership(t *testing.T) {
 // current implementation returns, including an error, with no handoff
 // recorded and no arguments accepted.
 func TestSyncInvocationReturnsStatusAsIs(t *testing.T) {
-	t.Parallel()
 	me := &member{id: "dev", role: "worker"}
 	tm := &team{job: p.Job{}, sink: &memSink{}, members: map[string]*member{"dev": me}, inbox: map[string][]msg{}, wake: make(chan struct{}, 1)}
 	sess := newSession(context.Background(), tm, me, false)

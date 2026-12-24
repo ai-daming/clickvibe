@@ -23,7 +23,6 @@ func toolDescription(t *testing.T, role, name string) string {
 // the current Runner or an authorized environment can supply is a blocking
 // gap, and post-deployment verification is recorded as residual risk.
 func TestReviewerEnvironmentBoundaryPrompt(t *testing.T) {
-	t.Parallel()
 	text := memberInstructions(&team{}, &member{id: "review", role: "reviewer"})
 	for _, want := range []string{
 		"no real-device acceptance environment by default",
@@ -85,7 +84,6 @@ func TestReviewerEnvironmentBoundaryPrompt(t *testing.T) {
 // infrastructure; and actionable options including ship-now/verify-after-
 // deployment when an external environment boundary needs human judgment.
 func TestLeadUserFacingCommunicationPrompt(t *testing.T) {
-	t.Parallel()
 	text := memberInstructions(&team{}, &member{id: "lead", role: "lead"})
 	for _, want := range []string{
 		"plain business language",
@@ -137,7 +135,6 @@ func TestLeadUserFacingCommunicationPrompt(t *testing.T) {
 // role prompts and tool descriptions so no contradictory environment-wait or
 // user-question wording remains.
 func TestStandaloneTeamDesignPolicy(t *testing.T) {
-	t.Parallel()
 	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "docs", "design", "standalone-team.md"))
 	if err != nil {
 		t.Fatal(err)

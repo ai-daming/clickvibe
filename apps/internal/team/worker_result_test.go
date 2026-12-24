@@ -10,7 +10,6 @@ import (
 // integrable, and any worker still active with unintegrable or unintegrated
 // work keeps the run outstanding.
 func TestWorkerResultRound(t *testing.T) {
-	t.Parallel()
 	newTeam := func() *team {
 		return &team{
 			members: map[string]*member{"w": {id: "w", role: "worker", deleg: 2}},

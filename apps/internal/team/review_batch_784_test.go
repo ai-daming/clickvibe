@@ -112,7 +112,6 @@ func review784EventMap(sink *memSink) map[string]protocol.Event {
 // (#784). Each round's evidence keeps its own IDs and content, and a resend
 // of an archived launch still carries the same standing IDs.
 func TestReviewerReReviewContinuesLaunchSequence(t *testing.T) {
-	t.Parallel()
 	tm, sink := review784Team(t)
 	journal := tm.launch.(*review784Journal)
 	slot := reviewerSlot{id: "review"}

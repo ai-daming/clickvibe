@@ -58,7 +58,6 @@ func waitForEvent(t *testing.T, sink *memSink, kind string) {
 // a stale branch — must cancel and join it before returning. A leaked
 // watcher would keep polling a run that no longer exists.
 func TestStaleBranchEarlyReturnJoinsBudgetWatcher(t *testing.T) {
-	t.Parallel()
 	repo, bin, dir := serialFixture(t)
 	base := headSHA(t, repo)
 	stale := moveHead(t, repo)

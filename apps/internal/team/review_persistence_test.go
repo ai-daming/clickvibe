@@ -281,7 +281,6 @@ func TestRecoveredChangesContinuesOrderAndFindings(t *testing.T) {
 // reviewer decision share the same write-confirmation path and preserve their
 // original fields and candidate binding when recovered from the Server.
 func TestPersistRoundRecoversEveryRecordKind(t *testing.T) {
-	t.Parallel()
 	records := []p.Review{
 		{Round: 1, Decision: p.DecisionInvite, Message: "brief", Head: "cand", Base: "base", Digest: "d1",
 			Assignments: []p.ReviewAssignment{{Member: "r1", Reviewer: "builtin", Guidance: "g1"}}},
@@ -401,7 +400,6 @@ func (s *rejectingReviewSink) ReviewRounds(context.Context) ([]p.Review, error) 
 // refused before applying is reported as not recorded without an unnecessary
 // authoritative read or retry.
 func TestDefinitiveRecordRejectionIsNotUnknown(t *testing.T) {
-	t.Parallel()
 	sink := &rejectingReviewSink{memSink: &memSink{}}
 	tm := &team{sink: sink, inbox: map[string][]msg{}}
 	r := p.Review{Round: 1, Decision: "approve", Message: "ok", Head: "cand", Base: "base", Digest: "d1",
@@ -427,7 +425,6 @@ func TestDefinitiveRecordRejectionIsNotUnknown(t *testing.T) {
 // and exposes the gap to the Lead — the Reviewer must restate the conclusion
 // instead of the next claim trusting a local memory record.
 func TestFormalRecordToolAcceptanceBoundary(t *testing.T) {
-	t.Parallel()
 	for _, kind := range []string{"approve", "reset"} {
 		t.Run(kind, func(t *testing.T) {
 			inner := &memSink{}

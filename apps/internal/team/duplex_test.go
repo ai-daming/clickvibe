@@ -11,7 +11,6 @@ import (
 )
 
 func TestDuplexRoundTrip(t *testing.T) {
-	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var out bytes.Buffer
@@ -44,7 +43,6 @@ func TestDuplexRoundTrip(t *testing.T) {
 }
 
 func TestDuplexSendRejection(t *testing.T) {
-	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	send := func(ctx context.Context, w io.Writer) error {
@@ -66,7 +64,6 @@ func TestDuplexSendRejection(t *testing.T) {
 }
 
 func TestDuplexTailKept(t *testing.T) {
-	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var out bytes.Buffer
@@ -84,7 +81,6 @@ func TestDuplexTailKept(t *testing.T) {
 }
 
 func TestDuplexBackpressureCancel(t *testing.T) {
-	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	send := func(ctx context.Context, w io.Writer) error {
@@ -106,7 +102,6 @@ func TestDuplexBackpressureCancel(t *testing.T) {
 }
 
 func TestDuplexEarlyExitFailure(t *testing.T) {
-	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	send := func(ctx context.Context, w io.Writer) error {
@@ -123,7 +118,6 @@ func TestDuplexEarlyExitFailure(t *testing.T) {
 }
 
 func TestDuplexWriteFailureAfterCleanExit(t *testing.T) {
-	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	send := func(ctx context.Context, w io.Writer) error {
@@ -144,7 +138,6 @@ func TestDuplexWriteFailureAfterCleanExit(t *testing.T) {
 }
 
 func TestDuplexStdinCaptureAttribution(t *testing.T) {
-	t.Parallel()
 	cap := newLaunchCapture(nil, LaunchIdent{})
 	rec := &stdinRecorder{w: io.Discard, cap: cap}
 	if _, err := rec.Write([]byte("abc")); err != nil {
@@ -168,7 +161,6 @@ func TestDuplexStdinCaptureAttribution(t *testing.T) {
 }
 
 func TestDuplexOneshotUnchanged(t *testing.T) {
-	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	got, err := runCommandWithStdout(ctx, []string{"cat"}, t.TempDir(), "ping\n", nil, nil, nil, nil)

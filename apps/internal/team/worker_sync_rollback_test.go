@@ -17,9 +17,6 @@ import (
 	"testing"
 )
 
-// parallelSyncTest runs a test in parallel unless a denied nested macOS
-// sandbox requires the package-global sandbox stand-in, in which case the
-// test stays serial. Callers build their own isolated fixture afterwards.
 func parallelSyncTest(t *testing.T) {
 	t.Helper()
 	if !useSandboxStandinIfNestedDenied(t) {

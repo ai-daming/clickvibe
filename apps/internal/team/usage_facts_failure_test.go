@@ -30,7 +30,6 @@ func spoolClaudeStdout(t *testing.T, stdout string) ([]usage.Fact, usageCounts) 
 // An API-error result line carrying an empty usage object reports nothing
 // verifiable: the fact stays a missing report, never a real zero.
 func TestUsageFactsClaudeFailureEmptyUsageObjectIsMissing(t *testing.T) {
-	t.Parallel()
 	stdout := strings.Join([]string{
 		`{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: 500","session_id":"sess-empty","usage":{},"total_cost_usd":0}`,
 	}, "\n") + "\n"
@@ -53,7 +52,6 @@ func TestUsageFactsClaudeFailureEmptyUsageObjectIsMissing(t *testing.T) {
 // A failure result with no usage object at all still proves the request
 // ran: it produces a missing-report fact, not silence.
 func TestUsageFactsClaudeFailureWithoutUsageIsMissingReport(t *testing.T) {
-	t.Parallel()
 	stdout := strings.Join([]string{
 		`{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: overloaded","session_id":"sess-nousage"}`,
 	}, "\n") + "\n"
@@ -76,7 +74,6 @@ func TestUsageFactsClaudeFailureWithoutUsageIsMissingReport(t *testing.T) {
 // Explicit zeros on a failed request are a real zero: the provider
 // reported zero usage, which is never reinterpreted as missing.
 func TestUsageFactsClaudeFailureExplicitZeroStaysTrueZero(t *testing.T) {
-	t.Parallel()
 	stdout := strings.Join([]string{
 		`{"type":"result","subtype":"error_during_execution","is_error":true,"result":"429","session_id":"sess-zero","usage":{"input_tokens":0,"output_tokens":0}}`,
 	}, "\n") + "\n"
@@ -96,7 +93,6 @@ func TestUsageFactsClaudeFailureExplicitZeroStaysTrueZero(t *testing.T) {
 // Real usage on a failed request is reported usage: the failure does not
 // erase the tokens the provider billed.
 func TestUsageFactsClaudeFailureWithUsageStaysReported(t *testing.T) {
-	t.Parallel()
 	stdout := strings.Join([]string{
 		`{"type":"result","subtype":"error_max_output_tokens","is_error":true,"result":"truncated","session_id":"sess-billed","usage":{"input_tokens":55,"output_tokens":6}}`,
 	}, "\n") + "\n"
@@ -117,7 +113,6 @@ func TestUsageFactsClaudeFailureWithUsageStaysReported(t *testing.T) {
 // transcript requests observed, the terminal result line produces no
 // second fact even when it carries a bare empty usage object.
 func TestUsageFactsClaudeTerminalNotDuplicatedOverRequests(t *testing.T) {
-	t.Parallel()
 	stdout := strings.Join([]string{
 		`{"type":"assistant","message":{"id":"msg_d","role":"assistant","model":"glm-test","usage":{"input_tokens":9,"output_tokens":1}},"sessionId":"sess-dup","timestamp":"2026-12-22T00:00:01Z"}`,
 		`{"type":"result","subtype":"success","is_error":false,"session_id":"sess-dup","usage":{}}`,
@@ -134,7 +129,6 @@ func TestUsageFactsClaudeTerminalNotDuplicatedOverRequests(t *testing.T) {
 // The empty-usage normalization applies to per-request assistant rows
 // too: an assistant line with "usage":{} is a missing report, not zero.
 func TestUsageFactsClaudeAssistantEmptyUsageObjectIsMissing(t *testing.T) {
-	t.Parallel()
 	fixture := strings.Join([]string{
 		`{"type":"assistant","message":{"id":"msg_e","role":"assistant","model":"glm-test","usage":{}},"sessionId":"sess-aempty","timestamp":"2026-12-22T00:00:01Z"}`,
 	}, "\n") + "\n"

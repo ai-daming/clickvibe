@@ -14,7 +14,7 @@ import (
 )
 
 func TestReassignKeepsUnintegratedWork(t *testing.T) {
-	parallelSyncTest(t)
+	useSandboxStandinIfNestedDenied(t)
 	repo, bin, dir := serialFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)

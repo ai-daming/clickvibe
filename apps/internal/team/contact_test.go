@@ -8,7 +8,6 @@ import (
 )
 
 func TestLeadWakesForWorkerQuestion(t *testing.T) {
-	t.Parallel()
 	tm := team{active: 1, sink: &memSink{}, members: map[string]*member{"lead": {role: "lead"}}, inbox: map[string][]msg{}, busy: map[string]bool{}, wake: make(chan struct{}, 1)}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()

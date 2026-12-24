@@ -89,7 +89,6 @@ func boardProperties(t *testing.T, sess *toolSession, tool string) map[string]js
 }
 
 func TestBoardMCPSchemaPermissionsAndMapping(t *testing.T) {
-	t.Parallel()
 	sink := &memSink{}
 	_, worker := boardSession(t, sink, "dev")
 	_, lead := boardSession(t, sink, "lead")
@@ -234,7 +233,6 @@ func TestBoardMCPSchemaPermissionsAndMapping(t *testing.T) {
 }
 
 func TestBoardMCPReadPostQuotesAndPaging(t *testing.T) {
-	t.Parallel()
 	store := []p.Post{
 		{BoardRequest: p.BoardRequest{ID: "p1", Agent: "dev", Role: "worker", Op: "post", Text: "first", Quotes: []string{"p0"}},
 			Time: "2026-01-01T00:00:00Z", Project: "alpha", Issue: "I-1", AuthorDisplay: "Dev One",
@@ -342,7 +340,6 @@ func TestBoardMCPReadPostQuotesAndPaging(t *testing.T) {
 }
 
 func TestBoardAfterHandoff(t *testing.T) {
-	t.Parallel()
 	for _, tc := range []struct{ id, action, args string }{
 		{"rev", "changes", `{"summary":"fix","findings":[{"severity":"blocker","title":"missing test"}]}`},
 		{"rev", "approve", `{"summary":"verified"}`},
@@ -468,7 +465,6 @@ func TestIdleBoardVisitYieldsToWork(t *testing.T) {
 }
 
 func TestIdleBoardVisitEligibilityAndFailure(t *testing.T) {
-	t.Parallel()
 	sink := &memSink{}
 	tm, _ := boardSession(t, sink, "rev")
 	tm.dir = t.TempDir()

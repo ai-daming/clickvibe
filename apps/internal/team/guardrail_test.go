@@ -132,7 +132,6 @@ func TestHaltOnRunBudgetExhausted(t *testing.T) {
 // The time a job legitimately waits for a human answer does not count, so
 // an overnight needs_input wait cannot burn the budget.
 func TestRunBudgetPausesWhileWaitingForHuman(t *testing.T) {
-	t.Parallel()
 	now := time.Unix(1000000, 0)
 	var b timeBudget
 	b.start = now
@@ -157,7 +156,6 @@ func TestRunBudgetPausesWhileWaitingForHuman(t *testing.T) {
 // independent, invitations and consult opinions never advance them, and
 // only a settling formal approval resets them.
 func TestConsecutiveCountersIndependence(t *testing.T) {
-	t.Parallel()
 	reset := func(id string) p.Review {
 		return p.Review{Decision: p.DecisionReset, Findings: []p.Finding{{ID: id, Severity: p.SeverityReset, Title: "x"}}}
 	}
@@ -216,7 +214,6 @@ func TestConsecutiveCountersIndependence(t *testing.T) {
 // round, and a co-member's approval cannot offset a rejection. A consult
 // conclusion inside the batch never changes the verdict.
 func TestInviteBatchCountsOncePerRound(t *testing.T) {
-	t.Parallel()
 	invite := p.Review{Round: 1, Decision: p.DecisionInvite, Assignments: []p.ReviewAssignment{
 		{Member: "r1"}, {Member: "r2"}, {Member: "c1", Kind: p.KindConsult},
 	}}
@@ -259,7 +256,6 @@ func TestInviteBatchCountsOncePerRound(t *testing.T) {
 // co-member restating the reset open holds it; only a unit that settles
 // every standing reset truncates.
 func TestResetStreakTruncatesOnlyOnSettlement(t *testing.T) {
-	t.Parallel()
 	resetRec := func(round int, id string) p.Review {
 		return p.Review{Round: round, Decision: p.DecisionReset, Findings: []p.Finding{{ID: id, Severity: p.SeverityReset, Title: "x"}}}
 	}
@@ -312,7 +308,6 @@ func TestResetStreakTruncatesOnlyOnSettlement(t *testing.T) {
 // not only the Lead's own reset records — and a settling delivery approval
 // removes it again.
 func TestResetStreakCountsReviewerStatedResets(t *testing.T) {
-	t.Parallel()
 	rounds := []p.Review{
 		{Round: 1, Decision: "changes", Findings: []p.Finding{{ID: "F1", Severity: p.SeverityReset, Title: "systemic"}}},
 	}
@@ -331,7 +326,6 @@ func TestResetStreakCountsReviewerStatedResets(t *testing.T) {
 // total-run limit; a project override wins over the node-level value for
 // the job-level breakers; process-level thresholds stay node-level.
 func TestGuardDefaultsAndProjectOverride(t *testing.T) {
-	t.Parallel()
 	g := resolveGuard(nil, p.Models{TimeoutSeconds: 90})
 	if g.maxRun != 0 || g.maxReviews != defMaxReviews || g.maxResets != defMaxResets {
 		t.Fatalf("unset guardrails must keep the safe defaults, no run bound: %+v", g)
@@ -364,7 +358,6 @@ func TestGuardDefaultsAndProjectOverride(t *testing.T) {
 // budget breaker never fires, however long the run clock has been going —
 // the convergence breakers and the member watchdog do the stopping.
 func TestHaltPendingIgnoresUnlimitedBudget(t *testing.T) {
-	t.Parallel()
 	tm := &team{}
 	tm.guard = guard{maxRun: 0}
 	tm.budget.start = time.Now().Add(-100 * time.Hour)

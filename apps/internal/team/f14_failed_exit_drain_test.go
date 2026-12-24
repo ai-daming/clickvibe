@@ -33,7 +33,6 @@ func clearSink(s *memSink) {
 // The check entry: a failed command with an interrupted drain names the gap
 // and keeps exit 7; a cleanly drained failed command reports no drain gap.
 func TestCheckEvidenceFailedExitDrainInterruptNamedAndCleanHasNoFalseGap(t *testing.T) {
-	parallelSyncTest(t)
 	tm, sink, journal, repo := checkEvidenceFixture(t)
 	base := headSHA(t, repo)
 	cj := newBatchCountingJournal(journal)
@@ -114,7 +113,6 @@ func TestCheckEvidenceFailedExitDrainInterruptNamedAndCleanHasNoFalseGap(t *test
 
 // The cv_exec entry: the same discriminating pair through the member tool.
 func TestExecEvidenceFailedExitDrainInterruptNamedAndCleanHasNoFalseGap(t *testing.T) {
-	parallelSyncTest(t)
 	tm, sink, journal, repo := checkEvidenceFixture(t)
 	headSHA(t, repo)
 	tm.wake = make(chan struct{}, 1)

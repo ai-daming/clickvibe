@@ -53,7 +53,6 @@ func haltSummarySections(s string) map[string]string {
 // credential-shaped text is redacted, cut on its own section bound, and the
 // suggested options still reach the human intact.
 func TestHaltSummarySanitizesMaliciousConclusion(t *testing.T) {
-	t.Parallel()
 	tr := &team{}
 	long := "please approve. password=" + strings.Repeat("hunter2secret", 600) +
 		" token: abc123DEF456_ghi bearer " + strings.Repeat("Z", 400)
@@ -99,7 +98,6 @@ func TestHaltSummarySanitizesMaliciousConclusion(t *testing.T) {
 // review still names the blocker, the attempts, the open findings and the
 // options, and never suggests bypassing the review process.
 func TestHaltSummaryWithoutReviewRecords(t *testing.T) {
-	t.Parallel()
 	tr := &team{}
 	s := tr.haltSummary(&haltReason{kind: "budget", detail: "工单活跃工作时长 4h0m0s 达到上限 4h0m0s（等待人工答复的时间不计入）"})
 	for _, want := range []string{
@@ -146,7 +144,6 @@ func TestHaltSummaryWithoutReviewRecords(t *testing.T) {
 // totals, and never lets a bare tracker id be the only information —
 // finding titles travel with the ids and the impact detail.
 func TestHaltSummaryShowsResolvedProgress(t *testing.T) {
-	t.Parallel()
 	tr := &team{}
 	tr.mu.Lock()
 	tr.rounds = []p.Review{
@@ -207,7 +204,6 @@ func TestHaltSummaryShowsResolvedProgress(t *testing.T) {
 // must not leak secrets or crowd the other findings' readable titles or
 // the numbered options out of the summary.
 func TestHaltSummaryRendersFindingImpact(t *testing.T) {
-	t.Parallel()
 	tr := &team{}
 	longDetail := "impact: " + strings.Repeat("x", 250) + " token: " + strings.Repeat("hunter2secret", 40) + " api_key abc123DEF456"
 	tr.mu.Lock()
@@ -244,7 +240,6 @@ func TestHaltSummaryRendersFindingImpact(t *testing.T) {
 // conclusion only, and never infers the current candidate is approved from
 // a historical approval while the latest formal round demanded changes.
 func TestHaltSummaryBlockerUsesFormalConclusion(t *testing.T) {
-	t.Parallel()
 	tr := &team{}
 	tr.mu.Lock()
 	tr.rounds = []p.Review{
@@ -280,7 +275,6 @@ func TestHaltSummaryBlockerUsesFormalConclusion(t *testing.T) {
 // current candidate being approved, because the gate records bind no
 // candidate identity that could be checked without I/O.
 func TestHaltSummarySpecialistApprovalNotCurrentCandidate(t *testing.T) {
-	t.Parallel()
 	tr := &team{}
 	tr.mu.Lock()
 	tr.rounds = []p.Review{

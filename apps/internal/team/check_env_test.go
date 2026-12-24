@@ -7,7 +7,6 @@ import "testing"
 // the check environment; credential and arbitrary-config entry points are
 // removed.
 func TestCheckCredentialEnvGitBoundary(t *testing.T) {
-	t.Parallel()
 	kept := []string{
 		"GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT",
 	}

@@ -41,7 +41,6 @@ func nativeGapReasons(gaps []nativeGap) []string {
 }
 
 func TestNativeDisabledFlags(t *testing.T) {
-	t.Parallel()
 	cases := []struct {
 		name string
 		argv []string
@@ -67,7 +66,6 @@ func TestNativeDisabledFlags(t *testing.T) {
 }
 
 func TestNativePlanPreservesArgvAndReportsMigrationHint(t *testing.T) {
-	t.Parallel()
 	argv := []string{"pi", "--no-session", "--tools", "read,bash", "-p"}
 	plan := planNativeCapture(argv, "/tmp/state")
 	if plan.CLI != nativeCLIPi || plan.Persistence {
@@ -85,7 +83,6 @@ func TestNativePlanPreservesArgvAndReportsMigrationHint(t *testing.T) {
 }
 
 func TestNativeDiscoveryAllowlistAndNoSymlinkFollow(t *testing.T) {
-	t.Parallel()
 	t.Run("codex", func(t *testing.T) {
 		state := t.TempDir()
 		host := t.TempDir()
@@ -156,7 +153,6 @@ func TestNativeDiscoveryAllowlistAndNoSymlinkFollow(t *testing.T) {
 }
 
 func TestOpenNativeFileRefusesSymlinkSwap(t *testing.T) {
-	t.Parallel()
 	state := t.TempDir()
 	host := t.TempDir()
 	path := nativeWriteFile(t, state, "sessions/slug/a.jsonl", []byte("session\n"))
@@ -177,7 +173,6 @@ func TestOpenNativeFileRefusesSymlinkSwap(t *testing.T) {
 }
 
 func TestSpoolNativeCaptureExactBytesAndGaps(t *testing.T) {
-	t.Parallel()
 	t.Run("exact bytes and evidence", func(t *testing.T) {
 		state := t.TempDir()
 		body := `{"type":"session","version":3,"id":"sess-pi","timestamp":"2026-12-22T00:00:00.000Z"}` + "\n" +
@@ -289,7 +284,6 @@ func TestSpoolNativeCaptureExactBytesAndGaps(t *testing.T) {
 }
 
 func TestParsePiEvidence(t *testing.T) {
-	t.Parallel()
 	fixture := strings.Join([]string{
 		`{"type":"session","version":3,"id":"sess-pi","timestamp":"2026-12-22T00:00:00.000Z","cwd":"/work"}`,
 		`{"type":"model_change","id":"m0","parentId":null,"timestamp":"2026-12-22T00:00:00.100Z","provider":"zai","modelId":"glm-test"}`,
@@ -336,7 +330,6 @@ func TestParsePiEvidence(t *testing.T) {
 }
 
 func TestParsePiToolOnlyAndError(t *testing.T) {
-	t.Parallel()
 	t.Run("tool only has no final text", func(t *testing.T) {
 		fixture := `{"type":"session","version":3,"id":"s","timestamp":"2026-12-22T00:00:00Z"}` + "\n" +
 			`{"type":"message","timestamp":"2026-12-22T00:00:01Z","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_1","name":"bash","arguments":{"cmd":"ls"}}],"provider":"p","model":"m","stopReason":"toolUse"}}` + "\n"
@@ -382,7 +375,6 @@ func TestParsePiToolOnlyAndError(t *testing.T) {
 }
 
 func TestParseClaudeTranscriptAndStreamResult(t *testing.T) {
-	t.Parallel()
 	fixture := strings.Join([]string{
 		`{"type":"user","message":{"role":"user","content":"hello"},"uuid":"u1","timestamp":"2026-12-22T00:00:00Z","sessionId":"sess-c","version":"2.1.222"}`,
 		`{"type":"assistant","message":{"id":"msg_1","type":"message","role":"assistant","model":"glm-test","content":[{"type":"thinking","thinking":"x"}],"stop_reason":"tool_use","usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":0}},"uuid":"a1","timestamp":"2026-12-22T00:00:01Z","sessionId":"sess-c","version":"2.1.222"}`,
@@ -443,7 +435,6 @@ func TestParseClaudeTranscriptAndStreamResult(t *testing.T) {
 }
 
 func TestParseClaudeErrorAndToolOnly(t *testing.T) {
-	t.Parallel()
 	t.Run("api error", func(t *testing.T) {
 		fixture := `{"type":"user","message":{"role":"user","content":"hello"},"timestamp":"2026-12-22T00:00:00Z","sessionId":"s","version":"2.1.222"}` + "\n" +
 			`{"type":"assistant","message":{"id":"msg_e","type":"message","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"API Error: rate limited"}],"stop_reason":"stop_sequence","usage":{"input_tokens":0,"output_tokens":0}},"requestId":"req_err","apiErrorIsTransient":false,"error":"rate_limit","isApiErrorMessage":true,"apiErrorStatus":429,"timestamp":"2026-12-22T00:00:01Z","sessionId":"s","version":"2.1.222"}` + "\n"
@@ -484,7 +475,6 @@ func TestParseClaudeErrorAndToolOnly(t *testing.T) {
 }
 
 func TestClaudeStdoutFallbackWithoutNativeFile(t *testing.T) {
-	t.Parallel()
 	stdout := strings.Join([]string{
 		`{"type":"system","subtype":"init","session_id":"sess-s","model":"glm-test"}`,
 		`{"type":"user","message":{"role":"user","content":[{"type":"text","text":"hello"}]},"session_id":"sess-s"}`,
@@ -518,7 +508,6 @@ func TestClaudeStdoutFallbackWithoutNativeFile(t *testing.T) {
 }
 
 func TestParseCodexRolloutEvidence(t *testing.T) {
-	t.Parallel()
 	fixture := strings.Join([]string{
 		`{"timestamp":"2026-12-22T00:00:00Z","type":"session_meta","payload":{"session_id":"sess-codex","id":"sess-codex","timestamp":"2026-12-22T00:00:00Z","cli_version":"0.178.0","model_provider":"openai","cwd":"/work"}}`,
 		`{"timestamp":"2026-12-22T00:00:00.100Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}`,
@@ -581,7 +570,6 @@ func TestParseCodexRolloutEvidence(t *testing.T) {
 }
 
 func TestParseCodexIncompleteAndZstd(t *testing.T) {
-	t.Parallel()
 	t.Run("incomplete response has gap and no fabricated usage", func(t *testing.T) {
 		fixture := `{"timestamp":"2026-12-22T00:00:00Z","type":"session_meta","payload":{"session_id":"s","cli_version":"0.178.0","model_provider":"openai"}}` + "\n" +
 			`{"timestamp":"2026-12-22T00:00:01Z","type":"turn_context","payload":{"model":"gpt-test"}}` + "\n" +
@@ -650,7 +638,6 @@ func TestParseCodexIncompleteAndZstd(t *testing.T) {
 }
 
 func TestParseCodexStdoutFallback(t *testing.T) {
-	t.Parallel()
 	stdout := strings.Join([]string{
 		`{"type":"thread.started","thread_id":"t1"}`,
 		`{"type":"item.completed","item":{"type":"agent_message","text":"hi"}}`,
@@ -670,7 +657,6 @@ func TestParseCodexStdoutFallback(t *testing.T) {
 }
 
 func TestParseCodexHistoryFallback(t *testing.T) {
-	t.Parallel()
 	state := t.TempDir()
 	nativeWriteFile(t, state, "history.jsonl", []byte(`{"session_id":"s-hist","ts":1,"text":"from history"}`+"\n"))
 	ev, err := spoolNativeCapture(t.TempDir(), planNativeCapture([]string{"codex", "exec", "-"}, state), nil)
@@ -686,7 +672,6 @@ func TestParseCodexHistoryFallback(t *testing.T) {
 }
 
 func TestParseCodexTurnAborted(t *testing.T) {
-	t.Parallel()
 	fixture := `{"timestamp":"2026-12-22T00:00:00Z","type":"session_meta","payload":{"session_id":"s","cli_version":"0.148.0","model_provider":"openai"}}` + "\n" +
 		`{"timestamp":"2026-12-22T00:00:01Z","type":"turn_context","payload":{"model":"gpt-old"}}` + "\n" +
 		`{"timestamp":"2026-12-22T00:00:02Z","type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted","duration_ms":50}}` + "\n"

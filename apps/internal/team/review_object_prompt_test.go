@@ -13,7 +13,6 @@ import (
 // while a whole-candidate review can still explicitly limit its conclusion to
 // one shared archived report by naming that report alone.
 func TestReviewObjectBindingPrompt(t *testing.T) {
-	t.Parallel()
 	for _, want := range []string{
 		"In a review bound to an archived material, the program already binds its name and content digest",
 		"without repeating the object name or a digest",
@@ -66,7 +65,6 @@ func TestReviewObjectBindingPrompt(t *testing.T) {
 // README aligned with the program-bound object contract and its failure
 // paths.
 func TestReviewObjectBindingDesignDocs(t *testing.T) {
-	t.Parallel()
 	squash := func(s string) string { return strings.Join(strings.Fields(s), " ") }
 	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "docs", "design", "standalone-team.md"))
 	if err != nil {

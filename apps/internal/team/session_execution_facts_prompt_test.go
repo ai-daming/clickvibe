@@ -16,7 +16,6 @@ import (
 // and untested segments, and declared scope stays separate from original
 // execution records.
 func TestReviewerExecutionFactsPrompt(t *testing.T) {
-	t.Parallel()
 	text := memberInstructions(&team{}, &member{id: "review", role: "reviewer"})
 	for _, want := range []string{
 		"through which entry",
@@ -40,7 +39,6 @@ func TestReviewerExecutionFactsPrompt(t *testing.T) {
 // discipline in the Reviewer's professional spec, which a bound custom
 // definition replaces wholesale.
 func TestReviewerSpecExecutionFactsPrompt(t *testing.T) {
-	t.Parallel()
 	for _, want := range []string{
 		"which candidate, on which platform, through which entry",
 		"cross-compilation is not a host run",
@@ -60,7 +58,6 @@ func TestReviewerSpecExecutionFactsPrompt(t *testing.T) {
 // execution-facts guidance: the discipline lives in instructions(), so
 // replacing the professional section never drops it.
 func TestCustomReviewerKeepsExecutionFactsRolePrompt(t *testing.T) {
-	t.Parallel()
 	models := p.Models{Specialists: []p.Specialist{{ID: "audit", Name: "Auditor", Prompt: "Audit platforms with your own checklist."}}, Bindings: map[string]string{"reviewer": "audit"}}
 	binds, err := bindRoles(models, newSkillCache())
 	if err != nil {
@@ -87,7 +84,6 @@ func TestCustomReviewerKeepsExecutionFactsRolePrompt(t *testing.T) {
 // build-vs-actual-run, gaps and conflicting sources stated explicitly
 // through cv_done.
 func TestWorkerHandoffSeparatesDeclaredScopePrompt(t *testing.T) {
-	t.Parallel()
 	text := memberInstructions(&team{}, &member{id: "w", role: "worker"})
 	for _, want := range []string{
 		"declared acceptance scope separately from the original execution records",
@@ -112,7 +108,6 @@ func TestWorkerHandoffSeparatesDeclaredScopePrompt(t *testing.T) {
 // untested steps, and gaps or conflicting sources are reported, not
 // smoothed over.
 func TestLeadExecutionEvidenceRelayPrompt(t *testing.T) {
-	t.Parallel()
 	text := memberInstructions(&team{}, &member{id: "lead", role: "lead"})
 	for _, want := range []string{
 		"cv_review and delivery",
@@ -133,7 +128,6 @@ func TestLeadExecutionEvidenceRelayPrompt(t *testing.T) {
 // Reviewer is told how to credit or dismiss evidence. The Lead's relay
 // guidance may restate execution-facts wording without the crediting rule.
 func TestLeadAndWorkerLackReviewerOnlyDiscipline(t *testing.T) {
-	t.Parallel()
 	for _, role := range []string{"worker", "lead"} {
 		text := memberInstructions(&team{}, &member{id: role, role: role})
 		if strings.Contains(text, "never credited as passed") {
