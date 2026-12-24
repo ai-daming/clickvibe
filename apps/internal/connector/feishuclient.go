@@ -147,9 +147,11 @@ func validFsID(s string) bool {
 }
 
 // fsUnknownErr marks a failure raised after the request may already have
-// reached the provider — transport errors, HTTP status errors, malformed
+// reached the provider — transport errors, response-read errors, malformed
 // responses and any response the caller cannot interpret — so the send
-// outcome is unknown rather than a definite non-send.
+// outcome is unknown rather than a definite non-send. An HTTP 4xx status or
+// a non-zero Feishu code is an explicit refusal the provider reports before
+// dispatch, so those failures stay definite and the caller may retry.
 type fsUnknownErr struct{ *phaseErr }
 
 // unknownFailf builds an outcome-unknown phase failure.
@@ -201,8 +203,14 @@ func (c *fsClient) send(ctx context.Context, phase, method, apiPath string, body
 		return "", unknownf(phase, append(c.secrets, tok), err)
 	}
 	if res.StatusCode != http.StatusOK {
-		// The provider answers after the message may have been processed;
-		// the caller must treat the outcome as unknown.
+		// 4xx is an explicit refusal: the provider received the request and
+		// rejected it before dispatching the message, so the non-send is
+		// provable and the caller may retry with a fresh uuid. 3xx and 5xx
+		// stay outcome-unknown: an intermediary or the provider may have
+		// processed the request before answering.
+		if res.StatusCode >= 400 && res.StatusCode < 500 {
+			return "", failf(phase, "http %d", res.StatusCode)
+		}
 		return "", unknownFailf(phase, "http %d", res.StatusCode)
 	}
 	var ack struct {
@@ -218,6 +226,14 @@ func (c *fsClient) send(ctx context.Context, phase, method, apiPath string, body
 		var pe *phaseErr
 		if !errors.As(err, &pe) {
 			return "", err
+		}
+		// A message endpoint reports code 0 only for a message it actually
+		// created; any other documented code refuses the request before
+		// delivery, so the non-send is provable (a caller may retry with a
+		// fresh uuid). A missing code — an uninterpretable response — could
+		// hide either answer, so it stays outcome-unknown.
+		if ack.Code != nil && *ack.Code != 0 {
+			return "", pe
 		}
 		return "", &fsUnknownErr{phaseErr: pe}
 	}
