@@ -530,7 +530,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             )}
           </div>
         )}
-        {item?.status === 'approval' && item.pr?.head && (
+        {item?.status === 'approval' && item.pr?.head && !item.outcome && (
           <div className="rounded-xl bg-ok/10 px-3 py-2 text-sm" data-testid="decision-approve">
             <span className="text-ink">
               交付已就绪，候选 <code className="rounded bg-surface px-1">{item.pr.head.slice(0, 10)}</code>
