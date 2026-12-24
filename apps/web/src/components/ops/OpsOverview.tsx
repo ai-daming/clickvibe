@@ -7,6 +7,7 @@ import DependencyGraph from './DependencyGraph'
 import TeamDialog from '../team/TeamDialog'
 import { useTeamDetail } from '../team/useTeamDetail'
 import { downstreamCounts, hasRunClock, itemKey } from './overviewModel'
+import { openItems } from './dependencyGraphModel'
 
 // 工单总览 (issues #628, #677): reads GET /api/items behind the shared
 // project filter, shows each item's card (two-micro-row header, blocked
@@ -24,6 +25,11 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
   // A failed refresh that keeps the previous same-scope result marks that
   // result stale; a scope change never inherits it.
   const [stale, setStale] = useState(false)
+  // Whether the current scope has a verified same-scope result (an empty
+  // verified list counts). Only a failure that retains such a result may
+  // word the alert as "上次结果"; a failed initial read has nothing to keep.
+  // A ref on purpose: the loader must not refire when the flag flips.
+  const hadResult = useRef(false)
   const [now, setNow] = useState(() => Date.now())
   // Issue #844: the overview toggles between the card list and the shared
   // dependency graph over the same open-item scope and data.
@@ -51,6 +57,7 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
         setItems([])
         setError(null)
         setStale(false)
+        hadResult.current = false
       }
       setLoading(true)
       try {
@@ -60,22 +67,23 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
         // same-scope result stays on screen behind a bounded object failure.
         if (!Array.isArray(d.items)) {
           setError('读取工单失败：响应缺少有效的 items 数组')
-          setStale(!clear)
+          setStale(hadResult.current)
           return
         }
         setItems(d.items)
         setNow(Date.now())
         setError(null)
         setStale(false)
+        hadResult.current = true
       } catch (err) {
         if (mine !== gen.current) return
         // ApiError messages are local, redacted wording: never render a
         // response body or diagnostic from the server here.
         setError(err instanceof Error ? err.message : '读取工单失败')
-        // Same-scope refresh failure: the retained previous result is stale.
-        // A scope change cleared everything, so the new scope has no retained
-        // result to mark stale.
-        setStale(!clear)
+        // A refresh failure words the retained previous result stale only
+        // when one was actually verified in this scope; a failed initial
+        // read shows the plain error instead of claiming a retained result.
+        setStale(!clear && hadResult.current)
       } finally {
         if (mine === gen.current) setLoading(false)
       }
@@ -90,12 +98,18 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
     }
   }, [load])
 
-  // A team dialog may only operate on an item that is still open in the
-  // current scope: a refresh that removes it (delivered/closed) or a project
-  // filter change that leaves it out of scope closes the dialog.
+  // The team dialog here is opened only from the graph, so it may operate
+  // only on an item that is still an open row of the current scope — the
+  // same open predicate the graph itself uses. A refresh that delivers or
+  // closes the target, or a project filter change that clears the scope,
+  // closes the dialog instead of acting on a disappeared node.
   useEffect(() => {
     if (!teamDialog) return
-    if (!items.some((it) => it.project === teamDialog.project && it.issue.id === teamDialog.issue)) {
+    if (
+      !openItems(items).some(
+        (it) => it.project === teamDialog.project && it.issue.id === teamDialog.issue,
+      )
+    ) {
       setTeamDialog(null)
     }
   }, [items, teamDialog])

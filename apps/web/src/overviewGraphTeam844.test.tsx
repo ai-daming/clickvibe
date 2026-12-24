@@ -222,4 +222,58 @@ describe('OpsOverview graph team entry (#844 rework)', () => {
     await waitFor(() => expect(screen.getByTestId('graph-node-beta#b1')).toBeTruthy())
     expect(screen.queryByTestId('graph-error')).toBeNull()
   })
+
+  it('a failed refresh before any verified result never claims a retained result', async () => {
+    let fail = true
+    const fetchMock = vi.fn(async (path: string) => {
+      if (path.split('?')[0] === '/api/items') {
+        if (fail) throw new Error('读取工单失败')
+        return jsonResponse({ items: [item('a')] })
+      }
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    mount()
+    await toggleGraph()
+    await waitFor(() => expect(screen.getByTestId('graph-error')).toBeTruthy())
+    // Initial read failed: plain error, no stale wording — nothing was kept.
+    expect(screen.getByTestId('graph-error').textContent).not.toContain('上次结果')
+    // A manual refresh that fails again must not suddenly claim one either.
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => expect(screen.getByTestId('graph-error')).toBeTruthy())
+    expect(screen.getByTestId('graph-error').textContent).not.toContain('上次结果')
+    // First verified result (here: an empty open list counts too) clears it.
+    fail = false
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => expect(screen.queryByTestId('graph-error')).toBeNull())
+    // A later failure then correctly marks the retained (empty) result stale.
+    fail = true
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => expect(screen.getByTestId('graph-error')).toBeTruthy())
+    expect(screen.getByTestId('graph-error').textContent).toContain('上次结果')
+  })
+
+  it('a graph team dialog closes when its target is still listed but now closed (open predicate, not mere presence)', async () => {
+    let rows = [item('a'), item('b')]
+    const fetchMock = vi.fn(async (path: string) => {
+      const base = path.split('?')[0]
+      if (base === '/api/items') return jsonResponse({ items: rows })
+      if (base === '/api/logs/collaboration') {
+        const q = new URLSearchParams(path.split('?')[1] ?? '')
+        return jsonResponse(collab(q.get('project') ?? '', q.get('issue') ?? ''))
+      }
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    mount()
+    await toggleGraph()
+    await waitFor(() => expect(screen.getByTestId('graph-node-demo#a')).toBeTruthy())
+    fireEvent.click(screen.getByTestId('node-team-button-demo#a'))
+    await screen.findByTestId('team-dialog')
+    // The row stays in the response but closed/delivered: the dialog must
+    // not keep operating on it.
+    rows = [item('a', { status: 'closed' }), item('b')]
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => expect(screen.queryByTestId('team-dialog')).toBeNull())
+  })
 })

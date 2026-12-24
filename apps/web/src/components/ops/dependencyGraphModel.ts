@@ -27,6 +27,18 @@ import type { Item } from '../../api/types'
 // A reference that cannot be parsed (non-string or malformed) marks that
 // item's dependency details unknown while keeping its verifiable edges.
 
+/** Describe one unparseable reference for diagnostics without trusting its
+ *  own toString (a malformed object may throw) or its raw shape. */
+export function describeGraphRef(ref: unknown): string {
+  if (typeof ref === 'string') return ref
+  try {
+    const json = JSON.stringify(ref)
+    return json === undefined ? String(typeof ref) : json
+  } catch {
+    return `[不可序列化的依赖引用:${typeof ref}]`
+  }
+}
+
 /** A normalized dependency reference "<project>#<id>". */
 export interface GraphRef {
   project: string
@@ -99,10 +111,12 @@ const MAX_LAYERS = 64
 
 /**
  * Build the graph over `items` — the current scope's open-item list. The
- * scope's project set is derived from the list itself: the Server returns
- * the complete open list for whatever scope was requested, so membership
- * in that project set decides known-closed (suppressed) versus off-scope
- * (external, surfaced in detail) for every reference.
+ * scope's project set is passed explicitly (`scope`): the configured
+ * projects plus the active project filter, never derived from the open
+ * list alone. Membership in that set decides known-closed (suppressed)
+ * versus off-scope (external, surfaced in detail) for every reference, so
+ * a configured project whose open list happens to be empty keeps its
+ * inbound references in scope.
  */
 export function buildGraphModel(items: Item[], scope?: Iterable<string>): GraphModel {
   const open = openItems(items)
@@ -120,12 +134,25 @@ export function buildGraphModel(items: Item[], scope?: Iterable<string>): GraphM
   const externals = new Map<string, GraphExternal>()
   const unparsed: string[] = []
 
-  const targetsOf = (it: Item, refs: string[] | undefined, waiting: boolean) => {
+  // One dependency field of one item. The wire contract declares string
+  // arrays, but the field is untrusted input: a missing or null field is a
+  // normal omitted empty Go field (无已知依赖), while anything that is not
+  // an array — or an array carrying non-string entries — marks the item's
+  // dependency details unknown instead of throwing or iterating a payload
+  // shaped as an object/number (strings would be iterated per character).
+  // Each unparseable entry is counted and described safely: the raw value
+  // is never coerced with String(), whose own toString can throw.
+  const targetsOf = (it: Item, refs: unknown, waiting: boolean) => {
     if (refs === undefined || refs === null) return
     let slot = raw.get(itemKeyOf(it))
     if (!slot) {
       slot = { known: new Set(), waiting: new Set(), external: new Map(), unconfirmed: new Map(), unknown: false }
       raw.set(itemKeyOf(it), slot)
+    }
+    if (!Array.isArray(refs)) {
+      slot.unknown = true
+      unparsed.push(`${it.project}#${it.issue.id} → ${describeGraphRef(refs)}`)
+      return
     }
     for (const ref of refs) {
       const parsed = typeof ref === 'string' ? parseGraphRef(ref) : null
@@ -133,7 +160,7 @@ export function buildGraphModel(items: Item[], scope?: Iterable<string>): GraphM
         // Malformed ref: mark this item's dependency details unknown but
         // keep its already-verified edges — the item is not "无已知依赖".
         slot.unknown = true
-        unparsed.push(`${it.project}#${it.issue.id} → ${String(ref)}`)
+        unparsed.push(`${it.project}#${it.issue.id} → ${describeGraphRef(ref)}`)
         continue
       }
       const key = `${parsed.project}#${parsed.id}`

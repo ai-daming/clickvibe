@@ -28,6 +28,10 @@ interface Props {
   openIssue: (project: string, id: string, tab?: 'body') => void
   /** Issue #841: open the shared team dialog for one listed issue. */
   onOpenTeam?: (project: string, id: string) => void
+  /** Issue #844: the same, but from the dependency graph entry only. The
+   *  host marks the dialog's origin so the open-membership guard applies to
+   *  graph targets without restricting the historical list entry. */
+  onGraphOpenTeam?: (project: string, id: string) => void
   onLocate?: (target: OpsLocateTarget) => void
   initialLocate?: LogLocate | UsageLocate | null
 }
@@ -42,6 +46,7 @@ export default function ProjectPage({
   refresh,
   openIssue,
   onOpenTeam,
+  onGraphOpenTeam = onOpenTeam,
   onLocate,
   initialLocate,
 }: Props) {
@@ -139,7 +144,7 @@ export default function ProjectPage({
           now={now}
           scopeProjects={graphScope}
           onOpenIssue={openIssue}
-          onOpenTeam={onOpenTeam}
+          onOpenTeam={onGraphOpenTeam}
         />
       ) : (
         <>

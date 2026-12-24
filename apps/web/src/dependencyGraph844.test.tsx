@@ -324,6 +324,64 @@ describe('dependency graph component (#844)', () => {
     expect(screen.queryByTestId('graph-detail')).toBeNull()
   })
 
+  it('a null blocked_by is surfaced like an omitted empty Go field: 无已知依赖, not unknown', () => {
+    const m = buildGraphModel([item('a', { blocked_by: null } as unknown as Partial<Item>)])
+    expect(m.nodes[0].blockedByUnknown).toBe(false)
+    expect(m.nodes[0].upstream).toHaveLength(0)
+  })
+
+  it('an object payload in a dependency field is unknown, never iterated as entries', () => {
+    const m = buildGraphModel([
+      item('u'),
+      item('a', { blocked_by: { project: 'demo', id: 'u' } } as unknown as Partial<Item>),
+    ])
+    const a = m.nodes.find((n) => n.key === 'demo#a')!
+    expect(a).toBeTruthy()
+    expect(a.blockedByUnknown).toBe(true)
+    // No garbage edges from iterating the object, and no crash.
+    expect(m.edges).toHaveLength(0)
+    expect(m.unparsed).toHaveLength(1)
+  })
+
+  it('a number payload is unknown without calling methods on the raw value', () => {
+    const m = buildGraphModel([
+      item('a', { waiting_for: 7 } as unknown as Partial<Item>),
+    ])
+    expect(m.nodes[0].blockedByUnknown).toBe(true)
+    expect(m.edges).toHaveLength(0)
+    expect(m.unparsed).toHaveLength(1)
+  })
+
+  it('a string payload is not iterated per character: one unknown mark, not one per char', () => {
+    const m = buildGraphModel([
+      item('a', { blocked_by: 'demo#b' } as unknown as Partial<Item>),
+    ])
+    expect(m.nodes[0].blockedByUnknown).toBe(true)
+    expect(m.edges).toHaveLength(0)
+    expect(m.unparsed).toHaveLength(1)
+  })
+
+  it('an array with non-string entries marks unknown, keeps verified edges, counts each bad entry', () => {
+    const m = buildGraphModel([
+      item('b'),
+      item('a', { blocked_by: ['demo#b', 42, null] } as unknown as Partial<Item>),
+    ])
+    const a = m.nodes.find((n) => n.key === 'demo#a')!
+    expect(a.blockedByUnknown).toBe(true)
+    // The verified relation survives the malformed siblings.
+    expect(m.edges.map((e) => `${e.from}->${e.to}`)).toEqual(['demo#b->demo#a'])
+    expect(m.unparsed).toHaveLength(2)
+  })
+
+  it('describing a malformed ref with a throwing own toString never throws', () => {
+    const evil = { toString() { throw new Error('boom') } }
+    const m = buildGraphModel([
+      item('a', { blocked_by: [evil] } as unknown as Partial<Item>),
+    ])
+    expect(m.nodes[0].blockedByUnknown).toBe(true)
+    expect(m.unparsed[0]).toContain('demo#a')
+  })
+
   it('an omitted blocked_by (omitempty) is 无已知依赖, not unknown', () => {
     const noField = item('1') as Item
     delete (noField as Partial<Item>).blocked_by

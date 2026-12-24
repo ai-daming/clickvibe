@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import Workspace from './components/Workspace'
 import type { Item } from './api/types'
 import { jsonResponse, makeItem } from './test/helpers'
@@ -80,5 +80,35 @@ describe('Workspace items loader (#844)', () => {
     state.list = [item('b')]
     fireEvent.click(screen.getByRole('button', { name: '刷新' }))
     await waitFor(() => expect(screen.queryByTestId('team-dialog')).toBeNull())
+  })
+
+  it('a graph dialog also closes when its target is still listed but now closed (same open predicate as the graph)', async () => {
+    const state = { list: [item('a'), item('b')], malformed: false }
+    await openGraph(state)
+    fireEvent.click(screen.getByTestId('node-team-button-demo#a'))
+    await screen.findByTestId('team-dialog')
+    // The row is present but closed/delivered: not an open node any more.
+    state.list = [item('a', { status: 'closed' }), item('b')]
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => expect(screen.queryByTestId('team-dialog')).toBeNull())
+  })
+
+  it('a historical list team dialog is not closed by the open-membership guard when its item leaves the list', async () => {
+    const state = { list: [item('a'), item('b')], malformed: false }
+    const fetchMock = await openGraph(state)
+    // Back to the list view; open the pre-existing list entry's team.
+    fireEvent.click(screen.getByTestId('project-toggle-list'))
+    await waitFor(() => expect(screen.getByTestId('ops-item-demo-a')).toBeTruthy())
+    fireEvent.click(within(screen.getByTestId('ops-item-demo-a')).getByTestId('open-team'))
+    const dialog = await screen.findByTestId('team-dialog')
+    expect(dialog.textContent).toContain('#a')
+    // The item disappears from /api/items entirely (history/ignored): the
+    // list entry's dialog keeps operating — the #844 guard is scoped to
+    // graph-originated dialogs only.
+    state.list = [item('b')]
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => expect(screen.getByTestId('team-dialog')).toBeTruthy())
+    expect(screen.getByTestId('team-dialog').textContent).toContain('#a')
+    void fetchMock
   })
 })
