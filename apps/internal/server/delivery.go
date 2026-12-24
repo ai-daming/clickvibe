@@ -337,6 +337,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		}
 		d.Hold = "needs_input"
 		d.Detail = r.Status + ": " + r.Summary
+		d.Result = resultFact(&d, p.ResultKind(r.Status), r.Summary)
 		d.Wait = nil
 		s.applyLeaseRunToDecision(&d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 		if e := d.save(ctx, pr, i.ID); e != nil {

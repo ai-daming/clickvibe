@@ -717,6 +717,12 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 	}
 	summary := progress(view, l.snapshot, l.observed, d.Rounds)
 	x.Progress = &summary
+	// The structured result fact (#876) rides only on the needs_input hold
+	// it was stored with: a resumed, paused, approved or closed issue keeps
+	// its history in the review rounds instead of showing a stale fact.
+	if view.Status == "needs_input" {
+		x.Result = itemResult(&d)
+	}
 	// Run timing (issue #677): the settled total is authoritative even
 	// outside the running view (a closed or parked card keeps its total);
 	// the current round's closed segments ride on the live lease and the
@@ -1177,6 +1183,16 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if a.Action == "reply" && a.Source == "web" && a.RequestID != "" {
 		done, e := s.webReplyReplay(ctx, s.hosts[pr.Name], i.ID, d.Hold, a)
 		if e != nil || done {
+			return e
+		}
+	}
+	// An action carrying expected_wait_id is bound to the waiting instance
+	// the caller saw (#876): a replaced or unverifiable identity refuses
+	// here, before any status check or external effect. A nil expectation
+	// keeps the existing behavior; the idempotent replay above already
+	// returned, so a lost-response retry is never refused as stale.
+	if a.ExpectedWaitID != nil {
+		if e := s.checkWaitIdentity(a, pr, i.ID, &d); e != nil {
 			return e
 		}
 	}
