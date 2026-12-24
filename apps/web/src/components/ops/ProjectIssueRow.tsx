@@ -22,7 +22,7 @@ import { memberCapsuleText, memberTitle } from './overviewModel'
 // issue across the columns 状态 / 编号·标题 / 进展或等待原因 / 团队·Runner /
 // 首次开始 / 累计运行 / 已报 Tokens / 更新时间; narrow screens fold the same
 // cells into two layers — status, title, progress and updated time first,
-// team, runner and the remaining time/usage facts second.
+// then team/runner, first start, run clock and tokens.
 //
 // Click contract: the title opens the issue; the member capsules — the
 // avatars — and 查看团队 open only the team dialog. The row itself is never
@@ -116,7 +116,10 @@ export default function ProjectIssueRow({
       type="button"
       data-testid="open-issue"
       className="block w-full text-left font-medium text-ink underline-offset-2 hover:underline"
-      onClick={() => onOpen(item.project, issueId)}
+      onClick={(event) => {
+        event.stopPropagation()
+        onOpen(item.project, issueId)
+      }}
     >
       {item.issue.title}
     </button>
@@ -189,7 +192,7 @@ export default function ProjectIssueRow({
         </Cell>
 
         {/* 团队 / Runner */}
-        <Cell mobileOrder={4} testId="team-cell">
+        <Cell mobileOrder={5} testId="team-cell">
           <MLabel text="团队 / Runner" />
           <span className="text-inkMuted" data-testid="team-cell-text">
             {teamCellText(item)} · {runnerCellText()}
@@ -228,25 +231,25 @@ export default function ProjectIssueRow({
         </Cell>
 
         {/* 首次开始 */}
-        <Cell mobileOrder={5} testId="first-start-cell">
+        <Cell mobileOrder={6} testId="first-start-cell">
           <MLabel text="首次开始" />
           <span className="text-inkMuted">{firstStartCellText(item)}</span>
         </Cell>
 
         {/* 累计运行 */}
-        <Cell mobileOrder={6} testId="run-cell">
+        <Cell mobileOrder={7} testId="run-cell">
           <MLabel text="累计运行" />
           <span className="text-inkMuted">{runCellText(item, now)}</span>
         </Cell>
 
         {/* 已报 Tokens */}
-        <Cell mobileOrder={7} testId="tokens-cell">
+        <Cell mobileOrder={8} testId="tokens-cell">
           <MLabel text="已报 Tokens" />
           <span className="text-inkMuted">{tokensCellText(item)}</span>
         </Cell>
 
         {/* 更新时间 */}
-        <Cell mobileOrder={8} testId="updated-cell">
+        <Cell mobileOrder={4} testId="updated-cell">
           <MLabel text="更新时间" />
           <span className="text-inkMuted">{updatedCellText(item)}</span>
         </Cell>

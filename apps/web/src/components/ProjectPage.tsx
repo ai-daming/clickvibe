@@ -159,14 +159,13 @@ export default function ProjectPage({
               </div>
               <ul className="space-y-2">
                 {results.map((it) => (
-                  <li key={itemKey(it)}>
-                    <ProjectIssueRow
-                      item={it}
-                      now={now}
-                      onOpen={openIssue}
-                      onOpenTeam={onOpenTeam}
-                    />
-                  </li>
+                  <ProjectIssueRow
+                    key={itemKey(it)}
+                    item={it}
+                    now={now}
+                    onOpen={openIssue}
+                    onOpenTeam={onOpenTeam}
+                  />
                 ))}
               </ul>
             </>

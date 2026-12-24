@@ -98,6 +98,23 @@ describe('project issue list rows (#842)', () => {
     expect(within(row).getByTestId('updated-cell')).toHaveTextContent(localStamp('2025-06-01T11:55:00Z'))
   })
 
+  it('orders narrow-screen cells so layer one is status, title, progress and updated time', () => {
+    renderList([richItem()])
+    const row = screen.getByTestId('ops-item-demo-842')
+    const order = (testId: string) =>
+      within(row).getByTestId(testId).className.match(/max-md:order-(\d)/)?.[1]
+    // First layer: 状态 → 标题 → 进展 → 更新时间.
+    expect(order('status-cell-demo-842')).toBe('1')
+    expect(within(row).getAllByTestId('issue-id')[0].closest('.max-md\\:order-2')).not.toBeNull()
+    expect(within(row).getByTestId('progress-cell').className).toContain('max-md:order-3')
+    expect(order('updated-cell')).toBe('4')
+    // Second layer: team/runner, then times and usage.
+    expect(order('team-cell')).toBe('5')
+    expect(order('first-start-cell')).toBe('6')
+    expect(order('run-cell')).toBe('7')
+    expect(order('tokens-cell')).toBe('8')
+  })
+
   it('shows 未记录 for facts the payload does not carry, and 未领取 with a reason for unclaimed work', () => {
     renderList([
       makeItem({ issue: { id: '10', title: '未领取', body: '' }, status: 'available' }),
