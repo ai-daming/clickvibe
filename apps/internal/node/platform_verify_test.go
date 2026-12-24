@@ -62,7 +62,11 @@ type verifyFixture struct {
 	claims   int
 	receipts []p.PlatformVerifyReceipt
 	leases   []string
-	claimAck func() (int, any)
+	// postAttempts keeps every receipt body the Runner posted, including
+	// ones the Server-side contract refused, so failure tests can inspect
+	// the built receipt directly.
+	postAttempts []p.PlatformVerifyReceipt
+	claimAck     func() (int, any)
 	// reqHead is the pinned candidate head of the served request; every
 	// upload-pack want line must name it.
 	reqHead string
@@ -167,6 +171,7 @@ func newVerifyFixture(t *testing.T, issue string) (*verifyFixture, p.PlatformVer
 			return
 		}
 		f.mu.Lock()
+		f.postAttempts = append(f.postAttempts, receipt)
 		f.receipts = append(f.receipts, receipt)
 		f.leases = append(f.leases, lease)
 		f.mu.Unlock()
@@ -420,6 +425,8 @@ func TestPlatformVerifyClaimRevokedStopsPolling(t *testing.T) {
 // Smart HTTP channel: claim, single-want exact-head fetch, command execution
 // on the checkout, receipt post with the lease, workspace cleanup.
 func TestPlatformVerifyEndToEnd(t *testing.T) {
+	t.Helper()
+	useTeamSandboxStandin(t)
 	f, req := newVerifyFixture(t, "issue-1")
 	f.mu.Lock()
 	f.claimAck = func() (int, any) { return http.StatusOK, f.claimResponse(t, req, 1) }
@@ -518,6 +525,8 @@ func TestPlatformVerifyFetchFailurePostsUntested(t *testing.T) {
 // command reaches the original Team with its real exit code and a bounded,
 // redacted cause — the evidence a Lead needs to judge the remaining gap.
 func TestPlatformVerifyFailingCommandRecordsFacts(t *testing.T) {
+	t.Helper()
+	useTeamSandboxStandin(t)
 	f, req := newVerifyFixture(t, "issue-3")
 	req.Commands = []p.PlatformVerifyCommand{
 		{Name: "show-head", Argv: []string{"git", "rev-parse", "HEAD"}},

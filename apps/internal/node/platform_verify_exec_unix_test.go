@@ -28,6 +28,8 @@ import (
 // attempt executes fresh in its own workspace and posts exactly one receipt
 // for that attempt.
 func TestPlatformVerifyInterruptionLeavesNoReceipt(t *testing.T) {
+	t.Helper()
+	useTeamSandboxStandin(t)
 	f, req := newVerifyFixture(t, "issue-4")
 	runs := filepath.Join(t.TempDir(), "runs")
 	stalled := []string{"sh", "-c", "printf x >> " + runs + "; sleep 30"}
@@ -113,6 +115,8 @@ func TestPlatformVerifyInterruptionLeavesNoReceipt(t *testing.T) {
 // ends a wedged command together with the subtree it spawned, and the result
 // reports the kill as a failure with a bounded cause — never untested.
 func TestPlatformVerifyCommandBoundKillsProcessTree(t *testing.T) {
+	t.Helper()
+	useTeamSandboxStandin(t)
 	work := t.TempDir()
 	res := runVerifyCommand(t.Context(), work, p.PlatformVerifyCommand{
 		Name: "stall",

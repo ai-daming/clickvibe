@@ -13,11 +13,13 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
 const (
@@ -98,18 +100,23 @@ func (c *Client) executePlatformVerify(ctx context.Context, dir string, claim *p
 }
 
 // verifyCommandEnv is the acceptance command's whole environment: the
-// ambient environment minus credential-shaped names, so no ClickVibe
-// credential or server secret can leak into a project command.
+// host environment minus every credential-shaped name, using the project
+// check's own credential boundary (team.CredentialEnv) so an acceptance
+// command never inherits provider API keys, tokens, secrets, passwords or
+// ClickVibe/Feishu/GitHub/SSH entry points.
 func verifyCommandEnv() []string {
 	var env []string
 	for _, kv := range os.Environ() {
 		name, _, ok := strings.Cut(kv, "=")
-		if !ok {
+		if !ok || name == "" {
 			continue
 		}
 		upper := strings.ToUpper(name)
-		if strings.HasPrefix(upper, "CLICKVIBE") || strings.HasPrefix(upper, "CV_") ||
-			strings.Contains(upper, "TOKEN") || strings.Contains(upper, "SECRET") || strings.Contains(upper, "PASSWORD") {
+		if team.CredentialEnv(upper) ||
+			strings.HasPrefix(upper, "CLICKVIBE") || strings.HasPrefix(upper, "CV_") ||
+			strings.Contains(upper, "TOKEN") || strings.Contains(upper, "SECRET") ||
+			strings.Contains(upper, "PASSWORD") || strings.Contains(upper, "APIKEY") ||
+			strings.Contains(upper, "API_KEY") {
 			continue
 		}
 		env = append(env, kv)
@@ -117,20 +124,48 @@ func verifyCommandEnv() []string {
 	return append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "LC_ALL=C")
 }
 
+// verifyWritableDirs is the bound filesystem the acceptance command may
+// write: its temporary directory only. The candidate workspace is the
+// sandbox's working directory, and no other path is added.
+func verifyWritableDirs(work string) []string {
+	if tmp := os.Getenv("TMPDIR"); tmp != "" && filepath.IsAbs(tmp) && tmp != filepath.Clean(work) {
+		return []string{tmp}
+	}
+	return nil
+}
+
+// verifySandboxArgv wraps one acceptance command in the same filesystem
+// write boundary the project checks run under (team.SandboxArgv).
+var verifySandboxArgv = team.SandboxArgv
+
+// verifyCommandLauncher starts the already-isolated argv through the
+// platform process-group launcher. It is a variable so a failure-path test
+// can prove the plain launcher is never called when isolation is refused.
+var verifyCommandLauncher = func(ctx context.Context, argv ...string) *exec.Cmd {
+	return verifyCommandContext(ctx, argv...)
+}
+
 // runVerifyCommand executes one requested command in the candidate checkout
 // under one bound. A command that starts records its real window and exit
 // code; a kill by the bound is failed with the bounded output as cause — an
 // executed command is never downgraded to untested.
 func runVerifyCommand(ctx context.Context, work string, cmd p.PlatformVerifyCommand, bound time.Duration) p.PlatformVerifyCommandResult {
+	if len(cmd.Argv) == 0 || cmd.Argv[0] == "" {
+		return failedBeforeStartVerifyCommand(cmd, "empty acceptance command argv")
+	}
+	boxed, err := verifySandboxArgv(cmd.Argv, work, verifyWritableDirs(work))
+	if err != nil {
+		return failedBeforeStartVerifyCommand(cmd, "filesystem isolation unavailable: "+p.DiagnosticTail(err.Error()))
+	}
 	cctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
-	exe := verifyCommandContext(cctx, cmd.Argv...)
+	exe := verifyCommandLauncher(cctx, boxed...)
 	exe.Dir = work
 	exe.Env = verifyCommandEnv()
 	var out boundedBuffer
 	exe.Stdout, exe.Stderr = &out, &out
 	started := time.Now()
-	err := exe.Run()
+	err = exe.Run()
 	ended := time.Now()
 	res := p.PlatformVerifyCommandResult{
 		Name:      cmd.Name,
@@ -182,6 +217,25 @@ func untestedVerifyCommand(cmd p.PlatformVerifyCommand, cause string) p.Platform
 		Argv:    cmd.Argv,
 		Outcome: p.PlatformVerifyUntested,
 		Cause:   p.DiagnosticTail(cause),
+	}
+}
+
+// failedBeforeStartVerifyCommand reports one requested command that was
+// refused before it started (e.g. no write boundary could be established):
+// it is an explicit failure with its bounded cause, never passed and never
+// untested — the platform WAS available and the command was not allowed to
+// run, so the request cannot be answered as "not tested here" either.
+func failedBeforeStartVerifyCommand(cmd p.PlatformVerifyCommand, cause string) p.PlatformVerifyCommandResult {
+	// The wire contract requires an executed failed command to carry an
+	// ordered window; a refused start has zero duration at the refusal.
+	now := time.Now().UTC()
+	return p.PlatformVerifyCommandResult{
+		Name:      cmd.Name,
+		Argv:      cmd.Argv,
+		Outcome:   p.PlatformVerifyFailed,
+		StartedAt: now,
+		EndedAt:   now,
+		Cause:     p.DiagnosticTail(cause),
 	}
 }
 
