@@ -26,10 +26,14 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/backup"
+	"github.com/ai-daming/clickvibe/apps/internal/buildinfo"
 	"github.com/ai-daming/clickvibe/apps/internal/obs"
 )
 
 func main() {
+	if buildinfo.PrintVersion(os.Args[1:], os.Stdout) {
+		return
+	}
 	obs.Install("backup")
 	if len(os.Args) < 2 {
 		usage()

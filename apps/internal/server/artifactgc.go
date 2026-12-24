@@ -50,6 +50,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/fileopen"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
@@ -142,14 +143,18 @@ func ensureManagedDirUnder(base, path string) error {
 // refuses the lock — and with it every reclaim — instead of being
 // taken over.
 func holdReflock(adir string) (*os.File, error) {
-	return acquireReflock(adir, syscall.LOCK_EX)
+	return acquireReflock(adir, false)
 }
 
-func acquireReflock(adir string, flags int) (*os.File, error) {
+// acquireReflock takes the directory's exclusive reflock. Without
+// nonblocking it waits for the current holder; with nonblocking it maps
+// true contention onto syscall.EWOULDBLOCK. The lock file itself is
+// never followed through a link and never a special file.
+func acquireReflock(adir string, nonblocking bool) (*os.File, error) {
 	if err := ensureManagedDirUnder(filepath.Dir(adir), adir); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(reflockPath(adir), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	f, err := reflockOpen(reflockPath(adir))
 	if err != nil {
 		return nil, err
 	}
@@ -162,7 +167,7 @@ func acquireReflock(adir string, flags int) (*os.File, error) {
 		f.Close()
 		return nil, fmt.Errorf("reflock is not a regular file")
 	}
-	if err := syscall.Flock(int(f.Fd()), flags); err != nil {
+	if err := reflockLock(f, nonblocking); err != nil {
 		f.Close()
 		return nil, err
 	}
@@ -554,7 +559,7 @@ func (s *Server) artifactRefsOf(project, issue, digest string) ([]string, error)
 // verification or reclaim — can be redirected outside the managed
 // directory or hang on a pipe.
 func openRegularNoFollow(path string) (*os.File, os.FileInfo, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	f, err := fileopen.ReadNoFollow(path)
 	if err != nil {
 		return nil, nil, err
 	}
