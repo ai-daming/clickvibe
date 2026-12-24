@@ -158,7 +158,19 @@ Merge queue ordering, policy verification, and ref/PR updates remain **strictly 
 
 ---
 
-## 7. Multi-Runner Observability in Web Console
+## 7. Missing-Platform Supplemental Verification (`cv_platform_verify`)
+
+When an issue explicitly requires acceptance evidence from a platform the current Team cannot test (e.g. #805's macOS run reviewed on Ubuntu), the Lead may invoke `cv_platform_verify` to hand **only that missing part** to another idle, authorized Runner of the same project. Ordinary review, checks, delivery, and issue ownership are untouched; nothing runs by default and there is no all-platform pass.
+
+- **Trigger:** Lead-initiated only (`cv_platform_verify` with target GOOS, optional GOARCH, concrete acceptance commands as argv vectors, declared scope). The request is scoped to the Team's current uploaded candidate; default wait 300 s, hard ceiling 1800 s.
+- **Matching & authorization:** an idle Runner polls `POST /api/v1/exec/platform-verify/claim` with its own `runtime.GOOS/GOARCH` whenever a Team slot is free. The Server hands out only a pending request whose target matches, in the same project, under a valid runner identity. The Runner hosting the original Team is excluded from its own request; another independent Runner on the same platform can serve it. No match → 204, and the request stays pending until its bounded deadline.
+- **Pinned fetch & isolated execution:** a claim returns a short-lived verification lease (`X-ClickVibe-Verify`, TTL 2 min, capped by the request deadline). The Runner fetches the candidate through the existing read-only Git Smart HTTP channel; the lease-scoped Server channel accepts exactly one upload-pack conversation whose wants must name the binding's exact Head. Commands run in an isolated `<runtime>/platform-verify/<request>-<attempt>` workspace with a credential-scrubbed environment, each under its own bound (per-command cap 10 min).
+- **Receipt binding:** the receipt binds request, origin claim session (`RunSession`, never the raw claim key), project, issue, candidate Head, baseline, requirement digest and progress version, the lease attempt, the executing process's real `runtime.GOOS/GOARCH`, and the entry word (`platform-verify`). Every requested command is accounted exactly once as passed, failed, or untested with a bounded, redacted cause.
+- **Failure & recovery:** deadline reached without an accepted receipt → explicit `untested`, distinguishing `no-matching-runner` from `no-result` — never a false pass, never an unbounded wait. An offline Runner or interrupted receipt leaves the lease to expire; the request returns to pending until the deadline and the next attempt re-runs in a fresh workspace. Re-sending an identical receipt is idempotent (`duplicate`); late or conflicting receipts are answered `stale`/`conflict` and never overwrite the current conclusion. A changed candidate, baseline, requirement or claim marks the recorded result non-applicable (`stale_reason`) — history, not current evidence. The verification lease is not an issue claim: it renews nothing and writes no results, reviews, approvals or merges.
+- **Compatibility:** an older Server answers 404; the Runner disables its poll once and the Team side degrades to an explicit "platform re-verify unavailable" with the missing item staying untested. A single-Runner ordinary task never touches these endpoints.
+- **Limits:** the evidence currently returns as the tool result to the Lead; formal integration into the Reviewer handoff and evidence checks is future work. A receipt's actual platform proves only the executing host's own GOOS/GOARCH — cross-compilation and simulated multi-process runs verify the protocol and failure paths, not real heterogeneous-platform behaviour.
+
+## 8. Multi-Runner Observability in Web Console
 
 To make multi-Runner state immediately clear (including before closing a laptop lid):
 
@@ -171,7 +183,7 @@ To make multi-Runner state immediately clear (including before closing a laptop 
 
 ---
 
-## 8. Timezone & Clock Skew Invariants
+## 9. Timezone & Clock Skew Invariants
 
 Runners and Server may run in different timezones (e.g., Ubuntu in UTC, Mac in UTC+8) and may experience clock skew (especially right after macOS wakes from sleep before NTP syncs):
 
@@ -182,7 +194,7 @@ Runners and Server may run in different timezones (e.g., Ubuntu in UTC, Mac in U
 
 ---
 
-## 9. Implementation History
+## 10. Implementation History
 
 The cutover is tracked by four issues in dependency order.
 

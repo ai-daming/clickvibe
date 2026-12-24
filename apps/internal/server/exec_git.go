@@ -94,9 +94,13 @@ func (s *Server) execGitRead(w http.ResponseWriter, r *http.Request, key, op str
 			return
 		}
 		// A started Git response can only fail as an interrupted stream.
-		slog.WarnContext(ctx, "Git upload-pack interrupted", "project", pr.Name)
+		s.logGitInterrupt(ctx, pr.Name)
 		panic(http.ErrAbortHandler)
 	}
+}
+
+func (s *Server) logGitInterrupt(ctx context.Context, project string) {
+	slog.WarnContext(ctx, "Git upload-pack interrupted", "project", project)
 }
 
 type gitHTTPResponse struct {

@@ -245,11 +245,11 @@ func checkRoleTools(role string, sp *specialist) error {
 		}
 	}
 	for _, d := range toolsFor(role, false, false) {
-		// The Lead's design-reset record and the worker's baseline sync stay
-		// narrowable like the board tools: an allowlist written before they
-		// existed keeps binding unchanged, and a narrowed member can still run
-		// every other formal handoff.
-		if d.Name == "cv_reset" || d.Name == "cv_sync" {
+		// The Lead's design-reset record, the worker's baseline sync and the
+		// Lead's platform re-verify stay narrowable like the board tools: an
+		// allowlist written before they existed keeps binding unchanged, and a
+		// narrowed member can still run every other formal handoff.
+		if d.Name == "cv_reset" || d.Name == "cv_sync" || d.Name == "cv_platform_verify" {
 			continue
 		}
 		if !slices.Contains(sp.def.Tools, d.Name) {
