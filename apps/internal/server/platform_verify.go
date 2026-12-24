@@ -278,6 +278,30 @@ func (s *Server) platformVerifyRequest(ctx context.Context, key string, req p.Pl
 		if err := s.verifyStep(existing); err != nil {
 			return p.PlatformVerifyStatus{}, err
 		}
+		// An untested conclusion the bounded wait itself produced — no
+		// matching Runner ever claimed it, or a claimed Runner never
+		// delivered an accepted receipt before the deadline — is a lack of
+		// evidence, not evidence. A replay of the exact same request (the
+		// same unchanged candidate, baseline, requirement, target and
+		// scope) may start a fresh bounded attempt instead of replaying the
+		// old terminal record forever. A record carrying an accepted
+		// receipt, of any outcome, stays final and keeps the
+		// late/duplicate/conflict receipt isolation.
+		if existing.State == p.PlatformVerifyUntested && existing.Receipt == nil &&
+			(existing.Reason == p.PlatformVerifyReasonNoMatchingRunner || existing.Reason == p.PlatformVerifyReasonNoResult) {
+			before := verifySnapshot(existing)
+			now := s.now()
+			existing.State = p.PlatformVerifyPending
+			existing.Attempt = 0
+			existing.Reason = ""
+			existing.Lease, existing.LeaseUntil, existing.RunnerID = "", time.Time{}, ""
+			existing.Deadline = req.Deadline(now).UTC()
+			existing.UpdatedAt = now.UTC()
+			if err := s.verifySave(existing); err != nil {
+				*existing = before
+				return p.PlatformVerifyStatus{}, err
+			}
+		}
 		return verifyStatus(existing, ""), nil
 	}
 	rec := &verifyRecord{
