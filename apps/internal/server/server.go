@@ -138,6 +138,11 @@ type Server struct {
 	runnersMu      sync.Mutex
 	runners        map[string]runnerRecord // observation only, never consulted by scheduling
 
+	// Cross-platform verification records (#828): durable, restored at
+	// startup, and guarded by their own mutex. They never touch the lease
+	// table or any issue authority.
+	verify verifyTable
+
 	// Storage & reclaim observation (#597): memory view plus a bounded
 	// persisted trend. Ingest writes; the GET path never does.
 	storageMu           sync.Mutex
@@ -203,7 +208,7 @@ type Server struct {
 }
 
 func New(root string, projects []p.Project, hosts map[string]p.Host, board bool) (*Server, error) {
-	s := &Server{waits: map[string]waitNote{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}, subs: map[[2]string][]*eventStream{}, segMaxOriginal: segMaxOriginalDef}
+	s := &Server{waits: map[string]waitNote{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}, subs: map[[2]string][]*eventStream{}, segMaxOriginal: segMaxOriginalDef, verify: verifyTable{records: map[string]map[string]*verifyRecord{}}}
 	// #644: register for the on-demand segment retrieval hook so readers
 	// can fetch an offloaded copy by original identity.
 	tierServers.Store(filepath.Clean(root), s)
@@ -218,7 +223,7 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 	if len(projects) == 0 {
 		return nil, errors.New("no projects")
 	}
-	for _, dir := range []string{"leases", "events", "requests", "origins", "tmp", "ends", "issuearchive", "intake_archive", artifactCleanupDir, auditSpoolDirName} {
+	for _, dir := range []string{"leases", "events", "requests", "origins", "tmp", "ends", "issuearchive", "intake_archive", verifyDirName, artifactCleanupDir, auditSpoolDirName} {
 		if e := os.MkdirAll(filepath.Join(root, dir), 0700); e != nil {
 			return nil, e
 		}
@@ -273,6 +278,9 @@ func New(root string, projects []p.Project, hosts map[string]p.Host, board bool)
 		}
 	}
 	s.recoverReleasedLeases()
+	if err := s.restoreVerifyRecords(); err != nil {
+		return nil, err
+	}
 	// Reconcile any cleanup batch interrupted by a previous process
 	// against the real disk state before accepting new work.
 	if err := s.reconcileArtifactCleanup(); err != nil {
