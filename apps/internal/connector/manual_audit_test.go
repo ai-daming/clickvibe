@@ -236,7 +236,7 @@ func TestFeishuCardManualAuditMetadataAndStaleRefusal(t *testing.T) {
 		PR: protocol.PR{Branch: "cv/d1", Head: "h1full", Base: "b1"},
 	})
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
-	if err := h.sendActions(ctx, "om_root1", "k1", item); err != nil {
+	if _, err := h.sendActions(ctx, "om_root1", "k1", item); err != nil {
 		t.Fatal(err)
 	}
 	buttons := cardButtons(t, waitChan(t, fake.cards).cardRaw)
@@ -294,7 +294,7 @@ func TestFeishuBodyProposalStaleCardAudit(t *testing.T) {
 	ctx := context.Background()
 	item := cardItem(t, desk.mockDesk, "demo", proposalItem("dg1"))
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "541", false)
-	if err := h.sendActions(ctx, "om_root1", "k1", item); err != nil {
+	if _, err := h.sendActions(ctx, "om_root1", "k1", item); err != nil {
 		t.Fatal(err)
 	}
 	buttons := proposalButtons(t, waitChan(t, fake.cards).cardRaw)

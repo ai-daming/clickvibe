@@ -316,8 +316,27 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	if err := desk.Finish(ctx, next.Claim, featureResult(t, next)); err != nil {
 		t.Fatal(err)
 	}
-	receive("等待批准")
-	result := click(receive("card:"), "approve")
+	// The approval notice (#783) precedes the release's own finish line,
+	// and both carry 等待批准: skip the text lines until the approval card
+	// arrives, whichever route delivered them.
+	seenApproval, card := false, ""
+	for i := 0; i < 5 && card == ""; i++ {
+		var got string
+		select {
+		case got = <-replies:
+		case <-time.After(15 * time.Second):
+			t.Fatal("Feishu approval card timed out")
+		}
+		if strings.Contains(got, "card:") {
+			card = got
+		} else if strings.Contains(got, "等待批准") {
+			seenApproval = true
+		}
+	}
+	if !seenApproval || card == "" {
+		t.Fatalf("expected an approval line and card, got approval=%v card=%q", seenApproval, card)
+	}
+	result := click(card, "approve")
 	if !strings.Contains(result, pr.Base) || !strings.Contains(result, "已合并") || !strings.Contains(result, "已完成") {
 		t.Fatal(result)
 	}

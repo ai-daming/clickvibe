@@ -337,7 +337,7 @@ func TestCardSendAndSchema(t *testing.T) {
 	ctx := context.Background()
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
 	item := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1", Title: "修复登录超时"}, Status: "needs_input", Detail: "缺少测试账号"})
-	if err := h.sendActions(ctx, "om_root1", "card-key-1", item); err != nil {
+	if _, err := h.sendActions(ctx, "om_root1", "card-key-1", item); err != nil {
 		t.Fatalf("sendActions: %v", err)
 	}
 	p := waitChan(t, fake.cards)
@@ -356,7 +356,7 @@ func TestCardSendAndSchema(t *testing.T) {
 	if !strings.Contains(p.cardRaw, "Web Console") {
 		t.Fatal("card must note the Web fallback")
 	}
-	if err := h.sendActions(ctx, "om_root1", "card-key-1", item); err != nil {
+	if _, err := h.sendActions(ctx, "om_root1", "card-key-1", item); err != nil {
 		t.Fatal(err)
 	}
 	if again := waitChan(t, fake.cards); again.uuid != p.uuid {
@@ -371,13 +371,13 @@ func TestCardSendAndSchema(t *testing.T) {
 		{Issue: protocol.Issue{ID: "d3"}, Status: "approval"},
 		{Project: "other", Issue: protocol.Issue{ID: "d1"}, Status: "needs_input"},
 	} {
-		if err := h.sendActions(ctx, "om_root2", "k-skip", it); err != nil {
+		if _, err := h.sendActions(ctx, "om_root2", "k-skip", it); err != nil {
 			t.Fatalf("skip must be silent: %v", err)
 		}
 	}
 	fake.assertNoCard(t)
 	fake.setFail(true)
-	err := h.sendActions(ctx, "om_root1", "card-key-4", item)
+	_, err := h.sendActions(ctx, "om_root1", "card-key-4", item)
 	fake.setFail(false)
 	if err == nil {
 		t.Fatal("expected a card send failure")
@@ -395,7 +395,7 @@ func TestCardApproveFlow(t *testing.T) {
 	ctx := context.Background()
 	item := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "approval", PR: protocol.PR{Branch: "cv/d1", Head: "h1full", Base: "b1"}})
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
-	if err := h.sendActions(ctx, "om_root1", "k1", item); err != nil {
+	if _, err := h.sendActions(ctx, "om_root1", "k1", item); err != nil {
 		t.Fatal(err)
 	}
 	buttons := cardButtons(t, waitChan(t, fake.cards).cardRaw)
@@ -461,7 +461,7 @@ func TestCardResumeAndReply(t *testing.T) {
 	ctx := context.Background()
 	item := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "needs_input"})
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
-	if err := h.sendActions(ctx, "om_root1", "k1", item); err != nil {
+	if _, err := h.sendActions(ctx, "om_root1", "k1", item); err != nil {
 		t.Fatal(err)
 	}
 	buttons := cardButtons(t, waitChan(t, fake.cards).cardRaw)
@@ -512,7 +512,7 @@ func TestCardResumeAndReply(t *testing.T) {
 	// topic binding is reused.
 	e1 := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "e1"}, Status: "needs_input"})
 	bindConv(t, h, "oc_g", "om_root2", "ou_a", "e1", false)
-	if err := h.sendActions(ctx, "om_root2", "k2", e1); err != nil {
+	if _, err := h.sendActions(ctx, "om_root2", "k2", e1); err != nil {
 		t.Fatal(err)
 	}
 	e1buttons := cardButtons(t, waitChan(t, fake.cards).cardRaw)
@@ -536,7 +536,7 @@ func TestCardFailureRedacted(t *testing.T) {
 	h, desk := newCardHub(t, fake, t.TempDir())
 	item := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "needs_input"})
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
-	if err := h.sendActions(context.Background(), "om_root1", "k1", item); err != nil {
+	if _, err := h.sendActions(context.Background(), "om_root1", "k1", item); err != nil {
 		t.Fatal(err)
 	}
 	buttons := cardButtons(t, waitChan(t, fake.cards).cardRaw)
@@ -559,7 +559,7 @@ func TestCardWebhookVerification(t *testing.T) {
 	h, desk := newCardHub(t, fake, t.TempDir())
 	item := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "needs_input"})
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
-	if err := h.sendActions(context.Background(), "om_root1", "k1", item); err != nil {
+	if _, err := h.sendActions(context.Background(), "om_root1", "k1", item); err != nil {
 		t.Fatal(err)
 	}
 	buttons := cardButtons(t, waitChan(t, fake.cards).cardRaw)
@@ -631,7 +631,7 @@ func TestSocketCardRoute(t *testing.T) {
 		hh.cli.base = fake.server(t).URL
 	}
 	bindConv(t, hubs["oc_a"], "oc_a", "om_roota", "ou_a", "d1", false)
-	if err := hubs["oc_a"].sendActions(context.Background(), "om_roota", "k1", item); err != nil {
+	if _, err := hubs["oc_a"].sendActions(context.Background(), "om_roota", "k1", item); err != nil {
 		t.Fatal(err)
 	}
 	buttons := cardButtons(t, waitChan(t, fake.cards).cardRaw)
@@ -679,7 +679,7 @@ func TestCardActionBusyLock(t *testing.T) {
 	h, desk := newCardHub(t, fake, t.TempDir())
 	item := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "needs_input"})
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
-	if err := h.sendActions(context.Background(), "om_root1", "k1", item); err != nil {
+	if _, err := h.sendActions(context.Background(), "om_root1", "k1", item); err != nil {
 		t.Fatal(err)
 	}
 	buttons := cardButtons(t, waitChan(t, fake.cards).cardRaw)

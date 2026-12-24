@@ -214,7 +214,7 @@ func TestFeishuBodyProposalCardFlow(t *testing.T) {
 	ctx := context.Background()
 	item := cardItem(t, desk, "demo", proposalItem("dg1"))
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "541", false)
-	if err := h.sendActions(ctx, "om_root1", "k1", item); err != nil {
+	if _, err := h.sendActions(ctx, "om_root1", "k1", item); err != nil {
 		t.Fatal(err)
 	}
 	raw := waitChan(t, fake.cards).cardRaw
@@ -227,7 +227,7 @@ func TestFeishuBodyProposalCardFlow(t *testing.T) {
 		t.Fatalf("the card must show the proposal and the confirmation rule: %s", raw)
 	}
 	// A repeated send for the same proposal keeps the stable uuid.
-	if err := h.sendActions(ctx, "om_root1", "k1", item); err != nil {
+	if _, err := h.sendActions(ctx, "om_root1", "k1", item); err != nil {
 		t.Fatal(err)
 	}
 	if again := waitChan(t, fake.cards); again.uuid != replyUUID("k1/actions") {
