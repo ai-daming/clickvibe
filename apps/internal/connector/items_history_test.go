@@ -218,4 +218,33 @@ func TestHistoryContinuationFailureAndOldRoute(t *testing.T) {
 	if strings.Contains(fail.Error, "secret") {
 		t.Fatalf("failed continuation leaked detail: %s", fail.Error)
 	}
+	// The diagnostic locates both the history request and the project; the
+	// opaque cursor never appears in it.
+	if !strings.Contains(fail.Error, "history:project=demo") {
+		t.Fatalf("failed continuation not locatable to project: %s", fail.Error)
+	}
+	if strings.Contains(fail.Error, "broken") {
+		t.Fatalf("failed continuation must not record the cursor: %s", fail.Error)
+	}
+}
+
+// The capability-missing diagnostic also locates the requested project.
+func TestHistoryUnavailableLocatesProject(t *testing.T) {
+	h, err := New(newMockDesk(), testConfig(t, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	c := newClient(t, srv)
+	res, raw := c.do("GET", "/api/items/history?project=demo&cursor=opaque", "", "", "alice")
+	if res.StatusCode != 501 {
+		t.Fatalf("no capability: status %d body %s", res.StatusCode, raw)
+	}
+	if !strings.Contains(string(raw), "history:project=demo") {
+		t.Fatalf("no capability: error not locatable to project: %s", raw)
+	}
+	if strings.Contains(string(raw), "opaque") {
+		t.Fatalf("no capability must not record the cursor: %s", raw)
+	}
 }

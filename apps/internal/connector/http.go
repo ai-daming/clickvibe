@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -362,12 +363,15 @@ func (h *Handler) itemsHistory(w http.ResponseWriter, r *http.Request, _ string)
 	}
 	reader, ok := h.eng.desk.(protocol.HistoryReader)
 	if !ok {
-		writeErr(w, failStatus(http.StatusNotImplemented, "history", historyUnavailable))
+		writeErr(w, failStatus(http.StatusNotImplemented, "history:project="+project, historyUnavailable))
 		return
 	}
 	page, err := reader.History(r.Context(), project, r.URL.Query().Get("cursor"))
 	if err != nil {
-		writeErr(w, causef("history", nil, err))
+		// The failure carries both the request and the project so a partial
+		// source is locatable; the cursor stays out of the diagnostic and the
+		// whole line is bounded and redacted by the shared pipeline.
+		writeErr(w, causef(fmt.Sprintf("history:project=%s", project), nil, err))
 		return
 	}
 	// The ignore boundary matches GET /api/items, applied inside the page:
