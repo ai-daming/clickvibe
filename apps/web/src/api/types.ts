@@ -204,7 +204,16 @@ export interface Message {
   text: string
   // Bound Web uploads keep a local attachment-only carrier with the round's
   // request id; the issue discussion merges those bytes onto the comment.
+  // Lead questions also carry their request id so the console can match the
+  // desk's live question_id before offering the question's options.
   request_id?: string
+  // Explicit answer choices offered with a Lead question. Absent for
+  // ordinary comments and old servers; never inferred from the question
+  // text.
+  options?: string[]
+  // The question a direct option reply answered. Ordinary handwritten
+  // replies omit it.
+  question_id?: string
   attachments?: Attachment[]
 }
 

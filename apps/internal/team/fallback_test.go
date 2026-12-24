@@ -48,7 +48,12 @@ func zhipu1308Msg(reset time.Time) string {
 }
 
 func TestZhipu1308WaitAndRetryAtWithoutFallback(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	var repo, bin, dir string
+	if useSandboxStandinIfNestedDenied(t) {
+		repo, bin, dir = serialFixture(t)
+	} else {
+		repo, bin, dir = parallelFixture(t)
+	}
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/zhipu-wait"
@@ -79,8 +84,8 @@ func TestZhipu1308WaitAndRetryAtWithoutFallback(t *testing.T) {
 	if res.RetryAt.IsZero() || diff < -5*time.Second || diff > 5*time.Second {
 		t.Fatalf("expected RetryAt near %v, got %v", resetAt, res.RetryAt)
 	}
-	if !strings.Contains(res.Summary, resetAt.Format("2006-01-02 15:04:05")) {
-		t.Fatalf("expected summary to contain reset timestamp, got: %q", res.Summary)
+	if strings.Contains(res.Summary, "预计恢复时间") || sink.hasEvent("wait", "预计恢复时间") {
+		t.Fatalf("a provider reset hint must not be presented as a scheduled recovery: %q", res.Summary)
 	}
 }
 

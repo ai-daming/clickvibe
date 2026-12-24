@@ -15,7 +15,9 @@ var (
 	ErrReplyConflict = errors.New("web reply conflict")
 
 	// ErrReplyUnknown marks a Web reply whose outcome cannot be determined
-	// because the comment thread could not be read. Nothing was written;
-	// the cause travels sanitized inside the wrapped error.
+	// because the comment thread could not be read or the comment write was
+	// not confirmed. The request may already have taken effect, so reconcile
+	// the original request and issue facts before retrying. The cause
+	// travels sanitized inside the wrapped error.
 	ErrReplyUnknown = errors.New("web reply result unknown")
 )

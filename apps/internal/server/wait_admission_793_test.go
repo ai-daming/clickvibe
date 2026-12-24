@@ -97,7 +97,7 @@ func TestWaitHandoffExclusionDuringRun(t *testing.T) {
 	if !strings.Contains(d.Detail, "排除标签 clickvibe:ignore") || !strings.Contains(d.Detail, "不会自动重新领取") {
 		t.Fatalf("the handoff note states the confirmed exclusion: %q", d.Detail)
 	}
-	if !strings.Contains(d.Detail, "外部服务暂时不可用") {
+	if !strings.Contains(d.Detail, waitCause503) {
 		t.Fatalf("the note keeps the wait reason: %q", d.Detail)
 	}
 	it, err := s.Item(ctx, pr.Name, j.Issue.ID)
