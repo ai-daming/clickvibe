@@ -387,9 +387,16 @@ type talkRequest struct {
 	// RequestID is the optional idempotency key of one development send on
 	// an already bound issue (JSON body or multipart payload); absent means
 	// the legacy behaviour: every send is a new one.
-	ClientRef   string       `json:"client_ref"`
-	RequestID   string       `json:"request_id"`
-	Attachments []attachment `json:"attachments"`
+	ClientRef string `json:"client_ref"`
+	RequestID string `json:"request_id"`
+	// ExpectedWaitID binds an issue-bound development send to the waiting
+	// instance the console showed (#876). Missing keeps nil legacy
+	// behaviour; an explicit empty string stays a non-nil pointer so it
+	// is verified like any other expectation. Private intake
+	// conversations never set an issue, so the field is simply absent
+	// there and their behaviour is unchanged.
+	ExpectedWaitID optionalString `json:"expected_wait_id"`
+	Attachments    []attachment   `json:"attachments"`
 }
 
 type attachment struct {
@@ -429,6 +436,13 @@ func (h *Handler) talk(w http.ResponseWriter, r *http.Request, user string) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), h.roundTimeout())
 	defer cancel()
+	// Pointer semantics (#876): missing keeps nil legacy behaviour, an
+	// explicit (possibly empty) value stays a non-nil pointer.
+	var waitID *string
+	if req.ExpectedWaitID.Set {
+		v := strings.TrimSpace(req.ExpectedWaitID.Value)
+		waitID = &v
+	}
 	turn, err := h.eng.Talk(ctx, TalkInput{
 		ConversationID: req.ConversationID,
 		Issue:          strings.TrimSpace(req.Issue),
@@ -437,6 +451,7 @@ func (h *Handler) talk(w http.ResponseWriter, r *http.Request, user string) {
 		Text:           req.Text,
 		ClientRef:      req.ClientRef,
 		RequestID:      strings.TrimSpace(req.RequestID),
+		ExpectedWaitID: waitID,
 		Attachments:    append(atts, files...),
 	})
 	if err != nil {
@@ -530,6 +545,12 @@ type actionRequest struct {
 	// only executed when it exactly matches the current desk head.
 	ExpectedStatus string `json:"expected_status"`
 	Head           string `json:"head"`
+	// ExpectedWaitID binds the action to the waiting instance the user
+	// saw in the console (#876). Missing keeps nil (legacy callers keep
+	// their behaviour); an explicit empty string stays a non-nil pointer,
+	// so it is verified against the desk like any other expectation
+	// instead of silently degrading into no expectation.
+	ExpectedWaitID optionalString `json:"expected_wait_id"`
 	// RequestID is the console-generated correlation id for this one
 	// manual operation; absent means the connector assigns a fresh one.
 	RequestID string `json:"request_id"`
@@ -589,6 +610,10 @@ func (h *Handler) actions(w http.ResponseWriter, r *http.Request, user string) {
 		Action:  strings.TrimSpace(req.Action),
 		Text:    req.Text, ExpectedStatus: req.ExpectedStatus,
 		RequestID: requestID, Source: "web", Actor: user,
+	}
+	if req.ExpectedWaitID.Set {
+		waitID := strings.TrimSpace(req.ExpectedWaitID.Value)
+		a.ExpectedWaitID = &waitID
 	}
 	if req.QuestionID.Set {
 		questionID := strings.TrimSpace(req.QuestionID.Value)

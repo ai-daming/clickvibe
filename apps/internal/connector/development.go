@@ -69,7 +69,7 @@ func (e *Engine) webDevelopment(ctx context.Context, in TalkInput) (Turn, error)
 	}
 	e.mu.Lock()
 	if c := e.webChat(in.User, in.Project, in.Issue); c != nil {
-		return e.boundTurnLocked(ctx, c, reqID, in.Text, in.Attachments, nil)
+		return e.boundTurnLocked(ctx, c, reqID, in.Text, in.Attachments, in.ExpectedWaitID, nil)
 	}
 	e.mu.Unlock()
 	item, err := e.desk.Item(ctx, in.Project, in.Issue)
@@ -86,5 +86,5 @@ func (e *Engine) webDevelopment(ctx context.Context, in TalkInput) (Turn, error)
 		c.IssueID, c.IssueURL = item.Issue.ID, item.Issue.URL
 		e.st.evict()
 	}
-	return e.boundTurnLocked(ctx, c, reqID, in.Text, in.Attachments, &item)
+	return e.boundTurnLocked(ctx, c, reqID, in.Text, in.Attachments, in.ExpectedWaitID, &item)
 }
