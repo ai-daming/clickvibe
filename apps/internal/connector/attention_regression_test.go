@@ -35,7 +35,7 @@ type attnFake struct {
 	postFailAfter int // 1-based: fail text replies from this count on (0 never)
 	postCount     int
 	gates         map[string]chan struct{} // per-uuid (or "token") send gates
-	entered       chan string // provider-bound requests that reached their send
+	entered       chan string              // provider-bound requests that reached their send
 	cards         chan attnCardReq
 	replies       chan string
 	patches       chan string

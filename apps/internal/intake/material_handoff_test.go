@@ -9,12 +9,12 @@ import (
 // TestLocatorCitationsForms 锁定交接读取入口引用核对接受的记号形式。
 func TestLocatorCitationsForms(t *testing.T) {
 	cases := map[string]string{
-		`{"lines":"10-40"}`:         "lines=10-40",
-		`{"page":2}`:                "page=2",
-		`{"section":"登录"}`:          "section=登录",
+		`{"lines":"10-40"}`:              "lines=10-40",
+		`{"page":2}`:                     "page=2",
+		`{"section":"登录"}`:               "section=登录",
 		`{"sheet":"S1","cells":"A1:B2"}`: "sheet=S1!cells=A1:B2",
-		`{"x":1,"y":2,"w":3,"h":4}`: "x=1,y=2,w=3,h=4",
-		`{"start":1.5,"end":9}`:     "start=1.5,end=9",
+		`{"x":1,"y":2,"w":3,"h":4}`:      "x=1,y=2,w=3,h=4",
+		`{"start":1.5,"end":9}`:          "start=1.5,end=9",
 	}
 	for raw, want := range cases {
 		cites, err := LocatorCitations(json.RawMessage(raw))

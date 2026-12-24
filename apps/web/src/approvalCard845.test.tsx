@@ -26,6 +26,7 @@ function renderChat(
 ) {
   const callbacks = {
     onRefresh: vi.fn(), onActionBusyChange: vi.fn(), onConflict: vi.fn(), onApprovalError: vi.fn(), onLocate: vi.fn(),
+    readIntakeSnapshot: vi.fn(async () => undefined),
   }
   const approveIntent = { current: null }
   const pane = (nextConv: typeof conv, nextItem = item, branch = options.targetBranch) => (

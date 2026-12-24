@@ -12,7 +12,7 @@ afterEach(() => {
 
 function renderChat(conv = makeConv(), item?: ReturnType<typeof makeItem>) {
   const callbacks = {
-    onRefresh: vi.fn(), onActionBusyChange: vi.fn(), onConflict: vi.fn(), onApprovalError: vi.fn(), onLocate: vi.fn(),
+    onRefresh: vi.fn(), readIntakeSnapshot: vi.fn(), onActionBusyChange: vi.fn(), onConflict: vi.fn(), onApprovalError: vi.fn(), onLocate: vi.fn(),
   }
   const approveIntent = { current: null }
   const pane = (nextConv: typeof conv, nextItem = item) => (
@@ -46,15 +46,13 @@ describe('ChatPane: no-fragmentation flow', () => {
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled())
   })
 
-  it('shows the draft card with duplicates, gating new-issue confirmation on the ack', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (path: string, init?: RequestInit) => {
-        expect(path).toBe('/api/conversations/confirm')
-        expect(JSON.parse(String(init?.body))).toMatchObject({ conversation_id: 'c1', version: 2, ack: ['7'] })
-        return jsonResponse({ issue: { id: '42', title: '', body: '' } })
-      }),
-    )
+  it('shows the draft card with duplicates, gating new-issue confirmation on the ack and keeping unsent text', async () => {
+    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+      expect(path).toBe('/api/conversations/confirm')
+      expect(JSON.parse(String(init?.body))).toMatchObject({ conversation_id: 'c1', version: 2, ack: ['7'] })
+      return jsonResponse({ issue: { id: '42', title: '', body: '' } })
+    })
+    vi.stubGlobal('fetch', fetchMock)
     const conv = makeConv({
       messages: [{ at: '', role: 'assistant', text: '', draft_version: 2 }],
       drafts: [
@@ -68,15 +66,21 @@ describe('ChatPane: no-fragmentation flow', () => {
       ],
     })
     const user = userEvent.setup()
-    renderChat(conv)
+    const view = renderChat(conv)
+    fireEvent.change(screen.getByLabelText('需求讨论输入框'), { target: { value: '尚未发送的补充' } })
     expect(screen.getByTestId('draft-card')).toHaveTextContent('草稿 v2')
     expect(screen.getByTestId('draft-card')).toHaveTextContent('相似的旧需求')
-    // No ack → confirm is blocked with a visible nudge, no request is sent.
+    // No ack → confirm is disabled and no request is sent.
     await user.click(screen.getByTestId('draft-confirm-new'))
+    expect(fetchMock).not.toHaveBeenCalled()
     expect(screen.getByLabelText('已核对相似 Issue，确认为不同需求')).not.toBeChecked()
     await user.click(screen.getByLabelText('已核对相似 Issue，确认为不同需求'))
     await user.click(screen.getByTestId('draft-confirm-new'))
-    await vi.waitFor(() => expect(screen.getByRole('button', { name: '发送' })).not.toBeDisabled())
+    expect(await screen.findByText(/已收到 Issue #42 的回执/)).toBeVisible()
+    expect(screen.getByTestId('draft-confirm-new')).toBeDisabled()
+    view.update({ ...conv, issue_id: '42' })
+    expect(screen.getByRole('button', { name: '发送' })).toBeEnabled()
+    expect(screen.getByLabelText('开发对话输入框')).toHaveValue('尚未发送的补充')
   })
 
   it('adds a pasted file to the pending list in development talk', () => {
@@ -193,9 +197,11 @@ describe('#835 composer recipients and operation scope', () => {
     expect(screen.getByText('需求讨论 · 私有')).toBeVisible()
     const input = screen.getByLabelText('需求讨论输入框')
     fireEvent.change(input, { target: { value: '补充一个边界情况' } })
+    fireEvent.paste(input, { clipboardData: { files: [new File(['draft'], 'unsent.txt')], items: [] } })
     view.update({ ...privateConv, issue_id: '42' }, makeItem())
     expect(screen.getByText('Lead · 同步至工单评论')).toBeVisible()
     expect(screen.getByLabelText('开发对话输入框')).toHaveValue('补充一个边界情况')
+    expect(screen.getByRole('button', { name: '移除 unsent.txt' })).toBeEnabled()
   })
 
   it.each([
