@@ -250,6 +250,10 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 				Version:   runnerVersion(),
 				StartedAt: time.Now().UTC(),
 			}, &active)
+			// The platform-verify poll rides the same stop signal as the
+			// other background loops: an idle Runner with a free slot offers
+			// its real platform for matching verification requests (#828).
+			go platformVerifyLoop(beatCtx, c, client, logger, &active)
 		}
 		job, lock, err := client.claimSlot(ctx, c, n)
 		faults.note("claim", err)
