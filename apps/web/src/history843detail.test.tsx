@@ -86,3 +86,44 @@ it('renders the canvas delivery card from evidence and never offers 批准交付
   expect(delivery).toHaveTextContent('已交付')
   expect(within(delivery).queryByRole('button', { name: '批准交付' })).not.toBeInTheDocument()
 })
+
+// #843 acceptance gap 1: the detail's status prefers the evidence-backed
+// outcome — closed with a merged PR is 已关闭, cancelled stays 已取消,
+// only delivered reads 已交付 — and a legacy closed record without any
+// outcome is never guessed as delivered.
+it('shows the evidence-backed outcome on the detail: closed+merged is 已关闭, cancelled is 已取消, delivered is 已交付', () => {
+  const cases: { outcome: 'delivered' | 'closed' | 'cancelled'; label: string }[] = [
+    { outcome: 'closed', label: '已关闭' },
+    { outcome: 'cancelled', label: '已取消' },
+    { outcome: 'delivered', label: '已交付' },
+  ]
+  for (const { outcome, label } of cases) {
+    const item = terminalItem({ status: 'closed', pr: { id: 'p', branch: 'b', head: 'abc123def456', base: 'dev', merged: true }, outcome })
+    const view = render(
+      <ChatHeader conv={makeConv({ issue_id: item.issue.id })} item={item} modelEnabled actionBusy={false} onAction={vi.fn()} />,
+    )
+    expect(screen.getByText(label)).toBeInTheDocument()
+    view.unmount()
+  }
+})
+
+it('never marks a legacy closed+merged record without delivery evidence as 已交付', () => {
+  // Legacy history record: closed, PR merged, but no completion evidence.
+  const item = terminalItem({
+    status: 'closed',
+    outcome: undefined,
+    pr: { id: 'p', branch: 'b', head: 'abc123def456', base: 'dev', merged: true },
+  })
+  const view = render(
+    <ChatHeader conv={makeConv({ issue_id: item.issue.id })} item={item} modelEnabled actionBusy={false} onAction={vi.fn()} />,
+  )
+  expect(screen.getByText('已关闭')).toBeInTheDocument()
+  expect(screen.queryByText('已交付')).not.toBeInTheDocument()
+  view.unmount()
+  // The Canvas shows no 已交付 card either; the determinable state stays.
+  render(
+    <Canvas conv={makeConv({ issue_id: item.issue.id, kind: 'development' })} item={item} {...noopApproval} />,
+  )
+  expect(screen.queryByTestId('canvas-delivery')).not.toBeInTheDocument()
+  expect(screen.getByTestId('canvas-progress')).toHaveTextContent('已关闭')
+})

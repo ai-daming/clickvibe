@@ -59,11 +59,12 @@ function CanvasBody({ conv, item, onLocate, team, ...approval }: Props) {
 
   const progress = item?.progress
   // #843: a terminal history outcome never offers 批准交付 — even when the
-  // legacy status field still reads approval. An evidence-backed delivered
-  // outcome marks the card 已交付; other terminal outcomes show neither the
-  // delivery card nor any execution entry.
+  // legacy status field still reads approval. 已交付 requires the
+  // evidence-backed delivered outcome; a bare closed status (outcome absent
+  // or closed/cancelled) never reads as delivered — the progress card keeps
+  // showing the determinable state.
   const approving = !!item && item.status === 'approval' && !item.outcome
-  const delivered = item ? (item.outcome ? item.outcome === 'delivered' : item.status === 'closed') : false
+  const delivered = item?.outcome === 'delivered'
   const pulse = progress?.pulse || (item && stallLine(item))
   const members = Array.isArray(progress?.members) ? progress.members.filter((member) => member && member.id) : []
   const dependencies = item ? dependencyRefs(item) : []

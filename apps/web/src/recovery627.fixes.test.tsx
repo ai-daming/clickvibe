@@ -334,8 +334,11 @@ describe('canvas approve refreshes immediately', () => {
     await user.click(canvasButtons[canvasButtons.length - 1])
     // The refreshed snapshot shows the closed ticket: the stale approve
     // decision card and entry disappear without waiting for polling.
+    // #843: without completion evidence (no outcome) a closed+merged record
+    // reads 已关闭 — no delivery card, no 已交付 guess.
     await vi.waitFor(() => expect(screen.queryByTestId('decision-approve')).not.toBeInTheDocument())
-    expect(screen.getByTestId('canvas-delivery')).toHaveTextContent('已交付')
+    expect(screen.queryByTestId('canvas-delivery')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('canvas-progress')).toHaveTextContent('已关闭')
     expect(screen.queryAllByRole('button', { name: '批准交付' })).toHaveLength(0)
   })
 })

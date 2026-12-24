@@ -207,17 +207,38 @@ export default function ProjectPage({
               {stale ? `刷新失败，显示的是上次结果：${error}` : error}
             </p>
           )}
-          {results.length === 0 && (scopeKind === 'open' ? !error : !history.firstError && !history.loading && !history.moreError) && (
-            <p role="status" className="text-sm text-inkMuted">
-              {needle || (scopeKind === 'open' && status)
-                ? '没有匹配的工单'
-                : scopeKind === 'open'
-                  ? loading
-                    ? '正在加载工单…'
-                    : '暂无开放工单'
-                  : '暂无历史工单'}
+          {scopeKind === 'all' && error && (
+            <p role="alert" data-testid="all-open-error" className="cv-error">
+              {stale ? `开放工单刷新失败，全部范围保持上次核实到的开放列表：${error}` : `开放工单读取失败，全部范围仅显示已核实的历史记录：${error}`}
             </p>
           )}
+          {(() => {
+            // #843: the loaded scope is never presented as complete while a
+            // cursor remains or the source reported partial coverage — the
+            // empty wording names the loaded range and paging stays
+            // available below.
+            const incomplete = scopeKind !== 'open' && (history.hasMore || history.partial)
+            return results.length === 0 &&
+              (scopeKind === 'open' ? !error : !history.firstError && !history.loading && !history.moreError) ? (
+              <p role="status" className="text-sm text-inkMuted">
+                {incomplete
+                  ? needle
+                    ? history.hasMore
+                      ? '已加载的范围内没有匹配的工单，可继续加载更多后再查找。'
+                      : '已加载的范围内没有匹配的工单；已知历史仅部分覆盖。'
+                    : history.hasMore
+                      ? '已加载的范围内暂无工单，可继续加载更多历史。'
+                      : '已知历史范围内暂无工单；来源仅部分覆盖，未列出的记录不可见。'
+                  : needle || (scopeKind === 'open' && status)
+                    ? '没有匹配的工单'
+                    : scopeKind === 'open'
+                      ? loading
+                        ? '正在加载工单…'
+                        : '暂无开放工单'
+                      : '暂无历史工单'}
+              </p>
+            ) : null
+          })()}
           {results.length > 0 && (
             <>
               <div

@@ -343,3 +343,80 @@ it('discards a late history response from the previous project after switching p
   expect(screen.queryByTestId('ops-item-demo-850')).not.toBeInTheDocument()
   expect(otherRow).toBeInTheDocument()
 })
+
+// #843 acceptance gap 2: an empty first batch or an unmatched search never
+// reads as complete while a cursor remains or the source reported partial
+// coverage; and a failed open read in 全部 keeps the verified history with
+// the failure reason visible.
+it('does not conclude 暂无历史工单 when the first batch is empty but a cursor remains', async () => {
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/items/history?project=demo&cursor=') return jsonResponse(page([], 'tok-2'))
+    if (path === '/api/items/history?project=demo&cursor=tok-2')
+      return jsonResponse(page([historyItem('871')]))
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  renderList([])
+  await user.click(screen.getByTestId('scope-history'))
+  const note = await screen.findByText('已加载的范围内暂无工单，可继续加载更多历史。')
+  expect(screen.queryByText('暂无历史工单')).not.toBeInTheDocument()
+  expect(screen.getByTestId('history-more')).toBeInTheDocument()
+  await user.click(screen.getByTestId('history-more'))
+  expect(await screen.findByTestId('ops-item-demo-871')).toBeInTheDocument()
+  expect(note).not.toBeInTheDocument()
+})
+
+it('does not conclude 没有匹配的工单 on an unmatched search while more pages remain', async () => {
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/items/history?project=demo&cursor=')
+      return jsonResponse(page([historyItem('872', { issue: { id: '872', title: '导出 CSV', body: '' } })], 'tok-2'))
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  renderList([])
+  await user.click(screen.getByTestId('scope-history'))
+  await screen.findByTestId('ops-item-demo-872')
+  await user.type(screen.getByRole('searchbox', { name: '搜索当前项目工单' }), '不存在的标题')
+  expect(await screen.findByText('已加载的范围内没有匹配的工单，可继续加载更多后再查找。')).toBeInTheDocument()
+  expect(screen.queryByText('没有匹配的工单')).not.toBeInTheDocument()
+  // Paging stays available to find matches beyond the loaded range.
+  expect(screen.getByTestId('history-search-note')).toBeInTheDocument()
+  expect(screen.getByTestId('history-more')).toBeInTheDocument()
+})
+
+it('does not conclude completeness on partial coverage even with no matches and no cursor', async () => {
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/items/history?project=demo&cursor=')
+      return jsonResponse(page([], undefined, { partial: true, reason: '来源仅保留近 90 天' }))
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  renderList([])
+  await user.click(screen.getByTestId('scope-history'))
+  await screen.findByTestId('history-partial')
+  expect(await screen.findByText(/已知历史范围内暂无工单；来源仅部分覆盖/)).toBeInTheDocument()
+  expect(screen.queryByText('暂无历史工单')).not.toBeInTheDocument()
+})
+
+it('keeps verified history and shows the failure reason when the open read fails in 全部', async () => {
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/items/history?project=demo&cursor=')
+      return jsonResponse(page([historyItem('873', { outcome: 'closed' })]))
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  renderList([], { error: '开放列表读取超时', stale: true })
+  await user.click(screen.getByTestId('scope-all'))
+  await screen.findByTestId('ops-item-demo-873')
+  const alert = screen.getByTestId('all-open-error')
+  expect(alert).toHaveTextContent('开放工单刷新失败')
+  expect(alert).toHaveTextContent('开放列表读取超时')
+  // The verified history record stays fully visible.
+  expect(screen.getByTestId('ops-item-demo-873')).toBeInTheDocument()
+  expect(screen.queryByText('暂无历史工单')).not.toBeInTheDocument()
+  expect(screen.queryByText('没有匹配的工单')).not.toBeInTheDocument()
+})
