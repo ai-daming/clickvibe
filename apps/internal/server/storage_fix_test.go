@@ -18,7 +18,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -615,14 +614,11 @@ func TestNodeCollectToServerIntegration(t *testing.T) {
 	if err := os.MkdirAll(live, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	lock, err := os.OpenFile(filepath.Join(live, "spool.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	lock, err := node.Lock(filepath.Join(live, "spool.lock"))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("spool lock:", err)
 	}
 	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		t.Fatal("flock:", err)
-	}
 	if err := os.Chtimes(live, old, old); err != nil {
 		t.Fatal(err)
 	}

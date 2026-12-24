@@ -11,7 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
-	"path/filepath"
+	"path"
 	"regexp"
 	"strings"
 	"time"
@@ -578,12 +578,12 @@ func branchApprovalRequirement(pr p.Project) (bool, error) {
 		return true, nil
 	}
 	for _, v := range pr.ProtectedBranches {
-		if _, e := filepath.Match(v, ""); e != nil {
+		if _, e := path.Match(v, ""); e != nil {
 			return true, e
 		}
 	}
 	for _, v := range pr.ProtectedBranches {
-		if ok, _ := filepath.Match(v, pr.Base); ok {
+		if ok, _ := path.Match(v, pr.Base); ok {
 			return true, nil
 		}
 	}
@@ -594,7 +594,7 @@ func branchApprovalRequirement(pr p.Project) (bool, error) {
 // any comparison can swallow them as a non-match.
 func validateProtectedPaths(pr p.Project) error {
 	for _, v := range pr.ProtectedPaths {
-		if _, e := filepath.Match(v, ""); e != nil {
+		if _, e := path.Match(v, ""); e != nil {
 			return e
 		}
 	}
@@ -606,7 +606,7 @@ func validateProtectedPaths(pr p.Project) error {
 func protectedPathHit(pr p.Project, name string) (bool, error) {
 	for _, v := range pr.ProtectedPaths {
 		prefix := strings.TrimSuffix(strings.TrimSuffix(v, "/**"), "/")
-		if ok, e := filepath.Match(v, name); e != nil || ok || strings.HasPrefix(name, prefix+"/") || name == prefix {
+		if ok, e := path.Match(v, name); e != nil || ok || strings.HasPrefix(name, prefix+"/") || name == prefix {
 			return true, e
 		}
 	}

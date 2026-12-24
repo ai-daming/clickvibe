@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -298,15 +297,6 @@ func TestCopyRetentionAllocatedUsesVerifiedReplacement(t *testing.T) {
 	if corrupt || len(runs) != 1 || runs[0].ReleasedAllocatedBytes == nil || *runs[0].ReleasedAllocatedBytes != before-after || before <= after {
 		t.Fatalf("copy release: %+v corrupt=%v before=%d after=%d", runs, corrupt, before, after)
 	}
-}
-
-func expectedAllocated(t *testing.T, path string) int64 {
-	t.Helper()
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return info.Sys().(*syscall.Stat_t).Blocks * 512
 }
 
 func TestCleanupHistoryRotationRequiresDurableEvidence(t *testing.T) {

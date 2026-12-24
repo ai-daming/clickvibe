@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/buildinfo"
 	"github.com/ai-daming/clickvibe/apps/internal/connector"
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/host"
@@ -41,6 +42,9 @@ type config struct {
 }
 
 func main() {
+	if buildinfo.PrintVersion(os.Args[1:], os.Stdout) {
+		return
+	}
 	obs.Install("server")
 	file := flag.String("config", "server.json", "server configuration")
 	flag.Parse()

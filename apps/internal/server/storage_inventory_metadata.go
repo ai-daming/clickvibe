@@ -423,10 +423,17 @@ func (m *inventoryMeter) localRunnerRoots(install string) []inventoryRoot {
 		Runtime      string `json:"runtime"`
 		GoBuildCache string `json:"go_build_cache"`
 	}
-	if err := json.Unmarshal(data, &cfg); err != nil || !filepath.IsAbs(cfg.Runtime) || filepath.Clean(cfg.Runtime) == "/" {
+	if err := json.Unmarshal(data, &cfg); err != nil || !filepath.IsAbs(cfg.Runtime) {
 		return nil
 	}
-	m.metadata.runnerRoot = resolveHostAlias(filepath.Clean(cfg.Runtime))
+	cleanRuntime := filepath.Clean(cfg.Runtime)
+	// A volume root ("/", "C:\\") hosts nothing the inventory may scan;
+	// on Unix filepath.Dir(x)==x holds only for "/", so behavior there is
+	// unchanged.
+	if filepath.Dir(cleanRuntime) == cleanRuntime {
+		return nil
+	}
+	m.metadata.runnerRoot = resolveHostAlias(cleanRuntime)
 	source := node.RunnerID(cfg.Runtime)
 	roots := []inventoryRoot{
 		{path: cfg.Runtime, source: source, kind: storageKindWorkspace, retention: storageRetentionUnknown, reason: "local_runner_runtime", required: true},

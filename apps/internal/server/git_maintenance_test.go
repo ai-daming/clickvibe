@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -951,7 +950,7 @@ func TestGitMaintenanceRepoLayoutRejectsFIFOCommitGraph(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(cg), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Mkfifo(cg, 0o600); err != nil {
+	if err := makeSpecialFile(cg, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := repoLayout(ctx, proj); err == nil {
@@ -1342,7 +1341,7 @@ func TestGitMaintenanceReportReadRejectsUntrusted(t *testing.T) {
 			if err := os.MkdirAll(filepath.Join(root, "storage"), 0o700); err != nil {
 				t.Fatal(err)
 			}
-			if err := syscall.Mkfifo(filepath.Join(root, "storage", "git.json"), 0o600); err != nil {
+			if err := makeSpecialFile(filepath.Join(root, "storage", "git.json"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 		}, true},

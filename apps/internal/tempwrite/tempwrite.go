@@ -20,6 +20,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/posixrename"
 )
 
 const (
@@ -171,9 +173,15 @@ func Stage(path, tempRoot string, mode fs.FileMode, write func(io.Writer) error)
 func (st *Staged) PayloadPath() string { return filepath.Join(st.tmp, PayloadName) }
 
 // Commit renames the verified payload onto the target: the commit point.
+// On Windows the replacement goes through the shared POSIX-semantics
+// rename, so a destination a reader still holds open — with
+// FILE_SHARE_DELETE, the way allocation observation reads a live fact —
+// is replaced atomically instead of failing with "Access is denied"; an
+// owner that denies delete still fails the commit, and a read-only
+// target is never overwritten. On Unix this is a plain os.Rename.
 // After Commit the staged write is spent and must not be reused.
 func (st *Staged) Commit() error {
-	return os.Rename(st.PayloadPath(), st.path)
+	return posixrename.Replace(st.PayloadPath(), st.path)
 }
 
 // Cancel releases an uncommitted staged write and returns the anchored

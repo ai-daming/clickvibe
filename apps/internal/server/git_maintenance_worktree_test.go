@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -522,7 +521,7 @@ func TestGitMaintenanceKeepsFifoReflog(t *testing.T) {
 	if err := os.Remove(filepath.Join(admin, "logs", "HEAD")); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Mkfifo(filepath.Join(admin, "logs", "HEAD"), 0o644); err != nil {
+	if err := makeSpecialFile(filepath.Join(admin, "logs", "HEAD"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 

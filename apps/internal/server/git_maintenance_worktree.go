@@ -26,8 +26,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 
+	"github.com/ai-daming/clickvibe/apps/internal/fileopen"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -50,17 +50,17 @@ func readRegFile(path string) ([]byte, error) {
 
 // readRegFileLimit is readRegFile with an explicit byte cap: registration
 // metadata stays at 4 KiB, the aggregated maintenance report may grow to
-// hold every managed project. The open, the regular-file check and the
-// single-descriptor ownership rules are identical: O_NOFOLLOW rejects a
-// symlinked path, O_NONBLOCK plus a regular-file check rejects a FIFO or
-// device, and any non-regular or unreadable state is an error — never
-// "absent", never "safe", never "empty".
+// hold every managed project. The regular-file check and the
+// single-descriptor ownership rules are identical: a final symlinked path
+// is never followed, a FIFO or device is rejected, and any non-regular or
+// unreadable state is an error — never "absent", never "safe", never
+// "empty".
 func readRegFileLimit(path string, limit int64) ([]byte, error) {
-	// One owner for the descriptor: os.OpenFile yields the only *os.File
+	// One owner for the descriptor: fileopen yields the only *os.File
 	// and its Close is the single Close. Wrapping a raw fd that syscall
 	// also closes makes the Go runtime close a reused descriptor, which
 	// corrupts concurrent Git subprocess pipes and deadlocks rounds.
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := fileopen.ReadNoFollow(path)
 	if err != nil {
 		return nil, err
 	}
