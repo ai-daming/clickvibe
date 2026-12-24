@@ -3,11 +3,9 @@ package backup
 import (
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 )
 
 // ErrNotIndependent is returned when a backup destination cannot be
@@ -34,15 +32,16 @@ type SegmentWant struct {
 
 // CheckIndependent reports whether backupDest is provably independent
 // of other (in practice the tiering destination, but any second storage
-// location is checked the same way). Three rules, all failing closed:
+// location is checked the same way). The rules, all failing closed:
 //
 //  1. the paths must be disjoint — equal or nested destinations are the
 //     same storage by construction;
-//  2. both must exist and sit on different filesystem devices. An
-//     independently provisioned mounted filesystem has its own device;
-//     two plain directories of one filesystem share a device, so
-//     independence cannot be determined and the source is preserved;
-//  3. a path that cannot be stat'ed is undeterminable, not independent.
+//  2. storage identity is decided by the platform hook
+//     pathsIndependent: different filesystem devices on Unix, canonical
+//     final paths with VOLUME_NAME_GUID on different volumes on Windows.
+//     Anything undeterminable — an unresolvable path or an unknown
+//     volume or device — is not independent, and the local source is
+//     preserved.
 //
 // CheckIndependent is the single shared implementation: the Server's
 // release gate and the backup CLI must call this, not re-derive it.
@@ -55,27 +54,7 @@ func CheckIndependent(backupDest, other string) error {
 	if strings.HasPrefix(bs, as) || strings.HasPrefix(as, bs) {
 		return fmt.Errorf("%w: %s contains or is contained by %s", ErrNotIndependent, backupDest, other)
 	}
-	ia, err := os.Stat(a)
-	if err != nil {
-		return fmt.Errorf("%w: backup destination %s: %v", ErrNotIndependent, backupDest, err)
-	}
-	ib, err := os.Stat(b)
-	if err != nil {
-		return fmt.Errorf("%w: other location %s: %v", ErrNotIndependent, other, err)
-	}
-	da, db := deviceID(ia), deviceID(ib)
-	if da != 0 && db != 0 && da == db {
-		return fmt.Errorf("%w: %s and %s are on the same filesystem device %d", ErrNotIndependent, backupDest, other, da)
-	}
-	return nil
-}
-
-// deviceID extracts the st_dev of a stat'ed path; 0 means unknown.
-func deviceID(info os.FileInfo) uint64 {
-	if s, ok := info.Sys().(*syscall.Stat_t); ok {
-		return uint64(s.Dev)
-	}
-	return 0
+	return pathsIndependent(filepath.Clean(a), filepath.Clean(b))
 }
 
 // VerifyReleaseProof is the release-time re-check behind the marker:

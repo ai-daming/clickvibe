@@ -89,7 +89,9 @@ func (s Store) Put(src string) (digest string, written bool, err error) {
 	if err := tmp.Close(); err != nil {
 		return "", false, err
 	}
-	if err := os.Rename(tmpName, dst); err != nil {
+	// renameReplace keeps the swap atomic everywhere and, on Windows,
+	// repairs over a corrupt read-only object without deleting it first.
+	if err := renameReplace(tmpName, dst); err != nil {
 		return "", false, err
 	}
 	return digest, true, nil

@@ -102,16 +102,20 @@ func manifestName(m *Manifest) string { return "manifest-" + m.ID + ".json" }
 
 // checkIsolation refuses a target that overlaps any recorded source
 // path: restore must never rewrite the live installation it came from.
+// The pairwise verdict is the shared pathsOverlap hook: a plain prefix
+// check on Unix, and filesystem-identity resolution on Windows so case
+// aliases, 8.3 short names and joins cannot smuggle a target into a
+// live source — any unresolvable path fails closed.
 func checkIsolation(m *Manifest, target string) error {
 	abs, err := filepath.Abs(target)
 	if err != nil {
 		return err
 	}
-	abs = filepath.Clean(abs) + string(filepath.Separator)
+	abs = filepath.Clean(abs)
 	live := append([]string{m.Source.DataDir}, projectPaths(m)...)
 	for _, src := range live {
-		s := filepath.Clean(mustAbs(src)) + string(filepath.Separator)
-		if strings.HasPrefix(s, abs) || strings.HasPrefix(abs, s) {
+		s := filepath.Clean(mustAbs(src))
+		if pathsOverlap(abs, s) {
 			return fmt.Errorf("%w: target %s overlaps source %s", ErrOverlap, target, src)
 		}
 	}
@@ -196,5 +200,7 @@ func writeFileVerified(dest, target string, e Entry) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, dst)
+	// renameReplace keeps the write atomic everywhere and, on Windows,
+	// can replace a read-only stale file without deleting it first.
+	return renameReplace(tmpName, dst)
 }
