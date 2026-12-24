@@ -21,16 +21,8 @@ import (
 // candidate stays as the next assignment base, so already-integrated work is
 // never replayed.
 func (t *team) reviewCandidate(ctx context.Context, cand, brief string, carry bool, inv []reviewInvite) (protocol.Result, bool, error) {
-	roster := t.resolveReviewers(inv)
-	if len(roster) == 0 {
-		return protocol.Result{}, false, nil
-	}
-	wt, err := t.worktree(ctx, cand, "checks")
-	if err != nil {
-		return protocol.Result{}, false, t.failf(ctx, "review", "worktree: %v", err)
-	}
-	// Conversation that does not affect delivery need not repeat a full review.
-	// When the Lead confirms the new comments need no rework, the standing approval
+	// A pure progress inquiry must not cost a second full review: when the
+	// Lead confirms the new comments need no rework, the standing approval
 	// of the unchanged round is repeated as-is — same candidate, baseline,
 	// issue version, plan, check set and integrated work. The carry never
 	// replaces an invited roster (the review always runs with reviewers
@@ -41,8 +33,14 @@ func (t *team) reviewCandidate(ctx context.Context, cand, brief string, carry bo
 	// mismatch, a later changes or wait decision, or new work falls through
 	// too; the carried approval never covers a changed round.
 	b := t.binding(cand)
+	wt := ""
 	carried := false
-	if carry && !roster[0].invited && t.approval != nil && *t.approval == b {
+	if carry && len(inv) == 0 && t.approval != nil && *t.approval == b {
+		var err error
+		wt, err = t.worktree(ctx, cand, "checks")
+		if err != nil {
+			return protocol.Result{}, false, t.failf(ctx, "review", "worktree: %v", err)
+		}
 		msg, rec := t.approvalMsg, *t.approvalRec
 		gap := t.reconcileReviewGap(ctx)
 		base, digest := t.bindingContext()
@@ -66,6 +64,13 @@ func (t *team) reviewCandidate(ctx context.Context, cand, brief string, carry bo
 		case pub.Round != rec.Round:
 			t.note("lead", fmt.Sprintf("Not carrying the standing approval of %s: a later recorded conclusion supersedes it. Running checks and independent review.", short(cand)))
 		default:
+			if missing := t.recoveryMissingFor(cand, rec); len(missing) > 0 {
+				// A recovery whose delivery evidence is still missing keeps
+				// its approval and reports the gap; carrying it must never
+				// publish through the missing material or substitute a
+				// fresh review.
+				return t.recoveryMissingResult(ctx, rec, cand, missing), true, nil
+			}
 			carried = true
 			// Consume the approval before using it: only the fresh comment
 			// gate below may keep it again, and only when the carry itself
@@ -78,6 +83,17 @@ func (t *team) reviewCandidate(ctx context.Context, cand, brief string, carry bo
 			t.note("lead", fmt.Sprintf("Carried the standing approval of %s: %s.", short(cand), msg))
 			t.passed = &b // the round's check results stay exactly as valid as before
 			return t.finishApproval(ctx, wt, cand, rec, false)
+		}
+	}
+	roster := t.resolveReviewers(inv)
+	if len(roster) == 0 {
+		return protocol.Result{}, false, nil
+	}
+	if wt == "" {
+		var err error
+		wt, err = t.worktree(ctx, cand, "checks")
+		if err != nil {
+			return protocol.Result{}, false, t.failf(ctx, "review", "worktree: %v", err)
 		}
 	}
 	if carry && !carried {

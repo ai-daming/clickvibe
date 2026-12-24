@@ -41,6 +41,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -350,6 +352,31 @@ func TestE2EJournalStrongKillChain(t *testing.T) {
 
 	// ---- Phase 6: the real sweep reclaims the finished claim; the store
 	// still serves the bytes. ----
+	// The interrupted-handoff rounds logged their summary events through
+	// the sweep's sink, so the claim holds pending recovery events — the
+	// drain owns those, and in production it delivers them between sweep
+	// rounds. Deliver them the way the Runner's loop does, then the same
+	// sweep that kept the claim while the events were pending reclaims
+	// the finished claim.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/event") {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var ev p.Event
+		if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+			http.Error(w, "bad", http.StatusUnprocessableEntity)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	dctx, dcancel := context.WithTimeout(context.Background(), 30*time.Second)
+	err = NewClient(srv.URL, "tok", filepath.Base(claim), runtime).drain(dctx)
+	dcancel()
+	if err != nil {
+		t.Fatalf("drain: %v", err)
+	}
 	ageClaim(t, claim)
 	notes = nil
 	sweepRuntime(Config{Runtime: runtime}, time.Now(), func(n string) { notes = append(notes, n) })
