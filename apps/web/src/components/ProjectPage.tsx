@@ -11,16 +11,19 @@ import OpsStorage from './ops/OpsStorage'
 import { downstreamCounts, itemKey } from './ops/overviewModel'
 import { ProjectIdentity, projectReadNotices } from './projectIdentity'
 import ProjectRules from './ProjectRules'
-import { pages, pending, type ProjectPage as Page, type ProjectScope } from './ProjectNav'
+import TodoPage from './TodoPage'
+import { pages, type ProjectPage as Page, type ProjectScope } from './ProjectNav'
 
 interface Props {
   page: Exclude<Page, 'desk'>
   scope: ProjectScope
   items: Item[]
   error: string | null
+  /** #839: a previous successful read of this project exists; a failed refresh keeps its result. */
+  stale: boolean
   loading: boolean
   refresh: () => void
-  openIssue: (project: string, id: string) => void
+  openIssue: (project: string, id: string, tab?: 'body') => void
   /** Issue #841: open the shared team dialog for one listed issue. */
   onOpenTeam?: (project: string, id: string) => void
   onLocate?: (target: OpsLocateTarget) => void
@@ -32,6 +35,7 @@ export default function ProjectPage({
   scope,
   items,
   error,
+  stale,
   loading,
   refresh,
   openIssue,
@@ -64,9 +68,7 @@ export default function ProjectPage({
   }
   const needle = query.trim().replace(/^#/, '').toLowerCase()
   const results = items.filter(
-    (item) =>
-      (page !== 'todo' || pending(item)) &&
-      (!needle || item.issue.id.includes(needle) || item.issue.title.toLowerCase().includes(needle)),
+    (item) => !needle || item.issue.id.includes(needle) || item.issue.title.toLowerCase().includes(needle),
   )
   const downstream = downstreamCounts(items)
   return (
@@ -77,45 +79,51 @@ export default function ProjectPage({
           刷新
         </button>
       </div>
-      <label className="cv-search">
-        <Search size={17} />
-        <input
-          type="search"
-          aria-label="搜索当前项目工单"
-          placeholder="按工单号或标题搜索"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
+      {page === 'todo' ? (
+        <TodoPage
+          items={items}
+          error={error}
+          stale={stale}
+          loading={loading}
+          openIssue={openIssue}
         />
-      </label>
-      {error && (
-        <p role="alert" className="cv-error">
-          {error}
-        </p>
-      )}
-      {results.length === 0 && !error && (
-        <p role="status" className="text-sm text-inkMuted">
-          {loading
-            ? '正在加载工单…'
-            : needle
-              ? '没有匹配的工单'
-              : page === 'todo'
-                ? '暂无待处理工单'
-                : '暂无开放工单'}
-        </p>
-      )}
-      <ul className="space-y-2">
-        {results.map((it) => (
-          <li key={itemKey(it)}>
-            <OpsItemCard
-              item={it}
-              now={now}
-              downstream={downstream.get(itemKey(it)) ?? 0}
-              onOpen={openIssue}
-              onOpenTeam={onOpenTeam}
+      ) : (
+        <>
+          <label className="cv-search">
+            <Search size={17} />
+            <input
+              type="search"
+              aria-label="搜索当前项目工单"
+              placeholder="按工单号或标题搜索"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
             />
-          </li>
-        ))}
-      </ul>
+          </label>
+          {error && (
+            <p role="alert" className="cv-error">
+              {stale ? `刷新失败，显示的是上次结果：${error}` : error}
+            </p>
+          )}
+          {results.length === 0 && !error && (
+            <p role="status" className="text-sm text-inkMuted">
+              {loading ? '正在加载工单…' : needle ? '没有匹配的工单' : '暂无开放工单'}
+            </p>
+          )}
+          <ul className="space-y-2">
+            {results.map((it) => (
+              <li key={itemKey(it)}>
+                <OpsItemCard
+                  item={it}
+                  now={now}
+                  downstream={downstream.get(itemKey(it)) ?? 0}
+                  onOpen={openIssue}
+                  onOpenTeam={onOpenTeam}
+                />
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
     </>
   )
 }

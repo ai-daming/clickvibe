@@ -924,7 +924,9 @@ func TestFeishuChatCannotOperateEvenForApprover(t *testing.T) {
 		})
 	})
 	// A status question is answered by the agent with actual project context.
-	ft.eng.cfg.setModel(t, []string{"/bin/sh", "-c", `case "$(cat)" in *demo-1*abc123fullhead*) echo "demo-1 在等你审核";; *) exit 5;; esac`})
+	ft.eng.cfg.setModel(t, []string{"/bin/sh", "-c", `cat >/dev/null
+out=$(curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_issues","arguments":{}}}' "$CLICKVIBE_MCP") || exit 5
+case "$out" in *demo-1*abc123fullhead*) echo "demo-1 在等你审核";; *) exit 5;; esac`})
 	ft.postEvent(fsMsgBody("evt-a1", "om-a1", "", "oc-a", "p2p", "user", fsOIDA, "有什么待批的吗？"))
 	if req := ft.feishu.waitReply(t); !strings.Contains(req.text, "demo-1 在等你审核") {
 		t.Fatal(req.text)
