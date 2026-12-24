@@ -413,20 +413,27 @@ func (s *Server) eligible(ctx context.Context, pr p.Project, i p.Issue) error {
 }
 
 func (s *Server) checkBlockers(ctx context.Context, pr p.Project, i p.Issue) error {
-	refs := i.OpenBlockers
-	if native, ok := s.hosts[pr.Name].(interface {
-		Blockers(context.Context, string) ([]string, error)
-	}); ok && refs == nil {
-		var err error
-		refs, err = native.Blockers(ctx, i.ID)
-		if err != nil {
-			return fmt.Errorf("native blockers: %w", err)
-		}
+	refs, err := s.openBlockers(ctx, pr, i)
+	if err != nil {
+		return err
 	}
 	if len(refs) > 0 {
 		return errBlockedRefs(refs...)
 	}
 	return nil
+}
+
+func (s *Server) openBlockers(ctx context.Context, pr p.Project, i p.Issue) ([]string, error) {
+	if native, ok := s.hosts[pr.Name].(interface {
+		Blockers(context.Context, string) ([]string, error)
+	}); ok && i.OpenBlockers == nil {
+		refs, err := native.Blockers(ctx, i.ID)
+		if err != nil {
+			return nil, fmt.Errorf("native blockers: %w", err)
+		}
+		return refs, nil
+	}
+	return i.OpenBlockers, nil
 }
 
 func (s *Server) resolveDependency(pr p.Project, ref string) (name, id string) {

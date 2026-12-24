@@ -576,11 +576,13 @@ func (s *Server) Item(ctx context.Context, name, id string) (p.Item, error) {
 	if err != nil {
 		return p.Item{}, err
 	}
-	d, err := readDecision(ctx, s.projects[name], id)
+	pr := s.projects[name]
+	d, err := readDecision(ctx, pr, id)
 	if err != nil {
 		return p.Item{}, err
 	}
-	return s.item(name, issue, d), nil
+	it, _, _ := s.liveItemWithLease(ctx, name, issue, d)
+	return it, nil
 }
 func (s *Server) item(n string, i p.Issue, d decision) p.Item {
 	it, _, _ := s.itemWithLease(n, i, d)
@@ -597,6 +599,25 @@ func (s *Server) itemWithLease(n string, i p.Issue, d decision) (p.Item, decisio
 	}
 	_, l := s.ownedLease(n, i.ID)
 	return s.displayItem(n, i, d, l), d, l
+}
+
+// Live reads reuse prefetched native blockers and fill in missing facts for
+// waits that resume through Claim. Pending delivery receipts have their own
+// recovery path.
+func (s *Server) liveItemWithLease(ctx context.Context, n string, i p.Issue, d decision) (p.Item, decision, lease) {
+	it, d, l := s.itemWithLease(n, i, d)
+	if it.WaitKind == "" || !waitNeedsClaim(&d) || i.OpenBlockers != nil {
+		return it, d, l
+	}
+	refs, err := s.openBlockers(ctx, s.projects[n], i)
+	if err != nil {
+		it.Detail = waitUnknownEligibilityLine(d.Wait)
+		it.WaitKind, it.WaitNext, it.WaitText = "", nil, ""
+	} else if len(refs) != 0 {
+		i.OpenBlockers = refs
+		it = s.displayItem(n, i, d, l)
+	}
+	return it, d, l
 }
 
 // displayItem is also used by read-only progress observers. The caller
@@ -636,23 +657,17 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		}
 	case l.Job.Claim != "":
 		x.Status = "starting"
-	case autoWaiting(&d) && !admits(s.projects[n], i):
-		// A persisted auto-wait whose issue no longer admits (#793): the
-		// backoff stays the schedule, but the explanation tracks the
-		// current labels — a confirmed exclusion never presents the due
-		// retry as a guaranteed continuation, and a historical wait reads
-		// through today's admission facts. The structured wait fields stay
-		// unset: no notice promises the due retry while the labels keep
-		// the issue out of the claim pool.
+	case autoWaiting(&d) && (!admits(s.projects[n], i) || (waitNeedsClaim(&d) && len(i.OpenBlockers) != 0)):
+		// The schedule is stored, while the explanation reflects findings
+		// from the current admission read.
 		x.Status = "blocked"
 		x.Detail = waitEligibilityDetail(s.projects[n], i, d.Wait, nil)
 	case autoWaiting(&d):
 		// A persisted auto-wait — running, or already due but not yet
 		// re-scheduled — reads as an automatic wait with its absolute next
 		// retry. The issue copy here is fresh (Item and List both read the
-		// host live), so the render always honors the current labels (#793):
-		// an exclusion renders above, a removed label or a recovered lookup
-		// restores the automatic reading. The approval, question or queue
+		// host live), so removing an admission block restores the automatic
+		// reading. The approval, question or queue
 		// marker the wait interrupted stays beneath it: an automatic wait
 		// never presents a human to-do, not even for the moment between due
 		// and re-drive. The release announcement is the one render from the
@@ -660,10 +675,19 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		// there.
 		x.Status = "blocked"
 		x.WaitKind = d.Wait.Kind
-		next := d.Wait.Next.UTC()
-		x.WaitNext = &next
+		if d.Wait.Kind == "checks" && d.Wait.Fault {
+			x.WaitKind = "external"
+		}
+		if !d.Wait.Next.IsZero() {
+			next := d.Wait.Next.UTC()
+			x.WaitNext = &next
+		}
 		x.Detail = waitLine(d.Wait)
+		x.WaitText = renderWaitLine(d.Wait, true)
 	case d.Hold != "":
+		if d.Hold == "paused" && isLegacyRunnerWait(d.Wait) {
+			x.Detail = legacyWaitDiagnostic(x.Detail)
+		}
 	case note.text != "":
 		x.Status = "blocked"
 		// A dependency note only describes current waiting while the issue
@@ -768,7 +792,7 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 			return nil, e
 		}
 		for _, i := range issues {
-			it, d, l := s.itemWithLease(n, i, records[decisionRef(i.ID)])
+			it, d, l := s.liveItemWithLease(ctx, n, i, records[decisionRef(i.ID)])
 			items = append(items, it)
 			rows = append(rows, itemRuntimeRow{project: n, issue: i.ID, d: d, l: l})
 		}
@@ -1347,13 +1371,15 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			d.Delivery.Approval = nil
 		}
 		d.Hold = "paused"
+		d.Detail = a.Text
 		if a.Action == "cancel" {
 			d.Hold = "cancelled"
+			d.Wait = nil
+		} else if d.Wait != nil {
+			d.Detail = manualWaitPauseLine(d.Wait, a.Text)
 		}
-		d.Detail = a.Text
 		d.resetQueueFailures()
 		d.CIFixes = 0
-		d.Wait = nil
 		laneClear(&d)
 	case "resume", "reply", "partial":
 		if a.Action != "resume" && strings.TrimSpace(a.Text) == "" {
