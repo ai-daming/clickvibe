@@ -747,7 +747,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		if op.To == "lead" {
 			s.answeredLead = true
 		}
-		return "Message sent. Check your inbox for replies.", nil
+		return "Message sent.", nil
 	case "comment":
 		if s.reviewReply {
 			s.next = op
@@ -847,7 +847,7 @@ func (t *team) roster() string {
 		if m != nil && m.prof != nil {
 			spec = ", specialist " + m.prof.def.ID
 		}
-		lines = append(lines, fmt.Sprintf("%s (worker, %s%s)", id, memberState(m, t.busy[id]), spec))
+		lines = append(lines, fmt.Sprintf("%s (worker, %s%s)", id, t.memberStatusLocked(id), spec))
 	}
 	for _, id := range t.revOrder {
 		if id == "review" {
