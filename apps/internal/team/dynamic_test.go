@@ -82,7 +82,7 @@ esac
 // identity versions, the adoption records (real commits for code,
 // "commits none" for the report) and the retained artifact.
 func TestLeadComposesDynamicSpecialists(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := sandboxAwareLaunchFixture(t)
 	base := headSHA(t, repo)
 
 	skillDir := filepath.Join(t.TempDir(), "host-skills")
@@ -394,7 +394,7 @@ func sinkEvent(t *testing.T, sink *memSink, kind, agent string) string {
 // rejected as a whole batch entry with a redacted diagnosis, and a new member
 // ID composes freely.
 func TestSpecialtyChangeNeedsNewMember(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := sandboxAwareLaunchFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/recompose"
@@ -529,7 +529,7 @@ fi`, []string{
 // specialist commands and write real files, so every assertion reads an
 // actual outcome rather than a scheduling order.
 func TestStopQueuedMemberTakesEffectImmediately(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := sandboxAwareLaunchFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/queued-stop"
@@ -637,7 +637,7 @@ func TestStopQueuedMemberTakesEffectImmediately(t *testing.T) {
 // call. The answer stays discussion-only, reaches the actual member, and the
 // team still delivers both members' work after the queued answer completed.
 func TestWorkerAnswerQueuesBehindCapacity(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := sandboxAwareLaunchFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/queued-answer"
@@ -689,11 +689,12 @@ func TestWorkerAnswerQueuesBehindCapacity(t *testing.T) {
 	if err != nil || r.Status != "ready" {
 		t.Fatalf("Run: %v %+v\nlast events:\n%s", err, r, eventTail(t, sink, 200))
 	}
-	// While a held the only slot, the roster showed a working, b idle; after
-	// the question the answer round is genuinely queued: counted as active
-	// beyond the capacity and visible as queued, not working.
+	// While a held the only slot, the roster showed a working and b with a
+	// returned result awaiting integration; after the question the answer
+	// round is genuinely queued: counted as active beyond the capacity and
+	// visible as queued, not working.
 	first := teamResult(t, sink, "a", 1)
-	for _, want := range []string{"workers active: 1, capacity: 1", "a (worker, working, specialist s1)", "b (worker, idle, specialist s2)"} {
+	for _, want := range []string{"workers active: 1, capacity: 1", "a (worker, working, specialist s1)", "b (worker, returned, awaiting integration, specialist s2)"} {
 		if !strings.Contains(first, want) {
 			t.Fatalf("roster before the question misses %q:\n%s", want, first)
 		}
@@ -781,7 +782,7 @@ func TestWorkerAnswerQueuesBehindCapacity(t *testing.T) {
 // query shows the real state, and the failed round's result never reaches the
 // candidate while the integrated and revived work do.
 func TestStopClosesInboxAndRevivalIsIsolated(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := sandboxAwareLaunchFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/stop-inbox"
@@ -898,7 +899,7 @@ fi`, []string{
 // Every ordering is enforced by data the scripts exchange (roster output,
 // a marker the Lead writes only after the stop), never by sleep timing.
 func TestLeadCanStopQueuedReply(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := sandboxAwareLaunchFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/stop-queued-reply"
@@ -952,9 +953,10 @@ func TestLeadCanStopQueuedReply(t *testing.T) {
 		t.Fatalf("Run: %v %+v\nlast events:\n%s", err, r, eventTail(t, sink, 200))
 	}
 	// While a held the only slot, the Lead's roster showed a working and b
-	// idle; after the Lead's question the answer round is genuinely queued.
+	// integrated; after the Lead's question the answer round is genuinely
+	// queued.
 	first := teamResult(t, sink, "lead", 1)
-	for _, want := range []string{"workers active: 1, capacity: 1", "a (worker, working, specialist s1)", "b (worker, idle, specialist s2)"} {
+	for _, want := range []string{"workers active: 1, capacity: 1", "a (worker, working, specialist s1)", "b (worker, integrated, specialist s2)"} {
 		if !strings.Contains(first, want) {
 			t.Fatalf("roster before the question misses %q:\n%s", want, first)
 		}

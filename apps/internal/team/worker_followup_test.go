@@ -18,7 +18,7 @@ func TestWorkerSealedFollowup(t *testing.T) {
 		"talk":   `{"name":"cv_talk","arguments":{"to":"w","message":"PATCH-627"}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			repo, bin, dir := parallelFixture(t)
+			repo, bin, dir := sandboxAwareLaunchFixture(t)
 			job := baseJob(repo)
 			job.Base = headSHA(t, repo)
 			job.Branch = "clickvibe/late"
