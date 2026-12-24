@@ -508,6 +508,13 @@ func (c *Client) sendLogs(ctx context.Context, wait bool) error {
 	if e != nil {
 		return e
 	}
+	// A refused entry must not hold the queue: the spool is drained oldest
+	// first, so one archive the Server declines — an old claim's PUT for
+	// evidence it has not registered as pending — would otherwise keep
+	// every later entry undelivered forever. The declined entry stays
+	// durably pending (its content is never written, so it can never be
+	// published as saved) and the refusal is still reported at the end.
+	var refused error
 	for _, f := range files {
 		if !pendingEntry(f.Name()) {
 			continue
@@ -527,10 +534,25 @@ func (c *Client) sendLogs(ctx context.Context, wait bool) error {
 		}
 		if publish {
 			if err := c.uploadArtifact(ctx, event, path, wait); err != nil {
+				if errors.Is(err, ErrRevoked) {
+					refused = err
+					continue
+				}
 				return err
 			}
 		}
-		if err := c.send(ctx, "event", event, nil, wait); err != nil {
+		var err = c.send(ctx, "event", event, nil, wait)
+		if errors.Is(err, ErrRevoked) {
+			// A plain event the Server declines (its claim no longer holds,
+			// e.g. a worker-done event rejected by validateWorkerProgressEvent
+			// after a cross-machine takeover) must not block the drain
+			// either: the entry stays durably pending, later evidence
+			// continues, and the refusal is reported at the end — the same
+			// semantics as the declined artifact above.
+			refused = err
+			continue
+		}
+		if err != nil {
 			return err
 		}
 		if publish && event.Kind == "artifact" {
@@ -548,7 +570,7 @@ func (c *Client) sendLogs(ctx context.Context, wait bool) error {
 			return err
 		}
 	}
-	return nil
+	return refused
 }
 
 func (c *Client) retryPendingLogs(ctx context.Context) {

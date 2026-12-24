@@ -59,8 +59,7 @@ func withoutNamespaceSandbox(t *testing.T) {
 	sandboxtest.SetStandin(t, &fsboxToolPath)
 }
 
-// useSandboxStandinIfNestedDenied must be called by a serial test before
-// any t.Parallel call, because the stand-in replaces a package global.
+// useSandboxStandinIfNestedDenied replaces a package global for a serial test.
 func useSandboxStandinIfNestedDenied(t *testing.T) bool {
 	t.Helper()
 	return sandboxtest.UseIfNestedDenied(t, &fsboxToolPath)

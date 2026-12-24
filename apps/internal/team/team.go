@@ -9,9 +9,6 @@ package team
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -240,39 +237,40 @@ type team struct {
 	approvalRec *protocol.Review // the approving round's full record
 	passed      *roundBinding    // the round the configured checks last passed on
 
-	mu            sync.Mutex
-	recMu         sync.Mutex // serializes one conclusion's build→persist→track across reviewer sessions
-	members       map[string]*member
-	revOrder      []string // reviewer member ids in invitation order
-	inbox         map[string][]msg
-	busy          map[string]bool // member currently inside a model session
-	spec          string          // applicable plan, bound to the current issue version
-	priorSpec     string          // plan recorded for an older issue version: context only
-	wts           []string
-	res           map[string]*workResult
-	cachePath     string         // managed build cache from the run context; empty keeps the team-local fallback
-	cacheMu       sync.Mutex     // guards the cache resolution and the lease against concurrent memberEnv calls
-	cacheLease    *gocache.Lease // shared lease on the managed Go build cache, held for the team's lifetime
-	cacheIssue    string         // redacted reason the managed cache was refused, "" while it serves
-	order         []string
-	seen          map[string]string // digested user comment ID -> text (Lead goroutine only)
-	adopted       []workResult      // integrated worker contributions, provenance kept
-	lastReview    string            // most recent reviewer decision, shown on rework reviews
-	rounds        []protocol.Review // the issue's recorded review history, oldest first
-	unrecorded    bool              // a conclusion this claim made failed to reach the Server
-	pendingReview *protocol.Review  // formal record whose persistence was not confirmed on this claim
-	pendingErr    error             // last bounded cause for the pending record
-	evSeq         int
-	evdSeq        map[string]int    // per-kind per-member evidence record sequences (#642, tools.go); guarded by mu
-	execObsMu     sync.Mutex        // guards the bounded recent execution facts (#824)
-	execObs       []ExecObservation // recent execution facts, oldest first, kept for reviewer handoff (#824)
-	pvEvidenceMu  sync.Mutex
-	pvEvidence    []platformVerifyRecord // recent cv_platform_verify outcomes, oldest first, kept for reviewer handoff (#828)
-	logErr        error
-	originalMu    sync.Mutex
-	originals     map[string]bool // digests of beyond-limit model originals this team already spooled
-	launch        LaunchJournal   // per-CLI-launch journal; attached to every run, capture has no switch (#705)
-
+	mu             sync.Mutex
+	recMu          sync.Mutex // serializes one conclusion's build→persist→track across reviewer sessions
+	members        map[string]*member
+	revOrder       []string // reviewer member ids in invitation order
+	inbox          map[string][]msg
+	busy           map[string]bool // member currently inside a model session
+	spec           string          // applicable plan, bound to the current issue version
+	priorSpec      string          // plan recorded for an older issue version: context only
+	wts            []string
+	res            map[string]*workResult
+	cachePath      string         // managed build cache from the run context; empty keeps the team-local fallback
+	cacheMu        sync.Mutex     // guards the cache resolution and the lease against concurrent memberEnv calls
+	cacheLease     *gocache.Lease // shared lease on the managed Go build cache, held for the team's lifetime
+	cacheIssue     string         // redacted reason the managed cache was refused, "" while it serves
+	order          []string
+	seen           map[string]string // digested user comment ID -> text (Lead goroutine only)
+	feedbackHuman  string            // digest of the human feedback the Lead actually processed on this claim
+	adopted        []workResult      // integrated worker contributions, provenance kept
+	reviewLaunches []LaunchIdent     // reviewer launches planned or started on this run
+	lastReview     string            // most recent reviewer decision, shown on rework reviews
+	rounds         []protocol.Review // the issue's recorded review history, oldest first
+	unrecorded     bool              // a conclusion this claim made failed to reach the Server
+	pendingReview  *protocol.Review  // formal record whose persistence was not confirmed on this claim
+	pendingErr     error             // last bounded cause for the pending record
+	evSeq          int
+	evdSeq         map[string]int    // per-kind per-member evidence record sequences (#642, tools.go); guarded by mu
+	execObsMu      sync.Mutex        // guards the bounded recent execution facts (#824)
+	execObs        []ExecObservation // recent execution facts, oldest first, kept for reviewer handoff (#824)
+	pvEvidenceMu   sync.Mutex
+	pvEvidence     []platformVerifyRecord // recent cv_platform_verify outcomes, oldest first, kept for reviewer handoff (#828)
+	logErr         error
+	originalMu     sync.Mutex
+	originals      map[string]bool   // digests of beyond-limit model originals this team already spooled
+	launch         LaunchJournal     // per-CLI-launch journal; attached to every run, capture has no switch (#705)
 	reviewAnswered map[string]string // answered in review, checked by the next formal Lead turn
 
 	wctx   context.Context
@@ -394,7 +392,8 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		cooldowns: newModelCooldownStore(filepath.Dir(dir)),
 		members:   map[string]*member{}, inbox: map[string][]msg{},
 		busy: map[string]bool{}, res: map[string]*workResult{},
-		skills: map[string][]skill{}, specs: map[string]boundWorker{}, rspecs: map[string]boundWorker{},
+		feedbackHuman: job.FeedbackHuman,
+		skills:        map[string][]skill{}, specs: map[string]boundWorker{}, rspecs: map[string]boundWorker{},
 		wake: make(chan struct{}, 1),
 	}
 	for _, opt := range opts {
@@ -617,6 +616,9 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			return protocol.Result{Status: "ready", Summary: rec.Message, Head: job.Head, Review: rec,
 				Spec: t.spec, Evidence: job.ResumeEvidence, IssueTitle: job.Issue.Title, IssueBody: job.Issue.Body}, nil
 		}
+	}
+	if res, handled, err := t.tryDeliveryRecovery(ctx); handled {
+		return res, err
 	}
 	if len(t.binds["lead"].argv) == 0 {
 		return protocol.Result{}, t.failf(ctx, "lead", "no lead model configured")
@@ -941,6 +943,7 @@ func (t *team) absorbComments(ctx context.Context) error {
 	t.seen = seen
 	t.reviewAnswered = nil
 	t.job.Feedback = protocol.Transcript(cs)
+	t.feedbackHuman = protocol.HumanFeedbackDigest(t.job.Issue.ID, cs)
 	if len(unread) > 0 {
 		t.idleWaits = 0
 		t.inbox["lead"] = append(t.inbox["lead"], unread...)
@@ -967,6 +970,7 @@ func (t *team) humanUpdated(ctx context.Context) (bool, error) {
 	}
 	t.mu.Lock()
 	t.job.Feedback = protocol.Transcript(cs)
+	t.feedbackHuman = protocol.HumanFeedbackDigest(t.job.Issue.ID, cs)
 	t.mu.Unlock()
 	return false, nil
 }
@@ -1958,22 +1962,10 @@ func (a *roundBinding) sameWork(b roundBinding) bool {
 }
 
 // checkSet fingerprints the configured project checks, so a reused check
-// result always matches the exact check list that produced it. The list is
-// JSON-encoded whole, so groupings like [["a","b"]] and [["a"],["b"]] can
-// never collide into the same byte stream; a nil list and an empty one are
-// the same no-checks set.
+// result always matches the exact check list that produced it. It shares
+// the protocol algorithm with the Server and recorded approval bases.
 func checkSet(checks [][]string) string {
-	if checks == nil {
-		checks = [][]string{}
-	}
-	enc, err := json.Marshal(checks)
-	if err != nil {
-		// Commands are plain strings; marshalling cannot fail. Reach here
-		// only for a hostile replace of the slice contents.
-		return ""
-	}
-	h := sha256.Sum256(enc)
-	return hex.EncodeToString(h[:])
+	return protocol.CheckSet(checks)
 }
 
 // invalidateApproval drops the standing approval the moment the round it
