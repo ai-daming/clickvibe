@@ -3,11 +3,18 @@ package intake
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"sync"
 
+	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
+
+// issueIssueBodyClip bounds one cv_issues detail reply so a huge issue body
+// cannot blow the tool-result budget of the round.
+const issueDetailBodyClip = 16000
 
 // issueAccess carries this round's on-demand issue reading, hung on
 // chatActions. The callbacks are fixed to the project chosen by the
@@ -17,6 +24,13 @@ import (
 // and drafting fetch issues here instead.
 type issueAccess struct {
 	mu sync.Mutex
+	// ctx is the round context captured at construction; tool callbacks run
+	// inside model tool calls and reuse it so a round timeout still bounds
+	// every issue read.
+	ctx context.Context
+	// project is the round's fixed project, used only to render the prepare
+	// prompt content; no tool accepts a project from the model.
+	project string
 	// listItems returns the current open-issue items of the round's fixed
 	// project. The callback carries the round context; failures surface to
 	// the model as a retriable tool error without ending the round.
@@ -42,14 +56,135 @@ type preparedSnapshot struct {
 	Digest string
 }
 
+// newIssueAccess binds on-demand issue reading to one round's authenticated
+// project. Both callbacks fail independently: a list failure never ends the
+// round, it surfaces to the model as a retriable tool error.
+func newIssueAccess(ctx context.Context, project string, desk *intakeapi.Client) *issueAccess {
+	return &issueAccess{
+		ctx:       ctx,
+		project:   project,
+		listItems: func(_ context.Context) ([]protocol.Item, error) { return desk.Items(ctx, project) },
+		readItem:  func(_ context.Context, id string) (protocol.Item, error) { return desk.Item(ctx, project, id) },
+	}
+}
+
+// snapshot returns the round's prepared snapshot, or nil when the model has
+// not called cv_prepare_issue yet.
+func (a *issueAccess) snapshot() *preparedSnapshot {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.prepared
+}
+
+// prepare fetches the open-issue list, records the digest snapshot the draft
+// and create paths check against, and returns the rendered full contract
+// content for the model.
+func (a *issueAccess) prepare() (string, error) {
+	items, err := a.listItems(a.ctx)
+	if err != nil {
+		return "", err
+	}
+	a.mu.Lock()
+	a.prepared = &preparedSnapshot{Items: items, Digest: issueDigest(items)}
+	a.mu.Unlock()
+	return buildPreparePrompt(a.project, items, nil, "", nil, issueContract), nil
+}
+
+// renderIssueList renders the short dedup overview: open issues only, title
+// and body excerpt per issue, mirroring the facts the old preloaded prompt
+// carried.
+func renderIssueList(items []protocol.Item) string {
+	open := sortedOpenIssues(items)
+	var b strings.Builder
+	if len(open) == 0 {
+		return "当前项目没有开放工单。"
+	}
+	b.WriteString("# Open Issues\n\n")
+	for _, it := range open {
+		writeIssueSummary(&b, it)
+	}
+	return b.String()
+}
+
+// writeIssueSummary writes one issue's short overview as quoted Markdown.
+func writeIssueSummary(b *strings.Builder, it protocol.Item) {
+	b.WriteString("### Issue " + it.Issue.ID + "\n")
+	quote := func(s string) { b.WriteString("> " + strings.ReplaceAll(s, "\n", "\n> ") + "\n") }
+	quote("Title: " + it.Issue.Title)
+	if len(it.Issue.Labels) > 0 {
+		quote("Labels: " + strings.Join(it.Issue.Labels, ", "))
+	}
+	quote(clipRunes(it.Issue.Body, 300))
+	quote("Status: " + statusText(it.Status) + " " + it.Status + " " + clipRunes(it.Detail, 1200))
+	if it.PR.Head != "" {
+		quote("PR: " + it.PR.URL + " candidate " + it.PR.Head)
+	}
+	b.WriteString("\n")
+}
+
+// renderIssueDetail renders one issue's full contract for cv_issues with an
+// ID: complete body, status, execution detail and PR, bounded by clipping.
+func renderIssueDetail(it protocol.Item) string {
+	var b strings.Builder
+	quote := func(s string) { b.WriteString("> " + strings.ReplaceAll(s, "\n", "\n> ") + "\n") }
+	b.WriteString("# Issue " + it.Issue.ID + "\n\n")
+	quote("Title: " + it.Issue.Title)
+	if len(it.Issue.Labels) > 0 {
+		quote("Labels: " + strings.Join(it.Issue.Labels, ", "))
+	}
+	b.WriteString("\n> Body:\n")
+	quote(clipRunes(it.Issue.Body, issueDetailBodyClip))
+	quote("Status: " + statusText(it.Status) + " " + it.Status)
+	if it.Detail != "" {
+		quote("Detail: " + clipRunes(it.Detail, issueDetailBodyClip))
+	}
+	if it.PR.Head != "" {
+		quote("PR: " + it.PR.URL + " candidate " + it.PR.Head)
+	}
+	return b.String()
+}
+
 var issuesTool = modeltools.Definition{Name: "cv_issues", Description: "List the open issues of this project on demand: ID, title, status and a short body excerpt for deduplication. Pass an issue ID to read one issue's full contract instead.", Schema: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"Read this one issue's full content instead of listing"}},"additionalProperties":false}`)}
 
 var prepareIssueTool = modeltools.Definition{Name: "cv_prepare_issue", Description: "Load the full issue contract plus the current open-issue deduplication snapshot before drafting or creating. Submit cv_draft or cv_create_issue only after this round's cv_prepare_issue.", Schema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)}
 
 // tools wires cv_issues and cv_prepare_issue into the round's tool chain.
-// Skeleton only: the call branch stays unwired and downstream
-// implementation lands separately.
+// Both calls read through the round's fixed-project callbacks; failures come
+// back as retriable tool errors and the round continues.
 func (a *issueAccess) tools(h modeltools.Handler) modeltools.Handler {
 	h.Definitions = append(h.Definitions, issuesTool, prepareIssueTool)
+	next := h.Call
+	h.Call = func(id, name string, args json.RawMessage) modeltools.Result {
+		switch name {
+		case "cv_issues":
+			var q struct{ ID string `json:"id"` }
+			if len(strings.TrimSpace(string(args))) > 0 {
+				dec := json.NewDecoder(strings.NewReader(string(args)))
+				dec.DisallowUnknownFields()
+				if dec.Decode(&q) != nil {
+					return modeltools.Reply("", errors.New("参数无效"))
+				}
+			}
+			if query := strings.TrimSpace(q.ID); query != "" {
+				it, err := a.readItem(a.ctx, query)
+				if err != nil {
+					return modeltools.Reply("", err)
+				}
+				return modeltools.Reply(renderIssueDetail(it), nil)
+			}
+			items, err := a.listItems(a.ctx)
+			if err != nil {
+				return modeltools.Reply("", err)
+			}
+			return modeltools.Reply(renderIssueList(items), nil)
+		case "cv_prepare_issue":
+			content, err := a.prepare()
+			if err != nil {
+				return modeltools.Reply("", err)
+			}
+			return modeltools.Reply(content, nil)
+		}
+		return next(id, name, args)
+	}
 	return h
 }
