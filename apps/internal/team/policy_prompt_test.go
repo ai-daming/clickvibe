@@ -5,7 +5,20 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
+
+// reviewerToolNames lists every tool a Reviewer is offered in a formal
+// session, so a specialist definition used by these tests keeps the full
+// Reviewer toolset.
+func reviewerToolNames() []string {
+	var names []string
+	for _, d := range toolsFor("reviewer", false, false) {
+		names = append(names, d.Name)
+	}
+	return names
+}
 
 func toolDescription(t *testing.T, role, name string) string {
 	t.Helper()
@@ -21,22 +34,43 @@ func toolDescription(t *testing.T, role, name string) string {
 // TestReviewerEnvironmentBoundaryPrompt keeps the Reviewer's gap/wait
 // boundary aligned with the default no-real-device premise: only evidence
 // the current Runner or an authorized environment can supply is a blocking
-// gap, and post-deployment verification is recorded as residual risk.
+// gap, and post-deployment verification is recorded as residual risk. #878
+// AC2: the complete rule is stated exactly once in one real reviewer
+// request — in the role prompt, which default and custom reviewers alike
+// always receive — and the three formal review tools carry only their own
+// duty plus a short pointer, never the full rule again. The three
+// situations stay distinguishable — the authorized environment's fillable
+// evidence (blocking), deployment-only or unauthorized verification
+// (non-blocking, honest checklist and residual risk), and the user's
+// explicit pre-merge real-device requirement with a usable environment
+// (normal gap/wait).
 func TestReviewerEnvironmentBoundaryPrompt(t *testing.T) {
+	const rule = reviewerEnvironmentBoundary
 	text := memberInstructions(&team{}, &member{id: "review", role: "reviewer"})
-	for _, want := range []string{
+	if n := strings.Count(text, rule); n != 1 {
+		t.Errorf("reviewer prompt must state the environment boundary once, found %d", n)
+	}
+	for _, want := range []string{ // the three situations, each from the shared rule
 		"no real-device acceptance environment by default",
-		"`gap` is missing evidence that prevents judgment and that the current Runner or an already-authorized environment could supply",
-		"In-environment verification gaps that can still be closed",
-		"post-deployment verification item",
-		"residual risk",
+		"only for missing evidence the current Runner or an already-authorized environment could supply",
+		"in-environment verification gaps that can still be closed",
+		"post-deployment verification item and residual risk",
 		"not a blocking gap or wait",
 		"never report unexecuted checks as passed",
 		"allow approval and delivery",
 		"pre-merge real-device testing and has provided a usable environment",
+		"follows the normal gap and cv_wait rules",
 	} {
-		if !strings.Contains(text, want) {
-			t.Errorf("reviewer prompt missing %q", want)
+		if !strings.Contains(rule, want) {
+			t.Errorf("shared environment boundary missing %q", want)
+		}
+	}
+	for _, banned := range []string{
+		"ClickVibe has no real-device acceptance environment by default",
+		"post-deployment verification item",
+	} {
+		if strings.Contains(reviewerSpec, banned) {
+			t.Errorf("reviewer_default.md restates %q, which the role prompt already carries", banned)
 		}
 	}
 	for _, banned := range []string{
@@ -47,25 +81,27 @@ func TestReviewerEnvironmentBoundaryPrompt(t *testing.T) {
 			t.Errorf("reviewer spec still contains contradictory wording %q", banned)
 		}
 	}
-	for _, tc := range []struct{ name, nonBlocking string }{
-		{"cv_approve", "allow approval and delivery"},
-		{"cv_changes", "do not let them block approval or delivery"},
-		{"cv_wait", "do not block delivery"},
-	} {
-		desc := toolDescription(t, "reviewer", tc.name)
-		for _, want := range []string{
-			"current Runner",
+	// Every formal review tool carries its own duty and a short pointer to
+	// the role-instruction boundary — the full rule is never restated in a
+	// tool description, so one request carries it once in total.
+	for _, name := range []string{"cv_approve", "cv_changes", "cv_wait"} {
+		desc := toolDescription(t, "reviewer", name)
+		if strings.Contains(desc, rule) {
+			t.Errorf("%s description must not restate the full environment boundary", name)
+		}
+		if !strings.Contains(desc, "environment boundary in your role instructions") {
+			t.Errorf("%s description must point at the role-instruction boundary: %s", name, desc)
+		}
+		for _, restated := range []string{
+			"no real-device acceptance environment by default",
 			"post-deployment",
 			"residual risk",
-			tc.nonBlocking,
-			"exception: the user explicitly required pre-merge real-device testing and provided a usable environment",
+			"real devices",
+			"pre-merge real-device",
 		} {
-			if !strings.Contains(desc, want) {
-				t.Errorf("%s description missing %q: %s", tc.name, want, desc)
+			if strings.Contains(strings.ToLower(desc), restated) {
+				t.Errorf("%s description restates %q outside the shared rule: %s", name, restated, desc)
 			}
-		}
-		if !strings.Contains(strings.ToLower(desc), "unexecuted") || !strings.Contains(desc, "passed") {
-			t.Errorf("%s description must forbid reporting unexecuted checks as passed", tc.name)
 		}
 	}
 	if desc := toolDescription(t, "reviewer", "cv_changes"); strings.Contains(desc, "gap for what you could not judge") {
@@ -74,6 +110,22 @@ func TestReviewerEnvironmentBoundaryPrompt(t *testing.T) {
 	for _, d := range toolsFor("reviewer", false, false) {
 		if d.Name == "cv_changes" && !strings.Contains(string(d.Schema), "only missing evidence the current Runner or an authorized environment could supply") {
 			t.Fatalf("finding severity schema leaves gap ambiguous: %s", d.Schema)
+		}
+	}
+	// A custom reviewer whose bound definition replaces the default spec gets
+	// the complete rule once from its role prompt, and the tool descriptions
+	// independent of the spec still carry it.
+	custom := &member{id: "sec", role: "reviewer", prof: &specialist{def: p.Specialist{ID: "secdef", Name: "Security", Prompt: "Review security your own way.", Tools: reviewerToolNames()}, version: "v1"}}
+	in := memberInstructions(&team{}, custom)
+	if strings.Count(in, rule) != 1 {
+		t.Errorf("custom reviewer instructions must carry the boundary once: %d", strings.Count(in, rule))
+	}
+	if strings.Contains(in, reviewerSpec) || !strings.Contains(in, "Review security your own way.") {
+		t.Errorf("the custom reviewer definition must replace the default spec entirely")
+	}
+	for _, role := range []string{"lead", "worker"} {
+		if in := instructions(role, toolNames(toolsFor(role, false, false))); strings.Contains(in, rule) {
+			t.Errorf("%s prompt must not repeat the reviewer environment boundary", role)
 		}
 	}
 }

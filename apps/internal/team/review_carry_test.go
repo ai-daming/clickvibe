@@ -343,7 +343,7 @@ fi`, []string{
 		t.Fatalf("the Reviewer must re-judge with the new evidence: %d reviewer sessions", n)
 	}
 	in2 := reviewerInput(t, review[0], 2)
-	if !strings.Contains(in2, "manual benchmark: 10x") || !strings.Contains(in2, "hardware log: bench 10x, all green") || !strings.Contains(in2, "wait: need the runtime log") {
+	if !strings.Contains(in2, "manual benchmark: 10x") || !strings.Contains(in2, "hardware log: bench 10x, all green") || !strings.Contains(in2, "Round 1 — wait") || !strings.Contains(in2, "Conclusion: need the runtime log") {
 		t.Fatalf("the re-review must carry the adopted evidence and the earlier finding: %s", in2)
 	}
 	if len(publishes(sink)) != 1 || !strings.Contains(r.Evidence, "log confirms") {

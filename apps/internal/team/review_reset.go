@@ -230,12 +230,7 @@ func (t *team) staleResets(rounds []protocol.Review, cand string) string {
 	fmt.Fprintf(&b, "# Settled resets that no longer apply\n\nThese design resets were settled, but each settlement binds another candidate or issue version — it does not apply to the candidate now under review (%s on %s at %s). Pick each one up by its original ID, re-judge it on this candidate, and settle it again with this round's basis; the delivery stays blocked while a reset stands unsettled here.\n\n", short(cand), short(base), short(digest))
 	for _, f := range stale {
 		fmt.Fprintf(&b, "- %s (%s): %s\n", f.ID, f.Severity, f.Title)
-		if f.Detail != "" {
-			fmt.Fprintf(&b, "  detail: %s\n", cutText(f.Detail, 400))
-		}
-		if f.Basis != "" {
-			fmt.Fprintf(&b, "  last settlement basis: %s\n", cutText(f.Basis, 400))
-		}
 	}
+	b.WriteString("\nEach reset's recording detail and its settlement basis are in the review history above, in the rounds that recorded and settled it.\n")
 	return strings.TrimRight(b.String(), "\n")
 }
