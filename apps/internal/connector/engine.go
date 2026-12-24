@@ -30,8 +30,14 @@ type TalkInput struct {
 	// send on an already bound issue: a retry of the same scope and content
 	// reconciles the original result instead of writing a second comment.
 	// Intake rounds and Feishu messages never set it.
-	RequestID   string       `json:"request_id,omitempty"`
-	Attachments []Attachment `json:"attachments,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
+	// ExpectedWaitID binds an issue-bound development send to the waiting
+	// instance the caller saw (#876); it is forwarded onto the desk comment
+	// for server-side identity verification. nil keeps the legacy
+	// behaviour; an explicit empty string stays a non-nil pointer so a
+	// stale or unverifiable identity never becomes permission to write.
+	ExpectedWaitID *string      `json:"expected_wait_id,omitempty"`
+	Attachments    []Attachment `json:"attachments,omitempty"`
 }
 
 // Turn is the assistant-side result of one talk round.
@@ -260,7 +266,7 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 		}
 	}
 	if conv.IssueID != "" {
-		return e.boundTurnLocked(ctx, conv, "", text, atts, nil)
+		return e.boundTurnLocked(ctx, conv, "", text, atts, nil, nil)
 	}
 	return e.talkLocked(ctx, conv, text, atts)
 }
@@ -276,7 +282,7 @@ type FeishuRef struct {
 // references and Server replies private to the sender. Enter with e.mu held.
 // reqID is the optional client idempotency key of one identified web
 // development send; Feishu rounds and intake talks always pass "".
-func (e *Engine) boundTurnLocked(ctx context.Context, conv *conversation, reqID, text string, atts []Attachment, known *protocol.Item) (Turn, error) {
+func (e *Engine) boundTurnLocked(ctx context.Context, conv *conversation, reqID, text string, atts []Attachment, waitID *string, known *protocol.Item) (Turn, error) {
 	if conv.busy {
 		e.mu.Unlock()
 		return Turn{}, failStatus(409, "talk", "会话正在处理上一条消息，请稍后再试")
@@ -353,7 +359,7 @@ func (e *Engine) boundTurnLocked(ctx context.Context, conv *conversation, reqID,
 			return Turn{}, err
 		}
 	}
-	commentErr := e.desk.Comment(ctx, project, issue, protocol.Comment{Role: "user", Text: text, RequestID: round})
+	commentErr := e.desk.Comment(ctx, project, issue, protocol.Comment{Role: "user", Text: text, RequestID: round, ExpectedWaitID: waitID})
 	if commentErr != nil {
 		if key == "" {
 			return Turn{}, causef("发送评论", e.secrets, commentErr)
