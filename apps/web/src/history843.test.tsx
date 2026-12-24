@@ -420,3 +420,21 @@ it('keeps verified history and shows the failure reason when the open read fails
   expect(screen.queryByText('暂无历史工单')).not.toBeInTheDocument()
   expect(screen.queryByText('没有匹配的工单')).not.toBeInTheDocument()
 })
+
+it('shows no complete-sounding empty wording when the open read fails with zero loaded rows in 全部', async () => {
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/items/history?project=demo&cursor=')
+      return jsonResponse(page([]))
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  renderList([], { error: '开放列表读取超时', stale: false })
+  await user.click(screen.getByTestId('scope-all'))
+  const alert = await screen.findByTestId('all-open-error')
+  expect(alert).toHaveTextContent('开放工单读取失败')
+  expect(alert).toHaveTextContent('开放列表读取超时')
+  // The failure notice stands alone; the list must not claim an empty result.
+  expect(screen.queryByText('暂无历史工单')).not.toBeInTheDocument()
+  expect(screen.queryByText('没有匹配的工单')).not.toBeInTheDocument()
+})

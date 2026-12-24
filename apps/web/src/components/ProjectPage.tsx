@@ -219,7 +219,10 @@ export default function ProjectPage({
             // available below.
             const incomplete = scopeKind !== 'open' && (history.hasMore || history.partial)
             return results.length === 0 &&
-              (scopeKind === 'open' ? !error : !history.firstError && !history.loading && !history.moreError) ? (
+              // #843: a failed open read must not yield the complete-sounding
+              // empty wording in 全部 — the open-failure notice already names
+              // the failure and the loaded range stays honest.
+              (scopeKind === 'open' ? !error : !error && !history.firstError && !history.loading && !history.moreError) ? (
               <p role="status" className="text-sm text-inkMuted">
                 {incomplete
                   ? needle
