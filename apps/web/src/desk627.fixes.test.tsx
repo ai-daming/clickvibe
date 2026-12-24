@@ -1,15 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { useState } from 'react'
 import Workspace from './components/Workspace'
 import ChatPane from './components/ChatPane'
 import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import { convTitle } from './lib/derive'
 import { newClientRef } from './lib/attachments'
+import { apiGet } from './api/client'
 import type { Item } from './api/types'
 
-// Regression coverage for the #627 desk fixes: #727 (all-blank reference
-// lines never trigger an empty files-only talk before a waiting reply),
+// Regression coverage for the #627 desk fixes: #727 (a reply without
+// attachments never triggers an empty files-only talk),
 // #730 (approve errors stay scoped to conversation/issue/head, conflicts
 // survive entry remounts), #729 (one request identity across unknown
 // outcomes; 409 refreshes the ticket with a redacted prompt and keeps the
@@ -53,10 +55,10 @@ function writePaths(fetchMock: ReturnType<typeof vi.fn>) {
     .filter((p) => p === '/api/conversations/talk' || p === '/api/actions')
 }
 
-// ---- #727: all-blank reference lines must not fire an empty upload ----
+// ---- #727: a plain reply must not fire an empty upload ----
 
-describe('#727 waiting reply ignores all-blank reference lines', () => {
-  it('submits only the reply action when the sole reference line is blank', async () => {
+describe('#727 waiting reply attachment scope', () => {
+  it('submits only the reply action when no file is attached', async () => {
     const item = makeItem({ status: 'needs_input' })
     const fetchMock = stubWorkspace([item], (path) => {
       expect(path).toBe('/api/actions')
@@ -68,8 +70,7 @@ describe('#727 waiting reply ignores all-blank reference lines', () => {
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
     const input = await screen.findByLabelText('开发对话输入框')
     await user.type(input, '答复：选 A 方案')
-    await user.click(screen.getByRole('button', { name: '添加引用' }))
-    // The only reference row stays completely blank.
+    expect(screen.queryByRole('button', { name: '添加引用' })).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: '发送' }))
     await vi.waitFor(() => {
       const call = fetchMock.mock.calls.find(([p]) => p === '/api/actions')
@@ -88,48 +89,34 @@ describe('#727 waiting reply ignores all-blank reference lines', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
-  it('sends valid lines alongside blank ones and keeps half-filled prompts on the original row', async () => {
+  it('keeps historical references visible without including them in a new attachment send', async () => {
     const item = makeItem({ status: 'needs_input' })
-    const fetchMock = stubWorkspace([item], (path) => {
-      if (path === '/api/conversations/talk') {
-        expect(path).toBe('/api/conversations/talk')
-      }
-      return jsonResponse({ ok: true })
+    const conv = makeConv({
+      id: 'c1', issue_id: '42', messages: [{
+        at: '2025-01-01T00:00:00Z', role: 'user', text: '旧材料',
+        attachments: [{ name: 'historical.txt', ref: 'https://example.com/historical.txt' }],
+      }],
     })
+    const fetchMock = stubWorkspace([item], () => jsonResponse({ ok: true }), conv)
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
     const input = await screen.findByLabelText('开发对话输入框')
-    await user.type(input, '答复：按截图改')
-    // Row 1 is valid, row 2 is entirely blank, row 3 is half-filled
-    // (name without address): the half-filled row must still block with
-    // its original line number.
-    await user.click(screen.getByRole('button', { name: '添加引用' }))
-    await user.type(screen.getByLabelText('引用 1 名称'), 'shot.png')
-    await user.type(screen.getByLabelText('引用 1 地址'), 'repo://docs/shot.png')
-    await user.click(screen.getByRole('button', { name: '添加引用' }))
-    await user.click(screen.getByRole('button', { name: '添加引用' }))
-    await user.type(screen.getByLabelText('引用 3 名称'), 'only-name')
-    await user.click(screen.getByRole('button', { name: '发送' }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('第 3 条引用的名称与地址必须同时填写')
-    // Nothing was written while validation still fails.
-    expect(writePaths(fetchMock)).toEqual([])
-    // Fill row 3: now the blank row 2 is ignored and only valid content
-    // rides the files-only talk.
-    await user.type(screen.getByLabelText('引用 3 地址'), 'repo://docs/only')
+    expect(await screen.findByRole('link', { name: 'https://example.com/historical.txt' }))
+      .toHaveAttribute('href', 'https://example.com/historical.txt')
+    await user.type(input, '答复：按新材料改')
+    await user.upload(screen.getByLabelText('选择要上传的文件'), new File(['new'], 'new.txt'))
     await user.click(screen.getByRole('button', { name: '发送' }))
     await vi.waitFor(() => expect(screen.getByLabelText('开发对话输入框')).toHaveValue(''))
     expect(writePaths(fetchMock)).toEqual(['/api/conversations/talk', '/api/actions'])
-    const talkBody = JSON.parse(String(fetchMock.mock.calls.find(([p]) => p === '/api/conversations/talk')![1]?.body))
-    expect(talkBody).toEqual({
+    const form = fetchMock.mock.calls.find(([path]) => path === '/api/conversations/talk')![1]?.body as FormData
+    expect((form.get('files') as File).name).toBe('new.txt')
+    expect(JSON.parse(String(form.get('payload')))).toEqual({
       project: 'demo',
       text: '',
       issue: '42',
-      attachments: [
-        { name: 'shot.png', ref: 'repo://docs/shot.png' },
-        { name: 'only-name', ref: 'repo://docs/only' },
-      ],
+      attachments: [],
       request_id: expect.stringMatching(/^[A-Za-z0-9_-]+$/),
     })
   })
@@ -571,7 +558,7 @@ describe('#729 request identity across unknown outcomes', () => {
     await vi.waitFor(() => expect(screen.getByLabelText('开发对话输入框')).toHaveValue(''))
   })
 
-  it('ignores whitespace-only reference rows and trims valid values, prompting half-filled rows by number', async () => {
+  it('rejects an over-limit file batch while keeping previously selected files', async () => {
     const item = makeItem({ status: 'needs_input' })
     const fetchMock = stubWorkspace([item], () => jsonResponse({ ok: true }))
     vi.stubGlobal('fetch', fetchMock)
@@ -580,27 +567,15 @@ describe('#729 request identity across unknown outcomes', () => {
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
     const input = await screen.findByLabelText('开发对话输入框')
     await user.type(input, '答复：按截图改')
-    await user.click(screen.getByRole('button', { name: '添加引用' }))
-    await user.type(screen.getByLabelText('引用 1 名称'), '  shot.png ')
-    await user.type(screen.getByLabelText('引用 1 地址'), ' repo://docs/shot.png ')
-    await user.click(screen.getByRole('button', { name: '添加引用' }))
-    await user.type(screen.getByLabelText('引用 2 名称'), '   ')
-    await user.type(screen.getByLabelText('引用 2 地址'), '  ')
-    await user.click(screen.getByRole('button', { name: '添加引用' }))
-    await user.type(screen.getByLabelText('引用 3 名称'), 'a')
-    await user.type(screen.getByLabelText('引用 3 地址'), ' ')
-    // Row 3 is half-filled once whitespace is ignored: blocked by number.
-    await user.click(screen.getByRole('button', { name: '发送' }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('第 3 条引用的名称与地址必须同时填写')
+    const picker = screen.getByLabelText('选择要上传的文件')
+    await user.upload(picker, new File(['a'], 'selected.txt'))
+    await user.upload(picker, Array.from({ length: 10 }, (_, index) => new File(['b'], `extra-${index}.txt`)))
+    expect(await screen.findByRole('alert')).toHaveTextContent('附件上限 10 个')
     expect(writePaths(fetchMock)).toEqual([])
-    await user.type(screen.getByLabelText('引用 3 地址'), 'repo://docs/a')
     await user.click(screen.getByRole('button', { name: '发送' }))
     await vi.waitFor(() => expect(screen.getByLabelText('开发对话输入框')).toHaveValue(''))
-    const talkBody = JSON.parse(String(fetchMock.mock.calls.find(([p]) => p === '/api/conversations/talk')![1]?.body))
-    expect(talkBody.attachments).toEqual([
-      { name: 'shot.png', ref: 'repo://docs/shot.png' },
-      { name: 'a', ref: 'repo://docs/a' },
-    ])
+    const form = fetchMock.mock.calls.find(([path]) => path === '/api/conversations/talk')![1]?.body as FormData
+    expect((form.getAll('files') as File[]).map((file) => file.name)).toEqual(['selected.txt'])
   })
 
   it('uploads and reply text carry independent ids; replacing a same-named file starts a new upload id', async () => {
@@ -640,46 +615,69 @@ describe('#729 request identity across unknown outcomes', () => {
     expect(screen.getByTestId('pending-reply') ?? screen.getByTestId('intent-pending')).toBeTruthy()
   })
 
-  it('pre-binding intake talk carries no request_id and leaves no pending intent', async () => {
+  it('pre-binding intake talk has no request_id or development intent and requires checking before resending', async () => {
     const conv = makeConv({ id: 'c9' })
-    let failed = false
-    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
-      expect(path).toBe('/api/conversations/talk')
-      const body = JSON.parse(String(init?.body))
-      expect(body).toEqual({
-        project: 'demo',
-        text: '讨论补充',
-        attachments: [],
-        conversation_id: 'c9',
-      })
-      if (!failed) {
-        failed = true
-        throw new TypeError('Failed to fetch')
-      }
-      return jsonResponse({ conversation_id: 'c9', reply: '' })
-    })
+    const payload = { project: 'demo', text: '讨论补充', attachments: [], conversation_id: 'c9' }
+    const fetchMock = vi.fn<(path: string, init?: RequestInit) => Promise<Response>>()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(jsonResponse(conv))
+      .mockResolvedValueOnce(jsonResponse({ conversation_id: 'c9', reply: '' }))
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
-    render(
-      <ChatPane
-        conv={conv}
-        modelEnabled={true}
-        actionBusy={false}
-        onActionBusyChange={vi.fn()}
-        approveIntent={{ current: null }}
-        onConflict={vi.fn()}
-        onApprovalError={vi.fn()}
-        onRefresh={vi.fn()}
-      />,
-    )
-    await user.type(screen.getByLabelText('需求讨论输入框'), '讨论补充')
-    await user.click(screen.getByRole('button', { name: '发送' }))
+    function Desk() {
+      const [snapshot, setSnapshot] = useState(conv)
+      return (
+        <ChatPane
+          conv={snapshot}
+          modelEnabled={true}
+          actionBusy={false}
+          onActionBusyChange={vi.fn()}
+          approveIntent={{ current: null }}
+          onConflict={vi.fn()}
+          onApprovalError={vi.fn()}
+          onRefresh={vi.fn()}
+          readIntakeSnapshot={async (id) => {
+            const view = await apiGet<typeof conv>(`/api/conversations/${id}`)
+            setSnapshot(view)
+            return view
+          }}
+        />
+      )
+    }
+    render(<Desk />)
+    const input = screen.getByLabelText('需求讨论输入框')
+    const send = screen.getByRole('button', { name: '发送' })
+    await user.type(input, payload.text)
+    await user.click(send)
     expect(await screen.findByRole('alert')).toHaveTextContent('网络异常')
-    // The intake talk leaves no pending-intent banner: there is no
-    // request identity to reconcile pre-binding.
     expect(screen.queryByTestId('intent-pending')).not.toBeInTheDocument()
+    expect(send).toBeDisabled()
+    expect(screen.queryByRole('button', { name: '已核对，继续编辑' })).not.toBeInTheDocument()
+    await user.click(send)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    await user.click(screen.getByRole('button', { name: '核对原操作' }))
+    expect(await screen.findByText(/无法确认本次消息和材料是否送达/)).toBeVisible()
+    expect(send).toBeDisabled()
+    await user.click(send)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    await user.click(screen.getByRole('button', { name: '已核对，继续编辑' }))
+    expect(input).toHaveValue(payload.text)
+    expect(send).toBeEnabled()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
     await user.click(screen.getByRole('button', { name: '发送' }))
-    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    await vi.waitFor(() => expect(input).toHaveValue(''))
+    expect(screen.queryByTestId('intent-pending')).not.toBeInTheDocument()
+    expect(fetchMock.mock.calls.map(([path, init]) => ({
+      path,
+      method: init?.method ?? 'GET',
+      body: init?.body === undefined ? undefined : JSON.parse(String(init.body)),
+    }))).toEqual([
+      { path: '/api/conversations/talk', method: 'POST', body: payload },
+      { path: '/api/conversations/c9', method: 'GET', body: undefined },
+      { path: '/api/conversations/talk', method: 'POST', body: payload },
+    ])
   })
 })
 
