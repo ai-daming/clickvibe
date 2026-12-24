@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -69,6 +70,19 @@ func TestSemanticDuplicateIDBlocksAutoCreate(t *testing.T) {
 	}
 }
 
+// recheckScript answers the duplicate recheck stage with the given IDs via
+// the cv_recheck_duplicates read-only tool (Issue #874 protocol).
+func recheckScript(t *testing.T, ids ...string) []string {
+	t.Helper()
+	buf, err := json.Marshal(ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return []string{"/bin/sh", "-c", `cat >/dev/null
+curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_recheck_duplicates","arguments":{"duplicates":'"$1"'}}}' "$CLICKVIBE_MCP" >/dev/null || exit 24
+echo 复核结果已提交。`, "recheck", string(buf)}
+}
+
 func TestSemanticRecheckOnDigestChange(t *testing.T) {
 	desk := newMockDesk()
 	desk.addItem("demo", protocol.Item{Issue: protocol.Issue{ID: "d2", Title: "403 second"}})
@@ -89,10 +103,10 @@ func TestSemanticRecheckOnDigestChange(t *testing.T) {
 		t.Fatalf("err=%v created=%d", err, len(desk.created))
 	}
 
-	// Retry: the recheck model submits a similar issue via cv_draft with a
-	// rewritten title. Confirm must demand an explicit ack first, and the
+	// Retry: the recheck model answers via cv_recheck_duplicates with the
+	// matching issue only. Confirm must demand an explicit ack first, and the
 	// original draft title must survive the recheck untouched.
-	e.cfg.setModel(t, draftScript(strings.Replace(duplicateDraftJSON("d9"), "修复登录超时", "复核改写标题", 1)))
+	e.cfg.setModel(t, recheckScript(t, "d9"))
 	if _, err := e.Confirm(context.Background(), "alice", turn.ConversationID, turn.Draft.Version, nil); err == nil || !strings.Contains(err.Error(), "d9") || len(desk.created) != 0 {
 		t.Fatalf("ack expected: err=%v created=%d", err, len(desk.created))
 	}

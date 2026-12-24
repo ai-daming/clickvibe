@@ -504,6 +504,23 @@ func (h *Handler) confirm(w http.ResponseWriter, r *http.Request, user string) {
 	writeJSON(w, 200, map[string]any{"issue": issue})
 }
 
+// optionalString distinguishes an absent JSON field from an explicitly
+// supplied empty or null value. A present question_id must never degrade an
+// option answer into an ordinary free-form reply.
+type optionalString struct {
+	Set   bool
+	Value string
+}
+
+func (o *optionalString) UnmarshalJSON(raw []byte) error {
+	o.Set = true
+	if string(bytes.TrimSpace(raw)) == "null" {
+		o.Value = ""
+		return nil
+	}
+	return json.Unmarshal(raw, &o.Value)
+}
+
 type actionRequest struct {
 	Project string `json:"project"`
 	Issue   string `json:"issue"`
@@ -520,6 +537,9 @@ type actionRequest struct {
 	// RequestID is the console-generated correlation id for this one
 	// manual operation; absent means the connector assigns a fresh one.
 	RequestID string `json:"request_id"`
+	// QuestionID binds a direct option answer to the exact Lead question
+	// whose options the user saw. Absent keeps the ordinary free-form reply.
+	QuestionID optionalString `json:"question_id"`
 }
 
 // bodyDecision is the explicit Web entry for the original proposer's body
@@ -567,15 +587,32 @@ func (h *Handler) actions(w http.ResponseWriter, r *http.Request, user string) {
 		return
 	}
 	requestID := strings.TrimSpace(req.RequestID)
-	if requestID == "" {
-		requestID = newManualRequestID()
-	}
 	a := protocol.Action{
 		Project: strings.TrimSpace(req.Project),
 		Issue:   strings.TrimSpace(req.Issue),
 		Action:  strings.TrimSpace(req.Action),
 		Text:    req.Text, ExpectedStatus: req.ExpectedStatus,
 		RequestID: requestID, Source: "web", Actor: user,
+	}
+	if req.QuestionID.Set {
+		questionID := strings.TrimSpace(req.QuestionID.Value)
+		if questionID == "" {
+			writeErr(w, failStatus(400, "action", "question_id 不能为空；手写答复请不要传 question_id"))
+			return
+		}
+		if a.Action != "reply" {
+			writeErr(w, failStatus(400, "action", "只有 reply 操作可以绑定 question_id"))
+			return
+		}
+		if requestID == "" {
+			writeErr(w, failStatus(400, "action", "选项答复需要提供 request_id，以便核对原请求"))
+			return
+		}
+		a.QuestionID = questionID
+	}
+	if requestID == "" {
+		requestID = newManualRequestID()
+		a.RequestID = requestID
 	}
 	// Capture the pending action-card generation before the desk write, so
 	// the fold targets exactly the card the Feishu side was looking at; a

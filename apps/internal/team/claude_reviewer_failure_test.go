@@ -433,7 +433,7 @@ func TestClaudeReviewerDuplexStdoutErrorResultAfterSuccess(t *testing.T) {
 // (team.go: useCooldown = len(candidates) > 1), so no model-cooldown.json
 // appears — the wait travels through the classified retry time instead.
 func TestClaudeReviewerStdoutOnly429WaitWithoutFallback(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := waitFixture(t)
 	reset := reviewerResetAt()
 	primary := reviewer429Primary(t, bin, reset, strings.Repeat("铺垫。", 200), true)
 	models := reviewerChainModels(t, bin, primary, "")
@@ -465,7 +465,7 @@ func TestClaudeReviewerStdoutOnly429WaitWithoutFallback(t *testing.T) {
 // carries its own entry in the shared cooldown file (the contrast to the
 // single-candidate case above, where no store is written at all).
 func TestClaudeReviewerStdout429AllCandidatesWaitable(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := waitFixture(t)
 	primaryReset := reviewerResetAt()
 	fbReset := primaryReset.Add(30 * time.Minute)
 	primary := reviewer429Primary(t, bin, primaryReset, "", true)

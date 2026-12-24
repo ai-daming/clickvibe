@@ -182,8 +182,12 @@ func runWindowsDuplexHelper() {
 	os.Stdout.Write(data)
 }
 
-// The Windows sandbox must fail explicitly: isolation is never silently
-// dropped, and no real model is started here.
+// The shared sandboxArgv entry must keep failing explicitly on Windows:
+// isolation is never silently dropped, and no real model is started here.
+// The Windows isolated launches go through sandboxCommand instead, whose own
+// positive and negative paths are pinned by the TestWindowsMXC tests; until
+// an entry is wired to it, this refusal stays the only answer of the old
+// wrapper-based entry.
 func TestSandboxArgvStillFailsOnWindows(t *testing.T) {
 	_, err := sandboxArgv([]string{"git", "status"}, t.TempDir(), nil)
 	if err == nil {

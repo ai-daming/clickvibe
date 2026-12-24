@@ -84,6 +84,33 @@ func attachDrain(cmd *exec.Cmd, stdout, stderr io.Writer) (*drainWatch, error) {
 	return w, nil
 }
 
+// attachSandboxDrain is attachDrain for a constructed isolated launch: the
+// pipes start with the outer Start, and waitStarted — the platform
+// boundary's inner-start confirmation, nil on a transparent wrapper — must
+// land before the caller may observe the process. A failed confirmation is
+// a start failure, not an exit result: the command's Cancel, or a direct
+// Kill when none exists, tears the tree down and watch.wait reclaims the
+// process and the pipes, so the confirmation's own sanitized cause is the
+// whole failure and nothing leaks. The command is never re-run.
+func attachSandboxDrain(cmd *exec.Cmd, stdout, stderr io.Writer, waitStarted func() error) (*drainWatch, error) {
+	w, err := attachDrain(cmd, stdout, stderr)
+	if err != nil {
+		return nil, err
+	}
+	if waitStarted != nil {
+		if err := waitStarted(); err != nil {
+			if cmd.Cancel != nil {
+				_ = cmd.Cancel()
+			} else if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			_, _ = w.wait()
+			return nil, err
+		}
+	}
+	return w, nil
+}
+
 func (w *drainWatch) noteCopyErr(err error) {
 	if err == nil || errors.Is(err, io.EOF) {
 		return

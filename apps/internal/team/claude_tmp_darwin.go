@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 )
 
+// claudeScratchRoot is used on macOS. Restricted test fixtures can replace
+// it while their sandbox stand-in is active.
 var claudeScratchRoot = "/private/tmp"
 
 // Claude Code on macOS uses /tmp instead of TMPDIR for its shell scratch.

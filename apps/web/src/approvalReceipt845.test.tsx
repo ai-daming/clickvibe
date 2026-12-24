@@ -695,6 +695,8 @@ describe('#845 non-approve actions never approve delivery', () => {
     const user = userEvent.setup()
     render(<Workspace />)
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    // dev moved the body decision into the issue-body tab; open it first.
+    await user.click(await screen.findByRole('tab', { name: '工单正文' }))
     await user.click(await screen.findByRole('button', { name: '采纳修改' }))
     await waitFor(() => expect(bodyWrites).toHaveLength(1))
     expect(bodyWrites[0]).toMatchObject({ project: 'demo', issue: '42', digest: 'p9', accept: true })

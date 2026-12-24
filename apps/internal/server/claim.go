@@ -216,7 +216,7 @@ func (s *Server) reconcileReceipts(ctx context.Context, pr p.Project, records ma
 		// A receipt that has already advanced, moved to another issue, or
 		// whose record became paused or cancelled no longer applies — and
 		// dereferencing its delivery would be wrong.
-		if x := d.Delivery; x == nil || x.Issue != r.id || (x.Pending == "" && d.FinishNotice == "") || d.Hold == "paused" || d.Hold == "cancelled" {
+		if x := d.Delivery; x == nil || x.Issue != r.id || (x.Pending == "" && d.FinishNotice == "" && d.ApprovalNotice == "") || d.Hold == "paused" || d.Hold == "cancelled" {
 			unlock()
 			continue
 		}

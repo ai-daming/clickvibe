@@ -76,7 +76,7 @@ func assertWaitResult(t *testing.T, res protocol.Result, err error, sink *memSin
 // The loop-top issue read (observeIssue) that fails with the typed marker
 // ends the run before any model call.
 func TestSinkIssueReadTransientAutoWaits(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := waitFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/wait-issue"
@@ -97,7 +97,7 @@ func TestSinkIssueReadTransientAutoWaits(t *testing.T) {
 // A typed issue-read failure at the review gate stops the review before it
 // starts: no reviewer is invited over an unreadable issue version.
 func TestSinkReviewGateTransientAutoWaits(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := waitFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/wait-gate"
@@ -119,7 +119,7 @@ func TestSinkReviewGateTransientAutoWaits(t *testing.T) {
 // A typed comment-channel failure at the loop top (absorbComments) ends
 // the run before any model call.
 func TestSinkCommentsReadTransientAutoWaits(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := waitFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/wait-comments"
@@ -141,7 +141,7 @@ func TestSinkCommentsReadTransientAutoWaits(t *testing.T) {
 // (integrateResults) stops the integration instead of noting it and
 // carrying on.
 func TestSinkBaseReadTransientAutoWaits(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := waitFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/wait-base"
@@ -162,7 +162,7 @@ func TestSinkBaseReadTransientAutoWaits(t *testing.T) {
 // A typed comment-channel failure while the run waits for a human answer
 // (awaitReply) ends the wait at once instead of retrying forever.
 func TestSinkAwaitReplyTransientAutoWaits(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := waitFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/wait-reply"
@@ -192,7 +192,7 @@ func TestSinkAwaitReplyTransientAutoWaits(t *testing.T) {
 // carries the typed marker — so the test never races the worker's start
 // with a sleep.
 func TestSinkWaitWorkersTransientAutoWaits(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := waitFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/wait-workers"
@@ -222,7 +222,7 @@ func TestSinkWaitWorkersTransientAutoWaits(t *testing.T) {
 // A typed comment-channel failure on the no_changes gate (humanUpdated)
 // stops the report instead of failing the run.
 func TestSinkNoChangesHumanUpdatedTransientAutoWaits(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := waitFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/wait-nochanges"
