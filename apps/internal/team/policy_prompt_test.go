@@ -34,16 +34,16 @@ func toolDescription(t *testing.T, role, name string) string {
 // TestReviewerEnvironmentBoundaryPrompt keeps the Reviewer's gap/wait
 // boundary aligned with the default no-real-device premise: only evidence
 // the current Runner or an authorized environment can supply is a blocking
-// gap, and post-deployment verification is recorded as residual risk. #878:
-// the rule lives once in reviewerEnvironmentBoundary and is rendered once in
-// the Reviewer role prompt and once in each formal review tool description,
-// instead of being restated in full by the role prompt, the default spec and
-// every tool description. The three situations stay distinguishable — the
-// authorized environment's fillable evidence (blocking), deployment-only or
-// unauthorized verification (non-blocking, honest checklist and residual
-// risk), and the user's explicit pre-merge real-device requirement with a
-// usable environment (normal gap/wait). A custom reviewer whose definition
-// replaces the default spec still gets the complete rule.
+// gap, and post-deployment verification is recorded as residual risk. #878
+// AC2: the complete rule is stated exactly once in one real reviewer
+// request — in the role prompt, which default and custom reviewers alike
+// always receive — and the three formal review tools carry only their own
+// duty plus a short pointer, never the full rule again. The three
+// situations stay distinguishable — the authorized environment's fillable
+// evidence (blocking), deployment-only or unauthorized verification
+// (non-blocking, honest checklist and residual risk), and the user's
+// explicit pre-merge real-device requirement with a usable environment
+// (normal gap/wait).
 func TestReviewerEnvironmentBoundaryPrompt(t *testing.T) {
 	const rule = reviewerEnvironmentBoundary
 	text := memberInstructions(&team{}, &member{id: "review", role: "reviewer"})
@@ -81,29 +81,27 @@ func TestReviewerEnvironmentBoundaryPrompt(t *testing.T) {
 			t.Errorf("reviewer spec still contains contradictory wording %q", banned)
 		}
 	}
-	// Every formal review tool carries the shared boundary exactly once and
-	// nothing else states it again: the three situations are not repeated
-	// in the tool's own prose.
+	// Every formal review tool carries its own duty and a short pointer to
+	// the role-instruction boundary — the full rule is never restated in a
+	// tool description, so one request carries it once in total.
 	for _, name := range []string{"cv_approve", "cv_changes", "cv_wait"} {
 		desc := toolDescription(t, "reviewer", name)
-		if n := strings.Count(desc, rule); n != 1 {
-			t.Errorf("%s description must carry the environment boundary once, found %d", name, n)
+		if strings.Contains(desc, rule) {
+			t.Errorf("%s description must not restate the full environment boundary", name)
 		}
-		outside := strings.Replace(desc, rule, "", 1)
+		if !strings.Contains(desc, "environment boundary in your role instructions") {
+			t.Errorf("%s description must point at the role-instruction boundary: %s", name, desc)
+		}
 		for _, restated := range []string{
 			"no real-device acceptance environment by default",
 			"post-deployment",
 			"residual risk",
 			"real devices",
-			"unexecuted",
 			"pre-merge real-device",
 		} {
-			if strings.Contains(strings.ToLower(outside), restated) {
+			if strings.Contains(strings.ToLower(desc), restated) {
 				t.Errorf("%s description restates %q outside the shared rule: %s", name, restated, desc)
 			}
-		}
-		if !strings.Contains(desc, "never report unexecuted checks as passed") && !strings.Contains(rule, "never report unexecuted checks as passed") {
-			t.Errorf("%s description must forbid reporting unexecuted checks as passed", name)
 		}
 	}
 	if desc := toolDescription(t, "reviewer", "cv_changes"); strings.Contains(desc, "gap for what you could not judge") {

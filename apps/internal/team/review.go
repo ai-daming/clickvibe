@@ -696,11 +696,20 @@ func cutText(s string, max int) string {
 
 // renderRound renders one recorded record for the prompts of whoever
 // reviews or leads next: the program-bound facts, the stated judgment, and
-// the findings this round dealt with. An invitation event renders as the
+// the findings this round dealt with. When hand is the exact handoff this
+// round represents (#878), the round's conclusion and verified evidence
+// render uncut — the "Previous round" section omits them as already carried
+// by the history, so the full texts must stay readable exactly here, once.
+// Other bounded fields keep their cut. An invitation event renders as the
 // registered review organization — each reviewer's role and formal scope —
 // never as a judgment, and states that an invitation whose reviewers never
 // all concluded can be re-invited.
-func renderRound(r protocol.Review) string {
+func renderRound(r protocol.Review, hand *protocol.Handoff) string {
+	full := handoffRound(r, hand)
+	evidence := cutText(r.Evidence, 800)
+	if full {
+		evidence = r.Evidence
+	}
 	var b strings.Builder
 	if r.Decision == protocol.DecisionInvite {
 		fmt.Fprintf(&b, "Round %d — invitation: the Lead opened one review batch; every conclusion of the batch answers this round\n", r.Round)
@@ -763,16 +772,21 @@ func renderRound(r protocol.Review) string {
 	}
 	b.WriteString("\n")
 	for _, pair := range [][2]string{
-		{"Scope", r.Scope}, {"Assigned", r.Assigned}, {"Acceptance", r.Acceptance}, {"Object", renderObject(r)},
-		{"Evidence", r.Evidence}, {"Architecture", r.Architecture},
+		{"Scope", cutText(r.Scope, 800)}, {"Assigned", cutText(r.Assigned, 800)},
+		{"Acceptance", cutText(r.Acceptance, 800)}, {"Object", cutText(renderObject(r), 800)},
+		{"Evidence", evidence}, {"Architecture", cutText(r.Architecture, 800)},
 	} {
 		if pair[1] != "" {
-			fmt.Fprintf(&b, "%s: %s\n", pair[0], cutText(pair[1], 800))
+			fmt.Fprintf(&b, "%s: %s\n", pair[0], pair[1])
 		}
 	}
 	writeFindings(&b, r.Findings)
 	if r.Message != "" {
-		fmt.Fprintf(&b, "Conclusion: %s\n", cutText(r.Message, 800))
+		if full {
+			fmt.Fprintf(&b, "Conclusion: %s\n", r.Message)
+		} else {
+			fmt.Fprintf(&b, "Conclusion: %s\n", cutText(r.Message, 800))
+		}
 	}
 	return b.String()
 }
@@ -824,7 +838,7 @@ func renderKind(kind string) string {
 // basis, so any change of reviewer keeps the other reviewers' findings and
 // how to re-check them. A reviewer session passes its own invitation-time
 // snapshot; a nil view reads the live history (the Lead's view).
-func (t *team) reviewHistory(view []protocol.Review) string {
+func (t *team) reviewHistory(view []protocol.Review, hand *protocol.Handoff) string {
 	rounds := t.roundsFor(view)
 	if len(rounds) == 0 {
 		return ""
@@ -832,7 +846,7 @@ func (t *team) reviewHistory(view []protocol.Review) string {
 	var b strings.Builder
 	b.WriteString("# Review history\n\nEvery formal conclusion recorded for this issue, oldest first. Findings nobody mentioned again stay open; resolved and overturned judgments carry the basis they were judged on.\n\n")
 	for _, r := range rounds {
-		b.WriteString(renderRound(r))
+		b.WriteString(renderRound(r, hand))
 		b.WriteString("\n")
 	}
 	return strings.TrimRight(b.String(), "\n")
@@ -853,28 +867,36 @@ func (t *team) roundsFor(view []protocol.Review) []protocol.Review {
 // represents the handoff's complete formal round (#878): a recorded
 // conclusion — an invitation or a reset never concludes — bound to the
 // same candidate, baseline, issue version, decision, conclusion body and
-// verified facts. Only an exact match counts: a history that is absent,
+// verified facts.
+func handoffRoundInHistory(rounds []protocol.Review, hand *protocol.Handoff) bool {
+	for _, r := range rounds {
+		if handoffRound(r, hand) {
+			return true
+		}
+	}
+	return false
+}
+
+// handoffRound reports whether one recorded round is the handoff's exact
+// formal round under the same match rule as handoffRoundInHistory: a
+// recorded conclusion — an invitation or a reset never concludes — bound to
+// the same candidate, baseline, issue version, decision, conclusion body
+// and verified facts. Only an exact match counts: a history that is absent,
 // incomplete or names another round — including one that diverges on or
 // lacks the handoff's evidence — keeps the handoff's full review, verified
 // facts and summary, so missing evidence is never rendered as already
 // recorded. The handoff's delivery summary has no counterpart on a review
 // record at all, so it is always preserved beside the history pointer.
-func handoffRoundInHistory(rounds []protocol.Review, hand *protocol.Handoff) bool {
+func handoffRound(r protocol.Review, hand *protocol.Handoff) bool {
 	if hand == nil || hand.Decision == "" {
 		return false
 	}
-	for _, r := range rounds {
-		switch r.Decision {
-		case protocol.DecisionInvite, protocol.DecisionReset:
-			continue
-		}
-		if r.Head == hand.Head && r.Base == hand.Base && r.Digest == hand.Digest &&
-			r.Decision == hand.Decision && r.Message == hand.Message &&
-			r.Evidence == hand.Evidence {
-			return true
-		}
+	if r.Decision == protocol.DecisionInvite || r.Decision == protocol.DecisionReset {
+		return false
 	}
-	return false
+	return r.Head == hand.Head && r.Base == hand.Base && r.Digest == hand.Digest &&
+		r.Decision == hand.Decision && r.Message == hand.Message &&
+		r.Evidence == hand.Evidence
 }
 
 // previousFindings renders the tracked findings for the Reviewer: each

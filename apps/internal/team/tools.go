@@ -140,15 +140,15 @@ func toolsForBound(role string, board, reply bool, mustObject string) []modeltoo
 		if bound {
 			objectNote = " This invitation is bound to one shared archived object; the program already binds its name and content digest, so state the conclusion without naming an object or digest."
 		}
-		// The three formal review tools state their own duty and each carry
-		// the shared environment boundary once, from the same constant the
-		// reviewer role prompt renders. A custom reviewer definition can
-		// replace the professional spec, but the tool descriptions travel
-		// with the tools the reviewer calls, so the boundary reaches default
-		// and custom reviewers alike.
-		add("approve", "Formally approve the inspected candidate. State in scope what you actually reviewed, the acceptance situation, the evidence and architecture judgments your approval rests on, and any non-blocking suggestions. Reference every open blocker and evidence gap by id, resolved or overturned with this round's basis (the recorded title and severity are carried over from the history automatically; only the judgment and basis are yours to state): silence never closes a finding and an approval cannot stand on one. "+reviewerEnvironmentBoundary+" A simple task may carry only the summary."+objectNote, reviewFields("summary")...)
-		add("changes", "Return findings and request changes. Report each defect as a finding — severity blocker for what must be fixed, suggestion for an improvement, gap only for missing evidence the current Runner or an authorized environment could supply — with location, trigger, impact and reproduction basis. "+reviewerEnvironmentBoundary+" Re-judge tracked findings by id with their new status and basis — the recorded title and severity are carried over from the history automatically; a different severity is refused. State in scope what you actually reviewed and the acceptance situation."+objectNote, reviewFields("summary")...)
-		add("wait", "Identify missing evidence that prevents a decision and that the current Runner or an authorized environment could supply. Report each unknown as a finding with severity gap, naming what is missing, the facts already established and a workable next step. "+reviewerEnvironmentBoundary+" State in scope what you actually reviewed so far."+objectNote, reviewFields("summary")...)
+		// The three formal review tools keep their own duty and only a short
+		// pointer to the environment boundary (#878): the complete rule is
+		// stated once in the reviewer role prompt, which a custom reviewer
+		// definition cannot replace, so a single real request no longer
+		// carries the full rule four times.
+		const boundaryPointer = " Follow the environment boundary in your role instructions when judging gaps and waits."
+		add("approve", "Formally approve the inspected candidate. State in scope what you actually reviewed, the acceptance situation, the evidence and architecture judgments your approval rests on, and any non-blocking suggestions. Reference every open blocker and evidence gap by id, resolved or overturned with this round's basis (the recorded title and severity are carried over from the history automatically; only the judgment and basis are yours to state): silence never closes a finding and an approval cannot stand on one. State honestly what was verified here and what remains unexecuted."+boundaryPointer+" A simple task may carry only the summary."+objectNote, reviewFields("summary")...)
+		add("changes", "Return findings and request changes. Report each defect as a finding — severity blocker for what must be fixed, suggestion for an improvement, gap only for missing evidence the current Runner or an authorized environment could supply — with location, trigger, impact and reproduction basis."+boundaryPointer+" Re-judge tracked findings by id with their new status and basis — the recorded title and severity are carried over from the history automatically; a different severity is refused. State in scope what you actually reviewed and the acceptance situation."+objectNote, reviewFields("summary")...)
+		add("wait", "Identify missing evidence that prevents a decision and that the current Runner or an authorized environment could supply. Report each unknown as a finding with severity gap, naming what is missing, the facts already established and a workable next step."+boundaryPointer+" State in scope what you actually reviewed so far."+objectNote, reviewFields("summary")...)
 
 	}
 	return defs

@@ -2488,7 +2488,7 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 			}
 		}
 	}
-	if hist := t.reviewHistory(view); hist != "" && (m.role == "lead" || m.role == "reviewer") {
+	if hist := t.reviewHistory(view, hand); hist != "" && (m.role == "lead" || m.role == "reviewer") {
 		fmt.Fprintf(&b, "\n%s\n", hist)
 	}
 	if m.role == "lead" {

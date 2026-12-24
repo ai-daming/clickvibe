@@ -291,13 +291,12 @@ Judge execution facts from evidence, not from claims: which candidate, on which 
 // post-deployment item and residual risk recorded honestly, not a gate; and
 // when the user explicitly required pre-merge real-device testing and
 // provided a usable environment, missing evidence from it follows the
-// normal gap and wait rules. The reviewer role prompt and the three formal
-// review tools (cv_approve, cv_changes, cv_wait) all carry this same rule:
-// bound custom reviewer definitions replace the professional spec, and
-// tool descriptions travel with the tools, so neither a default nor a
-// custom Reviewer can lose the boundary by the rule living in only one
-// place. It is rendered once per role prompt and once per tool description
-// rather than restated in full in each.
+// normal gap and wait rules. The rule is stated once per real reviewer
+// request, in the role prompt — which a custom reviewer definition cannot
+// replace, so neither a default nor a custom Reviewer can lose the
+// boundary. The formal review tools (cv_approve, cv_changes, cv_wait)
+// carry only their own duty plus a short pointer to these instructions
+// (#878), never the full rule again.
 const reviewerEnvironmentBoundary = `ClickVibe has no real-device acceptance environment by default: a gap or cv_wait is only for missing evidence the current Runner or an already-authorized environment could supply — in-environment verification gaps that can still be closed—missing unit tests, missed failure paths, unrun project checks—stay blocking. Verification that depends on production permissions, real devices, unconfigured or unauthorized external credentials, or observation only after deployment is a post-deployment verification item and residual risk in that environment, not a blocking gap or wait; when equivalent in-environment automated, sample, double, or failure-path verification is sufficient, state honestly in the conclusion what was verified here, what remains unexecuted, the post-deployment verification checklist, and the residual risk, never report unexecuted checks as passed, and allow approval and delivery. Exception: when the user explicitly required pre-merge real-device testing and has provided a usable environment, missing evidence from that environment follows the normal gap and cv_wait rules.`
 
 // boardGuide renders the shared-board invitation from the board tools the
