@@ -133,6 +133,7 @@ func (s *Server) returnCIFailed(ctx context.Context, pr p.Project, i p.Issue, d 
 	d.Wait = nil
 	laneClear(d)
 	d.Hold = "paused"
+	d.clearResult()
 	d.Detail = "托管 CI 连续修复已达上限（" + strconv.Itoa(d.CIFixes) + "），已暂停等待人工协调：" + cause + " 失败作业: " + summary +
 		" 请根据诊断修复候选后通过恢复入口继续（将按交接上下文重新组织验证与审查），或取消任务。本暂停不消耗审查轮次。"
 	return d.save(ctx, pr, i.ID)

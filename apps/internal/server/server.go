@@ -588,6 +588,7 @@ func (s *Server) item(n string, i p.Issue, d decision) p.Item {
 func (s *Server) itemWithLease(n string, i p.Issue, d decision) (p.Item, decision, lease) {
 	if d.revision == "" && historical(i, s.pl(n).enrolledAt()) {
 		d.Hold = "paused"
+		d.clearResult()
 		d.Detail = "接入前已存在的工单，确认交办后可恢复执行。"
 	}
 	_, l := s.ownedLease(n, i.ID)
@@ -600,6 +601,7 @@ func (s *Server) itemWithLease(n string, i p.Issue, d decision) (p.Item, decisio
 func (s *Server) liveItemWithLease(ctx context.Context, n string, i p.Issue, d decision) (p.Item, decision, lease) {
 	it, d, l := s.itemWithLease(n, i, d)
 	if it.WaitKind == "" || !waitNeedsClaim(&d) || i.OpenBlockers != nil {
+		s.resolveItemQuestion(ctx, n, &it)
 		return it, d, l
 	}
 	refs, err := s.openBlockers(ctx, s.projects[n], i)
@@ -610,6 +612,7 @@ func (s *Server) liveItemWithLease(ctx context.Context, n string, i p.Issue, d d
 		i.OpenBlockers = refs
 		it = s.displayItem(n, i, d, l)
 	}
+	s.resolveItemQuestion(ctx, n, &it)
 	return it, d, l
 }
 
@@ -742,11 +745,15 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 	}
 	summary := progress(view, l.snapshot, l.observed, d.Rounds)
 	x.Progress = &summary
-	// The structured result fact (#876) rides only on the needs_input hold
-	// it was stored with: a resumed, paused, approved or closed issue keeps
-	// its history in the review rounds instead of showing a stale fact.
-	if view.Status == "needs_input" {
+	// The structured result fact (#876) rides only on the current hold it
+	// describes: the stored result on a needs_input hold, or the active Lead
+	// question while running. A resumed, paused, approved or closed issue
+	// keeps its history in the review rounds instead of showing a stale fact.
+	switch {
+	case view.Status == "needs_input":
 		x.Result = itemResult(&d)
+	case view.Status == "running" && x.QuestionID != "":
+		x.Result = &p.ResultFact{Kind: p.ResultNeedsInput, WaitID: x.QuestionID}
 	}
 	// Run timing (issue #677): the settled total is authoritative even
 	// outside the running view (a closed or parked card keeps its total);
@@ -1132,6 +1139,7 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	}
 	if (old.Merged || old.Closed) && d.Partial == "" {
 		d.Hold = "needs_input"
+		d.clearResult()
 		d.Detail = "Prior PR is closed. Verify external delivery before continuing."
 		return p.Job{}, d.save(ctx, pr, i.ID)
 	}
@@ -1282,6 +1290,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			return err
 		}
 		d.Hold = "approval"
+		d.clearResult()
 		return s.recover(ctx, pr, i, &d)
 	}
 	if d.Delivery != nil && d.Delivery.Pending != "" && d.Delivery.Pending != "checks" && d.Delivery.Pending != "gate" {
@@ -1301,6 +1310,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			// re-drives — persisted first, so a fresh failure arms a fresh
 			// chain instead of resuming an already spent one.
 			d.Hold = ""
+			d.clearResult()
 			d.Wait = nil
 			if err := d.save(ctx, pr, i.ID); err != nil {
 				return err
@@ -1412,6 +1422,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			d.Delivery.Approval = nil
 		}
 		d.Hold = "paused"
+		d.clearResult()
 		d.Detail = a.Text
 		if a.Action == "cancel" {
 			d.Hold = "cancelled"
@@ -1504,6 +1515,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 				// the CI verdict and re-verifies the candidate's freshness
 				// before any approval hold opens.
 				d.Hold = ""
+				d.clearResult()
 				d.Detail = d.Delivery.Summary
 				if err := d.save(ctx, pr, i.ID); err != nil {
 					return err
@@ -1517,6 +1529,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 				return s.recover(ctx, pr, i, &d)
 			}
 			d.Hold = "approval"
+			d.clearResult()
 			d.Detail = d.Delivery.Summary
 			if !d.Delivery.Authorized && d.Delivery.ApprovalContext == nil && d.Delivery.PR.ID != "" {
 				s.captureApprovalContext(ctx, pr, d.Delivery)
@@ -1540,6 +1553,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		}
 		keepRound(&d, reason)
 		d.Hold = ""
+		d.clearResult()
 		d.Detail = ""
 		d.Delivery = nil
 		d.resetQueueFailures()

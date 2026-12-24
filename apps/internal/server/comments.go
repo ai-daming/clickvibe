@@ -19,6 +19,9 @@ func (s *Server) Discussion(ctx context.Context, project, id string) (p.Item, []
 		return p.Item{}, nil, err
 	}
 	cs, err := s.hosts[project].Comments(ctx, id)
+	if err == nil && it.Result != nil && it.Result.Kind == p.ResultNeedsInput {
+		it.Result.Question = verifiedLeadQuestion(cs, it.Result.WaitID)
+	}
 	if it.QuestionID != "" {
 		for _, c := range cs {
 			if c.Role == "lead" && c.RequestID == it.QuestionID {

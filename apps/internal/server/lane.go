@@ -362,6 +362,7 @@ func (s *Server) queueCharge(ctx context.Context, pr p.Project, i p.Issue, d *de
 	d.Wait = nil
 	laneClear(d)
 	d.Hold = "paused"
+	d.clearResult()
 	d.Detail = reason + " 请排查失败原因后通过恢复入口继续（将按交接上下文重新组织审查），或取消任务。本暂停不消耗审查轮次。"
 	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	return true, d.save(ctx, pr, i.ID)
@@ -418,6 +419,7 @@ func (s *Server) parkCandidateLocked(ctx context.Context, pr p.Project, i p.Issu
 	s.auditDelivery(pr, i, d, "lane", attemptNoted, "候选 "+r.Head+" 进入合并队列（序位重验）："+d.Lane.Note)
 	d.Delivery = nil
 	d.Hold = "queue"
+	d.clearResult()
 	d.Detail = "已进入合并队列：" + d.Lane.Note
 	// The park is a queue position, not a failure wait: any armed wait
 	// described an interrupted step that no longer exists, and a stale one
@@ -488,6 +490,7 @@ func (s *Server) parkDeliveryLocked(ctx context.Context, pr p.Project, i p.Issue
 	}
 	d.Lane = slot
 	d.Hold = "queue"
+	d.clearResult()
 	d.Detail = "已进入合并队列：" + note
 	// The park is a queue position, not a failure wait: any armed wait
 	// described an interrupted step that no longer exists, and a stale one
@@ -507,6 +510,7 @@ func (s *Server) queueWithdraw(ctx context.Context, pr p.Project, i p.Issue, d *
 	d.Wait = nil
 	laneClear(d)
 	d.Hold = ""
+	d.clearResult()
 	d.Detail = reason
 	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	return d.save(ctx, pr, i.ID)
@@ -524,6 +528,7 @@ func (s *Server) laneResolveDelivered(ctx context.Context, pr p.Project, i p.Iss
 		if slot == nil || slot.Review.Decision != "approve" {
 			laneClear(d)
 			d.Hold = "needs_input"
+			d.clearResult()
 			d.Detail = "候选已在外部合入目标分支，但本地没有可核对的交付记录，请人工确认后恢复。"
 			return d.save(ctx, pr, i.ID)
 		}
@@ -561,6 +566,7 @@ func (s *Server) laneResolveDelivered(ctx context.Context, pr p.Project, i p.Iss
 	}
 	laneClear(d)
 	d.Hold = "needs_input"
+	d.clearResult()
 	d.Detail = "Checking merge"
 	return s.afterMerge(ctx, pr, i, d)
 }
