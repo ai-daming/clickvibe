@@ -36,6 +36,23 @@ type fakeArchiveServer struct {
 	materials    map[string][]byte
 	creates      int
 	createTitles []string
+	createCalls  []createCall
+	itemsCalls   int
+	itemsHook    func(n int)
+}
+
+// createCall records one actual create request payload received by the desk,
+// separating creation attempts from issued model calls.
+type createCall struct {
+	Title     string
+	Body      string
+	RequestID string
+}
+
+func (f *fakeArchiveServer) setItems(items []protocol.Item) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.items = items
 }
 
 func newFakeArchiveServer(t *testing.T, scopes map[string]protocol.IntakeScope) (*fakeArchiveServer, string) {
@@ -91,6 +108,13 @@ func (f *fakeArchiveServer) serve(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string][]string{"projects": {"demo"}})
 	case "items":
 		f.mu.Lock()
+		f.itemsCalls++
+		hook := f.itemsHook
+		f.mu.Unlock()
+		if hook != nil {
+			hook(f.itemsCalls)
+		}
+		f.mu.Lock()
 		items := append([]protocol.Item{}, f.items...)
 		f.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
@@ -124,6 +148,7 @@ func (f *fakeArchiveServer) serve(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.creates++
 		f.createTitles = append(f.createTitles, req.Title)
+		f.createCalls = append(f.createCalls, createCall{Title: req.Title, Body: req.Body, RequestID: req.RequestID})
 		f.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(protocol.Issue{ID: "641", Title: req.Title, Body: req.Body})
 	case "source":
@@ -304,7 +329,8 @@ cat > "$PI_CODING_AGENT_DIR/sessions/2026/session.jsonl" <<'JSON'
 {"type":"message","id":"m1","message":{"role":"assistant","model":"glm-test","content":[],"usage":{"input":12,"output":3},"stopReason":"stop"}}
 JSON
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_material","arguments":{"id":"mat1"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 24
-curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_draft","arguments":{"title":"归档测试","body":"完整正文"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 25
+curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_prepare_issue","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 25
+curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cv_draft","arguments":{"title":"归档测试","body":"完整正文"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 26
 printf '草稿已整理。'`)
 	cfg := Config{Server: srvURL, DataDir: t.TempDir(), Model: []string{script, "--no-session", "-p"}, ModelTimeout: 10}
 	h := Handler(cfg, "intake-token")
@@ -353,7 +379,7 @@ printf '草稿已整理。'`)
 	if call.Usage.Requests != 1 || call.Usage.InputTokens != 12 || call.Usage.OutputTokens != 3 {
 		t.Fatalf("usage = %+v", call.Usage)
 	}
-	if len(call.Tools) != 2 || call.Tools[0].Name != "cv_material" || call.Tools[1].Name != "cv_draft" || !strings.Contains(call.Tools[0].Output, "原始材料") || !strings.Contains(call.Tools[1].Output, "草稿") {
+	if len(call.Tools) != 3 || call.Tools[0].Name != "cv_material" || call.Tools[1].Name != "cv_prepare_issue" || call.Tools[2].Name != "cv_draft" || !strings.Contains(call.Tools[0].Output, "原始材料") || !strings.Contains(call.Tools[1].Output, "# Issue Contract") || !strings.Contains(call.Tools[2].Output, "草稿") {
 		t.Fatalf("tool calls = %+v", call.Tools)
 	}
 	sum := sha256.Sum256(material)
@@ -414,7 +440,8 @@ case "$prompt" in
     printf '允许开工。'
     ;;
   *)
-    curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_create_issue","arguments":{"title":"多调用测试","body":"完整正文"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 24
+    curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_prepare_issue","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 24
+    curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cv_create_issue","arguments":{"title":"多调用测试","body":"完整正文"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 26
     printf '请开始建单。'
     ;;
 esac`)
@@ -538,7 +565,7 @@ esac`)
 		fake, srvURL := newFakeArchiveServer(t, map[string]protocol.IntakeScope{"archive-token-1": scope})
 		script := writeFakeCLI(t, "recheck", `
 cat >/dev/null
-curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_draft","arguments":{"title":"复核草稿","body":"复核正文","duplicates":[]}}}' "$CLICKVIBE_MCP" >/dev/null || exit 24
+curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_recheck_duplicates","arguments":{"duplicates":[]}}}' "$CLICKVIBE_MCP" >/dev/null || exit 24
 printf '无重复。'`)
 		cfg := Config{Server: srvURL, DataDir: t.TempDir(), Model: []string{script}, ModelTimeout: 10}
 		h := Handler(cfg, "intake-token")
@@ -625,7 +652,8 @@ case "$prompt" in
     printf '允许开工。'
     ;;
   *)
-    curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_create_issue","arguments":{"title":"重启补送","body":"完整正文"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 24
+    curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_prepare_issue","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 24
+    curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"cv_create_issue","arguments":{"title":"重启补送","body":"完整正文"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 26
     printf '请开始建单。'
     ;;
 esac`)

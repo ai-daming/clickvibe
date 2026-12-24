@@ -1,16 +1,19 @@
 package intake
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// The Intake prompt must carry the same default acceptance-environment
+// The prepared tool result must carry the same default acceptance-environment
 // rule as docs/issue-contract.md, so drafts do not turn post-deployment
 // real-machine checks into pre-merge blockers or report skipped checks as
 // passed.
 func TestPromptDefaultAcceptanceEnvironment(t *testing.T) {
-	raw := buildPrompt("demo", nil, nil, "请整理成 Issue", nil, issueContract)
+	raw := buildPreparePrompt("demo", nil, nil, "", nil, issueContract)
 	for _, want := range []string{
 		"no real-machine acceptance environment by default",
 		"PR gate requires only objective evidence that can be self-verified in this environment or CI",
@@ -22,7 +25,135 @@ func TestPromptDefaultAcceptanceEnvironment(t *testing.T) {
 		"do not use the default premise to skip them",
 	} {
 		if !strings.Contains(raw, want) {
-			t.Fatalf("prompt missing default acceptance environment rule %q", want)
+			t.Fatalf("prepare prompt missing default acceptance environment rule %q", want)
 		}
+	}
+}
+
+func TestDiscussPromptCarriesConfirmedHistoryAndCurrentMessageOnly(t *testing.T) {
+	atts := []Attachment{{Name: "shot", Ref: "repo://b/shot"}}
+	hist := []message{
+		{Role: "user", Text: "上一轮确认过：只交付结果，不引入新依赖", Attachments: []Attachment{{Name: "log", Ref: "repo://a/log"}}},
+		{Role: "assistant", Text: "缺少信息\n请补充截图"},
+	}
+	raw := buildDiscussPrompt("demo", hist, "第三轮消息", atts)
+	if !strings.HasPrefix(raw, modelInstructions) {
+		t.Fatalf("prompt must start with standing instructions")
+	}
+	if json.Valid([]byte(raw)) {
+		t.Fatalf("prompt must be readable Markdown, got JSON: %s", raw)
+	}
+	for _, want := range []string{"demo", "repo://a/log", "上一轮确认过：只交付结果，不引入新依赖", "缺少信息\n> 请补充截图", "第三轮消息", "repo://b/shot"} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("discuss prompt missing %q: %s", want, raw)
+		}
+	}
+	for _, p := range [][2]string{{"User:", "上一轮确认过：只交付结果，不引入新依赖"}, {"Assistant:", "缺少信息"}, {"User:", "第三轮消息"}} {
+		if !strings.Contains(raw, p[0]+"\n> "+p[1]) {
+			t.Fatalf("history must pair role with its own message: %s", raw)
+		}
+	}
+	if strings.Contains(raw, "\n缺少信息") || strings.Contains(raw, "\n请补充截图") {
+		t.Fatalf("history lines must not leak unquoted: %s", raw)
+	}
+	if strings.Count(raw, "第三轮消息") != 1 || strings.Count(raw, "repo://b/shot") != 1 {
+		t.Fatalf("current message and attachment must appear exactly once: %s", raw)
+	}
+	for _, forbidden := range []string{
+		issueContract,
+		"# Issue Drafting Notes",
+		"When drafting an issue, only the outcomes confirmed",
+		"## Open Issues",
+		"### Issue ",
+		"关联 Issue",
+		"当前项目没有开放工单",
+	} {
+		if strings.Contains(raw, forbidden) {
+			t.Fatalf("discuss prompt must not carry issue facts or drafting notes %q: %s", forbidden, raw)
+		}
+	}
+}
+
+func TestPreparePromptCarriesContractNotesAndOpenIssuesOnly(t *testing.T) {
+	items := []protocol.Item{
+		{Issue: protocol.Issue{ID: "d1", Title: "已关闭工单", Body: "无关内容", Closed: true}},
+		{Issue: protocol.Issue{ID: "d2", Title: "仍然开放", Body: strings.Repeat("x", 300) + "TAILTAIL", Labels: []string{"bug", "p0"}}, Status: "available", Detail: "运行中详情", PR: protocol.PR{URL: "https://example/pr/2", Head: "candidate-head"}},
+		{Issue: protocol.Issue{ID: "d3", Title: "多行工单", Body: "第一行\n第二行"}},
+	}
+	raw := buildPreparePrompt(
+		"project-only-marker",
+		items,
+		[]message{{Role: "user", Text: "history-only-marker"}},
+		"current-only-marker",
+		[]Attachment{{Name: "a", Ref: "repo://current-only"}},
+		issueContract,
+	)
+	for _, want := range []string{
+		issueContract,
+		"# Issue Drafting Notes",
+		"When drafting an issue, only the outcomes confirmed",
+		"# Open Issues",
+		"### Issue d2",
+		"仍然开放",
+		"bug, p0",
+		strings.Repeat("x", 300) + "…",
+		"运行中详情",
+		"https://example/pr/2 candidate candidate-head",
+		"### Issue d3",
+		"多行工单",
+		"\n> 第一行\n> 第二行",
+	} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("prepare prompt missing %q: %s", want, raw)
+		}
+	}
+	for _, forbidden := range []string{
+		"project-only-marker",
+		"history-only-marker",
+		"current-only-marker",
+		"repo://current-only",
+		"You are a requirements discussion partner",
+		"# Context",
+		"## Project",
+		"## Recent Conversation",
+		"## Current Message",
+		"已关闭工单",
+		"TAILTAIL",
+		"\n第一行",
+	} {
+		if strings.Contains(raw, forbidden) {
+			t.Fatalf("prepare prompt must not carry %q: %s", forbidden, raw)
+		}
+	}
+	empty := buildPreparePrompt("demo", nil, nil, "", nil, "契约内容")
+	if !strings.Contains(empty, "当前项目没有开放工单") || !strings.Contains(empty, "契约内容") {
+		t.Fatalf("prepare prompt with no open issues must say so: %s", empty)
+	}
+}
+
+func TestDiscussPromptHistoryClipping(t *testing.T) {
+	var hist []message
+	for i := 0; i < 25; i++ {
+		hist = append(hist, message{Role: "user", Text: "历史消息-" + string(rune('a'+i))})
+	}
+	long := strings.Repeat("史", 2500) + "\n尾行"
+	hist = append(hist, message{Role: "user", Text: long, Attachments: []Attachment{{Name: "f", Ref: "repo://f"}}})
+	cur := strings.Repeat("当", 2500)
+	raw := buildDiscussPrompt("demo", hist, cur, nil)
+	if strings.Contains(raw, "历史消息-a") || strings.Contains(raw, "历史消息-f") || !strings.Contains(raw, "历史消息-g") {
+		t.Fatalf("history must drop the 6 oldest of 26 turns: %s", raw)
+	}
+	// 共保留 20 条：19 条普通前缀加第 26 条长消息。
+	if strings.Count(raw, "历史消息-") != 19 {
+		t.Fatalf("history must keep exactly 20 turns: %s", raw)
+	}
+	if strings.Contains(raw, strings.Repeat("史", 2001)) || strings.Contains(raw, "尾行") {
+		t.Fatalf("history must be clipped to 2000 runes with tail line gone: %s", raw)
+	}
+	if !strings.Contains(raw, strings.Repeat("史", 2000)+"…") || !strings.Contains(raw, "repo://f") {
+		t.Fatalf("clipped history must keep ellipsis and attachment: %s", raw)
+	}
+	if strings.Count(raw, cur) != 1 {
+		t.Fatalf("current message over 2000 runes must be kept whole and once: %s", raw)
 	}
 }

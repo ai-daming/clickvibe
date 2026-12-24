@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
 	"strings"
 )
 
@@ -36,7 +35,7 @@ type codexAppLaunch struct {
 // `-c mcp_servers.clickvibe.*` options between codex and exec. Anything
 // else — workspace-write, read-only, extra flags — stays unmapped.
 func mapCodexAppArgs(args []string) (*codexAppLaunch, bool) {
-	if len(args) == 0 || filepath.Base(args[0]) != "codex" {
+	if !isCodexCLI(args) {
 		return nil, false
 	}
 	launch := &codexAppLaunch{appArgv: []string{args[0]}}

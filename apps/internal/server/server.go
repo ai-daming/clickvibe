@@ -133,6 +133,7 @@ type Server struct {
 	segMaxOriginal int64
 	notifyMu       sync.Mutex
 	notify         []notifySink
+	approval       []approvalSink
 	finishMu       sync.Mutex
 	finishPending  map[string]bool
 	runnersMu      sync.Mutex
@@ -568,11 +569,13 @@ func (s *Server) Item(ctx context.Context, name, id string) (p.Item, error) {
 	if err != nil {
 		return p.Item{}, err
 	}
-	d, err := readDecision(ctx, s.projects[name], id)
+	pr := s.projects[name]
+	d, err := readDecision(ctx, pr, id)
 	if err != nil {
 		return p.Item{}, err
 	}
-	return s.item(name, issue, d), nil
+	it, _, _ := s.liveItemWithLease(ctx, name, issue, d)
+	return it, nil
 }
 func (s *Server) item(n string, i p.Issue, d decision) p.Item {
 	it, _, _ := s.itemWithLease(n, i, d)
@@ -589,6 +592,25 @@ func (s *Server) itemWithLease(n string, i p.Issue, d decision) (p.Item, decisio
 	}
 	_, l := s.ownedLease(n, i.ID)
 	return s.displayItem(n, i, d, l), d, l
+}
+
+// Live reads reuse prefetched native blockers and fill in missing facts for
+// waits that resume through Claim. Pending delivery receipts have their own
+// recovery path.
+func (s *Server) liveItemWithLease(ctx context.Context, n string, i p.Issue, d decision) (p.Item, decision, lease) {
+	it, d, l := s.itemWithLease(n, i, d)
+	if it.WaitKind == "" || !waitNeedsClaim(&d) || i.OpenBlockers != nil {
+		return it, d, l
+	}
+	refs, err := s.openBlockers(ctx, s.projects[n], i)
+	if err != nil {
+		it.Detail = waitUnknownEligibilityLine(d.Wait)
+		it.WaitKind, it.WaitNext, it.WaitText = "", nil, ""
+	} else if len(refs) != 0 {
+		i.OpenBlockers = refs
+		it = s.displayItem(n, i, d, l)
+	}
+	return it, d, l
 }
 
 // displayItem is also used by read-only progress observers. The caller
@@ -628,23 +650,17 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		}
 	case l.Job.Claim != "":
 		x.Status = "starting"
-	case autoWaiting(&d) && !admits(s.projects[n], i):
-		// A persisted auto-wait whose issue no longer admits (#793): the
-		// backoff stays the schedule, but the explanation tracks the
-		// current labels — a confirmed exclusion never presents the due
-		// retry as a guaranteed continuation, and a historical wait reads
-		// through today's admission facts. The structured wait fields stay
-		// unset: no notice promises the due retry while the labels keep
-		// the issue out of the claim pool.
+	case autoWaiting(&d) && (!admits(s.projects[n], i) || (waitNeedsClaim(&d) && len(i.OpenBlockers) != 0)):
+		// The schedule is stored, while the explanation reflects findings
+		// from the current admission read.
 		x.Status = "blocked"
 		x.Detail = waitEligibilityDetail(s.projects[n], i, d.Wait, nil)
 	case autoWaiting(&d):
 		// A persisted auto-wait — running, or already due but not yet
 		// re-scheduled — reads as an automatic wait with its absolute next
 		// retry. The issue copy here is fresh (Item and List both read the
-		// host live), so the render always honors the current labels (#793):
-		// an exclusion renders above, a removed label or a recovered lookup
-		// restores the automatic reading. The approval, question or queue
+		// host live), so removing an admission block restores the automatic
+		// reading. The approval, question or queue
 		// marker the wait interrupted stays beneath it: an automatic wait
 		// never presents a human to-do, not even for the moment between due
 		// and re-drive. The release announcement is the one render from the
@@ -652,10 +668,19 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		// there.
 		x.Status = "blocked"
 		x.WaitKind = d.Wait.Kind
-		next := d.Wait.Next.UTC()
-		x.WaitNext = &next
+		if d.Wait.Kind == "checks" && d.Wait.Fault {
+			x.WaitKind = "external"
+		}
+		if !d.Wait.Next.IsZero() {
+			next := d.Wait.Next.UTC()
+			x.WaitNext = &next
+		}
 		x.Detail = waitLine(d.Wait)
+		x.WaitText = renderWaitLine(d.Wait, true)
 	case d.Hold != "":
+		if d.Hold == "paused" && isLegacyRunnerWait(d.Wait) {
+			x.Detail = legacyWaitDiagnostic(x.Detail)
+		}
 	case note.text != "":
 		x.Status = "blocked"
 		// A dependency note only describes current waiting while the issue
@@ -760,7 +785,7 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 			return nil, e
 		}
 		for _, i := range issues {
-			it, d, l := s.itemWithLease(n, i, records[decisionRef(i.ID)])
+			it, d, l := s.liveItemWithLease(ctx, n, i, records[decisionRef(i.ID)])
 			items = append(items, it)
 			rows = append(rows, itemRuntimeRow{project: n, issue: i.ID, d: d, l: l})
 		}
@@ -908,6 +933,15 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 		}
 		return
 	}
+	// A resting approval with an owed approval notice is replayed only
+	// after the recovery has verified the candidate's external facts: the
+	// crash window between the approval save and the emission, or a channel
+	// receipt that never confirmed, left the identifier armed, and the
+	// restart or duplicate pass announces the same id once more — the
+	// channels dedupe on it, never the human. The strict identity check
+	// keeps a stale identifier from an earlier candidate head from ever
+	// being reminded: a candidate the recovery found changed or externally
+	// merged is judged on its facts, not held by an old notice.
 	defer s.progressOnSave(pr.Name, i, d, d.revision)
 	receipt := d.Delivery.ApprovalMessage
 	if err := s.recover(ctx, pr, i, d); err != nil {
@@ -925,6 +959,14 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 			if err := s.finishNotice(ctx, pr, i, d); err != nil {
 				*failures = errors.Join(*failures, err)
 			}
+		}
+	}
+	// The facts are now current: replay the owed approval notice only when
+	// the candidate still rests in approval under an identifier that
+	// strictly belongs to the head the record carries now.
+	if approvalNoticeOwed(d, pr.Name, i.ID) {
+		if err := s.approvalNotice(ctx, pr, i, d); err != nil {
+			*failures = errors.Join(*failures, err)
 		}
 	}
 }
@@ -1151,6 +1193,12 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		return e
 	}
 	defer unlock()
+	if e := optionReplyMisuse(a); e != nil {
+		return e
+	}
+	if emptyOptionAnswer(a) {
+		return s.refuse(a, "human decision requires text")
+	}
 	i, e := s.hosts[pr.Name].Get(ctx, a.Issue)
 	if e != nil {
 		return e
@@ -1169,15 +1217,24 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if _, paged := s.hosts[pr.Name].(p.IssuePager); paged && historical(i, s.pl(pr.Name).enrolledAt()) {
 		d.Prior = &priorIssue{ID: i.ID, CreatedAt: i.CreatedAt}
 	}
-	// A Web reply that carries its request ID is verified against the issue's
-	// real comment thread before any status check or write: a retry whose
-	// response was lost stays idempotent and never clears a new round's
-	// question or hold. Non-web calls and replies without an ID keep the
-	// ordinary path.
-	if a.Action == "reply" && a.Source == "web" && a.RequestID != "" {
-		done, e := s.webReplyReplay(ctx, s.hosts[pr.Name], i.ID, d.Hold, a)
+	// A Web reply that carries its request ID (and any request-bound option
+	// reply) is verified against the issue's real comment thread before any
+	// status check or write: a retry whose response was lost stays idempotent
+	// and never clears a new round's question or hold. A new option reply is
+	// additionally verified against the exact live question and its published
+	// options before anything is written; only the matching answer is bound.
+	// Non-web free-form calls and replies without an ID keep the ordinary path.
+	optionReuse := false
+	if optionReplyBound(a) {
+		done, cs, e := s.webReplyReplay(ctx, s.hosts[pr.Name], pr.Name, i.ID, d.Hold, a)
 		if e != nil || done {
 			return e
+		}
+		if a.QuestionID != "" {
+			optionReuse, e = s.verifyOptionReply(pr.Name, i.ID, a, cs)
+			if e != nil {
+				return e
+			}
 		}
 	}
 	if a.ExpectedStatus != "" {
@@ -1345,13 +1402,15 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			d.Delivery.Approval = nil
 		}
 		d.Hold = "paused"
+		d.Detail = a.Text
 		if a.Action == "cancel" {
 			d.Hold = "cancelled"
+			d.Wait = nil
+		} else if d.Wait != nil {
+			d.Detail = manualWaitPauseLine(d.Wait, a.Text)
 		}
-		d.Detail = a.Text
 		d.resetQueueFailures()
 		d.CIFixes = 0
-		d.Wait = nil
 		laneClear(&d)
 	case "resume", "reply", "partial":
 		if a.Action != "resume" && strings.TrimSpace(a.Text) == "" {
@@ -1378,8 +1437,23 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			gateStale = p.FeedbackDigest(humanFeedback(cs)) != d.Delivery.FeedbackDigest
 		}
 		if a.Text != "" {
-			if err := s.postComment(ctx, pr.Name, i.ID, p.Comment{Role: "user", Text: a.Text, RequestID: a.RequestID}); err != nil {
-				return s.auditFailure(a, err, "评论写入结果未确认；先核对评论实际状态，勿重复写入")
+			if optionReuse {
+				// The same question already carries this delivered answer
+				// under an earlier request ID: complete that answer without
+				// writing the comment a second time, clearing only that exact
+				// question.
+				s.setQuestion(s.owner(pr.Name, i.ID), a.QuestionID, "")
+			} else {
+				c := p.Comment{Role: "user", Text: a.Text, RequestID: a.RequestID,
+					QuestionID: a.QuestionID}
+				if err := s.postComment(ctx, pr.Name, i.ID, c); err != nil {
+					unknown := a.QuestionID != "" || (a.Source == "web" && a.RequestID != "")
+					if unknown {
+						uerr := fmt.Errorf("%w（评论写入结果未确认：%s）", p.ErrReplyUnknown, Safe(err))
+						return s.auditFailure(a, uerr, "评论写入结果未确认；先核对评论实际状态，勿重复写入")
+					}
+					return s.auditFailure(a, err, "评论写入结果未确认；先核对评论实际状态，勿重复写入")
+				}
 			}
 		}
 		if d.Delivery != nil && !gateStale {

@@ -294,7 +294,7 @@ func TestWorkerRateLimitEndsTheRunAndCancelsSlowMembers(t *testing.T) {
 // command hits a rate limit. The run must end promptly with the dedicated
 // auto-wait result — one failed member round, no Lead loop, no burn.
 func TestWorkerModelRateLimitAutoWaits(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := waitFixture(t)
 	base := headSHA(t, repo)
 	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"implement"}]}}`,
@@ -338,7 +338,7 @@ func TestWorkerModelRateLimitAutoWaits(t *testing.T) {
 }
 
 func TestLeadModelRateLimitAutoWaits(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := waitFixture(t)
 	base := headSHA(t, repo)
 	lead := failingModelIn(t, bin, "lead", "Error: 429 resource_exhausted: Quota exceeded for streaming requests")
 	sink := &memSink{repo: repo}
@@ -362,7 +362,7 @@ func TestLeadModelRateLimitAutoWaits(t *testing.T) {
 // it into the same auto-wait result instead of a failed status, so the
 // Server counts it in the same persisted backoff.
 func TestReviewerModelRateLimitAutoWaits(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := waitFixture(t)
 	base := headSHA(t, repo)
 	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"implement"}]}}`,
@@ -517,7 +517,7 @@ func TestSessionRunPreservesTransientType(t *testing.T) {
 // the run never logs the failed answer and quietly carries on into the
 // same outage.
 func TestReplyRoundModelRateLimitAutoWaits(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := waitFixture(t)
 	base := headSHA(t, repo)
 	// The Lead's third call is the discussion-only answer to the reviewer's
 	// question; it fails with a real rate-limit stderr before any tool call.
@@ -564,7 +564,7 @@ func TestReplyRoundModelRateLimitAutoWaits(t *testing.T) {
 // authentication refusal — is never an auto-wait: the answer is logged and
 // the run continues its course.
 func TestReplyRoundAuthFailureIsNotAutoWait(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := waitFixture(t)
 	base := headSHA(t, repo)
 	lead := fakeModelIn(t, bin, "lead", `if [ "$n" = "3" ]; then echo 'API Error: 401 invalid api key' >&2; exit 1; fi`, []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"a"}],"spec":"s"}}`,
@@ -601,7 +601,7 @@ func TestReplyRoundAuthFailureIsNotAutoWait(t *testing.T) {
 // redacted summary carries the tail of the stderr — where a CLI's real
 // cause sits — never just its first 400 characters.
 func TestWaitSummaryKeepsTailRootCause(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := waitFixture(t)
 	base := headSHA(t, repo)
 	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"api","task":"implement"}]}}`,

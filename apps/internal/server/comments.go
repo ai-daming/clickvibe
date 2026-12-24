@@ -46,7 +46,7 @@ func (s *Server) Comment(ctx context.Context, project, id string, c p.Comment) e
 	}
 	defer unlock()
 	h := s.hosts[project]
-	if h == nil || id == "" || c.Role != "user" {
+	if h == nil || id == "" || c.Role != "user" || len(c.Options) > 0 || c.QuestionID != "" {
 		return errors.New("invalid issue comment")
 	}
 	if _, err := h.Get(ctx, id); err != nil {
@@ -66,7 +66,14 @@ func (s *Server) postComment(ctx context.Context, project, id string, c p.Commen
 		return err
 	}
 	if c.Role == "user" {
-		s.setQuestion(s.owner(project, id), "", "")
+		key := s.owner(project, id)
+		if c.QuestionID != "" {
+			// An option answer clears only the exact question it answered,
+			// never a later question.
+			s.setQuestion(key, c.QuestionID, "")
+		} else {
+			s.setQuestion(key, "", "")
+		}
 	}
 	return nil
 }
@@ -81,7 +88,13 @@ func (s *Server) leadComment(ctx context.Context, key string, c p.Comment) error
 	if c.RequestID == "" || (c.Role != "" && c.Role != "lead") {
 		return errors.New("invalid Lead comment")
 	}
+	if c.QuestionID != "" || (len(c.Options) > 0 && !c.NeedsInput) {
+		return errors.New("invalid Lead comment: options belong only to a question and question identity stays its request_id")
+	}
 	msg := p.Comment{Role: "lead", Text: c.Text, RequestID: c.RequestID}
+	if c.NeedsInput && len(c.Options) > 0 {
+		msg.Options = slices.Clone(c.Options)
+	}
 	if err = s.postComment(ctx, j.Project.Name, j.Issue.ID, msg); err != nil {
 		return err
 	}
@@ -157,6 +170,15 @@ type notifySink struct {
 	deferred bool
 }
 
+// approvalSink is a channel registered for the receipt-carrying approval
+// notice (#783): its callback returns the protocol.NoticeReceipt the Server
+// settles the owed approval identifier on, and its send also exposes the
+// per-emit channel that carries that receipt once the callback returned.
+type approvalSink struct {
+	send     func(p.Item, p.Comment) (<-chan struct{}, <-chan p.NoticeReceipt)
+	deferred bool
+}
+
 // Deliver in order per channel. A slow connector must not delay execution,
 // hold the project lock over network I/O or cause an Issue write to repeat.
 func (s *Server) OnIssueMessage(notify func(p.Item, p.Comment)) {
@@ -196,6 +218,48 @@ func (s *Server) onIssueMessage(notify func(p.Item, p.Comment), deferred bool) {
 	s.notify = append(s.notify, notifySink{send: send, deferred: deferred})
 }
 
+// OnApprovalNotice registers a channel that receives the approval notice a
+// candidate entering Hold "approval" owes (#783) and reports its delivery
+// outcome: the callback returns the protocol.NoticeReceipt the Server
+// settles the persisted approval identifier on — confirmed settles and
+// clears the identifier, not_sent or unknown keep it armed so a later
+// reconciliation replays the very same identifier and the channel's own
+// dedup on it never doubles the card or the @ round. The callback performs
+// channel network I/O, so the registration is always a deferred sink: the
+// callback stays asynchronous and outside every lock, and the settlement
+// never waits for it synchronously — approval notices are also never routed
+// through the ordinary emit, so a channel registered for both receives each
+// notice exactly once.
+func (s *Server) OnApprovalNotice(notify func(p.Item, p.Comment) p.NoticeReceipt) {
+	s.onApprovalNotice(notify, true)
+}
+
+func (s *Server) onApprovalNotice(notify func(p.Item, p.Comment) p.NoticeReceipt, deferred bool) {
+	s.notifyMu.Lock()
+	defer s.notifyMu.Unlock()
+	var last chan struct{}
+	send := func(it p.Item, c p.Comment) (<-chan struct{}, <-chan p.NoticeReceipt) {
+		// Same serialization and out-of-lock delivery as the plain sinks;
+		// the receipt travels on its own buffered channel the caller reads
+		// only after the callback's completion channel closed.
+		s.notifyMu.Lock()
+		prev := last
+		done := make(chan struct{})
+		rc := make(chan p.NoticeReceipt, 1)
+		last = done
+		s.notifyMu.Unlock()
+		go func() {
+			defer close(done)
+			if prev != nil {
+				<-prev
+			}
+			rc <- notify(it, c)
+		}()
+		return done, rc
+	}
+	s.approval = append(s.approval, approvalSink{send: send, deferred: deferred})
+}
+
 func (s *Server) emitAck(it p.Item, c p.Comment) ([]<-chan struct{}, bool) {
 	s.notifyMu.Lock()
 	senders := append([]notifySink{}, s.notify...)
@@ -207,6 +271,27 @@ func (s *Server) emitAck(it p.Item, c p.Comment) ([]<-chan struct{}, bool) {
 		deferred = deferred || sink.deferred
 	}
 	return done, deferred
+}
+
+// emitApprovalAck books the approval notice on the receipt-carrying approval
+// channels only (#783): a channel that registers OnApprovalNotice receives
+// the notice exactly once — never also through the ordinary emit — so the
+// topic never sees a double send. Each booking returns the completion
+// channel plus the channel carrying the channel's NoticeReceipt.
+func (s *Server) emitApprovalAck(it p.Item, c p.Comment) ([]<-chan struct{}, []<-chan p.NoticeReceipt, bool) {
+	s.notifyMu.Lock()
+	approvals := append([]approvalSink{}, s.approval...)
+	s.notifyMu.Unlock()
+	done := make([]<-chan struct{}, 0, len(approvals))
+	var receipts []<-chan p.NoticeReceipt
+	deferred := false
+	for _, sink := range approvals {
+		d, rc := sink.send(it, c)
+		done = append(done, d)
+		receipts = append(receipts, rc)
+		deferred = deferred || sink.deferred
+	}
+	return done, receipts, deferred
 }
 
 func (s *Server) emit(it p.Item, c p.Comment) {

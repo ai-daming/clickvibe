@@ -28,3 +28,10 @@ func configureProcessGroup(cmd *exec.Cmd) {}
 // environment names are case-insensitive, so they compare upper-case while
 // the original name and value travel unchanged.
 func envKey(k string) string { return strings.ToUpper(k) }
+
+// diagArgvOf names the argv a launch's diagnostics cite. winproc rebuilds
+// cmd.Args with the launcher's private parameters, so the authorized argv
+// stands in and nothing internal reaches a diagnostic.
+func diagArgvOf(cmd *exec.Cmd, argv []string) []string {
+	return argv
+}
