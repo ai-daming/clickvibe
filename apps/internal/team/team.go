@@ -2422,12 +2422,17 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 		// when that complete formal round is already represented there, the
 		// handoff restates only what the history does not carry — why the
 		// round returned, the exact issue version it was judged against, the
-		// reviewed candidate and baseline, and the machine evidence bound to
-		// that candidate. A history that is missing or does not name this
-		// exact round keeps the full review, verified facts and round
-		// summary, so missing evidence is never rendered as verified.
+		// reviewed candidate and baseline, the machine evidence bound to
+		// that candidate, and the round's delivery summary, which no review
+		// record carries. A history that is missing or does not name this
+		// exact round — including diverging or missing verified facts —
+		// keeps the full review, verified facts and round summary, so
+		// missing evidence is never rendered as verified.
 		if handoffRoundInHistory(t.roundsFor(view), hand) {
-			fmt.Fprintf(&b, "Review, verified facts and round summary: the review history below carries them as the round judged on candidate %s at issue version %s.\n", short(hand.Head), short(hand.Digest))
+			fmt.Fprintf(&b, "Review and verified facts: the review history below carries them as the round judged on candidate %s at issue version %s.\n", short(hand.Head), short(hand.Digest))
+			if hand.Summary != "" {
+				fmt.Fprintf(&b, "Round summary: %s\n", hand.Summary)
+			}
 		} else {
 			fmt.Fprintf(&b, "Review: %s: %s\nVerified facts: %s\nRound summary: %s\n",
 				hand.Decision, hand.Message, hand.Evidence, hand.Summary)
