@@ -17,6 +17,9 @@ import (
 
 func TestWindowsServerIndexAndAtomicWrite(t *testing.T) {
 	s := &Server{root: t.TempDir(), now: time.Now}
+	if err := os.MkdirAll(filepath.Join(s.root, "tmp"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	dir := filepath.Join(s.root, "存储", "演示项目")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
