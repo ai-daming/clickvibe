@@ -129,6 +129,7 @@ const (
 )
 
 func TestReclaimFlowIntegrateAndResume(t *testing.T) {
+	parallelUnlessStandin(t)
 	for _, mode := range []string{"default", "selected"} {
 		t.Run(mode, func(t *testing.T) {
 			repo, bin, dir := progressTeamFixture(t)
@@ -212,6 +213,7 @@ sh regression.sh || exit 46`, a.Head, b.Head), []string{`{"name":"cv_done","argu
 }
 
 func TestReclaimFlowSecondMachineAfterAdoptAndWithdraw(t *testing.T) {
+	parallelUnlessStandin(t)
 	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	job := reclaimJob(repo, base)
@@ -366,6 +368,7 @@ func TestReclaimFlowSecondMachineAfterAdoptAndWithdraw(t *testing.T) {
 }
 
 func TestReclaimFlowIncompleteHandoffEvidence(t *testing.T) {
+	parallelUnlessStandin(t)
 	for _, mode := range []string{"missing", "old issue version"} {
 		t.Run(mode, func(t *testing.T) {
 			repo, bin, dir := progressTeamFixture(t)
@@ -407,6 +410,7 @@ func TestReclaimFlowIncompleteHandoffEvidence(t *testing.T) {
 }
 
 func TestReclaimFlowSameMemberRoundAndReply(t *testing.T) {
+	parallelUnlessStandin(t)
 	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	job := reclaimJob(repo, base)
@@ -496,6 +500,7 @@ func (s reclaimRejectingHandbackSink) Log(ctx context.Context, event p.Event) er
 }
 
 func TestReclaimFlowHandbackWriteFailure(t *testing.T) {
+	parallelUnlessStandin(t)
 	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	job := reclaimJob(repo, base)
@@ -546,6 +551,7 @@ func TestReclaimFlowHandbackWriteFailure(t *testing.T) {
 // Both claims use the Team tools. The second claim's summaries model the
 // Server projection of the first claim's observed assign and done records.
 func TestReclaimFlowContinuedHandback(t *testing.T) {
+	parallelUnlessStandin(t)
 	for _, mode := range []string{"handback", "adoption", "changed digest", "verify without edit", "second round", "withdraw successor",
 		"full handed-back source", "full draft without adoption evidence", "full draft with adoption evidence"} {
 		t.Run(mode, func(t *testing.T) {

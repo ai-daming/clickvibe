@@ -25,7 +25,7 @@ func TestWaitSummarySchedulesCheckNotExecution(t *testing.T) {
 	sink := &memSink{repo: repo}
 	sink.issueErr = &sinkTransientErr{msg: sinkCause}
 	models := protocol.Models{Lead: lead, Worker: []string{"true"}, Reviewer: []string{"true"}, TimeoutSeconds: 30}
-	res, err := Run(context.Background(), j, models, dir, sink)
+	res, err := Run(context.Background(), j, models, dir, sink, fastReadRetry(2))
 	if err != nil {
 		t.Fatalf("the run must end with the auto-wait result, not a failure: %v", err)
 	}

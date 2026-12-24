@@ -11,9 +11,10 @@ import (
 )
 
 func TestIdleHandoffBoundary(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"receipt", "silent"} {
 		t.Run(mode, func(t *testing.T) {
-			repo, bin, dir := parallelFixture(t)
+			repo, bin, dir := serialFixture(t)
 			job := baseJob(repo)
 			job.Base = headSHA(t, repo)
 			job.Branch = "clickvibe/receipt"

@@ -13,12 +13,13 @@ import (
 // The first process has handed off its verification but cannot exit until
 // the Lead has submitted a new request (#627). One slot, no timing guesses.
 func TestWorkerSealedFollowup(t *testing.T) {
+	t.Parallel()
 	for name, request := range map[string]string{
 		"assign": `{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"PATCH-627"}]}}`,
 		"talk":   `{"name":"cv_talk","arguments":{"to":"w","message":"PATCH-627"}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			repo, bin, dir := parallelFixture(t)
+			repo, bin, dir := serialFixture(t)
 			job := baseJob(repo)
 			job.Base = headSHA(t, repo)
 			job.Branch = "clickvibe/late"
@@ -53,7 +54,7 @@ if [ "$n" = 3 ]; then touch %q/release; fi`, mark, mark), []string{
 }
 
 func TestUnintegratedWorkBlocksNoChanges(t *testing.T) {
-	useSandboxStandinIfNestedDenied(t)
+	parallelSyncTest(t)
 	repo, bin, dir := serialFixture(t)
 	job := baseJob(repo)
 	job.Base = headSHA(t, repo)

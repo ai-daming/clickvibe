@@ -188,8 +188,9 @@ func TestWorkerFallbackAndSharedCooldown(t *testing.T) {
 }
 
 func TestBillingFailoverAndNoFallback(t *testing.T) {
+	t.Parallel()
 	t.Run("with_fallback", func(t *testing.T) {
-		repo, bin, dir := parallelFixture(t)
+		repo, bin, dir := serialFixture(t)
 		lead := append(failingModelScript(t, bin, "lead-billing", "error: insufficient_quota", 1), "--provider", "openai")
 		leadFB := fakeModelIn(t, bin, "lead-fb", "", []string{
 			`{"name":"cv_no_changes","arguments":{"summary":"recovered via billing fallback"}}`,
@@ -215,7 +216,7 @@ func TestBillingFailoverAndNoFallback(t *testing.T) {
 	})
 
 	t.Run("without_fallback", func(t *testing.T) {
-		repo, bin, dir := parallelFixture(t)
+		repo, bin, dir := serialFixture(t)
 		lead := append(failingModelScript(t, bin, "lead-billing-only", "error: insufficient_quota", 1), "--provider", "openai")
 		models := protocol.Models{
 			Lead:           lead,
@@ -291,8 +292,9 @@ func TestAllModelsCooledReturnsWaitWithEarliestRetryAt(t *testing.T) {
 }
 
 func TestLeadAndReviewerFallbacksOn429(t *testing.T) {
+	t.Parallel()
 	t.Run("lead_fallback", func(t *testing.T) {
-		repo, bin, dir := parallelFixture(t)
+		repo, bin, dir := serialFixture(t)
 		primaryLead := append(failingModelScript(t, bin, "lead-429", zhipu1308Msg(time.Now().Add(time.Hour)), 1), "--model", "glm-5.3")
 		fallbackLead := fakeModelIn(t, bin, "lead-ok", "", []string{
 			`{"name":"cv_no_changes","arguments":{"summary":"lead fallback ok"}}`,
@@ -322,7 +324,7 @@ func TestLeadAndReviewerFallbacksOn429(t *testing.T) {
 	})
 
 	t.Run("reviewer_fallback", func(t *testing.T) {
-		repo, bin, dir := parallelFixture(t)
+		repo, bin, dir := serialFixture(t)
 		primaryRev := append(failingModelScript(t, bin, "rev-429", zhipu1308Msg(time.Now().Add(time.Hour)), 1), "--model", "glm-5.3")
 		fallbackRev := fakeModelIn(t, bin, "rev-ok", "", []string{
 			`{"name":"cv_approve","arguments":{"summary":"approved via reviewer fallback"}}`,

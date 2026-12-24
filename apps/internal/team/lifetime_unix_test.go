@@ -18,7 +18,7 @@ import (
 )
 
 func TestTimeoutCancelsModelProcessAndDescendants(t *testing.T) {
-	useSandboxStandinIfNestedDenied(t)
+	parallelUnlessStandin(t)
 	repo, bin, dir := launchFixture(t)
 	base := headSHA(t, repo)
 	lead := fakeModelIn(t, bin, "lead", "", []string{
@@ -46,7 +46,7 @@ wait
 	sink := &memSink{repo: repo}
 	// Both roles share the round timeout. Allow time for the Lead's script
 	// and MCP call under load while the worker sleeps past the entire test.
-	const roundTimeoutSeconds = 10
+	const roundTimeoutSeconds = 5
 	models := protocol.Models{Lead: lead, Worker: []string{hang}, TimeoutSeconds: roundTimeoutSeconds}
 	job := baseJob(repo)
 	job.Base = base

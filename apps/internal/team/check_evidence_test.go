@@ -18,7 +18,6 @@ import (
 func checkEvidenceFixture(t *testing.T) (*team, *memSink, *durableJournal, string) {
 	t.Helper()
 	root := t.TempDir()
-	t.Setenv("GOCACHE", t.TempDir())
 	repo := initRepoIn(t, root)
 	sink := &memSink{repo: repo}
 	tm := &team{
@@ -79,6 +78,7 @@ func checkEvidenceReport(t *testing.T, body []byte) checkReport {
 }
 
 func TestCheckEvidenceFailedLongStreamsExitDurationReport(t *testing.T) {
+	t.Parallel()
 	tm, sink, journal, repo := checkEvidenceFixture(t)
 	base := headSHA(t, repo)
 	if err := os.WriteFile(filepath.Join(repo, "dirty.txt"), []byte("dirty\n"), 0o644); err != nil {
@@ -168,6 +168,7 @@ exit 7`
 }
 
 func TestCheckEvidenceSuccessfulLongStderrPreserved(t *testing.T) {
+	t.Parallel()
 	tm, sink, journal, repo := checkEvidenceFixture(t)
 	base := headSHA(t, repo)
 	script := `printf 'OK-HEAD\n'
@@ -220,6 +221,7 @@ type checkRunResult struct {
 }
 
 func TestCheckEvidenceTimeoutStreamsLiveAndNeverReruns(t *testing.T) {
+	t.Parallel()
 	tm, sink, journal, repo := checkEvidenceFixture(t)
 	base := headSHA(t, repo)
 	ident := checkEvidenceIdent(4)
@@ -306,6 +308,7 @@ sleep 30`
 }
 
 func TestCheckEvidenceCancellationStreamsAndClassifiesCancelled(t *testing.T) {
+	t.Parallel()
 	tm, sink, journal, repo := checkEvidenceFixture(t)
 	base := headSHA(t, repo)
 	ident := checkEvidenceIdent(5)
@@ -361,6 +364,7 @@ sleep 30`
 }
 
 func TestCheckEvidenceStartFailureHasNoExitStatus(t *testing.T) {
+	t.Parallel()
 	tm, sink, journal, _ := checkEvidenceFixture(t)
 	missingWT := filepath.Join(tm.dir, "missing-wt")
 	ident := checkEvidenceIdent(6)
@@ -404,6 +408,7 @@ type checkDropRecordJournal struct{ EvidenceJournal }
 func (checkDropRecordJournal) EvidenceRecord(EvidenceRecord) {}
 
 func TestCheckEvidenceCrashSalvageWithoutRerun(t *testing.T) {
+	t.Parallel()
 	tm, sink, journal, repo := checkEvidenceFixture(t)
 	base := headSHA(t, repo)
 	ident := checkEvidenceIdent(7)
@@ -497,6 +502,7 @@ func (j checkFailFragmentJournal) EvidenceFragment(id EvidenceIdent, rel string,
 }
 
 func TestCheckEvidenceFragmentFailureIsNamedGapNotResultChange(t *testing.T) {
+	t.Parallel()
 	tm, sink, journal, repo := checkEvidenceFixture(t)
 	base := headSHA(t, repo)
 	ident := checkEvidenceIdent(8)
@@ -532,6 +538,7 @@ exit 0`
 }
 
 func TestCheckEvidenceMatchesRunCheckReturn(t *testing.T) {
+	t.Parallel()
 	tm, _, _, repo := checkEvidenceFixture(t)
 	for _, argv := range [][]string{
 		{"sh", "-c", "printf 'parity out\n'; exit 0"},
@@ -557,6 +564,7 @@ func TestCheckEvidenceMatchesRunCheckReturn(t *testing.T) {
 // run's own journal, one per-check sequence, and returns and failure wording
 // exactly as before.
 func TestCheckEvidenceFormalEntryArchives(t *testing.T) {
+	t.Parallel()
 	tm, sink, _, repo := checkEvidenceFixture(t)
 	base := headSHA(t, repo)
 	tm.base = base

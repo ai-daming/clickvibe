@@ -57,9 +57,11 @@ func stagedScript(t *testing.T, bin, data, rounds string) []string {
 	}
 	sh := fmt.Sprintf(`#!/bin/sh
 d=%q
-n=$(cat "$d/n" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$d/n"
+n=0
+if [ -f "$d/n" ]; then read -r n < "$d/n" || n=0; fi
+n=$((n+1)); echo "$n" > "$d/n"
 cat > "$d/in-$n.md"
-call() { id=$(cat "$d/req" 2>/dev/null || echo 0); id=$((id+1)); echo "$id" > "$d/req"; resp=$(curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" "$CLICKVIBE_MCP") || exit 23; case $resp in *'"isError":true'*) printf '%%s\n' "$resp" >&2; exit 26 ;; esac; }
+call() { id=0; if [ -f "$d/req" ]; then read -r id < "$d/req" || id=0; fi; id=$((id+1)); echo "$id" > "$d/req"; resp=$(curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" "$CLICKVIBE_MCP") || exit 23; case $resp in *'"isError":true'*) printf '%%s\n' "$resp" >&2; exit 26 ;; esac; }
 case $n in
 %s
 *) echo "unexpected round $n" >&2; exit 13 ;;

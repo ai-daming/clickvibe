@@ -78,11 +78,18 @@ func fakeModelIn(t *testing.T, bin, name, pre string, lines []string) []string {
 	os.WriteFile(data, []byte(strings.Join(lines, "\n")+"\n"), 0o644)
 	sh := fmt.Sprintf(`#!/bin/sh
 d=%q
-n=$(cat "$d.n" 2>/dev/null || echo 0); n=$((n+1))
+n=0
+if [ -f "$d.n" ]; then read -r n < "$d.n" || n=0; fi
+n=$((n+1))
 echo "$n" > "$d.n" || { echo "fake model: cannot write $d.n" >&2; exit 21; }
 cat > "$d.in-$n.md" || { echo "fake model: cannot save stdin $d.in-$n.md" >&2; exit 21; }
 %s
-params=$(sed -n "${n}p" %q)
+params=""
+i=0
+while IFS= read -r line || [ -n "$line" ]; do
+  i=$((i+1))
+  if [ "$i" = "$n" ]; then params=$line; break; fi
+done < %q
 if [ -n "$params" ]; then
   curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":'"$params"'}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 fi
@@ -790,11 +797,7 @@ func commitTree(t *testing.T, repo, parent, msg string) string {
 }
 
 func TestLongAgentDiscussion(t *testing.T) {
-	// Same fixture as parallelFixture but without t.Parallel: with ~66
-	// sequential rounds the test is long enough that simultaneous fixture
-	// launches from parallel tests distort its scheduling, so it runs
-	// serially against the original 45s guard.
-	t.Setenv("GOCACHE", t.TempDir())
+	t.Parallel()
 	bin, dir := newFixtureDir(t)
 	repo := initRepoIn(t, t.TempDir())
 	// Keep discussing past the old per-role and per-member caps.
@@ -816,9 +819,8 @@ func TestLongAgentDiscussion(t *testing.T) {
 		`{"name":"cv_wait","arguments":{"summary":"hold again"}}`,
 		`{"name":"cv_approve","arguments":{"summary":"ok"}}`))
 	sink := &feedbackSink{memSink: &memSink{repo: repo}}
-	// 45s outer guard: the run stays serial and isolated (no t.Parallel
-	// above), so slow scheduling from simultaneous fixture launches does not
-	// eat into this budget; a genuinely stuck run still ends.
+	// 45s outer guard: each test owns an isolated fixture, so a genuinely
+	// stuck run still ends without waiting out the package timeout.
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	job := baseJob(repo)

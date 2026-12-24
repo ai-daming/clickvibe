@@ -23,6 +23,7 @@ import (
 )
 
 func TestUsageFactsFirstAttemptHasNoSwitchFields(t *testing.T) {
+	t.Parallel()
 	fixture := strings.Join([]string{
 		`{"type":"session","version":3,"id":"sess-pi","timestamp":"2026-12-22T00:00:00.000Z","cwd":"/work"}`,
 		`{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-12-22T00:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"working"}],"provider":"zai","model":"glm-test","usage":{"input":12,"output":3},"stopReason":"stop","responseId":"resp_1"}}`,
@@ -44,6 +45,7 @@ func TestUsageFactsFirstAttemptHasNoSwitchFields(t *testing.T) {
 }
 
 func TestUsageFactsFallbackAttemptCarriesSwitch(t *testing.T) {
+	t.Parallel()
 	fixture := strings.Join([]string{
 		`{"type":"session","version":3,"id":"sess-pi","timestamp":"2026-12-22T00:00:00.000Z","cwd":"/work"}`,
 		`{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-12-22T00:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"working"}],"provider":"zai","model":"glm-fallback","usage":{"input":7,"output":2},"stopReason":"stop","responseId":"resp_fb"}}`,
@@ -75,6 +77,7 @@ func TestUsageFactsFallbackAttemptCarriesSwitch(t *testing.T) {
 }
 
 func TestJournalSpoolNativeSetsAttemptAndSwitch(t *testing.T) {
+	t.Parallel()
 	tm, _, _ := journalTeam(t)
 	state, _ := fakeState(t, "pi")
 	j := &durableJournal{t: tm}
@@ -101,8 +104,8 @@ func TestJournalSpoolNativeSetsAttemptAndSwitch(t *testing.T) {
 // failed provider/model and the bounded switch cause — read back through
 // the same summary event and original store the Server reads.
 func TestWorkerFallbackSwitchUsageRecord(t *testing.T) {
-	bin := t.TempDir()
-	t.Setenv("GOCACHE", bin)
+	t.Parallel()
+	bin, _ := newFixtureDir(t)
 	repo := initRepoIn(t, t.TempDir())
 	runtimeDir := t.TempDir()
 

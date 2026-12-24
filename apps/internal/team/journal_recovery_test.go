@@ -27,6 +27,7 @@ import (
 // the pre-exec source association. Recovery salvages all of it, native
 // session files included, byte-exact, without re-running the CLI.
 func TestJournalFragmentSpoolAndSourceSalvage(t *testing.T) {
+	t.Parallel()
 	tm, sink, dir := journalTeam(t)
 	j := &durableJournal{t: tm}
 	state, body := fakeState(t, "codex")
@@ -105,6 +106,7 @@ func TestJournalFragmentSpoolAndSourceSalvage(t *testing.T) {
 // error) cannot be attributed: it is kept with an explicit note and never
 // panics on the missing error.
 func TestJournalSalvageEmptyMemberKeepsSpool(t *testing.T) {
+	t.Parallel()
 	tm, sink, dir := journalTeam(t)
 	sp := filepath.Join(dir, protocol.JournalRoot, dirName(ident(13, 1)))
 	if err := os.MkdirAll(filepath.Join(sp, "bodies"), 0o700); err != nil {
@@ -131,6 +133,7 @@ func TestJournalSalvageEmptyMemberKeepsSpool(t *testing.T) {
 // A recorded source that no longer exists is an honest named gap, not a
 // silent hole in the interrupted summary.
 func TestJournalSourceGoneRecordedAsGap(t *testing.T) {
+	t.Parallel()
 	tm, sink, _ := journalTeam(t)
 	j := &durableJournal{t: tm}
 	state, _ := fakeState(t, "pi")

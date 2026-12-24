@@ -87,10 +87,12 @@ func (s *reviewConversationSink) Comment(_ context.Context, c p.Comment) error {
 }
 
 func TestLeadAnswersTwoMessagesWhileReviewerIsStillRunning(t *testing.T) {
+	parallelUnlessStandin(t)
 	testReviewConversation(t, 0, false)
 }
 
 func TestReviewConversationResumesAfterTwoUnconfirmedWrites(t *testing.T) {
+	parallelUnlessStandin(t)
 	t.Run("both writes failed", func(t *testing.T) {
 		testReviewConversation(t, 2, false)
 	})
@@ -101,7 +103,6 @@ func TestReviewConversationResumesAfterTwoUnconfirmedWrites(t *testing.T) {
 
 func testReviewConversation(t *testing.T, failWrites int, storeSecond bool) {
 	t.Helper()
-	useSandboxStandinIfNestedDenied(t)
 	repo, bin, dir := launchFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
@@ -243,6 +244,9 @@ func (s *reviewRecoverySink) Comment(ctx context.Context, c p.Comment) error {
 				return errors.New("the unconfirmed attempt was logged as posted")
 			}
 		}
+		// Deliver the late requirement only after the closing reconciliation:
+		// the review dialogue has stopped, so the next formal Lead turn owns it.
+		s.comments = append(s.comments, p.Comment{ID: "end", Role: "user", Text: "发布前请补一个说明文件"})
 		return nil
 	default:
 		s.mu.Unlock()
@@ -257,7 +261,6 @@ func (s *reviewRecoverySink) RecordReview(ctx context.Context, r p.Review) error
 	if r.Round == 1 {
 		s.mu.Lock()
 		s.finished = true
-		s.comments = append(s.comments, p.Comment{ID: "end", Role: "user", Text: "发布前请补一个说明文件"})
 		if s.concluded != nil {
 			select {
 			case <-s.concluded:
@@ -271,7 +274,7 @@ func (s *reviewRecoverySink) RecordReview(ctx context.Context, r p.Review) error
 }
 
 func TestReviewConversationRecoversAndChecksReworkAndLateFeedback(t *testing.T) {
-	useSandboxStandinIfNestedDenied(t)
+	parallelUnlessStandin(t)
 	repo, bin, dir := launchFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)

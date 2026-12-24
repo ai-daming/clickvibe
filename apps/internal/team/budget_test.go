@@ -147,7 +147,7 @@ func TestBudgetExcludesRealHumanWait(t *testing.T) {
 	models := p.Models{Lead: lead, TimeoutSeconds: 30, MaxRunSeconds: 6}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	_, err := Run(ctx, j, models, dir, sink)
+	_, err := Run(ctx, j, models, dir, sink, withCommentPollForTest(100*time.Millisecond))
 	// The run must continue past the wait into the next turn, and stop at
 	// the sink's designed cancel after the second question.
 	if !errors.Is(err, context.Canceled) {

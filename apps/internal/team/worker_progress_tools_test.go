@@ -35,10 +35,8 @@ type workerProgressToolsFixture struct {
 func newWorkerProgressToolsFixture(t *testing.T, withJournal bool) *workerProgressToolsFixture {
 	t.Helper()
 	if !useSandboxStandinIfNestedDenied(t) {
-		// Keep the serial fixture style of the progress tests: the sandbox
-		// stand-in replaces a package global, so no t.Parallel here.
+		t.Parallel()
 	}
-	t.Setenv("GOCACHE", t.TempDir())
 	repo := initRepoIn(t, t.TempDir())
 	base := headSHA(t, repo)
 	progress := &progressSink{memSink: &memSink{repo: repo, artifactRoot: t.TempDir()}}

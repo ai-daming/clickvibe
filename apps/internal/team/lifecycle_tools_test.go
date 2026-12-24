@@ -71,6 +71,7 @@ func summaryBody(t *testing.T, tm *team, js protocol.JournalSummary, rel string)
 // two tool records, each with its own per-member sequence; the message text
 // and the target read back byte-exact.
 func TestTalkEvidencePairsPerInvocation(t *testing.T) {
+	t.Parallel()
 	tm, sink, _ := evidenceTeam(t)
 	me := tm.members["api"]
 	sess := newSession(context.Background(), tm, me, false)
@@ -127,6 +128,7 @@ func TestTalkEvidencePairsPerInvocation(t *testing.T) {
 // A message refused for a withdrawn member is "undelivered" with its
 // cause — never a delivered record, never a silent loss.
 func TestUndeliveredMessageEvidence(t *testing.T) {
+	t.Parallel()
 	tm, sink, _ := evidenceTeam(t)
 	tm.members["lead"].stopped = true // withdrawn: its inbox stays closed
 	me := tm.members["api"]
@@ -152,6 +154,7 @@ func TestUndeliveredMessageEvidence(t *testing.T) {
 // A member's drained cv_inbox closes one received record per message, each
 // with its own sequence, with sender and text readable back.
 func TestReceivedMessageEvidence(t *testing.T) {
+	t.Parallel()
 	tm, sink, _ := evidenceTeam(t)
 	me := tm.members["api"]
 	tm.inbox["api"] = []msg{{From: "lead", Text: "first"}, {From: "lead", Text: "first"}} // duplicate texts
@@ -180,6 +183,7 @@ func TestReceivedMessageEvidence(t *testing.T) {
 // roster, a withdrawal request and a wait each keep their action and
 // arguments readable, each under its own sequence.
 func TestHandoffLifecycleEvidence(t *testing.T) {
+	t.Parallel()
 	tm, sink, _ := evidenceTeam(t)
 	lead := tm.members["lead"]
 
@@ -337,6 +341,7 @@ func TestExecToolEvidenceFailureDualStreams(t *testing.T) {
 // the cut: the streamed stdout survives in the archive, the report names
 // the interruption and its gap, and the record is never marked successful.
 func TestExecToolEvidenceInterruptKeepsCapturedStreams(t *testing.T) {
+	t.Parallel()
 	tm, sink, _ := evidenceTeam(t)
 	tm.models.ShellFallback = []string{"bash"}
 	me := tm.members["api"]
@@ -395,6 +400,7 @@ func TestExecToolEvidenceInterruptKeepsCapturedStreams(t *testing.T) {
 // version — commit and dirty state, read while the member's workspace is
 // still alive — before the command runs.
 func TestExecToolEvidencePreExecVersion(t *testing.T) {
+	t.Parallel()
 	tm, sink, _ := evidenceTeam(t)
 	tm.models.ShellFallback = []string{"bash"}
 	me := tm.members["api"]
@@ -436,6 +442,7 @@ func TestExecToolEvidencePreExecVersion(t *testing.T) {
 // the streamed stdout.raw holds the full output, the bounded reply keeps
 // only head and tail.
 func TestExecToolEvidenceLongOutputMiddleCheckable(t *testing.T) {
+	t.Parallel()
 	tm, sink, _ := evidenceTeam(t)
 	tm.models.ShellFallback = []string{"bash"}
 	me := tm.members["api"]
@@ -479,6 +486,7 @@ func TestEvidenceBodyKeepsHeadAndTail(t *testing.T) {
 // A lifecycle or message body never carries the claim-scoped absolute path:
 // its directory name is the claim credential.
 func TestEvidenceBodyScrubsClaimPath(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	tt := &team{dir: dir}
 	body, _ := tt.evidenceBody("worked in " + filepath.Join(dir, "wt", "api") + " on the fix")
@@ -495,6 +503,7 @@ func TestEvidenceBodyScrubsClaimPath(t *testing.T) {
 // are all replaced — also inside a JSON-encoded string, where an encoder may
 // escape each slash as \/ or a unicode escape.
 func TestEvidenceBodyScrubsClaimKeyRealpathAndJSONEscapes(t *testing.T) {
+	t.Parallel()
 	tmp := t.TempDir()
 	key := strings.Repeat("ab", 24) // 48-hex claim key, like production
 	real := filepath.Join(tmp, "real", key)
@@ -639,7 +648,7 @@ func TestLifecycleWithdrawalWhileRunning(t *testing.T) {
 	// lead, waking it so the stop turn runs, while the second turn's sleep
 	// keeps the session live: the withdrawal lands while running and the
 	// cv_done line is never reached.
-	worker := fakeModelIn(t, bin, "worker", `sleep 15`, []string{
+	worker := fakeModelIn(t, bin, "worker", `if [ "$n" = 1 ]; then sleep 1; else sleep 15; fi`, []string{
 		`{"name":"cv_talk","arguments":{"to":"lead","message":"still working"}}`,
 		`{"name":"cv_done","arguments":{"summary":"unreachable"}}`,
 	})

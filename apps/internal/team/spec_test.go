@@ -13,9 +13,10 @@ import (
 // the review is refused until a fresh plan is recorded, and only that fresh
 // plan is persisted and delivered.
 func TestSupersededSpecKeepsContextButRequiresFreshSpec(t *testing.T) {
+	t.Parallel()
 	for _, digest := range []string{"digest-old", ""} {
 		t.Run("digest="+digest, func(t *testing.T) {
-			repo, bin, dir := parallelFixture(t)
+			repo, bin, dir := serialFixture(t)
 			j := baseJob(repo)
 			j.Base = headSHA(t, repo)
 			j.Branch = "clickvibe/superseded"

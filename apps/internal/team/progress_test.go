@@ -17,6 +17,9 @@ import (
 )
 
 // Progress tests run controlled fake models through the Team entry point.
+// The fixture itself is isolated and does not call t.Parallel so a parent
+// test can mark itself parallel and run its subtests serially without
+// nested parallel slots; direct callers mark themselves parallel.
 func progressTeamFixture(t *testing.T) (repo, bin, dir string) {
 	t.Helper()
 	useSandboxStandinIfNestedDenied(t)
@@ -147,6 +150,7 @@ func progressRefFor(t *testing.T, id string) string {
 }
 
 func TestProgressSavedOnExplicitIntegrateBeforeExitFailure(t *testing.T) {
+	parallelUnlessStandin(t)
 	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	job := baseJob(repo)
@@ -196,6 +200,7 @@ func TestProgressSavedOnExplicitIntegrateBeforeExitFailure(t *testing.T) {
 }
 
 func TestProgressSavedBeforeChecksAndReviewerAsync(t *testing.T) {
+	parallelUnlessStandin(t)
 	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	marker := filepath.Join(bin, "save-progress.marker")
@@ -278,6 +283,7 @@ func TestProgressSavedBeforeChecksAndReviewerAsync(t *testing.T) {
 }
 
 func TestProgressSavesAreSerialAndKeepLatest(t *testing.T) {
+	parallelUnlessStandin(t)
 	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	firstEntered := make(chan struct{})
@@ -390,6 +396,7 @@ esac`, []string{
 }
 
 func TestResumeFromProgressFirstDevelopmentHead(t *testing.T) {
+	parallelUnlessStandin(t)
 	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	savedCandidate := commitFiles(t, repo, base, "saved candidate", map[string]string{"feature.txt": "saved\n"})
@@ -451,6 +458,7 @@ func TestResumeFromProgressFirstDevelopmentHead(t *testing.T) {
 }
 
 func TestResumeFromProgressPreservesFormalHeadHistoryAndHandoff(t *testing.T) {
+	parallelUnlessStandin(t)
 	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	formalHead := commitFiles(t, repo, base, "formal PR head", map[string]string{"formal.txt": "formal\n"})
@@ -539,6 +547,7 @@ fi`, []string{
 }
 
 func TestResumeStartupConflictKeepsCandidateForWorker(t *testing.T) {
+	parallelUnlessStandin(t)
 	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	savedCandidate := commitFiles(t, repo, base, "saved candidate", map[string]string{
@@ -610,6 +619,7 @@ git add base.txt`, target), []string{
 }
 
 func TestProgressLoadFailureRefusesWithoutOverwrite(t *testing.T) {
+	parallelUnlessStandin(t)
 	const secret = "ghp_ProgressLoadSecret123"
 	t.Run("load error", func(t *testing.T) {
 		repo, bin, dir := progressTeamFixture(t)
@@ -698,6 +708,7 @@ func TestProgressLoadFailureRefusesWithoutOverwrite(t *testing.T) {
 }
 
 func TestProgressSaveFailurePreservesOriginalCauseAndRedacts(t *testing.T) {
+	parallelUnlessStandin(t)
 	const secret = "ghp_ProgressSaveSecret456"
 	t.Run("after integration failure", func(t *testing.T) {
 		repo, bin, dir := progressTeamFixture(t)
@@ -784,6 +795,7 @@ func TestProgressSaveFailurePreservesOriginalCauseAndRedacts(t *testing.T) {
 }
 
 func TestProgressEmptyAndFormalHeadRefreshDoNotSave(t *testing.T) {
+	parallelUnlessStandin(t)
 	t.Run("empty no_changes run", func(t *testing.T) {
 		repo, bin, dir := progressTeamFixture(t)
 		base := headSHA(t, repo)
@@ -1023,6 +1035,7 @@ func TestProgressFinalizeBoundsAndRevocation(t *testing.T) {
 }
 
 func TestResumeAfterInterruptedChecksContinuesFromSavedCandidate(t *testing.T) {
+	parallelUnlessStandin(t)
 	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	branch := "clickvibe/progress-roundtrip"
@@ -1149,6 +1162,7 @@ func (s *adoptFailSink) Log(ctx context.Context, ev p.Event) error {
 // and candidate event writes, so a failed event write cannot drop the
 // integrated candidate's progress and still names its own failure.
 func TestProgressSavedBeforeAdoptLogFailure(t *testing.T) {
+	parallelUnlessStandin(t)
 	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	job := baseJob(repo)
@@ -1190,6 +1204,7 @@ func TestProgressSavedBeforeAdoptLogFailure(t *testing.T) {
 // return, so the adopted candidate is saved even though no checks or
 // candidate review run.
 func TestProgressSavedOnObjectReviewWithAdoptedCode(t *testing.T) {
+	parallelUnlessStandin(t)
 	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	job := baseJob(repo)
@@ -1240,6 +1255,7 @@ func TestProgressSavedOnObjectReviewWithAdoptedCode(t *testing.T) {
 // adopted sources qualifies, so a resumed claim continues from the newest
 // candidate instead of reviving the revoked contribution.
 func TestProgressSavesTreeEqualCandidateWithAdoptedSources(t *testing.T) {
+	parallelUnlessStandin(t)
 	repo, _, _ := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	target := commitFiles(t, repo, base, "add feature", map[string]string{"feature.txt": "v1\n"})
@@ -1272,6 +1288,7 @@ func TestProgressSavesTreeEqualCandidateWithAdoptedSources(t *testing.T) {
 }
 
 func TestParallelProgressResumeStartsAtCodeAndKeepsPendingSources(t *testing.T) {
+	parallelUnlessStandin(t)
 	for _, mode := range []string{"first", "formal advance", "formal and saved diverge", "unresolved conflict", "no changes"} {
 		t.Run(mode, func(t *testing.T) {
 			repo, bin, dir := progressTeamFixture(t)
