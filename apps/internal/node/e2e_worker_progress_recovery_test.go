@@ -626,7 +626,10 @@ case "$n" in
 			t.Fatal("machine A did not stop after cancellation")
 		}
 	})
-	defer teardownA()
+	t.Cleanup(func() {
+		cancelA()
+		<-doneA
+	})
 
 	// ---- the durable boundary: the Server holds the committed work at a
 	// deterministic interruption point. The snapshot must record exactly

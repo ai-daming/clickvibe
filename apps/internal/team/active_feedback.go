@@ -20,6 +20,7 @@ type activeFeedback struct {
 	seen       map[string]string
 	revision   int
 	transcript string
+	digest     string // human-feedback digest of the latest observed comment thread
 }
 
 func (t *team) watchFeedback(ctx context.Context) *activeFeedback {
@@ -67,11 +68,13 @@ func (w *activeFeedback) observe(t *team, cs []protocol.Comment) {
 		updates = append(updates, msg{feedbackRevision: w.revision, From: "user",
 			Text: fmt.Sprintf("Feedback entry %d (new or edited): %s", i+1, c.Text)})
 	}
-	if len(updates) == 0 {
-		return
-	}
 	w.transcript = protocol.Transcript(cs)
 	t.mu.Lock()
+	w.digest = protocol.HumanFeedbackDigest(t.job.Issue.ID, cs)
+	if len(updates) == 0 {
+		t.mu.Unlock()
+		return
+	}
 	t.inbox["lead"] = append(t.inbox["lead"], updates...)
 	if m := t.members["lead"]; m != nil && m.mbActive != nil {
 		m.mbActive.ping()
@@ -117,6 +120,7 @@ func (w *activeFeedback) finish(t *team, out *operation, inbox, read []msg) erro
 	// leave the delivery transcript untouched until a formal decision.
 	t.mu.Lock()
 	t.seen = w.seen
+	t.feedbackHuman = w.digest
 	t.idleWaits = 0
 	if out.Action != "" {
 		t.job.Feedback = w.transcript
