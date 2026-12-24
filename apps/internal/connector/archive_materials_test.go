@@ -483,8 +483,8 @@ func TestMaterialReclaimSkipsForeignLinkedAndUnregistered(t *testing.T) {
 			t.Fatalf("%s 不得被回收: %v", p, err)
 		}
 	}
-	if info, err := os.Lstat(other); err != nil || info.Sys().(*syscall.Stat_t).Nlink != 2 {
-		t.Fatalf("硬链应保持 Nlink=2: %v", err)
+	if n := nlinkOf(t, other); n != 2 {
+		t.Fatalf("硬链应保持 Nlink=2，得到 %d", n)
 	}
 }
 
@@ -887,8 +887,8 @@ func TestWriteRetryNeverRemovesExistingTarget(t *testing.T) {
 	if b, rerr := os.ReadFile(outer); rerr != nil || string(b) != "keep" {
 		t.Fatalf("硬链目标不得被删除: %v", rerr)
 	}
-	if info, serr := os.Lstat(filepath.Join(mdir, id)); serr != nil || info.Sys().(*syscall.Stat_t).Nlink != 2 {
-		t.Fatalf("同名硬链不得被误删: %v", serr)
+	if n := nlinkOf(t, filepath.Join(mdir, id)); n != 2 {
+		t.Fatalf("同名硬链不得被误删，Nlink=%d", n)
 	}
 	// 普通外来同名文件同样保留。
 	e.mu.Lock()
@@ -1023,12 +1023,29 @@ func TestHardLinkedMaterialNotDownloadable(t *testing.T) {
 	if _, err := e.readFile(Attachment{ID: ids[0], Size: len(testPNG)}); err == nil {
 		t.Fatal("硬链材料不可下载")
 	}
+	// 归档读取在同一目录内的另一目录硬链目标下同样报告缺失；
+	// twin 在 DataDir 根而非 materials 目录，用实际登记 ID 验证。
+	data, missing, aerr := e.readMaterialForArchive(ids[0], int64(len(testPNG)))
+	if aerr != nil {
+		t.Fatalf("硬链归档读取不得报瞬时错误: %v", aerr)
+	}
+	if !missing || len(data) != 0 {
+		t.Fatalf("硬链材料归档应报告缺失: missing=%v len=%d", missing, len(data))
+	}
 	if err := os.Remove(other); err != nil {
 		t.Fatal(err)
 	}
 	b, err := e.readFile(Attachment{ID: ids[0], Size: len(testPNG)})
 	if err != nil || !bytes.Equal(b, testPNG) {
 		t.Fatalf("解除硬链后应可读取: %v", err)
+	}
+	// 解除硬链后同一实际 ID 可正常归档原始字节。
+	data, missing, aerr = e.readMaterialForArchive(ids[0], int64(len(testPNG)))
+	if aerr != nil || missing {
+		t.Fatalf("解除硬链后应可归档: err=%v missing=%v", aerr, missing)
+	}
+	if !bytes.Equal(data, testPNG) {
+		t.Fatalf("归档字节与原始材料不符: %d 字节", len(data))
 	}
 }
 

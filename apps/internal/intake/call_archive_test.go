@@ -1132,7 +1132,7 @@ func TestFinalizeWithFinishingToolCallbacks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { unmarkSpoolActive(c.dir) })
+	t.Cleanup(func() { _ = c.release() })
 	handler := observeTools(modeltools.Handler{
 		Call: func(_, _ string, _ json.RawMessage) modeltools.Result {
 			return modeltools.Reply("callback result", nil)

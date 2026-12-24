@@ -6,7 +6,6 @@ import (
 	"os"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -16,8 +15,8 @@ const storagePressureAction = "保留在途和待补送数据，先查看可重�
 
 func (s *Server) observeStorageDataDisk(at time.Time) []storageFailureView {
 	scope := storageScopeRef{Source: "server"}
-	var fs syscall.Statfs_t
-	if err := syscall.Statfs(s.root, &fs); err != nil {
+	disk, err := readStorageDisk(s.root)
+	if err != nil {
 		kind := storageFailureCollectionFailed
 		if errors.Is(err, os.ErrPermission) {
 			kind = storageFailurePermissionDenied
@@ -25,10 +24,7 @@ func (s *Server) observeStorageDataDisk(at time.Time) []storageFailureView {
 		return []storageFailureView{{At: at, Scope: scope, Kind: kind,
 			Reason: "Server 数据盘空间和 inode 使用量不可读", SafeAction: "核对 Server 数据盘及访问权限"}}
 	}
-	return storageDiskFailures(at, scope, p.StorageDisk{
-		State: p.StorageMeasured, TotalBytes: uint64(fs.Blocks), FreeBytes: uint64(fs.Bavail),
-		InodesTotal: uint64(fs.Files), InodesFree: uint64(fs.Ffree),
-	})
+	return storageDiskFailures(at, scope, disk)
 }
 
 func storageDiskFailures(at time.Time, scope storageScopeRef, disk p.StorageDisk) []storageFailureView {

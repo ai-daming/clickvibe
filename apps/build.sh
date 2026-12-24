@@ -3,16 +3,10 @@ set -eu
 cd "$(dirname "$0")"
 dest=${1:-./dist}
 mkdir -p "$dest"
-# Windows pilot build (GOOS=windows): produce only the native Runner
-# binary as clickvibe-runner.exe. No frontend build is needed because the
-# Runner does not embed the Web Console. Other target systems keep the
-# original four artifacts and frontend behavior unchanged.
+names="clickvibe-runner clickvibe-server clickvibe-intake clickvibe-backup"
+suffix=
 if [ "${GOOS-}" = windows ]; then
-  names=clickvibe-runner
   suffix=.exe
-else
-  names="clickvibe-runner clickvibe-server clickvibe-intake clickvibe-backup"
-  suffix=
 fi
 # Build the Web Console frontend first: the server embeds web/embed/dist
 # via //go:embed, so the binaries below always ship the freshly built
@@ -22,7 +16,7 @@ fi
 # same run (CI pre-builds it before the parallel Go checks start): Vite
 # empties embed/dist while rebuilding, which would race a concurrent Go
 # compile of the embed package.
-if [ "${GOOS-}" != windows ] && [ "${CV_SKIP_WEB_BUILD-}" != 1 ]; then
+if [ "${CV_SKIP_WEB_BUILD-}" != 1 ]; then
   (
     cd web
     npm ci --no-fund --no-audit

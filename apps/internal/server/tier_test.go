@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -61,18 +60,6 @@ func tierPackFull(t *testing.T) (*Server, *fixture, string, []string, map[string
 		names = append(names, seg.File)
 	}
 	return s, f, j.Claim, names, map[string]string{"t1": d1, "t2": d2}
-}
-
-// tierDev returns the st_dev of a path, or 0 when unknown.
-func tierDev(path string) uint64 {
-	info, err := os.Stat(path)
-	if err != nil {
-		return 0
-	}
-	if s, ok := info.Sys().(*syscall.Stat_t); ok {
-		return uint64(s.Dev)
-	}
-	return 0
 }
 
 // tierCrossRoot creates a directory on a filesystem different from the

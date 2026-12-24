@@ -119,7 +119,11 @@ func TestNativeCaptureFactsForSupportedCLIs(t *testing.T) {
 
 func TestPrivateCLIWhitelistAndNoHostSecretCopied(t *testing.T) {
 	home := t.TempDir()
+	// Isolate the platform home resolution completely: ignore any ambient
+	// PI_CODING_AGENT_DIR and pin both HOME and USERPROFILE to the temp home.
+	t.Setenv("PI_CODING_AGENT_DIR", "")
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	agent := filepath.Join(home, ".pi", "agent")
 	if err := os.MkdirAll(agent, 0o700); err != nil {
 		t.Fatal(err)

@@ -21,6 +21,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 	"github.com/ai-daming/clickvibe/apps/internal/usage"
 )
 
@@ -34,7 +35,7 @@ func salvageCLIState(dir string, env *spoolEnvelope) (bool, error) {
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return false, nil
+		return false, err
 	}
 	var states []string
 	for _, e := range entries {
@@ -57,16 +58,19 @@ func salvageCLIState(dir string, env *spoolEnvelope) (bool, error) {
 			failed = true
 			continue
 		}
-		files, gaps := discoverNativeFiles(cli, state)
+		files, gaps, err := scanNativeFiles(cli, state)
+		if err != nil {
+			// Real I/O errors while inspecting the state directory are not
+			// honest gaps: keep the directory and retry later.
+			return false, err
+		}
 		archived, copyGaps := copyNativeFiles(dir, cli, files)
 		allGaps = append(allGaps, gaps...)
 		if len(copyGaps) > 0 {
-			// Fail-closed: keep the private CLI state directory for a
-			// later retry instead of deleting uncopied bytes.
-			appendMissingRecord(&env.Record, joinNativeGaps(copyGaps))
-			changed = true
-			failed = true
-			continue
+			// Fail-closed: keep the private CLI state directory for a later
+			// retry instead of appending a misleading permanent Missing or
+			// persisting an interrupted record with fabricated raw-output gaps.
+			return false, fmt.Errorf("native session copy incomplete: %s", joinNativeGaps(copyGaps))
 		}
 		if len(files) == 0 {
 			allGaps = append(allGaps, "the CLI produced no native session files")
@@ -142,6 +146,23 @@ func salvageCLIState(dir string, env *spoolEnvelope) (bool, error) {
 }
 
 func archiveSpoolEntry(ctx context.Context, sink archiveWriter, dir string) error {
+	// Every handoff path converges here, so this entry is the single
+	// place that claims the same non-blocking occupancy lock the round
+	// begin holds. A competitor keeps its directory completely untouched:
+	// no recovery, salvage, send or removal. The lock is held from here
+	// until the Server confirms the record or the attempt fails.
+	occ, err := occupySpool(dir)
+	if err != nil {
+		if errors.Is(err, tempwrite.ErrOccupied) {
+			return err
+		}
+		return fmt.Errorf("spool occupancy: %w", err)
+	}
+	defer func() {
+		if occ != nil {
+			_ = occ.Close()
+		}
+	}()
 	if err := recoverPendingSpool(dir); err != nil {
 		return fmt.Errorf("pending spool recovery failed: %w", err)
 	}
@@ -184,19 +205,20 @@ func archiveSpoolEntry(ctx context.Context, sink archiveWriter, dir string) erro
 			continue
 		}
 		local := filepath.Join(dir, "files", filepath.FromSlash(entry.Rel))
-		if err := verifySpoolFile(local, entry); err != nil {
-			// A local original disappeared or was damaged before handoff:
-			// do not fabricate a digest reference without bytes. Mark the
-			// gap honestly and keep every surviving fact.
-			appendMissingRecord(&env.Record, "native session original missing before archive: "+strings.TrimPrefix(entry.Rel, "native/"))
-			recordChanged = true
-			continue
-		}
-		f, err := os.Open(local)
+		f, err := openVerifiedSpoolFile(local, entry)
 		if err != nil {
-			appendMissingRecord(&env.Record, "native session original unreadable before archive: "+strings.TrimPrefix(entry.Rel, "native/"))
-			recordChanged = true
-			continue
+			if errors.Is(err, errSpoolOriginalMissing) {
+				// A local original disappeared or was damaged beyond recovery
+				// before handoff: do not fabricate a digest reference without
+				// bytes. Mark the gap honestly and keep every surviving fact.
+				appendMissingRecord(&env.Record, "native session original missing before archive: "+strings.TrimPrefix(entry.Rel, "native/"))
+				recordChanged = true
+				continue
+			}
+			// Any other failure (sharing violation, permission, read, stat,
+			// seek) is transient or diagnosable: keep the spool so a later
+			// retry can succeed once the holder releases the file.
+			return err
 		}
 		origRel := strings.TrimPrefix(entry.Rel, "native/")
 		key := fmt.Sprintf("call:%s:native:%s", env.Record.Key, strings.ReplaceAll(origRel, "/", ":"))
@@ -227,13 +249,19 @@ func archiveSpoolEntry(ctx context.Context, sink archiveWriter, dir string) erro
 	if err := sink.Archive(ctx, env.Record); err != nil {
 		return err
 	}
-	// The Server confirmed the complete record; remove the local spool copy
-	// and any sidecar left by an interrupted local persistence attempt.
-	if err := os.RemoveAll(dir); err != nil {
+	// The Server confirmed the complete record. Windows cannot remove a
+	// directory that holds an open lock file, so the confirmed primary
+	// record and the interrupted-persistence sidecar are removed while the
+	// lock is held; then the occupancy itself is released and the whole
+	// directory is removed.
+	if err := os.Remove(filepath.Join(dir, "record.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	_ = os.Remove(filepath.Join(dir, "handoff.json"))
 	_ = removePendingEnvelope(filepath.Dir(filepath.Dir(dir)), dir)
-	return nil
+	occ.Close()
+	occ = nil
+	return os.RemoveAll(dir)
 }
 
 // drainArchive lists pending call spools and hands them off using their
@@ -251,9 +279,6 @@ func drainArchive(ctx context.Context, cfg Config, token string, only func(proto
 			continue
 		}
 		dir := filepath.Join(spool.entriesDir(), ent.Name())
-		if spoolIsActive(dir) {
-			continue
-		}
 		env, err := readSpoolEnvelope(dir)
 		if err != nil {
 			slog.Warn("intake call archive pending", "reason", "malformed or incomplete spool record")
@@ -265,14 +290,17 @@ func drainArchive(ctx context.Context, cfg Config, token string, only func(proto
 		if env.ArchiveToken == "" {
 			continue
 		}
-		markSpoolActive(dir)
 		sink := intakeapi.NewArchiveClient(cfg.Server, token, env.ArchiveToken)
+		// archiveSpoolEntry claims the same non-blocking occupancy lock; a
+		// competitor is skipped silently and never counted as done.
 		if err := archiveSpoolEntry(ctx, sink, dir); err != nil {
+			if errors.Is(err, tempwrite.ErrOccupied) {
+				continue
+			}
 			slog.Warn("intake call archive pending", "reason", archiveReason(err))
-		} else {
-			done++
+			continue
 		}
-		unmarkSpoolActive(dir)
+		done++
 	}
 	return done
 }

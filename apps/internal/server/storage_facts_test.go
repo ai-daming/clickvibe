@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -124,8 +123,8 @@ func TestStorageFactFileSpecialFiles(t *testing.T) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Mkfifo(filepath.Join(dir, "deploy.json"), 0600); err != nil {
-		t.Fatal("mkfifo must be available:", err)
+	if err := makeSpecialFile(filepath.Join(dir, "deploy.json"), 0600); err != nil {
+		t.Fatal("a special file must be plantable:", err)
 	}
 	tgt := filepath.Join(dir, "trend.json")
 	if err := os.WriteFile(tgt, []byte("[]"), 0600); err != nil {
