@@ -55,6 +55,23 @@ func (s *Server) Comment(ctx context.Context, project, id string, c p.Comment) e
 	if _, err := h.Get(ctx, id); err != nil {
 		return err
 	}
+	// A comment carrying expected_wait_id (web talk path, #876) is bound to
+	// the waiting instance the caller saw, mirroring the Action guard: a
+	// replaced or unverifiable identity refuses before any external write.
+	// A nil expectation keeps the existing behavior for legacy callers.
+	if c.ExpectedWaitID != nil {
+		pr, ok := s.projects[project]
+		if !ok {
+			return errors.New("unknown project")
+		}
+		d, err := readDecision(ctx, pr, id)
+		if err != nil {
+			return err
+		}
+		if err := s.checkCommentWaitIdentity(&c, pr, id, &d); err != nil {
+			return err
+		}
+	}
 	return s.postComment(ctx, project, id, c)
 }
 

@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -178,4 +180,21 @@ func (s *Server) checkWaitIdentity(a p.Action, pr p.Project, id string, d *decis
 	}
 	return s.refuseEffect(a, "问题已更新或已处理，请刷新后以最新问题为准",
 		"当前等待身份 "+cur)
+}
+
+// checkCommentWaitIdentity binds a user comment carrying expected_wait_id
+// (the web talk path reaches Server.Comment as an issue comment, #876) to
+// the waiting instance the caller saw, with the same refusal semantics as
+// the Action guard. A plain comment carries no auditable Action, so the
+// refusal states the verifiable fact directly instead of an audit event.
+func (s *Server) checkCommentWaitIdentity(c *p.Comment, pr p.Project, id string, d *decision) error {
+	want := *c.ExpectedWaitID
+	cur := s.currentWaitID(pr, id, d)
+	if want == cur {
+		return nil
+	}
+	if cur == "" {
+		return errors.New("当前没有可核实的待答复问题，工单状态可能已变化，请刷新后重试")
+	}
+	return fmt.Errorf("问题已更新或已处理，请刷新后以最新问题为准（当前等待身份 %s）", cur)
 }
