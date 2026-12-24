@@ -63,6 +63,7 @@ func TestReactFailures(t *testing.T) {
 		want      string
 	}{
 		{"http503", 503, "boom", true, false, "feishu 完成 reaction", "http 503"},
+		{"http400", http.StatusBadRequest, "bad", true, false, "feishu 完成 reaction", "http 400"},
 		{"bizError", 200, `{"code":230001,"msg":` + string(leak) + `}`, true, false, "feishu 完成 reaction", "服务返回错误 230001"},
 		{"noCode", 200, `{}`, true, false, "feishu 完成 reaction", "服务返回错误"},
 		{"badJSON", 200, `not-json{`, true, false, "feishu 完成 reaction", "JSON"},
@@ -109,8 +110,16 @@ func TestReactFailures(t *testing.T) {
 			if strings.Contains(err.Error(), testAppSecret) || strings.Contains(err.Error(), testToken) || strings.Contains(err.Error(), "boom") {
 				t.Fatalf("the error line must stay redacted: %q", err.Error())
 			}
-			if tc.name != "tokenFail" && !fsOutcomeUnknown(err) {
+			// The explicit refusals (HTTP 4xx, a non-zero Feishu code) and the
+			// token-phase failure prove the request never dispatched, so they
+			// stay definite; 5xx, an uninterpretable body and a dropped
+			// connection could hide a processed request and remain unknown.
+			definite := tc.name == "http400" || tc.name == "bizError" || tc.name == "tokenFail"
+			if !definite && !fsOutcomeUnknown(err) {
 				t.Fatalf("a delivered-or-not reaction failure must count as outcome-unknown: %q", err.Error())
+			}
+			if definite && fsOutcomeUnknown(err) {
+				t.Fatalf("an explicitly refused reaction must stay a definite non-send: %q", err.Error())
 			}
 			if tc.name == "bizError" && reqs.Load() != 1 {
 				t.Fatalf("exactly one reaction attempt: %d", reqs.Load())

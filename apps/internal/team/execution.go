@@ -12,10 +12,6 @@ import (
 	protocol "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// claudeScratchRoot is used on macOS. Restricted test fixtures can replace
-// it while their sandbox stand-in is active.
-var claudeScratchRoot = "/private/tmp"
-
 // Model CLIs, their fallback shell and the project's own checks all launch
 // inside the same write boundary. Endpoint variables never grant paths.
 func runIsolated(ctx context.Context, argv []string, dir, input string, env, endpoint []string) (string, error) {

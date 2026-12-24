@@ -270,6 +270,12 @@ type createRecord struct {
 
 type eventRecord struct {
 	At time.Time `json:"at"`
+	// Status records the send-outcome class of an approval-notice part
+	// (issue #783): "unknown" marks an attempt whose outcome could not be
+	// determined, so no later replay of the same notice ever resends the
+	// part. An empty status means the attempt either confirmed or was made
+	// by the terminal-completion path, whose claim semantics are unchanged.
+	Status string `json:"status,omitempty"`
 }
 
 // materialRecord is the ownership and reclamation ledger entry for one

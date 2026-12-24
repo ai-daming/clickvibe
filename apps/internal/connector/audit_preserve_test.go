@@ -386,7 +386,7 @@ func TestFeishuCardManualAuditFailureKeepsRefusalAndLogsGap(t *testing.T) {
 		PR: protocol.PR{Branch: "cv/d1", Head: "h1full", Base: "b1"},
 	})
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
-	if err := h.sendActions(context.Background(), "om_root1", "k1", item); err != nil {
+	if _, err := h.sendActions(context.Background(), "om_root1", "k1", item); err != nil {
 		t.Fatal(err)
 	}
 	buttons := cardButtons(t, waitChan(t, fake.cards).cardRaw)
