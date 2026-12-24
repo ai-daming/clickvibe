@@ -46,6 +46,9 @@ func (a *chatActions) tools(h modeltools.Handler) modeltools.Handler {
 	if a.pending != nil {
 		h.Definitions = append(h.Definitions, useDraftTool)
 	}
+	if a.issues != nil {
+		h = a.issues.tools(h)
+	}
 	next := h.Call
 	h.Call = func(id, name string, args json.RawMessage) modeltools.Result {
 		if name != "cv_use_draft" {
