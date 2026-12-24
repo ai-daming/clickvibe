@@ -13,9 +13,9 @@ package team
 // so a changed candidate, baseline or requirement makes an earlier result
 // explicitly non-applicable instead of silently reused.
 //
-// This step delivers the seam, the tool and its bounded wait; feeding the
-// returned evidence into the Reviewer handoff and check_evidence is the
-// next step.
+// This step delivers the seam, the tool and its bounded wait; the
+// classified outcome feeds the shared EvidenceJournal and the Reviewer
+// handoff in platform_verify_evidence.go.
 
 import (
 	"bytes"
@@ -153,24 +153,36 @@ func (s *toolSession) invokePlatformVerify(args json.RawMessage) (string, error)
 		}
 	}
 	t := s.team
+	startedAt := time.Now()
+	// Every classified outcome — passed, failed, untested, unknown or the
+	// unavailable degradation — lands once in the shared EvidenceJournal and
+	// once in the Reviewer handoff window before the tool text returns;
+	// finish records fail-open and returns the text unchanged.
+	finish := func(outcome, cause string, req *protocol.PlatformVerifyRequest, st *protocol.PlatformVerifyStatus, text string) string {
+		s.platformVerifyEvidence(outcome, cause, startedAt, req, st, text)
+		return text
+	}
 	// The seam is asserted once at run start, before any member session can
 	// run, so the read needs no lock.
 	if t.platformVerify == nil {
-		return platformVerifyUnavailableResult("this Runner's execution channel does not expose the capability"), nil
+		return finish(pvOutcomeUnavailable, "the execution channel does not expose the platform re-verify capability", nil, nil,
+			platformVerifyUnavailableResult("this Runner's execution channel does not expose the capability")), nil
 	}
 	head, base := t.platformVerifyCandidate()
 	if head == "" {
-		return "Platform verify untested: this claim holds no uploaded candidate progress to bind. Integrate work first; nothing was requested.", nil
+		return finish(pvOutcomeUntested, "this claim holds no uploaded candidate progress to bind", nil, nil,
+			"Platform verify untested: this claim holds no uploaded candidate progress to bind. Integrate work first; nothing was requested."), nil
 	}
 	bctx, bcancel := context.WithTimeout(s.ctx, platformVerifyBindWait)
 	binding, err := t.platformVerify.PlatformVerifyBinding(bctx, t.job, head, base)
 	bcancel()
 	if err != nil {
 		if platformVerifyUnsupported(err) {
-			return platformVerifyUnavailableResult(protocol.Diagnostic(err.Error())), nil
+			return finish(pvOutcomeUnavailable, err.Error(), nil, nil, platformVerifyUnavailableResult(protocol.Diagnostic(err.Error()))), nil
 		}
-		return fmt.Sprintf("Platform verify untested: the current candidate %s could not be bound to a request: %s. Nothing was requested.",
-			short(head), oneLine(protocol.Diagnostic(err.Error()))), nil
+		text := fmt.Sprintf("Platform verify untested: the current candidate %s could not be bound to a request: %s. Nothing was requested.",
+			short(head), oneLine(protocol.Diagnostic(err.Error())))
+		return finish(pvOutcomeUntested, err.Error(), nil, nil, text), nil
 	}
 	request := protocol.PlatformVerifyRequest{Binding: binding, Target: target, Scope: in.Scope, Commands: commands}
 	request.RequestID = platformVerifyRequestID(request)
@@ -180,7 +192,7 @@ func (s *toolSession) invokePlatformVerify(args json.RawMessage) (string, error)
 	status, err := t.platformVerify.RequestPlatformVerify(s.ctx, request)
 	if err != nil {
 		if platformVerifyUnsupported(err) {
-			return platformVerifyUnavailableResult(protocol.Diagnostic(err.Error())), nil
+			return finish(pvOutcomeUnavailable, err.Error(), &request, nil, platformVerifyUnavailableResult(protocol.Diagnostic(err.Error()))), nil
 		}
 		// A non-definitive write leaves the request's fate unknown: it may
 		// have landed, and a matching Runner may already be executing it.
@@ -191,9 +203,9 @@ func (s *toolSession) invokePlatformVerify(args json.RawMessage) (string, error)
 		qcancel()
 		if err != nil {
 			if platformVerifyUnsupported(err) {
-				return platformVerifyUnavailableResult(protocol.Diagnostic(err.Error())), nil
+				return finish(pvOutcomeUnavailable, err.Error(), &request, nil, platformVerifyUnavailableResult(protocol.Diagnostic(err.Error()))), nil
 			}
-			return platformVerifyUnknownResult(request, status, err), nil
+			return finish(pvOutcomeUnknown, err.Error(), &request, nil, platformVerifyUnknownResult(request, status, err)), nil
 		}
 	}
 	// Bounded wait for a terminal outcome. The request's own WaitDuration is
@@ -217,7 +229,7 @@ func (s *toolSession) invokePlatformVerify(args json.RawMessage) (string, error)
 		select {
 		case <-s.ctx.Done():
 			timer.Stop()
-			return platformVerifyUnknownResult(request, status, s.ctx.Err()), nil
+			return finish(pvOutcomeUnknown, s.ctx.Err().Error(), &request, nil, platformVerifyUnknownResult(request, status, s.ctx.Err())), nil
 		case <-timer.C:
 		}
 		qctx, qcancel := context.WithTimeout(s.ctx, 3*platformVerifyPoll)
@@ -225,7 +237,7 @@ func (s *toolSession) invokePlatformVerify(args json.RawMessage) (string, error)
 		qcancel()
 		if qerr != nil {
 			if platformVerifyUnsupported(qerr) {
-				return platformVerifyUnavailableResult(protocol.Diagnostic(qerr.Error())), nil
+				return finish(pvOutcomeUnavailable, qerr.Error(), &request, nil, platformVerifyUnavailableResult(protocol.Diagnostic(qerr.Error()))), nil
 			}
 			// One broken query is not a verdict: the wait bound, not the
 			// echo, ends this and the last known status stays named.
@@ -235,9 +247,22 @@ func (s *toolSession) invokePlatformVerify(args json.RawMessage) (string, error)
 		status, queryErr = st, nil
 	}
 	if queryErr != nil {
-		return platformVerifyUnknownResult(request, status, queryErr), nil
+		return finish(pvOutcomeUnknown, queryErr.Error(), &request, nil, platformVerifyUnknownResult(request, status, queryErr)), nil
 	}
-	return bound(platformVerifyReport(request, status)), nil
+	return finish(pvOutcomeForState(status.State), statusCause(status), &request, &status, bound(platformVerifyReport(request, status))), nil
+}
+
+// statusCause names the bounded diagnostic a terminal status carries: the
+// classification reason when the item stayed untested, otherwise the
+// receipt's cause.
+func statusCause(st protocol.PlatformVerifyStatus) string {
+	if st.Reason != "" {
+		return st.Reason
+	}
+	if r := st.Receipt; r != nil && r.Cause != "" {
+		return r.Cause
+	}
+	return ""
 }
 
 // platformVerifyUnavailableResult is the explicit degradation: the platform
