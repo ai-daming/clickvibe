@@ -9,6 +9,11 @@ import type { OpsLocateTarget } from './ops/contracts'
 import { dependencyRefs, waitingRefs, waitNextLabel, waitNextText } from './ops/overviewModel'
 import SafeMarkdown from './SafeMarkdown'
 
+export interface BodyTabHint {
+  tab: 'body'
+  nonce: number
+}
+
 interface Props {
   conv: ConvView
   item?: Item
@@ -18,6 +23,7 @@ interface Props {
   hideLastDraftText: boolean
   bodyDecision?: BodyDecisionView
   round?: ConvView['round']
+  bodyTabHint?: BodyTabHint | null
   answerBusy?: boolean
   optionIntent?: { text: string; accepted?: boolean } | null
   onAnswerOption?: (questionId: string, option: string) => void
@@ -31,13 +37,16 @@ export default function ChatTimeline(props: Props) {
   return <Thread key={key} {...props} />
 }
 
-function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issueMessages, hideLastDraftText, round = conv.round, answerBusy, optionIntent, onAnswerOption, bodyDecision }: Props) {
+function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issueMessages, hideLastDraftText, round = conv.round, bodyDecision, bodyTabHint, answerBusy, optionIntent, onAnswerOption }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const originRef = useRef<HTMLDivElement>(null)
   const stuckToBottom = useRef(true)
   const tablist = useRef<HTMLDivElement>(null)
   const panelID = useId()
   const [tab, setTab] = useState(0)
+  useEffect(() => {
+    if (bodyTabHint?.tab === 'body') setTab(2)
+  }, [bodyTabHint])
   const item = scopedChatItem(conv, candidate)
   const currentQuestionId = item?.question_id ?? ''
   const bodyItem = scopedChatItem(conv, candidateBody ?? candidate)
