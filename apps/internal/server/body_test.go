@@ -16,6 +16,8 @@ import (
 // UpdateBody makes the fixture a p.BodyEditor. loseEdit simulates the write
 // landing while its receipt is lost; failGet makes the next n Get reads fail.
 func (f *fixture) UpdateBody(_ context.Context, id, title, body string) (p.Issue, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.edits++
 	for i := range f.issues {
 		if f.issues[i].ID == id {
@@ -696,6 +698,7 @@ func TestBodyProposalSurvivesReleaseAndApplyingGuards(t *testing.T) {
 // confirmed proposal replaces the content, never the provenance, and a
 // marker carried inside the proposal can neither replace nor fake it.
 func TestBodyProposalPreservesRequestMarker(t *testing.T) {
+	t.Parallel()
 	current := "goal\n\n<!-- clickvibe:request:direct-ab12 -->"
 	got := preserveRequestMarker(current, "new body")
 	if !strings.Contains(got, "new body") || !strings.Contains(got, "clickvibe:request:direct-ab12") {

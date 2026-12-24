@@ -366,7 +366,9 @@ describe('CollabView replay model', () => {
     expect(delivery).toHaveTextContent('尚有步骤待补：merge')
     expect(delivery).toHaveTextContent('已合入')
     expect(delivery).toHaveTextContent('pr1')
-    expect(delivery).toHaveTextContent('已记录人工批准凭据')
+    expect(delivery).toHaveTextContent(
+      `已批准（绑定候选 ${sha('b').slice(0, 12)}，基线 ${sha('0').slice(0, 12)}）`,
+    )
     const approvalCards = within(delivery).getAllByTestId('collab-approval')
     expect(approvalCards[0]).toHaveTextContent('当前交付记录的审批凭据')
     expect(approvalCards[0]).toHaveTextContent('飞书（feishu）')
@@ -473,11 +475,13 @@ describe('CollabView replay model', () => {
     expect(screen.getByTestId('collab-review')).toHaveTextContent('等待合并')
     const delivery = screen.getByTestId('collab-delivery-section')
     expect(delivery).toHaveTextContent('尚有步骤待补：merge')
-    expect(delivery).toHaveTextContent('尚未合入')
-    expect(delivery).toHaveTextContent('未记录人工批准凭据')
+    expect(delivery).toHaveTextContent('合入结果待核实')
+    expect(delivery).not.toHaveTextContent('尚未合入')
+    expect(delivery).toHaveTextContent('等待人工批准（未记录批准凭据）')
     expect(delivery).toHaveTextContent('请求不等于回执')
     expect(within(delivery).queryAllByTestId('collab-approval')).toHaveLength(0)
     expect(delivery).not.toHaveTextContent('已记录人工批准凭据')
+    expect(delivery).not.toHaveTextContent('已批准')
     // No onLocate → no cross-entry buttons.
     expect(screen.queryByRole('button', { name: '查看本工单日志' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '按成员定位日志' })).not.toBeInTheDocument()

@@ -155,6 +155,15 @@ type projectView struct {
 	RequireSpec bool             `json:"require_spec"`
 	Queue       []queueEntryView `json:"queue"`
 	QueueError  bool             `json:"queue_error,omitempty"`
+	Repo        *string          `json:"repo,omitempty"`
+	Approval    *approvalView    `json:"approval,omitempty"`
+}
+
+type approvalView struct {
+	Mode              string   `json:"mode"`
+	ProtectedBranches []string `json:"protected_branches"`
+	ProtectedPaths    []string `json:"protected_paths"`
+	Error             *string  `json:"error,omitempty"`
 }
 
 type statusView struct {
@@ -330,7 +339,8 @@ func (s *Server) projectViews(ctx context.Context, now time.Time) []projectView 
 	out := make([]projectView, 0, len(names))
 	for _, n := range names {
 		pr := s.projects[n]
-		v := projectView{Name: n, Kind: pr.Kind, Base: pr.Base, Manual: pr.Manual, RequireSpec: pr.RequireSpec, Queue: []queueEntryView{}}
+		approval := projectApproval(pr)
+		v := projectView{Name: n, Kind: pr.Kind, Base: pr.Base, Manual: pr.Manual, RequireSpec: pr.RequireSpec, Queue: []queueEntryView{}, Repo: projectRepo(pr), Approval: &approval}
 		lane, err := laneEntries(ctx, pr)
 		if err != nil {
 			v.QueueError = true

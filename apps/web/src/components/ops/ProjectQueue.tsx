@@ -1,15 +1,7 @@
 import type { ReactNode } from 'react'
-import {
-  ChevronDown,
-  FileText,
-  GitBranch,
-  GitMerge,
-  Layers,
-  ShieldCheck,
-  SlidersHorizontal,
-  TriangleAlert,
-} from 'lucide-react'
+import { ChevronDown, GitBranch, GitMerge, Layers, SlidersHorizontal, TriangleAlert } from 'lucide-react'
 import type { ProjectStatusView } from '../../api/types'
+import ProjectRules from '../ProjectRules'
 
 function repositoryLabel(kind: string) {
   if (kind === 'local') return '本地仓库'
@@ -17,9 +9,31 @@ function repositoryLabel(kind: string) {
   return kind || '类型未知'
 }
 
-// System overview keeps the policies visible for side-by-side comparison.
-export function RuntimeProjectCard({ project, children }: { project: ProjectStatusView; children: ReactNode }) {
-  const { name, base, kind, manual, require_spec, queue, queue_error } = project
+function RepositoryLine({ project }: { project: ProjectStatusView }) {
+  const repo = typeof project.repo === 'string' && project.repo.trim() ? project.repo.trim() : ''
+  return (
+    <span className="flex min-w-0 flex-wrap items-center gap-1 text-xs leading-[18px] text-inkMuted">
+      <span>{repositoryLabel(project.kind)}</span>
+      {repo && <code className="break-all">{repo}</code>}
+      {!repo && project.kind === 'github' && <span>仓库标识未返回</span>}
+    </span>
+  )
+}
+
+function PartialQueueNotice() {
+  return (
+    <span className="flex items-center gap-1 text-danger">
+      <TriangleAlert size={14} aria-hidden="true" /> 合并队列部分不可用
+    </span>
+  )
+}
+
+export function RuntimeProjectCard({ project, workload, children }: {
+  project: ProjectStatusView
+  workload: ReactNode
+  children: ReactNode
+}) {
+  const { name, base, queue, queue_error, queue_partial } = project
   return (
     <article
       aria-label={name}
@@ -33,28 +47,22 @@ export function RuntimeProjectCard({ project, children }: { project: ProjectStat
           </span>
           <div className="min-w-0">
             <h4 className="break-all text-[15px] font-semibold leading-5">{name}</h4>
-            <span className="block text-xs leading-[18px] text-inkMuted">{repositoryLabel(kind)}</span>
+            <RepositoryLine project={project} />
           </div>
         </div>
         <code
           title={`目标分支：${base || '未知'}`}
-          className="inline-flex min-w-0 items-center gap-1 rounded-md bg-surface px-2 py-1 text-xs text-inkMuted"
+          className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-md bg-surface px-2 py-1 text-xs text-inkMuted"
         >
           <GitBranch size={13} aria-hidden="true" />
           <span className="sr-only">目标分支：</span>
           <span className="break-all">{base || '未知'}</span>
         </code>
       </div>
-      <div className="flex flex-wrap gap-x-4 gap-y-2 px-4 py-3.5 text-xs">
-        <span className={`flex items-center gap-1.5 ${manual ? 'text-accent' : 'text-inkMuted'}`}>
-          <ShieldCheck size={15} aria-hidden="true" />
-          {manual ? '需人工审批' : '无需人工审批'}
-        </span>
-        <span className={`flex items-center gap-1.5 ${require_spec ? 'text-accent' : 'text-inkMuted'}`}>
-          <FileText size={15} aria-hidden="true" />
-          {require_spec ? '需实施说明' : '无需实施说明'}
-        </span>
+      <div className="px-4 py-3.5">
+        <ProjectRules project={project} hideIdentity />
       </div>
+      <div className="border-t border-line px-4 py-3">{workload}</div>
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line bg-surface px-4 py-2.5 text-xs">
         <span className="flex items-center gap-1.5 font-medium">
           <GitMerge size={14} aria-hidden="true" /> 合并队列
@@ -63,6 +71,8 @@ export function RuntimeProjectCard({ project, children }: { project: ProjectStat
           <span className="flex items-center gap-1 text-danger">
             <TriangleAlert size={14} aria-hidden="true" /> 合并队列暂不可用
           </span>
+        ) : queue_partial ? (
+          <PartialQueueNotice />
         ) : queue.length ? (
           <span className="font-medium tabular-nums text-accent">{queue.length} 张工单</span>
         ) : (
@@ -75,18 +85,18 @@ export function RuntimeProjectCard({ project, children }: { project: ProjectStat
 }
 
 function QueueRules({ project }: { project: ProjectStatusView }) {
-  const rules = [
-    ['项目', project.name],
-    ['类型', repositoryLabel(project.kind)],
-    ['人工审批', project.manual ? '需要审批' : '无需审批'],
-    ['实施说明', project.require_spec ? '必须提供' : '无需提供'],
-  ]
+  const repo = typeof project.repo === 'string' && project.repo.trim() ? project.repo.trim() : ''
   return (
     <details className="group border-b border-line">
-      <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-3.5 text-[13px] text-inkMuted hover:bg-surface sm:px-5 [&::-webkit-details-marker]:hidden">
-        <GitBranch size={16} />
+      <summary className="flex cursor-pointer list-none flex-wrap items-center gap-2 px-4 py-3.5 text-[13px] text-inkMuted hover:bg-surface sm:px-5 [&::-webkit-details-marker]:hidden">
+        <GitBranch size={16} className="shrink-0" />
+        <span className="break-all font-medium text-ink">{project.name}</span>
+        {repo && <code className="min-w-0 break-all text-xs">{repo}</code>}
+        {!repo && project.kind === 'github' && (
+          <span className="text-xs text-danger">未返回仓库标识</span>
+        )}
         <span className="shrink-0">目标分支</span>
-        <code className="min-w-0 break-all rounded bg-accentSoft px-1.5 py-0.5 text-accent">
+        <code className="min-w-0 max-w-full break-all rounded bg-accentSoft px-1.5 py-0.5 text-accent">
           {project.base || '未知'}
         </code>
         <span className="ml-auto flex shrink-0 items-center gap-1.5 text-ink">
@@ -94,14 +104,9 @@ function QueueRules({ project }: { project: ProjectStatusView }) {
           <ChevronDown size={15} className="text-inkMuted group-open:rotate-180" />
         </span>
       </summary>
-      <dl className="grid grid-cols-2 gap-4 border-t border-line bg-surface px-5 py-4 sm:grid-cols-4">
-        {rules.map(([label, value]) => (
-          <div key={label}>
-            <dt className="text-xs text-inkMuted">{label}</dt>
-            <dd className="mt-1 break-all text-sm font-medium">{value}</dd>
-          </div>
-        ))}
-      </dl>
+      <div className="border-t border-line bg-surface px-4 py-4 sm:px-5">
+        <ProjectRules project={project} hideIdentity />
+      </div>
     </details>
   )
 }
@@ -125,25 +130,49 @@ function EmptyQueue() {
         </span>
       </div>
       <h3 className="text-base font-semibold">暂无待合并工单</h3>
-      <p className="mt-2 text-sm leading-6 text-inkMuted">工单进入队列后，可以在这里查看合并顺序和等待原因。</p>
+      <p className="mt-2 px-1 text-sm leading-6 text-inkMuted">
+        工单进入队列后，可以在这里查看合并顺序和等待原因；队列为空不代表已合入。
+      </p>
     </div>
   )
 }
 
-export default function ProjectQueue({ project, children }: { project?: ProjectStatusView; children: ReactNode }) {
+export default function ProjectQueue({
+  project,
+  projectName,
+  children,
+}: {
+  project?: ProjectStatusView
+  projectName?: string
+  children: ReactNode
+}) {
+  const missing = !project
+    ? projectName
+      ? `合并队列暂不可用：未读取到项目 ${projectName} 的规则与队列（读取范围：GET /api/status 项目列表）。`
+      : '合并队列暂不可用（读取范围：GET /api/status 项目列表），请稍后刷新。'
+    : project.queue_error
+      ? '合并队列暂不可用（读取范围：项目合并队列），已保留项目与规则，请稍后刷新。'
+      : ''
   return (
     <div className="overflow-hidden rounded-xl border border-line bg-surfaceRaised">
       {project && <QueueRules project={project} />}
-      {!project || project.queue_error ? (
-        <p role="alert" className="flex items-center justify-center gap-2 px-4 py-12 text-sm text-danger">
-          <TriangleAlert size={16} /> 合并队列暂不可用，请稍后刷新。
+      {missing || !project ? (
+        <p role="alert" className="flex flex-wrap items-center justify-center gap-2 px-4 py-12 text-center text-sm text-danger">
+          <TriangleAlert size={16} className="shrink-0" /> {missing}
         </p>
-      ) : project.queue.length === 0 ? (
-        <EmptyQueue />
       ) : (
-        <div className="divide-y divide-line [&>div]:rounded-none [&>div]:bg-transparent [&>div]:p-5 [&>div]:text-sm">
-          {children}
-        </div>
+        <>
+          {project.queue_partial && (
+            <p role="alert" className="border-b border-line px-4 py-3 text-sm">
+              <PartialQueueNotice />
+            </p>
+          )}
+          {project.queue.length > 0 ? (
+            <div className="divide-y divide-line [&>div]:rounded-none [&>div]:bg-transparent [&>div]:p-5 [&>div]:text-sm">
+              {children}
+            </div>
+          ) : !project.queue_partial && <EmptyQueue />}
+        </>
       )}
     </div>
   )

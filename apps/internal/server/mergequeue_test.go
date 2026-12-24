@@ -156,6 +156,7 @@ func parkTwo(t *testing.T, f *fixture, pr p.Project, s *Server) (p.Result, p.Job
 }
 
 func TestQueueSerialLanesSynthesizeAndMergeInOrder(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	r1, vj, _, r2 := parkTwo(t, f, pr, s)
 	ctx := t.Context()
@@ -226,6 +227,7 @@ func TestQueueSerialLanesSynthesizeAndMergeInOrder(t *testing.T) {
 }
 
 func TestQueueParkKeepsIssueOutOfScheduling(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	advance(t, f, pr, "base0", "0")
@@ -245,6 +247,7 @@ func TestQueueParkKeepsIssueOutOfScheduling(t *testing.T) {
 }
 
 func TestQueueConflictReturnsToLeadAndKeepsLaneMoving(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	r1, vj, _, _ := parkTwo(t, f, pr, s)
 	ctx := t.Context()
@@ -279,6 +282,7 @@ func TestQueueConflictReturnsToLeadAndKeepsLaneMoving(t *testing.T) {
 }
 
 func TestQueueAffectedScopeReturnsToLeadWithoutDispatch(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	candidateFile(t, pr, "one.txt", "one")
 	j, r := readyFor(t, s, "opaque", "one.txt")
@@ -307,6 +311,7 @@ func TestQueueAffectedScopeReturnsToLeadWithoutDispatch(t *testing.T) {
 }
 
 func TestQueueIssueEditWhileParkedReturnsToLead(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	advance(t, f, pr, "base0", "0")
@@ -321,6 +326,7 @@ func TestQueueIssueEditWhileParkedReturnsToLead(t *testing.T) {
 }
 
 func TestQueueAdvancesKeepPositionWithoutFailures(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	r, vj, _, _ := parkTwo(t, f, pr, s)
 	ctx := t.Context()
@@ -347,6 +353,7 @@ func TestQueueAdvancesKeepPositionWithoutFailures(t *testing.T) {
 }
 
 func TestQueueVerifyFailureCapPausesHeadAndReleasesLane(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	r, vj, _, _ := parkTwo(t, f, pr, s)
 	ctx := t.Context()
@@ -381,6 +388,7 @@ func TestQueueVerifyFailureCapPausesHeadAndReleasesLane(t *testing.T) {
 }
 
 func TestQueueChargePreservesKnownBaseAcrossInterruption(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	var d decision
 	for n, base := range []string{f.base, "", f.base} {
@@ -392,6 +400,7 @@ func TestQueueChargePreservesKnownBaseAcrossInterruption(t *testing.T) {
 }
 
 func TestQueueFailureOnNewBaseStartsFreshStreak(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, _ := parkOne(t, s, f, pr)
 	ctx := t.Context()
@@ -410,6 +419,7 @@ func TestQueueFailureOnNewBaseStartsFreshStreak(t *testing.T) {
 }
 
 func TestQueueManualApprovalBindsExactSynthesizedHead(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true) // manual approval: the delivery may not auto-merge
 	candidateFile(t, pr, "one.txt", "one")
 	j, r := readyFor(t, s, "opaque", "one.txt")
@@ -461,6 +471,7 @@ func TestQueueManualApprovalBindsExactSynthesizedHead(t *testing.T) {
 // the recorded review, the approval trace and the audit derivation all stay
 // bound to the immutable true human origin.
 func TestQueueApprovalInheritedOnCleanResynthesis(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	if err := s.Finish(t.Context(), j.Claim, r); err != nil {
@@ -531,6 +542,7 @@ func TestQueueApprovalInheritedOnCleanResynthesis(t *testing.T) {
 }
 
 func TestQueueExternallyMergedCandidateResolvesFromRemote(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	advance(t, f, pr, "base0", "0")
@@ -561,6 +573,7 @@ func TestQueueExternallyMergedCandidateResolvesFromRemote(t *testing.T) {
 // local branch tip alone: without a merged PR record matching the exact
 // candidate, the round returns to the Lead for human reconciliation.
 func TestQueueContainedTipWithoutMergedPRReturnsToLead(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	advance(t, f, pr, "base0", "0")
@@ -583,6 +596,7 @@ func TestQueueContainedTipWithoutMergedPRReturnsToLead(t *testing.T) {
 }
 
 func TestQueueSurvivesServerRestartMidVerify(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	advance(t, f, pr, "base0", "0")
@@ -613,6 +627,7 @@ func TestQueueSurvivesServerRestartMidVerify(t *testing.T) {
 // a restarted Server keeps the head ahead and dispatches nothing behind it
 // while the head's verification is still live.
 func TestQueueSurvivesRestartWithOrderIntact(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	_, vj, _, _ := parkTwo(t, f, pr, s)
 	if vj.Queue == nil {
@@ -633,6 +648,7 @@ func TestQueueSurvivesRestartWithOrderIntact(t *testing.T) {
 }
 
 func TestQueueVerifyResultMustMatchDispatchedReview(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	advance(t, f, pr, "base0", "0")
@@ -659,6 +675,7 @@ func TestQueueVerifyResultMustMatchDispatchedReview(t *testing.T) {
 }
 
 func TestQueuesOfDifferentProjectsNeverBlock(t *testing.T) {
+	t.Parallel()
 	d := t.TempDir()
 	gitTest(t, d, "init", "-b", "main")
 	gitTest(t, d, "commit", "--allow-empty", "-m", "base")
@@ -693,6 +710,7 @@ func TestQueuesOfDifferentProjectsNeverBlock(t *testing.T) {
 }
 
 func TestQueueCancelReleasesLanePosition(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	advance(t, f, pr, "base0", "0")
@@ -713,6 +731,7 @@ func TestQueueCancelReleasesLanePosition(t *testing.T) {
 }
 
 func TestQueueInterruptedVerificationsPauseUntilResume(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	_, r := parkOne(t, s, f, pr)
 	ctx := t.Context()
@@ -750,6 +769,7 @@ func TestQueueInterruptedVerificationsPauseUntilResume(t *testing.T) {
 }
 
 func TestQueueMergeRefusalCountsAfterAcceptance(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	_, r := parkOne(t, s, f, pr)
 	ctx := t.Context()
@@ -785,6 +805,7 @@ func short2(s string) string {
 }
 
 func TestQueueExternalBranchMoveReturnsToLead(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	advance(t, f, pr, "base0", "0")
@@ -808,6 +829,7 @@ func TestQueueExternalBranchMoveReturnsToLead(t *testing.T) {
 }
 
 func TestQueuePublishHittingBaselineMoveReparksInPlace(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	advance(t, f, pr, "base0", "0")
@@ -845,6 +867,7 @@ func TestQueuePublishHittingBaselineMoveReparksInPlace(t *testing.T) {
 }
 
 func TestQueueSurvivesRestartWhileParkedAndRedispatches(t *testing.T) {
+	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	advance(t, f, pr, "base0", "0")
@@ -869,6 +892,7 @@ func TestQueueSurvivesRestartWhileParkedAndRedispatches(t *testing.T) {
 }
 
 func TestQueueFailedHostedCIReturnsWithoutQueueFailure(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	gate := &gated{fixture: f, state: ""}
 	s.hosts[pr.Name] = gate
@@ -909,6 +933,7 @@ func TestQueueFailedHostedCIReturnsWithoutQueueFailure(t *testing.T) {
 // the original commits, and the synthesis is bound by the Server's own
 // provenance proof instead.
 func TestQueueRewrittenReviewEchoRefused(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	advance(t, f, pr, "base0", "0")
@@ -941,6 +966,7 @@ func TestQueueRewrittenReviewEchoRefused(t *testing.T) {
 // exactly the new baseline and the carried candidate is refused even when
 // its tree delta matches the reviewed patch.
 func TestQueueSynthWithWrongParentsRefused(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	advance(t, f, pr, "base0", "0")
@@ -971,6 +997,7 @@ func TestQueueSynthWithWrongParentsRefused(t *testing.T) {
 // the reviewed baseline: the lane returns the round without synthesizing
 // anything the review never saw.
 func TestQueueLineMergedBaselineReturnsWithoutDispatch(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	advance(t, f, pr, "seed.txt", "a\nb\nc\nd\n")
 	candidateFile(t, pr, "seed.txt", "a\nb\nC\nd\n")
@@ -996,6 +1023,7 @@ func TestQueueLineMergedBaselineReturnsWithoutDispatch(t *testing.T) {
 // real team instead of carrying the reviewed change under a path the
 // review never named.
 func TestQueueRenamedByBaselineReturnsWithoutDispatch(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	advance(t, f, pr, "seed.txt", "a\nb\nc\n")
 	candidateFile(t, pr, "seed.txt", "a\nb\nC\n")
@@ -1027,6 +1055,7 @@ func TestQueueRenamedByBaselineReturnsWithoutDispatch(t *testing.T) {
 // A rewritten baseline — the parked candidate's baseline no longer on the
 // target branch — can never be integrated safely and returns to the Lead.
 func TestQueueBaselineRewriteReturnsToLead(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	advance(t, f, pr, "base0", "0")
@@ -1054,6 +1083,7 @@ func TestQueueBaselineRewriteReturnsToLead(t *testing.T) {
 // is refused and the round returns to the Lead — never merged, never
 // rebound onto the synthesized state.
 func TestQueueOldRunnerModelResultCannotMerge(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	advance(t, f, pr, "base0", "0")
@@ -1081,6 +1111,7 @@ func TestQueueOldRunnerModelResultCannotMerge(t *testing.T) {
 // refuses to pass any PR whose head is not the synthesis, so a merge can
 // only follow a publish that actually carried the new commit.
 func TestQueueHostedCIJudgesOnlyTheSynthesizedHead(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	advance(t, f, pr, "base0", "0")
@@ -1118,6 +1149,7 @@ func (c *ciBoundGate) Merge(ctx context.Context, pr p.PR) error {
 // carried candidate's own patch, byte for byte, or the round returns to the
 // Lead — a dishonest Runner never merges.
 func TestQueueForgedSynthesisWithExtraChangeRefused(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	j, r := readyFor(t, s, "opaque", "one.txt")
 	advance(t, f, pr, "base0", "0")

@@ -13,7 +13,7 @@ import (
 	"testing"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
-	"github.com/ai-daming/clickvibe/apps/internal/testutil/fsbox"
+	"github.com/ai-daming/clickvibe/apps/internal/sandboxtest"
 )
 
 // loggedModel is fakeModelIn plus curl diagnostics, for pinning down which
@@ -52,17 +52,17 @@ func launchFixture(t *testing.T) (repo, bin, dir string) {
 	return initRepoIn(t, t.TempDir()), bin, dir
 }
 
-// withoutNamespaceSandbox lets launch and journal fixtures run their scripted
-// CLIs when the host refuses the sandbox tool.
+// withoutNamespaceSandbox lets launch and journal tests run where bwrap's
+// unprivileged namespaces are unavailable.
 func withoutNamespaceSandbox(t *testing.T) {
 	t.Helper()
-	fsbox.Use(t, &fsboxToolPath)
+	sandboxtest.SetStandin(t, &fsboxToolPath)
 }
 
 // useSandboxStandinIfNestedDenied replaces a package global for a serial test.
 func useSandboxStandinIfNestedDenied(t *testing.T) bool {
 	t.Helper()
-	return fsbox.UseIfNestedDenied(t, &fsboxToolPath)
+	return sandboxtest.UseIfNestedDenied(t, &fsboxToolPath)
 }
 
 // withLaunchJournalForTest is the test-only journal injection point: a

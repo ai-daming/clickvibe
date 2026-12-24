@@ -50,7 +50,12 @@ interface UsageTableProps {
 
 export default function UsageTable({ rows, selectedKey, onSelect }: UsageTableProps) {
   return (
-    <div className="overflow-x-auto rounded-lg ring-1 ring-line">
+    <div
+      role="region"
+      aria-label="用量聚合表（窄屏可横向滚动）"
+      tabIndex={0}
+      className="overflow-x-auto rounded-lg ring-1 ring-line"
+    >
       <table aria-label="用量聚合" className="min-w-full text-left text-xs">
         <thead className="bg-surfaceRaised text-inkMuted">
           <tr>

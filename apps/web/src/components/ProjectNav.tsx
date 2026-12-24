@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import {
+  Box,
   ChartNoAxesColumn,
   ChevronsUpDown,
   GitMerge,
@@ -9,11 +10,13 @@ import {
   Search,
   SquarePen,
   SquareTerminal,
+  HardDrive,
 } from 'lucide-react'
 import { apiGet } from '../api/client'
 import type { Item, ProjectsResponse, ProjectStatusView } from '../api/types'
 import { needsUserTurn } from '../lib/derive'
 import { lastProjectKey, loadLastProject } from './StartPage'
+import { INITIAL_PROJECT_READ, ProjectIdentity, type ProjectReadState } from './projectIdentity'
 import type { FocusIssue } from './ops/contracts'
 
 export const pages = {
@@ -21,20 +24,65 @@ export const pages = {
   todo: '待我处理',
   list: '工单列表',
   queue: '合并队列',
+  config: '项目配置',
   logs: '执行日志',
   usage: '模型用量',
+  storage: '存储占用',
 }
 export type ProjectPage = keyof typeof pages
+
+// Keep server-returned project facts matched by project name. For a project
+// present in the latest response the repository comes from that response only:
+// a repo the server removed (for example the project moved to a local
+// checkout) must not keep being shown as the current repository, while the
+// stable target branch may fall back to the previously known one. A project
+// the response omits keeps its known identity and branch but never its
+// previous delivery rules — a rule absent from the latest read must not be
+// presented as still effective. Delivery approval is likewise never carried
+// over from a different project or inferred when absent.
+function mergeProjectInfo(prev: ProjectStatusView[], next: ProjectStatusView[]): ProjectStatusView[] {
+  const known = new Map(prev.map((p) => [p.name, p]))
+  const seen = new Set<string>()
+  const merged = next.map((item) => {
+    seen.add(item.name)
+    const old = known.get(item.name)
+    if (!old) return item
+    return {
+      ...item,
+      kind: item.kind || old.kind,
+      base: item.base || old.base,
+      repo: item.repo,
+    }
+  })
+  for (const old of prev) {
+    if (!seen.has(old.name)) merged.push({ ...old, approval: undefined })
+  }
+  return merged
+}
+
+// A failed read leaves identity and branch visible but drops every stored
+// delivery rule so a previously returned rule is not presented as current.
+function stripStaleRules(projects: ProjectStatusView[]): ProjectStatusView[] {
+  return projects.map((p) => ({ ...p, approval: undefined }))
+}
+
+function isProjectStatus(v: unknown): v is ProjectStatusView {
+  if (typeof v !== 'object' || v === null || Array.isArray(v)) return false
+  const name = (v as { name?: unknown }).name
+  return typeof name === 'string' && name.trim() !== ''
+}
 
 export function useProjectScope(focus?: FocusIssue | null) {
   const [directory, setDirectory] = useState<ProjectsResponse>()
   const [info, setInfo] = useState<ProjectStatusView[]>([])
+  const [read, setRead] = useState<ProjectReadState>(INITIAL_PROJECT_READ)
   const [selection, setSelection] = useState(loadLastProject)
   const [error, setError] = useState('')
   const [attempt, retry] = useState(0)
   useEffect(() => {
     let current = true
     setError('')
+    setRead((prev) => ({ ...prev, loading: true }))
     apiGet<ProjectsResponse>('/api/projects')
       .then((data) => {
         if (!current) return
@@ -45,13 +93,33 @@ export function useProjectScope(focus?: FocusIssue | null) {
       .catch((err) => {
         if (current) setError('读取项目失败：' + err.message)
       })
-    // Status enriches the project label. It never determines the target of a write.
+    // Status enriches the project label and read-only configuration. It never
+    // determines the target of a write and never discards known same-project
+    // facts when one read fails or returns a partial list.
     apiGet<{ projects: ProjectStatusView[] }>('/api/status')
       .then((data) => {
-        if (current && Array.isArray(data.projects)) setInfo(data.projects)
+        if (!current) return
+        if (!data || !Array.isArray(data.projects)) {
+          setRead((prev) => ({ ...prev, loading: false, error: '返回的项目资料格式异常' }))
+          return
+        }
+        const valid = data.projects.filter(isProjectStatus)
+        setInfo((prev) => mergeProjectInfo(prev, valid))
+        setRead({
+          loading: false,
+          loaded: true,
+          error: '',
+          returned: valid.map((p) => p.name),
+        })
       })
-      .catch(() => {
-        if (current) setInfo([])
+      .catch((err) => {
+        if (!current) return
+        setInfo(stripStaleRules)
+        setRead((prev) => ({
+          ...prev,
+          loading: false,
+          error: err instanceof Error ? err.message : '读取失败',
+        }))
       })
     return () => {
       current = false
@@ -73,6 +141,7 @@ export function useProjectScope(focus?: FocusIssue | null) {
   return {
     directory,
     info: info.find((p) => p.name === project),
+    read,
     projects,
     project: projects.includes(project) ? project : '',
     error: missing ? '原项目已不可用，请重新选择项目。' : error,
@@ -90,9 +159,16 @@ export function ProjectPicker({ scope }: { scope: ProjectScope }) {
         <Layers />
       </span>
       <span className="min-w-0">
-        <strong className="block truncate">{scope.project || '选择项目'}</strong>
-        {scope.info?.base && (
-          <span className="block truncate text-xs text-inkMuted">分支 · {scope.info.base}</span>
+        {scope.project ? (
+          <ProjectIdentity
+            project={scope.project}
+            info={scope.info}
+            read={scope.read}
+            variant="stacked"
+            testId="picker-project-identity"
+          />
+        ) : (
+          <strong className="block truncate">选择项目</strong>
         )}
       </span>
       <ChevronsUpDown size={16} className="ml-auto shrink-0 text-inkMuted" />
@@ -129,8 +205,10 @@ export function ProjectNav({ page, activeSession, count, go, search, children }:
     todo: Inbox,
     list: List,
     queue: GitMerge,
+    config: Box,
     logs: SquareTerminal,
     usage: ChartNoAxesColumn,
+    storage: HardDrive,
   }
   const link = (key: ProjectPage) => {
     const Icon = icons[key]
@@ -160,8 +238,10 @@ export function ProjectNav({ page, activeSession, count, go, search, children }:
       <div className="cv-group">最近会话</div>
       {children}
       <div className="cv-group">项目观察</div>
+      {link('config')}
       {link('logs')}
       {link('usage')}
+      {link('storage')}
     </>
   )
 }

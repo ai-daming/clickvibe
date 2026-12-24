@@ -37,6 +37,7 @@ func (h *observingHost) Merge(ctx context.Context, pr p.PR) error {
 }
 
 func TestHostedChecksEmptyObservationSurvivesRestart(t *testing.T) {
+	t.Parallel()
 	for _, manual := range []bool{false, true} {
 		s, f, pr, root := setup(t, manual)
 		h := &observingHost{fixture: f}
@@ -79,6 +80,7 @@ func TestHostedChecksEmptyObservationSurvivesRestart(t *testing.T) {
 }
 
 func TestHostedChecksInterruptionPausesWithoutRepair(t *testing.T) {
+	t.Parallel()
 	for _, manual := range []bool{false, true} {
 		s, f, pr, _ := setup(t, manual)
 		h := &observingHost{fixture: f, interrupted: true}

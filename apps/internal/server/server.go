@@ -128,12 +128,15 @@ type Server struct {
 	logIndexDB        *sql.DB
 	logIndexStmts     *logIndexWriter
 	logSegmentDecodes atomic.Int64
-	notifyMu          sync.Mutex
-	notify            []notifySink
-	finishMu          sync.Mutex
-	finishPending     map[string]bool
-	runnersMu         sync.Mutex
-	runners           map[string]runnerRecord // observation only, never consulted by scheduling
+	// segMaxOriginal is this server's segment roll bound; the default is
+	// segMaxOriginalDef and a test may shrink its own server's bound.
+	segMaxOriginal int64
+	notifyMu       sync.Mutex
+	notify         []notifySink
+	finishMu       sync.Mutex
+	finishPending  map[string]bool
+	runnersMu      sync.Mutex
+	runners        map[string]runnerRecord // observation only, never consulted by scheduling
 
 	// Storage & reclaim observation (#597): memory view plus a bounded
 	// persisted trend. Ingest writes; the GET path never does.
@@ -164,7 +167,10 @@ type Server struct {
 	copyTrendRestoreFault    func() error
 	// runSaveFault makes the next run-timing decision save fail, so a test
 	// can exercise durable residue recovery and idempotent retry.
-	runSaveFault            func(project, issue string) error
+	runSaveFault func(project, issue string) error
+	// itemEventReadHook, when set by a test, observes each visible issue
+	// event record the list runtime batch reads; nil in production.
+	itemEventReadHook       func(project, issue string)
 	serverStorage           *serverStorageScope
 	storageInstallDir       string
 	localRunner             *localRunnerScope
@@ -197,7 +203,7 @@ type Server struct {
 }
 
 func New(root string, projects []p.Project, hosts map[string]p.Host, board bool) (*Server, error) {
-	s := &Server{waits: map[string]waitNote{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}, subs: map[[2]string][]*eventStream{}}
+	s := &Server{waits: map[string]waitNote{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}, subs: map[[2]string][]*eventStream{}, segMaxOriginal: segMaxOriginalDef}
 	// #644: register for the on-demand segment retrieval hook so readers
 	// can fetch an offloaded copy by original identity.
 	tierServers.Store(filepath.Clean(root), s)
@@ -569,12 +575,20 @@ func (s *Server) Item(ctx context.Context, name, id string) (p.Item, error) {
 	return s.item(name, issue, d), nil
 }
 func (s *Server) item(n string, i p.Issue, d decision) p.Item {
+	it, _, _ := s.itemWithLease(n, i, d)
+	return it
+}
+
+// itemWithLease builds one display item and returns the adjusted decision and
+// the single lease snapshot it rendered, so a list's runtime projection agrees
+// with the run clock shown on the same item instead of reading the lease twice.
+func (s *Server) itemWithLease(n string, i p.Issue, d decision) (p.Item, decision, lease) {
 	if d.revision == "" && historical(i, s.pl(n).enrolledAt()) {
 		d.Hold = "paused"
 		d.Detail = "接入前已存在的工单，确认交办后可恢复执行。"
 	}
 	_, l := s.ownedLease(n, i.ID)
-	return s.displayItem(n, i, d, l)
+	return s.displayItem(n, i, d, l), d, l
 }
 
 // displayItem is also used by read-only progress observers. The caller
@@ -732,6 +746,7 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 		return nil, errors.New("unknown project")
 	}
 	items := []p.Item{}
+	rows := []itemRuntimeRow{}
 	for _, n := range s.Projects() {
 		if name != "" && name != n {
 			continue
@@ -745,8 +760,13 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 			return nil, e
 		}
 		for _, i := range issues {
-			items = append(items, s.item(n, i, records[decisionRef(i.ID)]))
+			it, d, l := s.itemWithLease(n, i, records[decisionRef(i.ID)])
+			items = append(items, it)
+			rows = append(rows, itemRuntimeRow{project: n, issue: i.ID, d: d, l: l})
 		}
+	}
+	if err := s.wireItemRuntime(ctx, items, rows); err != nil {
+		return nil, err
 	}
 	return items, nil
 }

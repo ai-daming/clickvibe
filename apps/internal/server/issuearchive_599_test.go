@@ -32,6 +32,7 @@ import (
 // a first pack and an incremental pack alike recover by plain retry, and
 // a ".new" path occupied by a non-empty directory fails the same way.
 func TestArchiveSaveFailureKeepsSources(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	logEvent(t, s, j.Claim, "e1", "done", "first result", seed.head)
@@ -119,6 +120,7 @@ func TestArchiveSaveFailureKeepsSources(t *testing.T) {
 // is deleted and nothing is overwritten. An identical residue is
 // reclaimed without any archive write.
 func TestPackOrderAndConflictSource(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	at := s.now().UTC().Format(time.RFC3339Nano)
@@ -238,6 +240,7 @@ func TestPackOrderAndConflictSource(t *testing.T) {
 // query copy, a same-ID different-content residue fails the query with a
 // conflict instead of silently returning both or either.
 func TestLogsQueryResidueDedupAndConflict(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	logEvent(t, s, j.Claim, "e1", "done", "result", seed.head)
@@ -282,6 +285,7 @@ func TestLogsQueryResidueDedupAndConflict(t *testing.T) {
 // stripping the model bodies, and repeats without ever duplicating the
 // summary.
 func TestCompactionSummaryAndModelMetadata(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	logEvent(t, s, j.Claim, "e1", "done", "final result", seed.head)
@@ -353,6 +357,7 @@ func TestCompactionSummaryAndModelMetadata(t *testing.T) {
 // are not active and not already archived, stamping today's time — never
 // a directory age — and re-running imports nothing new.
 func TestLegacyImportFirstStartup(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	// The old deployment's own online record: without a real legacy event
@@ -391,6 +396,7 @@ func TestLegacyImportFirstStartup(t *testing.T) {
 // for good: once its lock is released in this process, the import
 // retries, confirms against the host and stamps the mark.
 func TestLegacyImportBusyProjectRecovers(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	logEvent(t, s, j.Claim, "old1", "done", "legacy online record", seed.head)
@@ -423,6 +429,7 @@ func TestLegacyImportBusyProjectRecovers(t *testing.T) {
 // events, no archive, no artifacts — is unknown history: the import never
 // queries the host for it and never stamps it.
 func TestLegacyImportNoLocalRecordNoHost(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	_, _ = finishIssue(t, s, f)
 	if err := os.Remove(s.endmarkPath("demo", "opaque")); err != nil {
@@ -448,6 +455,7 @@ func TestLegacyImportNoLocalRecordNoHost(t *testing.T) {
 // archival: the sweep runs the due issues concurrently and B packs while
 // A is still waiting on its host.
 func TestSlowHostOtherProjectProgresses(t *testing.T) {
+	t.Parallel()
 	d := testRepo(t)
 	slow := &blockingHost{fixture: &fixture{issues: []p.Issue{{ID: "slowid", Title: "slow", Body: "goal"}}, base: seed.base}, release: make(chan struct{}), entered: make(chan struct{})}
 	fast := &fixture{issues: []p.Issue{{ID: "fastid", Title: "fast", Body: "goal"}}, base: seed.base}
@@ -524,6 +532,7 @@ func TestSlowHostOtherProjectProgresses(t *testing.T) {
 // A manual approval on a manual project ends the issue for real: the end
 // mark is written and a release without terminal state never rewrites it.
 func TestManualApprovalEndsIssue(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, true)
 	j, r := ready(t, s)
 	if err := s.Finish(t.Context(), j.Claim, r); err != nil {
@@ -582,6 +591,7 @@ func TestManualApprovalEndsIssue(t *testing.T) {
 // sweep keeps the sources, reports corruption, and a repaired archive
 // lets the next round pack exactly once.
 func TestBadArchiveRetry(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	logEvent(t, s, j.Claim, "e1", "done", "first", seed.head)
@@ -663,6 +673,7 @@ func (h *blockingHost) Get(ctx context.Context, id string) (p.Issue, error) {
 // compaction residue is exempted, and a model event arriving after the
 // compaction never re-introduces its body permanently.
 func TestArchiveModelMetadataFingerprintGuard(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	logEvent(t, s, j.Claim, "e1", "done", "final result", seed.head)
@@ -774,6 +785,7 @@ func TestArchiveModelMetadataFingerprintGuard(t *testing.T) {
 // — verified tombstones, no operable copy left — never wakes the host
 // again: repeated sweeps cost zero host reads.
 func TestExpiredArtifactsRepeatedSweepNoHost(t *testing.T) {
+	t.Parallel()
 	s, f, _, _ := setup(t, false)
 	j, _ := finishIssue(t, s, f)
 	tempDigest := putArtifact(t, s, "demo", "opaque", "screenshots/shot.png", "temp shot")

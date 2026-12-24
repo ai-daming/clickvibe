@@ -146,10 +146,13 @@ type member struct {
 	wt              string
 	start           string // real base of the member's worktree
 	hist            []string
-	histGen         int       // bumped on every context rotation; a finishing call with an older generation never writes back
-	launchSeq       int       // this member's actual CLI launches across the run, 1-based; guarded by t.mu
-	lastLaunch      launchRef // latest actual CLI launch, for native tool correlation; guarded by t.mu
-	sessionNoteDone bool      // the no-session persistence note was already logged once (t.mu)
+	histGen         int         // bumped on every context rotation; a finishing call with an older generation never writes back
+	launchSeq       int         // this member's actual CLI launches across the run, 1-based; guarded by t.mu
+	lastLaunch      launchRef   // latest actual CLI launch, for native tool correlation; guarded by t.mu
+	curLaunch       *launchSpan // the member's in-flight CLI launch; guarded by t.mu
+	curModel        string      // that launch's explicitly named model; cleared with it; guarded by t.mu
+	curProvider     string      // that launch's explicitly named provider; cleared with it; guarded by t.mu
+	sessionNoteDone bool        // the no-session persistence note was already logged once (t.mu)
 	stop            context.CancelFunc
 	item            string          // batch identity (request/position) of the member's current delegation
 	discussionFrom  string          // non-empty only while a worker answers a discussion; protected by t.mu
@@ -256,12 +259,13 @@ type team struct {
 	pendingReview  *protocol.Review  // formal record whose persistence was not confirmed on this claim
 	pendingErr     error             // last bounded cause for the pending record
 	evSeq          int
-	evdSeq         map[string]int // per-kind per-member evidence record sequences (#642, tools.go); guarded by mu
+	evdSeq         map[string]int    // per-kind per-member evidence record sequences (#642, tools.go); guarded by mu
+	execObsMu      sync.Mutex        // guards the bounded recent execution facts (#824)
+	execObs        []ExecObservation // recent execution facts, oldest first, kept for reviewer handoff (#824)
 	logErr         error
 	originalMu     sync.Mutex
-	originals      map[string]bool // digests of beyond-limit model originals this team already spooled
-	launch         LaunchJournal   // per-CLI-launch journal; attached to every run, capture has no switch (#705)
-
+	originals      map[string]bool   // digests of beyond-limit model originals this team already spooled
+	launch         LaunchJournal     // per-CLI-launch journal; attached to every run, capture has no switch (#705)
 	reviewAnswered map[string]string // answered in review, checked by the next formal Lead turn
 
 	wctx   context.Context

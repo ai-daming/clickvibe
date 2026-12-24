@@ -27,6 +27,7 @@ func monitorExportDir(t *testing.T, s *Server, cli string) string {
 }
 
 func TestMonitorExportTeamAndRescan(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	j, _ := ready(t, s)
 	claim, project, issue := j.Claim, pr.Name, j.Issue.ID
@@ -95,6 +96,7 @@ func TestMonitorExportTeamAndRescan(t *testing.T) {
 }
 
 func TestMonitorExportFromArchiveAfterSourceMovedAway(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	j, r := ready(t, s)
 	claim, project, issue := j.Claim, pr.Name, j.Issue.ID
@@ -152,6 +154,7 @@ func TestMonitorExportFromArchiveAfterSourceMovedAway(t *testing.T) {
 }
 
 func TestMonitorExportIntakeNative(t *testing.T) {
+	t.Parallel()
 	s := intakeEnvFor(t)
 	scope := intakeScope("mon-conv")
 	ctx := context.Background()
@@ -185,6 +188,7 @@ func TestMonitorExportIntakeNative(t *testing.T) {
 }
 
 func TestMonitorExportRejectsUnsupportedExtensionAndCrossDigestName(t *testing.T) {
+	t.Parallel()
 	s := intakeEnvFor(t)
 	res := &MonitorExportResult{}
 	calls := 0
@@ -207,6 +211,7 @@ func TestMonitorExportRejectsUnsupportedExtensionAndCrossDigestName(t *testing.T
 // that record itself proves. A record without its own timing reports an
 // unknown window — never a scan or sync time standing in for the boundary.
 func TestMonitorExportGapNamesSourceAndProvenWindow(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	j, _ := ready(t, s)
 	claim, project, issue := j.Claim, pr.Name, j.Issue.ID

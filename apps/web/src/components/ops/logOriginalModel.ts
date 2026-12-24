@@ -8,6 +8,15 @@ import type { LogOriginalView } from '../../api/types'
 export const REQUEST_TIMEOUT_MS = 30_000
 export const DOWNLOAD_TIMEOUT_MS = 60_000
 
+/** Human-readable scope of one original request, for diagnostics. */
+export function originalScopeLabel(project: string, issue: string, id: string): string {
+  return [
+    project ? `项目 ${project}` : '项目未记录',
+    issue ? `工单 #${issue}` : '工单未记录',
+    id ? `事件 ${id}` : '事件 ID 未记录',
+  ].join(' · ')
+}
+
 export interface ItemState {
   status: 'loading' | 'error'
   message?: string

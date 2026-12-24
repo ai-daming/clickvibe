@@ -117,6 +117,7 @@ func journalTestFile(t *testing.T, h http.Handler, downloadURL string) string {
 }
 
 func TestJournalDetailReadsAssociationsGapsAndOriginals(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	j, _ := ready(t, s)
 	claim, project, issue, adir := j.Claim, pr.Name, j.Issue.ID, s.artifactDir(pr.Name, j.Issue.ID)
@@ -452,6 +453,7 @@ func TestJournalDetailReadsAssociationsGapsAndOriginals(t *testing.T) {
 }
 
 func TestJournalDetailAfterArchiveAndWorkspaceCleanup(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, false)
 	j, r := ready(t, s)
 	claim, project, issue, adir := j.Claim, pr.Name, j.Issue.ID, s.artifactDir(pr.Name, j.Issue.ID)

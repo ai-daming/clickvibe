@@ -3,6 +3,7 @@ import { apiGet } from '../api/client'
 import type { OpsLocateTarget } from './ops/contracts'
 import CollabDelivery from './replay/CollabDelivery'
 import CollabMembers from './replay/CollabMembers'
+import CollabRecords from './replay/CollabRecords'
 import CollabReview from './replay/CollabReview'
 import CollabSummary from './replay/CollabSummary'
 import CollabTimeline from './replay/CollabTimeline'
@@ -40,7 +41,11 @@ interface Props {
   onLocate?: (target: OpsLocateTarget) => void
 }
 
-export default function CollabView({ project, issue, onLocate }: Props) {
+export default function CollabView(props: Props) {
+  return <ScopedCollabView key={JSON.stringify([props.project, props.issue])} {...props} />
+}
+
+function ScopedCollabView({ project, issue, onLocate }: Props) {
   const [report, setReport] = useState<ReplayReport | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [mode, setMode] = useState<StreamMode>('connecting')
@@ -50,7 +55,8 @@ export default function CollabView({ project, issue, onLocate }: Props) {
   const merged = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const load = useCallback(
-    async (mine: number) => {
+    async () => {
+      const mine = ++gen.current
       const ctrl = new AbortController()
       const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS)
       try {
@@ -62,8 +68,7 @@ export default function CollabView({ project, issue, onLocate }: Props) {
         if (mine !== gen.current) return
         const parsed = parseReplayReport(rep, project, issue)
         if (!parsed) {
-          setReport(null)
-          setError('协作记录数据异常，已清除旧数据')
+          setError('协作记录数据异常，无法读取本次结果')
           return
         }
         setReport(parsed)
@@ -71,7 +76,6 @@ export default function CollabView({ project, issue, onLocate }: Props) {
       } catch (err) {
         clearTimeout(timer)
         if (mine !== gen.current) return
-        setReport(null)
         setError(err instanceof Error ? err.message : '读取协作记录失败')
       }
     },
@@ -83,7 +87,7 @@ export default function CollabView({ project, issue, onLocate }: Props) {
     setReport(null)
     setError(null)
     setMode('connecting')
-    void load(gen.current)
+    void load()
     return () => {
       gen.current++
       if (merged.current) clearTimeout(merged.current)
@@ -101,7 +105,7 @@ export default function CollabView({ project, issue, onLocate }: Props) {
     const startPolling = () => {
       if (poll || disposed) return
       setMode('polling')
-      poll = setInterval(() => void load(gen.current), POLL_MS)
+      poll = setInterval(() => void load(), POLL_MS)
     }
     const resetWatchdog = () => {
       if (watchdog) clearTimeout(watchdog)
@@ -132,7 +136,7 @@ export default function CollabView({ project, issue, onLocate }: Props) {
         }
         if (type === 'update') {
           if (merged.current) clearTimeout(merged.current)
-          merged.current = setTimeout(() => void load(gen.current), MERGE_MS)
+          merged.current = setTimeout(() => void load(), MERGE_MS)
         }
         resetWatchdog()
       }
@@ -161,13 +165,13 @@ export default function CollabView({ project, issue, onLocate }: Props) {
     return (
       <div className="space-y-2" data-testid="collab-view">
         <div role="alert" className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
-          {error}
+          项目 {project} · 工单 #{issue} · 协作记录读取失败：{error}。协作记录暂不可用，交付回执暂不可用，请重试。
         </div>
         <button
           type="button"
           onClick={() => {
             setError(null)
-            void load(gen.current)
+            void load()
           }}
           className="rounded-lg border border-line px-3 py-1 text-sm"
         >
@@ -217,8 +221,11 @@ export default function CollabView({ project, issue, onLocate }: Props) {
       </div>
 
       {error && (
-        <div role="alert" className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
-          {error}
+        <div role="alert" className="flex flex-wrap items-center gap-2 rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
+          <span>刷新协作记录失败 · {project} #{issue} · {error}。保留上次已读取的记录。</span>
+          <button type="button" onClick={() => void load()} className="rounded border border-line px-2 py-1 text-xs">
+            重试刷新协作记录
+          </button>
         </div>
       )}
 
@@ -227,6 +234,8 @@ export default function CollabView({ project, issue, onLocate }: Props) {
           部分可选记录字段异常，已按分区隔离：{report.notes.join('；')}
         </Note>
       )}
+
+      <CollabRecords report={report} timeline={timeline} onLocate={onLocate} />
 
       <CollabSummary report={report} range={timeline.range} timelineStatus={timeline.state.status} />
 

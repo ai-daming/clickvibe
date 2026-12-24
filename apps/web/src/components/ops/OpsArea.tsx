@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState, type ComponentType } from 'react'
-import { Activity, ChartNoAxesColumn, Database, List, MessagesSquare, Server, SquareTerminal } from 'lucide-react'
+import { Activity, ChartNoAxesColumn, Database, FolderKanban, List, MessagesSquare, Radio, Server, ShieldCheck, SquareTerminal } from 'lucide-react'
 import { apiGet } from '../../api/client'
 import type { ProjectsResponse } from '../../api/types'
 import type { LogLocate, UsageLocate } from './locate'
-import { OPS_SUBVIEWS, type OpsLocateTarget, type OpsSubview, type OpsViewProps } from './contracts'
+import { OPS_SUBVIEWS, RUNTIME_SUBVIEWS, type BoardScope, type OpsLocateTarget, type OpsSubview, type OpsViewProps, type RuntimeSubview } from './contracts'
 import OpsLogs from './OpsLogs'
 import OpsOverview from './OpsOverview'
 import OpsPosts from './OpsPosts'
@@ -23,10 +23,13 @@ import OpsUsage from './OpsUsage'
 // target exactly once — one navigation, one query. Props contract
 // (OpsViewProps) and the workspace jump (onOpenIssue) are fixed here.
 
-const VIEWS: Record<OpsSubview, ComponentType<OpsViewProps>> = {
+const VIEWS: Record<Exclude<OpsSubview, 'posts'>, ComponentType<OpsViewProps & { page?: RuntimeSubview }>> = {
   overview: OpsOverview,
   runtime: OpsRuntime,
-  posts: OpsPosts,
+  'runner-team': OpsRuntime,
+  'project-runtime': OpsRuntime,
+  channels: OpsRuntime,
+  audit: OpsRuntime,
   logs: OpsLogs,
   storage: OpsStorage,
   usage: OpsUsage,
@@ -38,6 +41,8 @@ export default function OpsArea({
   onEntryConsumed,
   scope,
   onScopeChange,
+  boardScope,
+  onBoardScopeChange,
   onNavigate,
 }: {
   onOpenIssue: (project: string, issue: string) => void
@@ -55,6 +60,8 @@ export default function OpsArea({
   onEntryConsumed?: () => void
   scope?: { project: string; page: OpsSubview }
   onScopeChange?: (value: { project: string; page: OpsSubview }) => void
+  boardScope?: BoardScope
+  onBoardScopeChange?: (scope: BoardScope) => void
   onNavigate?: () => void
 }) {
   // The first entry is folded into the initial state so the target subview
@@ -133,7 +140,7 @@ export default function OpsArea({
       setCollab(null)
       setLocate(target.locate)
       setSubview(target.view)
-      if (target.locate.project) setProject(target.locate.project)
+      if (target.locate.project !== undefined) setProject(target.locate.project)
     }
     // Remount the target view so a mount-time initialLocate / initialCollab
     // is consumed exactly once — one navigation, one query, never two.
@@ -148,8 +155,8 @@ export default function OpsArea({
     applyTarget(entry.target)
   }
 
-  // Manual tab switch: a fresh mount of the destination subview, with the
-  // previous locate and replay cleared so the old targeting cannot revive.
+  // Manual tab switches clear one-shot targets. The runtime tabs share the
+  // same mounted OpsRuntime and its status read.
   const selectSubview = useCallback((t: OpsSubview) => {
     setSubview((cur) => {
       if (cur !== t) {
@@ -169,11 +176,16 @@ export default function OpsArea({
     initialLocate: locate,
     initialCollab: collab,
   }
-  const View = VIEWS[subview]
+  const View = subview === 'posts' ? null : VIEWS[subview]
+  const runtimeSubview = RUNTIME_SUBVIEWS.find((view) => view.id === subview)
 
   const icons = {
     overview: List,
     runtime: Activity,
+    'runner-team': Server,
+    'project-runtime': FolderKanban,
+    channels: Radio,
+    audit: ShieldCheck,
     posts: MessagesSquare,
     logs: SquareTerminal,
     storage: Database,
@@ -216,7 +228,9 @@ export default function OpsArea({
               {error}
             </div>
           )}
-          <View key={navKey} {...props} />
+          {View
+            ? <View key={navKey} {...props} page={runtimeSubview} />
+            : <OpsPosts key={navKey} {...props} scope={boardScope} onScopeChange={onBoardScopeChange} />}
         </div>
       </main>
     </>

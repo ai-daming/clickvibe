@@ -6,7 +6,7 @@ import (
 	"testing"
 	_ "unsafe" // for the test-only binding to Team's sandbox tool path
 
-	"github.com/ai-daming/clickvibe/apps/internal/testutil/fsbox"
+	"github.com/ai-daming/clickvibe/apps/internal/sandboxtest"
 )
 
 // Bind the existing Team fixture seam without exposing a production override
@@ -19,5 +19,5 @@ var recoverySandboxToolPath string
 // from serial tests and join the Runner before cleanup restores the path.
 func UseRecoverySandboxStandIn(t *testing.T) {
 	t.Helper()
-	fsbox.UseIfNestedDenied(t, &recoverySandboxToolPath)
+	sandboxtest.UseIfNestedDenied(t, &recoverySandboxToolPath)
 }

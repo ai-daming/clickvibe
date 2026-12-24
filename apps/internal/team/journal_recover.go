@@ -367,6 +367,10 @@ func harvestNativeSource(spoolDir string, meta protocol.JournalSummary) string {
 		StateDir:    meta.NativeSource,
 		Roots:       nativeJournalRoots(meta.CLI),
 		Persistence: meta.CLI != "",
+		// No HostOS/HostArch: recovery runs on whatever machine salvages
+		// the spool, and its platform is not a fact about where the CLI
+		// ran. The launch-time record, when one was archived, already
+		// carries the launcher's platform; an absent one stays absent.
 		// Recovery regenerates the interrupted launch's usage.json under
 		// that dead launch's own identity — never the recovering run's —
 		// so its bytes stay bound to the spool it was salvaged for.
