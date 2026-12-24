@@ -1,0 +1,263 @@
+import { afterEach, expect, it, vi } from 'vitest'
+import { render, screen, waitFor, within } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import ProjectPage from './components/ProjectPage'
+import type { HistoryPageResponse, Item } from './api/types'
+import { jsonResponse, makeItem } from './test/helpers'
+
+// Issue #843: the 历史 / 全部 list scopes over GET /api/items/history —
+// paged project history with evidence-backed terminal outcomes, dedup by
+// project+issue id, scope-local search that can keep paging, partial
+// 「已知历史」 coverage and failure paths that keep loaded records.
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  localStorage.clear()
+})
+
+function scopeOf(project = 'demo') {
+  return { project } as never
+}
+
+function renderList(items: Item[], props: Record<string, unknown> = {}) {
+  return render(
+    <ProjectPage
+      page="list"
+      scope={scopeOf()}
+      items={items}
+      error={null}
+      stale={false}
+      loading={false}
+      refresh={() => {}}
+      openIssue={vi.fn()}
+      {...props}
+    />,
+  )
+}
+
+function historyItem(id: string, patch: Partial<Item> = {}): Item {
+  return makeItem({ issue: { id, title: `历史工单 ${id}`, body: '' }, status: '', pr: { id: '', branch: '', head: '', base: '' }, ...patch })
+}
+
+function page(items: Item[], next?: string, extra: Partial<HistoryPageResponse> = {}): HistoryPageResponse {
+  return { items, next_cursor: next, ...extra }
+}
+
+it('keeps the default open scope untouched: no history request, status filter intact', async () => {
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path.startsWith('/api/items/history')) throw new Error('history must not be fetched in the open scope')
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const open = makeItem({ issue: { id: '900', title: '开放工单', body: '' }, status: 'running' })
+  const user = userEvent.setup()
+  renderList([open])
+  expect(screen.getByTestId('ops-item-demo-900')).toBeInTheDocument()
+  // Scope control defaults to 开放.
+  expect(screen.getByTestId('scope-open')).toHaveAttribute('aria-pressed', 'true')
+  await user.click(screen.getByTestId('scope-history'))
+  await waitFor(() => expect(fetchMock).toHaveBeenCalled())
+  await user.click(screen.getByTestId('scope-open'))
+  // Back on the open scope the open row is the only one rendered again.
+  expect(screen.getByTestId('ops-item-demo-900')).toBeInTheDocument()
+  expect(screen.queryByTestId('scope-history-note')).not.toBeInTheDocument()
+})
+
+it('loads history pages for the current project, shows terminal outcomes and filters other projects', async () => {
+  const paths: string[] = []
+  const fetchMock = vi.fn(async (path: string) => {
+    paths.push(path)
+    if (path === '/api/items/history?project=demo&cursor=') {
+      return jsonResponse(
+        page([
+          historyItem('701', { outcome: 'delivered', status: 'closed' }),
+          historyItem('702', { outcome: 'closed' }),
+          historyItem('703', { outcome: 'cancelled' }),
+          historyItem('704', { project: 'beta' }), // same run, foreign project: never shown
+        ]),
+      )
+    }
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  renderList([])
+  await user.click(screen.getByTestId('scope-history'))
+  expect(await screen.findByTestId('ops-item-demo-701')).toBeInTheDocument()
+  expect(fetchMock).toHaveBeenCalledWith('/api/items/history?project=demo&cursor=', expect.anything())
+  expect(screen.queryByTestId('ops-item-beta-704')).not.toBeInTheDocument()
+  expect(screen.queryByTestId('ops-item-demo-704')).not.toBeInTheDocument()
+  const badgeText = (id: string) =>
+    screen
+      .getAllByTestId('status-badge')
+      .find((node) => node.closest(`[data-testid="ops-item-demo-${id}"]`))!.textContent
+  expect(badgeText('701')).toBe('已交付')
+  expect(badgeText('702')).toBe('已关闭')
+  expect(badgeText('703')).toBe('已取消')
+})
+
+it('pages through cursor continuations and deduplicates overlapping records in 历史', async () => {
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/items/history?project=demo&cursor=')
+      return jsonResponse(page([historyItem('801'), historyItem('802')], 'tok-2'))
+    if (path === '/api/items/history?project=demo&cursor=tok-2')
+      return jsonResponse(page([historyItem('802'), historyItem('803')]))
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  renderList([])
+  await user.click(screen.getByTestId('scope-history'))
+  await screen.findByTestId('ops-item-demo-801')
+  expect(screen.getByTestId('history-more')).toBeInTheDocument()
+  await user.click(screen.getByTestId('history-more'))
+  expect(await screen.findByTestId('ops-item-demo-803')).toBeInTheDocument()
+  expect(screen.getAllByTestId('issue-id').filter((n) => n.textContent === '#802')).toHaveLength(1)
+  expect(screen.queryByTestId('history-more')).not.toBeInTheDocument()
+})
+
+it('merges 全部 from open and history deduplicated by project+issue id, open record preferred', async () => {
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/items/history?project=demo&cursor=')
+      return jsonResponse(
+        page([
+          historyItem('900', { issue: { id: '900', title: '历史副本 900', body: '' }, outcome: 'delivered' }),
+          historyItem('901', { outcome: 'closed' }),
+        ]),
+      )
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const open = makeItem({ issue: { id: '900', title: '开放工单 900', body: '' }, status: 'running' })
+  const user = userEvent.setup()
+  renderList([open])
+  await user.click(screen.getByTestId('scope-all'))
+  await screen.findByTestId('ops-item-demo-901')
+  const row = screen.getByTestId('ops-item-demo-900')
+  expect(within(row).getByText('开放工单 900')).toBeInTheDocument()
+  expect(screen.queryByText('历史副本 900')).not.toBeInTheDocument()
+  // Exactly one row per issue id.
+  expect(screen.getAllByTestId('ops-item-demo-900')).toHaveLength(1)
+})
+
+it('keeps loaded records and the cursor when a continuation fails, then continues after retry', async () => {
+  let failSecond = true
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/items/history?project=demo&cursor=')
+      return jsonResponse(page([historyItem('811')], 'tok-fail'))
+    if (path === '/api/items/history?project=demo&cursor=tok-fail') {
+      if (failSecond) return jsonResponse({ error: 'boom' }, 500)
+      return jsonResponse(page([historyItem('812')]))
+    }
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  renderList([])
+  await user.click(screen.getByTestId('scope-history'))
+  await screen.findByTestId('ops-item-demo-811')
+  await user.click(screen.getByTestId('history-more'))
+  const alert = await screen.findByTestId('history-more-error')
+  expect(alert).toHaveTextContent('已保留已加载的 1 条')
+  // Records stay, no "empty" or "complete" conclusion.
+  expect(screen.getByTestId('ops-item-demo-811')).toBeInTheDocument()
+  expect(screen.queryByText('暂无历史工单')).not.toBeInTheDocument()
+  failSecond = false
+  await user.click(within(alert).getByRole('button', { name: '继续读取' }))
+  expect(await screen.findByTestId('ops-item-demo-812')).toBeInTheDocument()
+  expect(screen.queryByTestId('history-more-error')).not.toBeInTheDocument()
+})
+
+it('reports a failed first page with a working retry instead of an empty history', async () => {
+  let fail = true
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/items/history?project=demo&cursor=') {
+      if (fail) return jsonResponse({ error: 'boom' }, 500)
+      return jsonResponse(page([historyItem('821')]))
+    }
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  renderList([])
+  await user.click(screen.getByTestId('scope-history'))
+  const alert = await screen.findByTestId('history-first-error')
+  expect(alert).toHaveTextContent('读取历史工单失败')
+  expect(screen.queryByText('暂无历史工单')).not.toBeInTheDocument()
+  fail = false
+  await user.click(within(alert).getByRole('button', { name: '重试' }))
+  expect(await screen.findByTestId('ops-item-demo-821')).toBeInTheDocument()
+})
+
+it('marks partial source coverage as 已知历史 with the returned reason', async () => {
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/items/history?project=demo&cursor=')
+      return jsonResponse(page([historyItem('831')], undefined, { partial: true, reason: '早期归档未覆盖 2024 年' }))
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  renderList([])
+  await user.click(screen.getByTestId('scope-history'))
+  const note = await screen.findByTestId('history-partial')
+  expect(note).toHaveTextContent('已知历史')
+  expect(note).toHaveTextContent('早期归档未覆盖 2024 年')
+  expect(screen.getByTestId('ops-item-demo-831')).toBeInTheDocument()
+})
+
+it('searches inside the selected scope and keeps paging to find more matches', async () => {
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/items/history?project=demo&cursor=')
+      return jsonResponse(page([historyItem('841', { issue: { id: '841', title: '导出 CSV', body: '' } })], 'tok-2'))
+    if (path === '/api/items/history?project=demo&cursor=tok-2')
+      return jsonResponse(page([historyItem('842', { issue: { id: '842', title: 'CSV 导出增强', body: '' } })]))
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  renderList([])
+  await user.click(screen.getByTestId('scope-history'))
+  await screen.findByTestId('ops-item-demo-841')
+  await user.type(screen.getByRole('searchbox', { name: '搜索当前项目工单' }), 'csv')
+  // Scope-local match only; the open scope has no rows here.
+  expect(screen.getByTestId('ops-item-demo-841')).toBeInTheDocument()
+  expect(screen.getByTestId('history-search-note')).toHaveTextContent('搜索只覆盖已加载的记录')
+  await user.click(screen.getByTestId('history-more'))
+  expect(await screen.findByTestId('ops-item-demo-842')).toBeInTheDocument()
+  expect(screen.getAllByRole('button', { name: /CSV/ }).length).toBe(2)
+})
+
+it('opens a history issue and its team dialog from the row without execution actions', async () => {
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/items/history?project=demo&cursor=')
+      return jsonResponse(
+        page([
+          historyItem('851', {
+            outcome: 'delivered',
+            status: 'closed',
+            progress: {
+              stage: '已交付',
+              pulse: '',
+              needs_action: false,
+              members: [{ role: 'worker', id: 'w1', state: 'idle' }],
+            },
+          }),
+        ]),
+      )
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const onOpen = vi.fn()
+  const onOpenTeam = vi.fn()
+  const user = userEvent.setup()
+  renderList([], { onOpenIssue: onOpen, openIssue: onOpen, onOpenTeam })
+  await user.click(screen.getByTestId('scope-history'))
+  const row = await screen.findByTestId('ops-item-demo-851')
+  // 讨论 and 团队 entrances stay available on the terminal row.
+  await user.click(within(row).getByTestId('open-issue'))
+  expect(onOpen).toHaveBeenCalledWith('demo', '851')
+  await user.click(within(row).getByTestId('open-team'))
+  expect(onOpenTeam).toHaveBeenCalledWith('demo', '851')
+  // No execution control is rendered from the row.
+  expect(within(row).queryByRole('button', { name: /批准|取消|暂停/ })).not.toBeInTheDocument()
+})
