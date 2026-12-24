@@ -514,6 +514,24 @@ export interface ApprovalPreviewView {
   reason?: string
   protected_paths_hit?: string[]
   error?: string
+  comparison?: ApprovalComparisonView
+}
+
+// One hypothetical mode's trial for the same verified candidate (#847
+// scenario 15). mode 'unknown' carries a bounded error reason instead of a
+// guess, and no trial ever reads as a saved or effective setting.
+export interface ApprovalTrialView {
+  mode: 'manual' | 'branch' | 'paths' | 'auto' | 'unknown'
+  branch_wide?: boolean
+  reason?: string
+  protected_paths_hit?: string[]
+  error?: string
+}
+
+export interface ApprovalComparisonView {
+  auto: ApprovalTrialView
+  rules: ApprovalTrialView
+  manual: ApprovalTrialView
 }
 
 export interface RunnerStatusView {

@@ -6,16 +6,26 @@ import type { ApprovalPreviewView, Item } from '../api/types'
 // Candidate delivery-rule preview (#847). A trial computation only: it
 // reuses the Server's own delivery judgment for one verifiable candidate,
 // never writes configuration, never mutates the candidate or any approval,
-// and never stands in for the effective rule above it. The console has no
-// rule-save capability in this version — delivery rules come from the
-// Server's startup configuration — so this component renders that
-// documented limitation and the existing management entry instead of a
-// write switch.
+// and never stands in for the effective rule above it. The scenario-15
+// control compares hypothetical 自动 / 按规则 / 全部人工 trials for the
+// same candidate; no comparison outcome is a saved or effective setting.
+// The console has no rule-save capability in this version — delivery rules
+// come from the Server's startup configuration — so this component renders
+// that documented limitation and the existing management entry instead of
+// a write switch.
 interface Props {
   project: string
   /** The candidate to preview; absent or lacking a head means nothing to compute. */
   candidate?: Item
 }
+
+type TrialKey = keyof NonNullable<ApprovalPreviewView['comparison']>
+
+const TRIALS: { key: TrialKey; label: string }[] = [
+  { key: 'auto', label: '自动' },
+  { key: 'rules', label: '按规则' },
+  { key: 'manual', label: '全部人工' },
+]
 
 const MODE_LABEL: Record<ApprovalPreviewView['mode'], string> = {
   manual: '全部人工',
@@ -27,13 +37,43 @@ const MODE_LABEL: Record<ApprovalPreviewView['mode'], string> = {
 
 const short = (value: string) => <code className="rounded bg-surface px-1">{value.slice(0, 12)}</code>
 
+const modeLabel = (mode: ApprovalPreviewView['mode']) => MODE_LABEL[mode] ?? mode
+
+// TrialDetail renders one hypothetical trial outcome; a trial that could
+// not conclude shows its bounded cause and never reads as automatic delivery.
+function TrialDetail({ trial }: { trial: NonNullable<ApprovalPreviewView['comparison']>['rules'] }) {
+  return (
+    <div data-testid="project-preview-trial" className="mt-1.5 space-y-1">
+      <p className="break-words font-medium text-ink">
+        <span data-testid="project-preview-trial-mode">{modeLabel(trial.mode)}</span>
+        {trial.branch_wide ? '（整份业务改动门禁）' : ''}
+      </p>
+      {trial.reason && <p className="break-words leading-5 text-ink">{trial.reason}</p>}
+      {trial.error && (
+        <p role="alert" className="break-words leading-5 text-danger">
+          <TriangleAlert size={13} aria-hidden="true" className="mr-1 inline" />
+          {trial.error}。试算未得出结论时不推断为自动合并，请以实际交付为准。
+        </p>
+      )}
+      {trial.protected_paths_hit && trial.protected_paths_hit.length > 0 && (
+        <p className="break-all leading-5 text-inkMuted">
+          命中受保护路径：{trial.protected_paths_hit.join('、')}
+        </p>
+      )}
+    </div>
+  )
+}
+
 export default function ProjectDeliveryPreview({ project, candidate }: Props) {
   const head = typeof candidate?.pr?.head === 'string' ? candidate.pr.head : ''
   const base = typeof candidate?.pr?.base === 'string' ? candidate.pr.base : ''
   const issue = candidate?.issue?.id ?? ''
   const [preview, setPreview] = useState<ApprovalPreviewView | null>(null)
+  const [previewKey, setPreviewKey] = useState('')
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const [trial, setTrial] = useState<TrialKey>('rules')
+  const requestKey = `${project}\n${head}\n${base}`
 
   useEffect(() => {
     if (!project || !head || !base) return
@@ -48,6 +88,7 @@ export default function ProjectDeliveryPreview({ project, candidate }: Props) {
         // A preview bound to another candidate never stands in for this one.
         if (data.head && data.head !== head) return
         setPreview(data)
+        setPreviewKey(requestKey)
         setLoading(false)
       })
       .catch((err) => {
@@ -59,7 +100,12 @@ export default function ProjectDeliveryPreview({ project, candidate }: Props) {
     return () => {
       current = false
     }
-  }, [project, head, base])
+  }, [project, head, base, requestKey])
+
+  // Only the response bound to the candidate on screen may render; an older
+  // candidate's preview never stands in after a project, head or base change.
+  const currentPreview = preview && previewKey === requestKey ? preview : null
+  const comparison = currentPreview?.comparison
 
   const computable = !!(project && head && base)
   return (
@@ -96,35 +142,75 @@ export default function ProjectDeliveryPreview({ project, candidate }: Props) {
                 试算读取失败：{error}。未得到结果前不推断为自动合并。
               </p>
             )}
-            {preview && (
+            {currentPreview && (
               <div data-testid="project-preview-result" className="mt-1.5 space-y-1">
                 <p className="break-words font-medium text-ink">
-                  <span data-testid="project-preview-mode">{MODE_LABEL[preview.mode] ?? preview.mode}</span>
-                  {preview.branch_wide ? '（整份业务改动门禁）' : ''}
+                  <span data-testid="project-preview-mode">{modeLabel(currentPreview.mode)}</span>
+                  {currentPreview.branch_wide ? '（整份业务改动门禁）' : ''}
                 </p>
-                {preview.reason && (
+                {currentPreview.reason && (
                   <p className="break-words leading-5 text-ink">
-                    {preview.mode === 'unknown' ? '试算未得出结论：' : '试算依据：'}
-                    {preview.reason}
+                    {currentPreview.mode === 'unknown' ? '试算未得出结论：' : '试算依据：'}
+                    {currentPreview.reason}
                   </p>
                 )}
-                {preview.error && (
+                {currentPreview.error && (
                   <p
                     role="alert"
                     data-testid="project-preview-unknown"
                     className="break-words leading-5 text-danger"
                   >
                     <TriangleAlert size={13} aria-hidden="true" className="mr-1 inline" />
-                    {preview.error}。数据不足时不推断为自动合并，请以实际交付为准。
+                    {currentPreview.error}。数据不足时不推断为自动合并，请以实际交付为准。
                   </p>
                 )}
-                {preview.protected_paths_hit && preview.protected_paths_hit.length > 0 && (
+                {currentPreview.protected_paths_hit && currentPreview.protected_paths_hit.length > 0 && (
                   <p className="break-all leading-5 text-inkMuted">
-                    命中受保护路径：{preview.protected_paths_hit.join('、')}
+                    命中受保护路径：{currentPreview.protected_paths_hit.join('、')}
                   </p>
                 )}
                 <p className="break-words leading-5 text-inkMuted">
                   试算只读配置与候选，不写配置、不改变当前候选或审批结果；实际生效值以「生效规则」为准。
+                </p>
+              </div>
+            )}
+            {comparison && (
+              <div
+                data-testid="project-preview-comparison"
+                className="mt-3 space-y-1.5 border-t border-line pt-2"
+              >
+                <p className="font-medium text-ink">同一候选的三种假设模式对比（试算）</p>
+                <div
+                  role="radiogroup"
+                  aria-label="假设模式对比"
+                  data-testid="project-preview-modes"
+                  className="flex flex-wrap gap-1.5"
+                >
+                  {TRIALS.map(({ key, label }) => {
+                    const selected = trial === key
+                    return (
+                      <label
+                        key={key}
+                        className={`cursor-pointer rounded-full border px-2.5 py-1 ${
+                          selected ? 'border-accent text-ink' : 'border-line text-inkMuted'
+                        }`}
+                      >
+                        <input
+                          type="radio"
+                          name="project-preview-trial-mode"
+                          value={key}
+                          checked={selected}
+                          onChange={() => setTrial(key)}
+                          className="sr-only"
+                        />
+                        {label}
+                      </label>
+                    )
+                  })}
+                </div>
+                <TrialDetail trial={comparison[trial]} />
+                <p className="break-words leading-5 text-inkMuted">
+                  三种结果都只是试算：都不写配置、不改变当前候选或审批结果，也不代表合并必然成功。
                 </p>
               </div>
             )}

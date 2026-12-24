@@ -76,13 +76,41 @@ function discussionError(err: unknown, project: string, issue: string) {
   return err instanceof Error ? `${scope}：${err.message}` : scope
 }
 
+// #847: the rules-page origin survives a browser refresh through session
+// storage — same tab only, no cross-tab or cross-window leak. A stored
+// origin that is malformed is dropped; the origin itself never names a
+// substitute issue.
+const CONFIG_RETURN_KEY = 'cv.config-return'
+
+function readConfigReturn(): { project: string; issue: string } | null {
+  try {
+    const raw = window.sessionStorage?.getItem(CONFIG_RETURN_KEY)
+    if (!raw) return null
+    const v = JSON.parse(raw) as { project?: unknown; issue?: unknown }
+    if (typeof v.project !== 'string' || typeof v.issue !== 'string' || !v.project || !v.issue) return null
+    return { project: v.project, issue: v.issue }
+  } catch {
+    return null
+  }
+}
+
+function writeConfigReturn(value: { project: string; issue: string } | null) {
+  try {
+    if (value) window.sessionStorage?.setItem(CONFIG_RETURN_KEY, JSON.stringify(value))
+    else window.sessionStorage?.removeItem(CONFIG_RETURN_KEY)
+  } catch {
+    // Storage being unavailable (private mode, quota) only loses the
+    // convenience of returning to the issue; nothing else depends on it.
+  }
+}
+
 export default function Workspace(props: WorkspaceProps) {
   const state = useProjectScope(props.focusIssue)
   // Approval recovery (request identity, failed-readback lock and in-flight
   // state) outlives the per-project ProjectDesk remount, keyed by candidate.
   const approvalHost = useApprovalHost()
   // Keep the page and each project's recent visits across project switches.
-  const [page, setPage] = useState<Page>('desk')
+  const [page, setPage] = useState<Page>(() => (readConfigReturn() ? 'config' : 'desk'))
   // Body-decision recovery lives for this Workspace lifetime, keyed by
   // project + issue, so switching tickets or projects keeps an unknown
   // write scoped to its ticket without browser persistence.
@@ -95,15 +123,22 @@ export default function Workspace(props: WorkspaceProps) {
   const detailReadStarted = useCallback(() => detailReadSeq.current, [])
   const [recent, setRecent] = useState(() => new Map<string, string[]>())
   // #847: the project rules page remembers the approval card it was opened
-  // from, so 返回工单 leads back to the exact issue across the project switch.
-  const [configReturn, setConfigReturn] = useState<{ project: string; issue: string } | null>(null)
+  // from, so 返回工单 leads back to the exact issue across the project switch
+  // and across a refresh of the same tab. The stored origin is cleared on
+  // any navigation away; a missing candidate falls back without opening
+  // another issue.
+  const [configReturn, setConfigReturnRaw] = useState(readConfigReturn)
+  const setConfigReturn = useCallback((value: { project: string; issue: string } | null) => {
+    writeConfigReturn(value)
+    setConfigReturnRaw(value)
+  }, [])
   const openProjectRules = useCallback(
     (project: string, issue: string) => {
       setConfigReturn({ project, issue })
       if (project && project !== state.project) state.select(project)
       setPage('config')
     },
-    [state],
+    [state, setConfigReturn],
   )
   // The composer unmounts on navigation. Keep unresolved first sends for this workbench.
   const [firstSends] = useState<FirstSends>(() => new Map())

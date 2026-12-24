@@ -33,6 +33,30 @@ type approvalPreviewView struct {
 	Reason            string   `json:"reason,omitempty"`
 	ProtectedPathsHit []string `json:"protected_paths_hit,omitempty"`
 	Error             *string  `json:"error,omitempty"`
+	// Comparison holds the hypothetical 自动 / 按规则 / 全部人工 trials for the
+	// same verified candidate (#847 scenario 15). Each entry is a trial only
+	// and never a saved or effective setting.
+	Comparison *approvalComparisonView `json:"comparison,omitempty"`
+}
+
+// approvalTrialView is one hypothetical mode's trial outcome for the same
+// candidate. An unresolvable trial carries a bounded cause and never reads
+// as automatic delivery.
+type approvalTrialView struct {
+	Mode              string   `json:"mode"`
+	BranchWide        bool     `json:"branch_wide,omitempty"`
+	Reason            string   `json:"reason,omitempty"`
+	ProtectedPathsHit []string `json:"protected_paths_hit,omitempty"`
+	Error             *string  `json:"error,omitempty"`
+}
+
+// approvalComparisonView fixes the three-mode vocabulary of scenario 15:
+// 自动 (no gate at all), 按规则 (the project's configured protections with
+// manual disabled) and 全部人工 (global manual approval).
+type approvalComparisonView struct {
+	Auto   approvalTrialView `json:"auto"`
+	Rules  approvalTrialView `json:"rules"`
+	Manual approvalTrialView `json:"manual"`
 }
 
 // previewGitTimeout bounds the optional Git reads of one preview request,
@@ -69,8 +93,13 @@ func (s *Server) serveApprovalPreview(w http.ResponseWriter, r *http.Request) {
 func (s *Server) approvalPreview(ctx context.Context, pr p.Project, head, base string) approvalPreviewView {
 	view := approvalPreviewView{TargetBranch: pr.Base, Head: head, Base: base}
 	if err := verify(ctx, pr, head, base); err != nil {
-		return unknownPreview(view, "候选无法核实（基线关系或提交读取失败）："+approvalGitFailureCause(err))
+		cause := "候选无法核实（基线关系或提交读取失败）：" + approvalGitFailureCause(err)
+		view := unknownPreview(view, cause)
+		unknown := unknownTrial(cause)
+		view.Comparison = &approvalComparisonView{Auto: unknown, Rules: unknown, Manual: unknown}
+		return view
 	}
+	view.Comparison = approvalComparison(ctx, pr, head, base)
 	wide, err := branchApprovalRequirement(pr)
 	if err != nil {
 		return unknownPreview(view, "保护分支规则无效："+err.Error())
@@ -91,14 +120,9 @@ func (s *Server) approvalPreview(ctx context.Context, pr p.Project, head, base s
 		if err := validateProtectedPaths(pr); err != nil {
 			return unknownPreview(view, "保护路径规则无效："+err.Error())
 		}
-		delta, err := candidateProtectedDelta(ctx, pr, base, head)
+		hits, err := protectedPathHits(ctx, pr, base, head)
 		if err != nil {
 			return unknownPreview(view, "受保护路径比对失败："+approvalGitFailureCause(err))
-		}
-		var hits []string
-		fields := strings.Split(delta, "\x00")
-		for index := 1; index < len(fields); index += 2 {
-			hits = append(hits, safeGitPath(fields[index]))
 		}
 		if len(hits) > 0 {
 			view.Mode = "paths"
@@ -113,6 +137,86 @@ func (s *Server) approvalPreview(ctx context.Context, pr p.Project, head, base s
 	view.Mode = "auto"
 	view.Reason = "项目未设置触发人工审批的规则；此候选无需人工审批"
 	return view
+}
+
+// approvalComparison runs the three hypothetical modes of scenario 15
+// against one already-verified candidate, using in-memory copies of the
+// project configuration only — no rule is persisted or altered.
+func approvalComparison(ctx context.Context, pr p.Project, head, base string) *approvalComparisonView {
+	return &approvalComparisonView{
+		Auto: approvalTrialView{
+			Mode:   "auto",
+			Reason: "假设自动（仅试算，试算中清空人工与保护规则）：此候选无需人工审批",
+		},
+		Rules: trialRules(ctx, pr, head, base),
+		Manual: approvalTrialView{
+			Mode:       "manual",
+			BranchWide: true,
+			Reason:     "假设全部人工（仅试算，启用全局人工审批）：所有交付都需人工批准",
+		},
+	}
+}
+
+// trialRules tries the 按规则 mode: manual disabled, the project's existing
+// protected-branch and protected-path patterns kept as configured. With no
+// configured patterns it says so explicitly and explains the resulting
+// match instead of implying a protection that does not exist.
+func trialRules(ctx context.Context, pr p.Project, head, base string) approvalTrialView {
+	rules := pr
+	rules.Manual = false
+	if wide, err := branchApprovalRequirement(rules); err != nil {
+		return unknownTrial("保护分支规则无效：" + err.Error())
+	} else if wide {
+		return approvalTrialView{
+			Mode:       "branch",
+			BranchWide: true,
+			Reason:     "假设按规则（仅试算）：目标分支 " + pr.Base + " 命中保护分支，整份业务改动需人工批准",
+		}
+	}
+	if len(rules.ProtectedPaths) == 0 {
+		return approvalTrialView{
+			Mode:   "auto",
+			Reason: "假设按规则（仅试算）：项目未配置保护分支与保护路径规则，此候选不会因规则触发人工审批",
+		}
+	}
+	if err := validateProtectedPaths(rules); err != nil {
+		return unknownTrial("保护路径规则无效：" + err.Error())
+	}
+	hits, err := protectedPathHits(ctx, rules, base, head)
+	if err != nil {
+		return unknownTrial("受保护路径比对失败：" + approvalGitFailureCause(err))
+	}
+	if len(hits) > 0 {
+		return approvalTrialView{
+			Mode:              "paths",
+			Reason:            "假设按规则（仅试算）：候选命中受保护路径，需人工批准",
+			ProtectedPathsHit: hits,
+		}
+	}
+	return approvalTrialView{
+		Mode:   "auto",
+		Reason: "假设按规则（仅试算）：目标分支未命中保护分支，候选未命中受保护路径；此候选无需人工审批",
+	}
+}
+
+// protectedPathHits returns the protected paths changed between base and
+// head — the same diff and matcher the delivery gate itself uses.
+func protectedPathHits(ctx context.Context, pr p.Project, base, head string) ([]string, error) {
+	delta, err := candidateProtectedDelta(ctx, pr, base, head)
+	if err != nil {
+		return nil, err
+	}
+	var hits []string
+	fields := strings.Split(delta, "\x00")
+	for index := 1; index < len(fields); index += 2 {
+		hits = append(hits, safeGitPath(fields[index]))
+	}
+	return hits, nil
+}
+
+func unknownTrial(cause string) approvalTrialView {
+	c := p.Diagnostic(cause)
+	return approvalTrialView{Mode: "unknown", Error: &c}
 }
 
 func unknownPreview(view approvalPreviewView, reason string) approvalPreviewView {

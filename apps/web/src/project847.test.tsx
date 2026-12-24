@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import Workspace from './components/Workspace'
+import ProjectDeliveryPreview from './components/ProjectDeliveryPreview'
 import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { Item } from './api/types'
 
@@ -21,6 +22,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
   localStorage.clear()
+  sessionStorage.clear()
 })
 
 const HEAD = 'abcd1234abcd1234'
@@ -129,6 +131,11 @@ describe('#847 project rules entry, trial preview and documented save limit', ()
         mode: 'paths',
         reason: '候选命中受保护路径，需人工批准',
         protected_paths_hit: ['AGENTS.md'],
+        comparison: {
+          auto: { mode: 'auto', reason: '假设自动（仅试算，试算中清空人工与保护规则）：此候选无需人工审批' },
+          rules: { mode: 'paths', reason: '假设按规则（仅试算）：候选命中受保护路径，需人工批准', protected_paths_hit: ['AGENTS.md'] },
+          manual: { mode: 'manual', branch_wide: true, reason: '假设全部人工（仅试算，启用全局人工审批）：所有交付都需人工批准' },
+        },
       }),
     )
     const config = await screen.findByTestId('project-config')
@@ -151,6 +158,123 @@ describe('#847 project rules entry, trial preview and documented save limit', ()
     expect(within(config).getByTestId('project-preview-limit')).toHaveTextContent('重启 Server')
     expect(within(config).queryByRole('switch')).toBeNull()
     expect(within(config).queryByRole('button', { name: /保存/ })).toBeNull()
+  })
+
+  it('compares the three hypothetical modes for the same candidate without refetching', async () => {
+    const user = userEvent.setup()
+    const mock = await openDeskAndRules(user, () => approvalItem(), (url) =>
+      jsonResponse({
+        project: 'demo',
+        target_branch: 'main',
+        head: url.searchParams.get('head'),
+        base: url.searchParams.get('base'),
+        mode: 'paths',
+        reason: '候选命中受保护路径，需人工批准',
+        protected_paths_hit: ['AGENTS.md'],
+        comparison: {
+          auto: { mode: 'auto', reason: '假设自动（仅试算，试算中清空人工与保护规则）：此候选无需人工审批' },
+          rules: { mode: 'paths', reason: '假设按规则（仅试算）：候选命中受保护路径，需人工批准', protected_paths_hit: ['AGENTS.md'] },
+          manual: { mode: 'manual', branch_wide: true, reason: '假设全部人工（仅试算，启用全局人工审批）：所有交付都需人工批准' },
+        },
+      }),
+    )
+    const previewArea = within(await screen.findByTestId('project-config')).getByTestId('project-preview')
+    const group = within(previewArea).getByTestId('project-preview-modes')
+    // Default selection is 按规则 and it is a radio control, not a switch.
+    expect(within(previewArea).getByTestId('project-preview-trial-mode')).toHaveTextContent('按规则')
+    expect(within(group).getByRole('radio', { name: '全部人工' })).not.toBeChecked()
+    await user.click(within(group).getByRole('radio', { name: '全部人工' }))
+    expect(within(previewArea).getByTestId('project-preview-trial')).toHaveTextContent('全部人工')
+    expect(within(previewArea).getByTestId('project-preview-trial')).toHaveTextContent('所有交付都需人工批准')
+    await user.click(within(group).getByRole('radio', { name: '自动' }))
+    expect(within(previewArea).getByTestId('project-preview-trial')).toHaveTextContent('自动：')
+    // Switching the compared mode is local: still exactly one preview request.
+    expect(mock.mock.calls.filter(([path]) => String(path).startsWith('/api/approval/preview'))).toHaveLength(1)
+    // The comparison never claims a merge or a saved setting.
+    expect(within(previewArea).getByTestId('project-preview-comparison')).toHaveTextContent('不代表合并必然成功')
+    expect(within(previewArea).getByTestId('project-preview-scope')).toHaveTextContent('试算结果，不是生效值')
+  })
+
+  it('drops an old preview when the candidate changes and never substitutes it', async () => {
+    const responses: Record<string, object> = {}
+    const mock = vi.fn(async (path: string) => {
+      if (path.startsWith('/api/approval/preview')) {
+        const url = new URL(path, 'http://test')
+        const body = responses[url.searchParams.get('head') ?? '']
+        if (!body) throw new Error('unexpected head ' + path)
+        // Delay the first answer so it can only arrive after the switch.
+        await new Promise((r) => setTimeout(r, 20))
+        return jsonResponse(body)
+      }
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', mock)
+    const base = { project: 'demo', target_branch: 'main' }
+    responses[HEAD] = { ...base, head: HEAD, base: BASE, mode: 'auto', reason: '项目未设置触发人工审批的规则；此候选无需人工审批' }
+    const view = render(
+      <ProjectDeliveryPreview project="demo" candidate={approvalItem()} />,
+    )
+    // Switch to another candidate before the first answer lands.
+    const OTHER = 'ffff9999ffff9999'
+    responses[OTHER] = {
+      ...base, head: OTHER, base: BASE, mode: 'paths',
+      reason: '候选命中受保护路径，需人工批准', protected_paths_hit: ['AGENTS.md'],
+      comparison: {
+        auto: { mode: 'auto', reason: '假设自动（仅试算，试算中清空人工与保护规则）：此候选无需人工审批' },
+        rules: { mode: 'paths', reason: '假设按规则（仅试算）：候选命中受保护路径，需人工批准', protected_paths_hit: ['AGENTS.md'] },
+        manual: { mode: 'manual', branch_wide: true, reason: '假设全部人工（仅试算，启用全局人工审批）：所有交付都需人工批准' },
+      },
+    }
+    view.rerender(
+      <ProjectDeliveryPreview
+        project="demo"
+        candidate={approvalItem({ pr: { id: '656', branch: 'candidate', head: OTHER, base: BASE } })}
+      />,
+    )
+    // The late, stale answer never renders as this candidate's result.
+    await screen.findByTestId('project-preview-trial')
+    expect(within(screen.getByTestId('project-preview')).getByTestId('project-preview-trial-mode')).toHaveTextContent('按规则')
+    expect(within(screen.getByTestId('project-preview')).getByTestId('project-preview-mode')).toHaveTextContent('命中受保护路径')
+    expect(screen.queryByText('自动：此候选无需人工审批')).toBeNull()
+    const heads = mock.mock.calls
+      .filter(([p]) => String(p).startsWith('/api/approval/preview'))
+      .map(([p]) => new URL(String(p), 'http://test').searchParams.get('head'))
+    expect(heads).toEqual([HEAD, OTHER])
+  })
+
+  it('restores the rules page origin after a refresh and returns to the exact issue', async () => {
+    const user = userEvent.setup()
+    await openDeskAndRules(user, () => approvalItem(), (url) =>
+      jsonResponse({
+        project: 'demo', target_branch: 'main', head: url.searchParams.get('head'),
+        base: url.searchParams.get('base'), mode: 'paths',
+        reason: '候选命中受保护路径，需人工批准', protected_paths_hit: ['AGENTS.md'],
+      }),
+    )
+    await screen.findByTestId('project-config')
+    // Simulate a browser refresh: a fresh Workspace over the same session.
+    cleanup()
+    render(<Workspace />)
+    const config = await screen.findByTestId('project-config')
+    // The rules page and its return origin are restored, never substituted.
+    expect(within(config).getByTestId('project-preview')).toBeVisible()
+    expect(within(config).getByTestId('config-return-issue')).toBeVisible()
+    await user.click(within(config).getByTestId('config-return-issue'))
+    expect(await screen.findByTestId('delivery-approval-card')).toHaveTextContent('#42')
+    expect(screen.queryByTestId('project-config')).toBeNull()
+  })
+
+  it('opens no substitute issue from a stale stored origin', async () => {
+    localStorage.setItem('cv-workbench-project', 'demo')
+    sessionStorage.setItem('cv.config-return', JSON.stringify({ project: 'demo', issue: '42' }))
+    // The item list keeps #42, but the discussion is gone server-side: the
+    // refresh must not open a different issue in its place.
+    stubWorkspace(() => approvalItem())
+    render(<Workspace />)
+    const config = await screen.findByTestId('project-config')
+    expect(within(config).getByTestId('config-return-issue')).toBeVisible()
+    expect(screen.queryByTestId('delivery-approval-card')).toBeNull()
+    sessionStorage.removeItem('cv.config-return')
   })
 
   it('returns from the rules page to the exact issue', async () => {
@@ -180,6 +304,8 @@ describe('#847 project rules entry, trial preview and documented save limit', ()
     const previewArea = within(await screen.findByTestId('project-config')).getByTestId('project-preview')
     expect(within(previewArea).getByTestId('project-preview-mode')).toHaveTextContent('无法试算')
     expect(within(previewArea).getByTestId('project-preview-unknown')).toHaveTextContent('不推断为自动合并')
+    // An unverifiable candidate offers no three-mode comparison to mistype as fact.
+    expect(within(previewArea).queryByTestId('project-preview-modes')).toBeNull()
   })
 
   it('keeps only known facts, the limitation and no auto claim when the preview read fails', async () => {

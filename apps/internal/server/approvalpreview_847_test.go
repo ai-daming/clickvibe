@@ -196,3 +196,144 @@ func TestApprovalPreview847(t *testing.T) {
 		t.Fatalf("preview moved the target branch: %s, want %s", got, base)
 	}
 }
+
+// TestApprovalPreviewComparison847 covers the scenario-15 control: the
+// hypothetical 自动 / 按规则 / 全部人工 trials for one verified candidate,
+// computed from in-memory copies only, with no configured patterns stated
+// explicitly and unverifiable candidates never reading as automatic.
+func TestApprovalPreviewComparison847(t *testing.T) {
+	t.Parallel()
+	dir := previewRepo(t)
+	base := gitTest(t, dir, "rev-parse", "refs/heads/main")
+	hit := previewCommit(t, dir, base, "AGENTS.md", "changed policy\n")
+	ordinary := previewCommit(t, dir, base, "docs/note.md", "note\n")
+
+	mk := func(name string, mutate func(*p.Project)) p.Project {
+		pr := p.Project{Name: name, Kind: "local", Path: dir, Base: "main"}
+		if mutate != nil {
+			mutate(&pr)
+		}
+		return pr
+	}
+	projects := []p.Project{
+		mk("paths-hit", func(pr *p.Project) { pr.ProtectedPaths = []string{"AGENTS.md"} }),
+		mk("no-rules", nil),
+		mk("release-branch", func(pr *p.Project) {
+			pr.Base = "release/1.0"
+			pr.ProtectedBranches = []string{"release/*"}
+			pr.ProtectedPaths = []string{"AGENTS.md"}
+		}),
+		mk("badpath", func(pr *p.Project) { pr.ProtectedPaths = []string{"AGENTS.md", "[bad"} }),
+		mk("manual-project", func(pr *p.Project) { pr.Manual = true }),
+	}
+	hosts := map[string]p.Host{}
+	f := &fixture{issues: []p.Issue{{ID: "opaque", Title: "work", Body: "goal"}}, base: base}
+	for _, pr := range projects {
+		hosts[pr.Name] = f
+	}
+	s, err := New(t.TempDir(), projects, hosts, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := s.Handler("private", "admin", "pass", &deskProbe{})
+
+	expect := func(trial approvalTrialView, mode string, wide bool, reasonSub, errSub string, hits ...string) {
+		t.Helper()
+		if trial.Mode != mode || trial.BranchWide != wide {
+			t.Fatalf("trial mode = %q wide=%v, want %q wide=%v", trial.Mode, trial.BranchWide, mode, wide)
+		}
+		if reasonSub != "" && !strings.Contains(trial.Reason, reasonSub) {
+			t.Fatalf("trial reason = %q, want substring %q", trial.Reason, reasonSub)
+		}
+		if len(trial.ProtectedPathsHit) != len(hits) {
+			t.Fatalf("trial hits = %v, want %v", trial.ProtectedPathsHit, hits)
+		}
+		for i, want := range hits {
+			if trial.ProtectedPathsHit[i] != want {
+				t.Fatalf("trial hits = %v, want %v", trial.ProtectedPathsHit, hits)
+			}
+		}
+		if errSub == "" {
+			if trial.Error != nil {
+				t.Fatalf("unexpected trial error %q", *trial.Error)
+			}
+		} else if trial.Error == nil || !strings.Contains(*trial.Error, errSub) {
+			t.Fatalf("trial error = %v, want substring %q", trial.Error, errSub)
+		}
+	}
+	check := func(query string, auto, rules, manual func(approvalTrialView)) approvalPreviewView {
+		t.Helper()
+		w, v := previewGet(t, h, query)
+		if w.Code != 200 || v.Comparison == nil {
+			t.Fatalf("%s: code=%d comparison=%v — %s", query, w.Code, v.Comparison, w.Body.String())
+		}
+		auto(v.Comparison.Auto)
+		rules(v.Comparison.Rules)
+		manual(v.Comparison.Manual)
+		return v
+	}
+
+	// paths-hit project, protected candidate: rules hits, auto clears, manual gates all.
+	v := check("?project=paths-hit&head="+hit+"&base="+base,
+		func(x approvalTrialView) { expect(x, "auto", false, "假设自动", "") },
+		func(x approvalTrialView) { expect(x, "paths", false, "假设按规则", "", "AGENTS.md") },
+		func(x approvalTrialView) { expect(x, "manual", true, "假设全部人工", "") },
+	)
+	// The effective judgment stays separate from the trials.
+	if v.Mode != "paths" {
+		t.Fatalf("effective mode = %q, want paths", v.Mode)
+	}
+
+	// An ordinary candidate under the same rules matches nothing.
+	check("?project=paths-hit&head="+ordinary+"&base="+base,
+		func(x approvalTrialView) { expect(x, "auto", false, "", "") },
+		func(x approvalTrialView) { expect(x, "auto", false, "未命中受保护路径", "") },
+		func(x approvalTrialView) { expect(x, "manual", true, "", "") },
+	)
+
+	// A project with no configured patterns says so explicitly in the rules trial.
+	check("?project=no-rules&head="+hit+"&base="+base,
+		func(x approvalTrialView) { expect(x, "auto", false, "", "") },
+		func(x approvalTrialView) { expect(x, "auto", false, "未配置保护分支与保护路径规则", "") },
+		func(x approvalTrialView) { expect(x, "manual", true, "", "") },
+	)
+
+	// The rules trial keeps the project's own protected-branch patterns.
+	check("?project=release-branch&head="+ordinary+"&base="+base,
+		func(x approvalTrialView) { expect(x, "auto", false, "", "") },
+		func(x approvalTrialView) { expect(x, "branch", true, "命中保护分支", "") },
+		func(x approvalTrialView) { expect(x, "manual", true, "", "") },
+	)
+
+	// A malformed pattern only degrades the trials that need it.
+	check("?project=badpath&head="+ordinary+"&base="+base,
+		func(x approvalTrialView) { expect(x, "auto", false, "", "") },
+		func(x approvalTrialView) { expect(x, "unknown", false, "", "保护路径规则无效") },
+		func(x approvalTrialView) { expect(x, "manual", true, "", "") },
+	)
+
+	// The effective manual rule stays visible while the auto trial clears it.
+	check("?project=manual-project&head="+ordinary+"&base="+base,
+		func(x approvalTrialView) { expect(x, "auto", false, "", "") },
+		func(x approvalTrialView) { expect(x, "auto", false, "", "") },
+		func(x approvalTrialView) { expect(x, "manual", true, "", "") },
+	)
+
+	// An unverifiable candidate leaves every trial unknown with the cause.
+	w, v := previewGet(t, h, "?project=paths-hit&head="+base+"&base="+base)
+	if w.Code != 200 || v.Comparison == nil || v.Mode != "unknown" {
+		t.Fatalf("unverified: code=%d mode=%q — %s", w.Code, v.Mode, w.Body.String())
+	}
+	for key, trial := range map[string]approvalTrialView{
+		"auto": v.Comparison.Auto, "rules": v.Comparison.Rules, "manual": v.Comparison.Manual,
+	} {
+		if trial.Mode != "unknown" || trial.Error == nil || !strings.Contains(*trial.Error, "候选无法核实") {
+			t.Fatalf("unverified %s trial = %+v, want unknown with cause", key, trial)
+		}
+	}
+
+	// The comparison never writes or moves the target branch.
+	if got := gitTest(t, dir, "rev-parse", "refs/heads/main"); got != base {
+		t.Fatalf("comparison moved the target branch: %s, want %s", got, base)
+	}
+}
