@@ -118,6 +118,7 @@ describe('#727 waiting reply attachment scope', () => {
       issue: '42',
       attachments: [],
       request_id: expect.stringMatching(/^[A-Za-z0-9_-]+$/),
+      expected_wait_id: '',
     })
   })
 })

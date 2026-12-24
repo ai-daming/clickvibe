@@ -60,7 +60,9 @@ describe('F2: bound timeline shows the issue discussion', () => {
       if (path.startsWith('/api/issues/discussion')) {
         return typeof discussionBody === 'object' && discussionBody !== null && 'then' in (discussionBody as object)
           ? await (discussionBody as Promise<Response>)
-          : jsonResponse({ messages: discussionBody })
+          : jsonResponse({ messages: discussionBody, item: {
+            ...item, result: { kind: 'needs_input', question: '请确认部署范围', wait_id: 'q1' },
+          } })
       }
       throw new Error('unexpected fetch: ' + path)
     })

@@ -3,7 +3,7 @@ import type { ConvView, Item, Message } from '../api/types'
 import { formatTime, mergeTimeline, roleName } from '../lib/derive'
 import ChatIssueBody, { type BodyDecisionView } from './ChatIssueBody'
 import DeliveryApprovalCard, { isDeliveryPhase } from './DeliveryApprovalCard'
-import { chatIssueStatus, isReviewing, scopedChatItem } from './chatIssueState'
+import { chatIssueStatus, currentQuestion, isReviewing, scopedChatItem } from './chatIssueState'
 import CollabView from './CollabView'
 import MaterialView from './MaterialView'
 import type { ApprovalProps } from './ApproveButton'
@@ -65,7 +65,12 @@ function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issu
   )
   const reviewing = isReviewing(item)
   const waiting = item && !['running', 'closed', 'cancelled'].includes(item.status)
-  const reason = waiting ? item.detail || item.progress?.pulse : ''
+  const fact = item && !item.wait_kind && item.status !== 'blocked' ? item.result : undefined
+  const question = currentQuestion(item)
+  const reason = waiting
+    ? [question, fact?.detail && fact.detail !== question ? fact.detail : ''].filter(Boolean).join(' ')
+      || item.detail || item.progress?.pulse || ''
+    : ''
   const waitNext = item && waitNextText(item)
   const hasDependencies = !!item && (dependencyRefs(item).length > 0 || waitingRefs(item).length > 0)
 

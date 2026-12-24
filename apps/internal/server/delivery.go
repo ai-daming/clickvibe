@@ -140,6 +140,9 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	if d.Hold != "" {
 		return ErrStale
 	}
+	// A newly reported execution result supersedes any earlier stored fact;
+	// the non-ready branch below stores its own verified outcome.
+	d.clearResult()
 	if r.Status == "wait" {
 		// A stable resumed run ends the previous failure streak. A lease
 		// written before ClaimedAt existed cannot prove a stable run.
@@ -313,15 +316,34 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 			return errors.New("unknown execution result")
 		}
 		if r.Status == "needs_input" && d.Proposal != nil && d.Proposal.Status == "" && d.Proposal.Question != "" {
-			// The run is ending on the ask that carried the proposal: the
-			// needs_input hold now waits on that proposal, so deciding it
-			// later releases exactly this wait.
-			if _, started, question := s.ownership(pr.Name, i.ID); started && question == d.Proposal.Question {
-				d.Proposal.Waiting = true
+			// The waiting flag is bound to the hold this finish wrote. When
+			// the run verifiably ended on a concrete ask, the flag follows it
+			// exactly — armed only on the ask carrying the proposal, cleared
+			// on a replaced ask, so the next fact never inherits the old
+			// identity or question (#876 round 2). An unverifiable end keeps
+			// a previously armed flag so legacy records stay working.
+			if _, started, question := s.ownership(pr.Name, i.ID); started && question != "" {
+				d.Proposal.Waiting = question == d.Proposal.Question
+			}
+		} else if d.Proposal != nil && d.Proposal.Status == "" {
+			// A failed or no-change finish rewrote the hold off the ask too;
+			// the flag only survives when no other ask verifiably owns the
+			// wait this finish ended on.
+			if _, started, question := s.ownership(pr.Name, i.ID); started && question != "" && question != d.Proposal.Question {
+				d.Proposal.Waiting = false
 			}
 		}
 		d.Hold = "needs_input"
 		d.Detail = r.Status + ": " + r.Summary
+		waitID := proposalWaitID(&d)
+		questionWait := false
+		if waitID == "" && r.Status == "needs_input" {
+			if _, started, question := s.ownership(pr.Name, i.ID); started && question != "" {
+				waitID, questionWait = question, true
+			}
+		}
+		d.Result = resultFact(p.ResultKind(r.Status), r.Summary, waitID, comments)
+		d.ResultQuestionWait = questionWait
 		d.Wait = nil
 		s.applyLeaseRunToDecision(&d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 		if e := d.save(ctx, pr, i.ID); e != nil {
@@ -449,6 +471,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	d.Rounds = appendRound(d.Rounds, r.Review)
 	d.Hold = "needs_input"
 	d.Detail = "Checking PR publication"
+	d.clearResult()
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return e
 	}
@@ -480,6 +503,7 @@ func (s *Server) publishCandidate(ctx context.Context, pr p.Project, fresh, i p.
 	if e != nil && p.IsTransient(e) && !p.WriteWasAttempted(e) {
 		x.Pending = ""
 		d.Hold = "approval"
+		d.clearResult()
 		s.auditWriteRefused(pr, i, d, "publish", Safe(e))
 		return s.armWait(ctx, pr, i, d, "publish", Safe(e), proofPreWrite)
 	}
@@ -677,6 +701,7 @@ func (s *Server) uncertain(pr p.Project, i p.Issue, d *decision, cause error) er
 	d.Wait = nil
 	d.Hold = "needs_input"
 	d.Detail = d.Delivery.Pending + ": " + Safe(cause)
+	d.clearResult()
 	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if e := d.save(context.Background(), pr, i.ID); e != nil {
 		return errors.Join(e, cause)
@@ -798,6 +823,7 @@ func (s *Server) pauseInterruptedCI(ctx context.Context, pr p.Project, i p.Issue
 	laneClear(d)
 	d.Wait = nil
 	d.Hold = "paused"
+	d.clearResult()
 	d.Detail = p.Diagnostic("托管 CI 未完成，请在 GitHub 核对并重跑后恢复：" + Safe(err))
 	s.auditDelivery(pr, i, d, "checks", attemptPaused, d.Detail)
 	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
@@ -830,6 +856,7 @@ func (s *Server) approvalGate(ctx context.Context, pr p.Project, i p.Issue, d *d
 	if p.IsTransient(err) {
 		x.Pending = "gate"
 		d.Hold = "blocked"
+		d.clearResult()
 		s.auditWriteRefused(pr, i, d, "checks", Safe(err))
 		return s.armWait(ctx, pr, i, d, "checks", Safe(err), proofUnknown)
 	}
@@ -847,6 +874,7 @@ func (s *Server) approvalGate(ctx context.Context, pr p.Project, i p.Issue, d *d
 	if ci.CIState() == "pending" {
 		x.Pending = "gate"
 		d.Hold = "blocked"
+		d.clearResult()
 		// The user-facing wait reason names the checks still owed in
 		// Chinese; the internal English verdict stays in the audit trail.
 		waitReason := Safe(err)
@@ -880,6 +908,7 @@ func (s *Server) restGateRead(ctx context.Context, pr p.Project, i p.Issue, d *d
 	d.Wait = nil
 	d.Hold = "needs_input"
 	d.Detail = "checks: " + Safe(err)
+	d.clearResult()
 	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return errors.Join(e, err)
@@ -949,6 +978,7 @@ func (s *Server) awaitApproval(ctx context.Context, pr p.Project, i p.Issue, d *
 	// the next independent failure arms a fresh one.
 	d.Wait = nil
 	d.Hold = "approval"
+	d.clearResult()
 	d.Detail = x.Summary
 	// A candidate that rests for the human's approval owes the channels the
 	// approval notice (#783): the stable identifier arms inside the decision
@@ -1044,6 +1074,7 @@ func (s *Server) returnToLeadDiag(ctx context.Context, pr p.Project, i p.Issue, 
 	d.Wait = nil
 	laneClear(d)
 	d.Hold = ""
+	d.clearResult()
 	d.Detail = reason
 	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	return d.save(ctx, pr, i.ID)
@@ -1136,6 +1167,7 @@ func (s *Server) landLocked(ctx context.Context, pr p.Project, i p.Issue, d *dec
 		x.PreMerge = false
 		d.Hold = "needs_input"
 		d.Detail = deliveryRulesChanged
+		d.clearResult()
 		// A deterministic refusal is visible as what it is: the spent wait
 		// goes with the interrupted step, never masking this stop as an
 		// automatic wait or passing its window to a later failure.
@@ -1231,6 +1263,7 @@ func (s *Server) landLocked(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	x.PreMerge = false
 	d.Hold = "needs_input"
 	d.Detail = "Checking merge"
+	d.clearResult()
 	if e = d.save(ctx, pr, i.ID); e != nil {
 		return false, e
 	}
@@ -1255,6 +1288,7 @@ func (s *Server) landLocked(ctx context.Context, pr p.Project, i p.Issue, d *dec
 		if ci.CIState() == "pending" {
 			x.Pending = "checks"
 			d.Hold = "blocked"
+			d.clearResult()
 			s.auditDelivery(pr, i, d, "checks", attemptWaiting, "托管 CI 进行中，合入等待检查结果："+Safe(writeErr))
 			// The user-facing wait reason names the checks still owed in
 			// Chinese; the internal English verdict stays in the audit trail.
@@ -1331,6 +1365,7 @@ func (s *Server) landLocked(ctx context.Context, pr p.Project, i p.Issue, d *dec
 			x.PreMerge = true
 		}
 		s.auditWriteRefused(pr, i, d, waitKind(pendingBefore), Safe(writeErr))
+		d.clearResult()
 		switch pendingBefore {
 		case "":
 			d.Hold = "approval"
@@ -1380,6 +1415,7 @@ func (s *Server) landRead(ctx context.Context, pr p.Project, i p.Issue, d *decis
 	}
 	d.Hold = "needs_input"
 	d.Detail = "merge: " + Safe(err)
+	d.clearResult()
 	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return errors.Join(e, err)
@@ -1412,6 +1448,7 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	if d.Partial != "" {
 		laneClear(d)
 		d.Hold = "paused"
+		d.clearResult()
 		d.Detail = "Partial delivery: " + d.Partial
 		x.Pending = ""
 		d.Wait = nil
@@ -1481,6 +1518,7 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	// wait chain ended with it, and the receipts carry no pending marker.
 	laneClear(d)
 	d.Hold = "closed"
+	d.clearResult()
 	d.Detail = x.Summary
 	x.Pending = ""
 	d.Wait = nil
@@ -1720,6 +1758,7 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 		laneClear(d)
 		d.Hold = "needs_input"
 		d.Detail = x.Pending + ": " + Safe(e)
+		d.clearResult()
 		d.Wait = nil
 		if saveErr := d.save(ctx, pr, i.ID); saveErr != nil {
 			return errors.Join(saveErr, e)
@@ -1780,6 +1819,7 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 					d.Wait = nil
 					d.Hold = "needs_input"
 					d.Detail = "merge: " + Safe(e)
+					d.clearResult()
 					if saveErr := d.save(ctx, pr, i.ID); saveErr != nil {
 						return errors.Join(saveErr, e)
 					}

@@ -48,6 +48,9 @@ export interface ApprovalProps {
   // present it binds the approve request to the same head/base pair the
   // card displayed.
   base?: string
+  // Waiting-instance identity the operator saw (#876). Optional for older
+  // callers; when present it binds the approve request to that wait.
+  waitId?: string
   // Host-reported read error for the verified ticket. An absent error after
   // a failed readback means a later read-only check succeeded.
   readError?: string | null
@@ -84,7 +87,7 @@ function confirmedApprovalReceipt(value: unknown): boolean {
 }
 
 export default function ApproveButton({
-  project, issue, head, base, actionBusy, onActionBusyChange, approveIntent, onConflict, onApprovalError,
+  project, issue, head, waitId, base, actionBusy, onActionBusyChange, approveIntent, onConflict, onApprovalError,
   onRefresh, onApproved, readError, approvalLocks, onApprovalLockChange, approvalHost: host,
 }: Props) {
   const inFlight = useRef(false)
@@ -162,8 +165,14 @@ export default function ApproveButton({
     try {
       approveIntent.current ??= newClientRef()
       const seenBase = typeof base === 'string' ? base.trim() : ''
+      const seenWaitId = typeof waitId === 'string' ? waitId.trim() : ''
       const receipt = await apiPost<unknown>('/api/actions', {
-        project, issue, head, ...(seenBase ? { base: seenBase } : {}), action: 'approve', expected_status: 'approval', request_id: approveIntent.current,
+        project, issue, head,
+        ...(seenBase ? { base: seenBase } : {}),
+        // Always sent: an explicit empty string expects no current wait
+        // identity instead of silently degrading into no expectation (#876).
+        expected_wait_id: seenWaitId,
+        action: 'approve', expected_status: 'approval', request_id: approveIntent.current,
       })
       if (!confirmedApprovalReceipt(receipt)) throw new ApiError(200, '服务返回了无法确认的批准回执')
       approveIntent.current = null

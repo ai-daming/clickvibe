@@ -158,6 +158,7 @@ func (s *Server) rejectBody(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	d.Proposal = nil
 	if waiting && d.Hold == "needs_input" {
 		d.Hold, d.Detail = "", ""
+		d.clearResult()
 	}
 	if err := d.save(ctx, pr, i.ID); err != nil {
 		return s.auditFailure(a, err, "拒绝结果未持久化；正文未变更")
@@ -219,6 +220,7 @@ func (s *Server) adoptBody(ctx context.Context, pr p.Project, i p.Issue, d *deci
 		void := "正文修改提案已过期：确认前正文已有新的改动，提案作废，未写入任何修改。"
 		if waiting && d.Hold == "needs_input" {
 			d.Hold = ""
+			d.clearResult()
 			d.Detail = void
 		} else if d.Hold == "" {
 			d.Detail = void
@@ -316,9 +318,11 @@ func (s *Server) finishBody(ctx context.Context, pr p.Project, i p.Issue, d *dec
 		keepRound(d, "正文已按原提出人确认更新，上一轮候选与审查基于旧正文。")
 		d.Delivery = nil
 		d.Hold = ""
+		d.clearResult()
 		d.Detail = "正文已按原提出人确认更新，需对照新正文重新检查、评审并送审。"
 	case waiting && d.Hold == "needs_input":
 		d.Hold, d.Detail = "", ""
+		d.clearResult()
 	case d.Hold == "":
 		d.Detail = ""
 	}

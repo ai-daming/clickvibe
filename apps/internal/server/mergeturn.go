@@ -246,6 +246,7 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 		laneClear(&d)
 		d.Delivery = nil
 		d.Hold = "needs_input"
+		d.clearResult()
 		d.Detail = "Prior PR is closed. Verify external delivery before continuing."
 		return p.Job{}, d.save(ctx, pr, fresh.ID)
 	}
@@ -419,6 +420,7 @@ func (s *Server) queueReclaim(ctx context.Context, pr p.Project, head laneRef) (
 		return p.Job{}, err
 	}
 	d.Hold = "queue"
+	d.clearResult()
 	d.Detail = "已进入合并队列：" + d.Lane.Note
 	return p.Job{}, d.save(ctx, pr, head.id)
 }
@@ -527,6 +529,7 @@ func (s *Server) queueFinish(ctx context.Context, key string, r p.Result, incomi
 		slot.Stage, slot.Claim = laneWait, ""
 		d.resetQueueFailures()
 		d.Hold = "queue"
+		d.clearResult()
 		d.Detail = "已进入合并队列：重验期间目标分支再次推进，将重新合成。"
 		s.applyLeaseRunToDecision(&d, key, s.now())
 		if err := d.save(ctx, pr, i.ID); err != nil {

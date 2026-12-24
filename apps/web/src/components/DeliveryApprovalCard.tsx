@@ -3,7 +3,7 @@ import type { Item } from '../api/types'
 import type { ApprovalProps } from './ApproveButton'
 import ApproveButton from './ApproveButton'
 import ApprovalEvidence from './ApprovalEvidence'
-import { chatIssueStatus } from './chatIssueState'
+import { chatIssueStatus, itemWaitId } from './chatIssueState'
 import { safePRUrl } from '../lib/url'
 
 // V4 scenario 13: the delivery approval lives in the execution timeline.
@@ -119,7 +119,7 @@ export default function DeliveryApprovalCard({ item, targetBranch, onOpenReview,
       {approving && head && (
         <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-2">
           {/* Single approve entry: the exact candidate (head and baseline) on screen. */}
-          <ApproveButton {...approval} project={item.project} issue={item.issue.id} head={head} base={base || undefined} />
+          <ApproveButton {...approval} project={item.project} issue={item.issue.id} head={head} base={base || undefined} waitId={itemWaitId(item) || undefined} />
           <span className="text-xs text-inkMuted">
             批准仅对当前候选 {head.slice(0, 10)} 生效；工单留言不会批准交付。
           </span>

@@ -58,7 +58,12 @@ export function turnOf(conv: Pick<ConvView, 'issue_id' | 'archived_at'>, item?: 
   const s = item?.status ?? ''
   switch (s) {
     case 'needs_input':
-      return { phase: 'waiting_you', label: '等待你答复', dot: 'bg-danger' }
+      if (item?.result?.kind === 'failed') return { phase: 'stalled', label: '执行失败', dot: 'bg-danger' }
+      if (item?.result?.kind === 'no_changes') return { phase: 'stalled', label: '无需改动', dot: 'bg-inkMuted' }
+      if (item?.result?.kind === 'needs_input' && item.result.question?.trim()) {
+        return { phase: 'waiting_you', label: '等待你答复', dot: 'bg-danger' }
+      }
+      return { phase: 'stalled', label: '待人工确认', dot: 'bg-danger' }
     case 'approval':
       return { phase: 'approving', label: '待批准交付', dot: 'bg-danger' }
     case 'closed':
@@ -72,7 +77,9 @@ export function turnOf(conv: Pick<ConvView, 'issue_id' | 'archived_at'>, item?: 
       // available / starting / running / unknown. A running desk can still
       // hold a live Lead question (server leadComment keeps Status running
       // and sets QuestionID): the user must answer, so it is waiting_you.
-      if (item?.question_id) return { phase: 'waiting_you', label: '等待你答复', dot: 'bg-danger' }
+      if (item?.question_id || (item?.result?.kind === 'needs_input' && item.result.question?.trim())) {
+        return { phase: 'waiting_you', label: '等待你答复', dot: 'bg-danger' }
+      }
       return { phase: 'developing', label: 'Team 开发中 · 无需操作', dot: 'bg-ok' }
   }
 }

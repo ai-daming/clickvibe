@@ -286,7 +286,9 @@ describe('V4 scenario 13: delivery approval card in the execution timeline', () 
     await vi.waitFor(() => expect(writes).toHaveLength(1))
     const { request_id, ...payload } = writes[0]
     expect(request_id).toMatch(/^[A-Za-z0-9_-]+$/)
-    expect(payload).toEqual({ project: 'demo', issue: '42', expected_status: 'approval', head: 'abcd1234ef56', base: baseline, action: 'approve' })
+    // expected_wait_id is always sent (#876): an explicit empty string
+    // expects no current wait identity instead of no expectation.
+    expect(payload).toEqual({ project: 'demo', issue: '42', expected_status: 'approval', expected_wait_id: '', head: 'abcd1234ef56', base: baseline, action: 'approve' })
     // The refreshed snapshot moves to the merge queue: 排队 distinct from
     // both 审批通过 and 合入, with no approve entry left.
     update(makeConv({ issue_id: '42' }), { ...base, status: 'queue' })

@@ -22,6 +22,13 @@ type Comment struct {
 	// QuestionID binds a user's option reply to the exact question the
 	// options belong to; empty for ordinary free-form comments.
 	QuestionID string `json:"question_id,omitempty"`
+	// ExpectedWaitID binds the comment to the waiting instance the caller
+	// saw (#876), with the same semantics as Action.ExpectedWaitID: nil
+	// means a legacy caller with no expectation (no enforcement); a
+	// non-empty value must match the current live wait identity; an
+	// explicit empty string is a stale or unknown identity and is refused
+	// before the comment is posted.
+	ExpectedWaitID *string `json:"expected_wait_id,omitempty"`
 
 	NeedsInput bool `json:"-"` // Live Team signal, never part of the stored comment.
 }
