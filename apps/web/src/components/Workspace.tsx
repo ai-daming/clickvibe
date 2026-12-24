@@ -374,9 +374,14 @@ function ProjectDesk({
         return open
       }
       if (fresh.question_id) {
-        // A new live question from the discussion wins; when the list has
-        // already cleared the question, only a later discussion read may
-        // introduce a fresh one again (never resurrect an older question).
+        // A different list-side wait identity means the list refresh replaced
+        // the hold the detail's question belonged to; until a discussion read
+        // started after that refresh re-verifies the new identity, the stale
+        // question must not stand. Otherwise a new live question from the
+        // discussion wins; when the list has already cleared the question,
+        // only a later discussion read may introduce a fresh one again
+        // (never resurrect an older question).
+        if (itemWaitId(open) && itemWaitId(open) !== itemWaitId(fresh) && detail.order <= itemsOrder) return open
         return (open.question_id || detail.order > itemsOrder) ? fresh : open
       }
       // A cleared live question is authoritative: old options disappear as
