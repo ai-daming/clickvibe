@@ -14,6 +14,7 @@ package host
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -772,6 +773,9 @@ func (h *localHost) recordedPRLocked(ws gitmsg.Workspace, pr protocol.PR, phase 
 	return rec, nil
 }
 
+// localIssue maps a GitSocial issue to the protocol record. A native
+// canceled state reads as closed and carries Cancelled, so history can
+// tell the two terminal states apart (#843).
 func localIssue(issue pm.Issue) protocol.Issue {
 	out := protocol.Issue{
 		ID:        gsprotocol.RefHash(issue.ID),
@@ -779,6 +783,7 @@ func localIssue(issue pm.Issue) protocol.Issue {
 		Title:     issue.Subject,
 		Body:      issue.Body,
 		Closed:    issue.State != pm.StateOpen,
+		Cancelled: issue.State == pm.StateCancelled,
 	}
 	for _, label := range issue.Labels {
 		out.Labels = append(out.Labels, labelString(label))
@@ -789,6 +794,56 @@ func localIssue(issue pm.Issue) protocol.Issue {
 		}
 	}
 	return out
+}
+
+// localHistoryPage bounds one page of the local paged history source,
+// matching the GitHub host page size.
+const localHistoryPage = 50
+
+// HistoryIssues reads one page of the project's issues in every host state
+// straight from the GitSocial pm store, oldest knowledge first (the store
+// pages newest-first, so the Server sees the same opaque-cursor paging the
+// GitHub host offers). It implements the Server's historyPager capability,
+// so a local project no longer falls back to the partial known-scope view:
+// every closed or canceled issue reachable in the store is paged through,
+// including old ones without a local session. No state is persisted beyond
+// what pm already keeps.
+func (h *localHost) HistoryIssues(ctx context.Context, cursor string) ([]protocol.Issue, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	cacheMu.Lock()
+	defer cacheMu.Unlock()
+	if err := h.prepareLocked(); err != nil {
+		return nil, "", err
+	}
+	native := ""
+	if cursor != "" {
+		raw, err := base64.RawURLEncoding.DecodeString(cursor)
+		if err != nil {
+			return nil, "", errCause("list issues", fmt.Sprintf("project %q: invalid history cursor", h.project.Name))
+		}
+		native = string(raw)
+	}
+	ws := h.workspace()
+	res := pm.GetIssues(ws.RepoURL, "", []string{"open", string(pm.StateClosed), string(pm.StateCancelled)}, native, localHistoryPage)
+	if !res.Success {
+		return nil, "", errCause("list issues", fmt.Sprintf("project %q: %s: %s", h.project.Name, res.Error.Code, res.Error.Message))
+	}
+	out := make([]protocol.Issue, 0, len(res.Data))
+	for _, issue := range res.Data {
+		mapped := localIssue(issue)
+		if h.project.RequiredLabel != "" && !hasLabel(mapped.Labels, h.project.RequiredLabel) {
+			continue
+		}
+		out = append(out, mapped)
+	}
+	next := ""
+	if len(res.Data) == localHistoryPage {
+		last := res.Data[len(res.Data)-1]
+		next = base64.RawURLEncoding.EncodeToString([]byte(gscache.PageCursor(last.Timestamp, gsprotocol.ParseRef(last.ID).Value)))
+	}
+	return out, next, nil
 }
 
 func reviewContent(v protocol.Review) string {
