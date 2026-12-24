@@ -262,6 +262,30 @@ func (r *roundCapture) observeMaterial(a Attachment, b []byte) {
 	c.env.Record.Call.Material = append(c.env.Record.Call.Material, m)
 }
 
+// snapshot returns a deep copy of the envelope. The copy happens under
+// the mutex so a caller serializing the snapshot cannot race with a late
+// callback still mutating the live record (for example addTool appending
+// to Record.Call.Tools while finalize persists the call).
+func (c *captureCall) snapshot() (spoolEnvelope, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.snapshotLocked()
+}
+
+// snapshotLocked requires c.mu held. A JSON round trip gives a fully
+// independent copy: the live Call pointer stays shared with late mutators.
+func (c *captureCall) snapshotLocked() (spoolEnvelope, error) {
+	raw, err := json.Marshal(c.env)
+	if err != nil {
+		return spoolEnvelope{}, fmt.Errorf("snapshot call record: %w", err)
+	}
+	var env spoolEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return spoolEnvelope{}, fmt.Errorf("snapshot call record: %w", err)
+	}
+	return env, nil
+}
+
 func (c *captureCall) addTool(name string, args json.RawMessage, res modeltools.Result) {
 	if c == nil {
 		return
@@ -310,14 +334,14 @@ func (c *captureCall) persist() error {
 	if c == nil {
 		return nil
 	}
-	c.mu.Lock()
-	env := c.env
-	c.mu.Unlock()
+	env, err := c.snapshot()
+	if err != nil {
+		return err
+	}
 	if env.Record.Call != nil && env.Record.Call.Kind == "" {
 		return errors.New("call record without kind")
 	}
-	err := persistSpoolEnvelope(c.dir, env)
-	if err == nil {
+	if err := persistSpoolEnvelope(c.dir, env); err == nil {
 		if c.root != "" {
 			// A successful primary write supersedes any deferred copy from
 			// an earlier transient persistence failure.
@@ -346,9 +370,12 @@ func (c *captureCall) salvage() error {
 		return nil
 	}
 	c.mu.Lock()
-	env := c.env
+	env, err := c.snapshotLocked()
 	c.mu.Unlock()
-	_, err := salvageCLIState(c.dir, &env)
+	if err != nil {
+		return err
+	}
+	_, err = salvageCLIState(c.dir, &env)
 	c.mu.Lock()
 	c.env.Record = env.Record
 	c.mu.Unlock()
@@ -386,9 +413,11 @@ func (r *roundCapture) finalize(q dialog.Request, result dialog.Response) {
 		r.mu.Lock()
 		hasDraftAuth := false
 		for _, c := range r.calls {
-			if c.env.Record.Call.Kind == "draft_authorize" {
+			c.mu.Lock()
+			if c.env.Record.Call != nil && c.env.Record.Call.Kind == "draft_authorize" {
 				hasDraftAuth = true
 			}
+			c.mu.Unlock()
 		}
 		r.mu.Unlock()
 		if hasDraftAuth {
