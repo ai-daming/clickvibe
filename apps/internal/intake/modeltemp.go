@@ -9,8 +9,8 @@ import (
 )
 
 // Recovery of abandoned model work directories. A model call runs in a
-// marked cv-model-* temp directory whose marker flock the model
-// subprocess inherits through cmd.ExtraFiles, so a parent crash cannot
+// marked cv-model-* temp directory whose marker lock the model subprocess
+// inherits through startModel's platform handle handoff, so a parent crash cannot
 // make a live run look abandoned. The shared tempwrite scan after each
 // model call removes only strictly stale, same-user, marked, unlocked
 // directories; legacy cv-model-* names without a matching marker, locked

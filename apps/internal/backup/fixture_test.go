@@ -1,6 +1,7 @@
 package backup
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -45,7 +46,16 @@ func newFixture(t *testing.T) *fixture {
 	write(t, filepath.Join(f.dataDir, "events", "e1.json"), []byte(`{"id":"e1"}`+"\n"), 0o644)
 	write(t, filepath.Join(f.dataDir, "issuearchive", "abc123", "a.gz"), []byte("archive-bytes"), 0o644)
 	write(t, filepath.Join(f.dataDir, "index", "logs.sqlite3"), []byte("rebuildable"), 0o644)
-	write(t, filepath.Join(f.root, "server.json"), []byte(`{"data_dir":"`+f.dataDir+`","projects":[{"name":"demo","path":"`+f.project+`"}]}`+"\n"), 0o644)
+	// json.Marshal escapes the Windows backslashes in the paths; hand
+	// concatenation would produce invalid JSON there.
+	cfg, err := json.Marshal(Config{
+		DataDir:  f.dataDir,
+		Projects: []ConfigProject{{Name: "demo", Path: f.project}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(f.root, "server.json"), cfg, 0o644)
 	f.config = filepath.Join(f.root, "server.json")
 	initRepo(t, f.project)
 	return f

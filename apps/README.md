@@ -2,17 +2,37 @@
 
 [统一架构](../docs/design/standalone.md) · [Issue 契约](../docs/issue-contract.md) · [团队命令协议](internal/team/README.md)
 
-独立版支持在 macOS 或 Linux 上运行。`clickvibe-server` 内置 Web Console 和飞书接入，管理项目、授权和执行记录，不运行模型。可选的 `clickvibe-intake` 独立进程提供建单前的需求讨论。`clickvibe-runner` 主动领活并托管 Team，替换 Runner 主进程时，活跃 Team 可继续运行。Worker 指团队中负责写代码的 Agent。从 v1.22 起，同机和跨机 Runner 统一通过 HTTP 从 Server 领单、拉取 Git 对象、上传候选和归档执行记录。项目路径与 `data_dir` 由 Server 使用，每台 Runner 使用自己的 `runtime`。下文以本机回环部署为例，可用现有本地 Git 仓库开始。
+独立版支持在 macOS、Linux 和 Windows 11 x64 登录桌面上运行。`clickvibe-server` 内置 Web Console 和飞书接入，管理项目、授权和执行记录，不运行模型。可选的 `clickvibe-intake` 独立进程提供建单前的需求讨论。`clickvibe-runner` 主动领活并托管 Team，替换 Runner 主进程时，活跃 Team 可继续运行。Worker 指团队中负责写代码的 Agent。从 v1.22 起，同机和跨机 Runner 统一通过 HTTP 从 Server 领单、拉取 Git 对象、上传候选和归档执行记录。项目路径与 `data_dir` 由 Server 使用，每台 Runner 使用自己的 `runtime`。下文以本机回环部署为例，可用现有本地 Git 仓库开始。
 
-## Windows 试点构建
+## Windows 11 x64 原生构建与运行
 
-第一阶段只构建 Windows Runner。可在 macOS 或 Linux 的 `apps/` 目录运行以下命令。
+在 macOS 或 Linux 上准备 Go、Node.js 和 npm，在 `apps/` 运行下列命令。构建脚本会先构建并嵌入 Web Console，再生成同一版本的 Server、Runner、Intake、Backup 四个 `.exe`。
 
 ```sh
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 ./build.sh ./dist/windows-amd64
 ```
 
-在已登录的 Windows 11 x64 普通用户会话中运行 `.\clickvibe-runner.exe -config .\runner.json`。Windows 尚未接入模型写隔离，仅可连接独立测试 Server 的空任务池，验证启动、心跳和容量上报。
+将产物复制到 Windows 本地 NTFS 目录。用已登录的普通用户运行，准备 Git for Windows、模型 CLI 和项目检查所需的工具。Runner 还需要在 `PATH` 中找到 Microsoft MXC SDK 的 `wxc-exec.exe`，用于隔离模型写入。使用批处理入口时，遇到无法原样传递的参数（例如含双引号的配置值）会拒绝启动，请改用原生可执行文件。
+
+按下文和 [配置示例](examples/) 设置项目、数据目录和各机独立的运行目录。JSON 中使用绝对路径，例如 `"C:/ClickVibe/data"`。在不同的 PowerShell 窗口里分别设置环境变量并启动对应进程。三项凭据各用一个不同的值，省略 Intake 时同时移除 Server 的 `intake` 配置和对应令牌。
+
+| 命令 | 该窗口需要的凭据 |
+| --- | --- |
+| `.\clickvibe-server.exe -config .\server.json` | `CV_ADMIN_PASSWORD`、`CV_SERVER_TOKEN`、启用讨论时的 `CV_INTAKE_TOKEN` |
+| `.\clickvibe-intake.exe -config .\intake.json` | `CV_INTAKE_TOKEN` |
+| `.\clickvibe-runner.exe -config .\runner.json` | `CV_SERVER_TOKEN` |
+
+用 `-version` 核对每个程序的构建版本。打开 [本机控制台](http://127.0.0.1:8787/) 查看 Runner 和工单。跨机时只需让 Runner 能安全访问 Server 的执行接口，项目仓库仍由一个 Server 写入。
+
+备份前暂停领取，等任务完成、归档确认后停止各进程。用各自控制台的 Ctrl+C 停止 Runner 和 Server。备份、校验、恢复在独立窗口运行，恢复目标使用与源目录和备份目录分开的空目录。
+
+```powershell
+.\clickvibe-backup.exe backup -config .\server.json -dest D:\CVBackup
+.\clickvibe-backup.exe verify -dest D:\CVBackup
+.\clickvibe-backup.exe restore -dest D:\CVBackup -into C:\CVRestore
+```
+
+启动恢复副本前，将恢复配置中的 `data_dir` 和项目路径改到恢复目录。仅备份成功不足以释放本地原件，同卷、路径重叠或无法核实卷身份时应保留原件。试点范围见[第五阶段验收记录](../docs/design/windows-native-stage5-acceptance.zh-CN.md)。
 
 ## 跑一个本地项目
 
@@ -54,7 +74,7 @@ Intake 只通过 Server HTTP 接口获取项目名称、开放工单、目标分
 
 缺少 `CV_INTAKE_TOKEN` 时 Server 关闭讨论并继续运行。令牌与管理员密码或 Runner 令牌相同时，Server 拒绝使用这份配置。不需要讨论时，删除 `server.json` 中的 `intake` 块，省略 `intake.json`、Intake 令牌和启动命令。Server 用 `data_dir/connector/connector-state.json` 保存绑定和会话，飞书长连接按群与项目分目录。旧的 `intake-state.json` 不迁移，升级前的会话与绑定需要重建。
 
-建单前的需求讨论由可选的 Intake 进程按 `intake.json` 的 `model` 运行；Server 不运行模型，只按轮次转发会话并授权 Intake 读取项目和材料。建单后，当前 Team 的 Lead 接话。没有活跃 Team 时，Server 按工单事实回复。建单、Team 启动和本次执行结束都会通知原会话。Intake 未启动、中途退出或单轮回复超过 `intake.timeout` 时，只有建单前的讨论不可用；工单沟通、审批和交付照常。[目标架构](../docs/design/standalone.md)中的多机 Runner 仍待实现。
+建单前的需求讨论由可选的 Intake 进程按 `intake.json` 的 `model` 运行；Server 不运行模型，只按轮次转发会话并授权 Intake 读取项目和材料。建单后，当前 Team 的 Lead 接话。没有活跃 Team 时，Server 按工单事实回复。建单、Team 启动和本次执行结束都会通知原会话。Intake 未启动、中途退出或单轮回复超过 `intake.timeout` 时，只有建单前的讨论不可用；工单沟通、审批和交付照常。
 
 在「需求会话」中先一起看代码、聊需求，明确说可以开工后才建单。需要预览时可以直接提出。已有有效 Issue 可以跳过 Intake，未配置 `intake` 或未启动 Intake 进程时也能领取。刷新查看执行情况，点开待批准的单核实版本后批准。审批针对页面中显示的提交。若需求、基线或候选变化，须重新检查、评审。建单后，开发对话会写入项目 Issue 评论，项目中有评论阅读权限的人可以看到原话。Lead 提问时会保留工作区等回复，也可以继续安排其他工作。等人时仍占一个 Team 名额。部分交付需写明剩余内容，合入后原单保留，明确继续才会创建下一条分支。取消或暂停会撤销当前领取权。
 

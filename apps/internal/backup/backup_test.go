@@ -26,7 +26,12 @@ func TestBackupThenRestoreByteIdentical(t *testing.T) {
 	target := filepath.Join(f.root, "restored")
 	f.restore(m.ID, target)
 
-	// data bytes identical, config included, mode preserved.
+	// data bytes identical, config included, mode preserved exactly as
+	// the source Stat recorded it (Windows reports 0o666, not 0o644).
+	origInfo, err := os.Stat(filepath.Join(f.dataDir, "events", "e1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	orig, err := os.ReadFile(filepath.Join(f.dataDir, "events", "e1.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -42,8 +47,8 @@ func TestBackupThenRestoreByteIdentical(t *testing.T) {
 		t.Fatalf("config not restored: %v", err)
 	}
 	info, _ := os.Stat(filepath.Join(target, "data", "events", "e1.json"))
-	if info.Mode().Perm() != 0o644 {
-		t.Fatalf("mode not preserved: %v", info.Mode().Perm())
+	if info.Mode().Perm() != origInfo.Mode().Perm() {
+		t.Fatalf("mode not preserved: %v, want %v", info.Mode().Perm(), origInfo.Mode().Perm())
 	}
 }
 
@@ -164,21 +169,21 @@ func TestDestinationGuard(t *testing.T) {
 func TestManifestAtomicUnderFailure(t *testing.T) {
 	f := newFixture(t)
 	m := f.run()
-	// Force the next run to fail mid-copy by closing the temp area.
+	// Force the next run to fail deterministically on every platform:
+	// a plain file occupies the temp area path, so Run cannot create a
+	// single temporary object or manifest. No skip, no root special case.
 	tmp := filepath.Join(f.dest, tempDir)
 	if err := os.RemoveAll(tmp); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Mkdir(tmp, 0o000); err != nil {
-		t.Skipf("cannot make unreadable dir: %v", err)
-	}
+	write(t, tmp, []byte("occupied"), 0o644)
 	write(t, filepath.Join(f.dataDir, "events", "e1.json"), []byte(`{"id":"e1","x":3}`+"\n"), 0o644)
-	if _, err := Run(f.dest, f.config, RunOptions{}); err == nil && os.Geteuid() == 0 {
-		t.Log("running as root; read-only dir not enforced")
-	} else if err == nil {
-		t.Fatalf("run should have failed with unwritable temp dir")
+	if _, err := Run(f.dest, f.config, RunOptions{}); err == nil {
+		t.Fatalf("run should have failed with the temp area occupied by a plain file")
 	}
-	_ = os.Chmod(tmp, 0o755)
+	if err := os.Remove(tmp); err != nil {
+		t.Fatal(err)
+	}
 	// The old manifest is still intact and restorable.
 	target := filepath.Join(f.root, "restored")
 	f.restore(m.ID, target)

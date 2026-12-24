@@ -439,12 +439,7 @@ describe('#729 request identity across unknown outcomes', () => {
     const waiting = makeItem({ status: 'needs_input' })
     const available = makeItem({ status: 'available' })
     const items = [waiting]
-    let tick: () => void = () => {}
-    const interval = window.setInterval
-    const intervalSpy = vi.spyOn(window, 'setInterval').mockImplementation((cb, ms, ...args) => {
-      if (ms === 30000) tick = cb as () => void
-      return interval(cb, ms, ...args)
-    })
+    const intervalSpy = vi.spyOn(window, 'setInterval')
     let dropped = true
     const fetchMock = stubWorkspace(items, (path) => {
       if (path === '/api/actions') {
@@ -470,6 +465,8 @@ describe('#729 request identity across unknown outcomes', () => {
       expect(firstBody).toMatchObject({ action: 'reply', expected_status: 'needs_input' })
       // A real background poll moves the desk to available.
       items[0] = available
+      const tick = intervalSpy.mock.calls.filter(([, ms]) => ms === 30000).pop()?.[0]
+      if (typeof tick !== 'function') throw new Error('Missing 30-second polling callback')
       await act(async () => {
         tick()
       })

@@ -14,12 +14,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/buildinfo"
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/intake"
 	"github.com/ai-daming/clickvibe/apps/internal/obs"
 )
 
 func main() {
+	if buildinfo.PrintVersion(os.Args[1:], os.Stdout) {
+		return
+	}
 	obs.Install("intake")
 	file := flag.String("config", "intake.json", "intake configuration")
 	flag.Parse()
