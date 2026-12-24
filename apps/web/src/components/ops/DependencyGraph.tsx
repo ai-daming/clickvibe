@@ -370,6 +370,11 @@ export default function DependencyGraph({
               <span className="text-inkMuted">
                 上游（{node.upstream.length + node.externalUpstream.length + node.unconfirmedUpstream.length}）
               </span>
+              {node.blockedByUnknown && (
+                <p data-testid="detail-unknown" className="mt-0.5 text-danger">
+                  依赖信息不完整：部分引用无法解析，已按未知标记
+                </p>
+              )}
               <ul className="mt-1 space-y-0.5">
                 {node.upstream.length === 0 &&
                   node.externalUpstream.length === 0 &&
