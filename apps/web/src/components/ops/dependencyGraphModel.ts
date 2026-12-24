@@ -95,6 +95,11 @@ export interface GraphNode {
   /** True when at least one of this item's refs could not be parsed: its
    *  upstream picture is incomplete even if some edges are verified. */
   blockedByUnknown: boolean
+  /** Validated actual-wait targets (waiting_for): parsed reference keys for
+   *  open, unconfirmed and external targets alike. Card wait counts and the
+   *  detail's 正在等待 label derive from this list — never from the raw
+   *  field, so a malformed payload cannot be re-coerced at render time. */
+  waitingTargets: string[]
 }
 
 export interface GraphModel {
@@ -228,6 +233,11 @@ export function buildGraphModel(items: Item[], scope?: Iterable<string>): GraphM
       externalUpstream: [...(slot?.external.values() ?? [])],
       unconfirmedUpstream: [...(slot?.unconfirmed.values() ?? [])],
       blockedByUnknown: slot?.unknown ?? false,
+      waitingTargets: [
+        ...[...(slot?.waiting ?? [])],
+        ...[...(slot?.unconfirmed.values() ?? [])].filter((x) => x.waiting).map((x) => x.key),
+        ...[...(slot?.external.values() ?? [])].filter((x) => x.waiting).map((x) => x.key),
+      ],
     })
   }
   for (const e of edges) {

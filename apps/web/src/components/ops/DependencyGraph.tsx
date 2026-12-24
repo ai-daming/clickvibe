@@ -252,8 +252,8 @@ export default function DependencyGraph({
                   </span>
                   <span className="mt-1 flex items-center justify-between gap-1">
                     <span className="truncate text-[#b45309]">
-                      {n.item.waiting_for && n.item.waiting_for.length > 0
-                        ? `等待 ${n.item.waiting_for.length} 项`
+                      {n.waitingTargets.length > 0
+                        ? `等待 ${n.waitingTargets.length} 项`
                         : statusText(n.item.status)}
                     </span>
                     <button
@@ -454,9 +454,9 @@ export default function DependencyGraph({
               </ul>
             </div>
           </div>
-          {(node.item.waiting_for?.length ?? 0) > 0 && (
+          {node.waitingTargets.length > 0 && (
             <p className="mt-2 text-xs text-[#b45309]" data-testid="detail-waiting">
-              正在等待：{node.item.waiting_for!.join('、')}
+              正在等待：{node.waitingTargets.join('、')}
             </p>
           )}
         </div>

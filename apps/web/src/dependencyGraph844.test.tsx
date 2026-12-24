@@ -452,4 +452,49 @@ describe('dependency graph component (#844)', () => {
     expect(model.externals).toEqual([])
     expect(model.nodes[0].unconfirmedUpstream.map((x) => x.key)).toEqual(['beta#gone'])
   })
+
+  it('a waiting_for string payload: card and detail derive from the model, no crash or per-char count', () => {
+    // The reproduced production crash: waiting_for arrived as a bare string
+    // next to a valid blocked_by. The card counted string.length and the
+    // selected detail called waiting_for.join → the graph unmounted.
+    const broken = item('101', {
+      blocked_by: ['demo#103'],
+      waiting_for: 'demo#103' as unknown as string[],
+    })
+    const model = buildGraphModel([item('103'), broken])
+    const n = model.nodes.find((x) => x.key === 'demo#101')!
+    expect(n.blockedByUnknown).toBe(true)
+    expect(n.waitingTargets).toEqual([])
+    expect(model.edges.map((e) => `${e.from}->${e.to}#${e.waiting}`)).toEqual(['demo#103->demo#101#false'])
+    renderGraph([item('103'), broken])
+    expect(screen.getByTestId('graph-node-demo#101').textContent).not.toContain('等待 9 项')
+    fireEvent.click(screen.getByTestId('node-select-demo#101'))
+    expect(screen.getByTestId('detail-id').textContent).toContain('101')
+    expect(screen.queryByTestId('detail-waiting')).toBeNull()
+    expect(screen.getByTestId('detail-unknown').textContent).toContain('依赖信息不完整')
+    // The verified plain edge survives and stays selectable.
+    fireEvent.click(screen.getByTestId('graph-node-demo#103'))
+    expect(screen.getByTestId('detail-id').textContent).toContain('103')
+  })
+
+  it('a waiting_for array with mixed entries keeps verified waiting edges and counts only safe refs', () => {
+    const mixed = item('a', {
+      blocked_by: ['demo#b'],
+      waiting_for: ['demo#b', 'demo#gone', 5, {}] as unknown as string[],
+    })
+    const model = buildGraphModel([item('b'), mixed], ['demo'])
+    const n = model.nodes.find((x) => x.key === 'demo#a')!
+    expect(n.blockedByUnknown).toBe(true)
+    // Safe validated targets: the open node and the in-scope unconfirmed ref.
+    expect(n.waitingTargets).toEqual(['demo#b', 'demo#gone'])
+    expect(model.edges.map((e) => `${e.from}->${e.to}#${e.waiting}`)).toEqual(['demo#b->demo#a#true'])
+    renderGraph([item('b'), mixed], { scopeProjects: ['demo'] })
+    expect(screen.getByTestId('graph-node-demo#a').textContent).toContain('等待 2 项')
+    fireEvent.click(screen.getByTestId('node-select-demo#a'))
+    const waiting = screen.getByTestId('detail-waiting').textContent
+    expect(waiting).toContain('demo#b')
+    expect(waiting).toContain('demo#gone')
+    expect(waiting).not.toContain('5')
+    expect(screen.getByTestId('detail-unknown').textContent).toContain('依赖信息不完整')
+  })
 })
