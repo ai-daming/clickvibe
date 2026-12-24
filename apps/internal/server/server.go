@@ -1257,16 +1257,22 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		// body write records its instruction before the external write.
 		return s.decideBody(ctx, pr, i, &d, a)
 	case "approve":
-		if d.Hold != "approval" || d.Delivery == nil || a.Head == "" || a.Head != d.Delivery.PR.Head {
+		headMismatch := d.Delivery == nil || a.Head == "" || a.Head != d.Delivery.PR.Head
+		baseMismatch := d.Delivery != nil && a.Base != "" && a.Base != d.Delivery.PR.Base
+		if d.Hold != "approval" || headMismatch || baseMismatch {
 			cur, hold := "", d.Hold
 			if d.Delivery != nil {
 				cur = d.Delivery.PR.Head
 			}
 			effect := candidateEffect(cur)
-			if hold != "" && hold != "approval" {
+			reason := "approval requires the currently reviewed head"
+			if d.Hold == "approval" && !headMismatch && baseMismatch {
+				reason = "approval requires the currently reviewed candidate baseline"
+				effect = candidateEffect(cur) + "; 当前基线 " + d.Delivery.PR.Base
+			} else if hold != "" && hold != "approval" {
 				effect += "; 当前 hold=" + hold
 			}
-			return s.refuseEffect(a, "approval requires the currently reviewed head", effect)
+			return s.refuseEffect(a, reason, effect)
 		}
 		if d.Wait != nil {
 			// The candidate sits inside an automatic backoff: an approve here

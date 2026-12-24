@@ -65,6 +65,28 @@ func TestApprovalContextProtectedDeliveryAndLegacyHold(t *testing.T) {
 		a.Stats == nil || *a.Stats != (p.ApprovalStats{Files: 4, Additions: 3, Deletions: 2}) {
 		t.Fatalf("expected exact candidate stats and protected matches: %+v", a)
 	}
+	// The per-file detail is bound to the exact candidate and matches the stats.
+	if a.Head != r.Head || a.Base != j.Base || a.DetailUnavailable != "" {
+		t.Fatalf("expected candidate-bound per-file detail: %+v", a)
+	}
+	wantFiles := map[string]p.ApprovalFileChange{
+		"docs/renamed.txt":     {Path: "docs/renamed.txt"}, // pure rename, no line changes
+		"docs/replaced.txt":    {Path: "docs/replaced.txt", Additions: 1, Deletions: 2},
+		"docs/with\tspace.txt": {Path: "docs/with\tspace.txt", Additions: 2, Deletions: 0},
+		"outside.bin":          {Path: "outside.bin", Binary: true},
+	}
+	if len(a.Files) != len(wantFiles) {
+		t.Fatalf("expected %d per-file entries, got %+v", len(wantFiles), a.Files)
+	}
+	for _, got := range a.Files {
+		want, ok := wantFiles[got.Path]
+		if !ok || got != want {
+			t.Fatalf("unexpected per-file entry %+v (want %+v)", got, want)
+		}
+	}
+	if a.Files[0].Path != "docs/renamed.txt" {
+		t.Fatalf("expected Git's numstat order to be preserved: %+v", a.Files)
+	}
 	if !strings.Contains(a.DeliverySummary, "完成交付") || !strings.Contains(a.ReviewSummary, "审查确认") ||
 		!strings.Contains(a.ReviewSummary, r.Review.Acceptance) {
 		t.Fatalf("missing candidate summaries: %+v", a)
@@ -143,7 +165,145 @@ func TestApprovalContextMissingStatsDoesNotStopApproval(t *testing.T) {
 		!reflect.DeepEqual(a.ProtectedPaths, []string{"protected.txt"}) {
 		t.Fatalf("expected an approval notification with all verified facts except stats: %+v, %+v", item, a)
 	}
+	// The failure keeps the candidate binding and existing facts, explains why
+	// the file detail is missing, and never echoes Git's stderr.
+	if a.Head != r.Head || a.Base != j.Base || a.Files != nil || a.DetailUnavailable != "无法读取该候选的逐文件变更，版本比较失败" {
+		t.Fatalf("expected an explained per-file detail gap for the same candidate: %+v", a)
+	}
+	// The hint must not point at facts that may also be missing.
+	if strings.Contains(a.DetailUnavailable, "变更统计") || strings.Contains(a.DetailUnavailable, "PR") {
+		t.Fatalf("the detail gap must not reference possibly-missing stats or PR: %q", a.DetailUnavailable)
+	}
 	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: j.Issue.ID, Head: r.Head}); err != nil || h.merges != 1 {
 		t.Fatalf("stats failure stopped approval: %v", err)
+	}
+}
+
+// Approve binds the optional candidate baseline the Web Console showed. With
+// the same head but a changed baseline, an approval that carries the stale
+// seen baseline is refused with the existing rejected-audit path instead of
+// recording the unseen baseline; a matching base and the legacy omitted-base
+// call are both accepted.
+func TestApproveBindsOptionalSeenBase(t *testing.T) {
+	t.Run("stale seen baseline refused", func(t *testing.T) {
+		s, f, pr, _ := setup(t, true)
+		ctx := t.Context()
+		j, r := ready(t, s)
+		if err := s.Finish(ctx, j.Claim, r); err != nil {
+			t.Fatal(err)
+		}
+		altBase := approvalCommit(t, pr, j.Base, "alternate baseline", map[string]string{"alt.txt": "alt"})
+		d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+		if d.Delivery == nil || d.Delivery.PR.Head != r.Head || d.Delivery.PR.Base != j.Base {
+			t.Fatalf("unexpected candidate binding before drift: %+v", d.Delivery)
+		}
+		// The baseline moved while the head stayed identical.
+		d.Delivery.PR.Base = altBase
+		if d.Delivery.ApprovalContext != nil {
+			d.Delivery.ApprovalContext.Base = altBase
+		}
+		if err := d.save(ctx, pr, j.Issue.ID); err != nil {
+			t.Fatal(err)
+		}
+		stale := p.Action{Action: "approve", Project: pr.Name, Issue: j.Issue.ID, Head: r.Head, Base: j.Base,
+			Source: "web", Actor: "web:basic:alice", RequestID: "req-base-stale"}
+		err := s.Act(ctx, stale)
+		if err == nil || !strings.Contains(err.Error(), "approval requires the currently reviewed candidate baseline") {
+			t.Fatalf("stale seen baseline must refuse: %v", err)
+		}
+		if f.merges != 0 || f.closes != 0 {
+			t.Fatalf("a stale baseline must not deliver: %+v", f)
+		}
+		d = readDecisionOr(t, ctx, pr, j.Issue.ID)
+		if d.Hold != "approval" || d.Delivery == nil || d.Delivery.Authorized || d.Delivery.Approval != nil || len(d.HumanApprovals) != 0 {
+			t.Fatalf("a stale baseline must not authorize or record the unseen base: %+v", d)
+		}
+		es := manualAuditLogs(t, s, pr.Name, j.Issue.ID, "approve")
+		if len(es) != 1 || es[0].Audit == nil || es[0].Audit.Outcome != "rejected" || es[0].Candidate != r.Head ||
+			!strings.Contains(es[0].Audit.Reason, "baseline") ||
+			!strings.Contains(es[0].Audit.Effect, r.Head) || !strings.Contains(es[0].Audit.Effect, altBase) {
+			t.Fatalf("stale baseline rejection audit: %+v", es)
+		}
+	})
+	for _, tc := range []struct {
+		name     string
+		seenBase bool
+	}{
+		{"matching seen baseline accepted", true},
+		{"legacy omitted base accepted", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, pr, _ := setup(t, true)
+			ctx := t.Context()
+			j, r := ready(t, s)
+			if err := s.Finish(ctx, j.Claim, r); err != nil {
+				t.Fatal(err)
+			}
+			base := ""
+			if tc.seenBase {
+				base = j.Base
+			}
+			a := p.Action{Action: "approve", Project: pr.Name, Issue: j.Issue.ID, Head: r.Head, Base: base,
+				Source: "web", Actor: "web:basic:alice", RequestID: "req-base-ok"}
+			if err := s.Act(ctx, a); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			if f.merges != 1 || f.closes != 1 {
+				t.Fatalf("%s must deliver once: %+v", tc.name, f)
+			}
+			d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+			if d.Delivery == nil || d.Delivery.Approval == nil || d.Delivery.Approval.Head != r.Head ||
+				d.Delivery.Approval.Base != j.Base {
+				t.Fatalf("%s must record the approved head and baseline: %+v", tc.name, d.Delivery)
+			}
+		})
+	}
+}
+
+func TestApprovalContextFollowsNewCandidate(t *testing.T) {
+	s, h, pr := setupApprovalDelivery(t)
+	ctx := t.Context()
+	j1, r1 := approvalDeliveryResult(t, s, map[string]string{"protected.txt": "first candidate\n"})
+	if err := s.Finish(ctx, j1.Claim, r1); err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.Item(ctx, pr.Name, j1.Issue.ID)
+	if err != nil || first.Status != "approval" || first.Approval == nil {
+		t.Fatalf("expected the first candidate to wait for approval: %+v %v", first, err)
+	}
+	a := first.Approval
+	if a.Head != r1.Head || a.Base != j1.Base ||
+		!reflect.DeepEqual(a.Files, []p.ApprovalFileChange{{Path: "protected.txt", Additions: 1}}) {
+		t.Fatalf("expected the first candidate's file detail: %+v", a)
+	}
+
+	// A failed merge sends the work back; the reworked candidate must get its
+	// own file detail instead of reusing the old one.
+	h.mergeVerdict = "failed"
+	if err := s.Act(ctx, p.Action{Action: "approve", Project: pr.Name, Issue: j1.Issue.ID, Head: r1.Head}); err == nil {
+		t.Fatal("merge reported success despite failed CI")
+	}
+	h.mergeVerdict = ""
+	j2, r2 := approvalDeliveryResult(t, s, map[string]string{
+		"protected.txt": "second candidate\nmore\n",
+		"notes.bin":     "\x00\x01",
+	})
+	if err := s.Finish(ctx, j2.Claim, r2); err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.Item(ctx, pr.Name, j2.Issue.ID)
+	if err != nil || second.Status != "approval" || second.Approval == nil {
+		t.Fatalf("expected the reworked candidate to wait for approval again: %+v %v", second, err)
+	}
+	a2 := second.Approval
+	if a2.Head != r2.Head || a2.Head == r1.Head || a2.Source != "重审交付" || a2.ReapprovalReason == "" {
+		t.Fatalf("expected the reworked candidate's own binding: %+v", a2)
+	}
+	if *a2.Stats != (p.ApprovalStats{Files: 2, Additions: 2}) || a2.DetailUnavailable != "" ||
+		!reflect.DeepEqual(a2.Files, []p.ApprovalFileChange{
+			{Path: "notes.bin", Binary: true},
+			{Path: "protected.txt", Additions: 2},
+		}) {
+		t.Fatalf("expected the second candidate's file detail: %+v", a2)
 	}
 }

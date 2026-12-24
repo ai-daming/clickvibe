@@ -56,6 +56,14 @@ export interface ApprovalStats {
   deletions: number
 }
 
+export interface ApprovalFileChange {
+  path: string
+  additions: number
+  deletions: number
+  // Binary files carry no applicable line counts; counts read as 0.
+  binary?: boolean
+}
+
 export interface ApprovalContext {
   reason?: string
   protected_paths?: string[]
@@ -65,6 +73,15 @@ export interface ApprovalContext {
   delivery_summary?: string
   review_summary?: string
   ci_status?: string
+  // Candidate binding: the exact head commit these facts describe and the
+  // baseline they were measured against. Optional: legacy servers omit them.
+  head?: string
+  base?: string
+  // Per-file change detail for that same head/base pair; binary files set
+  // binary and leave counts at 0. Absent means unavailable — see
+  // detail_unavailable for the reason, and keep using stats.
+  files?: ApprovalFileChange[]
+  detail_unavailable?: string
 }
 
 export interface Item {
