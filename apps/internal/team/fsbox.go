@@ -9,7 +9,7 @@ import (
 )
 
 // sandboxLayout is the validated, canonical set of writable directories for a
-// sandboxed invocation. writable always contains dir first.
+// sandboxed invocation. writable contains dir first unless readOnlyDir was requested.
 type sandboxLayout struct {
 	dir      string
 	writable []string
@@ -18,6 +18,13 @@ type sandboxLayout struct {
 // sandboxPaths validates argv and normalizes the writable directories. It is
 // shared by the platform wrappers so both fail closed on the same bad inputs.
 func sandboxPaths(argv []string, dir string, writable []string) (sandboxLayout, error) {
+	return sandboxPathsReadOnly(argv, dir, writable, false)
+}
+
+// sandboxPathsReadOnly matches sandboxPaths, and when readOnlyDir is true
+// validates dir without granting write access to it or any writable path
+// contained within it.
+func sandboxPathsReadOnly(argv []string, dir string, writable []string, readOnlyDir bool) (sandboxLayout, error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return sandboxLayout{}, errors.New("sandbox: empty argv")
 	}
@@ -30,12 +37,19 @@ func sandboxPaths(argv []string, dir string, writable []string) (sandboxLayout, 
 	if err != nil {
 		return sandboxLayout{}, fmt.Errorf("sandbox dir: %w", err)
 	}
-	dirs := []string{work}
-	seen := map[string]bool{work: true}
+	var dirs []string
+	seen := map[string]bool{}
+	if !readOnlyDir {
+		dirs = append(dirs, work)
+		seen[work] = true
+	}
 	for _, w := range writable {
 		p, err := normalizeSandboxDir(w)
 		if err != nil {
 			return sandboxLayout{}, fmt.Errorf("sandbox writable: %w", err)
+		}
+		if readOnlyDir && containsPath(work, p) {
+			return sandboxLayout{}, fmt.Errorf("sandbox writable: %q lies inside read-only dir %q", p, work)
 		}
 		if !seen[p] {
 			seen[p] = true

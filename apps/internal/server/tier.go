@@ -41,7 +41,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/backup"
@@ -153,7 +152,18 @@ func (s *Server) TierSetDestination(path string) error {
 		return errors.New("tier destination must be an absolute path")
 	}
 	clean := filepath.Clean(path)
-	if clean == filepath.Clean(s.root) || strings.HasPrefix(clean+string(os.PathSeparator), filepath.Clean(s.root)+string(os.PathSeparator)) {
+	// Containment via filepath.Rel: equal or nested destinations are
+	// inside the server data directory. filepath.Abs already cleans, so
+	// the root needs no second Clean. A Rel of "." is local (the same
+	// directory); ".." and "../x" are not, and a Rel error means a
+	// different volume, which reads as outside (allowed). Rel compares
+	// volumes case-insensitively on Windows, so case-variant nested paths
+	// are still refused.
+	absRoot, err := filepath.Abs(s.root)
+	if err != nil {
+		return fmt.Errorf("tier destination: %w", err)
+	}
+	if rel, relErr := filepath.Rel(absRoot, clean); relErr == nil && filepath.IsLocal(rel) {
 		return errors.New("tier destination must be outside the server data directory")
 	}
 	if info, err := os.Lstat(clean); err != nil {
@@ -601,14 +611,6 @@ func (s *Server) statusLocked() TierStatus {
 
 func (s *Server) lastOpLocked(op string, bytes int64) {
 	s.tierLastOp, s.tierLastOpBytes, s.tierLastOpAt = op, bytes, s.now().UTC()
-}
-
-func statCapacity(path string) (total, free int64) {
-	var fs syscall.Statfs_t
-	if err := syscall.Statfs(path, &fs); err != nil {
-		return 0, 0
-	}
-	return int64(fs.Blocks) * int64(fs.Bsize), int64(fs.Bavail) * int64(fs.Bsize)
 }
 
 // tierRetrieveHook routes a missing local segment file to the Server

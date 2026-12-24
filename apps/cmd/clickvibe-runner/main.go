@@ -14,12 +14,16 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/ai-daming/clickvibe/apps/internal/buildinfo"
 	"github.com/ai-daming/clickvibe/apps/internal/node"
 	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
 func main() {
+	if buildinfo.PrintVersion(os.Args[1:], os.Stdout) {
+		return
+	}
 	obs.Install("runner")
 	if e := run(); e != nil {
 		slog.Error("runner stopped", "err", e)

@@ -38,6 +38,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+	tw "github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
 type archiveWriter interface {
@@ -73,6 +74,26 @@ type captureCall struct {
 	root string
 	mu   sync.Mutex
 	env  spoolEnvelope
+	// occupancy holds the cross-process lock of the call directory from
+	// the claimed begin until the round handoff; nil once released.
+	occupancy *os.File
+}
+
+// release drops the call's occupancy lock: idempotent, the lock is
+// released by the close itself — the kernel never needs an explicit
+// unlock. Older records without occupancy release as nil.
+func (c *captureCall) release() error {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	f := c.occupancy
+	c.occupancy = nil
+	c.mu.Unlock()
+	if f == nil {
+		return nil
+	}
+	return f.Close()
 }
 
 func newRoundCapture(cfg Config, token string, q dialog.Request, sink archiveWriter) *roundCapture {
@@ -168,6 +189,11 @@ func (r *roundCapture) begin(kind, prompt, cli, model string) (*captureCall, err
 		}
 		return nil, fmt.Errorf("无法认领调用留证目录: %w", err)
 	}
+	occ, err := occupySpool(dir)
+	if err != nil {
+		os.RemoveAll(dir)
+		return nil, fmt.Errorf("无法认领调用留证目录: %w", err)
+	}
 	rec := protocol.IntakeRecord{
 		Scope: r.scope,
 		Key:   key,
@@ -187,12 +213,12 @@ func (r *roundCapture) begin(kind, prompt, cli, model string) (*captureCall, err
 	}
 	env := spoolEnvelope{Record: rec, ArchiveToken: r.archiveToken}
 	if err := persistSpoolEnvelope(dir, env); err != nil {
+		_ = occ.Close()
 		os.RemoveAll(dir)
 		clearLast()
 		return nil, fmt.Errorf("无法持久化调用留证记录: %w", err)
 	}
-	c := &captureCall{key: key, seq: seq, dir: dir, root: r.spool.root, env: env}
-	markSpoolActive(dir)
+	c := &captureCall{key: key, seq: seq, dir: dir, root: r.spool.root, env: env, occupancy: occ}
 	r.mu.Lock()
 	r.calls = append(r.calls, c)
 	r.last = c
@@ -465,14 +491,19 @@ func (r *roundCapture) handoff(ctx context.Context) {
 		if c.env.ArchiveToken != "" {
 			sink = intakeapi.NewArchiveClient(r.server, r.token, c.env.ArchiveToken)
 		}
+		// Every call drops its own occupancy before handoff; archiveSpoolEntry
+		// re-claims the same non-blocking lock for the actual handoff, so all
+		// calls release even when this round has no archive sink.
+		_ = c.release()
 		if sink == nil {
-			unmarkSpoolActive(c.dir)
-			return
+			continue
 		}
 		if err := archiveSpoolEntry(hctx, sink, c.dir); err != nil {
+			if errors.Is(err, tw.ErrOccupied) {
+				continue
+			}
 			slog.Warn("intake call archive pending", "kind", c.env.Record.Call.Kind, "reason", archiveReason(err))
 		}
-		unmarkSpoolActive(c.dir)
 	}
 	// Retry other pending calls of this same original conversation while an
 	// authenticated archive client for it is live. Each entry carries its
@@ -490,9 +521,6 @@ func (r *roundCapture) drainScope(ctx context.Context) {
 			continue
 		}
 		dir := filepath.Join(r.spool.entriesDir(), ent.Name())
-		if spoolIsActive(dir) {
-			continue
-		}
 		env, err := readSpoolEnvelope(dir)
 		if err != nil || env.Record.Scope != r.scope {
 			continue
@@ -508,13 +536,14 @@ func (r *roundCapture) drainScope(ctx context.Context) {
 		if sink == nil {
 			continue
 		}
-		// Mark active while handing off so concurrent requests cannot race
-		// the same spool directory.
-		markSpoolActive(dir)
+		// archiveSpoolEntry takes the same non-blocking occupancy lock, so
+		// concurrent requests can never race the same spool directory.
 		if err := archiveSpoolEntry(ctx, sink, dir); err != nil {
+			if errors.Is(err, tw.ErrOccupied) {
+				continue
+			}
 			slog.Warn("intake call archive pending", "reason", archiveReason(err))
 		}
-		unmarkSpoolActive(dir)
 	}
 }
 

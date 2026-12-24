@@ -211,7 +211,7 @@ func (m *inventoryMeter) walk(ctx context.Context, root inventoryRoot) {
 		} else {
 			entry.logical += *logical
 		}
-		a, ok := allocatedFile(info)
+		a, ok := allocationFor(path, info)
 		if ok && a.links > 1 && m.seen[a.key] {
 			return nil
 		}

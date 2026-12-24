@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -860,8 +859,8 @@ func (s *store) sweepMaterials() error {
 		if !info.Mode().IsRegular() {
 			continue // symlinks, hard-link-style specials and FIFOs are never this app's payload
 		}
-		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
-			continue // hard-linked content has references outside this store
+		if reclaimBlocked(root, id, info) {
+			continue // 硬链、重解析点或无法核实的身份不回收，下轮重试
 		}
 		remove := s.removeFile
 		if remove == nil {
