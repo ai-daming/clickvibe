@@ -20,6 +20,7 @@ echo "$1"`, "ready", question}
 // startCreateScript submits the contract through cv_create_issue.
 func startCreateScript(args string) []string {
 	return []string{"/bin/sh", "-c", `cat >/dev/null
+curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_prepare_issue","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 22
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_create_issue","arguments":'"$1"'}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo 已按会话整理契约并提交。`, "start", args}
 }

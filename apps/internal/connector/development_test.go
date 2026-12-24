@@ -255,7 +255,7 @@ func TestChatRoundCannotDraftAndActTogether(t *testing.T) {
 		t.Fatalf("draft round: %+v %v", turn, err)
 	}
 	script := `cat >/dev/null
-for pair in 'cv_use_draft|{}' 'cv_draft|` + testDraftJSON + `'; do
+for pair in 'cv_prepare_issue|{}' 'cv_use_draft|{}' 'cv_draft|` + testDraftJSON + `'; do
   name=${pair%%|*}; args=${pair##*|}
   curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"'"$name"'","arguments":'"$args"'}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
  done

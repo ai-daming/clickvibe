@@ -1,0 +1,36 @@
+//go:build darwin || linux
+
+package team
+
+// Unix isolated command construction: the platform sandboxArgv prefix, the
+// Codex App Server duplex check and the managed-Codex rewrite stay exactly
+// as the shared model launch derived them, and the command runs with the
+// caller's final filtered environment verbatim. The sandbox prefix execs
+// the command in place, so the outer Start already proves the inner start
+// and the wait is a no-op. No ambient environment is appended here: env is
+// authoritative, so host credentials outside it never reach the command.
+
+import (
+	"context"
+	"fmt"
+	"os/exec"
+	"slices"
+)
+
+// sandboxCommand builds the isolated command for one launch. argv, dir,
+// writable and env are final: env is the complete filtered environment of
+// this run and is the only environment the command receives. On failure
+// nothing has started and no command is returned.
+func sandboxCommand(ctx context.Context, argv []string, dir string, writable, env []string, duplex bool) (*exec.Cmd, func() error, error) {
+	boxed, err := sandboxArgv(argv, dir, writable)
+	if err != nil {
+		return nil, nil, fmt.Errorf("filesystem isolation: %w", err)
+	}
+	if duplex && isCodexCLI(argv) && !(len(boxed) > len(argv) && slices.Equal(boxed[len(boxed)-len(argv):], argv)) {
+		return nil, nil, fmt.Errorf("filesystem isolation: Codex App Server must run inside the Runner sandbox")
+	}
+	managedCodex(boxed, argv)
+	cmd := newCommand(ctx, boxed, dir, env)
+	cmd.Env = env
+	return cmd, func() error { return nil }, nil
+}

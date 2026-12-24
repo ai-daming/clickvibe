@@ -392,15 +392,20 @@ func drainReworkNotices761(t *testing.T, s *Server) {
 			t.Fatal("connector did not finish delivering notices")
 		}
 	}
-	// The callback also triggers persistence of the completion receipt.
-	// Wait for that write before the test cleans up its Git object store.
+	// Completion notices and approval notices settle asynchronously after
+	// their channel callbacks return, persisting the receipt audit and the
+	// decision before their pending marker releases. Wait for every owed
+	// notice and every queued progress write before cleanup removes storage.
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
 	for {
 		s.notifyMu.Lock()
 		progressPending := len(s.pendingProgress) != 0
 		s.notifyMu.Unlock()
-		if !progressPending && !pendingMarked(s, "demo/667") {
+		s.finishMu.Lock()
+		noticePending := len(s.finishPending) != 0
+		s.finishMu.Unlock()
+		if !progressPending && !noticePending {
 			return
 		}
 		select {
