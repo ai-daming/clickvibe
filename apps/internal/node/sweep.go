@@ -334,9 +334,22 @@ func reclaimClaimOnce(c Config, dir, name string, now time.Time, note func(strin
 	// creates its directory and takes the spool lock within milliseconds,
 	// so the bound makes a startup race impossible instead of merely
 	// unlikely. The normal-exit path observed the team's end itself and
-	// skips only this bound.
+	// skips only this bound. The bound reads the claim directory's mtime:
+	// a starting team writes nothing else before the lock, so the mtime
+	// is the claim's birth the bound exists for.
 	if !skipGrace && now.Sub(info.ModTime()) < sweepGrace(c) {
-		return out
+		// Recovery-retry exception: an interrupted journal handoff re-logs
+		// its summary event before it retries, and that pending write
+		// keeps the directory's mtime fresh — without the exception a
+		// failed round would push every later sweep past this bound and
+		// the spool's evidence would wait a full grace period per retry.
+		// A claim with an unarchived journal spool is never a starting
+		// team (a launch only journals long after the lock is taken), and
+		// a live team still holds the lock below, so the bound's
+		// startup-race protection keeps its meaning.
+		if unarchived, jerr := journalUnarchived(dir); jerr != nil || !unarchived {
+			return out
+		}
 	}
 	lock, err := lockSweepSpool(spool)
 	if errors.Is(err, syscall.EWOULDBLOCK) {

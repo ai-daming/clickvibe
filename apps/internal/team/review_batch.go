@@ -145,6 +145,22 @@ func (t *team) runReviewerRoster(ctx context.Context, roster []reviewerSlot, bri
 		}
 		_ = t.logIdentity(ctx, ss.m) // failures are kept in t.logErr and end the run
 	}
+	// Every invited reviewer launch is part of the approval's mandatory
+	// review evidence. Register each session's first launch identity before
+	// any session starts so an early approval from one parallel reviewer
+	// already covers the launches of its co-members; actual startLaunch
+	// records fallback attempts and deduplicates the first one.
+	if t.launch != nil {
+		inst := t.journalInstance()
+		t.mu.Lock()
+		for _, ss := range sessions {
+			t.addReviewLaunchLocked(LaunchIdent{
+				Session: t.session, Member: ss.slot.id, Deleg: ss.m.deleg,
+				Launch: ss.m.launchSeq + 1, Attempt: 1, Inst: inst,
+			})
+		}
+		t.mu.Unlock()
+	}
 	defer func() {
 		t.mu.Lock()
 		for _, ss := range sessions {
