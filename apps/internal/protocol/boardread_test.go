@@ -55,3 +55,50 @@ func TestBoardReadRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestValidBoardPostIDAndFilterRoundTrip(t *testing.T) {
+	hex64 := strings.Repeat("a", 64)
+	for _, id := range []string{"p1", hex64, strings.Repeat("z", BoardMaxIDLen), "post-中文-1"} {
+		if !ValidBoardPostID(id) {
+			t.Fatalf("expected valid board post id: %q", id)
+		}
+	}
+	for _, id := range []string{
+		"",
+		"   ",
+		"p1 ",
+		" p1",
+		"p 1",
+		"p1\tp2",
+		"p1\np2",
+		"p1\rp2",
+		"p1\x00p2",
+		"p1\x7fp2",
+		"p1\u00a0p2",
+		"p1\u3000p2",
+		strings.Repeat("a", BoardMaxIDLen+1),
+	} {
+		if ValidBoardPostID(id) {
+			t.Fatalf("expected invalid board post id: %q", id)
+		}
+	}
+
+	b, err := json.Marshal(BoardFilter{ID: hex64, Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"id":"`+hex64+`"`) {
+		t.Fatalf("missing id field: %s", b)
+	}
+	var back BoardFilter
+	if err := json.Unmarshal(b, &back); err != nil || back.ID != hex64 || back.Limit != 20 {
+		t.Fatalf("round trip mismatch: %+v %v", back, err)
+	}
+	empty, err := json.Marshal(BoardFilter{Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(empty), `"id"`) {
+		t.Fatalf("empty id must be omitted: %s", empty)
+	}
+}
