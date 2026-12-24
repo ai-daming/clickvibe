@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 )
 
+var claudeScratchRoot = "/private/tmp"
+
 // Claude Code on macOS uses /tmp instead of TMPDIR for its shell scratch.
 // Keep even <root>/claude-<uid> within its 44-byte child process limit.
 // Check the actual launch (including fallbacks), never the role's primary CLI.
