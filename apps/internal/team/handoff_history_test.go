@@ -103,6 +103,94 @@ func TestHandoffRoundDeduplicatedAgainstReviewHistory(t *testing.T) {
 	}
 }
 
+// Regression for the #878 information-loss bug, on the actually rendered
+// Lead and Reviewer inputs: when the returned round's complete formal
+// history round matches exactly, the conclusion body, the machine
+// evidence and the delivery summary are three distinct strings, and each
+// one must reach each reader exactly once — never omitted (the old dedup
+// dropped the handoff's evidence), never restated in the previous round
+// section beside its history record.
+func TestHandoffExactHistoryRoundServesLeadAndReviewerOnce(t *testing.T) {
+	repo, bin, dir := teamBehaviorFixture(t)
+	j := baseJob(repo)
+	j.Base = headSHA(t, repo)
+	j.Branch = "clickvibe/handoff-history-once"
+	j.Digest = "digest-current"
+	j.Handoff = &p.Handoff{
+		Reason: "acceptance changed", Digest: "digest-old",
+		Title: "add feature", Body: "the round was judged against this body",
+		Head: "c0ffee1", Base: "base0000", Decision: "approve",
+		Message: "looked good then", Evidence: "e2e passed then", Summary: "delivered once",
+	}
+	j.Rounds = []p.Review{
+		{
+			Round: 1, Decision: "changes", Reviewer: "audit", Member: "audit",
+			Head: "c0ffee1", Base: "base0000", Digest: "digest-old",
+			Message:  "first look found a gap",
+			Findings: []p.Finding{{ID: "F1", Severity: p.SeverityGap, Status: p.StatusOpen, Title: "missing export guard", Detail: "the export path skips the guard", Basis: "read the export code"}},
+		},
+		{
+			Round: 2, Decision: "approve", Reviewer: "review", Member: "review",
+			Head: "c0ffee1", Base: "base0000", Digest: "digest-old",
+			Message: "looked good then", Evidence: "e2e passed then",
+		},
+	}
+	lead := fakeModelIn(t, bin, "lead", "", []string{
+		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"edit"}]}}`,
+		`{"name":"cv_review","arguments":{"summary":"review"}}`,
+	})
+	worker := fakeModelIn(t, bin, "dev", `echo change > f.txt`, []string{
+		`{"name":"cv_done","arguments":{"summary":"edited"}}`,
+	})
+	reviewer := fakeModelIn(t, bin, "review", ``, []string{
+		`{"name":"cv_approve","arguments":{"summary":"ok","findings":[{"id":"F1","status":"resolved","basis":"guard added in the fix"}]}}`,
+	})
+	sink := &recSink{memSink: memSink{repo: repo}}
+	if _, err := Run(t.Context(), j, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30}, dir, sink); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	for _, tc := range []struct{ name, path string }{
+		{"lead", lead[0] + ".lines.in-1.md"},
+		{"reviewer", reviewer[0] + ".lines.in-1.md"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in, err := os.ReadFile(tc.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			input := string(in)
+			// Each distinct value reaches the reader through exactly one
+			// channel: the conclusion body and machine evidence only by the
+			// history round, the delivery summary only by the previous round
+			// section beside the history pointer.
+			for _, want := range []string{
+				"Conclusion: looked good then", "Evidence: e2e passed then",
+				"Round summary: delivered once",
+				"Review and verified facts: the review history below carries them",
+			} {
+				if !strings.Contains(input, want) {
+					t.Fatalf("%s must read %q: %s", tc.name, want, input)
+				}
+			}
+			for _, once := range []string{
+				"looked good then", "e2e passed then", "delivered once",
+				"Review and verified facts: the review history below carries them",
+			} {
+				if got := strings.Count(input, once); got != 1 {
+					t.Fatalf("%s must read %q exactly once, got %d: %s", tc.name, once, got, input)
+				}
+			}
+			for _, banned := range []string{
+				"Review: approve: looked good then", "Verified facts: e2e passed then",
+			} {
+				if strings.Contains(input, banned) {
+					t.Fatalf("history-recorded round must not be restated in the previous round section (%q): %s", banned, input)
+				}
+			}
+		})
+	}
+}
+
 // A handoff without review history keeps the full review conclusion,
 // verified facts and round summary — a missing history is never rendered
 // as already recorded.
