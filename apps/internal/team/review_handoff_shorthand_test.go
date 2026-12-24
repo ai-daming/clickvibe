@@ -111,7 +111,7 @@ func TestReviewShorthandParallelInvisible(t *testing.T) {
 		{ID: "F3", Severity: "suggestion", Title: "landed after the invitation", Status: "open"},
 	}}
 	rev.view = append([]p.Review(nil), tr.rounds...) // invitation-time snapshot
-	tr.rounds = append(tr.rounds, coMember)         // the peer concluded meanwhile
+	tr.rounds = append(tr.rounds, coMember)          // the peer concluded meanwhile
 	err := tr.validateReviewHandoff(rev, &operation{Action: "changes", Summary: "s", Findings: []p.Finding{
 		{ID: "F3", Status: p.StatusResolved, Basis: "not mine to close"},
 	}})
