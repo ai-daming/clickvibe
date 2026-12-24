@@ -54,7 +54,7 @@ func TestDiscussHandlerStreamsNDJSONWhenNegotiated(t *testing.T) {
 		io.WriteString(w, `{"projects":["demo"],"items":[]}`)
 	}))
 	defer upstream.Close()
-	cfg := Config{Server: upstream.URL, Model: draftScript(testDraftJSON), ModelTimeout: 10}
+	cfg := Config{Server: upstream.URL, Model: []string{issueTestToolScript(t, []issueTestTool{{name: "cv_prepare_issue", args: "{}"}, {name: "cv_draft", args: issueTestDraftJSON}}, "草稿已交给你确认。")}, ModelTimeout: 10}
 	h := Handler(cfg, "private-token")
 
 	body := `{"Scope":"secret-scope","Project":"demo","Messages":[{"Text":"预览一下"}],"NextVersion":1,"client_ref":"round-1"}`
