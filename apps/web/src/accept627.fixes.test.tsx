@@ -98,6 +98,7 @@ describe('waiting-for-reply uses the real hold', () => {
         onConflict={vi.fn()}
         onApprovalError={vi.fn()}
         onRefresh={vi.fn()}
+        readIntakeSnapshot={vi.fn()}
       />,
     )
     const card = screen.getByTestId('decision-waiting')
@@ -136,6 +137,7 @@ describe('waiting-for-reply uses the real hold', () => {
         onConflict={vi.fn()}
         onApprovalError={vi.fn()}
         onRefresh={vi.fn()}
+        readIntakeSnapshot={vi.fn()}
       />,
     )
     await user.type(screen.getByLabelText('开发对话输入框'), '部署范围仅限演示环境')
