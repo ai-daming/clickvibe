@@ -142,6 +142,7 @@ export default function App() {
           focusIssue={focusIssue}
           onFocusConsumed={focusConsumed}
           onLocate={onLocate}
+          onOpenIssue={openIssue}
           active={!system}
           onNavigate={() => setDrawer(false)}
           onReturnToSystem={fromSystem ? returnToSystem : undefined}
