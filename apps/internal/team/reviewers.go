@@ -257,17 +257,20 @@ func inviteBrief(brief, object string) string {
 
 // reviewerBrief renders one reviewer's task text: the Lead's summary, the
 // program-bound object with its archived content digest when the review
-// judges a non-code artifact — including how to read the material — and the
-// organizational kind with its formal scope. The kind line states exactly
-// what the conclusion will mean for the delivery — nothing the model can
-// renegotiate. The caller appends the frozen execution-facts section (#824)
-// so the brief the session receives also states where and how recent
-// executions actually ran.
+// judges a non-code artifact — including how to read the material — or, for
+// a whole-candidate review, the explicit way to limit the conclusion to one
+// shared archived report, plus the organizational kind with its formal
+// scope. The kind line states exactly what the conclusion will mean for the
+// delivery — nothing the model can renegotiate. The caller appends the
+// frozen execution-facts section (#824) so the brief the session receives
+// also states where and how recent executions actually ran.
 func reviewerBrief(brief string, s reviewerSlot, object, objectDigest string) string {
 	var b strings.Builder
 	b.WriteString(strings.TrimSpace(brief))
 	if object != "" {
-		fmt.Fprintf(&b, "\n\nReview object: %s (content digest %s). The program binds the archived content digest; state every formal decision through the object argument so the record binds the exact content. Read the material through cv_team: pass the artifact name and page through it with the returned offset.", object, objectDigest)
+		fmt.Fprintf(&b, "\n\nReview object: %s (content digest %s). This review is bound to that archived material: the program already binds its name and content digest, so state every formal conclusion without naming an object or digest and judge only this material. Approving this object is a partial pass and never approves or publishes the full candidate. Read the material through cv_team: pass the artifact name and page through it with the returned offset.", object, objectDigest)
+	} else {
+		b.WriteString("\n\nReview target: the whole candidate by default. To judge only one shared archived report instead, name that report's archive name in `object`; the program resolves and records its content digest, and a partial object conclusion never approves or publishes the full candidate.")
 	}
 	if s.scope != "" {
 		fmt.Fprintf(&b, "\n\nScope assigned by the Lead: %s", s.scope)

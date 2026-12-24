@@ -24,6 +24,17 @@ var commentTool = modeltools.Definition{
 }
 
 func toolsFor(role string, board, reply bool) []modeltools.Definition {
+	return toolsForBound(role, board, reply, "")
+}
+
+// toolsForBound renders the model-visible definitions for one member: an
+// invitation that binds a shared object hides both object and object_digest
+// from the Reviewer's formal tools because the program records the invited
+// name and digest itself, while a whole-candidate invitation keeps object
+// for an explicit partial conclusion and never exposes object_digest (the
+// program resolves and locks it). Historical explicit object/object_digest
+// arguments are still accepted by invoke and reach the handoff validation.
+func toolsForBound(role string, board, reply bool, mustObject string) []modeltools.Definition {
 	var defs []modeltools.Definition
 	add := func(name, description string, fields ...string) {
 		props := map[string]any{}
@@ -57,6 +68,12 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 						"specialist": map[string]string{"type": "string", "description": "specialist definition ID this reviewer runs with"},
 						"scope":      map[string]string{"type": "string", "description": "what this reviewer formally judges"},
 					}}}
+			case "object":
+				if role == "reviewer" {
+					props[key] = map[string]string{"type": "string", "description": "Only for an explicit partial conclusion: name one shared archived report (published through CV_ARTIFACT_DIR) to judge instead of the whole candidate. The program resolves and records its archived content digest; an approval of that object is a partial pass and never publishes the candidate."}
+				} else {
+					props[key] = map[string]string{"type": "string"}
+				}
 			case "evidence":
 				props[key] = map[string]string{"type": "string", "description": "verification basis of this conclusion; record never-filed already-fixed background facts here so they stay in the evidence without becoming tracked findings"}
 			case "findings":
@@ -108,12 +125,21 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 		add("done", "Submit your work and describe the result and checks. The harness records the commits. A reply to a follow-up question without edits can use cv_talk alone.", "summary")
 		add("sync", "Merge the team's latest integration baseline one-way into your own private checkout. Call it when the Lead has integrated finished teammate work with cv_integrate and your checkout needs that new code. Takes no arguments. Reports the sync status as-is: the merge is skipped as already up to date when the baseline has not advanced; a dirty worktree or a merge conflict aborts cleanly and keeps your uncommitted changes and branch exactly as they were, with the cause and conflicting paths in the error. Your checkout never gains a writable remote.")
 	case "reviewer":
+		bound := mustObject != ""
 		reviewFields := func(required ...string) []string {
-			return append(required, "scope?", "acceptance?", "evidence?", "architecture?", "object?", "object_digest?", "findings?")
+			fields := append(required, "scope?", "acceptance?", "evidence?", "architecture?")
+			if !bound {
+				fields = append(fields, "object?")
+			}
+			return append(fields, "findings?")
 		}
-		add("approve", "Formally approve the inspected candidate. State in scope what you actually reviewed, the acceptance situation, the evidence and architecture judgments your approval rests on, and any non-blocking suggestions. Reference every open blocker and evidence gap by id, resolved or overturned with this round's basis: silence never closes a finding and an approval cannot stand on one. ClickVibe has no real-device acceptance environment by default: a gap may name only missing evidence the current Runner or an authorized environment could supply; when equivalent in-environment automated, sample, double, or failure-path verification is sufficient, list verification depending on production permissions, real devices, unconfigured or unauthorized external credentials, or observation only after deployment as post-deployment verification items and residual risk in the conclusion, not as open gaps, never report unexecuted checks as passed, and allow approval and delivery when requirements are otherwise met (exception: the user explicitly required pre-merge real-device testing and provided a usable environment). A simple task may carry only the summary.", reviewFields("summary")...)
-		add("changes", "Return findings and request changes. Report each defect as a finding — severity blocker for what must be fixed, suggestion for an improvement, gap only for missing evidence the current Runner or an authorized environment could supply — with location, trigger, impact and reproduction basis. Do not use gap for verification that depends on production permissions, real devices, unconfigured or unauthorized external credentials, or observation only after deployment when equivalent in-environment verification is sufficient; record those unexecuted items, the post-deployment checklist and residual risk in the conclusion instead, never as passed, and do not let them block approval or delivery (exception: the user explicitly required pre-merge real-device testing and provided a usable environment). Re-judge tracked findings by id with their new status and basis. State in scope what you actually reviewed and the acceptance situation.", reviewFields("summary")...)
-		add("wait", "Identify missing evidence that prevents a decision and that the current Runner or an authorized environment could supply. Report each unknown as a finding with severity gap, naming what is missing, the facts already established and a workable next step. Do not use cv_wait for post-deployment verification (production permissions, real devices, unconfigured or unauthorized external credentials, or observation only after deployment) when equivalent in-environment automated, sample, double, or failure-path verification is sufficient: record the unexecuted items, post-deployment checklist and residual risk in the conclusion instead, never as passed, and do not block delivery (exception: the user explicitly required pre-merge real-device testing and provided a usable environment). State in scope what you actually reviewed so far.", reviewFields("summary")...)
+		objectNote := " By default this conclusion judges the whole candidate. Pass object only to explicitly limit it to one shared archived report instead of the candidate; the program resolves and records its content digest, and a conclusion naming an object never publishes the candidate."
+		if bound {
+			objectNote = " This invitation is bound to one shared archived object; the program already binds its name and content digest, so state the conclusion without naming an object or digest."
+		}
+		add("approve", "Formally approve the inspected candidate. State in scope what you actually reviewed, the acceptance situation, the evidence and architecture judgments your approval rests on, and any non-blocking suggestions. Reference every open blocker and evidence gap by id, resolved or overturned with this round's basis: silence never closes a finding and an approval cannot stand on one. ClickVibe has no real-device acceptance environment by default: a gap may name only missing evidence the current Runner or an authorized environment could supply; when equivalent in-environment automated, sample, double, or failure-path verification is sufficient, list verification depending on production permissions, real devices, unconfigured or unauthorized external credentials, or observation only after deployment as post-deployment verification items and residual risk in the conclusion, not as open gaps, never report unexecuted checks as passed, and allow approval and delivery when requirements are otherwise met (exception: the user explicitly required pre-merge real-device testing and provided a usable environment). A simple task may carry only the summary."+objectNote, reviewFields("summary")...)
+		add("changes", "Return findings and request changes. Report each defect as a finding — severity blocker for what must be fixed, suggestion for an improvement, gap only for missing evidence the current Runner or an authorized environment could supply — with location, trigger, impact and reproduction basis. Do not use gap for verification that depends on production permissions, real devices, unconfigured or unauthorized external credentials, or observation only after deployment when equivalent in-environment verification is sufficient; record those unexecuted items, the post-deployment checklist and residual risk in the conclusion instead, never as passed, and do not let them block approval or delivery (exception: the user explicitly required pre-merge real-device testing and provided a usable environment). Re-judge tracked findings by id with their new status and basis. State in scope what you actually reviewed and the acceptance situation."+objectNote, reviewFields("summary")...)
+		add("wait", "Identify missing evidence that prevents a decision and that the current Runner or an authorized environment could supply. Report each unknown as a finding with severity gap, naming what is missing, the facts already established and a workable next step. Do not use cv_wait for post-deployment verification (production permissions, real devices, unconfigured or unauthorized external credentials, or observation only after deployment) when equivalent in-environment automated, sample, double, or failure-path verification is sufficient: record the unexecuted items, post-deployment checklist and residual risk in the conclusion instead, never as passed, and do not block delivery (exception: the user explicitly required pre-merge real-device testing and provided a usable environment). State in scope what you actually reviewed so far."+objectNote, reviewFields("summary")...)
 	}
 	return defs
 }
@@ -315,7 +341,7 @@ func memberTools(t *team, m *member, reply bool) []modeltools.Definition {
 }
 
 func memberToolsForArgv(t *team, m *member, argv []string, reply bool) []modeltools.Definition {
-	defs := toolsFor(m.role, t.job.Board, reply)
+	defs := toolsForBound(m.role, t.job.Board, reply, m.mustObject)
 	// A wrapper must explicitly opt in. Native CLI restrictions are never a
 	// reason to offer a second path to the shell.
 	if len(argv) > 0 && slices.Contains(t.models.ShellFallback, argv[0]) && !slices.Contains([]string{"codex", "pi", "claude"}, filepath.Base(argv[0])) {
@@ -473,6 +499,23 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 	return reply
 }
 
+// legacyReviewerField reports the Reviewer's historical whole-object
+// arguments. They are no longer shown in every invitation's schema (the
+// bound invitation hides both, and the whole-candidate invitation never
+// shows object_digest), but an older client that still sends them must have
+// them decoded and passed to the handoff validation rather than silently
+// dropped or refused as an unknown argument.
+func legacyReviewerField(role, tool, key string) bool {
+	if role != "reviewer" {
+		return false
+	}
+	switch tool {
+	case "cv_approve", "cv_changes", "cv_wait":
+		return key == "object" || key == "object_digest"
+	}
+	return false
+}
+
 func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) {
 	// The board is independent of the pending operation. Keep the input
 	// seal intact so a later assignment still belongs to the next round.
@@ -502,7 +545,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		return "", fmt.Errorf("tool arguments must be an object")
 	}
 	for k := range fields {
-		if schema.Properties[k] == nil {
+		if schema.Properties[k] == nil && !legacyReviewerField(s.me.role, name, k) {
 			return "", fmt.Errorf("unexpected tool argument %q", k)
 		}
 	}

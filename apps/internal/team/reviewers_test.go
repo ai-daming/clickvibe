@@ -356,8 +356,9 @@ func TestDesignObjectReviewWithoutCommits(t *testing.T) {
 		`{"name":"cv_needs_input","arguments":{"summary":"design reviewed, waiting for approval to build"}}`,
 	})
 	arch := fakeModelIn(t, bin, "arch", "", []string{
-		`{"name":"cv_approve","arguments":{"summary":"wrong object"}}`,
-		`{"name":"cv_approve","arguments":{"summary":"the design holds","object":"design.md"}}`,
+		`{"name":"cv_approve","arguments":{"summary":"wrong object","object":"other.md"}}`,
+		`{"name":"cv_approve","arguments":{"summary":"wrong digest","object":"design.md","object_digest":"deadbeef"}}`,
+		`{"name":"cv_approve","arguments":{"summary":"the design holds"}}`,
 	})
 	sink := &recSink{memSink: memSink{repo: repo}}
 	sink.artifactRoot = t.TempDir()
@@ -395,16 +396,29 @@ func TestDesignObjectReviewWithoutCommits(t *testing.T) {
 		t.Fatalf("the record still binds the issue version it judged: %+v", rec1)
 	}
 	// The reviewer worked in its own workspace, read the shared object
-	// through cv_team as the brief says, and corrected its rejected handoff.
+	// through cv_team as the brief says, and corrected its rejected legacy
+	// explicit fields by omitting them: the bound invitation already names
+	// the object and its digest.
 	if !sink.hasEvent("tool_error", "bound to object") {
-		t.Fatal("missing object accepted")
+		t.Fatal("explicit wrong object accepted")
 	}
-	if n := modelTurns(&sink.memSink, "arch"); n != 2 {
-		t.Fatalf("expected a refusal and a corrected handoff, got %d turns", n)
+	if !sink.hasEvent("tool_error", "digest") {
+		t.Fatal("explicit wrong digest accepted")
+	}
+	if n := modelTurns(&sink.memSink, "arch"); n != 3 {
+		t.Fatalf("expected two refusals and a corrected handoff omitting the bound fields, got %d turns", n)
 	}
 	in := promptOf(t, bin, "arch", 1)
 	if !strings.Contains(in, "Review object: design.md") || !strings.Contains(in, "cv_team") {
 		t.Fatal("the brief tells the reviewer how to reach the bound material")
+	}
+	for _, want := range []string{
+		"without naming an object or digest",
+		"never approves or publishes the full candidate",
+	} {
+		if !strings.Contains(in, want) {
+			t.Fatalf("the bound-object brief misses %q: %s", want, in)
+		}
 	}
 	// The lead is told a partial pass never publishes.
 	if !sink.hasEvent("note", "partial pass") {
