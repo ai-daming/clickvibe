@@ -48,8 +48,9 @@ type verifyRecord struct {
 	// verification is always executed by an independent environment.
 	OriginRunner string                   `json:"origin_runner,omitempty"`
 	Receipt      *p.PlatformVerifyReceipt `json:"receipt,omitempty"`
-	// Reason explains an untested record that carries no receipt (for
-	// example the deadline passed without a matching Runner).
+	// Reason explains an untested record that carries no receipt: the
+	// deadline passed without a matching Runner, or a matching Runner never
+	// delivered an accepted result.
 	Reason    string    `json:"reason,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -150,7 +151,14 @@ func verifyNormalize(rec *verifyRecord, now time.Time) bool {
 	}
 	if rec.State == p.PlatformVerifyPending && !now.Before(rec.Deadline) {
 		rec.State = p.PlatformVerifyUntested
-		rec.Reason = p.PlatformVerifyReasonNoMatchingRunner
+		// The two ways a bounded wait ends without a result stay
+		// distinguishable: no Runner ever matched the target, or a matching
+		// Runner never delivered an accepted receipt.
+		if rec.Attempt > 0 {
+			rec.Reason = p.PlatformVerifyReasonNoResult
+		} else {
+			rec.Reason = p.PlatformVerifyReasonNoMatchingRunner
+		}
 		rec.UpdatedAt = now.UTC()
 		changed = true
 	}
@@ -246,10 +254,8 @@ func (s *Server) platformVerifyRequest(ctx context.Context, key string, req p.Pl
 		if !existing.Request.Equal(req) {
 			return p.PlatformVerifyStatus{}, errors.New("platform verify: request id already used by a different request")
 		}
-		if verifyNormalize(existing, s.now()) {
-			if err := s.verifySave(existing); err != nil {
-				return p.PlatformVerifyStatus{}, err
-			}
+		if err := s.verifyStep(existing); err != nil {
+			return p.PlatformVerifyStatus{}, err
 		}
 		return verifyStatus(existing, ""), nil
 	}
@@ -288,11 +294,9 @@ func (s *Server) platformVerifyQuery(ctx context.Context, key string, q p.Platfo
 		s.verify.mu.Unlock()
 		return p.PlatformVerifyStatus{}, errors.New("platform verify: no such request")
 	}
-	if verifyNormalize(rec, s.now()) {
-		if err := s.verifySave(rec); err != nil {
-			s.verify.mu.Unlock()
-			return p.PlatformVerifyStatus{}, err
-		}
+	if err := s.verifyStep(rec); err != nil {
+		s.verify.mu.Unlock()
+		return p.PlatformVerifyStatus{}, err
 	}
 	frozen := *rec
 	s.verify.mu.Unlock()
@@ -325,10 +329,8 @@ func (s *Server) platformVerifyClaim(ctx context.Context, poll p.PlatformVerifyC
 		sort.Strings(ids)
 		for _, id := range ids {
 			rec := s.verify.records[project][id]
-			if verifyNormalize(rec, now) {
-				if err := s.verifySave(rec); err != nil {
-					return p.PlatformVerifyClaim{}, err
-				}
+			if err := s.verifyStep(rec); err != nil {
+				return p.PlatformVerifyClaim{}, err
 			}
 			if rec.State != p.PlatformVerifyPending || !now.Before(rec.Deadline) {
 				continue
@@ -386,10 +388,8 @@ func (s *Server) platformVerifyReceipt(ctx context.Context, lease string, r p.Pl
 		return p.PlatformVerifyReceiptAck{}, errors.New("platform verify: no such request")
 	}
 	now := s.now()
-	if verifyNormalize(rec, now) {
-		if err := s.verifySave(rec); err != nil {
-			return p.PlatformVerifyReceiptAck{}, err
-		}
+	if err := s.verifyStep(rec); err != nil {
+		return p.PlatformVerifyReceiptAck{}, err
 	}
 	current := verifyStatus(rec, "")
 	// A terminal conclusion is final: only an exact replay is a duplicate,
@@ -399,6 +399,7 @@ func (s *Server) platformVerifyReceipt(ctx context.Context, lease string, r p.Pl
 		if rec.Receipt != nil && r.Equal(*rec.Receipt) {
 			return p.PlatformVerifyReceiptAck{Outcome: p.PlatformVerifyReceiptDuplicate, Status: current}, nil
 		}
+		verifyNote("platform verify receipt conflicts with the accepted result", r, "")
 		return p.PlatformVerifyReceiptAck{
 			Outcome: p.PlatformVerifyReceiptConflict,
 			Reason:  "platform verify: the request already carries a different accepted result",
@@ -408,6 +409,7 @@ func (s *Server) platformVerifyReceipt(ctx context.Context, lease string, r p.Pl
 	// Past this point the record is pending (its lease expired or was
 	// reverted) or claimed. Only the exact live lease answers its attempt.
 	if rec.State != p.PlatformVerifyClaimed || rec.Lease != lease || !now.Before(rec.LeaseUntil) {
+		verifyNote("platform verify stale receipt", r, "")
 		return p.PlatformVerifyReceiptAck{
 			Outcome: p.PlatformVerifyReceiptStale,
 			Reason:  "platform verify: the verification lease is no longer active",
@@ -415,9 +417,11 @@ func (s *Server) platformVerifyReceipt(ctx context.Context, lease string, r p.Pl
 		}, nil
 	}
 	if err := r.ValidateFor(rec.Request, rec.Attempt); err != nil {
+		reason := clipRunes(Safe(err), p.PlatformVerifyMaxCauseRunes)
+		verifyNote("platform verify receipt rejected", r, reason)
 		return p.PlatformVerifyReceiptAck{
 			Outcome: p.PlatformVerifyReceiptConflict,
-			Reason:  clipRunes(Safe(err), p.PlatformVerifyMaxCauseRunes),
+			Reason:  reason,
 			Status:  current,
 		}, nil
 	}
@@ -428,6 +432,9 @@ func (s *Server) platformVerifyReceipt(ctx context.Context, lease string, r p.Pl
 	rec.UpdatedAt = now.UTC()
 	if err := s.verifySave(rec); err != nil {
 		return p.PlatformVerifyReceiptAck{}, err
+	}
+	if r.Outcome != p.PlatformVerifyPassed {
+		verifyNote("platform verify non-passing result recorded", r, r.Cause)
 	}
 	return p.PlatformVerifyReceiptAck{Outcome: p.PlatformVerifyReceiptAccepted, Status: verifyStatus(rec, "")}, nil
 }
