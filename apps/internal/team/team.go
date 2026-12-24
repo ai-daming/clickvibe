@@ -2450,9 +2450,21 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 		// exact round — including diverging or missing verified facts —
 		// keeps the full review, verified facts and round summary, so
 		// missing evidence is never rendered as verified.
-		if handoffRoundInHistory(t.roundsFor(view), hand) {
+		if matched, ok := handoffMatchedRound(t.roundsFor(view), hand); ok {
 			fmt.Fprintf(&b, "Review and verified facts: the review history below carries them as the round judged on candidate %s at issue version %s.\n", short(hand.Head), short(hand.Digest))
-			if hand.Summary != "" {
+			// A publish-shaped handoff carries the publish result's generated
+			// delivery evidence (#878): its "reviewer: <conclusion>" line is
+			// provably the matched history round's own conclusion and is
+			// omitted, while the worker, candidate, changed-files and check
+			// lines are machine facts no review record carries — they stay,
+			// clearly labeled as generated delivery evidence beside the
+			// reviewer's own verified facts in the history. The delivery
+			// summary is kept only when it is not the generated copy of the
+			// conclusion itself. An unrecognized shape never reaches here.
+			if ev, ok := publishDeliveryEvidence(matched, hand); ok {
+				fmt.Fprintf(&b, "Delivery evidence (program-generated at publish, bound to candidate %s; its conclusion line is the history round's own, the worker, changed-files and check lines are machine facts beside the reviewer's verified facts):\n%s\n", short(hand.Head), ev)
+			}
+			if hand.Summary != "" && hand.Summary != hand.Message {
 				fmt.Fprintf(&b, "Round summary: %s\n", hand.Summary)
 			}
 		} else {

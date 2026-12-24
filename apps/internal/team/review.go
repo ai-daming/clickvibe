@@ -866,15 +866,25 @@ func (t *team) roundsFor(view []protocol.Review) []protocol.Review {
 // handoffRoundInHistory reports whether the review history already
 // represents the handoff's complete formal round (#878): a recorded
 // conclusion — an invitation or a reset never concludes — bound to the
-// same candidate, baseline, issue version, decision, conclusion body and
-// verified facts.
+// same candidate, baseline, issue version, decision and conclusion body,
+// with the handoff's evidence either identical to the record's own
+// verified facts or recognized as the publish-generated delivery evidence
+// of that exact round.
 func handoffRoundInHistory(rounds []protocol.Review, hand *protocol.Handoff) bool {
+	_, ok := handoffMatchedRound(rounds, hand)
+	return ok
+}
+
+// handoffMatchedRound returns the recorded round handoffRound accepts, if
+// any, so the caller can distinguish the handoff's publish-generated
+// delivery evidence from the record's own verified facts.
+func handoffMatchedRound(rounds []protocol.Review, hand *protocol.Handoff) (protocol.Review, bool) {
 	for _, r := range rounds {
 		if handoffRound(r, hand) {
-			return true
+			return r, true
 		}
 	}
-	return false
+	return protocol.Review{}, false
 }
 
 // handoffRound reports whether one recorded round is the handoff's exact
@@ -886,7 +896,14 @@ func handoffRoundInHistory(rounds []protocol.Review, hand *protocol.Handoff) boo
 // lacks the handoff's evidence — keeps the handoff's full review, verified
 // facts and summary, so missing evidence is never rendered as already
 // recorded. The handoff's delivery summary has no counterpart on a review
-// record at all, so it is always preserved beside the history pointer.
+// record at all, so it is preserved beside the history pointer unless it is
+// itself the generated copy of the conclusion (publishDeliveryEvidence).
+// The evidence comparison accepts two proven shapes (#878): identical
+// texts, or a handoff evidence recognized by publishDeliveryEvidence as the
+// publish result's generated delivery evidence of this exact round — the
+// real publish→handoff path never copies the reviewer's own verified facts
+// into the handoff, it joins worker, candidate, changed-files, check and
+// conclusion lines instead. Anything else keeps the full handback.
 func handoffRound(r protocol.Review, hand *protocol.Handoff) bool {
 	if hand == nil || hand.Decision == "" {
 		return false
@@ -894,9 +911,75 @@ func handoffRound(r protocol.Review, hand *protocol.Handoff) bool {
 	if r.Decision == protocol.DecisionInvite || r.Decision == protocol.DecisionReset {
 		return false
 	}
-	return r.Head == hand.Head && r.Base == hand.Base && r.Digest == hand.Digest &&
-		r.Decision == hand.Decision && r.Message == hand.Message &&
-		r.Evidence == hand.Evidence
+	if r.Head != hand.Head || r.Base != hand.Base || r.Digest != hand.Digest ||
+		r.Decision != hand.Decision || r.Message != hand.Message {
+		return false
+	}
+	if r.Evidence == hand.Evidence {
+		return true
+	}
+	_, ok := publishDeliveryEvidence(r, hand)
+	return ok
+}
+
+// publishDeliveryEvidence recognizes the delivery evidence a publish result
+// generates for one approving round (#878) and returns it without the one
+// generated conclusion line: publishWithWorkers joins the integrated worker
+// evidence lines, a "reviewer: <conclusion>" line, the candidate and
+// changed-files lines and the check outcomes into one evidence string, and
+// the Server's round snapshots copy it verbatim — so that line is provably
+// the recorded round's own conclusion, while every other line (workers,
+// candidate, changed files, checks) is a machine fact the review record does
+// not carry. Recognition is structural and exact: the conclusion segment —
+// which can span several lines — and the candidate and changed-files lines
+// must each occur exactly once and name exactly this round's conclusion and
+// candidate, and the conclusion segment is the only text removed. Any other
+// evidence — absent, opaque or shaped differently — reports false, so the
+// handback keeps its conservative full rendering and no opaque evidence is
+// ever cut by a substring guess.
+func publishDeliveryEvidence(r protocol.Review, hand *protocol.Handoff) (string, bool) {
+	if hand == nil || hand.Evidence == "" || r.Message == "" || hand.Head == "" {
+		return "", false
+	}
+	seg := "reviewer: " + r.Message
+	ev := hand.Evidence
+	var at []int
+	for i := 0; ; {
+		j := strings.Index(ev[i:], seg)
+		if j < 0 {
+			break
+		}
+		i += j
+		if (i == 0 || ev[i-1] == '\n') && (i+len(seg) == len(ev) || ev[i+len(seg)] == '\n') {
+			at = append(at, i)
+		}
+		i++
+	}
+	if len(at) != 1 {
+		return "", false
+	}
+	// Remove exactly the one conclusion segment and one adjacent newline.
+	start, end := at[0], at[0]+len(seg)
+	if start > 0 {
+		start-- // the preceding '\n'
+	}
+	ev = ev[:start] + ev[end:]
+	if strings.HasPrefix(ev, "\n") {
+		ev = ev[1:]
+	}
+	candidate, files := 0, 0
+	for _, line := range strings.Split(ev, "\n") {
+		switch {
+		case line == "candidate "+hand.Head:
+			candidate++
+		case strings.HasPrefix(line, "changed files: "):
+			files++
+		}
+	}
+	if candidate != 1 || files != 1 {
+		return "", false
+	}
+	return ev, true
 }
 
 // previousFindings renders the tracked findings for the Reviewer: each

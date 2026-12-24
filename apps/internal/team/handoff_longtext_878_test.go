@@ -191,3 +191,93 @@ func TestBoundaryRuleOncePerRealReviewerRequest(t *testing.T) {
 		}
 	}
 }
+
+// The helper-level contract above is composition evidence only: the real
+// request a reviewer model receives is the composed stdin plus the tool
+// descriptions the session's MCP server actually serves. This companion test
+// runs the real entry twice — once with the default reviewer role, once with
+// a professional definition bound to the reviewer role — and checks, inside
+// the fake model that receives the real request, that the captured input
+// states the full boundary exactly once (role prompt, all three situations
+// distinguishable) and that the served tools carry no full restatement while
+// the three formal review tools keep the pointer.
+func TestBoundaryRuleOnceInRealReviewerRequest(t *testing.T) {
+	type fakeReviewer struct {
+		name        string
+		pre         string
+		prompt      string
+		specialists []p.Specialist
+		bindings    map[string]string
+	}
+	reviewerScript := `in="$d.in-$n.md"
+[ -f "$in" ] || exit 40
+grep -q '# Role' "$in" || exit 41
+cnt=$(grep -o 'ClickVibe has no real-device acceptance environment by default' "$in" | wc -l)
+[ "$cnt" -eq 1 ] || exit 42
+# The three situations stay distinguishable in the one statement the
+# request carries.
+grep -q 'only for missing evidence the current Runner' "$in" || exit 43
+grep -q 'post-deployment verification item and residual risk' "$in" || exit 44
+grep -q 'pre-merge real-device testing and has provided a usable environment' "$in" || exit 45
+# The tools actually served beside this input: the full rule appears in
+# no tool description, and the three formal review tools keep the pointer.
+tools=$(curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$CLICKVIBE_MCP") || exit 46
+echo "$tools" | grep -q 'ClickVibe has no real-device acceptance environment by default' && exit 47
+for tl in cv_approve cv_changes cv_wait; do
+  echo "$tools" | grep -q "\"name\":\"$tl\"" || exit 48
+done
+echo "$tools" | grep -q 'Follow the environment boundary in your role instructions' || exit 49
+`
+	run := func(t *testing.T, reviewer fakeReviewer) {
+		t.Helper()
+		repo, bin, dir := teamBehaviorFixture(t)
+		j := baseJob(repo)
+		j.Base = headSHA(t, repo)
+		j.Branch = "clickvibe/boundary-real-" + reviewer.name
+		lead := fakeModelIn(t, bin, "lead", "", []string{
+			`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"edit"}]}}`,
+			`{"name":"cv_review","arguments":{"summary":"review"}}`,
+		})
+		worker := fakeModelIn(t, bin, "dev", `echo change > f.txt`, []string{
+			`{"name":"cv_done","arguments":{"summary":"edited"}}`,
+		})
+		rev := fakeModelIn(t, bin, "reviewer", reviewer.pre, []string{
+			`{"name":"cv_approve","arguments":{"summary":"verified in environment"}}`,
+		})
+		models := p.Models{Lead: lead, Worker: worker, Reviewer: rev, TimeoutSeconds: 30, Specialists: reviewer.specialists, Bindings: reviewer.bindings}
+		sink := &recSink{memSink: memSink{repo: repo}}
+		if _, err := Run(t.Context(), j, models, dir, sink); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		in, err := os.ReadFile(rev[0] + ".lines.in-1.md")
+		if err != nil {
+			t.Fatal(err)
+		}
+		input := string(in)
+		if n := strings.Count(input, reviewerEnvironmentBoundary); n != 1 {
+			t.Fatalf("%s: the captured real request must state the boundary once, found %d", reviewer.name, n)
+		}
+		for _, want := range []string{
+			"only for missing evidence the current Runner",
+			"post-deployment verification item and residual risk",
+			"pre-merge real-device testing and has provided a usable environment",
+		} {
+			if !strings.Contains(input, want) {
+				t.Fatalf("%s: the real request must distinguish %q", reviewer.name, want)
+			}
+		}
+		if reviewer.prompt != "" && !strings.Contains(input, reviewer.prompt) {
+			t.Fatalf("%s: the real request must carry the definition prompt", reviewer.name)
+		}
+	}
+	cases := []fakeReviewer{
+		{name: "default", pre: reviewerScript},
+		{name: "professional", pre: reviewerScript + "\ngrep -q 'Audit the security posture your own way.' \"$in\" || exit 50\n",
+			prompt:      "Audit the security posture your own way.",
+			specialists: []p.Specialist{{ID: "sec", Name: "Security Auditor", Prompt: "Audit the security posture your own way."}},
+			bindings:    map[string]string{"reviewer": "sec"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) { run(t, c) })
+	}
+}
