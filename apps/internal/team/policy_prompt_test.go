@@ -183,6 +183,37 @@ func TestLeadUserFacingCommunicationPrompt(t *testing.T) {
 	}
 }
 
+// TestHeavyExternalEnvironmentPrompt ensures the common prompt and default
+// Reviewer spec both guide members to reuse local caches/browsers and avoid
+// spending a turn downloading heavy external environments, while keeping the
+// wording repository-agnostic and truthful about unexecuted checks.
+func TestHeavyExternalEnvironmentPrompt(t *testing.T) {
+	for _, role := range []string{"lead", "worker", "reviewer"} {
+		text := memberInstructions(&team{}, &member{id: role, role: role})
+		for _, want := range []string{
+			"Reuse existing project dependencies, local caches, and preinstalled browsers or runtimes",
+			"heavy external environment (such as browser binaries, databases, or container images)",
+			"downloading and installing it on the fly",
+			"record the environment gap and unverified scope honestly",
+			"never report unexecuted checks as passed",
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s prompt missing %q", role, want)
+			}
+		}
+	}
+	for _, want := range []string{
+		"Reuse existing project dependencies, local caches, and preinstalled browsers or runtimes when verifying",
+		"do not spend a review turn downloading and installing it on the fly",
+		"record the environment gap and unverified scope honestly",
+		"never report unexecuted checks as passed",
+	} {
+		if !strings.Contains(reviewerSpec, want) {
+			t.Errorf("reviewer spec missing %q", want)
+		}
+	}
+}
+
 // TestStandaloneTeamDesignPolicy keeps the design document aligned with the
 // role prompts and tool descriptions so no contradictory environment-wait or
 // user-question wording remains.

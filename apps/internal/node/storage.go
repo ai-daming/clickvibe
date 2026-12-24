@@ -361,12 +361,19 @@ func collectStorage(cfg Config, now time.Time, facts sweepFacts) p.StorageReport
 		break
 	}
 
-	// The managed Go build cache, when configured and owned. It is put in
-	// front of the workspaces so the truncation bound below can never
-	// drop it: its own threshold must always survive.
-	cacheEntry := managedCacheEntry(cfg, rep.ID)
-	if cacheEntry.Kind != "" {
-		rep.Entries = append([]p.StorageEntry{cacheEntry}, rep.Entries...)
+	// The managed Go build cache and sibling shared tool cache, when
+	// configured and owned. They are put in front of the workspaces so the
+	// truncation bound below can never drop them: their own thresholds must
+	// always survive.
+	var front []p.StorageEntry
+	if cacheEntry := managedCacheEntry(cfg, rep.ID); cacheEntry.Kind != "" {
+		front = append(front, cacheEntry)
+	}
+	if toolEntry := managedToolCacheEntry(cfg); toolEntry.Kind != "" {
+		front = append(front, toolEntry)
+	}
+	if len(front) > 0 {
+		rep.Entries = append(front, rep.Entries...)
 	}
 
 	// Cap the entry list. The flag says when the bound bit.
@@ -621,12 +628,27 @@ func straySessionsUnresolved(cfg Config, dir string) bool {
 // counted inside admin_bytes.
 func managedCacheEntry(cfg Config, runner string) p.StorageEntry {
 	layout, err := gocache.Resolve(os.Getenv("GOCACHE"), cfg.GoBuildCache)
-	if err != nil || !layout.Managed || layout.Path == "" {
+	if err != nil {
+		return p.StorageEntry{}
+	}
+	return measureManagedCache(cfg, layout, "go build cache", p.StorageGoBuildCache, "the configured build cache path does not exist")
+}
+
+func managedToolCacheEntry(cfg Config) p.StorageEntry {
+	layout, err := gocache.ResolveTools(cfg.GoBuildCache)
+	if err != nil {
+		return p.StorageEntry{}
+	}
+	return measureManagedCache(cfg, layout, p.StorageToolCacheLabel, p.StorageToolCache, "the configured tool cache path does not exist")
+}
+
+func measureManagedCache(cfg Config, layout gocache.Layout, label, kind, missingReason string) p.StorageEntry {
+	if !layout.Managed || layout.Path == "" {
 		return p.StorageEntry{}
 	}
 	entry := p.StorageEntry{
-		Label:   "go build cache",
-		Kind:    p.StorageGoBuildCache,
+		Label:   label,
+		Kind:    kind,
 		State:   p.StorageMeasured,
 		CacheID: cacheID(layout.Path),
 	}
@@ -637,7 +659,7 @@ func managedCacheEntry(cfg Config, runner string) p.StorageEntry {
 		// A managed cache that does not exist yet is reported missing with
 		// its cause, never invented.
 		entry.State = p.StorageMissing
-		entry.Reason = "the configured build cache path does not exist"
+		entry.Reason = missingReason
 		return entry
 	}
 	if err := layout.Owned(); err != nil {
@@ -646,7 +668,7 @@ func managedCacheEntry(cfg Config, runner string) p.StorageEntry {
 		return p.StorageEntry{}
 	}
 	var total int64
-	err = cfg.walkOf()(layout.Path, func(path string, d fs.DirEntry, err error) error {
+	err := cfg.walkOf()(layout.Path, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -663,7 +685,7 @@ func managedCacheEntry(cfg Config, runner string) p.StorageEntry {
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			entry.State = p.StorageMissing
-			entry.Reason = "the configured build cache path does not exist"
+			entry.Reason = missingReason
 			return entry
 		}
 		entry.State = p.StorageUnknown
@@ -732,6 +754,7 @@ var nodeFixedReasons = map[string]bool{
 	"directory listing unreadable":                            true,
 	"unarchived pending events":                               true,
 	"the configured build cache path does not exist":          true,
+	"the configured tool cache path does not exist":           true,
 	"walk failed":                   true,
 	"statfs failed":                 true,
 	"reclaim failed":                true,

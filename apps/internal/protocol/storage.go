@@ -29,6 +29,8 @@ const (
 	StorageWorkspace       = "workspace"
 	StorageTeamDiagnostics = "team_diagnostics"
 	StorageGoBuildCache    = "go_build_cache"
+	StorageToolCache       = "tool_cache"
+	StorageToolCacheLabel  = "Shared tool cache"
 	StorageRuntimeOther    = "runtime_other"
 	StorageGitCache        = "git_cache"
 	StorageGitCacheLabel   = "Git repository cache"

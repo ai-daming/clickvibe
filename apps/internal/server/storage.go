@@ -111,6 +111,7 @@ var storageKnownCauses = map[string]bool{
 	"spool lock is not a regular file":                        true,
 	"spool lock unusable":                                     true,
 	"the configured build cache path does not exist":          true,
+	"the configured tool cache path does not exist":           true,
 	// The node's #640 retention preview and temporary diagnostics
 	// reasons: all fixed, safe phrases carrying no path or claim key.
 	"confirmed dead claim: workspace reclaimable":       true,

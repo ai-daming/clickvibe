@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 )
 
 func envValue(env []string, key string) string {
@@ -19,12 +21,23 @@ func envValue(env []string, key string) string {
 
 var toolCacheKeys = []string{
 	"GOMODCACHE", "npm_config_cache", "npm_config_cache_dir",
-	"npm_config_store_dir", "PIP_CACHE_DIR", "PNPM_CONFIG_CACHE_DIR",
-	"PNPM_CONFIG_STORE_DIR", "YARN_CACHE_FOLDER", "YARN_GLOBAL_FOLDER",
-	"GRADLE_USER_HOME", "MAVEN_USER_HOME", "MAVEN_OPTS",
+	"npm_config_store_dir", "PIP_CACHE_DIR", "PLAYWRIGHT_BROWSERS_PATH",
+	"PNPM_CONFIG_CACHE_DIR", "PNPM_CONFIG_STORE_DIR", "YARN_CACHE_FOLDER",
+	"YARN_GLOBAL_FOLDER", "GRADLE_USER_HOME", "MAVEN_USER_HOME", "MAVEN_OPTS",
+}
+
+func isAllowedMemberEnvKey(k string) bool {
+	if k == "TMPDIR" || k == "CV_ARTIFACT_DIR" || k == "GOCACHE" || k == "MAVEN_OPTS" {
+		return true
+	}
+	return isToolCacheEnvKey(k)
 }
 
 func TestMemberEnvPerMemberWritable(t *testing.T) {
+	for _, spec := range gocache.ToolCacheSpecs {
+		t.Setenv(spec.Env, "")
+	}
+	t.Setenv("MAVEN_OPTS", "")
 	for _, inherit := range []string{"", filepath.Join(t.TempDir(), "shared-build-cache")} {
 		t.Setenv("GOCACHE", inherit)
 		tt := &team{dir: t.TempDir()}
@@ -85,9 +98,24 @@ func TestMemberEnvPerMemberWritable(t *testing.T) {
 			if _, err := os.Stat(cache); err != nil {
 				t.Fatalf("%s: shared cache missing: %v", id, err)
 			}
+			// Without a managed Runner cachePath, tool caches stay private under TMPDIR.
+			for _, spec := range gocache.ToolCacheSpecs {
+				got := envValue(env, spec.Env)
+				want := filepath.Join(tmp, spec.Subdir)
+				if got != want {
+					t.Fatalf("%s: %s = %q, want %q", id, spec.Env, got, want)
+				}
+			}
+			if got := envValue(env, "MAVEN_OPTS"); got != "-Dmaven.repo.local="+filepath.Join(tmp, gocache.MavenRepoSubdir) {
+				t.Fatalf("%s: MAVEN_OPTS = %q", id, got)
+			}
+			// writableDirs skips fallback tool caches already inside TMPDIR.
+			if w := writableDirs(env); !slices.Equal(w, []string{tmp, art, cache}) {
+				t.Fatalf("%s: writableDirs = %v, want only TMPDIR/ART/GOCACHE", id, w)
+			}
 			for _, kv := range env {
 				k, _, _ := strings.Cut(kv, "=")
-				if k != "TMPDIR" && k != "CV_ARTIFACT_DIR" && k != "GOCACHE" && !slices.Contains(toolCacheKeys, k) {
+				if !isAllowedMemberEnvKey(k) || !slices.Contains(toolCacheKeys, k) && k != "TMPDIR" && k != "CV_ARTIFACT_DIR" && k != "GOCACHE" {
 					t.Fatalf("%s: unexpected env entry %q", id, kv)
 				}
 			}
@@ -98,6 +126,237 @@ func TestMemberEnvPerMemberWritable(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(sharedCache, "probe"), nil, 0600); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestMemberEnvSharedToolCacheAndInheritedSkip(t *testing.T) {
+	t.Setenv("GOCACHE", "")
+	for _, spec := range gocache.ToolCacheSpecs {
+		t.Setenv(spec.Env, "")
+	}
+	t.Setenv("MAVEN_OPTS", "")
+	// Protect user-owned GOMODCACHE and PLAYWRIGHT_BROWSERS_PATH.
+	userGoMod := filepath.Join(t.TempDir(), "user-gomod")
+	userPW := filepath.Join(t.TempDir(), "user-pw")
+	t.Setenv("GOMODCACHE", userGoMod)
+	t.Setenv("PLAYWRIGHT_BROWSERS_PATH", userPW)
+
+	base := t.TempDir()
+	cfgCache := filepath.Join(base, "go-build")
+	toolsRoot := gocache.ToolCacheRoot(cfgCache)
+	tt := &team{dir: t.TempDir(), cachePath: cfgCache}
+	defer tt.releaseCacheLease()
+
+	env1, err := tt.memberEnv(&member{id: "lead"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env2, err := tt.memberEnv(&member{id: "worker-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Inherited vars must NOT be emitted/overwritten or added to writableDirs.
+	for _, k := range []string{"GOMODCACHE", "PLAYWRIGHT_BROWSERS_PATH"} {
+		if v := envValue(env1, k); v != "" {
+			t.Fatalf("inherited %s must not be overwritten, got %q", k, v)
+		}
+	}
+	// Non-inherited tool caches share the managed sibling tools root across members.
+	for _, k := range []string{"npm_config_cache", "PIP_CACHE_DIR", "npm_config_cache_dir", "PNPM_CONFIG_CACHE_DIR", "YARN_GLOBAL_FOLDER", "GRADLE_USER_HOME", "MAVEN_USER_HOME"} {
+		v1, v2 := envValue(env1, k), envValue(env2, k)
+		if v1 == "" || v1 != v2 || !strings.HasPrefix(v1, toolsRoot+string(filepath.Separator)) {
+			t.Fatalf("%s not shared under %s: v1=%q v2=%q", k, toolsRoot, v1, v2)
+		}
+		if _, err := os.Stat(v1); err != nil {
+			t.Fatalf("%s dir missing: %v", k, err)
+		}
+	}
+	// writableDirs includes the shared tool cache dirs (deduplicated) and Maven repo,
+	// and never includes the inherited user paths.
+	w := writableDirs(env1)
+	for _, want := range []string{
+		filepath.Join(toolsRoot, "npm"),
+		filepath.Join(toolsRoot, "pip"),
+		filepath.Join(toolsRoot, "pnpm-cache"),
+		filepath.Join(toolsRoot, gocache.MavenRepoSubdir),
+	} {
+		if !slices.Contains(w, want) {
+			t.Fatalf("writableDirs missing %s: %v", want, w)
+		}
+	}
+	for _, forbidden := range []string{userGoMod, userPW} {
+		if slices.Contains(w, forbidden) {
+			t.Fatalf("writableDirs must not grant inherited path %s", forbidden)
+		}
+	}
+	// Ensure pnpm-cache is deduplicated.
+	count := 0
+	for _, d := range w {
+		if d == filepath.Join(toolsRoot, "pnpm-cache") {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("pnpm-cache appeared %d times in writableDirs, want 1", count)
+	}
+	// Inherited MAVEN_OPTS without -Dmaven.repo.local= keeps its flags and redirects repo (#805).
+	t.Setenv("MAVEN_OPTS", "-Duser.home=/opt/maven-user")
+	envMaven, err := tt.memberEnv(&member{id: "worker-2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := envValue(envMaven, "MAVEN_OPTS"); got != "-Duser.home=/opt/maven-user -Dmaven.repo.local="+filepath.Join(toolsRoot, gocache.MavenRepoSubdir) {
+		t.Fatalf("MAVEN_OPTS lost ambient flags or repo redirect: %q", got)
+	}
+	// Inherited MAVEN_OPTS with -Dmaven.repo.local= is user property and left untouched.
+	t.Setenv("MAVEN_OPTS", "-Dmaven.repo.local=/custom/m2-repo")
+	envMavenUser, err := tt.memberEnv(&member{id: "worker-3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := envValue(envMavenUser, "MAVEN_OPTS"); got != "" {
+		t.Fatalf("inherited -Dmaven.repo.local must not be overwritten, got %q", got)
+	}
+	t.Setenv("MAVEN_OPTS", "")
+
+	// Marker and shared lease must be held while team runs.
+	if _, err := os.Stat(filepath.Join(toolsRoot, gocache.ToolsMarker)); err != nil {
+		t.Fatalf("missing tools marker: %v", err)
+	}
+	if tt.toolCacheLease == nil {
+		t.Fatal("expected shared tool cache lease")
+	}
+	probe, err := os.OpenFile(filepath.Join(toolsRoot, gocache.LeaseName), os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tryLockTestFileExclusive(probe); err == nil {
+		probe.Close()
+		t.Fatal("live team must hold shared tool cache lease")
+	}
+	probe.Close()
+	tt.releaseCacheLease()
+	probe2, err := os.OpenFile(filepath.Join(toolsRoot, gocache.LeaseName), os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe2.Close()
+	if err := tryLockTestFileExclusive(probe2); err != nil {
+		t.Fatalf("releaseCacheLease must release tool cache lease: %v", err)
+	}
+}
+
+func TestToolCacheFailureFallbacksAndRedaction(t *testing.T) {
+	t.Setenv("GOCACHE", "")
+	for _, spec := range gocache.ToolCacheSpecs {
+		t.Setenv(spec.Env, "")
+	}
+	t.Setenv("MAVEN_OPTS", "")
+
+	cases := []struct {
+		name  string
+		setup func(t *testing.T) (repo, dir, cfgCache string)
+	}{
+		{
+			name: "foreign unmarked tools dir",
+			setup: func(t *testing.T) (string, string, string) {
+				base := t.TempDir()
+				tools := filepath.Join(base, "tools")
+				if err := os.MkdirAll(tools, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				return "", t.TempDir(), filepath.Join(base, "go-build")
+			},
+		},
+		{
+			name: "tools dir overlaps repo",
+			setup: func(t *testing.T) (string, string, string) {
+				repo := t.TempDir()
+				return repo, t.TempDir(), filepath.Join(repo, "cache", "go-build")
+			},
+		},
+		{
+			name: "symlinked tool subdir",
+			setup: func(t *testing.T) (string, string, string) {
+				base := t.TempDir()
+				cfgCache := filepath.Join(base, "go-build")
+				tools := gocache.ToolsLayout(cfgCache)
+				if err := tools.Ensure(); err != nil {
+					t.Fatal(err)
+				}
+				outside := t.TempDir()
+				if err := os.Symlink(outside, filepath.Join(tools.Path, "npm")); err != nil {
+					t.Fatal(err)
+				}
+				return "", t.TempDir(), cfgCache
+			},
+		},
+		{
+			name: "contended lease",
+			setup: func(t *testing.T) (string, string, string) {
+				base := t.TempDir()
+				cfgCache := filepath.Join(base, "go-build")
+				tools := gocache.ToolsLayout(cfgCache)
+				if err := tools.Ensure(); err != nil {
+					t.Fatal(err)
+				}
+				f, err := os.OpenFile(filepath.Join(tools.Path, gocache.LeaseName), os.O_RDWR|os.O_CREATE, 0o600)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := tryLockTestFileExclusive(f); err != nil {
+					f.Close()
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					f.Close()
+				})
+				return "", t.TempDir(), cfgCache
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, dir, cfgCache := tc.setup(t)
+			toolsRoot := gocache.ToolCacheRoot(cfgCache)
+			sink := &memSink{repo: repo}
+			tt := &team{dir: dir, repo: repo, cachePath: cfgCache, sink: sink}
+			defer tt.releaseCacheLease()
+			for i := 0; i < 2; i++ {
+				env, err := tt.memberEnv(&member{id: "worker-1"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				tmp := envValue(env, "TMPDIR")
+				if got := envValue(env, "npm_config_cache"); got != filepath.Join(tmp, "npm") {
+					t.Fatalf("expected fallback under TMPDIR, got %q", got)
+				}
+				if got := envValue(env, "PLAYWRIGHT_BROWSERS_PATH"); got != filepath.Join(tmp, "playwright") {
+					t.Fatalf("expected playwright fallback under TMPDIR, got %q", got)
+				}
+			}
+			if tt.toolCacheLease != nil {
+				t.Fatal("failed tool cache must release/clear its lease")
+			}
+			if tt.toolCacheIssue == "" || strings.Contains(tt.toolCacheIssue, toolsRoot) || strings.Contains(tt.toolCacheIssue, "\n") {
+				t.Fatalf("bad redacted toolCacheIssue: %q", tt.toolCacheIssue)
+			}
+			sink.mu.Lock()
+			defer sink.mu.Unlock()
+			var notes int
+			for _, ev := range sink.events {
+				if ev.Kind == "note" && strings.Contains(ev.Text, "managed shared tool cache unavailable") {
+					notes++
+					if strings.Contains(ev.Text, toolsRoot) {
+						t.Fatalf("note leaked tools path: %q", ev.Text)
+					}
+				}
+			}
+			if notes != 1 {
+				t.Fatalf("expected 1 deduplicated note, got %d", notes)
+			}
+		})
 	}
 }
 
