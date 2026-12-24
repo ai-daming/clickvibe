@@ -88,6 +88,7 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 	api.HandleFunc("POST /api/logs/index/rebuild", h.api(h.logIndexRebuild))
 	api.HandleFunc("POST /api/logs/artifact/pin", h.api(h.artifactPin))
 	api.HandleFunc("GET /api/posts", h.api(h.posts))
+	api.HandleFunc("POST /api/posts/pin", h.api(h.postPin))
 	api.HandleFunc("GET /api/board-reads", h.api(h.boardReads))
 	api.HandleFunc("GET /api/board-reads/export", h.api(h.boardReadsExport))
 	api.HandleFunc("POST /feishu/webhook", h.feishuWebhook)
@@ -1121,6 +1122,10 @@ func (h *Handler) logIndexRebuild(w http.ResponseWriter, r *http.Request, _ stri
 	writeJSON(w, 200, st)
 }
 
+type boardPinner interface {
+	PinPost(ctx context.Context, id string, pinned bool) (protocol.Post, error)
+}
+
 func (h *Handler) posts(w http.ResponseWriter, r *http.Request, _ string) {
 	posts, err := h.eng.desk.Posts(r.Context(), r.URL.Query().Get("q"))
 	if err != nil {
@@ -1131,6 +1136,40 @@ func (h *Handler) posts(w http.ResponseWriter, r *http.Request, _ string) {
 		posts = []protocol.Post{}
 	}
 	writeJSON(w, 200, map[string]any{"posts": posts})
+}
+
+// postPin sets or clears the admin pin on one visible board post. It rides
+// the same authenticated, same-site JSON contract as other state-changing
+// console endpoints; Agents have no write route for pin state.
+func (h *Handler) postPin(w http.ResponseWriter, r *http.Request, _ string) {
+	pinner, ok := h.eng.desk.(boardPinner)
+	if !ok {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "此部署不支持留言精选置顶"})
+		return
+	}
+	var req struct {
+		ID     string `json:"id"`
+		Pinned *bool  `json:"pinned"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil || dec.Decode(new(any)) != io.EOF {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求参数无效"})
+		return
+	}
+	if !protocol.ValidBoardPostID(req.ID) || req.Pinned == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无效的留言 ID 或精选状态"})
+		return
+	}
+	post, err := pinner.PinPost(r.Context(), req.ID, *req.Pinned)
+	switch {
+	case err == nil:
+		writeJSON(w, http.StatusOK, map[string]any{"post": post})
+	case errors.Is(err, os.ErrNotExist):
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到该留言"})
+	default:
+		writeErr(w, causef("board", nil, err))
+	}
 }
 
 // feishuWebhook dispatches to the hub; explicit rejection when disabled.

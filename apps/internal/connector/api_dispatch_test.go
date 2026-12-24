@@ -28,6 +28,8 @@ func TestAPIWrongMethodDispatch(t *testing.T) {
 		{"POST", "/api/logs/export/bundle", "GET, HEAD"},
 		{"POST", "/api/logs/index/status", "GET, HEAD"},
 		{"POST", "/api/posts", "GET, HEAD"},
+		{"GET", "/api/posts/pin", "POST"},
+		{"HEAD", "/api/posts/pin", "POST"},
 		{"POST", "/api/board-reads", "GET, HEAD"},
 		{"POST", "/api/board-reads/export", "GET, HEAD"},
 		{"GET", "/api/issues/body", "POST"},

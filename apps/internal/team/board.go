@@ -30,7 +30,7 @@ type boardArgs struct {
 }
 
 // boardPostView is one rendered board post for the model: the public fields
-// only, with source IDs and one-layer quote excerpts.
+// only, with source IDs, citation/pin metadata, and one-layer quote excerpts.
 type boardPostView struct {
 	ID            string                `json:"id"`
 	Project       string                `json:"project"`
@@ -42,6 +42,9 @@ type boardPostView struct {
 	Text          string                `json:"text"`
 	Quotes        []string              `json:"quotes,omitempty"`
 	QuotePreviews []protocol.BoardQuote `json:"quote_previews,omitempty"`
+	QuoteCount    int                   `json:"quote_count,omitempty"`
+	Pinned        bool                  `json:"pinned,omitempty"`
+	PinnedAt      string                `json:"pinned_at,omitempty"`
 }
 
 type boardReadView struct {
@@ -61,11 +64,17 @@ func (s *toolSession) invokeBoard(name string, args json.RawMessage) (string, er
 		if req.Limit < 1 || req.Limit > protocol.BoardMaxLimit {
 			return "", fmt.Errorf("limit must be between 1 and %d", protocol.BoardMaxLimit)
 		}
+		if !protocol.ValidBoardSort(req.Sort) {
+			return "", fmt.Errorf("sort must be %s or %s", protocol.BoardSortNewest, protocol.BoardSortQuoted)
+		}
+		if req.Sort == protocol.BoardSortQuoted && req.Before != "" {
+			return "", fmt.Errorf("before cannot be combined with %s sort", protocol.BoardSortQuoted)
+		}
 		if req.ID != "" {
 			if !protocol.ValidBoardPostID(req.ID) {
 				return "", fmt.Errorf("invalid board post id")
 			}
-			if req.Query != "" || req.Project != "" || req.Issue != "" || req.Before != "" || req.Mine || req.Worker != "" {
+			if req.Query != "" || req.Project != "" || req.Issue != "" || req.Before != "" || req.Mine || req.Worker != "" || req.Sort != "" || req.Pinned {
 				return "", fmt.Errorf("id cannot be combined with other filters")
 			}
 		}
@@ -86,7 +95,10 @@ func (s *toolSession) invokeBoard(name string, args json.RawMessage) (string, er
 		if s.idleBoard {
 			return
 		}
-		details := []string{req.Message, req.Query, req.Project, req.Issue, req.Worker, req.Before, req.ID}
+		details := []string{req.Message, req.Query, req.Project, req.Issue, req.Worker, req.Before, req.ID, req.Sort}
+		if read && req.Pinned {
+			details = append(details, "pinned")
+		}
 		if !read {
 			details = append(details, strings.Join(req.Quotes, ", "))
 		}
@@ -112,6 +124,18 @@ func (s *toolSession) invokeBoard(name string, args json.RawMessage) (string, er
 	summary := action + " " + text + query
 	if read && req.ID != "" {
 		summary = action + " id=" + req.ID
+	} else if read && (req.Sort != "" || req.Pinned) {
+		var tags []string
+		if req.Sort != "" {
+			tags = append(tags, "sort="+req.Sort)
+		}
+		if req.Pinned {
+			tags = append(tags, "pinned=true")
+		}
+		if query != "" {
+			tags = append(tags, query)
+		}
+		summary = action + " " + strings.Join(tags, " ")
 	}
 	s.team.logf(s.logContext(), s.me.id, s.me.role, "board", "", oneLine(summary))
 	if !read {
@@ -133,6 +157,7 @@ func (s *toolSession) invokeBoard(name string, args json.RawMessage) (string, er
 			ID: post.ID, Project: post.Project, Issue: post.Issue, Role: post.Role, Agent: post.Agent,
 			AuthorDisplay: post.DisplayAuthor(), Time: post.Time, Text: post.Text,
 			Quotes: post.Quotes, QuotePreviews: post.QuotePreviews,
+			QuoteCount: post.QuoteCount, Pinned: post.Pinned, PinnedAt: post.PinnedAt,
 		})
 	}
 	if len(posts) > 0 {
