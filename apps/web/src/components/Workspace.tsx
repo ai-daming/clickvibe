@@ -6,13 +6,13 @@ import {
   ProjectNav,
   ProjectPicker,
   pages,
-  pending,
   useProjectScope,
   type ProjectNavPage as Page,
   type ProjectScope,
 } from './ProjectNav'
 import ProjectPage from './ProjectPage'
 import { normalizeConvView } from '../lib/derive'
+import { todoTotal } from './todoModel'
 import type { FocusIssue, OpsLocateTarget } from './ops/contracts'
 import type { LogLocate, UsageLocate } from './ops/locate'
 import Canvas from './Canvas'
@@ -173,6 +173,11 @@ function ProjectDesk({
   const roundTimeoutMs = directory?.round_timeout_ms
   const [itemsError, setItemsError] = useState<string | null>(null)
   const [itemsLoading, setItemsLoading] = useState(true)
+  // #839: whether this project has had one successful items read. A failed
+  // refresh after that keeps the last result on screen (marked as stale);
+  // before it, the failure is shown without rows. ProjectDesk remounts per
+  // project, so the flag never crosses a project switch.
+  const [itemsHadResult, setItemsHadResult] = useState(false)
   const [details, setDetails] = useState(false)
   const [wideDetails, setWideDetails] = useState(false)
   const railId = useId()
@@ -218,6 +223,10 @@ function ProjectDesk({
   // project+issue: refresh re-reads /api/issues/discussion instead of a
   // conversation id that may not exist yet.
   const [issueTarget, setIssueTarget] = useState<{ project: string; issue: string } | null>(null)
+  // #839: a proposal row asks for the issue pane's body tab. Bound to the
+  // conversation it was opened for and cleared by ordinary selection.
+  const [bodyTabHint, setBodyTabHint] = useState<{ project: string; issue: string; nonce: number } | null>(null)
+  const bodyTabNonce = useRef(0)
   // Authoritative ticket detail read for the conversation currently shown.
   // Body content, its proposal and body-decision eligibility all come from
   // this same-project, same-issue snapshot; the open /api/items list remains
@@ -370,6 +379,7 @@ function ProjectDesk({
       setItems((d.items ?? []).filter((i) => i.project === current))
       setItemsOrder(order)
       setItemsError(null)
+      setItemsHadResult(true)
     } catch (err) {
       if (mine === itemsGen.current) setItemsError(err instanceof Error ? err.message : '读取工单失败')
     } finally {
@@ -532,6 +542,7 @@ function ProjectDesk({
       setDeskNotice(null)
       setDetailError(null)
       setProjectLocate(null)
+      setBodyTabHint(null)
       onFocusConsumed?.()
       void openConv(id)
       setPage('desk')
@@ -590,6 +601,7 @@ function ProjectDesk({
     setConv(null)
     setIssueTarget(null)
     setIssueDiscussion(null)
+    setBodyTabHint(null)
     setDeskNotice(null)
     setDetailError(null)
     setDiscussionReadError(null)
@@ -626,6 +638,7 @@ function ProjectDesk({
   useEffect(() => {
     if (!focusIssue || focusIssue.project !== current) return
     setProjectLocate(null)
+    setBodyTabHint(null)
     const match = convs.find((c) => c.project === focusIssue.project && c.issue_id === focusIssue.issue)
     if (match) {
       void openConv(match.id)
@@ -724,13 +737,17 @@ function ProjectDesk({
   const notice =
     detailError ?? discussionReadError ?? (approvalError?.intent === approveIntent ? approvalError.message : null)
 
-  const openItem = (target: string, id: string) => {
+  const openItem = (target: string, id: string, tab?: 'body') => {
     if (target !== current) return
     setProjectLocate(null)
+    const hint = tab === 'body' ? { project: target, issue: id, nonce: ++bodyTabNonce.current } : null
     const linked = convs.find((c) => c.issue_id === id)
-    if (linked) select(linked.id)
-    else {
+    if (linked) {
+      select(linked.id)
+      if (hint) setBodyTabHint(hint)
+    } else {
       setDeskNotice(null)
+      setBodyTabHint(hint)
       setPage('desk')
       setDetails(false)
       void openIssueDiscussion(current, id)
@@ -778,7 +795,7 @@ function ProjectDesk({
             <ProjectNav
               page={page}
               activeSession={!!selectedId || !!focusIssue}
-              count={items.filter(pending).length}
+              count={todoTotal(items)}
               go={go}
               search={search}
             >
@@ -852,6 +869,7 @@ function ProjectDesk({
                 scope={scope}
                 items={items}
                 error={itemsError}
+                stale={itemsHadResult}
                 loading={itemsLoading}
                 refresh={() => void refreshItems()}
                 openIssue={openItem}
@@ -899,6 +917,11 @@ function ProjectDesk({
                   readIntakeSnapshot={readIntakeSnapshot}
                   onLocate={handleLocate}
                   detailRead={detailRead}
+                  bodyTabHint={
+                    bodyTabHint && conv.project === bodyTabHint.project && conv.issue_id === bodyTabHint.issue
+                      ? { tab: 'body', nonce: bodyTabHint.nonce }
+                      : null
+                  }
                   {...approval}
                 />
               </section>
