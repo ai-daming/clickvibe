@@ -4,28 +4,42 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"strings"
 )
 
-// privateGitArgv builds the sandboxed git command line for work inside a
-// member's private clone. Private repository configuration must not disable
-// the safety overrides or run hooks from the member-controlled checkout.
-func privateGitArgv(args []string, wt string) ([]string, error) {
-	argv := append([]string{
-		"git",
-		"-c", "core.hooksPath=/dev/null",
-		"-c", "core.fsmonitor=false",
-		"-c", "commit.gpgsign=false",
-	}, args...)
-	return sandboxArgv(argv, wt, nil)
+// isolatedCommand is the sandbox launch boundary used by private Git and
+// project checks. Production passes sandboxCommand; tests pass a local stub.
+type isolatedCommand func(ctx context.Context, argv []string, dir string, writable, env []string, duplex bool) (*exec.Cmd, func() error, error)
+
+// gitCommand builds a private-clone git command through the boundary with
+// the pinned safety overrides and the scrubbed host environment.
+func (build isolatedCommand) gitCommand(ctx context.Context, args []string, wt string) (*exec.Cmd, func() error, error) {
+	argv := append(append([]string{"git"}, privateGitOverrides...), args...)
+	return build(ctx, argv, wt, nil, scrubEnv(), false)
+}
+
+// trustedGitCommand builds a plain trusted-repository git command.
+func trustedGitCommand(ctx context.Context, argv []string, dir string) (*exec.Cmd, func() error, error) {
+	return newCommand(ctx, argv, dir, nil), func() error { return nil }, nil
+}
+
+func innerLaunchFailure(err error) error {
+	return fmt.Errorf("git sandbox launch: %s", redactSecrets(oneLine(err.Error())))
 }
 
 func privateGit(ctx context.Context, wt, stdin string, args ...string) (string, error) {
-	argv, err := privateGitArgv(args, wt)
+	return isolatedCommand(sandboxCommand).privateGit(ctx, wt, stdin, args...)
+}
+
+func (build isolatedCommand) privateGit(ctx context.Context, wt, stdin string, args ...string) (string, error) {
+	dctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd, waitStarted, err := build.gitCommand(dctx, args, wt)
 	if err != nil {
 		return "", err
 	}
-	return runCmd(ctx, argv, wt, stdin)
+	return runDuplexCmd(dctx, cancel, cmd, waitStarted, []string{"git"}, nil, stdin, nil, nil, nil, nil, nil)
 }
 
 func fullGitSHA(s string) bool {
@@ -43,7 +57,10 @@ func fullGitSHA(s string) bool {
 
 // preparePrivateRepo keeps a cloned member checkout self-contained: its git
 // identity and visible local branches mirror the source repository, but the
-// remote is dropped so no private operation can update source refs.
+// remote is dropped so no private operation can update source refs. The
+// detached checkout and its fidelity verification are checkoutPrivateCopy
+// and verifyPrivateCheckout; they carry the platform's own semantics
+// (privategit_checkout_*.go) and nothing else.
 func preparePrivateRepo(ctx context.Context, repo, wt, at string) error {
 	if err := preservePrivateIdentity(ctx, repo, wt); err != nil {
 		return err
@@ -54,10 +71,10 @@ func preparePrivateRepo(ctx context.Context, repo, wt, at string) error {
 	if _, err := runCmd(ctx, []string{"git", "-C", wt, "remote", "remove", "origin"}, wt, ""); err != nil {
 		return fmt.Errorf("remove clone remote: %v", err)
 	}
-	if _, err := runCmd(ctx, []string{"git", "-C", wt, "checkout", "--detach", at}, wt, ""); err != nil {
-		return fmt.Errorf("detach checkout: %v", err)
+	if err := checkoutPrivateCopy(ctx, wt, at); err != nil {
+		return err
 	}
-	return nil
+	return verifyPrivateCheckout(ctx, wt)
 }
 
 func preservePrivateIdentity(ctx context.Context, repo, wt string) error {
@@ -120,26 +137,30 @@ func privateGitCommandFailure(label string, err error, stderr string) string {
 	return label + ": " + oneLine(redactSecrets(cause))
 }
 
-// importPrivateCommits streams the pack for head ^base from the sandboxed
-// private clone directly into the trusted project repository. The pack never
-// accumulates in memory and the trusted index-pack process reads no private
-// repository configuration.
+// importPrivateCommits streams head ^base from the isolated private clone
+// into the trusted project repository without accumulating the pack.
 func importPrivateCommits(ctx context.Context, repo, wt, base, head string) error {
-	argv, err := privateGitArgv([]string{"pack-objects", "--stdout", "--revs"}, wt)
-	if err != nil {
-		return fmt.Errorf("pack-objects argv: %s", redactSecrets(oneLine(err.Error())))
-	}
-	return pipePack(ctx, argv, wt, head+"\n^"+base+"\n", []string{"git", "-C", repo, "index-pack", "--stdin", "--strict"}, repo)
+	return isolatedCommand(sandboxCommand).importPrivateCommits(ctx, repo, wt, base, head)
 }
 
-// pipePack streams a git pack through a connected pair of processes: the
-// pack side runs in packDir with revs on its stdin writing the pack into
-// the pipe, the index side runs in indexDir reading it. Both processes
-// share one cancellation scope, the pack never accumulates in memory, and
-// every failure keeps its bounded, redacted single-line cause. The
-// directional argv and directories are the caller's choice, so the same
-// helper serves both import directions (worker → repo, repo → worker).
-func pipePack(ctx context.Context, packArgv []string, packDir, revs string, indexArgv []string, indexDir string) error {
+func (build isolatedCommand) importPrivateCommits(ctx context.Context, repo, wt, base, head string) error {
+	return pipePack(ctx,
+		func(ctx context.Context) (*exec.Cmd, func() error, error) {
+			return build.gitCommand(ctx, []string{"pack-objects", "--stdout", "--revs"}, wt)
+		},
+		func(ctx context.Context) (*exec.Cmd, func() error, error) {
+			return trustedGitCommand(ctx, []string{"git", "-C", repo, "index-pack", "--stdin", "--strict"}, repo)
+		},
+		head+"\n^"+base+"\n")
+}
+
+// pipeSide builds one process of a binary pack pipe under the shared
+// cancellation scope.
+type pipeSide func(ctx context.Context) (*exec.Cmd, func() error, error)
+
+// pipePack streams a git pack through a connected pair of processes and
+// keeps every failure bounded, redacted and single-line.
+func pipePack(ctx context.Context, pack, index pipeSide, revs string) error {
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return fmt.Errorf("pack pipe: %v", err)
@@ -148,28 +169,56 @@ func pipePack(ctx context.Context, packArgv []string, packDir, revs string, inde
 	pipeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	pack := newCommand(pipeCtx, packArgv, packDir, nil)
-	pack.Stdin = strings.NewReader(revs)
-	pack.Stdout = pw
+	packCmd, packStarted, err := pack(pipeCtx)
+	if err != nil {
+		_ = pw.Close()
+		_ = pr.Close()
+		return fmt.Errorf("pack-objects argv: %s", redactSecrets(oneLine(err.Error())))
+	}
+	packCmd.Stdin = strings.NewReader(revs)
+	packCmd.Stdout = pw
 	var packErr limitedBuffer
-	pack.Stderr = &packErr
+	packCmd.Stderr = &packErr
 
-	index := newCommand(pipeCtx, indexArgv, indexDir, nil)
-	index.Stdin = pr
-	var indexOut, indexErr limitedBuffer
-	index.Stdout = &indexOut
-	index.Stderr = &indexErr
-
-	if err := pack.Start(); err != nil {
+	if err := packCmd.Start(); err != nil {
 		_ = pw.Close()
 		_ = pr.Close()
 		return fmt.Errorf("pack-objects start: %s", redactSecrets(oneLine(err.Error())))
 	}
-	if err := index.Start(); err != nil {
+	if err := packStarted(); err != nil {
 		cancel()
 		_ = pw.Close()
 		_ = pr.Close()
-		_ = pack.Wait()
+		_ = packCmd.Wait()
+		return fmt.Errorf("pack-objects start: %s", redactSecrets(oneLine(err.Error())))
+	}
+
+	indexCmd, indexStarted, err := index(pipeCtx)
+	if err != nil {
+		cancel()
+		_ = pw.Close()
+		_ = pr.Close()
+		_ = packCmd.Wait()
+		return fmt.Errorf("index-pack argv: %s", redactSecrets(oneLine(err.Error())))
+	}
+	indexCmd.Stdin = pr
+	var indexOut, indexErr limitedBuffer
+	indexCmd.Stdout = &indexOut
+	indexCmd.Stderr = &indexErr
+
+	if err := indexCmd.Start(); err != nil {
+		cancel()
+		_ = pw.Close()
+		_ = pr.Close()
+		_ = packCmd.Wait()
+		return fmt.Errorf("index-pack start: %s", redactSecrets(oneLine(err.Error())))
+	}
+	if err := indexStarted(); err != nil {
+		cancel()
+		_ = pw.Close()
+		_ = pr.Close()
+		_ = packCmd.Wait()
+		_ = indexCmd.Wait()
 		return fmt.Errorf("index-pack start: %s", redactSecrets(oneLine(err.Error())))
 	}
 	// Only the children need the pipe ends now; closing the parent's copies
@@ -177,8 +226,8 @@ func pipePack(ctx context.Context, packArgv []string, packDir, revs string, inde
 	_ = pw.Close()
 	_ = pr.Close()
 
-	packWait := pack.Wait()
-	indexWait := index.Wait()
+	packWait := packCmd.Wait()
+	indexWait := indexCmd.Wait()
 	var failures []string
 	if packWait != nil {
 		failures = append(failures, privateGitCommandFailure("pack-objects", packWait, packErr.String()))
