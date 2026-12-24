@@ -116,7 +116,8 @@ func verifyCommandEnv() []string {
 			strings.HasPrefix(upper, "CLICKVIBE") || strings.HasPrefix(upper, "CV_") ||
 			strings.Contains(upper, "TOKEN") || strings.Contains(upper, "SECRET") ||
 			strings.Contains(upper, "PASSWORD") || strings.Contains(upper, "APIKEY") ||
-			strings.Contains(upper, "API_KEY") {
+			strings.Contains(upper, "API_KEY") ||
+			upper == "TMPDIR" || upper == "TEMP" || upper == "TMP" {
 			continue
 		}
 		env = append(env, kv)
@@ -124,18 +125,11 @@ func verifyCommandEnv() []string {
 	return append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "LC_ALL=C")
 }
 
-// verifyWritableDirs is the bound filesystem the acceptance command may
-// write: its temporary directory only. The candidate workspace is the
-// sandbox's working directory, and no other path is added.
-func verifyWritableDirs(work string) []string {
-	if tmp := os.Getenv("TMPDIR"); tmp != "" && filepath.IsAbs(tmp) && tmp != filepath.Clean(work) {
-		return []string{tmp}
-	}
-	return nil
-}
-
 // verifySandboxArgv wraps one acceptance command in the same filesystem
-// write boundary the project checks run under (team.SandboxArgv).
+// write boundary the project checks run under (team.SandboxArgv). The
+// sandbox grants the working directory itself; no extra writable directory
+// is ever added, so the ambient TMPDIR — which on a managed worker hosts
+// every sibling attempt's workspace — stays out of reach.
 var verifySandboxArgv = team.SandboxArgv
 
 // verifyCommandLauncher starts the already-isolated argv through the
@@ -153,7 +147,13 @@ func runVerifyCommand(ctx context.Context, work string, cmd p.PlatformVerifyComm
 	if len(cmd.Argv) == 0 || cmd.Argv[0] == "" {
 		return failedBeforeStartVerifyCommand(cmd, "empty acceptance command argv")
 	}
-	boxed, err := verifySandboxArgv(cmd.Argv, work, verifyWritableDirs(work))
+	// The only writable location beyond the workspace itself is a private
+	// temporary directory inside it; the ambient TMPDIR is never granted.
+	tmp := filepath.Join(work, ".verifytmp")
+	if err := os.MkdirAll(tmp, 0o755); err != nil {
+		return failedBeforeStartVerifyCommand(cmd, "private temp dir unavailable: "+p.DiagnosticTail(err.Error()))
+	}
+	boxed, err := verifySandboxArgv(cmd.Argv, work, nil)
 	if err != nil {
 		return failedBeforeStartVerifyCommand(cmd, "filesystem isolation unavailable: "+p.DiagnosticTail(err.Error()))
 	}
@@ -161,7 +161,7 @@ func runVerifyCommand(ctx context.Context, work string, cmd p.PlatformVerifyComm
 	defer cancel()
 	exe := verifyCommandLauncher(cctx, boxed...)
 	exe.Dir = work
-	exe.Env = verifyCommandEnv()
+	exe.Env = append(verifyCommandEnv(), "TMPDIR="+tmp)
 	var out boundedBuffer
 	exe.Stdout, exe.Stderr = &out, &out
 	started := time.Now()

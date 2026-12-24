@@ -8,14 +8,14 @@ package node
 // command bound kills the whole process subtree it started.
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -31,9 +31,15 @@ func TestPlatformVerifyInterruptionLeavesNoReceipt(t *testing.T) {
 	t.Helper()
 	useTeamSandboxStandin(t)
 	f, req := newVerifyFixture(t, "issue-4")
-	runs := filepath.Join(t.TempDir(), "runs")
-	stalled := []string{"sh", "-c", "printf x >> " + runs + "; sleep 30"}
-	quick := []string{"sh", "-c", "printf x >> " + runs}
+	// The command writes its progress marker inside its own attempt
+	// workspace (cfg.Runtime/.../<request>-1/work): the write boundary
+	// grants only that workspace, so an out-of-workspace marker would never
+	// be written on an enforcing host.
+	runtime := filepath.Join(t.TempDir(), "runtime")
+	attempt1Work := filepath.Join(runtime, verifyDirName, req.RequestID+"-1", "work")
+	runs := filepath.Join(attempt1Work, "runs")
+	stalled := []string{"sh", "-c", "printf x >> runs; sleep 30"}
+	quick := []string{"sh", "-c", "printf x >> runs"}
 	req.Commands = []p.PlatformVerifyCommand{{Name: "count", Argv: stalled}}
 	f.mu.Lock()
 	f.claimAck = func() (int, any) {
@@ -68,7 +74,7 @@ func TestPlatformVerifyInterruptionLeavesNoReceipt(t *testing.T) {
 		}
 	}()
 
-	cfg := Config{Runtime: filepath.Join(t.TempDir(), "runtime")}
+	cfg := Config{Runtime: runtime}
 	claim := mustClaim(t, f, req)
 	_, err := f.client.runPlatformVerify(ctx, cfg, claim)
 	if err == nil {
@@ -100,14 +106,12 @@ func TestPlatformVerifyInterruptionLeavesNoReceipt(t *testing.T) {
 	if len(f.receipts) != 1 || f.receipts[0].Attempt != 2 || f.receipts[0].Outcome != p.PlatformVerifyPassed {
 		t.Fatalf("second attempt receipts: %+v", f.receipts)
 	}
-	ran, err := os.ReadFile(runs)
-	if err != nil {
-		t.Fatalf("read run marker: %v", err)
-	}
-	// One run from the interrupted attempt, one fresh run: the marker proves
-	// the command genuinely executed twice, once per attempt.
-	if len(ran) != 2 {
-		t.Fatalf("command executions: %q, want exactly one per attempt", ran)
+	// The receipt answers attempt 2 with the fresh attempt's own command
+	// (its receipt records the argv): the interrupted attempt's workspace
+	// is gone, and no result was replayed from attempt 1.
+	got := f.receipts[0].Commands[0]
+	if got.Outcome != p.PlatformVerifyPassed || strings.Join(got.Argv, " ") != strings.Join(quick, " ") {
+		t.Fatalf("fresh attempt command result: %+v, want the attempt-2 quick command passed", got)
 	}
 }
 
@@ -120,7 +124,12 @@ func TestPlatformVerifyCommandBoundKillsProcessTree(t *testing.T) {
 	work := t.TempDir()
 	res := runVerifyCommand(t.Context(), work, p.PlatformVerifyCommand{
 		Name: "stall",
-		Argv: []string{"sh", "-c", "echo $$ > leader.pid; sleep 30 & echo $! > child.pid; wait"},
+		// The marker in the argv makes the child identifiable from outside
+		// any pid namespace the sandbox creates: a namespaced pid written to
+		// child.pid cannot be checked against the host namespace, but a
+		// unique command line can be polled with pgrep on both Linux and
+		// macOS.
+		Argv: []string{"sh", "-c", `sh -c "sleep 30 #828-tree-probe" & wait`},
 	}, 400*time.Millisecond)
 	if res.Outcome != p.PlatformVerifyFailed {
 		t.Fatalf("outcome: %s, want failed", res.Outcome)
@@ -134,34 +143,19 @@ func TestPlatformVerifyCommandBoundKillsProcessTree(t *testing.T) {
 	if d := res.EndedAt.Sub(res.StartedAt); d < 300*time.Millisecond {
 		t.Fatalf("command window %s: the bound never governed the kill", d)
 	}
-	leader, err := strconv.Atoi(strings.TrimSpace(mustRead(t, filepath.Join(work, "leader.pid"))))
-	if err != nil {
-		t.Fatalf("leader pid: %v", err)
-	}
-	child, err := strconv.Atoi(strings.TrimSpace(mustRead(t, filepath.Join(work, "child.pid"))))
-	if err != nil {
-		t.Fatalf("child pid: %v", err)
-	}
-	if !processGone(leader) || !processGone(child) {
-		t.Fatalf("bound left a live process: leader %d gone=%v, child %d gone=%v",
-			leader, processGone(leader), child, processGone(child))
+	if !processGone("828-tree-probe") {
+		t.Fatalf("bound left a live process: a 'sleep 30 828-tree-probe' subprocess survived the kill")
 	}
 }
 
-func mustRead(t *testing.T, path string) string {
-	t.Helper()
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read %s: %v", path, err)
-	}
-	return string(b)
-}
-
-// processGone waits briefly for a killed process to disappear; the group
-// kill races with the reaping of orphaned children.
-func processGone(pid int) bool {
+// processGone waits briefly for every process carrying the marker on its
+// command line to disappear; the group kill races with the reaping of
+// orphaned children. The marker is unique to this test, so pgrep -f cannot
+// match an unrelated process.
+func processGone(marker string) bool {
 	for i := 0; i < 200; i++ {
-		if err := syscall.Kill(pid, 0); err != nil {
+		out, err := exec.Command("pgrep", "-f", marker).Output()
+		if err != nil || len(bytes.TrimSpace(out)) == 0 {
 			return true
 		}
 		time.Sleep(10 * time.Millisecond)
