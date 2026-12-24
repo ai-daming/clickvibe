@@ -193,7 +193,6 @@ type Project struct {
 	ProtectedPaths    []string           `json:"protected_paths,omitempty"`
 	ProtectedBranches []string           `json:"protected_branches,omitempty"`
 	RequireSpec       bool               `json:"require_spec,omitempty"`
-	RequiredCI        []string           `json:"required_ci,omitempty"`
 	// Guardrails overrides the job-level unattended-run hard-stop
 	// thresholds for this project; nil keeps the node-level configuration
 	// and the safe defaults. A pointer keeps the projection (and the lease
@@ -228,6 +227,10 @@ type PR struct {
 	Base   string `json:"base"` // SHA
 	Merged bool   `json:"merged"`
 	Closed bool   `json:"closed"`
+
+	// CIRecheck applies only to this read. The Server derives it from the
+	// candidate's existing poll or approval, never from a remote PR.
+	CIRecheck bool `json:"-"`
 }
 
 // Proposal is the Lead's proposed correction of an Issue body, bound to the
@@ -276,6 +279,16 @@ type Job struct {
 	// receive their own assignment materials. A handoff never revives an
 	// expired approval.
 	Handoff *Handoff `json:"handoff,omitempty"`
+	// ProgressFormat acknowledges the claim's progress capability on ordinary
+	// jobs. Empty selects the legacy contract. "v2" with nil Progress means
+	// the Server checked and found no saved progress. Queue jobs leave it empty.
+	ProgressFormat string `json:"progress_format,omitempty"`
+	// Progress is the optional saved development-progress summary. It locates
+	// the exact Git object to fetch and carries no review or approval.
+	Progress *JobProgress `json:"progress,omitempty"`
+	// WorkerProgress supplies collaboration facts for Worker sources in the
+	// exact v2 snapshot identified by Progress.Version.
+	WorkerProgress []WorkerProgressSummary `json:"worker_progress,omitempty"`
 	// Queue turns this claim into the merge queue's mechanical
 	// re-verification of one reviewed candidate: integrate the exact
 	// candidate onto the current target tip and re-run the project checks
@@ -286,10 +299,17 @@ type Job struct {
 	// oldest first: every recorded conclusion with its round number,
 	// reviewer identity, guidance version, scope, findings and evidence. It
 	// lets a changed or re-formed team restore what previous reviewers
-	// found, on what basis, and what is still unresolved. It informs
-	// independent judgment; it never authorizes anything.
-	Rounds   []Review `json:"rounds,omitempty"`
-	Feedback string   `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
+	// found, on what basis, and what is still unresolved.
+	Rounds []Review `json:"rounds,omitempty"`
+	// ResumeEvidence is the verified delivery evidence for the standing
+	// approval of this exact job. Empty means ordinary Team execution.
+	ResumeEvidence string `json:"resume_evidence,omitempty"`
+	// ResumeUnavailableReason is a short, safe Server explanation of why
+	// this claim did not use archived delivery recovery. It is display-only
+	// and must never affect recovery or delivery decisions. Empty means no
+	// explanation was supplied, including by older Servers.
+	ResumeUnavailableReason string `json:"resume_unavailable_reason,omitempty"`
+	Feedback                string `json:"-"` // In-process rendering only. A Team reads the Issue before its first turn.
 	// FeedbackHuman is the claim-time digest of the thread's human feedback,
 	// persisted with the lease so a failed round can tell its own progress
 	// conversation apart from late user feedback after a restart. It is a
@@ -365,9 +385,9 @@ type CIDiagnoser interface {
 
 // CIVerdict is implemented by hosts whose merge gate reads hosted checks:
 // a read-only verdict of one exact candidate before any approval or merge
-// write. It returns nil when every required check passes, or the same
+// write. It returns nil when all reported checks pass, or the same
 // typed verdict the merge gate returns — pending while checks are still
-// running or unreported, failed once a required check failed. It never
+// running or unreported, failed on explicit failure, interrupted on cancellation or timeout. It never
 // issues a merge; hosts without a hosted merge gate do not implement it.
 type CIVerdict interface {
 	CIVerdict(ctx context.Context, pr PR) error
@@ -448,6 +468,13 @@ type Event struct {
 	Commits     []string        `json:"commits,omitempty"`
 	Candidate   string          `json:"candidate,omitempty"`
 	ReviewRound int             `json:"review_round,omitempty"`
+	// WorkerSource names the earlier delegation an assign resumes, a stop
+	// withdraws, or an adopt incorporates. Session and Delegation still
+	// describe the event in the acting Team. Older events omit this link.
+	WorkerSource *WorkerSource `json:"worker_source,omitempty"`
+	// WorkerDigest is the requirement version covered by this Worker done
+	// event. Older events did not record that version.
+	WorkerDigest string `json:"worker_digest,omitempty"`
 	// Call, Provider, Model, Result and PR are optional structured
 	// identifiers a producer may record explicitly: they let the log
 	// filters select an exact call, provider, model, result or pull
@@ -548,6 +575,10 @@ type Result struct {
 	Spec           string    `json:"spec,omitempty"`
 	FeedbackDigest string    `json:"feedback_digest,omitempty"`
 	RetryAt        time.Time `json:"retry_at,omitempty"`
+	// Wait carries failure facts for status "wait". Legacy results omit it.
+	// Summary carries execution facts and recorded progress. RetryAt is a
+	// suggested retry time, with the actual schedule determined by the Server.
+	Wait *WaitFailure `json:"wait,omitempty"`
 	// IssueTitle and IssueBody carry the exact issue version this run's
 	// review judged, so the Server can verify the review's digest pairing
 	// instead of trusting it, and a returned round hands over the version
@@ -555,6 +586,19 @@ type Result struct {
 	// checked against the platform's current version.
 	IssueTitle string `json:"issue_title,omitempty"`
 	IssueBody  string `json:"issue_body,omitempty"`
+}
+
+type WaitStage string
+
+const (
+	WaitStageModelService     WaitStage = "model_service"
+	WaitStageProjectStateRead WaitStage = "project_state_read"
+)
+
+// WaitFailure describes the external failure that interrupted the run.
+type WaitFailure struct {
+	Stage  WaitStage `json:"stage"`
+	Reason string    `json:"reason"` // bounded, redacted cause, prepared with DiagnosticTail
 }
 
 const (
@@ -632,7 +676,7 @@ type Host interface {
 	Lookup(ctx context.Context, issueID, branch string) (PR, error) // empty PR if absent
 	Publish(ctx context.Context, issue Issue, branch, head, base, summary string) (PR, error)
 	RecordReview(ctx context.Context, pr PR, review Review) error
-	Merge(ctx context.Context, pr PR) error // verify exact head/base and configured checks
+	Merge(ctx context.Context, pr PR) error // verify exact head/base and hosted checks
 	Close(ctx context.Context, id string) error
 }
 
@@ -831,6 +875,9 @@ type Item struct {
 	Issue      Issue  `json:"issue"`
 	Status     string `json:"status"` // available,starting,running,blocked,needs_input,approval,closed,paused
 	Detail     string `json:"detail,omitempty"`
+	// WaitText carries the Server's complete, channel-ready automatic wait
+	// explanation. The Console uses Detail and WaitNext to show local time.
+	WaitText string `json:"-"`
 	// WaitKind names the automatic wait's interrupted step when the blocked
 	// status is a persisted auto-wait; "checks" renders a hosted-CI wait
 	// instead of a fault wording. Optional and backward compatible.
@@ -847,12 +894,56 @@ type Item struct {
 	// blockers plus declared dependencies), normalized to "<project>#<id>"
 	// for configured projects or the raw reference otherwise.
 	BlockedBy []string `json:"blocked_by,omitempty"`
-	PR        PR       `json:"pr"`
+	// WaitingFor carries only the dependency references this item is
+	// actually waiting on right now — the real errBlocked sources passed
+	// through from the claim eligibility check, never the rendered detail
+	// text. Same normalization as BlockedBy ("<project>#<id>" for
+	// configured projects). Set only on a dependency wait: an admission or
+	// label block, a hosted-CI wait or an automatic retry leaves it unset
+	// even when BlockedBy lists open items, and a closed dependency never
+	// appears. Optional and additive: records persisted before the field
+	// existed deserialize as nil, which readers render as not waiting.
+	WaitingFor []string `json:"waiting_for,omitempty"`
+	PR         PR       `json:"pr"`
 	// Proposal is the open body correction awaiting the original proposer's
 	// explicit accept or reject; nil when none is pending.
 	Proposal *Proposal `json:"proposal,omitempty"`
+	// Approval is the Server's decision context for the candidate awaiting
+	// human approval. Older items may omit it even when Status is "approval".
+	Approval *ApprovalContext `json:"approval,omitempty"`
 
 	Progress *ProgressSummary `json:"progress,omitempty"`
+
+	// RunSeconds is the issue's accumulated actually-executing time across
+	// all runs (running and merge-queue verification), excluding waits,
+	// pauses, approvals and unanswered questions, in settled whole seconds.
+	// Optional and additive: records persisted before the field existed
+	// deserialize as 0, which readers render as no accumulated time. The
+	// decision record's atomic state transitions — never heartbeats — are
+	// the only writers.
+	RunSeconds int `json:"run_seconds,omitempty"`
+	// RunStartedAt is the current execution round's start instant (RFC3339
+	// in JSON). Set only while the issue is actively executing; nil (or
+	// absent) otherwise — including on records persisted before the field
+	// existed — so readers fall back to RunSeconds alone and never
+	// extrapolate a running clock without an authoritative start.
+	RunStartedAt *time.Time `json:"run_started_at,omitempty"`
+
+	// FirstStart and StartMissing are the optional shared runtime display
+	// facts (#832): the issue's first execution start, proven only by a
+	// real Team start event (a claim, Runner or queue-dispatch stamp never
+	// fills it), or why no start fact is shown (never started, no surviving
+	// start fact, or an unreadable archive). RunStartedAt above stays the
+	// current open segment; these never replace the run clock. Absent on
+	// responses from older Servers and omitted when unset.
+	FirstStart   *FirstStart `json:"first_start,omitempty"`
+	StartMissing string      `json:"start_missing,omitempty"`
+	// Usage is the compact issue usage total for list/dependency display
+	// (#832), precomputed by the same deduplicated archive read that serves
+	// /api/usage — a list must never rescan system logs or usage per row.
+	// Nil when no usage read was assembled; counts and token sums keep the
+	// UsageRow missing-vs-zero semantics.
+	Usage *UsageSummary `json:"usage,omitempty"`
 
 	// The configured destination for delivery notices. PR.Base is a commit.
 	TargetBranch string `json:"-"`

@@ -15,10 +15,35 @@ import (
 // Event metadata shares the same short, single-token display boundary.
 var snapshotWord = regexp.MustCompile(`^[0-9A-Za-z._-]{1,64}$`)
 
+// Model/provider labels are also single tokens, but keep the provider/model
+// and Ollama-style tag punctuation already present in modelLabel.
+var snapshotLabel = regexp.MustCompile(`^[0-9A-Za-z._:/-]{1,128}$`)
+
 func snapshotText(text, token, password string) string {
 	if !snapshotWord.MatchString(text) || claimKeyPattern.MatchString(text) ||
 		p.Diagnostic(text) != text || carriesCredential(text, token, password) {
 		return "[redacted]"
+	}
+	return text
+}
+
+// cleanSnapshotWord keeps an optional snapshot identifier only when it is
+// already a safe single token; an invalid or credential-shaped value is
+// omitted instead of replaced with a redaction marker.
+func cleanSnapshotWord(text, token, password string) string {
+	if text == "" || snapshotText(text, token, password) != text {
+		return ""
+	}
+	return text
+}
+
+// cleanSnapshotLabel keeps an optional model/provider observation only when
+// it is already a bounded, credential-free label. Redaction is omission: a
+// partially redacted model name would itself become a fabricated identity.
+func cleanSnapshotLabel(text, token, password string) string {
+	if text == "" || !snapshotLabel.MatchString(text) || claimKeyPattern.MatchString(text) ||
+		p.Diagnostic(text) != text || carriesCredential(text, token, password) {
+		return ""
 	}
 	return text
 }
@@ -38,6 +63,8 @@ func displayCount(n int) int { return min(max(n, 0), 1<<53-1) }
 // The snapshot is private to this request until its lease pointer is swapped.
 // Only display metadata survives, never free-form command text or output.
 func sanitizeSnapshot(snap *p.TeamSnapshot, token, password string) {
+	snap.Session = cleanSnapshotWord(snap.Session, token, password)
+	snap.Instance = cleanSnapshotWord(snap.Instance, token, password)
 	snap.UsedSeconds = displayCount(snap.UsedSeconds)
 	snap.LimitSeconds = displayCount(snap.LimitSeconds)
 	snap.WatchdogSeconds = displayCount(snap.WatchdogSeconds)
@@ -62,6 +89,8 @@ func sanitizeSnapshot(snap *p.TeamSnapshot, token, password string) {
 		if carriesCredential(m.Activity, token, password) {
 			m.Activity = ""
 		}
+		m.Model = cleanSnapshotLabel(m.Model, token, password)
+		m.Provider = cleanSnapshotLabel(m.Provider, token, password)
 		m.ElapsedSeconds = displayCount(m.ElapsedSeconds)
 		m.IdleSeconds = displayCount(m.IdleSeconds)
 		m.ContextBytes = displayCount(m.ContextBytes)
@@ -116,7 +145,7 @@ func (s *Server) setSnapshot(key string, body io.Reader, token, password string)
 	}
 	s.leases.Lock()
 	l := s.active[key]
-	if l == nil || !s.now().Before(l.Until) {
+	if l == nil || l.Released || !s.now().Before(l.Until) {
 		s.leases.Unlock()
 		return
 	}
@@ -146,7 +175,7 @@ func (s *Server) bindSnapshot(key string, body io.Reader, token, password string
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	l := s.active[key]
-	if l == nil || !s.now().Before(l.Until) {
+	if l == nil || l.Released || !s.now().Before(l.Until) {
 		return
 	}
 	if mergeBinding(l, snap) {

@@ -35,7 +35,7 @@ const (
 	fsIDPre    = "feishu:"
 	fsDedupMid = "mid:"
 	// fsDedupOut prefixes the persisted intent of one already-attempted
-	// outbound server notice chunk. Feishu only honours the dedup uuid for
+	// outbound topic reply chunk. Feishu only honours the dedup uuid for
 	// one hour, while a terminal re-check or a repeated state callback may
 	// re-emit the same stable RequestID long after that window: the
 	// persisted record is what keeps the topic free of duplicate replies.

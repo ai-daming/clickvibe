@@ -81,6 +81,9 @@ func hasDirectInput(msgs []msg) bool {
 }
 
 func (s *toolSession) claimInput(native bool) (uint64, string) {
+	if s.reviewReply || s.idleBoard {
+		return 0, ""
+	}
 	t, m := s.team, s.me
 	t.mu.Lock()
 	mb := m.mbActive
@@ -238,5 +241,8 @@ func (s *toolSession) claimNow() string {
 // inputReady exposes the buffered input signal for native CLI adapters that
 // wait for member input instead of polling cv_inbox.
 func (s *toolSession) inputReady() <-chan struct{} {
+	if s.reviewReply || s.idleBoard {
+		return nil
+	}
 	return s.mb.ready
 }

@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/google/uuid"
 )
 
@@ -85,9 +84,6 @@ type claudeDuplexEvent struct {
 	IsReplay         bool     `json:"isReplay"`
 	UserMessageUUID  string   `json:"user_message_uuid"`
 	UserMessageUUIDs []string `json:"user_message_uuids"`
-	IsError          bool     `json:"is_error"`
-	Errors           []string `json:"errors"`
-	Result           string   `json:"result"`
 }
 
 // claudeDuplex feeds the session's initial input plus mailbox batches to the
@@ -96,19 +92,20 @@ type claudeDuplexEvent struct {
 // logged and the round's decision can claim it; an uncovered batch is
 // released, never retried inside the same run.
 type claudeDuplex struct {
-	s           *toolSession
-	initial     string
-	mu          sync.Mutex
-	wake        chan struct{} // cap 1: state changed, the sender re-evaluates
-	pendingID   uint64
-	pendingUUID string
-	replayed    bool // a replay echo of pendingUUID arrived this round
-	confirmed   bool // an assistant turn or result covered the pending batch
-	terminal    bool // no further input may be written: the sender exits
-	gotResult   bool // a result event arrived after the last assistant turn
-	malformed   bool // stdout carried an unparseable or empty-type line
-	sawEvent    bool
-	resultError string // first error result text, errors keep priority
+	s            *toolSession
+	initial      string
+	mu           sync.Mutex
+	wake         chan struct{} // cap 1: state changed, the sender re-evaluates
+	pendingID    uint64
+	pendingUUID  string
+	replayed     bool // a replay echo of pendingUUID arrived this round
+	confirmed    bool // an assistant turn or result covered the pending batch
+	terminal     bool // no further input may be written: the sender exits
+	gotResult    bool // a result event arrived after the last assistant turn
+	malformed    bool // stdout carried an unparseable or empty-type line
+	sawEvent     bool
+	resultError  string              // first structured error text, before display truncation
+	resultSource claudeFailureSource // event kind for that error text
 }
 
 func newClaudeDuplex(s *toolSession, input string, ex *claudeStreamExtractor) *claudeDuplex {
@@ -230,21 +227,24 @@ func (d *claudeDuplex) onLine(line []byte) {
 			return
 		}
 		d.s.prog.touch() // non-replay user lines are tool_result payloads
+	case "error":
+		// A top-level error event (#695) ends delivery like an error result
+		// and its error.message joins the same diagnostic path.
+		d.s.prog.touch()
+		d.terminal = true
+		if e, ok := claudeFailureFromLine(line); ok && d.resultError == "" {
+			d.resultError, d.resultSource = e.Text, e.Source
+		}
+		d.wakeLocked()
 	case "result":
 		d.s.prog.touch()
 		d.gotResult = true
-		if ev.IsError {
+		if e, ok := claudeFailureFromLine(line); ok {
 			// An error result never confirms an in-flight batch; the first
 			// error text wins over any later one.
 			d.terminal = true
 			if d.resultError == "" {
-				d.resultError = strings.Join(nonEmptyStrings(ev.Errors), "; ")
-				if d.resultError == "" {
-					d.resultError = ev.Result
-				}
-				if d.resultError == "" {
-					d.resultError = "result reported failure"
-				}
+				d.resultError, d.resultSource = e.Text, e.Source
 			}
 			d.wakeLocked()
 			return
@@ -291,8 +291,8 @@ func (d *claudeDuplex) finish() error {
 	case malformed:
 		return errors.New("claude duplex: malformed stdout line")
 	case errText != "":
-		return fmt.Errorf("claude duplex: result is_error: %s",
-			protocol.DiagnosticTail(redactSecrets(errText)))
+		return fmt.Errorf("claude duplex: upstream error: %s",
+			claudeBoundTail(claudeDisplayText(errText), 400))
 	case !gotResult:
 		return errors.New("claude duplex: stream ended without a result event")
 	case pending != 0 && !confirmed:
@@ -315,16 +315,26 @@ func (d *claudeDuplex) wakeLocked() {
 // API cause stays reachable for failover (#739).
 func (d *claudeDuplex) complete(argv []string, processErr error) error {
 	streamErr := d.finish()
+	d.mu.Lock()
+	rawErr, source := d.resultError, d.resultSource
+	d.mu.Unlock()
 	if streamErr == nil {
 		return processErr
 	}
+	ev := claudeFailureEvidence{Source: source, Text: rawErr}
+	hasEv := strings.TrimSpace(rawErr) != ""
 	if processErr == nil {
-		return classifyCommandFailure(argv, argv, streamErr, nil)
+		if hasEv {
+			return classifyCommandFailureWithEvidence(argv, argv, errors.New("claude duplex: upstream error"), nil, ev, true, "")
+		}
+		return classifyCommandFailure(argv, argv, streamErr, nil, "")
+	}
+	if hasEv {
+		// Classify the combined cause with the raw evidence, before the
+		// display-bounded stream verdict can lose provider facts.
+		return classifyCommandFailureWithEvidence(argv, argv, processErr, nil, ev, true, "")
 	}
 	combined := fmt.Errorf("%w: %v", processErr, streamErr)
-	if d.resultError != "" {
-		return classifyCommandFailure(argv, argv, combined, nil)
-	}
 	return combined
 }
 

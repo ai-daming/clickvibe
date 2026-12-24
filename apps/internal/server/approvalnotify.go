@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -59,14 +60,23 @@ func (s *Server) approvalNotice(ctx context.Context, pr p.Project, i p.Issue, d 
 		s.finishMu.Unlock()
 	}
 
-	it := s.item(pr.Name, i, *d)
+	// The notice renders the resting approval hold itself, not the live
+	// claim still finishing its round: the candidate has already entered
+	// Hold "approval" with the delivery settled, so the channel must see
+	// that status and its approval facts (reason, protected paths, CI)
+	// exactly as the Web Console reads them after the release.
+	it := s.displayItem(pr.Name, i, *d, lease{})
 	// The delivery audit ties the notice emission to the stable request id
 	// the decision persists: a replay under the same id never records twice,
 	// and a deferred or lost delivery keeps its unconfirmed attempt visible.
 	s.auditDelivery(pr, i, d, "notify", attemptOpen,
 		"审批通知发出（请求 "+notice+"）：候选 "+d.Delivery.PR.Head+" 等待批准", notice)
+	text := "候选 " + d.Delivery.PR.Head + " 已通过全部托管检查：#" + i.ID + " 等待批准合并。"
+	if detail := strings.TrimSpace(it.Detail); detail != "" {
+		text += "\n" + detail
+	}
 	c := p.Comment{Role: "server", RequestID: notice,
-		Text: "候选 " + d.Delivery.PR.Head + " 已通过全部托管检查：#" + i.ID + " 等待批准合并。",
+		Text: text,
 		At:   s.now().UTC()}
 	dones, receipts, _ := s.emitApprovalAck(it, c)
 	if len(dones) == 0 {

@@ -15,7 +15,7 @@ import (
 )
 
 // The diagnosis reads the PR state, the check runs of the exact head and
-// then the failure evidence of each failed required job. All commands are
+// then the failure evidence of each failed job. All commands are
 // simulated through the fake gh and asserted through the call log.
 func diagRules(view, runs, annotations, log string) []fakeRule {
 	return []fakeRule{
@@ -36,7 +36,6 @@ func TestCIDiagCollectsFailedJobs(t *testing.T) {
 		`{"total_count":1,"check_runs":[{"id":77,"name":"ci/go","status":"completed","conclusion":"failure","head_sha":"aaa111","html_url":"https://github.com/acme/demo/actions/runs/9/job/8"}]}`,
 		"", `build failed: cannot find package\nsee the step above`)...)
 	h := testHost(t)
-	h.project.RequiredCI = []string{"ci/go", "ci/vet"}
 	d, err := h.CIDiag(t.Context(), protocol.PR{ID: "12", Head: "aaa111"})
 	if err != nil {
 		t.Fatalf("CIDiag: %v", err)
@@ -45,7 +44,7 @@ func TestCIDiagCollectsFailedJobs(t *testing.T) {
 		t.Fatalf("diagnosis must bind the exact candidate: %+v", d)
 	}
 	if len(d.Failed) != 2 {
-		t.Fatalf("expected the two failed required jobs, got %+v", d.Failed)
+		t.Fatalf("expected the two failed jobs, got %+v", d.Failed)
 	}
 	if d.Failed[0].Job != "ci/go" || !strings.Contains(d.Failed[0].Log, "cannot find package") {
 		t.Fatalf("the check-run failure lost its log tail: %+v", d.Failed[0])
@@ -181,13 +180,12 @@ func TestCIDiagBoundsJobsAndNotesTheRest(t *testing.T) {
 		{"api repos/acme/demo/check-runs/*/annotations*", "0", `[{"message":"boom"}]` + "\\n", ""},
 	}...)
 	h := testHost(t)
-	h.project.RequiredCI = []string{"ci/a", "ci/b", "ci/c", "ci/d", "ci/e"}
 	d, err := h.CIDiag(t.Context(), protocol.PR{ID: "12", Head: "aaa111"})
 	if err != nil {
 		t.Fatalf("CIDiag: %v", err)
 	}
 	if len(d.Failed) != 5 {
-		t.Fatalf("every failed required job stays listed: %+v", d.Failed)
+		t.Fatalf("every failed job stays listed: %+v", d.Failed)
 	}
 	for i, f := range d.Failed {
 		want := string(rune('a' + i))
@@ -630,7 +628,6 @@ func TestCIDiagForeignActionsURLNeverFallsBackToNameMatch(t *testing.T) {
 		{"api repos/acme/demo/check-runs/77/annotations*", "0", `[{"message":"MISATTRIBUTED"}]` + "\\n", ""},
 	}...)
 	h := testHost(t)
-	h.project.RequiredCI = []string{"ci/go"}
 	d, err := h.CIDiag(t.Context(), protocol.PR{ID: "12", Head: "aaa111"})
 	if err != nil {
 		t.Fatalf("CIDiag: %v", err)
@@ -663,7 +660,6 @@ func TestCIDiagRunOnlyPinPrefersTheListingJobID(t *testing.T) {
 		{"run view 9 --repo acme/demo --json jobs*", "0", `{"jobs":[{"databaseId":99,"name":"ci/go","conclusion":"failure"}],"headSha":"aaa111"}` + "\\n", ""},
 	}...)
 	h := testHost(t)
-	h.project.RequiredCI = []string{"ci/go"}
 	d, err := h.CIDiag(t.Context(), protocol.PR{ID: "12", Head: "aaa111"})
 	if err != nil {
 		t.Fatalf("CIDiag: %v", err)
@@ -689,7 +685,6 @@ func TestCIDiagRejectsEvidenceOutsideTheRepoActions(t *testing.T) {
 		{"run view 9 --repo acme/demo --job 8 --log-failed*", "0", "FOREIGN RUN LOG\\n", ""},
 	}...)
 	h := testHost(t)
-	h.project.RequiredCI = []string{"ci/go"}
 	d, err := h.CIDiag(t.Context(), protocol.PR{ID: "12", Head: "aaa111"})
 	if err != nil {
 		t.Fatalf("CIDiag: %v", err)
@@ -717,7 +712,6 @@ func TestCIDiagAnnotationsStayOnThePinnedRun(t *testing.T) {
 		{"api repos/acme/demo/check-runs/88/annotations*", "0", `[{"message":"WRONG-RUN-EVIDENCE"}]` + "\\n", ""},
 	}...)
 	h := testHost(t)
-	h.project.RequiredCI = []string{"ci/go"}
 	d, err := h.CIDiag(t.Context(), protocol.PR{ID: "12", Head: "aaa111"})
 	if err != nil {
 		t.Fatalf("CIDiag: %v", err)
@@ -752,7 +746,6 @@ func TestCIDiagAnnotationsMatchTheExactJob(t *testing.T) {
 		{"api repos/acme/demo/check-runs/9/annotations*", "0", `[{"message":"RIGHT CAUSE"}]` + "\\n", ""},
 	}...)
 	h := testHost(t)
-	h.project.RequiredCI = []string{"ci/go"}
 	d, err := h.CIDiag(t.Context(), protocol.PR{ID: "12", Head: "aaa111"})
 	if err != nil {
 		t.Fatalf("CIDiag: %v", err)
@@ -790,7 +783,6 @@ func TestCIDiagRunJobResolutionVerifiesHeadAndID(t *testing.T) {
 					`{"headSha":"` + tc.headSha + `","jobs":` + tc.jobs + `}` + "\\n", ""},
 			}...)
 			h := testHost(t)
-			h.project.RequiredCI = []string{"ci/go"}
 			d, err := h.CIDiag(t.Context(), protocol.PR{ID: "12", Head: "aaa111"})
 			if err != nil {
 				t.Fatalf("CIDiag: %v", err)
@@ -823,7 +815,6 @@ func TestCIDiagStatusContextNeverBorrowsACheckRun(t *testing.T) {
 		{"api repos/acme/demo/check-runs/99/annotations*", "0", `[{"message":"WRONG ANNOTATION"}]` + "\\n", ""},
 	}...)
 	h := testHost(t)
-	h.project.RequiredCI = []string{"ci/vet"}
 	d, err := h.CIDiag(t.Context(), protocol.PR{ID: "12", Head: "aaa111"})
 	if err != nil {
 		t.Fatalf("CIDiag: %v", err)
@@ -851,7 +842,6 @@ func TestCIDiagStreamsWholeLogPastTwoMiB(t *testing.T) {
 		`{"total_count":1,"check_runs":[{"id":77,"name":"ci/go","status":"completed","conclusion":"failure","head_sha":"aaa111","html_url":"https://github.com/acme/demo/actions/runs/9/job/8"}]}`,
 		"", log)...)
 	h := testHost(t)
-	h.project.RequiredCI = []string{"ci/go"}
 	d, err := h.CIDiag(t.Context(), protocol.PR{ID: "12", Head: "aaa111"})
 	if err != nil {
 		t.Fatalf("CIDiag: %v", err)
@@ -896,7 +886,7 @@ exit 64
 	if err := os.WriteFile(gh, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	h.project.RequiredCI = []string{"ci/go"}
+
 	start := time.Now()
 	d, err := h.CIDiag(t.Context(), protocol.PR{ID: "12", Head: "aaa111"})
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
@@ -926,7 +916,6 @@ func TestCIDiagRedactsBroadCredentialsInLogTail(t *testing.T) {
 		`{"total_count":1,"check_runs":[{"id":77,"name":"ci/go","status":"completed","conclusion":"failure","head_sha":"aaa111","html_url":"https://github.com/acme/demo/actions/runs/9/job/8"}]}`,
 		"", log)...)
 	h := testHost(t)
-	h.project.RequiredCI = []string{"ci/go"}
 	d, err := h.CIDiag(t.Context(), protocol.PR{ID: "12", Head: "aaa111"})
 	if err != nil {
 		t.Fatalf("CIDiag: %v", err)
@@ -961,7 +950,6 @@ func TestCIDiagStderrKeepsTheLastRedactedCause(t *testing.T) {
 		{"api repos/acme/demo/check-runs/77/annotations*", "0", `[]` + "\\n", ""},
 	}...)
 	h := testHost(t)
-	h.project.RequiredCI = []string{"ci/go"}
 	d, err := h.CIDiag(t.Context(), protocol.PR{ID: "12", Head: "aaa111"})
 	if err != nil {
 		t.Fatalf("an unreadable log must not fail the diagnosis: %v", err)
@@ -993,7 +981,6 @@ func TestCIDiagOverlongLineKeepsTheKeyState(t *testing.T) {
 		`{"total_count":1,"check_runs":[{"id":77,"name":"ci/go","status":"completed","conclusion":"failure","head_sha":"aaa111","html_url":"https://github.com/acme/demo/actions/runs/9/job/8"}]}`,
 		"", log)...)
 	h := testHost(t)
-	h.project.RequiredCI = []string{"ci/go"}
 	d, err := h.CIDiag(t.Context(), protocol.PR{ID: "12", Head: "aaa111"})
 	if err != nil {
 		t.Fatalf("CIDiag: %v", err)
@@ -1019,7 +1006,6 @@ func TestCIDiagOverlongMidlineBeginKeepsTheKeyState(t *testing.T) {
 		`{"total_count":1,"check_runs":[{"id":77,"name":"ci/go","status":"completed","conclusion":"failure","head_sha":"aaa111","html_url":"https://github.com/acme/demo/actions/runs/9/job/8"}]}`,
 		"", log)...)
 	h := testHost(t)
-	h.project.RequiredCI = []string{"ci/go"}
 	d, err := h.CIDiag(t.Context(), protocol.PR{ID: "12", Head: "aaa111"})
 	if err != nil {
 		t.Fatalf("CIDiag: %v", err)
@@ -1054,7 +1040,6 @@ func TestCIDiagExternalAnnotationsExactURL(t *testing.T) {
 			{"api repos/acme/demo/check-runs/77/annotations*", "0", `[{"message":"external build failed: lint"}]` + "\\n", ""},
 		}...)
 		h := testHost(t)
-		h.project.RequiredCI = []string{"ci/go"}
 		d, err := h.CIDiag(t.Context(), protocol.PR{ID: "12", Head: "aaa111"})
 		if err != nil {
 			t.Fatalf("CIDiag: %v", err)
@@ -1081,7 +1066,6 @@ func TestCIDiagExternalAnnotationsExactURL(t *testing.T) {
 			{"api repos/acme/demo/check-runs/77/annotations*", "0", `[{"message":"WRONG-RUN-EVIDENCE"}]` + "\\n", ""},
 		}...)
 		h := testHost(t)
-		h.project.RequiredCI = []string{"ci/go"}
 		d, err := h.CIDiag(t.Context(), protocol.PR{ID: "12", Head: "aaa111"})
 		if err != nil {
 			t.Fatalf("CIDiag: %v", err)

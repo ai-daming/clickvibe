@@ -252,19 +252,48 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	}
 	// Drive the real signed buttons through the public webhook. A callback
 	// updates its own card, never the thread root or a second message.
+	// cardElement mirrors the Feishu card JSON 2.0 nodes the test walks:
+	// buttons carry signed behaviors, form containers nest more elements.
+	type cardElement struct {
+		Tag       string
+		Behaviors []struct{ Value json.RawMessage }
+		Elements  []cardElement
+	}
 	click := func(card, action string) string {
 		t.Helper()
 		var doc struct {
 			Body struct {
-				Elements []struct {
-					Behaviors []struct{ Value json.RawMessage }
-				}
+				Elements []cardElement
 			}
 		}
 		if err := json.Unmarshal([]byte(strings.TrimPrefix(card, "card:")), &doc); err != nil {
 			t.Fatal(err)
 		}
-		value := doc.Body.Elements[0].Behaviors[0].Value
+		// #668 prepends decision facts to approval cards, so the signed
+		// button is no longer the first element: search by action instead.
+		var value json.RawMessage
+		var walk func(els []cardElement)
+		walk = func(els []cardElement) {
+			for _, el := range els {
+				if el.Tag != "button" {
+					walk(el.Elements)
+					continue
+				}
+				for _, b := range el.Behaviors {
+					var v struct{ Action string }
+					if err := json.Unmarshal(b.Value, &v); err != nil {
+						t.Fatal(err, string(b.Value))
+					}
+					if v.Action == action && value == nil {
+						value = b.Value
+					}
+				}
+			}
+		}
+		walk(doc.Body.Elements)
+		if value == nil {
+			t.Fatalf("no signed %q button on card: %s", action, card)
+		}
 		body := fmt.Sprintf(`{"schema":"2.0","header":{"event_id":"evt_%s","app_id":"app","token":"verify","event_type":"card.action.trigger"},"event":{"operator":{"open_id":"uid"},"context":{"open_chat_id":"group","open_message_id":"om_%s"},"action":{"value":%s}}}`, action, action, value)
 		res, err := http.Post(srv.URL+"/feishu/webhook", "application/json", strings.NewReader(body))
 		if err != nil {

@@ -84,12 +84,12 @@ type Registry struct {
 	token    string
 	mu       sync.RWMutex
 	sessions map[string]*session
-	// Private intake archive (#641): the shared Server archive store plus a
-	// durable resolver from a conversation's persisted archive token to its
+	// Private intake archive (#641): the shared Server archive store plus one
+	// resolver per Connector engine from a persisted archive token to its
 	// trusted original scope. The authenticating CV_INTAKE_TOKEN is shared by
 	// Server and Intake; the scope is never taken from the request body.
-	archive         p.IntakeArchive
-	archiveResolver func(string) (p.IntakeScope, bool)
+	archive          p.IntakeArchive
+	archiveResolvers []archiveResolver
 }
 
 // NewRegistry returns a registry protected by token. An empty token is disabled.
@@ -138,18 +138,21 @@ func (r *Registry) RegisterScoped(project string, desk p.Desk, create func(conte
 	}
 }
 
-// BindArchive configures the shared private archive store and the durable
-// resolver from a persisted conversation archive token to its trusted
-// original scope. It must be set before the archive endpoints are used;
-// without it the archive routes answer 403 and no self-reported scope is
-// ever accepted.
+type archiveResolver func(string) (p.IntakeScope, bool)
+
+// BindArchive registers one engine of this Server. Web and all socket
+// groups share the Server archive but each owns an independent set of
+// persisted conversation tokens. Registration lasts for the Registry's
+// lifetime, including after a round's callback session is released.
 func (r *Registry) BindArchive(store p.IntakeArchive, resolver func(string) (p.IntakeScope, bool)) {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
 	r.archive = store
-	r.archiveResolver = resolver
+	if resolver != nil {
+		r.archiveResolvers = append(r.archiveResolvers, resolver)
+	}
 	r.mu.Unlock()
 }
 

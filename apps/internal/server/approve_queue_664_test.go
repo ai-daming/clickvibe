@@ -23,6 +23,7 @@ import (
 // the Web Console can confirm the queue entry against the head they acted
 // on.
 func TestApproveQueueParkIsAcceptedOutcome664(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	ctx := t.Context()
 	j1, r1 := readyFor(t, s, "opaque", "one.txt")
@@ -98,6 +99,7 @@ func TestApproveQueueParkIsAcceptedOutcome664(t *testing.T) {
 // and reads the parked exact candidate back through /api/items — no error
 // response, no failure audit, and no merge write.
 func TestWebConsoleApproveQueueRoute664(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	ctx := t.Context()
 	j1, r1 := readyFor(t, s, "opaque", "one.txt")
@@ -193,6 +195,7 @@ func TestWebConsoleApproveQueueRoute664(t *testing.T) {
 // entry: Act reports the returned round, the decision holds a Lead handoff
 // instead of any lane position, and the delivery audit records the refusal.
 func TestApproveReturnToLeadStillFails664(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	ctx := t.Context()
 	j, r := readyFor(t, s, "opaque", "one.txt")
@@ -232,6 +235,7 @@ func TestApproveReturnToLeadStillFails664(t *testing.T) {
 // queue wording, an explicit unconfirmed stop, and no accepted-queue
 // readback for the channel to render green.
 func TestApproveMergeFailureStillFails664(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	ctx := t.Context()
 	j, r := readyFor(t, s, "opaque", "one.txt")
@@ -284,6 +288,7 @@ func (h *nthGetFailHost) Get(ctx context.Context, id string) (p.Issue, error) {
 // rejected audit, and a lost read during the merge gate reports the failure
 // instead of any queue wording.
 func TestApproveFailuresStillReport664(t *testing.T) {
+	t.Parallel()
 	s, f, pr, _ := setup(t, true)
 	ctx := t.Context()
 	j, r := readyFor(t, s, "opaque", "one.txt")
@@ -309,9 +314,9 @@ func TestApproveFailuresStillReport664(t *testing.T) {
 		t.Fatalf("a lost gate read must surface its cause: %v", err)
 	}
 	d := readDecisionOr(t, ctx, pr, "opaque")
-	if d.Hold != "needs_input" || d.Lane != nil || d.Delivery == nil || d.Delivery.Pending != "" ||
-		!strings.Contains(d.Detail, "read lost") {
-		t.Fatalf("a failed gate must stop visibly without a queue position: %+v", d)
+	if d.Hold != "needs_input" || d.Lane != nil || d.Delivery == nil || d.Delivery.Pending != "merge" ||
+		!d.Delivery.PreMerge || !strings.Contains(d.Detail, "read lost") {
+		t.Fatalf("a failed gate must stop visibly with a resumable breakpoint and no queue position: %+v", d)
 	}
 	it, err := s.Item(ctx, pr.Name, "opaque")
 	if err != nil || it.Status != "needs_input" || it.PR.Head != r.Head || it.PR.Merged ||
@@ -327,6 +332,7 @@ func TestApproveFailuresStillReport664(t *testing.T) {
 // slot reached through any other phase must not start presenting a PR as if
 // it were queued or mergeable.
 func TestDisplayItemQueueReadbackScopedToQueue664(t *testing.T) {
+	t.Parallel()
 	s, _, pr, _ := setup(t, true)
 	issue := p.Issue{ID: "opaque", Title: "work", Body: "goal"}
 	lane := &laneSlot{Stage: laneChecks, Issue: "opaque", Head: "lanehead", Branch: "cv/queue", Base: "base",

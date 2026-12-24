@@ -20,6 +20,23 @@ func cleanFailure(msg, token string) string {
 	return p.Diagnostic(msg)
 }
 
+// executionFailureSummary renders the single bounded, redacted summary the
+// Runner reports for a failed team run. The Team's model-call errors already
+// carry only the phase and the short actual cause; for any longer error the
+// summary keeps both ends — the failure phase at the head and the root cause
+// at the tail — inside the protocol diagnostic bound, so a long stderr log
+// can never push the real exit reason out of the user-visible result. The
+// shared execution sanitization redacts claim paths, credentials and the
+// explicit runtime, server, claim and token secrets.
+func executionFailureSummary(err error, secrets ...string) string {
+	if err == nil {
+		return ""
+	}
+	const prefix = "execution: "
+	const budget = 400
+	return prefix + p.ExecutionDiagnosticSummary(err.Error(), budget-len([]rune(prefix)), secrets...)
+}
+
 // validClaimName reports whether a runtime directory name is a claim this
 // system created: 48 hex characters, the same format the Server mints and
 // the drain recovers. Anything else in the runtime root is foreign state

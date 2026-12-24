@@ -116,7 +116,10 @@ func expireLeaseFile(t *testing.T, archive, claim string) {
 
 func reviewRunnerModels(t *testing.T, bin, leadPre, workerScript, reviewerSummary string) p.Models {
 	t.Helper()
-	lead := fake(t, bin, "lead", fmt.Sprintf(`cat > "$TMPDIR/lead-in-$$"
+	// Linux gives each model launch its own PID namespace, so separate
+	// Lead launches in the same round can see the same shell PID.
+	lead := fake(t, bin, "lead", fmt.Sprintf(`in=$(mktemp "$TMPDIR/lead-in-XXXXXXXX")
+cat > "$in"
 %s
 call() { curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "$1" "$CLICKVIBE_MCP" >/dev/null || exit 23; }
 if [ -f "$TMPDIR/assigned" ]; then
@@ -250,7 +253,8 @@ func TestReviewRecoveryCrossRunnerPersistedGrantDoesNotCarry(t *testing.T) {
 	runtimeNew := t.TempDir()
 	newCap := &reviewJobCapture{}
 	cfgNew := node.Config{Server: httpd2.URL, Runtime: runtimeNew, Capacity: 1, PollSeconds: 1, Models: modelsNew}
-	if err := node.Serve(ctx, cfgNew, "secret", "", true, newCap.run); err != nil {
+	runNew, captured := captureTeamFiles(t, newCap.run, leadPromptFiles)
+	if err := node.Serve(ctx, cfgNew, "secret", "", true, runNew); err != nil {
 		t.Fatalf("new runner run: %v", err)
 	}
 	if newCap.count() != 1 {
@@ -265,14 +269,12 @@ func TestReviewRecoveryCrossRunnerPersistedGrantDoesNotCarry(t *testing.T) {
 	}
 	// The new Team's prompt inherits the persisted history, including the
 	// old approval as history context rather than a delivery basis.
-	inputs, _ := filepath.Glob(filepath.Join(runtimeNew, "*", "tmp", "lead", "lead-in-*"))
+	inputs := captured[leadPromptFiles]
 	if len(inputs) == 0 {
 		t.Fatal("no new Runner Lead prompt captured")
 	}
 	seenOld := false
-	for _, path := range inputs {
-		b, _ := os.ReadFile(path)
-		text := string(b)
+	for _, text := range inputs {
 		if strings.Contains(text, "Review history") && strings.Contains(text, "old approval") && strings.Contains(text, oldApproval.Head[:10]) {
 			seenOld = true
 		}

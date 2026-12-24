@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -98,7 +97,7 @@ func TestBudgetInterruptsLongMemberCall(t *testing.T) {
 		t.Fatalf("the interrupted session group must be recorded: %v", rerr)
 	}
 	for _, rec := range p.ParseSessionRecords(data) {
-		if err := syscall.Kill(-rec.Pgid, 0); err == nil {
+		if probeTestGroup(t, rec.Pgid) == nil {
 			if st, e := p.ProcessStart(rec.Pgid); e == nil && st == rec.Started {
 				t.Fatalf("the interrupted session group %d must be terminated", rec.Pgid)
 			}
@@ -113,7 +112,7 @@ func TestBudgetInterruptsLongMemberCall(t *testing.T) {
 // reads the clock at entry instead of at return), the run would halt right
 // after the answer instead of asking the next question.
 func TestBudgetExcludesRealHumanWait(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := waitFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/halt-wait"

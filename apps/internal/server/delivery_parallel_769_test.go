@@ -34,6 +34,7 @@ func waitForEnter(t *testing.T, ch chan struct{}) {
 // project merge guard across the whole delivery, so everything after the
 // first gate wait hung and the test failed on its timeouts.
 func TestFinishSlowPublishLeavesSameProjectIndependent(t *testing.T) {
+	t.Parallel()
 	d := t.TempDir()
 	h := newFifoHost(t, d, "1", "2", "3")
 	// b.txt is protected: issue 2's delivery stops at its human approval
@@ -129,6 +130,7 @@ func TestFinishSlowPublishLeavesSameProjectIndependent(t *testing.T) {
 // wait, the merges then run one at a time in sequence order, and no two
 // merges ever overlap.
 func TestConcurrentLaneEntryDistinctSequencesOrderedMerge(t *testing.T) {
+	t.Parallel()
 	d := t.TempDir()
 	h := newFifoHost(t, d, "1", "2")
 	pr := fifoProject("alpha", h)
@@ -192,36 +194,32 @@ func TestConcurrentLaneEntryDistinctSequencesOrderedMerge(t *testing.T) {
 		real := s.now
 		s.now = func() time.Time { return real().Add(d) }
 	}
-	// The head candidate re-verifies mechanically and merges first.
+	// The lane head re-verifies and merges before the next candidate.
 	bump(2 * time.Minute)
 	j, err := s.Claim(ctx)
 	if err != nil || j.Claim == "" || j.Issue.ID != headID {
 		t.Fatalf("the lower sequence must be the dispatch head: %+v %v", j, err)
 	}
+	baseAtDispatch := j.Base
 	syn := fifoSynth(t, pr.Path, j.Base, j.Head, j.Branch)
 	if err := s.Finish(ctx, j.Claim, p.Result{Status: "ready", Head: syn,
 		Review: headResult.Review, Summary: "re-verified", Evidence: "checks passed"}); err != nil {
-		t.Fatalf("the head candidate must re-verify and merge: %v", err)
+		t.Fatalf("the head candidate must re-verify: %v", err)
 	}
 	if len(h.mergeLog) != 1 || h.mergeLog[0].Head != syn || h.mergeLog[0].Branch != headBranch {
 		t.Fatalf("the lower sequence must merge first: %+v", h.mergeLog)
 	}
-	if h.mergeOverlap != 0 {
-		t.Fatalf("merges overlapped: %d observations", h.mergeOverlap)
-	}
-
-	// The other candidate follows in order.
 	bump(2 * time.Minute)
 	j, err = s.Claim(ctx)
-	if err != nil || j.Claim == "" || j.Issue.ID != otherID {
-		t.Fatalf("the other candidate must re-verify next: %+v %v", j, err)
+	if err != nil || j.Claim == "" || j.Issue.ID != otherID || j.Base == baseAtDispatch {
+		t.Fatalf("the other candidate must re-verify on the moved baseline: %+v %v", j, err)
 	}
 	syn2 := fifoSynth(t, pr.Path, j.Base, j.Head, j.Branch)
 	if err := s.Finish(ctx, j.Claim, p.Result{Status: "ready", Head: syn2,
 		Review: otherResult.Review, Summary: "re-verified", Evidence: "checks passed"}); err != nil {
-		t.Fatalf("the second candidate must re-verify and merge: %v", err)
+		t.Fatalf("the second candidate must re-verify on the new baseline: %v", err)
 	}
-	if len(h.mergeLog) != 2 || h.mergeLog[1].Head != syn2 {
+	if len(h.mergeLog) != 2 || h.mergeLog[1].Head != syn2 || h.mergeLog[1].Branch != branch(otherID) {
 		t.Fatalf("the higher sequence must merge second: %+v", h.mergeLog)
 	}
 	if h.mergeOverlap != 0 {
@@ -239,6 +237,7 @@ func TestConcurrentLaneEntryDistinctSequencesOrderedMerge(t *testing.T) {
 // never overlap. The sequence assignment and the direct merge's lane
 // judgment share one merge-guard hold, so no same-sequence window opens.
 func TestDirectMergeConcurrentParkNoSameSequence(t *testing.T) {
+	t.Parallel()
 	d := t.TempDir()
 	h := newFifoHost(t, d, "1", "2")
 	pr := fifoProject("alpha", h)

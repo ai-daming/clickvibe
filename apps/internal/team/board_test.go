@@ -9,9 +9,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -334,5 +336,179 @@ func TestBoardMCPReadPostQuotesAndPaging(t *testing.T) {
 	sess.mu.Unlock()
 	if res := boardCall(t, sess, 9, "cv_board_read", `{}`); !res.IsError || !strings.Contains(res.Content[0]["text"], "turn ended") {
 		t.Fatal(res)
+	}
+}
+
+func TestBoardAfterHandoff(t *testing.T) {
+	for _, tc := range []struct{ id, action, args string }{
+		{"rev", "changes", `{"summary":"fix","findings":[{"severity":"blocker","title":"missing test"}]}`},
+		{"rev", "approve", `{"summary":"verified"}`},
+		{"lead", "wait", `{}`},
+		{"dev", "done", `{"summary":"delivered"}`},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			var posts []p.BoardRequest
+			sink := &memSink{onBoard: func(r p.BoardRequest) ([]p.Post, error) {
+				if r.Op == "read" {
+					return nil, fmt.Errorf("board offline")
+				}
+				posts = append(posts, r)
+				return []p.Post{{BoardRequest: r}}, nil
+			}}
+			tm, s := boardSession(t, sink, tc.id)
+			tm.job.Base, tm.job.Digest, tm.job.Issue.ID, s.cand = "base", "version", "1", "head"
+			if r := boardCall(t, s, 1, "cv_"+tc.action, tc.args); r.IsError {
+				t.Fatal(r)
+			}
+			first := s.next
+			tm.inbox[tc.id] = []msg{{From: "lead", Text: "next task"}}
+			if r := boardCall(t, s, 2, "cv_board_read", `{}`); !r.IsError || !strings.Contains(r.Content[0]["text"], "board offline") {
+				t.Fatalf("read did not reach the board: %+v", r)
+			}
+			for range 2 {
+				if r := boardCall(t, s, 3, "cv_board_post", `{"message":"thought","quotes":["earlier"]}`); r.IsError {
+					t.Fatal(r)
+				}
+			}
+			if len(posts) != 1 || posts[0].Agent != tc.id || posts[0].Role != s.me.role || !slices.Equal(posts[0].Quotes, []string{"earlier"}) {
+				t.Fatal(posts)
+			}
+			if r := boardCall(t, s, 4, "cv_"+tc.action, tc.args); !r.IsError {
+				t.Fatal("second handoff accepted")
+			}
+			if s.next.Action != tc.action || s.next.recorded != first.recorded || s.next.Summary != first.Summary || s.claimNow() != "" || !slices.Equal(tm.inbox[tc.id], []msg{{From: "lead", Text: "next task"}, {From: "system", Text: "board read failed: board offline. Continue without the board."}}) {
+				t.Fatal("chat changed the decision or consumed follow-up work")
+			}
+			if tc.id == "rev" && (first.recorded == nil || len(sink.reviewRounds) != 1) {
+				t.Fatal("expected exactly one persisted review")
+			}
+		})
+	}
+}
+
+func TestBoardHandoffAndIdleDiscussionFlow(t *testing.T) {
+	repo, bin, dir := parallelFixture(t)
+	job := baseJob(repo)
+	job.Base, job.Board, job.Branch = headSHA(t, repo), true, "clickvibe/board-chat"
+	stage := func(role, script string) []string {
+		return stagedScript(t, bin, filepath.Join(bin, "rounds", role), script)
+	}
+	lead := stage("lead", `1) call cv_assign '{"assignments":[{"id":"api","task":"change"}]}'
+	   call cv_board_post '{"message":"coffee?"}' ;;
+2) call cv_review '{}' ;;`)
+	worker := stage("worker", `1) echo hello > hello.txt
+	   call cv_done '{"summary":"done"}'
+	   call cv_board_read '{}'
+	   call cv_board_post '{"message":"tea"}' ;;
+2) grep -q cv_board_post "$d/in-2.md" || exit 42
+	   call cv_talk '{"to":"review","message":"covered"}'
+	   call cv_board_post '{"message":"also biscuits"}' ;;`)
+	reviewer := stage("reviewer", `1) call cv_talk '{"to":"api","message":"tested?"}'
+	   call cv_approve '{"summary":"verified"}'
+	   call cv_board_post '{"message":"thanks"}' ;;`)
+	sink := &memSink{repo: repo, onBoard: func(r p.BoardRequest) ([]p.Post, error) {
+		if r.Op == "read" {
+			return nil, nil
+		}
+		return []p.Post{{BoardRequest: r}}, nil
+	}}
+	res, err := Run(t.Context(), job, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, MaxWorkers: 1, TimeoutSeconds: 15}, dir, sink)
+	if err != nil || res.Status != "ready" || len(sink.reviewRounds) != 1 || !sink.hasEvent("message", "covered") {
+		t.Fatalf("delivery: %+v %v\n%s", res, err, eventTail(t, sink, 20))
+	}
+	var got []string
+	for _, e := range eventsOfKind(t, sink, "board") {
+		got = append(got, e.Agent+" "+strings.TrimSpace(e.Text))
+	}
+	if !slices.Equal(got, []string{"lead post coffee?", "api read", "api post tea", "api post also biscuits", "review post thanks"}) {
+		t.Fatal(got)
+	}
+}
+
+// Nobody contacts api after delivery. The Lead waits for the independent
+// visit, then gives api real work while its board-only CLI is still live.
+func TestIdleBoardVisitYieldsToWork(t *testing.T) {
+	repo, bin, dir := parallelFixture(t)
+	job := baseJob(repo)
+	job.Base, job.Board, job.Branch = headSHA(t, repo), true, "clickvibe/idle-chat"
+	job.Issue.Body = "private-task-marker"
+	data := filepath.Join(bin, "rounds")
+	lead := stagedScript(t, bin, filepath.Join(data, "lead"), `1) call cv_assign '{"assignments":[{"id":"api","task":"first"}]}' ;;
+2) while ! test -f "$d/../worker/posted"; do sleep 0.05; done
+   call cv_assign '{"assignments":[{"id":"api","task":"real follow-up"}]}' ;;
+3) call cv_review '{}' ;;`)
+	worker := stagedScript(t, bin, filepath.Join(data, "worker"), `1) call cv_done '{"summary":"first done"}' ;;
+2) grep -q cv_board_post "$d/in-2.md" || exit 31
+   if grep -q private-task-marker "$d/in-2.md" || test -e .git; then exit 32; fi
+   tools=$(curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$CLICKVIBE_MCP") || exit 33
+   if echo "$tools" | grep -Eq '"name":"cv_(done|exec|talk|inbox|sync)"'; then exit 34; fi
+   call cv_board_read '{}'
+   call cv_board_post '{"message":"anyone up for tea?"}'
+   touch "$d/posted"
+   sleep 25 ;;
+3) grep -q 'real follow-up' "$d/in-3.md" || exit 35
+   echo hello > hello.txt
+   call cv_done '{"summary":"second done"}' ;;`)
+	reviewer := stagedScript(t, bin, filepath.Join(data, "reviewer"), `1) call cv_approve '{"summary":"verified"}' ;;`)
+	sink := &memSink{repo: repo, onBoard: func(r p.BoardRequest) ([]p.Post, error) {
+		if r.Op == "read" {
+			return nil, nil
+		}
+		return []p.Post{{BoardRequest: r}}, nil
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	res, err := Run(ctx, job, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, MaxWorkers: 1, TimeoutSeconds: 20}, dir, sink, func(tm *team) { tm.boardIdleDelay = 100 * time.Millisecond })
+	if err != nil || res.Status != "ready" || len(eventsOfKind(t, sink, "done")) != 2 || !sink.hasEvent("board", "post anyone up for tea?") || !sink.hasEvent("done", "second done") {
+		t.Fatalf("delivery: %+v %v\n%s", res, err, eventTail(t, sink, 16))
+	}
+}
+
+func TestIdleBoardVisitEligibilityAndFailure(t *testing.T) {
+	sink := &memSink{}
+	tm, _ := boardSession(t, sink, "rev")
+	tm.dir = t.TempDir()
+	tm.wctx = t.Context()
+	tm.sem = make(chan struct{}, 1)
+	tm.busy = map[string]bool{}
+	m := tm.members["dev"]
+	m.argv = []string{"/usr/bin/false"}
+	now := time.Now()
+	m.idleSince = now
+	checkQuiet := func(before time.Time) {
+		t.Helper()
+		tm.visitIdleBoard(before)
+		if got := eventsOfKind(t, sink, "model_in"); len(got) != 0 {
+			t.Fatalf("unexpected model launch: %+v", got)
+		}
+	}
+	checkQuiet(now.Add(-time.Second))
+	tm.job.Board = false
+	checkQuiet(now)
+	tm.job.Board = true
+	tm.busy[m.id] = true
+	checkQuiet(now)
+	delete(tm.busy, m.id)
+	m.stopped = true
+	checkQuiet(now)
+	m.stopped = false
+	tm.inbox[m.id] = []msg{{From: "lead", Text: "pending"}}
+	checkQuiet(now)
+	delete(tm.inbox, m.id)
+	tm.budget.pause(now)
+	checkQuiet(now)
+	tm.budget.resume(now)
+	tm.active = 1
+	checkQuiet(now)
+	tm.active = 0
+	m.prof = &specialist{def: p.Specialist{Tools: []string{"cv_board_read"}}}
+	checkQuiet(now)
+	m.prof = nil
+	m.idleSince = now
+	tm.visitIdleBoard(now)
+	tm.visitIdleBoard(now.Add(time.Hour))
+	if len(eventsOfKind(t, sink, "model_in")) != 1 || !sink.hasEvent("note", "idle board visit") ||
+		tm.extWait != nil || tm.firstLogErr() != nil || tm.active != 0 || len(tm.inbox[m.id]) != 0 || len(tm.res) != 0 {
+		t.Fatalf("failed visit looped or affected delivery: %v", sink.kinds())
 	}
 }

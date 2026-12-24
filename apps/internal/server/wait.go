@@ -20,7 +20,9 @@ package server
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -45,12 +47,17 @@ const (
 // record carries no claim, no credential and no candidate-secret — only
 // what a query about "why is this waiting" needs.
 type extWait struct {
-	Kind          string    `json:"kind"` // checks, merge, publish, review, remote, claim, queue, model
-	Reason        string    `json:"reason,omitempty"`
-	Count         int       `json:"count"`
-	First         time.Time `json:"first"`
-	Next          time.Time `json:"next"`
-	ExplicitUntil time.Time `json:"explicit_until,omitempty"`
+	Kind          string      `json:"kind"`            // checks, merge, publish, review, remote, claim, queue, model
+	Stage         p.WaitStage `json:"stage,omitempty"` // Runner failure stage, independent of the Server's schedule kind
+	Reason        string      `json:"reason,omitempty"`
+	Count         int         `json:"count"`
+	First         time.Time   `json:"first"`
+	Next          time.Time   `json:"next"`
+	ExplicitUntil time.Time   `json:"explicit_until,omitempty"`
+	// HandoffLimited records that the handoff lookup did not establish
+	// eligibility. The release uses its saved detail even after reloading
+	// the decision. Fresh reads use current issue facts instead.
+	HandoffLimited bool `json:"handoff_limited,omitempty"`
 	// Rewrite is the one write-related fact a chain may carry, and only an
 	// observed failure can set it: the step's external write provably never
 	// issued (its own pre-write read failed transiently), so the due pass
@@ -90,6 +97,19 @@ func (w *extWait) isCI() bool {
 	return w.Kind == "checks" && !w.Fault
 }
 
+func resultWaitFailure(r p.Result) p.WaitFailure {
+	if r.Wait == nil {
+		return p.WaitFailure{Reason: r.Summary}
+	}
+	failure := *r.Wait
+	switch failure.Stage {
+	case p.WaitStageModelService, p.WaitStageProjectStateRead:
+	default:
+		failure.Stage = "unknown"
+	}
+	return failure
+}
+
 // waitBackoff is the delay before retry number n. Every first retry waits
 // the base delay — the failure was just observed live, so even the
 // hosted-CI wait never re-drives in the same breath — and each further
@@ -112,44 +132,129 @@ func waitBackoff(n int, kind string) time.Duration {
 	return d
 }
 
-// tailWithin collapses and redacts s to the reason's budget: the tail
-// stays, because a long failure log carries its real root cause at the
-// very end.
+// tailWithin fits a sanitized diagnostic to the remaining display budget.
 func tailWithin(s string, budget int) string {
+	if budget <= 0 {
+		return ""
+	}
 	if r := []rune(s); len(r) > budget {
-		return "…" + string(r[len(r)-budget:])
+		return "…" + string(r[len(r)-budget+1:])
 	}
 	return s
 }
 
 // waitLine renders the queryable wait state for one user-facing line: why,
-// which attempt, and that no human action is needed. It embeds no clock
-// time: a bare time string formatted in the host's timezone reads as the
-// user's local time and has misled East-eight-zone users by eight hours.
-// The absolute next retry moment is carried structurally on Item.WaitNext
-// and rendered by Reply in the display zone. The line is composed inside
-// the diagnostic budget, so the Item rendering never cuts the tail cause a
-// second time.
+// which attempt, and that no human action is needed. The saved detail
+// omits the clock time, which travels on Item.WaitNext.
 func waitLine(w *extWait) string {
-	head := "外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 " + strconv.Itoa(w.Count) + " 次）："
-	if w.isCI() {
-		head = "正在等待 CI 检查完成，通过后自动合入，无需人工介入（已查询 " + strconv.Itoa(w.Count) + " 次）："
-		if w.Approval {
-			head = "正在等待 CI 检查完成，通过后将进入人工审批，无需人工介入（已查询 " + strconv.Itoa(w.Count) + " 次）："
+	return renderWaitLine(w, false)
+}
+
+func renderWaitLine(w *extWait, showNext bool) string {
+	var next string
+	if showNext && !w.Next.IsZero() {
+		next = w.Next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00")
+	}
+	if !w.isCI() {
+		head := fmt.Sprintf("外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 %d 次）：", w.Count)
+		line := composeWaitLine(w, head, waitCause(w), "")
+		if next != "" {
+			line += "\n将于 " + next + " 自动重试。"
+		}
+		return line
+	}
+	after := "通过后自动合入"
+	if w.Approval {
+		after = "通过后将进入人工审批"
+	}
+	polls := fmt.Sprintf("已查询 %d 次", w.Count)
+	if next != "" {
+		polls += "，将于 " + next + " 自动查询状态"
+	}
+	head := "正在等待 CI 检查完成，" + after + "，无需人工介入（" + polls + "）："
+	return composeWaitLine(w, head, waitCause(w), "")
+}
+
+func waitStageLabel(stage p.WaitStage) string {
+	switch stage {
+	case p.WaitStageModelService:
+		return "模型调用阶段"
+	case p.WaitStageProjectStateRead:
+		return "项目状态读取阶段"
+	case "":
+		return ""
+	default:
+		return "执行中断阶段"
+	}
+}
+
+func composeWaitLine(w *extWait, head, reason, tail string) string {
+	if stage := waitStageLabel(w.Stage); stage != "" {
+		head += stage + "："
+	}
+	budget := waitBudget - len([]rune(head)) - len([]rune(tail))
+	if isLegacyRunnerWait(w) {
+		return head + fitLegacyWaitDiagnostic(reason, budget) + tail
+	}
+	return head + tailWithin(reason, budget) + tail
+}
+
+func waitCause(w *extWait) string {
+	// Runner diagnostics identify the interrupted work. Summarize only
+	// Server-originated waits, whose kind already describes their step.
+	if w.Kind != "model" {
+		if brief := p.TransientSummary(w.Reason); brief != "" {
+			return brief
 		}
 	}
-	// The cause the user reads is the short Chinese summary when the stored
-	// redacted diagnostic matches a common transient wording — a long raw
-	// English error beside an automatic-retry sentence reads as a request
-	// for manual action. An unmatched cause keeps the stored diagnostic
-	// verbatim. The raw reason stays untouched in the persisted wait record
-	// and in the auditDelivery lines; only this display projection is
-	// summarized.
-	cause := p.TransientSummary(w.Reason)
-	if cause == "" {
-		cause = tailWithin(w.Reason, waitBudget-len([]rune(head)))
+	return w.Reason
+}
+
+// waitAdmissionLine explains why the issue cannot be claimed when the
+// persisted backoff falls due while retaining the original failure cause.
+func waitAdmissionLine(w *extWait, why string) string {
+	head := "已记录自动退避，但当前" + why + "，不符合领取条件，退避到期不会自动重新领取："
+	tail := "当前限制解除且其他领取条件满足后，以实际领取结果为准。"
+	return composeWaitLine(w, head, waitCause(w), tail)
+}
+
+func waitNeedsClaim(d *decision) bool {
+	return d.Hold == "" && (d.Delivery == nil || d.Delivery.Pending == "")
+}
+
+// waitUnknownEligibilityLine renders the handoff wait whose eligibility
+// read itself failed (#793): the uncertainty leads — before the cause — so
+// the line never reads as a confirmed exclusion or a guaranteed recovery;
+// the due retry is stated as subject to the actual claim result. The cause
+// keeps its redacted tail within the budget, so a long diagnostic never
+// pushes the line past it nor loses its root cause.
+func waitUnknownEligibilityLine(w *extWait) string {
+	head := "外部服务暂时不可用，已自动退避（第 " + strconv.Itoa(w.Count) + " 次）；领取资格暂时无法确认，到期重试以实际领取结果为准："
+	return composeWaitLine(w, head, waitCause(w), "")
+}
+
+// waitEligibilityDetail renders the handoff wait line together with the
+// issue's current admission fact. A fresh read decides; a failed read
+// stays unknown — never a confirmed exclusion, never a guaranteed
+// recovery. The whole line stays within the wait budget.
+func waitEligibilityDetail(pr p.Project, fresh p.Issue, w *extWait, lookupErr error) string {
+	if lookupErr == nil {
+		if fresh.Closed {
+			return composeWaitLine(w, "工单已关闭，不会自动重新领取：", waitCause(w), "")
+		}
+		if v := exclusionLabel(fresh); v != "" {
+			return waitAdmissionLine(w, "已带排除标签 "+v)
+		}
+		if pr.RequiredLabel != "" && !hasRequiredLabel(pr, fresh) {
+			return waitAdmissionLine(w, "缺少所需标签 "+pr.RequiredLabel)
+		}
+		if len(fresh.OpenBlockers) != 0 {
+			refs := tailWithin(p.Diagnostic(strings.Join(fresh.OpenBlockers, "、")), waitBudget/4)
+			return waitAdmissionLine(w, "有未解除的原生阻塞工单 "+refs)
+		}
+		return waitLine(w)
 	}
-	return head + cause
+	return waitUnknownEligibilityLine(w)
 }
 
 // writeProof says what one observed failure proves about the interrupted
@@ -173,25 +278,61 @@ func (s *Server) armWait(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 	// Every arm through here is a transient external failure of the
 	// interrupted step; a checks kind it produces is a fault, never a
 	// genuine pending verdict.
-	return s.armWaitUntil(ctx, pr, i, d, kind, reason, proof, time.Time{}, kind == "checks", false)
+	return s.armWaitUntil(ctx, pr, i, d, kind, p.WaitFailure{Reason: reason}, proof, time.Time{}, kind == "checks", false)
 }
 
 // armCIWait arms the one genuine hosted-CI wait: the merge gate's own
 // pre-merge read served a pending verdict, the merge was never issued, and
 // the backoff only re-reads the gate.
 func (s *Server) armCIWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, reason string) error {
-	return s.armWaitUntil(ctx, pr, i, d, "checks", reason, proofPreWrite, time.Time{}, false, false)
+	return s.armWaitUntil(ctx, pr, i, d, "checks", p.WaitFailure{Reason: reason}, proofPreWrite, time.Time{}, false, false)
 }
 
 // armCIApprovalWait arms the pre-approval hosted-CI wait of a manual
 // candidate: the same schedule and kind, but the user-facing line names
 // the approval that follows the pass instead of the automatic merge.
 func (s *Server) armCIApprovalWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, reason string) error {
-	return s.armWaitUntil(ctx, pr, i, d, "checks", reason, proofUnknown, time.Time{}, false, true)
+	return s.armWaitUntil(ctx, pr, i, d, "checks", p.WaitFailure{Reason: reason}, proofUnknown, time.Time{}, false, true)
 }
 
-func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind, reason string, proof writeProof, retryAt time.Time, fault, approval bool) error {
+// annotateWaitEligibility re-renders an armed wait's detail against the
+// issue's current admission and records the eligibility check in the
+// delivery audit (#793). The schedule the backoff armed stays untouched —
+// only the user-facing explanation tracks the current admission.
+func (s *Server) annotateWaitEligibility(ctx context.Context, pr p.Project, i p.Issue, d *decision, fresh p.Issue, gerr error) error {
+	detail := waitEligibilityDetail(pr, fresh, d.Wait, gerr)
+	if gerr != nil {
+		s.auditDelivery(pr, i, d, d.Wait.Kind, attemptWaiting, "领取资格暂时无法确认，按未知处理，不误报排除也不保证恢复："+p.Diagnostic(gerr.Error()))
+	} else {
+		s.auditDelivery(pr, i, d, d.Wait.Kind, attemptWaiting, "当前不符合领取条件，退避到期不会自动重新领取："+p.Diagnostic(detail))
+	}
+	d.Wait.HandoffLimited = true
+	d.Detail = detail
+	return d.save(ctx, pr, i.ID)
+}
+
+// releaseItem renders the release announcement's item from the claim-time
+// issue copy (#793). The copy is stale — labels may have moved since the
+// claim — so this render cannot re-derive the admission the way a fresh
+// Item or list read does. A wait whose persisted detail the handoff
+// annotated (a confirmed block or a failed eligibility read) keeps
+// that honest wording and carries no due-retry schedule; any other armed
+// wait re-renders the automatic line the schedule backs.
+func (s *Server) releaseItem(n string, i p.Issue, d *decision) p.Item {
+	it := s.item(n, i, *d)
+	if autoWaiting(d) && d.Wait.HandoffLimited {
+		it.Status = "blocked"
+		it.Detail = d.Detail
+		it.WaitKind, it.WaitNext, it.WaitText = "", nil, ""
+	}
+	return it
+}
+
+func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *decision, kind string, failure p.WaitFailure, proof writeProof, retryAt time.Time, fault, approval bool) error {
 	now := s.now().UTC()
+	// Arming a wait ends the executing round: fold the live/expired lease's
+	// elapsed time into the same persisted wait transition.
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), now)
 	w := d.Wait
 	switch {
 	case w == nil, w.Progress:
@@ -208,7 +349,15 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 		w.Approval = true
 	}
 	w.Progress = false
-	w.Kind, w.Reason = kind, reason
+	w.Kind, w.Stage = kind, failure.Stage
+	reason := failure.Reason
+	if isLegacyRunnerWait(w) {
+		reason = fitLegacyWaitDiagnostic(reason, waitBudget)
+	} else {
+		reason = p.DiagnosticTail(claimKeyPattern.ReplaceAllString(reason, "[redacted]"))
+	}
+	w.Reason = reason
+	w.HandoffLimited = false
 	w.Fault = fault
 	limit := maxWaitCount
 	if w.isCI() {
@@ -233,20 +382,22 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 		w.ExplicitUntil = next
 		d.Wait = w
 		d.Detail = waitLine(w)
-		s.auditDelivery(pr, i, d, kind, attemptWaiting, "第 "+strconv.Itoa(w.Count)+" 次等待，将于 "+next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00")+" 继续："+reason)
+		head := "第 " + strconv.Itoa(w.Count) + " 次等待，将于 " + next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00") + " 重试："
+		s.auditDelivery(pr, i, d, kind, attemptWaiting, composeWaitLine(w, head, reason, ""))
 		return d.save(ctx, pr, i.ID)
 	}
 	w.ExplicitUntil = time.Time{}
 	w.Next = now.Add(waitBackoff(w.Count, kind))
 	d.Wait = w
 	d.Detail = waitLine(w)
+	head := "第 " + strconv.Itoa(w.Count) + " 次自动退避，将于 " + w.Next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00") + " 重试："
 	switch proof {
 	case proofPreWrite:
-		reason = "前置读取失败，写入未发出：" + reason
+		head += "前置读取失败，写入未发出："
 	case proofWritten:
-		reason = "写入已发出，回执未确认：" + reason
+		head += "写入已发出，回执未确认："
 	}
-	s.auditDelivery(pr, i, d, kind, attemptWaiting, "第 "+strconv.Itoa(w.Count)+" 次自动退避，将于 "+w.Next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00")+" 重试："+reason)
+	s.auditDelivery(pr, i, d, kind, attemptWaiting, composeWaitLine(w, head, reason, ""))
 	return d.save(ctx, pr, i.ID)
 }
 
@@ -259,11 +410,69 @@ func explicitWaitSpent(d *decision, now time.Time) bool {
 		now.Sub(w.First) > maxExplicitWaitWindow+time.Minute
 }
 
-// pauseWait converts an exhausted wait into the graceful stop: the lane
-// position is released (the queue and the Runner slots run on), the issue
-// holds for a human, and the delivery receipts stay recorded — the resume
-// re-enters the chain from them, never rewriting a write that the reads
-// show as done.
+// Older Runners supplied a combined summary. Only their records need
+// this compatibility cleanup before using it as a display cause.
+var legacyWaitPromises = strings.NewReplacer(
+	"；系统将按退避计划到时重新检查；若届时仍符合领取条件将自动继续，无需人工介入。", "",
+	"；系统将按退避计划自动重新领取并继续，无需人工介入。", "",
+)
+
+// Old Runner summaries have a separate provider hint before the cause.
+// Persisted reasons and pause details may already have collapsed newlines.
+var legacyRecoveryHint = regexp.MustCompile(`(?:^…?|\s+)预计恢复时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\s+原因：`)
+
+func legacyWaitDiagnostic(text string) string {
+	text = legacyRecoveryHint.ReplaceAllString(legacyWaitPromises.Replace(text), " 原因：")
+	// A historical tail cut may start partway through the old promise.
+	// Drop that fragment at the cause boundary when the stage is gone.
+	if strings.HasPrefix(text, "…") {
+		if intro, cause, ok := strings.Cut(text, "原因："); ok && strings.HasSuffix(strings.TrimSpace(intro), "无需人工介入。") {
+			return "…原因：" + cause
+		}
+	}
+	return text
+}
+
+func isLegacyRunnerWait(w *extWait) bool {
+	return w != nil && w.Kind == "model" && w.Stage == ""
+}
+
+// Older summaries put the stage before the provider output and the saved
+// progress after it. Reserve space for the available stage before taking
+// the redacted tail, both when saving and when fitting a display line.
+func fitLegacyWaitDiagnostic(reason string, budget int) string {
+	reason = claimKeyPattern.ReplaceAllString(legacyWaitDiagnostic(reason), "[redacted]")
+	for _, stage := range []string{"模型服务暂时不可用", "项目外部状态读取暂时失败"} {
+		if body, ok := strings.CutPrefix(reason, stage); ok {
+			prefix := stage + "："
+			remaining := budget - len([]rune(prefix))
+			if remaining > 0 {
+				body = strings.TrimPrefix(body, "，本次执行已自动暂停")
+				body = strings.TrimLeft(body, "：。；， \n\t")
+				return prefix + tailWithin(p.DiagnosticTail(body), remaining)
+			}
+			break
+		}
+	}
+	return tailWithin(p.DiagnosticTail(reason), budget)
+}
+
+func manualWaitPauseLine(w *extWait, note string) string {
+	head := "已人工暂停自动等待："
+	if w.isCI() {
+		head += "托管 CI 检查："
+	}
+	tail := "。可通过恢复入口继续，或取消任务。"
+	if note = p.DiagnosticTail(note); note != "" {
+		// Leave room for the cause when the operator also supplied a
+		// long note. The original action remains in the action audit.
+		tail = "。暂停备注：" + tailWithin(note, waitBudget/2) + tail
+	}
+	return composeWaitLine(w, head, w.Reason, tail)
+}
+
+// pauseWait releases an exhausted wait's lane position and keeps the
+// delivery receipts for verification on resume.
 func (s *Server) pauseWait(ctx context.Context, pr p.Project, i p.Issue, d *decision, w *extWait) error {
 	if x := d.Delivery; x != nil && x.Pending != "merge" && x.Pending != "close" && x.Pending != "review" && x.Pending != "publish" && x.Pending != "gate" {
 		// No write is in flight: the marker returns to its pre-write value
@@ -280,16 +489,17 @@ func (s *Server) pauseWait(ctx context.Context, pr p.Project, i p.Issue, d *deci
 	d.Wait = w
 	d.Hold = "paused"
 	head := fmt.Sprintf("自动等待 %d 次后仍未恢复，已暂停等待人工处理：", w.Count)
-	tail := "可通过恢复入口继续（系统会先核对实际远端状态再继续交付链，不重复已完成的写入），或取消任务。"
-	d.Detail = head + tailWithin(w.Reason, waitBudget-len([]rune(head))-len([]rune(tail))) + tail
+	tail := "。可通过恢复入口继续（系统会先核对实际远端状态再继续交付链，不重复已完成的写入），或取消任务。"
+	d.Detail = composeWaitLine(w, head, w.Reason, tail)
 	s.auditDelivery(pr, i, d, w.Kind, attemptPaused, d.Detail)
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	return d.save(ctx, pr, i.ID)
 }
 
 // waiting reports whether the decision's persisted backoff still holds at
 // this moment.
 func waiting(d *decision, now time.Time) bool {
-	return d.Wait != nil && now.Before(d.Wait.Next)
+	return autoWaiting(d) && now.Before(d.Wait.Next)
 }
 
 // autoWaiting reports whether the decision carries an automatic wait that

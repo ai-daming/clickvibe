@@ -38,6 +38,7 @@ type usageEntry struct {
 type launchRef struct {
 	digest         string
 	evidence       string
+	eventID        string
 	sum            p.JournalSummary
 	project, issue string
 }
@@ -128,64 +129,30 @@ func (s *Server) collectTeamUsage(ctx context.Context) ([]usageEntry, []p.LogGap
 		gaps = append(gaps, p.LogGap{Scope: "journal", Reason: Safe(err)})
 		return out, gaps
 	}
-	// One launch, one record: the newest summary per launch identity wins,
-	// so a retransmission with identical or refreshed files never doubles
-	// a missing count. Facts themselves still go through usage.Merge.
-	launches := map[string]launchRef{}
-	order := []string{}
+	// Each project issue's events go through the same underlying per-issue
+	// reader the issue list uses (#832), grouped by the event's own archived
+	// scope so cross-project issues with the same number stay separate. The
+	// entries stay undeduplicated here: the aggregate query filters first
+	// and deduplicates once across both sources, so a request re-reported
+	// by another launch keeps the record its filter selects.
+	type scopeKey struct{ project, issue string }
+	groups := map[scopeKey][]p.Event{}
+	order := []scopeKey{}
 	for i := range es {
 		e := es[i]
-		if e.Project == "" || e.Issue == "" || e.Text == "" {
+		if e.Project == "" || e.Issue == "" {
 			continue
 		}
-		var sum p.JournalSummary
-		if json.Unmarshal([]byte(e.Text), &sum) != nil {
-			gaps = append(gaps, p.LogGap{Scope: "journal:" + e.ID, Reason: "unparseable journal summary"})
-			continue
+		k := scopeKey{e.Project, e.Issue}
+		if _, seen := groups[k]; !seen {
+			order = append(order, k)
 		}
-		digest, evidence := "", ""
-		for _, f := range sum.Files {
-			if f.Rel == p.JournalUsageName && f.Digest != "" {
-				digest = f.Digest
-			}
-			if f.Rel == legacyEvidenceName && f.Digest != "" {
-				evidence = f.Digest
-			}
-		}
-		id := strings.Join([]string{sum.Session, sum.Member, sum.Role,
-			strconv.Itoa(sum.Delegation), strconv.Itoa(sum.Launch),
-			strconv.Itoa(sum.Attempt), sum.Instance}, "\x1f")
-		if _, seen := launches[id]; !seen {
-			order = append(order, id)
-		}
-		launches[id] = launchRef{digest: digest, evidence: evidence, sum: sum, project: e.Project, issue: e.Issue}
+		groups[k] = append(groups[k], e)
 	}
-	for _, id := range order {
-		if err := ctx.Err(); err != nil {
-			return out, gaps
-		}
-		l := launches[id]
-		if l.digest == "" {
-			// A launch archived before the usage pass cites only its
-			// evidence.json. Its request count is still provable there:
-			// recover the facts from the archived original instead of
-			// silently dropping the launch's missing reports. Producer
-			// spools (lifecycle, message, tool, check, scene) are not CLI
-			// launches and never carry either file; they stay out without
-			// a gap.
-			if l.sum.Kind != "" {
-				continue
-			}
-			if l.evidence == "" {
-				gaps = append(gaps, p.LogGap{Scope: "journal:" + id,
-					Reason: "launch cites no usage record and no evidence; its request count is unprovable",
-					From:   l.sum.StartedAt, To: l.sum.EndedAt})
-				continue
-			}
-			s.readLaunchUsage(ctx, l, &out, &gaps, l.evidence, legacyJournalUsage)
-			continue
-		}
-		s.readLaunchUsage(ctx, l, &out, &gaps, l.digest, decodeJournalUsage)
+	for _, k := range order {
+		entries, _, g := s.readTeamLaunches(ctx, groups[k], k.project, k.issue)
+		out = append(out, entries...)
+		gaps = append(gaps, g...)
 	}
 	return out, gaps
 }
@@ -202,10 +169,10 @@ func decodeJournalUsage(body []byte) (p.JournalUsage, error) {
 // read or decode failure becomes a gap naming the launch scope and the
 // launch's own proven time range (unknown boundaries stay empty); the rest
 // of the archive stays queryable.
-func (s *Server) readLaunchUsage(ctx context.Context, l launchRef, out *[]usageEntry, gaps *[]p.LogGap, digest string, decode func([]byte) (p.JournalUsage, error)) {
-	id := strings.Join([]string{l.sum.Session, l.sum.Member, l.sum.Role,
-		strconv.Itoa(l.sum.Delegation), strconv.Itoa(l.sum.Launch),
-		strconv.Itoa(l.sum.Attempt), l.sum.Instance}, "\x1f")
+func (s *Server) readLaunchUsage(ctx context.Context, l launchRef, out *[]usageEntry, gaps *[]p.LogGap, digest string, decode func([]byte) (p.JournalUsage, error), rel string) {
+	// The id is the launch's stable identity (launchIdentity), shared with
+	// the per-issue reader (#832).
+	id := launchIdentity(l.sum)
 	window := func() p.LogGap {
 		return p.LogGap{Scope: "journal:" + id, From: l.sum.StartedAt, To: l.sum.EndedAt}
 	}
@@ -231,7 +198,14 @@ func (s *Server) readLaunchUsage(ctx context.Context, l launchRef, out *[]usageE
 		*gaps = append(*gaps, g)
 		return
 	}
-	*out = append(*out, teamUsageEntries(l.sum, l.project, l.issue, ju)...)
+	entries := teamUsageEntries(l.sum, l.project, l.issue, ju)
+	for i := range entries {
+		entries[i].RecordEventID = l.eventID
+		entries[i].RecordDigest = digest
+		entries[i].RecordRel = rel
+		entries[i].RecordAttempt = l.sum.Attempt
+	}
+	*out = append(*out, entries...)
 }
 
 // teamUsageEntries turns one launch's usage record into per-request entries
@@ -289,6 +263,7 @@ func (s *Server) intakeUsageEntries(r p.IntakeRecord) []usageEntry {
 			RecordKind:         r.Kind,
 			CallKind:           call.Kind,
 			RecordTime:         r.Time,
+			RecordAttempt:      call.Attempt,
 			Issue:              call.Issue,
 		},
 	}
@@ -297,6 +272,7 @@ func (s *Server) intakeUsageEntries(r p.IntakeRecord) []usageEntry {
 		for _, f := range call.Facts {
 			e := base
 			e.Fact = f
+			e.RecordDigest, e.RecordRel = intakeNativeOriginal(call, f.File)
 			out = append(out, e)
 		}
 		return out
@@ -318,6 +294,22 @@ func (s *Server) intakeUsageEntries(r p.IntakeRecord) []usageEntry {
 	return out
 }
 
+// intakeNativeOriginal resolves the archived native-session original a
+// fact cites inside the same call: the exact call.Native entry whose rel
+// names that file. A legacy call or a fact without a matching recorded
+// entry stays unproven (empty), never guessed from sibling files.
+func intakeNativeOriginal(call *p.IntakeCall, file string) (digest, rel string) {
+	if call == nil || file == "" {
+		return "", ""
+	}
+	for _, en := range call.Native {
+		if strings.TrimPrefix(en.Rel, "native/") == file && p.ValidIntakeDigest(en.Digest) {
+			return en.Digest, en.Rel
+		}
+	}
+	return "", ""
+}
+
 // UsageQuery serves the aggregate-and-drill read over the archived facts.
 // Requests are deduplicated by usage.Key before any sum (replay, repeated
 // sync and dual observation channels never double count), bucketed by the
@@ -329,8 +321,7 @@ func (s *Server) UsageQuery(ctx context.Context, q p.UsageQuery) (p.UsageReport,
 	if err := q.Validate(); err != nil {
 		return p.UsageReport{}, fmt.Errorf("%w: %v", p.ErrUsageQuery, err)
 	}
-	loc, err := q.Location()
-	if err != nil {
+	if _, err := q.Location(); err != nil {
 		return p.UsageReport{}, fmt.Errorf("%w: %v", p.ErrUsageQuery, err)
 	}
 	if err := ctx.Err(); err != nil {
@@ -339,54 +330,7 @@ func (s *Server) UsageQuery(ctx context.Context, q p.UsageQuery) (p.UsageReport,
 	entries, gaps := s.collectUsage(ctx)
 	entries = filterUsage(entries, q)
 	deduped := dedupeUsage(entries)
-
-	report := p.UsageReport{
-		Generated: s.now().UTC().Format(time.RFC3339Nano),
-		TimeZone:  q.TimeZone,
-		Rows:      []p.UsageRow{},
-		Gaps:      gaps,
-	}
-	if report.TimeZone == "" {
-		report.TimeZone = "UTC"
-	}
-	rows := map[string]*p.UsageRow{}
-	order := []string{}
-	for _, e := range deduped {
-		date := usageDay(e.Fact.OccurredAt, loc)
-		if q.Date != "" && date != q.Date {
-			continue
-		}
-		e.Date = date
-		key := entryRowKey(date, e)
-		row, ok := rows[key]
-		if !ok {
-			row = &p.UsageRow{
-				Date:     date,
-				Project:  e.Project,
-				Issue:    e.Issue,
-				Channel:  e.Channel,
-				Role:     e.Role,
-				Agent:    e.Agent,
-				Device:   e.Device,
-				CLI:      e.CLI,
-				Provider: e.Fact.Provider,
-				Model:    e.Fact.Model,
-			}
-			rows[key] = row
-			order = append(order, key)
-		}
-		addUsageToRow(row, e.Fact)
-	}
-	for _, k := range order {
-		report.Rows = append(report.Rows, *rows[k])
-	}
-	sortUsageRows(report.Rows)
-
-	details := sortedUsageDetails(deduped, loc)
-	if q.Limit > 0 && len(details) > q.Limit {
-		details = details[:q.Limit]
-	}
-	report.Details = details
+	report := buildUsageReport(deduped, gaps, q, s.now().UTC().Format(time.RFC3339Nano))
 	return report, nil
 }
 
@@ -400,6 +344,11 @@ func filterUsage(in []usageEntry, q p.UsageQuery) []usageEntry {
 			continue
 		}
 		if q.Issue != "" && e.Issue != q.Issue {
+			continue
+		}
+		// A session names a Team launch; an Intake record key that happens
+		// to equal it is a different namespace and must not match.
+		if q.Session != "" && (e.RecordChannel != "team" || e.RecordKey != q.Session) {
 			continue
 		}
 		if q.Channel != "" && e.Channel != q.Channel {
@@ -623,6 +572,7 @@ func (s *Server) serveUsage(w http.ResponseWriter, r *http.Request) {
 		Issue:        v.Get("issue"),
 		Channel:      v.Get("channel"),
 		Conversation: v.Get("conversation"),
+		Session:      v.Get("session"),
 		Role:         v.Get("role"),
 		Agent:        v.Get("agent"),
 		Device:       v.Get("device"),

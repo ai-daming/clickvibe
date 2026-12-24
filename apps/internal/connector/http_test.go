@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/buildinfo"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -103,8 +104,8 @@ func TestConsoleServed(t *testing.T) {
 	if res.StatusCode != 200 {
 		t.Fatalf("status %d", res.StatusCode)
 	}
-	if !strings.Contains(string(body), "ClickVibe 控制台") {
-		t.Fatal("console title missing")
+	if !strings.Contains(string(body), "ClickVibe") || !strings.Contains(string(body), `id="root"`) {
+		t.Fatal("web console app shell missing")
 	}
 	if ct := res.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
 		t.Fatalf("content type %q", ct)
@@ -530,6 +531,36 @@ func TestConfirmReuseDuplicate(t *testing.T) {
 	}
 	if createCalls != 0 {
 		t.Fatalf("reuse must not create, got %d creates", createCalls)
+	}
+}
+
+func TestProjectsRoundTimeout(t *testing.T) {
+	for _, tc := range []struct{ seconds, wantMS int }{{780, 790000}, {0, 220000}} {
+		cfg := testConfig(t, "ok")
+		cfg.Intake.Timeout = tc.seconds
+		h, err := New(newMockDesk(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(h)
+		t.Cleanup(srv.Close)
+		_, raw := newClient(t, srv).do("GET", "/api/projects", "", "", "alice")
+		var out struct {
+			RoundTimeoutMS int `json:"round_timeout_ms"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil || out.RoundTimeoutMS != tc.wantMS {
+			t.Errorf("intake timeout %ds: want round_timeout_ms=%d, got %s", tc.seconds, tc.wantMS, raw)
+		}
+	}
+}
+
+func TestProjectsConsoleVersion(t *testing.T) {
+	res, raw := newClient(t, newTestServer(t, nil, "")).do("GET", "/api/projects", "", "", "alice")
+	var out struct {
+		Version string `json:"version"`
+	}
+	if res.StatusCode != http.StatusOK || json.Unmarshal(raw, &out) != nil || out.Version != buildinfo.Version {
+		t.Fatalf("console version %q, want %q", out.Version, buildinfo.Version)
 	}
 }
 

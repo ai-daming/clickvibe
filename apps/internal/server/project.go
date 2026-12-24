@@ -84,6 +84,9 @@ type decision struct {
 	Spec       string    `json:"spec,omitempty"`
 	SpecDigest string    `json:"spec_digest,omitempty"`
 	Delivery   *delivery `json:"delivery,omitempty"`
+	// HumanApprovals survives replacement of the candidate and queue slot.
+	// Each entry records a distinct, directly approved protected change.
+	HumanApprovals []humanApproval `json:"human_approvals,omitempty"`
 	// Handoff is the previous delivery round's verifiable context, handed to
 	// the next claim's Job. It informs the next Lead and Reviewer; it never
 	// authorizes anything.
@@ -121,13 +124,27 @@ type decision struct {
 	// conclusion recorded while a run was live plus every delivered round's
 	// review. Each entry binds its program-assigned round, reviewer identity,
 	// guidance version and the exact versions it judged. It informs
-	// independent judgment and finding tracking across claims; it never
-	// authorizes anything, so an interrupted or expired execution cannot
-	// turn history into an approval.
-	Rounds []p.Review `json:"rounds,omitempty"`
+	// independent judgment and finding tracking across claims. Resuming
+	// an interrupted delivery also requires its archived ready evidence.
+	Rounds []p.Review    `json:"rounds,omitempty"`
+	Ready  *readyReceipt `json:"ready_receipt,omitempty"`
 	// Proposal is the open body correction awaiting the original proposer's
 	// explicit decision. See body.go for the state machine.
 	Proposal *proposal `json:"proposal,omitempty"`
+	// RunSeconds is the issue's settled actually-executing time across all
+	// run rounds: Team rounds count from the start event (not claim), stop
+	// while a Lead question is open and resume on its answer; merge-queue
+	// verification counts from its mechanical dispatch lease. Waiting for
+	// dependencies, pauses, approvals, answers and queue positions accrue
+	// nothing. It is written only at round boundaries through the decision's
+	// atomic CAS save (never heartbeats or ticks); legacy records without the
+	// field read as 0, and a negative value clamps to 0.
+	RunSeconds int `json:"run_seconds,omitempty"`
+	// RunSettled names the lease round token already folded into RunSeconds.
+	// It makes settlement retries, expired-lease recovery and a crash between
+	// the decision save and lease removal idempotent, so a round is counted
+	// at most once.
+	RunSettled string `json:"run_settled,omitempty"`
 	// FinishNotice is the stable notification identifier of the terminal
 	// completion notice still owed to the bound sessions: it persists inside
 	// the decision the moment the terminal state saves, so the crash window
@@ -168,6 +185,11 @@ func policy(pr p.Project) string {
 type delivery struct {
 	// Destination of the original approval if checks finish asynchronously.
 	ApprovalMessage string `json:",omitempty"`
+	// ApprovalReason explains why the verified candidate needs fresh human approval.
+	ApprovalReason string `json:",omitempty"`
+	// ApprovalContext is the display snapshot for this delivery's head and baseline.
+	ApprovalContext *p.ApprovalContext `json:",omitempty"`
+	Rework          bool               `json:",omitempty"`
 
 	// Issue is the issue this delivery belongs to. The decision ref is
 	// keyed by a one-way hash, so a scanned record maps back to its issue
@@ -183,10 +205,27 @@ type delivery struct {
 	Spec       string
 	Pending    string
 	Authorized bool
+	// PriorPR is the remote PR verified before publication. It carries PR
+	// identity if a refused publish parks the candidate for re-verification.
+	// An empty PR records known absence, while nil denotes no snapshot.
+	PriorPR *p.PR `json:"prior_pr,omitempty"`
+	// PreMerge records that the pending merge breakpoint precedes any
+	// merge write: a pre-merge read failure parked the delivery in
+	// needs_input while the candidate, review and approval stayed valid.
+	// A human resume may continue the merge from this breakpoint — fully
+	// re-verified — instead of re-running the whole round; an unconfirmed
+	// merge receipt keeps PreMerge unset, so it never replays a write.
+	PreMerge bool `json:",omitempty"`
 	// Manual records that this delivery required a human approval by
-	// project rule or protected path. A queue-synthesized head never
-	// inherits the approval of the old candidate when this is set.
+	// project rule or protected path, including when the matching
+	// protected change was already approved and inherited.
 	Manual bool `json:",omitempty"`
+	// GatePassed records that this exact head's hosted checks were read and
+	// satisfied by the candidate's own pre-approval gate. An approval-
+	// inherited candidate starts without it: its new head's first empty
+	// check snapshot must arm the normal wait, never pass as a re-read of
+	// an approved candidate that already judged its checks.
+	GatePassed bool `json:",omitempty"`
 	// FeedbackDigest identifies the human feedback the delivering round had
 	// verified as read: a queue re-park carries it into its slot, so the
 	// lane dispatch never silently marks later human comments as read.
@@ -197,6 +236,11 @@ type delivery struct {
 	// a handoff keeps it verbatim so the next claim sees what was judged.
 	IssueTitle string `json:",omitempty"`
 	IssueBody  string `json:",omitempty"`
+	// Approval is the evidence of the human approval that set Authorized:
+	// the exact head it bound to, the baseline it stood on and the approval
+	// credentials. A queue park carries it into the lane slot; cancel and
+	// any unauthorized park leave it empty.
+	Approval *approvalTrace `json:",omitempty"`
 	// Queue documents a merge queue's mechanical derivation of the merged
 	// candidate: the reviewed candidate it stands on and the synthesized
 	// candidate the checks re-ran on. It is a diagnosis, not an
@@ -212,6 +256,32 @@ type queueTrace struct {
 	OriginBase string
 	Synth      string
 	SynthBase  string
+	// ApprovalHead and ApprovalBase are the authoritative human approval
+	// the carried chain inherits from — the exact commit and baseline the
+	// human approved, kept verbatim through every further inherited
+	// synthesis so repeated advances stay bound to one human decision.
+	// They are distinct from the model-review Origin above, which names
+	// the reviewed candidate, not the approval. Legacy records without
+	// them still inherit through the origin or prior-synthesis bindings;
+	// anything unprovable fails closed.
+	ApprovalHead string `json:",omitempty"`
+	ApprovalBase string `json:",omitempty"`
+}
+
+// approvalTrace is the evidence of the original human approval a candidate
+// carries: the exact commit the approval bound to, the baseline that
+// candidate stood on (the comparison input for a later protected-path
+// re-verification), and the approval credentials — entry channel, actor and
+// request/message identifiers as the authenticated channel supplied them.
+// It is captured when the human approves. Reuse also requires proof of the
+// approved scope or the original queue derivation.
+type approvalTrace struct {
+	Head      string
+	Base      string
+	Source    string `json:",omitempty"`
+	Actor     string `json:",omitempty"`
+	RequestID string `json:",omitempty"`
+	MessageID string `json:",omitempty"`
 }
 
 // derivation presents the trace in the protocol's handoff form.
@@ -256,6 +326,24 @@ func (d *decision) save(ctx context.Context, pr p.Project, id string) error {
 }
 
 var errBlocked = errors.New("waiting for dependency")
+
+// blockedErr carries the raw dependency references an errBlocked failure
+// waited on, so the structured waiting_for projection passes the real
+// blocked source through instead of parsing the rendered detail text.
+type blockedErr struct {
+	err  error
+	refs []string
+}
+
+func (e *blockedErr) Error() string { return e.err.Error() }
+func (e *blockedErr) Unwrap() error { return e.err }
+
+// errBlockedRefs renders the dependency wait exactly as before while
+// keeping the waited-on references structured for the item projection.
+func errBlockedRefs(refs ...string) error {
+	return &blockedErr{err: fmt.Errorf("%w: %s", errBlocked, strings.Join(refs, ", ")), refs: refs}
+}
+
 var dep = regexp.MustCompile(`(?im)^[ \t]*(?:depends-on|dependencies):[ \t]*(.*)$`)
 var depID = regexp.MustCompile(`(?:([\w./-]+))?#([\w.-]+)`)
 
@@ -341,20 +429,27 @@ func (s *Server) eligible(ctx context.Context, pr p.Project, i p.Issue) error {
 }
 
 func (s *Server) checkBlockers(ctx context.Context, pr p.Project, i p.Issue) error {
-	refs := i.OpenBlockers
-	if native, ok := s.hosts[pr.Name].(interface {
-		Blockers(context.Context, string) ([]string, error)
-	}); ok && refs == nil {
-		var err error
-		refs, err = native.Blockers(ctx, i.ID)
-		if err != nil {
-			return fmt.Errorf("native blockers: %w", err)
-		}
+	refs, err := s.openBlockers(ctx, pr, i)
+	if err != nil {
+		return err
 	}
 	if len(refs) > 0 {
-		return fmt.Errorf("%w: %s", errBlocked, strings.Join(refs, ", "))
+		return errBlockedRefs(refs...)
 	}
 	return nil
+}
+
+func (s *Server) openBlockers(ctx context.Context, pr p.Project, i p.Issue) ([]string, error) {
+	if native, ok := s.hosts[pr.Name].(interface {
+		Blockers(context.Context, string) ([]string, error)
+	}); ok && i.OpenBlockers == nil {
+		refs, err := native.Blockers(ctx, i.ID)
+		if err != nil {
+			return nil, fmt.Errorf("native blockers: %w", err)
+		}
+		return refs, nil
+	}
+	return i.OpenBlockers, nil
 }
 
 func (s *Server) resolveDependency(pr p.Project, ref string) (name, id string) {
@@ -386,6 +481,13 @@ func (s *Server) itemBlockedBy(project string, i p.Issue) []string {
 	raw := make([]string, 0, len(i.OpenBlockers)+len(i.Dependencies))
 	raw = append(raw, i.OpenBlockers...)
 	raw = append(raw, dependencies(i)...)
+	return s.normRefs(pr, raw, i.ID)
+}
+
+// normRefs normalizes raw dependency references to "<project>#<id>" when
+// the repository matches a configured project, deduplicates, and drops
+// empty references and the issue's own self-reference (self != "").
+func (s *Server) normRefs(pr p.Project, raw []string, self string) []string {
 	if len(raw) == 0 {
 		return nil
 	}
@@ -397,7 +499,7 @@ func (s *Server) itemBlockedBy(project string, i p.Issue) []string {
 			continue
 		}
 		name, id := s.resolveDependency(pr, ref)
-		if id == "" || (name == pr.Name && id == i.ID) {
+		if id == "" || (self != "" && name == pr.Name && id == self) {
 			continue
 		}
 		norm := name + "#" + id
@@ -419,7 +521,7 @@ func (s *Server) checkDependencies(ctx context.Context, pr p.Project, refs []str
 	for _, ref := range refs {
 		name, id := s.resolveDependency(pr, ref)
 		if name == pr.Name && open[id] {
-			return fmt.Errorf("%w: %s", errBlocked, ref)
+			return errBlockedRefs(ref)
 		}
 		targets = append(targets, target{name, id, ref})
 	}
@@ -436,41 +538,83 @@ func (s *Server) checkDependencies(ctx context.Context, pr p.Project, refs []str
 			if open != nil && dep.name == pr.Name {
 				open[dep.id] = true
 			}
-			return fmt.Errorf("%w: %s", errBlocked, dep.ref)
+			return errBlockedRefs(dep.ref)
 		}
 	}
 	return nil
 }
 
-func protected(ctx context.Context, pr p.Project, base, head string) (bool, error) {
+// approvalRequirement judges whether the change from base to head falls
+// under a human-approval gate — the globally manual project rule, a
+// protected target branch, or a changed protected path. branchWide is true
+// when the gate covers the whole change (global manual or protected target
+// branch) rather than only the protected paths, so approval inheritance must
+// compare the whole tree delta there. Malformed protected patterns and
+// unreadable diffs are returned to the caller, never swallowed.
+func approvalRequirement(ctx context.Context, pr p.Project, base, head string) (needs, branchWide bool, err error) {
+	if wide, err := branchApprovalRequirement(pr); wide || err != nil {
+		return true, wide, err
+	}
+	if len(pr.ProtectedPaths) == 0 {
+		return false, false, nil
+	}
+	if e := validateProtectedPaths(pr); e != nil {
+		return true, false, e
+	}
+	paths, e := git(ctx, pr.Path, nil, "diff", "--no-renames", "--name-only", "-z", base, head, "--")
+	if e != nil {
+		return true, false, e
+	}
+	for _, name := range strings.Split(paths, "\x00") {
+		if hit, e := protectedPathHit(pr, name); e != nil || hit {
+			return true, false, e
+		}
+	}
+	return false, false, nil
+}
+
+func branchApprovalRequirement(pr p.Project) (bool, error) {
 	if pr.Manual {
 		return true, nil
 	}
 	for _, v := range pr.ProtectedBranches {
-		if ok, e := filepath.Match(v, pr.Base); e != nil || ok {
-			return ok, e
+		if _, e := filepath.Match(v, ""); e != nil {
+			return true, e
 		}
 	}
-	if len(pr.ProtectedPaths) == 0 {
-		return false, nil
+	for _, v := range pr.ProtectedBranches {
+		if ok, _ := filepath.Match(v, pr.Base); ok {
+			return true, nil
+		}
 	}
-	paths, e := git(ctx, pr.Path, nil, "diff", "--no-renames", "--name-only", "-z", base, head, "--")
-	if e != nil {
-		return false, e
+	return false, nil
+}
+
+// validateProtectedPaths rejects malformed protected-path patterns before
+// any comparison can swallow them as a non-match.
+func validateProtectedPaths(pr p.Project) error {
+	for _, v := range pr.ProtectedPaths {
+		if _, e := filepath.Match(v, ""); e != nil {
+			return e
+		}
 	}
-	for _, name := range strings.Split(paths, "\x00") {
-		for _, v := range pr.ProtectedPaths {
-			prefix := strings.TrimSuffix(strings.TrimSuffix(v, "/**"), "/")
-			if ok, e := filepath.Match(v, name); e != nil || ok || strings.HasPrefix(name, prefix+"/") || name == prefix {
-				return true, e
-			}
+	return nil
+}
+
+// protectedPathHit reports whether one changed path hits a protected-path
+// pattern; a malformed pattern counts as a hit with its error.
+func protectedPathHit(pr p.Project, name string) (bool, error) {
+	for _, v := range pr.ProtectedPaths {
+		prefix := strings.TrimSuffix(strings.TrimSuffix(v, "/**"), "/")
+		if ok, e := filepath.Match(v, name); e != nil || ok || strings.HasPrefix(name, prefix+"/") || name == prefix {
+			return true, e
 		}
 	}
 	return false, nil
 }
 func verify(ctx context.Context, pr p.Project, head, base string) error {
 	for _, sha := range []string{head, base} {
-		if b, e := hex.DecodeString(sha); e != nil || (len(b) != 20 && len(b) != 32) {
+		if !validCandidateRevision(sha) {
 			return errors.New("invalid candidate revision")
 		}
 	}
@@ -481,6 +625,11 @@ func verify(ctx context.Context, pr p.Project, head, base string) error {
 		return errors.New("candidate has no new commits")
 	}
 	return nil
+}
+
+func validCandidateRevision(sha string) bool {
+	b, err := hex.DecodeString(sha)
+	return err == nil && (len(b) == 20 || len(b) == 32)
 }
 
 func verifyObject(ctx context.Context, dir, sha string) error {

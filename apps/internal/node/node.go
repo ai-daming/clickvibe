@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -59,7 +58,7 @@ func (c *Config) removeFunc() func(string) error {
 	if c.removeOverride != nil {
 		return c.removeOverride
 	}
-	return os.RemoveAll
+	return removeClaimTree
 }
 
 func (c *Config) Validate() error {
@@ -262,9 +261,18 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 		} else if job.Claim != "" {
 			if once {
 				defer lock.Close()
-				return Execute(ctx, c, token, job, run)
+				e := Execute(ctx, c, token, job, run)
+				if e == nil {
+					// The one-shot run ended normally and released its
+					// spool lock: reclaim this claim at once, skipping
+					// only the sweep's startup grace bound. An
+					// unconfirmed archive keeps the directory for the
+					// drain and the periodic sweep, unchanged.
+					reclaimOwnClaim(c, job.Claim)
+				}
+				return e
 			}
-			err = start(logger, configPath, job, lock, func(err error) { faults.note("team process", err) })
+			err = start(ctx, logger, configPath, job, lock, c, func(err error) { faults.note("team process", err) })
 			lock.Close()
 			if err != nil {
 				return err
@@ -285,7 +293,7 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 	}
 	return nil
 }
-func start(logger *slog.Logger, configPath string, j p.Job, lock *os.File, report func(error)) error {
+func start(ctx context.Context, logger *slog.Logger, configPath string, j p.Job, lock *os.File, c Config, report func(error)) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -296,20 +304,32 @@ func start(logger *slog.Logger, configPath string, j p.Job, lock *os.File, repor
 	}
 	cmd := exec.Command(exe, "team", "-config", configPath)
 	cmd.Stdin = strings.NewReader(string(b))
-	cmd.ExtraFiles = []*os.File{lock}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	// No parent-side log handle at all: the child records its own bounded,
 	// redacted team.log under its spool lock, raw child stdout is discarded
 	// so private chat and model output never reach disk unfiltered, and a
 	// hot upgrade never depends on opening a file here.
-	if e = cmd.Start(); e != nil {
+	if e = startTeamProcess(cmd, lock); e != nil {
 		return e
 	}
 	go func() {
 		if e := cmd.Wait(); e != nil {
 			report(fmt.Errorf("session %s: %w", p.RunSession(j.Claim), e))
 			logger.Warn("team exit", "project", j.Project.Name, "issue", j.Issue.ID, "session", p.RunSession(j.Claim), "err", e)
+			return // an abnormal exit keeps the claim for the periodic sweep
 		}
+		if ctx.Err() != nil {
+			// The parent stopped serving before the exit was observed —
+			// a hot upgrade replaces the whole process — so the exit
+			// notification is treated as lost and the periodic sweep's
+			// original recovery applies unchanged.
+			return
+		}
+		logger.Info("team exit", "project", j.Project.Name, "issue", j.Issue.ID, "session", p.RunSession(j.Claim), "err", nil)
+		// The team ended normally and released its spool lock: reclaim
+		// this claim at once, skipping only the sweep's startup grace
+		// bound. An unconfirmed archive keeps the directory for the drain
+		// and the periodic sweep, unchanged.
+		reclaimOwnClaim(c, j.Claim)
 	}()
 	return nil
 }
@@ -317,12 +337,11 @@ func Child(ctx context.Context, c Config, token string, stdin io.Reader, run Run
 	if e := c.Validate(); e != nil {
 		return e
 	}
-	lock := os.NewFile(3, "team")
-	if lock == nil {
-		return errors.New("missing owner descriptor")
+	lock, err := inheritedTeamLock()
+	if err != nil {
+		return err
 	}
 	defer lock.Close()
-	syscall.CloseOnExec(3)
 	var job p.Job
 	if err := json.NewDecoder(stdin).Decode(&job); err != nil {
 		return err
@@ -363,6 +382,7 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 	started := time.Now()
 	client := NewClient(c.Server, token, j.Claim, dir)
 	client.setRunner(c)
+	client.initProgress(j)
 	// The only logger swap, made before the client reaches the heartbeat
 	// goroutine or the run.
 	client.bgLog = tlog
@@ -437,25 +457,15 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 	}
 	if err != nil {
 		result.Status = "failed"
-		result.Summary = "execution: " + cleanFailure(err.Error(), token)
+		result.Summary = executionFailureSummary(err, c.Runtime, c.Server, j.Claim, token)
 	}
-	data, e := json.Marshal(result)
-	if e != nil {
+	if e = client.archiveResult(work, session, result); e != nil {
 		return e
 	}
-	if e = client.Log(work, p.Event{ID: "node.finish", Role: "runner", Agent: "runner", Kind: "decision", Session: session, Text: string(data)}); e != nil {
-		return e
-	}
-	// flush handles reconnects. Pending events remain on disk for the next drain.
-	if e = client.flush(work); e != nil {
-		if errors.Is(e, ErrRevoked) {
-			return e
-		}
-		return fmt.Errorf("archive pending: %w", e)
-	}
-	if result.Status == "ready" {
+	switch {
+	case result.Status == "ready":
 		e = client.submitGit(work, j, result)
-	} else {
+	default:
 		e = client.post(work, "result", result, nil)
 	}
 	if e != nil {
@@ -468,4 +478,19 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 		return errors.New("team reported failure; check execution log")
 	}
 	return nil
+}
+
+func (c *Client) archiveResult(ctx context.Context, session string, r p.Result) error {
+	data, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	if err := c.Log(ctx, p.Event{ID: "node.finish", Role: "runner", Agent: "runner", Kind: "decision", Session: session, Text: string(data)}); err != nil {
+		return err
+	}
+	// flush handles reconnects. Pending events remain on disk for the next drain.
+	if err = c.flush(ctx); err != nil && !errors.Is(err, ErrRevoked) {
+		return fmt.Errorf("archive pending: %w", err)
+	}
+	return err
 }

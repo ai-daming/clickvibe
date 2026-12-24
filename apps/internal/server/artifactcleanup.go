@@ -113,6 +113,7 @@ func (s *Server) buildArtifactPlan(m endMark, st artifactRefState, now time.Time
 				break
 			}
 			formal, retention, category := artifactRefsRetention(rels)
+			act.category = category
 			if retention == 0 {
 				entry.Reason = "unmanaged_legacy"
 				break
@@ -176,23 +177,40 @@ func (s *Server) buildArtifactPlan(m endMark, st artifactRefState, now time.Time
 				}
 			}
 		}
+		if entry.EligibleAt != nil && entry.Action != "compress" {
+			entry.EstimatedAllocatedBytes = physicalReclaimEstimate(artifactAllocationPaths(adir, digest, act.category))
+		}
 		plan.batch.Entries = append(plan.batch.Entries, entry)
 		plan.actions = append(plan.actions, act)
 	}
+	var physical int64
+	known := true
 	for _, e := range plan.batch.Entries {
 		if e.EligibleAt != nil {
 			plan.batch.EstimatedBytes += e.EstimatedBytes
+			if e.EstimatedAllocatedBytes == nil {
+				known = false
+			} else {
+				physical += *e.EstimatedAllocatedBytes
+			}
 		}
+	}
+	if known {
+		plan.batch.EstimatedAllocatedBytes = &physical
 	}
 	return plan
 }
 
-func recomputeBatchReleased(batch *p.CleanupBatch) {
-	var total int64
-	for i := range batch.Entries {
-		total += batch.Entries[i].ReleasedBytes
+func artifactAllocationPaths(adir, digest, category string) []string {
+	paths := []string{filepath.Join(adir, digest)}
+	if artifactFormalCategories[category] {
+		paths = artifactAllocationFootprint(adir, digest)
 	}
-	batch.ReleasedBytes = total
+	return paths
+}
+
+func artifactAllocationFootprint(adir, digest string) []string {
+	return []string{filepath.Join(adir, digest), filepath.Join(adir, artifactArchive, digest+artifactTmpGzExt)}
 }
 
 // artifactIssueBlock returns the fixed reason an issue's artifacts must not

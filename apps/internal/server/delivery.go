@@ -99,7 +99,6 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	if j.Queue != nil {
 		return s.queueFinish(ctx, key, r, incoming, candidate)
 	}
-	var needsApproval bool
 	if r.Status == "ready" {
 		if e := validate(j, r); e != nil {
 			return e
@@ -123,23 +122,35 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		if e := verify(ctx, candidate, r.Head, r.Review.Base); e != nil {
 			return e
 		}
+		// The review baseline is supplied by the runner. Use the server's
+		// claimed target to bound the history checked for internal commits.
+		if e := verifyNoProgressHistory(ctx, candidate.Path, j.Base, r.Head); e != nil {
+			return e
+		}
 		if len(j.Project.Checks) > 0 && strings.TrimSpace(r.Evidence) == "" {
 			return errors.New("submission: missing required verification evidence")
 		}
-		needsApproval, err = protected(ctx, candidate, r.Review.Base, r.Head)
+	}
+	acceptCandidate := func() error {
+		var err error
+		if incoming == nil {
+			err = currentHead(ctx, pr, j.Branch, r.Head)
+		} else {
+			previous := j.Head
+			if l.BranchMissing {
+				previous = ""
+			}
+			err = s.acceptTaskRef(ctx, key, pr, j.Branch, r.Head, previous, incoming)
+		}
 		if err != nil {
 			return err
 		}
-	}
-	acceptCandidate := func() error {
-		if incoming == nil {
-			return currentHead(ctx, pr, j.Branch, r.Head)
-		}
-		previous := j.Head
-		if l.BranchMissing {
-			previous = ""
-		}
-		return s.acceptTaskRef(ctx, key, pr, j.Branch, r.Head, previous, incoming)
+		// The formal head now contains the accepted candidate. Development
+		// progress it already contains is no longer pending work: retire it
+		// by its confirmed version here, before rework, queue or partial
+		// delivery can carry the old candidate into a later claim.
+		s.retireDeliveredProgress(ctx, pr, j.Issue.ID, r.Head, false)
+		return nil
 	}
 	i := j.Issue
 	h := s.hosts[pr.Name]
@@ -156,18 +167,24 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		if !l.ClaimedAt.IsZero() && finishedAt.Sub(l.ClaimedAt) >= stableRunResetWindow {
 			d.Wait = nil
 		}
-		// A real model command failed with a typed transient cause — a
-		// rate limit, a temporary quota, an outage. The backoff is
-		// persisted on the decision, the claim (the Runner's slot) is
-		// released, and no human to-do is manufactured: the item reads as
-		// an automatic wait with its reason, count and next retry, and the
-		// due claim re-runs the issue with the recorded facts. The reason
-		// keeps the summary's tail: the run's own cause line — where the
-		// real limit statement sits — is what survives the bound.
-		if e := s.armWaitUntil(ctx, pr, i, &d, "model", p.DiagnosticTail(r.Summary), proofUnknown, r.RetryAt, false, false); e != nil {
+		// Both Runner failure stages use the same re-claim schedule.
+		if e := s.armWaitUntil(ctx, pr, i, &d, "model", resultWaitFailure(r), proofUnknown, r.RetryAt, false, false); e != nil {
 			return e
 		}
-		return s.release(key, i, &d)
+		// The handoff describes current admission. Labels and native
+		// blockers can change while Runner owns the issue.
+		if autoWaiting(&d) {
+			fresh, gerr := h.Get(ctx, i.ID)
+			if gerr == nil && admits(pr, fresh) {
+				fresh.OpenBlockers, gerr = s.openBlockers(ctx, pr, fresh)
+			}
+			if gerr != nil || !admits(pr, fresh) || len(fresh.OpenBlockers) != 0 {
+				if e := s.annotateWaitEligibility(ctx, pr, i, &d, fresh, gerr); e != nil {
+					return e
+				}
+			}
+		}
+		return s.release(ctx, key, i, &d)
 	}
 	// Retain a verified candidate across a transient platform read, so the
 	// next claim can resume it after the Server's existing delivery backoff.
@@ -180,15 +197,13 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		if err := s.armWaitResult(ctx, pr, i, &d, Safe(cause), r); err != nil {
 			return err
 		}
-		return s.release(key, i, &d)
+		return s.release(ctx, key, i, &d)
 	}
-	// The delivered approval must be the conclusion this claim already
-	// recorded: a structured round must be newer than the claim-time
-	// snapshot and the latest one in the recorded history, and a legacy
-	// approval must not publish over its still-open findings. Checked
-	// before anything else touches the round.
+	// Only the exact interrupted delivery may use a claim-time round.
+	// Re-read the archive and the current history before accepting it.
+	resumed := r.Status == "ready" && r.Review.Round > 0 && r.Review.Round <= len(j.Rounds)
 	if r.Status == "ready" {
-		if e := deliveredRound(&d, len(j.Rounds), r); e != nil {
+		if e := s.deliveredRound(ctx, &d, j, r); e != nil {
 			return e
 		}
 		// A ready result opens a fresh chain only when it delivers a
@@ -228,7 +243,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		// otherwise miss. The round releases so the next claim reads the
 		// new basis; the old result and lease handling stay conservative.
 		if r.Status == "failed" && digest(fresh) != j.Digest {
-			return s.release(key, i, &d)
+			return s.release(ctx, key, i, &d)
 		}
 		if r.Status == "ready" && d.Proposal != nil {
 			if d.Proposal.Status == "applying" {
@@ -260,10 +275,12 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	// the round keeps its normal failed handling. A legacy lease without a
 	// persisted digest conservatively keeps the full-transcript comparison;
 	// ready and wait results are never reinterpreted.
-	if r.Status == "failed" && j.FeedbackHuman != "" {
+	// A resumed delivery had no new Lead turn to acknowledge feedback.
+	// Never let a submitted transcript digest stand in for one.
+	if resumed || (r.Status == "failed" && j.FeedbackHuman != "") {
 		changed = humanFeedbackDigest(i.ID, comments) != j.FeedbackHuman
 	}
-	if changed && r.FeedbackDigest != p.FeedbackDigest(latest) {
+	if changed && (resumed || r.FeedbackDigest != p.FeedbackDigest(latest)) {
 		// A late comment must never be silently overwritten by a result that
 		// never saw it — and the finished round's facts must not be lost
 		// either: a ready round returns to the Lead with its candidate,
@@ -287,11 +304,12 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 			// The returned round's conclusion joins the issue's review
 			// history with its handoff facts.
 			d.Rounds = appendRound(d.Rounds, r.Review)
-			defer s.release(key, i, &d)
+			defer s.release(ctx, key, i, &d)
+			d.Ready = nil
 			d.Handoff = roundFromResult(r, reviewed, j.Issue, commentArrived)
 			return s.returnToLead(ctx, pr, i, &d, commentArrived)
 		}
-		return s.release(key, i, &d)
+		return s.release(ctx, key, i, &d)
 	}
 	if r.Status != "ready" {
 		switch r.Status {
@@ -310,16 +328,17 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		d.Hold = "needs_input"
 		d.Detail = r.Status + ": " + r.Summary
 		d.Wait = nil
+		s.applyLeaseRunToDecision(&d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 		if e := d.save(ctx, pr, i.ID); e != nil {
 			return e
 		}
-		return s.release(key, i, &d)
+		return s.release(ctx, key, i, &d)
 	}
 	if err := s.eligible(ctx, pr, fresh); err != nil {
 		if p.IsTransient(err) {
 			return waitResult(err)
 		}
-		_ = s.release(key, fresh, &d)
+		_ = s.release(ctx, key, fresh, &d)
 		return fmt.Errorf("submission: %w", err)
 	}
 	base, e := s.projectBase(ctx, pr)
@@ -349,7 +368,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 			}
 		}
 		d.Rounds = appendRound(d.Rounds, r.Review)
-		defer s.release(key, i, &d)
+		defer s.release(ctx, key, i, &d)
 		d.Handoff = roundFromResult(r, reviewed, j.Issue, issueEdited)
 		return s.returnToLead(ctx, pr, i, &d, issueEdited)
 	}
@@ -358,14 +377,14 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	// was gathered under the old ones. The round returns to the Lead with
 	// its facts and re-runs under the new rules.
 	if policy(pr) != policy(j.Project) {
-		reason := "项目交付规则已变更，请按新规则重新执行检查和评审。"
+		reason := deliveryRulesChanged
 		if incoming != nil {
 			if err := acceptCandidate(); err != nil {
 				return err
 			}
 		}
 		d.Rounds = appendRound(d.Rounds, r.Review)
-		defer s.release(key, i, &d)
+		defer s.release(ctx, key, i, &d)
 		d.Handoff = roundFromResult(r, reviewed, j.Issue, reason)
 		return s.returnToLead(ctx, pr, i, &d, reason)
 	}
@@ -383,10 +402,11 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		// compares later feedback against.
 		feedback := p.FeedbackDigest(humanFeedback(comments))
 		d.Rounds = appendRound(d.Rounds, r.Review)
+		d.Ready = nil
 		if err := s.parkCandidate(ctx, pr, i, &d, j, r, feedback, acceptCandidate); err != nil {
 			return err
 		}
-		return s.release(key, i, &d)
+		return s.release(ctx, key, i, &d)
 	}
 	old, e := h.Lookup(ctx, i.ID, j.Branch)
 	if e != nil {
@@ -413,10 +433,21 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	if e != nil {
 		return e
 	}
+	judgment := judgeHumanApproval(ctx, candidate, &d, base, r.Head, nil)
 	if err := acceptCandidate(); err != nil {
 		return err
 	}
-	d.Delivery = &delivery{Issue: i.ID, Policy: policy(pr), Review: r.Review, PR: p.PR{Branch: j.Branch, Head: r.Head, Base: base}, Evidence: r.Evidence, Spec: deliveredSpec, Summary: r.Summary, Pending: "publish", Authorized: !needsApproval, Manual: needsApproval, IssueTitle: fresh.Title, IssueBody: fresh.Body, FeedbackDigest: p.FeedbackDigest(humanFeedback(comments))}
+	d.Ready = nil
+	d.Delivery = &delivery{
+		Issue: i.ID, Policy: policy(pr), Review: r.Review,
+		PR:       p.PR{Branch: j.Branch, Head: r.Head, Base: base},
+		PriorPR:  &old,
+		Evidence: r.Evidence, Spec: deliveredSpec, Summary: r.Summary, Pending: "publish",
+		Authorized: !judgment.NeedsApproval, Manual: judgment.NeedsApproval || judgment.Inherited != nil,
+		Approval: judgment.Inherited, ApprovalReason: judgment.Reason,
+		Rework:     j.Handoff != nil || old.ID != "",
+		IssueTitle: fresh.Title, IssueBody: fresh.Body, FeedbackDigest: p.FeedbackDigest(humanFeedback(comments)),
+	}
 	// The delivered round's review enters the issue's history next to the
 	// conclusions recorded while the run was live. A result from an older
 	// team carries no round number; the Server numbers it here.
@@ -426,10 +457,11 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return e
 	}
+	s.auditApprovalJudgment(pr, fresh, &d, "approval", judgment)
 	// Publish, the review record and the completion announcement describe
 	// the platform's current version, never the copy the claim carried: a
 	// correction adopted mid-run must not leak stale text outward.
-	defer s.release(key, fresh, &d)
+	defer s.release(ctx, key, fresh, &d)
 	return s.publishCandidate(ctx, pr, fresh, i, &d, false)
 }
 
@@ -480,7 +512,7 @@ func (s *Server) publishCandidate(ctx context.Context, pr p.Project, fresh, i p.
 // the platform's current truth before the pending marker is persisted and
 // the idempotent publish path takes over, so a moved issue, a changed rule,
 // a drifted target or an unread comment never publishes over it.
-func (s *Server) republish(ctx context.Context, pr p.Project, i p.Issue, d *decision) error {
+func (s *Server) republish(ctx context.Context, pr p.Project, i p.Issue, d *decision, actual p.PR) error {
 	x := d.Delivery
 	h := s.hosts[pr.Name]
 	fresh, e := h.Get(ctx, i.ID)
@@ -507,7 +539,10 @@ func (s *Server) republish(ctx context.Context, pr p.Project, i p.Issue, d *deci
 	}
 	if policy(pr) != x.Policy {
 		d.Wait = nil
-		return s.returnToLead(ctx, pr, i, d, "项目交付规则已变更，请按新规则重新执行检查和评审。")
+		return s.returnToLead(ctx, pr, i, d, deliveryRulesChanged)
+	}
+	if x.Queue != nil && x.PriorPR != nil && queuePRChanged(actual, *x.PriorPR) {
+		return s.returnToLead(ctx, pr, i, d, "候选 PR 在发布等待期间被外部改动，退回独立核对。")
 	}
 	if e := s.eligible(ctx, pr, fresh); e != nil {
 		if p.IsTransient(e) {
@@ -647,6 +682,7 @@ func (s *Server) uncertain(pr p.Project, i p.Issue, d *decision, cause error) er
 	d.Wait = nil
 	d.Hold = "needs_input"
 	d.Detail = d.Delivery.Pending + ": " + Safe(cause)
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if e := d.save(context.Background(), pr, i.ID); e != nil {
 		return errors.Join(e, cause)
 	}
@@ -658,6 +694,7 @@ func (s *Server) review(ctx context.Context, pr p.Project, i p.Issue, d *decisio
 		return s.uncertain(pr, i, d, errors.New("unexpected published candidate"))
 	}
 	x.PR.ID, x.PR.URL = actual.ID, actual.URL
+	x.PriorPR = nil
 	// A recovered publish receipt can carry a stale PR base. Only the
 	// target branch can confirm drift from the candidate's verified base.
 	if actual.Base != "" && actual.Base != x.PR.Base {
@@ -726,6 +763,9 @@ func (s *Server) review(ctx context.Context, pr p.Project, i p.Issue, d *decisio
 }
 func (s *Server) afterReview(ctx context.Context, pr p.Project, i p.Issue, d *decision, resumed bool) error {
 	x := d.Delivery
+	if !x.Authorized && x.Policy != policy(pr) {
+		return s.returnToLead(ctx, pr, i, d, deliveryRulesChanged)
+	}
 	x.Pending = ""
 	// The publish-and-review chain completed: its wait, if any, is over.
 	// The next independent failure of a later step arms a fresh chain with
@@ -745,6 +785,30 @@ func (s *Server) afterReview(ctx context.Context, pr p.Project, i p.Issue, d *de
 	return s.awaitApproval(ctx, pr, i, d, resumed)
 }
 
+// The first empty read uses the normal persisted CI wait (30s). A
+// transient read alone never counts. Only an approved candidate whose own
+// pre-approval gate already judged this head's checks may treat an empty
+// snapshot as final — an approval-inherited head is new and owes its own
+// first read.
+func (d *decision) gatePR() p.PR {
+	x, w := d.Delivery, d.Wait
+	pr := x.PR
+	pr.CIRecheck = (w != nil && !w.Progress && (w.isCI() || w.CIPolls > 0)) || (x.Manual && x.Authorized && x.GatePassed)
+	return pr
+}
+
+// A cancelled or timed-out run needs attention, not a code repair.
+// Release the queue position and resume through the same gate.
+func (s *Server) pauseInterruptedCI(ctx context.Context, pr p.Project, i p.Issue, d *decision, err error) error {
+	laneClear(d)
+	d.Wait = nil
+	d.Hold = "paused"
+	d.Detail = p.Diagnostic("托管 CI 未完成，请在 GitHub 核对并重跑后恢复：" + Safe(err))
+	s.auditDelivery(pr, i, d, "checks", attemptPaused, d.Detail)
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
+	return d.save(ctx, pr, i.ID)
+}
+
 // approvalGate reads the hosted-CI verdict of the exact candidate before
 // the approval hold: pass opens the approval gate, pending arms the same
 // persisted checks wait the merge gate uses (re-read on its backoff
@@ -754,8 +818,9 @@ func (s *Server) afterReview(ctx context.Context, pr p.Project, i p.Issue, d *de
 // gate stage.
 func (s *Server) approvalGate(ctx context.Context, pr p.Project, i p.Issue, d *decision, v p.CIVerdict, resumed bool) error {
 	x := d.Delivery
-	err := v.CIVerdict(ctx, x.PR)
+	err := v.CIVerdict(ctx, d.gatePR())
 	if err == nil {
+		x.GatePassed = true
 		s.auditDelivery(pr, i, d, "checks", attemptPassed, "托管门禁通过：候选转入人工审批。")
 		if e := s.gateFresh(ctx, pr, i, d, resumed); e != nil {
 			return e
@@ -779,6 +844,10 @@ func (s *Server) approvalGate(ctx context.Context, pr p.Project, i p.Issue, d *d
 		// record — surfaces with its real cause instead of masquerading as
 		// a CI verdict.
 		return s.restGateRead(ctx, pr, i, d, err)
+	}
+	if ci.CIState() == "interrupted" {
+		x.Pending = "gate"
+		return s.pauseInterruptedCI(ctx, pr, i, d, err)
 	}
 	if ci.CIState() == "pending" {
 		x.Pending = "gate"
@@ -816,6 +885,7 @@ func (s *Server) restGateRead(ctx context.Context, pr p.Project, i p.Issue, d *d
 	d.Wait = nil
 	d.Hold = "needs_input"
 	d.Detail = "checks: " + Safe(err)
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return errors.Join(e, err)
 	}
@@ -875,9 +945,8 @@ func (s *Server) gateFresh(ctx context.Context, pr p.Project, i p.Issue, d *deci
 
 // awaitApproval is the approval hold itself: the candidate rests for the
 // human's exact-candidate approval, and an authorized chain proceeds to
-// the merge write. A resumed round — its publish or review interrupted and
-// now reconciled — re-judges the comments that arrived while it waited; a
-// fresh delivery just verified them at Finish and does not read them again.
+// the merge write. Recovered and inherited approvals recheck the feedback
+// that could have arrived since the candidate was reviewed.
 func (s *Server) awaitApproval(ctx context.Context, pr p.Project, i p.Issue, d *decision, resumed bool) error {
 	x := d.Delivery
 	x.Pending = ""
@@ -895,20 +964,27 @@ func (s *Server) awaitApproval(ctx context.Context, pr p.Project, i p.Issue, d *
 	// never rests in this hold and lands without an approval round.
 	if !x.Authorized {
 		armApprovalNotice(d, pr.Name, i.ID, x.PR.Head)
+		s.captureApprovalContext(ctx, pr, x)
 	}
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return e
 	}
 	if !x.Authorized {
+		// The stable identifier armed before the save drives the approval
+		// notice on every path — fresh runner delivery, standalone recovery
+		// after hosted CI, and interrupted-write reconciliation — so the
+		// channels dedupe on it and never see a second unleased announce.
 		return s.approvalNotice(ctx, pr, i, d)
 	}
-	return s.land(ctx, pr, i, d, resumed)
+	return s.land(ctx, pr, i, d, resumed || x.Approval != nil)
 }
 
 const (
-	issueEdited         = "Issue 已更新。请对照最新需求检查任务分支，决定是否调整实现，已有成果可直接送审。"
-	commentArrived      = "交付前收到未读留言，本轮未发布。请先读取留言并自行判断它对候选的影响；已评候选、审查结论与证据已保留，确认仍适用后可再次送审。"
-	queueCommentArrived = "队列等待期间收到未读留言，本轮未派发。请先读取留言并自行判断它对候选的影响；已评候选、审查结论与证据已保留，确认仍适用后可再次送审。"
+	deliveryRulesChanged = "项目交付规则已变更，请按新规则重新执行检查和评审。"
+	issueEdited          = "Issue 已更新。请对照最新需求检查任务分支，决定是否调整实现，已有成果可直接送审。"
+	commentArrived       = "交付前收到未读留言，本轮未发布。请先读取留言并自行判断它对候选的影响；已评候选、审查结论与证据已保留，确认仍适用后可再次送审。"
+	queueCommentArrived  = "队列等待期间收到未读留言，本轮未派发。请先读取留言并自行判断它对候选的影响；已评候选、审查结论与证据已保留，确认仍适用后可再次送审。"
 )
 
 // reviewedVersion reconstructs the exact issue version a delivered round's
@@ -974,6 +1050,7 @@ func (s *Server) returnToLeadDiag(ctx context.Context, pr p.Project, i p.Issue, 
 	laneClear(d)
 	d.Hold = ""
 	d.Detail = reason
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	return d.save(ctx, pr, i.ID)
 }
 
@@ -1060,8 +1137,10 @@ func (s *Server) landLocked(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	if x.Policy != policy(pr) {
 		x.Pending = ""
 		x.Authorized = false
+		x.Approval = nil
+		x.PreMerge = false
 		d.Hold = "needs_input"
-		d.Detail = "项目交付规则已变更，请按新规则重新执行检查和评审。"
+		d.Detail = deliveryRulesChanged
 		// A deterministic refusal is visible as what it is: the spent wait
 		// goes with the interrupted step, never masking this stop as an
 		// automatic wait or passing its window to a later failure.
@@ -1150,15 +1229,20 @@ func (s *Server) landLocked(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	}
 	pendingBefore := x.Pending
 	x.Pending = "merge"
+	// The breakpoint marker ends here: past this save the merge write may
+	// be issued and its receipt become unknown, and an unknown receipt is
+	// never resumable as a pre-merge gate — only reconciliation by reading
+	// may resolve it.
+	x.PreMerge = false
 	d.Hold = "needs_input"
 	d.Detail = "Checking merge"
 	if e = d.save(ctx, pr, i.ID); e != nil {
 		return false, e
 	}
 	s.auditOpen(pr, i, d, "merge", "合入 PR "+x.PR.ID+"（head "+x.PR.Head+"）到 "+base+"，回执待核对")
-	writeErr := h.Merge(ctx, x.PR)
-	if writeErr == nil && len(pr.RequiredCI) > 0 {
-		// The gate's own pre-merge read saw every required check green —
+	writeErr := h.Merge(ctx, d.gatePR())
+	if _, hosted := h.(p.CIVerdict); hosted && writeErr == nil {
+		// The gate's own pre-merge read saw all reported checks satisfied —
 		// a passing verdict has its own history, bound to the candidate,
 		// not just the failing ones.
 		s.auditDelivery(pr, i, d, "checks", attemptPassed, "托管门禁通过：合入调用未被所需检查拒绝。")
@@ -1170,6 +1254,9 @@ func (s *Server) landLocked(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	var ci interface{ CIState() string }
 	if errors.As(writeErr, &ci) {
 		x.Pending = ""
+		if ci.CIState() == "interrupted" {
+			return false, s.pauseInterruptedCI(ctx, pr, i, d, writeErr)
+		}
 		if ci.CIState() == "pending" {
 			x.Pending = "checks"
 			d.Hold = "blocked"
@@ -1236,6 +1323,18 @@ func (s *Server) landLocked(ctx context.Context, pr p.Project, i p.Issue, d *dec
 		// because the pass that re-drove it failed again; a genuinely new
 		// stage arms a fresh chain inside armWait.
 		x.Pending = pendingBefore
+		if pendingBefore == "merge" {
+			// The only land call whose pending is already "merge" is the resumed
+			// pre-merge breakpoint (#688): the write boundary above had cleared the
+			// marker, but this failure proves the merge was never issued, so the
+			// breakpoint identity goes back with the pending. recover then
+			// re-drives land on the due pass — under the same backoff and with
+			// land's full gate revalidation — instead of reading the record as an
+			// issued merge whose receipt is unconfirmed, and a spent window or a
+			// later refusal still leaves an explicit resume that continues the
+			// merge: the approved candidate is never stranded.
+			x.PreMerge = true
+		}
 		s.auditWriteRefused(pr, i, d, waitKind(pendingBefore), Safe(writeErr))
 		switch pendingBefore {
 		case "":
@@ -1272,10 +1371,21 @@ func (s *Server) landRead(ctx context.Context, pr p.Project, i p.Issue, d *decis
 		return s.armWait(ctx, pr, i, d, waitKind(d.Delivery.Pending), Safe(err), proofUnknown)
 	}
 	laneClear(d)
-	d.Delivery.Pending = ""
+	d.Wait = nil
+	if d.Delivery.Authorized && !d.Delivery.PR.Merged {
+		// Every landRead cause is a failure of the merge chain's own reads
+		// before any merge write was issued (#688): keep the breakpoint so
+		// a human resume can continue the merge instead of re-running the
+		// whole round. land re-verifies candidate, review, approval,
+		// baseline and requirement version before any write.
+		d.Delivery.Pending = "merge"
+		d.Delivery.PreMerge = true
+	} else {
+		d.Delivery.Pending = ""
+	}
 	d.Hold = "needs_input"
 	d.Detail = "merge: " + Safe(err)
-	d.Wait = nil
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return errors.Join(e, err)
 	}
@@ -1285,6 +1395,9 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	h := s.hosts[pr.Name]
 	x := d.Delivery
 	x.PR.Merged = true
+	// The merge is settled: a stale pre-write breakpoint marker must not
+	// survive the transition into the post-merge chain.
+	x.PreMerge = false
 	s.auditConfirmed(pr, i, d, "merge", "合入已确认：PR "+x.PR.ID+"（head "+x.PR.Head+"）已进入 "+x.PR.Base)
 	// The merge write is confirmed here: a pre-merge chain the wait still
 	// carries — hosted checks, publish, review — is genuinely over, so the
@@ -1307,7 +1420,15 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 		d.Detail = "Partial delivery: " + d.Partial
 		x.Pending = ""
 		d.Wait = nil
-		return d.save(ctx, pr, i.ID)
+		s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
+		if e := d.save(ctx, pr, i.ID); e != nil {
+			return e
+		}
+		// A partial receipt keeps the issue open: only progress already
+		// contained in the merged formal head is retired; progress still
+		// holding unreceived work stays for the resumed claim.
+		s.retireDeliveredProgress(ctx, pr, i.ID, x.PR.Head, false)
+		return nil
 	}
 	fresh, e := h.Get(ctx, i.ID)
 	if e != nil {
@@ -1379,6 +1500,7 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	if key, _ := s.ownedLease(pr.Name, i.ID); key == "" && d.FinishNotice == "" {
 		d.FinishNotice = hash(pr.Name+"/"+i.ID, "finish")
 	}
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	if e := d.save(ctx, pr, i.ID); e != nil {
 		return e
 	}
@@ -1388,6 +1510,7 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	// receipt recovery and a reconciliation of a pre-close issue copy all
 	// converge on this path, so every real closure marks the same way.
 	s.markIssueEnd(pr.Name, i.ID, s.now())
+	s.retireDeliveredProgress(ctx, pr, i.ID, x.PR.Head, true)
 	if d.FinishNotice != "" && x.ApprovalMessage == "" {
 		// No approval receipt will report this terminal: the notice goes out
 		// here. When a receipt exists, resolvePending emits it and carries
@@ -1549,6 +1672,18 @@ func (s *Server) clearFinishNotice(ctx context.Context, project, issue, notice, 
 	}
 }
 
+// preMergeHold reports whether the decision rests on the pre-merge
+// breakpoint (#688): an approved, unmerged candidate stopped by a
+// pre-merge external step with no merge write issued. This is a human
+// pause: it holds on its own persisted state — independent of any
+// residual Wait record — and stays inert across background scans,
+// reads, backoff and restart until an explicit resume lifts the hold.
+func preMergeHold(d *decision) bool {
+	x := d.Delivery
+	return d.Hold == "needs_input" && x != nil && x.PreMerge &&
+		x.Pending == "merge" && x.Authorized && !x.PR.Merged
+}
+
 // Only move past a pending write when the provider confirms its effect.
 // An ambiguous response never results in a second blind write. A read that
 // succeeds but names another candidate — or a PR closed externally — is a
@@ -1557,6 +1692,17 @@ func (s *Server) clearFinishNotice(ctx context.Context, project, issue, notice, 
 // dead PR can never hold the queue forever or provoke a repeated write.
 func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decision) error {
 	x := d.Delivery
+	if preMergeHold(d) {
+		// The pre-merge breakpoint holds for its human (#688): no merge was
+		// issued, so there is no receipt to reconcile and the pass never
+		// re-drives a needs_input stop on its own — not through a residual
+		// wait, not through a scan, not after a restart. The guard sits
+		// before any external read: a lookup or reconciliation here could
+		// arm a wait or return the round and silently release the human's
+		// pause. Only the human's resume — which lifts the hold — moves
+		// this record.
+		return nil
+	}
 	// The reconciliation serves the interrupted step the chain is armed
 	// for: a pending publish read is the publish stage's read, and a
 	// resting approval re-checking its candidate continues the publish
@@ -1595,7 +1741,7 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 			// publish path may re-drive — after its full revalidation. Any
 			// other stale wait never re-publishes: a d.Wait alone proves
 			// nothing about an unknown receipt.
-			return s.republish(ctx, pr, i, d)
+			return s.republish(ctx, pr, i, d, actual)
 		}
 		// Everything else falls through to the identity and receipt checks
 		// below: an external merge closes per the receipt rules, a tampered
@@ -1630,6 +1776,20 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 				if p.IsTransient(e) {
 					return s.armWait(ctx, pr, i, d, stage, Safe(e), proofUnknown)
 				}
+				if x.PreMerge {
+					// The resumed breakpoint's reconciliation read refused
+					// deterministically (#688): the fresh bounded cause shows
+					// and the breakpoint stays, so the human can resume again —
+					// the failure proves no merge was issued.
+					laneClear(d)
+					d.Wait = nil
+					d.Hold = "needs_input"
+					d.Detail = "merge: " + Safe(e)
+					if saveErr := d.save(ctx, pr, i.ID); saveErr != nil {
+						return errors.Join(saveErr, e)
+					}
+					return e
+				}
 				return e
 			}
 		}
@@ -1647,6 +1807,9 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 	}
 	switch x.Pending {
 	case "gate":
+		if x.Policy != policy(pr) {
+			return s.returnToLead(ctx, pr, i, d, deliveryRulesChanged)
+		}
 		// The pre-approval CI gate re-reads the verdict on its persisted
 		// schedule; the pass, the failure and the stale-candidate exits all
 		// live in the gate itself. A host that lost its CI gate between
@@ -1736,6 +1899,17 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 			return s.afterMerge(ctx, pr, i, d)
 		}
 		if x.Pending == "merge" {
+			if x.PreMerge {
+				// The human resumed the pre-merge breakpoint (#688): the reads
+				// above reconciled the remote truth read-only, so land
+				// re-validates everything and continues the merge — never a
+				// fresh Team round over the unchanged candidate. The marker
+				// stays: land clears it only at its own write boundary, so a
+				// transient preflight failure there keeps the pre-write
+				// identity through the automatic backoff instead of leaving
+				// a Pending="merge" record that reads as an issued merge.
+				return s.land(ctx, pr, i, d, true)
+			}
 			// The merge receipt is still unconfirmed: never a second blind
 			// write. The candidate leaves the queue — an unresolved receipt
 			// must not hold later candidates back — while the delivery
@@ -1759,6 +1933,9 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 		return s.land(ctx, pr, i, d, true)
 	}
 	if x.Pending == "" && d.Hold == "approval" && !actual.Merged && !actual.Closed {
+		if x.Policy != policy(pr) {
+			return s.returnToLead(ctx, pr, i, d, deliveryRulesChanged)
+		}
 		// The reads confirmed the exact reviewed candidate still rests at
 		// its human approval gate: a stale automatic wait must not keep
 		// masking the approval the human still owes. It goes, and the gate

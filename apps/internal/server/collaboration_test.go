@@ -45,6 +45,30 @@ func decodeCollaboration(t *testing.T, body []byte) collaborationReport {
 	return rep
 }
 
+func TestCollaborationWithdrawsBothDelegationsWhenStoppingContinuation(t *testing.T) {
+	t.Parallel()
+	oldSession, current := p.RunSession("old"), p.RunSession("current")
+	source := p.WorkerSource{Session: oldSession, Member: "dev", Delegation: 1}
+	events := []p.Event{
+		{Kind: "assign", Session: oldSession, To: "dev", Delegation: 1},
+		{Kind: "assign", Session: current, To: "dev", Delegation: 1},
+		{Kind: "assign", Session: current, To: "dev", Delegation: 2, WorkerSource: &source},
+		{Kind: "stop", Session: current, To: "dev", Delegation: 2, WorkerSource: &source},
+	}
+	members, unattributed := projectMembers(events, current, nil)
+	if len(members) != 2 || unattributed != 0 {
+		t.Fatalf("expected two attributed member instances, got %+v and %d unattributed events", members, unattributed)
+	}
+	for _, m := range members {
+		for _, round := range m.Rounds {
+			wantStopped := m.Session == oldSession || round.Round == 2
+			if !round.Assigned || round.Stopped != wantStopped {
+				t.Errorf("session %s: want assigned round %d with stopped=%t, got %+v", m.Session, round.Round, wantStopped, round)
+			}
+		}
+	}
+}
+
 // sha returns a syntactically full commit SHA for fixtures.
 func sha(b byte) string { return strings.Repeat(string(b), 40) }
 

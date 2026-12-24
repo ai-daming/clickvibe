@@ -78,7 +78,7 @@ func (h *feishuHub) actionsTracked(ctx context.Context, root, key string, it pro
 		return
 	}
 	cardKey := "card/" + root + "/" + key
-	prior, res := h.claimOutboundStatus(cardKey)
+	prior, res, claimErr := h.claimOutboundStatus(cardKey)
 	if res != claimProceed {
 		if res == claimExists {
 			// The card part was already attempted under this notice: a replay
@@ -105,9 +105,14 @@ func (h *feishuHub) actionsTracked(ctx context.Context, root, key string, it pro
 			if it.Project == h.cfg.Project {
 				auditProject, auditIssue = it.Project, it.Issue.ID
 			}
+			reason := "claim_not_persisted"
+			if claimErr != nil {
+				reason = errMessage(claimErr, h.secrets)
+				h.logf("intake: %s", reason)
+			}
 			h.audit(auditFact{Project: auditProject, Issue: auditIssue, Entry: auditEntryCardSend,
 				RequestID: key + "/actions", Candidate: it.PR.Head, Outcome: auditFailed,
-				Reason: "claim_not_persisted"})
+				Reason: reason})
 			tr.add(protocol.ReceiptNotSent)
 		}
 		return

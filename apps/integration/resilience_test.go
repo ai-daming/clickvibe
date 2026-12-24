@@ -98,6 +98,20 @@ func resFindDecision(t *testing.T, pr p.Project, want func(string, resDecision) 
 	return "", resDecision{}
 }
 
+// resAssertNextOnce asserts the automatic wait carries a structured next
+// check time and that its absolute moment renders exactly once in the
+// user-facing reply — the schedule is stated once, never duplicated.
+func resAssertNextOnce(t *testing.T, it p.Item) {
+	t.Helper()
+	if it.WaitNext == nil || it.WaitNext.IsZero() {
+		t.Fatalf("the automatic wait must carry a structured next check time: %+v", it)
+	}
+	rendered := it.WaitNext.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00")
+	if n := strings.Count(it.Reply(), rendered); n != 1 {
+		t.Fatalf("the next check time must appear exactly once, got %d: %s", n, it.Reply())
+	}
+}
+
 // resShiftWaitNext moves only wait.next of one persisted decision record
 // into the past, in the test repository alone. The original JSON is spliced
 // at exactly the next value — no re-marshal, so every other field of the
@@ -127,26 +141,16 @@ func resShiftWaitNext(t *testing.T, pr p.Project, ref string) {
 }
 
 // resServe runs the real Runner entry once over exactly one claimed job.
-func resServe(t *testing.T, url, runtime string, models p.Models) {
+func resServe(t *testing.T, url, runtime string, models p.Models, patterns ...string) map[string][]string {
 	t.Helper()
 	cfg := node.Config{Server: url, Runtime: runtime, Models: models}
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
-	if err := node.Serve(ctx, cfg, "secret", "", true, team.Dispatch); err != nil {
+	run, captured := captureTeamFiles(t, team.Dispatch, patterns...)
+	if err := node.Serve(ctx, cfg, "secret", "", true, run); err != nil {
 		t.Fatal(err)
 	}
-}
-
-// resLeadIn returns every saved Lead prompt across all team runs under one
-// Runner runtime: each member writes its prompts into its private TMPDIR
-// under the team directory.
-func resLeadIn(t *testing.T, runtime string) []string {
-	t.Helper()
-	matches, _ := filepath.Glob(filepath.Join(runtime, "*", "tmp", "lead", "lead-in-*"))
-	if len(matches) == 0 {
-		t.Fatal("no saved lead prompts", runtime)
-	}
-	return matches
+	return captured
 }
 
 func TestResilienceRateLimitAutoWaitRecovery(t *testing.T) {
@@ -215,11 +219,21 @@ echo 'I finished this turn.'
 	if e != nil || it.Status != "blocked" {
 		t.Fatalf("the rate-limited issue must read as an automatic wait: %+v %v", it, e)
 	}
-	for _, want := range []string{"正在自动退避重试", "第 1 次", "无需人工介入", "速率限制"} {
+	// The wait line states the scheduling promise (automatic backoff, first
+	// attempt, no human needed) plus the real facts: the interrupted stage
+	// and the raw provider cause — never the retired Runner-side Chinese
+	// classification, which the Server alone owns now (#870).
+	for _, want := range []string{"正在自动退避重试", "第 1 次", "无需人工介入", "模型调用阶段", "429 rate limit exceeded"} {
 		if !strings.Contains(it.Detail, want) {
 			t.Fatalf("the wait line must carry %q: %s", want, it.Detail)
 		}
 	}
+	for _, gone := range []string{"速率限制"} {
+		if strings.Contains(it.Detail, gone) {
+			t.Fatalf("the wait line must not resurrect the retired Runner classification %q: %s", gone, it.Detail)
+		}
+	}
+	resAssertNextOnce(t, it)
 	if it.Status == "paused" || it.Status == "approval" || it.Status == "needs_input" {
 		t.Fatalf("a rate limit must never manufacture a human to-do: %+v", it)
 	}
@@ -452,16 +466,16 @@ echo 'I finished this turn.'
 	// Round 2: real model scripts — a real worker writes the fix, the
 	// reviewer re-judges with the diagnosis in its prompt, the checks re-run
 	// on the new head, and only then does the merge go through.
-	resServe(t, httpd.URL, runtime, models)
+	const reviewerPromptFiles = "*/reviewer-in-*"
+	captured := resServe(t, httpd.URL, runtime, models, leadPromptFiles, reviewerPromptFiles)
 
 	// The Lead of the next real round saw the failure bound to its head and
 	// the root-cause tail of the log.
+	if len(captured[leadPromptFiles]) == 0 {
+		t.Fatal("no saved lead prompts from the fix round")
+	}
 	var sawHead, sawTail bool
-	for _, path := range resLeadIn(t, runtime) {
-		b, e := resReadFile(path)
-		if e != nil {
-			t.Fatal(e)
-		}
+	for _, b := range captured[leadPromptFiles] {
 		if strings.Contains(b, "Hosted CI failed") {
 			if strings.Contains(b, failedHead) {
 				sawHead = true
@@ -490,12 +504,7 @@ echo 'I finished this turn.'
 		t.Fatalf("the merged head must carry the real fix: %q", got)
 	}
 	reviewedIn := ""
-	reviewerPrompts, _ := filepath.Glob(filepath.Join(runtime, "*", "tmp", "*", "reviewer-in-*"))
-	for _, path := range reviewerPrompts {
-		b, e := resReadFile(path)
-		if e != nil {
-			t.Fatal(e)
-		}
+	for _, b := range captured[reviewerPromptFiles] {
 		if strings.Contains(b, "ci/go") {
 			reviewedIn = b
 			break
@@ -603,23 +612,33 @@ func TestResilienceRemoteReadTransient(t *testing.T) {
 
 	// One dispatch: the comment read fails transiently before any model
 	// turn, so the run ends at once as an automatic wait.
-	resServe(t, httpd.URL, runtime, models)
+	const leadCalled = "lead/lead-called"
+	captured := resServe(t, httpd.URL, runtime, models, leadCalled)
 
 	if code, hdr, ok := probe.Last(); !ok || code != http.StatusServiceUnavailable || hdr != "1" {
 		t.Fatalf("the real comments read must answer 503 with the transient marker: ok=%v code=%d hdr=%q", ok, code, hdr)
 	}
-	if matches, _ := filepath.Glob(filepath.Join(runtime, "*", "tmp", "lead", "lead-called")); len(matches) != 0 {
+	if len(captured[leadCalled]) != 0 {
 		t.Fatal("a transient comment-read failure must never wake a model")
 	}
 	it, e := h.Item(ctx, pr.Name, a.ID)
 	if e != nil || it.Status != "blocked" {
 		t.Fatalf("the failed read must read as an automatic wait: %+v %v", it, e)
 	}
-	for _, want := range []string{"正在自动退避重试", "第 1 次", "无需人工介入", "外部服务暂时不可用（服务端故障）"} {
+	// Same semantics as the rate-limit wait above: scheduling promise plus
+	// real facts — the read stage and the raw upstream cause — instead of
+	// the retired Runner-side Chinese classification (#870).
+	for _, want := range []string{"正在自动退避重试", "第 1 次", "无需人工介入", "项目状态读取阶段", "HTTP 503", "comments upstream temporarily unreachable"} {
 		if !strings.Contains(it.Detail, want) {
 			t.Fatalf("the wait line must carry %q: %s", want, it.Detail)
 		}
 	}
+	for _, gone := range []string{"服务端故障"} {
+		if strings.Contains(it.Detail, gone) {
+			t.Fatalf("the wait line must not resurrect the retired Runner classification %q: %s", gone, it.Detail)
+		}
+	}
+	resAssertNextOnce(t, it)
 	// The persisted wait keeps the original redacted upstream reason while
 	// the projected line above carries only the short Chinese summary.
 	_, d := resFindDecision(t, pr, func(_ string, d resDecision) bool { return d.Wait != nil })
@@ -637,13 +656,4 @@ func TestResilienceRemoteReadTransient(t *testing.T) {
 	if _, e := gitE(t, pr.Path, "show", "main:feature.txt"); e == nil {
 		t.Fatal("nothing may merge while the external read waits")
 	}
-}
-
-// resReadFile reads one small prompt file.
-func resReadFile(path string) (string, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return "", err
-	}
-	return string(b), nil
 }

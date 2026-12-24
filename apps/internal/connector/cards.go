@@ -201,8 +201,8 @@ func (h *feishuHub) sign(item protocol.Item, root, action string) cardBind {
 }
 
 // cardPayload renders one card JSON 2.0 document, or reports that the item's
-// status needs no card. It carries only the issue number, the candidate head
-// for approvals, the signed actions and the Web Console fallback note. An
+// status needs no card. Approval cards include the candidate's decision facts.
+// The signed actions and the Web Console fallback note remain available. An
 // open body proposal replaces the regular card: the proposer must see the
 // proposed title and body with the reason, and decide explicitly. mentions,
 // when non-empty, adds one markdown element of deduplicated <at> tags so a
@@ -238,7 +238,11 @@ func (h *feishuHub) cardPayload(item protocol.Item, root string, mentions ...[]s
 	if item.Status == "approval" {
 		line += " 候选 " + clipRunes(item.PR.Head, 64)
 	}
-	elements := []any{
+	var elements []any
+	if item.Status == "approval" {
+		elements = h.approvalCardDetails(item)
+	}
+	elements = append(elements,
 		cardButton("primary_btn", primaryLabel, primary, false),
 		map[string]any{"tag": "form", "name": fsCardForm, "elements": []any{
 			map[string]any{"tag": "input", "name": "feedback",
@@ -246,19 +250,29 @@ func (h *feishuHub) cardPayload(item protocol.Item, root string, mentions ...[]s
 			cardButton("submit_feedback", sub, h.sign(item, root, "reply"), true),
 		}},
 		map[string]any{"tag": "markdown", "content": "若卡片未启用，请到 Web Console 这张工单操作。"},
-	}
-	if m := mentionMarkup(ids); m != "" {
+	)
+	m := mentionMarkup(ids)
+	if m != "" {
 		elements = append(elements, map[string]any{"tag": "markdown", "content": m})
 	}
-	return map[string]any{
+	body := map[string]any{"elements": elements}
+	card := map[string]any{
 		"schema": "2.0",
 		"config": map[string]any{"update_multi": true},
 		"header": map[string]any{
 			"title":    map[string]any{"tag": "plain_text", "content": line + " " + title},
 			"template": color,
 		},
-		"body": map[string]any{"elements": elements},
-	}, true
+		"body": body,
+	}
+	if item.Status == "approval" && m != "" {
+		// The summary and PR link have fixed bounds. An unusually large
+		// approver list must still leave an actionable card.
+		if raw, _ := json.Marshal(card); len(raw) > fsProgressCardBytes {
+			body["elements"] = elements[:len(elements)-1]
+		}
+	}
+	return card, true
 }
 
 // proposalCard renders the body-proposal decision card below the full

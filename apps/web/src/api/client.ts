@@ -46,13 +46,18 @@ function networkError(): ApiError {
 // (old Safari): the helper falls back to AbortController + setTimeout with
 // the same duration, so the first request can never hang forever and a
 // timeout stays distinguishable from a plain network failure.
-async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+async function apiFetch<T>(
+  path: string,
+  init?: RequestInit,
+  timeoutMs = TIMEOUT_MS,
+  read: (res: Response) => Promise<T> = readJson<T>,
+): Promise<T> {
   const nativeTimeout = typeof AbortSignal.timeout === 'function'
   const ctrl = nativeTimeout ? null : new AbortController()
   const timer = ctrl
     ? setTimeout(() => {
         ctrl.abort(new DOMException('The operation timed out.', 'TimeoutError'))
-      }, TIMEOUT_MS)
+      }, timeoutMs)
     : null
   try {
     let res: Response
@@ -61,7 +66,7 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
         ...init,
         cache: 'no-store',
         headers: { Accept: 'application/json', ...init?.headers },
-        signal: nativeTimeout ? AbortSignal.timeout(TIMEOUT_MS) : ctrl!.signal,
+        signal: nativeTimeout ? AbortSignal.timeout(timeoutMs) : ctrl!.signal,
       })
     } catch (err) {
       if (err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
@@ -69,7 +74,13 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
       }
       throw networkError()
     }
-    return await readJson(res)
+    if (!res.ok) {
+      // Error bodies can contain private diagnostics and need not finish for
+      // the caller to receive a status.
+      void res.body?.cancel().catch(() => {})
+      throw new ApiError(res.status, friendly(res.status))
+    }
+    return await read(res)
   } finally {
     // The fallback timer must not outlive the response body read.
     if (timer !== null) clearTimeout(timer)
@@ -77,13 +88,6 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 async function readJson<T>(res: Response): Promise<T> {
-  if (!res.ok) {
-    // Return the local wording immediately: the error body is never awaited
-    // or parsed, so a slow or non-contractual error body cannot delay or
-    // influence the failure. The connection is released without reading it.
-    void res.body?.cancel().catch(() => {})
-    throw new ApiError(res.status, friendly(res.status))
-  }
   const ct = res.headers.get('Content-Type') ?? ''
   if (!ct.includes('json')) {
     void res.body?.cancel().catch(() => {})
@@ -106,23 +110,49 @@ export async function apiGet<T>(path: string, init?: RequestInit): Promise<T> {
   return apiFetch<T>(path, init)
 }
 
-export async function apiPost<T>(
-  path: string,
-  body?: unknown,
-  init?: RequestInit,
-): Promise<T> {
-  return apiFetch<T>(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body ?? {}),
-    ...init,
+export function apiGetNDJSON(path: string): Promise<Blob> {
+  return apiFetch(path, { headers: { Accept: 'application/x-ndjson' } }, undefined, async (res) => {
+    const type = res.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()
+    if (type !== 'application/x-ndjson') {
+      void res.body?.cancel().catch(() => {})
+      throw new ApiError(res.status, '服务返回了无法下载的数据格式')
+    }
+    try {
+      return await res.blob()
+    } catch (err) {
+      if (err instanceof DOMException && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+        throw timeoutError()
+      }
+      throw networkError()
+    }
   })
 }
 
-// apiPostForm submits the multipart talk contract: one payload part with the
-// JSON talk request plus repeatable files parts. The same no-store, redacted
-// error contract applies; the timeout is slightly longer because uploads of
-// up to 50 MiB travel in the body.
-export async function apiPostForm<T>(path: string, form: FormData): Promise<T> {
-  return apiFetch<T>(path, { method: 'POST', body: form })
+export async function apiPost<T>(
+  path: string,
+  body?: unknown,
+  { timeoutMs, ...init }: RequestInit & { timeoutMs?: number } = {},
+): Promise<T> {
+  // The browser supplies the multipart boundary for FormData.
+  const data = body instanceof FormData
+    ? { body }
+    : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) }
+  return apiFetch<T>(path, { method: 'POST', ...data, ...init }, timeoutMs)
+}
+
+// The server reads uploads for up to 60s before starting the round.
+// Keep the normal network allowance for the response. Older servers do
+// not advertise the budget, so use a finite fallback for long discussions.
+export function discussionTimeout(roundMs?: number): number {
+  return roundMs && roundMs > 0 ? roundMs + 60_000 + TIMEOUT_MS : 15 * 60_000
+}
+
+export function apiTalk<T>(payload: Record<string, unknown>, files: File[], roundMs?: number) {
+  const timeoutMs = payload.issue ? undefined : discussionTimeout(roundMs)
+  const path = '/api/conversations/talk'
+  if (!files.length) return apiPost<T>(path, payload, { timeoutMs })
+  const form = new FormData()
+  form.append('payload', JSON.stringify(payload))
+  for (const file of files) form.append('files', file)
+  return apiPost<T>(path, form, { timeoutMs })
 }

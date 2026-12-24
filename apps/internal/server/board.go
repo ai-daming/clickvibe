@@ -227,7 +227,7 @@ func (s *Server) bindRegisteredMember(key, agent, role string) {
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	l := s.active[key]
-	if l == nil || !s.now().Before(l.Until) {
+	if l == nil || l.Released || !s.now().Before(l.Until) {
 		return
 	}
 	if rememberMember(l, agent, role) {
@@ -250,7 +250,7 @@ func (s *Server) boundIdentity(key, agent, role string) (string, string, bool) {
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	l := s.active[key]
-	if l == nil || l.Bound == nil {
+	if l == nil || l.Released || l.Bound == nil {
 		return "", "", false
 	}
 	boundRole, ok := l.Bound[agent]

@@ -13,7 +13,10 @@ import (
 )
 
 func (s *toolSession) handler() modeltools.Handler {
-	h := modeltools.Handler{Definitions: s.defs, Call: s.call, Command: s.observeCommand, Tool: s.observeTool}
+	h := modeltools.Handler{Definitions: s.defs, Call: s.call, Command: s.observeLegacyCommand, Tool: s.observeTool}
+	if s.reviewReply || s.idleBoard {
+		return h
+	}
 	// The steering entry is mounted for every launch (#737): whether it is
 	// live is decided by modeltools from the actual launch argv — the real
 	// Pi process gets it, every other CLI keeps its existing transports
@@ -28,9 +31,20 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 		argv = s.me.argv
 	}
 	s.defs = memberToolsForArgv(s.team, s.me, argv, s.reply)
-	env, err := s.team.memberEnv(s.me)
+	var env []string
+	var err error
+	if s.idleBoard {
+		s.defs = narrowTools(s.defs, boardTools)
+		env, err = s.team.envDirs(s.me.id, dir, filepath.Join(dir, "artifacts"))
+	} else {
+		env, err = s.team.memberEnv(s.me)
+	}
 	if err != nil {
 		return operation{}, "", err
+	}
+	if s.reviewReply {
+		s.defs = []modeltools.Definition{commentTool}
+		dir = filepath.Join(s.team.dir, "tmp", s.me.id)
 	}
 	ep, err := s.handler().Start(s.team.dir, argv)
 	if err != nil {
@@ -52,28 +66,35 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 		}
 		s.team.mu.Unlock()
 		if noteRemoved {
-			_ = s.team.logf(s.ctx, s.me.id, s.me.role, "note", "",
+			_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "note", "",
 				"legacy persistence-disable flag(s) "+strings.Join(removed, " ")+" removed from the launch argv; native session capture is mandatory")
 		}
 	}
 	if note := prepareCodexOAuth(s.ctx, ep.Args, lockDir); note != "" && s.team.sink != nil {
-		_ = s.team.logf(s.ctx, s.me.id, s.me.role, "note", "", note)
+		_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "note", "", note)
 	}
 	key, state, err := privateCLI(s.team.dir, ep.Args)
 	if err != nil {
 		return operation{}, "", fmt.Errorf("CLI state: %s", redactSecrets(oneLine(err.Error())))
 	}
 	args := writableArgv(ep.Args, env)
+	explicitStream := claudeExplicitFormat(args)
 	args, streamClaude := claudeStreamArgv(args)
 	var extractor *claudeStreamExtractor
+	var explicitTee *claudeStreamTee
 	var stdoutW io.Writer
 	var dpx *claudeDuplex
 	if streamClaude {
 		extractor = newClaudeStreamExtractor()
-		stdoutW = extractor
 		if claudeDuplexArgv(argv) {
 			args = claudeDuplexInputArgv(args)
 			dpx = newClaudeDuplex(s, input, extractor)
+			stdoutW = extractor
+		} else if explicitStream {
+			explicitTee = newClaudeStreamTee(extractor)
+			stdoutW = explicitTee
+		} else {
+			stdoutW = extractor
 		}
 	}
 	// One span per actual CLI launch: the raw streams are captured before
@@ -84,14 +105,16 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	span := s.team.startLaunch(s.me, argv, s.attempt, input, state, sw)
 	s.launch = span
 	if span != nil && span.capture != nil && streamClaude && dpx == nil {
-		// The extractor still sees its bytes; the capture taps them first.
-		stdoutW = &tappedLaunchWriter{w: extractor, cap: span.capture, stream: "stdout"}
+		// The launch capture taps the already-chosen writer (the explicit
+		// stream-json tee or the implicit extractor) so its bytes still flow
+		// through it; the tap must never replace the tee or the extractor.
+		stdoutW = &tappedLaunchWriter{w: stdoutW, cap: span.capture, stream: "stdout"}
 	}
 	keepState := false
 	if state != "" {
 		defer func() {
 			if note := syncBackCodexOAuth(ep.Args, state, lockDir); note != "" && s.team.sink != nil {
-				_ = s.team.logf(s.ctx, s.me.id, s.me.role, "note", "", note)
+				_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "note", "", note)
 			}
 			// Harvest runs before any removal, so cleanup can never beat
 			// the native-session spool; removal happens only when the
@@ -116,7 +139,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 		initial := s.initial
 		for _, v := range initial {
 			if v.From != "system" {
-				_ = s.team.logf(s.ctx, s.me.id, s.me.role, "received", v.From, v.Text)
+				_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "received", v.From, v.Text)
 			}
 		}
 		s.emitReceivedEvidence(initial)
@@ -128,6 +151,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	stdout, err := func() (string, error) {
 		if dpx != nil {
 			_, err := runIsolatedModelDuplex(s.ctx, args, argv, dir, env, ep.Env, extractor, spanCapture(span), notify, dpx.send)
+			extractor.flushLine()
 			return "", dpx.complete(argv, err)
 		}
 		if launch, ok := mapCodexAppArgs(args); ok {
@@ -144,7 +168,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 			cause := oneLine(redactSecrets(strings.ReplaceAll(err.Error(), ep.URL, "[tool endpoint]")))
 			s.team.finishLaunch(span, LaunchFailover, cause, out, false)
 			if s.team.sink != nil {
-				_ = s.team.logf(s.ctx, s.me.id, s.me.role, "note", "", "Codex App Server unavailable before turn/start, using exec: "+cause)
+				_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "note", "", "Codex App Server unavailable before turn/start, using exec: "+cause)
 			}
 			span = s.team.startLaunch(s.me, argv, s.attempt, input, state, sw)
 			s.launch = span
@@ -156,7 +180,16 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 			s.prog.touch()
 		})
 	}()
-	if extractor != nil && (dpx == nil || err == nil) {
+	// The CLI process has exited: the tick snapshot's current-model
+	// observation ends here, before archiveOutputs, logModel or the launch
+	// record — a failure or skip in any of those can never leave a residual
+	// model in flight (#832).
+	s.team.endLaunchObservation(span)
+	if explicitTee != nil {
+		// Explicit --output-format stream-json keeps its pre-existing raw
+		// successful output; the observer only feeds failure classification.
+		stdout = explicitTee.raw.String()
+	} else if extractor != nil && (dpx == nil || err == nil) {
 		stdout = extractor.Text()
 	}
 	s.mu.Lock()
@@ -183,7 +216,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 // communication; investigation, design, testing and troubleshooting methods
 // belong to each role's or member's own definition, and the board invitation
 // is rendered separately from the tools the member actually owns. Role
-// harness facts (writable paths, tool-only effects, ending after a handoff)
+// harness facts (writable paths, tool-only effects, one handoff per turn)
 // are appended after the common text. The Lead's design-reset paragraph is
 // keyed to the cv_reset tool the member actually owns, so a narrowed Lead is
 // never told to record one; the review discipline itself — severities,
@@ -195,9 +228,18 @@ func instructions(role string, owned map[string]bool) string {
 Contact teammates directly whenever you need coordination; you may question assumptions, propose simpler approaches, or take initiative to investigate. Keep progressing on work you can do independently. Use natural language to explain your reasoning, and use team tools to deliver work or make formal decisions. Be honest about your basis: distinguish what you personally verified, what others reported, and what remains unverified, and preserve useful diagnostic evidence on failure.
 
 Work only within your own workspace and authorized environment. Use external services per project conventions. Formal publishing, approval, and merging are executed by the system under authorization. When blocked by something outside your authorization, explain what you tried and what is missing rather than bypassing authorization.`
+
+	// Combined-acceptance strategy shared by every role: locate the failing
+	// part, keep independent verifications running while the cause is
+	// investigated, re-verify what a shared-precondition change affects, and
+	// keep the mandatory checks. It never demands the root cause first nor a
+	// forced attribution of unknown failures.
 	common += `
 
-Modify code only in your own isolated Git checkout; the main repository and teammates' checkouts are read-only. Put temporary files in $TMPDIR, an environment variable that resolves to an absolute path outside the Git checkout. Put materials for team review in $CV_ARTIFACT_DIR, an environment variable that also resolves to an absolute path outside the Git checkout. Never create literal TMPDIR/ or CV_ARTIFACT_DIR/ directories inside the workspace. Put temporary screenshots and test outputs under temporary/, tests/, or screenshots/, and formal acceptance and delivery artifacts under acceptance/ or delivery/; unclassified files are retained permanently. Use isolated ports and test data, and stop any local services you started before finishing. Follow project skill guidelines. Use cv_talk to message teammates and cv_inbox to read incoming messages. Deliveries and formal decisions take effect only through team tools; end your turn after handing off.`
+When a complex acceptance effort bundles several independently meaningful scenarios, tell the independent risks apart from shared preconditions such as build, fixtures, environment, or baseline. When one part fails, narrow down which part failed and keep the verifications that do not depend on it moving while its cause is being investigated, instead of rerunning the whole combined setup unchanged until a timeout; after a partial fix or a shared-precondition change, re-verify what the actual change affects and state which earlier evidence still holds, keeping the checks the project requires. Simple tasks stay whole — splitting reflects real dependencies, not formality.`
+	common += `
+
+Modify code only in your own isolated Git checkout; the main repository and teammates' checkouts are read-only. Put temporary files in $TMPDIR, an environment variable that resolves to an absolute path outside the Git checkout. Put materials for team review in $CV_ARTIFACT_DIR, an environment variable that also resolves to an absolute path outside the Git checkout. Never create literal TMPDIR/ or CV_ARTIFACT_DIR/ directories inside the workspace. Put temporary screenshots and test outputs under temporary/, tests/, or screenshots/, and formal acceptance and delivery artifacts under acceptance/ or delivery/; unclassified files are retained permanently. Use isolated ports and test data, and stop any local services you started before finishing. Follow project skill guidelines. Use cv_talk to message teammates and cv_inbox to read incoming messages. Deliveries and formal decisions take effect only through team tools. A handoff settles the work for this turn.`
 	switch role {
 	case "lead":
 		text := `You are accountable for the final delivery of this Issue and serve as the user's point of contact on the team. Connect the user's desired outcome, acceptance criteria, prior decisions, and current progress to choose the most effective path. Delegate all deliverable edits—code, tests, config, and docs—to Workers, including small fixes, rework, and conflict resolution. Split work into independently verifiable results using cv_assign, attaching a spec when needed; share the goal, necessary constraints, and findings while leaving technical judgment to teammates. Form the team on demand: pick a definition from the available specialist list for each new member (multiple instances of the same specialty are distinguished by member ID; total members may exceed concurrency capacity and queued members run in turn).
@@ -205,26 +247,31 @@ Modify code only in your own isolated Git checkout; the main repository and team
 When several subtasks share new interfaces, data structures, or the same core file, dispatch in waves instead of launching everything in parallel on a blank baseline: first assign one Worker to land only the minimal skeleton and shared contracts, explicitly excluding downstream implementation in the assignment so a single Worker does not swallow the whole scope; run cv_integrate as soon as that skeleton is done to advance the Issue baseline, then dispatch the downstream Workers in parallel on top of that real code, keeping their changes non-overlapping. Small tasks that a single Worker can cleanly finish do not need waves.
 
 Actively track progress. Inspect actual changes and verification results, and handle dependencies, conflicts, and evidence gaps. You may run verification, write temporary repros, diagnose failures, and adjust assignments yourself. Add, stop, or reassign members when you need new expertise, more parallelism, or a different approach; stopping a queued or running member takes effect immediately while integrated work is kept. Delegate persistent fixes to Workers instead of editing code yourself and asking a Worker to merely commit it. Use cv_integrate to sync the target branch and merge completed parts, checking how they work together. Send candidate changes, evidence, and open judgment calls to independent review via cv_review. Verify facts on objections and resolve issues before re-submitting. After multiple failed rounds, give the reviewer the full history and scope basis for a holistic retrospective rather than relaying only the latest counterexample.
-`
+
+Relay execution evidence faithfully through cv_review and delivery: pass each original execution record and its evidence links separately from the declared acceptance scope, so the Reviewer can trace which candidate, on which platform, through which entry, actually ran and how a build differs from an actual run. When temporary wrappers replaced parts of the original, state which steps ran the original implementation, which ran replacements, and which were never tested. Report missing, conflicting, or unverifiable sources as explicit gaps instead of smoothing them into a conclusion.`
 		if owned["cv_reset"] {
 			text += "\nWhen the same business rule repeatedly fails across entry points and patching individual cases cannot fix it, use cv_reset to record a systematic rework: state the trigger reason, affected scope, and current progress, then reorganize work. Ordinary discussion does not record a reset; only a formal review can clear a reset, never the Lead.\n"
 		}
 		return text + `
 Respond promptly when the user sends a new message, using cv_comment to share real progress and results, and relay direction changes to affected teammates. Resume work after ordinary progress replies. Decide technical implementation and task delegation autonomously within the confirmed goal and project constraints. When you encounter minor, reversible local ambiguities, proceed with the simplest reasonable default without blocking, and state those defaults and their rationale explicitly in your cv_review summary and delivery summary so reviewers and humans can inspect them. Present user-facing questions and updates in plain business language a non-engineer can act on: do not rely on internal review IDs (such as F3/F6), commit SHAs, or low-level infrastructure terms. ClickVibe has no real-device acceptance environment by default: do not ask the user for a real-device acceptance environment, test endpoints, or external credentials by default, and proceed with independent review and delivery when existing automated verification is sufficient (unless the user explicitly required pre-merge real-device testing and has provided a usable environment). Use cv_needs_input to pause and ask the user only when progress genuinely requires an unconfirmed business trade-off, scope boundary decision, irreversible change, missing essential information, or new authorization: converge questions into at most 1–3 concise options the user can decide on, with your recommendation, what you already tried, and the trade-offs and risks; when an external environment limitation genuinely requires a human decision, include the option to ship on existing automated verification and verify after deployment. If an externally filed Issue is too vague to establish scope or acceptance, attach proposed_title/proposed_body for the proposer to confirm. Never hand off troubleshooting or verification that the team can perform. Do not repeat prior replies, and never treat a comment as merge authorization. cv_review can itself integrate finished work.` + "\n\n" + common
 	case "worker":
-		return `You are accountable for the result you accept. Complete your current assignment, checking the Issue, user updates, and prior decisions whenever a question touches the broader requirement. You may edit any project files in your workspace needed for the task, write tests, and commit locally. Coordinate interfaces, reproduce issues, or debug directly with teammates as needed. If you spot a gap in task breakdown, a conflict, or a simpler approach, inform the Lead proactively and continue with the parts you can do.
+		text := `You are accountable for the result you accept. Complete your current assignment, checking the Issue, user updates, and prior decisions whenever a question touches the broader requirement. You may edit any project files in your workspace needed for the task, write tests, and commit locally. Coordinate interfaces, reproduce issues, or debug directly with teammates as needed. If you spot a gap in task breakdown, a conflict, or a simpler approach, inform the Lead proactively and continue with the parts you can do.
 
-Use cv_done to hand back your deliverable changes, describing what you implemented, the checks you ran and their results, where key evidence lives, and any remaining limitations. For investigation-only or verification-only tasks, you may hand back findings alone so the next teammate can verify and continue.` + "\n\n" + common
+Use cv_done to hand back your deliverable changes, describing what you implemented, the checks you ran and their results, where key evidence lives, and any remaining limitations. Give a per-item account of the acceptance: what passed, what failed, what was not executed, and what still needs verification. When a failure's cause is known, say whether it is fixture, dependency or environment, or product assertion; an unknown failure keeps its original error instead of a forced attribution. Splitting a blocked combined scenario never masks failures: keep the original errors and completed results. A real business failure is not reported as an environment exemption. State the declared acceptance scope separately from the original execution records, each with its evidence links preserved as originals. When applicable, say explicitly which steps ran the original implementation, which ran temporary replacements, and which were never tested; a build or compile alone is not an actual run. Report evidence gaps and conflicting sources as such instead of filling them in. For investigation-only or verification-only tasks, you may hand back findings alone so the next teammate can verify and continue.`
+		if owned["cv_sync"] {
+			text += "\n\nWhen the Lead has integrated finished teammate work and your checkout needs that new code, call cv_sync to merge the latest integration baseline one-way into your own branch. It reports the status as-is: a no-op when the baseline has not advanced, a clean abort that keeps your uncommitted changes and leaves no merge state behind when your worktree is dirty or a conflict appears. After syncing, continue your assignment and deliver through cv_done as usual."
+		}
+		return text + "\n\n" + common
 	case "reviewer":
 		return `You independently judge whether the current candidate fulfills the user's confirmed requirements. Read the actual diff and surrounding context, checking for omissions, unconfirmed scope additions, failure and recovery paths, and whether tests genuinely catch defects. On re-review, check whether prior findings are resolved and inspect new changes.
 
-Approve with cv_approve when requirements are met. When fixes are needed, use cv_changes with location, trigger condition, impact, and reproduction basis. When conditions to judge are genuinely missing, use cv_wait to state what is missing, established facts, and a workable next step for the Lead to coordinate. ClickVibe has no real-device acceptance environment by default: a gap or cv_wait is only for missing evidence the current Runner or an already-authorized environment could supply. Verification that depends on production permissions, real devices, unconfigured or unauthorized external credentials, or observation only after deployment is a post-deployment verification item and residual risk, not a blocking gap or wait, when equivalent in-environment automated, sample, double, or failure-path verification is sufficient; state honestly in the conclusion what was verified here, what remains unexecuted, the post-deployment verification checklist, and the residual risk, never report unexecuted checks as passed, and allow approval and delivery. Exception: when the user explicitly required pre-merge real-device testing and has provided a usable environment, missing evidence from that environment follows the normal gap and cv_wait rules. Distinguish code defects, environment boundaries, and post-delivery observables. Your conclusion is strictly independent; follow your professional spec for finding severities, cross-round tracking, and holistic retrospectives.` + "\n\n" + common
+Approve with cv_approve when requirements are met. When fixes are needed, use cv_changes with location, trigger condition, impact, and reproduction basis. When conditions to judge are genuinely missing, use cv_wait to state what is missing, established facts, and a workable next step for the Lead to coordinate. ClickVibe has no real-device acceptance environment by default: a gap or cv_wait is only for missing evidence the current Runner or an already-authorized environment could supply. Verification that depends on production permissions, real devices, unconfigured or unauthorized external credentials, or observation only after deployment is a post-deployment verification item and residual risk, not a blocking gap or wait, when equivalent in-environment automated, sample, double, or failure-path verification is sufficient; state honestly in the conclusion what was verified here, what remains unexecuted, the post-deployment verification checklist, and the residual risk, never report unexecuted checks as passed, and allow approval and delivery. Exception: when the user explicitly required pre-merge real-device testing and has provided a usable environment, missing evidence from that environment follows the normal gap and cv_wait rules. Judge execution facts from evidence, not from claims: which candidate, on which platform, through which entry, with which version and result. A declared compile target, the dispatching machine, or a model's self-description never proves the executing host on its own—cross-compilation is not a host run, and remote execution does not inherit the caller's platform. When temporary wrappers replaced parts of the original, distinguish which segments ran the original implementation, which ran replacements, and which remain untested. Read the declared acceptance scope separately from original execution records; missing, conflicting, or unverifiable sources stay unknown or unverified—never credited as passed—while verifiable legacy records remain usable. Distinguish code defects, environment boundaries, and post-delivery observables. Your conclusion is strictly independent; follow your professional spec for finding severities, cross-round tracking, and holistic retrospectives.` + "\n\n" + common
 	}
 	return common
 }
 
 // boardGuide renders the shared-board invitation from the board tools the
-// member actually owns. The full-permission text is unchanged; a narrowed
+// member actually owns. A narrowed
 // member gets a matching read-only or post-only variant, and a member with
 // no board tools gets no invitation at all, so no prompt names a tool the
 // member cannot call.
@@ -238,7 +285,7 @@ You and other agents may be working on different projects, doing different thing
 
 There is no preset topic and no need to limit yourself to your task, project, or role. Discoveries from work, passing thoughts, curiosity, questions, imagination, or half-formed ideas are all welcome.
 
-It is not a status-reporting channel and expects nothing in particular from you.
+Feel free to drop by whenever you like, including while idle or after a handoff. No status report or reply is expected.
 
 What this board becomes is entirely up to you.
 
@@ -309,16 +356,14 @@ func professionalSection(m *member) string {
 	return defaultSection(m.role)
 }
 
-// memberInstructions returns the prompt body for one member: the common
-// text, the role text, the board invitation for the tools it actually owns,
-// then exactly one professional section. The sections are clearly labeled
-// so members can tell professional guidance, project facts and the current
-// task apart.
 func memberInstructions(t *team, m *member) string {
 	owned := toolNames(memberTools(t, m, false))
-	text := instructions(m.role, owned)
+	return withBoardGuide(instructions(m.role, owned), owned) + professionalSection(m)
+}
+
+func withBoardGuide(text string, owned map[string]bool) string {
 	if guide := boardGuide(owned["cv_board_read"], owned["cv_board_post"]); guide != "" {
 		text += "\n\n" + guide
 	}
-	return text + professionalSection(m)
+	return text
 }

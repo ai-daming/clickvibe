@@ -41,8 +41,10 @@ import (
 // from the reviewer's word, no invitation can commission a reserved
 // participant name, each invited member concludes the invitation once, and
 // only a member the invitation actually commissioned can conclude it — a
-// forged member id, a borrowed assignment or a slipped-in object refuses
-// the record. A conclusion without an invitation is the default single
+// forged member id, a borrowed assignment or an object that does not bind
+// the invitation's material refuses the record; a partial pass of an archived
+// object inside a candidate invitation binds that candidate context and its
+// content digest, and never publishes the candidate. A conclusion without an invitation is the default single
 // reviewer: it may follow a completed review unit as the independent
 // re-review, but it can never step in front of a delivery invitation the
 // history still holds open — the invited reviewers stand or fall together,
@@ -171,9 +173,11 @@ func (s *Server) recordRound(ctx context.Context, key string, r p.Review) error 
 				return fmt.Errorf("review round %d belongs to an object review; the batch binds the archived object, not a Git candidate", r.Round)
 			}
 		} else {
-			if r.Object != "" {
-				return fmt.Errorf("review round %d is invited for candidate %s; a partial pass of an object never joins a candidate review batch", r.Round, shortDigest(inv.Head))
-			}
+			// A conclusion of a candidate invitation binds the invited
+			// candidate and baseline even when it names an archived object as
+			// a partial pass: that record is kept and verified by name and
+			// content digest, and delivery refuses it as a partial pass rather
+			// than publishing the candidate.
 			if r.Head != inv.Head || r.Base != inv.Base || r.Digest != inv.Digest {
 				return fmt.Errorf("review round %d is invited for candidate %s on baseline %s at issue version %s; every conclusion of the batch binds exactly that candidate", r.Round, shortDigest(inv.Head), shortDigest(inv.Base), shortDigest(inv.Digest))
 			}
@@ -364,8 +368,8 @@ func appendRound(rounds []p.Review, r p.Review) []p.Review {
 // claim received at claim time — the boundary between earlier executions'
 // conclusions and this claim's own records. The Server recomputes the
 // delivery decision from that history instead of trusting the submitting
-// team: a structured round must be one this claim recorded — strictly newer
-// than the snapshot — byte-identical to its recorded form, and exactly the
+// team. A snapshot round needs a verified interrupted delivery. Every
+// structured round must be byte-identical to its recorded form and the
 // latest delivery-kind conclusion the full history still supports. A later
 // formal conclusion supersedes an earlier approval; a consult conclusion
 // never does, a delivery invitation nobody answered yet supersedes it, and
@@ -382,14 +386,15 @@ func appendRound(rounds []p.Review, r p.Review) []p.Review {
 // or evidence gap is still open, an unnumbered approval must not publish.
 // Consult conclusions never gate, so they cannot block a legacy delivery
 // either.
-func deliveredRound(d *decision, snap int, r p.Result) error {
+func (s *Server) deliveredRound(ctx context.Context, d *decision, j p.Job, r p.Result) error {
+	snap := len(j.Rounds)
 	v := r.Review
 	if v.Object != "" {
 		return errors.New("submission: a partial approval of a non-code object never publishes the candidate; review the candidate itself and deliver that approval")
 	}
 	if v.Round > 0 {
 		if v.Round <= snap {
-			return fmt.Errorf("submission: review round %d is part of the history this claim received; a round from the claim-time snapshot is never this claim's own conclusion", v.Round)
+			return s.verifyResume(ctx, j, *d, r)
 		}
 		var prev *p.Review
 		for i := range d.Rounds {

@@ -610,20 +610,21 @@ func (e *Engine) reconcileCompressedPayloadLocked(c *conversation, covered map[s
 	}
 }
 
-// archiveRecords reads every record of one scope, following the Server's
-// cursor pagination when no explicit page limit was requested.
-func (e *Engine) archiveRecords(ctx context.Context, scope protocol.IntakeScope, kind string, limit int, after string) ([]protocol.IntakeRecord, error) {
+// archiveRecords reads records of one scope, optionally narrowed by one
+// exact record key (still inside the same verified scope), following the
+// Server's cursor pagination when no explicit page limit was requested.
+func (e *Engine) archiveRecords(ctx context.Context, scope protocol.IntakeScope, kind, key string, limit int, after string) ([]protocol.IntakeRecord, error) {
 	store, ok := e.archiveStore()
 	if !ok {
 		return nil, failStatus(503, "archive", "此部署不支持私有归档读取")
 	}
 	if limit > 0 {
-		return store.IntakeRecords(ctx, protocol.IntakeArchiveFilter{Scope: scope, Kind: kind, Limit: limit, After: after})
+		return store.IntakeRecords(ctx, protocol.IntakeArchiveFilter{Scope: scope, Kind: kind, Key: key, Limit: limit, After: after})
 	}
 	var all []protocol.IntakeRecord
 	cursor := after
 	for {
-		page, err := store.IntakeRecords(ctx, protocol.IntakeArchiveFilter{Scope: scope, Kind: kind, Limit: 500, After: cursor})
+		page, err := store.IntakeRecords(ctx, protocol.IntakeArchiveFilter{Scope: scope, Kind: kind, Key: key, Limit: 500, After: cursor})
 		if err != nil {
 			return nil, causef("archive", e.secrets, err)
 		}

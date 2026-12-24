@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -118,10 +119,24 @@ func (s *Server) setQuestion(key, answered, question string) {
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	l := s.active[key]
-	if l == nil || l.QuestionID == question || (answered != "" && l.QuestionID != answered) {
+	if l == nil || l.Released || l.QuestionID == question || (answered != "" && l.QuestionID != answered) {
 		return
 	}
-	l.QuestionID = question
+	now := s.now().UTC()
+	if question != "" {
+		// An open Lead question stops the execution clock even though the
+		// lease stays retained for the running Team.
+		closeLeaseRun(l, now)
+		l.QuestionID = question
+	} else {
+		l.QuestionID = ""
+		if l.Started || l.Job.Queue != nil {
+			l.RunTracked = true
+		}
+		// The answer resumes the clock from this instant, never charging
+		// the waiting interval.
+		openLeaseRun(l, now)
+	}
 	s.progressChanged(l.Job.Project.Name, l.Job.Issue, false)
 	// The comment has already been delivered. Never invite a duplicate write
 	// on a display failure. The next heartbeat persists the same lease again.
@@ -280,11 +295,21 @@ func (s *Server) started(key string) error {
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	l := s.active[key]
-	if l == nil || l.Started || !s.now().Before(l.Until) {
+	now := s.now()
+	if l == nil || l.Released || l.Started || !now.Before(l.Until) {
 		return nil
 	}
 	n := *l
 	n.Started = true
+	n.RunTracked = true
+	if n.Job.Queue != nil && !n.RunAt.IsZero() {
+		// A mechanical queue verification already started its clock at
+		// dispatch; a later start event must not restart it.
+	} else if n.QuestionID == "" {
+		n.RunAt = now.UTC()
+	} else {
+		n.RunAt = time.Time{}
+	}
 	if err := s.persist(&n); err != nil {
 		return err
 	}

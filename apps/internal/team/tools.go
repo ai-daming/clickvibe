@@ -17,7 +17,24 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
+var commentTool = modeltools.Definition{
+	Name:        "cv_comment",
+	Description: "Post a comment to the human without waiting for a reply. Write in plain business language a non-engineer can act on: do not rely on internal review IDs (such as F3/F6), commit SHAs, or low-level infrastructure terms, and do not ask for a real-device acceptance environment or test endpoints by default.",
+	Schema:      json.RawMessage(`{"type":"object","properties":{"message":{"type":"string"}},"required":["message"],"additionalProperties":false}`),
+}
+
 func toolsFor(role string, board, reply bool) []modeltools.Definition {
+	return toolsForBound(role, board, reply, "")
+}
+
+// toolsForBound renders the model-visible definitions for one member: an
+// invitation that binds a shared object hides both object and object_digest
+// from the Reviewer's formal tools because the program records the invited
+// name and digest itself, while a whole-candidate invitation keeps object
+// for an explicit partial conclusion and never exposes object_digest (the
+// program resolves and locks it). Historical explicit object/object_digest
+// arguments are still accepted by invoke and reach the handoff validation.
+func toolsForBound(role string, board, reply bool, mustObject string) []modeltools.Definition {
 	var defs []modeltools.Definition
 	add := func(name, description string, fields ...string) {
 		props := map[string]any{}
@@ -51,17 +68,23 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 						"specialist": map[string]string{"type": "string", "description": "specialist definition ID this reviewer runs with"},
 						"scope":      map[string]string{"type": "string", "description": "what this reviewer formally judges"},
 					}}}
+			case "object":
+				if role == "reviewer" {
+					props[key] = map[string]string{"type": "string", "description": "Only for an explicit partial conclusion: name one shared archived report (published through CV_ARTIFACT_DIR) to judge instead of the whole candidate. The program resolves and records its archived content digest; an approval of that object is a partial pass and never publishes the candidate."}
+				} else {
+					props[key] = map[string]string{"type": "string"}
+				}
 			case "evidence":
 				props[key] = map[string]string{"type": "string", "description": "verification basis of this conclusion; record never-filed already-fixed background facts here so they stay in the evidence without becoming tracked findings"}
 			case "findings":
 				props[key] = map[string]any{"type": "array", "items": map[string]any{
-					"type": "object", "additionalProperties": false, "required": []string{"severity", "title"},
+					"type": "object", "additionalProperties": false,
 					"properties": map[string]any{
 						"id":       map[string]string{"type": "string", "description": "tracker ID of an existing finding; omit for a new one"},
-						"severity": map[string]string{"type": "string", "description": "blocker, suggestion, gap (only missing evidence the current Runner or an authorized environment could supply), or reset for a systemic defect — the same business rule failing across entry points, where patching the current case is not the fix"},
-						"title":    map[string]string{"type": "string"},
+						"severity": map[string]string{"type": "string", "description": "blocker, suggestion, gap (only missing evidence the current Runner or an authorized environment could supply), or reset for a systemic defect — the same business rule failing across entry points, where patching the current case is not the fix. Required for a new finding; an existing finding referenced by id carries its recorded severity — state it only to repeat it, a different severity is refused"},
+						"title":    map[string]string{"type": "string", "description": "Required for a new finding. An existing finding referenced by id keeps its recorded title when omitted; state it only to restate the subject"},
 						"detail":   map[string]string{"type": "string", "description": "location, trigger, impact, reproduction basis"},
-						"status":   map[string]string{"type": "string", "description": "Use open for a new finding. To mark a finding resolved or overturned, supply its recorded id and this round's basis."},
+						"status":   map[string]string{"type": "string", "description": "Use open for a new finding. To mark a finding resolved or overturned, supply its recorded id and this round's basis; the recorded title and severity are filled in from the review history when omitted."},
 						"basis":    map[string]string{"type": "string", "description": "evidence behind this round's judgment"},
 					}}}
 			default:
@@ -71,7 +94,7 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 		schema, _ := json.Marshal(map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false})
 		defs = append(defs, modeltools.Definition{Name: "cv_" + name, Description: description, Schema: schema})
 	}
-	add("team", "See the team, roles, availability and worker capacity. Pass member to see a teammate's task, status, latest completed result and shared files. Pass member and artifact with an optional byte offset to read a page of a file from a member's shared artifacts directory; repeated calls with the returned offset page through large or UTF-8 text, and binary files come back as base64. Pass artifact and digest to read the exact archived version, including files published by a previous Team.", "member?", "artifact?", "offset?", "digest?")
+	add("team", "See the team, roles, availability and worker capacity. Pass member to see a teammate's task, status, latest completed result and shared files. Recovered Workers are listed with a selector you can pass as member to inspect prior work. Pass member and artifact with an optional byte offset to read a page of a file from a member's shared artifacts directory; repeated calls with the returned offset page through large or UTF-8 text, and binary files come back as base64. Pass artifact and digest to read the exact archived version, including files published by a previous Team.", "member?", "artifact?", "offset?", "digest?")
 	add("talk", "Send a private, free-form message to a teammate by ID (including lead and review). A Lead message can resume a worker's checkout. A message alone never delivers changes.", "to", "message")
 	add("inbox", "Read your new messages.")
 	if board {
@@ -89,24 +112,35 @@ func toolsFor(role string, board, reply bool) []modeltools.Definition {
 	}
 	switch role {
 	case "lead":
-		add("assign", "Delegate tasks to one or more workers in isolated checkouts. Each assignment needs a unique member ID and a task; a new member may also name an available specialist definition by ID in specialist (members of one specialty are distinguished by their IDs). Busy workers receive follow-ups in order, continuing serially if the current handoff is sealed. Supply the plan in spec if the project requires it.", "assignments", "spec?")
-		add("stop", "Stop a worker and withdraw its unintegrated result. Integrated code stays.", "to", "summary?")
+		add("assign", "Delegate tasks to one or more workers in isolated checkouts. Each assignment needs a unique member ID and a task; a new member may also name an available specialist definition by ID in specialist (members of one specialty are distinguished by their IDs). Use a recovered Worker selector as the id to continue its saved work. Busy workers receive follow-ups in order, continuing serially if the current handoff is sealed. Supply the plan in spec if the project requires it.", "assignments", "spec?")
+		add("stop", "Stop a worker or withdraw a recovered result using its selector. Integrated code stays.", "to", "summary?")
 		add("wait", "Wait for a message or a worker result.")
-		add("integrate", "Refresh the target branch and merge finished work. Select worker IDs, omit integrate for all finished work, or pass [] to sync only.", "integrate?")
-		add("review", "Run checks and independent review, or organize a real review roster. Select finished workers to review now, or omit integrate to wait for all. reviewers invites one or more named reviewers in parallel, and the whole roster is recorded as one atomic invitation event before any session starts, each reviewer with its own member id and independent workspace: kind specialist marks a formal scope review the delivery must satisfy — declare a scope only from the confirmed user request, the project rules, or your own explicit decision to include it in this delivery —, kind consult an advisory opinion that never adds a delivery gate, and an empty kind (or omitting reviewers) is the delivery review that can publish. A roster with no unkinded reviewer records its conclusions but runs no delivery: request a delivery review when the complete candidate should be judged. The same invited reviewer may be re-invited with a different kind for a later review — its expertise stays frozen, its member id can never cross into the worker role, and a formal scope already invited stays in the recorded history until satisfied. object names a shared archived artifact (published through CV_ARTIFACT_DIR) to review instead of the candidate: designs and partial results review without any Git change, bound to the content digest, and never publish — pass integrate [] to review now. Supply or update the plan in spec as needed. After fresh human comments, pass carry=true only when they merely asked about progress and nothing else changed: the standing approval of the unchanged candidate is then repeated without re-running checks or review; with reviewers present the review always runs, and the carry is refused when the recorded history no longer supports delivery on its own — a real change request needs new work and a fresh review.", "integrate?", "summary?", "spec?", "carry?", "object?", "reviewers?")
+		add("integrate", "Refresh the target branch and merge finished work. Select worker IDs or recovered Worker selectors, omit integrate for all finished work, or pass [] to sync only.", "integrate?")
+		add("review", "Run checks and independent review, or organize a real review roster. Select finished workers by ID or recovered Worker selector to review now, or omit integrate to wait for all. reviewers invites one or more named reviewers in parallel, and the whole roster is recorded as one atomic invitation event before any session starts, each reviewer with its own member id and independent workspace: kind specialist marks a formal scope review the delivery must satisfy — declare a scope only from the confirmed user request, the project rules, or your own explicit decision to include it in this delivery —, kind consult an advisory opinion that never adds a delivery gate, and an empty kind (or omitting reviewers) is the delivery review that can publish. A roster with no unkinded reviewer records its conclusions but runs no delivery: request a delivery review when the complete candidate should be judged. The same invited reviewer may be re-invited with a different kind for a later review — its expertise stays frozen, its member id can never cross into the worker role, and a formal scope already invited stays in the recorded history until satisfied. object names a shared archived artifact (published through CV_ARTIFACT_DIR) to review instead of the candidate: designs and partial results review without any Git change, bound to the content digest, and never publish — pass integrate [] to review now. Supply or update the plan in spec as needed. After fresh human comments, pass carry=true only when the conversation does not affect delivery and the approved work is unchanged: the standing approval of the unchanged candidate is then repeated without re-running checks or review; with reviewers present the review always runs, and the carry is refused when the recorded history no longer supports delivery on its own — a request that changes delivery needs to be handled before a fresh review.", "integrate?", "summary?", "spec?", "carry?", "object?", "reviewers?")
 		add("reset", "Record a design reset or its progress: when the same business rule fails across entry points and patching the current case is not the fix, open the systematic rework — state the trigger reason, the affected scope and the current progress in summary, and the reset finding itself in findings (severity reset; omit the id for a new finding, restate an existing reset finding by id and keep it open). The record binds the current candidate and blocks every delivery until a formal review settles it; it organizes nobody by itself. Ordinary talk never records one, and the record can never settle the reset it states.", "summary", "findings")
 		add("needs_input", "Ask the human a question on the comment channel. Write in plain business language the human can understand: do not rely on internal review IDs (such as F3/F6), commit SHAs, or low-level infrastructure terms, and do not ask for a real-device acceptance environment or test endpoints by default. Converge the question into 1–3 actionable options with your recommendation and the risks and trade-offs; when an external environment limitation genuinely needs a human decision, include the option to ship on existing automated verification and verify after deployment. The run pauses here until a human reply arrives. To change the Issue body itself, pass proposed_title and proposed_body (the complete new text) together with the reason in summary; the Server binds the proposal to the current body version and only applies it after the original proposer explicitly accepts it on their channel. Never claim or accept a body change yourself: only the proposer's explicit confirmation entry counts, and ordinary replies or progress questions never authorize it.", "summary", "proposed_title?", "proposed_body?")
-		add("comment", "Post a comment to the human without waiting for a reply. Write in plain business language a non-engineer can act on: do not rely on internal review IDs (such as F3/F6), commit SHAs, or low-level infrastructure terms, and do not ask for a real-device acceptance environment or test endpoints by default.", "message")
+		defs = append(defs, commentTool)
 		add("no_changes", "Report that the original target already satisfies the request.", "summary")
 	case "worker":
 		add("done", "Submit your work and describe the result and checks. The harness records the commits. A reply to a follow-up question without edits can use cv_talk alone.", "summary")
+		add("sync", "Merge the team's latest integration baseline one-way into your own private checkout. Call it when the Lead has integrated finished teammate work with cv_integrate and your checkout needs that new code. Takes no arguments. Reports the sync status as-is: the merge is skipped as already up to date when the baseline has not advanced; a dirty worktree or a merge conflict aborts cleanly and keeps your uncommitted changes and branch exactly as they were, with the cause and conflicting paths in the error. Your checkout never gains a writable remote.")
 	case "reviewer":
+		bound := mustObject != ""
 		reviewFields := func(required ...string) []string {
-			return append(required, "scope?", "acceptance?", "evidence?", "architecture?", "object?", "object_digest?", "findings?")
+			fields := append(required, "scope?", "acceptance?", "evidence?", "architecture?")
+			if !bound {
+				fields = append(fields, "object?")
+			}
+			return append(fields, "findings?")
 		}
-		add("approve", "Formally approve the inspected candidate. State in scope what you actually reviewed, the acceptance situation, the evidence and architecture judgments your approval rests on, and any non-blocking suggestions. Reference every open blocker and evidence gap by id, resolved or overturned with this round's basis: silence never closes a finding and an approval cannot stand on one. ClickVibe has no real-device acceptance environment by default: a gap may name only missing evidence the current Runner or an authorized environment could supply; when equivalent in-environment automated, sample, double, or failure-path verification is sufficient, list verification depending on production permissions, real devices, unconfigured or unauthorized external credentials, or observation only after deployment as post-deployment verification items and residual risk in the conclusion, not as open gaps, never report unexecuted checks as passed, and allow approval and delivery when requirements are otherwise met (exception: the user explicitly required pre-merge real-device testing and provided a usable environment). A simple task may carry only the summary.", reviewFields("summary")...)
-		add("changes", "Return findings and request changes. Report each defect as a finding — severity blocker for what must be fixed, suggestion for an improvement, gap only for missing evidence the current Runner or an authorized environment could supply — with location, trigger, impact and reproduction basis. Do not use gap for verification that depends on production permissions, real devices, unconfigured or unauthorized external credentials, or observation only after deployment when equivalent in-environment verification is sufficient; record those unexecuted items, the post-deployment checklist and residual risk in the conclusion instead, never as passed, and do not let them block approval or delivery (exception: the user explicitly required pre-merge real-device testing and provided a usable environment). Re-judge tracked findings by id with their new status and basis. State in scope what you actually reviewed and the acceptance situation.", reviewFields("summary")...)
-		add("wait", "Identify missing evidence that prevents a decision and that the current Runner or an authorized environment could supply. Report each unknown as a finding with severity gap, naming what is missing, the facts already established and a workable next step. Do not use cv_wait for post-deployment verification (production permissions, real devices, unconfigured or unauthorized external credentials, or observation only after deployment) when equivalent in-environment automated, sample, double, or failure-path verification is sufficient: record the unexecuted items, post-deployment checklist and residual risk in the conclusion instead, never as passed, and do not block delivery (exception: the user explicitly required pre-merge real-device testing and provided a usable environment). State in scope what you actually reviewed so far.", reviewFields("summary")...)
+		objectNote := " By default this conclusion judges the whole candidate. Pass object only to explicitly limit it to one shared archived report instead of the candidate; the program resolves and records its content digest, and a conclusion naming an object never publishes the candidate."
+		if bound {
+			objectNote = " This invitation is bound to one shared archived object; the program already binds its name and content digest, so state the conclusion without naming an object or digest."
+		}
+		add("approve", "Formally approve the inspected candidate. State in scope what you actually reviewed, the acceptance situation, the evidence and architecture judgments your approval rests on, and any non-blocking suggestions. Reference every open blocker and evidence gap by id, resolved or overturned with this round's basis (the recorded title and severity are carried over from the history automatically; only the judgment and basis are yours to state): silence never closes a finding and an approval cannot stand on one. ClickVibe has no real-device acceptance environment by default: a gap may name only missing evidence the current Runner or an authorized environment could supply; when equivalent in-environment automated, sample, double, or failure-path verification is sufficient, list verification depending on production permissions, real devices, unconfigured or unauthorized external credentials, or observation only after deployment as post-deployment verification items and residual risk in the conclusion, not as open gaps, never report unexecuted checks as passed, and allow approval and delivery when requirements are otherwise met (exception: the user explicitly required pre-merge real-device testing and provided a usable environment). A simple task may carry only the summary."+objectNote, reviewFields("summary")...)
+		add("changes", "Return findings and request changes. Report each defect as a finding — severity blocker for what must be fixed, suggestion for an improvement, gap only for missing evidence the current Runner or an authorized environment could supply — with location, trigger, impact and reproduction basis. Do not use gap for verification that depends on production permissions, real devices, unconfigured or unauthorized external credentials, or observation only after deployment when equivalent in-environment verification is sufficient; record those unexecuted items, the post-deployment checklist and residual risk in the conclusion instead, never as passed, and do not let them block approval or delivery (exception: the user explicitly required pre-merge real-device testing and provided a usable environment). Re-judge tracked findings by id with their new status and basis — the recorded title and severity are carried over from the history automatically; a different severity is refused. State in scope what you actually reviewed and the acceptance situation."+objectNote, reviewFields("summary")...)
+		add("wait", "Identify missing evidence that prevents a decision and that the current Runner or an authorized environment could supply. Report each unknown as a finding with severity gap, naming what is missing, the facts already established and a workable next step. Do not use cv_wait for post-deployment verification (production permissions, real devices, unconfigured or unauthorized external credentials, or observation only after deployment) when equivalent in-environment automated, sample, double, or failure-path verification is sufficient: record the unexecuted items, post-deployment checklist and residual risk in the conclusion instead, never as passed, and do not block delivery (exception: the user explicitly required pre-merge real-device testing and provided a usable environment). State in scope what you actually reviewed so far."+objectNote, reviewFields("summary")...)
+
 	}
 	return defs
 }
@@ -122,6 +156,8 @@ type toolSession struct {
 	gen           int              // the member history generation this session was born in
 	cand          string           // the reviewer candidate this session judges
 	reply         bool
+	reviewReply   bool
+	idleBoard     bool
 	mb            *sessionMailbox // ordered claim window over the member's inbox (#735)
 	initial       []msg           // batches this session's model actually saw; received-logged at CLI start
 	mu            sync.Mutex
@@ -196,12 +232,7 @@ func (t *team) emitEvidence(m *member, rec EvidenceRecord) {
 	t.mu.Lock()
 	seq := rec.Ident.Seq
 	if seq == 0 {
-		if t.evdSeq == nil {
-			t.evdSeq = map[string]int{}
-		}
-		key := rec.Ident.Kind + "\x00" + m.id
-		t.evdSeq[key]++
-		seq = t.evdSeq[key]
+		seq = t.nextEvidenceSeqLocked(rec.Ident.Kind, m.id)
 	}
 	if rec.Ident.Member == "" || rec.Ident.Deleg < 0 {
 		rec.Ident.Member, rec.Ident.Deleg = m.id, m.deleg
@@ -231,6 +262,10 @@ func (t *team) emitEvidence(m *member, rec EvidenceRecord) {
 func (t *team) nextEvidenceSeq(kind, member string) int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.nextEvidenceSeqLocked(kind, member)
+}
+
+func (t *team) nextEvidenceSeqLocked(kind, member string) int {
 	if t.evdSeq == nil {
 		t.evdSeq = map[string]int{}
 	}
@@ -307,7 +342,7 @@ func memberTools(t *team, m *member, reply bool) []modeltools.Definition {
 }
 
 func memberToolsForArgv(t *team, m *member, argv []string, reply bool) []modeltools.Definition {
-	defs := toolsFor(m.role, t.job.Board, reply)
+	defs := toolsForBound(m.role, t.job.Board, reply, m.mustObject)
 	// A wrapper must explicitly opt in. Native CLI restrictions are never a
 	// reason to offer a second path to the shell.
 	if len(argv) > 0 && slices.Contains(t.models.ShellFallback, argv[0]) && !slices.Contains([]string{"codex", "pi", "claude"}, filepath.Base(argv[0])) {
@@ -388,14 +423,14 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 		// and the replay contract stays decidable without reading bodies.
 		call.ID = t.newEventID()
 	}
-	if err := t.logEvent(s.ctx, call); err != nil {
+	if err := t.logEvent(s.logContext(), call); err != nil {
 		return modeltools.Reply("", err)
 	}
 	started := time.Now()
 	text, err := s.invoke(name, args)
 	if err == nil && name == "cv_assign" {
 		s.next.assignID = call.ID
-		text = fmt.Sprintf("Request %s recorded, not dispatched yet. Finish this turn for the team to process it.", call.ID)
+		text = fmt.Sprintf("Request %s recorded, not dispatched yet. Dispatch starts when this turn returns.", call.ID)
 	}
 	reply := modeltools.Reply(text, err)
 	s.receipts[id] = receipt{key, reply}
@@ -438,7 +473,7 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 	if err != nil {
 		kind2 = "tool_error"
 	}
-	t.logf(s.ctx, m.id, m.role, kind2, name, reply.Content[0]["text"])
+	t.logf(s.logContext(), m.id, m.role, kind2, name, reply.Content[0]["text"])
 	history := reply.Content[0]["text"]
 	if err == nil && !s.reply && m.role == "worker" {
 		// The active delegation already carries the message bodies across
@@ -454,12 +489,40 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 	if err == nil {
 		s.used = true
 	}
+	// #803: a tool returned — success or failure alike — and the member may
+	// have committed in its own checkout. Observe the executing worker's
+	// clone once per return after the evidence record closed; discussion and
+	// verification reply rounds never sync. The observation is synchronous
+	// only through the enqueue point, never waits for the upload, stays
+	// fail-open, and never changes this result. Receipt replays return above
+	// without observing twice.
+	s.observeWorkerToolReturn()
 	return reply
 }
 
+// legacyReviewerField reports the Reviewer's historical whole-object
+// arguments. They are no longer shown in every invitation's schema (the
+// bound invitation hides both, and the whole-candidate invitation never
+// shows object_digest), but an older client that still sends them must have
+// them decoded and passed to the handoff validation rather than silently
+// dropped or refused as an unknown argument.
+func legacyReviewerField(role, tool, key string) bool {
+	if role != "reviewer" {
+		return false
+	}
+	switch tool {
+	case "cv_approve", "cv_changes", "cv_wait":
+		return key == "object" || key == "object_digest"
+	}
+	return false
+}
+
 func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) {
-	if s.next.Action != "" {
-		return "", fmt.Errorf("handoff already recorded, finish this turn")
+	// The board is independent of the pending operation. Keep the input
+	// seal intact so a later assignment still belongs to the next round.
+	board := slices.Contains(boardTools, name)
+	if s.next.Action != "" && !board {
+		return "", fmt.Errorf("handoff already recorded")
 	}
 	var def *modeltools.Definition
 	for i := range s.defs {
@@ -483,7 +546,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		return "", fmt.Errorf("tool arguments must be an object")
 	}
 	for k := range fields {
-		if schema.Properties[k] == nil {
+		if schema.Properties[k] == nil && !legacyReviewerField(s.me.role, name, k) {
 			return "", fmt.Errorf("unexpected tool argument %q", k)
 		}
 	}
@@ -500,7 +563,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			}
 		}
 	}
-	if name == "cv_board_read" || name == "cv_board_post" {
+	if board {
 		return s.invokeBoard(name, args)
 	}
 	if name == "cv_exec" {
@@ -579,6 +642,14 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			id = s.me.id
 		}
 		return s.team.queryTeam(id, req.Artifact, req.Offset)
+	}
+	if name == "cv_sync" {
+		// The worker-owned baseline sync is a direct call, not a recorded
+		// handoff: it changes only the member's own checkout and returns the
+		// sync status string as-is. Only a worker's non-reply session reaches
+		// here — the reply set returns before the role switch offers it, and
+		// the reviewer role never declares it.
+		return s.team.syncBaseline(s.ctx, s.me)
 	}
 	var op operation
 	decoder := json.NewDecoder(bytes.NewReader(args))
@@ -666,12 +737,16 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		if op.To == "lead" {
 			s.answeredLead = true
 		}
-		return "Message sent. Check your inbox for replies.", nil
+		return "Message sent.", nil
 	case "comment":
+		if s.reviewReply {
+			s.next = op
+			return "Reply prepared. The team will post it on the Issue after this turn.", nil
+		}
 		if err := t.sink.Comment(s.ctx, protocol.Comment{RequestID: rand.Text(), Role: m.role, Text: op.Message}); err != nil {
 			return "", fmt.Errorf("post comment: %s", protocol.Diagnostic(err.Error()))
 		}
-		t.logf(s.ctx, m.id, m.role, "comment", "", op.Message)
+		t.logf(s.logContext(), m.id, m.role, "comment", "", op.Message)
 		return "Comment sent to the human.", nil
 	case "approve", "changes", "wait":
 		if m.role == "reviewer" {
@@ -701,7 +776,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			}
 			s.sealInput()
 			s.next = op
-			return fmt.Sprintf("Formal review round %d recorded (%s). Finish this turn.", op.recorded.Round, op.Action), nil
+			return fmt.Sprintf("Formal review round %d recorded (%s).", op.recorded.Round, op.Action), nil
 		}
 	case "reset":
 		if m.role == "lead" {
@@ -720,7 +795,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			}
 			s.sealInput()
 			s.next = op
-			return fmt.Sprintf("Design reset round %d recorded. Finish this turn.", op.recorded.Round), nil
+			return fmt.Sprintf("Design reset round %d recorded.", op.recorded.Round), nil
 		}
 	case "review":
 		for i := range op.Reviewers {
@@ -750,7 +825,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			Bodies: map[string]string{"bodies/handoff.json": body}})
 	}
 	s.next = op
-	return "Handoff received. Finish this turn. The team will process it on return.", nil
+	return "Handoff received. The team will process it on return.", nil
 }
 
 func (t *team) roster() string {
@@ -762,7 +837,7 @@ func (t *team) roster() string {
 		if m != nil && m.prof != nil {
 			spec = ", specialist " + m.prof.def.ID
 		}
-		lines = append(lines, fmt.Sprintf("%s (worker, %s%s)", id, memberState(m, t.busy[id]), spec))
+		lines = append(lines, fmt.Sprintf("%s (worker, %s%s)", id, t.memberStatusLocked(id), spec))
 	}
 	for _, id := range t.revOrder {
 		if id == "review" {
@@ -781,6 +856,7 @@ func (t *team) roster() string {
 		}
 		lines = append(lines, fmt.Sprintf("%s (reviewer, %s)", id, desc))
 	}
+	lines = append(lines, t.recoveredRosterLocked(false)...)
 	t.mu.Unlock()
 	if defs := specialistList(t.models); len(defs) > 0 {
 		lines = append(lines, "available specialists:")

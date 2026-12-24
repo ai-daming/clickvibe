@@ -1,11 +1,11 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
-// The built bundle is embedded into the Go server binary and served under
-// the transitional /app/ path, next to the legacy console at /.
+// The built bundle is embedded into the Go server binary and served at the
+// root path /.
 export default defineConfig({
   plugins: [react()],
-  base: '/app/',
+  base: '/',
   build: {
     outDir: 'embed/dist',
     emptyOutDir: true,

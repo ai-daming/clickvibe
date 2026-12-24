@@ -66,6 +66,13 @@ type Client struct {
 	http                    *http.Client
 	git                     *claimGit
 	logs                    sync.Mutex
+	progressMu              sync.Mutex
+	progressConfigured      bool
+	progressRef             string
+	progressExpected        string
+	progressFormat          string
+	progressClaimed         *p.JobProgress
+	progressParallel        bool
 	snapMu                  sync.Mutex // serializes the tick sampler registration
 	teamSample              func() *p.TeamSnapshot
 	// bgLog receives the background failures that never reach an error
@@ -106,7 +113,8 @@ func canRetry(op string, err error) bool {
 		errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, syscall.ECONNRESET) ||
 		errors.Is(err, syscall.ECONNREFUSED) ||
-		errors.Is(err, syscall.EPIPE)
+		errors.Is(err, syscall.EPIPE) ||
+		platformTransportError(err)
 	if !transport {
 		return false
 	}
@@ -122,6 +130,10 @@ func canRetry(op string, err error) bool {
 }
 
 func (c *Client) send(ctx context.Context, op string, in, out any, wait bool) error {
+	return c.sendWithCapability(ctx, op, in, out, wait, false)
+}
+
+func (c *Client) sendWithCapability(ctx context.Context, op string, in, out any, wait, supportsParallelProgress bool) error {
 	data, err := json.Marshal(in)
 	if op == "tick" && (err != nil || len(data) > p.MaxSnapshotBytes) {
 		data, err = []byte("null"), nil
@@ -140,7 +152,7 @@ func (c *Client) send(ctx context.Context, op string, in, out any, wait bool) er
 	}
 	recovered := false
 	for delay := 100 * time.Millisecond; ; delay = min(delay*2, time.Second) {
-		err = c.doOnce(ctx, op, data, out)
+		err = c.doOnce(ctx, op, data, out, supportsParallelProgress)
 		if err == errLeaseExpired {
 			// A project request may wake before the heartbeat goroutine.
 			// The Server explicitly refused it before executing it, so it
@@ -196,7 +208,7 @@ func (c *Client) setRunner(cfg Config) {
 	c.runnerName = p.RunnerName(cfg.Name, c.token, c.key)
 }
 
-func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any) error {
+func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any, supportsParallelProgress bool) error {
 	restricted := op == p.ClaimQueue || op == p.ClaimWork
 	claim := op == p.ClaimAny || restricted
 	timeout := 30 * time.Second
@@ -215,6 +227,9 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any) er
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("X-ClickVibe-Claim", c.key)
+	if supportsParallelProgress && (op == p.ClaimAny || op == p.ClaimWork) {
+		req.Header.Set(p.ProgressCapabilityHeader, p.ProgressFormatV2)
+	}
 	if c.runnerID != "" && (claim || opName(op) == "tick" || op == "diagnostic") {
 		req.Header.Set("X-ClickVibe-Runner-ID", c.runnerID)
 		req.Header.Set("X-ClickVibe-Runner-Name", c.runnerName)
@@ -268,9 +283,25 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any) er
 	}
 	return nil
 }
-func (c *Client) claim(ctx context.Context, op string) (job p.Job, err error) {
-	err = c.post(ctx, op, nil, &job)
+
+// Claim polls for work using one of the protocol Claim operations. Enable
+// supportsParallelProgress only when the job consumer can recover v2 sources.
+// Queue-only polls never advertise the capability.
+func (c *Client) Claim(ctx context.Context, op string, supportsParallelProgress bool) (job p.Job, err error) {
+	switch op {
+	case p.ClaimAny, p.ClaimWork, p.ClaimQueue:
+		err = c.sendWithCapability(ctx, op, nil, &job, true, supportsParallelProgress)
+	default:
+		err = errors.New("invalid claim operation")
+	}
 	return
+}
+
+// claim is the Runner's ordinary claim path. The Node and its Team recover v2
+// development progress, so ordinary claims advertise that support; queue-only
+// polls never carry the capability header (Claim gates it to ClaimAny/Work).
+func (c *Client) claim(ctx context.Context, op string) (p.Job, error) {
+	return c.Claim(ctx, op, true)
 }
 
 // SetTeamSnapshot registers (fn non-nil) or withdraws (nil) the sampler the

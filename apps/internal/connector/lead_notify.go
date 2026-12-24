@@ -249,12 +249,14 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 		body = "🎉 已完成：本次改动已合入 " + branch + "，任务关闭。\n" + body
 	}
 	done := c.Role == "server" && it.Status == "closed" && it.PR.Merged
+	leadReply := c.Role == "lead" && plainAsk == "" && c.RequestID != ""
+	guarded := done || leadReply
 	replyParts := replyChunks(body)
 	for n, ch := range replyParts {
 		key := fmt.Sprintf("%s/%s/%s/%d", c.Role, root, c.RequestID, n)
-		claim := done || tr != nil
+		claim := guarded || tr != nil
 		if claim {
-			prior, res := h.claimOutboundStatus(key)
+			prior, res, claimErr := h.claimOutboundStatus(key)
 			if res != claimProceed {
 				if res == claimExists {
 					// This exact chunk was already attempted and its attempt is
@@ -276,9 +278,16 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 					// The claim could not be persisted, so the send is cancelled
 					// before the POST: nothing reached the provider and nothing
 					// is recorded, which the receipt must name as not_sent — the
-					// Server's next reconciliation retries the missing part.
+					// Server's next reconciliation retries the missing part. The
+					// cause stays in the bounded audit record so a persistent
+					// failure is diagnosable.
+					outcome, reason := auditFailed, "claim_not_persisted"
+					if claimErr != nil {
+						reason = errMessage(claimErr, h.secrets)
+						h.logf("intake: %s", reason)
+					}
 					h.audit(auditFact{Project: project, Issue: issue, Entry: auditEntryTopicReply,
-						RequestID: c.RequestID, Outcome: auditFailed, Reason: "claim_not_persisted",
+						RequestID: c.RequestID, Outcome: outcome, Reason: reason,
 						Effect: "chunk " + strconv.Itoa(n+1) + "/" + strconv.Itoa(len(replyParts)) + " not sent"})
 					tr.add(protocol.ReceiptNotSent)
 				}
@@ -291,6 +300,9 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 		att := h.beginAttempt(auditAttemptMeta{Kind: "topic_reply", Target: root,
 			RequestID: c.RequestID}, f)
 		id, err := h.cli.replyReceipt(ctx, root, key, ch)
+		if leadReply && err == nil && !validFsID(id) {
+			id, err = "", unknownFailf("feishu reply", "响应缺少有效的 message_id")
+		}
 		f.MessageID = id
 		if err == nil {
 			h.finishAttempt(att, f)
@@ -367,6 +379,18 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 		// process path's card window and the Lead-ask round so same-topic
 		// snapshots and restores never interleave.
 		h.delivery.Lock()
+		if it.Status == "approval" && strings.HasPrefix(c.Text, "本次执行结束。") {
+			// The run-end line of a candidate resting in approval is not the
+			// approval notice (#783): the stable approval notice already owns
+			// the approval action card, its @ round and the round ledger.
+			// Sending another approval card from this release summary would
+			// double the card, and observing its later timestamp would push
+			// the attention floor past the approval notice's own event so a
+			// concurrent delivery could lose its @. Only the text line goes
+			// out here.
+			h.delivery.Unlock()
+			return
+		}
 		h.actionsTracked(ctx, root, c.RequestID, it, c.At, tr)
 		// Every delivered state announcement observes the item — after the
 		// card marked it, so the round's own announcement cannot be mistaken
@@ -474,7 +498,7 @@ func lastTagStart(r []rune) int {
 // interface; the receipt-bearing approval path
 // (#783) reads the outcome class via claimOutboundStatus.
 func (h *feishuHub) claimOutbound(key string) bool {
-	_, res := h.claimOutboundStatus(key)
+	_, res, _ := h.claimOutboundStatus(key)
 	return res == claimProceed
 }
 
@@ -496,23 +520,23 @@ const (
 // before its POST and reports whether this caller may proceed plus the
 // prior outcome class recorded on an existing claim. The intent lives in
 // the durable event table under fsDedupOut, so a restart reads back the
-// same suppression and the same class. A failed save cancels the send: the
-// Server's redelivery of the same stable RequestID retries once persistence
-// recovers.
-func (h *feishuHub) claimOutboundStatus(key string) (prior string, res outboundClaim) {
+// same suppression and the same class. A failed save cancels the send and
+// returns its wrapped cause: the Server's redelivery of the same stable
+// RequestID retries once persistence recovers, while the bounded audit
+// record keeps the failure diagnosable.
+func (h *feishuHub) claimOutboundStatus(key string) (string, outboundClaim, error) {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
 	k := fsDedupOut + key
 	if rec, ok := h.eng.st.st.Events[k]; ok {
-		return rec.Status, claimExists
+		return rec.Status, claimExists, nil
 	}
 	h.eng.st.st.Events[k] = eventRecord{At: h.eng.st.now()}
 	if err := h.eng.st.save(); err != nil {
 		delete(h.eng.st.st.Events, k)
-		h.logf("intake: feishu 通知去重标识未持久化，本次取消: %s", errMessage(err, h.secrets))
-		return "", claimFailed
+		return "", claimFailed, causef("保存飞书话题发送记录", h.secrets, err)
 	}
-	return "", claimProceed
+	return "", claimProceed, nil
 }
 
 // settleOutbound records the outcome class of an attempted notice part

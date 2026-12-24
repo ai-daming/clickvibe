@@ -5,10 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -167,13 +165,12 @@ func TestSessionRecordRoundTrip(t *testing.T) {
 // stable across reads, which is what lets the sweep tell a stray session
 // from a reused pid.
 func TestProcessStartMatchesSameProcess(t *testing.T) {
-	t.Parallel()
-	cmd := exec.Command("sh", "-c", "sleep 30")
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
+	if !useProcessStartFixtureIfDenied(t) {
+		t.Parallel()
 	}
+	cmd := startTestSleeper(t)
 	defer func() {
-		_ = syscall.Kill(cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Process.Kill()
 		_, _ = cmd.Process.Wait()
 	}()
 	pid := cmd.Process.Pid
@@ -185,7 +182,7 @@ func TestProcessStartMatchesSameProcess(t *testing.T) {
 	if err != nil || second != first {
 		t.Fatalf("the start marker must be stable: %q vs %q (%v)", first, second, err)
 	}
-	if _, err := p.ProcessStart(pid + 100000); err == nil {
+	if _, err := p.ProcessStart(2147483647); err == nil {
 		t.Fatalf("a non-existent process must yield an error")
 	}
 }
@@ -196,7 +193,7 @@ func TestProcessStartMatchesSameProcess(t *testing.T) {
 // old entries.
 func TestSessionRecordAppendOnly(t *testing.T) {
 	t.Parallel()
-	tr := &team{dir: t.TempDir()}
+	tr := &team{dir: t.TempDir(), sink: &memSink{}}
 	for i := 0; i < 150; i++ {
 		tr.recordSession(os.Getpid())
 	}
@@ -216,12 +213,9 @@ func TestSessionRecordAppendOnly(t *testing.T) {
 func TestRecordSessionFailureIsReported(t *testing.T) {
 	t.Parallel()
 	// A process group whose leader is already reaped: ProcessStart fails.
-	cmd := exec.Command("sh", "-c", "sleep 30")
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
+	cmd := startTestSleeper(t)
 	pid := cmd.Process.Pid
-	_ = syscall.Kill(pid, syscall.SIGKILL)
+	_ = cmd.Process.Kill()
 	_, _ = cmd.Process.Wait()
 	tr := &team{dir: t.TempDir(), sink: &memSink{}}
 	tr.recordSession(pid)
@@ -268,7 +262,7 @@ func TestRecordSessionFailureRedactsClaimDir(t *testing.T) {
 // crash sweep, so a crash mid-check cannot leave the check running.
 func TestRunCheckRecordsProcessGroup(t *testing.T) {
 	t.Parallel()
-	tr := &team{dir: t.TempDir(), models: p.Models{TimeoutSeconds: 15}}
+	tr := &team{dir: t.TempDir(), models: p.Models{TimeoutSeconds: 15}, sink: &memSink{}}
 	wt := t.TempDir()
 	out, err := tr.runCheck(context.Background(), []string{"sh", "-c", "echo checked"}, wt)
 	if err != nil || strings.TrimSpace(out) != "checked" {
@@ -284,7 +278,7 @@ func TestRunCheckRecordsProcessGroup(t *testing.T) {
 	}
 	alive := false
 	for _, rec := range recs {
-		if err := syscall.Kill(-rec.Pgid, 0); err == nil {
+		if probeTestGroup(t, rec.Pgid) == nil {
 			if st, e := p.ProcessStart(rec.Pgid); e == nil && st == rec.Started {
 				alive = true
 			}
@@ -336,11 +330,12 @@ if [ "$mode" = "stream" ]; then
 fi
 if [ "$mode" = "silent_cpu" ]; then
   [ "$got_stream" = "0" ] && [ "$got_explicit_text" = "1" ] || exit 44
-  # Silent built-in work (no stdout, no MCP calls) for ~2.6s (> 1s NoProgressSeconds).
-  for i in 1 2 3 4 5 6; do
-    awk 'BEGIN { s=0; for (j=0; j<350000; j++) s += j; }' </dev/null >/dev/null
-    sleep 0.25
-  done
+  # Silent built-in work (no stdout, no MCP calls) for ~3s of continuous CPU
+  # (> 1s NoProgressSeconds). Continuous CPU keeps every watchdog tick's
+  # measured delta above the 50ms process-tree activity threshold even under
+  # CPU contention; splitting it with sleeps would leave silent windows where
+  # the accumulated credit can fall behind and trigger a false kill.
+  awk 'BEGIN { s=0; for (j=0; j<60000000; j++) s += j; }' </dev/null >/dev/null
   curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_approve","arguments":{"summary":"silent cpu ok"}}}' "$url" >/dev/null || exit 45
   printf 'Plain text claude output\n'
   exit 0
@@ -457,12 +452,11 @@ func TestWatchdogProbeErrorDegradesSafelyAndKillsHung(t *testing.T) {
 	// surviving sleep 30 would stay alive far beyond this bound.
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		killErr := syscall.Kill(-pgid, 0)
-		if errors.Is(killErr, syscall.ESRCH) {
+		if testGroupGone(probeTestGroup(t, pgid)) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("process group %d must be terminated after watchdog kill (err=%v)", pgid, killErr)
+			t.Fatalf("process group %d must be terminated after watchdog kill", pgid)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}

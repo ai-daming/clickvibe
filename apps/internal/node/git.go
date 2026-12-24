@@ -98,13 +98,13 @@ func (c *Client) syncGit(ctx context.Context, base string) error {
 }
 
 func (c *Client) withGitCache(ctx context.Context, g *claimGit, base string, use func() error) error {
-	lock, err := os.OpenFile(g.cache+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	lock, err := gitlockOpen(g.cache + ".lock")
 	if err != nil {
 		return fmt.Errorf("open Git cache lock: %s", redact(filepath.Dir(g.cache), err))
 	}
 	defer lock.Close()
 	for {
-		err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err := gitlockTry(lock)
 		if err == nil {
 			break
 		}
@@ -163,17 +163,21 @@ func (c *Client) fetchGit(ctx context.Context, g *claimGit, base string) error {
 	}
 }
 
-func (c *Client) fetchGitOnce(ctx context.Context, args []string) error {
-	cmd := gitexec.Command(ctx, args...)
-	// Only the Git subprocess needs these headers. They never enter argv,
-	// the cache config, clone remotes, or a model's environment.
-	cmd.Env = append(cmd.Env, "GIT_CONFIG_COUNT=6",
-		"GIT_CONFIG_KEY_0=http.extraHeader", "GIT_CONFIG_VALUE_0=Authorization: Bearer "+c.token,
-		"GIT_CONFIG_KEY_1=http.extraHeader", "GIT_CONFIG_VALUE_1=X-ClickVibe-Claim: "+c.key,
+// remoteGitEnv scopes the transport credentials to one Git subprocess. They
+// never enter argv, the cache config, clone remotes, or a model's environment.
+func (c *Client) remoteGitEnv() []string {
+	return []string{"GIT_CONFIG_COUNT=6",
+		"GIT_CONFIG_KEY_0=http.extraHeader", "GIT_CONFIG_VALUE_0=Authorization: Bearer " + c.token,
+		"GIT_CONFIG_KEY_1=http.extraHeader", "GIT_CONFIG_VALUE_1=X-ClickVibe-Claim: " + c.key,
 		"GIT_CONFIG_KEY_2=http.followRedirects", "GIT_CONFIG_VALUE_2=false",
 		"GIT_CONFIG_KEY_3=protocol.allow", "GIT_CONFIG_VALUE_3=never",
 		"GIT_CONFIG_KEY_4=protocol.http.allow", "GIT_CONFIG_VALUE_4=always",
-		"GIT_CONFIG_KEY_5=protocol.https.allow", "GIT_CONFIG_VALUE_5=always")
+		"GIT_CONFIG_KEY_5=protocol.https.allow", "GIT_CONFIG_VALUE_5=always"}
+}
+
+func (c *Client) fetchGitOnce(ctx context.Context, args []string) error {
+	cmd := gitexec.Command(ctx, args...)
+	cmd.Env = append(cmd.Env, c.remoteGitEnv()...)
 	var diag gitDiagnostic
 	cmd.Stderr = &diag
 	if err := cmd.Run(); err != nil {
@@ -217,11 +221,11 @@ func (c *Client) submitGit(ctx context.Context, j p.Job, r p.Result) error {
 		return errors.New("candidate delivery: invalid Git result")
 	}
 	bundle := ""
+	base := r.Review.Base
+	if j.Queue != nil {
+		base = j.Queue.Base
+	}
 	if r.Head != j.Head {
-		base := r.Review.Base
-		if j.Queue != nil {
-			base = j.Queue.Base
-		}
 		if !p.GitOID(base) || base == r.Head {
 			return errors.New("candidate delivery: invalid bundle baseline")
 		}
@@ -254,59 +258,111 @@ func (c *Client) submitGit(ctx context.Context, j p.Job, r p.Result) error {
 	return err
 }
 
-func (c *Client) uploadBundle(ctx context.Context, r p.Result, bundle string) error {
+// bundleTransportError marks a bundle upload whose failure happened before
+// the Server produced a response, so neither formal delivery nor a progress
+// save knows whether the write landed.
+type bundleTransportError struct{ err error }
+
+func (e *bundleTransportError) Error() string { return e.err.Error() }
+
+func (e *bundleTransportError) Unwrap() error { return e.err }
+
+// postBundle uploads the multipart shape shared by formal result delivery and
+// progress saves — a JSON meta field followed by one bundle file part,
+// streamed from disk. Callers own the response semantics and the context
+// budget; the helper only builds the request and performs the exchange.
+func (c *Client) postBundle(ctx context.Context, phase, field, filename string, meta []byte, bundlePath string) (*http.Response, func(), error) {
+	if len(meta) > p.MaxGitResultBytes {
+		return nil, nil, fmt.Errorf("%s: metadata exceeds size limit", phase)
+	}
 	var envelope bytes.Buffer
 	w := multipart.NewWriter(&envelope)
-	meta, err := w.CreateFormField("result")
+	part, err := w.CreateFormField(field)
 	if err != nil {
-		return err
+		return nil, nil, fmt.Errorf("%s: %w", phase, err)
 	}
-	if err := json.NewEncoder(meta).Encode(r); err != nil {
-		return err
-	}
-	if envelope.Len() > p.MaxGitResultBytes {
-		return errors.New("candidate delivery: result exceeds size limit")
+	if _, err := part.Write(meta); err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", phase, err)
 	}
 	var payload io.Reader = http.NoBody
 	var size int64
-	if bundle != "" {
-		f, st, err := openLocalArtifact(bundle)
+	var f *os.File
+	if bundlePath != "" {
+		var st os.FileInfo
+		f, st, err = openLocalArtifact(bundlePath)
 		if err != nil {
-			return c.localFailure(err)
+			return nil, nil, c.localFailure(err)
 		}
-		defer f.Close()
 		size = st.Size()
 		if size > p.MaxGitBundleBytes {
-			return errors.New("candidate delivery: bundle exceeds size limit")
+			f.Close()
+			return nil, nil, fmt.Errorf("%s: bundle exceeds size limit", phase)
 		}
-		if _, err := w.CreateFormFile("bundle", "candidate.bundle"); err != nil {
-			return err
+		if _, err := w.CreateFormFile("bundle", filename); err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", phase, err)
 		}
 		payload = f
 	}
 	prefix := bytes.Clone(envelope.Bytes())
 	envelope.Reset()
 	if err := w.Close(); err != nil {
-		return err
+		if f != nil {
+			f.Close()
+		}
+		return nil, nil, fmt.Errorf("%s: %w", phase, err)
 	}
-
-	// Delivery still has the normal result route's budget for publication.
-	ctx, cancel := context.WithTimeout(ctx, 31*time.Minute)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.server+"/api/v1/exec/"+p.ExecBundlePath,
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		c.server+"/api/v1/exec/"+p.ExecBundlePath,
 		io.MultiReader(bytes.NewReader(prefix), payload, &envelope))
 	if err != nil {
-		return errors.New("create bundle request")
+		if f != nil {
+			f.Close()
+		}
+		return nil, nil, fmt.Errorf("create %s request", phase)
 	}
 	req.ContentLength = int64(len(prefix)+envelope.Len()) + size
 	req.Header.Set("Content-Type", w.FormDataContentType())
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	req.Header.Set("X-ClickVibe-Claim", c.key)
+	// The Server rejects a revoked claim before reading the streamed body and
+	// then closes the connection. Without 100-continue the Runner may still be
+	// writing the bundle when that close lands, turning the revocation into a
+	// transport error instead of the 409 that maps to ErrRevoked. With the
+	// Expect header the transport holds the body until the Server asks for it,
+	// so an early 409 arrives before any bundle bytes cross the wire.
+	req.Header.Set("Expect", "100-continue")
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return c.localFailure(fmt.Errorf("bundle delivery: %w", err))
+		if f != nil {
+			f.Close()
+		}
+		return nil, nil, &bundleTransportError{err}
 	}
-	defer resp.Body.Close()
+	return resp, func() {
+		if f != nil {
+			f.Close()
+		}
+		resp.Body.Close()
+	}, nil
+}
+
+func (c *Client) uploadBundle(ctx context.Context, r p.Result, bundle string) error {
+	meta, err := json.Marshal(r)
+	if err != nil {
+		return fmt.Errorf("candidate delivery: encode result: %w", err)
+	}
+	// Delivery still has the normal result route's budget for publication.
+	ctx, cancel := context.WithTimeout(ctx, 31*time.Minute)
+	defer cancel()
+	resp, cleanup, err := c.postBundle(ctx, "candidate delivery", "result", "candidate.bundle", meta, bundle)
+	if err != nil {
+		var transport *bundleTransportError
+		if errors.As(err, &transport) {
+			return c.localFailure(fmt.Errorf("bundle delivery: %w", transport.err))
+		}
+		return err
+	}
+	defer cleanup()
 	if resp.StatusCode == http.StatusConflict {
 		if resp.Header.Get("X-ClickVibe-Lease-Expired") == "1" {
 			return errLeaseExpired

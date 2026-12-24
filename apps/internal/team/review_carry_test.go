@@ -37,6 +37,15 @@ func modelTurns(s *memSink, agent string) int {
 	return n
 }
 
+// reviewFlowFixture stays serial while the sandbox stand-in is installed.
+func reviewFlowFixture(t *testing.T) (repo, bin, dir string) {
+	t.Helper()
+	if useSandboxStandinIfNestedDenied(t) {
+		return launchFixture(t)
+	}
+	return parallelFixture(t)
+}
+
 // TestCarryApprovalAvoidsRework: a pure progress inquiry lands while the
 // reviewer approves. The candidate is not published over unread input, but
 // the round is not redone either: the Lead reads the inquiry, confirms it
@@ -44,7 +53,7 @@ func modelTurns(s *memSink, agent string) int {
 // approval of the unchanged candidate. The configured checks run once, the
 // reviewer judges once, and no worker is re-dispatched.
 func TestCarryApprovalAvoidsRework(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := reviewFlowFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/carry-blocked"
@@ -116,7 +125,7 @@ func TestCarryApprovalAvoidsRework(t *testing.T) {
 // the whole round gets a fresh independent review, while the checks already
 // passed on the unchanged candidate are not re-run.
 func TestOutstandingApprovalCannotCarry(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := reviewFlowFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/carry-outstanding"
@@ -233,7 +242,7 @@ func TestApprovalAndCheckReuseBindings(t *testing.T) {
 // cv_assign and cv_review carry a spec, so the plan rides on re-assignments
 // whose reworked commits are withdrawn again before the carry.
 func TestCarryDoesNotReviveAfterSpecRestore(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := reviewFlowFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/carry-spec-restore"
@@ -291,7 +300,7 @@ func TestCarryDoesNotReviveAfterSpecRestore(t *testing.T) {
 // that already passed on it are not re-run, while the Reviewer re-judges
 // with the adopted evidence and the earlier wait finding.
 func TestAdoptedEvidenceReusesPassedChecks(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := reviewFlowFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/adopted-evidence"
@@ -350,7 +359,7 @@ fi`, []string{
 // matching approval and the full review runs: checks again on the new
 // candidate and a fresh independent judgment.
 func TestCarryRefusedForChangedWork(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := reviewFlowFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/carry-refused"
@@ -405,7 +414,7 @@ fi`, []string{
 // matches the new version: the full review binds the delivered result to
 // the current requirements.
 func TestCarryCannotBypassIssueChange(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := reviewFlowFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/carry-issue-change"
@@ -459,7 +468,7 @@ func TestCarryCannotBypassIssueChange(t *testing.T) {
 // candidate. The later judgment voids the standing approval: carry=true
 // finds nothing to carry and a fresh review decides.
 func TestCarryCannotOverrideLaterChanges(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := reviewFlowFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/carry-vs-changes"

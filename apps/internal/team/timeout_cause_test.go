@@ -5,12 +5,20 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
+
+func timeoutCauseFixture(t *testing.T) (repo, bin, dir string) {
+	t.Helper()
+	if useSandboxStandinIfNestedDenied(t) {
+		useProcessStartFixtureIfDenied(t)
+		return launchFixture(t)
+	}
+	return parallelFixture(t)
+}
 
 // The hard timeout must explain itself: a member round that hits its bound
 // names the timeout and the terminated process group — never a bare
@@ -22,7 +30,7 @@ import (
 // promptly, the failure that reaches the Lead names the timeout and the
 // process group, and the recorded group is dead.
 func TestRoundTimeoutReportsCauseAndKillsGroup(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := timeoutCauseFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/timeout-cause"
@@ -50,9 +58,20 @@ func TestRoundTimeoutReportsCauseAndKillsGroup(t *testing.T) {
 	if rerr != nil {
 		t.Fatalf("the member session group must be recorded: %v", rerr)
 	}
-	for _, rec := range p.ParseSessionRecords(data) {
-		if err := syscall.Kill(-rec.Pgid, 0); err == nil {
-			if st, e := p.ProcessStart(rec.Pgid); e == nil && st == rec.Started {
+	records := p.ParseSessionRecords(data)
+	if len(records) == 0 {
+		t.Fatal("expected recorded session groups")
+	}
+	for _, rec := range records {
+		if rec.Started == "" {
+			t.Fatalf("session group %d was recorded without its start marker", rec.Pgid)
+		}
+		if probeTestGroup(t, rec.Pgid) == nil {
+			st, err := p.ProcessStart(rec.Pgid)
+			if err != nil && probeTestGroup(t, rec.Pgid) == nil {
+				t.Fatalf("the process group %d is still present with unreadable identity: %v", rec.Pgid, err)
+			}
+			if err == nil && st == rec.Started {
 				t.Fatalf("the timed-out process group %d must be terminated", rec.Pgid)
 			}
 		}
@@ -64,7 +83,7 @@ func TestRoundTimeoutReportsCauseAndKillsGroup(t *testing.T) {
 // output for well past the no-progress bound and then completes its work is
 // never killed.
 func TestWatchdogSparesStreamingMember(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := timeoutCauseFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/watchdog-stream"

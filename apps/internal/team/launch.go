@@ -160,6 +160,7 @@ type launchRef struct {
 // raw capture buffers are allocated only when a journal is attached.
 type launchSpan struct {
 	ident    LaunchIdent
+	mem      *member // the owning member; lets finish clear the snapshot's live model
 	role     string
 	cli      string
 	model    string
@@ -174,8 +175,33 @@ type launchSpan struct {
 	capture  *launchCapture
 }
 
+// endLaunchObservation clears the tick snapshot's current-model observation
+// the moment the CLI process behind the span exits — before archiving, log
+// or the launch record run (#832). Whether the post-run archive, model_out
+// log or journal seal succeeds or fails, and even if they are skipped
+// entirely, the snapshot can no longer name a model the member is not
+// running. A span already replaced by a newer launch leaves that launch's
+// facts alone. Safe on a nil span.
+func (t *team) endLaunchObservation(span *launchSpan) {
+	if span == nil || span.mem == nil {
+		return
+	}
+	t.mu.Lock()
+	if span.mem.curLaunch == span {
+		span.mem.curLaunch = nil
+		span.mem.curModel = ""
+		span.mem.curProvider = ""
+	}
+	t.mu.Unlock()
+}
+
 // finish seals the span and hands it to the journal. Safe on a nil span.
 func (t *team) finishLaunch(span *launchSpan, outcome, cause, finalText string, usedTools bool) {
+	// Defensive idempotence: endLaunchObservation already ran at the CLI's
+	// actual exit; this only covers paths that seal a span whose launch may
+	// still own the observation, and a late seal of an already replaced span
+	// leaves a newer launch's facts alone.
+	t.endLaunchObservation(span)
 	if span == nil || t.launch == nil {
 		return
 	}
@@ -211,7 +237,9 @@ func (t *team) finishLaunch(span *launchSpan, outcome, cause, finalText string, 
 // production argv never hits this — the note is the bypass indicator.
 func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDir string, sw launchSwitch) *launchSpan {
 	t.mu.Lock()
-	m.launchSeq++
+	// An idle board turn has an isolated member view. Allocate from the
+	// same sequence as the member's work, including a concurrent resumption.
+	m.launchSeq = t.nextEvidenceSeqLocked("launch", m.id)
 	span := &launchSpan{
 		ident: LaunchIdent{
 			Session: t.session,
@@ -220,6 +248,7 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDi
 			Launch:  m.launchSeq,
 			Attempt: attempt,
 		},
+		mem:     m,
 		role:    m.role,
 		start:   time.Now(),
 		input:   input,
@@ -232,6 +261,12 @@ func (t *team) startLaunch(m *member, argv []string, attempt int, input, stateDi
 		span.cli = filepath.Base(argv[0])
 	}
 	span.model = modelLabel(argv)
+	// The snapshot's current-model observation (#832): only the model and
+	// provider this launch's own argv explicitly names are provable. A CLI
+	// launched without --model/--provider runs on its configured default —
+	// real for the launch, but never reported as a named current model.
+	m.curProvider, m.curModel = modelPartsOf(argv)
+	m.curLaunch = span
 	// Keep the latest actual launch facts on the member so later native tool
 	// evidence can correlate each call to the CLI launch hosting it.
 	wrapper := ""
@@ -419,4 +454,8 @@ type tappedLaunchWriter struct {
 func (t *tappedLaunchWriter) Write(p []byte) (int, error) {
 	t.cap.write(t.stream, p)
 	return t.w.Write(p)
+}
+
+func (t *tappedLaunchWriter) failureEvidence() (claudeFailureEvidence, bool) {
+	return claudeFailureFromWriter(t.w)
 }

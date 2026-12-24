@@ -27,9 +27,10 @@ function collaborationResponse() {
 function stubWorkspace(convItem: Item, actions: (path: string, init?: RequestInit) => Response | Promise<Response>) {
   const conv = makeConv({ id: 'c1', issue_id: '42' })
   return vi.fn(async (path: string, init?: RequestInit) => {
+    if (path.endsWith('/api/status')) return jsonResponse({ projects: [] })
     if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
     if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [conv] })
-    if (path.endsWith('/api/items')) return jsonResponse({ items: [convItem] })
+    if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [convItem] })
     if (path.includes('/api/conversations/c1')) return jsonResponse(conv)
     if (path.startsWith('/api/issues/discussion')) return jsonResponse(conv)
     if (path.startsWith('/api/logs/collaboration')) return jsonResponse(collaborationResponse())
@@ -144,7 +145,7 @@ describe('real reply from the waiting decision card', () => {
     expect(screen.getByLabelText('开发对话输入框')).toHaveValue('')
   })
 
-  it('sends a reference-only attachment once and retries only the reply text', async () => {
+  it('keeps the multipart upload receipt when retrying a failed reply', async () => {
     const item = makeItem({ status: 'needs_input' })
     let replyFailed = false
     const fetchMock = stubWorkspace(item, (path) => {
@@ -164,29 +165,26 @@ describe('real reply from the waiting decision card', () => {
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
     const input = await screen.findByLabelText('开发对话输入框')
     await user.type(input, '按仓库截图改')
-    await user.click(screen.getByRole('button', { name: '添加引用' }))
-    await user.type(screen.getByLabelText('引用 1 名称'), 'repo-shot.png')
-    await user.type(screen.getByLabelText('引用 1 地址'), 'repo://docs/repo-shot.png')
+    await user.upload(screen.getByLabelText('选择要上传的文件'), new File(['png'], 'repo-shot.png', { type: 'image/png' }))
     await user.click(screen.getByRole('button', { name: '发送' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('服务出现内部错误')
     expect(screen.getByTestId('sent-attachments')).toHaveTextContent('已发送附件：repo-shot.png')
     expect(screen.getByTestId('pending-reply')).toHaveTextContent('待重试答复：按仓库截图改')
     expect(input).toHaveValue('按仓库截图改')
-    // Re-check the client contract for a reference-only partial failure:
-    // the first request was JSON files-only talk, and the retry sends only
-    // the reply action.
+    // The upload carries files and a correlation ID. Retry only the reply.
     const writePaths = () =>
       fetchMock.mock.calls
         .map(([p]) => p)
         .filter((p) => p === '/api/conversations/talk' || p === '/api/actions')
     expect(writePaths()).toEqual(['/api/conversations/talk', '/api/actions'])
-    const firstWrite = () => fetchMock.mock.calls.find(([p]) => p === '/api/conversations/talk')!
-    const talkBody = JSON.parse(String(firstWrite()[1]?.body))
+    const form = fetchMock.mock.calls.find(([path]) => path === '/api/conversations/talk')![1]?.body as FormData
+    expect((form.getAll('files') as File[]).map((file) => file.name)).toEqual(['repo-shot.png'])
+    const talkBody = JSON.parse(String(form.get('payload')))
     expect(talkBody).toEqual({
       project: 'demo',
       text: '',
       issue: '42',
-      attachments: [{ name: 'repo-shot.png', ref: 'repo://docs/repo-shot.png' }],
+      attachments: [],
       request_id: expect.stringMatching(/^[A-Za-z0-9_-]+$/),
     })
     await user.click(screen.getByRole('button', { name: '发送' }))
@@ -317,7 +315,7 @@ describe('canvas approve refreshes immediately', () => {
       vi.fn(async (path: string) => {
         if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
         if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [conv] })
-        if (path.endsWith('/api/items')) return jsonResponse({ items })
+        if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items })
         if (path.includes('/api/conversations/c1')) return jsonResponse(conv)
         if (path.startsWith('/api/logs/collaboration')) return jsonResponse(collaborationResponse())
         if (path === '/api/actions') {

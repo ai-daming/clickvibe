@@ -565,7 +565,8 @@ func (s *store) commit() error {
 		return werr
 	})
 	if err != nil {
-		return causef("store", nil, err)
+		// Keep the filesystem cause when the caller adds the operation phase.
+		return failf("store", "%s", redact(protocol.ExecutionDiagnosticSummary(err.Error(), maxCauseRunes/2), nil))
 	}
 	return nil
 }

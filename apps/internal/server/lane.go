@@ -29,6 +29,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"sort"
 	"strconv"
@@ -84,6 +85,9 @@ type laneSlot struct {
 	// state — stays legitimate through this snapshot; anything else that
 	// appeared or moved is external and returns the round.
 	PriorPR p.PR `json:"prior_pr,omitempty"`
+	// Dispatched makes PriorPR binding across retries of a re-verification.
+	// Before the first dispatch the parked candidate can already be on the PR.
+	Dispatched bool `json:"dispatched,omitempty"`
 	// FeedbackDigest identifies the human feedback the round had verified
 	// as read when it parked: a queue dispatch never silently marks later
 	// human comments as read.
@@ -91,6 +95,10 @@ type laneSlot struct {
 	// Queue is the derivation chain the carried candidate stands on when
 	// it is itself a synthesis of the recorded review.
 	Queue *queueTrace `json:"queue,omitempty"`
+	// Approval carries the original trace for whole-change approval on a
+	// pure synthesis. Protected-path approval evidence lives on the issue
+	// decision and survives withdrawal, rework and re-entry into the lane.
+	Approval *approvalTrace `json:"approval,omitempty"`
 	// The exact issue version the review judged, kept so a lane return can
 	// hand the round's facts to the next Lead.
 	Title string `json:"title,omitempty"`
@@ -238,7 +246,11 @@ func receiptEntries(records map[string]decision) []receiptEntry {
 	var entries []receiptEntry
 	for _, d := range records {
 		x := d.Delivery
-		if x == nil || x.Issue == "" || (x.Pending == "" && d.FinishNotice == "" && d.ApprovalNotice == "") || d.Hold == "paused" || d.Hold == "cancelled" {
+		if x == nil || x.Issue == "" || (x.Pending == "" && d.FinishNotice == "" && d.ApprovalNotice == "") || d.Hold == "paused" || d.Hold == "cancelled" || preMergeHold(&d) {
+			// A pre-merge breakpoint (#688) is excluded too: the claim pass's
+			// receipt scan must never Get or arm a wait over a human-held
+			// breakpoint — a transient lookup failure there would convert the
+			// pause into an automatic backoff whose due pass re-drives land.
 			continue
 		}
 		entries = append(entries, receiptEntry{id: x.Issue, d: d})
@@ -351,6 +363,7 @@ func (s *Server) queueCharge(ctx context.Context, pr p.Project, i p.Issue, d *de
 	laneClear(d)
 	d.Hold = "paused"
 	d.Detail = reason + " 请排查失败原因后通过恢复入口继续（将按交接上下文重新组织审查），或取消任务。本暂停不消耗审查轮次。"
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	return true, d.save(ctx, pr, i.ID)
 }
 
@@ -410,6 +423,7 @@ func (s *Server) parkCandidateLocked(ctx context.Context, pr p.Project, i p.Issu
 	// described an interrupted step that no longer exists, and a stale one
 	// would mask the queue state or gate the turn on an old schedule.
 	d.Wait = nil
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	return d.save(ctx, pr, i.ID)
 }
 
@@ -434,11 +448,14 @@ func (s *Server) parkDeliveryLocked(ctx context.Context, pr p.Project, i p.Issue
 	}
 	x := d.Delivery
 	slot := &laneSlot{Stage: laneWait, Issue: i.ID, Note: note,
-		PriorPR: x.PR, FeedbackDigest: x.FeedbackDigest}
+		PriorPR: x.PR, Dispatched: x.Queue != nil, FeedbackDigest: x.FeedbackDigest}
+	if x.PR.ID == "" && x.PriorPR != nil {
+		slot.PriorPR = *x.PriorPR
+	}
 	s.auditDelivery(pr, i, d, "lane", attemptNoted, "候选 "+x.PR.Head+" 进入合并队列："+note)
 	if verifyNext {
 		d.resetQueueFailures()
-		// The carried candidate is the published head with its exact
+		// The carried candidate is the accepted head with its exact
 		// baseline and its exact policy snapshot: a delivery rule adopted
 		// since the publish still surfaces at the queue turn, which judges
 		// policy(pr) against this slot. The recorded review keeps its
@@ -450,14 +467,24 @@ func (s *Server) parkDeliveryLocked(ctx context.Context, pr p.Project, i p.Issue
 		slot.Evidence, slot.Summary = x.Evidence, x.Summary
 		slot.Queue = x.Queue
 		slot.Title, slot.Body = x.IssueTitle, x.IssueBody
+		// The original human approval's evidence travels with the carried
+		// candidate: only a slot whose candidate actually holds an approval
+		// carries a trace, and only the queue turn may act on it. An
+		// unauthorized candidate carries none — nothing to inherit.
+		if x.Authorized {
+			slot.Approval = x.Approval
+		}
 		d.Delivery = nil
 	} else {
 		// The PR stands and no write is in flight; the position only waits
 		// for its merge turn, and the delivery record keeps the candidate
 		// facts. The distinct pending marker lets the recovery re-drive
 		// land — which re-validates everything — while an unknown merge
-		// receipt (pending "merge") is never re-written blind.
+		// receipt (pending "merge") is never re-written blind. The parked
+		// record is no longer a pre-write breakpoint: the marker goes with
+		// the transition into the queue.
 		x.Pending = "lane"
+		x.PreMerge = false
 	}
 	d.Lane = slot
 	d.Hold = "queue"
@@ -466,14 +493,14 @@ func (s *Server) parkDeliveryLocked(ctx context.Context, pr p.Project, i p.Issue
 	// described an interrupted step that no longer exists, and a stale one
 	// would mask the queue state or gate the turn on an old schedule.
 	d.Wait = nil
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	return d.save(ctx, pr, i.ID)
 }
 
 // queueWithdraw returns a lane candidate to the Lead with its round facts
-// kept in the handoff, releases the position and lets the next claim
-// re-integrate through a real team round. A queue return never reuses the
-// expired approval, and the spent wait goes with it: a deterministic
-// return must be visible as what it is, never masked as an automatic wait.
+// kept in the handoff and releases the position and its wait. The next
+// team round can still judge the issue-specific protected-path approvals
+// against its own verified candidate.
 func (s *Server) queueWithdraw(ctx context.Context, pr p.Project, i p.Issue, d *decision, reason string) error {
 	laneHandoff(d, reason)
 	d.Delivery = nil
@@ -481,6 +508,7 @@ func (s *Server) queueWithdraw(ctx context.Context, pr p.Project, i p.Issue, d *
 	laneClear(d)
 	d.Hold = ""
 	d.Detail = reason
+	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
 	return d.save(ctx, pr, i.ID)
 }
 
@@ -568,13 +596,13 @@ func laneAffectedScope(ctx context.Context, pr p.Project, reviewBase, carriedBas
 }
 
 // rawTreeDelta is the rename-free, full-hash raw delta between two
-// commits. Equal deltas mean identical paths, modes and blob content on
-// both sides — the safe proof that one state carries exactly the other's
-// changes.
+// commits. Equal deltas mean identical paths, modes and objects on both sides.
+// Ignore repository display settings that can hide or reorder entries.
 func rawTreeDelta(ctx context.Context, pr p.Project, from, to string) (string, error) {
-	out, err := git(ctx, pr.Path, nil, "diff", "--no-renames", "--raw", "-z", "--no-abbrev", from, to, "--")
+	out, err := git(ctx, pr.Path, nil, "diff", "--no-renames", "--raw", "-z", "--no-abbrev",
+		"--no-ext-diff", "--no-relative", "--ignore-submodules=none", "-O"+os.DevNull, from, to, "--")
 	if err != nil {
-		return "", fmt.Errorf("merge queue: %w", err)
+		return "", fmt.Errorf("compare candidate tree: %w", err)
 	}
 	return out, nil
 }

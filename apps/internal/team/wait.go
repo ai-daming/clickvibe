@@ -1,14 +1,7 @@
 package team
 
-// The auto-wait chain for real model-command failures. A member session
-// whose model CLI fails with a typed transient cause — rate limit,
-// temporary quota exhaustion, outage, short network error — ends the run
-// promptly with the dedicated auto-wait result: the Server persists the
-// backoff on the decision, releases the claim and its Runner slot, and
-// re-claims the issue when the wait is due. No member loops into another
-// failed round, no human to-do is manufactured, and every other breaker
-// (timeouts, the #571 hard stops) keeps its own semantics because the
-// decision keys on the typed marker alone.
+// Typed transient failures from model commands and project-state reads
+// end the run with a wait result. The Server decides what happens next.
 
 import (
 	"context"
@@ -65,7 +58,7 @@ func (t *team) markExt(cause error, read bool, retryAt time.Time) *extSignal {
 		// The tail keeps the root cause: a model CLI's failure log carries
 		// its real cause at the very end, so a head truncation would keep
 		// exactly the padding and lose the one line that decides.
-		t.extWait = &extSignal{cause: protocol.DiagnosticTail(cause.Error()), read: read, retryAt: retryAt}
+		t.extWait = &extSignal{cause: protocol.DiagnosticTail(t.failureCauseText(cause.Error())), read: read, retryAt: retryAt}
 		// The first signal also cancels the run's activity context: every
 		// other in-flight member — a slow worker round, a co-reviewer of the
 		// same invitation — stops at once instead of being waited out to its
@@ -91,7 +84,7 @@ func (t *team) markExtWaitAt(cause error, retryAt time.Time) *extSignal {
 
 // markExtReadWait records the first transient failure of a project's
 // external read. It shares the set-once signal with the model-command
-// outage, so whatever failed first decides the phrasing of the wait.
+// outage, so the first failure sets the stage.
 func (t *team) markExtReadWait(cause error) *extSignal { return t.markExt(cause, true, time.Time{}) }
 
 // The in-place short backoff for transient external project-state reads
@@ -121,6 +114,15 @@ func defaultCommentRetryBackoff(attempt int) time.Duration {
 		d *= 2
 	}
 	return d
+}
+
+// commentPollInterval returns this run's comment-channel polling period.
+// Non-positive values fall back to the shared production cadence.
+func (t *team) commentPollInterval() time.Duration {
+	if t.commentPoll > 0 {
+		return t.commentPoll
+	}
+	return commentPoll
 }
 
 // readRetryPolicy returns the shared bounded policy for in-place transient
@@ -278,37 +280,32 @@ func (t *team) extWaitStop(parent context.Context) (res protocol.Result, ok bool
 	return res, err == nil, err
 }
 
-// waitResult turns the signal into the run's final result: a "wait" status
-// the Server persists as an automatic backoff. The summary names what is
-// actually unavailable — the model service, or the project's external
-// state — and carries the real, bounded, sanitized cause. It claims only
-// what the run actually saved: the recorded history and conclusions stay
-// in the execution record, while in-flight work that never reached a
-// record is not preserved — the resumed execution continues from the saved
-// records, never from a promise. The wait log is written once per signal,
-// whichever exit reaches it first; a failed write leaves the signal
-// unwritten so the next exit retries, and a second exit after a written
-// log returns the result without writing again.
+// waitResult reports the failure and recorded progress. RetryAt carries a
+// provider hint for the Server. The wait log is written once per signal
+// and can be retried by the deferred exit if the first write fails.
 func (t *team) waitResult(ctx context.Context, w *extSignal) (protocol.Result, error) {
-	head := "模型服务暂时不可用，本次执行已自动暂停"
+	stage := protocol.WaitStageModelService
+	head := "模型服务暂时不可用"
 	if w.read {
-		head = "项目外部状态读取暂时失败，本次执行已自动暂停"
+		stage = protocol.WaitStageProjectStateRead
+		head = "项目外部状态读取暂时失败"
 	}
-	resetNote := ""
-	if !w.retryAt.IsZero() {
-		resetNote = fmt.Sprintf("\n预计恢复时间：%s", w.retryAt.Format("2006-01-02 15:04:05"))
-	}
-	summary := fmt.Sprintf("%s；系统将按退避计划自动重新领取并继续，无需人工介入。%s\n原因：%s\n已写入执行记录的过程与结论会保留；尚未记录的进行中工作不会保留，恢复后的执行从已保存的记录继续。", head, resetNote, w.cause)
+	summary := fmt.Sprintf("%s。\n原因：%s\n已写入执行记录的过程与结论会保留。尚未记录的进行中工作不会保留。", head, w.cause)
 	t.mu.Lock()
 	written := w.logged
 	t.mu.Unlock()
 	if !written {
-		if err := t.logf(ctx, "team", "system", "wait", "", oneLine(redactSecrets(summary))); err != nil {
+		if err := t.logf(ctx, "team", "system", "wait", "", oneLine(summary)); err != nil {
 			return protocol.Result{}, err
 		}
 		t.mu.Lock()
 		w.logged = true
 		t.mu.Unlock()
 	}
-	return protocol.Result{Status: "wait", Summary: summary, RetryAt: w.retryAt.UTC()}, nil
+	return protocol.Result{
+		Status:  "wait",
+		Summary: summary,
+		RetryAt: w.retryAt.UTC(),
+		Wait:    &protocol.WaitFailure{Stage: stage, Reason: w.cause},
+	}, nil
 }

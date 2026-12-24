@@ -18,7 +18,7 @@ func TestWorkerSealedFollowup(t *testing.T) {
 		"talk":   `{"name":"cv_talk","arguments":{"to":"w","message":"PATCH-627"}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			repo, bin, dir := parallelFixture(t)
+			repo, bin, dir := teamBehaviorFixture(t)
 			job := baseJob(repo)
 			job.Base = headSHA(t, repo)
 			job.Branch = "clickvibe/late"
@@ -53,7 +53,8 @@ if [ "$n" = 3 ]; then touch %q/release; fi`, mark, mark), []string{
 }
 
 func TestUnintegratedWorkBlocksNoChanges(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	useSandboxStandinIfNestedDenied(t)
+	repo, bin, dir := serialFixture(t)
 	job := baseJob(repo)
 	job.Base = headSHA(t, repo)
 	job.Branch = "clickvibe/late"

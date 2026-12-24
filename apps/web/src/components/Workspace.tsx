@@ -1,36 +1,256 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { apiGet } from '../api/client'
-import type { ConvView, Item, ItemsResponse, Message, ProjectsResponse, TalkTurn } from '../api/types'
+import type { ConvView, Item, ItemsResponse, Message, TalkTurn } from '../api/types'
+import { ArrowLeft, GitBranch, Layers, PanelRight, X } from 'lucide-react'
+import {
+  ProjectNav,
+  ProjectPicker,
+  pages,
+  pending,
+  useProjectScope,
+  type ProjectNavPage as Page,
+  type ProjectScope,
+} from './ProjectNav'
+import ProjectPage from './ProjectPage'
 import { normalizeConvView } from '../lib/derive'
+import type { FocusIssue, OpsLocateTarget } from './ops/contracts'
+import type { LogLocate, UsageLocate } from './ops/locate'
 import Canvas from './Canvas'
 import ChatPane from './ChatPane'
-import ConversationList from './ConversationList'
-import StartPage from './StartPage'
+import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionStore'
+import ConversationList, { ConversationHistory, recentConversationLimit } from './ConversationList'
+import StartPage, { type FirstSends } from './StartPage'
 
 // Workspace owns the workbench data: projects, the conversation list, the
 // selected conversation's snapshot and the desk items of bound issues.
 // Every fetch carries a generation ticket so a late response from a
 // superseded scope (conversation switched mid-flight) is discarded and can
 // never overwrite the currently selected conversation.
-export default function Workspace() {
-  const [projects, setProjects] = useState<string[]>([])
-  const [modelEnabled, setModelEnabled] = useState(true)
+//
+// focusIssue is the shared entry point for the ops jump contract: opening
+// the conversation / development dialog of one project+issue. A related
+// conversation from the list is opened directly; an issue with no related
+// session opens its development dialog through /api/issues/discussion,
+// which works for any ticket the desk knows (including history).
+// onFocusConsumed lets App clear the request.
+
+interface WorkspaceProps {
+  onNavigate?: () => void
+  onReturnToSystem?: () => void
+  active?: boolean
+  focusIssue?: FocusIssue | null
+  onFocusConsumed?: () => void
+  /** Issue #646: forward the replay's cross-entry locates to the shell. */
+  onLocate?: (target: OpsLocateTarget) => void
+}
+
+function discussionConvId(project: string, issue: string): string {
+  return `issue:${project}#${issue}`
+}
+
+async function readDiscussion(project: string, issue: string) {
+  const data = await apiGet<ConvView>(
+    `/api/issues/discussion?project=${encodeURIComponent(project)}&issue=${encodeURIComponent(issue)}`,
+  )
+  if (
+    (data.project && data.project !== project) ||
+    (data.issue_id && data.issue_id !== issue) ||
+    (data.item && (data.item.project !== project || data.item.issue.id !== issue))
+  ) {
+    throw new Error('讨论与当前工单不匹配，请重新打开')
+  }
+  return data
+}
+
+function discussionError(err: unknown, project: string, issue: string) {
+  const scope = `读取工单讨论失败（${project} #${issue}）`
+  return err instanceof Error ? `${scope}：${err.message}` : scope
+}
+
+export default function Workspace(props: WorkspaceProps) {
+  const state = useProjectScope(props.focusIssue)
+  // Keep the page and each project's recent visits across project switches.
+  const [page, setPage] = useState<Page>('desk')
+  // Body-decision recovery lives for this Workspace lifetime, keyed by
+  // project + issue, so switching tickets or projects keeps an unknown
+  // write scoped to its ticket without browser persistence.
+  const [bodyDecisionStore] = useState(createBodyDecisionStore)
+  // The detail-read sequence shares this Workspace lifetime with the
+  // decision store, so a pending write's baseline stays comparable after a
+  // project switch remounts ProjectDesk.
+  const detailReadSeq = useRef(0)
+  const startDetailRead = useCallback(() => ++detailReadSeq.current, [])
+  const detailReadStarted = useCallback(() => detailReadSeq.current, [])
+  const [recent, setRecent] = useState(() => new Map<string, string[]>())
+  // The composer unmounts on navigation. Keep unresolved first sends for this workbench.
+  const [firstSends] = useState<FirstSends>(() => new Map())
+  const rememberConversation = useCallback((project: string, id: string) => {
+    setRecent((previous) => {
+      const ids = previous.get(project) ?? []
+      if (ids[0] === id) return previous
+      const next = [id, ...ids.filter((entry) => entry !== id)].slice(0, recentConversationLimit)
+      return new Map(previous).set(project, next)
+    })
+  }, [])
+  const scope = {
+    ...state,
+    select: (project: string) => {
+      props.onFocusConsumed?.()
+      state.select(project)
+      props.onNavigate?.()
+    },
+  }
+  if (!scope.project)
+    return (
+      <>
+        <aside className="cv-side">{scope.projects.length > 0 && <ProjectPicker scope={scope} />}</aside>
+        <main className="cv-main">
+          {scope.error ? (
+            <div className="m-auto p-6">
+              <p role="alert" className="cv-error">
+                {scope.error}
+              </p>
+              <button className="cv-button" onClick={scope.retry}>
+                重试
+              </button>
+            </div>
+          ) : (
+            <p role="status" className="m-auto text-sm text-inkMuted">
+              正在读取项目…
+            </p>
+          )}
+        </main>
+      </>
+    )
+  // Changing project disposes the entire old selection including write intents,
+  // file previews and in-flight callbacks before rendering the new project.
+  return (
+    <ProjectDesk
+      key={scope.project}
+      scope={scope}
+      page={page}
+      setPage={setPage}
+      bodyDecisionStore={bodyDecisionStore}
+      startDetailRead={startDetailRead}
+      detailReadStarted={detailReadStarted}
+      recentIds={recent.get(scope.project) ?? []}
+      rememberConversation={rememberConversation}
+      firstSends={firstSends}
+      {...props}
+    />
+  )
+}
+
+function ProjectDesk({
+  page,
+  setPage,
+  scope,
+  bodyDecisionStore,
+  startDetailRead,
+  detailReadStarted,
+  focusIssue,
+  onFocusConsumed,
+  onLocate,
+  active = true,
+  onNavigate,
+  onReturnToSystem,
+  recentIds,
+  rememberConversation,
+  firstSends,
+}: WorkspaceProps & {
+  scope: ProjectScope
+  page: Page
+  setPage: (page: Page) => void
+  bodyDecisionStore: BodyDecisionStore
+  startDetailRead: () => number
+  detailReadStarted: () => number
+  recentIds: string[]
+  rememberConversation: (project: string, id: string) => void
+  firstSends: FirstSends
+}) {
+  const { project: current, directory } = scope
+  const modelEnabled = directory?.model_enabled !== false
+  const roundTimeoutMs = directory?.round_timeout_ms
+  const [itemsError, setItemsError] = useState<string | null>(null)
+  const [itemsLoading, setItemsLoading] = useState(true)
+  const [details, setDetails] = useState(false)
+  const [wideDetails, setWideDetails] = useState(false)
+  const railId = useId()
+  const conversation = useRef<HTMLElement>(null)
+  const detailButton = useRef<HTMLButtonElement>(null)
+  const closeButton = useRef<HTMLButtonElement>(null)
+  const closeDetails = useCallback(() => {
+    setDetails(false)
+    detailButton.current?.focus({ preventScroll: true })
+  }, [])
+  useEffect(() => {
+    const wide = window.matchMedia?.('(min-width: 1140px)')
+    if (!wide) return
+    const resize = () => {
+      setWideDetails(wide.matches)
+      if (wide.matches) setDetails(false)
+    }
+    resize()
+    wide.addEventListener('change', resize)
+    return () => wide.removeEventListener('change', resize)
+  }, [])
+  useEffect(() => {
+    if (!details) return
+    const pane = conversation.current
+    if (pane) pane.inert = true
+    closeButton.current?.focus()
+    return () => {
+      if (pane) pane.inert = false
+    }
+  }, [details])
+  const [railHidden, setRailHidden] = useState(false)
+  const [projectLocate, setProjectLocate] = useState<{
+    locate: LogLocate | UsageLocate
+    nonce: number
+  } | null>(null)
   const [convs, setConvs] = useState<ConvView[]>([])
   const [items, setItems] = useState<Item[]>([])
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [conv, setConv] = useState<ConvView | null>(null)
+  // issueTarget marks a conversation-less development dialog opened by
+  // project+issue: refresh re-reads /api/issues/discussion instead of a
+  // conversation id that may not exist yet.
+  const [issueTarget, setIssueTarget] = useState<{ project: string; issue: string } | null>(null)
+  // Authoritative ticket detail read for the conversation currently shown.
+  // Body content, its proposal and body-decision eligibility all come from
+  // this same-project, same-issue snapshot; the open /api/items list remains
+  // the source for other desk/approval views. Switching ticket clears it so
+  // a previous ticket's detail can never authorize the newly visible body.
+  const [bodyDetail, setBodyDetail] = useState<{
+    project: string
+    issue: string
+    seq: number
+    item: Item
+  } | null>(null)
+  const detailAppliedSeq = useRef(0)
+  const applyDetail = useCallback((project: string, issue: string, seq: number, item?: Item) => {
+    if (!item) return
+    // An older-started read that arrives late never replaces a newer detail.
+    if (seq < detailAppliedSeq.current) return
+    detailAppliedSeq.current = seq
+    setBodyDetail({ project, issue, seq, item })
+  }, [])
   // Issue-side discussion of the bound conversation, keyed by conversation
   // and issue identity. The key makes stale data from a previously opened
   // conversation invisible during the in-flight discussion fetch: setConv(B)
   // renders immediately with B's own snapshot while A's discussion result is
   // still held, and it can never be shown against B.
-  const [issueDiscussion, setIssueDiscussion] = useState<{ convId: string; issueId: string; messages: Message[] } | null>(null)
+  const [issueDiscussion, setIssueDiscussion] = useState<{
+    convId: string
+    project: string
+    issueId: string
+    messages: Message[]
+  } | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [detailError, setDetailError] = useState<string | null>(null)
+  const [discussionReadError, setDiscussionReadError] = useState<string | null>(null)
   const [listError, setListError] = useState<string | null>(null)
-  const [projectFilter, setProjectFilter] = useState('')
-  const [listOpen, setListOpen] = useState(false)
-  const [mobilePane, setMobilePane] = useState<'chat' | 'details'>('chat')
+  const [listLoaded, setListLoaded] = useState(false)
   // One shared in-flight state for every desk action (approve, pause, reply…):
   // the left decision card and the right delivery card each render an
   // approve entry, and both must disable together so an in-flight
@@ -38,15 +258,27 @@ export default function Workspace() {
   const [actionBusy, setActionBusy] = useState(false)
 
   const convGen = useRef(0)
+  useLayoutEffect(() => () => { convGen.current++ }, [])
+  const loadingDetail = useRef(false)
+  // Successful detail reads of a ticket carry the sequence assigned when the
+  // read started, paired with the item they returned. The body decision can
+  // only treat a read as completed while that same detail is the one shown.
+  const detailRead = useMemo(
+    () => ({
+      started: detailReadStarted,
+      last: bodyDetail ? { project: bodyDetail.project, issue: bodyDetail.issue, seq: bodyDetail.seq } : null,
+    }),
+    [detailReadStarted, bodyDetail],
+  )
   const listGen = useRef(0)
   const itemsGen = useRef(0)
+  const locateNonce = useRef(0)
   // The conversation the user intends to view, updated the moment a
   // selection is made (not on render): refreshes started by an older
   // view must follow the new target, never reopen the old conversation
   // after they return.
   const selectedIdRef = useRef<string | null>(null)
-  // Id of the conversation currently displayed; a failed refresh of the
-  // same conversation keeps its snapshot (and the composer input) alive.
+  // A failed refresh of the displayed view keeps its snapshot and composer.
   const displayedIdRef = useRef<string | null>(null)
   const [approvalError, setApprovalError] = useState<{ intent: object; message: string } | null>(null)
   // Conflict (409) notice from the desk approve entries. It must survive
@@ -55,8 +287,15 @@ export default function Workspace() {
   const [deskNotice, setDeskNotice] = useState<string | null>(null)
 
   const itemOf = useCallback(
-    (c: ConvView) => (c.issue_id ? items.find((i) => i.project === c.project && i.issue.id === c.issue_id) : undefined),
-    [items],
+    (c: ConvView) => {
+      if (!c.issue_id) return undefined
+      const open = items.find((i) => i.project === c.project && i.issue.id === c.issue_id)
+      if (open) return open
+      return bodyDetail && bodyDetail.project === c.project && bodyDetail.issue === c.issue_id
+        ? bodyDetail.item
+        : undefined
+    },
+    [items, bodyDetail],
   )
 
   const refreshList = useCallback(async () => {
@@ -64,61 +303,103 @@ export default function Workspace() {
     try {
       const d = await apiGet<{ conversations: ConvView[] }>('/api/conversations')
       if (mine !== listGen.current) return
-      setConvs((d.conversations ?? []).map(normalizeConvView))
+      setConvs((d.conversations ?? []).filter((c) => c.project === current).map(normalizeConvView))
+      setListLoaded(true)
       setListError(null)
     } catch (err) {
       if (mine !== listGen.current) return
-      setListError(err instanceof Error ? err.message : '读取会话列表失败')
+      const message = `读取 ${current} 的会话列表失败`
+      setListError(err instanceof Error ? `${message}：${err.message}` : message)
     }
-  }, [])
+  }, [current])
 
   const refreshItems = useCallback(async () => {
     const mine = ++itemsGen.current
+    setItemsLoading(true)
     try {
-      const d = await apiGet<ItemsResponse>('/api/items')
+      const d = await apiGet<ItemsResponse>(`/api/items?project=${encodeURIComponent(current)}`)
       if (mine !== itemsGen.current) return
-      setItems(d.items ?? [])
-    } catch {
-      // The desk list is an enhancement over the conversation snapshot;
-      // a failed read keeps the last known items instead of blanking the
-      // workbench. The next tick retries.
+      setItems((d.items ?? []).filter((i) => i.project === current))
+      setItemsError(null)
+    } catch (err) {
+      if (mine === itemsGen.current) setItemsError(err instanceof Error ? err.message : '读取工单失败')
+    } finally {
+      if (mine === itemsGen.current) setItemsLoading(false)
     }
+  }, [current])
+
+  // A selection in flight has no write target. A refresh of the same
+  // selection, however, must keep its mounted composer and attachments.
+  const beginSelection = useCallback((id: string) => {
+    loadingDetail.current = true
+    selectedIdRef.current = id
+    if (displayedIdRef.current === id) return
+    displayedIdRef.current = null
+    setSelectedId(id)
+    setConv(null)
+    setError(null)
+    setDetailError(null)
+    setDiscussionReadError(null)
+    setDeskNotice(null)
+    setIssueTarget(null)
+    setBodyDetail(null)
   }, [])
 
   const openConv = useCallback(
-    async (id: string) => {
+    async (id: string, checking = false) => {
       const mine = ++convGen.current
+      beginSelection(id)
       try {
         const c = await apiGet<ConvView>(`/api/conversations/${encodeURIComponent(id)}`)
         if (mine !== convGen.current) return // switched away mid-flight: drop
+        if (c.id !== id || c.project !== current) throw new Error('会话与当前项目不匹配，请重新打开')
+        const snapshot = normalizeConvView(c)
         setDetailError(null)
-        setConv(normalizeConvView(c))
+        setConv(snapshot)
         setSelectedId(id)
         selectedIdRef.current = id
         displayedIdRef.current = id
+        rememberConversation(current, id)
         setError(null)
+        if (checking) {
+          // Publish the verified row while refreshing the project collections.
+          // The new list generation discards any pre-check response still in flight.
+          if (snapshot.kind !== 'development') {
+            setConvs((previous) => previous.some((entry) => entry.id === id)
+              ? previous.map((entry) => entry.id === id ? snapshot : entry)
+              : [snapshot, ...previous])
+          }
+          void refreshList()
+          void refreshItems()
+        }
         if (c.issue_id && c.project) {
           // The bound conversation snapshot carries only the user's own
           // messages plus status templates; the Lead's questions and the
           // issue-side discussion live in /api/issues/discussion, which the
           // server merges with this conversation's own server notices.
+          const detailSeq = startDetailRead()
           try {
-            const d = await apiGet<ConvView>(
-              `/api/issues/discussion?project=${encodeURIComponent(c.project)}&issue=${encodeURIComponent(c.issue_id)}`,
-            )
+            const d = await readDiscussion(c.project, c.issue_id)
             if (mine !== convGen.current) return
             const msgs = Array.isArray(d.messages) ? d.messages : []
-            setIssueDiscussion(msgs.length ? { convId: id, issueId: c.issue_id ?? '', messages: msgs } : null)
-          } catch {
+            setIssueDiscussion({ convId: id, project: c.project, issueId: c.issue_id, messages: msgs })
+            applyDetail(c.project, c.issue_id, detailSeq, d.item)
+            setDiscussionReadError(null)
+          } catch (err) {
             if (mine !== convGen.current) return
-            setIssueDiscussion(null) // keep the snapshot timeline on failure
+            setDiscussionReadError(discussionError(err, c.project, c.issue_id))
           }
         } else {
           setIssueDiscussion(null)
+          setBodyDetail(null)
+          setDiscussionReadError(null)
         }
+        return snapshot
       } catch (err) {
         if (mine !== convGen.current) return
-        const message = err instanceof Error ? err.message : '读取会话失败'
+        if (checking) throw err
+        const scope = `读取 ${current} 的会话失败`
+        const message = err instanceof Error ? `${scope}：${err.message}` : scope
         if (displayedIdRef.current === id) {
           // A refresh of the conversation the user is looking at failed:
           // keep the last snapshot and the composer (typed input never
@@ -128,226 +409,506 @@ export default function Workspace() {
           setConv(null)
           setError(message)
         }
+      } finally {
+        if (mine === convGen.current) loadingDetail.current = false
       }
     },
-    [],
+    [current, beginSelection, startDetailRead, applyDetail, refreshItems, refreshList, rememberConversation],
+  )
+
+  const readIntakeSnapshot = useCallback(async (id: string) => {
+    if (selectedIdRef.current !== id || displayedIdRef.current !== id) return
+    // The recovery read is a detail refresh itself. It supersedes any
+    // older read and gives the pane exactly the normalized view we display.
+    return openConv(id, true)
+  }, [openConv])
+
+  // The conversation-less entry: /api/issues/discussion answers for any
+  // ticket the desk knows, including closed history and tickets that only
+  // ever had a Feishu/development session (development conversations are
+  // intentionally absent from /api/conversations). The returned snapshot
+  // carries the issue comments and the current desk item, so the same
+  // dev-mode ChatPane/Canvas opens immediately and the first comment is
+  // delivered by project+issue.
+  const openIssueDiscussion = useCallback(
+    async (project: string, issue: string) => {
+      const mine = ++convGen.current
+      // The server assigns a conversation ID on the first send. Keep the view
+      // keyed by the issue throughout so that assigning the ID keeps the draft.
+      const selection = discussionConvId(project, issue)
+      beginSelection(selection)
+      setIssueTarget({ project, issue })
+      const detailSeq = startDetailRead()
+      try {
+        const d = await readDiscussion(project, issue)
+        if (mine !== convGen.current) return
+        const targetProject = d.project || project
+        const targetIssue = d.issue_id || issue
+        const view = normalizeConvView({
+          ...d,
+          id: d.id || selection,
+          kind: d.kind || 'development',
+          project: targetProject,
+          issue_id: targetIssue,
+          updated_at: d.updated_at || new Date().toISOString(),
+        })
+        setConv(view)
+        setSelectedId(selection)
+        displayedIdRef.current = selection
+        setIssueDiscussion(null)
+        applyDetail(project, issue, detailSeq, d.item)
+        setDetailError(null)
+        setDiscussionReadError(null)
+        setError(null)
+      } catch (err) {
+        if (mine !== convGen.current) return
+        if (displayedIdRef.current === selection) {
+          setDiscussionReadError(discussionError(err, project, issue))
+          return
+        }
+        setError(discussionError(err, project, issue))
+      } finally {
+        if (mine === convGen.current) loadingDetail.current = false
+      }
+    },
+    [beginSelection, startDetailRead, applyDetail],
   )
 
   const select = useCallback(
     (id: string) => {
-      selectedIdRef.current = id
       setDeskNotice(null)
       setDetailError(null)
+      setProjectLocate(null)
+      onFocusConsumed?.()
       void openConv(id)
-      setMobilePane('chat')
-      setListOpen(false)
+      setPage('desk')
+      setDetails(false)
+      onNavigate?.()
     },
-    [openConv],
+    [openConv, onNavigate, onFocusConsumed],
+  )
+
+  // Project observation keeps issue/member/call locates inside the current
+  // project instead of bouncing to the system center. A locate belongs to
+  // its recorded project: a foreign project is handed to the shell, and a
+  // project switch remounts ProjectDesk so no old locate survives.
+  const handleLocate = useCallback(
+    (target: OpsLocateTarget) => {
+      setDetails(false)
+      if (target.view === 'collab') {
+        onLocate?.(target)
+        return
+      }
+      const targetProject = target.locate.project?.trim()
+      if (targetProject && targetProject !== current) {
+        onLocate?.(target)
+        return
+      }
+      setProjectLocate({ locate: target.locate, nonce: ++locateNonce.current })
+      setPage(target.view)
+      onNavigate?.()
+    },
+    [current, onLocate, onNavigate],
   )
 
   const refreshSelected = useCallback(
-    (origin?: string) => {
+    async (origin?: string) => {
       // A refresh belongs to the conversation it was started from: if the
       // user has already moved elsewhere, only the list/items get
       // refreshed — the old conversation is never reopened.
       const target = selectedIdRef.current
-      if (target && (!origin || target === origin)) void openConv(target)
+      if (target && (!origin || target === origin)) {
+        if (issueTarget) await openIssueDiscussion(issueTarget.project, issueTarget.issue)
+        else await openConv(target)
+      }
       void refreshList()
       void refreshItems()
     },
-    [openConv, refreshList, refreshItems],
+    [issueTarget, openConv, openIssueDiscussion, refreshList, refreshItems],
   )
 
   const newRequirement = useCallback(() => {
     convGen.current++ // in-flight detail responses die here
+    loadingDetail.current = false
+    setProjectLocate(null)
     selectedIdRef.current = null
     displayedIdRef.current = null
     setSelectedId(null)
     setConv(null)
+    setIssueTarget(null)
     setIssueDiscussion(null)
     setDeskNotice(null)
     setDetailError(null)
+    setDiscussionReadError(null)
+    setBodyDetail(null)
     setError(null)
-    setListOpen(false)
+    setDetails(false)
+    setPage('desk')
   }, [])
 
   const onCreated = useCallback(
     (turn: TalkTurn) => {
-      selectedIdRef.current = turn.conversation_id
-      displayedIdRef.current = turn.conversation_id
-      setDeskNotice(null)
-      setDetailError(null)
-      setConv({
-        id: turn.conversation_id,
-        kind: 'web',
-        project: turn.item?.project ?? '',
-        messages: [],
-        drafts: [],
-        confirms: {},
-        updated_at: new Date().toISOString(),
-      })
-      setSelectedId(turn.conversation_id)
-      // The talk response is only a turn receipt; the authoritative
-      // snapshot (project, messages, draft) comes from reading the real
-      // conversation right after creation.
+      if (turn.item && turn.item.project !== current) {
+        setDeskNotice('讨论回执与当前项目不匹配，请检查会话列表。')
+        void refreshList()
+        return
+      }
+      if (selectedIdRef.current) {
+        void refreshList()
+        return
+      }
+      // A turn receipt identifies the conversation. The first snapshot
+      // determines which composer can be shown.
       void openConv(turn.conversation_id)
       void refreshList()
     },
-    [openConv, refreshList],
+    [openConv, refreshList, current],
   )
 
-  // Initial load + background refresh while visible (old console cadence).
+  // The ops jump: once the conversation list is known, open the matching
+  // conversation, or open the project+issue development dialog directly when
+  // no related session exists. A failed list read never concludes "no
+  // session" — the request stays pending and is retried on the next load.
   useEffect(() => {
-    let stopped = false
-    const bootstrap = async () => {
-      try {
-        const d = await apiGet<ProjectsResponse>('/api/projects')
-        if (!stopped) {
-          setProjects(d.projects ?? [])
-          setModelEnabled(d.model_enabled !== false)
-        }
-      } catch (err) {
-        if (!stopped) setError(err instanceof Error ? err.message : '读取项目失败')
-      }
+    if (!focusIssue || focusIssue.project !== current) return
+    setProjectLocate(null)
+    const match = convs.find((c) => c.project === focusIssue.project && c.issue_id === focusIssue.issue)
+    if (match) {
+      void openConv(match.id)
+      setPage('desk')
+      setDetails(false)
+      onFocusConsumed?.()
+    } else if (listLoaded) {
+      void openIssueDiscussion(focusIssue.project, focusIssue.issue)
+      setPage('desk')
+      setDetails(false)
+      onFocusConsumed?.()
+    }
+  }, [focusIssue, current, convs, listLoaded, openConv, openIssueDiscussion, onFocusConsumed])
+
+  useEffect(() => {
+    if (!active) return
+    const refresh = () => {
       void refreshList()
       void refreshItems()
     }
-    void bootstrap()
+    refresh()
     const timer = setInterval(() => {
-      if (document.hidden || stopped) return
-      void refreshList()
-      void refreshItems()
+      if (!document.hidden) refresh()
     }, 30000)
+    return () => clearInterval(timer)
+  }, [active, refreshList, refreshItems])
+
+  const project = conv?.project
+  const issue = conv?.issue_id
+  const directDiscussion = issueTarget !== null
+  useEffect(() => {
+    if (!active || !project || !issue || !selectedId) return
+    let stopped = false
+    let reading = false
+    const timer = setInterval(async () => {
+      if (document.hidden || reading || loadingDetail.current || selectedIdRef.current !== selectedId) return
+      const mine = convGen.current
+      const current = () => !stopped && mine === convGen.current
+      reading = true
+      const detailSeq = startDetailRead()
+      try {
+        const d = await readDiscussion(project, issue)
+        if (!current()) return
+        const messages = Array.isArray(d.messages) ? d.messages : []
+        if (directDiscussion) {
+          // This entry has no pre-binding history. The discussion is its snapshot.
+          setConv((view) => view && { ...view, id: d.id || view.id, messages })
+        } else {
+          setIssueDiscussion({ convId: selectedId, project, issueId: issue, messages })
+        }
+        applyDetail(project, issue, detailSeq, d.item)
+        setDiscussionReadError(null)
+      } catch (err) {
+        if (current()) setDiscussionReadError(discussionError(err, project, issue))
+      } finally {
+        reading = false
+      }
+    }, 5_000)
     return () => {
       stopped = true
       clearInterval(timer)
     }
-  }, [refreshList, refreshItems])
+  }, [active, project, issue, selectedId, directDiscussion, startDetailRead, applyDetail])
 
-  const selectedTurn = useMemo(
-    () => (selectedId && conv ? itemOf(conv) : undefined),
-    [selectedId, conv, itemOf],
+  const selectedTurn = useMemo(() => (selectedId && conv ? itemOf(conv) : undefined), [selectedId, conv, itemOf])
+  // The body tab and its decision belong to the visible same-issue detail.
+  // Other approval/action surfaces keep using the desk item above.
+  const selectedBodyItem = useMemo(() => {
+    if (!selectedId || !conv) return undefined
+    if (conv.issue_id && bodyDetail && bodyDetail.project === conv.project && bodyDetail.issue === conv.issue_id) {
+      return bodyDetail.item
+    }
+    return selectedTurn
+  }, [selectedId, conv, bodyDetail, selectedTurn])
+
+  const approveIntent = useMemo(
+    () => ({ current: null as string | null }),
+    [selectedId, project, issue, selectedTurn?.status, selectedTurn?.pr?.head],
   )
-
-  const approveIntent = useMemo(() => ({ current: null as string | null }),
-    [conv?.id, conv?.project, conv?.issue_id, selectedTurn?.status, selectedTurn?.pr?.head])
   const approval = {
     approveIntent,
     actionBusy,
     onActionBusyChange: setActionBusy,
     onConflict: (message: string | null) => {
-      if (selectedIdRef.current === conv?.id) setDeskNotice(message)
+      if (selectedIdRef.current === selectedId) setDeskNotice(message)
     },
     onApprovalError: (message: string | null) => {
-      if (selectedIdRef.current === conv?.id) setApprovalError(message ? { intent: approveIntent, message } : null)
+      if (selectedIdRef.current === selectedId)
+        setApprovalError(message ? { intent: approveIntent, message } : null)
     },
-    onRefresh: () => void refreshSelected(conv?.id),
+    onRefresh: () => void refreshSelected(selectedId ?? undefined),
   }
-  const notice = detailError ?? (approvalError?.intent === approveIntent ? approvalError.message : null)
+  const notice =
+    detailError ?? discussionReadError ?? (approvalError?.intent === approveIntent ? approvalError.message : null)
 
+  const openItem = (target: string, id: string) => {
+    if (target !== current) return
+    setProjectLocate(null)
+    const linked = convs.find((c) => c.issue_id === id)
+    if (linked) select(linked.id)
+    else {
+      setDeskNotice(null)
+      setPage('desk')
+      setDetails(false)
+      void openIssueDiscussion(current, id)
+    }
+  }
+  const go = (next: Page) => {
+    onFocusConsumed?.()
+    setDetails(false)
+    setProjectLocate(null)
+    if (next === 'desk') newRequirement()
+    else setPage(next)
+    onNavigate?.()
+  }
+  const search = useCallback(() => {
+    onFocusConsumed?.()
+    setDetails(false)
+    setProjectLocate(null)
+    setPage('list')
+    onNavigate?.()
+    requestAnimationFrame(() => document.querySelector<HTMLInputElement>('input[aria-label="搜索当前项目工单"]')?.focus())
+  }, [onNavigate, onFocusConsumed])
+  useEffect(() => {
+    if (!active) return
+    const shortcut = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        search()
+      }
+      if (event.key === 'Escape' && details) closeDetails()
+    }
+    document.addEventListener('keydown', shortcut)
+    return () => document.removeEventListener('keydown', shortcut)
+  }, [active, search, details, closeDetails])
+
+  const desk = page === 'desk' || !!focusIssue
+  const heading = !desk ? pages[page] : issue ? '#' + issue : conv ? '需求讨论' : pages.desk
+  const conversationList = { conversations: convs, itemOf, selectedId: desk ? selectedId : null, onSelect: select, modelEnabled }
+  const showConversations = listLoaded || convs.length > 0
   return (
-    <div className="flex min-h-0 flex-1" data-testid="workspace">
-      <div className={`${listOpen ? 'fixed inset-0 z-40 bg-surface lg:static lg:z-auto' : 'hidden lg:block'} lg:border-r lg:border-line`}>
-        <ConversationList
-          conversations={convs}
-          itemOf={itemOf}
-          projects={projects}
-          projectFilter={projectFilter}
-          onFilterChange={setProjectFilter}
-          selectedId={selectedId}
-          onSelect={select}
-          onNew={newRequirement}
-          modelEnabled={modelEnabled}
-          open={listOpen}
-          onClose={() => setListOpen(false)}
-        />
-      </div>
-
-      {conv ? (
-        <div className="flex min-h-0 flex-1 flex-col lg:grid lg:grid-cols-2">
+    <>
+      {active && (
+        <aside className="cv-side" aria-label="会话列表">
+          <ProjectPicker scope={scope} />
+          <div className="cv-scroll">
+            <ProjectNav
+              page={page}
+              activeSession={!!selectedId || !!focusIssue}
+              count={items.filter(pending).length}
+              go={go}
+              search={search}
+            >
+              {listError && page !== 'conversations' && (
+                <p role="alert" className="cv-error">
+                  {listError}
+                </p>
+              )}
+              {showConversations && <ConversationList {...conversationList} recentIds={recentIds} />}
+            </ProjectNav>
+          </div>
+          {directory?.version && <div className="cv-version">ClickVibe · {directory.version}</div>}
+        </aside>
+      )}
+      <main className="cv-main" data-testid="workspace">
+        <div className="cv-bar">
+          <span className="cv-mark">
+            <Layers />
+          </span>
+          <span
+            className="truncate"
+            data-testid="workspace-project-name"
+            title={scope.info?.repo ? `${current} · ${scope.info.repo}` : current}
+          >
+            {current}
+          </span>
+          <span>/</span>
+          <b className="truncate">{heading}</b>
+          {scope.info?.base && (
+            <code title={scope.info.base}>
+              <GitBranch size={14} />
+              <span className="truncate">{scope.info.base}</span>
+            </code>
+          )}
+          {desk && conv && (
+            <button
+              ref={detailButton}
+              className="cv-icon cv-toggle"
+              aria-label="进展与详情面板"
+              aria-controls={railId}
+              aria-expanded={wideDetails ? !railHidden : details}
+              onClick={() => {
+                if (wideDetails) setRailHidden((v) => !v)
+                else if (details) closeDetails()
+                else setDetails(true)
+              }}
+            >
+              <PanelRight />
+            </button>
+          )}
+        </div>
+        {onReturnToSystem && (
+          <div className="flex shrink-0 border-b border-line px-3 py-1.5 sm:px-5">
+            <button
+              type="button"
+              className="inline-flex min-h-8 items-center gap-1.5 rounded px-2 text-sm font-medium text-accent hover:bg-accentSoft"
+              onClick={onReturnToSystem}
+            >
+              <ArrowLeft size={15} aria-hidden="true" /> 返回系统中心
+            </button>
+          </div>
+        )}
+        {!desk && active && (
+          <div className="cv-page">
+            {page === 'conversations' ? (
+              <ConversationHistory {...conversationList} loaded={showConversations} error={listError} refresh={refreshList} />
+            ) : (
+              <ProjectPage
+                key={`${page}:${projectLocate?.nonce ?? 0}`}
+                page={page}
+                scope={scope}
+                items={items}
+                error={itemsError}
+                loading={itemsLoading}
+                refresh={() => void refreshItems()}
+                openIssue={openItem}
+                onLocate={handleLocate}
+                initialLocate={projectLocate?.locate ?? null}
+              />
+            )}
+          </div>
+        )}
+        <div className={desk ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
           {notice && (
-            <div role="alert" className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger lg:col-span-2">
+            <div role="alert" className="cv-error">
               {notice}
+              {(detailError || discussionReadError) && (
+                <button type="button" className="ml-2 underline" onClick={() => void refreshSelected()}>
+                  重试读取
+                </button>
+              )}
             </div>
           )}
           {deskNotice && (
-            <div role="status" data-testid="desk-notice" className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger lg:col-span-2">
+            <div role="status" data-testid="desk-notice" className="cv-error">
               {deskNotice}
             </div>
           )}
-          <section className={`flex min-h-0 flex-col ${mobilePane === 'chat' ? '' : 'hidden lg:flex'}`}>
-            <ChatPane
-              key={conv.id}
-              conv={conv}
-              issueMessages={
-                issueDiscussion &&
-                issueDiscussion.convId === conv.id &&
-                issueDiscussion.issueId === (conv.issue_id ?? '')
-                  ? issueDiscussion.messages
-                  : null
-              }
-              item={selectedTurn}
-              modelEnabled={modelEnabled}
-              {...approval}
-            />
-          </section>
-          <div className={`min-h-0 ${mobilePane === 'details' ? '' : 'hidden lg:block'}`}>
-            <Canvas
-              conv={conv}
-              item={selectedTurn}
-              {...approval}
-            />
-          </div>
-        </div>
-      ) : (
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          {error ? (
-            <div role="alert" className="mx-auto mt-10 max-w-md rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
-              {error}
+          {conv ? (
+            <div className="cv-thread">
+              <section ref={conversation} className="flex min-h-0 min-w-0 flex-1 flex-col">
+                <ChatPane
+                  key={selectedId}
+                  conv={conv}
+                  item={selectedTurn}
+                  bodyItem={selectedBodyItem}
+                  bodyDecisionStore={bodyDecisionStore}
+                  issueMessages={
+                    issueDiscussion &&
+                    issueDiscussion.convId === conv.id &&
+                    issueDiscussion.project === conv.project &&
+                    issueDiscussion.issueId === (conv.issue_id ?? '')
+                      ? issueDiscussion.messages
+                      : null
+                  }
+                  modelEnabled={modelEnabled}
+                  roundTimeoutMs={roundTimeoutMs}
+                  readIntakeSnapshot={readIntakeSnapshot}
+                  onLocate={handleLocate}
+                  detailRead={detailRead}
+                  {...approval}
+                />
+              </section>
+              {details && <button type="button" tabIndex={-1} className="cv-veil" aria-label="返回对话" onClick={closeDetails} />}
+              <div
+                id={railId}
+                className={`cv-rail${details ? ' opened' : ''}${railHidden ? ' tucked' : ''}`}
+                role={details ? 'dialog' : undefined}
+                aria-label={details ? '进展与详情' : undefined}
+                aria-modal={details || undefined}
+                onKeyDown={(event) => {
+                  if (!details || event.key !== 'Tab') return
+                  const controls = Array.from(
+                    event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], summary'),
+                  ).filter((control) => control.offsetParent !== null)
+                  const first = controls[0]
+                  const last = controls[controls.length - 1]
+                  const edge = event.shiftKey ? first : last
+                  if (document.activeElement !== edge) return
+                  event.preventDefault()
+                  const next = event.shiftKey ? last : first
+                  next?.focus()
+                }}
+              >
+                <button
+                  className="cv-icon cv-close"
+                  aria-label="关闭详情"
+                  ref={closeButton}
+                  onClick={closeDetails}
+                >
+                  <X />
+                </button>
+                <Canvas
+                  key={selectedId}
+                  conv={conv}
+                  item={selectedTurn}
+                  onLocate={handleLocate}
+                  {...approval}
+                />
+              </div>
             </div>
+          ) : error ? (
+            <div role="alert" className="cv-error">
+              {error}
+              <button type="button" className="ml-2 underline" onClick={() => void refreshSelected()}>
+                重试读取
+              </button>
+            </div>
+          ) : selectedId || focusIssue ? (
+            <p role="status" className="m-auto text-sm text-inkMuted">
+              {listError && focusIssue ? listError : '正在打开会话…'}
+            </p>
           ) : (
-            <StartPage projects={projects} modelEnabled={modelEnabled} onCreated={onCreated} />
+            <div className="cv-start">
+              <StartPage
+                project={current}
+                info={scope.info}
+                read={scope.read}
+                modelEnabled={modelEnabled}
+                roundTimeoutMs={roundTimeoutMs}
+                onCreated={onCreated}
+                firstSends={firstSends}
+              />
+            </div>
           )}
         </div>
-      )}
-
-      {/* Mobile pane switcher + sidebar opener */}
-      <div className="fixed bottom-4 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 lg:hidden">
-        {conv && (
-          <>
-            <button
-              type="button"
-              onClick={() => setMobilePane('chat')}
-              className={`rounded-full px-3 py-1.5 text-sm shadow ${mobilePane === 'chat' ? 'bg-accent text-white' : 'bg-surfaceRaised text-ink'}`}
-            >
-              对话
-            </button>
-            <button
-              type="button"
-              onClick={() => setMobilePane('details')}
-              className={`rounded-full px-3 py-1.5 text-sm shadow ${mobilePane === 'details' ? 'bg-accent text-white' : 'bg-surfaceRaised text-ink'}`}
-            >
-              进展与详情
-            </button>
-          </>
-        )}
-        {!listOpen && (
-          <button
-            type="button"
-            aria-label="打开会话列表"
-            onClick={() => setListOpen(true)}
-            className="rounded-full bg-surfaceRaised px-3 py-1.5 text-sm text-ink shadow"
-          >
-            会话
-          </button>
-        )}
-      </div>
-
-      {listError && (
-        <div role="alert" className="fixed right-4 top-16 z-30 max-w-xs rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
-          {listError}
-        </div>
-      )}
-    </div>
+      </main>
+    </>
   )
 }

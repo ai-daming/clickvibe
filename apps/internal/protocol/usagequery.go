@@ -41,16 +41,21 @@ type UsageQuery struct {
 	Issue        string `json:"issue,omitempty"`
 	Channel      string `json:"channel,omitempty"`      // intake channel (web, feishu) or team source
 	Conversation string `json:"conversation,omitempty"` // intake conversation identity
-	Role         string `json:"role,omitempty"`         // team role, or "intake"
-	Agent        string `json:"agent,omitempty"`
-	Device       string `json:"device,omitempty"`
-	CLI          string `json:"cli,omitempty"`
-	Provider     string `json:"provider,omitempty"`
-	Model        string `json:"model,omitempty"`
-	State        string `json:"state,omitempty"` // reported, true-zero, missing
-	Date         string `json:"date,omitempty"`  // YYYY-MM-DD in TimeZone
-	TimeZone     string `json:"time_zone,omitempty"`
-	Limit        int    `json:"limit,omitempty"`
+	// Session narrows to one Team run's non-secret session marker
+	// (UsageDetail.RecordKey for channel=team). It never carries a claim
+	// credential and never matches private intake conversations; empty
+	// filters nothing. Additive #832 field.
+	Session  string `json:"session,omitempty"`
+	Role     string `json:"role,omitempty"` // team role, or "intake"
+	Agent    string `json:"agent,omitempty"`
+	Device   string `json:"device,omitempty"`
+	CLI      string `json:"cli,omitempty"`
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
+	State    string `json:"state,omitempty"` // reported, true-zero, missing
+	Date     string `json:"date,omitempty"`  // YYYY-MM-DD in TimeZone
+	TimeZone string `json:"time_zone,omitempty"`
+	Limit    int    `json:"limit,omitempty"`
 }
 
 // Validate reports whether the query is well-formed. The diagnostic says
@@ -176,6 +181,17 @@ type UsageDetail struct {
 	RecordKind         string `json:"record_kind,omitempty"`
 	CallKind           string `json:"call_kind,omitempty"`
 	RecordTime         string `json:"record_time,omitempty"`
+	// Original-record linkage proven from the archived facts, never
+	// inferred: RecordEventID is the exact archived journal summary event
+	// (Team entries; empty for private Intake records with no public log
+	// event), RecordDigest the archived original digest the entry was read
+	// from or cites, RecordRel that original's archive-relative name, and
+	// RecordAttempt the launch attempt identity when the source recorded
+	// one. Empty fields mean unproven/missing, never an empty value.
+	RecordEventID string `json:"record_event_id,omitempty"`
+	RecordDigest  string `json:"record_digest,omitempty"`
+	RecordRel     string `json:"record_rel,omitempty"`
+	RecordAttempt int    `json:"record_attempt,omitempty"`
 	// The deduplicated per-request fact.
 	Fact usage.Fact `json:"fact"`
 }

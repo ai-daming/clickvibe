@@ -43,6 +43,11 @@ type collaborationReport struct {
 	// instead of being merged into a same-named member. This is history
 	// being insufficient, not work being lost.
 	Unattributed int `json:"unattributed,omitempty"`
+	// ArchiveIncomplete marks a read trail that includes a legacy compacted
+	// archive cycle: old compaction removed some events and stripped some
+	// bodies, so an absent action or message there is incomplete history,
+	// never proof that no work happened. Surviving records stay usable.
+	ArchiveIncomplete bool `json:"archive_incomplete,omitempty"`
 	// ActiveSession is the session marker derived from the claim of the
 	// lease that currently holds the issue — the authoritative current-team
 	// fact, never guessed from recent events. Empty when nothing runs.
@@ -53,12 +58,32 @@ type collaborationReport struct {
 	// Delivery holds the recorded delivery facts, kept separate from the
 	// review-derived facts above. Nil before a first delivery.
 	Delivery *collabDelivery `json:"delivery,omitempty"`
+	// Wait is the persisted automatic backoff currently armed on the
+	// decision record, if any: its observed start, scheduled retry and
+	// bounded cause. It is the recorded schedule, not a derived elapsed
+	// time; historical waits have no stored end and are bounded only by
+	// later recorded events. Nil when no wait is recorded.
+	Wait *collabWait `json:"wait,omitempty"`
+	// Lane is the recorded merge-queue position when the candidate parked
+	// there: its stage/note, exact candidate head/base, judged review and
+	// the human approval trace the carried chain holds (including pure
+	// whole-change approvals that live only on the lane slot). Nil when no
+	// queue position is recorded.
+	Lane *collabLane `json:"lane,omitempty"`
 	// Snapshot is the live execution observation the in-flight team last
 	// attached to its lease tick, display-sanitized. Memory-only on the
 	// Server side: absent until the team's next tick after a restart, and
 	// gone the moment the lease expires or is released.
 	Snapshot *p.TeamSnapshot    `json:"snapshot,omitempty"`
 	Progress *p.ProgressSummary `json:"progress,omitempty"`
+	// Runtime is the issue's shared runtime and usage skeleton (#832): the
+	// first real Team execution start or its missing reason, the run rounds,
+	// the actual members' cumulative time, reported usage and latest model,
+	// and the issue usage read. Its members join the collaboration members
+	// above by (session, member id). Nil until the downstream assembly fills
+	// it from the existing records; absent on responses produced before the
+	// field existed.
+	Runtime *p.RuntimeReport `json:"runtime,omitempty"`
 	// LatestEvent carries only the newest archived event's safe metadata —
 	// time, agent and kind. The body stays in the archive; whoever needs
 	// it reads the log.
@@ -105,6 +130,20 @@ type collabMember struct {
 	// Messages are this member's counterparties with direction counts —
 	// both parties only, never a body.
 	Messages []collabLink `json:"messages,omitempty"`
+	// Actions are this member's own recent meaningful actions, newest
+	// first, at most three: assignment issued, question asked, message
+	// sent, command run, result delivered, review concluded and the like —
+	// each attributed by its recorded initiator, never by name. Received
+	// messages, system actions, executor failures, model input and output
+	// and archived duplicate copies never occupy a slot; fewer valid
+	// actions show as fewer entries, never padded from other rounds.
+	Actions []collabAction `json:"actions,omitempty"`
+	// Conversation is the viewable messages this member took part in,
+	// newest first, both directions: sender, receiver, recorded time and
+	// the event locator through which the console reads the readable body.
+	// The body itself stays in the archive, as before; Missing marks a
+	// record that cannot be located or whose recorded body is empty.
+	Conversation []collabMessage `json:"conversation,omitempty"`
 	// Reviews are the formal review rounds this reviewer concluded, as its
 	// recorded decision events link them; empty when the linkage is missing
 	// (older records). The rounds' bodies stay in the review section, read
@@ -214,6 +253,60 @@ type collabDelivery struct {
 	PR      *p.PR  `json:"pr,omitempty"`
 	// Review is the delivered round's recorded review, display-redacted.
 	Review *p.Review `json:"review,omitempty"`
+	// Approval is the exact recorded human approval the current delivery
+	// chain carries, when one exists. Nil means no recorded/verified
+	// approval trace — never inferred from a review conclusion.
+	Approval *collabApproval `json:"approval,omitempty"`
+	// Approvals are the issue's retained human approval records (for
+	// example protected-path approvals surviving candidate replacement),
+	// each with its exact bound head/base and channel credentials. The
+	// protected delta bytes are never displayed.
+	Approvals []collabApproval `json:"approvals,omitempty"`
+}
+
+// collabApproval is the display projection of one recorded human approval
+// trace: the exact candidate and baseline the approver saw and the bounded,
+// redacted channel credentials. Identifiers keep their recorded values; a
+// missing field stays empty (unknown), never guessed.
+type collabApproval struct {
+	Head      string `json:"head,omitempty"`
+	Base      string `json:"base,omitempty"`
+	Source    string `json:"source,omitempty"`
+	Actor     string `json:"actor,omitempty"`
+	RequestID string `json:"request_id,omitempty"`
+	MessageID string `json:"message_id,omitempty"`
+}
+
+// collabLane is the recorded merge-queue position's display facts. It
+// repeats facts already recorded on the decision's lane slot; no platform
+// state is inferred from it.
+type collabLane struct {
+	Stage    string          `json:"stage,omitempty"`
+	Note     string          `json:"note,omitempty"`
+	Head     string          `json:"head,omitempty"`
+	Base     string          `json:"base,omitempty"`
+	Branch   string          `json:"branch,omitempty"`
+	Review   *p.Review       `json:"review,omitempty"`
+	Approval *collabApproval `json:"approval,omitempty"`
+}
+
+// collabWait is one persisted automatic wait's structured display facts.
+// First is the observed start, Next the scheduled retry instant (not an
+// end), ExplicitUntil an optional provider-scheduled bound; a recorded end
+// for a historical wait exists only in later archived events. Count is the
+// recorded attempt number, and the booleans keep the record's proven
+// classes. All optional text is display-redacted.
+type collabWait struct {
+	Kind          string `json:"kind"`
+	Reason        string `json:"reason,omitempty"`
+	Count         int    `json:"count"`
+	First         string `json:"first,omitempty"`
+	Next          string `json:"next,omitempty"`
+	ExplicitUntil string `json:"explicit_until,omitempty"`
+	Fault         bool   `json:"fault,omitempty"`
+	Approval      bool   `json:"approval,omitempty"`
+	Progress      bool   `json:"progress,omitempty"`
+	Rewrite       bool   `json:"rewrite,omitempty"`
 }
 
 // Logs already sorts by timestamp. Skip invalid clocks and expose only
@@ -269,9 +362,22 @@ func (s *Server) collaborationLog(w http.ResponseWriter, r *http.Request, token,
 			report.Progress.Milestones = milestoneProgress(es, time.Now())
 		}
 	}
-	report.Members, report.Unattributed = projectMembers(es, report.ActiveSession, s.artifactProjectionOf)
+	report.Members, report.Unattributed = projectMembers(es, report.ActiveSession, s.artifactProjectionOf, token, password)
+	report.ArchiveIncomplete = archiveIncomplete(es)
+	// The shared runtime skeleton (#832): the provable start and run
+	// rounds, the actual members' cumulative archived facts and the issue's
+	// usage read — read-only, from the same records the projection above
+	// uses. The live snapshot (only when a lease holds the issue) is the
+	// only current-model source; nothing running leaves last-reported only.
+	var lp *lease
+	if running {
+		lp = &l
+	}
+	report.Runtime = s.collaborationRuntime(r.Context(), es, project, issue, &d, lp, report.Snapshot, report.Members, s.now())
 	report.Review = projectReview(d)
 	report.Delivery = projectDelivery(d)
+	report.Wait = projectWait(d)
+	report.Lane = projectLane(d)
 	report.LatestEvent = latestEvent(es, token, password)
 	report.Recap = projectRecap(es, d.Drifts)
 	b, err := json.Marshal(report)
@@ -289,7 +395,7 @@ func (s *Server) collaborationLog(w http.ResponseWriter, r *http.Request, token,
 // member projection. A decision event projects only as a reviewer's linked
 // formal round, never as a participant invented from wording.
 var collaborationKinds = map[string]bool{
-	"profile": true, "assign": true, "done": true, "failure": true,
+	"profile": true, "assign": true, "asked": true, "done": true, "failure": true,
 	"stop": true, "command": true, "artifact": true, "adopt": true, "message": true,
 	"decision": true,
 }
@@ -300,7 +406,7 @@ var collaborationKinds = map[string]bool{
 // members, and a member whose identity event was lost still shows its own
 // progression as unknown-identity instead of merging into a same-named
 // member.
-func projectMembers(es []p.Event, active string, projection func(project, issue, digest string) (string, bool)) ([]collabMember, int) {
+func projectMembers(es []p.Event, active string, projection func(project, issue, digest string) (string, bool), secrets ...string) ([]collabMember, int) {
 	members := map[[2]string]*collabMember{}
 	var order [][2]string
 	ensure := func(session, id, role string) *collabMember {
@@ -348,25 +454,31 @@ func projectMembers(es []p.Event, active string, projection func(project, issue,
 				m.Version = e.Member.Version
 			}
 		case "assign":
+			// The initiating Lead is a real participant even when the old
+			// record carries no profile for it; the assigned target stays
+			// recorded as before.
+			if memberActionInitiator(e) {
+				ensure(e.Session, e.Agent, e.Role)
+			}
 			if m := ensure(e.Session, e.To, ""); m != nil {
 				rd := m.round(e.Delegation)
 				rd.Assigned = true
-				rd.Task = p.Diagnostic(e.Text)
+				rd.Task = collaborationSummary(e.Text, secrets)
+			}
+		case "asked":
+			if memberActionInitiator(e) {
+				ensure(e.Session, e.Agent, e.Role)
 			}
 		case "done":
 			if m := ensure(e.Session, e.Agent, e.Role); m != nil {
 				rd := m.round(e.Delegation)
 				rd.Done = true
-				rd.Summary = p.Diagnostic(e.Text)
+				rd.Summary = collaborationSummary(e.Text, secrets)
 				rd.Commits = append(rd.Commits, e.Commits...)
 			}
 		case "failure":
 			if m := ensure(e.Session, e.Agent, e.Role); m != nil {
 				m.round(e.Delegation).Failures++
-			}
-		case "stop":
-			if m := ensure(e.Session, e.To, ""); m != nil {
-				m.round(e.Delegation).Stopped = true
 			}
 		case "command":
 			if m := ensure(e.Session, e.Agent, e.Role); m != nil {
@@ -384,11 +496,31 @@ func projectMembers(es []p.Event, active string, projection func(project, issue,
 					ArtifactPinned: pinned,
 				})
 			}
-		case "adopt":
-			if m := ensure(e.Session, e.To, ""); m != nil {
-				m.Adoptions = append(m.Adoptions, collabAdoption{
-					Round: e.Delegation, Candidate: e.Candidate, Commits: e.Commits,
-				})
+		case "stop", "adopt":
+			if e.Kind == "stop" && memberActionInitiator(e) {
+				ensure(e.Session, e.Agent, e.Role)
+			}
+			target := workerEventSource(e, e.To)
+			source := e.WorkerSource
+			// Direct operations on recovered work have no acting delegation.
+			// A positive round identifies the current delegation even when it resumed earlier work.
+			if e.Delegation == 0 && source != nil {
+				target = *source
+			}
+			if m := ensure(target.Session, target.Member, ""); m != nil {
+				if e.Kind == "stop" {
+					m.round(target.Delegation).Stopped = true
+					// Stopping a continuation also withdraws the recovered work it resumed.
+					if e.Delegation > 0 && source != nil {
+						if original := ensure(source.Session, source.Member, ""); original != nil {
+							original.round(source.Delegation).Stopped = true
+						}
+					}
+				} else {
+					m.Adoptions = append(m.Adoptions, collabAdoption{
+						Round: target.Delegation, Candidate: e.Candidate, Commits: e.Commits,
+					})
+				}
 			}
 		case "decision":
 			// Only a reviewer's own conclusion projects, and only when the
@@ -403,17 +535,38 @@ func projectMembers(es []p.Event, active string, projection func(project, issue,
 			}
 		}
 	}
-	// Second pass: message links. The counterparty of a message may be a
-	// reviewer whose queue has not started — inventing an instance for it
-	// would fabricate a participant — so a link binds only member instances
-	// the run itself registered, on both sides. Direction stays visible to
-	// whoever is actually there.
+	// Second pass: message links, in two steps. First every valid sender
+	// is registered, then the links are counted. Registering before
+	// counting lets the first message of a profile-less exchange reach its
+	// recipient: when A→B is the first record mentioning B, B's first
+	// Received is counted because A already exists when the link pass runs.
+	// Only senders are registered — the recipient may be an unstarted
+	// reviewer, and inventing an instance for it would fabricate a
+	// participant — so a link binds only member instances the run itself
+	// registered, on both sides. Direction stays visible to whoever is
+	// actually there.
 	for _, e := range es {
 		if e.Kind != "message" {
 			continue
 		}
 		if e.Session == "" {
 			unattributed++ // old run: history insufficient, never merged
+			continue
+		}
+		if memberActionInitiator(e) {
+			ensure(e.Session, e.Agent, e.Role)
+		}
+	}
+	for _, e := range es {
+		if e.Kind != "message" || e.Session == "" {
+			continue
+		}
+		// The sender is the member that actually spoke; system, runner-role
+		// and human records are nobody's link, and a message to a reserved
+		// team/system target is not a team link — the same boundary the
+		// activity projection keeps. Only an already-registered counterparty
+		// is linked and never invented.
+		if !memberActionInitiator(e) || e.To == "team" || e.To == "system" {
 			continue
 		}
 		if m := members[[2]string{e.Session, e.Agent}]; m != nil {
@@ -423,6 +576,10 @@ func projectMembers(es []p.Event, active string, projection func(project, issue,
 			m.link(e.Agent).Received++
 		}
 	}
+	// Third pass, newest first: each member's own recent actions and the
+	// viewable messages it took part in. Same attribution and same
+	// no-invented-participant rule as the link pass above.
+	projectMemberActivity(es, members, secrets...)
 	out := make([]collabMember, 0, len(order))
 	for _, k := range order {
 		m := members[k]
@@ -576,7 +733,77 @@ func projectDelivery(d decision) *collabDelivery {
 		rv := displayReview(x.Review)
 		out.Review = &rv
 	}
+	out.Approval = displayApprovalTrace(x.Approval)
+	for i := range d.HumanApprovals {
+		if a := displayApprovalTrace(&d.HumanApprovals[i].Trace); a != nil {
+			out.Approvals = append(out.Approvals, *a)
+		}
+	}
 	return out
+}
+
+// projectLane projects the recorded queue slot when one exists.
+func projectLane(d decision) *collabLane {
+	l := d.Lane
+	if l == nil {
+		return nil
+	}
+	out := &collabLane{
+		Stage: p.Diagnostic(l.Stage), Note: p.Diagnostic(l.Note),
+		Head: p.Diagnostic(l.Head), Base: p.Diagnostic(l.Base),
+		Branch:   p.Diagnostic(l.Branch),
+		Approval: displayApprovalTrace(l.Approval),
+	}
+	if l.Review.Decision != "" {
+		rv := displayReview(l.Review)
+		out.Review = &rv
+	}
+	return out
+}
+
+// displayApprovalTrace projects one recorded approval trace with the same
+// redaction as every other displayed identity text. An all-empty trace is
+// absent, never presented as a recorded approval.
+func displayApprovalTrace(t *approvalTrace) *collabApproval {
+	if t == nil {
+		return nil
+	}
+	out := &collabApproval{
+		Head:      p.Diagnostic(t.Head),
+		Base:      p.Diagnostic(t.Base),
+		Source:    p.Diagnostic(t.Source),
+		Actor:     p.Diagnostic(t.Actor),
+		RequestID: p.Diagnostic(t.RequestID),
+		MessageID: p.Diagnostic(t.MessageID),
+	}
+	if out.Head == "" && out.Base == "" && out.Source == "" &&
+		out.Actor == "" && out.RequestID == "" && out.MessageID == "" {
+		return nil
+	}
+	return out
+}
+
+// projectWait projects the persisted wait as recorded. It never derives an
+// end instant from elapsed or accumulated durations.
+func projectWait(d decision) *collabWait {
+	w := d.Wait
+	if w == nil {
+		return nil
+	}
+	return &collabWait{
+		Kind: p.Diagnostic(w.Kind), Reason: p.Diagnostic(w.Reason),
+		Count: displayCount(w.Count),
+		First: collaborationTime(w.First), Next: collaborationTime(w.Next),
+		ExplicitUntil: collaborationTime(w.ExplicitUntil),
+		Fault:         w.Fault, Approval: w.Approval, Progress: w.Progress, Rewrite: w.Rewrite,
+	}
+}
+
+func collaborationTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
 }
 
 // displayReview copies one formal record for display: the shared protocol

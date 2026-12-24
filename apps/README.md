@@ -4,6 +4,16 @@
 
 独立版支持在 macOS 或 Linux 上运行。`clickvibe-server` 内置 Web Console 和飞书接入，管理项目、授权和执行记录，不运行模型。可选的 `clickvibe-intake` 独立进程提供建单前的需求讨论。`clickvibe-runner` 主动领活并托管 Team，替换 Runner 主进程时，活跃 Team 可继续运行。Worker 指团队中负责写代码的 Agent。从 v1.22 起，同机和跨机 Runner 统一通过 HTTP 从 Server 领单、拉取 Git 对象、上传候选和归档执行记录。项目路径与 `data_dir` 由 Server 使用，每台 Runner 使用自己的 `runtime`。下文以本机回环部署为例，可用现有本地 Git 仓库开始。
 
+## Windows 试点构建
+
+第一阶段只构建 Windows Runner。可在 macOS 或 Linux 的 `apps/` 目录运行以下命令。
+
+```sh
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 ./build.sh ./dist/windows-amd64
+```
+
+在已登录的 Windows 11 x64 普通用户会话中运行 `.\clickvibe-runner.exe -config .\runner.json`。Windows 尚未接入模型写隔离，仅可连接独立测试 Server 的空任务池，验证启动、心跳和容量上报。
+
 ## 跑一个本地项目
 
 准备 Git 和已经可用的模型 CLI。模型调用会消耗对应账号的配额。从源码构建需要 Go（版本见 [go.mod](go.mod)）。预编译包已包含 `dist/`，可省略构建步骤。服务运行在可信主机，模型和项目检查能执行本地代码。先使用独立的、已有初始提交且工作区干净的普通仓库。为仓库配置 Git 提交身份。数据、运行目录都放在项目之外。
@@ -74,7 +84,7 @@ Team 约每 12 秒随续期上报一次快照。「运行态」和单工单协�
 
 「日志」与 NDJSON 导出共用筛选条件。`GET /api/logs` 和 `GET /api/logs/export` 支持 `project`、`issue`、`profile`、`kind`、`agent`、`session` 精确匹配。`since` 为包含起点的 RFC3339 时间，`limit` 取最近 N 条并按时间正序返回，省略或填 0 不限条数。归档可能含模型输入和用户材料，请妥善保管导出文件。
 
-日志读取由可重建的 SQLite 索引提供常规列表、分页、筛选和正文搜索；索引只保存元数据与摘要，不复制全量正文。未带索引分页或新增条件的旧请求（包括只带原筛选与正数 `limit`）继续走原读取入口并返回完整正文。指定 `page=1`（首屏配合 `limit`）、`cursor`、`until`、`q` 或新增标识条件时进入索引模式：`until` 为包含上界的 RFC3339 时间，`call`、`provider`、`model`、`result`、`pr`、`candidate`、`commit` 按事件已记录的显式标识精确匹配（旧数据缺少该字段时不命中，仍可在不带该条件时读取；`call`/`result` 在字段为空时分别回退审计记录中的请求标识/结果，`commit` 同时匹配候选和已记录提交）。`page` 仅接受 `1`，续页携带同一筛选条件并传 `cursor`。索引结果按时间和项目、工单、事件身份稳定升序排列：首屏取最近 N 条升序，`cursor` 续取更早的一页，重复翻页无重无漏；游标固定首次查询的覆盖快照。`GET /api/logs` 索引响应包含 `events`、`next_cursor`、`coverage`（快照与覆盖时间 `through`）、`complete` 和 `incomplete`（范围与原因）；常规列表只返回元数据、摘要和原文位置，不返回完整正文，也不解压归档分段。
+日志读取由可重建的 SQLite 索引提供常规列表、分页、筛选和正文搜索；索引只保存元数据与摘要，不复制全量正文。未带索引分页或新增条件的旧请求（包括只带原筛选与正数 `limit`）继续走原读取入口并返回完整正文。指定 `page=1`（首屏配合 `limit`）、`cursor`、`until`、`q` 或新增标识条件时进入索引模式：`until` 为包含上界的 RFC3339 时间，`call`、`provider`、`model`、`result`、`pr`、`candidate`、`commit`、`to`、`digest`、`message_id`（兼容别名 `messageId`）与正整数 `delegation` 按事件已记录的显式标识精确匹配（旧数据缺少该字段时不命中，仍可在不带该条件时读取；`call`/`result` 在字段为空时分别回退审计记录中的请求标识/结果，`commit` 同时匹配候选和已记录提交；`to` 只匹配记录的目标/工具名/交付阶段，`digest` 只匹配 `artifact`/`original` 事件自身记录的内容摘要，`message_id` 只匹配 `audit.message_id`，`delegation` 只匹配已记录的派工轮次）。`page` 仅接受 `1`，续页携带同一筛选条件并传 `cursor`。索引结果按时间和项目、工单、事件身份稳定升序排列：首屏取最近 N 条升序，`cursor` 续取更早的一页，重复翻页无重无漏；游标固定首次查询的覆盖快照。`GET /api/logs` 索引响应包含 `events`、`next_cursor`、`coverage`（快照与覆盖时间 `through`）、`complete` 和 `incomplete`（范围与原因）；常规列表只返回元数据、摘要和原文位置，不返回完整正文，也不解压归档分段。
 
 正文搜索用 `q`（需同时限定 `project` 或 `issue`），与相邻范围条件组合；客户端取消即停止扫描，返回取消状态（499）或带未完成 `incomplete` 范围和原因的未完成结果。索引落后、搜索被取消或范围内归档损坏时返回 `complete=false` 与明确的 `incomplete` 范围/原因，不把未扫完的结果显示为完整；索引缺失或整个范围损坏返回明确的非 200 诊断，不静默退回旧读取。未知或越权项目、工单与其他范围沿用原有鉴权和隔离，不返回正文或命中。`GET /api/logs/event?project=&issue=&id=` 按事件标识定位原文，只解压所需来源或分段并返回完整事件、原文位置与去重附件；缺失或越权为 404，损坏为带脱敏范围的 500。对 `kind=journal` 的摘要事件，详情额外返回只读 `journal` 投影：按 `JournalSummary.Kind` 区分 CLI 启动与共享证据生产者（lifecycle/message/tool/check/scene），保留派工/运行实例/序号等关联、起止时间、结果、原因与逐字 `gaps`；`files` 沿用摘要的文件列表，每个条目给出摘要 `digest`、大小和原件状态（`online` 仅在日志索引已有该摘要的原件事件且清单与分段可读时成立，缺失为 `missing`，损坏为 `corrupt`），仅 `online` 时给出经过校验的下载链接。列表行与现有精简展示不变；中断按结构化 `outcome=interrupted` 与 `gaps` 识别，不从文案推断。
 
@@ -95,7 +105,7 @@ Server 启动时不会自动回填历史。用控制台管理员凭据访问 `GE
 
 索引模式下的 `GET /api/logs/export` 与同条件查询使用相同筛选、排序和快照范围，按同序输出完整事件的 NDJSON，并在响应头给出 `X-ClickVibe-Logs-Mode`、快照、覆盖时间、完整性、未完成计数与下一页游标。`GET /api/logs/export/manifest` 返回覆盖范围、完整性、同批事件清单与按摘要去重的原件引用；`GET /api/logs/export/bundle` 以 gzip tar 返回逐字节一致的 `logs.ndjson`、`manifest.json` 和每个摘要一份的 `originals/<digest>`。
 
-单工单复盘按角色累计同一会话、同一成员配对的模型调用耗时。并行成员的耗时会相加，不能当作工单总用时。队列 drift 取决策记录中的当前连续次数。缺少可核实的记录时显示「未知」。
+单工单复盘按角色累计同一会话、同一成员配对的模型调用耗时。并行成员的耗时会相加，不能当作工单总用时。协作视图另返回已记录的人工批准凭据（当前链 `delivery.approval` 与保留的历史 `delivery.approvals`，不含受保护差异字节）、排队候选记录 `lane`（含其审批链）及当前持久化等待事实 `wait`（起算、计划重试、有界原因和各类型标记；计划时间不是结束时间，历史等待的结束只以后续已记录事件为准）。队列 drift 取决策记录中的当前连续次数。缺少可核实的记录时显示「未知」。`GET /api/usage` 的逐请求明细在 `record_channel/record_conversation/record_key/record_kind/record_time` 与 `fact.file/line` 之外，给出归档事实证实的 `record_event_id`（团队 journal 摘要事件）、`record_digest`、`record_rel` 与 `record_attempt`；缺失时留空，不猜。私有会话归档只对原会话语义属主开放，支持在既有 `GET /api/conversations/{id}/archive` 上以 `key` 精确筛选该会话内的记录，不跨会话查询。
 
 三个进程向标准错误输出 JSON 日志。可按响应头 `X-Request-ID` 对应的 `req_id` 查找 Server 请求及外部调用，按 `session` 关联 Team 归档或同一轮需求讨论的 Server 和 Intake 记录。
 
@@ -158,7 +168,7 @@ pending 事件改由共享原子写入机制落盘：因 pending 长期保留的
   }
 }
 ```
-- GitHub 项目设置 `kind: "github"`、`repo: "owner/name"`，并配置相应本地仓库及指向它的 `origin`。Server 侧需可用的 Git 认证与已登录的 `gh`。启动前建好接管标签，默认 `clickvibe`。用 `required_ci` 配置要等待的检查名。GitHub 分支保护仍然生效。独立 Reviewer 的记录以关联提交的 PR 评论保存，不能替代平台要求的人员 Review。
+- GitHub 项目设置 `kind: "github"`、`repo: "owner/name"`，并配置相应本地仓库及指向它的 `origin`。Server 侧需可用的 Git 认证与已登录的 `gh`。启动前建好接管标签，默认 `clickvibe`。所有 GitHub 项目都核对当前候选在 PR 上的全部检查和提交状态。首次未发现检查时约 30 秒后复查，仍为空且 GitHub 允许时继续。跳过和中性结论视为满足，取消或超时会暂停交付，重跑后可恢复。GitHub 分支保护仍然生效。升级前需从项目配置移除旧的托管检查名称列表，Server 会拒绝未知字段。交付规则变化的在途候选按新规则重新核验。独立 Reviewer 的记录以关联提交的 PR 评论保存，不能替代平台要求的人员 Review。
 - GitHub 项目默认按 `clickvibe` 标签接管。若原来没有标签约定，可在项目上设置 `all_new_issues: true` 并省略 `required_label`，首次接入以 Server 当前 UTC 时间与已有开放单最晚创建时间中较晚的一个为界。仅自动接管创建时间严格晚于该时刻的工单，较早或同一时刻的工单可逐一恢复。已有决策和待核实的交付回执继续生效。旧版已接入的项目沿用原暂停记录，不重新划界。初次切换要在启动 Runner 前核对实际待办数量，确保没有旧任务留在可领取状态。
 - 从飞书建单后，团队确认开工时会在原话题发一张只读进展卡。后续更新沿用同一张卡，更新失败不会另发新卡。待答复时直接回复原话题，审批、恢复执行和正文提案仍用各自的操作卡片。
 - 飞书单项目 Webhook 使用 `POST /feishu/webhook`。在顶层 `feishu` 下配置 `app_id`、`project`、`allowed_users` 和 `approvers`（用户 open_id 列表），Server 环境设置 `CV_FEISHU_SECRET`、`CV_FEISHU_VERIFICATION_TOKEN`。建单后在原话题或 Web 工单详情继续讨论。普通文字不会恢复、暂停或批准工单。使用飞书卡片需在应用中订阅 [卡片回传交互](https://open.feishu.cn/document/event-subscription-guide/callback-subscription/receive-and-handle-callbacks)（`card.action.trigger`），也可在 Web 工单页操作。飞书和 Web 都支持收发图片和文件，发送材料不会自动开工。Web 也支持手工填入材料引用，不自动下载链接。旧版飞书服务无需同时接入同一事件。

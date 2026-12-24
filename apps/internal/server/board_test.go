@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -157,22 +158,33 @@ func TestBoardReadPageBound(t *testing.T) {
 	e := boardEnvFor(t)
 	j := claimFor(t, e, "demo")
 	text := strings.Repeat("<", 1<<16) // escapes to 6 bytes per rune in JSON
-	var stored int
-	for i := range 60 {
-		v := p.Post{BoardRequest: p.BoardRequest{ID: fmt.Sprintf("big%02d", i), Agent: "api", Role: "worker", Op: "post", Text: text}, Time: e.s.now().UTC().Format(time.RFC3339Nano), Project: "demo", Issue: j.Issue.ID}
-		b, err := json.Marshal(v)
-		if err != nil {
-			t.Fatal(err)
-		}
-		stored += len(b)
-		// Write the archived records directly, so the fixture does not re-read
-		// the whole board on every post.
-		if err := e.s.record(filepath.Join(e.root, "board"), v.ID, v); err != nil {
-			t.Fatal(err)
-		}
+	v := p.Post{BoardRequest: p.BoardRequest{ID: "big00", Agent: "api", Role: "worker", Op: "post", Text: text}, Time: e.s.now().UTC().Format(time.RFC3339Nano), Project: "demo", Issue: j.Issue.ID}
+	escaped, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if stored <= 16<<20 {
-		t.Fatalf("fixture must exceed the node limit when escaped: %d", stored)
+	// All records have equal-length IDs and identical remaining fields.
+	if total := 60 * len(escaped); total <= 16<<20 {
+		t.Fatalf("fixture must exceed the node limit when escaped: %d", total)
+	}
+	dir := filepath.Join(e.root, "board")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Seed compact, valid JSON on disk. Board must still escape the same
+	// content and enforce the full response size when reading every page.
+	var record bytes.Buffer
+	enc := json.NewEncoder(&record)
+	enc.SetEscapeHTML(false)
+	for i := range 60 {
+		v.ID = fmt.Sprintf("big%02d", i)
+		record.Reset()
+		if err := enc.Encode(v); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, v.ID+".json"), record.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	page := boardRead(t, e, j.Claim, "api", "worker", "", &p.BoardFilter{Limit: 100})
 	blob, err := json.Marshal(page)
@@ -441,6 +453,7 @@ func TestBoardReadGuards(t *testing.T) {
 }
 
 func TestBoardDisabled(t *testing.T) {
+	t.Parallel()
 	pr, f := boardRepo(t, "demo", "opaque")
 	s, err := New(t.TempDir(), []p.Project{pr}, map[string]p.Host{"demo": f}, false)
 	if err != nil {

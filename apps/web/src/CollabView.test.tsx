@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import CollabView from './components/CollabView'
 import { jsonResponse } from './test/helpers'
 
@@ -37,7 +38,8 @@ describe('CollabView', () => {
     )
     render(<CollabView project="demo" issue="42" />)
     expect(await screen.findByText('worker-a')).toBeInTheDocument()
-    expect(screen.getByText(/第 1 轮/)).toHaveTextContent('批准')
+    expect(screen.getByTestId('collab-review')).toHaveTextContent(/第 1 轮/)
+    expect(screen.getByTestId('collab-review')).toHaveTextContent('批准')
     // No EventSource in jsdom → degraded to polling, clearly stated.
     await waitFor(() => expect(screen.getByTestId('collab-mode')).toHaveTextContent('降级为定时刷新'))
   })
@@ -48,17 +50,44 @@ describe('CollabView', () => {
       vi.fn(async () => jsonResponse({ project: 'demo', issue: '99', members: [], review: { rounds: [], ready: true } })),
     )
     render(<CollabView project="demo" issue="42" />)
-    expect(await screen.findByRole('alert')).toHaveTextContent('协作记录数据异常')
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('项目 demo')
+    expect(alert).toHaveTextContent('工单 #42')
+    expect(alert).toHaveTextContent('协作记录数据异常')
+    expect(alert).toHaveTextContent('协作记录暂不可用')
+    expect(alert).toHaveTextContent('交付回执暂不可用')
     expect(screen.getByRole('button', { name: '重试' })).toBeInTheDocument()
   })
 
-  it('shows a redacted read failure with a retry entry', async () => {
+  it('shows a scoped redacted read failure with receipt unavailable and recovers on retry', async () => {
+    let calls = 0
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () => new Response('{"error":"internal"}', { status: 500, headers: { 'Content-Type': 'application/json' } })),
+      vi.fn(async () => {
+        calls += 1
+        if (calls === 1) {
+          return new Response('{"error":"internal secret-token"}', {
+            status: 500,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        return jsonResponse(report)
+      }),
     )
+    const user = userEvent.setup()
     render(<CollabView project="demo" issue="42" />)
-    expect(await screen.findByRole('alert')).toHaveTextContent('内部错误')
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('项目 demo')
+    expect(alert).toHaveTextContent('工单 #42')
+    expect(alert).toHaveTextContent('协作记录读取失败')
+    expect(alert).toHaveTextContent('服务出现内部错误，请稍后重试')
+    expect(alert).toHaveTextContent('协作记录暂不可用')
+    expect(alert).toHaveTextContent('交付回执暂不可用')
+    expect(alert).not.toHaveTextContent('secret-token')
+    await user.click(screen.getByRole('button', { name: '重试' }))
+    expect(await screen.findByText('worker-a')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(calls).toBe(2)
   })
 
   it('subscribes via EventSource when available and refetches on update', async () => {

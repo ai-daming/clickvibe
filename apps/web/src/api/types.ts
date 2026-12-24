@@ -36,6 +36,35 @@ export interface ProgressSummary {
   active_at?: string
   issue_url?: string
   pr_url?: string
+  members?: MemberProgress[]
+}
+
+export interface MemberProgress {
+  role: string
+  id: string
+  // queued, running, idle, stopped
+  state: string
+  // Whitelisted current activity label; absent when none applies.
+  activity?: string
+  // Seconds this member has spent in the current round; omitted when 0.
+  elapsed_seconds?: number
+}
+
+export interface ApprovalStats {
+  files: number
+  additions: number
+  deletions: number
+}
+
+export interface ApprovalContext {
+  reason?: string
+  protected_paths?: string[]
+  reapproval_reason?: string
+  source?: string
+  stats?: ApprovalStats
+  delivery_summary?: string
+  review_summary?: string
+  ci_status?: string
 }
 
 export interface Item {
@@ -44,9 +73,38 @@ export interface Item {
   issue: Issue
   status: string
   detail?: string
+  // Structured automatic-wait fields: wait_kind distinguishes CI checks from
+  // external retries; wait_next is the RFC3339 next moment rendered locally.
+  // Only automatic waits carry wait_kind: a dependency wait leaves it unset
+  // and signals through waiting_for instead.
+  wait_kind?: string
+  wait_next?: string
+  // Accumulated actually-executing seconds across all runs (running and
+  // merge-queue verification; waits, pauses, approvals and unanswered
+  // questions excluded). Optional: legacy servers omit it and it reads as 0.
+  run_seconds?: number
+  // RFC3339 start instant of the current execution round, present only
+  // while actively executing. Absent on legacy records and whenever there
+  // is no running clock — fall back to run_seconds alone, never extrapolate
+  // without it.
+  run_started_at?: string
+  // Dependency references the item is actually waiting on right now, same
+  // format as blocked_by. Present only on a dependency wait: an admission
+  // or label block, a CI wait or a retry leaves it unset even when
+  // blocked_by lists open items. Optional: legacy servers omit it and it
+  // reads as not waiting on dependencies.
+  waiting_for?: string[]
+  // Dependency references known for the item (native open blockers plus
+  // declared dependencies), same normalization — listed regardless of the
+  // block cause; see waiting_for for what it is actually waiting on.
+  // Optional: legacy servers omit it and it reads as no known dependencies.
+  blocked_by?: string[]
   pr: PR
   proposal?: Proposal
   progress?: ProgressSummary
+  // Server decision facts for a pending approval. Older persisted records
+  // may omit it; the UI degrades to explicit placeholders.
+  approval?: ApprovalContext
 }
 
 export interface Attachment {
@@ -121,11 +179,16 @@ export interface ConvView {
   dev_round?: string
   round?: RoundState
   updated_at: string
+  // Present on /api/issues/discussion responses: the desk's current item
+  // (including a closed issue absent from /api/items).
+  item?: Item
 }
 
 export interface ProjectsResponse {
+  version?: string
   projects: string[]
   model_enabled: boolean
+  round_timeout_ms?: number
 }
 
 export interface ItemsResponse {
@@ -209,4 +272,610 @@ export interface CollabReport {
   delivery?: CollabDelivery
   progress?: ProgressSummary
   latest_event?: { time: string; agent: string; kind: string }
+}
+
+// ---- operations & observation DTOs (issue #628) ----
+// Shared contracts for the five ops subviews, mirroring the JSON payloads
+// of GET /api/status, GET /api/storage, GET /api/posts and GET /api/logs.
+// Optional fields follow the Server's omitempty/pointer fields; Go nil
+// slices/maps may arrive as JSON null and must be normalized at the view's
+// fetch boundary (the same pattern as normalizeConvView).
+
+export interface ChannelStatusView {
+  state: string
+  at?: string | null
+}
+
+export interface QueueWaitView {
+  kind: string
+  fault: boolean
+  count: number
+  next: string
+  reason?: string
+}
+
+export interface QueueEntryView {
+  issue: string
+  position?: number
+  stage: string
+  drifts: number
+  note?: string
+  wait?: QueueWaitView
+}
+
+export interface ProjectStatusView {
+  name: string
+  kind: string
+  base: string
+  manual?: boolean
+  require_spec?: boolean
+  queue: QueueEntryView[]
+  queue_error?: boolean
+  queue_partial?: boolean
+  repo?: string
+  approval?: ApprovalView
+}
+
+export interface ApprovalView {
+  mode: 'manual' | 'branch' | 'paths' | 'auto' | 'unknown'
+  protected_branches: string[]
+  protected_paths: string[]
+  error?: string
+}
+
+export interface RunnerStatusView {
+  id: string
+  name?: string
+  capacity: number
+  active: number
+  version: string
+  started_at: string
+  last_seen: string
+  online: boolean
+}
+
+export interface MemberSnapshotView {
+  id: string
+  role: string
+  state: string
+  activity?: string
+  elapsed_seconds: number
+  idle_seconds: number
+  tool_active: boolean
+  context_bytes: number
+  rotations: number
+}
+
+export interface TeamSnapshotView {
+  used_seconds: number
+  limit_seconds: number
+  paused: boolean
+  watchdog_seconds: number
+  rotate_bytes: number
+  members: MemberSnapshotView[]
+}
+
+export interface TeamStatusView {
+  project: string
+  issue: string
+  title?: string
+  stage?: string
+  runner_id?: string
+  runner_name?: string
+  ttl_seconds: number
+  waiting: boolean
+  started: boolean
+  snapshot?: TeamSnapshotView
+}
+
+// One bounded, redacted audit preservation gap (mirrors protocol.AuditGap).
+// Scope derives only from the recorded project/issue; an unrouted fact stays
+// "*" and never invents a route. preserved_at names a durable copy; at names
+// an unpreserved failure observation.
+export interface AuditGapView {
+  scope: string
+  event_id?: string
+  preserved_at?: string
+  at?: string
+  reason: string
+}
+
+// Bounded public view of audit facts held for supplement (mirrors
+// protocol.AuditPreservationStatus). Optional: a legacy server omits it and
+// the view keeps its existing render without the audit section.
+export interface AuditPreservationView {
+  pending: number
+  complete: boolean
+  gaps?: AuditGapView[]
+  truncated?: boolean
+  unpreserved?: number
+  last_unpreserved?: AuditGapView
+  diagnostic?: string
+}
+
+export interface StatusResponse {
+  runners: RunnerStatusView[]
+  teams: TeamStatusView[]
+  projects: ProjectStatusView[]
+  channels: { intake: ChannelStatusView; feishu: ChannelStatusView }
+  audit_preservation?: AuditPreservationView
+}
+
+export interface StorageEntryView {
+  label: string
+  kind: string
+  bytes: number
+  state: string
+  age_seconds: number
+  confirmed_dead: boolean
+  cache_id?: string
+  counted_in_admin?: boolean
+  reason?: string
+  eligible_at?: string | null
+  estimated_bytes?: number | null
+}
+
+export interface StorageDiskView {
+  state: string
+  total_bytes: number
+  free_bytes: number
+  inodes_total: number
+  inodes_free: number
+  reason?: string
+}
+
+export interface StorageDirFact {
+  label: string
+  kind: string
+  bytes: number
+  state: string
+  share_pct?: number
+  reason?: string
+}
+
+export interface ServerStorageScopeView {
+  at: string
+  stale: boolean
+  total_bytes: number
+  state: string
+  dirs: StorageDirFact[]
+}
+
+export interface StorageTrendPoint {
+  at: string
+  total_bytes: number
+  admin_bytes: number
+  // 数值字段可为 null：当对应 state 为 unknown/missing 时，实测值未知，
+  // 绝不伪造 0（旧后端无 state 字段时总为实测数值）。
+  build_cache_bytes: number | null
+  disk_used_pct: number | null
+  inode_used_pct: number | null
+  disk_state?: string
+  cache_state?: string
+  inode_state?: string
+  total_state?: string
+}
+
+export interface ReclaimFact {
+  at: string
+  freed_bytes: number | null
+  reclaimable_bytes: number | null
+  consecutive_failures: number
+  reason: string
+  stale: boolean
+}
+
+export interface StorageAlertView {
+  kind: string
+  label: string
+  detail: string
+  scope?: StorageScopeRef
+}
+
+export interface RunnerStorageView {
+  id: string
+  at: string
+  stale: boolean
+  admin_bytes: number
+  admin_state: string
+  workspaces: StorageEntryView[]
+  build_cache?: StorageEntryView
+  other?: StorageEntryView[]
+  disk: StorageDiskView
+  consecutive_failures: number
+  last_failure?: string
+  last_reclaim_at: string | null
+  freed_bytes: number | null
+  truncated: boolean
+}
+
+export interface CleanupEntryView {
+  scope: string
+  owner: string
+  target: string
+  kind?: string
+  path?: string
+  reason: string
+  action?: string
+  reclaimable?: boolean
+  eligible_at?: string | null
+  estimated_bytes: number
+  released_bytes?: number
+  failure?: string
+  estimated_allocated_bytes?: number
+  released_allocated_bytes?: number
+}
+
+export interface CleanupBatchView {
+  batch: string
+  scope: string
+  owner?: string
+  project?: string
+  issue?: string
+  at: string
+  state?: string
+  entries: CleanupEntryView[]
+  estimated_bytes: number
+  released_bytes?: number
+  failure?: string
+  reconciled?: boolean
+  estimated_allocated_bytes?: number
+  released_allocated_bytes?: number
+}
+
+export interface RetentionView {
+  at: string
+  batches: CleanupBatchView[]
+  runs: CleanupBatchView[]
+}
+
+export interface StorageScopeRef {
+  source: string
+  project?: string
+  issue?: string
+}
+
+export type StorageInventoryKind =
+  | 'online_events'
+  | 'issue_archive'
+  | 'native_sessions'
+  | 'system_evidence'
+  | 'index'
+  | 'artifacts'
+  | 'workspace'
+  | 'cache'
+  | 'temporary_copy'
+
+export interface StorageGrowthWindow {
+  measured_days: number
+  bytes_per_day: number | null
+}
+
+export interface StorageGrowth {
+  days_7: StorageGrowthWindow
+  days_30: StorageGrowthWindow
+}
+
+export interface StorageInventoryGroup {
+  scope: StorageScopeRef
+  kind: StorageInventoryKind
+  allocated_bytes: number | null
+  growth?: StorageGrowth
+}
+
+export interface StorageInventoryEntry {
+  scope: StorageScopeRef
+  kind: StorageInventoryKind
+  retention: 'permanent' | 'expiring' | 'rebuildable' | 'unknown'
+  reason: string
+  logical_bytes: number | null
+  stored_bytes: number | null
+  allocated_bytes: number | null
+  pending_supplement?: number
+  expires_at?: string
+}
+
+export interface StorageInventoryView {
+  at: string
+  stale: boolean
+  truncated: boolean
+  groups: StorageInventoryGroup[]
+  entries: StorageInventoryEntry[]
+}
+
+export interface StorageLogBudgetView {
+  limit_bytes: number
+  warning_pct: number
+  warning_days: number
+  at?: string
+  allocated_bytes: number | null
+  growth?: StorageGrowth
+  projected_limit_at?: string
+}
+
+export interface StorageFailureView {
+  at: string
+  scope: StorageScopeRef
+  kind:
+    | 'collection_stale'
+    | 'collection_failed'
+    | 'permission_denied'
+    | 'disk_pressure'
+    | 'inode_pressure'
+    | 'write_failed'
+    | 'reclaim_failed'
+    | 'history_unavailable'
+  reason: string
+  safe_action?: string
+  pending_supplement?: number
+}
+
+export interface StorageHistoryEvent {
+  id: string
+  at: string
+  scope: StorageScopeRef
+  kind:
+    | 'version_change'
+    | 'config_change'
+    | 'process_fault'
+    | 'archive_gap'
+    | 'supplement'
+    | 'recovery'
+    | 'reclaim'
+  outcome?: string
+  detail?: string
+  version?: string
+  cleanup_batch?: string
+}
+
+export interface StorageHistoryView {
+  events: StorageHistoryEvent[]
+  truncated: boolean
+}
+
+export interface StorageResponse {
+  generated_at: string
+  total_bytes: number
+  total_state: string
+  runners: RunnerStorageView[]
+  server?: ServerStorageScopeView
+  deploy: ReclaimFact | null
+  git: Record<string, ReclaimFact>
+  trend: StorageTrendPoint[]
+  alerts: StorageAlertView[]
+  notes?: string[]
+  retention?: RetentionView
+  inventory?: StorageInventoryView
+  log_budget?: StorageLogBudgetView
+  failures?: StorageFailureView[]
+  history?: StorageHistoryView
+}
+
+export interface BoardFilterView {
+  project?: string
+  issue?: string
+  worker?: string
+  mine?: boolean
+  limit?: number
+  before?: string
+}
+
+export interface BoardQuoteView {
+  id: string
+  project: string
+  issue: string
+  author_display: string
+  role: string
+  excerpt: string
+}
+
+export interface PostView {
+  id: string
+  agent: string
+  role: string
+  op: string
+  text?: string
+  query?: string
+  filter?: BoardFilterView
+  quotes?: string[]
+  time: string
+  project: string
+  issue: string
+  profile?: { id?: string; name?: string } | null
+  author_display?: string
+  quote_previews?: BoardQuoteView[]
+  next_before?: string
+}
+
+export interface PostsResponse {
+  posts: PostView[]
+}
+
+// BoardReadView is one archived board-read record (/api/board-reads, ported
+// from #699): Profile carries the reader's display name when known.
+export interface BoardReadView {
+  id: string
+  time: string
+  project: string
+  issue: string
+  role: string
+  agent: string
+  profile?: { name?: string } | null
+  post_ids: string[]
+}
+
+export interface BoardReadsResponse {
+  reads: BoardReadView[]
+}
+
+export interface LogProfileView {
+  id: string
+  name: string
+  description?: string
+}
+
+// Frozen member identity recorded on an event (protocol.MemberInstance):
+// the definition ID and content version identify guidance; the name is
+// display only.
+export interface LogMemberView {
+  specialist?: string
+  name?: string
+  version?: string
+}
+
+export interface LogCIFailureView {
+  job: string
+  cause?: string
+  log?: string
+  url?: string
+}
+
+export interface LogCIDiagnosisView {
+  head: string
+  failed?: LogCIFailureView[]
+  note?: string
+}
+
+export interface LogAuditView {
+  source?: string
+  entry?: string
+  actor?: string
+  request_id?: string
+  message_id?: string
+  version?: string
+  outcome?: string
+  reason?: string
+  effect?: string
+  ci?: LogCIDiagnosisView
+}
+
+// One bounded, redacted scope that was not scanned or could not be read.
+// From/To bound the affected range when the archive proves it; an empty
+// pair means the range is unknown (never a substituted query time).
+export interface LogGapView {
+  scope: string
+  reason: string
+  from?: string
+  to?: string
+}
+
+export interface LogCoverageView {
+  snapshot?: string
+  through?: string
+}
+
+export interface LogOriginView {
+  // online, archive, segment, artifact, original or missing
+  storage: string
+  phase?: string
+  archive?: string
+  segment?: string
+  digest?: string
+  path?: string
+  size?: number
+  download_url?: string
+}
+
+export interface LogAttachmentView {
+  digest: string
+  kind?: string
+  path?: string
+  status?: string
+  pinned?: boolean
+  size?: number
+  download_url?: string
+}
+
+// One file cited by a journal summary, with the resolved availability of
+// its content-addressed original (online, missing or corrupt). A
+// download_url exists only for an online original.
+export interface LogJournalFileView {
+  rel: string
+  digest: string
+  size?: number
+  status: string
+  download_url?: string
+}
+
+// Read-only projection of one `kind=journal` summary event. Empty kind
+// names a CLI launch; lifecycle/message/tool/check/scene name shared
+// evidence producers. Delegation and Attempt are distinct recorded facts:
+// delegation is the member's dispatch round, attempt is the actual launch
+// attempt; a missing value is unknown, never inferred from the other.
+export interface LogJournalView {
+  version?: number
+  kind?: string
+  session?: string
+  member?: string
+  role?: string
+  delegation?: number
+  instance?: string
+  launch?: number
+  attempt?: number
+  cli?: string
+  model?: string
+  argv_key?: string
+  started_at?: string
+  ended_at?: string
+  outcome?: string
+  cause?: string
+  gaps?: string[]
+  files?: LogJournalFileView[]
+}
+
+export interface LogEventView {
+  id: string
+  time: string
+  kind: string
+  agent: string
+  role: string
+  text: string
+  profile?: LogProfileView
+  project?: string
+  issue?: string
+  to?: string
+  session?: string
+  delegation?: number
+  member?: LogMemberView
+  commits?: string[]
+  candidate?: string
+  review_round?: number
+  call?: string
+  provider?: string
+  model?: string
+  result?: string
+  pr?: string
+  archive_phase?: string
+  artifact_status?: string
+  artifact_pinned?: boolean
+  audit?: LogAuditView
+  // Additive index-list projection (GET /api/logs index mode). `summary`
+  // is bounded and `text_omitted` says the full body lives in `origin`;
+  // it is never a silent truncation.
+  summary?: string
+  text_omitted?: boolean
+  origin?: LogOriginView
+  attachments?: LogAttachmentView[]
+}
+
+// GET /api/logs/event expands one scoped event: the full authoritative
+// body, where it lives and the published attachments it references. A
+// journal summary event also carries its additive structured projection.
+export interface LogOriginalView {
+  event: LogEventView
+  origin: LogOriginView
+  attachments?: LogAttachmentView[]
+  journal?: LogJournalView
+}
+
+export interface LogsResponse {
+  // Legacy full-body reads return {events}; index reads (page/cursor/q or
+  // an additive filter) add coverage/complete/incomplete and next_cursor.
+  // Index items keep the LogEventView metadata plus summary/text_omitted
+  // /origin/attachments.
+  events: LogEventView[]
+  next_cursor?: string
+  coverage?: LogCoverageView
+  complete?: boolean
+  incomplete?: LogGapView[]
 }

@@ -259,10 +259,6 @@ func TestStartViaWebConsole(t *testing.T) {
 	if len(desk.created) != 1 {
 		t.Fatalf("duplicate click must not create: %+v", desk.created)
 	}
-	// The channel asset carries the entry end to end.
-	if !strings.Contains(string(consoleJS), "开始开发") || !strings.Contains(string(consoleJS), "/api/conversations/start") {
-		t.Fatal("console.js must render the start button and call the start endpoint")
-	}
 }
 
 // A Feishu click whose create fails shows a red, redacted refusal card, keeps

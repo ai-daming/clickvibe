@@ -33,7 +33,7 @@ describe('nullable API lists', () => {
       vi.fn(async (path: string) => {
         if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
         if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [conv] })
-        if (path.endsWith('/api/items')) return jsonResponse({ items: [] })
+        if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [] })
         if (path.includes('/api/conversations/c1')) return jsonResponse(conv)
         throw new Error('unexpected fetch: ' + path)
       }),
@@ -57,7 +57,7 @@ describe('read the real conversation after creation', () => {
       vi.fn(async (path: string, init?: RequestInit) => {
         if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
         if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [] })
-        if (path.endsWith('/api/items')) return jsonResponse({ items: [] })
+        if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [] })
         if (path === '/api/conversations/talk') {
           expect(init?.method).toBe('POST')
           return jsonResponse({ conversation_id: 'new-1', reply: '好的' })
@@ -98,6 +98,7 @@ describe('waiting-for-reply uses the real hold', () => {
         onConflict={vi.fn()}
         onApprovalError={vi.fn()}
         onRefresh={vi.fn()}
+        readIntakeSnapshot={vi.fn()}
       />,
     )
     const card = screen.getByTestId('decision-waiting')
@@ -136,6 +137,7 @@ describe('waiting-for-reply uses the real hold', () => {
         onConflict={vi.fn()}
         onApprovalError={vi.fn()}
         onRefresh={vi.fn()}
+        readIntakeSnapshot={vi.fn()}
       />,
     )
     await user.type(screen.getByLabelText('开发对话输入框'), '部署范围仅限演示环境')

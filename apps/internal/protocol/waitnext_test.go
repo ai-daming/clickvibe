@@ -127,6 +127,8 @@ func TestTransientSummaryRegressionMatrix(t *testing.T) {
 		{"temporarily unavailable", "the service is temporarily unavailable, try again later", "服务端故障"},
 		{"temporary unavailable", "service temporary unavailable", "服务端故障"},
 		// Timeouts, including the hyphenated Gateway Time-out wording.
+		{"workspace routing discovery timeout", "ERROR: workspace routing discovery timed out", "模型调用阶段，工作区路由发现超时"},
+		{"workspace routing timeout beats generic timeout", "request timed out: workspace routing discovery timed out", "模型调用阶段，工作区路由发现超时"},
 		{"gateway time-out", "Gateway Time-out", "超时"},
 		{"timed out", "command timed out after 120000 ms", "超时"},
 		{"timeout", "net/http: TLS handshake timeout", "超时"},
@@ -162,6 +164,7 @@ func TestTransientSummaryRegressionMatrix(t *testing.T) {
 		{"tls fatal alert", "fatal: unable to access 'https://github.com/acme/demo.git/': GnuTLS, handshake failed: A TLS fatal alert has been received.", ""},
 		{"ssl certificate problem", "curl: (35) SSL connect error: SSL certificate problem: unable to get local issuer certificate", ""},
 		{"permission refusal", "timeout: HTTP 503 reading /tmp/lead.lines.n: permission denied", ""},
+		{"routing timeout with permission refusal", "workspace routing discovery timed out; permission denied", ""},
 		{"bare issue number", "依赖 #503 未完成", ""},
 		{"manual CI cause", "必需检查 “apps” 尚未上报或仍在运行", ""},
 	}

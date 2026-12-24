@@ -1,0 +1,184 @@
+import { useEffect, useState } from 'react'
+import { Search } from 'lucide-react'
+import type { Item } from '../api/types'
+import type { OpsLocateTarget } from './ops/contracts'
+import type { LogLocate, UsageLocate } from './ops/locate'
+import OpsLogs from './ops/OpsLogs'
+import OpsUsage from './ops/OpsUsage'
+import OpsItemCard from './ops/OpsItemCard'
+import OpsRuntime from './ops/OpsRuntime'
+import OpsStorage from './ops/OpsStorage'
+import { downstreamCounts, itemKey } from './ops/overviewModel'
+import { ProjectIdentity, projectReadNotices } from './projectIdentity'
+import ProjectRules from './ProjectRules'
+import { pages, pending, type ProjectPage as Page, type ProjectScope } from './ProjectNav'
+
+interface Props {
+  page: Exclude<Page, 'desk'>
+  scope: ProjectScope
+  items: Item[]
+  error: string | null
+  loading: boolean
+  refresh: () => void
+  openIssue: (project: string, id: string) => void
+  onLocate?: (target: OpsLocateTarget) => void
+  initialLocate?: LogLocate | UsageLocate | null
+}
+
+export default function ProjectPage({
+  page,
+  scope,
+  items,
+  error,
+  loading,
+  refresh,
+  openIssue,
+  onLocate,
+  initialLocate,
+}: Props) {
+  const [query, setQuery] = useState('')
+  const [now, setNow] = useState(Date.now)
+  const { project } = scope
+  useEffect(() => {
+    if (page !== 'list' && page !== 'todo') return
+    const timer = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [page])
+  if (page === 'config') return <ProjectConfig scope={scope} />
+  if (page === 'logs' || page === 'usage' || page === 'queue' || page === 'storage') {
+    const View = page === 'logs' ? OpsLogs : page === 'queue' ? OpsRuntime : page === 'storage' ? OpsStorage : OpsUsage
+    return (
+      <View
+        projects={[project]}
+        project={project}
+        onProjectChange={scope.select}
+        lockedProject
+        onOpenIssue={openIssue}
+        onLocate={onLocate}
+        initialLocate={initialLocate ?? null}
+      />
+    )
+  }
+  const needle = query.trim().replace(/^#/, '').toLowerCase()
+  const results = items.filter(
+    (item) =>
+      (page !== 'todo' || pending(item)) &&
+      (!needle || item.issue.id.includes(needle) || item.issue.title.toLowerCase().includes(needle)),
+  )
+  const downstream = downstreamCounts(items)
+  return (
+    <>
+      <div className="mb-5 flex flex-wrap items-center gap-3">
+        <h1 className="text-2xl font-semibold">{pages[page]}</h1>
+        <button className="cv-button ml-auto" disabled={loading} onClick={refresh}>
+          刷新
+        </button>
+      </div>
+      <label className="cv-search">
+        <Search size={17} />
+        <input
+          type="search"
+          aria-label="搜索当前项目工单"
+          placeholder="按工单号或标题搜索"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+        />
+      </label>
+      {error && (
+        <p role="alert" className="cv-error">
+          {error}
+        </p>
+      )}
+      {results.length === 0 && !error && (
+        <p role="status" className="text-sm text-inkMuted">
+          {loading
+            ? '正在加载工单…'
+            : needle
+              ? '没有匹配的工单'
+              : page === 'todo'
+                ? '暂无待处理工单'
+                : '暂无开放工单'}
+        </p>
+      )}
+      <ul className="space-y-2">
+        {results.map((it) => (
+          <li key={itemKey(it)}>
+            <OpsItemCard item={it} now={now} downstream={downstream.get(itemKey(it)) ?? 0} onOpen={openIssue} />
+          </li>
+        ))}
+      </ul>
+    </>
+  )
+}
+
+// Read-only project configuration entry (#834): the runtime-owned ProjectRules
+// component renders the returned project, repository, target branch and
+// effective delivery rules. When the latest read failed or omitted the project
+// only historical identity remains: keep it visible with the read range and
+// reason, but do not pass it to ProjectRules where cached manual/require_spec
+// fields would look like an effective rule. A successful legacy response that
+// includes the project without approval still renders ProjectRules and its
+// explicit missing-rule notice.
+function ProjectConfig({ scope }: { scope: ProjectScope }) {
+  const { project, info, read } = scope
+  const notices = projectReadNotices(project, info, read, 'config')
+  const historicalOnly =
+    Boolean(read.error) || (read.loaded && !read.returned.includes(project))
+  return (
+    <section aria-label="项目配置" data-testid="project-config" className="space-y-4">
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="min-w-0">
+          <h1 className="text-2xl font-semibold">项目配置</h1>
+          <p className="mt-1 text-xs text-inkMuted">
+            只读查看当前项目与生效交付规则，不替代交付审批，也不保存或切换规则。
+          </p>
+        </div>
+        <button
+          type="button"
+          className="cv-button ml-auto"
+          disabled={read.loading}
+          onClick={scope.retry}
+        >
+          刷新项目资料
+        </button>
+      </div>
+      {read.loading && !info && (
+        <p role="status" className="text-sm text-inkMuted">
+          正在读取项目资料（/api/status）…
+        </p>
+      )}
+      {notices.length > 0 && (
+        <div
+          role="alert"
+          data-testid="project-config-notice"
+          className="space-y-1 rounded-lg border border-line bg-surfaceRaised px-3 py-2 text-sm"
+        >
+          {notices.map((notice) => (
+            <p key={notice}>{notice}</p>
+          ))}
+        </div>
+      )}
+      {info && !historicalOnly ? (
+        <ProjectRules project={info} />
+      ) : (
+        <div
+          data-testid="project-config-known"
+          className="rounded-xl border border-line bg-surfaceRaised p-4"
+        >
+          <h2 className="mb-2 text-base font-semibold">已知项目信息</h2>
+          <ProjectIdentity
+            project={project}
+            info={info}
+            read={read}
+            variant="inline"
+            testId="config-project-identity"
+          />
+          <p className="mt-3 text-xs text-inkMuted">
+            已核实范围：项目列表来自 /api/projects；已知仓库与目标分支来自 /api/status
+            的成功返回。交付规则仅按本次成功返回的资料展示，未返回或读取失败时不沿用上次结论，也不做推测。
+          </p>
+        </div>
+      )}
+    </section>
+  )
+}

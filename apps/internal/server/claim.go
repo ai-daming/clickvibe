@@ -10,6 +10,8 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
+type claimProgressFormatKey struct{}
+
 // Claim hands out at most one job per call. Lane steps come first — a
 // parked head's mechanical re-verification dispatches before any team
 // round — and the queue polling shares the claim cursor: the sweep starts
@@ -358,6 +360,9 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 		return p.Job{}, nil
 	}
 	if explicitWaitSpent(&d, s.now()) {
+		// Fold the expired lease's round into this pause transition so the
+		// pause save and the timing settle together.
+		s.applyLeaseRunToDecision(&d, expiredKey, s.now())
 		if err := s.pauseWait(ctx, pr, i, &d, d.Wait); err != nil {
 			*failures = errors.Join(*failures, err)
 		} else {
@@ -366,8 +371,12 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 		unlock()
 		return p.Job{}, nil
 	}
-	s.clearWait(pr.Name, i.ID)
 	job, err := s.claimCandidate(ctx, pr, i, d, open, at, expiredKey)
+	if errors.Is(err, errProgressCapability) {
+		unlock()
+		return p.Job{}, nil
+	}
+	s.clearWait(pr.Name, i.ID)
 	if err != nil {
 		if p.IsTransient(err) {
 			if e := s.armWait(ctx, pr, i, &d, "claim", Safe(err), proofUnknown); e != nil {
@@ -377,7 +386,12 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 			unlock()
 			return p.Job{}, nil
 		}
-		s.setWait(pr.Name, i.ID, Safe(err))
+		var blocked *blockedErr
+		refs := []string(nil)
+		if errors.As(err, &blocked) {
+			refs = blocked.refs
+		}
+		s.setBlockedWait(pr, i.ID, Safe(err), refs)
 		if d.Wait != nil {
 			d.Wait = nil
 			if e := d.save(ctx, pr, i.ID); e != nil {
@@ -518,7 +532,7 @@ func (s *Server) retainedExpired(project, issue, key string) bool {
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	l := s.active[key]
-	return l != nil && l.matchesIssue(project, issue) && !s.now().Before(l.Until)
+	return l != nil && l.matchesIssue(project, issue) && (l.Released || !s.now().Before(l.Until))
 }
 
 // A cancelled dispatch never reached a team. Remove just that lease, with
