@@ -31,6 +31,7 @@ function renderChat(conv: ConvView, item: Item | undefined, issueMessages?: Mess
       onConflict={vi.fn()}
       onApprovalError={vi.fn()}
       onRefresh={onRefresh}
+      readIntakeSnapshot={async () => undefined}
     />,
   )
   return { ...view, onRefresh }
@@ -77,6 +78,7 @@ describe('#833 question options in issue discussion', () => {
         onConflict={vi.fn()}
         onApprovalError={vi.fn()}
         onRefresh={vi.fn()}
+        readIntakeSnapshot={async () => undefined}
       />,
     )
     expect(screen.queryByRole('button', { name: '方案 A' })).not.toBeInTheDocument()
@@ -252,6 +254,7 @@ describe('#833 question options in issue discussion', () => {
         onConflict={vi.fn()}
         onApprovalError={vi.fn()}
         onRefresh={onRefresh}
+        readIntakeSnapshot={async () => undefined}
       />,
     )
     await waitFor(() => expect(screen.queryByRole('button', { name: '旧答案' })).not.toBeInTheDocument())

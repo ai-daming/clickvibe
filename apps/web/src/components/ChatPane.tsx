@@ -1,6 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { apiPost, apiTalk, discussionTimeout } from '../api/client'
-import type { ConvView, Item, Message } from '../api/types'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { apiPost, apiTalk } from '../api/client'
+import type { ConvView, DraftView, Item, Message, TalkTurn } from '../api/types'
 import AttachmentEditor, { addPastedFiles, type AttachmentSet } from './AttachmentEditor'
 import { newClientRef } from '../lib/attachments'
 import { conflictMessage, outcomeUnknown, sameFiles, type PendingIntent } from '../lib/writeintent'
@@ -9,15 +9,14 @@ import ApproveButton, { type ApprovalProps } from './ApproveButton'
 import ChatHeader from './ChatHeader'
 import ChatTimeline from './ChatTimeline'
 import { scopedChatItem } from './chatIssueState'
+import { draftKey, pendingDraft, pendingTalk, useIntakeOperation } from './intakeOperation'
 import type { OpsLocateTarget } from './ops/contracts'
 
 export { devDividerApplies, devDividerIndex } from './ChatTimeline'
+export { pendingDraft } from './intakeOperation'
 
-// ChatPane is the non-breaking single conversation flow: the same timeline
-// and the same composer survive issue creation. Before binding, the round
-// is an intake discussion with draft confirmation; after binding, the same
-// input switches to development conversation (project + issue) and a
-// divider marks「已创建 Issue #id」in the timeline.
+// The timeline and unsent draft follow the conversation through binding.
+// Input submitted in a private operation belongs to that operation.
 interface Props extends ApprovalProps {
   conv: ConvView
   // Issue-side discussion messages (Lead questions + issue comments) for
@@ -28,6 +27,7 @@ interface Props extends ApprovalProps {
   onLocate?: (target: OpsLocateTarget) => void
   modelEnabled: boolean
   roundTimeoutMs?: number
+  readIntakeSnapshot: (id: string) => Promise<ConvView | undefined>
 }
 
 export default function ChatPane(props: Props) {
@@ -53,10 +53,17 @@ const ACTION_LABELS: Record<string, string> = {
   reject_body: '拒绝正文修改',
 }
 
-function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeoutMs, onLocate, ...approval }: Props) {
+function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeoutMs, onLocate, readIntakeSnapshot, ...approval }: Props) {
   const { actionBusy, onActionBusyChange, onConflict, onRefresh } = approval
-  const [text, setText] = useState('')
-  const [atts, setAtts] = useState<AttachmentSet>({ files: [], refs: [] })
+  const devMode = !!conv.issue_id
+  const [inputOwner, setInputOwner] = useState<'private-draft' | 'private-talk' | 'issue'>(() =>
+    devMode ? 'issue' : pendingTalk(conv) ? 'private-talk' : 'private-draft',
+  )
+  const [text, setText] = useState(() => pendingTalk(conv)?.text ?? '')
+  const [atts, setAtts] = useState<AttachmentSet>(() => {
+    const talk = pendingTalk(conv)
+    return { files: talk?.files.map((file) => ({ file })) ?? [], refs: talk?.refs ?? [] }
+  })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
@@ -98,11 +105,25 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
   } | null>(null)
   const [optionError, setOptionError] = useState<{ questionId: string; message: string } | null>(null)
 
-  // Preserve typed input across refreshes: ChatPane re-renders when the
-  // discussion updates but is not remounted (keyed by the selected view),
-  // so text and attachments simply stay where the user left them.
-  const devMode = !!conv.issue_id
+  if (devMode && inputOwner !== 'issue') {
+    // A first binding keeps an ordinary unsent draft. Once used for a
+    // private send, the input can only be recovered as part of that talk.
+    if (inputOwner === 'private-talk') {
+      setText('')
+      setAtts({ files: [], refs: [] })
+    }
+    setError(null)
+    setInputOwner('issue')
+  }
   const draft = pendingDraft(conv)
+  const clearComposer = useCallback(() => {
+    setText('')
+    setAtts({ files: [], refs: [] })
+    setInputOwner('private-draft')
+  }, [])
+  const intake = useIntakeOperation(conv, roundTimeoutMs, onRefresh, readIntakeSnapshot, clearComposer)
+  const privateLocked = !devMode && (!modelEnabled || intake.running || !!intake.pending)
+  const composerDisabled = busy || privateLocked
   // Reconcile an unchanged operation on its original endpoint even after a
   // poll. An edited message uses the ticket's current status. An attachment
   // upload has its own identity, independent of edits to the reply text.
@@ -156,7 +177,7 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
   const submitTalk = (payload: Record<string, unknown>) => apiTalk(payload, files, roundTimeoutMs)
 
   const send = async () => {
-    if (busy || sending.current) return
+    if (composerDisabled || sending.current) return
     setError(null)
     for (let i = 0; !retryReply && i < rows.length; i++) {
       if (!!rows[i].name !== !!rows[i].ref) {
@@ -168,13 +189,23 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
       setError('请输入消息或添加附件')
       return
     }
+    if (!devMode) {
+      setInputOwner('private-talk')
+      await intake.send(text, files, atts.refs, async () => {
+        const turn = await apiTalk<TalkTurn>({
+          project: conv.project, conversation_id: conv.id, text: trimmed, attachments: validRefs,
+        }, files, roundTimeoutMs)
+        if (turn?.conversation_id !== conv.id) throw new Error('未收到原会话回执')
+      })
+      return
+    }
     if (replying && !trimmed && !retryUpload) {
       setError('答复需要文字内容，请先输入答复正文')
       return
     }
     sending.current = true
     setBusy(true)
-    let phase = replying ? '答复' : devMode ? '工单留言' : '需求讨论'
+    let phase = replying ? '答复' : '工单留言'
     try {
       if (replying) {
         // The reply action cannot carry files. When valid attachments are
@@ -235,30 +266,18 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
       } else {
         const payload: Record<string, unknown> = {
           project: conv.project,
+          issue: conv.issue_id,
           text: trimmed,
           attachments: validRefs,
         }
-        let previousLeadReply: string | null = null
-        if (devMode) {
-          // Bound dev talk carries the request identity (same text +
-          // attachments = same intent); the pre-binding intake talk
-          // contract has none and leaves no intent to reconcile.
-          payload.issue = conv.issue_id
-          const talkIntent =
-            retryTalk
-              ? intent
-              : {
-                requestId: newClientRef(), kind: 'talk' as const, scope, text: trimmed, refsJson, files,
-                leadReceipt: activeLead ? leadReceipt : null,
-              }
-          payload.request_id = talkIntent.requestId
-          previousLeadReply = talkIntent.leadReceipt
-          setIntent(talkIntent)
-        } else {
-          payload.conversation_id = conv.id
+        const talkIntent = retryTalk ? intent : {
+          requestId: newClientRef(), kind: 'talk' as const, scope, text: trimmed, refsJson, files,
+          leadReceipt: activeLead ? leadReceipt : null,
         }
+        payload.request_id = talkIntent.requestId
+        setIntent(talkIntent)
         await submitTalk(payload)
-        if (previousLeadReply !== null) setWaitingForLead(previousLeadReply)
+        if (talkIntent.leadReceipt !== null) setWaitingForLead(talkIntent.leadReceipt)
       }
       setText('')
       // An unresolved reply only reconciles its original text. Files added
@@ -286,9 +305,7 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
           setIntent(null)
           setPendingUpload(null)
         }
-        setError(!devMode && unknown
-          ? `需求讨论结果未确认。请在原会话记录核对消息和附件。${cause}`
-          : `${phase}${unknown ? '结果未确认' : '失败'}。${cause}`)
+        setError(`${phase}${unknown ? '结果未确认' : '失败'}。${cause}`)
         if (unknown) onRefresh()
       }
     } finally {
@@ -350,43 +367,6 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
       setBusy(false)
     }
   }
-
-  const confirmDraft = async (reuse?: string) => {
-    if (!draft) return
-    setError(null)
-    setBusy(true)
-    try {
-      await apiPost('/api/conversations/confirm', {
-        conversation_id: conv.id,
-        version: draft.view.version,
-        ack: draft.view.duplicates?.map((d) => d.id) ?? [],
-        ...(reuse ? { reuse } : {}),
-      }, { timeoutMs: reuse ? undefined : discussionTimeout(roundTimeoutMs) })
-      onRefresh()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '确认失败，请稍后重试')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const startDevelopment = async () => {
-    if (!conv.dev_round) return
-    setError(null)
-    setBusy(true)
-    try {
-      await apiPost('/api/conversations/start', {
-        conversation_id: conv.id,
-        round: conv.dev_round,
-      }, { timeoutMs: discussionTimeout(roundTimeoutMs) })
-      onRefresh()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '开始开发失败，请稍后重试')
-    } finally {
-      setBusy(false)
-    }
-  }
-
   const submitAction = async (action: string, path: string, fields: Record<string, unknown>) => {
     if (!item || actionBusy || pendingAction) return false
     setActionError(null)
@@ -443,6 +423,7 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
       <ChatHeader conv={conv} item={item} modelEnabled={modelEnabled} actionBusy={actionBusy || !!pendingAction} onAction={doAction} />
       <ChatTimeline
         conv={conv}
+        round={intake.liveRound ?? conv.round}
         item={item}
         onLocate={onLocate}
         issueMessages={issueMessages}
@@ -454,52 +435,17 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
 
       <div className="max-h-[55dvh] shrink-0 space-y-2 overflow-y-auto border-t border-line px-4 py-3">
         {draft && (
-          <div className="rounded-xl bg-surfaceRaised p-3 ring-1 ring-line" data-testid="draft-card">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold">草稿 v{draft.view.version}</h3>
-              {draft.view.duplicates?.length ? (
-                <span className="text-xs text-danger">发现 {draft.view.duplicates.length} 个相似 Issue</span>
-              ) : null}
-            </div>
-            <p className="mt-1 text-sm font-medium">{draft.view.title}</p>
-            <details className="mt-1 text-sm">
-              <summary className="cursor-pointer text-inkMuted">查看完整契约正文</summary>
-              <pre className="mt-1 whitespace-pre-wrap rounded bg-surface p-2 text-xs">{draft.view.body}</pre>
-            </details>
-            {draft.view.duplicates?.length ? (
-              <>
-                <ul className="mt-1 space-y-1 text-xs text-inkMuted">
-                  {draft.view.duplicates.map((d) => (
-                    <li key={d.id}>
-                      相似：#{d.id} {d.title}
-                      <button type="button" disabled={busy} onClick={() => void confirmDraft(d.id)} className="ml-2 text-accent underline">
-                        沿用已有单 #{d.id}
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-                <label className="mt-1 flex items-center gap-1 text-xs">
-                  <input
-                    type="checkbox"
-                    aria-label="已核对相似 Issue，确认为不同需求"
-                    onChange={(e) => {
-                      const card = (e.target as HTMLInputElement).closest<HTMLElement>('[data-testid="draft-card"]')
-                      if (card) card.dataset.ackChecked = e.target.checked ? '1' : ''
-                    }}
-                  />
-                  已核对以上相似 Issue，确认为不同需求
-                </label>
-                <DraftConfirmButton ackRequired onConfirm={() => void confirmDraft()} busy={busy} />
-              </>
-            ) : (
-              <DraftConfirmButton onConfirm={() => void confirmDraft()} busy={busy} />
-            )}
-          </div>
+          <DraftCard key={draftKey(draft.view)} draft={draft.view} locked={intake.running || !!intake.pending} modelEnabled={modelEnabled}
+            onConfirm={(reuse) => void intake.decide({
+              kind: 'confirm', version: draft.view.version, draftKey: draftKey(draft.view),
+              ack: draft.view.duplicates?.map((d) => d.id) ?? [], reuse,
+            })}
+          />
         )}
         {conv.dev_round && !conv.issue_id && !draft && (
-          <div className="flex items-center gap-2 rounded-xl bg-accentSoft px-3 py-2 text-sm">
+          <div className="flex flex-wrap items-center gap-2 rounded-xl bg-accentSoft px-3 py-2 text-sm">
             <span>需求看起来已经清楚了。</span>
-            <button type="button" disabled={busy} onClick={() => void startDevelopment()} className="rounded-lg bg-accent px-3 py-1 text-sm text-white">
+            <button type="button" disabled={privateLocked} onClick={() => void intake.decide({ kind: 'start', round: conv.dev_round! })} className="rounded-lg bg-accent px-3 py-1 text-sm text-white disabled:opacity-50">
               开始开发
             </button>
           </div>
@@ -636,6 +582,39 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
             {optionErrorText}
           </div>
         )}
+        {!devMode && !modelEnabled && (
+          <p className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger" role="alert">
+            需求讨论暂时不可用（讨论服务或模型未启用）。已有工单仍可查看和留言。
+          </p>
+        )}
+        {intake.notice && <p role="status" className="break-words text-sm">{intake.notice}</p>}
+        {intake.running && !intake.pending && (
+          <p className="text-sm text-inkMuted" role="status">
+            原会话正在处理本轮讨论。 <button type="button" className="text-accent underline" onClick={onRefresh}>刷新原会话</button>
+          </p>
+        )}
+        {intake.pending?.state === 'writing' && <p className="break-words text-sm" role="status">{intake.pending.message}</p>}
+        {intake.pending && intake.pending.state !== 'writing' && (
+          <div className="space-y-1 rounded-lg bg-accentSoft px-3 py-2 text-sm">
+            <p className="break-words" role={intake.pending.state === 'unknown' ? 'alert' : 'status'}>
+              {intake.pending.message ?? '正在读取原会话…'}
+            </p>
+            <div className="flex flex-wrap gap-3">
+              <button type="button" className="text-accent underline" disabled={intake.pending.state === 'checking'}
+                onClick={() => void intake.check()}>核对原操作</button>
+              {!intake.running && intake.pending.state === 'retry' && intake.pending.operation.kind !== 'talk' &&
+                (modelEnabled || intake.pending.operation.kind === 'confirm' && intake.pending.operation.reuse) && (
+                  <button type="button" className="text-accent underline" onClick={() => {
+                    const original = intake.pending?.operation
+                    if (original && original.kind !== 'talk') void intake.decide(original)
+                  }}>重试原操作</button>
+              )}
+              {!intake.running && intake.pending.state === 'review' && (
+                <button type="button" className="text-accent underline" onClick={intake.continueEditing}>已核对，继续编辑</button>
+              )}
+            </div>
+          </div>
+        )}
         <div id="composer-recipient" className="text-xs text-inkMuted">
           <p className="font-medium text-ink">{recipient.label}</p>
           {recipient.detail && <p>{recipient.detail}</p>}
@@ -648,9 +627,9 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
           aria-describedby="composer-recipient"
           placeholder={replying ? '输入答复…' : recipient.placeholder}
           value={text}
-          disabled={busy}
+          disabled={composerDisabled}
           onChange={(e) => setText(e.target.value)}
-          onPaste={(e) => addPastedFiles(e, atts, setAtts, setError)}
+          onPaste={(e) => { if (!composerDisabled) addPastedFiles(e, atts, setAtts, setError) }}
           onKeyDown={(e) => {
             if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
               e.preventDefault()
@@ -660,22 +639,21 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
           rows={3}
           className="w-full resize-y rounded-xl border border-line bg-surfaceRaised p-3 text-sm focus:border-accent focus:outline-none"
         />
-        <AttachmentEditor value={atts} onChange={setAtts} onError={setError} disabled={busy} />
+        <AttachmentEditor value={atts} onChange={(next) => { if (!composerDisabled) setAtts(next) }} onError={setError} disabled={composerDisabled} />
         <div className="flex justify-end">
           <button
             type="button"
             onClick={() => void send()}
-            disabled={busy}
+            disabled={composerDisabled}
             className="rounded-lg bg-accent px-4 py-1.5 text-sm font-medium text-white hover:opacity-90 disabled:opacity-50"
           >
-            {busy ? '发送中…' : '发送'}
+            {busy || intake.pending?.state === 'writing' && intake.pending.operation.kind === 'talk' ? '发送中…' : '发送'}
           </button>
         </div>
       </div>
     </section>
   )
 }
-
 function composerRecipient(devMode: boolean, item: Item | undefined, activeLead: boolean) {
   if (!devMode) return { label: '需求讨论 · 私有', placeholder: '继续描述或补充需求…' }
   if (activeLead) return { label: 'Lead · 同步至工单评论', placeholder: '给 Lead 留言…' }
@@ -693,45 +671,51 @@ function composerRecipient(devMode: boolean, item: Item | undefined, activeLead:
   return { label: '工单留言', detail: [detail, item?.detail].filter(Boolean).join(' '), placeholder: '在工单中留言…' }
 }
 
-function DraftConfirmButton({ onConfirm, busy, ackRequired }: { onConfirm: () => void; busy: boolean; ackRequired?: boolean }) {
-  if (!ackRequired) {
-    return (
-      <button type="button" disabled={busy} onClick={onConfirm} className="mt-2 rounded-lg bg-accent px-3 py-1.5 text-sm text-white">
-        确认建单
-      </button>
-    )
-  }
+function DraftCard({ draft, locked, modelEnabled, onConfirm }: {
+  draft: DraftView
+  locked: boolean
+  modelEnabled: boolean
+  onConfirm: (reuse?: string) => void
+}) {
+  const [acknowledged, setAcknowledged] = useState(false)
+  const duplicates = draft.duplicates ?? []
   return (
-    <button
-      type="button"
-      disabled={busy}
-      data-testid="draft-confirm-new"
-      onClick={(e) => {
-        const card = (e.currentTarget as HTMLElement).closest<HTMLElement>('[data-testid="draft-card"]')
-        if (card?.dataset.ackChecked !== '1') {
-          e.preventDefault()
-          const alert = card?.querySelector('[data-ack-error]')
-          if (alert) (alert as HTMLElement).hidden = false
-          return
-        }
-        onConfirm()
-      }}
-      className="mt-2 rounded-lg bg-accent px-3 py-1.5 text-sm text-white"
-    >
-      确认新建
-    </button>
+    <div className="rounded-xl bg-surfaceRaised p-3 ring-1 ring-line" data-testid="draft-card">
+      <h3 className="text-sm font-semibold">草稿 v{draft.version}</h3>
+      <p className="mt-1 break-words text-sm font-medium">{draft.title}</p>
+      <details className="mt-1 text-sm">
+        <summary className="cursor-pointer text-inkMuted">查看完整契约正文</summary>
+        <pre className="mt-1 whitespace-pre-wrap break-words rounded bg-surface p-2 text-xs">{draft.body}</pre>
+      </details>
+      {duplicates.length > 0 && (
+        <>
+          <h4 className="mt-2 text-xs font-medium">相似工单（{duplicates.length}）</h4>
+          <ul className="mt-1 space-y-1 text-xs text-inkMuted">
+            {duplicates.map((duplicate) => (
+              <li key={duplicate.id} className="flex flex-wrap items-baseline gap-x-2">
+                <span className="min-w-0 break-words">#{duplicate.id} {duplicate.title}</span>
+                <button type="button" disabled={locked} onClick={() => {
+                  setAcknowledged(false)
+                  onConfirm(duplicate.id)
+                }}
+                  className="text-accent underline disabled:opacity-50">沿用已有单 #{duplicate.id}</button>
+              </li>
+            ))}
+          </ul>
+          {modelEnabled && (
+            <label className="mt-2 flex items-start gap-2 text-xs">
+              <input type="checkbox" aria-label="已核对相似 Issue，确认为不同需求" checked={acknowledged}
+                disabled={locked} onChange={(event) => setAcknowledged(event.target.checked)} />
+              已核对以上相似 Issue，确认为不同需求
+            </label>
+          )}
+        </>
+      )}
+      <button type="button" disabled={locked || !modelEnabled || (duplicates.length > 0 && !acknowledged)}
+        data-testid={duplicates.length ? 'draft-confirm-new' : undefined} onClick={() => onConfirm()}
+        className="mt-2 rounded-lg bg-accent px-3 py-1.5 text-sm text-white disabled:opacity-50">
+        {duplicates.length ? '确认新建' : '确认建单'}
+      </button>
+    </div>
   )
-}
-
-// The unconfirmed, still-confirmable draft of the latest assistant round.
-export function pendingDraft(conv: ConvView) {
-  if (conv.issue_id) return null
-  const list = conv.messages
-  const last = list[list.length - 1]
-  if (!last || last.role !== 'assistant' || !last.draft_version) return null
-  const receipt = conv.confirms?.[last.draft_version]
-  if (receipt?.issue_id) return null
-  const record = conv.drafts.find((d) => d.version === last.draft_version)
-  if (!record) return null
-  return { view: record, isLast: true }
 }

@@ -72,9 +72,9 @@ timeouts and cancellation still apply.
 | --- | --- |
 | Every member | `cv_team` lists teammates, `cv_talk` sends a message by ID and `cv_inbox` reads replies. The default Reviewer has ID `review`; reviewers the Lead invites carry their own IDs. |
 | Every member when the board is open | `cv_board_read` searches shared posts, `cv_board_post` publishes one. Sharing is voluntary and never automatic. Details in the Shared board section below. |
-| Lead | `cv_assign`, `cv_stop`, `cv_wait`, `cv_integrate`, `cv_review`, `cv_reset`, `cv_comment`, `cv_needs_input`, `cv_no_changes`. `cv_review` organizes one review or a whole roster: `reviewers` invites one or more named reviewers in parallel — recorded as one atomic invitation before any session starts — each with its own member ID, independent workspace and optional specialist definition, `kind` marks each conclusion `specialist` (a formal scope the delivery must satisfy; declared only from the confirmed user request, the project rules or the Lead's explicit decision to include it in this delivery) or `consult` (advisory, never adds a gate), and `object` reviews an archived non-code artifact — a design, prototype or report — without any Git change, bound to its content digest, never publishing. `cv_reset` records a design reset or its progress when the same business rule fails across entry points: it states the trigger reason, affected scope and current progress, binds the current candidate without fabricating any commit, and blocks every delivery until a formal review settles it; ordinary talk never records one, and the record itself never settles the reset. An allowlist may narrow `cv_reset` away from a Lead like the board tools; the role text and the standing-reset view then stop naming it. |
+| Lead | `cv_assign`, `cv_stop`, `cv_wait`, `cv_integrate`, `cv_review`, `cv_reset`, `cv_comment`, `cv_needs_input`, `cv_no_changes`. `cv_review` organizes one review or a whole roster: `reviewers` invites one or more named reviewers in parallel — recorded as one atomic invitation before any session starts — each with its own member ID, independent workspace and optional specialist definition, `kind` marks each conclusion `specialist` (a formal scope the delivery must satisfy; declared only from the confirmed user request, the project rules or the Lead's explicit decision to include it in this delivery) or `consult` (advisory, never adds a gate), and `object` reviews an archived non-code artifact — a design, prototype or report — without any Git change, binding its name and content digest at invitation and never publishing. `cv_reset` records a design reset or its progress when the same business rule fails across entry points: it states the trigger reason, affected scope and current progress, binds the current candidate without fabricating any commit, and blocks every delivery until a formal review settles it; ordinary talk never records one, and the record itself never settles the reset. An allowlist may narrow `cv_reset` away from a Lead like the board tools; the role text and the standing-reset view then stop naming it. |
 | Worker | `cv_done` returns results and evidence. The harness collects commits. `cv_sync` merges the Lead's latest integrated baseline one-way into the worker's own private checkout: it takes no arguments and returns the sync status as-is — an already-up-to-date no-op when the baseline has not advanced, and a clean abort that keeps the worker's uncommitted changes and leaves no merge state behind when the worktree is dirty or a conflict appears. The private clone never gains a writable remote. Only a worker's work round sees it: reviewers and discussion reply rounds never do, and a specialist allowlist may narrow it away like the board tools. |
-| Reviewer | `cv_approve`, `cv_changes`, `cv_wait` apply to the inspected candidate. All three accept the structured review fields described below; a minimal decision may carry only the summary. |
+| Reviewer | `cv_approve`, `cv_changes`, `cv_wait` apply to the inspected candidate unless the review brief or the conclusion binds a shared archived object. All three accept the structured review fields described below; a minimal decision may carry only the summary. When an invitation is already bound to one material, the conclusion is stated without repeating its name or digest. |
 
 ### Organizing reviews: kinds, rosters and objects
 
@@ -101,11 +101,16 @@ approve its own work as an independent reviewer. Stopping or renaming a member
 never erases a recorded conclusion: the requirement lives in the history, not
 the roster.
 
-`object` reviews a shared archived artifact instead of the candidate: no
-commits are fabricated, no checks run, nothing publishes, and every formal
-handoff in that review must name the bound object, so the record always binds
-the exact content digest. Designs, prototypes and partial results therefore
-review before any code exists.
+`object` in `cv_review` reviews a shared archived artifact instead of the candidate: no
+commits are fabricated, no checks run, nothing publishes, and the program locks
+the object name and its archived content digest into the invitation and every
+formal conclusion. The reviewer states the conclusion without repeating the
+bound name or digest, and a changed or missing archive refuses the handoff
+instead of silently rebinding the review. A reviewer in a whole-candidate review
+can also explicitly limit its conclusion to one shared archived report by naming
+it with `object`; the program resolves and records its content digest, and that
+partial pass never publishes the candidate. Designs, prototypes and partial
+results therefore review before any code exists.
 
 An explicit roster is recorded as one atomic invitation event before any
 session starts: the event (`decision: invite`) states no judgment, freezes
@@ -203,13 +208,17 @@ this round's basis, so silence never becomes a silent approval and restating a
 blocker as a lesser severity never closes it. A handoff is refused outright for
 an unknown tracker ID, a finding stated twice, or an object the archive does
 not hold exactly once. Non-code deliverables are judged through the same
-contract: `object` names the reviewed artifact and the program binds its
-content digest from the shared archive instead of trusting a stated digest —
-unknown names, conflicting names and stale digests are refused. An approval
-naming an object is a partial pass of that object: the Team records it as its
-own round and tells the Lead the full candidate still needs a formal approval,
-and the delivery gate refuses an object round outright, so a partial pass can
-never publish the candidate.
+contract. When a review is invited for a bound archived object, the program
+already binds the object name and content digest from the shared archive and
+every formal conclusion records that exact content without repeating them; in a
+whole-candidate review `object` explicitly names one shared archived report to
+judge instead of the whole candidate, and the program resolves and records its
+content digest. Unknown names, conflicting names, changed archive content and
+stale or conflicting explicit legacy digests are refused instead of trusting or
+ignoring them. An approval naming an object is a partial pass of that object:
+the Team records it as its own round and tells the Lead the full candidate still
+needs a formal approval, and the delivery gate refuses an object round outright,
+so a partial pass can never publish the candidate.
 
 Each conclusion is also pushed to the Server while the run continues
 (`/api/v1/exec/review` under the live claim). Acceptance and persistence are

@@ -155,6 +155,11 @@ export default function OpsRuntime({
           className="flex flex-wrap items-center gap-2 rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger"
         >
           <span>{error}</span>
+          {lockedProject && (
+            <span data-testid="runtime-queue-error-scope" className="break-words text-xs">
+              项目 {project || '未指定'} 的合并队列读取范围：GET /api/status 项目列表（合并队列）。
+            </span>
+          )}
           <button
             type="button"
             onClick={() => void load()}
@@ -186,9 +191,17 @@ export default function OpsRuntime({
       {status && (lockedProject ? (
         <>
           <ProjectQueue project={selected} projectName={project}>
-            {selected && <QueueRows entries={selected.queue} />}
+            {selected && (
+              <QueueRows
+                entries={selected.queue}
+                source={{ project: selected.name, onOpenIssue }}
+              />
+            )}
           </ProjectQueue>
           <p className="text-xs text-inkMuted" data-testid="runtime-meta">{meta}</p>
+          <p className="text-xs text-inkMuted" data-testid="runtime-queue-note">
+            队列只表示当前合并顺序；进入工单后点“协作记录”核对交付（已批准、等待合并、实际合入和平台回执），队列中没有记录不等于已合入。
+          </p>
         </>
       ) : <StatusView status={status} project={project} onOpenIssue={onOpenIssue} onLocate={onLocate} />)}
     </section>

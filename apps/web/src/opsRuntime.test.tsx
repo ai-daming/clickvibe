@@ -734,6 +734,7 @@ describe('OpsRuntime failure paths', () => {
     expect(alert).toHaveTextContent('运行态读取失败：服务暂时不可用，请稍后重试')
     expect(alert).not.toHaveTextContent('hunter2')
     expect(alert).not.toHaveTextContent('CV_ADMIN_PASSWORD')
+    expect(screen.queryByTestId('runtime-queue-error-scope')).not.toBeInTheDocument()
     expect(screen.queryByText('runner-a')).not.toBeInTheDocument()
     expect(screen.getByText('未显示运行态数据，可点击重试。')).toBeInTheDocument()
     expect(screen.getByTestId('runtime-meta')).not.toHaveTextContent('更新于')
@@ -1243,4 +1244,314 @@ it.each(['missing', 'error'])('does not present an unavailable project queue as 
   expect(await screen.findByRole('alert')).toHaveTextContent('合并队列暂不可用')
   expect(screen.queryByText('暂无待合并工单')).toBeNull()
   expect(screen.queryByTestId('runtime-queue-row')).toBeNull()
+})
+
+describe('project merge queue (#846)', () => {
+  it('keeps server order, stages, retry facts and opens the same-project issue from each source', async () => {
+    const data = makeStatus()
+    data.projects.push({
+      ...data.projects[0],
+      name: 'bar',
+      base: 'bar-branch',
+      queue: [{ issue: '12', stage: 'publish', drifts: 0, note: '另一个项目的队列' }],
+    })
+    const ciNext = '2026-12-22T09:00:00Z'
+    const retryNext = '2026-12-22T09:05:00Z'
+    data.projects[0].queue = [
+      { issue: '9', stage: 'wait', drifts: 0, note: '目标分支推进，等待按序重验' },
+      { issue: '3', stage: 'verify', drifts: 2, note: '队列重验进行中' },
+      {
+        issue: '7',
+        stage: 'checks',
+        drifts: 1,
+        note: '等待托管 CI 结果',
+        wait: {
+          kind: 'checks',
+          fault: false,
+          count: 4,
+          next: ciNext,
+          reason: '必需检查尚未完成',
+        },
+      },
+      {
+        issue: '1',
+        stage: 'publish',
+        drifts: 0,
+        note: '等待外部故障自动重试',
+        wait: { kind: 'merge', fault: true, count: 2, next: retryNext, reason: 'HTTP 429' },
+      },
+    ]
+    const onOpenIssue = vi.fn()
+    stubStatus(data)
+    render(
+      <OpsRuntime {...props} project="foo" lockedProject onOpenIssue={onOpenIssue} />,
+    )
+    const rows = await screen.findAllByTestId('runtime-queue-row')
+    expect(rows.map((row) => row.getAttribute('data-issue'))).toEqual(['9', '3', '7', '1'])
+    expect(rows[0]).toHaveTextContent('第 1 位')
+    expect(rows[0]).toHaveTextContent('排队等待')
+    expect(rows[0]).toHaveTextContent('说明：目标分支推进，等待按序重验')
+    expect(rows[1]).toHaveTextContent('第 2 位')
+    expect(rows[1]).toHaveTextContent('连续失败 2 次')
+    expect(rows[1]).toHaveTextContent('说明：队列重验进行中')
+    expect(rows[2]).toHaveTextContent('检查中')
+    expect(rows[2]).not.toHaveTextContent('发布中')
+    expect(rows[2]).toHaveTextContent('等待 CI 完成：已查询 4 次')
+    expect(rows[2]).toHaveTextContent(`下次查询：${new Date(ciNext).toLocaleString()}`)
+    expect(rows[2]).toHaveTextContent('原因：必需检查尚未完成')
+    expect(rows[2]).not.toHaveTextContent('重试')
+    expect(rows[3]).toHaveTextContent('发布中')
+    expect(rows[3]).toHaveTextContent('外部故障自动重试（步骤：合入）')
+    expect(rows[3]).toHaveTextContent('第 2 次重试')
+    expect(rows[3]).toHaveTextContent(`下次重试：${new Date(retryNext).toLocaleString()}`)
+    expect(rows[3]).toHaveTextContent('原因：HTTP 429')
+    expect(rows[3]).not.toHaveTextContent('下次查询')
+    expect(screen.queryByText('另一个项目的队列')).toBeNull()
+    expect(screen.queryByRole('button', { name: '打开工单 bar #12' })).toBeNull()
+
+    expect(screen.getByTestId('runtime-queue-note')).toHaveTextContent('不等于已合入')
+    expect(screen.getByTestId('runtime-queue-note')).toHaveTextContent(
+      '进入工单后点“协作记录”核对交付',
+    )
+    fireEvent.click(screen.getByRole('button', { name: '打开工单 foo #3' }))
+    expect(onOpenIssue).toHaveBeenCalledTimes(1)
+    expect(onOpenIssue).toHaveBeenCalledWith('foo', '3')
+  })
+
+  it('clarifies both normal and fault-backoff checks waits only query hosted check results', async () => {
+    const data = makeStatus()
+    const normalNext = '2026-12-22T09:00:00Z'
+    const faultNext = '2026-12-22T09:05:00Z'
+    data.projects[0].queue = [
+      {
+        issue: '7',
+        stage: 'publish',
+        drifts: 0,
+        note: '等待托管 CI 结果',
+        wait: {
+          kind: 'checks',
+          fault: false,
+          count: 4,
+          next: normalNext,
+          reason: '必需检查尚未完成',
+        },
+      },
+      {
+        issue: '8',
+        stage: 'publish',
+        drifts: 0,
+        note: '等待外部故障自动重试',
+        wait: {
+          kind: 'checks',
+          fault: true,
+          count: 2,
+          next: faultNext,
+          reason: '查询托管检查结果超时',
+        },
+      },
+    ]
+    stubStatus(data)
+    render(
+      <OpsRuntime {...props} project="foo" lockedProject onOpenIssue={() => {}} />,
+    )
+    const rows = await screen.findAllByTestId('runtime-queue-row')
+    const normalWait = within(rows[0]).getByTestId('runtime-queue-wait')
+    expect(normalWait).toHaveTextContent('等待 CI 完成：已查询 4 次')
+    expect(normalWait).toHaveTextContent('仅查询托管 CI 检查结果，不会重新执行检查')
+    expect(normalWait).toHaveTextContent(`下次查询：${new Date(normalNext).toLocaleString()}`)
+    expect(normalWait).toHaveTextContent('原因：必需检查尚未完成')
+    expect(normalWait).toHaveClass('text-inkMuted')
+    expect(normalWait).not.toHaveTextContent('重试')
+
+    const faultWait = within(rows[1]).getByTestId('runtime-queue-wait')
+    expect(faultWait).toHaveTextContent('外部故障退避')
+    expect(faultWait).toHaveTextContent('仅查询托管 CI 检查结果，不会重新执行检查')
+    expect(faultWait).toHaveTextContent('第 2 次重试')
+    expect(faultWait).toHaveTextContent(`下次重试：${new Date(faultNext).toLocaleString()}`)
+    expect(faultWait).toHaveTextContent('原因：查询托管检查结果超时')
+    expect(faultWait).not.toHaveTextContent('外部故障自动重试（步骤：托管 CI 检查）')
+    expect(faultWait).toHaveClass('text-danger')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('opens each system-overview row in its own project and keeps healthy queues beside failed ones', async () => {
+    const data = makeStatus()
+    data.projects = [
+      {
+        ...data.projects[0],
+        name: 'alpha',
+        queue: [{ issue: '42', stage: 'verify', drifts: 0, note: '队列重验进行中' }],
+      },
+      {
+        ...data.projects[0],
+        name: 'beta',
+        queue: [{ issue: '42', stage: 'checks', drifts: 0, note: '等待托管 CI 结果' }],
+      },
+      {
+        ...data.projects[0],
+        name: 'broken',
+        queue: [],
+        queue_error: true,
+      },
+    ]
+    const onOpenIssue = vi.fn()
+    stubStatus(data)
+    render(<OpsRuntime {...props} onOpenIssue={onOpenIssue} />)
+    await screen.findByTestId('runtime-data')
+    const alpha = within(screen.getByRole('article', { name: 'alpha' }))
+    const beta = within(screen.getByRole('article', { name: 'beta' }))
+    const broken = within(screen.getByRole('article', { name: 'broken' }))
+    expect(broken.getByText('合并队列暂不可用')).toBeVisible()
+    expect(broken.queryByTestId('runtime-queue-row')).toBeNull()
+    expect(beta.getAllByTestId('runtime-queue-row')).toHaveLength(1)
+    fireEvent.click(alpha.getByRole('button', { name: '打开工单 alpha #42' }))
+    fireEvent.click(beta.getByRole('button', { name: '打开工单 beta #42' }))
+    expect(onOpenIssue.mock.calls).toEqual([
+      ['alpha', '42'],
+      ['beta', '42'],
+    ])
+  })
+
+  it('keeps legacy queue entries readable when optional note and wait fields are missing', async () => {
+    const data = makeStatus()
+    data.projects[0].queue = [
+      { issue: '50', stage: 'wait', drifts: 0 },
+      { issue: '51', stage: 'verify', drifts: 3, note: '队列重验进行中' },
+    ]
+    const onOpenIssue = vi.fn()
+    stubStatus(data)
+    render(
+      <OpsRuntime {...props} project="foo" lockedProject onOpenIssue={onOpenIssue} />,
+    )
+    const rows = await screen.findAllByTestId('runtime-queue-row')
+    expect(rows[0]).toHaveTextContent('第 1 位')
+    expect(rows[0]).toHaveTextContent('#50')
+    expect(rows[0]).toHaveTextContent('排队等待')
+    expect(rows[0]).not.toHaveTextContent('说明：')
+    expect(rows[0]).not.toHaveTextContent('下次查询')
+    expect(rows[0]).not.toHaveTextContent('下次重试')
+    expect(rows[1]).toHaveTextContent('说明：队列重验进行中')
+    expect(rows[1]).toHaveTextContent('连续失败 3 次')
+    fireEvent.click(within(rows[0]).getByRole('button', { name: '打开工单 foo #50' }))
+    expect(onOpenIssue).toHaveBeenCalledWith('foo', '50')
+  })
+
+  it.each(['request-error', 'malformed'] as const)(
+    'names the project and merge-queue read scope on first stale-status failure (%s)',
+    async (mode) => {
+      const data = makeStatus()
+      let call = 0
+      const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+        expect(path).toBe('/api/status')
+        expect(init?.cache).toBe('no-store')
+        call++
+        if (call === 1) {
+          if (mode === 'request-error') {
+            return new Response(
+              JSON.stringify({ error: 'CV_ADMIN_PASSWORD=hunter2 raw internal detail' }),
+              { status: 503, headers: { 'Content-Type': 'application/json' } },
+            )
+          }
+          return jsonResponse('not-a-status-document')
+        }
+        return jsonResponse(data)
+      })
+      vi.stubGlobal('fetch', fetchMock)
+      render(
+        <OpsRuntime {...props} project="foo" lockedProject onOpenIssue={() => {}} />,
+      )
+      const alert = await screen.findByRole('alert')
+      expect(alert).toHaveTextContent(
+        mode === 'request-error'
+          ? '运行态读取失败：服务暂时不可用，请稍后重试'
+          : '运行态数据异常，已清除旧数据',
+      )
+      expect(alert).not.toHaveTextContent('hunter2')
+      const scope = within(alert).getByTestId('runtime-queue-error-scope')
+      expect(scope).toHaveTextContent('项目 foo')
+      expect(scope).toHaveTextContent('合并队列读取范围')
+      expect(scope).toHaveTextContent('GET /api/status 项目列表')
+      expect(screen.queryByTestId('runtime-queue-row')).toBeNull()
+      expect(screen.queryByText('暂无待合并工单')).toBeNull()
+      expect(screen.getByText('未显示运行态数据，可点击重试。')).toBeVisible()
+
+      fireEvent.click(within(alert).getByRole('button', { name: '重试' }))
+      expect(await screen.findByRole('button', { name: '打开工单 foo #12' })).toBeVisible()
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    },
+  )
+
+  it('reports a failed project-queue refresh without showing an empty queue, then recovers on retry', async () => {
+    const data = makeStatus()
+    let call = 0
+    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+      expect(path).toBe('/api/status')
+      expect(init?.cache).toBe('no-store')
+      call++
+      if (call === 2) {
+        return new Response(
+          JSON.stringify({ error: 'CV_ADMIN_PASSWORD=hunter2 raw internal detail' }),
+          { status: 503, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return jsonResponse(data)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    render(
+      <OpsRuntime {...props} project="foo" lockedProject onOpenIssue={() => {}} />,
+    )
+    expect(await screen.findByRole('button', { name: '打开工单 foo #12' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: '刷新合并队列' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('运行态读取失败：服务暂时不可用，请稍后重试')
+    expect(alert).not.toHaveTextContent('hunter2')
+    expect(screen.queryByTestId('runtime-queue-row')).toBeNull()
+    expect(screen.queryByText('暂无待合并工单')).toBeNull()
+    expect(screen.getByText('未显示运行态数据，可点击重试。')).toBeVisible()
+
+    fireEvent.click(screen.getByRole('button', { name: '重试' }))
+    expect(await screen.findByRole('button', { name: '打开工单 foo #12' })).toBeVisible()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('keeps long notes, reasons and narrow-screen summaries readable and copy cannot imply merged', async () => {
+    const data = makeStatus()
+    const longNote = '长说明'.repeat(120)
+    const longReason = '远端读取失败'.repeat(120)
+    data.projects[0].queue = [
+      {
+        issue: '88',
+        stage: 'publish',
+        drifts: 0,
+        note: longNote,
+        wait: {
+          kind: 'remote',
+          fault: false,
+          count: 5,
+          next: '2026-12-22T09:00:00Z',
+          reason: longReason,
+        },
+      },
+    ]
+    stubStatus(data)
+    const { unmount } = render(
+      <OpsRuntime {...props} project="foo" lockedProject onOpenIssue={() => {}} />,
+    )
+    const row = await screen.findByTestId('runtime-queue-row')
+    expect(row).toHaveClass('min-w-0')
+    expect(row.firstElementChild).toHaveClass('flex-wrap')
+    expect(within(row).getByText(`说明：${longNote}`)).toHaveClass('break-words')
+    expect(within(row).getByTestId('runtime-queue-wait')).toHaveClass('break-words')
+    expect(row).toHaveTextContent(`原因：${longReason}`)
+    expect(screen.getByText('合并规则').closest('summary')).toHaveClass('flex-wrap')
+
+    unmount()
+    const empty = makeStatus()
+    empty.projects[0].queue = []
+    stubStatus(empty)
+    render(<OpsRuntime {...props} project="foo" lockedProject onOpenIssue={() => {}} />)
+    expect(await screen.findByRole('heading', { name: '暂无待合并工单' })).toBeVisible()
+    expect(screen.getByTestId('runtime-queue-note')).toHaveTextContent('队列中没有记录不等于已合入')
+    expect(screen.getByTestId('runtime-queue-note')).toHaveTextContent('协作记录')
+  })
 })
