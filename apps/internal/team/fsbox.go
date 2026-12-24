@@ -93,3 +93,16 @@ func checkSandboxExecutable(path string) error {
 	}
 	return nil
 }
+
+// SandboxArgv wraps argv in the same filesystem write boundary the team's
+// project checks and exec sessions use, so other packages (the cross-platform
+// verification commands of #828) cannot launch a project command outside it.
+// An error means the boundary could not be established and the command must
+// not run.
+func SandboxArgv(argv []string, dir string, writable []string) ([]string, error) {
+	return sandboxArgv(argv, dir, writable)
+}
+
+// CredentialEnv reports whether a host environment variable carries a
+// credential that an isolated project command must not inherit.
+func CredentialEnv(key string) bool { return checkCredentialEnv(key) }
