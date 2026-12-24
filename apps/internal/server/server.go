@@ -1563,6 +1563,13 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		keepRound(&d, reason)
 		d.Hold = ""
 		d.clearResult()
+		if d.Proposal != nil && d.Proposal.Status == "" {
+			// The withdrawn round no longer holds on the proposal ask: the
+			// waiting flag goes with the round that armed it, so a later
+			// needs_input finish re-verifies before the ask waits again
+			// (#876 round 2).
+			d.Proposal.Waiting = false
+		}
 		d.Detail = ""
 		d.Delivery = nil
 		d.resetQueueFailures()

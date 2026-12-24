@@ -128,6 +128,9 @@ func TestActRefusesStaleWaitIdentity(t *testing.T) {
 		s, f, pr, _ := setup(t, false)
 		ctx := t.Context()
 		j, _ := ready(t, s)
+		if err := s.started(j.Claim); err != nil {
+			t.Fatal(err)
+		}
 		propose(t, s, j.Claim, j.Digest, "work", "new body")
 		d, err := readDecision(ctx, pr, j.Issue.ID)
 		if err != nil {
@@ -546,6 +549,194 @@ func TestLegacyWaitingProposalOperationsStayAvailable(t *testing.T) {
 		cs, _ := f.Comments(ctx, j.Issue.ID)
 		if len(cs) != 1 {
 			t.Fatalf("refused action wrote a comment: %+v", cs)
+		}
+	})
+}
+
+// A stored or legacy result fact's detail passes through the same
+// Diagnostic boundary as every stalled hold detail before it reaches Web
+// or Feishu: credentials are redacted and the text is collapsed to one
+// bounded line, while the stored record keeps the raw summary so the
+// hold-binding comparison still matches (#876 round 2 N1).
+func TestResultFactDetailRedactedAtExposure(t *testing.T) {
+	t.Parallel()
+	summary := "托管 CI 失败：token=ghp_AAAABBBBCCCCDDDDEEEE\n第二行原因"
+	t.Run("stored fact", func(t *testing.T) {
+		s, _, pr, _ := setup(t, false)
+		ctx := t.Context()
+		j, _ := ready(t, s)
+		if err := s.Finish(ctx, j.Claim, p.Result{Status: "failed", Summary: summary}); err != nil {
+			t.Fatal(err)
+		}
+		d, err := readDecision(ctx, pr, j.Issue.ID)
+		if err != nil || d.Result == nil {
+			t.Fatalf("seed: %+v %v", d.Result, err)
+		}
+		if d.Result.Detail != summary {
+			t.Fatalf("the stored fact must keep its raw detail: %q", d.Result.Detail)
+		}
+		it, err := s.Item(ctx, pr.Name, j.Issue.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if it.Result == nil {
+			t.Fatal("the item must expose the fact")
+		}
+		if strings.Contains(it.Result.Detail, "ghp_") || strings.ContainsAny(it.Result.Detail, "\n") ||
+			!strings.Contains(it.Result.Detail, "[redacted]") || !strings.Contains(it.Result.Detail, "第二行原因") {
+			t.Fatalf("the exposed detail must be redacted and single-line: %q", it.Result.Detail)
+		}
+	})
+	t.Run("legacy prefixed detail", func(t *testing.T) {
+		s, _, pr, _ := setup(t, false)
+		ctx := t.Context()
+		j, _ := ready(t, s)
+		if err := s.Finish(ctx, j.Claim, p.Result{Status: "failed", Summary: "boom"}); err != nil {
+			t.Fatal(err)
+		}
+		d, err := readDecision(ctx, pr, j.Issue.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.Result = nil
+		d.Detail = "failed: " + summary
+		if err := d.save(ctx, pr, j.Issue.ID); err != nil {
+			t.Fatal(err)
+		}
+		it, err := s.Item(ctx, pr.Name, j.Issue.ID)
+		if err != nil || it.Result == nil {
+			t.Fatalf("legacy item: %+v %v", it.Result, err)
+		}
+		if strings.Contains(it.Result.Detail, "ghp_") || strings.ContainsAny(it.Result.Detail, "\n") ||
+			!strings.Contains(it.Result.Detail, "[redacted]") {
+			t.Fatalf("the legacy detail must be redacted too: %q", it.Result.Detail)
+		}
+	})
+}
+
+// Proposal.Waiting is bound to the round that armed it: a later finish
+// that ends elsewhere clears the flag, and a withdrawn round clears it
+// too — the next needs_input hold can never inherit the previous ask's
+// identity or question (#876 round 2 N3).
+func TestProposalWaitingClearsOnReplacementAndWithdrawal(t *testing.T) {
+	t.Parallel()
+	seedArmed := func(t *testing.T) (*Server, *fixture, p.Project, p.Job) {
+		t.Helper()
+		s, f, pr, _ := setup(t, false)
+		ctx := t.Context()
+		j, _ := ready(t, s)
+		if err := s.started(j.Claim); err != nil {
+			t.Fatal(err)
+		}
+		propose(t, s, j.Claim, j.Digest, "work", "new body")
+		d, err := readDecision(ctx, pr, j.Issue.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.Proposal.Question, d.Proposal.Waiting = "ask-1", true
+		if err := d.save(ctx, pr, j.Issue.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.leadComment(ctx, j.Claim, p.Comment{Role: "lead", RequestID: "ask-1", Text: "请确认正文修改？", NeedsInput: true}); err != nil {
+			t.Fatal(err)
+		}
+		cs, _ := f.Comments(ctx, j.Issue.ID)
+		if err := s.Finish(ctx, j.Claim, p.Result{Status: "needs_input", Summary: "请确认正文修改",
+			FeedbackDigest: p.FeedbackDigest(p.Transcript(cs))}); err != nil {
+			t.Fatal(err)
+		}
+		d, err = readDecision(ctx, pr, j.Issue.ID)
+		if err != nil || d.Result == nil || d.Result.WaitID != "ask-1" || !d.Proposal.Waiting {
+			t.Fatalf("the ask must be armed first: %+v waiting=%v %v", d.Result, d.Proposal.Waiting, err)
+		}
+		return s, f, pr, j
+	}
+	t.Run("later finish on another ask clears the flag", func(t *testing.T) {
+		// The second round ends on a fresh Lead question while the previous
+		// round's proposal ask is still flagged waiting — the reviewer's
+		// probe: without the fix the new fact is hijacked by ask-1.
+		s, f, pr, j := currentQuestionTestSetup(t)
+		ctx := t.Context()
+		d, err := readDecision(ctx, pr, j.Issue.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.Proposal = &proposal{Title: "old", Body: "old body", Base: j.Digest, ID: "prop-1", Question: "ask-1", Waiting: true, At: time.Now().UTC()}
+		if err := d.save(ctx, pr, j.Issue.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.leadComment(ctx, j.Claim, p.Comment{Role: "lead", RequestID: "ask-2", Text: "改用预发布环境吗？", NeedsInput: true}); err != nil {
+			t.Fatal(err)
+		}
+		cs, _ := f.Comments(ctx, j.Issue.ID)
+		if err := s.Finish(ctx, j.Claim, p.Result{Status: "needs_input", Summary: "等待环境确认",
+			FeedbackDigest: p.FeedbackDigest(p.Transcript(cs))}); err != nil {
+			t.Fatal(err)
+		}
+		d, err = readDecision(ctx, pr, j.Issue.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.Proposal.Waiting {
+			t.Fatal("the replaced round must clear the proposal's waiting flag")
+		}
+		if d.Result == nil || d.Result.WaitID != "ask-2" || d.Result.Question != "改用预发布环境吗？" {
+			t.Fatalf("the new ask's identity must bind: %+v", d.Result)
+		}
+		it, err := s.Item(ctx, pr.Name, j.Issue.ID)
+		if err != nil || it.Result == nil || it.Result.WaitID != "ask-2" || it.Result.Question != "改用预发布环境吗？" {
+			t.Fatalf("the stale ask-1 identity must not surface: %+v %v", it.Result, err)
+		}
+	})
+	t.Run("later failed finish clears the flag", func(t *testing.T) {
+		s, _, pr, j := currentQuestionTestSetup(t)
+		ctx := t.Context()
+		d, err := readDecision(ctx, pr, j.Issue.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.Proposal = &proposal{Title: "old", Body: "old body", Base: j.Digest, ID: "prop-1", Question: "ask-1", Waiting: true, At: time.Now().UTC()}
+		if err := d.save(ctx, pr, j.Issue.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.leadComment(ctx, j.Claim, p.Comment{Role: "lead", RequestID: "ask-2", Text: "改用预发布环境吗？", NeedsInput: true}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Finish(ctx, j.Claim, p.Result{Status: "failed", Summary: "构建失败"}); err != nil {
+			t.Fatal(err)
+		}
+		d, err = readDecision(ctx, pr, j.Issue.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.Proposal.Waiting {
+			t.Fatal("a failed finish rewrote the hold off the ask and must clear the waiting flag")
+		}
+		// The stale ask identity no longer authorizes an action either.
+		if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "reply", Text: "answer",
+			Source: "web", ExpectedWaitID: wsp("ask-1")}); err == nil || !strings.Contains(err.Error(), "待答复") {
+			t.Fatalf("the cleared ask must not authorize a bound action: %v", err)
+		}
+	})
+	t.Run("withdrawn round clears the flag", func(t *testing.T) {
+		s, f, pr, j := seedArmed(t)
+		ctx := t.Context()
+		if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "reply",
+			Text: "换个做法", Source: "web"}); err != nil {
+			t.Fatal(err)
+		}
+		d, err := readDecision(ctx, pr, j.Issue.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.Proposal == nil || d.Proposal.Waiting {
+			t.Fatalf("the withdrawn round must clear the waiting flag: %+v", d.Proposal)
+		}
+		if d.Result != nil || d.Hold != "" {
+			t.Fatalf("the withdrawal must clear the hold and its fact: hold=%s result=%+v", d.Hold, d.Result)
+		}
+		if len(f.comments[j.Issue.ID]) != 2 {
+			t.Fatalf("the withdrawal reply must land once: %+v", f.comments[j.Issue.ID])
 		}
 	})
 }

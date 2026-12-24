@@ -92,6 +92,7 @@ func itemResult(d *decision) *p.ResultFact {
 			return nil
 		}
 		f := *d.Result
+		f.Detail = p.Diagnostic(f.Detail)
 		if f.Kind == p.ResultNeedsInput {
 			if f.WaitID == "" || f.WaitID != resultWaitID(d) {
 				f.WaitID = ""
@@ -108,7 +109,7 @@ func itemResult(d *decision) *p.ResultFact {
 	for _, k := range []p.ResultKind{p.ResultFailed, p.ResultNeedsInput, p.ResultNoChanges} {
 		prefix := string(k) + ": "
 		if rest, ok := strings.CutPrefix(d.Detail, prefix); ok {
-			f := &p.ResultFact{Kind: k, Detail: rest}
+			f := &p.ResultFact{Kind: k, Detail: p.Diagnostic(rest)}
 			if k == p.ResultNeedsInput {
 				f.WaitID = proposalWaitID(d)
 			}

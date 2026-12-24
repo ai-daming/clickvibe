@@ -316,11 +316,21 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 			return errors.New("unknown execution result")
 		}
 		if r.Status == "needs_input" && d.Proposal != nil && d.Proposal.Status == "" && d.Proposal.Question != "" {
-			// The run is ending on the ask that carried the proposal: the
-			// needs_input hold now waits on that proposal, so deciding it
-			// later releases exactly this wait.
-			if _, started, question := s.ownership(pr.Name, i.ID); started && question == d.Proposal.Question {
-				d.Proposal.Waiting = true
+			// The waiting flag is bound to the hold this finish wrote. When
+			// the run verifiably ended on a concrete ask, the flag follows it
+			// exactly — armed only on the ask carrying the proposal, cleared
+			// on a replaced ask, so the next fact never inherits the old
+			// identity or question (#876 round 2). An unverifiable end keeps
+			// a previously armed flag so legacy records stay working.
+			if _, started, question := s.ownership(pr.Name, i.ID); started && question != "" {
+				d.Proposal.Waiting = question == d.Proposal.Question
+			}
+		} else if d.Proposal != nil && d.Proposal.Status == "" {
+			// A failed or no-change finish rewrote the hold off the ask too;
+			// the flag only survives when no other ask verifiably owns the
+			// wait this finish ended on.
+			if _, started, question := s.ownership(pr.Name, i.ID); started && question != "" && question != d.Proposal.Question {
+				d.Proposal.Waiting = false
 			}
 		}
 		d.Hold = "needs_input"
