@@ -12,7 +12,9 @@ import (
 
 const roleIsolationScript = `#!/bin/sh
 set -eu
-for d in "." "$TMPDIR" "$CV_ARTIFACT_DIR" "$GOCACHE"; do
+for d in "." "$TMPDIR" "$CV_ARTIFACT_DIR" "$GOCACHE" "$GOMODCACHE" "$npm_config_cache" "$PIP_CACHE_DIR" "$PLAYWRIGHT_BROWSERS_PATH"; do
+  test -n "$d"
+  mkdir -p "$d"
   printf x > "$d/.probe-$$"
   rm -f "$d/.probe-$$"
 done
@@ -28,7 +30,20 @@ func roleIsolationQuote(s string) string {
 }
 
 func TestRoleFilesystemIsolation(t *testing.T) {
-	t.Parallel()
+	t.Run("fallback", func(t *testing.T) {
+		testRoleFilesystemIsolation(t, "")
+	})
+	t.Run("shared_tool_cache", func(t *testing.T) {
+		t.Setenv("GOCACHE", "")
+		t.Setenv("GOMODCACHE", "")
+		t.Setenv("npm_config_cache", "")
+		t.Setenv("PIP_CACHE_DIR", "")
+		t.Setenv("PLAYWRIGHT_BROWSERS_PATH", "")
+		testRoleFilesystemIsolation(t, filepath.Join(t.TempDir(), "go-build"))
+	})
+}
+
+func testRoleFilesystemIsolation(t *testing.T, cachePath string) {
 	must := func(err error) {
 		if err != nil {
 			t.Fatal(err)
@@ -39,7 +54,9 @@ func TestRoleFilesystemIsolation(t *testing.T) {
 	tm := &team{
 		inbox: map[string][]msg{},
 		repo:  repo, dir: t.TempDir(), base: headSHA(t, repo), branch: "clickvibe/isolated", job: baseJob(repo), sink: &memSink{repo: repo}, members: map[string]*member{},
+		cachePath: cachePath,
 	}
+	defer tm.releaseCacheLease()
 	defer tm.cleanup(context.Background())
 	roles := []struct{ id, role string }{{"lead", "lead"}, {"worker", "worker"}, {"review", "reviewer"}}
 	members := make([]*member, 0, len(roles))

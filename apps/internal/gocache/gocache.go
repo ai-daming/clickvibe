@@ -57,11 +57,28 @@ const (
 	defaultSubdirRel  = ".local/clickvibe/cache/go-build"
 )
 
-// Layout is a resolved build cache: its absolute path and whether this
-// installation manages it.
+// Layout is a resolved cache: its absolute path, whether this
+// installation manages it, and optional ownership marker overrides (empty
+// fields keep the Go build cache defaults).
 type Layout struct {
-	Path    string
-	Managed bool
+	Path          string
+	Managed       bool
+	marker        string
+	markerContent string
+}
+
+func (l Layout) markerName() string {
+	if l.marker != "" {
+		return l.marker
+	}
+	return Marker
+}
+
+func (l Layout) markerBody() string {
+	if l.markerContent != "" {
+		return l.markerContent
+	}
+	return markerContent
 }
 
 // Options carries the retention and capacity parameters; zero fields keep
@@ -182,31 +199,35 @@ func (l Layout) owned() error {
 		return err
 	}
 	if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("go build cache %s is not a real directory", l.Path)
+		return fmt.Errorf("cache %s is not a real directory", l.Path)
 	}
 	root, err := os.OpenRoot(l.Path)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	return ownedMarker(root, l.Path)
+	return ownedMarkerFor(root, l.Path, l.markerName(), l.markerBody())
 }
 
 // ownedMarker validates the ownership marker through one already-open
 // root: the marker must be a regular, singly linked file carrying exactly
 // the expected content, reached without traversing any symlink.
 func ownedMarker(root *os.Root, path string) error {
+	return ownedMarkerFor(root, path, Marker, markerContent)
+}
+
+func ownedMarkerFor(root *os.Root, path, marker, expected string) error {
 	// The marker is validated before it is ever opened: os.Root follows
 	// internal symlinks and a FIFO open would block, so the name is
 	// Lstat'ed first and any link or special file is refused outright.
-	fi, err := root.Lstat(Marker)
+	fi, err := root.Lstat(marker)
 	if err != nil {
 		return err // includes ErrNotExist: ownership unknown
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return fmt.Errorf("go build cache %s holds a non-regular ownership marker", path)
+		return fmt.Errorf("cache %s holds a non-regular ownership marker", path)
 	}
-	f, err := root.Open(Marker)
+	f, err := root.Open(marker)
 	if err != nil {
 		return err
 	}
@@ -216,21 +237,21 @@ func ownedMarker(root *os.Root, path string) error {
 		return err
 	}
 	if !fi.Mode().IsRegular() {
-		return fmt.Errorf("go build cache %s holds a non-regular ownership marker", path)
+		return fmt.Errorf("cache %s holds a non-regular ownership marker", path)
 	}
 	single, err := singleLink(f, fi)
 	if err != nil {
 		return err
 	}
 	if !single {
-		return fmt.Errorf("go build cache %s holds a %w", path, errHardLinkedMarker)
+		return fmt.Errorf("cache %s holds a %w", path, errHardLinkedMarker)
 	}
-	b, err := io.ReadAll(io.LimitReader(f, int64(len(markerContent))+1))
+	b, err := io.ReadAll(io.LimitReader(f, int64(len(expected))+1))
 	if err != nil {
 		return err
 	}
-	if string(b) != markerContent {
-		return fmt.Errorf("go build cache %s holds a foreign ownership marker", path)
+	if string(b) != expected {
+		return fmt.Errorf("cache %s holds a foreign ownership marker", path)
 	}
 	return nil
 }
@@ -296,7 +317,7 @@ func (l Layout) Ensure() error {
 			return rerr
 		}
 		defer root.Close()
-		return publishMarker(root, l.Path)
+		return publishMarkerFor(root, l.Path, l.markerName(), l.markerBody())
 	default:
 		return ownErr
 	}
@@ -330,29 +351,37 @@ const markerTempPrefix = Marker + ".publish-"
 // file is always removed again; on the rename path it is already gone by
 // then.
 func publishMarker(root *os.Root, path string) error {
-	return publishMarkerWith(root, path, func(staging, marker string) error {
-		return installNoReplace(root, staging, marker)
+	return publishMarkerFor(root, path, Marker, markerContent)
+}
+
+func publishMarkerFor(root *os.Root, path, marker, content string) error {
+	return publishMarkerForWith(root, path, marker, content, func(staging, target string) error {
+		return installNoReplace(root, staging, target)
 	})
 }
 
 func publishMarkerWith(root *os.Root, path string, install func(oldname, newname string) error) error {
-	staging, err := stageMarkerContent(root, path)
+	return publishMarkerForWith(root, path, Marker, markerContent, install)
+}
+
+func publishMarkerForWith(root *os.Root, path, marker, content string, install func(oldname, newname string) error) error {
+	staging, err := stageMarkerContentFor(root, path, marker, content)
 	if err != nil {
 		return err
 	}
 	defer root.Remove(staging) // on the link path this drops the marker back to one link
 	for attempt := 0; ; attempt++ {
-		err := install(staging, Marker)
+		err := install(staging, marker)
 		if err == nil {
 			return nil
 		}
 		if !errors.Is(err, fs.ErrExist) {
-			return fmt.Errorf("mark go build cache %s: %w", path, err)
+			return fmt.Errorf("mark cache %s: %w", path, err)
 		}
 		// Marker already exists: adopt only a verified, exactly matching
 		// marker; a transient extra link from a peer publisher's own
 		// staging is retried briefly, any persistent anomaly is refused.
-		switch verr := verifyMarkerForAdoption(root, path); {
+		switch verr := verifyMarkerForAdoptionFor(root, path, marker, content); {
 		case verr == nil:
 			return nil
 		case errors.Is(verr, fs.ErrNotExist) && attempt < 10:
@@ -360,7 +389,7 @@ func publishMarkerWith(root *os.Root, path string, install func(oldname, newname
 			// peer's staging lifecycle): try the link once more.
 			time.Sleep(5 * time.Millisecond)
 		default:
-			return fmt.Errorf("mark go build cache %s: %w", path, verr)
+			return fmt.Errorf("mark cache %s: %w", path, verr)
 		}
 	}
 }
@@ -368,23 +397,27 @@ func publishMarkerWith(root *os.Root, path string, install func(oldname, newname
 // stageMarkerContent writes the exact marker payload to a staging file
 // this publisher exclusively created and returns its name.
 func stageMarkerContent(root *os.Root, path string) (string, error) {
+	return stageMarkerContentFor(root, path, Marker, markerContent)
+}
+
+func stageMarkerContentFor(root *os.Root, path, marker, content string) (string, error) {
 	var raw [8]byte
 	if _, err := rand.Read(raw[:]); err != nil {
-		return "", fmt.Errorf("mark go build cache %s: %w", path, err)
+		return "", fmt.Errorf("mark cache %s: %w", path, err)
 	}
-	staging := markerTempPrefix + hex.EncodeToString(raw[:])
+	staging := marker + ".publish-" + hex.EncodeToString(raw[:])
 	f, err := root.OpenFile(staging, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return "", fmt.Errorf("mark go build cache %s: %w", path, err)
+		return "", fmt.Errorf("mark cache %s: %w", path, err)
 	}
-	if _, err = f.Write([]byte(markerContent)); err != nil {
+	if _, err = f.Write([]byte(content)); err != nil {
 		f.Close()
 		_ = root.Remove(staging)
-		return "", fmt.Errorf("mark go build cache %s: %w", path, err)
+		return "", fmt.Errorf("mark cache %s: %w", path, err)
 	}
 	if err = f.Close(); err != nil {
 		_ = root.Remove(staging)
-		return "", fmt.Errorf("mark go build cache %s: %w", path, err)
+		return "", fmt.Errorf("mark cache %s: %w", path, err)
 	}
 	return staging, nil
 }
@@ -396,10 +429,10 @@ func stageMarkerContent(root *os.Root, path string) (string, error) {
 // that transient state must not fail an adopting peer. Any state that
 // persists past the grace period — a genuine hard link, foreign content,
 // a wrong shape — is returned as-is.
-func verifyMarkerForAdoption(root *os.Root, path string) error {
+func verifyMarkerForAdoptionFor(root *os.Root, path, marker, expected string) error {
 	var last error
 	for i := 0; i < 25; i++ {
-		last = ownedMarker(root, path)
+		last = ownedMarkerFor(root, path, marker, expected)
 		if last == nil || !errors.Is(last, errHardLinkedMarker) {
 			return last
 		}

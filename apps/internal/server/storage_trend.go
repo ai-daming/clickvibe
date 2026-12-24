@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	"github.com/ai-daming/clickvibe/apps/internal/node"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -93,7 +94,7 @@ func (s *Server) storageSummaryLocked(now time.Time) storageSummary {
 			}
 		}
 		for _, e := range rep.Entries {
-			if e.Kind != p.StorageGoBuildCache {
+			if e.Kind != p.StorageGoBuildCache && e.Kind != p.StorageToolCache {
 				continue
 			}
 			key := e.CacheID
@@ -107,27 +108,35 @@ func (s *Server) storageSummaryLocked(now time.Time) storageSummary {
 				// metering still measures it — the max real measurement
 				// across the reports sharing the cache id.
 				countedKeys[key] = true
-				if e.State == p.StorageMeasured {
+				switch {
+				case e.State == p.StorageMeasured:
 					if e.Bytes > cacheBytes[key] {
 						cacheBytes[key] = e.Bytes
 					}
 					cacheMeasured = true
-				} else {
+				case e.Kind == p.StorageToolCache && e.State == p.StorageMissing:
+					// The sibling tool cache is created lazily on first
+					// use: an absent directory holds zero bytes and does
+					// not make measured totals estimated.
+				default:
 					cacheUnmeasured = true
 				}
 				continue
 			}
-			if local != nil && local.cacheContained && e.CacheID == local.cacheID {
+			if local != nil && ((local.cacheContained && e.CacheID == local.cacheID) || (local.toolCacheContained && e.CacheID == local.toolCacheID)) {
 				continue // already inside the server's own measured scope
 			}
-			// Only a measured entry carries countable bytes; unknown,
-			// missing or estimated caches are facts, never measured sizes.
-			if e.State == p.StorageMeasured {
+			// Only a measured entry carries countable bytes; unknown or
+			// estimated caches keep totals honest, while a not-yet-created
+			// sibling tool cache is an optional zero-byte fact.
+			switch {
+			case e.State == p.StorageMeasured:
 				if e.Bytes > cacheBytes[key] {
 					cacheBytes[key] = e.Bytes
 				}
 				cacheMeasured = true
-			} else {
+			case e.Kind == p.StorageToolCache && e.State == p.StorageMissing:
+			default:
 				cacheUnmeasured = true
 			}
 		}
@@ -208,8 +217,12 @@ func (s *Server) localRunnerScopeLocked() *localRunnerScope {
 	}
 	lr := &localRunnerScope{id: node.RunnerID(cfg.Runtime)}
 	if cache := cfg.GoBuildCache; cache != "" && filepath.IsAbs(cache) {
+		roots := s.storageRoots(s.storageInstallDir)
 		lr.cacheID = node.RunnerID(cache)
-		lr.cacheContained = containedIn(cache, s.storageRoots(s.storageInstallDir))
+		lr.cacheContained = containedIn(cache, roots)
+		tools := gocache.ToolCacheRoot(cache)
+		lr.toolCacheID = node.RunnerID(tools)
+		lr.toolCacheContained = containedIn(tools, roots)
 	}
 	lr.runtimeContained = containedIn(cfg.Runtime, s.storageRoots(s.storageInstallDir))
 	s.localRunner = lr
@@ -219,10 +232,12 @@ func (s *Server) localRunnerScopeLocked() *localRunnerScope {
 // localRunnerScope is the anonymous identity of a runner configured on
 // this install; the paths it was derived from never reach any view.
 type localRunnerScope struct {
-	id               string
-	cacheID          string
-	runtimeContained bool
-	cacheContained   bool
+	id                 string
+	cacheID            string
+	toolCacheID        string
+	runtimeContained   bool
+	cacheContained     bool
+	toolCacheContained bool
 }
 
 func containedIn(path string, roots []storageRootFact) bool {

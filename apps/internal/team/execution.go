@@ -146,14 +146,18 @@ func (t *team) cacheFallback(err error) (string, error) {
 	return t.prepareCache(filepath.Join(t.dir, "gocache"))
 }
 
-// releaseCacheLease drops the shared lease at the end of the run, so the
-// runner's trim can proceed once no team is alive.
+// releaseCacheLease drops the shared cache leases at the end of the run,
+// so the runner's trim can proceed once no team is alive.
 func (t *team) releaseCacheLease() {
 	t.cacheMu.Lock()
 	defer t.cacheMu.Unlock()
 	if t.cacheLease != nil {
 		t.cacheLease.Close()
 		t.cacheLease = nil
+	}
+	if t.toolCacheLease != nil {
+		t.toolCacheLease.Close()
+		t.toolCacheLease = nil
 	}
 }
 

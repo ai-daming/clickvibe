@@ -64,6 +64,7 @@ func (s *Server) ingestStorage(rep p.StorageReport) error {
 		return errors.New("too many entries")
 	}
 	seenCache := false
+	seenToolCache := false
 	for i, e := range rep.Entries {
 		switch e.Kind {
 		case p.StorageWorkspace, p.StorageTeamDiagnostics, p.StorageRuntimeOther, p.StorageGitCache:
@@ -72,6 +73,11 @@ func (s *Server) ingestStorage(rep p.StorageReport) error {
 				return errors.New("duplicate build cache entry")
 			}
 			seenCache = true
+		case p.StorageToolCache:
+			if seenToolCache {
+				return errors.New("duplicate tool cache entry")
+			}
+			seenToolCache = true
 		default:
 			return errors.New("unknown entry kind")
 		}
@@ -159,6 +165,8 @@ func storageLabelOK(kind, label string) bool {
 		return storageWorkspaceLabelPattern.MatchString(label)
 	case p.StorageGoBuildCache:
 		return label == storageCacheLabel
+	case p.StorageToolCache:
+		return label == p.StorageToolCacheLabel
 	case p.StorageRuntimeOther:
 		return label == storageRuntimeOtherLabel
 	case p.StorageGitCache:
