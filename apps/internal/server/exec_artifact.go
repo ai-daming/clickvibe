@@ -152,7 +152,7 @@ func (s *Server) acceptExecArtifact(ctx context.Context, claim, adir, kind, dige
 	}
 	// Serialize with retention and event acknowledgement. Never hold the
 	// lease mutex while receiving bytes or compressing/verifying content.
-	ref, err := acquireReflock(adir, syscall.LOCK_EX|syscall.LOCK_NB)
+	ref, err := acquireReflock(adir, true)
 	if err != nil {
 		return err
 	}

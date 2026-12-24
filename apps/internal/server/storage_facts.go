@@ -11,20 +11,21 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/fileopen"
 )
 
 // readFactFile reads one bounded fact file only if every parent
 // component is a real directory (never a symlink) and the file itself is
-// a plain regular file opened with O_NOFOLLOW and O_NONBLOCK. A planted
+// a plain regular file opened without following a final link. A planted
 // FIFO, directory or symlink — anywhere on the path — can neither block
 // the read nor redirect it, and the read stops at the size bound.
 func readFactFile(path string) ([]byte, bool) {
 	if !plainDirChain(filepath.Dir(path)) {
 		return nil, false
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := fileopen.ReadNoFollow(path)
 	if err != nil {
 		return nil, false
 	}

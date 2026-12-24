@@ -15,13 +15,13 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -239,14 +239,21 @@ func walkMeasured(root string, seen map[[2]uint64]bool) (int64, error) {
 			}
 			return nil
 		}
-		dev, ino, ok := inodeOf(info)
-		if ok {
-			key := [2]uint64{dev, ino}
-			if seen[key] {
-				return nil // hard link: already counted at its first site
+		dev, ino, ok := inodeKeyOf(path, info)
+		if !ok {
+			// The identity cannot be verified on this platform: the file
+			// is never counted as an independent file. The recorded
+			// failure degrades the whole directory to unknown.
+			if walkErr == nil {
+				walkErr = fmt.Errorf("file identity unavailable: %s", path)
 			}
-			seen[key] = true
+			return nil
 		}
+		key := [2]uint64{dev, ino}
+		if seen[key] {
+			return nil // hard link: already counted at its first site
+		}
+		seen[key] = true
 		total += info.Size()
 		return nil
 	})
@@ -254,16 +261,6 @@ func walkMeasured(root string, seen map[[2]uint64]bool) (int64, error) {
 		walkErr = err
 	}
 	return total, walkErr
-}
-
-// inodeOf extracts the device and inode of a file on the supported
-// platforms (macOS and Linux both expose syscall.Stat_t).
-func inodeOf(info fs.FileInfo) (uint64, uint64, bool) {
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return 0, 0, false
-	}
-	return uint64(st.Dev), uint64(st.Ino), true
 }
 
 // RunStorageCollector collects the install scope on its own cadence
