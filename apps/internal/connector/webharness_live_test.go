@@ -35,6 +35,7 @@ func TestWebHarnessLive(t *testing.T) {
 	script := writeScript(t, "harness-draft.sh", `set -eu
 cat >/dev/null
 n=$(cat "$DATA_DIR/draftcount" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$DATA_DIR/draftcount"
+curl --noproxy '*' -fsS -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_prepare_issue","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 22
 curl --noproxy '*' -fsS -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_draft","arguments":{"title":"需求草稿 第'"$n"'版","body":"## Problem & Evidence\n- 第'"$n"'版草稿正文\n\n## Goal\n- 验证版本区分与引用\n\n## Non-goals\n- 无\n\n## Acceptance Criteria\n- [ ] 两版内容可区分\n\n## Dependencies\n- None\n\nArchitecture impact: none"}}}' "$CLICKVIBE_MCP" >/dev/null
 echo 草稿已交给你确认。
 `)

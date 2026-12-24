@@ -33,6 +33,7 @@ case "$CLICKVIBE_TOOLS" in
  *)
    case "$prompt" in
      *先别做*|*核验故障*|*按这个方案开始吧*)
+       call cv_prepare_issue '{}' >/dev/null
        call cv_create_issue '`+draftJSON+`' >/dev/null
        echo "已创建 #fake";;
      *) echo 'private-history：我建议复用现有组件。';;

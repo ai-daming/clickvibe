@@ -139,19 +139,22 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	if !slices.Contains(projects, q.Project) {
 		return result, errors.New("project unavailable")
 	}
-	items, err := desk.Items(ctx, q.Project)
-	if err != nil {
-		return result, err
-	}
 	if q.Confirm {
 		result.Draft = q.Pending
+		items, err := desk.Items(ctx, q.Project)
+		if err != nil {
+			return result, err
+		}
 		err = m.confirm(ctx, desk, q, items, &result)
 		return result, err
 	}
 	last := len(q.Messages) - 1
 	cur := q.Messages[last]
-	actions := &chatActions{pending: q.Pending, authorized: q.Start}
-	prompt := buildPrompt(q.Project, items, q.Messages[:last], cur.Text, cur.Attachments, issueContract) + actions.context()
+	// Issue facts load on demand through cv_issues / cv_prepare_issue; a
+	// failing list read no longer ends the round. The access is fixed to
+	// the authenticated project and carries the round context.
+	actions := &chatActions{pending: q.Pending, authorized: q.Start, issues: newIssueAccess(ctx, q.Project, desk)}
+	prompt := buildDiscussPrompt(q.Project, q.Messages[:last], cur.Text, cur.Attachments) + actions.context()
 	media := &materialTurn{inputs: map[string]Attachment{}, limit: dialog.WebMaterialBytes, readFile: func(a Attachment) ([]byte, error) { return desk.Material(ctx, a.ID) }, transcriber: m.transcriber}
 	media.observe = func(a Attachment, b []byte) {
 		if m.capture != nil {
@@ -188,20 +191,48 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 		for _, dup := range q.Pending.Duplicates {
 			q.Ack = append(q.Ack, dup.ID)
 		}
-		items, err = desk.Items(ctx, q.Project)
+		items, err := desk.Items(ctx, q.Project)
 		if err == nil {
 			err = m.confirm(ctx, desk, q, items, &result)
 		}
 	case out.Title != "":
-		dups, e := validateDuplicates(items, out.Duplicates)
-		if e != nil {
-			return result, e
+		// Drafting requires this round's prepared contract snapshot; without
+		// it the model's duplicate judgment has no verified basis and the
+		// submission is blocked instead of written.
+		snap := (*preparedSnapshot)(nil)
+		if actions.issues != nil {
+			snap = actions.issues.snapshot()
 		}
-		result.Draft = &draft{Version: q.NextVersion, RequestID: rand.Text(), Title: strings.TrimSpace(out.Title), Body: strings.TrimSpace(out.Body), At: time.Now(), Duplicates: dups, IssueDigest: issueDigest(items)}
-		if out.Create && len(dups) == 0 {
-			items, err = desk.Items(ctx, q.Project)
+		if snap == nil {
+			return result, failStatus(422, "model", "模型未调用 cv_prepare_issue 获取契约与查重快照，已阻止提交")
+		}
+		items, err := desk.Items(ctx, q.Project)
+		if err != nil {
+			return result, err
+		}
+		d := &draft{Version: q.NextVersion, RequestID: rand.Text(), Title: strings.TrimSpace(out.Title), Body: strings.TrimSpace(out.Body), At: time.Now(), IssueDigest: snap.Digest}
+		if issueDigest(items) == snap.Digest {
+			dups, e := validateDuplicates(items, out.Duplicates)
+			if e != nil {
+				return result, e
+			}
+			d.Duplicates = dups
+		} else {
+			// A changed open set invalidates the model's comparison against
+			// the prepared snapshot; recheck against the live list before
+			// exposing or writing the draft.
+			if err := m.recheckStaleDuplicates(ctx, desk, q.Project, items, d, &result); err != nil {
+				return result, err
+			}
+			if result.Conflict != "" {
+				return result, nil
+			}
+		}
+		result.Draft = d
+		if out.Create && len(d.Duplicates) == 0 {
+			latest, err := desk.Items(ctx, q.Project)
 			if err == nil {
-				err = m.confirm(ctx, desk, q, items, &result)
+				err = m.confirm(ctx, desk, q, latest, &result)
 			}
 		}
 	case len(result.Files) == 0:
@@ -210,28 +241,45 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	return result, err
 }
 
+// recheckStaleDuplicates revalidates a draft's duplicate judgment when the
+// live open set no longer matches its recorded snapshot digest. A changed
+// open set invalidates the earlier comparison: an independent model check
+// identifies duplicates from the current list, and a list that keeps moving
+// yields Conflict "changed" without writing.
+func (m *modelRunner) recheckStaleDuplicates(ctx context.Context, desk *intakeapi.Client, project string, items []protocol.Item, d *draft, result *dialog.Response) error {
+	digest := issueDigest(items)
+	if digest == d.IssueDigest {
+		return nil
+	}
+	ids, err := m.recheckDuplicates(ctx, project, d.Title, d.Body, items)
+	if err != nil {
+		return err
+	}
+	latest, err := desk.Items(ctx, project)
+	if err != nil {
+		return err
+	}
+	if issueDigest(latest) != digest {
+		result.Conflict = "changed"
+		return nil
+	}
+	d.Duplicates, err = validateDuplicates(latest, ids)
+	if err != nil {
+		return err
+	}
+	d.IssueDigest = digest
+	return nil
+}
+
 // A changed open set invalidates the model's earlier comparison. Recheck
 // without write tools and ensure the snapshot is still current before create.
 func (m *modelRunner) confirm(ctx context.Context, desk *intakeapi.Client, q dialog.Request, items []protocol.Item, result *dialog.Response) error {
 	d := result.Draft
-	if digest := issueDigest(items); digest != d.IssueDigest {
-		ids, err := m.recheckDuplicates(ctx, q.Project, d.Title, d.Body, items)
-		if err != nil {
-			return err
-		}
-		latest, err := desk.Items(ctx, q.Project)
-		if err != nil {
-			return err
-		}
-		if issueDigest(latest) != digest {
-			result.Conflict = "changed"
-			return nil
-		}
-		d.Duplicates, err = validateDuplicates(latest, ids)
-		if err != nil {
-			return err
-		}
-		d.IssueDigest = digest
+	if err := m.recheckStaleDuplicates(ctx, desk, q.Project, items, d, result); err != nil {
+		return err
+	}
+	if result.Conflict != "" {
+		return nil
 	}
 	for _, dup := range d.Duplicates {
 		if !slices.Contains(q.Ack, dup.ID) {
