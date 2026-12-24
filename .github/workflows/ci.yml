@@ -11,6 +11,7 @@ on:
       - 'docs/issue-contract.md'
       - '.github/workflows/ci.yml'
       - 'scripts/sync-embedded-protocols.sh'
+      - 'scripts/go-test-shard.sh'
   pull_request:
     paths: *app_paths
 
@@ -19,7 +20,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  apps:
+  web-and-build:
+    name: Web, Vet, and Build
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -38,15 +40,91 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: apps/web/package-lock.json
+      - name: Check embedded issue contract
+        run: cmp ../docs/issue-contract.md internal/intake/issue-contract.md
       - name: Web console — install, unit-test, and build
         working-directory: apps/web
         run: |
           npm ci --no-fund --no-audit
           npm run test
           npm run build
-        # The Go checks compile the //go:embed package with the fresh dist.
-        # build.sh skips its frontend rebuild in CI (CV_SKIP_WEB_BUILD=1)
+        # The build step below compiles the //go:embed package with the fresh
+        # dist. build.sh skips its own frontend rebuild in CI (CV_SKIP_WEB_BUILD=1)
         # and embeds what this step produced.
+      - name: Vet and build
+        env:
+          CV_SKIP_WEB_BUILD: '1'
+        run: |
+          go vet ./...
+          ./build.sh
+
+  go-core:
+    name: Go Core & Host
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: apps/go.mod
+          cache: true
+          cache-dependency-path: apps/go.sum
+      - name: Test core packages with race detector
+        shell: bash
+        run: |
+          go list ./cmd/... ./internal/... \
+            | grep -vE '/internal/host|/internal/(server|team)$' \
+            | xargs -r go test -race -timeout 240s
+      - name: Test Host packages
+        if: ${{ !cancelled() }}
+        run: go test -timeout 240s ./internal/host/...
+
+  go-server:
+    name: Go Server (${{ matrix.shard }}/2)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    defaults:
+      run:
+        working-directory: apps
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: apps/go.mod
+          cache: true
+          cache-dependency-path: apps/go.sum
+      - name: Test Server with race detector
+        shell: bash
+        run: ../scripts/go-test-shard.sh ${{ matrix.shard }} 2 ./internal/server -race -timeout 10m
+
+  go-team:
+    name: Go Team (${{ matrix.shard }}/3)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+    defaults:
+      run:
+        working-directory: apps
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: apps/go.mod
+          cache: true
+          cache-dependency-path: apps/go.sum
       - name: Prepare Runner filesystem isolation
         run: |
           if [ ! -x /usr/bin/bwrap ]; then
@@ -54,36 +132,56 @@ jobs:
             sudo apt-get install -y --no-install-recommends bubblewrap
           fi
           /usr/bin/bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev -- /bin/true
-      - name: Check embedded issue contract
-        id: issue_contract
-        run: cmp ../docs/issue-contract.md internal/intake/issue-contract.md
-
-      # Keep the Server and Team package time budgets independent of other
-      # phases. Run each phase even when a previous check fails after setup.
-      - name: Vet and build
-        if: ${{ !cancelled() && steps.issue_contract.outcome == 'success' }}
-        env:
-          CV_SKIP_WEB_BUILD: '1'
-        run: |
-          go vet ./...
-          ./build.sh
-
-      - name: Test core packages with race detector
-        if: ${{ !cancelled() && steps.issue_contract.outcome == 'success' }}
-        shell: bash
-        run: |
-          go list ./cmd/... ./internal/... \
-            | grep -vE '/internal/host|/internal/(server|team)$' \
-            | xargs -r go test -race -timeout 240s
-
-      - name: Test Server with race detector
-        if: ${{ !cancelled() && steps.issue_contract.outcome == 'success' }}
-        run: go test -race -timeout 10m ./internal/server
-
       - name: Test Team with race detector
-        if: ${{ !cancelled() && steps.issue_contract.outcome == 'success' }}
-        run: go test -race -timeout 10m ./internal/team
+        shell: bash
+        run: ../scripts/go-test-shard.sh ${{ matrix.shard }} 3 ./internal/team -race -timeout 10m
 
-      - name: Test Host and integration
-        if: ${{ !cancelled() && steps.issue_contract.outcome == 'success' }}
-        run: go test -timeout 240s ./internal/host/... ./integration
+  go-integration:
+    name: Go Integration (${{ matrix.shard }}/3)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+    defaults:
+      run:
+        working-directory: apps
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: apps/go.mod
+          cache: true
+          cache-dependency-path: apps/go.sum
+      - name: Prepare Runner filesystem isolation
+        run: |
+          if [ ! -x /usr/bin/bwrap ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          /usr/bin/bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev -- /bin/true
+      - name: Test integration
+        shell: bash
+        run: ../scripts/go-test-shard.sh ${{ matrix.shard }} 3 ./integration -timeout 240s
+
+  apps:
+    name: apps
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [web-and-build, go-core, go-server, go-team, go-integration]
+    steps:
+      - name: Verify all CI jobs succeeded
+        run: |
+          for r in \
+            "${{ needs.web-and-build.result }}" \
+            "${{ needs.go-core.result }}" \
+            "${{ needs.go-server.result }}" \
+            "${{ needs.go-team.result }}" \
+            "${{ needs.go-integration.result }}"; do
+            if [ "$r" != "success" ]; then
+              echo "One or more required CI jobs did not succeed." >&2
+              exit 1
+            fi
+          done
