@@ -396,8 +396,10 @@ function ProjectDesk({
   const beginSelection = useCallback((id: string) => {
     loadingDetail.current = true
     selectedIdRef.current = id
-    setTeamDialog(null)
     if (displayedIdRef.current === id) return
+    // A refresh of the displayed selection keeps the open team dialog;
+    // only a real selection change closes it.
+    setTeamDialog(null)
     displayedIdRef.current = null
     setSelectedId(id)
     setConv(null)
