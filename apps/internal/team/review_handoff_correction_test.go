@@ -73,7 +73,7 @@ func TestHandoffBackgroundFixRefusalGuidance(t *testing.T) {
 // receipt, the reviewer's own history carries the refused arguments, and the
 // corrected handoff records exactly one accurate changes round.
 func TestReviewRefusalThenCorrectionRecordsOnce(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := reviewFlowFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Digest = "correction-digest-1"
@@ -136,7 +136,7 @@ func TestReviewRefusalThenCorrectionRecordsOnce(t *testing.T) {
 // publishes, the run fails naming the reviewer, and the Lead never sees a
 // conclusion note for the refused handoff.
 func TestReviewRefusalThenAbnormalEndRecordsNothing(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := reviewFlowFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Digest = "abnormal-digest-1"
@@ -177,7 +177,7 @@ if [ "$n" = 2 ]; then exit 9; fi`, []string{
 // issue version. The reviewer actually sits on that candidate, the checks
 // run on it, and the recorded round binds it.
 func TestReviewBriefBindsPostIntegrationCandidate(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := reviewFlowFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/real-candidate"
