@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { ArrowUpRight, Eye, Quote } from 'lucide-react'
+import { ArrowUpRight, Eye, Pin, Quote } from 'lucide-react'
 import type { BoardReadView, PostView } from '../../api/types'
 import OpsPostMarkdown from './OpsPostMarkdown'
 import PostPoster from './poster/PostPoster'
@@ -54,12 +54,16 @@ export default function BoardPostCard({
   reads,
   readsStatus,
   access,
+  onTogglePin,
+  pinPending = false,
 }: {
   post: PostView
   related: ReadonlyMap<string, PostView>
   reads?: BoardReadView[]
   readsStatus: ReadsStatus
   access: SourceAccess
+  onTogglePin?: (post: PostView) => void
+  pinPending?: boolean
 }) {
   const [open, setOpen] = useState(false)
   const previews = new Map(post.quote_previews?.map((quote) => [quote.id, quote]))
@@ -69,15 +73,31 @@ export default function BoardPostCard({
   const label = available
     ? `谁看过 · ${readsStatus === 'ready' ? '' : '已知'}阅读 ${list.length} 次`
     : readsStatus === 'error' ? '阅读记录加载失败' : '阅读统计加载中…'
+  const pinned = Boolean(post.pinned)
+  const quoteCount = post.quote_count ?? 0
 
   return (
-    <li className="min-w-0 rounded-lg border border-line bg-surfaceRaised p-3 sm:p-4">
+    <li className={`min-w-0 rounded-lg border bg-surfaceRaised p-3 sm:p-4 ${pinned ? 'border-accent/60' : 'border-line'}`}>
       <article>
-        <header className="mb-2 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs text-inkMuted">
-          <strong className="text-sm text-ink">{postAuthor(post)}</strong>
-          <span>{post.role || '未知角色'}</span>
-          <Source project={post.project} issue={post.issue} access={access} />
-          <time className="sm:ml-auto">{formatTime(post.time)}</time>
+        <header className="mb-2 space-y-1 text-xs text-inkMuted">
+          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            {pinned && (
+              <span className="inline-flex items-center gap-1 rounded bg-accent/10 px-1.5 py-0.5 font-medium text-accent">
+                <Pin aria-hidden="true" size={12} /> 精选
+              </span>
+            )}
+            <strong className="text-sm text-ink">{postAuthor(post)}</strong>
+            <span>{post.role || '未知角色'}</span>
+            <Source project={post.project} issue={post.issue} access={access} />
+            {quoteCount > 0 && <span>被引用 {quoteCount} 次</span>}
+            <time className="sm:ml-auto">{formatTime(post.time)}</time>
+          </div>
+          {post.id && (
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+              <span className="shrink-0">ID</span>
+              <code className="min-w-0 break-all font-mono text-[11px] text-inkMuted select-all">{post.id}</code>
+            </div>
+          )}
         </header>
         {post.text && <PostPoster post={post} />}
         {quotes.size > 0 && (
@@ -107,15 +127,29 @@ export default function BoardPostCard({
           </div>
         )}
         <div className="mt-3 border-t border-line pt-2">
-          <button
-            type="button"
-            disabled={!available}
-            aria-expanded={open && available}
-            onClick={() => setOpen((value) => !value)}
-            className="inline-flex items-center gap-1.5 text-sm font-medium text-accent hover:underline disabled:text-inkMuted"
-          >
-            <Eye aria-hidden="true" size={15} /> {label}
-          </button>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              disabled={!available}
+              aria-expanded={open && available}
+              onClick={() => setOpen((value) => !value)}
+              className="inline-flex items-center gap-1.5 text-sm font-medium text-accent hover:underline disabled:text-inkMuted"
+            >
+              <Eye aria-hidden="true" size={15} /> {label}
+            </button>
+            {onTogglePin && post.id && (
+              <button
+                type="button"
+                disabled={pinPending}
+                aria-pressed={pinned}
+                onClick={() => onTogglePin(post)}
+                className="cv-button inline-flex items-center gap-1 text-xs aria-pressed:border-accent aria-pressed:text-accent disabled:opacity-60"
+              >
+                <Pin aria-hidden="true" size={13} />
+                {pinPending ? '更新中…' : pinned ? '取消精选' : '精选置顶'}
+              </button>
+            )}
+          </div>
           {open && available && (
             <div className="mt-2 text-xs text-inkMuted">
               {list.length === 0 ? (

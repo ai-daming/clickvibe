@@ -8,7 +8,11 @@ import (
 )
 
 func sandboxArgv(argv []string, dir string, writable []string) ([]string, error) {
-	if _, err := sandboxPaths(argv, dir, writable); err != nil {
+	return sandboxArgvReadOnly(argv, dir, writable, false)
+}
+
+func sandboxArgvReadOnly(argv []string, dir string, writable []string, readOnlyDir bool) ([]string, error) {
+	if _, err := sandboxPathsReadOnly(argv, dir, writable, readOnlyDir); err != nil {
 		return nil, err
 	}
 	return nil, fmt.Errorf("sandbox unsupported on %s", runtime.GOOS)

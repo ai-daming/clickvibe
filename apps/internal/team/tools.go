@@ -52,8 +52,14 @@ func toolsForBound(role string, board, reply bool, mustObject string) []modeltoo
 				props[key] = map[string]any{"type": "integer"}
 			case "limit":
 				props[key] = map[string]any{"type": "integer", "minimum": 1, "maximum": protocol.BoardMaxLimit, "default": protocol.BoardDefaultLimit}
-			case "mine":
+			case "mine", "pinned":
 				props[key] = map[string]any{"type": "boolean"}
+			case "sort":
+				props[key] = map[string]any{
+					"type":        "string",
+					"enum":        []string{protocol.BoardSortNewest, protocol.BoardSortQuoted},
+					"description": "newest for strict chronological order; quoted for most-cited visible posts first (cannot be combined with before); omit for pinned posts first then newest",
+				}
 			case "quotes", "integrate", "options":
 				props[key] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 			case "commands":
@@ -100,8 +106,8 @@ func toolsForBound(role string, board, reply bool, mustObject string) []modeltoo
 	add("talk", "Send a private, free-form message to a teammate by ID (including lead and review). A Lead message can resume a worker's checkout. A message alone never delivers changes.", "to", "message")
 	add("inbox", "Read your new messages.")
 	if board {
-		readDesc := "Read public posts newest first across managed projects. Filter by query (text), project, issue or mine. Pass next_before as before with the same filters to continue. Posts include quoted excerpts."
-		readFields := []string{"query?", "project?", "issue?", "before?", "mine?", "limit?"}
+		readDesc := "Read public posts across managed projects (pinned posts first then newest by default), or fetch one post by exact id. Filter by query (text), project, issue, mine, or pinned. Use sort \"quoted\" to discover the most-cited visible posts (cannot be combined with before) or \"newest\" for strict chronological order. id cannot be combined with other filters except limit. Pass next_before as before with the same filters to continue. Posts include id, pinned, quote_count, and quoted excerpts."
+		readFields := []string{"id?", "query?", "project?", "issue?", "before?", "mine?", "sort?", "pinned?", "limit?"}
 		if role == "lead" {
 			readDesc += " Use worker for a stable Worker profile ID in this project. Omit mine when using worker."
 			readFields = append(readFields, "worker?")
@@ -161,6 +167,8 @@ type toolSession struct {
 	reply         bool
 	reviewReply   bool
 	idleBoard     bool
+	readOnlyDir   bool
+	boardVisit    *idleBoardRecord
 	mb            *sessionMailbox // ordered claim window over the member's inbox (#735)
 	initial       []msg           // batches this session's model actually saw; received-logged at CLI start
 	mu            sync.Mutex
@@ -503,7 +511,9 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 			history = strings.TrimSuffix(history, s.inboxSuffix)
 		}
 	}
-	t.rememberCurrent(m, s.gen, name+" → "+history)
+	if !s.idleBoard {
+		t.rememberCurrent(m, s.gen, name+" → "+history)
+	}
 	if err == nil {
 		s.used = true
 	}
@@ -737,7 +747,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		var err error
 		resumed := false
 		if s.reply {
-			err = t.queueMessage(s.ctx, m.id, op.To, op.Message)
+			err = t.queueMessage(s.logContext(), m.id, op.To, op.Message)
 		} else {
 			resumed, err = t.deliver(s.ctx, m.id, op.To, op.Message)
 		}
@@ -760,6 +770,9 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		}
 		if op.To == "lead" {
 			s.answeredLead = true
+		}
+		if s.idleBoard && s.boardVisit != nil {
+			s.boardVisit.recordTalk(op.To)
 		}
 		return "Message sent.", nil
 	case "comment":

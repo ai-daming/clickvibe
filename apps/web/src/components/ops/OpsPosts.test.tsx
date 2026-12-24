@@ -1091,4 +1091,119 @@ describe('OpsPosts', () => {
     expect(cards[1].textContent).toContain('[未闭合链接')
     expect(screen.queryByRole('alert')).toBeNull()
   })
+
+  it('displays each post ID clearly in the card header without affecting poster body or metadata', async () => {
+    const longId = 'a1b2c3d4'.repeat(8)
+    vi.stubGlobal(
+      'fetch',
+      routeByPath({
+        '/api/posts': {
+          posts: [
+            makePost({ id: longId, text: '第一条正文' }),
+            makePost({ id: 'short-id-2', text: '第二条正文', author_display: '另一位' }),
+          ],
+        } satisfies PostsResponse,
+        '/api/board-reads': { reads: [] },
+      }),
+    )
+    render(<OpsPosts {...props()} />)
+
+    const firstId = await screen.findByText(longId)
+    expect(firstId.tagName).toBe('CODE')
+    expect(firstId.className).toContain('break-all')
+    expect(firstId.className).toContain('select-all')
+    expect(screen.getByText('short-id-2').tagName).toBe('CODE')
+    expect(screen.getByTestId(`poster-body-${longId}`).textContent).not.toContain(longId)
+    expect(screen.getByText('运维助手')).toBeVisible()
+    expect(screen.getByText('另一位')).toBeVisible()
+  })
+
+  it('displays pinned badge, quote count, toggles pin via POST /api/posts/pin, and filters pinned only', async () => {
+    const user = userEvent.setup()
+    const calls: Array<{ path: string; method?: string; body?: string }> = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string, init?: RequestInit) => {
+        calls.push({ path, method: init?.method, body: typeof init?.body === 'string' ? init.body : undefined })
+        if (path === '/api/posts/pin') {
+          const parsed = JSON.parse(String(init?.body)) as { id: string; pinned: boolean }
+          return jsonResponse({
+            post: makePost({
+              id: parsed.id,
+              text: parsed.id === 'p-old' ? '早期踩坑贴' : '最新留言',
+              time: parsed.id === 'p-old' ? '2025-01-01T00:00:00Z' : '2025-02-01T00:00:00Z',
+              pinned: parsed.pinned,
+              pinned_at: parsed.pinned ? '2025-03-01T00:00:00Z' : undefined,
+              quote_count: parsed.id === 'p-old' ? 3 : 0,
+            }),
+          })
+        }
+        if (path.startsWith('/api/board-reads')) return jsonResponse({ reads: [] })
+        return jsonResponse({
+          posts: [
+            makePost({ id: 'p-new', text: '最新留言', time: '2025-02-01T00:00:00Z' }),
+            makePost({ id: 'p-old', text: '早期踩坑贴', time: '2025-01-01T00:00:00Z', quote_count: 3 }),
+          ],
+        } satisfies PostsResponse)
+      }),
+    )
+    render(<OpsPosts {...props()} />)
+
+    await screen.findByText('早期踩坑贴')
+    expect(screen.getByText('被引用 3 次')).toBeInTheDocument()
+
+    // Filter to pinned only before pinning shows explicit empty state.
+    const filterBtn = screen.getByRole('button', { name: '仅精选' })
+    await user.click(filterBtn)
+    expect(screen.getByText('没有匹配的留言。')).toBeInTheDocument()
+    await user.click(filterBtn)
+
+    // Pin the older post and verify it sends POST /api/posts/pin and moves to the top.
+    const oldCard = screen.getByText('早期踩坑贴').closest('li')!
+    await user.click(within(oldCard).getByRole('button', { name: '精选置顶' }))
+
+    await waitFor(() => {
+      expect(calls.some((c) => c.path === '/api/posts/pin' && c.method === 'POST')).toBe(true)
+    })
+    expect(calls.find((c) => c.path === '/api/posts/pin')?.body).toBe(
+      JSON.stringify({ id: 'p-old', pinned: true }),
+    )
+    expect(await screen.findByText('精选')).toBeInTheDocument()
+    const items = screen.getAllByRole('article')
+    expect(items[0]).toHaveTextContent('早期踩坑贴')
+
+    // Filtering by 仅精选 keeps only the pinned card.
+    await user.click(filterBtn)
+    expect(screen.getAllByRole('article')).toHaveLength(1)
+    expect(screen.getByText('早期踩坑贴')).toBeInTheDocument()
+
+    // Unpinning clears the badge and empties the pinned-only view.
+    await user.click(screen.getByRole('button', { name: '取消精选' }))
+    await waitFor(() => expect(screen.queryByText('精选')).toBeNull())
+    expect(screen.getByText('没有匹配的留言。')).toBeInTheDocument()
+  })
+
+  it('surfaces a redacted error without flipping pin state when POST /api/posts/pin fails', async () => {
+    const user = userEvent.setup()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        if (path === '/api/posts/pin') return jsonResponse({ error: 'secret disk path' }, 500)
+        if (path.startsWith('/api/board-reads')) return jsonResponse({ reads: [] })
+        return jsonResponse({
+          posts: [makePost({ id: 'p1', text: '保持未精选', pinned: false })],
+        } satisfies PostsResponse)
+      }),
+    )
+    render(<OpsPosts {...props()} />)
+
+    const pinBtn = await screen.findByRole('button', { name: '精选置顶' })
+    await user.click(pinBtn)
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('精选状态更新失败')
+    expect(alert.textContent).not.toContain('secret disk path')
+    expect(screen.getByRole('button', { name: '精选置顶' })).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.queryByText('精选')).toBeNull()
+  })
 })

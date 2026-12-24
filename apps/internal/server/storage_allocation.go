@@ -6,7 +6,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"syscall"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -17,25 +16,19 @@ type fileAllocation struct {
 	links uint64
 }
 
-func allocatedFile(info fs.FileInfo) (fileAllocation, bool) {
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || st.Blocks < 0 {
-		return fileAllocation{}, false
-	}
-	return fileAllocation{
-		key:   [2]uint64{uint64(st.Dev), uint64(st.Ino)},
-		bytes: st.Blocks * 512, // stat reports 512-byte blocks on macOS and Linux.
-		links: uint64(st.Nlink),
-	}, true
-}
-
+// measureAllocation stats the source path first, then binds the
+// platform allocation to that same file info. A replaced path reports
+// unavailable rather than another file's facts.
 func measureAllocation(path string) (fileAllocation, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return fileAllocation{}, err
 	}
-	allocation, ok := allocatedFile(info)
-	if !info.Mode().IsRegular() || !ok {
+	if !info.Mode().IsRegular() {
+		return fileAllocation{}, fmt.Errorf("file allocation unavailable")
+	}
+	allocation, ok := allocationFor(path, info)
+	if !ok {
 		return fileAllocation{}, fmt.Errorf("file allocation unavailable")
 	}
 	return allocation, nil
@@ -76,11 +69,10 @@ func physicalRewriteEstimate(path string, replacement int64) *int64 {
 	if allocated == nil || *allocated == 0 {
 		return allocated
 	}
-	var stat syscall.Statfs_t
-	if err := syscall.Statfs(filepath.Dir(path), &stat); err != nil || stat.Bsize == 0 {
+	block, ok := fsBlockSize(filepath.Dir(path))
+	if !ok {
 		return nil
 	}
-	block := int64(stat.Bsize)
 	projected := (replacement + block - 1) / block * block
 	estimate := max(0, *allocated-projected)
 	return &estimate
@@ -106,7 +98,7 @@ func observeAllocation(paths []string) allocationObservation {
 			}
 			continue
 		}
-		f, info, err := openRegularNoFollow(path)
+		f, _, err := openRegularNoFollow(path)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
@@ -114,7 +106,7 @@ func observeAllocation(paths []string) allocationObservation {
 			o.complete = false
 			continue
 		}
-		a, ok := allocatedFile(info)
+		a, ok := fileAllocationOf(f)
 		if !ok {
 			o.complete = false
 		}
@@ -144,11 +136,7 @@ func (o allocationObservation) released(paths []string) *int64 {
 	}
 	var delta int64
 	for key, f := range o.files {
-		info, err := f.Stat()
-		if err != nil {
-			return nil
-		}
-		current, ok := allocatedFile(info)
+		current, ok := fileAllocationOf(f)
 		if !ok {
 			return nil
 		}

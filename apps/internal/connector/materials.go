@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 )
 
 func uploaded(name string, data []byte) (Attachment, error) {
@@ -328,24 +327,9 @@ func (e *Engine) readFile(a Attachment) ([]byte, error) {
 			return nil, err
 		}
 		defer root.Close()
-		if info, err := root.Lstat(a.ID); err != nil || !info.Mode().IsRegular() {
-			return nil, errors.New("读取附件失败")
-		} else if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
-			// 硬链内容存在库外引用，不可下载。
-			return nil, errors.New("读取附件失败")
-		}
-		// 非阻塞打开避免被 FIFO 等特例挂起；打开后核对文件身份防检查后换文件。
-		f, err := root.OpenFile(a.ID, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-		if err != nil {
-			return nil, errors.New("读取附件失败")
-		}
-		opened, err := f.Stat()
-		if err != nil {
-			f.Close()
-			return nil, errors.New("读取附件失败")
-		}
-		if info, lerr := root.Lstat(a.ID); lerr != nil || !os.SameFile(info, opened) {
-			f.Close()
+		// 共享打开与身份/链接核验：缺失或库外引用一律拒绝下载。
+		f, missing, err := openMaterialFile(root, a.ID)
+		if err != nil || missing {
 			return nil, errors.New("读取附件失败")
 		}
 		b, err = io.ReadAll(io.LimitReader(f, int64(a.Size)+1))

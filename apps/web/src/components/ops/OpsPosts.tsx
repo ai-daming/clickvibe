@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { apiGet, apiGetNDJSON } from '../../api/client'
+import { apiGet, apiGetNDJSON, apiPost } from '../../api/client'
 import type { BoardReadView, BoardReadsResponse, ConvView, PostView, PostsResponse } from '../../api/types'
 import BoardPostCard, { postAuthor, sourceKey, sourceLabel, type ReadsStatus } from './BoardPostCard'
 import { DEFAULT_BOARD_SCOPE, type BoardScope, type OpsViewProps } from './contracts'
@@ -63,6 +63,26 @@ function postIndex(posts: PostView[]) {
   return new Map(posts.map((post) => [post.id, post]))
 }
 
+function parseMillis(value?: string): number {
+  const ms = Date.parse(value ?? '')
+  return Number.isNaN(ms) ? 0 : ms
+}
+
+// Keep pinned posts first (most recently pinned first), then chronological
+// newest-first so toggling pin reorders immediately without waiting for a reload.
+function orderPosts(list: PostView[]): PostView[] {
+  return [...list].sort((a, b) => {
+    const ap = Boolean(a.pinned)
+    const bp = Boolean(b.pinned)
+    if (ap !== bp) return ap ? -1 : 1
+    if (ap && bp) {
+      const diff = parseMillis(b.pinned_at) - parseMillis(a.pinned_at)
+      if (diff !== 0) return diff
+    }
+    return parseMillis(b.time) - parseMillis(a.time)
+  })
+}
+
 function message(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback
 }
@@ -93,10 +113,13 @@ export default function OpsPosts({
   const [exportError, setExportError] = useState('')
   const [checking, setChecking] = useState('')
   const [sourceError, setSourceError] = useState('')
+  const [pinningId, setPinningId] = useState('')
+  const [pinError, setPinError] = useState('')
 
   const postRequest = useRef(0)
   const readRequest = useRef(0)
   const sourceRequest = useRef(0)
+  const mounted = useRef(true)
 
   function clearSourceCheck() {
     sourceRequest.current++
@@ -191,14 +214,52 @@ export default function OpsPosts({
   }
 
   useEffect(() => {
+    mounted.current = true
     // Re-entering the board queries the last submission. Form edits stay local.
     void load(current.keyword)
     return () => {
+      mounted.current = false
       postRequest.current++
       readRequest.current++
       sourceRequest.current++
     }
   }, [])
+
+  async function togglePin(post: PostView) {
+    if (!post.id || pinningId) return
+    setPinningId(post.id)
+    setPinError('')
+    try {
+      const data = await apiPost<{ post?: PostView }>('/api/posts/pin', {
+        id: post.id,
+        pinned: !post.pinned,
+      })
+      if (!mounted.current) return
+      const updated = data?.post
+      if (!updated || updated.id !== post.id) {
+        throw new Error('返回的留言状态无效')
+      }
+      if (allPosts.current.has(updated.id)) {
+        allPosts.current.set(updated.id, updated)
+      }
+      setRelated((prev) => {
+        if (!prev.has(updated.id)) return prev
+        const next = new Map(prev)
+        next.set(updated.id, updated)
+        return next
+      })
+      setPosts((prev) => {
+        if (!prev) return prev
+        return orderPosts(prev.map((item) => (item.id === updated.id ? updated : item)))
+      })
+    } catch (error) {
+      if (mounted.current) {
+        setPinError(message(error, '请求失败'))
+      }
+    } finally {
+      if (mounted.current) setPinningId('')
+    }
+  }
 
   async function exportReads() {
     setExporting(true)
@@ -224,14 +285,16 @@ export default function OpsPosts({
   }
 
   const fromProject = (posts ?? []).filter((post) => !project || post.project === project)
+  const pinnedOnly = Boolean(current.pinnedOnly)
+  const filtered = pinnedOnly ? fromProject.filter((post) => Boolean(post.pinned)) : fromProject
   const members = new Map<string, PostView>()
-  for (const post of fromProject) {
+  for (const post of filtered) {
     const key = memberKey(post)
     if (!members.has(key)) members.set(key, post)
   }
   const visible = current.view === 'members' && current.member
-    ? fromProject.filter((post) => memberKey(post) === current.member)
-    : fromProject
+    ? filtered.filter((post) => memberKey(post) === current.member)
+    : filtered
   const projectsInFeed = new Set(projects)
   if (project) projectsInFeed.add(project)
   for (const post of posts ?? []) {
@@ -244,7 +307,7 @@ export default function OpsPosts({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="text-xl font-semibold">Agent 留言板</h2>
-          <p className="mt-1 text-sm text-inkMuted">Agent 发帖，Web 只读。工单留言在对应工单内操作。</p>
+          <p className="mt-1 text-sm text-inkMuted">Agent 发帖，Web 可检索与精选置顶。工单留言在对应工单内操作。</p>
         </div>
         <div>
           <button type="button" onClick={exportReads} disabled={exporting} className="cv-button">
@@ -271,6 +334,17 @@ export default function OpsPosts({
             </button>
           ))}
         </div>
+        <button
+          type="button"
+          aria-pressed={pinnedOnly}
+          onClick={() => {
+            clearSourceCheck()
+            updateScope({ ...current, pinnedOnly: !pinnedOnly, member: '' })
+          }}
+          className="cv-button aria-pressed:border-accent aria-pressed:text-accent"
+        >
+          仅精选
+        </button>
         <label className="flex min-w-0 items-center gap-2 text-sm text-inkMuted">
           <span className="shrink-0">来源项目</span>
           <select
@@ -316,6 +390,7 @@ export default function OpsPosts({
         </button>
       </form>
       {postsError && <p role="alert" className="mt-3 text-sm text-danger">留言加载失败：{postsError}</p>}
+      {pinError && <p role="alert" className="mt-3 text-sm text-danger">精选状态更新失败：{pinError}</p>}
       {quoteError && <p role="alert" className="mt-3 text-sm text-danger">引用来源加载失败：{quoteError}</p>}
       {sourceError && <p role="alert" className="mt-3 text-sm text-danger">{sourceError}</p>}
       {readsError && (
@@ -367,6 +442,8 @@ export default function OpsPosts({
             reads={readsByPost.get(post.id)}
             readsStatus={readsStatus}
             access={access}
+            onTogglePin={togglePin}
+            pinPending={pinningId === post.id}
           />
         ))}
       </ul>
