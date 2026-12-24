@@ -120,10 +120,13 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     accepted?: boolean
   } | null>(null)
   const [optionError, setOptionError] = useState<{ questionId: string; message: string } | null>(null)
-  // Shown when a pending/conflicting answer belonged to a question that has
-  // since changed or been answered: the old answer is never applied to the
-  // new question, and the user is told why the old options disappeared.
-  const [optionStaleNotice, setOptionStaleNotice] = useState(false)
+  // Shown when an answer belonged to a question that has since changed or
+  // been answered: the old answer is never applied to the new question, and
+  // the user is told why the old options disappeared. An accepted answer
+  // keeps its own wording once the refresh clears/replaces the question.
+  const [optionNotice, setOptionNotice] = useState<
+    null | { kind: 'stale' } | { kind: 'answered'; text: string }
+  >(null)
 
   if (devMode && inputOwner !== 'issue') {
     // A first binding keeps an ordinary unsent draft. Once used for a
@@ -190,12 +193,12 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         optionIntent.project !== conv.project ||
         optionIntent.issue !== convIssueId)
     ) {
-      if (!optionIntent.accepted) setOptionStaleNotice(true)
+      setOptionNotice(optionIntent.accepted ? { kind: 'answered', text: optionIntent.text } : { kind: 'stale' })
       setOptionIntent(null)
     }
     if (optionError && optionError.questionId !== currentQuestionId) {
       setOptionError(null)
-      setOptionStaleNotice(true)
+      setOptionNotice((prev) => prev ?? { kind: 'stale' })
     }
   }, [item, currentQuestionId, conv.project, convIssueId, optionIntent, optionError])
   const sending = useRef(false)
@@ -361,7 +364,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     }
     optionSending.current = true
     setOptionError(null)
-    setOptionStaleNotice(false)
+    setOptionNotice(null)
     setOptionIntent(nextIntent)
     setBusy(true)
     try {
@@ -611,9 +614,13 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             {optionErrorText}
           </div>
         )}
-        {optionStaleNotice && currentQuestionId && (
+        {optionNotice && (
           <div role="status" data-testid="option-stale-notice" className="rounded-xl bg-accentSoft px-3 py-2 text-sm break-words">
-            原问题已变更或已回答，已刷新原问题，未向新问题提交。请核对当前问题后再答复。
+            {optionNotice.kind === 'answered'
+              ? currentQuestionId
+                ? `已提交选项答复「${optionNotice.text}」，原问题已刷新；未向新问题提交，请核对当前问题后再答复。`
+                : `已提交选项答复「${optionNotice.text}」，原问题已刷新。`
+              : '原问题已变更或已回答，已刷新原问题，未向新问题提交。请核对当前问题后再答复。'}
           </div>
         )}
         {!devMode && !modelEnabled && (

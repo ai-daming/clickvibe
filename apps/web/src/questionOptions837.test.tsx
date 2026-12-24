@@ -26,11 +26,11 @@ const lead = (text: string, requestId: string, options?: string[]): Message => (
 
 function renderChat(conv: ConvView, item: Item | undefined, issueMessages?: Message[]) {
   const onRefresh = vi.fn()
-  const view = render(
+  const pane = (nextItem: Item | undefined, nextMessages = issueMessages) => (
     <ChatPane
       conv={conv}
-      item={item}
-      issueMessages={issueMessages}
+      item={nextItem}
+      issueMessages={nextMessages}
       modelEnabled={true}
       actionBusy={false}
       onActionBusyChange={vi.fn()}
@@ -39,9 +39,14 @@ function renderChat(conv: ConvView, item: Item | undefined, issueMessages?: Mess
       onApprovalError={vi.fn()}
       onRefresh={onRefresh}
       readIntakeSnapshot={async () => undefined}
-    />,
+    />
   )
-  return { ...view, onRefresh }
+  const view = render(pane(item))
+  return {
+    ...view,
+    onRefresh,
+    rerenderChat: (nextItem: Item | undefined, nextMessages = issueMessages) => view.rerender(pane(nextItem, nextMessages)),
+  }
 }
 
 describe('#837 direct option answer safety', () => {
@@ -93,6 +98,90 @@ describe('#837 direct option answer safety', () => {
     // Accepted answer stays locked until a refresh changes/clears the question.
     expect(screen.getByRole('button', { name: '方案 A' })).toBeDisabled()
     expect(screen.getByRole('button', { name: '方案 B' })).toBeDisabled()
+  })
+
+  it('notifies that the answered question was refreshed when a refresh clears question_id', async () => {
+    const conv = makeConv({ issue_id: '42' })
+    const item = makeItem({ status: 'running', question_id: 'q1' })
+    let answer: (value: Response) => void = () => {}
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((path: string) => {
+        expect(path).toBe('/api/actions')
+        return new Promise<Response>((resolve) => { answer = resolve })
+      }),
+    )
+    const user = userEvent.setup()
+    const { rerenderChat } = renderChat(conv, item, [lead('请选择', 'q1', ['方案 A', '方案 B'])])
+    const input = screen.getByLabelText('开发对话输入框')
+    await user.type(input, '已答后保留的草稿')
+    await user.upload(
+      screen.getByLabelText('选择要上传的文件'),
+      new File(['png'], 'answered-draft.png', { type: 'image/png' }),
+    )
+    expect(screen.queryByTestId('option-stale-notice')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '方案 A' }))
+    answer(jsonResponse({ ok: true }))
+    expect(await screen.findByTestId('option-intent-accepted')).toHaveTextContent('方案 A')
+
+    // An unrelated update to the same live question keeps the accepted state
+    // and never claims the question was refreshed.
+    rerenderChat(
+      makeItem({ status: 'running', question_id: 'q1', detail: '仍在等待答复' }),
+      [lead('请选择', 'q1', ['方案 A', '方案 B'])],
+    )
+    expect(screen.getByTestId('option-intent-accepted')).toBeInTheDocument()
+    expect(screen.queryByTestId('option-stale-notice')).not.toBeInTheDocument()
+
+    // The accepted answer refresh clears the original question: stale options
+    // disappear and the user sees why the original question was refreshed.
+    rerenderChat(makeItem({ status: 'running' }), [lead('请选择', 'q1', ['方案 A', '方案 B'])])
+    await waitFor(() => expect(screen.queryByRole('button', { name: '方案 A' })).not.toBeInTheDocument())
+    expect(screen.queryByTestId('option-intent-accepted')).not.toBeInTheDocument()
+    const notice = screen.getByTestId('option-stale-notice')
+    expect(notice).toBeVisible()
+    expect(notice).toHaveTextContent('已提交选项答复「方案 A」')
+    expect(notice).toHaveTextContent('原问题已刷新')
+    expect(notice).not.toHaveTextContent('未向新问题提交')
+    expect(input).toHaveValue('已答后保留的草稿')
+    expect(screen.getByText(/answered-draft\.png/)).toBeInTheDocument()
+  })
+
+  it('keeps an accepted question locked without a notice when a refresh still shows the same question', async () => {
+    const conv = makeConv({ issue_id: '42' })
+    const item = makeItem({ status: 'running', question_id: 'q1' })
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ ok: true })))
+    const user = userEvent.setup()
+    const { rerenderChat } = renderChat(conv, item, [lead('请选择', 'q1', ['方案 A', '方案 B'])])
+
+    await user.click(screen.getByRole('button', { name: '方案 A' }))
+    expect(await screen.findByTestId('option-intent-accepted')).toBeInTheDocument()
+    rerenderChat(
+      makeItem({ status: 'running', question_id: 'q1', detail: '刷新后的同一问题' }),
+      [lead('请选择', 'q1', ['方案 A', '方案 B'])],
+    )
+    expect(screen.queryByTestId('option-stale-notice')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '方案 A' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '方案 B' })).toBeDisabled()
+  })
+
+  it('notifies that the answered question was refreshed when a refresh replaces it with a new question', async () => {
+    const conv = makeConv({ issue_id: '42' })
+    const itemQ1 = makeItem({ status: 'running', question_id: 'q1' })
+    const itemQ2 = makeItem({ status: 'running', question_id: 'q2' })
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ ok: true })))
+    const user = userEvent.setup()
+    const { rerenderChat } = renderChat(conv, itemQ1, [lead('旧问题', 'q1', ['旧答案'])])
+
+    await user.click(screen.getByRole('button', { name: '旧答案' }))
+    expect(await screen.findByTestId('option-intent-accepted')).toBeInTheDocument()
+    rerenderChat(itemQ2, [lead('旧问题', 'q1', ['旧答案']), lead('新问题', 'q2', ['新答案'])])
+    await waitFor(() => expect(screen.queryByRole('button', { name: '旧答案' })).not.toBeInTheDocument())
+    const notice = screen.getByTestId('option-stale-notice')
+    expect(notice).toHaveTextContent('已提交选项答复「旧答案」')
+    expect(notice).toHaveTextContent('未向新问题提交')
+    expect(screen.getByRole('button', { name: '新答案' })).toBeEnabled()
   })
 
   it('keeps an unconfirmed timeout pending, refreshes the ticket, and retries the same request once', async () => {
@@ -363,6 +452,11 @@ describe('#837 workspace stale options after refresh', () => {
     await user.click(await screen.findByRole('button', { name: '旧答案' }))
     await waitFor(() => expect(screen.queryByRole('button', { name: '旧答案' })).not.toBeInTheDocument())
     expect(screen.queryByRole('button', { name: '其他答案' })).not.toBeInTheDocument()
+    const notice = await screen.findByTestId('option-stale-notice')
+    expect(notice).toBeVisible()
+    expect(notice).toHaveTextContent('已提交选项答复「旧答案」')
+    expect(notice).toHaveTextContent('原问题已刷新')
+    expect(notice).not.toHaveTextContent('未向新问题提交')
     expect(accepted).toBe(true)
     expect(fetchMock.mock.calls.filter(([path]) => path === '/api/actions')).toHaveLength(1)
     expect(input).toHaveValue('已答后保留的草稿')
