@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -91,8 +90,9 @@ func (s Handler) Start(dir string, argv []string) (*Endpoint, error) {
 	// decision keys on this invocation's argv, not on the member's
 	// configured identity, so failover between CLIs never mismatches. A
 	// non-Pi endpoint answers the steering methods with -32601 and its
-	// extension is never told steering exists.
-	if len(argv) == 0 || filepath.Base(argv[0]) != "pi" {
+	// extension is never told steering exists. The shared command
+	// recognition also accepts the Windows .exe/.cmd entry forms.
+	if protocol.CommandName(argv) != "pi" {
 		s.Steer, s.Confirm = nil, nil
 	}
 
@@ -213,7 +213,10 @@ func (s Handler) advertise(argv []string, dir, url string) ([]string, []string, 
 		return nil, nil, cleanup, e
 	}
 	env := []string{"CLICKVIBE_MCP=" + url, "CLICKVIBE_TOOLS=" + string(raw)}
-	switch filepath.Base(args[0]) {
+	// The per-CLI injection keys on the same shared recognition as the
+	// steering gate: exact basename elsewhere, Windows entry forms on
+	// Windows, so every CLI actually launched gets its tool transport.
+	switch protocol.CommandName(args) {
 	case "claude":
 		for _, d := range s.Definitions {
 			if !protocol.ValidToolName(d.Name) {

@@ -81,8 +81,35 @@ func TestPrivateGitWorktreeMetadataIsolationAndBranchVisibility(t *testing.T) {
 		t.Fatalf("source repository gained worktree metadata: %v", entries)
 	}
 	alternates, err := os.ReadFile(filepath.Join(wt, ".git", "objects", "info", "alternates"))
-	if err != nil || !strings.Contains(string(alternates), filepath.Join(repo, ".git", "objects")) {
+	if err != nil {
 		t.Fatalf("private checkout does not share source objects read-only: %q %v", alternates, err)
+	}
+	// Git for Windows records alternates entries with forward slashes while
+	// filepath.Join produces native separators, so compare line by line after
+	// normalizing each full path.
+	wantObjects := filepath.Clean(filepath.Join(repo, ".git", "objects"))
+	wantInfo, err := os.Stat(wantObjects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharesObjects := false
+	for _, line := range strings.Split(string(alternates), "\n") {
+		entry := filepath.Clean(filepath.FromSlash(strings.TrimSpace(line)))
+		if entry == "" || entry != wantObjects {
+			continue
+		}
+		entryInfo, err := os.Stat(entry)
+		if err != nil {
+			t.Fatalf("alternates entry %q does not resolve: %v", line, err)
+		}
+		if !os.SameFile(wantInfo, entryInfo) {
+			t.Fatalf("alternates entry %q is not the source objects directory %s", line, wantObjects)
+		}
+		sharesObjects = true
+		break
+	}
+	if !sharesObjects {
+		t.Fatalf("private checkout does not share source objects read-only: %q, want %s", alternates, wantObjects)
 	}
 	if head, err := revParse(t.Context(), wt, "HEAD"); err != nil || head != base {
 		t.Fatalf("detached checkout HEAD = %q, want %s (%v)", head, base, err)

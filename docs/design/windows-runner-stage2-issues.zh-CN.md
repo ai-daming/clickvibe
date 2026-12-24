@@ -1,6 +1,6 @@
-# Windows Runner 第二阶段 Issue 草案
+# Windows Runner 第二阶段 Issue 与依赖
 
-对应[实施设计](windows-runner-stage2.zh-CN.md)。A–F 是本地代号，尚未建单。每节按 [Issue 合同](../issue-contract.md)组织。正式建单时把每节标题作为 Issue 标题，正文标题升一级，将依赖代号换成实际编号，每个前置单独占一行 `Depends-on: #N`。第一阶段代码已随 [#877](https://github.com/ai-daming/clickvibe/pull/877) 合并，无需等待历史 Issue 关单。
+对应[实施设计](windows-runner-stage2.zh-CN.md)和[实机验收记录](windows-runner-stage2-acceptance.zh-CN.md)。下列六张 Issue 均带有 `clickvibe:ignore` 标签，依赖同步登记在 GitHub。第一阶段已随 [#877](https://github.com/ai-daming/clickvibe/pull/877) 合并。
 
 **实施顺序**　A 和 B 可以并行。A 提供可独立测试的 Windows 隔离启动实现，C 先用私有 Git 接入。C 完成后即可验证 E，无需模型。D 依赖 B 的模型识别和 C 的执行前版本采集。D、E 汇合后做 F。未接通的入口继续明确拒绝执行，不引入过渡开关。
 
@@ -14,7 +14,7 @@ flowchart LR
     E --> F
 ```
 
-## A · Windows Runner 在 MXC 内执行命令并回收整棵进程树
+## A [#902](https://github.com/ai-daming/clickvibe/issues/902) · Windows Runner 在 MXC 内执行命令并回收整棵进程树
 
 ### Problem & Evidence
 
@@ -52,7 +52,7 @@ flowchart LR
 
 None
 
-## B · Windows Runner 识别模型入口并隔离每次 CLI 状态
+## B [#903](https://github.com/ai-daming/clickvibe/issues/903) · Windows Runner 识别模型入口并隔离每次 CLI 状态
 
 ### Problem & Evidence
 
@@ -89,7 +89,7 @@ None
 
 None
 
-## C · Windows Runner 在私有 Git 副本中提交并双向传输对象
+## C [#904](https://github.com/ai-daming/clickvibe/issues/904) · Windows Runner 在私有 Git 副本中提交并双向传输对象
 
 ### Problem & Evidence
 
@@ -124,9 +124,9 @@ None
 
 ### Dependencies
 
-A
+Depends-on: #902
 
-## D · Windows Runner 在隔离内运行真实模型、本机工具与备用 Shell
+## D [#905](https://github.com/ai-daming/clickvibe/issues/905) · Windows Runner 在隔离内运行真实模型、本机工具与备用 Shell
 
 ### Problem & Evidence
 
@@ -161,9 +161,10 @@ A
 
 ### Dependencies
 
-B、C
+Depends-on: #903
+Depends-on: #904
 
-## E · Windows Runner 执行候选检查和无模型队列重验
+## E [#906](https://github.com/ai-daming/clickvibe/issues/906) · Windows Runner 执行候选检查和无模型队列重验
 
 ### Problem & Evidence
 
@@ -198,9 +199,9 @@ B、C
 
 ### Dependencies
 
-C
+Depends-on: #904
 
-## F · 在原生 Windows Runner 上完成并核验一张真实工单
+## F [#907](https://github.com/ai-daming/clickvibe/issues/907) · 在原生 Windows Runner 上完成并核验一张真实工单
 
 ### Problem & Evidence
 
@@ -235,4 +236,5 @@ C
 
 ### Dependencies
 
-D、E
+Depends-on: #905
+Depends-on: #906

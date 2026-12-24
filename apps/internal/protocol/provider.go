@@ -1,7 +1,6 @@
 package protocol
 
 import (
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -79,10 +78,7 @@ func DetectProvider(argv []string) string {
 	if strings.Contains(pl, "zai") || strings.Contains(pl, "zhipu") || strings.Contains(pl, "bigmodel") || strings.HasPrefix(ml, "glm-") {
 		return "zhipu"
 	}
-	base := ""
-	if len(argv) > 0 {
-		base = strings.ToLower(filepath.Base(argv[0]))
-	}
+	base := strings.ToLower(CommandName(argv))
 	if strings.Contains(pl, "openai") || base == "codex" {
 		return "openai"
 	}

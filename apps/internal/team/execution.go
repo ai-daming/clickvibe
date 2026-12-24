@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
@@ -36,10 +35,13 @@ func runIsolatedModelWithStdout(ctx context.Context, argv, rawArgv []string, dir
 }
 
 // runModelIsolated is the shared body behind the one-shot and duplex model
-// launches: filesystem isolation, the managed-codex wrapper and the
-// temporary-directory environment are derived once. With send != nil the
-// caller streams input batches over stdin; otherwise the whole input
-// string is fed at Start.
+// launches: the writable set and the temporary-directory environment are
+// derived once, and the platform boundary constructs the isolated command
+// from the authorized argv, working directory and the complete filtered
+// environment — the tool endpoint travels in that environment but never
+// joins the writable set, and a duplex launch is exactly send != nil. A
+// construction failure is reported as the boundary built it and the command
+// is never run unwrapped.
 func runModelIsolated(ctx context.Context, argv, rawArgv []string, dir, input string, env, endpoint []string, stdoutW io.Writer, capture *launchCapture, notify func(pid int), onOutput func(), send func(context.Context, io.Writer) error) (string, error) {
 	writable := writableDirs(env)
 	scratch, err := claudeScratch(rawArgv)
@@ -51,17 +53,13 @@ func runModelIsolated(ctx context.Context, argv, rawArgv []string, dir, input st
 		env = append(env, "CLAUDE_CODE_TMPDIR="+scratch)
 		writable = append(writable, scratch)
 	}
-	boxed, err := sandboxArgv(argv, dir, writable)
+	dctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd, waitStarted, err := sandboxCommand(dctx, argv, dir, writable, append(append(scrubEnv(), endpoint...), env...), send != nil)
 	if err != nil {
-		return "", fmt.Errorf("filesystem isolation: %w", err)
+		return "", err
 	}
-	if send != nil && len(argv) > 0 && filepath.Base(argv[0]) == "codex" {
-		if !(len(boxed) > len(argv) && slices.Equal(boxed[len(boxed)-len(argv):], argv)) {
-			return "", fmt.Errorf("filesystem isolation: Codex App Server must run inside the Runner sandbox")
-		}
-	}
-	managedCodex(boxed, argv)
-	return runDuplex(ctx, boxed, rawArgv, dir, input, append(endpoint, env...), stdoutW, capture, notify, onOutput, send)
+	return runDuplexCmd(dctx, cancel, cmd, waitStarted, argv, rawArgv, input, stdoutW, capture, notify, onOutput, send)
 }
 
 // runIsolatedModelDuplex launches a model CLI with the same isolation,

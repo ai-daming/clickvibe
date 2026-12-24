@@ -2,11 +2,11 @@
 
 **目标**　在已登录的 Windows 11 x64 桌面上，以普通用户运行正式 `clickvibe-runner.exe`，用真实模型和 Git 完成一张隔离测试工单。以独立 Server 收到可核对的候选、独立评审和项目检查结果为完成依据。
 
-本文细化[原生适配设计第 6 节](windows-native.zh-CN.md#6-分步交付与验收)的第二步。按 [dev 的 ee6b135e](https://github.com/ai-daming/clickvibe/tree/ee6b135ea99e2bab65fb5a6ba50171cc625313c3) 核对，配套 [6 张 Issue 草案](windows-runner-stage2-issues.zh-CN.md)。本阶段不涉及带任务热升级、跨机接管、其他三个程序的 Windows 移植或生产接入。
+本文细化[原生适配设计第 6 节](windows-native.zh-CN.md#6-分步交付与验收)的第二步。按 [dev 的 ee6b135e](https://github.com/ai-daming/clickvibe/tree/ee6b135ea99e2bab65fb5a6ba50171cc625313c3) 核对，配套 [6 张 Issue](windows-runner-stage2-issues.zh-CN.md) 和[实机验收记录](windows-runner-stage2-acceptance.zh-CN.md)。本阶段不涉及带任务热升级、跨机接管、其他三个程序的 Windows 移植或生产接入。
 
 ## 1. 从空池到交回候选
 
-[第一阶段 #877](https://github.com/ai-daming/clickvibe/pull/877) 已验证正式 Runner 的空任务池、心跳、容量、重复启动保护和重启。[Windows 目前选用的隔离实现](../../apps/internal/team/fsbox_other.go)仍明确拒绝执行。原生适配设计附录 A 的 MXC 实验分别跑过 Go 和 Node.js 样例，尚未同时验证正式进程管理、模型双向输入、并发角色和 Git 二进制管道。
+[第一阶段 #877](https://github.com/ai-daming/clickvibe/pull/877) 已验证正式 Runner 的空任务池、心跳、容量、重复启动保护和重启。第一阶段的 [Windows 隔离入口](../../apps/internal/team/fsbox_other.go)明确拒绝执行。第二阶段通过 [MXC 启动入口](../../apps/internal/team/sandbox_command_windows.go) 接入正式进程管理、模型双向输入、并发角色和 Git 二进制管道。
 
 按[现有 Team 规则](standalone-team.md)，一张新工单应留下以下可核对的事实。
 
@@ -75,6 +75,6 @@ Windows 对本次实际可执行文件统一识别大小写、`.exe` 和 `.cmd`�
 1. **真实工单**　在独立 Server 建立样例项目，配置可跨平台执行的检查。建议给一个小型 Go 项目修复可由测试证明的错误。保留修改前的失败证据，使用普通权限的正式 Windows Runner、真实 Git 和真实模型完成第 1 节链路。核对修复后的检查、实际本机工具调用及 Server 读回结果。无需合并到生产分支。
 2. **分别记录兼容性**　对 Codex、Claude、Pi 分别记载版本、入口、实际联网响应、适用的多轮输入、工具返回和原生会话结果。一个模型完成工单只能证明该组合。无可用凭据或环境时列为未验证。样例进程和交叉编译不能替代实机结论。
 3. **反例与恢复**　并发角色互不误写。检查失败或副本被改动时不交回成功，修正后核对新候选。另在有活动后代时分别取消、超时、撤权，确认无残留、无旧结果交回且其他任务正常。用无模型队列任务核对实际执行版本、退出结果与检查证据。
-4. **三端对照**　按改动范围先补失败用例再实现。Windows 专用变更核对构建选择和实机行为。触及共用代码时，对照 macOS 的 sandbox-exec、Linux 的 bubblewrap 及受影响入口的参数、权限、退出和证据。只记录实际执行的范围。每张草案列出对应证据，设备验证与 PR 自动检查结果分别报告。
+4. **三端对照**　按改动范围先补失败用例再实现。Windows 专用变更核对构建选择和实机行为。触及共用代码时，对照 macOS 的 sandbox-exec、Linux 的 bubblewrap 及受影响入口的参数、权限、退出和证据。只记录实际执行的范围。每张 Issue列出对应证据，设备验证与 PR 自动检查结果分别报告。
 
 如仍不能保证写隔离或完整回收，测试实例保持空池，停用本次试点 Runner。保留必要的脱敏记录，沿用现有任务清理、凭据和归档规则，不修改业务数据或放宽授权来继续试点。
