@@ -452,9 +452,13 @@ checks under the same OS write policy. Linux requires a working
 `/usr/bin/bwrap` (bubblewrap) with user and PID namespaces. macOS requires
 `/usr/bin/sandbox-exec`. Startup errors fail the command without a host retry.
 Members can write in their own checkout, private `TMPDIR` and
-`CV_ARTIFACT_DIR`, and a shared Go build cache. Use a dedicated absolute
-`GOCACHE` outside project and runtime directories. Module, npm and pip
-downloads use member scratch. Checks have their own checkout and scratch.
+`CV_ARTIFACT_DIR`, and the managed shared Go build and tool caches
+(Go modules, npm, pip, Playwright browsers, pnpm, Yarn, Gradle and Maven).
+Use a dedicated absolute `GOCACHE` outside project and runtime directories;
+the sibling managed tool cache sits alongside it and falls back to member
+scratch when unavailable or unconfigured. Inherited cache environment
+variables stay untouched and out of managed cleanup. Checks have their own
+checkout and scratch.
 This policy permits reads and networking. Use trusted projects and a host
 account scoped to them. It does not isolate secrets, shared cache contents,
 external services or actions over the network.

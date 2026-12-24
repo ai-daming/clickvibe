@@ -62,21 +62,13 @@ func trimGoBuildCache(c Config, now time.Time, note func(string)) {
 // successful reclaim returns its exact freed bytes: the trim never
 // removes a hard-linked entry, so its byte counts are always complete.
 func trimGoBuildCacheFacts(c Config, now time.Time, note func(string)) (rec roundReclaim, failed bool, lastFail string) {
-	layout, err := gocache.Resolve(os.Getenv("GOCACHE"), c.GoBuildCache)
-	if err != nil || !layout.Managed {
-		note("go build cache trim skipped: the inherited GOCACHE keeps its cache out of cleanup")
-		return
-	}
-	if _, err := os.Stat(layout.Path); err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			note(cacheNote(layout, "go build cache unreachable, not trimming this round: %s", err))
-			return roundReclaim{}, true, cacheNote(layout, "go build cache unreachable: %s", err)
+	var inUseChecked, inUse bool
+	checkInUse := func() bool {
+		if !inUseChecked {
+			inUseChecked = true
+			inUse = cacheInUse(c, now, note)
 		}
-		return
-	}
-	if cacheInUse(c, now, note) {
-		note("go build cache trim skipped: a claim or stray session may still be using the cache")
-		return
+		return inUse
 	}
 	var o gocache.Options
 	if c.GoCacheRetainDays > 0 {
@@ -85,9 +77,85 @@ func trimGoBuildCacheFacts(c Config, now time.Time, note func(string)) (rec roun
 	if c.GoCacheMaxMB > 0 {
 		o.Capacity = int64(c.GoCacheMaxMB) << 20
 	}
-	reclaimed, trimFailed, lastErr := gocache.Trim(layout, o, now, func(msg string) { note(cacheNote(layout, "%s", fmt.Errorf("%s", msg))) })
+
+	layout, err := gocache.Resolve(os.Getenv("GOCACHE"), c.GoBuildCache)
+	if err != nil || !layout.Managed {
+		note("go build cache trim skipped: the inherited GOCACHE keeps its cache out of cleanup")
+	} else if _, err := os.Stat(layout.Path); err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			note(cacheNote(layout, "go build cache unreachable, not trimming this round: %s", err))
+			failed = true
+			lastFail = cacheNote(layout, "go build cache unreachable: %s", err)
+		}
+	} else if checkInUse() {
+		note("go build cache trim skipped: a claim or stray session may still be using the cache")
+		return roundReclaim{}, false, ""
+	} else {
+		reclaimed, trimFailed, lastErr := gocache.Trim(layout, o, now, func(msg string) { note(cacheNote(layout, "%s", fmt.Errorf("%s", msg))) })
+		if trimFailed {
+			failed = true
+			lastFail = cacheNote(layout, "go build cache trim failed: %s", lastErr)
+		}
+		if reclaimed > 0 {
+			rec = roundReclaim{Happened: true, Bytes: reclaimed, Known: true}
+		}
+	}
+
+	tRec, tFailed, tFail := trimToolCacheFacts(c, o, now, checkInUse, note)
+	if tFailed {
+		failed = true
+		if tFail != "" {
+			lastFail = tFail
+		}
+	}
+	if tRec.Happened {
+		if !rec.Happened {
+			rec = tRec
+		} else {
+			rec.Known = rec.Known && tRec.Known
+			rec.Bytes += tRec.Bytes
+		}
+	}
+	return rec, failed, lastFail
+}
+
+// protectedToolSubdirs returns the top-level tool cache subdirectories
+// claimed by explicitly inherited host environment variables so TrimTools
+// never touches user-owned caches.
+func protectedToolSubdirs() map[string]bool {
+	out := map[string]bool{}
+	for _, spec := range gocache.ToolCacheSpecs {
+		if os.Getenv(spec.Env) != "" {
+			out[gocache.ToolTopSubdir(spec.Subdir)] = true
+		}
+	}
+	if strings.Contains(os.Getenv("MAVEN_OPTS"), "-Dmaven.repo.local=") {
+		out[gocache.MavenRepoSubdir] = true
+	}
+	return out
+}
+
+func trimToolCacheFacts(c Config, o gocache.Options, now time.Time, checkInUse func() bool, note func(string)) (rec roundReclaim, failed bool, lastFail string) {
+	layout, err := gocache.ResolveTools(c.GoBuildCache)
+	if err != nil || !layout.Managed {
+		return
+	}
+	if _, err := os.Stat(layout.Path); err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			note(toolCacheNote(layout, "tool cache unreachable, not trimming this round: %s", err))
+			return roundReclaim{}, true, toolCacheNote(layout, "tool cache unreachable: %s", err)
+		}
+		return
+	}
+	if checkInUse() {
+		note("tool cache trim skipped: a claim or stray session may still be using the cache")
+		return
+	}
+	reclaimed, trimFailed, lastErr := gocache.TrimTools(layout, o, now, protectedToolSubdirs(), func(msg string) {
+		note(toolCacheNote(layout, "%s", fmt.Errorf("%s", msg)))
+	})
 	if trimFailed {
-		fail := cacheNote(layout, "go build cache trim failed: %s", lastErr)
+		fail := toolCacheNote(layout, "tool cache trim failed: %s", lastErr)
 		if reclaimed > 0 {
 			rec = roundReclaim{Happened: true, Bytes: reclaimed, Known: true}
 		}
@@ -97,6 +165,12 @@ func trimGoBuildCacheFacts(c Config, now time.Time, note func(string)) (rec roun
 		rec = roundReclaim{Happened: true, Bytes: reclaimed, Known: true}
 	}
 	return rec, false, ""
+}
+
+func toolCacheNote(l gocache.Layout, format string, args ...any) string {
+	msg := fmt.Sprintf(format, args...)
+	msg = strings.ReplaceAll(msg, l.Path, "[tool-cache]")
+	return p.Diagnostic(msg)
 }
 
 // cacheNote renders one bounded, single-line, redacted cache diagnostic:

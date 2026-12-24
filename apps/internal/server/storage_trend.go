@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	"github.com/ai-daming/clickvibe/apps/internal/node"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -93,7 +94,7 @@ func (s *Server) storageSummaryLocked(now time.Time) storageSummary {
 			}
 		}
 		for _, e := range rep.Entries {
-			if e.Kind != p.StorageGoBuildCache {
+			if e.Kind != p.StorageGoBuildCache && e.Kind != p.StorageToolCache {
 				continue
 			}
 			key := e.CacheID
@@ -117,7 +118,7 @@ func (s *Server) storageSummaryLocked(now time.Time) storageSummary {
 				}
 				continue
 			}
-			if local != nil && local.cacheContained && e.CacheID == local.cacheID {
+			if local != nil && ((local.cacheContained && e.CacheID == local.cacheID) || (local.toolCacheContained && e.CacheID == local.toolCacheID)) {
 				continue // already inside the server's own measured scope
 			}
 			// Only a measured entry carries countable bytes; unknown,
@@ -208,8 +209,12 @@ func (s *Server) localRunnerScopeLocked() *localRunnerScope {
 	}
 	lr := &localRunnerScope{id: node.RunnerID(cfg.Runtime)}
 	if cache := cfg.GoBuildCache; cache != "" && filepath.IsAbs(cache) {
+		roots := s.storageRoots(s.storageInstallDir)
 		lr.cacheID = node.RunnerID(cache)
-		lr.cacheContained = containedIn(cache, s.storageRoots(s.storageInstallDir))
+		lr.cacheContained = containedIn(cache, roots)
+		tools := gocache.ToolCacheRoot(cache)
+		lr.toolCacheID = node.RunnerID(tools)
+		lr.toolCacheContained = containedIn(tools, roots)
 	}
 	lr.runtimeContained = containedIn(cfg.Runtime, s.storageRoots(s.storageInstallDir))
 	s.localRunner = lr
@@ -219,10 +224,12 @@ func (s *Server) localRunnerScopeLocked() *localRunnerScope {
 // localRunnerScope is the anonymous identity of a runner configured on
 // this install; the paths it was derived from never reach any view.
 type localRunnerScope struct {
-	id               string
-	cacheID          string
-	runtimeContained bool
-	cacheContained   bool
+	id                 string
+	cacheID            string
+	toolCacheID        string
+	runtimeContained   bool
+	cacheContained     bool
+	toolCacheContained bool
 }
 
 func containedIn(path string, roots []storageRootFact) bool {

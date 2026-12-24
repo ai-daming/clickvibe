@@ -248,9 +248,11 @@ type team struct {
 	wts            []string
 	res            map[string]*workResult
 	cachePath      string         // managed build cache from the run context; empty keeps the team-local fallback
-	cacheMu        sync.Mutex     // guards the cache resolution and the lease against concurrent memberEnv calls
+	cacheMu        sync.Mutex     // guards the cache resolution and leases against concurrent memberEnv calls
 	cacheLease     *gocache.Lease // shared lease on the managed Go build cache, held for the team's lifetime
 	cacheIssue     string         // redacted reason the managed cache was refused, "" while it serves
+	toolCacheLease *gocache.Lease // shared lease on the managed shared tool cache, held for the team's lifetime
+	toolCacheIssue string         // redacted reason the managed tool cache was refused, "" while it serves
 	order          []string
 	seen           map[string]string // digested user comment ID -> text (Lead goroutine only)
 	feedbackHuman  string            // digest of the human feedback the Lead actually processed on this claim
