@@ -1,4 +1,4 @@
-package node_test
+package server
 
 // End-to-end regression for #820 / #643: a formal approval was persisted and
 // the reviewed candidate was saved as development progress, but the delivery
@@ -39,7 +39,6 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/host"
 	"github.com/ai-daming/clickvibe/apps/internal/node"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
-	"github.com/ai-daming/clickvibe/apps/internal/server"
 	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
@@ -344,7 +343,7 @@ func rrEvidenceItemConfirmed(t *testing.T, archive, project, issue string, it p.
 // re-sent, the original review round and its check survive, and the Server
 // accepts the recovered delivery.
 func TestE2EReviewRecoveryMissingOriginalBlocksDelivery(t *testing.T) {
-	node.UseRecoverySandboxStandIn(t)
+	useTeamSandboxStandin(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 180*time.Second)
 	defer cancel()
 
@@ -701,7 +700,7 @@ func TestE2EReviewRecoveryMissingOriginalBlocksDelivery(t *testing.T) {
 	rrExpireLease(t, archive, missingJob.Claim)
 	gate.unblock()
 	var httpd3 *httptest.Server
-	var desk3 *server.Server
+	var desk3 *Server
 	var host3 p.Host
 	openResume := func() string {
 		if httpd3 != nil {
@@ -896,7 +895,7 @@ func TestE2EReviewRecoveryMissingOriginalBlocksDelivery(t *testing.T) {
 }
 
 func TestE2EReviewRecoveryReusesFormalApproval(t *testing.T) {
-	node.UseRecoverySandboxStandIn(t)
+	useTeamSandboxStandin(t)
 	for _, tc := range []struct {
 		name  string
 		cross bool
@@ -1202,13 +1201,13 @@ func rrRepo(t *testing.T) p.Project {
 	}
 }
 
-func rrOpen(t *testing.T, pr p.Project, archive string) (*server.Server, p.Host) {
+func rrOpen(t *testing.T, pr p.Project, archive string) (*Server, p.Host) {
 	t.Helper()
 	h, err := host.Open(pr, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := server.New(archive, []p.Project{pr}, map[string]p.Host{pr.Name: h}, true)
+	s, err := New(archive, []p.Project{pr}, map[string]p.Host{pr.Name: h}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
