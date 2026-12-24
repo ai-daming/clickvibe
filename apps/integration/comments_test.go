@@ -106,7 +106,9 @@ func TestFeishuIssueCommentsAcrossChannels(t *testing.T) {
 	model := fake(t, t.TempDir(), "chat", "echo called >> "+calls+"\n"+`input=$(cat)
 case "$CLICKVIBE_TOOLS" in
  *cv_authorize_issue*) name=cv_authorize_issue; args='{}';;
- *cv_create_issue*) name=cv_create_issue; args='{"title":"选图标","body":"实现图标"}';;
+ *cv_create_issue*)
+   curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_prepare_issue","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 24
+   name=cv_create_issue; args='{"title":"选图标","body":"实现图标"}';;
  *) exit 12;;
 esac
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"'"$name"'","arguments":'"$args"'}}' "$CLICKVIBE_MCP" >/dev/null

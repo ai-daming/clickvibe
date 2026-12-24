@@ -160,7 +160,7 @@ func TestPromptCarriesLatestCorrectionVerbatim(t *testing.T) {
 		{Role: "assistant", Text: "明白，自动扩容方案我记下了"},
 	}
 	correction := "更正：不要自动扩容，改为手动触发扩容，前面说的自动扩容作废"
-	raw := buildPrompt("demo", nil, hist, correction, nil, issueContract)
+	raw := buildDiscussPrompt("demo", hist, correction, nil)
 	if strings.Count(raw, correction) != 1 {
 		t.Fatalf("correction must appear exactly once as the current message: %s", raw)
 	}
