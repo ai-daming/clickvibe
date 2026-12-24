@@ -72,7 +72,18 @@ func TestActualTeamAndResultNotifications(t *testing.T) {
 			t.Fatal(err)
 		}
 		b := nextNotice(t, ch)
-		if b.Role != "server" || !strings.Contains(b.Text, "#opaque") || !strings.Contains(b.Text, "执行结束") || a.RequestID == b.RequestID {
+		// A manual candidate now owes the approval notice first (#783): it
+		// goes out under the stable candidate-bound identifier the moment
+		// the approval hold saves, before the release's own finish line.
+		approvalID := ""
+		if manual {
+			if b.Role != "server" || !strings.Contains(b.Text, "#opaque") || !strings.Contains(b.Text, "等待批准合并") || strings.Contains(b.Text, "执行结束") || b.RequestID == "" {
+				t.Fatal(b)
+			}
+			approvalID = b.RequestID
+			b = nextNotice(t, ch)
+		}
+		if b.Role != "server" || !strings.Contains(b.Text, "#opaque") || !strings.Contains(b.Text, "执行结束") || a.RequestID == b.RequestID || b.RequestID == approvalID {
 			t.Fatal(b)
 		}
 		if manual && (!strings.Contains(b.Text, "等待批准") || strings.Contains(b.Text, "#opaque 已完成")) || !manual && !strings.Contains(b.Text, "已完成") {

@@ -133,6 +133,7 @@ type Server struct {
 	segMaxOriginal int64
 	notifyMu       sync.Mutex
 	notify         []notifySink
+	approval       []approvalSink
 	finishMu       sync.Mutex
 	finishPending  map[string]bool
 	runnersMu      sync.Mutex
@@ -940,6 +941,15 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 		}
 		return
 	}
+	// A resting approval with an owed approval notice is replayed only
+	// after the recovery has verified the candidate's external facts: the
+	// crash window between the approval save and the emission, or a channel
+	// receipt that never confirmed, left the identifier armed, and the
+	// restart or duplicate pass announces the same id once more — the
+	// channels dedupe on it, never the human. The strict identity check
+	// keeps a stale identifier from an earlier candidate head from ever
+	// being reminded: a candidate the recovery found changed or externally
+	// merged is judged on its facts, not held by an old notice.
 	defer s.progressOnSave(pr.Name, i, d, d.revision)
 	receipt := d.Delivery.ApprovalMessage
 	if err := s.recover(ctx, pr, i, d); err != nil {
@@ -957,6 +967,14 @@ func (s *Server) resolvePending(ctx context.Context, pr p.Project, i p.Issue, d 
 			if err := s.finishNotice(ctx, pr, i, d); err != nil {
 				*failures = errors.Join(*failures, err)
 			}
+		}
+	}
+	// The facts are now current: replay the owed approval notice only when
+	// the candidate still rests in approval under an identifier that
+	// strictly belongs to the head the record carries now.
+	if approvalNoticeOwed(d, pr.Name, i.ID) {
+		if err := s.approvalNotice(ctx, pr, i, d); err != nil {
+			*failures = errors.Join(*failures, err)
 		}
 	}
 }

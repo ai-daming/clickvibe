@@ -25,6 +25,7 @@ func draftScript(reply string) []string {
 		return []string{"/bin/sh", "-c", `cat >/dev/null; printf '%s' "$1"`, "question", reply}
 	}
 	return []string{"/bin/sh", "-c", `cat >/dev/null
+curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_prepare_issue","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 22
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_draft","arguments":'"$1"'}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo 草稿已交给你确认。`, "draft", reply}
 }

@@ -78,8 +78,13 @@ func cardAllowed(status, action string) bool {
 // still is an original (non-reused) binding of this project and issue; other
 // statuses and foreign projects send nothing. The "/actions" uuid key stays
 // distinct from the status text send of the same logical event. The optional
-// producer time orders stamped announcements; zero means unknown.
-func (h *feishuHub) sendActions(ctx context.Context, root, key string, item protocol.Item, at ...time.Time) error {
+// producer time orders stamped announcements; zero means unknown. It
+// reports whether a card was actually delivered: false with a nil error
+// means the send was skipped by a documented rule (no original topic,
+// foreign project, no card for the status) — nothing reached the platform,
+// so a receipt-bearing caller (#783) treats the part as not sent and a
+// later reconciliation may safely retry.
+func (h *feishuHub) sendActions(ctx context.Context, root, key string, item protocol.Item, at ...time.Time) (bool, error) {
 	auditProject, auditIssue := "", ""
 	if item.Project == h.cfg.Project {
 		auditProject, auditIssue = item.Project, item.Issue.ID
@@ -89,7 +94,7 @@ func (h *feishuHub) sendActions(ctx context.Context, root, key string, item prot
 		h.audit(auditFact{Project: auditProject, Issue: auditIssue, Entry: auditEntryCardSend,
 			RequestID: key, Candidate: item.PR.Head, Outcome: auditFailed,
 			Reason: errMessage(err, h.secrets), Effect: "missing send target"})
-		return err
+		return false, err
 	}
 	var stamp time.Time
 	if len(at) > 0 {
@@ -111,7 +116,7 @@ func (h *feishuHub) sendActions(ctx context.Context, root, key string, item prot
 		h.audit(auditFact{Project: auditProject, Issue: auditIssue, Entry: auditEntryCardSend,
 			RequestID: key + "/actions", Candidate: item.PR.Head, Outcome: auditSkipped,
 			Reason: reason})
-		return nil
+		return false, nil
 	}
 	card, ok := h.cardPayload(item, root, mentions)
 	if !ok {
@@ -121,7 +126,7 @@ func (h *feishuHub) sendActions(ctx context.Context, root, key string, item prot
 		h.audit(auditFact{Project: auditProject, Issue: auditIssue, Entry: auditEntryCardSend,
 			RequestID: key + "/actions", Candidate: item.PR.Head, Outcome: auditSkipped,
 			Reason: "status_has_no_card", Effect: "status=" + item.Status})
-		return nil
+		return false, nil
 	}
 	f := auditFact{Project: auditProject, Issue: auditIssue, Entry: auditEntryCardSend,
 		RequestID: key + "/actions", Candidate: item.PR.Head,
@@ -156,7 +161,7 @@ func (h *feishuHub) sendActions(ctx context.Context, root, key string, item prot
 		// have delivered the mention-bearing card.
 		h.rollbackAttentionSnapshot(conv.ID, rolled)
 	}
-	return err
+	return err == nil, err
 }
 
 // saveActionCard records the just-echoed action-card message id on the

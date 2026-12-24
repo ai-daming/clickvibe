@@ -297,6 +297,46 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 	}
 	return nil
 }
+
+func startTeamWithInput(cmd *exec.Cmd, lock *os.File, payload []byte, timeout time.Duration) error {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("team input pipe: %w", err)
+	}
+	// cmd.Stdin as an io.Reader is copied asynchronously after Start
+	// returns; a Runner replacement may truncate the write, so only the
+	// write completion is awaited here, not Team exit. Serve cancellation
+	// does not affect this handoff.
+	cmd.Stdin = r
+	if err := startTeamProcess(cmd, lock); err != nil {
+		_ = r.Close()
+		_ = w.Close()
+		return err
+	}
+	_ = r.Close()
+	done := make(chan struct{})
+	timer := time.AfterFunc(timeout, func() {
+		_ = w.Close()
+		close(done)
+	})
+	_, err = w.Write(payload)
+	timedOut := !timer.Stop()
+	if timedOut {
+		<-done
+	} else {
+		_ = w.Close()
+	}
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		if timedOut {
+			return fmt.Errorf("team input write timed out after %s", timeout)
+		}
+		return fmt.Errorf("team input write: %w", err)
+	}
+	return nil
+}
+
 func start(ctx context.Context, logger *slog.Logger, configPath string, j p.Job, lock *os.File, c Config, report func(error)) error {
 	exe, err := os.Executable()
 	if err != nil {
@@ -307,12 +347,11 @@ func start(ctx context.Context, logger *slog.Logger, configPath string, j p.Job,
 		return e
 	}
 	cmd := exec.Command(exe, "team", "-config", configPath)
-	cmd.Stdin = strings.NewReader(string(b))
 	// No parent-side log handle at all: the child records its own bounded,
 	// redacted team.log under its spool lock, raw child stdout is discarded
 	// so private chat and model output never reach disk unfiltered, and a
 	// hot upgrade never depends on opening a file here.
-	if e = startTeamProcess(cmd, lock); e != nil {
+	if e = startTeamWithInput(cmd, lock, b, 30*time.Second); e != nil {
 		return e
 	}
 	go func() {

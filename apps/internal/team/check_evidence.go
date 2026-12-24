@@ -272,14 +272,18 @@ func (t *team) checkWorkdirLabel(wt string) string {
 // included) is returned for producers that keep the changed files readable;
 // the check report itself carries only the derived dirty flag.
 func (t *team) checkVersionSnapshot(ctx context.Context, wt string) (commit string, dirty *bool, status string, gaps []string) {
+	return t.checkVersionSnapshotWith(isolatedCommand(sandboxCommand), ctx, wt)
+}
+
+func (t *team) checkVersionSnapshotWith(build isolatedCommand, ctx context.Context, wt string) (commit string, dirty *bool, status string, gaps []string) {
 	sctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if out, err := privateGit(sctx, wt, "", "rev-parse", "HEAD"); err != nil {
+	if out, err := build.privateGit(sctx, wt, "", "rev-parse", "HEAD"); err != nil {
 		gaps = append(gaps, "pre-exec commit unavailable: "+t.checkDiagnostic(err.Error()))
 	} else {
 		commit = strings.TrimSpace(out)
 	}
-	if out, err := privateGit(sctx, wt, "", "status", "--porcelain"); err != nil {
+	if out, err := build.privateGit(sctx, wt, "", "status", "--porcelain"); err != nil {
 		gaps = append(gaps, "pre-exec dirty state unavailable: "+t.checkDiagnostic(err.Error()))
 	} else {
 		status = strings.TrimRight(out, "\n")
@@ -398,6 +402,10 @@ func (t *team) nextCheckEvidenceSeq(member string) int {
 //     caller's existing timeout handling, check event text, redaction,
 //     failure return and checksDesc unchanged.
 func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, journal EvidenceJournal, ident EvidenceIdent, meta checkEvidenceRun) (string, error) {
+	return t.runCheckEvidenceWith(isolatedCommand(sandboxCommand), ctx, argv, wt, journal, ident, meta)
+}
+
+func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, argv []string, wt string, journal EvidenceJournal, ident EvidenceIdent, meta checkEvidenceRun) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -431,7 +439,7 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 	var dirty *bool
 	if useJournal {
 		var versionGaps []string
-		commit, dirty, _, versionGaps = t.checkVersionSnapshot(ctx, wt)
+		commit, dirty, _, versionGaps = t.checkVersionSnapshotWith(build, ctx, wt)
 		for _, g := range versionGaps {
 			gaps.add(g)
 		}
@@ -548,29 +556,25 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 		startFailure(err)
 		return "", err
 	}
-	boxed, err := sandboxArgv(argv, wt, writableDirs(env))
+	cmd, waitStarted, err := build(ctx, argv, wt, writableDirs(env), append(checkBaseEnv(), env...), false)
 	if err != nil {
-		e := fmt.Errorf("filesystem isolation: %w", err)
-		startFailure(e)
-		return "", e
+		startFailure(err)
+		return "", err
 	}
-	managedCodex(boxed, argv)
-
-	cmd := newCheckCommand(ctx, boxed, wt, env)
 	cmd.Stdin = strings.NewReader("")
 	bounded := &boundedTail{max: textBound}
 
 	startedProc := false
 	var waitErr error
 	var drain drainResult
-	// The shared bounded drain: the process's own pipe descriptors are copied
-	// into the same writers, and an interrupted post-exit drain is named for
-	// both exit statuses — Go's ErrWaitDelay sentinel only covers successes.
-	watch, startErr := attachDrain(cmd, io.MultiWriter(&stdout, stdoutTap), io.MultiWriter(bounded, stderrTap))
+	toolName := filepath.Base(diagArgvOf(cmd, argv)[0])
+	watch, startErr := attachSandboxDrain(cmd, io.MultiWriter(&stdout, stdoutTap), io.MultiWriter(bounded, stderrTap), waitStarted)
 	if startErr != nil {
-		// Keep the exact failure shape runModelCommandWithStdout produces.
 		causeSource := startErr.Error()
-		e := fmt.Errorf("%s: %s", filepath.Base(boxed[0]), t.redactCheckText(tailLine(causeSource)))
+		if tail := bounded.bytes(); len(tail) > 0 {
+			causeSource += "\n" + string(tail)
+		}
+		e := fmt.Errorf("%s: %s", toolName, t.redactCheckText(tailLine(causeSource)))
 		if protocol.TransientWording(causeSource) {
 			err = &transientCommand{err: e}
 		} else {
@@ -578,12 +582,11 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 		}
 		startFailure(err)
 		return stdout.String(), err
-	} else {
-		startedProc = true
-		t.recordSession(watch.cmd.Process.Pid)
-		waitErr, drain = watch.wait()
-		err = waitErr
 	}
+	startedProc = true
+	t.recordSession(watch.cmd.Process.Pid)
+	waitErr, drain = watch.wait()
+	err = waitErr
 	drainInterrupted := drain.interrupted
 	if drainInterrupted && err == nil {
 		// A successful exit still must not pass when its output drain was cut
@@ -610,7 +613,7 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 			if tail := strings.TrimSpace(string(bounded.bytes())); tail != "" {
 				reason += "; last stderr: " + t.redactCheckText(tailCut(tail, textBound/2))
 			}
-			e := fmt.Errorf("%s: %s", filepath.Base(boxed[0]), reason)
+			e := fmt.Errorf("%s: %s", toolName, reason)
 			if protocol.TransientWording(reason) {
 				err = &transientCommand{err: e}
 			} else {
@@ -621,7 +624,7 @@ func (t *team) runCheckEvidence(ctx context.Context, argv []string, wt string, j
 			if len(bounded.bytes()) > 0 {
 				causeSource += "\n" + string(bounded.bytes())
 			}
-			e := fmt.Errorf("%s: %s", filepath.Base(boxed[0]), t.redactCheckText(tailLine(causeSource)))
+			e := fmt.Errorf("%s: %s", toolName, t.redactCheckText(tailLine(causeSource)))
 			if protocol.TransientWording(causeSource) {
 				err = &transientCommand{err: e}
 			} else {

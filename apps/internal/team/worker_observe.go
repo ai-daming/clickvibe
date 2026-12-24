@@ -202,16 +202,33 @@ func (t *team) observeWorkerTool(ctx context.Context, m *member, snaps ...*nativ
 }
 
 func privateGitIsAncestor(ctx context.Context, wt, ancestor, descendant string) (bool, error) {
-	argv, err := privateGitArgv([]string{"merge-base", "--is-ancestor", ancestor, descendant}, wt)
+	return isolatedCommand(sandboxCommand).privateGitIsAncestor(ctx, wt, ancestor, descendant)
+}
+
+func (build isolatedCommand) privateGitIsAncestor(ctx context.Context, wt, ancestor, descendant string) (bool, error) {
+	dctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	cmd, waitStarted, err := build.gitCommand(dctx, []string{"merge-base", "--is-ancestor", ancestor, descendant}, wt)
 	if err != nil {
 		return false, err
 	}
-	cmd := newCommand(ctx, argv, wt, nil)
-	if err := cmd.Run(); err != nil {
-		var ee *exec.ExitError
-		if errors.As(err, &ee) && ee.ExitCode() == 1 {
-			return false, nil
-		}
+	if err := cmd.Start(); err != nil {
+		return false, err
+	}
+	if err := waitStarted(); err != nil {
+		// The isolated inner git never launched: cancel and reap the outer
+		// process, then fail explicitly. The error is not an ExitError, so
+		// git's own "not an ancestor" exit code 1 stays distinguishable
+		// from an isolation launch failure (issue #904 C).
+		cancel()
+		_ = cmd.Wait()
+		return false, innerLaunchFailure(err)
+	}
+	err = cmd.Wait()
+	if ee, ok := err.(*exec.ExitError); ok && ee.ExitCode() == 1 {
+		return false, nil
+	}
+	if err != nil {
 		return false, err
 	}
 	return true, nil

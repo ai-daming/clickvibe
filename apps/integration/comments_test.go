@@ -106,7 +106,9 @@ func TestFeishuIssueCommentsAcrossChannels(t *testing.T) {
 	model := fake(t, t.TempDir(), "chat", "echo called >> "+calls+"\n"+`input=$(cat)
 case "$CLICKVIBE_TOOLS" in
  *cv_authorize_issue*) name=cv_authorize_issue; args='{}';;
- *cv_create_issue*) name=cv_create_issue; args='{"title":"选图标","body":"实现图标"}';;
+ *cv_create_issue*)
+   curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_prepare_issue","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 24
+   name=cv_create_issue; args='{"title":"选图标","body":"实现图标"}';;
  *) exit 12;;
 esac
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"'"$name"'","arguments":'"$args"'}}' "$CLICKVIBE_MCP" >/dev/null
@@ -316,8 +318,27 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	if err := desk.Finish(ctx, next.Claim, featureResult(t, next)); err != nil {
 		t.Fatal(err)
 	}
-	receive("等待批准")
-	result := click(receive("card:"), "approve")
+	// The approval notice (#783) precedes the release's own finish line,
+	// and both carry 等待批准: skip the text lines until the approval card
+	// arrives, whichever route delivered them.
+	seenApproval, card := false, ""
+	for i := 0; i < 5 && card == ""; i++ {
+		var got string
+		select {
+		case got = <-replies:
+		case <-time.After(15 * time.Second):
+			t.Fatal("Feishu approval card timed out")
+		}
+		if strings.Contains(got, "card:") {
+			card = got
+		} else if strings.Contains(got, "等待批准") {
+			seenApproval = true
+		}
+	}
+	if !seenApproval || card == "" {
+		t.Fatalf("expected an approval line and card, got approval=%v card=%q", seenApproval, card)
+	}
+	result := click(card, "approve")
 	if !strings.Contains(result, pr.Base) || !strings.Contains(result, "已合并") || !strings.Contains(result, "已完成") {
 		t.Fatal(result)
 	}

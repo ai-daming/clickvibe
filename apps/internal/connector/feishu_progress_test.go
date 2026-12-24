@@ -738,7 +738,7 @@ func TestFeishuProgressOperationalCardsStillWork(t *testing.T) {
 	// The signed needs-input action card for the same issue still posts into
 	// the same topic, untouched by the progress flow.
 	item := protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "demo-1"}, Status: "needs_input"}
-	if err := pt.hub.sendActions(context.Background(), "om_r1", "req-1", item); err != nil {
+	if _, err := pt.hub.sendActions(context.Background(), "om_r1", "req-1", item); err != nil {
 		t.Fatalf("sendActions: %v", err)
 	}
 	r := pt.waitReq()

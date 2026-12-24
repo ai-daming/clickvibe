@@ -955,7 +955,15 @@ func (s *Server) awaitApproval(ctx context.Context, pr p.Project, i p.Issue, d *
 	d.Wait = nil
 	d.Hold = "approval"
 	d.Detail = x.Summary
+	// A candidate that rests for the human's approval owes the channels the
+	// approval notice (#783): the stable identifier arms inside the decision
+	// before the save, so the crash window between that save and the
+	// emission leaves the identifier owed and the next reconciliation
+	// replays the very same id — never a lost or doubled card. A candidate
+	// that will proceed on its existing authorization owes nothing: it
+	// never rests in this hold and lands without an approval round.
 	if !x.Authorized {
+		armApprovalNotice(d, pr.Name, i.ID, x.PR.Head)
 		s.captureApprovalContext(ctx, pr, x)
 	}
 	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
@@ -963,15 +971,11 @@ func (s *Server) awaitApproval(ctx context.Context, pr p.Project, i p.Issue, d *
 		return e
 	}
 	if !x.Authorized {
-		// A live runner's release announces the result. A standalone recovery
-		// that opens the gate after CI or reconciles an interrupted write has
-		// no release to deliver its approval notice.
-		if s.issueLeaseKey(pr.Name, i.ID) == "" {
-			it := s.item(pr.Name, i, *d)
-			req := deliveryReq(pr, i, "approval-notice", x.PR.Head, len(d.Rounds))
-			s.announce(req, "approval", it, it.Reply())
-		}
-		return nil
+		// The stable identifier armed before the save drives the approval
+		// notice on every path — fresh runner delivery, standalone recovery
+		// after hosted CI, and interrupted-write reconciliation — so the
+		// channels dedupe on it and never see a second unleased announce.
+		return s.approvalNotice(ctx, pr, i, d)
 	}
 	return s.land(ctx, pr, i, d, resumed || x.Approval != nil)
 }

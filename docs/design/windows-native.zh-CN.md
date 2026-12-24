@@ -1,6 +1,6 @@
 # ClickVibe 原生 Windows 适配设计
 
-**设计提案。本次只做 Windows 原生适配，整体架构、三端共用的业务规则和 macOS、Linux 的现有行为均不变。** 本文给出四个程序的适配方案、交付顺序和验收方法。文末单列已完成的实验，正式程序尚未移植。
+**设计提案。本次只做 Windows 原生适配，整体架构、三端共用的业务规则和 macOS、Linux 的现有行为均不变。** 本文给出四个程序的适配方案、交付顺序和验收方法。Runner 的实机进展见[第二阶段工单验收](windows-runner-stage2-acceptance.zh-CN.md)和[第三阶段常驻热升级验收](windows-runner-stage3-acceptance.zh-CN.md)。
 
 目标是在 Windows 本机直接运行 `clickvibe-runner.exe`、`clickvibe-server.exe`、`clickvibe-intake.exe` 和 `clickvibe-backup.exe`，无需 WSL、虚拟机或 Docker。第一步让 Windows 测试机上的 Runner 连接独立的测试 Server。最终验证 Windows 单机运行和与现有 macOS、Linux 机器混合运行。
 
@@ -136,7 +136,7 @@ Windows 会在进入容器后[重写部分环境变量](https://github.com/micro
 
 ## 附录 A　前期实验与证据边界
 
-**这些是独立实验结果。正式 Runner 写隔离、热升级和跨机接管均未在 Windows 端到端验收。**
+**本附录记录移植前的独立实验。当时尚未在 Windows 端到端验收正式 Runner 的写隔离、热升级和跨机接管。**
 
 基线为 `dev` 的 `cbfdf59d`，另在 `origin/dev` 的 `fc5fea02` 和 `3f3ce103` 快照复查。用 Go 1.27.4、`GOOS=windows GOARCH=amd64 CGO_ENABLED=0` 交叉编译。四个命令涉及的 245 个外部 Go 包均可编译。四个命令本身都失败，首批报错来自 `tempwrite`、`gitexec`、`gocache`、`backup` 的 Unix 文件锁、文件身份与进程组相关调用。后续还会遇到 [Windows 上主动拒绝启动的隔离入口](../../apps/internal/team/fsbox_other.go)和[缺失的进程活动采样](../../apps/internal/team/pgid_activity_other.go)。
 

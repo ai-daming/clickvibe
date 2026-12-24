@@ -26,6 +26,13 @@ type fsReplyReq struct {
 	text   string
 }
 
+// fsCardReq is one interactive card delivered on the reply endpoint (#783).
+type fsCardReq struct {
+	uuid    string
+	rootID  string
+	content string
+}
+
 type fsDMReq struct {
 	receiveID string
 	uuid      string
@@ -38,6 +45,9 @@ type fsDMReq struct {
 type fakeFeishu struct {
 	mu          sync.Mutex
 	replies     chan fsReplyReq
+	cards       chan fsCardReq // interactive cards delivered in-thread
+	failCard    bool           // definite failure: HTTP 500 on a card send
+	dropCard    bool           // unknown outcome: card landed, response lost
 	dms         []fsDMReq
 	roots       chan fsRootReq
 	reacts      chan string // message ids that received an emoji reaction
@@ -106,7 +116,7 @@ type fsUploadRec struct {
 }
 
 func newFakeFeishu(secret string) *fakeFeishu {
-	return &fakeFeishu{replies: make(chan fsReplyReq, 32), roots: make(chan fsRootReq, 32), reacts: make(chan string, 32), secret: secret,
+	return &fakeFeishu{replies: make(chan fsReplyReq, 32), cards: make(chan fsCardReq, 32), roots: make(chan fsRootReq, 32), reacts: make(chan string, 32), secret: secret,
 		histBase: time.Now().Add(-89 * time.Minute), media: map[string]fsMediaFile{}, failMedia: map[string]bool{}}
 }
 
@@ -347,6 +357,7 @@ func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
 		var req struct {
 			Kind    string `json:"msg_type"`
 			Content string `json:"content"`
+			UUID    string `json:"uuid"`
 		}
 		raw, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
 		if err != nil {
@@ -365,12 +376,20 @@ func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
 		parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 		f.mu.Lock()
 		fail, drop := f.failReply, f.dropReply
+		if req.Kind == "interactive" && (f.failCard || f.dropCard) {
+			// #783: an independent failure mode for the action-card part, so
+			// a test can fail only the card while the text reply succeeds.
+			fail, drop = f.failCard, f.dropCard
+		}
 		if !fail {
 			f.replyLanded++
 		}
 		f.mu.Unlock()
 		if !fail {
 			f.replies <- fsReplyReq{kind: req.Kind, rootID: parts[4], auth: auth, text: obj.Text}
+			if req.Kind == "interactive" {
+				f.cards <- fsCardReq{uuid: req.UUID, rootID: parts[4], content: req.Content}
+			}
 		}
 		if drop && !fail {
 			if hj, ok := w.(http.Hijacker); ok {
@@ -511,6 +530,31 @@ func (f *fakeFeishu) waitRoot(t *testing.T) fsRootReq {
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for a Feishu top-level message")
 		return fsRootReq{}
+	}
+}
+
+func (f *fakeFeishu) setFailCard(v bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failCard = v
+}
+
+// setDropCard makes the card land and then lose the response, the classic
+// unknown outcome: the provider may have delivered the mention-bearing card.
+func (f *fakeFeishu) setDropCard(v bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.dropCard = v
+}
+
+func (f *fakeFeishu) waitCard(t *testing.T) fsCardReq {
+	t.Helper()
+	select {
+	case req := <-f.cards:
+		return req
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for a Feishu card")
+		return fsCardReq{}
 	}
 }
 
@@ -880,7 +924,9 @@ func TestFeishuChatCannotOperateEvenForApprover(t *testing.T) {
 		})
 	})
 	// A status question is answered by the agent with actual project context.
-	ft.eng.cfg.setModel(t, []string{"/bin/sh", "-c", `case "$(cat)" in *demo-1*abc123fullhead*) echo "demo-1 在等你审核";; *) exit 5;; esac`})
+	ft.eng.cfg.setModel(t, []string{"/bin/sh", "-c", `cat >/dev/null
+out=$(curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_issues","arguments":{}}}' "$CLICKVIBE_MCP") || exit 5
+case "$out" in *demo-1*abc123fullhead*) echo "demo-1 在等你审核";; *) exit 5;; esac`})
 	ft.postEvent(fsMsgBody("evt-a1", "om-a1", "", "oc-a", "p2p", "user", fsOIDA, "有什么待批的吗？"))
 	if req := ft.feishu.waitReply(t); !strings.Contains(req.text, "demo-1 在等你审核") {
 		t.Fatal(req.text)
