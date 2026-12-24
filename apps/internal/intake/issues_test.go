@@ -651,6 +651,106 @@ func TestStartRoundCreatesInSameRound(t *testing.T) {
 	}
 }
 
+func issueTestRecheckDraftJSON(duplicates string) string {
+	return `{"title":"修复登录超时","body":"` + `## Problem & Evidence\n- 登录超时\n\n## Goal\n- 修复登录超时` + `","duplicates":` + duplicates + `}`
+}
+
+// A duplicate created after cv_prepare_issue in the same turn must still be
+// recognized before an authorized create writes.
+func TestSameTurnCreateRechecksDuplicateAddedAfterPrepare(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	dup := issueTestItem("dup-1", "登录超时修复", "已存在的登录超时需求")
+	// prepare sees no open issues; the submit and stability checks see dup.
+	backend.queueItems("demo", []protocol.Item{}, []protocol.Item{dup}, []protocol.Item{dup})
+	discussion := []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_create_issue", args: issueTestDraftJSON},
+	}
+	recheck := []issueTestTool{{name: "cv_draft", args: issueTestRecheckDraftJSON(`["dup-1"]`)}}
+	script := issueTestBranchScript(t, discussion, recheck, "已提交。", "发现重复。")
+	h := issueTestHandler(t, srv, script)
+	q := dialog.Request{
+		Scope: "scope-same-turn-create", Project: "demo", NextVersion: 1, Start: true,
+		Messages: []dialog.Message{{ID: "m-same-turn-create", Role: "user", Text: "请直接开始实现"}},
+	}
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if resp.Conflict != "" {
+		t.Fatalf("duplicate found during recheck must return a draft preview, got %+v", resp)
+	}
+	if resp.Draft == nil || len(resp.Draft.Duplicates) != 1 || resp.Draft.Duplicates[0].ID != "dup-1" {
+		t.Fatalf("newly added duplicate must attach to the draft: %+v", resp.Draft)
+	}
+	if resp.Draft.IssueDigest != issueDigest([]protocol.Item{dup}) {
+		t.Fatalf("draft digest = %q, want current open-set digest", resp.Draft.IssueDigest)
+	}
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("newly added duplicate must block create: %+v", creates)
+	}
+	if got := backend.listCount("demo"); got != 3 {
+		t.Fatalf("list calls = %d, want prepare + submit + post-recheck = 3", got)
+	}
+}
+
+// The same freshness check applies to a draft preview: stale preparation must
+// recheck against the live list and expose the new duplicate.
+func TestSameTurnDraftRechecksDuplicateAddedAfterPrepare(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	dup := issueTestItem("dup-1", "登录超时修复", "已存在的登录超时需求")
+	backend.queueItems("demo", []protocol.Item{}, []protocol.Item{dup}, []protocol.Item{dup})
+	discussion := []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_draft", args: issueTestDraftJSON},
+	}
+	recheck := []issueTestTool{{name: "cv_draft", args: issueTestRecheckDraftJSON(`["dup-1"]`)}}
+	script := issueTestBranchScript(t, discussion, recheck, "草稿已整理。", "发现重复。")
+	h := issueTestHandler(t, srv, script)
+	q := dialog.Request{
+		Scope: "scope-same-turn-draft", Project: "demo", NextVersion: 1,
+		Messages: []dialog.Message{{ID: "m-same-turn-draft", Role: "user", Text: "先给一个登录超时的草稿预览"}},
+	}
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if resp.Draft == nil || len(resp.Draft.Duplicates) != 1 || resp.Draft.Duplicates[0].ID != "dup-1" {
+		t.Fatalf("newly added duplicate must attach to the preview: %+v", resp.Draft)
+	}
+	if resp.Draft.IssueDigest != issueDigest([]protocol.Item{dup}) {
+		t.Fatalf("draft digest = %q, want current open-set digest", resp.Draft.IssueDigest)
+	}
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("preview must not create: %+v", creates)
+	}
+	if got := backend.listCount("demo"); got != 3 {
+		t.Fatalf("list calls = %d, want prepare + submit + post-recheck = 3", got)
+	}
+}
+
+func TestSameTurnSubmissionConflictsWhenIssueSetKeepsMoving(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	dup1 := issueTestItem("dup-1", "登录超时修复", "第一个重复需求")
+	dup2 := issueTestItem("dup-2", "登录超时补充", "复核期间新增的重复需求")
+	backend.queueItems("demo", []protocol.Item{}, []protocol.Item{dup1}, []protocol.Item{dup1, dup2})
+	discussion := []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_create_issue", args: issueTestDraftJSON},
+	}
+	recheck := []issueTestTool{{name: "cv_draft", args: issueTestRecheckDraftJSON(`["dup-1"]`)}}
+	script := issueTestBranchScript(t, discussion, recheck, "已提交。", "发现重复。")
+	h := issueTestHandler(t, srv, script)
+	q := dialog.Request{
+		Scope: "scope-same-turn-moving", Project: "demo", NextVersion: 1, Start: true,
+		Messages: []dialog.Message{{ID: "m-same-turn-moving", Role: "user", Text: "请直接开始实现"}},
+	}
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if resp.Conflict != "changed" {
+		t.Fatalf("moving open set must return changed conflict, got %+v", resp)
+	}
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("moving open set must not create: %+v", creates)
+	}
+	if got := backend.listCount("demo"); got != 3 {
+		t.Fatalf("list calls = %d, want prepare + submit + post-recheck = 3", got)
+	}
+}
+
 func TestIssuesReadStaysWithinProject(t *testing.T) {
 	backend, srv := newIssueTestBackend(t, "demo", "other")
 	backend.setItems("demo", issueTestItem("demo-7", "本项目工单", "demo-body"))

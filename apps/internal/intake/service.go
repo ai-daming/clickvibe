@@ -210,12 +210,26 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 		if err != nil {
 			return result, err
 		}
-		dups, e := validateDuplicates(items, out.Duplicates)
-		if e != nil {
-			return result, e
+		d := &draft{Version: q.NextVersion, RequestID: rand.Text(), Title: strings.TrimSpace(out.Title), Body: strings.TrimSpace(out.Body), At: time.Now(), IssueDigest: snap.Digest}
+		if issueDigest(items) == snap.Digest {
+			dups, e := validateDuplicates(items, out.Duplicates)
+			if e != nil {
+				return result, e
+			}
+			d.Duplicates = dups
+		} else {
+			// A changed open set invalidates the model's comparison against
+			// the prepared snapshot; recheck against the live list before
+			// exposing or writing the draft.
+			if err := m.recheckStaleDuplicates(ctx, desk, q.Project, items, d, &result); err != nil {
+				return result, err
+			}
+			if result.Conflict != "" {
+				return result, nil
+			}
 		}
-		result.Draft = &draft{Version: q.NextVersion, RequestID: rand.Text(), Title: strings.TrimSpace(out.Title), Body: strings.TrimSpace(out.Body), At: time.Now(), Duplicates: dups, IssueDigest: issueDigest(items)}
-		if out.Create && len(dups) == 0 {
+		result.Draft = d
+		if out.Create && len(d.Duplicates) == 0 {
 			latest, err := desk.Items(ctx, q.Project)
 			if err == nil {
 				err = m.confirm(ctx, desk, q, latest, &result)
@@ -227,28 +241,45 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	return result, err
 }
 
+// recheckStaleDuplicates revalidates a draft's duplicate judgment when the
+// live open set no longer matches its recorded snapshot digest. A changed
+// open set invalidates the earlier comparison: an independent model check
+// identifies duplicates from the current list, and a list that keeps moving
+// yields Conflict "changed" without writing.
+func (m *modelRunner) recheckStaleDuplicates(ctx context.Context, desk *intakeapi.Client, project string, items []protocol.Item, d *draft, result *dialog.Response) error {
+	digest := issueDigest(items)
+	if digest == d.IssueDigest {
+		return nil
+	}
+	ids, err := m.recheckDuplicates(ctx, project, d.Title, d.Body, items)
+	if err != nil {
+		return err
+	}
+	latest, err := desk.Items(ctx, project)
+	if err != nil {
+		return err
+	}
+	if issueDigest(latest) != digest {
+		result.Conflict = "changed"
+		return nil
+	}
+	d.Duplicates, err = validateDuplicates(latest, ids)
+	if err != nil {
+		return err
+	}
+	d.IssueDigest = digest
+	return nil
+}
+
 // A changed open set invalidates the model's earlier comparison. Recheck
 // without write tools and ensure the snapshot is still current before create.
 func (m *modelRunner) confirm(ctx context.Context, desk *intakeapi.Client, q dialog.Request, items []protocol.Item, result *dialog.Response) error {
 	d := result.Draft
-	if digest := issueDigest(items); digest != d.IssueDigest {
-		ids, err := m.recheckDuplicates(ctx, q.Project, d.Title, d.Body, items)
-		if err != nil {
-			return err
-		}
-		latest, err := desk.Items(ctx, q.Project)
-		if err != nil {
-			return err
-		}
-		if issueDigest(latest) != digest {
-			result.Conflict = "changed"
-			return nil
-		}
-		d.Duplicates, err = validateDuplicates(latest, ids)
-		if err != nil {
-			return err
-		}
-		d.IssueDigest = digest
+	if err := m.recheckStaleDuplicates(ctx, desk, q.Project, items, d, result); err != nil {
+		return err
+	}
+	if result.Conflict != "" {
+		return nil
 	}
 	for _, dup := range d.Duplicates {
 		if !slices.Contains(q.Ack, dup.ID) {
