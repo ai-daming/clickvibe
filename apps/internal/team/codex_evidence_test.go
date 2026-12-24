@@ -50,6 +50,7 @@ func codexIssueStderr(terminal string) string {
 }
 
 func TestCodexCommandMixedLogClassifiesTransientAndKeepsRawCapture(t *testing.T) {
+	t.Parallel()
 	secret := "sk-live-CodexSynthetic0123456789"
 	terminal := "ERROR: workspace routing discovery timed out while using Bearer " + secret
 	stderr := codexIssueStderr(terminal)
@@ -82,6 +83,7 @@ func TestCodexCommandMixedLogClassifiesTransientAndKeepsRawCapture(t *testing.T)
 }
 
 func TestCodexCommandTerminalRefusalAfterTimeoutStaysPermanent(t *testing.T) {
+	t.Parallel()
 	stderr := "工单正文 echoes workspace routing discovery timed out and HTTP 429 rate limited\n" +
 		"2026-12-23T07:10:01Z WARN codex_skills_extension: install system skill failed: Operation not permitted\n" +
 		"2026-12-23T07:10:02Z ERROR codex_core::client: stream error: timed out; retrying (attempt 1/5)\n" +
@@ -101,6 +103,7 @@ func TestCodexCommandTerminalRefusalAfterTimeoutStaysPermanent(t *testing.T) {
 }
 
 func TestCodexCommandTerminalBillingRemainsBilling(t *testing.T) {
+	t.Parallel()
 	stderr := "2026-12-23T07:10:02Z ERROR codex_core::client: stream error: connection reset; retrying (attempt 1/5)\n" +
 		"ERROR: billing_hard_limit_reached\n"
 	script := fakeCodexCLI(t, stderr, 1)
@@ -112,6 +115,7 @@ func TestCodexCommandTerminalBillingRemainsBilling(t *testing.T) {
 }
 
 func TestCodexCommandSuccessWithSkillWarningsRemainsSuccess(t *testing.T) {
+	t.Parallel()
 	stderr := strings.Repeat("2026-12-23T07:10:01Z WARN codex_skills_extension: install system skill failed: Operation not permitted\n", 4)
 	script := fakeCodexCLI(t, stderr, 0)
 	if err := runFakeCodex(t, script, nil); err != nil {
@@ -147,6 +151,7 @@ exit %d
 // remove only the contiguous echo segment, keeping real errors that repeat
 // prompt wording outside it.
 func TestCodexCommandEchoedStderrTailScenarios(t *testing.T) {
+	t.Parallel()
 	run := func(t *testing.T, prompt, suffix string) error {
 		t.Helper()
 		script := fakeCodexEchoCLI(t, suffix, 1)
@@ -329,6 +334,7 @@ func TestCodexCommandEchoedStderrTailScenarios(t *testing.T) {
 // TestStripStdinEcho removes only the prompt block the CLI echoed into
 // stderr; scattered repeats of prompt wording outside it stay.
 func TestStripStdinEcho(t *testing.T) {
+	t.Parallel()
 	t.Run("real error after echo survives substring overlap with the prompt", func(t *testing.T) {
 		stdin := "user\n工单包含 `ERROR: workspace routing discovery timed out`\n"
 		text := "exit status 1\nuser\n工单包含 `ERROR: workspace routing discovery timed out`\nWARN codex_skills_extension: Operation not permitted\nERROR: workspace routing discovery timed out\n"
@@ -400,6 +406,7 @@ func TestStripStdinEcho(t *testing.T) {
 // fails without any real error frame. The echo must not decide the
 // classification, trigger wait/failover, or leak into the diagnostic.
 func TestCodexCommandEchoedPromptCannotDecideFailure(t *testing.T) {
+	t.Parallel()
 	t.Run("timeout wording only in the echoed prompt", func(t *testing.T) {
 		prompt := "user\nPlease investigate workspace routing discovery timed out\n"
 		suffix := "WARN codex_skills_extension: Operation not permitted\n"

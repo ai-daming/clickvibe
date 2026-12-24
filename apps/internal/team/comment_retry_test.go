@@ -88,6 +88,7 @@ func retryTeam(s protocol.Sink) *team {
 // happens in place, succeeds, and the comments come back without an error
 // — the Team never sees the failure.
 func TestReadCommentsBoundedRecoversInPlace(t *testing.T) {
+	t.Parallel()
 	sink := &flakyCommentsSink{memSink: &memSink{repo: "r", comments: []protocol.Comment{{ID: "u1", Role: "user", Text: "carry on"}}}, fails: 2}
 	tm := retryTeam(sink)
 	start := time.Now()
@@ -126,6 +127,7 @@ func TestReadCommentsBoundedRecoversInPlace(t *testing.T) {
 // the read's own error: the caller keeps the existing auto-wait exit, and
 // the total added latency stays bounded.
 func TestReadCommentsBoundedExhaustsWindow(t *testing.T) {
+	t.Parallel()
 	sink := &flakyCommentsSink{memSink: &memSink{repo: "r"}, fails: 100}
 	tm := retryTeam(sink)
 	start := time.Now()
@@ -147,6 +149,7 @@ func TestReadCommentsBoundedExhaustsWindow(t *testing.T) {
 // A permanent failure (401 wording without the typed marker) never
 // retries: the first failing read surfaces at once, with no backoff spent.
 func TestReadCommentsBoundedPermanentFailureNoRetry(t *testing.T) {
+	t.Parallel()
 	sink := &flakyCommentsSink{memSink: &memSink{repo: "r"}, perm: &plainSinkErr{msg: "comments: HTTP 401: Bad credentials"}}
 	tm := retryTeam(sink)
 	start := time.Now()
@@ -165,6 +168,7 @@ func TestReadCommentsBoundedPermanentFailureNoRetry(t *testing.T) {
 // A cancelled context cuts the pending backoff short: the retry loop
 // returns the context error without another read.
 func TestReadCommentsBoundedCancellationIsPrompt(t *testing.T) {
+	t.Parallel()
 	sink := &flakyCommentsSink{memSink: &memSink{repo: "r"}, fails: 100}
 	tm := retryTeam(sink)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -189,6 +193,7 @@ func TestReadCommentsBoundedCancellationIsPrompt(t *testing.T) {
 // loop with the last upstream transient error, never a local timeout, so
 // the caller's wait wording names the real upstream cause.
 func TestReadCommentsBoundedInternalDeadlineDuringRetryIO(t *testing.T) {
+	t.Parallel()
 	sink := &flakyCommentsSink{memSink: &memSink{repo: "r"}, fails: 1, blockAfter: 10}
 	tm := retryTeam(sink)
 	start := time.Now()
@@ -211,6 +216,7 @@ func TestReadCommentsBoundedInternalDeadlineDuringRetryIO(t *testing.T) {
 // retry context ends at once and the context error is returned, not a
 // deadline or a transient.
 func TestReadCommentsBoundedParentCancelDuringRetryIO(t *testing.T) {
+	t.Parallel()
 	sink := &flakyCommentsSink{memSink: &memSink{repo: "r"}, fails: 1, blockAfter: 10}
 	tm := retryTeam(sink)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -231,6 +237,7 @@ func TestReadCommentsBoundedParentCancelDuringRetryIO(t *testing.T) {
 // A cancelled parent is checked before any read: nothing is read at all
 // and the context error comes back at once.
 func TestReadCommentsBoundedParentCancelBeforeRead(t *testing.T) {
+	t.Parallel()
 	sink := &flakyCommentsSink{memSink: &memSink{repo: "r"}, fails: 1}
 	tm := retryTeam(sink)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -254,6 +261,7 @@ func TestReadCommentsBoundedParentCancelBeforeRead(t *testing.T) {
 // slow initial read runs on the parent's own bound (no deadline) and does
 // not eat into the window, which still covers the retry that follows.
 func TestReadCommentsBoundedWindowStartsAfterFirstTransient(t *testing.T) {
+	t.Parallel()
 	sink := &flakyCommentsSink{memSink: &memSink{repo: "r", comments: []protocol.Comment{{ID: "u1", Role: "user", Text: "carry on"}}}, fails: 1, slowFirst: 400 * time.Millisecond}
 	tm := retryTeam(sink)
 	tm.commentRetryAttempts, tm.commentRetryBackoff = 1, fastRetry(1)
@@ -282,6 +290,7 @@ func TestReadCommentsBoundedWindowStartsAfterFirstTransient(t *testing.T) {
 // A cancellation during the very first read ends the call at once with the
 // context error: no retry window is opened, no further read happens.
 func TestReadCommentsBoundedCancelDuringInitialRead(t *testing.T) {
+	t.Parallel()
 	sink := &flakyCommentsSink{memSink: &memSink{repo: "r"}, fails: 0, blockAfter: 1}
 	tm := retryTeam(sink)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -307,6 +316,7 @@ func TestReadCommentsBoundedCancelDuringInitialRead(t *testing.T) {
 // so a parent cancellation ends it and the loop returns the context error
 // instead of hanging on a stuck diagnostic sink.
 func TestReadCommentsBoundedBlockedObservationYieldsToCancel(t *testing.T) {
+	t.Parallel()
 	sink := &flakyCommentsSink{memSink: &memSink{repo: "r", comments: []protocol.Comment{{ID: "u1", Role: "user", Text: "carry on"}}}, fails: 1, blockLog: true}
 	tm := retryTeam(sink)
 	tm.commentRetryAttempts, tm.commentRetryBackoff = 2, fastRetry(2)
@@ -340,6 +350,7 @@ func fastRetry(attempts int) func(attempt int) time.Duration {
 // though the retry's observation write fails. The diagnostic write is
 // best-effort: its failure must not set t.logErr and end a recovered run.
 func TestAbsorbCommentsRecoveredInPlaceSurvivesFailingObservation(t *testing.T) {
+	t.Parallel()
 	sink := &flakyCommentsSink{memSink: &memSink{repo: "r", failOn: 1, comments: []protocol.Comment{{ID: "u1", Role: "user", Text: "carry on"}}}, fails: 1}
 	tm := retryAbsorbTeam(sink)
 	tm.commentRetryAttempts, tm.commentRetryBackoff = 1, fastRetry(1)
@@ -367,6 +378,7 @@ func TestAbsorbCommentsRecoveredInPlaceSurvivesFailingObservation(t *testing.T) 
 // signal fires, and the run ends with the same auto-wait result carrying
 // the sanitized upstream cause.
 func TestAbsorbCommentsPersistentTransientEndsWithWaitResult(t *testing.T) {
+	t.Parallel()
 	sink := &flakyCommentsSink{memSink: &memSink{repo: "r"}, fails: 100}
 	tm := retryAbsorbTeam(sink)
 	tm.commentRetryAttempts, tm.commentRetryBackoff = 1, fastRetry(1)
@@ -393,6 +405,7 @@ func TestAbsorbCommentsPersistentTransientEndsWithWaitResult(t *testing.T) {
 // recovers inside the in-place window never fires the auto-wait signal —
 // the Team keeps running with its context intact.
 func TestAbsorbCommentsTransientBurstRecoversInPlace(t *testing.T) {
+	t.Parallel()
 	sink := &flakyCommentsSink{memSink: &memSink{repo: "r", comments: []protocol.Comment{{ID: "u1", Role: "user", Text: "carry on"}}}, fails: 2}
 	tm := retryAbsorbTeam(sink)
 	tm.commentRetryAttempts, tm.commentRetryBackoff = 2, fastRetry(2)
@@ -413,6 +426,7 @@ func TestAbsorbCommentsTransientBurstRecoversInPlace(t *testing.T) {
 // window, so the derived deadline deterministically expires first. A
 // shrunken window keeps the test fast; the default policy is untouched.
 func TestReadCommentsBoundedWindowExpiryDuringBackoffSkipsRead(t *testing.T) {
+	t.Parallel()
 	sink := &flakyCommentsSink{memSink: &memSink{repo: "r"}, fails: 100}
 	tm := retryTeam(sink)
 	tm.commentRetryAttempts = 2
@@ -439,6 +453,7 @@ func TestReadCommentsBoundedWindowExpiryDuringBackoffSkipsRead(t *testing.T) {
 // before the first read completes, and the outcome stays deterministic
 // even though the select branch is not.
 func TestReadCommentsBoundedCancelDuringBackoffBeatsTransient(t *testing.T) {
+	t.Parallel()
 	sink := &flakyCommentsSink{memSink: &memSink{repo: "r"}, fails: 100, blockAfter: 100}
 	tm := retryTeam(sink)
 	tm.commentRetryAttempts = 3

@@ -60,6 +60,7 @@ func review872CallTeam(t *testing.T, m *member, archived map[string]string) (*to
 }
 
 func TestReviewToolSchemasByInvitation(t *testing.T) {
+	t.Parallel()
 	tools := []string{"cv_approve", "cv_changes", "cv_wait"}
 	for _, tc := range []struct {
 		name       string
@@ -157,6 +158,7 @@ func TestReviewToolSchemasByInvitation(t *testing.T) {
 }
 
 func TestReviewToolLegacyFieldsReachEveryFormalAction(t *testing.T) {
+	t.Parallel()
 	archived := map[string]string{"design.md": "digest-a", "other.md": "digest-a"}
 	for _, tool := range []string{"cv_approve", "cv_changes", "cv_wait"} {
 		t.Run(tool, func(t *testing.T) {
@@ -175,6 +177,7 @@ func TestReviewToolLegacyFieldsReachEveryFormalAction(t *testing.T) {
 }
 
 func TestReviewToolLegacyObjectArgumentsReachValidation(t *testing.T) {
+	t.Parallel()
 	archived := map[string]string{"design.md": "digest-a", "other.md": "digest-a"}
 	approve := func(t *testing.T, m *member, args string) (string, bool, *memSink) {
 		t.Helper()

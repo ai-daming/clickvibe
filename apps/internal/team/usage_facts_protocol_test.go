@@ -17,6 +17,7 @@ import (
 )
 
 func TestUsageJSONDecodesIntoJournalUsage(t *testing.T) {
+	t.Parallel()
 	fixture := strings.Join([]string{
 		`{"type":"session","version":3,"id":"sess-pi","timestamp":"2026-12-22T00:00:00.000Z","cwd":"/work"}`,
 		`{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-12-22T00:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"working"}],"api":"openai-completions","provider":"zai","model":"glm-test","usage":{"input":12,"output":3,"cost":{"total":0.001}},"stopReason":"stop","responseId":"resp_1","timestamp":1797811202000}}`,

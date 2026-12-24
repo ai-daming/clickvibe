@@ -101,7 +101,7 @@ func TestReviewConversationResumesAfterTwoUnconfirmedWrites(t *testing.T) {
 
 func testReviewConversation(t *testing.T, failWrites int, storeSecond bool) {
 	t.Helper()
-	useSandboxStandinIfNestedDenied(t)
+	parallelSyncTest(t)
 	repo, bin, dir := launchFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
@@ -271,7 +271,7 @@ func (s *reviewRecoverySink) RecordReview(ctx context.Context, r p.Review) error
 }
 
 func TestReviewConversationRecoversAndChecksReworkAndLateFeedback(t *testing.T) {
-	useSandboxStandinIfNestedDenied(t)
+	parallelSyncTest(t)
 	repo, bin, dir := launchFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)

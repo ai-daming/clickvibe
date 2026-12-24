@@ -41,6 +41,7 @@ func requireFact(t *testing.T, spool string) ([]usage.Fact, usageCounts, nativeE
 }
 
 func TestUsageFactsPiReportedZeroAndMissing(t *testing.T) {
+	t.Parallel()
 	fixture := strings.Join([]string{
 		`{"type":"session","version":3,"id":"sess-pi","timestamp":"2026-12-22T00:00:00.000Z","cwd":"/work"}`,
 		// Reported usage with a real cacheRead zero and a CLI cost object.
@@ -102,6 +103,7 @@ func TestUsageFactsPiReportedZeroAndMissing(t *testing.T) {
 }
 
 func TestUsageFactsClaudeTokensAndTerminalOnly(t *testing.T) {
+	t.Parallel()
 	t.Run("transcript requests carry provider tokens", func(t *testing.T) {
 		fixture := strings.Join([]string{
 			`{"type":"assistant","message":{"id":"msg_1","type":"message","role":"assistant","model":"glm-test","content":[{"type":"text","text":"checking"}],"stop_reason":"tool_use","usage":{"input_tokens":100,"output_tokens":20,"cache_read_input_tokens":4,"cache_creation_input_tokens":6}},"uuid":"a1","timestamp":"2026-12-22T00:00:01Z","sessionId":"sess-c","version":"2.1.222"}`,
@@ -155,6 +157,7 @@ func TestUsageFactsClaudeTokensAndTerminalOnly(t *testing.T) {
 }
 
 func TestUsageFactsCodexDualSourceAndReplayDedup(t *testing.T) {
+	t.Parallel()
 	fixture := strings.Join([]string{
 		`{"timestamp":"2026-12-22T00:00:00Z","type":"session_meta","payload":{"session_id":"sess-codex","id":"sess-codex","timestamp":"2026-12-22T00:00:00Z","cli_version":"0.178.0","model_provider":"openai","cwd":"/work"}}`,
 		`{"timestamp":"2026-12-22T00:00:00.200Z","type":"turn_context","payload":{"model":"gpt-test","cwd":"/work"}}`,
@@ -197,6 +200,7 @@ func TestUsageFactsCodexDualSourceAndReplayDedup(t *testing.T) {
 }
 
 func TestUsageFactsReplayWritesIdenticalBytes(t *testing.T) {
+	t.Parallel()
 	fixture := strings.Join([]string{
 		`{"type":"session","version":3,"id":"sess-pi","timestamp":"2026-12-22T00:00:00.000Z","cwd":"/work"}`,
 		`{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-12-22T00:00:02.000Z","message":{"role":"assistant","content":[{"type":"text","text":"hi"}],"provider":"zai","model":"glm-test","usage":{"input":5,"output":1},"stopReason":"stop","responseId":"r1","timestamp":1797811202000}}`,
@@ -223,6 +227,7 @@ func TestUsageFactsReplayWritesIdenticalBytes(t *testing.T) {
 }
 
 func TestUsageFactsZstdRescanMatchesPlain(t *testing.T) {
+	t.Parallel()
 	raw := `{"timestamp":"2026-12-22T00:00:00Z","type":"session_meta","payload":{"session_id":"s-z","cli_version":"0.178.0","model_provider":"openai"}}` + "\n" +
 		`{"timestamp":"2026-12-22T00:00:01Z","type":"token_usage_record","payload":{"model":"gpt-test","response_id":"r1","usage":{"input_tokens":1,"output_tokens":2}}}` + "\n" +
 		`{"timestamp":"2026-12-22T00:00:02Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"ok"}}` + "\n"
@@ -269,6 +274,7 @@ func TestUsageFactsZstdRescanMatchesPlain(t *testing.T) {
 }
 
 func TestUsageFactsIncompleteCodexIsMissingNotZero(t *testing.T) {
+	t.Parallel()
 	fixture := `{"timestamp":"2026-12-22T00:00:00Z","type":"session_meta","payload":{"session_id":"s","cli_version":"0.178.0","model_provider":"openai"}}` + "\n" +
 		`{"timestamp":"2026-12-22T00:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}}` + "\n"
 	state := t.TempDir()
@@ -292,6 +298,7 @@ func TestUsageFactsIncompleteCodexIsMissingNotZero(t *testing.T) {
 // zero (未知≠真零). The raw object stays verbatim for drill-down; only the
 // classification changes, via the shared Fact.State.
 func TestUsageFactsClaudeEmptyUsageIsMissingNotZero(t *testing.T) {
+	t.Parallel()
 	fixture := strings.Join([]string{
 		`{"type":"assistant","message":{"id":"msg_e1","type":"message","role":"assistant","model":"glm-test","content":[],"stop_reason":"error","usage":{}},"uuid":"e1","timestamp":"2026-12-22T00:00:01Z","sessionId":"sess-e","version":"2.1.222"}`,
 	}, "\n") + "\n"

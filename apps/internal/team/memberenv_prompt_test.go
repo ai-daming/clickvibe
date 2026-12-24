@@ -11,6 +11,7 @@ import (
 // literal directory names in the workspace — never bare names a model can
 // misread as relative paths (issue #676).
 func TestMemberInstructionsNameEnvPaths(t *testing.T) {
+	t.Parallel()
 	const tmpBinding = "$TMPDIR, an environment variable that resolves to an absolute path outside the Git checkout"
 	const artifactBinding = "$CV_ARTIFACT_DIR, an environment variable that also resolves to an absolute path outside the Git checkout"
 	for _, role := range []string{"lead", "worker", "review"} {

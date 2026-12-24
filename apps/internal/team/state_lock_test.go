@@ -23,6 +23,7 @@ func openLockFile(t *testing.T) *os.File {
 }
 
 func TestStateLockMutexBetweenHandles(t *testing.T) {
+	t.Parallel()
 	f1 := openLockFile(t)
 	f2, err := os.OpenFile(f1.Name(), os.O_RDWR, 0o600)
 	if err != nil {
@@ -59,6 +60,7 @@ func TestStateLockMutexBetweenHandles(t *testing.T) {
 }
 
 func TestStateLockReleaseAllowsAcquire(t *testing.T) {
+	t.Parallel()
 	f1 := openLockFile(t)
 	f2, err := os.OpenFile(f1.Name(), os.O_RDWR, 0o600)
 	if err != nil {
@@ -79,6 +81,7 @@ func TestStateLockReleaseAllowsAcquire(t *testing.T) {
 }
 
 func TestStateLockUnlockBeforeLock(t *testing.T) {
+	t.Parallel()
 	f := openLockFile(t)
 	// Unlocking an unlocked file must not block or hang; error is
 	// platform-dependent and tolerated here.
@@ -92,6 +95,7 @@ func TestStateLockUnlockBeforeLock(t *testing.T) {
 }
 
 func TestStateLockNilFile(t *testing.T) {
+	t.Parallel()
 	if err := lockStateFile(nil); err == nil {
 		t.Fatal("lockStateFile(nil) returned nil error")
 	}
@@ -101,6 +105,7 @@ func TestStateLockNilFile(t *testing.T) {
 }
 
 func TestStateLockConcurrentHolders(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "state-lock-concurrent.lock")
 	var inside, total atomic.Int32
 	var wg sync.WaitGroup

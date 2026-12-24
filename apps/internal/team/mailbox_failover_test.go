@@ -17,7 +17,7 @@ import (
 func TestMailboxFailoverCarry(t *testing.T)  { testMailboxCarry(t, false) }
 func TestMailboxWorkerRotation(t *testing.T) { testMailboxCarry(t, true) }
 func testMailboxCarry(t *testing.T, rotate bool) {
-	useSandboxStandinIfNestedDenied(t)
+	parallelSyncTest(t)
 	repo, bin, dir := launchFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
