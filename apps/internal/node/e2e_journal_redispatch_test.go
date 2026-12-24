@@ -211,6 +211,30 @@ func TestE2EJournalRedispatchHandsOffOldClaimSpools(t *testing.T) {
 		if _, err := os.Stat(dir); err != nil {
 			t.Fatalf("a failed journal handoff must keep the claim: %v (notes %v)", err, notes)
 		}
+		// The failed round logged the summary through the sweep's sink, so
+		// the claim holds a pending recovery event the drain owns; the
+		// Runner's loop delivers it between sweep rounds. Deliver it the
+		// way production does, then the same sweep path retries the
+		// handoff and the events sit pending again.
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !strings.HasSuffix(r.URL.Path, "/event") {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			var ev p.Event
+			if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+				http.Error(w, "bad", http.StatusUnprocessableEntity)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+		dctx, dcancel := context.WithTimeout(context.Background(), 30*time.Second)
+		derr := NewClient(srv.URL, "tok", filepath.Base(dir), filepath.Dir(dir)).drain(dctx)
+		dcancel()
+		if derr != nil {
+			t.Fatalf("drain: %v", derr)
+		}
 		// The retry, with delivery possible again: the same sweep path
 		// completes the handoff and the events sit pending.
 		sweepRuntime(Config{Runtime: filepath.Dir(dir)}, time.Now(), func(n string) { notes = append(notes, n) })

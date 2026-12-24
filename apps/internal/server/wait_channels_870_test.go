@@ -160,6 +160,26 @@ func resultWait870() p.Result {
 	}
 }
 
+// The hosted #874 candidate failed when the manual-approval test cleaned up
+// its server root while an approval notice was still settling: TempDir
+// RemoveAll saw the directory change underneath it. The shared drain must
+// wait for every owed notice key, not only a single fixture issue.
+func TestDrainReworkNoticesWaitsForEveryOwedNotice(t *testing.T) {
+	t.Parallel()
+	for _, key := range []string{"approval:demo/opaque", "demo/opaque"} {
+		t.Run(key, func(t *testing.T) {
+			t.Parallel()
+			s, _, _, _ := setup(t, false)
+			unmark := markPending(s, key)
+			time.AfterFunc(80*time.Millisecond, unmark)
+			drainReworkNotices761(t, s)
+			if pendingMarked(s, key) {
+				t.Fatalf("drain returned while %s was still settling", key)
+			}
+		})
+	}
+}
+
 func TestWaitChannels870AdmissionAndSchedule(t *testing.T) {
 	t.Parallel()
 	for _, name := range []string{"eligible", "excluded", "unknown"} {

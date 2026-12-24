@@ -36,6 +36,23 @@ type fakeArchiveServer struct {
 	materials    map[string][]byte
 	creates      int
 	createTitles []string
+	createCalls  []createCall
+	itemsCalls   int
+	itemsHook    func(n int)
+}
+
+// createCall records one actual create request payload received by the desk,
+// separating creation attempts from issued model calls.
+type createCall struct {
+	Title     string
+	Body      string
+	RequestID string
+}
+
+func (f *fakeArchiveServer) setItems(items []protocol.Item) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.items = items
 }
 
 func newFakeArchiveServer(t *testing.T, scopes map[string]protocol.IntakeScope) (*fakeArchiveServer, string) {
@@ -91,6 +108,13 @@ func (f *fakeArchiveServer) serve(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string][]string{"projects": {"demo"}})
 	case "items":
 		f.mu.Lock()
+		f.itemsCalls++
+		hook := f.itemsHook
+		f.mu.Unlock()
+		if hook != nil {
+			hook(f.itemsCalls)
+		}
+		f.mu.Lock()
 		items := append([]protocol.Item{}, f.items...)
 		f.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"items": items})
@@ -124,6 +148,7 @@ func (f *fakeArchiveServer) serve(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.creates++
 		f.createTitles = append(f.createTitles, req.Title)
+		f.createCalls = append(f.createCalls, createCall{Title: req.Title, Body: req.Body, RequestID: req.RequestID})
 		f.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(protocol.Issue{ID: "641", Title: req.Title, Body: req.Body})
 	case "source":
@@ -540,7 +565,7 @@ esac`)
 		fake, srvURL := newFakeArchiveServer(t, map[string]protocol.IntakeScope{"archive-token-1": scope})
 		script := writeFakeCLI(t, "recheck", `
 cat >/dev/null
-curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_draft","arguments":{"title":"复核草稿","body":"复核正文","duplicates":[]}}}' "$CLICKVIBE_MCP" >/dev/null || exit 24
+curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_recheck_duplicates","arguments":{"duplicates":[]}}}' "$CLICKVIBE_MCP" >/dev/null || exit 24
 printf '无重复。'`)
 		cfg := Config{Server: srvURL, DataDir: t.TempDir(), Model: []string{script}, ModelTimeout: 10}
 		h := Handler(cfg, "intake-token")
