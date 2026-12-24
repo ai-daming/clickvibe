@@ -57,6 +57,9 @@ func toolsForBound(role string, board, reply bool, mustObject string) []modeltoo
 				props[key] = map[string]any{"type": "boolean"}
 			case "quotes", "integrate":
 				props[key] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
+			case "commands":
+				props[key] = map[string]any{"type": "array", "minItems": 1, "items": map[string]any{
+					"type": "array", "minItems": 1, "items": map[string]string{"type": "string"}}}
 			case "carry":
 				props[key] = map[string]any{"type": "boolean"}
 			case "reviewers":
@@ -121,6 +124,7 @@ func toolsForBound(role string, board, reply bool, mustObject string) []modeltoo
 		add("needs_input", "Ask the human a question on the comment channel. Write in plain business language the human can understand: do not rely on internal review IDs (such as F3/F6), commit SHAs, or low-level infrastructure terms, and do not ask for a real-device acceptance environment or test endpoints by default. Converge the question into 1–3 actionable options with your recommendation and the risks and trade-offs; when an external environment limitation genuinely needs a human decision, include the option to ship on existing automated verification and verify after deployment. The run pauses here until a human reply arrives. To change the Issue body itself, pass proposed_title and proposed_body (the complete new text) together with the reason in summary; the Server binds the proposal to the current body version and only applies it after the original proposer explicitly accepts it on their channel. Never claim or accept a body change yourself: only the proposer's explicit confirmation entry counts, and ordinary replies or progress questions never authorize it.", "summary", "proposed_title?", "proposed_body?")
 		defs = append(defs, commentTool)
 		add("no_changes", "Report that the original target already satisfies the request.", "summary")
+		add("platform_verify", "Request one bounded cross-platform acceptance re-run of the current uploaded candidate on an authorized idle Runner that actually runs the target platform, when this issue explicitly needs multi-platform acceptance this environment cannot provide. goos names the target GOOS (goarch optionally narrows the architecture); commands are concrete acceptance argv vectors, never a shell string and never credentials; scope declares what the run covers. The request binds the exact current candidate, baseline and requirement, waits one bounded window, and reports passed or failed with the actual executing platform, entry and per-command evidence, or an explicit untested, still-running or unknown-echo status — never a fabricated pass. When no matching Runner is available or the end lacks the capability, it reports platform re-verify unavailable and the ordinary review, checks and delivery continue without it. Invoke again with identical arguments to re-query an open request; a changed candidate makes earlier results explicitly non-applicable.", "goos", "goarch?", "commands", "scope")
 	case "worker":
 		add("done", "Submit your work and describe the result and checks. The harness records the commits. A reply to a follow-up question without edits can use cv_talk alone.", "summary")
 		add("sync", "Merge the team's latest integration baseline one-way into your own private checkout. Call it when the Lead has integrated finished teammate work with cv_integrate and your checkout needs that new code. Takes no arguments. Reports the sync status as-is: the merge is skipped as already up to date when the baseline has not advanced; a dirty worktree or a merge conflict aborts cleanly and keeps your uncommitted changes and branch exactly as they were, with the cause and conflicting paths in the error. Your checkout never gains a writable remote.")
@@ -650,6 +654,12 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		// here — the reply set returns before the role switch offers it, and
 		// the reviewer role never declares it.
 		return s.team.syncBaseline(s.ctx, s.me)
+	}
+	if name == "cv_platform_verify" {
+		// The Lead's cross-platform re-verify is a direct call too: it must
+		// return the outcome and its evidence inside this turn, and it never
+		// records a handoff — ordinary review and delivery stay untouched.
+		return s.invokePlatformVerify(args)
 	}
 	var op operation
 	decoder := json.NewDecoder(bytes.NewReader(args))
