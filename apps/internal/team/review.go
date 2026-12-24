@@ -696,11 +696,20 @@ func cutText(s string, max int) string {
 
 // renderRound renders one recorded record for the prompts of whoever
 // reviews or leads next: the program-bound facts, the stated judgment, and
-// the findings this round dealt with. An invitation event renders as the
+// the findings this round dealt with. When hand is the exact handoff this
+// round represents (#878), the round's conclusion and verified evidence
+// render uncut — the "Previous round" section omits them as already carried
+// by the history, so the full texts must stay readable exactly here, once.
+// Other bounded fields keep their cut. An invitation event renders as the
 // registered review organization — each reviewer's role and formal scope —
 // never as a judgment, and states that an invitation whose reviewers never
 // all concluded can be re-invited.
-func renderRound(r protocol.Review) string {
+func renderRound(r protocol.Review, hand *protocol.Handoff) string {
+	full := handoffRound(r, hand)
+	evidence := cutText(r.Evidence, 800)
+	if full {
+		evidence = r.Evidence
+	}
 	var b strings.Builder
 	if r.Decision == protocol.DecisionInvite {
 		fmt.Fprintf(&b, "Round %d — invitation: the Lead opened one review batch; every conclusion of the batch answers this round\n", r.Round)
@@ -763,16 +772,21 @@ func renderRound(r protocol.Review) string {
 	}
 	b.WriteString("\n")
 	for _, pair := range [][2]string{
-		{"Scope", r.Scope}, {"Assigned", r.Assigned}, {"Acceptance", r.Acceptance}, {"Object", renderObject(r)},
-		{"Evidence", r.Evidence}, {"Architecture", r.Architecture},
+		{"Scope", cutText(r.Scope, 800)}, {"Assigned", cutText(r.Assigned, 800)},
+		{"Acceptance", cutText(r.Acceptance, 800)}, {"Object", cutText(renderObject(r), 800)},
+		{"Evidence", evidence}, {"Architecture", cutText(r.Architecture, 800)},
 	} {
 		if pair[1] != "" {
-			fmt.Fprintf(&b, "%s: %s\n", pair[0], cutText(pair[1], 800))
+			fmt.Fprintf(&b, "%s: %s\n", pair[0], pair[1])
 		}
 	}
 	writeFindings(&b, r.Findings)
 	if r.Message != "" {
-		fmt.Fprintf(&b, "Conclusion: %s\n", cutText(r.Message, 800))
+		if full {
+			fmt.Fprintf(&b, "Conclusion: %s\n", r.Message)
+		} else {
+			fmt.Fprintf(&b, "Conclusion: %s\n", cutText(r.Message, 800))
+		}
 	}
 	return b.String()
 }
@@ -824,39 +838,206 @@ func renderKind(kind string) string {
 // basis, so any change of reviewer keeps the other reviewers' findings and
 // how to re-check them. A reviewer session passes its own invitation-time
 // snapshot; a nil view reads the live history (the Lead's view).
-func (t *team) reviewHistory(view []protocol.Review) string {
-	rounds := view
-	if rounds == nil {
-		t.mu.Lock()
-		rounds = append([]protocol.Review(nil), t.rounds...)
-		t.mu.Unlock()
-	}
+func (t *team) reviewHistory(view []protocol.Review, hand *protocol.Handoff) string {
+	rounds := t.roundsFor(view)
 	if len(rounds) == 0 {
 		return ""
 	}
 	var b strings.Builder
 	b.WriteString("# Review history\n\nEvery formal conclusion recorded for this issue, oldest first. Findings nobody mentioned again stay open; resolved and overturned judgments carry the basis they were judged on.\n\n")
 	for _, r := range rounds {
-		b.WriteString(renderRound(r))
+		b.WriteString(renderRound(r, hand))
 		b.WriteString("\n")
 	}
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// previousFindings renders the tracked findings for the Reviewer: each
-// formal finding's latest state and the basis behind it, with what a
-// re-review must state about each one — and the advisory consult findings
-// separately, clearly marked as context that never gates. cand binds the
-// settled design resets that no longer apply to the candidate under review;
-// an object review passes none. A reviewer session passes its own
-// invitation-time snapshot; a nil view reads the live history.
-func (t *team) previousFindings(view []protocol.Review, cand string) string {
-	rounds := view
-	if rounds == nil {
-		t.mu.Lock()
-		rounds = append([]protocol.Review(nil), t.rounds...)
-		t.mu.Unlock()
+// roundsFor resolves a reviewer session's invitation-time snapshot, or a
+// copy of the live history when the caller passes no view.
+func (t *team) roundsFor(view []protocol.Review) []protocol.Review {
+	if view != nil {
+		return view
 	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]protocol.Review(nil), t.rounds...)
+}
+
+// handoffRoundInHistory reports whether the review history already
+// represents the handoff's complete formal round (#878): a recorded
+// whole-delivery conclusion — an invitation or a reset never concludes,
+// and a specialist, consult or object record is another round — bound to
+// the same candidate, baseline, issue version, decision and conclusion
+// body, with the handoff's evidence either identical to the record's own
+// verified facts or recognized as the publish-generated delivery evidence
+// of that exact round.
+func handoffRoundInHistory(rounds []protocol.Review, hand *protocol.Handoff) bool {
+	_, ok := handoffMatchedRound(rounds, hand)
+	return ok
+}
+
+// handoffMatchedRound returns the recorded round handoffRound accepts, if
+// any, so the caller can distinguish the handoff's publish-generated
+// delivery evidence from the record's own verified facts.
+func handoffMatchedRound(rounds []protocol.Review, hand *protocol.Handoff) (protocol.Review, bool) {
+	for _, r := range rounds {
+		if handoffRound(r, hand) {
+			return r, true
+		}
+	}
+	return protocol.Review{}, false
+}
+
+// handoffRound reports whether one recorded round is the handoff's exact
+// formal round under the same match rule as handoffRoundInHistory: a
+// recorded whole-delivery conclusion — an invitation or a reset never
+// concludes, and only the kind-less, object-less round reviews the complete
+// candidate — bound to the same candidate, baseline, issue version,
+// decision, conclusion body and verified facts. Only an exact match counts: a history that is absent,
+// incomplete or names another round — including one that diverges on or
+// lacks the handoff's evidence — keeps the handoff's full review, verified
+// facts and summary, so missing evidence is never rendered as already
+// recorded. The handoff's delivery summary has no counterpart on a review
+// record at all, so it is preserved beside the history pointer unless it is
+// itself the generated copy of the conclusion (publishDeliveryEvidence).
+// The evidence comparison accepts two proven shapes (#878): identical
+// texts, or a handoff evidence recognized by publishDeliveryEvidence as the
+// publish result's generated delivery evidence of this exact round — the
+// real publish→handoff path never copies the reviewer's own verified facts
+// into the handoff, it joins worker, candidate, changed-files, check and
+// conclusion lines instead. Anything else keeps the full handback.
+func handoffRound(r protocol.Review, hand *protocol.Handoff) bool {
+	if hand == nil || hand.Decision == "" {
+		return false
+	}
+	if r.Decision == protocol.DecisionInvite || r.Decision == protocol.DecisionReset {
+		return false
+	}
+	// The handoff is a whole-delivery handoff, so only the complete
+	// candidate's own delivery round can be its recorded match: a
+	// specialist, consult or object record that happens to bind the same
+	// candidate, baseline, issue version, decision and conclusion is
+	// another round with its own scope — it never carries the handoff's
+	// whole-order review, and matching it would present a scoped or
+	// advisory conclusion as the returned delivery round.
+	if r.Kind != "" || r.Object != "" {
+		return false
+	}
+	if r.Head != hand.Head || r.Base != hand.Base || r.Digest != hand.Digest ||
+		r.Decision != hand.Decision || r.Message != hand.Message {
+		return false
+	}
+	if r.Evidence == hand.Evidence {
+		return true
+	}
+	_, ok := publishDeliveryEvidence(r, hand)
+	return ok
+}
+
+// publishDeliveryEvidence recognizes the delivery evidence a publish result
+// generates for one approving round (#878) and returns it without the one
+// generated conclusion line: publishWithWorkers joins the integrated worker
+// evidence lines, a "reviewer: <conclusion>" segment, the candidate and
+// changed-files lines and the check outcomes into one evidence string, and
+// the Server's round snapshots copy it verbatim — so that line is provably
+// the recorded round's own conclusion, while every other line (workers,
+// candidate, changed files, checks) is a machine fact the review record does
+// not carry. Recognition is structural and exact (#878): the whole
+// evidence follows the producer's fixed line order — the conclusion
+// segment, which can span several lines, is followed immediately by the
+// candidate line, then the changed-files line, then the checks start line
+// ("checks: none configured" or the first "check 0 passed (...)"), each
+// binding line occurring exactly once and naming exactly this round's
+// conclusion and candidate, and the conclusion segment is the only text
+// removed. Any other evidence — absent, opaque, reordered, non-adjacent or
+// missing the checks block — reports false, so the handback keeps its
+// conservative full rendering and no opaque evidence is ever cut by a
+// substring guess.
+func publishDeliveryEvidence(r protocol.Review, hand *protocol.Handoff) (string, bool) {
+	if hand == nil || hand.Evidence == "" || r.Message == "" || hand.Head == "" {
+		return "", false
+	}
+	// The producer's fixed line order: the integrated worker evidence
+	// lines, then the whole conclusion segment ("reviewer: " + each line of
+	// the message), then the candidate line, the changed-files line and the
+	// checks start line, all adjacent. Locate the conclusion segment as
+	// whole lines; twice is ambiguous, absent is not the shape.
+	msg := strings.Split(r.Message, "\n")
+	lines := strings.Split(hand.Evidence, "\n")
+	at := -1
+	for i := 0; i+len(msg) <= len(lines); i++ {
+		if lines[i] != "reviewer: "+msg[0] {
+			continue
+		}
+		whole := true
+		for k := 1; k < len(msg); k++ {
+			if lines[i+k] != msg[k] {
+				whole = false
+				break
+			}
+		}
+		if !whole {
+			continue
+		}
+		if at >= 0 {
+			return "", false
+		}
+		at = i
+	}
+	if at < 0 {
+		return "", false
+	}
+	end := at + len(msg)
+	// The candidate, changed-files and checks-start lines must follow the
+	// conclusion segment immediately, in this order; anything between them,
+	// an absent line or a missing checks block is not the producer's shape.
+	if end+2 >= len(lines) {
+		return "", false
+	}
+	if lines[end] != "candidate "+hand.Head ||
+		!strings.HasPrefix(lines[end+1], "changed files: ") {
+		return "", false
+	}
+	switch start := lines[end+2]; {
+	case start == "checks: none configured":
+	case strings.HasPrefix(start, "check 0 passed (") && strings.HasSuffix(start, ")"):
+	default:
+		return "", false
+	}
+	// Each binding machine line occurs exactly once across the whole
+	// evidence; a second occurrence is ambiguous and keeps the full text.
+	candidate, files := 0, 0
+	for _, line := range lines {
+		switch {
+		case line == "candidate "+hand.Head:
+			candidate++
+		case strings.HasPrefix(line, "changed files: "):
+			files++
+		}
+	}
+	if candidate != 1 || files != 1 {
+		return "", false
+	}
+	// Return exactly the evidence without the one conclusion segment; the
+	// worker lines — multi-line included — and every machine line stay.
+	rest := append([]string(nil), lines[:at]...)
+	rest = append(rest, lines[end:]...)
+	return strings.Join(rest, "\n"), true
+}
+
+// previousFindings renders the tracked findings for the Reviewer: each
+// formal finding's latest state, with what a re-review must state about
+// each one — and the advisory consult findings separately, clearly marked
+// as context that never gates. Only the tracker state (id, severity,
+// status, title) is rendered here: each finding's latest detail and basis
+// are the body of the round that judged it, already rendered once in the
+// review history above, so re-expanding them would duplicate the same
+// conclusion body in the same input. cand binds the settled design resets
+// that no longer apply to the candidate under review; an object review
+// passes none. A reviewer session passes its own invitation-time
+// snapshot; a nil view reads the live history.
+func (t *team) previousFindings(view []protocol.Review, cand string) string {
+	rounds := t.roundsFor(view)
 	formal := protocol.ReplayFindings(protocol.Gating(rounds))
 	all := protocol.ReplayFindings(rounds)
 	var b strings.Builder
@@ -866,16 +1047,10 @@ func (t *team) previousFindings(view []protocol.Review, cand string) string {
 			ids = append(ids, id)
 		}
 		protocol.SortFindingIDs(ids)
-		b.WriteString("# Previous findings\n\nThese findings are tracked across rounds. Re-judge each one on this candidate: reference it by ID with status open, resolved or overturned and this round's basis. A finding you do not mention stays open. An approval of the complete candidate must answer for every open blocker, evidence gap and design reset; a specialist approval answers its own formal scope.\n\n")
+		b.WriteString("# Previous findings\n\nThese findings are tracked across rounds. Re-judge each one on this candidate: reference it by ID with status open, resolved or overturned and this round's basis. A finding you do not mention stays open. An approval of the complete candidate must answer for every open blocker, evidence gap and design reset; a specialist approval answers its own formal scope. Each finding's latest detail and basis are in the review history above, in the round that last judged it.\n\n")
 		for _, id := range ids {
 			f := formal[id]
 			fmt.Fprintf(&b, "- %s (%s, %s): %s\n", f.ID, f.Severity, f.Status, f.Title)
-			if f.Detail != "" {
-				fmt.Fprintf(&b, "  detail: %s\n", cutText(f.Detail, 400))
-			}
-			if f.Basis != "" {
-				fmt.Fprintf(&b, "  basis: %s\n", cutText(f.Basis, 400))
-			}
 		}
 	}
 	var adv []string
@@ -889,13 +1064,10 @@ func (t *team) previousFindings(view []protocol.Review, cand string) string {
 	}
 	if len(adv) > 0 {
 		protocol.SortFindingIDs(adv)
-		b.WriteString("\n# Advisory findings\n\nThese findings were first recorded in consult rounds: they inform the Lead but never gate approvals or delivery, and you do not have to answer them. Mention one only when your own judgment confirms or overturns it.\n\n")
+		b.WriteString("\n# Advisory findings\n\nThese findings were first recorded in consult rounds: they inform the Lead but never gate approvals or delivery, and you do not have to answer them. Mention one only when your own judgment confirms or overturns it. Their recording detail is in the review history above.\n\n")
 		for _, id := range adv {
 			f := all[id]
 			fmt.Fprintf(&b, "- %s (%s): %s\n", f.ID, f.Severity, f.Title)
-			if f.Detail != "" {
-				fmt.Fprintf(&b, "  detail: %s\n", cutText(f.Detail, 400))
-			}
 		}
 	}
 	if cand != "" {
