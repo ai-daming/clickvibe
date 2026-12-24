@@ -23,6 +23,12 @@ type readyReceipt struct {
 	Human       string
 }
 
+// A resumeUnavailable error can be shown to the next Lead. Detailed review
+// diagnostics can contain reviewer text and stay out of the dispatched Job.
+type resumeUnavailable string
+
+func (e resumeUnavailable) Error() string { return string(e) }
+
 // A late spool drain may still archive evidence, but cannot change a newer
 // claim's delivery basis. A resumed run never replaces the original proof.
 func (s *Server) rememberReady(ctx context.Context, key string, event p.Event) {
@@ -73,17 +79,21 @@ func (s *Server) archivedReady(ctx context.Context, j p.Job, d decision) (p.Resu
 		return p.Result{}, errors.New("no archived ready receipt")
 	}
 	if ref.Policy != policy(j.Project) {
-		return p.Result{}, errors.New("delivery policy changed")
+		return p.Result{}, resumeUnavailable("The delivery policy changed since the ready receipt was recorded.")
 	}
-	if ref.Human == "" || ref.Human != j.FeedbackHuman {
-		return p.Result{}, errors.New("human feedback changed")
+	if ref.Human == "" {
+		return p.Result{}, resumeUnavailable("The archived ready receipt has no verifiable human feedback basis.")
+	}
+	if ref.Human != j.FeedbackHuman {
+		return p.Result{}, resumeUnavailable("The human feedback changed since the ready receipt was recorded.")
 	}
 	rec, why := p.DeliveryReadiness(d.Rounds, j.Head, j.Base, j.Digest)
 	if len(why) > 0 {
-		return p.Result{}, errors.New(strings.Join(why, ", "))
+		reason := resumeUnavailable("The recorded review does not establish delivery approval for the current candidate, baseline, and issue version.")
+		return p.Result{}, fmt.Errorf("%w: %s", reason, strings.Join(why, ", "))
 	}
 	if rec.Validate() != nil || strings.TrimSpace(rec.Evidence) == "" {
-		return p.Result{}, errors.New("incomplete review evidence")
+		return p.Result{}, resumeUnavailable("The recorded approval has incomplete review evidence.")
 	}
 	b, err := os.ReadFile(filepath.Join(s.logdir(j.Project.Name, j.Issue.ID), ref.Event+".json"))
 	if err != nil {
@@ -110,17 +120,31 @@ func (s *Server) archivedReady(ctx context.Context, j p.Job, d decision) (p.Resu
 		return p.Result{}, err
 	}
 	if (d.SpecDigest == j.Digest && r.Spec != d.Spec) || (d.SpecDigest != j.Digest && r.Spec != "") {
-		return p.Result{}, errors.New("reviewed plan changed")
+		return p.Result{}, resumeUnavailable("The reviewed plan changed since the ready receipt was recorded.")
 	}
 	return r, nil
 }
 
 func (s *Server) offerResume(ctx context.Context, j *p.Job, d decision) {
-	if d.Ready == nil || j.Head == "" || liveProposal(&d, j.Issue) {
+	if j.Head == "" || liveProposal(&d, j.Issue) {
+		return
+	}
+	if d.Ready == nil {
+		for _, review := range d.Rounds {
+			if review.Kind == "" && review.Object == "" && review.Decision == "approve" {
+				j.ResumeUnavailableReason = "Historical approval is recorded, but no archived ready receipt is available."
+				break
+			}
+		}
 		return
 	}
 	ready, err := s.archivedReady(ctx, *j, d)
 	if err != nil {
+		var reason resumeUnavailable
+		if !errors.As(err, &reason) {
+			reason = "The archived delivery evidence could not be verified."
+		}
+		j.ResumeUnavailableReason = reason.Error()
 		// A recorded receipt that cannot resume does not by itself condemn
 		// the recorded approval: recovery re-verifies its basis next.
 		slog.Info("archived ready receipt cannot resume", "project", j.Project.Name, "issue", j.Issue.ID, "reason", Safe(err))

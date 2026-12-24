@@ -16,6 +16,15 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
+// Capture scripts only need writable scratch. The tests below exercise the
+// real short path and permission boundary separately.
+func useClaudeCaptureScratch(t *testing.T) {
+	t.Helper()
+	root := claudeScratchRoot
+	claudeScratchRoot = t.TempDir()
+	t.Cleanup(func() { claudeScratchRoot = root })
+}
+
 func TestClaudeTempDarwin(t *testing.T) {
 	requireFSBoxTool(t)
 	outside, err := os.MkdirTemp("/private/tmp", "cv-peer-")

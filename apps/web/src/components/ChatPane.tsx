@@ -8,7 +8,9 @@ import { safePRUrl } from '../lib/url'
 import ApproveButton, { type ApprovalProps } from './ApproveButton'
 import ChatHeader from './ChatHeader'
 import ChatTimeline from './ChatTimeline'
-import { scopedChatItem } from './chatIssueState'
+import { scopedChatItem, type DetailReadTracker } from './chatIssueState'
+import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionStore'
+import { useBodyDecision } from './useBodyDecision'
 import { draftKey, pendingDraft, pendingTalk, useIntakeOperation } from './intakeOperation'
 import type { OpsLocateTarget } from './ops/contracts'
 
@@ -24,13 +26,19 @@ interface Props extends ApprovalProps {
   // null/undefined falls back to the snapshot's own messages.
   issueMessages?: Message[] | null
   item?: Item
+  // Authoritative detail item for the issue body/proposal decision. Other
+  // chat surfaces (status, comments, delivery approval) keep `item`.
+  bodyItem?: Item
   onLocate?: (target: OpsLocateTarget) => void
   modelEnabled: boolean
   roundTimeoutMs?: number
+  detailRead?: DetailReadTracker
+  bodyDecisionStore?: BodyDecisionStore
   readIntakeSnapshot: (id: string) => Promise<ConvView | undefined>
 }
 
 export default function ChatPane(props: Props) {
+  const [localBodyDecisions] = useState(createBodyDecisionStore)
   const { conv, item } = props
   const issue = conv.issue_id ?? ''
   // An external issue can acquire a conversation ID after its first
@@ -41,7 +49,15 @@ export default function ChatPane(props: Props) {
     const changed = selection.source !== source || !!selection.issue
     setSelection({ source, issue, revision: selection.revision + Number(changed) })
   }
-  return <ConversationPane key={selection.revision} {...props} item={scopedChatItem(conv, item)} />
+  return (
+    <ConversationPane
+      key={selection.revision}
+      {...props}
+      item={scopedChatItem(conv, item)}
+      bodyItem={scopedChatItem(conv, props.bodyItem ?? item)}
+      bodyDecisionStore={props.bodyDecisionStore ?? localBodyDecisions}
+    />
+  )
 }
 
 const ACTION_LABELS: Record<string, string> = {
@@ -53,7 +69,7 @@ const ACTION_LABELS: Record<string, string> = {
   reject_body: '拒绝正文修改',
 }
 
-function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeoutMs, onLocate, readIntakeSnapshot, ...approval }: Props) {
+function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, roundTimeoutMs, onLocate, detailRead, bodyDecisionStore, readIntakeSnapshot, ...approval }: Props) {
   const { actionBusy, onActionBusyChange, onConflict, onRefresh } = approval
   const devMode = !!conv.issue_id
   const [inputOwner, setInputOwner] = useState<'private-draft' | 'private-talk' | 'issue'>(() =>
@@ -90,6 +106,20 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
   const [pendingUpload, setPendingUpload] = useState<{
     requestId: string; refsJson: string; files: File[]; replyHold: string | null
   } | null>(null)
+  // Direct option answers carry their own identity, separate from the
+  // composer intent: clicking an option never consumes or clears the typed
+  // draft or unsent attachments, and an unknown outcome retries the exact
+  // same question/answer request. The intent is scoped to the question it
+  // answers, so a changed or answered question can never reuse it.
+  const [optionIntent, setOptionIntent] = useState<{
+    requestId: string
+    project: string
+    issue: string
+    questionId: string
+    text: string
+    accepted?: boolean
+  } | null>(null)
+  const [optionError, setOptionError] = useState<{ questionId: string; message: string } | null>(null)
 
   if (devMode && inputOwner !== 'issue') {
     // A first binding keeps an ordinary unsent draft. Once used for a
@@ -135,6 +165,29 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
   const currentReplyHold = useRef(replyHold)
   useLayoutEffect(() => { currentReplyHold.current = replyHold }, [replyHold])
   const approvalPRUrl = safePRUrl(item?.pr)
+  const currentQuestionId = item?.question_id ?? ''
+  const convIssueId = conv.issue_id ?? ''
+  const activeOptionIntent =
+    optionIntent &&
+    currentQuestionId &&
+    optionIntent.questionId === currentQuestionId &&
+    optionIntent.project === conv.project &&
+    optionIntent.issue === convIssueId
+      ? optionIntent
+      : null
+  const optionErrorText =
+    optionError && currentQuestionId && optionError.questionId === currentQuestionId ? optionError.message : null
+
+  useEffect(() => {
+    if (!item || !optionIntent) return
+    if (
+      optionIntent.questionId !== currentQuestionId ||
+      optionIntent.project !== conv.project ||
+      optionIntent.issue !== convIssueId
+    ) {
+      setOptionIntent(null)
+    }
+  }, [item, currentQuestionId, conv.project, convIssueId, optionIntent])
   const sending = useRef(false)
 
   const submitTalk = (payload: Record<string, unknown>) => apiTalk(payload, files, roundTimeoutMs)
@@ -277,6 +330,59 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
     }
   }
 
+  const answerOption = async (questionId: string, optionText: string) => {
+    if (busy || !item || !devMode) return
+    if (!questionId || item.question_id !== questionId || optionText.trim() === '') return
+    if (item.project !== conv.project || item.issue.id !== convIssueId) return
+    const pending = activeOptionIntent
+    if (pending?.accepted) return
+    if (pending && pending.text !== optionText) {
+      setOptionError({ questionId, message: '上一次选项答复结果尚未确认，请先重试原选项或改为新答复' })
+      return
+    }
+    const requestId = pending ? pending.requestId : newClientRef()
+    const nextIntent = {
+      requestId,
+      project: item.project,
+      issue: item.issue.id,
+      questionId,
+      text: optionText,
+    }
+    setOptionError(null)
+    setOptionIntent(nextIntent)
+    setBusy(true)
+    try {
+      await apiPost('/api/actions', {
+        project: item.project,
+        issue: item.issue.id,
+        action: 'reply',
+        text: optionText,
+        question_id: questionId,
+        expected_status: item.status,
+        request_id: requestId,
+      })
+      setOptionIntent({ ...nextIntent, accepted: true })
+      onRefresh()
+    } catch (err) {
+      const conflict = conflictMessage(err)
+      if (conflict) {
+        // A definite 409 means the request was rejected — the outcome is
+        // known, not unknown. Drop the pending intent immediately so the
+        // "结果未确认" banner never appears and re-choosing is not
+        // blocked while the refresh is still in flight; the conflict
+        // notice and the refresh stay.
+        setOptionIntent(null)
+        setOptionError({ questionId, message: conflict })
+        onRefresh()
+      } else {
+        // Unknown outcome (network failure / 503): keep the same request
+        // identity so a retry reconciles the original request.
+        setOptionError({ questionId, message: err instanceof Error ? err.message : '发送失败，请稍后重试' })
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
   const submitAction = async (action: string, path: string, fields: Record<string, unknown>) => {
     if (!item || actionBusy || pendingAction) return false
     setActionError(null)
@@ -320,18 +426,36 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
     ...(actionText ? { text: actionText } : {}),
   })
 
-  const decideBody = async (accept: boolean) => {
-    if (!item?.proposal) return
-    await submitAction(accept ? 'adopt_body' : 'reject_body', '/api/issues/body', {
-      accept,
-      digest: item.proposal.id ?? item.proposal.digest,
-    })
-  }
+  const bodyDecision = useBodyDecision({
+    item: bodyItem,
+    scope: bodyItem
+      ? { project: bodyItem.project, issue: bodyItem.issue.id }
+      : conv.issue_id
+        ? { project: conv.project, issue: conv.issue_id }
+        : null,
+    store: bodyDecisionStore!,
+    actionBusy,
+    onActionBusyChange,
+    onRefresh,
+    detailRead,
+  })
 
   return (
     <section aria-label="对话" className="flex h-full min-h-0 flex-col">
-      <ChatHeader conv={conv} item={item} modelEnabled={modelEnabled} actionBusy={actionBusy || !!pendingAction} onAction={doAction} />
-      <ChatTimeline conv={conv} round={intake.liveRound ?? conv.round} item={item} onLocate={onLocate} issueMessages={issueMessages} hideLastDraftText={draft?.isLast ?? false} />
+      <ChatHeader conv={conv} item={item} modelEnabled={modelEnabled} actionBusy={actionBusy || !!pendingAction || bodyDecision.busy} onAction={doAction} />
+      <ChatTimeline
+        conv={conv}
+        round={intake.liveRound ?? conv.round}
+        item={item}
+        bodyItem={bodyItem}
+        onLocate={onLocate}
+        issueMessages={issueMessages}
+        hideLastDraftText={draft?.isLast ?? false}
+        answerBusy={busy}
+        optionIntent={activeOptionIntent}
+        onAnswerOption={(questionId, option) => void answerOption(questionId, option)}
+        bodyDecision={bodyDecision}
+      />
 
       <div className="max-h-[55dvh] shrink-0 space-y-2 overflow-y-auto border-t border-line px-4 py-3">
         {draft && (
@@ -354,27 +478,6 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
           <div className="rounded-xl bg-danger/10 px-3 py-2 text-sm text-danger" role="status" data-testid="decision-waiting">
             {item.status === 'needs_input' ? '团队已交回工单。工单正在等待你的答复，答复后等待领取。' : 'Lead 正在等待你的答复。'}
             {item.detail && <p>{item.detail}</p>}
-          </div>
-        )}
-        {item?.proposal && (
-          <div className="rounded-xl bg-surfaceRaised p-3 ring-1 ring-line" data-testid="decision-proposal">
-            <h3 className="text-sm font-semibold">Lead 提议修改 Issue 正文</h3>
-            {item.proposal.reason && <p className="mt-1 text-xs text-inkMuted">原因：{item.proposal.reason}</p>}
-            <details className="mt-1 text-sm">
-              <summary className="cursor-pointer text-inkMuted">查看修改前后的正文</summary>
-              <div className="mt-1 grid gap-2 text-xs md:grid-cols-2">
-                <pre className="whitespace-pre-wrap rounded bg-surface p-2">{item.issue.body || '（空）'}</pre>
-                <pre className="whitespace-pre-wrap rounded bg-surface p-2">{item.proposal.body || ''}</pre>
-              </div>
-            </details>
-            <div className="mt-2 flex gap-2">
-              <button type="button" disabled={actionBusy || !!pendingAction} onClick={() => void decideBody(true)} className="rounded-lg bg-accent px-3 py-1 text-sm text-white">
-                采纳修改
-              </button>
-              <button type="button" disabled={actionBusy || !!pendingAction} onClick={() => void decideBody(false)} className="rounded-lg border border-line px-3 py-1 text-sm">
-                拒绝修改
-              </button>
-            </div>
           </div>
         )}
         {actionError && (
@@ -429,6 +532,32 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
             ) : null}
           </div>
         )}
+        {activeOptionIntent && (
+          <div
+            className="flex items-center justify-between rounded-xl bg-accentSoft px-3 py-2 text-sm"
+            role="status"
+            data-testid={activeOptionIntent.accepted ? 'option-intent-accepted' : 'option-intent-pending'}
+          >
+            <span>
+              {activeOptionIntent.accepted
+                ? `已提交选项答复「${activeOptionIntent.text}」，正在刷新结果。`
+                : `选项答复「${activeOptionIntent.text}」结果未确认，重试将核对原操作。`}
+            </span>
+            {!activeOptionIntent.accepted && (
+              <button
+                type="button"
+                data-testid="option-intent-reset"
+                onClick={() => {
+                  setOptionIntent(null)
+                  setOptionError(null)
+                }}
+                className="ml-3 shrink-0 rounded-md border border-line px-2 py-0.5 text-xs text-ink hover:bg-surface"
+              >
+                改为新答复
+              </button>
+            )}
+          </div>
+        )}
         {(retryTalk || retryReply || retryUpload) && !busy && (
           <div className="flex items-center justify-between rounded-xl bg-accentSoft px-3 py-2 text-sm" role="status" data-testid="intent-pending">
             <span>结果未确认，重试将核对原操作。{retryReply ? '原操作为答复。' : retryUpload ? '原操作为附件发送。' : '原操作为工单留言。'}</span>
@@ -449,6 +578,11 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
         {error && (
           <div role="alert" className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
             {error}
+          </div>
+        )}
+        {optionErrorText && (
+          <div role="alert" className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
+            {optionErrorText}
           </div>
         )}
         {!devMode && !modelEnabled && (
@@ -525,8 +659,13 @@ function ConversationPane({ conv, issueMessages, item, modelEnabled, roundTimeou
 }
 function composerRecipient(devMode: boolean, item: Item | undefined, activeLead: boolean) {
   if (!devMode) return { label: '需求讨论 · 私有', placeholder: '继续描述或补充需求…' }
-  if (activeLead) return { label: 'Lead · 同步至工单评论', placeholder: '给 Lead 留言…' }
-  if (item?.status === 'needs_input') return { label: '答复 · 同步至工单评论', placeholder: '输入答复…' }
+  const proposalNote = item?.proposal
+    ? '正文修改提案请在「工单正文」中采纳或拒绝；这里的留言不会代替正文决定。'
+    : ''
+  if (activeLead) return { label: 'Lead · 同步至工单评论', detail: proposalNote || undefined, placeholder: '给 Lead 留言…' }
+  if (item?.status === 'needs_input') {
+    return { label: '答复 · 同步至工单评论', detail: proposalNote || undefined, placeholder: '输入答复…' }
+  }
 
   const detail = item?.progress?.stage === '等待合入' ? '当前在合并队列。留言不会立即暂停合并。' : {
     available: '当前无活跃团队，等待团队领取。',
@@ -537,7 +676,7 @@ function composerRecipient(devMode: boolean, item: Item | undefined, activeLead:
     closed: '工单已关闭。',
     cancelled: '工单已取消。',
   }[item?.status ?? ''] ?? '当前团队状态待确认。'
-  return { label: '工单留言', detail: [detail, item?.detail].filter(Boolean).join(' '), placeholder: '在工单中留言…' }
+  return { label: '工单留言', detail: [detail, item?.detail, proposalNote].filter(Boolean).join(' '), placeholder: '在工单中留言…' }
 }
 
 function DraftCard({ draft, locked, modelEnabled, onConfirm }: {

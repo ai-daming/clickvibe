@@ -256,10 +256,21 @@ func rrGitIn(dir string, stdin []byte, args ...string) (string, error) {
 }
 
 func rrSummaryNamesItem(summary string, item p.EvidenceItem) bool {
-	if item.Digest != "" && strings.Contains(summary, item.Digest) {
-		return true
+	namesAnchor := func(anchor string) bool {
+		if anchor == "" {
+			return false
+		}
+		if strings.Contains(summary, anchor) {
+			return true
+		}
+		// The Server redacts claim-key-shaped 48-hex runs from persisted wait
+		// reasons, so a 64-hex evidence anchor keeps only its last 16 characters.
+		if len(anchor) > 48 && strings.Contains(summary, "[redacted]"+anchor[len(anchor)-16:]) {
+			return true
+		}
+		return false
 	}
-	if item.Event != "" && strings.Contains(summary, item.Event) {
+	if namesAnchor(item.Digest) || namesAnchor(item.Event) {
 		return true
 	}
 	if note := strings.TrimSpace(item.Note); note != "" && strings.Contains(summary, note) {

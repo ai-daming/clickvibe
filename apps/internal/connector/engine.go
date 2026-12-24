@@ -830,6 +830,17 @@ func validAction(a protocol.Action) error {
 	if (a.Action == "reply" || a.Action == "partial") && strings.TrimSpace(a.Text) == "" {
 		return fmt.Errorf("该操作需要文字内容")
 	}
+	if a.QuestionID != "" {
+		if a.Action != "reply" {
+			return fmt.Errorf("只有 reply 操作可以绑定 question_id")
+		}
+		if strings.TrimSpace(a.QuestionID) == "" {
+			return fmt.Errorf("question_id 无效")
+		}
+		if strings.TrimSpace(a.RequestID) == "" {
+			return fmt.Errorf("question_id 需要搭配 request_id")
+		}
+	}
 	return nil
 }
 
@@ -941,8 +952,10 @@ func (e *Engine) lockedConversation(id, project, user, chat, root string) *conve
 
 // commentMessages converts desk comments into history messages, merging the
 // reader's own local attachment bytes onto their comment round by the unique
-// request ID. Returned messages carry no request ID: attachments are attached
-// in place and private identities are never exposed.
+// request ID. A Lead question exposes its request ID and explicit options so
+// the console can answer that exact question; an option answer exposes the
+// question it answered and its own request ID for reconciliation. Ordinary
+// user comments keep their request ID private.
 // Private Server replies appear only in their owner’s Web thread.
 func commentMessages(cs []protocol.Comment, local []message) []message {
 	atts := map[string][]Attachment{}
@@ -956,7 +969,20 @@ func commentMessages(cs []protocol.Comment, local []message) []message {
 		if strings.TrimSpace(c.Text) == "" {
 			continue
 		}
-		out = append(out, message{At: c.At, Role: c.Role, Text: c.Text, Attachments: atts[c.RequestID]})
+		m := message{At: c.At, Role: c.Role, Text: c.Text, Attachments: atts[c.RequestID]}
+		switch c.Role {
+		case "lead":
+			m.RequestID = c.RequestID
+			if len(c.Options) > 0 {
+				m.Options = append([]string(nil), c.Options...)
+			}
+		case "user":
+			if c.QuestionID != "" {
+				m.QuestionID = c.QuestionID
+				m.RequestID = c.RequestID
+			}
+		}
+		out = append(out, m)
 	}
 	for _, m := range local {
 		if m.Role == "server" {
