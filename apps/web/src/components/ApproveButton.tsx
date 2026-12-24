@@ -13,10 +13,10 @@ export interface ApprovalProps {
   onRefresh: () => void
 }
 
-type Props = ApprovalProps & { project: string; issue: string; head: string }
+type Props = ApprovalProps & { project: string; issue: string; head: string; waitId: string }
 
 export default function ApproveButton({
-  project, issue, head, actionBusy, onActionBusyChange, approveIntent, onConflict, onApprovalError, onRefresh,
+  project, issue, head, waitId, actionBusy, onActionBusyChange, approveIntent, onConflict, onApprovalError, onRefresh,
 }: Props) {
   async function approve() {
     if (actionBusy) return
@@ -26,7 +26,7 @@ export default function ApproveButton({
     try {
       approveIntent.current ??= newClientRef()
       await apiPost('/api/actions', {
-        project, issue, head, action: 'approve', expected_status: 'approval', request_id: approveIntent.current,
+        project, issue, head, action: 'approve', expected_status: 'approval', expected_wait_id: waitId, request_id: approveIntent.current,
       })
       approveIntent.current = null
       onRefresh()
