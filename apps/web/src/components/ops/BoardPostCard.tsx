@@ -73,11 +73,19 @@ export default function BoardPostCard({
   return (
     <li className="min-w-0 rounded-lg border border-line bg-surfaceRaised p-3 sm:p-4">
       <article>
-        <header className="mb-2 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xs text-inkMuted">
-          <strong className="text-sm text-ink">{postAuthor(post)}</strong>
-          <span>{post.role || '未知角色'}</span>
-          <Source project={post.project} issue={post.issue} access={access} />
-          <time className="sm:ml-auto">{formatTime(post.time)}</time>
+        <header className="mb-2 space-y-1 text-xs text-inkMuted">
+          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            <strong className="text-sm text-ink">{postAuthor(post)}</strong>
+            <span>{post.role || '未知角色'}</span>
+            <Source project={post.project} issue={post.issue} access={access} />
+            <time className="sm:ml-auto">{formatTime(post.time)}</time>
+          </div>
+          {post.id && (
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+              <span className="shrink-0">ID</span>
+              <code className="min-w-0 break-all font-mono text-[11px] text-inkMuted select-all">{post.id}</code>
+            </div>
+          )}
         </header>
         {post.text && <PostPoster post={post} />}
         {quotes.size > 0 && (

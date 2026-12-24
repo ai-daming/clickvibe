@@ -61,6 +61,14 @@ func (s *toolSession) invokeBoard(name string, args json.RawMessage) (string, er
 		if req.Limit < 1 || req.Limit > protocol.BoardMaxLimit {
 			return "", fmt.Errorf("limit must be between 1 and %d", protocol.BoardMaxLimit)
 		}
+		if req.ID != "" {
+			if !protocol.ValidBoardPostID(req.ID) {
+				return "", fmt.Errorf("invalid board post id")
+			}
+			if req.Query != "" || req.Project != "" || req.Issue != "" || req.Before != "" || req.Mine || req.Worker != "" {
+				return "", fmt.Errorf("id cannot be combined with other filters")
+			}
+		}
 		if req.Worker != "" {
 			if req.Mine {
 				return "", fmt.Errorf("worker and mine cannot be combined")
@@ -73,7 +81,7 @@ func (s *toolSession) invokeBoard(name string, args json.RawMessage) (string, er
 	}
 	// Keep the request context in the member's history, like every other tool.
 	defer func() {
-		details := []string{req.Message, req.Query, req.Project, req.Issue, req.Worker, req.Before}
+		details := []string{req.Message, req.Query, req.Project, req.Issue, req.Worker, req.Before, req.ID}
 		if !read {
 			details = append(details, strings.Join(req.Quotes, ", "))
 		}
@@ -96,7 +104,11 @@ func (s *toolSession) invokeBoard(name string, args json.RawMessage) (string, er
 		}
 		return "", err
 	}
-	s.team.logf(s.logContext(), s.me.id, s.me.role, "board", "", oneLine(action+" "+text+query))
+	summary := action + " " + text + query
+	if read && req.ID != "" {
+		summary = action + " id=" + req.ID
+	}
+	s.team.logf(s.logContext(), s.me.id, s.me.role, "board", "", oneLine(summary))
 	if !read {
 		if len(posts) == 0 || posts[0].ID == "" {
 			return "", fmt.Errorf("board post returned no id")
