@@ -7,7 +7,7 @@ import { conflictMessage, outcomeUnknown, sameFiles, type PendingIntent } from '
 import { safePRUrl } from '../lib/url'
 import ApproveButton, { type ApprovalProps } from './ApproveButton'
 import ChatHeader from './ChatHeader'
-import ChatTimeline from './ChatTimeline'
+import ChatTimeline, { type BodyTabHint } from './ChatTimeline'
 import { scopedChatItem, type DetailReadTracker } from './chatIssueState'
 import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionStore'
 import { useBodyDecision } from './useBodyDecision'
@@ -35,6 +35,7 @@ interface Props extends ApprovalProps {
   detailRead?: DetailReadTracker
   bodyDecisionStore?: BodyDecisionStore
   readIntakeSnapshot: (id: string) => Promise<ConvView | undefined>
+  bodyTabHint?: BodyTabHint | null
 }
 
 export default function ChatPane(props: Props) {
@@ -69,7 +70,7 @@ const ACTION_LABELS: Record<string, string> = {
   reject_body: '拒绝正文修改',
 }
 
-function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, roundTimeoutMs, onLocate, detailRead, bodyDecisionStore, readIntakeSnapshot, ...approval }: Props) {
+function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, roundTimeoutMs, onLocate, detailRead, bodyDecisionStore, readIntakeSnapshot, bodyTabHint, ...approval }: Props) {
   const { actionBusy, onActionBusyChange, onConflict, onRefresh } = approval
   const devMode = !!conv.issue_id
   const [inputOwner, setInputOwner] = useState<'private-draft' | 'private-talk' | 'issue'>(() =>
@@ -484,6 +485,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         optionIntent={activeOptionIntent}
         onAnswerOption={(questionId, option) => void answerOption(questionId, option)}
         bodyDecision={bodyDecision}
+        bodyTabHint={bodyTabHint}
       />
 
       <div className="max-h-[55dvh] shrink-0 space-y-2 overflow-y-auto border-t border-line px-4 py-3">

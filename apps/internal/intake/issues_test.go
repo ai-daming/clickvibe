@@ -537,7 +537,7 @@ func TestConfirmRechecksNewlyAddedDuplicate(t *testing.T) {
 		{name: "cv_prepare_issue", args: `{}`},
 		{name: "cv_draft", args: issueTestDraftJSON},
 	}
-	recheck := []issueTestTool{{name: "cv_draft", args: `{"title":"修复登录超时","body":"` + `## Problem & Evidence\n- 登录超时\n\n## Goal\n- 修复登录超时` + `","duplicates":["dup-1"]}`}}
+	recheck := []issueTestTool{{name: "cv_recheck_duplicates", args: `{"duplicates":["dup-1"]}`}}
 	script := issueTestBranchScript(t, discussion, recheck, "草稿已整理。", "发现重复。")
 	h := issueTestHandler(t, srv, script)
 
@@ -602,7 +602,7 @@ func TestConfirmConflictsWhenIssueSetKeepsMoving(t *testing.T) {
 	// First list read for the confirm sees dup1; the read after the recheck
 	// sees a second new issue, so the snapshot keeps moving.
 	backend.queueItems("demo", []protocol.Item{dup1}, []protocol.Item{dup1, dup2})
-	recheck := []issueTestTool{{name: "cv_draft", args: `{"title":"修复登录超时","body":"` + `## Problem & Evidence\n- 登录超时\n\n## Goal\n- 修复登录超时` + `","duplicates":["dup-1"]}`}}
+	recheck := []issueTestTool{{name: "cv_recheck_duplicates", args: `{"duplicates":["dup-1"]}`}}
 	script := issueTestBranchScript(t, nil, recheck, "草稿已整理。", "发现重复。")
 	h := issueTestHandler(t, srv, script)
 	pending := &dialog.Draft{
@@ -651,8 +651,8 @@ func TestStartRoundCreatesInSameRound(t *testing.T) {
 	}
 }
 
-func issueTestRecheckDraftJSON(duplicates string) string {
-	return `{"title":"修复登录超时","body":"` + `## Problem & Evidence\n- 登录超时\n\n## Goal\n- 修复登录超时` + `","duplicates":` + duplicates + `}`
+func issueTestRecheckDuplicatesJSON(duplicates string) string {
+	return `{"duplicates":` + duplicates + `}`
 }
 
 // A duplicate created after cv_prepare_issue in the same turn must still be
@@ -666,7 +666,7 @@ func TestSameTurnCreateRechecksDuplicateAddedAfterPrepare(t *testing.T) {
 		{name: "cv_prepare_issue", args: `{}`},
 		{name: "cv_create_issue", args: issueTestDraftJSON},
 	}
-	recheck := []issueTestTool{{name: "cv_draft", args: issueTestRecheckDraftJSON(`["dup-1"]`)}}
+	recheck := []issueTestTool{{name: "cv_recheck_duplicates", args: issueTestRecheckDuplicatesJSON(`["dup-1"]`)}}
 	script := issueTestBranchScript(t, discussion, recheck, "已提交。", "发现重复。")
 	h := issueTestHandler(t, srv, script)
 	q := dialog.Request{
@@ -701,7 +701,7 @@ func TestSameTurnDraftRechecksDuplicateAddedAfterPrepare(t *testing.T) {
 		{name: "cv_prepare_issue", args: `{}`},
 		{name: "cv_draft", args: issueTestDraftJSON},
 	}
-	recheck := []issueTestTool{{name: "cv_draft", args: issueTestRecheckDraftJSON(`["dup-1"]`)}}
+	recheck := []issueTestTool{{name: "cv_recheck_duplicates", args: issueTestRecheckDuplicatesJSON(`["dup-1"]`)}}
 	script := issueTestBranchScript(t, discussion, recheck, "草稿已整理。", "发现重复。")
 	h := issueTestHandler(t, srv, script)
 	q := dialog.Request{
@@ -732,7 +732,7 @@ func TestSameTurnSubmissionConflictsWhenIssueSetKeepsMoving(t *testing.T) {
 		{name: "cv_prepare_issue", args: `{}`},
 		{name: "cv_create_issue", args: issueTestDraftJSON},
 	}
-	recheck := []issueTestTool{{name: "cv_draft", args: issueTestRecheckDraftJSON(`["dup-1"]`)}}
+	recheck := []issueTestTool{{name: "cv_recheck_duplicates", args: issueTestRecheckDuplicatesJSON(`["dup-1"]`)}}
 	script := issueTestBranchScript(t, discussion, recheck, "已提交。", "发现重复。")
 	h := issueTestHandler(t, srv, script)
 	q := dialog.Request{

@@ -163,7 +163,7 @@ func TestInheritedStreakFiresOnlyOnNewRounds(t *testing.T) {
 // the delivery review settles the standing resets, and the numbering
 // continues from the recorded facts.
 func TestHumanUnlockRecoveryContinuesPastHistoricalBound(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := progressTeamFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Digest = "unlock-recovery-digest-1"
