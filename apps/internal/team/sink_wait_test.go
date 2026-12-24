@@ -39,6 +39,16 @@ const sinkCause = "comments: HTTP 503: upstream read unavailable"
 // the member watchdog counts streaming output as activity, so only the
 // run's own cancellation stops it — and writes its done marker only when
 // it survives to the end.
+// sinkWaitRunOptions shrinks only the retry backoff and comment poll for
+// these runs: they still take the real bounded retry path and exhaust it
+// before the typed auto-wait signal, without spending seconds per case.
+func sinkWaitRunOptions() []RunOption {
+	return []RunOption{
+		fastReadRetry(2),
+		withCommentPollForTest(20 * time.Millisecond),
+	}
+}
+
 func slowWorkerModel(t *testing.T, bin, name string) []string {
 	t.Helper()
 	return slowReviewerModel(t, bin, name)
@@ -77,7 +87,7 @@ func TestSinkIssueReadTransientAutoWaits(t *testing.T) {
 	sink := &memSink{repo: repo}
 	sink.issueErr = &sinkTransientErr{msg: sinkCause}
 	models := protocol.Models{Lead: lead, Worker: []string{"true"}, Reviewer: []string{"true"}, TimeoutSeconds: 30}
-	res, err := Run(context.Background(), j, models, dir, sink)
+	res, err := Run(context.Background(), j, models, dir, sink, sinkWaitRunOptions()...)
 	assertWaitResult(t, res, err, sink)
 	if n := invocations(t, bin, "lead"); n != 0 {
 		t.Fatalf("no model call may start after the failed read: %d", n)
@@ -99,7 +109,7 @@ func TestSinkReviewGateTransientAutoWaits(t *testing.T) {
 	sink.issueErr = &sinkTransientErr{msg: sinkCause}
 	sink.issueErrFrom = 2 // the loop-top read succeeds; the gate's read fails
 	models := protocol.Models{Lead: lead, Worker: []string{"true"}, Reviewer: []string{"true"}, TimeoutSeconds: 30}
-	res, err := Run(context.Background(), j, models, dir, sink)
+	res, err := Run(context.Background(), j, models, dir, sink, sinkWaitRunOptions()...)
 	assertWaitResult(t, res, err, sink)
 	if n := invocations(t, bin, "lead"); n != 1 {
 		t.Fatalf("only the deciding Lead turn runs: %d", n)
@@ -120,7 +130,7 @@ func TestSinkCommentsReadTransientAutoWaits(t *testing.T) {
 	sink := &memSink{repo: repo}
 	sink.readErr = &sinkTransientErr{msg: sinkCause}
 	models := protocol.Models{Lead: lead, Worker: []string{"true"}, Reviewer: []string{"true"}, TimeoutSeconds: 30}
-	res, err := Run(context.Background(), j, models, dir, sink)
+	res, err := Run(context.Background(), j, models, dir, sink, sinkWaitRunOptions()...)
 	assertWaitResult(t, res, err, sink)
 	if n := invocations(t, bin, "lead"); n != 0 {
 		t.Fatalf("no model call may start after the failed read: %d", n)
@@ -142,7 +152,7 @@ func TestSinkBaseReadTransientAutoWaits(t *testing.T) {
 	sink := &memSink{repo: repo}
 	sink.readBase = func() (string, error) { return "", &sinkTransientErr{msg: sinkCause} }
 	models := protocol.Models{Lead: lead, Worker: []string{"true"}, Reviewer: []string{"true"}, TimeoutSeconds: 30}
-	res, err := Run(context.Background(), j, models, dir, sink)
+	res, err := Run(context.Background(), j, models, dir, sink, sinkWaitRunOptions()...)
 	assertWaitResult(t, res, err, sink)
 	if n := invocations(t, bin, "lead"); n != 1 {
 		t.Fatalf("only the deciding Lead turn runs: %d", n)
@@ -165,7 +175,7 @@ func TestSinkAwaitReplyTransientAutoWaits(t *testing.T) {
 	sink.readErrFrom = 2 // the loop-top read succeeds; the human wait's read fails
 	models := protocol.Models{Lead: lead, Worker: []string{"true"}, Reviewer: []string{"true"}, TimeoutSeconds: 30}
 	started := time.Now()
-	res, err := Run(context.Background(), j, models, dir, sink)
+	res, err := Run(context.Background(), j, models, dir, sink, sinkWaitRunOptions()...)
 	assertWaitResult(t, res, err, sink)
 	if elapsed := time.Since(started); elapsed > 15*time.Second {
 		t.Fatalf("the wait for a human answer ended within the bound, not after %s", elapsed)
@@ -199,7 +209,7 @@ func TestSinkWaitWorkersTransientAutoWaits(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	started := time.Now()
-	res, err := Run(ctx, j, models, dir, sink)
+	res, err := Run(ctx, j, models, dir, sink, sinkWaitRunOptions()...)
 	assertWaitResult(t, res, err, sink)
 	if elapsed := time.Since(started); elapsed > 45*time.Second {
 		t.Fatalf("the worker wait ended within the bound, not after %s", elapsed)
@@ -224,7 +234,7 @@ func TestSinkNoChangesHumanUpdatedTransientAutoWaits(t *testing.T) {
 	sink.readErr = &sinkTransientErr{msg: sinkCause}
 	sink.readErrFrom = 2 // the loop-top read succeeds; the report gate's read fails
 	models := protocol.Models{Lead: lead, Worker: []string{"true"}, Reviewer: []string{"true"}, TimeoutSeconds: 30}
-	res, err := Run(context.Background(), j, models, dir, sink)
+	res, err := Run(context.Background(), j, models, dir, sink, sinkWaitRunOptions()...)
 	assertWaitResult(t, res, err, sink)
 	if n := invocations(t, bin, "lead"); n != 1 {
 		t.Fatalf("only the deciding Lead turn runs: %d", n)
@@ -246,7 +256,7 @@ func TestSinkPlainReadFailureKeepsSemantics(t *testing.T) {
 	sink := &memSink{repo: repo}
 	sink.issueErr = &plainSinkErr{msg: "plain upstream failure"}
 	models := protocol.Models{Lead: lead, Worker: []string{"true"}, Reviewer: []string{"true"}, TimeoutSeconds: 30}
-	res, err := Run(context.Background(), j, models, dir, sink)
+	res, err := Run(context.Background(), j, models, dir, sink, sinkWaitRunOptions()...)
 	if res.Status == "wait" {
 		t.Fatalf("a plain read failure never converts to an auto-wait: %+v", res)
 	}

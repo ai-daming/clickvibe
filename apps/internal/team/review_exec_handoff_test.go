@@ -191,7 +191,7 @@ func TestExecHandoffNotesWindowBound(t *testing.T) {
 // started flag and the passed outcome — and it must appear once per review
 // turn with the same frozen window.
 func TestReviewerBriefCarriesExecutionFacts(t *testing.T) {
-	useSandboxStandinIfNestedDenied(t)
+	parallelUnlessStandin(t)
 	repo, bin, dir := launchFixture(t)
 	job := baseJob(repo)
 	job.Base = headSHA(t, repo)
@@ -354,7 +354,7 @@ func readToolReports(t *testing.T, sink *execFactsSink) []checkReport {
 // which still carry the actual launcher identity — the declaration is never
 // rendered as an execution fact.
 func TestReviewerBriefCarriesLeadDeclarationOnly(t *testing.T) {
-	useSandboxStandinIfNestedDenied(t)
+	parallelUnlessStandin(t)
 	repo, bin, dir := launchFixture(t)
 	job := baseJob(repo)
 	job.Base = headSHA(t, repo)

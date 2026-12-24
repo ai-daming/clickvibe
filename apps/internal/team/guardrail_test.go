@@ -95,7 +95,7 @@ func TestHaltOnConsecutiveDesignResets(t *testing.T) {
 	}
 }
 
-// TestHaltOnRunBudgetExhausted: with max_run_seconds = 2, a job whose first
+// TestHaltOnRunBudgetExhausted: with max_run_seconds = 1, a job whose first
 // stretch of active work crosses the budget stops at the next loop
 // boundary instead of starting another Lead turn.
 func TestHaltOnRunBudgetExhausted(t *testing.T) {
@@ -112,7 +112,7 @@ func TestHaltOnRunBudgetExhausted(t *testing.T) {
 	})
 	reviewer := fakeModelIn(t, bin, "review", `exit 15`, nil)
 	sink := &memSink{repo: repo}
-	models := p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30, MaxRunSeconds: 2}
+	models := p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 30, MaxRunSeconds: 1}
 	res, err := Run(context.Background(), j, models, dir, sink)
 	if err != nil {
 		t.Fatalf("Run: %v", err)

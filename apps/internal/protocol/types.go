@@ -1015,6 +1015,10 @@ type Action struct {
 	Action         string  `json:"action"` // reply,approve,pause,resume,cancel,partial,adopt_body,reject_body
 	Text           string  `json:"text"`
 	Head           string  `json:"head,omitempty"`
+	// Base is the optional candidate baseline the Web Console displayed.
+	// When set, approve only executes if it still matches the desk's current
+	// candidate baseline; absent keeps the legacy head-only approval binding.
+	Base string `json:"base,omitempty"`
 	// Digest binds adopt_body/reject_body to the exact proposal token the
 	// proposer confirmed; the Server re-checks it inside its lock.
 	Digest string `json:"digest,omitempty"`

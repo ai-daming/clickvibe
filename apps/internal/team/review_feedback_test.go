@@ -88,10 +88,12 @@ func (s *reviewConversationSink) Comment(_ context.Context, c p.Comment) error {
 }
 
 func TestLeadAnswersTwoMessagesWhileReviewerIsStillRunning(t *testing.T) {
+	parallelUnlessStandin(t)
 	testReviewConversation(t, 0, false)
 }
 
 func TestReviewConversationResumesAfterTwoUnconfirmedWrites(t *testing.T) {
+	parallelUnlessStandin(t)
 	t.Run("both writes failed", func(t *testing.T) {
 		testReviewConversation(t, 2, false)
 	})
@@ -102,7 +104,6 @@ func TestReviewConversationResumesAfterTwoUnconfirmedWrites(t *testing.T) {
 
 func testReviewConversation(t *testing.T, failWrites int, storeSecond bool) {
 	t.Helper()
-	useSandboxStandinIfNestedDenied(t)
 	repo, bin, dir := launchFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
@@ -244,6 +245,9 @@ func (s *reviewRecoverySink) Comment(ctx context.Context, c p.Comment) error {
 				return errors.New("the unconfirmed attempt was logged as posted")
 			}
 		}
+		// Deliver the late requirement only after the closing reconciliation:
+		// the review dialogue has stopped, so the next formal Lead turn owns it.
+		s.comments = append(s.comments, p.Comment{ID: "end", Role: "user", Text: "发布前请补一个说明文件"})
 		return nil
 	default:
 		s.mu.Unlock()
@@ -258,7 +262,6 @@ func (s *reviewRecoverySink) RecordReview(ctx context.Context, r p.Review) error
 	if r.Round == 1 {
 		s.mu.Lock()
 		s.finished = true
-		s.comments = append(s.comments, p.Comment{ID: "end", Role: "user", Text: "发布前请补一个说明文件"})
 		if s.concluded != nil {
 			select {
 			case <-s.concluded:
@@ -272,7 +275,7 @@ func (s *reviewRecoverySink) RecordReview(ctx context.Context, r p.Review) error
 }
 
 func TestReviewConversationRecoversAndChecksReworkAndLateFeedback(t *testing.T) {
-	useSandboxStandinIfNestedDenied(t)
+	parallelUnlessStandin(t)
 	repo, bin, dir := launchFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
@@ -317,7 +320,7 @@ fi`, release, release), []string{
 	sink := &reviewRecoverySink{recSink: recSink{memSink: memSink{repo: repo}}, release: release, concluded: make(chan struct{})}
 	ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
 	defer cancel()
-	r, err := Run(ctx, j, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 55}, dir, sink, withCommentPollForTest(500*time.Millisecond))
+	r, err := Run(ctx, j, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 55}, dir, sink, withCommentPollForTest(50*time.Millisecond))
 	if err != nil || r.Status != "ready" {
 		t.Fatalf("the recovered reply and both changes must be handled: result=%+v err=%v", r, err)
 	}

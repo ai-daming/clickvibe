@@ -85,13 +85,14 @@ describe('#668 Web Console approval evidence', () => {
     render(<Workspace focusIssue={{ project: 'demo', issue: '668', nonce: 1 }} />)
 
     const panel = await screen.findByTestId('approval-evidence')
-    expect(within(screen.getByTestId('canvas-delivery')).getByTestId('approval-evidence')).toBe(panel)
+    expect(within(screen.getByTestId('delivery-approval-card')).getByTestId('approval-evidence')).toBe(panel)
     const lines = Array.from(panel.querySelectorAll('p')).map((p) => p.textContent)
-    expect(lines.slice(0, 7)).toEqual([
+    expect(lines.slice(0, 8)).toEqual([
       '审批原因：候选命中受保护路径',
       '候选来源：合并队列重验',
       '再次审批原因：受保护路径的改动与原批准范围不同',
       '改动统计：121 个文件，+432 / −123',
+      '逐文件变更：该记录未提供文件明细',
       '交付摘要：更新交付规则\n' + markup,
       'Reviewer 审查结论：独立审查通过\n' + '逐项核对结果。'.repeat(100) + markup,
       '托管 CI：通过',
@@ -154,6 +155,11 @@ describe('#668 Web Console approval evidence', () => {
     expect(panel).toHaveTextContent('审批原因：' + reason)
     expect(panel).toHaveTextContent('托管 CI：暂不可用')
     expect(panel).not.toHaveTextContent('再次审批原因：')
+    if (stats === '0 个文件，+0 / −0') {
+      // Go omits files for zero files; measured all-zero stats stay 0 files.
+      expect(panel).toHaveTextContent('当前候选逐文件变更（0 个文件）')
+      expect(within(panel).queryByTestId('files-unavailable')).not.toBeInTheDocument()
+    }
 
     const links = within(panel).queryAllByRole('link')
     if (linkVisible) {
@@ -179,6 +185,7 @@ describe('#668 Web Console approval evidence', () => {
       expected_status: 'approval',
       expected_wait_id: '',
       head,
+      base: 'base',
       action: 'approve',
     })
     await vi.waitFor(() => expect(screen.queryByTestId('approval-evidence')).not.toBeInTheDocument())
@@ -252,6 +259,7 @@ describe('#668 Web Console approval evidence', () => {
       expected_status: 'approval',
       expected_wait_id: '',
       head,
+      base: 'base',
       action: 'approve',
     })
     await vi.waitFor(() => expect(screen.queryByTestId('approval-evidence')).not.toBeInTheDocument())

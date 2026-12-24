@@ -99,6 +99,7 @@ func summaryUsageDigest(t *testing.T, sink *memSink, want protocol.JournalSummar
 }
 
 func TestUsageFactsLaunchIdentityAcrossHandoffAndRecovery(t *testing.T) {
+	t.Parallel()
 	tm, base, dir := journalTeam(t)
 	sink := &strictOriginalSink{memSink: base, digests: map[string]string{}}
 	tm.sink = sink

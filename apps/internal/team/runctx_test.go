@@ -146,6 +146,7 @@ func TestExternalRevokeNeverManufacturesHalt(t *testing.T) {
 // whole bound — nothing fires while no active work runs — and the resume
 // re-arms for the remainder, which then fires.
 func TestBudgetTimerArmsForUnusedBudget(t *testing.T) {
+	t.Parallel()
 	startWatcher := func(limit time.Duration) (*team, context.CancelFunc, chan struct{}) {
 		t.Helper()
 		tm := &team{guard: guard{maxRun: limit}}

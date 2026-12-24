@@ -349,6 +349,7 @@ func TestProgressRequestReplacesInflightSnapshotWithConfirmedState(t *testing.T)
 }
 
 func TestWorkerProgressFinishAdoptAndWithdrawLifecycle(t *testing.T) {
+	parallelUnlessStandin(t)
 	t.Run("finish and adoption", func(t *testing.T) {
 		repo, bin, dir := progressTeamFixture(t)
 		base := headSHA(t, repo)

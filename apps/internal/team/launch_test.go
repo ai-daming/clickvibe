@@ -43,6 +43,16 @@ echo "Completed the tool request"
 	return []string{script}
 }
 
+// parallelUnlessStandin marks a launch-fixture test parallel only when the
+// host uses the real sandbox tool: a nested-sandbox stand-in replaces the
+// package-level fsboxToolPath and must stay isolated with the serial tests.
+func parallelUnlessStandin(t *testing.T) {
+	t.Helper()
+	if !useSandboxStandinIfNestedDenied(t) {
+		t.Parallel()
+	}
+}
+
 // launchFixture is parallelFixture without t.Parallel: these tests flip the
 // package-level fsboxToolPath, which must not race concurrently running
 // tests that expect the real sandbox tool.

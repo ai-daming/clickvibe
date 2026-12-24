@@ -134,7 +134,6 @@ exit 1
 	if err := os.Symlink(target, filepath.Join(bin, "claude")); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
 func claudeNativeCount(t *testing.T, bin string) int {
@@ -367,6 +366,7 @@ func TestClaudeReviewerStdoutOnly429AutoStreamFailover(t *testing.T) {
 // type:"error" stdout event after a successful turn must still be recognised
 // as the upstream failure and drive the actual failover.
 func TestClaudeReviewerDuplexStdoutTopLevelErrorFailover(t *testing.T) {
+	t.Parallel()
 	repo := initRepoIn(t, t.TempDir())
 	dir := t.TempDir()
 	bin := newFixtureDirIn(t, dir)
@@ -375,7 +375,7 @@ func TestClaudeReviewerDuplexStdoutTopLevelErrorFailover(t *testing.T) {
 {"type":"error","error":{"message":%s}}
 {"type":"result","subtype":"error_during_execution","is_error":true,"user_message_uuids":["$u"],"result":"request failed"}`,
 		claudeJSONString(reviewer429ResultText(reset, ""))))
-	primary := []string{"claude", "-p", "--model", "glm-5.3"}
+	primary := []string{filepath.Join(bin, "claude"), "-p", "--model", "glm-5.3"}
 	models := reviewerChainModels(t, bin, primary, "")
 
 	res, err, _ := runReviewerJob(t, repo, dir, "dir", models)
@@ -398,6 +398,7 @@ func TestClaudeReviewerDuplexStdoutTopLevelErrorFailover(t *testing.T) {
 // earlier success result must not be masked: the reviewer fails over and the
 // shared cooldown records the primary.
 func TestClaudeReviewerDuplexStdoutErrorResultAfterSuccess(t *testing.T) {
+	t.Parallel()
 	repo := initRepoIn(t, t.TempDir())
 	dir := t.TempDir()
 	bin := newFixtureDirIn(t, dir)
@@ -406,7 +407,7 @@ func TestClaudeReviewerDuplexStdoutErrorResultAfterSuccess(t *testing.T) {
 {"type":"result","subtype":"success","is_error":false,"user_message_uuids":["$u"]}
 {"type":"result","subtype":"error_during_execution","is_error":true,"user_message_uuids":["$u"],"result":%s}`,
 		claudeJSONString(reviewer429ResultText(reset, ""))))
-	primary := []string{"claude", "-p", "--model", "glm-5.3"}
+	primary := []string{filepath.Join(bin, "claude"), "-p", "--model", "glm-5.3"}
 	models := reviewerChainModels(t, bin, primary, "")
 
 	res, err, _ := runReviewerJob(t, repo, dir, "dir", models)
@@ -509,14 +510,13 @@ func TestClaudeReviewerStdout429AllCandidatesWaitable(t *testing.T) {
 
 // The shared cooldown survives across runs: the second run in the same
 // runtime directory must skip the cooled primary reviewer without invoking
-// it and go straight to the fresh fallback. The fixture bin is pinned as
-// both runs' GOCACHE (the same pattern as TestWorkerFallbackAndShared-
-// Cooldown) so the fake models' writable state exists regardless of an
-// ambient GOCACHE, and each run gets fresh lead/worker identities because
-// their .lines counters persist across runs in a shared bin.
+// it and go straight to the fresh fallback. The fixture bin lives under the
+// resolved cache root so both runs share one writable fake-model directory,
+// and each run gets fresh lead/worker identities because their .lines
+// counters persist across runs in the shared bin.
 func TestClaudeReviewerStdoutCooldownSharedAcrossRuns(t *testing.T) {
-	bin := t.TempDir()
-	t.Setenv("GOCACHE", bin)
+	t.Parallel()
+	bin, _ := newFixtureDir(t)
 	repo := initRepoIn(t, t.TempDir())
 	runtimeDir := t.TempDir()
 	run1 := filepath.Join(runtimeDir, "run1")
@@ -602,8 +602,9 @@ func TestClaudeReviewerStdoutDiagnosticsRedactedAndBounded(t *testing.T) {
 
 // Controls: plain stdout content never triggers failover, cooldown or wait.
 func TestClaudeReviewerStdoutPlainTextDoesNotMisfire(t *testing.T) {
+	t.Parallel()
 	t.Run("plain result mentioning 429", func(t *testing.T) {
-		repo, bin, dir := parallelFixture(t)
+		repo, bin, dir := serialFixture(t)
 		stdout := []string{
 			`{"type":"assistant","message":{"content":[{"type":"text","text":"the earlier tool output mentioned 429 but the request succeeded"}]}}`,
 			`{"type":"result","subtype":"success","is_error":false,"result":"done; note 429 appeared in a tool result above"}`,
@@ -628,7 +629,7 @@ func TestClaudeReviewerStdoutPlainTextDoesNotMisfire(t *testing.T) {
 	})
 
 	t.Run("stderr 401 refusal outranks stdout 429", func(t *testing.T) {
-		repo, bin, dir := parallelFixture(t)
+		repo, bin, dir := serialFixture(t)
 		reset := reviewerResetAt()
 		count := filepath.Join(bin, "claude.count")
 		script := fmt.Sprintf(`#!/bin/sh

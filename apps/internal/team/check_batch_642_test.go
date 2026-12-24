@@ -80,6 +80,11 @@ func (j *batchCountingJournal) snapshot(rel string) (calls int, bytes int64, max
 	return j.calls[rel], j.fragBytes[rel], j.maxChunk[rel]
 }
 
+// drainDelayPastWaitDelay keeps the post-exit drain blocked past the command's
+// 2s WaitDelay with margin for the remaining output writes before exit, so
+// the drain interruption is forced deterministically without a longer wait.
+const drainDelayPastWaitDelay = 2500 * time.Millisecond
+
 // batchStreamScript prints head/middle/tail markers on both streams with
 // enough volume to cross the spool batch threshold several times.
 func batchStreamScript(lines, exitCode int) string {
@@ -139,6 +144,7 @@ func requireGapText(t *testing.T, gaps []string, want ...string) {
 // under a slow archive and large dual streams; the batched tap turns the
 // output into a bounded number of spool fragments instead of one per byte.
 func TestCheckEvidenceSlowArchiveKeepsCompleteReturnAndExit(t *testing.T) {
+	t.Parallel()
 	tm, sink, journal, repo := checkEvidenceFixture(t)
 	base := headSHA(t, repo)
 	cj := newBatchCountingJournal(journal)
@@ -209,6 +215,7 @@ func TestCheckEvidenceSlowArchiveKeepsCompleteReturnAndExit(t *testing.T) {
 // The formal checks entry (t.checks) uses the same shared tap: a slow archive
 // and large dual streams still pass with complete archived output and exit 0.
 func TestCheckEvidenceFormalSlowArchiveKeepsCompleteOutputAndExit(t *testing.T) {
+	t.Parallel()
 	tm, sink, journal, repo := checkEvidenceFixture(t)
 	base := headSHA(t, repo)
 	tm.base = base
@@ -265,6 +272,7 @@ func TestCheckEvidenceFormalSlowArchiveKeepsCompleteOutputAndExit(t *testing.T) 
 // dual output must not flip a successful command or truncate its returned
 // tail, and the archived report keeps the observed exit 0.
 func TestExecEvidenceSlowArchiveKeepsCompleteOutputAndExit(t *testing.T) {
+	t.Parallel()
 	tm, sink, journal, repo := checkEvidenceFixture(t)
 	headSHA(t, repo)
 	tm.wake = make(chan struct{}, 1)
@@ -324,10 +332,11 @@ func TestExecEvidenceSlowArchiveKeepsCompleteOutputAndExit(t *testing.T) {
 // An interrupted post-exit drain is a named gap with a readable WaitDelay
 // cause; the process exit status stays exit 0 and the command is not re-run.
 func TestCheckEvidenceDrainInterruptKeepsReadableCauseAndExitStatus(t *testing.T) {
+	t.Parallel()
 	tm, sink, journal, repo := checkEvidenceFixture(t)
 	base := headSHA(t, repo)
 	cj := newBatchCountingJournal(journal)
-	cj.delay = 3 * time.Second
+	cj.delay = drainDelayPastWaitDelay
 	cj.delayRel = "bodies/stdout.raw"
 	cj.delayOnce = true
 	ident := checkEvidenceIdent(22)
@@ -375,6 +384,7 @@ func TestCheckEvidenceDrainInterruptKeepsReadableCauseAndExitStatus(t *testing.T
 // The same interrupted drain through cv_exec keeps the process exit status,
 // returns the drain reason, and propagates its named gap into the tool record.
 func TestExecEvidenceDrainInterruptKeepsReadableCauseAndExitStatus(t *testing.T) {
+	t.Parallel()
 	tm, sink, journal, repo := checkEvidenceFixture(t)
 	headSHA(t, repo)
 	tm.wake = make(chan struct{}, 1)
@@ -382,7 +392,7 @@ func TestExecEvidenceDrainInterruptKeepsReadableCauseAndExitStatus(t *testing.T)
 	me := &member{id: "api", role: "worker", wt: repo, argv: []string{"bash"}}
 	tm.members["api"] = me
 	cj := newBatchCountingJournal(journal)
-	cj.delay = 3 * time.Second
+	cj.delay = drainDelayPastWaitDelay
 	cj.delayRel = "bodies/stdout.raw"
 	cj.delayOnce = true
 	tm.launch = cj
@@ -428,6 +438,7 @@ func TestExecEvidenceDrainInterruptKeepsReadableCauseAndExitStatus(t *testing.T)
 // real gap on both the cv_exec summary record and the structured report; the
 // final stdout body still holds the complete stream.
 func TestExecEvidenceFragmentFailureGapReachesRecord(t *testing.T) {
+	t.Parallel()
 	tm, sink, journal, repo := checkEvidenceFixture(t)
 	headSHA(t, repo)
 	tm.wake = make(chan struct{}, 1)
@@ -467,6 +478,7 @@ func TestExecEvidenceFragmentFailureGapReachesRecord(t *testing.T) {
 // Batched output is not deferred until exit: once a stream crosses the batch
 // threshold the spool holds the live bytes while the check is still running.
 func TestCheckEvidenceLargeOutputSpoolsLiveBeforeExit(t *testing.T) {
+	t.Parallel()
 	tm, _, journal, repo := checkEvidenceFixture(t)
 	base := headSHA(t, repo)
 	ident := checkEvidenceIdent(23)
@@ -524,6 +536,7 @@ sleep 30`
 // Short cv_exec output becomes recoverable while the command is still
 // running, before the bounded-delay batch timer would defer it to exit.
 func TestExecEvidenceLiveSpoolVisibleWhileRunning(t *testing.T) {
+	t.Parallel()
 	tm, _, journal, repo := checkEvidenceFixture(t)
 	headSHA(t, repo)
 	tm.wake = make(chan struct{}, 1)

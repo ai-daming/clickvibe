@@ -588,6 +588,10 @@ type actionRequest struct {
 	// only executed when it exactly matches the current desk head.
 	ExpectedStatus string `json:"expected_status"`
 	Head           string `json:"head"`
+	// Base is the optional candidate baseline the user saw in the console.
+	// When supplied, approve is only executed if it exactly matches the
+	// current candidate baseline; absent keeps the old head-only binding.
+	Base string `json:"base"`
 	// ExpectedWaitID binds the action to the waiting instance the user
 	// saw in the console (#876). Missing keeps nil (legacy callers keep
 	// their behaviour); an explicit empty string stays a non-nil pointer,
@@ -687,6 +691,7 @@ func (h *Handler) actions(w http.ResponseWriter, r *http.Request, user string) {
 	}
 	if a.Action == "approve" {
 		seen := strings.TrimSpace(req.Head)
+		seenBase := strings.TrimSpace(req.Base)
 		a.Head = seen
 		item, err := h.eng.ResolveApprove(r.Context(), a.Project, a.Issue)
 		if err != nil {
@@ -702,7 +707,17 @@ func (h *Handler) actions(w http.ResponseWriter, r *http.Request, user string) {
 			writeErr(w, conflict)
 			return
 		}
+		if seenBase != "" && seenBase != item.PR.Base {
+			conflict := failStatus(409, "approve", "提交的 base 与当前候选基线不一致（基线 %s），请刷新后重试", clipRunes(item.PR.Base, 12))
+			h.eng.recordManualAudit(r.Context(),
+				manualAuditEvent(a, "rejected", errMessage(conflict, h.eng.secrets), "当前候选 "+item.PR.Head+"；当前基线 "+item.PR.Base+"；未写入"))
+			writeErr(w, conflict)
+			return
+		}
 		a.Head = item.PR.Head
+		if seenBase != "" {
+			a.Base = item.PR.Base
+		}
 	} else {
 		a.Head = strings.TrimSpace(req.Head)
 	}

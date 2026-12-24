@@ -30,11 +30,11 @@ func newFixtureDir(t *testing.T) (bin, dir string) {
 
 // newFixtureDirIn roots the fake-bin tree in the resolved build cache of the
 // team directory dir — the same directory the run under test will use — so
-// the fixture stays inside the run's sandbox-writable set. When GOCACHE is
-// inherited both teams resolve that same root; when it is unset (managed CI)
-// each team resolves its own dir/gocache fallback, so the fixture team and
-// the run team must share one directory or the fake models lose their
-// writable state and the run dies on its first launch.
+// the fixture stays inside the run's sandbox-writable set. TestMain pins a
+// missing GOCACHE to one process-private root, so both the fixture team and
+// the run team resolve that same inherited root; a test that drives the run
+// through a different team directory must pass that directory here so the
+// fixture bin again lands in the run team's own resolved cache.
 func newFixtureDirIn(t *testing.T, dir string) (bin string) {
 	t.Helper()
 	root, err := (&team{dir: dir}).buildCache()

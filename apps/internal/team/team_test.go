@@ -27,30 +27,72 @@ func initRepo(t *testing.T) string {
 	return initRepoIn(t, t.TempDir())
 }
 
+// repoTemplate builds one base repository per test process: a git init,
+// base commit and tracked file identical for every fixture. Each fixture
+// copies its private .git tree (a few small files) instead of spawning four
+// git processes, removing thousands of spawns across the package while each
+// test keeps an isolated repository with the same base commit and config.
+var repoTemplate struct {
+	once sync.Once
+	dir  string
+	err  error
+}
+
+func repoTemplateDir() (string, error) {
+	repoTemplate.once.Do(func() {
+		dir, err := os.MkdirTemp("", "cv-team-repo-template-")
+		if err != nil {
+			repoTemplate.err = err
+			return
+		}
+		run := func(args ...string) error {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				return fmt.Errorf("git %v: %s: %w", args, out, err)
+			}
+			return nil
+		}
+		steps := []func() error{
+			func() error { return run("init", "-q", "-b", "main") },
+			// Keep Git maintenance from racing TempDir cleanup.
+			func() error { return run("config", "--local", "maintenance.autoDetach", "false") },
+			func() error { return os.WriteFile(filepath.Join(dir, "base.txt"), []byte("base\n"), 0o644) },
+			func() error { return run("add", ".") },
+			func() error { return run("commit", "-qm", "base") },
+		}
+		for _, step := range steps {
+			if err := step(); err != nil {
+				os.RemoveAll(dir)
+				repoTemplate.err = err
+				return
+			}
+		}
+		repoTemplate.dir = dir
+	})
+	return repoTemplate.dir, repoTemplate.err
+}
+
+func cleanupRepoTemplate() {
+	if dir := repoTemplate.dir; dir != "" {
+		os.RemoveAll(dir)
+	}
+}
+
 // initRepoIn creates the fixture repo under root without touching the
 // process environment, so a parallel test passes its own private temporary
 // directory and never shares repo paths with another test.
 func initRepoIn(t *testing.T, root string) string {
 	t.Helper()
-	repo := filepath.Join(root, "repo")
-	if err := os.MkdirAll(repo, 0o755); err != nil {
+	template, err := repoTemplateDir()
+	if err != nil {
 		t.Fatal(err)
 	}
-	run := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = repo
-		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %s", args, out)
-		}
+	repo := filepath.Join(root, "repo")
+	if err := os.CopyFS(repo, os.DirFS(template)); err != nil {
+		t.Fatalf("copy fixture repo: %v", err)
 	}
-	run("init", "-q", "-b", "main")
-	// Keep Git maintenance from racing TempDir cleanup.
-	run("config", "--local", "maintenance.autoDetach", "false")
-	os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o644)
-	run("add", ".")
-	run("commit", "-qm", "base")
 	return repo
 }
 
@@ -78,11 +120,18 @@ func fakeModelIn(t *testing.T, bin, name, pre string, lines []string) []string {
 	os.WriteFile(data, []byte(strings.Join(lines, "\n")+"\n"), 0o644)
 	sh := fmt.Sprintf(`#!/bin/sh
 d=%q
-n=$(cat "$d.n" 2>/dev/null || echo 0); n=$((n+1))
+n=0
+if [ -f "$d.n" ]; then read -r n < "$d.n" || n=0; fi
+n=$((n+1))
 echo "$n" > "$d.n" || { echo "fake model: cannot write $d.n" >&2; exit 21; }
 cat > "$d.in-$n.md" || { echo "fake model: cannot save stdin $d.in-$n.md" >&2; exit 21; }
 %s
-params=$(sed -n "${n}p" %q)
+params=""
+i=0
+while IFS= read -r line || [ -n "$line" ]; do
+  i=$((i+1))
+  if [ "$i" = "$n" ]; then params=$line; break; fi
+done < %q
 if [ -n "$params" ]; then
   curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":'"$params"'}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 fi
@@ -790,11 +839,7 @@ func commitTree(t *testing.T, repo, parent, msg string) string {
 }
 
 func TestLongAgentDiscussion(t *testing.T) {
-	// Same fixture as parallelFixture but without t.Parallel: with ~66
-	// sequential rounds the test is long enough that simultaneous fixture
-	// launches from parallel tests distort its scheduling, so it runs
-	// serially against the original 45s guard.
-	t.Setenv("GOCACHE", t.TempDir())
+	t.Parallel()
 	bin, dir := newFixtureDir(t)
 	repo := initRepoIn(t, t.TempDir())
 	// Keep discussing past the old per-role and per-member caps.
@@ -816,9 +861,8 @@ func TestLongAgentDiscussion(t *testing.T) {
 		`{"name":"cv_wait","arguments":{"summary":"hold again"}}`,
 		`{"name":"cv_approve","arguments":{"summary":"ok"}}`))
 	sink := &feedbackSink{memSink: &memSink{repo: repo}}
-	// 45s outer guard: the run stays serial and isolated (no t.Parallel
-	// above), so slow scheduling from simultaneous fixture launches does not
-	// eat into this budget; a genuinely stuck run still ends.
+	// 45s outer guard: each test owns an isolated fixture, so a genuinely
+	// stuck run still ends without waiting out the package timeout.
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	job := baseJob(repo)

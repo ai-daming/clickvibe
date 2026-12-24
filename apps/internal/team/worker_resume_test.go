@@ -12,10 +12,10 @@ import (
 // A private reply cannot publish local work. A subsequent Lead message
 // can request a handoff without recreating the member's private checkout.
 func TestWorkerIdleConversation(t *testing.T) {
-	useSandboxStandinIfNestedDenied(t)
+	parallelUnlessStandin(t)
 	for _, mode := range []string{"private", "dirty", "answer", "advance"} {
 		t.Run(mode, func(t *testing.T) {
-			repo, bin, dir := parallelFixture(t)
+			repo, bin, dir := serialFixture(t)
 			j := baseJob(repo)
 			j.Base = headSHA(t, repo)
 			j.Branch = "clickvibe/idle"

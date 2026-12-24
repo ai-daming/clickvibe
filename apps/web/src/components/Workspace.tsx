@@ -22,6 +22,8 @@ import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionS
 import { itemWaitId } from './chatIssueState'
 import ConversationList, { ConversationHistory, recentConversationLimit } from './ConversationList'
 import StartPage, { type FirstSends } from './StartPage'
+import { approvalCandidateKey, type ApprovalHost } from './ApproveButton'
+import { useApprovalHost } from './approvalRecovery'
 import TeamDialog from './team/TeamDialog'
 import { useTeamDetail } from './team/useTeamDetail'
 import type { TeamMemberKey } from './team/contracts'
@@ -76,6 +78,9 @@ function discussionError(err: unknown, project: string, issue: string) {
 
 export default function Workspace(props: WorkspaceProps) {
   const state = useProjectScope(props.focusIssue)
+  // Approval recovery (request identity, failed-readback lock and in-flight
+  // state) outlives the per-project ProjectDesk remount, keyed by candidate.
+  const approvalHost = useApprovalHost()
   // Keep the page and each project's recent visits across project switches.
   const [page, setPage] = useState<Page>('desk')
   // Body-decision recovery lives for this Workspace lifetime, keyed by
@@ -131,6 +136,7 @@ export default function Workspace(props: WorkspaceProps) {
     )
   // Changing project disposes the entire old selection including write intents,
   // file previews and in-flight callbacks before rendering the new project.
+  // Approval recovery state stays in the Workspace-level host above.
   return (
     <ProjectDesk
       key={scope.project}
@@ -143,6 +149,7 @@ export default function Workspace(props: WorkspaceProps) {
       recentIds={recent.get(scope.project) ?? []}
       rememberConversation={rememberConversation}
       firstSends={firstSends}
+      approvalHost={approvalHost}
       {...props}
     />
   )
@@ -162,6 +169,7 @@ function ProjectDesk({
   active = true,
   onNavigate,
   onReturnToSystem,
+  approvalHost,
   recentIds,
   rememberConversation,
   firstSends,
@@ -169,6 +177,7 @@ function ProjectDesk({
   scope: ProjectScope
   page: Page
   setPage: (page: Page) => void
+  approvalHost: ApprovalHost
   bodyDecisionStore: BodyDecisionStore
   startDetailRead: () => number
   detailReadStarted: () => number
@@ -303,11 +312,9 @@ function ProjectDesk({
   const [discussionReadError, setDiscussionReadError] = useState<string | null>(null)
   const [listError, setListError] = useState<string | null>(null)
   const [listLoaded, setListLoaded] = useState(false)
-  // One shared in-flight state for every desk action (approve, pause, reply…):
-  // the left decision card and the right delivery card each render an
-  // approve entry, and both must disable together so an in-flight
-  // /api/actions request can never be submitted twice.
-  const [actionBusy, setActionBusy] = useState(false)
+  // Non-approval desk actions (pause, reply, body decisions) stay isolated
+  // to this project mount; approval in-flight state lives in approvalHost.
+  const [deskActionBusy, setDeskActionBusy] = useState(false)
 
   const convGen = useRef(0)
   useLayoutEffect(() => () => { convGen.current++ }, [])
@@ -332,7 +339,6 @@ function ProjectDesk({
   const selectedIdRef = useRef<string | null>(null)
   // A failed refresh of the displayed view keeps its snapshot and composer.
   const displayedIdRef = useRef<string | null>(null)
-  const [approvalError, setApprovalError] = useState<{ intent: object; message: string } | null>(null)
   // Conflict (409) notice from the desk approve entries. It must survive
   // a head change and entry remounts, so it lives here and only clears
   // on the next approve attempt, a selection change or a new requirement.
@@ -417,14 +423,16 @@ function ProjectDesk({
     const mine = ++listGen.current
     try {
       const d = await apiGet<{ conversations: ConvView[] }>('/api/conversations')
-      if (mine !== listGen.current) return
+      if (mine !== listGen.current) return false
       setConvs((d.conversations ?? []).filter((c) => c.project === current).map(normalizeConvView))
       setListLoaded(true)
       setListError(null)
+      return true
     } catch (err) {
-      if (mine !== listGen.current) return
+      if (mine !== listGen.current) return false
       const message = `读取 ${current} 的会话列表失败`
       setListError(err instanceof Error ? `${message}：${err.message}` : message)
+      return false
     }
   }, [current])
 
@@ -434,19 +442,21 @@ function ProjectDesk({
     setItemsLoading(true)
     try {
       const d = await apiGet<ItemsResponse>(`/api/items?project=${encodeURIComponent(current)}`)
-      if (mine !== itemsGen.current) return
+      if (mine !== itemsGen.current) return false
       // A missing/invalid items array is not an empty refresh: the previous
       // same-scope result stays on screen behind a bounded object failure.
       if (!Array.isArray(d.items)) {
         setItemsError('读取工单失败：响应缺少有效的 items 数组')
-        return
+        return false
       }
       setItems(d.items.filter((i) => i.project === current))
       setItemsOrder(order)
       setItemsError(null)
       setItemsHadResult(true)
+      return true
     } catch (err) {
       if (mine === itemsGen.current) setItemsError(err instanceof Error ? err.message : '读取工单失败')
+      return false
     } finally {
       if (mine === itemsGen.current) setItemsLoading(false)
     }
@@ -468,18 +478,20 @@ function ProjectDesk({
     setDetailError(null)
     setDiscussionReadError(null)
     setDeskNotice(null)
+    approvalHost.clearNotices()
     setIssueTarget(null)
     setBodyDetail(null)
     setDetailFailure(null)
-  }, [])
+  }, [approvalHost])
 
   const openConv = useCallback(
-    async (id: string, checking = false) => {
+    async (id: string, checking = false): Promise<ConvView | false | undefined> => {
       const mine = ++convGen.current
       beginSelection(id)
+      let discussionOk = true
       try {
         const c = await apiGet<ConvView>(`/api/conversations/${encodeURIComponent(id)}`)
-        if (mine !== convGen.current) return // switched away mid-flight: drop
+        if (mine !== convGen.current) return undefined // switched away mid-flight: drop
         if (c.id !== id || c.project !== current) throw new Error('会话与当前项目不匹配，请重新打开')
         const snapshot = normalizeConvView(c)
         setDetailError(null)
@@ -508,15 +520,16 @@ function ProjectDesk({
           const detailSnapshot = startProjectDetailRead()
           try {
             const d = await readDiscussion(c.project, c.issue_id)
-            if (mine !== convGen.current) return
+            if (mine !== convGen.current) return undefined
             const msgs = Array.isArray(d.messages) ? d.messages : []
             setIssueDiscussion({ convId: id, project: c.project, issueId: c.issue_id, messages: msgs })
             applyDetail(c.project, c.issue_id, detailSnapshot, d.item)
             setDiscussionReadError(null)
           } catch (err) {
-            if (mine !== convGen.current) return
+            if (mine !== convGen.current) return false
             noteDetailFailure(c.project, c.issue_id, detailSnapshot.order)
             setDiscussionReadError(discussionError(err, c.project, c.issue_id))
+            discussionOk = false
           }
         } else {
           setIssueDiscussion(null)
@@ -524,9 +537,15 @@ function ProjectDesk({
           setDetailFailure(null)
           setDiscussionReadError(null)
         }
-        return snapshot
+        // A successful read returns the displayed snapshot; a failed issue
+        // discussion read is reported to refreshSelected/approval readback
+        // as a failed refresh. The intake recovery read (checking) still
+        // returns the verified snapshot it just published. A stale response
+        // discarded above returned undefined after its read succeeded.
+        if (checking) return snapshot
+        return discussionOk ? snapshot : false
       } catch (err) {
-        if (mine !== convGen.current) return
+        if (mine !== convGen.current) return false
         if (checking) throw err
         const scope = `读取 ${current} 的会话失败`
         const message = err instanceof Error ? `${scope}：${err.message}` : scope
@@ -539,6 +558,7 @@ function ProjectDesk({
           setConv(null)
           setError(message)
         }
+        return false
       } finally {
         if (mine === convGen.current) loadingDetail.current = false
       }
@@ -550,7 +570,8 @@ function ProjectDesk({
     if (selectedIdRef.current !== id || displayedIdRef.current !== id) return
     // The recovery read is a detail refresh itself. It supersedes any
     // older read and gives the pane exactly the normalized view we display.
-    return openConv(id, true)
+    const result = await openConv(id, true)
+    return result === false ? undefined : result
   }, [openConv])
 
   // The conversation-less entry: /api/issues/discussion answers for any
@@ -561,7 +582,7 @@ function ProjectDesk({
   // dev-mode ChatPane/Canvas opens immediately and the first comment is
   // delivered by project+issue.
   const openIssueDiscussion = useCallback(
-    async (project: string, issue: string) => {
+    async (project: string, issue: string): Promise<boolean> => {
       const mine = ++convGen.current
       // The server assigns a conversation ID on the first send. Keep the view
       // keyed by the issue throughout so that assigning the ID keeps the draft.
@@ -571,7 +592,7 @@ function ProjectDesk({
       const detailSnapshot = startProjectDetailRead()
       try {
         const d = await readDiscussion(project, issue)
-        if (mine !== convGen.current) return
+        if (mine !== convGen.current) return false
         const targetProject = d.project || project
         const targetIssue = d.issue_id || issue
         const view = normalizeConvView({
@@ -590,14 +611,16 @@ function ProjectDesk({
         setDetailError(null)
         setDiscussionReadError(null)
         setError(null)
+        return true
       } catch (err) {
-        if (mine !== convGen.current) return
+        if (mine !== convGen.current) return false
         noteDetailFailure(project, issue, detailSnapshot.order)
         if (displayedIdRef.current === selection) {
           setDiscussionReadError(discussionError(err, project, issue))
-          return
+          return false
         }
         setError(discussionError(err, project, issue))
+        return false
       } finally {
         if (mine === convGen.current) loadingDetail.current = false
       }
@@ -644,17 +667,21 @@ function ProjectDesk({
   )
 
   const refreshSelected = useCallback(
-    async (origin?: string) => {
+    async (origin?: string): Promise<boolean> => {
       // A refresh belongs to the conversation it was started from: if the
       // user has already moved elsewhere, only the list/items get
       // refreshed — the old conversation is never reopened.
       const target = selectedIdRef.current
+      let selectedOk = true
       if (target && (!origin || target === origin)) {
-        if (issueTarget) await openIssueDiscussion(issueTarget.project, issueTarget.issue)
-        else await openConv(target)
+        selectedOk = issueTarget
+          ? await openIssueDiscussion(issueTarget.project, issueTarget.issue)
+          : (await openConv(target)) !== false
       }
-      void refreshList()
-      void refreshItems()
+      const [, itemsOk] = await Promise.all([refreshList(), refreshItems()])
+      // Approval readback needs both the selected discussion/item and the
+      // desk item list to have been read successfully.
+      return selectedOk && itemsOk
     },
     [issueTarget, openConv, openIssueDiscussion, refreshList, refreshItems],
   )
@@ -672,6 +699,7 @@ function ProjectDesk({
     setIssueDiscussion(null)
     setBodyTabHint(null)
     setDeskNotice(null)
+    approvalHost.clearNotices()
     setDetailError(null)
     setDiscussionReadError(null)
     setBodyDetail(null)
@@ -679,7 +707,7 @@ function ProjectDesk({
     setError(null)
     setDetails(false)
     setPage('desk')
-  }, [])
+  }, [approvalHost])
 
   const onCreated = useCallback(
     (turn: TalkTurn) => {
@@ -792,7 +820,16 @@ function ProjectDesk({
     return selectedTurn
   }, [selectedId, conv, bodyDetail, selectedTurn])
 
-  const selectedWaitId = itemWaitId(selectedTurn)
+  // Unified approval candidate identity (project+issue+head+base): status,
+  // conversation id and selection are deliberately left out so locks,
+  // unconfirmed request identities and reads survive record/project switches
+  // for the same candidate and never cross candidates.
+  const approvalKey = useMemo(
+    () => selectedTurn
+      ? approvalCandidateKey(selectedTurn.project, selectedTurn.issue.id, selectedTurn.pr?.head ?? '', selectedTurn.pr?.base ?? '')
+      : '',
+    [selectedTurn],
+  )
   // Issue #841: one shared team-detail read for the right rail and the
   // standalone team dialog. When the dialog belongs to the selected issue it
   // reuses the rail scope (same read, no refetch); when it was opened directly
@@ -842,26 +879,30 @@ function ProjectDesk({
           onSelectMember: (member) => openTeam(selectedTeamProject, selectedTeamIssue, member),
         }
       : undefined
-
-  const approveIntent = useMemo(
-    () => ({ current: null as string | null }),
-    [selectedId, project, issue, selectedTurn?.status, selectedTurn?.pr?.head, selectedWaitId],
-  )
+  const approveIntent = approvalHost.intent(approvalKey)
+  const approvalBusy = selectedTurn ? approvalHost.busy(approvalKey) : false
+  const actionBusy = deskActionBusy || approvalBusy
+  const readError = detailError ?? discussionReadError ?? itemsError
   const approval = {
     approveIntent,
     actionBusy,
-    onActionBusyChange: setActionBusy,
+    onActionBusyChange: setDeskActionBusy,
     onConflict: (message: string | null) => {
       if (selectedIdRef.current === selectedId) setDeskNotice(message)
     },
-    onApprovalError: (message: string | null) => {
-      if (selectedIdRef.current === selectedId)
-        setApprovalError(message ? { intent: approveIntent, message } : null)
-    },
-    onRefresh: () => void refreshSelected(selectedId ?? undefined),
+    // Host-aware ApproveButton writes through approvalHost with its owner/op
+    // token; these fallbacks keep the legacy ApprovalProps contract complete.
+    onApprovalError: (_message: string | null) => {},
+    onApproved: (_message: string | null) => {},
+    onRefresh: () => refreshSelected(selectedId ?? undefined),
+    readError,
+    approvalHost,
   }
-  const notice =
-    detailError ?? discussionReadError ?? (approvalError?.intent === approveIntent ? approvalError.message : null)
+  // An approval warning only applies while the candidate is still waiting
+  // for approval; a readback that moved it to queue/merged is settled state.
+  const approvalMessage = selectedTurn?.status === 'approval' ? approvalHost.error(approvalKey) : null
+  const approvalNotice = approvalHost.notice(approvalKey)
+  const notice = approvalMessage ?? detailError ?? discussionReadError
 
   const openItem = (target: string, id: string, tab?: 'body') => {
     if (target !== current) return
@@ -1042,6 +1083,11 @@ function ProjectDesk({
           </div>
         )}
         <div className={desk ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
+          {approvalNotice && (
+            <div role="status" data-testid="approval-notice" className="rounded-lg bg-ok/10 px-3 py-2 text-sm text-ok">
+              {approvalNotice}
+            </div>
+          )}
           {notice && (
             <div role="alert" className="cv-error">
               {notice}
@@ -1079,6 +1125,7 @@ function ProjectDesk({
                   roundTimeoutMs={roundTimeoutMs}
                   readIntakeSnapshot={readIntakeSnapshot}
                   onLocate={handleLocate}
+                  targetBranch={scope.info?.base}
                   detailRead={detailRead}
                   bodyTabHint={
                     bodyTabHint && conv.project === bodyTabHint.project && conv.issue_id === bodyTabHint.issue

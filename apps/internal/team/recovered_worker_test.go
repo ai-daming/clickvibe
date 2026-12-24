@@ -75,6 +75,7 @@ func TestRecoveredWorkerResult(t *testing.T) {
 }
 
 func TestRecoveredWorkerColdStartGuardsArchivedApproval(t *testing.T) {
+	parallelUnlessStandin(t)
 	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	formal := commitFiles(t, repo, base, "reviewed work", map[string]string{"feature.txt": "reviewed\n"})
@@ -110,6 +111,7 @@ func TestRecoveredWorkerColdStartGuardsArchivedApproval(t *testing.T) {
 }
 
 func TestRecoveredWorkerAdoptionAndContinuationProofs(t *testing.T) {
+	parallelUnlessStandin(t)
 	repo, bin, dir := progressTeamFixture(t)
 	base := headSHA(t, repo)
 	ready := commitFiles(t, repo, base, "previously completed", map[string]string{"ready.txt": "ready\n"})

@@ -107,7 +107,7 @@ func TestBudgetInterruptsLongMemberCall(t *testing.T) {
 
 // TestBudgetExcludesRealHumanWait: the budget measures active work on a
 // real clock. The time the job waits for the human's answer does not
-// consume it, so after a real 6s wait the remaining budget still carries
+// consume it, so after a real 3s wait the remaining budget still carries
 // the run into its next turn — with the wait wrongly counted (a defer that
 // reads the clock at entry instead of at return), the run would halt right
 // after the answer instead of asking the next question.
@@ -138,16 +138,16 @@ func TestBudgetExcludesRealHumanWait(t *testing.T) {
 			sink.readCanceled = true
 			return
 		}
-		if askedAt.IsZero() || answered || time.Since(askedAt) < 6*time.Second {
+		if askedAt.IsZero() || answered || time.Since(askedAt) < 3*time.Second {
 			return
 		}
 		answered = true
 		sink.comments = append(sink.comments, p.Comment{ID: "u1", Role: "user", Author: "pm", Text: "proceed as planned"})
 	}
-	models := p.Models{Lead: lead, TimeoutSeconds: 30, MaxRunSeconds: 6}
+	models := p.Models{Lead: lead, TimeoutSeconds: 30, MaxRunSeconds: 2}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	_, err := Run(ctx, j, models, dir, sink)
+	_, err := Run(ctx, j, models, dir, sink, withCommentPollForTest(100*time.Millisecond))
 	// The run must continue past the wait into the next turn, and stop at
 	// the sink's designed cancel after the second question.
 	if !errors.Is(err, context.Canceled) {

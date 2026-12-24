@@ -15,7 +15,6 @@ import (
 // claim directory, a shared artifact store and an in-memory sink.
 func journalTeam(t *testing.T) (*team, *memSink, string) {
 	t.Helper()
-	restoreSegmentSize(t, 4096)
 	sink := &memSink{}
 	dir := t.TempDir()
 	tm := &team{sink: sink, dir: dir, members: map[string]*member{"api": {id: "api", role: "worker"}}, session: "sess", inbox: map[string][]msg{}}
@@ -79,6 +78,7 @@ func mustJSON(t *testing.T, v any) []byte {
 // are all handed to the original store byte-exact, the summary event names
 // the evidence, and the confirmed spool is gone.
 func TestJournalLaunchHandoffByteExact(t *testing.T) {
+	t.Parallel()
 	tm, sink, dir := journalTeam(t)
 	state, body := fakeState(t, "codex")
 	j := &durableJournal{t: tm}
@@ -145,6 +145,7 @@ func TestJournalLaunchHandoffByteExact(t *testing.T) {
 // A replayed record (resend, restart, repeated Record) adds nothing: the
 // ledger recognizes every already-handed-off file.
 func TestJournalReplayNeverDoubleLogs(t *testing.T) {
+	t.Parallel()
 	tm, sink, _ := journalTeam(t)
 	state, _ := fakeState(t, "pi")
 	j := &durableJournal{t: tm}
@@ -194,6 +195,7 @@ func eventIdentity(sink *memSink) map[string]string {
 // A crash mid-handoff leaves a complete, unarchived spool; a resumed run's
 // recovery hands it off once, and a second recovery adds nothing.
 func TestJournalCrashRecoveryReplaySafe(t *testing.T) {
+	t.Parallel()
 	tm, sink, dir := journalTeam(t)
 	j := &durableJournal{t: tm}
 	rec := LaunchRecord{
@@ -236,6 +238,7 @@ func TestJournalCrashRecoveryReplaySafe(t *testing.T) {
 // never landed: recovery keeps it in place for the sweep guard rather
 // than archiving under a guess.
 func TestJournalCrashBeforeRecordCompleteKeepsSpool(t *testing.T) {
+	t.Parallel()
 	tm, sink, dir := journalTeam(t)
 	sp := filepath.Join(dir, protocol.JournalRoot, dirName(ident(4, 1)))
 	if err := os.MkdirAll(sp, 0o700); err != nil {
@@ -268,6 +271,7 @@ func TestJournalCrashBeforeRecordCompleteKeepsSpool(t *testing.T) {
 // without re-running the CLI — and the spool ends so the sweep can
 // reclaim the claim.
 func TestJournalStaleOpenRecoveredAsInterrupted(t *testing.T) {
+	t.Parallel()
 	tm, sink, dir := journalTeam(t)
 	j := &durableJournal{t: tm}
 	state, body := fakeState(t, "codex")
@@ -330,6 +334,7 @@ func TestJournalStaleOpenRecoveredAsInterrupted(t *testing.T) {
 // after recovery — an active launch of the current run — owns it alone
 // until its own Record.
 func TestJournalActiveWriterNotTakenOver(t *testing.T) {
+	t.Parallel()
 	tm, sink, dir := journalTeam(t)
 	j := &durableJournal{t: tm}
 	state, _ := fakeState(t, "pi")
@@ -377,6 +382,7 @@ func TestJournalActiveWriterNotTakenOver(t *testing.T) {
 // A launch whose CLI produced no native files keeps the gap explicit: the
 // spool error lands in the summary, never a silent hole.
 func TestJournalMissingNativeFilesRecorded(t *testing.T) {
+	t.Parallel()
 	tm, sink, _ := journalTeam(t)
 	j := &durableJournal{t: tm}
 	state := t.TempDir() // no session subtree at all
@@ -408,6 +414,7 @@ func TestJournalMissingNativeFilesRecorded(t *testing.T) {
 // A spool-unavailable journal still records the launch honestly: the
 // summary event carries the gap, the launch result is untouched.
 func TestJournalSpoolUnavailableFailOpen(t *testing.T) {
+	t.Parallel()
 	sink := &memSink{}
 	tm := &team{sink: sink, members: map[string]*member{"api": {id: "api", role: "worker"}}, session: "sess", inbox: map[string][]msg{}}
 	j := &durableJournal{t: tm} // no claim directory at all
@@ -432,6 +439,7 @@ func TestJournalSpoolUnavailableFailOpen(t *testing.T) {
 // behind unarchived, so the sweep cannot reclaim the evidence, and a
 // recovery finishes the job without duplication.
 func TestJournalHandoffRefusalKeepsSpoolForSweep(t *testing.T) {
+	t.Parallel()
 	tm, sink, dir := journalTeam(t)
 	j := &durableJournal{t: tm}
 	state, _ := fakeState(t, "codex")
@@ -486,6 +494,7 @@ func TestJournalHandoffRefusalKeepsSpoolForSweep(t *testing.T) {
 // Run path is exercised by TestRunDefaultJournalPersistsLaunchFragments
 // and TestLaunchJournalProductionCaptureCodexClaudePi.
 func TestRunAttachesDurableJournalByDefault(t *testing.T) {
+	t.Parallel()
 	tm, _, _ := journalTeam(t)
 	attachLaunchJournal(tm)
 	if _, ok := tm.launch.(*durableJournal); !ok {

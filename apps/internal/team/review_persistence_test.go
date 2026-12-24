@@ -74,6 +74,7 @@ func (s *scriptedReviewSink) writes() int {
 // the Team never marks an unconfirmed round recorded, publishes, or skips to
 // a later round.
 func TestMissingReviewRecorderFailsClosed(t *testing.T) {
+	t.Parallel()
 	for _, r := range []p.Review{
 		{Round: 1, Decision: p.DecisionInvite, Message: "brief",
 			Head: "cand", Base: "base", Digest: "digest",
@@ -106,7 +107,7 @@ func TestMissingReviewRecorderFailsClosed(t *testing.T) {
 	}
 
 	t.Run("approval without recorder never publishes or counts", func(t *testing.T) {
-		repo, bin, dir := parallelFixture(t)
+		repo, bin, dir := serialFixture(t)
 		j := baseJob(repo)
 		j.Base = headSHA(t, repo)
 		j.Branch = "clickvibe/no-recorder-approval"
@@ -139,7 +140,7 @@ func TestMissingReviewRecorderFailsClosed(t *testing.T) {
 	})
 
 	t.Run("invitation without recorder starts no session", func(t *testing.T) {
-		repo, bin, dir := parallelFixture(t)
+		repo, bin, dir := serialFixture(t)
 		j := baseJob(repo)
 		j.Base = headSHA(t, repo)
 		j.Digest = "no-recorder-invite-digest"
@@ -181,6 +182,7 @@ func TestMissingReviewRecorderFailsClosed(t *testing.T) {
 // order, and a recoverable accepted approval still publishes once without
 // duplicating or dropping the record.
 func TestUnknownReviewWriteOutcomeReconcilesWithServerFacts(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name         string
 		appendBefore bool
@@ -193,7 +195,7 @@ func TestUnknownReviewWriteOutcomeReconcilesWithServerFacts(t *testing.T) {
 		{"failed write recovered after an unavailable read is re-submitted once", false, 1, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			repo, bin, dir := parallelFixture(t)
+			repo, bin, dir := serialFixture(t)
 			j := baseJob(repo)
 			j.Base = headSHA(t, repo)
 			j.Branch = "clickvibe/review-recover"
@@ -281,6 +283,7 @@ func TestRecoveredChangesContinuesOrderAndFindings(t *testing.T) {
 // reviewer decision share the same write-confirmation path and preserve their
 // original fields and candidate binding when recovered from the Server.
 func TestPersistRoundRecoversEveryRecordKind(t *testing.T) {
+	t.Parallel()
 	records := []p.Review{
 		{Round: 1, Decision: p.DecisionInvite, Message: "brief", Head: "cand", Base: "base", Digest: "d1",
 			Assignments: []p.ReviewAssignment{{Member: "r1", Reviewer: "builtin", Guidance: "g1"}}},

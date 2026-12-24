@@ -61,7 +61,7 @@ it('hides the approval control on a legacy approval status with a terminal outco
     />,
   )
   // Evidence-backed terminal: the approval control must not appear.
-  expect(screen.queryByTestId('decision-approve')).not.toBeInTheDocument()
+  expect(within(screen.getByTestId('delivery-approval-card')).queryByRole('button', { name: '批准交付' })).not.toBeInTheDocument()
   // The same record without an outcome (plain open record) keeps the control.
   const openItem = { ...item, outcome: undefined }
   view.rerender(
@@ -74,7 +74,7 @@ it('hides the approval control on a legacy approval status with a terminal outco
       readIntakeSnapshot={vi.fn()}
     />,
   )
-  expect(screen.getByTestId('decision-approve')).toBeInTheDocument()
+  expect(within(screen.getByTestId('delivery-approval-card')).getByRole('button', { name: '批准交付' })).toBeInTheDocument()
 })
 
 it('renders the canvas delivery card from evidence and never offers 批准交付 on a terminal record', () => {

@@ -33,12 +33,13 @@ func clearSink(s *memSink) {
 // The check entry: a failed command with an interrupted drain names the gap
 // and keeps exit 7; a cleanly drained failed command reports no drain gap.
 func TestCheckEvidenceFailedExitDrainInterruptNamedAndCleanHasNoFalseGap(t *testing.T) {
+	t.Parallel()
 	tm, sink, journal, repo := checkEvidenceFixture(t)
 	base := headSHA(t, repo)
 	cj := newBatchCountingJournal(journal)
 	// A slow archive write blocks the stdout drain past the bound, forcing
 	// the post-exit interruption on both runs.
-	cj.delay = 3 * time.Second
+	cj.delay = drainDelayPastWaitDelay
 	cj.delayRel = "bodies/stdout.raw"
 	cj.delayOnce = true
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -113,6 +114,7 @@ func TestCheckEvidenceFailedExitDrainInterruptNamedAndCleanHasNoFalseGap(t *test
 
 // The cv_exec entry: the same discriminating pair through the member tool.
 func TestExecEvidenceFailedExitDrainInterruptNamedAndCleanHasNoFalseGap(t *testing.T) {
+	t.Parallel()
 	tm, sink, journal, repo := checkEvidenceFixture(t)
 	headSHA(t, repo)
 	tm.wake = make(chan struct{}, 1)
@@ -120,7 +122,7 @@ func TestExecEvidenceFailedExitDrainInterruptNamedAndCleanHasNoFalseGap(t *testi
 	me := &member{id: "api", role: "worker", wt: repo, argv: []string{"bash"}}
 	tm.members["api"] = me
 	cj := newBatchCountingJournal(journal)
-	cj.delay = 3 * time.Second
+	cj.delay = drainDelayPastWaitDelay
 	cj.delayRel = "bodies/stdout.raw"
 	cj.delayOnce = true
 	tm.launch = cj

@@ -135,6 +135,7 @@ func native642HasFile(js protocol.JournalSummary, rel string) bool {
 // and role guidance, and names its coverage gaps. A completion without a
 // started report is still recorded with the pairing gap named.
 func TestNativeToolEvidencePairsAndRecordsRawBodies(t *testing.T) {
+	t.Parallel()
 	tm, m, s, sink, wt := native642Team(t, "w", "worker")
 	span := tm.startLaunch(m, []string{"pi", "--provider", "prov", "--model", "mod"}, 1, "prompt", "", launchSwitch{})
 	if err := os.WriteFile(filepath.Join(wt, "draft"), []byte("wip"), 0600); err != nil {
@@ -230,6 +231,7 @@ func TestNativeToolEvidencePairsAndRecordsRawBodies(t *testing.T) {
 // result and saves the full output to a named temp file, the extension
 // preserves those bytes as their own body instead of losing the middle.
 func TestNativeToolEvidenceLongResultMiddleAndFullOutput(t *testing.T) {
+	t.Parallel()
 	tm, _, s, sink, _ := native642Team(t, "w", "worker")
 	long := "START " + strings.Repeat("a", 5000) + " MIDDLE-MARKER-642 " + strings.Repeat("b", 5000) + " END"
 	result, _ := json.Marshal(map[string]any{
@@ -280,6 +282,7 @@ func TestNativeToolEvidenceLongResultMiddleAndFullOutput(t *testing.T) {
 // file tools expose the CLI-visible args/result plus an explicit
 // file-operation summary derived from those args.
 func TestNativeToolEvidenceReviewerAndFileOperations(t *testing.T) {
+	t.Parallel()
 	tm, _, s, sink, _ := native642Team(t, "rev", "reviewer")
 	native642ReportTool(t, s, `{"stage":"started","tool":"write","call_id":"w1","source":"pi-extension","args":{"path":"notes.txt","content":"hello from reviewer"}}`)
 	native642ReportTool(t, s, `{"stage":"completed","tool":"write","call_id":"w1","source":"pi-extension","args":{"path":"notes.txt","content":"hello from reviewer"},"result":{"content":[{"type":"text","text":"Successfully wrote notes.txt"}]},"is_error":false}`)
@@ -436,6 +439,7 @@ func TestNativeToolBodiesScrubClaimKeyCredentialsAndFullOutput(t *testing.T) {
 // by the CLI call id, never crosswise even when completions arrive out of
 // start order. A caller without call ids still pairs per occurrence FIFO.
 func TestNativeToolEvidenceConcurrentSameNameCallsPair(t *testing.T) {
+	t.Parallel()
 	tm, _, sA, sink, _ := native642Team(t, "a", "worker")
 	wtB, err := tm.worktree(t.Context(), tm.base, "b")
 	if err != nil {
@@ -524,6 +528,7 @@ func TestNativeToolEvidenceConcurrentSameNameCallsPair(t *testing.T) {
 // the record names the missing result as a gap and its outcome is
 // incomplete rather than ok.
 func TestNativeToolEvidenceCompletionWithoutResultIsIncomplete(t *testing.T) {
+	t.Parallel()
 	_, _, s, sink, _ := native642Team(t, "w", "worker")
 	native642ReportTool(t, s, `{"stage":"started","tool":"read","call_id":"nr1","source":"pi-extension","args":{"path":"notes.txt"}}`)
 	native642ReportTool(t, s, `{"stage":"completed","tool":"read","call_id":"nr1","source":"pi-extension","args":{"path":"notes.txt"},"is_error":false}`)
@@ -544,6 +549,7 @@ func TestNativeToolEvidenceCompletionWithoutResultIsIncomplete(t *testing.T) {
 // the captured fragments stay byte-exact, no result is invented, and a
 // replay adds nothing.
 func TestNativeToolEvidenceInterruptionSalvages(t *testing.T) {
+	t.Parallel()
 	tm, _, s, sink, _ := native642Team(t, "w", "worker")
 	native642ReportTool(t, s, `{"stage":"started","tool":"bash","call_id":"cut-1","source":"pi-extension","args":{"command":"make check"}}`)
 	// The kill: no completed or failed report ever arrives.
@@ -629,6 +635,7 @@ func TestNativeToolEvidenceOptOutRecordsNothing(t *testing.T) {
 // space: sequences form a single 1-based run across producers, so a member
 // mixing both never collides and its claim's event queue stays alive.
 func TestNativeAndCVToolEvidenceShareOneSequenceSpace(t *testing.T) {
+	t.Parallel()
 	tm, m, s, sink, _ := native642Team(t, "w", "worker")
 	tm.startLaunch(m, []string{"pi", "--provider", "prov", "--model", "mod"}, 1, "prompt", "", launchSwitch{})
 	native642ReportTool(t, s, `{"stage":"started","tool":"bash","call_id":"c1","source":"pi-extension","args":{"command":"go test ./..."}}`)

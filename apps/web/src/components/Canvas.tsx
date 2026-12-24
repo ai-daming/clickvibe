@@ -1,11 +1,10 @@
-import ApproveButton, { type ApprovalProps } from './ApproveButton'
-import ApprovalEvidence from './ApprovalEvidence'
 import type { ConvView, Item } from '../api/types'
+import type { ApprovalProps } from './ApproveButton'
 import type { OpsLocateTarget } from './ops/contracts'
 import { dependencyRefs, itemStatusLabel, stallLine, waitingRefs } from './ops/overviewModel'
 import { knownName, MEMBER_STATE_NAMES, ROLE_NAMES } from './ops/runtimeModel'
 import { safeHttpUrl, safePRUrl } from '../lib/url'
-import { chatIssueStatus, currentQuestion, itemWaitId } from './chatIssueState'
+import { chatIssueStatus, currentQuestion } from './chatIssueState'
 import TeamRail from './team/TeamRail'
 import type { TeamDetailData, TeamMemberKey } from './team/contracts'
 
@@ -34,7 +33,7 @@ export default function Canvas(props: Props) {
   )
 }
 
-function CanvasBody({ conv, item, onLocate, team, ...approval }: Props) {
+function CanvasBody({ conv, item, onLocate, team }: Props) {
   if (!conv.issue_id) {
     const draft = conv.drafts[conv.drafts.length - 1]
     return (
@@ -92,12 +91,8 @@ function CanvasBody({ conv, item, onLocate, team, ...approval }: Props) {
               候选 head：<code className="rounded bg-surface px-1">{item.pr.head.slice(0, 12)}</code>
             </p>
           )}
-          {approving && item?.pr?.head && (
-            <div className="mt-2">
-              <ApproveButton {...approval} project={item.project} issue={item.issue.id} head={item.pr.head} waitId={itemWaitId(item)} />
-            </div>
-          )}
-          {approving && <ApprovalEvidence approval={item?.approval} pr={item?.pr} />}
+          {/* Read-only summary: the single approve entry lives in the
+              execution timeline (DeliveryApprovalCard in ChatTimeline). */}
         </div>
       )}
       {team ? (

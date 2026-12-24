@@ -42,6 +42,7 @@ func assertNoClaimPath(t *testing.T, tm *team, sink *memSink, where string) {
 // native_source nor any claim path; the local meta.json still holds the
 // source for recovery.
 func TestJournalSummaryEventOmitsNativeSourceAndClaimPath(t *testing.T) {
+	t.Parallel()
 	tm, sink, dir := journalTeam(t)
 	j := &durableJournal{t: tm}
 	// A private CLI state directory in the production location: inside the
@@ -110,6 +111,7 @@ func TestJournalSummaryEventOmitsNativeSourceAndClaimPath(t *testing.T) {
 // summary — carries neither native_source nor the claim path, while the
 // native bytes themselves are archived.
 func TestJournalRecoverySummaryOmitsNativeSourceAndClaimPath(t *testing.T) {
+	t.Parallel()
 	tm, sink, dir := journalTeam(t)
 	id := ident(15, 1)
 	sp := filepath.Join(dir, protocol.JournalRoot, dirName(id))
@@ -169,6 +171,7 @@ func TestJournalRecoverySummaryOmitsNativeSourceAndClaimPath(t *testing.T) {
 // cause, with the claim's path redacted, and a later summary attempt is
 // still delivered — the failure is transient, not standing.
 func TestJournalSummarySinkFailureNoteKeepsCauseAndRedactsClaimPath(t *testing.T) {
+	t.Parallel()
 	tm, sink, dir := journalTeam(t)
 	j := newDurableJournal(tm)
 	// Fail exactly once, on the JournalKind summary event, with an error

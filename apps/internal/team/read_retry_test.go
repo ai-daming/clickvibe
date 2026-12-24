@@ -124,6 +124,7 @@ func retryNotes(sink *memSink, label string) []protocol.Event {
 // The shared policy is literally the #687 comment-retry policy unless a
 // test overrides it, so Base and Issue use the same bounded defaults.
 func TestReadRetryPolicySharedDefaults(t *testing.T) {
+	t.Parallel()
 	tm := &team{}
 	attempts, backoff, window := tm.readRetryPolicy()
 	if attempts != commentRetryAttempts || window != commentRetryWindow {
@@ -255,6 +256,7 @@ func assertRedactedTail(t *testing.T, label, text string) {
 // timeout), fires the existing external-read wait signal and preserves the
 // redacted bounded tail in the wait result and retry observations.
 func TestBaseReadExhaustedWindowPreservesTransientCause(t *testing.T) {
+	t.Parallel()
 	long := longTransientCause("base")
 	sink := &flakyReadSink{
 		memSink: &memSink{repo: "r"},
@@ -303,6 +305,7 @@ func TestBaseReadExhaustedWindowPreservesTransientCause(t *testing.T) {
 // bounded window, keeps the original upstream transient, fires the same
 // external-read wait signal and preserves the redacted bounded tail.
 func TestIssueReadExhaustedWindowPreservesTransientCause(t *testing.T) {
+	t.Parallel()
 	long := longTransientCause("issue")
 	sink := &flakyReadSink{
 		memSink: &memSink{repo: "r"},
@@ -341,6 +344,7 @@ func TestIssueReadExhaustedWindowPreservesTransientCause(t *testing.T) {
 // original upstream transient — not the local DeadlineExceeded — decides
 // the result for both Base and Issue.
 func TestReadWindowTimeoutPreservesOriginalTransient(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		read func(t *testing.T, sink *flakyReadSink, tm *team, ctx context.Context)
@@ -411,6 +415,7 @@ func TestReadWindowTimeoutPreservesOriginalTransient(t *testing.T) {
 // initial Base and Issue reads run on the parent's own bound, without the
 // shared window deadline.
 func TestReadWindowStartsAfterFirstTransient(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		run  func(t *testing.T, sink *flakyReadSink, tm *team) error
@@ -488,6 +493,7 @@ func TestReadWindowStartsAfterFirstTransient(t *testing.T) {
 // A permanent failure never spends any backoff for either entry point and
 // keeps the existing non-transient semantics.
 func TestReadPermanentFailureNoRetry(t *testing.T) {
+	t.Parallel()
 	t.Run("base", func(t *testing.T) {
 		sink := &flakyReadSink{
 			memSink: &memSink{repo: "r"},
@@ -552,6 +558,7 @@ func TestReadPermanentFailureNoRetry(t *testing.T) {
 // or a hung retry read ends the call promptly with the context error, never
 // the recorded transient.
 func TestReadCancellationPriority(t *testing.T) {
+	t.Parallel()
 	entry := map[string]func(tm *team, ctx context.Context) error{
 		"base": func(tm *team, ctx context.Context) error {
 			_, _, err := tm.integrateResults(ctx, operation{})
@@ -698,6 +705,7 @@ func TestReadCancellationPriority(t *testing.T) {
 // the final error and never masked by the recorded transient or another
 // retry.
 func TestReadFinalPermanentErrorAfterTransient(t *testing.T) {
+	t.Parallel()
 	t.Run("base", func(t *testing.T) {
 		sink := &flakyReadSink{
 			memSink: &memSink{repo: "r"},

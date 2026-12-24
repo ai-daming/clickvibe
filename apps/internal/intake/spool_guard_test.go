@@ -54,12 +54,14 @@ func TestSpoolModelHelper(t *testing.T) {
 }
 
 // spoolChildEnv gives the helper an independent test environment: only the
-// signal variable and check path, plus Windows system roots and temp dirs.
+// signal variable and check path, plus Windows system roots and temp dirs and
+// the POSIX TMPDIR, so the helper runs in an isolated test environment.
 func spoolChildEnv(extra ...string) []string {
 	var env []string
-	// Only the named Windows system roots and temp dirs, plus the signal
-	// variable, so the helper runs in an isolated test environment.
-	for _, name := range []string{"SystemRoot", "SystemDrive", "TEMP", "TMP"} {
+	// Only the named Windows system roots and temp dirs, plus the POSIX TMPDIR
+	// (the test binary needs a writable temp root), plus the signal variable,
+	// so the helper runs in an isolated test environment.
+	for _, name := range []string{"SystemRoot", "SystemDrive", "TEMP", "TMP", "TMPDIR"} {
 		if v := os.Getenv(name); v != "" {
 			env = append(env, name+"="+v)
 		}
