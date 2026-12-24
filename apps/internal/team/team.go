@@ -1204,8 +1204,13 @@ func (t *team) assign(ctx context.Context, out operation) error {
 		} else {
 			// An existing member keeps its identity; its snapshot, command and
 			// specialty stay frozen from the first assignment — the Lead never
-			// repeats the definition to continue a member.
-			prior.hist = nil
+			// repeats the definition to continue a member. Only a revival after
+			// cv_stop resets history; live continuations retain bounded history
+			// (including any idle board summary).
+			if prior.stopped {
+				prior.hist = nil
+				prior.histGen++
+			}
 			prior.stopped = false // the Lead may revive a stopped member under the same identity
 			m = prior
 		}

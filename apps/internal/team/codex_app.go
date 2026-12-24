@@ -96,7 +96,7 @@ func (s *toolSession) runCodexApp(launch *codexAppLaunch, rawArgv []string, dir,
 		driveErr = app.drive(ctx, w, s, dir, input, launch.model)
 		return driveErr
 	}
-	_, duplexErr := runIsolatedModelDuplex(s.ctx, launch.appArgv, rawArgv, dir, env, endpoint, parser, capture, notify, send)
+	_, duplexErr := runModelIsolatedMode(s.ctx, launch.appArgv, rawArgv, dir, "", env, endpoint, parser, capture, notify, nil, send, s.readOnlyDir)
 	err := duplexErr
 	if err == nil {
 		err = driveErr
