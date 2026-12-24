@@ -688,10 +688,10 @@ function ProjectDesk({
     teamDialog.issue === selectedTeamIssue
   const dialogItem = teamDialog
     ? (items.find((it) => it.project === teamDialog.project && it.issue.id === teamDialog.issue) ??
-      (discussionItem &&
-      discussionItem.project === teamDialog.project &&
-      discussionItem.issue.id === teamDialog.issue
-        ? discussionItem
+      (bodyDetail &&
+      bodyDetail.project === teamDialog.project &&
+      bodyDetail.issue === teamDialog.issue
+        ? bodyDetail.item
         : undefined))
     : undefined
   // Only an actually visible rail (desktop unfolded, or the opened narrow
