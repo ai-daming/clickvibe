@@ -14,7 +14,7 @@ import {
 } from 'lucide-react'
 import { apiGet } from '../api/client'
 import type { Item, ProjectsResponse, ProjectStatusView } from '../api/types'
-import { needsUserTurn } from '../lib/derive'
+import { isTodoPending } from './todoModel'
 import { lastProjectKey, loadLastProject } from './StartPage'
 import { INITIAL_PROJECT_READ, ProjectIdentity, type ProjectReadState } from './projectIdentity'
 import type { FocusIssue } from './ops/contracts'
@@ -188,8 +188,9 @@ export function ProjectPicker({ scope }: { scope: ProjectScope }) {
   )
 }
 
+// #839: the badge and the 待我处理 page share the same classification model.
 export function pending(item: Item) {
-  return needsUserTurn(item) || !!item.proposal
+  return isTodoPending(item)
 }
 
 interface Props {
