@@ -88,6 +88,9 @@ func (t *team) requestV2ProgressLocked(ctx context.Context) {
 	}
 	p := t.ensureProgressLocked()
 	p.requestWithGuards(meta, guards)
+	// The snapshot the claim would bind a cross-platform verification
+	// request to (#828): its resume head and baseline.
+	t.pvHead, t.pvBase = meta.ResumeHead(), meta.Base
 }
 
 func (t *team) currentSessionWorkerSourcesLocked(member string) []protocol.WorkerSource {

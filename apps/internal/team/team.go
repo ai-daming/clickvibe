@@ -265,6 +265,8 @@ type team struct {
 	evdSeq         map[string]int    // per-kind per-member evidence record sequences (#642, tools.go); guarded by mu
 	execObsMu      sync.Mutex        // guards the bounded recent execution facts (#824)
 	execObs        []ExecObservation // recent execution facts, oldest first, kept for reviewer handoff (#824)
+	pvEvidenceMu   sync.Mutex
+	pvEvidence     []platformVerifyRecord // recent cv_platform_verify outcomes, oldest first, kept for reviewer handoff (#828)
 	logErr         error
 	originalMu     sync.Mutex
 	originals      map[string]bool   // digests of beyond-limit model originals this team already spooled
@@ -327,6 +329,15 @@ type team struct {
 	progressWorkers   []protocol.ProgressWorker
 	progressWithdrawn map[protocol.WorkerSource]bool
 	progress          *devProgress
+
+	// Cross-platform verification (#828). The raw sink is asserted for the
+	// optional PlatformVerifyOrigin seam once at startup — nil keeps the
+	// Lead's cv_platform_verify explicitly unavailable — while pvHead/pvBase
+	// track the exact uploaded-candidate pair a request binds, guarded by
+	// progressMu alongside the saves that produce it.
+	platformVerify PlatformVerifyOrigin
+	pvHead         string
+	pvBase         string
 }
 
 // RunOption adjusts one Run's process-local wiring without changing the
@@ -397,6 +408,13 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 	// Runner handed us; no wrapper changes which sink owns progress writes.
 	if saver, ok := sink.(protocol.ProgressSaver); ok {
 		t.progressSaver = saver
+	}
+	// The optional cross-platform verification seam (#828) is asserted on
+	// the same raw sink argument: the Runner-side client satisfies it
+	// structurally, and an older end without the capability simply leaves it
+	// unset — the Lead's tool then degrades without touching delivery.
+	if pv, ok := sink.(PlatformVerifyOrigin); ok {
+		t.platformVerify = pv
 	}
 	t.progressParent = parent
 	if job.Progress != nil {
@@ -563,6 +581,10 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		if err != nil {
 			return protocol.Result{}, t.failf(ctx, "team", "restore progress start: %v", err)
 		}
+		// The claimed snapshot is Server-confirmed: it is the candidate a
+		// cross-platform verification request binds (#828) until a newer
+		// integration's save lands.
+		t.pvHead, t.pvBase = meta.ResumeHead(), meta.Base
 	}
 	// A resumed candidate may predate this claim's target branch. Align it
 	// with the current target once; a conflict keeps the loaded candidate

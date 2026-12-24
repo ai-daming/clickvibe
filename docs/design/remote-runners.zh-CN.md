@@ -154,7 +154,19 @@ Mac 合盖几分钟或几小时后开盖，被冻结的旧 Team 会拿着原 `cl
 
 ---
 
-## 7. Web Console 多 Runner 与按 Runner 分组展示
+## 7. 缺失平台补验（`cv_platform_verify`）
+
+当工单明确需要当前 Team 所在平台无法提供的验收证据（如 #805 的 Mac 实测在 Ubuntu 评审时缺失）时，Lead 可用 `cv_platform_verify` 把**缺失的那部分**交给同项目内另一台空闲且已授权的 Runner 补跑。普通审查、检查、交付与工单归属不受影响；默认不做全平台验证。
+
+- **触发**：仅 Lead 调用（`cv_platform_verify`，指定目标 GOOS、可选 GOARCH、验收命令 argv 向量和范围声明）。请求绑定 Team 当前已上传的候选；默认等待 300 秒，硬上限 1800 秒。
+- **匹配与授权**：有空闲 Team 槽位的 Runner 携带自身 `runtime.GOOS/GOARCH` 轮询 `POST /api/v1/exec/platform-verify/claim`。Server 只把同项目内目标匹配、持有效 Runner 身份的 pending 请求交给它。托管原 Team 的 Runner 被排除在自身请求之外；同一平台的另一台独立 Runner 可以承接。无匹配时回答 204，请求在有界截止前保持 pending。
+- **精确取回与隔离执行**：领取返回短时验证租约（`X-ClickVibe-Verify`，TTL 2 分钟，且不超过请求截止）。Runner 经既有只读 Git Smart HTTP 通道取候选；租约限定通道只接受一次且 want 行必须为绑定精确 Head 的 upload-pack 会话。命令在 `<runtime>/platform-verify/<request>-<attempt>` 隔离工作区、剔除凭据型变量的环境中执行，每条命令有独立上限（单命令上限 10 分钟）。
+- **回执绑定**：回执绑定请求、原领取权会话（`RunSession`，绝不携带领取权原文）、项目、工单、候选 Head、基线、需求版本与进度版本、租约 attempt、执行进程真实 `runtime.GOOS/GOARCH` 及入口词（`platform-verify`）。每条请求命令恰好出现一次，结果为 passed、failed 或带脱敏原因的 untested。
+- **失败与恢复**：截止到期且无接受回执 → 明确 `untested`，区分 `no-matching-runner`（从未匹配）与 `no-result`（匹配过但无结果）——不误报通过、不无限等待。Runner 中途离线或回传中断时租约过期，请求回到 pending 直至截止，下一次尝试在新工作区重跑。重发完全相同的回执幂等（`duplicate`）；迟到或冲突的回执只得到 `stale`/`conflict` 应答，不覆盖当前结论。候选、基线、需求或领取变化后，已记录结果标记为不适用（`stale_reason`），只作历史不作当前证据。验证租约不是领取权：不续期工单、不写结果、评审、审批或合并。
+- **兼容性**：旧 Server 回答 404；Runner 一次性停用轮询，Team 侧降级为明确的「平台补验不可用」，缺失平台项保持未测。单 Runner 的普通工单完全不经过这些端点。
+- **限制**：证据目前以工具结果返回给 Lead，正式纳入 Reviewer 交接与证据核对仍是后续工作。回执的实际平台只证明执行主机自身的 GOOS/GOARCH——交叉编译与单机多进程模拟能验证协议与失败路径，不能证明真实异构平台行为。
+
+## 8. Web Console 多 Runner 与按 Runner 分组展示
 
 为了能一眼看清多台 Runner 状态（例如合盖前确认 Mac 上有哪些在途任务）：
 
@@ -167,7 +179,7 @@ Mac 合盖几分钟或几小时后开盖，被冻结的旧 Team 会拿着原 `cl
 
 ---
 
-## 8. 时区与时钟偏差不变量
+## 9. 时区与时钟偏差不变量
 
 不同机器的时区设置可能不同（如 Ubuntu 用 UTC、Mac 用 UTC+8），且 Mac 刚唤醒时在 NTP 校时前可能存在短暂系统时钟偏差：
 
@@ -178,7 +190,7 @@ Mac 合盖几分钟或几小时后开盖，被冻结的旧 Team 会拿着原 `cl
 
 ---
 
-## 9. 实施记录
+## 10. 实施记录
 
 此次切换由以下四个按依赖排序的 Issue 跟踪。
 
