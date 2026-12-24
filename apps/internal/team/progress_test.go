@@ -512,6 +512,20 @@ fi`, []string{
 	if res.Review.Message != "fresh approval for resumed candidate" || res.Review.Round != 2 {
 		t.Fatalf("delivery must use the new round after preserved history: %+v", res.Review)
 	}
+	input := readMemberInput(t, lead[0]+".lines.in-1.md")
+	for _, want := range []string{
+		"Last saved formal candidate: " + formalHead,
+		"Loaded development progress: " + savedCandidate + " on baseline " + base + " at issue version digest-old",
+		"Current integrated candidate: " + res.Head,
+		"Target baseline: " + target,
+		"Current issue version: " + job.Digest,
+		"Team could not use it to resume delivery",
+		"old approval",
+	} {
+		if !strings.Contains(input, want) {
+			t.Errorf("Lead input missing %q", want)
+		}
+	}
 	for _, sha := range []string{formalHead, savedCandidate, target} {
 		if ok, err := gitIsAncestor(t.Context(), repo, sha, res.Head); err != nil || !ok {
 			t.Fatalf("resumed result must preserve %s: %v %v", sha, ok, err)

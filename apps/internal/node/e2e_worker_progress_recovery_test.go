@@ -428,6 +428,8 @@ if [ -n "$params" ]; then mcp "$params"; fi
 const recAssign = `{"name":"cv_assign","arguments":{"assignments":[{"id":"a","task":"Implement slice A"},{"id":"b","task":"Implement slice B"}]}}`
 
 func TestE2EWorkerProgressCrossRunnerRecovery(t *testing.T) {
+	// The stand-in changes the Team package's sandbox path for this serial test.
+	useTeamSandboxStandin(t)
 	for _, mode := range []string{"before integration", "partial integration", "reviewer startup failure"} {
 		t.Run(mode, func(t *testing.T) {
 			runRecRecovery(t, mode)
@@ -529,10 +531,10 @@ esac
 	}
 
 	// The machine A Lead assigns both slices and — per scenario — parks
-	// after integrating what has been handed back. Integration waits until
-	// the member's round is fully finished (cv_team reports idle), because
-	// a handback becomes an integrable result only when the worker session
-	// has closed. Every scripted lead run is bounded and stops deliberately
+	// after integrating what has been handed back. Wait for cv_team to show
+	// the worker's current result awaiting integration. That state appears
+	// only once the worker session has closed and the result is integrable.
+	// Every scripted lead run is bounded and stops deliberately
 	// if the test has not cancelled it by then.
 	leadALines := []string{recAssign}
 	// before: park after the assign; partial: park after integrating a;
@@ -542,19 +544,31 @@ esac
 	leadAParkFrom := 99
 	leadAPre := `
 park() { i=0; while [ $i -lt 2400 ]; do sleep 0.05; i=$((i+1)); done; exit 24; }
-wait_idle() { i=0; while [ $i -lt 2400 ]; do mcp "{\"name\":\"cv_team\",\"arguments\":{\"member\":\"$1\"}}" "$d.out-$id-$n.json" || exit 23; grep -q ', idle)' "$d.out-$id-$n.json" && return 0; i=$((i+1)); sleep 0.05; done; exit 28; }
+wait_returned() {
+  response="$d.out-$id-$n.json"
+  i=0
+  while [ "$i" -lt 2400 ]; do
+    mcp "{\"name\":\"cv_team\",\"arguments\":{\"member\":\"$1\"}}"
+    grep -Fq "\"text\":\"$1 (worker, returned, awaiting integration)" "$response" && return 0
+    i=$((i+1))
+    sleep 0.05
+  done
+  echo "worker $1 did not return an integrable result" >&2
+  cat "$response" >&2
+  exit 28
+}
 case "$n" in
 `
 	switch mode {
 	case "partial integration":
 		leadALines = append(leadALines, `{"name":"cv_integrate","arguments":{"integrate":["a"]}}`)
-		leadAPre += "2) wait_idle a ;;\n"
+		leadAPre += "2) wait_returned a ;;\n"
 		leadAParkFrom = 3
 	case "reviewer startup failure":
 		leadALines = append(leadALines,
 			`{"name":"cv_integrate","arguments":{}}`,
 			`{"name":"cv_review","arguments":{}}`)
-		leadAPre += "2) wait_idle a; wait_idle b ;;\n"
+		leadAPre += "2) wait_returned a; wait_returned b ;;\n"
 	}
 	leadAPre += "esac\n"
 	leadA := writeRecScript(t, bin, "lead-a", leadAPre,
@@ -857,7 +871,18 @@ mcp "{\"name\":\"cv_done\",\"arguments\":{\"summary\":\"slice $id verified from 
 	bCheck := func(json, tag, expect string) string {
 		return fmt.Sprintf("call '%s' %s\ngrep -q %q \"$d.out.%s\" || { cat \"$d.out.%s\" >&2; exit 25; }\n", json, tag, expect, tag, tag)
 	}
-	bWait := `wait_ready() { i=0; while [ $i -lt 2400 ]; do call "{\"name\":\"cv_team\",\"arguments\":{\"member\":\"$1\"}}" w; grep -q ', idle)' "$d.out.w" && return 0; i=$((i+1)); sleep 0.05; done; exit 27; }
+	bWait := `wait_returned() {
+  i=0
+  while [ "$i" -lt 2400 ]; do
+    call "{\"name\":\"cv_team\",\"arguments\":{\"member\":\"$1\"}}" w
+    grep -Fq "\"text\":\"$1 (worker, returned, awaiting integration)" "$d.out.w" && return 0
+    i=$((i+1))
+    sleep 0.05
+  done
+  echo "worker $1 did not return an integrable result" >&2
+  cat "$d.out.w" >&2
+  exit 27
+}
 `
 	arms := ""
 	maxTurn := 0
@@ -873,13 +898,13 @@ mcp "{\"name\":\"cv_done\",\"arguments\":{\"summary\":\"slice $id verified from 
 		turn(bCheck(bTeamA, "c1", "needs continuation"))
 		turn(bCheck(bTeamB, "c2", "needs continuation"))
 		turn(fmt.Sprintf("call '%s' as\n", bAssignAB))
-		turn("wait_ready a\nwait_ready b\n" + fmt.Sprintf("call '%s' ig\n", bIntAll))
+		turn("wait_returned a\nwait_returned b\n" + fmt.Sprintf("call '%s' ig\n", bIntAll))
 		turn(fmt.Sprintf("call '%s' rv\n", bReview))
 	case "partial integration":
 		turn(bCheck(bTeamA, "c1", "adopted"))
 		turn(bCheck(bTeamB, "c2", "needs continuation"))
 		turn(fmt.Sprintf("call '%s' as\n", bAssignB))
-		turn("wait_ready b\n" + fmt.Sprintf("call '%s' ig\n", bIntB))
+		turn("wait_returned b\n" + fmt.Sprintf("call '%s' ig\n", bIntB))
 		turn(fmt.Sprintf("call '%s' rv\n", bReview))
 	case "reviewer startup failure":
 		turn(bCheck(bTeamA, "c1", "adopted"))

@@ -427,18 +427,14 @@ func TestCloseReceiptOffListStillReconciles(t *testing.T) {
 	}
 }
 
-// A typed transient failure of the claim phase's eligibility probe persists
-// the same automatic backoff: the issue is skipped until it is due instead
-// of being probed on every pass.
-// countedBlockers counts every eligibility probe, so the test can tell a
-// gated pass from a re-probe.
+// countedBlockers counts native blocker reads from both Claim and Item.
 type countedBlockers struct {
 	*blockersHost
-	probes int
+	reads int
 }
 
 func (c *countedBlockers) Blockers(ctx context.Context, id string) ([]string, error) {
-	c.probes++
+	c.reads++
 	return c.blockersHost.Blockers(ctx, id)
 }
 
@@ -451,8 +447,11 @@ func TestClaimEligibleTransientPersists(t *testing.T) {
 	bh := &countedBlockers{blockersHost: &blockersHost{fixture: f, failNext: 1}}
 	s.hosts[pr.Name] = bh
 	ctx := t.Context()
-	if _, err := s.Claim(ctx); err != nil {
-		t.Fatal(err)
+	if j, err := s.Claim(ctx); err != nil || j.Claim != "" {
+		t.Fatalf("the first claim waits after the transient fault: %+v %v", j, err)
+	}
+	if bh.reads != 1 {
+		t.Fatalf("the first claim probes once: got %d blocker reads, want 1", bh.reads)
 	}
 	d := readDecisionOr(t, ctx, pr, "opaque")
 	if d.Wait == nil || d.Wait.Kind != "claim" {
@@ -462,12 +461,15 @@ func TestClaimEligibleTransientPersists(t *testing.T) {
 	if err != nil || it.Status != "blocked" || !strings.Contains(it.Detail, "无需人工介入") {
 		t.Fatalf("the automatic wait is queryable, not a human to-do: %+v %v", it, err)
 	}
-	// The backoff gates the probe until it is due.
-	if _, err := s.Claim(ctx); err != nil {
-		t.Fatal(err)
+	if bh.reads != 2 {
+		t.Fatalf("Item adds one blocker read: got %d blocker reads, want 2", bh.reads)
 	}
-	if bh.probes != 1 {
-		t.Fatalf("the backoff holds the probe back until it is due: %d probes", bh.probes)
+	// The backoff gates the probe until it is due.
+	if j, err := s.Claim(ctx); err != nil || j.Claim != "" {
+		t.Fatalf("claim before the wait is due stays empty: %+v %v", j, err)
+	}
+	if bh.reads != 2 {
+		t.Fatalf("claim before the wait is due adds no probe: got %d blocker reads, want 2", bh.reads)
 	}
 	// The due pass re-probes; the probe now answers and the issue claims.
 	advanceClock(t, s, waitBackoff(1, "claim")+time.Minute)
@@ -475,8 +477,8 @@ func TestClaimEligibleTransientPersists(t *testing.T) {
 	if err != nil || j.Claim == "" {
 		t.Fatalf("the due pass re-probes and claims: %+v %v", j, err)
 	}
-	if bh.probes != 2 {
-		t.Fatalf("the due pass re-probed once: %d probes", bh.probes)
+	if bh.reads != 3 {
+		t.Fatalf("the due pass adds one probe: got %d blocker reads, want 3", bh.reads)
 	}
 }
 

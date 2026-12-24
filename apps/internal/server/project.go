@@ -156,6 +156,22 @@ type decision struct {
 	// Feishu reply by its derived key), so the at-least-once replay never
 	// doubles the notice.
 	FinishNotice string `json:"finish_notice,omitempty"`
+	// ApprovalNotice is the stable notification identifier of the approval
+	// notice still owed for the candidate this decision holds (#783). It is
+	// armed inside the decision the moment the state saves as Hold
+	// "approval" with Pending "", and it is bound to the exact candidate:
+	// the decision that carries it also carries Delivery.PR.Head, and the
+	// identifier derives from that head (see approvalNoticeID), so a
+	// candidate that changed invalidates the owed notice and a replay or
+	// restart re-announces under the very same identifier. The crash window
+	// between the approval save and the channel emission can no longer lose
+	// the notice. The mark clears only after the channels have settled it
+	// per their NoticeReceipt class; receivers dedupe on the identifier, so
+	// the at-least-once replay never doubles the card or the @ round.
+	// Backward compatibility: older records lack the field, which reads as
+	// no notice owed — a legacy record already resting in approval never
+	// triggers a resend after the upgrade.
+	ApprovalNotice string `json:"approval_notice,omitempty"`
 }
 
 func policy(pr p.Project) string {
@@ -413,20 +429,27 @@ func (s *Server) eligible(ctx context.Context, pr p.Project, i p.Issue) error {
 }
 
 func (s *Server) checkBlockers(ctx context.Context, pr p.Project, i p.Issue) error {
-	refs := i.OpenBlockers
-	if native, ok := s.hosts[pr.Name].(interface {
-		Blockers(context.Context, string) ([]string, error)
-	}); ok && refs == nil {
-		var err error
-		refs, err = native.Blockers(ctx, i.ID)
-		if err != nil {
-			return fmt.Errorf("native blockers: %w", err)
-		}
+	refs, err := s.openBlockers(ctx, pr, i)
+	if err != nil {
+		return err
 	}
 	if len(refs) > 0 {
 		return errBlockedRefs(refs...)
 	}
 	return nil
+}
+
+func (s *Server) openBlockers(ctx context.Context, pr p.Project, i p.Issue) ([]string, error) {
+	if native, ok := s.hosts[pr.Name].(interface {
+		Blockers(context.Context, string) ([]string, error)
+	}); ok && i.OpenBlockers == nil {
+		refs, err := native.Blockers(ctx, i.ID)
+		if err != nil {
+			return nil, fmt.Errorf("native blockers: %w", err)
+		}
+		return refs, nil
+	}
+	return i.OpenBlockers, nil
 }
 
 func (s *Server) resolveDependency(pr p.Project, ref string) (name, id string) {

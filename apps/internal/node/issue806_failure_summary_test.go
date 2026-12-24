@@ -1,10 +1,8 @@
 package node
 
-// #806: the Runner result summary is what the Server persists for a failed
-// pause or an automatic wait, and later shows to the user after retries are
-// exhausted. A long Team failure must keep the failure phase at the head and
-// the actual exit cause at the tail inside the bounded, redacted summary;
-// an automatic wait result keeps its phase-and-cause summary unchanged.
+// #806: a long Team failure keeps the failure phase at the head and the
+// actual exit cause at the tail of the bounded, redacted summary.
+// #870: the Runner archives and posts wait facts supplied by the Team.
 
 import (
 	"context"
@@ -13,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -26,9 +25,26 @@ func executeIssue806(t *testing.T, token string, run RunTeam) (p.Result, error) 
 	t.Helper()
 	var mu sync.Mutex
 	var posted p.Result
+	var archived p.Result
 	postedOK := false
+	archivedOK := false
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/exec/result" {
+		switch r.URL.Path {
+		case "/api/v1/exec/event":
+			var event p.Event
+			if err := json.NewDecoder(r.Body).Decode(&event); err != nil {
+				t.Errorf("decode event: %v", err)
+			}
+			if event.ID == "node.finish" {
+				var res p.Result
+				if err := json.Unmarshal([]byte(event.Text), &res); err != nil {
+					t.Errorf("decode archived result: %v", err)
+				}
+				mu.Lock()
+				archived, archivedOK = res, true
+				mu.Unlock()
+			}
+		case "/api/v1/exec/result":
 			var res p.Result
 			if err := json.NewDecoder(r.Body).Decode(&res); err != nil {
 				t.Errorf("decode posted result: %v", err)
@@ -48,6 +64,9 @@ func executeIssue806(t *testing.T, token string, run RunTeam) (p.Result, error) 
 	defer mu.Unlock()
 	if !postedOK {
 		t.Fatalf("Execute posted no result")
+	}
+	if !archivedOK || !reflect.DeepEqual(archived, posted) {
+		t.Fatalf("Execute archive must match the posted result: archived=%+v posted=%+v", archived, posted)
 	}
 	return posted, err
 }
@@ -90,20 +109,37 @@ func TestIssue806RunnerFailureSummaryKeepsPhaseAndTailCause(t *testing.T) {
 	}
 }
 
-func TestIssue806RunnerReportsWaitSummaryWithPhaseAndCause(t *testing.T) {
+func TestRunnerArchivesAndPostsWaitResult(t *testing.T) {
 	retryAt := time.Now().Add(10 * time.Minute).UTC().Truncate(time.Second)
-	waitSummary := "模型服务暂时不可用，本次执行已自动暂停，无需人工介入。\n原因：phase model-call: codex: workspace routing discovery timed out\n已写入执行记录的过程与结论会保留。"
-	posted, err := executeIssue806(t, "tok-issue806-wait", func(context.Context, p.Job, p.Models, string, p.Sink, ...team.RunOption) (p.Result, error) {
-		return p.Result{Status: "wait", Summary: waitSummary, RetryAt: retryAt}, nil
-	})
-	if err != nil {
-		t.Fatalf("a wait result must finish the claim cleanly: %v", err)
-	}
-	if posted.Status != "wait" || posted.Summary != waitSummary || !posted.RetryAt.Equal(retryAt) {
-		t.Fatalf("Runner must report the Team wait result unchanged: %+v", posted)
-	}
-	if !strings.Contains(posted.Summary, "phase model-call:") || !strings.Contains(posted.Summary, "workspace routing discovery timed out") {
-		t.Fatalf("wait summary lost phase or actual cause: %q", posted.Summary)
+	for _, tc := range []struct {
+		name string
+		want p.Result
+	}{
+		{
+			name: "legacy",
+			want: p.Result{Status: "wait", Summary: "模型服务暂时不可用，本次执行已自动暂停，无需人工介入。", RetryAt: retryAt},
+		},
+		{
+			name: "structured",
+			want: p.Result{
+				Status:  "wait",
+				Summary: "模型服务暂时不可用。\n已写入执行记录的过程与结论会保留。",
+				RetryAt: retryAt,
+				Wait:    &p.WaitFailure{Stage: p.WaitStageModelService, Reason: "phase model-call: codex: workspace routing discovery timed out"},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			posted, err := executeIssue806(t, "tok-issue806-wait", func(context.Context, p.Job, p.Models, string, p.Sink, ...team.RunOption) (p.Result, error) {
+				return tc.want, nil
+			})
+			if err != nil {
+				t.Fatalf("a wait result must finish the claim cleanly: %v", err)
+			}
+			if !reflect.DeepEqual(posted, tc.want) {
+				t.Fatalf("Runner must post the Team result unchanged: posted=%+v want=%+v", posted, tc.want)
+			}
+		})
 	}
 }
 

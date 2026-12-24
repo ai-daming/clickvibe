@@ -3,6 +3,7 @@ import { fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ChatPane from './components/ChatPane'
 import SafeMarkdown from './components/SafeMarkdown'
+import type { DetailReadSignal } from './components/chatIssueState'
 import { jsonResponse, makeConv, makeItem } from './test/helpers'
 import { act } from 'react'
 
@@ -15,11 +16,45 @@ function renderChat(conv = makeConv(), item?: ReturnType<typeof makeItem>) {
     onRefresh: vi.fn(), readIntakeSnapshot: vi.fn(), onActionBusyChange: vi.fn(), onConflict: vi.fn(), onApprovalError: vi.fn(), onLocate: vi.fn(),
   }
   const approveIntent = { current: null }
-  const pane = (nextConv: typeof conv, nextItem = item) => (
-    <ChatPane conv={nextConv} item={nextItem} modelEnabled actionBusy={false} approveIntent={approveIntent} {...callbacks} />
+  let startedSeq = 0
+  let lastRead: DetailReadSignal | null = null
+  let currentConv = conv
+  let currentItem = item
+  const detailRead = () => ({ started: () => startedSeq, last: lastRead })
+  const pane = (nextConv: typeof conv, nextItem = currentItem) => (
+    <ChatPane
+      conv={nextConv}
+      item={nextItem}
+      modelEnabled
+      actionBusy={false}
+      approveIntent={approveIntent}
+      detailRead={detailRead()}
+      {...callbacks}
+    />
   )
   const view = render(pane(conv))
-  return { ...callbacks, update: (nextConv: typeof conv, nextItem = item) => view.rerender(pane(nextConv, nextItem)) }
+  const rerender = () => view.rerender(pane(currentConv, currentItem))
+  return {
+    ...callbacks,
+    update: (nextConv: typeof conv, nextItem = item) => {
+      currentConv = nextConv
+      currentItem = nextItem
+      rerender()
+    },
+    readStarted: () => {
+      startedSeq += 1
+    },
+    readSucceeded: (signal: Partial<DetailReadSignal> = {}) => {
+      const seq = signal.seq ?? ++startedSeq
+      startedSeq = Math.max(startedSeq, seq)
+      lastRead = {
+        project: signal.project ?? currentConv.project,
+        issue: signal.issue ?? currentConv.issue_id ?? currentItem?.issue.id ?? '42',
+        seq,
+      }
+      rerender()
+    },
+  }
 }
 
 describe('ChatPane: no-fragmentation flow', () => {
@@ -134,40 +169,596 @@ describe('ChatPane: decision cards', () => {
     })
   })
 
-  it('submits the proposal digest on adopt and reject', async () => {
-    const item = makeItem({
-      status: 'needs_input',
-      proposal: { title: '改', body: '新正文', digest: 'd0', id: 'p9' },
-    })
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (_path: string, init?: RequestInit) => {
-        expect(JSON.parse(String(init?.body))).toMatchObject({ project: 'demo', issue: '42', digest: 'p9' })
-        return jsonResponse({ ok: true })
-      }),
-    )
+  it('shows the current body separately from the proposal title, body diff and reason', async () => {
     const conv = makeConv({ issue_id: '42' })
+    const base = makeItem({ issue: { id: '42', title: '当前标题', body: '当前正文' } })
     const user = userEvent.setup()
-    renderChat(conv, item)
-    await user.click(screen.getByRole('button', { name: '采纳修改' }))
-    await vi.waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalledTimes(1))
-    await user.click(screen.getByRole('button', { name: '拒绝修改' }))
-    await vi.waitFor(() => expect(vi.mocked(fetch)).toHaveBeenCalledTimes(2))
+    const view = renderChat(conv, base)
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    const body = screen.getByRole('tabpanel', { name: '工单正文' })
+    expect(within(body).getByRole('heading', { name: '当前标题' })).toBeVisible()
+    expect(within(body).getByText('当前正文')).toBeVisible()
+    expect(within(body).queryByTestId('decision-proposal')).not.toBeInTheDocument()
+
+    const long = 'long-unbroken-' + 'x'.repeat(220)
+    view.update(conv, makeItem({
+      issue: { id: '42', title: '当前标题', body: '当前正文' },
+      proposal: { title: '建议标题', body: `新正文\n${long}`, reason: '补充验收边界', digest: 'd0', id: 'p9' },
+    }))
+    const card = within(body).getByTestId('decision-proposal')
+    expect(card).toHaveTextContent('当前标题')
+    expect(card).toHaveTextContent('建议标题')
+    expect(card).toHaveTextContent('当前正文')
+    expect(card).toHaveTextContent('补充验收边界')
+    expect(within(card).getByText(new RegExp(long))).toBeVisible()
+    expect(within(card).getByRole('button', { name: '采纳修改' })).toBeEnabled()
+    expect(within(card).getByRole('button', { name: '拒绝修改' })).toBeEnabled()
+    for (const pre of card.querySelectorAll('pre')) {
+      expect(pre.className).toContain('whitespace-pre-wrap')
+      expect(pre.className).toContain('break-words')
+    }
   })
 
-  it('shows a proposal decision failure next to the composer', async () => {
+  it('submits the proposal id on adopt and reject and blocks a repeat while the old proposal is still displayed', async () => {
     const item = makeItem({
       status: 'needs_input',
       proposal: { title: '改', body: '新正文', digest: 'd0', id: 'p9' },
     })
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => new Response('{}', { status: 500, headers: { 'Content-Type': 'application/json' } })),
-    )
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+    const conv = makeConv({ issue_id: '42' })
+    const user = userEvent.setup()
+    const view = renderChat(conv, item)
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    await user.click(screen.getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    const [path, init] = fetchMock.mock.calls[0]
+    expect(path).toBe('/api/issues/body')
+    expect(JSON.parse(String(init?.body))).toEqual({
+      project: 'demo', issue: '42', accept: true, digest: 'p9', request_id: expect.any(String),
+    })
+    expect(view.onRefresh).toHaveBeenCalled()
+    expect(await screen.findByText(/已采纳当前提案/)).toBeVisible()
+    // The refresh has not replaced the old snapshot yet: the old proposal
+    // token stays blocked rather than sending a duplicate write.
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '拒绝修改' })).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: '拒绝修改' }))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // After the refresh shows the replacement proposal, a fresh explicit
+    // click decides that proposal with its own token.
+    view.update(conv, makeItem({
+      status: 'needs_input',
+      proposal: { title: '再改', body: '另一版正文', digest: 'd0', id: 'p10' },
+    }))
+    expect(screen.queryByText(/已采纳当前提案/)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '拒绝修改' })).toBeEnabled()
+    await user.click(screen.getByRole('button', { name: '拒绝修改' }))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({ accept: false, digest: 'p10' })
+  })
+
+  it('hides the adoption notice when the proposal disappears or is replaced', async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+    const conv = makeConv({ issue_id: '42' })
+    const user = userEvent.setup()
+    const view = renderChat(conv, makeItem({
+      status: 'needs_input',
+      proposal: { title: '改', body: '新正文', digest: 'd0', id: 'p9' },
+    }))
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    await user.click(screen.getByRole('button', { name: '采纳修改' }))
+    expect(await screen.findByText(/已采纳当前提案/)).toBeVisible()
+
+    // Refresh clears the decided proposal: the old message was about p9 and
+    // must not linger as if it described an empty or newer state.
+    view.update(conv, makeItem({ status: 'needs_input' }))
+    expect(screen.queryByText(/已采纳当前提案/)).not.toBeInTheDocument()
+
+    // A later proposal p10 is undecided: the old p9 adoption message must
+    // never describe p10 as already accepted.
+    view.update(conv, makeItem({
+      status: 'needs_input',
+      proposal: { title: '再改', body: '另一版正文', digest: 'd0', id: 'p10' },
+    }))
+    expect(screen.queryByText(/已采纳当前提案/)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeEnabled()
+  })
+
+  it('does not fall back to the issue digest when a proposal has no version id', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+    const item = makeItem({
+      status: 'needs_input',
+      proposal: { title: '改', body: '新正文', digest: 'd0' },
+    })
     const user = userEvent.setup()
     renderChat(makeConv({ issue_id: '42' }), item)
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    expect(screen.getByText(/缺少版本标识/)).toBeVisible()
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: '采纳修改' }))
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('refuses an updated proposal without submitting the decision to the replacement', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ error: 'proposal updated' }, 409))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+    const conv = makeConv({ issue_id: '42' })
+    const item = makeItem({
+      status: 'needs_input',
+      proposal: { title: '改', body: '新正文', digest: 'd0', id: 'p9' },
+    })
+    const user = userEvent.setup()
+    const view = renderChat(conv, item)
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    await user.click(screen.getByRole('button', { name: '采纳修改' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('未提交到新提案')
+    expect(alert).toHaveTextContent('提案已更新')
+    expect(view.onRefresh).toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
+
+    // A poll/refresh replaces the proposal; the old 409 decision is never
+    // replayed automatically. A new explicit click binds the new id.
+    view.update(conv, makeItem({
+      status: 'needs_input',
+      proposal: { title: '再改', body: '另一版正文', digest: 'd0', id: 'p10' },
+    }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('提案已更新')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeEnabled()
+    await user.click(screen.getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({ accept: true, digest: 'p10' })
+  })
+
+  it('treats a failed body decision as unconfirmed and requires a successful reread and acknowledgement before another attempt', async () => {
+    const fetchMock = vi.fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+    const conv = makeConv({ issue_id: '42' })
+    const item = makeItem({
+      status: 'needs_input',
+      proposal: { title: '改', body: '新正文', digest: 'd0', id: 'p9' },
+    })
+    const user = userEvent.setup()
+    const view = renderChat(conv, item)
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
     await user.click(screen.getByRole('button', { name: '拒绝修改' }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('内部错误')
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('结果未确认')
+    expect(alert).toHaveTextContent('不会自动重复写入')
+    const first = JSON.parse(String(fetchMock.mock.calls[0][1]?.body))
+    expect(alert).toHaveTextContent(`请求 ID ${first.request_id}`)
+    expect(view.onRefresh).toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: '拒绝修改' })).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: '拒绝修改' }))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    // No reread yet: the acknowledgement stays disabled and cannot unlock.
+    const ack = screen.getByRole('button', { name: '已核对，允许重新决定' })
+    expect(ack).toBeDisabled()
+    await user.click(ack)
+    expect(screen.getByRole('button', { name: '拒绝修改' })).toBeDisabled()
+
+    // Even a replacement proposal stays blocked until a successful reread
+    // of this ticket and the user's explicit confirmation.
+    view.update(conv, makeItem({
+      status: 'needs_input',
+      proposal: { title: '再改', body: '另一版正文', digest: 'd0', id: 'p10' },
+    }))
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '已核对，允许重新决定' })).toBeDisabled()
+    view.readSucceeded()
+    expect(screen.getByRole('button', { name: '已核对，允许重新决定' })).toBeEnabled()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    await user.click(screen.getByRole('button', { name: '已核对，允许重新决定' }))
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeEnabled()
+    await user.click(screen.getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({ accept: true, digest: 'p10' })
+    const second = JSON.parse(String(fetchMock.mock.calls[1][1]?.body))
+    expect(second.request_id).not.toBe(first.request_id)
+  })
+
+  it('never unlocks a 409 stale proposal through acknowledgement or a late old snapshot', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ error: 'proposal updated' }, 409))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+    const conv = makeConv({ issue_id: '42' })
+    const p9 = makeItem({
+      status: 'needs_input',
+      proposal: { title: '改', body: '新正文', digest: 'd0', id: 'p9' },
+    })
+    const user = userEvent.setup()
+    const view = renderChat(conv, p9)
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    await user.click(screen.getByRole('button', { name: '采纳修改' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('提案已更新')
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: '已核对，允许重新决定' })).not.toBeInTheDocument()
+
+    // A successful reread that still returns the refused token cannot make
+    // it decidable; there is no acknowledgement path for this old version.
+    view.readSucceeded()
+    expect(screen.queryByRole('button', { name: '已核对，允许重新决定' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // A newer proposal is decidable on its own token, but a late stale poll
+    // returning p9 later still keeps p9 locked.
+    const p10 = makeItem({
+      status: 'needs_input',
+      proposal: { title: '再改', body: '另一版正文', digest: 'd0', id: 'p10' },
+    })
+    view.update(conv, p10)
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeEnabled()
+    view.update(conv, p9)
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: '已核对，允许重新决定' })).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: '采纳修改' }))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // The real newest p10 returning after the brief stale p9 was never
+    // marked old: it is decidable again on its own token.
+    view.update(conv, p10)
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeEnabled()
+    await user.click(screen.getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({
+      accept: true, digest: 'p10',
+    })
+  })
+
+  it('keeps an unknown same-proposal decision locked until this ticket is reread and ignores old polls or other tickets', async () => {
+    const fetchMock = vi.fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+    const conv = makeConv({ issue_id: '42' })
+    const item = makeItem({
+      status: 'needs_input',
+      proposal: { title: '改', body: '新正文', digest: 'd0', id: 'p9' },
+    })
+    const user = userEvent.setup()
+    const view = renderChat(conv, item)
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    // A poll started before the write must not satisfy the post-write reread.
+    view.readStarted()
+    await user.click(screen.getByRole('button', { name: '采纳修改' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('结果未确认')
+    const first = JSON.parse(String(fetchMock.mock.calls[0][1]?.body))
+    expect(alert).toHaveTextContent(`请求 ID ${first.request_id}`)
+    const ack = screen.getByRole('button', { name: '已核对，允许重新决定' })
+    expect(ack).toBeDisabled()
+    // Old in-flight poll completing after the failure.
+    view.readSucceeded({ seq: 1 })
+    expect(screen.getByRole('button', { name: '已核对，允许重新决定' })).toBeDisabled()
+    // Another ticket's successful detail read.
+    view.readSucceeded({ issue: '43' })
+    expect(screen.getByRole('button', { name: '已核对，允许重新决定' })).toBeDisabled()
+    // Same proposal after a failed or hanging refresh still cannot unlock.
+    view.update(conv, item)
+    expect(screen.getByRole('button', { name: '已核对，允许重新决定' })).toBeDisabled()
+    const refreshes = view.onRefresh.mock.calls.length
+    await user.click(screen.getByRole('button', { name: '重新读取工单' }))
+    expect(view.onRefresh.mock.calls.length).toBeGreaterThan(refreshes)
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
+
+    // The same ticket's successful detail reread started after the write
+    // unlocks the confirmation; the decision is still not resent blindly.
+    view.readSucceeded({ issue: '42' })
+    expect(screen.getByRole('button', { name: '已核对，允许重新决定' })).toBeEnabled()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    await user.click(screen.getByRole('button', { name: '已核对，允许重新决定' }))
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeEnabled()
+    await user.click(screen.getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({ accept: true, digest: 'p9' })
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body)).request_id).not.toBe(first.request_id)
+  })
+
+  it('requires a reread when polling replaces the proposal before the user decides', async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+    const conv = makeConv({ issue_id: '42' })
+    const user = userEvent.setup()
+    const view = renderChat(conv, makeItem({
+      status: 'needs_input',
+      proposal: { title: '改', body: '新正文', digest: 'd0', id: 'p9' },
+    }))
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    view.update(conv, makeItem({
+      status: 'needs_input',
+      proposal: { title: '再改', body: '另一版正文', digest: 'd0', id: 'p10' },
+    }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('提案已更新')
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
+    expect(fetchMock).not.toHaveBeenCalled()
+    // A brief late snapshot of the old p9 is still protected as stale, but
+    // it must not erase p10's pending review or let p10 bypass confirmation.
+    view.update(conv, makeItem({
+      status: 'needs_input',
+      proposal: { title: '改', body: '新正文', digest: 'd0', id: 'p9' },
+    }))
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
+    expect(screen.queryByRole('button', { name: '已核对，允许重新决定' })).not.toBeInTheDocument()
+    view.update(conv, makeItem({
+      status: 'needs_input',
+      proposal: { title: '再改', body: '另一版正文', digest: 'd0', id: 'p10' },
+    }))
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: '已核对，允许重新决定' }))
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeEnabled()
+    await user.click(screen.getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ accept: true, digest: 'p10' })
+  })
+
+  it('keeps pending proposal state scoped to its own issue when switching to another', async () => {
+    const fetchMock = vi.fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    const view = renderChat(makeConv({ issue_id: '42' }), makeItem({
+      status: 'needs_input',
+      proposal: { title: '改', body: '新正文', digest: 'd0', id: 'p9' },
+    }))
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    await user.click(screen.getByRole('button', { name: '拒绝修改' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('结果未确认')
+
+    view.update(
+      makeConv({ issue_id: '43' }),
+      makeItem({ issue: { id: '43', title: '另一张工单', body: '另一正文' }, status: 'needs_input',
+        proposal: { title: '改 43', body: '43 新正文', digest: 'd1', id: 'p43' } }),
+    )
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeEnabled()
+    await user.click(screen.getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({ issue: '43', digest: 'p43' })
+  })
+
+  it('keeps an unknown decision scoped to its ticket across switching away and back until its own reread and acknowledgement', async () => {
+    const fetchMock = vi.fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+    const conv42 = makeConv({ issue_id: '42' })
+    const conv43 = makeConv({ id: 'c43', issue_id: '43' })
+    const item42 = makeItem({
+      status: 'needs_input',
+      proposal: { title: '改', body: '新正文', digest: 'd0', id: 'p9' },
+    })
+    const item43 = makeItem({
+      issue: { id: '43', title: '另一张工单', body: '43 正文' },
+      status: 'needs_input',
+      proposal: { title: '改 43', body: '43 新正文', digest: 'd1', id: 'p43' },
+    })
+    const user = userEvent.setup()
+    const view = renderChat(conv42, item42)
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    await user.click(screen.getByRole('button', { name: '拒绝修改' }))
+    const first = JSON.parse(String(fetchMock.mock.calls[0][1]?.body))
+    expect(await screen.findByRole('alert')).toHaveTextContent(`请求 ID ${first.request_id}`)
+
+    // Switching away leaves the other ticket fully independent.
+    view.update(conv43, item43)
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: '拒绝修改' })).toBeEnabled()
+
+    // Returning shows the same original operation and request id, still locked.
+    view.update(conv42, item42)
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    const restored = await screen.findByRole('alert')
+    expect(restored).toHaveTextContent('结果未确认')
+    expect(restored).toHaveTextContent('原操作：拒绝修改')
+    expect(restored).toHaveTextContent(`请求 ID ${first.request_id}`)
+    const ack = screen.getByRole('button', { name: '已核对，允许重新决定' })
+    expect(ack).toBeDisabled()
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '拒绝修改' })).toBeDisabled()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // Other tickets or another project's same-number issue cannot unlock it.
+    view.readSucceeded({ issue: '43' })
+    expect(ack).toBeDisabled()
+    view.readSucceeded({ project: 'beta', issue: '42' })
+    expect(ack).toBeDisabled()
+
+    // This ticket's successful reread enables confirmation, not an automatic retry.
+    view.readSucceeded({ project: 'demo', issue: '42' })
+    expect(ack).toBeEnabled()
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    await user.click(ack)
+    await user.click(screen.getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    const second = JSON.parse(String(fetchMock.mock.calls[1][1]?.body))
+    expect(second).toMatchObject({ issue: '42', digest: 'p9' })
+    expect(second.request_id).not.toBe(first.request_id)
+  })
+
+  it('keeps a late unknown outcome on its original ticket after switching away without polluting the new ticket', async () => {
+    let rejectPost!: (reason?: unknown) => void
+    const parked = new Promise<Response>((_resolve, reject) => { rejectPost = reject })
+    const fetchMock = vi.fn()
+      .mockReturnValueOnce(parked)
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+    const conv42 = makeConv({ issue_id: '42' })
+    const conv43 = makeConv({ id: 'c43', issue_id: '43' })
+    const item42 = makeItem({
+      status: 'needs_input',
+      proposal: { title: '改', body: '新正文', digest: 'd0', id: 'p9' },
+    })
+    const item43 = makeItem({
+      issue: { id: '43', title: '另一张工单', body: '43 正文' },
+      status: 'needs_input',
+      proposal: { title: '改 43', body: '43 新正文', digest: 'd1', id: 'p43' },
+    })
+    const user = userEvent.setup()
+    const view = renderChat(conv42, item42)
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    await user.click(screen.getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    const first = JSON.parse(String(fetchMock.mock.calls[0][1]?.body))
+    // In flight on #42 must not block #43's own proposal decision.
+    view.update(conv43, item43)
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    await user.click(screen.getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({ issue: '43', digest: 'p43' })
+    expect(await screen.findByText(/已采纳当前提案/)).toBeVisible()
+
+    await act(async () => {
+      rejectPost(new TypeError('Failed to fetch'))
+      await parked.catch(() => undefined)
+    })
+    // The new ticket keeps its own result and shows no trace of #42.
+    expect(screen.getByText(/已采纳当前提案/)).toBeVisible()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.queryByText(`请求 ID ${first.request_id}`)).not.toBeInTheDocument()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    view.update(conv42, item42)
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    const restored = await screen.findByRole('alert')
+    expect(restored).toHaveTextContent('结果未确认')
+    expect(restored).toHaveTextContent(`请求 ID ${first.request_id}`)
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
+  })
+
+  it('keeps a 409 old proposal locked across switching away and back, even when a stale snapshot returns', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ error: 'proposal updated' }, 409))
+      .mockResolvedValueOnce(jsonResponse({ ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+    const conv42 = makeConv({ issue_id: '42' })
+    const conv43 = makeConv({ id: 'c43', issue_id: '43' })
+    const p9 = makeItem({
+      status: 'needs_input',
+      proposal: { title: '改', body: '新正文', digest: 'd0', id: 'p9' },
+    })
+    const p10 = makeItem({
+      status: 'needs_input',
+      proposal: { title: '再改', body: '另一版正文', digest: 'd0', id: 'p10' },
+    })
+    const other = makeItem({
+      issue: { id: '43', title: '另一张工单', body: '43 正文' },
+      status: 'needs_input',
+      proposal: { title: '改 43', body: '43 新正文', digest: 'd1', id: 'p43' },
+    })
+    const user = userEvent.setup()
+    const view = renderChat(conv42, p9)
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    await user.click(screen.getByRole('button', { name: '采纳修改' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('未提交到新提案')
+
+    view.update(conv43, other)
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeEnabled()
+
+    // Returning with the same refused p9 remains locked with no unlock path.
+    view.update(conv42, p9)
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('提案已更新')
+    expect(screen.queryByRole('button', { name: '已核对，允许重新决定' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
+    view.readSucceeded({ issue: '42' })
+    expect(screen.queryByRole('button', { name: '已核对，允许重新决定' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
+
+    // A fresh p10 is decidable, and leaving/returning with a stale p9 keeps it locked.
+    view.update(conv42, p10)
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeEnabled()
+    view.update(conv43, other)
+    view.update(conv42, p9)
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    expect(screen.queryByRole('button', { name: '已核对，允许重新决定' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // Returning to the real newest p10 after that brief stale p9 snapshot
+    // must not leave p10 marked superseded: it decides on its own token.
+    view.update(conv42, p10)
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeEnabled()
+    await user.click(screen.getByRole('button', { name: '采纳修改' }))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({
+      project: 'demo', issue: '42', accept: true, digest: 'p10',
+    })
+  })
+
+  it('keeps a successful decision deduplicated across switching away and back', async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+    const conv42 = makeConv({ issue_id: '42' })
+    const conv43 = makeConv({ id: 'c43', issue_id: '43' })
+    const item42 = makeItem({
+      status: 'needs_input',
+      proposal: { title: '改', body: '新正文', digest: 'd0', id: 'p9' },
+    })
+    const item43 = makeItem({
+      issue: { id: '43', title: '另一张工单', body: '43 正文' },
+      status: 'needs_input',
+      proposal: { title: '改 43', body: '43 新正文', digest: 'd1', id: 'p43' },
+    })
+    const user = userEvent.setup()
+    const view = renderChat(conv42, item42)
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    await user.click(screen.getByRole('button', { name: '采纳修改' }))
+    expect(await screen.findByText(/已采纳当前提案/)).toBeVisible()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    view.update(conv43, item43)
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    expect(screen.queryByText(/已采纳当前提案/)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeEnabled()
+
+    // The stale p9 snapshot still carries the settled token: no repeat write.
+    view.update(conv42, item42)
+    await user.click(screen.getByRole('tab', { name: '工单正文' }))
+    expect(await screen.findByText(/已采纳当前提案/)).toBeVisible()
+    expect(screen.getByRole('button', { name: '采纳修改' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '拒绝修改' })).toBeDisabled()
+    await user.click(screen.getByRole('button', { name: '采纳修改' }))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps comments and delivery approval separate from the body decision', async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+    const item = makeItem({
+      status: 'approval',
+      pr: { id: 'p1', branch: 'b', head: 'abc123def456', base: 'base' },
+      proposal: { title: '改', body: '新正文', digest: 'd0', id: 'p9' },
+    })
+    const user = userEvent.setup()
+    renderChat(makeConv({ issue_id: '42' }), item)
+    expect(screen.getByText(/这里的留言不会代替正文决定/)).toBeVisible()
+    fireEvent.change(screen.getByLabelText('开发对话输入框'), { target: { value: '请补充验收' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/conversations/talk')
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).not.toHaveProperty('accept')
+    await user.click(screen.getByRole('button', { name: '批准交付' }))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/actions')
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({ action: 'approve', head: 'abc123def456' })
   })
 
   it('shows the waiting-for-you decision card above the composer', () => {
