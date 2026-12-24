@@ -8,22 +8,25 @@ import (
 )
 
 // State for tool locks, sessions and databases lives outside TMPDIR (required
-// for Codex helpers) and is removed as soon as the invocation returns.
+// for Codex helpers) and is removed as soon as the invocation returns. Each
+// existing manifest entry is installed into that directory by
+// installCLIState, which is where the platforms differ: links on Unix, an
+// independent copy on Windows.
 func privateCLI(parent string, argv []string) (string, string, error) {
 	if len(argv) == 0 {
 		return "", "", nil
 	}
-	name := filepath.Base(argv[0])
 	var key, defaultDir string
 	var files []string
+	name := nativeCLIFor(argv)
 	switch name {
-	case "codex":
+	case nativeCLICodex:
 		key, defaultDir = "CODEX_HOME", ".codex"
 		files = []string{"auth.json", "config.toml", "skills", "AGENTS.md", "hooks.json", "rules", "prompts"}
-	case "claude":
+	case nativeCLIClaude:
 		key, defaultDir = "CLAUDE_CONFIG_DIR", ".claude"
 		files = []string{"settings.json", ".credentials.json", "skills", "hooks", "commands", "CLAUDE.md", "agents", "plugins", "rules"}
-	case "pi":
+	case nativeCLIPi:
 		key, defaultDir = "PI_CODING_AGENT_DIR", ".pi/agent"
 		files = []string{"auth.json", "models.json", "settings.json", "skills", "extensions", "prompts", "AGENTS.md", "themes"}
 	default:
@@ -51,16 +54,7 @@ func privateCLI(parent string, argv []string) (string, string, error) {
 		}
 		dest := filepath.Join(state, file)
 		if err == nil {
-			if name == "pi" && file == "auth.json" {
-				// Pi locks the real path next to its credential store. A symlink
-				// would request a write in the read-only host configuration.
-				var data []byte
-				if data, err = os.ReadFile(path); err == nil {
-					err = os.WriteFile(dest, data, 0600)
-				}
-			} else {
-				err = os.Symlink(path, dest)
-			}
+			err = installCLIState(name, file, path, dest)
 		}
 		if err != nil {
 			os.RemoveAll(state)
@@ -74,7 +68,7 @@ func privateCLI(parent string, argv []string) (string, string, error) {
 // Resolve it only inside a successfully constructed OS sandbox, never on an
 // unwrapped command. Keep read-only and other native CLI policies intact.
 func managedCodex(boxed, argv []string) {
-	if len(argv) == 0 || filepath.Base(argv[0]) != "codex" || len(boxed) <= len(argv) {
+	if !isCodexCLI(argv) || len(boxed) <= len(argv) {
 		return
 	}
 	inner := boxed[len(boxed)-len(argv):]

@@ -171,16 +171,21 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 		finish(outcome, ctxCause, false, nil, "", nil)
 	}
 
-	// Identical isolation and environment to runIsolatedNotify.
-	boxed, err := sandboxArgv(argv, wt, writableDirs(env))
+	// Identical isolation and environment to runIsolatedNotify: the
+	// constructed launch is built once by the platform boundary from the
+	// authorized argv, workspace and filtered environment — one-shot, no
+	// endpoint, no duplex input. A construction failure is reported as the
+	// boundary built it, and the command is never run unwrapped.
+	cmd, waitStarted, err := sandboxCommand(ctx, argv, wt, writableDirs(env), append(scrubEnv(), env...), false)
 	if err != nil {
-		e := fmt.Errorf("filesystem isolation: %w", err)
-		startFailure(e)
-		return "", final(), gaps.snapshot(), e
+		startFailure(err)
+		return "", final(), gaps.snapshot(), err
 	}
-	managedCodex(boxed, argv)
+	// Diagnostics keep the constructed command's own label: the wrapper on
+	// Unix, the authorized tool on Windows — winproc's private parameters
+	// never reach a cause.
+	wrapper := filepath.Base(diagArgvOf(cmd, argv)[0])
 
-	cmd := newCommand(ctx, boxed, wt, env)
 	cmd.Stdin = strings.NewReader("")
 	// Both streams observe the raw bytes (count, watchdog tap) and stream
 	// through the credential redactor into the live spool; the shared bounded
@@ -191,10 +196,22 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 
 	var waitErr error
 	var drain drainResult
-	watch, startErr := attachDrain(cmd, outStream, errStream)
+	watch, startErr := attachSandboxDrain(cmd, outStream, errStream, waitStarted)
 	if startErr != nil {
-		// Keep the exact failure shape runModelCommandWithStdout produces.
-		e := fmt.Errorf("%s: %s", filepath.Base(boxed[0]), redactSecrets(tailLine(startErr.Error())))
+		// Keep the exact failure shape runModelCommandWithStdout produces,
+		// plus the launcher's own stderr reason: the confirmation error
+		// only names the confirmation itself, and the restricted launcher
+		// writes the real start cause — a missing interpreter, arguments it
+		// cannot pass — to stderr, which the reclaim before this point has
+		// already drained into the bounded tail. Redaction runs before the
+		// cut, with the same rules the spooled streams used, so neither the
+		// report nor the caller carries a credential.
+		causeSource := startErr.Error()
+		if tail := boundedTailBytes(errW); len(tail) > 0 {
+			causeSource += "\n" + string(tail)
+		}
+		scrubbed := checkRedactedBytes(t, []byte(causeSource))
+		e := fmt.Errorf("%s: %s", wrapper, redactSecrets(tailLine(string(scrubbed))))
 		if protocol.TransientWording(startErr.Error()) {
 			e = &transientCommand{err: e}
 		}
@@ -229,7 +246,7 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 				reason += "\n" + string(tailCut(sanitizeUTF8(string(tail)), textBound/2))
 			}
 			scrubbed := checkRedactedBytes(t, []byte(reason))
-			e := fmt.Errorf("%s: %s", filepath.Base(boxed[0]), redactSecrets(string(scrubbed)))
+			e := fmt.Errorf("%s: %s", wrapper, redactSecrets(string(scrubbed)))
 			if protocol.TransientWording(reason) {
 				e = &transientCommand{err: e}
 			}
@@ -244,7 +261,7 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 			// the same rules its spooled streams used; the returned error — and
 			// the tool record's cause built from it — carries none of them.
 			scrubbed := checkRedactedBytes(t, []byte(causeSource))
-			e := fmt.Errorf("%s: %s", filepath.Base(boxed[0]), redactSecrets(tailLine(string(scrubbed))))
+			e := fmt.Errorf("%s: %s", wrapper, redactSecrets(tailLine(string(scrubbed))))
 			if protocol.TransientWording(causeSource) {
 				e = &transientCommand{err: e}
 			}
