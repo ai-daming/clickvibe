@@ -334,14 +334,15 @@ func (c *captureCall) persist() error {
 	if c == nil {
 		return nil
 	}
-	env, err := c.snapshot()
-	if err != nil {
-		return err
+	env, envErr := c.snapshot()
+	if envErr != nil {
+		return envErr
 	}
 	if env.Record.Call != nil && env.Record.Call.Kind == "" {
 		return errors.New("call record without kind")
 	}
-	if err := persistSpoolEnvelope(c.dir, env); err == nil {
+	perr := persistSpoolEnvelope(c.dir, env)
+	if perr == nil {
 		if c.root != "" {
 			// A successful primary write supersedes any deferred copy from
 			// an earlier transient persistence failure.
@@ -350,14 +351,14 @@ func (c *captureCall) persist() error {
 		return nil
 	}
 	if c.root == "" {
-		return err
+		return perr
 	}
 	// The call directory itself may be temporarily unwritable (or its
 	// rename blocked) while the spool root is still writable. Keep the
 	// complete latest record in a durable pending sidecar so a later drain
 	// can merge it into the call directory without re-running the model.
 	if ferr := persistPendingEnvelope(c.root, c.dir, env); ferr != nil {
-		return fmt.Errorf("persist call record: %w (pending sidecar: %v)", err, ferr)
+		return fmt.Errorf("persist call record: %w (pending sidecar: %v)", perr, ferr)
 	}
 	return nil
 }
