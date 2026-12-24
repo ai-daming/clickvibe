@@ -322,3 +322,10 @@ export function normalizeUsageReport(raw: unknown): UsageReportView | null {
     gaps,
   }
 }
+
+// Shared field-level normalizers reused by the team-detail runtime parser
+// so a compact usage summary / detail / gap is validated by the exact same
+// contract as the standalone usage view.
+export const normalizeUsageRow = normalizeRow
+export const normalizeUsageDetail = normalizeDetail
+export const normalizeUsageGap = normalizeGap

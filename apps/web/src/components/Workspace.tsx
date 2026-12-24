@@ -15,11 +15,14 @@ import { normalizeConvView } from '../lib/derive'
 import { todoTotal } from './todoModel'
 import type { FocusIssue, OpsLocateTarget } from './ops/contracts'
 import type { LogLocate, UsageLocate } from './ops/locate'
-import Canvas from './Canvas'
+import Canvas, { type CanvasTeamProps } from './Canvas'
 import ChatPane from './ChatPane'
 import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionStore'
 import ConversationList, { ConversationHistory, recentConversationLimit } from './ConversationList'
 import StartPage, { type FirstSends } from './StartPage'
+import TeamDialog from './team/TeamDialog'
+import { useTeamDetail } from './team/useTeamDetail'
+import type { TeamMemberKey } from './team/contracts'
 
 // Workspace owns the workbench data: projects, the conversation list, the
 // selected conversation's snapshot and the desk items of bound issues.
@@ -42,6 +45,8 @@ interface WorkspaceProps {
   onFocusConsumed?: () => void
   /** Issue #646: forward the replay's cross-entry locates to the shell. */
   onLocate?: (target: OpsLocateTarget) => void
+  /** Issue #841: open another project's issue from the shared team dialog. */
+  onOpenIssue?: (project: string, issue: string) => void
 }
 
 function discussionConvId(project: string, issue: string): string {
@@ -151,6 +156,7 @@ function ProjectDesk({
   focusIssue,
   onFocusConsumed,
   onLocate,
+  onOpenIssue,
   active = true,
   onNavigate,
   onReturnToSystem,
@@ -180,6 +186,14 @@ function ProjectDesk({
   const [itemsHadResult, setItemsHadResult] = useState(false)
   const [details, setDetails] = useState(false)
   const [wideDetails, setWideDetails] = useState(false)
+  // Issue #841: the shared team dialog is bound to one exact project+issue.
+  // It is cleared on project remount, selection/issue change and leaving the
+  // workspace so no previous member or team data can leak into a new scope.
+  const [teamDialog, setTeamDialog] = useState<{
+    project: string
+    issue: string
+    member?: TeamMemberKey | null
+  } | null>(null)
   const railId = useId()
   const conversation = useRef<HTMLElement>(null)
   const detailButton = useRef<HTMLButtonElement>(null)
@@ -393,6 +407,9 @@ function ProjectDesk({
     loadingDetail.current = true
     selectedIdRef.current = id
     if (displayedIdRef.current === id) return
+    // A refresh of the displayed selection keeps the open team dialog;
+    // only a real selection change closes it.
+    setTeamDialog(null)
     displayedIdRef.current = null
     setSelectedId(id)
     setConv(null)
@@ -595,6 +612,7 @@ function ProjectDesk({
     convGen.current++ // in-flight detail responses die here
     loadingDetail.current = false
     setProjectLocate(null)
+    setTeamDialog(null)
     selectedIdRef.current = null
     displayedIdRef.current = null
     setSelectedId(null)
@@ -641,11 +659,13 @@ function ProjectDesk({
     setBodyTabHint(null)
     const match = convs.find((c) => c.project === focusIssue.project && c.issue_id === focusIssue.issue)
     if (match) {
+      setTeamDialog(null)
       void openConv(match.id)
       setPage('desk')
       setDetails(false)
       onFocusConsumed?.()
     } else if (listLoaded) {
+      setTeamDialog(null)
       void openIssueDiscussion(focusIssue.project, focusIssue.issue)
       setPage('desk')
       setDetails(false)
@@ -665,6 +685,10 @@ function ProjectDesk({
     }, 30000)
     return () => clearInterval(timer)
   }, [active, refreshList, refreshItems])
+
+  useEffect(() => {
+    if (!active) setTeamDialog(null)
+  }, [active])
 
   const project = conv?.project
   const issue = conv?.issue_id
@@ -717,6 +741,56 @@ function ProjectDesk({
     return selectedTurn
   }, [selectedId, conv, bodyDetail, selectedTurn])
 
+  // Issue #841: one shared team-detail read for the right rail and the
+  // standalone team dialog. When the dialog belongs to the selected issue it
+  // reuses the rail scope (same read, no refetch); when it was opened directly
+  // from the list for another issue the hook follows the dialog's scope and
+  // the rail receives no cross-issue data.
+  const selectedTeamProject = conv?.issue_id ? conv.project : ''
+  const selectedTeamIssue = conv?.issue_id ?? ''
+  const dialogOnSelectedIssue =
+    !!teamDialog &&
+    teamDialog.project === selectedTeamProject &&
+    teamDialog.issue === selectedTeamIssue
+  const dialogItem = teamDialog
+    ? (items.find((it) => it.project === teamDialog.project && it.issue.id === teamDialog.issue) ??
+      (bodyDetail &&
+      bodyDetail.project === teamDialog.project &&
+      bodyDetail.issue === teamDialog.issue
+        ? bodyDetail.item
+        : undefined))
+    : undefined
+  // Only an actually visible rail (desktop unfolded, or the opened narrow
+  // drawer) or an open team dialog may trigger the team read. A hidden desk,
+  // inactive workspace, collapsed wide rail and closed narrow drawer all pass
+  // an empty scope so no background read keeps running for unseen content.
+  const railVisible =
+    active &&
+    (page === 'desk' || !!focusIssue) &&
+    !!selectedTeamProject &&
+    !!selectedTeamIssue &&
+    (wideDetails ? !railHidden : details)
+  const activeDialog = active ? teamDialog : null
+  const teamScope = activeDialog
+    ? dialogOnSelectedIssue
+      ? { project: selectedTeamProject, issue: selectedTeamIssue, item: selectedTurn }
+      : { project: activeDialog.project, issue: activeDialog.issue, item: dialogItem }
+    : railVisible
+      ? { project: selectedTeamProject, issue: selectedTeamIssue, item: selectedTurn }
+      : { project: '', issue: '' }
+  const team = useTeamDetail(teamScope)
+  const teamForRail: CanvasTeamProps | undefined =
+    selectedTeamProject && selectedTeamIssue
+      ? {
+          data: teamDialog && !dialogOnSelectedIssue ? null : team.data,
+          loading: teamDialog && !dialogOnSelectedIssue ? false : team.loading,
+          error: teamDialog && !dialogOnSelectedIssue ? null : team.error,
+          onRetry: team.onRetry,
+          onOpenTeam: () => openTeam(selectedTeamProject, selectedTeamIssue),
+          onSelectMember: (member) => openTeam(selectedTeamProject, selectedTeamIssue, member),
+        }
+      : undefined
+
   const approveIntent = useMemo(
     () => ({ current: null as string | null }),
     [selectedId, project, issue, selectedTurn?.status, selectedTurn?.pr?.head],
@@ -740,6 +814,7 @@ function ProjectDesk({
   const openItem = (target: string, id: string, tab?: 'body') => {
     if (target !== current) return
     setProjectLocate(null)
+    setTeamDialog(null)
     const hint = tab === 'body' ? { project: target, issue: id, nonce: ++bodyTabNonce.current } : null
     const linked = convs.find((c) => c.issue_id === id)
     if (linked) {
@@ -753,8 +828,23 @@ function ProjectDesk({
       void openIssueDiscussion(current, id)
     }
   }
+  const openTeam = (target: string, id: string, member?: TeamMemberKey | null) => {
+    if (!target || !id || target !== current) return
+    setTeamDialog({ project: target, issue: id, member: member ?? null })
+  }
+  const closeTeam = () => setTeamDialog(null)
+  const locateFromTeam = (target: OpsLocateTarget) => {
+    setTeamDialog(null)
+    handleLocate(target)
+  }
+  const openIssueFromTeam = (targetProject: string, targetIssue: string) => {
+    setTeamDialog(null)
+    if (targetProject === current) openItem(targetProject, targetIssue)
+    else onOpenIssue?.(targetProject, targetIssue)
+  }
   const go = (next: Page) => {
     onFocusConsumed?.()
+    setTeamDialog(null)
     setDetails(false)
     setProjectLocate(null)
     if (next === 'desk') newRequirement()
@@ -763,6 +853,7 @@ function ProjectDesk({
   }
   const search = useCallback(() => {
     onFocusConsumed?.()
+    setTeamDialog(null)
     setDetails(false)
     setProjectLocate(null)
     setPage('list')
@@ -776,11 +867,11 @@ function ProjectDesk({
         event.preventDefault()
         search()
       }
-      if (event.key === 'Escape' && details) closeDetails()
+      if (event.key === 'Escape' && details && !teamDialog) closeDetails()
     }
     document.addEventListener('keydown', shortcut)
     return () => document.removeEventListener('keydown', shortcut)
-  }, [active, search, details, closeDetails])
+  }, [active, search, details, closeDetails, teamDialog])
 
   const desk = page === 'desk' || !!focusIssue
   const heading = !desk ? pages[page] : issue ? '#' + issue : conv ? '需求讨论' : pages.desk
@@ -873,6 +964,7 @@ function ProjectDesk({
                 loading={itemsLoading}
                 refresh={() => void refreshItems()}
                 openIssue={openItem}
+                onOpenTeam={(target, id) => openTeam(target, id)}
                 onLocate={handleLocate}
                 initialLocate={projectLocate?.locate ?? null}
               />
@@ -959,6 +1051,7 @@ function ProjectDesk({
                   conv={conv}
                   item={selectedTurn}
                   onLocate={handleLocate}
+                  team={teamForRail}
                   {...approval}
                 />
               </div>
@@ -989,6 +1082,20 @@ function ProjectDesk({
           )}
         </div>
       </main>
+      {teamDialog && active && (
+        <TeamDialog
+          project={teamDialog.project}
+          issue={teamDialog.issue}
+          data={team.data}
+          loading={team.loading}
+          error={team.error}
+          onRetry={team.onRetry}
+          onClose={closeTeam}
+          initialMember={teamDialog.member ?? null}
+          onLocate={locateFromTeam}
+          onOpenIssue={openIssueFromTeam}
+        />
+      )}
     </>
   )
 }
