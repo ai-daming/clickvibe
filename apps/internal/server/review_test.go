@@ -901,7 +901,7 @@ func TestRecordRoundInvitationBinding(t *testing.T) {
 		{"assigned scope", func(r p.Review) p.Review { r.Assigned = "security"; return r }},
 		{"other candidate", func(r p.Review) p.Review { r.Head = "cafe000"; return r }},
 		{"other baseline", func(r p.Review) p.Review { r.Base = "other"; return r }},
-		{"slipped object", func(r p.Review) p.Review { r.Object, r.ObjectDigest = "note.md", "aa"; return r }},
+		{"unarchived object in candidate batch", func(r p.Review) p.Review { r.Object, r.ObjectDigest = "note.md", "aa"; return r }},
 	} {
 		if w := execCall(t, s, "review", j.Claim, bad.mut(concl(2, "a", "approve", "ok"))); w.Code != 422 {
 			t.Fatalf("%s must be refused: %d %s", bad.name, w.Code, w.Body.String())
