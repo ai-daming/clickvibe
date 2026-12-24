@@ -100,8 +100,8 @@ func toolsForBound(role string, board, reply bool, mustObject string) []modeltoo
 	add("talk", "Send a private, free-form message to a teammate by ID (including lead and review). A Lead message can resume a worker's checkout. A message alone never delivers changes.", "to", "message")
 	add("inbox", "Read your new messages.")
 	if board {
-		readDesc := "Read public posts newest first across managed projects. Filter by query (text), project, issue or mine. Pass next_before as before with the same filters to continue. Posts include quoted excerpts."
-		readFields := []string{"query?", "project?", "issue?", "before?", "mine?", "limit?"}
+		readDesc := "Read public posts newest first across managed projects, or fetch one post by exact id. Filter by query (text), project, issue or mine; id cannot be combined with other filters except limit. Pass next_before as before with the same filters to continue. Posts include id and quoted excerpts."
+		readFields := []string{"id?", "query?", "project?", "issue?", "before?", "mine?", "limit?"}
 		if role == "lead" {
 			readDesc += " Use worker for a stable Worker profile ID in this project. Omit mine when using worker."
 			readFields = append(readFields, "worker?")
