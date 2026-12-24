@@ -804,6 +804,8 @@ export interface BoardFilterView {
   issue?: string
   worker?: string
   mine?: boolean
+  sort?: 'newest' | 'quoted'
+  pinned?: boolean
   limit?: number
   before?: string
 }
@@ -832,6 +834,9 @@ export interface PostView {
   profile?: { id?: string; name?: string } | null
   author_display?: string
   quote_previews?: BoardQuoteView[]
+  quote_count?: number
+  pinned?: boolean
+  pinned_at?: string
   next_before?: string
 }
 

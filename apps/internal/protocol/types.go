@@ -613,7 +613,16 @@ const (
 	BoardDefaultLimit = 20
 	BoardMaxLimit     = 100
 	BoardMaxIDLen     = 128
+
+	BoardSortNewest = "newest"
+	BoardSortQuoted = "quoted"
 )
+
+// ValidBoardSort reports whether sort is a supported board read ordering.
+// Empty selects the default order (pinned visible posts first, then newest).
+func ValidBoardSort(sort string) bool {
+	return sort == "" || sort == BoardSortNewest || sort == BoardSortQuoted
+}
 
 // ValidBoardPostID reports whether id has a valid opaque post-ID shape:
 // non-empty, bounded, and free of whitespace or control characters.
@@ -631,13 +640,16 @@ func ValidBoardPostID(id string) bool {
 
 // BoardFilter narrows a shared-board read. IDs, including the cursor, are opaque.
 // ID selects one exact visible post and cannot be combined with other filters
-// except Limit.
+// except Limit. Sort accepts "" (pinned first, then newest), "newest", or
+// "quoted" (most-cited visible posts first, incompatible with Before).
 type BoardFilter struct {
 	ID      string `json:"id,omitempty"`
 	Project string `json:"project,omitempty"`
 	Issue   string `json:"issue,omitempty"`
 	Worker  string `json:"worker,omitempty"`
 	Mine    bool   `json:"mine,omitempty"`
+	Sort    string `json:"sort,omitempty"`
+	Pinned  bool   `json:"pinned,omitempty"`
 	Limit   int    `json:"limit,omitempty"`
 	Before  string `json:"before,omitempty"`
 }
@@ -671,6 +683,9 @@ type Post struct {
 	// Read-only metadata. Keep the execution API's array response for existing clients.
 	AuthorDisplay string       `json:"author_display,omitempty"`
 	QuotePreviews []BoardQuote `json:"quote_previews,omitempty"`
+	QuoteCount    int          `json:"quote_count,omitempty"`
+	Pinned        bool         `json:"pinned,omitempty"`
+	PinnedAt      string       `json:"pinned_at,omitempty"`
 	NextBefore    string       `json:"next_before,omitempty"` // last returned post only, if another page exists
 }
 

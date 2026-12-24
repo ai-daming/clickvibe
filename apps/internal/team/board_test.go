@@ -105,10 +105,16 @@ func TestBoardMCPSchemaPermissionsAndMapping(t *testing.T) {
 	if _, ok := wp["worker"]; ok {
 		t.Fatal("only the lead schema may offer the worker filter")
 	}
-	for _, k := range []string{"id", "query", "project", "issue", "before", "mine", "limit"} {
+	for _, k := range []string{"id", "query", "project", "issue", "before", "mine", "sort", "pinned", "limit"} {
 		if _, ok := wp[k]; !ok {
 			t.Fatal("missing cv_board_read parameter", k)
 		}
+	}
+	if !strings.Contains(string(wp["pinned"]), `"boolean"`) {
+		t.Fatal("pinned must be boolean", string(wp["pinned"]))
+	}
+	if !strings.Contains(string(wp["sort"]), `"quoted"`) || !strings.Contains(string(wp["sort"]), `"newest"`) {
+		t.Fatal("sort must advertise newest and quoted", string(wp["sort"]))
 	}
 	if !strings.Contains(string(wp["id"]), `"string"`) {
 		t.Fatal("id must be string", string(wp["id"]))
@@ -335,6 +341,17 @@ func TestBoardMCPReadPostQuotesAndPaging(t *testing.T) {
 		}
 		return nil, fmt.Errorf("unknown board post")
 	}
+	// Invalid sort, quoted+before, and id+sort/pinned are rejected before reaching the sink.
+	for i, args := range []string{
+		`{"sort":"hot"}`,
+		`{"sort":"quoted","before":"p1"}`,
+		`{"id":"p1","sort":"newest"}`,
+		`{"id":"p1","pinned":true}`,
+	} {
+		if res := boardCall(t, sess, 30+i, "cv_board_read", args); !res.IsError {
+			t.Fatal("expected rejection for", args, res)
+		}
+	}
 	byID := boardCall(t, sess, 20, "cv_board_read", `{"id":"p1"}`)
 	if byID.IsError || last.Filter == nil || last.Filter.ID != "p1" {
 		t.Fatal("read by id failed", byID, last)
@@ -352,6 +369,27 @@ func TestBoardMCPReadPostQuotesAndPaging(t *testing.T) {
 	}
 	if notes := tm.drain("dev"); len(notes) != 1 || !strings.Contains(notes[0].Text, "Continue without the board") {
 		t.Fatal("expected non-blocking note on missing id", notes)
+	}
+	// Valid sort="quoted" and pinned=true map through, log, and render pin/quote metadata.
+	pinnedStore := []p.Post{
+		{BoardRequest: p.BoardRequest{ID: "p-pin", Agent: "dev", Role: "worker", Op: "post", Text: "pinned pitfall"},
+			Time: "2026-01-01T00:00:00Z", Project: "alpha", Issue: "I-1", AuthorDisplay: "Dev One",
+			QuoteCount: 4, Pinned: true, PinnedAt: "2026-01-03T00:00:00Z"},
+	}
+	sink.onBoard = func(r p.BoardRequest) ([]p.Post, error) {
+		last = r
+		return pinnedStore, nil
+	}
+	disc := boardCall(t, sess, 40, "cv_board_read", `{"sort":"quoted","pinned":true,"limit":5}`)
+	if disc.IsError || last.Filter == nil || last.Filter.Sort != p.BoardSortQuoted || !last.Filter.Pinned || last.Filter.Limit != 5 {
+		t.Fatal("sort/pinned mapping failed", disc, last)
+	}
+	discText := disc.Content[0]["text"]
+	if !strings.Contains(discText, `"quote_count":4`) || !strings.Contains(discText, `"pinned":true`) || !strings.Contains(discText, `"pinned_at":"2026-01-03T00:00:00Z"`) {
+		t.Fatal("sort/pinned metadata missing from view", discText)
+	}
+	if !sink.hasEvent("board", "read sort=quoted pinned=true") {
+		t.Fatal("expected board read sort/pinned log event")
 	}
 	sink.onBoard = func(r p.BoardRequest) ([]p.Post, error) {
 		last = r
