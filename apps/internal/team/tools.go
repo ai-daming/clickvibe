@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -346,7 +345,7 @@ func memberToolsForArgv(t *team, m *member, argv []string, reply bool) []modelto
 	defs := toolsForBound(m.role, t.job.Board, reply, m.mustObject)
 	// A wrapper must explicitly opt in. Native CLI restrictions are never a
 	// reason to offer a second path to the shell.
-	if len(argv) > 0 && slices.Contains(t.models.ShellFallback, argv[0]) && !slices.Contains([]string{"codex", "pi", "claude"}, filepath.Base(argv[0])) {
+	if len(argv) > 0 && slices.Contains(t.models.ShellFallback, argv[0]) && nativeCLIFor(argv) == "" {
 		defs = append(defs, modeltools.Definition{Name: "cv_exec", Description: "Run a shell command in your own checkout. Use the project's authorized environment and tools.", Schema: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}`)})
 	}
 	// A specialist's allowlist narrows what this instance may call, applied

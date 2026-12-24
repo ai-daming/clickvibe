@@ -115,20 +115,10 @@ type LaunchSourceJournal interface {
 
 // CLIJournalRoots returns the native-session subpaths a known CLI keeps
 // inside its private CLI state directory. An unknown CLI reports no roots
-// rather than a guess.
+// rather than a guess. The identification is the shared nativeCLIFor one,
+// so Windows entry forms resolve like the bare names.
 func CLIJournalRoots(argv []string) []string {
-	if len(argv) == 0 {
-		return nil
-	}
-	switch filepath.Base(argv[0]) {
-	case "codex":
-		return []string{"sessions", "history.jsonl"}
-	case "claude":
-		return []string{"projects"}
-	case "pi":
-		return []string{"sessions"}
-	}
-	return nil
+	return nativeJournalRoots(nativeCLIFor(argv))
 }
 
 // sessionlessFlag reports the argv flag that disables a known CLI's

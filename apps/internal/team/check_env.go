@@ -7,9 +7,7 @@ package team
 // proxy, locale and check scratch variables stay unchanged.
 
 import (
-	"context"
 	"os"
-	"os/exec"
 	"strings"
 )
 
@@ -72,8 +70,11 @@ func checkCredentialEnv(key string) bool {
 }
 
 // checkBaseEnv is the host environment a check subprocess starts from:
-// everything except credential variables. memberEnv and the cache overrides
-// are appended by the caller afterwards.
+// everything except credential variables. The caller composes the complete
+// filtered check environment as append(checkBaseEnv(), env...) and hands it
+// to the unified sandbox boundary in one piece, so the isolation wrapper
+// never rebuilds an environment from unfiltered ambient values that could
+// carry a credential back in (#906 E).
 func checkBaseEnv() []string {
 	var env []string
 	for _, kv := range os.Environ() {
@@ -84,13 +85,4 @@ func checkBaseEnv() []string {
 		env = append(env, kv)
 	}
 	return env
-}
-
-// newCheckCommand builds the check subprocess command with the same process
-// group, cancellation and wait contract as newCommand, but from the
-// credential-isolated check base environment instead of the model base.
-func newCheckCommand(ctx context.Context, argv []string, dir string, env []string) *exec.Cmd {
-	cmd := newCommand(ctx, argv, dir, nil)
-	cmd.Env = append(checkBaseEnv(), env...)
-	return cmd
 }

@@ -74,11 +74,12 @@ func runModelCommandWithStdout(ctx context.Context, argv, rawArgv []string, dir,
 	return runDuplex(ctx, argv, rawArgv, dir, stdin, env, stdoutW, capture, notify, onOutput, nil)
 }
 
-// runDuplex is the single command body behind every model launch. With
-// send == nil it is the one-shot path: the whole stdin string is fed at
-// Start. With send != nil the caller streams input batches from its own
-// goroutine; stdin is half-closed when send returns nil, and a send error
-// tears the process group down so nothing can hang on a full pipe.
+// runDuplex is the single command body behind every trusted-host model
+// launch: the command is built here and the shared runDuplexCmd body runs
+// it. With send == nil it is the one-shot path: the whole stdin string is
+// fed at Start. With send != nil the caller streams input batches from its
+// own goroutine; stdin is half-closed when send returns nil, and a send
+// error tears the process group down so nothing can hang on a full pipe.
 func runDuplex(ctx context.Context, argv, rawArgv []string, dir, stdin string, env []string, stdoutW io.Writer, capture *launchCapture, notify func(pid int), onOutput func(), send func(context.Context, io.Writer) error) (string, error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return "", fmt.Errorf("empty argv")
@@ -86,6 +87,38 @@ func runDuplex(ctx context.Context, argv, rawArgv []string, dir, stdin string, e
 	dctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := newCommand(dctx, argv, dir, env)
+	return runDuplexCmd(dctx, cancel, cmd, nil, argv, rawArgv, stdin, stdoutW, capture, notify, onOutput, send)
+}
+
+// runDuplexCmd is the shared launch body behind runDuplex and the isolated
+// model entries: the command is already built for an already-derived
+// context, and waitStarted — non-nil only on a constructed isolation entry —
+// confirms the real inner command before anything observes the process.
+// Until the confirmation lands there is no session notification and no
+// duplex input; a failed confirmation cancels the derived context — tearing
+// the whole tree down — and reclaims the Wait, so the caller sees the
+// start-stage cause and nothing leaks. With send == nil it is the one-shot
+// path: the whole stdin string is fed at Start. With send != nil the caller
+// streams input batches from its own goroutine; stdin is half-closed when
+// send returns nil, and a send error tears the process group down so
+// nothing can hang on a full pipe.
+func runDuplexCmd(dctx context.Context, cancel context.CancelFunc, cmd *exec.Cmd, waitStarted func() error, argv, rawArgv []string, stdin string, stdoutW io.Writer, capture *launchCapture, notify func(pid int), onOutput func(), send func(context.Context, io.Writer) error) (string, error) {
+	diagArgv := diagArgvOf(cmd, argv)
+	confirmStarted := func() error {
+		if waitStarted == nil {
+			return nil
+		}
+		err := waitStarted()
+		if err == nil {
+			return nil
+		}
+		// The inner command never started: the derived context tears the
+		// whole tree down and Wait reclaims it, so the caller sees the
+		// start-stage cause and nothing survives the failure.
+		cancel()
+		_ = cmd.Wait()
+		return err
+	}
 	var stdout bytes.Buffer
 	bounded := &boundedTail{max: textBound}
 	stdoutTail := &boundedTail{max: textBound}
@@ -130,27 +163,33 @@ func runDuplex(ctx context.Context, argv, rawArgv []string, dir, stdin string, e
 	if send == nil {
 		cmd.Stdin = strings.NewReader(stdin)
 		err := cmd.Start()
-		if err == nil && notify != nil {
-			notify(cmd.Process.Pid)
-		}
 		if err == nil {
+			if werr := confirmStarted(); werr != nil {
+				return stdout.String(), classifyCommandFailure(diagArgv, rawArgv, werr, bounded.bytes(), stdin)
+			}
+			if notify != nil {
+				notify(cmd.Process.Pid)
+			}
 			err = cmd.Wait()
 		}
 		if err != nil {
 			ev, hasEv := claudeFailureFromWriter(stdoutW)
-			return stdout.String(), classifyCommandFailureWithEvidence(argv, rawArgv, err, bounded.bytes(), ev, hasEv, stdin)
+			return stdout.String(), classifyCommandFailureWithEvidence(diagArgv, rawArgv, err, bounded.bytes(), ev, hasEv, stdin)
 		}
 		return stdout.String(), nil
 	}
 
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
-		return "", fmt.Errorf("%s: stdin pipe: %s", filepath.Base(argv[0]), redactSecrets(oneLine(err.Error())))
+		return "", fmt.Errorf("%s: stdin pipe: %s", filepath.Base(diagArgv[0]), redactSecrets(oneLine(err.Error())))
 	}
 	errc := make(chan error, 1)
 	err = cmd.Start()
 	if err != nil {
-		return "", fmt.Errorf("start: %w", classifyCommandFailure(argv, rawArgv, err, nil, stdin))
+		return "", fmt.Errorf("start: %w", classifyCommandFailure(diagArgv, rawArgv, err, nil, stdin))
+	}
+	if werr := confirmStarted(); werr != nil {
+		return "", fmt.Errorf("start: %w", classifyCommandFailure(diagArgv, rawArgv, werr, bounded.bytes(), stdin))
 	}
 	if notify != nil {
 		notify(cmd.Process.Pid)
@@ -179,9 +218,9 @@ func runDuplex(ctx context.Context, argv, rawArgv []string, dir, stdin string, e
 	if sendErr != nil && !errors.Is(sendErr, context.Canceled) && !errors.Is(sendErr, context.DeadlineExceeded) {
 		cause := redactSecrets(oneLine(sendErr.Error()))
 		if err == nil {
-			return tail(), fmt.Errorf("%s: stdin write: %s", filepath.Base(argv[0]), cause)
+			return tail(), fmt.Errorf("%s: stdin write: %s", filepath.Base(diagArgv[0]), cause)
 		}
-		return tail(), fmt.Errorf("stdin write: %s: %w", cause, classifyCommandFailure(argv, rawArgv, err, bounded.bytes(), stdin))
+		return tail(), fmt.Errorf("stdin write: %s: %w", cause, classifyCommandFailure(diagArgv, rawArgv, err, bounded.bytes(), stdin))
 	}
 	if err != nil {
 		// Flush a trailing partial NDJSON line into the parser before the
@@ -190,7 +229,7 @@ func runDuplex(ctx context.Context, argv, rawArgv []string, dir, stdin string, e
 		if send != nil {
 			_, _ = claudeFailureFromWriter(stdoutW)
 		}
-		return tail(), classifyCommandFailure(argv, rawArgv, err, bounded.bytes(), stdin)
+		return tail(), classifyCommandFailure(diagArgv, rawArgv, err, bounded.bytes(), stdin)
 	}
 	return tail(), nil
 }
