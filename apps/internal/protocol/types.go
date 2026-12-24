@@ -304,6 +304,13 @@ type Job struct {
 	// ResumeEvidence is the verified delivery evidence for the standing
 	// approval of this exact job. Empty means ordinary Team execution.
 	ResumeEvidence string `json:"resume_evidence,omitempty"`
+	// Recovery names a formal approval the Server could verify against its
+	// persisted review record whose delivery evidence is incomplete
+	// (#820): the team reuses that approval and produces only what
+	// Recovery.Missing names. Unverified approvals leave it unset and take
+	// ordinary execution; complete ready receipts keep travelling in
+	// ResumeEvidence.
+	Recovery *DeliveryRecovery `json:"recovery,omitempty"`
 	// ResumeUnavailableReason is a short, safe Server explanation of why
 	// this claim did not use archived delivery recovery. It is display-only
 	// and must never affect recovery or delivery decisions. Empty means no

@@ -37,6 +37,8 @@ func (r Review) validateReset() error {
 		return errors.New("a design reset is opened on the candidate, not on a reviewed object")
 	case len(r.Assignments) > 0:
 		return errors.New("a design reset organizes nobody; assignments live on invitation records")
+	case r.Basis != nil:
+		return errors.New("a design reset states no judgment, so it records no review basis")
 	}
 	if r.Round < 1 {
 		return errors.New("a design reset needs its program-assigned round")

@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -12,33 +11,13 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// humanFeedbackDigest binds the human feedback a claim saw into its job:
-// only the explicit agent roles (lead, assistant, system, server) are the
-// Team's own progress conversation and are excluded; every other role,
-// including an unknown one, stays conservatively human. An unknown role
-// gets a short, locatable warning — never the author name or comment
-// text. The digest runs over the structural fields (ID, RequestID, Role,
-// Author, Text) marshalled as a list, so concatenation ambiguity cannot
-// make distinct feedback look identical; timing never enters the digest.
+// humanFeedbackDigest binds the human feedback a claim saw into its job.
+// It is the protocol's shared claim-time digest: the role filtering, the
+// unknown-role warning and the structural row hashing live in one place
+// so the Server, the Team and a recorded approval's basis all compute the
+// same fact.
 func humanFeedbackDigest(issue string, cs []p.Comment) string {
-	rows := make([][5]string, 0, len(cs))
-	for _, c := range cs {
-		switch c.Role {
-		case "lead", "assistant", "system", "server":
-			continue
-		case "user":
-		default:
-			slog.Warn("unknown feedback role kept as human feedback", "issue", issue, "role", c.Role)
-		}
-		rows = append(rows, [5]string{c.ID, c.RequestID, c.Role, c.Author, c.Text})
-	}
-	b, err := json.Marshal(rows)
-	if err != nil {
-		// The rows are plain string arrays; marshalling cannot fail.
-		slog.Warn("human feedback digest fallback", "issue", issue)
-		return ""
-	}
-	return p.FeedbackDigest(string(b))
+	return p.HumanFeedbackDigest(issue, cs)
 }
 
 // The target may advance between claim and review. Verify ancestry against
@@ -186,6 +165,22 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 					return e
 				}
 			}
+		}
+		return s.release(ctx, key, i, &d)
+	}
+	// A recovery run that cannot produce the mandatory evidence its
+	// Recovery block names yet returns failed with an explicit retry hint:
+	// the approval stays valid and untouched, the ordinary backoff carries
+	// the named gaps, and the due claim re-offers the recovery with the
+	// missing list recomputed from the archive — a paused budget still
+	// surfaces as the existing human pause. Other failures of a recovery
+	// claim keep the ordinary failed handling (#820).
+	if r.Status == "failed" && j.Recovery != nil && !r.RetryAt.IsZero() {
+		if !l.ClaimedAt.IsZero() && finishedAt.Sub(l.ClaimedAt) >= stableRunResetWindow {
+			d.Wait = nil
+		}
+		if e := s.armWaitUntil(ctx, pr, i, &d, "model", resultWaitFailure(r), proofUnknown, r.RetryAt, false, false); e != nil {
+			return e
 		}
 		return s.release(ctx, key, i, &d)
 	}
