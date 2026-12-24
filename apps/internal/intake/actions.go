@@ -28,6 +28,9 @@ type chatActions struct {
 	// authorized marks an explicit "开始开发" button click on this round;
 	// the click replaces the natural-language authorization re-check.
 	authorized bool
+	// issues holds the round's on-demand issue access, bound to the same
+	// authenticated project; see issueAccess.
+	issues *issueAccess
 }
 
 func (a *chatActions) context() string {
@@ -42,6 +45,9 @@ var useDraftTool = modeltools.Definition{Name: "cv_use_draft", Description: "Cre
 func (a *chatActions) tools(h modeltools.Handler) modeltools.Handler {
 	if a.pending != nil {
 		h.Definitions = append(h.Definitions, useDraftTool)
+	}
+	if a.issues != nil {
+		h = a.issues.tools(h)
 	}
 	next := h.Call
 	h.Call = func(id, name string, args json.RawMessage) modeltools.Result {

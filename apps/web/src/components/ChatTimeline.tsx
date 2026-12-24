@@ -214,7 +214,7 @@ function TimelineMessage({
         <MaterialView key={JSON.stringify([attachment.id, attachment.ref, index])} convID={convID} a={attachment} />,
       )}
       {options.length > 0 && (
-        <div className="mt-2 flex flex-wrap gap-2" role="group" aria-label="选择答复" data-testid="question-options">
+        <div className="mt-2 flex min-w-0 flex-wrap gap-2" role="group" aria-label="选择答复" data-testid="question-options">
           {options.map((option, index) => (
             <button
               key={index}
@@ -226,7 +226,7 @@ function TimelineMessage({
                 (!!optionIntent && optionIntent.text !== option)
               }
               onClick={() => questionId && onAnswerOption?.(questionId, option)}
-              className="rounded-lg border border-accent bg-surface px-3 py-1 text-sm text-accent hover:bg-accentSoft disabled:opacity-50"
+              className="min-h-8 max-w-full whitespace-normal break-words rounded-lg border border-accent bg-surface px-3 py-1.5 text-left text-sm text-accent hover:bg-accentSoft disabled:opacity-50"
             >
               {option}
             </button>

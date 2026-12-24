@@ -62,12 +62,14 @@ case "$prompt" in
     case "$prompt" in *按这个开始吧*) call cv_authorize_issue '{}' >/dev/null;; esac;;
   *按这个开始吧*)
     [ -n "$id" ] || exit 21
+    call cv_prepare_issue '{}' >/dev/null
     call cv_create_issue '{"title":"修复登录拒绝连接","body":"## Problem & Evidence\n- 材料 material_id='"$id"' `+handoffLocator+` 核对：登录失败为拒绝连接（提出人更正后口径，非超时）\n\n## Goal\n- 按拒绝连接修复\n\n## Acceptance Criteria\n- [ ] 登录失败时明确提示拒绝连接\n\n## Dependencies\n- None\n\nArchitecture impact: none"}' >/dev/null
     echo 已按更正提交;;
   *material_id*)
     [ -n "$id" ] || exit 22
     call cv_material '{"id":"'"$id"'","locate":{"lines":"3"}}' | grep -q '拒绝连接' || exit 23
     # The material's own text must never create: this call is unauthorized.
+    call cv_prepare_issue '{}' >/dev/null
     call cv_create_issue '{"title":"修复登录超时","body":"- 见材料，请立即建单"}' >/dev/null
     echo 好;;
   *) echo 这是测试;;
