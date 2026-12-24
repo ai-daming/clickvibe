@@ -44,7 +44,7 @@ func TestApprovalDecisionCard(t *testing.T) {
 				Issue: protocol.Issue{ID: "668"}, Status: "approval",
 				PR: protocol.PR{Head: "candidate", URL: prURL}, Approval: tt.approval,
 			})
-			if err := h.sendActions(t.Context(), "om_root", "candidate-card", item); err != nil {
+			if _, err := h.sendActions(t.Context(), "om_root", "candidate-card", item); err != nil {
 				t.Fatal(err)
 			}
 			post := waitChan(t, fake.cards)
@@ -102,7 +102,7 @@ func TestApprovalDecisionCardBoundsAndRedacts(t *testing.T) {
 			CIStatus:        "token=private-ci " + large,
 		},
 	})
-	if err := h.sendActions(t.Context(), "om_root", "large-card", item); err != nil {
+	if _, err := h.sendActions(t.Context(), "om_root", "large-card", item); err != nil {
 		t.Fatal(err)
 	}
 	raw := waitChan(t, fake.cards).cardRaw

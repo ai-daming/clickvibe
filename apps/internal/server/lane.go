@@ -246,7 +246,7 @@ func receiptEntries(records map[string]decision) []receiptEntry {
 	var entries []receiptEntry
 	for _, d := range records {
 		x := d.Delivery
-		if x == nil || x.Issue == "" || (x.Pending == "" && d.FinishNotice == "") || d.Hold == "paused" || d.Hold == "cancelled" || preMergeHold(&d) {
+		if x == nil || x.Issue == "" || (x.Pending == "" && d.FinishNotice == "" && d.ApprovalNotice == "") || d.Hold == "paused" || d.Hold == "cancelled" || preMergeHold(&d) {
 			// A pre-merge breakpoint (#688) is excluded too: the claim pass's
 			// receipt scan must never Get or arm a wait over a human-held
 			// breakpoint — a transient lookup failure there would convert the
