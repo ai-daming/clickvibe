@@ -209,7 +209,7 @@ n=$(cat "$d" 2>/dev/null || echo 0); n=$((n+1))
 echo "$n" > "$d"
 q=$n
 call() { q=$((q+1)); curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data "{\"jsonrpc\":\"2.0\",\"id\":$q,\"method\":\"tools/call\",\"params\":$1}" "$url" > "$TMPDIR/handback-lead-out-$n.json" || exit 23; grep -q '"isError":true' "$TMPDIR/handback-lead-out-$n.json" && { echo "tool error: $1" >&2; cat "$TMPDIR/handback-lead-out-$n.json" >&2; exit 26; }; return 0; }
-wait_idle() { i=0; while [ $i -lt 2400 ]; do call "{\"name\":\"cv_team\",\"arguments\":{\"member\":\"$1\"}}" || return 1; grep -q ', idle)' "$TMPDIR/handback-lead-out-$n.json" && return 0; i=$((i+1)); sleep 0.25; done; exit 28; }
+wait_idle() { i=0; while [ $i -lt 2400 ]; do call "{\"name\":\"cv_team\",\"arguments\":{\"member\":\"$1\"}}" || return 1; grep -q ', returned, awaiting integration)' "$TMPDIR/handback-lead-out-$n.json" && return 0; i=$((i+1)); sleep 0.25; done; exit 28; }
 case "$n" in
 1) call '{"name":"cv_assign","arguments":{"assignments":[{"id":"a","task":"Implement slice A"},{"id":"b","task":"Implement slice B"}]}}' ;;
 2) wait_idle a; wait_idle b
