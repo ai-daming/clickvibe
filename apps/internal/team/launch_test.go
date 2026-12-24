@@ -52,16 +52,6 @@ func launchFixture(t *testing.T) (repo, bin, dir string) {
 	return initRepoIn(t, t.TempDir()), bin, dir
 }
 
-// sandboxAwareLaunchFixture runs serially while the stand-in replaces the
-// package sandbox path. Otherwise it runs in parallel with the real sandbox.
-func sandboxAwareLaunchFixture(t *testing.T) (repo, bin, dir string) {
-	t.Helper()
-	if useSandboxStandinIfNestedDenied(t) {
-		return launchFixture(t)
-	}
-	return parallelFixture(t)
-}
-
 // withoutNamespaceSandbox lets launch and journal tests run where bwrap's
 // unprivileged namespaces are unavailable.
 func withoutNamespaceSandbox(t *testing.T) {
@@ -74,6 +64,16 @@ func withoutNamespaceSandbox(t *testing.T) {
 func useSandboxStandinIfNestedDenied(t *testing.T) bool {
 	t.Helper()
 	return sandboxtest.UseIfNestedDenied(t, &fsboxToolPath)
+}
+
+// teamBehaviorFixture keeps tests parallel with the real sandbox wherever
+// it can start and serializes them when using the process-global stand-in.
+func teamBehaviorFixture(t *testing.T) (repo, bin, dir string) {
+	t.Helper()
+	if useSandboxStandinIfNestedDenied(t) {
+		return launchFixture(t)
+	}
+	return parallelFixture(t)
 }
 
 // withLaunchJournalForTest is the test-only journal injection point: a
@@ -723,6 +723,7 @@ func verifyDurableCapture(t *testing.T, adir, claimDir string, sink *memSink, wa
 // pi executables are not exercised here.
 func TestLaunchJournalProductionCaptureCodexClaudePi(t *testing.T) {
 	withoutNamespaceSandbox(t)
+	useClaudeCaptureScratch(t)
 	line := `{"name":"cv_no_changes","arguments":{"summary":"nothing"}}`
 	cases := []struct {
 		cli  string

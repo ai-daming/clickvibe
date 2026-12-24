@@ -9,10 +9,11 @@ export default function MaterialView({ convID, a }: { convID: string; a: Attachm
   const [zoom, setZoom] = useState(false)
   const [thumbFailed, setThumbFailed] = useState(false)
   const path = a.id ? previewMaterialPath(convID, a) : null
+  const name = a.name || '附件'
   return (
-    <div className="mt-1 rounded-lg bg-surface p-2 text-xs">
+    <div className="mt-1 min-w-0 break-words rounded-lg bg-surface p-2 text-xs">
       <div className="font-medium text-ink">
-        {a.name || '附件'}
+        {name}
         {typeof a.size === 'number' ? `（${formatBytes(a.size)}）` : ''}
       </div>
       {a.description && <div className="text-inkMuted">{a.description}</div>}
@@ -32,7 +33,7 @@ export default function MaterialView({ convID, a }: { convID: string; a: Attachm
         <div className="mt-1 flex flex-wrap items-center gap-2">
           {isImageType(a.content_type) &&
             (thumbFailed ? (
-              <span className="text-inkMuted">缩略图加载失败，可下载原文件</span>
+              <span className="text-inkMuted" role="status">无法预览 {name}，可下载原文件</span>
             ) : (
               <button type="button" aria-label={`放大 ${a.name || '图片'}`} onClick={() => setZoom(true)}>
                 <img src={path} alt={a.name || ''} loading="lazy" className="max-h-24 rounded" onError={() => setThumbFailed(true)} />
@@ -41,21 +42,22 @@ export default function MaterialView({ convID, a }: { convID: string; a: Attachm
           <a
             href={`${path}?download=1`}
             download={a.name || 'material'}
-            aria-label={`下载 ${a.name || '附件'}`}
+            aria-label={`下载 ${name}`}
             className="text-accent underline"
           >
             下载
           </a>
         </div>
       )}
-      {zoom && (
+      {zoom && path && (
         <div
           role="dialog"
           aria-label="图片预览"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-6"
           onClick={() => setZoom(false)}
         >
-          <img src={path ?? ''} alt={a.name || ''} className="max-h-full max-w-full rounded-lg bg-surfaceRaised" />
+          <img src={path} alt={name} className="max-h-full max-w-full rounded-lg bg-surfaceRaised"
+            onError={() => { setZoom(false); setThumbFailed(true) }} />
         </div>
       )}
     </div>

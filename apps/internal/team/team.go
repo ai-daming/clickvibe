@@ -2285,10 +2285,13 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 	hand := t.job.Handoff
 	lastReview := t.lastReview
 	view := m.view
-	var recoveredWork string
+	var recoveredWork, reclaim string
 	var returnedWork []string
 	if m.role == "lead" {
 		recoveredWork = strings.Join(t.recoveredRosterLocked(true), "\n")
+		if !reply {
+			reclaim = reclaimHandoff(t.job, t.progressInitial, base)
+		}
 		returnedWork = t.returnedWorkerLinesLocked()
 	} else if m.recovered != nil {
 		recoveredWork = t.recoveredDetailLocked(m.recovered)
@@ -2402,6 +2405,7 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 	if iss.Closed {
 		fmt.Fprintf(&b, "Issue closed\n")
 	}
+	b.WriteString(reclaim)
 	if hand != nil && (m.role == "lead" || m.role == "reviewer") {
 		fmt.Fprintf(&b, "\n# Previous round\n\nA prior delivery round returned to the Lead. Judge for yourself what has since been invalidated and what still applies; this record never restores an expired approval.\nReason: %s\nIssue version then (%s): %s\n%s\nCandidate: %s (merged: %v)\nBaseline: %s\nReview: %s: %s\nVerified facts: %s\nRound summary: %s\n",
 			hand.Reason, hand.Digest, hand.Title, hand.Body, hand.Head, hand.Merged, hand.Base, hand.Decision, hand.Message, hand.Evidence, hand.Summary)

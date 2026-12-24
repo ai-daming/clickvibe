@@ -62,7 +62,7 @@ func TestTalkReceiptDoesNotPromptInboxCheck(t *testing.T) {
 // and without any cv_team call; cv_team reports the same state, and both
 // move the member to integrated after adoption.
 func TestLeadSeesReturnedThenIntegratedWorker(t *testing.T) {
-	repo, bin, dir := sandboxAwareLaunchFixture(t)
+	repo, bin, dir := teamBehaviorFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/visibility-single"
@@ -144,7 +144,7 @@ func TestLeadSeesReturnedThenIntegratedWorker(t *testing.T) {
 // other result pending, and the continuation round replaces the pending
 // visibility with working and then the new result.
 func TestLeadSeesParallelReturnedPartialIntegrationAndContinuation(t *testing.T) {
-	repo, bin, dir := sandboxAwareLaunchFixture(t)
+	repo, bin, dir := teamBehaviorFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/visibility-partial"
@@ -305,7 +305,7 @@ func TestLeadSeesParallelReturnedPartialIntegrationAndContinuation(t *testing.T)
 // sender's receipt no longer tells it to poll an inbox, and the Lead's wait
 // still receives the resulting handback and integrates it.
 func TestBusyWorkerFollowupDeliveredWithoutInboxNag(t *testing.T) {
-	repo, bin, dir := sandboxAwareLaunchFixture(t)
+	repo, bin, dir := teamBehaviorFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/visibility-busy-append"

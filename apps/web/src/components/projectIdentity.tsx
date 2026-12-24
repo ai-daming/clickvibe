@@ -80,10 +80,11 @@ export function ProjectIdentity({
   project: string
   info?: ProjectStatusView
   read?: ProjectReadState
-  variant?: 'inline' | 'stacked'
+  variant?: 'inline' | 'stacked' | 'start'
   testId?: string
 }) {
   const values = projectIdentityValues(project, info, read)
+  const start = variant === 'start'
   if (variant === 'stacked') {
     return (
       <span data-testid={testId} className="block min-w-0">
@@ -102,7 +103,7 @@ export function ProjectIdentity({
       data-testid={testId}
       className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-inkMuted"
     >
-      <span className="min-w-0">
+      <span className={start ? 'sr-only' : 'min-w-0'}>
         项目 <b className="break-all font-medium text-ink">{values.name}</b>
       </span>
       <span className="min-w-0 break-all">仓库 {values.repo}</span>

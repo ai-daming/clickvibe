@@ -106,7 +106,7 @@ func assertAsked(t *testing.T, sink *memSink, r p.Result, err error, text string
 }
 
 func TestLeadSeesAdditionAfterWorkerReturns(t *testing.T) {
-	repo, bin, dir := sandboxAwareLaunchFixture(t)
+	repo, bin, dir := teamBehaviorFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/with-feedback"

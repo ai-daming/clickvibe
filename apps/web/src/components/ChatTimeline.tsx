@@ -15,6 +15,7 @@ interface Props {
   onLocate?: (target: OpsLocateTarget) => void
   issueMessages?: Message[] | null
   hideLastDraftText: boolean
+  round?: ConvView['round']
 }
 
 const tabs = ['执行动态', '协作记录', '工单正文']
@@ -25,7 +26,7 @@ export default function ChatTimeline(props: Props) {
   return <Thread key={key} {...props} />
 }
 
-function Thread({ conv, item: candidate, onLocate, issueMessages, hideLastDraftText }: Props) {
+function Thread({ conv, item: candidate, onLocate, issueMessages, hideLastDraftText, round = conv.round }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const originRef = useRef<HTMLDivElement>(null)
   const stuckToBottom = useRef(true)
@@ -49,7 +50,7 @@ function Thread({ conv, item: candidate, onLocate, issueMessages, hideLastDraftT
   useEffect(() => {
     const el = scrollRef.current
     if (tab === 0 && el && stuckToBottom.current) el.scrollTop = el.scrollHeight
-  }, [conv.messages, issueMessages, origin?.at, currentStart?.at, tab])
+  }, [conv.messages, issueMessages, origin?.at, currentStart?.at, round, tab])
 
   const flow = (
     <div
@@ -85,7 +86,7 @@ function Thread({ conv, item: candidate, onLocate, issueMessages, hideLastDraftT
       })}
       {origin?.index === timeline.length && <Divider label={origin.label} at={origin.at} testId="issue-divider" />}
       {currentStart?.index === timeline.length && <Divider label="本段执行开始" at={currentStart.at} />}
-      <RoundStream conv={conv} />
+      <RoundStream round={round} />
     </div>
   )
 
@@ -175,7 +176,9 @@ function TimelineMessage({ convID, message, transition, hideText }: { convID: st
     >
       {header}
       {!hideText && <SafeMarkdown text={message.text} />}
-      {(message.attachments ?? []).map((attachment, index) => <MaterialView key={index} convID={convID} a={attachment} />)}
+      {(message.attachments ?? []).map((attachment, index) =>
+        <MaterialView key={JSON.stringify([attachment.id, attachment.ref, index])} convID={convID} a={attachment} />,
+      )}
     </div>
   )
 }
@@ -256,8 +259,7 @@ function Divider({ label, at, testId = 'thread-transition' }: { label: string; a
 
 // Live action stream of the current intake round, when the conversation
 // snapshot carries one (forward-compatible with #602/#603).
-function RoundStream({ conv }: { conv: ConvView }) {
-  const r = conv.round
+function RoundStream({ round: r }: { round?: ConvView['round'] }) {
   const details = useMemo(() => (Array.isArray(r?.events) ? r.events : []), [r])
   if (!r) return null
   const running = r.state === 'running'
@@ -265,25 +267,25 @@ function RoundStream({ conv }: { conv: ConvView }) {
   const last = details[details.length - 1]
   return (
     <div className={`rounded-lg px-3 py-2 text-xs ring-1 ${failed ? 'bg-danger/10 ring-danger/30' : running ? 'bg-accentSoft ring-accent/30' : 'bg-surfaceRaised ring-line'}`} data-testid="round-stream">
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2" role="status">
         <span className={`rounded px-1.5 py-0.5 text-white ${running ? 'bg-accent' : failed ? 'bg-danger' : 'bg-ok'}`}>
-          {running ? '进行中' : failed ? '失败' : '已完成'}
+          {running ? '本轮动作进行中' : failed ? '本轮动作失败' : '本轮动作已完成'}
         </span>
         <span className="text-inkMuted">
-          {running ? last?.summary || '正在整理本轮动作…' : failed ? '本轮动作流已结束' : `本轮动作 ${details.length} 步，已折叠留存`}
+          {running ? last?.summary || last?.phase || '正在整理需求…' : details.length > 0 ? `${details.length} 步` : null}
         </span>
       </div>
       {details.length > 0 && (
         <details className="mt-1">
           <summary className="cursor-pointer text-inkMuted">{running ? '展开进行中的动作' : '展开本轮动作记录'}</summary>
-          <ul className="mt-1 space-y-0.5">
+          <ol className="mt-1 space-y-0.5 break-words">
             {details.map((e, i) => (
-              <li key={i}>
-                {e.at ? <span className="mr-1 text-inkMuted">{new Date(e.at).toLocaleTimeString()}</span> : null}
+              <li key={e.seq ?? i}>
+                {e.at && formatTime(e.at) && <time dateTime={e.at} className="mr-1 text-inkMuted">{formatTime(e.at)}</time>}
                 {e.summary || e.phase}
               </li>
             ))}
-          </ul>
+          </ol>
         </details>
       )}
       {failed && r.error && (
