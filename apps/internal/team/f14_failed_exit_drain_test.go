@@ -39,7 +39,7 @@ func TestCheckEvidenceFailedExitDrainInterruptNamedAndCleanHasNoFalseGap(t *test
 	cj := newBatchCountingJournal(journal)
 	// A slow archive write blocks the stdout drain past the bound, forcing
 	// the post-exit interruption on both runs.
-	cj.delay = 3 * time.Second
+	cj.delay = drainDelayPastWaitDelay
 	cj.delayRel = "bodies/stdout.raw"
 	cj.delayOnce = true
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -122,7 +122,7 @@ func TestExecEvidenceFailedExitDrainInterruptNamedAndCleanHasNoFalseGap(t *testi
 	me := &member{id: "api", role: "worker", wt: repo, argv: []string{"bash"}}
 	tm.members["api"] = me
 	cj := newBatchCountingJournal(journal)
-	cj.delay = 3 * time.Second
+	cj.delay = drainDelayPastWaitDelay
 	cj.delayRel = "bodies/stdout.raw"
 	cj.delayOnce = true
 	tm.launch = cj

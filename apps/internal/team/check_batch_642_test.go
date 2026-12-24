@@ -80,6 +80,11 @@ func (j *batchCountingJournal) snapshot(rel string) (calls int, bytes int64, max
 	return j.calls[rel], j.fragBytes[rel], j.maxChunk[rel]
 }
 
+// drainDelayPastWaitDelay keeps the post-exit drain blocked past the command's
+// 2s WaitDelay with margin for the remaining output writes before exit, so
+// the drain interruption is forced deterministically without a longer wait.
+const drainDelayPastWaitDelay = 2500 * time.Millisecond
+
 // batchStreamScript prints head/middle/tail markers on both streams with
 // enough volume to cross the spool batch threshold several times.
 func batchStreamScript(lines, exitCode int) string {
@@ -331,7 +336,7 @@ func TestCheckEvidenceDrainInterruptKeepsReadableCauseAndExitStatus(t *testing.T
 	tm, sink, journal, repo := checkEvidenceFixture(t)
 	base := headSHA(t, repo)
 	cj := newBatchCountingJournal(journal)
-	cj.delay = 3 * time.Second
+	cj.delay = drainDelayPastWaitDelay
 	cj.delayRel = "bodies/stdout.raw"
 	cj.delayOnce = true
 	ident := checkEvidenceIdent(22)
@@ -387,7 +392,7 @@ func TestExecEvidenceDrainInterruptKeepsReadableCauseAndExitStatus(t *testing.T)
 	me := &member{id: "api", role: "worker", wt: repo, argv: []string{"bash"}}
 	tm.members["api"] = me
 	cj := newBatchCountingJournal(journal)
-	cj.delay = 3 * time.Second
+	cj.delay = drainDelayPastWaitDelay
 	cj.delayRel = "bodies/stdout.raw"
 	cj.delayOnce = true
 	tm.launch = cj

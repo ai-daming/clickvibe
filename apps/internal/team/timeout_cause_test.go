@@ -92,7 +92,7 @@ func TestWatchdogSparesStreamingMember(t *testing.T) {
 		`{"name":"cv_review","arguments":{}}`,
 	})
 	worker := fakeModelIn(t, bin, "builder", `i=0
-while [ $i -lt 30 ]; do echo "building step $i"; sleep 0.1; i=$((i+1)); done
+while [ $i -lt 15 ]; do echo "building step $i"; sleep 0.1; i=$((i+1)); done
 echo x > s.txt`, []string{
 		`{"name":"cv_done","arguments":{"summary":"streamed to the end"}}`,
 	})
@@ -100,7 +100,7 @@ echo x > s.txt`, []string{
 		`{"name":"cv_approve","arguments":{"summary":"ok"}}`,
 	})
 	sink := &memSink{repo: repo}
-	models := p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 40, NoProgressSeconds: 2}
+	models := p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 40, NoProgressSeconds: 1}
 	res, err := Run(context.Background(), j, models, dir, sink)
 	if err != nil {
 		t.Fatalf("Run: %v", err)

@@ -44,7 +44,7 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 echo ok > q.txt
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_done","arguments":{"summary":"tool ran to the end"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo done
-`, 3)
+`, 2)
 	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -320,7 +320,7 @@ if [ "$mode" = "stream" ]; then
   [ "$got_stream" = "1" ] && [ "$got_verbose" = "1" ] || exit 42
   printf '{"type":"system","subtype":"init"}\n'
   for i in 1 2 3 4; do
-    sleep 0.6
+    sleep 0.4
     printf '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t%%s","name":"Read"}]}}\n' "$i"
     printf '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t%%s","content":"RAW_STREAM_TOOL_BLOB_%%s"}]}}\n' "$i" "$i"
   done
@@ -330,12 +330,12 @@ if [ "$mode" = "stream" ]; then
 fi
 if [ "$mode" = "silent_cpu" ]; then
   [ "$got_stream" = "0" ] && [ "$got_explicit_text" = "1" ] || exit 44
-  # Silent built-in work (no stdout, no MCP calls) for ~3s of continuous CPU
+  # Silent built-in work (no stdout, no MCP calls) for ~1.5s of continuous CPU
   # (> 1s NoProgressSeconds). Continuous CPU keeps every watchdog tick's
   # measured delta above the 50ms process-tree activity threshold even under
   # CPU contention; splitting it with sleeps would leave silent windows where
   # the accumulated credit can fall behind and trigger a false kill.
-  awk 'BEGIN { s=0; for (j=0; j<60000000; j++) s += j; }' </dev/null >/dev/null
+  awk 'BEGIN { s=0; for (j=0; j<45000000; j++) s += j; }' </dev/null >/dev/null
   curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_approve","arguments":{"summary":"silent cpu ok"}}}' "$url" >/dev/null || exit 45
   printf 'Plain text claude output\n'
   exit 0
@@ -424,7 +424,7 @@ func TestWatchdogSparesSilentActiveProcessTree(t *testing.T) {
 // terminates a genuinely hung process group at NoProgressSeconds.
 func TestWatchdogProbeErrorDegradesSafelyAndKillsHung(t *testing.T) {
 	t.Parallel()
-	tr := &team{guard: guard{noProgress: time.Second}}
+	tr := &team{guard: guard{noProgress: 400 * time.Millisecond}}
 	cctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	prog := newProgressTracker()

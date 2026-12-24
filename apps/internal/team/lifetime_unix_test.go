@@ -46,7 +46,7 @@ wait
 	sink := &memSink{repo: repo}
 	// Both roles share the round timeout. Allow time for the Lead's script
 	// and MCP call under load while the worker sleeps past the entire test.
-	const roundTimeoutSeconds = 5
+	const roundTimeoutSeconds = 3
 	models := protocol.Models{Lead: lead, Worker: []string{hang}, TimeoutSeconds: roundTimeoutSeconds}
 	job := baseJob(repo)
 	job.Base = base
