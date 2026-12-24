@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { ConvView, Item, Message } from '../api/types'
 import { formatTime, mergeTimeline, roleName } from '../lib/derive'
-import ChatIssueBody from './ChatIssueBody'
+import ChatIssueBody, { type BodyDecisionView } from './ChatIssueBody'
 import { chatIssueStatus, isReviewing, scopedChatItem } from './chatIssueState'
 import CollabView from './CollabView'
 import MaterialView from './MaterialView'
@@ -12,9 +12,15 @@ import SafeMarkdown from './SafeMarkdown'
 interface Props {
   conv: ConvView
   item?: Item
+  bodyItem?: Item
   onLocate?: (target: OpsLocateTarget) => void
   issueMessages?: Message[] | null
   hideLastDraftText: boolean
+  bodyDecision?: BodyDecisionView
+  round?: ConvView['round']
+  answerBusy?: boolean
+  optionIntent?: { text: string; accepted?: boolean } | null
+  onAnswerOption?: (questionId: string, option: string) => void
 }
 
 const tabs = ['执行动态', '协作记录', '工单正文']
@@ -25,7 +31,7 @@ export default function ChatTimeline(props: Props) {
   return <Thread key={key} {...props} />
 }
 
-function Thread({ conv, item: candidate, onLocate, issueMessages, hideLastDraftText }: Props) {
+function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issueMessages, hideLastDraftText, round = conv.round, answerBusy, optionIntent, onAnswerOption, bodyDecision }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const originRef = useRef<HTMLDivElement>(null)
   const stuckToBottom = useRef(true)
@@ -33,6 +39,8 @@ function Thread({ conv, item: candidate, onLocate, issueMessages, hideLastDraftT
   const panelID = useId()
   const [tab, setTab] = useState(0)
   const item = scopedChatItem(conv, candidate)
+  const currentQuestionId = item?.question_id ?? ''
+  const bodyItem = scopedChatItem(conv, candidateBody ?? candidate)
   const timeline = mergeTimeline(conv.messages, issueMessages)
   const origin = issueOrigin(conv, item, timeline)
   const transitions = timeline.map((message) => transitionLabel(message, conv.issue_id))
@@ -49,7 +57,7 @@ function Thread({ conv, item: candidate, onLocate, issueMessages, hideLastDraftT
   useEffect(() => {
     const el = scrollRef.current
     if (tab === 0 && el && stuckToBottom.current) el.scrollTop = el.scrollHeight
-  }, [conv.messages, issueMessages, origin?.at, currentStart?.at, tab])
+  }, [conv.messages, issueMessages, origin?.at, currentStart?.at, round, tab])
 
   const flow = (
     <div
@@ -75,17 +83,32 @@ function Thread({ conv, item: candidate, onLocate, issueMessages, hideLastDraftT
       )}
       {timeline.map((m, i) => {
         const hideText = hideLastDraftText && i === timeline.length - 1 && !m.attachments?.length
+        const messageQuestionId = m.role === 'lead' ? m.request_id ?? '' : ''
+        const options =
+          conv.issue_id && currentQuestionId && messageQuestionId === currentQuestionId && Array.isArray(m.options)
+            ? m.options.filter((o) => typeof o === 'string' && o.trim() !== '')
+            : []
         return (
           <div key={i} ref={i === 0 ? originRef : undefined} tabIndex={i === 0 && hasHistory ? -1 : undefined}>
             {origin?.index === i && <Divider label={origin.label} at={origin.at} testId="issue-divider" />}
             {currentStart?.index === i && <Divider label="本段执行开始" at={currentStart.at} />}
-            <TimelineMessage convID={conv.id} message={m} transition={transitions[i]} hideText={hideText} />
+            <TimelineMessage
+              convID={conv.id}
+              message={m}
+              transition={transitions[i]}
+              hideText={hideText}
+              questionId={messageQuestionId}
+              options={options}
+              answerBusy={answerBusy}
+              optionIntent={optionIntent}
+              onAnswerOption={onAnswerOption}
+            />
           </div>
         )
       })}
       {origin?.index === timeline.length && <Divider label={origin.label} at={origin.at} testId="issue-divider" />}
       {currentStart?.index === timeline.length && <Divider label="本段执行开始" at={currentStart.at} />}
-      <RoundStream conv={conv} />
+      <RoundStream round={round} />
     </div>
   )
 
@@ -151,14 +174,26 @@ function Thread({ conv, item: candidate, onLocate, issueMessages, hideLastDraftT
             {flow}
           </>}
           {index === 1 && tab === index && <CollabView project={conv.project} issue={issue} onLocate={onLocate} />}
-          {index === 2 && tab === index && <ChatIssueBody item={item} issueUrl={conv.issue_url} />}
+          {index === 2 && tab === index && <ChatIssueBody item={bodyItem} issueUrl={conv.issue_url} decision={bodyDecision} />}
         </div>
       ))}
     </>
   )
 }
 
-function TimelineMessage({ convID, message, transition, hideText }: { convID: string; message: Message; transition?: string; hideText: boolean }) {
+function TimelineMessage({
+  convID, message, transition, hideText, questionId, options = [], answerBusy, optionIntent, onAnswerOption,
+}: {
+  convID: string
+  message: Message
+  transition?: string
+  hideText: boolean
+  questionId?: string
+  options?: string[]
+  answerBusy?: boolean
+  optionIntent?: { text: string; accepted?: boolean } | null
+  onAnswerOption?: (questionId: string, option: string) => void
+}) {
   const time = formatTime(message.at)
   const header = (
     <div className="mb-0.5 flex flex-wrap items-baseline gap-x-2 text-xs text-inkMuted">
@@ -175,7 +210,29 @@ function TimelineMessage({ convID, message, transition, hideText }: { convID: st
     >
       {header}
       {!hideText && <SafeMarkdown text={message.text} />}
-      {(message.attachments ?? []).map((attachment, index) => <MaterialView key={index} convID={convID} a={attachment} />)}
+      {(message.attachments ?? []).map((attachment, index) =>
+        <MaterialView key={JSON.stringify([attachment.id, attachment.ref, index])} convID={convID} a={attachment} />,
+      )}
+      {options.length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-2" role="group" aria-label="选择答复" data-testid="question-options">
+          {options.map((option, index) => (
+            <button
+              key={index}
+              type="button"
+              data-testid="question-option"
+              disabled={
+                answerBusy ||
+                !!optionIntent?.accepted ||
+                (!!optionIntent && optionIntent.text !== option)
+              }
+              onClick={() => questionId && onAnswerOption?.(questionId, option)}
+              className="rounded-lg border border-accent bg-surface px-3 py-1 text-sm text-accent hover:bg-accentSoft disabled:opacity-50"
+            >
+              {option}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   )
 }
@@ -256,8 +313,7 @@ function Divider({ label, at, testId = 'thread-transition' }: { label: string; a
 
 // Live action stream of the current intake round, when the conversation
 // snapshot carries one (forward-compatible with #602/#603).
-function RoundStream({ conv }: { conv: ConvView }) {
-  const r = conv.round
+function RoundStream({ round: r }: { round?: ConvView['round'] }) {
   const details = useMemo(() => (Array.isArray(r?.events) ? r.events : []), [r])
   if (!r) return null
   const running = r.state === 'running'
@@ -265,25 +321,25 @@ function RoundStream({ conv }: { conv: ConvView }) {
   const last = details[details.length - 1]
   return (
     <div className={`rounded-lg px-3 py-2 text-xs ring-1 ${failed ? 'bg-danger/10 ring-danger/30' : running ? 'bg-accentSoft ring-accent/30' : 'bg-surfaceRaised ring-line'}`} data-testid="round-stream">
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2" role="status">
         <span className={`rounded px-1.5 py-0.5 text-white ${running ? 'bg-accent' : failed ? 'bg-danger' : 'bg-ok'}`}>
-          {running ? '进行中' : failed ? '失败' : '已完成'}
+          {running ? '本轮动作进行中' : failed ? '本轮动作失败' : '本轮动作已完成'}
         </span>
         <span className="text-inkMuted">
-          {running ? last?.summary || '正在整理本轮动作…' : failed ? '本轮动作流已结束' : `本轮动作 ${details.length} 步，已折叠留存`}
+          {running ? last?.summary || last?.phase || '正在整理需求…' : details.length > 0 ? `${details.length} 步` : null}
         </span>
       </div>
       {details.length > 0 && (
         <details className="mt-1">
           <summary className="cursor-pointer text-inkMuted">{running ? '展开进行中的动作' : '展开本轮动作记录'}</summary>
-          <ul className="mt-1 space-y-0.5">
+          <ol className="mt-1 space-y-0.5 break-words">
             {details.map((e, i) => (
-              <li key={i}>
-                {e.at ? <span className="mr-1 text-inkMuted">{new Date(e.at).toLocaleTimeString()}</span> : null}
+              <li key={e.seq ?? i}>
+                {e.at && formatTime(e.at) && <time dateTime={e.at} className="mr-1 text-inkMuted">{formatTime(e.at)}</time>}
                 {e.summary || e.phase}
               </li>
             ))}
-          </ul>
+          </ol>
         </details>
       )}
       {failed && r.error && (

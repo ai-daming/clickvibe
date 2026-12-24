@@ -307,3 +307,53 @@ func TestExecutionRequestDeadlines(t *testing.T) {
 		}
 	})
 }
+
+// The Node client transports the Team's explicit question choices untouched
+// in the Lead comment body, alongside the existing needs_input signal, and
+// reads the option fields back for the Team. Ordinary comments still omit
+// the optional fields entirely.
+func TestCommentOptionsTransport(t *testing.T) {
+	var posted []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/exec/comment":
+			posted, _ = io.ReadAll(r.Body)
+			if r.URL.Query().Get("needs_input") != "1" {
+				t.Errorf("needs_input query = %q, want 1", r.URL.RawQuery)
+			}
+			io.WriteString(w, `{}`)
+		case "/api/v1/exec/comments":
+			io.WriteString(w, `[{"id":"q1","request_id":"ask-1","role":"lead","text":"采用哪种？","options":["允许自动切换","暂不切换"],"question_id":"ask-1"}]`)
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := NewClient(srv.URL, "tok", "claim", t.TempDir())
+	err := c.Comment(t.Context(), p.Comment{
+		Role: "lead", RequestID: "ask-1", Text: "采用哪种？", NeedsInput: true,
+		Options: []string{"允许自动切换", "暂不切换"},
+	})
+	if err != nil {
+		t.Fatalf("Comment: %v", err)
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(posted, &body); err != nil {
+		t.Fatalf("posted body %q: %v", posted, err)
+	}
+	var options []string
+	if err := json.Unmarshal(body["options"], &options); err != nil {
+		t.Fatalf("options field missing or invalid in %s: %v", posted, err)
+	}
+	if len(options) != 2 || options[0] != "允许自动切换" || options[1] != "暂不切换" {
+		t.Fatalf("posted options = %#v", options)
+	}
+	out, err := c.Comments(t.Context())
+	if err != nil {
+		t.Fatalf("Comments: %v", err)
+	}
+	if len(out) != 1 || len(out[0].Options) != 2 || out[0].Options[0] != "允许自动切换" || out[0].Options[1] != "暂不切换" || out[0].QuestionID != "ask-1" {
+		t.Fatalf("read comments = %+v", out)
+	}
+}

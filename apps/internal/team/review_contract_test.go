@@ -55,6 +55,19 @@ func parallelFixture(t *testing.T) (repo, bin, dir string) {
 	return initRepoIn(t, t.TempDir()), bin, dir
 }
 
+// waitFixture keeps the scripted models runnable inside the managed macOS
+// sandbox, which denies nested sandbox-exec and writes to /private/tmp.
+func waitFixture(t *testing.T) (repo, bin, dir string) {
+	t.Helper()
+	if useSandboxStandinIfNestedDenied(t) {
+		oldRoot := claudeScratchRoot
+		claudeScratchRoot = t.TempDir()
+		t.Cleanup(func() { claudeScratchRoot = oldRoot })
+		return serialFixture(t)
+	}
+	return parallelFixture(t)
+}
+
 // runOK runs one job and accepts the fixture's stop mechanism: a run that
 // parks on cv_needs_input ends when the fixture's comment channel goes
 // away (context.Canceled), never as a product failure. Any other error is
@@ -90,7 +103,7 @@ type recSink struct {
 // its program-bound round, reviewer identity and guidance version, and the
 // published result carries the approving round's full contract.
 func TestFindingsCarryAcrossRoundsAndReviewers(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := reviewFlowFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/findings"
@@ -205,7 +218,7 @@ fi`, []string{
 // reviewer's findings, their basis, and what to re-check before approving.
 // The program continues the round numbering across claims.
 func TestUnresolvedFindingBlocksNextReviewer(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := reviewFlowFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/next-claim"

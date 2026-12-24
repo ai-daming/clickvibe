@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { apiGet } from '../api/client'
 import type { ConvView, Item, ItemsResponse, Message, TalkTurn } from '../api/types'
 import { ArrowLeft, GitBranch, Layers, PanelRight, X } from 'lucide-react'
@@ -8,7 +8,7 @@ import {
   pages,
   pending,
   useProjectScope,
-  type ProjectPage as Page,
+  type ProjectNavPage as Page,
   type ProjectScope,
 } from './ProjectNav'
 import ProjectPage from './ProjectPage'
@@ -17,8 +17,9 @@ import type { FocusIssue, OpsLocateTarget } from './ops/contracts'
 import type { LogLocate, UsageLocate } from './ops/locate'
 import Canvas from './Canvas'
 import ChatPane from './ChatPane'
-import ConversationList from './ConversationList'
-import StartPage from './StartPage'
+import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionStore'
+import ConversationList, { ConversationHistory, recentConversationLimit } from './ConversationList'
+import StartPage, { type FirstSends } from './StartPage'
 
 // Workspace owns the workbench data: projects, the conversation list, the
 // selected conversation's snapshot and the desk items of bound issues.
@@ -68,8 +69,29 @@ function discussionError(err: unknown, project: string, issue: string) {
 
 export default function Workspace(props: WorkspaceProps) {
   const state = useProjectScope(props.focusIssue)
-  // Preserve which project page was open, never its project-specific data.
+  // Keep the page and each project's recent visits across project switches.
   const [page, setPage] = useState<Page>('desk')
+  // Body-decision recovery lives for this Workspace lifetime, keyed by
+  // project + issue, so switching tickets or projects keeps an unknown
+  // write scoped to its ticket without browser persistence.
+  const [bodyDecisionStore] = useState(createBodyDecisionStore)
+  // The detail-read sequence shares this Workspace lifetime with the
+  // decision store, so a pending write's baseline stays comparable after a
+  // project switch remounts ProjectDesk.
+  const detailReadSeq = useRef(0)
+  const startDetailRead = useCallback(() => ++detailReadSeq.current, [])
+  const detailReadStarted = useCallback(() => detailReadSeq.current, [])
+  const [recent, setRecent] = useState(() => new Map<string, string[]>())
+  // The composer unmounts on navigation. Keep unresolved first sends for this workbench.
+  const [firstSends] = useState<FirstSends>(() => new Map())
+  const rememberConversation = useCallback((project: string, id: string) => {
+    setRecent((previous) => {
+      const ids = previous.get(project) ?? []
+      if (ids[0] === id) return previous
+      const next = [id, ...ids.filter((entry) => entry !== id)].slice(0, recentConversationLimit)
+      return new Map(previous).set(project, next)
+    })
+  }, [])
   const scope = {
     ...state,
     select: (project: string) => {
@@ -102,20 +124,50 @@ export default function Workspace(props: WorkspaceProps) {
     )
   // Changing project disposes the entire old selection including write intents,
   // file previews and in-flight callbacks before rendering the new project.
-  return <ProjectDesk key={scope.project} scope={scope} page={page} setPage={setPage} {...props} />
+  return (
+    <ProjectDesk
+      key={scope.project}
+      scope={scope}
+      page={page}
+      setPage={setPage}
+      bodyDecisionStore={bodyDecisionStore}
+      startDetailRead={startDetailRead}
+      detailReadStarted={detailReadStarted}
+      recentIds={recent.get(scope.project) ?? []}
+      rememberConversation={rememberConversation}
+      firstSends={firstSends}
+      {...props}
+    />
+  )
 }
 
 function ProjectDesk({
   page,
   setPage,
   scope,
+  bodyDecisionStore,
+  startDetailRead,
+  detailReadStarted,
   focusIssue,
   onFocusConsumed,
   onLocate,
   active = true,
   onNavigate,
   onReturnToSystem,
-}: WorkspaceProps & { scope: ProjectScope; page: Page; setPage: (page: Page) => void }) {
+  recentIds,
+  rememberConversation,
+  firstSends,
+}: WorkspaceProps & {
+  scope: ProjectScope
+  page: Page
+  setPage: (page: Page) => void
+  bodyDecisionStore: BodyDecisionStore
+  startDetailRead: () => number
+  detailReadStarted: () => number
+  recentIds: string[]
+  rememberConversation: (project: string, id: string) => void
+  firstSends: FirstSends
+}) {
   const { project: current, directory } = scope
   const modelEnabled = directory?.model_enabled !== false
   const roundTimeoutMs = directory?.round_timeout_ms
@@ -164,9 +216,25 @@ function ProjectDesk({
   // project+issue: refresh re-reads /api/issues/discussion instead of a
   // conversation id that may not exist yet.
   const [issueTarget, setIssueTarget] = useState<{ project: string; issue: string } | null>(null)
-  // The desk's single-issue read can return a closed item missing from the
-  // open /api/items list; keep it as a fallback for the selected issue.
-  const [discussionItem, setDiscussionItem] = useState<Item | null>(null)
+  // Authoritative ticket detail read for the conversation currently shown.
+  // Body content, its proposal and body-decision eligibility all come from
+  // this same-project, same-issue snapshot; the open /api/items list remains
+  // the source for other desk/approval views. Switching ticket clears it so
+  // a previous ticket's detail can never authorize the newly visible body.
+  const [bodyDetail, setBodyDetail] = useState<{
+    project: string
+    issue: string
+    seq: number
+    item: Item
+  } | null>(null)
+  const detailAppliedSeq = useRef(0)
+  const applyDetail = useCallback((project: string, issue: string, seq: number, item?: Item) => {
+    if (!item) return
+    // An older-started read that arrives late never replaces a newer detail.
+    if (seq < detailAppliedSeq.current) return
+    detailAppliedSeq.current = seq
+    setBodyDetail({ project, issue, seq, item })
+  }, [])
   // Issue-side discussion of the bound conversation, keyed by conversation
   // and issue identity. The key makes stale data from a previously opened
   // conversation invisible during the in-flight discussion fetch: setConv(B)
@@ -190,7 +258,18 @@ function ProjectDesk({
   const [actionBusy, setActionBusy] = useState(false)
 
   const convGen = useRef(0)
+  useLayoutEffect(() => () => { convGen.current++ }, [])
   const loadingDetail = useRef(false)
+  // Successful detail reads of a ticket carry the sequence assigned when the
+  // read started, paired with the item they returned. The body decision can
+  // only treat a read as completed while that same detail is the one shown.
+  const detailRead = useMemo(
+    () => ({
+      started: detailReadStarted,
+      last: bodyDetail ? { project: bodyDetail.project, issue: bodyDetail.issue, seq: bodyDetail.seq } : null,
+    }),
+    [detailReadStarted, bodyDetail],
+  )
   const listGen = useRef(0)
   const itemsGen = useRef(0)
   const locateNonce = useRef(0)
@@ -211,12 +290,18 @@ function ProjectDesk({
     (c: ConvView) => {
       if (!c.issue_id) return undefined
       const open = items.find((i) => i.project === c.project && i.issue.id === c.issue_id)
-      if (open) return open
-      return discussionItem && discussionItem.project === c.project && discussionItem.issue.id === c.issue_id
-        ? discussionItem
+      const fresh = bodyDetail && bodyDetail.project === c.project && bodyDetail.issue === c.issue_id
+        ? bodyDetail.item
         : undefined
+      // The issue discussion read refreshes every few seconds and carries
+      // the same desk item, so its live question_id is the freshest source.
+      // Keep the desk list's item when both report the same question; prefer
+      // the discussion item when it changes or clears the live question so a
+      // stale question_id can never keep old options.
+      if (fresh && (!open || fresh.question_id !== open.question_id)) return fresh
+      return open ?? fresh
     },
-    [items, discussionItem],
+    [items, bodyDetail],
   )
 
   const refreshList = useCallback(async () => {
@@ -229,7 +314,8 @@ function ProjectDesk({
       setListError(null)
     } catch (err) {
       if (mine !== listGen.current) return
-      setListError(err instanceof Error ? err.message : '读取会话列表失败')
+      const message = `读取 ${current} 的会话列表失败`
+      setListError(err instanceof Error ? `${message}：${err.message}` : message)
     }
   }, [current])
 
@@ -262,34 +348,48 @@ function ProjectDesk({
     setDiscussionReadError(null)
     setDeskNotice(null)
     setIssueTarget(null)
-    setDiscussionItem(null)
+    setBodyDetail(null)
   }, [])
 
   const openConv = useCallback(
-    async (id: string) => {
+    async (id: string, checking = false) => {
       const mine = ++convGen.current
       beginSelection(id)
       try {
         const c = await apiGet<ConvView>(`/api/conversations/${encodeURIComponent(id)}`)
         if (mine !== convGen.current) return // switched away mid-flight: drop
         if (c.id !== id || c.project !== current) throw new Error('会话与当前项目不匹配，请重新打开')
+        const snapshot = normalizeConvView(c)
         setDetailError(null)
-        setConv(normalizeConvView(c))
+        setConv(snapshot)
         setSelectedId(id)
         selectedIdRef.current = id
         displayedIdRef.current = id
+        rememberConversation(current, id)
         setError(null)
+        if (checking) {
+          // Publish the verified row while refreshing the project collections.
+          // The new list generation discards any pre-check response still in flight.
+          if (snapshot.kind !== 'development') {
+            setConvs((previous) => previous.some((entry) => entry.id === id)
+              ? previous.map((entry) => entry.id === id ? snapshot : entry)
+              : [snapshot, ...previous])
+          }
+          void refreshList()
+          void refreshItems()
+        }
         if (c.issue_id && c.project) {
           // The bound conversation snapshot carries only the user's own
           // messages plus status templates; the Lead's questions and the
           // issue-side discussion live in /api/issues/discussion, which the
           // server merges with this conversation's own server notices.
+          const detailSeq = startDetailRead()
           try {
             const d = await readDiscussion(c.project, c.issue_id)
             if (mine !== convGen.current) return
             const msgs = Array.isArray(d.messages) ? d.messages : []
             setIssueDiscussion({ convId: id, project: c.project, issueId: c.issue_id, messages: msgs })
-            if (d.item) setDiscussionItem(d.item)
+            applyDetail(c.project, c.issue_id, detailSeq, d.item)
             setDiscussionReadError(null)
           } catch (err) {
             if (mine !== convGen.current) return
@@ -297,12 +397,15 @@ function ProjectDesk({
           }
         } else {
           setIssueDiscussion(null)
-          setDiscussionItem(null)
+          setBodyDetail(null)
           setDiscussionReadError(null)
         }
+        return snapshot
       } catch (err) {
         if (mine !== convGen.current) return
-        const message = err instanceof Error ? err.message : '读取会话失败'
+        if (checking) throw err
+        const scope = `读取 ${current} 的会话失败`
+        const message = err instanceof Error ? `${scope}：${err.message}` : scope
         if (displayedIdRef.current === id) {
           // A refresh of the conversation the user is looking at failed:
           // keep the last snapshot and the composer (typed input never
@@ -316,8 +419,15 @@ function ProjectDesk({
         if (mine === convGen.current) loadingDetail.current = false
       }
     },
-    [current, beginSelection],
+    [current, beginSelection, startDetailRead, applyDetail, refreshItems, refreshList, rememberConversation],
   )
+
+  const readIntakeSnapshot = useCallback(async (id: string) => {
+    if (selectedIdRef.current !== id || displayedIdRef.current !== id) return
+    // The recovery read is a detail refresh itself. It supersedes any
+    // older read and gives the pane exactly the normalized view we display.
+    return openConv(id, true)
+  }, [openConv])
 
   // The conversation-less entry: /api/issues/discussion answers for any
   // ticket the desk knows, including closed history and tickets that only
@@ -334,6 +444,7 @@ function ProjectDesk({
       const selection = discussionConvId(project, issue)
       beginSelection(selection)
       setIssueTarget({ project, issue })
+      const detailSeq = startDetailRead()
       try {
         const d = await readDiscussion(project, issue)
         if (mine !== convGen.current) return
@@ -351,7 +462,7 @@ function ProjectDesk({
         setSelectedId(selection)
         displayedIdRef.current = selection
         setIssueDiscussion(null)
-        if (d.item) setDiscussionItem(d.item)
+        applyDetail(project, issue, detailSeq, d.item)
         setDetailError(null)
         setDiscussionReadError(null)
         setError(null)
@@ -366,7 +477,7 @@ function ProjectDesk({
         if (mine === convGen.current) loadingDetail.current = false
       }
     },
-    [beginSelection],
+    [beginSelection, startDetailRead, applyDetail],
   )
 
   const select = useCallback(
@@ -435,7 +546,7 @@ function ProjectDesk({
     setDeskNotice(null)
     setDetailError(null)
     setDiscussionReadError(null)
-    setDiscussionItem(null)
+    setBodyDetail(null)
     setError(null)
     setDetails(false)
     setPage('desk')
@@ -452,26 +563,8 @@ function ProjectDesk({
         void refreshList()
         return
       }
-      selectedIdRef.current = turn.conversation_id
-      displayedIdRef.current = turn.conversation_id
-      setDeskNotice(null)
-      setDetailError(null)
-      setDiscussionReadError(null)
-      setConv({
-        id: turn.conversation_id,
-        kind: 'web',
-        project: current,
-        messages: [],
-        drafts: [],
-        confirms: {},
-        updated_at: new Date().toISOString(),
-      })
-      setSelectedId(turn.conversation_id)
-      setIssueTarget(null)
-      setDiscussionItem(null)
-      // The talk response is only a turn receipt; the authoritative
-      // snapshot (project, messages, draft) comes from reading the real
-      // conversation right after creation.
+      // A turn receipt identifies the conversation. The first snapshot
+      // determines which composer can be shown.
       void openConv(turn.conversation_id)
       void refreshList()
     },
@@ -524,6 +617,7 @@ function ProjectDesk({
       const mine = convGen.current
       const current = () => !stopped && mine === convGen.current
       reading = true
+      const detailSeq = startDetailRead()
       try {
         const d = await readDiscussion(project, issue)
         if (!current()) return
@@ -534,7 +628,7 @@ function ProjectDesk({
         } else {
           setIssueDiscussion({ convId: selectedId, project, issueId: issue, messages })
         }
-        if (d.item) setDiscussionItem(d.item)
+        applyDetail(project, issue, detailSeq, d.item)
         setDiscussionReadError(null)
       } catch (err) {
         if (current()) setDiscussionReadError(discussionError(err, project, issue))
@@ -546,9 +640,18 @@ function ProjectDesk({
       stopped = true
       clearInterval(timer)
     }
-  }, [active, project, issue, selectedId, directDiscussion])
+  }, [active, project, issue, selectedId, directDiscussion, startDetailRead, applyDetail])
 
   const selectedTurn = useMemo(() => (selectedId && conv ? itemOf(conv) : undefined), [selectedId, conv, itemOf])
+  // The body tab and its decision belong to the visible same-issue detail.
+  // Other approval/action surfaces keep using the desk item above.
+  const selectedBodyItem = useMemo(() => {
+    if (!selectedId || !conv) return undefined
+    if (conv.issue_id && bodyDetail && bodyDetail.project === conv.project && bodyDetail.issue === conv.issue_id) {
+      return bodyDetail.item
+    }
+    return selectedTurn
+  }, [selectedId, conv, bodyDetail, selectedTurn])
 
   const approveIntent = useMemo(
     () => ({ current: null as string | null }),
@@ -596,7 +699,7 @@ function ProjectDesk({
     setProjectLocate(null)
     setPage('list')
     onNavigate?.()
-    requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.cv-search input')?.focus())
+    requestAnimationFrame(() => document.querySelector<HTMLInputElement>('input[aria-label="搜索当前项目工单"]')?.focus())
   }, [onNavigate, onFocusConsumed])
   useEffect(() => {
     if (!active) return
@@ -613,6 +716,8 @@ function ProjectDesk({
 
   const desk = page === 'desk' || !!focusIssue
   const heading = !desk ? pages[page] : issue ? '#' + issue : conv ? '需求讨论' : pages.desk
+  const conversationList = { conversations: convs, itemOf, selectedId: desk ? selectedId : null, onSelect: select, modelEnabled }
+  const showConversations = listLoaded || convs.length > 0
   return (
     <>
       {active && (
@@ -621,23 +726,17 @@ function ProjectDesk({
           <div className="cv-scroll">
             <ProjectNav
               page={page}
-              activeSession={!!conv}
+              activeSession={!!selectedId || !!focusIssue}
               count={items.filter(pending).length}
               go={go}
               search={search}
             >
-              {listError && (
+              {listError && page !== 'conversations' && (
                 <p role="alert" className="cv-error">
                   {listError}
                 </p>
               )}
-              <ConversationList
-                conversations={convs}
-                itemOf={itemOf}
-                selectedId={desk ? selectedId : null}
-                onSelect={select}
-                modelEnabled={modelEnabled}
-              />
+              {showConversations && <ConversationList {...conversationList} recentIds={recentIds} />}
             </ProjectNav>
           </div>
           {directory?.version && <div className="cv-version">ClickVibe · {directory.version}</div>}
@@ -693,18 +792,22 @@ function ProjectDesk({
         )}
         {!desk && active && (
           <div className="cv-page">
-            <ProjectPage
-              key={`${page}:${projectLocate?.nonce ?? 0}`}
-              page={page}
-              scope={scope}
-              items={items}
-              error={itemsError}
-              loading={itemsLoading}
-              refresh={() => void refreshItems()}
-              openIssue={openItem}
-              onLocate={handleLocate}
-              initialLocate={projectLocate?.locate ?? null}
-            />
+            {page === 'conversations' ? (
+              <ConversationHistory {...conversationList} loaded={showConversations} error={listError} refresh={refreshList} />
+            ) : (
+              <ProjectPage
+                key={`${page}:${projectLocate?.nonce ?? 0}`}
+                page={page}
+                scope={scope}
+                items={items}
+                error={itemsError}
+                loading={itemsLoading}
+                refresh={() => void refreshItems()}
+                openIssue={openItem}
+                onLocate={handleLocate}
+                initialLocate={projectLocate?.locate ?? null}
+              />
+            )}
           </div>
         )}
         <div className={desk ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
@@ -730,6 +833,8 @@ function ProjectDesk({
                   key={selectedId}
                   conv={conv}
                   item={selectedTurn}
+                  bodyItem={selectedBodyItem}
+                  bodyDecisionStore={bodyDecisionStore}
                   issueMessages={
                     issueDiscussion &&
                     issueDiscussion.convId === conv.id &&
@@ -740,7 +845,9 @@ function ProjectDesk({
                   }
                   modelEnabled={modelEnabled}
                   roundTimeoutMs={roundTimeoutMs}
+                  readIntakeSnapshot={readIntakeSnapshot}
                   onLocate={handleLocate}
+                  detailRead={detailRead}
                   {...approval}
                 />
               </section>
@@ -802,6 +909,7 @@ function ProjectDesk({
                 modelEnabled={modelEnabled}
                 roundTimeoutMs={roundTimeoutMs}
                 onCreated={onCreated}
+                firstSends={firstSends}
               />
             </div>
           )}

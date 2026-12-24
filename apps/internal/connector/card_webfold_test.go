@@ -88,7 +88,7 @@ func TestWebActionFoldsActionCardAndReceipts744(t *testing.T) {
 	h, desk, c := newWebFoldHub(t, fake)
 	bindConv(t, h.feishu, "oc_g", "om_root1", "ou_a", "d1", false)
 	item := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "paused"})
-	if err := h.feishu.sendActions(context.Background(), "om_root1", "card-key-1", item); err != nil {
+	if _, err := h.feishu.sendActions(context.Background(), "om_root1", "card-key-1", item); err != nil {
 		t.Fatalf("sendActions: %v", err)
 	}
 	sent := waitChan(t, fake.cards)
@@ -294,7 +294,7 @@ func TestWebActionFoldGenerationIsolation744(t *testing.T) {
 	})
 	old := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "approval",
 		PR: protocol.PR{ID: "pr1", Branch: "cv/d1", Head: head, Base: "bas"}})
-	if err := h.feishu.sendActions(context.Background(), "om_root1", "key-old", old); err != nil {
+	if _, err := h.feishu.sendActions(context.Background(), "om_root1", "key-old", old); err != nil {
 		t.Fatalf("sendActions old: %v", err)
 	}
 	oldMsg := waitChan(t, fake.cards) // old card delivered
@@ -304,7 +304,10 @@ func TestWebActionFoldGenerationIsolation744(t *testing.T) {
 	fresh.PR = protocol.PR{}
 	hookErr := make(chan error, 1)
 	wrapped := &actHookDesk{mockDesk: desk, onAct: func() {
-		hookErr <- h.feishu.sendActions(context.Background(), "om_root1", "key-new", fresh)
+		go func() {
+			_, err := h.feishu.sendActions(context.Background(), "om_root1", "key-new", fresh)
+			hookErr <- err
+		}()
 	}}
 	h.eng.desk = wrapped
 
@@ -444,7 +447,7 @@ func TestWebActionApproveAndCancelThroughPOST744(t *testing.T) {
 	if err != nil {
 		t.Fatalf("approval item: %v", err)
 	}
-	if err := h.feishu.sendActions(context.Background(), "om_root1", "key-approve", approve); err != nil {
+	if _, err := h.feishu.sendActions(context.Background(), "om_root1", "key-approve", approve); err != nil {
 		t.Fatalf("sendActions approve: %v", err)
 	}
 	approveMsg := waitChan(t, fake.cards)
@@ -473,7 +476,7 @@ func TestWebActionApproveAndCancelThroughPOST744(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fresh item: %v", err)
 	}
-	if err := h.feishu.sendActions(context.Background(), "om_root1", "key-cancel", fresh); err != nil {
+	if _, err := h.feishu.sendActions(context.Background(), "om_root1", "key-cancel", fresh); err != nil {
 		t.Fatalf("sendActions cancel: %v", err)
 	}
 	cancelMsg := waitChan(t, fake.cards)

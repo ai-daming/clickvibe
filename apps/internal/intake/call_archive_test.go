@@ -1122,6 +1122,48 @@ printf '第一次也是唯一一次模型回复。'`)
 	}
 }
 
+func TestFinalizeWithFinishingToolCallbacks(t *testing.T) {
+	q := dialog.Request{Scope: "callback-scope", Project: "demo", Pending: &dialog.Draft{Version: 2}}
+	rc := newRoundCapture(Config{DataDir: t.TempDir()}, "", q, nil)
+	c, err := rc.begin("discussion", "input", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { unmarkSpoolActive(c.dir) })
+	handler := observeTools(modeltools.Handler{
+		Call: func(_, _ string, _ json.RawMessage) modeltools.Result {
+			return modeltools.Reply("callback result", nil)
+		},
+	}, c)
+	result := dialog.Response{Reuse: "42"}
+	// The tool endpoint may still be finishing a handler when the round
+	// writes its final record. Run the writes concurrently without timing sleeps.
+	const callbacks = 24
+	for range callbacks {
+		done := make(chan struct{})
+		go func() {
+			handler.Call("1", "cv_create_issue", json.RawMessage(`{}`))
+			close(done)
+		}()
+		rc.finalize(q, result)
+		<-done
+	}
+	rc.finalize(q, result)
+	env, err := readSpoolEnvelope(c.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := env.Record.Call
+	if call.DraftVersion != 2 || call.Issue != "42" || len(call.Tools) != callbacks {
+		t.Fatalf("final archive lost links or tool results: %+v", call)
+	}
+	for _, tool := range call.Tools {
+		if tool.Name != "cv_create_issue" || tool.Input != "{}" || !strings.Contains(tool.Output, "callback result") {
+			t.Fatalf("unexpected archived tool call: %+v", tool)
+		}
+	}
+}
+
 func TestOutputPersistFailureRecoversWithoutSecondModel(t *testing.T) {
 	scope := protocol.IntakeScope{Channel: protocol.IntakeChannelWeb, Conversation: "conv-persist", User: "u", Project: "demo"}
 	fake, srvURL := newFakeArchiveServer(t, map[string]protocol.IntakeScope{"archive-token-1": scope})

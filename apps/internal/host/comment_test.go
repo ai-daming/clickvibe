@@ -2,8 +2,12 @@ package host
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	gspm "github.com/gitsocial-org/gitsocial/library/extensions/pm"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -87,4 +91,118 @@ func TestLocalCommentRoundTrip(t *testing.T) {
 	if again[1].Role != "lead" || again[1].RequestID != "req-reply" {
 		t.Fatalf("read back lost machine metadata: %+v", again[1])
 	}
+}
+
+// Question options and the reply's question identity survive the real
+// GitSocial write/read path, including multiline bodies, marker-like
+// option text, repeated requests, conflicts on either field and a fresh
+// cache directory. A pre-existing legacy marker record stays readable and
+// its request ID still deduplicates.
+func TestLocalCommentQuestionMetadataRoundTrip(t *testing.T) {
+	p, dataDir := newLocalProject(t, nil)
+	h := openHost(t, p, dataDir)
+	ctx := context.Background()
+
+	issue, err := h.Create(ctx, "title", "body", "req-create")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	question := protocol.Comment{
+		Role:      "lead",
+		RequestID: "req-q1",
+		Text:      "请选择图标颜色\n\n保留原话",
+		Options:   []string{"方案 A：保留现有接口", "方案 B：新增接口 --> 需评估"},
+	}
+	reply := protocol.Comment{
+		Role:       "user",
+		Author:     "Yin",
+		RequestID:  "req-a1",
+		Text:       "方案 B：新增接口 --> 需评估",
+		QuestionID: "req-q1",
+	}
+	for _, c := range []protocol.Comment{question, reply} {
+		if err := h.Comment(ctx, issue.ID, c); err != nil {
+			t.Fatalf("Comment %s: %v", c.RequestID, err)
+		}
+	}
+	// Identical retries are already applied and do not add comments.
+	for _, c := range []protocol.Comment{question, reply} {
+		if err := h.Comment(ctx, issue.ID, c); err != nil {
+			t.Fatalf("repeated Comment %s: %v", c.RequestID, err)
+		}
+	}
+	// Changing either new field under the same request ID is a conflict.
+	changedOptions := question
+	changedOptions.Options = []string{"方案 A：保留现有接口", "方案 C：第三种"}
+	if err := h.Comment(ctx, issue.ID, changedOptions); err == nil || !strings.Contains(err.Error(), "different content") {
+		t.Fatalf("changed options err = %v, want different-content rejection", err)
+	}
+	changedQuestion := reply
+	changedQuestion.QuestionID = "req-q2"
+	if err := h.Comment(ctx, issue.ID, changedQuestion); err == nil || !strings.Contains(err.Error(), "different content") {
+		t.Fatalf("changed question err = %v, want different-content rejection", err)
+	}
+
+	// Write an old-format record directly to the GitSocial store: it has no
+	// extended payload and must decode as a normal Lead comment with no
+	// options or question ID.
+	const legacyBody = "**Lead**\n\n旧记录问题\n\n<!-- cv:req-old:1700000000000000000 -->"
+	cacheMu.Lock()
+	lh := h.(*localHost)
+	if err := lh.prepareLocked(); err != nil {
+		cacheMu.Unlock()
+		t.Fatalf("prepare local host: %v", err)
+	}
+	res := gspm.CommentOnItem(lh.workspace(), issue.ID, legacyBody)
+	cacheMu.Unlock()
+	if !res.Success {
+		t.Fatalf("write legacy comment: %s: %s", res.Error.Code, res.Error.Message)
+	}
+
+	check := func(h protocol.Host, label string) {
+		t.Helper()
+		cs, err := h.Comments(ctx, issue.ID)
+		if err != nil {
+			t.Fatalf("%s Comments: %v", label, err)
+		}
+		if len(cs) != 3 {
+			t.Fatalf("%s Comments len = %d, want 3: %+v", label, len(cs), cs)
+		}
+		byRequest := map[string]protocol.Comment{}
+		for _, c := range cs {
+			byRequest[c.RequestID] = c
+			if c.RequestID != "req-old" && c.Author != "" {
+				t.Fatalf("%s machine comment leaks author: %+v", label, c)
+			}
+		}
+		gotQ := byRequest["req-q1"]
+		if gotQ.Role != "lead" || gotQ.Text != question.Text || !slices.Equal(gotQ.Options, question.Options) || gotQ.QuestionID != "" {
+			t.Fatalf("%s question comment wrong: %+v", label, gotQ)
+		}
+		gotA := byRequest["req-a1"]
+		if gotA.Role != "user" || gotA.Text != reply.Text || gotA.QuestionID != reply.QuestionID || gotA.Options != nil {
+			t.Fatalf("%s reply comment wrong: %+v", label, gotA)
+		}
+		gotOld := byRequest["req-old"]
+		if gotOld.Role != "lead" || gotOld.Text != "旧记录问题" || gotOld.Options != nil || gotOld.QuestionID != "" {
+			t.Fatalf("%s legacy comment wrong: %+v", label, gotOld)
+		}
+		if want := time.Unix(0, 1700000000000000000); !gotOld.At.Equal(want) {
+			t.Fatalf("%s legacy comment time = %v, want %v", label, gotOld.At, want)
+		}
+	}
+	check(h, "first read")
+
+	// Reopening with a fresh cache still returns the same metadata drawn
+	// from the repository commits, and a legacy retry adds nothing.
+	h2 := openHost(t, p, t.TempDir())
+	check(h2, "reopened read")
+	if err := h2.Comment(ctx, issue.ID, protocol.Comment{Role: "lead", RequestID: "req-old", Text: "旧记录问题"}); err != nil {
+		t.Fatalf("legacy retry: %v", err)
+	}
+	if err := h2.Comment(ctx, issue.ID, protocol.Comment{Role: "lead", RequestID: "req-old", Text: "旧记录问题", Options: []string{"A"}}); err == nil || !strings.Contains(err.Error(), "different content") {
+		t.Fatalf("legacy record with new options err = %v, want conflict", err)
+	}
+	check(h2, "after legacy retry")
 }

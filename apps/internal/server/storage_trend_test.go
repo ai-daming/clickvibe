@@ -10,7 +10,6 @@ package server
 // stated fault instead of silence.
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
@@ -134,9 +133,11 @@ func TestStorageServerCollectionRecordsTrend(t *testing.T) {
 	writeBytes(t, filepath.Join(root, "leases", "a.json"), 5<<20)
 	s.storageCollectFirstWait = 5 * time.Millisecond
 	s.storageCollectInterval = 10 * time.Minute
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	done := make(chan struct{})
+	// The collector can still write after trend.json becomes visible.
+	// Wait for it after cancellation and before TempDir cleanup.
+	t.Cleanup(func() { <-done })
 	go func() {
 		defer close(done)
 		s.RunStorageCollector(ctx, filepath.Join(root, "etc", "server.json"))
@@ -153,7 +154,6 @@ func TestStorageServerCollectionRecordsTrend(t *testing.T) {
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
-	cancel()
 	if len(trend) != 1 {
 		t.Fatalf("one server collection must record one sample, got %d", len(trend))
 	}

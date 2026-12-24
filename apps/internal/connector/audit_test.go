@@ -176,7 +176,7 @@ func TestFeishuAuditCardVersionsDuplicateAndStale(t *testing.T) {
 	item := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"},
 		Status: "approval", PR: protocol.PR{Branch: "cv/d1", Head: "h1full", Base: "b1"}})
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
-	if err := h.sendActions(context.Background(), "om_root1", "k1", item); err != nil {
+	if _, err := h.sendActions(context.Background(), "om_root1", "k1", item); err != nil {
 		t.Fatal(err)
 	}
 	card := waitChan(t, fake.cards)
@@ -304,7 +304,7 @@ func TestFeishuAuditCardPatchFailureFallback(t *testing.T) {
 	h, desk := newCardHub(t, fake, t.TempDir())
 	item := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "needs_input"})
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
-	if err := h.sendActions(context.Background(), "om_root1", "k1", item); err != nil {
+	if _, err := h.sendActions(context.Background(), "om_root1", "k1", item); err != nil {
 		t.Fatal(err)
 	}
 	buttons := cardButtons(t, waitChan(t, fake.cards).cardRaw)
