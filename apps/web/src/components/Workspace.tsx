@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { apiGet } from '../api/client'
 import type { ConvView, Item, ItemsResponse, Message, TalkTurn } from '../api/types'
 import { ArrowLeft, GitBranch, Layers, PanelRight, X } from 'lucide-react'
@@ -8,7 +8,7 @@ import {
   pages,
   pending,
   useProjectScope,
-  type ProjectPage as Page,
+  type ProjectNavPage as Page,
   type ProjectScope,
 } from './ProjectNav'
 import ProjectPage from './ProjectPage'
@@ -18,8 +18,8 @@ import type { LogLocate, UsageLocate } from './ops/locate'
 import Canvas from './Canvas'
 import ChatPane from './ChatPane'
 import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionStore'
-import ConversationList from './ConversationList'
-import StartPage from './StartPage'
+import ConversationList, { ConversationHistory, recentConversationLimit } from './ConversationList'
+import StartPage, { type FirstSends } from './StartPage'
 
 // Workspace owns the workbench data: projects, the conversation list, the
 // selected conversation's snapshot and the desk items of bound issues.
@@ -69,7 +69,7 @@ function discussionError(err: unknown, project: string, issue: string) {
 
 export default function Workspace(props: WorkspaceProps) {
   const state = useProjectScope(props.focusIssue)
-  // Preserve which project page was open, never its project-specific data.
+  // Keep the page and each project's recent visits across project switches.
   const [page, setPage] = useState<Page>('desk')
   // Body-decision recovery lives for this Workspace lifetime, keyed by
   // project + issue, so switching tickets or projects keeps an unknown
@@ -81,6 +81,17 @@ export default function Workspace(props: WorkspaceProps) {
   const detailReadSeq = useRef(0)
   const startDetailRead = useCallback(() => ++detailReadSeq.current, [])
   const detailReadStarted = useCallback(() => detailReadSeq.current, [])
+  const [recent, setRecent] = useState(() => new Map<string, string[]>())
+  // The composer unmounts on navigation. Keep unresolved first sends for this workbench.
+  const [firstSends] = useState<FirstSends>(() => new Map())
+  const rememberConversation = useCallback((project: string, id: string) => {
+    setRecent((previous) => {
+      const ids = previous.get(project) ?? []
+      if (ids[0] === id) return previous
+      const next = [id, ...ids.filter((entry) => entry !== id)].slice(0, recentConversationLimit)
+      return new Map(previous).set(project, next)
+    })
+  }, [])
   const scope = {
     ...state,
     select: (project: string) => {
@@ -122,6 +133,9 @@ export default function Workspace(props: WorkspaceProps) {
       bodyDecisionStore={bodyDecisionStore}
       startDetailRead={startDetailRead}
       detailReadStarted={detailReadStarted}
+      recentIds={recent.get(scope.project) ?? []}
+      rememberConversation={rememberConversation}
+      firstSends={firstSends}
       {...props}
     />
   )
@@ -140,6 +154,9 @@ function ProjectDesk({
   active = true,
   onNavigate,
   onReturnToSystem,
+  recentIds,
+  rememberConversation,
+  firstSends,
 }: WorkspaceProps & {
   scope: ProjectScope
   page: Page
@@ -147,6 +164,9 @@ function ProjectDesk({
   bodyDecisionStore: BodyDecisionStore
   startDetailRead: () => number
   detailReadStarted: () => number
+  recentIds: string[]
+  rememberConversation: (project: string, id: string) => void
+  firstSends: FirstSends
 }) {
   const { project: current, directory } = scope
   const modelEnabled = directory?.model_enabled !== false
@@ -238,6 +258,7 @@ function ProjectDesk({
   const [actionBusy, setActionBusy] = useState(false)
 
   const convGen = useRef(0)
+  useLayoutEffect(() => () => { convGen.current++ }, [])
   const loadingDetail = useRef(false)
   // Successful detail reads of a ticket carry the sequence assigned when the
   // read started, paired with the item they returned. The body decision can
@@ -287,7 +308,8 @@ function ProjectDesk({
       setListError(null)
     } catch (err) {
       if (mine !== listGen.current) return
-      setListError(err instanceof Error ? err.message : '读取会话列表失败')
+      const message = `读取 ${current} 的会话列表失败`
+      setListError(err instanceof Error ? `${message}：${err.message}` : message)
     }
   }, [current])
 
@@ -324,19 +346,32 @@ function ProjectDesk({
   }, [])
 
   const openConv = useCallback(
-    async (id: string) => {
+    async (id: string, checking = false) => {
       const mine = ++convGen.current
       beginSelection(id)
       try {
         const c = await apiGet<ConvView>(`/api/conversations/${encodeURIComponent(id)}`)
         if (mine !== convGen.current) return // switched away mid-flight: drop
         if (c.id !== id || c.project !== current) throw new Error('会话与当前项目不匹配，请重新打开')
+        const snapshot = normalizeConvView(c)
         setDetailError(null)
-        setConv(normalizeConvView(c))
+        setConv(snapshot)
         setSelectedId(id)
         selectedIdRef.current = id
         displayedIdRef.current = id
+        rememberConversation(current, id)
         setError(null)
+        if (checking) {
+          // Publish the verified row while refreshing the project collections.
+          // The new list generation discards any pre-check response still in flight.
+          if (snapshot.kind !== 'development') {
+            setConvs((previous) => previous.some((entry) => entry.id === id)
+              ? previous.map((entry) => entry.id === id ? snapshot : entry)
+              : [snapshot, ...previous])
+          }
+          void refreshList()
+          void refreshItems()
+        }
         if (c.issue_id && c.project) {
           // The bound conversation snapshot carries only the user's own
           // messages plus status templates; the Lead's questions and the
@@ -359,9 +394,12 @@ function ProjectDesk({
           setBodyDetail(null)
           setDiscussionReadError(null)
         }
+        return snapshot
       } catch (err) {
         if (mine !== convGen.current) return
-        const message = err instanceof Error ? err.message : '读取会话失败'
+        if (checking) throw err
+        const scope = `读取 ${current} 的会话失败`
+        const message = err instanceof Error ? `${scope}：${err.message}` : scope
         if (displayedIdRef.current === id) {
           // A refresh of the conversation the user is looking at failed:
           // keep the last snapshot and the composer (typed input never
@@ -375,8 +413,15 @@ function ProjectDesk({
         if (mine === convGen.current) loadingDetail.current = false
       }
     },
-    [current, beginSelection, startDetailRead, applyDetail],
+    [current, beginSelection, startDetailRead, applyDetail, refreshItems, refreshList, rememberConversation],
   )
+
+  const readIntakeSnapshot = useCallback(async (id: string) => {
+    if (selectedIdRef.current !== id || displayedIdRef.current !== id) return
+    // The recovery read is a detail refresh itself. It supersedes any
+    // older read and gives the pane exactly the normalized view we display.
+    return openConv(id, true)
+  }, [openConv])
 
   // The conversation-less entry: /api/issues/discussion answers for any
   // ticket the desk knows, including closed history and tickets that only
@@ -512,26 +557,8 @@ function ProjectDesk({
         void refreshList()
         return
       }
-      selectedIdRef.current = turn.conversation_id
-      displayedIdRef.current = turn.conversation_id
-      setDeskNotice(null)
-      setDetailError(null)
-      setDiscussionReadError(null)
-      setConv({
-        id: turn.conversation_id,
-        kind: 'web',
-        project: current,
-        messages: [],
-        drafts: [],
-        confirms: {},
-        updated_at: new Date().toISOString(),
-      })
-      setSelectedId(turn.conversation_id)
-      setIssueTarget(null)
-      setBodyDetail(null)
-      // The talk response is only a turn receipt; the authoritative
-      // snapshot (project, messages, draft) comes from reading the real
-      // conversation right after creation.
+      // A turn receipt identifies the conversation. The first snapshot
+      // determines which composer can be shown.
       void openConv(turn.conversation_id)
       void refreshList()
     },
@@ -666,7 +693,7 @@ function ProjectDesk({
     setProjectLocate(null)
     setPage('list')
     onNavigate?.()
-    requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.cv-search input')?.focus())
+    requestAnimationFrame(() => document.querySelector<HTMLInputElement>('input[aria-label="搜索当前项目工单"]')?.focus())
   }, [onNavigate, onFocusConsumed])
   useEffect(() => {
     if (!active) return
@@ -683,6 +710,8 @@ function ProjectDesk({
 
   const desk = page === 'desk' || !!focusIssue
   const heading = !desk ? pages[page] : issue ? '#' + issue : conv ? '需求讨论' : pages.desk
+  const conversationList = { conversations: convs, itemOf, selectedId: desk ? selectedId : null, onSelect: select, modelEnabled }
+  const showConversations = listLoaded || convs.length > 0
   return (
     <>
       {active && (
@@ -691,23 +720,17 @@ function ProjectDesk({
           <div className="cv-scroll">
             <ProjectNav
               page={page}
-              activeSession={!!conv}
+              activeSession={!!selectedId || !!focusIssue}
               count={items.filter(pending).length}
               go={go}
               search={search}
             >
-              {listError && (
+              {listError && page !== 'conversations' && (
                 <p role="alert" className="cv-error">
                   {listError}
                 </p>
               )}
-              <ConversationList
-                conversations={convs}
-                itemOf={itemOf}
-                selectedId={desk ? selectedId : null}
-                onSelect={select}
-                modelEnabled={modelEnabled}
-              />
+              {showConversations && <ConversationList {...conversationList} recentIds={recentIds} />}
             </ProjectNav>
           </div>
           {directory?.version && <div className="cv-version">ClickVibe · {directory.version}</div>}
@@ -763,18 +786,22 @@ function ProjectDesk({
         )}
         {!desk && active && (
           <div className="cv-page">
-            <ProjectPage
-              key={`${page}:${projectLocate?.nonce ?? 0}`}
-              page={page}
-              scope={scope}
-              items={items}
-              error={itemsError}
-              loading={itemsLoading}
-              refresh={() => void refreshItems()}
-              openIssue={openItem}
-              onLocate={handleLocate}
-              initialLocate={projectLocate?.locate ?? null}
-            />
+            {page === 'conversations' ? (
+              <ConversationHistory {...conversationList} loaded={showConversations} error={listError} refresh={refreshList} />
+            ) : (
+              <ProjectPage
+                key={`${page}:${projectLocate?.nonce ?? 0}`}
+                page={page}
+                scope={scope}
+                items={items}
+                error={itemsError}
+                loading={itemsLoading}
+                refresh={() => void refreshItems()}
+                openIssue={openItem}
+                onLocate={handleLocate}
+                initialLocate={projectLocate?.locate ?? null}
+              />
+            )}
           </div>
         )}
         <div className={desk ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}>
@@ -812,6 +839,7 @@ function ProjectDesk({
                   }
                   modelEnabled={modelEnabled}
                   roundTimeoutMs={roundTimeoutMs}
+                  readIntakeSnapshot={readIntakeSnapshot}
                   onLocate={handleLocate}
                   detailRead={detailRead}
                   {...approval}
@@ -875,6 +903,7 @@ function ProjectDesk({
                 modelEnabled={modelEnabled}
                 roundTimeoutMs={roundTimeoutMs}
                 onCreated={onCreated}
+                firstSends={firstSends}
               />
             </div>
           )}
