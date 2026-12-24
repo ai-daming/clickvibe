@@ -17,6 +17,7 @@ import type { FocusIssue, OpsLocateTarget } from './ops/contracts'
 import type { LogLocate, UsageLocate } from './ops/locate'
 import Canvas from './Canvas'
 import ChatPane from './ChatPane'
+import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionStore'
 import ConversationList, { ConversationHistory, recentConversationLimit } from './ConversationList'
 import StartPage, { type FirstSends } from './StartPage'
 
@@ -70,6 +71,16 @@ export default function Workspace(props: WorkspaceProps) {
   const state = useProjectScope(props.focusIssue)
   // Keep the page and each project's recent visits across project switches.
   const [page, setPage] = useState<Page>('desk')
+  // Body-decision recovery lives for this Workspace lifetime, keyed by
+  // project + issue, so switching tickets or projects keeps an unknown
+  // write scoped to its ticket without browser persistence.
+  const [bodyDecisionStore] = useState(createBodyDecisionStore)
+  // The detail-read sequence shares this Workspace lifetime with the
+  // decision store, so a pending write's baseline stays comparable after a
+  // project switch remounts ProjectDesk.
+  const detailReadSeq = useRef(0)
+  const startDetailRead = useCallback(() => ++detailReadSeq.current, [])
+  const detailReadStarted = useCallback(() => detailReadSeq.current, [])
   const [recent, setRecent] = useState(() => new Map<string, string[]>())
   // The composer unmounts on navigation. Keep unresolved first sends for this workbench.
   const [firstSends] = useState<FirstSends>(() => new Map())
@@ -119,6 +130,9 @@ export default function Workspace(props: WorkspaceProps) {
       scope={scope}
       page={page}
       setPage={setPage}
+      bodyDecisionStore={bodyDecisionStore}
+      startDetailRead={startDetailRead}
+      detailReadStarted={detailReadStarted}
       recentIds={recent.get(scope.project) ?? []}
       rememberConversation={rememberConversation}
       firstSends={firstSends}
@@ -131,6 +145,9 @@ function ProjectDesk({
   page,
   setPage,
   scope,
+  bodyDecisionStore,
+  startDetailRead,
+  detailReadStarted,
   focusIssue,
   onFocusConsumed,
   onLocate,
@@ -144,6 +161,9 @@ function ProjectDesk({
   scope: ProjectScope
   page: Page
   setPage: (page: Page) => void
+  bodyDecisionStore: BodyDecisionStore
+  startDetailRead: () => number
+  detailReadStarted: () => number
   recentIds: string[]
   rememberConversation: (project: string, id: string) => void
   firstSends: FirstSends
@@ -196,9 +216,25 @@ function ProjectDesk({
   // project+issue: refresh re-reads /api/issues/discussion instead of a
   // conversation id that may not exist yet.
   const [issueTarget, setIssueTarget] = useState<{ project: string; issue: string } | null>(null)
-  // The desk's single-issue read can return a closed item missing from the
-  // open /api/items list; keep it as a fallback for the selected issue.
-  const [discussionItem, setDiscussionItem] = useState<Item | null>(null)
+  // Authoritative ticket detail read for the conversation currently shown.
+  // Body content, its proposal and body-decision eligibility all come from
+  // this same-project, same-issue snapshot; the open /api/items list remains
+  // the source for other desk/approval views. Switching ticket clears it so
+  // a previous ticket's detail can never authorize the newly visible body.
+  const [bodyDetail, setBodyDetail] = useState<{
+    project: string
+    issue: string
+    seq: number
+    item: Item
+  } | null>(null)
+  const detailAppliedSeq = useRef(0)
+  const applyDetail = useCallback((project: string, issue: string, seq: number, item?: Item) => {
+    if (!item) return
+    // An older-started read that arrives late never replaces a newer detail.
+    if (seq < detailAppliedSeq.current) return
+    detailAppliedSeq.current = seq
+    setBodyDetail({ project, issue, seq, item })
+  }, [])
   // Issue-side discussion of the bound conversation, keyed by conversation
   // and issue identity. The key makes stale data from a previously opened
   // conversation invisible during the in-flight discussion fetch: setConv(B)
@@ -224,6 +260,16 @@ function ProjectDesk({
   const convGen = useRef(0)
   useLayoutEffect(() => () => { convGen.current++ }, [])
   const loadingDetail = useRef(false)
+  // Successful detail reads of a ticket carry the sequence assigned when the
+  // read started, paired with the item they returned. The body decision can
+  // only treat a read as completed while that same detail is the one shown.
+  const detailRead = useMemo(
+    () => ({
+      started: detailReadStarted,
+      last: bodyDetail ? { project: bodyDetail.project, issue: bodyDetail.issue, seq: bodyDetail.seq } : null,
+    }),
+    [detailReadStarted, bodyDetail],
+  )
   const listGen = useRef(0)
   const itemsGen = useRef(0)
   const locateNonce = useRef(0)
@@ -244,8 +290,8 @@ function ProjectDesk({
     (c: ConvView) => {
       if (!c.issue_id) return undefined
       const open = items.find((i) => i.project === c.project && i.issue.id === c.issue_id)
-      const fresh = discussionItem && discussionItem.project === c.project && discussionItem.issue.id === c.issue_id
-        ? discussionItem
+      const fresh = bodyDetail && bodyDetail.project === c.project && bodyDetail.issue === c.issue_id
+        ? bodyDetail.item
         : undefined
       // The issue discussion read refreshes every few seconds and carries
       // the same desk item, so its live question_id is the freshest source.
@@ -255,7 +301,7 @@ function ProjectDesk({
       if (fresh && (!open || fresh.question_id !== open.question_id)) return fresh
       return open ?? fresh
     },
-    [items, discussionItem],
+    [items, bodyDetail],
   )
 
   const refreshList = useCallback(async () => {
@@ -302,7 +348,7 @@ function ProjectDesk({
     setDiscussionReadError(null)
     setDeskNotice(null)
     setIssueTarget(null)
-    setDiscussionItem(null)
+    setBodyDetail(null)
   }, [])
 
   const openConv = useCallback(
@@ -337,12 +383,13 @@ function ProjectDesk({
           // messages plus status templates; the Lead's questions and the
           // issue-side discussion live in /api/issues/discussion, which the
           // server merges with this conversation's own server notices.
+          const detailSeq = startDetailRead()
           try {
             const d = await readDiscussion(c.project, c.issue_id)
             if (mine !== convGen.current) return
             const msgs = Array.isArray(d.messages) ? d.messages : []
             setIssueDiscussion({ convId: id, project: c.project, issueId: c.issue_id, messages: msgs })
-            if (d.item) setDiscussionItem(d.item)
+            applyDetail(c.project, c.issue_id, detailSeq, d.item)
             setDiscussionReadError(null)
           } catch (err) {
             if (mine !== convGen.current) return
@@ -350,7 +397,7 @@ function ProjectDesk({
           }
         } else {
           setIssueDiscussion(null)
-          setDiscussionItem(null)
+          setBodyDetail(null)
           setDiscussionReadError(null)
         }
         return snapshot
@@ -372,7 +419,7 @@ function ProjectDesk({
         if (mine === convGen.current) loadingDetail.current = false
       }
     },
-    [current, beginSelection, refreshItems, refreshList, rememberConversation],
+    [current, beginSelection, startDetailRead, applyDetail, refreshItems, refreshList, rememberConversation],
   )
 
   const readIntakeSnapshot = useCallback(async (id: string) => {
@@ -397,6 +444,7 @@ function ProjectDesk({
       const selection = discussionConvId(project, issue)
       beginSelection(selection)
       setIssueTarget({ project, issue })
+      const detailSeq = startDetailRead()
       try {
         const d = await readDiscussion(project, issue)
         if (mine !== convGen.current) return
@@ -414,7 +462,7 @@ function ProjectDesk({
         setSelectedId(selection)
         displayedIdRef.current = selection
         setIssueDiscussion(null)
-        if (d.item) setDiscussionItem(d.item)
+        applyDetail(project, issue, detailSeq, d.item)
         setDetailError(null)
         setDiscussionReadError(null)
         setError(null)
@@ -429,7 +477,7 @@ function ProjectDesk({
         if (mine === convGen.current) loadingDetail.current = false
       }
     },
-    [beginSelection],
+    [beginSelection, startDetailRead, applyDetail],
   )
 
   const select = useCallback(
@@ -498,7 +546,7 @@ function ProjectDesk({
     setDeskNotice(null)
     setDetailError(null)
     setDiscussionReadError(null)
-    setDiscussionItem(null)
+    setBodyDetail(null)
     setError(null)
     setDetails(false)
     setPage('desk')
@@ -569,6 +617,7 @@ function ProjectDesk({
       const mine = convGen.current
       const current = () => !stopped && mine === convGen.current
       reading = true
+      const detailSeq = startDetailRead()
       try {
         const d = await readDiscussion(project, issue)
         if (!current()) return
@@ -579,7 +628,7 @@ function ProjectDesk({
         } else {
           setIssueDiscussion({ convId: selectedId, project, issueId: issue, messages })
         }
-        if (d.item) setDiscussionItem(d.item)
+        applyDetail(project, issue, detailSeq, d.item)
         setDiscussionReadError(null)
       } catch (err) {
         if (current()) setDiscussionReadError(discussionError(err, project, issue))
@@ -591,9 +640,18 @@ function ProjectDesk({
       stopped = true
       clearInterval(timer)
     }
-  }, [active, project, issue, selectedId, directDiscussion])
+  }, [active, project, issue, selectedId, directDiscussion, startDetailRead, applyDetail])
 
   const selectedTurn = useMemo(() => (selectedId && conv ? itemOf(conv) : undefined), [selectedId, conv, itemOf])
+  // The body tab and its decision belong to the visible same-issue detail.
+  // Other approval/action surfaces keep using the desk item above.
+  const selectedBodyItem = useMemo(() => {
+    if (!selectedId || !conv) return undefined
+    if (conv.issue_id && bodyDetail && bodyDetail.project === conv.project && bodyDetail.issue === conv.issue_id) {
+      return bodyDetail.item
+    }
+    return selectedTurn
+  }, [selectedId, conv, bodyDetail, selectedTurn])
 
   const approveIntent = useMemo(
     () => ({ current: null as string | null }),
@@ -775,6 +833,8 @@ function ProjectDesk({
                   key={selectedId}
                   conv={conv}
                   item={selectedTurn}
+                  bodyItem={selectedBodyItem}
+                  bodyDecisionStore={bodyDecisionStore}
                   issueMessages={
                     issueDiscussion &&
                     issueDiscussion.convId === conv.id &&
@@ -787,6 +847,7 @@ function ProjectDesk({
                   roundTimeoutMs={roundTimeoutMs}
                   readIntakeSnapshot={readIntakeSnapshot}
                   onLocate={handleLocate}
+                  detailRead={detailRead}
                   {...approval}
                 />
               </section>
