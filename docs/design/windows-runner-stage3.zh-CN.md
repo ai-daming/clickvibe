@@ -31,7 +31,7 @@
 
 ## 验收分工与直接依赖
 
-详见[三张实施工单](windows-runner-stage3-issues.zh-CN.md)。
+详见[三张实施工单](windows-runner-stage3-issues.zh-CN.md)和[实机验收记录](windows-runner-stage3-acceptance.zh-CN.md)。
 
 | 工作 | 通过条件 | 依赖 |
 | --- | --- | --- |
