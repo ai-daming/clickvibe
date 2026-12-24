@@ -161,6 +161,8 @@ type toolSession struct {
 	reply         bool
 	reviewReply   bool
 	idleBoard     bool
+	readOnlyDir   bool
+	boardVisit    *idleBoardRecord
 	mb            *sessionMailbox // ordered claim window over the member's inbox (#735)
 	initial       []msg           // batches this session's model actually saw; received-logged at CLI start
 	mu            sync.Mutex
@@ -503,7 +505,9 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 			history = strings.TrimSuffix(history, s.inboxSuffix)
 		}
 	}
-	t.rememberCurrent(m, s.gen, name+" → "+history)
+	if !s.idleBoard {
+		t.rememberCurrent(m, s.gen, name+" → "+history)
+	}
 	if err == nil {
 		s.used = true
 	}
@@ -737,7 +741,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		var err error
 		resumed := false
 		if s.reply {
-			err = t.queueMessage(s.ctx, m.id, op.To, op.Message)
+			err = t.queueMessage(s.logContext(), m.id, op.To, op.Message)
 		} else {
 			resumed, err = t.deliver(s.ctx, m.id, op.To, op.Message)
 		}
@@ -760,6 +764,9 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		}
 		if op.To == "lead" {
 			s.answeredLead = true
+		}
+		if s.idleBoard && s.boardVisit != nil {
+			s.boardVisit.recordTalk(op.To)
 		}
 		return "Message sent.", nil
 	case "comment":

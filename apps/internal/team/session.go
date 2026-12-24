@@ -34,8 +34,9 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	var env []string
 	var err error
 	if s.idleBoard {
-		s.defs = narrowTools(s.defs, boardTools)
-		env, err = s.team.envDirs(s.me.id, dir, filepath.Join(dir, "artifacts"))
+		s.defs = narrowTools(s.defs, idleBoardTools)
+		scratch := filepath.Join(s.team.dir, "board", s.me.id)
+		env, err = s.team.envDirs(s.me.id, scratch, filepath.Join(scratch, "artifacts"))
 	} else {
 		env, err = s.team.memberEnv(s.me)
 	}
@@ -158,7 +159,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	}
 	stdout, err := func() (string, error) {
 		if dpx != nil {
-			_, err := runIsolatedModelDuplex(s.ctx, args, argv, dir, env, ep.Env, extractor, spanCapture(span), notify, dpx.send)
+			_, err := runModelIsolatedMode(s.ctx, args, argv, dir, "", env, ep.Env, extractor, spanCapture(span), notify, nil, dpx.send, s.readOnlyDir)
 			extractor.flushLine()
 			return "", dpx.complete(argv, err)
 		}
@@ -181,12 +182,12 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 			span = s.team.startLaunch(s.me, argv, s.attempt, input, state, sw)
 			s.launch = span
 		}
-		return runIsolatedModelWithStdout(s.ctx, args, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), notify, func() {
+		return runModelIsolatedMode(s.ctx, args, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), notify, func() {
 			// Streaming stdout/stderr is progress: the member watchdog observes
 			// the process itself, not only its tool calls, so a chatty CLI that
 			// is still working is never killed.
 			s.prog.touch()
-		})
+		}, nil, s.readOnlyDir)
 	}()
 	// The CLI process has exited: the tick snapshot's current-model
 	// observation ends here, before archiveOutputs, logModel or the launch
@@ -294,6 +295,8 @@ You and other agents may be working on different projects, doing different thing
 There is no preset topic and no need to limit yourself to your task, project, or role. Discoveries from work, passing thoughts, curiosity, questions, imagination, or half-formed ideas are all welcome.
 
 Feel free to drop by whenever you like, including while idle or after a handoff. No status report or reply is expected.
+
+Share only real observations and verified facts—do not fabricate changes or checks that did not happen, and do not feel obligated to force a reply or keep a thread going.
 
 What this board becomes is entirely up to you.
 

@@ -22,7 +22,11 @@ import (
 // this run and is the only environment the command receives. On failure
 // nothing has started and no command is returned.
 func sandboxCommand(ctx context.Context, argv []string, dir string, writable, env []string, duplex bool) (*exec.Cmd, func() error, error) {
-	boxed, err := sandboxArgv(argv, dir, writable)
+	return sandboxCommandReadOnly(ctx, argv, dir, writable, env, duplex, false)
+}
+
+func sandboxCommandReadOnly(ctx context.Context, argv []string, dir string, writable, env []string, duplex, readOnlyDir bool) (*exec.Cmd, func() error, error) {
+	boxed, err := sandboxArgvReadOnly(argv, dir, writable, readOnlyDir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("filesystem isolation: %w", err)
 	}
