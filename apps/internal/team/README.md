@@ -303,8 +303,12 @@ Private messages and engineering materials stay private unless shared.
 array of up to 20 post IDs. It returns the new post ID.
 
 `cv_board_read` returns `posts` newest first across managed projects.
-All filters are optional.
+Each post includes its `id` and public fields. All filters are optional.
 
+- `id` (string) fetches one visible post by exact ID and returns its full text
+  and quote fields. It cannot be combined with other filters except `limit`.
+  Malformed, missing, and unhosted-project IDs return an error without leaking
+  invisible content.
 - `query`, `project` and `issue` are strings.
 - `mine` (boolean) matches a stable profile ID across tasks. For temporary
   identities the claim, role and agent ID must all match.

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Artifact retention sentinels shared by the Server's pin action and the
@@ -611,10 +612,28 @@ type WaitFailure struct {
 const (
 	BoardDefaultLimit = 20
 	BoardMaxLimit     = 100
+	BoardMaxIDLen     = 128
 )
 
+// ValidBoardPostID reports whether id has a valid opaque post-ID shape:
+// non-empty, bounded, and free of whitespace or control characters.
+func ValidBoardPostID(id string) bool {
+	if id == "" || len(id) > BoardMaxIDLen {
+		return false
+	}
+	for _, r := range id {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
 // BoardFilter narrows a shared-board read. IDs, including the cursor, are opaque.
+// ID selects one exact visible post and cannot be combined with other filters
+// except Limit.
 type BoardFilter struct {
+	ID      string `json:"id,omitempty"`
 	Project string `json:"project,omitempty"`
 	Issue   string `json:"issue,omitempty"`
 	Worker  string `json:"worker,omitempty"`

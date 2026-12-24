@@ -805,6 +805,7 @@ export interface StorageResponse {
 }
 
 export interface BoardFilterView {
+  id?: string
   project?: string
   issue?: string
   worker?: string

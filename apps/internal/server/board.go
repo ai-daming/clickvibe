@@ -148,6 +148,14 @@ func (s *Server) readBoard(key string, j p.Job, r p.BoardRequest) ([]p.Post, err
 	if f.Worker != "" && f.Project != "" && f.Project != j.Project.Name {
 		return nil, errors.New("worker filter must stay in the current project")
 	}
+	if f.ID != "" {
+		if !p.ValidBoardPostID(f.ID) {
+			return nil, errors.New("invalid board post id")
+		}
+		if r.Query != "" || f.Project != "" || f.Issue != "" || f.Before != "" || f.Mine || f.Worker != "" {
+			return nil, errors.New("id filter cannot be combined with other filters")
+		}
+	}
 	limit := p.BoardDefaultLimit
 	if f.Limit > 0 {
 		limit = min(f.Limit, p.BoardMaxLimit)
@@ -155,6 +163,15 @@ func (s *Server) readBoard(key string, j p.Job, r p.BoardRequest) ([]p.Post, err
 	b, e := s.loadBoard()
 	if e != nil {
 		return nil, e
+	}
+	if f.ID != "" {
+		// Nonexistent and unhosted-project IDs return the same error so
+		// visibility never becomes an existence oracle.
+		i, ok := b.visible[f.ID]
+		if !ok {
+			return nil, errors.New("unknown board post")
+		}
+		return []p.Post{b.rendered(&b.rows[i])}, nil
 	}
 	end := len(b.rows)
 	if f.Before != "" {
