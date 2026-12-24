@@ -12,13 +12,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
+	"syscall"
 
 	"github.com/ai-daming/clickvibe/apps/internal/fileopen"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
 // Config.DataDir is the optional Intake state root. When omitted, the durable
@@ -66,27 +68,12 @@ type spoolHandoff struct {
 	} `json:"uploaded,omitempty"`
 }
 
-var spoolActive = struct {
-	sync.Mutex
-	m map[string]bool
-}{m: map[string]bool{}}
-
-func markSpoolActive(dir string) {
-	spoolActive.Lock()
-	spoolActive.m[dir] = true
-	spoolActive.Unlock()
-}
-
-func unmarkSpoolActive(dir string) {
-	spoolActive.Lock()
-	delete(spoolActive.m, dir)
-	spoolActive.Unlock()
-}
-
-func spoolIsActive(dir string) bool {
-	spoolActive.Lock()
-	defer spoolActive.Unlock()
-	return spoolActive.m[dir]
+// occupySpool claims the cross-process occupancy lock of one call spool
+// directory: the same non-blocking lock begin, the round handoff and both
+// drain paths take. tempwrite.ErrOccupied means another process still
+// owns the directory; any other error is reported as it is.
+func occupySpool(dir string) (*os.File, error) {
+	return tempwrite.TryOccupy(filepath.Join(dir, ".active"))
 }
 
 func writeJSONAtomic(path string, v any) error {
@@ -254,28 +241,61 @@ func appendMissingRecord(rec *protocol.IntakeRecord, gap string) {
 	}
 }
 
-func verifySpoolFile(path string, want protocol.JournalEntry) error {
+// errSpoolOriginalMissing marks spool originals that can never be re-read:
+// the file is truly gone, is a symlink or non-regular file, or its size or
+// digest no longer matches the recorded entry. Every other I/O failure
+// (sharing violation, permission, read, stat, seek) is returned as-is so
+// the caller can retry later, for example after the holder releases the
+// file.
+var errSpoolOriginalMissing = errors.New("spool original permanently unavailable")
+
+// spoolOriginalMissing reports whether an open or stat failure means the
+// path cannot be followed to a readable original: truly missing, a link
+// loop, or a directory that refuses opening.
+func spoolOriginalMissing(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) ||
+		errors.Is(err, syscall.ELOOP) ||
+		errors.Is(err, syscall.EISDIR)
+}
+
+// openVerifiedSpoolFile opens the spool original once without following
+// symlinks, verifies size and digest on that same handle, and rewinds it
+// for reading. On success the caller owns and must close the file. All
+// verification reads happen on the single handle so the file cannot be
+// swapped between verify and upload.
+func openVerifiedSpoolFile(path string, want protocol.JournalEntry) (*os.File, error) {
 	f, err := fileopen.ReadNoFollow(path)
 	if err != nil {
-		return err
+		if spoolOriginalMissing(err) {
+			return nil, errSpoolOriginalMissing
+		}
+		return nil, err
 	}
-	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return err
+		f.Close()
+		return nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return errors.New("spool original is not a regular file")
+		f.Close()
+		return nil, errSpoolOriginalMissing
 	}
 	if info.Size() != want.Size {
-		return errors.New("spool original size mismatch")
+		f.Close()
+		return nil, errSpoolOriginalMissing
 	}
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
-		return err
+		f.Close()
+		return nil, err
 	}
 	if hex.EncodeToString(h.Sum(nil)) != want.Digest {
-		return errors.New("spool original digest mismatch")
+		f.Close()
+		return nil, errSpoolOriginalMissing
 	}
-	return nil
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }

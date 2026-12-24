@@ -274,12 +274,24 @@ func nativeErrCategory(err error) string {
 	}
 }
 
-// discoverNativeFiles walks only the allowlisted native-session roots of the
-// private CLI state directory without following symlinks. Gaps carry only
-// allowlisted relative names, never host paths.
+// discoverNativeFiles is the two-value view of scanNativeFiles kept for
+// existing callers and tests; real I/O errors surface only through
+// scanNativeFiles.
 func discoverNativeFiles(cli, stateDir string) ([]nativeFile, []string) {
+	files, gaps, _ := scanNativeFiles(cli, stateDir)
+	return files, gaps
+}
+
+// scanNativeFiles walks only the allowlisted native-session roots of the
+// private CLI state directory without following symlinks. Gaps carry only
+// allowlisted relative names, never host paths. Real I/O errors while
+// inspecting the tree (Lstat, walk, stat) are returned as an error instead
+// of being swallowed into gap markers, so callers can retry; a genuinely
+// absent allowlisted root is normal and skipped silently, and explicit
+// symlinks or non-regular files stay recorded as gaps.
+func scanNativeFiles(cli, stateDir string) ([]nativeFile, []string, error) {
 	if cli == "" || stateDir == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var files []nativeFile
 	var gaps []string
@@ -300,8 +312,7 @@ func discoverNativeFiles(cli, stateDir string) ([]nativeFile, []string) {
 			continue
 		}
 		if err != nil {
-			gaps = append(gaps, "cannot inspect "+rootRel+": "+nativeErrCategory(err))
-			continue
+			return nil, nil, err
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			gaps = append(gaps, "symlink not followed: "+rootRel)
@@ -315,18 +326,17 @@ func discoverNativeFiles(cli, stateDir string) ([]nativeFile, []string) {
 			gaps = append(gaps, "not a regular file or directory: "+rootRel)
 			continue
 		}
-		_ = filepath.WalkDir(src, func(full string, d fs.DirEntry, err error) error {
+		werr := filepath.WalkDir(src, func(full string, d fs.DirEntry, err error) error {
 			rel, rerr := filepath.Rel(stateDir, full)
 			if rerr != nil {
 				return nil
 			}
 			rel = filepath.ToSlash(rel)
 			if err != nil {
-				gaps = append(gaps, "read error: "+rel)
-				if d != nil && d.IsDir() {
-					return fs.SkipDir
-				}
-				return nil
+				// The root itself was verified above; any walk failure here is
+				// a real read error, not an honest gap. Abort so the caller
+				// keeps the state and retries.
+				return err
 			}
 			if full == src {
 				return nil
@@ -347,15 +357,17 @@ func discoverNativeFiles(cli, stateDir string) ([]nativeFile, []string) {
 			}
 			fi, ierr := d.Info()
 			if ierr != nil {
-				gaps = append(gaps, "cannot stat: "+rel)
-				return nil
+				return ierr
 			}
 			addFile(full, rel, fi)
 			return nil
 		})
+		if werr != nil {
+			return nil, nil, werr
+		}
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
-	return files, gaps
+	return files, gaps, nil
 }
 
 func openNativeFile(file nativeFile) (*os.File, error) {

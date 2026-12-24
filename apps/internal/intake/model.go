@@ -320,8 +320,9 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	reclaimModelTemp(os.TempDir(), time.Now(), modelTempNote)
 	// Keep the checkout out of the working directory. The snapshot tools
 	// resolve paths against the bound project, independent of the CLI.
-	// The marked directory carries a lock the model subprocess inherits
-	// through startModel's platform handle handoff, so a parent crash cannot make a live run look
+	// The marker lock and, when a call is captured, its spool occupancy
+	// are inherited by the model subprocess through startModel's platform
+	// handle handoff, so a parent crash cannot make a live run look
 	// abandoned; a failed call cleans up, a killed one leaves a marked,
 	// reclaimable directory.
 	lock, dir, err := tw.Create(os.TempDir(), modelTempPrefix)
@@ -375,7 +376,13 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 			cmd.Env = env
 		}
 	}
-	runErr := startModel(cmd, lock)
+	locks := []*os.File{lock}
+	// 只有有私有状态目录的 CLI 会写调用目录，其占用锁才需要随句柄移交；
+	// 普通命令及其后代不应继承该锁，否则会阻挡已完成的超时记录交付。
+	if call != nil && stateDir != "" {
+		locks = append(locks, call.occupancy)
+	}
+	runErr := startModel(cmd, locks...)
 	if runErr == nil {
 		runErr = cmd.Wait()
 	}
