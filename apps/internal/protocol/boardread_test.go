@@ -98,7 +98,52 @@ func TestValidBoardPostIDAndFilterRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(empty), `"id"`) {
-		t.Fatalf("empty id must be omitted: %s", empty)
+	if strings.Contains(string(empty), `"id"`) || strings.Contains(string(empty), `"sort"`) || strings.Contains(string(empty), `"pinned"`) {
+		t.Fatalf("empty optional fields must be omitted: %s", empty)
+	}
+
+	// ValidBoardSort accepts only empty, newest, and quoted.
+	for _, s := range []string{"", BoardSortNewest, BoardSortQuoted} {
+		if !ValidBoardSort(s) {
+			t.Fatalf("expected valid board sort: %q", s)
+		}
+	}
+	for _, s := range []string{"hot", "oldest", "QUOTED", " quoted", "newest "} {
+		if ValidBoardSort(s) {
+			t.Fatalf("expected invalid board sort: %q", s)
+		}
+	}
+
+	pf, err := json.Marshal(BoardFilter{Sort: BoardSortQuoted, Pinned: true, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pfBack BoardFilter
+	if err := json.Unmarshal(pf, &pfBack); err != nil || pfBack.Sort != BoardSortQuoted || !pfBack.Pinned || pfBack.Limit != 10 {
+		t.Fatalf("sort/pinned filter round trip mismatch: %+v %v", pfBack, err)
+	}
+
+	postRaw, err := json.Marshal(Post{
+		BoardRequest: BoardRequest{ID: "p1", Agent: "a", Role: "worker", Op: "post", Text: "hi"},
+		Time:         "2026-01-01T00:00:00Z",
+		Project:      "demo",
+		QuoteCount:   3,
+		Pinned:       true,
+		PinnedAt:     "2026-01-02T00:00:00Z",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(postRaw), `"quote_count":3`) || !strings.Contains(string(postRaw), `"pinned":true`) || !strings.Contains(string(postRaw), `"pinned_at":"2026-01-02T00:00:00Z"`) {
+		t.Fatalf("missing pin/quote metadata on post: %s", postRaw)
+	}
+	plainRaw, err := json.Marshal(Post{BoardRequest: BoardRequest{ID: "p2"}, Time: "t", Project: "demo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, omitted := range []string{`"quote_count"`, `"pinned"`, `"pinned_at"`} {
+		if strings.Contains(string(plainRaw), omitted) {
+			t.Fatalf("zero metadata %s must be omitted: %s", omitted, plainRaw)
+		}
 	}
 }
