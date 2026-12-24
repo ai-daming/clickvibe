@@ -3,39 +3,87 @@ import { apiGet } from '../../api/client'
 import type { Item, ItemsResponse } from '../../api/types'
 import type { OpsViewProps } from './contracts'
 import OpsItemCard from './OpsItemCard'
+import DependencyGraph from './DependencyGraph'
+import TeamDialog from '../team/TeamDialog'
+import { useTeamDetail } from '../team/useTeamDetail'
 import { downstreamCounts, hasRunClock, itemKey } from './overviewModel'
+import { openItems } from './dependencyGraphModel'
 
 // 工单总览 (issues #628, #677): reads GET /api/items behind the shared
 // project filter, shows each item's card (two-micro-row header, blocked
 // subclass, running clock and team caps), and routes a click through the
 // shared workspace jump contract (onOpenIssue) rather than owning
-// conversation navigation itself.
+// conversation navigation itself. Issue #844 rework: the overview also
+// hosts the shared team dialog in place — the graph's 团队 actions open it
+// here (the workspace dialog belongs to ProjectPage) without navigating
+// away or moving the graph selection.
 
 export default function OpsOverview({ projects, project, onProjectChange, onOpenIssue }: OpsViewProps) {
   const [items, setItems] = useState<Item[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // A failed refresh that keeps the previous same-scope result marks that
+  // result stale; a scope change never inherits it.
+  const [stale, setStale] = useState(false)
+  // Whether the current scope has a verified same-scope result (an empty
+  // verified list counts). Only a failure that retains such a result may
+  // word the alert as "上次结果"; a failed initial read has nothing to keep.
+  // A ref on purpose: the loader must not refire when the flag flips.
+  const hadResult = useRef(false)
   const [now, setNow] = useState(() => Date.now())
+  // Issue #844: the overview toggles between the card list and the shared
+  // dependency graph over the same open-item scope and data.
+  const [view, setView] = useState<'list' | 'graph'>('list')
+  const [teamDialog, setTeamDialog] = useState<{ project: string; issue: string } | null>(null)
   const gen = useRef(0)
+  // The hook stays mounted with an empty scope while no dialog is open, so
+  // no request runs and no previous team data can leak between scopes.
+  const team = useTeamDetail(
+    teamDialog ?? { project: '', issue: '' },
+  )
 
   const path = project ? `/api/items?project=${encodeURIComponent(project)}` : '/api/items'
+  // Stable scope array for the graph: configured projects and the active
+  // filter, passed explicitly so a configured project with zero open nodes
+  // stays in scope for inbound references.
+  const graphScope = useMemo(() => (project ? [project] : projects), [project, projects])
 
   const load = useCallback(
     async (clear: boolean) => {
       const mine = ++gen.current
-      if (clear) setItems([])
+      if (clear) {
+        // A project change never lends old items or an old error/stale mark
+        // to the new scope.
+        setItems([])
+        setError(null)
+        setStale(false)
+        hadResult.current = false
+      }
       setLoading(true)
       try {
         const d = await apiGet<ItemsResponse>(path)
         if (mine !== gen.current) return
-        setItems(Array.isArray(d.items) ? d.items : [])
+        // A missing/invalid items array is not an empty refresh: the previous
+        // same-scope result stays on screen behind a bounded object failure.
+        if (!Array.isArray(d.items)) {
+          setError('读取工单失败：响应缺少有效的 items 数组')
+          setStale(hadResult.current)
+          return
+        }
+        setItems(d.items)
         setNow(Date.now())
         setError(null)
+        setStale(false)
+        hadResult.current = true
       } catch (err) {
         if (mine !== gen.current) return
         // ApiError messages are local, redacted wording: never render a
         // response body or diagnostic from the server here.
         setError(err instanceof Error ? err.message : '读取工单失败')
+        // A refresh failure words the retained previous result stale only
+        // when one was actually verified in this scope; a failed initial
+        // read shows the plain error instead of claiming a retained result.
+        setStale(!clear && hadResult.current)
       } finally {
         if (mine === gen.current) setLoading(false)
       }
@@ -49,6 +97,22 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
       gen.current++
     }
   }, [load])
+
+  // The team dialog here is opened only from the graph, so it may operate
+  // only on an item that is still an open row of the current scope — the
+  // same open predicate the graph itself uses. A refresh that delivers or
+  // closes the target, or a project filter change that clears the scope,
+  // closes the dialog instead of acting on a disappeared node.
+  useEffect(() => {
+    if (!teamDialog) return
+    if (
+      !openItems(items).some(
+        (it) => it.project === teamDialog.project && it.issue.id === teamDialog.issue,
+      )
+    ) {
+      setTeamDialog(null)
+    }
+  }, [items, teamDialog])
 
   // Defensive client-side guard: the Server already filters by project, and
   // keeping the filter here preserves the selected scope for any response.
@@ -107,9 +171,29 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
         </button>
       </div>
 
-      {error && (
+      <div className="flex items-center gap-1 text-xs" role="tablist" aria-label="总览视图">
+        {(['list', 'graph'] as const).map((v) => (
+          <button
+            key={v}
+            type="button"
+            role="tab"
+            aria-selected={view === v}
+            data-testid={`overview-toggle-${v}`}
+            onClick={() => setView(v)}
+            className={`rounded-lg border px-3 py-1 ${
+              view === v
+                ? 'border-accent bg-accentSoft text-accent'
+                : 'border-line bg-surfaceRaised text-inkMuted hover:text-ink'
+            }`}
+          >
+            {v === 'list' ? '工单列表' : '依赖图'}
+          </button>
+        ))}
+      </div>
+
+      {error && view === 'list' && (
         <div role="alert" className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
-          {error}
+          {stale ? `刷新失败，显示的是上次结果：${error}` : error}
         </div>
       )}
 
@@ -123,19 +207,45 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
         <p className="text-sm text-inkMuted">暂无开放工单</p>
       )}
 
-      {visible.length > 0 && (
-        <ul className="space-y-2">
-          {visible.map((it) => (
-            <li key={itemKey(it)}>
-              <OpsItemCard
-                item={it}
-                downstream={downstreamByKey.get(itemKey(it)) ?? 0}
-                now={now}
-                onOpen={onOpenIssue}
-              />
-            </li>
-          ))}
-        </ul>
+      {view === 'graph' ? (
+        <DependencyGraph
+          items={visible}
+          error={error}
+          stale={stale}
+          loading={loading}
+          now={now}
+          scopeProjects={graphScope}
+          onOpenIssue={onOpenIssue}
+          onOpenTeam={(target, id) => setTeamDialog({ project: target, issue: id })}
+        />
+      ) : (
+        visible.length > 0 && (
+          <ul className="space-y-2">
+            {visible.map((it) => (
+              <li key={itemKey(it)}>
+                <OpsItemCard
+                  item={it}
+                  downstream={downstreamByKey.get(itemKey(it)) ?? 0}
+                  now={now}
+                  onOpen={onOpenIssue}
+                />
+              </li>
+            ))}
+          </ul>
+        )
+      )}
+
+      {teamDialog && (
+        <TeamDialog
+          project={teamDialog.project}
+          issue={teamDialog.issue}
+          data={team.data}
+          loading={team.loading}
+          error={team.error}
+          onRetry={team.onRetry}
+          onClose={() => setTeamDialog(null)}
+          onOpenIssue={onOpenIssue}
+        />
       )}
     </section>
   )
