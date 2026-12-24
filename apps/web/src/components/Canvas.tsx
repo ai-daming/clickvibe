@@ -5,6 +5,7 @@ import type { OpsLocateTarget } from './ops/contracts'
 import { dependencyRefs, itemStatusLabel, stallLine, waitingRefs } from './ops/overviewModel'
 import { knownName, MEMBER_STATE_NAMES, ROLE_NAMES } from './ops/runtimeModel'
 import { safeHttpUrl, safePRUrl } from '../lib/url'
+import { chatIssueStatus, currentQuestion, itemWaitId } from './chatIssueState'
 import TeamRail from './team/TeamRail'
 import type { TeamDetailData, TeamMemberKey } from './team/contracts'
 
@@ -65,7 +66,8 @@ function CanvasBody({ conv, item, onLocate, team, ...approval }: Props) {
   // showing the determinable state.
   const approving = !!item && item.status === 'approval' && !item.outcome
   const delivered = item?.outcome === 'delivered'
-  const pulse = progress?.pulse || (item && stallLine(item))
+  const unclassifiedWait = item?.status === 'needs_input' && !currentQuestion(item)
+  const pulse = unclassifiedWait ? item.result?.detail || item.detail : progress?.pulse || (item && stallLine(item))
   const members = Array.isArray(progress?.members) ? progress.members.filter((member) => member && member.id) : []
   const dependencies = item ? dependencyRefs(item) : []
   const waiting = item ? waitingRefs(item) : []
@@ -76,7 +78,7 @@ function CanvasBody({ conv, item, onLocate, team, ...approval }: Props) {
     <div className="space-y-3 text-sm" data-testid="canvas-issue">
       <section className="rounded-xl bg-surfaceRaised p-3 ring-1 ring-line" data-testid="canvas-progress">
         <h2 className="text-base font-semibold">业务进展</h2>
-        <p className="mt-1 font-medium">{progress?.stage || (item ? itemStatusLabel(item) : '进展暂不可用')}</p>
+        <p className="mt-1 font-medium">{unclassifiedWait ? chatIssueStatus(item) : progress?.stage || (item ? chatIssueStatus(item) : '进展暂不可用')}</p>
         {progress?.needs_action && <p className="text-xs text-danger">需要你操作</p>}
         {pulse && <p className="mt-1 text-inkMuted">{pulse}</p>}
         {progress?.active_at && <p className="mt-1 text-xs text-inkMuted">最近活跃于 {progress.active_at}</p>}
@@ -92,7 +94,7 @@ function CanvasBody({ conv, item, onLocate, team, ...approval }: Props) {
           )}
           {approving && item?.pr?.head && (
             <div className="mt-2">
-              <ApproveButton {...approval} project={item.project} issue={item.issue.id} head={item.pr.head} />
+              <ApproveButton {...approval} project={item.project} issue={item.issue.id} head={item.pr.head} waitId={itemWaitId(item)} />
             </div>
           )}
           {approving && <ApprovalEvidence approval={item?.approval} pr={item?.pr} />}

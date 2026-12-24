@@ -921,6 +921,9 @@ type Item struct {
 	Issue      Issue  `json:"issue"`
 	Status     string `json:"status"` // available,starting,running,blocked,needs_input,approval,closed,paused
 	Detail     string `json:"detail,omitempty"`
+	// Result carries verified execution facts when available. Older items may
+	// only carry Detail, QuestionID or Proposal.
+	Result *ResultFact `json:"result,omitempty"`
 	// WaitText carries the Server's complete, channel-ready automatic wait
 	// explanation. The Console uses Detail and WaitNext to show local time.
 	WaitText string `json:"-"`
@@ -1002,12 +1005,16 @@ type Item struct {
 }
 type Action struct {
 	ExpectedStatus string `json:"expected_status,omitempty"`
-	RequestID      string `json:"request_id,omitempty"`
-	Project        string `json:"project"`
-	Issue          string `json:"issue"`
-	Action         string `json:"action"` // reply,approve,pause,resume,cancel,partial,adopt_body,reject_body
-	Text           string `json:"text"`
-	Head           string `json:"head,omitempty"`
+	// ExpectedWaitID binds the action to the waiting instance the caller saw.
+	// An explicit empty string expects no current wait identity. Nil means
+	// the caller supplied no wait expectation.
+	ExpectedWaitID *string `json:"expected_wait_id,omitempty"`
+	RequestID      string  `json:"request_id,omitempty"`
+	Project        string  `json:"project"`
+	Issue          string  `json:"issue"`
+	Action         string  `json:"action"` // reply,approve,pause,resume,cancel,partial,adopt_body,reject_body
+	Text           string  `json:"text"`
+	Head           string  `json:"head,omitempty"`
 	// Digest binds adopt_body/reject_body to the exact proposal token the
 	// proposer confirmed; the Server re-checks it inside its lock.
 	Digest string `json:"digest,omitempty"`

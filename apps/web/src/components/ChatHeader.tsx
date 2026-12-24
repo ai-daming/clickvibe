@@ -2,7 +2,7 @@ import { useRef, useState } from 'react'
 import type { ConvView, Item } from '../api/types'
 import { convTitle, turnOf } from '../lib/derive'
 import { safeHttpUrl } from '../lib/url'
-import { chatIssueStatus, isReviewing, scopedChatItem } from './chatIssueState'
+import { canResumeItem, chatIssueStatus, currentQuestion, isReviewing, itemWaitId, scopedChatItem } from './chatIssueState'
 import TurnIcon, { displayPhase } from './TurnIcon'
 
 interface Props {
@@ -16,11 +16,13 @@ interface Props {
 export default function ChatHeader({ conv, item: candidate, modelEnabled, actionBusy, onAction }: Props) {
   const item = scopedChatItem(conv, candidate)
   const turn = turnOf(conv, item, modelEnabled)
-  const phase = displayPhase(turn.phase, item)
+  const question = currentQuestion(item)
+  const waitingWithoutQuestion = item?.status === 'needs_input' && !question
+  const phase = displayPhase(waitingWithoutQuestion ? 'stalled' : turn.phase, item)
   const title = conv.issue_id ? convTitle(conv, item) : '需求讨论'
   const status = conv.issue_id ? chatIssueStatus(item) : turn.label
-  const fallbackStage = item?.status === 'running' ? (item.question_id ? '等待你答复' : '开发中') : ''
-  const stage = isReviewing(item) ? '独立评审中' : item?.progress?.stage || fallbackStage
+  const fallbackStage = item?.status === 'running' ? (question || item.question_id ? '等待你答复' : '开发中') : ''
+  const stage = waitingWithoutQuestion ? '' : isReviewing(item) ? '独立评审中' : item?.progress?.stage || fallbackStage
 
   return (
     <header className="flex shrink-0 items-start gap-2 border-b border-line px-4 py-2">
@@ -51,7 +53,7 @@ export default function ChatHeader({ conv, item: candidate, modelEnabled, action
 const menuItem = 'block w-full px-3 py-1.5 text-left text-sm hover:bg-surface disabled:opacity-50'
 
 function IssueActionMenu({ item, issueUrl, actionBusy, onAction }: Pick<Props, 'item' | 'actionBusy' | 'onAction'> & { issueUrl: string | null }) {
-  const [menuOpen, setMenuOpen] = useState(false)
+  const [menuScope, setMenuScope] = useState<string | null>(null)
   const [partialScope, setPartialScope] = useState<string | null>(null)
   const [remaining, setRemaining] = useState('')
   const trigger = useRef<HTMLButtonElement>(null)
@@ -61,17 +63,20 @@ function IssueActionMenu({ item, issueUrl, actionBusy, onAction }: Pick<Props, '
   // the detail header, regardless of the legacy status field.
   const canChange = !!item && !item.issue.closed && !['closed', 'cancelled'].includes(status) && !item.outcome
   const canPause = canChange && ['available', 'starting', 'running', 'blocked', 'approval', 'queue'].includes(status)
-  const canResume = canChange && ['paused', 'needs_input'].includes(status)
-  const currentScope = JSON.stringify([status, item?.pr?.head])
+  const canResume = canResumeItem(item)
+  const currentScope = JSON.stringify([status, item?.pr?.head, itemWaitId(item)])
+  const menuOpen = menuScope !== null
+  const menuChanged = menuOpen && menuScope !== currentScope
   const editingPartial = partialScope !== null
   const partialChanged = partialScope !== currentScope
 
   const close = () => {
-    setMenuOpen(false)
+    setMenuScope(null)
     setPartialScope(null)
     trigger.current?.focus()
   }
   const act = (action: string) => {
+    if (menuChanged) return
     close()
     void onAction(action)
   }
@@ -98,7 +103,7 @@ function IssueActionMenu({ item, issueUrl, actionBusy, onAction }: Pick<Props, '
         aria-expanded={menuOpen || editingPartial}
         onClick={() => {
           if (menuOpen || editingPartial) close()
-          else setMenuOpen(true)
+          else setMenuScope(currentScope)
         }}
         className="rounded-md border border-line px-2 py-1 text-sm text-inkMuted hover:bg-surfaceRaised"
       >
@@ -107,19 +112,20 @@ function IssueActionMenu({ item, issueUrl, actionBusy, onAction }: Pick<Props, '
       {menuOpen && (
         <div role="menu" className="absolute right-0 z-20 mt-1 w-48 rounded-lg bg-surfaceRaised py-1 shadow-lg ring-1 ring-line">
           {issueUrl && <a role="menuitem" href={issueUrl} target="_blank" rel="noopener noreferrer" className={menuItem}>查看 GitHub Issue</a>}
-          {canPause && <button role="menuitem" type="button" disabled={actionBusy} onClick={() => act('pause')} className={menuItem}>暂停</button>}
-          {canResume && <button role="menuitem" type="button" disabled={actionBusy} onClick={() => act('resume')} className={menuItem}>恢复</button>}
+          {canPause && <button role="menuitem" type="button" disabled={actionBusy || menuChanged} onClick={() => act('pause')} className={menuItem}>暂停</button>}
+          {canResume && <button role="menuitem" type="button" disabled={actionBusy || menuChanged} onClick={() => act('resume')} className={menuItem}>恢复</button>}
           {canChange && (
             <>
-              <button role="menuitem" type="button" disabled={actionBusy} onClick={() => {
-                setMenuOpen(false)
+              <button role="menuitem" type="button" disabled={actionBusy || menuChanged} onClick={() => {
+                setMenuScope(null)
                 setPartialScope(currentScope)
               }} className={menuItem}>记录部分交付</button>
-              <button role="menuitem" type="button" disabled={actionBusy} onClick={() => {
+              <button role="menuitem" type="button" disabled={actionBusy || menuChanged} onClick={() => {
                 if (window.confirm('确认取消该工单？')) act('cancel')
               }} className={`${menuItem} text-danger`}>取消工单</button>
             </>
           )}
+          {menuChanged && <p className="px-3 py-1 text-xs text-danger">工单已变化，请重新打开操作核对。</p>}
           {!canChange && !issueUrl && <span className="block px-3 py-1.5 text-xs text-inkMuted">当前无可用工单操作</span>}
         </div>
       )}
@@ -144,7 +150,7 @@ function IssueActionMenu({ item, issueUrl, actionBusy, onAction }: Pick<Props, '
               className="mt-1 block w-full rounded border border-line bg-surface p-2"
             />
           </label>
-          {partialChanged && <p className="text-xs text-danger">工单状态或候选已变化，请重新打开操作核对。</p>}
+          {partialChanged && <p className="text-xs text-danger">工单状态、候选或等待事项已变化，请重新打开操作核对。</p>}
           <div className="flex flex-wrap justify-end gap-2">
             <button type="button" onClick={close} className="rounded border border-line px-2 py-1">返回</button>
             <button type="submit" disabled={!canChange || partialChanged || actionBusy || !remaining.trim()} className="rounded bg-accent px-2 py-1 text-white disabled:opacity-50">

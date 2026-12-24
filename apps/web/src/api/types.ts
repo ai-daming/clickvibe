@@ -142,8 +142,19 @@ export interface ApprovalContext {
   ci_status?: string
 }
 
+// Server-confirmed execution result or active Lead question. Question is
+// present only when the server verified the concrete question; kind alone
+// never proves a business question exists. Older servers omit the whole fact.
+export interface ResultFact {
+  kind?: string
+  detail?: string
+  question?: string
+  wait_id?: string
+}
+
 export interface Item {
   question_id?: string
+  result?: ResultFact
   project: string
   issue: Issue
   status: string

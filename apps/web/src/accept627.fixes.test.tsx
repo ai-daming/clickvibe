@@ -83,7 +83,7 @@ describe('waiting-for-reply uses the real hold', () => {
     const item = makeItem({
       issue: { id: '42', title: 'x', body: '' },
       status: 'needs_input',
-      detail: '请确认部署范围',
+      result: { kind: 'needs_input', question: '请确认部署范围', wait_id: 'hold-a' },
     })
     const conv = makeConv({ issue_id: '42' })
     vi.stubGlobal('fetch', vi.fn())
@@ -102,7 +102,7 @@ describe('waiting-for-reply uses the real hold', () => {
       />,
     )
     const card = screen.getByTestId('decision-waiting')
-    expect(card).toHaveTextContent('等待你的答复')
+    expect(card).toHaveTextContent('答复后等待领取')
     expect(card).toHaveTextContent('请确认部署范围')
   })
 

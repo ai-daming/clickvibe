@@ -128,6 +128,17 @@ type decision struct {
 	// an interrupted delivery also requires its archived ready evidence.
 	Rounds []p.Review    `json:"rounds,omitempty"`
 	Ready  *readyReceipt `json:"ready_receipt,omitempty"`
+	// Result is the last stored execution result's structured fact (#876):
+	// the verified kind and detail, plus a wait identity only when the run
+	// verifiably ended on a concrete ask. Nil on legacy records, which the
+	// read path derives from the prefixed detail line instead.
+	Result *p.ResultFact `json:"result,omitempty"`
+	// ResultQuestionWait records that Result.WaitID is an active Lead
+	// question captured when the run stopped, not the open proposal ask.
+	// Proposal waits stay bound to the live proposal and drop once it is
+	// decided or replaced; a captured question keeps its own identity while
+	// the needs_input hold remains.
+	ResultQuestionWait bool `json:"result_question_wait,omitempty"`
 	// Proposal is the open body correction awaiting the original proposer's
 	// explicit decision. See body.go for the state machine.
 	Proposal *proposal `json:"proposal,omitempty"`

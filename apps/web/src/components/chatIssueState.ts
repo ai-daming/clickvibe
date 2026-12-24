@@ -1,7 +1,7 @@
 import type { ConvView, Item } from '../api/types'
 import { statusText } from '../lib/derive'
 import { outcomeLabel } from './ops/historyModel'
-import { BLOCKED_BADGE, blockedKind } from './ops/overviewModel'
+import { BLOCKED_BADGE, blockedKind, dependencyReason, waitNextLabel, waitNextText } from './ops/overviewModel'
 
 export function scopedChatItem(conv: ConvView, item?: Item): Item | undefined {
   return item?.project === conv.project && item.issue.id === conv.issue_id ? item : undefined
@@ -26,7 +26,97 @@ export function chatIssueStatus(item?: Item): string {
   const blocked = blockedKind(item)
   if (blocked) return BLOCKED_BADGE[blocked]
   if (item.status === 'queue') return '等待合入'
+  if (item.status === 'needs_input') {
+    if (currentQuestion(item)) return '等待你答复'
+    return resultTitle(item) || '待人工确认'
+  }
+  // A live Lead question keeps the running status, but the verified
+  // question identity still means the user owes an answer.
+  if (item.status === 'running' && (currentQuestion(item) || item.question_id)) return '等待你答复'
+  // #843: a merged PR on a closed issue is not delivery evidence on its
+  // own; the record stays 已关闭 unless an outcome says otherwise.
   return statusText(item.status) || '状态待确认'
+}
+
+// The waiting instance identity the Server binds this item's current hold
+// to: the verified result's wait identity, otherwise the live Lead
+// question ID. An empty string means no current wait identity, which is
+// distinct from an older server that ignores expected_wait_id entirely.
+export function itemWaitId(item?: Item): string {
+  return item?.result?.wait_id || item?.question_id || ''
+}
+
+// The concrete question the user is being asked, only when the Server
+// confirmed both the question text and that this is a real question. An
+// unclassified or failed result never invents a business question from
+// free-form detail text.
+export function currentQuestion(item?: Item): string {
+  if (!item || item.wait_kind) return ''
+  if (item.status !== 'needs_input' && (item.status !== 'running' || item.progress?.stage === '等待合入')) return ''
+  if (item.result?.kind !== 'needs_input') return ''
+  return item.result.question?.trim() || ''
+}
+
+function resultTitle(item: Item): string {
+  if (item.result?.kind === 'failed') return '执行失败'
+  if (item.result?.kind === 'no_changes') return '无需改动'
+  return ''
+}
+
+export function canResumeItem(item?: Item): boolean {
+  return !!item && !item.issue.closed && ['paused', 'needs_input'].includes(item.status)
+}
+
+export function issueNotice(item?: Item) {
+  if (!item) return null
+  const { status } = item
+  const question = currentQuestion(item)
+  const reason = item.result?.detail || item.detail
+  const resume = canResumeItem(item) ? '可在工单操作中选择恢复。' : ''
+  if (question) {
+    return {
+      question,
+      title: status === 'needs_input' ? '团队已交回工单' : 'Lead 有问题需要答复',
+      detail: reason === question ? '' : reason,
+      next: status === 'needs_input'
+        ? `答复后等待领取。${resume}`
+        : '答复将写入工单评论，并交给当前 Lead。',
+    }
+  }
+  if (status === 'blocked' && (item.wait_kind || item.waiting_for?.length)) {
+    const time = waitNextText(item)
+    return {
+      title: chatIssueStatus(item),
+      detail: item.detail || dependencyReason(item),
+      next: [time && `${waitNextLabel(item)} ${time}。`, '系统会在条件满足后继续，留言只记录在工单中。'].filter(Boolean).join(' '),
+    }
+  }
+  const result = resultTitle(item)
+  if (status === 'paused') {
+    return {
+      title: '工单已暂停',
+      detail: [
+        item.detail,
+        [result, reason !== item.detail && reason].filter(Boolean).join(' · '),
+      ].filter(Boolean).join(' '),
+      next: resume ? '留言不会恢复工单。选择恢复后，工单将重新进入执行流程。' : '',
+    }
+  }
+  if (status === 'needs_input') {
+    return {
+      title: result || '待人工确认',
+      detail: reason || '当前记录缺少具体说明。',
+      next: resume ? '可在工单操作中恢复，或提交说明并等待团队重新领取。' : '',
+    }
+  }
+  if (status === 'running' && item.question_id) {
+    return {
+      title: '等待事项待核对',
+      detail: '暂未读到具体问题。请刷新工单或查看讨论记录。',
+    }
+  }
+  if (result) return { title: result, detail: reason }
+  return null
 }
 
 // The Server binds a body decision to the current proposal's own ID, never

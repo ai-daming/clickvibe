@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
-import type { Message } from './api/types'
+import type { Item, Message } from './api/types'
 import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 
 const advance = (ms = 5_000) => act(() => vi.advanceTimersByTimeAsync(ms))
@@ -21,6 +21,7 @@ afterEach(() => {
 function setup(entry: 'bound' | 'direct') {
   const first = makeItem()
   const second = makeItem({ issue: { id: '43', title: '另一张工单', body: '' } })
+  const items: Item[] = [first, second]
   const bound = makeConv({ issue_id: '42', messages: [message('assistant', '建单前的沟通')] })
   const other = makeConv({ id: 'c2', issue_id: '43' })
   const messages = [message('lead', '正在评审')]
@@ -32,7 +33,7 @@ function setup(entry: 'bound' | 'direct') {
   let read = discussion
   vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
     if (path === '/api/projects') return jsonResponse(projectsResponse())
-    if (path === '/api/items?project=demo' || path === '/api/items') return jsonResponse({ items: [first, second] })
+    if (path === '/api/items?project=demo' || path === '/api/items') return jsonResponse({ items })
     if (path === '/api/conversations') return jsonResponse({ conversations: entry === 'bound' ? [bound, other] : [other] })
     if (path === '/api/conversations/c1') return jsonResponse(bound)
     if (path === '/api/conversations/c2') return jsonResponse(other)
@@ -51,7 +52,7 @@ function setup(entry: 'bound' | 'direct') {
     }
     throw new Error('unexpected fetch: ' + path)
   }))
-  return { discussion, messages, posts, intercept(next: typeof read) { read = next } }
+  return { discussion, items, messages, posts, intercept(next: typeof read) { read = next } }
 }
 
 async function open(entry: 'bound' | 'direct') {
@@ -77,6 +78,29 @@ async function send(text: string) {
 }
 
 describe.each(['bound', 'direct'] as const)('discussion refresh from %s entry', (entry) => {
+  it('retains a verified question only while list refreshes still identify the same wait', async () => {
+    const fixture = setup(entry)
+    const summary = (wait_id: string) => makeItem({ question_id: wait_id, result: { kind: 'needs_input', wait_id } })
+    fixture.items[0] = summary('first')
+    fixture.intercept(async () => jsonResponse({
+      messages: fixture.messages,
+      item: { ...summary('first'), result: { ...summary('first').result, question: '目标分支是什么？' } },
+    }))
+    await open(entry)
+    expect(chat().getByTestId('decision-waiting')).toHaveTextContent('目标分支是什么？')
+    fixture.intercept(async () => jsonResponse({ error: 'fixture read failed' }, 503))
+    await advance(30_000)
+    expect(screen.getByRole('alert')).toHaveTextContent('读取工单讨论失败')
+    expect(screen.getByRole('alert')).toHaveTextContent('当前显示最近一次读到的记录')
+    expect(chat().getByTestId('decision-waiting')).toHaveTextContent('目标分支是什么？')
+
+    fixture.items[0] = summary('second')
+    await advance(30_000)
+    expect(chat().queryByTestId('decision-waiting')).not.toBeInTheDocument()
+    expect(chat().getByTestId('decision-result')).toHaveTextContent('暂未读到具体问题')
+    expect(chat().queryByText('目标分支是什么？')).not.toBeInTheDocument()
+  })
+
   it('shows two successive Lead replies to comments sent from the open page', async () => {
     const fixture = setup(entry)
     await open(entry)
