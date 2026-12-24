@@ -103,7 +103,7 @@ type recSink struct {
 // its program-bound round, reviewer identity and guidance version, and the
 // published result carries the approving round's full contract.
 func TestFindingsCarryAcrossRoundsAndReviewers(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := reviewFlowFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/findings"
@@ -218,7 +218,7 @@ fi`, []string{
 // reviewer's findings, their basis, and what to re-check before approving.
 // The program continues the round numbering across claims.
 func TestUnresolvedFindingBlocksNextReviewer(t *testing.T) {
-	repo, bin, dir := parallelFixture(t)
+	repo, bin, dir := reviewFlowFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/next-claim"

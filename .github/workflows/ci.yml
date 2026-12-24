@@ -44,11 +44,9 @@ jobs:
           npm ci --no-fund --no-audit
           npm run test
           npm run build
-        # The fresh embed/dist must exist before the parallel Go checks
-        # start: they compile the //go:embed package, so rebuilding the
-        # frontend underneath them would race. build.sh therefore skips
-        # its own frontend rebuild in CI (CV_SKIP_WEB_BUILD=1) and embeds
-        # exactly what this step produced.
+        # The Go checks compile the //go:embed package with the fresh dist.
+        # build.sh skips its frontend rebuild in CI (CV_SKIP_WEB_BUILD=1)
+        # and embeds what this step produced.
       - name: Prepare Runner filesystem isolation
         run: |
           if [ ! -x /usr/bin/bwrap ]; then
@@ -56,23 +54,36 @@ jobs:
             sudo apt-get install -y --no-install-recommends bubblewrap
           fi
           /usr/bin/bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev -- /bin/true
-      - name: Vet, build, and test
+      - name: Check embedded issue contract
+        id: issue_contract
+        run: cmp ../docs/issue-contract.md internal/intake/issue-contract.md
+
+      # Keep the Server and Team package time budgets independent of other
+      # phases. Run each phase even when a previous check fails after setup.
+      - name: Vet and build
+        if: ${{ !cancelled() && steps.issue_contract.outcome == 'success' }}
+        env:
+          CV_SKIP_WEB_BUILD: '1'
+        run: |
+          go vet ./...
+          ./build.sh
+
+      - name: Test core packages with race detector
+        if: ${{ !cancelled() && steps.issue_contract.outcome == 'success' }}
         shell: bash
         run: |
-          status=0
+          go list ./cmd/... ./internal/... \
+            | grep -vE '/internal/host|/internal/(server|team)$' \
+            | xargs -r go test -race -timeout 240s
 
-          cmp ../docs/issue-contract.md internal/intake/issue-contract.md
+      - name: Test Server with race detector
+        if: ${{ !cancelled() && steps.issue_contract.outcome == 'success' }}
+        run: go test -race -timeout 240s ./internal/server
 
-          (CV_SKIP_WEB_BUILD=1 go vet ./... && CV_SKIP_WEB_BUILD=1 ./build.sh) &
-          vet_build_pid=$!
+      - name: Test Team with race detector
+        if: ${{ !cancelled() && steps.issue_contract.outcome == 'success' }}
+        run: go test -race -timeout 240s ./internal/team
 
-          (go list ./cmd/... ./internal/... | grep -v '/internal/host' | xargs go test -race -timeout 240s) &
-          core_tests_pid=$!
-
-          go test -timeout 240s ./internal/host/... ./integration &
-          host_integration_tests_pid=$!
-
-          wait "$vet_build_pid" || status=1
-          wait "$core_tests_pid" || status=1
-          wait "$host_integration_tests_pid" || status=1
-          exit "$status"
+      - name: Test Host and integration
+        if: ${{ !cancelled() && steps.issue_contract.outcome == 'success' }}
+        run: go test -timeout 240s ./internal/host/... ./integration
