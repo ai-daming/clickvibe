@@ -72,6 +72,7 @@ type Client struct {
 	progressExpected        string
 	progressFormat          string
 	progressClaimed         *p.JobProgress
+	progressSaved           *p.JobProgress // last confirmed uploaded progress snapshot
 	progressParallel        bool
 	snapMu                  sync.Mutex // serializes the tick sampler registration
 	teamSample              func() *p.TeamSnapshot
