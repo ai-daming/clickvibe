@@ -852,10 +852,13 @@ func (t *team) roundsFor(view []protocol.Review) []protocol.Review {
 // handoffRoundInHistory reports whether the review history already
 // represents the handoff's complete formal round (#878): a recorded
 // conclusion — an invitation or a reset never concludes — bound to the
-// same candidate, baseline, issue version, decision and conclusion body.
-// Only an exact match counts: a history that is absent, incomplete or
-// names another round keeps the handoff's full review, verified facts and
-// summary, so missing evidence is never rendered as already recorded.
+// same candidate, baseline, issue version, decision, conclusion body and
+// verified facts. Only an exact match counts: a history that is absent,
+// incomplete or names another round — including one that diverges on or
+// lacks the handoff's evidence — keeps the handoff's full review, verified
+// facts and summary, so missing evidence is never rendered as already
+// recorded. The handoff's delivery summary has no counterpart on a review
+// record at all, so it is always preserved beside the history pointer.
 func handoffRoundInHistory(rounds []protocol.Review, hand *protocol.Handoff) bool {
 	if hand == nil || hand.Decision == "" {
 		return false
@@ -866,7 +869,8 @@ func handoffRoundInHistory(rounds []protocol.Review, hand *protocol.Handoff) boo
 			continue
 		}
 		if r.Head == hand.Head && r.Base == hand.Base && r.Digest == hand.Digest &&
-			r.Decision == hand.Decision && r.Message == hand.Message {
+			r.Decision == hand.Decision && r.Message == hand.Message &&
+			r.Evidence == hand.Evidence {
 			return true
 		}
 	}
