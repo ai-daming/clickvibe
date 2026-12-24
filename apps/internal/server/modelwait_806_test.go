@@ -51,19 +51,18 @@ func TestModelRouteTimeoutAutoWaitAndContinue806(t *testing.T) {
 	if err != nil || it.Status != "blocked" || it.WaitKind != "model" || it.WaitNext == nil || !it.WaitNext.Equal(wantNext) {
 		t.Fatalf("the item exposes the automatic wait and next retry: %+v err=%v", it, err)
 	}
-	for _, want := range []string{"正在自动退避重试", "无需人工介入", "模型调用阶段，工作区路由发现超时"} {
+	for _, want := range []string{"正在自动退避重试", "无需人工介入", "模型服务暂时不可用", routeTimeout806} {
 		if !strings.Contains(it.Detail, want) {
 			t.Fatalf("the wait detail %q lacks %q", it.Detail, want)
 		}
 	}
-	for _, absent := range []string{routeTimeout806, "网络请求超时"} {
-		if strings.Contains(it.Detail, absent) {
-			t.Fatalf("the wait detail %q must carry the specific stage/cause, not %q", it.Detail, absent)
-		}
+	if strings.Contains(it.Detail, "网络请求超时") {
+		t.Fatalf("the wait detail %q must carry the specific stage/cause", it.Detail)
 	}
 	reply := it.Reply()
 	for _, want := range []string{
-		"模型调用阶段，工作区路由发现超时",
+		"模型服务暂时不可用",
+		routeTimeout806,
 		"无需人工介入",
 		wantNext.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00"),
 		"+08:00",
@@ -143,7 +142,8 @@ func TestModelRouteTimeoutExhaustionPauseKeepsCause806(t *testing.T) {
 				t.Fatalf("attempt %d item: %+v err=%v", attempt, it, err)
 			}
 			for _, shown := range []string{it.Detail, it.Reply()} {
-				if !strings.Contains(shown, "模型调用阶段，工作区路由发现超时") ||
+				if !strings.Contains(shown, "模型服务暂时不可用") ||
+					!strings.Contains(shown, routeTimeout806) ||
 					!strings.Contains(shown, "无需人工介入") {
 					t.Fatalf("attempt %d user-facing wait lacks the specific cause/no-action wording: %q", attempt, shown)
 				}
@@ -202,7 +202,7 @@ func TestModelRouteTimeoutExhaustionPauseKeepsCause806(t *testing.T) {
 
 func TestModelRouteTimeoutShortSummaryExhaustionNoStalePromise806(t *testing.T) {
 	t.Parallel()
-	s, _, pr, _ := setup(t, false)
+	s, host, pr, root := setup(t, false)
 	ctx := t.Context()
 	fixed := time.Date(2026, 12, 23, 7, 10, 0, 0, time.UTC)
 	s.now = func() time.Time { return fixed }
@@ -228,6 +228,17 @@ func TestModelRouteTimeoutShortSummaryExhaustionNoStalePromise806(t *testing.T) 
 			}
 			if fixed2 := d.Wait.Next; fixed2.Before(fixed) {
 				t.Fatalf("attempt %d wait scheduled in the past: %+v", attempt, d.Wait)
+			}
+			if attempt == 1 {
+				// Restart on a record that predates the optional wait facts.
+				s, err = New(root, []p.Project{pr}, map[string]p.Host{pr.Name: host}, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				s.now = func() time.Time { return fixed }
+				if before, err := s.Claim(ctx); err != nil || before.Claim != "" {
+					t.Fatalf("legacy wait was claimable before its saved retry: %+v, %v", before, err)
+				}
 			}
 			fixed = d.Wait.Next
 			continue
@@ -258,6 +269,12 @@ func TestModelRouteTimeoutShortSummaryExhaustionNoStalePromise806(t *testing.T) 
 		}
 		if still, err := s.Claim(ctx); err != nil || still.Claim != "" {
 			t.Fatalf("a human pause is not auto-claimed: %+v %v", still, err)
+		}
+		if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "resume"}); err != nil {
+			t.Fatal(err)
+		}
+		if job := waitClaim(t, s); job.Issue.ID != j.Issue.ID {
+			t.Fatalf("legacy wait resumed a different issue: %+v", job)
 		}
 	}
 }

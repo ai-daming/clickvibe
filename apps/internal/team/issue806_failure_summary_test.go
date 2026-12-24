@@ -75,15 +75,15 @@ func TestIssue806TransientRouteTimeoutAutoWaitsWithPhaseAndTailCause(t *testing.
 	if res.Status != "wait" {
 		t.Fatalf("route timeout must auto-wait: %+v", res)
 	}
-	for _, want := range []string{"phase model-call:", "workspace routing discovery timed out", "无需人工介入"} {
+	for _, want := range []string{"phase model-call:", "workspace routing discovery timed out"} {
 		if !strings.Contains(res.Summary, want) {
 			t.Fatalf("wait summary lost %q: %q", want, res.Summary)
 		}
 	}
-	// The Server persists the tail of the summary as the wait reason and
-	// later reuses it when the wait budget is exhausted; both the phase and
-	// the actual exit cause must survive that projection.
-	reason := protocol.DiagnosticTail(res.Summary)
+	if res.Wait == nil || res.Wait.Stage != protocol.WaitStageModelService {
+		t.Fatalf("model command wait must report its stage: %+v", res.Wait)
+	}
+	reason := res.Wait.Reason
 	for _, want := range []string{"phase model-call:", "workspace routing discovery timed out"} {
 		if !strings.Contains(reason, want) {
 			t.Fatalf("persisted wait reason lost %q: %q", want, reason)
@@ -94,8 +94,8 @@ func TestIssue806TransientRouteTimeoutAutoWaitsWithPhaseAndTailCause(t *testing.
 			t.Fatalf("wait summary must not carry echoed body or credentials (%q): %q", forbidden, res.Summary)
 		}
 	}
-	if strings.ContainsAny(reason, "\r\n") {
-		t.Fatalf("persisted wait reason must stay single-line: %q", reason)
+	if strings.ContainsAny(reason, "\r\n") || len([]rune(reason)) > 401 {
+		t.Fatalf("wait reason must stay bounded and single-line: %q", reason)
 	}
 	if !sink.hasEvent("wait", "phase model-call") || !sink.hasEvent("wait", "workspace routing discovery timed out") {
 		t.Fatalf("wait log must record the phase and actual cause: %v", sink.kinds())

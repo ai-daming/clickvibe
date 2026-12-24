@@ -36,6 +36,57 @@ func memberState(m *member, busy bool) string {
 	return "idle"
 }
 
+// memberStatusLocked is the shared state label for the Lead's round input
+// and cv_team (#871). It keeps memberState's live-session facts and adds
+// the worker result state from the same integrability check integration
+// uses: a current, unadopted result is returned and awaiting integration;
+// an adopted one is integrated. The caller holds t.mu.
+func (t *team) memberStatusLocked(id string) string {
+	m := t.members[id]
+	if m == nil {
+		return "idle"
+	}
+	if m.stopped || t.busy[id] || m.role != "worker" {
+		return memberState(m, t.busy[id])
+	}
+	if r := t.resultLocked(id); r != nil {
+		if r.adopted {
+			return "integrated"
+		}
+		return "returned, awaiting integration"
+	}
+	return "idle"
+}
+
+// returnedWorkerLinesLocked lists the current completed results the Lead has
+// not yet adopted, in roster order, from the same facts used by member
+// status. Continuation rounds and superseded delegations never appear. The
+// caller holds t.mu.
+func (t *team) returnedWorkerLinesLocked() []string {
+	var lines []string
+	for _, id := range t.order {
+		m := t.members[id]
+		if m == nil || m.role != "worker" || m.stopped || t.busy[id] {
+			continue
+		}
+		r := t.resultLocked(id)
+		if r == nil || r.adopted {
+			continue
+		}
+		var shas []string
+		for _, c := range r.commits {
+			shas = append(shas, short(c))
+		}
+		commits := strings.Join(shas, " ")
+		if commits == "" {
+			commits = "none"
+		}
+		lines = append(lines, fmt.Sprintf("worker %s (item %s, round %d, self-reported summary, commits %s, awaiting integration): %s",
+			id, r.item, r.deleg, commits, r.summary))
+	}
+	return lines
+}
+
 // openArtifact opens a regular file under dir/artifacts/<member>/<name>.
 // member must be a single path element and name a valid slash-relative
 // path. The artifacts directory and the member directory are resolved
@@ -99,10 +150,10 @@ func (t *team) queryTeam(id, artifact string, offset *int64) (string, error) {
 		t.mu.Unlock()
 		return "", fmt.Errorf("unknown member %q", id)
 	}
-	// memberState reads mem.stopped and mem.running, which the worker
-	// goroutines and the stop handler mutate under t.mu: keep it inside
-	// the critical section.
-	task, state := mem.task, memberState(mem, t.busy[id])
+	// memberStatusLocked reads mem.stopped, mem.running and the current
+	// result, which the worker goroutines and handlers mutate under t.mu:
+	// keep it inside the critical section.
+	task, state := mem.task, t.memberStatusLocked(id)
 	item, round := mem.item, mem.deleg
 	desc := mem.role
 	if mem.prof != nil {
@@ -110,9 +161,17 @@ func (t *team) queryTeam(id, artifact string, offset *int64) (string, error) {
 	}
 	progress := strings.Join(mem.progress, "\n")
 	var res *workResult
+	resultStatus := ""
 	if r := t.res[id]; r != nil {
 		cp := *r
 		res = &cp
+		if cur := t.resultLocked(id); cur == r {
+			if r.adopted {
+				resultStatus = "integrated"
+			} else {
+				resultStatus = "returned, awaiting integration"
+			}
+		}
 	}
 	t.mu.Unlock()
 
@@ -129,7 +188,11 @@ func (t *team) queryTeam(id, artifact string, offset *int64) (string, error) {
 	}
 	if res != nil {
 		if res.summary != "" {
-			lines = append(lines, fmt.Sprintf("last result (item %s, round %d): %s", res.item, res.deleg, res.summary))
+			status := ""
+			if resultStatus != "" {
+				status = ", " + resultStatus
+			}
+			lines = append(lines, fmt.Sprintf("last result (item %s, round %d%s): %s", res.item, res.deleg, status, res.summary))
 		}
 		if len(res.commits) > 0 {
 			lines = append(lines, "commits: "+strings.Join(res.commits, ", "))

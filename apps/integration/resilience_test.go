@@ -98,6 +98,20 @@ func resFindDecision(t *testing.T, pr p.Project, want func(string, resDecision) 
 	return "", resDecision{}
 }
 
+// resAssertNextOnce asserts the automatic wait carries a structured next
+// check time and that its absolute moment renders exactly once in the
+// user-facing reply — the schedule is stated once, never duplicated.
+func resAssertNextOnce(t *testing.T, it p.Item) {
+	t.Helper()
+	if it.WaitNext == nil || it.WaitNext.IsZero() {
+		t.Fatalf("the automatic wait must carry a structured next check time: %+v", it)
+	}
+	rendered := it.WaitNext.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00")
+	if n := strings.Count(it.Reply(), rendered); n != 1 {
+		t.Fatalf("the next check time must appear exactly once, got %d: %s", n, it.Reply())
+	}
+}
+
 // resShiftWaitNext moves only wait.next of one persisted decision record
 // into the past, in the test repository alone. The original JSON is spliced
 // at exactly the next value — no re-marshal, so every other field of the
@@ -205,11 +219,21 @@ echo 'I finished this turn.'
 	if e != nil || it.Status != "blocked" {
 		t.Fatalf("the rate-limited issue must read as an automatic wait: %+v %v", it, e)
 	}
-	for _, want := range []string{"正在自动退避重试", "第 1 次", "无需人工介入", "速率限制"} {
+	// The wait line states the scheduling promise (automatic backoff, first
+	// attempt, no human needed) plus the real facts: the interrupted stage
+	// and the raw provider cause — never the retired Runner-side Chinese
+	// classification, which the Server alone owns now (#870).
+	for _, want := range []string{"正在自动退避重试", "第 1 次", "无需人工介入", "模型调用阶段", "429 rate limit exceeded"} {
 		if !strings.Contains(it.Detail, want) {
 			t.Fatalf("the wait line must carry %q: %s", want, it.Detail)
 		}
 	}
+	for _, gone := range []string{"速率限制"} {
+		if strings.Contains(it.Detail, gone) {
+			t.Fatalf("the wait line must not resurrect the retired Runner classification %q: %s", gone, it.Detail)
+		}
+	}
+	resAssertNextOnce(t, it)
 	if it.Status == "paused" || it.Status == "approval" || it.Status == "needs_input" {
 		t.Fatalf("a rate limit must never manufacture a human to-do: %+v", it)
 	}
@@ -601,11 +625,20 @@ func TestResilienceRemoteReadTransient(t *testing.T) {
 	if e != nil || it.Status != "blocked" {
 		t.Fatalf("the failed read must read as an automatic wait: %+v %v", it, e)
 	}
-	for _, want := range []string{"正在自动退避重试", "第 1 次", "无需人工介入", "外部服务暂时不可用（服务端故障）"} {
+	// Same semantics as the rate-limit wait above: scheduling promise plus
+	// real facts — the read stage and the raw upstream cause — instead of
+	// the retired Runner-side Chinese classification (#870).
+	for _, want := range []string{"正在自动退避重试", "第 1 次", "无需人工介入", "项目状态读取阶段", "HTTP 503", "comments upstream temporarily unreachable"} {
 		if !strings.Contains(it.Detail, want) {
 			t.Fatalf("the wait line must carry %q: %s", want, it.Detail)
 		}
 	}
+	for _, gone := range []string{"服务端故障"} {
+		if strings.Contains(it.Detail, gone) {
+			t.Fatalf("the wait line must not resurrect the retired Runner classification %q: %s", gone, it.Detail)
+		}
+	}
+	resAssertNextOnce(t, it)
 	// The persisted wait keeps the original redacted upstream reason while
 	// the projected line above carries only the short Chinese summary.
 	_, d := resFindDecision(t, pr, func(_ string, d resDecision) bool { return d.Wait != nil })
