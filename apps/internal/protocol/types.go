@@ -570,6 +570,10 @@ type Result struct {
 	Spec           string    `json:"spec,omitempty"`
 	FeedbackDigest string    `json:"feedback_digest,omitempty"`
 	RetryAt        time.Time `json:"retry_at,omitempty"`
+	// Wait carries failure facts for status "wait". Legacy results omit it.
+	// Summary carries execution facts and recorded progress. RetryAt is a
+	// suggested retry time, with the actual schedule determined by the Server.
+	Wait *WaitFailure `json:"wait,omitempty"`
 	// IssueTitle and IssueBody carry the exact issue version this run's
 	// review judged, so the Server can verify the review's digest pairing
 	// instead of trusting it, and a returned round hands over the version
@@ -577,6 +581,19 @@ type Result struct {
 	// checked against the platform's current version.
 	IssueTitle string `json:"issue_title,omitempty"`
 	IssueBody  string `json:"issue_body,omitempty"`
+}
+
+type WaitStage string
+
+const (
+	WaitStageModelService     WaitStage = "model_service"
+	WaitStageProjectStateRead WaitStage = "project_state_read"
+)
+
+// WaitFailure describes the external failure that interrupted the run.
+type WaitFailure struct {
+	Stage  WaitStage `json:"stage"`
+	Reason string    `json:"reason"` // bounded, redacted cause, prepared with DiagnosticTail
 }
 
 const (
@@ -853,6 +870,9 @@ type Item struct {
 	Issue      Issue  `json:"issue"`
 	Status     string `json:"status"` // available,starting,running,blocked,needs_input,approval,closed,paused
 	Detail     string `json:"detail,omitempty"`
+	// WaitText carries the Server's complete, channel-ready automatic wait
+	// explanation. The Console uses Detail and WaitNext to show local time.
+	WaitText string `json:"-"`
 	// WaitKind names the automatic wait's interrupted step when the blocked
 	// status is a persisted auto-wait; "checks" renders a hosted-CI wait
 	// instead of a fault wording. Optional and backward compatible.

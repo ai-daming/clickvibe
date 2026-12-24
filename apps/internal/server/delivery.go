@@ -167,28 +167,18 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		if !l.ClaimedAt.IsZero() && finishedAt.Sub(l.ClaimedAt) >= stableRunResetWindow {
 			d.Wait = nil
 		}
-		// A real model command failed with a typed transient cause — a
-		// rate limit, a temporary quota, an outage. The backoff is
-		// persisted on the decision, the claim (the Runner's slot) is
-		// released, and no human to-do is manufactured: the item reads as
-		// an automatic wait with its reason, count and next retry, and the
-		// due claim re-runs the issue with the recorded facts. The reason
-		// keeps the summary's tail: the run's own cause line — where the
-		// real limit statement sits — is what survives the bound.
-		if e := s.armWaitUntil(ctx, pr, i, &d, "model", p.DiagnosticTail(r.Summary), proofUnknown, r.RetryAt, false, false); e != nil {
+		// Both Runner failure stages use the same re-claim schedule.
+		if e := s.armWaitUntil(ctx, pr, i, &d, "model", resultWaitFailure(r), proofUnknown, r.RetryAt, false, false); e != nil {
 			return e
 		}
-		// The handoff note of a live automatic wait must state the current
-		// admission, not the claim-time snapshot: the exclusion may have
-		// been added during the run (#793). A fresh read decides; a failed
-		// read stays unknown — never a confirmed exclusion, never a
-		// guaranteed recovery. The schedule the backoff armed stays
-		// untouched. An exhausted wait returned as a human pause keeps its
-		// own recovery wording: no automatic wait is left to annotate, and
-		// the extra admission read would overwrite the pause's reason with
-		// automatic-wait phrasing.
+		// The handoff describes current admission. Labels and native
+		// blockers can change while Runner owns the issue.
 		if autoWaiting(&d) {
-			if fresh, gerr := h.Get(ctx, i.ID); gerr != nil || !admits(pr, fresh) {
+			fresh, gerr := h.Get(ctx, i.ID)
+			if gerr == nil && admits(pr, fresh) {
+				fresh.OpenBlockers, gerr = s.openBlockers(ctx, pr, fresh)
+			}
+			if gerr != nil || !admits(pr, fresh) || len(fresh.OpenBlockers) != 0 {
 				if e := s.annotateWaitEligibility(ctx, pr, i, &d, fresh, gerr); e != nil {
 					return e
 				}
