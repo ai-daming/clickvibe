@@ -2416,10 +2416,24 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 	}
 	b.WriteString(reclaim)
 	if hand != nil && (m.role == "lead" || m.role == "reviewer") {
-		fmt.Fprintf(&b, "\n# Previous round\n\nA prior delivery round returned to the Lead. Judge for yourself what has since been invalidated and what still applies; this record never restores an expired approval.\nReason: %s\nIssue version then (%s): %s\n%s\nCandidate: %s (merged: %v)\nBaseline: %s\nReview: %s: %s\nVerified facts: %s\nRound summary: %s\n",
-			hand.Reason, hand.Digest, hand.Title, hand.Body, hand.Head, hand.Merged, hand.Base, hand.Decision, hand.Message, hand.Evidence, hand.Summary)
+		fmt.Fprintf(&b, "\n# Previous round\n\nA prior delivery round returned to the Lead. Judge for yourself what has since been invalidated and what still applies; this record never restores an expired approval.\nReason: %s\nIssue version then (%s): %s\n%s\nCandidate: %s (merged: %v)\nBaseline: %s\n",
+			hand.Reason, hand.Digest, hand.Title, hand.Body, hand.Head, hand.Merged, hand.Base)
+		// The returned round's conclusion joins the review history (#878):
+		// when that complete formal round is already represented there, the
+		// handoff restates only what the history does not carry — why the
+		// round returned, the exact issue version it was judged against, the
+		// reviewed candidate and baseline, and the machine evidence bound to
+		// that candidate. A history that is missing or does not name this
+		// exact round keeps the full review, verified facts and round
+		// summary, so missing evidence is never rendered as verified.
+		if handoffRoundInHistory(t.roundsFor(view), hand) {
+			fmt.Fprintf(&b, "Review, verified facts and round summary: the review history below carries them as the round judged on candidate %s at issue version %s.\n", short(hand.Head), short(hand.Digest))
+		} else {
+			fmt.Fprintf(&b, "Review: %s: %s\nVerified facts: %s\nRound summary: %s\n",
+				hand.Decision, hand.Message, hand.Evidence, hand.Summary)
+		}
 		if hand.Queue != nil {
-			fmt.Fprintf(&b, "\nMachine re-verification: the reviewed candidate %s on baseline %s was mechanically synthesized as %s on baseline %s; the verified facts above describe the synthesis, not the reviewed commit, and imply no review or approval of it.\n",
+			fmt.Fprintf(&b, "\nMachine re-verification: the reviewed candidate %s on baseline %s was mechanically synthesized as %s on baseline %s; the round's verified facts describe the synthesis, not the reviewed commit, and imply no review or approval of it.\n",
 				hand.Queue.Origin, hand.Queue.OriginBase, hand.Queue.Synth, hand.Queue.SynthBase)
 		}
 		// The hosted-CI failure diagnosis is machine evidence bound to its

@@ -825,12 +825,7 @@ func renderKind(kind string) string {
 // how to re-check them. A reviewer session passes its own invitation-time
 // snapshot; a nil view reads the live history (the Lead's view).
 func (t *team) reviewHistory(view []protocol.Review) string {
-	rounds := view
-	if rounds == nil {
-		t.mu.Lock()
-		rounds = append([]protocol.Review(nil), t.rounds...)
-		t.mu.Unlock()
-	}
+	rounds := t.roundsFor(view)
 	if len(rounds) == 0 {
 		return ""
 	}
@@ -841,6 +836,41 @@ func (t *team) reviewHistory(view []protocol.Review) string {
 		b.WriteString("\n")
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// roundsFor resolves a reviewer session's invitation-time snapshot, or a
+// copy of the live history when the caller passes no view.
+func (t *team) roundsFor(view []protocol.Review) []protocol.Review {
+	if view != nil {
+		return view
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]protocol.Review(nil), t.rounds...)
+}
+
+// handoffRoundInHistory reports whether the review history already
+// represents the handoff's complete formal round (#878): a recorded
+// conclusion — an invitation or a reset never concludes — bound to the
+// same candidate, baseline, issue version, decision and conclusion body.
+// Only an exact match counts: a history that is absent, incomplete or
+// names another round keeps the handoff's full review, verified facts and
+// summary, so missing evidence is never rendered as already recorded.
+func handoffRoundInHistory(rounds []protocol.Review, hand *protocol.Handoff) bool {
+	if hand == nil || hand.Decision == "" {
+		return false
+	}
+	for _, r := range rounds {
+		switch r.Decision {
+		case protocol.DecisionInvite, protocol.DecisionReset:
+			continue
+		}
+		if r.Head == hand.Head && r.Base == hand.Base && r.Digest == hand.Digest &&
+			r.Decision == hand.Decision && r.Message == hand.Message {
+			return true
+		}
+	}
+	return false
 }
 
 // previousFindings renders the tracked findings for the Reviewer: each
@@ -855,12 +885,7 @@ func (t *team) reviewHistory(view []protocol.Review) string {
 // passes none. A reviewer session passes its own invitation-time
 // snapshot; a nil view reads the live history.
 func (t *team) previousFindings(view []protocol.Review, cand string) string {
-	rounds := view
-	if rounds == nil {
-		t.mu.Lock()
-		rounds = append([]protocol.Review(nil), t.rounds...)
-		t.mu.Unlock()
-	}
+	rounds := t.roundsFor(view)
 	formal := protocol.ReplayFindings(protocol.Gating(rounds))
 	all := protocol.ReplayFindings(rounds)
 	var b strings.Builder
