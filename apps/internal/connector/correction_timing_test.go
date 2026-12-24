@@ -21,7 +21,8 @@ func correctionScript() []string {
 	return []string{"/bin/sh", "-c", `cat > prompt.txt
 case $(cat prompt.txt) in
   *改成手动扩容*) echo "已按更正后的说法继续讨论，暂不建单。";;
-  *) curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_draft","arguments":'"$1"'}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
+  *) curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_prepare_issue","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 22
+     curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_draft","arguments":'"$1"'}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
      echo 草稿已交给你确认。;;
 esac`, "draft", testDraftJSON}
 }

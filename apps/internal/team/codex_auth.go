@@ -3,7 +3,9 @@ package team
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,7 +39,7 @@ var (
 )
 
 func isCodexCLI(argv []string) bool {
-	return len(argv) > 0 && filepath.Base(argv[0]) == "codex"
+	return nativeCLIFor(argv) == nativeCLICodex
 }
 
 func codexHostDir() (string, error) {
@@ -416,12 +418,38 @@ func refreshCodexOAuthDoc(ctx context.Context, doc *codexAuthDoc, now time.Time)
 	return buf.Bytes(), nil
 }
 
+// stateAuthDigest is the content digest used as the rotation baseline of a
+// freshly prepared private state auth.json.
+func stateAuthDigest(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// readPrivateStateAuth reads a private state auth.json without following a
+// final reparse point and within the auth.json size cap. The private state
+// directory is written by the CLI process, so its content is untrusted.
+func readPrivateStateAuth(path string) ([]byte, error) {
+	f, err := openReadNoFollow(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, codexAuthMaxBytes+1))
+}
+
 // syncBackCodexOAuth checks whether a sandboxed codex run replaced the
 // temporary stateDir/auth.json symlink with a regular file (indicating codex
 // rotated its OAuth tokens mid-session). If the new file is valid and newer
 // than the host auth.json, it atomically syncs it back under the shared flock
 // before the temporary directory is removed.
-func syncBackCodexOAuth(argv []string, stateDir, fallbackLockDir string) string {
+//
+// createdDigest is the content digest of the state auth.json as installed by
+// privateCLI, captured before the model ran ("" when the platform cannot
+// capture one). Only state content that changed during the run is considered
+// a rotation: an untouched copy never syncs back, no matter what happened to
+// the host input meanwhile. On Unix the symlink check below already reports
+// the untouched case, so the digest only gates the Windows copies.
+func syncBackCodexOAuth(argv []string, stateDir, fallbackLockDir, createdDigest string) string {
 	if stateDir == "" || !isCodexCLI(argv) {
 		return ""
 	}
@@ -435,8 +463,14 @@ func syncBackCodexOAuth(argv []string, stateDir, fallbackLockDir string) string 
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return ""
 	}
-	stateData, err := os.ReadFile(stateAuth)
+	stateData, err := readPrivateStateAuth(stateAuth)
 	if err != nil {
+		return ""
+	}
+	// An unchanged state copy says nothing was rotated in this run, even
+	// when the host input has since been deleted, corrupted or switched to
+	// another account: writing it back would resurrect stale credentials.
+	if createdDigest != "" && stateAuthDigest(stateData) == createdDigest {
 		return ""
 	}
 	stateDoc, err := parseCodexAuthDoc(stateData)

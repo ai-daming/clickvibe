@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 	"time"
 )
@@ -62,20 +63,27 @@ func (t *team) syncBaseline(ctx context.Context, m *member) (string, error) {
 
 // importBaselineCommits streams the missing baseline objects one-way from
 // the trusted project repository into the worker's private clone — the
-// mirror image of importPrivateCommits — so the sandboxed merge can run
+// mirror image of importPrivateCommits — so the isolated merge can run
 // without the clone ever holding a writable remote. from is the member's
-// current synced baseline, into the team baseline to import.
+// current synced baseline, into the team baseline to import. The trusted
+// pack side stays a plain repository operation; the private index-pack side
+// runs through the unified sandbox boundary.
 func importBaselineCommits(ctx context.Context, repo, wt, from, into string) error {
+	return isolatedCommand(sandboxCommand).importBaselineCommits(ctx, repo, wt, from, into)
+}
+
+func (build isolatedCommand) importBaselineCommits(ctx context.Context, repo, wt, from, into string) error {
 	if !fullGitSHA(from) || !fullGitSHA(into) {
 		return fmt.Errorf("baseline import: invalid full commit SHA")
 	}
-	indexArgv, err := privateGitArgv([]string{"index-pack", "--stdin", "--strict"}, wt)
-	if err != nil {
-		return fmt.Errorf("index-pack argv: %s", redactSecrets(oneLine(err.Error())))
-	}
-	// pack-objects runs in the trusted repository; index-pack runs sandboxed
-	// inside the private clone, reading no private repository configuration.
-	if err := pipePack(ctx, []string{"git", "-C", repo, "pack-objects", "--stdout", "--revs"}, repo, into+"\n^"+from+"\n", indexArgv, wt); err != nil {
+	if err := pipePack(ctx,
+		func(ctx context.Context) (*exec.Cmd, func() error, error) {
+			return trustedGitCommand(ctx, []string{"git", "-C", repo, "pack-objects", "--stdout", "--revs"}, repo)
+		},
+		func(ctx context.Context) (*exec.Cmd, func() error, error) {
+			return build.gitCommand(ctx, []string{"index-pack", "--stdin", "--strict"}, wt)
+		},
+		into+"\n^"+from+"\n"); err != nil {
 		return fmt.Errorf("baseline import: %v", err)
 	}
 	return nil
@@ -163,9 +171,16 @@ func mergeBaseline(ctx context.Context, wt, into string) error {
 	// --ff and --commit pin the merge against private merge.ff=only or
 	// --no-commit style configuration that would refuse or leave an
 	// uncommitted merge behind; --no-overwrite-ignore is defense in depth
-	// for untracked files.
+	// for untracked files. A successful merge materialized the new baseline
+	// into the member's worktree, so the materialization must still
+	// represent the merged commit exactly before the member builds on it
+	// (Windows checkout fidelity, #904 C); the check runs inside the same
+	// isolated boundary and reads nothing on the host but file attributes.
 	_, merr := privateGit(ctx, wt, "", "-c", "user.name=clickvibe", "-c", "user.email=clickvibe@local", "-c", "merge.autostash=false", "merge", "--no-edit", "--ff", "--commit", "--no-overwrite-ignore", into)
 	if merr == nil {
+		if verr := verifyPrivateCheckout(ctx, wt); verr != nil {
+			return fmt.Errorf("cv_sync: %v", verr)
+		}
 		return nil
 	}
 	return resolveMergeFailure(ctx, wt, into, merr)

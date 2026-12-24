@@ -30,6 +30,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 const (
@@ -127,11 +129,12 @@ type nativeCapturePlan struct {
 }
 
 // nativeCLIFor returns the supported CLI base name of argv[0], or "".
+// The identity follows protocol.CommandName: the exact basename elsewhere,
+// and on Windows the actual executable form — case-insensitive with the
+// .exe and .cmd entry suffixes ignored. It never replaces the configured
+// path or any authorization judgment.
 func nativeCLIFor(argv []string) string {
-	if len(argv) == 0 {
-		return ""
-	}
-	switch name := filepath.Base(argv[0]); name {
+	switch name := protocol.CommandName(argv); name {
 	case nativeCLICodex, nativeCLIClaude, nativeCLIPi:
 		return name
 	}

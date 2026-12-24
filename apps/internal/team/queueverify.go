@@ -111,6 +111,12 @@ func QueueVerify(ctx context.Context, job protocol.Job, models protocol.Models, 
 	if err != nil {
 		return protocol.Result{}, err
 	}
+	// The synthesized commit materialized the merge into this copy; the
+	// checks below run on its worktree, so the materialization must still
+	// represent the synthesis exactly (Windows checkout fidelity, #904 C).
+	if err := verifyPrivateCheckout(ctx, wt); err != nil {
+		return protocol.Result{}, fmt.Errorf("queue verify: %v", err)
+	}
 	// The synthesis must carry exactly the reviewed patch: the tree delta
 	// from the candidate baseline to the candidate must equal the delta
 	// from the dispatch baseline to the synthesis. A clean git merge that

@@ -36,3 +36,13 @@ func configureProcessGroup(cmd *exec.Cmd) {
 // envKey returns the environment name used for comparisons. Unix environment
 // names are case-sensitive, so the exact name is kept.
 func envKey(k string) string { return k }
+
+// diagArgvOf names the argv a launch's diagnostics cite. A constructed
+// isolated command carries the sandbox wrapper in cmd.Args, and every
+// bounded cause keeps the original wrapper label.
+func diagArgvOf(cmd *exec.Cmd, argv []string) []string {
+	if len(cmd.Args) > 0 {
+		return cmd.Args
+	}
+	return argv
+}
