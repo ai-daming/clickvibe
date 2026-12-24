@@ -470,3 +470,118 @@ func TestBoardDisabled(t *testing.T) {
 		t.Fatal("disabled board must fail posts")
 	}
 }
+
+func TestBoardReadByIDAndVisibility(t *testing.T) {
+	t.Parallel()
+	e := boardEnvFor(t)
+	jd := claimFor(t, e, "demo")
+	jb := claimFor(t, e, "beta")
+	betaPost := boardPost(t, e, jb.Claim, "api", "worker", "b1", "beta secret body")
+	longText := "full demo body " + strings.Repeat("字", 150)
+	demoPost := boardPost(t, e, jd.Claim, "api", "worker", "d1", longText, betaPost.ID)
+	observeTeamSnapshot(t, e, jd.Claim, teamSnapshotWith(
+		p.MemberSnapshot{ID: "api", Role: "worker", State: "running"},
+		p.MemberSnapshot{ID: "cap", Role: "lead", State: "running"},
+	))
+
+	// Exact ID read returns the full post with quotes and previews, no cursor, and no private identity marker.
+	got := boardRead(t, e, jd.Claim, "api", "worker", "", &p.BoardFilter{ID: demoPost.ID, Limit: 20})
+	if len(got) != 1 || got[0].ID != demoPost.ID || got[0].Text != longText || got[0].NextBefore != "" {
+		t.Fatalf("read by id mismatch: %+v", got)
+	}
+	if got[0].AuthorDisplay != "小明" || len(got[0].Quotes) != 1 || got[0].Quotes[0] != betaPost.ID || len(got[0].QuotePreviews) != 1 || got[0].QuotePreviews[0].Excerpt != "beta secret body" {
+		t.Fatalf("read by id quote fields mismatch: %+v", got[0])
+	}
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), jd.Claim) || strings.Contains(string(raw), "identity") {
+		t.Fatalf("claim or identity leaked: %s", raw)
+	}
+
+	// Reading by ID records a board_reads fact with filter.id and the served post ID.
+	reads := archivedBoardReads(t, e.root)
+	if len(reads) != 1 || reads[0].Filter == nil || reads[0].Filter.ID != demoPost.ID || len(reads[0].PostIDs) != 1 || reads[0].PostIDs[0] != demoPost.ID {
+		t.Fatalf("board read record mismatch: %+v", reads)
+	}
+	if reads[0].Agent != "api" || reads[0].Role != "worker" || reads[0].Project != "demo" {
+		t.Fatalf("board read identity mismatch: %+v", reads[0])
+	}
+
+	// Cross-project visible post can also be read by exact ID; mine=false is accepted.
+	cross := boardRead(t, e, jd.Claim, "api", "worker", "", &p.BoardFilter{ID: betaPost.ID, Mine: false})
+	if len(cross) != 1 || cross[0].ID != betaPost.ID || cross[0].Text != "beta secret body" {
+		t.Fatalf("cross-project read by id mismatch: %+v", cross)
+	}
+	if n := len(archivedBoardReads(t, e.root)); n != 2 {
+		t.Fatalf("expected 2 read records, got %d", n)
+	}
+
+	// Prefix of a valid ID, missing ID, malformed IDs, and conflicting filters all fail without recording reads.
+	var missingErr error
+	if _, missingErr = e.s.Board(t.Context(), jd.Claim, p.BoardRequest{Op: "read", Agent: "api", Role: "worker", Filter: &p.BoardFilter{ID: "does-not-exist"}}); missingErr == nil || missingErr.Error() != "unknown board post" {
+		t.Fatalf("missing id error: %v", missingErr)
+	}
+	if _, err := e.s.Board(t.Context(), jd.Claim, p.BoardRequest{Op: "read", Agent: "api", Role: "worker", Filter: &p.BoardFilter{ID: demoPost.ID[:8]}}); err == nil || err.Error() != "unknown board post" {
+		t.Fatalf("prefix must not match: %v", err)
+	}
+	for _, bad := range []string{"   ", "bad id", "bad\nid", "bad\x00id", strings.Repeat("a", p.BoardMaxIDLen+1)} {
+		if _, err := e.s.Board(t.Context(), jd.Claim, p.BoardRequest{Op: "read", Agent: "api", Role: "worker", Filter: &p.BoardFilter{ID: bad}}); err == nil || err.Error() != "invalid board post id" {
+			t.Fatalf("expected invalid board post id for %q, got %v", bad, err)
+		}
+	}
+	for _, req := range []p.BoardRequest{
+		{Op: "read", Agent: "api", Role: "worker", Query: "demo", Filter: &p.BoardFilter{ID: demoPost.ID}},
+		{Op: "read", Agent: "api", Role: "worker", Filter: &p.BoardFilter{ID: demoPost.ID, Project: "demo"}},
+		{Op: "read", Agent: "api", Role: "worker", Filter: &p.BoardFilter{ID: demoPost.ID, Issue: jd.Issue.ID}},
+		{Op: "read", Agent: "api", Role: "worker", Filter: &p.BoardFilter{ID: demoPost.ID, Before: betaPost.ID}},
+		{Op: "read", Agent: "api", Role: "worker", Filter: &p.BoardFilter{ID: demoPost.ID, Mine: true}},
+		{Op: "read", Agent: "cap", Role: "lead", Filter: &p.BoardFilter{ID: demoPost.ID, Worker: "backend"}},
+	} {
+		if _, err := e.s.Board(t.Context(), jd.Claim, req); err == nil || err.Error() != "id filter cannot be combined with other filters" {
+			t.Fatalf("expected conflict error for %+v, got %v", req, err)
+		}
+	}
+	if _, err := e.s.Board(t.Context(), jd.Claim, p.BoardRequest{Op: "read", Agent: "api", Role: "worker", Filter: &p.BoardFilter{ID: demoPost.ID, Limit: -1}}); err == nil || err.Error() != "invalid board limit" {
+		t.Fatalf("expected invalid board limit, got %v", err)
+	}
+	// Unbound/forged member cannot read by ID.
+	if _, err := e.s.Board(t.Context(), jd.Claim, p.BoardRequest{Op: "read", Agent: "ghost", Role: "worker", Filter: &p.BoardFilter{ID: demoPost.ID}}); err == nil || err.Error() != "unknown board member" {
+		t.Fatalf("expected unknown board member, got %v", err)
+	}
+	if n := len(archivedBoardReads(t, e.root)); n != 2 {
+		t.Fatalf("failed id reads must record nothing: %d", n)
+	}
+
+	// Remove beta from hosted projects: betaPost becomes invisible with the same error as a missing ID,
+	// demoPost stays readable with its quote to betaPost stripped, and disabled board still rejects ID reads.
+	s2, err := New(e.root, []p.Project{e.demo}, map[string]p.Host{"demo": e.fd}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s = s2
+	observeTeamSnapshot(t, e, jd.Claim, teamSnapshotWith(p.MemberSnapshot{ID: "api", Role: "worker", State: "running"}))
+	if _, err := s2.Board(t.Context(), jd.Claim, p.BoardRequest{Op: "read", Agent: "api", Role: "worker", Filter: &p.BoardFilter{ID: betaPost.ID}}); err == nil || err.Error() != missingErr.Error() || strings.Contains(err.Error(), "beta") {
+		t.Fatalf("unhosted id must match missing id error without leaking content: %v", err)
+	}
+	if n := len(archivedBoardReads(t, e.root)); n != 2 {
+		t.Fatalf("invisible id read must record nothing: %d", n)
+	}
+	surviving := boardRead(t, e, jd.Claim, "api", "worker", "", &p.BoardFilter{ID: demoPost.ID})
+	if len(surviving) != 1 || surviving[0].Text != longText || len(surviving[0].Quotes) != 0 || len(surviving[0].QuotePreviews) != 0 {
+		t.Fatalf("visible post with removed-project quote: %+v", surviving)
+	}
+	// Normal reads keep working after failed ID reads.
+	if list := boardRead(t, e, jd.Claim, "api", "worker", "", nil); len(list) != 1 || list[0].ID != demoPost.ID {
+		t.Fatalf("normal list after id reads: %+v", list)
+	}
+	// Disabled board still gates reads by ID.
+	sOff, err := New(e.root, []p.Project{e.demo}, map[string]p.Host{"demo": e.fd}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sOff.Board(t.Context(), jd.Claim, p.BoardRequest{Op: "read", Agent: "api", Role: "worker", Filter: &p.BoardFilter{ID: demoPost.ID}}); err == nil || !strings.Contains(err.Error(), "board disabled") {
+		t.Fatalf("disabled board must fail id read: %v", err)
+	}
+}

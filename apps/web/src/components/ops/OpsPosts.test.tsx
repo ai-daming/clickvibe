@@ -1091,4 +1091,30 @@ describe('OpsPosts', () => {
     expect(cards[1].textContent).toContain('[未闭合链接')
     expect(screen.queryByRole('alert')).toBeNull()
   })
+
+  it('displays each post ID clearly in the card header without affecting poster body or metadata', async () => {
+    const longId = 'a1b2c3d4'.repeat(8)
+    vi.stubGlobal(
+      'fetch',
+      routeByPath({
+        '/api/posts': {
+          posts: [
+            makePost({ id: longId, text: '第一条正文' }),
+            makePost({ id: 'short-id-2', text: '第二条正文', author_display: '另一位' }),
+          ],
+        } satisfies PostsResponse,
+        '/api/board-reads': { reads: [] },
+      }),
+    )
+    render(<OpsPosts {...props()} />)
+
+    const firstId = await screen.findByText(longId)
+    expect(firstId.tagName).toBe('CODE')
+    expect(firstId.className).toContain('break-all')
+    expect(firstId.className).toContain('select-all')
+    expect(screen.getByText('short-id-2').tagName).toBe('CODE')
+    expect(screen.getByTestId(`poster-body-${longId}`).textContent).not.toContain(longId)
+    expect(screen.getByText('运维助手')).toBeVisible()
+    expect(screen.getByText('另一位')).toBeVisible()
+  })
 })
