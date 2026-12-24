@@ -103,10 +103,16 @@ func TestBoardMCPSchemaPermissionsAndMapping(t *testing.T) {
 	if _, ok := wp["worker"]; ok {
 		t.Fatal("only the lead schema may offer the worker filter")
 	}
-	for _, k := range []string{"query", "project", "issue", "before", "mine", "limit"} {
+	for _, k := range []string{"id", "query", "project", "issue", "before", "mine", "limit"} {
 		if _, ok := wp[k]; !ok {
 			t.Fatal("missing cv_board_read parameter", k)
 		}
+	}
+	if !strings.Contains(string(wp["id"]), `"string"`) {
+		t.Fatal("id must be string", string(wp["id"]))
+	}
+	if postProps := boardProperties(t, worker, "cv_board_post"); postProps == nil || postProps["id"] != nil {
+		t.Fatal("cv_board_post must not advertise id", postProps)
 	}
 	if !strings.Contains(string(wp["mine"]), `"boolean"`) {
 		t.Fatal("mine must be boolean", string(wp["mine"]))
@@ -120,9 +126,13 @@ func TestBoardMCPSchemaPermissionsAndMapping(t *testing.T) {
 	}
 	for _, role := range []string{"dev", "rev"} {
 		_, sess := boardSession(t, sink, role)
-		if props := boardProperties(t, sess, "cv_board_read"); props == nil || props["worker"] != nil {
-			t.Fatal(role, "must not select a worker filter")
+		props := boardProperties(t, sess, "cv_board_read")
+		if props == nil || props["worker"] != nil || props["id"] == nil {
+			t.Fatal(role, "must offer id and must not select a worker filter")
 		}
+	}
+	if props := boardProperties(t, lead, "cv_board_read"); props == nil || props["id"] == nil {
+		t.Fatal("lead must offer id filter")
 	}
 	var ws struct {
 		Type string   `json:"type"`
@@ -160,6 +170,17 @@ func TestBoardMCPSchemaPermissionsAndMapping(t *testing.T) {
 		{worker, "cv_board_read", `{"agent":"lead","role":"lead","query":"x"}`, "identity is never a model argument"},
 		{worker, "cv_board_read", `{"worker":"go-dev"}`, "workers cannot select the filter"},
 		{worker, "cv_board_post", `{}`, "post without message"},
+		{worker, "cv_board_post", `{"id":"p1","message":"x"}`, "post does not accept id"},
+		{worker, "cv_board_read", `{"id":"   "}`, "whitespace-only id"},
+		{worker, "cv_board_read", `{"id":"p1 p2"}`, "id containing space"},
+		{worker, "cv_board_read", `{"id":"p1\np2"}`, "id containing newline"},
+		{worker, "cv_board_read", fmt.Sprintf(`{"id":%q}`, strings.Repeat("a", p.BoardMaxIDLen+1)), "id exceeding max length"},
+		{worker, "cv_board_read", `{"id":"p1","query":"hello"}`, "id is exclusive with query"},
+		{worker, "cv_board_read", `{"id":"p1","project":"alpha"}`, "id is exclusive with project"},
+		{worker, "cv_board_read", `{"id":"p1","issue":"1"}`, "id is exclusive with issue"},
+		{worker, "cv_board_read", `{"id":"p1","before":"cur"}`, "id is exclusive with before"},
+		{worker, "cv_board_read", `{"id":"p1","mine":true}`, "id is exclusive with mine"},
+		{lead, "cv_board_read", `{"id":"p1","worker":"go-dev"}`, "id is exclusive with worker"},
 		{lead, "cv_board_read", `{"limit":0}`, "limit below the schema bound"},
 		{lead, "cv_board_read", `{"limit":101}`, "limit above the schema bound"},
 		{lead, "cv_board_read", `{"worker":"go-dev","mine":true}`, "worker is exclusive with mine"},
@@ -188,6 +209,8 @@ func TestBoardMCPSchemaPermissionsAndMapping(t *testing.T) {
 		{lsess, "cv_board_read", `{"worker":"legacy-2019"}`}, // historical profile, project omitted
 		{lsess, "cv_board_read", `{"worker":"go-dev","project":"alpha","limit":100}`},
 		{lsess, "cv_board_read", `{"worker":"x","mine":false}`},
+		{wsess, "cv_board_read", `{"id":"post-123"}`},
+		{wsess, "cv_board_read", `{"id":"post-123","limit":1,"mine":false}`},
 		{wsess, "cv_board_read", `{"query":"hello","limit":5}`},
 		{wsess, "cv_board_read", `{}`},
 		{wsess, "cv_board_post", `{"message":"note","quotes":["p1","p2"]}`},
@@ -196,7 +219,7 @@ func TestBoardMCPSchemaPermissionsAndMapping(t *testing.T) {
 			t.Fatal("valid call rejected", tc.name, tc.args, res)
 		}
 	}
-	if len(reqs) != 6 {
+	if len(reqs) != 8 {
 		t.Fatal("unexpected board requests", len(reqs))
 	}
 	check := func(i int, op, agent, role string) p.BoardRequest {
@@ -216,18 +239,24 @@ func TestBoardMCPSchemaPermissionsAndMapping(t *testing.T) {
 	if r := check(2, "read", "lead", "lead"); r.Filter.Worker != "x" || r.Filter.Mine {
 		t.Fatal("mine=false must be accepted with worker", r.Filter)
 	}
-	if r := check(3, "read", "dev", "worker"); r.Query != "hello" || r.Filter == nil || r.Filter.Limit != 5 {
+	if r := check(3, "read", "dev", "worker"); r.Filter == nil || r.Filter.ID != "post-123" || r.ID == r.Filter.ID || r.Filter.Limit != 20 {
+		t.Fatal("id filter not mapped separately from request id", r)
+	}
+	if r := check(4, "read", "dev", "worker"); r.Filter == nil || r.Filter.ID != "post-123" || r.Filter.Limit != 1 || r.Filter.Mine {
+		t.Fatal("id filter with limit/mine=false not mapped", r.Filter)
+	}
+	if r := check(5, "read", "dev", "worker"); r.Query != "hello" || r.Filter == nil || r.Filter.Limit != 5 {
 		t.Fatal("query/limit not mapped", r)
 	}
-	if r := check(4, "read", "dev", "worker"); r.Filter == nil || r.Filter.Limit != 20 || r.Query != "" {
+	if r := check(6, "read", "dev", "worker"); r.Filter == nil || r.Filter.Limit != 20 || r.Query != "" {
 		t.Fatal("default limit must be 20", r.Filter)
 	}
-	if r := check(5, "post", "dev", "worker"); r.Text != "note" || !slices.Equal(r.Quotes, []string{"p1", "p2"}) || r.Filter != nil {
+	if r := check(7, "post", "dev", "worker"); r.Text != "note" || !slices.Equal(r.Quotes, []string{"p1", "p2"}) || r.Filter != nil {
 		t.Fatal("message/quotes not mapped", r)
 	}
 	// The request context stays in the member's history, like every other tool.
 	hist := strings.Join(wsess.me.hist, "\n")
-	if !strings.Contains(hist, "cv_board_read request — hello") || !strings.Contains(hist, "cv_board_post request — note") || !strings.Contains(hist, "p1, p2") {
+	if !strings.Contains(hist, "cv_board_read request — post-123") || !strings.Contains(hist, "cv_board_read request — hello") || !strings.Contains(hist, "cv_board_post request — note") || !strings.Contains(hist, "p1, p2") {
 		t.Fatal("board requests must be remembered", hist)
 	}
 }
@@ -294,6 +323,41 @@ func TestBoardMCPReadPostQuotesAndPaging(t *testing.T) {
 	}
 	if !strings.Contains(text, `"id":"p3"`) || strings.Contains(text, `"id":"p1"`) {
 		t.Fatal("unexpected page content", text)
+	}
+
+	// Reading by ID returns the single matching post with full public fields and no cursor.
+	sink.onBoard = func(r p.BoardRequest) ([]p.Post, error) {
+		last = r
+		if r.Filter != nil && r.Filter.ID == "p1" {
+			return store[0:1], nil
+		}
+		return nil, fmt.Errorf("unknown board post")
+	}
+	byID := boardCall(t, sess, 20, "cv_board_read", `{"id":"p1"}`)
+	if byID.IsError || last.Filter == nil || last.Filter.ID != "p1" {
+		t.Fatal("read by id failed", byID, last)
+	}
+	byIDText := byID.Content[0]["text"]
+	if !strings.Contains(byIDText, `"id":"p1"`) || !strings.Contains(byIDText, `"quotes":["p0"]`) || !strings.Contains(byIDText, `"quote_previews"`) || strings.Contains(byIDText, "next_before") {
+		t.Fatal("read by id output mismatch", byIDText)
+	}
+	if !sink.hasEvent("board", "read id=p1") {
+		t.Fatal("expected board read id log event")
+	}
+	miss := boardCall(t, sess, 21, "cv_board_read", `{"id":"missing"}`)
+	if !miss.IsError || !strings.Contains(miss.Content[0]["text"], "unknown board post") {
+		t.Fatal("missing id should surface error", miss)
+	}
+	if notes := tm.drain("dev"); len(notes) != 1 || !strings.Contains(notes[0].Text, "Continue without the board") {
+		t.Fatal("expected non-blocking note on missing id", notes)
+	}
+	sink.onBoard = func(r p.BoardRequest) ([]p.Post, error) {
+		last = r
+		if r.Op == "post" {
+			posts++
+			return []p.Post{{BoardRequest: p.BoardRequest{ID: "new-9", Agent: r.Agent, Role: r.Role, Op: "post", Text: r.Text}}}, nil
+		}
+		return store[0:2], nil
 	}
 
 	// A post returns its own ID for later quotes.
