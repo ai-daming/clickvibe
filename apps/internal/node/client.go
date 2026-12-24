@@ -72,6 +72,7 @@ type Client struct {
 	progressExpected        string
 	progressFormat          string
 	progressClaimed         *p.JobProgress
+	progressSaved           *p.JobProgress // last confirmed uploaded progress snapshot
 	progressParallel        bool
 	snapMu                  sync.Mutex // serializes the tick sampler registration
 	teamSample              func() *p.TeamSnapshot
@@ -123,7 +124,8 @@ func canRetry(op string, err error) bool {
 		return true // connection never established: nothing was written
 	}
 	switch opName(op) {
-	case "base", "feedback", "comments", "issue", "reviews", "tick", "event", "board":
+	case "base", "feedback", "comments", "issue", "reviews", "tick", "event", "board",
+		"platform-verify/receipt":
 		return true // reads, claim renewal, and dedup-ID-guarded writes
 	}
 	return false // ambiguous writes must never be replayed

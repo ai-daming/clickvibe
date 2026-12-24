@@ -63,7 +63,12 @@ func (t *team) runReviewerRoster(ctx context.Context, roster []reviewerSlot, bri
 	// observed, snapshot once here so every invited reviewer of the batch
 	// judges the same window — frozen at invitation time like the history
 	// view. An empty window leaves the brief unchanged.
-	execNotes := execHandoffNotes(t.execObservations())
+	// #828: the brief also carries the bounded cross-platform re-verify
+	// outcomes this Team received, re-checked against the claim's current
+	// candidate so a record captured before an integration never reads as
+	// current evidence for the candidate under review; untested and unknown
+	// render explicitly as untested.
+	execNotes := execHandoffNotes(t.execObservations()) + platformVerifyHandoffNotes(t.recheckPlatformVerifyEvidence(t.platformVerifyEvidenceSnapshot()))
 	for _, s := range roster {
 		m, fresh := t.memberFor(s, brief, object, objectDigest)
 		wt, err := t.worktree(ctx, wtBase, s.id)

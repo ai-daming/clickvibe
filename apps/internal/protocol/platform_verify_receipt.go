@@ -1,0 +1,248 @@
+package protocol
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+)
+
+// PlatformVerifyCommandResult records what actually happened for one
+// requested command. An untested command did not start (no timestamps, no
+// exit code) and must name its cause; a passed or failed command must carry
+// its real start/end window. A failed command must carry its bounded, redacted
+// cause. A summary outcome is never inferred for an unexecuted command.
+type PlatformVerifyCommandResult struct {
+	Name      string    `json:"name"`
+	Argv      []string  `json:"argv"`
+	Outcome   string    `json:"outcome"` // passed, failed or untested
+	StartedAt time.Time `json:"started_at,omitzero"`
+	EndedAt   time.Time `json:"ended_at,omitzero"`
+	ExitCode  *int      `json:"exit_code,omitempty"`
+	Cause     string    `json:"cause,omitempty"`
+}
+
+func (c PlatformVerifyCommandResult) Validate() error {
+	if !validPlatformVerifyID(c.Name) {
+		return errors.New("platform verify: invalid result command name")
+	}
+	if err := validatePlatformVerifyArgv(c.Argv); err != nil {
+		return err
+	}
+	switch c.Outcome {
+	case PlatformVerifyPassed, PlatformVerifyFailed, PlatformVerifyUntested:
+	default:
+		return fmt.Errorf("platform verify: unknown command outcome %q", c.Outcome)
+	}
+	if c.Outcome == PlatformVerifyUntested {
+		if !c.StartedAt.IsZero() || !c.EndedAt.IsZero() || c.ExitCode != nil {
+			return errors.New("platform verify: an untested command records no execution window or exit code")
+		}
+		if !validPlatformVerifyText(c.Cause, PlatformVerifyMaxCauseRunes) {
+			return errors.New("platform verify: an untested command must name its cause")
+		}
+		return nil
+	}
+	if c.StartedAt.IsZero() || c.EndedAt.IsZero() || c.EndedAt.Before(c.StartedAt) {
+		return errors.New("platform verify: an executed command requires an ordered start/end window")
+	}
+	if c.Outcome == PlatformVerifyFailed && !validPlatformVerifyText(c.Cause, PlatformVerifyMaxCauseRunes) {
+		return errors.New("platform verify: a failed command must name its cause")
+	}
+	if c.Cause != "" && !validPlatformVerifyText(c.Cause, PlatformVerifyMaxCauseRunes) {
+		return errors.New("platform verify: invalid command cause")
+	}
+	if c.Outcome == PlatformVerifyPassed && c.ExitCode != nil && *c.ExitCode != 0 {
+		return errors.New("platform verify: a passed command cannot carry a non-zero exit code")
+	}
+	return nil
+}
+
+// PlatformVerifyOutcome derives the overall result from its command results:
+// any failed command makes the execution failed; otherwise any untested
+// command makes it untested; only every command passed makes it passed.
+// Empty or malformed input yields "" so a caller fails closed rather than
+// reading an absent result as passed.
+func PlatformVerifyOutcome(results []PlatformVerifyCommandResult) string {
+	if len(results) == 0 {
+		return ""
+	}
+	outcome := PlatformVerifyPassed
+	for _, r := range results {
+		switch r.Outcome {
+		case PlatformVerifyPassed:
+		case PlatformVerifyFailed:
+			return PlatformVerifyFailed
+		case PlatformVerifyUntested:
+			outcome = PlatformVerifyUntested
+		default:
+			return ""
+		}
+	}
+	return outcome
+}
+
+// PlatformVerifyReceipt is the Runner's execution receipt. It is bound to the
+// exact request, binding and lease Attempt; Actual is the executing launcher
+// process's own runtime platform, not a compile target or a declared label.
+// Entry is the bounded entry word that actually launched the commands. The
+// result list must account for every requested command exactly once, in
+// order, marking unexecuted commands explicitly untested.
+type PlatformVerifyReceipt struct {
+	RequestID string                        `json:"request_id"`
+	Binding   PlatformVerifyBinding         `json:"binding"`
+	Attempt   int                           `json:"attempt"`
+	Actual    PlatformTarget                `json:"actual"`
+	Entry     string                        `json:"entry"`
+	Scope     string                        `json:"scope"`
+	Outcome   string                        `json:"outcome"` // passed, failed or untested
+	StartedAt time.Time                     `json:"started_at,omitzero"`
+	EndedAt   time.Time                     `json:"ended_at,omitzero"`
+	Commands  []PlatformVerifyCommandResult `json:"commands"`
+	Cause     string                        `json:"cause,omitempty"`
+	Gaps      []string                      `json:"gaps,omitempty"`
+}
+
+func validatePlatformVerifyGaps(gaps []string) error {
+	if len(gaps) > PlatformVerifyMaxGaps {
+		return fmt.Errorf("platform verify: more than %d gaps", PlatformVerifyMaxGaps)
+	}
+	for _, gap := range gaps {
+		if !validPlatformVerifyText(gap, PlatformVerifyMaxGapRunes) {
+			return errors.New("platform verify: invalid gap description")
+		}
+	}
+	return nil
+}
+
+func (r PlatformVerifyReceipt) Validate() error {
+	if !validPlatformVerifyID(r.RequestID) {
+		return errors.New("platform verify: invalid receipt request id")
+	}
+	if err := r.Binding.Validate(); err != nil {
+		return err
+	}
+	if r.Attempt < 1 {
+		return errors.New("platform verify: receipt attempt must be positive")
+	}
+	if err := r.Actual.validateComplete(); err != nil {
+		return err
+	}
+	if !validPlatformVerifyID(r.Entry) {
+		return errors.New("platform verify: receipt requires an execution entry word")
+	}
+	if !validPlatformVerifyText(r.Scope, PlatformVerifyMaxScopeRunes) {
+		return errors.New("platform verify: receipt scope must be non-empty bounded text")
+	}
+	switch r.Outcome {
+	case PlatformVerifyPassed, PlatformVerifyFailed, PlatformVerifyUntested:
+	default:
+		return fmt.Errorf("platform verify: unknown receipt outcome %q", r.Outcome)
+	}
+	if len(r.Commands) == 0 || len(r.Commands) > PlatformVerifyMaxCommands {
+		return errors.New("platform verify: receipt requires bounded command results")
+	}
+	seen := make(map[string]bool, len(r.Commands))
+	ranAny := false
+	for _, c := range r.Commands {
+		if err := c.Validate(); err != nil {
+			return err
+		}
+		if seen[c.Name] {
+			return fmt.Errorf("platform verify: duplicate result command name %q", c.Name)
+		}
+		seen[c.Name] = true
+		if c.Outcome != PlatformVerifyUntested {
+			ranAny = true
+		}
+	}
+	if outcome := PlatformVerifyOutcome(r.Commands); outcome != r.Outcome {
+		return fmt.Errorf("platform verify: receipt outcome %q disagrees with command results %q", r.Outcome, outcome)
+	}
+	if ranAny {
+		if r.StartedAt.IsZero() || r.EndedAt.IsZero() || r.EndedAt.Before(r.StartedAt) {
+			return errors.New("platform verify: receipt with executed commands requires an ordered start/end window")
+		}
+	} else if !r.StartedAt.IsZero() || !r.EndedAt.IsZero() {
+		return errors.New("platform verify: an all-untested receipt records no execution window")
+	}
+	if r.Outcome != PlatformVerifyPassed {
+		if !validPlatformVerifyText(r.Cause, PlatformVerifyMaxCauseRunes) {
+			return errors.New("platform verify: a non-passing receipt must name its cause")
+		}
+	} else if r.Cause != "" && !validPlatformVerifyText(r.Cause, PlatformVerifyMaxCauseRunes) {
+		return errors.New("platform verify: invalid receipt cause")
+	}
+	return validatePlatformVerifyGaps(r.Gaps)
+}
+
+// ValidateFor checks that this receipt answers exactly req under its active
+// lease generation attempt: same request, binding, scope, target platform,
+// and the exact requested commands/argv in order. A mismatch is stale or
+// conflicting and must never be accepted as current evidence.
+func (r PlatformVerifyReceipt) ValidateFor(req PlatformVerifyRequest, activeAttempt int) error {
+	if err := req.Validate(); err != nil {
+		return err
+	}
+	if err := r.Validate(); err != nil {
+		return err
+	}
+	if activeAttempt < 1 {
+		return errors.New("platform verify: no active verification attempt")
+	}
+	if r.RequestID != req.RequestID {
+		return errors.New("platform verify: receipt names another request")
+	}
+	if r.Binding != req.Binding {
+		return errors.New("platform verify: receipt binding differs from the request")
+	}
+	if r.Attempt != activeAttempt {
+		return errors.New("platform verify: receipt does not answer the active attempt")
+	}
+	if r.Scope != req.Scope {
+		return errors.New("platform verify: receipt scope differs from the requested scope")
+	}
+	if !req.Target.Matches(r.Actual.HostOS, r.Actual.HostArch) {
+		return errors.New("platform verify: receipt platform does not match the requested target")
+	}
+	if len(r.Commands) != len(req.Commands) {
+		return errors.New("platform verify: receipt must account for every requested command")
+	}
+	for i, want := range req.Commands {
+		got := r.Commands[i]
+		if got.Name != want.Name || !slices.Equal(got.Argv, want.Argv) {
+			return fmt.Errorf("platform verify: receipt command %d does not match the requested command", i)
+		}
+	}
+	return nil
+}
+
+func sameIntPointer(a, b *int) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func (c PlatformVerifyCommandResult) Equal(o PlatformVerifyCommandResult) bool {
+	return c.Name == o.Name && slices.Equal(c.Argv, o.Argv) && c.Outcome == o.Outcome &&
+		c.StartedAt.Equal(o.StartedAt) && c.EndedAt.Equal(o.EndedAt) &&
+		sameIntPointer(c.ExitCode, o.ExitCode) && c.Cause == o.Cause
+}
+
+// Equal recognizes an exact replay of one receipt. Any difference is not a
+// duplicate and must not replace the accepted evidence.
+func (r PlatformVerifyReceipt) Equal(o PlatformVerifyReceipt) bool {
+	if r.RequestID != o.RequestID || r.Binding != o.Binding || r.Attempt != o.Attempt ||
+		r.Actual != o.Actual || r.Entry != o.Entry || r.Scope != o.Scope || r.Outcome != o.Outcome ||
+		!r.StartedAt.Equal(o.StartedAt) || !r.EndedAt.Equal(o.EndedAt) ||
+		r.Cause != o.Cause || !slices.Equal(r.Gaps, o.Gaps) || len(r.Commands) != len(o.Commands) {
+		return false
+	}
+	for i := range r.Commands {
+		if !r.Commands[i].Equal(o.Commands[i]) {
+			return false
+		}
+	}
+	return true
+}
