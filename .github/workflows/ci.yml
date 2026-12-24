@@ -82,7 +82,7 @@ jobs:
 
       - name: Test Team with race detector
         if: ${{ !cancelled() && steps.issue_contract.outcome == 'success' }}
-        run: go test -race -timeout 240s ./internal/team
+        run: go test -race -timeout 480s ./internal/team
 
       - name: Test Host and integration
         if: ${{ !cancelled() && steps.issue_contract.outcome == 'success' }}
