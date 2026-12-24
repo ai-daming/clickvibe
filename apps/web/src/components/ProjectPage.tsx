@@ -1,14 +1,15 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Search } from 'lucide-react'
 import type { Item } from '../api/types'
 import type { OpsLocateTarget } from './ops/contracts'
 import type { LogLocate, UsageLocate } from './ops/locate'
 import OpsLogs from './ops/OpsLogs'
 import OpsUsage from './ops/OpsUsage'
-import OpsItemCard from './ops/OpsItemCard'
 import OpsRuntime from './ops/OpsRuntime'
 import OpsStorage from './ops/OpsStorage'
-import { downstreamCounts, itemKey } from './ops/overviewModel'
+import ProjectIssueRow from './ops/ProjectIssueRow'
+import { itemKey } from './ops/overviewModel'
+import { matchesStatus, statusOptions } from './ops/projectListModel'
 import { ProjectIdentity, projectReadNotices } from './projectIdentity'
 import ProjectRules from './ProjectRules'
 import TodoPage from './TodoPage'
@@ -44,6 +45,10 @@ export default function ProjectPage({
   initialLocate,
 }: Props) {
   const [query, setQuery] = useState('')
+  // Issue #842: status filter over the current project's open list. '' keeps
+  // the default scope exactly as the Server returned it; the ignore rules
+  // stay server-side.
+  const [status, setStatus] = useState('')
   const [now, setNow] = useState(Date.now)
   const { project } = scope
   useEffect(() => {
@@ -67,10 +72,18 @@ export default function ProjectPage({
     )
   }
   const needle = query.trim().replace(/^#/, '').toLowerCase()
-  const results = items.filter(
-    (item) => !needle || item.issue.id.includes(needle) || item.issue.title.toLowerCase().includes(needle),
+  const options = useMemo(() => statusOptions(items), [items])
+  const results = useMemo(
+    () =>
+      items.filter(
+        (item) =>
+          matchesStatus(item, status) &&
+          (!needle ||
+            item.issue.id.includes(needle) ||
+            item.issue.title.toLowerCase().includes(needle)),
+      ),
+    [items, status, needle],
   )
-  const downstream = downstreamCounts(items)
   return (
     <>
       <div className="mb-5 flex flex-wrap items-center gap-3">
@@ -99,6 +112,21 @@ export default function ProjectPage({
               onChange={(e) => setQuery(e.target.value)}
             />
           </label>
+          <label className="flex items-center gap-1 text-xs text-inkMuted">
+            状态
+            <select
+              aria-label="状态筛选"
+              value={status}
+              onChange={(e) => setStatus(e.target.value)}
+              className="rounded-lg border border-line bg-surfaceRaised px-2 py-1 text-sm text-ink"
+            >
+              {options.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+          </label>
           {error && (
             <p role="alert" className="cv-error">
               {stale ? `刷新失败，显示的是上次结果：${error}` : error}
@@ -106,22 +134,43 @@ export default function ProjectPage({
           )}
           {results.length === 0 && !error && (
             <p role="status" className="text-sm text-inkMuted">
-              {loading ? '正在加载工单…' : needle ? '没有匹配的工单' : '暂无开放工单'}
+              {loading
+                ? '正在加载工单…'
+                : needle || status
+                  ? '没有匹配的工单'
+                  : '暂无开放工单'}
             </p>
           )}
-          <ul className="space-y-2">
-            {results.map((it) => (
-              <li key={itemKey(it)}>
-                <OpsItemCard
-                  item={it}
-                  now={now}
-                  downstream={downstream.get(itemKey(it)) ?? 0}
-                  onOpen={openIssue}
-                  onOpenTeam={onOpenTeam}
-                />
-              </li>
-            ))}
-          </ul>
+          {results.length > 0 && (
+            <>
+              <div
+                aria-hidden="true"
+                data-testid="list-header"
+                className="hidden md:grid gap-x-3 px-3 text-xs text-inkMuted md:grid-cols-[7.5rem_minmax(14rem,2.2fr)_minmax(9rem,1.6fr)_9rem_9.5rem_6.5rem_10rem_9.5rem]"
+              >
+                <span>状态</span>
+                <span>编号 / 标题</span>
+                <span>进展 / 等待</span>
+                <span>团队 / Runner</span>
+                <span>首次开始</span>
+                <span>累计运行</span>
+                <span>已报 Tokens</span>
+                <span>更新时间</span>
+              </div>
+              <ul className="space-y-2">
+                {results.map((it) => (
+                  <li key={itemKey(it)}>
+                    <ProjectIssueRow
+                      item={it}
+                      now={now}
+                      onOpen={openIssue}
+                      onOpenTeam={onOpenTeam}
+                    />
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
         </>
       )}
     </>
