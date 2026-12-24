@@ -1,0 +1,54 @@
+.cv-recent-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.cv-recent-heading button {
+  min-height: 32px;
+  margin: -8px -7px -8px 0;
+  padding: 0 8px;
+  border-radius: 6px;
+  color: var(--cv-accent);
+}
+
+.cv-recent-heading button:hover,
+.cv-recent-heading button[aria-current=true] {
+  background: #e7edfd;
+}
+
+.cv-conversation-results {
+  display: grid;
+  gap: 8px;
+}
+
+.cv-conversation-results .cv-link {
+  margin: 0;
+  min-width: 0;
+  min-height: 56px;
+  padding: 10px 12px;
+  border: 1px solid var(--cv-line);
+}
+
+.cv-conversation-results .cv-link:hover {
+  background: var(--cv-surface);
+}
+
+.cv-conversation-result {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.cv-conversation-meta {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 10px;
+  color: var(--cv-ink-muted);
+  font-size: 12px;
+}
+
+.cv-conversation-id {
+  min-width: 0;
+}
