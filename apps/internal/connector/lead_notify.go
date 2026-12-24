@@ -82,8 +82,43 @@ func (h *feishuHub) topicTargetLocked(project, issue string) *conversation {
 // Only the original Feishu topic gets push replies. Reading an existing
 // Issue from a different topic never subscribes the group to notifications.
 func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
+	h.notifyIssueTracked(it, c, nil)
+}
+
+// noticeNotSent reports a bounded audit fact for a tracked approval notice
+// that left the delivery path before any provider-bound request and then
+// marks the notice track not_sent: the exit is a provable non-send (a
+// foreign project this hub never serves, a missing update target, or no
+// available topic), so the Server's next reconciliation may safely retry.
+// The untracked ordinary notification path (tr == nil) is untouched.
+func (h *feishuHub) noticeNotSent(it protocol.Item, c protocol.Comment, tr *noticeTrack, reason string) {
+	if tr == nil {
+		return
+	}
+	auditProject, auditIssue := "", ""
+	if it.Project == h.cfg.Project {
+		auditProject, auditIssue = it.Project, it.Issue.ID
+	}
+	h.audit(auditFact{Project: auditProject, Issue: auditIssue, Entry: auditEntryTopicReply,
+		RequestID: c.RequestID, Candidate: it.PR.Head, Outcome: auditSkipped, Reason: reason})
+	tr.add(protocol.ReceiptNotSent)
+}
+
+// notifyIssueTracked delivers one notice and, when tr is non-nil or the
+// notice is an approval notice (#783), accumulates the three-class send
+// receipt of its parts into tr. A nil tr is replaced for an approval-shaped
+// server notice so its parts dedupe on the persisted outbound claims; the
+// receipt-bearing OnApprovalNotice subscription reads the same track out.
+func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr *noticeTrack) {
+	if tr == nil && approvalShaped(c, it) {
+		tr = &noticeTrack{s: protocol.ReceiptConfirmed}
+	}
 	project, issue := it.Project, it.Issue.ID
 	if project != h.cfg.Project {
+		// A foreign project is provably never served by this hub: nothing
+		// was sent, so a tracked approval notice must report not_sent and
+		// keep the Server's identifier armed for a later retry.
+		h.noticeNotSent(it, c, tr, "project_mismatch")
 		return
 	}
 	h.delivery.Lock()
@@ -96,6 +131,7 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 		if _, ok := h.eng.st.st.Events[fsDedupMid+c.ID]; !ok {
 			h.eng.mu.Unlock()
 			h.delivery.Unlock()
+			h.noticeNotSent(it, c, tr, "update_target_missing")
 			return
 		}
 	}
@@ -136,6 +172,10 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 	// running outside it (#624).
 	h.delivery.Unlock()
 	if root == "" {
+		// No topic was available and the notice never reached the provider:
+		// a tracked approval notice reports not_sent so the Server retries
+		// once a topic exists, while the ordinary path stays silent.
+		h.noticeNotSent(it, c, tr, "no_topic_available")
 		return
 	}
 	if update {
@@ -214,20 +254,43 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 	replyParts := replyChunks(body)
 	for n, ch := range replyParts {
 		key := fmt.Sprintf("%s/%s/%s/%d", c.Role, root, c.RequestID, n)
-		if guarded {
-			// The stored intent protects completion notices and Lead replies
-			// across restarts and after Feishu's UUID window. Lead asks and
-			// other state announcements keep their own attention replay rules.
-			claimed, err := h.claimOutbound(key)
-			if !claimed {
-				outcome, reason := auditDedup, "outbound_already_attempted"
-				if err != nil {
-					outcome, reason = auditFailed, errMessage(err, h.secrets)
-					h.logf("intake: %s", reason)
+		claim := guarded || tr != nil
+		if claim {
+			prior, res, claimErr := h.claimOutboundStatus(key)
+			if res != claimProceed {
+				if res == claimExists {
+					// This exact chunk was already attempted and its attempt is
+					// persisted: a replay of the same stable RequestID — a
+					// terminal re-check after the Feishu uuid window, a repeated
+					// state callback, a reconciliation replay or a restart —
+					// never posts a second copy. An unknown prior outcome keeps
+					// the receipt unknown: the part may or may not have landed,
+					// so neither a resend nor a fresh @ is safe.
+					h.audit(auditFact{Project: project, Issue: issue, Entry: auditEntryTopicReply,
+						RequestID: c.RequestID, Outcome: auditDedup, Reason: "outbound_already_attempted",
+						Effect: "chunk " + strconv.Itoa(n+1) + "/" + strconv.Itoa(len(replyParts)) + " not resent"})
+					if prior == outboundUnknown {
+						tr.add(protocol.ReceiptUnknown)
+					} else {
+						tr.add(protocol.ReceiptConfirmed)
+					}
+				} else {
+					// The claim could not be persisted, so the send is cancelled
+					// before the POST: nothing reached the provider and nothing
+					// is recorded, which the receipt must name as not_sent — the
+					// Server's next reconciliation retries the missing part. The
+					// cause stays in the bounded audit record so a persistent
+					// failure is diagnosable.
+					outcome, reason := auditFailed, "claim_not_persisted"
+					if claimErr != nil {
+						reason = errMessage(claimErr, h.secrets)
+						h.logf("intake: %s", reason)
+					}
+					h.audit(auditFact{Project: project, Issue: issue, Entry: auditEntryTopicReply,
+						RequestID: c.RequestID, Outcome: outcome, Reason: reason,
+						Effect: "chunk " + strconv.Itoa(n+1) + "/" + strconv.Itoa(len(replyParts)) + " not sent"})
+					tr.add(protocol.ReceiptNotSent)
 				}
-				h.audit(auditFact{Project: project, Issue: issue, Entry: auditEntryTopicReply,
-					RequestID: c.RequestID, Outcome: outcome, Reason: reason,
-					Effect: "chunk " + strconv.Itoa(n+1) + "/" + strconv.Itoa(len(replyParts)) + " skipped"})
 				continue
 			}
 		}
@@ -251,11 +314,25 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 		}
 		f.Reason = errMessage(err, h.secrets)
 		h.finishAttempt(att, f)
-		if guarded && !fsOutcomeUnknown(err) {
-			// A definite non-send lets the redelivered notice retry.
-			// An unknown outcome keeps the claim because the first send may
-			// have landed.
-			h.releaseOutbound(key)
+		if claim {
+			if fsOutcomeUnknown(err) {
+				// An unknown outcome keeps the claim — no duplicate even when
+				// the send landed — and records the class so a later replay
+				// of the same notice neither resends nor re-@s.
+				h.settleOutbound(key, outboundUnknown)
+			} else {
+				// A definite non-send released nothing to the provider, so
+				// the redelivered notice may retry; the approval receipt
+				// reports not_sent for exactly this missing part.
+				h.releaseOutbound(key)
+			}
+		}
+		if tr != nil {
+			if fsOutcomeUnknown(err) {
+				tr.add(protocol.ReceiptUnknown)
+			} else {
+				tr.add(protocol.ReceiptNotSent)
+			}
 		}
 		h.logf("intake: 飞书话题通知未确认: %s", errMessage(err, h.secrets))
 		if done {
@@ -302,7 +379,19 @@ func (h *feishuHub) notifyIssue(it protocol.Item, c protocol.Comment) {
 		// process path's card window and the Lead-ask round so same-topic
 		// snapshots and restores never interleave.
 		h.delivery.Lock()
-		h.actions(ctx, root, c.RequestID, it, c.At)
+		if it.Status == "approval" && strings.HasPrefix(c.Text, "本次执行结束。") {
+			// The run-end line of a candidate resting in approval is not the
+			// approval notice (#783): the stable approval notice already owns
+			// the approval action card, its @ round and the round ledger.
+			// Sending another approval card from this release summary would
+			// double the card, and observing its later timestamp would push
+			// the attention floor past the approval notice's own event so a
+			// concurrent delivery could lose its @. Only the text line goes
+			// out here.
+			h.delivery.Unlock()
+			return
+		}
+		h.actionsTracked(ctx, root, c.RequestID, it, c.At, tr)
 		// Every delivered state announcement observes the item — after the
 		// card marked it, so the round's own announcement cannot be mistaken
 		// for a replay: once the item shows no open hold, approval or
@@ -404,24 +493,70 @@ func lastTagStart(r []rune) int {
 	return -1
 }
 
-// claimOutbound persists the intent to send one topic reply chunk before
-// its POST and reports whether this caller may proceed. The intent lives in
+// claimOutbound is the completion-path wrapper: it reports only whether
+// this caller may proceed. The completion path keeps its original boolean
+// interface; the receipt-bearing approval path
+// (#783) reads the outcome class via claimOutboundStatus.
+func (h *feishuHub) claimOutbound(key string) bool {
+	_, res, _ := h.claimOutboundStatus(key)
+	return res == claimProceed
+}
+
+// outboundClaim is the result of claiming one notice part: proceed (the
+// intent is durably persisted, the caller may POST), exists (this exact
+// part was already attempted; prior carries its outcome class), or failed
+// (the intent could not be persisted, so the caller must not send — a
+// crash before the write would leave the send unrecorded and a redelivery
+// would duplicate it).
+type outboundClaim int
+
+const (
+	claimProceed outboundClaim = iota
+	claimExists
+	claimFailed
+)
+
+// claimOutboundStatus persists the intent to send one server notice part
+// before its POST and reports whether this caller may proceed plus the
+// prior outcome class recorded on an existing claim. The intent lives in
 // the durable event table under fsDedupOut, so a restart reads back the
-// same suppression. A failed save cancels the send until the same stable
-// RequestID is redelivered after persistence recovers.
-func (h *feishuHub) claimOutbound(key string) (bool, error) {
+// same suppression and the same class. A failed save cancels the send and
+// returns its wrapped cause: the Server's redelivery of the same stable
+// RequestID retries once persistence recovers, while the bounded audit
+// record keeps the failure diagnosable.
+func (h *feishuHub) claimOutboundStatus(key string) (string, outboundClaim, error) {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
 	k := fsDedupOut + key
-	if _, ok := h.eng.st.st.Events[k]; ok {
-		return false, nil
+	if rec, ok := h.eng.st.st.Events[k]; ok {
+		return rec.Status, claimExists, nil
 	}
 	h.eng.st.st.Events[k] = eventRecord{At: h.eng.st.now()}
 	if err := h.eng.st.save(); err != nil {
 		delete(h.eng.st.st.Events, k)
-		return false, causef("保存飞书话题发送记录", h.secrets, err)
+		return "", claimFailed, causef("保存飞书话题发送记录", h.secrets, err)
 	}
-	return true, nil
+	return "", claimProceed, nil
+}
+
+// settleOutbound records the outcome class of an attempted notice part
+// whose claim stays: only "unknown" is written, so a later replay of the
+// same notice knows the part may have landed and must never resend it.
+func (h *feishuHub) settleOutbound(key, status string) {
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	k := fsDedupOut + key
+	rec, ok := h.eng.st.st.Events[k]
+	if !ok {
+		return
+	}
+	rec.Status = status
+	h.eng.st.st.Events[k] = rec
+	if err := h.eng.st.save(); err != nil {
+		// The claim itself is persisted, so the fail-safe no-resend already
+		// holds; the lost class only degrades the receipt to confirmed.
+		h.logf("intake: feishu 通知结果类别未持久化: %s", errMessage(err, h.secrets))
+	}
 }
 
 // releaseOutbound drops one persisted outbound intent after a definite
@@ -629,7 +764,7 @@ func (h *feishuHub) autoRootRequest(project, issue, content string) (*conversati
 }
 
 func (h *feishuHub) actions(ctx context.Context, root, key string, it protocol.Item, at ...time.Time) {
-	if err := h.sendActions(ctx, root, key, it, at...); err != nil {
+	if _, err := h.sendActions(ctx, root, key, it, at...); err != nil {
 		h.logf("飞书工单操作卡片未确认送达 %s", errMessage(err, h.secrets))
 	}
 }
