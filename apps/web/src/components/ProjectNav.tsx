@@ -21,6 +21,7 @@ import type { FocusIssue } from './ops/contracts'
 
 export const pages = {
   desk: '新建需求',
+  conversations: '全部会话',
   todo: '待我处理',
   list: '工单列表',
   queue: '合并队列',
@@ -29,7 +30,8 @@ export const pages = {
   usage: '模型用量',
   storage: '存储占用',
 }
-export type ProjectPage = keyof typeof pages
+export type ProjectNavPage = keyof typeof pages
+export type ProjectPage = Exclude<ProjectNavPage, 'conversations'>
 
 // Keep server-returned project facts matched by project name. For a project
 // present in the latest response the repository comes from that response only:
@@ -191,10 +193,10 @@ export function pending(item: Item) {
 }
 
 interface Props {
-  page: ProjectPage
+  page: ProjectNavPage
   activeSession: boolean
   count: number
-  go: (page: ProjectPage) => void
+  go: (page: ProjectNavPage) => void
   search: () => void
   children: React.ReactNode
 }
@@ -235,7 +237,17 @@ export function ProjectNav({ page, activeSession, count, go, search, children }:
       {link('todo')}
       {link('list')}
       {link('queue')}
-      <div className="cv-group">最近会话</div>
+      <div className="cv-group cv-recent-heading">
+        最近会话
+        <button
+          type="button"
+          aria-label={pages.conversations}
+          aria-current={page === 'conversations'}
+          onClick={() => go('conversations')}
+        >
+          全部
+        </button>
+      </div>
       {children}
       <div className="cv-group">项目观察</div>
       {link('config')}
