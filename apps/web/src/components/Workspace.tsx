@@ -14,6 +14,7 @@ import ProjectPage from './ProjectPage'
 import { normalizeConvView } from '../lib/derive'
 import { todoTotal } from './todoModel'
 import type { FocusIssue, OpsLocateTarget } from './ops/contracts'
+import { openItems } from './ops/dependencyGraphModel'
 import type { LogLocate, UsageLocate } from './ops/locate'
 import Canvas, { type CanvasTeamProps } from './Canvas'
 import ChatPane from './ChatPane'
@@ -203,6 +204,13 @@ function ProjectDesk({
     project: string
     issue: string
     member?: TeamMemberKey | null
+    /** True only when the dialog was opened from the dependency graph
+     *  (#844): those targets must still be open rows of the project list
+     *  to stay actionable. Pre-existing rail, discussion and historical
+     *  list entries may validly open a team for an issue that is absent
+     *  from /api/items (history, clickvibe:ignore), so the open-membership
+     *  guard never applies to them. */
+    fromGraph?: boolean
   } | null>(null)
   const railId = useId()
   const conversation = useRef<HTMLElement>(null)
@@ -435,7 +443,13 @@ function ProjectDesk({
     try {
       const d = await apiGet<ItemsResponse>(`/api/items?project=${encodeURIComponent(current)}`)
       if (mine !== itemsGen.current) return false
-      setItems((d.items ?? []).filter((i) => i.project === current))
+      // A missing/invalid items array is not an empty refresh: the previous
+      // same-scope result stays on screen behind a bounded object failure.
+      if (!Array.isArray(d.items)) {
+        setItemsError('读取工单失败：响应缺少有效的 items 数组')
+        return false
+      }
+      setItems(d.items.filter((i) => i.project === current))
       setItemsOrder(order)
       setItemsError(null)
       setItemsHadResult(true)
@@ -907,11 +921,28 @@ function ProjectDesk({
       void openIssueDiscussion(current, id)
     }
   }
-  const openTeam = (target: string, id: string, member?: TeamMemberKey | null) => {
+  const openTeam = (target: string, id: string, member?: TeamMemberKey | null, fromGraph?: boolean) => {
     if (!target || !id || target !== current) return
-    setTeamDialog({ project: target, issue: id, member: member ?? null })
+    setTeamDialog({ project: target, issue: id, member: member ?? null, fromGraph })
   }
   const closeTeam = () => setTeamDialog(null)
+  // #844: only a graph-originated team dialog is bound to the graph's
+  // open-item scope. Its target must remain an open row of the project's
+  // list (the same open predicate the graph draws); a refresh that delivers,
+  // closes or removes it closes the dialog instead of acting on a node that
+  // no longer exists. Dialogs opened from the rail, the discussion or the
+  // historical list keep their prior behaviour and are never closed by this
+  // guard.
+  useEffect(() => {
+    if (!teamDialog || !teamDialog.fromGraph) return
+    if (
+      !openItems(items).some(
+        (it) => it.project === teamDialog.project && it.issue.id === teamDialog.issue,
+      )
+    ) {
+      setTeamDialog(null)
+    }
+  }, [items, teamDialog])
   const locateFromTeam = (target: OpsLocateTarget) => {
     setTeamDialog(null)
     handleLocate(target)
@@ -1044,6 +1075,7 @@ function ProjectDesk({
                 refresh={() => void refreshItems()}
                 openIssue={openItem}
                 onOpenTeam={(target, id) => openTeam(target, id)}
+                onGraphOpenTeam={(target, id) => openTeam(target, id, undefined, true)}
                 onLocate={handleLocate}
                 initialLocate={projectLocate?.locate ?? null}
               />

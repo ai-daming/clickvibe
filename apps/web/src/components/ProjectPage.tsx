@@ -15,6 +15,7 @@ import OpsUsage from './ops/OpsUsage'
 import OpsRuntime from './ops/OpsRuntime'
 import OpsStorage from './ops/OpsStorage'
 import ProjectIssueRow from './ops/ProjectIssueRow'
+import DependencyGraph from './ops/DependencyGraph'
 import { itemKey } from './ops/overviewModel'
 import { matchesStatus, statusOptions } from './ops/projectListModel'
 import { ProjectIdentity, projectReadNotices } from './projectIdentity'
@@ -34,6 +35,10 @@ interface Props {
   openIssue: (project: string, id: string, tab?: 'body') => void
   /** Issue #841: open the shared team dialog for one listed issue. */
   onOpenTeam?: (project: string, id: string) => void
+  /** Issue #844: the same, but from the dependency graph entry only. The
+   *  host marks the dialog's origin so the open-membership guard applies to
+   *  graph targets without restricting the historical list entry. */
+  onGraphOpenTeam?: (project: string, id: string) => void
   onLocate?: (target: OpsLocateTarget) => void
   initialLocate?: LogLocate | UsageLocate | null
 }
@@ -48,6 +53,7 @@ export default function ProjectPage({
   refresh,
   openIssue,
   onOpenTeam,
+  onGraphOpenTeam = onOpenTeam,
   onLocate,
   initialLocate,
 }: Props) {
@@ -56,6 +62,9 @@ export default function ProjectPage({
   // the default scope exactly as the Server returned it; the ignore rules
   // stay server-side.
   const [status, setStatus] = useState('')
+  // Issue #844: the 工单列表 page toggles between the list and the shared
+  // dependency graph over the same project's open items.
+  const [view, setView] = useState<'list' | 'graph'>('list')
   // Issue #843: list scope. 开放 keeps the untouched default /api/items list;
   // 历史 and 全部 page through GET /api/items/history for this project and
   // merge with the open list (deduplicated by project+issue id, open record
@@ -71,27 +80,15 @@ export default function ProjectPage({
     const timer = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(timer)
   }, [page])
-  if (page === 'config') return <ProjectConfig scope={scope} />
-  if (page === 'logs' || page === 'usage' || page === 'queue' || page === 'storage') {
-    const View = page === 'logs' ? OpsLogs : page === 'queue' ? OpsRuntime : page === 'storage' ? OpsStorage : OpsUsage
-    return (
-      <View
-        projects={[project]}
-        project={project}
-        onProjectChange={scope.select}
-        lockedProject
-        onOpenIssue={openIssue}
-        onLocate={onLocate}
-        initialLocate={initialLocate ?? null}
-      />
-    )
-  }
+  // These memos stay above the page early-returns: ProjectPage is mounted
+  // once across page switches, so the hook order must not depend on the
+  // current page (a hook count change would crash the switch).
   const needle = query.trim().replace(/^#/, '').toLowerCase()
   const options = useMemo(() => statusOptions(items), [items])
-  // Scope base: 开放 keeps the default list untouched; 历史 is exactly the
-  // loaded history pages; 全部 merges both deduplicated by project+issue id
-  // (open record preferred). Search always acts on the selected scope's
-  // loaded records and can keep paging to find more matches.
+  // Scope base (#843): 开放 keeps the untouched default /api/items list; 历史
+  // is exactly the loaded history pages; 全部 merges both deduplicated by
+  // project+issue id (open record preferred). Search always acts on the
+  // selected scope's loaded records and can keep paging to find more matches.
   const base = useMemo(() => {
     if (scopeKind === 'history') return history.items
     if (scopeKind === 'all') return mergeAllScope(items, history.items)
@@ -109,6 +106,23 @@ export default function ProjectPage({
     [base, scopeKind, status, needle],
   )
   const searchLimited = historyScope && needle !== '' && history.hasMore
+  // Stable scope array for the graph: the graph's model memo depends on it.
+  const graphScope = useMemo(() => [project], [project])
+  if (page === 'config') return <ProjectConfig scope={scope} />
+  if (page === 'logs' || page === 'usage' || page === 'queue' || page === 'storage') {
+    const View = page === 'logs' ? OpsLogs : page === 'queue' ? OpsRuntime : page === 'storage' ? OpsStorage : OpsUsage
+    return (
+      <View
+        projects={[project]}
+        project={project}
+        onProjectChange={scope.select}
+        lockedProject
+        onOpenIssue={openIssue}
+        onLocate={onLocate}
+        initialLocate={initialLocate ?? null}
+      />
+    )
+  }
   const refreshAll = () => {
     refresh()
     if (historyScope) history.reload()
@@ -117,6 +131,27 @@ export default function ProjectPage({
     <>
       <div className="mb-5 flex flex-wrap items-center gap-3">
         <h1 className="text-2xl font-semibold">{pages[page]}</h1>
+        {page === 'list' && (
+          <div className="flex items-center gap-1 text-xs" role="tablist" aria-label="列表视图">
+            {(['list', 'graph'] as const).map((v) => (
+              <button
+                key={v}
+                type="button"
+                role="tab"
+                aria-selected={view === v}
+                data-testid={`project-toggle-${v}`}
+                onClick={() => setView(v)}
+                className={`rounded-lg border px-3 py-1 ${
+                  view === v
+                    ? 'border-accent bg-accentSoft text-accent'
+                    : 'border-line bg-surfaceRaised text-inkMuted hover:text-ink'
+                }`}
+              >
+                {v === 'list' ? '工单列表' : '依赖图'}
+              </button>
+            ))}
+          </div>
+        )}
         <button className="cv-button ml-auto" disabled={loading} onClick={refreshAll}>
           刷新
         </button>
@@ -128,6 +163,17 @@ export default function ProjectPage({
           stale={stale}
           loading={loading}
           openIssue={openIssue}
+        />
+      ) : view === 'graph' ? (
+        <DependencyGraph
+          items={items}
+          error={error}
+          stale={stale}
+          loading={loading}
+          now={now}
+          scopeProjects={graphScope}
+          onOpenIssue={openIssue}
+          onOpenTeam={onGraphOpenTeam}
         />
       ) : (
         <>
