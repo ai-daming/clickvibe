@@ -120,6 +120,10 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     accepted?: boolean
   } | null>(null)
   const [optionError, setOptionError] = useState<{ questionId: string; message: string } | null>(null)
+  // Shown when a pending/conflicting answer belonged to a question that has
+  // since changed or been answered: the old answer is never applied to the
+  // new question, and the user is told why the old options disappeared.
+  const [optionStaleNotice, setOptionStaleNotice] = useState(false)
 
   if (devMode && inputOwner !== 'issue') {
     // A first binding keeps an ordinary unsent draft. Once used for a
@@ -179,21 +183,28 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     optionError && currentQuestionId && optionError.questionId === currentQuestionId ? optionError.message : null
 
   useEffect(() => {
-    if (!item || !optionIntent) return
+    if (!item) return
     if (
-      optionIntent.questionId !== currentQuestionId ||
-      optionIntent.project !== conv.project ||
-      optionIntent.issue !== convIssueId
+      optionIntent &&
+      (optionIntent.questionId !== currentQuestionId ||
+        optionIntent.project !== conv.project ||
+        optionIntent.issue !== convIssueId)
     ) {
+      if (!optionIntent.accepted) setOptionStaleNotice(true)
       setOptionIntent(null)
     }
-  }, [item, currentQuestionId, conv.project, convIssueId, optionIntent])
+    if (optionError && optionError.questionId !== currentQuestionId) {
+      setOptionError(null)
+      setOptionStaleNotice(true)
+    }
+  }, [item, currentQuestionId, conv.project, convIssueId, optionIntent, optionError])
   const sending = useRef(false)
+  const optionSending = useRef(false)
 
   const submitTalk = (payload: Record<string, unknown>) => apiTalk(payload, files, roundTimeoutMs)
 
   const send = async () => {
-    if (composerDisabled || sending.current) return
+    if (composerDisabled || sending.current || optionSending.current) return
     setError(null)
     for (let i = 0; !retryReply && i < rows.length; i++) {
       if (!!rows[i].name !== !!rows[i].ref) {
@@ -331,7 +342,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   }
 
   const answerOption = async (questionId: string, optionText: string) => {
-    if (busy || !item || !devMode) return
+    if (busy || sending.current || optionSending.current || !item || !devMode) return
     if (!questionId || item.question_id !== questionId || optionText.trim() === '') return
     if (item.project !== conv.project || item.issue.id !== convIssueId) return
     const pending = activeOptionIntent
@@ -348,7 +359,9 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
       questionId,
       text: optionText,
     }
+    optionSending.current = true
     setOptionError(null)
+    setOptionStaleNotice(false)
     setOptionIntent(nextIntent)
     setBusy(true)
     try {
@@ -361,6 +374,9 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         expected_status: item.status,
         request_id: requestId,
       })
+      // Success is bound to the exact question that was answered. Keep the
+      // accepted marker scoped to that question so its options stay
+      // disabled until the refresh shows the next live question (or none).
       setOptionIntent({ ...nextIntent, accepted: true })
       onRefresh()
     } catch (err) {
@@ -374,12 +390,22 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         setOptionIntent(null)
         setOptionError({ questionId, message: conflict })
         onRefresh()
+      } else if (outcomeUnknown(err)) {
+        // Timeout / lost receipt / 5xx: the write may have landed. Keep the
+        // same request identity for reconciled retries, and reread the
+        // original ticket so the question state can be verified first.
+        const cause = err instanceof Error ? err.message : '发送失败'
+        setOptionError({ questionId, message: `选项答复结果未确认：${cause}` })
+        onRefresh()
       } else {
-        // Unknown outcome (network failure / 503): keep the same request
-        // identity so a retry reconciles the original request.
-        setOptionError({ questionId, message: err instanceof Error ? err.message : '发送失败，请稍后重试' })
+        // A definite client refusal wrote nothing: allow a fresh choice
+        // while the original question remains unchanged.
+        setOptionIntent(null)
+        const cause = err instanceof Error ? err.message : '发送失败'
+        setOptionError({ questionId, message: `选项答复失败：${cause}` })
       }
     } finally {
+      optionSending.current = false
       setBusy(false)
     }
   }
@@ -534,11 +560,11 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         )}
         {activeOptionIntent && (
           <div
-            className="flex items-center justify-between rounded-xl bg-accentSoft px-3 py-2 text-sm"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-accentSoft px-3 py-2 text-sm"
             role="status"
             data-testid={activeOptionIntent.accepted ? 'option-intent-accepted' : 'option-intent-pending'}
           >
-            <span>
+            <span className="min-w-0 break-words">
               {activeOptionIntent.accepted
                 ? `已提交选项答复「${activeOptionIntent.text}」，正在刷新结果。`
                 : `选项答复「${activeOptionIntent.text}」结果未确认，重试将核对原操作。`}
@@ -551,7 +577,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
                   setOptionIntent(null)
                   setOptionError(null)
                 }}
-                className="ml-3 shrink-0 rounded-md border border-line px-2 py-0.5 text-xs text-ink hover:bg-surface"
+                className="shrink-0 rounded-md border border-line px-2 py-0.5 text-xs text-ink hover:bg-surface"
               >
                 改为新答复
               </button>
@@ -583,6 +609,11 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         {optionErrorText && (
           <div role="alert" className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
             {optionErrorText}
+          </div>
+        )}
+        {optionStaleNotice && currentQuestionId && (
+          <div role="status" data-testid="option-stale-notice" className="rounded-xl bg-accentSoft px-3 py-2 text-sm break-words">
+            原问题已变更或已回答，已刷新原问题，未向新问题提交。请核对当前问题后再答复。
           </div>
         )}
         {!devMode && !modelEnabled && (
