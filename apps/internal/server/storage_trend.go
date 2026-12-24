@@ -108,12 +108,17 @@ func (s *Server) storageSummaryLocked(now time.Time) storageSummary {
 				// metering still measures it — the max real measurement
 				// across the reports sharing the cache id.
 				countedKeys[key] = true
-				if e.State == p.StorageMeasured {
+				switch {
+				case e.State == p.StorageMeasured:
 					if e.Bytes > cacheBytes[key] {
 						cacheBytes[key] = e.Bytes
 					}
 					cacheMeasured = true
-				} else {
+				case e.Kind == p.StorageToolCache && e.State == p.StorageMissing:
+					// The sibling tool cache is created lazily on first
+					// use: an absent directory holds zero bytes and does
+					// not make measured totals estimated.
+				default:
 					cacheUnmeasured = true
 				}
 				continue
@@ -121,14 +126,17 @@ func (s *Server) storageSummaryLocked(now time.Time) storageSummary {
 			if local != nil && ((local.cacheContained && e.CacheID == local.cacheID) || (local.toolCacheContained && e.CacheID == local.toolCacheID)) {
 				continue // already inside the server's own measured scope
 			}
-			// Only a measured entry carries countable bytes; unknown,
-			// missing or estimated caches are facts, never measured sizes.
-			if e.State == p.StorageMeasured {
+			// Only a measured entry carries countable bytes; unknown or
+			// estimated caches keep totals honest, while a not-yet-created
+			// sibling tool cache is an optional zero-byte fact.
+			switch {
+			case e.State == p.StorageMeasured:
 				if e.Bytes > cacheBytes[key] {
 					cacheBytes[key] = e.Bytes
 				}
 				cacheMeasured = true
-			} else {
+			case e.Kind == p.StorageToolCache && e.State == p.StorageMissing:
+			default:
 				cacheUnmeasured = true
 			}
 		}

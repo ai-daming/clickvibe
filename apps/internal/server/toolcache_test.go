@@ -79,6 +79,54 @@ func TestIngestStorageToolCacheValidationAndSummary(t *testing.T) {
 	if sum.BuildCacheBytes != 500 || sum.TotalBytes != 1500 {
 		t.Fatalf("counted-in-admin summary = %+v, want BuildCacheBytes=500 TotalBytes=1500", sum)
 	}
+
+	// Lazily-created missing tool cache (external and nested) keeps TotalState measured.
+	for _, counted := range []bool{false, true} {
+		now = now.Add(time.Second)
+		if err := s.ingestStorage(p.StorageReport{
+			ID:         runnerID,
+			At:         now,
+			AdminBytes: 1000,
+			AdminState: p.StorageMeasured,
+			Disk:       p.StorageDisk{State: p.StorageMeasured, TotalBytes: 10000, FreeBytes: 5000},
+			Entries: []p.StorageEntry{
+				{Label: storageCacheLabel, Kind: p.StorageGoBuildCache, Bytes: 200, State: p.StorageMeasured, CacheID: goID},
+				{Label: p.StorageToolCacheLabel, Kind: p.StorageToolCache, Bytes: 0, State: p.StorageMissing, Reason: "the configured tool cache path does not exist", CacheID: toolID, CountedInAdmin: counted},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		s.storageMu.Lock()
+		sum = s.storageSummaryLocked(now)
+		s.storageMu.Unlock()
+		if sum.TotalState != p.StorageMeasured || sum.BuildCacheBytes != 200 || sum.TotalBytes != 1200 {
+			t.Fatalf("missing tool cache (counted=%v) degraded total: %+v", counted, sum)
+		}
+	}
+
+	// Unknown or estimated tool cache still degrades TotalState to estimated.
+	for _, st := range []string{p.StorageUnknown, p.StorageEstimated} {
+		now = now.Add(time.Second)
+		if err := s.ingestStorage(p.StorageReport{
+			ID:         runnerID,
+			At:         now,
+			AdminBytes: 1000,
+			AdminState: p.StorageMeasured,
+			Disk:       p.StorageDisk{State: p.StorageMeasured, TotalBytes: 10000, FreeBytes: 5000},
+			Entries: []p.StorageEntry{
+				{Label: storageCacheLabel, Kind: p.StorageGoBuildCache, Bytes: 200, State: p.StorageMeasured, CacheID: goID},
+				{Label: p.StorageToolCacheLabel, Kind: p.StorageToolCache, Bytes: 0, State: st, Reason: "walk failed", CacheID: toolID},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		s.storageMu.Lock()
+		sum = s.storageSummaryLocked(now)
+		s.storageMu.Unlock()
+		if sum.TotalState != p.StorageEstimated {
+			t.Fatalf("%s tool cache must degrade TotalState to estimated, got %+v", st, sum)
+		}
+	}
 }
 
 func TestLocalRunnerScopeDedupsContainedToolCache(t *testing.T) {
