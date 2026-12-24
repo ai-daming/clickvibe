@@ -334,10 +334,13 @@ describe('canvas approve refreshes immediately', () => {
     // Approve from the execution-timeline entry.
     await user.click(approveButtons[0])
     // The refreshed snapshot shows the closed ticket: the approve entry is
-    // gone without waiting for polling, and the delivery card keeps its
-    // own merge receipt status.
+    // gone without waiting for polling. #843: without completion evidence
+    // (no outcome) a closed+merged record reads 已关闭 — the delivery card
+    // keeps its read-only terminal state and the canvas offers no delivery
+    // section, no 已交付 guess.
     await vi.waitFor(() => expect(screen.queryAllByRole('button', { name: '批准交付' })).toHaveLength(0))
-    expect(screen.getByTestId('delivery-approval-card')).toHaveTextContent('已交付')
-    expect(screen.getByTestId('canvas-delivery')).toHaveTextContent('已交付')
+    expect(screen.getByTestId('delivery-approval-card')).toHaveTextContent('已关闭')
+    expect(screen.queryByTestId('canvas-delivery')).not.toBeInTheDocument()
+    expect(screen.getByTestId('canvas-progress')).toHaveTextContent('已关闭')
   })
 })

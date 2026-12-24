@@ -300,8 +300,18 @@ describe('V4 scenario 13: delivery approval card in the execution timeline', () 
   it('distinguishes the merged receipt and never re-offers approval on a delivered ticket', () => {
     vi.stubGlobal('fetch', vi.fn())
     const base = approvalItem(fullApproval)
-    renderChat(makeConv({ issue_id: '42' }), { ...base, status: 'closed', pr: { ...base.pr, merged: true } })
+    // A real merge receipt (evidence-backed outcome) reads 已交付; a bare
+    // closed+merged record stays 已关闭 per #843 — no 已交付 guess.
+    renderChat(makeConv({ issue_id: '42' }), { ...base, status: 'closed', outcome: 'delivered', pr: { ...base.pr, merged: true } })
     expect(screen.getByTestId('delivery-status')).toHaveTextContent('已交付')
+    expect(screen.queryAllByRole('button', { name: '批准交付' })).toHaveLength(0)
+  })
+
+  it('never marks a legacy closed+merged record without delivery evidence as 已交付', () => {
+    vi.stubGlobal('fetch', vi.fn())
+    const base = approvalItem(fullApproval)
+    renderChat(makeConv({ issue_id: '42' }), { ...base, status: 'closed', pr: { ...base.pr, merged: true } })
+    expect(screen.getByTestId('delivery-status')).toHaveTextContent('已关闭')
     expect(screen.queryAllByRole('button', { name: '批准交付' })).toHaveLength(0)
   })
 

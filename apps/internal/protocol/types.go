@@ -217,6 +217,11 @@ type Issue struct {
 	Body         string   `json:"body"`
 	URL          string   `json:"url,omitempty"`
 	Closed       bool     `json:"closed,omitempty"`
+	// Cancelled reports a cancellation the source host records on the
+	// issue itself (#843), such as a GitSocial issue in its native
+	// canceled state. Hosts without a native cancel state leave it false;
+	// history then reads a cancellation from the local decision records.
+	Cancelled    bool     `json:"cancelled,omitempty"`
 	Labels       []string `json:"labels,omitempty"`
 	Dependencies []string `json:"dependencies,omitempty"`
 }
@@ -988,6 +993,12 @@ type Item struct {
 	// Nil when no usage read was assembled; counts and token sums keep the
 	// UsageRow missing-vs-zero semantics.
 	Usage *UsageSummary `json:"usage,omitempty"`
+
+	// Outcome is the optional verified terminal state of a historical
+	// issue (#843): delivered, closed or cancelled, per HistoryOutcome.
+	// It never appears on open items or default open-list responses, and
+	// the original Status stays authoritative for existing callers.
+	Outcome HistoryOutcome `json:"outcome,omitempty"`
 
 	// The configured destination for delivery notices. PR.Base is a commit.
 	TargetBranch string `json:"-"`

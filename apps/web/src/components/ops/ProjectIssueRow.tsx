@@ -3,6 +3,11 @@ import { turnOf } from '../../lib/derive'
 import type { Item } from '../../api/types'
 import type { MemberCapsule } from './overviewModel'
 import {
+  outcomeBadgeClass,
+  outcomeBadgePhase,
+  outcomeLabel,
+} from './historyModel'
+import {
   blockedKind,
   firstStartCellText,
   progressCellText,
@@ -29,6 +34,9 @@ import { memberCapsuleText, memberTitle } from './overviewModel'
 // a click target, so both outcomes stay distinct.
 
 function badgeClass(it: Item, phase: ReturnType<typeof displayPhase>): string {
+  // #843: an evidence-backed terminal outcome wins over every derived phase —
+  // a closed-without-delivery record must not read 已交付.
+  if (it.outcome) return outcomeBadgeClass(it.outcome)
   const kind = blockedKind(it)
   if (kind === 'dependency') return 'bg-amber-100 text-amber-800'
   if (kind === 'checks' || kind === 'retry') return 'bg-accentSoft text-accent'
@@ -99,7 +107,13 @@ export default function ProjectIssueRow({
   onOpenTeam?: (project: string, issue: string) => void
 }) {
   const issueId = item.issue.id
-  const phase = displayPhase(turnOf({ issue_id: issueId }, item).phase, item)
+  // Terminal outcome (#843): the badge shows the evidence-backed state and
+  // keeps the row's existing 讨论 (title) and 团队 entrances; no execution
+  // action is offered from the row itself.
+  const outcome = outcomeLabel(item.outcome)
+  const phase = outcome
+    ? outcomeBadgePhase(item.outcome)!
+    : displayPhase(turnOf({ issue_id: issueId }, item).phase, item)
   const progress = progressCellText(item)
   const members = teamEntryMembers(item)
   const overflow = teamEntryOverflow(item)
@@ -163,7 +177,7 @@ export default function ProjectIssueRow({
             data-testid="status-badge"
           >
             <TurnIcon phase={phase} />
-            {rowStatusLabel(item)}
+            {outcome ?? rowStatusLabel(item)}
           </span>
         </Cell>
 

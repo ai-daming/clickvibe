@@ -22,6 +22,10 @@ const icons = {
 }
 
 export function displayPhase(phase: TurnPhase, item?: Item) {
+  // #843: an evidence-backed terminal outcome overrides the derived phase —
+  // delivered reads positive, closed/cancelled read inactive.
+  if (item?.outcome === 'delivered') return 'delivered'
+  if (item?.outcome) return 'inactive'
   if (item?.status === 'cancelled' || item?.status === 'paused') return 'inactive'
   if (phase === 'developing' && item?.progress?.stage === '独立审查中') return 'approving'
   return phase

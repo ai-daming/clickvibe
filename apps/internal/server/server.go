@@ -628,6 +628,11 @@ func (s *Server) liveItemWithLease(ctx context.Context, n string, i p.Issue, d d
 // selects one lease snapshot for status, question and activity together.
 func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 	x := p.Item{Project: n, Issue: i, Status: d.Hold, Detail: d.Detail, BlockedBy: s.itemBlockedBy(n, i), Proposal: itemProposal(&d)}
+	// A verified terminal outcome rides on every view of the item (#843),
+	// so the history detail of a known number carries the same semantics
+	// as the history listing. Open work keeps it empty; Status stays
+	// authoritative for existing callers.
+	x.Outcome = historyOutcome(i, d)
 	if d.Delivery != nil {
 		x.PR = d.Delivery.PR
 		x.TargetBranch = s.projects[n].Base

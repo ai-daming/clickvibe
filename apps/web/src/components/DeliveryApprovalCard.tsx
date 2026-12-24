@@ -32,7 +32,9 @@ interface ApprovalCandidate {
 }
 
 export default function DeliveryApprovalCard({ item, targetBranch, onOpenReview, ...approval }: Props) {
-  const approving = item.status === 'approval'
+  // #843: a legacy approval status carrying a terminal outcome is history —
+  // it must never offer 批准交付, matching the canvas gating.
+  const approving = item.status === 'approval' && !item.outcome
   const head = typeof item.pr?.head === 'string' ? item.pr.head : ''
   const base = typeof item.pr?.base === 'string' ? item.pr.base : ''
   const branch = typeof targetBranch === 'string' ? targetBranch.trim() : ''
