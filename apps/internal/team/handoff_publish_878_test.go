@@ -29,7 +29,7 @@ func publishShapedHandoff(conclusion string) *p.Handoff {
 			"reviewer: " + conclusion,
 			"candidate c0ffee1",
 			"changed files: guard.go, guard_test.go",
-			"check 1 passed (go test ./...)",
+			"check 0 passed (go test ./...)",
 		}, "\n"),
 		Summary: conclusion,
 		Queue:   &p.QueueDerivation{Origin: "c0ffee1", OriginBase: "base0000", Synth: "5ynth000", SynthBase: "base0000"},
@@ -106,7 +106,7 @@ func TestPublishShapedHandoffCarriesConclusionOnce(t *testing.T) {
 			"worker dev (self-reported summary, commits deadbee, based on base0000): added the export guard",
 			"candidate c0ffee1",
 			"changed files: guard.go, guard_test.go",
-			"check 1 passed (go test ./...)",
+			"check 0 passed (go test ./...)",
 			"Machine re-verification",
 			"# Review history",
 			"Conclusion: " + conclusion,
@@ -164,7 +164,7 @@ func TestPublishShapedHandoffMultiLineConclusion(t *testing.T) {
 		"worker dev (self-reported summary, commits deadbee, based on base0000): added the export guard",
 		"candidate c0ffee1",
 		"changed files: guard.go, guard_test.go",
-		"check 1 passed (go test ./...)",
+		"check 0 passed (go test ./...)",
 		"Conclusion: " + conclusion,
 	} {
 		if !strings.Contains(in, want) {
@@ -247,28 +247,64 @@ func TestPublishDeliveryEvidenceShapeRules(t *testing.T) {
 		"reviewer: approved",
 		"candidate h",
 		"changed files: f.txt",
+		"check 0 passed (go test ./...)",
 	}, "\n")
 	if ev, ok := publishDeliveryEvidence(rec, mk(full)); !ok || ev != strings.Join([]string{
 		"worker w (self-reported summary, commits c, based on b): edit",
 		"candidate h",
 		"changed files: f.txt",
+		"check 0 passed (go test ./...)",
 	}, "\n") {
 		t.Fatalf("exact shape must strip only the conclusion line: %q %v", ev, ok)
 	}
+	// A multi-line conclusion is recognized only as the whole adjacent
+	// segment of exactly its own lines.
+	multi := p.Review{Decision: "approve", Head: "h", Base: "b", Digest: "d",
+		Message: "approved\nsecond line", Evidence: "own facts"}
+	multiEvidence := strings.Join([]string{
+		"worker w: edit",
+		"reviewer: approved",
+		"second line",
+		"candidate h",
+		"changed files: f.txt",
+		"checks: none configured",
+	}, "\n")
+	if ev, ok := publishDeliveryEvidence(multi, mk(multiEvidence)); !ok || ev != strings.Join([]string{
+		"worker w: edit",
+		"candidate h",
+		"changed files: f.txt",
+		"checks: none configured",
+	}, "\n") {
+		t.Fatalf("multi-line conclusion must strip the whole segment: %q %v", ev, ok)
+	}
+	// The identical producer shape without a checks block is not recognized:
+	// the checks block is part of the generated structure.
+	noChecks := strings.Join([]string{
+		"worker w (self-reported summary, commits c, based on b): edit",
+		"reviewer: approved",
+		"candidate h",
+		"changed files: f.txt",
+	}, "\n")
 	// Identical evidence on both sides is not the publish shape; the exact
 	// text match in handoffRound handles it.
 	if _, ok := publishDeliveryEvidence(rec, mk("own facts")); ok {
 		t.Fatal("record-shaped evidence must not be reported as publish-generated")
 	}
 	for name, evidence := range map[string]string{
-		"no conclusion segment": "worker w: edit\ncandidate h\nchanged files: f.txt",
-		"conclusion twice":      full + "\nreviewer: approved",
-		"no candidate line":     "worker w: edit\nreviewer: approved\nchanged files: f.txt",
-		"no changed-files line": "worker w: edit\nreviewer: approved\ncandidate h",
-		"other candidate named": "worker w: edit\nreviewer: approved\ncandidate x\nchanged files: f.txt",
-		"conclusion not a line": "worker w: edit\nreviewer: approved extra\ncandidate h\nchanged files: f.txt",
-		"empty evidence":        "",
-		"conclusion only":       "reviewer: approved",
+		"no conclusion segment":                 "worker w: edit\ncandidate h\nchanged files: f.txt\ncheck 0 passed (go test ./...)",
+		"conclusion twice":                      full + "\nreviewer: approved",
+		"no candidate line":                     "worker w: edit\nreviewer: approved\nchanged files: f.txt\ncheck 0 passed (go test ./...)",
+		"no changed-files line":                 "worker w: edit\nreviewer: approved\ncandidate h\ncheck 0 passed (go test ./...)",
+		"no checks line":                        noChecks,
+		"candidate before reviewer":             "worker w: edit\ncandidate h\nreviewer: approved\nchanged files: f.txt\ncheck 0 passed (go test ./...)",
+		"changed files before candidate":        "worker w: edit\nreviewer: approved\nchanged files: f.txt\ncandidate h\ncheck 0 passed (go test ./...)",
+		"line between conclusion and candidate": "worker w: edit\nreviewer: approved\nnote: something else\ncandidate h\nchanged files: f.txt\ncheck 0 passed (go test ./...)",
+		"checks not the producer start":         "worker w: edit\nreviewer: approved\ncandidate h\nchanged files: f.txt\ncheck 1 passed (go test ./...)",
+		"other candidate named":                 "worker w: edit\nreviewer: approved\ncandidate x\nchanged files: f.txt\ncheck 0 passed (go test ./...)",
+		"candidate line twice":                  "worker w: edit\nreviewer: approved\ncandidate h\nchanged files: f.txt\ncheck 0 passed (go test ./...)\ncandidate h",
+		"conclusion not a line":                 "worker w: edit\nreviewer: approved extra\ncandidate h\nchanged files: f.txt\ncheck 0 passed (go test ./...)",
+		"empty evidence":                        "",
+		"conclusion only":                       "reviewer: approved",
 	} {
 		if _, ok := publishDeliveryEvidence(rec, mk(evidence)); ok {
 			t.Fatalf("%s must not be recognized as the publish shape", name)
