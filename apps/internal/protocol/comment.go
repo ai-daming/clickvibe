@@ -23,10 +23,11 @@ type Comment struct {
 	// options belong to; empty for ordinary free-form comments.
 	QuestionID string `json:"question_id,omitempty"`
 	// ExpectedWaitID binds the comment to the waiting instance the caller
-	// saw (#876). A nil field keeps legacy behavior: callers that never
-	// heard of the identity are not refused. A non-nil value — including
-	// the empty string — must match the issue's current verifiable wait
-	// identity before the comment is written.
+	// saw (#876), with the same semantics as Action.ExpectedWaitID: nil
+	// means a legacy caller with no expectation (no enforcement); a
+	// non-empty value must match the current live wait identity; an
+	// explicit empty string is a stale or unknown identity and is refused
+	// before the comment is posted.
 	ExpectedWaitID *string `json:"expected_wait_id,omitempty"`
 
 	NeedsInput bool `json:"-"` // Live Team signal, never part of the stored comment.
