@@ -1,10 +1,55 @@
 package protocol
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
 )
+
+func TestJobResumeUnavailableReasonJSON(t *testing.T) {
+	const reason = "没有已归档的就绪回执"
+	for _, tc := range []struct {
+		name   string
+		input  string
+		reason string
+	}{
+		{name: "legacy dispatch", input: `{"head":"48402809"}`},
+		{name: "reason provided", input: `{"head":"48402809","resume_unavailable_reason":"` + reason + `"}`, reason: reason},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var job Job
+			if err := json.Unmarshal([]byte(tc.input), &job); err != nil {
+				t.Fatal(err)
+			}
+			if job.ResumeUnavailableReason != tc.reason {
+				t.Fatalf("decoded reason = %q, want %q", job.ResumeUnavailableReason, tc.reason)
+			}
+			encoded, err := json.Marshal(job)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(encoded, &fields); err != nil {
+				t.Fatal(err)
+			}
+			got := fields["resume_unavailable_reason"]
+			if tc.reason == "" {
+				if got != nil {
+					t.Fatalf("empty reason must be omitted, got %s", got)
+				}
+				return
+			}
+			want, err := json.Marshal(tc.reason)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != string(want) {
+				t.Fatalf("encoded reason = %s, want %s", got, want)
+			}
+		})
+	}
+}
 
 func TestValidID(t *testing.T) {
 	for _, id := range []string{"designer", "ui-1", "a.b_c-d", "A9_"} {
