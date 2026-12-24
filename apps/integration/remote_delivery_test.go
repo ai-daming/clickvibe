@@ -21,7 +21,7 @@ import (
 )
 
 func TestRemoteRunnerExpiredLease(t *testing.T) {
-	for _, mode := range []string{"fresh-then-empty", "dependency-blocked", "uncontested-wake"} {
+	for _, mode := range []string{"fresh-then-empty", "dependency-blocked", "uncontested-wake", "pause", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			var wakeErr, wakeTick, staleBundle execProbe
@@ -40,11 +40,16 @@ func TestRemoteRunnerExpiredLease(t *testing.T) {
 							probe = &wakeErr
 						}
 					case execAPI + "tick":
-						_, _, attemptedDelivery := staleBundle.Last()
+						// The test's own raw tick carries no Runner ID; pass it
+						// through unrecorded so only real client ticks land in wakeTick.
+						if r.Header.Get("X-ClickVibe-Runner-ID") == "" {
+							next.ServeHTTP(w, r)
+							return
+						}
 						_, _, attemptedRead := wakeErr.Last()
-						// No live heartbeats reach the Server while A is offline.
-						// The test's own raw tick probe has no Runner identity.
-						if r.Header.Get("X-ClickVibe-Runner-ID") != "" && !attemptedDelivery && !attemptedRead {
+						_, _, attemptedDelivery := staleBundle.Last()
+						// Suppress background heartbeats until the first wake request.
+						if !attemptedRead && !attemptedDelivery {
 							w.WriteHeader(http.StatusServiceUnavailable)
 							return
 						}
@@ -109,24 +114,66 @@ func TestRemoteRunnerExpiredLease(t *testing.T) {
 			}
 
 			var dependent p.Issue
-			if mode == "fresh-then-empty" {
-				fresh := f.issue("fresh Tier-1 work", "independent change")
-				c, done := startRemoteCandidate(f, b, "fresh.txt", "fresh", nil)
+			manualStop := mode == "pause" || mode == "cancel"
+			wantStatus := "paused"
+			if mode == "cancel" {
+				wantStatus = "cancelled"
+			}
+			assertStopped := func() {
+				t.Helper()
+				it, err := f.desk.Item(f.ctx, f.project.Name, original.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if it.Status != wantStatus {
+					t.Fatalf("manual stop status = %q, want %q", it.Status, wantStatus)
+				}
+				if it.Issue.Closed {
+					t.Fatal("manually stopped issue must not be closed")
+				}
+				if teams := f.status().Teams; len(teams) != 0 {
+					t.Fatalf("stopped Team still appears active: %+v", teams)
+				}
+				pr, err := f.host.Lookup(f.ctx, original.ID, old.job.Branch)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if pr.ID != "" {
+					t.Fatalf("stopped issue published a PR: %q", pr.ID)
+				}
+				comments, err := f.host.Comments(f.ctx, original.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(comments) != 0 {
+					t.Fatalf("stopped issue received %d extra comments", len(comments))
+				}
+			}
+			if manualStop {
+				if err := f.desk.Act(f.ctx, p.Action{Project: f.project.Name, Issue: original.ID, Action: mode, Text: "manual stop"}); err != nil {
+					t.Fatal(err)
+				}
+				assertStopped()
+			} else {
+				if mode == "fresh-then-empty" {
+					fresh := f.issue("fresh Tier-1 work", "independent change")
+					c, done := startRemoteCandidate(f, b, "fresh.txt", "fresh", nil)
+					if err := f.finished(done); err != nil {
+						t.Fatal(err)
+					}
+					f.merged(c, fresh)
+				} else {
+					dependent = f.issue("blocked Tier-1 work", "Depends-on: #"+original.ID)
+				}
+
+				replacement, done := startRemoteCandidate(f, b, "feature.txt", "from ubuntu", nil)
 				if err := f.finished(done); err != nil {
 					t.Fatal(err)
 				}
-				f.merged(c, fresh)
-			} else {
-				dependent = f.issue("blocked Tier-1 work", "Depends-on: #"+original.ID)
-			}
-
-			replacement, done := startRemoteCandidate(f, b, "feature.txt", "from ubuntu", nil)
-			if err := f.finished(done); err != nil {
-				t.Fatal(err)
-			}
-			f.merged(replacement, original)
-			if replacement.job.Claim == old.job.Claim {
-				t.Fatal("replacement reused the expired claim")
+				f.merged(replacement, original)
+				if replacement.job.Claim == old.job.Claim {
+					t.Fatal("replacement reused the expired claim")
+				}
 			}
 			refs := git(t, f.project.Path, "show-ref")
 			if code, h := f.request(http.MethodPost, execAPI+"tick", old.job.Claim, nil); code != 409 || h.Get("X-ClickVibe-Lease-Expired") != "" {
@@ -136,8 +183,16 @@ func TestRemoteRunnerExpiredLease(t *testing.T) {
 			if err := f.finished(oldDone); !errors.Is(err, node.ErrRevoked) {
 				t.Fatalf("old delivery must fail with ErrRevoked: %v", err)
 			}
-			if code, _, seen := staleBundle.Last(); !seen || code != 409 {
-				t.Fatalf("revoked bundle returned HTTP %d, seen %v", code, seen)
+			code, hdr, seen := staleBundle.Last()
+			if !seen || code != 409 {
+				t.Fatalf("stale bundle not answered with 409: HTTP %d, headers %q, seen %v", code, hdr, seen)
+			}
+			// A real client bundle that reports the expired lease must be followed
+			// by a confirming revocation tick recorded without the expiry header.
+			if hdr == "1" {
+				if code, hdr, seen := wakeTick.Last(); !seen || code != 409 || hdr != "" {
+					t.Fatalf("real client revocation tick not recorded: HTTP %d, headers %q, seen %v", code, hdr, seen)
+				}
 			}
 			var logs struct{ Events []p.Event }
 			q := url.Values{"project": {f.project.Name}, "issue": {original.ID}, "kind": {p.TeamDiagnosticKind}}.Encode()
@@ -154,6 +209,10 @@ func TestRemoteRunnerExpiredLease(t *testing.T) {
 			}
 			if got := git(t, f.project.Path, "show-ref"); got != refs {
 				t.Fatal("revoked Runner changed Server refs")
+			}
+			if manualStop {
+				assertStopped()
+				return
 			}
 			if got := git(t, f.project.Path, "show", "main:feature.txt"); got != "from ubuntu" {
 				t.Fatalf("revoked delivery changed merged content: %q", got)
