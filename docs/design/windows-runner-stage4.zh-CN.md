@@ -29,7 +29,7 @@
 
 ## 自动化与证据边界
 
-- [过期租约集成测试](../../apps/integration/remote_delivery_test.go)验证普通任务优先、无人接手续回与旧任务交回。补充暂停和取消后通过实际客户端交回的验证。
-- [Worker 恢复](../../apps/internal/node/e2e_worker_progress_recovery_test.go)对照整合前、部分整合及评审启动失败。评审恢复测试还需覆盖正式审查依据与原件缺失。包含 Server 的测试由支持 Server 的平台运行，Windows 验证独立 Runner 与远端 Server 的真实交互。
-- macOS 上两套测试夹具绑定同一沙箱路径，当前 Node 测试编译失败。Windows Node 测试还因本地嵌入 Server 引入尚未移植的 Backup 与 Intake。将跨模块测试与 Runner 自身测试按真实依赖分开，保留所有断言，不向生产代码增加测试开关。
+- [过期租约集成测试](../../apps/integration/remote_delivery_test.go)验证普通任务优先、无人接手续回以及暂停、取消后的旧客户端交回。[双 Runner 接管测试](../../apps/integration/remote_progress_takeover_test.go)在新机领取后、交付前验证旧客户端保存进度和正式交回均被拒绝。
+- [Worker 恢复](../../apps/internal/node/e2e_worker_progress_recovery_test.go)对照整合前、部分整合及评审启动失败。[评审恢复](../../apps/internal/server/e2e_review_recovery_test.go)覆盖正式审查依据与原件缺失。原来放在 Node 的跨模块测试在 macOS 重复绑定沙箱路径，在 Windows 引入尚未移植的 Backup 与 Intake。现在由 Server 测试目标复用已有夹具，保留原有断言。
+- [双向实机验收记录](windows-runner-stage4-acceptance.zh-CN.md)列出原机提交、接管起点、评审检查和交回结果。
 - 只运行受影响的定向用例和实机场景。无人登录、Windows 原生 Server、Intake 和 Backup 留待后续阶段，实机环境不连接生产系统。
