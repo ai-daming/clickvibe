@@ -83,6 +83,9 @@ type operation struct {
 	Message      string       `json:"message"`
 	To           string       `json:"to"`
 	Integrate    []string     `json:"integrate"`
+	// Options are cv_needs_input's explicit answer choices, when the asker
+	// supplied real ones. Empty keeps an ordinary free-form question.
+	Options []string `json:"options"`
 	// ProposedTitle/ProposedBody extend cv_needs_input with a concrete Issue
 	// body correction. The Team records the proposal with the Server, bound
 	// to the claimed issue version, before asking the human.
@@ -803,7 +806,7 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 				}
 				text += "\n\n" + proposalText(prop)
 			}
-			q := protocol.Comment{RequestID: rand.Text(), Role: "lead", Text: text, NeedsInput: true}
+			q := protocol.Comment{RequestID: rand.Text(), Role: "lead", Text: text, NeedsInput: true, Options: questionOptions(out.Options)}
 			if err := t.sink.Comment(ctx, q); err != nil {
 				return protocol.Result{}, t.failf(ctx, "lead", "post comment: %s", protocol.Diagnostic(err.Error()))
 			}
@@ -871,6 +874,20 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 
 		}
 	}
+}
+
+// questionOptions keeps only the real answer choices supplied to
+// cv_needs_input: surrounding whitespace is removed and blank entries are
+// dropped. With no real choice the question stays free-form and the Comment
+// carries no options field at all.
+func questionOptions(raw []string) []string {
+	var out []string
+	for _, opt := range raw {
+		if opt = strings.TrimSpace(opt); opt != "" {
+			out = append(out, opt)
+		}
+	}
+	return out
 }
 
 // discussionNotice opens a reply-only round: no formal decisions or edits,

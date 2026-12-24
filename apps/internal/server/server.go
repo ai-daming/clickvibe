@@ -1183,6 +1183,12 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		return e
 	}
 	defer unlock()
+	if e := optionReplyMisuse(a); e != nil {
+		return e
+	}
+	if emptyOptionAnswer(a) {
+		return s.refuse(a, "human decision requires text")
+	}
 	i, e := s.hosts[pr.Name].Get(ctx, a.Issue)
 	if e != nil {
 		return e
@@ -1201,15 +1207,24 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if _, paged := s.hosts[pr.Name].(p.IssuePager); paged && historical(i, s.pl(pr.Name).enrolledAt()) {
 		d.Prior = &priorIssue{ID: i.ID, CreatedAt: i.CreatedAt}
 	}
-	// A Web reply that carries its request ID is verified against the issue's
-	// real comment thread before any status check or write: a retry whose
-	// response was lost stays idempotent and never clears a new round's
-	// question or hold. Non-web calls and replies without an ID keep the
-	// ordinary path.
-	if a.Action == "reply" && a.Source == "web" && a.RequestID != "" {
-		done, e := s.webReplyReplay(ctx, s.hosts[pr.Name], i.ID, d.Hold, a)
+	// A Web reply that carries its request ID (and any request-bound option
+	// reply) is verified against the issue's real comment thread before any
+	// status check or write: a retry whose response was lost stays idempotent
+	// and never clears a new round's question or hold. A new option reply is
+	// additionally verified against the exact live question and its published
+	// options before anything is written; only the matching answer is bound.
+	// Non-web free-form calls and replies without an ID keep the ordinary path.
+	optionReuse := false
+	if optionReplyBound(a) {
+		done, cs, e := s.webReplyReplay(ctx, s.hosts[pr.Name], pr.Name, i.ID, d.Hold, a)
 		if e != nil || done {
 			return e
+		}
+		if a.QuestionID != "" {
+			optionReuse, e = s.verifyOptionReply(pr.Name, i.ID, a, cs)
+			if e != nil {
+				return e
+			}
 		}
 	}
 	if a.ExpectedStatus != "" {
@@ -1406,8 +1421,23 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			gateStale = p.FeedbackDigest(humanFeedback(cs)) != d.Delivery.FeedbackDigest
 		}
 		if a.Text != "" {
-			if err := s.postComment(ctx, pr.Name, i.ID, p.Comment{Role: "user", Text: a.Text, RequestID: a.RequestID}); err != nil {
-				return s.auditFailure(a, err, "评论写入结果未确认；先核对评论实际状态，勿重复写入")
+			if optionReuse {
+				// The same question already carries this delivered answer
+				// under an earlier request ID: complete that answer without
+				// writing the comment a second time, clearing only that exact
+				// question.
+				s.setQuestion(s.owner(pr.Name, i.ID), a.QuestionID, "")
+			} else {
+				c := p.Comment{Role: "user", Text: a.Text, RequestID: a.RequestID,
+					QuestionID: a.QuestionID}
+				if err := s.postComment(ctx, pr.Name, i.ID, c); err != nil {
+					unknown := a.QuestionID != "" || (a.Source == "web" && a.RequestID != "")
+					if unknown {
+						uerr := fmt.Errorf("%w（评论写入结果未确认：%s）", p.ErrReplyUnknown, Safe(err))
+						return s.auditFailure(a, uerr, "评论写入结果未确认；先核对评论实际状态，勿重复写入")
+					}
+					return s.auditFailure(a, err, "评论写入结果未确认；先核对评论实际状态，勿重复写入")
+				}
 			}
 		}
 		if d.Delivery != nil && !gateStale {
