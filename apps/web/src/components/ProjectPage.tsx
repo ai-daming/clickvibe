@@ -24,6 +24,8 @@ interface Props {
   loading: boolean
   refresh: () => void
   openIssue: (project: string, id: string, tab?: 'body') => void
+  /** Issue #841: open the shared team dialog for one listed issue. */
+  onOpenTeam?: (project: string, id: string) => void
   onLocate?: (target: OpsLocateTarget) => void
   initialLocate?: LogLocate | UsageLocate | null
 }
@@ -37,6 +39,7 @@ export default function ProjectPage({
   loading,
   refresh,
   openIssue,
+  onOpenTeam,
   onLocate,
   initialLocate,
 }: Props) {
@@ -109,7 +112,13 @@ export default function ProjectPage({
           <ul className="space-y-2">
             {results.map((it) => (
               <li key={itemKey(it)}>
-                <OpsItemCard item={it} now={now} downstream={downstream.get(itemKey(it)) ?? 0} onOpen={openIssue} />
+                <OpsItemCard
+                  item={it}
+                  now={now}
+                  downstream={downstream.get(itemKey(it)) ?? 0}
+                  onOpen={openIssue}
+                  onOpenTeam={onOpenTeam}
+                />
               </li>
             ))}
           </ul>
