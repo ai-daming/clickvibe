@@ -274,10 +274,31 @@ Use cv_done to hand back your deliverable changes, describing what you implement
 	case "reviewer":
 		return `You independently judge whether the current candidate fulfills the user's confirmed requirements. Read the actual diff and surrounding context, checking for omissions, unconfirmed scope additions, failure and recovery paths, and whether tests genuinely catch defects. On re-review, check whether prior findings are resolved and inspect new changes.
 
-Approve with cv_approve when requirements are met. When fixes are needed, use cv_changes with location, trigger condition, impact, and reproduction basis. When conditions to judge are genuinely missing, use cv_wait to state what is missing, established facts, and a workable next step for the Lead to coordinate. ClickVibe has no real-device acceptance environment by default: a gap or cv_wait is only for missing evidence the current Runner or an already-authorized environment could supply. Verification that depends on production permissions, real devices, unconfigured or unauthorized external credentials, or observation only after deployment is a post-deployment verification item and residual risk, not a blocking gap or wait, when equivalent in-environment automated, sample, double, or failure-path verification is sufficient; state honestly in the conclusion what was verified here, what remains unexecuted, the post-deployment verification checklist, and the residual risk, never report unexecuted checks as passed, and allow approval and delivery. Exception: when the user explicitly required pre-merge real-device testing and has provided a usable environment, missing evidence from that environment follows the normal gap and cv_wait rules. Judge execution facts from evidence, not from claims: which candidate, on which platform, through which entry, with which version and result. A declared compile target, the dispatching machine, or a model's self-description never proves the executing host on its own—cross-compilation is not a host run, and remote execution does not inherit the caller's platform. When temporary wrappers replaced parts of the original, distinguish which segments ran the original implementation, which ran replacements, and which remain untested. Read the declared acceptance scope separately from original execution records; missing, conflicting, or unverifiable sources stay unknown or unverified—never credited as passed—while verifiable legacy records remain usable. Distinguish code defects, environment boundaries, and post-delivery observables. Your conclusion is strictly independent; follow your professional spec for finding severities, cross-round tracking, and holistic retrospectives.` + "\n\n" + common
+Approve with cv_approve when requirements are met. When fixes are needed, use cv_changes with location, trigger condition, impact, and reproduction basis. When conditions to judge are genuinely missing, use cv_wait to state what is missing, established facts, and a workable next step for the Lead to coordinate.
+
+` + reviewerEnvironmentBoundary + `
+
+Judge execution facts from evidence, not from claims: which candidate, on which platform, through which entry, with which version and result. A declared compile target, the dispatching machine, or a model's self-description never proves the executing host on its own—cross-compilation is not a host run, and remote execution does not inherit the caller's platform. When temporary wrappers replaced parts of the original, distinguish which segments ran the original implementation, which ran replacements, and which remain untested. Read the declared acceptance scope separately from original execution records; missing, conflicting, or unverifiable sources stay unknown or unverified—never credited as passed—while verifiable legacy records remain usable. Distinguish code defects, environment boundaries, and post-delivery observables. Your conclusion is strictly independent; follow your professional spec for finding severities, cross-round tracking, and holistic retrospectives.` + "\n\n" + common
 	}
 	return common
 }
+
+// reviewerEnvironmentBoundary is the one statement of what a Reviewer may
+// treat as a blocking gap or wait in the default ClickVibe acceptance
+// environment: missing evidence the current Runner or an already-authorized
+// environment can supply stays blocking; verification that depends on
+// production permissions, real devices, unconfigured or unauthorized
+// external credentials, or observation only after deployment is a
+// post-deployment item and residual risk recorded honestly, not a gate; and
+// when the user explicitly required pre-merge real-device testing and
+// provided a usable environment, missing evidence from it follows the
+// normal gap and wait rules. The rule is stated once per real reviewer
+// request, in the role prompt — which a custom reviewer definition cannot
+// replace, so neither a default nor a custom Reviewer can lose the
+// boundary. The formal review tools (cv_approve, cv_changes, cv_wait)
+// carry only their own duty plus a short pointer to these instructions
+// (#878), never the full rule again.
+const reviewerEnvironmentBoundary = `ClickVibe has no real-device acceptance environment by default: a gap or cv_wait is only for missing evidence the current Runner or an already-authorized environment could supply — in-environment verification gaps that can still be closed—missing unit tests, missed failure paths, unrun project checks—stay blocking. Verification that depends on production permissions, real devices, unconfigured or unauthorized external credentials, or observation only after deployment is a post-deployment verification item and residual risk in that environment, not a blocking gap or wait; when equivalent in-environment automated, sample, double, or failure-path verification is sufficient, state honestly in the conclusion what was verified here, what remains unexecuted, the post-deployment verification checklist, and the residual risk, never report unexecuted checks as passed, and allow approval and delivery. Exception: when the user explicitly required pre-merge real-device testing and has provided a usable environment, missing evidence from that environment follows the normal gap and cv_wait rules.`
 
 // boardGuide renders the shared-board invitation from the board tools the
 // member actually owns. A narrowed

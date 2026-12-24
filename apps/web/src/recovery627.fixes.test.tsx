@@ -40,7 +40,7 @@ function stubWorkspace(convItem: Item, actions: (path: string, init?: RequestIni
 
 describe('real reply from the waiting decision card', () => {
   it('sends the reply action and clears the composer only after success', async () => {
-    const item = makeItem({ status: 'needs_input', detail: '请确认部署范围' })
+    const item = makeItem({ status: 'needs_input', result: { kind: 'needs_input', question: '请确认部署范围', wait_id: 'hold-a' } })
     const fetchMock = stubWorkspace(item, (path) => {
       expect(path).toBe('/api/actions')
       return jsonResponse({ ok: true })
@@ -62,6 +62,7 @@ describe('real reply from the waiting decision card', () => {
         action: 'reply',
         text: '答复：选 A 方案，请继续',
         expected_status: 'needs_input',
+        expected_wait_id: 'hold-a',
       })
     })
     // Exactly one request: the reply action itself writes the comment on
@@ -122,7 +123,7 @@ describe('real reply from the waiting decision card', () => {
     const sentCard = screen.getByTestId('sent-attachments')
     expect(sentCard).toHaveTextContent('已发送附件：shot.png')
     expect(sentCard).toHaveTextContent('已送达，重试不会重复发送')
-    expect(screen.getByTestId('pending-reply')).toHaveTextContent('待重试答复：答复：按截图改')
+    expect(screen.getByTestId('pending-reply')).toHaveTextContent('待重试说明：答复：按截图改')
     expect(input).toHaveValue('答复：按截图改')
     // Retry: only the reply action is resubmitted — the delivered
     // attachment is never re-uploaded or written a second time.
@@ -169,7 +170,7 @@ describe('real reply from the waiting decision card', () => {
     await user.click(screen.getByRole('button', { name: '发送' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('服务出现内部错误')
     expect(screen.getByTestId('sent-attachments')).toHaveTextContent('已发送附件：repo-shot.png')
-    expect(screen.getByTestId('pending-reply')).toHaveTextContent('待重试答复：按仓库截图改')
+    expect(screen.getByTestId('pending-reply')).toHaveTextContent('待重试说明：按仓库截图改')
     expect(input).toHaveValue('按仓库截图改')
     // The upload carries files and a correlation ID. Retry only the reply.
     const writePaths = () =>
@@ -186,6 +187,7 @@ describe('real reply from the waiting decision card', () => {
       issue: '42',
       attachments: [],
       request_id: expect.stringMatching(/^[A-Za-z0-9_-]+$/),
+      expected_wait_id: '',
     })
     await user.click(screen.getByRole('button', { name: '发送' }))
     await vi.waitFor(() => {

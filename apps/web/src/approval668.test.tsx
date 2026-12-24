@@ -177,6 +177,7 @@ describe('#668 Web Console approval evidence', () => {
       project: 'demo',
       issue: '668',
       expected_status: 'approval',
+      expected_wait_id: '',
       head,
       action: 'approve',
     })
@@ -249,6 +250,7 @@ describe('#668 Web Console approval evidence', () => {
       project: 'demo',
       issue: '668',
       expected_status: 'approval',
+      expected_wait_id: '',
       head,
       action: 'approve',
     })
