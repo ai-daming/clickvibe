@@ -17,6 +17,7 @@ import (
 // differently named replacement launch overwrites it, and finishLaunch
 // clears it — no residue after end.
 func TestSnapshotCurrentModelTracksLiveLaunch(t *testing.T) {
+	t.Parallel()
 	tm := &team{session: "sess-abc", inbox: map[string][]msg{}, sink: &memSink{}}
 	m := &member{id: "dev", role: "worker"}
 	tm.members = map[string]*member{"dev": m}
@@ -70,6 +71,7 @@ func TestSnapshotCurrentModelTracksLiveLaunch(t *testing.T) {
 // real for the launch, but never invented into a named current model, and
 // the CLI binary label is never shown as one.
 func TestSnapshotCurrentModelOmitsDefaults(t *testing.T) {
+	t.Parallel()
 	tm := &team{session: "sess-abc", inbox: map[string][]msg{}, sink: &memSink{}}
 	m := &member{id: "dev", role: "worker"}
 	tm.members = map[string]*member{"dev": m}
@@ -101,6 +103,7 @@ func TestSnapshotCurrentModelOmitsDefaults(t *testing.T) {
 // the same run association and live-model rules hold for the quiescent
 // registration sample, and a member seen between launches carries none.
 func TestSnapshotBindingCarriesAssociation(t *testing.T) {
+	t.Parallel()
 	tm := &team{session: "sess-abc", inbox: map[string][]msg{}, sink: &memSink{}}
 	m := &member{id: "lead", role: "lead"}
 	tm.members = map[string]*member{"lead": m}
@@ -149,6 +152,7 @@ func (fakeJournal) Record(LaunchRecord) {}
 // logModel-failure return can no longer name a model the member is not
 // running.
 func TestSnapshotModelClearsAtCLIExit(t *testing.T) {
+	t.Parallel()
 	tm := &team{session: "sess-abc", inbox: map[string][]msg{}, sink: &memSink{}}
 	m := &member{id: "dev", role: "worker"}
 	tm.members = map[string]*member{"dev": m}
@@ -183,6 +187,7 @@ func TestSnapshotModelClearsAtCLIExit(t *testing.T) {
 // early, so the clear must already have happened at the CLI exit, not wait
 // for a finishLaunch that never runs on that path.
 func TestSnapshotModelClearSurvivesLogFailureReturn(t *testing.T) {
+	t.Parallel()
 	tm := &team{session: "sess-abc", inbox: map[string][]msg{}, sink: &memSink{}}
 	m := &member{id: "dev", role: "worker"}
 	tm.members = map[string]*member{"dev": m}
@@ -211,6 +216,7 @@ func TestSnapshotModelClearSurvivesLogFailureReturn(t *testing.T) {
 // fallback candidate never clears the newer launch's live facts, whether the
 // clear or the seal comes late.
 func TestSnapshotModelClearLeavesReplacementAlone(t *testing.T) {
+	t.Parallel()
 	tm := &team{session: "sess-abc", inbox: map[string][]msg{}, sink: &memSink{}}
 	m := &member{id: "dev", role: "worker"}
 	tm.members = map[string]*member{"dev": m}

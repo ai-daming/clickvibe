@@ -18,7 +18,7 @@ import (
 )
 
 func TestTimeoutCancelsModelProcessAndDescendants(t *testing.T) {
-	useSandboxStandinIfNestedDenied(t)
+	parallelSyncTest(t)
 	repo, bin, dir := launchFixture(t)
 	base := headSHA(t, repo)
 	lead := fakeModelIn(t, bin, "lead", "", []string{

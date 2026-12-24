@@ -27,6 +27,7 @@ func defNames(s *toolSession) []string {
 // before the tool existed binds unchanged — is never told the tool exists:
 // no reset paragraph, no cv_reset mention, every other formal handoff kept.
 func TestNarrowedLeadResetPrompt(t *testing.T) {
+	t.Parallel()
 	full := memberInstructions(&team{}, &member{id: "lead", role: "lead"})
 	if !strings.Contains(full, "cv_reset") || !strings.Contains(full, "systematic rework") {
 		t.Fatal("a full Lead keeps the design-reset paragraph", full)
@@ -75,6 +76,7 @@ func TestNarrowedLeadResetPrompt(t *testing.T) {
 // definitions sharing one display name: resolution is by ID alone, so equal
 // names never merge unequal guidance.
 func TestCrossRoleReuseAndDisplayNameCollisions(t *testing.T) {
+	t.Parallel()
 	skill := filepath.Join(t.TempDir(), "shared.md")
 	if err := os.WriteFile(skill, []byte("通用方法论：先复现再修改。"), 0o600); err != nil {
 		t.Fatal(err)
@@ -134,6 +136,7 @@ func TestCrossRoleReuseAndDisplayNameCollisions(t *testing.T) {
 // new content, and the version moves with a command change even when the
 // definition rides on the role's default model.
 func TestSnapshotIsolationAndNewTeamSeesNewVersion(t *testing.T) {
+	t.Parallel()
 	worker := memberInstructions(&team{}, &member{id: "w", role: "worker"})
 	if !strings.Contains(worker, "## Specialist Guidance: General Engineer") || !strings.Contains(worker, "Verify through real entry points") {
 		t.Fatal("unbound worker misses the generic engineer default", worker)

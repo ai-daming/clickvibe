@@ -35,6 +35,7 @@ func midChar(t *testing.T, inside int) string {
 // oneLine at every straddle offset of a 3-byte character, plus a 4-byte
 // emoji.
 func TestBoundCutsOnUTF8CharacterBoundaries(t *testing.T) {
+	t.Parallel()
 	for _, inside := range []int{1, 2, 3} {
 		for _, s := range []string{midChar(t, inside), strings.Repeat("a", textBound-inside) + "🙂" + strings.Repeat("b", textBound)} {
 			got := bound(s)
@@ -62,6 +63,7 @@ func TestBoundCutsOnUTF8CharacterBoundaries(t *testing.T) {
 // from s[max-1] and dropped a complete rune ending exactly at max.
 // Regression: every rune ending exactly at the cut must be kept whole.
 func TestBoundExactFitKeepsCompleteRunes(t *testing.T) {
+	t.Parallel()
 	const r = "中" // 3 bytes
 	// head cut: 6 = two whole runes fit exactly; 7 straddles the third.
 	for _, tc := range []struct {
@@ -106,6 +108,7 @@ func TestBoundExactFitKeepsCompleteRunes(t *testing.T) {
 // text, so a raw-invalid string within textBound must not slip past the
 // bound on the short path.
 func TestBoundSanitizesBeforeSizeDecision(t *testing.T) {
+	t.Parallel()
 	for _, bad := range []string{strings.Repeat("\xffa", textBound/2), strings.Repeat("\xff中", textBound/4)} {
 		for name, got := range map[string]string{"bound": bound(bad), "tailLine": tailLine(bad)} {
 			if !utf8.ValidString(got) {
@@ -124,6 +127,7 @@ func TestBoundSanitizesBeforeSizeDecision(t *testing.T) {
 // TestTailLineCutsOnUTF8CharacterBoundaries covers tail truncation with the
 // rune straddling the LAST-textBound cut at offsets 1/2/3.
 func TestTailLineCutsOnUTF8CharacterBoundaries(t *testing.T) {
+	t.Parallel()
 	for _, inside := range []int{1, 2, 3} {
 		s := strings.Repeat("a", textBound) + "中" + strings.Repeat("b", textBound-inside)
 		got := tailLine(s)
@@ -149,6 +153,7 @@ func TestTailLineCutsOnUTF8CharacterBoundaries(t *testing.T) {
 // TestTwoSideCutKeepsUTF8 covers the checks-output first/last preservation
 // cut (headCut + tailCut) at offsets 1/2/3.
 func TestTwoSideCutKeepsUTF8(t *testing.T) {
+	t.Parallel()
 	const side = textBound / 4
 	for _, inside := range []int{1, 2, 3} {
 		out := "中" + strings.Repeat("a", textBound) + "中" + strings.Repeat("b", side-inside)
@@ -179,6 +184,7 @@ func TestTwoSideCutKeepsUTF8(t *testing.T) {
 // calls (and across the internal drop point) survives whole, the buffer
 // stays bounded, and bytes() ends on a character boundary.
 func TestBoundedTailStreamsSplitRunes(t *testing.T) {
+	t.Parallel()
 	const max = 64
 	payload := strings.Repeat("中文字符", 64) // 3-byte runes, 768 bytes
 	for _, split := range []int{1, 2, 3, 4, 5} {
@@ -213,6 +219,7 @@ func TestBoundedTailStreamsSplitRunes(t *testing.T) {
 // without any caller-side cleanup, and never past the byte bound even
 // though each malformed byte expands to a 3-byte U+FFFD.
 func TestBoundedTailSanitizesInvalidInput(t *testing.T) {
+	t.Parallel()
 	b := &boundedTail{max: 32}
 	b.Write([]byte("garbage \xff\xfe bytes"))
 	got := string(b.bytes())
@@ -237,6 +244,7 @@ func TestBoundedTailSanitizesInvalidInput(t *testing.T) {
 // TestSanitizeInvalidExternalText: bound/tailLine/oneLine tolerate raw
 // illegal UTF-8 from a command or tool output and keep their outputs valid.
 func TestSanitizeInvalidExternalText(t *testing.T) {
+	t.Parallel()
 	bad := "ok \xff broken \xc3\x28 tail 中"
 	for name, got := range map[string]string{
 		"bound":    bound(bad),
@@ -254,6 +262,7 @@ func TestSanitizeInvalidExternalText(t *testing.T) {
 // cause: the wrapped error text (the trailing-cause path) must stay valid
 // UTF-8, so classification and member history never break.
 func TestModelFailureCauseStaysValidUTF8(t *testing.T) {
+	t.Parallel()
 	script := filepath.Join(t.TempDir(), "badmodel")
 	sh := "#!/bin/sh\nprintf 'context \\xff\\xfe 中文 rate limit reached\\n' >&2\nexit 3\n"
 	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
@@ -365,6 +374,7 @@ fi
 // namespaces; the full Run coverage stays in
 // TestTruncatedChineseHistoryKeepsPromptValidUTF8.
 func TestModelStdinStaysValidUTF8(t *testing.T) {
+	t.Parallel()
 	saved := filepath.Join(t.TempDir(), "stdin.md")
 	script := strictModelScript(t, saved)
 

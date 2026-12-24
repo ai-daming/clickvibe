@@ -16,6 +16,7 @@ import (
 // consuming t.seen; the next absorbComments turns it into exactly one system
 // reminder in the Lead inbox and never duplicates the user text.
 func TestWorkerWaitForHuman(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		sink := &pollSink{memSink: memSink{repo: "r"}}
 		sink.comments = []p.Comment{

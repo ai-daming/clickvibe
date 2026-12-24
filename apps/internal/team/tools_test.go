@@ -12,6 +12,7 @@ import (
 )
 
 func TestMessagesAndToolsHaveDifferentAuthority(t *testing.T) {
+	t.Parallel()
 	sink := &memSink{}
 	me := &member{id: "dev", role: "worker"}
 	tm := &team{job: p.Job{Board: true}, sink: sink, members: map[string]*member{"lead": {id: "lead", role: "lead"}, "dev": me}, inbox: map[string][]msg{}, wake: make(chan struct{}, 1)}

@@ -14,6 +14,7 @@ import (
 // CLI, so its GOOS/GOARCH are the only directly known fact about where the
 // CLI actually ran.
 func TestPlanNativeCaptureRecordsLaunchPlatform(t *testing.T) {
+	t.Parallel()
 	plan := planNativeCapture([]string{"pi", "-p", "hi"}, t.TempDir())
 	if plan.HostOS != runtime.GOOS || plan.HostArch != runtime.GOARCH {
 		t.Fatalf("launch platform = %s/%s, want the launching process's own %s/%s",
@@ -34,6 +35,7 @@ func spoolEvidenceBytes(t *testing.T, sp string) []byte {
 // fields, beside the CLI's version and session identity, and carries the
 // values recorded at launch — never the reading machine's.
 func TestNativeEvidenceArchivesLaunchPlatform(t *testing.T) {
+	t.Parallel()
 	plan := planNativeCapture([]string{"pi", "-p", "hi"}, t.TempDir())
 	plan.HostOS, plan.HostArch = "linux", "amd64" // recorded at launch on the launcher
 	sp := t.TempDir()
@@ -62,6 +64,7 @@ func TestNativeEvidenceArchivesLaunchPlatform(t *testing.T) {
 // A remote payload or CLI self-description can never set the launch
 // platform: only the launch-time plan value lands there.
 func TestNativeEvidenceLaunchPlatformNotFromPayload(t *testing.T) {
+	t.Parallel()
 	plan := nativeCapturePlan{
 		CLI:      nativeCLIPi,
 		HostOS:   "linux",
@@ -79,6 +82,7 @@ func TestNativeEvidenceLaunchPlatformNotFromPayload(t *testing.T) {
 // stays without a launch platform instead of recording the recovering
 // machine's — an unknown stays unknown.
 func TestNativeEvidenceRecoveryLeavesLaunchPlatformAbsent(t *testing.T) {
+	t.Parallel()
 	plan := nativeCapturePlan{
 		CLI:         nativeCLIPi,
 		StateDir:    t.TempDir(),
@@ -106,6 +110,7 @@ func TestNativeEvidenceRecoveryLeavesLaunchPlatformAbsent(t *testing.T) {
 // Legacy archives without the new fields decode cleanly and keep the
 // platform unknown; re-marshalling does not invent a value.
 func TestNativeEvidenceLegacyArchiveKeepsPlatformUnknown(t *testing.T) {
+	t.Parallel()
 	legacy := `{"cli":"pi","cli_version":"1.2.3","native_session_id":"sess-old"}`
 	var ev nativeEvidence
 	if err := json.Unmarshal([]byte(legacy), &ev); err != nil {
