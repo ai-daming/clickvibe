@@ -1,7 +1,12 @@
 // Read-only collaboration replay contracts (issue #646). Every field is
 // the Server projection's own field name; optional fields stay optional so
 // an older Server omits them rather than inventing zeros.
-import type { PR, ProgressSummary, TeamSnapshotView } from '../../api/types'
+import type {
+  PR,
+  ProgressSummary,
+  RuntimeReport,
+  TeamSnapshotView,
+} from '../../api/types'
 
 export interface ReplayFinding {
   id?: string
@@ -195,6 +200,7 @@ export interface ReplayReport {
   progress?: ReplayProgress
   latest_event?: { time?: string; agent?: string; kind?: string }
   snapshot?: TeamSnapshotView
+  runtime?: RuntimeReport
   recap?: ReplayRecap
   wait?: ReplayWait
   lane?: ReplayLane
