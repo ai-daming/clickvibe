@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -66,6 +67,7 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/projects", h.api(h.projects))
 	api.HandleFunc("GET /api/items", h.api(h.items))
+	api.HandleFunc("GET /api/items/history", h.api(h.itemsHistory))
 	api.HandleFunc("GET /api/conversations", h.api(h.conversations))
 	api.HandleFunc("GET /api/conversations/{id}", h.api(h.conversation))
 	api.HandleFunc("GET /api/conversations/{id}/materials/{mid}", h.api(h.material))
@@ -342,6 +344,46 @@ func (h *Handler) items(w http.ResponseWriter, r *http.Request, _ string) {
 		items = []protocol.Item{}
 	}
 	writeJSON(w, 200, map[string]any{"items": items})
+}
+
+const historyUnavailable = "此部署不支持历史工单查询"
+
+// itemsHistory serves GET /api/items/history?project=<项目>&cursor=<续页>.
+// It reuses the console's existing authorization (the parent server's
+// Bearer/Basic gate and this handler's identify) and the same project
+// boundary as GET /api/items: the project is passed through to the desk's
+// HistoryReader, which scopes every record it returns. cursor is an opaque
+// NextCursor token handed back verbatim — this endpoint never interprets
+// or rewrites it.
+func (h *Handler) itemsHistory(w http.ResponseWriter, r *http.Request, _ string) {
+	project := r.URL.Query().Get("project")
+	if project == "" {
+		writeErr(w, failStatus(http.StatusBadRequest, "history", "缺少 project 参数"))
+		return
+	}
+	reader, ok := h.eng.desk.(protocol.HistoryReader)
+	if !ok {
+		writeErr(w, failStatus(http.StatusNotImplemented, "history:project="+project, historyUnavailable))
+		return
+	}
+	page, err := reader.History(r.Context(), project, r.URL.Query().Get("cursor"))
+	if err != nil {
+		// The failure carries both the request and the project so a partial
+		// source is locatable; the cursor stays out of the diagnostic and the
+		// whole line is bounded and redacted by the shared pipeline.
+		writeErr(w, causef(fmt.Sprintf("history:project=%s", project), nil, err))
+		return
+	}
+	// The ignore boundary matches GET /api/items, applied inside the page:
+	// the continuation cursor comes from the source, so filtering rows here
+	// never drops or rewrites next_cursor and paging keeps its place.
+	items := hideIgnoredItems(page.Items)
+	writeJSON(w, 200, protocol.HistoryPage{
+		Items:      items,
+		NextCursor: page.NextCursor,
+		Partial:    page.Partial,
+		Reason:     page.Reason,
+	})
 }
 
 // hideIgnoredItems keeps issues explicitly deferred with clickvibe:ignore

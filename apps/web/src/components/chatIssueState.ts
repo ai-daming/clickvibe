@@ -1,5 +1,6 @@
 import type { ConvView, Item } from '../api/types'
 import { statusText } from '../lib/derive'
+import { outcomeLabel } from './ops/historyModel'
 import { BLOCKED_BADGE, blockedKind } from './ops/overviewModel'
 
 export function scopedChatItem(conv: ConvView, item?: Item): Item | undefined {
@@ -13,12 +14,18 @@ export function isReviewing(item?: Item): boolean {
   )
 }
 
+// #843: the detail's user-visible status prefers the evidence-backed
+// terminal outcome whenever the record carries one — delivered only on real
+// completion evidence, closed and cancelled shown for what they are. Legacy
+// records without an outcome keep a determinable state only: a closed
+// issue with a merged PR is still just 已关闭, never a guessed 已交付.
 export function chatIssueStatus(item?: Item): string {
   if (!item) return '状态待确认'
+  const outcome = outcomeLabel(item.outcome)
+  if (outcome) return outcome
   const blocked = blockedKind(item)
   if (blocked) return BLOCKED_BADGE[blocked]
   if (item.status === 'queue') return '等待合入'
-  if (item.status === 'closed' && item.pr?.merged) return '已交付'
   return statusText(item.status) || '状态待确认'
 }
 

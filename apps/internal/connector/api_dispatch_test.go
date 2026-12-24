@@ -16,6 +16,7 @@ func TestAPIWrongMethodDispatch(t *testing.T) {
 	for _, tc := range []struct{ method, path, allow string }{
 		{"POST", "/api/projects", "GET, HEAD"},
 		{"POST", "/api/items", "GET, HEAD"},
+		{"POST", "/api/items/history", "GET, HEAD"},
 		{"POST", "/api/conversations", "GET, HEAD"},
 		{"POST", "/api/conversations/c1", "GET, HEAD"},
 		{"POST", "/api/conversations/c1/materials/m1", "GET, HEAD"},
