@@ -2571,11 +2571,12 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 		}
 	}
 	if m.role == "reviewer" {
-		// A reviewer's tracked findings and the latest conclusion are review
-		// facts, not candidate facts: an object-only review sees them too.
-		if lastReview != "" {
-			fmt.Fprintf(&tail, "\n# Previous review\n\n%s\n", lastReview)
-		}
+		// A reviewer's tracked findings are review facts, not candidate
+		// facts: an object-only review sees them too. The latest conclusion
+		// itself is not restated here — it is the newest entry of the review
+		// history above, with its candidate, version, decision, findings and
+		// basis, and the live lastReview line can name a co-reviewer's
+		// conclusion that a frozen invitation view must not leak.
 		if prev := t.previousFindings(view, cand); prev != "" {
 			fmt.Fprintf(&tail, "\n%s\n", prev)
 		}
