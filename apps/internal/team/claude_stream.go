@@ -3,7 +3,6 @@ package team
 import (
 	"bytes"
 	"encoding/json"
-	"path/filepath"
 	"strings"
 )
 
@@ -19,6 +18,14 @@ const (
 	maxClaudeRawFallback = 64 << 10
 )
 
+// isClaudeCLI reports whether argv launches the Claude Code CLI. It
+// shares the single command recognition with every other consumer:
+// protocol.CommandName also accepts the Windows .exe/.cmd entry forms and
+// is case-insensitive there, while other platforms keep exact matching.
+func isClaudeCLI(argv []string) bool {
+	return nativeCLIFor(argv) == nativeCLIClaude
+}
+
 // claudeStreamArgv enables realtime NDJSON streaming on `claude -p` / `--print`
 // invocations unless the caller already specified a different
 // `--output-format`. Streaming lets the member watchdog observe progress
@@ -28,7 +35,7 @@ const (
 // extractor attached, so structured failure extraction (#695) covers the
 // explicit form too.
 func claudeStreamArgv(argv []string) ([]string, bool) {
-	if len(argv) == 0 || filepath.Base(argv[0]) != "claude" {
+	if !isClaudeCLI(argv) {
 		return argv, false
 	}
 	printMode, hasFormat, hasVerbose, format := claudeStreamOptions(argv)
@@ -78,7 +85,7 @@ func claudeStreamOptions(argv []string) (printMode, hasFormat, hasVerbose bool, 
 // output. Such an invocation keeps its argv untouched and stays one-shot,
 // while still attaching the failure observer.
 func claudeExplicitFormat(argv []string) bool {
-	if len(argv) == 0 || filepath.Base(argv[0]) != "claude" {
+	if !isClaudeCLI(argv) {
 		return false
 	}
 	printMode, hasFormat, _, format := claudeStreamOptions(argv)

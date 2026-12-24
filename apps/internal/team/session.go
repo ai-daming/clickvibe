@@ -77,6 +77,14 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	if err != nil {
 		return operation{}, "", fmt.Errorf("CLI state: %s", redactSecrets(oneLine(err.Error())))
 	}
+	// Rotation baseline: the digest of the state auth.json as installed,
+	// captured after the state is created and before the model runs. The
+	// deferred sync-back only considers state content the CLI changed during
+	// this run, so an untouched Windows copy can never write back over a
+	// host input that was deleted, corrupted or switched accounts meanwhile.
+	// Unix keeps its symlink-based non-rotation signal (capture is a no-op
+	// there).
+	stateAuthBaseline := captureStateAuthDigest(ep.Args, state)
 	args := writableArgv(ep.Args, env)
 	explicitStream := claudeExplicitFormat(args)
 	args, streamClaude := claudeStreamArgv(args)
@@ -113,7 +121,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	keepState := false
 	if state != "" {
 		defer func() {
-			if note := syncBackCodexOAuth(ep.Args, state, lockDir); note != "" && s.team.sink != nil {
+			if note := syncBackCodexOAuth(ep.Args, state, lockDir, stateAuthBaseline); note != "" && s.team.sink != nil {
 				_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "note", "", note)
 			}
 			// Harvest runs before any removal, so cleanup can never beat

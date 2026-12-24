@@ -100,7 +100,7 @@ func writableArgv(argv, env []string) []string {
 }
 
 func isCodexWorkspaceWrite(argv []string) bool {
-	if len(argv) == 0 || filepath.Base(argv[0]) != "codex" {
+	if !isCodexCLI(argv) {
 		return false
 	}
 	for i, a := range argv {

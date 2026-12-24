@@ -334,7 +334,7 @@ func TestSyncBackCodexOAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if diag := syncBackCodexOAuth([]string{"codex"}, stateDir, t.TempDir()); diag != "" {
+	if diag := syncBackCodexOAuth([]string{"codex"}, stateDir, t.TempDir(), ""); diag != "" {
 		t.Fatalf("unexpected diag for symlink: %q", diag)
 	}
 	afterHost, err := os.ReadFile(hostAuth)
@@ -355,7 +355,7 @@ func TestSyncBackCodexOAuth(t *testing.T) {
 		},
 		"last_refresh": now.Add(20 * time.Minute).Format(time.RFC3339Nano),
 	})
-	if diag := syncBackCodexOAuth([]string{"codex"}, stateDir, t.TempDir()); diag != "" {
+	if diag := syncBackCodexOAuth([]string{"codex"}, stateDir, t.TempDir(), ""); diag != "" {
 		t.Fatalf("unexpected diag on sync-back: %q", diag)
 	}
 	raw, _ := os.ReadFile(hostAuth)
@@ -372,7 +372,7 @@ func TestSyncBackCodexOAuth(t *testing.T) {
 		},
 		"last_refresh": now.Add(40 * time.Minute).Format(time.RFC3339Nano),
 	})
-	if diag := syncBackCodexOAuth([]string{"codex"}, stateDir, t.TempDir()); diag != "" {
+	if diag := syncBackCodexOAuth([]string{"codex"}, stateDir, t.TempDir(), ""); diag != "" {
 		t.Fatalf("unexpected diag when host newer: %q", diag)
 	}
 	raw, _ = os.ReadFile(hostAuth)
@@ -384,10 +384,173 @@ func TestSyncBackCodexOAuth(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(stateDir, "auth.json"), []byte("{bad"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_ = syncBackCodexOAuth([]string{"codex"}, stateDir, t.TempDir())
+	_ = syncBackCodexOAuth([]string{"codex"}, stateDir, t.TempDir(), "")
 	raw, _ = os.ReadFile(hostAuth)
 	if !strings.Contains(string(raw), "rt_v3_12345678") {
 		t.Fatalf("malformed state auth.json corrupted host file: %s", raw)
+	}
+}
+
+// TestSyncBackCodexOAuthUnchangedDigestSkipsHost pins the rotation baseline:
+// state auth.json content that is unchanged since the private state was
+// created is never synced back, even when the host input has since been
+// deleted, corrupted or switched to another account and the untouched copy
+// would otherwise look newer than nothing. On Windows the state entry is a
+// plain copy, so only this baseline tells an untouched copy from a copy the
+// CLI rewrote mid-run; the baseline is captured after the state is created
+// and before the model runs.
+func TestSyncBackCodexOAuthUnchangedDigestSkipsHost(t *testing.T) {
+	now := time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC)
+	codexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", codexHome)
+	hostAuth := filepath.Join(codexHome, "auth.json")
+
+	t1 := makeTestJWT(t, map[string]any{"exp": now.Add(1 * time.Hour).Unix()})
+	t2 := makeTestJWT(t, map[string]any{"exp": now.Add(3 * time.Hour).Unix()})
+	writeTestCodexAuth(t, hostAuth, map[string]any{
+		"auth_mode": "chatgpt",
+		"tokens": map[string]any{
+			"access_token":  t1,
+			"refresh_token": "rt_v1_12345678",
+		},
+		"last_refresh": now.Format(time.RFC3339Nano),
+	})
+	created, err := os.ReadFile(hostAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline := stateAuthDigest(created)
+
+	stateDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(stateDir, "auth.json"), created, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lockDir := t.TempDir()
+
+	// Host deleted meanwhile: the unchanged copy must not resurrect it.
+	if err := os.Remove(hostAuth); err != nil {
+		t.Fatal(err)
+	}
+	if diag := syncBackCodexOAuth([]string{"codex"}, stateDir, lockDir, baseline); diag != "" {
+		t.Fatalf("unchanged copy synced back over a deleted host input: %q", diag)
+	}
+	if _, err := os.Lstat(hostAuth); !os.IsNotExist(err) {
+		t.Fatalf("host auth.json resurrected by an unchanged copy: %v", err)
+	}
+
+	// Host corrupted meanwhile: the unchanged copy never overwrites it.
+	if err := os.WriteFile(hostAuth, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if diag := syncBackCodexOAuth([]string{"codex"}, stateDir, lockDir, baseline); diag != "" {
+		t.Fatalf("unchanged copy synced back over a corrupted host input: %q", diag)
+	}
+	if data, err := os.ReadFile(hostAuth); err != nil || string(data) != "{corrupt" {
+		t.Fatalf("corrupted host auth.json modified: %q %v", data, err)
+	}
+
+	// Host switched to an API-key account meanwhile: the unchanged copy
+	// never restores the old OAuth credentials over the new account.
+	writeTestCodexAuth(t, hostAuth, map[string]any{"OPENAI_API_KEY": "sk-other-account"})
+	if diag := syncBackCodexOAuth([]string{"codex"}, stateDir, lockDir, baseline); diag != "" {
+		t.Fatalf("unchanged copy restored old credentials over a switched host account: %q", diag)
+	}
+	data, err := os.ReadFile(hostAuth)
+	if err != nil || !strings.Contains(string(data), "sk-other-account") {
+		t.Fatalf("switched host account modified: %q %v", data, err)
+	}
+
+	// Positive control: a copy the CLI actually rewrote (content differs
+	// from the creation digest) still syncs into a missing host input.
+	if err := os.Remove(hostAuth); err != nil {
+		t.Fatal(err)
+	}
+	writeTestCodexAuth(t, filepath.Join(stateDir, "auth.json"), map[string]any{
+		"auth_mode": "chatgpt",
+		"tokens": map[string]any{
+			"access_token":  t2,
+			"refresh_token": "rt_v2_12345678",
+		},
+		"last_refresh": now.Add(20 * time.Minute).Format(time.RFC3339Nano),
+	})
+	if diag := syncBackCodexOAuth([]string{"codex"}, stateDir, lockDir, baseline); diag != "" {
+		t.Fatalf("unexpected diag on rotated sync-back: %q", diag)
+	}
+	raw, _ := os.ReadFile(hostAuth)
+	if !strings.Contains(string(raw), "rt_v2_12345678") {
+		t.Fatalf("rotated copy must still sync into a missing host input, got: %s", raw)
+	}
+}
+
+// TestSyncBackCodexOAuthWriteFailureKeepsHost pins the failure path: when the
+// write-back cannot replace the host auth.json, it reports a redacted
+// single-line diagnostic and leaves the original untouched — no partial
+// writes, no temp-file leftovers, and the state copy unchanged.
+func TestSyncBackCodexOAuthWriteFailureKeepsHost(t *testing.T) {
+	now := time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC)
+	codexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", codexHome)
+	hostAuth := filepath.Join(codexHome, "auth.json")
+
+	t1 := makeTestJWT(t, map[string]any{"exp": now.Add(1 * time.Hour).Unix()})
+	t2 := makeTestJWT(t, map[string]any{"exp": now.Add(3 * time.Hour).Unix()})
+	writeTestCodexAuth(t, hostAuth, map[string]any{
+		"auth_mode": "chatgpt",
+		"tokens": map[string]any{
+			"access_token":  t1,
+			"refresh_token": "rt_v1_12345678",
+		},
+		"last_refresh": now.Format(time.RFC3339Nano),
+	})
+
+	stateDir := t.TempDir()
+	stateAuth := filepath.Join(stateDir, "auth.json")
+	writeTestCodexAuth(t, stateAuth, map[string]any{
+		"auth_mode": "chatgpt",
+		"tokens": map[string]any{
+			"access_token":  t2,
+			"refresh_token": "rt_v2_12345678",
+		},
+		"last_refresh": now.Add(20 * time.Minute).Format(time.RFC3339Nano),
+	})
+
+	// The host auth.json path is a directory, so the atomic replace must
+	// fail on every supported platform.
+	if err := os.Remove(hostAuth); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(hostAuth, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostAuth, "keep"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	diag := syncBackCodexOAuth([]string{"codex"}, stateDir, t.TempDir(), "")
+	if !strings.Contains(diag, "codex oauth sync-back failed") {
+		t.Fatalf("expected a sync-back failure diagnostic, got %q", diag)
+	}
+	if strings.Contains(diag, "\n") || strings.Contains(diag, "rt_v2_12345678") {
+		t.Fatalf("diagnostic must stay one redacted line: %q", diag)
+	}
+	if info, err := os.Lstat(hostAuth); err != nil || !info.IsDir() {
+		t.Fatalf("host original not preserved: %v %v", info, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(hostAuth, "keep")); err != nil || string(data) != "x" {
+		t.Fatalf("host original content changed: %q %v", data, err)
+	}
+	entries, err := os.ReadDir(codexHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".auth.json.tmp-") {
+			t.Fatalf("temp file left behind after failed write-back: %s", e.Name())
+		}
+	}
+	stateData, err := os.ReadFile(stateAuth)
+	if err != nil || !strings.Contains(string(stateData), "rt_v2_12345678") {
+		t.Fatalf("failed write-back must not touch the state copy: %q %v", stateData, err)
 	}
 }
 

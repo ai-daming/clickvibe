@@ -1,7 +1,6 @@
 package protocol
 
 import (
-	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -48,7 +47,7 @@ const (
 )
 
 func codexArgv(argv []string) bool {
-	return len(argv) > 0 && strings.EqualFold(filepath.Base(argv[0]), "codex")
+	return strings.EqualFold(CommandName(argv), "codex")
 }
 
 func classifyCodexEvidenceLine(line string) codexLineRole {
