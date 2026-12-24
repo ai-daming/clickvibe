@@ -29,8 +29,22 @@ func roleIsolationQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+// Both subtests scrub the inherited cache variables so the probe never
+// depends on host-owned cache roots: on the CI runner those inherited
+// GOMODCACHE/npm_config_cache/... paths are read-only by design, while the
+// test asserts every probed cache is writable. With GOCACHE cleared too
+// (TestMain pins the host-unset case), the subtests cover the two real
+// cache resolutions without touching production isolation: "fallback"
+// exercises the team-local fallback (no managed cachePath, no inherited
+// caches), "shared_tool_cache" exercises the managed cache root passed via
+// run context.
 func TestRoleFilesystemIsolation(t *testing.T) {
 	t.Run("fallback", func(t *testing.T) {
+		t.Setenv("GOCACHE", "")
+		t.Setenv("GOMODCACHE", "")
+		t.Setenv("npm_config_cache", "")
+		t.Setenv("PIP_CACHE_DIR", "")
+		t.Setenv("PLAYWRIGHT_BROWSERS_PATH", "")
 		testRoleFilesystemIsolation(t, "")
 	})
 	t.Run("shared_tool_cache", func(t *testing.T) {

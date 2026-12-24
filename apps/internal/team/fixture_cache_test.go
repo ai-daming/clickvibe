@@ -35,9 +35,13 @@ func TestFixtureBinInsideRunCacheRoot(t *testing.T) {
 	if _, err := os.Stat(cache); err != nil {
 		t.Fatalf("pinned GOCACHE must exist: %v", err)
 	}
-	probe := filepath.Join(cache, "cv-fixture-probe")
-	if err := os.WriteFile(probe, nil, 0o600); err != nil {
+	// Exclusive temp file inside the pinned root: a fixed probe name in
+	// the shared inherited cache root would race with concurrent tests.
+	f, err := os.CreateTemp(cache, "cv-fixture-probe-*")
+	if err != nil {
 		t.Fatalf("pinned GOCACHE must stay writable: %v", err)
 	}
-	t.Cleanup(func() { os.Remove(probe) })
+	name := f.Name()
+	f.Close()
+	t.Cleanup(func() { os.Remove(name) })
 }
