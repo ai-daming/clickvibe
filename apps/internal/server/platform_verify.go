@@ -127,6 +127,27 @@ func (s *Server) verifyLookup(project, requestID string) *verifyRecord {
 	return nil
 }
 
+// verifySnapshot returns a durable copy of one record: the same JSON
+// representation restart restores. A mutation whose persistence fails must
+// roll the in-memory state back to this copy, so an exact retry answers
+// from the disk-bound state instead of an advanced state that exists only
+// in memory (the receipt replay must never report duplicate/passed while
+// the disk still holds the old record).
+func verifySnapshot(rec *verifyRecord) verifyRecord {
+	data, err := json.Marshal(rec)
+	if err != nil {
+		// A record that cannot be encoded can never be persisted either.
+		// Returning the shallow header keeps the rollback path total: the
+		// caller restores a value that no longer carries the advanced state.
+		return verifyRecord{Request: rec.Request, Deadline: rec.Deadline}
+	}
+	var cp verifyRecord
+	if err := json.Unmarshal(data, &cp); err != nil {
+		return verifyRecord{Request: rec.Request, Deadline: rec.Deadline}
+	}
+	return cp
+}
+
 // verifySave persists one record atomically.
 func (s *Server) verifySave(rec *verifyRecord) error {
 	path := s.verifyPath(rec.Request.Binding.Project, rec.Request.RequestID)
@@ -347,6 +368,7 @@ func (s *Server) platformVerifyClaim(ctx context.Context, poll p.PlatformVerifyC
 			if rec.Deadline.Before(until) {
 				until = rec.Deadline
 			}
+			before := verifySnapshot(rec)
 			rec.State = p.PlatformVerifyClaimed
 			rec.Attempt++
 			rec.Lease = token()
@@ -354,6 +376,7 @@ func (s *Server) platformVerifyClaim(ctx context.Context, poll p.PlatformVerifyC
 			rec.RunnerID = runner.id
 			rec.UpdatedAt = now.UTC()
 			if err := s.verifySave(rec); err != nil {
+				*rec = before
 				return p.PlatformVerifyClaim{}, err
 			}
 			return p.PlatformVerifyClaim{
@@ -425,12 +448,18 @@ func (s *Server) platformVerifyReceipt(ctx context.Context, lease string, r p.Pl
 			Status:  current,
 		}, nil
 	}
+	before := verifySnapshot(rec)
 	receipt := r
 	rec.Receipt = &receipt
 	rec.State = r.Outcome
 	rec.Lease, rec.LeaseUntil, rec.RunnerID = "", time.Time{}, ""
 	rec.UpdatedAt = now.UTC()
 	if err := s.verifySave(rec); err != nil {
+		// The conclusion exists only in memory until the rename commits;
+		// on failure the record goes back to its claimed state so the same
+		// lease can retry the exact receipt and the disk never lags the
+		// answer the Server gives.
+		*rec = before
 		return p.PlatformVerifyReceiptAck{}, err
 	}
 	if r.Outcome != p.PlatformVerifyPassed {
