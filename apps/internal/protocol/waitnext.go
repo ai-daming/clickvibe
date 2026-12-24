@@ -18,7 +18,7 @@ var DisplayZone = time.FixedZone("UTC+08:00", 8*3600)
 // it: human holds and legacy records without the field keep their own
 // wording, unchanged.
 func (it Item) waitNextLine() string {
-	if it.Status != "blocked" || it.WaitKind == "" || it.WaitNext == nil {
+	if it.WaitText != "" || it.Status != "blocked" || it.WaitKind == "" || it.WaitNext == nil {
 		return ""
 	}
 	// A current clock-free checks wait already carries the schedule inside
