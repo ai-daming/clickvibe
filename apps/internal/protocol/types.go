@@ -959,6 +959,10 @@ type Action struct {
 	// Digest binds adopt_body/reject_body to the exact proposal token the
 	// proposer confirmed; the Server re-checks it inside its lock.
 	Digest string `json:"digest,omitempty"`
+	// QuestionID, when non-empty, marks Text as a direct answer to the
+	// question that offered the options: Text carries the chosen option
+	// verbatim. Empty keeps the ordinary free-form reply semantics.
+	QuestionID string `json:"question_id,omitempty"`
 	// Optional channel-supplied provenance for the persistent audit record.
 	// Only an authenticated entry sets these; empty means unknown and is
 	// never inferred from the action body.

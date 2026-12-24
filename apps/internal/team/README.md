@@ -326,9 +326,12 @@ a non-engineer can act on: no internal review IDs (such as F3/F6), commit SHAs
 or low-level infrastructure terms as a prerequisite for understanding, and no
 default request for a real-device acceptance environment or test endpoints.
 `cv_needs_input` converges into 1–3 actionable options with a recommendation and
-risk/trade-off notes; when an external environment limitation genuinely needs a
-human decision it includes the option to ship on existing automated verification
-and verify after deployment. The Team keeps its claim and
+risk/trade-off notes; when the question has explicit answer choices it passes
+only those real choices in the optional `options` string array (trimmed, with
+blank entries dropped), and omitting it keeps an ordinary free-form question.
+When an external environment limitation genuinely needs a human decision it
+includes the option to ship on existing automated verification and verify after
+deployment. The Team keeps its claim and
 workspace, including during a Runner upgrade. While waiting it reads the Issue
 every 10 seconds without running a model. A new or edited user comment wakes
 the Lead, and so does an edit of the Issue itself on the platform. Before

@@ -290,10 +290,16 @@ function ProjectDesk({
     (c: ConvView) => {
       if (!c.issue_id) return undefined
       const open = items.find((i) => i.project === c.project && i.issue.id === c.issue_id)
-      if (open) return open
-      return bodyDetail && bodyDetail.project === c.project && bodyDetail.issue === c.issue_id
+      const fresh = bodyDetail && bodyDetail.project === c.project && bodyDetail.issue === c.issue_id
         ? bodyDetail.item
         : undefined
+      // The issue discussion read refreshes every few seconds and carries
+      // the same desk item, so its live question_id is the freshest source.
+      // Keep the desk list's item when both report the same question; prefer
+      // the discussion item when it changes or clears the live question so a
+      // stale question_id can never keep old options.
+      if (fresh && (!open || fresh.question_id !== open.question_id)) return fresh
+      return open ?? fresh
     },
     [items, bodyDetail],
   )
