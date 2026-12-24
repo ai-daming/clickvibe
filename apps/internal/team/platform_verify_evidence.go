@@ -55,28 +55,28 @@ type platformVerifyCommandRecord struct {
 // and the reason a result stayed untested or stopped applying. Absent facts
 // stay absent; nothing is inferred or zero-filled.
 type platformVerifyRecord struct {
-	Version     int    `json:"version"`
-	Outcome     string `json:"outcome"` // passed | failed | untested | unknown | unavailable
-	RequestID   string `json:"request_id,omitempty"`
-	Project     string `json:"project,omitempty"`
-	Issue       string `json:"issue,omitempty"`
-	Head        string `json:"head,omitempty"`
-	Base        string `json:"base,omitempty"`
-	TargetOS    string `json:"target_os,omitempty"`
-	TargetArch  string `json:"target_arch,omitempty"`
-	ActualOS    string `json:"actual_os,omitempty"`
-	ActualArch  string `json:"actual_arch,omitempty"`
-	Entry       string `json:"entry,omitempty"`
-	Scope       string `json:"scope,omitempty"`
-	Attempt     int    `json:"attempt,omitempty"`
-	Applicable  *bool  `json:"applicable,omitempty"`
-	StaleReason string `json:"stale_reason,omitempty"`
-	Reason      string `json:"reason,omitempty"`
-	Untested    string `json:"untested,omitempty"`
+	Version     int                           `json:"version"`
+	Outcome     string                        `json:"outcome"` // passed | failed | untested | unknown | unavailable
+	RequestID   string                        `json:"request_id,omitempty"`
+	Project     string                        `json:"project,omitempty"`
+	Issue       string                        `json:"issue,omitempty"`
+	Head        string                        `json:"head,omitempty"`
+	Base        string                        `json:"base,omitempty"`
+	TargetOS    string                        `json:"target_os,omitempty"`
+	TargetArch  string                        `json:"target_arch,omitempty"`
+	ActualOS    string                        `json:"actual_os,omitempty"`
+	ActualArch  string                        `json:"actual_arch,omitempty"`
+	Entry       string                        `json:"entry,omitempty"`
+	Scope       string                        `json:"scope,omitempty"`
+	Attempt     int                           `json:"attempt,omitempty"`
+	Applicable  *bool                         `json:"applicable,omitempty"`
+	StaleReason string                        `json:"stale_reason,omitempty"`
+	Reason      string                        `json:"reason,omitempty"`
+	Untested    string                        `json:"untested,omitempty"`
 	Commands    []platformVerifyCommandRecord `json:"commands,omitempty"`
-	StartedAt   string `json:"started_at,omitempty"`
-	EndedAt     string `json:"ended_at,omitempty"`
-	Cause       string `json:"cause,omitempty"`
+	StartedAt   string                        `json:"started_at,omitempty"`
+	EndedAt     string                        `json:"ended_at,omitempty"`
+	Cause       string                        `json:"cause,omitempty"`
 }
 
 // pvOutcomeForState classifies a Server status state into the team-side
@@ -202,6 +202,32 @@ func (s *toolSession) platformVerifyEvidence(outcome, cause string, startedAt ti
 		StartedAt: startedAt, EndedAt: time.Now(),
 		Bodies: bodies,
 	})
+}
+
+// recheckPlatformVerifyEvidence re-applies the claim's current candidate
+// binding to a handoff snapshot: a record whose bound head or baseline the
+// claim no longer holds is history now, whatever its last Server query
+// said, so an earlier passed result is never presented as current evidence
+// for a candidate the reviewers are judging. An Applicable=false record is
+// never promoted back; with no uploaded candidate or a record without a
+// bound head there is nothing to compare, so the record keeps its captured
+// facts.
+func (t *team) recheckPlatformVerifyEvidence(recs []platformVerifyRecord) []platformVerifyRecord {
+	head, base := t.platformVerifyCandidate()
+	for i := range recs {
+		if recs[i].Applicable != nil && !*recs[i].Applicable {
+			continue
+		}
+		switch {
+		case head != "" && recs[i].Head != "" && recs[i].Head != head:
+			f := false
+			recs[i].Applicable, recs[i].StaleReason = &f, protocol.PlatformVerifyStaleCandidate
+		case base != "" && recs[i].Base != "" && recs[i].Base != base:
+			f := false
+			recs[i].Applicable, recs[i].StaleReason = &f, protocol.PlatformVerifyStaleBaseline
+		}
+	}
+	return recs
 }
 
 // platformVerifyHandoffKeep bounds how many of the most recent

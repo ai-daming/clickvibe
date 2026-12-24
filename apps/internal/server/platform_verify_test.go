@@ -438,6 +438,36 @@ func TestPlatformVerifyStaleBinding(t *testing.T) {
 	_ = f
 }
 
+// A request that goes stale after it was posted must stop dispatching:
+// the idle matching Runner receives no lease for the old head once the
+// origin's query already answers candidate-changed (#828 F4).
+func TestPlatformVerifyStaleRequestNotDispatched(t *testing.T) {
+	t.Parallel()
+	s, f, pr, j, binding := verifyFixture(t)
+	ctx := t.Context()
+	key := s.owner(binding.Project, binding.Issue)
+	req := verifyRequest(binding, p.PlatformTarget{HostOS: runtime.GOOS, HostArch: runtime.GOARCH})
+	if w, _ := verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key); w.Code != http.StatusOK {
+		t.Fatalf("request: %d %s", w.Code, w.Body.String())
+	}
+	// The origin Team uploads a new candidate; the query answers the change.
+	head2 := gitTest(t, pr.Path, "commit-tree", "HEAD^{tree}", "-p", seed.head, "-m", "next candidate")
+	writeProgress(t, ctx, pr, j.Issue.ID, head2, seed.base, j.Digest, seed.head)
+	var st p.PlatformVerifyStatus
+	qw, qdec := verifyPost(t, s, p.PlatformVerifyQueryPath, p.PlatformVerifyQuery{RequestID: req.RequestID}, "X-ClickVibe-Claim", key)
+	if qw.Code != http.StatusOK {
+		t.Fatalf("query: %d %s", qw.Code, qw.Body.String())
+	}
+	if err := qdec(&st); err != nil || st.Applicable || st.StaleReason != p.PlatformVerifyStaleCandidate {
+		t.Fatalf("query must report the change: %+v %v", st, err)
+	}
+	// The idle matching Runner gets no lease for the stale head.
+	if w, c := verifyClaimPoll(s, runtime.GOOS, runtime.GOARCH, "0123456789abcdef"); w.Code != http.StatusNoContent || c.Lease != "" {
+		t.Fatalf("stale request must not dispatch: %d %+v %s", w.Code, c, w.Body.String())
+	}
+	_ = f
+}
+
 // Request idempotency: an identical replay returns the current status, the
 // same id with different content is a conflict, and unknown request ids are
 // a plain miss — never a fabricated result.

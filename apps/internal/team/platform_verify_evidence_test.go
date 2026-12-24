@@ -324,3 +324,35 @@ func TestPlatformVerifyHandoffNotesEmptyAndBounded(t *testing.T) {
 
 // pvWindow is the in-memory handoff window the reviewer brief renders.
 func pvWindow(tm *team) []platformVerifyRecord { return tm.platformVerifyEvidenceSnapshot() }
+
+// The Reviewer handoff re-checks each record against the claim's current
+// candidate before rendering: after the Team integrates a new candidate, a
+// record the last query still called applicable is history, never a
+// current pass for the candidate under review (#828 F4).
+func TestPlatformVerifyHandoffRechecksCurrentCandidate(t *testing.T) {
+	tm, sess, fake, _ := pvEvidenceFixture(t)
+	actual := protocol.PlatformTarget{HostOS: "darwin", HostArch: "arm64"}
+	fake.requestFn = func(req protocol.PlatformVerifyRequest) protocol.PlatformVerifyStatus {
+		return pvTerminal(req, protocol.PlatformVerifyPassed, 1, actual, map[string]string{"cmd1": "pass"})
+	}
+	out, err := sess.invoke("cv_platform_verify", pvArgs("arm64", `[["go","test","./..."]]`))
+	if err != nil || !strings.Contains(out, "passed") {
+		t.Fatalf("invoke: out=%q err=%v", out, err)
+	}
+	// With the bound candidate still installed, the record stays applicable.
+	notes := platformVerifyHandoffNotes(tm.recheckPlatformVerifyEvidence(tm.platformVerifyEvidenceSnapshot()))
+	if strings.Contains(notes, "NOT APPLICABLE") || !strings.Contains(notes, "outcome=passed") {
+		t.Fatalf("an unchanged candidate must keep the record applicable:\n%s", notes)
+	}
+	// The Team integrates a new candidate; the old pass is history now.
+	tm.progressMu.Lock()
+	tm.pvHead = pvOID(99)
+	tm.progressMu.Unlock()
+	notes = platformVerifyHandoffNotes(tm.recheckPlatformVerifyEvidence(tm.platformVerifyEvidenceSnapshot()))
+	if !strings.Contains(notes, "NOT APPLICABLE (candidate-changed)") {
+		t.Fatalf("a record the current candidate no longer covers must render as history:\n%s", notes)
+	}
+	if !strings.Contains(notes, "history, not current evidence") {
+		t.Fatalf("the stale record must not read as current evidence:\n%s", notes)
+	}
+}

@@ -33,15 +33,15 @@ const verifyDirName = "verify"
 // inside a PlatformVerifyClaim answer, and a terminal record clears it so a
 // late fetch or receipt can never authenticate again.
 type verifyRecord struct {
-	Request  p.PlatformVerifyRequest  `json:"request"`
-	State    string                   `json:"state"`
-	Deadline time.Time                `json:"deadline"`
-	Attempt  int                      `json:"attempt,omitempty"`
-	Lease    string                   `json:"lease,omitempty"`
+	Request  p.PlatformVerifyRequest `json:"request"`
+	State    string                  `json:"state"`
+	Deadline time.Time               `json:"deadline"`
+	Attempt  int                     `json:"attempt,omitempty"`
+	Lease    string                  `json:"lease,omitempty"`
 	// LeaseUntil is bounded by both the lease TTL and the request deadline,
 	// so a lease never outlives the wait it serves.
-	LeaseUntil time.Time                `json:"lease_until,omitzero"`
-	RunnerID   string                   `json:"runner_id,omitempty"`
+	LeaseUntil time.Time `json:"lease_until,omitzero"`
+	RunnerID   string    `json:"runner_id,omitempty"`
 	// OriginRunner is the runner identity hosting the original Team's
 	// claim. It never supplements its own request: a matching poll from
 	// the same Runner process skips the record, so the missing-platform
@@ -307,6 +307,43 @@ func (s *Server) platformVerifyQuery(ctx context.Context, key string, q p.Platfo
 	return verifyStatus(&frozen, stale), nil
 }
 
+// verifyOriginJob resolves the origin Team's live claim job behind a
+// record's binding, or nil when no live lease matches the binding's origin
+// runner, issue and session.
+func (s *Server) verifyOriginJob(rec *verifyRecord) *p.Job {
+	b := rec.Request.Binding
+	s.leases.Lock()
+	defer s.leases.Unlock()
+	now := s.now()
+	for _, l := range s.active {
+		if l.Released || !now.Before(l.Until) {
+			continue
+		}
+		j := l.Job
+		if l.RunnerID == rec.OriginRunner && j.Project.Name == b.Project &&
+			j.Issue.ID == b.Issue && p.RunSession(j.Claim) == b.OriginSession {
+			return &j
+		}
+	}
+	return nil
+}
+
+// verifyClaimStale revalidates a record's binding at dispatch time against
+// the origin Team's live claim and currently installed progress — the same
+// staleness the request and query paths check, so a candidate, baseline or
+// requirement that changed after the request was posted stops dispatching
+// instead of handing an idle Runner a lease for a stale head. An origin
+// claim that no longer matches the binding, or progress that cannot be
+// read, likewise keeps the request undispatched; the origin's own query
+// surfaces the exact reason or read error.
+func (s *Server) verifyClaimStale(ctx context.Context, rec *verifyRecord) (string, error) {
+	j := s.verifyOriginJob(rec)
+	if j == nil {
+		return p.PlatformVerifyStaleClaim, nil
+	}
+	return s.verifyBindingStale(ctx, *j, rec.Request.Binding)
+}
+
 // platformVerifyClaim hands one pending, target-matching request to an idle
 // Runner presenting a valid runner identity. The lease is bounded by both
 // the TTL and the request's own deadline. An empty lease result means no
@@ -341,6 +378,18 @@ func (s *Server) platformVerifyClaim(ctx context.Context, poll p.PlatformVerifyC
 			// The Runner hosting the original Team never supplements its own
 			// request; a second, independent Runner on the same platform can.
 			if rec.OriginRunner != "" && rec.OriginRunner == runner.id {
+				continue
+			}
+			// Dispatch-time revalidation: the binding was checked when the
+			// request was posted, but the origin's candidate, baseline or
+			// requirement may have changed since. A stale or unreadable
+			// binding stays undispatched — this poll neither grants nor
+			// fails, and the record keeps its own deadline expiry path.
+			stale, err := s.verifyClaimStale(ctx, rec)
+			if err != nil {
+				continue
+			}
+			if stale != "" {
 				continue
 			}
 			until := now.Add(p.PlatformVerifyLeaseTTL)
