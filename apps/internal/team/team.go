@@ -2443,10 +2443,46 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 	}
 	b.WriteString(reclaim)
 	if hand != nil && (m.role == "lead" || m.role == "reviewer") {
-		fmt.Fprintf(&b, "\n# Previous round\n\nA prior delivery round returned to the Lead. Judge for yourself what has since been invalidated and what still applies; this record never restores an expired approval.\nReason: %s\nIssue version then (%s): %s\n%s\nCandidate: %s (merged: %v)\nBaseline: %s\nReview: %s: %s\nVerified facts: %s\nRound summary: %s\n",
-			hand.Reason, hand.Digest, hand.Title, hand.Body, hand.Head, hand.Merged, hand.Base, hand.Decision, hand.Message, hand.Evidence, hand.Summary)
+		fmt.Fprintf(&b, "\n# Previous round\n\nA prior delivery round returned to the Lead. Judge for yourself what has since been invalidated and what still applies; this record never restores an expired approval.\nReason: %s\nIssue version then (%s): %s\n%s\nCandidate: %s (merged: %v)\nBaseline: %s\n",
+			hand.Reason, hand.Digest, hand.Title, hand.Body, hand.Head, hand.Merged, hand.Base)
+		// The returned round's conclusion joins the review history (#878):
+		// when that complete formal round is already represented there, the
+		// handoff restates only what the history does not carry — why the
+		// round returned, the exact issue version it was judged against, the
+		// reviewed candidate and baseline, the machine evidence bound to
+		// that candidate, and the round's delivery summary, which no review
+		// record carries. A history that is missing or does not name this
+		// exact round — including diverging or missing verified facts —
+		// keeps the full review, verified facts and round summary, so
+		// missing evidence is never rendered as verified.
+		if matched, ok := handoffMatchedRound(t.roundsFor(view), hand); ok {
+			fmt.Fprintf(&b, "Review and verified facts: the review history below carries them as the round judged on candidate %s at issue version %s.\n", short(hand.Head), short(hand.Digest))
+			// A publish-shaped handoff carries the publish result's generated
+			// delivery evidence (#878): its "reviewer: <conclusion>" segment is
+			// provably the matched history round's own conclusion and is
+			// omitted, while the worker, candidate, changed-files and check
+			// lines are machine facts no review record carries — they stay,
+			// clearly labeled as generated delivery evidence beside the
+			// reviewer's own verified facts in the history. An unrecognized
+			// shape never reaches here.
+			ev, generated := publishDeliveryEvidence(matched, hand)
+			if generated {
+				fmt.Fprintf(&b, "Delivery evidence (program-generated at publish, bound to candidate %s; its conclusion line is the history round's own, the worker, changed-files and check lines are machine facts beside the reviewer's verified facts):\n%s\n", short(hand.Head), ev)
+			}
+			// The delivery summary is dropped only as a proven duplicate: the
+			// publish generator itself copies the conclusion into the summary,
+			// so only the recognized generated shape proves that equality —
+			// any other summary, or the same text behind an unrecognized
+			// evidence shape, stays.
+			if hand.Summary != "" && !(generated && hand.Summary == hand.Message) {
+				fmt.Fprintf(&b, "Round summary: %s\n", hand.Summary)
+			}
+		} else {
+			fmt.Fprintf(&b, "Review: %s: %s\nVerified facts: %s\nRound summary: %s\n",
+				hand.Decision, hand.Message, hand.Evidence, hand.Summary)
+		}
 		if hand.Queue != nil {
-			fmt.Fprintf(&b, "\nMachine re-verification: the reviewed candidate %s on baseline %s was mechanically synthesized as %s on baseline %s; the verified facts above describe the synthesis, not the reviewed commit, and imply no review or approval of it.\n",
+			fmt.Fprintf(&b, "\nMachine re-verification: the reviewed candidate %s on baseline %s was mechanically synthesized as %s on baseline %s; the round's verified facts describe the synthesis, not the reviewed commit, and imply no review or approval of it.\n",
 				hand.Queue.Origin, hand.Queue.OriginBase, hand.Queue.Synth, hand.Queue.SynthBase)
 		}
 		// The hosted-CI failure diagnosis is machine evidence bound to its
@@ -2474,7 +2510,7 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 			}
 		}
 	}
-	if hist := t.reviewHistory(view); hist != "" && (m.role == "lead" || m.role == "reviewer") {
+	if hist := t.reviewHistory(view, hand); hist != "" && (m.role == "lead" || m.role == "reviewer") {
 		fmt.Fprintf(&b, "\n%s\n", hist)
 	}
 	if m.role == "lead" {
@@ -2622,11 +2658,12 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 		}
 	}
 	if m.role == "reviewer" {
-		// A reviewer's tracked findings and the latest conclusion are review
-		// facts, not candidate facts: an object-only review sees them too.
-		if lastReview != "" {
-			fmt.Fprintf(&tail, "\n# Previous review\n\n%s\n", lastReview)
-		}
+		// A reviewer's tracked findings are review facts, not candidate
+		// facts: an object-only review sees them too. The latest conclusion
+		// itself is not restated here — it is the newest entry of the review
+		// history above, with its candidate, version, decision, findings and
+		// basis, and the live lastReview line can name a co-reviewer's
+		// conclusion that a frozen invitation view must not leak.
 		if prev := t.previousFindings(view, cand); prev != "" {
 			fmt.Fprintf(&tail, "\n%s\n", prev)
 		}

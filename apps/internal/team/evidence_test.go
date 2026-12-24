@@ -191,7 +191,7 @@ fi`, []string{
 	}
 	// final review: new round plus the originally adopted content.
 	in2 := reviewerInput(t, review[0], 2)
-	for _, want := range []string{"round two", "self-reported", "Checks: passed", r.Head, "v2 fixed", "v1 shipped", "changes: check the edge case"} {
+	for _, want := range []string{"round two", "self-reported", "Checks: passed", r.Head, "v2 fixed", "v1 shipped", "Round 1 — changes", "Conclusion: check the edge case"} {
 		if !strings.Contains(in2, want) {
 			t.Fatalf("final review must carry %q: %s", want, in2)
 		}
