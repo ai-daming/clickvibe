@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func writeSegment(t *testing.T, path string, size int) {
@@ -134,6 +135,11 @@ func TestWindowsFsBlockSize(t *testing.T) {
 	if block, ok := fsBlockSize(filepath.Join(t.TempDir(), "missing")); ok || block != 0 {
 		t.Fatalf("fsBlockSize(missing) = %d, %v; want unknown", block, ok)
 	}
+	file := filepath.Join(t.TempDir(), "not-a-dir")
+	writeSegment(t, file, 16)
+	if block, ok := fsBlockSize(file); ok || block != 0 {
+		t.Fatalf("fsBlockSize(file) = %d, %v; want unknown", block, ok)
+	}
 }
 
 // TestWindowsAllocationForBinding verifies that allocationFor binds the
@@ -163,6 +169,81 @@ func TestWindowsAllocationForBinding(t *testing.T) {
 	}
 	if _, ok := allocationFor(path, info); ok {
 		t.Fatal("stale FileInfo must not measure the replacement")
+	}
+}
+
+// TestWindowsAllocationForColdFileInfo verifies that a FileInfo captured
+// before a swap (via os.Lstat or a directory ReadDir) is rejected after
+// the path is renamed and recreated and after an in-place resize. The ID
+// may stay deferred: Windows Lstat may reopen the path only on the first
+// SameFile, and DirEntry.Info may already carry an ID on NTFS or fall
+// back to on-demand, so size and modtime must corroborate the identity.
+func TestWindowsAllocationForColdFileInfo(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "segment.log")
+	writeSegment(t, path, 4096)
+
+	lstatInfo, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("Lstat: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	var entryInfo os.FileInfo
+	for _, e := range entries {
+		if e.Name() == filepath.Base(path) {
+			entryInfo, err = e.Info()
+			if err != nil {
+				t.Fatalf("DirEntry.Info: %v", err)
+			}
+		}
+	}
+	if entryInfo == nil {
+		t.Fatal("DirEntry.Info not found for segment.log")
+	}
+
+	kept := filepath.Join(dir, "segment-kept.log")
+	if err := os.Rename(path, kept); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	writeSegment(t, path, 8192)
+	if err := os.Chtimes(path, lstatInfo.ModTime(), lstatInfo.ModTime()); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+
+	if _, ok := allocationFor(path, lstatInfo); ok {
+		t.Fatal("stale Lstat info must not measure the replacement")
+	}
+	if _, _, ok := inodeKeyOf(path, entryInfo); ok {
+		t.Fatal("stale DirEntry.Info must not yield an inode key for the replacement")
+	}
+	fresh, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("fresh Lstat: %v", err)
+	}
+	if a, ok := allocationFor(path, fresh); !ok || a.bytes <= 0 {
+		t.Fatalf("fresh allocationFor = %+v, %v; want the replacement measured", a, ok)
+	}
+
+	// Same file identity, resized in place: the old size must not pass.
+	writeSegment(t, path, 4096)
+	if _, ok := allocationFor(path, fresh); ok {
+		t.Fatal("stale info must be rejected after an in-place resize of the same file")
+	}
+
+	// Same size, stale info, different modtime, no warmed ID: the cold
+	// info alone must not pass on size equality.
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatalf("Lstat: %v", err)
+	}
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime().Add(-time.Hour)); err != nil {
+		t.Fatalf("Chtimes: %v", err)
+	}
+	if _, ok := allocationFor(path, info); ok {
+		t.Fatal("same-size stale info with a shifted modtime must not measure")
 	}
 }
 

@@ -60,6 +60,17 @@ func openAllocationHandle(path string) (*os.File, error) {
 // by its handle, never by its pathname. An unmeasurable allocation is
 // unknown: a negative or unreadable size is rejected, never faked as 0.
 func fileAllocationOf(f *os.File) (fileAllocation, bool) {
+	return readHandleAllocation(f, nil)
+}
+
+// readHandleAllocation is fileAllocationOf with an optional expected
+// FileInfo. The NumberOfLinks==0 case is kept measurable: a handle that
+// watched a deletion still names its inode. When expected is given, the
+// standard EndOfFile must match the caller's size — Windows Lstat may
+// defer the ID lookup until SameFile reopens the path, and DirEntry.Info
+// may already carry an ID on NTFS or fall back to on-demand — so the
+// eager size read from the handle must corroborate the cold info.
+func readHandleAllocation(f *os.File, expected fs.FileInfo) (fileAllocation, bool) {
 	h := windows.Handle(f.Fd())
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
@@ -74,6 +85,9 @@ func fileAllocationOf(f *os.File) (fileAllocation, bool) {
 		return fileAllocation{}, false
 	}
 	if standard.AllocationSize < 0 {
+		return fileAllocation{}, false
+	}
+	if expected != nil && standard.EndOfFile != expected.Size() {
 		return fileAllocation{}, false
 	}
 	return fileAllocation{
@@ -97,12 +111,14 @@ func allocationFor(path string, info fs.FileInfo) (fileAllocation, bool) {
 		return fileAllocation{}, false
 	}
 	// The caller's info must still name the file the handle was opened
-	// for; a replaced path reports unknown rather than the wrong
-	// identity.
-	if !os.SameFile(info, stat) {
+	// for; a replaced path reports unknown rather than the wrong identity.
+	// The ID may be deferred until SameFile reopens the path, so the size
+	// must match and the modtime must corroborate; a deletion-watched
+	// handle may still report zero links.
+	if !os.SameFile(info, stat) || !stat.ModTime().Equal(info.ModTime()) {
 		return fileAllocation{}, false
 	}
-	return fileAllocationOf(f)
+	return readHandleAllocation(f, info)
 }
 
 func inodeKeyOf(path string, info fs.FileInfo) (uint64, uint64, bool) {
@@ -114,10 +130,16 @@ func inodeKeyOf(path string, info fs.FileInfo) (uint64, uint64, bool) {
 }
 
 // fsBlockSize reads the allocation unit of the volume holding dir via
-// GetDiskFreeSpaceW, for the rewrite allocation preview. The mount
-// point's real volume root comes from GetVolumePathName, never from the
-// drive letter alone — a directory may sit on a mounted volume.
+// GetDiskFreeSpaceW, for the rewrite allocation preview. The target
+// must be an existing directory: GetVolumePathName can succeed even
+// when the final path element does not exist, so Lstat gates first. The
+// mount point's real volume root comes from GetVolumePathName, never
+// from the drive letter alone — a directory may sit on a mounted
+// volume.
 func fsBlockSize(dir string) (int64, bool) {
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+		return 0, false
+	}
 	pathPtr, err := windows.UTF16PtrFromString(dir)
 	if err != nil {
 		return 0, false
