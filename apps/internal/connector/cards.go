@@ -37,7 +37,11 @@ type cardBind struct {
 	Digest  string `json:"digest,omitempty"`
 	// Round binds a pre-issue「开始开发」button to the exact discussion
 	// round that showed it; a stale token is refused at run time.
-	Round  string `json:"round,omitempty"`
+	Round string `json:"round,omitempty"`
+	// WaitID is the waiting instance the card showed (result.wait_id or
+	// question_id, possibly empty). It is returned as the action's
+	// expected_wait_id so a replaced question never consumes an old reply.
+	WaitID string `json:"wait_id,omitempty"`
 	Action string `json:"action"`
 	Sig    string `json:"sig,omitempty"`
 }
@@ -190,9 +194,22 @@ func (h *feishuHub) cardConvLocked(chat, root, project, issue string) *conversat
 	return nil
 }
 
+// waitID is the waiting instance identity an item's card showed and its
+// buttons bind: the confirmed result's wait identity when present, otherwise
+// the active Lead question. An empty result means the item carries neither,
+// and the bind carries the empty string — an empty identity is distinct from
+// an unbound card.
+func waitID(item protocol.Item) string {
+	if item.Result != nil && item.Result.WaitID != "" {
+		return item.Result.WaitID
+	}
+	return item.QuestionID
+}
+
 func (h *feishuHub) sign(item protocol.Item, root, action string) cardBind {
 	return cardBind{App: h.cfg.AppID, Project: item.Project, Issue: item.Issue.ID,
-		Root: root, Status: item.Status, Head: item.PR.Head, Action: action}.signed(h.cfg.AppSecret)
+		Root: root, Status: item.Status, Head: item.PR.Head, WaitID: waitID(item),
+		Action: action}.signed(h.cfg.AppSecret)
 }
 
 // cardPayload renders one card JSON 2.0 document, or reports that the item's
@@ -203,6 +220,46 @@ func (h *feishuHub) sign(item protocol.Item, root, action string) cardBind {
 // when non-empty, adds one markdown element of deduplicated <at> tags so a
 // human-intervention state raises Feishu's native attention; no valid target
 // renders no tag at all.
+// resultView maps one confirmed result fact to the card's wording. The
+// returned question is the verified question text when the kind is a real
+// question; a failure or a no-change conclusion never yields one, so their
+// cards cannot invent a business question.
+func resultView(item protocol.Item) (color, title, fact, ph, sub string) {
+	switch {
+	case item.Result == nil || item.Result.Kind == "":
+		// Unclassified: keep the legacy wording, facts and existing legal ops
+		// exactly as before — the legacy Detail is never echoed.
+		color, title, ph, sub = "orange", "等待你的输入", "补充答复，让开发继续", "提交补充并继续"
+		if item.Status == "paused" {
+			title, color = "已暂停", "grey"
+		}
+	case item.Result.Kind == protocol.ResultNeedsInput && item.Result.Question != "":
+		// A real question: show it and what answering does.
+		color, title = "orange", "需要你的答复"
+		fact = "问题：" + item.Result.Question
+		ph, sub = "输入答复", "提交答复并继续"
+	case item.Result.Kind == protocol.ResultNeedsInput:
+		// needs_input without a verified question: show the verified detail,
+		// never an invented question; the existing ops stay.
+		color, title, ph, sub = "orange", "等待你的输入", "补充答复，让开发继续", "提交补充并继续"
+		if item.Status == "paused" {
+			title, color = "已暂停", "grey"
+		}
+		fact = item.Result.Detail
+	case item.Result.Kind == protocol.ResultFailed:
+		// A technical failure: verifiable stage/cause, recovery ops only.
+		color, title = "red", "执行失败"
+		fact = item.Result.Detail
+		ph, sub = "补充处理说明", "补充说明并重试"
+	case item.Result.Kind == protocol.ResultNoChanges:
+		// No change needed: the conclusion and its basis.
+		color, title = "grey", "无需改动"
+		fact = item.Result.Detail
+		ph, sub = "补充说明", "补充说明并恢复"
+	}
+	return
+}
+
 func (h *feishuHub) cardPayload(item protocol.Item, root string, mentions ...[]string) (map[string]any, bool) {
 	var ids []string
 	if len(mentions) > 0 {
@@ -220,11 +277,13 @@ func (h *feishuHub) cardPayload(item protocol.Item, root string, mentions ...[]s
 	default:
 		return nil, false
 	}
-	color, title, ph, sub := "orange", "等待你的输入", "补充答复，让开发继续", "提交补充并继续"
-	primary, primaryLabel := h.sign(item, root, "resume"), "恢复执行"
-	if item.Status == "paused" {
-		title, color = "已暂停", "grey"
+	if item.WaitKind != "" {
+		// A persisted automatic wait never renders as a card that asks the
+		// user anything; its progress travels the status/notice channel.
+		return nil, false
 	}
+	color, title, fact, ph, sub := resultView(item)
+	primary, primaryLabel := h.sign(item, root, "resume"), "恢复执行"
 	if item.Status == "approval" {
 		color, title, ph, sub = "green", "等待批准合并", "输入需要返工的补充要求", "提交补充要求返工"
 		primary, primaryLabel = h.sign(item, root, "approve"), "批准当前候选"
@@ -236,6 +295,8 @@ func (h *feishuHub) cardPayload(item protocol.Item, root string, mentions ...[]s
 	var elements []any
 	if item.Status == "approval" {
 		elements = h.approvalCardDetails(item)
+	} else if fact != "" {
+		elements = append(elements, map[string]any{"tag": "markdown", "content": clipRunes(fact, 900)})
 	}
 	elements = append(elements,
 		cardButton("primary_btn", primaryLabel, primary, false),
@@ -364,7 +425,7 @@ func parseCardAction(v, form map[string]interface{}) (cardBind, string) {
 	}
 	b := cardBind{App: str(v, "app"), Project: str(v, "project"), Issue: str(v, "issue"), Root: str(v, "root"),
 		Status: str(v, "status"), Head: str(v, "head"), Digest: str(v, "digest"), Round: str(v, "round"),
-		Action: str(v, "action"), Sig: str(v, "sig")}
+		WaitID: str(v, "wait_id"), Action: str(v, "action"), Sig: str(v, "sig")}
 	text := ""
 	if b.Action == "reply" {
 		text = str(form, "feedback")
@@ -632,6 +693,13 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 	}
 	a := cardAction()
 	a.ExpectedStatus = b.Status
+	// Return the waiting instance the card showed as expected_wait_id — an
+	// explicit value or the empty string the card carried, so a reply can
+	// never be applied to a replaced question. The server re-checks it.
+	if (b.Action == "resume" || b.Action == "reply") && b.Status != "approval" {
+		w := b.WaitID
+		a.ExpectedWaitID = &w
+	}
 	// An approval candidate is acted on only at the exact signed head, for
 	// both the approve and the rework reply; older candidates carry no head.
 	if b.Status == "approval" {
