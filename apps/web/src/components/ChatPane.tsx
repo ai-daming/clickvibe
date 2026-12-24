@@ -8,7 +8,7 @@ import { safePRUrl } from '../lib/url'
 import ApproveButton, { type ApprovalProps } from './ApproveButton'
 import ChatHeader from './ChatHeader'
 import ChatTimeline, { type BodyTabHint } from './ChatTimeline'
-import { scopedChatItem, type DetailReadTracker } from './chatIssueState'
+import { currentQuestion, issueNotice, itemWaitId, scopedChatItem, type DetailReadTracker } from './chatIssueState'
 import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionStore'
 import { useBodyDecision } from './useBodyDecision'
 import { draftKey, pendingDraft, pendingTalk, useIntakeOperation } from './intakeOperation'
@@ -81,6 +81,10 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     const talk = pendingTalk(conv)
     return { files: talk?.files.map((file) => ({ file })) ?? [], refs: talk?.refs ?? [] }
   })
+  // The result identity visible when the draft was composed. Replies and
+  // talk messages carry it as expected_wait_id, so a poll that switches
+  // to a different question cannot silently reroute the send.
+  const [draftWaitId, setDraftWaitId] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
@@ -105,7 +109,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   // upload). Editing the reply text never changes it; replacing the File
   // objects or the valid references does.
   const [pendingUpload, setPendingUpload] = useState<{
-    requestId: string; refsJson: string; files: File[]; replyHold: string | null
+    requestId: string; refsJson: string; files: File[]; replyHold: string | null; waitId: string
   } | null>(null)
   // Direct option answers carry their own identity, separate from the
   // composer intent: clicking an option never consumes or clears the typed
@@ -117,10 +121,11 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     project: string
     issue: string
     questionId: string
+    waitId: string
     text: string
     accepted?: boolean
   } | null>(null)
-  const [optionError, setOptionError] = useState<{ questionId: string; message: string } | null>(null)
+  const [optionError, setOptionError] = useState<{ questionId: string; waitId: string; message: string } | null>(null)
   // Shown when an answer belonged to a question that has since changed or
   // been answered: the old answer is never applied to the new question, and
   // the user is told why the old options disappeared. An accepted answer
@@ -135,6 +140,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     if (inputOwner === 'private-talk') {
       setText('')
       setAtts({ files: [], refs: [] })
+      setDraftWaitId(null)
     }
     setError(null)
     setInputOwner('issue')
@@ -143,6 +149,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   const clearComposer = useCallback(() => {
     setText('')
     setAtts({ files: [], refs: [] })
+    setDraftWaitId(null)
     setInputOwner('private-draft')
   }, [])
   const intake = useIntakeOperation(conv, roundTimeoutMs, onRefresh, readIntakeSnapshot, clearComposer)
@@ -163,13 +170,21 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   const retryReply = intent?.kind === 'reply' && intent.text === trimmed
   const replying = devMode && (retryUpload || retryReply || (!retryTalk && item?.status === 'needs_input'))
   const activeLead = item?.status === 'running' && item.progress?.stage !== '等待合入'
+  const waitId = itemWaitId(item)
+  const expectedWaitId = draftWaitId ?? waitId
+  const draftWaitChanged = devMode && draftWaitId !== null && draftWaitId !== waitId
+  const draftNeedsReview = draftWaitChanged && !retryTalk && !retryReply && !retryUpload
+  // Ordinary comments can release a live Lead question. A persisted hold
+  // is changed by the reply/resume action, which has its own wait scope.
+  const commentWaitId = activeLead ? item?.question_id ?? '' : ''
+  const resultNotice = issueNotice(item)
   const recipient = composerRecipient(devMode, item, activeLead)
   const lastLead = [...(issueMessages ?? conv.messages)].reverse().find((message) => message.role === 'lead')
   const leadReceipt = JSON.stringify([lastLead?.at, lastLead?.text])
   useEffect(() => {
     setWaitingForLead((baseline) => baseline === leadReceipt && activeLead ? baseline : null)
   }, [activeLead, leadReceipt])
-  const replyHold = item?.status === 'needs_input' ? item.detail ?? '' : null
+  const replyHold = item?.status === 'needs_input' ? JSON.stringify([waitId, waitId ? '' : item.detail]) : null
   const currentReplyHold = useRef(replyHold)
   useLayoutEffect(() => { currentReplyHold.current = replyHold }, [replyHold])
   const approvalPRUrl = safePRUrl(item?.pr)
@@ -179,36 +194,53 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     optionIntent &&
     currentQuestionId &&
     optionIntent.questionId === currentQuestionId &&
+    optionIntent.waitId === waitId &&
     optionIntent.project === conv.project &&
     optionIntent.issue === convIssueId
       ? optionIntent
       : null
   const optionErrorText =
-    optionError && currentQuestionId && optionError.questionId === currentQuestionId ? optionError.message : null
+    optionError && currentQuestionId && optionError.questionId === currentQuestionId && optionError.waitId === waitId
+      ? optionError.message
+      : null
 
   useEffect(() => {
     if (!item) return
     if (
       optionIntent &&
       (optionIntent.questionId !== currentQuestionId ||
+        optionIntent.waitId !== waitId ||
         optionIntent.project !== conv.project ||
         optionIntent.issue !== convIssueId)
     ) {
       setOptionNotice(optionIntent.accepted ? { kind: 'answered', text: optionIntent.text } : { kind: 'stale' })
       setOptionIntent(null)
     }
-    if (optionError && optionError.questionId !== currentQuestionId) {
+    if (optionError && (optionError.questionId !== currentQuestionId || optionError.waitId !== waitId)) {
       setOptionError(null)
       setOptionNotice((prev) => prev ?? { kind: 'stale' })
     }
-  }, [item, currentQuestionId, conv.project, convIssueId, optionIntent, optionError])
+  }, [item, currentQuestionId, waitId, conv.project, convIssueId, optionIntent, optionError])
   const sending = useRef(false)
   const optionSending = useRef(false)
 
   const submitTalk = (payload: Record<string, unknown>) => apiTalk(payload, files, roundTimeoutMs)
 
+  const updateDraftWait = (nextText: string, nextAtts: AttachmentSet) => {
+    if (!devMode) return
+    if (nextText || nextAtts.files.length || nextAtts.refs.length) {
+      setDraftWaitId((current) => current ?? waitId)
+    } else {
+      setDraftWaitId(null)
+    }
+  }
+  const updateAttachments = (next: AttachmentSet) => {
+    updateDraftWait(text, next)
+    setAtts(next)
+  }
+
   const send = async () => {
-    if (composerDisabled || sending.current || optionSending.current) return
+    if (composerDisabled || sending.current || optionSending.current || draftNeedsReview) return
     setError(null)
     for (let i = 0; !retryReply && i < rows.length; i++) {
       if (!!rows[i].name !== !!rows[i].ref) {
@@ -231,12 +263,13 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
       return
     }
     if (replying && !trimmed && !retryUpload) {
-      setError('答复需要文字内容，请先输入答复正文')
+      setError(currentQuestion(item) ? '答复需要文字内容，请先输入答复正文' : '请先填写说明，再发送附件。')
       return
     }
     sending.current = true
     setBusy(true)
-    let phase = replying ? '答复' : '工单留言'
+    const replyLabel = retryReply ? intent.label : currentQuestion(item) ? '答复' : '说明'
+    let phase = replying ? replyLabel : devMode ? '工单留言' : '需求讨论'
     try {
       if (replying) {
         // The reply action cannot carry files. When valid attachments are
@@ -247,15 +280,17 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
           phase = '附件发送'
           const uploadId = retryUpload ? pendingUpload.requestId : newClientRef()
           const originalHold = retryUpload ? pendingUpload.replyHold : replyHold
+          const uploadWaitId = retryUpload ? pendingUpload.waitId : commentWaitId
           // Saved before the request: a lost receipt retries this exact
           // upload round instead of creating a duplicate one.
-          setPendingUpload({ requestId: uploadId, refsJson, files, replyHold: originalHold })
+          setPendingUpload({ requestId: uploadId, refsJson, files, replyHold: originalHold, waitId: uploadWaitId })
           await submitTalk({
             project: conv.project,
             text: '',
             issue: conv.issue_id,
             attachments: validRefs,
             request_id: uploadId,
+            expected_wait_id: uploadWaitId,
           })
           // The upload round committed: record what was delivered and
           // drop it from the composer so a retry cannot send it again.
@@ -267,10 +302,11 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
           setAtts({ files: [], refs: [] })
           setPendingUpload(null)
           if (!trimmed) {
+            setDraftWaitId(null)
             onRefresh()
             return
           }
-          if (originalHold === null || currentReplyHold.current !== originalHold) {
+          if (draftWaitChanged || originalHold === null || currentReplyHold.current !== originalHold) {
             setError('附件已送达。工单状态已变化，请按当前收件人核对后发送草稿。')
             onRefresh()
             return
@@ -283,15 +319,22 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         const replyIntent =
           retryReply
             ? intent
-            : { requestId: newClientRef(), kind: 'reply' as const, text: trimmed }
+            : {
+                requestId: newClientRef(),
+                kind: 'reply' as const,
+                text: trimmed,
+                waitId: expectedWaitId,
+                label: replyLabel,
+              }
         setIntent(replyIntent)
-        phase = '答复'
+        phase = replyLabel
         await apiPost('/api/actions', {
           project: conv.project,
           issue: conv.issue_id,
           action: 'reply',
           text: trimmed,
           expected_status: 'needs_input',
+          expected_wait_id: replyIntent.waitId,
           request_id: replyIntent.requestId,
         })
       } else {
@@ -303,9 +346,11 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         }
         const talkIntent = retryTalk ? intent : {
           requestId: newClientRef(), kind: 'talk' as const, scope, text: trimmed, refsJson, files,
+          waitId: commentWaitId,
           leadReceipt: activeLead ? leadReceipt : null,
         }
         payload.request_id = talkIntent.requestId
+        payload.expected_wait_id = talkIntent.waitId
         setIntent(talkIntent)
         await submitTalk(payload)
         if (talkIntent.leadReceipt !== null) setWaitingForLead(talkIntent.leadReceipt)
@@ -314,6 +359,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
       // An unresolved reply only reconciles its original text. Files added
       // afterwards remain available for a separate send.
       if (!retryReply) setAtts({ files: [], refs: [] })
+      if (!retryReply || (!files.length && !atts.refs.length)) setDraftWaitId(null)
       setSentAtts(null)
       setIntent(null)
       setPendingUpload(null)
@@ -352,7 +398,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     const pending = activeOptionIntent
     if (pending?.accepted) return
     if (pending && pending.text !== optionText) {
-      setOptionError({ questionId, message: '上一次选项答复结果尚未确认，请先重试原选项或改为新答复' })
+      setOptionError({ questionId, waitId, message: '上一次选项答复结果尚未确认，请先重试原选项或改为新答复' })
       return
     }
     const requestId = pending ? pending.requestId : newClientRef()
@@ -361,6 +407,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
       project: item.project,
       issue: item.issue.id,
       questionId,
+      waitId,
       text: optionText,
     }
     optionSending.current = true
@@ -376,6 +423,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         text: optionText,
         question_id: questionId,
         expected_status: item.status,
+        expected_wait_id: waitId,
         request_id: requestId,
       })
       // Success is bound to the exact question that was answered. Keep the
@@ -392,21 +440,21 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         // blocked while the refresh is still in flight; the conflict
         // notice and the refresh stay.
         setOptionIntent(null)
-        setOptionError({ questionId, message: conflict })
+        setOptionError({ questionId, waitId, message: conflict })
         onRefresh()
       } else if (outcomeUnknown(err)) {
         // Timeout / lost receipt / 5xx: the write may have landed. Keep the
         // same request identity for reconciled retries, and reread the
         // original ticket so the question state can be verified first.
         const cause = err instanceof Error ? err.message : '发送失败'
-        setOptionError({ questionId, message: `选项答复结果未确认：${cause}` })
+        setOptionError({ questionId, waitId, message: `选项答复结果未确认：${cause}` })
         onRefresh()
       } else {
         // A definite client refusal wrote nothing: allow a fresh choice
         // while the original question remains unchanged.
         setOptionIntent(null)
         const cause = err instanceof Error ? err.message : '发送失败'
-        setOptionError({ questionId, message: `选项答复失败：${cause}` })
+        setOptionError({ questionId, waitId, message: `选项答复失败：${cause}` })
       }
     } finally {
       optionSending.current = false
@@ -452,6 +500,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   const doAction = (action: string, actionText?: string) => submitAction(action, '/api/actions', {
     action,
     expected_status: item?.status,
+    expected_wait_id: waitId,
     head: item?.pr?.head,
     ...(actionText ? { text: actionText } : {}),
   })
@@ -505,10 +554,12 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             </button>
           </div>
         )}
-        {item && (item.status === 'needs_input' || (activeLead && item.question_id)) && (
-          <div className="rounded-xl bg-danger/10 px-3 py-2 text-sm text-danger" role="status" data-testid="decision-waiting">
-            {item.status === 'needs_input' ? '团队已交回工单。工单正在等待你的答复，答复后等待领取。' : 'Lead 正在等待你的答复。'}
-            {item.detail && <p>{item.detail}</p>}
+        {resultNotice && (
+          <div className="space-y-1 rounded-xl bg-surfaceRaised px-3 py-2 text-sm ring-1 ring-line" role="status" data-testid={resultNotice.question ? 'decision-waiting' : 'decision-result'}>
+            <p className="font-medium">{resultNotice.title}</p>
+            {resultNotice.question && <p className="whitespace-pre-wrap">{resultNotice.question}</p>}
+            {resultNotice.detail && <p className="whitespace-pre-wrap">{resultNotice.detail}</p>}
+            {resultNotice.next && <p className="text-inkMuted">{resultNotice.next}</p>}
           </div>
         )}
         {actionError && (
@@ -541,7 +592,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
               )}
             </span>
             <span className="ml-3">
-              <ApproveButton {...approval} project={item.project} issue={item.issue.id} head={item.pr.head} />
+              <ApproveButton {...approval} project={item.project} issue={item.issue.id} head={item.pr.head} waitId={waitId} />
             </span>
           </div>
         )}
@@ -552,11 +603,11 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
               {sentAtts.join('、')}
               <span className="text-inkMuted">（已送达，重试不会重复发送）</span>
             </div>
-            {replying && text.trim() ? (
+            {retryReply ? (
               <div data-testid="pending-reply">
-                <span className="font-medium">待重试答复：</span>
+                <span className="font-medium">待重试{intent?.kind === 'reply' ? intent.label : '说明'}：</span>
                 {text.trim()}
-                <span className="text-inkMuted">（送达结果待确认，重试只核对答复文字）</span>
+                <span className="text-inkMuted">（送达结果待确认，重试只核对文字）</span>
               </div>
             ) : text.trim() ? (
               <div>其余内容待确认，重试不会重复发送已确认的附件。</div>
@@ -591,7 +642,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         )}
         {(retryTalk || retryReply || retryUpload) && !busy && (
           <div className="flex items-center justify-between rounded-xl bg-accentSoft px-3 py-2 text-sm" role="status" data-testid="intent-pending">
-            <span>结果未确认，重试将核对原操作。{retryReply ? '原操作为答复。' : retryUpload ? '原操作为附件发送。' : '原操作为工单留言。'}</span>
+            <span>结果未确认，重试将核对原操作。原操作为{retryReply ? (intent?.kind === 'reply' ? intent.label : '说明') : retryUpload ? '附件发送' : '工单留言'}。</span>
             <button
               type="button"
               data-testid="intent-reset"
@@ -599,10 +650,24 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
                 setIntent(null)
                 setPendingUpload(null)
                 setError(null)
+                setDraftWaitId(waitId)
               }}
               className="ml-3 shrink-0 rounded-md border border-line px-2 py-0.5 text-xs text-ink hover:bg-surface"
             >
               改为新消息
+            </button>
+          </div>
+        )}
+        {draftNeedsReview && (
+          <div role="status" className="flex items-center justify-between gap-2 rounded-xl bg-accentSoft px-3 py-2 text-sm">
+            <span>起草期间工单的等待事项已变化。请核对当前说明和草稿。</span>
+            <button type="button" className="shrink-0 underline" onClick={() => {
+              setIntent(null)
+              setPendingUpload(null)
+              setDraftWaitId(waitId)
+              setError(null)
+            }}>
+              已核对，改发当前工单
             </button>
           </div>
         )}
@@ -668,11 +733,14 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         <textarea
           aria-label={devMode ? '开发对话输入框' : '需求讨论输入框'}
           aria-describedby="composer-recipient"
-          placeholder={replying ? '输入答复…' : recipient.placeholder}
+          placeholder={recipient.placeholder}
           value={text}
           disabled={composerDisabled}
-          onChange={(e) => setText(e.target.value)}
-          onPaste={(e) => { if (!composerDisabled) addPastedFiles(e, atts, setAtts, setError) }}
+          onChange={(e) => {
+            updateDraftWait(e.target.value, atts)
+            setText(e.target.value)
+          }}
+          onPaste={(e) => { if (!composerDisabled) addPastedFiles(e, atts, updateAttachments, setError) }}
           onKeyDown={(e) => {
             if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
               e.preventDefault()
@@ -682,12 +750,12 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
           rows={3}
           className="w-full resize-y rounded-xl border border-line bg-surfaceRaised p-3 text-sm focus:border-accent focus:outline-none"
         />
-        <AttachmentEditor value={atts} onChange={(next) => { if (!composerDisabled) setAtts(next) }} onError={setError} disabled={composerDisabled} />
+        <AttachmentEditor value={atts} onChange={(next) => { if (!composerDisabled) updateAttachments(next) }} onError={setError} disabled={composerDisabled} />
         <div className="flex justify-end">
           <button
             type="button"
             onClick={() => void send()}
-            disabled={composerDisabled}
+            disabled={composerDisabled || draftNeedsReview}
             className="rounded-lg bg-accent px-4 py-1.5 text-sm font-medium text-white hover:opacity-90 disabled:opacity-50"
           >
             {busy || intake.pending?.state === 'writing' && intake.pending.operation.kind === 'talk' ? '发送中…' : '发送'}
@@ -702,21 +770,24 @@ function composerRecipient(devMode: boolean, item: Item | undefined, activeLead:
   const proposalNote = item?.proposal
     ? '正文修改提案请在「工单正文」中采纳或拒绝；这里的留言不会代替正文决定。'
     : ''
+  if (currentQuestion(item)) {
+    return { label: '答复 · 同步至工单评论', detail: proposalNote || undefined, placeholder: '输入答复…' }
+  }
   if (activeLead) return { label: 'Lead · 同步至工单评论', detail: proposalNote || undefined, placeholder: '给 Lead 留言…' }
   if (item?.status === 'needs_input') {
-    return { label: '答复 · 同步至工单评论', detail: proposalNote || undefined, placeholder: '输入答复…' }
+    return { label: '提交说明 · 同步至工单评论', detail: proposalNote || undefined, placeholder: '填写工单说明…' }
   }
 
   const detail = item?.progress?.stage === '等待合入' ? '当前在合并队列。留言不会立即暂停合并。' : {
     available: '当前无活跃团队，等待团队领取。',
     starting: '已领取，等待团队启动。',
-    blocked: '当前受阻，暂无活跃团队。',
-    paused: '工单已暂停。留言不会恢复工单。',
+    blocked: issueNotice(item) ? '' : '当前受阻，暂无活跃团队。',
+    paused: issueNotice(item) ? '' : '工单已暂停。留言不会恢复工单。',
     approval: '当前待批准。留言不会批准交付或暂停合并。',
     closed: '工单已关闭。',
     cancelled: '工单已取消。',
   }[item?.status ?? ''] ?? '当前团队状态待确认。'
-  return { label: '工单留言', detail: [detail, item?.detail, proposalNote].filter(Boolean).join(' '), placeholder: '在工单中留言…' }
+  return { label: '工单留言', detail: [detail, !issueNotice(item) && item?.detail, proposalNote].filter(Boolean).join(' '), placeholder: '在工单中留言…' }
 }
 
 function DraftCard({ draft, locked, modelEnabled, onConfirm }: {

@@ -488,6 +488,7 @@ func (s *Server) pauseWait(ctx context.Context, pr p.Project, i p.Issue, d *deci
 	laneClear(d)
 	d.Wait = w
 	d.Hold = "paused"
+	d.clearResult()
 	head := fmt.Sprintf("自动等待 %d 次后仍未恢复，已暂停等待人工处理：", w.Count)
 	tail := "。可通过恢复入口继续（系统会先核对实际远端状态再继续交付链，不重复已完成的写入），或取消任务。"
 	d.Detail = composeWaitLine(w, head, w.Reason, tail)

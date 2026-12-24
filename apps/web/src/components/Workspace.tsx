@@ -18,6 +18,7 @@ import type { LogLocate, UsageLocate } from './ops/locate'
 import Canvas, { type CanvasTeamProps } from './Canvas'
 import ChatPane from './ChatPane'
 import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionStore'
+import { itemWaitId } from './chatIssueState'
 import ConversationList, { ConversationHistory, recentConversationLimit } from './ConversationList'
 import StartPage, { type FirstSends } from './StartPage'
 import TeamDialog from './team/TeamDialog'
@@ -333,37 +334,73 @@ function ProjectDesk({
     (c: ConvView) => {
       if (!c.issue_id) return undefined
       const open = items.find((i) => i.project === c.project && i.issue.id === c.issue_id)
-      const fresh = bodyDetail && bodyDetail.project === c.project && bodyDetail.issue === c.issue_id
+      const detail = bodyDetail && bodyDetail.project === c.project && bodyDetail.issue === c.issue_id
         ? bodyDetail
         : undefined
+      const fresh = detail?.item
+      if (!fresh || !detail) return open
+      if (!open) return fresh
       // The issue discussion read refreshes every few seconds and carries
-      // the same desk item, so its live question_id is the freshest source.
-      // Keep the desk list's item when both report the same question; prefer
-      // the discussion item when it changes or clears the live question so a
-      // stale question_id can never keep old options.
-      if (!fresh) return open
-      if (!open) return fresh.item
-      if (fresh.item.question_id === open.question_id) return open
+      // the same desk item. Keep the desk list's item when both report the
+      // same question, but keep result facts from whichever read is newer.
+      if (fresh.question_id === open.question_id) {
+        if (detail.order > itemsOrder) {
+          if (fresh.status !== open.status) return { ...fresh, issue: open.issue }
+          if (fresh.result) {
+            const sameFact =
+              open.result &&
+              open.result.kind === fresh.result.kind &&
+              open.result.detail === fresh.result.detail &&
+              open.result.wait_id === fresh.result.wait_id &&
+              open.result.question === fresh.result.question
+            if (!sameFact) return { ...open, result: fresh.result }
+          }
+          return open
+        }
+        // The list can be newer than the discussion read. A verified question
+        // from the detail still fills the same wait only; a different hold or
+        // a failed/no-change fact never inherits another wait's question.
+        const waitId = itemWaitId(open)
+        if (
+          waitId &&
+          waitId === itemWaitId(fresh) &&
+          open.status === fresh.status &&
+          open.result &&
+          fresh.result &&
+          open.result.kind === 'needs_input' &&
+          fresh.result.kind === 'needs_input' &&
+          fresh.result.question &&
+          !open.result.question
+        ) {
+          return { ...open, result: { ...open.result, question: fresh.result.question } }
+        }
+        return open
+      }
       if (
         detailFailure &&
         detailFailure.project === c.project &&
         detailFailure.issue === c.issue_id &&
-        detailFailure.order > fresh.order &&
+        detailFailure.order > detail.order &&
         itemsOrder > detailFailure.order
       ) {
         // The discussion reread failed after this detail, and the items list
         // landed newer: trust the list instead of the stale question detail.
         return open
       }
-      if (fresh.item.question_id) {
-        // A new live question from the discussion wins; when the list has
-        // already cleared the question, only a later discussion read may
-        // introduce a fresh one again (never resurrect an older question).
-        return (open.question_id || fresh.order > itemsOrder) ? fresh.item : open
+      if (fresh.question_id) {
+        // A different list-side wait identity means the list refresh replaced
+        // the hold the detail's question belonged to; until a discussion read
+        // started after that refresh re-verifies the new identity, the stale
+        // question must not stand. Otherwise a new live question from the
+        // discussion wins; when the list has already cleared the question,
+        // only a later discussion read may introduce a fresh one again
+        // (never resurrect an older question).
+        if (itemWaitId(open) && itemWaitId(open) !== itemWaitId(fresh) && detail.order <= itemsOrder) return open
+        return (open.question_id || detail.order > itemsOrder) ? fresh : open
       }
       // A cleared live question is authoritative: old options disappear as
       // soon as any read reports the question answered/changed.
-      return fresh.item
+      return fresh
     },
     [items, itemsOrder, bodyDetail, detailFailure],
   )
@@ -741,6 +778,7 @@ function ProjectDesk({
     return selectedTurn
   }, [selectedId, conv, bodyDetail, selectedTurn])
 
+  const selectedWaitId = itemWaitId(selectedTurn)
   // Issue #841: one shared team-detail read for the right rail and the
   // standalone team dialog. When the dialog belongs to the selected issue it
   // reuses the rail scope (same read, no refetch); when it was opened directly
@@ -793,7 +831,7 @@ function ProjectDesk({
 
   const approveIntent = useMemo(
     () => ({ current: null as string | null }),
-    [selectedId, project, issue, selectedTurn?.status, selectedTurn?.pr?.head],
+    [selectedId, project, issue, selectedTurn?.status, selectedTurn?.pr?.head, selectedWaitId],
   )
   const approval = {
     approveIntent,
@@ -975,6 +1013,7 @@ function ProjectDesk({
           {notice && (
             <div role="alert" className="cv-error">
               {notice}
+              {(detailError || discussionReadError) && conv && '。当前显示最近一次读到的记录，请重试读取并核对后再操作。'}
               {(detailError || discussionReadError) && (
                 <button type="button" className="ml-2 underline" onClick={() => void refreshSelected()}>
                   重试读取

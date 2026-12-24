@@ -114,6 +114,7 @@ describe('#833 question options in issue discussion', () => {
       text: option,
       question_id: 'q1',
       expected_status: 'running',
+      expected_wait_id: 'q1',
       request_id: expect.stringMatching(/^[A-Za-z0-9_-]+$/),
     })
     expect(writes.filter((w) => w.path === '/api/conversations/talk')).toHaveLength(0)
@@ -271,6 +272,7 @@ describe('#833 question options in issue discussion', () => {
       text: '新答案',
       question_id: 'q2',
       expected_status: 'running',
+      expected_wait_id: 'q2',
       request_id: expect.stringMatching(/^[A-Za-z0-9_-]+$/),
     })
     expect(writes[1].request_id).not.toBe(writes[0].request_id)
