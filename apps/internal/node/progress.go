@@ -43,6 +43,7 @@ func (c *Client) initProgress(j p.Job) {
 	initial := ""
 	c.progressFormat = j.ProgressFormat
 	c.progressClaimed = nil
+	c.progressSaved = nil
 	c.progressParallel = false
 	if j.Progress != nil {
 		initial = j.Progress.Version
@@ -50,6 +51,9 @@ func (c *Client) initProgress(j p.Job) {
 		claimed.Sources = slices.Clone(claimed.Sources)
 		c.progressClaimed = &claimed
 		c.progressParallel = claimed.Start != ""
+		saved := claimed
+		saved.Expect = ""
+		c.progressSaved = &saved
 	}
 	c.progressExpected = initial
 	c.progressConfigured = true
@@ -220,6 +224,7 @@ func (c *Client) SaveProgress(ctx context.Context, repo string, meta p.ProgressC
 		if outcome == progressUploadSaved {
 			c.progressExpected = version
 			c.progressParallel = meta.Start != ""
+			c.progressSaved = progressSnapshot(c.progressRef, meta, version)
 			return nil
 		}
 		if ctx.Err() != nil {
@@ -241,6 +246,7 @@ func (c *Client) SaveProgress(ctx context.Context, repo string, meta p.ProgressC
 		if exists && current == version {
 			c.progressExpected = version
 			c.progressParallel = meta.Start != ""
+			c.progressSaved = progressSnapshot(c.progressRef, meta, version)
 			return nil
 		}
 		if !progressMatchesExpected(current, exists, expected) {
@@ -261,6 +267,23 @@ func (c *Client) SaveProgress(ctx context.Context, repo string, meta p.ProgressC
 		}
 	}
 	return c.progressError("save", repo, errors.New("progress save retries exhausted"))
+}
+
+// progressSnapshot renders one confirmed upload as the read-only
+// JobProgress wire snapshot: the exact ref, metadata and version the Server
+// acknowledged, without the upload-only Expect CAS value.
+func progressSnapshot(ref string, meta p.ProgressCommitMeta, version string) *p.JobProgress {
+	saved := p.JobProgress{
+		Ref:       ref,
+		Start:     meta.Start,
+		Candidate: meta.Candidate,
+		Base:      meta.Base,
+		Target:    meta.Target,
+		Digest:    meta.Digest,
+		Sources:   slices.Clone(meta.Sources),
+		Version:   version,
+	}
+	return &saved
 }
 
 // LoadProgress verifies the saved code heads through Smart HTTP. Negotiated
@@ -330,5 +353,6 @@ func (c *Client) LoadProgress(ctx context.Context, repo string) (p.ProgressCommi
 	}
 	// The loaded candidate is the new base for the next save's CAS old value.
 	c.progressExpected = version
+	c.progressSaved = progressSnapshot(c.progressRef, meta, version)
 	return meta, version, nil
 }

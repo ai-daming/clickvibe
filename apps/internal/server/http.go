@@ -45,6 +45,17 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			s.execArtifact(w, r, key)
 			return
 		}
+		// A verification lease (#828) is never an issue claim: it authorizes
+		// only the read-only fetch of the exact bound candidate through the
+		// Git Smart HTTP channel.
+		if lease := r.Header.Get(p.PlatformVerifyLeaseHeader); lease != "" {
+			switch op {
+			case p.ExecGitPath + "info/refs", p.ExecGitPath + "git-upload-pack":
+				log.route = execPath + op
+				s.execGitVerify(w, r, lease, op)
+				return
+			}
+		}
 		switch op {
 		case p.ExecGitPath + "info/refs", p.ExecGitPath + "git-upload-pack":
 			s.execGitRead(w, r, key, op)
@@ -74,6 +85,32 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 		var response any = struct{}{}
 		var e error
 		switch op {
+		case p.PlatformVerifyRequestPath:
+			var v p.PlatformVerifyRequest
+			if e = decode(&v); e == nil {
+				response, e = s.platformVerifyRequest(ctx, key, v)
+			}
+		case p.PlatformVerifyQueryPath:
+			var v p.PlatformVerifyQuery
+			if e = decode(&v); e == nil {
+				response, e = s.platformVerifyQuery(ctx, key, v)
+			}
+		case p.PlatformVerifyClaimPath:
+			var v p.PlatformVerifyClaimPoll
+			if e = decode(&v); e == nil {
+				var c p.PlatformVerifyClaim
+				c, e = s.platformVerifyClaim(ctx, v, requestRunner(r, log.secrets))
+				if e == nil && c.Lease == "" {
+					w.WriteHeader(204)
+					return
+				}
+				response = c
+			}
+		case p.PlatformVerifyReceiptPath:
+			var v p.PlatformVerifyReceipt
+			if e = decode(&v); e == nil {
+				response, e = s.platformVerifyReceipt(ctx, r.Header.Get(p.PlatformVerifyLeaseHeader), v)
+			}
 		case p.ClaimAny, p.ClaimQueue, p.ClaimWork:
 			var j p.Job
 			ctx = context.WithValue(ctx, claimRunnerKey{}, requestRunner(r, log.secrets))

@@ -323,6 +323,9 @@ func (t *team) recordProgressCandidate(ctx context.Context, cand, target string)
 	}
 	p := t.ensureProgressLocked()
 	p.request(meta)
+	// This is the exact uploaded-candidate pair a cross-platform
+	// verification request now binds (#828).
+	t.pvHead, t.pvBase = cand, target
 }
 
 // resumeProgressHead restores the real code tip while keeping the formal
