@@ -20,11 +20,16 @@ import (
 // emits its diagnostic. The caller holds the table lock; the transitions
 // are one-shot per record, so the log cannot fire in a loop.
 func (s *Server) verifyStep(rec *verifyRecord) error {
+	before := verifySnapshot(rec)
 	from := rec.State
 	if !verifyNormalize(rec, s.now()) {
 		return nil
 	}
 	if err := s.verifySave(rec); err != nil {
+		// A normalization that failed to persist leaves the record exactly
+		// as the disk holds it; the next read or retry re-derives the same
+		// transition from the restored state.
+		*rec = before
 		return err
 	}
 	args := []any{"project", rec.Request.Binding.Project, "issue", rec.Request.Binding.Issue,

@@ -10,6 +10,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -321,5 +322,150 @@ func TestPlatformVerifyRestartConclusion(t *testing.T) {
 	w, dec = verifyPost(t, restored, p.PlatformVerifyQueryPath, p.PlatformVerifyQuery{RequestID: req.RequestID}, "X-ClickVibe-Claim", key)
 	if err := dec(&st); err != nil || st.State != p.PlatformVerifyPassed {
 		t.Fatalf("conclusion after restart: %+v %v", st, err)
+	}
+}
+
+// A receipt whose persistence fails must not leave the conclusion in
+// memory only: the Server answers the failure, the record stays claimed,
+// and an exact retry of the same receipt with the same lease is accepted
+// and reaches the disk (issue finding F2).
+func TestPlatformVerifyReceiptSaveFailureKeepsDiskTruth(t *testing.T) {
+	t.Parallel()
+	s, _, _, _, binding := verifyFixture(t)
+	key := s.owner(binding.Project, binding.Issue)
+	req := verifyRequest(binding, p.PlatformTarget{HostOS: runtime.GOOS, HostArch: runtime.GOARCH})
+	if w, _ := verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	_, c := verifyClaimPoll(s, runtime.GOOS, runtime.GOARCH, "0123456789abcdef")
+	if c.Lease == "" {
+		t.Fatal("no claim")
+	}
+	path := s.verifyPath(binding.Project, req.RequestID)
+	durable, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Force the committing rename to fail: a directory sits where the
+	// record file must land.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	passed := verifyReceiptResult(req, c.Attempt, p.PlatformVerifyPassed)
+	w, _ := verifyPost(t, s, p.PlatformVerifyReceiptPath, passed, p.PlatformVerifyLeaseHeader, c.Lease)
+	if w.Code == http.StatusOK {
+		t.Fatalf("a failed persistence must not report success: %d %s", w.Code, w.Body.String())
+	}
+	// The in-memory record must not have advanced: the query still shows
+	// the live claimed attempt, not an unbacked passed conclusion.
+	var st p.PlatformVerifyStatus
+	w, dec := verifyPost(t, s, p.PlatformVerifyQueryPath, p.PlatformVerifyQuery{RequestID: req.RequestID}, "X-ClickVibe-Claim", key)
+	if err := dec(&st); err != nil || st.State != p.PlatformVerifyClaimed || st.Receipt != nil {
+		t.Fatalf("state must stay claimed after a save failure: %d %+v %v", w.Code, st, err)
+	}
+	// Restore the durable record and retry the exact same receipt.
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, durable, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var ack p.PlatformVerifyReceiptAck
+	w, dec = verifyPost(t, s, p.PlatformVerifyReceiptPath, passed, p.PlatformVerifyLeaseHeader, c.Lease)
+	if err := dec(&ack); err != nil || ack.Outcome != p.PlatformVerifyReceiptAccepted {
+		t.Fatalf("exact retry after a save failure must be accepted, not duplicate: %d %+v %v %s", w.Code, ack, err, w.Body.String())
+	}
+	var onDisk struct {
+		State   string                   `json:"state"`
+		Lease   string                   `json:"lease"`
+		Receipt *p.PlatformVerifyReceipt `json:"receipt"`
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &onDisk); err != nil {
+		t.Fatal(err)
+	}
+	if onDisk.State != p.PlatformVerifyPassed || onDisk.Lease != "" || onDisk.Receipt == nil {
+		t.Fatalf("the disk must carry the accepted conclusion: %+v", onDisk)
+	}
+	// An exact replay stays a duplicate and a restart restores the result.
+	w, dec = verifyPost(t, s, p.PlatformVerifyReceiptPath, passed, p.PlatformVerifyLeaseHeader, c.Lease)
+	if err := dec(&ack); err != nil || ack.Outcome != p.PlatformVerifyReceiptDuplicate {
+		t.Fatalf("replay: %+v %v", ack, err)
+	}
+	func() {
+		s.verify.mu.Lock()
+		defer s.verify.mu.Unlock()
+		s.verify.records = nil
+	}()
+	if err := s.restoreVerifyRecords(); err != nil {
+		t.Fatal(err)
+	}
+	s.verify.mu.Lock()
+	rec := s.verifyLookup(binding.Project, req.RequestID)
+	state := rec.State
+	s.verify.mu.Unlock()
+	if state != p.PlatformVerifyPassed {
+		t.Fatalf("restart must restore the accepted result, got %q", state)
+	}
+}
+
+// A normalization transition whose persistence fails must not advance the
+// in-memory state past the disk: the same bounded-wait expiry re-derives
+// the identical untested conclusion on retry and then reaches the disk.
+func TestPlatformVerifyNormalizeSaveFailureRetries(t *testing.T) {
+	t.Parallel()
+	s, _, _, _, binding := verifyFixture(t)
+	key := s.owner(binding.Project, binding.Issue)
+	req := verifyRequest(binding, p.PlatformTarget{HostOS: "plan9", HostArch: "mips"})
+	req.WaitSeconds = 2
+	if w, _ := verifyPost(t, s, p.PlatformVerifyRequestPath, req, "X-ClickVibe-Claim", key); w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	path := s.verifyPath(binding.Project, req.RequestID)
+	durable, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s.now = func() time.Time { return time.Now().Add(3 * time.Second) }
+	w, _ := verifyPost(t, s, p.PlatformVerifyQueryPath, p.PlatformVerifyQuery{RequestID: req.RequestID}, "X-ClickVibe-Claim", key)
+	if w.Code == http.StatusOK {
+		t.Fatalf("a normalization that cannot persist must fail, not answer: %d %s", w.Code, w.Body.String())
+	}
+	if err := os.RemoveAll(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, durable, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var st p.PlatformVerifyStatus
+	w, dec := verifyPost(t, s, p.PlatformVerifyQueryPath, p.PlatformVerifyQuery{RequestID: req.RequestID}, "X-ClickVibe-Claim", key)
+	if err := dec(&st); err != nil || st.State != p.PlatformVerifyUntested || st.Reason != p.PlatformVerifyReasonNoMatchingRunner {
+		t.Fatalf("retry after save failure: %d %+v %v %s", w.Code, st, err, w.Body.String())
+	}
+	var onDisk struct {
+		State  string `json:"state"`
+		Reason string `json:"reason"`
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &onDisk); err != nil {
+		t.Fatal(err)
+	}
+	if onDisk.State != p.PlatformVerifyUntested || onDisk.Reason != p.PlatformVerifyReasonNoMatchingRunner {
+		t.Fatalf("the untested conclusion must reach the disk: %+v", onDisk)
 	}
 }
