@@ -109,8 +109,11 @@ fi`, []string{
 		t.Fatalf("the first review has no previous finding: %s", in1)
 	}
 	in2 := reviewerInput(t, reviewer[0], 2)
-	if !strings.Contains(in2, "wait: report.md with the measured throughput is missing") {
-		t.Fatalf("the re-review must carry the previous real finding: %s", in2)
+	if strings.Contains(in2, "Previous review") || strings.Count(in2, "report.md with the measured throughput is missing") != 1 {
+		t.Fatalf("the re-review must carry the previous real finding once, from the history, not a duplicated previous-review section: %s", in2)
+	}
+	if !strings.Contains(in2, "Round 1 — wait") || !strings.Contains(in2, "Conclusion: report.md with the measured throughput is missing") {
+		t.Fatalf("the prior wait's decision and conclusion must stay visible in the history: %s", in2)
 	}
 	in3, err := os.ReadFile(lead[0] + ".lines.in-3.md")
 	if err != nil || !strings.Contains(string(in3), "reviewer wait: report.md") {

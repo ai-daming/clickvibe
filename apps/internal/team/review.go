@@ -828,12 +828,16 @@ func (t *team) reviewHistory(view []protocol.Review) string {
 }
 
 // previousFindings renders the tracked findings for the Reviewer: each
-// formal finding's latest state and the basis behind it, with what a
-// re-review must state about each one — and the advisory consult findings
-// separately, clearly marked as context that never gates. cand binds the
-// settled design resets that no longer apply to the candidate under review;
-// an object review passes none. A reviewer session passes its own
-// invitation-time snapshot; a nil view reads the live history.
+// formal finding's latest state, with what a re-review must state about
+// each one — and the advisory consult findings separately, clearly marked
+// as context that never gates. Only the tracker state (id, severity,
+// status, title) is rendered here: each finding's latest detail and basis
+// are the body of the round that judged it, already rendered once in the
+// review history above, so re-expanding them would duplicate the same
+// conclusion body in the same input. cand binds the settled design resets
+// that no longer apply to the candidate under review; an object review
+// passes none. A reviewer session passes its own invitation-time
+// snapshot; a nil view reads the live history.
 func (t *team) previousFindings(view []protocol.Review, cand string) string {
 	rounds := view
 	if rounds == nil {
@@ -850,16 +854,10 @@ func (t *team) previousFindings(view []protocol.Review, cand string) string {
 			ids = append(ids, id)
 		}
 		protocol.SortFindingIDs(ids)
-		b.WriteString("# Previous findings\n\nThese findings are tracked across rounds. Re-judge each one on this candidate: reference it by ID with status open, resolved or overturned and this round's basis. A finding you do not mention stays open. An approval of the complete candidate must answer for every open blocker, evidence gap and design reset; a specialist approval answers its own formal scope.\n\n")
+		b.WriteString("# Previous findings\n\nThese findings are tracked across rounds. Re-judge each one on this candidate: reference it by ID with status open, resolved or overturned and this round's basis. A finding you do not mention stays open. An approval of the complete candidate must answer for every open blocker, evidence gap and design reset; a specialist approval answers its own formal scope. Each finding's latest detail and basis are in the review history above, in the round that last judged it.\n\n")
 		for _, id := range ids {
 			f := formal[id]
 			fmt.Fprintf(&b, "- %s (%s, %s): %s\n", f.ID, f.Severity, f.Status, f.Title)
-			if f.Detail != "" {
-				fmt.Fprintf(&b, "  detail: %s\n", cutText(f.Detail, 400))
-			}
-			if f.Basis != "" {
-				fmt.Fprintf(&b, "  basis: %s\n", cutText(f.Basis, 400))
-			}
 		}
 	}
 	var adv []string
@@ -873,13 +871,10 @@ func (t *team) previousFindings(view []protocol.Review, cand string) string {
 	}
 	if len(adv) > 0 {
 		protocol.SortFindingIDs(adv)
-		b.WriteString("\n# Advisory findings\n\nThese findings were first recorded in consult rounds: they inform the Lead but never gate approvals or delivery, and you do not have to answer them. Mention one only when your own judgment confirms or overturns it.\n\n")
+		b.WriteString("\n# Advisory findings\n\nThese findings were first recorded in consult rounds: they inform the Lead but never gate approvals or delivery, and you do not have to answer them. Mention one only when your own judgment confirms or overturns it. Their recording detail is in the review history above.\n\n")
 		for _, id := range adv {
 			f := all[id]
 			fmt.Fprintf(&b, "- %s (%s): %s\n", f.ID, f.Severity, f.Title)
-			if f.Detail != "" {
-				fmt.Fprintf(&b, "  detail: %s\n", cutText(f.Detail, 400))
-			}
 		}
 	}
 	if cand != "" {
