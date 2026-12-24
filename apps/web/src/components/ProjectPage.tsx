@@ -8,6 +8,7 @@ import OpsUsage from './ops/OpsUsage'
 import OpsRuntime from './ops/OpsRuntime'
 import OpsStorage from './ops/OpsStorage'
 import ProjectIssueRow from './ops/ProjectIssueRow'
+import DependencyGraph from './ops/DependencyGraph'
 import { itemKey } from './ops/overviewModel'
 import { matchesStatus, statusOptions } from './ops/projectListModel'
 import { ProjectIdentity, projectReadNotices } from './projectIdentity'
@@ -49,6 +50,9 @@ export default function ProjectPage({
   // the default scope exactly as the Server returned it; the ignore rules
   // stay server-side.
   const [status, setStatus] = useState('')
+  // Issue #844: the 工单列表 page toggles between the list and the shared
+  // dependency graph over the same project's open items.
+  const [view, setView] = useState<'list' | 'graph'>('list')
   const [now, setNow] = useState(Date.now)
   const { project } = scope
   useEffect(() => {
@@ -88,6 +92,27 @@ export default function ProjectPage({
     <>
       <div className="mb-5 flex flex-wrap items-center gap-3">
         <h1 className="text-2xl font-semibold">{pages[page]}</h1>
+        {page === 'list' && (
+          <div className="flex items-center gap-1 text-xs" role="tablist" aria-label="列表视图">
+            {(['list', 'graph'] as const).map((v) => (
+              <button
+                key={v}
+                type="button"
+                role="tab"
+                aria-selected={view === v}
+                data-testid={`project-toggle-${v}`}
+                onClick={() => setView(v)}
+                className={`rounded-lg border px-3 py-1 ${
+                  view === v
+                    ? 'border-accent bg-accentSoft text-accent'
+                    : 'border-line bg-surfaceRaised text-inkMuted hover:text-ink'
+                }`}
+              >
+                {v === 'list' ? '工单列表' : '依赖图'}
+              </button>
+            ))}
+          </div>
+        )}
         <button className="cv-button ml-auto" disabled={loading} onClick={refresh}>
           刷新
         </button>
@@ -99,6 +124,16 @@ export default function ProjectPage({
           stale={stale}
           loading={loading}
           openIssue={openIssue}
+        />
+      ) : view === 'graph' ? (
+        <DependencyGraph
+          items={items}
+          error={error}
+          stale={stale}
+          loading={loading}
+          now={now}
+          onOpenIssue={openIssue}
+          onOpenTeam={onOpenTeam}
         />
       ) : (
         <>
