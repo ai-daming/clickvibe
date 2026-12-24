@@ -58,7 +58,10 @@ function IssueActionMenu({ item, issueUrl, actionBusy, onAction }: Pick<Props, '
   const [remaining, setRemaining] = useState('')
   const trigger = useRef<HTMLButtonElement>(null)
   const status = item?.status ?? ''
-  const canChange = !!item && !item.issue.closed && !['closed', 'cancelled'].includes(status)
+  // #843: an evidence-backed terminal outcome (delivered/closed/cancelled,
+  // from history or a merged 全部 entry) forbids every execution action in
+  // the detail header, regardless of the legacy status field.
+  const canChange = !!item && !item.issue.closed && !['closed', 'cancelled'].includes(status) && !item.outcome
   const canPause = canChange && ['available', 'starting', 'running', 'blocked', 'approval', 'queue'].includes(status)
   const canResume = canResumeItem(item)
   const currentScope = JSON.stringify([status, item?.pr?.head, itemWaitId(item)])

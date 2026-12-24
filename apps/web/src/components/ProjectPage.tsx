@@ -2,6 +2,13 @@ import { useEffect, useMemo, useState } from 'react'
 import { Search } from 'lucide-react'
 import type { Item } from '../api/types'
 import type { OpsLocateTarget } from './ops/contracts'
+import {
+  listScopeOptions,
+  matchesNeedle,
+  mergeAllScope,
+  type ListScopeKind,
+} from './ops/historyModel'
+import { useHistoryPages } from './ops/useHistoryPages'
 import type { LogLocate, UsageLocate } from './ops/locate'
 import OpsLogs from './ops/OpsLogs'
 import OpsUsage from './ops/OpsUsage'
@@ -58,8 +65,16 @@ export default function ProjectPage({
   // Issue #844: the 工单列表 page toggles between the list and the shared
   // dependency graph over the same project's open items.
   const [view, setView] = useState<'list' | 'graph'>('list')
+  // Issue #843: list scope. 开放 keeps the untouched default /api/items list;
+  // 历史 and 全部 page through GET /api/items/history for this project and
+  // merge with the open list (deduplicated by project+issue id, open record
+  // preferred). The scope lives per list page mount, so switching projects
+  // (ProjectDesk remount) never carries records across pages.
+  const [scopeKind, setScopeKind] = useState<ListScopeKind>('open')
+  const historyScope = page === 'list' && scopeKind !== 'open'
   const [now, setNow] = useState(Date.now)
   const { project } = scope
+  const history = useHistoryPages(project, historyScope)
   useEffect(() => {
     if (page !== 'list' && page !== 'todo') return
     const timer = setInterval(() => setNow(Date.now()), 1000)
@@ -70,17 +85,27 @@ export default function ProjectPage({
   // current page (a hook count change would crash the switch).
   const needle = query.trim().replace(/^#/, '').toLowerCase()
   const options = useMemo(() => statusOptions(items), [items])
+  // Scope base (#843): 开放 keeps the untouched default /api/items list; 历史
+  // is exactly the loaded history pages; 全部 merges both deduplicated by
+  // project+issue id (open record preferred). Search always acts on the
+  // selected scope's loaded records and can keep paging to find more matches.
+  const base = useMemo(() => {
+    if (scopeKind === 'history') return history.items
+    if (scopeKind === 'all') return mergeAllScope(items, history.items)
+    return items
+  }, [scopeKind, items, history.items])
   const results = useMemo(
     () =>
-      items.filter(
+      base.filter(
         (item) =>
-          matchesStatus(item, status) &&
-          (!needle ||
-            item.issue.id.includes(needle) ||
-            item.issue.title.toLowerCase().includes(needle)),
+          // The status filter is defined over the open list's statuses; the
+          // 历史 and 全部 scopes list every loaded record as returned.
+          matchesStatus(item, scopeKind === 'open' ? status : '') &&
+          matchesNeedle(item, needle),
       ),
-    [items, status, needle],
+    [base, scopeKind, status, needle],
   )
+  const searchLimited = historyScope && needle !== '' && history.hasMore
   // Stable scope array for the graph: the graph's model memo depends on it.
   const graphScope = useMemo(() => [project], [project])
   if (page === 'config') return <ProjectConfig scope={scope} />
@@ -97,6 +122,10 @@ export default function ProjectPage({
         initialLocate={initialLocate ?? null}
       />
     )
+  }
+  const refreshAll = () => {
+    refresh()
+    if (historyScope) history.reload()
   }
   return (
     <>
@@ -123,7 +152,7 @@ export default function ProjectPage({
             ))}
           </div>
         )}
-        <button className="cv-button ml-auto" disabled={loading} onClick={refresh}>
+        <button className="cv-button ml-auto" disabled={loading} onClick={refreshAll}>
           刷新
         </button>
       </div>
@@ -148,6 +177,24 @@ export default function ProjectPage({
         />
       ) : (
         <>
+          <div className="mb-2 flex flex-wrap items-center gap-2" role="group" aria-label="工单范围">
+            {listScopeOptions.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                data-testid={`scope-${option.value}`}
+                aria-pressed={scopeKind === option.value}
+                className={`rounded-lg px-3 py-1 text-sm ring-1 ${
+                  scopeKind === option.value
+                    ? 'bg-accentSoft text-accent ring-accent'
+                    : 'bg-surface text-inkMuted ring-line hover:text-ink'
+                }`}
+                onClick={() => setScopeKind(option.value)}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
           <label className="cv-search">
             <Search size={17} />
             <input
@@ -158,35 +205,89 @@ export default function ProjectPage({
               onChange={(e) => setQuery(e.target.value)}
             />
           </label>
-          <label className="flex items-center gap-1 text-xs text-inkMuted">
-            状态
-            <select
-              aria-label="状态筛选"
-              value={status}
-              onChange={(e) => setStatus(e.target.value)}
-              className="rounded-lg border border-line bg-surfaceRaised px-2 py-1 text-sm text-ink"
-            >
-              {options.map((o) => (
-                <option key={o.value} value={o.value}>
-                  {o.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          {error && (
+          {scopeKind === 'open' && (
+            <label className="flex items-center gap-1 text-xs text-inkMuted">
+              状态
+              <select
+                aria-label="状态筛选"
+                value={status}
+                onChange={(e) => setStatus(e.target.value)}
+                className="rounded-lg border border-line bg-surfaceRaised px-2 py-1 text-sm text-ink"
+              >
+                {options.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {scopeKind !== 'open' && history.partial && (
+            <p role="status" data-testid="history-partial" className="rounded-lg border border-line bg-surfaceRaised px-3 py-2 text-xs text-inkMuted">
+              已知历史：{history.reason || '来源只能部分覆盖，未列出的历史记录不可见'}
+            </p>
+          )}
+          {scopeKind !== 'open' && history.firstError && (
+            <p role="alert" data-testid="history-first-error" className="cv-error">
+              读取历史工单失败：{history.firstError}
+              <button type="button" className="ml-2 underline" onClick={history.retry}>
+                重试
+              </button>
+            </p>
+          )}
+          {scopeKind !== 'open' && history.moreError && (
+            <p role="alert" data-testid="history-more-error" className="cv-error">
+              下一页历史读取失败，已保留已加载的 {history.items.length} 条：{history.moreError}
+              <button type="button" className="ml-2 underline" onClick={history.retry}>
+                继续读取
+              </button>
+            </p>
+          )}
+          {scopeKind !== 'open' && history.loading && (
+            <p role="status" className="text-sm text-inkMuted">
+              正在加载历史工单…
+            </p>
+          )}
+          {scopeKind === 'open' && error && (
             <p role="alert" className="cv-error">
               {stale ? `刷新失败，显示的是上次结果：${error}` : error}
             </p>
           )}
-          {results.length === 0 && !error && (
-            <p role="status" className="text-sm text-inkMuted">
-              {loading
-                ? '正在加载工单…'
-                : needle || status
-                  ? '没有匹配的工单'
-                  : '暂无开放工单'}
+          {scopeKind === 'all' && error && (
+            <p role="alert" data-testid="all-open-error" className="cv-error">
+              {stale ? `开放工单刷新失败，全部范围保持上次核实到的开放列表：${error}` : `开放工单读取失败，全部范围仅显示已核实的历史记录：${error}`}
             </p>
           )}
+          {(() => {
+            // #843: the loaded scope is never presented as complete while a
+            // cursor remains or the source reported partial coverage — the
+            // empty wording names the loaded range and paging stays
+            // available below.
+            const incomplete = scopeKind !== 'open' && (history.hasMore || history.partial)
+            return results.length === 0 &&
+              // #843: a failed open read must not yield the complete-sounding
+              // empty wording in 全部 — the open-failure notice already names
+              // the failure and the loaded range stays honest.
+              (scopeKind === 'open' ? !error : !error && !history.firstError && !history.loading && !history.moreError) ? (
+              <p role="status" className="text-sm text-inkMuted">
+                {incomplete
+                  ? needle
+                    ? history.hasMore
+                      ? '已加载的范围内没有匹配的工单，可继续加载更多后再查找。'
+                      : '已加载的范围内没有匹配的工单；已知历史仅部分覆盖。'
+                    : history.hasMore
+                      ? '已加载的范围内暂无工单，可继续加载更多历史。'
+                      : '已知历史范围内暂无工单；来源仅部分覆盖，未列出的记录不可见。'
+                  : needle || (scopeKind === 'open' && status)
+                    ? '没有匹配的工单'
+                    : scopeKind === 'open'
+                      ? loading
+                        ? '正在加载工单…'
+                        : '暂无开放工单'
+                      : '暂无历史工单'}
+              </p>
+            ) : null
+          })()}
           {results.length > 0 && (
             <>
               <div
@@ -215,6 +316,24 @@ export default function ProjectPage({
                 ))}
               </ul>
             </>
+          )}
+          {scopeKind !== 'open' && history.hasMore && (
+            <div className="mt-3 space-y-1">
+              {searchLimited && (
+                <p role="status" data-testid="history-search-note" className="text-xs text-inkMuted">
+                  搜索只覆盖已加载的记录，可继续加载更多后再查找。
+                </p>
+              )}
+              <button
+                type="button"
+                data-testid="history-more"
+                className="cv-button"
+                disabled={history.loadingMore || !!history.moreError}
+                onClick={history.loadMore}
+              >
+                {history.loadingMore ? '正在加载…' : '加载更多历史'}
+              </button>
+            </div>
           )}
         </>
       )}

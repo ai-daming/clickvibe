@@ -197,6 +197,26 @@ export interface Item {
   // Server decision facts for a pending approval. Older persisted records
   // may omit it; the UI degrades to explicit placeholders.
   approval?: ApprovalContext
+  // Evidence-backed terminal state (#843, protocol.HistoryOutcome), present
+  // only on /api/items/history records: delivered requires real completion
+  // evidence; closed and cancelled come from the source host and business
+  // facts. Open records and older servers omit it — absence is never read
+  // as a terminal state.
+  outcome?: HistoryOutcome
+}
+
+export type HistoryOutcome = 'delivered' | 'closed' | 'cancelled'
+
+// One page of GET /api/items/history?project=&cursor= (protocol.HistoryPage).
+// next_cursor is an opaque continuation token present only when another page
+// exists. partial/reason mark that the source could only be covered
+// incompletely and name the known scope; a failed continuation keeps the
+// records already loaded on the client.
+export interface HistoryPageResponse {
+  items?: Item[]
+  next_cursor?: string
+  partial?: boolean
+  reason?: string
 }
 
 export interface Attachment {

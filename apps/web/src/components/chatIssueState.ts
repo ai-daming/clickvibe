@@ -1,5 +1,6 @@
 import type { ConvView, Item } from '../api/types'
 import { statusText } from '../lib/derive'
+import { outcomeLabel } from './ops/historyModel'
 import { BLOCKED_BADGE, blockedKind, dependencyReason, waitNextLabel, waitNextText } from './ops/overviewModel'
 
 export function scopedChatItem(conv: ConvView, item?: Item): Item | undefined {
@@ -13,12 +14,18 @@ export function isReviewing(item?: Item): boolean {
   )
 }
 
+// #843: the detail's user-visible status prefers the evidence-backed
+// terminal outcome whenever the record carries one — delivered only on real
+// completion evidence, closed and cancelled shown for what they are. Legacy
+// records without an outcome keep a determinable state only: a closed
+// issue with a merged PR is still just 已关闭, never a guessed 已交付.
 export function chatIssueStatus(item?: Item): string {
   if (!item) return '状态待确认'
+  const outcome = outcomeLabel(item.outcome)
+  if (outcome) return outcome
   const blocked = blockedKind(item)
   if (blocked) return BLOCKED_BADGE[blocked]
   if (item.status === 'queue') return '等待合入'
-  if (item.status === 'closed' && item.pr?.merged) return '已交付'
   if (item.status === 'needs_input') {
     if (currentQuestion(item)) return '等待你答复'
     return resultTitle(item) || '待人工确认'
@@ -26,6 +33,8 @@ export function chatIssueStatus(item?: Item): string {
   // A live Lead question keeps the running status, but the verified
   // question identity still means the user owes an answer.
   if (item.status === 'running' && (currentQuestion(item) || item.question_id)) return '等待你答复'
+  // #843: a merged PR on a closed issue is not delivery evidence on its
+  // own; the record stays 已关闭 unless an outcome says otherwise.
   return statusText(item.status) || '状态待确认'
 }
 

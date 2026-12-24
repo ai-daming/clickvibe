@@ -59,8 +59,13 @@ function CanvasBody({ conv, item, onLocate, team, ...approval }: Props) {
   }
 
   const progress = item?.progress
-  const approving = item?.status === 'approval'
-  const delivered = item?.status === 'closed'
+  // #843: a terminal history outcome never offers 批准交付 — even when the
+  // legacy status field still reads approval. 已交付 requires the
+  // evidence-backed delivered outcome; a bare closed status (outcome absent
+  // or closed/cancelled) never reads as delivered — the progress card keeps
+  // showing the determinable state.
+  const approving = !!item && item.status === 'approval' && !item.outcome
+  const delivered = item?.outcome === 'delivered'
   const unclassifiedWait = item?.status === 'needs_input' && !currentQuestion(item)
   const pulse = unclassifiedWait ? item.result?.detail || item.detail : progress?.pulse || (item && stallLine(item))
   const members = Array.isArray(progress?.members) ? progress.members.filter((member) => member && member.id) : []
@@ -78,7 +83,7 @@ function CanvasBody({ conv, item, onLocate, team, ...approval }: Props) {
         {pulse && <p className="mt-1 text-inkMuted">{pulse}</p>}
         {progress?.active_at && <p className="mt-1 text-xs text-inkMuted">最近活跃于 {progress.active_at}</p>}
       </section>
-      {(approving || delivered) && (
+      {(approving || delivered) && item && (
         <div className="rounded-xl bg-surfaceRaised p-3 ring-1 ring-line" data-testid="canvas-delivery">
           <h2 className="text-base font-semibold">{delivered ? '已交付' : '交付与审查'}</h2>
           <p className="mt-1 text-inkMuted">Issue #{item.issue.id} · {itemStatusLabel(item)}</p>
