@@ -7,9 +7,13 @@ import { makeItem } from './test/helpers'
 
 // Issue #844: the shared dependency graph draws only the current scope's
 // open items, connects them by dependency direction (solid known, orange
-// dashed actual wait), keeps cross-project references external, preserves
-// isolated open nodes, and marks unknown or failed dependency information
-// instead of showing it as "no dependency".
+// dashed actual wait, arrow pointing downstream), keeps off-scope
+// cross-project references as detail-only sources, suppresses references
+// into the scope whose target is known closed (historical declarations),
+// shows list-consistent facts plus a separate team control on every node
+// card, preserves the selection when another node's team opens, and marks
+// unknown or failed dependency information instead of showing it as
+// "no dependency".
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -50,6 +54,45 @@ describe('dependency graph model (#844)', () => {
     expect(model.edges).toEqual([])
   })
 
+  it('suppresses a reference whose same-scope target is known closed instead of re-adding it', () => {
+    // The Server deliberately retains historical declarations in blocked_by
+    // (waitingfor_677_test.go); the open list is complete for the scope, so
+    // demo#2 below is a closed target — no chip, no edge.
+    const model = buildGraphModel([
+      item('1'),
+      item('2', { status: 'closed' }),
+      item('3', { blocked_by: ['demo#2'], waiting_for: ['demo#2'] }),
+    ])
+    expect(model.nodes.map((n) => n.item.issue.id)).toEqual(['1', '3'])
+    expect(model.edges).toEqual([])
+    expect(model.externals).toEqual([])
+    expect(model.nodes.find((n) => n.item.issue.id === '3')!.externalUpstream).toEqual([])
+  })
+
+  it('honours the historical issue.closed flag as closed', () => {
+    const model = buildGraphModel([
+      item('1'),
+      { ...item('4'), issue: { id: '4', title: '旧工单', body: '', closed: true } },
+      item('5', { blocked_by: ['demo#4'] }),
+    ])
+    expect(model.nodes.map((n) => n.item.issue.id)).toEqual(['1', '5'])
+    expect(model.edges).toEqual([])
+    expect(model.externals).toEqual([])
+  })
+
+  it('keeps an off-scope cross-project reference out of edges and records its source', () => {
+    const model = buildGraphModel([item('844'), item('x', { blocked_by: ['other#844'] })])
+    expect(model.nodes.map((n) => n.item.issue.id)).toEqual(['844', 'x'])
+    // No edge: the unconfirmed external target is never an open node/edge end.
+    expect(model.edges).toEqual([])
+    expect(model.nodes.every((n) => n.key !== 'other#844')).toBe(true)
+    expect(model.externals).toHaveLength(1)
+    expect(model.externals[0]).toMatchObject({ ref: { project: 'other', id: '844' } })
+    expect(model.nodes.find((n) => n.item.issue.id === 'x')!.externalUpstream).toEqual([
+      { key: 'other#844', ref: { project: 'other', id: '844' }, waiting: false },
+    ])
+  })
+
   it('keeps an open isolated node with no edges', () => {
     const model = buildGraphModel([item('9')])
     expect(model.nodes).toHaveLength(1)
@@ -73,16 +116,6 @@ describe('dependency graph model (#844)', () => {
     expect(model.edges.filter((e) => !e.waiting)).toHaveLength(2)
   })
 
-  it('never maps an external same-number reference onto a local node', () => {
-    const model = buildGraphModel([item('844'), item('x', { blocked_by: ['other#844'] })])
-    expect(model.nodes.map((n) => n.item.issue.id)).toEqual(['844', 'x'])
-    // The only edge points at the local node from the labelled external ref.
-    expect(model.edges.map((e) => e.from)).toEqual(['other#844'])
-    expect(model.nodes.every((n) => n.key !== 'other#844')).toBe(true)
-    expect(model.externals).toHaveLength(1)
-    expect(model.externals[0]).toMatchObject({ ref: { project: 'other', id: '844' } })
-  })
-
   it('parses normalized refs and rejects unparseable ones', () => {
     expect(parseGraphRef('demo#12')).toEqual({ project: 'demo', id: '12' })
     expect(parseGraphRef('#12')).toBeNull()
@@ -103,20 +136,73 @@ describe('dependency graph model (#844)', () => {
 })
 
 describe('dependency graph component (#844)', () => {
-  it('renders open nodes, external chips and both line kinds', () => {
+  it('renders open nodes with list-consistent facts and a per-card team control', () => {
+    const now = Date.now()
+    const rich = item('836', {
+      status: 'blocked',
+      run_seconds: 120,
+      usage: {
+        requests: 2,
+        reported: 2,
+        true_zero: 0,
+        missing: 0,
+        input_tokens: 10,
+        output_tokens: 20,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+      },
+      progress: {
+        stage: '',
+        pulse: '',
+        needs_action: false,
+        active_at: new Date(now - 60_000).toISOString(),
+        members: [{ role: 'worker', id: 'w1', state: 'running', activity: '等待', elapsed_seconds: 5 }],
+      },
+    })
+    renderGraph([rich], { now })
+    const facts = screen.getByTestId('node-facts-demo#836')
+    expect(facts.textContent).toContain('1 名成员在岗')
+    expect(facts.textContent).toContain('Runner')
+    expect(facts.textContent).toContain('已报')
+    expect(screen.getByTestId('node-tokens-demo#836').textContent).toContain('30')
+    // A separate team control exists on the card itself, independent of selection.
+    expect(screen.getByTestId('node-team-button-demo#836')).toBeTruthy()
+  })
+
+  it('draws edges between open nodes only, with direction and waiting style', () => {
     renderGraph([
       item('a'),
       item('b', { blocked_by: ['demo#a'] }),
       item('w', { blocked_by: ['demo#a'], waiting_for: ['demo#a'] }),
+    ])
+    // The waiting pair draws exactly one edge and it is the dashed one.
+    const waitingEdges = document.querySelectorAll('[data-edge-waiting="true"]')
+    expect(waitingEdges).toHaveLength(1)
+    expect(waitingEdges[0].getAttribute('data-edge-to')).toBe('demo#w')
+    // Direction: the arrow marker sits on the downstream end of each edge.
+    const known = document.querySelector('[data-edge-from="demo#a"][data-edge-to="demo#b"]')
+    expect(known?.getAttribute('marker-end')).toBeTruthy()
+  })
+
+  it('does not render closed references or off-scope targets as chips or edges', () => {
+    renderGraph([
+      item('2', { status: 'closed' }),
+      item('3', { blocked_by: ['demo#2'] }),
       item('x', { blocked_by: ['other#844'] }),
     ])
-    expect(screen.getByTestId('graph-node-demo#a')).toBeTruthy()
-    expect(screen.getByTestId('graph-node-demo#b')).toBeTruthy()
-    expect(screen.getByTestId('graph-external-other#844')).toBeTruthy()
-    expect(screen.getByTestId('graph-node-demo#x')).toBeTruthy()
-    // The waiting pair draws exactly one edge and it is the dashed one.
-    const waiting = document.querySelectorAll('[data-edge-waiting="true"]')
-    expect(waiting).toHaveLength(1)
+    expect(screen.getByTestId('graph-node-demo#3')).toBeTruthy()
+    expect(screen.queryByTestId('graph-external-demo#2')).toBeNull()
+    expect(screen.queryByTestId('graph-external-other#844')).toBeNull()
+    expect(document.querySelectorAll('[data-edge-from]')).toHaveLength(0)
+  })
+
+  it('shows off-scope references with their source in the selected detail', () => {
+    renderGraph([item('844'), item('x', { blocked_by: ['other#844'], waiting_for: ['other#844'] })])
+    fireEvent.click(screen.getByTestId('graph-node-demo#x'))
+    const ext = screen.getByTestId('detail-external-other#844')
+    expect(ext.textContent).toContain('外部引用')
+    expect(ext.textContent).toContain('other')
+    expect(ext.textContent).toContain('实际等待')
   })
 
   it('selecting a node shows upstream, downstream, wait reason and list-consistent team facts', () => {
@@ -150,13 +236,25 @@ describe('dependency graph component (#844)', () => {
     expect(screen.getByTestId('detail-upstream')?.textContent).toContain('demo#830')
     expect(screen.getByTestId('detail-waiting')?.textContent).toContain('demo#830')
     expect(screen.getByTestId('detail-team')?.textContent).toContain('1 名成员在岗')
-    const down = screen.getByTestId('detail-downstream')
     fireEvent.click(screen.getByTestId('graph-node-demo#830'))
     expect(screen.getByTestId('detail-downstream')?.textContent).toContain('demo#836')
-    expect(down).toBeTruthy()
   })
 
-  it('the team action does not change the selection', () => {
+  it('opening another node’s team from its card keeps the original selection', () => {
+    const onOpenTeam = vi.fn()
+    const onOpenIssue = vi.fn()
+    renderGraph([item('a'), item('b')], { onOpenTeam, onOpenIssue })
+    // Select A, then use B's card team control.
+    fireEvent.click(screen.getByTestId('graph-node-demo#a'))
+    expect(screen.getByTestId('detail-id').textContent).toContain('a')
+    fireEvent.click(screen.getByTestId('node-team-button-demo#b'))
+    expect(onOpenTeam).toHaveBeenCalledWith('demo', 'b')
+    // Selection stays on A: the detail panel still shows A.
+    expect(screen.getByTestId('detail-id').textContent).toContain('a')
+    expect(onOpenIssue).not.toHaveBeenCalled()
+  })
+
+  it('the detail team action does not change the selection', () => {
     const onOpenTeam = vi.fn()
     const onOpenIssue = vi.fn()
     renderGraph([item('1', { progress: { stage: '', pulse: '', needs_action: false, active_at: '', members: [{ role: 'worker', id: 'w1', state: 'running', activity: '', elapsed_seconds: 1 }] } })], {
@@ -168,6 +266,13 @@ describe('dependency graph component (#844)', () => {
     expect(onOpenTeam).toHaveBeenCalledWith('demo', '1')
     expect(screen.getByTestId('graph-detail')).toBeTruthy()
     expect(onOpenIssue).not.toHaveBeenCalled()
+  })
+
+  it('without a team entry the card team control falls back to opening the issue', () => {
+    const onOpenIssue = vi.fn()
+    renderGraph([item('1')], { onOpenIssue })
+    fireEvent.click(screen.getByTestId('node-team-button-demo#1'))
+    expect(onOpenIssue).toHaveBeenCalledWith('demo', '1')
   })
 
   it('a refresh failure keeps the previous nodes and marks the error', () => {
@@ -210,5 +315,12 @@ describe('dependency graph component (#844)', () => {
     renderGraph([noField])
     fireEvent.click(screen.getByTestId('graph-node-demo#1'))
     expect(screen.getByTestId('detail-upstream').textContent).toContain('依赖信息未返回')
+  })
+
+  it('an empty blocked_by list on a successful read is 无已知依赖, not unknown', () => {
+    renderGraph([item('1', { blocked_by: [] })])
+    fireEvent.click(screen.getByTestId('graph-node-demo#1'))
+    expect(screen.getByTestId('detail-upstream').textContent).toContain('无已知依赖')
+    expect(screen.getByTestId('detail-upstream').textContent).not.toContain('未知')
   })
 })

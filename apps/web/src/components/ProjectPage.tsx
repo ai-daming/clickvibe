@@ -60,6 +60,22 @@ export default function ProjectPage({
     const timer = setInterval(() => setNow(Date.now()), 1000)
     return () => clearInterval(timer)
   }, [page])
+  // These memos stay above the page early-returns: ProjectPage is mounted
+  // once across page switches, so the hook order must not depend on the
+  // current page (a hook count change would crash the switch).
+  const needle = query.trim().replace(/^#/, '').toLowerCase()
+  const options = useMemo(() => statusOptions(items), [items])
+  const results = useMemo(
+    () =>
+      items.filter(
+        (item) =>
+          matchesStatus(item, status) &&
+          (!needle ||
+            item.issue.id.includes(needle) ||
+            item.issue.title.toLowerCase().includes(needle)),
+      ),
+    [items, status, needle],
+  )
   if (page === 'config') return <ProjectConfig scope={scope} />
   if (page === 'logs' || page === 'usage' || page === 'queue' || page === 'storage') {
     const View = page === 'logs' ? OpsLogs : page === 'queue' ? OpsRuntime : page === 'storage' ? OpsStorage : OpsUsage
@@ -75,19 +91,6 @@ export default function ProjectPage({
       />
     )
   }
-  const needle = query.trim().replace(/^#/, '').toLowerCase()
-  const options = useMemo(() => statusOptions(items), [items])
-  const results = useMemo(
-    () =>
-      items.filter(
-        (item) =>
-          matchesStatus(item, status) &&
-          (!needle ||
-            item.issue.id.includes(needle) ||
-            item.issue.title.toLowerCase().includes(needle)),
-      ),
-    [items, status, needle],
-  )
   return (
     <>
       <div className="mb-5 flex flex-wrap items-center gap-3">

@@ -24,36 +24,29 @@ import { statusText } from '../../lib/derive'
 // Only the current scope's open items become nodes — a delivered or closed
 // item disappears together with its connected lines on refresh, from every
 // entry. Known dependencies draw as solid lines, live dependency waits as
-// orange dashed lines; CI checks, retries and capacity waits never become
-// edges because they never set waiting_for. References pointing outside
-// the current open scope render as labelled external chips with their
-// source project — never mapped onto a local node by number alone.
+// orange dashed lines with the arrow direction from upstream to downstream;
+// CI checks, retries and capacity waits never become edges because they
+// never set waiting_for. References into the scope's own projects whose
+// target is closed are historical declarations and stay suppressed;
+// references to projects outside the scope surface with their source
+// project inside the selected detail only — never as open nodes or edges.
 //
 // Selection contract: selecting a node opens the detail panel (upstream,
-// downstream, wait reason, team) without changing it; the team action only
-// calls onOpenTeam, so viewing another node's team never moves the
-// selection. When a selected item closes and disappears on refresh the
-// selection is dropped — no action can target a vanished node.
+// downstream, wait reason, team) without changing it; every 团队 control
+// (on each card and in the detail) only calls onOpenTeam, so viewing
+// another node's team never moves the selection. When a selected item
+// closes and disappears on refresh the selection is dropped — no action
+// can target a vanished node.
 
-const NODE_W = 200
-const NODE_H = 68
-const GAP_X = 96
+const NODE_W = 236
+const NODE_H = 96
+const GAP_X = 72
 const GAP_Y = 20
 const PAD = 16
-const EXT_W = 176
-const EXT_GAP = 16
 
 const TURN_LABEL: Record<string, string> = {
   known: '已知依赖',
   waiting: '实际等待',
-}
-
-function upstreamRefList(node: GraphNode): string[] {
-  return node.upstream.map((e) => e.from)
-}
-
-function downstreamRefList(node: GraphNode): string[] {
-  return node.downstream.map((e) => e.to)
 }
 
 export default function DependencyGraph({
@@ -84,7 +77,7 @@ export default function DependencyGraph({
 
   const node = findNode(model, selected)
 
-  // Layout: one column per layer, external chips stacked left.
+  // Layout: one column per layer.
   const layout = useMemo(() => {
     const layers = new Map<number, GraphNode[]>()
     for (const n of model.nodes) {
@@ -94,28 +87,21 @@ export default function DependencyGraph({
     }
     const maxRows = Math.max(1, ...[...layers.values()].map((l) => l.length))
     const height = maxRows * (NODE_H + GAP_Y) - GAP_Y + PAD * 2
-    const extCount = model.externals.length
-    const offset = extCount > 0 ? EXT_W + EXT_GAP : 0
     const positions = new Map<string, { x: number; y: number }>()
     for (const [layer, list] of layers) {
       list.forEach((n, i) => {
         positions.set(n.key, {
-          x: offset + PAD + layer * (NODE_W + GAP_X),
+          x: PAD + layer * (NODE_W + GAP_X),
           y: PAD + i * (NODE_H + GAP_Y),
         })
       })
     }
-    const extPositions = new Map<string, { x: number; y: number }>()
-    model.externals.forEach((e, i) => {
-      extPositions.set(e.key, { x: PAD, y: PAD + i * (NODE_H + GAP_Y) })
-    })
     const width =
-      offset +
       PAD * 2 +
       Math.max(0, ...[...layers.keys()].map((l) => l + 1)) *
         (NODE_W + GAP_X) -
       GAP_X
-    return { positions, extPositions, width, height }
+    return { positions, width, height }
   }, [model])
 
   const openTeam = onOpenTeam ?? onOpenIssue
@@ -168,11 +154,20 @@ export default function DependencyGraph({
               className="pointer-events-none absolute inset-0 h-full w-full"
               aria-hidden="true"
             >
+              <defs>
+                <marker id="graph-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                  <path d="M 0 0 L 8 4 L 0 8 z" fill="context-stroke" />
+                </marker>
+                <marker id="graph-arrow-wait" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                  <path d="M 0 0 L 8 4 L 0 8 z" fill="#ea8a1e" />
+                </marker>
+              </defs>
               {model.edges.map((e) => {
                 const a = layout.positions.get(e.from)
                 const b = layout.positions.get(e.to)
                 if (!a || !b) return null
                 const style = line(e.waiting)
+                // Upstream → downstream: the arrow points at the dependent node.
                 const x1 = a.x + NODE_W
                 const y1 = a.y + NODE_H / 2
                 const x2 = b.x
@@ -181,83 +176,78 @@ export default function DependencyGraph({
                 return (
                   <path
                     key={`${e.from}->${e.to}`}
-                    d={`M ${x1} ${y1} C ${mid} ${y1}, ${mid} ${y2}, ${x2} ${y2}`}
+                    d={`M ${x1} ${y1} C ${mid} ${y1}, ${mid} ${y2}, ${x2 - 3} ${y2}`}
                     fill="none"
                     stroke={style.stroke}
                     strokeWidth={e.waiting ? 2 : 1.5}
                     strokeDasharray={style.dash}
+                    markerEnd={e.waiting ? 'url(#graph-arrow-wait)' : 'url(#graph-arrow)'}
                     data-edge-waiting={e.waiting || undefined}
+                    data-edge-from={e.from}
+                    data-edge-to={e.to}
                   />
                 )
               })}
-              {model.externals.map((e) => {
-                const target = layout.extPositions.get(e.key)
-                const sources = model.edges.filter((edge) => edge.from === e.key)
-                if (!target) return null
-                return sources.map((s) => {
-                  const b = layout.positions.get(s.to)
-                  if (!b) return null
-                  const style = line(e.waiting)
-                  const x1 = target.x + EXT_W
-                  const y1 = target.y + NODE_H / 2
-                  const x2 = b.x
-                  const y2 = b.y + NODE_H / 2
-                  const mid = (x1 + x2) / 2
-                  return (
-                    <path
-                      key={`ext-${e.key}->${s.to}`}
-                      d={`M ${x1} ${y1} C ${mid} ${y1}, ${mid} ${y2}, ${x2} ${y2}`}
-                      fill="none"
-                      stroke={style.stroke}
-                      strokeWidth={e.waiting ? 2 : 1.5}
-                      strokeDasharray={style.dash}
-                    />
-                  )
-                })
-              })}
             </svg>
-            {model.externals.map((e) => {
-              const pos = layout.extPositions.get(e.key)
-              if (!pos) return null
-              return (
-                <div
-                  key={e.key}
-                  data-testid={`graph-external-${e.key}`}
-                  title={`外部引用 ${e.key}：不在当前开放范围，来源项目 ${e.ref.project}`}
-                  className="absolute flex flex-col justify-center rounded-lg border border-dashed border-line bg-surface px-2 py-1 text-xs text-inkMuted"
-                  style={{ left: pos.x, top: pos.y, width: EXT_W, minHeight: NODE_H }}
-                >
-                  <span className="font-medium text-ink">{e.key}</span>
-                  <span>外部引用 · 不在开放范围{e.waiting ? ' · 实际等待' : ''}</span>
-                </div>
-              )
-            })}
             {model.nodes.map((n) => {
               const pos = layout.positions.get(n.key)
               if (!pos) return null
               const active = n.key === selected
               return (
-                <button
+                <div
                   key={n.key}
-                  type="button"
+                  role="button"
+                  tabIndex={0}
                   data-testid={`graph-node-${n.key}`}
                   aria-pressed={active}
                   onClick={() => setSelected(active ? null : n.key)}
-                  className={`absolute rounded-xl px-2 py-1.5 text-left text-xs ring-1 ${
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' || event.key === ' ') {
+                      event.preventDefault()
+                      setSelected(active ? null : n.key)
+                    }
+                  }}
+                  className={`absolute flex flex-col rounded-xl px-2 py-1.5 text-left text-xs ring-1 ${
                     active ? 'ring-2 ring-accent bg-accentSoft' : 'ring-line bg-surface hover:ring-accent'
                   }`}
                   style={{ left: pos.x, top: pos.y, width: NODE_W, minHeight: NODE_H }}
                 >
                   <span className="flex items-center gap-1">
                     <span className="font-medium text-ink">#{n.item.issue.id}</span>
-                    <span className="text-inkMuted">{n.item.project}</span>
-                    <span className="ml-auto text-inkMuted">{rowStatusLabel(n.item)}</span>
+                    <span className="truncate text-inkMuted">{n.item.project}</span>
+                    <span className="ml-auto shrink-0 text-inkMuted">{rowStatusLabel(n.item)}</span>
                   </span>
-                  <span className="mt-0.5 line-clamp-2 block text-ink">{n.item.issue.title}</span>
-                  {n.item.waiting_for && n.item.waiting_for.length > 0 && (
-                    <span className="text-[#b45309]">等待 {n.item.waiting_for.length} 项</span>
-                  )}
-                </button>
+                  <span className="mt-0.5 line-clamp-2 block text-ink" title={n.item.issue.title}>
+                    {n.item.issue.title}
+                  </span>
+                  <span className="mt-auto grid grid-cols-2 gap-x-2 text-[11px] leading-4 text-inkMuted" data-testid={`node-facts-${n.key}`}>
+                    <span className="truncate" data-testid={`node-team-${n.key}`}>团队 {teamCellText(n.item)}</span>
+                    <span className="truncate">{runnerCellText()}</span>
+                    <span className="truncate">开始 {firstStartCellText(n.item)}</span>
+                    <span className="truncate">时长 {runCellText(n.item, now)}</span>
+                    <span className="col-span-2 truncate" data-testid={`node-tokens-${n.key}`}>
+                      已报 {tokensCellText(n.item)}
+                    </span>
+                  </span>
+                  <span className="mt-1 flex items-center justify-between gap-1">
+                    <span className="truncate text-[#b45309]">
+                      {n.item.waiting_for && n.item.waiting_for.length > 0
+                        ? `等待 ${n.item.waiting_for.length} 项`
+                        : statusText(n.item.status)}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid={`node-team-button-${n.key}`}
+                      className="shrink-0 rounded border border-line bg-surfaceRaised px-1.5 py-0.5 text-[11px] text-accent"
+                      onClick={(event) => {
+                        event.stopPropagation()
+                        openTeam(n.item.project, n.item.issue.id)
+                      }}
+                    >
+                      团队
+                    </button>
+                  </span>
+                </div>
               )
             })}
           </div>
@@ -356,9 +346,11 @@ export default function DependencyGraph({
           </div>
           <div className="mt-2 grid gap-2 text-xs md:grid-cols-2">
             <div data-testid="detail-upstream">
-              <span className="text-inkMuted">上游（{upstreamRefList(node).length}）</span>
+              <span className="text-inkMuted">
+                上游（{node.upstream.length + node.externalUpstream.length}）
+              </span>
               <ul className="mt-1 space-y-0.5">
-                {upstreamRefList(node).length === 0 && (
+                {node.upstream.length === 0 && node.externalUpstream.length === 0 && (
                   <li className="text-inkMuted">
                     {node.item.blocked_by === undefined ? '依赖信息未返回（未知）' : '无已知依赖'}
                   </li>
@@ -385,19 +377,20 @@ export default function DependencyGraph({
                     </li>
                   )
                 })}
-                {model.externals
-                  .filter((x) => node.upstream.some((e) => e.from === x.key))
-                  .map((x) => (
-                    <li key={x.key} className="text-inkMuted">
-                      {x.key} · 外部引用（{x.ref.project}）
-                    </li>
-                  ))}
+                {node.externalUpstream.map((x) => (
+                  <li key={x.key} className="text-inkMuted" data-testid={`detail-external-${x.key}`}>
+                    {x.key} · 外部引用（来源 {x.ref.project}）
+                    {x.waiting ? (
+                      <span className="text-[#b45309]"> · 实际等待</span>
+                    ) : null}
+                  </li>
+                ))}
               </ul>
             </div>
             <div data-testid="detail-downstream">
-              <span className="text-inkMuted">下游（{downstreamRefList(node).length}）</span>
+              <span className="text-inkMuted">下游（{node.downstream.length}）</span>
               <ul className="mt-1 space-y-0.5">
-                {downstreamRefList(node).length === 0 && (
+                {node.downstream.length === 0 && (
                   <li className="text-inkMuted">暂无开放下游</li>
                 )}
                 {node.downstream.map((e) => {

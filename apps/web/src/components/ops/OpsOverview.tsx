@@ -4,30 +4,50 @@ import type { Item, ItemsResponse } from '../../api/types'
 import type { OpsViewProps } from './contracts'
 import OpsItemCard from './OpsItemCard'
 import DependencyGraph from './DependencyGraph'
+import TeamDialog from '../team/TeamDialog'
+import { useTeamDetail } from '../team/useTeamDetail'
 import { downstreamCounts, hasRunClock, itemKey } from './overviewModel'
 
 // 工单总览 (issues #628, #677): reads GET /api/items behind the shared
 // project filter, shows each item's card (two-micro-row header, blocked
 // subclass, running clock and team caps), and routes a click through the
 // shared workspace jump contract (onOpenIssue) rather than owning
-// conversation navigation itself.
+// conversation navigation itself. Issue #844 rework: the overview also
+// hosts the shared team dialog in place — the graph's 团队 actions open it
+// here (the workspace dialog belongs to ProjectPage) without navigating
+// away or moving the graph selection.
 
 export default function OpsOverview({ projects, project, onProjectChange, onOpenIssue }: OpsViewProps) {
   const [items, setItems] = useState<Item[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // A failed refresh that keeps the previous same-scope result marks that
+  // result stale; a scope change never inherits it.
+  const [stale, setStale] = useState(false)
   const [now, setNow] = useState(() => Date.now())
   // Issue #844: the overview toggles between the card list and the shared
   // dependency graph over the same open-item scope and data.
   const [view, setView] = useState<'list' | 'graph'>('list')
+  const [teamDialog, setTeamDialog] = useState<{ project: string; issue: string } | null>(null)
   const gen = useRef(0)
+  // The hook stays mounted with an empty scope while no dialog is open, so
+  // no request runs and no previous team data can leak between scopes.
+  const team = useTeamDetail(
+    teamDialog ?? { project: '', issue: '' },
+  )
 
   const path = project ? `/api/items?project=${encodeURIComponent(project)}` : '/api/items'
 
   const load = useCallback(
     async (clear: boolean) => {
       const mine = ++gen.current
-      if (clear) setItems([])
+      if (clear) {
+        // A project change never lends old items or an old error/stale mark
+        // to the new scope.
+        setItems([])
+        setError(null)
+        setStale(false)
+      }
       setLoading(true)
       try {
         const d = await apiGet<ItemsResponse>(path)
@@ -35,11 +55,16 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
         setItems(Array.isArray(d.items) ? d.items : [])
         setNow(Date.now())
         setError(null)
+        setStale(false)
       } catch (err) {
         if (mine !== gen.current) return
         // ApiError messages are local, redacted wording: never render a
         // response body or diagnostic from the server here.
         setError(err instanceof Error ? err.message : '读取工单失败')
+        // Same-scope refresh failure: the retained previous result is stale.
+        // A scope change cleared everything, so the new scope has no retained
+        // result to mark stale.
+        setStale(!clear)
       } finally {
         if (mine === gen.current) setLoading(false)
       }
@@ -131,9 +156,9 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
         ))}
       </div>
 
-      {error && (
+      {error && view === 'list' && (
         <div role="alert" className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">
-          {error}
+          {stale ? `刷新失败，显示的是上次结果：${error}` : error}
         </div>
       )}
 
@@ -151,10 +176,11 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
         <DependencyGraph
           items={visible}
           error={error}
-          stale={false}
+          stale={stale}
           loading={loading}
           now={now}
           onOpenIssue={onOpenIssue}
+          onOpenTeam={(target, id) => setTeamDialog({ project: target, issue: id })}
         />
       ) : (
         visible.length > 0 && (
@@ -171,6 +197,19 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
             ))}
           </ul>
         )
+      )}
+
+      {teamDialog && (
+        <TeamDialog
+          project={teamDialog.project}
+          issue={teamDialog.issue}
+          data={team.data}
+          loading={team.loading}
+          error={team.error}
+          onRetry={team.onRetry}
+          onClose={() => setTeamDialog(null)}
+          onOpenIssue={onOpenIssue}
+        />
       )}
     </section>
   )
