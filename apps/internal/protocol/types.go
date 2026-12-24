@@ -952,6 +952,12 @@ type Item struct {
 	// UsageRow missing-vs-zero semantics.
 	Usage *UsageSummary `json:"usage,omitempty"`
 
+	// Outcome is the optional verified terminal state of a historical
+	// issue (#843): delivered, closed or cancelled, per HistoryOutcome.
+	// It never appears on open items or default open-list responses, and
+	// the original Status stays authoritative for existing callers.
+	Outcome HistoryOutcome `json:"outcome,omitempty"`
+
 	// The configured destination for delivery notices. PR.Base is a commit.
 	TargetBranch string `json:"-"`
 }
