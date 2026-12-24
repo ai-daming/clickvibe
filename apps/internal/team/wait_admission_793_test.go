@@ -1,9 +1,7 @@
 package team
 
-// #793: the wait summary distinguishes the eligible retry schedule from a
-// promised execution — it states that the due check re-examines admission
-// instead of unconditionally promising an automatic re-claim, and keeps
-// the real cause.
+// #870: the Team reports the read failure and recorded progress. The Server
+// determines the schedule and rechecks eligibility (#793).
 
 import (
 	"context"
@@ -13,7 +11,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-func TestWaitSummarySchedulesCheckNotExecution(t *testing.T) {
+func TestProjectReadWaitReportsFactsBeforeScheduling(t *testing.T) {
 	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
 	j.Base = headSHA(t, repo)
@@ -23,7 +21,9 @@ func TestWaitSummarySchedulesCheckNotExecution(t *testing.T) {
 		`{"name":"cv_needs_input","arguments":{"summary":"must never be reached"}}`,
 	})
 	sink := &memSink{repo: repo}
-	sink.issueErr = &sinkTransientErr{msg: sinkCause}
+	const cause = "issue: HTTP 503: upstream read unavailable"
+	sink.issueErr = &sinkTransientErr{msg: strings.Repeat("padding ", 100) + "\n" +
+		j.Claim + " Authorization: Bearer opaque-read-credential " + cause}
 	models := protocol.Models{Lead: lead, Worker: []string{"true"}, Reviewer: []string{"true"}, TimeoutSeconds: 30}
 	res, err := Run(context.Background(), j, models, dir, sink)
 	if err != nil {
@@ -32,14 +32,35 @@ func TestWaitSummarySchedulesCheckNotExecution(t *testing.T) {
 	if res.Status != "wait" {
 		t.Fatalf("the transient sink read converts to the auto-wait result: %+v", res)
 	}
-	assertWaitResult(t, res, err, sink)
-	if !strings.Contains(res.Summary, "重新检查") || !strings.Contains(res.Summary, "若届时仍符合领取条件将自动继续") {
-		t.Fatalf("the summary schedules the check, not the execution: %q", res.Summary)
+	if res.Wait == nil || res.Wait.Stage != protocol.WaitStageProjectStateRead {
+		t.Errorf("project read wait must report its stage: %+v", res.Wait)
+	} else {
+		reason := res.Wait.Reason
+		if !strings.HasSuffix(reason, cause) || len([]rune(reason)) > 401 || strings.ContainsAny(reason, "\r\n") {
+			t.Errorf("want bounded, single-line wait reason ending with the upstream failure: %q", reason)
+		}
+		for _, secret := range []string{j.Claim, "opaque-read-credential"} {
+			if strings.Contains(reason, secret) {
+				t.Errorf("wait reason leaked a credential: %q", reason)
+			}
+		}
 	}
-	if strings.Contains(res.Summary, "自动重新领取并继续") {
-		t.Fatalf("the summary never promises the re-claim unconditionally: %q", res.Summary)
+	if !res.RetryAt.IsZero() {
+		t.Errorf("a project read failure has no provider retry hint: %v", res.RetryAt)
 	}
-	if !strings.Contains(res.Summary, sinkCause) {
-		t.Fatalf("the summary keeps the real cause: %q", res.Summary)
+	for _, want := range []string{"项目外部状态", cause, "执行记录", "不会保留"} {
+		if !strings.Contains(res.Summary, want) || !sink.hasEvent("wait", want) {
+			t.Errorf("summary and wait log must keep %q: %q", want, res.Summary)
+		}
+	}
+	for _, unexpected := range []string{"自动", "退避", "重新检查", "人工介入", "恢复时间"} {
+		if strings.Contains(res.Summary, unexpected) || sink.hasEvent("wait", unexpected) {
+			t.Errorf("summary or wait log reported a scheduling decision (%q): %q", unexpected, res.Summary)
+		}
+	}
+	for _, secret := range []string{j.Claim, "opaque-read-credential"} {
+		if strings.Contains(res.Summary, secret) || sink.hasEvent("wait", secret) {
+			t.Errorf("summary or wait log leaked a credential")
+		}
 	}
 }
