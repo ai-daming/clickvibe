@@ -261,3 +261,85 @@ it('opens a history issue and its team dialog from the row without execution act
   // No execution control is rendered from the row.
   expect(within(row).queryByRole('button', { name: /批准|取消|暂停/ })).not.toBeInTheDocument()
 })
+
+it('merges 全部 so an open host record carrying a history outcome keeps the terminal badge and no execution entry', async () => {
+  const open = makeItem({ issue: { id: '842', title: '开放中的 842', body: '' } })
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/items/history?project=demo&cursor=')
+      return jsonResponse(
+        page([
+          historyItem('842', { outcome: 'cancelled' }),
+          historyItem('843', { outcome: 'delivered' }),
+        ]),
+      )
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  renderList([open])
+  await user.click(screen.getByTestId('scope-all'))
+  // Same project+number appears exactly once, with the history record's
+  // verified terminal outcome winning the badge.
+  const merged = await screen.findByTestId('ops-item-demo-842')
+  expect(screen.getAllByTestId('ops-item-demo-842').length).toBe(1)
+  expect(within(merged).getByTestId('status-badge')).toHaveTextContent('已取消')
+  expect(within(merged).queryByRole('button', { name: /批准|取消|暂停/ })).not.toBeInTheDocument()
+  const delivered = screen.getByTestId('ops-item-demo-843')
+  expect(within(delivered).getByTestId('status-badge')).toHaveTextContent('已交付')
+})
+
+it('keeps the 已知历史 note when a later page reports complete coverage', async () => {
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/items/history?project=demo&cursor=')
+      return jsonResponse(page([historyItem('860')], 'c1', { partial: true, reason: '来源仅保留近 90 天' }))
+    if (path === '/api/items/history?project=demo&cursor=c1')
+      return jsonResponse(page([historyItem('861')], undefined, { partial: false, reason: '' }))
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  renderList([])
+  await user.click(screen.getByTestId('scope-history'))
+  await screen.findByTestId('ops-item-demo-860')
+  expect(screen.getByTestId('history-partial')).toHaveTextContent('来源仅保留近 90 天')
+  await user.click(screen.getByTestId('history-more'))
+  expect(await screen.findByTestId('ops-item-demo-861')).toBeInTheDocument()
+  // A complete later page must not clear the earlier partial report.
+  expect(screen.getByTestId('history-partial')).toHaveTextContent('来源仅保留近 90 天')
+})
+
+it('discards a late history response from the previous project after switching projects', async () => {
+  let resolveDemo: ((r: Response) => void) | null = null
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/items/history?project=demo&cursor=')
+      return new Promise<Response>((resolve) => {
+        resolveDemo = resolve
+      })
+    if (path === '/api/items/history?project=other&cursor=')
+      return jsonResponse(page([{ ...historyItem('900'), project: 'other' }]))
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  const view = renderList([])
+  await user.click(screen.getByTestId('scope-history'))
+  // Switch the current project before the demo response arrives.
+  view.rerender(
+    <ProjectPage
+      page="list"
+      scope={scopeOf('other')}
+      items={[]}
+      error={null}
+      stale={false}
+      loading={false}
+      refresh={() => {}}
+      openIssue={vi.fn()}
+    />,
+  )
+  const otherRow = await screen.findByTestId('ops-item-other-900')
+  resolveDemo!(jsonResponse(page([historyItem('850')])))
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  // The superseded response never renders the old project's records.
+  expect(screen.queryByTestId('ops-item-demo-850')).not.toBeInTheDocument()
+  expect(otherRow).toBeInTheDocument()
+})

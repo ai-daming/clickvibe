@@ -84,8 +84,10 @@ export function useHistoryPages(project: string, enabled: boolean): HistoryPages
           return {
             items: dedupeByIssue([...base, ...fresh]),
             cursor,
-            partial: d.partial === true,
-            reason: typeof d.reason === 'string' ? d.reason : '',
+            // Partial coverage is sticky: once a page reported a limited
+            // source, a later complete page never clears the 已知历史 note.
+            partial: prev.partial || d.partial === true,
+            reason: prev.partial ? prev.reason || (typeof d.reason === 'string' ? d.reason : '') : typeof d.reason === 'string' ? d.reason : '',
           }
         })
         setLoaded(true)

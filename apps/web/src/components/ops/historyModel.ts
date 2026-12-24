@@ -60,11 +60,29 @@ export function dedupeByIssue(items: Item[]): Item[] {
   return kept
 }
 
+/** Evidence-backed terminal marker present on a record (#843). Terminal
+ *  records (including merged 全部 entries that carry a history outcome over)
+ *  never offer execution actions. */
+export function isTerminalItem(it: Item): boolean {
+  return !!it.outcome
+}
+
 /** 全部 scope: the open list first, then history records not already open.
  *  Never mutates either input, so the open list stays the single source for
- *  to-do counts and the dependency graph. */
+ *  to-do counts and the dependency graph. When the open host record and a
+ *  history record share a project+issue id, the open record wins the row but
+ *  the history record's verified terminal outcome is carried over, so the
+ *  merged entry keeps the evidence-backed badge and stays execution-free. */
 export function mergeAllScope(open: Item[], history: Item[]): Item[] {
-  return dedupeByIssue([...open, ...history])
+  const outcomes = new Map<string, HistoryOutcome>()
+  for (const it of history) {
+    if (it.outcome && !outcomes.has(historyKey(it))) outcomes.set(historyKey(it), it.outcome)
+  }
+  const openWins = dedupeByIssue([...open, ...history])
+  return openWins.map((it) => {
+    const carried = outcomes.get(historyKey(it))
+    return carried && !it.outcome ? { ...it, outcome: carried } : it
+  })
 }
 
 /** Scope-local search: match by issue number (with or without #) or title,
