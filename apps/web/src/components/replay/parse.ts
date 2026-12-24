@@ -18,6 +18,7 @@ import type {
   ReplayReviewData,
   ReplayWait,
 } from './contracts'
+import { parseRuntimeReport } from './parseRuntime'
 import {
   bool,
   parseDelivery,
@@ -364,6 +365,8 @@ export function parseReplayReport(raw: unknown, project: string, issue: string):
   if (wait) report.wait = wait
   const lane = parseLane(raw.lane, notes)
   if (lane) report.lane = lane
+  const runtime = parseRuntimeReport(raw.runtime, notes)
+  if (runtime) report.runtime = runtime
   return report
 }
 

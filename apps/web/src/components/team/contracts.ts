@@ -20,8 +20,11 @@
 // - a member's actions / conversation: ReplayMember.actions / conversation.
 // - usage / latestModel / cumulativeSeconds: MemberFacts.usage /
 //   latest_model / seconds. Only LatestModel source "snapshot" is current.
-// - elapsedSeconds / state / activity / toolActive: the live snapshot only.
-//   Absence is unknown, never stopped, zero or unexecuted.
+// - elapsedSeconds / state / activity / toolActive: the live snapshot bound
+//   to the current run. When no valid current snapshot is available, the
+//   server-sanitized ProgressSummary.members are a provable fallback for
+//   the active session's state / activity / elapsedSeconds only (never
+//   toolActive). Absence is unknown, never stopped, zero or unexecuted.
 
 import type {
   FirstStart,
