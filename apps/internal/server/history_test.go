@@ -223,3 +223,99 @@ func TestRecordHistoryFallbackKnownScope(t *testing.T) {
 		t.Fatal("invalid fallback cursor accepted")
 	}
 }
+
+// Delivered needs the same completed-delivery evidence the archive writes
+// (issuearchive terminalDecision): a paused partial delivery and a merged
+// PR still awaiting close confirmation never read as delivered, while a
+// clean terminal record does. A host-native cancellation counts without a
+// local record and wins over a host closure, and cancellation outranks
+// delivery ambiguity on the same issue.
+func TestHistoryDeliveredNeedsCompletedEvidence(t *testing.T) {
+	t.Parallel()
+	s, f, pr, root := setup(t, false)
+	f.issues = []p.Issue{
+		{ID: "20", Title: "paused partial", Body: "goal", Closed: true},
+		{ID: "21", Title: "merged pending close", Body: "goal", Closed: true},
+		{ID: "22", Title: "native cancel, open on host", Body: "goal", Cancelled: true},
+		{ID: "23", Title: "native cancel, closed on host", Body: "goal", Closed: true, Cancelled: true},
+		{ID: "24", Title: "delivered clean", Body: "goal", Closed: true},
+	}
+	h := newHistoryHost(t, f)
+	h.pages[""] = historyPage{issues: f.issues}
+	seedDecision(t, pr, "20", decision{Hold: "paused", Partial: "部分合入，其余已取消",
+		Delivery: &delivery{Issue: "20", PR: p.PR{ID: "pr20", Merged: true}}})
+	seedDecision(t, pr, "21", decision{Hold: "closed",
+		Delivery: &delivery{Issue: "21", PR: p.PR{ID: "pr21", Merged: true}, Pending: "close-confirm"}})
+	seedDecision(t, pr, "24", decision{Hold: "closed",
+		Delivery: &delivery{Issue: "24", PR: p.PR{ID: "pr24", Merged: true}}})
+	s = rehost(t, root, []p.Project{pr}, map[string]p.Host{pr.Name: h})
+
+	page, err := s.History(t.Context(), pr.Name, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]p.HistoryOutcome{
+		"20": p.OutcomeClosed,    // partial delivery paused: host closure only
+		"21": p.OutcomeClosed,    // merged but close unconfirmed
+		"22": p.OutcomeCancelled, // host-native, no local record, host still open
+		"23": p.OutcomeCancelled, // host-native beats closure
+		"24": p.OutcomeDelivered,
+	}
+	got := map[string]p.HistoryOutcome{}
+	for _, it := range page.Items {
+		got[it.Issue.ID] = it.Outcome
+	}
+	for id, o := range want {
+		if got[id] != o {
+			t.Fatalf("issue %s: outcome %q, want %q (page %+v)", id, got[id], o, page)
+		}
+	}
+	if len(page.Items) != len(want) {
+		t.Fatalf("unexpected items: %+v", page)
+	}
+	// The partial-delivery credentials stay visible on its item.
+	for _, it := range page.Items {
+		if it.Issue.ID == "20" && (it.PR.ID != "pr20" || !it.PR.Merged) {
+			t.Fatalf("paused partial lost credentials: %+v", it)
+		}
+	}
+}
+
+// One unreadable decision record cannot drop the page's verified items:
+// the affected issue keeps its host-evidence outcome, the page marks the
+// known scope, and the remaining records read normally.
+func TestHistoryUnreadableDecisionMarksScope(t *testing.T) {
+	t.Parallel()
+	s, f, pr, root := setup(t, false)
+	f.issues = []p.Issue{
+		{ID: "30", Title: "closed readable", Body: "goal", Closed: true},
+		{ID: "31", Title: "closed, decision corrupt", Body: "goal", Closed: true},
+	}
+	h := newHistoryHost(t, f)
+	h.pages[""] = historyPage{issues: f.issues}
+	seedDecision(t, pr, "30", decision{Hold: "closed",
+		Delivery: &delivery{Issue: "30", PR: p.PR{ID: "pr30", Merged: true}}})
+	// Point issue 31's decision ref at a commit: the ref exists, but its
+	// object is not a blob, so the record cannot be decoded.
+	head := gitTest(t, pr.Path, "rev-parse", "HEAD")
+	gitTest(t, pr.Path, "update-ref", decisionRef("31"), head)
+	s = rehost(t, root, []p.Project{pr}, map[string]p.Host{pr.Name: h})
+
+	page, err := s.History(t.Context(), pr.Name, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 2 {
+		t.Fatalf("corrupt record dropped the page: %+v", page)
+	}
+	outcomes := map[string]p.HistoryOutcome{}
+	for _, it := range page.Items {
+		outcomes[it.Issue.ID] = it.Outcome
+	}
+	if outcomes["30"] != p.OutcomeDelivered || outcomes["31"] != p.OutcomeClosed {
+		t.Fatalf("outcomes: %+v", page)
+	}
+	if !page.Partial || !strings.Contains(page.Reason, "1 条决策记录不可读") {
+		t.Fatalf("known scope not marked: partial=%v reason=%q", page.Partial, page.Reason)
+	}
+}

@@ -216,6 +216,11 @@ type Issue struct {
 	Body         string   `json:"body"`
 	URL          string   `json:"url,omitempty"`
 	Closed       bool     `json:"closed,omitempty"`
+	// Cancelled reports a cancellation the source host records on the
+	// issue itself (#843), such as a GitSocial issue in its native
+	// canceled state. Hosts without a native cancel state leave it false;
+	// history then reads a cancellation from the local decision records.
+	Cancelled    bool     `json:"cancelled,omitempty"`
 	Labels       []string `json:"labels,omitempty"`
 	Dependencies []string `json:"dependencies,omitempty"`
 }
