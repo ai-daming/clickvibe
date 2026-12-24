@@ -11,14 +11,21 @@ import type { Item } from '../../api/types'
 // items in the current scope become nodes, and edges are drawn only between
 // two such nodes. The Server deliberately retains historical declarations
 // (see apps/internal/server waitingfor_677_test.go): blocked_by may keep
-// naming items that have since closed. The open list is complete for its
-// scope, so a reference into the scope's own projects that no open item
-// answers is a known-closed target and is suppressed — never resurrected
-// as an external chip or an edge. A reference whose project lies outside
-// the current scope stays an off-scope external reference: it is surfaced
-// with its source project inside the selected node's detail only, and is
-// never treated as an open node or an edge end. The same rule covers
-// historical `issue.closed` flags on data that is still delivered.
+// naming items that have since closed, and /api/items filters
+// clickvibe:ignore rows — so absence from the list never proves closed.
+// The scope is explicit: callers pass the configured projects and the
+// active project filter (buildGraphModel's second argument); it is never
+// derived from the open list alone, or a configured project whose open
+// list happens to be empty would misclassify its inbound references as
+// out-of-scope. Reference targets fall into four buckets:
+//   open in scope      → node and edge ends;
+//   closed row in list → verified closed (suppressed silently);
+//   absent in scope    → unconfirmed: shown in the detail with 状态未确认,
+//                        never labelled closed and never drawn;
+//   outside the scope  → external, surfaced with its source project in the
+//                        detail only, never an open node or edge end.
+// A reference that cannot be parsed (non-string or malformed) marks that
+// item's dependency details unknown while keeping its verifiable edges.
 
 /** A normalized dependency reference "<project>#<id>". */
 export interface GraphRef {
@@ -69,6 +76,13 @@ export interface GraphNode {
   downstream: GraphEdge[]
   /** Off-scope cross-project references this node waits on, with source. */
   externalUpstream: GraphExternal[]
+  /** In-scope references whose target is not in the list: the target is
+   *  either ignored (filtered out of /api/items) or in an unknown state —
+ *  absence never proves closed. Surfaced in the detail only. */
+  unconfirmedUpstream: GraphExternal[]
+  /** True when at least one of this item's refs could not be parsed: its
+   *  upstream picture is incomplete even if some edges are verified. */
+  blockedByUnknown: boolean
 }
 
 export interface GraphModel {
@@ -90,25 +104,36 @@ const MAX_LAYERS = 64
  * in that project set decides known-closed (suppressed) versus off-scope
  * (external, surfaced in detail) for every reference.
  */
-export function buildGraphModel(items: Item[]): GraphModel {
+export function buildGraphModel(items: Item[], scope?: Iterable<string>): GraphModel {
   const open = openItems(items)
   const local = new Map(open.map((it) => [itemKeyOf(it), it]))
-  const scopeProjects = new Set(open.map((it) => it.project))
-  const raw = new Map<string, { known: Set<string>; waiting: Set<string>; external: Map<string, GraphExternal> }>()
+  // Explicit scope: configured projects plus the active filter. Never
+  // derived from the open list alone (a configured project with zero open
+  // nodes would otherwise become out-of-scope). Open items' own projects
+  // are always inside the scope.
+  const scopeProjects = new Set(scope ?? [])
+  for (const it of open) scopeProjects.add(it.project)
+  // Every row the current list carried — open or explicitly closed — is
+  // known data. Only rows absent from the list are unconfirmed.
+  const knownRows = new Set(items.map((it) => itemKeyOf(it)))
+  const raw = new Map<string, { known: Set<string>; waiting: Set<string>; external: Map<string, GraphExternal>; unconfirmed: Map<string, GraphExternal>; unknown: boolean }>()
   const externals = new Map<string, GraphExternal>()
   const unparsed: string[] = []
 
   const targetsOf = (it: Item, refs: string[] | undefined, waiting: boolean) => {
-    if (!refs) return
+    if (refs === undefined || refs === null) return
     let slot = raw.get(itemKeyOf(it))
     if (!slot) {
-      slot = { known: new Set(), waiting: new Set(), external: new Map() }
+      slot = { known: new Set(), waiting: new Set(), external: new Map(), unconfirmed: new Map(), unknown: false }
       raw.set(itemKeyOf(it), slot)
     }
     for (const ref of refs) {
-      const parsed = parseGraphRef(ref)
+      const parsed = typeof ref === 'string' ? parseGraphRef(ref) : null
       if (!parsed) {
-        unparsed.push(`${it.project}#${it.issue.id} → ${ref}`)
+        // Malformed ref: mark this item's dependency details unknown but
+        // keep its already-verified edges — the item is not "无已知依赖".
+        slot.unknown = true
+        unparsed.push(`${it.project}#${it.issue.id} → ${String(ref)}`)
         continue
       }
       const key = `${parsed.project}#${parsed.id}`
@@ -120,9 +145,19 @@ export function buildGraphModel(items: Item[]): GraphModel {
         continue
       }
       if (scopeProjects.has(parsed.project)) {
-        // Inside the requested scope but absent from the open list: the
-        // Server retains historical declarations for closed items, so this
-        // target is known closed — suppressed, not shown as open or external.
+        if (knownRows.has(key)) {
+          // The list itself carries the row with a closed/delivered status:
+          // verified closed, suppressed — never an open node or an edge.
+          continue
+        }
+        // Inside the scope but absent from the list: /api/items filters
+        // clickvibe:ignore rows and the Server retains historical
+        // declarations, so absence proves nothing — the target's state is
+        // unconfirmed, shown in the detail but never labelled closed.
+        const un: GraphExternal = { key, ref: parsed, waiting }
+        const prev = slot.unconfirmed.get(key)
+        if (prev && !prev.waiting && waiting) slot.unconfirmed.set(key, { ...un, waiting: true })
+        else if (!prev) slot.unconfirmed.set(key, un)
         continue
       }
       const ext: GraphExternal = { key, ref: parsed, waiting }
@@ -156,13 +191,16 @@ export function buildGraphModel(items: Item[]): GraphModel {
   // data cannot hang the layout: relaxation caps at MAX_LAYERS.
   const byKey = new Map<string, GraphNode>()
   for (const it of open) {
+    const slot = raw.get(itemKeyOf(it))
     byKey.set(itemKeyOf(it), {
       item: it,
       key: itemKeyOf(it),
       layer: 0,
       upstream: [],
       downstream: [],
-      externalUpstream: [...(raw.get(itemKeyOf(it))?.external.values() ?? [])],
+      externalUpstream: [...(slot?.external.values() ?? [])],
+      unconfirmedUpstream: [...(slot?.unconfirmed.values() ?? [])],
+      blockedByUnknown: slot?.unknown ?? false,
     })
   }
   for (const e of edges) {

@@ -275,6 +275,21 @@ describe('dependency graph component (#844)', () => {
     expect(onOpenIssue).toHaveBeenCalledWith('demo', '1')
   })
 
+  it('keyboard Enter on the team button does not toggle the selection', () => {
+    const onOpenTeam = vi.fn()
+    renderGraph([item('1'), item('2')], { onOpenTeam })
+    const select = screen.getByTestId('node-select-demo#1')
+    fireEvent.keyDown(select, { key: 'Enter' })
+    fireEvent.click(select)
+    expect(screen.getByTestId('graph-detail')).toBeTruthy()
+    const teamButton = screen.getByTestId('node-team-button-demo#2')
+    fireEvent.keyDown(teamButton, { key: 'Enter' })
+    fireEvent.click(teamButton)
+    expect(onOpenTeam).toHaveBeenCalledWith('demo', '2')
+    // The selection is still node #1 — the sibling team control never moves it.
+    expect(screen.getByTestId('detail-id').textContent).toBe('#1')
+  })
+
   it('a refresh failure keeps the previous nodes and marks the error', () => {
     const { rerender } = renderGraph([item('1')])
     rerender(
@@ -309,12 +324,13 @@ describe('dependency graph component (#844)', () => {
     expect(screen.queryByTestId('graph-detail')).toBeNull()
   })
 
-  it('an item without returned dependency facts is not shown as 无依赖', () => {
+  it('an omitted blocked_by (omitempty) is 无已知依赖, not unknown', () => {
     const noField = item('1') as Item
     delete (noField as Partial<Item>).blocked_by
     renderGraph([noField])
     fireEvent.click(screen.getByTestId('graph-node-demo#1'))
-    expect(screen.getByTestId('detail-upstream').textContent).toContain('依赖信息未返回')
+    expect(screen.getByTestId('detail-upstream').textContent).toContain('无已知依赖')
+    expect(screen.getByTestId('detail-upstream').textContent).not.toContain('未知')
   })
 
   it('an empty blocked_by list on a successful read is 无已知依赖, not unknown', () => {
@@ -322,5 +338,60 @@ describe('dependency graph component (#844)', () => {
     fireEvent.click(screen.getByTestId('graph-node-demo#1'))
     expect(screen.getByTestId('detail-upstream').textContent).toContain('无已知依赖')
     expect(screen.getByTestId('detail-upstream').textContent).not.toContain('未知')
+  })
+
+  it('a successful read never shows refresh-failure copy even with the stale mark set', () => {
+    // ProjectPage passes Workspace itemsHadResult as stale; stale alone is
+    // not a failure — the alert must gate on the actual error.
+    renderGraph([item('1')], { error: null, stale: true })
+    expect(screen.queryByTestId('graph-error')).toBeNull()
+  })
+
+  it('a malformed non-string ref marks the item unknown without throwing and keeps verified edges', () => {
+    const bad = item('m', { blocked_by: ['demo#u', 42 as unknown as string] })
+    const model = buildGraphModel([item('u'), bad])
+    expect(model.edges.map((e) => `${e.from}->${e.to}`)).toEqual(['demo#u->demo#m'])
+    const node = model.nodes.find((n) => n.item.issue.id === 'm')!
+    expect(node.blockedByUnknown).toBe(true)
+    renderGraph([item('u'), bad])
+    fireEvent.click(screen.getByTestId('graph-node-demo#m'))
+    const text = screen.getByTestId('detail-upstream').textContent
+    expect(text).toContain('demo#u')
+    expect(text).not.toContain('无已知依赖')
+  })
+
+  it('an absent same-scope target is 状态未确认, never verified closed', () => {
+    // /api/items filters clickvibe:ignore rows, so absence does not prove
+    // closed: the reference is surfaced unconfirmed, not suppressed as
+    // closed and not mapped onto a node or an edge.
+    const model = buildGraphModel([item('1'), item('2', { blocked_by: ['demo#gone'] })], ['demo'])
+    expect(model.edges).toEqual([])
+    expect(model.externals).toEqual([])
+    const node = model.nodes.find((n) => n.item.issue.id === '2')!
+    expect(node.unconfirmedUpstream).toEqual([
+      { key: 'demo#gone', ref: { project: 'demo', id: 'gone' }, waiting: false },
+    ])
+    renderGraph([item('1'), item('2', { blocked_by: ['demo#gone'] })], { scopeProjects: ['demo'] })
+    fireEvent.click(screen.getByTestId('graph-node-demo#2'))
+    expect(screen.getByTestId('detail-unconfirmed-demo#gone').textContent).toContain('状态未确认')
+    expect(screen.getByTestId('detail-upstream').textContent).not.toContain('无已知依赖')
+  })
+
+  it('an explicit closed row is still suppressed as verified closed', () => {
+    const model = buildGraphModel(
+      [item('1'), item('2', { status: 'closed' }), item('3', { blocked_by: ['demo#2'] })],
+      ['demo'],
+    )
+    expect(model.edges).toEqual([])
+    expect(model.externals).toEqual([])
+    const node = model.nodes.find((n) => n.item.issue.id === '3')!
+    expect(node.unconfirmedUpstream).toEqual([])
+    expect(node.blockedByUnknown).toBe(false)
+  })
+
+  it('a configured project with zero open nodes stays in scope, not external', () => {
+    const model = buildGraphModel([item('1', { blocked_by: ['beta#gone'] })], ['demo', 'beta'])
+    expect(model.externals).toEqual([])
+    expect(model.nodes[0].unconfirmedUpstream.map((x) => x.key)).toEqual(['beta#gone'])
   })
 })

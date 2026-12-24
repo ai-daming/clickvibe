@@ -39,7 +39,11 @@ import { statusText } from '../../lib/derive'
 // can target a vanished node.
 
 const NODE_W = 236
-const NODE_H = 96
+// Fixed card box height: the card holds header + 2-line title + 3 fact rows
+// + the waiting/team row. A fixed box keeps the edge anchors honest; values
+// that would overflow stay truncated on the card and full in the detail
+// panel (or the team dialog).
+const NODE_H = 140
 const GAP_X = 72
 const GAP_Y = 20
 const PAD = 16
@@ -55,6 +59,7 @@ export default function DependencyGraph({
   stale,
   loading,
   now,
+  scopeProjects,
   onOpenIssue,
   onOpenTeam,
 }: {
@@ -63,11 +68,17 @@ export default function DependencyGraph({
   stale: boolean
   loading: boolean
   now: number
+  /** Explicit scope: configured projects plus the active project filter.
+   *  Omitted, the graph falls back to the open list's own projects. */
+  scopeProjects?: string[]
   onOpenIssue: (project: string, issue: string) => void
   /** Optional team dialog entry (#841 contract); without it the team action opens the issue. */
   onOpenTeam?: (project: string, issue: string) => void
 }) {
-  const model = useMemo(() => buildGraphModel(items), [items])
+  const model = useMemo(
+    () => buildGraphModel(items, scopeProjects),
+    [items, scopeProjects],
+  )
   const [selected, setSelected] = useState<string | null>(null)
 
   // A refresh that removes the selected open item drops the selection.
@@ -113,7 +124,10 @@ export default function DependencyGraph({
 
   return (
     <div data-testid="dependency-graph" className="space-y-3">
-      {(error || stale) && (
+      {/* stale alone is not a failure: a successful read leaves itemsHadResult
+          set, so the alert must gate on the actual error and only use stale
+          for the wording. */}
+      {error && (
         <p role="alert" data-testid="graph-error" className="cv-error">
           {stale ? `刷新失败，图显示的是上次结果：${error}` : error}
         </p>
@@ -196,36 +210,43 @@ export default function DependencyGraph({
               return (
                 <div
                   key={n.key}
-                  role="button"
-                  tabIndex={0}
                   data-testid={`graph-node-${n.key}`}
-                  aria-pressed={active}
                   onClick={() => setSelected(active ? null : n.key)}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter' || event.key === ' ') {
-                      event.preventDefault()
-                      setSelected(active ? null : n.key)
-                    }
-                  }}
-                  className={`absolute flex flex-col rounded-xl px-2 py-1.5 text-left text-xs ring-1 ${
+                  className={`absolute flex flex-col overflow-hidden rounded-xl px-2 py-1.5 text-left text-xs ring-1 ${
                     active ? 'ring-2 ring-accent bg-accentSoft' : 'ring-line bg-surface hover:ring-accent'
                   }`}
-                  style={{ left: pos.x, top: pos.y, width: NODE_W, minHeight: NODE_H }}
+                  style={{ left: pos.x, top: pos.y, width: NODE_W, height: NODE_H }}
                 >
-                  <span className="flex items-center gap-1">
-                    <span className="font-medium text-ink">#{n.item.issue.id}</span>
-                    <span className="truncate text-inkMuted">{n.item.project}</span>
-                    <span className="ml-auto shrink-0 text-inkMuted">{rowStatusLabel(n.item)}</span>
-                  </span>
-                  <span className="mt-0.5 line-clamp-2 block text-ink" title={n.item.issue.title}>
-                    {n.item.issue.title}
-                  </span>
+                  {/* Sibling semantic controls: selection is its own button and
+                      the 团队 control is a sibling — no nested interactive
+                      inside a role=button, so keyboard focus and Enter/Space
+                      land on exactly one control. Mouse clicks anywhere on
+                      the card still select. */}
+                  <button
+                    type="button"
+                    data-testid={`node-select-${n.key}`}
+                    aria-pressed={active}
+                    onClick={(event) => {
+                      event.stopPropagation()
+                      setSelected(active ? null : n.key)
+                    }}
+                    className="text-left"
+                  >
+                    <span className="flex items-center gap-1">
+                      <span className="font-medium text-ink">#{n.item.issue.id}</span>
+                      <span className="truncate text-inkMuted">{n.item.project}</span>
+                      <span className="ml-auto shrink-0 text-inkMuted">{rowStatusLabel(n.item)}</span>
+                    </span>
+                    <span className="mt-0.5 line-clamp-2 block text-ink" title={n.item.issue.title}>
+                      {n.item.issue.title}
+                    </span>
+                  </button>
                   <span className="mt-auto grid grid-cols-2 gap-x-2 text-[11px] leading-4 text-inkMuted" data-testid={`node-facts-${n.key}`}>
-                    <span className="truncate" data-testid={`node-team-${n.key}`}>团队 {teamCellText(n.item)}</span>
+                    <span className="truncate" title={teamCellText(n.item)} data-testid={`node-team-${n.key}`}>团队 {teamCellText(n.item)}</span>
                     <span className="truncate">{runnerCellText()}</span>
-                    <span className="truncate">开始 {firstStartCellText(n.item)}</span>
-                    <span className="truncate">时长 {runCellText(n.item, now)}</span>
-                    <span className="col-span-2 truncate" data-testid={`node-tokens-${n.key}`}>
+                    <span className="truncate" title={firstStartCellText(n.item)}>开始 {firstStartCellText(n.item)}</span>
+                    <span className="truncate" title={runCellText(n.item, now)}>时长 {runCellText(n.item, now)}</span>
+                    <span className="col-span-2 truncate" title={tokensCellText(n.item)} data-testid={`node-tokens-${n.key}`}>
                       已报 {tokensCellText(n.item)}
                     </span>
                   </span>
@@ -347,14 +368,18 @@ export default function DependencyGraph({
           <div className="mt-2 grid gap-2 text-xs md:grid-cols-2">
             <div data-testid="detail-upstream">
               <span className="text-inkMuted">
-                上游（{node.upstream.length + node.externalUpstream.length}）
+                上游（{node.upstream.length + node.externalUpstream.length + node.unconfirmedUpstream.length}）
               </span>
               <ul className="mt-1 space-y-0.5">
-                {node.upstream.length === 0 && node.externalUpstream.length === 0 && (
-                  <li className="text-inkMuted">
-                    {node.item.blocked_by === undefined ? '依赖信息未返回（未知）' : '无已知依赖'}
-                  </li>
-                )}
+                {node.upstream.length === 0 &&
+                  node.externalUpstream.length === 0 &&
+                  node.unconfirmedUpstream.length === 0 && (
+                    <li className="text-inkMuted">
+                      {node.blockedByUnknown
+                        ? '依赖信息不完整，未知引用已标记'
+                        : '无已知依赖'}
+                    </li>
+                  )}
                 {node.upstream.map((e) => {
                   const upNode = model.nodes.find((n) => n.key === e.from)
                   return (
@@ -377,6 +402,12 @@ export default function DependencyGraph({
                     </li>
                   )
                 })}
+                {node.unconfirmedUpstream.map((x) => (
+                  <li key={x.key} className="text-inkMuted" data-testid={`detail-unconfirmed-${x.key}`}>
+                    {x.key} · 状态未确认（不在当前开放列表）
+                    {x.waiting ? <span className="text-[#b45309]"> · 实际等待</span> : null}
+                  </li>
+                ))}
                 {node.externalUpstream.map((x) => (
                   <li key={x.key} className="text-inkMuted" data-testid={`detail-external-${x.key}`}>
                     {x.key} · 外部引用（来源 {x.ref.project}）

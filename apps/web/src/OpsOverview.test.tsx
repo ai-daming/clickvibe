@@ -70,7 +70,7 @@ describe('OpsOverview data and navigation', () => {
   it('shows the empty state when the desk has no open items', async () => {
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () => jsonResponse({ items: null })),
+      vi.fn(async () => jsonResponse({ items: [] })),
     )
     renderOverview()
     expect(await screen.findByText('暂无开放工单')).toBeInTheDocument()

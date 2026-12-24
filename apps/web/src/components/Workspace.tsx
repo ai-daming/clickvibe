@@ -390,7 +390,13 @@ function ProjectDesk({
     try {
       const d = await apiGet<ItemsResponse>(`/api/items?project=${encodeURIComponent(current)}`)
       if (mine !== itemsGen.current) return
-      setItems((d.items ?? []).filter((i) => i.project === current))
+      // A missing/invalid items array is not an empty refresh: the previous
+      // same-scope result stays on screen behind a bounded object failure.
+      if (!Array.isArray(d.items)) {
+        setItemsError('读取工单失败：响应缺少有效的 items 数组')
+        return
+      }
+      setItems(d.items.filter((i) => i.project === current))
       setItemsOrder(order)
       setItemsError(null)
       setItemsHadResult(true)
@@ -833,6 +839,15 @@ function ProjectDesk({
     setTeamDialog({ project: target, issue: id, member: member ?? null })
   }
   const closeTeam = () => setTeamDialog(null)
+  // A team dialog may only operate on an item that is still open in the
+  // project's list: a refresh that removes it (delivered/closed/ignored)
+  // closes the dialog instead of continuing on a disappeared issue.
+  useEffect(() => {
+    if (!teamDialog) return
+    if (!items.some((it) => it.project === teamDialog.project && it.issue.id === teamDialog.issue)) {
+      setTeamDialog(null)
+    }
+  }, [items, teamDialog])
   const locateFromTeam = (target: OpsLocateTarget) => {
     setTeamDialog(null)
     handleLocate(target)

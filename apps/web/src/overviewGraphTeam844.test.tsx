@@ -122,6 +122,68 @@ describe('OpsOverview graph team entry (#844 rework)', () => {
     expect(screen.getByTestId('graph-node-demo#a')).toBeTruthy()
   })
 
+  it('a missing items array is not an empty refresh: previous data and stale mark stay', async () => {
+    let malformed = false
+    const fetchMock = vi.fn(async (path: string) => {
+      const base = path.split('?')[0]
+      if (base === '/api/items') {
+        if (malformed) return jsonResponse({})
+        return jsonResponse({ items: [item('a')] })
+      }
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    mount()
+    await toggleGraph()
+    await waitFor(() => expect(screen.getByTestId('graph-node-demo#a')).toBeTruthy())
+    malformed = true
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => expect(screen.getByTestId('graph-error')).toBeTruthy())
+    expect(screen.getByTestId('graph-error').textContent).toContain('items')
+    expect(screen.getByTestId('graph-error').textContent).toContain('上次结果')
+    // The verified node stays on screen — no silent blanking.
+    expect(screen.getByTestId('graph-node-demo#a')).toBeTruthy()
+    // Recovery clears the failure and refreshes the data.
+    malformed = false
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => expect(screen.queryByTestId('graph-error')).toBeNull())
+    expect(screen.getByTestId('graph-node-demo#a')).toBeTruthy()
+  })
+
+  it('a team dialog closes when its item is removed by a refresh or leaves the scope', async () => {
+    let items: Item[] = [item('a'), item('b')]
+    let project = 'demo'
+    const fetchMock = vi.fn(async (path: string) => {
+      const base = path.split('?')[0]
+      if (base === '/api/items') {
+        const q = new URLSearchParams(path.split('?')[1] ?? '')
+        if (q.get('project') === 'beta') return jsonResponse({ items: [item('k1', { project: 'beta' })] })
+        return jsonResponse({ items: items.filter((it) => it.project === project) })
+      }
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { rerender } = mount()
+    await toggleGraph()
+    await waitFor(() => expect(screen.getByTestId('graph-node-demo#a')).toBeTruthy())
+    fireEvent.click(screen.getByTestId('node-team-button-demo#a'))
+    await screen.findByTestId('team-dialog')
+    // Removal: the refresh no longer carries demo#a.
+    items = [item('b')]
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => expect(screen.queryByTestId('team-dialog')).toBeNull())
+    // Scope filter change likewise closes any open dialog.
+    items = [item('a'), item('b')]
+    fireEvent.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => expect(screen.getByTestId('graph-node-demo#a')).toBeTruthy())
+    fireEvent.click(screen.getByTestId('node-team-button-demo#a'))
+    await screen.findByTestId('team-dialog')
+    rerender(
+      <OpsOverview projects={['demo', 'beta']} project="beta" onProjectChange={vi.fn()} onOpenIssue={vi.fn()} />,
+    )
+    await waitFor(() => expect(screen.queryByTestId('team-dialog')).toBeNull())
+  })
+
   it('a project change never lends the old scope’s data or error to the new scope', async () => {
     let betaFail = false
     const fetchMock = vi.fn(async (path: string) => {

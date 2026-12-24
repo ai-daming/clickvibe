@@ -76,6 +76,8 @@ export default function ProjectPage({
       ),
     [items, status, needle],
   )
+  // Stable scope array for the graph: the graph's model memo depends on it.
+  const graphScope = useMemo(() => [project], [project])
   if (page === 'config') return <ProjectConfig scope={scope} />
   if (page === 'logs' || page === 'usage' || page === 'queue' || page === 'storage') {
     const View = page === 'logs' ? OpsLogs : page === 'queue' ? OpsRuntime : page === 'storage' ? OpsStorage : OpsUsage
@@ -135,6 +137,7 @@ export default function ProjectPage({
           stale={stale}
           loading={loading}
           now={now}
+          scopeProjects={graphScope}
           onOpenIssue={openIssue}
           onOpenTeam={onOpenTeam}
         />

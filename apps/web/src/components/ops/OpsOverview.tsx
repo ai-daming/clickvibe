@@ -37,6 +37,10 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
   )
 
   const path = project ? `/api/items?project=${encodeURIComponent(project)}` : '/api/items'
+  // Stable scope array for the graph: configured projects and the active
+  // filter, passed explicitly so a configured project with zero open nodes
+  // stays in scope for inbound references.
+  const graphScope = useMemo(() => (project ? [project] : projects), [project, projects])
 
   const load = useCallback(
     async (clear: boolean) => {
@@ -52,7 +56,14 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
       try {
         const d = await apiGet<ItemsResponse>(path)
         if (mine !== gen.current) return
-        setItems(Array.isArray(d.items) ? d.items : [])
+        // A missing/invalid items array is not an empty refresh: the previous
+        // same-scope result stays on screen behind a bounded object failure.
+        if (!Array.isArray(d.items)) {
+          setError('读取工单失败：响应缺少有效的 items 数组')
+          setStale(!clear)
+          return
+        }
+        setItems(d.items)
         setNow(Date.now())
         setError(null)
         setStale(false)
@@ -78,6 +89,16 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
       gen.current++
     }
   }, [load])
+
+  // A team dialog may only operate on an item that is still open in the
+  // current scope: a refresh that removes it (delivered/closed) or a project
+  // filter change that leaves it out of scope closes the dialog.
+  useEffect(() => {
+    if (!teamDialog) return
+    if (!items.some((it) => it.project === teamDialog.project && it.issue.id === teamDialog.issue)) {
+      setTeamDialog(null)
+    }
+  }, [items, teamDialog])
 
   // Defensive client-side guard: the Server already filters by project, and
   // keeping the filter here preserves the selected scope for any response.
@@ -179,6 +200,7 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
           stale={stale}
           loading={loading}
           now={now}
+          scopeProjects={graphScope}
           onOpenIssue={onOpenIssue}
           onOpenTeam={(target, id) => setTeamDialog({ project: target, issue: id })}
         />
