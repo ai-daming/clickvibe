@@ -23,7 +23,9 @@ type Message struct {
 	At           time.Time    `json:"at"`
 	Role         string       `json:"role"` // user, assistant or private Server notification
 	Text         string       `json:"text"`
-	RequestID    string       `json:"request_id,omitempty"` // links a local attachment to its desk comment round
+	RequestID    string       `json:"request_id,omitempty"` // links a local attachment to its desk comment round or identifies its Lead question
+	QuestionID   string       `json:"question_id,omitempty"`
+	Options      []string     `json:"options,omitempty"`
 	Attachments  []Attachment `json:"attachments,omitempty"`
 }
 

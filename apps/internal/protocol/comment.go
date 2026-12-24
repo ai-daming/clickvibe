@@ -16,6 +16,13 @@ type Comment struct {
 	Text      string    `json:"text"`
 	At        time.Time `json:"at,omitempty"`
 
+	// Options lists the explicit answer choices attached to the question,
+	// when the asker provided them. Empty means a free-form question.
+	Options []string `json:"options,omitempty"`
+	// QuestionID binds a user's option reply to the exact question the
+	// options belong to; empty for ordinary free-form comments.
+	QuestionID string `json:"question_id,omitempty"`
+
 	NeedsInput bool `json:"-"` // Live Team signal, never part of the stored comment.
 }
 

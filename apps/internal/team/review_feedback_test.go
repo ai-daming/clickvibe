@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -56,7 +57,7 @@ func (s *reviewConversationSink) Comment(_ context.Context, c p.Comment) error {
 	case firstReviewReply:
 		n := len(s.firstWrites)
 		s.firstWrites = append(s.firstWrites, c)
-		if s.readBack != n || c.RequestID == "" || c != s.firstWrites[0] {
+		if s.readBack != n || c.RequestID == "" || !reflect.DeepEqual(c, s.firstWrites[0]) {
 			return errors.New("reply replayed without reading back or changed the original request")
 		}
 		if s.storeSecond && n == 1 {
@@ -207,7 +208,7 @@ func (s *reviewRecoverySink) Comment(ctx context.Context, c p.Comment) error {
 	s.mu.Lock()
 	n := len(s.attempts)
 	s.attempts = append(s.attempts, c)
-	if s.readBack != n || c.RequestID == "" || c != s.attempts[0] {
+	if s.readBack != n || c.RequestID == "" || !reflect.DeepEqual(c, s.attempts[0]) {
 		s.mu.Unlock()
 		return errors.New("reply replayed without checking the exact original request")
 	}
@@ -320,8 +321,8 @@ fi`, release, release), []string{
 	if err != nil || r.Status != "ready" {
 		t.Fatalf("the recovered reply and both changes must be handled: result=%+v err=%v", r, err)
 	}
-	if len(sink.comments) != 3 || len(sink.attempts) != 3 || sink.attempts[0] != sink.attempts[1] ||
-		sink.attempts[1] != sink.attempts[2] || sink.readBack != 3 {
+	if len(sink.comments) != 3 || len(sink.attempts) != 3 || !reflect.DeepEqual(sink.attempts[0], sink.attempts[1]) ||
+		!reflect.DeepEqual(sink.attempts[1], sink.attempts[2]) || sink.readBack != 3 {
 		t.Fatalf("comment recovery must check first and use the same request: comments=%+v attempts=%+v", sink.comments, sink.attempts)
 	}
 	for _, want := range []string{"review conversation read comments: tracker read unavailable", "review conversation post comment: tracker write unavailable", "New human comments arrived during review"} {

@@ -18,6 +18,9 @@ interface Props {
   hideLastDraftText: boolean
   bodyDecision?: BodyDecisionView
   round?: ConvView['round']
+  answerBusy?: boolean
+  optionIntent?: { text: string; accepted?: boolean } | null
+  onAnswerOption?: (questionId: string, option: string) => void
 }
 
 const tabs = ['执行动态', '协作记录', '工单正文']
@@ -28,7 +31,7 @@ export default function ChatTimeline(props: Props) {
   return <Thread key={key} {...props} />
 }
 
-function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issueMessages, hideLastDraftText, round = conv.round, bodyDecision }: Props) {
+function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issueMessages, hideLastDraftText, round = conv.round, answerBusy, optionIntent, onAnswerOption, bodyDecision }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null)
   const originRef = useRef<HTMLDivElement>(null)
   const stuckToBottom = useRef(true)
@@ -36,6 +39,7 @@ function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issu
   const panelID = useId()
   const [tab, setTab] = useState(0)
   const item = scopedChatItem(conv, candidate)
+  const currentQuestionId = item?.question_id ?? ''
   const bodyItem = scopedChatItem(conv, candidateBody ?? candidate)
   const timeline = mergeTimeline(conv.messages, issueMessages)
   const origin = issueOrigin(conv, item, timeline)
@@ -79,11 +83,26 @@ function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issu
       )}
       {timeline.map((m, i) => {
         const hideText = hideLastDraftText && i === timeline.length - 1 && !m.attachments?.length
+        const messageQuestionId = m.role === 'lead' ? m.request_id ?? '' : ''
+        const options =
+          conv.issue_id && currentQuestionId && messageQuestionId === currentQuestionId && Array.isArray(m.options)
+            ? m.options.filter((o) => typeof o === 'string' && o.trim() !== '')
+            : []
         return (
           <div key={i} ref={i === 0 ? originRef : undefined} tabIndex={i === 0 && hasHistory ? -1 : undefined}>
             {origin?.index === i && <Divider label={origin.label} at={origin.at} testId="issue-divider" />}
             {currentStart?.index === i && <Divider label="本段执行开始" at={currentStart.at} />}
-            <TimelineMessage convID={conv.id} message={m} transition={transitions[i]} hideText={hideText} />
+            <TimelineMessage
+              convID={conv.id}
+              message={m}
+              transition={transitions[i]}
+              hideText={hideText}
+              questionId={messageQuestionId}
+              options={options}
+              answerBusy={answerBusy}
+              optionIntent={optionIntent}
+              onAnswerOption={onAnswerOption}
+            />
           </div>
         )
       })}
@@ -162,7 +181,19 @@ function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issu
   )
 }
 
-function TimelineMessage({ convID, message, transition, hideText }: { convID: string; message: Message; transition?: string; hideText: boolean }) {
+function TimelineMessage({
+  convID, message, transition, hideText, questionId, options = [], answerBusy, optionIntent, onAnswerOption,
+}: {
+  convID: string
+  message: Message
+  transition?: string
+  hideText: boolean
+  questionId?: string
+  options?: string[]
+  answerBusy?: boolean
+  optionIntent?: { text: string; accepted?: boolean } | null
+  onAnswerOption?: (questionId: string, option: string) => void
+}) {
   const time = formatTime(message.at)
   const header = (
     <div className="mb-0.5 flex flex-wrap items-baseline gap-x-2 text-xs text-inkMuted">
@@ -181,6 +212,26 @@ function TimelineMessage({ convID, message, transition, hideText }: { convID: st
       {!hideText && <SafeMarkdown text={message.text} />}
       {(message.attachments ?? []).map((attachment, index) =>
         <MaterialView key={JSON.stringify([attachment.id, attachment.ref, index])} convID={convID} a={attachment} />,
+      )}
+      {options.length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-2" role="group" aria-label="选择答复" data-testid="question-options">
+          {options.map((option, index) => (
+            <button
+              key={index}
+              type="button"
+              data-testid="question-option"
+              disabled={
+                answerBusy ||
+                !!optionIntent?.accepted ||
+                (!!optionIntent && optionIntent.text !== option)
+              }
+              onClick={() => questionId && onAnswerOption?.(questionId, option)}
+              className="rounded-lg border border-accent bg-surface px-3 py-1 text-sm text-accent hover:bg-accentSoft disabled:opacity-50"
+            >
+              {option}
+            </button>
+          ))}
+        </div>
       )}
     </div>
   )
