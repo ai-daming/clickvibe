@@ -28,12 +28,15 @@ type boardRecord struct {
 
 // boardView is the in-memory state behind one board operation: archived
 // records in ingestion order plus one index of hosted posts by slice
-// position. The index is the single source of truth for visibility, dedup,
-// cursors and quotes; posts of projects this instance no longer hosts are
-// absent from it.
+// position, persisted pin metadata, and visible incoming quote counts. The
+// visible index is the single source of truth for visibility, dedup,
+// cursors, quotes, citation counts, and pins; posts of projects this
+// instance no longer hosts are absent from it.
 type boardView struct {
-	rows    []boardRecord
-	visible map[string]int
+	rows       []boardRecord
+	visible    map[string]int
+	pins       map[string]boardPinRecord
+	quoteCount map[string]int
 }
 
 func (s *Server) loadBoard() (*boardView, error) {
@@ -41,17 +44,107 @@ func (s *Server) loadBoard() (*boardView, error) {
 	if e != nil {
 		return nil, e
 	}
-	b := &boardView{rows: rows, visible: make(map[string]int, len(rows))}
+	pins, e := s.loadBoardPins()
+	if e != nil {
+		return nil, e
+	}
+	b := &boardView{
+		rows:       rows,
+		visible:    make(map[string]int, len(rows)),
+		pins:       pins,
+		quoteCount: make(map[string]int),
+	}
 	for i, row := range rows {
 		if _, hosted := s.projects[row.Project]; hosted {
 			b.visible[row.ID] = i
 		}
 	}
+	for _, row := range rows {
+		if _, ok := b.visible[row.ID]; !ok {
+			continue
+		}
+		seen := make(map[string]struct{}, len(row.Quotes))
+		for _, qid := range row.Quotes {
+			if _, dup := seen[qid]; dup {
+				continue
+			}
+			seen[qid] = struct{}{}
+			if _, ok := b.visible[qid]; ok {
+				b.quoteCount[qid]++
+			}
+		}
+	}
 	return b, nil
 }
 
+func parseBoardTime(raw string) time.Time {
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// orderIndices returns slice positions of visible rows in the requested
+// deterministic order:
+//   - "": pinned visible rows (pinned_at desc, then ingestion desc), then
+//     unpinned visible rows (ingestion desc) unless pinnedOnly is true.
+//   - "newest": strict ingestion desc order (no pin boost).
+//   - "quoted": visible quote count desc, then ingestion desc.
+func (b *boardView) orderIndices(sort string, pinnedOnly bool) []int {
+	if sort == p.BoardSortNewest || sort == p.BoardSortQuoted {
+		idx := make([]int, 0, len(b.visible))
+		for i := len(b.rows) - 1; i >= 0; i-- {
+			id := b.rows[i].ID
+			if _, ok := b.visible[id]; !ok {
+				continue
+			}
+			if pinnedOnly {
+				if _, pinned := b.pins[id]; !pinned {
+					continue
+				}
+			}
+			idx = append(idx, i)
+		}
+		if sort == p.BoardSortQuoted {
+			slices.SortStableFunc(idx, func(a, c int) int {
+				qa := b.quoteCount[b.rows[a].ID]
+				qc := b.quoteCount[b.rows[c].ID]
+				if qa != qc {
+					return qc - qa
+				}
+				return c - a
+			})
+		}
+		return idx
+	}
+	pinned := make([]int, 0, len(b.pins))
+	var unpinned []int
+	for i := len(b.rows) - 1; i >= 0; i-- {
+		id := b.rows[i].ID
+		if _, ok := b.visible[id]; !ok {
+			continue
+		}
+		if _, isPinned := b.pins[id]; isPinned {
+			pinned = append(pinned, i)
+		} else if !pinnedOnly {
+			unpinned = append(unpinned, i)
+		}
+	}
+	slices.SortStableFunc(pinned, func(a, c int) int {
+		ta := parseBoardTime(b.pins[b.rows[a].ID].PinnedAt)
+		tc := parseBoardTime(b.pins[b.rows[c].ID].PinnedAt)
+		if cmp := tc.Compare(ta); cmp != 0 {
+			return cmp
+		}
+		return c - a
+	})
+	return append(pinned, unpinned...)
+}
+
 // Posts keeps Web Console search unpaged, using the same project visibility
-// as Agent reads even when a referenced project has since been removed.
+// and pinned-first ordering as Agent reads even when a referenced project has
+// since been removed.
 func (s *Server) Posts(ctx context.Context, q string) ([]p.Post, error) {
 	b, err := s.loadBoard()
 	if err != nil {
@@ -59,9 +152,9 @@ func (s *Server) Posts(ctx context.Context, q string) ([]p.Post, error) {
 	}
 	query := strings.ToLower(q)
 	posts := []p.Post{}
-	for i := len(b.rows) - 1; i >= 0; i-- {
+	for _, i := range b.orderIndices("", false) {
 		row := &b.rows[i]
-		if _, ok := b.visible[row.ID]; ok && (query == "" || strings.Contains(strings.ToLower(row.Text), query)) {
+		if query == "" || strings.Contains(strings.ToLower(row.Text), query) {
 			posts = append(posts, b.publicPost(row))
 		}
 	}
@@ -75,6 +168,14 @@ func (b *boardView) publicPost(row *boardRecord) p.Post {
 		if _, ok := b.visible[id]; ok {
 			v.Quotes = append(v.Quotes, id)
 		}
+	}
+	v.QuoteCount = b.quoteCount[row.ID]
+	if pin, ok := b.pins[row.ID]; ok {
+		v.Pinned = true
+		v.PinnedAt = pin.PinnedAt
+	} else {
+		v.Pinned = false
+		v.PinnedAt = ""
 	}
 	return v
 }
@@ -148,11 +249,17 @@ func (s *Server) readBoard(key string, j p.Job, r p.BoardRequest) ([]p.Post, err
 	if f.Worker != "" && f.Project != "" && f.Project != j.Project.Name {
 		return nil, errors.New("worker filter must stay in the current project")
 	}
+	if !p.ValidBoardSort(f.Sort) {
+		return nil, errors.New("invalid board sort")
+	}
+	if f.Sort == p.BoardSortQuoted && f.Before != "" {
+		return nil, errors.New("before cursor cannot be combined with quoted sort")
+	}
 	if f.ID != "" {
 		if !p.ValidBoardPostID(f.ID) {
 			return nil, errors.New("invalid board post id")
 		}
-		if r.Query != "" || f.Project != "" || f.Issue != "" || f.Before != "" || f.Mine || f.Worker != "" {
+		if r.Query != "" || f.Project != "" || f.Issue != "" || f.Before != "" || f.Mine || f.Worker != "" || f.Sort != "" || f.Pinned {
 			return nil, errors.New("id filter cannot be combined with other filters")
 		}
 	}
@@ -173,13 +280,17 @@ func (s *Server) readBoard(key string, j p.Job, r p.BoardRequest) ([]p.Post, err
 		}
 		return []p.Post{b.rendered(&b.rows[i])}, nil
 	}
-	end := len(b.rows)
+	order := b.orderIndices(f.Sort, f.Pinned)
+	start := 0
 	if f.Before != "" {
-		i, ok := b.visible[f.Before]
-		if !ok {
+		if _, ok := b.visible[f.Before]; !ok {
 			return nil, errors.New("unknown board cursor")
 		}
-		end = i
+		pos := slices.IndexFunc(order, func(i int) bool { return b.rows[i].ID == f.Before })
+		if pos < 0 {
+			return nil, errors.New("unknown board cursor")
+		}
+		start = pos + 1
 	}
 	var mineID, marker string
 	if me := profile(j.Project.WorkerProfiles, r.Role, r.Agent); me != nil {
@@ -190,9 +301,9 @@ func (s *Server) readBoard(key string, j p.Job, r p.BoardRequest) ([]p.Post, err
 	query := strings.ToLower(r.Query)
 	out := []p.Post{}
 	var size int
-	for i := end - 1; i >= 0; i-- {
+	for _, i := range order[start:] {
 		row := &b.rows[i]
-		if _, ok := b.visible[row.ID]; !ok || !matchBoard(row, f, j, mineID, marker) {
+		if !matchBoard(row, f, j, mineID, marker) {
 			continue
 		}
 		if query != "" && !strings.Contains(strings.ToLower(row.Text), query) {
@@ -204,7 +315,9 @@ func (s *Server) readBoard(key string, j p.Job, r p.BoardRequest) ([]p.Post, err
 			return nil, e
 		}
 		if len(out) > 0 && (len(out) == limit || size+len(encoded) > boardPageLimit) {
-			out[len(out)-1].NextBefore = out[len(out)-1].ID
+			if f.Sort != p.BoardSortQuoted {
+				out[len(out)-1].NextBefore = out[len(out)-1].ID
+			}
 			break
 		}
 		out = append(out, v)

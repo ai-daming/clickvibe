@@ -32,9 +32,10 @@ export interface BoardScope {
   view: 'posts' | 'members'
   member: string
   keyword: string
+  pinnedOnly?: boolean
 }
 
-export const DEFAULT_BOARD_SCOPE: BoardScope = { view: 'posts', member: '', keyword: '' }
+export const DEFAULT_BOARD_SCOPE: BoardScope = { view: 'posts', member: '', keyword: '', pinnedOnly: false }
 
 /**
  * The workspace jump target: open the conversation / development dialog of
