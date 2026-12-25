@@ -39,6 +39,10 @@ type issueAccess struct {
 	// closed or cross-project IDs follow the same project-isolation rules
 	// as validateDuplicates.
 	readItem func(ctx context.Context, id string) (protocol.Item, error)
+	// prepareTried records that cv_prepare_issue was attempted this round,
+	// even when it failed before a snapshot was stored. Tool state, not
+	// reply content, decides whether the no-submission guard applies.
+	prepareTried bool
 	// prepared is the snapshot cv_prepare_issue produced this round.
 	// cv_draft and cv_create_issue that draft or create an issue require a
 	// prepared snapshot matching the current open set; a nil snapshot
@@ -66,6 +70,15 @@ func newIssueAccess(ctx context.Context, project string, desk *intakeapi.Client)
 		listItems: func(_ context.Context) ([]protocol.Item, error) { return desk.Items(ctx, project) },
 		readItem:  func(_ context.Context, id string) (protocol.Item, error) { return desk.Item(ctx, project, id) },
 	}
+}
+
+// prepareAttempted reports whether cv_prepare_issue was attempted this
+// round, including attempts that failed before a snapshot was stored: a
+// failed preparation followed by a success text is the same bypass shape.
+func (a *issueAccess) prepareAttempted() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.prepareTried
 }
 
 // snapshot returns the round's prepared snapshot, or nil when the model has
@@ -146,7 +159,7 @@ func renderIssueDetail(it protocol.Item) string {
 
 var issuesTool = modeltools.Definition{Name: "cv_issues", Description: "List the open issues of this project on demand: ID, title, status and a short body excerpt for deduplication. Pass an issue ID to read one issue's full contract instead.", Schema: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"Read this one issue's full content instead of listing"}},"additionalProperties":false}`)}
 
-var prepareIssueTool = modeltools.Definition{Name: "cv_prepare_issue", Description: "Load the full issue contract plus the current open-issue deduplication snapshot before drafting or creating. Submit cv_draft or cv_create_issue only after this round's cv_prepare_issue. Preparing alone does not create anything and does not allow a creation claim in the reply. Preparing alone does not create anything and does not allow a creation claim in the reply.", Schema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)}
+var prepareIssueTool = modeltools.Definition{Name: "cv_prepare_issue", Description: "Load the full issue contract plus the current open-issue deduplication snapshot. Reserve cv_prepare_issue for rounds that will submit a preview (cv_draft) or a build request (cv_create_issue); preparing alone creates nothing and does not allow a creation claim in the reply.", Schema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)}
 
 // tools wires cv_issues and cv_prepare_issue into the round's tool chain.
 // Both calls read through the round's fixed-project callbacks; failures come
@@ -157,7 +170,9 @@ func (a *issueAccess) tools(h modeltools.Handler) modeltools.Handler {
 	h.Call = func(id, name string, args json.RawMessage) modeltools.Result {
 		switch name {
 		case "cv_issues":
-			var q struct{ ID string `json:"id"` }
+			var q struct {
+				ID string `json:"id"`
+			}
 			if len(strings.TrimSpace(string(args))) > 0 {
 				dec := json.NewDecoder(strings.NewReader(string(args)))
 				dec.DisallowUnknownFields()
@@ -178,6 +193,9 @@ func (a *issueAccess) tools(h modeltools.Handler) modeltools.Handler {
 			}
 			return modeltools.Reply(renderIssueList(items), nil)
 		case "cv_prepare_issue":
+			a.mu.Lock()
+			a.prepareTried = true
+			a.mu.Unlock()
 			content, err := a.prepare()
 			if err != nil {
 				return modeltools.Reply("", err)
