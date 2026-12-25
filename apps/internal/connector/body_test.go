@@ -173,21 +173,21 @@ func proposalButtons(t *testing.T, raw string) map[string]cardBind {
 	}
 	out := map[string]cardBind{}
 	input := false
-	var walk func(els []cardElement)
-	walk = func(els []cardElement) {
-		for _, el := range els {
-			if el.Tag == "input" && el.Name == "feedback" {
-				input = true
+	for _, el := range doc.Body.Elements {
+		// Our card contract puts buttons at the top level of body.elements;
+		// the action_group container is not supported in schema 2.0.
+		if el.Tag == "action_group" || len(el.Elements) > 0 {
+			t.Fatalf("schema 2.0 proposal card must not nest buttons in an action_group: %s", raw)
+		}
+		if el.Tag == "input" && el.Name == "feedback" {
+			input = true
+		}
+		for _, b := range el.Behaviors {
+			if b.Value.Action != "" {
+				out[b.Value.Action] = b.Value
 			}
-			for _, b := range el.Behaviors {
-				if b.Value.Action != "" {
-					out[b.Value.Action] = b.Value
-				}
-			}
-			walk(el.Elements)
 		}
 	}
-	walk(doc.Body.Elements)
 	if doc.Schema != "2.0" || input || out["adopt_body"].Sig == "" || out["reject_body"].Sig == "" || len(out) != 2 {
 		t.Fatalf("proposal card must carry exactly the two signed decision buttons and no form: %s", raw)
 	}

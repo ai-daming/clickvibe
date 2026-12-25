@@ -27,8 +27,10 @@ echo 已按会话整理契约并提交。`, "start", args}
 
 const startDraftBody = testDraftJSON // reuse the shared draft contract
 
-// startCardButtons parses one delivered start card, including buttons nested
-// in an action_group.
+// startCardButtons parses one delivered start card, requiring buttons at
+// the top level of body.elements: that top-level layout is our card
+// contract (action_group is not supported in schema 2.0), so any nesting
+// or the action_group tag itself is a regression.
 func startCardButtons(t *testing.T, raw string) map[string]cardBind {
 	t.Helper()
 	var doc struct {
@@ -39,10 +41,7 @@ func startCardButtons(t *testing.T, raw string) map[string]cardBind {
 					Value cardBind `json:"value"`
 				} `json:"behaviors"`
 				Elements []struct {
-					Tag       string `json:"tag"`
-					Behaviors []struct {
-						Value cardBind `json:"value"`
-					} `json:"behaviors"`
+					Tag string `json:"tag"`
 				} `json:"elements"`
 			} `json:"elements"`
 		} `json:"body"`
@@ -52,13 +51,11 @@ func startCardButtons(t *testing.T, raw string) map[string]cardBind {
 	}
 	out := map[string]cardBind{}
 	for _, el := range doc.Body.Elements {
+		if el.Tag == "action_group" || len(el.Elements) > 0 {
+			t.Fatalf("schema 2.0 start card must not nest buttons in an action_group: %s", raw)
+		}
 		if el.Tag == "button" && len(el.Behaviors) == 1 {
 			out[el.Behaviors[0].Value.Action] = el.Behaviors[0].Value
-		}
-		for _, sub := range el.Elements {
-			if sub.Tag == "button" && len(sub.Behaviors) == 1 {
-				out[sub.Behaviors[0].Value.Action] = sub.Behaviors[0].Value
-			}
 		}
 	}
 	return out

@@ -361,10 +361,10 @@ func (h *feishuHub) proposalCard(item protocol.Item, root string, mentions ...[]
 	}
 	elements := []any{
 		map[string]any{"tag": "markdown", "content": strings.Join(md, "\n\n")},
-		map[string]any{"tag": "action_group", "elements": []any{
-			cardButton("adopt_body_btn", "采纳修改", sign("adopt_body"), false),
-			cardButton("reject_body_btn", "拒绝修改", sign("reject_body"), false),
-		}},
+		// Our card contract: signed buttons go directly into body.elements,
+		// exactly like the delivered actionCard layout.
+		cardButton("adopt_body_btn", "采纳修改", sign("adopt_body"), false),
+		cardButton("reject_body_btn", "拒绝修改", sign("reject_body"), false),
 		map[string]any{"tag": "markdown", "content": "若卡片未启用，请到 Web Console 这张工单操作。"},
 	}
 	if m := mentionMarkup(ids); m != "" {
@@ -395,9 +395,9 @@ func (h *feishuHub) startCard(root, round string) map[string]any {
 		},
 		"body": map[string]any{"elements": []any{
 			map[string]any{"tag": "markdown", "content": "需求范围看起来已经清楚了。点击下方按钮，我会整理当前讨论并创建 Issue 开始开发；若继续补充需求，此按钮即失效。"},
-			map[string]any{"tag": "action_group", "elements": []any{
-				cardButton("start_dev_btn", "开始开发", bind, false),
-			}},
+			// Our card contract: the signed button sits directly in
+			// body.elements (action_group is unsupported in schema 2.0).
+			cardButton("start_dev_btn", "开始开发", bind, false),
 			map[string]any{"tag": "markdown", "content": "若卡片未启用，请到 Web Console 该会话操作。"},
 		}},
 	}
