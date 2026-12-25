@@ -174,8 +174,8 @@ func proposalButtons(t *testing.T, raw string) map[string]cardBind {
 	out := map[string]cardBind{}
 	input := false
 	for _, el := range doc.Body.Elements {
-		// Schema 2.0 has no action_group component; buttons must sit at the
-		// top level of body.elements, never nested in a container.
+		// Our card contract puts buttons at the top level of body.elements;
+		// the action_group container is not supported in schema 2.0.
 		if el.Tag == "action_group" || len(el.Elements) > 0 {
 			t.Fatalf("schema 2.0 proposal card must not nest buttons in an action_group: %s", raw)
 		}

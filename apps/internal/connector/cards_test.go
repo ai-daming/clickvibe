@@ -26,6 +26,7 @@ type cardPost struct {
 type cardFake struct {
 	mu         sync.Mutex
 	fail       bool
+	failStatus int // HTTP status used when fail is set (0 means 500)
 	patchFail  bool
 	sent       int // delivered message counter for platform-assigned ids
 	patches    chan cardPost
@@ -64,7 +65,11 @@ func (f *cardFake) server(t *testing.T) *httptest.Server {
 		f.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		if fail {
-			w.WriteHeader(http.StatusInternalServerError)
+			status := f.failStatus
+			if status == 0 {
+				status = http.StatusInternalServerError
+			}
+			w.WriteHeader(status)
 			fmt.Fprint(w, `{"code":1,"msg":"boom from fake"}`)
 			return
 		}

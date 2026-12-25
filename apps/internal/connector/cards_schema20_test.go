@@ -3,6 +3,7 @@ package connector
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"strings"
@@ -10,9 +11,10 @@ import (
 	"time"
 )
 
-// requireTopLevelButtons decodes a schema 2.0 card and rejects any
-// action_group or nested element container: Feishu card JSON 2.0 has no
-// action_group component, so buttons must sit directly in body.elements.
+// requireTopLevelButtons decodes a schema 2.0 card and checks our card
+// contract: signed buttons sit directly in body.elements, mirroring the
+// online-verified actionCard layout. action_group is not a supported
+// schema 2.0 component, and this card does not nest buttons in containers.
 func requireTopLevelButtons(t *testing.T, raw string) map[string]cardBind {
 	t.Helper()
 	var doc struct {
@@ -38,7 +40,7 @@ func requireTopLevelButtons(t *testing.T, raw string) map[string]cardBind {
 	out := map[string]cardBind{}
 	for _, el := range doc.Body.Elements {
 		if el.Tag == "action_group" || len(el.Elements) > 0 {
-			t.Fatalf("schema 2.0 card must not contain action_group or nested elements: %s", raw)
+			t.Fatalf("card must carry buttons at the top level of body.elements, no action_group or nested elements: %s", raw)
 		}
 		if el.Tag == "button" && len(el.Behaviors) == 1 {
 			out[el.Behaviors[0].Value.Action] = el.Behaviors[0].Value
@@ -85,11 +87,14 @@ func TestProposalCardSchema20TopLevelButtons(t *testing.T) {
 	}
 }
 
-// When the actual card send fails, the start-card path keeps the redacted
-// diagnostic log line and records a failed start_card audit fact.
-func TestStartCardSendFailureLogAndAudit(t *testing.T) {
+// The recorded production failure (v1.34.0) was Feishu rejecting the actual
+// start-card POST with HTTP 400 — an explicit refusal before dispatch. The
+// diagnostic must carry the card phase and status, and the audit fact must
+// record the exact failed outcome and cause.
+func TestStartCardSendRejected400LogAndAudit(t *testing.T) {
 	fake := newCardFake()
 	fake.fail = true
+	fake.failStatus = http.StatusBadRequest
 	h, desk := newCardHub(t, fake, t.TempDir())
 	logs := make(chan string, 4)
 	h.logf = func(format string, args ...any) { logs <- fmt.Sprintf(format, args...) }
@@ -114,23 +119,59 @@ func TestStartCardSendFailureLogAndAudit(t *testing.T) {
 		}
 	}
 logged:
+	if !strings.Contains(line, "intake: feishu 开始开发卡片发送失败：feishu card: http 400") {
+		t.Fatalf("failure log must keep the card phase and HTTP status: %s", line)
+	}
 	if strings.Contains(line, "card-secret") {
 		t.Fatalf("failure log must stay redacted: %s", line)
 	}
-	// An HTTP 500 is a known failure whose outcome the provider reported;
-	// the fact records it redacted either way.
+	// A 4xx is a definite refusal: the exact failed outcome and cause.
 	failed := waitAudit(t, desk, func(e protocol.Event) bool {
-		return e.Audit.Entry == "start_card" &&
-			(e.Audit.Outcome == "failed" || e.Audit.Outcome == "unconfirmed")
+		return e.Audit.Entry == "start_card" && e.Audit.Outcome == "failed"
 	})
-	if failed.Audit.Reason == "" || strings.Contains(failed.Audit.Reason, "card-secret") ||
+	if failed.Audit.Reason != "feishu card: http 400" ||
 		failed.Audit.RequestID != "feishu-m1-start" {
-		t.Fatalf("failed start_card audit must keep a redacted reason and the request key: %+v", failed.Audit)
+		t.Fatalf("failed start_card audit must record the exact cause and request key: %+v", failed.Audit)
 	}
 	// No card reached the platform.
 	select {
 	case got := <-fake.cards:
 		t.Fatalf("failed send must not deliver a card: %+v", got)
 	case <-time.After(120 * time.Millisecond):
+	}
+}
+
+// An HTTP 500 on the send leaves the delivery outcome unknown: the provider
+// may have dispatched the message despite the error, so the audit records
+// the unconfirmed outcome, redacted.
+func TestStartCardSendFailure500Unconfirmed(t *testing.T) {
+	fake := newCardFake()
+	fake.fail = true
+	h, desk := newCardHub(t, fake, t.TempDir())
+	logs := make(chan string, 4)
+	h.logf = func(format string, args ...any) { logs <- fmt.Sprintf(format, args...) }
+	h.eng.cfg.setModel(t, startReadyScript("范围已经清楚了。"))
+	bindConv(t, h, "oc_g", "om_root4", "ou_a", "", false)
+	h.process(fsJob{Kind: fsChatGrp, Chat: "oc_g", Root: "om_root4",
+		Who:  fsIdentity(fsChatGrp, "oc_g", "om_root4", "ou_a"),
+		User: "ou_a", MsgID: "m1", Text: "修复登录超时", Project: "demo"})
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case got := <-logs:
+			if strings.Contains(got, "开始开发卡片发送失败") {
+				goto logged
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for the start card failure log")
+		}
+	}
+logged:
+	failed := waitAudit(t, desk, func(e protocol.Event) bool {
+		return e.Audit.Entry == "start_card" && e.Audit.Outcome == "unconfirmed"
+	})
+	if failed.Audit.Reason != "feishu card: http 500" ||
+		failed.Audit.RequestID != "feishu-m1-start" {
+		t.Fatalf("unconfirmed start_card audit must record the exact cause and request key: %+v", failed.Audit)
 	}
 }

@@ -28,8 +28,9 @@ echo 已按会话整理契约并提交。`, "start", args}
 const startDraftBody = testDraftJSON // reuse the shared draft contract
 
 // startCardButtons parses one delivered start card, requiring buttons at
-// the top level of body.elements: Schema 2.0 has no action_group component,
-// so any nesting (or the action_group tag itself) is a regression.
+// the top level of body.elements: that top-level layout is our card
+// contract (action_group is not supported in schema 2.0), so any nesting
+// or the action_group tag itself is a regression.
 func startCardButtons(t *testing.T, raw string) map[string]cardBind {
 	t.Helper()
 	var doc struct {
