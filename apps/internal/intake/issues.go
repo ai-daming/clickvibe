@@ -146,7 +146,7 @@ func renderIssueDetail(it protocol.Item) string {
 
 var issuesTool = modeltools.Definition{Name: "cv_issues", Description: "List the open issues of this project on demand: ID, title, status and a short body excerpt for deduplication. Pass an issue ID to read one issue's full contract instead.", Schema: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"Read this one issue's full content instead of listing"}},"additionalProperties":false}`)}
 
-var prepareIssueTool = modeltools.Definition{Name: "cv_prepare_issue", Description: "Load the full issue contract plus the current open-issue deduplication snapshot before drafting or creating. Submit cv_draft or cv_create_issue only after this round's cv_prepare_issue.", Schema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)}
+var prepareIssueTool = modeltools.Definition{Name: "cv_prepare_issue", Description: "Load the full issue contract plus the current open-issue deduplication snapshot before drafting or creating. Submit cv_draft or cv_create_issue only after this round's cv_prepare_issue. Preparing alone does not create anything and does not allow a creation claim in the reply. Preparing alone does not create anything and does not allow a creation claim in the reply.", Schema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)}
 
 // tools wires cv_issues and cv_prepare_issue into the round's tool chain.
 // Both calls read through the round's fixed-project callbacks; failures come
