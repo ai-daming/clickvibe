@@ -399,6 +399,21 @@ export interface ItemsResponse {
   items: Item[]
 }
 
+// POST /api/conversations/talk request body (#953). The conversation is
+// the only address for ordinary input — the console never sends public
+// comments from the main composer. `record` optionally names one specific
+// ticket record the question quotes (a removable reference picked on the
+// ticket detail); the Connector verifies the locator against the request's
+// project (and the conversation's own associations when the conversation
+// already exists) and never turns it into a ticket comment.
+export interface TalkRequest {
+  project: string
+  conversation_id: string
+  text?: string
+  attachments?: Attachment[]
+  record?: TicketRecordRef
+}
+
 export interface TalkTurn {
   conversation_id: string
   reply: string

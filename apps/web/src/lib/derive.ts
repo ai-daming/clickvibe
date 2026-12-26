@@ -17,13 +17,14 @@ export function normalizeConvView(c: ConvView): ConvView {
   }
 }
 
-// #952: true only for an owner-private conversation the server opted into
-// continued discussion after create/reuse/close. An issue-detail snapshot
-// (`kind: 'development'`) is an explicit issue-targeted entry and keeps its
-// issue-comment composer even if a legacy server marks it. Absent means
-// legacy routes.
+// #952/#953: true only for a conversation the server opted into continued
+// discussion after create/reuse/close. #953 removed the `kind:
+// 'development'` exception: the main input reaches the conversation's
+// assistant everywhere (history, association and after close), so a
+// ticket-direct entry with the server opt-in talks on its conversation
+// too. Absent means legacy routes (no talk after binding).
 export function continuedDiscussion(conv: Pick<ConvView, 'continued_discussion' | 'kind'>): boolean {
-  return conv.continued_discussion === true && conv.kind !== 'development'
+  return conv.continued_discussion === true
 }
 
 // Single authoritative derivations of what the user sees: status wording,

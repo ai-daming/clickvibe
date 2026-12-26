@@ -197,7 +197,11 @@ describe('ChatPane intake', () => {
       view.update(bound)
     }
     expect(await screen.findByRole('tablist', { name: '工单内容' })).toBeVisible()
-    expect(screen.getByRole('textbox', { name: '开发对话输入框' })).toHaveValue('')
+    // #953: the bound conversation without the opt-in has a stopped
+    // discussion — no public-comment fallback, the composer is disabled
+    // with a notice.
+    expect(screen.getByTestId('discussion-unavailable')).toBeVisible()
+    expect(screen.getByRole('textbox', { name: '需求讨论输入框' })).toBeDisabled()
     expect(screen.queryByRole('button', { name: '核对原操作' })).not.toBeInTheDocument()
     const expectedPaths = ['/api/conversations/talk']
     if (checkBinding) expectedPaths.push(`/api/conversations/${original.id}`)
@@ -317,14 +321,17 @@ describe('ChatPane intake', () => {
     expect(screen.getByText('找到相似工单')).toBeVisible()
   })
 
-  it('disables private intake when configured off and keeps the bound issue composer usable', () => {
+  it('disables private intake when configured off and keeps ticket operations usable', () => {
     const original = draftView('disabled-intake')
     const view = show(original, false)
-    expect(screen.getByText(/已有工单仍可查看和留言/)).toBeVisible()
+    expect(screen.getByText(/讨论服务或模型未启用/)).toBeVisible()
     expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
     expect(screen.getByRole('button', { name: '确认新建' })).toBeDisabled()
+    // #953: a legacy bound conversation has a stopped discussion — the
+    // notice says so and the composer stays disabled.
     view.update({ ...original, issue_id: '42' })
-    expect(screen.getByRole('textbox', { name: '开发对话输入框' })).toBeEnabled()
-    expect(screen.getByRole('button', { name: '发送' })).toBeEnabled()
+    expect(screen.getByTestId('discussion-unavailable')).toBeVisible()
+    expect(screen.getByRole('textbox', { name: '需求讨论输入框' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
   })
 })

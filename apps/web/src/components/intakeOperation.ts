@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ApiError, apiGet, apiPost, discussionTimeout } from '../api/client'
-import type { Attachment, ConfirmResult, ConvView, DraftView, TalkTurn } from '../api/types'
+import type { Attachment, ConfirmResult, ConvView, DraftView, TalkTurn, TicketRecordRef } from '../api/types'
 import { continuedDiscussion } from '../lib/derive'
 import { outcomeUnknown } from '../lib/writeintent'
 
@@ -12,6 +12,10 @@ type Talk = {
   text: string
   files: File[]
   refs: Attachment[]
+  // #953: removable quote carried with the send; re-offered by pendingTalk
+  // so the quote survives navigation alongside the draft.
+  record?: TicketRecordRef
+  quoteLabel?: string
   // Message markers visible before this send was attempted. A refreshed
   // snapshot containing a new matching user message proves the connector
   // journaled it even when the HTTP response reported an error/outage.
@@ -45,6 +49,13 @@ function save(key: string, pending?: Pending) {
 
 function conversationKey(conv: ConvView) {
   return JSON.stringify([conv.project, conv.id])
+}
+
+// Test hook: drop every unsent private write so a suite run starts from a
+// clean browser-tab state.
+export function resetPendingWritesForTest() {
+  pendingWrites.clear()
+  for (const listener of listeners) listener()
 }
 
 function messageMarker(message: ConvView['messages'][number]) {
@@ -285,12 +296,13 @@ export function useIntakeOperation(
     })
   }
 
-  const send = (text: string, files: File[], refs: Attachment[], post: () => Promise<void>) =>
+  const send = (text: string, files: File[], refs: Attachment[], record: TicketRecordRef | undefined, quoteLabel: string | undefined, post: () => Promise<void>) =>
     write({
       kind: 'talk',
       text,
       files,
       refs,
+      ...(record ? { record, quoteLabel } : {}),
       baseline: (conv.messages ?? []).map(messageMarker),
     }, post)
 
