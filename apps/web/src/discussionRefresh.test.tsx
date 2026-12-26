@@ -434,5 +434,18 @@ describe('source-less direct entry ticket detail', () => {
     expect(requestIds[1]).toBe(requestIds[0])
     expect(screen.getByTestId('ticket-detail-comments')).toHaveTextContent('已收到材料')
     expect(screen.queryByTestId('ticket-note-error')).toBeNull()
+
+    // The confirmed send consumed exactly the delivered material: the
+    // editor no longer lists it, and a follow-up note never re-carries it.
+    expect(screen.queryByTestId('ticket-note-materials')).toBeNull()
+    fireEvent.change(screen.getByLabelText('留言内容'), { target: { value: '补一条结论' } })
+    const before = posts.length
+    fireEvent.click(screen.getByRole('button', { name: '发送留言' }))
+    await advance(0)
+    expect(posts).toHaveLength(before + 1)
+    expect(posts[before]).toMatchObject({ text: '补一条结论' })
+    expect(posts[before]).toMatchObject({ text: '补一条结论', attachments: [] })
+    // The follow-up went out as a JSON note with no files.
+    expect(calls.slice(before + 1)).toEqual([null])
   })
 })

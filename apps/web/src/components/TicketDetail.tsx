@@ -41,13 +41,17 @@ interface Props {
    *  with draft and position intact. Absent for a source-less ticket. */
   conversationId?: string
   onClose: () => void
+  /** Every successful discussion read of this detail (initial load and
+   *  note-triggered re-reads alike) hands the SAME read result to the host,
+   *  so the workspace can merge approval evidence without a second fetch. */
+  onDiscussionRead?: (read: DiscussionRead) => void
   /** Hand a removable quote to the host. target 'original' returns to
    *  the source conversation; 'new' brings it into a new requirements
    *  conversation. */
   onAsk: (quote: TicketQuote, target: 'original' | 'new') => void
 }
 
-interface DiscussionRead {
+export interface DiscussionRead {
   item?: Item
   messages: Message[]
 }
@@ -107,7 +111,7 @@ export function groupBySession(events: LogEventView[]): { session: string; label
   return groups
 }
 
-export default function TicketDetail({ project, issue, conversationId, onClose, onAsk }: Props) {
+export default function TicketDetail({ project, issue, conversationId, onClose, onAsk, onDiscussionRead }: Props) {
   const [discussion, setDiscussion] = useState<DiscussionRead | null>(null)
   const [logs, setLogs] = useState<LogsRead | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -134,13 +138,18 @@ export default function TicketDetail({ project, issue, conversationId, onClose, 
     ])
     if (mine !== gen.current) return
     let failed: string | null = null
-    if (discussionResult.status === 'fulfilled') setDiscussion(discussionResult.value)
+    if (discussionResult.status === 'fulfilled') {
+      setDiscussion(discussionResult.value)
+      // The host merges its approval/detail evidence from this same read;
+      // it never needs a second discussion fetch for what is shown here.
+      onDiscussionRead?.(discussionResult.value)
+    }
     else failed = discussionResult.reason instanceof Error ? discussionResult.reason.message : String(discussionResult.reason)
     if (logsResult.status === 'fulfilled') setLogs(logsResult.value)
     else if (!failed) failed = logsResult.reason instanceof Error ? logsResult.reason.message : String(logsResult.reason)
     setError(failed ? `${scope}：${failed}` : null)
     setLoaded(true)
-  }, [project, issue])
+  }, [project, issue, onDiscussionRead])
 
   useEffect(() => {
     setDiscussion(null)
@@ -431,8 +440,18 @@ function DetailBody({
                 // confirmed facts — refresh never clears what was already
                 // shown, and the generation guard discards out-of-scope
                 // reads. This is the detail's refresh, never the original
-                // conversation's.
-                onSent={() => void refresh()}
+                // conversation's. The confirmed send consumes exactly the
+                // materials that went out; a failed or unknown outcome keeps
+                // everything, and the read-only recheck consumes nothing.
+                onSent={(sent) => {
+                  if (sent) {
+                    setNoteAtts({
+                      files: noteAtts.files.filter((pending) => !sent.files.includes(pending.file)),
+                      refs: noteAtts.refs.filter((ref) => !sent.refs.some((sentRef) => sentRef.name === ref.name && sentRef.ref === ref.ref)),
+                    })
+                  }
+                  void refresh()
+                }}
               />
             </div>
 

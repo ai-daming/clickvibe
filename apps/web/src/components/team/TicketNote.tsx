@@ -35,7 +35,10 @@ export interface TicketNoteProps {
   refs?: Attachment[]
   disabled?: boolean
   onConflict?: (message: string) => void
-  onSent?: () => void
+  /** Called once the send is confirmed with exactly the materials that
+   *  went out; the host consumes only those. The read-only recheck calls
+   *  it with no argument — nothing is consumed by a read. */
+  onSent?: (sent?: { files: File[]; refs: Attachment[] }) => void
 }
 
 export function TicketNote({ target, waitId, scopeLabel, files = [], refs = [], disabled, onConflict, onSent }: TicketNoteProps) {
@@ -111,7 +114,9 @@ export function TicketNote({ target, waitId, scopeLabel, files = [], refs = [], 
       intent.current = null
       setText('')
       setUnknown(false)
-      onSent?.()
+      // Confirmed: the host consumes exactly what this send carried, so
+      // the next note never re-attaches an already-delivered material.
+      onSent?.({ files: sendFiles, refs: sendRefs })
     } catch (err) {
       const conflict = conflictMessage(err)
       if (conflict) {
