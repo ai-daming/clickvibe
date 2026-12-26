@@ -830,6 +830,21 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 type requestReceipt struct {
 	Digest string
 	Issue  p.Issue
+	// TemporaryIgnore marks a create that carried the temporary
+	// clickvibe:ignore label from the moment of creation (#951). The
+	// digest of such a request is bound to the temporary intent as well,
+	// so the same request ID can never be replayed as an ordinary create
+	// or the reverse. Legacy receipts leave it empty and keep their
+	// ordinary semantics.
+	TemporaryIgnore bool `json:"temporaryIgnore,omitempty"`
+	// RemovePending is persisted before a removal mutates anything, so a
+	// crash mid-removal reconciles read-only on recovery instead of ever
+	// repeating an uncertain deletion over a possible manual decision.
+	RemovePending bool `json:"removePending,omitempty"`
+	// IgnoreRemoved records a removal whose readback confirmed the label
+	// absent; later calls report the current state instead of removing
+	// again.
+	IgnoreRemoved bool `json:"ignoreRemoved,omitempty"`
 }
 
 func (s *Server) Create(ctx context.Context, name, title, body, id string) (p.Issue, error) {
