@@ -810,8 +810,15 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 		if e != nil {
 			return nil, e
 		}
+		// #974 display annotation on the shared payload: the read stays
+		// complete for every consumer — Workspace shares it with TodoPage and
+		// the conversation todos, OpsOverview and the dependency graph read
+		// the same rows — and only the project issue list drops rows the
+		// project's own verified enrollment boundary excludes.
+		at := s.pl(n).displayBoundary()
 		for _, i := range issues {
 			it, d, l := s.liveItemWithLease(ctx, n, i, records[decisionRef(i.ID)])
+			it.PreEnrollment = historical(i, at)
 			items = append(items, it)
 			rows = append(rows, itemRuntimeRow{project: n, issue: i.ID, d: d, l: l})
 		}
