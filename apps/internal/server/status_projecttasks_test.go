@@ -422,11 +422,222 @@ func TestStatusProjectTasksListRepeatDedupe(t *testing.T) {
 	assertTasksRow(t, v, "zeta", 0, 7)
 }
 
-// TestStatusProjectTasksDependencyActual pins the actual dependency
-// semantics rather than a second resolver: a declared dependency presents
-// as available (with its references shown) until a claim evaluates it and
-// arms the wait note, after which the same existing projection reads
-// blocked and drops out of the queued count on the next refresh.
+// blockerHost adds a native Blockers read on top of the fixture, standing
+// in for a platform host that reports open blockers itself.
+type blockerHost struct {
+	*fixture
+	open map[string][]string
+	fail atomic.Bool
+}
+
+func (h *blockerHost) Blockers(_ context.Context, id string) ([]string, error) {
+	if h.fail.Load() {
+		return nil, errors.New("blockers lost: ghp_blockfailed")
+	}
+	return h.open[id], nil
+}
+
+// depGetFailHost fails Get for one chosen dependency identity so the
+// eligibility read can genuinely fail and recover on demand.
+type depGetFailHost struct {
+	*fixture
+	failID string
+	fail   atomic.Bool
+}
+
+func (h *depGetFailHost) Get(ctx context.Context, id string) (p.Issue, error) {
+	if h.fail.Load() && id == h.failID {
+		return p.Issue{}, errors.New("dep lost: ghp_depfailed")
+	}
+	return h.fixture.Get(ctx, id)
+}
+
+// TestStatusProjectTasksDependencyConfirmedOpen pins the #982 non-goal
+// before any claim: a declared dependency on a confirmed open issue is
+// already waiting on it, so it never counts as 排队待领取 — and once the
+// prerequisite closes the same issue counts again. Claim and Items are
+// untouched; the queued column reuses Claim's own read-only checks.
+func TestStatusProjectTasksDependencyConfirmedOpen(t *testing.T) {
+	t.Parallel()
+	_, _, h, fd, fg, _ := tasksServer(t, func(ids ...string) []p.Issue {
+		out := make([]p.Issue, 0, len(ids))
+		for _, id := range ids {
+			out = append(out, p.Issue{ID: id, Title: "work", Body: "goal"})
+		}
+		return out
+	})
+	// d1 declares a cross-project dependency on gamma's z1 so the closed
+	// prerequisite below is discriminating: demo's count moves by exactly
+	// d1, gamma's by exactly g1.
+	fd.mu.Lock()
+	for i := range fd.issues {
+		if fd.issues[i].ID == "d1" {
+			fd.issues[i].Dependencies = []string{"gamma#z1"}
+		}
+	}
+	fd.mu.Unlock()
+
+	// g1 is listed open: d1 waits on it and drops out of the queued column.
+	_, v := tasksGet(h, "?project_tasks=1")
+	assertTasksRow(t, v, "demo", 0, 18)
+	assertTasksRow(t, v, "gamma", 0, 1)
+
+	// The prerequisite closes: d1 is claimable and counts again (+1),
+	// while the closed z1 leaves gamma's queued count (−1).
+	fg.mu.Lock()
+	for i := range fg.issues {
+		if fg.issues[i].ID == "z1" {
+			fg.issues[i].Closed = true
+		}
+	}
+	fg.mu.Unlock()
+	_, v = tasksGet(h, "?project_tasks=1")
+	assertTasksRow(t, v, "demo", 0, 19)
+	assertTasksRow(t, v, "gamma", 0, 0)
+}
+
+// TestStatusProjectTasksNativeBlocker pins the native side of the same
+// rule: a host-reported open blocker excludes the issue from the queued
+// count, while a genuinely unreadable blocker read makes the project's
+// available count unknown (omitted, bounded redacted diagnostic, no fake
+// zero) and recovers to the current number once the read works.
+func TestStatusProjectTasksNativeBlocker(t *testing.T) {
+	t.Parallel()
+	s, _, h, fd, _, _ := tasksServer(t, func(ids ...string) []p.Issue {
+		out := make([]p.Issue, 0, len(ids))
+		for _, id := range ids {
+			out = append(out, p.Issue{ID: id, Title: "work", Body: "goal"})
+		}
+		return out
+	})
+	fb := &blockerHost{fixture: fd, open: map[string][]string{"d3": {"#d4"}}}
+	s.hosts["demo"] = fb
+
+	_, v := tasksGet(h, "?project_tasks=1")
+	assertTasksRow(t, v, "demo", 0, 18)
+	assertTasksRow(t, v, "gamma", 0, 1)
+
+	// The native blocker read itself fails: unknown, not zero, scoped.
+	fb.fail.Store(true)
+	w, v := tasksGet(h, "?project_tasks=1")
+	assertTasksRow(t, v, "gamma", 0, 1)
+	var demoRow *projectTaskSummaryView
+	for i, row := range derefTasks(v.ProjectTasks) {
+		if row.Project == "demo" {
+			demoRow = &derefTasks(v.ProjectTasks)[i]
+		}
+	}
+	if demoRow == nil || demoRow.Available != nil || demoRow.AvailableError == nil {
+		t.Fatalf("an unreadable eligibility must omit the count with a diagnostic: %+v", demoRow)
+	}
+	if !strings.Contains(*demoRow.AvailableError, "[redacted]") || strings.Contains(*demoRow.AvailableError, "\n") {
+		t.Fatalf("the diagnostic must be one bounded redacted line: %q", *demoRow.AvailableError)
+	}
+	if strings.Contains(w.Body.String(), "ghp_blockfailed") {
+		t.Fatalf("the raw cause must never reach the wire: %s", w.Body.String())
+	}
+
+	// Recovery shows the current number again.
+	fb.fail.Store(false)
+	w, v = tasksGet(h, "?project_tasks=1")
+	assertTasksRow(t, v, "demo", 0, 18)
+	if strings.Contains(w.Body.String(), "available_error") {
+		t.Fatalf("a recovered read must drop the diagnostic")
+	}
+}
+
+// TestStatusProjectTasksDependencyReadFailureRecovers pins the failure
+// path of the eligibility reuse: a declared dependency whose Get read
+// fails leaves the project's queued count genuinely unknown — omitted
+// with the bounded diagnostic, other projects untouched — and the count
+// returns with its confirmed value once the read recovers.
+func TestStatusProjectTasksDependencyReadFailureRecovers(t *testing.T) {
+	t.Parallel()
+	s, _, h, fd, fgamma, _ := tasksServer(t, func(ids ...string) []p.Issue {
+		out := make([]p.Issue, 0, len(ids))
+		for _, id := range ids {
+			out = append(out, p.Issue{ID: id, Title: "work", Body: "goal"})
+		}
+		return out
+	})
+	// A same-project open dependency is already confirmed by the list
+	// facts (no Get), so the genuinely unreadable read must be a
+	// cross-project one: d1 depends on gamma's z1, whose Get fails.
+	fd.mu.Lock()
+	for i := range fd.issues {
+		if fd.issues[i].ID == "d1" {
+			fd.issues[i].Dependencies = []string{"gamma#z1"}
+		}
+	}
+	fd.mu.Unlock()
+	fz := &depGetFailHost{fixture: fgamma, failID: "z1"}
+	s.hosts["gamma"] = fz
+
+	fz.fail.Store(true)
+	w, v := tasksGet(h, "?project_tasks=1")
+	assertTasksRow(t, v, "zeta", 0, 7)
+	var demoRow *projectTaskSummaryView
+	for i, row := range derefTasks(v.ProjectTasks) {
+		if row.Project == "demo" {
+			demoRow = &derefTasks(v.ProjectTasks)[i]
+		}
+	}
+	if demoRow == nil || demoRow.Available != nil || demoRow.AvailableError == nil {
+		t.Fatalf("an unreadable dependency must omit the count with a diagnostic: %+v", demoRow)
+	}
+	if strings.Contains(w.Body.String(), "ghp_depfailed") {
+		t.Fatalf("the raw cause must never reach the wire: %s", w.Body.String())
+	}
+
+	fz.fail.Store(false)
+	w, v = tasksGet(h, "?project_tasks=1")
+	assertTasksRow(t, v, "demo", 0, 18)
+	assertTasksRow(t, v, "gamma", 0, 1)
+	if strings.Contains(w.Body.String(), "available_error") {
+		t.Fatalf("a recovered read must drop the diagnostic")
+	}
+}
+
+// TestStatusProjectTasksExpiryDuringList advances the fake clock during
+// the overview's slow host List, past a live lease's Until — the Until
+// itself stays untouched. The lease must be expired at the lease snapshot
+// (taken at the snapshot instant, not at a pre-read clock): it leaves the
+// Teams and the running count and the issue returns to available on the
+// same refresh.
+func TestStatusProjectTasksExpiryDuringList(t *testing.T) {
+	t.Parallel()
+	s, clock, h, fd, _, _ := tasksServer(t, func(ids ...string) []p.Issue {
+		out := make([]p.Issue, 0, len(ids))
+		for _, id := range ids {
+			out = append(out, p.Issue{ID: id, Title: "work", Body: "goal"})
+		}
+		return out
+	})
+	until := clock.Now().Add(30 * time.Second)
+	addLease(s, clock, "cexp", "demo", "d1", until)
+	s.hosts["demo"] = &hookListHost{fixture: fd, during: func() {
+		clock.Add(time.Minute) // the lease naturally expires mid-read; Until unchanged
+	}}
+
+	_, v := tasksGet(h, "?project_tasks=1")
+	assertTasksRow(t, v, "demo", 0, 19)
+	if len(v.Teams) != 0 {
+		t.Fatalf("a lease expired during the read must not stay visible: %+v", v.Teams)
+	}
+	// The next refresh without further mutation is stable.
+	_, v = tasksGet(h, "?project_tasks=1")
+	assertTasksRow(t, v, "demo", 0, 19)
+	if len(v.Teams) != 0 {
+		t.Fatalf("the expiry must stay stable on refresh: %+v", v.Teams)
+	}
+}
+
+// TestStatusProjectTasksDependencyActual pins the convergence of the two
+// mechanisms rather than a second resolver: a declared dependency on a
+// confirmed open issue is excluded by the read-only eligibility reuse
+// before any claim, and once a claim attempt arms the blocked wait note
+// the same existing projection reads blocked too — both agree on the same
+// number, no double counting, no change to Claim or Items semantics.
 func TestStatusProjectTasksDependencyActual(t *testing.T) {
 	t.Parallel()
 	s, _, h, fd, _, _ := tasksServer(t, func(ids ...string) []p.Issue {
@@ -436,7 +647,8 @@ func TestStatusProjectTasksDependencyActual(t *testing.T) {
 		}
 		return out
 	})
-	// d1 declares a dependency on d2; both are otherwise plain.
+	// d1 declares a dependency on d2; d2 is listed open, so the confirmed
+	// dependency already excludes d1 before any claim evaluated it.
 	fd.mu.Lock()
 	for i := range fd.issues {
 		if fd.issues[i].ID == "d1" {
@@ -446,11 +658,12 @@ func TestStatusProjectTasksDependencyActual(t *testing.T) {
 	fd.mu.Unlock()
 
 	_, v := tasksGet(h, "?project_tasks=1")
-	assertTasksRow(t, v, "demo", 0, 19)
+	assertTasksRow(t, v, "demo", 0, 18)
 
 	// The smallest real evaluation: Claim's own dependency check arms the
 	// wait note via setBlockedWait; simulate the note a rejected claim
-	// leaves behind, using the existing helper (no second resolver).
+	// leaves behind, using the existing helper (no second resolver). The
+	// armed wait reads blocked through the same projection: still 18.
 	s.setBlockedWait(s.projects["demo"], "d1", "等待依赖 demo#d2", []string{"demo#d2"})
 	_, v = tasksGet(h, "?project_tasks=1")
 	assertTasksRow(t, v, "demo", 0, 18)

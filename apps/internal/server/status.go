@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"sort"
@@ -182,8 +183,9 @@ type statusView struct {
 // projectTaskSummaryView is one configured project's row of the Runner 与
 // Team per-project task overview. Running counts active teams of the
 // project; available counts queued issues waiting to be claimed. A
-// per-project availability read failure omits available and adds a
-// bounded, redacted diagnostic instead of presenting an unknown count as 0.
+// failed read or a genuinely unreadable eligibility check omits available
+// and adds a bounded, redacted diagnostic instead of presenting an unknown
+// count as 0.
 type projectTaskSummaryView struct {
 	Project        string  `json:"project"`
 	Running        int     `json:"running"`
@@ -223,8 +225,12 @@ func issueTitle(title string) string {
 	return p.Diagnostic(title)
 }
 
-// visibleLeases copies the visible active leases once, under one lock
-// pass. The predicate matches the long-standing visible-Team rule exactly:
+// visibleLeases copies the visible active leases once, taking the snapshot
+// instant inside the lock: the freshness predicate and the TTL the Teams
+// render from share that one instant, so a lease that naturally expires
+// during the overview's slow reads is already gone when the snapshot is
+// taken and a mid-read claim is not measured against a pre-read clock.
+// The predicate matches the long-standing visible-Team rule exactly:
 // only an expired lease is skipped, never cleaned up, announced or removed
 // — a released lease inside its window stays visible until it expires, as
 // before. Every visible lease is kept — the Team list shows each lease as
@@ -234,9 +240,10 @@ func issueTitle(title string) string {
 // and the available projection (#982), so a claim, release or expiry that
 // lands mid-read moves the issue into exactly one column on the same
 // refresh instead of both or neither.
-func (s *Server) visibleLeases(now time.Time) []lease {
+func (s *Server) visibleLeases() ([]lease, time.Time) {
 	s.leases.Lock()
 	defer s.leases.Unlock()
+	now := s.now()
 	snap := make([]lease, 0, len(s.active))
 	for _, l := range s.active {
 		if !now.Before(l.Until) {
@@ -244,7 +251,7 @@ func (s *Server) visibleLeases(now time.Time) []lease {
 		}
 		snap = append(snap, *l)
 	}
-	return snap
+	return snap, now
 }
 
 // snapLease looks one project+issue up in a captured snapshot; with a
@@ -298,8 +305,9 @@ func teamsAndRunning(now time.Time, snap []lease) ([]teamView, map[string]int) {
 
 // activeTeams snapshots the live leases for callers that need only the
 // Team projection.
-func (s *Server) activeTeams(now time.Time) []teamView {
-	teams, _ := teamsAndRunning(now, s.visibleLeases(now))
+func (s *Server) activeTeams() []teamView {
+	snap, now := s.visibleLeases()
+	teams, _ := teamsAndRunning(now, snap)
 	return teams
 }
 
@@ -473,20 +481,54 @@ func (s *Server) prefetchAvailability(ctx context.Context) map[string]prefetchAv
 // issue counts at most once. The same display projection as Items, so a
 // claimed, held, waiting or closed issue never counts and the counting
 // rules stay one concept instead of a second copy of the state machine.
-func (s *Server) availableIssueCount(name string, issues []p.Issue, records map[string]decision, snap []lease) int {
+func (s *Server) availableIssueCount(ctx context.Context, name string, issues []p.Issue, records map[string]decision, snap []lease) (int, error) {
 	count := 0
 	seen := map[string]bool{}
+	// The same-project open set comes from the list facts Claim itself
+	// builds its open set from: a listed open same-project dependency
+	// rules the row out without any read; absence never proves closure,
+	// so a cross-project dependency still gets its real read below.
+	open := make(map[string]bool, len(issues))
+	for _, i := range issues {
+		if !i.Closed {
+			open[i.ID] = true
+		}
+	}
+	pr := s.projects[name]
 	for _, i := range issues {
 		if seen[i.ID] {
 			continue
 		}
 		seen[i.ID] = true
 		it := s.displayItemFor(name, i, records[decisionRef(i.ID)], snapLease(snap, name, i.ID))
-		if it.Status == "available" {
-			count++
+		if it.Status != "available" {
+			continue
 		}
+		// Issue #982 non-goal: an issue with a confirmed open dependency is
+		// already waiting on it, before any claim has ever evaluated it, so
+		// it never counts as 排队待领取. Claim's own read-only eligibility
+		// checks are reused — one concept, no second resolver, no change to
+		// Claim or Items semantics. A confirmed blocker (native or declared)
+		// excludes just that issue; a genuinely unreadable eligibility
+		// (failed blocker or dependency read) is not a zero or an exclusion:
+		// it makes the whole project's available count unknown, reported by
+		// the caller's bounded diagnostic. Every host read rides the same
+		// bounded snapshot context as the List itself.
+		if err := s.checkBlockers(ctx, pr, i); err != nil {
+			if errors.Is(err, errBlocked) {
+				continue
+			}
+			return 0, fmt.Errorf(" eligibility(%s): %w", issueRef(i.ID), err)
+		}
+		if err := s.checkDependencies(ctx, pr, dependencies(i), open); err != nil {
+			if errors.Is(err, errBlocked) {
+				continue
+			}
+			return 0, fmt.Errorf(" eligibility(%s): %w", issueRef(i.ID), err)
+		}
+		count++
 	}
-	return count
+	return count, nil
 }
 
 // projectTaskSummaries builds one row per configured project of the Runner
@@ -495,15 +537,17 @@ func (s *Server) availableIssueCount(name string, issues []p.Issue, records map[
 // existing available semantics. A zero is an explicit zero on the wire; a
 // failed availability read omits the count and adds a bounded, redacted
 // diagnostic instead of presenting an unknown count as 0.
-func (s *Server) projectTaskSummaries(prefetched map[string]prefetchAvailable, snap []lease, running map[string]int) []projectTaskSummaryView {
+func (s *Server) projectTaskSummaries(ctx context.Context, prefetched map[string]prefetchAvailable, snap []lease, running map[string]int) []projectTaskSummaryView {
 	out := make([]projectTaskSummaryView, 0, len(s.projects))
 	for _, name := range s.Projects() {
 		v := projectTaskSummaryView{Project: name, Running: running[name]}
 		if read := prefetched[name]; read.err != nil {
 			reason := p.Diagnostic("待领取统计读取失败：" + read.err.Error())
 			v.AvailableError = &reason
+		} else if n, err := s.availableIssueCount(ctx, name, read.issues, read.records, snap); err != nil {
+			reason := p.Diagnostic("待领取统计读取失败：" + err.Error())
+			v.AvailableError = &reason
 		} else {
-			n := s.availableIssueCount(name, read.issues, read.records, snap)
 			v.Available = &n
 		}
 		out = append(out, v)
@@ -534,14 +578,17 @@ func (s *Server) statusSnapshot(ctx context.Context, desk http.Handler, projectT
 	}
 	// One authoritative in-memory issue identity snapshot, taken after the
 	// slow project/host reads: the Team list, the running counts and the
-	// available projection all render from this same capture, so a
-	// concurrent claim, release or expiry cannot put an issue in both
-	// columns or drop it from both on the same refresh.
-	snap := s.visibleLeases(now)
-	teams, running := teamsAndRunning(now, snap)
+	// available projection all render from this same capture, and the
+	// capture instant is taken at the snapshot itself, so a lease that
+	// naturally expired during the reads is gone and a mid-read claim is
+	// not measured against the pre-read clock — a concurrent claim,
+	// release or expiry cannot put an issue in both columns or drop it
+	// from both on the same refresh.
+	snap, snapNow := s.visibleLeases()
+	teams, running := teamsAndRunning(snapNow, snap)
 	v.Teams = teams
 	if projectTasks {
-		sums := s.projectTaskSummaries(prefetched, snap, running)
+		sums := s.projectTaskSummaries(ctx, prefetched, snap, running)
 		v.ProjectTasks = &sums
 	}
 	return v
