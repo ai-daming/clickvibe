@@ -68,19 +68,43 @@ case "$prompt" in
     else
       record=$(call cv_issues '{}')
     fi
-    # Every claim below is derived from the round's actual tool output:
-    # the record is echoed verbatim, the merge state is read off it,
-    # and anything the round's tools cannot back is stated as a
-    # concrete unknown (default model) or explicitly absent (deployment).
+    # Every claim below is derived from the exact projection fields of the
+    # echoed record: merge from the PR merged=true field, testing from the
+    # actually-executed check lines in the delivery evidence, default and
+    # actual model separately from their named evidence gaps, deployment
+    # from its always-present gap. Nothing is claimed that the record does
+    # not carry.
     echo "工单记录：$record"
-    if printf '%s' "$record" | grep -q '已完成\\|已合并\\|merged'; then
-      echo "合并：记录中的候选已合并，工单已完成。"
+    if printf '%s' "$record" | grep -q 'merged=true'; then
+      comp=$(printf '%s' "$record" | grep -o 'Completion: [^\\n"]*' | head -1)
+      echo "合并：PR 字段 merged=true。${comp}"
     else
-      echo "合并：记录只显示工单已关闭，合并状态未能核实。"
+      echo "合并：记录未见 merged=true 字段，合并状态未能核实。"
     fi
-    echo "测试：候选经独立审查批准后合并，非未经审查直接上线。"
-    echo "上线：本轮授权工具没有任何部署或上线记录，未观测到上线证据。"
-    echo "模型：默认模型无法从本轮工具核实；本次回答实际由确定性测试替身脚本生成，与默认模型不同。";;
+    checks=$(printf '%s' "$record" | grep -o 'check [0-9]* passed ([^)"]*)' | tr '\n' '；')
+    if [ -n "$checks" ]; then
+      echo "测试：交付证据中已执行的检查：${checks}。"
+    else
+      echo "测试：交付证据未见已执行的检查记录，Configured checks 仅是配置数量。"
+    fi
+    if printf '%s' "$record" | grep -q 'config.default_model'; then
+      echo "模型（默认）：记录将 config.default_model 列为证据缺口，默认模型无据可查。"
+    else
+      echo "模型（默认）：记录未携带默认模型信息，无法核实。"
+    fi
+    model_use=$(printf '%s' "$record" | grep -o 'source=[a-z-]*[^\\n"]*' | head -2 | tr '\n' '；')
+    if [ -n "$model_use" ]; then
+      echo "模型（实际）：记录的实际模型行：${model_use}。"
+    elif printf '%s' "$record" | grep -q 'runtime.model'; then
+      echo "模型（实际）：记录将 runtime.model 列为证据缺口，实际执行模型无据可查。"
+    else
+      echo "模型（实际）：记录未携带实际模型信息，无法核实。"
+    fi
+    if printf '%s' "$record" | grep -q 'deployment'; then
+      echo "上线：记录将 deployment 列为证据缺口，无上线记录可查。"
+    else
+      echo "上线：记录未观测到上线证据。"
+    fi;;
   *刚才问了什么*)
     asked=$(printf '%s\n' "$prompt" | grep '产品完成度怎么样' | head -1)
     echo "你刚才问过：${asked#> }"
@@ -209,6 +233,11 @@ func q952Talk(t *testing.T, consoleURL, convID, project, text string) (int, stri
 
 func TestPostMergeWebQuestions952ThroughProductionPaths(t *testing.T) {
 	pr := repo(t)
+	// A second existing real Runner check carrying a harmless stable
+	// marker: its evidence line ("check 1 passed (... echo
+	// q952-check-marker)") is the real check record the testing answer
+	// must cite, not a hardcoded claim.
+	pr.Checks = append(pr.Checks, []string{"sh", "-c", "echo q952-check-marker"})
 	hostRoot, archive, dataDir := t.TempDir(), t.TempDir(), t.TempDir()
 	modelDir := filepath.Join(t.TempDir(), "bin")
 	if err := os.MkdirAll(modelDir, 0700); err != nil {
@@ -281,16 +310,33 @@ func TestPostMergeWebQuestions952ThroughProductionPaths(t *testing.T) {
 	if head := merged.PR.Head; head != "" && !strings.Contains(q1.Reply, head) {
 		t.Fatalf("question1 answer does not cite the actual candidate head %s: %s", head, q1.Reply)
 	}
-	if !strings.Contains(q1.Reply, "已完成") && !strings.Contains(q1.Reply, "已合并") && !strings.Contains(q1.Reply, "merged") {
-		t.Fatalf("question1 answer does not distinguish the merged state: %s", q1.Reply)
+	// Exact merge field: the PR projection's merged=true field — never a
+	// generic substring that matches 'merged' anywhere — plus the exact
+	// completion wording the projection emits for closed+merged.
+	if !strings.Contains(q1.Reply, "merged=true") {
+		t.Fatalf("question1 answer does not carry the exact merged=true field: %s", q1.Reply)
 	}
-	// The testing and model sub-questions must both be covered, and the
-	// model answer must distinguish the default model from the actual one.
-	if !strings.Contains(q1.Reply, "测试") || !strings.Contains(q1.Reply, "模型") {
-		t.Fatalf("question1 answer does not cover testing and model: %s", q1.Reply)
+	if !strings.Contains(q1.Reply, "已完成（PR 已合并且工单已关闭）") {
+		t.Fatalf("question1 answer does not carry the exact closed+merged completion line: %s", q1.Reply)
 	}
-	if !strings.Contains(q1.Reply, "默认模型") || !strings.Contains(q1.Reply, "实际") {
-		t.Fatalf("question1 answer does not distinguish default vs actual model: %s", q1.Reply)
+	// The testing answer must come from the real check record, not a
+	// hardcoded review claim: the marker check's evidence line is the
+	// verifiable basis.
+	if !strings.Contains(q1.Reply, "q952-check-marker") {
+		t.Fatalf("question1 answer does not cite the real marker check record: %s", q1.Reply)
+	}
+	// Default and actual model asserted separately from payload facts.
+	// Neither has an observed source in this delivery (deterministic Team
+	// CLIs report no usage; no model config tool exists), so the payload
+	// names both gaps exactly, and deployment is explicitly absent.
+	if !strings.Contains(q1.Reply, "config.default_model") {
+		t.Fatalf("question1 answer does not name the default-model gap config.default_model: %s", q1.Reply)
+	}
+	if !strings.Contains(q1.Reply, "runtime.model") {
+		t.Fatalf("question1 answer does not name the actual-model gap runtime.model: %s", q1.Reply)
+	}
+	if !strings.Contains(q1.Reply, "deployment") {
+		t.Fatalf("question1 answer does not name the deployment evidence gap: %s", q1.Reply)
 	}
 
 	// Post-merge question 2: the follow-up must be answered from the real
