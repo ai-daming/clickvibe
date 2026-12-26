@@ -282,38 +282,74 @@ export function openPriority(it: Item): number {
   }
 }
 
-/** The issue's creation instant in ms, or null when missing or
- *  unparseable — never a fallback to the number, first start or an
- *  update time (issue #959 contract). */
-function createdAtMs(it: Item): number | null {
+/** The issue's creation instant at full protocol precision, or null when
+ *  missing or unparseable — never a fallback to the number, first start or
+ *  an update time (issue #959 contract). RFC3339 fractional digits beyond
+ *  whole milliseconds are kept as a digit string: Date.parse alone collapses
+ *  distinct Go RFC3339Nano instants such as .123000001Z and .123000002Z. */
+interface CreatedKey {
+  /** Whole seconds since the epoch (ms resolution from Date.parse). */
+  sec: number
+  /** Sub-second digits with trailing zeros trimmed; '' when none. */
+  frac: string
+}
+
+const RFC3339_RE = /^(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2})(\.\d+)?([Zz]|[+-]\d{2}:\d{2})?$/
+
+function createdAtKey(it: Item): CreatedKey | null {
   const raw = it.issue?.created_at
   if (typeof raw !== 'string' || raw === '') return null
+  const m = RFC3339_RE.exec(raw)
+  if (m) {
+    // The UTC producers (internal/host/github/github.go,
+    // internal/host/local.go) always emit a trailing Z; a missing zone is
+    // read as UTC so a naive RFC3339 body still compares deterministically.
+    const sec = Date.parse(m[1] + (m[3] ?? 'Z'))
+    if (!Number.isFinite(sec)) return null
+    return { sec, frac: (m[2] ?? '').slice(1).replace(/0+$/, '') }
+  }
+  // Documented fallback for other parseable formats (e.g. date-only):
+  // whole-millisecond resolution, no sub-second digits.
   const t = Date.parse(raw)
-  return Number.isFinite(t) ? t : null
+  return Number.isFinite(t) ? { sec: t, frac: '' } : null
+}
+
+/** Newest first. Sub-second digits compare numerically by zero-padding to
+ *  the longer length; equal instants written with different digit counts
+ *  (.123Z vs .123000Z) compare equal. */
+function compareCreatedDesc(a: CreatedKey, b: CreatedKey): number {
+  if (a.sec !== b.sec) return b.sec - a.sec
+  const width = Math.max(a.frac.length, b.frac.length)
+  const fa = a.frac.padEnd(width, '0')
+  const fb = b.frac.padEnd(width, '0')
+  return fa === fb ? 0 : fa < fb ? 1 : -1
 }
 
 /** Shared stable open-list order (#959): priority buckets first, then a
  *  total order within each bucket — items with a parseable created_at sort
- *  newest first; items with a missing or unparseable time always come after
+ *  newest first at the protocol's full fractional precision (Go RFC3339Nano
+ *  digits — a plain Date.parse would collapse .123000001Z and .123000002Z);
+ *  items with a missing or unparseable time always come after
  *  all valid times in the same bucket and keep the caller's input order
  *  among themselves (a consistent, transitive comparison: the previous
  *  "fall back to input order whenever either side lacks a time" variant was
- *  non-transitive and could leave [older, missing, newer] unchanged). The
- *  timestamps are ISO/RFC3339 as emitted by the Go protocol's time.Time;
- *  the browser resolves them to whole milliseconds, so distinct real
- *  creation instants at least 1 ms apart are always honored, and sub-ms
- *  ties plus bucket-equal rows keep the caller's input order, so the same
- *  input always renders the same sequence. Pure: returns a new array,
- *  never mutates the source. */
+ *  non-transitive and could leave [older, missing, newer] unchanged). Equal
+ *  instants — including the same moment written with different fractional
+ *  digit counts — and bucket-equal rows keep the caller's input order, so
+ *  the same input always renders the same sequence. Pure: returns a new
+ *  array, never mutates the source. */
 export function sortOpenItems(items: Item[]): Item[] {
   return items
     .map((it, index) => ({ it, index }))
     .sort((a, b) => {
       const byPriority = openPriority(a.it) - openPriority(b.it)
       if (byPriority !== 0) return byPriority
-      const ta = createdAtMs(a.it)
-      const tb = createdAtMs(b.it)
-      if (ta !== null && tb !== null && ta !== tb) return tb - ta
+      const ta = createdAtKey(a.it)
+      const tb = createdAtKey(b.it)
+      if (ta !== null && tb !== null) {
+        const byTime = compareCreatedDesc(ta, tb)
+        if (byTime !== 0) return byTime
+      }
       if (ta === null !== (tb === null)) return ta === null ? 1 : -1
       return a.index - b.index
     })

@@ -108,6 +108,34 @@ describe('sortOpenItems (#959 model)', () => {
     expect(sortOpenItems([early, late]).map((it) => it.issue.id)).toEqual(['2', '1'])
   })
 
+  it('honors distinct creation instants below one millisecond (RFC3339Nano digits)', () => {
+    // Regression for the reproduced Date.parse defect: the whole-ms epoch
+    // collapses .123000001Z and .123000002Z, so the fractional digits must
+    // be compared beyond Date.parse resolution. Newest instant first.
+    const early = item('demo', '1', 'running', '2025-01-01T00:00:00.123000001Z')
+    const late = item('demo', '2', 'running', '2025-01-01T00:00:00.123000002Z')
+    expect(sortOpenItems([early, late]).map((it) => it.issue.id)).toEqual(['2', '1'])
+    // Stable under reversal of the input positions.
+    expect(sortOpenItems([late, early]).map((it) => it.issue.id)).toEqual(['2', '1'])
+  })
+
+  it('keeps input order for the same instant written with different fractional digits', () => {
+    // .123Z and .123000Z are the same moment (Go RFC3339Nano trims trailing
+    // zeros): equal instants keep the caller's input order, both directions.
+    const a = item('demo', 'a', 'running', '2025-01-01T00:00:00.123Z')
+    const b = item('demo', 'b', 'running', '2025-01-01T00:00:00.123000Z')
+    expect(sortOpenItems([a, b]).map((it) => it.issue.id)).toEqual(['a', 'b'])
+    expect(sortOpenItems([b, a]).map((it) => it.issue.id)).toEqual(['b', 'a'])
+  })
+
+  it('shares one tier for 等待依赖 and 等待 CI, ordered by creation time', () => {
+    // blocked with wait_kind dependency and blocked with wait_kind checks
+    // are the same handling tier (#959): the newer-created CI wait leads.
+    const dep = item('demo', '1', 'blocked', '2025-01-01T00:00:00Z', { wait_kind: 'dependency' })
+    const ci = item('demo', '2', 'blocked', '2025-01-02T00:00:00Z', { wait_kind: 'checks' })
+    expect(sortOpenItems([dep, ci]).map((it) => it.issue.id)).toEqual(['2', '1'])
+  })
+
   it('places an unknown status last and keeps it sortable by creation time', () => {
     const weird = item('demo', 'u', 'teleported', '2025-01-07T00:00:00Z')
     expect(sortOpenItems([weird, ...mixed]).map((it) => it.issue.id)).toEqual([
@@ -157,16 +185,19 @@ describe('project 工单列表 order (#959)', () => {
     await user.selectOptions(screen.getByLabelText('状态筛选'), '')
   })
 
-  it('re-sorts after a refresh delivers a new status and keeps rows on a failed refresh', async () => {
-    const { container, rerender } = renderList([demo[0], demo[3]])
-    expect(renderedIds(container)).toEqual(['demo-4', 'demo-1'])
-    // Refresh: the running item became approval — it must move to the top.
-    const approval = item('demo', '4', 'approval', '2025-01-04T00:00:00Z')
+  it('re-sorts after a refresh moves a running item in and out of 待回复, and keeps rows on a failed refresh', async () => {
+    // Start: both running — the newer-created peer (01-05) leads demo-4.
+    const peer = item('demo', '5', 'running', '2025-01-05T00:00:00Z')
+    const { container, rerender } = renderList([demo[3], peer])
+    expect(renderedIds(container)).toEqual(['demo-5', 'demo-4'])
+    // Refresh: the running item gains a live question_id — it becomes 待回复
+    // (tier 0) and, being newer, visibly overtakes the running peer.
+    const questioned = item('demo', '4', 'running', '2025-01-04T00:00:00Z', { question_id: 'q1' })
     rerender(
       <ProjectPage
         page="list"
         scope={scopeOf()}
-        items={[demo[0], approval]}
+        items={[questioned, peer]}
         error={null}
         stale={false}
         loading={false}
@@ -174,13 +205,29 @@ describe('project 工单列表 order (#959)', () => {
         openIssue={vi.fn()}
       />,
     )
-    expect(renderedIds(container)).toEqual(['demo-4', 'demo-1'])
+    expect(renderedIds(container)).toEqual(['demo-4', 'demo-5'])
+    // Refresh again: the question is answered, the item falls back to 进行中
+    // behind the newer-created running peer.
+    const answered = item('demo', '4', 'running', '2025-01-04T00:00:00Z')
+    rerender(
+      <ProjectPage
+        page="list"
+        scope={scopeOf()}
+        items={[answered, peer]}
+        error={null}
+        stale={false}
+        loading={false}
+        refresh={() => {}}
+        openIssue={vi.fn()}
+      />,
+    )
+    expect(renderedIds(container)).toEqual(['demo-5', 'demo-4'])
     // Refresh failure: stale rows stay, with the failure reason visible.
     rerender(
       <ProjectPage
         page="list"
         scope={scopeOf()}
-        items={[demo[0], approval]}
+        items={[answered, peer]}
         error="网络中断"
         stale
         loading={false}
@@ -188,7 +235,7 @@ describe('project 工单列表 order (#959)', () => {
         openIssue={vi.fn()}
       />,
     )
-    expect(renderedIds(container)).toEqual(['demo-4', 'demo-1'])
+    expect(renderedIds(container)).toEqual(['demo-5', 'demo-4'])
     expect(screen.getByRole('alert')).toHaveTextContent('刷新失败，显示的是上次结果：网络中断')
   })
 
@@ -296,5 +343,88 @@ describe('运维 工单总览 order (#959)', () => {
     const alert = await screen.findByRole('alert')
     expect(alert).toHaveTextContent('刷新失败，显示的是上次结果')
     expect(renderedIds(container)).toEqual(['demo-2', 'demo-1'])
+  })
+})
+
+describe('运维 工单总览 identity and refresh order (#959 follow-up)', () => {
+  it('keeps same issue IDs across projects distinct and opens the clicked project', async () => {
+    // Cross-project same ID: 'aaa' and 'zzz' both carry issue 7. The list
+    // ranks by priority, and each click must route to that card's project,
+    // not the first match.
+    const onOpenIssue = vi.fn()
+    const items = [
+      item('aaa', '7', 'paused', '2025-01-02T00:00:00Z'),
+      item('zzz', '7', 'approval', '2025-01-01T00:00:00Z'),
+    ]
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(itemsResponse(items))))
+    const { container } = render(
+      <OpsOverview projects={['aaa', 'zzz']} project="" onProjectChange={vi.fn()} onOpenIssue={onOpenIssue} />,
+    )
+    await within(await screen.findByTestId('ops-item-zzz-7')).findByText('待批准')
+    expect(renderedIds(container)).toEqual(['zzz-7', 'aaa-7'])
+    const user = userEvent.setup()
+    await user.click(screen.getByTestId('ops-item-zzz-7'))
+    expect(onOpenIssue).toHaveBeenCalledWith('zzz', '7')
+    await user.click(screen.getByTestId('ops-item-aaa-7'))
+    expect(onOpenIssue).toHaveBeenCalledWith('aaa', '7')
+  })
+
+  it('keeps the same rule after selecting a project out of the global order', async () => {
+    // Global order ranks zzz approval first; selecting project aaa must
+    // show only aaa's rows, still in the same priority order.
+    const onProjectChange = vi.fn()
+    const items = [
+      item('aaa', '1', 'paused', '2025-01-09T00:00:00Z'),
+      item('zzz', '2', 'approval', '2025-01-05T00:00:00Z'),
+      item('aaa', '3', 'running', '2025-01-06T00:00:00Z'),
+    ]
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(itemsResponse(items))))
+    const { container, rerender } = render(
+      <OpsOverview projects={['aaa', 'zzz']} project="" onProjectChange={onProjectChange} onOpenIssue={vi.fn()} />,
+    )
+    await within(await screen.findByTestId('ops-item-zzz-2')).findByText('待批准')
+    expect(renderedIds(container)).toEqual(['zzz-2', 'aaa-3', 'aaa-1'])
+    const user = userEvent.setup()
+    await user.selectOptions(screen.getByLabelText('项目筛选'), 'aaa')
+    expect(onProjectChange).toHaveBeenCalledWith('aaa')
+    // The parent owns the filter state; it re-renders with the new scope.
+    rerender(
+      <OpsOverview projects={['aaa', 'zzz']} project="aaa" onProjectChange={onProjectChange} onOpenIssue={vi.fn()} />,
+    )
+    await screen.findByTestId('ops-item-aaa-3')
+    expect(renderedIds(container)).toEqual(['aaa-3', 'aaa-1'])
+    await user.selectOptions(screen.getByLabelText('项目筛选'), '')
+    expect(onProjectChange).toHaveBeenCalledWith('')
+  })
+
+  it('reorders through real refresh responses as a running item gains then loses its question', async () => {
+    // Actual /api/items responses: newer-created running r1 leads older
+    // running r2; when r2 gains a live question_id it visibly jumps ahead,
+    // and after the question is answered it drops back behind r1.
+    const r1 = item('demo', '1', 'running', '2025-01-05T00:00:00Z')
+    const r2Plain = item('demo', '2', 'running', '2025-01-04T00:00:00Z')
+    const r2Question = { ...r2Plain, question_id: 'q9' }
+    let calls = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        calls++
+        if (calls === 1) return jsonResponse(itemsResponse([r2Plain, r1]))
+        if (calls === 2) return jsonResponse(itemsResponse([r2Question, r1]))
+        return jsonResponse(itemsResponse([r2Plain, r1]))
+      }),
+    )
+    const { container } = render(
+      <OpsOverview projects={['demo']} project="" onProjectChange={vi.fn()} onOpenIssue={vi.fn()} />,
+    )
+    await within(await screen.findByTestId('ops-item-demo-1')).findByText('进行中')
+    expect(renderedIds(container)).toEqual(['demo-1', 'demo-2'])
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: '刷新' }))
+    expect(await screen.findByTestId('ops-item-demo-2')).toBeInTheDocument()
+    expect(renderedIds(container)).toEqual(['demo-2', 'demo-1'])
+    await user.click(screen.getByRole('button', { name: '刷新' }))
+    expect(renderedIds(container)).toEqual(['demo-1', 'demo-2'])
+    expect(calls).toBe(3)
   })
 })
