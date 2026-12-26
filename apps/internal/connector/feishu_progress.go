@@ -59,6 +59,37 @@ func fsProgressSendKey(root, issue string) string {
 	return "progress-" + root + "/" + issue
 }
 
+// claimProgressSlotFor routes the issue's progress updates onto the card the
+// user actually clicked: when the confirmed「开始开发」callback has patched the
+// start card with the real issue number and the issue's progress slot is
+// still empty, the slot claims the start card's message id. Every later
+// onProgress tick then PATCHes that exact message — the first progress is a
+// patch of the original card, never a second card in the topic — while a
+// second start card in the same topic claims its own issue's slot, so two
+// starts never overwrite each other. External or older issues without a
+// start card keep the existing first-send path. Claiming stays inside the
+// per-issue slot mechanics: a slot already reserved (sentinel or a racing
+// first send) is left untouched, and a failed persist rolls the claim back.
+func (h *feishuHub) claimProgressSlotFor(convID, issue, msgID string) {
+	if convID == "" || issue == "" || msgID == "" {
+		return
+	}
+	h.eng.mu.Lock()
+	c := h.eng.st.st.Convs[convID]
+	if c == nil || c.progressCardIDFor(issue) != "" {
+		h.eng.mu.Unlock()
+		return
+	}
+	c.setProgressCardIDFor(issue, msgID)
+	if err := h.eng.st.save(); err != nil {
+		c.setProgressCardIDFor(issue, "") // nothing was patched yet; a later tick may post fresh
+		h.eng.mu.Unlock()
+		h.logf("intake: feishu 开工卡进展槽位未持久化: %s", errMessage(err, h.secrets))
+		return
+	}
+	h.eng.mu.Unlock()
+}
+
 // onProgress is the frozen OnProgress callback. Different issues may run
 // concurrently; per-issue order is the Server's contract. Each call performs
 // at most one bounded network step: POST the first card, or PATCH the single

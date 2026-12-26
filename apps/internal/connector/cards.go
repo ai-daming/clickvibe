@@ -380,7 +380,13 @@ func (h *feishuHub) cardPayload(item protocol.Item, root string, mentions ...[]s
 		color, title, ph, sub = "green", "等待批准合并", "输入需要返工的补充要求", "提交补充要求返工"
 		primary, primaryLabel = h.sign(item, root, "approve"), "批准当前候选"
 	}
-	line := "#" + item.Issue.ID
+	// The visible header names the trusted project field (the same value
+	// the signed payload carries) next to the issue number, so a multi-issue
+	// group topic can tell two tickets apart without opening the payload.
+	line := item.Project + " #" + item.Issue.ID
+	if item.Project == "" {
+		line = "#" + item.Issue.ID
+	}
 	if item.Status == "approval" {
 		line += " 候选 " + clipRunes(item.PR.Head, 64)
 	}
@@ -393,9 +399,19 @@ func (h *feishuHub) cardPayload(item protocol.Item, root string, mentions ...[]s
 	if item.Status != "running" {
 		elements = append(elements, cardButton("primary_btn", primaryLabel, primary, false))
 	}
+	// Web destinations: the Web Console note stays plain text — the
+	// connector holds no configured Console URL, so no Console link is
+	// invented. The item's own issue URL (the host's issue page) is
+	// re-validated with the shared SafeLink check (same as progress
+	// links) and rendered under an explicit host label; an invalid value
+	// renders no link at all.
 	guide := "若卡片未启用，请到 Web Console 这张工单操作。"
 	if item.Status == "running" {
 		guide = "若卡片未启用，请到 Web Console 这张工单答复。"
+	}
+	if u := protocol.SafeLink(item.Issue.URL); u != "" {
+		elements = append(elements, map[string]any{"tag": "markdown",
+			"content": "[工单页面](" + u + ")"})
 	}
 	elements = append(elements,
 		map[string]any{"tag": "form", "name": fsCardForm, "elements": []any{
@@ -452,13 +468,27 @@ func (h *feishuHub) proposalCard(item protocol.Item, root string, mentions ...[]
 		return cardBind{App: h.cfg.AppID, Project: item.Project, Issue: item.Issue.ID,
 			Root: root, Status: item.Status, Digest: prop.ID, Action: action}.signed(h.cfg.AppSecret)
 	}
+	// Same visible project field as the regular card: the proposal is also
+	// one ticket among several in a busy group topic.
+	title := item.Project + " #" + item.Issue.ID + " 正文修改提案"
+	if item.Project == "" {
+		title = "#" + item.Issue.ID + " 正文修改提案"
+	}
+	// Same destinations as the regular card: the plain Web Console note
+	// stays, and the validated issue URL renders under its explicit host
+	// label only.
+	guide := "若卡片未启用，请到 Web Console 这张工单操作。"
 	elements := []any{
 		map[string]any{"tag": "markdown", "content": strings.Join(md, "\n\n")},
 		// Our card contract: signed buttons go directly into body.elements,
 		// exactly like the delivered actionCard layout.
 		cardButton("adopt_body_btn", "采纳修改", sign("adopt_body"), false),
 		cardButton("reject_body_btn", "拒绝修改", sign("reject_body"), false),
-		map[string]any{"tag": "markdown", "content": "若卡片未启用，请到 Web Console 这张工单操作。"},
+		map[string]any{"tag": "markdown", "content": guide},
+	}
+	if u := protocol.SafeLink(item.Issue.URL); u != "" {
+		elements = append(elements, map[string]any{"tag": "markdown",
+			"content": "[工单页面](" + u + ")"})
 	}
 	if m := mentionMarkup(ids); m != "" {
 		elements = append(elements, map[string]any{"tag": "markdown", "content": m})
@@ -467,7 +497,7 @@ func (h *feishuHub) proposalCard(item protocol.Item, root string, mentions ...[]
 		"schema": "2.0",
 		"config": map[string]any{"update_multi": true},
 		"header": map[string]any{
-			"title":    map[string]any{"tag": "plain_text", "content": "#" + item.Issue.ID + " 正文修改提案"},
+			"title":    map[string]any{"tag": "plain_text", "content": title},
 			"template": "orange",
 		},
 		"body": map[string]any{"elements": elements},
@@ -965,11 +995,14 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 		// not claim the card was updated.
 		if outcome := h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开始开发",
 			body: clipRunes(turn.Reply, 600), color: "green"}); outcome == auditConfirmed {
-			// #954: the start card's ledger ref was pre-issue (fact "start",
-			// no guessed issue). The confirmed display now names the actual
-			// created issue, so the same message's ref is re-bound to it —
-			// later quotes of this exact card carry the real attribution.
-			// recordCardFSRef upserts by message id and is best effort.
+			// #954: the confirmed display now names the actual created
+			// issue, so this issue's progress slot claims the clicked card
+			// (later onProgress ticks PATCH this exact message) and the
+			// pre-issue ledger ref (fact "start", no guessed issue) is
+			// re-bound to the real issue — later quotes of this exact card
+			// carry the real attribution. Both are best effort: a failure
+			// leaves the existing first-send progress path in charge.
+			h.claimProgressSlotFor(id, turn.Item.Issue.ID, msgID)
 			h.recordCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID, "start")
 		}
 		return
