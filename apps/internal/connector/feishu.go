@@ -348,6 +348,17 @@ func (h *feishuHub) idle() bool {
 	return h.inflight.Load() == 0 && len(h.queue) == 0
 }
 
+// FeishuDrained reports whether the Feishu hub has fully drained: nothing
+// queued and no worker still inside begin/process — including the post-send
+// reference-ledger store saves that happen after the provider already
+// confirmed the reply. True when the Feishu channel is disabled. Like
+// idle, it is a point-in-time observation: a caller that must hold the
+// drained state (test cleanup before a data-directory removal) polls it
+// and only acts once no new events can arrive anymore.
+func (h *Handler) FeishuDrained() bool {
+	return h.feishu == nil || h.feishu.idle()
+}
+
 func (h *feishuHub) allowedUser(openID string) bool {
 	return (h.cfg.socketChat != "" && openID != "") || containsID(h.cfg.AllowedUsers, openID)
 }
