@@ -489,12 +489,14 @@ it('filters 历史 by each outcome and clears back to all terminal states', asyn
   expect(screen.getAllByTestId('ops-item-demo-911')).toHaveLength(1)
 })
 
-it('surfaces matches beyond pages without any of the selected outcome, appending only matching records', async () => {
+it('surfaces matches directly under the final HTTP contract, appending only matching records without duplicates', async () => {
+  const requested: string[] = []
   const fetchMock = vi.fn(async (path: string) => {
+    requested.push(path)
     if (path === '/api/items/history?project=demo&cursor=&outcome=delivered')
-      // First pages hold only 已关闭; the server skips them and returns an
-      // empty matching page with a continuation cursor.
-      return jsonResponse(page([], 'tok-922'))
+      // The server already scanned past the unmatched pages: the first
+      // filtered read returns matching records plus a continuation cursor.
+      return jsonResponse(page([historyItem('921', { outcome: 'delivered', status: 'closed' })], 'tok-922'))
     if (path === '/api/items/history?project=demo&cursor=tok-922&outcome=delivered')
       return jsonResponse(page([historyItem('922', { outcome: 'delivered', status: 'closed' })]))
     throw new Error('unexpected: ' + path)
@@ -504,11 +506,101 @@ it('surfaces matches beyond pages without any of the selected outcome, appending
   renderList([])
   await user.click(screen.getByTestId('scope-history'))
   await user.selectOptions(screen.getByTestId('history-outcome-filter'), 'delivered')
-  // The matched delivered record appears after the empty skipped pages.
+  // The matched delivered record appears without any manual paging.
+  expect(await screen.findByTestId('ops-item-demo-921')).toBeInTheDocument()
+  expect(screen.queryByTestId('history-more-error')).not.toBeInTheDocument()
   await user.click(screen.getByTestId('history-more'))
   expect(await screen.findByTestId('ops-item-demo-922')).toBeInTheDocument()
-  expect(screen.queryByTestId('ops-item-demo-921')).not.toBeInTheDocument()
+  // Continuation reuses the server's cursor and carries the active filter.
+  expect(requested).toContain('/api/items/history?project=demo&cursor=tok-922&outcome=delivered')
+  // Each matching record appears exactly once.
+  expect(screen.getAllByTestId('ops-item-demo-921')).toHaveLength(1)
+  expect(screen.getAllByTestId('ops-item-demo-922')).toHaveLength(1)
   expect(screen.queryByText('暂无历史工单')).not.toBeInTheDocument()
+})
+
+it('discards a late filtered response from the previous project after switching projects', async () => {
+  let resolveDelivered: ((r: Response) => void) | null = null
+  const paths: string[] = []
+  const fetchMock = vi.fn(async (path: string) => {
+    paths.push(path)
+    if (path === '/api/items/history?project=demo&cursor=&outcome=delivered')
+      return new Promise<Response>((resolve) => {
+        resolveDelivered = resolve
+      })
+    if (path === '/api/items/history?project=other&cursor=&outcome=delivered')
+      return jsonResponse(page([{ ...historyItem('963', { outcome: 'delivered', status: 'closed' }), project: 'other' }]))
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const onOpen = vi.fn()
+  const user = userEvent.setup()
+  const view = renderList([], { openIssue: onOpen })
+  await user.click(screen.getByTestId('scope-history'))
+  await user.selectOptions(screen.getByTestId('history-outcome-filter'), 'delivered')
+  // Switch the current project before the demo response arrives.
+  view.rerender(
+    <ProjectPage
+      page="list"
+      scope={scopeOf('other')}
+      items={[]}
+      error={null}
+      stale={false}
+      loading={false}
+      refresh={() => {}}
+      openIssue={onOpen}
+    />,
+  )
+  const otherRow = await screen.findByTestId('ops-item-other-963')
+  // The new project's read keeps the active outcome filter.
+  expect(paths).toContain('/api/items/history?project=other&cursor=&outcome=delivered')
+  resolveDelivered!(jsonResponse(page([historyItem('952', { outcome: 'delivered', status: 'closed' })])))
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  // The superseded filtered response never renders the old project's records;
+  // the current project's detail entry targets the right issue.
+  expect(screen.queryByTestId('ops-item-demo-952')).not.toBeInTheDocument()
+  expect(otherRow).toBeInTheDocument()
+  // The kept row survives the superseded response; its detail entry targets
+  // the current project's issue.
+  const keptRow = screen.getByTestId('ops-item-other-963')
+  await user.click(within(keptRow).getByTestId('open-issue'))
+  expect(onOpen).toHaveBeenCalledWith('other', '963')
+})
+
+it('distinguishes failure, partial coverage and truly empty wording under an active filter', async () => {
+  let failFirst = true
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/items/history?project=demo&cursor=&outcome=cancelled') {
+      if (failFirst) return jsonResponse({ error: '扫描中断' }, 500)
+      return jsonResponse(page([], undefined, { partial: true, reason: '来源仅保留近 90 天' }))
+    }
+    if (path === '/api/items/history?project=demo&cursor=&outcome=delivered') return jsonResponse(page([]))
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  renderList([])
+  await user.click(screen.getByTestId('scope-history'))
+  // First filtered read fails: the alert names the cause, no empty wording.
+  await user.selectOptions(screen.getByTestId('history-outcome-filter'), 'cancelled')
+  const alert = await screen.findByTestId('history-first-error')
+  expect(alert).toHaveTextContent('读取历史工单失败')
+  // The client normalizes a 500 body into the generic service-error message.
+  expect(alert).toHaveTextContent('服务出现内部错误')
+  expect(screen.queryByText('暂无历史工单')).not.toBeInTheDocument()
+  // Partial source coverage under the same filter: the note stays specific.
+  failFirst = false
+  await user.click(within(alert).getByRole('button', { name: '重试' }))
+  const note = await screen.findByTestId('history-partial')
+  expect(note).toHaveTextContent('已知历史')
+  expect(note).toHaveTextContent('来源仅保留近 90 天')
+  expect(await screen.findByText('已知历史范围内暂无工单；来源仅部分覆盖，未列出的记录不可见。')).toBeInTheDocument()
+  // A completely empty matching set without cursor or partiality reads as
+  // plainly empty, distinct from the two cases above.
+  await user.selectOptions(screen.getByTestId('history-outcome-filter'), 'delivered')
+  expect(await screen.findByText('暂无历史工单')).toBeInTheDocument()
+  expect(screen.queryByTestId('history-first-error')).not.toBeInTheDocument()
+  expect(screen.queryByTestId('history-partial')).not.toBeInTheDocument()
 })
 
 it('discards a late response from the previous outcome filter after switching filters', async () => {
