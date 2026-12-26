@@ -25,7 +25,47 @@ type ProgressSummary struct {
 	// a server-rendered time, a whitelisted role and a fixed display
 	// phrase — never an event body, command, message or model text.
 	Milestones []ProgressMilestone `json:"milestones,omitempty"`
+	// Proposal is the bounded display brief of the open body proposal: the
+	// exact version token a decision must name plus the same excerpt bounds
+	// the standalone proposal card shows. Nil means no proposal is open, so
+	// a progress card carries no decision buttons.
+	Proposal *ProgressProposal `json:"proposal,omitempty"`
 }
+
+// Bounded excerpt budgets for the progress-card proposal brief. They match
+// the standalone proposal card's clip bounds so both entries show the same
+// verifiable content of one proposal.
+const (
+	ProgressProposalIDRunes     = 64
+	ProgressProposalStatusRunes = 32
+	ProgressProposalTitleRunes  = 150
+	ProgressProposalBodyRunes   = 1200
+	ProgressProposalReasonRunes = 600
+)
+
+// ProgressProposal is the display brief of one open body proposal on a
+// progress summary. It carries only business-facing facts: the proposal's
+// own version token (the digest every decision binds to), the item status
+// the decision buttons bind, and the bounded title/body/reason excerpt.
+type ProgressProposal struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+	Title  string `json:"title"`
+	Body   string `json:"body"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// equal compares two briefs field by field; both nil is the same content.
+func (p *ProgressProposal) equal(o *ProgressProposal) bool {
+	if p == nil || o == nil {
+		return p == o
+	}
+	return *p == *o
+}
+
+// EqualProposal is the exported proposal-brief comparison for consumers
+// outside this package: both nil, or field-by-field equality otherwise.
+func EqualProposal(a, b *ProgressProposal) bool { return a.equal(b) }
 
 // MaxProgressMilestones bounds the milestone stream a card renders.
 const MaxProgressMilestones = 8
@@ -48,7 +88,8 @@ type ProgressMilestone struct {
 func (s ProgressSummary) Equal(o ProgressSummary) bool {
 	if s.Stage != o.Stage || s.Pulse != o.Pulse || s.NeedsAction != o.NeedsAction || s.Terminal != o.Terminal ||
 		s.ActiveAt != o.ActiveAt || s.IssueURL != o.IssueURL || s.PRURL != o.PRURL ||
-		len(s.Members) != len(o.Members) || len(s.Milestones) != len(o.Milestones) {
+		len(s.Members) != len(o.Members) || len(s.Milestones) != len(o.Milestones) ||
+		!s.Proposal.equal(o.Proposal) {
 		return false
 	}
 	for i := range s.Members {

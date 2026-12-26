@@ -28,7 +28,7 @@ const STATUS_VIEWS: Record<RuntimeSubview['id'], ComponentType<RuntimeViewProps>
 
 const REFRESH_MS = 10_000
 const STATUS_AREAS = {
-  'runner-team': ['runners', 'teams'],
+  'runner-team': ['runners', 'teams', 'project_tasks'],
   'project-runtime': ['projects', 'teams'],
   channels: ['channels'],
   audit: ['audit'],
@@ -50,6 +50,16 @@ export default function OpsRuntime({
   const [meta, setMeta] = useState('运行态每 10 秒自动刷新。')
   const gen = useRef(0)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Issue #982: only the Runner 与 Team page opts into project_tasks; the
+  // query is read at request time through a ref so switching tabs keeps
+  // reusing the shared snapshot without an extra status read.
+  const pageRef = useRef(page.id)
+  pageRef.current = page.id
+  // Whether the current snapshot (or the in-flight read) was requested with
+  // the opt-in query. Switching to Runner 与 Team with a plain snapshot still
+  // shows the shared data and requests the overview immediately instead of
+  // waiting for the next 10s poll.
+  const optedIn = useRef(false)
 
   const clearTimer = useCallback(() => {
     if (timer.current) {
@@ -61,8 +71,11 @@ export default function OpsRuntime({
   const load = useCallback(async () => {
     clearTimer()
     const mine = ++gen.current
+    optedIn.current = pageRef.current === 'runner-team'
     try {
-      const raw = await apiGet<unknown>('/api/status')
+      const raw = await apiGet<unknown>(
+        pageRef.current === 'runner-team' ? '/api/status?project_tasks=1' : '/api/status',
+      )
       if (mine !== gen.current || document.hidden) return
       const next = normalizeStatus(raw)
       if (!next) {
@@ -106,6 +119,16 @@ export default function OpsRuntime({
       clearTimer()
     }
   }, [load, clearTimer])
+
+  useEffect(() => {
+    // Entering Runner 与 Team with a snapshot that was not read with the
+    // project_tasks opt-in (or while a plain read is still in flight) issues
+    // the opt-in read right away; load's generation ticket retires the
+    // superseded request and the visibility pause/race handling stays intact.
+    // While the document is hidden no request is issued; the visibility
+    // handler issues the opt-in read when the page becomes visible again.
+    if (page.id === 'runner-team' && !optedIn.current && !document.hidden) void load()
+  }, [page.id, load, clearTimer])
 
   const selected = lockedProject ? status?.projects.find(p => p.name === project) : undefined
   const problems = status?.problems

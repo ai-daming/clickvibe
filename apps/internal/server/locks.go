@@ -30,6 +30,11 @@ type projectLock struct {
 	gate           projectGate
 	merge          keyLock
 	enrollmentTime atomic.Pointer[time.Time]
+	// verifiedTime (#974) is the list-only display boundary: a verified
+	// legacy time backfilled into a legacy "true" marker, or the operational
+	// enrollment time for genuinely enrolled projects. It never feeds claim
+	// skipping, Prior tracking or paused synthesis.
+	verifiedTime atomic.Pointer[time.Time]
 }
 
 // projectGate is a FIFO, context-cancellable reader/writer gate. The

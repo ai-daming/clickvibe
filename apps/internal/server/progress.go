@@ -58,6 +58,7 @@ func progress(it p.Item, snap *p.TeamSnapshot, observed time.Time, rounds []p.Re
 	live := scanLive(snap)
 	stage, base := progressStage(it, snap, live, rounds)
 	return p.ProgressSummary{
+		Proposal:    proposalBrief(it),
 		Stage:       stage,
 		Pulse:       withFacts(base, snap, live),
 		NeedsAction: needsAction(it),
@@ -66,6 +67,24 @@ func progress(it p.Item, snap *p.TeamSnapshot, observed time.Time, rounds []p.Re
 		IssueURL:    p.SafeLink(it.Issue.URL),
 		PRURL:       p.SafeLink(it.PR.URL),
 		Members:     memberProgress(snap),
+	}
+}
+
+// proposalBrief projects the open body proposal into the bounded display
+// brief the progress card renders: the exact version token a decision must
+// name, the item status the buttons bind, and the same excerpt bounds the
+// standalone proposal card clips to. No proposal, no brief.
+func proposalBrief(it p.Item) *p.ProgressProposal {
+	if it.Proposal == nil || it.Proposal.ID == "" {
+		return nil
+	}
+	prop := it.Proposal
+	return &p.ProgressProposal{
+		ID:     clipRunes(prop.ID, p.ProgressProposalIDRunes),
+		Status: clipRunes(it.Status, p.ProgressProposalStatusRunes),
+		Title:  clipRunes(strings.TrimSpace(prop.Title), p.ProgressProposalTitleRunes),
+		Body:   clipRunes(prop.Body, p.ProgressProposalBodyRunes),
+		Reason: clipRunes(strings.TrimSpace(prop.Reason), p.ProgressProposalReasonRunes),
 	}
 }
 

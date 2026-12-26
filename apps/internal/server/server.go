@@ -594,13 +594,22 @@ func (s *Server) item(n string, i p.Issue, d decision) p.Item {
 // the single lease snapshot it rendered, so a list's runtime projection agrees
 // with the run clock shown on the same item instead of reading the lease twice.
 func (s *Server) itemWithLease(n string, i p.Issue, d decision) (p.Item, decision, lease) {
+	_, l := s.ownedLease(n, i.ID)
+	return s.displayItemFor(n, i, d, l), d, l
+}
+
+// displayItemFor applies the pre-enrollment hold adjustment and the shared
+// display projection against the caller's one lease snapshot — the lease is
+// passed in rather than re-read, so read-only observers (#982) can render a
+// whole overview against a single captured identity snapshot without the
+// per-issue reread that could mix two moments of lease state.
+func (s *Server) displayItemFor(n string, i p.Issue, d decision, l lease) p.Item {
 	if d.revision == "" && historical(i, s.pl(n).enrolledAt()) {
 		d.Hold = "paused"
 		d.clearResult()
 		d.Detail = "接入前已存在的工单，确认交办后可恢复执行。"
 	}
-	_, l := s.ownedLease(n, i.ID)
-	return s.displayItem(n, i, d, l), d, l
+	return s.displayItem(n, i, d, l)
 }
 
 // Live reads reuse prefetched native blockers and fill in missing facts for
@@ -810,8 +819,15 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 		if e != nil {
 			return nil, e
 		}
+		// #974 display annotation on the shared payload: the read stays
+		// complete for every consumer — Workspace shares it with TodoPage and
+		// the conversation todos, OpsOverview and the dependency graph read
+		// the same rows — and only the project issue list drops rows the
+		// project's own verified enrollment boundary excludes.
+		at := s.pl(n).displayBoundary()
 		for _, i := range issues {
 			it, d, l := s.liveItemWithLease(ctx, n, i, records[decisionRef(i.ID)])
+			it.PreEnrollment = historical(i, at)
 			items = append(items, it)
 			rows = append(rows, itemRuntimeRow{project: n, issue: i.ID, d: d, l: l})
 		}
@@ -1371,13 +1387,13 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	switch a.Action {
 	case "adopt_body", "reject_body":
 		if d.Proposal == nil {
-			return s.refuseEffect(a, "没有待确认的正文修改提案", "当前没有待确认提案")
+			return s.refuseBodyConflict(a, "没有待确认的正文修改提案", "当前没有待确认提案")
 		}
 		// Bind the decision to the exact proposal inside the server lock: a
 		// proposal replaced on the same body version carries a new token, so
 		// an entry bound to an older proposal can never act on the replacement.
 		if a.Digest == "" || a.Digest != d.Proposal.ID {
-			return s.refuseEffect(a, "提案已更新或已处理，请刷新后以最新提案为准", "当前提案 "+d.Proposal.ID)
+			return s.refuseBodyConflict(a, "提案已更新或已处理，请刷新后以最新提案为准", "当前提案 "+d.Proposal.ID)
 		}
 		// The body decision records its own outcome inside decideBody so a
 		// stale/expired proposal is a rejected audit record and an actual

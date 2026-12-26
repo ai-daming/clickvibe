@@ -265,6 +265,10 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 		}
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		// The Server's own management authentication is the single authority
+		// for console admin rights: the desk reads the verified identity from
+		// the request context, never from anything the client controls.
+		managed := ""
 		if r.URL.Path != "/feishu/webhook" {
 			u, pw, ok := r.BasicAuth()
 			if !ok || !matches(u, user) || !matches(pw, password) {
@@ -272,6 +276,10 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 				http.Error(w, "console authentication required", 401)
 				return
 			}
+			managed = u
+		}
+		if managed != "" {
+			r = r.WithContext(p.WithAdmin(r.Context(), managed))
 		}
 		if log, ok := w.(*requestLog); ok {
 			q := r.URL.Query()

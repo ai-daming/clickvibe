@@ -3,9 +3,11 @@ import { Search } from 'lucide-react'
 import type { Item } from '../api/types'
 import type { OpsLocateTarget } from './ops/contracts'
 import {
+  historyOutcomeOptions,
   listScopeOptions,
   matchesNeedle,
   mergeAllScope,
+  type HistoryOutcomeFilter,
   type ListScopeKind,
 } from './ops/historyModel'
 import { useHistoryPages } from './ops/useHistoryPages'
@@ -76,16 +78,23 @@ export default function ProjectPage({
   // Issue #844: the 工单列表 page toggles between the list and the shared
   // dependency graph over the same project's open items.
   const [view, setView] = useState<'list' | 'graph'>('list')
-  // Issue #843: list scope. 开放 keeps the untouched default /api/items list;
-  // 历史 and 全部 page through GET /api/items/history for this project and
+  // Issue #843: list scope. 开放 keeps the default /api/items list (with
+  // the #974 pre-enrollment rows filtered below); 历史 and 全部 page through GET /api/items/history for this project and
   // merge with the open list (deduplicated by project+issue id, open record
   // preferred). The scope lives per list page mount, so switching projects
   // (ProjectDesk remount) never carries records across pages.
   const [scopeKind, setScopeKind] = useState<ListScopeKind>('open')
+  // Issue #977: the 历史 scope's outcome filter (已交付 / 已关闭 / 已取消,
+  // '' lists all terminal states). Only 历史 uses it; 开放 keeps its open-list
+  // status filter and 全部 keeps its merged unfiltered behavior.
+  const [historyOutcome, setHistoryOutcome] = useState<HistoryOutcomeFilter>('')
+  // The filter reaches the API only in 历史; entering 全部 drops it so the
+  // merged scope still pages the unfiltered history as before.
+  const activeHistoryOutcome: HistoryOutcomeFilter = scopeKind === 'history' ? historyOutcome : ''
   const historyScope = page === 'list' && scopeKind !== 'open'
   const [now, setNow] = useState(Date.now)
   const { project } = scope
-  const history = useHistoryPages(project, historyScope)
+  const history = useHistoryPages(project, historyScope, activeHistoryOutcome)
   useEffect(() => {
     if (page !== 'list' && page !== 'todo') return
     const timer = setInterval(() => setNow(Date.now()), 1000)
@@ -95,16 +104,23 @@ export default function ProjectPage({
   // once across page switches, so the hook order must not depend on the
   // current page (a hook count change would crash the switch).
   const needle = query.trim().replace(/^#/, '').toLowerCase()
-  const options = useMemo(() => statusOptions(items), [items])
+  // Issue #974: the project list (开放/历史/全部 and search) keeps only rows
+  // created strictly after the project's verified enrollment time, via the
+  // server-computed pre_enrollment annotation on the shared /api/items
+  // payload. TodoPage, the dependency graph and every other consumer of the
+  // same read keep the original facts.
+  const eligible = useMemo(() => items.filter((it) => !it.pre_enrollment), [items])
+  const eligibleHistory = useMemo(() => history.items.filter((it) => !it.pre_enrollment), [history.items])
+  const options = useMemo(() => statusOptions(eligible), [eligible])
   // Scope base (#843): 开放 keeps the untouched default /api/items list; 历史
   // is exactly the loaded history pages; 全部 merges both deduplicated by
   // project+issue id (open record preferred). Search always acts on the
   // selected scope's loaded records and can keep paging to find more matches.
   const base = useMemo(() => {
-    if (scopeKind === 'history') return history.items
-    if (scopeKind === 'all') return mergeAllScope(items, history.items)
-    return items
-  }, [scopeKind, items, history.items])
+    if (scopeKind === 'history') return eligibleHistory
+    if (scopeKind === 'all') return mergeAllScope(eligible, eligibleHistory)
+    return eligible
+  }, [scopeKind, eligible, eligibleHistory])
   const results = useMemo(() => {
     const filtered = base.filter(
       (item) =>
@@ -236,6 +252,24 @@ export default function ProjectPage({
                 className="rounded-lg border border-line bg-surfaceRaised px-2 py-1 text-sm text-ink"
               >
                 {options.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {scopeKind === 'history' && (
+            <label className="flex items-center gap-1 text-xs text-inkMuted">
+              历史状态
+              <select
+                aria-label="历史状态筛选"
+                data-testid="history-outcome-filter"
+                value={historyOutcome}
+                onChange={(e) => setHistoryOutcome(e.target.value as HistoryOutcomeFilter)}
+                className="rounded-lg border border-line bg-surfaceRaised px-2 py-1 text-sm text-ink"
+              >
+                {historyOutcomeOptions.map((o) => (
                   <option key={o.value} value={o.value}>
                     {o.label}
                   </option>

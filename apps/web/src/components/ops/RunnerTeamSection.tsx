@@ -1,4 +1,5 @@
 import type { RuntimeViewProps } from './contracts'
+import ProjectTaskOverview from './ProjectTaskOverview'
 import { Badge, Kv } from './RuntimePresentation'
 import RuntimeSnapshot from './RuntimeSnapshot'
 import { formatTime, type RuntimeRunner, type RuntimeTeam } from './runtimeModel'
@@ -28,8 +29,14 @@ export default function RunnerTeamSection({ status, onOpenIssue }: RuntimeViewPr
   const remainingGroups = Array.from(byRunner.entries())
 
   return (
-    <section aria-label="Runner 与活跃 Team" className="space-y-2">
-      <h3 className="text-sm font-semibold">Runner 与活跃 Team</h3>
+    <>
+      {/* Issue #982: per-project running/queued counts above the runner details. */}
+      <ProjectTaskOverview
+        rows={status.project_tasks}
+        incomplete={!!status.incompleteLists?.project_tasks}
+      />
+      <section aria-label="Runner 与活跃 Team" className="space-y-2">
+        <h3 className="text-sm font-semibold">Runner 与活跃 Team</h3>
       {!runners.length && !teams.length && !status.incompleteLists?.runners && !teamsIncomplete ? (
         <p className="text-sm text-inkMuted">暂无 Runner 上报，当前没有活跃 Team。</p>
       ) : (
@@ -46,7 +53,8 @@ export default function RunnerTeamSection({ status, onOpenIssue }: RuntimeViewPr
           ))}
         </div>
       )}
-    </section>
+      </section>
+    </>
   )
 }
 
