@@ -52,7 +52,9 @@ describe('real reply from the waiting decision card', () => {
     const input = await screen.findByLabelText('开发对话输入框')
     await user.type(input, '答复：选 A 方案，请继续')
     expect(screen.getByTestId('decision-waiting')).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: '发送' }))
+    // #950: a plain send is only an issue comment; answering the shown
+    // question is the explicit 「答复问题」 gesture.
+    await user.click(screen.getByTestId('send-answer'))
     await vi.waitFor(() => {
       const call = fetchMock.mock.calls.find(([p]) => p === '/api/actions')
       expect(call).toBeTruthy()
