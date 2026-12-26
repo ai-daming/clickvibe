@@ -64,9 +64,10 @@ current=$(printf '%s\n' "$prompt" | sed -n '/^## Current Message$/,$p' | grep '^
 hist=$(printf '%s\n' "$prompt" | sed -n '1,/^## Current Message$/p')
 case "$prompt" in
   *cv_authorize_issue*)
-    # Authorization sees only the proposer's current words; its probe
-    # prompt carries the message after "User message".
-    authmsg=$(printf '%s\n' "$prompt" | sed -n '/^User message$/,$p' | grep '^> ' || true)
+    # Authorization sees only the proposer's current words enclosed by
+    # the <<<USER ... USER>>> markers; system-provided scope data and the
+    # trailing instruction stay outside the matched region.
+    authmsg=$(printf '%s\n' "$prompt" | sed -n '/^<<<USER$/,/^USER>>>$/p' | sed '1d;$d')
     case "$authmsg" in *按这个开始吧*) call cv_authorize_issue '{}' >/dev/null;; esac;;
   *)
 case "$current" in
