@@ -346,7 +346,9 @@ func TestPostMergeWebQuestions952ThroughProductionPaths(t *testing.T) {
 	// the merge claim must be the exact positive line derived from the
 	// record's merged=true field plus the exact closed+merged completion
 	// wording — a negation or a bare field inside the echo proves nothing.
+	t.Logf("question1 record echo:\n%s", q1.Reply)
 	answer := q952AnswerPart(t, q1.Reply)
+	t.Logf("question1 generated answer lines:\n%s", answer)
 	if !strings.Contains(answer, "合并：PR 字段 merged=true。") {
 		t.Fatalf("question1 answer lines lack the positive merged=true claim; full reply:\n%s", q1.Reply)
 	}
@@ -389,6 +391,7 @@ func TestPostMergeWebQuestions952ThroughProductionPaths(t *testing.T) {
 	if !strings.Contains(q2.Reply, "你刚才问过：") || !strings.Contains(q2.Reply, "产品完成度怎么样") {
 		t.Fatalf("question2 answer does not quote the previous question from history: %s", q2.Reply)
 	}
+	t.Logf("question2 reply:\n%s", q2.Reply)
 
 	// The questions must not touch the issue: same terminal state, same
 	// body, zero unintended comments, and no new issue anywhere.
