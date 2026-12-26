@@ -76,27 +76,52 @@ func (s *Server) Comment(ctx context.Context, project, id string, c p.Comment) e
 			return err
 		}
 		if c.QuestionID != "" {
-			cur := s.currentWaitID(pr, id, &d)
-			// Read the facts before refusing or writing a retry (#950): a lost
-			// write response lands its comment on the thread and releases the
-			// question, so the replay below recognizes it as done instead of
-			// duplicating the comment or misreporting it as stale. Same request
-			// ID bound to different content conflicts, mirroring the Act entry.
+			// Read the thread inside the issue lock before deciding (#950):
+			// a retry whose response was lost and a new request ID answering
+			// an already answered question both reconcile against the real
+			// delivered facts. Same request ID bound to different content
+			// conflicts, and a bound request can never be claimed by an
+			// unbound historical comment.
+			var cs []p.Comment
 			if c.RequestID != "" {
-				done, err := s.commentAnswerReplay(ctx, h, project, id, &c)
+				done, got, err := s.commentAnswerReplay(ctx, h, project, id, &c)
 				if err != nil {
 					return err
 				}
+				cs = got
 				if done {
 					return nil
 				}
+			} else {
+				cs, err = h.Comments(ctx, id)
+				if err != nil {
+					return fmt.Errorf("%w（读取工单评论核对答复身份失败：%s）", p.ErrReplyUnknown, Safe(err))
+				}
 			}
+			cur := s.currentWaitID(pr, id, &d)
 			if cur == "" {
 				return errors.New("当前没有可核实的待答复问题，工单状态可能已变化，请刷新后重试")
 			}
 			if c.QuestionID != cur {
 				return fmt.Errorf("问题已更新或已处理，请刷新后以最新问题为准（当前等待身份 %s）", cur)
 			}
+			if c.ExpectedWaitID != nil {
+				if err := s.checkCommentWaitIdentity(&c, pr, id, &d); err != nil {
+					return err
+				}
+			}
+			reuse, conflict := s.deliveredAnswerReuseConflict(project, id, cs, c.QuestionID, c.Text, c.RequestID)
+			if conflict {
+				return fmt.Errorf("%w（原问题已有其他答复，请刷新后核对）", p.ErrReplyConflict)
+			}
+			if reuse {
+				s.clearLiveQuestion(project, id, c.QuestionID)
+				return nil
+			}
+			if err := s.postComment(ctx, project, id, c); err != nil {
+				return fmt.Errorf("%w（评论写入结果未确认：%s）", p.ErrReplyUnknown, Safe(err))
+			}
+			return nil
 		}
 		if c.ExpectedWaitID != nil {
 			if err := s.checkCommentWaitIdentity(&c, pr, id, &d); err != nil {
@@ -120,7 +145,6 @@ func (s *Server) postComment(ctx context.Context, project, id string, c p.Commen
 	if c.Role == "user" && c.QuestionID != "" {
 		// An option answer clears only the exact question it answered,
 		// never a later question. A plain comment or free-text reply is a
-		// supplement (#950): it never implicitly answers the live question.
 		// supplement (#950): it never implicitly answers the live question.
 		// A bound answer releases its question through the identity its caller
 		// verified at the entry (question_id on Act reply or Comment, or the
