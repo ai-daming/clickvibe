@@ -183,7 +183,7 @@ func (h *localHost) RemoveTemporaryIgnore(ctx context.Context, issueID, requestI
 	// concurrent write between the last verified read and this ref update
 	// cannot be clobbered — the swap fails, nothing was written, and the
 	// caller reconciles by reading, never by a blind second write.
-	newTip, casErr := h.casRemoveWrite(remaining, prevLatest)
+	newTip, casErr := h.casRemoveWrite(remaining, prevLatest, gsprotocol.ParseRef(issueID).Value)
 	if casErr != nil {
 		return protocol.Issue{ID: issueID}, errCause("temporary ignore remove", fmt.Sprintf("project %q: issue %s: %v", h.project.Name, issueID, casErr))
 	}
@@ -217,7 +217,7 @@ var ignoreBeforeCAS func(h *localHost)
 // and moves the pm branch onto it only while the branch still points at
 // the verified latest version. It returns the new tip hash; an error means
 // nothing was written.
-func (h *localHost) casRemoveWrite(remaining []gspm.Label, verified string) (string, error) {
+func (h *localHost) casRemoveWrite(remaining []gspm.Label, verified, canonical string) (string, error) {
 	full, err := gitOut(h.project.Path, "rev-parse", "--verify", verified)
 	if err != nil {
 		return "", fmt.Errorf("verified version %s is not a commit: %v", short(verified), err)
@@ -227,7 +227,7 @@ func (h *localHost) casRemoveWrite(remaining []gspm.Label, verified string) (str
 	if err != nil {
 		return "", fmt.Errorf("verified version %s is unreadable: %v", short(verified), err)
 	}
-	edited, err := withReplacedLabels(message, remaining)
+	edited, err := withReplacedLabels(message, remaining, short(canonical))
 	if err != nil {
 		return "", err
 	}
@@ -260,10 +260,19 @@ func (h *localHost) casRemoveWrite(remaining []gspm.Label, verified string) (str
 // header values never contain quotes or line breaks.
 var labelsHeaderPattern = regexp.MustCompile(`labels="[^"]*"`)
 
-// withReplacedLabels returns the commit message with its labels header
-// replaced by the given set, every other byte — content, header fields,
-// field order, reference sections — preserved.
-func withReplacedLabels(message string, labels []gspm.Label) (string, error) {
+// editsHeaderPattern matches the edits field inside a GitMsg header line;
+// a header value never contains quotes or line breaks.
+var editsHeaderPattern = regexp.MustCompile(`edits="[^"]*";? ?`)
+
+// withReplacedLabels returns the commit message of a removal version: the
+// labels header replaced by the given set and the edits header re-pointed
+// at the verified version, so the GitSocial library reads the commit as
+// the newest edit of that issue. Every other byte — content, header
+// fields, field order, reference sections — is preserved.
+func withReplacedLabels(message string, labels []gspm.Label, edits string) (string, error) {
+	if edits == "" {
+		return "", fmt.Errorf("the removal version needs the edits reference of its verified version")
+	}
 	values := make([]string, 0, len(labels))
 	for _, label := range labels {
 		if label.Scope != "" {
@@ -282,12 +291,17 @@ func withReplacedLabels(message string, labels []gspm.Label) (string, error) {
 	}
 	replacement := fmt.Sprintf("labels=%q", strings.Join(values, ","))
 	if !labelsHeaderPattern.MatchString(headerLine) {
-		if len(values) == 0 {
-			return message, nil // nothing to remove and nothing to declare
-		}
 		return "", fmt.Errorf("the verified version carries no labels header")
 	}
 	edited := labelsHeaderPattern.ReplaceAllString(headerLine, replacement)
+	// Re-point the version chain at the canonical issue version, like every
+	// library edit does: drop any edits field the verified version carried
+	// and name the issue's creation commit, so the library applies this
+	// commit as the newest edit of the issue even when the verified version
+	// was the creation commit and carried no edits field at all.
+	edited = editsHeaderPattern.ReplaceAllString(edited, "")
+	edited = strings.Replace(edited,
+		"labels=", fmt.Sprintf("edits=%q; labels=", "#commit:"+edits+"@"+gspm.PMBranch), 1)
 	return strings.Replace(message, headerLine, edited, 1), nil
 }
 

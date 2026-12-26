@@ -446,3 +446,55 @@ func TestLocalCreateReplayReportsLostProtection(t *testing.T) {
 		t.Fatalf("replay wrote %d extra commits", n-before)
 	}
 }
+
+// TestLocalRemoveTemporaryIgnoreImmediatelyAfterCreate pins the versioning
+// contract the removal write must satisfy: the hand-built removal commit is
+// recognized as the newest edit of the issue even when no other version
+// exists, and after a human edit the removal still chains from the issue's
+// canonical version. Both readbacks must show the label gone.
+func TestLocalRemoveTemporaryIgnoreImmediatelyAfterCreate(t *testing.T) {
+	capable, h := newIgnoreHost(t)
+	ctx := t.Context()
+
+	issue, err := capable.CreateWithTemporaryIgnore(ctx, "removed at once", "body", "req-1")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	after, err := capable.RemoveTemporaryIgnore(ctx, issue.ID, "req-1")
+	if err != nil {
+		t.Fatalf("remove immediately after create: %v", err)
+	}
+	if hasIssueLabel(after, protocol.TemporaryIgnoreLabel) {
+		t.Fatalf("readback still shows %s: %v", protocol.TemporaryIgnoreLabel, after.Labels)
+	}
+	if n := pmCommitCount(t, localRepo(h)); n != 2 {
+		t.Fatalf("create plus removal made %d pm commits, want 2", n)
+	}
+}
+
+func TestLocalRemoveTemporaryIgnoreAfterHumanEdit(t *testing.T) {
+	capable, h := newIgnoreHost(t)
+	ctx := t.Context()
+	repo := localRepo(h)
+
+	issue, err := capable.CreateWithTemporaryIgnore(ctx, "removed after edit", "body", "req-1")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	manualSetLabels(t, repo, issue.ID, []gspm.Label{
+		{Scope: "request", Value: requestDigest("req-1")},
+		{Value: ignoreTestRequiredLabel},
+		{Value: protocol.TemporaryIgnoreLabel},
+		{Value: "human:eyes"},
+	})
+	after, err := capable.RemoveTemporaryIgnore(ctx, issue.ID, "req-1")
+	if err != nil {
+		t.Fatalf("remove after human edit: %v", err)
+	}
+	if hasIssueLabel(after, protocol.TemporaryIgnoreLabel) {
+		t.Fatalf("readback still shows %s: %v", protocol.TemporaryIgnoreLabel, after.Labels)
+	}
+	if !hasIssueLabel(after, "human:eyes") || !hasIssueLabel(after, ignoreTestRequiredLabel) {
+		t.Fatalf("removal lost a human or required label: %v", after.Labels)
+	}
+}

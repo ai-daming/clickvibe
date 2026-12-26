@@ -691,7 +691,13 @@ func TestClaimRealLocalHostTemporaryIgnore(t *testing.T) {
 	}
 	ctx := t.Context()
 
-	issue, err := s.CreateWithTemporaryIgnore(ctx, project.Name, "real work", "Depends-on: #999", "r")
+	// An ordinary open issue the ignored work depends on, so the claim
+	// admission blocks on a real unresolved dependency.
+	blocker, err := s.Create(ctx, project.Name, "blocker", "", "b-req")
+	if err != nil {
+		t.Fatalf("ordinary blocker create: %v", err)
+	}
+	issue, err := s.CreateWithTemporaryIgnore(ctx, project.Name, "real work", "Depends-on: "+project.Name+"#"+blocker.ID, "r")
 	if err != nil {
 		t.Fatalf("real local create with temporary ignore: %v", err)
 	}
@@ -702,10 +708,10 @@ func TestClaimRealLocalHostTemporaryIgnore(t *testing.T) {
 	if !hasTemporaryIgnore(readback) {
 		t.Fatalf("real local readback labels %v lack %s", readback.Labels, p.TemporaryIgnoreLabel)
 	}
-	// Not claimable: both the ignore label and the unresolved dependency
-	// hold it.
-	if j, err := s.Claim(ctx); err != nil || j.Claim != "" {
-		t.Fatalf("ignored issue must not be claimable, got job %q err %v", j.Claim, err)
+	// The ignored issue is not claimable: the claim hands out only the
+	// ordinary blocker, never the protected issue.
+	if j, err := s.Claim(ctx); err != nil || j.Issue.ID != blocker.ID {
+		t.Fatalf("claim must hand out only the blocker, got issue %q err %v", j.Issue.ID, err)
 	}
 
 	current, err := s.RemoveTemporaryIgnore(ctx, project.Name, issue.ID, "r")
@@ -715,7 +721,8 @@ func TestClaimRealLocalHostTemporaryIgnore(t *testing.T) {
 	if hasTemporaryIgnore(current) {
 		t.Fatalf("real local labels %v still carry the ignore after removal", current.Labels)
 	}
-	// The dependency still holds: admission must not hand it out.
+	// With the blocker leased, the released issue stays unclaimed: the
+	// unresolved dependency decides, admission must not hand it out.
 	if j, err := s.Claim(ctx); err != nil || j.Claim != "" {
 		t.Fatalf("dependent issue must stay unclaimed, got job %q err %v", j.Claim, err)
 	}
