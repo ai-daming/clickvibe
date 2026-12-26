@@ -55,13 +55,20 @@ func (s *Server) hostHistory(ctx context.Context, name string, pager historyPage
 	if err != nil {
 		return p.HistoryPage{}, err
 	}
+	// #974: the enrollment boundary is a display annotation on each record,
+	// never a row filter: the continuation cursor comes from the source and
+	// paging keeps its exact place, so a page full of pre-enrollment records
+	// still returns its next_cursor and later eligible pages load.
+	at := s.pl(name).displayBoundary()
 	page := p.HistoryPage{NextCursor: next}
 	for _, i := range issues {
 		d := records[decisionRef(i.ID)]
 		if historyOutcome(i, d) == "" {
 			continue
 		}
-		page.Items = append(page.Items, s.item(name, i, d))
+		it := s.item(name, i, d)
+		it.PreEnrollment = historical(i, at)
+		page.Items = append(page.Items, it)
 	}
 	if unreadable > 0 {
 		page.Partial = true
@@ -184,7 +191,10 @@ func (s *Server) recordHistory(ctx context.Context, name, cursor string) (p.Hist
 	// Candidate selection stays decidable before any record content is
 	// read: a terminal host state, or any issue a decision ref exists for
 	// (delivered work may still be open on the host, and so may a
-	// decision-cancelled issue).
+	// decision-cancelled issue). #974: enrollment eligibility is a display
+	// annotation on each record, never a selection filter — every record
+	// keeps its pagination slot, so cursors stay stable across restarts.
+	at := s.pl(name).displayBoundary()
 	history := []p.Issue{}
 	for _, i := range issues {
 		if i.Closed || i.Cancelled || shas[decisionRef(i.ID)] != "" {
@@ -212,7 +222,9 @@ func (s *Server) recordHistory(ctx context.Context, name, cursor string) (p.Hist
 		if historyOutcome(i, d) == "" {
 			continue
 		}
-		page.Items = append(page.Items, s.item(name, i, d))
+		it := s.item(name, i, d)
+		it.PreEnrollment = historical(i, at)
+		page.Items = append(page.Items, it)
 	}
 	if end < len(history) {
 		page.NextCursor = base64.RawURLEncoding.EncodeToString([]byte(strconv.Itoa(end)))
