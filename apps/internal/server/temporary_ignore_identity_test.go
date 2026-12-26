@@ -213,3 +213,192 @@ func TestTemporaryIgnoreReceiptFailureKeepsKnownResult(t *testing.T) {
 		t.Fatalf("follow-up removal = %q %v labels %v, want a clean confirmed absence", current.ID, err, current.Labels)
 	}
 }
+
+// TestCreateReceiptFailureKeepsKnownIssueAndJoinedErrors reproduces the
+// create gap: a host that lands the write and returns the known issue
+// WITH a readback failure, a marker search that cannot confirm it, and a
+// receipt write that then fails must still return the known issue
+// together with BOTH errors — never a zero record.
+func TestCreateReceiptFailureKeepsKnownIssueAndJoinedErrors(t *testing.T) {
+	t.Parallel()
+	s, h, root := withTempIgnoreServer(t, "ready")
+	ctx := t.Context()
+	h.loseCreateReadout = true
+	h.laggy = true // the marker search cannot confirm the landed write
+	requestsDir := filepath.Join(root, "requests")
+	h.duringCreate = func() { readbackFailuresReadOnlyDir(t, requestsDir) }
+
+	issue, err := s.CreateWithTemporaryIgnore(ctx, "demo", "t", "b", "r")
+	h.duringCreate = nil
+	if e := os.Chmod(requestsDir, 0o700); e != nil {
+		t.Fatalf("restore requests dir: %v", e)
+	}
+	if err == nil || issue.ID == "" {
+		t.Fatalf("known issue lost to a receipt failure = %q %v, want the issue with joined errors", issue.ID, err)
+	}
+	for _, want := range []string{"readback lost", "requests"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error should keep both the host failure and the receipt failure (missing %q): %v", want, err)
+		}
+	}
+	// Only the digest-only pre-bind receipt ever landed; the issue stays
+	// bound to the payload so later recovery never re-creates blindly.
+	rec := receiptOnDisk(t, root, "demo", "r")
+	if rec.Digest != temporaryIgnoreIntent("t", "b") || rec.Issue.ID != "" {
+		t.Fatalf("receipt = %+v, want digest-only after the failed persistence", rec)
+	}
+	if h.count() != 1 {
+		t.Fatalf("remote creates = %d, want 1", h.count())
+	}
+}
+
+// TestRemoveAbsenceReceiptFailureKeepsFreshResult reproduces the removal
+// gap where a fresh read already proves the label absent and only the
+// receipt write fails: the confirmed absence must travel with the error
+// and zero remote writes, never a zero record.
+func TestRemoveAbsenceReceiptFailureKeepsFreshResult(t *testing.T) {
+	t.Parallel()
+	s, h, root := withTempIgnoreServer(t, "ready")
+	ctx := t.Context()
+	created, err := s.CreateWithTemporaryIgnore(ctx, "demo", "t", "b", "r")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	h.externalUnsetLabel(created.ID)
+	readbackFailuresReadOnlyDir(t, filepath.Join(root, "requests"))
+
+	current, err := s.RemoveTemporaryIgnore(ctx, "demo", created.ID, "r")
+	if e := os.Chmod(filepath.Join(root, "requests"), 0o700); e != nil {
+		t.Fatalf("restore requests dir: %v", e)
+	}
+	if err == nil || current.ID != created.ID || hasTemporaryIgnore(current) {
+		t.Fatalf("confirmed absence lost to a receipt failure = %q %v labels %v, want the fresh read with the error", current.ID, err, current.Labels)
+	}
+	if h.removeCount() != 0 {
+		t.Fatalf("confirmed absence must never re-delete: removals = %d", h.removeCount())
+	}
+	rec := receiptOnDisk(t, root, "demo", "r")
+	if rec.IgnoreRemoved {
+		t.Fatal("the receipt failure must not have recorded a confirmed removal")
+	}
+}
+
+// TestRemovePendingPersistFailureKeepsFreshRead reproduces the gap where
+// persisting the removal intent fails after the fresh read verified the
+// label: the fresh read must travel with the error, no removal may run,
+// and no pending marker may be recorded.
+func TestRemovePendingPersistFailureKeepsFreshRead(t *testing.T) {
+	t.Parallel()
+	s, h, root := withTempIgnoreServer(t, "ready")
+	ctx := t.Context()
+	created, err := s.CreateWithTemporaryIgnore(ctx, "demo", "t", "b", "r")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	requestsDir := filepath.Join(root, "requests")
+	h.onGet, h.getHookNth = func() { readbackFailuresReadOnlyDir(t, requestsDir) }, 1 // the pre-removal fresh read
+
+	current, err := s.RemoveTemporaryIgnore(ctx, "demo", created.ID, "r")
+	h.onGet, h.getHookNth = nil, 0
+	if e := os.Chmod(requestsDir, 0o700); e != nil {
+		t.Fatalf("restore requests dir: %v", e)
+	}
+	if err == nil || current.ID != created.ID || !hasTemporaryIgnore(current) {
+		t.Fatalf("fresh pre-call read lost to a persist failure = %q %v labels %v", current.ID, err, current.Labels)
+	}
+	if h.removeCount() != 0 {
+		t.Fatalf("no removal may run when the intent never persisted: removals = %d", h.removeCount())
+	}
+	rec := receiptOnDisk(t, root, "demo", "r")
+	if rec.RemovePending {
+		t.Fatal("a failed intent persistence must not leave a pending marker")
+	}
+}
+
+// TestRemoveSuccessWithFailedReadbackStaysPending reproduces the gap
+// where the host removal lands but the Server's fresh readback then
+// fails: the old code fell back to the stale pre-call snapshot and
+// claimed a fresh readback "still shows" the label. The fix reports that
+// the latest state could not be read, keeps the removal pending, and a
+// follow-up call reconciles to confirmed absence with zero further
+// writes.
+func TestRemoveSuccessWithFailedReadbackStaysPending(t *testing.T) {
+	t.Parallel()
+	s, h, root := withTempIgnoreServer(t, "ready")
+	ctx := t.Context()
+	created, err := s.CreateWithTemporaryIgnore(ctx, "demo", "t", "b", "r")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	// Get call 1 is the pre-removal fresh read; call 2 is the post-removal
+	// readback, which fails after the removal already landed.
+	h.getErr, h.getFailNth = errors.New("readback unavailable"), 2
+
+	current, err := s.RemoveTemporaryIgnore(ctx, "demo", created.ID, "r")
+	if err == nil || current.ID != created.ID {
+		t.Fatalf("unverifiable removal = %q %v, want the known issue with an explicit read failure", current.ID, err)
+	}
+	if !strings.Contains(err.Error(), "latest state could not be read") || !strings.Contains(err.Error(), "pending") {
+		t.Fatalf("the error must report the unreadable state and the pending removal, got %v", err)
+	}
+	rec := receiptOnDisk(t, root, "demo", "r")
+	if !rec.RemovePending || rec.IgnoreRemoved {
+		t.Fatalf("receipt = %+v, want the removal kept pending and unconfirmed", rec)
+	}
+	if h.removeCount() != 1 {
+		t.Fatalf("removals = %d, want 1", h.removeCount())
+	}
+
+	// The removal did land; a follow-up call reads the facts and confirms
+	// the absence read-only, without deleting again.
+	confirmed, err := s.RemoveTemporaryIgnore(ctx, "demo", created.ID, "r")
+	if err != nil || confirmed.ID != created.ID || hasTemporaryIgnore(confirmed) {
+		t.Fatalf("follow-up reconciliation = %q %v labels %v, want confirmed absence", confirmed.ID, err, confirmed.Labels)
+	}
+	if h.removeCount() != 1 {
+		t.Fatalf("the follow-up must reconcile read-only: removals = %d", h.removeCount())
+	}
+	rec = receiptOnDisk(t, root, "demo", "r")
+	if rec.RemovePending || !rec.IgnoreRemoved {
+		t.Fatalf("receipt = %+v, want the pending removal reconciled to confirmed", rec)
+	}
+}
+
+// TestRemovePreflightKeepsHostFreshEvidence reproduces the gap where the
+// host's no-write error result carries a fresher read of the issue (an
+// external label change landed before the refusal) and the old code
+// discarded it in favour of the stale pre-call snapshot. The host's
+// latest evidence travels with the error — never treated as proof of
+// success — the pending marker is unbound, and nothing is written.
+func TestRemovePreflightKeepsHostFreshEvidence(t *testing.T) {
+	t.Parallel()
+	s, h, root := withTempIgnoreServer(t, "ready")
+	ctx := t.Context()
+	created, err := s.CreateWithTemporaryIgnore(ctx, "demo", "t", "b", "r")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	h.duringRemove = func() { h.externalSetLabel(created.ID, "team") }
+	h.preflightRemoveWith = errors.New("guarded removal refused before any write")
+
+	current, err := s.RemoveTemporaryIgnore(ctx, "demo", created.ID, "r")
+	if err == nil || current.ID != created.ID {
+		t.Fatalf("preflight refusal = %q %v, want the issue with the error", current.ID, err)
+	}
+	if !slicesContain(current.Labels, "team") {
+		t.Fatalf("the host's fresher evidence (external team label) was discarded: %v", current.Labels)
+	}
+	if !hasTemporaryIgnore(current) {
+		t.Fatalf("a no-write refusal must not report the label gone: %v", current.Labels)
+	}
+	rec := receiptOnDisk(t, root, "demo", "r")
+	if rec.RemovePending {
+		t.Fatal("a no-write refusal must unbind the pending marker")
+	}
+	if h.removeCount() != 0 {
+		t.Fatalf("a preflight refusal writes nothing: removals = %d", h.removeCount())
+	}
+	if stored, _ := h.Get(ctx, created.ID); !slicesContain(stored.Labels, "team") {
+		t.Fatalf("the external label was disturbed: %v", stored.Labels)
+	}
+}

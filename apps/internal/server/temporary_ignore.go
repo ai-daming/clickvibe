@@ -157,7 +157,9 @@ func (s *Server) CreateWithTemporaryIgnore(ctx context.Context, name, title, bod
 			// over a known issue.
 			prev.Digest, prev.Issue, prev.TemporaryIgnore = sum, issue, true
 			if w := s.atomicWrite(path, prev); w != nil {
-				return p.Issue{}, errors.Join(e, w)
+				// The known issue and the original failure both travel: a
+				// receipt failure must not discard either into a zero record.
+				return issue, errors.Join(e, w)
 			}
 			return issue, e
 		}
@@ -299,7 +301,9 @@ func (s *Server) RemoveTemporaryIgnore(ctx context.Context, name, issueID, id st
 		if !prev.IgnoreRemoved || prev.RemovePending {
 			prev.RemovePending, prev.IgnoreRemoved = false, true
 			if e := s.atomicWrite(path, prev); e != nil {
-				return p.Issue{}, e
+				// The fresh read proved the absence; it must not be
+				// discarded with the receipt failure.
+				return current, e
 			}
 		}
 		return current, nil
@@ -330,11 +334,22 @@ func (s *Server) RemoveTemporaryIgnore(ctx context.Context, name, issueID, id st
 	// the write and its receipt reconciles read-only on recovery.
 	prev.RemovePending = true
 	if e := s.atomicWrite(path, prev); e != nil {
-		return p.Issue{}, e
+		// The fresh pre-call read is known evidence; a failed intent
+		// persistence must not discard it (and no removal has run).
+		return current, e
 	}
 	removed, e := ti.RemoveTemporaryIgnore(ctx, issueID, requestID)
 	if e != nil {
-		_ = removed // the pre-call current below is the known issue
+		// The host's error result may still carry its latest verified
+		// read of the issue; when it matches the identity it is better
+		// evidence than the stale pre-call snapshot (for example a
+		// no-write preflight failure that observed an external label
+		// change). It never counts as proof of success: the error and
+		// its bounded phase/cause always travel with it.
+		evid := current
+		if removed.ID == issueID {
+			evid = removed
+		}
 		if p.Preflight(e) {
 			// A definite preflight failure: no write happened, so the
 			// pending marker is unbound and a later call may retry. The
@@ -342,9 +357,9 @@ func (s *Server) RemoveTemporaryIgnore(ctx context.Context, name, issueID, id st
 			// the error.
 			prev.RemovePending = false
 			if rm := s.atomicWrite(path, prev); rm != nil {
-				return current, errors.Join(e, rm)
+				return evid, errors.Join(e, rm)
 			}
-			return current, e
+			return evid, e
 		}
 		// Ambiguous outcome: reconcile read-only against the repository
 		// facts instead of writing again.
@@ -367,14 +382,26 @@ func (s *Server) RemoveTemporaryIgnore(ctx context.Context, name, issueID, id st
 			}
 			return now, nil
 		}
-		// The reconciliation read failed too: the pre-call read already
-		// confirmed the issue identity, so it travels with the error.
-		return current, fmt.Errorf("%s (%w)", detail, e)
+		// The reconciliation read failed too: the latest known evidence
+		// (the host's error result when it carries the identity, else
+		// the pre-call read) travels with the bounded cause.
+		return evid, fmt.Errorf("%s (%w)", detail, e)
 	}
 	// Fresh readback decides: only a confirmed absence counts as removed.
-	if now, re := h.Get(ctx, issueID); re == nil {
-		current = now
+	now, re := h.Get(ctx, issueID)
+	if re != nil {
+		// The host reported the removal as written, but the latest state
+		// could not be read. Report exactly that, keep the removal
+		// pending, and never present the stale pre-call labels as
+		// current: until a fresh read confirms the absence the issue
+		// must not be treated as unprotected.
+		latestevid := removed
+		if latestevid.ID == "" {
+			latestevid = prev.Issue
+		}
+		return latestevid, fmt.Errorf("the removal was reported as written but the latest state could not be read; the %s removal stays pending and the issue must not be treated as unprotected until a fresh read confirms it: %w", p.TemporaryIgnoreLabel, re)
 	}
+	current = now
 	if !hasTemporaryIgnore(current) {
 		prev.RemovePending, prev.IgnoreRemoved, prev.Issue = false, true, current
 		if rm := s.atomicWrite(path, prev); rm != nil {

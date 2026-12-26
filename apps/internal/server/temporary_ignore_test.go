@@ -33,7 +33,8 @@ type tempIgnoreRemote struct {
 	// error (the response was lost).
 	getCalls int // total Get calls, for getFailNth
 
-	preflightRemove error
+	preflightRemove     error
+	preflightRemoveWith error // fails before any mutation but returns the stored issue with the error
 	failRemove      error
 	loseRemove      bool
 
@@ -47,6 +48,8 @@ type tempIgnoreRemote struct {
 	// Identity-preservation injections (one-shot unless noted).
 	getErr       error  // the Get numbered getFailNth fails with this error
 	getFailNth   int    // 1-based total Get call number to fail; 0 disables
+	onGet        func() // runs inside the Get numbered getHookNth, before it returns
+	getHookNth   int    // 1-based total Get call number to hook; 0 disables
 	duringCreate func() // runs inside CreateWithTemporaryIgnore before it returns
 	duringRemove func() // runs inside RemoveTemporaryIgnore before it mutates
 
@@ -159,6 +162,18 @@ func (h *tempIgnoreRemote) RemoveTemporaryIgnore(ctx context.Context, issueID, r
 		h.preflightRemove = nil
 		return p.Issue{}, &p.PreflightError{Err: e}
 	}
+	if h.preflightRemoveWith != nil {
+		// A no-write refusal whose result still carries the host's own
+		// latest read of the issue (an external label change happened
+		// before the refusal).
+		e := h.preflightRemoveWith
+		h.preflightRemoveWith = nil
+		stored, ok := h.remote[issueID]
+		if !ok {
+			return p.Issue{}, &p.PreflightError{Err: e}
+		}
+		return stored, &p.PreflightError{Err: e}
+	}
 	// Ownership: the backend verifies the request marker before writing.
 	label := "request:" + requestLabel(request)
 	found := false
@@ -202,6 +217,9 @@ func (h *tempIgnoreRemote) Get(_ context.Context, id string) (p.Issue, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.getCalls++
+	if h.onGet != nil && h.getHookNth == h.getCalls {
+		h.onGet()
+	}
 	if h.getFailNth == h.getCalls {
 		return p.Issue{}, h.getErr
 	}
