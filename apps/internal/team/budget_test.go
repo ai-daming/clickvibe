@@ -124,10 +124,12 @@ func TestBudgetExcludesRealHumanWait(t *testing.T) {
 	var askedAt time.Time
 	answered := false
 	questions := 0
+	questionID := ""
 	sink.onComment = func(c p.Comment) error {
 		if c.NeedsInput {
 			askedAt = time.Now()
 			questions++
+			questionID = c.RequestID
 		}
 		return nil
 	}
@@ -142,7 +144,7 @@ func TestBudgetExcludesRealHumanWait(t *testing.T) {
 			return
 		}
 		answered = true
-		sink.comments = append(sink.comments, p.Comment{ID: "u1", Role: "user", Author: "pm", Text: "proceed as planned"})
+		sink.comments = append(sink.comments, p.Comment{ID: "u1", Role: "user", Author: "pm", Text: "proceed as planned", QuestionID: questionID})
 	}
 	models := p.Models{Lead: lead, TimeoutSeconds: 30, MaxRunSeconds: 2}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)

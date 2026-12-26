@@ -36,7 +36,8 @@ func TestDiscussPromptCarriesConfirmedHistoryAndCurrentMessageOnly(t *testing.T)
 		{Role: "user", Text: "上一轮确认过：只交付结果，不引入新依赖", Attachments: []Attachment{{Name: "log", Ref: "repo://a/log"}}},
 		{Role: "assistant", Text: "缺少信息\n请补充截图"},
 	}
-	raw := buildDiscussPrompt("demo", hist, "第三轮消息", atts)
+	cur := message{Role: "user", Text: "第三轮消息", Attachments: atts}
+	raw := buildDiscussPrompt("demo", hist, &cur)
 	if !strings.HasPrefix(raw, modelInstructions) {
 		t.Fatalf("prompt must start with standing instructions")
 	}
@@ -131,21 +132,23 @@ func TestPreparePromptCarriesContractNotesAndOpenIssuesOnly(t *testing.T) {
 	}
 }
 
-func TestDiscussPromptHistoryClipping(t *testing.T) {
+func TestDiscussPromptMessageClipping(t *testing.T) {
 	var hist []message
-	for i := 0; i < 25; i++ {
+	for i := 0; i < 26; i++ {
 		hist = append(hist, message{Role: "user", Text: "历史消息-" + string(rune('a'+i))})
 	}
 	long := strings.Repeat("史", 2500) + "\n尾行"
 	hist = append(hist, message{Role: "user", Text: long, Attachments: []Attachment{{Name: "f", Ref: "repo://f"}}})
 	cur := strings.Repeat("当", 2500)
-	raw := buildDiscussPrompt("demo", hist, cur, nil)
-	if strings.Contains(raw, "历史消息-a") || strings.Contains(raw, "历史消息-f") || !strings.Contains(raw, "历史消息-g") {
-		t.Fatalf("history must drop the 6 oldest of 26 turns: %s", raw)
+	curMsg := message{Role: "user", Text: cur}
+	raw := buildDiscussPrompt("demo", hist, &curMsg)
+	// The window/recovery layer owns which turns render; the renderer keeps
+	// every turn it is given, clipped per message.
+	if !strings.Contains(raw, "历史消息-a") {
+		t.Fatalf("all provided history must render: %s", raw)
 	}
-	// 共保留 20 条：19 条普通前缀加第 26 条长消息。
-	if strings.Count(raw, "历史消息-") != 19 {
-		t.Fatalf("history must keep exactly 20 turns: %s", raw)
+	if strings.Count(raw, "历史消息-") != 26 {
+		t.Fatalf("history must keep every provided turn: %d", strings.Count(raw, "历史消息-"))
 	}
 	if strings.Contains(raw, strings.Repeat("史", 2001)) || strings.Contains(raw, "尾行") {
 		t.Fatalf("history must be clipped to 2000 runes with tail line gone: %s", raw)

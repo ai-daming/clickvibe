@@ -97,7 +97,21 @@ func (s *Server) proposeBody(ctx context.Context, key string, prop p.Proposal) e
 	if d.Proposal != nil && d.Proposal.Status == "applying" {
 		return errors.New("an earlier body proposal is still being written; verify its result first")
 	}
-	d.Proposal = &proposal{Title: title, Body: body, Reason: strings.TrimSpace(prop.Reason), Base: prop.Digest, ID: token(), At: s.now().UTC()}
+	// A newer Lead sends the ask identity with the proposal so a rejection
+	// arriving before the ask is posted still binds that exact future wait.
+	// Older callers omit it; linkProposalQuestion links the ask when posted.
+	// A pre-supplied identity must be well formed and cannot claim a wait
+	// another live ask already owns.
+	question := strings.TrimSpace(prop.QuestionID)
+	if question != "" {
+		if !p.ValidID(question) {
+			return errors.New("proposal question id is invalid")
+		}
+		if cur := s.currentWaitID(pr, j.Issue.ID, &d); cur == question {
+			return errors.New("proposal question id already names a live wait")
+		}
+	}
+	d.Proposal = &proposal{Title: title, Body: body, Reason: strings.TrimSpace(prop.Reason), Base: prop.Digest, ID: token(), Question: question, At: s.now().UTC()}
 	if err := d.save(ctx, pr, j.Issue.ID); err != nil {
 		return err
 	}
@@ -122,10 +136,11 @@ func (s *Server) decideBody(ctx context.Context, pr p.Project, i p.Issue, d *dec
 }
 
 // rejectBody discards the proposal. The body is untouched, so reviews,
-// approvals and the recorded spec stay valid; the record comment wakes a
-// live waiting team, so a rejection never stalls the run. Only the hold that
-// waits on this proposal's own ask is released — an unrelated hold or a
-// cancellation stays.
+// approvals and the recorded spec stay valid; the record comment carries
+// the proposal's authenticated ask identity so it answers that exact
+// question and wakes a live waiting team without closing a replacement
+// question. Only the hold that waits on this proposal's own ask is released
+// — an unrelated hold or a cancellation stays.
 func (s *Server) rejectBody(ctx context.Context, pr p.Project, i p.Issue, d *decision, a p.Action) error {
 	if d.Proposal.Status == "applying" {
 		return s.refuseEffect(a, "正文修改正在写入，请先核对写入结果再拒绝", "提案仍为 applying，正文未变更")
@@ -151,7 +166,9 @@ func (s *Server) rejectBody(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	if text == "" {
 		text = "已拒绝正文修改提案，按当前正文继续。"
 	}
-	if err := s.postComment(ctx, pr.Name, i.ID, p.Comment{Role: "user", Text: text, RequestID: a.RequestID}); err != nil {
+	propQuestion := d.Proposal.Question
+	if err := s.postComment(ctx, pr.Name, i.ID, p.Comment{Role: "user", Text: text,
+		RequestID: a.RequestID, QuestionID: propQuestion}); err != nil {
 		return s.auditFailure(a, err, "拒绝理由评论未确认；提案保留，正文未变更")
 	}
 	waiting := d.Proposal.Waiting

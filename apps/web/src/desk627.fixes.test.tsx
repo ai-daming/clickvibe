@@ -484,7 +484,7 @@ describe('#729 request identity across unknown outcomes', () => {
       // The retry must still reconcile the ORIGINAL reply (same id, same
       // expected_status), never degrade into plain talk. While the retry
       // is in flight the "results unconfirmed" banner stays hidden.
-      await user.click(screen.getByRole('button', { name: '发送' }))
+      await user.click(screen.getByRole('button', { name: '核对说明' }))
       expect(screen.queryByTestId('intent-pending')).not.toBeInTheDocument()
       await vi.waitFor(() => expect(fetchMock.mock.calls.filter(([p]) => p === '/api/actions')).toHaveLength(2))
       const bodies = fetchMock.mock.calls
@@ -534,7 +534,7 @@ describe('#729 request identity across unknown outcomes', () => {
     // the SAME operation (same id — the server dedupes), not a duplicate
     // upload with a fresh identity.
     await user.type(input, '，优先改边栏')
-    await user.click(screen.getByRole('button', { name: '发送' }))
+    await user.click(screen.getByRole('button', { name: '核对说明' }))
     await vi.waitFor(() => {
       expect(fetchMock.mock.calls.filter(([p]) => p === '/api/conversations/talk')).toHaveLength(2)
       expect(fetchMock.mock.calls.filter(([p]) => p === '/api/actions')).toHaveLength(1)

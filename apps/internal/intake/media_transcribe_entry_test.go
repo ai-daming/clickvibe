@@ -53,7 +53,8 @@ func TestDiscussionEntryAdoptsTranscription(t *testing.T) {
 // 旧转写不被覆盖——入口层面对晚到结果只有核对价值，不推翻更正。
 func TestLatestNegationCorrectionBeatsLateTranscription(t *testing.T) {
 	// 讨论与草稿共用入口提示词，必须携带更正优先与晚到重验契约。
-	prompt := buildDiscussPrompt("demo", nil, "不是自动扩容，是手动扩容", nil)
+	cur := message{Role: "user", Text: "不是自动扩容，是手动扩容"}
+	prompt := buildDiscussPrompt("demo", nil, &cur)
 	for _, want := range []string{
 		"changing wording, a negation, or the scope",
 		"old transcriptions and the original audio are only for verification",
@@ -95,7 +96,8 @@ func TestLatestNegationCorrectionBeatsLateTranscription(t *testing.T) {
 		t.Fatalf("更正后原件回听失败: %v", err)
 	}
 	// 入口最终响应携带更正后的用户措辞（草稿与后续引用的依据）。
-	prompt = buildDiscussPrompt("demo", []message{{Role: "assistant", Text: "已记录：手动扩容"}, {Role: "user", Text: "不是自动扩容，是手动扩容"}}, "对，就按手动扩容整理", nil)
+	cur = message{Role: "user", Text: "对，就按手动扩容整理"}
+	prompt = buildDiscussPrompt("demo", []message{{Role: "assistant", Text: "已记录：手动扩容"}, {Role: "user", Text: "不是自动扩容，是手动扩容"}}, &cur)
 	if !strings.Contains(prompt, "手动扩容") || !strings.Contains(prompt, "不是自动扩容") {
 		t.Fatalf("入口应携带更正前后的完整对话上下文")
 	}

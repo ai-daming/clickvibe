@@ -970,7 +970,7 @@ describe('#835 composer recipients and operation scope', () => {
     fireEvent.click(screen.getByRole('button', { name: '发送' }))
     expect(await screen.findByTestId('intent-pending')).toHaveTextContent('原操作为附件发送')
     fireEvent.change(input, { target: { value: '' } })
-    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    fireEvent.click(screen.getByRole('button', { name: '核对说明' }))
     expect(await screen.findByTestId('sent-attachments')).toHaveTextContent('draft.png')
     expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(['/api/conversations/talk', '/api/conversations/talk'])
     const [first, retry] = fetchMock.mock.calls.map(([, init]) => JSON.parse(String((init?.body as FormData).get('payload'))))
@@ -1056,7 +1056,7 @@ describe('#876 execution results and wait identity', () => {
     expect(fetchMock).not.toHaveBeenCalled()
     expect(input).toHaveValue('华东')
     fireEvent.click(screen.getByRole('button', { name: '已核对，改发当前工单' }))
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '发送' })) })
+    await act(async () => { fireEvent.click(screen.getByTestId('send-answer')) })
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({
       action: 'reply', expected_status: 'needs_input', expected_wait_id: 'b',
     })
@@ -1115,24 +1115,27 @@ describe('#876 execution results and wait identity', () => {
     expect(screen.getByRole('menuitem', { name: '恢复' })).toBeEnabled()
   })
 
-  it('preserves the attachment request and skips the answer if its receipt arrives after replacement', async () => {
+  it('keeps a plain comment with attachments one talk and retries it verbatim across a question replacement', async () => {
     const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
       .mockRejectedValueOnce(new TypeError('Failed to fetch'))
     vi.stubGlobal('fetch', fetchMock)
     const view = renderChat(conv, makeItem({ status: 'needs_input', result: ask('a') }))
     const input = screen.getByLabelText('开发对话输入框')
+    // #950: with a question shown, a plain send is one ordinary comment
+    // (text and attachments together) that never answers the question.
     fireEvent.change(input, { target: { value: '华东' } })
     fireEvent.paste(input, { clipboardData: { files: [new File(['log'], 'trace.txt')] } })
     fireEvent.click(screen.getByRole('button', { name: '发送' }))
-    expect(await screen.findByTestId('intent-pending')).toHaveTextContent('附件发送')
+    expect(await screen.findByTestId('intent-pending')).toHaveTextContent('工单留言')
     view.update(conv, makeItem({ status: 'needs_input', result: ask('b') }))
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '发送' })) })
     expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(['/api/conversations/talk', '/api/conversations/talk'])
     const [first, retry] = fetchMock.mock.calls.map(([, init]) => JSON.parse(String((init?.body as FormData).get('payload'))))
-    expect(first).toMatchObject({ text: '', expected_wait_id: '' })
+    expect(first).toMatchObject({ text: '华东', expected_wait_id: 'a' })
+    expect(first).not.toHaveProperty('question_id')
     expect(retry).toEqual(first)
-    expect(screen.getByTestId('sent-attachments')).toHaveTextContent('trace.txt')
-    expect(input).toHaveValue('华东')
+    expect(screen.queryByTestId('sent-attachments')).not.toBeInTheDocument()
+    expect(input).toHaveValue('')
   })
 
   it.each(['paused', 'blocked'])('shows consequences and binds the action for %s', async (status) => {

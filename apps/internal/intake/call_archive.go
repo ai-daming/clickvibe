@@ -111,16 +111,25 @@ func newRoundCapture(cfg Config, token string, q dialog.Request, sink archiveWri
 			Project:      q.Project,
 		}
 	}
-	messageID := ""
-	if n := len(q.Messages); n > 0 {
-		messageID = q.Messages[n-1].ID
-	}
-	if messageID == "" && len(q.Messages) > 0 && q.Messages[len(q.Messages)-1].Seq > 0 {
-		// Legacy fallback key when the Connector has not added Message.ID.
-		messageID = fmt.Sprintf("mseq-%d", q.Messages[len(q.Messages)-1].Seq)
+	// The call evidence keys to the triggering event (#949): an explicit
+	// triggering message uses its ID; a start operation round has no
+	// triggering message and anchors on its decision sequence instead of
+	// whatever message the window happens to end with.
+	messageID := q.TriggerMessageID()
+	if messageID == "" && q.Trigger.Kind == "" {
+		// Legacy inference: the window's last message keyed the evidence.
+		if n := len(q.Messages); n > 0 {
+			messageID = q.Messages[n-1].ID
+			if messageID == "" && q.Messages[n-1].Seq > 0 {
+				messageID = fmt.Sprintf("mseq-%d", q.Messages[n-1].Seq)
+			}
+		}
 	}
 	confirmTag := ""
-	if messageID == "" {
+	if messageID == "" && q.Event() == dialog.TriggerStart && q.ArchiveSeq > 0 {
+		confirmTag = fmt.Sprintf("start:%d", q.ArchiveSeq)
+	}
+	if messageID == "" && confirmTag == "" {
 		if q.Pending != nil && q.Pending.RequestID != "" {
 			confirmTag = q.Pending.RequestID
 		} else if q.Pending != nil && q.Pending.Version > 0 {

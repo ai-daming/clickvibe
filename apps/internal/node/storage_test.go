@@ -31,6 +31,12 @@ import (
 
 func storageConfig(t *testing.T, runtime, cache string) Config {
 	t.Helper()
+	if cache == "" {
+		// Own managed cache root: an unconfigured path would resolve the
+		// ambient install-default cache, whose size and state depend on the
+		// host and can make a full run fail where an isolated run passes.
+		cache = filepath.Join(t.TempDir(), "cache")
+	}
 	return Config{Runtime: runtime, Capacity: 1, PollSeconds: 1, GoBuildCache: cache,
 		Models: p.Models{Lead: []string{"x"}, Worker: []string{"x"}, Reviewer: []string{"x"}}}
 }

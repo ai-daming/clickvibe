@@ -63,6 +63,8 @@ func processingCard(b cardBind) map[string]any {
 		action = "正在处理恢复执行请求"
 	case b.Action == "reply" && b.Status == "approval":
 		action = "正在处理返工要求"
+	case b.Action == "reply" && b.Status == "running":
+		action = "正在处理答复请求"
 	default:
 		action = "正在处理补充要求"
 	case b.Action == "start":

@@ -30,4 +30,7 @@ func TestNeedsInputRecordsBodyProposalBeforeAsking(t *testing.T) {
 	if prop.Digest != j.Digest || prop.Title != "修正后的验收" || prop.Body != "## Acceptance Criteria\n- [ ] 修复登录超时" || prop.Reason != "验收标准需要修正" {
 		t.Fatalf("proposal must be bound to the claimed version: %+v", prop)
 	}
+	if len(sink.comments) != 1 || prop.QuestionID == "" || prop.QuestionID != sink.comments[0].RequestID {
+		t.Fatalf("proposal must carry the exact ask identity before posting it: proposal=%+v comments=%+v", prop, sink.comments)
+	}
 }

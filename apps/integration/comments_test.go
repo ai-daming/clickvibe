@@ -28,7 +28,7 @@ func TestFeishuIssueCommentsAcrossChannels(t *testing.T) {
 	pr := repo(t)
 	pr.Manual = true
 	desk, _ := open(t, pr, t.TempDir())
-	replies := make(chan string, 6)
+	replies := make(chan string, 16)
 	var downloads, progressPosts atomic.Int32
 	progress := make(chan string, 16)
 	releasePatch := make(chan struct{})
@@ -57,7 +57,7 @@ func TestFeishuIssueCommentsAcrossChannels(t *testing.T) {
 				return
 			}
 			fmt.Fprint(w, `{"code":0}`)
-		case "/open-apis/im/v1/messages/om_resume", "/open-apis/im/v1/messages/om_approve":
+		case "/open-apis/im/v1/messages/om_resume", "/open-apis/im/v1/messages/om_approve", "/open-apis/im/v1/messages/om_reply":
 			var m struct{ Content string }
 			if r.Method != http.MethodPatch || json.NewDecoder(r.Body).Decode(&m) != nil || !json.Valid([]byte(m.Content)) {
 				t.Error("expected original card update")
@@ -92,10 +92,11 @@ func TestFeishuIssueCommentsAcrossChannels(t *testing.T) {
 					return
 				}
 				replies <- "card:" + m.Content
-			} else {
-				replies <- c.Text
+				fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_reply"}}`)
+				return
 			}
-			fmt.Fprint(w, `{"code":0}`)
+			replies <- c.Text
+			fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_text"}}`)
 		default:
 			t.Errorf("unexpected Feishu route %s", r.URL.Path)
 		}
@@ -146,16 +147,100 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	}
 	receive := func(want string) string {
 		t.Helper()
-		select {
-		case got := <-replies:
-			if !strings.Contains(got, want) {
+		deadline := time.After(15 * time.Second)
+		for {
+			select {
+			case got := <-replies:
+				if strings.Contains(got, want) {
+					return got
+				}
+				// An answer card emitted after an ordinary comment is not a
+				// text notice; only card expectations inspect card messages.
+				if strings.HasPrefix(got, "card:") && !strings.HasPrefix(want, "card:") {
+					continue
+				}
 				t.Fatalf("Feishu wanted %q, got %q", want, got)
+			case <-deadline:
+				t.Fatal("Feishu reply timed out", want)
+				return ""
 			}
-			return got
-		case <-time.After(15 * time.Second):
-			t.Fatal("Feishu reply timed out", want)
-			return ""
 		}
+	}
+	// cardElement mirrors the Feishu card JSON 2.0 nodes: buttons carry
+	// signed behaviors, form containers nest more elements.
+	type cardElement struct {
+		Tag       string
+		Behaviors []struct{ Value json.RawMessage }
+		Elements  []cardElement
+	}
+	// clickCard drives one real signed card callback through the public
+	// webhook, with optional form fields. It returns the in-place patch of
+	// the clicked card.
+	clickCard := func(card, action string, form map[string]string) string {
+		t.Helper()
+		var doc struct {
+			Body struct {
+				Elements []cardElement
+			}
+		}
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(card, "card:")), &doc); err != nil {
+			t.Fatal(err)
+		}
+		// #668 prepends decision facts to approval cards, so the signed
+		// button is no longer the first element: search by action instead.
+		var value json.RawMessage
+		var walk func(els []cardElement)
+		walk = func(els []cardElement) {
+			for _, el := range els {
+				if el.Tag != "button" {
+					walk(el.Elements)
+					continue
+				}
+				for _, b := range el.Behaviors {
+					var v struct{ Action string }
+					if err := json.Unmarshal(b.Value, &v); err != nil {
+						t.Fatal(err, string(b.Value))
+					}
+					if v.Action == action && value == nil {
+						value = b.Value
+					}
+				}
+			}
+		}
+		walk(doc.Body.Elements)
+		if value == nil {
+			t.Fatalf("no signed %q button on card: %s", action, card)
+		}
+		actionPayload := map[string]any{"value": value}
+		if form != nil {
+			actionPayload["form_value"] = form
+		}
+		event := map[string]any{
+			"schema": "2.0",
+			"header": map[string]any{
+				"event_id": "evt_" + action, "app_id": "app", "token": "verify",
+				"event_type": "card.action.trigger",
+			},
+			"event": map[string]any{
+				"operator": map[string]string{"open_id": "uid"},
+				"context":  map[string]string{"open_chat_id": "group", "open_message_id": "om_" + action},
+				"action":   actionPayload,
+			},
+		}
+		body, err := json.Marshal(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := http.Post(srv.URL+"/feishu/webhook", "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		ack, err := io.ReadAll(res.Body)
+		if err != nil || res.StatusCode != 200 || !bytes.Contains(ack, []byte(`"type":"raw"`)) || bytes.Contains(ack, []byte(`"behaviors"`)) {
+			t.Fatalf("expected immediate non-actionable card, got %s %v", ack, err)
+		}
+		return receive("om_" + action + ":")
 	}
 	ctx := t.Context()
 	send("m1", "私聊草稿已确认，可以开始了")
@@ -192,11 +277,17 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	expectProgress("当前无需你操作")
 	const question = "用绿色还是蓝色？"
 	const answer = "第二个，浅一些"
+	const cardAnswer = "明确答复：浅一些"
 	if err = cli.Comment(ctx, p.Comment{RequestID: "ask123", Role: "lead", Text: question, NeedsInput: true}); err != nil {
 		t.Fatal(err)
 	}
-	if alert := receive(question); !strings.HasPrefix(alert, "🟠 等待你答复") || !strings.Contains(alert, "#"+j.Issue.ID) || !strings.Contains(alert, "直接回复") {
+	if alert := receive(question); !strings.HasPrefix(alert, "🟠 等待你答复") || !strings.Contains(alert, "#"+j.Issue.ID) ||
+		!strings.Contains(alert, "答复卡片") || !strings.Contains(alert, "普通话题留言") || !strings.Contains(alert, "Web Console") {
 		t.Fatal(alert)
+	}
+	questionCard := receive("card:")
+	if !strings.Contains(questionCard, question) || !strings.Contains(questionCard, `"action":"reply"`) || !strings.Contains(questionCard, `"wait_id":"ask123"`) {
+		t.Fatalf("question card must expose the bound reply form: %s", questionCard)
 	}
 	if it, cs, err := desk.Discussion(ctx, pr.Name, j.Issue.ID); err != nil || it.Status != "running" || it.QuestionID != "ask123" || it.Detail != question || len(cs) != 1 || cs[0].RequestID != it.QuestionID {
 		t.Fatal("missing live question", it, cs, err)
@@ -212,8 +303,20 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 		}
 		time.Sleep(40 * time.Millisecond)
 	}
-	if err != nil || downloads.Load() != 1 || len(got) != 2 || got[0].Text != question || got[1].Text != answer || got[1].Role != "user" {
+	if err != nil || downloads.Load() != 1 || len(got) != 2 || got[0].Text != question || got[1].Text != answer || got[1].Role != "user" || got[1].QuestionID != "" {
 		t.Fatal(err, got)
+	}
+	// An ordinary Feishu reply (even with an attachment) is a supplement:
+	// it adds its comment but leaves the live question and its options.
+	if it, err := desk.Item(ctx, pr.Name, j.Issue.ID); err != nil || it.QuestionID != "ask123" || it.Status != "running" {
+		t.Fatal("plain Feishu reply cleared the live question", it, err)
+	}
+	// No refreshed answer card is emitted for an ordinary reply: the card
+	// stays bound to ask123 exactly as delivered; only its signed form decides.
+	select {
+	case extra := <-replies:
+		t.Fatalf("ordinary reply must not emit a new card: %s", extra)
+	case <-time.After(200 * time.Millisecond):
 	}
 	if err = cli.Comment(ctx, p.Comment{RequestID: "lead-reply", Role: "lead", Text: "收到，改用浅蓝色"}); err != nil {
 		t.Fatal(err)
@@ -221,8 +324,17 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	if msg := receive("浅蓝色"); strings.Contains(msg, "等待你答复") {
 		t.Fatal("ordinary progress was marked as a question", msg)
 	}
+	if it, err := desk.Item(ctx, pr.Name, j.Issue.ID); err != nil || it.QuestionID != "ask123" || it.Status != "running" {
+		t.Fatal("ordinary Lead comment cleared the live question", it, err)
+	}
+	// Only the signed Feishu answer card submits a bound reply to the exact
+	// question it showed; the server (not a manually written answered event)
+	// ends that question.
+	if result := clickCard(questionCard, "reply", map[string]string{"feedback": cardAnswer}); !strings.Contains(result, "已提交答复") {
+		t.Fatal(result)
+	}
 	if it, err := desk.Item(ctx, pr.Name, j.Issue.ID); err != nil || it.QuestionID != "" || it.Status != "running" {
-		t.Fatal("Feishu reply did not clear the question", it, err)
+		t.Fatal("signed Feishu answer did not clear the question", it, err)
 	}
 	req, _ := http.NewRequest("GET", srv.URL+"/api/issues/discussion?project="+pr.Name+"&issue="+j.Issue.ID, nil)
 	req.SetBasicAuth("admin", "pw")
@@ -232,11 +344,11 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
-	if err != nil || resp.StatusCode != 200 || !bytes.Contains(data, []byte(question)) || bytes.Count(data, []byte(answer)) != 1 || bytes.Contains(data, []byte("私聊草稿")) || bytes.Contains(data, []byte("private")) {
+	if err != nil || resp.StatusCode != 200 || !bytes.Contains(data, []byte(question)) || bytes.Count(data, []byte(answer)) != 1 || bytes.Count(data, []byte(cardAnswer)) != 1 || bytes.Contains(data, []byte("私聊草稿")) || bytes.Contains(data, []byte("private")) {
 		t.Fatal(err, string(data))
 	}
 	got, err = cli.Comments(ctx)
-	if err != nil || len(got) != 3 {
+	if err != nil || len(got) != 4 || got[3].Text != cardAnswer || got[3].QuestionID != "ask123" {
 		t.Fatal(got, err)
 	}
 	if err = desk.Finish(ctx, j.Claim, p.Result{Status: "needs_input", Summary: "缺少最终图标", FeedbackDigest: p.FeedbackDigest(p.Transcript(got))}); err != nil {
@@ -254,59 +366,8 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	}
 	// Drive the real signed buttons through the public webhook. A callback
 	// updates its own card, never the thread root or a second message.
-	// cardElement mirrors the Feishu card JSON 2.0 nodes the test walks:
-	// buttons carry signed behaviors, form containers nest more elements.
-	type cardElement struct {
-		Tag       string
-		Behaviors []struct{ Value json.RawMessage }
-		Elements  []cardElement
-	}
 	click := func(card, action string) string {
-		t.Helper()
-		var doc struct {
-			Body struct {
-				Elements []cardElement
-			}
-		}
-		if err := json.Unmarshal([]byte(strings.TrimPrefix(card, "card:")), &doc); err != nil {
-			t.Fatal(err)
-		}
-		// #668 prepends decision facts to approval cards, so the signed
-		// button is no longer the first element: search by action instead.
-		var value json.RawMessage
-		var walk func(els []cardElement)
-		walk = func(els []cardElement) {
-			for _, el := range els {
-				if el.Tag != "button" {
-					walk(el.Elements)
-					continue
-				}
-				for _, b := range el.Behaviors {
-					var v struct{ Action string }
-					if err := json.Unmarshal(b.Value, &v); err != nil {
-						t.Fatal(err, string(b.Value))
-					}
-					if v.Action == action && value == nil {
-						value = b.Value
-					}
-				}
-			}
-		}
-		walk(doc.Body.Elements)
-		if value == nil {
-			t.Fatalf("no signed %q button on card: %s", action, card)
-		}
-		body := fmt.Sprintf(`{"schema":"2.0","header":{"event_id":"evt_%s","app_id":"app","token":"verify","event_type":"card.action.trigger"},"event":{"operator":{"open_id":"uid"},"context":{"open_chat_id":"group","open_message_id":"om_%s"},"action":{"value":%s}}}`, action, action, value)
-		res, err := http.Post(srv.URL+"/feishu/webhook", "application/json", strings.NewReader(body))
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer res.Body.Close()
-		ack, err := io.ReadAll(res.Body)
-		if err != nil || res.StatusCode != 200 || !bytes.Contains(ack, []byte(`"type":"raw"`)) || bytes.Contains(ack, []byte(`"behaviors"`)) {
-			t.Fatalf("expected immediate non-actionable card, got %s %v", ack, err)
-		}
-		return receive("om_" + action + ":")
+		return clickCard(card, action, nil)
 	}
 	if result := click(resume, "resume"); !strings.Contains(result, "恢复") {
 		t.Fatal(result)

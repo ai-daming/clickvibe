@@ -113,7 +113,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   // upload). Editing the reply text never changes it; replacing the File
   // objects or the valid references does.
   const [pendingUpload, setPendingUpload] = useState<{
-    requestId: string; refsJson: string; files: File[]; replyHold: string | null; waitId: string
+    requestId: string; refsJson: string; files: File[]; replyHold: string | null; waitId: string; label: string
   } | null>(null)
   // Direct option answers carry their own identity, separate from the
   // composer intent: clicking an option never consumes or clears the typed
@@ -172,27 +172,53 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   const retryTalk = intent?.kind === 'talk' && intent.scope === scope && intent.text === trimmed &&
     intent.refsJson === refsJson && sameFiles(intent.files, files)
   const retryReply = intent?.kind === 'reply' && intent.text === trimmed
-  const replying = devMode && (retryUpload || retryReply || (!retryTalk && item?.status === 'needs_input'))
-  const activeLead = item?.status === 'running' && item.progress?.stage !== '等待合入'
   const waitId = itemWaitId(item)
+  const currentQuestionId = item?.question_id ?? ''
+  const convIssueId = conv.issue_id ?? ''
+  // A live question keeps a plain send on the talk path; answering is an
+  // explicit gesture (option click or 「答复问题」) or an unclassified hold
+  // clarification, never an inference from needs_input with a question shown.
+  const wantsReply = retryUpload || retryReply ||
+    (!retryTalk && item?.status === 'needs_input' && !currentQuestion(item))
+  const activeLead = item?.status === 'running' && item.progress?.stage !== '等待合入'
   const expectedWaitId = draftWaitId ?? waitId
   const draftWaitChanged = devMode && draftWaitId !== null && draftWaitId !== waitId
   const draftNeedsReview = draftWaitChanged && !retryTalk && !retryReply && !retryUpload
-  // Ordinary comments can release a live Lead question. A persisted hold
-  // is changed by the reply/resume action, which has its own wait scope.
-  const commentWaitId = activeLead ? item?.question_id ?? '' : ''
+  // Ordinary comments can release nothing (#950): they still carry the
+  // wait identity the composer saw (#876 barrier) but the Server treats
+  // them as supplements — only a bound reply or option answer clears a
+  // question. A shown question binds to its verified wait identity; a live
+  // Lead question binds to the question ID the desk exposed.
+  const commentWaitId = currentQuestion(item) ? waitId : activeLead ? item?.question_id ?? '' : ''
+  // A pending reply or reply-bound upload is a reconciliation, not a fresh
+  // send: the primary button (and the shortcut, which triggers the same
+  // action) must say so instead of hiding an old-reply retry behind 「发送」.
+  // A plain talk retry keeps its 「发送」 label — it reconciles a comment.
+  const retryReplyLabel = retryReply
+    ? (intent?.kind === 'reply' ? intent.label : '说明')
+    : retryUpload
+      ? (pendingUpload?.label || '答复')
+      : ''
   const resultNotice = issueNotice(item)
-  const recipient = composerRecipient(devMode, item, activeLead)
+  const recipient = composerRecipient(devMode, item, activeLead, retryReplyLabel || null)
   const lastLead = [...(issueMessages ?? conv.messages)].reverse().find((message) => message.role === 'lead')
   const leadReceipt = JSON.stringify([lastLead?.at, lastLead?.text])
   useEffect(() => {
     setWaitingForLead((baseline) => baseline === leadReceipt && activeLead ? baseline : null)
   }, [activeLead, leadReceipt])
-  const replyHold = item?.status === 'needs_input' ? JSON.stringify([waitId, waitId ? '' : item.detail]) : null
+  // The comparable wait identity an attachment-riding reply is bound to:
+  // a needs_input hold keeps its [waitId, detail] pair; a running team
+  // question keeps ['running', questionId] — the question the composer
+  // saw. An unchanged question lets the reply text deliver after the
+  // upload; a replaced question (or status change) fails the comparison
+  // and blocks the stale body instead of echoing the old hold as null.
+  const replyHold = item?.status === 'needs_input'
+    ? JSON.stringify([waitId, waitId ? '' : item.detail])
+    : currentQuestion(item) && waitId
+      ? JSON.stringify(['running', waitId])
+      : null
   const currentReplyHold = useRef(replyHold)
   useLayoutEffect(() => { currentReplyHold.current = replyHold }, [replyHold])
-  const currentQuestionId = item?.question_id ?? ''
-  const convIssueId = conv.issue_id ?? ''
   const activeOptionIntent =
     optionIntent &&
     currentQuestionId &&
@@ -242,7 +268,9 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     setAtts(next)
   }
 
-  const send = async () => {
+  const send = async (explicitAnswer = false) => {
+    const answering = explicitAnswer && !!currentQuestion(item)
+    const replyRound = wantsReply || answering
     if (composerDisabled || sending.current || optionSending.current || draftNeedsReview) return
     setError(null)
     for (let i = 0; !retryReply && i < rows.length; i++) {
@@ -255,6 +283,14 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
       setError('请输入消息或添加附件')
       return
     }
+    if (replyRound && retryTalk && !retryUpload) {
+      // #950: an unresolved plain comment with the same content keeps its
+      // own request identity. An answer gesture must not fork a second
+      // upload (new id) beside it — the original comment has to be
+      // reconciled on its own endpoint first (#876).
+      setError('上一条相同内容的工单留言结果未确认。请先用「发送」核对原留言，再答复问题。')
+      return
+    }
     if (!devMode) {
       setInputOwner('private-talk')
       await intake.send(text, files, atts.refs, async () => {
@@ -265,16 +301,16 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
       })
       return
     }
-    if (replying && !trimmed && !retryUpload) {
+    if (replyRound && !trimmed && !retryUpload) {
       setError(currentQuestion(item) ? '答复需要文字内容，请先输入答复正文' : '请先填写说明，再发送附件。')
       return
     }
     sending.current = true
     setBusy(true)
-    const replyLabel = retryReply ? intent.label : currentQuestion(item) ? '答复' : '说明'
-    let phase = replying ? replyLabel : devMode ? '工单留言' : '需求讨论'
+    const replyLabel = retryReply ? intent.label : answering ? '答复' : '说明'
+    let phase = replyRound ? replyLabel : devMode ? '工单留言' : '需求讨论'
     try {
-      if (replying) {
+      if (replyRound) {
         // The reply action cannot carry files. When valid attachments are
         // pending, they ride a files-only dev talk comment first; the
         // text itself goes through the reply action exactly once, so
@@ -286,7 +322,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
           const uploadWaitId = retryUpload ? pendingUpload.waitId : commentWaitId
           // Saved before the request: a lost receipt retries this exact
           // upload round instead of creating a duplicate one.
-          setPendingUpload({ requestId: uploadId, refsJson, files, replyHold: originalHold, waitId: uploadWaitId })
+          setPendingUpload({ requestId: uploadId, refsJson, files, replyHold: originalHold, waitId: uploadWaitId, label: replyLabel })
           await submitTalk({
             project: conv.project,
             text: '',
@@ -328,6 +364,9 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
                 text: trimmed,
                 waitId: expectedWaitId,
                 label: replyLabel,
+                // The desk status the answer was composed under; a retry
+                // reconciles the original request, not the current poll.
+                status: item?.status ?? '',
               }
         setIntent(replyIntent)
         phase = replyLabel
@@ -336,7 +375,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
           issue: conv.issue_id,
           action: 'reply',
           text: trimmed,
-          expected_status: 'needs_input',
+          expected_status: replyIntent.status,
           expected_wait_id: replyIntent.waitId,
           request_id: replyIntent.requestId,
         })
@@ -742,27 +781,56 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
           className="w-full resize-y rounded-xl border border-line bg-surfaceRaised p-3 text-sm focus:border-accent focus:outline-none"
         />
         <AttachmentEditor value={atts} onChange={(next) => { if (!composerDisabled) updateAttachments(next) }} onError={setError} disabled={composerDisabled} />
-        <div className="flex justify-end">
+        <div className="flex justify-end gap-2">
+          {currentQuestion(item) && (
+            <button
+              type="button"
+              data-testid="send-answer"
+              disabled={composerDisabled || draftNeedsReview}
+              onClick={() => void send(true)}
+              className="rounded-lg border border-accent px-4 py-1.5 text-sm font-medium text-accent hover:bg-accentSoft disabled:opacity-50"
+            >
+              答复问题
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void send()}
             disabled={composerDisabled || draftNeedsReview}
             className="rounded-lg bg-accent px-4 py-1.5 text-sm font-medium text-white hover:opacity-90 disabled:opacity-50"
           >
-            {busy || intake.pending?.state === 'writing' && intake.pending.operation.kind === 'talk' ? '发送中…' : '发送'}
+            {busy
+              ? (retryReplyLabel ? '核对中…' : '发送中…')
+              : intake.pending?.state === 'writing' && intake.pending.operation.kind === 'talk'
+                ? '发送中…'
+                : retryReplyLabel ? `核对${retryReplyLabel}` : '发送'}
           </button>
         </div>
       </div>
     </section>
   )
 }
-function composerRecipient(devMode: boolean, item: Item | undefined, activeLead: boolean) {
+function composerRecipient(devMode: boolean, item: Item | undefined, activeLead: boolean, retryReplyLabel: string | null = null) {
   if (!devMode) return { label: '需求讨论 · 私有', placeholder: '继续描述或补充需求…' }
   const proposalNote = item?.proposal
     ? '正文修改提案请在「工单正文」中采纳或拒绝；这里的留言不会代替正文决定。'
     : ''
+  if (retryReplyLabel) {
+    const placeholder = currentQuestion(item)
+      ? '核对原答复时无需改动；要发新消息请先点「改为新消息」。'
+      : '原问题已不在，重试仍核对原答复请求；要发新消息请先点「改为新消息」。'
+    return {
+      label: `核对${retryReplyLabel} · 结果未确认`,
+      detail: `主按钮和快捷键重试的是原来的${retryReplyLabel}请求（原请求 ID、原等待身份），不会改道、不会重复发送；要发新的工单留言，请先点「改为新消息」。`,
+      placeholder,
+    }
+  }
   if (currentQuestion(item)) {
-    return { label: '答复 · 同步至工单评论', detail: proposalNote || undefined, placeholder: '输入答复…' }
+    return {
+      label: '工单留言 · 不结束当前问题',
+      detail: ['发送仅作为工单留言，不会答复当前问题；要答复，请点击问题选项或选择「答复问题」。', proposalNote].filter(Boolean).join(' '),
+      placeholder: '给团队留言或补充说明…',
+    }
   }
   if (activeLead) return { label: 'Lead · 同步至工单评论', detail: proposalNote || undefined, placeholder: '给 Lead 留言…' }
   if (item?.status === 'needs_input') {

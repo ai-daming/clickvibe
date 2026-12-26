@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
@@ -49,7 +50,7 @@ func (s *Server) Comment(ctx context.Context, project, id string, c p.Comment) e
 	}
 	defer unlock()
 	h := s.hosts[project]
-	if h == nil || id == "" || c.Role != "user" || len(c.Options) > 0 || c.QuestionID != "" {
+	if h == nil || id == "" || c.Role != "user" || len(c.Options) > 0 {
 		return errors.New("invalid issue comment")
 	}
 	if _, err := h.Get(ctx, id); err != nil {
@@ -59,7 +60,13 @@ func (s *Server) Comment(ctx context.Context, project, id string, c p.Comment) e
 	// the waiting instance the caller saw, mirroring the Action guard: a
 	// replaced or unverifiable identity refuses before any external write.
 	// A nil expectation keeps the existing behavior for legacy callers.
-	if c.ExpectedWaitID != nil {
+	//
+	// A comment carrying question_id (#950) is a direct answer to that exact
+	// question, not a supplement: the entry binds it to the verifiable live
+	// question before anything is written. A stale or unverifiable question
+	// refuses, so a late answer can never clear a replacement question, and
+	// postComment releases only the matching question after the write lands.
+	if c.ExpectedWaitID != nil || c.QuestionID != "" {
 		pr, ok := s.projects[project]
 		if !ok {
 			return errors.New("unknown project")
@@ -68,8 +75,72 @@ func (s *Server) Comment(ctx context.Context, project, id string, c p.Comment) e
 		if err != nil {
 			return err
 		}
-		if err := s.checkCommentWaitIdentity(&c, pr, id, &d); err != nil {
-			return err
+		if c.QuestionID != "" {
+			// A reply is text: a blank one is refused locally before any
+			// host read or replay, since the write it retries can never
+			// have happened (postComment refuses blank text).
+			if strings.TrimSpace(c.Text) == "" {
+				return errors.New("empty issue comment")
+			}
+			// Read the thread inside the issue lock before deciding (#950):
+			// a retry whose response was lost and a new request ID answering
+			// an already answered question both reconcile against the real
+			// delivered facts. Same request ID bound to different content
+			// conflicts, and a bound request can never be claimed by an
+			// unbound historical comment.
+			var cs []p.Comment
+			if c.RequestID != "" {
+				done, got, err := s.commentAnswerReplay(ctx, h, project, id, &c)
+				if err != nil {
+					return err
+				}
+				cs = got
+				if done {
+					return nil
+				}
+			} else {
+				cs, err = h.Comments(ctx, id)
+				if err != nil {
+					return fmt.Errorf("%w（读取工单评论核对答复身份失败：%s）", p.ErrReplyUnknown, Safe(err))
+				}
+			}
+			cur := s.currentWaitID(pr, id, &d)
+			if cur == "" {
+				return errors.New("当前没有可核实的待答复问题，工单状态可能已变化，请刷新后重试")
+			}
+			if c.QuestionID != cur {
+				return fmt.Errorf("问题已更新或已处理，请刷新后以最新问题为准（当前等待身份 %s）", cur)
+			}
+			if c.ExpectedWaitID != nil {
+				if err := s.checkCommentWaitIdentity(&c, pr, id, &d); err != nil {
+					return err
+				}
+			}
+			reuse, conflict := s.deliveredAnswerReuseConflict(project, id, cs, c.QuestionID, c.Text, c.RequestID)
+			if conflict {
+				return fmt.Errorf("%w（原问题已有其他答复，请刷新后核对）", p.ErrReplyConflict)
+			}
+			if reuse {
+				s.clearLiveQuestion(project, id, c.QuestionID)
+				return nil
+			}
+			// New writes accept only a real active Team question (#950): a
+			// needs_input wait that outlived its Team stays a persisted fact
+			// on the issue and is completed through the existing Act reply
+			// bound by expected_wait_id, never by a direct comment write
+			// here. This entry has written nothing at this point.
+			if _, started, live := s.ownership(pr.Name, id); !(started && live != "" && live == c.QuestionID) {
+				return errors.New("该待答事项已没有运行中的团队在等待（持久待答事项），请使用带 expected_wait_id 的答复接口处理；此入口未写入任何内容")
+			}
+			if err := s.postComment(ctx, project, id, c); err != nil {
+				return fmt.Errorf("%w（评论写入结果未确认：%s）", p.ErrReplyUnknown, Safe(err))
+			}
+			return nil
+		}
+		if c.ExpectedWaitID != nil {
+			if err := s.checkCommentWaitIdentity(&c, pr, id, &d); err != nil {
+				return err
+			}
 		}
 	}
 	return s.postComment(ctx, project, id, c)
@@ -85,15 +156,15 @@ func (s *Server) postComment(ctx context.Context, project, id string, c p.Commen
 	if err := s.hosts[project].Comment(ctx, id, c); err != nil {
 		return err
 	}
-	if c.Role == "user" {
-		key := s.owner(project, id)
-		if c.QuestionID != "" {
-			// An option answer clears only the exact question it answered,
-			// never a later question.
-			s.setQuestion(key, c.QuestionID, "")
-		} else {
-			s.setQuestion(key, "", "")
-		}
+	if c.Role == "user" && c.QuestionID != "" {
+		// An option answer clears only the exact question it answered,
+		// never a later question. A plain comment or free-text reply is a
+		// supplement (#950): it never implicitly answers the live question.
+		// A bound answer releases its question through the identity its caller
+		// verified at the entry (question_id on Act reply or Comment, or the
+		// wait identity on an Act reply), or through the Team's own answered
+		// event once it actually reads the reply.
+		s.setQuestion(s.owner(project, id), c.QuestionID, "")
 	}
 	return nil
 }

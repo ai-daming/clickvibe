@@ -131,6 +131,9 @@ func (a *archiveFixture) IntakeRecords(_ context.Context, f p.IntakeArchiveFilte
 		if f.Kind != "" && rec.Kind != f.Kind {
 			continue
 		}
+		if rec.Seq < f.FromSeq {
+			continue
+		}
 		rows = append(rows, rec)
 	}
 	sort.SliceStable(rows, func(i, j int) bool {
@@ -223,7 +226,7 @@ func TestArchiveHTTPDurableTokenAndTrustedScope(t *testing.T) {
 	if err != nil || !bytes.Equal(got, []byte("native-session-bytes")) {
 		t.Fatalf("attachment readback: %q %v", got, err)
 	}
-	rows, err := client.ArchiveRecords(t.Context(), "", 0, "")
+	rows, err := client.ArchiveRecords(t.Context(), "", 0, 0, "")
 	if err != nil || len(rows) != 2 {
 		t.Fatalf("records readback: %v %+v", err, rows)
 	}
@@ -239,7 +242,7 @@ func TestArchiveHTTPDurableTokenAndTrustedScope(t *testing.T) {
 	if _, err := other.ArchiveAttachmentBytes(t.Context(), att.Digest); err == nil {
 		t.Fatal("foreign conversation must not read attachment bytes")
 	}
-	if got, err := other.ArchiveRecords(t.Context(), "", 0, ""); err != nil || len(got) != 0 {
+	if got, err := other.ArchiveRecords(t.Context(), "", 0, 0, ""); err != nil || len(got) != 0 {
 		t.Fatalf("foreign records must be empty: %v %+v", err, got)
 	}
 	// Unknown token and missing auth are refused before any archive access.
@@ -345,13 +348,35 @@ func TestArchiveHTTPAttachmentErrorsAndFiltering(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	page, err := client.ArchiveRecords(t.Context(), p.IntakeKindCall, 2, "")
+	page, err := client.ArchiveRecords(t.Context(), p.IntakeKindCall, 0, 2, "")
 	if err != nil || len(page) != 2 || page[0].Key != "call-1" || page[1].Key != "call-2" {
 		t.Fatalf("filter/page: %v %+v", err, page)
 	}
-	after, err := client.ArchiveRecords(t.Context(), p.IntakeKindCall, 0, "call-2")
+	after, err := client.ArchiveRecords(t.Context(), p.IntakeKindCall, 0, 0, "call-2")
 	if err != nil || len(after) != 1 || after[0].Key != "call-3" {
 		t.Fatalf("after cursor: %v %+v", err, after)
+	}
+	// Turn-scoped read (#949): a from_seq floor excludes earlier turns and
+	// the triggering record itself below the base.
+	turn, err := client.ArchiveRecords(t.Context(), p.IntakeKindCall, 12, 0, "")
+	if err != nil || len(turn) != 2 || turn[0].Key != "call-2" || turn[1].Key != "call-3" {
+		t.Fatalf("from_seq turn read: %v %+v", err, turn)
+	}
+	if turn, err = client.ArchiveRecords(t.Context(), p.IntakeKindCall, 11, 1, ""); err != nil || len(turn) != 1 || turn[0].Key != "call-1" {
+		t.Fatalf("from_seq with limit: %v %+v", err, turn)
+	}
+	// A negative floor is a rejected filter, not an unbounded read.
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet,
+		srv.URL+Prefix+"archive/records?"+url.Values{"from_seq": {"-1"}}.Encode(), nil)
+	req.Header.Set("Authorization", "Bearer intake-shared-token")
+	req.Header.Set("X-Intake-Archive", "tok-err")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("negative from_seq must be 400, got %d", res.StatusCode)
 	}
 	// Upload then delete stored blob to exercise missing-bytes 404 distinct
 	// from a foreign/invalid scope.
@@ -363,11 +388,11 @@ func TestArchiveHTTPAttachmentErrorsAndFiltering(t *testing.T) {
 	store.mu.Lock()
 	delete(store.blobs, att.Digest)
 	store.mu.Unlock()
-	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet,
+	req, _ = http.NewRequestWithContext(t.Context(), http.MethodGet,
 		srv.URL+Prefix+"archive/attachment?"+url.Values{"digest": {att.Digest}}.Encode(), nil)
 	req.Header.Set("Authorization", "Bearer intake-shared-token")
 	req.Header.Set("X-Intake-Archive", "tok-err")
-	res, err := http.DefaultClient.Do(req)
+	res, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

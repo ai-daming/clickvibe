@@ -207,9 +207,10 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 	defer cancel()
 	body := c.Text
 	askConvID, askTok, plainAsk := "", "", ""
+	askVerified := false
 	var askPrev attentionSnapshot
 	if c.Role == "lead" && it.QuestionID != "" && it.QuestionID == c.RequestID {
-		body = "🟠 等待你答复 · #" + issue + " · Lead\n" + body + "\n\n请在本话题直接回复，原 Team 会继续。"
+		body = "🟠 等待你答复 · #" + issue + " · Lead\n" + body + "\n\n请使用下方答复卡片提交；普通话题留言仅记为补充，不视为答复。若卡片未启用或未显示，请前往 Web Console 这张工单答复，原 Team 会继续。"
 		plainAsk = body
 		// An unseen Lead question carries no producer stamp. Confirm against
 		// the connector's existing issue read that this exact question is
@@ -217,6 +218,7 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 		// delayed old ask or one already answered must stay silent, and a
 		// transient read failure fails closed (plain question still sent).
 		if h.questionCurrent(ctx, project, issue, c.RequestID) {
+			askVerified = true
 			// The round commit and its rollback snapshot must sit inside one
 			// delivery-lock hold. Acquiring the lock only after the commit —
 			// as an earlier revision did — leaves a gap in which a card window
@@ -352,6 +354,30 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 				h.rollbackAttentionSnapshot(askConvID, askPrev)
 			}
 		}
+		return
+	}
+	if plainAsk != "" && askVerified && it.Status == "running" && it.QuestionID != "" && it.QuestionID == c.RequestID {
+		// The question was verified live above and its text is enough for the
+		// answer card, but the emitted notification item carries only identity.
+		// Give the card a private copy with the verified ask and the exact
+		// displayed QuestionID bound into its signed reply button; ordinary
+		// topic messages stay unbound comments.
+		cardItem := it
+		rf := protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: it.QuestionID, Question: c.Text}
+		if it.Result != nil {
+			rf = *it.Result
+			if rf.Kind == "" {
+				rf.Kind = protocol.ResultNeedsInput
+			}
+			if rf.WaitID == "" {
+				rf.WaitID = it.QuestionID
+			}
+			if rf.Question == "" {
+				rf.Question = c.Text
+			}
+		}
+		cardItem.Result = &rf
+		h.actions(ctx, root, c.RequestID, cardItem, c.At)
 		return
 	}
 	if c.Role == "server" {

@@ -11,6 +11,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -107,6 +109,22 @@ type issueTestBackend struct {
 	itemCalls    map[string]int
 	creates      []issueTestCreate
 	nextID       int
+	// archive/records support: on-demand recovery reads (#949) served from
+	// a fixed oldest-first list, with optional failure injection and a
+	// call counter so tests can prove when no read happens.
+	records            []protocol.IntakeRecord
+	archiveRecordCalls int
+	failArchiveRecords bool
+	// source/material support: the project snapshot and material reads use
+	// the same callback paths the round uses; failures and call counts are
+	// injectable so verification and gap guards can be exercised.
+	sourceFiles     map[string]string
+	failSource      bool
+	failSourcePaths map[string]bool
+	sourceCalls     map[string]int
+	materials       map[string][]byte
+	failMaterials   map[string]bool
+	materialCalls   int
 }
 
 func newIssueTestBackend(t *testing.T, projects ...string) (*issueTestBackend, string) {
@@ -122,6 +140,7 @@ func newIssueTestBackend(t *testing.T, projects ...string) (*issueTestBackend, s
 		failListFrom: map[string]int{},
 		listCalls:    map[string]int{},
 		itemCalls:    map[string]int{},
+		sourceCalls:  map[string]int{},
 	}
 	for _, p := range projects {
 		f.items[p] = []protocol.Item{}
@@ -129,6 +148,80 @@ func newIssueTestBackend(t *testing.T, projects ...string) (*issueTestBackend, s
 	srv := httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(srv.Close)
 	return f, srv.URL
+}
+
+func (f *issueTestBackend) setRecords(records ...protocol.IntakeRecord) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.records = append([]protocol.IntakeRecord(nil), records...)
+}
+
+func (f *issueTestBackend) setFailArchiveRecords(v bool) {
+	f.mu.Lock()
+	f.failArchiveRecords = v
+	f.mu.Unlock()
+}
+
+func (f *issueTestBackend) setSource(files map[string]string) {
+	f.mu.Lock()
+	f.sourceFiles = map[string]string{}
+	for k, v := range files {
+		f.sourceFiles[k] = v
+	}
+	f.mu.Unlock()
+}
+
+func (f *issueTestBackend) setFailSource(v bool) {
+	f.mu.Lock()
+	f.failSource = v
+	f.mu.Unlock()
+}
+
+func (f *issueTestBackend) setFailSourcePath(path string) {
+	f.mu.Lock()
+	if f.failSourcePaths == nil {
+		f.failSourcePaths = map[string]bool{}
+	}
+	f.failSourcePaths[path] = true
+	f.mu.Unlock()
+}
+
+func (f *issueTestBackend) sourceCallsFor(op string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.sourceCalls[op]
+}
+
+func (f *issueTestBackend) setMaterials(m map[string][]byte) {
+	f.mu.Lock()
+	f.materials = map[string][]byte{}
+	for k, v := range m {
+		f.materials[k] = append([]byte(nil), v...)
+	}
+	f.mu.Unlock()
+}
+
+func (f *issueTestBackend) setFailMaterial(id string) {
+	f.mu.Lock()
+	if f.failMaterials == nil {
+		f.failMaterials = map[string]bool{}
+	}
+	f.failMaterials[id] = true
+	f.mu.Unlock()
+}
+
+func (f *issueTestBackend) materialReads() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.materialCalls
+}
+
+// archiveReads returns how many archive/records reads this backend served;
+// a plain short-history round must make zero.
+func (f *issueTestBackend) archiveReads() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.archiveRecordCalls
 }
 
 func (f *issueTestBackend) setItems(project string, items ...protocol.Item) {
@@ -271,10 +364,149 @@ func (f *issueTestBackend) serve(w http.ResponseWriter, r *http.Request) {
 		f.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(protocol.Issue{ID: id, Title: req.Title, Body: req.Body})
 	case "source":
-		_ = json.NewEncoder(w).Encode(map[string]string{"text": ""})
+		f.mu.Lock()
+		f.mu.Unlock()
+		if r.Method != http.MethodPost {
+			http.Error(w, "method", http.StatusMethodNotAllowed)
+			return
+		}
+		var in struct {
+			Project, Op, Query, Path, Filter string
+			Start                            int
+		}
+		if json.NewDecoder(r.Body).Decode(&in) != nil {
+			http.Error(w, "bad source request", http.StatusBadRequest)
+			return
+		}
+		f.mu.Lock()
+		f.sourceCalls[in.Op]++
+		fail := f.failSource || f.failSourcePaths[in.Path]
+		files := make(map[string]string, len(f.sourceFiles))
+		for k, v := range f.sourceFiles {
+			files[k] = v
+		}
+		f.mu.Unlock()
+		if fail {
+			http.Error(w, "source unavailable", http.StatusBadGateway)
+			return
+		}
+		var out string
+		switch in.Op {
+		case "open":
+		case "files":
+			var paths []string
+			for p := range files {
+				if in.Filter == "" || strings.Contains(p, in.Filter) {
+					paths = append(paths, p)
+				}
+			}
+			sort.Strings(paths)
+			out = strings.Join(paths, "\n")
+		case "search":
+			var paths []string
+			for p := range files {
+				paths = append(paths, p)
+			}
+			sort.Strings(paths)
+			var lines []string
+			for _, p := range paths {
+				for i, line := range strings.Split(files[p], "\n") {
+					if strings.Contains(line, in.Query) {
+						lines = append(lines, fmt.Sprintf("%s:%d:%s", p, i+1, line))
+					}
+				}
+			}
+			out = strings.Join(lines, "\n")
+		case "read":
+			content, ok := files[in.Path]
+			if !ok {
+				http.Error(w, "path not in snapshot", http.StatusBadGateway)
+				return
+			}
+			if in.Start > 0 {
+				lines := strings.Split(content, "\n")
+				if in.Start > len(lines) {
+					content = ""
+				} else {
+					content = strings.Join(lines[in.Start-1:], "\n")
+				}
+			}
+			out = content
+		default:
+			http.Error(w, "bad source op", http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": out})
+	case "material":
+		id := r.URL.Query().Get("id")
+		f.mu.Lock()
+		f.materialCalls++
+		fail := f.failMaterials[id]
+		data, ok := f.materials[id]
+		f.mu.Unlock()
+		if fail || !ok {
+			http.Error(w, "material unavailable", http.StatusBadGateway)
+			return
+		}
+		_, _ = w.Write(data)
 	case "archive":
 		_, _ = io.Copy(io.Discard, r.Body)
 		_, _ = io.WriteString(w, "{}")
+	case "archive/records":
+		f.mu.Lock()
+		f.archiveRecordCalls++
+		fail, all := f.failArchiveRecords, append([]protocol.IntakeRecord(nil), f.records...)
+		f.mu.Unlock()
+		if fail {
+			http.Error(w, "archive unavailable", http.StatusBadGateway)
+			return
+		}
+		kind := r.URL.Query().Get("kind")
+		var fromSeq int64
+		if v := r.URL.Query().Get("from_seq"); v != "" {
+			fromSeq, _ = strconv.ParseInt(v, 10, 64)
+		}
+		outLimit := 100
+		if v := r.URL.Query().Get("limit"); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				outLimit = min(n, 500)
+			}
+		}
+		var out []protocol.IntakeRecord
+		for _, rec := range all {
+			if kind != "" && rec.Kind != kind {
+				continue
+			}
+			if fromSeq > 0 && rec.Seq < fromSeq {
+				continue
+			}
+			out = append(out, rec)
+		}
+		sort.SliceStable(out, func(i, j int) bool {
+			if out[i].Seq != out[j].Seq {
+				return out[i].Seq < out[j].Seq
+			}
+			return out[i].Key < out[j].Key
+		})
+		if after := r.URL.Query().Get("after"); after != "" {
+			idx := -1
+			for i := range out {
+				if out[i].Key == after {
+					idx = i
+					break
+				}
+			}
+			if idx >= 0 {
+				out = out[idx+1:]
+			} else {
+				http.Error(w, "bad cursor", http.StatusBadRequest)
+				return
+			}
+		}
+		if len(out) > outLimit {
+			out = out[:outLimit]
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"records": out})
 	default:
 		http.Error(w, "not found", http.StatusNotFound)
 	}

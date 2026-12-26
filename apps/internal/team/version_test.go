@@ -197,7 +197,8 @@ grep -q "plan v1" "$d.in-1.md" && exit 11`, []string{
 
 // A platform edit wakes a run waiting for human input: the Lead reads the
 // change note without any comment arriving, sees the actual new body, and
-// the wait record says what ended it.
+// closes the pending question with the distinct platform-change reason (not
+// a human reply) so old reply cards cannot answer the continued run.
 func TestNeedsInputWakesOnPlatformEdit(t *testing.T) {
 	repo, bin, dir := parallelFixture(t)
 	j := baseJob(repo)
@@ -227,6 +228,9 @@ func TestNeedsInputWakesOnPlatformEdit(t *testing.T) {
 	if err != nil || r.Status != "no_changes" {
 		t.Fatalf("Run: %v %+v", err, r)
 	}
+	if !sink.hasEvent("note", "The Issue was edited on the platform") {
+		t.Fatalf("the wait must record the platform edit as a change note: %v", sink.kinds())
+	}
 	var answered string
 	for _, e := range sink.events {
 		if e.Kind == "answered" {
@@ -235,6 +239,9 @@ func TestNeedsInputWakesOnPlatformEdit(t *testing.T) {
 	}
 	if !strings.Contains(answered, "The Issue changed on the platform") {
 		t.Fatalf("the wait record must name the platform edit: %q", answered)
+	}
+	if strings.Contains(answered, "Human reply received") {
+		t.Fatalf("a platform edit must not be recorded as a human reply: %q", answered)
 	}
 	in3, err := os.ReadFile(lead[0] + ".lines.in-3.md")
 	if err != nil {

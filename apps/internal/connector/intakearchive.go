@@ -142,13 +142,15 @@ func (e *Engine) enqueueFactLocked(c *conversation, f archiveFact) {
 // archives the original message before it can be displayed or trimmed.
 // Caller holds e.mu; caller still trims and saves.
 func (e *Engine) appendMessageLocked(c *conversation, m message) *message {
-	if e.archiveEnabledFor(c) {
-		if m.ID == "" {
-			m.ID = e.nextMessageIDLocked(c)
-		}
-		if m.Seq == 0 {
-			m.Seq = e.nextArchiveSeqLocked(c)
-		}
+	// Every accepted message gets a stable identity and order number, even
+	// without archive capture: the round-staleness gate and the triggering
+	// message binding key on them, and trimming must not hide a newer
+	// accepted event.
+	if m.ID == "" {
+		m.ID = e.nextMessageIDLocked(c)
+	}
+	if m.Seq == 0 {
+		m.Seq = e.nextArchiveSeqLocked(c)
 	}
 	c.Messages = append(c.Messages, m)
 	appended := &c.Messages[len(c.Messages)-1]

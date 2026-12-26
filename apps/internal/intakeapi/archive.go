@@ -175,6 +175,14 @@ func (r *Registry) serveArchive(w http.ResponseWriter, req *http.Request, rest s
 			limit = n
 		}
 		filter := p.IntakeArchiveFilter{Scope: scope, Kind: q.Get("kind"), Limit: limit, After: q.Get("after")}
+		if v := q.Get("from_seq"); v != "" {
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || n < 0 {
+				writeErr(w, http.StatusBadRequest)
+				return
+			}
+			filter.FromSeq = n
+		}
 		rows, err := store.IntakeRecords(ctx, filter)
 		if err != nil {
 			writeErr(w, archiveStatus(err))
