@@ -1,10 +1,11 @@
 package protocol
 
-// Shared wire types for issue #953 wave 1: the smallest contract surface the
-// Web console and the Connector need to reference a specific record on an
-// associated ticket and to name the target of an explicit reply or a
-// separately edited note. This file declares types only; endpoints,
-// persistence and UI behaviour land in later waves.
+// Shared wire types for issue #953: the contract surface the Web console
+// and the Connector use to reference a specific record on a ticket and to
+// name the target of an explicit reply or a separately edited note. The
+// Connector's assistant path accepts TicketRecordRef on
+// POST /api/conversations/talk; TalkTarget names the direction only and
+// adds no write path.
 
 // TicketRecordRef points at one specific record on one associated ticket.
 // Ordinary assistant messages may carry one so the console can link the
@@ -14,9 +15,12 @@ package protocol
 // never free text: exactly one locator is set and the Server re-checks it
 // against the request's project before trusting the reference.
 type TicketRecordRef struct {
-	// IssueID is the ticket the record belongs to. It must be one of the
-	// conversation's own associations (#952) and is always validated
-	// together with the request's project; empty is invalid.
+	// IssueID is the ticket the record belongs to. It is always validated
+	// together with the request's project. When the request targets an
+	// existing conversation, it must be one of that conversation's own
+	// associations (#952); a record reference that opens a new conversation
+	// without a source ticket has no association yet, so only the project
+	// check applies. Empty is invalid.
 	IssueID string `json:"issue_id"`
 	// CommentID locates one host comment record (Comment.ID). Empty when
 	// the record is not a comment.
@@ -51,7 +55,9 @@ type TalkTarget struct {
 	// assistant.
 	ConversationID string `json:"conversation_id"`
 	// IssueID optionally names the associated ticket an explicit reply or
-	// note concerns; it must be one of the conversation's associations.
+	// note concerns. When the target conversation already exists it must be
+	// one of its associations; a note opened without a source ticket is
+	// validated by project only (same rule as TicketRecordRef.IssueID).
 	IssueID string `json:"issue_id,omitempty"`
 	// TodoID optionally narrows an explicit reply to the todo matching
 	// that ticket (see TicketRecordRef.TodoID).

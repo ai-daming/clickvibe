@@ -38,6 +38,12 @@ type TalkInput struct {
 	// stale or unverifiable identity never becomes permission to write.
 	ExpectedWaitID *string      `json:"expected_wait_id,omitempty"`
 	Attachments    []Attachment `json:"attachments,omitempty"`
+	// Record is the optional exact ticket-record reference the user quoted
+	// with this question (#953, protocol.TicketRecordRef). Only the
+	// assistant path accepts it: it is resolved against the desk through
+	// the same reads as the discussion/detail views and its bounded quote
+	// joins the round's model context; it never becomes a desk comment.
+	Record *protocol.TicketRecordRef `json:"record,omitempty"`
 }
 
 // Turn is the assistant-side result of one talk round.
@@ -202,7 +208,28 @@ func (e *Engine) Talk(ctx context.Context, in TalkInput) (Turn, error) {
 		return Turn{}, failStatus(400, "input", "client_ref 超过 %d 字上限", maxRoundRefRunes)
 	}
 	if in.Issue != "" {
+		// The development send keeps the legacy explicit comment path; a
+		// record reference never rides it (#953): the quote is assistant
+		// context only, so an issue-bound payload carrying one is a
+		// misrouted request, refused before any write.
+		if in.Record != nil {
+			return Turn{}, failStatus(400, "input", "record 引用仅随助手提问发送，不用于工单评论")
+		}
 		return e.webDevelopment(ctx, in)
+	}
+	// Resolve the record reference outside the engine lock: the association
+	// check is an in-memory read, but the desk reads below are external and
+	// must never hold the lock (#953). An associated/closed/historical
+	// conversation stays on this assistant path — the quote never becomes
+	// a desk comment — and a discussion-disabled channel fails explicitly
+	// with the same 409 as any other bound-conversation talk.
+	rec, quote, err := e.prepareRecord(ctx, in)
+	if err != nil {
+		return Turn{}, err
+	}
+	text := in.Text
+	if quote != "" {
+		text = quote + "\n\n" + in.Text
 	}
 	e.mu.Lock()
 	conv := e.lockedConversation(in.ConversationID, in.Project, in.User, "", "")
@@ -230,7 +257,7 @@ func (e *Engine) Talk(ctx context.Context, in TalkInput) (Turn, error) {
 		e.mu.Unlock()
 		return Turn{}, failStatus(409, "talk", "会话已绑定 Issue #%s，请在工单中继续讨论开发", conv.IssueID)
 	}
-	return e.talkLocked(ctx, conv, in.Text, in.Attachments)
+	return e.talkLocked(ctx, conv, text, in.Attachments, rec)
 }
 
 // Caller holds e.mu. Membership in an Issue topic does not grant access
@@ -304,9 +331,9 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 		}
 		// Opted-in channel: ordinary text in a bound topic is a discussion
 		// round, never a desk comment — including when Intake is down.
-		return e.talkLocked(ctx, conv, text, atts)
+		return e.talkLocked(ctx, conv, text, atts, nil)
 	}
-	return e.talkLocked(ctx, conv, text, atts)
+	return e.talkLocked(ctx, conv, text, atts, nil)
 }
 
 // FeishuRef locates a Feishu topic for replies.
@@ -399,6 +426,13 @@ func (e *Engine) boundTurnLocked(ctx context.Context, conv *conversation, reqID,
 	}
 	commentErr := e.desk.Comment(ctx, project, issue, protocol.Comment{Role: "user", Text: text, RequestID: round, ExpectedWaitID: waitID})
 	if commentErr != nil {
+		// A locally decidable refusal from the desk (#876 reply guard, e.g. a
+		// stale expected_wait_id) wrote nothing: report the conflict directly
+		// instead of probing for an unknown outcome. 409 means refresh and
+		// re-decide; 503 stays reserved for genuinely unknown results.
+		if errors.Is(commentErr, protocol.ErrReplyConflict) {
+			return Turn{}, failStatus(409, "talk", "工单等待状态已变化，未写入留言，请刷新后重试")
+		}
 		if key == "" {
 			return Turn{}, causef("发送评论", e.secrets, commentErr)
 		}
