@@ -197,7 +197,17 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   useEffect(() => {
     setWaitingForLead((baseline) => baseline === leadReceipt && activeLead ? baseline : null)
   }, [activeLead, leadReceipt])
-  const replyHold = item?.status === 'needs_input' ? JSON.stringify([waitId, waitId ? '' : item.detail]) : null
+  // The comparable wait identity an attachment-riding reply is bound to:
+  // a needs_input hold keeps its [waitId, detail] pair; a running team
+  // question keeps ['running', questionId] — the question the composer
+  // saw. An unchanged question lets the reply text deliver after the
+  // upload; a replaced question (or status change) fails the comparison
+  // and blocks the stale body instead of echoing the old hold as null.
+  const replyHold = item?.status === 'needs_input'
+    ? JSON.stringify([waitId, waitId ? '' : item.detail])
+    : currentQuestion(item) && waitId
+      ? JSON.stringify(['running', waitId])
+      : null
   const currentReplyHold = useRef(replyHold)
   useLayoutEffect(() => { currentReplyHold.current = replyHold }, [replyHold])
   const activeOptionIntent =

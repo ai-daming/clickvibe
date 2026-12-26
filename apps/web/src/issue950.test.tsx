@@ -203,9 +203,10 @@ describe('#950 plain comment vs explicit answer', () => {
     const uploadPayload = JSON.parse(String((uploadInit?.body as FormData).get('payload')))
     expect(uploadPayload).toMatchObject({ text: '', expected_wait_id: 'q-old' })
     // The question is replaced while the upload receipt is unknown. The
-    // shared-null replyHold must never let the old reply slip through to
-    // the new question: the retry reconciles the original upload (same
-    // endpoint and request id) and then blocks the reply text.
+    // reply hold captured with the upload ('running', q-old) no longer
+    // matches the shown question: the retry reconciles the original
+    // upload (same endpoint and request id) and then blocks the reply
+    // text from landing on the new question.
     view.update(makeConv({ issue_id: '42' }), activeQuestion('q-new'), [
       lead('请选择新模型方案', 'q-new', ['方案 A', '方案 B']),
     ])
@@ -219,5 +220,75 @@ describe('#950 plain comment vs explicit answer', () => {
     expect(fetchMock.mock.calls.filter(([p]) => p === '/api/actions')).toHaveLength(0)
     expect(screen.getByRole('alert')).toHaveTextContent('工单状态已变化')
     expect(screen.getByTestId('sent-attachments')).toHaveTextContent('draft.png')
+  })
+
+  it('delivers the reply body exactly once after a successful attachment upload on an unchanged running question', async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderChat(makeConv({ issue_id: '42' }), activeQuestion('q-heic'), [
+      lead('请选择模型方案', 'q-heic', ['方案 A', '方案 B']),
+    ])
+    const input = screen.getByLabelText('开发对话输入框')
+    await user.type(input, '方案 B，附截图')
+    fireEvent.paste(input, { clipboardData: { files: [new File(['shot'], 'draft.png', { type: 'image/png' })] } })
+    await user.click(screen.getByTestId('send-answer'))
+    // Upload succeeds and the question is unchanged: the comparable hold
+    // ('running', q-heic) still matches, so the reply text is delivered —
+    // exactly once, carrying the original question's status and wait id.
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    const [uploadPath, replyPath] = fetchMock.mock.calls.map(([p]) => p)
+    expect(uploadPath).toBe('/api/conversations/talk')
+    expect(replyPath).toBe('/api/actions')
+    const uploadPayload = JSON.parse(String((fetchMock.mock.calls[0][1]?.body as FormData).get('payload')))
+    expect(uploadPayload).toMatchObject({ text: '', expected_wait_id: 'q-heic' })
+    const replyBody = JSON.parse(String(fetchMock.mock.calls[1][1]?.body))
+    expect(replyBody).toMatchObject({
+      action: 'reply',
+      text: '方案 B，附截图',
+      expected_status: 'running',
+      expected_wait_id: 'q-heic',
+    })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('delivers the reply body exactly once after retrying an attachment upload whose receipt was lost, question unchanged', async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderChat(makeConv({ issue_id: '42' }), activeQuestion('q-heic'), [
+      lead('请选择模型方案', 'q-heic', ['方案 A', '方案 B']),
+    ])
+    const input = screen.getByLabelText('开发对话输入框')
+    await user.type(input, '方案 B，附截图')
+    fireEvent.paste(input, { clipboardData: { files: [new File(['shot'], 'draft.png', { type: 'image/png' })] } })
+    await user.click(screen.getByTestId('send-answer'))
+    expect(await screen.findByTestId('intent-pending')).toHaveTextContent('附件发送')
+    const [uploadPath, uploadInit] = fetchMock.mock.calls[0]
+    expect(uploadPath).toBe('/api/conversations/talk')
+    const uploadPayload = JSON.parse(String((uploadInit?.body as FormData).get('payload')))
+    // The question never changed: the retry reconciles the original
+    // upload identity (same endpoint, same request id, same
+    // expected_wait_id) and then delivers the reply body once, bound to
+    // the original question and status — never a second upload or a
+    // second reply.
+    await user.click(screen.getByTestId('send-answer'))
+    // The reconciled upload lands (2nd call) and the body follows once
+    // (3rd, /api/actions) without any further click.
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3))
+    const [retryPath, retryInit] = fetchMock.mock.calls[1]
+    expect(retryPath).toBe('/api/conversations/talk')
+    const retryPayload = JSON.parse(String((retryInit?.body as FormData).get('payload')))
+    expect(retryPayload.request_id).toBe(uploadPayload.request_id)
+    expect(retryPayload.expected_wait_id).toBe('q-heic')
+    const replyBody = JSON.parse(String(fetchMock.mock.calls[2][1]?.body))
+    expect(replyBody).toMatchObject({
+      action: 'reply',
+      text: '方案 B，附截图',
+      expected_status: 'running',
+      expected_wait_id: 'q-heic',
+    })
+    expect(fetchMock.mock.calls.map(([p]) => p)).toEqual(['/api/conversations/talk', '/api/conversations/talk', '/api/actions'])
   })
 })
