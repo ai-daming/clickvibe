@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -197,47 +198,129 @@ func TestProgressExternalIssueStillPostsFreshCard954(t *testing.T) {
 	}
 }
 
-// When the success patch is not confirmed, the display fallback applies and
-// the start card is not claimed: the first progress tick falls back to the
-// existing fresh-card path, never a silent card that still shows the entry.
-func TestProgressUnconfirmedCreateKeepsFreshCard954(t *testing.T) {
+// The deterministic #954 regression: the first progress tick is delivered
+// while the start-success display PATCH is provably still in flight. The
+// progress must not POST a second card, must not overwrite — or be
+// overwritten by — the in-flight start display, and the final start card
+// must show the progress.
+func TestProgressFirstTickWhileStartPatchInFlight954(t *testing.T) {
 	fake := newCardFake()
 	h, _ := newCardHub(t, fake, t.TempDir())
-	fake.patchFail = true
 	h.eng.cfg.setModel(t, startReadyScript("范围已经清楚了。"))
 	p, b := startCardFor954(t, h, fake, "om_root1", "m1", "修复登录超时")
 	h.eng.cfg.setModel(t, startCreateScript(startDraftBody))
-	if resp := h.handleCardAction(cardEvent(t, "ev-y1", "cli_card", "oc_g", p.msgID, "ou_a", bindMap(t, b), nil)); !wantToast(resp, "success", "已受理") {
-		t.Fatalf("click must be accepted: %+v", resp)
+	// Block the start-success PATCH: its request has been seen but the
+	// response never returns — the exact window where Server.started /
+	// snapshot asynchronously calls onProgress(started=true).
+	fake.holdPatches()
+	issue := clickStartFor954(t, h, fake, "ev-y1", p.msgID, b)
+	// The slot is claimed inside the same critical section that bound the
+	// issue, so it is taken even though the display patch has not returned.
+	if slot := progressSlotOf(t, h, "om_root1", issue); slot != p.msgID {
+		t.Fatalf("slot must be claimed while the start patch is in flight: %q", slot)
 	}
-	// The failed patch falls back to a topic notice; drain both side
-	// channels so later assertions see only the progress traffic.
-	<-fake.patches
-	<-fake.replies
-	fake.patchFail = false
-
-	h.eng.mu.Lock()
-	var bound string
-	for _, c := range h.eng.st.st.Convs {
-		if c.Root == "om_root1" && c.IssueID != "" {
-			bound = c.IssueID
-		}
-	}
-	h.eng.mu.Unlock()
-	if bound == "" {
-		t.Fatal("the issue must still be created")
-	}
-	if slot := progressSlotOf(t, h, "om_root1", bound); slot != "" {
-		t.Fatalf("unconfirmed display must not claim the progress slot: %q", slot)
-	}
-	h.onProgress("demo", bound, protocol.ProgressSummary{Stage: "编码中"}, true)
-	card := waitChan(t, fake.cards)
-	if !strings.Contains(card.cardRaw, "#"+bound+" 开发进展") {
-		t.Fatalf("fallback first progress must POST a fresh card: %+v", card)
-	}
+	// First progress before the start PATCH returned: no second card, and
+	// no PATCH either — it waits behind the in-flight start display.
+	// onProgress is synchronous, so it is delivered on its own goroutine
+	// exactly like the Server's async started/snapshot call.
+	progressDone := make(chan struct{})
+	go func() {
+		defer close(progressDone)
+		h.onProgress("demo", issue, protocol.ProgressSummary{Stage: "编码中"}, true)
+	}()
+	fake.assertNoCard(t)
 	select {
 	case patch := <-fake.patches:
-		t.Fatalf("the unclaimed start card must not receive progress: %+v", patch)
-	case <-time.After(120 * time.Millisecond):
+		t.Fatalf("progress must wait behind the in-flight start patch: %+v", patch)
+	case <-time.After(200 * time.Millisecond):
+	}
+	// The late start display settles; only now does the progress PATCH the
+	// clicked card. The provider applies the start display first and the
+	// progress last, so the late-arriving old display can never overwrite
+	// the progress and the final start card shows the progress.
+	fake.releasePatches()
+	patch := waitChan(t, fake.patches)
+	if patch.root != p.msgID || !strings.Contains(patch.cardRaw, "#"+issue+" 开发进展") || !strings.Contains(patch.cardRaw, "编码中") {
+		t.Fatalf("first progress must land on the settled start card: %+v", patch)
+	}
+	select {
+	case <-progressDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the delivered progress tick never finished")
+	}
+	if ref := waitCardRef(t, h.eng, p.msgID, issue); ref.Fact != "start" {
+		t.Fatalf("re-bound ref must keep the start fact: %+v", ref)
+	}
+	// Never a second card, during or after the race window.
+	fake.assertNoCard(t)
+	// A later tick keeps patching the same card.
+	h.onProgress("demo", issue, protocol.ProgressSummary{Stage: "审查中"}, true)
+	again := waitChan(t, fake.patches)
+	if again.root != p.msgID || !strings.Contains(again.cardRaw, "审查中") {
+		t.Fatalf("later ticks must keep the same card: %+v", again)
+	}
+}
+
+// A start display PATCH that fails (definite refusal) or whose outcome
+// stays unknown (5xx — the same fsOutcomeUnknown class as a timeout) must
+// not resend: the clicked card stays claimed, the existing topic notice
+// restores the display, the business write happened exactly once, an event
+// replay is deduped, and progress reuses the clicked card instead of
+// posting a second one (#954 卡片更新失败只恢复展示、不重发).
+func TestProgressPatchFailureReusesStartCard954(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{
+		{"outcome unknown", http.StatusServiceUnavailable},
+		{"definite refusal", http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newCardFake()
+			h, desk := newCardHub(t, fake, t.TempDir())
+			h.eng.cfg.setModel(t, startReadyScript("范围已经清楚了。"))
+			p, b := startCardFor954(t, h, fake, "om_root1", "m1", "修复登录超时")
+			h.eng.cfg.setModel(t, startCreateScript(startDraftBody))
+			fake.mu.Lock()
+			fake.patchFail, fake.patchStatus = true, tc.status
+			fake.mu.Unlock()
+			issue := clickStartFor954(t, h, fake, "ev-y1", p.msgID, b)
+			// The failed patch fell back to the existing topic notice, which
+			// carries the known result (restore display, no resend).
+			notice := waitChan(t, fake.replies)
+			if !strings.Contains(notice, "已建单 #"+issue) {
+				t.Fatalf("fallback notice must carry the known result: %s", notice)
+			}
+			fake.mu.Lock()
+			fake.patchFail = false
+			fake.mu.Unlock()
+			// The business write happened exactly once.
+			desk.mu.Lock()
+			created := len(desk.created)
+			desk.mu.Unlock()
+			if created != 1 {
+				t.Fatalf("exactly one issue must be created, got %d", created)
+			}
+			// The clicked card stays claimed even though the display patch
+			// failed: the slot mechanism forbids a second card.
+			if slot := progressSlotOf(t, h, "om_root1", issue); slot != p.msgID {
+				t.Fatalf("clicked card must stay claimed after a failed patch: %q", slot)
+			}
+			// An event replay of the same click must be refused without any
+			// side effect: the now-bound conversation fails the start pre-check
+			// (and the dedup receipt guards the same keys underneath), so the
+			// error toast fires before any second write or card.
+			if resp := h.handleCardAction(cardEvent(t, "ev-y1", "cli_card", "oc_g", p.msgID, "ou_a", bindMap(t, b), nil)); resp == nil || resp.Toast == nil || resp.Toast.Type != "error" {
+				t.Fatalf("replay must be refused: %+v", resp)
+			}
+			fake.assertNoCard(t)
+			// Progress reuses the clicked card instead of posting fresh.
+			h.onProgress("demo", issue, protocol.ProgressSummary{Stage: "编码中"}, true)
+			patch := waitChan(t, fake.patches)
+			if patch.root != p.msgID || !strings.Contains(patch.cardRaw, "编码中") {
+				t.Fatalf("progress must reuse the clicked card: %+v", patch)
+			}
+			fake.assertNoCard(t)
+		})
 	}
 }

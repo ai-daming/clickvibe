@@ -948,7 +948,7 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 	user := fsIdentity(fsChatGrp, chat, b.Root, openID)
 	multi := h.eng.discussionEnabled("feishu")
 	h.eng.mu.Lock()
-	id, owner := "", ""
+	id, owner, cand := "", "", (*conversation)(nil)
 	for _, c := range h.eng.st.st.Convs {
 		if c.Kind != "feishu" || c.Root != b.Root || c.Project != h.cfg.Project ||
 			!h.eng.fsBotMatch(c) ||
@@ -962,12 +962,19 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 		// conversation whose live round token matches the card, and let the
 		// engine re-check the token as the final authority.
 		if multi && c.DevRound != "" && c.DevRound == b.Round {
-			id, owner = c.ID, c.User
+			id, owner, cand = c.ID, c.User, c
 			break
 		}
 		if id == "" {
-			id, owner = c.ID, c.User
+			id, owner, cand = c.ID, c.User, c
 		}
+	}
+	if cand != nil {
+		// Register the clicked card before the round starts: StartDevelopment
+		// claims the created issue's progress slot for it inside the same
+		// critical section that binds the issue, so a racing onProgress can
+		// never observe an empty slot and POST a second card (#954).
+		cand.progressStartPend = msgID
 	}
 	h.eng.mu.Unlock()
 	if id == "" {
@@ -982,6 +989,11 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 	turn, err := h.eng.StartDevelopment(long, owner, id, b.Round)
 	if err != nil {
 		report(auditFailed, errMessage(err, h.secrets), "start development failed")
+		if turn.Item != nil {
+			// The round failed after the issue bound (e.g. the final persist):
+			// release any claimed progress hold so a waiting tick proceeds.
+			h.settleProgressHold(id, turn.Item.Issue.ID)
+		}
 		fail("开工入口未执行", errMessage(err, h.secrets))
 		return
 	}
@@ -990,21 +1002,20 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 		f.Issue = turn.Item.Issue.ID
 		f.Outcome, f.Effect = auditAccepted, "action=start created #"+turn.Item.Issue.ID
 		h.audit(f)
-		// Sync the display only when the provider confirmed the patch; a
-		// failed or unknown update falls back to the topic notice and must
-		// not claim the card was updated.
-		if outcome := h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开始开发",
-			body: clipRunes(turn.Reply, 600), color: "green"}); outcome == auditConfirmed {
-			// #954: the confirmed display now names the actual created
-			// issue, so this issue's progress slot claims the clicked card
-			// (later onProgress ticks PATCH this exact message) and the
-			// pre-issue ledger ref (fact "start", no guessed issue) is
-			// re-bound to the real issue — later quotes of this exact card
-			// carry the real attribution. Both are best effort: a failure
-			// leaves the existing first-send progress path in charge.
-			h.claimProgressSlotFor(id, turn.Item.Issue.ID, msgID)
+		outcome := h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开始开发",
+			body: clipRunes(turn.Reply, 600), color: "green"})
+		// The progress slot was already claimed for this clicked card when the
+		// issue was bound (Engine.StartDevelopment), so progress ticks PATCH
+		// this exact message even while this display patch is in flight or
+		// after a failed or unknown one: an update failure only restores the
+		// display via the fallback notice and never produces a second card
+		// (#954). The confirmed patch alone re-binds the pre-issue ledger ref
+		// to the real issue — that attribution stays tied to the confirmed
+		// display, as before.
+		if outcome == auditConfirmed {
 			h.recordCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID, "start")
 		}
+		h.settleProgressHold(id, turn.Item.Issue.ID)
 		return
 	}
 	// The create was refused by an existing guard (duplicates awaiting

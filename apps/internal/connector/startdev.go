@@ -73,6 +73,19 @@ func (e *Engine) StartDevelopment(ctx context.Context, user, id, round string) (
 		q.Messages = c.Messages[max(0, len(c.Messages)-21):]
 		turn, err = e.roundLocked(ctx, c, q, 0)
 	}
+	// #954: claim the created issue's progress slot for the clicked「开始开发」
+	// card while still inside this critical section. The Server's
+	// Server.started / snapshot path calls onProgress(started=true) the
+	// moment the lock releases; claiming here means it always finds the
+	// slot taken and PATCHes the clicked card instead of POSTing a second
+	// card into the original topic. progressStartPend is cleared on every
+	// outcome; the hold (if any) is closed by the callback's
+	// settleProgressHold once its display patch has settled.
+	pend := c.progressStartPend
+	c.progressStartPend = ""
+	if err == nil && turn.Item != nil {
+		e.claimStartProgressLocked(c, turn.Item.Issue.ID, pend)
+	}
 	if err != nil {
 		e.recordRefusalLocked(c, "start", version, round, "failed", err)
 		_ = e.saveLocked()

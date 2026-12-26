@@ -24,15 +24,20 @@ type cardPost struct {
 }
 
 type cardFake struct {
-	mu         sync.Mutex
-	fail       bool
-	failStatus int // HTTP status used when fail is set (0 means 500)
-	patchFail  bool
-	sent       int // delivered message counter for platform-assigned ids
-	patches    chan cardPost
-	replyRoots chan string
-	cards      chan cardPost
-	replies    chan string
+	mu          sync.Mutex
+	fail        bool
+	failStatus  int // HTTP status used when fail is set (0 means 500)
+	patchFail   bool
+	patchStatus int // HTTP status used when patchFail is set (0 means 503, i.e. outcome unknown)
+	sent        int // delivered message counter for platform-assigned ids
+	patches     chan cardPost
+	replyRoots  chan string
+	cards       chan cardPost
+	replies     chan string
+	// patchGate, when set, holds every PATCH response open until the gate is
+	// closed (the handler also bails out if the request context dies), so a
+	// test can deliver traffic while a patch is provably still in flight.
+	patchGate chan struct{}
 }
 
 func newCardFake() *cardFake {
@@ -96,8 +101,22 @@ func (f *cardFake) server(t *testing.T) *httptest.Server {
 		}
 		f.patches <- cardPost{root: r.PathValue("id"), cardRaw: req.Content}
 		w.Header().Set("Content-Type", "application/json")
-		if f.patchFail {
-			w.WriteHeader(http.StatusServiceUnavailable)
+		f.mu.Lock()
+		gate, patchFail := f.patchGate, f.patchFail
+		f.mu.Unlock()
+		if gate != nil {
+			select {
+			case <-gate:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		if patchFail {
+			status := f.patchStatus
+			if status == 0 {
+				status = http.StatusServiceUnavailable
+			}
+			w.WriteHeader(status)
 			fmt.Fprint(w, `{"code":1}`)
 			return
 		}
@@ -138,6 +157,24 @@ func checkReadOnlyCard(t *testing.T, raw string) {
 }
 
 func (f *cardFake) setFail(v bool) { f.mu.Lock(); f.fail = v; f.mu.Unlock() }
+
+// holdPatches blocks all PATCH responses until releasePatches.
+func (f *cardFake) holdPatches() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.patchGate == nil {
+		f.patchGate = make(chan struct{})
+	}
+}
+
+func (f *cardFake) releasePatches() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.patchGate != nil {
+		close(f.patchGate)
+		f.patchGate = nil
+	}
+}
 
 func waitChan[T any](t *testing.T, ch chan T) T {
 	t.Helper()

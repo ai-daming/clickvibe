@@ -59,35 +59,44 @@ func fsProgressSendKey(root, issue string) string {
 	return "progress-" + root + "/" + issue
 }
 
-// claimProgressSlotFor routes the issue's progress updates onto the card the
-// user actually clicked: when the confirmed「开始开发」callback has patched the
-// start card with the real issue number and the issue's progress slot is
-// still empty, the slot claims the start card's message id. Every later
-// onProgress tick then PATCHes that exact message — the first progress is a
-// patch of the original card, never a second card in the topic — while a
-// second start card in the same topic claims its own issue's slot, so two
-// starts never overwrite each other. External or older issues without a
-// start card keep the existing first-send path. Claiming stays inside the
-// per-issue slot mechanics: a slot already reserved (sentinel or a racing
-// first send) is left untouched, and a failed persist rolls the claim back.
-func (h *feishuHub) claimProgressSlotFor(convID, issue, msgID string) {
-	if convID == "" || issue == "" || msgID == "" {
-		return
-	}
-	h.eng.mu.Lock()
-	c := h.eng.st.st.Convs[convID]
-	if c == nil || c.progressCardIDFor(issue) != "" {
-		h.eng.mu.Unlock()
+// claimStartProgressLocked reserves the issue's progress slot for the card
+// the user actually clicked. It runs inside Engine.StartDevelopment while the
+// engine lock is still held, in the same critical section that bound the
+// issue, so an asynchronous Server.started / snapshot onProgress(started=true)
+// can never observe an empty slot for a click-created issue and POST a second
+// card into the original topic. A slot that is already reserved (sentinel or
+// a racing first send) is left untouched. The claim rides the round's own
+// saveLocked: a failed persist turns the whole round into a recorded refusal
+// (existing diagnostics) and leaves the slot unpersisted, so a later tick
+// falls back to the existing first-send path.
+func (e *Engine) claimStartProgressLocked(c *conversation, issue, msgID string) {
+	if issue == "" || msgID == "" || c.progressCardIDFor(issue) != "" {
 		return
 	}
 	c.setProgressCardIDFor(issue, msgID)
-	if err := h.eng.st.save(); err != nil {
-		c.setProgressCardIDFor(issue, "") // nothing was patched yet; a later tick may post fresh
-		h.eng.mu.Unlock()
-		h.logf("intake: feishu 开工卡进展槽位未持久化: %s", errMessage(err, h.secrets))
+	c.progressAttemptFor(issue).hold = make(chan struct{})
+}
+
+// settleProgressHold closes the clicked start card's progress hold: the
+// callback's own display patch has settled (confirmed, failed or unknown),
+// so a waiting onProgress may now PATCH the claimed card — ordering the
+// progress display after the start display, so the late-arriving start card
+// can never overwrite an earlier progress update. The display outcome
+// itself decides nothing here: an update failure only falls back to the
+// topic notice and never produces a second card, because the slot was
+// claimed for the clicked card regardless of the patch result.
+func (h *feishuHub) settleProgressHold(convID, issue string) {
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	c := h.eng.st.st.Convs[convID]
+	if c == nil {
 		return
 	}
-	h.eng.mu.Unlock()
+	pt := c.progressAttemptFor(issue)
+	if pt.hold != nil {
+		close(pt.hold)
+		pt.hold = nil
+	}
 }
 
 // onProgress is the frozen OnProgress callback. Different issues may run
@@ -111,7 +120,7 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	}
 	cardID, cid, root := c.progressCardIDFor(issue), c.ID, c.Root
 	pt := c.progressAttemptFor(issue)
-	last, at, failed := pt.last, pt.at, pt.failed
+	last, at, failed, hold := pt.last, pt.at, pt.failed, pt.hold
 	now := h.eng.st.now()
 	unchanged := s.Stage == last.Stage && s.NeedsAction == last.NeedsAction && s.Terminal == last.Terminal
 	if s.Equal(last) || (unchanged && (failed || now.Sub(at) < fsProgressThrottle)) {
@@ -133,6 +142,21 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		}
 	}
 	h.eng.mu.Unlock()
+
+	// The clicked「开始开发」callback patches this same card after the claim
+	// (see Engine.StartDevelopment and settleProgressHold). Wait — outside
+	// every lock, bounded by the start patch's own budget plus margin — so
+	// this progress PATCH reaches the provider after the start display and
+	// the late-arriving start card can never overwrite an earlier progress
+	// update. A failed, unknown or absent start patch also settles the hold,
+	// and patching the claimed card afterwards only ever reuses it: the
+	// per-issue slot forbids a second POST either way.
+	if hold != nil {
+		select {
+		case <-hold:
+		case <-time.After(fsNoticeTimeout + fsNoticeTimeout/2):
+		}
+	}
 
 	// The single bounded network step runs outside every lock.
 	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)

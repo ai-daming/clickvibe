@@ -107,6 +107,14 @@ type conversation struct {
 	// in one topic must not consume each other's throttle window or suppress
 	// each other's retries.
 	progStates map[string]*fsProgressAttempt `json:"-"`
+	// progressStartPend is runtime-only bookkeeping for the clicked「开始开发」
+	// card whose callback is currently running StartDevelopment: the hub
+	// registers the card's message id before the round, and the engine claims
+	// the created issue's progress slot for it inside the same critical
+	// section that bound the issue, so a racing onProgress can never observe
+	// an empty slot and POST a second card into the original topic. Cleared
+	// on every round outcome.
+	progressStartPend string `json:"-"`
 	// ActionCardID is the Feishu message id of the newest pending
 	// human-action card (needs_input / paused / approval) delivered to this
 	// topic's /actions send. It is recorded only after the provider echoed
@@ -316,6 +324,10 @@ type fsProgressAttempt struct {
 	last   protocol.ProgressSummary
 	at     time.Time
 	failed bool
+	// hold is runtime-only: closed by the clicked「开始开发」callback once its
+	// own display patch has settled, so onProgress orders its PATCH of the
+	// claimed card after the start display (settleProgressHold).
+	hold chan struct{}
 }
 
 // progressCardIDFor returns the issue's own progress card slot: the legacy
