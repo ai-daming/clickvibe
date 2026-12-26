@@ -127,3 +127,83 @@ func TestFreeTextReplyClearsOnlyBoundQuestion(t *testing.T) {
 	}
 	_ = f
 }
+
+// A comment carrying question_id (#950) is a direct answer to that exact
+// question: the Comment entry binds it to the verifiable live question
+// before any write, and only the matching question is released afterwards.
+// A stale question refuses without any write, so a late answer can never
+// clear a replacement question, and a failed write never clears the todo.
+func TestCommentQuestionIDAnswersExactLiveQuestion(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	ctx := t.Context()
+	j, _ := ready(t, s)
+	if err := s.started(j.Claim); err != nil {
+		t.Fatal(err)
+	}
+	ask := func(qid string) error {
+		return s.leadComment(ctx, j.Claim, p.Comment{RequestID: qid, Role: "lead",
+			Text: "选哪个模型？", NeedsInput: true, Options: []string{"方案 A", "方案 B"}})
+	}
+	if err := ask("q-old"); err != nil {
+		t.Fatal(err)
+	}
+	live := func(want string, wantComments int) {
+		t.Helper()
+		it, err := s.Item(ctx, pr.Name, j.Issue.ID)
+		if err != nil || it.QuestionID != want {
+			t.Fatalf("live question = %q, want %q (%v)", it.QuestionID, want, err)
+		}
+		if len(f.comments[j.Issue.ID]) != wantComments {
+			t.Fatalf("comments = %d, want %d", len(f.comments[j.Issue.ID]), wantComments)
+		}
+	}
+	live("q-old", 1)
+
+	// A stale question ID refuses before any write and keeps the todo.
+	if err := s.Comment(ctx, pr.Name, j.Issue.ID,
+		p.Comment{Role: "user", Text: "方案 B", RequestID: "late", QuestionID: "q-stale"}); err == nil {
+		t.Fatal("stale question_id must refuse the comment")
+	}
+	live("q-old", 1)
+
+	// A write failure never clears the todo.
+	f.commentErr = errors.New("failed to send")
+	if err := s.Comment(ctx, pr.Name, j.Issue.ID,
+		p.Comment{Role: "user", Text: "方案 B", RequestID: "ans-b", QuestionID: "q-old"}); err == nil {
+		t.Fatal("comment write must fail")
+	}
+	f.commentErr = nil
+	live("q-old", 1)
+
+	// The bound answer clears exactly its question, once.
+	if err := s.Comment(ctx, pr.Name, j.Issue.ID,
+		p.Comment{Role: "user", Text: "方案 B", RequestID: "ans-b", QuestionID: "q-old"}); err != nil {
+		t.Fatal(err)
+	}
+	live("", 2)
+
+	// A duplicate of the answered reply finds no verifiable live question
+	// and never produces a second write or effect.
+	if err := s.Comment(ctx, pr.Name, j.Issue.ID,
+		p.Comment{Role: "user", Text: "方案 B", RequestID: "ans-b", QuestionID: "q-old"}); err == nil {
+		t.Fatal("duplicate answer must refuse after the question is gone")
+	}
+	live("", 2)
+
+	// A new question replaces the old one; the old reply still cannot clear it.
+	if err := ask("q-new"); err != nil {
+		t.Fatal(err)
+	}
+	live("q-new", 3)
+	if err := s.Comment(ctx, pr.Name, j.Issue.ID,
+		p.Comment{Role: "user", Text: "方案 B", RequestID: "ans-old", QuestionID: "q-old"}); err == nil {
+		t.Fatal("old question_id must refuse after replacement")
+	}
+	live("q-new", 3)
+	if err := s.Comment(ctx, pr.Name, j.Issue.ID,
+		p.Comment{Role: "user", Text: "方案 B", RequestID: "ans-new", QuestionID: "q-new"}); err != nil {
+		t.Fatal(err)
+	}
+	live("", 4)
+}
