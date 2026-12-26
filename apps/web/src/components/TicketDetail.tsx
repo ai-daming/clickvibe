@@ -39,9 +39,10 @@ interface Props {
    *  with draft and position intact. Absent for a source-less ticket. */
   conversationId?: string
   onClose: () => void
-  /** Hand a removable quote to the host: back to the original conversation
-   *  or into a new requirements conversation. */
-  onAsk: (quote: TicketQuote) => void
+  /** Hand a removable quote to the host. target 'original' returns to
+   *  the source conversation; 'new' brings it into a new requirements
+   *  conversation. */
+  onAsk: (quote: TicketQuote, target: 'original' | 'new') => void
 }
 
 interface DiscussionRead {
@@ -383,11 +384,21 @@ function DetailBody({
                 <p className="mt-1 text-xs text-inkMuted">引用随消息一起发送，发送前可移除；不会自动发布任何内容。</p>
                 <div className="mt-2 flex flex-wrap gap-2">
                   {conversationId && (
-                    <button type="button" className="cv-button" data-testid="ticket-quote-ask-original" onClick={() => onAsk(quote)}>
+                    <button
+                      type="button"
+                      className="cv-button"
+                      data-testid="ticket-quote-ask-original"
+                      onClick={() => onAsk(quote, 'original')}
+                    >
                       回原会话就此提问
                     </button>
                   )}
-                  <button type="button" className="cv-button" data-testid="ticket-quote-ask-new" onClick={() => onAsk(quote)}>
+                  <button
+                    type="button"
+                    className="cv-button"
+                    data-testid="ticket-quote-ask-new"
+                    onClick={() => onAsk(quote, 'new')}
+                  >
                     带引用新建对话
                   </button>
                   <button type="button" className="cv-button" data-testid="ticket-quote-remove" onClick={() => setQuote(null)}>

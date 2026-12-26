@@ -1197,10 +1197,10 @@ function ProjectDesk({
   // everything mounted (draft, scroll); the quote waits for the composer's
   // one-shot chip. Without a source conversation the quote rides into a new
   // requirements conversation (StartPage sends it as `record`).
-  const askWithQuote = useCallback((quote: TicketQuote) => {
+  const askWithQuote = useCallback((quote: TicketQuote, target: 'original' | 'new') => {
     const origin = ticketDetail
     setTicketDetail(null)
-    if (origin?.conversationId && origin.conversationId === selectedIdRef.current) {
+    if (target === 'original' && origin?.conversationId && origin.conversationId === selectedIdRef.current) {
       setPendingQuote(quote)
       setPendingQuoteFor(origin.conversationId)
       return
@@ -1402,6 +1402,10 @@ function ProjectDesk({
                   }
                   modelEnabled={modelEnabled}
                   roundTimeoutMs={roundTimeoutMs}
+                  // #953: the quote returned from the ticket detail rides
+                  // into this conversation's composer as a removable chip.
+                  quote={pendingQuote && pendingQuoteFor === conv.id ? pendingQuote : null}
+                  onQuoteRemove={dropPendingQuote}
                   readIntakeSnapshot={readIntakeSnapshot}
                   onLocate={handleLocate}
                   targetBranch={scope.info?.base}
