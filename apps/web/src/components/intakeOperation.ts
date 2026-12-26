@@ -240,7 +240,10 @@ export function useIntakeOperation(
           conversation_id: conv.id,
           round: operation.round,
         }, { timeoutMs: discussionTimeout(roundTimeoutMs) })
-        if (turn?.conversation_id !== conv.id) throw new Error('未收到原会话回执')
+        // A 2xx without the expected receipt is not a definite failure: the
+        // write may already be journaled, so it follows the unknown-outcome
+        // path (#953) instead of unlocking a resend.
+        if (turn?.conversation_id !== conv.id) throw new ApiError(200, '未收到原会话回执')
         return turn.item?.issue.id
       }
       const reply = await apiPost<ConfirmResult>('/api/conversations/confirm', {
@@ -249,7 +252,7 @@ export function useIntakeOperation(
         ack: operation.ack,
         ...(operation.reuse ? { reuse: operation.reuse } : {}),
       }, { timeoutMs: operation.reuse ? undefined : discussionTimeout(roundTimeoutMs) })
-      if (!reply?.issue?.id) throw new Error('未收到工单回执')
+      if (!reply?.issue?.id) throw new ApiError(200, '未收到工单回执')
       return reply.issue.id
     })
   }

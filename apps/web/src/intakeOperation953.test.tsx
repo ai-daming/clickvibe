@@ -176,4 +176,48 @@ describe('#953 unknown private talk outcomes keep the draft', () => {
     expect(await screen.findByText(/原会话仍在处理/)).toBeVisible()
     expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('排队后被取消的消息')
   })
+
+  // A 2xx whose body lacks or mismatches the conversation receipt does not
+  // prove failure: the write may already be journaled, so the draft stays
+  // behind the explicit check instead of unlocking an immediate resend.
+  it.each([
+    ['missing', {}],
+    ['mismatched', { conversation_id: 'c-someone-else' }],
+  ] as const)('keeps the draft when a 2xx talk receipt has a %s conversation_id', async (_name, body) => {
+    const conv = continuedConv()
+    const fetchMock = vi.fn(async () => jsonResponse(body))
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderChat(conv, async () => conv)
+    fill(screen.getByLabelText('需求讨论输入框'), '回执不完整的消息')
+    await user.click(screen.getByRole('button', { name: '发送' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('结果未确认')
+    expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('回执不完整的消息')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    await user.click(screen.getByRole('button', { name: '核对原操作' }))
+    expect(await screen.findByText(/无法确认本次消息和材料是否送达/)).toBeVisible()
+    expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('回执不完整的消息')
+    await user.click(screen.getByRole('button', { name: '已核对，继续编辑' }))
+    expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('回执不完整的消息')
+    expect(screen.queryByRole('button', { name: '核对原操作' })).not.toBeInTheDocument()
+    // The send itself is never retried automatically.
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the draft when a 2xx talk response is not parseable JSON', async () => {
+    // The generic read-back already turns a non-JSON 2xx body into a 2xx
+    // ApiError, which the write classifies as an unknown outcome.
+    const conv = continuedConv()
+    const fetchMock = vi.fn(async () => new Response('<html>gateway</html>', {
+      status: 200, headers: { 'Content-Type': 'text/html' },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderChat(conv)
+    fill(screen.getByLabelText('需求讨论输入框'), '返回体损坏的消息')
+    await user.click(screen.getByRole('button', { name: '发送' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('结果未确认')
+    expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('返回体损坏的消息')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
 })
