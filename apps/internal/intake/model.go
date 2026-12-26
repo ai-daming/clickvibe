@@ -98,6 +98,11 @@ type proposal struct {
 	// proposal-scope transport capability; callers without it never receive
 	// a multi-item scope and never get only its first item executed.
 	capable bool
+	// blocked records that this turn already refused a multi-item scope at
+	// an incapable entry: nothing was accepted, so no later call this turn
+	// may capture a reduced piece of the refused group as a single draft or
+	// write either.
+	blocked bool
 }
 
 func (p *proposal) call(_ string, name string, args json.RawMessage) modeltools.Result {
@@ -120,6 +125,9 @@ func (p *proposal) call(_ string, name string, args json.RawMessage) modeltools.
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.blocked {
+		return modeltools.Reply("", errors.New("本轮整组提案已被拒绝且没有生效：不能改为只提交其中一项或一张，请继续以文字讨论"))
+	}
 	next := modelOutput{Create: name == "cv_create_issue"}
 	if len(d.Items) > 0 {
 		scope := dialog.ProposalScope{Items: d.Items}
@@ -127,7 +135,11 @@ func (p *proposal) call(_ string, name string, args json.RawMessage) modeltools.
 			return modeltools.Reply("", err)
 		}
 		if len(scope.Items) > 1 && !p.capable {
-			return modeltools.Reply("", errors.New("当前渠道不支持整组提案：不能只提交其中一项，请按单张流程分别确认，或让提出人使用支持整组的入口"))
+			// The refusal must not invite a partial fallback: once a group is
+			// refused here, no later single-item call this turn may capture a
+			// piece of it either.
+			p.blocked = true
+			return modeltools.Reply("", errors.New("当前渠道不支持整组提案：本次整组提交没有生效，也不能改为只提交其中一项或一张；请继续以文字讨论，或让提出人使用支持整组的入口"))
 		}
 		if len(scope.Items) == 1 && !p.capable {
 			// A single-item scope is equivalent to the legacy single draft:
@@ -191,10 +203,13 @@ func (p *proposal) markReadyScope(items []dialog.Proposal, capable bool) error {
 		return err
 	}
 	if len(scope.Items) > 1 && !capable {
-		return errors.New("当前渠道不支持整组提案，请在回复中以文字讨论拆分")
+		return errors.New("当前渠道不支持整组提案：请在回复中以文字继续讨论，本轮不能再提交单项或单张")
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if len(scope.Items) > 1 && !capable {
+		p.blocked = true
+	}
 	if p.draft.Title != "" || p.draft.Scope != nil {
 		return errors.New("本轮已提交草稿或建单内容，cv_ready 不能再携带范围")
 	}

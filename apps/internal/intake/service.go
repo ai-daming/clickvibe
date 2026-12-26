@@ -288,22 +288,23 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 				return result, nil
 			}
 		}
+		// The complete-scope constraint applies before anything actionable is
+		// exposed — preview, confirmable draft with duplicates, or immediate
+		// write — so no single item of a pending agreed scope can escape as an
+		// independently confirmable draft, and a refusal never carries a
+		// leftover draft alongside the preserved scope.
+		if actions.pendingScope != nil {
+			sub := &dialog.ProposalScope{Items: []dialog.Proposal{{LocalID: "submitted", Title: d.Title, Body: d.Body}}}
+			ok, gerr := m.guardScopeWrite(ctx, text, sub, actions.pendingScope, actions.authorized, &result)
+			if gerr != nil {
+				return result, gerr
+			}
+			if !ok {
+				return result, nil
+			}
+		}
 		result.Draft = d
 		if out.Create && len(d.Duplicates) == 0 {
-			// A legacy single write must never silently shrink a pending
-			// agreed scope: the complete-scope constraint applies before the
-			// write, with an explicit narrowing checked by the independent
-			// verifier and an authenticated click unable to narrow.
-			if actions.pendingScope != nil {
-				sub := &dialog.ProposalScope{Items: []dialog.Proposal{{LocalID: "submitted", Title: d.Title, Body: d.Body}}}
-				ok, gerr := m.guardScopeWrite(ctx, text, sub, actions.pendingScope, actions.authorized, &result)
-				if gerr != nil {
-					return result, gerr
-				}
-				if !ok {
-					return result, nil
-				}
-			}
 			latest, err := desk.Items(ctx, q.Project)
 			if err == nil {
 				err = m.confirm(ctx, desk, q, latest, &result)

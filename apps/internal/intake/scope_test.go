@@ -871,3 +871,175 @@ func TestScopePromptMatchesCorrectedDoc(t *testing.T) {
 		t.Fatalf("prompt must express real dependencies between in-scope items only: %s", s)
 	}
 }
+
+// F1: after a legacy entry refuses a multi-item scope, the refusal records a
+// blocked state: a later "legal" single-item submission in the same turn is
+// refused too — no reduced piece of the refused group may be captured.
+func TestRejectedLegacyGroupBlocksLaterSingleItem(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	script, dir := issueTestRecordedToolScript(t, []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_draft", args: scopeItemArgs(scopeWorkbenchItem("", ""), scopeOpsItem(""))},
+		{name: "cv_draft", args: issueTestDraftJSON},
+	}, "那先提交工作台这张。")
+	h := issueTestHandler(t, srv, script)
+	q := dialog.Request{
+		Scope: "scope-legacy-blocked", Project: "demo", NextVersion: 1,
+		Messages: []dialog.Message{{ID: "m-legacy-block", Role: "user", Text: "预览两区拆分，不行就先来工作台"}},
+	}
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if resp.Draft != nil || resp.ProposalScope != nil {
+		t.Fatalf("no reduced piece of the refused group may be captured: %+v", resp)
+	}
+	if !strings.Contains(recordedJSON(t, dir, "2.json"), "不支持整组提案") {
+		t.Fatalf("the group refusal is missing: %s", recordedJSON(t, dir, "2.json"))
+	}
+	if !strings.Contains(recordedJSON(t, dir, "3.json"), "不能改为只提交") {
+		t.Fatalf("the later single-item call must be refused too: %s", recordedJSON(t, dir, "3.json"))
+	}
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("blocked turn must not write: %+v", creates)
+	}
+}
+
+// F1: matching between a submitted item set and the prior agreed scope is
+// bijective — one submitted item can never stand in for two prior items,
+// whatever their titles or local IDs are. A click grants the carried scope
+// only, so the scope check itself is exercised without the verifier.
+func TestScopeProceedsMatchingIsBijective(t *testing.T) {
+	m := &modelRunner{}
+	prior := func(items ...dialog.Proposal) *dialog.ProposalScope {
+		return &dialog.ProposalScope{Version: 1, Items: items}
+	}
+	a := dialog.Proposal{LocalID: "wb", Title: "同一标题", Body: "A"}
+	b := dialog.Proposal{LocalID: "ops", Title: "同一标题", Body: "B"}
+	one := dialog.Proposal{LocalID: "wb", Title: "同一标题", Body: "A"}
+	// Two prior items, one submitted item sharing their title: dropped.
+	if ok, err := m.scopeProceeds(t.Context(), "开工", &dialog.ProposalScope{Items: []dialog.Proposal{one}}, prior(a, b), true); ok || err != nil {
+		t.Fatalf("one submitted item must not cover two prior items: ok=%v err=%v", ok, err)
+	}
+	// Two prior items, both resubmitted with changed titles but same local
+	// IDs: covered.
+	renamed := []dialog.Proposal{
+		{LocalID: "wb", Title: "改后的工作台", Body: "A"},
+		{LocalID: "ops", Title: "改后的运维区", Body: "B"},
+	}
+	if ok, err := m.scopeProceeds(t.Context(), "开工", &dialog.ProposalScope{Items: renamed}, prior(a, b), true); !ok || err != nil {
+		t.Fatalf("a whole resubmission with changed titles must proceed: ok=%v err=%v", ok, err)
+	}
+	// One prior item, one submitted item sharing the title: covered.
+	if ok, err := m.scopeProceeds(t.Context(), "开工", &dialog.ProposalScope{Items: []dialog.Proposal{one}}, prior(a), true); !ok || err != nil {
+		t.Fatalf("an equal single resubmission must proceed: ok=%v err=%v", ok, err)
+	}
+	// One prior item, one submitted item with a new local ID but the same
+	// title: covered by title.
+	retitled := dialog.Proposal{LocalID: "new-id", Title: "同一标题", Body: "A"}
+	if ok, err := m.scopeProceeds(t.Context(), "开工", &dialog.ProposalScope{Items: []dialog.Proposal{retitled}}, prior(a), true); !ok || err != nil {
+		t.Fatalf("title identity still covers a renamed local ID: ok=%v err=%v", ok, err)
+	}
+	// Two prior items, one submitted per title via local IDs, one missing:
+	// dropped.
+	missing := []dialog.Proposal{{LocalID: "wb", Title: "另一标题", Body: "A"}}
+	if ok, err := m.scopeProceeds(t.Context(), "开工", &dialog.ProposalScope{Items: missing}, prior(a, b), true); ok || err != nil {
+		t.Fatalf("dropping one prior item must not proceed: ok=%v err=%v", ok, err)
+	}
+}
+
+// F1: on a clicked group, even a preview-only legacy single draft is refused
+// before it becomes actionable: no independently confirmable single draft
+// may escape the pending scope, and the response carries no leftover draft.
+func TestClickedGroupPreviewOnlyRefused(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	script, _ := issueTestRecordedToolScript(t, []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_draft", args: issueTestDraftJSON},
+	}, "这是工作台的预览。")
+	h := issueTestHandler(t, srv, script)
+	scope := dialog.ProposalScope{Version: 1, Items: []dialog.Proposal{jsonItem(t, scopeWorkbenchItem("", "")), jsonItem(t, scopeOpsItem(""))}}
+	q := startRequest("scope-click-preview")
+	q.ProposalScope = &scope
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("a preview must not write: %+v", creates)
+	}
+	if resp.Draft != nil {
+		t.Fatalf("a clicked group must not expose a single confirmable draft: %+v", resp.Draft)
+	}
+	if !strings.Contains(resp.Question, "没有创建任何工单") || !strings.Contains(resp.Question, "完整范围已原样保留") {
+		t.Fatalf("refusal must state no write and preserved scope: %+v", resp)
+	}
+	if resp.ProposalScope == nil || len(resp.ProposalScope.Items) != 2 {
+		t.Fatalf("the carried group must survive the refusal: %+v", resp.ProposalScope)
+	}
+}
+
+// F1: a legacy title/body draft with unresolved duplicates is likewise
+// refused while a group scope is pending: the constraint applies before the
+// draft becomes confirmable, not only on the immediate create path.
+func TestLegacyTitleDraftWithDuplicatesRefusedWhileScopePending(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	backend.setItems("demo", issueTestItem("100", "修复登录超时", "已有的登录超时修复"))
+	dupJSON := `{"title":"修复登录超时","body":"## Goal\n- 修复登录超时","duplicates":["100"]}`
+	script, _ := issueTestRecordedToolScript(t, []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_create_issue", args: dupJSON},
+	}, "已提交建单请求。")
+	h := issueTestHandler(t, srv, script)
+	scope := dialog.ProposalScope{Version: 1, Items: []dialog.Proposal{jsonItem(t, scopeWorkbenchItem("", "")), jsonItem(t, scopeOpsItem(""))}}
+	q := startRequest("scope-legacy-dupdraft")
+	q.ProposalScope = &scope
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("a click cannot narrow a carried group: %+v", creates)
+	}
+	if resp.Draft != nil {
+		t.Fatalf("a duplicate-carrying single draft must not escape the pending scope: %+v", resp.Draft)
+	}
+	if !strings.Contains(resp.Question, "完整范围已原样保留") {
+		t.Fatalf("refusal must state the preserved scope: %+v", resp)
+	}
+}
+
+// With an explicit narrowing confirmed by the independent verifier, a
+// preview-only legacy single draft proceeds unchanged — the same scope
+// decision governs exposure, not just writes.
+func TestLegacyPreviewNarrowedByVerifierPreviews(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	var b strings.Builder
+	b.WriteString(`prompt=$(cat)
+case "$prompt" in
+  *"Determine only whether"*)
+    case "$prompt" in
+      *"would drop"*) curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '
+` + issueTestRPC(t, 9, "cv_authorize_issue", `{}`) + `' "$CLICKVIBE_MCP" >/dev/null || exit 23 ;;
+      *) printf '%s' '没有明确要求。'
+    esac ;;
+  *)
+`)
+	for i, c := range []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_draft", args: issueTestDraftJSON},
+	} {
+		p := issueTestRPC(t, i+1, c.name, c.args)
+		b.WriteString("    curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data " + issueTestShellQuote(p) + " \"$CLICKVIBE_MCP\" >/dev/null || exit 23\n")
+	}
+	b.WriteString(`    printf '%s' '这是工作台的预览。'
+esac
+`)
+	script := issueTestWriteScript(t, "model.sh", b.String())
+	h := issueTestHandler(t, srv, script)
+	scope := dialog.ProposalScope{Version: 1, Items: []dialog.Proposal{jsonItem(t, scopeWorkbenchItem("", "")), jsonItem(t, scopeOpsItem(""))}}
+	q := capableRequest("scope-preview-narrow",
+		dialog.Message{ID: "m-preview-narrow", Role: "user", Text: "这次明确只看修复登录超时的预览，运维区先不做"})
+	q.ProposalScope = &scope
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("a narrowed preview must not write: %+v", creates)
+	}
+	if resp.Draft == nil || resp.Draft.Title != "修复登录超时" || resp.Draft.RequestID == "" {
+		t.Fatalf("an explicitly narrowed preview must proceed: %+v", resp)
+	}
+	if resp.ProposalScope != nil {
+		t.Fatalf("a legacy preview must not be wrapped as a scope: %+v", resp.ProposalScope)
+	}
+}

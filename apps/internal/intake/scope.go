@@ -61,18 +61,26 @@ func (m *modelRunner) scopeProceeds(ctx context.Context, text string, submitted,
 		return true, nil
 	}
 	dropped := false
+	// Bijective coverage: each submitted item covers at most one prior item,
+	// so duplicate or changed titles and local IDs cannot let one submitted
+	// item stand in for two prior items and shrink the group silently.
+	used := make([]bool, len(submitted.Items))
 	for _, it := range prior.Items {
-		found := false
-		for _, cur := range submitted.Items {
-			if cur.LocalID == it.LocalID || cur.Title == it.Title {
-				found = true
+		found := -1
+		for j, cur := range submitted.Items {
+			if used[j] {
+				continue
+			}
+			if cur.LocalID == it.LocalID || (it.Title != "" && cur.Title == it.Title) {
+				found = j
 				break
 			}
 		}
-		if !found {
+		if found < 0 {
 			dropped = true
 			break
 		}
+		used[found] = true
 	}
 	if !dropped {
 		return true, nil
