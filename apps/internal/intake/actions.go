@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -19,6 +20,14 @@ import (
 type chatActions struct {
 	mu      sync.Mutex
 	pending *draft
+	// pendingScope is the versioned proposal scope a capable caller carried
+	// into this follow-up round (#956): the agreed group context the model
+	// must resubmit whole unless the user explicitly narrows it.
+	pendingScope *dialog.ProposalScope
+	// scopeCapable records that the caller declared the proposal-scope
+	// transport capability; Intake never hands a multi-item scope to
+	// callers without it and never executes only its first item.
+	scopeCapable bool
 	// request holds the round's single proposal: confirm on the pending
 	// draft, or reuse one candidate from its duplicates.
 	request protocol.Action
@@ -34,6 +43,31 @@ type chatActions struct {
 }
 
 func (a *chatActions) context() string {
+	if a.pendingScope != nil {
+		var b strings.Builder
+		fmt.Fprintf(&b, "\n\nPending Scope (v%d, background context): %d items\n", a.pendingScope.Version, len(a.pendingScope.Items))
+		for _, it := range a.pendingScope.Items {
+			line := fmt.Sprintf("- %s: %s", it.LocalID, dialog.ClipRunes(it.Title, 80))
+			if len(it.DependsOn) > 0 {
+				line += " (depends on " + strings.Join(it.DependsOn, ", ") + ")"
+			}
+			switch {
+			case it.Decision == dialog.ProposalDecisionReuse:
+				line += fmt.Sprintf(" [decided: reuse #%s]", it.Reuse)
+			case it.Decision == dialog.ProposalDecisionNew:
+				line += " [decided: new]"
+			case len(it.Duplicates) > 0:
+				var ids []string
+				for _, dup := range it.Duplicates {
+					ids = append(ids, "#"+dup.ID)
+				}
+				line += " [undecided duplicates: " + strings.Join(ids, " ") + "]"
+			}
+			b.WriteString(line + "\n")
+		}
+		b.WriteString("When the current message approves, corrects or narrows this scope, call cv_draft or cv_create_issue once with the full items array: resubmit every item, keep each decided per-item duplicate decision and its confirmed content, and change or drop an item only when the message explicitly says so. If changes are requested, continue discussing instead.")
+		return b.String()
+	}
 	if a.pending != nil {
 		return fmt.Sprintf("\n\nPending Draft (background context)\n%s\nCall cv_use_draft only when the current message explicitly approves this draft. Pass reuse with the issue ID when the user explicitly asks to reuse a duplicate, or leave it empty to create a new issue. If changes are requested, continue discussing.", draftReplyText(&DraftView{Title: a.pending.Title, Body: a.pending.Body, Version: a.pending.Version, Duplicates: a.pending.Duplicates}))
 	}

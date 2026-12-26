@@ -1585,7 +1585,7 @@ func TestAuthorizationJudgesTriggeringUtteranceOnly(t *testing.T) {
 		m := &modelRunner{argv: []string{"/bin/sh", "-c", `prompt=$(cat); printf '%s' "$prompt" > "$JUDGE_DUMP"; printf '不授权。'`}, timeout: 10 * time.Second}
 		dump := filepath.Join(t.TempDir(), "judge.txt")
 		t.Setenv("JUDGE_DUMP", dump)
-		if _, err := m.authorized(context.Background(), wording); err != nil {
+		if _, err := m.authorized(context.Background(), wording, nil, nil); err != nil {
 			t.Fatalf("authorized(%q): %v", wording, err)
 		}
 		raw, err := os.ReadFile(dump)
