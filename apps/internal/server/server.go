@@ -822,6 +822,28 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 	return items, nil
 }
 
+// EnrolledItems is the console's open-issue list (#974): Items scoped by
+// each project's own enrollment boundary. An issue is eligible only when
+// its stored original CreatedAt is strictly after the project's enrolled
+// time — a later host update never makes a pre-enrollment issue visible
+// again. Zero enrollment (legacy "true" markers without a verified time,
+// label projects) keeps every issue visible. This is display-only: claim
+// eligibility, pauses, resumes and dependency checks keep their own rules,
+// and operational readers keep using Items.
+func (s *Server) EnrolledItems(ctx context.Context, name string) ([]p.Item, error) {
+	items, err := s.Items(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	visible := make([]p.Item, 0, len(items))
+	for _, it := range items {
+		if !historical(it.Issue, s.pl(it.Project).enrolledAt()) {
+			visible = append(visible, it)
+		}
+	}
+	return visible, nil
+}
+
 // requestReceipt is the persisted create state for one project+request ID.
 // Digest is set before the remote create mutates anything, so every later
 // replay — with or without a completed issue — is digest-checked against

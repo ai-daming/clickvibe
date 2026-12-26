@@ -343,7 +343,16 @@ func (h *Handler) projects(w http.ResponseWriter, r *http.Request, _ string) {
 }
 
 func (h *Handler) items(w http.ResponseWriter, r *http.Request, _ string) {
-	items, err := h.eng.desk.Items(r.Context(), r.URL.Query().Get("project"))
+	// #974: the console list applies each project's own enrollment
+	// boundary when the desk offers it; other desks keep the original
+	// unscoped list. Operational readers (todo reference checks, intake)
+	// call desk.Items directly and stay unfiltered.
+	items, err := func() ([]protocol.Item, error) {
+		if l, ok := h.eng.desk.(protocol.EnrolledLister); ok {
+			return l.EnrolledItems(r.Context(), r.URL.Query().Get("project"))
+		}
+		return h.eng.desk.Items(r.Context(), r.URL.Query().Get("project"))
+	}()
 	if err != nil {
 		writeErr(w, causef("desk", nil, err))
 		return

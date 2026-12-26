@@ -55,8 +55,16 @@ func (s *Server) hostHistory(ctx context.Context, name string, pager historyPage
 	if err != nil {
 		return p.HistoryPage{}, err
 	}
+	// The enrollment boundary (#974) applies per project inside the page:
+	// the continuation cursor comes from the source, so filtering rows here
+	// never drops or rewrites next_cursor even when a whole page filters
+	// out and paging keeps its place.
+	at := s.pl(name).enrolledAt()
 	page := p.HistoryPage{NextCursor: next}
 	for _, i := range issues {
+		if historical(i, at) {
+			continue
+		}
 		d := records[decisionRef(i.ID)]
 		if historyOutcome(i, d) == "" {
 			continue
@@ -185,8 +193,15 @@ func (s *Server) recordHistory(ctx context.Context, name, cursor string) (p.Hist
 	// read: a terminal host state, or any issue a decision ref exists for
 	// (delivered work may still be open on the host, and so may a
 	// decision-cancelled issue).
+	// The enrollment boundary (#974) is decided before pagination: only
+	// eligible issues become candidates, so fallback pages and cursors
+	// enumerate eligible records only.
+	at := s.pl(name).enrolledAt()
 	history := []p.Issue{}
 	for _, i := range issues {
+		if historical(i, at) {
+			continue
+		}
 		if i.Closed || i.Cancelled || shas[decisionRef(i.ID)] != "" {
 			history = append(history, i)
 		}

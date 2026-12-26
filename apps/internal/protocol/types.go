@@ -1065,6 +1065,17 @@ type Desk interface {
 // durably in the authoritative archive; when the archive write did not
 // confirm, the Server preserves the fact for recovery and reports that
 // explicitly through AuditPreserver.
+// EnrolledLister is the optional Desk capability that scopes the Web
+// Console's issue list to issues created strictly after the project's own
+// enrollment time (#974). Operational readers — todo reference checks,
+// intake discussion — keep calling Items, which stays unfiltered: the
+// enrollment boundary is a display rule, never an operational one. A Desk
+// without this capability (label projects, test desks) keeps the original
+// unscoped list.
+type EnrolledLister interface {
+	EnrolledItems(ctx context.Context, name string) ([]Item, error)
+}
+
 type AuditRecorder interface {
 	RecordAudit(ctx context.Context, e Event) error
 }

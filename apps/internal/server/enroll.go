@@ -61,6 +61,16 @@ func (s *Server) enrollProject(ctx context.Context, pr p.Project) error {
 		// Legacy projects used individual paused decisions. Taking another
 		// snapshot now would also pause work created since the first enrollment.
 		if bytes.Equal(bytes.TrimSpace(data), []byte("true")) {
+			// Legacy marker: no time inside, so enrolledAt stays zero and the
+			// display boundary (#974) never hides anything for this project.
+			// Verified-time backfill procedure: only when operational
+			// evidence (e.g. the batch-pause records from the original
+			// enrollment) pins the boundary to an exact instant, rewrite this
+			// marker as JSON {"enrolled_at":"<RFC3339 UTC>"} — never the
+			// file's mtime, never the current time. The next Enroll load then
+			// applies the same strict created-after rule to the project;
+			// already-settled tasks keep their recorded state. #974 performs
+			// no production backfill; unverified projects stay unknown.
 			return nil
 		}
 		var m enrollment
