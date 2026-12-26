@@ -6,6 +6,11 @@ import {
   type GraphNode,
 } from './dependencyGraphModel'
 import {
+  buildGraphLayout,
+  layoutGroup,
+  type GraphLayoutGroup,
+} from './dependencyGraphLayout'
+import {
   firstStartCellText,
   progressCellText,
   rowStatusLabel,
@@ -37,6 +42,16 @@ import { statusText } from '../../lib/derive'
 // another node's team never moves the selection. When a selected item
 // closes and disappears on refresh the selection is dropped — no action
 // can target a vanished node.
+//
+// Issue #960: the v1.31.2 grouped layout returns. buildGraphLayout splits
+// the model into weakly-connected groups (independent 工单 stay out of the
+// tree columns) and layoutGroup places each group and its edge paths on a
+// per-group canvas. Hovering or keyboard-focusing a card traces the full
+// ancestor/descendant lineage across nodes and edges — every upstream and
+// downstream stays highlighted while unrelated nodes and lines dim; the
+// temporary highlight clears on leave/blur and never disturbs the clicked
+// selection or its detail panel. When no in-graph edge exists at all the
+// whole list renders as one flat 独立工单 grid (v1.31.2 平铺).
 
 const NODE_W = 236
 // Fixed card box height: the card holds header + 2-line title + 3 fact rows
@@ -44,14 +59,29 @@ const NODE_W = 236
 // that would overflow stay truncated on the card and full in the detail
 // panel (or the team dialog).
 const NODE_H = 140
-const GAP_X = 72
-const GAP_Y = 20
-const PAD = 16
+const GRID_MIN = 236
 
 const TURN_LABEL: Record<string, string> = {
   known: '已知依赖',
   waiting: '实际等待',
 }
+
+// v1.31.2 status colour strip (console.css .dep-node.status-*).
+const STATUS_BAR: Record<string, string> = {
+  running: 'var(--cv-accent, #1f6fe5)',
+  blocked: '#d97706',
+  waiting: '#ea580c',
+  needs_input: '#8b5cf6',
+  approval: '#b45309',
+  paused: '#9a6700',
+  available: '#94a3b8',
+  closed: '#94a3b8',
+}
+
+const UP_COLOR = '#0d9488'
+
+/** Temporary hover/focus trace state for one card. */
+type Trace = 'self' | 'up' | 'down' | 'dim'
 
 export default function DependencyGraph({
   items,
@@ -80,6 +110,8 @@ export default function DependencyGraph({
     [items, scopeProjects],
   )
   const [selected, setSelected] = useState<string | null>(null)
+  /** Hover/keyboard focus driving the temporary lineage highlight. */
+  const [trace, setTrace] = useState<string | null>(null)
 
   // A refresh that removes the selected open item drops the selection.
   useEffect(() => {
@@ -88,32 +120,50 @@ export default function DependencyGraph({
 
   const node = findNode(model, selected)
 
-  // Layout: one column per layer.
-  const layout = useMemo(() => {
-    const layers = new Map<number, GraphNode[]>()
-    for (const n of model.nodes) {
-      const list = layers.get(n.layer) ?? []
-      list.push(n)
-      layers.set(n.layer, list)
+  const layout = useMemo(() => buildGraphLayout(model), [model])
+
+  // Full ancestor/descendant lineage of the traced node over the model's
+  // valid edges: every upstream node/edge and every downstream node/edge,
+  // computed once per trace change and reused for dimming decisions.
+  const lineage = useMemo(() => {
+    if (!trace) return null
+    const parents = new Map<string, string[]>()
+    const children = new Map<string, string[]>()
+    for (const e of model.edges) {
+      ;(children.get(e.from) ?? children.set(e.from, []).get(e.from)!).push(e.to)
+      ;(parents.get(e.to) ?? parents.set(e.to, []).get(e.to)!).push(e.from)
     }
-    const maxRows = Math.max(1, ...[...layers.values()].map((l) => l.length))
-    const height = maxRows * (NODE_H + GAP_Y) - GAP_Y + PAD * 2
-    const positions = new Map<string, { x: number; y: number }>()
-    for (const [layer, list] of layers) {
-      list.forEach((n, i) => {
-        positions.set(n.key, {
-          x: PAD + layer * (NODE_W + GAP_X),
-          y: PAD + i * (NODE_H + GAP_Y),
-        })
-      })
+    const upNodes = new Set<string>()
+    const downNodes = new Set<string>()
+    const upEdges = new Set<string>()
+    const downEdges = new Set<string>()
+    const walk = (start: string, edgesOf: (k: string) => string[], backwards: boolean, seenNodes: Set<string>, seenEdges: Set<string>) => {
+      const queue = [start]
+      while (queue.length) {
+        const cur = queue.shift() as string
+        for (const next of edgesOf(cur)) {
+          // Upstream traversal walks against the edge direction, so the
+          // recorded key keeps the model's from→to orientation.
+          seenEdges.add(backwards ? `${next}->${cur}` : `${cur}->${next}`)
+          if (!seenNodes.has(next)) {
+            seenNodes.add(next)
+            queue.push(next)
+          }
+        }
+      }
     }
-    const width =
-      PAD * 2 +
-      Math.max(0, ...[...layers.keys()].map((l) => l + 1)) *
-        (NODE_W + GAP_X) -
-      GAP_X
-    return { positions, width, height }
-  }, [model])
+    walk(trace, (k) => parents.get(k) ?? [], true, upNodes, upEdges)
+    walk(trace, (k) => children.get(k) ?? [], false, downNodes, downEdges)
+    return { upNodes, downNodes, upEdges, downEdges }
+  }, [model, trace])
+
+  const traceOf = (key: string): Trace | null => {
+    if (!lineage) return null
+    if (key === trace) return 'self'
+    if (lineage.upNodes.has(key)) return 'up'
+    if (lineage.downNodes.has(key)) return 'down'
+    return 'dim'
+  }
 
   const openTeam = onOpenTeam ?? onOpenIssue
 
@@ -121,6 +171,220 @@ export default function DependencyGraph({
     waiting
       ? { stroke: '#ea8a1e', dash: '6 4' }
       : { stroke: 'var(--line, #d4d4d8)', dash: undefined }
+
+  const cardBox = { width: NODE_W, height: NODE_H }
+
+  /** One card, absolute inside a group stage or flowing in the grid. */
+  const renderCard = (n: GraphNode, pos: { x: number; y: number } | null) => {
+    const active = n.key === selected
+    const t = traceOf(n.key)
+    const traceRing =
+      t === 'self'
+        ? 'ring-2 ring-accent'
+        : t === 'up'
+          ? 'ring-2 ring-[#0d9488]'
+          : t === 'down'
+            ? 'ring-2 ring-accent'
+            : ''
+    const running = n.item.status === 'running'
+    const bar = STATUS_BAR[n.item.status] ?? 'var(--line, #d4d4d8)'
+    return (
+      <div
+        key={n.key}
+        data-testid={`graph-node-${n.key}`}
+        data-hl={t ?? undefined}
+        tabIndex={0}
+        role="button"
+        aria-pressed={active}
+        aria-label={`#${n.item.issue.id} ${n.item.project}`}
+        onMouseEnter={() => setTrace(n.key)}
+        onMouseLeave={() => setTrace((cur) => (cur === n.key ? null : cur))}
+        onFocus={() => setTrace(n.key)}
+        onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null))
+            setTrace((cur) => (cur === n.key ? null : cur))
+        }}
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') {
+            event.stopPropagation()
+            setTrace(null)
+            setSelected(null)
+          }
+        }}
+        onClick={() => setSelected(active ? null : n.key)}
+        className={`${pos ? 'absolute' : 'relative w-full'} flex flex-col overflow-hidden rounded-xl px-2 py-1.5 pl-3 text-left text-xs ring-1 ${
+          active ? 'ring-2 ring-accent bg-accentSoft' : 'ring-line bg-surface hover:ring-accent'
+        } ${traceRing}`}
+        style={{
+          left: pos?.x,
+          top: pos?.y,
+          width: NODE_W,
+          height: NODE_H,
+          opacity: t === 'dim' ? 0.25 : undefined,
+          transition: 'opacity .15s ease',
+        }}
+      >
+        {/* v1.31.2 status colour strip. */}
+        <span aria-hidden="true" data-testid={`node-statusbar-${n.key}`} className="absolute left-0 top-0 h-full w-[3px]" style={{ background: bar }} />
+        {/* Sibling semantic controls: selection is its own button and
+            the 团队 control is a sibling — no nested interactive
+            inside a role=button, so keyboard focus and Enter/Space
+            land on exactly one control. Mouse clicks anywhere on
+            the card still select. */}
+        <button
+          type="button"
+          data-testid={`node-select-${n.key}`}
+          aria-pressed={active}
+          onClick={(event) => {
+            event.stopPropagation()
+            setSelected(active ? null : n.key)
+          }}
+          className="text-left"
+        >
+          <span className="flex items-center gap-1">
+            <span className="font-medium text-ink">#{n.item.issue.id}</span>
+            <span className="truncate text-inkMuted">{n.item.project}</span>
+            <span className="ml-auto flex shrink-0 items-center gap-1 text-inkMuted">
+              {running && (
+                <span data-testid={`node-running-${n.key}`} className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[#ea8a1e]" aria-hidden="true" />
+              )}
+              {rowStatusLabel(n.item)}
+            </span>
+          </span>
+          <span className="mt-0.5 line-clamp-2 block text-ink" title={n.item.issue.title}>
+            {n.item.issue.title}
+          </span>
+        </button>
+        {/* Direct up/downstream counts (#960): in-graph edges only. */}
+        {(n.upstream.length > 0 || n.downstream.length > 0) && (
+          <span className="mt-0.5 shrink-0 text-[11px] font-medium text-inkMuted" data-testid={`node-degrees-${n.key}`} title={`前置依赖 ${n.upstream.length} 项${n.upstream.length && n.downstream.length ? ' · ' : ''}${n.downstream.length ? `阻塞后续 ${n.downstream.length} 项` : ''}`}>
+            {n.upstream.length > 0 ? `↑${n.upstream.length}` : ''}{n.upstream.length > 0 && n.downstream.length > 0 ? ' ' : ''}{n.downstream.length > 0 ? `↓${n.downstream.length}` : ''}
+          </span>
+        )}
+        <span className="mt-auto grid grid-cols-2 gap-x-2 text-[11px] leading-4 text-inkMuted" data-testid={`node-facts-${n.key}`}>
+          <span className="truncate" title={teamCellText(n.item)} data-testid={`node-team-${n.key}`}>团队 {teamCellText(n.item)}</span>
+          <span className="truncate">{runnerCellText()}</span>
+          <span className="truncate" title={firstStartCellText(n.item)}>开始 {firstStartCellText(n.item)}</span>
+          <span className="truncate" title={runCellText(n.item, now)}>时长 {runCellText(n.item, now)}</span>
+          <span className="col-span-2 truncate" title={tokensCellText(n.item)} data-testid={`node-tokens-${n.key}`}>
+            已报 {tokensCellText(n.item)}
+          </span>
+        </span>
+        <span className="mt-1 flex items-center justify-between gap-1">
+          <span className="truncate text-[#b45309]">
+            {n.waitingTargets.length > 0
+              ? `等待 ${n.waitingTargets.length} 项`
+              : statusText(n.item.status)}
+          </span>
+          <button
+            type="button"
+            data-testid={`node-team-button-${n.key}`}
+            className="shrink-0 rounded border border-line bg-surfaceRaised px-1.5 py-0.5 text-[11px] text-accent"
+            onClick={(event) => {
+              event.stopPropagation()
+              openTeam(n.item.project, n.item.issue.id)
+            }}
+          >
+            团队
+          </button>
+        </span>
+      </div>
+    )
+  }
+
+  /** One connected group: a per-group canvas from layoutGroup with the
+   *  group's own edge paths and absolutely placed cards. */
+  const renderGroup = (group: GraphLayoutGroup, index: number) => {
+    const stage = layoutGroup(group, cardBox)
+    return (
+      <div
+        key={`group-${index}`}
+        data-testid={`graph-group-${index}`}
+        className={`relative ${index > 0 ? 'border-t border-dashed border-line' : ''}`}
+        style={{
+          width: stage.width,
+          height: stage.height,
+          minWidth: '100%',
+          marginTop: index > 0 ? 22 : undefined,
+        }}
+      >
+        <svg
+          className="pointer-events-none absolute left-0 top-0"
+          width={stage.width}
+          height={stage.height}
+          aria-hidden="true"
+        >
+          <defs>
+            <marker id={`graph-arrow-${index}`} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 0 L 8 4 L 0 8 z" fill="context-stroke" />
+            </marker>
+            <marker id={`graph-arrow-wait-${index}`} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 0 L 8 4 L 0 8 z" fill="#ea8a1e" />
+            </marker>
+            <marker id={`graph-arrow-up-${index}`} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 0 L 8 4 L 0 8 z" fill={UP_COLOR} />
+            </marker>
+            <marker id={`graph-arrow-down-${index}`} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 0 L 8 4 L 0 8 z" fill="var(--cv-accent, #1f6fe5)" />
+            </marker>
+          </defs>
+          {stage.paths.map(({ edge, d }) => {
+            if (!d) return null
+            const style = line(edge.waiting)
+            const edgeKey = `${edge.from}->${edge.to}`
+            const t: Trace | null = lineage
+              ? lineage.upEdges.has(edgeKey)
+                ? 'up'
+                : lineage.downEdges.has(edgeKey)
+                  ? 'down'
+                  : 'dim'
+              : null
+            const stroke =
+              t === 'up' ? UP_COLOR : t === 'down' ? 'var(--cv-accent, #1f6fe5)' : style.stroke
+            const marker =
+              t === 'up'
+                ? `url(#graph-arrow-up-${index})`
+                : t === 'down'
+                  ? `url(#graph-arrow-down-${index})`
+                  : edge.waiting
+                    ? `url(#graph-arrow-wait-${index})`
+                    : `url(#graph-arrow-${index})`
+            return (
+              <path
+                key={edgeKey}
+                d={d}
+                fill="none"
+                stroke={stroke}
+                strokeWidth={t === 'up' || t === 'down' ? 2.4 : edge.waiting ? 2 : 1.5}
+                strokeDasharray={t === 'up' || t === 'down' ? '6 4' : style.dash}
+                opacity={t === 'dim' ? 0.15 : undefined}
+                markerEnd={marker}
+                data-edge-waiting={edge.waiting || undefined}
+                data-edge-state={t ?? undefined}
+                data-edge-from={edge.from}
+                data-edge-to={edge.to}
+              />
+            )
+          })}
+        </svg>
+        {group.nodes.map((n) => renderCard(n, stage.positions.get(n.key) ?? null))}
+      </div>
+    )
+  }
+
+  const hasTrees = layout.groups.length > 0
+
+  const grid = (nodes: GraphNode[], flat: boolean) => (
+    <div
+      data-testid={flat ? 'graph-grid' : 'graph-isolated-grid'}
+      className={flat ? 'grid gap-3' : 'grid gap-3'}
+      style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${GRID_MIN}px, 1fr))` }}
+    >
+      // Grid cards reuse the same renderer but flow instead of absolute
+      // positioning.
+      {nodes.map((n) => renderCard(n, null))}
+    </div>
+  )
 
   return (
     <div data-testid="dependency-graph" className="space-y-3">
@@ -161,117 +425,32 @@ export default function DependencyGraph({
         <p role="status" className="text-sm text-inkMuted">
           当前范围暂无开放工单
         </p>
-      ) : (
-        <div className="overflow-x-auto rounded-xl bg-surfaceRaised ring-1 ring-line">
-          <div className="relative" style={{ width: layout.width, height: layout.height, minWidth: '100%' }}>
-            <svg
-              className="pointer-events-none absolute inset-0 h-full w-full"
-              aria-hidden="true"
-            >
-              <defs>
-                <marker id="graph-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-                  <path d="M 0 0 L 8 4 L 0 8 z" fill="context-stroke" />
-                </marker>
-                <marker id="graph-arrow-wait" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-                  <path d="M 0 0 L 8 4 L 0 8 z" fill="#ea8a1e" />
-                </marker>
-              </defs>
-              {model.edges.map((e) => {
-                const a = layout.positions.get(e.from)
-                const b = layout.positions.get(e.to)
-                if (!a || !b) return null
-                const style = line(e.waiting)
-                // Upstream → downstream: the arrow points at the dependent node.
-                const x1 = a.x + NODE_W
-                const y1 = a.y + NODE_H / 2
-                const x2 = b.x
-                const y2 = b.y + NODE_H / 2
-                const mid = (x1 + x2) / 2
-                return (
-                  <path
-                    key={`${e.from}->${e.to}`}
-                    d={`M ${x1} ${y1} C ${mid} ${y1}, ${mid} ${y2}, ${x2 - 3} ${y2}`}
-                    fill="none"
-                    stroke={style.stroke}
-                    strokeWidth={e.waiting ? 2 : 1.5}
-                    strokeDasharray={style.dash}
-                    markerEnd={e.waiting ? 'url(#graph-arrow-wait)' : 'url(#graph-arrow)'}
-                    data-edge-waiting={e.waiting || undefined}
-                    data-edge-from={e.from}
-                    data-edge-to={e.to}
-                  />
-                )
-              })}
-            </svg>
-            {model.nodes.map((n) => {
-              const pos = layout.positions.get(n.key)
-              if (!pos) return null
-              const active = n.key === selected
-              return (
-                <div
-                  key={n.key}
-                  data-testid={`graph-node-${n.key}`}
-                  onClick={() => setSelected(active ? null : n.key)}
-                  className={`absolute flex flex-col overflow-hidden rounded-xl px-2 py-1.5 text-left text-xs ring-1 ${
-                    active ? 'ring-2 ring-accent bg-accentSoft' : 'ring-line bg-surface hover:ring-accent'
-                  }`}
-                  style={{ left: pos.x, top: pos.y, width: NODE_W, height: NODE_H }}
-                >
-                  {/* Sibling semantic controls: selection is its own button and
-                      the 团队 control is a sibling — no nested interactive
-                      inside a role=button, so keyboard focus and Enter/Space
-                      land on exactly one control. Mouse clicks anywhere on
-                      the card still select. */}
-                  <button
-                    type="button"
-                    data-testid={`node-select-${n.key}`}
-                    aria-pressed={active}
-                    onClick={(event) => {
-                      event.stopPropagation()
-                      setSelected(active ? null : n.key)
-                    }}
-                    className="text-left"
-                  >
-                    <span className="flex items-center gap-1">
-                      <span className="font-medium text-ink">#{n.item.issue.id}</span>
-                      <span className="truncate text-inkMuted">{n.item.project}</span>
-                      <span className="ml-auto shrink-0 text-inkMuted">{rowStatusLabel(n.item)}</span>
-                    </span>
-                    <span className="mt-0.5 line-clamp-2 block text-ink" title={n.item.issue.title}>
-                      {n.item.issue.title}
-                    </span>
-                  </button>
-                  <span className="mt-auto grid grid-cols-2 gap-x-2 text-[11px] leading-4 text-inkMuted" data-testid={`node-facts-${n.key}`}>
-                    <span className="truncate" title={teamCellText(n.item)} data-testid={`node-team-${n.key}`}>团队 {teamCellText(n.item)}</span>
-                    <span className="truncate">{runnerCellText()}</span>
-                    <span className="truncate" title={firstStartCellText(n.item)}>开始 {firstStartCellText(n.item)}</span>
-                    <span className="truncate" title={runCellText(n.item, now)}>时长 {runCellText(n.item, now)}</span>
-                    <span className="col-span-2 truncate" title={tokensCellText(n.item)} data-testid={`node-tokens-${n.key}`}>
-                      已报 {tokensCellText(n.item)}
-                    </span>
-                  </span>
-                  <span className="mt-1 flex items-center justify-between gap-1">
-                    <span className="truncate text-[#b45309]">
-                      {n.waitingTargets.length > 0
-                        ? `等待 ${n.waitingTargets.length} 项`
-                        : statusText(n.item.status)}
-                    </span>
-                    <button
-                      type="button"
-                      data-testid={`node-team-button-${n.key}`}
-                      className="shrink-0 rounded border border-line bg-surfaceRaised px-1.5 py-0.5 text-[11px] text-accent"
-                      onClick={(event) => {
-                        event.stopPropagation()
-                        openTeam(n.item.project, n.item.issue.id)
-                      }}
-                    >
-                      团队
-                    </button>
-                  </span>
-                </div>
-              )
-            })}
+      ) : hasTrees ? (
+        <>
+          {/* v1.31.2 关系概览：与当前可见数据一致的计数条。 */}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs" data-testid="graph-summary">
+            <span className="font-medium text-ink">
+              依赖树 · {layout.groups.reduce((s, g) => s + g.nodes.length, 0)} 个关联工单 · {model.edges.length} 条依赖边
+              {layout.isolated.length > 0 ? ` · ${layout.isolated.length} 个独立工单` : ''}
+            </span>
+            <span className="text-inkMuted">从左到右：前置 → 后续 · 悬停高亮完整链路</span>
           </div>
+          <div className="overflow-x-auto rounded-xl bg-surfaceRaised p-5 ring-1 ring-line">
+            {layout.groups.map(renderGroup)}
+          </div>
+          {layout.isolated.length > 0 && (
+            <div data-testid="graph-isolated" className="space-y-2">
+              <div className="text-xs font-medium text-inkMuted">
+                独立工单（{layout.isolated.length}）
+              </div>
+              {grid(layout.isolated, false)}
+            </div>
+          )}
+        </>
+      ) : (
+        // No in-graph edge at all: v1.31.2 flat grid over every open item.
+        <div data-testid="graph-flat">
+          {grid(layout.isolated, true)}
         </div>
       )}
       {node && (
