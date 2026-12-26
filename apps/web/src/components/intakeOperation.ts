@@ -16,10 +16,6 @@ type Talk = {
   // so the quote survives navigation alongside the draft.
   record?: TicketRecordRef
   quoteLabel?: string
-  // Message markers visible before this send was attempted. A refreshed
-  // snapshot containing a new matching user message proves the connector
-  // journaled it even when the HTTP response reported an error/outage.
-  baseline?: string[]
 }
 type Operation = Decision | Talk
 type Pending = {
@@ -50,7 +46,6 @@ function save(key: string, pending?: Pending) {
 function conversationKey(conv: ConvView) {
   return JSON.stringify([conv.project, conv.id])
 }
-
 // Test hook: drop every unsent private write so a suite run starts from a
 // clean browser-tab state.
 export function resetPendingWritesForTest() {
@@ -58,47 +53,14 @@ export function resetPendingWritesForTest() {
   for (const listener of listeners) listener()
 }
 
-function messageMarker(message: ConvView['messages'][number]) {
-  const names = (message.attachments ?? []).map((a) => a.name).sort()
-  return JSON.stringify([message.id ?? '', message.seq ?? 0, message.at, message.role, message.text, names])
-}
-
-function sentAttachmentNames(operation: Talk) {
-  return [...operation.files.map((file) => file.name), ...operation.refs.map((ref) => ref.name)].sort()
-}
-
-function matchesTalk(message: ConvView['messages'][number], operation: Talk) {
-  if (message.role !== 'user') return false
-  // Attachment-only turns keep their empty text (older relays may store
-  // the placeholder instead of dropping the attachment).
-  const textMatches = message.text === operation.text ||
-    (operation.text === '' && message.text === '[附件]')
-  if (!textMatches) return false
-  const viewNames = (message.attachments ?? []).map((a) => a.name).sort()
-  const sentNames = sentAttachmentNames(operation)
-  return viewNames.length === sentNames.length && viewNames.every((name, index) => name === sentNames[index])
-}
-
-// One copy of each baseline marker is consumed by the matching history line
-// that was already present. Any further matching user message in the
-// refreshed snapshot is the journaled accepted message, never a replay of
-// local unsent input.
-function talkJournaled(operation: Talk, view: ConvView) {
-  if (!operation.baseline) return false
-  const remaining = new Map<string, number>()
-  for (const marker of operation.baseline) remaining.set(marker, (remaining.get(marker) ?? 0) + 1)
-  for (const message of view.messages ?? []) {
-    if (!matchesTalk(message, operation)) continue
-    const marker = messageMarker(message)
-    const count = remaining.get(marker) ?? 0
-    if (count > 0) {
-      remaining.set(marker, count - 1)
-      continue
-    }
-    return true
-  }
-  return false
-}
+// Settled facts about a talk come only from explicit identities: the
+// connector's 499 (it persisted the queued message before cancelling its
+// wait) and the matching POST receipt. A refreshed snapshot matching by
+// text and attachment names is never receipt evidence — an earlier
+// identical send that journaled while every read of it failed would
+// otherwise be silently attributed to a later unknown send. Without
+// reliable evidence an unknown outcome keeps the draft and the user
+// decides (核对/继续编辑); nothing is auto-resent.
 
 export function pendingTalk(conv: ConvView) {
   // #952: under the server's continued-discussion opt-in the private
@@ -177,15 +139,6 @@ export function useIntakeOperation(
       // can stop private writes but says nothing about this message and files.
       if (!conv.issue_id || continued) onTalkReceipt()
       save(key)
-    } else if (
-      continued && pending.state !== 'writing' && operation.kind === 'talk' && talkJournaled(operation, conv)
-    ) {
-      // The connector journaled the original message before reporting the
-      // disabled/uncertain failure. Keep the accepted history and clear only
-      // the local unsent copy: retrying it would duplicate the journaled line.
-      save(key)
-      onTalkReceipt()
-      setNotice('原消息已记录在原会话历史中，未重复发送。')
     } else if (privateBlocked) {
       if (operation.kind !== 'talk') save(key)
       else if (pending.checked) save(key, pending.checked.original)
@@ -261,8 +214,17 @@ export function useIntakeOperation(
       return true
     } catch (err) {
       if (pendingWrites.get(key) !== writing) return false
-      // The connector can cancel its wait after it has persisted a queued talk.
-      const unknown = outcomeUnknown(err) || operation.kind === 'talk' && err instanceof ApiError && err.status === 499
+      // A 499 is the connector's explicit statement that it persisted the
+      // queued message before cancelling its wait — a definite receipt, not
+      // an unknown outcome. Keep the accepted history and clear only the
+      // local unsent copy: retrying it would duplicate the journaled line.
+      if (operation.kind === 'talk' && err instanceof ApiError && err.status === 499) {
+        save(key)
+        onTalkReceipt()
+        setNotice('原消息已记录在原会话历史中，未重复发送。')
+        return false
+      }
+      const unknown = outcomeUnknown(err)
       const conflict = err instanceof ApiError && err.status === 409
       const message = `${operationLabel(operation)}${unknown ? '结果未确认' : '失败'}。${conflict ? '请核对原会话的消息、草稿或相似工单。' : err instanceof Error ? err.message : ''}`
       if (unknown || conflict) save(key, { operation, state: 'unknown', conflict, message })
@@ -303,7 +265,6 @@ export function useIntakeOperation(
       files,
       refs,
       ...(record ? { record, quoteLabel } : {}),
-      baseline: (conv.messages ?? []).map(messageMarker),
     }, post)
 
   const check = async () => {
@@ -322,12 +283,10 @@ export function useIntakeOperation(
           message: recheckNotice })
         return
       }
-      if (continued && operation.kind === 'talk' && talkJournaled(operation, view)) {
-        save(key)
-        onTalkReceipt()
-        setNotice('原消息已记录在原会话历史中，未重复发送。')
-        return
-      }
+      // The snapshot alone carries no reliable receipt identity for a
+      // private talk (no request identity on private writes, and content
+      // matching is not evidence): the unknown outcome keeps the draft and
+      // the user decides via the review controls.
       save(key, { ...checking, checked: { view, original } })
     } catch (err) {
       if (pendingWrites.get(key) === checking) {

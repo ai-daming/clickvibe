@@ -40,15 +40,31 @@ export interface TicketNoteProps {
 
 export function TicketNote({ target, waitId, scopeLabel, files = [], refs = [], disabled, onConflict, onSent }: TicketNoteProps) {
   const [text, setText] = useState('')
-  const intent = useRef<{ requestId: string; text: string } | null>(null)
+  // One send = one identity, pinned at send time: request id, text, target
+  // (project/issue), the wait expectation, and exactly the materials the
+  // user named for that send. A retry reconciles the pinned intent — it
+  // never picks up attachments edited afterwards or the host's current
+  // poll wait, so an expired authorization is a definite Server refusal
+  // and the note can never silently carry new materials or bind to a new
+  // wait. Edited text is a new intent, and the previous unresolved
+  // identity is surfaced before it is replaced.
+  const intent = useRef<{
+    requestId: string
+    text: string
+    project: string
+    issue: string
+    waitId?: string
+    files: File[]
+    refs: Attachment[]
+  } | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [unknown, setUnknown] = useState(false)
   const key = `${target.project}\u0000${target.issue}`
 
   useEffect(() => {
-    // Switching target invalidates a kept identity: it belongs to the
-    // previous write, not this one. The draft text stays.
+    // Switching target re-issues the authorization: the kept identity
+    // belongs to the previous ticket. The draft text stays.
     intent.current = null
     setError('')
     setUnknown(false)
@@ -57,31 +73,40 @@ export function TicketNote({ target, waitId, scopeLabel, files = [], refs = [], 
   async function send() {
     const trimmed = text.trim()
     if (!trimmed || busy || disabled || !target.issue.trim()) return
-    const limit = validateAttachments(files.map((file) => ({ file })), refs.length)
+    const pinned = intent.current
+    const sameIntent = pinned?.text === trimmed
+    // Retry sends exactly the pinned materials; a fresh send names the
+    // composer's current ones. Either way the limit is checked on what
+    // will actually go out.
+    const sendFiles = sameIntent && pinned ? pinned.files : files
+    const sendRefs = sameIntent && pinned ? pinned.refs : refs
+    const limit = validateAttachments(sendFiles.map((file) => ({ file })), sendRefs.length)
     if (limit) {
       setError(limit)
       return
     }
     setError('')
     setBusy(true)
-    const sameText = intent.current?.text === trimmed
-    const requestId = sameText && intent.current ? intent.current.requestId : newClientRef()
-    intent.current = { requestId, text: trimmed }
-    const hasWait = typeof waitId === 'string'
+    const requestId = sameIntent && pinned ? pinned.requestId : newClientRef()
+    const sendProject = sameIntent && pinned ? pinned.project : target.project
+    const sendIssue = sameIntent && pinned ? pinned.issue : target.issue
+    const hasWait = sameIntent && pinned ? typeof pinned.waitId === 'string' : typeof waitId === 'string'
+    const sendWaitId = sameIntent && pinned ? pinned.waitId : waitId
+    intent.current = { requestId, text: trimmed, project: sendProject, issue: sendIssue, waitId: sendWaitId, files: sendFiles, refs: sendRefs }
     try {
       await apiTalk(
         {
-          project: target.project,
-          issue: target.issue,
+          project: sendProject,
+          issue: sendIssue,
           text: trimmed,
-          attachments: refs,
+          attachments: sendRefs,
           request_id: requestId,
-          // Always sent when the host passed a wait identity: an explicit
-          // empty string is verified like any other expectation (#876).
-          // Never conversation_id: the issue branch rejects it.
-          ...(hasWait ? { expected_wait_id: waitId } : {}),
+          // Pinned at send: an explicit empty string is verified like any
+          // other expectation (#876). Never conversation_id: the issue
+          // branch rejects it.
+          ...(hasWait ? { expected_wait_id: sendWaitId } : {}),
         },
-        files,
+        sendFiles,
       )
       intent.current = null
       setText('')

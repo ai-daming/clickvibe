@@ -336,7 +336,7 @@ describe('#952 continued discussion opt-in', () => {
     vi.stubGlobal('fetch', fetchMock)
     const read = vi.fn(async () => recorded)
     const user = userEvent.setup()
-    renderChat(conv, { readIntakeSnapshot: read })
+    const view = renderChat(conv, { readIntakeSnapshot: read })
     const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '服务停用时保留输入')
     fireEvent.paste(input, { clipboardData: { files: [new File(['keep'], 'keep.txt')] } })
@@ -344,20 +344,33 @@ describe('#952 continued discussion opt-in', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('结果未确认')
     expect(posts).toBe(1)
     await user.click(screen.getByRole('button', { name: '核对原操作' }))
-    expect(await screen.findByText(/原消息已记录在原会话历史中，未重复发送/)).toBeVisible()
-    expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('')
-    expect(screen.queryByRole('button', { name: '移除 keep.txt' })).not.toBeInTheDocument()
+    // The desk renders the snapshot the user just verified; the recovery
+    // controls follow that rendered view.
+    view.update(recorded)
+    // The refreshed history line matches by text and attachment names only —
+    // it carries no request identity of this send, so it is never treated as
+    // a receipt (#953): the draft stays, the user decides, nothing is
+    // auto-cleared or auto-resent.
+    expect(await screen.findByText(/无法确认本次消息和材料是否送达/)).toBeVisible()
+    expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('服务停用时保留输入')
+    expect(screen.getByRole('button', { name: '移除 keep.txt' })).toBeDisabled()
     expect(posts).toBe(1)
-    // Once reconciled, only a new follow-up is sent — the journaled line is not replayed.
+    // The explicit user decision keeps the draft for further editing without a resend.
+    await user.click(screen.getByRole('button', { name: '已核对，继续编辑' }))
+    expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('服务停用时保留输入')
+    expect(screen.getByRole('button', { name: '移除 keep.txt' })).toBeEnabled()
+    expect(posts).toBe(1)
+    // A new follow-up is sent only by the user's own next send — the earlier
+    // line is not replayed and the unknown send is not repeated.
     await user.type(screen.getByLabelText('需求讨论输入框'), '恢复后的新问题')
     await user.click(screen.getByRole('button', { name: '发送' }))
     await waitFor(() => expect(posts).toBe(2))
     const next = postedBody(callInit(fetchMock.mock.calls[1]!))
-    expect(next).toMatchObject({ project: 'demo', conversation_id: conv.id, text: '恢复后的新问题' })
+    expect(next).toMatchObject({ project: 'demo', conversation_id: conv.id, text: '服务停用时保留输入恢复后的新问题' })
     expect(next).not.toHaveProperty('issue')
   })
 
-  it('does not replay a journaled private message when the conversation is reopened with its accepted history', async () => {
+  it('keeps the unsent copy with manual review when a reopened conversation shows a content-matching accepted line', async () => {
     const conv = continuedConv({ id: `c-reopen-journaled-${++seq}` })
     const recorded = normalizeConvView({
       ...conv,
@@ -381,9 +394,11 @@ describe('#952 continued discussion opt-in', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('结果未确认')
     first.unmount()
     renderChat(recorded, { readIntakeSnapshot: async () => recorded })
-    expect(await screen.findByText(/原消息已记录在原会话历史中，未重复发送/)).toBeVisible()
-    expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('')
-    expect(screen.queryByText(/结果未确认/)).not.toBeInTheDocument()
+    // The matching line proves nothing without this send's request identity:
+    // the unsent copy stays, the user reviews and decides, nothing is
+    // auto-cleared and nothing is auto-resent (#953).
+    expect(await screen.findByText(/结果未确认/)).toBeVisible()
+    expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('停用期间写入的消息')
     expect(fetchMock).toHaveBeenCalledOnce()
   })
 

@@ -66,6 +66,16 @@ function discussionConvId(project: string, issue: string): string {
   return `issue:${project}#${issue}`
 }
 
+// #953: a legacy direct-entry discussion is keyed by a synthetic issue id
+// until the server assigns a real conversation id — it names no source
+// conversation, so the detail opened from it must stay source-less (only
+// 带引用新建对话, never 回原会话). A server-returned id is the verified
+// source (#952 associations): a direct entry to a second linked ticket
+// that carries the bound conversation's id may return to it.
+function hasSourceConversation(conv: Pick<ConvView, 'id'>): boolean {
+  return !conv.id.startsWith('issue:')
+}
+
 async function readDiscussion(project: string, issue: string) {
   const data = await apiGet<ConvView>(
     `/api/issues/discussion?project=${encodeURIComponent(project)}&issue=${encodeURIComponent(issue)}`,
@@ -755,6 +765,15 @@ function ProjectDesk({
         setConv(view)
         setSelectedId(selection)
         displayedIdRef.current = selection
+        // #953: a snapshot without a server-assigned conversation id is the
+        // legacy source-less direct entry — its synthetic view has no
+        // assistant route and no public-comment composer may serve it. Open
+        // the standalone ticket detail directly instead: goal, events,
+        // comments, review and result, an explicit TicketNote write, and
+        // quoting into a NEW requirements conversation. A snapshot carrying
+        // the bound conversation's id (#952 verified association) keeps the
+        // conversation view with its real source.
+        if (!hasSourceConversation(view)) setTicketDetail({ project: targetProject, issue: targetIssue })
         setIssueDiscussion(null)
         applyDetail(project, issue, detailSnapshot, d.item)
         setDetailError(null)
@@ -1197,11 +1216,18 @@ function ProjectDesk({
   // #953: quote a specific record. Back to the original conversation keeps
   // everything mounted (draft, scroll); the quote waits for the composer's
   // one-shot chip. Without a source conversation the quote rides into a new
-  // requirements conversation (StartPage sends it as `record`).
+  // requirements conversation (StartPage sends it as `record`). The origin
+  // matches the DISPLAYED conversation's real id: a legacy direct entry
+  // selects a synthetic issue key while its discussion snapshot carries the
+  // bound conversation's id (#952 verified association) — that real id is
+  // the source.
   const askWithQuote = useCallback((quote: TicketQuote, target: 'original' | 'new') => {
     const origin = ticketDetail
     setTicketDetail(null)
-    if (target === 'original' && origin?.conversationId && origin.conversationId === selectedIdRef.current) {
+    const displayedId = conv && hasSourceConversation(conv) ? conv.id : null
+    if (target === 'original' && origin?.conversationId &&
+      (origin.conversationId === selectedIdRef.current || origin.conversationId === displayedId)
+    ) {
       setPendingQuote(quote)
       setPendingQuoteFor(origin.conversationId)
       return
@@ -1209,7 +1235,7 @@ function ProjectDesk({
     newRequirement()
     setPendingQuote(quote)
     setPendingQuoteFor('')
-  }, [ticketDetail, newRequirement])
+  }, [ticketDetail, conv, newRequirement])
   const dropPendingQuote = useCallback(() => {
     setPendingQuote(null)
     setPendingQuoteFor('')
@@ -1488,7 +1514,14 @@ function ProjectDesk({
                   team={teamForRail}
                   onOpenDetail={
                     conv.project && conv.issue_id
-                      ? () => setTicketDetail({ project: conv.project, issue: conv.issue_id as string, conversationId: conv.id })
+                      ? () => setTicketDetail({
+                          project: conv.project,
+                          issue: conv.issue_id as string,
+                          // A synthetic direct-entry discussion names no
+                          // origin: open the detail source-less instead of
+                          // pointing it at an id that is not a conversation.
+                          conversationId: hasSourceConversation(conv) ? conv.id : undefined,
+                        })
                       : undefined
                   }
                   {...approval}

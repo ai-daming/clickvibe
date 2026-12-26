@@ -300,3 +300,207 @@ describe('Workspace: a second linked ticket group opens the standalone detail (#
     expect(screen.getByLabelText('需求讨论输入框')).toBeInTheDocument()
   })
 })
+
+describe('#953 pinned retry identities and synthetic direct-entry detail', () => {
+  function replyConvItem(patch: Partial<Item> = {}): Item {
+    return makeItem({
+      status: 'needs_input',
+      question_id: 'q-1',
+      result: { kind: 'needs_input', question: '登录态用哪种存储？', wait_id: 'q-1', detail: '请确认' },
+      ...patch,
+    })
+  }
+
+  it('a retry after an unknown outcome reconciles the pinned question wait, never the polled new question', async () => {
+    let moved = false
+    const movedItem = () => replyConvItem({ question_id: 'q-2', result: { kind: 'needs_input', question: '新的问题？', wait_id: 'q-2', detail: '' } })
+    const conv = makeConv({ id: 'c1', issue_id: '42', issues: [{ id: '42' }] })
+    const calls: Record<string, unknown>[] = []
+    let replyAttempts = 0
+    vi.stubGlobal('fetch', vi.fn(async (_path: string, init?: RequestInit) => {
+      const body = postBody(init)
+      replyAttempts += 1
+      if (replyAttempts === 1) return jsonResponse({ error: '讨论服务中断', phase: 'discuss' }, 503)
+      calls.push(body)
+      return jsonResponse({ ok: true })
+    }))
+    const user = userEvent.setup()
+    const view = render(
+      <ConversationTodos
+        conv={conv}
+        itemFor={() => (moved ? movedItem() : replyConvItem())}
+      />,
+    )
+    await user.type(screen.getByLabelText('答复内容'), '用 localStorage')
+    await user.click(screen.getByRole('button', { name: '发送答复' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('答复结果未知')
+    expect(screen.getByLabelText('答复内容')).toHaveValue('用 localStorage')
+
+    // Polling moves the question on (a new wait identity). The unknown
+    // identity stays and a retry of the same text reconciles the ORIGINAL
+    // authorization — the draft can never silently become an answer to the
+    // new question.
+    moved = true
+    view.rerender(
+      <ConversationTodos conv={conv} itemFor={() => (moved ? movedItem() : replyConvItem())} />,
+    )
+    expect(screen.getByLabelText('答复内容')).toHaveValue('用 localStorage')
+    await user.click(screen.getByRole('button', { name: '发送答复' }))
+    await vi.waitFor(() => expect(calls).toHaveLength(1))
+    expect(calls[0]).toMatchObject({
+      project: 'demo',
+      issue: '42',
+      action: 'reply',
+      text: '用 localStorage',
+      expected_wait_id: 'q-1',
+      expected_status: 'needs_input',
+    })
+    expect(calls[0]).not.toHaveProperty('question_id')
+    // Success settles; the next send is a fresh intent against the live question.
+    await waitFor(() => expect((screen.getByLabelText('答复内容') as HTMLTextAreaElement).value).toBe(''))
+    await user.type(screen.getByLabelText('答复内容'), '新的答复')
+    await user.click(screen.getByRole('button', { name: '发送答复' }))
+    await vi.waitFor(() => expect(calls).toHaveLength(2))
+    expect(calls[1]).toMatchObject({ expected_wait_id: 'q-2' })
+    expect((calls[1].request_id as string)).not.toBe(calls[0].request_id)
+  })
+
+  it('a retry of an unknown hand-off note keeps the pinned target, wait and exactly the original materials', async () => {
+    const conv = makeConv({ id: 'c1', issue_id: '42', issues: [{ id: '42' }] })
+    const calls: { body: Record<string, unknown>; files: File[] }[] = []
+    let noteAttempts = 0
+    vi.stubGlobal('fetch', vi.fn(async (_path: string, init?: RequestInit) => {
+      const form = init?.body
+      if (!(form instanceof FormData)) throw new Error('expected multipart')
+      noteAttempts += 1
+      if (noteAttempts === 1) return jsonResponse({ error: '讨论服务中断', phase: 'discuss' }, 503)
+      calls.push({
+        body: JSON.parse(String(form.get('payload'))),
+        files: form.getAll('files') as File[],
+      })
+      return jsonResponse({ conversation_id: 'note', reply: '' })
+    }))
+    const user = userEvent.setup()
+    let waitId = 'q-1'
+    const view = render(
+      <ConversationTodos
+        conv={conv}
+        itemFor={() => replyConvItem({ result: { kind: 'needs_input', question: 'q?', wait_id: waitId, detail: '' } })}
+      />,
+    )
+    await user.click(screen.getByTestId('conv-todo-authorize-42'))
+    const first = new File(['v1'], 'design-v1.txt')
+    const drop = screen.getByLabelText('选择要上传的文件') as HTMLInputElement
+    await user.upload(drop, first)
+    await user.type(screen.getByLabelText('留言内容'), '材料已移交')
+    await user.click(screen.getByRole('button', { name: '发送留言' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('留言结果未知')
+    expect(screen.getByLabelText('留言内容')).toHaveValue('材料已移交')
+
+    // The user edits the live composer materials and the poll moves the wait:
+    // a same-text retry must still send exactly the pinned original write —
+    // target, wait and the materials named at send time.
+    waitId = 'q-9'
+    const second = new File(['v2'], 'design-v2.txt')
+    await user.upload(screen.getByLabelText('选择要上传的文件') as HTMLInputElement, second)
+    view.rerender(
+      <ConversationTodos
+        conv={conv}
+        itemFor={() => replyConvItem({ result: { kind: 'needs_input', question: 'q?', wait_id: waitId, detail: '' } })}
+      />,
+    )
+    await user.click(screen.getByRole('button', { name: '发送留言' }))
+    await vi.waitFor(() => expect(calls).toHaveLength(1))
+    expect(calls[0].body).toMatchObject({
+      project: 'demo',
+      issue: '42',
+      text: '材料已移交',
+      expected_wait_id: 'q-1',
+    })
+    expect(calls[0].body).not.toHaveProperty('conversation_id')
+    expect(calls[0].files.map((file) => file.name)).toEqual(['design-v1.txt'])
+    expect(screen.getByTestId('ticket-note-materials')).toHaveTextContent('design-v1.txt')
+  })
+
+  it('a legacy direct-entry discussion without a server conversation id opens the detail source-less', async () => {
+    const conv = makeConv({ id: 'multi', issue_id: '42', issues: [{ id: '42' }] })
+    const items: Item[] = [
+      makeItem({ issue: { id: '42', title: '登录页记住我', body: '' }, status: 'running' }),
+      makeItem({
+        issue: { id: '99', title: '外部直达工单', body: '' },
+        status: 'needs_input',
+        question_id: 'q-x',
+        result: { kind: 'needs_input', question: '外部问题？', wait_id: 'q-x', detail: '' },
+      }),
+    ]
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+      const url = path.split('?')[0]
+      if (url === '/api/projects') return jsonResponse(projectsResponse())
+      if (url === '/api/conversations') return jsonResponse({ conversations: [conv] })
+      if (url === '/api/items') return jsonResponse({ items })
+      if (url === `/api/conversations/${conv.id}`) return jsonResponse(conv)
+      if (url === '/api/issues/discussion') {
+        // No `id`: the server never assigned a conversation for #99 — the
+        // legacy direct entry is a synthetic issue-keyed view.
+        const issue = new URLSearchParams(path.split('?')[1]).get('issue')
+        return jsonResponse({ project: 'demo', issue_id: issue, item: items.find((i) => i.issue.id === issue), messages: [] })
+      }
+      if (url === '/api/logs') return jsonResponse({ events: [] })
+      if (url === '/api/logs/collaboration') return jsonResponse({ project: 'demo', issue: '42', members: [], review: { rounds: [], ready: false } })
+      throw new Error('unexpected fetch: ' + path)
+    }))
+    const user = userEvent.setup()
+    render(<Workspace />)
+    await user.click(await screen.findByRole('button', { name: /待我处理/ }))
+    await user.click(await screen.findByTestId('todo-row-demo-99'))
+    // The source-less direct entry opens the standalone detail directly —
+    // it never lands in the synthetic composer that could only post a
+    // legacy public comment.
+    const dialog = await screen.findByTestId('ticket-detail')
+    expect(dialog).toHaveTextContent('外部直达工单')
+    expect(screen.getByTestId('ticket-detail-close')).toBeInTheDocument()
+    expect(screen.queryByTestId('ticket-detail-back')).toBeNull()
+    // Quoting can only carry the record into a NEW conversation — the
+    // synthetic view is never presented as the origin.
+    await user.click(screen.getByTestId('ticket-quote-question'))
+    expect(screen.getByTestId('ticket-quote-ask-new')).toBeInTheDocument()
+    expect(screen.queryByTestId('ticket-quote-ask-original')).toBeNull()
+  })
+
+  it('a direct entry whose discussion carries the bound conversation id returns to that real source conversation', async () => {
+    const conv = makeConv({ id: 'multi', issue_id: '42', issues: [{ id: '42' }, { id: '7' }] })
+    const items: Item[] = [
+      makeItem({ issue: { id: '7', title: '导出日历', body: '' }, status: 'needs_input', question_id: 'q-7', result: { kind: 'needs_input', question: 'q7?', wait_id: 'q-7', detail: '' } }),
+    ]
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+      const url = path.split('?')[0]
+      if (url === '/api/projects') return jsonResponse(projectsResponse())
+      if (url === '/api/conversations') return jsonResponse({ conversations: [conv] })
+      if (url === '/api/items') return jsonResponse({ items })
+      if (url === `/api/conversations/${conv.id}`) return jsonResponse(conv)
+      if (url === '/api/issues/discussion') {
+        // #952 verified association: the discussion for the second linked
+        // ticket names its bound conversation id — that real conversation
+        // is the source.
+        return jsonResponse({ id: conv.id, project: 'demo', issue_id: '7', item: items[0], messages: [] })
+      }
+      if (url === '/api/logs') return jsonResponse({ events: [] })
+      if (url === '/api/logs/collaboration') return jsonResponse({ project: 'demo', issue: '7', members: [], review: { rounds: [], ready: false } })
+      throw new Error('unexpected fetch: ' + path)
+    }))
+    const user = userEvent.setup()
+    render(<Workspace />)
+    await user.click(await screen.findByRole('button', { name: /待我处理/ }))
+    await user.click(await screen.findByTestId('todo-row-demo-7'))
+    await screen.findByLabelText('需求讨论输入框')
+    await user.click(await screen.findByTestId('canvas-open-detail'))
+    await screen.findByTestId('ticket-detail')
+    expect(screen.getByTestId('ticket-detail-back')).toBeInTheDocument()
+    await user.click(screen.getByTestId('ticket-quote-question'))
+    expect(screen.getByTestId('ticket-quote-ask-original')).toBeInTheDocument()
+    await user.click(screen.getByTestId('ticket-quote-ask-original'))
+    await waitFor(() => expect(screen.queryByTestId('ticket-detail')).toBeNull())
+    // Back in the original conversation with the quote waiting in its composer.
+    expect(screen.getByLabelText('需求讨论输入框')).toBeInTheDocument()
+  })
+})
