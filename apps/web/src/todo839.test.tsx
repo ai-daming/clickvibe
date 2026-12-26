@@ -521,6 +521,7 @@ describe('#839 待我处理 page and sidebar', () => {
       status: 'needs_input',
       question_id: 'q-42',
       detail: '请确认部署环境',
+      result: { kind: 'needs_input', question: '请确认部署环境' },
     })
     const conv = makeConv({ id: 'c42', project: 'demo', issue_id: '42', messages: [] })
     const actions: Record<string, unknown>[] = []
@@ -555,7 +556,8 @@ describe('#839 待我处理 page and sidebar', () => {
 
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '使用预发环境')
-    await user.click(screen.getByRole('button', { name: '发送' }))
+    // #953: answering the shown question is the explicit 「答复问题」 gesture.
+    await user.click(screen.getByTestId('send-answer'))
     await waitFor(() => expect(actions).toHaveLength(1))
     expect(actions[0]).toMatchObject({
       project: 'demo',

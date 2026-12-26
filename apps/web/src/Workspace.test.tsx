@@ -456,7 +456,6 @@ describe('Workspace private operation recovery', () => {
     const message = '服务端已保存这条消息'
     const read = vi.fn()
       .mockImplementationOnce((original: ConvView) => jsonResponse(original))
-      .mockImplementation(() => failure === '503' ? jsonResponse({}, 503) : new Promise<Response>(() => {}))
       .mockImplementation((original: ConvView) => jsonResponse({ ...original, messages: [...original.messages, {
         at: '', role: 'user', text: message, attachments: [{ id: 'saved', name: file.name, size: file.size, ref }],
       }] }))
@@ -464,22 +463,23 @@ describe('Workspace private operation recovery', () => {
     const { user, select, input, chat, send } = await open(id, read, post)
     fill(input, message, file)
     await send()
-    // A talk 499 is the connector's explicit "saved" receipt: the unsent
-    // copy settles without replaying and the composer is freed.
-    expect(await chat().findByText('原消息已记录在原会话历史中，未重复发送。')).toBeVisible()
-    expect(input).toBeEnabled()
-    expect(input).toHaveValue('')
-    expect(chat().queryByRole('button', { name: '移除 spec.txt' })).not.toBeInTheDocument()
-    expect(read).toHaveBeenCalledTimes(1)
+    // A bare 499 stays unknown: the draft and its attachment are kept and
+    // the outcome must be reconciled by hand.
+    expect(await chat().findByRole('alert')).toHaveTextContent('结果未确认')
+    expect(input).toBeDisabled()
+    expect(input).toHaveValue(message)
+    expect(chat().getByRole('button', { name: '移除 spec.txt' })).toBeDisabled()
     expect(post).toHaveBeenCalledTimes(1)
-    // The next successful read shows the saved message and its file.
-    await select()
+    // The check read shows the saved message and its file; the user keeps
+    // the draft and decides — nothing is re-sent automatically.
+    await user.click(chat().getByRole('button', { name: '核对原操作' }))
     expect(await chat().findByText(message, { selector: 'p' })).toBeVisible()
     expect(chat().getByRole('link', { name: '下载 spec.txt' })).toHaveAttribute('href', ref + '?download=1')
     expect(read).toHaveBeenCalledTimes(2)
+    expect(post).toHaveBeenCalledTimes(1)
   })
 
-  it('ignores an older refresh that finishes after the settled receipt is displayed', async () => {
+  it('ignores an older refresh that finishes after the verified snapshot is displayed', async () => {
     let finishRefresh!: (response: Response) => void
     const refresh = new Promise<Response>((resolve) => { finishRefresh = resolve })
     const read = vi.fn()
@@ -492,22 +492,22 @@ describe('Workspace private operation recovery', () => {
     const { user, select, input, chat, send } = await open('verify-beats-refresh', read, post)
     fireEvent.change(input, { target: { value: '核对读取的已保存文字' } })
     await send()
-    // The 499 settles the talk at once; leaving and returning starts the
-    // next read, which hangs.
-    expect(await chat().findByText('原消息已记录在原会话历史中，未重复发送。')).toBeVisible()
+    // Bare 499: unknown outcome, draft kept. Leaving and returning starts
+    // the next read, which hangs.
+    expect(await chat().findByRole('alert')).toHaveTextContent('结果未确认')
     await select()
     expect(read).toHaveBeenCalledTimes(2)
+    await user.click(chat().getByRole('button', { name: '核对原操作' }))
+    const edit = await chat().findByRole('button', { name: '已核对，继续编辑' })
     await act(async () => finishRefresh(jsonResponse(read.mock.calls[0][0])))
-    // The stale older refresh lands after the settled receipt: the settled
-    // state may not regress, and nothing is re-sent.
-    expect(chat().getByText('原消息已记录在原会话历史中，未重复发送。')).toBeVisible()
-    expect(input).toBeEnabled()
-    expect(input).toHaveValue('')
+    // The stale older refresh lands after the verified snapshot: neither
+    // the saved message nor the pending state may regress.
+    expect(chat().getByText('核对读取的已保存文字', { selector: 'p' })).toBeVisible()
+    expect(input).toBeDisabled()
     expect(post).toHaveBeenCalledTimes(1)
-    // The next read shows the server-saved message.
-    await select()
-    expect(await chat().findByText('核对读取的已保存文字', { selector: 'p' })).toBeVisible()
-    expect(read).toHaveBeenCalledTimes(3)
+    await user.click(edit)
+    expect(input).toBeEnabled()
+    expect(input).toHaveValue('核对读取的已保存文字')
     expect(post).toHaveBeenCalledTimes(1)
   })
 
@@ -615,11 +615,12 @@ describe('Workspace private operation recovery', () => {
     // A late confirmed receipt settles the talk: the draft clears because
     // the message is in the conversation history. A late 499 keeps the
     // unresolved pending and its draft recoverable.
-    if (state === 'late receipt' || state === 'late failure') {
-      // A confirmed receipt and a talk 499 both settle the write: the draft
-      // clears because the message is in the conversation history.
+    if (state === 'late receipt') {
+      // A confirmed matching receipt settles the write: the draft clears
+      // because the message is in the conversation history.
       expect(await screen.findByLabelText('需求讨论输入框')).toHaveValue('')
     } else {
+      // A bare 499 stays unknown: the draft is kept for the user decision.
       expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('私有讨论材料正文')
     }
     const privateBody = post.mock.calls[0][0] as FormData

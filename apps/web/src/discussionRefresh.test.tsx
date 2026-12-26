@@ -178,8 +178,13 @@ describe.each(['bound', 'direct'] as const)('discussion refresh from %s entry', 
     // later Lead reply proves the newer state won.
     const stale = await fixture.discussion()
     fixture.intercept(() => Promise.resolve(stale))
-    await send('这是刚刚发送的消息')
+    // Send manually: with the stale read-back still intercepted the fresh
+    // message is intentionally absent from the timeline until the newer
+    // refresh wins.
+    fireEvent.change(input(), { target: { value: '这是刚刚发送的消息' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
     await advance(0)
+    expect(input()).toHaveValue('')
     // The next refresh reads the current snapshot: the newer state wins.
     fixture.intercept(fixture.discussion)
     fixture.messages.push(message('lead', '已经收到刚刚发送的消息'))
