@@ -239,6 +239,10 @@ export default function DependencyGraph({
         }}
         onKeyDown={(event) => {
           if (event.key === 'Escape') {
+            // A focused 团队 trigger may have its TeamDialog open; that
+            // dialog listens on window and must receive this Escape, so
+            // let it bubble instead of intercepting it here.
+            if ((event.target as HTMLElement | null)?.hasAttribute('data-team-trigger')) return
             event.stopPropagation()
             hoverRef.current = null
             focusRef.current = null
@@ -314,6 +318,7 @@ export default function DependencyGraph({
           <button
             type="button"
             data-testid={`node-team-button-${n.key}`}
+            data-team-trigger="true"
             className="shrink-0 rounded border border-line bg-surfaceRaised px-1.5 py-0.5 text-[11px] text-accent"
             onClick={(event) => {
               event.stopPropagation()

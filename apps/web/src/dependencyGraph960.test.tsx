@@ -1,6 +1,9 @@
+import { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import DependencyGraph from './components/ops/DependencyGraph'
+import TeamDialog from './components/team/TeamDialog'
+import { makeTeamData } from './components/team/testFixtures'
 import { buildGraphLayout } from './components/ops/dependencyGraphLayout'
 import { buildGraphModel } from './components/ops/dependencyGraphModel'
 import type { Item } from './api/types'
@@ -392,6 +395,72 @@ describe('dependency graph trace style contract (#960 follow-up)', () => {
       expect([...container.querySelectorAll('[data-hl="dim"]')]).toHaveLength(0)
       expect(screen.getByTestId('graph-flat')).toBeTruthy()
     })
+  })
+})
+
+describe('dependency graph Escape vs open TeamDialog (#960 follow-up)', () => {
+  /** Wired like OpsOverview/ProjectPage: the graph's onOpenTeam mounts a
+   *  TeamDialog whose window keydown listener closes it on Escape. */
+  function GraphWithTeamDialog({ items }: { items: Item[] }) {
+    const [teamDialog, setTeamDialog] = useState<{ project: string; issue: string } | null>(null)
+    return (
+      <>
+        <DependencyGraph
+          items={items}
+          error={null}
+          stale={false}
+          loading={false}
+          now={1_000_000}
+          onOpenIssue={vi.fn()}
+          onOpenTeam={(project, id) => setTeamDialog({ project, issue: id })}
+        />
+        {teamDialog && (
+          <TeamDialog
+            project={teamDialog.project}
+            issue={teamDialog.issue}
+            data={makeTeamData({ project: teamDialog.project, issue: teamDialog.issue })}
+            loading={false}
+            error={null}
+            onClose={() => setTeamDialog(null)}
+          />
+        )}
+      </>
+    )
+  }
+
+  it('Escape on the focused 团队 trigger closes the dialog and keeps the selection', () => {
+    const items = [
+      item('21', { status: 'running' }),
+      item('22', { status: 'done', blocked_by: ['demo#21'] }),
+    ]
+    render(<GraphWithTeamDialog items={items} />)
+    fireEvent.click(screen.getByTestId('node-select-demo#21'))
+    expect(screen.getByTestId('detail-id').textContent).toBe('#21')
+
+    const teamTrigger = screen.getByTestId('node-team-button-demo#22')
+    fireEvent.click(teamTrigger)
+    expect(screen.getByTestId('team-dialog')).toBeTruthy()
+
+    // Escape from the actually focused trigger (not a direct window dispatch):
+    // it must reach TeamDialog's window listener instead of being swallowed
+    // by the graph card, and the graph selection must survive the close.
+    teamTrigger.focus()
+    expect(document.activeElement).toBe(teamTrigger)
+    fireEvent.keyDown(teamTrigger, { key: 'Escape' })
+    expect(screen.queryByTestId('team-dialog')).toBeNull()
+    expect(screen.getByTestId('detail-id').textContent).toBe('#21')
+  })
+
+  it('Escape on the card itself still clears the selection when no dialog is involved', () => {
+    const items = [
+      item('21', { status: 'running' }),
+      item('22', { status: 'done', blocked_by: ['demo#21'] }),
+    ]
+    render(<GraphWithTeamDialog items={items} />)
+    fireEvent.click(screen.getByTestId('node-select-demo#21'))
+    fireEvent.keyDown(screen.getByTestId('graph-node-demo#21'), { key: 'Escape' })
+    expect(screen.queryByTestId('graph-detail')).toBeNull()
+    expect(screen.queryByTestId('team-dialog')).toBeNull()
   })
 })
 
