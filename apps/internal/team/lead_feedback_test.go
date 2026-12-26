@@ -52,10 +52,11 @@ func (s *memSink) Comment(_ context.Context, c p.Comment) error {
 // injected before the next read, so the same Run continues with the reply.
 type feedbackSink struct {
 	*memSink
-	turns   int // number of successful Comments reads
-	err     error
-	asked   bool
-	replied bool
+	turns    int // number of successful Comments reads
+	err      error
+	asked    bool
+	replied  bool
+	question string // request ID of the Lead's question the human answers
 }
 
 func (s *feedbackSink) Comments(_ context.Context) ([]p.Comment, error) {
@@ -69,9 +70,10 @@ func (s *feedbackSink) Comments(_ context.Context) ([]p.Comment, error) {
 	}
 	s.turns++
 	if s.asked && !s.replied {
-		// The human answers the Lead's question before the next poll.
+		// The human explicitly answers the exact Lead question before the
+		// next poll; its persisted QuestionID binds it to that question.
 		s.replied = true
-		s.comments = append(s.comments, p.Comment{ID: "c-user-1", Role: "user", Author: "pm", Text: "keep both changes"})
+		s.comments = append(s.comments, p.Comment{ID: "c-user-1", Role: "user", Author: "pm", Text: "keep both changes", QuestionID: s.question})
 	}
 	return append([]p.Comment(nil), s.comments...), nil
 }
@@ -81,6 +83,9 @@ func (s *feedbackSink) Comment(_ context.Context, c p.Comment) error {
 	defer s.mu.Unlock()
 	c.ID = "c-lead-1"
 	s.asked = true
+	if c.NeedsInput {
+		s.question = c.RequestID
+	}
 	s.comments = append(s.comments, c)
 	return nil
 }
@@ -211,40 +216,57 @@ func (s *pollSink) Comments(_ context.Context) ([]p.Comment, error) {
 }
 
 // TestAwaitReply: under synctest the poll loop runs on virtual time. Only a
-// user comment wakes the wait; a reply already on the channel returns on the
-// first read with no polling at all.
+// newly observed user comment persisted with QuestionID == question wakes the
+// wait; an explicit answer already on the channel returns on the first read
+// with no polling at all. Ordinary comments, own/assistant comments, stale
+// answers for another question, read failures and cancellation never count
+// as an answer.
 func TestAwaitReply(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		// A reply posted before the question: the first read suffices.
+		// An explicit answer already present for this exact question: the
+		// first read suffices.
 		sink := &pollSink{memSink: memSink{repo: "r"}}
-		sink.comments = []p.Comment{{ID: "u1", Role: "user", Text: "already there"}}
+		sink.comments = []p.Comment{{ID: "u1", Role: "user", Text: "already there", QuestionID: "q-live"}}
 		tm := &team{sink: sink, seen: map[string]string{}, inbox: map[string][]msg{}}
-		if _, err := tm.awaitReply(t.Context()); err != nil {
-			t.Fatal(err)
+		if woken, err := tm.awaitReply(t.Context(), "q-live"); err != nil || woken != "reply" {
+			t.Fatalf("explicit existing answer: woken=%q err=%v", woken, err)
 		}
 		if sink.reads != 1 {
-			t.Fatal("waited despite an existing reply", sink.reads)
+			t.Fatal("waited despite an existing explicit reply", sink.reads)
 		}
-		// No reply: own question and assistant comments must not wake it;
-		// the user's answer does.
+		// No matching explicit answer: own question, assistant comments, an
+		// ordinary supplement and a stale answer for another question must
+		// not wake it; the exact question's bound answer does.
 		sink2 := &pollSink{memSink: memSink{repo: "r"}, fail: 4}
 		tm2 := &team{sink: sink2, seen: map[string]string{}, inbox: map[string][]msg{}}
-		done := make(chan error, 1)
-		go func() { _, err := tm2.awaitReply(context.Background()); done <- err }()
+		done := make(chan string, 1)
+		errs := make(chan error, 1)
+		go func() {
+			woken, err := tm2.awaitReply(context.Background(), "q-live")
+			done <- woken
+			errs <- err
+		}()
 		time.Sleep(commentPoll / 2)
 		sink2.mu.Lock()
-		sink2.comments = append(sink2.comments, p.Comment{ID: "q1", Role: "lead", Text: "?"}, p.Comment{ID: "a1", Role: "assistant", Text: "thinking"})
+		sink2.comments = append(sink2.comments,
+			p.Comment{ID: "q1", Role: "lead", Text: "?", RequestID: "q-live", NeedsInput: true, Options: []string{"方案 A", "方案 B"}},
+			p.Comment{ID: "a1", Role: "assistant", Text: "thinking"},
+			p.Comment{ID: "u-plain", Role: "user", Text: "另外请支持 HEIC 图片"},
+			p.Comment{ID: "u-stale", Role: "user", Text: "方案 A", QuestionID: "q-old"})
 		sink2.mu.Unlock()
 		time.Sleep(6 * commentPoll)
 		select {
-		case err := <-done:
-			t.Fatalf("non-user message triggered wake: %v", err)
+		case woken := <-done:
+			t.Fatalf("non-matching comment triggered wake: %q", woken)
 		default:
 		}
 		sink2.mu.Lock()
-		sink2.comments = append(sink2.comments, p.Comment{ID: "u1", Role: "user", Text: "answer"})
+		sink2.comments = append(sink2.comments, p.Comment{ID: "u1", Role: "user", Text: "方案 B", QuestionID: "q-live"})
 		sink2.mu.Unlock()
-		if err := <-done; err != nil {
+		if woken := <-done; woken != "reply" {
+			t.Fatalf("woken = %q, want reply", woken)
+		}
+		if err := <-errs; err != nil {
 			t.Fatal(err)
 		}
 		if len(tm2.inbox["lead"]) != 1 {
@@ -255,9 +277,10 @@ func TestAwaitReply(t *testing.T) {
 				t.Fatal("note leaks raw error", m.Text)
 			}
 		}
+		// Cancellation returns at once and never reports an answer.
 		gone := &memSink{repo: "r", readCanceled: true}
-		if _, err := (&team{sink: gone}).awaitReply(t.Context()); !errors.Is(err, context.Canceled) {
-			t.Fatal("canceled channel must return immediately", err)
+		if woken, err := (&team{sink: gone}).awaitReply(t.Context(), "q-live"); woken != "" || !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled channel must return immediately: woken=%q err=%v", woken, err)
 		}
 	})
 }

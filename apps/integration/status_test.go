@@ -113,10 +113,9 @@ func TestFullRunnerInConsole(t *testing.T) {
 	defer srv.Close()
 	cfg := node.Config{
 		Server: srv.URL, Runtime: t.TempDir(), Capacity: 1, PollSeconds: 60,
-		// Own managed cache root: the test must never resolve the ambient
-		// install-default cache, whose trim can fail on a foreign or
-		// read-only filesystem and turn into an unexpected diagnostic.
-		GoBuildCache: filepath.Join(t.TempDir(), "cache"),
+		// Keep the sweep away from the installation's real shared caches: a
+		// read-only or foreign host tool cache must never decide this test.
+		GoBuildCache: filepath.Join(t.TempDir(), "go-build"),
 		Models:       p.Models{Lead: []string{"false"}, Worker: []string{"false"}, Reviewer: []string{"false"}},
 	}
 	held, err := node.Lock(filepath.Join(cfg.Runtime, "retained.team"))

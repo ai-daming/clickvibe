@@ -98,21 +98,32 @@ func TestLeadQuestionOptionsOnlyOnQuestions(t *testing.T) {
 		t.Fatal("plain comment with options must be rejected")
 	}
 	if err := s.Comment(ctx, pr.Name, id, p.Comment{
-		Role: "user", Text: "带绑定的留言", QuestionID: "q1",
+		Role: "user", Text: "带绑定的留言", QuestionID: "q-stale",
 	}); err == nil {
-		t.Fatal("plain comment with question_id must be rejected")
+		t.Fatal("comment with an unverifiable question_id must be rejected")
 	}
 
-	// A free-form reply still answers the question as before.
+	// A free-form reply is an answer only when it binds the actual live
+	// wait (#950); an unbound reply is a supplement that never clears.
 	if err := s.Act(ctx, p.Action{
 		Project: pr.Name, Issue: id, Action: "reply", Text: "自由文字答复",
 		RequestID: "free-reply", Source: "web", ExpectedStatus: "running",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	it, err = s.Item(ctx, pr.Name, id)
-	if err != nil || it.QuestionID != "" || it.Status != "running" {
-		t.Fatalf("free reply must clear the question: %+v %v", it, err)
+	if it, err = s.Item(ctx, pr.Name, id); err != nil || it.QuestionID != "q1" {
+		t.Fatalf("unbound free reply must keep the question: %+v %v", it, err)
+	}
+	bound := "q1"
+	if err := s.Act(ctx, p.Action{
+		Project: pr.Name, Issue: id, Action: "reply", Text: "自由文字答复",
+		RequestID: "free-reply-bound", Source: "web", ExpectedStatus: "running",
+		ExpectedWaitID: &bound,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if it, err = s.Item(ctx, pr.Name, id); err != nil || it.QuestionID != "" || it.Status != "running" {
+		t.Fatalf("bound free reply must clear the question: %+v %v", it, err)
 	}
 }
 
@@ -163,9 +174,11 @@ func TestOptionReplyMatchesCurrentQuestionAndRealOption(t *testing.T) {
 	if len(f.comments[id]) != 3 {
 		t.Fatalf("refused option answer wrote: %+v", f.comments[id])
 	}
+	bound := "free"
 	if err := s.Act(ctx, p.Action{
 		Project: pr.Name, Issue: id, Action: "reply", Text: "手写答复",
 		RequestID: "req-free-text", Source: "web", ExpectedStatus: "running",
+		ExpectedWaitID: &bound,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -257,12 +270,22 @@ func TestOptionReplyReplayIsIdempotentAndKeepsNewQuestion(t *testing.T) {
 	for _, mutate := range []func(*p.Action){
 		func(x *p.Action) { x.Text = "方案 B" },
 		func(x *p.Action) { x.QuestionID = "q2" },
-		func(x *p.Action) { x.QuestionID = "" },
 	} {
 		b := a
 		mutate(&b)
 		if err := s.Act(ctx, b); !errors.Is(err, p.ErrReplyConflict) {
 			t.Fatalf("same request ID with another identity/content must conflict: %+v -> %v", b, err)
+		}
+	}
+	// Stripping the identity on a retry is not a rebind: the request ID and
+	// text still name the delivered answer, whose server-verified question
+	// binding stands. The replay recognizes it as done — no second write,
+	// no new clearing of the live question (#950 wave 2).
+	{
+		b := a
+		b.QuestionID = ""
+		if err := s.Act(ctx, b); err != nil {
+			t.Fatalf("identity-stripped retry of a delivered answer must be idempotent: %v", err)
 		}
 	}
 	if len(f.comments[id]) != 3 {
