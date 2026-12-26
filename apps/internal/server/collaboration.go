@@ -88,7 +88,12 @@ type collaborationReport struct {
 	// time, agent and kind. The body stays in the archive; whoever needs
 	// it reads the log.
 	LatestEvent *collabLatestEvent `json:"latest_event,omitempty"`
-	Recap       recapReport        `json:"recap"`
+	// TeamChat is the bounded, time-ordered stream of this issue's group
+	// statements (To "all"), group @mentions and private messages, read
+	// from the same archived events (#948). "all" is a broadcast target,
+	// never a member or a private counterparty.
+	TeamChat collabTeamChat `json:"team_chat"`
+	Recap    recapReport    `json:"recap"`
 }
 
 // collabLatestEvent is the newest archived event's display metadata: three
@@ -379,6 +384,7 @@ func (s *Server) collaborationLog(w http.ResponseWriter, r *http.Request, token,
 	report.Wait = projectWait(d)
 	report.Lane = projectLane(d)
 	report.LatestEvent = latestEvent(es, token, password)
+	report.TeamChat = *projectTeamChat(es, token, password)
 	report.Recap = projectRecap(es, d.Drifts)
 	b, err := json.Marshal(report)
 	if err != nil {
@@ -566,7 +572,7 @@ func projectMembers(es []p.Event, active string, projection func(project, issue,
 		// team/system target is not a team link — the same boundary the
 		// activity projection keeps. Only an already-registered counterparty
 		// is linked and never invented.
-		if !memberActionInitiator(e) || e.To == "team" || e.To == "system" {
+		if !memberActionInitiator(e) || e.To == "team" || e.To == "system" || e.To == "all" {
 			continue
 		}
 		if m := members[[2]string{e.Session, e.Agent}]; m != nil {
