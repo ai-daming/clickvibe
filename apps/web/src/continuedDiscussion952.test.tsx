@@ -92,7 +92,7 @@ describe('#952 legacy behaviour without the flag', () => {
   it('disables the composer with a discussion-stopped notice on a bound legacy conversation', async () => {
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
-    renderChat(makeConv({ id: `c-legacy-${++seq}`, issue_id: '42', dev_round: 'r-legacy' }))
+    renderChat(makeConv({ id: `c-legacy-${++seq}`, issue_id: '42', dev_round: 'r-legacy', continued_discussion: false }))
     expect(screen.queryByTestId('composer-target')).not.toBeInTheDocument()
     // A valid dev_round alone never revives the start button in legacy mode.
     expect(screen.queryByTestId('start-development')).not.toBeInTheDocument()

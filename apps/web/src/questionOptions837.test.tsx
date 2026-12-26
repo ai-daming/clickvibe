@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ChatPane from './components/ChatPane'
 import Workspace from './components/Workspace'
+import { resetPendingWritesForTest } from './components/intakeOperation'
 import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { ConvView, Item, Message } from './api/types'
 
@@ -14,6 +15,7 @@ import type { ConvView, Item, Message } from './api/types'
 afterEach(() => {
   vi.unstubAllGlobals()
   localStorage.clear()
+  resetPendingWritesForTest()
 })
 
 const lead = (text: string, requestId: string, options?: string[]): Message => ({
@@ -66,7 +68,7 @@ describe('#837 direct option answer safety', () => {
     const user = userEvent.setup()
     const { onRefresh } = renderChat(conv, item, [lead('请选择', 'q1', ['方案 A', '方案 B'])])
 
-    const input = screen.getByLabelText('开发对话输入框')
+    const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '不能丢的草稿')
     await user.upload(
       screen.getByLabelText('选择要上传的文件'),
@@ -113,7 +115,7 @@ describe('#837 direct option answer safety', () => {
     )
     const user = userEvent.setup()
     const { rerenderChat } = renderChat(conv, item, [lead('请选择', 'q1', ['方案 A', '方案 B'])])
-    const input = screen.getByLabelText('开发对话输入框')
+    const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '已答后保留的草稿')
     await user.upload(
       screen.getByLabelText('选择要上传的文件'),
@@ -202,7 +204,7 @@ describe('#837 direct option answer safety', () => {
     const user = userEvent.setup()
     const { onRefresh } = renderChat(conv, item, [lead('请选择', 'q1', ['方案 A', '方案 B'])])
 
-    const input = screen.getByLabelText('开发对话输入框')
+    const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '超时后的草稿')
     await user.upload(
       screen.getByLabelText('选择要上传的文件'),
@@ -321,14 +323,16 @@ describe('#837 direct option answer safety', () => {
     const user = userEvent.setup()
     renderChat(conv, item, [lead('请选择', 'q1', ['方案 A', '方案 B'])])
 
-    const input = screen.getByLabelText('开发对话输入框')
+    const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '我选方案 B，但先说明原因')
     await user.click(screen.getByRole('button', { name: '发送' }))
     await waitFor(() => expect(writes).toHaveLength(1))
     expect(writes[0].path).toBe('/api/conversations/talk')
+    // #953: a hand-written reply is a conversation message; it never turns
+    // into a question answer without the explicit gesture.
     expect(writes[0].body).toMatchObject({
       project: 'demo',
-      issue: '42',
+      conversation_id: 'c1',
       text: '我选方案 B，但先说明原因',
     })
     expect(writes[0].body).not.toHaveProperty('question_id')
@@ -391,7 +395,7 @@ describe('#837 workspace stale options after refresh', () => {
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
     expect(await screen.findByRole('button', { name: '旧答案' })).toBeInTheDocument()
 
-    const input = screen.getByLabelText('开发对话输入框')
+    const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '冲突后保留草稿')
     await user.upload(
       screen.getByLabelText('选择要上传的文件'),
@@ -442,7 +446,7 @@ describe('#837 workspace stale options after refresh', () => {
     const user = userEvent.setup()
     render(<Workspace />)
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
-    const input = screen.getByLabelText('开发对话输入框')
+    const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '已答后保留的草稿')
     await user.upload(
       screen.getByLabelText('选择要上传的文件'),
@@ -497,7 +501,7 @@ describe('#837 workspace stale options after refresh', () => {
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
     const e2e = screen.getByRole('button', { name: '方案 A' })
     expect(e2e).toBeVisible()
-    const input = screen.getByLabelText('开发对话输入框')
+    const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '窄屏草稿')
     await user.click(e2e)
     await waitFor(() => expect(writes).toHaveLength(1))

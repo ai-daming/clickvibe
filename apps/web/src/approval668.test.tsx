@@ -3,6 +3,7 @@ import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import Workspace from './components/Workspace'
 import type { ApprovalContext, Item } from './api/types'
+import { resetPendingWritesForTest } from './components/intakeOperation'
 import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 
 // #668 Web Console regression coverage through the real workbench entry:
@@ -14,6 +15,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
   localStorage.clear()
+  resetPendingWritesForTest()
 })
 
 function setupIssueWorkspace(
@@ -237,7 +239,7 @@ describe('#668 Web Console approval evidence', () => {
       fetchMock.mock.calls.filter(([path]) => String(path).startsWith('/api/issues/discussion')).length
     const before = discussionCalls()
     const user = userEvent.setup()
-    await user.type(screen.getByLabelText('开发对话输入框'), '触发审批刷新')
+    await user.type(screen.getByLabelText('需求讨论输入框'), '触发审批刷新')
     await user.click(screen.getByRole('button', { name: '发送' }))
     await vi.waitFor(() => expect(discussionCalls()).toBeGreaterThan(before))
 

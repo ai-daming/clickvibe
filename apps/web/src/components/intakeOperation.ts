@@ -46,6 +46,7 @@ function save(key: string, pending?: Pending) {
 function conversationKey(conv: ConvView) {
   return JSON.stringify([conv.project, conv.id])
 }
+
 // Test hook: drop every unsent private write so a suite run starts from a
 // clean browser-tab state.
 export function resetPendingWritesForTest() {
@@ -53,14 +54,14 @@ export function resetPendingWritesForTest() {
   for (const listener of listeners) listener()
 }
 
-// Settled facts about a talk come only from explicit identities: the
-// connector's 499 (it persisted the queued message before cancelling its
-// wait) and the matching POST receipt. A refreshed snapshot matching by
-// text and attachment names is never receipt evidence — an earlier
-// identical send that journaled while every read of it failed would
-// otherwise be silently attributed to a later unknown send. Without
-// reliable evidence an unknown outcome keeps the draft and the user
-// decides (核对/继续编辑); nothing is auto-resent.
+// #953: a refreshed snapshot can never prove that THIS send was journaled.
+// The same text and attachment names also match the user's previous message
+// or an identical message sent from another entry point between the stale
+// frontend snapshot and the check, so text guessing would clear a draft that
+// was never delivered. Only the matching POST receipt settles a talk; an
+// uncertain outcome (including the connector's bare 499 cancellation, whose
+// status alone cannot be attributed to the connector rather than a proxy)
+// keeps the draft for the user's explicit check and decision.
 
 export function pendingTalk(conv: ConvView) {
   // #952: under the server's continued-discussion opt-in the private
@@ -214,17 +215,12 @@ export function useIntakeOperation(
       return true
     } catch (err) {
       if (pendingWrites.get(key) !== writing) return false
-      // A 499 is the connector's explicit statement that it persisted the
-      // queued message before cancelling its wait — a definite receipt, not
-      // an unknown outcome. Keep the accepted history and clear only the
-      // local unsent copy: retrying it would duplicate the journaled line.
-      if (operation.kind === 'talk' && err instanceof ApiError && err.status === 499) {
-        save(key)
-        onTalkReceipt()
-        setNotice('原消息已记录在原会话历史中，未重复发送。')
-        return false
-      }
-      const unknown = outcomeUnknown(err)
+      // An unknown outcome keeps the draft: no snapshot comparison can prove
+      // this send was journaled (#953), so only the user's explicit check and
+      // decision may clear or resend it. A bare 499 cancellation also stays
+      // unconfirmed: its status alone cannot be attributed to the connector.
+      const unknown = outcomeUnknown(err) ||
+        operation.kind === 'talk' && err instanceof ApiError && err.status === 499
       const conflict = err instanceof ApiError && err.status === 409
       const message = `${operationLabel(operation)}${unknown ? '结果未确认' : '失败'}。${conflict ? '请核对原会话的消息、草稿或相似工单。' : err instanceof Error ? err.message : ''}`
       if (unknown || conflict) save(key, { operation, state: 'unknown', conflict, message })
@@ -283,10 +279,9 @@ export function useIntakeOperation(
           message: recheckNotice })
         return
       }
-      // The snapshot alone carries no reliable receipt identity for a
-      // private talk (no request identity on private writes, and content
-      // matching is not evidence): the unknown outcome keeps the draft and
-      // the user decides via the review controls.
+      // No snapshot-based claim: text and attachment names also match older
+      // or foreign messages (#953). The refreshed view is only shown to the
+      // user, who decides whether to keep editing or resend.
       save(key, { ...checking, checked: { view, original } })
     } catch (err) {
       if (pendingWrites.get(key) === checking) {

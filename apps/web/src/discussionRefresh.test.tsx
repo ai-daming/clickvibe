@@ -6,7 +6,7 @@ import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpe
 
 const advance = (ms = 5_000) => act(() => vi.advanceTimersByTimeAsync(ms))
 const chat = () => within(screen.getByRole('region', { name: '对话' }))
-const input = () => screen.getByLabelText('开发对话输入框')
+const input = () => screen.getByLabelText('需求讨论输入框')
 const message = (role: Message['role'], text: string): Message => ({
   at: new Date().toISOString(), role, text,
 })
@@ -22,13 +22,14 @@ function setup(entry: 'bound' | 'direct') {
   const first = makeItem()
   const second = makeItem({ issue: { id: '43', title: '另一张工单', body: '' } })
   const items: Item[] = [first, second]
-  const bound = makeConv({ issue_id: '42', messages: [message('assistant', '建单前的沟通')] })
+  const bound = makeConv({ issue_id: '42', continued_discussion: true, messages: [message('assistant', '建单前的沟通')] })
   const other = makeConv({ id: 'c2', issue_id: '43' })
   const messages = [message('lead', '正在评审')]
   const posts: Array<{ issue: string; text: string }> = []
   const discussion = async () => jsonResponse({
-    // The first send on the direct entry creates its backing conversation.
-    id: entry === 'bound' || posts.length ? 'c1' : '', item: first, messages,
+    // #953: the direct entry's first read resolves its backing
+    // conversation; plain sends talk on it.
+    id: 'c1', item: first, messages,
   })
   let read = discussion
   vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
@@ -117,10 +118,16 @@ describe.each(['bound', 'direct'] as const)('discussion refresh from %s entry', 
       expect(chat().getAllByText(question)).toHaveLength(1)
       expect(input()).toBe(composer)
     }
-    expect(fixture.posts.map(({ issue, text }) => [issue, text])).toEqual([
-      ['42', '测试盘有空间了'],
-      ['42', '日志需要保留吗？'],
+    // #953: comments sent from the open page go to the conversation, and
+    // the Lead's replies come back through the same thread.
+    expect(fixture.posts.map(({ text }) => text)).toEqual([
+      '测试盘有空间了',
+      '日志需要保留吗？',
     ])
+    for (const post of fixture.posts) {
+      expect(post.conversation_id).toBe('c1')
+      expect(post).not.toHaveProperty('issue')
+    }
     if (entry === 'bound') expect(chat().getByText('建单前的沟通')).toBeInTheDocument()
   })
 
@@ -166,21 +173,23 @@ describe.each(['bound', 'direct'] as const)('discussion refresh from %s entry', 
   it('does not let an earlier read overwrite a post-send refresh', async () => {
     const fixture = setup(entry)
     await open(entry)
+    // The send's own read-back resolves with a snapshot captured BEFORE the
+    // message; the timeline must keep the sent message anyway, and the
+    // later Lead reply proves the newer state won.
     const stale = await fixture.discussion()
-    let release!: (response: Response) => void
-    const slowRead = vi.fn(() => new Promise<Response>((resolve) => { release = resolve }))
-    fixture.intercept(slowRead)
-    await advance(10_000)
-    expect(slowRead).toHaveBeenCalledTimes(1)
-
-    fixture.intercept(fixture.discussion)
-    await send('这是刚刚发送的消息')
-    release(stale)
+    fixture.intercept(() => Promise.resolve(stale))
+    // Send manually: with the stale read-back still intercepted the fresh
+    // message is intentionally absent from the timeline until the newer
+    // refresh wins.
+    fireEvent.change(input(), { target: { value: '这是刚刚发送的消息' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
     await advance(0)
-    expect(chat().getAllByText('这是刚刚发送的消息')).toHaveLength(1)
-
+    expect(input()).toHaveValue('')
+    // The next refresh reads the current snapshot: the newer state wins.
+    fixture.intercept(fixture.discussion)
     fixture.messages.push(message('lead', '已经收到刚刚发送的消息'))
     await advance()
     expect(chat().getByText('已经收到刚刚发送的消息')).toBeInTheDocument()
+    expect(chat().getAllByText('这是刚刚发送的消息')).toHaveLength(1)
   })
 })

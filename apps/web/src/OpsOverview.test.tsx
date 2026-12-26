@@ -6,6 +6,7 @@ import OpsArea from './components/ops/OpsArea'
 import OpsOverview from './components/ops/OpsOverview'
 import { itemStatusLabel, stallLine } from './components/ops/overviewModel'
 import type { Item } from './api/types'
+import { resetPendingWritesForTest } from './components/intakeOperation'
 import { itemsResponse, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 
 // 工单总览 (issue #628): GET /api/items with no-store, project filter,
@@ -15,6 +16,7 @@ import { itemsResponse, jsonResponse, makeConv, makeItem, projectsResponse } fro
 afterEach(() => {
   vi.unstubAllGlobals()
   localStorage.clear()
+  resetPendingWritesForTest()
 })
 
 
@@ -332,7 +334,7 @@ describe('OpsOverview jumps into the requirement workspace', () => {
     await user.click(await screen.findByTestId('ops-item-demo-99'))
 
     expect(await screen.findByText('Lead 提问：是否兼容旧接口？')).toBeInTheDocument()
-    expect(screen.getByLabelText('开发对话输入框')).toBeInTheDocument()
+    expect(screen.getByLabelText('需求讨论输入框')).toBeInTheDocument()
     expect(screen.getByTestId('canvas-issue')).toBeInTheDocument()
     expect(fetchMock).toHaveBeenCalledWith(
       expect.stringContaining('/api/issues/discussion?project=demo&issue=99'),
