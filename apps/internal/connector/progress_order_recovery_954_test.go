@@ -133,6 +133,13 @@ func TestStartUnknownCreateNotClaimedUncreated954(t *testing.T) {
 	if !strings.Contains(patch.cardRaw, "建单结果未核实") || !strings.Contains(patch.cardRaw, "不会重复建单") {
 		t.Fatalf("unverified create must be reported as such with the recovery path: %+v", patch)
 	}
+	// The recovery hint must match the old card's actual available actions:
+	// this result card carries no buttons any more, so the hint must point to
+	// the topic continuation — never claim the user can re-click a button
+	// that no longer exists on this card (#954).
+	if !strings.Contains(patch.cardRaw, "本卡片的按钮已失效") || strings.Contains(patch.cardRaw, "再次点击") {
+		t.Fatalf("recovery hint must match the consumed card's real actions: %+v", patch)
+	}
 	// No created-issue claim either: the card must not say「工单已创建」.
 	if strings.Contains(patch.cardRaw, "工单已创建") {
 		t.Fatalf("an unverified create result must not claim a created issue: %+v", patch)

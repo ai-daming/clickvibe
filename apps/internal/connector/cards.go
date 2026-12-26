@@ -1015,8 +1015,13 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 		h.eng.mu.Unlock()
 		if createUnverified {
 			report(auditFailed, errMessage(err, h.secrets), "start development failed; create outcome unverified")
+			// The result card replaces the whole original card, so this card
+			// carries no buttons any more and its message id is consumed by
+			// dedup: the recovery hint must name an operation that actually
+			// exists — continuing the conversation in the topic, whose next
+			// start entry reconciles the journalled request (#954).
 			h.updateCard(b, msgID, eventID, cardResult{title: "开工未完成，建单结果未核实",
-				body:  errMessage(err, h.secrets) + " 此前提交的建单可能已创建工单，也可能没有，正在按原请求核对：请到工单页面核对；再次点击「开始开发」会先核对原请求，不会重复建单。",
+				body:  errMessage(err, h.secrets) + " 此前提交的建单可能已创建工单，也可能没有，正在按原请求核对：请到工单页面核对；本卡片的按钮已失效，请在本话题继续发送消息，后续「开始开发」入口会先核对原请求，不会重复建单。",
 				color: "orange"})
 			return
 		}

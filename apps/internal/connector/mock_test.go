@@ -20,19 +20,23 @@ type mockDesk struct {
 	items      map[string][]protocol.Item
 	created    []protocol.Issue
 	createReqs []string
-	acts       []protocol.Action
-	events     []protocol.Event
-	posts      []protocol.Post
-	comments   []protocol.Comment // keyed by project/issue prefix
-	audits     []protocol.Event
-	createErr  error
-	actErr     error
-	commentErr error
-	pinErr     error
-	pinned     []string
-	createHook func()
-	itemGate   chan struct{} // when set, every Item call blocks until it closes
-	progressFn func(project, issue string, summary protocol.ProgressSummary, started bool)
+	// createAttempts records EVERY Create call, including retries that the
+	// request-id dedup resolves to an existing issue — so tests can
+	// distinguish request attempts from actual issue creations.
+	createAttempts []string
+	acts           []protocol.Action
+	events         []protocol.Event
+	posts          []protocol.Post
+	comments       []protocol.Comment // keyed by project/issue prefix
+	audits         []protocol.Event
+	createErr      error
+	actErr         error
+	commentErr     error
+	pinErr         error
+	pinned         []string
+	createHook     func()
+	itemGate       chan struct{} // when set, every Item call blocks until it closes
+	progressFn     func(project, issue string, summary protocol.ProgressSummary, started bool)
 }
 
 func newMockDesk() *mockDesk {
@@ -61,6 +65,7 @@ func (m *mockDesk) Items(_ context.Context, project string) ([]protocol.Item, er
 func (m *mockDesk) Create(_ context.Context, project, title, body, requestID string) (protocol.Issue, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.createAttempts = append(m.createAttempts, project+"/"+requestID)
 	if m.createErr != nil {
 		return protocol.Issue{}, m.createErr
 	}
