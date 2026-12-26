@@ -69,6 +69,7 @@ func TestQuestionWaitLoopAcrossChannels(t *testing.T) {
 	// token, reply, root and in-place patch requests the connector makes.
 	var fsMu sync.Mutex
 	var fsReplies []string
+	var fsPatches []string
 	var fsSeq atomic.Int32
 	fs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -92,6 +93,9 @@ func TestQuestionWaitLoopAcrossChannels(t *testing.T) {
 			fsSeq.Add(1)
 			fmt.Fprintf(w, `{"code":0,"data":{"message_id":"om_msg_%d"}}`, fsSeq.Load())
 		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/messages/"):
+			fsMu.Lock()
+			fsPatches = append(fsPatches, filepath.Base(r.URL.Path))
+			fsMu.Unlock()
 			fmt.Fprint(w, `{"code":0}`)
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/resources/"):
 			w.Header().Set("Content-Type", "application/octet-stream")
@@ -172,6 +176,55 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 		t.Fatalf("Feishu reply never contained %q", want)
 		return ""
 	}
+	// waitFeishuCard consumes only the interactive question card (it
+	// carries signed behaviors) so text notices about the same question
+	// never shadow it.
+	waitFeishuCard := func(want string) string {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			fsMu.Lock()
+			for i, text := range fsReplies {
+				if strings.Contains(text, want) && strings.Contains(text, "behaviors") {
+					got := text
+					fsReplies = append(fsReplies[:i], fsReplies[i+1:]...)
+					fsMu.Unlock()
+					return got
+				}
+			}
+			have := append([]string(nil), fsReplies...)
+			fsMu.Unlock()
+			if time.Now().After(deadline) {
+				t.Fatalf("interactive Feishu card never contained %q; have %v", want, have)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("interactive Feishu card never contained %q", want)
+		return ""
+	}
+	// waitFeishuPatch blocks until the connector updates the original card
+	// in place, so the asynchronous card action goroutine has finished its
+	// Feishu writes before the test tears the provider down.
+	waitFeishuPatch := func(msgID string) {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for time.Now().Before(deadline) {
+			fsMu.Lock()
+			found := false
+			for _, p := range fsPatches {
+				if p == msgID {
+					found = true
+					break
+				}
+			}
+			fsMu.Unlock()
+			if found {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("connector never patched card %s in place", msgID)
+	}
 
 	sendFeishu("m1", "私聊草稿已确认，可以开始了")
 	waitFeishu("等待 Team 领取")
@@ -199,6 +252,10 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 		question2    = "历史记录保留多久？"
 		optionQ2A    = "保留 7 天"
 		optionQ2B    = "保留 30 天"
+		question3    = "导出文件名用什么格式？"
+		optionQ3A    = "带时间戳"
+		optionQ3B    = "带日期"
+		cardAnswer3  = "带日期"
 	)
 	lead := fake(t, t.TempDir(), "lead", fmt.Sprintf(`nfile="$TMPDIR/lead.n"
 n=$(cat "$nfile" 2>/dev/null || echo 0)
@@ -218,11 +275,12 @@ call() {
 case "$n" in
 1) call 1 '{"name":"cv_needs_input","arguments":{"summary":%q,"options":[%q,%q]}}' ;;
 2) call 2 '{"name":"cv_needs_input","arguments":{"summary":%q,"options":[%q,%q]}}' ;;
-3) call 3 '{"name":"cv_no_changes","arguments":{"summary":"已收到选型答复与 HEIC 反馈，无需修改代码"}}' ;;
+3) call 3 '{"name":"cv_needs_input","arguments":{"summary":%q,"options":[%q,%q]}}' ;;
+4) call 4 '{"name":"cv_no_changes","arguments":{"summary":"已收到选型答复与 HEIC 反馈，无需修改代码"}}' ;;
 *) echo "unexpected lead turn $n" >&2; exit 20 ;;
 esac
 echo 'Completed the tool request'
-`, evidence.URL+"/lead/", questionText, optionA, optionB, question2, optionQ2A, optionQ2B))
+`, evidence.URL+"/lead/", questionText, optionA, optionB, question2, optionQ2A, optionQ2B, question3, optionQ3A, optionQ3B))
 
 	models := p.Models{
 		Lead: lead, Worker: []string{"false"}, Reviewer: []string{"false"},
@@ -670,7 +728,121 @@ echo 'Completed the tool request'
 		t.Fatalf("answered event targets = %v, want Q1 %q and Q2 %q once each", targets, q1, q2)
 	}
 
-	// Lead turn 3 finishes with cv_no_changes after reading the real answer.
+	// ---- Follow-up question Q3: the only answer path is the real signed
+	// Feishu question card callback. The card bind must carry the live
+	// wait id, the server (not any fixture-written event) ends the
+	// question, and the real Team itself records answered and starts the
+	// Lead's final turn with the card feedback visible. ----
+	q3Item := waitHTTPItem("follow-up Lead question", func(it p.Item) bool {
+		return it.Status == "running" && it.QuestionID != "" && it.QuestionID != q2 && it.Detail == question3
+	})
+	q3 := q3Item.QuestionID
+	questionCard := waitFeishuCard(question3)
+	if !strings.Contains(questionCard, `"wait_id":"`+q3+`"`) || !strings.Contains(questionCard, `"action":"reply"`) {
+		t.Fatalf("Feishu question card is not signed for the live question %q: %s", q3, questionCard)
+	}
+	// Drive one real signed card.action.trigger callback through the public
+	// webhook, reusing the card JSON 2.0 shape the connector emitted.
+	type cardElement struct {
+		Tag       string
+		Behaviors []struct{ Value json.RawMessage }
+		Elements  []cardElement
+	}
+	var doc struct {
+		Body struct{ Elements []cardElement }
+	}
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(questionCard, "card:")), &doc); err != nil {
+		t.Fatal(err)
+	}
+	var bind json.RawMessage
+	var walk func(els []cardElement)
+	walk = func(els []cardElement) {
+		for _, el := range els {
+			if el.Tag != "button" {
+				walk(el.Elements)
+				continue
+			}
+			for _, b := range el.Behaviors {
+				var v struct{ Action string }
+				if err := json.Unmarshal(b.Value, &v); err != nil {
+					t.Fatal(err, string(b.Value))
+				}
+				if v.Action == "reply" && bind == nil {
+					bind = b.Value
+				}
+			}
+		}
+	}
+	walk(doc.Body.Elements)
+	if bind == nil {
+		t.Fatalf("no signed reply button on the question card: %s", questionCard)
+	}
+	callback := map[string]any{
+		"schema": "2.0",
+		"header": map[string]any{
+			"event_id": "evt_q3", "app_id": "app", "token": "verify",
+			"event_type": "card.action.trigger",
+		},
+		"event": map[string]any{
+			"operator": map[string]string{"open_id": "uid"},
+			"context":  map[string]string{"open_chat_id": "group", "open_message_id": "om_reply_q3"},
+			"action": map[string]any{
+				"value":      bind,
+				"form_value": map[string]string{"feedback": cardAnswer3},
+			},
+		},
+	}
+	cbBody, err := json.Marshal(callback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := http.Post(srv.URL+"/feishu/webhook", "application/json", bytes.NewReader(cbBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack, readErr := io.ReadAll(res.Body)
+	res.Body.Close()
+	if err != nil || res.StatusCode != http.StatusOK || readErr != nil ||
+		!bytes.Contains(ack, []byte(`"type":"raw"`)) || bytes.Contains(ack, []byte(`"behaviors"`)) {
+		t.Fatalf("card callback did not return the immediate non-actionable card: HTTP %d %v %s", res.StatusCode, err, ack)
+	}
+	cardComment := waitRawUserComment("Feishu signed card answer", cardAnswer3)
+	if cardComment.Role != "user" || cardComment.QuestionID != q3 || cardComment.RequestID != "card-evt_q3" {
+		t.Fatalf("Feishu card answer was not bound to the live question: %+v", cardComment)
+	}
+	waitFeishuPatch("om_reply_q3")
+	waitHTTPItem("card answer clears the follow-up question", func(it p.Item) bool {
+		return it.Status == "running" && it.QuestionID == ""
+	})
+	leadTurn4 := waitLeadTurn(4)
+	for _, want := range []string{question3, cardAnswer3, question2, optionQ2B, heicFeedback} {
+		if !strings.Contains(leadTurn4, want) {
+			t.Fatalf("Lead turn 4 did not see %q after the Feishu card answer:\n%s", want, leadTurn4)
+		}
+	}
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+		answered = answeredEvents()
+		if len(answered) >= 3 {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if len(answered) != 3 {
+		t.Fatalf("expected exactly three real Team answered events, got %+v", answered)
+	}
+	targets = map[string]int{}
+	for _, ev := range answered {
+		if ev.Agent != "lead" || ev.Role != "lead" || ev.Text != "Human reply received" {
+			t.Fatalf("unexpected answered event: %+v", ev)
+		}
+		targets[ev.To]++
+	}
+	if targets[q1] != 1 || targets[q2] != 1 || targets[q3] != 1 || len(targets) != 3 {
+		t.Fatalf("answered event targets = %v, want Q1 %q, Q2 %q and Q3 %q once each", targets, q1, q2, q3)
+	}
+
+	// Lead turn 4 finishes with cv_no_changes after reading the real
+	// answers, the last one consumed from the signed Feishu card.
 	select {
 	case <-runnerDone:
 		runnerExited = true
