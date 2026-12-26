@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
+	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -51,7 +52,6 @@ func TestWebOptInContinuesDiscussionOnBoundConversation(t *testing.T) {
 	}}
 	e := discussionEngine(t, desk, cap.discuss, true, false)
 	c := boundConv(t, e, "web", "alice", "42", "43")
-	// #43 is unknown to the desk: only verified associations reach Intake.
 	ctx := context.Background()
 	turn, err := e.Talk(ctx, TalkInput{ConversationID: c.ID, Project: "demo", User: "alice", Text: "产品完成度如何？"})
 	if err != nil {
@@ -64,8 +64,10 @@ func TestWebOptInContinuesDiscussionOnBoundConversation(t *testing.T) {
 	q := cap.reqs[len(cap.reqs)-1]
 	n := len(cap.reqs)
 	cap.mu.Unlock()
-	if len(q.Issues) != 1 || q.Issues[0] != "42" {
-		t.Fatalf("request issues = %v, want [42] only (verified)", q.Issues)
+	// The request carries the persisted association scope; Intake verifies
+	// each ID with its own authenticated reads.
+	if len(q.Issues) != 2 || q.Issues[0] != "42" || q.Issues[1] != "43" {
+		t.Fatalf("request issues = %v, want persisted [42 43]", q.Issues)
 	}
 	if len(desk.comments) != 0 {
 		t.Fatalf("提问不得写评论: %+v", desk.comments)
@@ -244,15 +246,16 @@ func TestDiscussionDownKeepsInputWithoutComment(t *testing.T) {
 	}
 }
 
-// A failed desk read never poisons the request: the verified association
-// stays, the unreadable one drops out, and the round still runs.
-func TestRequestIssuesOnlyVerified(t *testing.T) {
+// The request always carries the conversation's own persisted association
+// scope — never a topic owner's or another participant's context — and the
+// engine performs no desk reads for it under the lock.
+func TestRequestIssuesCarryPersistedScope(t *testing.T) {
 	desk := newMockDesk()
 	desk.itemGate = make(chan struct{})
 	close(desk.itemGate)
 	cap := &captureStub{}
 	e := discussionEngine(t, desk, cap.discuss, true, false)
-	c := boundConv(t, e, "web", "alice", "42")
+	c := boundConv(t, e, "web", "alice", "42", "43")
 	_, err := e.Talk(context.Background(), TalkInput{ConversationID: c.ID, Project: "demo", User: "alice", Text: "进行中吗？"})
 	if err != nil {
 		t.Fatalf("talk: %v", err)
@@ -262,8 +265,50 @@ func TestRequestIssuesOnlyVerified(t *testing.T) {
 	if len(cap.reqs) == 0 {
 		t.Fatal("round must run")
 	}
-	if q := cap.reqs[len(cap.reqs)-1]; len(q.Issues) != 0 {
-		t.Fatalf("unknown issue must be dropped from the request, got %v", q.Issues)
+	if q := cap.reqs[len(cap.reqs)-1]; len(q.Issues) != 2 || q.Issues[0] != "42" || q.Issues[1] != "43" {
+		t.Fatalf("request issues = %v, want persisted [42 43]", q.Issues)
+	}
+}
+
+// A group participant's ordinary message in a bound topic never inherits the
+// owner's association or authority: their conversation stays unassociated,
+// the round carries no issue scope, and no desk comment is written.
+func TestFeishuParticipantNoInheritedContext(t *testing.T) {
+	desk := newMockDesk()
+	desk.addItem("demo", protocol.Item{Issue: protocol.Issue{ID: "d1", Title: "已有工单"}})
+	cap := &captureStub{fn: func(dialog.Request) dialog.Response {
+		return dialog.Response{Question: "收到。"}
+	}}
+	e := discussionEngine(t, desk, cap.discuss, false, true)
+	// The topic owner's conversation is bound to d1.
+	boundConv(t, e, "feishu", "ou_a", "d1")
+	turn, err := e.TalkByFeishu(context.Background(), FeishuRef{Chat: "chat1", Root: "om_root1"}, "ou_b", "我也遇到了")
+	if err != nil {
+		t.Fatalf("participant talk: %v", err)
+	}
+	if turn.Question == "" {
+		t.Fatalf("expected intake round, got %+v", turn)
+	}
+	cap.mu.Lock()
+	q := cap.reqs[len(cap.reqs)-1]
+	cap.mu.Unlock()
+	if len(q.Issues) != 0 {
+		t.Fatalf("participant round must not inherit issue scope, got %v", q.Issues)
+	}
+	e.mu.Lock()
+	var pc *conversation
+	for _, c := range e.st.st.Convs {
+		if c.User == "ou_b" {
+			pc = c
+		}
+	}
+	ids := pc.issueIDs()
+	e.mu.Unlock()
+	if len(ids) != 0 {
+		t.Fatalf("participant conversation must stay unassociated, got %v", ids)
+	}
+	if len(desk.comments) != 0 {
+		t.Fatalf("ordinary text must not become a desk comment: %+v", desk.comments)
 	}
 }
 
@@ -391,5 +436,175 @@ func TestReuseOnBoundConversationByOptIn(t *testing.T) {
 				t.Fatalf("associations = %v, want %v", ids, tc.wantIDs)
 			}
 		})
+	}
+}
+
+// cardHubWith builds the real Feishu card harness with explicit #952 opt-ins
+// and a stubbed discuss round.
+func cardHubWith(t *testing.T, fake *cardFake, cap *captureStub, fs bool) (*feishuHub, *mockDesk) {
+	t.Helper()
+	desk := newMockDesk()
+	desk.projects = []string{"demo"}
+	cfg := Config{
+		DataDir: t.TempDir(), Token: "intake-test-only",
+		Registry: intakeapi.NewRegistry("intake-test-only"),
+		Intake:   Endpoint{URL: "http://connector-test.invalid", Timeout: 5},
+	}
+	cfg.discussFn = cap.discuss
+	cfg.FeishuDiscussion = fs
+	cfg.Feishu = FeishuConfig{
+		BaseURL: fake.server(t).URL, AppID: "cli_card", AppSecret: "card-secret", VerificationToken: "vtok-card",
+		Project: "demo", AllowedUsers: []string{"ou_a", "ou_b", "ou_app"}, Approvers: []string{"ou_app"},
+	}
+	eng, err := newEngine(desk, cfg)
+	if err != nil {
+		t.Fatalf("newEngine: %v", err)
+	}
+	return newFeishuHub(eng, cfg.Feishu), desk
+}
+
+// The real「开始开发」card callback on an opted-in, already-bound conversation
+// reaches the engine and runs the authorized start round with the
+// conversation's persisted issue scope.
+func TestStartCardCallbackSecondIssue(t *testing.T) {
+	fake := newCardFake()
+	cap := &captureStub{fn: func(dialog.Request) dialog.Response {
+		return dialog.Response{Question: "本轮没有可建工单的内容。"}
+	}}
+	h, desk := cardHubWith(t, fake, cap, true)
+	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	h.eng.mu.Lock()
+	for _, c := range h.eng.st.st.Convs {
+		if c.Root == "om_root1" {
+			c.DevRound = "round2"
+		}
+	}
+	h.eng.mu.Unlock()
+	b := cardBind{App: "cli_card", Project: "demo", Root: "om_root1", Round: "round2", Action: "start"}.signed("card-secret")
+	resp := h.handleCardAction(cardEvent(t, "ev-s2", "cli_card", "oc_g", "om_c2", "ou_a", bindMap(t, b), nil))
+	if !wantToast(resp, "success", "已受理") {
+		t.Fatalf("callback toast: %+v", resp)
+	}
+	// The engine executed the authorized round (not a routing refusal).
+	res := waitChan(t, fake.patches)
+	if !strings.Contains(res.cardRaw, "尚未创建 Issue") {
+		t.Fatalf("expected the engine's own answer on the card, got: %s", res.cardRaw)
+	}
+	cap.mu.Lock()
+	q := cap.reqs[len(cap.reqs)-1]
+	cap.mu.Unlock()
+	if q.Event() != dialog.TriggerStart {
+		t.Fatalf("callback must run a start round, got %q", q.Event())
+	}
+	if len(q.Issues) != 1 || q.Issues[0] != "d1" {
+		t.Fatalf("start round issues = %v, want [d1]", q.Issues)
+	}
+	if len(desk.created) != 0 {
+		t.Fatalf("refused round must not create: %+v", desk.created)
+	}
+}
+
+// Legacy default: the same callback on a bound conversation never finds a
+// startable conversation and creates nothing.
+func TestStartCardCallbackLegacyRefusesBound(t *testing.T) {
+	fake := newCardFake()
+	cap := &captureStub{}
+	h, desk := cardHubWith(t, fake, cap, false)
+	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	h.eng.mu.Lock()
+	for _, c := range h.eng.st.st.Convs {
+		if c.Root == "om_root1" {
+			c.DevRound = "round2"
+		}
+	}
+	h.eng.mu.Unlock()
+	b := cardBind{App: "cli_card", Project: "demo", Root: "om_root1", Round: "round2", Action: "start"}.signed("card-secret")
+	// The legacy filter no longer recognizes the bound conversation, so the
+	// callback is refused before any round runs.
+	if resp := h.handleCardAction(cardEvent(t, "ev-s3", "cli_card", "oc_g", "om_c3", "ou_a", bindMap(t, b), nil)); !wantToast(resp, "error", "仅原提出人") {
+		t.Fatalf("legacy must refuse the bound conversation, got: %+v", resp)
+	}
+	fake.assertNoCard(t)
+	cap.mu.Lock()
+	defer cap.mu.Unlock()
+	if len(cap.reqs) != 0 {
+		t.Fatal("legacy must not run any round")
+	}
+	if len(desk.created) != 0 {
+		t.Fatalf("legacy must not create: %+v", desk.created)
+	}
+}
+
+// A second associated issue's action card reaches the same original topic
+// with that exact issue bound; legacy routing sends nothing.
+func TestSecondIssueCardReachesOriginalTopic(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fs   bool
+		want bool
+	}{{name: "legacy", fs: false, want: false}, {name: "opted-in", fs: true, want: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newCardFake()
+			cap := &captureStub{}
+			h, desk := cardHubWith(t, fake, cap, tc.fs)
+			bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+			if tc.fs {
+				h.eng.mu.Lock()
+				for _, c := range h.eng.st.st.Convs {
+					if c.Root == "om_root1" {
+						c.associateIssue("d2", "https://example.test/demo/issues/d2", h.eng.st.now())
+					}
+				}
+				h.eng.mu.Unlock()
+			}
+			item := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d2"}, Status: "needs_input",
+				Result: &protocol.ResultFact{Kind: protocol.ResultNeedsInput, Question: "选 A 还是 B？", WaitID: "w-d2"}})
+			ok, err := h.sendActions(context.Background(), "om_root1", "k-d2", item)
+			if err != nil {
+				t.Fatalf("sendActions: %v", err)
+			}
+			if !tc.want {
+				if ok {
+					t.Fatal("legacy must not deliver a second-issue card")
+				}
+				fake.assertNoCard(t)
+				return
+			}
+			if !ok {
+				t.Fatal("opted-in channel must deliver the second-issue card")
+			}
+			p := waitChan(t, fake.cards)
+			buttons := cardButtons(t, p.cardRaw)
+			b, okb := buttons["reply"]
+			if !okb || b.Issue != "d2" || b.WaitID != "w-d2" {
+				t.Fatalf("card must bind the exact second issue d2 and its wait: %+v", b)
+			}
+		})
+	}
+}
+
+// Explicit feedback keeps its exact authorized target on an opted-in
+// channel: the card reply action writes the desk reply for that issue while
+// ordinary text stays private.
+func TestFeishuOptInExplicitReplyTargetsDesk(t *testing.T) {
+	fake := newCardFake()
+	cap := &captureStub{fn: func(dialog.Request) dialog.Response {
+		return dialog.Response{Question: "收到。"}
+	}}
+	h, desk := cardHubWith(t, fake, cap, true)
+	item := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "needs_input",
+		Result: &protocol.ResultFact{Kind: protocol.ResultNeedsInput, Question: "选 A 还是 B？", WaitID: "w-d1"}})
+	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	if _, err := h.sendActions(context.Background(), "om_root1", "k1", item); err != nil {
+		t.Fatal(err)
+	}
+	buttons := cardButtons(t, waitChan(t, fake.cards).cardRaw)
+	if resp := h.handleCardAction(cardEvent(t, "ev-r1", "cli_card", "oc_g", "om_c1", "ou_a", bindMap(t, buttons["reply"]), map[string]any{"feedback": "答复 B"})); !wantToast(resp, "success", "已受理") {
+		t.Fatalf("accept toast: %+v", resp)
+	}
+	acts := waitActs(t, desk, 1)
+	a := acts[0]
+	if a.Action != "reply" || a.Issue != "d1" || strings.TrimSpace(a.Text) != "答复 B" {
+		t.Fatalf("explicit reply must target d1 exactly, got %+v", a)
 	}
 }

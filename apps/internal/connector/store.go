@@ -183,8 +183,9 @@ type conversation struct {
 	// roundDone closes when the in-flight analysis round finishes
 	// (runtime-only); queued messages wait on it before running their own round.
 	roundDone chan struct{} `json:"-"`
-	Pending   *draft        `json:"pending,omitempty"`
-	UpdatedAt time.Time     `json:"updated_at"`
+
+	Pending   *draft    `json:"pending,omitempty"`
+	UpdatedAt time.Time `json:"updated_at"`
 	// Archived holds the checksummed gzip payload of Messages/Drafts after
 	// 90 idle days. Identity fields above stay live; ArchivedRefs lists
 	// the local material ids the archived messages reference, so
@@ -280,6 +281,19 @@ func (c *conversation) issueIDs() []string {
 		ids = append(ids, l.ID)
 	}
 	return ids
+}
+
+// hasIssue reports whether the conversation is associated with the issue.
+func (c *conversation) hasIssue(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, l := range c.issueLinks() {
+		if l.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // associateIssue records one new conversation-to-issue association. The

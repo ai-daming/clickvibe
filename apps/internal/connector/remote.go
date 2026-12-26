@@ -19,6 +19,11 @@ import (
 
 var unavailable = failStatus(503, "Intake", "需求讨论服务暂时不可用，请稍后再试")
 var disabled = failStatus(503, "Intake", "需求讨论未启用（讨论服务或模型未配置），暂时无法讨论；已有工单仍可查看和讨论")
+
+// disabledKept is the discussion-disabled answer after the input was
+// accepted and journalled (#952): the client must treat the message as
+// accepted history, never replay it as unsent input.
+var disabledKept = failStatus(503, "discuss", "需求讨论未启用（讨论服务或模型未配置），暂时无法讨论；本条消息已保留在会话中，恢复后可继续。已有工单仍可查看和讨论")
 var busy = failStatus(409, "talk", "会话正在处理上一条消息，请稍后再试")
 
 func current(c *conversation) *draft {
@@ -256,6 +261,7 @@ func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text str
 			if _, err := e.journalAcceptedEventLocked(ctx, c, text, files); err != nil {
 				return Turn{}, err
 			}
+			return Turn{}, disabledKept
 		}
 		return Turn{}, disabled
 	}
@@ -571,12 +577,14 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		return Turn{}, unavailable
 	}
 	q.Project, q.NextVersion, q.Feishu = c.Project, c.NextVersion, c.Kind == "feishu"
-	// Only verified, authorized issue context reaches Intake (#952): each
-	// association is confirmed through the desk's single-issue query right
-	// now; an unknown issue or a failed read drops out of the request, and
-	// the gap stays in the round's diagnostics.
+	// The request carries the conversation's own persisted, authorized
+	// association scope (#952); Intake does its own authenticated reads and
+	// distinguishes missing, unreachable and no-association cases, so the
+	// engine never duplicates desk reads under the lock. Nothing from topic
+	// membership alone is injected: a participant's round carries only their
+	// own associations.
 	if e.discussionEnabled(c.Kind) {
-		q.Issues = e.verifyIssueIDsLocked(ctx, c)
+		q.Issues = c.issueIDs()
 	}
 	if e.archiveEnabledFor(c) {
 		e.ensureArchiveBindingLocked(c)
@@ -764,22 +772,6 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		e.enqueueAttachmentFactLocked(c, a, e.st.now())
 	}
 	return turn, nil
-}
-
-// verifyIssueIDsLocked returns the conversation's associated issue IDs that
-// the desk confirms right now (issue #952). An unknown issue or a failed
-// read never reaches Intake: the request carries only verified authorized
-// context, and the gap is visible in the desk diagnostics.
-// Entered with e.mu held.
-func (e *Engine) verifyIssueIDsLocked(ctx context.Context, c *conversation) []string {
-	var ids []string
-	for _, l := range c.issueLinks() {
-		_, found, err := e.itemOf(ctx, c.Project, l.ID)
-		if err == nil && found {
-			ids = append(ids, l.ID)
-		}
-	}
-	return ids
 }
 
 func (cfg Config) discuss(ctx context.Context, q dialog.Request) (dialog.Response, error) {

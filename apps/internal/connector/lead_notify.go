@@ -53,9 +53,12 @@ const (
 // several qualify, the conversation already hosting the progress card wins
 // so an issue keeps exactly one status card. The caller holds eng.mu.
 func (h *feishuHub) topicTargetLocked(project, issue string) *conversation {
+	multi := h.eng.discussionEnabled("feishu")
 	var plain *conversation
 	for _, conv := range h.eng.st.st.Convs {
-		if conv.Kind != "feishu" || conv.Reused || conv.Root == "" || conv.Project != project || conv.IssueID != issue || !h.eng.fsBotMatch(conv) {
+		if conv.Kind != "feishu" || conv.Root == "" || conv.Project != project || !h.eng.fsBotMatch(conv) ||
+			(!multi && (conv.Reused || conv.IssueID != issue)) ||
+			(multi && !conv.hasIssue(issue)) {
 			continue
 		}
 		if h.cfg.socketChat != "" && h.cfg.socketChat != conv.Chat {
@@ -136,6 +139,7 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 		}
 	}
 	bound, orig := false, false
+	multi := h.eng.discussionEnabled("feishu")
 	if conv := h.topicTargetLocked(project, issue); conv != nil {
 		root, bound = conv.Root, true
 	}
@@ -144,7 +148,11 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 		// even when the filters above rejected it (foreign chat, proposer not
 		// allowed): the issue must never get a second, auto-opened topic.
 		for _, c := range h.eng.st.st.Convs {
-			if c.Kind == "feishu" && !c.Auto && !c.Reused && c.Root != "" && c.Project == project && c.IssueID == issue {
+			boundTo := c.IssueID == issue && !c.Reused
+			if multi {
+				boundTo = c.hasIssue(issue)
+			}
+			if c.Kind == "feishu" && !c.Auto && !c.Reused && c.Root != "" && c.Project == project && boundTo {
 				orig = true
 				break
 			}
@@ -806,8 +814,10 @@ func (e *Engine) notifyWeb(it protocol.Item, c protocol.Comment) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	webMulti := e.discussionEnabled("web")
 	for _, conv := range e.st.st.Convs {
-		if conv.Kind != "web" || conv.Reused || conv.Project != it.Project || conv.IssueID != it.Issue.ID {
+		if conv.Kind != "web" || conv.Project != it.Project || !conv.hasIssue(it.Issue.ID) ||
+			(!webMulti && conv.Reused) {
 			continue
 		}
 		if c.RequestID != "" {

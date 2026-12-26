@@ -290,9 +290,13 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 		return Turn{}, err
 	}
 	if conv.IssueID == "" {
-		if owner := e.topicBinding(ref.Chat, ref.Root, user); owner != nil {
+		if owner := e.topicBinding(ref.Chat, ref.Root, user); owner != nil && !e.discussionEnabled("feishu") {
 			conv.IssueID, conv.IssueURL, conv.Reused = owner.IssueID, owner.IssueURL, true
 		}
+		// Opted-in channel (#952): a participant's ordinary message never
+		// inherits the topic owner's association, private materials or
+		// authority; it runs a plain round on their own conversation, whose
+		// evidence comes from their own associations or explicit reference.
 	}
 	if conv.IssueID != "" {
 		if !e.discussionEnabled(conv.Kind) {
