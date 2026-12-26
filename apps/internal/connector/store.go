@@ -91,13 +91,18 @@ type conversation struct {
 	DoneMarked string `json:"done_marked,omitempty"`
 	// Runtime-only progress attempt bookkeeping (never persisted): progLast
 	// is the last attempted summary, progShown the last summary the card
-	// actually rendered, progAt the last attempt time. Together they drive
-	// the identical-summary skip and the 30s same-stage throttle; a failed
-	// attempt never updates progShown, so the next tick always sees the
-	// difference and recovers in place.
-	progLast  protocol.ProgressSummary `json:"-"`
-	progShown protocol.ProgressSummary `json:"-"`
-	progAt    time.Time                `json:"-"`
+	// actually rendered (a confirmed send or patch), progAt the last attempt
+	// time. Together they drive the identical-summary skip and the 30s
+	// same-stage throttle; a failed attempt never updates progShown, so the
+	// next tick always sees the difference and recovers in place.
+	// progUncertain marks an unconfirmed patch outcome (fsOutcomeUnknown):
+	// Feishu may have applied the attempted summary while progShown still
+	// names the older one, so progShown cannot vouch for the card until one
+	// patch confirms again.
+	progLast      protocol.ProgressSummary `json:"-"`
+	progShown     protocol.ProgressSummary `json:"-"`
+	progAt        time.Time                `json:"-"`
+	progUncertain bool                     `json:"-"`
 	// ActionCardID is the Feishu message id of the newest pending
 	// human-action card (needs_input / paused / approval) delivered to this
 	// topic's /actions send. It is recorded only after the provider echoed

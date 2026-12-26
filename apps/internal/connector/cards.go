@@ -788,7 +788,14 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 		}
 		report(auditAccepted, "", done)
 		if shared {
-			h.sharedNotice(b, eventID, "#"+b.Issue+" "+done, "正文已按提案更新，请在原话题查看后续进展。")
+			// The receipt must match the read-back truth per action: only an
+			// adoption updates the body; a rejection leaves it unchanged, so
+			// its receipt never claims the update.
+			body := "正文已按提案更新，请在原话题查看后续进展。"
+			if b.Action == "reject_body" {
+				body = "正文保持不变，请在原话题查看后续进展。"
+			}
+			h.sharedNotice(b, eventID, "#"+b.Issue+" "+done, body)
 			return
 		}
 		h.updateCard(b, msgID, eventID, cardResult{title: "#" + b.Issue + " " + done, body: "请在原话题查看后续进展。", color: "green"})

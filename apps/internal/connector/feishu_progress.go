@@ -73,15 +73,32 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	// that must re-render at once, never be swallowed by the same-stage
 	// pulse window while other todos coexist.
 	last, shown, at := c.progLast, c.progShown, c.progAt
+	uncertain := c.progUncertain
 	now := h.eng.st.now()
 	keyShown := s.Stage == shown.Stage && s.NeedsAction == shown.NeedsAction &&
 		s.Terminal == shown.Terminal && protocol.EqualProposal(s.Proposal, shown.Proposal)
-	if s.Equal(shown) || (now.Sub(at) < fsProgressThrottle && (s.Equal(last) || keyShown)) {
+	// An unconfirmed patch outcome (fsOutcomeUnknown) leaves the card's real
+	// content unknown: Feishu may have applied the attempted summary while
+	// progShown still names the older one, so neither progShown nor the
+	// same-stage key derived from it can vouch for the card. While uncertain,
+	// only an identical re-attempt inside the throttle window is skipped —
+	// bounded, content-identical, never a new business decision and never a
+	// replacement card — and every other authoritative tick re-renders in
+	// place, so the latest authoritative summary converges onto the card
+	// even when it equals the stale progShown (a proposal ended through
+	// another entry while the card may still carry its buttons), and even
+	// when the summary changes again within 30s of the lost attempt (the
+	// old attempt must not block the new proposal from rendering).
+	if uncertain && s.Equal(last) && now.Sub(at) < fsProgressThrottle {
+		h.eng.mu.Unlock()
+		return
+	}
+	if !uncertain && (s.Equal(shown) || (now.Sub(at) < fsProgressThrottle && (s.Equal(last) || keyShown))) {
 		// The card already shows this content, this exact content was just
 		// attempted, or it is a same-stage pulse inside the throttle window:
-		// nothing to render. A failed patch never updates progShown, so the
-		// next tick still sees the difference and recovers the card in place
-		// after the throttle spacing.
+		// nothing to render. A definitely failed patch never updates
+		// progShown, so the next tick still sees the difference and recovers
+		// the card in place after the throttle spacing.
 		h.eng.mu.Unlock()
 		return
 	}
@@ -153,11 +170,15 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		f.Reason = errMessage(err, h.secrets)
 		h.finishAttempt(att, f)
 		h.logf("intake: feishu 进展卡片更新未确认: %s", errMessage(err, h.secrets))
-		// The failed summary is never recorded as rendered: progLast keeps
-		// the last content the card actually shows, so the next authoritative
-		// tick — even with the identical summary — still sees a difference
-		// and recovers the card in place after the throttle spacing.
-		h.markProgressAttempt(cid, s, now)
+		// A definite failure keeps the card content: progShown stays the last
+		// rendered summary, so the next authoritative tick — even with the
+		// identical summary — still sees a difference and recovers the card
+		// in place after the throttle spacing. An unconfirmed outcome may
+		// instead have applied the attempt on the provider: progUncertain
+		// then suspends the identical-summary skip until one patch confirms
+		// again, so the latest authoritative summary always corrects the
+		// card in place.
+		h.markProgressAttempt(cid, s, now, fsOutcomeUnknown(err))
 		return
 	}
 	h.finishAttempt(att, f)
@@ -166,22 +187,25 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 
 // markProgress records one successfully rendered summary: progLast and
 // progShown then drive the identical-summary skip, progAt the throttle
-// spacing.
+// spacing, and a confirmed render ends any earlier uncertainty.
 func (h *feishuHub) markProgress(convID string, s protocol.ProgressSummary, at time.Time) {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
 	if c := h.eng.st.st.Convs[convID]; c != nil {
 		c.progLast, c.progShown, c.progAt = copyProgress(s), copyProgress(s), at
+		c.progUncertain = false
 	}
 }
 
 // markProgressAttempt records a failed attempt's time and content without
-// touching the rendered summary.
-func (h *feishuHub) markProgressAttempt(convID string, s protocol.ProgressSummary, at time.Time) {
+// touching the rendered summary; an unconfirmed outcome additionally sets
+// progUncertain, because the provider may have applied the attempt.
+func (h *feishuHub) markProgressAttempt(convID string, s protocol.ProgressSummary, at time.Time, unknown bool) {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
 	if c := h.eng.st.st.Convs[convID]; c != nil {
 		c.progLast, c.progAt = copyProgress(s), at
+		c.progUncertain = unknown
 	}
 }
 
