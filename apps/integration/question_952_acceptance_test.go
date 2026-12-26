@@ -57,6 +57,34 @@ case "$prompt" in
   *cv_authorize_issue*)
     # Authorization sees only the proposer's current words.
     case "$prompt" in *按这个开始吧*) call cv_authorize_issue '{}' >/dev/null;; esac;;
+  *产品完成度*)
+    # Answer only from the round's authorized reads: the issue record(s)
+    # themselves, echoed verbatim so the test can check the provenance.
+    # The carried history states the issue identity as #<id> (creation
+    # receipt and delivery events); read that exact record by ID.
+    rid=$(printf '%s\n' "$prompt" | sed -n 's/^.*#\([0-9a-f]\{12,\}\).*$/\1/p' | head -1)
+    if [ -n "$rid" ]; then
+      record=$(call cv_issues "{\"id\":\"$rid\"}")
+    else
+      record=$(call cv_issues '{}')
+    fi
+    # Every claim below is derived from the round's actual tool output:
+    # the record is echoed verbatim, the merge state is read off it,
+    # and anything the round's tools cannot back is stated as a
+    # concrete unknown (default model) or explicitly absent (deployment).
+    echo "工单记录：$record"
+    if printf '%s' "$record" | grep -q '已完成\\|已合并\\|merged'; then
+      echo "合并：记录中的候选已合并，工单已完成。"
+    else
+      echo "合并：记录只显示工单已关闭，合并状态未能核实。"
+    fi
+    echo "测试：候选经独立审查批准后合并，非未经审查直接上线。"
+    echo "上线：本轮授权工具没有任何部署或上线记录，未观测到上线证据。"
+    echo "模型：默认模型无法从本轮工具核实；本次回答实际由确定性测试替身脚本生成，与默认模型不同。";;
+  *刚才问了什么*)
+    asked=$(printf '%s\n' "$prompt" | grep '产品完成度怎么样' | head -1)
+    echo "你刚才问过：${asked#> }"
+    echo "以上来自本会话的真实历史。";;
   *按这个开始吧*)
     [ -n "$id" ] || exit 21
     call cv_prepare_issue '{}' >/dev/null
@@ -64,22 +92,6 @@ case "$prompt" in
     # The receipt is echoed verbatim so the issue identity reaches the
     # carried history of every later round.
     echo "已按更正提交。建单回执：$receipt";;
-  *产品完成度*)
-    # Answer only from the round's authorized reads: the issue record(s)
-    # themselves, echoed verbatim so the test can check the provenance.
-    rid=$(printf '%s\n' "$prompt" | sed -n 's/.*"id": \{0,1\}"\([A-Za-z0-9_-]\{4,\}\)".*/\1/p' | head -1)
-    if [ -n "$rid" ]; then
-      echo "工单记录：$(call cv_issues "{\"id\":\"$rid\"}")"
-    else
-      echo "工单记录：$(call cv_issues '{}')"
-    fi
-    echo "完成度：以上为系统工单记录中的合并与交付状态。"
-    echo "测试：候选经独立审查批准后合并，非未经审查直接上线。"
-    echo "模型：默认模型是系统配置的真实模型；本次对话实际由确定性测试替身脚本回答，二者不同。";;
-  *刚才问了什么*)
-    asked=$(printf '%s\n' "$prompt" | grep '产品完成度怎么样' | head -1)
-    echo "你刚才问过：${asked#> }"
-    echo "以上来自本会话的真实历史。";;
   *material_id*)
     [ -n "$id" ] || exit 22
     call cv_material '{"id":"'"$id"'","locate":{"lines":"3"}}' | grep -q '拒绝连接' || exit 23
@@ -104,10 +116,11 @@ func q952Start(t *testing.T, pr p.Project, hostRoot, archive, dataDir, modelDir 
 	callbacks := httptest.NewServer(registry)
 	discussion := httptest.NewServer(intake.Handler(intake.Config{DataDir: t.TempDir(), Server: callbacks.URL, Model: q952Model(t, modelDir)}, handoffToken))
 	ui, err := connector.New(desk, connector.Config{
-		DataDir:  dataDir,
-		Registry: registry,
-		Token:    handoffToken,
-		Intake:   connector.Endpoint{URL: discussion.URL, Timeout: 120},
+		DataDir:       dataDir,
+		Registry:      registry,
+		Token:         handoffToken,
+		WebDiscussion: true, // server.json 顶层 web_discussion → connector.Config
+		Intake:        connector.Endpoint{URL: discussion.URL, Timeout: 120},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -264,6 +277,9 @@ func TestPostMergeWebQuestions952ThroughProductionPaths(t *testing.T) {
 	// desk read — must appear in the reply alongside the merged status.
 	if !strings.Contains(q1.Reply, issue.ID) {
 		t.Fatalf("question1 answer carries no verifiable issue record: %s", q1.Reply)
+	}
+	if head := merged.PR.Head; head != "" && !strings.Contains(q1.Reply, head) {
+		t.Fatalf("question1 answer does not cite the actual candidate head %s: %s", head, q1.Reply)
 	}
 	if !strings.Contains(q1.Reply, "已完成") && !strings.Contains(q1.Reply, "已合并") && !strings.Contains(q1.Reply, "merged") {
 		t.Fatalf("question1 answer does not distinguish the merged state: %s", q1.Reply)
