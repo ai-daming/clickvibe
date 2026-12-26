@@ -167,6 +167,44 @@ const (
 	maxBodyRunes   = 64000
 )
 
+// TriggerKind names the current event that opened one round. The values
+// are part of the shared transport contract between Connector and Intake.
+const (
+	// TriggerMessage is an ordinary triggering user message: the message it
+	// identifies is the user's current utterance for this round.
+	TriggerMessage = "message"
+	// TriggerStart is an explicit authorized「开始开发」operation event. No
+	// message in the request is the user's current speech; the last message
+	// may be an assistant reply or an older user message and must never be
+	// treated as a fresh requirement.
+	TriggerStart = "start"
+)
+
+// Trigger is the explicit identity of the current event that opened one
+// round (issue #949). Without it, Intake inferred the event from the shape
+// of the request and mistook the last conversation message for the user's
+// current utterance — including on a Start round, where the last message
+// can be the assistant's own suggestion.
+type Trigger struct {
+	// Kind is one of TriggerMessage or TriggerStart.
+	Kind string `json:"kind,omitempty"`
+	// MessageID is the Message.ID of the triggering user message when Kind
+	// is TriggerMessage; empty for TriggerStart. Older messages may have no
+	// ID, in which case the last user message remains the current utterance.
+	MessageID string `json:"message_id,omitempty"`
+}
+
+// valid reports whether an explicit Trigger names a known current event.
+func (t Trigger) valid() bool {
+	switch t.Kind {
+	case TriggerMessage:
+		return true
+	case TriggerStart:
+		return t.MessageID == ""
+	}
+	return false
+}
+
 type Request struct {
 	Scope string
 	// IntakeScope is the stable private visibility identity of this
@@ -192,12 +230,42 @@ type Request struct {
 	// proposer on the current round; it replaces the natural-language
 	// authorization re-check for this one create request.
 	Start bool `json:"start,omitempty"`
+	// Trigger is the explicit current-event identity of this round. A zero
+	// Trigger keeps the legacy inference for requests that predate the field:
+	// Start marks a start operation, any other request is a user message.
+	// New senders set it explicitly and read the resolved identity from
+	// Event instead of re-deriving it.
+	Trigger Trigger `json:"trigger,omitempty"`
 	// ClientRef is a connector-generated opaque correlation token for this
 	// round, carried unchanged with the request (including the NDJSON
 	// negotiated one) so the caller can match results to its own rounds.
 	ClientRef string `json:"client_ref,omitempty"`
 	Ack       []string
 }
+
+// Event resolves the current-event identity of this round. An explicit
+// Trigger wins; a zero Trigger falls back to the legacy Start flag so old
+// callers keep their behaviour unchanged.
+func (q Request) Event() string {
+	if q.Trigger.valid() {
+		return q.Trigger.Kind
+	}
+	if q.Start {
+		return TriggerStart
+	}
+	return TriggerMessage
+}
+
+// TriggerMessageID is the Message.ID of the triggering user message for a
+// TriggerMessage round; empty for a start round or an unidentified legacy
+// message.
+func (q Request) TriggerMessageID() string {
+	if q.Event() == TriggerMessage {
+		return q.Trigger.MessageID
+	}
+	return ""
+}
+
 type Response struct {
 	Question string
 	Draft    *Draft

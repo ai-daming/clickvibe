@@ -111,12 +111,21 @@ func (c *Client) ArchiveAttachment(ctx context.Context, key string, meta p.Intak
 }
 
 // ArchiveRecords reads back this conversation's private archive records via
-// the persisted archive token. It is useful to the Intake process when
-// verifying a handoff; normal discussion rounds never depend on it.
-func (c *Client) ArchiveRecords(ctx context.Context, kind string, limit int, after string) ([]p.IntakeRecord, error) {
+// the persisted archive token, narrowed by one record kind and, when
+// fromSeq > 0, bounded to the current turn (#949): only records with
+// Seq >= fromSeq come back, so a round reads the history and evidence of
+// its own turn (the triggering dialog.Request ArchiveSeq base) without
+// pulling earlier turns. limit and after page through the turn; the Server
+// caps the page size, so callers treat a full page as "maybe more". It is
+// useful to the Intake process when verifying a handoff or recovering
+// cross-turn context; normal discussion rounds never depend on it.
+func (c *Client) ArchiveRecords(ctx context.Context, kind string, fromSeq int64, limit int, after string) ([]p.IntakeRecord, error) {
 	q := url.Values{}
 	if kind != "" {
 		q.Set("kind", kind)
+	}
+	if fromSeq > 0 {
+		q.Set("from_seq", fmt.Sprintf("%d", fromSeq))
 	}
 	if limit > 0 {
 		q.Set("limit", fmt.Sprintf("%d", limit))

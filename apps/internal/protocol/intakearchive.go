@@ -253,14 +253,18 @@ type IntakeAttachmentStore interface {
 // IntakeArchiveFilter selects archived facts of exactly one conversation
 // scope; every identity field must match, there is no cross-conversation
 // or cross-project query by design. Kind narrows to one record kind;
-// After is an opaque cursor (a record Key) excluding itself; Limit bounds
-// the page. Readers sort by Seq then Key, oldest first.
+// FromSeq is a turn bound (#949): only records with Seq >= FromSeq are
+// returned, so a round can read back the history and evidence scoped to
+// its own turn (the triggering ArchiveSeq base) without pulling earlier
+// turns. After is an opaque cursor (a record Key) excluding itself; Limit
+// bounds the page. Readers sort by Seq then Key, oldest first.
 type IntakeArchiveFilter struct {
-	Scope IntakeScope `json:"scope"`
-	Kind  string      `json:"kind,omitempty"`
-	Key   string      `json:"key,omitempty"` // exact record key within the same scope
-	Limit int         `json:"limit,omitempty"`
-	After string      `json:"after,omitempty"`
+	Scope   IntakeScope `json:"scope"`
+	Kind    string      `json:"kind,omitempty"`
+	Key     string      `json:"key,omitempty"` // exact record key within the same scope
+	Limit   int         `json:"limit,omitempty"`
+	After   string      `json:"after,omitempty"`
+	FromSeq int64       `json:"from_seq,omitempty"`
 }
 
 // IntakeArchiveReader is the additive read capability over archived
@@ -412,7 +416,7 @@ func (f IntakeArchiveFilter) Validate() error {
 	if err := f.Scope.Valid(); err != nil {
 		return err
 	}
-	if f.Limit < 0 {
+	if f.Limit < 0 || f.FromSeq < 0 {
 		return ErrIntakeScope
 	}
 	if f.Kind != "" && !validIntakeKind(f.Kind) {
