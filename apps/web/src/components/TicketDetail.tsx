@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import { ArrowLeft, X } from 'lucide-react'
 import { apiGet } from '../api/client'
 import type { ConvView, Item, LogEventView, Message, TicketRecordRef } from '../api/types'
 import { chatIssueStatus, currentQuestion, itemWaitId } from './chatIssueState'
+import AttachmentEditor, { type AttachmentSet } from './AttachmentEditor'
 import { safeHttpUrl, safePRUrl } from '../lib/url'
 import { TicketNote } from './team/TicketNote'
 import { TodoReply } from './team/TodoReply'
@@ -40,13 +41,17 @@ interface Props {
    *  with draft and position intact. Absent for a source-less ticket. */
   conversationId?: string
   onClose: () => void
+  /** Every successful discussion read of this detail (initial load and
+   *  note-triggered re-reads alike) hands the SAME read result to the host,
+   *  so the workspace can merge approval evidence without a second fetch. */
+  onDiscussionRead?: (read: DiscussionRead) => void
   /** Hand a removable quote to the host. target 'original' returns to
    *  the source conversation; 'new' brings it into a new requirements
    *  conversation. */
   onAsk: (quote: TicketQuote, target: 'original' | 'new') => void
 }
 
-interface DiscussionRead {
+export interface DiscussionRead {
   item?: Item
   messages: Message[]
 }
@@ -106,13 +111,34 @@ export function groupBySession(events: LogEventView[]): { session: string; label
   return groups
 }
 
-export default function TicketDetail({ project, issue, conversationId, onClose, onAsk }: Props) {
+import { readNoteState, updateNoteState } from './team/noteDrafts'
+
+export default function TicketDetail({ project, issue, conversationId, onClose, onAsk, onDiscussionRead }: Props) {
   const [discussion, setDiscussion] = useState<DiscussionRead | null>(null)
   const [logs, setLogs] = useState<LogsRead | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loaded, setLoaded] = useState(false)
   const [quote, setQuote] = useState<TicketQuote | null>(null)
+  // #953: the note's own explicitly chosen materials, edited separately
+  // from any conversation composer draft. Only these are ever sent; a
+  // failed send keeps them for the retry, and the pinned retry intent
+  // never picks up edits made after the send. Kept per ticket in the
+  // browser-tab store: closing the detail or switching tickets keeps the
+  // unsent materials, and returning to the same ticket restores them.
+  const [noteAtts, setNoteAtts] = useState<AttachmentSet>(() => {
+    const kept = readNoteState(project, issue)
+    return { files: kept.files, refs: kept.refs }
+  })
+  useEffect(() => {
+    updateNoteState(project, issue, (current) => ({ ...current, files: noteAtts.files, refs: noteAtts.refs }))
+  }, [project, issue, noteAtts])
+  const [noteError, setNoteError] = useState('')
   const gen = useRef(0)
+  // The host callback is kept in a ref: its identity may change on every
+  // parent render (e.g. an inline arrow in the Workspace), but it must
+  // never re-issue the refresh or reset the detail — only project/issue do.
+  const onDiscussionReadRef = useRef(onDiscussionRead)
+  onDiscussionReadRef.current = onDiscussionRead
   useEffect(() => () => { gen.current++ }, [])
 
   const refresh = useCallback(async () => {
@@ -127,18 +153,29 @@ export default function TicketDetail({ project, issue, conversationId, onClose, 
     ])
     if (mine !== gen.current) return
     let failed: string | null = null
-    if (discussionResult.status === 'fulfilled') setDiscussion(discussionResult.value)
+    if (discussionResult.status === 'fulfilled') {
+      setDiscussion(discussionResult.value)
+      // The host merges its approval/detail evidence from this same read;
+      // it never needs a second discussion fetch for what is shown here.
+      onDiscussionReadRef.current?.(discussionResult.value)
+    }
     else failed = discussionResult.reason instanceof Error ? discussionResult.reason.message : String(discussionResult.reason)
     if (logsResult.status === 'fulfilled') setLogs(logsResult.value)
     else if (!failed) failed = logsResult.reason instanceof Error ? logsResult.reason.message : String(logsResult.reason)
     setError(failed ? `${scope}：${failed}` : null)
     setLoaded(true)
+    // Only the target re-issues the refresh; the host callback rides the
+    // ref above so an unstable callback identity cannot loop the reads.
   }, [project, issue])
 
   useEffect(() => {
     setDiscussion(null)
     setLogs(null)
     setQuote(null)
+    // noteAtts is intentionally not cleared here: it hydrates from the
+    // per-ticket store on mount and is re-keyed by the host, so a
+    // project/issue change remounts with that ticket's own kept materials.
+    setNoteError('')
     setError(null)
     setLoaded(false)
     void refresh()
@@ -183,6 +220,10 @@ export default function TicketDetail({ project, issue, conversationId, onClose, 
           pickQuote={pickQuote}
           quote={quote}
           setQuote={setQuote}
+          noteAtts={noteAtts}
+          setNoteAtts={setNoteAtts}
+          noteError={noteError}
+          setNoteError={setNoteError}
           discussion={discussion}
           logs={logs}
           error={error}
@@ -203,6 +244,10 @@ function DetailBody({
   pickQuote,
   quote,
   setQuote,
+  noteAtts,
+  setNoteAtts,
+  noteError,
+  setNoteError,
   discussion,
   logs,
   error,
@@ -212,6 +257,10 @@ function DetailBody({
   pickQuote: (ref: TicketRecordRef, label: string) => void
   quote: TicketQuote | null
   setQuote: (quote: TicketQuote | null) => void
+  noteAtts: AttachmentSet
+  setNoteAtts: Dispatch<SetStateAction<AttachmentSet>>
+  noteError: string
+  setNoteError: (message: string) => void
   discussion: DiscussionRead | null
   logs: LogsRead | null
   error: string | null
@@ -226,7 +275,15 @@ function DetailBody({
   const leadQuestions = (discussion?.messages ?? []).filter(
     (message) => message.role === 'lead' && (message.question_id || message.options?.length),
   )
-  const comments = (discussion?.messages ?? []).filter((message) => message.role === 'user' || message.role === 'server')
+  // #953: the note thread reads back into the detail — a plain Lead reply
+  // (no question identity) lands in the comments next to the user's notes;
+  // questions keep their own section.
+  const comments = (discussion?.messages ?? []).filter(
+    (message) =>
+      message.role === 'user' ||
+      message.role === 'server' ||
+      (message.role === 'lead' && !message.question_id && !(message.options && message.options.length > 0)),
+  )
   const groups = groupBySession(logs?.events ?? [])
 
   return (
@@ -387,11 +444,39 @@ function DetailBody({
               )}
             </section>
 
-            <TicketNote
-              target={{ project, issue, conversationId }}
-              waitId={item ? itemWaitId(item) : undefined}
-              scopeLabel="工单留言 · 只写入该工单评论，需求助手输入不受影响"
-            />
+            <div className="space-y-2">
+              <AttachmentEditor value={noteAtts} onChange={setNoteAtts} onError={setNoteError} />
+              {noteError && <p role="alert" className="text-xs text-danger">{noteError}</p>}
+              <TicketNote
+                target={{ project, issue, conversationId }}
+                waitId={item ? itemWaitId(item) : undefined}
+                scopeLabel="工单留言 · 只发送上方指定材料，写入该工单评论；需求助手输入不受影响"
+                files={noteAtts.files.map((file) => file.file)}
+                refs={noteAtts.refs}
+                // #953: a delivered note re-reads the DETAIL's own reads
+                // (discussion + logs) so the note and the Lead's follow-up
+                // replies show up here. A failed or stale refresh keeps the
+                // confirmed facts — refresh never clears what was already
+                // shown, and the generation guard discards out-of-scope
+                // reads. This is the detail's refresh, never the original
+                // conversation's. The confirmed send consumes exactly the
+                // materials that went out; a failed or unknown outcome keeps
+                // everything, and the read-only recheck consumes nothing.
+                onSent={(sent) => {
+                  if (sent) {
+                    // Filter from the LATEST state, not the snapshot the
+                    // send captured: the editor stays enabled while the
+                    // POST is in flight, so a material chosen during the
+                    // wait must survive the consumption.
+                    setNoteAtts((current) => ({
+                      files: current.files.filter((pending) => !sent.files.includes(pending.file)),
+                      refs: current.refs.filter((ref) => !sent.refs.some((sentRef) => sentRef.name === ref.name && sentRef.ref === ref.ref)),
+                    }))
+                  }
+                  void refresh()
+                }}
+              />
+            </div>
 
             {quote && (
               <div className="rounded-xl bg-accentSoft p-3 ring-1 ring-line" data-testid="ticket-detail-quote">

@@ -155,27 +155,31 @@ describe('Workspace focus entry point', () => {
     expect(onConsumed).toHaveBeenCalled()
   })
 
-  it('sends from a conversation-less issue by project+issue and refreshes its discussion', async () => {
+  it('opens the standalone detail for a conversation-less issue and sends the explicit note by project+issue', async () => {
     const user = userEvent.setup()
     const messages = [{ at: '2025-01-01T01:00:00Z', role: 'lead', text: 'Lead 提问' }]
-    let talkBody: Record<string, unknown> | null = null
+    const posts: Array<Record<string, unknown>> = []
     vi.stubGlobal(
       'fetch',
       vi.fn(async (path: string, init?: RequestInit) => {
         if (path === '/api/projects') return jsonResponse(projectsResponse())
         if (path === '/api/conversations') return jsonResponse({ conversations: [] })
-        if (path === '/api/items') return jsonResponse({ items: [] })
+        if (path === '/api/items') return jsonResponse({ items: [makeItem({ issue: { id: '99', title: '历史工单', body: '' }, status: 'running' })] })
         if (path.startsWith('/api/issues/discussion?project=demo&issue=99')) {
+          // Source-less snapshot: the direct entry is the standalone detail.
           return jsonResponse({
-            id: '',
             project: 'demo',
             issue_id: '99',
             messages,
             item: makeItem({ issue: { id: '99', title: '历史工单', body: '' }, status: 'running' }),
           })
         }
+        if (path.startsWith('/api/logs?')) return jsonResponse({ events: [] })
+        if (path.startsWith('/api/logs/collaboration')) {
+          return jsonResponse({ project: 'demo', issue: '99', members: [], review: { rounds: [], ready: false } })
+        }
         if (path === '/api/conversations/talk') {
-          talkBody = JSON.parse(String(init?.body)) as Record<string, unknown>
+          posts.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
           messages.push({ at: '2025-01-01T02:00:00Z', role: 'user', text: '请补充验收标准' })
           return jsonResponse({ conversation_id: 'dev-1', reply: '' })
         }
@@ -183,12 +187,14 @@ describe('Workspace focus entry point', () => {
       }),
     )
     render(<Workspace focusIssue={focus('99')} />)
-    await user.type(await screen.findByLabelText('需求讨论输入框'), '请补充验收标准')
-    await user.click(screen.getByRole('button', { name: '发送' }))
+    expect(await screen.findByTestId('ticket-detail')).toBeInTheDocument()
+    await user.type(screen.getByLabelText('留言内容'), '请补充验收标准')
+    await user.click(screen.getByRole('button', { name: '发送留言' }))
 
-    expect(await screen.findByText('请补充验收标准')).toBeInTheDocument()
-    expect(talkBody).toMatchObject({ project: 'demo', issue: '99', text: '请补充验收标准' })
-    expect(talkBody).not.toHaveProperty('conversation_id')
+    expect(await screen.findByTestId('ticket-detail-comments')).toHaveTextContent('请补充验收标准')
+    expect(posts).toHaveLength(1)
+    expect(posts[0]).toMatchObject({ project: 'demo', issue: '99', text: '请补充验收标准' })
+    expect(posts[0]).not.toHaveProperty('conversation_id')
   })
 
   it('shows a redacted error when the focused issue discussion fails', async () => {

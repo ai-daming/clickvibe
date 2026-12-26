@@ -1,27 +1,27 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
-import userEvent from '@testing-library/user-event'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useCallback, useState } from 'react'
 import Workspace from './components/Workspace'
 import type { FocusIssue } from './components/ops/contracts'
-import { resetPendingWritesForTest } from './components/intakeOperation'
 import { jsonResponse, makeItem, projectsResponse } from './test/helpers'
 
-// Regression test for the round-12 review finding: the ops jump into a
-// conversation-less development dialog (openIssueDiscussion) must record the
-// target in selectedIdRef/displayedIdRef, like openConv does. Otherwise, once
-// the real App consumes focusIssue, refreshSelected's guard drops the
-// re-read: the just-sent comment never appears, and onConflict /
-// onApprovalError notices are silently dropped.
+// Regression test for the round-12 review finding, updated for #953: the
+// ops jump into a conversation-less ticket (focusIssue) opens the standalone
+// ticket detail, and after the jump is consumed an explicit TicketNote send
+// must still be followed by a re-read of the detail's own reads — otherwise
+// the delivered note and the Lead's reply never appear in the detail.
 //
 // AppLike reproduces the real App's contract: focusIssue is stateful and is
 // cleared once the jump is consumed.
 
+beforeEach(() => vi.useFakeTimers())
 afterEach(() => {
+  cleanup()
+  vi.useRealTimers()
   vi.unstubAllGlobals()
-  localStorage.clear()
-  resetPendingWritesForTest()
 })
+
+const advance = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms))
 
 function AppLike({ initial }: { initial: FocusIssue }) {
   const [focusIssue, setFocusIssue] = useState<FocusIssue | null>(initial)
@@ -30,27 +30,35 @@ function AppLike({ initial }: { initial: FocusIssue }) {
 }
 
 describe('issueTarget refresh after focus consumed', () => {
-  it('re-reads the discussion after sending once the focus is consumed', async () => {
-    const user = userEvent.setup()
-    const messages = [{ at: '2025-01-01T01:00:00Z', role: 'lead', text: 'Lead 提问' }]
+  it('re-reads the ticket detail after the note is sent once the focus is consumed', async () => {
+    const messages = [{ at: '2025-01-01T01:00:00Z', role: 'lead', text: 'Lead 提问' }] as Array<{ at: string; role: string; text: string }>
+    const posts: Array<Record<string, unknown>> = []
     const discussionCalls: number[] = []
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (path: string) => {
+      vi.fn(async (path: string, init?: RequestInit) => {
         if (path === '/api/projects') return jsonResponse(projectsResponse())
         if (path === '/api/conversations') return jsonResponse({ conversations: [] })
-        if (path === '/api/items?project=demo') return jsonResponse({ items: [] })
+        if (path === '/api/items?project=demo' || path === '/api/items') {
+          return jsonResponse({ items: [makeItem({ issue: { id: '99', title: '历史工单', body: '' }, status: 'running' })] })
+        }
         if (path.startsWith('/api/issues/discussion?project=demo&issue=99')) {
           discussionCalls.push(Date.now())
+          // Source-less snapshot: no backing conversation id, so the real
+          // direct entry is the standalone ticket detail.
           return jsonResponse({
-            id: '',
             project: 'demo',
             issue_id: '99',
             messages,
             item: makeItem({ issue: { id: '99', title: '历史工单', body: '' }, status: 'running' }),
           })
         }
+        if (path.startsWith('/api/logs?')) return jsonResponse({ events: [] })
+        if (path.startsWith('/api/logs/collaboration')) {
+          return jsonResponse({ project: 'demo', issue: '99', members: [], review: { rounds: [], ready: false } })
+        }
         if (path === '/api/conversations/talk') {
+          posts.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
           messages.push({ at: '2025-01-01T02:00:00Z', role: 'user', text: '请补充验收标准' })
           return jsonResponse({ conversation_id: 'dev-1', reply: '' })
         }
@@ -58,12 +66,24 @@ describe('issueTarget refresh after focus consumed', () => {
       }),
     )
     render(<AppLike initial={{ project: 'demo', issue: '99', nonce: 1 }} />)
-    await user.type(await screen.findByLabelText('需求讨论输入框'), '请补充验收标准')
-    const before = discussionCalls.length
-    await user.click(screen.getByRole('button', { name: '发送' }))
+    await advance()
+    // The real direct-entry behavior for a source-less ticket: the
+    // standalone detail, not a talk composer.
+    expect(screen.getByTestId('ticket-detail')).toBeInTheDocument()
+    expect(screen.getByTestId('ticket-detail-title')).toHaveTextContent('demo #99')
 
-    // The just-sent comment only appears if the discussion is re-read.
-    expect(await screen.findByText('请补充验收标准', {}, { timeout: 2000 })).toBeInTheDocument()
+    // The explicit note goes out on the issue-comment branch...
+    fireEvent.change(screen.getByLabelText('留言内容'), { target: { value: '请补充验收标准' } })
+    const before = discussionCalls.length
+    fireEvent.click(screen.getByRole('button', { name: '发送留言' }))
+    await advance()
+    expect(screen.getByTestId('ticket-detail-comments')).toHaveTextContent('请补充验收标准')
+
+    // ...and only appears because the detail re-read after the send —
+    // the regression point: consuming the focus must not drop the read.
     expect(discussionCalls.length).toBeGreaterThan(before)
+    expect(posts).toHaveLength(1)
+    expect(posts[0]).toMatchObject({ project: 'demo', issue: '99', text: '请补充验收标准' })
+    expect(posts[0]).not.toHaveProperty('conversation_id')
   })
 })

@@ -3,6 +3,7 @@ import { ApiError, apiTalk } from '../../api/client'
 import type { Attachment } from '../../api/types'
 import { newClientRef, validateAttachments } from '../../lib/attachments'
 import { conflictMessage, outcomeUnknown } from '../../lib/writeintent'
+import { type NoteIntent, readNoteState, updateNoteState, useNoteState } from './noteDrafts'
 
 // #953: one separately edited note to one ticket, shareable by the ticket
 // detail and the original conversation (hand-off). The write keeps the
@@ -35,43 +36,33 @@ export interface TicketNoteProps {
   refs?: Attachment[]
   disabled?: boolean
   onConflict?: (message: string) => void
-  onSent?: () => void
+  /** Called once the send is confirmed with exactly the materials that
+   *  went out; the host consumes only those. The read-only recheck calls
+   *  it with no argument — nothing is consumed by a read. */
+  onSent?: (sent?: { files: File[]; refs: Attachment[] }) => void
 }
 
 export function TicketNote({ target, waitId, scopeLabel, files = [], refs = [], disabled, onConflict, onSent }: TicketNoteProps) {
-  const [text, setText] = useState('')
-  // One send = one identity, pinned at send time: request id, text, target
-  // (project/issue), the wait expectation, and exactly the materials the
-  // user named for that send. A retry reconciles the pinned intent — it
-  // never picks up attachments edited afterwards or the host's current
-  // poll wait, so an expired authorization is a definite Server refusal
-  // and the note can never silently carry new materials or bind to a new
-  // wait. Edited text is a new intent, and the previous unresolved
-  // identity is surfaced before it is replaced.
-  const intent = useRef<{
-    requestId: string
-    text: string
-    project: string
-    issue: string
-    waitId?: string
-    files: File[]
-    refs: Attachment[]
-  } | null>(null)
+  // Unsent text, the pinned identity and the unknown-outcome state live in
+  // the per-ticket browser-tab store: closing the detail or switching
+  // tickets keeps this note's draft and request identity, and returning to
+  // the same ticket restores exactly what was left (A→B→A never crosses).
+  const note = useNoteState(target.project, target.issue)
+  const intent = useRef<NoteIntent | null>(note.intent)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [unknown, setUnknown] = useState(false)
   const key = `${target.project}\u0000${target.issue}`
 
   useEffect(() => {
-    // Switching target re-issues the authorization: the kept identity
-    // belongs to the previous ticket. The draft text stays.
-    intent.current = null
+    // A target change adopts the new ticket's own identity from the store;
+    // the previous ticket's kept intent stays under its own key.
+    intent.current = readNoteState(target.project, target.issue).intent
     setError('')
-    setUnknown(false)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key])
 
   async function send() {
-    const trimmed = text.trim()
+    const trimmed = note.text.trim()
     if (!trimmed || busy || disabled || !target.issue.trim()) return
     const pinned = intent.current
     const sameIntent = pinned?.text === trimmed
@@ -93,6 +84,7 @@ export function TicketNote({ target, waitId, scopeLabel, files = [], refs = [], 
     const hasWait = sameIntent && pinned ? typeof pinned.waitId === 'string' : typeof waitId === 'string'
     const sendWaitId = sameIntent && pinned ? pinned.waitId : waitId
     intent.current = { requestId, text: trimmed, project: sendProject, issue: sendIssue, waitId: sendWaitId, files: sendFiles, refs: sendRefs }
+    updateNoteState(target.project, target.issue, (current) => ({ ...current, intent: intent.current, unknown: false }))
     try {
       await apiTalk(
         {
@@ -109,22 +101,26 @@ export function TicketNote({ target, waitId, scopeLabel, files = [], refs = [], 
         sendFiles,
       )
       intent.current = null
-      setText('')
-      setUnknown(false)
-      onSent?.()
+      updateNoteState(target.project, target.issue, (current) => ({ ...current, text: '', intent: null, unknown: false }))
+      // Confirmed: the host consumes exactly what this send carried, so
+      // the next note never re-attaches an already-delivered material.
+      onSent?.({ files: sendFiles, refs: sendRefs })
     } catch (err) {
       const conflict = conflictMessage(err)
       if (conflict) {
         intent.current = null
-        setUnknown(false)
+        updateNoteState(target.project, target.issue, (current) => ({ ...current, intent: null, unknown: false }))
         setError(`${conflict}。草稿已保留，请核对工单最新状态后再留言。`)
         onConflict?.(conflict)
       } else if (outcomeUnknown(err)) {
-        setUnknown(true)
+        // The pinned identity and the unknown flag are kept per ticket, so
+        // the user can close the detail, work on other tickets, and come
+        // back to the same unresolved retry.
+        updateNoteState(target.project, target.issue, (current) => ({ ...current, unknown: true }))
         setError('留言结果未知。请只读核对工单状态后再重试；重试同一内容会核对原请求，不会重复写入。')
       } else {
         intent.current = null
-        setUnknown(false)
+        updateNoteState(target.project, target.issue, (current) => ({ ...current, intent: null, unknown: false }))
         setError(err instanceof ApiError && err.message ? `留言失败：${err.message}` : '留言失败，请稍后重试')
       }
     } finally {
@@ -149,21 +145,21 @@ export function TicketNote({ target, waitId, scopeLabel, files = [], refs = [], 
         aria-label="留言内容"
         className="min-h-16 w-full rounded-lg border border-line bg-surface px-2 py-1 text-sm"
         placeholder="单独编辑这条留言；需求助手输入不受影响"
-        value={text}
+        value={note.text}
         disabled={busy}
-        onChange={(e) => setText(e.target.value)}
+        onChange={(e) => updateNoteState(target.project, target.issue, (current) => ({ ...current, text: e.target.value }))}
       />
       {error && <div role="alert" className="text-xs text-danger" data-testid="ticket-note-error">{error}</div>}
       <div className="flex items-center gap-2">
         <button
           type="button"
           className="rounded-lg bg-accent px-3 py-1 text-sm text-white disabled:opacity-50"
-          disabled={locked || busy || !text.trim()}
+          disabled={locked || busy || !note.text.trim()}
           onClick={() => void send()}
         >
           {busy ? '发送中…' : '发送留言'}
         </button>
-        {unknown && (
+        {note.unknown && (
           <button
             type="button"
             className="rounded-lg border border-line px-3 py-1 text-sm"
