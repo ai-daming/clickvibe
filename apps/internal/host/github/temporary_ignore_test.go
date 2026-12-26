@@ -275,3 +275,23 @@ func TestRemoveTemporaryIgnoreAlreadyAbsentIsReadOnly(t *testing.T) {
 		t.Fatalf("absence must trigger only the identity read, never a write: %s", full)
 	}
 }
+
+// A project whose required label IS the temporary ignore label can never
+// have that label removed without stripping its own admission requirement,
+// and a temporary create of it could never be undone. Both operations are
+// refused before any gh call and before any mutation.
+func TestRequiredLabelConflictsWithTemporaryIgnoreRefused(t *testing.T) {
+	fakeBin(t, []fakeRule{{"*", "0", "", ""}}...) // any gh call is a test failure
+	h := tiHost(t)
+	h.project.RequiredLabel = protocol.TemporaryIgnoreLabel
+
+	if _, err := h.CreateWithTemporaryIgnore(context.Background(), "t", "body", "r1"); err == nil {
+		t.Fatal("temporary create with a conflicting required label succeeded; want a refusal")
+	}
+	if _, err := h.RemoveTemporaryIgnore(context.Background(), "9", "r1"); err == nil {
+		t.Fatal("temporary remove with a conflicting required label succeeded; want a refusal")
+	}
+	if logLines := tiLog(t); strings.Contains(logLines, "gh ") || len(strings.Fields(logLines)) > 0 {
+		t.Fatalf("the refusals ran gh commands: %q", logLines)
+	}
+}

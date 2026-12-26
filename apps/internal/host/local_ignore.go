@@ -15,6 +15,7 @@
 package host
 
 import (
+	"slices"
 	"context"
 	"fmt"
 	"os"
@@ -47,6 +48,9 @@ func (h *localHost) CreateWithTemporaryIgnore(ctx context.Context, title, body, 
 	}
 	if requestID == "" {
 		return protocol.Issue{}, errCause("temporary ignore create", fmt.Sprintf("project %q: a request ID is required so the temporary label can be removed only by its own request; nothing was written", h.project.Name))
+	}
+	if err := requiredLabelConflicts(h.project); err != nil {
+		return protocol.Issue{}, &protocol.PreflightError{Err: err}
 	}
 	cacheMu.Lock()
 	defer cacheMu.Unlock()
@@ -116,6 +120,9 @@ func (h *localHost) RemoveTemporaryIgnore(ctx context.Context, issueID, requestI
 	if requestID == "" {
 		return protocol.Issue{}, errCause("temporary ignore remove", fmt.Sprintf("project %q: a request ID is required to verify ownership; nothing was written", h.project.Name))
 	}
+	if err := requiredLabelConflicts(h.project); err != nil {
+		return protocol.Issue{}, &protocol.PreflightError{Err: err}
+	}
 	cacheMu.Lock()
 	defer cacheMu.Unlock()
 	if err := h.prepareLocked(); err != nil {
@@ -126,16 +133,33 @@ func (h *localHost) RemoveTemporaryIgnore(ctx context.Context, issueID, requestI
 	// provenance, and a second fresh read must show the candidate still is
 	// the latest version, before the one write runs. Changed versions are
 	// reconciled by reading again, never by writing against stale facts.
-	// The decision loop pins the whole pm branch tip as its snapshot: the
-	// removal commits on top of that tip, and the atomic ref swap later
-	// demands the tip still be exactly it. The issue's own latest version
-	// only sources the preserved content; it is almost never the branch
-	// tip, because any unrelated issue write after this issue's last edit
-	// moves the branch forward.
-	var current nativeIssue
+	// The decision loop pins the whole pm branch tip as its snapshot, and
+	// pins it BEFORE any evidence is read: the history walk reads that
+	// exact hash (never the symbolic branch, which any concurrent write
+	// moves mid-read), the pm cache is re-synced on every attempt so the
+	// fresh read can actually reflect writes that landed earlier in the
+	// decision, and the atomic ref swap later demands the tip still be
+	// exactly the pinned one. The mutation fields — the labels the removal
+	// writes and the message fields it preserves — are derived from the
+	// exact verified issue version's own header at the pinned tip, never
+	// from a possibly stale cache read; the cache read must agree with that
+	// version (marker and labels) before anything is written.
+	var labels []gspm.Label // the exact verified issue version's own labels
 	var prevLatest, pinnedTip string
 	checked, stable := false, false
 	for attempt := 0; attempt < unchangedVersionAttempts; attempt++ {
+		// A deterministic test hook may land a real concurrent repository
+		// update inside this read/decision window; production leaves it nil.
+		if attempt == 1 && ignoreDuringDecision != nil {
+			ignoreDuringDecision(h)
+		}
+		if err := h.prepareLocked(); err != nil {
+			return protocol.Issue{}, err
+		}
+		tip, tipErr := gsgit.ReadRef(h.project.Path, "refs/heads/"+gspm.PMBranch)
+		if tipErr != nil || tip == "" {
+			return protocol.Issue{}, errCause("temporary ignore remove", fmt.Sprintf("project %q: issue %s: the pm branch tip is unreadable (%v); nothing was written", h.project.Name, issueID, tipErr))
+		}
 		fresh, readErr := h.issueLocked(ws, issueID)
 		if readErr != nil {
 			return protocol.Issue{}, readErr
@@ -155,7 +179,7 @@ func (h *localHost) RemoveTemporaryIgnore(ctx context.Context, issueID, requestI
 		// history walk also names the issue's latest version commit, which is
 		// what the unchanged-version gate compares across reads — the mapped
 		// issue ID stays the creation commit even after edits.
-		born, continuous, latest, perr := h.ignoreProvenance(fresh.ID)
+		born, continuous, latest, latestLabels, perr := h.ignoreProvenance(tip, fresh.ID)
 		if perr != nil {
 			return protocol.Issue{}, errCause("temporary ignore remove", fmt.Sprintf("project %q: issue %s: history evidence incomplete (%v); the current %s stays, no labels changed", h.project.Name, issueID, perr, protocol.TemporaryIgnoreLabel))
 		}
@@ -165,27 +189,27 @@ func (h *localHost) RemoveTemporaryIgnore(ctx context.Context, issueID, requestI
 		if !continuous {
 			return protocol.Issue{}, errCause("temporary ignore remove", fmt.Sprintf("project %q: issue %s: history shows %s was removed and re-added after creation; a manual decision stands, no labels changed", h.project.Name, issueID, protocol.TemporaryIgnoreLabel))
 		}
-		// The pm branch tip is part of every decision snapshot: the removal
-		// commits on top of it and the compare-and-swap demands the branch
-		// still point there.
-		tip, tipErr := gsgit.ReadRef(h.project.Path, "refs/heads/"+gspm.PMBranch)
-		if tipErr != nil || tip == "" {
-			return protocol.Issue{}, errCause("temporary ignore remove", fmt.Sprintf("project %q: issue %s: the pm branch tip is unreadable (%v); nothing was written", h.project.Name, issueID, tipErr))
-		}
-		if checked && latest == prevLatest && tip == pinnedTip {
+		if checked && latest == prevLatest && tip == pinnedTip &&
+			requestOf(latestLabels) == requestDigest(requestID) &&
+			anyTemporaryIgnoreLabel(latestLabels) &&
+			sameNativeLabels(latestLabels, fresh.raw.Labels) {
 			// The version whose history just passed is still the issue's
-			// latest, and the branch still points at the pinned snapshot.
-			current, stable = fresh, true
+			// latest, the branch still points at the pinned snapshot, the
+			// verified version itself carries the marker and the label, and
+			// the fresh cache read agrees with it — the mutation fields are
+			// the exact verified issue version's own, not a stale snapshot.
+			labels = latestLabels
+			stable = true
 			break
 		}
-		current, prevLatest, pinnedTip, checked = fresh, latest, tip, true
+		prevLatest, pinnedTip, checked = latest, tip, true
 	}
 	if !stable {
 		return protocol.Issue{}, errCause("temporary ignore remove", fmt.Sprintf("project %q: issue %s: the repository kept changing while the removal was prepared; nothing was written, read the issue again", h.project.Name, issueID))
 	}
-	remaining := make([]gspm.Label, 0, len(current.raw.Labels))
-	for _, label := range current.raw.Labels {
-		if label.Scope == "" && label.Value == protocol.TemporaryIgnoreLabel {
+	remaining := make([]gspm.Label, 0, len(labels))
+	for _, label := range labels {
+		if isTemporaryIgnoreLabel(label) {
 			continue
 		}
 		remaining = append(remaining, label)
@@ -208,11 +232,17 @@ func (h *localHost) RemoveTemporaryIgnore(ctx context.Context, issueID, requestI
 	if hasLabel(after.Labels, protocol.TemporaryIgnoreLabel) {
 		return after.Issue, errCause("temporary ignore remove", fmt.Sprintf("project %q: issue %s: the write succeeded but the fresh readback still shows %s; do not repeat the removal without checking for a manual decision", h.project.Name, issueID, protocol.TemporaryIgnoreLabel))
 	}
-	if lost := missingOtherLabels(current.raw.Labels, after.raw.Labels); lost != "" {
+	if lost := missingOtherLabels(labels, after.raw.Labels); lost != "" {
 		return after.Issue, errCause("temporary ignore remove", fmt.Sprintf("project %q: issue %s: the removal dropped unexpected label(s) %s; report the actual state", h.project.Name, issueID, lost))
 	}
 	return after.Issue, nil
 }
+
+// ignoreDuringDecision, when set, runs inside the removal decision loop
+// (after the first attempt), so a test can land a real concurrent
+// repository update while the host is reading and deciding — a window the
+// pre-CAS hook below cannot reach. Production leaves it nil.
+var ignoreDuringDecision func(h *localHost)
 
 // ignoreBeforeCAS, when set, runs just before the removal's compare-and-
 // swap ref update. Tests use it to land a real concurrent write after the
@@ -340,20 +370,23 @@ const unchangedVersionAttempts = 4
 // version fact. A non-nil error means the evidence is incomplete — a
 // missing creation commit, a non-PM version, an unparsable edits
 // reference, or bounds exceeded — and the caller must not remove anything.
-func (h *localHost) ignoreProvenance(issueID string) (bornWith, continuous bool, latest string, err error) {
+func (h *localHost) ignoreProvenance(pinned string, issueID string) (bornWith, continuous bool, latest string, latestLabels []gspm.Label, err error) {
 	root := gsprotocol.ParseRef(issueID).Value
 	if root == "" {
-		return false, false, "", fmt.Errorf("issue id %q carries no commit hash", issueID)
+		return false, false, "", nil, fmt.Errorf("issue id %q carries no commit hash", issueID)
 	}
-	out, gitErr := gitOut(h.project.Path, "log", "-n", strconv.Itoa(maxProvenanceLogEntries), "--format=%H%x00%B%x1e", gspm.PMBranch)
+	// The history is read at the exact pinned hash, never at the symbolic
+	// branch: a concurrent write that moves the branch mid-read cannot mix
+	// two snapshots into one piece of evidence.
+	out, gitErr := gitOut(h.project.Path, "log", "-n", strconv.Itoa(maxProvenanceLogEntries), "--format=%H%x00%B%x1e", pinned)
 	if gitErr != nil {
-		return false, false, "", fmt.Errorf("pm branch history unreadable: %v", gitErr)
+		return false, false, "", nil, fmt.Errorf("pm branch history unreadable: %v", gitErr)
 	}
 	// Newest-first entries; each is full hash, NUL, message.
 	type version struct {
-		hash      string
-		hasIgnore bool
-		edits     string // truncated hash of the previous version, "" at creation
+		hash   string
+		labels []gspm.Label // this version's own labels, parsed from the header
+		edits  string       // truncated hash of the previous version, "" at creation
 	}
 	entries := make([]version, 0, 8)
 	byHash := make(map[string]int, 8)
@@ -367,13 +400,13 @@ func (h *localHost) ignoreProvenance(issueID string) (bornWith, continuous bool,
 		}
 		nul := strings.Index(record, "\x00")
 		if nul == -1 {
-			return false, false, "", fmt.Errorf("pm history record without a commit hash")
+			return false, false, "", nil, fmt.Errorf("pm history record without a commit hash")
 		}
 		hash, message := record[:nul], record[nul+1:]
 		entry := version{hash: hash[:min(12, len(hash))]}
 		msg := gsprotocol.ParseMessage(message)
 		if msg != nil && msg.Header.Ext == "pm" && msg.Header.Fields["type"] == string(gspm.ItemTypeIssue) {
-			entry.hasIgnore = labelCSVHas(msg.Header.Fields["labels"], protocol.TemporaryIgnoreLabel)
+			entry.labels = parseLabelCSV(msg.Header.Fields["labels"])
 			entry.edits = gsprotocol.ParseRef(msg.Header.Fields["edits"]).Value
 		} else {
 			// Not a pm version (unparsable or another extension); it can never
@@ -384,7 +417,7 @@ func (h *localHost) ignoreProvenance(issueID string) (bornWith, continuous bool,
 		entries = append(entries, entry)
 	}
 	if _, ok := byHash[root]; !ok {
-		return false, false, "", fmt.Errorf("creation commit %s is not in the bounded pm branch history", short(root))
+		return false, false, "", nil, fmt.Errorf("creation commit %s is not in the bounded pm branch history", short(root))
 	}
 	rootIdx := byHash[root]
 	// Every entry whose edits chain verifiably reaches the creation commit
@@ -422,28 +455,28 @@ func (h *localHost) ignoreProvenance(issueID string) (bornWith, continuous bool,
 		if reached {
 			chain[entries[i].hash] = true
 		} else if exhausted && i <= rootIdx {
-			return false, false, "", fmt.Errorf("a newer commit's version chain exceeds the %d-step evidence bound; the evidence could hide a version of this issue", maxProvenanceVersions)
+			return false, false, "", nil, fmt.Errorf("a newer commit's version chain exceeds the %d-step evidence bound; the evidence could hide a version of this issue", maxProvenanceVersions)
 		}
 	}
 	if len(chain) == 0 || !chain[root] {
-		return false, false, "", fmt.Errorf("creation commit %s forms no version chain", short(root))
+		return false, false, "", nil, fmt.Errorf("creation commit %s forms no version chain", short(root))
 	}
-	bornWith, continuous, latest, gotLatest := false, true, root, false
+	bornWith, continuous, latest, latestLabels, gotLatest := false, true, root, []gspm.Label(nil), false
 	for _, entry := range entries {
 		if !chain[entry.hash] {
 			continue
 		}
 		if entry.hash == root {
-			bornWith = entry.hasIgnore
+			bornWith = anyTemporaryIgnoreLabel(entry.labels)
 		}
-		if !entry.hasIgnore {
+		if !anyTemporaryIgnoreLabel(entry.labels) {
 			continuous = false
 		}
 		if !gotLatest { // newest-first, so the first chain hit is the latest
-			latest, gotLatest = entry.hash, true
+			latest, latestLabels, gotLatest = entry.hash, entry.labels, true
 		}
 	}
-	return bornWith, continuous, latest, nil
+	return bornWith, continuous, latest, latestLabels, nil
 }
 
 // Bounds of the provenance evidence: how much branch history is read and
@@ -454,19 +487,80 @@ const (
 	maxProvenanceVersions   = 64
 )
 
-// labelCSVHas reports whether a gitmsg labels header CSV names the given
-// plain label, whatever scope prefix an entry carries.
-func labelCSVHas(csv, want string) bool {
-	for _, entry := range strings.Split(csv, ",") {
-		entry = strings.TrimSpace(entry)
-		if i := strings.Index(entry, "/"); i != -1 {
-			entry = entry[i+1:]
-		}
-		if entry == want {
+// isTemporaryIgnoreLabel reports whether a native label IS the temporary
+// ignore label as the Server sees it: the exact unscoped native label, or
+// its mapped equivalent Scope=<name> Value=<value>, which labelString maps
+// to the same protocol string. Any other scoped form — e.g.
+// team/clickvibe:ignore — is a different, human label: it never proves the
+// temporary label in history, and the removal never touches it.
+func isTemporaryIgnoreLabel(label gspm.Label) bool {
+	name, value, _ := strings.Cut(protocol.TemporaryIgnoreLabel, ":")
+	return (label.Scope == "" && label.Value == protocol.TemporaryIgnoreLabel) ||
+		(label.Scope == name && label.Value == value)
+}
+
+// anyTemporaryIgnoreLabel reports whether any native label in the set is
+// the temporary ignore label in its exact unscoped or mapped-equivalent
+// form; a scoped look-alike such as team/clickvibe:ignore never counts.
+func anyTemporaryIgnoreLabel(labels []gspm.Label) bool {
+	for _, label := range labels {
+		if isTemporaryIgnoreLabel(label) {
 			return true
 		}
 	}
 	return false
+}
+
+// parseLabelCSV parses a gitmsg labels header CSV into native labels. An
+// entry with a scope prefix "scope/value" keeps its scope — no prefix is
+// ever stripped, so a scoped look-alike can never pass for the plain
+// temporary label.
+func parseLabelCSV(csv string) []gspm.Label {
+	var out []gspm.Label
+	for _, entry := range strings.Split(csv, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if i := strings.Index(entry, "/"); i != -1 {
+			out = append(out, gspm.Label{Scope: entry[:i], Value: entry[i+1:]})
+		} else {
+			out = append(out, gspm.Label{Value: entry})
+		}
+	}
+	return out
+}
+
+// sameNativeLabels reports whether two native label sets are the same
+// mapped label set, order-insensitively. The removal's decision snapshot
+// must agree with the fresh cache read before anything is written.
+func sameNativeLabels(a, b []gspm.Label) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	as, bs := make([]string, 0, len(a)), make([]string, 0, len(b))
+	for _, label := range a {
+		as = append(as, labelString(label))
+	}
+	for _, label := range b {
+		bs = append(bs, labelString(label))
+	}
+	slices.Sort(as)
+	slices.Sort(bs)
+	return slices.Equal(as, bs)
+}
+
+// requiredLabelConflicts refuses a temporary-ignore operation when the
+// project's required label is the same label the temporary mechanism
+// uses: removing it would strip the project's own admission requirement,
+// and a create carrying it as temporary could never be undone. The
+// refusal is a PreflightError — nothing was written and a caller may
+// retry after the configuration is fixed.
+func requiredLabelConflicts(project protocol.Project) error {
+	if project.RequiredLabel == "" || !strings.EqualFold(project.RequiredLabel, protocol.TemporaryIgnoreLabel) {
+		return nil
+	}
+	return errCause("temporary ignore", fmt.Sprintf("project %q: the required label %q is the temporary ignore label %q itself; the temporary operation would create or remove the project's own admission requirement, so it was refused before any write", project.Name, project.RequiredLabel, protocol.TemporaryIgnoreLabel))
 }
 
 // issueLocked reads one issue fresh and keeps its native form for label
@@ -494,7 +588,7 @@ type nativeIssue struct {
 // else was lost.
 func missingOtherLabels(before, after []gspm.Label) string {
 	for _, label := range before {
-		if label.Scope == "" && label.Value == protocol.TemporaryIgnoreLabel {
+		if isTemporaryIgnoreLabel(label) {
 			continue
 		}
 		found := false

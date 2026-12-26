@@ -8,6 +8,7 @@ package github
 
 import (
 	"context"
+	"fmt"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -22,6 +23,9 @@ import (
 func (h *Host) CreateWithTemporaryIgnore(ctx context.Context, title, body, requestID string) (protocol.Issue, error) {
 	if requestID == "" {
 		return protocol.Issue{}, &failure{phase: "create issue", cause: "request id is empty"}
+	}
+	if err := requiredLabelConflicts(h.project); err != nil {
+		return protocol.Issue{}, &protocol.PreflightError{Err: err}
 	}
 	marker := RequestMarker(requestID)
 	fullBody := createBody(body, requestID)
@@ -121,6 +125,9 @@ func (h *Host) verifyProtectedCreate(fresh protocol.Issue, marker string) (proto
 //   - an unreadable issue or a missing/foreign marker fails closed with
 //     zero writes and no claim of protection.
 func (h *Host) RemoveTemporaryIgnore(ctx context.Context, issueID, requestID string) (protocol.Issue, error) {
+	if err := requiredLabelConflicts(h.project); err != nil {
+		return protocol.Issue{}, &protocol.PreflightError{Err: err}
+	}
 	num, err := issueNumber(issueID)
 	if err != nil {
 		return protocol.Issue{}, err
@@ -149,4 +156,17 @@ func (h *Host) RemoveTemporaryIgnore(ctx context.Context, issueID, requestID str
 	// distinguish "nothing written" from "write result unknown".
 	return before, &protocol.PreflightError{Err: &failure{phase: "remove temporary ignore",
 		cause: protocol.TemporaryIgnoreLabel + " is still on issue #" + num + " and is preserved: GitHub offers no guarded label removal, so automatic removal is not safe and is not attempted; remove the label by hand or decide how to proceed"}}
+}
+
+// requiredLabelConflicts refuses a temporary-ignore operation when the
+// project's required label is the same label the temporary mechanism
+// uses: removing it would strip the project's own admission requirement,
+// and a create carrying it as temporary could never be undone. Nothing
+// has been written when this fires.
+func requiredLabelConflicts(project protocol.Project) error {
+	if project.RequiredLabel == "" || !strings.EqualFold(project.RequiredLabel, protocol.TemporaryIgnoreLabel) {
+		return nil
+	}
+	return &failure{phase: "temporary ignore",
+		cause: fmt.Sprintf("the required label %q is the temporary ignore label %q itself; the temporary operation would create or remove the project's own admission requirement, so it was refused before any write", project.RequiredLabel, protocol.TemporaryIgnoreLabel)}
 }

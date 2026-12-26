@@ -126,6 +126,11 @@ func (s *Server) CreateWithTemporaryIgnore(ctx context.Context, name, title, bod
 		if e := s.atomicWrite(path, requestReceipt{Digest: sum, TemporaryIgnore: true}); e != nil {
 			return p.Issue{}, e
 		}
+		// The receipt on disk now carries this digest; the local prev must
+		// carry it too, or an ambiguous-create recovery in this same call
+		// would persist a receipt without the digest and break every later
+		// replay of the request.
+		prev.Digest, prev.TemporaryIgnore = sum, true
 	}
 	issue, e := ti.CreateWithTemporaryIgnore(ctx, title, body, requestID)
 	if e != nil {
@@ -143,6 +148,18 @@ func (s *Server) CreateWithTemporaryIgnore(ctx context.Context, name, title, bod
 		if re == nil && found {
 			prev.TemporaryIgnore = true
 			return s.temporaryIgnoreAdopt(ctx, name, path, prev, rec)
+		}
+		if issue.ID != "" {
+			// The host returned the known issue together with the failure —
+			// a readback that lacked the label, or a lost confirmation read.
+			// Keep the identity and report the risk even when the marker
+			// search cannot confirm it: the request must never re-create
+			// over a known issue.
+			prev.Digest, prev.Issue, prev.TemporaryIgnore = sum, issue, true
+			if w := s.atomicWrite(path, prev); w != nil {
+				return p.Issue{}, errors.Join(e, w)
+			}
+			return issue, e
 		}
 		if !host.CreateMissFinal(kind) {
 			return p.Issue{}, fmt.Errorf("%w (create result could not be confirmed; a later retry verifies before any further write)", e)
@@ -241,13 +258,14 @@ func (s *Server) RemoveTemporaryIgnore(ctx context.Context, name, issueID, id st
 		}
 	}
 	if prev.Issue.ID != issueID {
-		return p.Issue{}, errors.New("this request created a different issue; the label was left unchanged")
+		return prev.Issue, errors.New("this request created a different issue; the label was left unchanged")
 	}
 	if !prev.TemporaryIgnore {
 		// The request created the issue ordinarily: any ignore label on
 		// it was set by someone else — a manual decision this server has
-		// no authority to undo.
-		return p.Issue{}, errors.New("this request did not create the issue with the temporary ignore label; the label was left unchanged")
+		// no authority to undo. The known original issue travels with
+		// the error.
+		return prev.Issue, errors.New("this request did not create the issue with the temporary ignore label; the label was left unchanged")
 	}
 	current, e := h.Get(ctx, issueID)
 	if e != nil {
@@ -268,7 +286,7 @@ func (s *Server) RemoveTemporaryIgnore(ctx context.Context, name, issueID, id st
 	if prev.IgnoreRemoved {
 		// This request's removal was already confirmed, and the label is
 		// back: an external or manual re-add. Never remove it again.
-		return current, fmt.Errorf("%s is present again after this request's confirmed removal — an external or manual change; it was left in place and the issue is claimable", p.TemporaryIgnoreLabel)
+		return current, fmt.Errorf("%s is present again after this request's confirmed removal — an external or manual change; it was left in place and the issue remains protected from claiming", p.TemporaryIgnoreLabel)
 	}
 	if prev.RemovePending {
 		// A previous removal attempt is ambiguous: it may have landed or
@@ -276,16 +294,16 @@ func (s *Server) RemoveTemporaryIgnore(ctx context.Context, name, issueID, id st
 		// reconciliation above already covered confirmed absence; with
 		// the label present, only a read-only report — never a repeat of
 		// the uncertain deletion.
-		return current, fmt.Errorf("an earlier removal could not be confirmed and %s is present; the label was left unchanged and the issue may be claimable — verify the backend before proceeding", p.TemporaryIgnoreLabel)
+		return current, fmt.Errorf("an earlier removal could not be confirmed and %s is present; the label was left unchanged and the issue remains protected from claiming — verify the backend before proceeding", p.TemporaryIgnoreLabel)
 	}
 	// Ownership: the issue must still carry this request's marker before
 	// any write. A marker that resolves elsewhere fails closed.
 	owned, found, e := host.RecoverCreate(ctx, h, requestID)
 	if e != nil {
-		return p.Issue{}, fmt.Errorf("the request marker could not be verified; the label was left unchanged: %w", e)
+		return current, fmt.Errorf("the request marker could not be verified; the label was left unchanged: %w", e)
 	}
 	if !found || owned.ID != issueID {
-		return p.Issue{}, errors.New("the issue does not carry this request's marker; the label ownership cannot be verified, the label was left unchanged")
+		return current, errors.New("the issue does not carry this request's marker; the label ownership cannot be verified, the label was left unchanged")
 	}
 	// Persist the removal intent before the mutation, so a crash between
 	// the write and its receipt reconciles read-only on recovery.
@@ -293,16 +311,19 @@ func (s *Server) RemoveTemporaryIgnore(ctx context.Context, name, issueID, id st
 	if e := s.atomicWrite(path, prev); e != nil {
 		return p.Issue{}, e
 	}
-	current, e = ti.RemoveTemporaryIgnore(ctx, issueID, requestID)
+	removed, e := ti.RemoveTemporaryIgnore(ctx, issueID, requestID)
 	if e != nil {
+		_ = removed // the pre-call current below is the known issue
 		if p.Preflight(e) {
 			// A definite preflight failure: no write happened, so the
-			// pending marker is unbound and a later call may retry.
+			// pending marker is unbound and a later call may retry. The
+			// issue itself is unchanged and known, so it travels with
+			// the error.
 			prev.RemovePending = false
 			if rm := s.atomicWrite(path, prev); rm != nil {
-				return p.Issue{}, errors.Join(e, rm)
+				return current, errors.Join(e, rm)
 			}
-			return p.Issue{}, e
+			return current, e
 		}
 		// Ambiguous outcome: reconcile read-only against the repository
 		// facts instead of writing again.
@@ -311,9 +332,10 @@ func (s *Server) RemoveTemporaryIgnore(ctx context.Context, name, issueID, id st
 		if re == nil && hasTemporaryIgnore(now) {
 			prev.Issue = now
 			if rm := s.atomicWrite(path, prev); rm != nil {
-				return p.Issue{}, errors.Join(e, rm)
+				return now, errors.Join(e, rm)
 			}
 			detail = fmt.Sprintf("the removal failed and %s is still present; the issue remains protected, retry only after verifying the backend", p.TemporaryIgnoreLabel)
+			return now, fmt.Errorf("%s (%w)", detail, e)
 		}
 		if re == nil && !hasTemporaryIgnore(now) {
 			prev.RemovePending, prev.IgnoreRemoved, prev.Issue = false, true, now

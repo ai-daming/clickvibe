@@ -633,3 +633,203 @@ func TestLocalRemoveTemporaryIgnoreAfterHumanEdit(t *testing.T) {
 		t.Fatalf("removal lost a human or required label: %v", after.Labels)
 	}
 }
+
+// A scoped look-alike label (team/clickvibe:ignore) must never pass for
+// the exact unscoped temporary label in the history evidence. Here the
+// scoped look-alike is present from creation, a human removes the exact
+// unscoped label and re-adds it later, and the scoped look-alike rides
+// along in every version. The removal must refuse: the history shows a
+// removal and re-add of the exact label, and the manual decision stands.
+func TestLocalRemoveRefusesScopedCamouflageOfReAddedLabel(t *testing.T) {
+	capable, h := newIgnoreHost(t)
+	ctx := t.Context()
+	repo := localRepo(h)
+
+	issue, err := capable.CreateWithTemporaryIgnore(ctx, "camouflaged churn", "body", "req-1")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	// A human removes the exact unscoped label; a scoped look-alike and
+	// the scoped request marker remain.
+	manualSetLabels(t, repo, issue.ID, []gspm.Label{
+		{Scope: "request", Value: requestDigest("req-1")},
+		{Value: ignoreTestRequiredLabel},
+		{Scope: "team", Value: protocol.TemporaryIgnoreLabel},
+	})
+	// The human re-adds the exact unscoped label.
+	manualSetLabels(t, repo, issue.ID, []gspm.Label{
+		{Scope: "request", Value: requestDigest("req-1")},
+		{Value: ignoreTestRequiredLabel},
+		{Scope: "team", Value: protocol.TemporaryIgnoreLabel},
+		{Value: protocol.TemporaryIgnoreLabel},
+	})
+	before := pmCommitCount(t, repo)
+
+	if _, err := capable.RemoveTemporaryIgnore(ctx, issue.ID, "req-1"); err == nil {
+		t.Fatal("removal over a scoped camouflage of a re-added label succeeded; want a refusal")
+	}
+	fresh, err := h.Get(ctx, issue.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	for _, want := range []string{protocol.TemporaryIgnoreLabel, ignoreTestRequiredLabel, "team:" + protocol.TemporaryIgnoreLabel, "request:" + requestDigest("req-1")} {
+		if !hasIssueLabel(fresh, want) {
+			t.Fatalf("refused removal lost label %s: readback %v", want, fresh.Labels)
+		}
+	}
+	if n := pmCommitCount(t, repo); n != before {
+		t.Fatalf("refused camouflage removal wrote %d commits", n-before)
+	}
+}
+
+// A scoped look-alike is not the temporary label at all: when it is the
+// only remaining form, the mapped readback does not show the temporary
+// label and the removal reconciles read-only, preserving the scoped label
+// and writing nothing.
+func TestLocalRemoveReconcilesWhenOnlyScopedLookAlikeRemains(t *testing.T) {
+	capable, h := newIgnoreHost(t)
+	ctx := t.Context()
+	repo := localRepo(h)
+
+	issue, err := capable.CreateWithTemporaryIgnore(ctx, "scoped only", "body", "req-1")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	manualSetLabels(t, repo, issue.ID, []gspm.Label{
+		{Scope: "request", Value: requestDigest("req-1")},
+		{Value: ignoreTestRequiredLabel},
+		{Scope: "team", Value: protocol.TemporaryIgnoreLabel},
+	})
+	before := pmCommitCount(t, repo)
+
+	gone, err := capable.RemoveTemporaryIgnore(ctx, issue.ID, "req-1")
+	if err != nil {
+		t.Fatalf("remove with only a scoped look-alike: %v", err)
+	}
+	if hasIssueLabel(gone, protocol.TemporaryIgnoreLabel) {
+		t.Fatalf("the scoped look-alike %v passed for the temporary label", gone.Labels)
+	}
+	if !hasIssueLabel(gone, "team:"+protocol.TemporaryIgnoreLabel) {
+		t.Fatalf("the scoped look-alike was dropped: %v", gone.Labels)
+	}
+	if n := pmCommitCount(t, repo); n != before {
+		t.Fatalf("read-only reconcile wrote %d commits", n-before)
+	}
+}
+
+// The mapped equivalent (Scope=clickvibe, Value=ignore) is the same
+// temporary label as the Server sees it: when a human re-encodes the
+// label in that scoped form, the removal still removes it and preserves
+// every other label, in exactly one write.
+func TestLocalRemoveRemovesMappedEquivalentScopedForm(t *testing.T) {
+	capable, h := newIgnoreHost(t)
+	ctx := t.Context()
+	repo := localRepo(h)
+
+	issue, err := capable.CreateWithTemporaryIgnore(ctx, "mapped equivalent", "body", "req-1")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	name, value, _ := strings.Cut(protocol.TemporaryIgnoreLabel, ":")
+	manualSetLabels(t, repo, issue.ID, []gspm.Label{
+		{Scope: "request", Value: requestDigest("req-1")},
+		{Value: ignoreTestRequiredLabel},
+		{Scope: name, Value: value},
+	})
+	before := pmCommitCount(t, repo)
+
+	after, err := capable.RemoveTemporaryIgnore(ctx, issue.ID, "req-1")
+	if err != nil {
+		t.Fatalf("remove of the mapped equivalent: %v", err)
+	}
+	if hasIssueLabel(after, protocol.TemporaryIgnoreLabel) {
+		t.Fatalf("readback still shows the mapped equivalent: %v", after.Labels)
+	}
+	if !hasIssueLabel(after, ignoreTestRequiredLabel) || !hasIssueLabel(after, "request:"+requestDigest("req-1")) {
+		t.Fatalf("removal lost a preserved label: %v", after.Labels)
+	}
+	if n := pmCommitCount(t, repo); n != before+1 {
+		t.Fatalf("removal made %d writes, want exactly 1", n-before)
+	}
+}
+
+// A real concurrent repository update lands inside the decision loop —
+// while the host is reading versions and deciding, before the compare-
+// and-swap. The host must re-read the repository, base the removal on the
+// newest verified version, and keep the human label the concurrent write
+// added: never the stale label set read before the update landed.
+func TestLocalRemoveKeepsConcurrentHumanLabelAddedDuringDecision(t *testing.T) {
+	capable, h := newIgnoreHost(t)
+	ctx := t.Context()
+	repo := localRepo(h)
+
+	issue, err := capable.CreateWithTemporaryIgnore(ctx, "decision-window write", "body", "req-1")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	before := pmCommitCount(t, repo)
+	previous := ignoreDuringDecision
+	ignoreDuringDecision = func(*localHost) {
+		manualSetLabels(t, repo, issue.ID, []gspm.Label{
+			{Scope: "request", Value: requestDigest("req-1")},
+			{Value: ignoreTestRequiredLabel},
+			{Value: protocol.TemporaryIgnoreLabel},
+			{Value: "human:midair"},
+		})
+	}
+	defer func() { ignoreDuringDecision = previous }()
+
+	after, err := capable.RemoveTemporaryIgnore(ctx, issue.ID, "req-1")
+	if err != nil {
+		t.Fatalf("remove with a concurrent decision-window write: %v", err)
+	}
+	if hasIssueLabel(after, protocol.TemporaryIgnoreLabel) {
+		t.Fatalf("readback still shows %s: %v", protocol.TemporaryIgnoreLabel, after.Labels)
+	}
+	if !hasIssueLabel(after, "human:midair") || !hasIssueLabel(after, ignoreTestRequiredLabel) {
+		t.Fatalf("removal lost the concurrent human or required label: %v", after.Labels)
+	}
+	if n := pmCommitCount(t, repo); n != before+2 {
+		t.Fatalf("pm commits = %d, want %d (the concurrent write plus exactly 1 removal)", n, before+2)
+	}
+}
+
+// A project whose required label IS the temporary ignore label can never
+// have the label removed without stripping its own admission requirement,
+// and a temporary create of it could never be undone. Both operations are
+// refused before any write.
+func TestLocalRequiredLabelConflictsWithTemporaryIgnoreRefused(t *testing.T) {
+	p, dataDir := newLocalProject(t, nil)
+	p.RequiredLabel = protocol.TemporaryIgnoreLabel
+	h := openHost(t, p, dataDir)
+	capable, ok := protocol.TemporaryIgnore(h)
+	if !ok {
+		t.Fatal("local host does not offer the temporary-ignore capability")
+	}
+	ctx := t.Context()
+	repo := localRepo(h)
+
+	if _, err := capable.CreateWithTemporaryIgnore(ctx, "conflict", "body", "req-1"); err == nil {
+		t.Fatal("temporary create with a conflicting required label succeeded; want a refusal before any write")
+	}
+	if n := pmCommitCount(t, repo); n != 0 {
+		t.Fatalf("refused create wrote %d pm commits", n)
+	}
+
+	// The remove path refuses too, whatever the repository shows.
+	plain, err := h.Create(ctx, "ordinary", "body", "req-2")
+	if err != nil {
+		t.Fatalf("ordinary create: %v", err)
+	}
+	before := pmCommitCount(t, repo)
+	if _, err := capable.RemoveTemporaryIgnore(ctx, plain.ID, "req-2"); err == nil {
+		t.Fatal("temporary remove with a conflicting required label succeeded; want a refusal before any write")
+	}
+	fresh, err := h.Get(ctx, plain.ID)
+	if err != nil || !hasIssueLabel(fresh, protocol.TemporaryIgnoreLabel) {
+		t.Fatalf("refused removal changed the issue: %v, %v", fresh.Labels, err)
+	}
+	if n := pmCommitCount(t, repo); n != before {
+		t.Fatalf("refused removal wrote %d commits", n-before)
+	}
+}

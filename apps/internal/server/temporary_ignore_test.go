@@ -36,9 +36,11 @@ type tempIgnoreRemote struct {
 	loseRemove      bool
 
 	// Create injections for the temporary path.
-	failCreateTI error               // the same-write create fails without landing
-	landNoLabel  bool                // the create lands but without the ignore label (broken readback)
-	createTIReq  map[string]struct{} // requests that entered the temporary create
+	failCreateTI      error               // the same-write create fails without landing
+	landNoLabel       bool                // the create lands but without the ignore label (broken readback)
+	loseCreateMarker  bool                // the create lands with all labels but reports a lost response; the marker stays visible to the marker search
+	loseCreateReadout bool                // the create lands with all labels, returns the known issue WITH a readback failure
+	createTIReq       map[string]struct{} // requests that entered the temporary create
 
 	removes int // actual label-removal mutations
 }
@@ -103,6 +105,25 @@ func (h *tempIgnoreRemote) CreateWithTemporaryIgnore(ctx context.Context, title,
 		return p.Issue{}, err
 	}
 	labels := h.withRequired(append(slices.Clone(issue.Labels), p.TemporaryIgnoreLabel))
+	if h.loseCreateMarker {
+		// The write landed complete, but the host's own response was lost.
+		stored, ok := h.attachLabels(request, labels)
+		if !ok {
+			return p.Issue{}, err
+		}
+		_ = stored
+		return p.Issue{}, errors.New("create result lost")
+	}
+	if h.loseCreateReadout {
+		// The write landed complete, but the host's readback failed: the
+		// known issue travels with the error, like the real hosts do.
+		stored, ok := h.attachLabels(request, labels)
+		if !ok {
+			return p.Issue{}, err
+		}
+		issue.Labels = stored.Labels
+		return issue, errors.New("readback lost")
+	}
 	if h.landNoLabel {
 		// The backend's readback is broken: the create landed but the
 		// returned issue omits the ignore label.
@@ -737,5 +758,121 @@ func TestClaimRealLocalHostTemporaryIgnore(t *testing.T) {
 	}
 	if j.Claim == "" || j.Issue.ID != issue.ID {
 		t.Fatalf("claim after removal must hand out the released issue %s, got %q (job %q)", issue.ID, j.Issue.ID, j.Claim)
+	}
+}
+
+// TestCreateWithTemporaryIgnoreRecoveryAdoptsPersistedDigest proves that
+// an ambiguous temporary create which the marker search confirms in the
+// SAME call adopts the landed issue into a receipt that still carries the
+// payload digest: a replay — including after a reopen of the request
+// state — must succeed, never fail with "request ID was used for
+// different issue".
+func TestCreateWithTemporaryIgnoreRecoveryAdoptsPersistedDigest(t *testing.T) {
+	t.Parallel()
+	s, h, root := withTempIgnoreServer(t, "ready")
+	ctx := t.Context()
+	h.loseCreateMarker = true
+
+	// The same call that loses the response also confirms the landed issue
+	// by its marker, so it adopts the issue and replays to success; the
+	// point of the test is the persisted digest.
+	adopted, err := s.CreateWithTemporaryIgnore(ctx, "demo", "t", "b", "r")
+	if err != nil || adopted.ID == "" || !hasTemporaryIgnore(adopted) {
+		t.Fatalf("same-call adoption = %q %v labels %v", adopted.ID, err, adopted.Labels)
+	}
+	rec := receiptOnDisk(t, root, "demo", "r")
+	if rec.Digest != temporaryIgnoreIntent("t", "b") {
+		t.Fatalf("adopted receipt digest = %q, want the payload+intent digest", rec.Digest)
+	}
+	if rec.Issue.ID == "" || !rec.TemporaryIgnore {
+		t.Fatalf("adopted receipt = %+v, want the recovered issue and temporary intent", rec)
+	}
+	// A replay (the same facts a reopened server reads from disk) binds to
+	// the recovered issue with no second create.
+	current, err := s.CreateWithTemporaryIgnore(ctx, "demo", "t", "b", "r")
+	if err != nil || current.ID != rec.Issue.ID || !hasTemporaryIgnore(current) {
+		t.Fatalf("replay after adoption = %q %v labels %v", current.ID, err, current.Labels)
+	}
+	if h.count() != 1 {
+		t.Fatalf("remote creates = %d, want 1", h.count())
+	}
+}
+
+// TestCreateWithTemporaryIgnoreKnownIssueSurvivesSearchMiss proves that a
+// host which lands the create and returns the known issue TOGETHER with a
+// readback failure keeps that identity even when the marker search cannot
+// see the issue: the receipt is persisted with the issue and the digest,
+// the risk travels with the returned issue, and a later replay reads the
+// facts instead of re-creating.
+func TestCreateWithTemporaryIgnoreKnownIssueSurvivesSearchMiss(t *testing.T) {
+	t.Parallel()
+	s, h, root := withTempIgnoreServer(t, "ready")
+	ctx := t.Context()
+	h.loseCreateReadout = true
+	h.laggy = true // the marker search cannot see landed writes at all
+
+	issue, err := s.CreateWithTemporaryIgnore(ctx, "demo", "t", "b", "r")
+	if err == nil || issue.ID == "" {
+		t.Fatalf("want the known issue plus the readback failure, got %q %v", issue.ID, err)
+	}
+	rec := receiptOnDisk(t, root, "demo", "r")
+	if rec.Issue.ID != issue.ID {
+		t.Fatalf("known issue must persist without the search, receipt issue %q", rec.Issue.ID)
+	}
+	if rec.Digest != temporaryIgnoreIntent("t", "b") {
+		t.Fatalf("persisted digest = %q, want the payload+intent digest", rec.Digest)
+	}
+	// A replay verifies the repository facts; the protection is there, so
+	// it succeeds without a second create.
+	current, err := s.CreateWithTemporaryIgnore(ctx, "demo", "t", "b", "r")
+	if err != nil || current.ID != issue.ID || !hasTemporaryIgnore(current) {
+		t.Fatalf("replay after a search-miss persistence = %q %v labels %v", current.ID, err, current.Labels)
+	}
+	if h.count() != 1 {
+		t.Fatalf("remote creates = %d, want 1", h.count())
+	}
+}
+
+// TestRemoveTemporaryIgnoreKeepsKnownIssueOnFailure proves the removal
+// fail paths return the known issue instead of a zero record: a preflight
+// refusal (nothing written) and an ordinary receipt with a manual ignore
+// label both leave the issue untouched and report it.
+func TestRemoveTemporaryIgnoreKeepsKnownIssueOnFailure(t *testing.T) {
+	t.Parallel()
+	s, h, root := withTempIgnoreServer(t, "ready")
+	ctx := t.Context()
+
+	created, err := s.CreateWithTemporaryIgnore(ctx, "demo", "t", "b", "r")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	h.preflightRemove = errors.New("guarded removal unavailable")
+	kept, err := s.RemoveTemporaryIgnore(ctx, "demo", created.ID, "r")
+	if err == nil || kept.ID != created.ID {
+		t.Fatalf("preflight removal = %q %v, want the unchanged issue with the error", kept.ID, err)
+	}
+	if !hasTemporaryIgnore(kept) {
+		t.Fatalf("the issue reported on a preflight refusal lost the label: %v", kept.Labels)
+	}
+	rec := receiptOnDisk(t, root, "demo", "r")
+	if rec.RemovePending {
+		t.Fatal("a preflight refusal must unbind the pending removal marker")
+	}
+
+	// An ordinary receipt whose issue carries a manual ignore label: the
+	// refusal reports the receipt's own issue, not a zero record.
+	plain, err := s.Create(ctx, "demo", "ordinary", "b", "r2")
+	if err != nil {
+		t.Fatalf("ordinary create: %v", err)
+	}
+	h.externalSetLabel(plain.ID, p.TemporaryIgnoreLabel)
+	kept, err = s.RemoveTemporaryIgnore(ctx, "demo", plain.ID, "r2")
+	if err == nil || kept.ID != plain.ID {
+		t.Fatalf("ordinary-receipt removal = %q %v, want the receipt's issue with the error", kept.ID, err)
+	}
+	// The label itself stays on the backend whatever the receipt records.
+	now, gerr := h.Get(ctx, plain.ID)
+	if gerr != nil || !hasTemporaryIgnore(now) {
+		t.Fatalf("the manual ignore was touched: %v, %v", now.Labels, gerr)
 	}
 }
