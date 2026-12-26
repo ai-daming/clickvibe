@@ -574,9 +574,12 @@ func convView(e *Engine, c *conversation) *ConvView {
 		UpdatedAt:  c.UpdatedAt,
 		Confirms:   map[int]confirmRecord{},
 	}
-	// continued_discussion is reported only when the Web channel is opted
-	// in (#952); the issues array includes the legacy first binding.
-	v.ContinuedDiscussion = e.cfg.WebDiscussion && c.IssueID != ""
+	// continued_discussion is reported when the Web channel is opted in
+	// (#952), for unbound conversations too: their ordinary messages may
+	// still create an issue and then continue discussing, and after an
+	// outage the client must know the history is the reconciliation
+	// surface. Off-channel and non-owner views keep omitting it.
+	v.ContinuedDiscussion = e.cfg.WebDiscussion
 	for _, l := range c.issueLinks() {
 		v.Issues = append(v.Issues, IssueLinkView{ID: l.ID, URL: l.URL, At: l.At})
 	}
