@@ -131,5 +131,84 @@ describe('parseReplayReport team_chat (#948)', () => {
     )
     expect(rep!.team_chat!.total).toBe(1)
     expect(rep!.team_chat!.truncated).toBe(false)
+    expect(rep!.notes).toEqual([])
+  })
+
+  it('notes a non-numeric total and non-boolean truncated while keeping messages', () => {
+    const rep = parseReplayReport(
+      raw({
+        team_chat: {
+          messages: [{ from: 'a', to: 'all', text: 'x' }],
+          total: 'many',
+          truncated: 'yes',
+        },
+      }),
+      'demo',
+      '42',
+    )
+    expect(rep!.team_chat).toEqual({ messages: [{ from: 'a', to: 'all', text: 'x' }], total: 1, truncated: false })
+    expect(rep!.notes).toContain('队内消息总数字段异常，已按消息数处理')
+    expect(rep!.notes).toContain('队内消息截断标记异常，已按未截断处理')
+  })
+
+  it('notes malformed mentions (non-array and bad elements) while keeping messages', () => {
+    const rep = parseReplayReport(
+      raw({
+        team_chat: {
+          total: 2,
+          truncated: false,
+          messages: [
+            { from: 'a', to: 'all', text: 'x', mentions: 'web-chat' },
+            { from: 'b', to: 'all', text: 'y', mentions: ['ok', 42, ''] },
+          ],
+        },
+      }),
+      'demo',
+      '42',
+    )
+    expect(rep).not.toBeNull()
+    expect(rep!.team_chat!.messages).toHaveLength(2)
+    expect(rep!.team_chat!.messages[0]!.mentions).toBeUndefined()
+    expect(rep!.team_chat!.messages[1]!.mentions).toEqual(['ok'])
+    expect(rep!.notes).toContain('部分队内消息提及信息异常，已按无提及处理')
+  })
+
+  it('notes typed-wrong message metadata while keeping the message displayable', () => {
+    const rep = parseReplayReport(
+      raw({
+        team_chat: {
+          total: 2,
+          truncated: false,
+          messages: [
+            { id: 7, time: null, from: 'a', role: 3, to: 'all', text: 'x' },
+            { from: 'b', to: 'all', text: 'y', session: 9 },
+          ],
+        },
+      }),
+      'demo',
+      '42',
+    )
+    expect(rep).not.toBeNull()
+    const msgs = rep!.team_chat!.messages
+    expect(msgs).toHaveLength(2)
+    expect(msgs[0]).toMatchObject({ id: undefined, time: undefined, role: undefined })
+    expect(msgs[1]!.session).toBeUndefined()
+    expect(rep!.notes).toContain('部分队内消息元信息异常，已按缺失处理')
+  })
+
+  it('does not note legitimately empty mentions or missing total/truncated', () => {
+    const rep = parseReplayReport(
+      raw({
+        team_chat: {
+          messages: [{ from: 'a', to: 'all', text: 'x', mentions: [], session: '' }],
+        },
+      }),
+      'demo',
+      '42',
+    )
+    expect(rep!.team_chat!.messages[0]).toMatchObject({ mentions: undefined, session: '' })
+    expect(rep!.team_chat!.total).toBe(1)
+    expect(rep!.team_chat!.truncated).toBe(false)
+    expect(rep!.notes).toEqual([])
   })
 })
