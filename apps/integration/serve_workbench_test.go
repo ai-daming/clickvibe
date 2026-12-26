@@ -3,16 +3,24 @@
 package integration
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 
+	"github.com/ai-daming/clickvibe/apps/internal/host"
 	"github.com/ai-daming/clickvibe/apps/internal/node"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/server"
 )
 
 // TestWorkbenchServe hosts the same real Server / Intake / temporary Git
@@ -27,6 +35,12 @@ import (
 // The Team side stays idle: the browser acceptance script starts the
 // questions itself through POST /fixture/{step}, exactly like the jsdom
 // run's Go fixture.
+//
+// GET /fixture/facts answers the acceptance script's read-back needs with
+// repository facts only (issue status, current question, user comments, the
+// live claim's received comments) plus the serving candidate's git HEAD, so
+// every browser record can cite runtime-proven versions instead of
+// hardcoded ones.
 func TestWorkbenchServe(t *testing.T) {
 	addr := os.Getenv("WORKBENCH_SERVE_ADDR")
 	if addr == "" {
@@ -34,7 +48,27 @@ func TestWorkbenchServe(t *testing.T) {
 	}
 	ctx := t.Context()
 	pr := repo(t)
-	desk, _ := open(t, pr, t.TempDir())
+	// A second local project backs the cross-project switching scenario:
+	// selections and quotes must never cross projects.
+	otherDir := t.TempDir()
+	git(t, otherDir, "init", "-b", "main")
+	git(t, otherDir, "config", "user.name", "ClickVibe Fixture")
+	git(t, otherDir, "config", "user.email", "fixture@example.org")
+	git(t, otherDir, "config", "commit.gpgsign", "false")
+	git(t, otherDir, "commit", "--allow-empty", "-m", "base")
+	other := p.Project{Name: "other", Path: otherDir, Base: "main", Kind: "local", Checks: [][]string{{"test", "-f", "feature.txt"}}}
+	otherHost, err := host.Open(other, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prHost, err := host.Open(pr, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	desk, err := server.New(t.TempDir(), []p.Project{pr, other}, map[string]p.Host{pr.Name: prHost, other.Name: otherHost}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
 	mux := http.NewServeMux()
 	mux.Handle("/", draftConsole(t, desk, true))
 	l, err := net.Listen("tcp", addr)
@@ -53,10 +87,17 @@ func TestWorkbenchServe(t *testing.T) {
 	}
 	runtime := t.TempDir()
 	var mu sync.Mutex
-	var live *node.Client
+	var live, live2 *node.Client
+	var issue, issue2 string
+	ask := map[string]p.Comment{
+		"pause": {RequestID: "hold-question", Role: "lead", NeedsInput: true, Text: "需要哪种格式？"},
+		"ask":   {RequestID: "live-question", Role: "lead", NeedsInput: true, Text: "每页多少条？"},
+		// Two coexisting unanswered holds on one claim (#876 replacement
+		// semantics): the second ask supersedes the displayed question while
+		// the first stays unanswered in the conversation history.
+		"ask2": {RequestID: "hold-question-2", Role: "lead", NeedsInput: true, Text: "是否需要附件上传？"},
+	}
 	advance := func(step string) error {
-		mu.Lock()
-		defer mu.Unlock()
 		// Same live-question holds as the jsdom run (#876): one claim,
 		// replacement asks with fresh request ids.
 		if live == nil {
@@ -67,26 +108,128 @@ func TestWorkbenchServe(t *testing.T) {
 			if j.Claim == "" {
 				return errors.New("claim is empty")
 			}
+			issue = j.Issue.ID
 			live = node.NewClient(srv.URL, "exec", j.Claim, runtime)
 		}
 		if err := live.Log(ctx, p.Event{Agent: "team", Role: "system", Kind: "start", ID: "team." + step}); err != nil {
 			return err
 		}
-		mu.Lock()
-		defer mu.Unlock()
-		ask := map[string]p.Comment{
-			"pause": {RequestID: "hold-question", Role: "lead", NeedsInput: true, Text: "需要哪种格式？"},
-			"ask":   {RequestID: "live-question", Role: "lead", NeedsInput: true, Text: "每页多少条？"},
-		}[step]
-		if ask.RequestID == "" {
+		c, ok := ask[step]
+		if !ok {
+			if step == "claim2" {
+				// A second claim on the unbound issue holds its own Lead
+				// question at the same time as the first claim's question,
+				// so two tickets owe an answer at once.
+				j, e := desk.Claim(ctx)
+				if e != nil {
+					return e
+				}
+				if j.Claim == "" {
+					return errors.New("second claim is empty")
+				}
+				issue2 = j.Issue.ID
+				if live2 == nil {
+					live2 = node.NewClient(srv.URL, "exec", j.Claim, t.TempDir())
+				}
+				if err := live2.Log(ctx, p.Event{Agent: "team", Role: "system", Kind: "start", ID: "team.claim2"}); err != nil {
+					return err
+				}
+				return live2.Comment(ctx, p.Comment{RequestID: "hold-question-3", Role: "lead", NeedsInput: true, Text: "第二张工单：样式规范由谁确认？"})
+			}
+			if step != "unbound" {
+				return fmt.Errorf("unexpected step %q", step)
+			}
+			// A plain repository issue with no source conversation: the
+			// no-source entry must still show the record and offer a quote.
+			i, e := desk.Create(ctx, pr.Name, "导出PDF", "导出PDF格式的报表", "fixture-unbound")
+			if e != nil {
+				return e
+			}
+			t.Logf("unbound fixture issue %s created", i.ID)
 			return nil
 		}
-		return live.Comment(ctx, ask)
+		return live.Comment(ctx, c)
 	}
 	mux.HandleFunc("POST /fixture/{step}", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
 		if err := advance(r.PathValue("step")); err != nil {
 			http.Error(w, err.Error(), 500)
 		}
 	})
+	mux.HandleFunc("GET /fixture/facts", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		facts := map[string]any{"head": servingHead(t), "projects": []string{pr.Name, other.Name}}
+		if issue == "" {
+			writeJSONFix(w, facts)
+			return
+		}
+		it, cs, err := desk.Discussion(r.Context(), pr.Name, issue)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		var users []string
+		for _, c := range cs {
+			if c.Role == "user" {
+				users = append(users, c.Text)
+			}
+		}
+		claim := map[string]any{}
+		if live != nil {
+			received, err := live.Comments(r.Context())
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			texts := make([]string, 0, len(received))
+			for _, c := range received {
+				texts = append(texts, c.Text)
+			}
+			claim["comments"] = texts
+		}
+		facts["issue"] = map[string]any{"id": issue, "status": it.Status, "question_id": it.QuestionID, "user_comments": users}
+		facts["claim"] = claim
+		if issue2 != "" {
+			it2, cs2, err := desk.Discussion(r.Context(), pr.Name, issue2)
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			var users2 []string
+			for _, c := range cs2 {
+				if c.Role == "user" {
+					users2 = append(users2, c.Text)
+				}
+			}
+			facts["issue2"] = map[string]any{"id": issue2, "status": it2.Status, "question_id": it2.QuestionID, "user_comments": users2}
+		}
+		writeJSONFix(w, facts)
+	})
 	<-ctx.Done()
+}
+
+// servingHead resolves the git HEAD of the candidate actually serving this
+// fixture, derived from this file's location at runtime — never hardcoded.
+func servingHead(t *testing.T) string {
+	t.Helper()
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		return ""
+	}
+	// apps/integration/serve_workbench_test.go -> repository root.
+	root := filepath.Dir(filepath.Dir(filepath.Dir(file)))
+	out, err := exec.Command("git", "-C", root, "rev-parse", "HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func writeJSONFix(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		return
+	}
 }
