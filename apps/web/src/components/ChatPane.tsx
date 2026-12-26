@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { apiPost, apiTalk } from '../api/client'
-import type { ConvView, DraftView, Item, Message, TalkTurn } from '../api/types'
+import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react'
+import { ApiError, apiPost, apiTalk } from '../api/client'
+import type { ConvView, DraftView, Item, Message, TicketRecordRef, TalkTurn } from '../api/types'
 import AttachmentEditor, { addPastedFiles, type AttachmentSet } from './AttachmentEditor'
 import { newClientRef } from '../lib/attachments'
-import { conflictMessage, outcomeUnknown, sameFiles, type PendingIntent } from '../lib/writeintent'
+import { continuedDiscussion } from '../lib/derive'
+import { conflictMessage, outcomeUnknown } from '../lib/writeintent'
 import type { ApprovalProps } from './ApproveButton'
 import ChatHeader from './ChatHeader'
 import ChatTimeline, { type BodyTabHint } from './ChatTimeline'
@@ -11,11 +12,21 @@ import { currentQuestion, issueNotice, itemWaitId, scopedChatItem, type DetailRe
 import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionStore'
 import { useBodyDecision } from './useBodyDecision'
 import { draftKey, pendingDraft, pendingTalk, useIntakeOperation } from './intakeOperation'
-import { continuedDiscussion } from '../lib/derive'
 import type { OpsLocateTarget } from './ops/contracts'
 
 export { devDividerApplies, devDividerIndex } from './ChatTimeline'
 export { pendingDraft } from './intakeOperation'
+
+// A removable quote pointing at one specific ticket record (#953). The
+// workspace passes it when the user asks from a ticket detail; the
+// composer renders it as a removable chip and sends it as the talk
+// request's `record` field. The main input never becomes a public
+// comment: quote or not, ordinary sends go to the conversation's
+// assistant only.
+export interface ComposerQuote {
+  ref: TicketRecordRef
+  label: string
+}
 
 // The timeline and unsent draft follow the conversation through binding.
 // Input submitted in a private operation belongs to that operation.
@@ -44,6 +55,14 @@ interface Props extends ApprovalProps {
   // #952: in-app read-only navigation to one of the conversation's verified
   // associations (existing project+issue entry; never creates a link).
   onOpenIssue?: (project: string, issue: string) => void
+  // #953: quote carried from a ticket detail ("就此提问"). Rendered as a
+  // removable chip; removal is local, and onQuoteRemove lets the workspace
+  // clear its own copy so the quote does not reappear on return.
+  quote?: ComposerQuote | null
+  onQuoteRemove?: () => void
+  // #953: the timeline's internal scroll container, for per-conversation
+  // scroll position restore by the workspace.
+  scrollContainerRef?: MutableRefObject<HTMLDivElement | null>
 }
 
 export default function ChatPane(props: Props) {
@@ -78,55 +97,45 @@ const ACTION_LABELS: Record<string, string> = {
   reject_body: '拒绝正文修改',
 }
 
-function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, roundTimeoutMs, onLocate, detailRead, bodyDecisionStore, readIntakeSnapshot, bodyTabHint, targetBranch, onOpenProjectRules, onOpenIssue, ...approval }: Props) {
+function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, roundTimeoutMs, onLocate, detailRead, bodyDecisionStore, readIntakeSnapshot, bodyTabHint, targetBranch, onOpenProjectRules, onOpenIssue, quote: quoteProp, onQuoteRemove, scrollContainerRef, ...approval }: Props) {
   const { actionBusy, onActionBusyChange, onConflict, onRefresh } = approval
   const devMode = !!conv.issue_id
-  // #952: server-controlled opt-in. Without it, a bound conversation keeps
-  // the legacy single-issue composer (issue comments only); with it the
-  // same private requirements thread stays usable beside the issue target.
-  const continued = continuedDiscussion(conv)
-  const [inputOwner, setInputOwner] = useState<'private-draft' | 'private-talk' | 'issue'>(() => {
-    // Legacy (no opt-in) bound conversations keep the issue-comment composer.
-    // #952: the ordinary composer of an opted-in conversation belongs to the
-    // owner-private thread on entry, remount and through binding; the work
-    // item is an explicit target selection.
-    if (devMode && !continued) return 'issue'
-    return pendingTalk(conv) ? 'private-talk' : 'private-draft'
-  })
+  // #953: the main input only ever reaches the conversation's assistant.
+  // Without the server's continued-discussion opt-in (#952), a bound
+  // conversation has no talk route — the composer is disabled with an
+  // explicit notice, and the independent ticket operations stay usable.
+  const talkAllowed = !devMode || continuedDiscussion(conv)
   const [text, setText] = useState(() => pendingTalk(conv)?.text ?? '')
   const [atts, setAtts] = useState<AttachmentSet>(() => {
     const talk = pendingTalk(conv)
     return { files: talk?.files.map((file) => ({ file })) ?? [], refs: talk?.refs ?? [] }
   })
-  // The result identity visible when the draft was composed. Replies and
-  // talk messages carry it as expected_wait_id, so a poll that switches
-  // to a different question cannot silently reroute the send.
-  const [draftWaitId, setDraftWaitId] = useState<string | null>(null)
+  // The removable quote: owned by the composer once mounted, initialized
+  // from the workspace prop or an unsent pending talk that carried one.
+  const [quote, setQuote] = useState<ComposerQuote | null>(() => {
+    const pending = pendingTalk(conv)
+    if (pending?.record) return { ref: pending.record, label: pending.quoteLabel ?? quoteLabel(pending.record) }
+    return quoteProp ?? null
+  })
+  useEffect(() => {
+    // A newly passed quote (different ticket detail entry) replaces the
+    // chip; an already-removed quote stays removed only until the
+    // workspace itself clears it via onQuoteRemove.
+    if (quoteProp) setQuote((current) => (current?.ref === quoteProp.ref ? current : quoteProp))
+  }, [quoteProp])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [pendingAction, setPendingAction] = useState<{ action: string; requestId: string } | null>(null)
-  const [waitingForLead, setWaitingForLead] = useState<string | null>(null)
-  // Attachments already delivered by a successful files-only talk of the
-  // pending reply. The reply action cannot carry files, so when it fails
-  // after the upload succeeded, a retry must resubmit only the reply
-  // text — the delivered attachments are shown as sent and never
-  // re-uploaded.
-  const [sentAtts, setSentAtts] = useState<string[] | null>(null)
-  // Pending write intent of the composer (see lib/writeintent): an unknown
-  // outcome (lost response, timeout, 5xx) keeps the same request id so the
-  // server reconciles the retry into at most one effect; any content or
-  // mode change starts a fresh intent. The intent survives status changes:
-  // a reply already written whose response was lost stays a reply (same id,
-  // same expected_status) even when a poll shows the desk as available.
-  const [intent, setIntent] = useState<PendingIntent | null>(null)
-  // Pending attachment upload round, independent of the text intent: the
-  // identity is saved BEFORE the request goes out, so a lost receipt
-  // retries the same upload id instead of re-generating one (duplicate
-  // upload). Editing the reply text never changes it; replacing the File
-  // objects or the valid references does.
-  const [pendingUpload, setPendingUpload] = useState<{
-    requestId: string; refsJson: string; files: File[]; replyHold: string | null; waitId: string; label: string
+  // Explicit answer intent (#950): only an explicit gesture (option click
+  // or 「答复问题」) answers a live question; ordinary sends always go to
+  // the conversation thread. An unknown outcome keeps the same request id
+  // so the server reconciles the retry into at most one effect.
+  const [intent, setIntent] = useState<{
+    requestId: string
+    text: string
+    waitId: string
+    status: string
   } | null>(null)
   // Direct option answers carry their own identity, separate from the
   // composer intent: clicking an option never consumes or clears the typed
@@ -151,109 +160,28 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     null | { kind: 'stale' } | { kind: 'answered'; text: string }
   >(null)
 
-  if (devMode && inputOwner !== 'issue' && !continued) {
-    // A first binding keeps an ordinary unsent draft. Once used for a
-    // private send, the input can only be recovered as part of that talk.
-    // #952: under the opt-in the private owner stays valid after binding.
-    if (inputOwner === 'private-talk') {
-      setText('')
-      setAtts({ files: [], refs: [] })
-      setDraftWaitId(null)
-    }
-    setError(null)
-    setInputOwner('issue')
-  }
   const draft = pendingDraft(conv)
-  const inputOwnerRef = useRef(inputOwner)
-  useLayoutEffect(() => { inputOwnerRef.current = inputOwner }, [inputOwner])
   const clearComposer = useCallback(() => {
-    // A private talk receipt/settlement belongs to the private thread only.
-    // If the user has explicitly moved to the work-item target, their draft
-    // and target must stay intact rather than being wiped by a late receipt.
-    if (inputOwnerRef.current === 'issue') return
     setText('')
     setAtts({ files: [], refs: [] })
-    setDraftWaitId(null)
-    setInputOwner('private-draft')
-  }, [])
+    setQuote(null)
+    onQuoteRemove?.()
+  }, [onQuoteRemove])
   const intake = useIntakeOperation(conv, roundTimeoutMs, onRefresh, readIntakeSnapshot, clearComposer)
-  // #952: under continued discussion the composer can address the private
-  // requirements thread (conversation_id talk) or the work item; explicit
-  // operations keep their own targets. Legacy (no flag) has one owner.
-  const privateMode = !devMode || (continued && inputOwner !== 'issue')
-  // Intake side operations (private talk, draft confirm/reuse, explicit
-  // start) need the discussion service regardless of which composer target
-  // is currently selected. Issue comments and header operations do not.
-  const intakeLocked = !modelEnabled || intake.running || !!intake.pending
-  const privateLocked = privateMode && intakeLocked
-  const composerDisabled = busy || privateLocked
-  // Reconcile an unchanged operation on its original endpoint even after a
-  // poll. An edited message uses the ticket's current status. An attachment
-  // upload has its own identity, independent of edits to the reply text.
+  const composerDisabled = !talkAllowed || busy || intake.running ||
+    (!!intake.pending && !['settled', 'received'].includes(intake.pending.state))
+  // A pending explicit answer is a reconciliation, not a fresh send: the
+  // primary button (and the shortcut) must say so instead of hiding an
+  // old-answer retry behind 「发送」.
   const trimmed = text.trim()
   const rows = atts.refs.map((r) => ({ name: r.name.trim(), ref: r.ref.trim() }))
   const validRefs = rows.filter((r) => r.name && r.ref)
   const files = atts.files.map((f) => f.file)
-  const refsJson = JSON.stringify(validRefs)
-  const scope = JSON.stringify([conv.project, conv.issue_id])
-  const retryUpload = pendingUpload && pendingUpload.refsJson === refsJson && sameFiles(pendingUpload.files, files)
-  const retryTalk = intent?.kind === 'talk' && intent.scope === scope && intent.text === trimmed &&
-    intent.refsJson === refsJson && sameFiles(intent.files, files)
-  const retryReply = intent?.kind === 'reply' && intent.text === trimmed
+  const retryReply = !!intent && intent.text === trimmed
   const waitId = itemWaitId(item)
   const currentQuestionId = item?.question_id ?? ''
   const convIssueId = conv.issue_id ?? ''
-  // A live question keeps a plain send on the talk path; answering is an
-  // explicit gesture (option click or 「答复问题」) or an unclassified hold
-  // clarification, never an inference from needs_input with a question shown.
-  // #952: a private continued send is never a reply to the work item.
-  const wantsReply = privateMode ? false : retryUpload || retryReply ||
-    (!retryTalk && item?.status === 'needs_input' && !currentQuestion(item))
-  const activeLead = item?.status === 'running' && item.progress?.stage !== '等待合入'
-  const expectedWaitId = draftWaitId ?? waitId
-  const draftWaitChanged = devMode && draftWaitId !== null && draftWaitId !== waitId
-  const draftNeedsReview = draftWaitChanged && !retryTalk && !retryReply && !retryUpload
-  // Ordinary comments can release nothing (#950): they still carry the
-  // wait identity the composer saw (#876 barrier) but the Server treats
-  // them as supplements — only a bound reply or option answer clears a
-  // question. A shown question binds to its verified wait identity; a live
-  // Lead question binds to the question ID the desk exposed.
-  const commentWaitId = currentQuestion(item) ? waitId : activeLead ? item?.question_id ?? '' : ''
-  // A pending reply or reply-bound upload is a reconciliation, not a fresh
-  // send: the primary button (and the shortcut, which triggers the same
-  // action) must say so instead of hiding an old-reply retry behind 「发送」.
-  // A plain talk retry keeps its 「发送」 label — it reconciles a comment.
-  const retryReplyLabel = retryReply
-    ? (intent?.kind === 'reply' ? intent.label : '说明')
-    : retryUpload
-      ? (pendingUpload?.label || '答复')
-      : ''
   const resultNotice = issueNotice(item)
-  const recipient: { label: string; detail?: string; placeholder: string } = privateMode
-    ? {
-        label: '需求讨论 · 私有',
-        detail: devMode ? '普通发送只进入私有需求讨论，不会写入工单评论；工单留言请先明确选择目标。' : undefined,
-        placeholder: '继续描述或补充需求…',
-      }
-    : composerRecipient(devMode, item, activeLead, retryReplyLabel || null)
-  const lastLead = [...(issueMessages ?? conv.messages)].reverse().find((message) => message.role === 'lead')
-  const leadReceipt = JSON.stringify([lastLead?.at, lastLead?.text])
-  useEffect(() => {
-    setWaitingForLead((baseline) => baseline === leadReceipt && activeLead ? baseline : null)
-  }, [activeLead, leadReceipt])
-  // The comparable wait identity an attachment-riding reply is bound to:
-  // a needs_input hold keeps its [waitId, detail] pair; a running team
-  // question keeps ['running', questionId] — the question the composer
-  // saw. An unchanged question lets the reply text deliver after the
-  // upload; a replaced question (or status change) fails the comparison
-  // and blocks the stale body instead of echoing the old hold as null.
-  const replyHold = item?.status === 'needs_input'
-    ? JSON.stringify([waitId, waitId ? '' : item.detail])
-    : currentQuestion(item) && waitId
-      ? JSON.stringify(['running', waitId])
-      : null
-  const currentReplyHold = useRef(replyHold)
-  useLayoutEffect(() => { currentReplyHold.current = replyHold }, [replyHold])
   const activeOptionIntent =
     optionIntent &&
     currentQuestionId &&
@@ -288,213 +216,103 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   const sending = useRef(false)
   const optionSending = useRef(false)
 
-  const submitTalk = (payload: Record<string, unknown>) => apiTalk(payload, files, roundTimeoutMs)
+  const updateAttachments = (next: AttachmentSet) => setAtts(next)
 
-  const updateDraftWait = (nextText: string, nextAtts: AttachmentSet) => {
-    // #952: the wait-identity guard belongs to issue-side drafts only.
-    if (!devMode || privateMode) return
-    if (nextText || nextAtts.files.length || nextAtts.refs.length) {
-      setDraftWaitId((current) => current ?? waitId)
-    } else {
-      setDraftWaitId(null)
-    }
-  }
-  const updateAttachments = (next: AttachmentSet) => {
-    updateDraftWait(text, next)
-    setAtts(next)
-  }
-
-  const send = async (explicitAnswer = false) => {
-    const answering = explicitAnswer && !!currentQuestion(item)
-    const replyRound = wantsReply || answering
-    if (composerDisabled || sending.current || optionSending.current || draftNeedsReview) return
+  const send = async () => {
+    if (composerDisabled || sending.current || optionSending.current) return
+    // #953: the main input only ever reaches the conversation's assistant.
+    // A pending unresolved answer keeps its own explicit reconciliation
+    // entry (the banner's 「核对原答复」 button); a send whose text happens
+    // to coincide with that answer is still an ordinary follow-up and
+    // never turns into a reply — its attachments stay on the talk path.
     setError(null)
-    for (let i = 0; !retryReply && i < rows.length; i++) {
+    for (let i = 0; i < rows.length; i++) {
       if (!!rows[i].name !== !!rows[i].ref) {
         setError(`第 ${i + 1} 条引用的名称与地址必须同时填写`)
         return
       }
     }
-    if (!trimmed && !atts.files.length && !validRefs.length) {
+    if (!trimmed && !atts.files.length && !validRefs.length && !quote) {
       setError('请输入消息或添加附件')
-      return
-    }
-    if (replyRound && retryTalk && !retryUpload) {
-      // #950: an unresolved plain comment with the same content keeps its
-      // own request identity. An answer gesture must not fork a second
-      // upload (new id) beside it — the original comment has to be
-      // reconciled on its own endpoint first (#876).
-      setError('上一条相同内容的工单留言结果未确认。请先用「发送」核对原留言，再答复问题。')
-      return
-    }
-    if (privateMode) {
-      setInputOwner('private-talk')
-      await intake.send(text, files, atts.refs, async () => {
-        const turn = await apiTalk<TalkTurn>({
-          project: conv.project, conversation_id: conv.id, text: trimmed, attachments: validRefs,
-        }, files, roundTimeoutMs)
-        if (turn?.conversation_id !== conv.id) throw new Error('未收到原会话回执')
-      })
-      return
-    }
-    if (replyRound && !trimmed && !retryUpload) {
-      setError(currentQuestion(item) ? '答复需要文字内容，请先输入答复正文' : '请先填写说明，再发送附件。')
       return
     }
     sending.current = true
     setBusy(true)
-    const replyLabel = retryReply ? intent.label : answering ? '答复' : '说明'
-    let phase = replyRound ? replyLabel : devMode ? '工单留言' : '需求讨论'
     try {
-      if (replyRound) {
-        // The reply action cannot carry files. When valid attachments are
-        // pending, they ride a files-only dev talk comment first; the
-        // text itself goes through the reply action exactly once, so
-        // neither the attachments nor the reply text is duplicated.
-        if (!retryReply && (atts.files.length || validRefs.length)) {
-          phase = '附件发送'
-          const uploadId = retryUpload ? pendingUpload.requestId : newClientRef()
-          const originalHold = retryUpload ? pendingUpload.replyHold : replyHold
-          const uploadWaitId = retryUpload ? pendingUpload.waitId : commentWaitId
-          // Saved before the request: a lost receipt retries this exact
-          // upload round instead of creating a duplicate one.
-          setPendingUpload({ requestId: uploadId, refsJson, files, replyHold: originalHold, waitId: uploadWaitId, label: replyLabel })
-          await submitTalk({
-            project: conv.project,
-            text: '',
-            issue: conv.issue_id,
-            attachments: validRefs,
-            request_id: uploadId,
-            expected_wait_id: uploadWaitId,
-          })
-          // The upload round committed: record what was delivered and
-          // drop it from the composer so a retry cannot send it again.
-          setSentAtts((prev) => [
-            ...(prev ?? []),
-            ...atts.files.map((f) => f.file.name),
-            ...validRefs.map((r) => r.name),
-          ])
-          setAtts({ files: [], refs: [] })
-          setPendingUpload(null)
-          if (!trimmed) {
-            setDraftWaitId(null)
-            onRefresh()
-            return
-          }
-          if (draftWaitChanged || originalHold === null || currentReplyHold.current !== originalHold) {
-            setError('附件已送达。工单状态已变化，请按当前收件人核对后发送草稿。')
-            onRefresh()
-            return
-          }
-        }
-        // The reply intent carries its original identity: same text is the
-        // same reply (same id, always bound to needs_input); edited text is
-        // a new intent. The route and identity are independent of the
-        // desk status a poll may currently show.
-        const replyIntent =
-          retryReply
-            ? intent
-            : {
-                requestId: newClientRef(),
-                kind: 'reply' as const,
-                text: trimmed,
-                waitId: expectedWaitId,
-                label: replyLabel,
-                // The desk status the answer was composed under; a retry
-                // reconciles the original request, not the current poll.
-                status: item?.status ?? '',
-              }
-        setIntent(replyIntent)
-        phase = replyLabel
-        await apiPost('/api/actions', {
+      await intake.send(text, files, atts.refs, quote?.ref, quote?.label, async () => {
+        const turn = await apiTalk<TalkTurn>({
           project: conv.project,
-          issue: conv.issue_id,
-          action: 'reply',
-          text: trimmed,
-          expected_status: replyIntent.status,
-          expected_wait_id: replyIntent.waitId,
-          request_id: replyIntent.requestId,
-        })
-      } else {
-        const payload: Record<string, unknown> = {
-          project: conv.project,
-          issue: conv.issue_id,
+          conversation_id: conv.id,
           text: trimmed,
           attachments: validRefs,
-        }
-        const talkIntent = retryTalk ? intent : {
-          requestId: newClientRef(), kind: 'talk' as const, scope, text: trimmed, refsJson, files,
-          waitId: commentWaitId,
-          leadReceipt: activeLead ? leadReceipt : null,
-        }
-        payload.request_id = talkIntent.requestId
-        payload.expected_wait_id = talkIntent.waitId
-        setIntent(talkIntent)
-        await submitTalk(payload)
-        if (talkIntent.leadReceipt !== null) setWaitingForLead(talkIntent.leadReceipt)
-      }
-      setText('')
-      // An unresolved reply only reconciles its original text. Files added
-      // afterwards remain available for a separate send.
-      if (!retryReply) setAtts({ files: [], refs: [] })
-      if (!retryReply || (!files.length && !atts.refs.length)) setDraftWaitId(null)
-      setSentAtts(null)
-      setIntent(null)
-      setPendingUpload(null)
-      onRefresh()
-    } catch (err) {
-      const conflict = conflictMessage(err)
-      if (conflict) {
-        // 409: the ticket moved while this operation was in flight. The
-        // body is never echoed; the intent and ids are kept so a retry
-        // reconciles the same operation, the ticket is refreshed, and a
-        // failed refresh keeps the composer and this diagnostic intact.
-        setError(`${phase}失败。${conflict}`)
-        onRefresh()
-      } else {
-        // Failure keeps the typed text and pending attachments — and the
-        // request identities — untouched for a reconciled retry.
-        const unknown = outcomeUnknown(err)
-        const cause = err instanceof Error ? err.message : '发送失败'
-        if (!unknown) {
-          setIntent(null)
-          setPendingUpload(null)
-        }
-        setError(`${phase}${unknown ? '结果未确认' : '失败'}。${cause}`)
-        if (unknown) onRefresh()
-      }
+          ...(quote ? { record: quote.ref } : {}),
+        }, files, roundTimeoutMs)
+        // A 2xx without the expected conversation receipt is not a definite
+        // failure: the write may already be journaled, so it follows the
+        // unknown-outcome path (#953) instead of unlocking a resend.
+        if (turn?.conversation_id !== conv.id) throw new ApiError(200, '未收到原会话回执')
+      })
+      return
     } finally {
       sending.current = false
       setBusy(false)
     }
   }
 
-  // Any unresolved issue-side operation keeps its target and reconciliation
-  // entries (original request id, wait identity, endpoint) until the user
-  // explicitly resets or reconciles it. Under #952 the work item is not the
-  // default target, so a target switch must never silently drop this state.
-  const issueTargetPending = !!intent || pendingUpload !== null
-  const switchComposerOwner = (owner: 'private-talk' | 'issue') => {
-    if (!continued || owner === inputOwner || issueTargetPending) return
-    // The two targets are separate conversations with separate visibility:
-    // composed content never crosses a target switch. Pending private input
-    // stays in the intake store under this conversation and is recovered
-    // only when the private target is selected again.
-    if (owner === 'issue') {
-      setText('')
-      setAtts({ files: [], refs: [] })
-    } else {
-      const pending = pendingTalk(conv)
-      setText(pending?.text ?? '')
-      setAtts({
-        files: pending?.files.map((file) => ({ file })) ?? [],
-        refs: pending?.refs ?? [],
-      })
-    }
-    setDraftWaitId(null)
+  const sendAnswer = async () => {
+    // An unresolved original answer reconciles even after the question it
+    // answered disappeared; a fresh gesture needs the live question (#950).
+    if (composerDisabled || sending.current || optionSending.current || (!currentQuestion(item) && !retryReply)) return
     setError(null)
-    setSentAtts(null)
-    setInputOwner(owner)
+    if (!trimmed) {
+      setError('答复需要文字内容，请先输入答复正文')
+      return
+    }
+    if (atts.files.length || validRefs.length) {
+      setError('答复只发送文字。附件请先点「发送」进入原会话，再答复问题。')
+      return
+    }
+    sending.current = true
+    setBusy(true)
+    try {
+      const replyIntent = retryReply
+        ? intent!
+        : { requestId: newClientRef(), text: trimmed, waitId, status: item?.status ?? '' }
+      setIntent(replyIntent)
+      await apiPost('/api/actions', {
+        project: conv.project,
+        issue: conv.issue_id,
+        action: 'reply',
+        text: trimmed,
+        expected_status: replyIntent.status,
+        expected_wait_id: replyIntent.waitId,
+        request_id: replyIntent.requestId,
+      })
+      setText('')
+      setIntent(null)
+      onRefresh()
+    } catch (err) {
+      const conflict = conflictMessage(err)
+      if (conflict) {
+        // 409: the ticket moved while this operation was in flight. The
+        // body is never echoed; the intent is kept only for a definite
+        // rejection it is dropped, the ticket refreshed.
+        setIntent(null)
+        setError(`答复失败。${conflict}`)
+        onRefresh()
+      } else {
+        // Failure keeps the typed text and the request identity untouched
+        // for a reconciled retry.
+        const unknown = outcomeUnknown(err)
+        const cause = err instanceof Error ? err.message : '发送失败'
+        if (!unknown) setIntent(null)
+        setError(`答复${unknown ? '结果未确认' : '失败'}。${cause}`)
+        if (unknown) onRefresh()
+      }
+    } finally {
+      sending.current = false
+      setBusy(false)
+    }
   }
 
   const answerOption = async (questionId: string, optionText: string) => {
@@ -644,6 +462,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         onAnswerOption={(questionId, option) => void answerOption(questionId, option)}
         bodyDecision={bodyDecision}
         bodyTabHint={bodyTabHint}
+        flowScrollRef={scrollContainerRef}
       />
 
       <div className="max-h-[55dvh] shrink-0 space-y-2 overflow-y-auto border-t border-line px-4 py-3">
@@ -655,10 +474,10 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             })}
           />
         )}
-        {conv.dev_round && (!conv.issue_id || continued) && !draft && (
+        {conv.dev_round && (!conv.issue_id || continuedDiscussion(conv)) && !draft && (
           <div className="flex flex-wrap items-center gap-2 rounded-xl bg-accentSoft px-3 py-2 text-sm">
             <span>需求看起来已经清楚了。</span>
-            <button type="button" data-testid="start-development" disabled={intakeLocked} onClick={() => void intake.decide({ kind: 'start', round: conv.dev_round! })} className="rounded-lg bg-accent px-3 py-1 text-sm text-white disabled:opacity-50">
+            <button type="button" data-testid="start-development" disabled={!talkAllowed || !modelEnabled || intake.running || !!intake.pending} onClick={() => void intake.decide({ kind: 'start', round: conv.dev_round! })} className="rounded-lg bg-accent px-3 py-1 text-sm text-white disabled:opacity-50">
               开始开发
             </button>
           </div>
@@ -690,24 +509,6 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             )}
           </div>
         )}
-        {sentAtts && sentAtts.length > 0 && (
-          <div className="space-y-1 rounded-xl bg-ok/10 px-3 py-2 text-sm" role="status" data-testid="sent-attachments">
-            <div>
-              <span className="font-medium">已发送附件：</span>
-              {sentAtts.join('、')}
-              <span className="text-inkMuted">（已送达，重试不会重复发送）</span>
-            </div>
-            {retryReply ? (
-              <div data-testid="pending-reply">
-                <span className="font-medium">待重试{intent?.kind === 'reply' ? intent.label : '说明'}：</span>
-                {text.trim()}
-                <span className="text-inkMuted">（送达结果待确认，重试只核对文字）</span>
-              </div>
-            ) : text.trim() ? (
-              <div>其余内容待确认，重试不会重复发送已确认的附件。</div>
-            ) : null}
-          </div>
-        )}
         {activeOptionIntent && (
           <div
             className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-accentSoft px-3 py-2 text-sm"
@@ -734,35 +535,30 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             )}
           </div>
         )}
-        {((retryTalk || retryReply || retryUpload) || (continued && issueTargetPending)) && !busy && (
-          <div className="flex items-center justify-between rounded-xl bg-accentSoft px-3 py-2 text-sm" role="status" data-testid="intent-pending">
-            <span>结果未确认，重试将核对原操作。原操作为{retryReply ? (intent?.kind === 'reply' ? intent.label : '说明') : retryUpload ? '附件发送' : '工单留言'}。</span>
-            <button
-              type="button"
-              data-testid="intent-reset"
-              onClick={() => {
-                setIntent(null)
-                setPendingUpload(null)
-                setError(null)
-                setDraftWaitId(waitId)
-              }}
-              className="ml-3 shrink-0 rounded-md border border-line px-2 py-0.5 text-xs text-ink hover:bg-surface"
-            >
-              改为新消息
-            </button>
-          </div>
-        )}
-        {draftNeedsReview && (
-          <div role="status" className="flex items-center justify-between gap-2 rounded-xl bg-accentSoft px-3 py-2 text-sm">
-            <span>起草期间工单的等待事项已变化。请核对当前说明和草稿。</span>
-            <button type="button" className="shrink-0 underline" onClick={() => {
-              setIntent(null)
-              setPendingUpload(null)
-              setDraftWaitId(waitId)
-              setError(null)
-            }}>
-              已核对，改发当前工单
-            </button>
+        {intent && !busy && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-accentSoft px-3 py-2 text-sm" role="status" data-testid="intent-pending">
+            <span className="min-w-0 break-words">答复「{intent.text}」结果未确认。重试将核对原答复操作（原请求 ID、原等待身份）；普通发送不受影响，仍进入原会话。</span>
+            <span className="ml-auto flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                data-testid="intent-retry"
+                onClick={() => void sendAnswer()}
+                className="rounded-md border border-line px-2 py-0.5 text-xs text-ink hover:bg-surface"
+              >
+                核对原答复
+              </button>
+              <button
+                type="button"
+                data-testid="intent-reset"
+                onClick={() => {
+                  setIntent(null)
+                  setError(null)
+                }}
+                className="rounded-md border border-line px-2 py-0.5 text-xs text-ink hover:bg-surface"
+              >
+                改为新消息
+              </button>
+            </span>
           </div>
         )}
         {error && (
@@ -784,19 +580,24 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
               : '原问题已变更或已回答，已刷新原问题，未向新问题提交。请核对当前问题后再答复。'}
           </div>
         )}
-        {privateMode && !modelEnabled && (
-          <p className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger" role="alert">
-            需求讨论暂时不可用（讨论服务或模型未启用）。已有工单仍可查看和留言。
+        {!talkAllowed && (
+          <p className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger" role="status" data-testid="discussion-unavailable">
+            该工单的需求讨论已停用，主输入不再接收新消息。工单操作与明确留言仍可用。
           </p>
         )}
-        {privateMode && intake.notice && <p role="status" className="break-words text-sm">{intake.notice}</p>}
-        {privateMode && intake.running && !intake.pending && (
+        {talkAllowed && !modelEnabled && (
+          <p className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger" role="alert">
+            需求讨论暂时不可用（讨论服务或模型未启用）。已有工单仍可查看，工单操作与明确留言仍可用。
+          </p>
+        )}
+        {talkAllowed && intake.notice && <p role="status" className="break-words text-sm">{intake.notice}</p>}
+        {talkAllowed && intake.running && !intake.pending && (
           <p className="text-sm text-inkMuted" role="status">
             原会话正在处理本轮讨论。 <button type="button" className="text-accent underline" onClick={onRefresh}>刷新原会话</button>
           </p>
         )}
-        {privateMode && intake.pending?.state === 'writing' && <p className="break-words text-sm" role="status">{intake.pending.message}</p>}
-        {privateMode && intake.pending && intake.pending.state !== 'writing' && (
+        {talkAllowed && intake.pending?.state === 'writing' && <p className="break-words text-sm" role="status">{intake.pending.message}</p>}
+        {talkAllowed && intake.pending && intake.pending.state !== 'writing' && (
           <div className="space-y-1 rounded-lg bg-accentSoft px-3 py-2 text-sm">
             <p className="break-words" role={intake.pending.state === 'unknown' ? 'alert' : 'status'}>
               {intake.pending.message ?? '正在读取原会话…'}
@@ -817,45 +618,37 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             </div>
           </div>
         )}
-        {continued && devMode && (
-          <div className="flex flex-wrap items-center gap-2 text-xs" role="group" aria-label="发送目标" data-testid="composer-target">
+        <div id="composer-recipient" className="text-xs text-inkMuted">
+          <p className="font-medium text-ink">需求讨论 · 私有</p>
+          {devMode && <p>普通发送进入原会话需求讨论，不会写入工单评论；工单留言与答复请使用明确操作。</p>}
+        </div>
+        {quote && (
+          <div className="flex items-center justify-between gap-2 rounded-lg bg-surfaceRaised px-3 py-1.5 text-xs ring-1 ring-line" data-testid="composer-quote" role="group" aria-label="引用的工单记录">
+            <span className="min-w-0 break-words">
+              <span className="font-medium">引用：</span>
+              {quote.label}
+            </span>
             <button
               type="button"
-              aria-pressed={privateMode}
-              disabled={actionBusy || busy || issueTargetPending}
-              onClick={() => switchComposerOwner('private-talk')}
-              className={`rounded-md border px-2 py-0.5 ${privateMode ? 'border-accent text-accent' : 'border-line text-inkMuted hover:bg-surface'}`}
+              data-testid="composer-quote-remove"
+              aria-label="移除引用"
+              onClick={() => {
+                setQuote(null)
+                onQuoteRemove?.()
+              }}
+              className="shrink-0 rounded-md border border-line px-2 py-0.5 text-xs text-ink hover:bg-surface"
             >
-              私有需求讨论
-            </button>
-            <button
-              type="button"
-              aria-pressed={!privateMode}
-              disabled={actionBusy || busy || issueTargetPending}
-              onClick={() => switchComposerOwner('issue')}
-              className={`rounded-md border px-2 py-0.5 ${!privateMode ? 'border-accent text-accent' : 'border-line text-inkMuted hover:bg-surface'}`}
-            >
-              工单留言
+              移除
             </button>
           </div>
         )}
-        <div id="composer-recipient" className="text-xs text-inkMuted">
-          <p className="font-medium text-ink">{recipient.label}</p>
-          {recipient.detail && <p>{recipient.detail}</p>}
-        </div>
-        {activeLead && waitingForLead === leadReceipt && (
-          <p role="status" className="text-xs text-inkMuted">已写入工单评论，等待 Lead 回复。</p>
-        )}
         <textarea
-          aria-label={privateMode ? '需求讨论输入框' : '开发对话输入框'}
+          aria-label="需求讨论输入框"
           aria-describedby="composer-recipient"
-          placeholder={recipient.placeholder}
+          placeholder="继续描述或补充需求…"
           value={text}
           disabled={composerDisabled}
-          onChange={(e) => {
-            updateDraftWait(e.target.value, atts)
-            setText(e.target.value)
-          }}
+          onChange={(e) => setText(e.target.value)}
           onPaste={(e) => { if (!composerDisabled) addPastedFiles(e, atts, updateAttachments, setError) }}
           onKeyDown={(e) => {
             if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
@@ -872,8 +665,8 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             <button
               type="button"
               data-testid="send-answer"
-              disabled={composerDisabled || draftNeedsReview}
-              onClick={() => void send(true)}
+              disabled={composerDisabled}
+              onClick={() => void sendAnswer()}
               className="rounded-lg border border-accent px-4 py-1.5 text-sm font-medium text-accent hover:bg-accentSoft disabled:opacity-50"
             >
               答复问题
@@ -882,57 +675,31 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
           <button
             type="button"
             onClick={() => void send()}
-            disabled={composerDisabled || draftNeedsReview}
+            disabled={composerDisabled || !modelEnabled}
+            title={!modelEnabled ? '讨论服务或模型未启用' : undefined}
             className="rounded-lg bg-accent px-4 py-1.5 text-sm font-medium text-white hover:opacity-90 disabled:opacity-50"
           >
             {busy
-              ? (retryReplyLabel ? '核对中…' : '发送中…')
+              ? '发送中…'
               : intake.pending?.state === 'writing' && intake.pending.operation.kind === 'talk'
                 ? '发送中…'
-                : retryReplyLabel ? `核对${retryReplyLabel}` : '发送'}
+                : '发送'}
           </button>
         </div>
       </div>
     </section>
   )
 }
-function composerRecipient(devMode: boolean, item: Item | undefined, activeLead: boolean, retryReplyLabel: string | null = null) {
-  if (!devMode) return { label: '需求讨论 · 私有', placeholder: '继续描述或补充需求…' }
-  const proposalNote = item?.proposal
-    ? '正文修改提案请在「工单正文」中采纳或拒绝；这里的留言不会代替正文决定。'
-    : ''
-  if (retryReplyLabel) {
-    const placeholder = currentQuestion(item)
-      ? '核对原答复时无需改动；要发新消息请先点「改为新消息」。'
-      : '原问题已不在，重试仍核对原答复请求；要发新消息请先点「改为新消息」。'
-    return {
-      label: `核对${retryReplyLabel} · 结果未确认`,
-      detail: `主按钮和快捷键重试的是原来的${retryReplyLabel}请求（原请求 ID、原等待身份），不会改道、不会重复发送；要发新的工单留言，请先点「改为新消息」。`,
-      placeholder,
-    }
-  }
-  if (currentQuestion(item)) {
-    return {
-      label: '工单留言 · 不结束当前问题',
-      detail: ['发送仅作为工单留言，不会答复当前问题；要答复，请点击问题选项或选择「答复问题」。', proposalNote].filter(Boolean).join(' '),
-      placeholder: '给团队留言或补充说明…',
-    }
-  }
-  if (activeLead) return { label: 'Lead · 同步至工单评论', detail: proposalNote || undefined, placeholder: '给 Lead 留言…' }
-  if (item?.status === 'needs_input') {
-    return { label: '提交说明 · 同步至工单评论', detail: proposalNote || undefined, placeholder: '填写工单说明…' }
-  }
 
-  const detail = item?.progress?.stage === '等待合入' ? '当前在合并队列。留言不会立即暂停合并。' : {
-    available: '当前无活跃团队，等待团队领取。',
-    starting: '已领取，等待团队启动。',
-    blocked: issueNotice(item) ? '' : '当前受阻，暂无活跃团队。',
-    paused: issueNotice(item) ? '' : '工单已暂停。留言不会恢复工单。',
-    approval: '当前待批准。留言不会批准交付或暂停合并。',
-    closed: '工单已关闭。',
-    cancelled: '工单已取消。',
-  }[item?.status ?? ''] ?? '当前团队状态待确认。'
-  return { label: '工单留言', detail: [detail, !issueNotice(item) && item?.detail, proposalNote].filter(Boolean).join(' '), placeholder: '在工单中留言…' }
+// Human-readable locator summary for a ticket record reference.
+export function quoteLabel(ref: TicketRecordRef): string {
+  const issue = `Issue #${ref.issue_id}`
+  if (ref.comment_id) return `${issue} · 评论`
+  if (ref.event_id) return `${issue} · 团队事件`
+  if (ref.commit_oid) return `${issue} · 提交 ${ref.commit_oid.slice(0, 8)}`
+  if (ref.question_id) return `${issue} · 待办问题`
+  if (ref.todo_id) return `${issue} · 待办`
+  return issue
 }
 
 function DraftCard({ draft, locked, modelEnabled, onConfirm }: {

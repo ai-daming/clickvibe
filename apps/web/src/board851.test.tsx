@@ -2,11 +2,13 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import App from './App'
+import { resetPendingWritesForTest } from './components/intakeOperation'
 import { jsonResponse, makeItem } from './test/helpers'
 
 afterEach(() => {
   vi.unstubAllGlobals()
   localStorage.clear()
+  resetPendingWritesForTest()
 })
 
 it('returns from a verified board source to the submitted search and member view', async () => {
@@ -43,7 +45,7 @@ it('returns from a verified board source to the submitted search and member view
   await user.click(await screen.findByRole('button', { name: 'beta#42' }))
   expect(await screen.findByRole('heading', { name: '#42 beta 的任务' })).toBeVisible()
   expect(screen.getByLabelText('选择项目')).toHaveValue('beta')
-  expect(screen.getByLabelText('开发对话输入框')).toBeVisible()
+  expect(screen.getByLabelText('需求讨论输入框')).toBeVisible()
 
   fetchMock.mockClear()
   await user.click(screen.getByRole('tab', { name: '系统中心' }))

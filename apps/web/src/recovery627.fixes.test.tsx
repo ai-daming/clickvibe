@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import Workspace from './components/Workspace'
+import { resetPendingWritesForTest } from './components/intakeOperation'
 import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { Item } from './api/types'
 
@@ -16,6 +17,7 @@ import type { Item } from './api/types'
 afterEach(() => {
   vi.unstubAllGlobals()
   localStorage.clear()
+  resetPendingWritesForTest()
 })
 
 const pending = new Promise<Response>(() => {})
@@ -49,7 +51,7 @@ describe('real reply from the waiting decision card', () => {
     const user = userEvent.setup()
     render(<Workspace />)
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
-    const input = await screen.findByLabelText('开发对话输入框')
+    const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '答复：选 A 方案，请继续')
     expect(screen.getByTestId('decision-waiting')).toBeInTheDocument()
     // #950: a plain send is only an issue comment; answering the shown
@@ -70,7 +72,7 @@ describe('real reply from the waiting decision card', () => {
     // Exactly one request: the reply action itself writes the comment on
     // the server, so plain dev talk must not fire in addition.
     expect(fetchMock.mock.calls.filter(([p]) => p === '/api/conversations/talk')).toHaveLength(0)
-    await vi.waitFor(() => expect(screen.getByLabelText('开发对话输入框')).toHaveValue(''))
+    await vi.waitFor(() => expect(screen.getByLabelText('需求讨论输入框')).toHaveValue(''))
   })
 
   it('keeps the typed reply when the reply action fails', async () => {
@@ -84,18 +86,18 @@ describe('real reply from the waiting decision card', () => {
     const user = userEvent.setup()
     render(<Workspace />)
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
-    const input = await screen.findByLabelText('开发对话输入框')
+    const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '答复内容不能丢')
     await user.click(screen.getByRole('button', { name: '发送' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('内部错误')
-    expect(screen.getByLabelText('开发对话输入框')).toHaveValue('答复内容不能丢')
+    expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('答复内容不能丢')
   })
 
   it('does not re-upload delivered attachments when the reply fails and is retried', async () => {
-    const item = makeItem({ status: 'needs_input' })
+    const item = makeItem({ status: 'needs_input', result: { kind: 'needs_input', question: '请确认部署范围' } })
     let replyFailed = false
     const fetchMock = stubWorkspace(item, (path) => {
-      if (path === '/api/conversations/talk') return jsonResponse({ ok: true })
+      if (path === '/api/conversations/talk') return jsonResponse({ conversation_id: 'c1', reply: '已记录' })
       if (path === '/api/actions') {
         if (!replyFailed) {
           replyFailed = true
@@ -109,27 +111,29 @@ describe('real reply from the waiting decision card', () => {
     const user = userEvent.setup()
     render(<Workspace />)
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
-    const input = await screen.findByLabelText('开发对话输入框')
-    await user.type(input, '答复：按截图改')
+    const input = await screen.findByLabelText('需求讨论输入框')
+    await user.type(input, '按截图改')
     await user.upload(screen.getByLabelText('选择要上传的文件'), new File(['png'], 'shot.png', { type: 'image/png' }))
-    // First send: files-only talk succeeds, the reply action fails.
+    // First send: the material write succeeds; the composer clears.
     await user.click(screen.getByRole('button', { name: '发送' }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('服务出现内部错误')
+    await vi.waitFor(() => expect(input).toHaveValue(''))
     const writePaths = () =>
       fetchMock.mock.calls
         .map(([p]) => p)
         .filter((p) => p === '/api/conversations/talk' || p === '/api/actions')
+    expect(writePaths()).toEqual(['/api/conversations/talk'])
+    const talkForm = fetchMock.mock.calls.find(([p]) => p === '/api/conversations/talk')![1]?.body as FormData
+    expect((talkForm.getAll('files') as File[]).map((file) => file.name)).toEqual(['shot.png'])
+    // The reply is the explicit gesture; a failed reply keeps the typed
+    // text and never touches the already-delivered attachments.
+    await user.type(input, '答复：按截图改')
+    await user.click(screen.getByTestId('send-answer'))
+    expect(await screen.findByRole('alert')).toHaveTextContent('答复结果未确认')
     expect(writePaths()).toEqual(['/api/conversations/talk', '/api/actions'])
-    // The delivered attachments are shown as sent and the reply is shown as
-    // pending retry; the typed reply text stays in the composer too.
-    const sentCard = screen.getByTestId('sent-attachments')
-    expect(sentCard).toHaveTextContent('已发送附件：shot.png')
-    expect(sentCard).toHaveTextContent('已送达，重试不会重复发送')
-    expect(screen.getByTestId('pending-reply')).toHaveTextContent('待重试说明：答复：按截图改')
     expect(input).toHaveValue('答复：按截图改')
-    // Retry: only the reply action is resubmitted — the delivered
-    // attachment is never re-uploaded or written a second time.
-    await user.click(screen.getByRole('button', { name: '核对说明' }))
+    // Retry: only the reply action is resubmitted with the same identity —
+    // the delivered attachment is never re-uploaded or written again.
+    await user.click(screen.getByRole('button', { name: '核对原答复' }))
     await vi.waitFor(() => {
       expect(fetchMock.mock.calls.filter(([p]) => p === '/api/actions')).toHaveLength(2)
       expect(fetchMock.mock.calls.filter(([p]) => p === '/api/conversations/talk')).toHaveLength(1)
@@ -142,23 +146,19 @@ describe('real reply from the waiting decision card', () => {
     for (const body of actionBodies) {
       expect(body).toMatchObject({ action: 'reply', text: '答复：按截图改', expected_status: 'needs_input' })
     }
-    // Full success clears the sent-attachment banner and the composer.
-    await vi.waitFor(() => expect(screen.queryByTestId('sent-attachments')).not.toBeInTheDocument())
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-    expect(screen.getByLabelText('开发对话输入框')).toHaveValue('')
+    // Full success clears the alert and the composer.
+    await vi.waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
+    expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('')
   })
 
-  it('keeps the multipart upload receipt when retrying a failed reply', async () => {
+  it('reconciles an unresolved material write without duplicate uploads', async () => {
     const item = makeItem({ status: 'needs_input' })
-    let replyFailed = false
+    let talkCalls = 0
     const fetchMock = stubWorkspace(item, (path) => {
-      if (path === '/api/conversations/talk') return jsonResponse({ ok: true })
-      if (path === '/api/actions') {
-        if (!replyFailed) {
-          replyFailed = true
-          return new Response('{"error":"reply refused"}', { status: 500, headers: { 'Content-Type': 'application/json' } })
-        }
-        return jsonResponse({ ok: true })
+      if (path === '/api/conversations/talk') {
+        talkCalls++
+        if (talkCalls === 1) return new Response('{"error":"upload refused"}', { status: 500, headers: { 'Content-Type': 'application/json' } })
+        return jsonResponse({ conversation_id: 'c1', reply: '已记录' })
       }
       throw new Error('unexpected fetch: ' + path)
     })
@@ -166,89 +166,83 @@ describe('real reply from the waiting decision card', () => {
     const user = userEvent.setup()
     render(<Workspace />)
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
-    const input = await screen.findByLabelText('开发对话输入框')
+    const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '按仓库截图改')
     await user.upload(screen.getByLabelText('选择要上传的文件'), new File(['png'], 'repo-shot.png', { type: 'image/png' }))
     await user.click(screen.getByRole('button', { name: '发送' }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('服务出现内部错误')
-    expect(screen.getByTestId('sent-attachments')).toHaveTextContent('已发送附件：repo-shot.png')
-    expect(screen.getByTestId('pending-reply')).toHaveTextContent('待重试说明：按仓库截图改')
+    // Unknown outcome: the draft and its attachment stay locked, nothing
+    // is resent automatically.
+    expect(await screen.findByRole('alert')).toHaveTextContent('结果未确认')
     expect(input).toHaveValue('按仓库截图改')
-    // The upload carries files and a correlation ID. Retry only the reply.
+    expect(screen.getByRole('button', { name: '移除 repo-shot.png' })).toBeDisabled()
     const writePaths = () =>
       fetchMock.mock.calls
         .map(([p]) => p)
         .filter((p) => p === '/api/conversations/talk' || p === '/api/actions')
-    expect(writePaths()).toEqual(['/api/conversations/talk', '/api/actions'])
+    expect(writePaths()).toEqual(['/api/conversations/talk'])
     const form = fetchMock.mock.calls.find(([path]) => path === '/api/conversations/talk')![1]?.body as FormData
     expect((form.getAll('files') as File[]).map((file) => file.name)).toEqual(['repo-shot.png'])
-    const talkBody = JSON.parse(String(form.get('payload')))
-    expect(talkBody).toEqual({
-      project: 'demo',
-      text: '',
-      issue: '42',
-      attachments: [],
-      request_id: expect.stringMatching(/^[A-Za-z0-9_-]+$/),
-      expected_wait_id: '',
-    })
-    await user.click(screen.getByRole('button', { name: '核对说明' }))
-    await vi.waitFor(() => {
-      expect(fetchMock.mock.calls.filter(([p]) => p === '/api/actions')).toHaveLength(2)
-      expect(screen.getByLabelText('开发对话输入框')).toHaveValue('')
-    })
-    expect(writePaths()).toEqual(['/api/conversations/talk', '/api/actions', '/api/actions'])
-    expect(screen.queryByTestId('sent-attachments')).not.toBeInTheDocument()
+    expect(JSON.parse(String(form.get('payload')))).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '按仓库截图改' })
+    // The read-back finds no journal copy; the user decides to resend.
+    await user.click(screen.getByRole('button', { name: '核对原操作' }))
+    expect(await screen.findByText(/无法确认本次消息和材料是否送达/)).toBeVisible()
+    await user.click(screen.getByRole('button', { name: '已核对，继续编辑' }))
+    expect(input).toHaveValue('按仓库截图改')
+    expect(screen.getByRole('button', { name: '移除 repo-shot.png' })).toBeEnabled()
+    await user.click(screen.getByRole('button', { name: '发送' }))
+    await vi.waitFor(() => expect(input).toHaveValue(''))
+    expect(writePaths()).toEqual(['/api/conversations/talk', '/api/conversations/talk'])
   })
 
-  it('keeps pending attachments and shows the error when the files-only talk fails', async () => {
+  it('keeps the draft and pending attachment when the material write is unresolved', async () => {
     const item = makeItem({ status: 'needs_input' })
-    let talkFailed = false
+    let talkCalls = 0
     const fetchMock = stubWorkspace(item, (path) => {
       if (path === '/api/conversations/talk') {
-        if (!talkFailed) {
-          talkFailed = true
-          return new Response('{"error":"upload refused"}', { status: 500, headers: { 'Content-Type': 'application/json' } })
-        }
-        return jsonResponse({ ok: true })
+        talkCalls++
+        if (talkCalls === 1) return new Response('{"error":"upload refused"}', { status: 500, headers: { 'Content-Type': 'application/json' } })
+        return jsonResponse({ conversation_id: 'c1', reply: '已记录' })
       }
-      if (path === '/api/actions') return jsonResponse({ ok: true })
       throw new Error('unexpected fetch: ' + path)
     })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
-    const input = await screen.findByLabelText('开发对话输入框')
+    const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '看附件')
     await user.upload(screen.getByLabelText('选择要上传的文件'), new File(['png'], 'shot.png', { type: 'image/png' }))
     await user.click(screen.getByRole('button', { name: '发送' }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('服务出现内部错误')
-    // Nothing was delivered yet: no sent banner, reply not submitted, the
-    // typed text and pending attachment both stay for a clean retry.
-    expect(screen.queryByTestId('sent-attachments')).not.toBeInTheDocument()
+    expect(await screen.findByRole('alert')).toHaveTextContent('结果未确认')
+    // Nothing was delivered: no reply went out, the typed text and pending
+    // attachment both stay for a clean retry after reconciliation.
     const writePaths = () =>
       fetchMock.mock.calls
         .map(([p]) => p)
         .filter((p) => p === '/api/conversations/talk' || p === '/api/actions')
     expect(writePaths()).toEqual(['/api/conversations/talk'])
     expect(input).toHaveValue('看附件')
-    expect(screen.getByText(/shot\.png/)).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: '核对说明' }))
+    expect(screen.getAllByText(/shot\.png/).length).toBeGreaterThan(0)
+    await user.click(screen.getByRole('button', { name: '核对原操作' }))
+    await user.click(await screen.findByRole('button', { name: '已核对，继续编辑' }))
+    await user.click(screen.getByRole('button', { name: '发送' }))
     await vi.waitFor(() => {
-      expect(writePaths()).toEqual(['/api/conversations/talk', '/api/conversations/talk', '/api/actions'])
+      expect(writePaths()).toEqual(['/api/conversations/talk', '/api/conversations/talk'])
+      expect(input).toHaveValue('')
     })
-    await vi.waitFor(() => expect(screen.getByLabelText('开发对话输入框')).toHaveValue(''))
-    expect(screen.queryByTestId('sent-attachments')).not.toBeInTheDocument()
   })
 
-  it('carries pending attachments through a files-only talk, then the reply text', async () => {
-    const item = makeItem({ status: 'needs_input' })
-    const fetchMock = stubWorkspace(item, () => jsonResponse({ ok: true }))
+  it('carries the typed text and attachments in one material write, then the reply text', async () => {
+    const item = makeItem({ status: 'needs_input', result: { kind: 'needs_input', question: '请确认部署范围' } })
+    const fetchMock = stubWorkspace(item, (path) => {
+      if (path === '/api/conversations/talk') return jsonResponse({ conversation_id: 'c1', reply: '已记录' })
+      return jsonResponse({ ok: true })
+    })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
-    const input = await screen.findByLabelText('开发对话输入框')
+    const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '看附件里的截图')
     // Attach a file through the picker.
     const file = new File(['png'], 'shot.png', { type: 'image/png' })
@@ -256,20 +250,28 @@ describe('real reply from the waiting decision card', () => {
     await user.click(screen.getByRole('button', { name: '发送' }))
     await vi.waitFor(() => {
       const talk = fetchMock.mock.calls.find(([p]) => p === '/api/conversations/talk')
-      const action = fetchMock.mock.calls.find(([p]) => p === '/api/actions')
       expect(talk).toBeTruthy()
-      expect(action).toBeTruthy()
     })
     const talkCall = fetchMock.mock.calls.find(([p]) => p === '/api/conversations/talk')!
 
     const payload = JSON.parse(String((talkCall[1]!.body as FormData).get('payload')))
-    // The talk comment carries the files only; the reply text goes through
-    // /api/actions so neither is written twice.
-    expect(payload).toMatchObject({ project: 'demo', issue: '42', text: '' })
+    // The material write carries the text and the files together on the
+    // conversation; it never auto-submits a reply.
+    expect(payload).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '看附件里的截图' })
+    expect(fetchMock.mock.calls.filter(([p]) => p === '/api/actions')).toHaveLength(0)
+    await vi.waitFor(() => expect(input).toHaveValue(''))
+    // The reply is the explicit gesture with the question binding.
+    await user.type(input, '答复：按截图继续')
+    await user.click(screen.getByTestId('send-answer'))
+    await vi.waitFor(() => {
+      const action = fetchMock.mock.calls.find(([p]) => p === '/api/actions')
+      expect(action).toBeTruthy()
+    })
     const actionCall = fetchMock.mock.calls.find(([p]) => p === '/api/actions')!
     expect(JSON.parse(String(actionCall[1]?.body))).toMatchObject({
       action: 'reply',
-      text: '看附件里的截图',
+      text: '答复：按截图继续',
+      expected_status: 'needs_input',
     })
     expect(fetchMock.mock.calls.filter(([p]) => p === '/api/actions')).toHaveLength(1)
   })

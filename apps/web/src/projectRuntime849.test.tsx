@@ -46,7 +46,11 @@ function stubFetch(runtimeStatus: unknown = status) {
     if (endpoint === '/api/items') return jsonResponse({ items: project ? [itemFor(project)] : [] })
     if (endpoint === '/api/issues/discussion') {
       discussions.push(path)
-      return jsonResponse({ messages: [], item: itemFor(project) })
+      // A real bound session per project: the server-returned conversation
+      // id is the verified association (#952), so the direct entry keeps
+      // the conversation view with its real source instead of the
+      // source-less ticket detail.
+      return jsonResponse({ id: `c-bound-${project}`, continued_discussion: true, messages: [], item: itemFor(project) })
     }
     if (endpoint === '/api/conversations/talk') {
       sends.push(JSON.parse(String(init?.body)))
@@ -107,7 +111,7 @@ it('routes the same number from workload and queue by project and restores the p
   await user.selectOptions(screen.getByLabelText('系统项目筛选'), 'beta')
   expect(screen.queryByRole('article', { name: 'alpha' })).not.toBeInTheDocument()
   await user.click(screen.getByRole('button', { name: 'beta · #42 · B 的任务' }))
-  expect(await screen.findByLabelText('开发对话输入框')).toBeInTheDocument()
+  expect(await screen.findByLabelText('需求讨论输入框')).toBeInTheDocument()
   expect(screen.getByTestId('workspace-project-name')).toHaveTextContent('beta')
   expect(within(screen.getByTestId('workspace')).getByText('#42 beta 的工作台工单')).toBeInTheDocument()
 
@@ -118,16 +122,18 @@ it('routes the same number from workload and queue by project and restores the p
   await user.selectOptions(restoredFilter, 'alpha')
   await user.click(screen.getByRole('tab', { name: '项目工作台' }))
   expect(screen.getByTestId('workspace-project-name')).toHaveTextContent('beta')
-  await user.type(screen.getByLabelText('开发对话输入框'), '发给 beta 的工单')
+  await user.type(screen.getByLabelText('需求讨论输入框'), '发给 beta 的工单')
   await user.click(screen.getByRole('button', { name: '发送' }))
+  // #953: the conversation is the only address for ordinary input — the
+  // explicit target is the bound session of the entry's project.
   await waitFor(() => expect(sends).toEqual([expect.objectContaining({
-    project: 'beta', issue: '42', text: '发给 beta 的工单',
+    project: 'beta', conversation_id: 'c-bound-beta', text: '发给 beta 的工单',
   })]))
 
   await user.click(screen.getByRole('tab', { name: '系统中心' }))
   expect(await screen.findByLabelText('系统项目筛选')).toHaveValue('alpha')
   await user.click(await screen.findByRole('button', { name: '打开工单 alpha #42' }))
-  expect(await screen.findByLabelText('开发对话输入框')).toBeInTheDocument()
+  expect(await screen.findByLabelText('需求讨论输入框')).toBeInTheDocument()
   expect(screen.getByTestId('workspace-project-name')).toHaveTextContent('alpha')
   expect(within(screen.getByTestId('workspace')).getByText('#42 alpha 的工作台工单')).toBeInTheDocument()
   expect(discussions).toContain('/api/issues/discussion?project=alpha&issue=42')
