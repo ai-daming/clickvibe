@@ -420,3 +420,131 @@ func TestTalkRecordTodoMustMatchReferencedIssue(t *testing.T) {
 		t.Fatalf("own todo quote missing: %q", user.Text)
 	}
 }
+
+// #953: input that is journalled while no round can run — the discussion
+// service being disabled, or an uncertain create outstanding — must keep
+// the validated record identity on the persisted line, so the quoted
+// question still names the same record after a restart/reconciliation.
+func TestTalkRecordIdentitySurvivesDisabledKeptInput(t *testing.T) {
+	desk := newMockDesk()
+	desk.addItem("demo", protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "12"}, Status: "available"})
+	if err := desk.Comment(context.Background(), "demo", "12", protocol.Comment{Role: "lead", Text: "请确认目录结构", RequestID: "q1"}); err != nil {
+		t.Fatalf("seed comment: %v", err)
+	}
+	e, _ := stubStreamEngine(t, desk, talkRefStream(t), "")
+	// The discussion service is off, but the Web channel opted into kept
+	// input (#952): the message is journalled, then answered with 503.
+	e.cfg.Intake.URL = ""
+	e.cfg.WebDiscussion = true
+	comments, _ := desk.Comments(context.Background(), "demo", "12")
+	ref := protocol.TicketRecordRef{IssueID: "12", CommentID: comments[0].ID}
+	_, err := e.Talk(context.Background(), TalkInput{
+		Project: "demo", User: "alice", Text: "这条评论是什么意思？", Record: &ref,
+	})
+	if got := phaseStatus(t, err); got != 503 {
+		t.Fatalf("disabled discussion with kept input: status %d, err %v", got, err)
+	}
+	e.mu.Lock()
+	var user message
+	for _, c := range e.st.st.Convs {
+		if c.User == "alice" && c.Kind == "web" {
+			for _, m := range c.Messages {
+				if m.Role == "user" {
+					user = m
+				}
+			}
+		}
+	}
+	e.mu.Unlock()
+	if user.ID == "" {
+		t.Fatal("kept input must be journalled with a stable id")
+	}
+	if !strings.Contains(user.Text, "[引用 demo #12 评论") || !strings.Contains(user.Text, "这条评论是什么意思？") {
+		t.Fatalf("quote missing from journalled text: %q", user.Text)
+	}
+	if user.Record == nil || user.Record.CommentID != ref.CommentID || user.Record.IssueID != "12" {
+		t.Fatalf("journalled record identity lost: %+v", user.Record)
+	}
+}
+
+// #953: a quoted follow-up that lands while an uncertain create is
+// outstanding is journalled by journalPendingFollowupLocked; the record
+// identity must survive the journal write alongside the quote text. The
+// record is validated against the first bound issue while the second
+// create (from confirming the new draft) stays uncertain.
+func TestTalkRecordIdentitySurvivesPendingFollowupJournal(t *testing.T) {
+	desk := newMockDesk()
+	desk.addItem("demo", protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "12"}, Status: "available"})
+	if err := desk.Comment(context.Background(), "demo", "12", protocol.Comment{Role: "lead", Text: "请确认目录结构", RequestID: "q1"}); err != nil {
+		t.Fatalf("seed comment: %v", err)
+	}
+	e := mustEngine(t, desk, readyScript("范围已经清楚了。"), "")
+	ctx := context.Background()
+	turn, err := e.Talk(ctx, TalkInput{Project: "demo", User: "alice", Text: "修复登录超时"})
+	if err != nil || !turn.ReadyToDevelop || turn.DevRound == "" {
+		t.Fatalf("ready round: %+v %v", turn, err)
+	}
+	e.cfg.setModel(t, createScript(t, "修复登录超时", testDraftBody, ""))
+	first, err := e.StartDevelopment(ctx, "alice", turn.ConversationID, turn.DevRound)
+	if err != nil || first.Item == nil {
+		t.Fatalf("first binding: %+v %v", first, err)
+	}
+	// Opted-in channel (#952): the bound conversation keeps its private
+	// talk route, so a second draft and the quoted follow-up stay private.
+	e.cfg.WebDiscussion = true
+	// A second draft on the same conversation; confirming it creates a
+	// second issue, and that create fails with an unknown outcome.
+	e.cfg.setModel(t, draftScript(testDraftJSON))
+	draft, err := e.Talk(ctx, TalkInput{ConversationID: turn.ConversationID, Project: "demo", User: "alice", Text: "再加一个：统一日志格式"})
+	if err != nil || draft.Draft == nil {
+		t.Fatalf("second draft round: %+v %v", draft, err)
+	}
+	desk.mu.Lock()
+	desk.createErr = fmt.Errorf("desk down")
+	desk.mu.Unlock()
+	if _, cerr := e.Confirm(ctx, "alice", turn.ConversationID, draft.Draft.Version, nil); cerr == nil {
+		t.Fatal("confirm must fail while the desk is down")
+	}
+	e.mu.Lock()
+	c := e.st.st.Convs[turn.ConversationID]
+	if c.Pending == nil || c.IssueID != first.Item.Issue.ID {
+		e.mu.Unlock()
+		t.Fatal("uncertain second create must keep Pending and the first binding")
+	}
+	e.mu.Unlock()
+	// The quoted record is the first bound issue; the uncertain second
+	// create never becomes a comment and never answers the quote.
+	if err := desk.Comment(context.Background(), "demo", first.Item.Issue.ID, protocol.Comment{Role: "lead", Text: "请确认日志范围", RequestID: "q2"}); err != nil {
+		t.Fatalf("seed bound-issue comment: %v", err)
+	}
+	comments, _ := desk.Comments(context.Background(), "demo", first.Item.Issue.ID)
+	ref := protocol.TicketRecordRef{IssueID: first.Item.Issue.ID, CommentID: comments[len(comments)-1].ID}
+	if _, ferr := e.Talk(ctx, TalkInput{
+		Project: "demo", User: "alice", ConversationID: turn.ConversationID,
+		Text: "补充：顺带处理注册超时", Record: &ref,
+	}); ferr == nil {
+		t.Fatal("follow-up during uncertain create must report the unresolved create")
+	}
+	e.mu.Lock()
+	c = e.st.st.Convs[turn.ConversationID]
+	var user message
+	for _, m := range c.Messages {
+		if m.Role == "user" && strings.HasPrefix(m.Text, "[引用") {
+			user = m
+		}
+	}
+	pending := c.Pending != nil
+	e.mu.Unlock()
+	if user.ID == "" {
+		t.Fatal("follow-up must be journalled with a stable id")
+	}
+	if !strings.Contains(user.Text, "补充：顺带处理注册超时") {
+		t.Fatalf("quote missing from journalled follow-up: %q", user.Text)
+	}
+	if user.Record == nil || user.Record.CommentID != ref.CommentID || user.Record.IssueID != first.Item.Issue.ID {
+		t.Fatalf("follow-up journal lost the record identity: %+v", user.Record)
+	}
+	if !pending {
+		t.Fatal("the original create stays pending, never replayed by the follow-up")
+	}
+}
