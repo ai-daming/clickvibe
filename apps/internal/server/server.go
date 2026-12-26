@@ -1235,6 +1235,16 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if emptyOptionAnswer(a) {
 		return s.refuse(a, "human decision requires text")
 	}
+	// A blank-text request-bound reply is refused locally before any host
+	// read or replay (#950): postComment refuses blank text, so the write
+	// such a request retries can never have happened — an unreadable thread
+	// must not turn a locally decidable refusal into ErrReplyUnknown. Only
+	// requests that would reach a host read are refused here; other flows
+	// keep the existing refusal order (an approval-bound empty reply is
+	// still judged by its breakpoint/status binding first).
+	if a.Action == "reply" && strings.TrimSpace(a.Text) == "" && replyReplayBound(a) {
+		return s.refuse(a, "human decision requires text")
+	}
 	i, e := s.hosts[pr.Name].Get(ctx, a.Issue)
 	if e != nil {
 		return e
@@ -1253,16 +1263,20 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if _, paged := s.hosts[pr.Name].(p.IssuePager); paged && historical(i, s.pl(pr.Name).enrolledAt()) {
 		d.Prior = &priorIssue{ID: i.ID, CreatedAt: i.CreatedAt}
 	}
-	// A Web reply that carries its request ID (and any request-bound option
-	// reply) is verified against the issue's real comment thread before any
-	// status check or write: a retry whose response was lost stays idempotent
-	// and never clears a new round's question or hold. A new option reply is
+	// An ID-carrying reply bound to its request (a Web reply, an explicit
+	// option answer, or a free-text reply bound by expected_wait_id) is
+	// verified against the issue's real comment thread before any status
+	// check or write: a retry whose response was lost stays idempotent and
+	// never clears a new round's question or hold. A new option reply is
 	// additionally verified against the exact live question and its published
 	// options before anything is written; only the matching answer is bound.
 	// Non-web free-form calls and replies without an ID keep the ordinary path.
 	optionReuse := false
-	if optionReplyBound(a) {
+	var replayCS []p.Comment
+	haveReplayCS := false
+	if replyReplayBound(a) {
 		done, cs, e := s.webReplyReplay(ctx, s.hosts[pr.Name], pr.Name, i.ID, d.Hold, a)
+		replayCS, haveReplayCS = cs, true
 		if e != nil || done {
 			return e
 		}
@@ -1486,41 +1500,66 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			gateStale = p.FeedbackDigest(humanFeedback(cs)) != d.Delivery.FeedbackDigest
 		}
 		if a.Text != "" {
-			if optionReuse {
+			targetQ := ""
+			if a.Action == "reply" && a.QuestionID == "" && a.ExpectedWaitID != nil {
+				if _, started, q := s.ownership(pr.Name, i.ID); started && q != "" && *a.ExpectedWaitID == q {
+					targetQ = q
+				}
+			}
+			reuse := optionReuse
+			if !reuse && targetQ != "" {
+				cs := replayCS
+				if !haveReplayCS {
+					var cErr error
+					cs, cErr = s.hosts[pr.Name].Comments(ctx, i.ID)
+					if cErr != nil {
+						uerr := fmt.Errorf("%w（读取工单评论核对答复身份失败：%s）", p.ErrReplyUnknown, Safe(cErr))
+						return s.auditFailure(a, uerr, "读取评论核对答复身份失败；未写入任何内容")
+					}
+				}
+				// Any delivered answer to this verified question — from an
+				// Act reply or a direct Comment — stands: the same words
+				// reuse it without a second write, different words conflict
+				// and never write.
+				reused, conflict := s.deliveredAnswerReuseConflict(pr.Name, i.ID, cs, targetQ, a.Text, a.RequestID)
+				if conflict {
+					cerr := fmt.Errorf("%w（原问题已有其他答复，请刷新后核对）", p.ErrReplyConflict)
+					return s.auditFailure(a, cerr, "原问题已有其他答复；未写入任何内容")
+				}
+				reuse = reused
+			}
+			if reuse {
 				// The same question already carries this delivered answer
 				// under an earlier request ID: complete that answer without
 				// writing the comment a second time, clearing only that exact
 				// question.
-				s.setQuestion(s.owner(pr.Name, i.ID), a.QuestionID, "")
-			} else {
-				q := a.QuestionID
-				if q == "" && a.Action == "reply" && a.ExpectedWaitID != nil && *a.ExpectedWaitID != "" {
-					// A reply whose expected_wait_id the Server just verified
-					// (Feishu answer card) persists the verified binding as the
-					// comment's QuestionID: the Team ends its wait on that exact
-					// identity, and a supplement never acquires one.
-					if _, started, live := s.ownership(pr.Name, i.ID); started && live != "" && *a.ExpectedWaitID == live {
-						q = live
-					}
+				answeredQ := a.QuestionID
+				if answeredQ == "" {
+					answeredQ = targetQ
 				}
+				s.clearLiveQuestion(pr.Name, i.ID, answeredQ)
+			} else {
 				c := p.Comment{Role: "user", Text: a.Text, RequestID: a.RequestID,
-					QuestionID: q}
+					QuestionID: a.QuestionID}
+				// A free-text reply whose expected_wait_id matched the running
+				// Team's actual question records that exact identity on the
+				// delivered comment (#950): the host thread carries the auditable
+				// target, and the shared postComment guard releases only the
+				// matching question — the same path a direct Comment.QuestionID
+				// answer takes. A reply bound to a hold's result wait identity
+				// (no running Team question) stays unbound and releases nothing
+				// here; a stale binding was already refused at the entry.
+				if targetQ != "" {
+					c.QuestionID = targetQ
+				}
 				if err := s.postComment(ctx, pr.Name, i.ID, c); err != nil {
-					unknown := q != "" || (a.Source == "web" && a.RequestID != "")
+					unknown := a.QuestionID != "" || (a.Source == "web" && a.RequestID != "") ||
+						(a.Action == "reply" && a.ExpectedWaitID != nil)
 					if unknown {
 						uerr := fmt.Errorf("%w（评论写入结果未确认：%s）", p.ErrReplyUnknown, Safe(err))
 						return s.auditFailure(a, uerr, "评论写入结果未确认；先核对评论实际状态，勿重复写入")
 					}
 					return s.auditFailure(a, err, "评论写入结果未确认；先核对评论实际状态，勿重复写入")
-				}
-				// A free-text reply bound to the waiting instance it answered (#950)
-				// releases exactly that live question. An unbound reply is a
-				// supplement: it never implicitly answers, and the Team's own
-				// answered event clears the question only once it reads the reply.
-				if a.Action == "reply" && a.ExpectedWaitID != nil {
-					if key, started, q := s.ownership(pr.Name, i.ID); key != "" && started && q != "" && *a.ExpectedWaitID == q {
-						s.setQuestion(key, q, "")
-					}
 				}
 			}
 		}

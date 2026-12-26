@@ -270,12 +270,22 @@ func TestOptionReplyReplayIsIdempotentAndKeepsNewQuestion(t *testing.T) {
 	for _, mutate := range []func(*p.Action){
 		func(x *p.Action) { x.Text = "方案 B" },
 		func(x *p.Action) { x.QuestionID = "q2" },
-		func(x *p.Action) { x.QuestionID = "" },
 	} {
 		b := a
 		mutate(&b)
 		if err := s.Act(ctx, b); !errors.Is(err, p.ErrReplyConflict) {
 			t.Fatalf("same request ID with another identity/content must conflict: %+v -> %v", b, err)
+		}
+	}
+	// Stripping the identity on a retry is not a rebind: the request ID and
+	// text still name the delivered answer, whose server-verified question
+	// binding stands. The replay recognizes it as done — no second write,
+	// no new clearing of the live question (#950 wave 2).
+	{
+		b := a
+		b.QuestionID = ""
+		if err := s.Act(ctx, b); err != nil {
+			t.Fatalf("identity-stripped retry of a delivered answer must be idempotent: %v", err)
 		}
 	}
 	if len(f.comments[id]) != 3 {
