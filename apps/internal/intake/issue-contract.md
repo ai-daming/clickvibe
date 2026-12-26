@@ -41,7 +41,7 @@ When creating an Issue or on the first `contractAffecting` escalation, the body 
 
 ### Split granularity
 
-- Any requirement whose first half can be merged without breaking compilation, existing behavior, or system invariants should preferably be split into multiple minimal, independently mergeable Issues, chained with `Depends-on: #N`; avoid bundling cross-module foundations together with platform-specific independent adaptations into one giant Issue.
+- Any requirement whose first half can be merged without breaking compilation, existing behavior, or system invariants should preferably be split into multiple minimal, independently mergeable Issues, chained with `Depends-on: #N` only when each later Issue depends on an earlier one as a real prerequisite; avoid bundling cross-module foundations together with platform-specific independent adaptations into one giant Issue.
 - Each split item carries a complete Section 1 contract with its own result and necessary prerequisite relations, so it can be independently accepted; a shared prerequisite is expressed as a real dependency, while items that stand alone are not artificially sequenced.
 - Only when an intermediate state would break the system or an external contract should a single atomic Issue be used; strongly coupled changes that cannot be merged independently are not required to be split mechanically.
 
