@@ -87,6 +87,27 @@ describe('sortOpenItems (#959 model)', () => {
     }
   })
 
+  it('orders a mixed valid/missing same-tier group transitively: newest, older, missing last', () => {
+    // The total order must be consistent for every pair: valid times
+    // newest-first, then all missing/unparseable rows in input order. The
+    // earlier "input order whenever either side lacks a time" rule was
+    // non-transitive and could leave [older, missing, newer] unchanged.
+    const older = item('demo', '1', 'running', '2025-01-01T00:00:00Z')
+    const missing = item('demo', '2', 'running')
+    const newer = item('demo', '3', 'running', '2025-01-03T00:00:00Z')
+    expect(sortOpenItems([older, missing, newer]).map((it) => it.issue.id)).toEqual(['3', '1', '2'])
+    // Stable under reversal of the unavailable rows' positions.
+    expect(sortOpenItems([missing, newer, older]).map((it) => it.issue.id)).toEqual(['3', '1', '2'])
+  })
+
+  it('honors distinct real creation instants below one second (RFC3339 fractional seconds)', () => {
+    // The Go protocol serialises time.Time as RFC3339 with fractional
+    // seconds; two creations 800 ms apart must keep their real order.
+    const early = item('demo', '1', 'running', '2025-01-01T00:00:00.100Z')
+    const late = item('demo', '2', 'running', '2025-01-01T00:00:00.900Z')
+    expect(sortOpenItems([early, late]).map((it) => it.issue.id)).toEqual(['2', '1'])
+  })
+
   it('places an unknown status last and keeps it sortable by creation time', () => {
     const weird = item('demo', 'u', 'teleported', '2025-01-07T00:00:00Z')
     expect(sortOpenItems([weird, ...mixed]).map((it) => it.issue.id)).toEqual([
@@ -180,6 +201,31 @@ describe('project 工单列表 order (#959)', () => {
     await user.click(screen.getByTestId('project-toggle-list'))
     expect(renderedIds(container)).toEqual(['demo-5', 'demo-4', 'demo-3', 'demo-2', 'demo-1'])
   })
+
+  it('keeps 历史 scope in exact server record order (no priority sorting)', async () => {
+    const user = userEvent.setup()
+    // Server history order: paused (newest creation) first, then an older
+    // approval — priority sorting would swap them; the 历史 scope must not.
+    const records = [item('demo', '1', 'paused', '2025-02-01T00:00:00Z'), item('demo', '2', 'approval', '2025-01-01T00:00:00Z')]
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ items: records, next_cursor: '' })))
+    const { container } = renderList([])
+    await user.click(screen.getByTestId('scope-history'))
+    await screen.findByTestId('ops-item-demo-1')
+    expect(renderedIds(container)).toEqual(['demo-1', 'demo-2'])
+  })
+
+  it('keeps 全部 scope in the merged open-then-history record order (no priority sorting)', async () => {
+    const user = userEvent.setup()
+    const open = [item('demo', '5', 'approval', '2025-01-05T00:00:00Z')]
+    // History contributes a newest-created paused record; merged order must
+    // stay open-first then history, not the priority order.
+    const records = [item('demo', '1', 'paused', '2025-02-01T00:00:00Z'), item('demo', '2', 'available', '2025-01-01T00:00:00Z')]
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ items: records, next_cursor: '' })))
+    const { container } = renderList(open)
+    await user.click(screen.getByTestId('scope-all'))
+    await screen.findByTestId('ops-item-demo-1')
+    expect(renderedIds(container)).toEqual(['demo-5', 'demo-1', 'demo-2'])
+  })
 })
 
 describe('运维 工单总览 order (#959)', () => {
@@ -200,6 +246,30 @@ describe('运维 工单总览 order (#959)', () => {
     )
     await within(await screen.findByTestId('ops-item-zzz-2')).findByText('待批准')
     expect(renderedIds(container)).toEqual(['zzz-2', 'aaa-3', 'aaa-1'])
+  })
+
+  it('feeds the dependency graph the original project-filtered order while only the list is sorted', async () => {
+    const user = userEvent.setup()
+    // demo-1 paused (newer), demo-2 approval (older): the list sorts to
+    // [demo-2, demo-1]; the graph must keep receiving the original order
+    // (its nodes preserve the input order), with the same relationship data.
+    const items = [
+      item('demo', '1', 'paused', '2025-01-02T00:00:00Z'),
+      item('demo', '2', 'approval', '2025-01-01T00:00:00Z'),
+    ]
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(itemsResponse(items))))
+    const { container } = render(
+      <OpsOverview projects={['demo']} project="" onProjectChange={vi.fn()} onOpenIssue={vi.fn()} />,
+    )
+    await within(await screen.findByTestId('ops-item-demo-2')).findByText('待批准')
+    expect(renderedIds(container)).toEqual(['demo-2', 'demo-1'])
+    await user.click(screen.getByTestId('overview-toggle-graph'))
+    const nodeIds = Array.from(container.querySelectorAll('[data-testid^="graph-node-"]')).map((el) =>
+      (el.getAttribute('data-testid') ?? '').replace(/^graph-node-/, ''),
+    )
+    expect(nodeIds).toEqual(['demo#1', 'demo#2'])
+    await user.click(screen.getByTestId('overview-toggle-list'))
+    expect(renderedIds(container)).toEqual(['demo-2', 'demo-1'])
   })
 
   it('keeps the previous sorted result and the failure reason when a refresh fails', async () => {

@@ -292,11 +292,19 @@ function createdAtMs(it: Item): number | null {
   return Number.isFinite(t) ? t : null
 }
 
-/** Shared stable open-list order (#959): priority buckets first, then
- *  creation time newest-first within a bucket. Rows with equal, missing or
- *  unparseable creation times — and buckets beyond the known ones — keep
- *  the caller's input order, so the same input always renders the same
- *  sequence. Pure: returns a new array, never mutates the source. */
+/** Shared stable open-list order (#959): priority buckets first, then a
+ *  total order within each bucket — items with a parseable created_at sort
+ *  newest first; items with a missing or unparseable time always come after
+ *  all valid times in the same bucket and keep the caller's input order
+ *  among themselves (a consistent, transitive comparison: the previous
+ *  "fall back to input order whenever either side lacks a time" variant was
+ *  non-transitive and could leave [older, missing, newer] unchanged). The
+ *  timestamps are ISO/RFC3339 as emitted by the Go protocol's time.Time;
+ *  the browser resolves them to whole milliseconds, so distinct real
+ *  creation instants at least 1 ms apart are always honored, and sub-ms
+ *  ties plus bucket-equal rows keep the caller's input order, so the same
+ *  input always renders the same sequence. Pure: returns a new array,
+ *  never mutates the source. */
 export function sortOpenItems(items: Item[]): Item[] {
   return items
     .map((it, index) => ({ it, index }))
@@ -306,6 +314,7 @@ export function sortOpenItems(items: Item[]): Item[] {
       const ta = createdAtMs(a.it)
       const tb = createdAtMs(b.it)
       if (ta !== null && tb !== null && ta !== tb) return tb - ta
+      if (ta === null !== (tb === null)) return ta === null ? 1 : -1
       return a.index - b.index
     })
     .map((e) => e.it)
