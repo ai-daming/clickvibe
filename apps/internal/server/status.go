@@ -223,16 +223,28 @@ func issueTitle(title string) string {
 	return p.Diagnostic(title)
 }
 
-// activeTeams snapshots the leases that are still alive right now. Like
-// activeLease, an expired lease is simply absent — never cleaned up,
-// announced or removed here, and TTL seconds are counted up to the next
-// full second, never renewed.
-func (s *Server) activeTeams(now time.Time) []teamView {
+// activeTeamsAndRunning snapshots the leases that are still alive right now
+// and counts the distinct running project+issue pairs from that very same
+// snapshot, so the Team list and the per-project running counts (#982) can
+// never disagree. Like activeLease, an expired lease is simply absent —
+// never cleaned up, announced or removed here, and TTL seconds are counted
+// up to the next full second, never renewed. The count keys on the raw
+// project and issue identity before any wire redaction, so different
+// projects' same-numbered issues count separately and a duplicated claim
+// of one issue counts once.
+func (s *Server) activeTeamsAndRunning(now time.Time) ([]teamView, map[string]int) {
 	s.leases.Lock()
 	out := make([]teamView, 0, len(s.active))
+	running := map[string]int{}
+	seen := map[string]bool{}
 	for _, l := range s.active {
 		if !now.Before(l.Until) {
 			continue
+		}
+		key := l.Job.Project.Name + "\x00" + l.Job.Issue.ID
+		if !seen[key] {
+			seen[key] = true
+			running[l.Job.Project.Name]++
 		}
 		out = append(out, teamView{
 			Stage:      activeTeamStage(l),
@@ -254,7 +266,14 @@ func (s *Server) activeTeams(now time.Time) []teamView {
 		}
 		return out[a].Issue < out[b].Issue
 	})
-	return out
+	return out, running
+}
+
+// activeTeams snapshots the live leases for callers that need only the
+// Team projection.
+func (s *Server) activeTeams(now time.Time) []teamView {
+	teams, _ := s.activeTeamsAndRunning(now)
+	return teams
 }
 
 func activeTeamStage(l *lease) string {
@@ -394,6 +413,50 @@ func (s *Server) projectViews(ctx context.Context, now time.Time) []projectView 
 	return out
 }
 
+// availableIssueCount counts the project's issues the existing item
+// semantics already present as available (waiting to be claimed): the same
+// host list, decision scan and display projection as Items, so a claimed,
+// held, waiting or closed issue never counts and the counting rules stay
+// one concept instead of a second copy of the state machine.
+func (s *Server) availableIssueCount(ctx context.Context, name string) (int, error) {
+	issues, err := s.hosts[name].List(ctx)
+	if err != nil {
+		return 0, err
+	}
+	records, err := scanDecisions(ctx, s.projects[name], "list issues")
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, i := range issues {
+		if s.item(name, i, records[decisionRef(i.ID)]).Status == "available" {
+			count++
+		}
+	}
+	return count, nil
+}
+
+// projectTaskSummaries builds one row per configured project of the Runner
+// 与 Team per-project task overview (#982). Running comes from the same
+// active Team snapshot the page already shows; available reuses the issue's
+// existing available semantics. A zero is an explicit zero on the wire; a
+// failed availability read omits the count and adds a bounded, redacted
+// diagnostic instead of presenting an unknown count as 0.
+func (s *Server) projectTaskSummaries(ctx context.Context, running map[string]int) []projectTaskSummaryView {
+	out := make([]projectTaskSummaryView, 0, len(s.projects))
+	for _, name := range s.Projects() {
+		v := projectTaskSummaryView{Project: name, Running: running[name]}
+		if n, err := s.availableIssueCount(ctx, name); err != nil {
+			reason := p.Diagnostic("待领取统计读取失败：" + err.Error())
+			v.AvailableError = &reason
+		} else {
+			v.Available = &n
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
 // statusSnapshot assembles the whole overview at a single instant. The
 // channel health comes from the desk's optional ChannelStatus; without it
 // both channels report disabled, exactly what "not enabled" means here.
@@ -403,19 +466,20 @@ func (s *Server) statusSnapshot(ctx context.Context, desk http.Handler, projectT
 		channels = c.ChannelStatus()
 	}
 	now := s.now()
+	teams, running := s.activeTeamsAndRunning(now)
 	v := statusView{
 		Runners:           s.runnerViews(now),
-		Teams:             s.activeTeams(now),
+		Teams:             teams,
 		Projects:          s.projectViews(ctx, now),
 		Channels:          channels,
 		AuditPreservation: s.AuditPreservationStatus(ctx),
 	}
-	// Issue #982 skeleton: only the opt-in routing and the shape. Counts
-	// themselves (reads over the available state and the active Team
-	// snapshot) are filled in by the downstream implementation; the empty
-	// slice keeps the envelope present-but-empty rather than missing.
+	// Issue #982: only the opt-in adds project_tasks; plain /api/status
+	// callers keep the old envelope byte-for-byte. The running counts and
+	// the Team list come from one active-lease snapshot.
 	if projectTasks {
-		v.ProjectTasks = &[]projectTaskSummaryView{}
+		sums := s.projectTaskSummaries(ctx, running)
+		v.ProjectTasks = &sums
 	}
 	return v
 }

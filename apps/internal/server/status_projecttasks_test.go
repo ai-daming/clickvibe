@@ -1,0 +1,300 @@
+package server
+
+// Issue #982 acceptance: the opt-in per-project task summary of the Runner
+// 与 Team overview. Running counts distinct project+issue pairs from the
+// same visible active Team snapshot; available reuses the existing issue
+// available semantics; a failed availability read is scoped, redacted and
+// recoverable; plain /api/status keeps the old envelope.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+// tasksServer builds a three-project overview server with seeded issues.
+// Projects sort demo < gamma < zeta, matching s.Projects() order.
+func tasksServer(t *testing.T, issues func(ids ...string) []p.Issue) (*Server, *fakeClock, http.Handler, *fixture, *fixture, *fixture) {
+	t.Helper()
+	demo := p.Project{Name: "demo", Kind: "local", Path: testRepo(t), Base: "main"}
+	gamma := p.Project{Name: "gamma", Kind: "local", Path: testRepo(t), Base: "main"}
+	zeta := p.Project{Name: "zeta", Kind: "local", Path: testRepo(t), Base: "main"}
+	fd := &fixture{issues: issues("d1", "d2", "d3", "d4", "d5", "d6", "d7", "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15", "d16", "dq", "da", "dw"), base: seed.base}
+	fg := &fixture{issues: issues("z1"), base: seed.base}
+	fz := &fixture{issues: issues("z1", "z2", "z3", "z4", "z5", "z6", "z7"), base: seed.base}
+	s, err := New(t.TempDir(), []p.Project{demo, gamma, zeta}, map[string]p.Host{"demo": fd, "gamma": fg, "zeta": fz}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := newClock()
+	s.now = clock.Now
+	return s, clock, s.Handler("private", "admin", "pass", &deskProbe{}), fd, fg, fz
+}
+
+// addLease injects one live active Team on a project+issue, as a claim or a
+// heartbeat would; duplicate and expired claims are part of the counting
+// contract, so the injection stays explicit.
+func addLease(s *Server, clock *fakeClock, claim, project, issue string, until time.Time) {
+	s.leases.Lock()
+	defer s.leases.Unlock()
+	s.active[claim] = &lease{
+		Job:       p.Job{Claim: claim, Project: p.Project{Name: project}, Issue: p.Issue{ID: issue}},
+		ClaimedAt: clock.Now(),
+		Until:     until,
+	}
+}
+
+func tasksGet(h http.Handler, query string) (*httptest.ResponseRecorder, statusView) {
+	r := httptest.NewRequest("GET", "/api/status"+query, nil)
+	r.SetBasicAuth("admin", "pass")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 200 {
+		return w, statusView{}
+	}
+	var v statusView
+	if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
+		return w, statusView{}
+	}
+	return w, v
+}
+
+func assertTasksRow(t *testing.T, v statusView, project string, running, available int) {
+	t.Helper()
+	for _, row := range derefTasks(v.ProjectTasks) {
+		if row.Project == project {
+			if row.Running != running || row.Available == nil || *row.Available != available {
+				t.Fatalf("project %s = running %d available %+v, want %d/%d", project, row.Running, row.Available, running, available)
+			}
+			if row.AvailableError != nil {
+				t.Fatalf("project %s must not carry an error on a healthy read: %s", project, *row.AvailableError)
+			}
+			return
+		}
+	}
+	t.Fatalf("no project_tasks row for %s: %+v", project, derefTasks(v.ProjectTasks))
+}
+
+func derefTasks(pt *[]projectTaskSummaryView) []projectTaskSummaryView {
+	if pt == nil {
+		return nil
+	}
+	return *pt
+}
+
+// TestStatusProjectTasksExampleCounts pins the counting rules with the
+// Issue's three-project shape: 甲(demo) 4 running + 12 available, 乙(zeta)
+// 2 + 5, 丙(gamma) 1 + 0, summed 7 and 17 — including a cross-Runner
+// duplicate claim of one issue (counted once), the same issue number
+// claimed in two projects (counted separately), an expired lease
+// (absent), held and waiting issues (excluded from available), and a
+// true zero staying an explicit zero on the wire. Then one demo issue
+// moves from available to running: demo reads 5 and 11, sums 8 and 16.
+func TestStatusProjectTasksExampleCounts(t *testing.T) {
+	t.Parallel()
+	s, clock, h, _, _, _ := tasksServer(t, func(ids ...string) []p.Issue {
+		out := make([]p.Issue, 0, len(ids))
+		for _, id := range ids {
+			out = append(out, p.Issue{ID: id, Title: "work", Body: "goal"})
+		}
+		return out
+	})
+	// demo: the excluded states ride on persisted decisions for listed
+	// issues; the wait is armed and unexpired so it reads as blocked.
+	now := clock.Now()
+	for _, d := range []decision{
+		{Seq: 1, Hold: "queue", Lane: &laneSlot{Stage: laneWait, Issue: "dq"}},
+		{Seq: 2, Hold: "approval"},
+		{Seq: 3, Wait: &extWait{Kind: "checks", Fault: false, Count: 1, First: now, Next: now.Add(time.Hour), Reason: "CI 检查中"}},
+	} {
+		id := "dq"
+		switch d.Seq {
+		case 2:
+			id = "da"
+		case 3:
+			id = "dw"
+		}
+		if err := d.save(t.Context(), s.projects["demo"], id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	live := clock.Now().Add(time.Minute)
+	for _, l := range []struct{ claim, project, issue string }{
+		{"c1", "demo", "d1"}, {"c2", "demo", "d2"}, {"c3", "demo", "d3"}, {"c4", "demo", "d4"},
+		{"c5", "zeta", "z1"}, {"c6", "zeta", "z2"},
+		{"c8", "gamma", "z1"}, // same number as zeta's z1: a separate issue
+		{"c9", "demo", "d1"},  // cross-Runner duplicate of c1: counted once
+		{"c10", "zeta", "z3"}, // expired below: absent
+	} {
+		until := live
+		if l.claim == "c10" {
+			until = clock.Now().Add(-time.Second)
+		}
+		addLease(s, clock, l.claim, l.project, l.issue, until)
+	}
+
+	w, v := tasksGet(h, "?project_tasks=1")
+	body := w.Body.String()
+	if v.ProjectTasks == nil {
+		t.Fatalf("opt-in must carry project_tasks: %s", body)
+	}
+	assertTasksRow(t, v, "demo", 4, 12)
+	assertTasksRow(t, v, "gamma", 1, 0)
+	assertTasksRow(t, v, "zeta", 2, 5)
+	var runningSum, availableSum int
+	for _, row := range derefTasks(v.ProjectTasks) {
+		runningSum += row.Running
+		if row.Available != nil {
+			availableSum += *row.Available
+		}
+	}
+	if runningSum != 7 || availableSum != 17 {
+		t.Fatalf("sums must be 7 running and 17 available, got %d and %d", runningSum, availableSum)
+	}
+	if len(v.Teams) != 8 {
+		t.Fatalf("the live teams must still show: %d", len(v.Teams))
+	}
+	if !strings.Contains(body, `"project":"gamma","running":1,"available":0`) {
+		t.Fatalf("a true zero must stay an explicit zero on the wire: %s", body)
+	}
+
+	// One demo issue moves from available to running: 5 and 11, sums 8/16.
+	addLease(s, clock, "c11", "demo", "d5", live)
+	w, v = tasksGet(h, "?project_tasks=1")
+	body = w.Body.String()
+	assertTasksRow(t, v, "demo", 5, 11)
+	assertTasksRow(t, v, "zeta", 2, 5)
+	runningSum, availableSum = 0, 0
+	for _, row := range derefTasks(v.ProjectTasks) {
+		runningSum += row.Running
+		if row.Available != nil {
+			availableSum += *row.Available
+		}
+	}
+	if runningSum != 8 || availableSum != 16 {
+		t.Fatalf("after the transition sums must be 8 and 16, got %d and %d", runningSum, availableSum)
+	}
+
+	// Plain /api/status keeps the old envelope byte-for-byte: no
+	// project_tasks key at all.
+	w, v = tasksGet(h, "")
+	body = w.Body.String()
+	if w.Code != 200 || v.ProjectTasks != nil || strings.Contains(body, "project_tasks") {
+		t.Fatalf("plain status must omit project_tasks entirely: %d %s", w.Code, body)
+	}
+}
+
+// TestStatusProjectTasksRealClaimTransition drives the numeric transition
+// through the real claim entry point: before the claim the issue is
+// available; after Claim the same project reads running 1, available 0.
+func TestStatusProjectTasksRealClaimTransition(t *testing.T) {
+	t.Parallel()
+	s, _, _, _ := setup(t, false)
+	clock := newClock()
+	s.now = clock.Now
+	h := s.Handler("private", "admin", "pass", &deskProbe{})
+	_, v := tasksGet(h, "?project_tasks=1")
+	assertTasksRow(t, v, "demo", 0, 1)
+	j, err := s.Claim(t.Context())
+	if err != nil || j.Claim == "" {
+		t.Fatalf("claim: %+v %v", j, err)
+	}
+	if j.Issue.ID != "opaque" {
+		t.Fatalf("the seeded issue must be claimed: %+v", j.Issue)
+	}
+	head := seed.head
+	if j.Base != seed.base {
+		head = gitTest(t, j.Project.Path, "commit-tree", "HEAD^{tree}", "-p", j.Base, "-m", "candidate")
+	}
+	gitTest(t, j.Project.Path, "update-ref", "refs/heads/"+j.Branch, head)
+	_, v = tasksGet(h, "?project_tasks=1")
+	assertTasksRow(t, v, "demo", 1, 0)
+}
+
+// failListHost wraps the fixture with an injectable List failure so the
+// availability read can fail and recover on demand.
+type failListHost struct {
+	*fixture
+	fail atomic.Bool
+}
+
+func (h *failListHost) List(ctx context.Context) ([]p.Issue, error) {
+	if h.fail.Load() {
+		return nil, errors.New("list lost: ghp_readfailedsecret")
+	}
+	return h.fixture.List(ctx)
+}
+
+// TestStatusProjectTasksFailureScopedAndRecovering pins the failure path:
+// one project's failed availability read omits its count, carries a
+// bounded, redacted diagnostic, never presents an unknown count as 0,
+// leaves the other project's counts untouched — and recovers to current
+// numbers once the read works again.
+func TestStatusProjectTasksFailureScopedAndRecovering(t *testing.T) {
+	t.Parallel()
+	demo := p.Project{Name: "demo", Kind: "local", Path: testRepo(t), Base: "main"}
+	bad := p.Project{Name: "bad", Kind: "local", Path: testRepo(t), Base: "main"}
+	fd := &fixture{issues: []p.Issue{{ID: "d1", Title: "work", Body: "goal"}, {ID: "d2", Title: "work", Body: "goal"}}, base: seed.base}
+	fb := &failListHost{fixture: &fixture{issues: []p.Issue{{ID: "b1", Title: "work", Body: "goal"}}, base: seed.base}}
+	s, err := New(t.TempDir(), []p.Project{bad, demo}, map[string]p.Host{"bad": fb, "demo": fd}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := newClock()
+	s.now = clock.Now
+	h := s.Handler("private", "admin", "pass", &deskProbe{})
+	// The healthy read first: both projects count.
+	_, v := tasksGet(h, "?project_tasks=1")
+	assertTasksRow(t, v, "demo", 0, 2)
+	assertTasksRow(t, v, "bad", 0, 1)
+
+	fb.fail.Store(true)
+	w, v := tasksGet(h, "?project_tasks=1")
+	if v.ProjectTasks == nil {
+		t.Fatalf("opt-in must carry project_tasks: %s", w.Body.String())
+	}
+	var badRow, demoRow *projectTaskSummaryView
+	for i, row := range derefTasks(v.ProjectTasks) {
+		switch row.Project {
+		case "bad":
+			badRow = &derefTasks(v.ProjectTasks)[i]
+		case "demo":
+			demoRow = &derefTasks(v.ProjectTasks)[i]
+		}
+	}
+	if badRow == nil || demoRow == nil {
+		t.Fatalf("every configured project keeps a row: %+v", v.ProjectTasks)
+	}
+	if badRow.Available != nil || badRow.AvailableError == nil {
+		t.Fatalf("a failed read must omit the count and carry a diagnostic: %+v", badRow)
+	}
+	if demoRow.Available == nil || *demoRow.Available != 2 || demoRow.AvailableError != nil {
+		t.Fatalf("the failure must stay scoped to one project: %+v", demoRow)
+	}
+	if !strings.Contains(*badRow.AvailableError, "[redacted]") || strings.Contains(*badRow.AvailableError, "\n") ||
+		len([]rune(*badRow.AvailableError)) > 401 {
+		t.Fatalf("the diagnostic must be one bounded redacted line: %q", *badRow.AvailableError)
+	}
+	if strings.Contains(w.Body.String(), "ghp_readfailedsecret") {
+		t.Fatalf("the raw cause must never reach the wire: %s", w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), `"project":"bad","running":0,"available":`) {
+		t.Fatalf("an unknown count must not display as a number: %s", w.Body.String())
+	}
+
+	fb.fail.Store(false)
+	w, v = tasksGet(h, "?project_tasks=1")
+	assertTasksRow(t, v, "bad", 0, 1)
+	assertTasksRow(t, v, "demo", 0, 2)
+	if strings.Contains(w.Body.String(), "available_error") {
+		t.Fatalf("a recovered read must drop the diagnostic: %s", w.Body.String())
+	}
+}
