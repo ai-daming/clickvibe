@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Conversation archiving: after 90 idle days an unbound conversation's
@@ -185,6 +187,10 @@ func (s *store) sweepArchive(waiting map[string]bool) (sealed, failed []string) 
 		c.Archived = seal
 		c.ArchivedAt = now
 		c.ArchivedRefs = archivedRefs(c.Messages)
+		// Keep the pre-archive list title: the same first-user-sentence rule
+		// the Web list applies to live conversations, bounded so the state
+		// file never keeps an unbounded body copy.
+		c.ArchiveTitle = archiveTitleOf(c.Messages)
 		c.Messages, c.Drafts, c.Pending = nil, nil, nil
 		c.Confirmable = 0
 		sealed = append(sealed, c.ID)
@@ -245,6 +251,35 @@ func archivedRefs(msgs []message) []string {
 		}
 	}
 	return refs
+}
+
+// archiveTitleOf applies the existing unbound list title rule — the first
+// user message's first sentence, at most 42 runes — so an archived
+// conversation stays findable by the title it had before archiving. Only
+// the derived bounded title is kept, never the message body.
+func archiveTitleOf(msgs []message) string {
+	for _, m := range msgs {
+		if m.Role != "user" {
+			continue
+		}
+		t := strings.Join(strings.Fields(m.Text), " ")
+		runes := []rune(t)
+		if len(runes) == 0 {
+			continue
+		}
+		line := t
+		for i, r := range runes {
+			if strings.ContainsRune("。！？!?", r) {
+				line = string(runes[:i+1])
+				break
+			}
+		}
+		if utf8.RuneCountInString(line) > 42 {
+			line = string([]rune(line)[:42]) + "…"
+		}
+		return line
+	}
+	return ""
 }
 
 // restoreConv validates and unpacks an archived conversation in place.

@@ -69,19 +69,22 @@ type ConvView struct {
 	ContinuedDiscussion bool `json:"continued_discussion,omitempty"`
 	// Issues lists every issue association in order, the legacy first
 	// binding included.
-	Issues     []IssueLinkView       `json:"issues,omitempty"`
-	Item       *protocol.Item        `json:"item,omitempty"`
-	ID         string                `json:"id"`
-	Kind       string                `json:"kind"`
-	User       string                `json:"-"`
-	Project    string                `json:"project"`
-	IssueID    string                `json:"issue_id,omitempty"`
-	IssueURL   string                `json:"issue_url,omitempty"`
-	Reused     bool                  `json:"reused"`
-	ArchivedAt time.Time             `json:"archived_at,omitzero"`
-	Messages   []message             `json:"messages"`
-	Drafts     []draft               `json:"drafts"`
-	Confirms   map[int]confirmRecord `json:"confirms"`
+	Issues     []IssueLinkView `json:"issues,omitempty"`
+	Item       *protocol.Item  `json:"item,omitempty"`
+	ID         string          `json:"id"`
+	Kind       string          `json:"kind"`
+	User       string          `json:"-"`
+	Project    string          `json:"project"`
+	IssueID    string          `json:"issue_id,omitempty"`
+	IssueURL   string          `json:"issue_url,omitempty"`
+	Reused     bool            `json:"reused"`
+	ArchivedAt time.Time       `json:"archived_at,omitzero"`
+	// ArchiveTitle carries the bounded pre-archive list title captured at
+	// seal time; the list never decompresses an archive to title a row.
+	ArchiveTitle string                `json:"archive_title,omitempty"`
+	Messages     []message             `json:"messages"`
+	Drafts       []draft               `json:"drafts"`
+	Confirms     map[int]confirmRecord `json:"confirms"`
 	// DevRound exposes the still-valid start-development token; empty means
 	// the channel must not render the button (new message or restart).
 	DevRound string `json:"dev_round,omitempty"`
@@ -597,16 +600,17 @@ func (e *Engine) Conversations(user string) []ConvView {
 
 func convView(e *Engine, c *conversation) *ConvView {
 	v := &ConvView{
-		ID:         c.ID,
-		Kind:       c.Kind,
-		User:       c.User,
-		Project:    c.Project,
-		IssueID:    c.IssueID,
-		IssueURL:   c.IssueURL,
-		Reused:     c.Reused,
-		ArchivedAt: c.ArchivedAt,
-		UpdatedAt:  c.UpdatedAt,
-		Confirms:   map[int]confirmRecord{},
+		ID:           c.ID,
+		Kind:         c.Kind,
+		User:         c.User,
+		Project:      c.Project,
+		IssueID:      c.IssueID,
+		IssueURL:     c.IssueURL,
+		Reused:       c.Reused,
+		ArchivedAt:   c.ArchivedAt,
+		ArchiveTitle: c.ArchiveTitle,
+		UpdatedAt:    c.UpdatedAt,
+		Confirms:     map[int]confirmRecord{},
 	}
 	// continued_discussion is reported when the Web channel is opted in
 	// (#952), for unbound conversations too: their ordinary messages may
