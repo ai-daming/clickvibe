@@ -497,7 +497,9 @@ describe('#952 explicit feedback to a secondary association through the existing
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    // The work-start group toggle of the same row also matches the loose
+    // title; anchor to the row button itself.
+    await user.click(await screen.findByRole('button', { name: /^#42 登录页记住我/ }))
     const privateInput = await screen.findByLabelText('需求讨论输入框')
     expect(screen.queryByTestId('composer-target')).not.toBeInTheDocument()
     await user.type(privateInput, '私有停用输入只属于 #42')
@@ -517,7 +519,7 @@ describe('#952 explicit feedback to a secondary association through the existing
     expect(writes.some((w) => w.payload.text === '明确反馈给次级工单 #43')).toBe(false)
     expect(privateAttempts).toBe(1)
     // Returning to the original conversation recovers the pending private input.
-    await user.click(screen.getByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(screen.getByRole('button', { name: /^#42 登录页记住我/ }))
     const restored = await screen.findByLabelText('需求讨论输入框')
     expect(restored).toHaveValue('私有停用输入只属于 #42')
     expect(restored).toBeDisabled()

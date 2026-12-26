@@ -690,7 +690,9 @@ describe('Workspace issue details', () => {
   })
 
   it('navigates a project locate without an outer callback and closes narrow details', async () => {
-    const fetch = setup()
+    // A real bound session: the server-assigned conversation id keeps the
+    // conversation view instead of the source-less ticket detail dialog.
+    const fetch = setup(async () => jsonResponse({ id: 'c-bound-42', continued_discussion: true, item, messages: [] }))
     vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() })))
     function Desk() {
       const [focus, setFocus] = useState<typeof focusIssue | null>(focusIssue)
