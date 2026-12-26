@@ -24,7 +24,7 @@ const (
 )
 
 func proofJSON() string {
-	return `{"name":"clickvibe:ignore","node_id":"` + proofLabelNodeID + `"}`
+	return `{"issue_node_id":"` + proofIssueNodeID + `","name":"clickvibe:ignore","node_id":"` + proofLabelNodeID + `"}`
 }
 
 // tiPreflightGraphQL is the capability preflight response: repository node
@@ -62,7 +62,7 @@ func tiTimeline(events string, more bool) string {
 		next = "true"
 		cursor = `,"endCursor":"CUR1"`
 	}
-	return `{"data":{"repository":{"issue":{"timelineItems":{"pageInfo":{"hasNextPage":` + next + cursor + `},"nodes":[` + events + `]}}}}}`
+	return `{"data":{"repository":{"issue":{"id":"` + proofIssueNodeID + `","timelineItems":{"pageInfo":{"hasNextPage":` + next + cursor + `},"nodes":[` + events + `]}}}}}`
 }
 
 func tiMutationOK() fakeRule {
@@ -368,7 +368,7 @@ func TestRemoveTemporaryIgnoreWithProofPaginatesFullHistory(t *testing.T) {
 	// event, page 2 completes with another other-label event. Both pages
 	// must be fetched (cursor embedded) before the single write.
 	page1 := tiTimeline(tiEvent("LabeledEvent", proofLabelNodeID)+","+tiEvent("LabeledEvent", otherLabelNodeID), true)
-	page2 := `{"data":{"repository":{"issue":{"timelineItems":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[` +
+	page2 := `{"data":{"repository":{"issue":{"id":"` + proofIssueNodeID + `","timelineItems":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[` +
 		tiEvent("UnlabeledEvent", otherLabelNodeID) + `]}}}}}`
 	fakeBin(t, []fakeRule{
 		{"@1:" + tiViewArgs9, "0",
@@ -418,7 +418,7 @@ func TestRemoveTemporaryIgnoreWithProofRejectsBrokenPagination(t *testing.T) {
 			want:  "pagination or node facts",
 		},
 		"repeated cursor": {
-			page2: `{"data":{"repository":{"issue":{"timelineItems":{"pageInfo":{"hasNextPage":true,"endCursor":"CUR1"},"nodes":[` +
+			page2: `{"data":{"repository":{"issue":{"id":"` + proofIssueNodeID + `","timelineItems":{"pageInfo":{"hasNextPage":true,"endCursor":"CUR1"},"nodes":[` +
 				tiEvent("LabeledEvent", otherLabelNodeID) + `]}}}}}`,
 			want: "stalled",
 		},
@@ -656,6 +656,78 @@ func TestRemoveTemporaryIgnoreWithProofForeignMarkerFailsClosed(t *testing.T) {
 	}
 	if strings.Contains(tiLog(t), "graphql") || strings.Contains(tiLog(t), "removeLabelsFromLabelable") {
 		t.Fatal("ownership failure must zero-write")
+	}
+}
+
+func TestRemoveTemporaryIgnoreWithProofForeignIssueNodePreserves(t *testing.T) {
+	// A proof minted for a different issue node must not be spent here:
+	// the current labels and history demonstrably come from another node.
+	other := `{"issue_node_id":"I_kwDOOTHER000000","name":"clickvibe:ignore","node_id":"` + proofLabelNodeID + `"}`
+	fakeBin(t, []fakeRule{
+		{"@1:" + tiViewArgs9, "0",
+			tiIssueJSON(`{"name":"clickvibe"},{"name":"clickvibe:ignore"}`, tiBodyMarker) + "\\n", ""},
+		{"*labels(first:100*hasNextPage*", "0",
+			tiGraphQLLabels(proofLabelNodeID, "clickvibe:ignore"), ""},
+		{"*timelineItems(first:100*LABELED_EVENT*", "0",
+			tiTimeline(tiEvent("LabeledEvent", proofLabelNodeID), false), ""},
+		tiMutationOK(),
+	}...)
+	h := tiProofHost(t)
+	issue, err := h.RemoveTemporaryIgnoreWithProof(context.Background(), "9", "r1", other)
+	assertPreserved(t, issue, err, "preserved")
+	if strings.Contains(tiLog(t), "removeLabelsFromLabelable") {
+		t.Fatal("a foreign-issue proof must never reach the write")
+	}
+}
+
+func TestCreateWithTemporaryIgnoreProofIncompleteLabelFactsKeepNumber(t *testing.T) {
+	// A create receipt with a trustworthy issue number but a missing
+	// pageInfo: the identity survives without relying on the marker
+	// search, the label facts stay unknown, and no proof is minted.
+	fakeBin(t, []fakeRule{
+		{"issue list --repo acme/demo --state all --search*", "0", "[]\\n", ""},
+		{"*viewerPermission*", "0", tiPreflightGraphQL(otherLabelNodeID), ""},
+		{"*createIssue(input:*", "0",
+			`{"data":{"createIssue":{"issue":{"id":"` + proofIssueNodeID + `","number":9,"labels":{"nodes":[{"id":"` + proofLabelNodeID + `","name":"clickvibe:ignore"}]}}}}}` + "\\n", ""},
+	}...)
+	h := tiProofHost(t)
+	issue, proof, err := h.CreateWithTemporaryIgnoreProof(context.Background(), "t", "do it", "r1")
+	if err == nil || !strings.Contains(err.Error(), "incomplete") {
+		t.Fatalf("incomplete label facts must be reported: %v", err)
+	}
+	if issue.ID != "9" || proof != "" {
+		t.Fatalf("the known number must survive without a search: %+v %q", issue, proof)
+	}
+	if strings.Contains(tiLog(t), "issue list --repo acme/demo --state all --search clickvibe:request:r1 --limit") &&
+		strings.Count(tiLog(t), "issue list") != 1 {
+		t.Fatalf("recovery must not depend on a second search: %s", tiLog(t))
+	}
+}
+
+func TestRemoveTemporaryIgnoreWithProofReadbackFailureReturnsPreWriteSnapshot(t *testing.T) {
+	// The write was accepted but the read-back fails: the caller gets the
+	// PRE-WRITE snapshot with an error that names it as such, never as
+	// current evidence.
+	fakeBin(t, []fakeRule{
+		{"@1:" + tiViewArgs9, "0",
+			tiIssueJSON(`{"name":"clickvibe"},{"name":"clickvibe:ignore"}`, tiBodyMarker) + "\\n", ""},
+		{"*labels(first:100*hasNextPage*", "0",
+			tiGraphQLLabels(proofLabelNodeID, "clickvibe:ignore"), ""},
+		{"*timelineItems(first:100*LABELED_EVENT*", "0",
+			tiTimeline(tiEvent("LabeledEvent", proofLabelNodeID), false), ""},
+		tiMutationOK(),
+		{"@2:" + tiViewArgs9, "1", "", "gh: HTTP 502\\n"},
+	}...)
+	h := tiProofHost(t)
+	issue, err := h.RemoveTemporaryIgnoreWithProof(context.Background(), "9", "r1", proofJSON())
+	if err == nil || !strings.Contains(err.Error(), "PRE-WRITE snapshot") {
+		t.Fatalf("read-back failure must return the labelled pre-write snapshot: %v", err)
+	}
+	if issue.ID != "9" || !hasLabel(issue.Labels, protocol.TemporaryIgnoreLabel) || !hasLabel(issue.Labels, "clickvibe") {
+		t.Fatalf("the pre-write snapshot must keep the known labels: %+v", issue)
+	}
+	if strings.Count(tiLog(t), "removeLabelsFromLabelable") != 1 {
+		t.Fatalf("never rewrite on a failed read-back: %s", tiLog(t))
 	}
 }
 
