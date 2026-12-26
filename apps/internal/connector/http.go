@@ -363,11 +363,12 @@ const historyUnavailable = "此部署不支持历史工单查询"
 // identify) and the same project boundary as GET /api/items: the project is
 // passed through to the desk's HistoryReader, which scopes every record it
 // returns. cursor is an opaque NextCursor token handed back verbatim — this
-// endpoint never interprets or rewrites it. outcome narrows the page to one
+// endpoint never interprets or rewrites it. outcome narrows the result to one
 // existing terminal state: omitted, empty or blank keeps the unfiltered
 // compatibility shape; any other non-empty value is a locatable 400 (#977).
-// Filtering stays inside the current page — the source cursor is the
-// source's own token, so it survives untouched and paging keeps its place.
+// With an outcome set, pages without a visible match are skipped by
+// following the source's own cursor until a match or exhaustion; the
+// cursor, partial notes and error contract stay the source's own.
 func (h *Handler) itemsHistory(w http.ResponseWriter, r *http.Request, _ string) {
 	project := r.URL.Query().Get("project")
 	if project == "" {
@@ -384,11 +385,24 @@ func (h *Handler) itemsHistory(w http.ResponseWriter, r *http.Request, _ string)
 		writeErr(w, failStatus(http.StatusNotImplemented, "history:project="+project, historyUnavailable))
 		return
 	}
-	page, err := reader.History(r.Context(), project, r.URL.Query().Get("cursor"))
+	cursor := r.URL.Query().Get("cursor")
+	var page protocol.HistoryPage
+	if outcome != "" {
+		// The scan starts at the requested cursor and follows the source's
+		// own cursor until the requested outcome hits or the source is
+		// exhausted (#977). It stops at the first page with a visible match,
+		// so continuation keeps the source order and the source cursor
+		// verbatim.
+		page, err = scanHistoryOutcome(r.Context(), reader, project, cursor, outcome)
+	} else {
+		page, err = reader.History(r.Context(), project, cursor)
+	}
 	if err != nil {
 		// The failure carries both the request and the project so a partial
 		// source is locatable; the cursor stays out of the diagnostic and the
-		// whole line is bounded and redacted by the shared pipeline.
+		// whole line is bounded and redacted by the shared pipeline. A scan
+		// that fails mid-way answers with this error alone: the caller keeps
+		// its already loaded records client-side and can retry the same cursor.
 		writeErr(w, causef(fmt.Sprintf("history:project=%s", project), nil, err))
 		return
 	}
@@ -434,6 +448,53 @@ func filterHistoryOutcome(items []protocol.Item, outcome protocol.HistoryOutcome
 		}
 	}
 	return kept
+}
+
+// scanHistoryOutcome follows the source's own opaque cursor across pages
+// while a filtered request has found no visible match yet, and returns the
+// first page whose visible rows contain the requested outcome — or the final
+// exhausted page with no items. Ignore filtering applies inside every page
+// before the match check, so an ignored item never reads as a hit and the
+// scan never returns a hidden row. Partial coverage notes from skipped pages
+// stay: any scanned page marked partial marks the answer partial with the
+// merged reasons, because rows the source could not verify may have held
+// matches. A failed continuation returns the error alone so the caller can
+// retry the same cursor; a cursor that comes back a second time (or a
+// cancelled context) stops the scan with an explicit error instead of
+// spinning.
+func scanHistoryOutcome(ctx context.Context, reader protocol.HistoryReader, project, cursor string, outcome protocol.HistoryOutcome) (protocol.HistoryPage, error) {
+	seen := map[string]bool{cursor: true}
+	partial := false
+	var reasons []string
+	for {
+		page, err := reader.History(ctx, project, cursor)
+		if err != nil {
+			return protocol.HistoryPage{}, err
+		}
+		if page.Partial {
+			partial = true
+			if page.Reason != "" {
+				reasons = append(reasons, page.Reason)
+			}
+		}
+		matches := filterHistoryOutcome(hideIgnoredItems(page.Items), outcome)
+		if len(matches) > 0 || page.NextCursor == "" {
+			page.Items = matches
+			page.Partial = partial
+			if len(reasons) > 0 {
+				page.Reason = strings.Join(reasons, " ")
+			}
+			return page, nil
+		}
+		if seen[page.NextCursor] {
+			return protocol.HistoryPage{}, errors.New("历史来源游标未推进，已停止跨页扫描")
+		}
+		if err := ctx.Err(); err != nil {
+			return protocol.HistoryPage{}, err
+		}
+		seen[page.NextCursor] = true
+		cursor = page.NextCursor
+	}
 }
 
 // hideIgnoredItems keeps issues explicitly deferred with clickvibe:ignore
