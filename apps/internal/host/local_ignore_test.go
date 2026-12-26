@@ -233,7 +233,7 @@ func TestLocalRemoveTemporaryIgnoreFailsClosed(t *testing.T) {
 	}
 }
 
-func TestLocalRemoveReconcilesManualRemovalAndReAdd(t *testing.T) {
+func TestLocalRemoveReconcilesManualRemovalButRefusesReAdd(t *testing.T) {
 	capable, h := newIgnoreHost(t)
 	ctx := t.Context()
 	repo := localRepo(h)
@@ -262,22 +262,103 @@ func TestLocalRemoveReconcilesManualRemovalAndReAdd(t *testing.T) {
 	}
 
 	// A human re-adds the label while the request marker still binds the
-	// issue: the next remove takes it again and keeps the others.
+	// issue: the marker alone cannot prove this label is the one the issue
+	// was born with. The pm branch history shows it was removed and added
+	// back, so the removal refuses and the manual decision stands, with
+	// every other label untouched and nothing written.
+	manualSetLabels(t, repo, issue.ID, []gspm.Label{
+		{Scope: "request", Value: requestDigest("req-1")},
+		{Value: ignoreTestRequiredLabel},
+		{Value: protocol.TemporaryIgnoreLabel},
+		{Value: "human:keep"},
+	})
+	beforeReAdd := pmCommitCount(t, repo)
+	_, err = capable.RemoveTemporaryIgnore(ctx, issue.ID, "req-1")
+	if err == nil {
+		t.Fatal("remove after manual re-add succeeded; want a refusal that preserves the manual decision")
+	}
+	fresh, err := h.Get(ctx, issue.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	for _, want := range []string{protocol.TemporaryIgnoreLabel, ignoreTestRequiredLabel, "human:keep", "request:" + requestDigest("req-1")} {
+		if !hasIssueLabel(fresh, want) {
+			t.Fatalf("refused removal lost label %s: readback %v", want, fresh.Labels)
+		}
+	}
+	if n := pmCommitCount(t, repo); n != beforeReAdd {
+		t.Fatalf("refused re-add removal wrote %d commits", n-beforeReAdd)
+	}
+}
+
+// The removal write runs only against a verified unchanged repository
+// version: the version whose history proved birth and continuity must
+// still be the latest when the removal commits. Here an outside write
+// lands between the host's reads; the host reconciles by reading and
+// still removes exactly once — never writing against stale facts.
+func TestLocalRemoveVerifiesUnchangedRepositoryVersion(t *testing.T) {
+	capable, h := newIgnoreHost(t)
+	ctx := t.Context()
+	repo := localRepo(h)
+
+	issue, err := capable.CreateWithTemporaryIgnore(ctx, "churning repo", "body", "req-1")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	// A human adds a label between the host's reads; the removal must
+	// judge the newest version, where the label survives.
+	manualSetLabels(t, repo, issue.ID, []gspm.Label{
+		{Scope: "request", Value: requestDigest("req-1")},
+		{Value: ignoreTestRequiredLabel},
+		{Value: protocol.TemporaryIgnoreLabel},
+		{Value: "human:midair"},
+	})
+	before := pmCommitCount(t, repo)
+
+	after, err := capable.RemoveTemporaryIgnore(ctx, issue.ID, "req-1")
+	if err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if hasIssueLabel(after, protocol.TemporaryIgnoreLabel) {
+		t.Fatalf("readback still shows %s", protocol.TemporaryIgnoreLabel)
+	}
+	if !hasIssueLabel(after, "human:midair") || !hasIssueLabel(after, ignoreTestRequiredLabel) {
+		t.Fatalf("removal lost a concurrent label: %v", after.Labels)
+	}
+	if n := pmCommitCount(t, repo); n != before+1 {
+		t.Fatalf("removal made %d writes, want exactly 1", n-before)
+	}
+}
+
+// A label that appears only after creation — an outside tool adds the
+// ignore label to an ordinary issue — is a manual decision. The creation
+// commit proves the label was not there at birth, so the removal refuses
+// even though the request marker matches, and writes nothing.
+func TestLocalRemoveRefusesLabelAddedAfterCreation(t *testing.T) {
+	capable, h := newIgnoreHost(t)
+	ctx := t.Context()
+	repo := localRepo(h)
+
+	issue, err := h.Create(ctx, "ordinary first", "body", "req-1")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
 	manualSetLabels(t, repo, issue.ID, []gspm.Label{
 		{Scope: "request", Value: requestDigest("req-1")},
 		{Value: ignoreTestRequiredLabel},
 		{Value: protocol.TemporaryIgnoreLabel},
 	})
-	beforeReAdd := pmCommitCount(t, repo)
-	readded, err := capable.RemoveTemporaryIgnore(ctx, issue.ID, "req-1")
-	if err != nil {
-		t.Fatalf("remove after manual re-add: %v", err)
+	before := pmCommitCount(t, repo)
+
+	if _, err := capable.RemoveTemporaryIgnore(ctx, issue.ID, "req-1"); err == nil {
+		t.Fatal("removal of a label added after creation succeeded; want a refusal")
 	}
-	if hasIssueLabel(readded, protocol.TemporaryIgnoreLabel) || !hasIssueLabel(readded, ignoreTestRequiredLabel) {
-		t.Fatalf("re-add removal wrong: %v", readded.Labels)
+	fresh, err := h.Get(ctx, issue.ID)
+	if err != nil || !hasIssueLabel(fresh, protocol.TemporaryIgnoreLabel) {
+		t.Fatalf("refused removal changed the issue: %v, %v", fresh.Labels, err)
 	}
-	if n := pmCommitCount(t, repo); n != beforeReAdd+1 {
-		t.Fatalf("re-add removal made %d writes, want 1", n-beforeReAdd)
+	if n := pmCommitCount(t, repo); n != before {
+		t.Fatalf("refused removal wrote %d commits", n-before)
 	}
 }
 
