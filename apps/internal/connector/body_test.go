@@ -208,6 +208,10 @@ type cardElement struct {
 // The Feishu proposal card shows the proposed content with reason, carries
 // signed accept and reject buttons bound to the proposal token, and only
 // the original proposer in the original topic can click them.
+// Fixture note: the Feishu card flow below and the integration race use
+// trusted Feishu-equivalent fixtures (card fakes driven through
+// handleCardAction, or the exact desk.Act call the signed-card flow issues),
+// not real Feishu HTTP; no Feishu sandbox round-trip is covered.
 func TestFeishuBodyProposalCardFlow(t *testing.T) {
 	fake := newCardFake()
 	h, desk := newCardHub(t, fake, t.TempDir())

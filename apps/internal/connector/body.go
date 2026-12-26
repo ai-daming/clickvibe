@@ -2,8 +2,10 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -35,6 +37,23 @@ func (e *Engine) DecideBody(ctx context.Context, user, project, issueID string, 
 // correlation id so the Server audit can tie the decision and its refusals
 // to one manual operation.
 func (e *Engine) DecideBodyWithRequest(ctx context.Context, user, project, issueID string, accept bool, digest, text, requestID string) error {
+	return e.decideBodyEntry(ctx, user, false, project, issueID, accept, digest, text, requestID)
+}
+
+// DecideBodyManaged is DecideBodyWithRequest for a caller the Server
+// authenticated with its own management credentials. Such a certified admin
+// may decide the open proposal of any issue — Feishu-created, Web-created,
+// or an existing issue with no original Web session — without the original
+// proposer's conversation binding. Everything else is unchanged: the
+// decision still binds to the exact proposal token, and the desk re-checks
+// version and race rules inside its own lock at write time. The managed
+// authority is never inferred from the request itself; it arrives only
+// through the Server-stamped context identity.
+func (e *Engine) DecideBodyManaged(ctx context.Context, user, project, issueID string, accept bool, digest, text, requestID string) error {
+	return e.decideBodyEntry(ctx, user, true, project, issueID, accept, digest, text, requestID)
+}
+
+func (e *Engine) decideBodyEntry(ctx context.Context, user string, managed bool, project, issueID string, accept bool, digest, text, requestID string) error {
 	project, issueID = strings.TrimSpace(project), strings.TrimSpace(issueID)
 	digest = strings.TrimSpace(digest)
 	requestID = strings.TrimSpace(requestID)
@@ -55,7 +74,9 @@ func (e *Engine) DecideBodyWithRequest(ctx context.Context, user, project, issue
 		return failStatus(400, "body", "缺少提案对应的版本标识")
 	}
 	e.mu.Lock()
-	if e.proposerConv(user, project, issueID) == nil {
+	// A Server-certified admin decides through the management authority; any
+	// other Web identity still needs the original proposer binding.
+	if !managed && e.proposerConv(user, project, issueID) == nil {
 		e.mu.Unlock()
 		auditReject("仅原提出人可以通过该入口确认正文修改", "权限校验未通过，未执行")
 		return failStatus(403, "body", "仅原提出人可以通过该入口确认正文修改")
@@ -77,6 +98,21 @@ func (e *Engine) DecideBodyWithRequest(ctx context.Context, user, project, issue
 	// The dedicated entry, not the generic action path: identity and binding
 	// were checked here, and the desk re-checks the binding at write time.
 	if err := e.desk.Act(ctx, a); err != nil {
+		// A deterministic write-time refusal is a fact the Server knows: the
+		// proposal was already handled or replaced while this entry acted on
+		// the token it saw. It maps to 409 so the console refreshes and
+		// re-decides; the refusal is audited server-side and never reported
+		// as an uncertain write. Genuinely unresolved outcomes stay unknown.
+		// An applying refusal keeps its own phase: the same token must stay
+		// usable for the explicit adopt/read-back recovery, so the console
+		// must not treat it as an obsolete proposal.
+		if errors.Is(err, protocol.ErrBodyConflict) {
+			phase := "body"
+			if errors.Is(err, protocol.ErrBodyApplying) {
+				phase = "body-applying"
+			}
+			return failStatus(409, phase, dialog.ErrMessage(err, e.secrets))
+		}
 		return causef("操作", e.secrets, err)
 	}
 	return nil
