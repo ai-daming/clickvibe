@@ -286,13 +286,18 @@ export function openPriority(it: Item): number {
  *  missing or unparseable — never a fallback to the number, first start or
  *  an update time (issue #959 contract). RFC3339 fractional digits beyond
  *  whole milliseconds are kept as a digit string: Date.parse alone collapses
- *  distinct Go RFC3339Nano instants such as .123000001Z and .123000002Z. */
+ *  distinct Go RFC3339Nano instants such as .123000001Z and .123000002Z.
+ *  Both branches share one primary unit — epoch milliseconds — so an
+ *  RFC3339 instant and a fallback parseable instant of the same moment
+ *  compare on the same scale; only RFC3339 keeps sub-millisecond digits as
+ *  a tie-breaker (fallback formats have no finer precision). */
 interface CreatedKey {
-  /** Whole seconds since the epoch (ms resolution from Date.parse). */
-  sec: number
-  /** Sub-second digits with trailing zeros trimmed; '' when none. */
+  /** Epoch milliseconds (both branches: Date.parse at whole-ms). */
+  ms: number
+  /** Sub-millisecond digits with trailing zeros trimmed; '' when none. */
   frac: string
 }
+// (frac holds only fractional digits beyond the first three, i.e. beyond ms.)
 
 const RFC3339_RE = /^(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2})(\.\d+)?([Zz]|[+-]\d{2}:\d{2})?$/
 
@@ -304,21 +309,26 @@ function createdAtKey(it: Item): CreatedKey | null {
     // The UTC producers (internal/host/github/github.go,
     // internal/host/local.go) always emit a trailing Z; a missing zone is
     // read as UTC so a naive RFC3339 body still compares deterministically.
-    const sec = Date.parse(m[1] + (m[3] ?? 'Z'))
-    if (!Number.isFinite(sec)) return null
-    return { sec, frac: (m[2] ?? '').slice(1).replace(/0+$/, '') }
+    // Whole-millisecond epoch from the full string is the shared primary
+    // unit; only digits beyond ms remain as a tie-breaker.
+    const full = m[3] === undefined ? m[1] + (m[2] ?? '') + 'Z' : raw
+    const ms = Date.parse(full)
+    if (!Number.isFinite(ms)) return null
+    return { ms, frac: (m[2] ?? '').slice(4).replace(/0+$/, '') }
   }
   // Documented fallback for other parseable formats (e.g. date-only):
-  // whole-millisecond resolution, no sub-second digits.
+  // whole-millisecond resolution on the same epoch-ms scale, no
+  // sub-millisecond digits.
   const t = Date.parse(raw)
-  return Number.isFinite(t) ? { sec: t, frac: '' } : null
+  return Number.isFinite(t) ? { ms: t, frac: '' } : null
 }
 
-/** Newest first. Sub-second digits compare numerically by zero-padding to
- *  the longer length; equal instants written with different digit counts
- *  (.123Z vs .123000Z) compare equal. */
+/** Newest first. The primary unit is whole-millisecond epoch time for both
+ *  branches; sub-millisecond RFC3339 digits compare numerically by
+ *  zero-padding to the longer length, so equal instants written with
+ *  different digit counts (.123Z vs .123000Z) compare equal. */
 function compareCreatedDesc(a: CreatedKey, b: CreatedKey): number {
-  if (a.sec !== b.sec) return b.sec - a.sec
+  if (a.ms !== b.ms) return b.ms - a.ms
   const width = Math.max(a.frac.length, b.frac.length)
   const fa = a.frac.padEnd(width, '0')
   const fb = b.frac.padEnd(width, '0')

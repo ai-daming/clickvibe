@@ -119,6 +119,22 @@ describe('sortOpenItems (#959 model)', () => {
     expect(sortOpenItems([late, early]).map((it) => it.issue.id)).toEqual(['2', '1'])
   })
 
+  it('compares mixed RFC3339 and fallback formats on one epoch-ms scale', () => {
+    // Regression: the RFC3339 branch once stored the seconds-part epoch
+    // while the Date.parse fallback stored whole-ms epoch, so a fallback
+    // 08:00:00.124 wrongly ranked ahead of RFC3339 08:00:00.900000001. Both
+    // keys now share epoch milliseconds as the primary unit.
+    const rfcLate = item('demo', '1', 'running', '2026-12-26T08:00:00.900000001Z')
+    const fallbackEarly = item('demo', '2', 'running', 'Sat, 26 Dec 2026 08:00:00.124 GMT')
+    expect(sortOpenItems([fallbackEarly, rfcLate]).map((it) => it.issue.id)).toEqual(['1', '2'])
+    expect(sortOpenItems([rfcLate, fallbackEarly]).map((it) => it.issue.id)).toEqual(['1', '2'])
+    // Equal instants across formats tie in input order, both directions.
+    const rfc = item('demo', 'a', 'running', '2025-01-01T00:00:00.123Z')
+    const legacy = item('demo', 'b', 'running', 'Wed, 01 Jan 2025 00:00:00.123 GMT')
+    expect(sortOpenItems([rfc, legacy]).map((it) => it.issue.id)).toEqual(['a', 'b'])
+    expect(sortOpenItems([legacy, rfc]).map((it) => it.issue.id)).toEqual(['b', 'a'])
+  })
+
   it('keeps input order for the same instant written with different fractional digits', () => {
     // .123Z and .123000Z are the same moment (Go RFC3339Nano trims trailing
     // zeros): equal instants keep the caller's input order, both directions.
