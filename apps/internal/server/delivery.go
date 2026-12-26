@@ -1522,6 +1522,13 @@ func (s *Server) afterMerge(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	d.Detail = x.Summary
 	x.Pending = ""
 	d.Wait = nil
+	// The completion time is persisted atomically with the terminal save
+	// itself: the audit event below is recorded before the save, so a save
+	// that fails and recovers later could otherwise retain only an earlier
+	// audit observation. The saved time is the one this contract reads for
+	// future deliveries; the audit event remains the verifiable evidence
+	// for records saved before the field existed.
+	x.CompletedAt = s.now().UTC()
 	s.auditConfirmed(pr, i, d, "deliver", "交付完成：PR "+x.PR.ID+" 已合入 "+s.projects[pr.Name].Base+"，工单已关闭。"+x.Summary)
 	// The completion notice is owed only when no live claim will announce
 	// the finish through its own release — the asynchronous merge that a
