@@ -249,6 +249,43 @@ export interface Attachment {
   description?: string
 }
 
+// One specific record on one associated ticket (#953 wave 1). Ordinary
+// assistant messages may carry one so the console can link the reply to the
+// exact ticket record it came from. The locator reuses existing record
+// identities only — a host comment ID, a journaled team-event ID or a
+// progress source OID — never free text; exactly one locator is set and the
+// Server re-checks it against the request's project. The issue must be one
+// of the conversation's own associations (see ConversationIssue); the
+// client never infers or writes associations.
+export interface TicketRecordRef {
+  issue_id: string
+  // Host comment record (Comment.ID). Absent unless the record is a comment.
+  comment_id?: string
+  // Journaled team event (Event.ID). Absent unless the record is an event.
+  event_id?: string
+  // Development-progress source commit (full Git OID, see the protocol's
+  // JobProgress.Sources). Absent unless the record is a progress source.
+  commit_oid?: string
+  // Matching desk todo: the issue ID of the open Item on /api/items.
+  // Absent when the record has no matching open todo.
+  todo_id?: string
+  // A pending ask on that todo (Item.question_id, also the direct-answer
+  // binding on /api/actions). Absent otherwise.
+  question_id?: string
+}
+
+// Target of an explicit reply or a separately edited note (#953 wave 1).
+// Adds no new write path: an explicit reply keeps going through POST
+// /api/actions (reusing question_id and expected_wait_id); a note keeps
+// going through the existing explicit issue comment write with its
+// request_id verification. Absent narrowing keeps the legacy
+// conversation-wide behaviour.
+export interface TalkTarget {
+  conversation_id: string
+  issue_id?: string
+  todo_id?: string
+}
+
 export interface Message {
   // id/seq are the connector's stable message identity/order when present.
   // The console uses them to tell a newly journaled message from an older
@@ -271,6 +308,10 @@ export interface Message {
   // The question a direct option reply answered. Ordinary handwritten
   // replies omit it.
   question_id?: string
+  // Specific ticket record this message refers to. Present only on
+  // assistant messages proven to come from one record; ordinary replies
+  // and old servers omit it.
+  record?: TicketRecordRef
   attachments?: Attachment[]
 }
 
