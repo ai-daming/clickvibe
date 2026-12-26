@@ -31,6 +31,13 @@ import (
 
 func storageConfig(t *testing.T, runtime, cache string) Config {
 	t.Helper()
+	// An empty GoBuildCache would make cache resolution fall back to the
+	// machine's default shared tool cache, whose measurement consumes the
+	// test's time budget. Tests with no explicit cache always get an
+	// isolated path; callers that pass one keep their override.
+	if cache == "" {
+		cache = filepath.Join(t.TempDir(), "go-build-cache")
+	}
 	return Config{Runtime: runtime, Capacity: 1, PollSeconds: 1, GoBuildCache: cache,
 		Models: p.Models{Lead: []string{"x"}, Worker: []string{"x"}, Reviewer: []string{"x"}}}
 }
