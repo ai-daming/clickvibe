@@ -960,8 +960,18 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 		f.Issue = turn.Item.Issue.ID
 		f.Outcome, f.Effect = auditAccepted, "action=start created #"+turn.Item.Issue.ID
 		h.audit(f)
-		h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开始开发",
-			body: clipRunes(turn.Reply, 600), color: "green"})
+		// Sync the display only when the provider confirmed the patch; a
+		// failed or unknown update falls back to the topic notice and must
+		// not claim the card was updated.
+		if outcome := h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开始开发",
+			body: clipRunes(turn.Reply, 600), color: "green"}); outcome == auditConfirmed {
+			// #954: the start card's ledger ref was pre-issue (fact "start",
+			// no guessed issue). The confirmed display now names the actual
+			// created issue, so the same message's ref is re-bound to it —
+			// later quotes of this exact card carry the real attribution.
+			// recordCardFSRef upserts by message id and is best effort.
+			h.recordCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID, "start")
+		}
 		return
 	}
 	// The create was refused by an existing guard (duplicates awaiting

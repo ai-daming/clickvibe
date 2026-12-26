@@ -134,7 +134,13 @@ func (h *feishuHub) approvalResult(b cardBind, it protocol.Item, actErr, readErr
 	return r
 }
 
-func (h *feishuHub) updateCard(b cardBind, msgID, eventID string, result cardResult) {
+// updateCard patches the clicked card in place and reports the outcome:
+// auditConfirmed only after the provider accepted the patch, auditFailed
+// after a definite failure, auditUnconfirmed when the outcome is unknown
+// (the fallback topic notice carries the result instead). The outcome lets
+// the caller sync downstream state — for #954 the quoted card's issue
+// attribution — to the confirmed display result only.
+func (h *feishuHub) updateCard(b cardBind, msgID, eventID string, result cardResult) string {
 	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
 	defer cancel()
 	card := result.card()
@@ -175,7 +181,8 @@ func (h *feishuHub) updateCard(b cardBind, msgID, eventID string, result cardRes
 			nf.Reason = errMessage(sendErr, h.secrets)
 		}
 		h.finishAttempt(natt, nf)
-		return
+		return outcome
 	}
 	h.finishAttempt(att, base)
+	return auditConfirmed
 }

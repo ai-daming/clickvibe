@@ -132,6 +132,12 @@ func TestStartCardFeishuLifecycle(t *testing.T) {
 	if len(desk.created) != 1 {
 		t.Fatalf("exactly one issue expected, got %+v", desk.created)
 	}
+	// The confirmed success patch re-binds the pre-issue card ref to the
+	// actually created issue (#954); waiting for it also drains the
+	// callback worker before the temp directory cleanup runs.
+	if ref := waitCardRef(t, h.eng, p.msgID, desk.created[0].ID); ref.Fact != "start" {
+		t.Fatalf("re-bound ref must keep the start fact: %+v", ref)
+	}
 	// A replayed callback (same event id and card message) never executes twice.
 	if resp := click("ev-y1", p.msgID, "ou_a", b); !wantToast(resp, "error", "仅原提出人") {
 		t.Fatalf("platform replay must be refused: %+v", resp)

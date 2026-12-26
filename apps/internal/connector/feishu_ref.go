@@ -223,11 +223,13 @@ func (h *feishuHub) quoteByID(job fsJob) string {
 		if ref.Fact != "" {
 			fact = "，位置 " + ref.Fact
 		}
-		issue := "未知"
-		if ref.Issue != "" {
-			issue = "#" + ref.Issue
+		// A pre-issue card (e.g. the「开始开发」entry before its click) is
+		// quoted by its bounded fact alone — never by a guessed issue and
+		// never with the round token the card carries.
+		if ref.Issue == "" {
+			return "[引用开工入口卡片（尚未绑定工单）" + fact + "]"
 		}
-		return "[引用工单 " + issue + " 的卡片" + fact + "]"
+		return "[引用工单 #" + ref.Issue + " 的卡片" + fact + "]"
 	}
 	return ""
 }
