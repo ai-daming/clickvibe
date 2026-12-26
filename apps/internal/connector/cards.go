@@ -637,12 +637,20 @@ func (h *feishuHub) handleCardAction(ev *larkcallback.CardActionTriggerEvent) *l
 		Candidate: b.Head, Version: cardBindVersion(b), Effect: "action=" + b.Action}
 	// One logical click: both keys are consumed before the toast, so platform
 	// redelivery and any replay reusing the same card can never execute twice.
-	// The accepted audit fact is persisted atomically with the dedup receipt
-	// so an interruption before the Server audit call can supplement it.
+	// A body-proposal click keys on the card plus the exact proposal token:
+	// the persistent progress card outlives one proposal, so a later,
+	// different proposal shown on the same card must stay clickable while a
+	// repeated click on the same proposal is still refused. The accepted
+	// audit fact is persisted atomically with the dedup receipt so an
+	// interruption before the Server audit call can supplement it.
+	dedupKey := fsDedupMid + msgID
+	if b.Digest != "" {
+		dedupKey += "\x00" + b.Digest
+	}
 	accepted := callbackAudit
 	accepted.Outcome = auditAccepted
 	acceptedEv := accepted.event(h.now())
-	first, err := h.eng.acceptLockedAudit(nil, []protocol.Event{acceptedEv}, hd.EventID, fsDedupMid+msgID)
+	first, err := h.eng.acceptLockedAudit(nil, []protocol.Event{acceptedEv}, hd.EventID, dedupKey)
 	if err != nil {
 		h.audit(func() auditFact {
 			f := callbackAudit
@@ -725,6 +733,11 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 	// A body-proposal decision is bound to the exact proposal token the card
 	// showed; the desk re-checks proposer rules and the token inside its lock
 	// at write time. It applies even on a closed issue — the honest refusal.
+	// A click on the shared progress card never patches a result card over
+	// it on success: the committed decision already triggers the Server's
+	// progress tick, which re-renders the progress card without the decided
+	// proposal; patching here would race that authoritative refresh.
+	shared := h.isProgressCard(b.Root, b.Issue, msgID)
 	if b.Action == "adopt_body" || b.Action == "reject_body" {
 		if item.Proposal == nil || item.Proposal.ID == "" || item.Proposal.ID != b.Digest {
 			effect := "当前没有待确认提案"
@@ -733,6 +746,9 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 			}
 			auditRefuse("提案已处理或有更新，请使用最新卡片。", effect)
 			report(auditRejected, "提案已处理或有更新，请使用最新卡片。", "proposal stale")
+			if shared && h.refreshProgressCard(b.Root, b.Issue) {
+				return
+			}
 			fail("#"+b.Issue+" 操作未执行", "提案已处理或有更新，请使用最新卡片。")
 			return
 		}
@@ -745,6 +761,10 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 		done := "已确认采纳正文修改"
 		if b.Action == "reject_body" {
 			done = "已拒绝正文修改提案"
+		}
+		if shared && h.refreshProgressCard(b.Root, b.Issue) {
+			report(auditAccepted, "", done+"；进度卡片已移除该提案的决策按钮")
+			return
 		}
 		report(auditAccepted, "", done)
 		h.updateCard(b, msgID, eventID, cardResult{title: "#" + b.Issue + " " + done, body: "请在原话题查看后续进展。", color: "green"})
@@ -855,6 +875,68 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 	}
 	report(auditAccepted, "", done)
 	h.updateCard(b, msgID, eventID, cardResult{title: "#" + b.Issue + " " + done, body: "请在原话题查看后续进展。", color: "green"})
+}
+
+// isProgressCard reports whether msgID is the shared progress card of the
+// bound original topic for this issue. The callback thread only; it reads
+// the store under the engine lock and never mutates it.
+func (h *feishuHub) isProgressCard(root, issue, msgID string) bool {
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	for _, c := range h.eng.st.st.Convs {
+		if c.Kind == "feishu" && c.Root == root && c.IssueID == issue && c.ProgressCardID == msgID {
+			return true
+		}
+	}
+	return false
+}
+
+// refreshProgressCard re-renders the shared progress card from the last
+// summary it actually showed, with the proposal brief stripped, so the
+// decided (or replaced) proposal's buttons disappear at once while the card
+// keeps its progress character. The authoritative full refresh still rides
+// the Server's committed-transition progress tick; this bounded synchronous
+// patch only removes the stale decision entry deterministically instead of
+// racing that tick with an unrelated result card. It reports whether the
+// patch confirmed.
+func (h *feishuHub) refreshProgressCard(root, issue string) bool {
+	h.eng.mu.Lock()
+	var cid string
+	var s protocol.ProgressSummary
+	found := false
+	for _, c := range h.eng.st.st.Convs {
+		if c.Kind == "feishu" && c.Root == root && c.IssueID == issue &&
+			c.ProgressCardID != "" && c.ProgressCardID != fsProgressSentinel {
+			cid, s, found = c.ProgressCardID, copyProgress(c.progLast), true
+			break
+		}
+	}
+	h.eng.mu.Unlock()
+	if !found {
+		return false
+	}
+	s.Proposal = nil
+	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
+	defer cancel()
+	card := h.progressCard(issue, s, root)
+	f := auditFact{Project: h.cfg.Project, Issue: issue, Entry: auditEntryProgressEdit,
+		RequestID: "progress-" + root, MessageID: cid, Version: cardVersion(card),
+		Outcome: auditConfirmed, Effect: "proposal decided; decision entry removed from progress card"}
+	att := h.beginAttempt(auditAttemptMeta{Kind: "progress_patch", ConvID: cid, Target: cid,
+		RequestID: "progress-" + root}, f)
+	err := h.cli.patchCard(ctx, cid, card)
+	if err != nil {
+		f.Outcome = auditFailed
+		if fsOutcomeUnknown(err) {
+			f.Outcome = auditUnconfirmed
+		}
+		f.Reason = errMessage(err, h.secrets)
+	}
+	h.finishAttempt(att, f)
+	if err != nil {
+		h.logf("intake: feishu 进展卡片提案清理未确认: %s", errMessage(err, h.secrets))
+	}
+	return err == nil
 }
 
 // runStartAction executes one explicitly authorized「开始开发」click: it

@@ -93,7 +93,7 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
 	defer cancel()
 	if cardID == "" {
-		card := progressCard(issue, s)
+		card := h.progressCard(issue, s, root)
 		f := auditFact{Project: project, Issue: issue, Entry: auditEntryProgressSend,
 			RequestID: "progress-" + root, Version: cardVersion(card),
 			Outcome: auditSent, Effect: "stage=" + s.Stage}
@@ -129,7 +129,7 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		}
 		return
 	}
-	card := progressCard(issue, s)
+	card := h.progressCard(issue, s, root)
 	f := auditFact{Project: project, Issue: issue, Entry: auditEntryProgressEdit,
 		RequestID: "progress-" + root, MessageID: cardID, Version: cardVersion(card),
 		Outcome: auditConfirmed, Effect: "stage=" + s.Stage}
@@ -182,7 +182,7 @@ func copyProgress(s protocol.ProgressSummary) protocol.ProgressSummary {
 // progressCard renders the status card from safe business facts only: the
 // issue number, stage, pulse, per-member display lines and the existing
 // issue/PR links. No buttons, no free-form platform detail.
-func progressCard(issue string, s protocol.ProgressSummary) map[string]any {
+func (h *feishuHub) progressCard(issue string, s protocol.ProgressSummary, root string) map[string]any {
 	color, action := "blue", "当前无需你操作"
 	switch {
 	case s.Terminal:
@@ -200,6 +200,13 @@ func progressCard(issue string, s protocol.ProgressSummary) map[string]any {
 		md += "\n最近活跃 " + at
 	}
 	md += "\n" + action
+	// The open body proposal renders inline with its two signed decision
+	// buttons, reusing the standalone proposal card's excerpt bounds, copy
+	// and binding rules (digest = the proposal's own version token, the
+	// original proposer authorizes at run time). Ordinary replies never
+	// decide; the buttons live on this card only while this exact proposal
+	// version is still the open one.
+	extra := h.proposalButtons(issue, s, root, &md)
 	// The newest milestone surfaces in the default body — compact one-liner:
 	// time + actor + summary — never more than one line however many events
 	// the Server projects.
@@ -227,9 +234,40 @@ func progressCard(issue string, s protocol.ProgressSummary) map[string]any {
 		return m
 	}
 	md = compose(memberBlock(s.Members, func(block string) int {
-		return progressCardSize(issue, color, compose(block))
+		return progressCardSize(issue, color, compose(block), extra)
 	}, fsProgressCardBytes))
-	return renderProgressCard(issue, color, md, milestonePanel(issue, color, md, s.Milestones))
+	return renderProgressCard(issue, color, md, extra, milestonePanel(issue, color, md, extra, s.Milestones))
+}
+
+// proposalButtons renders the open body proposal's section onto the
+// progress card body and returns the two signed decision buttons plus the
+// fallback guidance as the card's extra elements. prop nil or tokenless
+// means no decision entry: the markdown stays untouched and no button is
+// ever rendered without an exact proposal token to bind to.
+func (h *feishuHub) proposalButtons(issue string, s protocol.ProgressSummary, root string, md *string) []any {
+	prop := s.Proposal
+	if prop == nil || prop.ID == "" {
+		return nil
+	}
+	var lines []string
+	if prop.Reason != "" {
+		lines = append(lines, "原因："+clipRunes(prop.Reason, protocol.ProgressProposalReasonRunes))
+	}
+	lines = append(lines,
+		"提议标题："+clipRunes(prop.Title, protocol.ProgressProposalTitleRunes),
+		"提议正文：\n"+clipRunes(prop.Body, protocol.ProgressProposalBodyRunes),
+		"只有下方按钮会确认或拒绝；普通回复不构成确认。")
+	*md += "\n\n**正文修改提案待确认**\n" + strings.Join(lines, "\n")
+	sign := func(action string) cardBind {
+		return cardBind{App: h.cfg.AppID, Project: h.cfg.Project, Issue: issue,
+			Root: root, Status: clipRunes(prop.Status, protocol.ProgressProposalStatusRunes),
+			Digest: prop.ID, Action: action}.signed(h.cfg.AppSecret)
+	}
+	return []any{
+		cardButton("adopt_body_btn", "采纳修改", sign("adopt_body"), false),
+		cardButton("reject_body_btn", "拒绝修改", sign("reject_body"), false),
+		map[string]any{"tag": "markdown", "content": "若卡片未启用，请到 Web Console 这张工单操作。"},
+	}
 }
 
 // milestonePanel renders the default-collapsed Feishu Schema 2.0
@@ -240,11 +278,11 @@ func progressCard(issue string, s protocol.ProgressSummary) map[string]any {
 // latest-milestone body line included — and folds from the tail; when even
 // one line cannot fit, or every milestone sanitizes empty, the panel is
 // omitted whole and the main progress card stays untouched.
-func milestonePanel(issue, color, md string, milestones []protocol.ProgressMilestone) map[string]any {
+func milestonePanel(issue, color, md string, extra []any, milestones []protocol.ProgressMilestone) map[string]any {
 	if len(milestones) == 0 {
 		return nil
 	}
-	skeleton := cardJSON(renderProgressCard(issue, color, md, map[string]any{
+	skeleton := cardJSON(renderProgressCard(issue, color, md, extra, map[string]any{
 		"tag": "collapsible_panel", "expanded": false,
 		"header":   map[string]any{"title": map[string]any{"tag": "markdown", "content": ""}},
 		"elements": []any{map[string]any{"tag": "markdown", "content": ""}},
@@ -281,8 +319,8 @@ func milestonePanel(issue, color, md string, milestones []protocol.ProgressMiles
 // given markdown body without marshalling the whole card: the skeleton's
 // cost with an empty body plus the body's escaped cost. Map key order does
 // not change the total length, so the arithmetic is exact.
-func progressCardSize(issue, color, md string) int {
-	skeleton := cardJSON(renderProgressCard(issue, color, "", nil))
+func progressCardSize(issue, color, md string, extra []any) int {
+	skeleton := cardJSON(renderProgressCard(issue, color, "", extra, nil))
 	if skeleton == nil {
 		return fsProgressCardBytes + 1
 	}
@@ -320,8 +358,9 @@ func cardJSON(card map[string]any) []byte {
 // markdown body. md carries only safe business facts; panel, when non-nil,
 // is the pre-sized default-collapsed milestone collapsible_panel appended
 // after the body markdown.
-func renderProgressCard(issue, color, md string, panel map[string]any) map[string]any {
+func renderProgressCard(issue, color, md string, extra []any, panel map[string]any) map[string]any {
 	elements := []any{map[string]any{"tag": "markdown", "content": md}}
+	elements = append(elements, extra...)
 	if panel != nil {
 		elements = append(elements, panel)
 	}

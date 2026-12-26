@@ -979,6 +979,12 @@ func TestFeishuProgressIDRenderingPreservesDistinctIDs(t *testing.T) {
 	}
 }
 
+// progressCard is the test shim over the hub method for cards without a
+// proposal: no signing is needed when the summary carries no proposal brief.
+func progressCard(issue string, s protocol.ProgressSummary) map[string]any {
+	return (&feishuHub{cfg: FeishuConfig{}}).progressCard(issue, s, "")
+}
+
 func progressMembersTestView(t *testing.T, s protocol.ProgressSummary) string {
 	t.Helper()
 	card := progressCard("demo-1", s)
@@ -1225,7 +1231,7 @@ func memberBlockHarness(t *testing.T, withFooter bool) (measure func(block strin
 		return m
 	}
 	measure = func(block string) int {
-		raw, err := json.Marshal(renderProgressCard("demo-1", "blue", compose(block), nil))
+		raw, err := json.Marshal(renderProgressCard("demo-1", "blue", compose(block), nil, nil))
 		if err != nil {
 			t.Fatalf("harness card must marshal: %v", err)
 		}
