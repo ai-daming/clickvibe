@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import Workspace from './components/Workspace'
+import Workspace from './App'
 import ProjectDeliveryPreview from './components/ProjectDeliveryPreview'
 import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { Item } from './api/types'
@@ -259,6 +259,8 @@ describe('#847 project rules entry, trial preview and documented save limit', ()
     // The rules page and its return origin are restored, never substituted.
     expect(within(config).getByTestId('project-preview')).toBeVisible()
     expect(within(config).getByTestId('config-return-issue')).toBeVisible()
+    // The bound share address survives the refresh with the rules page on top.
+    expect(window.location.search).toBe('?project=demo&issue=42')
     await user.click(within(config).getByTestId('config-return-issue'))
     expect(await screen.findByTestId('delivery-approval-card')).toHaveTextContent('#42')
     expect(screen.queryByTestId('project-config')).toBeNull()
@@ -266,7 +268,8 @@ describe('#847 project rules entry, trial preview and documented save limit', ()
 
   it('opens no substitute issue from a stale stored origin', async () => {
     localStorage.setItem('cv-workbench-project', 'demo')
-    sessionStorage.setItem('cv.config-return', JSON.stringify({ project: 'demo', issue: '42' }))
+    // The origin lives on the history entry it was saved from (#946 F1).
+    window.history.replaceState({ 'cv.config-return': { project: 'demo', issue: '42' } }, '', '/?project=demo&issue=42')
     // The item list keeps #42, but the discussion is gone server-side: the
     // refresh must not open a different issue in its place.
     stubWorkspace(() => approvalItem())
@@ -274,7 +277,7 @@ describe('#847 project rules entry, trial preview and documented save limit', ()
     const config = await screen.findByTestId('project-config')
     expect(within(config).getByTestId('config-return-issue')).toBeVisible()
     expect(screen.queryByTestId('delivery-approval-card')).toBeNull()
-    sessionStorage.removeItem('cv.config-return')
+    window.history.replaceState(null, '', '/?project=demo&issue=42')
   })
 
   it('returns from the rules page to the exact issue', async () => {
