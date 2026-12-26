@@ -1592,8 +1592,8 @@ func TestAuthorizationJudgesTriggeringUtteranceOnly(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(string(raw), "> "+worddingHelpers(wording)) {
-			t.Fatalf("judge prompt must quote the user's own wording %q: %s", wording, raw)
+		if !strings.Contains(string(raw), "<<<USER\n"+wording+"\nUSER>>>") {
+			t.Fatalf("judge prompt must quote the user's own wording %q between the markers: %s", wording, raw)
 		}
 	}
 }

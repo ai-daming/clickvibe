@@ -38,10 +38,12 @@ var errConflict = errors.New("同一轮不能同时提交草稿和工单操作")
 
 // validRequest reports the structural request checks shared by every
 // caller. A ProposalScope is a versioned snapshot from a previous response:
-// callers must declare the proposal-scope capability to send one, and a
-// discussion-context scope (version 0) is never a valid input.
+// callers must declare the proposal-scope capability to send one. A
+// discussion-context scope (version 0) may round-trip into a normal
+// discussion or Start round, but only a confirmable preview (version >= 1)
+// is valid for a confirm round.
 func validRequest(q dialog.Request) bool {
-	if q.ProposalScope != nil && (!q.SupportsProposalScope() || q.ProposalScope.Version < 1) {
+	if q.ProposalScope != nil && (!q.SupportsProposalScope() || q.ProposalScope.Version < 0 || (q.Confirm && q.ProposalScope.Version < 1)) {
 		return false
 	}
 	return q.Scope != "" && q.Project != "" && q.NextVersion >= 1 &&
@@ -235,7 +237,7 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	}
 	switch {
 	case out.Scope != nil:
-		err = m.scopeTurn(ctx, desk, q, actions, out, &result)
+		err = m.scopeTurn(ctx, desk, q, text, actions, out, &result)
 		if err != nil {
 			return result, err
 		}
@@ -288,6 +290,20 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 		}
 		result.Draft = d
 		if out.Create && len(d.Duplicates) == 0 {
+			// A legacy single write must never silently shrink a pending
+			// agreed scope: the complete-scope constraint applies before the
+			// write, with an explicit narrowing checked by the independent
+			// verifier and an authenticated click unable to narrow.
+			if actions.pendingScope != nil {
+				sub := &dialog.ProposalScope{Items: []dialog.Proposal{{LocalID: "submitted", Title: d.Title, Body: d.Body}}}
+				ok, gerr := m.guardScopeWrite(ctx, text, sub, actions.pendingScope, actions.authorized, &result)
+				if gerr != nil {
+					return result, gerr
+				}
+				if !ok {
+					return result, nil
+				}
+			}
 			latest, err := desk.Items(ctx, q.Project)
 			if err == nil {
 				err = m.confirm(ctx, desk, q, latest, &result)

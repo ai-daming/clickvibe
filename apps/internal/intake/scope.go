@@ -24,8 +24,81 @@ const scopeGroupPendingReply = "整组建单的执行通道尚未开通：本次
 const scopeGroupConfirmRefusal = "整组建单的执行通道尚未开通：本次范围共 %d 项，确认没有创建任何工单，也没有只执行第一项。范围与各项决定已保留，未丢失任何内容。"
 
 // scopeChangedReply is the safe recovery feedback when the live open-issue
-// set no longer matches the snapshot a scope was judged against.
-const scopeChangedReply = "开放工单在本轮查重快照之后发生了变化，原有的逐项查重结论已失效：本轮没有创建任何工单，也没有沿用任何工单。请重新核对后再次提交，各项内容没有丢失。"
+// set no longer matches the snapshot a scope was judged against: the whole
+// scope and its content survive, only the per-item duplicate conclusions
+// need rechecking.
+const scopeChangedReply = "开放工单在本轮查重快照之后发生了变化，原有的逐项查重结论已失效：本轮没有创建任何工单，也没有沿用任何工单。各项完整内容已保留并随本回复带回，需要重新核对的只有各项的查重结论。请重新调用 cv_prepare_issue 获取新快照后再次提交完整范围。"
+
+// scopeItemsFailedReply is the safe recovery feedback when the open-issue
+// lookup itself fails after a scope submission: nothing is written, the
+// scope and its content survive, and the duplicate conclusions are exactly
+// what still needs verification.
+const scopeItemsFailedReply = "本轮查询开放工单失败，无法核对逐项查重结论：系统没有创建任何工单，也没有沿用任何工单。各项完整内容已保留并随本回复带回；请在下一轮重新查询工单列表并提交完整范围以完成核对。"
+
+// scopeShrinkRefusal is the deterministic refusal for any single create or
+// reuse that would drop items from a pending agreed scope without an
+// explicitly verified narrowing. It never suggests splitting the group
+// authorization into individual writes.
+const scopeShrinkRefusal = "本次已商定的范围共 %d 项，当前提交只覆盖其中一部分：系统没有创建任何工单，也没有沿用任何工单，完整范围已原样保留。要继续，请重新通过 items 一次性提交完整范围；只有当前消息明确提出只做其中某项并经独立核对后，才会执行那一项。"
+
+// contextScope returns a discussion-context copy of a scope (version 0):
+// it round-trips content and decisions for recovery but is never
+// confirmable and materializes nothing.
+func contextScope(s *dialog.ProposalScope) *dialog.ProposalScope {
+	if s == nil {
+		return nil
+	}
+	return &dialog.ProposalScope{Version: 0, Items: append([]dialog.Proposal(nil), s.Items...)}
+}
+
+// scopeProceeds reports whether a write may proceed against a prior agreed
+// scope: the submission must carry every prior item, or the current user
+// message must explicitly narrow the scope (checked by the existing
+// independent verifier). An authenticated click grants the carried scope
+// only and can never narrow it implicitly.
+func (m *modelRunner) scopeProceeds(ctx context.Context, text string, submitted, prior *dialog.ProposalScope, clicked bool) (bool, error) {
+	if prior == nil || submitted == nil {
+		return true, nil
+	}
+	dropped := false
+	for _, it := range prior.Items {
+		found := false
+		for _, cur := range submitted.Items {
+			if cur.LocalID == it.LocalID || cur.Title == it.Title {
+				found = true
+				break
+			}
+		}
+		if !found {
+			dropped = true
+			break
+		}
+	}
+	if !dropped {
+		return true, nil
+	}
+	if clicked {
+		return false, nil
+	}
+	return m.authorized(ctx, text, submitted, prior)
+}
+
+// guardScopeWrite applies the complete-scope constraint before a single
+// create or reuse: a submission that would drop pending-scope items without
+// an explicit verified narrowing is refused with no write and the pending
+// scope preserved.
+func (m *modelRunner) guardScopeWrite(ctx context.Context, text string, submitted, prior *dialog.ProposalScope, clicked bool, result *dialog.Response) (bool, error) {
+	ok, err := m.scopeProceeds(ctx, text, submitted, prior, clicked)
+	if err != nil {
+		return false, err
+	}
+	if ok {
+		return true, nil
+	}
+	result.Question = fmt.Sprintf(scopeShrinkRefusal, len(prior.Items))
+	result.ProposalScope = contextScope(prior)
+	return false, nil
+}
 
 // scopeDuplicateIDs returns an item's duplicate candidate IDs.
 func scopeDuplicateIDs(p dialog.Proposal) []string {
@@ -106,7 +179,7 @@ func materializeScope(s *dialog.ProposalScope, version int, digest string) *dial
 // authorized create follows the existing one-issue write path; multi-item
 // scopes are previewed, clarified per item, or refused with the truthful
 // pending message.
-func (m *modelRunner) scopeTurn(ctx context.Context, desk *intakeapi.Client, q dialog.Request, actions *chatActions, out modelOutput, result *dialog.Response) error {
+func (m *modelRunner) scopeTurn(ctx context.Context, desk *intakeapi.Client, q dialog.Request, text string, actions *chatActions, out modelOutput, result *dialog.Response) error {
 	scope := out.Scope
 	if err := scope.Validate(); err != nil {
 		return failStatus(422, "model", "提交的范围不完整: %v", err)
@@ -138,13 +211,19 @@ func (m *modelRunner) scopeTurn(ctx context.Context, desk *intakeapi.Client, q d
 	}
 	items, err := desk.Items(ctx, q.Project)
 	if err != nil {
-		return err
+		// A failed lookup leaves the per-item duplicate conclusions
+		// unverified: nothing is written, and the whole scope with its
+		// content survives as recoverable context.
+		result.Question = scopeItemsFailedReply
+		result.ProposalScope = contextScope(scope)
+		return nil
 	}
 	if issueDigest(items) != snap.Digest {
 		// The open set moved after preparation: the per-item comparison has
 		// no verified basis, so nothing is created or reused silently.
 		result.Conflict = "changed"
 		result.Question = scopeChangedReply
+		result.ProposalScope = contextScope(scope)
 		return nil
 	}
 	if err := validateScopeDuplicates(scope, items); err != nil {
@@ -170,8 +249,19 @@ func (m *modelRunner) scopeTurn(ctx context.Context, desk *intakeapi.Client, q d
 		result.ProposalScope = materializeScope(scope, q.NextVersion, snap.Digest)
 		return nil
 	}
-	// Single-item authorized create: the existing one-issue path unchanged.
+	// Single-item authorized create: the existing one-issue path unchanged —
+	// but never as a silent shrink of a pending agreed scope.
 	item := scope.Items[0]
+	if actions.pendingScope != nil {
+		sub := &dialog.ProposalScope{Items: []dialog.Proposal{item}}
+		ok, err := m.guardScopeWrite(ctx, text, sub, actions.pendingScope, actions.authorized, result)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return nil
+		}
+	}
 	if item.Decision == dialog.ProposalDecisionReuse {
 		if _, err := validateDuplicates(items, []string{item.Reuse}); err != nil {
 			return err
@@ -188,13 +278,8 @@ func (m *modelRunner) scopeTurn(ctx context.Context, desk *intakeapi.Client, q d
 		IssueDigest: snap.Digest,
 		Duplicates:  item.Duplicates,
 	}
-	// Only an explicit per-item decision replaces the ack round-trip; an
-	// undecided duplicate still needs the caller's ack like the legacy path.
-	if item.Decision == dialog.ProposalDecisionNew {
-		for _, dup := range d.Duplicates {
-			q.Ack = append(q.Ack, dup.ID)
-		}
-	}
+	// A model-recorded "new" decision never replaces the caller's ack: the
+	// duplicates round-trip stays exactly like the legacy path.
 	result.Draft = d
 	return m.confirm(ctx, desk, q, items, result)
 }
@@ -208,13 +293,29 @@ func (m *modelRunner) confirmScope(ctx context.Context, desk *intakeapi.Client, 
 	if err := s.Validate(); err != nil {
 		return failStatus(422, "model", "提交的范围不完整: %v", err)
 	}
+	// Confirmation is bound to the exact displayed preview: a version-0
+	// context or a missing snapshot digest is never confirmable, and no
+	// fallback fabricates either.
+	if s.Version < 1 || s.IssueDigest == "" {
+		return failStatus(422, "model", "确认缺少展示时的版本或查重快照，无法核对所见内容，已拒绝")
+	}
+	for i := range s.Items {
+		if s.Items[i].RequestID == "" {
+			return failStatus(422, "model", "提案 %q 缺少展示时的逐项请求键，已拒绝", s.Items[i].LocalID)
+		}
+	}
 	items, err := desk.Items(ctx, q.Project)
 	if err != nil {
-		return err
+		// A failed lookup leaves the duplicate conclusions unverified: the
+		// confirmed scope and its content survive as recoverable context.
+		result.Question = scopeItemsFailedReply
+		result.ProposalScope = contextScope(s)
+		return nil
 	}
-	if s.IssueDigest != "" && issueDigest(items) != s.IssueDigest {
+	if issueDigest(items) != s.IssueDigest {
 		result.Conflict = "changed"
 		result.Question = scopeChangedReply
+		result.ProposalScope = contextScope(s)
 		return nil
 	}
 	if len(s.Items) == 1 {
@@ -239,17 +340,11 @@ func (m *modelRunner) confirmScope(ctx context.Context, desk *intakeapi.Client, 
 			IssueDigest: issueDigest(items),
 			Duplicates:  validated,
 		}
-		if d.RequestID == "" {
-			d.RequestID = rand.Text()
-		}
-		if item.Decision == dialog.ProposalDecisionNew {
-			for _, dup := range validated {
-				q.Ack = append(q.Ack, dup.ID)
-			}
-		}
+		// A model-recorded "new" decision never replaces the caller's ack.
 		result.Draft = d
 		return m.confirm(ctx, desk, q, items, result)
 	}
 	result.Question = fmt.Sprintf(scopeGroupConfirmRefusal, len(s.Items))
+	result.ProposalScope = contextScope(s)
 	return nil
 }
