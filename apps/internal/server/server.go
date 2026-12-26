@@ -594,13 +594,22 @@ func (s *Server) item(n string, i p.Issue, d decision) p.Item {
 // the single lease snapshot it rendered, so a list's runtime projection agrees
 // with the run clock shown on the same item instead of reading the lease twice.
 func (s *Server) itemWithLease(n string, i p.Issue, d decision) (p.Item, decision, lease) {
+	_, l := s.ownedLease(n, i.ID)
+	return s.displayItemFor(n, i, d, l), d, l
+}
+
+// displayItemFor applies the pre-enrollment hold adjustment and the shared
+// display projection against the caller's one lease snapshot — the lease is
+// passed in rather than re-read, so read-only observers (#982) can render a
+// whole overview against a single captured identity snapshot without the
+// per-issue reread that could mix two moments of lease state.
+func (s *Server) displayItemFor(n string, i p.Issue, d decision, l lease) p.Item {
 	if d.revision == "" && historical(i, s.pl(n).enrolledAt()) {
 		d.Hold = "paused"
 		d.clearResult()
 		d.Detail = "接入前已存在的工单，确认交办后可恢复执行。"
 	}
-	_, l := s.ownedLease(n, i.ID)
-	return s.displayItem(n, i, d, l), d, l
+	return s.displayItem(n, i, d, l)
 }
 
 // Live reads reuse prefetched native blockers and fill in missing facts for
