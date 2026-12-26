@@ -19,9 +19,14 @@ import (
 // quote resolution.
 
 // A discussion-converged「开始开发」card is quotable: the ledger holds the
-// echoed message id as a card ref with the bounded fact "start" and the
-// issue number only, and quoting that id surfaces exactly "#<issue> 的卡片，
-// 位置 start" — never the raw open_id, never card internals.
+// echoed message id as a card ref. The card is pre-issue — its click
+// creates the round's issue — so the ref carries no issue number even when
+// the topic already holds an older association, and the bounded fact
+// "start" never carries the round token. The confirmed success callback
+// later re-binds this exact ref to the actually created issue (covered in
+// TestFSStartCardQuoteAttributionLifecycle). Quoting that id surfaces the
+// bounded pre-issue annotation — never the raw open_id, never card
+// internals, never a guessed old issue.
 func TestFSCardQuoteStartCardJointWebhook(t *testing.T) {
 	var createCalls int
 	ft := newFeishuTest(t, testDraftJSON, func(d *mockDesk) { d.createHook = func() { createCalls++ } })
@@ -63,6 +68,16 @@ func TestFSCardQuoteStartCardJointWebhook(t *testing.T) {
 	if card.rootID != "om_a" || !strings.Contains(card.content, "开始开发") {
 		t.Fatalf("start card must post into the original topic: %+v", card)
 	}
+	// Capture the live round token before the next message invalidates it;
+	// the quotable annotation must never carry it.
+	var roundToken string
+	ft.eng.mu.Lock()
+	for _, c := range ft.eng.st.st.Convs {
+		if c.Root == "om_a" {
+			roundToken = c.DevRound
+		}
+	}
+	ft.eng.mu.Unlock()
 	// The ledger write follows the card receipt in the same worker; poll
 	// bounded instead of racing the read.
 	var startRef *fsRef
@@ -80,8 +95,8 @@ func TestFSCardQuoteStartCardJointWebhook(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if startRef == nil || startRef.Kind != fsRefCard || startRef.Fact != "start" || startRef.Issue != issue.ID {
-		t.Fatalf("ledger must hold the start card receipt (fact start, issue %s): %+v", issue.ID, startRef)
+	if startRef == nil || startRef.Kind != fsRefCard || startRef.Fact != "start" || startRef.Issue != "" {
+		t.Fatalf("pre-issue start card must not be attributed to the existing issue %s: %+v", issue.ID, startRef)
 	}
 	if startRef.Text != "" && strings.Contains(startRef.Text, "secret") {
 		t.Fatalf("card ref must stay bounded: %+v", startRef)
@@ -96,11 +111,11 @@ func TestFSCardQuoteStartCardJointWebhook(t *testing.T) {
 	}
 	_ = ft.feishu.waitReply(t)
 	got := ft.waitRequestText(t, cap, "这张开工卡是哪张")
-	if !strings.Contains(got, "#"+issue.ID) || !strings.Contains(got, "位置 start") || !strings.Contains(got, "卡片") {
-		t.Fatalf("start card quote must reach the request with issue and fact: %q", got)
+	if !strings.Contains(got, "开工入口卡片") || !strings.Contains(got, "尚未绑定工单") || !strings.Contains(got, "位置 start") {
+		t.Fatalf("pre-issue start card quote must carry the bounded start locator: %q", got)
 	}
-	if strings.Contains(got, "om_reply") || strings.Contains(got, "ou_aaaa") || strings.Contains(got, "模板") {
-		t.Fatalf("card quote must stay bounded to issue+fact: %q", got)
+	if strings.Contains(got, "#"+issue.ID) || strings.Contains(got, roundToken) || strings.Contains(got, "om_reply") || strings.Contains(got, "ou_aaaa") || strings.Contains(got, "模板") {
+		t.Fatalf("pre-issue card quote must not guess the old issue, leak the token or card internals: %q", got)
 	}
 	// The same quote from another topic in the group degrades to the
 	// bounded out-of-scope notice.
@@ -271,4 +286,197 @@ func TestFSCardQuoteApprovalWaitFactPreserved(t *testing.T) {
 	if got := it.hub.quoteContext(other); !strings.Contains(got, "不在当前可引用范围") || strings.Contains(got, "wait:ap-9") {
 		t.Fatalf("other topic must not resolve the wait card: %q", got)
 	}
+}
+
+// waitCardRef polls the ledger until the card ref of one delivered message
+// id carries exactly the expected issue attribution ("" = pre-issue): the
+// success callback re-binds the ref in place, so a poll must not settle on
+// the pre-issue snapshot before the confirmed patch lands.
+func waitCardRef(t *testing.T, e *Engine, msgID, wantIssue string) *fsRef {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		e.mu.Lock()
+		var out *fsRef
+		for i := range e.st.st.Refs {
+			if e.st.st.Refs[i].MsgID == msgID && e.st.st.Refs[i].Kind == fsRefCard {
+				r := e.st.st.Refs[i]
+				out = &r
+			}
+		}
+		e.mu.Unlock()
+		if out != nil && out.Issue == wantIssue {
+			return out
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("no card ref for %s with issue %q within the bound", msgID, wantIssue)
+	return nil
+}
+
+// Full start-card attribution lifecycle over real Feishu sends and patches
+// (#954): a「开始开发」card sent into a topic that already holds an old
+// issue association is recorded pre-issue (fact "start", no guessed
+// issue); quoting its receipt before the click carries the bounded
+// pre-issue locator without the round token; the confirmed success patch
+// re-binds the same message's ref to the actually created issue; a failed
+// patch never claims the update.
+func TestFSStartCardQuoteAttributionLifecycle(t *testing.T) {
+	fake := newCardFake()
+	cap := &captureStub{}
+	h, desk := newCardHub(t, fake, t.TempDir())
+	h.eng.cfg.discussFn = cap.discuss
+	h.eng.cfg.FeishuDiscussion = true
+	h.eng.cfg.setModel(t, startReadyScript("范围已经清楚了。"))
+	bindConv(t, h, "oc_g", "om_root1", "ou_a", "", false)
+	// The topic already holds an old association: the pre-issue start card
+	// must never be attributed to it.
+	h.eng.mu.Lock()
+	for _, c := range h.eng.st.st.Convs {
+		if c.Root == "om_root1" {
+			c.associateIssue("d0", "https://example.test/demo/issues/d0", h.eng.st.now())
+		}
+	}
+	h.eng.mu.Unlock()
+	ready := func() {
+		cap.mu.Lock()
+		cap.reqs = cap.reqs[:0]
+		cap.mu.Unlock()
+		cap.fn = func(dialog.Request) dialog.Response {
+			return dialog.Response{Question: "范围已经清楚了。", Ready: true}
+		}
+	}
+	who := fsIdentity(fsChatGrp, "oc_g", "om_root1", "ou_a")
+	send := func(msgID, parent, text string) {
+		t.Helper()
+		h.process(fsJob{Kind: fsChatGrp, AppID: "cli_card", Chat: "oc_g", Root: "om_root1", Who: who,
+			User: "ou_a", MsgID: msgID, ParentID: parent, Text: text, Project: "demo"})
+		<-fake.replies
+	}
+
+	// ① The converged round delivers the start card; the ledger records its
+	// receipt pre-issue.
+	ready()
+	send("m1", "", "修复登录超时需要修复")
+	cap.fn = nil
+	p1 := waitChan(t, fake.cards)
+	b1 := startCardButtons(t, p1.cardRaw)["start"]
+	if b1.Round == "" || b1.Issue != "" {
+		t.Fatalf("start button must carry only the round token: %+v", b1)
+	}
+	ref := waitCardRef(t, h.eng, p1.msgID, "")
+	if ref.Fact != "start" || ref.Issue != "" {
+		t.Fatalf("pre-issue start card ref must not guess an issue: %+v", ref)
+	}
+
+	// ② Quoting the card before the click: bounded pre-issue locator only.
+	send("m2", p1.msgID, "这张开工卡是哪张？")
+	got := ftLastUserText(t, cap)
+	if !strings.Contains(got, "开工入口卡片") || !strings.Contains(got, "位置 start") {
+		t.Fatalf("pre-issue quote must carry the bounded start locator: %q", got)
+	}
+	if strings.Contains(got, "#d0") || strings.Contains(got, b1.Round) || strings.Contains(got, p1.msgID) || strings.Contains(got, "ou_a") {
+		t.Fatalf("pre-issue quote must not guess the old issue, leak the token or identity: %q", got)
+	}
+	// The quote round consumed the round token; card1 is stale and its ref
+	// stays pre-issue no matter what.
+	if ref := waitCardRef(t, h.eng, p1.msgID, ""); ref.Issue != "" {
+		t.Fatalf("stale card ref must stay pre-issue: %+v", ref)
+	}
+
+	// ③ A fresh converged round, then the proposer clicks before any new
+	// message; the confirmed success patch re-binds the same message's ref
+	// to the actually created issue.
+	ready()
+	send("m3", "", "那就开始吧")
+	cap.fn = nil
+	p2 := waitChan(t, fake.cards)
+	b2 := startCardButtons(t, p2.cardRaw)["start"]
+	h.eng.cfg.discussFn = nil
+	h.eng.cfg.setModel(t, startCreateScript(startDraftBody))
+	if resp := h.handleCardAction(cardEvent(t, "ev-y1", "cli_card", "oc_g", p2.msgID, "ou_a", bindMap(t, b2), nil)); !wantToast(resp, "success", "已受理") {
+		t.Fatalf("proposer click: %+v", resp)
+	}
+	done := waitChan(t, fake.patches)
+	if !strings.Contains(done.cardRaw, "已建单 #") {
+		t.Fatalf("success patch: %s", done.cardRaw)
+	}
+	if len(desk.created) != 1 {
+		t.Fatalf("exactly one create expected: %+v", desk.created)
+	}
+	newID := desk.created[0].ID
+	ref = waitCardRef(t, h.eng, p2.msgID, newID)
+	if ref.Issue != newID || ref.Fact != "start" {
+		t.Fatalf("confirmed patch must re-bind the ref to #%s: %+v", newID, ref)
+	}
+
+	// ④ Quoting the same card after the successful binding resolves to the
+	// actual new issue — never the old association.
+	h.eng.cfg.discussFn = cap.discuss
+	send("m4", p2.msgID, "现在这张卡对应哪个工单？")
+	got = ftLastUserText(t, cap)
+	if !strings.Contains(got, "#"+newID) || !strings.Contains(got, "位置 start") {
+		t.Fatalf("post-binding quote must carry the actual issue: %q", got)
+	}
+	if strings.Contains(got, "#d0") || strings.Contains(got, b2.Round) {
+		t.Fatalf("post-binding quote must not leak the old association or token: %q", got)
+	}
+
+	// ⑤ A failed patch never re-binds: the display does not show the issue,
+	// so the ledger must keep the pre-issue attribution.
+	h.eng.cfg.discussFn = cap.discuss
+	ready()
+	send("m5", "", "再开一个小需求")
+	cap.fn = nil
+	p3 := waitChan(t, fake.cards)
+	b3 := startCardButtons(t, p3.cardRaw)["start"]
+	if ref := waitCardRef(t, h.eng, p3.msgID, ""); ref.Issue != "" || ref.Fact != "start" {
+		t.Fatalf("third card ref must start pre-issue: %+v", ref)
+	}
+	fake.mu.Lock()
+	fake.patchFail = true
+	fake.mu.Unlock()
+	h.eng.cfg.discussFn = nil
+	if resp := h.handleCardAction(cardEvent(t, "ev-y2", "cli_card", "oc_g", p3.msgID, "ou_a", bindMap(t, b3), nil)); !wantToast(resp, "success", "已受理") {
+		t.Fatalf("third click: %+v", resp)
+	}
+	<-fake.patches // the failed patch
+	<-fake.replies // its fallback topic notice
+	fake.mu.Lock()
+	fake.patchFail = false
+	fake.mu.Unlock()
+	time.Sleep(120 * time.Millisecond)
+	if ref := cardRefNow(h.eng, p3.msgID); ref == nil || ref.Issue != "" {
+		t.Fatalf("failed patch must not claim the card shows the issue: %+v", ref)
+	}
+}
+
+// cardRefNow reads the current card ref of one message id without waiting.
+func cardRefNow(e *Engine, msgID string) *fsRef {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for i := range e.st.st.Refs {
+		if e.st.st.Refs[i].MsgID == msgID && e.st.st.Refs[i].Kind == fsRefCard {
+			r := e.st.st.Refs[i]
+			return &r
+		}
+	}
+	return nil
+}
+
+// ftLastUserText returns the last user message text of the newest captured
+// discussion request.
+func ftLastUserText(t *testing.T, cap *captureStub) string {
+	t.Helper()
+	cap.mu.Lock()
+	defer cap.mu.Unlock()
+	if n := len(cap.reqs); n > 0 {
+		q := cap.reqs[n-1]
+		for i := len(q.Messages) - 1; i >= 0; i-- {
+			if q.Messages[i].Role == "user" {
+				return q.Messages[i].Text
+			}
+		}
+	}
+	t.Fatal("no captured discussion request")
+	return ""
 }
