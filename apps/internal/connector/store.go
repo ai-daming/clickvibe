@@ -90,12 +90,14 @@ type conversation struct {
 	// a second time. Empty means the completion reaction was never armed.
 	DoneMarked string `json:"done_marked,omitempty"`
 	// Runtime-only progress attempt bookkeeping (never persisted): progLast
-	// and progAt drive the identical-summary skip and the 30s same-stage
-	// throttle; progFailed suppresses same-stage retries until the stage or
-	// the NeedsAction flag changes.
-	progLast   protocol.ProgressSummary `json:"-"`
-	progAt     time.Time                `json:"-"`
-	progFailed bool                     `json:"-"`
+	// is the last attempted summary, progShown the last summary the card
+	// actually rendered, progAt the last attempt time. Together they drive
+	// the identical-summary skip and the 30s same-stage throttle; a failed
+	// attempt never updates progShown, so the next tick always sees the
+	// difference and recovers in place.
+	progLast  protocol.ProgressSummary `json:"-"`
+	progShown protocol.ProgressSummary `json:"-"`
+	progAt    time.Time                `json:"-"`
 	// ActionCardID is the Feishu message id of the newest pending
 	// human-action card (needs_input / paused / approval) delivered to this
 	// topic's /actions send. It is recorded only after the provider echoed

@@ -396,7 +396,11 @@ func TestFeishuProgressThrottleAndIdenticalSkip(t *testing.T) {
 
 // ---- failure, 429 and non-updatable message: bounded, redacted, no loop ----
 
-func TestFeishuProgressFailureSuppressUntilChange(t *testing.T) {
+// A failed PATCH never records its summary as rendered: progLast keeps the
+// content the card actually shows, so the next authoritative tick — even
+// with the identical summary — recovers the card in place after the throttle
+// spacing, while a decision-relevant proposal change re-renders at once.
+func TestFeishuProgressPatchFailureRecoversInPlace(t *testing.T) {
 	pf := newProgressFeishu(t)
 	pt := newProgressTest(t, "", pf)
 	logs := captureProgressLogs(t, pt.hub)
@@ -411,23 +415,36 @@ func TestFeishuProgressFailureSuppressUntilChange(t *testing.T) {
 	pf.patchHook = func() (int, int) { return http.StatusTooManyRequests, 99991672 }
 	pf.mu.Unlock()
 	pt.clock.Add(time.Hour)
-	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "development", Pulse: "进展一"}, false)
+	failed := protocol.ProgressSummary{Stage: "development", Pulse: "进展一"}
+	pt.emit("demo", "demo-1", failed, false)
 	if r := pt.waitReq(); r.kind != "patch" || r.id != "om_prog_1" {
 		t.Fatalf("expected one in-place attempt, got %s %s", r.kind, r.id)
 	}
 
-	// Same-stage events afterwards never retry: no loop, no spam, no new card.
-	for i := 2; i <= 4; i++ {
-		pt.clock.Add(time.Hour)
-		pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "development", Pulse: fmt.Sprintf("进展%d", i)}, false)
-	}
+	// The identical summary inside the throttle window is not re-attempted:
+	// the spacing bounds the retries.
+	pt.emit("demo", "demo-1", failed, false)
 	pt.assertNoReq()
-	if n := pf.patches.Load(); n != 1 {
-		t.Fatalf("429 must suppress same-stage retries, patches=%d", n)
+
+	// After the spacing, the very same summary — unchanged since the
+	// failure — retries and recovers in place: the failed summary was never
+	// recorded as rendered.
+	pf.mu.Lock()
+	pf.patchHook = nil
+	pf.mu.Unlock()
+	pt.clock.Add(fsProgressThrottle + time.Second)
+	pt.emit("demo", "demo-1", failed, false)
+	if r := pt.waitReq(); r.kind != "patch" || r.id != "om_prog_1" {
+		t.Fatalf("the identical post-failure summary must recover in place, got %s %s", r.kind, r.id)
 	}
 
-	// A message that can no longer be updated (business error code) behaves
-	// the same: one attempt, then wait for the next stage.
+	// Success resumes the normal skip: identical content renders nothing.
+	pt.emit("demo", "demo-1", failed, false)
+	pt.assertNoReq()
+
+	// A business error code (the message can no longer be updated) fails
+	// again; the same bounded shape applies — spacing-gated retries, never a
+	// replacement card.
 	pf.mu.Lock()
 	pf.patchHook = func() (int, int) { return http.StatusOK, 230001 }
 	pf.mu.Unlock()
@@ -436,34 +453,22 @@ func TestFeishuProgressFailureSuppressUntilChange(t *testing.T) {
 	if r := pt.waitReq(); r.id != "om_prog_1" {
 		t.Fatalf("stage change retries in place, got %s", r.id)
 	}
-	pt.clock.Add(time.Hour)
-	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "review", Pulse: "仍待审"}, false)
-	pt.assertNoReq()
-
-	// A NeedsAction flip also releases the suppression, still in place —
-	// but it fails too, so the same shape is suppressed again.
-	pt.clock.Add(time.Hour)
-	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "review", Pulse: "仍待审", NeedsAction: true}, false)
-	if r := pt.waitReq(); r.kind != "patch" || r.id != "om_prog_1" {
-		t.Fatalf("NeedsAction change must retry in place, got %s %s", r.kind, r.id)
-	}
-	pt.clock.Add(time.Hour)
-	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "review", Pulse: "仍待审", NeedsAction: true}, false)
-	pt.assertNoReq()
-
-	// Recovery only on the next stage change; success resumes updates.
-	pf.mu.Lock()
-	pf.patchHook = nil
-	pf.mu.Unlock()
-	pt.clock.Add(time.Hour)
-	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "approval", Pulse: "待批准"}, false)
-	if r := pt.waitReq(); r.id != "om_prog_1" {
-		t.Fatalf("recovery must stay in place, got %s", r.id)
-	}
 	pt.clock.Add(31 * time.Second)
-	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "approval", Pulse: "仍待批准"}, false)
-	if r := pt.waitReq(); r.kind != "patch" || r.id != "om_prog_1" {
-		t.Fatalf("post-recovery pulse after the window must render, got %s %s", r.kind, r.id)
+	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "review", Pulse: "待审"}, false)
+	if r := pt.waitReq(); r.kind != "patch" {
+		t.Fatalf("the identical post-failure summary retries after the spacing, got %s", r.kind)
+	}
+	pt.assertNoReq()
+
+	// A decision-relevant proposal replacement re-renders at once — even
+	// after a failure and inside any window: the throttle key includes the
+	// proposal brief, so a replaced proposal is never swallowed while other
+	// todos coexist.
+	pt.clock.Add(time.Second)
+	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "review", Pulse: "待审", NeedsAction: true,
+		Proposal: &protocol.ProgressProposal{ID: "dg9", Status: "needs_input", Title: "新提案", Body: "正文"}}, false)
+	if r := pt.waitReq(); r.kind != "patch" {
+		t.Fatalf("a proposal replacement must re-render immediately despite the failure, got %s", r.kind)
 	}
 	pt.assertNoReq()
 
@@ -1032,7 +1037,15 @@ func TestFeishuProgressHostileMemberFieldsDegrade(t *testing.T) {
 	if r := pt.waitReq(); r.kind != "patch" || r.id != "om_prog_1" {
 		t.Fatalf("expected one in-place attempt, got %s %s", r.kind, r.id)
 	}
-	pt.clock.Add(time.Hour)
+	// The identical summary is spacing-gated: inside the throttle window it
+	// is never re-attempted, after the window it recovers in place.
+	pt.emit("demo", "demo-1", s, false)
+	pt.assertNoReq()
+	pt.clock.Add(fsProgressThrottle + time.Second)
+	pt.emit("demo", "demo-1", s, false)
+	if r := pt.waitReq(); r.kind != "patch" || r.id != "om_prog_1" {
+		t.Fatalf("the post-failure identical summary must recover in place, got %s %s", r.kind, r.id)
+	}
 	pt.emit("demo", "demo-1", s, false)
 	pt.assertNoReq()
 	if n := pf.posts.Load(); n != 1 {
@@ -1496,7 +1509,17 @@ func TestFeishuProgressMilestoneHostileAndDegenerate(t *testing.T) {
 	if r := pt.waitReq(); r.kind != "patch" {
 		t.Fatalf("expected one in-place attempt, got %s", r.kind)
 	}
-	pt.clock.Add(time.Hour)
+	// The identical summary is spacing-gated: inside the throttle window it
+	// is never re-attempted, after the window it recovers in place.
+	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "development", Pulse: "推进",
+		Milestones: testMilestones(3)}, false)
+	pt.assertNoReq()
+	pt.clock.Add(fsProgressThrottle + time.Second)
+	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "development", Pulse: "推进",
+		Milestones: testMilestones(3)}, false)
+	if r := pt.waitReq(); r.kind != "patch" {
+		t.Fatalf("the post-failure identical summary must recover in place, got %s", r.kind)
+	}
 	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "development", Pulse: "推进",
 		Milestones: testMilestones(3)}, false)
 	pt.assertNoReq()

@@ -2,14 +2,16 @@ package connector
 
 // #972 regression: the shared progress card carries the open body proposal
 // with two signed decision buttons through continuous refreshes and
-// coexisting questions, the original proposer decides in place, and the
-// decided (or replaced, or elsewhere-processed) proposal's buttons
-// disappear without ever patching an unrelated result card over the
-// progress card or misreporting a card-update failure as a decision result.
+// coexisting questions, and a decision click on it is only accepted
+// (toast) — the shared card is written solely by the authoritative
+// onProgress render, so a callback never returns a raw replacement card,
+// never patches the shared card from the callback path, and reports its
+// actual business outcome (success, stale proposal, read/act failure) as a
+// receipt in the original topic through the card_result notice mechanism.
 
 import (
 	"encoding/json"
-	"net/http"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -71,6 +73,32 @@ func bindOf(t *testing.T, card map[string]any, name string) cardBind {
 	return cardBind{}
 }
 
+// receiptOf waits for the original-topic receipt post of one decision
+// outcome and returns its text.
+func receiptOf(pt *progressTest, substr string) string {
+	pt.t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case r := <-pt.feishu.reqs:
+			if r.kind != "post" {
+				pt.t.Fatalf("expected a topic receipt post, got %s %s", r.kind, r.id)
+			}
+			var env struct {
+				Content string `json:"content"`
+			}
+			if err := json.Unmarshal(r.body, &env); err != nil {
+				pt.t.Fatalf("receipt envelope: %v (%s)", err, r.body)
+			}
+			if strings.Contains(env.Content, substr) {
+				return env.Content
+			}
+		case <-deadline:
+			pt.t.Fatalf("timed out waiting for a topic receipt containing %q", substr)
+		}
+	}
+}
+
 func TestProgressCardRendersProposalThroughRefreshes(t *testing.T) {
 	pt := newProgressTest(t, "", nil)
 	pt.bindConv("demo", "541", "oc_g", "om_root", "ou_a", false)
@@ -93,13 +121,15 @@ func TestProgressCardRendersProposalThroughRefreshes(t *testing.T) {
 		t.Fatalf("progress card with proposal must fit the provider budget: %v %d", err, len(rawBytes))
 	}
 
-	// A replacement proposal on the same stage re-renders the same persistent
-	// card with the new token: old buttons never survive a replacement.
-	pt.clock.Add(fsProgressThrottle + time.Second) // leave the same-stage throttle window
+	// A replacement proposal on the SAME stage re-renders the same persistent
+	// card at once — even inside the same-stage pulse throttle window and
+	// while other todos coexist: the throttle key includes the proposal
+	// brief, so a replaced proposal is never swallowed. Old buttons never
+	// survive a replacement.
 	pt.emit("demo", "541", proposalSummary("dg2", "再改一版"), false)
 	card = progressCardOf(t, pt.waitReq())
 	if got := bindOf(t, card, "adopt_body").Digest; got != "dg2" {
-		t.Fatalf("a replaced proposal must rebind the buttons: %q", got)
+		t.Fatalf("a replaced proposal must rebind the buttons immediately: %q", got)
 	}
 
 	// A coexisting question keeps the buttons: the decision entry stays
@@ -114,11 +144,11 @@ func TestProgressCardRendersProposalThroughRefreshes(t *testing.T) {
 		t.Fatalf("a coexisting question must keep the decision buttons: %q", got)
 	}
 
-	// Once the proposal is decided elsewhere, the refreshed card carries no
-	// decision entry at all.
-	decided := protocol.ProgressSummary{Stage: "等待答复", Pulse: "提案已处理。",
+	// Once the proposal is decided elsewhere, the authoritative refresh
+	// carries no decision entry at all — and a proposal cleared on an
+	// otherwise unchanged stage re-renders immediately too.
+	decided := protocol.ProgressSummary{Stage: "提案与提问待确认", Pulse: "提案已处理，团队还有一项提问等待答复",
 		NeedsAction: true, ActiveAt: "14:52"}
-	pt.clock.Add(fsProgressThrottle + time.Second)
 	pt.emit("demo", "541", decided, false)
 	raw = cardText(t, progressCardOf(t, pt.waitReq()))
 	if strings.Contains(raw, "adopt_body") || strings.Contains(raw, "正文修改提案待确认") {
@@ -138,27 +168,41 @@ func TestProgressCardProposalDecisionCallback(t *testing.T) {
 		return pt.hub.handleCardAction(cardEvent(t, eventID, "cli_x", "oc_g", msgID, openID, bindMap(t, b), nil))
 	}
 
-	// Another participant is not the proposer: refused before any action.
-	// ou_b is not an allowed user at all: refused before any action.
+	// Another participant is not an allowed user at all: refused before any
+	// action, toast only.
 	if resp := click("ev-b1", "ou_b", adopt); !wantToast(resp, "error", "未授权用户") {
 		t.Fatalf("unauthorized click must be refused: %+v", resp)
 	}
 	assertActCount(t, pt.desk, 0)
 
-	// The original proposer adopts in place; the desk action binds the exact
-	// proposal token.
-	if resp := click("ev-a1", "ou_a", adopt); !wantToast(resp, "success", "已受理") {
+	// The original proposer adopts in place; the response is the acceptance
+	// toast WITHOUT a raw replacement card — a raw card here would overwrite
+	// the newest shared content of the persistent progress card for every
+	// viewer.
+	resp := click("ev-a1", "ou_a", adopt)
+	if !wantToast(resp, "success", "已受理") {
 		t.Fatalf("proposer adopt must be accepted: %+v", resp)
+	}
+	if resp.Card != nil {
+		t.Fatalf("a shared-card callback must never return a raw replacement card: %+v", resp.Card)
 	}
 	acts := waitActs(t, pt.desk, 1)
 	if acts[0].Action != "adopt_body" || acts[0].Digest != "dg1" || acts[0].Issue != "541" {
 		t.Fatalf("expected adopt_body bound to dg1: %+v", acts[0])
 	}
-	// The shared progress card is re-rendered in place without the decided
-	// entry — never a result card over it.
+	// The decision truth reaches the original topic as a receipt through the
+	// card_result notice mechanism; the shared card is never patched from the
+	// callback path — the authoritative progress tick owns it.
+	receiptOf(pt, "已确认采纳正文修改")
+	pt.assertNoReq()
+
+	// The authoritative tick re-renders the shared card without the decided
+	// entry — immediately, since the proposal brief changed.
+	pt.emit("demo", "541", protocol.ProgressSummary{Stage: "提案待确认",
+		Pulse: "请确认正文修改提案。", NeedsAction: true, ActiveAt: "14:52"}, false)
 	req := pt.waitReq()
 	if req.kind != "patch" || req.id != msgID {
-		t.Fatalf("the refresh must patch the progress card in place: %+v", req)
+		t.Fatalf("the authoritative refresh must patch the progress card in place: %+v", req)
 	}
 	refreshed := cardText(t, progressCardOf(t, req))
 	if strings.Contains(refreshed, "adopt_body") {
@@ -174,35 +218,23 @@ func TestProgressCardProposalDecisionCallback(t *testing.T) {
 	}
 	assertActCount(t, pt.desk, 1)
 
-	// A click bound to a replaced proposal never acts: the run refuses by
-	// token and clears the stale decision entry from the progress card.
-	patchItem(t, pt.desk, "demo", "541", func(it *protocol.Item) { it.Proposal = proposalItem("dg2").Proposal })
-	// A button kept from the replaced proposal carries dg1: the same-digest
-	// repeat is refused by dedup without acting.
-	if resp := click("ev-a3", "ou_a", adopt); !wantToast(resp, "error", "已提交过") {
-		t.Fatalf("a repeated decision on the same proposal must be deduped: %+v", resp)
-	}
-	// A button from the replaced card generation (dg2) is a fresh click: the
-	// run refuses it by token once the proposal moves on again and clears
-	// the stale entry from the progress card.
+	// A click bound to a replaced proposal never acts: the run refuses it by
+	// token against the desk's live item and reports the refusal as a topic
+	// receipt — never as a patch over the shared card.
 	patchItem(t, pt.desk, "demo", "541", func(it *protocol.Item) { it.Proposal = proposalItem("dg3").Proposal })
 	stale := cardBind{App: "cli_x", Project: "demo", Issue: "541", Root: "om_root",
 		Status: "needs_input", Digest: "dg2", Action: "adopt_body"}.signed("s3cret-app")
 	if resp := click("ev-a4", "ou_a", stale); !wantToast(resp, "success", "已受理") {
 		t.Fatalf("a signed stale click is still accepted for checking: %+v", resp)
 	}
-	req = pt.waitReq()
-	refreshed = cardText(t, progressCardOf(t, req))
-	if strings.Contains(refreshed, "adopt_body") {
-		t.Fatalf("a replaced proposal's stale buttons must be gone: %s", refreshed)
-	}
-	assertActCount(t, pt.desk, 1)
+	receiptOf(pt, "提案已处理或有更新")
 	pt.assertNoReq()
+	assertActCount(t, pt.desk, 1)
 }
 
 // A proposal processed through another entry leaves the desk without an
-// open proposal: a late click on the progress card refuses honestly and the
-// card loses the stale entry.
+// open proposal: a late click on the progress card refuses honestly as a
+// topic receipt and never touches the shared card.
 func TestProgressCardProposalDecidedElsewhere(t *testing.T) {
 	pt := newProgressTest(t, "", nil)
 	pt.bindConv("demo", "541", "oc_g", "om_root", "ou_a", false)
@@ -215,62 +247,75 @@ func TestProgressCardProposalDecidedElsewhere(t *testing.T) {
 	// The other entry consumed the proposal before the card click lands.
 	patchItem(t, pt.desk, "demo", "541", func(it *protocol.Item) { it.Proposal = nil })
 	resp := pt.hub.handleCardAction(cardEvent(t, "ev-x1", "cli_x", "oc_g", msgID, "ou_a", bindMap(t, reject), nil))
-	if !wantToast(resp, "success", "已受理") {
-		t.Fatalf("a signed click is accepted for checking: %+v", resp)
+	if !wantToast(resp, "success", "已受理") || resp.Card != nil {
+		t.Fatalf("a signed click is accepted for checking, toast only: %+v", resp)
 	}
 	assertActCount(t, pt.desk, 0)
-	req := pt.waitReq()
-	refreshed := cardText(t, progressCardOf(t, req))
-	if strings.Contains(refreshed, "reject_body") {
-		t.Fatalf("a processed proposal's buttons must be gone from the card: %s", refreshed)
-	}
+	receiptOf(pt, "提案已处理或有更新")
 	pt.assertNoReq()
 }
 
-// A Feishu card-update failure must never be reported as a decision
-// failure: the desk action stands, the decision truth reaches the topic as
-// the fallback notice, and the failed patches stay separate card facts.
-func TestProgressCardDecisionUpdateFailureHonest(t *testing.T) {
+// A read failure before the desk action is reported honestly as a topic
+// receipt — never misrendered onto the shared card.
+func TestProgressCardProposalReadFailureReceipt(t *testing.T) {
 	pt := newProgressTest(t, "", nil)
 	pt.bindConv("demo", "541", "oc_g", "om_root", "ou_a", false)
 	pt.desk.addItem("demo", proposalItem("dg1"))
+	pt.desk.itemErr = errors.New("desk read failed")
 	pt.emit("demo", "541", proposalSummary("dg1", "修正后的验收"), true)
 	card := progressCardOf(t, pt.waitReq())
 	msgID := progressCardID(pt, "541")
 	adopt := bindOf(t, card, "adopt_body")
 
-	pt.feishu.mu.Lock()
-	pt.feishu.patchHook = func() (int, int) { return http.StatusServiceUnavailable, 1 }
-	pt.feishu.mu.Unlock()
+	resp := pt.hub.handleCardAction(cardEvent(t, "ev-r1", "cli_x", "oc_g", msgID, "ou_a", bindMap(t, adopt), nil))
+	if !wantToast(resp, "success", "已受理") || resp.Card != nil {
+		t.Fatalf("the click is accepted for checking, toast only: %+v", resp)
+	}
+	assertActCount(t, pt.desk, 0)
+	receiptOf(pt, "读取工单失败")
+	pt.assertNoReq()
+}
+
+// An act failure after the desk refused or failed is reported as a topic
+// receipt too; the shared card stays under the authoritative tick's
+// exclusive write.
+func TestProgressCardProposalActFailureReceipt(t *testing.T) {
+	pt := newProgressTest(t, "", nil)
+	pt.bindConv("demo", "541", "oc_g", "om_root", "ou_a", false)
+	pt.desk.addItem("demo", proposalItem("dg1"))
+	pt.desk.actErr = errors.New("desk act failed")
+	pt.emit("demo", "541", proposalSummary("dg1", "修正后的验收"), true)
+	card := progressCardOf(t, pt.waitReq())
+	msgID := progressCardID(pt, "541")
+	adopt := bindOf(t, card, "adopt_body")
+
 	resp := pt.hub.handleCardAction(cardEvent(t, "ev-f1", "cli_x", "oc_g", msgID, "ou_a", bindMap(t, adopt), nil))
-	if !wantToast(resp, "success", "已受理") {
-		t.Fatalf("the decision must be accepted regardless of card patches: %+v", resp)
+	if !wantToast(resp, "success", "已受理") || resp.Card != nil {
+		t.Fatalf("the click is accepted for checking, toast only: %+v", resp)
+	}
+	receiptOf(pt, "操作失败")
+	pt.assertNoReq()
+}
+
+// An independent proposal card keeps its original contract: the raw
+// processing card replaces the clicked card in place, and the outcome is
+// patched onto that card.
+func TestIndependentProposalCardKeepsRawContract(t *testing.T) {
+	pt := newProgressTest(t, "", nil)
+	pt.bindConv("demo", "541", "oc_g", "om_root", "ou_a", false)
+	pt.desk.addItem("demo", proposalItem("dg1"))
+	b := cardBind{App: "cli_x", Project: "demo", Issue: "541", Root: "om_root",
+		Status: "needs_input", Digest: "dg1", Action: "adopt_body"}.signed("s3cret-app")
+	resp := pt.hub.handleCardAction(cardEvent(t, "ev-i1", "cli_x", "oc_g", "om_other", "ou_a", bindMap(t, b), nil))
+	if resp == nil || resp.Toast == nil || resp.Card == nil || resp.Card.Type != "raw" {
+		t.Fatalf("an independent card click must return the raw processing card: %+v", resp)
 	}
 	acts := waitActs(t, pt.desk, 1)
 	if acts[0].Action != "adopt_body" || acts[0].Digest != "dg1" {
-		t.Fatalf("the decision must still act: %+v", acts[0])
+		t.Fatalf("expected adopt_body bound to dg1: %+v", acts[0])
 	}
-	// Both in-place patches fail; the fallback notice carries the decision
-	// truth into the original topic.
-	for i := 0; i < 2; i++ {
-		if r := pt.waitReq(); r.kind != "patch" {
-			t.Fatalf("expected two failed patches first, got %s", r.kind)
-		}
+	req := pt.waitReq()
+	if req.kind != "patch" || req.id != "om_other" {
+		t.Fatalf("the independent card outcome patches the clicked card: %+v", req)
 	}
-	r := pt.waitReq()
-	if r.kind != "post" {
-		t.Fatalf("expected the fallback notice post, got %s", r.kind)
-	}
-	var env struct {
-		Content string `json:"content"`
-	}
-	if err := json.Unmarshal(r.body, &env); err != nil {
-		t.Fatalf("notice envelope: %v (%s)", err, r.body)
-	}
-	if !strings.Contains(env.Content, "已确认采纳正文修改") {
-		t.Fatalf("the fallback notice must carry the decision truth: %s", env.Content)
-	}
-	pt.feishu.mu.Lock()
-	pt.feishu.patchHook = nil
-	pt.feishu.mu.Unlock()
 }

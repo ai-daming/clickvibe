@@ -66,12 +66,22 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		return
 	}
 	cardID, cid, root := c.ProgressCardID, c.ID, c.Root
-	last, at, failed := c.progLast, c.progAt, c.progFailed
+	// progLast is the last summary this card actually rendered (successful
+	// sends and patches only); progAt is the last attempt time either way.
+	// The throttle key includes the proposal brief: a proposal replaced or
+	// cleared on an otherwise unchanged stage is a decision-relevant change
+	// that must re-render at once, never be swallowed by the same-stage
+	// pulse window while other todos coexist.
+	last, shown, at := c.progLast, c.progShown, c.progAt
 	now := h.eng.st.now()
-	unchanged := s.Stage == last.Stage && s.NeedsAction == last.NeedsAction && s.Terminal == last.Terminal
-	if s.Equal(last) || (unchanged && (failed || now.Sub(at) < fsProgressThrottle)) {
-		// Identical content, a failed stage without a key change, or a
-		// same-stage pulse inside the throttle window: nothing to render.
+	keyShown := s.Stage == shown.Stage && s.NeedsAction == shown.NeedsAction &&
+		s.Terminal == shown.Terminal && protocol.EqualProposal(s.Proposal, shown.Proposal)
+	if s.Equal(shown) || (now.Sub(at) < fsProgressThrottle && (s.Equal(last) || keyShown)) {
+		// The card already shows this content, this exact content was just
+		// attempted, or it is a same-stage pulse inside the throttle window:
+		// nothing to render. A failed patch never updates progShown, so the
+		// next tick still sees the difference and recovers the card in place
+		// after the throttle spacing.
 		h.eng.mu.Unlock()
 		return
 	}
@@ -119,7 +129,7 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		defer h.eng.mu.Unlock()
 		if c := h.eng.st.st.Convs[cid]; c != nil {
 			c.ProgressCardID = id
-			c.progLast, c.progAt, c.progFailed = copyProgress(s), now, false
+			c.progLast, c.progShown, c.progAt = copyProgress(s), copyProgress(s), now
 		}
 		if err := h.eng.st.save(); err != nil {
 			// The card exists with this id; in-memory updates keep patching
@@ -143,21 +153,35 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		f.Reason = errMessage(err, h.secrets)
 		h.finishAttempt(att, f)
 		h.logf("intake: feishu 进展卡片更新未确认: %s", errMessage(err, h.secrets))
-		h.markProgress(cid, s, now, true)
+		// The failed summary is never recorded as rendered: progLast keeps
+		// the last content the card actually shows, so the next authoritative
+		// tick — even with the identical summary — still sees a difference
+		// and recovers the card in place after the throttle spacing.
+		h.markProgressAttempt(cid, s, now)
 		return
 	}
 	h.finishAttempt(att, f)
-	h.markProgress(cid, s, now, false)
+	h.markProgress(cid, s, now)
 }
 
-// markProgress records one attempt's outcome on the conversation. progLast
-// drives the identical-summary skip and the throttle; progFailed suppresses
-// same-stage retries until the stage or the action flag changes.
-func (h *feishuHub) markProgress(convID string, s protocol.ProgressSummary, at time.Time, failed bool) {
+// markProgress records one successfully rendered summary: progLast and
+// progShown then drive the identical-summary skip, progAt the throttle
+// spacing.
+func (h *feishuHub) markProgress(convID string, s protocol.ProgressSummary, at time.Time) {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
 	if c := h.eng.st.st.Convs[convID]; c != nil {
-		c.progLast, c.progAt, c.progFailed = copyProgress(s), at, failed
+		c.progLast, c.progShown, c.progAt = copyProgress(s), copyProgress(s), at
+	}
+}
+
+// markProgressAttempt records a failed attempt's time and content without
+// touching the rendered summary.
+func (h *feishuHub) markProgressAttempt(convID string, s protocol.ProgressSummary, at time.Time) {
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	if c := h.eng.st.st.Convs[convID]; c != nil {
+		c.progLast, c.progAt = copyProgress(s), at
 	}
 }
 

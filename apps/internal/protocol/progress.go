@@ -63,6 +63,10 @@ func (p *ProgressProposal) equal(o *ProgressProposal) bool {
 	return *p == *o
 }
 
+// EqualProposal is the exported proposal-brief comparison for consumers
+// outside this package: both nil, or field-by-field equality otherwise.
+func EqualProposal(a, b *ProgressProposal) bool { return a.equal(b) }
+
 // MaxProgressMilestones bounds the milestone stream a card renders.
 const MaxProgressMilestones = 8
 
