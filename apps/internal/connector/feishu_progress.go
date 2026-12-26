@@ -198,14 +198,19 @@ func (h *feishuHub) markProgress(convID string, s protocol.ProgressSummary, at t
 }
 
 // markProgressAttempt records a failed attempt's time and content without
-// touching the rendered summary; an unconfirmed outcome additionally sets
-// progUncertain, because the provider may have applied the attempt.
+// touching the rendered summary. An unconfirmed outcome sets progUncertain,
+// because the provider may have applied the attempt; a definite failure
+// never clears an existing uncertainty — after an unknown answer the card's
+// real content stays unknown no matter how many later attempts fail
+// outright, and only a confirmed render (markProgress) may end it.
 func (h *feishuHub) markProgressAttempt(convID string, s protocol.ProgressSummary, at time.Time, unknown bool) {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
 	if c := h.eng.st.st.Convs[convID]; c != nil {
 		c.progLast, c.progAt = copyProgress(s), at
-		c.progUncertain = unknown
+		if unknown {
+			c.progUncertain = true
+		}
 	}
 }
 

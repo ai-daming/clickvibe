@@ -587,6 +587,104 @@ func TestFeishuProgressUnknownOutcomeRecoversLatestAuthority(t *testing.T) {
 	}
 }
 
+// The consecutive-failure chain: the provider applies proposal B but loses
+// the answer (unknown), the authoritative summary returns to the earlier
+// shape A, and the FIRST correction patch for A is then explicitly rejected
+// by Feishu (a definite failure). That rejection must not restore trust in
+// the stale progShown: Feishu's real content is still unknown, so the same
+// authority A must still correct the card in place after the throttle
+// spacing and strip B's buttons, bounded, in place, never a new card and
+// never a repeated body decision.
+func TestFeishuProgressUnknownThenRejectedCorrectionKeepsUncertainty(t *testing.T) {
+	pf := newProgressFeishu(t)
+	pt := newProgressTest(t, "", pf)
+	pt.bindConv("demo", "demo-1", "oc1", "om_r1", "ou_a", false)
+	base := protocol.ProgressSummary{Stage: "development", Pulse: "进展一"}
+	pt.emit("demo", "demo-1", base, true)
+	if r := pt.waitReq(); r.kind != "post" {
+		t.Fatalf("first event must post, got %s", r.kind)
+	}
+	withProposal := protocol.ProgressSummary{Stage: "development", Pulse: "进展一", NeedsAction: true,
+		Proposal: &protocol.ProgressProposal{ID: "dg1", Status: "needs_input", Title: "提案", Body: "正文"}}
+
+	// Phase 1: the provider applies B but never answers — unknown outcome.
+	pf.mu.Lock()
+	pf.patchDrop = true
+	pf.mu.Unlock()
+	pt.clock.Add(time.Hour)
+	pt.emit("demo", "demo-1", withProposal, false)
+	if r := pt.waitReq(); r.kind != "patch" || r.id != "om_prog_1" {
+		t.Fatalf("expected the proposal patch, got %s %s", r.kind, r.id)
+	}
+
+	// Phase 2: the proposal ends through another entry, authority returns to
+	// A, and the first correction patch is explicitly rejected by Feishu
+	// (definite failure, e.g. a rejected card schema or permission denial).
+	pf.mu.Lock()
+	pf.patchDrop = false
+	pf.patchHook = func() (int, int) { return http.StatusBadRequest, 230001 }
+	pf.mu.Unlock()
+	pt.clock.Add(time.Hour)
+	// The authority returns to exactly the earlier shape A — the summary the
+	// stale progShown still vouches for. Only the preserved uncertainty can
+	// keep this from being swallowed by the identical-summary skip.
+	cleared := base
+	pt.emit("demo", "demo-1", cleared, false)
+	if r := pt.waitReq(); r.kind != "patch" || r.id != "om_prog_1" {
+		t.Fatalf("the first correction must still be attempted in place, got %s %s", r.kind, r.id)
+	}
+
+	// The definite rejection must not endorse the stale progShown: inside
+	// the throttle window the identical authority is still bounded to one
+	// spacing, but it must not be swallowed forever.
+	pt.emit("demo", "demo-1", cleared, false)
+	pt.assertNoReq()
+
+	// Phase 3: the same authority A refreshes after the spacing — the card
+	// still carries B's buttons on the provider, so it must correct in place
+	// and remove them.
+	pf.mu.Lock()
+	pf.patchHook = nil
+	pf.mu.Unlock()
+	pt.clock.Add(time.Hour)
+	pt.emit("demo", "demo-1", cleared, false)
+	r := pt.waitReq()
+	if r.kind != "patch" || r.id != "om_prog_1" {
+		t.Fatalf("the same authority must correct the card in place after a rejected correction, got %s %s", r.kind, r.id)
+	}
+	if md := cardMarkdown(t, progressCardOf(t, r)); strings.Contains(md, "adopt_body") || strings.Contains(md, "reject_body") || strings.Contains(md, "正文修改提案待确认") {
+		t.Fatalf("the corrected card must strip B's decision buttons: %q", md)
+	}
+
+	// Convergence: the confirmed render ends the uncertainty, the identical
+	// summary is silent again, and no replacement card was ever sent.
+	pt.emit("demo", "demo-1", cleared, false)
+	pt.assertNoReq()
+	if n := pf.posts.Load(); n != 1 {
+		t.Fatalf("the whole chain must stay on the same card, posts=%d", n)
+	}
+	unconfirmed, failed, confirmed := false, false, false
+	for _, ev := range pt.desk.auditSnapshot() {
+		if ev.Audit == nil || ev.Audit.Entry != auditEntryProgressEdit || ev.Audit.RequestID != "progress-om_r1" {
+			continue
+		}
+		switch ev.Audit.Outcome {
+		case auditUnconfirmed:
+			unconfirmed = true
+		case auditFailed:
+			failed = true
+			if ev.Audit.Outcome == auditUnconfirmed {
+				t.Fatal("a definitely rejected patch must not be audited as unconfirmed")
+			}
+		case auditConfirmed:
+			confirmed = true
+		}
+	}
+	if !unconfirmed || !failed || !confirmed {
+		t.Fatalf("audit must keep the three outcomes apart — lost answer unconfirmed, rejected correction failed, recovery confirmed: %+v", pt.desk.auditSnapshot())
+	}
+}
+
 // ---- a broken first send keeps the sentinel: never a second card ----
 
 func TestFeishuProgressFirstSendFailureNeverReposts(t *testing.T) {
