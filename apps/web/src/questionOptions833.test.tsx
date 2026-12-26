@@ -281,30 +281,35 @@ describe('#833 question options in issue discussion', () => {
   })
 
   it('keeps handwritten replies unchanged and omits question_id', async () => {
-    const conv = makeConv({ issue_id: '42' })
-    const item = makeItem({ status: 'needs_input' })
-    const writes: Record<string, unknown>[] = []
+    const conv = makeConv({ issue_id: '42', id: 'c1' })
+    const item = makeItem({ status: 'needs_input', result: { kind: 'needs_input', question: '请自由回答' } })
+    const writes: { path: string; body: Record<string, unknown> }[] = []
     vi.stubGlobal(
       'fetch',
       vi.fn(async (path: string, init?: RequestInit) => {
-        expect(path).toBe('/api/actions')
-        writes.push(JSON.parse(String(init?.body)))
+        if (path === '/api/conversations/talk') return jsonResponse({ conversation_id: 'c1', reply: '' })
+        writes.push({ path, body: JSON.parse(String(init?.body ?? '{}')) })
         return jsonResponse({ ok: true })
       }),
     )
     const user = userEvent.setup()
     renderChat(conv, item, [lead('请自由回答', 'q9', ['仅供选项'])])
-    await user.type(screen.getByLabelText('需求讨论输入框'), '我手写回答')
-    await user.click(screen.getByRole('button', { name: '发送' }))
+    const input = screen.getByLabelText('需求讨论输入框')
+    // #953: only the explicit 「答复问题」 gesture answers the question; the
+    // handwritten body keeps the reply identity without a question_id.
+    await user.type(input, '我手写回答')
+    await user.click(screen.getByTestId('send-answer'))
     await waitFor(() => expect(writes).toHaveLength(1))
-    expect(writes[0]).toMatchObject({
+    expect(writes[0].path).toBe('/api/actions')
+    expect(writes[0].body).toMatchObject({
       project: 'demo',
       issue: '42',
       action: 'reply',
       text: '我手写回答',
       expected_status: 'needs_input',
     })
-    expect(writes[0]).not.toHaveProperty('question_id')
+    expect(writes[0].body).not.toHaveProperty('question_id')
+    expect(input).toHaveValue('')
   })
 })
 

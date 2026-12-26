@@ -78,7 +78,10 @@ it('keeps project scope, branch, attachments and targets consistent even after a
   await act(async () => release(jsonResponse(makeConv({ id: 'alpha', project: 'alpha', issue_id: '42' }))))
   expect(input).toHaveValue('beta reply')
   await user.click(screen.getByRole('button', { name: '发送' }))
-  await waitFor(() => expect(sends).toMatchObject([{ project: 'beta', issue: '42', text: 'beta reply' }]))
+  // #953: the reply goes to the beta conversation; the project scope and
+  // the target stay consistent with the opened conversation.
+  await waitFor(() => expect(sends).toMatchObject([{ project: 'beta', conversation_id: 'beta', text: 'beta reply' }]))
+  expect(sends[0]).not.toHaveProperty('issue')
 })
 
 it('searches only within the current project and preserves the separate system filter on return', async () => {

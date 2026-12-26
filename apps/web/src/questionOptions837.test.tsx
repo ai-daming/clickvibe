@@ -328,9 +328,11 @@ describe('#837 direct option answer safety', () => {
     await user.click(screen.getByRole('button', { name: '发送' }))
     await waitFor(() => expect(writes).toHaveLength(1))
     expect(writes[0].path).toBe('/api/conversations/talk')
+    // #953: a hand-written reply is a conversation message; it never turns
+    // into a question answer without the explicit gesture.
     expect(writes[0].body).toMatchObject({
       project: 'demo',
-      issue: '42',
+      conversation_id: 'c1',
       text: '我选方案 B，但先说明原因',
     })
     expect(writes[0].body).not.toHaveProperty('question_id')

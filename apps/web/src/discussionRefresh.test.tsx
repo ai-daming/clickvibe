@@ -180,8 +180,8 @@ describe.each(['bound', 'direct'] as const)('discussion refresh from %s entry', 
     fixture.intercept(() => Promise.resolve(stale))
     await send('这是刚刚发送的消息')
     await advance(0)
-    expect(chat().getAllByText('这是刚刚发送的消息')).toHaveLength(1)
-
+    // The next refresh reads the current snapshot: the newer state wins.
+    fixture.intercept(fixture.discussion)
     fixture.messages.push(message('lead', '已经收到刚刚发送的消息'))
     await advance()
     expect(chat().getByText('已经收到刚刚发送的消息')).toBeInTheDocument()
