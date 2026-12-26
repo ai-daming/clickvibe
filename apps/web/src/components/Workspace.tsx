@@ -246,6 +246,7 @@ function ProjectDesk({
   onClearConfigReturn,
   onOpenProjectRules,
   onWorkbenchLink,
+  deepLink,
 }: WorkspaceProps & {
   scope: ProjectScope
   page: Page
@@ -261,6 +262,7 @@ function ProjectDesk({
   onClearConfigReturn: () => void
   onOpenProjectRules: (project: string, issue: string) => void
   onWorkbenchLink?: (sel: { project: string; issue: string | null }) => void
+  deepLink?: { project: string; nonce: number }
 }) {
   const { project: current, directory } = scope
   const modelEnabled = directory?.model_enabled !== false
@@ -721,10 +723,27 @@ function ProjectDesk({
       ? conv.issue_id || null
       : null
   const linkLoading = !issueTarget && !!selectedId && !conv
+  // #946: a project-only popstate onto the already-mounted desk must leave
+  // the project page, not keep showing the previous issue. The desk owns
+  // its selection, so it consumes the same deepLink the workspace used and
+  // clears the displayed issue/requirements entry exactly once (same
+  // reset as 新建需求, including killing in-flight detail reads).
+  // Until the link is consumed, the address sync below holds off: a stale
+  // in-flight read must never publish an issue address over the popped
+  // project-only one.
+  const appliedDeskLink = useRef(0)
+  const deskLinkPending = !!deepLink && deepLink.nonce > appliedDeskLink.current
   useEffect(() => {
-    if (focusIssue || linkLoading) return
+    if (!deepLink || deepLink.nonce <= appliedDeskLink.current) return
+    appliedDeskLink.current = deepLink.nonce
+    if (deepLink.project !== current || focusIssue?.project) return
+    if (selectedIdRef.current || issueTarget) newRequirement()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deepLink, current, focusIssue?.project])
+  useEffect(() => {
+    if (focusIssue || linkLoading || deskLinkPending) return
     onWorkbenchLink?.({ project: current, issue: linkIssue })
-  }, [focusIssue, linkLoading, linkIssue, current, onWorkbenchLink])
+  }, [focusIssue, linkLoading, deskLinkPending, linkIssue, current, onWorkbenchLink])
 
   const select = useCallback(
     (id: string) => {

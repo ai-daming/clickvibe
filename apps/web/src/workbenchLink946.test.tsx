@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { render, screen, within } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import App from './App'
 import { jsonResponse, makeConv, makeItem } from './test/helpers'
@@ -130,6 +130,36 @@ describe('workbench share links (#946)', () => {
     expect(window.location.search).toBe('?project=demo&issue=999')
   })
 
+  it('reports an unauthorized (401) issue link without bypassing auth', async () => {
+    stubApi({ discussion: () => jsonResponse({ error: 'unauthorized' }, 401) })
+    openAt('/?project=demo&issue=42')
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('读取工单讨论失败（demo #42）')
+    expect(alert).toHaveTextContent('登录状态已失效')
+    expect(window.location.search).toBe('?project=demo&issue=42')
+  })
+
+  it('reports a forbidden (403) issue link with the denial reason', async () => {
+    stubApi({ discussion: () => jsonResponse({ error: 'forbidden' }, 403) })
+    openAt('/?project=demo&issue=42')
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('读取工单讨论失败（demo #42）')
+    expect(alert).toHaveTextContent('没有执行此操作的权限')
+    expect(window.location.search).toBe('?project=demo&issue=42')
+  })
+
+  it('surfaces a denied detail read for a bound-conversation issue link', async () => {
+    // The link names a conversation that exists, but the issue-side detail
+    // read is denied: the visible state names the exact failure and the
+    // link still names the requested resource.
+    stubApi({ discussion: () => jsonResponse({ error: 'forbidden' }, 403) })
+    openAt('/?project=demo&issue=42')
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('读取工单讨论失败（demo #42）')
+    expect(alert).toHaveTextContent('没有执行此操作的权限')
+    expect(window.location.search).toBe('?project=demo&issue=42')
+  })
+
   it('pushes an address per selection and drops the issue when the project changes', async () => {
     stubApi({ projects: ['demo', 'beta'], conversations: makeConvs() })
     const user = userEvent.setup()
@@ -163,5 +193,60 @@ describe('workbench share links (#946)', () => {
     window.history.back()
     await expectCurrentIssue('42')
     expect(window.location.search).toBe('?project=demo&issue=42')
+  })
+
+  it('returns from an issue to the same project page on back and re-enters on forward', async () => {
+    stubApi()
+    openAt('/?project=demo&issue=42')
+    await expectCurrentIssue('42')
+
+    window.history.back()
+    // The desk lands on the project page: the previous issue is deselected.
+    await waitFor(() =>
+      expect(within(screen.getByRole('complementary', { name: '会话列表' })).getByRole('button', { name: /#42/ }))
+        .not.toHaveAttribute('aria-current', 'true'))
+    expect(window.location.search).toBe('?project=demo')
+    // The cleared selection must not overwrite the popped address again.
+    await waitFor(() => expect(window.location.search).toBe('?project=demo'))
+    await waitFor(() => expect(window.location.search).toBe('?project=demo'))
+    expect(window.location.search).toBe('?project=demo')
+
+    // Forward re-enters the issue through the shared link contract.
+    window.history.forward()
+    await expectCurrentIssue('42')
+    expect(window.location.search).toBe('?project=demo&issue=42')
+  })
+
+  it('revisits the previous project on back and forward across projects', async () => {
+    stubApi({ projects: ['demo', 'beta'], conversations: [] })
+    const user = userEvent.setup()
+    openAt('/')
+    await (await expectSide()).findByRole('button', { name: '新建需求' })
+    expect(window.location.search).toBe('?project=demo')
+
+    await user.selectOptions(screen.getByRole('combobox', { name: '选择项目' }), 'beta')
+    expect(window.location.search).toBe('?project=beta')
+
+    window.history.back()
+    await waitFor(() => expect(screen.getByRole('combobox', { name: '选择项目' })).toHaveValue('demo'))
+    expect(window.location.search).toBe('?project=demo')
+
+    window.history.forward()
+    await waitFor(() => expect(screen.getByRole('combobox', { name: '选择项目' })).toHaveValue('beta'))
+    expect(window.location.search).toBe('?project=beta')
+  })
+
+  it('lands a non-default project link on that project and keeps it on refresh', async () => {
+    stubApi({ projects: ['demo', 'beta'], conversations: [] })
+    const { unmount } = openAt('/?project=beta')
+    await waitFor(() => expect(screen.getByRole('combobox', { name: '选择项目' })).toHaveValue('beta'))
+    expect(window.location.search).toBe('?project=beta')
+
+    // Refresh: a fresh mount at the same address stays on the same project.
+    unmount()
+    stubApi({ projects: ['demo', 'beta'], conversations: [] })
+    openAt('/?project=beta')
+    await waitFor(() => expect(screen.getByRole('combobox', { name: '选择项目' })).toHaveValue('beta'))
+    expect(window.location.search).toBe('?project=beta')
   })
 })
