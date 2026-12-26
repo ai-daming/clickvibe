@@ -268,7 +268,8 @@ describe('#847 project rules entry, trial preview and documented save limit', ()
 
   it('opens no substitute issue from a stale stored origin', async () => {
     localStorage.setItem('cv-workbench-project', 'demo')
-    sessionStorage.setItem('cv.config-return', JSON.stringify({ project: 'demo', issue: '42' }))
+    // The origin lives on the history entry it was saved from (#946 F1).
+    window.history.replaceState({ 'cv.config-return': { project: 'demo', issue: '42' } }, '', '/?project=demo&issue=42')
     // The item list keeps #42, but the discussion is gone server-side: the
     // refresh must not open a different issue in its place.
     stubWorkspace(() => approvalItem())
@@ -276,7 +277,7 @@ describe('#847 project rules entry, trial preview and documented save limit', ()
     const config = await screen.findByTestId('project-config')
     expect(within(config).getByTestId('config-return-issue')).toBeVisible()
     expect(screen.queryByTestId('delivery-approval-card')).toBeNull()
-    sessionStorage.removeItem('cv.config-return')
+    window.history.replaceState(null, '', '/?project=demo&issue=42')
   })
 
   it('returns from the rules page to the exact issue', async () => {

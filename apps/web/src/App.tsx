@@ -4,6 +4,7 @@ import Logo from './components/Logo'
 import NavTabs, { type View } from './components/NavTabs'
 import OpsArea from './components/ops/OpsArea'
 import { DEFAULT_BOARD_SCOPE, type FocusIssue, type OpsLocateTarget, type OpsSubview } from './components/ops/contracts'
+import { readConfigReturn, stripConfigReturnState } from './workbenchNav'
 import Workspace from './components/Workspace'
 
 // App is the two-half shell from #626: the requirement workspace (#627)
@@ -61,15 +62,21 @@ export default function App() {
   // failed or restricted target surfaces through that contract's own
   // diagnosable errors — the link itself is never silently rewritten to
   // another project or issue.
+  // #946/#847 F1: the first focus nonce is the initial entry load — a
+  // shared link or a reload of its address. The counter starts at 1 and
+  // the initial request consumes 1, so every later in-app or history
+  // navigation gets 2, 3, …: no later request can be mistaken for the
+  // initial one.
+  const focusNonce = useRef(1)
   const [focusIssue, setFocusIssue] = useState<FocusIssue | null>(() => {
     const link = readWorkbenchLink()
-    return link.project && link.issue ? { project: link.project, issue: link.issue, nonce: 1 } : null
+    return link.project && link.issue ? { project: link.project, issue: link.issue, nonce: focusNonce.current++ } : null
   })
   // Project-only deep links (initial load or popstate) select the project
   // without naming an issue. The nonce makes each popstate a one-shot
   // request: the workspace applies it once and later project changes by the
   // user are never fought over.
-  const [deepLink, setDeepLink] = useState<{ project: string; nonce: number }>(() => {
+  const [deepLink, setDeepLink] = useState<{ project: string; nonce: number; hold?: boolean }>(() => {
     const link = readWorkbenchLink()
     return link.issue || !link.project ? { project: '', nonce: 0 } : { project: link.project, nonce: 1 }
   })
@@ -113,13 +120,27 @@ export default function App() {
       document.removeEventListener('keydown', escape)
     }
   }, [drawer, closeDrawer])
-  const focusNonce = useRef(0)
   const [opsEntry, setOpsEntry] = useState<{ target: OpsLocateTarget; nonce: number } | null>(null)
   const opsNonce = useRef(0)
 
-  const openIssue = useCallback((project: string, issue: string) => {
-    setFocusIssue({ project, issue, nonce: ++focusNonce.current })
-    setDeepLink((current) => (current.project ? { project: '', nonce: current.nonce + 1 } : current))
+  const openIssue = useCallback((project: string, issue: string, viaHistory = false) => {
+    // #946/#847 F1: a popstate back onto the very entry the rules page was
+    // opened from restores the rules page; any other focus request lands
+    // on the issue. The initial request keeps nonce 1; history and in-app
+    // navigations both consume fresh nonces from here on.
+    const origin = viaHistory ? readConfigReturn() : null
+    setFocusIssue({
+      project,
+      issue,
+      nonce: ++focusNonce.current,
+      ...(origin && origin.project === project && origin.issue === issue ? { restoreConfig: origin } : {}),
+    })
+    // A popstate re-enters an existing entry: its project-only request, if
+    // any, is already applied or superseded by this focus. Resetting the
+    // deep link here would fire a fresh project-only request and strip the
+    // entry's rules origin, so it is left untouched. In-app jumps keep the
+    // reset so no stale project selection fights the new focus.
+    if (!viaHistory) setDeepLink((current) => (current.project ? { project: '', nonce: current.nonce + 1 } : current))
     setView('workspace')
   }, [])
 
@@ -131,7 +152,11 @@ export default function App() {
     const query = workbenchLinkQuery(sel)
     if (query === linkSync.current) return
     linkSync.current = query
-    window.history.pushState({}, '', query || window.location.pathname)
+    // #946/#847 F1: a new entry never carries the rules-page origin —
+    // pushState clones the current entry's state, so it is stripped here.
+    // The origin stays on the entry it was bound to and can be restored
+    // only by a reload of, or a history return to, that entry.
+    window.history.pushState(stripConfigReturnState(), '', query || window.location.pathname)
   }, [])
 
   // Back/forward: the popped address names the target again. A project+
@@ -142,10 +167,13 @@ export default function App() {
     const onPop = () => {
       const link = readWorkbenchLink()
       linkSync.current = workbenchLinkQuery(link)
-      if (link.project && link.issue) openIssue(link.project, link.issue)
+      if (link.project && link.issue) openIssue(link.project, link.issue, true)
       else {
         setFocusIssue(null)
-        setDeepLink((current) => ({ project: link.project, nonce: current.nonce + 1 }))
+        // A popstate back to the original root entry holds the workspace's
+        // address sync: the desk must not push a project-only address over
+        // the popped / — that would drop the forward history.
+        setDeepLink((current) => ({ project: link.project, nonce: current.nonce + 1, hold: !link.project }))
         setView('workspace')
       }
     }

@@ -63,7 +63,9 @@ function stubApi(options: { projects?: string[]; conversations?: ConvView[]; dis
 }
 
 function openAt(search: string) {
-  window.history.replaceState(null, '', search)
+  // A jsdom "reload" is a fresh mount at the same address; the history
+  // entry (including its state marker) travels with it.
+  window.history.replaceState(window.history.state, '', search)
   return render(<App />)
 }
 
@@ -250,12 +252,13 @@ describe('workbench share links (#946)', () => {
     expect(window.location.search).toBe('?project=beta')
   })
 
-  // The stored rules-page origin (#847 return location) is bound to the
-  // address it was saved from: only a same-address refresh restores the
-  // rules page. Any explicit link or real history navigation wins, and the
-  // origin never rewrites an address or revives afterwards.
+  // The rules-page origin (#847 return location) lives in the current
+  // history entry's state: only a genuine reload of, or history return
+  // to, that entry restores the rules page. (jsdom has no Navigation
+  // Timing, so the marker alone decides — the Chromium run covers the
+  // navigate/reload/back_forward distinction.)
   const savedOrigin = (project = 'demo', issue = '42') =>
-    sessionStorage.setItem('cv.config-return', JSON.stringify({ project, issue }))
+    window.history.replaceState({ 'cv.config-return': { project, issue } }, '', window.location.href)
 
   it('honors an explicit project link when the tab has a saved rules origin', async () => {
     stubApi()
@@ -278,7 +281,7 @@ describe('workbench share links (#946)', () => {
     expect(window.location.search).toBe('?project=demo&issue=42')
   })
 
-  it('goes back from the restored rules page to the project and forward to the issue', async () => {
+  it('goes back from the restored rules page to the project and forward onto the origin entry', async () => {
     stubApi()
     const user = userEvent.setup()
     openAt('/?project=demo')
@@ -288,8 +291,8 @@ describe('workbench share links (#946)', () => {
     await expectCurrentIssue('42')
     expect(window.location.search).toBe('?project=demo&issue=42')
 
-    // The user opens the rules page from the issue; a refresh re-lands on
-    // the restored rules page at the same bound address.
+    // The user opens the rules page from the issue; the origin binds to
+    // the shared address entry. A refresh re-lands on the rules page.
     cleanup()
     stubApi()
     savedOrigin()
@@ -305,19 +308,55 @@ describe('workbench share links (#946)', () => {
       expect(within(screen.getByRole('complementary', { name: '会话列表' })).getByRole('button', { name: /#42/ }))
         .not.toHaveAttribute('aria-current', 'true'))
 
-    // Forward re-enters the issue itself — the origin must not revive the
-    // rules page in place of the linked issue.
+    // Forward re-enters the origin entry itself: the rules page comes
+    // back on its own address — the entry, not a tab-level marker.
     window.history.forward()
-    await expectCurrentIssue('42')
+    await screen.findByTestId('project-config')
     expect(window.location.search).toBe('?project=demo&issue=42')
-    expect(screen.queryByTestId('project-config')).toBeNull()
 
-    // The consumed origin never revives, even on a later refresh.
+    // 返回工单 (exercised by the #847 suite) cleared the origin on the
+    // entry: a later fresh open of the address stays on the issue page.
     cleanup()
     stubApi()
+    window.history.replaceState(null, '', '/?project=demo&issue=42')
     openAt('/?project=demo&issue=42')
     await expectCurrentIssue('42')
     expect(screen.queryByTestId('project-config')).toBeNull()
+  })
+
+  it('keeps the original root entry on back and its forward history on forward', async () => {
+    stubApi()
+    const user = userEvent.setup()
+    openAt('/')
+    await (await expectSide()).findByRole('button', { name: /#42/ })
+    expect(window.location.search).toBe('?project=demo')
+    await user.click((await expectSide()).getByRole('button', { name: /#42/ }))
+    await expectCurrentIssue('42')
+    const atIssue = window.history.length
+
+    // Back to the project page, then to the original root address: the
+    // desk resets, and no project-only address is pushed over the
+    // popped /.
+    window.history.back()
+    await waitFor(() => expect(window.location.search).toBe('?project=demo'))
+    window.history.back()
+    await waitFor(() => expect(window.location.search).toBe(''))
+    await waitFor(() => expect(window.location.search).toBe(''))
+    expect(window.location.search).toBe('')
+    expect(window.history.length).toBe(atIssue)
+    expect(
+      within(screen.getByRole('complementary', { name: '会话列表' })).queryByRole('button', { name: /#42/ }),
+    ).not.toHaveAttribute('aria-current', 'true')
+
+    // Forward revisits the project page, then the issue — the forward
+    // history survived the root popstate.
+    window.history.forward()
+    await waitFor(() => expect(window.location.search).toBe('?project=demo'))
+    expect(window.location.search).toBe('?project=demo')
+
+    window.history.forward()
+    await expectCurrentIssue('42')
+    expect(window.location.search).toBe('?project=demo&issue=42')
   })
 
   it('an old saved origin never revives for explicit links to other projects or issues', async () => {
