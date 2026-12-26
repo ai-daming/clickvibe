@@ -369,3 +369,80 @@ func TestLocalIgnoreLabelsMatchServerExclusion(t *testing.T) {
 		t.Fatalf("TemporaryIgnoreLabel = %q; the Server admission excludes %q", protocol.TemporaryIgnoreLabel, "clickvibe:ignore")
 	}
 }
+
+// A write that lands between the host's last verified read and the ref
+// update must not be clobbered: the removal commits against the verified
+// tip and moves the ref with an atomic compare-and-swap, so a concurrent
+// write makes the swap fail, nothing is removed, and the concurrent
+// labels survive. The hook drops a real manual write at exactly that
+// window, the way an outside tool would.
+func TestLocalRemoveCASFailsWhenAConcurrentWriteLands(t *testing.T) {
+	capable, h := newIgnoreHost(t)
+	ctx := t.Context()
+	repo := localRepo(h)
+
+	issue, err := capable.CreateWithTemporaryIgnore(ctx, "raced removal", "body", "req-1")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	before := pmCommitCount(t, repo)
+	previous := ignoreBeforeCAS
+	ignoreBeforeCAS = func(*localHost) {
+		manualSetLabels(t, repo, issue.ID, []gspm.Label{
+			{Scope: "request", Value: requestDigest("req-1")},
+			{Value: ignoreTestRequiredLabel},
+			{Value: protocol.TemporaryIgnoreLabel},
+			{Value: "human:late"},
+		})
+	}
+	defer func() { ignoreBeforeCAS = previous }()
+
+	if _, err := capable.RemoveTemporaryIgnore(ctx, issue.ID, "req-1"); err == nil {
+		t.Fatal("removal succeeded although a concurrent write landed; want the compare-and-swap to fail closed")
+	}
+	if n := pmCommitCount(t, repo); n != before+1 {
+		t.Fatalf("pm commits after the race = %d, want %d (only the concurrent write)", n, before+1)
+	}
+	fresh, err := h.Get(ctx, issue.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	for _, want := range []string{protocol.TemporaryIgnoreLabel, ignoreTestRequiredLabel, "human:late", "request:" + requestDigest("req-1")} {
+		if !hasIssueLabel(fresh, want) {
+			t.Fatalf("failed swap lost label %s: readback %v", want, fresh.Labels)
+		}
+	}
+}
+
+// A replay of a create whose temporary label a human has since removed
+// must return the issue together with an error naming the lost protection,
+// never a silent pass, and must not write.
+func TestLocalCreateReplayReportsLostProtection(t *testing.T) {
+	capable, h := newIgnoreHost(t)
+	ctx := t.Context()
+	repo := localRepo(h)
+
+	issue, err := capable.CreateWithTemporaryIgnore(ctx, "replayed", "body", "req-1")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	manualSetLabels(t, repo, issue.ID, []gspm.Label{
+		{Scope: "request", Value: requestDigest("req-1")},
+		{Value: ignoreTestRequiredLabel},
+	})
+	before := pmCommitCount(t, repo)
+
+	replay, err := capable.CreateWithTemporaryIgnore(ctx, "replayed", "body", "req-1")
+	if err == nil {
+		t.Fatal("replay of an unprotected issue returned no error")
+	}
+	if replay.ID == "" {
+		t.Fatal("replay lost the known issue ID alongside the error")
+	}
+	if hasIssueLabel(replay, protocol.TemporaryIgnoreLabel) {
+		t.Fatal("replay claims the label the human removed")
+	}
+	if n := pmCommitCount(t, repo); n != before {
+		t.Fatalf("replay wrote %d extra commits", n-before)
+	}
+}

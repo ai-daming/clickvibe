@@ -17,12 +17,19 @@ package host
 import (
 	"context"
 	"fmt"
+	"os"
+	"os/exec"
+	"regexp"
+	"strconv"
 	"strings"
+	"time"
 
+	gsgit "github.com/gitsocial-org/gitsocial/library/core/git"
 	gsgitmsg "github.com/gitsocial-org/gitsocial/library/core/gitmsg"
 	gsprotocol "github.com/gitsocial-org/gitsocial/library/core/protocol"
 	gspm "github.com/gitsocial-org/gitsocial/library/extensions/pm"
 
+	"github.com/ai-daming/clickvibe/apps/internal/obs"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -56,7 +63,16 @@ func (h *localHost) CreateWithTemporaryIgnore(ctx context.Context, title, body, 
 		return protocol.Issue{}, &protocol.PreflightError{Err: err}
 	}
 	if found {
-		return issue, nil
+		// A replay must not report a protection the repository no longer
+		// has: verify the issue still carries the label before returning it.
+		back, backErr := h.issueLocked(ws, issue.ID)
+		if backErr != nil {
+			return issue, backErr // the known issue keeps its ID
+		}
+		if !hasLabel(back.Labels, protocol.TemporaryIgnoreLabel) {
+			return back.Issue, errCause("temporary ignore create", fmt.Sprintf("project %q: replayed issue %s exists but the fresh readback lacks %s; it may be claimable now", h.project.Name, issue.ID, protocol.TemporaryIgnoreLabel))
+		}
+		return back.Issue, nil
 	}
 	opts := gspm.CreateIssueOptions{}
 	opts.Labels = append(opts.Labels, gspm.Label{Scope: issueLabelScope, Value: marker})
@@ -69,9 +85,11 @@ func (h *localHost) CreateWithTemporaryIgnore(ctx context.Context, title, body, 
 		return protocol.Issue{}, errCause("temporary ignore create", fmt.Sprintf("project %q: %s: %s", h.project.Name, res.Error.Code, res.Error.Message))
 	}
 	// Fresh readback: judge the repository, not the write's own report.
+	// A readback failure must not lose the ID the write returned.
+	created := localIssue(res.Data)
 	back, err := h.issueLocked(ws, res.Data.ID)
 	if err != nil {
-		return protocol.Issue{}, err
+		return created, err
 	}
 	if !hasLabel(back.Labels, protocol.TemporaryIgnoreLabel) {
 		return back.Issue, errCause("temporary ignore create", fmt.Sprintf("project %q: issue %s exists but the fresh readback lacks %s; it may be claimable now", h.project.Name, back.ID, protocol.TemporaryIgnoreLabel))
@@ -159,30 +177,134 @@ func (h *localHost) RemoveTemporaryIgnore(ctx context.Context, issueID, requestI
 		}
 		remaining = append(remaining, label)
 	}
-	res := gspm.UpdateIssue(ws, issueID, gspm.UpdateIssueOptions{Labels: &remaining})
+	// The removal lands as an atomic compare-and-swap on the pm branch ref:
+	// the new version is committed against the verified latest version and
+	// the ref only moves while it still points at that exact version. A
+	// concurrent write between the last verified read and this ref update
+	// cannot be clobbered — the swap fails, nothing was written, and the
+	// caller reconciles by reading, never by a blind second write.
+	newTip, casErr := h.casRemoveWrite(remaining, prevLatest)
+	if casErr != nil {
+		return protocol.Issue{ID: issueID}, errCause("temporary ignore remove", fmt.Sprintf("project %q: issue %s: %v", h.project.Name, issueID, casErr))
+	}
+	// Ingest the hand-built commit into the pm cache before the readback.
+	if err := h.prepareLocked(); err != nil {
+		return protocol.Issue{ID: issueID}, errCause("temporary ignore remove", fmt.Sprintf("project %q: issue %s: the removal committed %s but the cache sync failed (%v); check the repository before any further write", h.project.Name, issueID, short(newTip), err))
+	}
 	// Whatever the write reports, the next fact is a read, not another write.
 	after, readErr := h.issueLocked(ws, issueID)
 	if readErr != nil {
-		if res.Success {
-			return protocol.Issue{}, readErr
-		}
-		return protocol.Issue{}, errCause("temporary ignore remove", fmt.Sprintf("project %q: issue %s: write failed (%s) and readback failed (%s); check the repository before any further write", h.project.Name, issueID, res.Error.Code, readErr))
-	}
-	if res.Success {
-		if hasLabel(after.Labels, protocol.TemporaryIgnoreLabel) {
-			return after.Issue, errCause("temporary ignore remove", fmt.Sprintf("project %q: issue %s: the write succeeded but the fresh readback still shows %s; do not repeat the removal without checking for a manual decision", h.project.Name, issueID, protocol.TemporaryIgnoreLabel))
-		}
-		if lost := missingOtherLabels(current.raw.Labels, after.raw.Labels); lost != "" {
-			return after.Issue, errCause("temporary ignore remove", fmt.Sprintf("project %q: issue %s: the removal dropped unexpected label(s) %s; report the actual state", h.project.Name, issueID, lost))
-		}
-		return after.Issue, nil
+		// The known issue keeps its ID even when the readback fails.
+		return protocol.Issue{ID: issueID}, readErr
 	}
 	if hasLabel(after.Labels, protocol.TemporaryIgnoreLabel) {
-		return after.Issue, errCause("temporary ignore remove", fmt.Sprintf("project %q: issue %s: write failed (%s) and the label is still present; do not retry without checking for a manual decision", h.project.Name, issueID, res.Error.Code))
+		return after.Issue, errCause("temporary ignore remove", fmt.Sprintf("project %q: issue %s: the write succeeded but the fresh readback still shows %s; do not repeat the removal without checking for a manual decision", h.project.Name, issueID, protocol.TemporaryIgnoreLabel))
 	}
-	// The write reported failure, but the repository shows the removal took
-	// effect; the fresh facts stand.
+	if lost := missingOtherLabels(current.raw.Labels, after.raw.Labels); lost != "" {
+		return after.Issue, errCause("temporary ignore remove", fmt.Sprintf("project %q: issue %s: the removal dropped unexpected label(s) %s; report the actual state", h.project.Name, issueID, lost))
+	}
 	return after.Issue, nil
+}
+
+// ignoreBeforeCAS, when set, runs just before the removal's compare-and-
+// swap ref update. Tests use it to land a real concurrent write after the
+// host's last verified read, proving the swap fails closed; production
+// leaves it nil.
+var ignoreBeforeCAS func(h *localHost)
+
+// casRemoveWrite builds the removal version of the issue's latest commit —
+// every byte of the verified version preserved except the labels header —
+// and moves the pm branch onto it only while the branch still points at
+// the verified latest version. It returns the new tip hash; an error means
+// nothing was written.
+func (h *localHost) casRemoveWrite(remaining []gspm.Label, verified string) (string, error) {
+	full, err := gitOut(h.project.Path, "rev-parse", "--verify", verified)
+	if err != nil {
+		return "", fmt.Errorf("verified version %s is not a commit: %v", short(verified), err)
+	}
+	full = strings.TrimSpace(full)
+	message, err := gitOut(h.project.Path, "show", "-s", "--format=%B", full)
+	if err != nil {
+		return "", fmt.Errorf("verified version %s is unreadable: %v", short(verified), err)
+	}
+	edited, err := withReplacedLabels(message, remaining)
+	if err != nil {
+		return "", err
+	}
+	// A version of one issue must carry an author time at least a second
+	// after the previous version, so the cache keeps their order.
+	stamp := time.Now()
+	if out, tErr := gitOut(h.project.Path, "show", "-s", "--format=%at", full); tErr == nil {
+		if prev, pErr := strconv.ParseInt(strings.TrimSpace(out), 10, 64); pErr == nil && stamp.Unix() <= prev {
+			stamp = time.Unix(prev+1, 0)
+		}
+	}
+	gitDate := fmt.Sprintf("@%d +0000", stamp.Unix())
+	env := append(os.Environ(), "GIT_AUTHOR_DATE="+gitDate, "GIT_COMMITTER_DATE="+gitDate)
+	newHash, err := gitEnvOut(h.project.Path, env, "commit-tree", gsgit.EmptyTreeHash, "-m", edited, "-p", full)
+	if err != nil {
+		return "", fmt.Errorf("building the removal commit failed: %v", err)
+	}
+	newHash = strings.TrimSpace(newHash)
+	if ignoreBeforeCAS != nil {
+		ignoreBeforeCAS(h)
+	}
+	ref := "refs/heads/" + gspm.PMBranch
+	if err := gsgit.WriteRefFrom(h.project.Path, ref, newHash, full); err != nil {
+		return "", fmt.Errorf("the pm branch moved while the removal was prepared (expected tip %s); nothing was written, read the issue again", short(full))
+	}
+	return newHash, nil
+}
+
+// labelsHeaderPattern matches the labels field inside a GitMsg header line;
+// header values never contain quotes or line breaks.
+var labelsHeaderPattern = regexp.MustCompile(`labels="[^"]*"`)
+
+// withReplacedLabels returns the commit message with its labels header
+// replaced by the given set, every other byte — content, header fields,
+// field order, reference sections — preserved.
+func withReplacedLabels(message string, labels []gspm.Label) (string, error) {
+	values := make([]string, 0, len(labels))
+	for _, label := range labels {
+		if label.Scope != "" {
+			values = append(values, label.Scope+"/"+label.Value)
+		} else {
+			values = append(values, label.Value)
+		}
+	}
+	start := gsprotocol.HeaderLineStart(message)
+	if start == -1 {
+		return "", fmt.Errorf("the verified version carries no GitMsg header")
+	}
+	headerLine := message[start:]
+	if end := strings.IndexByte(headerLine, '\n'); end != -1 {
+		headerLine = headerLine[:end]
+	}
+	replacement := fmt.Sprintf("labels=%q", strings.Join(values, ","))
+	if !labelsHeaderPattern.MatchString(headerLine) {
+		if len(values) == 0 {
+			return message, nil // nothing to remove and nothing to declare
+		}
+		return "", fmt.Errorf("the verified version carries no labels header")
+	}
+	edited := labelsHeaderPattern.ReplaceAllString(headerLine, replacement)
+	return strings.Replace(message, headerLine, edited, 1), nil
+}
+
+// gitEnvOut runs git with an explicit environment (the hand-built removal
+// commit sets its own author and committer dates) and records the external
+// call like the shared runner does.
+func gitEnvOut(dir string, env []string, args ...string) (string, error) {
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = env
+	start := time.Now()
+	out, err := cmd.CombinedOutput()
+	obs.External(context.Background(), "git "+args[0], "", start, err)
+	if err != nil {
+		return "", errCause("git "+args[0], string(out))
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 // unchangedVersionAttempts bounds how many fresh reads a removal waits for
