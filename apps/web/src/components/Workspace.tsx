@@ -1256,7 +1256,26 @@ function ProjectDesk({
   // intent that navigates away from the config page first.
   const desk = page === 'desk' || (!!focusIssue && page !== 'config')
   const heading = !desk ? pages[page] : issue ? '#' + issue : conv ? '需求讨论' : pages.desk
-  const conversationList = { conversations: convs, itemOf, selectedId: desk ? selectedId : null, onSelect: select, modelEnabled }
+  // #953: per-issue fact lookup for the work-start groups of the
+  // conversation list. Desk items are authoritative; the displayed
+  // ticket's authoritative detail read supplements them. Project-scoped:
+  // an item of another project never answers a group of this one.
+  const itemFor = useCallback(
+    (project: string, issue: string) => {
+      if (bodyDetail && bodyDetail.project === project && bodyDetail.issue === issue) return bodyDetail.item
+      return items.find((i) => i.project === project && i.issue.id === issue)
+    },
+    [items, bodyDetail],
+  )
+  const conversationList = {
+    conversations: convs,
+    itemOf,
+    selectedId: desk ? selectedId : null,
+    onSelect: select,
+    modelEnabled,
+    itemFor,
+    onOpenGroup: (c: ConvView, issue: string) => openItem(c.project, issue),
+  }
   const showConversations = listLoaded || convs.length > 0
   return (
     <>
