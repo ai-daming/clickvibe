@@ -329,6 +329,11 @@ type state struct {
 	// local durable ledger so an interruption before the Server call cannot
 	// lose the received fact.
 	AuditInbox map[string]protocol.Event `json:"audit_inbox,omitempty"`
+	// Refs is the shared, durable ledger of message references (issue #954):
+	// ordinary messages, assistant replies and issue cards that later turns
+	// may resolve inside the same isolated scope. It is legacy-JSON safe:
+	// a state file without the field loads as an empty ledger.
+	Refs []fsRef `json:"refs,omitempty"`
 	// Materials registers every local attachment file this store owns
 	// before its bytes are written (write-ahead ownership). ClearAt is
 	// the first persisted confirmation that no valid reference remains.

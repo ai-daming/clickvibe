@@ -77,3 +77,74 @@ func fsCardRef(job fsJob, msgID, issue, fact string) fsRef {
 	ref.Fact = fact
 	return ref
 }
+
+// maxFSRefs bounds the shared reference ledger: it holds recent messages,
+// assistant replies and cards per bot; the oldest entries are dropped when
+// the bound is exceeded, and a ref whose lookup window has already passed
+// simply resolves as absent — a reply then travels without quote context.
+const maxFSRefs = 1000
+
+// recordFSRef persists one shared reference in the connector store.
+//
+// Lock convention: recordFSRef takes eng.mu itself (the same convention as
+// the hub's other store-touching helpers), so callers must not already hold
+// eng.mu. The save happens inside the same critical section, so a
+// concurrent resolve never observes an uncommitted append and a restart
+// cannot lose a recorded ref whose enqueue was accepted. Re-recording the
+// same message (same bot + message id) upserts in place — a re-delivered
+// event or a refreshed card never duplicates a ledger entry. A ref without
+// a provable bot/chat/message scope is rejected, never recorded on trust.
+func (h *feishuHub) recordFSRef(ref fsRef) error {
+	if ref.AppID == "" || ref.Chat == "" || ref.MsgID == "" || ref.Kind == "" {
+		return failf("feishu", "引用缺少 bot/chat/消息标识，拒绝记录")
+	}
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	refs := h.eng.st.st.Refs
+	for i := range refs {
+		if refs[i].AppID == ref.AppID && refs[i].MsgID == ref.MsgID {
+			refs[i] = ref
+			return h.eng.st.save()
+		}
+	}
+	refs = append(refs, ref)
+	if len(refs) > maxFSRefs {
+		refs = append(refs[:0], refs[len(refs)-maxFSRefs:]...)
+	}
+	h.eng.st.st.Refs = refs
+	return h.eng.st.save()
+}
+
+// resolveFSRef resolves one exact referenced message id inside the job's
+// scope. The lookup never widens: only the same bot, project, chat and —
+// in a group — the same topic root resolve, and an empty topic root never
+// matches (empty or unprovable scope is never relaxed). Group refs are
+// public inside their topic: a different sender in the same topic may
+// resolve them. A p2p ref resolves only for the same real sender identity
+// (Who) but under any later message root of the same chat, so a private
+// discussion can keep quoting earlier content. Unknown ids resolve as
+// absent, never as a guess.
+func (h *feishuHub) resolveFSRef(job fsJob, msgID string) (fsRef, bool) {
+	if msgID == "" || job.AppID == "" || job.Chat == "" {
+		return fsRef{}, false
+	}
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	for _, ref := range h.eng.st.st.Refs {
+		if ref.MsgID != msgID || ref.AppID != job.AppID ||
+			ref.Chat != job.Chat || ref.Project != job.Project {
+			continue
+		}
+		if job.Kind == fsChatP2P {
+			if job.Who == "" || ref.Who != job.Who {
+				continue
+			}
+			return ref, true
+		}
+		if ref.Root == "" || ref.Root != job.Root {
+			continue
+		}
+		return ref, true
+	}
+	return fsRef{}, false
+}
