@@ -970,7 +970,7 @@ describe('#835 composer recipients and operation scope', () => {
     fireEvent.click(screen.getByRole('button', { name: '发送' }))
     expect(await screen.findByTestId('intent-pending')).toHaveTextContent('原操作为附件发送')
     fireEvent.change(input, { target: { value: '' } })
-    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    fireEvent.click(screen.getByRole('button', { name: '核对说明' }))
     expect(await screen.findByTestId('sent-attachments')).toHaveTextContent('draft.png')
     expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(['/api/conversations/talk', '/api/conversations/talk'])
     const [first, retry] = fetchMock.mock.calls.map(([, init]) => JSON.parse(String((init?.body as FormData).get('payload'))))

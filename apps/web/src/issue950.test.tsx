@@ -151,6 +151,62 @@ describe('#950 plain comment vs explicit answer', () => {
     expect(retry).toEqual(first)
   })
 
+  it('labels the resumed primary action as a reply reconciliation, and the shortcut reconciles the original request after replacement', async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    const view = renderChat(makeConv({ issue_id: '42' }), activeQuestion('q-old'), [
+      lead('请选择模型方案', 'q-old', ['方案 A', '方案 B']),
+    ])
+    await user.type(screen.getByLabelText('开发对话输入框'), '方案 B')
+    await user.click(screen.getByTestId('send-answer'))
+    expect(await screen.findByTestId('intent-pending')).toHaveTextContent('答复')
+    // While the old reply awaits reconciliation the main action is not a
+    // plain send: it is explicitly a reply-reconcile operation, and the
+    // help text says so.
+    expect(screen.getByRole('button', { name: '核对答复' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: '发送' })).not.toBeInTheDocument()
+    expect(screen.getByText('核对答复 · 结果未确认')).toBeInTheDocument()
+    // The question is replaced: the labelled reconcile entry stays, still
+    // bound to the original request. Ctrl+Enter triggers the same
+    // reconciliation as the button — it must not become a plain comment.
+    view.update(makeConv({ issue_id: '42' }), activeQuestion('q-new'), [
+      lead('请选择新模型方案', 'q-new', ['方案 A', '方案 B']),
+    ])
+    expect(screen.getByRole('button', { name: '核对答复' })).toBeEnabled()
+    fireEvent.keyDown(screen.getByLabelText('开发对话输入框'), { key: 'Enter', ctrlKey: true })
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    expect(fetchMock.mock.calls.map(([p]) => p)).toEqual(['/api/actions', '/api/actions'])
+    const [first, retry] = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))
+    expect(first).toMatchObject({ action: 'reply', text: '方案 B', expected_status: 'running', expected_wait_id: 'q-old' })
+    expect(retry).toEqual(first)
+  })
+
+  it('keeps the explicit reply-reconcile entry when the question disappears entirely', async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    const view = renderChat(makeConv({ issue_id: '42' }), activeQuestion('q-old'), [
+      lead('请选择模型方案', 'q-old', ['方案 A', '方案 B']),
+    ])
+    await user.type(screen.getByLabelText('开发对话输入框'), '方案 B')
+    await user.click(screen.getByTestId('send-answer'))
+    expect(await screen.findByTestId('intent-pending')).toHaveTextContent('答复')
+    // The question is gone from the desk: the pending reply must remain
+    // explicitly reconcilable on its original identity, not relabelled as
+    // a plain comment send.
+    view.update(makeConv({ issue_id: '42' }), makeItem({ status: 'available' }))
+    expect(screen.queryByTestId('send-answer')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '核对答复' })).toBeEnabled()
+    await user.click(screen.getByRole('button', { name: '核对答复' }))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    const [first, retry] = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))
+    expect(first).toMatchObject({ action: 'reply', expected_status: 'running', expected_wait_id: 'q-old' })
+    expect(retry).toEqual(first)
+  })
+
   it('refuses to fork an answer while an identical plain comment has an unknown receipt, then reconciles the original comment', async () => {
     const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
       .mockRejectedValueOnce(new TypeError('Failed to fetch'))

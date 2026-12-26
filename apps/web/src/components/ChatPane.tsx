@@ -113,7 +113,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   // upload). Editing the reply text never changes it; replacing the File
   // objects or the valid references does.
   const [pendingUpload, setPendingUpload] = useState<{
-    requestId: string; refsJson: string; files: File[]; replyHold: string | null; waitId: string
+    requestId: string; refsJson: string; files: File[]; replyHold: string | null; waitId: string; label: string
   } | null>(null)
   // Direct option answers carry their own identity, separate from the
   // composer intent: clicking an option never consumes or clears the typed
@@ -190,8 +190,17 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   // question. A shown question binds to its verified wait identity; a live
   // Lead question binds to the question ID the desk exposed.
   const commentWaitId = currentQuestion(item) ? waitId : activeLead ? item?.question_id ?? '' : ''
+  // A pending reply or reply-bound upload is a reconciliation, not a fresh
+  // send: the primary button (and the shortcut, which triggers the same
+  // action) must say so instead of hiding an old-reply retry behind 「发送」.
+  // A plain talk retry keeps its 「发送」 label — it reconciles a comment.
+  const retryReplyLabel = retryReply
+    ? (intent?.kind === 'reply' ? intent.label : '说明')
+    : retryUpload
+      ? (pendingUpload?.label || '答复')
+      : ''
   const resultNotice = issueNotice(item)
-  const recipient = composerRecipient(devMode, item, activeLead)
+  const recipient = composerRecipient(devMode, item, activeLead, retryReplyLabel || null)
   const lastLead = [...(issueMessages ?? conv.messages)].reverse().find((message) => message.role === 'lead')
   const leadReceipt = JSON.stringify([lastLead?.at, lastLead?.text])
   useEffect(() => {
@@ -313,7 +322,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
           const uploadWaitId = retryUpload ? pendingUpload.waitId : commentWaitId
           // Saved before the request: a lost receipt retries this exact
           // upload round instead of creating a duplicate one.
-          setPendingUpload({ requestId: uploadId, refsJson, files, replyHold: originalHold, waitId: uploadWaitId })
+          setPendingUpload({ requestId: uploadId, refsJson, files, replyHold: originalHold, waitId: uploadWaitId, label: replyLabel })
           await submitTalk({
             project: conv.project,
             text: '',
@@ -790,18 +799,32 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             disabled={composerDisabled || draftNeedsReview}
             className="rounded-lg bg-accent px-4 py-1.5 text-sm font-medium text-white hover:opacity-90 disabled:opacity-50"
           >
-            {busy || intake.pending?.state === 'writing' && intake.pending.operation.kind === 'talk' ? '发送中…' : '发送'}
+            {busy
+              ? (retryReplyLabel ? '核对中…' : '发送中…')
+              : intake.pending?.state === 'writing' && intake.pending.operation.kind === 'talk'
+                ? '发送中…'
+                : retryReplyLabel ? `核对${retryReplyLabel}` : '发送'}
           </button>
         </div>
       </div>
     </section>
   )
 }
-function composerRecipient(devMode: boolean, item: Item | undefined, activeLead: boolean) {
+function composerRecipient(devMode: boolean, item: Item | undefined, activeLead: boolean, retryReplyLabel: string | null = null) {
   if (!devMode) return { label: '需求讨论 · 私有', placeholder: '继续描述或补充需求…' }
   const proposalNote = item?.proposal
     ? '正文修改提案请在「工单正文」中采纳或拒绝；这里的留言不会代替正文决定。'
     : ''
+  if (retryReplyLabel) {
+    const placeholder = currentQuestion(item)
+      ? '核对原答复时无需改动；要发新消息请先点「改为新消息」。'
+      : '原问题已不在，重试仍核对原答复请求；要发新消息请先点「改为新消息」。'
+    return {
+      label: `核对${retryReplyLabel} · 结果未确认`,
+      detail: `主按钮和快捷键重试的是原来的${retryReplyLabel}请求（原请求 ID、原等待身份），不会改道、不会重复发送；要发新的工单留言，请先点「改为新消息」。`,
+      placeholder,
+    }
+  }
   if (currentQuestion(item)) {
     return {
       label: '工单留言 · 不结束当前问题',
