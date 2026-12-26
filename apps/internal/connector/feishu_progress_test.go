@@ -36,6 +36,7 @@ type progressFeishu struct {
 	seq        int
 	postHook   func(seq int) (int, string) // HTTP status + message id; nil = succeed
 	patchHook  func() (int, int)           // HTTP status + Feishu code; nil = succeed
+	patchDrop  bool                        // apply nothing, hijack and close the connection: a lost answer (unknown outcome)
 	deleteHook func() (int, int)           // HTTP status + Feishu code for recalls; nil = succeed
 	blockFor   string                      // when set, the PATCH to this message id waits
 	block      chan struct{}               // closed to release the held PATCH
@@ -78,11 +79,21 @@ func newProgressFeishu(t *testing.T) *progressFeishu {
 		id := strings.Split(strings.Trim(r.URL.Path, "/"), "/")[4]
 		pf.mu.Lock()
 		pf.patches.Add(1)
-		hook, held, block := pf.patchHook, pf.blockFor, pf.block
+		hook, drop, held, block := pf.patchHook, pf.patchDrop, pf.blockFor, pf.block
 		pf.mu.Unlock()
 		pf.reqs <- progressReq{kind: "patch", id: id, body: raw}
 		if id == held && block != nil {
 			<-block
+		}
+		if drop {
+			// The provider never answers: the connection just closes. The
+			// client sees a transport error, the exact fsOutcomeUnknown case.
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+				}
+			}
+			return
 		}
 		status, code := http.StatusOK, 0
 		if hook != nil {
@@ -489,6 +500,90 @@ func TestFeishuProgressPatchFailureRecoversInPlace(t *testing.T) {
 		if len([]rune(l)) > maxCauseRunes*4 {
 			t.Fatalf("diagnostic must stay bounded and single-line: %q", l)
 		}
+	}
+}
+
+// ---- an applied patch with a lost answer: the latest authoritative summary corrects the card in place ----
+
+// A patch whose outcome the provider never confirmed (fsOutcomeUnknown) may
+// still have landed on Feishu: the stale progShown cannot vouch for the card.
+// While uncertain, only an identical re-attempt inside the throttle window is
+// skipped; the authoritative summary that replaced the attempted one — even
+// identical to the stale progShown, even within 30s of the lost attempt —
+// re-renders in place, never spawns a card and never repeats a business
+// decision; a confirmed render ends the uncertainty.
+func TestFeishuProgressUnknownOutcomeRecoversLatestAuthority(t *testing.T) {
+	pf := newProgressFeishu(t)
+	pt := newProgressTest(t, "", pf)
+	logs := captureProgressLogs(t, pt.hub)
+	pt.bindConv("demo", "demo-1", "oc1", "om_r1", "ou_a", false)
+	base := protocol.ProgressSummary{Stage: "development", Pulse: "进展一"}
+	pt.emit("demo", "demo-1", base, true)
+	if r := pt.waitReq(); r.kind != "post" {
+		t.Fatalf("first event must post, got %s", r.kind)
+	}
+	withProposal := protocol.ProgressSummary{Stage: "development", Pulse: "进展一", NeedsAction: true,
+		Proposal: &protocol.ProgressProposal{ID: "dg1", Status: "needs_input", Title: "提案", Body: "正文"}}
+
+	// The provider applies the proposal patch but drops the answer: the
+	// outcome is unknown, and the card actually carries the proposal buttons.
+	pf.mu.Lock()
+	pf.patchDrop = true
+	pf.mu.Unlock()
+	pt.clock.Add(time.Hour)
+	pt.emit("demo", "demo-1", withProposal, false)
+	if r := pt.waitReq(); r.kind != "patch" || r.id != "om_prog_1" {
+		t.Fatalf("expected one in-place attempt, got %s %s", r.kind, r.id)
+	}
+
+	// The identical summary inside the throttle window is not re-attempted:
+	// the spacing still bounds the retries while uncertain.
+	pt.emit("demo", "demo-1", withProposal, false)
+	pt.assertNoReq()
+
+	// The proposal ends through another entry and the authoritative summary
+	// returns to the earlier shape within 30s of the lost attempt: the stale
+	// progShown must not swallow it — the card still carries the proposal's
+	// buttons, so it re-renders in place without them.
+	pf.mu.Lock()
+	pf.patchDrop = false
+	pf.mu.Unlock()
+	cleared := base
+	cleared.Pulse = "提案已处理，进展二"
+	pt.emit("demo", "demo-1", cleared, false)
+	r := pt.waitReq()
+	if r.kind != "patch" || r.id != "om_prog_1" {
+		t.Fatalf("the authoritative summary must correct the card in place, got %s %s", r.kind, r.id)
+	}
+	if md := cardMarkdown(t, progressCardOf(t, r)); strings.Contains(md, "adopt_body") || strings.Contains(md, "reject_body") || strings.Contains(md, "正文修改提案待确认") {
+		t.Fatalf("the corrected card must carry no decision entry: %q", md)
+	}
+
+	// The confirmed render ends the uncertainty: the identical summary is
+	// silent again, and the uncertainty never spawned a replacement card.
+	pt.emit("demo", "demo-1", cleared, false)
+	pt.assertNoReq()
+	if n := pf.posts.Load(); n != 1 {
+		t.Fatalf("an unknown patch outcome must never spawn a replacement card, posts=%d", n)
+	}
+	unconfirmed, confirmed := false, false
+	for _, ev := range pt.desk.auditSnapshot() {
+		if ev.Audit == nil || ev.Audit.Entry != auditEntryProgressEdit || ev.Audit.RequestID != "progress-om_r1" {
+			continue
+		}
+		switch ev.Audit.Outcome {
+		case auditUnconfirmed:
+			unconfirmed = true
+		case auditConfirmed:
+			confirmed = true
+		}
+	}
+	if !unconfirmed || !confirmed {
+		t.Fatalf("update audit must record the lost answer as unconfirmed and the recovery as confirmed: %+v", pt.desk.auditSnapshot())
+	}
+	logged := logs.String()
+	if !strings.Contains(logged, "未确认") {
+		t.Fatalf("the lost answer must be logged as unconfirmed: %q", logged)
 	}
 }
 

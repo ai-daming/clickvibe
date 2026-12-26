@@ -23,6 +23,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -75,6 +76,7 @@ func (h *jointBodyHost) issueBody(id string) protocol.Issue {
 type progressE2EFeishu struct {
 	f       *fakeFeishu
 	patches chan string // encoded card JSON of every accepted patch
+	drop    atomic.Bool // when set, the provider applies the patch but never answers: a lost HTTP answer
 	inner   *httptest.Server
 	server  *httptest.Server
 }
@@ -98,6 +100,17 @@ func newProgressE2EFeishu(t *testing.T) *progressE2EFeishu {
 		select {
 		case e.patches <- env.Content:
 		default:
+		}
+		if e.drop.Load() {
+			// The in-place update was accepted at the provider boundary, but
+			// the HTTP answer is lost: the client only sees the connection
+			// close — the exact fsOutcomeUnknown case.
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+				}
+			}
+			return
 		}
 		// The in-place update succeeds at the provider boundary: the fake
 		// answers the patch the way Feishu does, without proxying (the inner
@@ -346,7 +359,10 @@ func TestProgressProposalDecisionJoint972OverRealServer(t *testing.T) {
 		!strings.Contains(content, "已受理") || rawCard {
 		t.Fatalf("reject must be accepted by toast only: kind=%s content=%q rawCard=%v", kind, content, rawCard)
 	}
-	waitReplyText(t, ef, "已拒绝正文修改提案", "reject receipt")
+	rej := waitReplyText(t, ef, "已拒绝正文修改提案", "reject receipt")
+	if strings.Contains(rej, "正文已按提案更新") {
+		t.Fatalf("a rejection receipt must never claim the body was updated: %q", rej)
+	}
 	if it, err = s.Item(ctx, "demo", "7"); err != nil || it.Proposal != nil || host.editCount() != 0 {
 		t.Fatalf("a rejection must clear the proposal and never touch the body: %+v %v edits=%d", it, err, host.editCount())
 	}
@@ -386,4 +402,122 @@ func TestProgressProposalDecisionJoint972OverRealServer(t *testing.T) {
 	if strings.Contains(clean, "修正后的标题二") {
 		t.Fatalf("the adopted proposal must leave the shared card: %s", clean)
 	}
+}
+
+// The provider applied the proposal patch (B) but its HTTP answer was lost
+// (fsOutcomeUnknown): the connector may not trust its last rendered summary.
+// The proposal then ends through another entry and the authoritative summary
+// returns to the earlier shape — the recovery must correct the shared card
+// in place against the latest authority, so B's decision buttons disappear
+// from the card Feishu actually serves, bounded by the same throttle, with
+// the lost answer audited as unconfirmed and the recovery as confirmed, and
+// never a replacement card or a repeated body write.
+func TestProgressJoint972AppliedButAnswerLostRecoversInPlace(t *testing.T) {
+	t.Parallel()
+	s, host, _ := joint972Setup(t)
+	ef := newProgressE2EFeishu(t)
+	h := joint972Wire(t, s, ef)
+	apiSrv := httptest.NewServer(h)
+	defer apiSrv.Close()
+	web := httptest.NewServer(s.Handler("key", "admin", "pw", nil))
+	defer web.Close()
+	ctx := t.Context()
+
+	j, err := s.Claim(ctx)
+	if err != nil || j.Claim == "" {
+		t.Fatalf("claim: %+v %v", j, err)
+	}
+	if err := s.Log(ctx, j.Claim, protocol.Event{ID: "joint-lost-start", Agent: "team", Role: "system", Kind: "start"}); err != nil {
+		t.Fatal(err)
+	}
+	client := node.NewClient(web.URL, "key", j.Claim, t.TempDir())
+	propose := func(title, body string) {
+		t.Helper()
+		if err := client.Propose(ctx, protocol.Proposal{Title: title, Body: body, Reason: "验收方式改了", Digest: j.Digest}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The first proposal renders normally, establishing the persistent card.
+	propose("修正后的标题一", "## Goal\n- 修复登录超时（第一版）")
+	waitCardContent(t, ef, func(c string) bool { return strings.Contains(c, "正文修改提案待确认") }, "first proposal card")
+
+	// The proposal refresh whose answer is lost: the provider applies B but
+	// never answers, so the connector's rendered summary is stale.
+	ef.drop.Store(true)
+	propose("修正后的标题二", "## Goal\n- 修复登录超时（第二版）")
+	applied := waitCardContent(t, ef, func(c string) bool { return strings.Contains(c, "修复登录超时（第二版）") }, "the applied-but-unanswered proposal patch")
+	dg := bindsOf(t, applied)["adopt_body"].Digest
+	if dg == "" {
+		t.Fatalf("the applied proposal patch must carry a signed adopt button: %s", applied)
+	}
+	ef.drop.Store(false)
+
+	// The proposal ends through the other entry (a direct decision, exactly
+	// like the Web Console's): the body is written once and reads back B.
+	if err := s.Act(ctx, protocol.Action{Project: "demo", Issue: "7", Action: "adopt_body",
+		Digest: dg, RequestID: "joint-lost-adopt", Source: "web"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := host.issueBody("7"); got.Title != "修正后的标题二" || got.Body != "## Goal\n- 修复登录超时（第二版）" || host.editCount() != 1 {
+		t.Fatalf("the other-entry decision writes the body exactly once: %+v edits=%d", host.issueBody("7"), host.editCount())
+	}
+
+	// The authoritative tick corrects the shared card in place against the
+	// latest authority: the still-served card loses B's decision buttons.
+	clean := waitCardContent(t, ef, func(c string) bool {
+		return strings.Contains(c, "开发进展") && !strings.Contains(c, "adopt_body") &&
+			!strings.Contains(c, "reject_body") && !strings.Contains(c, "正文修改提案待确认")
+	}, "the corrected card after the other-entry decision")
+	if !strings.Contains(clean, "阶段：") {
+		t.Fatalf("the corrected card must keep its progress character: %s", clean)
+	}
+	if it, err := s.Item(ctx, "demo", "7"); err != nil || it.Proposal != nil || host.editCount() != 1 {
+		t.Fatalf("the decision must not repeat: %+v %v edits=%d", it, err, host.editCount())
+	}
+
+	// The update audit records the lost answer as unconfirmed and the
+	// recovery as confirmed, both in place on the same card message. The
+	// local ledger flushes asynchronously, so the read is bounded-polled.
+	deadline := time.After(15 * time.Second)
+	var unconfirmed, confirmed bool
+	for {
+		events, err := s.Logs(ctx, "demo", "7")
+		if err != nil {
+			t.Fatal(err)
+		}
+		unconfirmed, confirmed = false, false
+		for _, ev := range events {
+			if ev.Audit == nil || ev.Audit.Entry != auditEntryProgressEdit || ev.Audit.MessageID == "" {
+				continue
+			}
+			switch ev.Audit.Outcome {
+			case auditUnconfirmed:
+				unconfirmed = true
+			case auditConfirmed:
+				confirmed = true
+			}
+		}
+		if unconfirmed && confirmed {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("update audit must carry the unconfirmed lost answer and the confirmed recovery: %+v", auditFacts(events))
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// auditFacts collects the bounded audit entry/outcome pairs of an event
+// list for failure messages.
+func auditFacts(events []protocol.Event) []string {
+	var out []string
+	for _, ev := range events {
+		if ev.Audit == nil {
+			continue
+		}
+		out = append(out, ev.Audit.Entry+"/"+string(ev.Audit.Outcome)+"/"+ev.Audit.MessageID+"/"+protocol.Diagnostic(ev.Audit.Reason))
+	}
+	return out
 }
