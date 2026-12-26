@@ -460,6 +460,14 @@ function ProjectDesk({
     seq: startDetailRead(),
     order: ++snapshotReadSeq.current,
   }), [startDetailRead])
+  // The standalone ticket detail's own discussion read is the single
+  // approval readback: after an explicit note (or its read-only recheck)
+  // the same read result also updates the shared item facts behind the
+  // conversation view's approval card — no second discussion read.
+  const applyTicketDetailRead = useCallback((project: string, issue: string, item?: Item) => {
+    if (!item) return
+    applyDetail(project, issue, startProjectDetailRead(), item)
+  }, [applyDetail, startProjectDetailRead])
   // Issue-side discussion of the bound conversation, keyed by conversation
   // and issue identity. The key makes stale data from a previously opened
   // conversation invisible during the in-flight discussion fetch: setConv(B)
@@ -1625,6 +1633,7 @@ function ProjectDesk({
           conversationId={ticketDetail.conversationId}
           onClose={() => setTicketDetail(null)}
           onAsk={askWithQuote}
+          onDiscussionRead={(d) => applyTicketDetailRead(ticketDetail.project, ticketDetail.issue, d.item)}
         />
       )}
     </>

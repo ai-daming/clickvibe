@@ -22,7 +22,11 @@ function setupIssueWorkspace(
   getItem: () => Item,
   options: {
     onAction?: (body: Record<string, unknown>) => Response | Promise<Response>
-    onTalk?: () => void
+    onTalk?: (body: Record<string, unknown>) => void
+    // #953: the explicit ticket note posts to the issue branch of talk
+    // (project+issue+request_id, never conversation_id). Returning a
+    // response lets a test settle the write; the default accepts it.
+    onNote?: (body: Record<string, unknown>) => Response | Promise<Response>
   } = {},
 ) {
   const conv = makeConv({ id: 'issue:demo#668', project: 'demo', issue_id: '668' })
@@ -39,8 +43,15 @@ function setupIssueWorkspace(
       return jsonResponse({ project: 'demo', issue, members: [], review: { rounds: [], ready: false } })
     }
     if (path === '/api/conversations/talk') {
-      options.onTalk?.()
-      return jsonResponse({ conversation_id: 'dev-1', reply: '' })
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+      if (typeof body.issue === 'string') {
+        if (options.onNote) return options.onNote(body)
+        return jsonResponse({ ok: true })
+      }
+      // The main input only reaches the conversation's assistant; a
+      // source-less direct entry keeps its synthetic id echoed back.
+      options.onTalk?.(body)
+      return jsonResponse({ conversation_id: conv.id, reply: '' })
     }
     if (path === '/api/actions') {
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>
@@ -194,7 +205,7 @@ describe('#668 Web Console approval evidence', () => {
     expect(screen.queryAllByRole('button', { name: '批准交付' })).toHaveLength(0)
   })
 
-  it('refreshes approval evidence on the issue entry and clears it after approval', async () => {
+  it('refreshes approval evidence from the explicit detail note and clears it after approval', async () => {
     const head = 'feed1234'
     let current = approvalItem(
       {
@@ -208,18 +219,34 @@ describe('#668 Web Console approval evidence', () => {
       head,
     )
     const writes: Record<string, unknown>[] = []
-    const fetchMock = setupIssueWorkspace(() => current, {
-      onAction: (body) => {
-        writes.push(body)
-        current = { ...current, status: 'queue' }
-        return jsonResponse({ ok: true })
+    const notes: Record<string, unknown>[] = []
+    const talks: Record<string, unknown>[] = []
+    const fetchMock = setupIssueWorkspace(
+      () => current,
+      {
+        onNote: (body) => {
+          notes.push(body)
+          return jsonResponse({ ok: true })
+        },
+        onTalk: (body) => {
+          talks.push(body)
+        },
+        onAction: (body) => {
+          writes.push(body)
+          current = { ...current, status: 'queue' }
+          return jsonResponse({ ok: true })
+        },
       },
-    })
+    )
     render(<Workspace focusIssue={{ project: 'demo', issue: '668', nonce: 1 }} />)
 
     const panel = await screen.findByTestId('approval-evidence')
     expect(panel).toHaveTextContent('审批原因：首次审批原因')
     expect(within(panel).getByRole('list', { name: '受保护路径（1 个）' })).toHaveTextContent('AGENTS.md')
+    // The source-less direct entry opens the standalone ticket detail; the
+    // explicit note lives there, the assistant input underneath is not the
+    // ticket's comment channel.
+    await screen.findByTestId('ticket-detail-title')
 
     current = approvalItem(
       {
@@ -237,11 +264,37 @@ describe('#668 Web Console approval evidence', () => {
     )
     const discussionCalls = () =>
       fetchMock.mock.calls.filter(([path]) => String(path).startsWith('/api/issues/discussion')).length
-    const before = discussionCalls()
+
+    // The assistant input never publishes to the ticket (#953: dialogs
+    // always reach the assistant, by the conversation's own id).
     const user = userEvent.setup()
     await user.type(screen.getByLabelText('需求讨论输入框'), '触发审批刷新')
     await user.click(screen.getByRole('button', { name: '发送' }))
-    await vi.waitFor(() => expect(discussionCalls()).toBeGreaterThan(before))
+    await vi.waitFor(() => expect(talks).toHaveLength(1))
+    expect(talks[0]).toMatchObject({ project: 'demo', conversation_id: 'issue:demo#668' })
+    expect(talks[0].issue).toBeUndefined()
+    expect(notes).toHaveLength(0)
+    expect(writes).toHaveLength(0)
+
+    // The real path: an explicit note from the standalone detail writes
+    // only the named material to the ticket (issue branch, its own
+    // request id, never a conversation id) and reads the ticket back.
+    const beforeNote = discussionCalls()
+    await user.type(screen.getByLabelText('留言内容'), '触发审批刷新')
+    await user.click(screen.getByRole('button', { name: '发送留言' }))
+    await vi.waitFor(() => expect(notes).toHaveLength(1))
+    const { request_id: noteRequestId, ...notePayload } = notes[0]
+    expect(noteRequestId).toMatch(/^[A-Za-z0-9_-]+$/)
+    expect(notePayload).toEqual({
+      project: 'demo',
+      issue: '668',
+      text: '触发审批刷新',
+      attachments: [],
+      // #876: the detail pins the current wait identity — approval carries
+      // an explicit empty expectation and the Server verifies it.
+      expected_wait_id: '',
+    })
+    await vi.waitFor(() => expect(discussionCalls()).toBeGreaterThan(beforeNote))
 
     const refreshed = await screen.findByTestId('approval-evidence')
     await vi.waitFor(() => expect(refreshed).toHaveTextContent('审批原因：合并队列重验命中受保护路径'))
