@@ -721,7 +721,9 @@ function ProjectDesk({
     ? issueTarget.issue
     : selectedId && conv
       ? conv.issue_id || null
-      : null
+      : page === 'config' && configReturn && configReturn.project === current
+        ? configReturn.issue
+        : null
   const linkLoading = !issueTarget && !!selectedId && !conv
   // #946: a project-only popstate onto the already-mounted desk must leave
   // the project page, not keep showing the previous issue. The desk owns
@@ -851,6 +853,19 @@ function ProjectDesk({
   // session" — the request stays pending and is retried on the next load.
   useEffect(() => {
     if (!focusIssue || focusIssue.project !== current) return
+    // #847/#946: a refreshed tab whose URL names the same issue the stored
+    // rules-page origin came from stays on the rules page; the focus request
+    // is consumed without switching to the desk. A different URL issue is a
+    // new user intent and still wins over the stored origin.
+    if (
+      page === 'config' &&
+      configReturn &&
+      configReturn.project === focusIssue.project &&
+      configReturn.issue === focusIssue.issue
+    ) {
+      onFocusConsumed?.()
+      return
+    }
     setProjectLocate(null)
     setBodyTabHint(null)
     const match = convs.find((c) => c.project === focusIssue.project && c.issue_id === focusIssue.issue)
@@ -867,7 +882,7 @@ function ProjectDesk({
       setDetails(false)
       onFocusConsumed?.()
     }
-  }, [focusIssue, current, convs, listLoaded, openConv, openIssueDiscussion, onFocusConsumed])
+  }, [focusIssue, current, convs, listLoaded, openConv, openIssueDiscussion, onFocusConsumed, page, configReturn])
 
   useEffect(() => {
     if (!active) return
@@ -1101,7 +1116,11 @@ function ProjectDesk({
     return () => document.removeEventListener('keydown', shortcut)
   }, [active, search, details, closeDetails, teamDialog])
 
-  const desk = page === 'desk' || !!focusIssue
+  // A restored rules page (config) owns the view even while a URL focus
+  // issue is pending: the focus effect above consumes a matching request
+  // without forcing the desk, and a non-matching request is a new user
+  // intent that navigates away from the config page first.
+  const desk = page === 'desk' || (!!focusIssue && page !== 'config')
   const heading = !desk ? pages[page] : issue ? '#' + issue : conv ? '需求讨论' : pages.desk
   const conversationList = { conversations: convs, itemOf, selectedId: desk ? selectedId : null, onSelect: select, modelEnabled }
   const showConversations = listLoaded || convs.length > 0
