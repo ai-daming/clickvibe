@@ -23,6 +23,7 @@ import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionS
 import { itemWaitId } from './chatIssueState'
 import ConversationList, { ConversationHistory, recentConversationLimit } from './ConversationList'
 import StartPage, { type FirstSends } from './StartPage'
+import TicketDetail, { type TicketQuote } from './TicketDetail'
 import { approvalCandidateKey, type ApprovalHost } from './ApproveButton'
 import { useApprovalHost } from './approvalRecovery'
 import TeamDialog from './team/TeamDialog'
@@ -367,6 +368,25 @@ function ProjectDesk({
   const [convs, setConvs] = useState<ConvView[]>([])
   const [items, setItems] = useState<Item[]>([])
   const [itemsOrder, setItemsOrder] = useState(0)
+  // #953: the standalone ticket detail dialog. Keyed by exact project+issue
+  // and optionally the originating conversation; closing it never unmounts
+  // the conversation underneath, so the composer draft and position stay.
+  // It dies with the per-project ProjectDesk remount, so it never crosses
+  // projects.
+  const [ticketDetail, setTicketDetail] = useState<{
+    project: string
+    issue: string
+    conversationId?: string
+  } | null>(null)
+  // #953: one removable record quote waiting for its target conversation —
+  // either the original one (handed to its composer once it accepts quotes)
+  // or a new requirements conversation (StartPage sends it as `record`).
+  // Cleared on any other selection or explicit removal; a project switch
+  // remounts ProjectDesk, so quotes never cross projects.
+  const [pendingQuote, setPendingQuote] = useState<TicketQuote | null>(null)
+  // The conversation the quote is destined for ('' = the next new
+  // requirements conversation). Any other selection drops the quote.
+  const [pendingQuoteFor, setPendingQuoteFor] = useState<string>('')
   const snapshotReadSeq = useRef(0)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [conv, setConv] = useState<ConvView | null>(null)
@@ -816,13 +836,20 @@ function ProjectDesk({
       setDetailError(null)
       setProjectLocate(null)
       setBodyTabHint(null)
+      setTicketDetail(null)
+      // A quote waits for its own destination conversation only; selecting
+      // anything else drops it instead of silently re-attaching it.
+      if (pendingQuoteFor !== id) {
+        setPendingQuote(null)
+        setPendingQuoteFor('')
+      }
       onFocusConsumed?.()
       void openConv(id)
       setPage('desk')
       setDetails(false)
       onNavigate?.()
     },
-    [openConv, onNavigate, onFocusConsumed],
+    [openConv, onNavigate, onFocusConsumed, pendingQuoteFor],
   )
 
   // Project observation keeps issue/member/call locates inside the current
@@ -873,6 +900,7 @@ function ProjectDesk({
     loadingDetail.current = false
     setProjectLocate(null)
     setTeamDialog(null)
+    setTicketDetail(null)
     selectedIdRef.current = null
     displayedIdRef.current = null
     setSelectedId(null)
@@ -898,6 +926,9 @@ function ProjectDesk({
         void refreshList()
         return
       }
+      // A quote aimed at a new conversation binds to the conversation the
+      // server just named, so it survives opening it.
+      setPendingQuoteFor((target) => (target === '' ? turn.conversation_id : target))
       if (selectedIdRef.current) {
         void refreshList()
         return
@@ -1162,6 +1193,26 @@ function ProjectDesk({
     setTeamDialog(null)
     handleLocate(target)
   }
+  // #953: quote a specific record. Back to the original conversation keeps
+  // everything mounted (draft, scroll); the quote waits for the composer's
+  // one-shot chip. Without a source conversation the quote rides into a new
+  // requirements conversation (StartPage sends it as `record`).
+  const askWithQuote = useCallback((quote: TicketQuote, target: 'original' | 'new') => {
+    const origin = ticketDetail
+    setTicketDetail(null)
+    if (target === 'original' && origin?.conversationId && origin.conversationId === selectedIdRef.current) {
+      setPendingQuote(quote)
+      setPendingQuoteFor(origin.conversationId)
+      return
+    }
+    newRequirement()
+    setPendingQuote(quote)
+    setPendingQuoteFor('')
+  }, [ticketDetail, newRequirement])
+  const dropPendingQuote = useCallback(() => {
+    setPendingQuote(null)
+    setPendingQuoteFor('')
+  }, [])
   const openIssueFromTeam = (targetProject: string, targetIssue: string) => {
     setTeamDialog(null)
     if (targetProject === current) openItem(targetProject, targetIssue)
@@ -1370,6 +1421,10 @@ function ProjectDesk({
                   }
                   modelEnabled={modelEnabled}
                   roundTimeoutMs={roundTimeoutMs}
+                  // #953: the quote returned from the ticket detail rides
+                  // into this conversation's composer as a removable chip.
+                  quote={pendingQuote && pendingQuoteFor === conv.id ? pendingQuote : null}
+                  onQuoteRemove={dropPendingQuote}
                   readIntakeSnapshot={readIntakeSnapshot}
                   onLocate={handleLocate}
                   targetBranch={scope.info?.base}
@@ -1423,6 +1478,11 @@ function ProjectDesk({
                   item={selectedTurn}
                   onLocate={handleLocate}
                   team={teamForRail}
+                  onOpenDetail={
+                    conv.project && conv.issue_id
+                      ? () => setTicketDetail({ project: conv.project, issue: conv.issue_id as string, conversationId: conv.id })
+                      : undefined
+                  }
                   {...approval}
                 />
               </div>
@@ -1448,6 +1508,8 @@ function ProjectDesk({
                 roundTimeoutMs={roundTimeoutMs}
                 onCreated={onCreated}
                 firstSends={firstSends}
+                quote={pendingQuote}
+                onQuoteRemove={dropPendingQuote}
               />
             </div>
           )}
@@ -1465,6 +1527,15 @@ function ProjectDesk({
           initialMember={teamDialog.member ?? null}
           onLocate={locateFromTeam}
           onOpenIssue={openIssueFromTeam}
+        />
+      )}
+      {ticketDetail && active && (
+        <TicketDetail
+          project={ticketDetail.project}
+          issue={ticketDetail.issue}
+          conversationId={ticketDetail.conversationId}
+          onClose={() => setTicketDetail(null)}
+          onAsk={askWithQuote}
         />
       )}
     </>
