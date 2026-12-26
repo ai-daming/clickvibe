@@ -162,6 +162,15 @@ func (h *feishuHub) sendActions(ctx context.Context, root, key string, item prot
 	} else {
 		h.saveActionCard(conv.ID, id, key)
 		h.finishAttempt(att, f)
+		// #954 shared fsRef ledger: the card's echoed message id joins the
+		// topic's reference scope, so a later message can quote this exact
+		// card. Fact names the precise location the card showed (a bounded
+		// wait identity when one was bound, otherwise the status label).
+		fact := "status:" + item.Status
+		if w := waitID(item); w != "" {
+			fact = "wait:" + w
+		}
+		h.recordCardFSRef(conv.ID, item.Project, item.Issue.ID, id, fact)
 	}
 	if err != nil && marked && !fsOutcomeUnknown(err) {
 		// Definite non-send: the message never left the process, so restore
@@ -171,6 +180,27 @@ func (h *feishuHub) sendActions(ctx context.Context, root, key string, item prot
 		h.rollbackAttentionSnapshot(conv.ID, rolled)
 	}
 	return err == nil, err
+}
+
+// recordCardFSRef appends one sent card to the shared fsRef ledger with
+// the bound conversation's exact scope (bot, project, chat, topic root,
+// proposer identity). Best effort: a ledger failure never fails the card
+// send — the card itself is already delivered and audited; the skip stays
+// in the bounded log. Safe on a vanished conversation.
+func (h *feishuHub) recordCardFSRef(convID, project, issue, msgID, fact string) {
+	h.eng.mu.Lock()
+	var job fsJob
+	if c := h.eng.st.st.Convs[convID]; c != nil {
+		job = fsJob{AppID: c.Bot, Project: project, Chat: c.Chat, Root: c.Root,
+			User: c.User, Who: c.User, Kind: fsChatGrp}
+	}
+	h.eng.mu.Unlock()
+	if job.Chat == "" {
+		return
+	}
+	if err := h.recordFSRef(fsCardRef(job, msgID, issue, fact)); err != nil {
+		h.logf("intake: feishu 卡片引用未记账: %s", errMessage(err, h.secrets))
+	}
 }
 
 // saveActionCard records the just-echoed action-card message id on the
