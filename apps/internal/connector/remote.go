@@ -51,7 +51,7 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 		// event: journal it durably (provenance, stable id, token invalidation)
 		// before reconciling, so it is never silently lost. The resume reuses
 		// c.Pending's own request id, so this never starts a second create.
-		id, err := e.journalPendingFollowupLocked(ctx, c, text, files)
+		id, err := e.journalPendingFollowupLocked(ctx, c, text, files, rec)
 		if err != nil {
 			return Turn{}, err
 		}
@@ -135,8 +135,11 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 // one accepted user event with the same durable facts as a queued message
 // (stable id, token invalidation, reactivation). It is the shared write
 // path for messages that must survive even when no round can run (#952:
-// 讨论服务停用时保留输入). Entered and returned with e.mu held.
-func (e *Engine) journalAcceptedEventLocked(ctx context.Context, c *conversation, text string, files []Attachment) (string, error) {
+// 讨论服务停用时保留输入). rec carries the validated ticket-record identity
+// (#953) so the journalled line keeps quoting the same record after a
+// restart; existing callers without a record pass nil. Entered and returned
+// with e.mu held.
+func (e *Engine) journalAcceptedEventLocked(ctx context.Context, c *conversation, text string, files []Attachment, rec *protocol.TicketRecordRef) (string, error) {
 	if err := e.registerMaterialsLocked(c.ID, files); err != nil {
 		return "", err
 	}
@@ -152,7 +155,7 @@ func (e *Engine) journalAcceptedEventLocked(ctx context.Context, c *conversation
 	for _, a := range files {
 		e.enqueueAttachmentFactLocked(c, a, now)
 	}
-	e.appendMessageLocked(c, message{At: now, Role: "user", RequestID: id, Text: text, Attachments: files})
+	e.appendMessageLocked(c, message{At: now, Role: "user", RequestID: id, Text: text, Attachments: files, Record: rec})
 	trimMessages(c)
 	if err := e.saveLocked(); err != nil {
 		return "", err
@@ -162,9 +165,10 @@ func (e *Engine) journalAcceptedEventLocked(ctx context.Context, c *conversation
 
 // journalPendingFollowupLocked persists one message that arrived while an
 // uncertain create (c.Pending) is outstanding, with the same durable facts as
-// a queued message: materials, stable id, cleared Start token. It never
-// touches c.Pending or its request id. Entered and returned with e.mu held.
-func (e *Engine) journalPendingFollowupLocked(ctx context.Context, c *conversation, text string, files []Attachment) (string, error) {
+// a queued message: materials, stable id, cleared Start token, and the
+// validated record identity (#953). It never touches c.Pending or its
+// request id. Entered and returned with e.mu held.
+func (e *Engine) journalPendingFollowupLocked(ctx context.Context, c *conversation, text string, files []Attachment, rec *protocol.TicketRecordRef) (string, error) {
 	if err := e.registerMaterialsLocked(c.ID, files); err != nil {
 		return "", err
 	}
@@ -180,7 +184,7 @@ func (e *Engine) journalPendingFollowupLocked(ctx context.Context, c *conversati
 	for _, a := range files {
 		e.enqueueAttachmentFactLocked(c, a, now)
 	}
-	e.appendMessageLocked(c, message{At: now, Role: "user", RequestID: id, Text: text, Attachments: files})
+	e.appendMessageLocked(c, message{At: now, Role: "user", RequestID: id, Text: text, Attachments: files, Record: rec})
 	trimMessages(c)
 	if err := e.saveLocked(); err != nil {
 		return "", err
@@ -230,7 +234,7 @@ func (e *Engine) queueDuringRoundLocked(ctx context.Context, c *conversation, te
 	if e.cfg.Intake.URL == "" {
 		// 讨论服务停用时保留输入（仅已切换渠道，#952），再如实报告。
 		if e.discussionEnabled(c.Kind) {
-			if _, err := e.journalAcceptedEventLocked(ctx, c, text, files); err != nil {
+			if _, err := e.journalAcceptedEventLocked(ctx, c, text, files, rec); err != nil {
 				return "", err
 			}
 		}
@@ -311,7 +315,7 @@ func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text str
 		// 排队时落过盘的消息（id 非空）不再重复追加。
 		if e.discussionEnabled(c.Kind) {
 			if id == "" {
-				if _, err := e.journalAcceptedEventLocked(ctx, c, text, files); err != nil {
+				if _, err := e.journalAcceptedEventLocked(ctx, c, text, files, rec); err != nil {
 					return Turn{}, err
 				}
 			}
