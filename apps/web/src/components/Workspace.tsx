@@ -24,6 +24,7 @@ import { itemWaitId } from './chatIssueState'
 import ConversationList, { ConversationHistory, recentConversationLimit } from './ConversationList'
 import StartPage, { type FirstSends } from './StartPage'
 import TicketDetail, { type TicketQuote } from './TicketDetail'
+import ConversationTodos from './team/ConversationTodos'
 import { approvalCandidateKey, type ApprovalHost } from './ApproveButton'
 import { useApprovalHost } from './approvalRecovery'
 import TeamDialog from './team/TeamDialog'
@@ -1274,7 +1275,14 @@ function ProjectDesk({
     onSelect: select,
     modelEnabled,
     itemFor,
-    onOpenGroup: (c: ConvView, issue: string) => openItem(c.project, issue),
+    onOpenGroup: (c: ConvView, issue: string) => {
+      // #953: a work-start group goes straight to that ticket's standalone
+      // detail — including a second linked ticket that no longer routes
+      // through the legacy issue page — while the conversation stays
+      // mounted underneath (closing the detail keeps draft and position).
+      if (selectedIdRef.current !== c.id) select(c.id)
+      setTicketDetail({ project: c.project, issue, conversationId: c.id })
+    },
   }
   const showConversations = listLoaded || convs.length > 0
   return (
@@ -1485,6 +1493,17 @@ function ProjectDesk({
                   }
                   {...approval}
                 />
+                <div className="px-4 pb-3">
+                  <ConversationTodos
+                    key={selectedId}
+                    conv={conv}
+                    itemFor={itemFor}
+                    onConflict={(message: string) => {
+                      if (selectedIdRef.current === selectedId) setDeskNotice(message)
+                    }}
+                    onRefresh={() => refreshSelected(selectedId ?? undefined)}
+                  />
+                </div>
               </div>
             </div>
           ) : error ? (

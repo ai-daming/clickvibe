@@ -220,10 +220,11 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
 
   const send = async () => {
     if (composerDisabled || sending.current || optionSending.current) return
-    // A pending explicit answer keeps the shortcut on its reconciliation:
-    // the primary action is the original reply request until the user
-    // resets it, never a fresh plain send beside it (#950).
-    if (retryReply) return sendAnswer()
+    // #953: the main input only ever reaches the conversation's assistant.
+    // A pending unresolved answer keeps its own explicit reconciliation
+    // entry (the banner's 「核对原答复」 button); a send whose text happens
+    // to coincide with that answer is still an ordinary follow-up and
+    // never turns into a reply — its attachments stay on the talk path.
     setError(null)
     for (let i = 0; i < rows.length; i++) {
       if (!!rows[i].name !== !!rows[i].ref) {
@@ -531,20 +532,30 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             )}
           </div>
         )}
-        {retryReply && !busy && (
-          <div className="flex items-center justify-between rounded-xl bg-accentSoft px-3 py-2 text-sm" role="status" data-testid="intent-pending">
-            <span>结果未确认，重试将核对原答复操作（原请求 ID、原等待身份）。</span>
-            <button
-              type="button"
-              data-testid="intent-reset"
-              onClick={() => {
-                setIntent(null)
-                setError(null)
-              }}
-              className="ml-3 shrink-0 rounded-md border border-line px-2 py-0.5 text-xs text-ink hover:bg-surface"
-            >
-              改为新消息
-            </button>
+        {intent && !busy && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-accentSoft px-3 py-2 text-sm" role="status" data-testid="intent-pending">
+            <span className="min-w-0 break-words">答复「{intent.text}」结果未确认。重试将核对原答复操作（原请求 ID、原等待身份）；普通发送不受影响，仍进入原会话。</span>
+            <span className="ml-auto flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                data-testid="intent-retry"
+                onClick={() => void sendAnswer()}
+                className="rounded-md border border-line px-2 py-0.5 text-xs text-ink hover:bg-surface"
+              >
+                核对原答复
+              </button>
+              <button
+                type="button"
+                data-testid="intent-reset"
+                onClick={() => {
+                  setIntent(null)
+                  setError(null)
+                }}
+                className="rounded-md border border-line px-2 py-0.5 text-xs text-ink hover:bg-surface"
+              >
+                改为新消息
+              </button>
+            </span>
           </div>
         )}
         {error && (
@@ -666,10 +677,10 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             className="rounded-lg bg-accent px-4 py-1.5 text-sm font-medium text-white hover:opacity-90 disabled:opacity-50"
           >
             {busy
-              ? (retryReply ? '核对答复…' : '发送中…')
+              ? '发送中…'
               : intake.pending?.state === 'writing' && intake.pending.operation.kind === 'talk'
                 ? '发送中…'
-                : retryReply ? '核对原答复' : '发送'}
+                : '发送'}
           </button>
         </div>
       </div>
