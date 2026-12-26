@@ -1365,6 +1365,7 @@ function ProjectDesk({
                       ? { tab: 'body', nonce: bodyTabHint.nonce }
                       : null
                   }
+                  onOpenIssue={openItem}
                   {...approval}
                 />
               </section>
