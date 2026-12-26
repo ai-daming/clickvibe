@@ -51,6 +51,12 @@ interface WorkspaceProps {
   onLocate?: (target: OpsLocateTarget) => void
   /** Issue #841: open another project's issue from the shared team dialog. */
   onOpenIssue?: (project: string, issue: string) => void
+  /** Issue #946: initial project named by a shared /?project=X link. */
+  initialProject?: string
+  /** Issue #946: one-shot project-only deep-link request (popstate). */
+  deepLink?: { project: string; nonce: number }
+  /** Issue #946: report the settled project+issue selection for the address bar. */
+  onWorkbenchLink?: (sel: { project: string; issue: string | null }) => void
 }
 
 function discussionConvId(project: string, issue: string): string {
@@ -105,7 +111,7 @@ function writeConfigReturn(value: { project: string; issue: string } | null) {
 }
 
 export default function Workspace(props: WorkspaceProps) {
-  const state = useProjectScope(props.focusIssue)
+  const state = useProjectScope(props.focusIssue, props.initialProject)
   // Approval recovery (request identity, failed-readback lock and in-flight
   // state) outlives the per-project ProjectDesk remount, keyed by candidate.
   const approvalHost = useApprovalHost()
@@ -122,6 +128,19 @@ export default function Workspace(props: WorkspaceProps) {
   const startDetailRead = useCallback(() => ++detailReadSeq.current, [])
   const detailReadStarted = useCallback(() => detailReadSeq.current, [])
   const [recent, setRecent] = useState(() => new Map<string, string[]>())
+  // #946: a project-only popstate target selects that project exactly once.
+  // The applied nonce is remembered so later project switches by the user
+  // are never overridden by the stale request.
+  const appliedDeepLink = useRef(0)
+  useEffect(() => {
+    const link = props.deepLink
+    if (!link || !link.project || link.nonce <= appliedDeepLink.current) return
+    appliedDeepLink.current = link.nonce
+    if (props.focusIssue?.project) return
+    if (!state.projects.length || !state.projects.includes(link.project)) return
+    if (state.project !== link.project) state.select(link.project)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.deepLink, props.focusIssue?.project, state.projects, state.project])
   // #847: the project rules page remembers the approval card it was opened
   // from, so 返回工单 leads back to the exact issue across the project switch
   // and across a refresh of the same tab. The stored origin is cleared on
@@ -198,6 +217,7 @@ export default function Workspace(props: WorkspaceProps) {
       approvalHost={approvalHost}
       configReturn={configReturn}
       onClearConfigReturn={() => setConfigReturn(null)}
+      onWorkbenchLink={props.onWorkbenchLink}
       onOpenProjectRules={openProjectRules}
       {...props}
     />
@@ -225,6 +245,7 @@ function ProjectDesk({
   configReturn,
   onClearConfigReturn,
   onOpenProjectRules,
+  onWorkbenchLink,
 }: WorkspaceProps & {
   scope: ProjectScope
   page: Page
@@ -239,6 +260,7 @@ function ProjectDesk({
   configReturn: { project: string; issue: string } | null
   onClearConfigReturn: () => void
   onOpenProjectRules: (project: string, issue: string) => void
+  onWorkbenchLink?: (sel: { project: string; issue: string | null }) => void
 }) {
   const { project: current, directory } = scope
   const modelEnabled = directory?.model_enabled !== false
@@ -682,6 +704,27 @@ function ProjectDesk({
     },
     [beginSelection, startProjectDetailRead, applyDetail, noteDetailFailure],
   )
+
+  // Issue #946: mirror the settled selection into the address bar. The
+  // reported issue is the one the user is actually looking at: the direct
+  // issue target, or the bound issue of the displayed conversation. An
+  // in-flight detail read (selection made, snapshot not yet shown) waits —
+  // it must not publish a project-only address for a link about to name an
+  // issue. A failed or restricted read still reports the requested target:
+  // the link keeps naming the exact resource the user cannot open, and the
+  // visible error explains why. A pending focusIssue (shared project+issue
+  // link, ops jump) owns the next address; syncing before it resolves would
+  // briefly overwrite the target with a project-only one.
+  const linkIssue = issueTarget
+    ? issueTarget.issue
+    : selectedId && conv
+      ? conv.issue_id || null
+      : null
+  const linkLoading = !issueTarget && !!selectedId && !conv
+  useEffect(() => {
+    if (focusIssue || linkLoading) return
+    onWorkbenchLink?.({ project: current, issue: linkIssue })
+  }, [focusIssue, linkLoading, linkIssue, current, onWorkbenchLink])
 
   const select = useCallback(
     (id: string) => {

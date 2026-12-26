@@ -74,11 +74,13 @@ function isProjectStatus(v: unknown): v is ProjectStatusView {
   return typeof name === 'string' && name.trim() !== ''
 }
 
-export function useProjectScope(focus?: FocusIssue | null) {
+export function useProjectScope(focus?: FocusIssue | null, initialProject?: string) {
   const [directory, setDirectory] = useState<ProjectsResponse>()
   const [info, setInfo] = useState<ProjectStatusView[]>([])
   const [read, setRead] = useState<ProjectReadState>(INITIAL_PROJECT_READ)
-  const [selection, setSelection] = useState(loadLastProject)
+  // #946: a shared /?project=X link names the initial project; without one
+  // the last visited project (or the first known) stays the landing.
+  const [selection, setSelection] = useState(() => initialProject || loadLastProject())
   const [error, setError] = useState('')
   const [attempt, retry] = useState(0)
   useEffect(() => {

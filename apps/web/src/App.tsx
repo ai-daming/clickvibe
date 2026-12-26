@@ -18,9 +18,66 @@ import Workspace from './components/Workspace'
 // onEntryConsumed, mirroring focusIssue): after leaving the ops half the
 // stale entry is gone, so a manual re-entry cannot replay an old target
 // or re-fire its query — only a fresh locate (new nonce) ever re-fires.
+
+// Issue #946: the workbench address carries the selected project and the
+// displayed issue as same-domain query parameters on the existing root
+// path (/?project=X, /?project=X&issue=Y). A shared link opens that exact
+// resource, a refresh re-lands on it, and back/forward follow the browser
+// history. The shell owns the address bar: the workspace reports its
+// settled selection (project + displayed issue, or no issue for the desk
+// landing and unbound conversations) and the shell rewrites the query with
+// history.pushState; a popstate is read back into focusIssue (project+
+// issue) or the workspace project selection (project only). Transient UI
+// state (sidebar collapse, drawer, ops area, project observation pages)
+// never enters the URL, so it neither pollutes shared links nor history.
+export interface WorkbenchLinkSelection {
+  project: string
+  issue: string | null
+}
+
+function readWorkbenchLink(): WorkbenchLinkSelection {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    const project = (params.get('project') ?? '').trim()
+    const issue = (params.get('issue') ?? '').trim()
+    return { project, issue: issue || null }
+  } catch {
+    return { project: '', issue: null }
+  }
+}
+
+function workbenchLinkQuery(sel: WorkbenchLinkSelection): string {
+  if (!sel.project) return ''
+  const params = new URLSearchParams({ project: sel.project })
+  if (sel.issue) params.set('issue', sel.issue)
+  return `?${params.toString()}`
+}
+
 export default function App() {
   const [view, setView] = useState<View>('workspace')
-  const [focusIssue, setFocusIssue] = useState<FocusIssue | null>(null)
+  // A shared project+issue link is the initial focus request; the existing
+  // focus contract (useProjectScope requested project + ProjectDesk focus
+  // effect) resolves it once the project list and conversations load. A
+  // failed or restricted target surfaces through that contract's own
+  // diagnosable errors — the link itself is never silently rewritten to
+  // another project or issue.
+  const [focusIssue, setFocusIssue] = useState<FocusIssue | null>(() => {
+    const link = readWorkbenchLink()
+    return link.project && link.issue ? { project: link.project, issue: link.issue, nonce: 1 } : null
+  })
+  // Project-only deep links (initial load or popstate) select the project
+  // without naming an issue. The nonce makes each popstate a one-shot
+  // request: the workspace applies it once and later project changes by the
+  // user are never fought over.
+  const [deepLink, setDeepLink] = useState<{ project: string; nonce: number }>(() => {
+    const link = readWorkbenchLink()
+    return link.issue || !link.project ? { project: '', nonce: 0 } : { project: link.project, nonce: 1 }
+  })
+  // The address state the workbench selection last matched. It starts at
+  // the loaded URL so a shared link is recognised instead of being pushed
+  // twice; the sync only ever writes when the settled selection differs.
+  const linkSync = useRef(workbenchLinkQuery(readWorkbenchLink()))
+  const initialProject = useRef(readWorkbenchLink().project).current
   const [collapsed, setCollapsed] = useState(false)
   const [drawer, setDrawer] = useState(false)
   const [systemScope, setSystemScope] = useState({ project: '', page: 'overview' as OpsSubview })
@@ -62,8 +119,39 @@ export default function App() {
 
   const openIssue = useCallback((project: string, issue: string) => {
     setFocusIssue({ project, issue, nonce: ++focusNonce.current })
+    setDeepLink((current) => (current.project ? { project: '', nonce: current.nonce + 1 } : current))
     setView('workspace')
   }, [])
+
+  // The workspace's settled selection is mirrored into the address bar. A
+  // selection that matches the known address state (including a just-popped
+  // one) writes nothing; a real navigation pushes a new history entry so
+  // back/forward can revisit previous projects and issues.
+  const onWorkbenchLink = useCallback((sel: WorkbenchLinkSelection) => {
+    const query = workbenchLinkQuery(sel)
+    if (query === linkSync.current) return
+    linkSync.current = query
+    window.history.pushState({}, '', query || window.location.pathname)
+  }, [])
+
+  // Back/forward: the popped address names the target again. A project+
+  // issue link reuses the ops jump contract; a project-only link selects
+  // the project through the workspace. The ops area keeps its own state —
+  // a workbench link always returns to the workbench view.
+  useEffect(() => {
+    const onPop = () => {
+      const link = readWorkbenchLink()
+      linkSync.current = workbenchLinkQuery(link)
+      if (link.project && link.issue) openIssue(link.project, link.issue)
+      else {
+        setFocusIssue(null)
+        setDeepLink((current) => ({ project: link.project, nonce: current.nonce + 1 }))
+        setView('workspace')
+      }
+    }
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [openIssue])
 
   const openSystemIssue = useCallback((project: string, issue: string) => {
     setFromSystem(true)
@@ -140,6 +228,9 @@ export default function App() {
       <div hidden={system} className={system ? undefined : 'contents'}>
         <Workspace
           focusIssue={focusIssue}
+          initialProject={initialProject}
+          deepLink={deepLink}
+          onWorkbenchLink={onWorkbenchLink}
           onFocusConsumed={focusConsumed}
           onLocate={onLocate}
           onOpenIssue={openIssue}
