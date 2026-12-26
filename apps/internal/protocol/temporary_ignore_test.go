@@ -45,6 +45,39 @@ func TestTemporaryIgnoreIsOptionalCapability(t *testing.T) {
 	}
 }
 
+type temporaryIgnoreProofFake struct {
+	fakeHost
+}
+
+func (temporaryIgnoreProofFake) CreateWithTemporaryIgnoreProof(context.Context, string, string, string) (Issue, string, error) {
+	return Issue{}, "", nil
+}
+
+func (temporaryIgnoreProofFake) RemoveTemporaryIgnoreWithProof(context.Context, string, string, string) (Issue, error) {
+	return Issue{}, nil
+}
+
+// TestTemporaryIgnoreProofIsOptionalCapability checks that a Host and a
+// TemporaryIgnoreHost-only host do not satisfy TemporaryIgnoreProofHost,
+// and that the capability probe returns the narrowed interface only when
+// the two proof methods are present.
+func TestTemporaryIgnoreProofIsOptionalCapability(t *testing.T) {
+	if _, ok := TemporaryIgnoreProof(hostOnlyFake{}); ok {
+		t.Fatal("Host-only host must not satisfy TemporaryIgnoreProofHost")
+	}
+	if _, ok := TemporaryIgnoreProof(temporaryIgnoreFake{}); ok {
+		t.Fatal("TemporaryIgnoreHost-only host must not satisfy TemporaryIgnoreProofHost")
+	}
+	capable := temporaryIgnoreProofFake{}
+	got, ok := TemporaryIgnoreProof(capable)
+	if !ok {
+		t.Fatal("TemporaryIgnoreProofHost host not detected")
+	}
+	if got != Host(capable) {
+		t.Fatal("TemporaryIgnoreProof must return the same host value")
+	}
+}
+
 // fakeHost is the minimal Host stand-in shared by the fakes above. It only
 // asserts that the embedded Host contract stays satisfiable by a small
 // type; methods are intentionally empty.

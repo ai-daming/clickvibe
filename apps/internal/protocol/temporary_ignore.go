@@ -71,6 +71,48 @@ func TemporaryIgnore(h Host) (TemporaryIgnoreHost, bool) {
 	return t, ok
 }
 
+// TemporaryIgnoreProofHost is an optional host capability running parallel
+// to TemporaryIgnoreHost: the same temporary-ignore create and removal,
+// but each call carries an opaque proof credential so the backend can
+// verify, from facts it obtained itself, that the caller of the removal is
+// the one that performed the protected create. No host, Server, receipt or
+// downstream logic is implemented here — this is the shared interface
+// skeleton only.
+//
+// The proof returned by CreateWithTemporaryIgnoreProof is the bounded,
+// opaque credential this host obtained from the original create response.
+// The Server persists it with the same request and issue receipt; it is
+// used only to verify a later removal by the same host. It must never be
+// reconstructed or substituted from an ordinary read-back, a marker search,
+// or a lost write response: none of those carry the credential.
+type TemporaryIgnoreProofHost interface {
+	Host
+	// CreateWithTemporaryIgnoreProof behaves like CreateWithTemporaryIgnore
+	// (same-write label attach, fresh readback, fail-closed) and additionally
+	// returns the bounded opaque proof credential minted from the original
+	// create response. If the create fails or the readback lacks
+	// TemporaryIgnoreLabel, the proof value is unspecified and must not be
+	// used.
+	CreateWithTemporaryIgnoreProof(ctx context.Context, title, body, requestID string) (Issue, string, error)
+	// RemoveTemporaryIgnoreWithProof behaves like RemoveTemporaryIgnore
+	// (request-marker verification, only-this-label removal, fresh readback,
+	// fail-closed on unverifiable ownership) and additionally requires proof
+	// — the exact credential this host returned from the original
+	// CreateWithTemporaryIgnoreProof for the same issue and request. A proof
+	// that does not verify, or a credential that cannot be obtained from
+	// stored facts, fails closed with zero writes: the label stays and the
+	// error says why.
+	RemoveTemporaryIgnoreWithProof(ctx context.Context, issueID, requestID, proof string) (Issue, error)
+}
+
+// TemporaryIgnoreProof reports whether h offers the proof-carrying variant
+// of the temporary-ignore capability, and returns it as such. ok is false
+// for hosts implementing only TemporaryIgnoreHost or only Host.
+func TemporaryIgnoreProof(h Host) (TemporaryIgnoreProofHost, bool) {
+	t, ok := h.(TemporaryIgnoreProofHost)
+	return t, ok
+}
+
 // RequestMarkerVerifier is an optional host capability that judges one
 // freshly read issue against the backend's own request-marker convention
 // without any search: GitHub hides the marker in the issue body, the
