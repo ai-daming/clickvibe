@@ -115,7 +115,7 @@ func (t *team) visitIdleBoard(before time.Time) {
 	var pick *member
 	for _, m := range t.members {
 		if m.idleSince.IsZero() || m.idleSince.After(before) || m.stopped || t.busy[m.id] ||
-			m.prog != nil || hasDirectInput(t.inbox[m.id]) || pick != nil && !m.idleSince.Before(pick.idleSince) {
+			m.prog != nil || hasDirectInput(t.inbox[m.id], m.id) || pick != nil && !m.idleSince.Before(pick.idleSince) {
 			continue
 		}
 		pick = m

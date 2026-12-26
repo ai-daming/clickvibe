@@ -1,6 +1,7 @@
 package team
 
 import (
+	"slices"
 	"strings"
 	"time"
 )
@@ -40,13 +41,27 @@ func (mb *sessionMailbox) ping() {
 	}
 }
 
-// renderInbox is the shared body format for claimed message batches.
+// renderInbox is the shared body format for claimed message batches. A
+// group post carries a visible group marker and its explicit @s.
 func renderInbox(msgs []msg) string {
 	lines := make([]string, 0, len(msgs))
 	for _, v := range msgs {
-		lines = append(lines, v.From+" — "+v.Text)
+		lines = append(lines, v.From+groupLabel(v)+" — "+v.Text)
 	}
 	return strings.Join(lines, "\n")
+}
+
+// groupLabel marks a group post in inbox and prompt rendering; private
+// messages get no marker.
+func groupLabel(v msg) string {
+	if !v.Group {
+		return ""
+	}
+	s := " [group all"
+	if len(v.Mentions) > 0 {
+		s += " @" + strings.Join(v.Mentions, " @")
+	}
+	return s + "]"
 }
 
 // takeInput atomically claims the member's currently pending inbox as this
@@ -69,13 +84,18 @@ func (s *toolSession) takeNativeInput() (uint64, string) {
 	return s.claimInput(true)
 }
 
-// hasDirectInput reports whether at least one message is direct input
-// (not a system notification) in delivery order.
-func hasDirectInput(msgs []msg) bool {
+// hasDirectInput reports whether at least one message in delivery order is
+// direct input for member id (not a system notification, and a group post
+// only when it explicitly at-marks id).
+func hasDirectInput(msgs []msg, id string) bool {
 	for _, v := range msgs {
-		if v.From != "system" {
-			return true
+		if v.From == "system" {
+			continue
 		}
+		if v.Group && !slices.Contains(v.Mentions, id) {
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -94,7 +114,7 @@ func (s *toolSession) claimInput(native bool) (uint64, string) {
 	// Discussion turns can read only the prefix before a formal follow-up.
 	// Test that prefix, not any held messages, before waking a native CLI.
 	fresh := t.drainLocked(m.id)
-	if len(fresh) == 0 || native && !hasDirectInput(fresh) {
+	if len(fresh) == 0 || native && !hasDirectInput(fresh, m.id) {
 		if len(fresh) > 0 {
 			t.inbox[m.id] = append(fresh, t.inbox[m.id]...)
 		}
@@ -126,12 +146,14 @@ func (s *toolSession) confirmInput(id uint64) []msg {
 	seen := mb.pending
 	mb.read = append(mb.read, seen...)
 	mb.pending = nil
-	if hasDirectInput(t.inbox[m.id]) {
+	if hasDirectInput(t.inbox[m.id], m.id) {
 		mb.ping()
 	}
 	t.mu.Unlock()
 	for _, v := range seen {
-		if v.From != "system" {
+		// A group post records its single delivery event at send and carries
+		// no per-recipient received record; private chat keeps its receipt log.
+		if v.From != "system" && !v.Group {
 			_ = t.logf(s.ctx, m.id, m.role, "received", v.From, v.Text)
 		}
 	}
@@ -140,15 +162,19 @@ func (s *toolSession) confirmInput(id uint64) []msg {
 }
 
 // emitReceivedEvidence closes one received message evidence record per
-// message that actually entered the model's context: each gets its own
-// sequence, duplicate texts stay individually pairable with their send, and
-// only a confirmed claim reaches here.
+// private message that actually entered the model's context: each gets its
+// own sequence, duplicate texts stay individually pairable with their send,
+// and only a confirmed claim reaches here. A group post already owns its one
+// team-wide delivery record at send, so recipient confirmation adds none.
 func (s *toolSession) emitReceivedEvidence(msgs []msg) {
 	t, m := s.team, s.me
 	if t == nil || m == nil {
 		return
 	}
 	for _, v := range msgs {
+		if v.Group {
+			continue
+		}
 		text, _ := t.evidenceBody(v.Text)
 		now := time.Now()
 		t.emitEvidence(m, EvidenceRecord{Ident: t.evidenceIdent(EvidenceMessage, m),
