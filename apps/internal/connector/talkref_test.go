@@ -340,3 +340,83 @@ func TestTalkNotePathDistinguishesStaleFromUnknown(t *testing.T) {
 }
 
 func wsp(s string) *string { return &s }
+
+// prepareRecord settles the conversation identity before any ticket
+// reference is read (#953): an unknown, foreign-owner or foreign-project
+// conversation is refused with the talk path's own wording, so a request
+// that cannot continue never reads the desk — proven by an unknown ticket
+// reference that must surface the identity failure, not the ticket 404.
+func TestTalkRecordRefusesForeignConversationBeforeDeskRead(t *testing.T) {
+	desk := newMockDesk()
+	desk.addItem("demo", protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "12"}, Status: "available"})
+	e, _ := stubStreamEngine(t, desk, talkRefStream(t), "")
+	first, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", Text: "需求"})
+	if err != nil {
+		t.Fatalf("seed talk: %v", err)
+	}
+	// An unknown ticket reference would 404 on the desk; the identity
+	// failure must win instead, proving the desk was never consulted.
+	unknownTicket := protocol.TicketRecordRef{IssueID: "999", CommentID: "demo/999/1"}
+	t.Run("unknown conversation id", func(t *testing.T) {
+		_, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", ConversationID: "nope", Text: "问", Record: &unknownTicket})
+		if got := phaseStatus(t, err); got != 403 || !strings.Contains(err.Error(), "会话不存在") || strings.Contains(err.Error(), "#999") {
+			t.Fatalf("unknown conversation: status %d err %v", got, err)
+		}
+	})
+	t.Run("foreign owner", func(t *testing.T) {
+		_, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "bob", ConversationID: first.ConversationID, Text: "问", Record: &unknownTicket})
+		if got := phaseStatus(t, err); got != 403 || !strings.Contains(err.Error(), "会话不存在") || strings.Contains(err.Error(), "#999") {
+			t.Fatalf("foreign owner: status %d err %v", got, err)
+		}
+	})
+	t.Run("foreign project", func(t *testing.T) {
+		_, err := e.Talk(context.Background(), TalkInput{Project: "demo2", User: "alice", ConversationID: first.ConversationID, Text: "问", Record: &unknownTicket})
+		if got := phaseStatus(t, err); got != 403 || !strings.Contains(err.Error(), "其他项目") || strings.Contains(err.Error(), "#999") {
+			t.Fatalf("foreign project: status %d err %v", got, err)
+		}
+	})
+	// Nothing was written and no conversation captured the foreign round.
+	if len(desk.comments) != 0 {
+		t.Fatalf("refused rounds must not write the desk: %+v", desk.comments)
+	}
+	e.mu.Lock()
+	for _, conv := range e.st.st.Convs {
+		if conv.hasIssue("999") {
+			e.mu.Unlock()
+			t.Fatalf("refused record must not link ticket 999")
+		}
+	}
+	e.mu.Unlock()
+}
+
+// The todo locator resolves through the desk's open items: the matched
+// item must belong to the already validated issue, so a todo_id naming
+// another ticket is never quoted as this ticket's record (#953).
+func TestTalkRecordTodoMustMatchReferencedIssue(t *testing.T) {
+	desk := newMockDesk()
+	desk.addItem("demo", protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "12"}, Status: "available", Detail: "工单 12 的待办"})
+	desk.addItem("demo", protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "99"}, Status: "blocked", Detail: "工单 99 的待办"})
+	e, _ := stubStreamEngine(t, desk, talkRefStream(t), "")
+	mismatch := protocol.TicketRecordRef{IssueID: "12", TodoID: "99"}
+	_, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", Text: "问", Record: &mismatch})
+	if got := phaseStatus(t, err); got != 404 || !strings.Contains(err.Error(), "同一事项") || strings.Contains(err.Error(), "工单 99 的待办") {
+		t.Fatalf("todo from another ticket: status %d err %v", got, err)
+	}
+	// The same ticket's own todo still quotes normally.
+	own := protocol.TicketRecordRef{IssueID: "12", TodoID: "12"}
+	turn, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", Text: "问", Record: &own})
+	if err != nil {
+		t.Fatalf("own todo record: %v", err)
+	}
+	e.mu.Lock()
+	var user message
+	for _, m := range e.st.st.Convs[turn.ConversationID].Messages {
+		if m.Role == "user" {
+			user = m
+		}
+	}
+	e.mu.Unlock()
+	if !strings.Contains(user.Text, "工单 12 的待办") {
+		t.Fatalf("own todo quote missing: %q", user.Text)
+	}
+}
