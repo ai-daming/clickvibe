@@ -16,6 +16,15 @@ export interface WorkGroup {
   todos: string[]
 }
 
+// The conversation's server-verified associated issues (#952), falling back
+// to the legacy single issue_id. The single authoritative source for
+// project+issue addressing across the work groups, the todos rail and the
+// direct/legacy ticket entries — the client never infers an association.
+export function associatedIssues(conv: ConvView): string[] {
+  if (conv.issues && conv.issues.length > 0) return conv.issues.map((linked) => linked.id)
+  return conv.issue_id ? [conv.issue_id] : []
+}
+
 // The status wording of one group: the desk item is authoritative when the
 // conversation's associations reach beyond the snapshot's own issue_id, so
 // groups of other tickets never read as the conversation's own phase.
@@ -29,11 +38,7 @@ export function workGroups(
   conv: ConvView,
   itemFor: (project: string, issue: string) => Item | undefined,
 ): WorkGroup[] {
-  const refs: ConversationIssue[] = conv.issues?.length
-    ? conv.issues
-    : conv.issue_id
-      ? [{ id: conv.issue_id }]
-      : []
+  const refs: ConversationIssue[] = associatedIssues(conv).map((id) => ({ id }))
   // The legacy first issue always leads; verified associations beyond it
   // follow in the order the server recorded them.
   const ordered = conv.issue_id && !refs.some((r) => r.id === conv.issue_id)

@@ -21,6 +21,7 @@ import Canvas, { type CanvasTeamProps } from './Canvas'
 import ChatPane from './ChatPane'
 import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionStore'
 import { itemWaitId } from './chatIssueState'
+import { associatedIssues } from './conversationGroups'
 import ConversationList, { ConversationHistory, recentConversationLimit } from './ConversationList'
 import StartPage, { type FirstSends } from './StartPage'
 import TicketDetail, { type TicketQuote } from './TicketDetail'
@@ -405,6 +406,14 @@ function ProjectDesk({
   // project+issue: refresh re-reads /api/issues/discussion instead of a
   // conversation id that may not exist yet.
   const [issueTarget, setIssueTarget] = useState<{ project: string; issue: string } | null>(null)
+  // #953: a real direct/legacy ticket entry that landed on a conversation via
+  // a server-verified association (#952) rather than the conversation's own
+  // issue_id. The workbench link keeps naming the exact ticket the entry
+  // named — the displayed conversation's bound issue must not rewrite the
+  // address while this ticket's standalone detail is what the user opened.
+  // Cleared by any other selection, a group click, a new requirement or a
+  // non-associated focus, so it never outlives the entry that set it.
+  const [focusedTicket, setFocusedTicket] = useState<{ project: string; issue: string } | null>(null)
   // #839: a proposal row asks for the issue pane's body tab. Bound to the
   // conversation it was opened for and cleared by ordinary selection.
   const [bodyTabHint, setBodyTabHint] = useState<{ project: string; issue: string; nonce: number } | null>(null)
@@ -816,7 +825,9 @@ function ProjectDesk({
   // briefly overwrite the target with a project-only one.
   const linkIssue = issueTarget
     ? issueTarget.issue
-    : selectedId && conv
+    : focusedTicket && focusedTicket.project === current
+      ? focusedTicket.issue
+      : selectedId && conv
       ? conv.issue_id || null
       : page === 'config' && configReturn && configReturn.project === current
         ? configReturn.issue
@@ -871,6 +882,7 @@ function ProjectDesk({
         setPendingQuote(null)
         setPendingQuoteFor('')
       }
+      setFocusedTicket(null)
       onFocusConsumed?.()
       void openConv(id)
       setPage('desk')
@@ -934,6 +946,7 @@ function ProjectDesk({
     setSelectedId(null)
     setConv(null)
     setIssueTarget(null)
+    setFocusedTicket(null)
     setIssueDiscussion(null)
     setBodyTabHint(null)
     setDeskNotice(null)
@@ -1008,17 +1021,29 @@ function ProjectDesk({
     if (page === 'config') onClearConfigReturn()
     setProjectLocate(null)
     setBodyTabHint(null)
-    const match = convs.find((c) => c.project === focusIssue.project && c.issue_id === focusIssue.issue)
+    const primaryMatch = convs.find((c) => c.project === focusIssue.project && c.issue_id === focusIssue.issue)
+    const match = primaryMatch ??
+      convs.find((c) => c.project === focusIssue.project && associatedIssues(c).includes(focusIssue.issue))
     if (match) {
       appliedFocus.current = focusIssue
       setTeamDialog(null)
+      setFocusedTicket(primaryMatch ? null : { project: focusIssue.project, issue: focusIssue.issue })
       void openConv(match.id)
       setPage('desk')
       setDetails(false)
+      if (!primaryMatch) {
+        // #953: a direct entry naming a second linked ticket opens that
+        // exact ticket's standalone detail over the associated conversation
+        // — the conversation stays mounted, so closing the detail or asking
+        // with a quote returns to the correct original conversation with
+        // the draft and position intact.
+        setTicketDetail({ project: focusIssue.project, issue: focusIssue.issue, conversationId: match.id })
+      }
       onFocusConsumed?.()
     } else if (listLoaded) {
       appliedFocus.current = focusIssue
       setTeamDialog(null)
+      setFocusedTicket(null)
       void openIssueDiscussion(focusIssue.project, focusIssue.issue)
       setPage('desk')
       setDetails(false)
@@ -1183,10 +1208,19 @@ function ProjectDesk({
     setProjectLocate(null)
     setTeamDialog(null)
     const hint = tab === 'body' ? { project: target, issue: id, nonce: ++bodyTabNonce.current } : null
-    const linked = convs.find((c) => c.issue_id === id)
+    const linked = convs.find((c) => c.issue_id === id) ??
+      convs.find((c) => c.project === current && associatedIssues(c).includes(id))
     if (linked) {
       select(linked.id)
       if (hint) setBodyTabHint(hint)
+      // #953: the desk ticket entry reached the conversation through a
+      // second linked ticket's association — open that exact ticket's
+      // standalone detail over it (quote-back returns to this original
+      // conversation), and keep the entry's issue in the address.
+      if (linked.issue_id !== id) {
+        setFocusedTicket({ project: current, issue: id })
+        setTicketDetail({ project: current, issue: id, conversationId: linked.id })
+      }
     } else {
       setDeskNotice(null)
       setBodyTabHint(hint)
@@ -1307,6 +1341,9 @@ function ProjectDesk({
       // through the legacy issue page — while the conversation stays
       // mounted underneath (closing the detail keeps draft and position).
       if (selectedIdRef.current !== c.id) select(c.id)
+      // A group click is its own entry: any address the desk ticket entry
+      // pinned is released so the link reports the displayed conversation.
+      setFocusedTicket(null)
       setTicketDetail({ project: c.project, issue, conversationId: c.id })
     },
   }

@@ -2,6 +2,7 @@ import { useState } from 'react'
 import type { ConvView, Item } from '../../api/types'
 import AttachmentEditor, { type AttachmentSet } from '../AttachmentEditor'
 import { chatIssueStatus, currentQuestion, itemWaitId } from '../chatIssueState'
+import { associatedIssues } from '../conversationGroups'
 import { TicketNote } from './TicketNote'
 import { TodoReply } from './TodoReply'
 
@@ -23,11 +24,6 @@ interface Props {
   itemFor: (project: string, issue: string) => Item | undefined
   onConflict?: (message: string) => void
   onRefresh?: () => void
-}
-
-function associatedIssues(conv: ConvView): string[] {
-  if (conv.issues && conv.issues.length > 0) return conv.issues.map((linked) => linked.id)
-  return conv.issue_id ? [conv.issue_id] : []
 }
 
 function TicketTodo({ conv, issue, item, onConflict, onRefresh }: {

@@ -493,7 +493,9 @@ describe('#953 pinned retry identities and synthetic direct-entry detail', () =>
     await user.click(await screen.findByRole('button', { name: /待我处理/ }))
     await user.click(await screen.findByTestId('todo-row-demo-7'))
     await screen.findByLabelText('需求讨论输入框')
-    await user.click(await screen.findByTestId('canvas-open-detail'))
+    // #953 association addressing: the desk ticket entry for the second
+    // linked ticket opens its standalone detail directly over the
+    // associated conversation — no manual canvas step needed.
     await screen.findByTestId('ticket-detail')
     expect(screen.getByTestId('ticket-detail-back')).toBeInTheDocument()
     await user.click(screen.getByTestId('ticket-quote-question'))
