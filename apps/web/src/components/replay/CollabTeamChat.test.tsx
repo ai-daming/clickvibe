@@ -117,4 +117,32 @@ describe('CollabTeamChat (#948)', () => {
     expect(screen.getByText('暂无对应类型的队内消息')).toBeInTheDocument()
     expect(screen.queryByTestId('team-chat-truncated')).not.toBeInTheDocument()
   })
+
+  it('renders a @member marker from structured mentions even when the text has no inline @', () => {
+    render(
+      <CollabTeamChat
+        report={report(
+          chat({
+            messages: [
+              {
+                id: 'm9',
+                from: 'lead',
+                role: 'lead',
+                to: 'all',
+                mentions: ['web-chat', 'review'],
+                text: '正文完全没有 @ 字样，仅结构化提及',
+              },
+            ],
+            total: 1,
+          }),
+        )}
+      />,
+    )
+    const mentions = screen.getAllByTestId('team-chat-mention')
+    expect(mentions).toHaveLength(2)
+    expect(mentions[0]).toHaveTextContent('@web-chat')
+    expect(mentions[1]).toHaveTextContent('@review')
+    // Unlisted @tokens stay plain text.
+    expect(screen.getByText(/完全没有/)).toBeInTheDocument()
+  })
 })

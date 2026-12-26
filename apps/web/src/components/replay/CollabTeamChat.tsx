@@ -16,14 +16,22 @@ const FILTERS: { key: ChatFilter; label: string }[] = [
   { key: 'direct', label: '私聊' },
 ]
 
-/** Highlight @member tokens that the server listed in mentions. */
+/**
+ * Render mentions from the structured `mentions` field: inline @tokens that
+ * match the list are highlighted, and members mentioned only structurally
+ * (the body itself contains no @ text) still get a visible @member marker.
+ */
 function MentionText({ msg }: { msg: ReplayTeamChatMessage }) {
-  const mentions = new Set(msg.mentions ?? [])
+  const mentions = msg.mentions ?? []
   const parts = msg.text.split(/(@[^\s@，。；、！？,;:!?]+)/g)
+  const inline = new Set(
+    parts.filter((p) => p.startsWith('@')).map((p) => p.slice(1)),
+  )
+  const extra = mentions.filter((m) => !inline.has(m))
   return (
     <>
       {parts.map((part, i) => {
-        if (part.startsWith('@') && mentions.has(part.slice(1))) {
+        if (part.startsWith('@') && inline.has(part.slice(1)) && mentions.includes(part.slice(1))) {
           return (
             <span key={i} className="font-medium text-accent" data-testid="team-chat-mention">
               {part}
@@ -32,6 +40,15 @@ function MentionText({ msg }: { msg: ReplayTeamChatMessage }) {
         }
         return <span key={i}>{part}</span>
       })}
+      {extra.map((name) => (
+        <span
+          key={`mention-${name}`}
+          className="ml-1 font-medium text-accent"
+          data-testid="team-chat-mention"
+        >
+          @{name}
+        </span>
+      ))}
     </>
   )
 }
