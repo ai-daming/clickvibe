@@ -162,7 +162,7 @@ describe('#953 unknown private talk outcomes keep the draft', () => {
 
   it('treats a bare 499 cancellation as unconfirmed and keeps the draft for the explicit check', async () => {
     const conv = continuedConv()
-    const recorded = normalizeConvView({ ...conv, round: { state: 'running' as const, seq: 1, started_at: '2025-01-01T00:00:00Z' } })
+    const recorded = normalizeConvView({ ...conv, round: { state: 'running' as const, seq: 1 } })
     const fetchMock = vi.fn(async () => jsonResponse({ error: '本条消息已记录，本次等待被取消' }, 499))
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
