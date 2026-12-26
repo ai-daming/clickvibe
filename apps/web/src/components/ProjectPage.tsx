@@ -18,6 +18,7 @@ import ProjectIssueRow from './ops/ProjectIssueRow'
 import DependencyGraph from './ops/DependencyGraph'
 import { itemKey } from './ops/overviewModel'
 import { matchesStatus, statusOptions } from './ops/projectListModel'
+import { sortOpenItems } from './ops/overviewModel'
 import { ProjectIdentity, projectReadNotices } from './projectIdentity'
 import ProjectRules from './ProjectRules'
 import ProjectDeliveryPreview from './ProjectDeliveryPreview'
@@ -106,12 +107,16 @@ export default function ProjectPage({
   }, [scopeKind, items, history.items])
   const results = useMemo(
     () =>
-      base.filter(
-        (item) =>
-          // The status filter is defined over the open list's statuses; the
-          // 历史 and 全部 scopes list every loaded record as returned.
-          matchesStatus(item, scopeKind === 'open' ? status : '') &&
-          matchesNeedle(item, needle),
+      // #959: the open scope sorts by the shared handling-priority order;
+      // 历史 and 全部 keep the server-returned record order.
+      sortOpenItems(
+        base.filter(
+          (item) =>
+            // The status filter is defined over the open list's statuses; the
+            // 历史 and 全部 scopes list every loaded record as returned.
+            matchesStatus(item, scopeKind === 'open' ? status : '') &&
+            matchesNeedle(item, needle),
+        ),
       ),
     [base, scopeKind, status, needle],
   )

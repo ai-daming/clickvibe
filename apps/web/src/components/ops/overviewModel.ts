@@ -249,6 +249,68 @@ export function memberTitle(m: MemberCapsule): string {
   return parts.join(' · ')
 }
 
+// ---- #959 open-list handling priority ----
+
+/** Handling-priority bucket (issue #959), lower sorts earlier:
+ *  0 待审批 / 待回复 — approval, needs_input, waiting, or any row carrying a
+ *    live question_id (a running item with an unanswered Lead question
+ *    still waits on the user first);
+ *  1 执行中 — running and starting;
+ *  2 待领取 — available;
+ *  3 受阻等待 — blocked (dependency, CI checks, retries and other blocks);
+ *  4 已暂停 — paused;
+ *  5 anything else (unrecognized statuses) — last, still visible and
+ *    openable, ordered by the same time rule. */
+export function openPriority(it: Item): number {
+  if (it.question_id) return 0
+  switch (it.status) {
+    case 'approval':
+    case 'needs_input':
+    case 'waiting':
+      return 0
+    case 'running':
+    case 'starting':
+      return 1
+    case 'available':
+      return 2
+    case 'blocked':
+      return 3
+    case 'paused':
+      return 4
+    default:
+      return 5
+  }
+}
+
+/** The issue's creation instant in ms, or null when missing or
+ *  unparseable — never a fallback to the number, first start or an
+ *  update time (issue #959 contract). */
+function createdAtMs(it: Item): number | null {
+  const raw = it.issue?.created_at
+  if (typeof raw !== 'string' || raw === '') return null
+  const t = Date.parse(raw)
+  return Number.isFinite(t) ? t : null
+}
+
+/** Shared stable open-list order (#959): priority buckets first, then
+ *  creation time newest-first within a bucket. Rows with equal, missing or
+ *  unparseable creation times — and buckets beyond the known ones — keep
+ *  the caller's input order, so the same input always renders the same
+ *  sequence. Pure: returns a new array, never mutates the source. */
+export function sortOpenItems(items: Item[]): Item[] {
+  return items
+    .map((it, index) => ({ it, index }))
+    .sort((a, b) => {
+      const byPriority = openPriority(a.it) - openPriority(b.it)
+      if (byPriority !== 0) return byPriority
+      const ta = createdAtMs(a.it)
+      const tb = createdAtMs(b.it)
+      if (ta !== null && tb !== null && ta !== tb) return tb - ta
+      return a.index - b.index
+    })
+    .map((e) => e.it)
+}
+
 // ---- #677 dependency counts ----
 
 /** Stable project#issue identity for dependency reference counting. */
