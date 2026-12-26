@@ -450,17 +450,13 @@ func (s *Server) claimCandidate(ctx context.Context, pr p.Project, i p.Issue, d 
 		return p.Job{}, nil
 	}
 	// A pending body proposal leaves the acceptance basis undecided (#971):
-	// the issue keeps its acceptance basis from the proposal, not from a new
-	// team round. Both a fresh claim and an expired-lease takeover stop here
-	// without dispatching, without arming a wait and without a blocked
-	// notice — the same scan simply finds no candidate for this issue and
-	// moves on, so an undecided proposal can no longer loop teams through
-	// delivery 422s. The issue version read below is authoritative: a read
-	// failure surfaces above as a transient wait and never counts as the
-	// proposal being resolved. A proposal whose base version no longer
-	// matches — the body moved on the platform — is not live and does not
-	// block, and "applying" keeps blocking until its write outcome is
-	// reconciled by the body decision path.
+	// fresh claims and expired-lease takeover alike skip the issue silently —
+	// no dispatch, no wait, no blocked notice — so an undecided proposal can
+	// no longer loop teams through delivery 422s. The fresh read above is the
+	// authoritative version: a failed read surfaces as a transient wait and
+	// never resolves the proposal. A proposal whose base no longer matches —
+	// the body moved on the platform — is not live and does not block, and
+	// "applying" keeps blocking until its write outcome is reconciled.
 	if d.Proposal != nil && (d.Proposal.Status == "applying" || liveProposal(&d, fresh)) {
 		return p.Job{}, nil
 	}

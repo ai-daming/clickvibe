@@ -3,16 +3,16 @@ package server
 import (
 	"context"
 	"strings"
+	"sync"
+	"testing"
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
-	"testing"
 )
 
 // transientGetHost marks the fixture's read failures transient, the way
 // real hosts classify network failures.
 type transientGetHost struct {
-	inner p.Host
 	*fixture
 }
 
@@ -67,12 +67,23 @@ func TestClaim971ProposalBlocksFreshClaimOtherWorkProceeds(t *testing.T) {
 	if err != nil || j2.Claim == "" || j2.Issue.ID != "opaque" {
 		t.Fatalf("issue must reclaim after rejection: %+v %v", j2, err)
 	}
+	// The resumed job carries the original body and its digest.
+	if j2.Issue.Body != f.issues[0].Body || j2.Digest != digest(f.issues[0]) {
+		t.Fatalf("rejected proposal must resume on the original version: body %q digest %q", j2.Issue.Body, j2.Digest)
+	}
 }
 
 func TestClaim971ExpiredLeaseTakeoverStopsLooping(t *testing.T) {
 	t.Parallel()
 	s, f, pr, root := setup(t, false)
 	ctx := t.Context()
+	var noticesMu sync.Mutex
+	notices := 0
+	s.OnIssueMessage(func(_ p.Item, _ p.Comment) {
+		noticesMu.Lock()
+		notices++
+		noticesMu.Unlock()
+	})
 	j, r := ready(t, s)
 	// The Lead proposes; an ordinary reply ends the question but leaves the
 	// proposal undecided (#951).
@@ -97,6 +108,12 @@ func TestClaim971ExpiredLeaseTakeoverStopsLooping(t *testing.T) {
 	s.active[j.Claim].Until = s.now().Add(-time.Minute)
 	s.leases.Unlock()
 
+	noticeCount := func() int {
+		noticesMu.Lock()
+		defer noticesMu.Unlock()
+		return notices
+	}
+	before := noticeCount()
 	le := len(leaseFiles(t, root))
 	for i := 0; i < 3; i++ {
 		job, err := s.Claim(ctx)
@@ -106,6 +123,9 @@ func TestClaim971ExpiredLeaseTakeoverStopsLooping(t *testing.T) {
 		if job.Claim != "" {
 			t.Fatalf("expired takeover must not redispatch the issue under a pending proposal (scan %d): %+v", i, job)
 		}
+	}
+	if after := noticeCount(); after != before {
+		t.Fatalf("expired scans must not raise notices: %d -> %d", before, after)
 	}
 	if got := len(leaseFiles(t, root)); got != le {
 		t.Fatalf("blocked scans must not churn leases: %d -> %d", le, got)
@@ -149,6 +169,10 @@ func TestClaim971AdoptResumesOnNewBody(t *testing.T) {
 	if err != nil || job.Claim == "" || job.Issue.ID != j.Issue.ID {
 		t.Fatalf("issue must resume on the new body: %+v %v", job, err)
 	}
+	// The resumed job carries the adopted body and its digest.
+	if job.Issue.Body != f.issues[0].Body || job.Digest != digest(f.issues[0]) {
+		t.Fatalf("adoption must resume on the new version: body %q digest %q", job.Issue.Body, job.Digest)
+	}
 }
 
 func TestClaim971ApplyingAndStaleProposals(t *testing.T) {
@@ -168,13 +192,18 @@ func TestClaim971ApplyingAndStaleProposals(t *testing.T) {
 	})
 	t.Run("stale proposal does not block", func(t *testing.T) {
 		t.Parallel()
-		s, _, pr, _ := setup(t, false)
-		// The platform body moved on; the proposal is bound to a dead
-		// version and cannot decide the current acceptance basis.
-		injectProposal(t, s, pr, "opaque", "stale-digest", "new body", "")
+		s, f, pr, _ := setup(t, false)
+		// An external edit moves the platform body on; the proposal is bound
+		// to the dead earlier version and cannot decide the current basis.
+		injectProposal(t, s, pr, "opaque", digest(f.issues[0]), "new body", "")
+		f.issues[0].Body = "externally edited"
 		job, err := s.Claim(t.Context())
 		if err != nil || job.Claim == "" || job.Issue.ID != "opaque" {
 			t.Fatalf("stale proposal must not block the current version: %+v %v", job, err)
+		}
+		// The dispatch carries the externally edited version, not the proposal.
+		if job.Issue.Body != "externally edited" || job.Digest != digest(f.issues[0]) {
+			t.Fatalf("stale proposal must not leak its body: body %q digest %q", job.Issue.Body, job.Digest)
 		}
 	})
 }
@@ -189,7 +218,6 @@ func TestClaim971ReadFailureKeepsProposalPending(t *testing.T) {
 	f.failGet = 1
 	fh := &transientGetHost{fixture: f}
 	orig := s.hosts[pr.Name]
-	fh.inner = orig
 	s.hosts[pr.Name] = fh
 	if _, err := s.Claim(ctx); err != nil {
 		t.Fatalf("a failed read must wait, not fail the scan: %v", err)
