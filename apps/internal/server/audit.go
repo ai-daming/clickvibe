@@ -313,17 +313,48 @@ func (s *Server) refuseEffect(a p.Action, reason, effect string) error {
 	return errors.New(reason)
 }
 
+// bodyConflictErr carries the Server's refusal text unchanged while marking
+// the error as a deterministic body-proposal conflict for errors.Is, so
+// transports can classify it without the sentinel's English text leaking
+// into the operator-visible message. The wrapped error keeps everything
+// refuseEffect returned — including the audit-failure diagnostic.
+type bodyConflictErr struct {
+	err   error
+	extra error // optional narrower marker (ErrBodyApplying) also matched
+}
+
+func (e *bodyConflictErr) Error() string { return e.err.Error() }
+
+func (e *bodyConflictErr) Unwrap() error { return e.err }
+
+func (e *bodyConflictErr) Is(target error) bool {
+	return target == p.ErrBodyConflict || (e.extra != nil && target == e.extra)
+}
+
 // refuseBodyConflict records the rejection like refuseEffect and types the
 // returned error as a deterministic body-proposal conflict, so the connector
 // maps a write-time recheck refusal to 409 (a known conflict, refresh and
 // re-decide) instead of an uncertain generic failure. The refusal text stays
-// the single message the caller sees.
+// the single message the caller sees, and the audit-failure diagnostic of a
+// failed audit write stays inside it.
 func (s *Server) refuseBodyConflict(a p.Action, reason, effect string) error {
 	err := s.refuseEffect(a, reason, effect)
 	if err == nil {
 		return nil
 	}
-	return fmt.Errorf("%w（%s）", p.ErrBodyConflict, reason)
+	return &bodyConflictErr{err: err}
+}
+
+// refuseBodyApplying is refuseBodyConflict for the applying refusal: the
+// proposal is still being written, so besides the generic conflict the error
+// also matches protocol.ErrBodyApplying and a console can keep the same
+// token usable for the explicit adopt/read-back recovery.
+func (s *Server) refuseBodyApplying(a p.Action, reason, effect string) error {
+	err := s.refuseEffect(a, reason, effect)
+	if err == nil {
+		return nil
+	}
+	return &bodyConflictErr{err: err, extra: p.ErrBodyApplying}
 }
 
 // auditFailure records a failed manual attempt whose error is returned to

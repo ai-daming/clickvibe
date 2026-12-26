@@ -184,7 +184,19 @@ export function useBodyDecision({
     } catch (err) {
       const status = err instanceof ApiError ? err.status : 0
       const cause = err instanceof Error ? err.message : '操作失败'
-      if (status === 409) {
+      if (status === 409 && err instanceof ApiError && err.phase === 'body-applying') {
+        // The Server refused because the proposal is still being written:
+        // the write may already have landed and this same token is the
+        // explicit recovery handle (confirm by read-back). Keep the token
+        // decidable — never mark it superseded or conflicted here — and
+        // tell the user to check the write result before deciding again.
+        store.update(projectName, issueId, (previous) => ({
+          ...previous,
+          busy: false,
+          error: `${label}未执行：提案正在写入，请重新读取工单核对写入结果；确认后仍可用当前提案继续决定。`,
+        }))
+        onRefresh()
+      } else if (status === 409) {
         // The proposal the user saw moved or was handled. This old token is
         // permanently refused and never becomes decidable through an
         // acknowledgement, even if a later read returns the same snapshot.

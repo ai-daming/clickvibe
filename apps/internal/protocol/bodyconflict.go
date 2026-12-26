@@ -10,3 +10,11 @@ import "errors"
 // re-decide) through errors.Is instead of a generic unknown failure. Errors
 // whose write outcome is genuinely unresolved never carry this sentinel.
 var ErrBodyConflict = errors.New("body proposal conflict")
+
+// ErrBodyApplying marks the narrower applying refusal: the proposal is
+// still being written (or its outcome is unverified), so a reject is
+// refused while the same token must stay usable for the explicit
+// adopt/read-back recovery. It always also matches ErrBodyConflict; the
+// extra marker lets transports answer a distinguishable conflict so a
+// console never treats the refused token as obsolete.
+var ErrBodyApplying = errors.New("body proposal is applying")

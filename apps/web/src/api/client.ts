@@ -5,10 +5,15 @@
 
 export class ApiError extends Error {
   readonly status: number
-  constructor(status: number, message: string) {
+  // The server's additive machine-readable failure phase (#952 contract),
+  // when present and well-formed. Never displayed; only compared so a
+  // caller can distinguish failure kinds without parsing localized text.
+  readonly phase?: string
+  constructor(status: number, message: string, phase?: string) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.phase = phase
   }
 }
 
@@ -40,6 +45,21 @@ function timeoutError(): ApiError {
 
 function networkError(): ApiError {
   return new ApiError(0, '网络异常，请检查网络连接后重试')
+}
+
+// Extracts the error response's machine-readable phase only: a short
+// lowercase token, never prose. Anything malformed or oversized is ignored
+// so a caller falls back to status-based handling.
+async function machinePhase(res: Response): Promise<string | undefined> {
+  try {
+    const raw = await res.text()
+    if (raw.length > 4096) return undefined
+    const phase = (JSON.parse(raw) as { phase?: unknown }).phase
+    if (typeof phase === 'string' && /^[a-z0-9_-]{1,40}$/.test(phase)) return phase
+  } catch {
+    // The body is optional; a missing or unreadable one stays status-only.
+  }
+  return undefined
 }
 
 // Every request stays bounded even on engines without AbortSignal.timeout
@@ -75,10 +95,11 @@ async function apiFetch<T>(
       throw networkError()
     }
     if (!res.ok) {
-      // Error bodies can contain private diagnostics and need not finish for
-      // the caller to receive a status.
-      void res.body?.cancel().catch(() => {})
-      throw new ApiError(res.status, friendly(res.status))
+      // Error bodies can contain private diagnostics: only the bounded,
+      // machine-readable phase is extracted, and nothing from the body is
+      // ever shown to the user.
+      const phase = await machinePhase(res)
+      throw new ApiError(res.status, friendly(res.status), phase)
     }
     return await read(res)
   } finally {

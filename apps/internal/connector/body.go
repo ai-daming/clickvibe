@@ -103,8 +103,15 @@ func (e *Engine) decideBodyEntry(ctx context.Context, user string, managed bool,
 		// the token it saw. It maps to 409 so the console refreshes and
 		// re-decides; the refusal is audited server-side and never reported
 		// as an uncertain write. Genuinely unresolved outcomes stay unknown.
+		// An applying refusal keeps its own phase: the same token must stay
+		// usable for the explicit adopt/read-back recovery, so the console
+		// must not treat it as an obsolete proposal.
 		if errors.Is(err, protocol.ErrBodyConflict) {
-			return failStatus(409, "body", dialog.ErrMessage(err, e.secrets))
+			phase := "body"
+			if errors.Is(err, protocol.ErrBodyApplying) {
+				phase = "body-applying"
+			}
+			return failStatus(409, phase, dialog.ErrMessage(err, e.secrets))
 		}
 		return causef("操作", e.secrets, err)
 	}

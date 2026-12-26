@@ -96,8 +96,8 @@ func TestAdminBodyDecisionAcrossChannels973(t *testing.T) {
 		t.Fatalf("admin adopt: %d %s", res.StatusCode, raw)
 	}
 	got, e := h.Get(ctx, id)
-	if e != nil || got.Title != "分页导出（修正）" || !strings.Contains(got.Body, "修正后的验收") {
-		t.Fatalf("the adopted correction must be the live body: %+v %v", got, e)
+	if e != nil || got.Title != "分页导出（修正）" || got.Body != "分页导出正文\n修正后的验收" {
+		t.Fatalf("the adopted correction must be the live body exactly: %+v %v", got, e)
 	}
 	it := pollItem(t, desk, "example", id, func(it p.Item) bool { return it.Proposal == nil })
 	if it.Issue.Body != got.Body {

@@ -85,10 +85,12 @@ func feishuActFixture(t *testing.T, desk *server.Server, action, project, issue,
 // real local host's BodyEditor capability, counting actual writes.
 type receiptHost struct {
 	p.Host
-	mu      sync.Mutex
-	lose    bool // UpdateBody lands but reports the receipt lost
-	failGet int  // the next Get calls fail (read-back unreadable)
-	edits   int
+	mu             sync.Mutex
+	lose           bool // UpdateBody lands but reports the receipt lost
+	failGet        int  // the next Get calls fail (read-back unreadable)
+	failAfterWrite int  // Gets fail only after the next UpdateBody lands
+	writeAtArm     int  // edits count when failAfterWrite was armed
+	edits          int
 }
 
 func (h *receiptHost) UpdateBody(ctx context.Context, id, title, body string) (p.Issue, error) {
@@ -119,11 +121,23 @@ func (h *receiptHost) arm(lose bool, failGet int) {
 	h.mu.Unlock()
 }
 
+// armAfterNextWrite arms read-back failures that ignore reads made before
+// the next body write lands, so a pre-check Item read cannot consume them.
+func (h *receiptHost) armAfterNextWrite(fails int) {
+	h.mu.Lock()
+	h.failAfterWrite, h.writeAtArm = fails, h.edits
+	h.mu.Unlock()
+}
+
 func (h *receiptHost) Get(ctx context.Context, id string) (p.Issue, error) {
 	h.mu.Lock()
-	fail := h.failGet > 0
+	fail := h.failGet > 0 || (h.failAfterWrite > 0 && h.edits > h.writeAtArm)
 	if fail {
-		h.failGet--
+		if h.failGet > 0 {
+			h.failGet--
+		} else {
+			h.failAfterWrite--
+		}
 	}
 	h.mu.Unlock()
 	if fail {
@@ -188,8 +202,8 @@ func TestAdminBodyAuditRaceAndReceipt973Followup(t *testing.T) {
 		t.Fatalf("admin adopt: %d %s", res.StatusCode, raw)
 	}
 	got, e := base.Get(ctx, id)
-	if e != nil || got.Title != "审计核对（修正）" || !strings.Contains(got.Body, "审计核对正文\n修正后的验收") {
-		t.Fatalf("the live body must match the proposal: %+v %v", got, e)
+	if e != nil || got.Title != "审计核对（修正）" || got.Body != "审计核对正文\n修正后的验收" {
+		t.Fatalf("the live body must match the proposal exactly: %+v %v", got, e)
 	}
 	es, e := desk.LogsQuery(ctx, p.LogQuery{Project: "example", Issue: id, Kind: "adopt_body"})
 	if e != nil {
@@ -245,14 +259,15 @@ func TestAdminBodyAuditRaceAndReceipt973Followup(t *testing.T) {
 	if n := rh.writes() - w0; n != 1 {
 		t.Fatalf("exactly one write expected, got %d", n)
 	}
-	if got, e := base.Get(ctx, id3); e != nil || !strings.Contains(got.Body, "回执丢失正文\n修正后的验收") {
-		t.Fatalf("the live body must match the proposal: %+v %v", got, e)
+	if got, e := base.Get(ctx, id3); e != nil || got.Body != "回执丢失正文\n修正后的验收" {
+		t.Fatalf("the live body must match the proposal exactly: %+v %v", got, e)
 	}
 
 	// Genuinely unresolved: the read-back right after the write fails too.
 	id4, tok4 := feishuProposal973(t, desk, "待核实", srv.URL)
 	w1 := rh.writes()
-	rh.arm(true, 1)
+	rh.arm(true, 0)         // the edit lands, the receipt is lost
+	rh.armAfterNextWrite(1) // the first post-write read-back fails
 	res, raw = console("POST", "/api/issues/body",
 		`{"project":"example","issue":"`+id4+`","accept":true,"digest":"`+tok4+`"}`)
 	if res.StatusCode != 500 {
@@ -261,6 +276,27 @@ func TestAdminBodyAuditRaceAndReceipt973Followup(t *testing.T) {
 	if it, e := desk.Item(ctx, "example", id4); e != nil || it.Proposal == nil {
 		t.Fatalf("the applying proposal must survive: %+v %v", it.Proposal, e)
 	}
+
+	// A reject of the still-applying proposal is a known refusal, not an
+	// obsolete-token conflict: the answer keeps the exact reason and a
+	// distinguishable phase, and the same token stays the recovery handle.
+	res, raw = console("POST", "/api/issues/body",
+		`{"project":"example","issue":"`+id4+`","accept":false,"digest":"`+tok4+`","request_id":"req-rj-applying"}`)
+	if res.StatusCode != 409 {
+		t.Fatalf("a rejected-while-applying must be a known 409, got %d %s", res.StatusCode, raw)
+	}
+	if !strings.Contains(string(raw), `"phase":"body-applying"`) || !strings.Contains(string(raw), "正文修改正在写入") {
+		t.Fatalf("the applying 409 must carry its phase and the exact reason: %s", raw)
+	}
+	if strings.Contains(string(raw), "body proposal conflict") {
+		t.Fatalf("the English sentinel must not reach the console: %s", raw)
+	}
+	es, e = desk.LogsQuery(ctx, p.LogQuery{Project: "example", Issue: id4, Kind: "reject_body", Result: "rejected"})
+	if e != nil || len(es) != 1 {
+		t.Fatalf("the applying reject must be audited once: %d %+v %v", len(es), es, e)
+	}
+
+	// Same-token recovery: the explicit confirm reads back and finishes.
 	rh.arm(false, 0)
 	res, raw = console("POST", "/api/issues/body",
 		`{"project":"example","issue":"`+id4+`","accept":true,"digest":"`+tok4+`"}`)
@@ -291,7 +327,7 @@ func TestAdminBodyAuditRaceAndReceipt973Followup(t *testing.T) {
 	if res.StatusCode != 409 {
 		t.Fatalf("an already-handled write-time conflict must be a known 409, got %d %s", res.StatusCode, raw)
 	}
-	if got, e := base.Get(ctx, id5); e != nil || !strings.Contains(got.Body, "已处理竞争正文\n修正后的验收") {
+	if got, e := base.Get(ctx, id5); e != nil || got.Body != "已处理竞争正文\n修正后的验收" {
 		t.Fatalf("the Feishu adoption must stand: %+v %v", got, e)
 	}
 	// The refused Web attempt is audited as a rejected decision of its own.
