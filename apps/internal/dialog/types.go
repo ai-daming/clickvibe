@@ -240,7 +240,16 @@ type Request struct {
 	// round, carried unchanged with the request (including the NDJSON
 	// negotiated one) so the caller can match results to its own rounds.
 	ClientRef string `json:"client_ref,omitempty"`
-	Ack       []string
+	// Issues lists the issue IDs this conversation is associated with for
+	// this round (issue #952 wave-1 contract). The Connector supplies them
+	// from its persisted associations; Intake may read these issues' Desk
+	// evidence within the conversation's own visibility. Older single-issue
+	// callers send the one bound ID; empty means the round carries no
+	// association (pre-#952 callers keep the legacy create/reuse flow).
+	// The Connector stays the single source of the association; the model
+	// can neither add nor widen it.
+	Issues []string `json:"issues,omitempty"`
+	Ack    []string
 	// Capabilities names the additive transport capabilities the caller can
 	// interpret (see CapabilityProposalScope). An empty list is the legacy
 	// single-draft caller; Intake must fail closed instead of returning a
@@ -251,6 +260,22 @@ type Request struct {
 	// previous response's ProposalScope (callers treat it as immutable); the
 	// existing single-item Pending/Confirm representation is unchanged.
 	ProposalScope *ProposalScope `json:"proposal_scope,omitempty"`
+}
+
+// AssociatedIssues returns the round's associated issue IDs, deduplicated
+// and without empty entries, in first-seen order. Empty for a round with
+// no association.
+func (q Request) AssociatedIssues() []string {
+	seen := map[string]bool{}
+	var ids []string
+	for _, id := range q.Issues {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	return ids
 }
 
 // Event resolves the current-event identity of this round. An explicit

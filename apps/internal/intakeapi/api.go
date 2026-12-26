@@ -273,13 +273,26 @@ func (r *Registry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			writeErr(w, http.StatusBadRequest)
 			return
 		}
-		it, err := sess.desk.Item(ctx, sess.project, q.Get("issue"))
+		// The single-issue read keeps Detail: post-filing discussion (#952)
+		// answers delivery, testing and deployment questions from this one
+		// issue's execution detail, and the bounded clipping happens at the
+		// rendering layer inside Intake, not by deleting the field here.
+		issue := q.Get("issue")
+		it, err := sess.desk.Item(ctx, sess.project, issue)
 		if err != nil {
 			writeErr(w, http.StatusBadGateway)
 			return
 		}
-		it.Detail = ""
-		writeJSON(w, it)
+		resp := itemResponse{Item: it}
+		if er, ok := sess.desk.(issueEvidenceReader); ok {
+			raw, e := er.IntakeIssueEvidence(ctx, sess.project, issue)
+			if e != nil || len(raw) == 0 || !json.Valid(raw) {
+				resp.Evidence = evidenceUnavailableGap
+			} else {
+				resp.Evidence = raw
+			}
+		}
+		writeJSON(w, resp)
 	case "create":
 		if ctx.Err() != nil ||
 			createIn.Project != sess.project ||

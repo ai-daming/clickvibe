@@ -11,6 +11,7 @@ import { currentQuestion, issueNotice, itemWaitId, scopedChatItem, type DetailRe
 import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionStore'
 import { useBodyDecision } from './useBodyDecision'
 import { draftKey, pendingDraft, pendingTalk, useIntakeOperation } from './intakeOperation'
+import { continuedDiscussion } from '../lib/derive'
 import type { OpsLocateTarget } from './ops/contracts'
 
 export { devDividerApplies, devDividerIndex } from './ChatTimeline'
@@ -40,6 +41,9 @@ interface Props extends ApprovalProps {
   bodyDecisionStore?: BodyDecisionStore
   readIntakeSnapshot: (id: string) => Promise<ConvView | undefined>
   bodyTabHint?: BodyTabHint | null
+  // #952: in-app read-only navigation to one of the conversation's verified
+  // associations (existing project+issue entry; never creates a link).
+  onOpenIssue?: (project: string, issue: string) => void
 }
 
 export default function ChatPane(props: Props) {
@@ -74,12 +78,21 @@ const ACTION_LABELS: Record<string, string> = {
   reject_body: '拒绝正文修改',
 }
 
-function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, roundTimeoutMs, onLocate, detailRead, bodyDecisionStore, readIntakeSnapshot, bodyTabHint, targetBranch, onOpenProjectRules, ...approval }: Props) {
+function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, roundTimeoutMs, onLocate, detailRead, bodyDecisionStore, readIntakeSnapshot, bodyTabHint, targetBranch, onOpenProjectRules, onOpenIssue, ...approval }: Props) {
   const { actionBusy, onActionBusyChange, onConflict, onRefresh } = approval
   const devMode = !!conv.issue_id
-  const [inputOwner, setInputOwner] = useState<'private-draft' | 'private-talk' | 'issue'>(() =>
-    devMode ? 'issue' : pendingTalk(conv) ? 'private-talk' : 'private-draft',
-  )
+  // #952: server-controlled opt-in. Without it, a bound conversation keeps
+  // the legacy single-issue composer (issue comments only); with it the
+  // same private requirements thread stays usable beside the issue target.
+  const continued = continuedDiscussion(conv)
+  const [inputOwner, setInputOwner] = useState<'private-draft' | 'private-talk' | 'issue'>(() => {
+    // Legacy (no opt-in) bound conversations keep the issue-comment composer.
+    // #952: the ordinary composer of an opted-in conversation belongs to the
+    // owner-private thread on entry, remount and through binding; the work
+    // item is an explicit target selection.
+    if (devMode && !continued) return 'issue'
+    return pendingTalk(conv) ? 'private-talk' : 'private-draft'
+  })
   const [text, setText] = useState(() => pendingTalk(conv)?.text ?? '')
   const [atts, setAtts] = useState<AttachmentSet>(() => {
     const talk = pendingTalk(conv)
@@ -138,9 +151,10 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     null | { kind: 'stale' } | { kind: 'answered'; text: string }
   >(null)
 
-  if (devMode && inputOwner !== 'issue') {
+  if (devMode && inputOwner !== 'issue' && !continued) {
     // A first binding keeps an ordinary unsent draft. Once used for a
     // private send, the input can only be recovered as part of that talk.
+    // #952: under the opt-in the private owner stays valid after binding.
     if (inputOwner === 'private-talk') {
       setText('')
       setAtts({ files: [], refs: [] })
@@ -150,14 +164,28 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     setInputOwner('issue')
   }
   const draft = pendingDraft(conv)
+  const inputOwnerRef = useRef(inputOwner)
+  useLayoutEffect(() => { inputOwnerRef.current = inputOwner }, [inputOwner])
   const clearComposer = useCallback(() => {
+    // A private talk receipt/settlement belongs to the private thread only.
+    // If the user has explicitly moved to the work-item target, their draft
+    // and target must stay intact rather than being wiped by a late receipt.
+    if (inputOwnerRef.current === 'issue') return
     setText('')
     setAtts({ files: [], refs: [] })
     setDraftWaitId(null)
     setInputOwner('private-draft')
   }, [])
   const intake = useIntakeOperation(conv, roundTimeoutMs, onRefresh, readIntakeSnapshot, clearComposer)
-  const privateLocked = !devMode && (!modelEnabled || intake.running || !!intake.pending)
+  // #952: under continued discussion the composer can address the private
+  // requirements thread (conversation_id talk) or the work item; explicit
+  // operations keep their own targets. Legacy (no flag) has one owner.
+  const privateMode = !devMode || (continued && inputOwner !== 'issue')
+  // Intake side operations (private talk, draft confirm/reuse, explicit
+  // start) need the discussion service regardless of which composer target
+  // is currently selected. Issue comments and header operations do not.
+  const intakeLocked = !modelEnabled || intake.running || !!intake.pending
+  const privateLocked = privateMode && intakeLocked
   const composerDisabled = busy || privateLocked
   // Reconcile an unchanged operation on its original endpoint even after a
   // poll. An edited message uses the ticket's current status. An attachment
@@ -178,7 +206,8 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   // A live question keeps a plain send on the talk path; answering is an
   // explicit gesture (option click or 「答复问题」) or an unclassified hold
   // clarification, never an inference from needs_input with a question shown.
-  const wantsReply = retryUpload || retryReply ||
+  // #952: a private continued send is never a reply to the work item.
+  const wantsReply = privateMode ? false : retryUpload || retryReply ||
     (!retryTalk && item?.status === 'needs_input' && !currentQuestion(item))
   const activeLead = item?.status === 'running' && item.progress?.stage !== '等待合入'
   const expectedWaitId = draftWaitId ?? waitId
@@ -200,7 +229,13 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
       ? (pendingUpload?.label || '答复')
       : ''
   const resultNotice = issueNotice(item)
-  const recipient = composerRecipient(devMode, item, activeLead, retryReplyLabel || null)
+  const recipient: { label: string; detail?: string; placeholder: string } = privateMode
+    ? {
+        label: '需求讨论 · 私有',
+        detail: devMode ? '普通发送只进入私有需求讨论，不会写入工单评论；工单留言请先明确选择目标。' : undefined,
+        placeholder: '继续描述或补充需求…',
+      }
+    : composerRecipient(devMode, item, activeLead, retryReplyLabel || null)
   const lastLead = [...(issueMessages ?? conv.messages)].reverse().find((message) => message.role === 'lead')
   const leadReceipt = JSON.stringify([lastLead?.at, lastLead?.text])
   useEffect(() => {
@@ -256,7 +291,8 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   const submitTalk = (payload: Record<string, unknown>) => apiTalk(payload, files, roundTimeoutMs)
 
   const updateDraftWait = (nextText: string, nextAtts: AttachmentSet) => {
-    if (!devMode) return
+    // #952: the wait-identity guard belongs to issue-side drafts only.
+    if (!devMode || privateMode) return
     if (nextText || nextAtts.files.length || nextAtts.refs.length) {
       setDraftWaitId((current) => current ?? waitId)
     } else {
@@ -291,7 +327,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
       setError('上一条相同内容的工单留言结果未确认。请先用「发送」核对原留言，再答复问题。')
       return
     }
-    if (!devMode) {
+    if (privateMode) {
       setInputOwner('private-talk')
       await intake.send(text, files, atts.refs, async () => {
         const turn = await apiTalk<TalkTurn>({
@@ -433,6 +469,34 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     }
   }
 
+  // Any unresolved issue-side operation keeps its target and reconciliation
+  // entries (original request id, wait identity, endpoint) until the user
+  // explicitly resets or reconciles it. Under #952 the work item is not the
+  // default target, so a target switch must never silently drop this state.
+  const issueTargetPending = !!intent || pendingUpload !== null
+  const switchComposerOwner = (owner: 'private-talk' | 'issue') => {
+    if (!continued || owner === inputOwner || issueTargetPending) return
+    // The two targets are separate conversations with separate visibility:
+    // composed content never crosses a target switch. Pending private input
+    // stays in the intake store under this conversation and is recovered
+    // only when the private target is selected again.
+    if (owner === 'issue') {
+      setText('')
+      setAtts({ files: [], refs: [] })
+    } else {
+      const pending = pendingTalk(conv)
+      setText(pending?.text ?? '')
+      setAtts({
+        files: pending?.files.map((file) => ({ file })) ?? [],
+        refs: pending?.refs ?? [],
+      })
+    }
+    setDraftWaitId(null)
+    setError(null)
+    setSentAtts(null)
+    setInputOwner(owner)
+  }
+
   const answerOption = async (questionId: string, optionText: string) => {
     if (busy || sending.current || optionSending.current || !item || !devMode) return
     if (!questionId || item.question_id !== questionId || optionText.trim() === '') return
@@ -563,7 +627,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
 
   return (
     <section aria-label="对话" className="flex h-full min-h-0 flex-col">
-      <ChatHeader conv={conv} item={item} modelEnabled={modelEnabled} actionBusy={actionBusy || !!pendingAction || bodyDecision.busy} onAction={doAction} />
+      <ChatHeader conv={conv} item={item} modelEnabled={modelEnabled} actionBusy={actionBusy || !!pendingAction || bodyDecision.busy} onAction={doAction} onOpenIssue={onOpenIssue} />
       <ChatTimeline
         conv={conv}
         round={intake.liveRound ?? conv.round}
@@ -591,10 +655,10 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             })}
           />
         )}
-        {conv.dev_round && !conv.issue_id && !draft && (
+        {conv.dev_round && (!conv.issue_id || continued) && !draft && (
           <div className="flex flex-wrap items-center gap-2 rounded-xl bg-accentSoft px-3 py-2 text-sm">
             <span>需求看起来已经清楚了。</span>
-            <button type="button" disabled={privateLocked} onClick={() => void intake.decide({ kind: 'start', round: conv.dev_round! })} className="rounded-lg bg-accent px-3 py-1 text-sm text-white disabled:opacity-50">
+            <button type="button" data-testid="start-development" disabled={intakeLocked} onClick={() => void intake.decide({ kind: 'start', round: conv.dev_round! })} className="rounded-lg bg-accent px-3 py-1 text-sm text-white disabled:opacity-50">
               开始开发
             </button>
           </div>
@@ -670,7 +734,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             )}
           </div>
         )}
-        {(retryTalk || retryReply || retryUpload) && !busy && (
+        {((retryTalk || retryReply || retryUpload) || (continued && issueTargetPending)) && !busy && (
           <div className="flex items-center justify-between rounded-xl bg-accentSoft px-3 py-2 text-sm" role="status" data-testid="intent-pending">
             <span>结果未确认，重试将核对原操作。原操作为{retryReply ? (intent?.kind === 'reply' ? intent.label : '说明') : retryUpload ? '附件发送' : '工单留言'}。</span>
             <button
@@ -720,19 +784,19 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
               : '原问题已变更或已回答，已刷新原问题，未向新问题提交。请核对当前问题后再答复。'}
           </div>
         )}
-        {!devMode && !modelEnabled && (
+        {privateMode && !modelEnabled && (
           <p className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger" role="alert">
             需求讨论暂时不可用（讨论服务或模型未启用）。已有工单仍可查看和留言。
           </p>
         )}
-        {intake.notice && <p role="status" className="break-words text-sm">{intake.notice}</p>}
-        {intake.running && !intake.pending && (
+        {privateMode && intake.notice && <p role="status" className="break-words text-sm">{intake.notice}</p>}
+        {privateMode && intake.running && !intake.pending && (
           <p className="text-sm text-inkMuted" role="status">
             原会话正在处理本轮讨论。 <button type="button" className="text-accent underline" onClick={onRefresh}>刷新原会话</button>
           </p>
         )}
-        {intake.pending?.state === 'writing' && <p className="break-words text-sm" role="status">{intake.pending.message}</p>}
-        {intake.pending && intake.pending.state !== 'writing' && (
+        {privateMode && intake.pending?.state === 'writing' && <p className="break-words text-sm" role="status">{intake.pending.message}</p>}
+        {privateMode && intake.pending && intake.pending.state !== 'writing' && (
           <div className="space-y-1 rounded-lg bg-accentSoft px-3 py-2 text-sm">
             <p className="break-words" role={intake.pending.state === 'unknown' ? 'alert' : 'status'}>
               {intake.pending.message ?? '正在读取原会话…'}
@@ -753,6 +817,28 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             </div>
           </div>
         )}
+        {continued && devMode && (
+          <div className="flex flex-wrap items-center gap-2 text-xs" role="group" aria-label="发送目标" data-testid="composer-target">
+            <button
+              type="button"
+              aria-pressed={privateMode}
+              disabled={actionBusy || busy || issueTargetPending}
+              onClick={() => switchComposerOwner('private-talk')}
+              className={`rounded-md border px-2 py-0.5 ${privateMode ? 'border-accent text-accent' : 'border-line text-inkMuted hover:bg-surface'}`}
+            >
+              私有需求讨论
+            </button>
+            <button
+              type="button"
+              aria-pressed={!privateMode}
+              disabled={actionBusy || busy || issueTargetPending}
+              onClick={() => switchComposerOwner('issue')}
+              className={`rounded-md border px-2 py-0.5 ${!privateMode ? 'border-accent text-accent' : 'border-line text-inkMuted hover:bg-surface'}`}
+            >
+              工单留言
+            </button>
+          </div>
+        )}
         <div id="composer-recipient" className="text-xs text-inkMuted">
           <p className="font-medium text-ink">{recipient.label}</p>
           {recipient.detail && <p>{recipient.detail}</p>}
@@ -761,7 +847,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
           <p role="status" className="text-xs text-inkMuted">已写入工单评论，等待 Lead 回复。</p>
         )}
         <textarea
-          aria-label={devMode ? '开发对话输入框' : '需求讨论输入框'}
+          aria-label={privateMode ? '需求讨论输入框' : '开发对话输入框'}
           aria-describedby="composer-recipient"
           placeholder={recipient.placeholder}
           value={text}

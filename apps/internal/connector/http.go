@@ -295,10 +295,18 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeErr(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
-	if pe, ok := err.(*phaseErr); ok && pe.Status > 0 {
-		status = pe.Status
+	body := map[string]string{}
+	if pe, ok := err.(*phaseErr); ok {
+		if pe.Status > 0 {
+			status = pe.Status
+		}
+		// Additive machine-readable phase so clients can distinguish failure
+		// kinds (e.g. an accepted-but-unanswerable message, #952) without
+		// parsing the localized text.
+		body["phase"] = pe.Phase()
 	}
-	writeJSON(w, status, map[string]string{"error": redact(obs.HTTPError(w, err.Error()), nil)})
+	body["error"] = redact(obs.HTTPError(w, err.Error()), nil)
+	writeJSON(w, status, body)
 }
 
 func decodeJSON(r *http.Request, v any) error {

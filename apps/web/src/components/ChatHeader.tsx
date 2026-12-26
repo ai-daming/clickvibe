@@ -11,9 +11,13 @@ interface Props {
   modelEnabled: boolean
   actionBusy: boolean
   onAction: (action: string, text?: string) => Promise<boolean | void>
+  // #952: in-app read-only navigation to a verified association. The
+  // existing project+issue entry never creates an association and never
+  // moves attachments between conversations.
+  onOpenIssue?: (project: string, issue: string) => void
 }
 
-export default function ChatHeader({ conv, item: candidate, modelEnabled, actionBusy, onAction }: Props) {
+export default function ChatHeader({ conv, item: candidate, modelEnabled, actionBusy, onAction, onOpenIssue }: Props) {
   const item = scopedChatItem(conv, candidate)
   const turn = turnOf(conv, item, modelEnabled)
   const question = currentQuestion(item)
@@ -36,6 +40,56 @@ export default function ChatHeader({ conv, item: candidate, modelEnabled, action
           </span>
           {conv.archived_at && <span>已归档</span>}
         </div>
+        {conv.issues && conv.issues.length > 0 && (
+          <ul
+            className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs"
+            data-testid="conv-issues"
+            aria-label="关联工单"
+          >
+            {conv.issues.map((linked) => {
+              const current = linked.id === conv.issue_id
+              const url = safeHttpUrl(linked.url)
+              const label = `#${linked.id}${current ? '（当前）' : ''}`
+              const open = !current && onOpenIssue ? () => onOpenIssue(conv.project, linked.id) : null
+              return (
+                <li key={linked.id} className="flex items-baseline gap-1">
+                  {url ? (
+                    <a
+                      href={url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="underline hover:text-ink"
+                      aria-label={`关联工单 ${label}${current ? '' : '，在新页面查看'}`}
+                    >
+                      {label}
+                    </a>
+                  ) : open ? (
+                    <button
+                      type="button"
+                      onClick={open}
+                      className="underline hover:text-ink"
+                      aria-label={`关联工单 ${label}，查看工单`}
+                    >
+                      {label}
+                    </button>
+                  ) : (
+                    <span aria-label={`关联工单 ${label}`}>{label}</span>
+                  )}
+                  {url && open && (
+                    <button
+                      type="button"
+                      onClick={open}
+                      className="text-inkMuted underline hover:text-ink"
+                      aria-label={`关联工单 ${label}，查看工单`}
+                    >
+                      在工单中查看
+                    </button>
+                  )}
+                </li>
+              )
+            })}
+          </ul>
+        )}
       </div>
       {conv.issue_id && (
         <IssueActionMenu
