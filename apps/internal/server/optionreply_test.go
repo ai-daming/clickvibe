@@ -98,9 +98,9 @@ func TestLeadQuestionOptionsOnlyOnQuestions(t *testing.T) {
 		t.Fatal("plain comment with options must be rejected")
 	}
 	if err := s.Comment(ctx, pr.Name, id, p.Comment{
-		Role: "user", Text: "带绑定的留言", QuestionID: "q1",
+		Role: "user", Text: "带绑定的留言", QuestionID: "q-stale",
 	}); err == nil {
-		t.Fatal("plain comment with question_id must be rejected")
+		t.Fatal("comment with an unverifiable question_id must be rejected")
 	}
 
 	// A free-form reply is an answer only when it binds the actual live
