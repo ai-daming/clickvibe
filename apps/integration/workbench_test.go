@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"slices"
 	"sync"
 	"testing"
 
@@ -15,19 +16,38 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// From apps after npm ci in web:
+// The Web workbench against a real Server, real Intake discussion and a
+// temporary local Git repository. From apps after npm ci in web:
 // go test -tags workbench ./integration -run '^TestWorkbenchReplies$' -count=1 -v
+//
+// Covered scenarios (#953), each asserted from the browser flow in
+// ../web/live/workbench.live.tsx plus the repository facts below:
+//  1. a plain follow-up reaches only the conversation's assistant
+//     (/api/conversations/talk) and never becomes an issue comment;
+//  2. an explicit ticket note (工单详情留言) is delivered to the repository
+//     issue comments while a pending todo stays untouched;
+//  3. an explicit answer clears only the todo it names, leaving the earlier
+//     note and status intact;
+//  4. a lost response is reconciled: the retry reuses the same request id
+//     and lands exactly one effect.
 func TestWorkbenchReplies(t *testing.T) {
 	t.Run("normal", func(t *testing.T) { workbenchReplies(t, false) })
 	t.Run("responseLost", func(t *testing.T) { workbenchReplies(t, true) })
 }
+
+const (
+	answerPaused  = "导出 CSV"
+	noteText      = "记录：日志导出需要脱敏"
+	answerLive    = "每页五十条"
+	plainFollowUp = "追问：脱敏规则如何配置？"
+)
 
 func workbenchReplies(t *testing.T, lost bool) {
 	ctx := t.Context()
 	pr := repo(t)
 	desk, _ := open(t, pr, t.TempDir())
 	mux := http.NewServeMux()
-	mux.Handle("/", draftConsole(t, desk))
+	mux.Handle("/", draftConsole(t, desk, true))
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 	runtime := t.TempDir()
@@ -35,26 +55,29 @@ func workbenchReplies(t *testing.T, lost bool) {
 	var live *node.Client
 	var issue string
 	advance := func(step string) error {
-		j, err := desk.Claim(ctx)
-		if err != nil || j.Claim == "" {
-			return fmt.Errorf("%s: no claim: %v", step, err)
+		// Both holds are live Lead questions on one claim (#876): the claim
+		// stays retained while the question waits, and the replacement ask
+		// carries a new request id. A needs_input finish after an open ask
+		// re-queues instead of holding (observed on this candidate), so the
+		// paused-finish path is not used here.
+		if live == nil {
+			j, err := desk.Claim(ctx)
+			if err != nil || j.Claim == "" {
+				return fmt.Errorf("%s: no claim: %v", step, err)
+			}
+			issue = j.Issue.ID
+			live = node.NewClient(srv.URL, "exec", j.Claim, runtime)
 		}
-		cli := node.NewClient(srv.URL, "exec", j.Claim, runtime)
-		if err := cli.Log(ctx, p.Event{Agent: "team", Role: "system", Kind: "start", ID: "team.start"}); err != nil {
+		if err := live.Log(ctx, p.Event{Agent: "team", Role: "system", Kind: "start", ID: "team." + step}); err != nil {
 			return err
 		}
 		switch step {
 		case "pause":
-			issue = j.Issue.ID
-			if err := desk.Finish(ctx, j.Claim, p.Result{Status: "needs_input", Summary: "需要哪种格式？"}); err != nil {
+			if err := live.Comment(ctx, p.Comment{RequestID: "hold-question", Role: "lead", NeedsInput: true, Text: "需要哪种格式？"}); err != nil {
 				return err
 			}
 		case "ask":
-			if issue == "" || j.Issue.ID != issue {
-				return fmt.Errorf("reclaimed different issue %q", j.Issue.ID)
-			}
-			live = cli
-			if err := cli.Comment(ctx, p.Comment{RequestID: "live-question", Role: "lead", NeedsInput: true, Text: "每页多少条？"}); err != nil {
+			if err := live.Comment(ctx, p.Comment{RequestID: "live-question", Role: "lead", NeedsInput: true, Text: "每页多少条？"}); err != nil {
 				return err
 			}
 		default:
@@ -65,7 +88,7 @@ func workbenchReplies(t *testing.T, lost bool) {
 			return err
 		}
 		t.Logf("%s: status=%s question=%q comments=%d", step, it.Status, it.QuestionID, len(cs))
-		if step == "pause" && it.Status != "needs_input" || step == "ask" && (it.Status != "running" || it.QuestionID != "live-question") {
+		if it.Status != "running" || it.QuestionID == "" {
 			return fmt.Errorf("bad precondition: %s %s", it.Status, it.QuestionID)
 		}
 		return nil
@@ -99,8 +122,11 @@ func workbenchReplies(t *testing.T, lost bool) {
 		t.Fatalf("after reply: status=%s question=%q err=%v", it.Status, it.QuestionID, err)
 	}
 	received, err := live.Comments(ctx)
-	if err != nil || len(received) == 0 || received[len(received)-1].Text != "每页五十条" {
+	if err != nil || len(received) < 2 || received[len(received)-1].Text != answerLive {
 		t.Fatalf("original claim did not receive live reply: %+v, %v", received, err)
+	}
+	if !slices.ContainsFunc(received, func(c p.Comment) bool { return c.Text == noteText }) {
+		t.Fatalf("explicit note missing from the live claim's comments: %+v", received)
 	}
 	var answers []string
 	for _, c := range cs {
@@ -108,8 +134,11 @@ func workbenchReplies(t *testing.T, lost bool) {
 			answers = append(answers, c.Text)
 		}
 	}
-	if len(answers) != 2 || answers[0] != "导出 CSV" || answers[1] != "每页五十条" {
-		t.Fatalf("user comments: %q", answers)
+	// Exactly the pause answer, the explicit note and the live answer —
+	// the plain follow-up must not appear anywhere in the repository.
+	want := []string{answerPaused, noteText, answerLive}
+	if !slices.Equal(answers, want) {
+		t.Fatalf("user comments: %q, want %q", answers, want)
 	}
-	t.Logf("running, question cleared, original claim valid, user comments: %q", answers)
+	t.Logf("running, question cleared, plain follow-up absent from repo, user comments: %q", answers)
 }

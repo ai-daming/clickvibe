@@ -137,24 +137,26 @@ describe('TodoReply（待答问题显式答复）', () => {
     expect(screen.getByText('追问会发给需求助手，不会清除该待办；此处只处理对应问题。')).toBeTruthy()
   })
 
-  it('目标或问题变化时作废旧 request_id，草稿保留', async () => {
-    const ids: string[] = []
+  it('问题或等待身份变化后重试仍核对原意图，草稿保留', async () => {
+    const bodies: Record<string, unknown>[] = []
     stubFetch((_path, init) => {
-      ids.push(String(postBody(init).request_id))
+      bodies.push(postBody(init))
       return new Response(JSON.stringify({ error: 'x' }), { status: 503 })
     })
     const user = userEvent.setup()
     const { rerender } = render(<TodoReply {...base} />)
     await user.type(screen.getByLabelText('答复内容'), '内容')
     await user.click(screen.getByRole('button', { name: '发送答复' }))
-    await waitFor(() => expect(ids.length).toBe(1))
+    await waitFor(() => expect(bodies.length).toBe(1))
     rerender(<TodoReply {...base} questionId="q-2" waitId="w-2" />)
     expect(screen.getByLabelText('答复内容')).toHaveValue('内容')
     await user.click(screen.getByRole('button', { name: '发送答复' }))
-    await waitFor(() => expect(ids.length).toBe(2))
-    // New identity after the target moved: the old request can never
-    // reconcile against the wrong question.
-    expect(ids[1]).not.toBe(ids[0])
+    await waitFor(() => expect(bodies.length).toBe(2))
+    // The retry reconciles the pinned original authorization: same request
+    // id, same expected wait — the moved question is never answered by this
+    // retry, the Server refuses the stale wait as a definite conflict.
+    expect(bodies[1].request_id).toBe(bodies[0].request_id)
+    expect(bodies[1].expected_wait_id).toBe('w-1')
   })
 })
 

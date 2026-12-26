@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen } from '@testing-library/react'
+import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ChatPane from './components/ChatPane'
 import { jsonResponse, makeConv, makeItem } from './test/helpers'
@@ -164,19 +164,20 @@ describe('#950 plain comment vs explicit answer', () => {
     await user.type(screen.getByLabelText('需求讨论输入框'), '方案 B')
     await user.click(screen.getByTestId('send-answer'))
     expect(await screen.findByTestId('intent-pending')).toHaveTextContent('答复')
-    // While the old reply awaits reconciliation the main action is not a
-    // plain send: it is explicitly a reply-reconcile operation, and the
-    // help text says so.
-    expect(screen.getByRole('button', { name: '核对原答复' })).toBeEnabled()
-    expect(screen.queryByRole('button', { name: '发送' })).not.toBeInTheDocument()
-    // The question is replaced: the labelled reconcile entry stays, still
-    // bound to the original request. Ctrl+Enter triggers the same
-    // reconciliation as the button — it must not become a plain comment.
+    // While the old reply awaits reconciliation the reconciliation lives in
+    // its explicit entry (intent-retry); #953: the main action stays a
+    // plain send — a send whose text coincides with the answer still goes
+    // to the assistant, never into the reply path.
+    expect(screen.getByTestId('intent-retry')).toBeEnabled()
+    expect(screen.getByRole('button', { name: '发送' })).toBeEnabled()
+    // The question is replaced: the explicit reconcile entry stays, still
+    // bound to the original request. #953: Ctrl+Enter is an ordinary send
+    // and must not reconcile implicitly — the retry is button-only.
     view.update(makeConv({ issue_id: '42', continued_discussion: true }), activeQuestion('q-new'), [
       lead('请选择新模型方案', 'q-new', ['方案 A', '方案 B']),
     ])
-    expect(screen.getByRole('button', { name: '核对原答复' })).toBeEnabled()
-    fireEvent.keyDown(screen.getByLabelText('需求讨论输入框'), { key: 'Enter', ctrlKey: true })
+    expect(screen.getByTestId('intent-retry')).toBeEnabled()
+    await user.click(screen.getByTestId('intent-retry'))
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
     expect(fetchMock.mock.calls.map(([p]) => p)).toEqual(['/api/actions', '/api/actions'])
     const [first, retry] = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))
