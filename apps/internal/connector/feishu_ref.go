@@ -248,7 +248,10 @@ func fsIDTail(id string) string {
 
 // recentFSRefs returns up to limit recent refs of the job's strict scope in
 // ledger order (oldest first among the returned window), excluding the
-// incoming message itself. The same isolation rules as resolveFSRef apply:
+// incoming message itself. Only quotable conversation kinds (user and
+// assistant messages) count toward the window: issue cards are filtered
+// before truncation, so newly recorded cards can never squeeze the last
+// visible conversation out of a bounded follow-up context. The same isolation rules as resolveFSRef apply:
 // group refs need the same non-empty topic root, p2p refs the same sender
 // identity under any later root of the same chat. Unknown scope never
 // matches.
@@ -262,6 +265,9 @@ func (h *feishuHub) recentFSRefs(job fsJob, limit int) []fsRef {
 	for _, ref := range h.eng.st.st.Refs {
 		if ref.MsgID == "" || ref.MsgID == job.MsgID || ref.AppID != job.AppID ||
 			ref.Chat != job.Chat || ref.Project != job.Project {
+			continue
+		}
+		if ref.Kind != fsRefUser && ref.Kind != fsRefAssistant {
 			continue
 		}
 		if job.Kind == fsChatP2P {

@@ -249,6 +249,108 @@ func TestFSQuoteFollowUpRecentContext(t *testing.T) {
 	}
 }
 
+// Joint webhook acceptance (#954): two users in one group topic continue
+// through issue creation and after the issue is closed, and the test
+// distinguishes which layer actually handled each message — draft
+// preparation, issue creation, or a post-association discussion round —
+// never a desk comment, never a second issue.
+func TestFSQuoteJointWebhookCreationClosureDiscussion(t *testing.T) {
+	var createCalls int
+	ft := newFeishuTest(t, testDraftJSON, func(d *mockDesk) { d.createHook = func() { createCalls++ } })
+	ft.eng.cfg.FeishuDiscussion = true
+
+	// Speaker A opens the topic; the scripted model prepares a draft only.
+	if res, _ := ft.postEvent(fsMsgBody("evt-j1", "om_a", "om_a", "oc_j", "group", "user", fsOIDA, "登录超时需要修复")); res != 200 {
+		t.Fatalf("first event: %d", res)
+	}
+	req := ft.feishu.waitReply(t)
+	if !strings.Contains(req.text, "【草稿 v1】") {
+		t.Fatalf("first round must be the draft layer, got %q", req.text)
+	}
+	if createCalls != 0 {
+		t.Fatalf("draft round must not create an issue, calls %d", createCalls)
+	}
+
+	// A confirms; the model requests the draft tool and the server creates
+	// the issue — exactly one creation, from the draft layer.
+	ft.eng.cfg.setModel(t, toolCLI(t, "cv_use_draft", "{}", true))
+	if res, _ := ft.postEvent(fsMsgBody("evt-j2", "om_a2", "om_a", "oc_j", "group", "user", fsOIDA, "就按刚才这个做吧")); res != 200 {
+		t.Fatalf("confirm event: %d", res)
+	}
+	req = ft.feishu.waitReply(t)
+	if !strings.Contains(req.text, "已创建 Issue") {
+		t.Fatalf("confirm reply: %q", req.text)
+	}
+	if createCalls != 1 || len(ft.desk.created) != 1 {
+		t.Fatalf("creation calls %d, created %+v", createCalls, ft.desk.created)
+	}
+	issue := ft.desk.created[0]
+
+	// Speaker B plainly continues the same topic: an intake discussion round
+	// answers, with no new issue and no desk comment.
+	ft.eng.cfg.setModel(t, draftScript("已了解，继续讨论。"))
+	if res, _ := ft.postEvent(fsMsgBodyParent("evt-j3", "om_b", "om_a", "om_a", "oc_j", "group", fsOIDB, "移动端也有")); res != 200 {
+		t.Fatalf("B follow-up: %d", res)
+	}
+	req = ft.feishu.waitReply(t)
+	if !strings.Contains(req.text, "继续讨论") {
+		t.Fatalf("bound follow-up must be handled by the discussion layer, got %q", req.text)
+	}
+	if createCalls != 1 || len(ft.desk.comments) != 0 {
+		t.Fatalf("discussion layer must not create or comment: calls %d comments %+v", createCalls, ft.desk.comments)
+	}
+
+	// The issue closes on the desk; ordinary messages still go to the
+	// discussion layer — never a comment, never a new issue.
+	ft.desk.addItem("demo", protocol.Item{Issue: issue, Status: "closed"})
+	if res, _ := ft.postEvent(fsMsgBodyParent("evt-j4", "om_b2", "om_a", "om_a", "oc_j", "group", fsOIDB, "关闭了还能继续说吗")); res != 200 {
+		t.Fatalf("post-closure follow-up: %d", res)
+	}
+	req = ft.feishu.waitReply(t)
+	if !strings.Contains(req.text, "继续讨论") {
+		t.Fatalf("post-closure message must stay in the discussion layer, got %q", req.text)
+	}
+	if createCalls != 1 || len(ft.desk.comments) != 0 {
+		t.Fatalf("post-closure must not create or comment: calls %d comments %+v", createCalls, ft.desk.comments)
+	}
+}
+
+// Regression: cards are filtered before the recent-window truncation, so
+// newly recorded issue cards never squeeze the last visible conversation
+// messages out of a bounded follow-up context.
+func TestFSQuoteFollowUpCardsDoNotSqueezeWindow(t *testing.T) {
+	hub, _ := newFSRefHub(t, "")
+	a := fsRefGroupJob("cli_a", "demo", "oc_g", "om_root", "ou_aaa11", "om_a")
+	a.Text = "需求：登录超时"
+	if err := hub.recordFSRef(a.ref()); err != nil {
+		t.Fatalf("record A: %v", err)
+	}
+	reply := fsAssistantRef(a, "om_reply")
+	reply.Text = "已收到，先复现。"
+	if err := hub.recordFSRef(reply); err != nil {
+		t.Fatalf("record reply: %v", err)
+	}
+	// Two cards arrive after the visible conversation (e.g. start-work and
+	// review cards recorded on the card delivery path).
+	for i, id := range []string{"om_card1", "om_card2"} {
+		card := fsCardRef(a, id, "954", "card:tpl")
+		card.Text = "卡片文字不应出现在接话上下文"
+		card.Fact = "review:" + string(rune('0'+i))
+		if err := hub.recordFSRef(card); err != nil {
+			t.Fatalf("record card %d: %v", i, err)
+		}
+	}
+	b := fsRefGroupJob("cli_a", "demo", "oc_g", "om_root", "ou_b", "om_b")
+	b.Text = "移动端也有"
+	got := hub.quoteContext(b)
+	if !strings.Contains(got, "登录超时") || !strings.Contains(got, "复现") {
+		t.Fatalf("visible messages must survive two new cards: %q", got)
+	}
+	if strings.Contains(got, "卡片") || strings.Contains(got, "954") || strings.Contains(got, "tpl") {
+		t.Fatalf("cards must not enter the follow-up window: %q", got)
+	}
+}
+
 // The legacy bound route keeps its semantics: the desk comment carries the
 // sender's original words only — never the quote annotation — and a
 // near-limit original message still passes validation.
