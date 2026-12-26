@@ -298,3 +298,160 @@ func TestStatusProjectTasksFailureScopedAndRecovering(t *testing.T) {
 		t.Fatalf("a recovered read must drop the diagnostic: %s", w.Body.String())
 	}
 }
+
+// hookListHost wraps the fixture so one deterministic lease mutation can
+// run during the overview's slow host read, standing in for a concurrent
+// Runner claim or release/expiry at a fixed point in the read.
+type hookListHost struct {
+	*fixture
+	once   atomic.Bool
+	during func()
+}
+
+func (h *hookListHost) List(ctx context.Context) ([]p.Issue, error) {
+	issues, err := h.fixture.List(ctx)
+	if err == nil && h.once.CompareAndSwap(false, true) && h.during != nil {
+		h.during()
+	}
+	return issues, err
+}
+
+// repeatListHost returns every issue twice, standing in for a host whose
+// List can repeat one identity; the queued count must still count it once.
+type repeatListHost struct {
+	*fixture
+}
+
+func (h *repeatListHost) List(ctx context.Context) ([]p.Issue, error) {
+	issues, err := h.fixture.List(ctx)
+	return append(issues, issues...), err
+}
+
+// TestStatusProjectTasksClaimDuringRead claims an issue mid-read, at the
+// fixed point where the host List runs before the single lease snapshot is
+// captured. The issue must land in exactly one column: running 1 and one
+// fewer available, visible as an active Team — never both, never neither —
+// and the next refresh without a concurrent mutation stays stable.
+func TestStatusProjectTasksClaimDuringRead(t *testing.T) {
+	t.Parallel()
+	s, clock, h, fd, _, _ := tasksServer(t, func(ids ...string) []p.Issue {
+		out := make([]p.Issue, 0, len(ids))
+		for _, id := range ids {
+			out = append(out, p.Issue{ID: id, Title: "work", Body: "goal"})
+		}
+		return out
+	})
+	hooked := &hookListHost{fixture: fd, during: func() {
+		addLease(s, clock, "cmid", "demo", "d1", clock.Now().Add(time.Minute))
+	}}
+	s.hosts["demo"] = hooked
+	live := clock.Now().Add(time.Minute)
+	// A second project keeps a running Team so the totals prove scoping.
+	addLease(s, clock, "cz", "zeta", "z2", live)
+
+	_, v := tasksGet(h, "?project_tasks=1")
+	assertTasksRow(t, v, "demo", 1, 18)
+	assertTasksRow(t, v, "gamma", 0, 1)
+	assertTasksRow(t, v, "zeta", 1, 6)
+	if len(v.Teams) != 2 {
+		t.Fatalf("the mid-read claim must be visible as a Team: %+v", v.Teams)
+	}
+	// The next refresh, with no further concurrent mutation, is stable.
+	_, v = tasksGet(h, "?project_tasks=1")
+	assertTasksRow(t, v, "demo", 1, 18)
+	assertTasksRow(t, v, "zeta", 1, 6)
+	if len(v.Teams) != 2 {
+		t.Fatalf("the teams must stay stable on refresh: %+v", v.Teams)
+	}
+}
+
+// TestStatusProjectTasksReleaseDuringRead expires and releases leases
+// mid-read. An expiry during the read drops the issue from the Team list
+// and the running count and returns it to available on the same refresh;
+// a release inside its window keeps the existing release-transition
+// visibility — the Team stays, running stays — while the issue still does
+// not reappear as available.
+func TestStatusProjectTasksReleaseDuringRead(t *testing.T) {
+	t.Parallel()
+	s, clock, h, fd, _, _ := tasksServer(t, func(ids ...string) []p.Issue {
+		out := make([]p.Issue, 0, len(ids))
+		for _, id := range ids {
+			out = append(out, p.Issue{ID: id, Title: "work", Body: "goal"})
+		}
+		return out
+	})
+	live := clock.Now().Add(time.Minute)
+	addLease(s, clock, "cexp", "demo", "d1", live)
+	addLease(s, clock, "crel", "demo", "d2", live)
+	hooked := &hookListHost{fixture: fd, during: func() {
+		s.leases.Lock()
+		s.active["cexp"].Until = clock.Now().Add(-time.Second) // expiry mid-read
+		s.active["crel"].Released = true                       // released inside its window
+		s.leases.Unlock()
+	}}
+	s.hosts["demo"] = hooked
+
+	_, v := tasksGet(h, "?project_tasks=1")
+	assertTasksRow(t, v, "demo", 1, 18)
+	if len(v.Teams) != 1 || v.Teams[0].Issue != "d2" {
+		t.Fatalf("the expired lease must leave the Teams while the released lease keeps the existing release-transition visibility: %+v", v.Teams)
+	}
+	// Next refresh, without further mutation: stable.
+	_, v = tasksGet(h, "?project_tasks=1")
+	assertTasksRow(t, v, "demo", 1, 18)
+	if len(v.Teams) != 1 || v.Teams[0].Issue != "d2" {
+		t.Fatalf("the release transition must stay stable on refresh: %+v", v.Teams)
+	}
+}
+
+// TestStatusProjectTasksListRepeatDedupe pins the dedupe rule: a host List
+// that repeats one issue identity counts it once in the queued column.
+func TestStatusProjectTasksListRepeatDedupe(t *testing.T) {
+	t.Parallel()
+	s, _, h, fd, _, _ := tasksServer(t, func(ids ...string) []p.Issue {
+		out := make([]p.Issue, 0, len(ids))
+		for _, id := range ids {
+			out = append(out, p.Issue{ID: id, Title: "work", Body: "goal"})
+		}
+		return out
+	})
+	s.hosts["demo"] = &repeatListHost{fixture: fd}
+	_, v := tasksGet(h, "?project_tasks=1")
+	assertTasksRow(t, v, "demo", 0, 19)
+	assertTasksRow(t, v, "gamma", 0, 1)
+	assertTasksRow(t, v, "zeta", 0, 7)
+}
+
+// TestStatusProjectTasksDependencyActual pins the actual dependency
+// semantics rather than a second resolver: a declared dependency presents
+// as available (with its references shown) until a claim evaluates it and
+// arms the wait note, after which the same existing projection reads
+// blocked and drops out of the queued count on the next refresh.
+func TestStatusProjectTasksDependencyActual(t *testing.T) {
+	t.Parallel()
+	s, _, h, fd, _, _ := tasksServer(t, func(ids ...string) []p.Issue {
+		out := make([]p.Issue, 0, len(ids))
+		for _, id := range ids {
+			out = append(out, p.Issue{ID: id, Title: "work", Body: "goal"})
+		}
+		return out
+	})
+	// d1 declares a dependency on d2; both are otherwise plain.
+	fd.mu.Lock()
+	for i := range fd.issues {
+		if fd.issues[i].ID == "d1" {
+			fd.issues[i].Dependencies = []string{"#d2"}
+		}
+	}
+	fd.mu.Unlock()
+
+	_, v := tasksGet(h, "?project_tasks=1")
+	assertTasksRow(t, v, "demo", 0, 19)
+
+	// The smallest real evaluation: Claim's own dependency check arms the
+	// wait note via setBlockedWait; simulate the note a rejected claim
+	// leaves behind, using the existing helper (no second resolver).
+	s.setBlockedWait(s.projects["demo"], "d1", "等待依赖 demo#d2", []string{"demo#d2"})
+	_, v = tasksGet(h, "?project_tasks=1")
+	assertTasksRow(t, v, "demo", 0, 18)
+}
