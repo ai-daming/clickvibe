@@ -153,17 +153,12 @@ func (c *Client) Items(ctx context.Context, project string) ([]p.Item, error) {
 	return *out.Items, nil
 }
 
-// Item returns one issue of one project, without internal details.
+// Item returns one issue of one project without the optional evidence
+// sidecar. Callers that need the #952 delivery/runtime projection use
+// ItemWithEvidence through the same authenticated item path.
 func (c *Client) Item(ctx context.Context, project, issue string) (p.Item, error) {
-	var it p.Item
-	q := "project=" + url.QueryEscape(project) + "&issue=" + url.QueryEscape(issue)
-	if err := c.call(ctx, Prefix+"item", q, nil, &it); err != nil {
-		return p.Item{}, err
-	}
-	if it.Issue.ID == "" {
-		return p.Item{}, &Failure{"item", "missing issue ID"}
-	}
-	return it, nil
+	it, _, err := c.ItemWithEvidence(ctx, project, issue)
+	return it, err
 }
 
 // Create creates an issue through the scope's create callback.

@@ -66,6 +66,17 @@ type Config struct {
 	Intake   Endpoint
 	Token    string
 	Registry *intakeapi.Registry
+	// WebDiscussion opts the Web channel into the post-binding Intake
+	// discussion (#952): a conversation that already carries an issue
+	// association keeps running Intake rounds (with the associated issue
+	// context) instead of refusing. Legacy default (false) keeps the
+	// previous routing unchanged.
+	WebDiscussion bool
+	// FeishuDiscussion opts the Feishu channel into the same capability:
+	// ordinary text in a bound topic becomes an Intake round instead of a
+	// desk comment. Explicit actions and legacy callbacks are unaffected.
+	// Legacy default (false) keeps posting ordinary text as a comment.
+	FeishuDiscussion bool
 	// discussFn, when set, replaces the HTTP /v1/discuss call. Tests use it
 	// to exercise the engine's round handling without a model; production
 	// code never sets it.

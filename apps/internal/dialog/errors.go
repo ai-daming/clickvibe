@@ -53,6 +53,9 @@ type PhaseError struct {
 
 func (e *PhaseError) Error() string { return e.phase + ": " + e.msg }
 
+// Phase returns the machine-readable failure phase.
+func (e *PhaseError) Phase() string { return e.phase }
+
 func Failf(phase, format string, args ...any) error {
 	return &PhaseError{phase: phase, msg: fmt.Sprintf(format, args...), Status: 500}
 }

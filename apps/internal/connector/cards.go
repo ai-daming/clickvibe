@@ -192,12 +192,40 @@ func (h *feishuHub) saveActionCard(convID, msgID, key string) {
 
 // cardConvLocked returns the original (non-reused) feishu conversation bound
 // to a topic, or nil when nothing matches; chat "" matches any chat (send
-// path). The caller must already hold h.eng.mu.
+// path). The caller must already hold h.eng.mu. On an opted-in channel
+// (#952) the issue may be any association of the conversation, and a reused
+// binding still matches, so progress, attention and completion cards for a
+// second associated issue reach the same original topic with that exact
+// issue bound in the card; the legacy filters stay in force otherwise.
 func (h *feishuHub) cardConvLocked(chat, root, project, issue string) *conversation {
+	multi := h.eng.discussionEnabled("feishu")
 	for _, c := range h.eng.st.st.Convs {
-		if c.Kind == "feishu" && (chat == "" || c.Chat == chat) && c.Root == root && !c.Reused &&
-			c.Project == project && c.IssueID == issue && h.eng.fsBotMatch(c) &&
-			(h.cfg.socketChat == "" || h.cfg.socketChat == c.Chat) {
+		// An empty issue matches only an unbound conversation (start cards).
+		boundTo := c.IssueID == "" && issue == ""
+		if issue != "" {
+			boundTo = c.hasIssue(issue)
+		}
+		if c.Kind == "feishu" && (chat == "" || c.Chat == chat) && c.Root == root &&
+			c.Project == project && h.eng.fsBotMatch(c) &&
+			(h.cfg.socketChat == "" || h.cfg.socketChat == c.Chat) && boundTo &&
+			(multi || (!c.Reused && c.IssueID == issue)) {
+			return c
+		}
+	}
+	return nil
+}
+
+// startConvLocked locates the proposer's discussion conversation for one
+// topic; the caller holds h.eng.mu.
+func (h *feishuHub) startConvLocked(chat, root, openID string) *conversation {
+	user := fsIdentity(fsChatGrp, chat, root, openID)
+	multi := h.eng.discussionEnabled("feishu")
+	for _, c := range h.eng.st.st.Convs {
+		if c.Kind != "feishu" || c.Root != root || c.Project != h.cfg.Project || !h.eng.fsBotMatch(c) ||
+			(c.User != user && c.User != fsIdentity(fsChatP2P, chat, root, openID)) {
+			continue
+		}
+		if multi || (!c.Reused && c.IssueID == "") {
 			return c
 		}
 	}
@@ -498,7 +526,13 @@ func (h *feishuHub) reject(openID, chat string, b cardBind, text string) string 
 		return "未授权用户，禁止操作"
 	}
 	owner := h.cardConvLocked(chat, b.Root, b.Project, b.Issue)
-	if b.Action == "approve" {
+	if b.Action == "start" {
+		// A start button binds a round token instead of an issue: the
+		// conversation is located by topic and proposer. On an opted-in
+		// channel an already-bound conversation may start again (#952); the
+		// legacy filter stays in force otherwise.
+		owner = h.startConvLocked(chat, b.Root, openID)
+	} else if b.Action == "approve" {
 		if !containsID(h.cfg.Approvers, openID) {
 			return "仅本群审批名单中的成员可以批准"
 		}
@@ -850,14 +884,27 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 			color: "red"})
 	}
 	user := fsIdentity(fsChatGrp, chat, b.Root, openID)
+	multi := h.eng.discussionEnabled("feishu")
 	h.eng.mu.Lock()
 	id, owner := "", ""
 	for _, c := range h.eng.st.st.Convs {
-		if c.Kind == "feishu" && c.Root == b.Root && !c.Reused && c.Project == h.cfg.Project && c.IssueID == "" &&
-			h.eng.fsBotMatch(c) &&
-			(c.User == user || c.User == fsIdentity(fsChatP2P, chat, b.Root, openID)) {
+		if c.Kind != "feishu" || c.Root != b.Root || c.Project != h.cfg.Project ||
+			!h.eng.fsBotMatch(c) ||
+			(c.User != user && c.User != fsIdentity(fsChatP2P, chat, b.Root, openID)) {
+			continue
+		}
+		if !multi && (c.Reused || c.IssueID != "") {
+			continue
+		}
+		// Opted-in channel: a bound conversation may start again; prefer the
+		// conversation whose live round token matches the card, and let the
+		// engine re-check the token as the final authority.
+		if multi && c.DevRound != "" && c.DevRound == b.Round {
 			id, owner = c.ID, c.User
 			break
+		}
+		if id == "" {
+			id, owner = c.ID, c.User
 		}
 	}
 	h.eng.mu.Unlock()

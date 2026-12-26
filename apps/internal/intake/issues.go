@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -35,10 +36,11 @@ type issueAccess struct {
 	// project. The callback carries the round context; failures surface to
 	// the model as a retriable tool error without ending the round.
 	listItems func(ctx context.Context) ([]protocol.Item, error)
-	// readItem returns one issue of the fixed project by ID. Unknown,
+	// readItem returns one issue of the fixed project by ID plus the
+	// optional read-only delivery/runtime evidence sidecar (#952). Unknown,
 	// closed or cross-project IDs follow the same project-isolation rules
 	// as validateDuplicates.
-	readItem func(ctx context.Context, id string) (protocol.Item, error)
+	readItem func(ctx context.Context, id string) (protocol.Item, *intakeapi.IssueEvidence, error)
 	// prepareTried records that cv_prepare_issue was attempted this round,
 	// even when it failed before a snapshot was stored. Tool state, not
 	// reply content, decides whether the no-submission guard applies.
@@ -48,6 +50,13 @@ type issueAccess struct {
 	// prepared snapshot matching the current open set; a nil snapshot
 	// blocks submission.
 	prepared *preparedSnapshot
+	// associated lists the issue IDs the Connector bound to this round's
+	// conversation (#952). The Connector is the single source of the
+	// association; the model can neither add nor widen it. Associated
+	// issues are rendered in the round's context and stay readable through
+	// cv_issues by ID, including closed and merged ones that the open list
+	// never shows.
+	associated []string
 }
 
 // preparedSnapshot is the full contract plus the duplicate-check snapshot
@@ -63,12 +72,15 @@ type preparedSnapshot struct {
 // newIssueAccess binds on-demand issue reading to one round's authenticated
 // project. Both callbacks fail independently: a list failure never ends the
 // round, it surfaces to the model as a retriable tool error.
-func newIssueAccess(ctx context.Context, project string, desk *intakeapi.Client) *issueAccess {
+func newIssueAccess(ctx context.Context, project string, desk *intakeapi.Client, associated []string) *issueAccess {
 	return &issueAccess{
 		ctx:       ctx,
 		project:   project,
 		listItems: func(_ context.Context) ([]protocol.Item, error) { return desk.Items(ctx, project) },
-		readItem:  func(_ context.Context, id string) (protocol.Item, error) { return desk.Item(ctx, project, id) },
+		readItem: func(_ context.Context, id string) (protocol.Item, *intakeapi.IssueEvidence, error) {
+			return desk.ItemWithEvidence(ctx, project, id)
+		},
+		associated: associated,
 	}
 }
 
@@ -101,6 +113,49 @@ func (a *issueAccess) prepare() (string, error) {
 	a.prepared = &preparedSnapshot{Items: items, Digest: issueDigest(items)}
 	a.mu.Unlock()
 	return buildPreparePrompt(a.project, items, nil, "", nil, issueContract), nil
+}
+
+// associatedContext renders the round's associated-issue context section.
+// It names only the IDs the Connector supplied; it fetches nothing, so an
+// unavailable callback never blocks the round from building — the model
+// reads the issues on demand through cv_issues and reports any gap.
+func (a *issueAccess) associatedContext() string {
+	ids := a.associated
+	if len(ids) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n\n# Associated Issues\n\n")
+	b.WriteString("本轮会话已关联以下工单（ID 由系统提供，模型不能增删或扩大关联）：" + strings.Join(prefixEach("#", ids), "、") + "。\n")
+	b.WriteString("回答关于这些工单的问题时，用 cv_issues 传入工单 ID 读取其完整内容与服务端只读证据作为依据，并引用工单号；已关闭或已合并的工单不会出现在开放列表里，但仍可按 ID 读取。只能读取当前项目内可见的工单，不能跨项目、不能把未关联工单说成本轮关联。\n")
+	b.WriteString("证明确实发生的事实要分开说：PR 是否已合并（merged）、交付记录中的测试/检查/评审依据（是否有验证记录，不等于必然通过）、是否已上线（无部署记录就明确说未知）；已合并不能推断已测试或已上线。\n")
+	b.WriteString("模型证据要区分来源：snapshot 是当前活动运行的实时观测，last-reported 是历史归档上报；配置的默认模型不等于实际执行的模型，没有观测或默认模型记录时如实说未知，不要从启动命令猜测。\n")
+	b.WriteString("读取失败或证据带 gaps 时先回答已知部分，指出具体哪个工单、哪个字段或哪个来源暂时读不到；恢复后按同一 ID 继续查。\n")
+	b.WriteString("本轮讨论只做答复：不发表评论，不修改工单正文，不重开已关闭工单；追加需求按现状讨论，未经用户明确要求不新建工单，也不能用本轮引用的旧授权代替新的明确授权。\n")
+	return b.String()
+}
+
+// prefixEach prefixes each id, keeping the caller's order.
+func prefixEach(prefix string, ids []string) []string {
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = prefix + id
+	}
+	return out
+}
+
+// outcomeText renders a verified terminal outcome as bounded text.
+func outcomeText(o protocol.HistoryOutcome) string {
+	switch o {
+	case protocol.OutcomeDelivered:
+		return "已交付（合并与关闭均有据可查）"
+	case protocol.OutcomeClosed:
+		return "已关闭（来源主机关闭，无本地交付记录）"
+	case protocol.OutcomeCancelled:
+		return "已取消"
+	default:
+		return ""
+	}
 }
 
 // renderIssueList renders the short dedup overview: open issues only, title
@@ -136,30 +191,252 @@ func writeIssueSummary(b *strings.Builder, it protocol.Item) {
 }
 
 // renderIssueDetail renders one issue's full contract for cv_issues with an
-// ID: complete body, status, execution detail and PR, bounded by clipping.
-func renderIssueDetail(it protocol.Item) string {
+// ID: complete body, status, execution detail, delivery/runtime evidence and
+// PR state, bounded by clipping. Missing evidence is stated as a gap, never
+// filled by inference.
+func renderIssueDetail(it protocol.Item, ev *intakeapi.IssueEvidence) string {
 	var b strings.Builder
 	quote := func(s string) { b.WriteString("> " + strings.ReplaceAll(s, "\n", "\n> ") + "\n") }
 	b.WriteString("# Issue " + it.Issue.ID + "\n\n")
 	quote("Title: " + it.Issue.Title)
+	if it.Issue.URL != "" {
+		quote("URL: " + it.Issue.URL)
+	}
 	if len(it.Issue.Labels) > 0 {
 		quote("Labels: " + strings.Join(it.Issue.Labels, ", "))
 	}
 	b.WriteString("\n> Body:\n")
 	quote(clipRunes(it.Issue.Body, issueDetailBodyClip))
 	quote("Status: " + statusText(it.Status) + " " + it.Status)
+	if it.Issue.Closed {
+		quote("Issue closed: true")
+	}
+	if it.Issue.Cancelled {
+		quote("Issue cancelled: true")
+	}
+	if o := outcomeText(it.Outcome); o != "" {
+		quote("Outcome: " + string(it.Outcome) + " " + o)
+	}
 	if it.Detail != "" {
 		quote("Detail: " + clipRunes(it.Detail, issueDetailBodyClip))
 	}
-	if it.PR.Head != "" {
-		quote("PR: " + it.PR.URL + " candidate " + it.PR.Head)
+	if len(it.Issue.Dependencies) > 0 {
+		quote("Dependencies: " + strings.Join(it.Issue.Dependencies, ", "))
 	}
+	if len(it.BlockedBy) > 0 {
+		quote("Blocked by: " + strings.Join(it.BlockedBy, ", "))
+	}
+	if len(it.WaitingFor) > 0 {
+		quote("Waiting for: " + strings.Join(it.WaitingFor, ", "))
+	}
+	if it.QuestionID != "" {
+		quote("Question ID: " + it.QuestionID)
+	}
+	if it.Result != nil {
+		quote("Result: kind=" + string(it.Result.Kind) + " detail=" + clipRunes(it.Result.Detail, 1200))
+		if it.Result.Question != "" {
+			quote("Question: " + clipRunes(it.Result.Question, 1200))
+		}
+	}
+	if it.Progress != nil {
+		line := "Progress: stage=" + it.Progress.Stage + " pulse=" + it.Progress.Pulse
+		if it.Progress.Terminal {
+			line += " terminal=true"
+		}
+		if it.Progress.NeedsAction {
+			line += " needs_action=true"
+		}
+		quote(clipRunes(line, 1200))
+		for _, m := range it.Progress.Milestones {
+			quote("Milestone " + m.At + " " + m.Actor + ": " + m.Summary)
+		}
+	}
+	if it.Proposal != nil {
+		quote("Pending proposal: title=" + it.Proposal.Title + " reason=" + it.Proposal.Reason + " (awaiting the original proposer; ordinary discussion cannot approve it)")
+	}
+	if it.Approval != nil {
+		reason := it.Approval.Reason
+		if it.Approval.ReapprovalReason != "" {
+			reason = it.Approval.ReapprovalReason
+		}
+		if reason != "" {
+			quote(clipRunes("Approval required: "+reason, 1200))
+		}
+		if it.Approval.CIStatus != "" {
+			quote("Hosted CI status: " + clipRunes(it.Approval.CIStatus, 400))
+		}
+	}
+	if it.RunSeconds > 0 {
+		quote("Accumulated run seconds: " + strconv.Itoa(it.RunSeconds))
+	}
+	if it.PR.ID != "" || it.PR.URL != "" || it.PR.Head != "" || it.PR.Merged || it.PR.Closed {
+		line := "PR: " + it.PR.URL + " candidate " + it.PR.Head
+		if it.PR.Base != "" {
+			line += " base " + it.PR.Base
+		}
+		if it.PR.Branch != "" {
+			line += " branch " + it.PR.Branch
+		}
+		switch {
+		case it.PR.Merged:
+			line += " merged=true"
+		case it.PR.Closed:
+			line += " closed=true"
+		default:
+			line += " merged=false"
+		}
+		quote(clipRunes(line, 1200))
+		switch {
+		case it.PR.Merged && (it.Status == "closed" || it.Issue.Closed):
+			quote("Completion: 已完成（PR 已合并且工单已关闭）。")
+		case it.PR.Merged:
+			quote("Completion/PR: PR 已合并（工单尚未关闭）。")
+		case it.Status == "closed" || it.Issue.Closed:
+			quote("Completion: 已关闭，但没有 PR 合并事实。")
+		}
+	}
+	writeEvidenceSection(&b, ev)
 	return b.String()
 }
 
-var issuesTool = modeltools.Definition{Name: "cv_issues", Description: "List the open issues of this project on demand: ID, title, status and a short body excerpt for deduplication. Pass an issue ID to read one issue's full contract instead.", Schema: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"Read this one issue's full content instead of listing"}},"additionalProperties":false}`)}
+// writeEvidenceSection renders the optional Server delivery/runtime
+// projection. Absent projection or gaps stay visible so the model can answer
+// the known part and name the missing field.
+func writeEvidenceSection(b *strings.Builder, ev *intakeapi.IssueEvidence) {
+	b.WriteString("\n# Delivery and Runtime Evidence\n\n")
+	if ev == nil {
+		b.WriteString("> 服务端没有提供交付/运行证据投影；目前只能依据上面的工单字段回答。测试/检查依据、实际执行模型、配置默认模型与上线状态均按未知处理，不能从已合并或已关闭推断。\n")
+		return
+	}
+	b.WriteString("> 以下为只读证据（项目作用域）；未列出或列入 Gaps 的字段按未知处理。\n")
+	if ev.ConfiguredChecks > 0 {
+		b.WriteString("> Configured checks: " + strconv.Itoa(ev.ConfiguredChecks) + "（仅配置数量，不代表已执行或通过）\n")
+	} else {
+		b.WriteString("> Configured checks: 0 或未配置检查命令（不等于无需测试，也不代表已执行）\n")
+	}
+	if ev.Delivery == nil {
+		b.WriteString("> Delivery record: 未记录\n")
+	} else {
+		d := ev.Delivery
+		state := "已记录"
+		if d.Pending != "" {
+			state = "已记录，仍有待完成步骤 pending=" + d.Pending
+		}
+		b.WriteString("> Delivery record: " + state + "\n")
+		if d.Summary != "" {
+			b.WriteString("> Delivery summary: " + clipRunes(d.Summary, 2000) + "\n")
+		}
+		if d.Evidence != "" {
+			b.WriteString("> Delivery evidence: " + clipRunes(d.Evidence, 2000) + "\n")
+		}
+		if d.GatePassed {
+			b.WriteString("> Hosted checks gate passed: true（该候选的托管检查门禁事实）\n")
+		}
+		if d.Manual {
+			b.WriteString("> Manual approval required for this delivery: true\n")
+		}
+		if r := d.Review; r != nil {
+			line := "> Delivery review: " + r.Decision
+			if r.Round > 0 {
+				line += " round=" + strconv.Itoa(r.Round)
+			}
+			if r.Reviewer != "" {
+				line += " reviewer=" + r.Reviewer
+			}
+			if r.Kind != "" {
+				line += " kind=" + r.Kind
+			}
+			if r.Scope != "" {
+				line += " scope=" + clipRunes(r.Scope, 400)
+			}
+			b.WriteString(line + "\n")
+			if r.Message != "" {
+				b.WriteString("> Review message: " + clipRunes(r.Message, 2000) + "\n")
+			}
+			if r.Head != "" || r.Base != "" || r.Digest != "" {
+				cand := "candidate=" + r.Head + " base=" + r.Base
+				if r.Digest != "" {
+					cand += " issue_digest=" + r.Digest
+				}
+				b.WriteString("> Reviewed version: " + clipRunes(cand, 600) + "\n")
+			}
+			if r.Acceptance != "" {
+				b.WriteString("> Review acceptance: " + clipRunes(r.Acceptance, 2000) + "\n")
+			}
+			if r.Evidence != "" {
+				b.WriteString("> Review verification evidence: " + clipRunes(r.Evidence, 2000) + "\n")
+			}
+			if r.Architecture != "" {
+				b.WriteString("> Review architecture judgment: " + clipRunes(r.Architecture, 1200) + "\n")
+			}
+			for _, f := range r.Findings {
+				line := f.Severity + " " + f.ID + " " + f.Title
+				if f.Status != "" {
+					line += " status=" + f.Status
+				}
+				if f.Detail != "" {
+					line += " detail=" + clipRunes(f.Detail, 600)
+				}
+				if f.Basis != "" {
+					line += " basis=" + clipRunes(f.Basis, 600)
+				}
+				b.WriteString("> Finding: " + clipRunes(line, 1600) + "\n")
+			}
+			if r.ChecksFingerprint != "" {
+				b.WriteString("> Checks fingerprint: " + r.ChecksFingerprint + "（仅该轮检查清单的指纹，不是执行结果）\n")
+			}
+			switch {
+			case !r.PendingEvidenceKnown:
+				b.WriteString("> Mandatory evidence at review close: unknown（未记录）\n")
+			case r.PendingEvidenceItems == 0:
+				b.WriteString("> Mandatory evidence at review close: complete\n")
+			default:
+				b.WriteString("> Mandatory evidence at review close: pending items=" + strconv.Itoa(r.PendingEvidenceItems) + "\n")
+			}
+		} else {
+			b.WriteString("> Delivery review: 未记录\n")
+		}
+	}
+	if len(ev.Models) > 0 {
+		b.WriteString("> Actual model observations:\n")
+		for _, m := range ev.Models {
+			line := "- " + m.Model
+			if m.Provider != "" {
+				line += " provider=" + m.Provider
+			}
+			line += " source=" + m.Source
+			if m.Role != "" {
+				line += " role=" + m.Role
+			}
+			if m.Agent != "" {
+				line += " agent=" + m.Agent
+			}
+			if m.CLI != "" {
+				line += " cli=" + m.CLI
+			}
+			if m.Session != "" {
+				line += " session=" + m.Session
+			}
+			if m.Instance != "" {
+				line += " instance=" + m.Instance
+			}
+			if m.OccurredAt != "" {
+				line += " occurred_at=" + m.OccurredAt
+			}
+			b.WriteString("> " + clipRunes(line, 800) + "\n")
+		}
+	}
+	if len(ev.Gaps) > 0 {
+		b.WriteString("> Evidence gaps:\n")
+		for _, g := range ev.Gaps {
+			b.WriteString("> - " + g.Scope + ": " + clipRunes(g.Reason, 500) + "\n")
+		}
+	}
+}
 
-var prepareIssueTool = modeltools.Definition{Name: "cv_prepare_issue", Description: "Load the full issue contract plus the current open-issue deduplication snapshot. Reserve cv_prepare_issue for rounds that will submit a preview (cv_draft) or a build request (cv_create_issue); preparing alone creates nothing and does not allow a creation claim in the reply.", Schema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)}
+var issuesTool = modeltools.Definition{Name: "cv_issues", Description: "List the open issues of this project on demand: ID, title, status and a short body excerpt for deduplication. Pass an issue ID to read one issue's full contract instead; closed and merged issues stay readable by ID even though they are absent from the list.", Schema: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string","description":"Read this one issue's full content instead of listing"}},"additionalProperties":false}`)}
+
+var prepareIssueTool = modeltools.Definition{Name: "cv_prepare_issue", Description: "Load the full issue contract plus the current open-issue deduplication snapshot. Reserve cv_prepare_issue for rounds that will submit a preview (cv_draft) or a build request (cv_create_issue); preparing alone creates nothing and does not allow a creation claim in the reply. Accepts no arguments (no project, sender or identity can be supplied).", Schema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)}
 
 // tools wires cv_issues and cv_prepare_issue into the round's tool chain.
 // Both calls read through the round's fixed-project callbacks; failures come
@@ -181,11 +458,11 @@ func (a *issueAccess) tools(h modeltools.Handler) modeltools.Handler {
 				}
 			}
 			if query := strings.TrimSpace(q.ID); query != "" {
-				it, err := a.readItem(a.ctx, query)
+				it, ev, err := a.readItem(a.ctx, query)
 				if err != nil {
 					return modeltools.Reply("", err)
 				}
-				return modeltools.Reply(renderIssueDetail(it), nil)
+				return modeltools.Reply(renderIssueDetail(it, ev), nil)
 			}
 			items, err := a.listItems(a.ctx)
 			if err != nil {
@@ -193,6 +470,13 @@ func (a *issueAccess) tools(h modeltools.Handler) modeltools.Handler {
 			}
 			return modeltools.Reply(renderIssueList(items), nil)
 		case "cv_prepare_issue":
+			if len(strings.TrimSpace(string(args))) > 0 {
+				dec := json.NewDecoder(strings.NewReader(string(args)))
+				dec.DisallowUnknownFields()
+				if dec.Decode(&struct{}{}) != nil {
+					return modeltools.Reply("", errors.New("参数无效"))
+				}
+			}
 			a.mu.Lock()
 			a.prepareTried = true
 			a.mu.Unlock()

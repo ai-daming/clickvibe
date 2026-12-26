@@ -39,6 +39,10 @@ type config struct {
 	Board    bool                    `json:"board"`
 	Socket   *connector.SocketConfig `json:"feishu_socket"`
 	Intake   connector.Endpoint      `json:"intake"`
+	// Post-association Intake discussion opt-ins (#952), one per channel;
+	// both default to false, keeping the legacy routing unchanged.
+	WebDiscussion    bool `json:"web_discussion"`
+	FeishuDiscussion bool `json:"feishu_discussion"`
 }
 
 func main() {
@@ -90,7 +94,7 @@ func serve(file string) (serveErr error) {
 		return fmt.Errorf("data directory: %w", e)
 	}
 	defer guard.Close()
-	channels := connector.Config{DataDir: filepath.Join(cfg.DataDir, "connector"), Feishu: cfg.Feishu, Intake: cfg.Intake}
+	channels := connector.Config{DataDir: filepath.Join(cfg.DataDir, "connector"), Feishu: cfg.Feishu, Intake: cfg.Intake, WebDiscussion: cfg.WebDiscussion, FeishuDiscussion: cfg.FeishuDiscussion}
 	if cfg.Intake.URL != "" && os.Getenv("CV_INTAKE_TOKEN") == "" {
 		slog.Warn("Intake disabled: CV_INTAKE_TOKEN is unset")
 		channels.Intake = connector.Endpoint{}

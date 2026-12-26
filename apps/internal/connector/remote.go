@@ -19,6 +19,11 @@ import (
 
 var unavailable = failStatus(503, "Intake", "需求讨论服务暂时不可用，请稍后再试")
 var disabled = failStatus(503, "Intake", "需求讨论未启用（讨论服务或模型未配置），暂时无法讨论；已有工单仍可查看和讨论")
+
+// disabledKept is the discussion-disabled answer after the input was
+// accepted and journalled (#952): the client must treat the message as
+// accepted history, never replay it as unsent input.
+var disabledKept = failStatus(503, "discuss", "需求讨论未启用（讨论服务或模型未配置），暂时无法讨论；本条消息已保留在会话中，恢复后可继续。已有工单仍可查看和讨论")
 var busy = failStatus(409, "talk", "会话正在处理上一条消息，请稍后再试")
 
 func current(c *conversation) *draft {
@@ -46,7 +51,8 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 		// event: journal it durably (provenance, stable id, token invalidation)
 		// before reconciling, so it is never silently lost. The resume reuses
 		// c.Pending's own request id, so this never starts a second create.
-		if _, err := e.journalPendingFollowupLocked(ctx, c, text, files); err != nil {
+		id, err := e.journalPendingFollowupLocked(ctx, c, text, files)
+		if err != nil {
 			return Turn{}, err
 		}
 		if c.busy {
@@ -73,12 +79,31 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 			}
 		}
 		if c.Pending != nil {
-			return e.resumeReplyLocked(ctx, c)
+			if !e.discussionEnabled(c.Kind) {
+				return e.resumeReplyLocked(ctx, c)
+			}
+			// Opted-in channel (#952): the resume keeps c.Pending's original
+			// request id — the create is never replayed under a fresh one and
+			// never becomes a comment — and after the verified resolution the
+			// journalled message continues as its own Intake round while it is
+			// still the latest accepted event (startRoundLocked refuses a
+			// superseded trigger). A failed resume reports the truthful 建单
+			// phase with the input kept durable.
+			resume, err := e.resumeLocked(ctx, c)
+			if err != nil {
+				return Turn{}, err
+			}
+			return e.continueJournalledLocked(ctx, c, resume, id)
 		}
 		// The authorized create bound the conversation (Pending is only ever
 		// cleared together with a verified binding); the journalled follow-up
 		// did not reach the desk and continues in the issue.
-		return Turn{ConversationID: c.ID, Reply: "工单已创建，本条消息没有发到工单，请在工单中继续。"}, nil
+		if !e.discussionEnabled(c.Kind) {
+			return Turn{ConversationID: c.ID, Reply: "工单已创建，本条消息没有发到工单，请在工单中继续。"}, nil
+		}
+		// Already resolved while an in-flight round owned the create: the
+		// journalled question continues in the newly bound issue's context.
+		return e.continueJournalledLocked(ctx, c, Turn{}, id)
 	}
 	if c.busy {
 		var journalled string
@@ -87,14 +112,52 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 			return Turn{}, err
 		}
 		// The event is durable. If the round we waited for ended with an
-		// uncertain create, only that authorized operation may continue.
+		// uncertain create, only that authorized operation may continue —
+		// reconciled by its original request id, then the journalled message
+		// continues as its own round on an opted-in channel (#952).
 		if c.Pending != nil {
-			return e.resumeReplyLocked(ctx, c)
+			if !e.discussionEnabled(c.Kind) {
+				return e.resumeReplyLocked(ctx, c)
+			}
+			resume, err := e.resumeLocked(ctx, c)
+			if err != nil {
+				return Turn{}, err
+			}
+			return e.continueJournalledLocked(ctx, c, resume, journalled)
 		}
 		text, files = "", nil
 		return e.startRoundLocked(ctx, c, text, files, journalled)
 	}
 	return e.startRoundLocked(ctx, c, text, files, "")
+}
+
+// journalAcceptedEventLocked registers the round's materials and journals
+// one accepted user event with the same durable facts as a queued message
+// (stable id, token invalidation, reactivation). It is the shared write
+// path for messages that must survive even when no round can run (#952:
+// 讨论服务停用时保留输入). Entered and returned with e.mu held.
+func (e *Engine) journalAcceptedEventLocked(ctx context.Context, c *conversation, text string, files []Attachment) (string, error) {
+	if err := e.registerMaterialsLocked(c.ID, files); err != nil {
+		return "", err
+	}
+	if err := e.writeMaterialFiles(files); err != nil {
+		return "", err
+	}
+	id := "q-" + rand.Text()
+	now := e.st.now()
+	c.Confirmable = 0
+	c.DevRound = ""
+	c.ArchivedAt = time.Time{}
+	c.UpdatedAt = now
+	for _, a := range files {
+		e.enqueueAttachmentFactLocked(c, a, now)
+	}
+	e.appendMessageLocked(c, message{At: now, Role: "user", RequestID: id, Text: text, Attachments: files})
+	trimMessages(c)
+	if err := e.saveLocked(); err != nil {
+		return "", err
+	}
+	return id, nil
 }
 
 // journalPendingFollowupLocked persists one message that arrived while an
@@ -125,6 +188,28 @@ func (e *Engine) journalPendingFollowupLocked(ctx context.Context, c *conversati
 	return id, nil
 }
 
+// continueJournalledLocked continues an already-journalled message through
+// Intake after the outstanding create was resolved with its original request
+// id (#952). The message is never appended again: it is already the durable
+// latest accepted event, and startRoundLocked refuses a superseded trigger.
+// The create receipt, when present, travels in the same reply as Intake's
+// answer. With the discussion service unavailable the truthful kept-input
+// phase is returned without a second journal write. Entered and returned
+// with e.mu held.
+func (e *Engine) continueJournalledLocked(ctx context.Context, c *conversation, receipt Turn, id string) (Turn, error) {
+	if e.cfg.Intake.URL == "" {
+		return Turn{}, disabledKept
+	}
+	turn, err := e.startRoundLocked(ctx, c, "", nil, id)
+	if err != nil {
+		return Turn{}, err
+	}
+	if receipt.Reply != "" {
+		turn.Reply = receipt.Reply + "\n" + turn.Reply
+	}
+	return turn, nil
+}
+
 // resumeReplyLocked reruns the journalled create and reports that the current
 // message itself did not go to the desk. Entered and returned with e.mu held.
 func (e *Engine) resumeReplyLocked(ctx context.Context, c *conversation) (Turn, error) {
@@ -143,6 +228,12 @@ func (e *Engine) resumeReplyLocked(ctx context.Context, c *conversation) (Turn, 
 // Entered and returned with e.mu held; returns with the round closed.
 func (e *Engine) queueDuringRoundLocked(ctx context.Context, c *conversation, text string, files []Attachment) (string, error) {
 	if e.cfg.Intake.URL == "" {
+		// 讨论服务停用时保留输入（仅已切换渠道，#952），再如实报告。
+		if e.discussionEnabled(c.Kind) {
+			if _, err := e.journalAcceptedEventLocked(ctx, c, text, files); err != nil {
+				return "", err
+			}
+		}
 		return "", busy
 	}
 	if err := e.registerMaterialsLocked(c.ID, files); err != nil {
@@ -215,6 +306,17 @@ func roundMessageWindow(c *conversation, triggerID string) []message {
 // Entered and returned with e.mu held; owns the busy flag.
 func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text string, files []Attachment, id string) (Turn, error) {
 	if e.cfg.Intake.URL == "" {
+		// 讨论服务停用时保留输入（仅已切换渠道，#952）：消息先登记落盘，
+		// 之后恢复讨论时它就在历史里，绝不丢失；旧路由保持原语义。已在
+		// 排队时落过盘的消息（id 非空）不再重复追加。
+		if e.discussionEnabled(c.Kind) {
+			if id == "" {
+				if _, err := e.journalAcceptedEventLocked(ctx, c, text, files); err != nil {
+					return Turn{}, err
+				}
+			}
+			return Turn{}, disabledKept
+		}
 		return Turn{}, disabled
 	}
 	if id == "" {
@@ -231,7 +333,7 @@ func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text str
 		// no model call, authorization or derived output from its old words.
 		// Only the newest accepted event continues; the superseded caller gets
 		// the same expired result as any stale round.
-		if c.IssueID != "" {
+		if c.IssueID != "" && !e.discussionEnabled(c.Kind) {
 			return Turn{}, failStatus(409, "talk", "会话已绑定 Issue #%s，请在工单中继续讨论开发", c.IssueID)
 		}
 		idx := -1
@@ -330,7 +432,13 @@ func (e *Engine) Confirm(ctx context.Context, user, id string, version int, ack 
 		return protocol.Issue{}, err
 	}
 	d := current(c)
-	if c.IssueID != "" || d == nil || d.Version != version {
+	if c.IssueID != "" && !e.discussionEnabled(c.Kind) {
+		err := failStatus(409, "confirm", "草稿版本不存在或已过期")
+		e.recordRefusalLocked(c, "confirm", version, "", "rejected", err)
+		_ = e.saveLocked()
+		return protocol.Issue{}, err
+	}
+	if d == nil || d.Version != version {
 		err := failStatus(409, "confirm", "草稿版本不存在或已过期")
 		reqID := ""
 		if d != nil {
@@ -417,7 +525,7 @@ func (e *Engine) create(ctx context.Context, c *conversation, q dialog.Request, 
 func (e *Engine) createGuarded(ctx context.Context, c *conversation, q dialog.Request, title, body, key string, fresh func() bool) (protocol.Issue, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if key == "" || validateIssueDraft(title, body) != nil || c.IssueID != "" {
+	if key == "" || validateIssueDraft(title, body) != nil || (c.IssueID != "" && !e.discussionEnabled(c.Kind)) {
 		return protocol.Issue{}, unavailable
 	}
 	if fresh != nil && !fresh() {
@@ -463,9 +571,15 @@ func (e *Engine) createGuarded(ctx context.Context, c *conversation, q dialog.Re
 		_ = e.saveLocked()
 		return protocol.Issue{}, failStatus(503, "建单", "结果尚未确认，重试时将核对原请求 [已脱敏]")
 	}
-	c.IssueID, c.IssueURL, c.Pending = issue.ID, issue.URL, nil
 	c.ArchivedAt = time.Time{} // 绑定是真正的重新激活，归档标记随之清除
 	c.UpdatedAt = e.st.now()
+	// The first issue keeps the legacy binding fields; a create on an
+	// already associated conversation appends one more association (#952).
+	c.associateIssue(issue.ID, issue.URL, c.UpdatedAt)
+	c.Pending = nil
+	// 已建单：这份草稿的确认周期随建单结束，不再作为待确认草稿挂起，
+	// 否则后续讨论轮会把已提交草稿当作待确认操作携带给 Intake（#952）。
+	c.Confirmable = 0
 	c.Confirms[d.Version] = confirmRecord{IssueID: issue.ID, URL: issue.URL, Title: issue.Title, Body: issue.Body, At: c.UpdatedAt}
 	e.enqueueDecisionFactLocked(c, "create:"+key+":result", protocol.IntakeDecision{
 		Action: "create", Actor: c.User, DraftVersion: d.Version,
@@ -517,6 +631,15 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		return Turn{}, unavailable
 	}
 	q.Project, q.NextVersion, q.Feishu = c.Project, c.NextVersion, c.Kind == "feishu"
+	// The request carries the conversation's own persisted, authorized
+	// association scope (#952); Intake does its own authenticated reads and
+	// distinguishes missing, unreachable and no-association cases, so the
+	// engine never duplicates desk reads under the lock. Nothing from topic
+	// membership alone is injected: a participant's round carries only their
+	// own associations.
+	if e.discussionEnabled(c.Kind) {
+		q.Issues = c.issueIDs()
+	}
 	if e.archiveEnabledFor(c) {
 		e.ensureArchiveBindingLocked(c)
 		scope := c.archiveScope()

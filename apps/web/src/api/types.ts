@@ -250,6 +250,11 @@ export interface Attachment {
 }
 
 export interface Message {
+  // id/seq are the connector's stable message identity/order when present.
+  // The console uses them to tell a newly journaled message from an older
+  // identical line already in history.
+  id?: string
+  seq?: number
   draft_version?: number
   at: string
   role: string // user | assistant | server | lead | private
@@ -307,12 +312,28 @@ export interface RoundState {
   error?: string
 }
 
+// One server-verified association of a conversation with an issue (#952).
+// Display-only data: the Server creates associations; the web client never
+// infers or writes them.
+export interface ConversationIssue {
+  id: string
+  url?: string
+  at?: string
+}
+
 export interface ConvView {
   id: string
   kind: string
   project: string
   issue_id?: string
   issue_url?: string
+  // Server-controlled opt-in (#952): the private requirements thread stays
+  // usable after create/reuse/close. Absent or false keeps the legacy
+  // single-issue routes and behaviour unchanged.
+  continued_discussion?: boolean
+  // Server-verified associations, including the legacy first issue
+  // (issue_id). Read-only; navigation must never create an association.
+  issues?: ConversationIssue[]
   reused?: boolean
   archived_at?: string
   messages: Message[]

@@ -148,8 +148,10 @@ func TestProjectsItemsItem(t *testing.T) {
 	if _, err := c.Items(ctx, "nope"); err == nil {
 		t.Fatal("unknown project accepted")
 	}
+	// The single-issue read keeps Detail (#952): evidence-aware post-filing
+	// discussion answers from it; only the list stays clipped.
 	it, err := c.Item(ctx, "demo", "1")
-	if err != nil || it.Issue.ID != "1" || it.Detail != "" {
+	if err != nil || it.Issue.ID != "1" || it.Detail != "secret" {
 		t.Fatalf("Item: %v %v", it, err)
 	}
 	if _, err := c.Item(ctx, "demo", "missing"); err == nil {
