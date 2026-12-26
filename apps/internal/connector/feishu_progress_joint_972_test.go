@@ -97,11 +97,16 @@ func newProgressE2EFeishu(t *testing.T) *progressE2EFeishu {
 			Content string `json:"content"`
 		}
 		_ = json.Unmarshal(raw, &env)
+		// Decide the answer's fate before the content becomes observable: the
+		// test clears the flag the moment it sees the patch, so a read after
+		// the push would race with the clear and could silently answer the
+		// very patch that must stay unanswered.
+		dropped := e.drop.Load()
 		select {
 		case e.patches <- env.Content:
 		default:
 		}
-		if e.drop.Load() {
+		if dropped {
 			// The in-place update was accepted at the provider boundary, but
 			// the HTTP answer is lost: the client only sees the connection
 			// close — the exact fsOutcomeUnknown case.
@@ -180,6 +185,24 @@ func waitCardContent(t *testing.T, ef *progressE2EFeishu, want func(string) bool
 			}
 		case <-deadline:
 			t.Fatalf("timed out waiting for a card content: %s", why)
+		}
+	}
+}
+
+// waitPatchContent drains the recorded in-place card patches until one
+// contains substr: the observable fact that the provider applied the patch
+// whose answer is being lost.
+func waitPatchContent(t *testing.T, ef *progressE2EFeishu, substr, why string) string {
+	t.Helper()
+	deadline := time.After(15 * time.Second)
+	for {
+		select {
+		case p := <-ef.patches:
+			if strings.Contains(p, substr) {
+				return p
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for a card patch containing %q: %s", substr, why)
 		}
 	}
 }
@@ -471,10 +494,14 @@ func TestProgressJoint972AppliedButAnswerLostRecoversInPlace(t *testing.T) {
 	waitCardContent(t, ef, func(c string) bool { return strings.Contains(c, "正文修改提案待确认") }, "first proposal card")
 
 	// The proposal refresh whose answer is lost: the provider applies B but
-	// never answers, so the connector's rendered summary is stale.
+	// never answers, so the connector's rendered summary is stale. The wait
+	// reads the in-place patch channel only: the standalone proposal card a
+	// propose also posts carries the same body text, and matching it here
+	// would clear the drop before the progress patch ever reaches the
+	// provider — the lost answer would never happen.
 	ef.drop.Store(true)
 	propose("修正后的标题二", "## Goal\n- 修复登录超时（第二版）")
-	applied := waitCardContent(t, ef, func(c string) bool { return strings.Contains(c, "修复登录超时（第二版）") }, "the applied-but-unanswered proposal patch")
+	applied := waitPatchContent(t, ef, "修复登录超时（第二版）", "the applied-but-unanswered proposal patch")
 	dg := bindsOf(t, applied)["adopt_body"].Digest
 	if dg == "" {
 		t.Fatalf("the applied proposal patch must carry a signed adopt button: %s", applied)
