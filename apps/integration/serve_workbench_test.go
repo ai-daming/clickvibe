@@ -16,8 +16,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/connector"
 	"github.com/ai-daming/clickvibe/apps/internal/host"
+	"github.com/ai-daming/clickvibe/apps/internal/intake"
+	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/internal/node"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/server"
@@ -70,7 +74,13 @@ func TestWorkbenchServe(t *testing.T) {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
-	mux.Handle("/", draftConsole(t, desk, true))
+	// A persisted connector data directory pre-seeded with a 91-day-old
+	// unbound web conversation, so the product's own startup sweepArchive
+	// (90-day idle gate) performs the real archive before the browser
+	// connects — the archived-history recovery scenario (#953) needs a
+	// genuinely archived conversation and the idle gate cannot be forced
+	// through the API.
+	mux.Handle("/", draftConsoleSeed(t, desk, true))
 	if host, _, e := net.SplitHostPort(addr); e != nil {
 		t.Fatalf("WORKBENCH_SERVE_ADDR must be a loopback address, got %q", addr)
 	} else if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
@@ -231,5 +241,64 @@ func writeJSONFix(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(v); err != nil {
 		return
+	}
+}
+
+// draftConsoleSeed is draftConsole with a persisted connector data directory
+// that is pre-seeded with one 91-day-old unbound web conversation, so the
+// product's own startup sweepArchive (90-day idle gate) performs the real
+// archive before the browser connects — the archived-history recovery
+// scenario needs a genuinely archived conversation.
+func draftConsoleSeed(t *testing.T, desk *server.Server, webDiscussion bool) http.Handler {
+	t.Helper()
+	dataDir := t.TempDir()
+	seedArchivedConversation(t, filepath.Join(dataDir, "connector-state.json"))
+	token := "intake-integration-test"
+	registry := intakeapi.NewRegistry(token)
+	mcp := httptest.NewServer(registry)
+	t.Cleanup(mcp.Close)
+	draftJSON := `{"title":"分页导出","body":"旧的验收正文"}`
+	model := []string{"/bin/sh", "-c", `cat >/dev/null
+curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_prepare_issue","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 22
+curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_draft","arguments":'"$1"'}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
+echo 草稿已交给你确认。`, "draft", draftJSON}
+	discuss := httptest.NewServer(intake.Handler(intake.Config{DataDir: t.TempDir(), Server: mcp.URL, Model: model, ModelTimeout: 10}, token))
+	t.Cleanup(discuss.Close)
+	ui, err := connector.New(desk, connector.Config{DataDir: dataDir, Intake: connector.Endpoint{URL: discuss.URL, Timeout: 20}, Token: token, Registry: registry, WebDiscussion: webDiscussion})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return desk.Handler("exec", "admin", "pw", ui)
+}
+
+// seedArchivedConversation writes one 91-day-old unbound web conversation
+// (with its opening user message, so the list shows a searchable title)
+// straight into the connector store file; the store path for a configured
+// DataDir is <DataDir>/connector-state.json.
+func seedArchivedConversation(t *testing.T, path string) {
+	t.Helper()
+	old := time.Now().AddDate(0, 0, -91).UTC().Format(time.RFC3339Nano)
+	state := map[string]any{
+		"convs": map[string]any{
+			"arch-legacy": map[string]any{
+				"id": "arch-legacy", "kind": "web", "user": "web:basic:admin", "project": "example",
+				"updated_at": old,
+				"messages": []map[string]any{
+					{"at": old, "role": "user", "text": "旧需求：登录页记住我（归档找回验收）"},
+				},
+				"drafts": []any{}, "confirms": map[string]any{}, "delivery": map[string]bool{},
+				"next_version": 1, "reused": false, "confirmable": 0,
+			},
+		},
+	}
+	b, err := json.MarshalIndent(state, "", " ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
