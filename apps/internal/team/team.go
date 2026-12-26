@@ -35,10 +35,12 @@ const (
 var modelLogChunk = 8 << 20
 
 type msg struct {
-	feedbackRevision int    // order within one Lead call, never model input
-	item             string // Team-assigned dispatch identity, never supplied by the model
-	From             string `json:"from"`
-	Text             string `json:"text"`
+	feedbackRevision int      // order within one Lead call, never model input
+	item             string   // Team-assigned dispatch identity, never supplied by the model
+	From             string   `json:"from"`
+	Text             string   `json:"text"`
+	Group            bool     `json:"group,omitempty"` // To "all": every active member's inbox, wake only Mentions
+	Mentions         []string `json:"mentions,omitempty"`
 }
 
 type assignment struct {
@@ -79,7 +81,10 @@ type operation struct {
 	Summary      string       `json:"summary"`
 	Message      string       `json:"message"`
 	To           string       `json:"to"`
-	Integrate    []string     `json:"integrate"`
+	// Mentions at-marks members in a group post (to "all"); private talk
+	// must leave it empty.
+	Mentions  []string `json:"mentions"`
+	Integrate []string `json:"integrate"`
 	// Options are cv_needs_input's explicit answer choices, when the asker
 	// supplied real ones. Empty keeps an ordinary free-form question.
 	Options []string `json:"options"`
@@ -242,6 +247,7 @@ type team struct {
 	members        map[string]*member
 	revOrder       []string // reviewer member ids in invitation order
 	inbox          map[string][]msg
+	groupLog       []msg           // bounded team-wide talk history, newest last; newcomers read it in their first prompt
 	busy           map[string]bool // member currently inside a model session
 	spec           string          // applicable plan, bound to the current issue version
 	priorSpec      string          // plan recorded for an older issue version: context only
@@ -747,7 +753,7 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		case "wait":
 			t.mu.Lock()
 			act := t.active
-			in := len(t.inbox["lead"]) > 0
+			in := leadInboxPending(t.inbox["lead"])
 			t.mu.Unlock()
 			if act == 0 && !in {
 				t.idleWaits++
@@ -1497,7 +1503,7 @@ func (t *team) reserveFollowLocked(m *member) bool {
 		return false
 	}
 	for _, v := range t.inbox[m.id] {
-		if v.From == "lead" {
+		if v.From == "lead" && !v.Group {
 			if r := t.res[m.id]; r != nil && r.err == nil && (r.deleg == m.deleg || m.answerOf == r) {
 				m.answerOf = r
 			} else {
@@ -1528,7 +1534,7 @@ func (t *team) waitWorkers(ctx context.Context, all bool) bool {
 	defer ticker.Stop()
 	for {
 		t.mu.Lock()
-		in := len(t.inbox["lead"]) > 0
+		in := leadInboxPending(t.inbox["lead"])
 		act := t.active
 		t.mu.Unlock()
 		if act == 0 || (!all && in) {
@@ -1937,9 +1943,10 @@ func (t *team) outstanding() bool {
 			return true
 		}
 		if r.err != nil {
-			// A terminal failure is not live work. A later instruction still is.
+			// A terminal failure is not live work. A later private Lead
+			// instruction still is; a group post never starts or blocks work.
 			for _, v := range t.inbox[m.id] {
-				if v.From == "lead" {
+				if v.From == "lead" && !v.Group {
 					return true
 				}
 			}
@@ -2028,6 +2035,14 @@ func (t *team) deliver(ctx context.Context, from, to, text string) (bool, error)
 	if err := t.queueMessage(ctx, from, to, text); err != nil {
 		return false, err
 	}
+	return t.wakeFor(ctx, from, to, true), nil
+}
+
+// wakeFor starts the idle-member answer for a message that has just landed
+// in `to`'s inbox. allowResume keeps the Lead's private reopen path; a
+// group @ passes false, so a mentioned member only ever discusses. The
+// return value reports a resumed worker checkout.
+func (t *team) wakeFor(ctx context.Context, from, to string, allowResume bool) bool {
 	t.mu.Lock()
 	m := t.members[to]
 	canWake, slot := false, false
@@ -2056,13 +2071,13 @@ func (t *team) deliver(ctx context.Context, from, to, text string) (bool, error)
 	}
 	if !canWake {
 		t.mu.Unlock()
-		return false, nil
+		return false
 	}
 	t.busy[to] = true
 	// A Lead message may resume a delivered worker's checkout: that path
 	// keeps the slot held by continueWorker, which owns busy/active release.
 	// Other roles keep discussion-only answers.
-	resume := slot && from == "lead"
+	resume := slot && allowResume && from == "lead"
 	if slot {
 		if !resume {
 			m.discussionFrom = from
@@ -2144,13 +2159,13 @@ func (t *team) deliver(ctx context.Context, from, to, text string) (bool, error)
 	if !resume {
 		if !slot || t.sem == nil {
 			answered()
-			return false, nil
+			return false
 		}
 		select {
 		case t.sem <- struct{}{}:
 			defer func() { <-t.sem }()
 			answered()
-			return false, nil
+			return false
 		default:
 		}
 	}
@@ -2166,7 +2181,167 @@ func (t *team) deliver(ctx context.Context, from, to, text string) (bool, error)
 		}
 		answered()
 	}()
-	return resume, nil
+	return resume
+}
+
+// Group talk bounds: the shared team-wide history stays bounded by entry
+// count and rendered size; the oldest posts drop first. A single oversized
+// newest post is truncated rather than dropping the history entirely.
+const (
+	groupLogMaxEntries = 20
+	groupLogMaxBytes   = 8192
+)
+
+// groupLogEntryLen is the prompt cost of one group history entry, including
+// its sender and group/@ label. Caller holds t.mu or works on a snapshot.
+func groupLogEntryLen(v msg) int {
+	return len(v.From) + len(groupLabel(v)) + len(v.Text) + 8
+}
+
+func groupLogSize(hist []msg) int {
+	n := 0
+	for _, v := range hist {
+		n += groupLogEntryLen(v)
+	}
+	return n
+}
+
+// appendGroupLogLocked records one immutable group post in the bounded
+// shared history. Caller holds t.mu.
+func (t *team) appendGroupLogLocked(g msg) {
+	g.Mentions = append([]string(nil), g.Mentions...)
+	t.groupLog = append(t.groupLog, g)
+	for len(t.groupLog) > 1 && (len(t.groupLog) > groupLogMaxEntries || groupLogSize(t.groupLog) > groupLogMaxBytes) {
+		t.groupLog = t.groupLog[1:]
+	}
+	if len(t.groupLog) == 1 && groupLogSize(t.groupLog) > groupLogMaxBytes {
+		g = t.groupLog[0]
+		overhead := groupLogEntryLen(msg{Group: true, From: g.From, Mentions: g.Mentions})
+		budget := groupLogMaxBytes - overhead
+		if budget < 0 {
+			budget = 0
+		}
+		g.Text = boundIdleBytes(g.Text, budget)
+		t.groupLog[0] = g
+		if groupLogSize(t.groupLog) > groupLogMaxBytes {
+			t.groupLog = nil
+		}
+	}
+	if len(t.groupLog) > groupLogMaxEntries {
+		t.groupLog = t.groupLog[len(t.groupLog)-groupLogMaxEntries:]
+	}
+}
+
+// deliverGroup posts one team-wide message: every non-stopped member except
+// the sender sees it in its inbox, exactly one "message" event with To
+// "all" (and Mentions when at-marked) is recorded, and only explicitly
+// mentioned members are woken for a discussion-only reply — a Lead in
+// cv_wait only through "@lead". Validation is atomic under the team mutex:
+// duplicates are folded in order; "all", the sender itself, an unknown or
+// stopped id, or a reserved-but-absent id refuses the whole call before
+// anything is queued, logged or evidenced. A plain group post never pings a
+// live session, interrupts a busy member or starts an idle discussion.
+func (t *team) deliverGroup(ctx context.Context, from, text string, mentions []string) error {
+	if text == "" {
+		return nil
+	}
+	// Fold duplicate mentions before validation so one member is pinged and
+	// woken once, in the order given.
+	var unique []string
+	seen := map[string]bool{}
+	for _, id := range mentions {
+		if !seen[id] {
+			seen[id] = true
+			unique = append(unique, id)
+		}
+	}
+	mentions = unique
+	t.mu.Lock()
+	for _, id := range mentions {
+		if id == "all" {
+			t.mu.Unlock()
+			return fmt.Errorf("mentions must name individual members; @all is not supported")
+		}
+		if id == from {
+			t.mu.Unlock()
+			return fmt.Errorf("mentions must not include the sender (%s)", id)
+		}
+		if m := t.members[id]; m != nil {
+			if m.stopped {
+				t.mu.Unlock()
+				return stoppedMemberMsg(id)
+			}
+		} else if id != "lead" && id != "review" {
+			t.mu.Unlock()
+			return fmt.Errorf("unknown teammate in mentions: %q", id)
+		}
+	}
+	recipients := map[string]bool{}
+	add := func(id string) {
+		if m := t.members[id]; id != from && (m == nil || !m.stopped) {
+			recipients[id] = true
+		}
+	}
+	add("lead")
+	add("review")
+	for id := range t.members {
+		add(id)
+	}
+	for _, id := range t.revOrder {
+		add(id)
+	}
+	delete(recipients, "")
+	g := msg{From: from, Text: text, Group: true, Mentions: mentions}
+	t.appendGroupLogLocked(g)
+	for id := range recipients {
+		t.inbox[id] = append(t.inbox[id], g)
+	}
+	// Only an explicit @ interrupts an idle board visit, pings a live native
+	// session and wakes an idle member; a plain group post stays visible
+	// without ever interrupting or waking anyone.
+	for _, id := range mentions {
+		if !recipients[id] {
+			continue // stopped after validation under the same lock: not deliverable
+		}
+		t.interruptBoardLocked(id)
+		if mm := t.members[id]; mm != nil && mm.mbActive != nil {
+			mm.mbActive.ping()
+		}
+	}
+	t.mu.Unlock()
+	// One event for the whole post, after it actually queued; a refused
+	// send must not read back as a delivered message.
+	_ = t.logEvent(ctx, protocol.Event{Agent: from, Role: t.roleOf(from), Kind: "message", To: "all", Text: text, Mentions: mentions})
+	for _, id := range mentions {
+		if !recipients[id] {
+			continue
+		}
+		if id == "lead" {
+			// A Lead in cv_wait wakes through the shared wake channel and
+			// reads the post on its next turn; no synchronous answer turn.
+			select {
+			case t.wake <- struct{}{}:
+			default:
+			}
+			continue
+		}
+		t.wakeFor(ctx, from, id, false)
+	}
+	return nil
+}
+
+// leadInboxPending reports whether the Lead inbox holds anything a cv_wait
+// must yield to. Private messages and system notes count; a group post
+// without @lead stays visible without ending the wait or resetting the
+// idle counter. Caller holds no lock; the slice is read under the caller's.
+func leadInboxPending(msgs []msg) bool {
+	for _, v := range msgs {
+		if v.Group && !slices.Contains(v.Mentions, "lead") {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // stoppedMemberMsg is the sender-facing refusal for a withdrawn member: the
@@ -2323,6 +2498,7 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 	hand := t.job.Handoff
 	lastReview := t.lastReview
 	view := m.view
+	groupLog := append([]msg(nil), t.groupLog...)
 	var recoveredWork, reclaim string
 	var returnedWork []string
 	if m.role == "lead" {
@@ -2515,6 +2691,16 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 	if hist := t.reviewHistory(view, hand); hist != "" && (m.role == "lead" || m.role == "reviewer") {
 		fmt.Fprintf(&b, "\n%s\n", hist)
 	}
+	// The bounded team-wide talk history is a shared team fact: a member
+	// that joined after a group post still reads it in its first prompt.
+	// The snapshot is capped at delivery time, so this stays bounded and
+	// never races a concurrent group post.
+	if len(groupLog) > 0 {
+		fmt.Fprintf(&b, "\n# Group talk (recent, to all)\n\n")
+		for _, v := range groupLog {
+			fmt.Fprintf(&b, "- From %s%s: %s\n", v.From, groupLabel(v), v.Text)
+		}
+	}
 	if m.role == "lead" {
 		// The design-reset standing is what the Lead organizes around: the
 		// open resets and, bound to the current candidate, the settlements
@@ -2640,7 +2826,7 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 	if len(shown) > 0 {
 		fmt.Fprintf(&tail, "\n# Inbox\n\n")
 		for _, msg := range shown {
-			fmt.Fprintf(&tail, "- From %s: %s\n", msg.From, msg.Text)
+			fmt.Fprintf(&tail, "- From %s%s: %s\n", msg.From, groupLabel(msg), msg.Text)
 		}
 	}
 	if cand != "" && reviewDialogue == nil {

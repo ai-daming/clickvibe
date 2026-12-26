@@ -33,7 +33,17 @@ asking worker's tool call returns immediately. Lead and reviewer answers
 never take a worker slot. A review and the wait for all workers hold until
 queued answers finished, so a completed result never silently misses its
 integration window. The Lead decides how to split, integrate and rework
-the job within the configured capacity.
+the job within the configured capacity. `cv_talk` also supports team-wide talk
+with `to: "all"` and optional `mentions` for group @: every non-stopped member
+except the sender sees the marked post in its inbox, the bounded recent group
+history (20 entries, about 8 KiB) reaches newly joined Workers and Reviewers in
+their first prompt, and only explicitly mentioned members are woken for a
+discussion-only reply — a plain group post never wakes an idle member, a busy
+native session or a waiting Lead, and a waiting Lead wakes only on `@lead`.
+Group @ never resumes a delivered Worker's checkout; `"all"` is reserved and
+never a member ID, invalid mentions fail the whole call before anything is
+written, and each group post records one `To: "all"` message event with its
+`mentions` and one evidence record.
 
 The Lead composes the team itself. `cv_assign` staffs each new member with any
 available specialist definition by ID; several instances of one specialty are
@@ -70,7 +80,7 @@ timeouts and cancellation still apply.
 
 | Caller | Available tools |
 | --- | --- |
-| Every member | `cv_team` lists teammates, `cv_talk` sends a message by ID and `cv_inbox` reads replies. The default Reviewer has ID `review`; reviewers the Lead invites carry their own IDs. |
+| Every member | `cv_team` lists teammates, `cv_talk` sends a private message by ID or a team-wide post with `to: "all"` (optionally `mentions` for group @) and `cv_inbox` reads replies. The default Reviewer has ID `review`; reviewers the Lead invites carry their own IDs. |
 | Every member when the board is open | `cv_board_read` searches shared posts, `cv_board_post` publishes one. Sharing is voluntary and never automatic. Details in the Shared board section below. |
 | Lead | `cv_assign`, `cv_stop`, `cv_wait`, `cv_integrate`, `cv_review`, `cv_reset`, `cv_comment`, `cv_needs_input`, `cv_no_changes`. `cv_review` organizes one review or a whole roster: `reviewers` invites one or more named reviewers in parallel — recorded as one atomic invitation before any session starts — each with its own member ID, independent workspace and optional specialist definition, `kind` marks each conclusion `specialist` (a formal scope the delivery must satisfy; declared only from the confirmed user request, the project rules or the Lead's explicit decision to include it in this delivery) or `consult` (advisory, never adds a gate), and `object` reviews an archived non-code artifact — a design, prototype or report — without any Git change, binding its name and content digest at invitation and never publishing. `cv_reset` records a design reset or its progress when the same business rule fails across entry points: it states the trigger reason, affected scope and current progress, binds the current candidate without fabricating any commit, and blocks every delivery until a formal review settles it; ordinary talk never records one, and the record itself never settles the reset. An allowlist may narrow `cv_reset` away from a Lead like the board tools; the role text and the standing-reset view then stop naming it. |
 | Worker | `cv_done` returns results and evidence. The harness collects commits. `cv_sync` merges the Lead's latest integrated baseline one-way into the worker's own private checkout: it takes no arguments and returns the sync status as-is — an already-up-to-date no-op when the baseline has not advanced, and a clean abort that keeps the worker's uncommitted changes and leaves no merge state behind when the worktree is dirty or a conflict appears. The private clone never gains a writable remote. Only a worker's work round sees it: reviewers and discussion reply rounds never do, and a specialist allowlist may narrow it away like the board tools. |

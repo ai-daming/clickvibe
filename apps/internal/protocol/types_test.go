@@ -57,10 +57,31 @@ func TestValidID(t *testing.T) {
 			t.Fatalf("ValidID(%q) = false", id)
 		}
 	}
-	for _, id := range []string{"", ".", "..", "lead", "review", "reviewer", "team", "system", "has space", "slash/ed", "emoji🙂", strings.Repeat("a", 65)} {
+	for _, id := range []string{"", ".", "..", "lead", "review", "reviewer", "team", "system", "all", "has space", "slash/ed", "emoji🙂", strings.Repeat("a", 65)} {
 		if ValidID(id) {
 			t.Fatalf("ValidID(%q) = true", id)
 		}
+	}
+}
+
+func TestEventMentionsJSON(t *testing.T) {
+	plain, err := json.Marshal(Event{Kind: "message", To: "all", Text: "fyi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(plain), "mentions") {
+		t.Fatalf("empty mentions must be omitted: %s", plain)
+	}
+	grouped, err := json.Marshal(Event{Kind: "message", To: "all", Text: "fyi", Mentions: []string{"lead", "rev"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got Event
+	if err := json.Unmarshal(grouped, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.Mentions, []string{"lead", "rev"}) {
+		t.Fatalf("mentions round trip = %v", got.Mentions)
 	}
 }
 
