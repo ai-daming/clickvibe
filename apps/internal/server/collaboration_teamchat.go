@@ -12,7 +12,6 @@ package server
 
 import (
 	"sort"
-	"strings"
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -64,59 +63,77 @@ func teamChatMessageEvent(e p.Event) bool {
 	return true
 }
 
+// teamChatCandidate is one displayable event's lightweight index into the
+// archived trail: its position, the pre-parsed instant and whether the
+// clock was readable. Bodies are redacted only after the sort has cut the
+// window, so a large trail never pays the display cost for dropped rows.
+type teamChatCandidate struct {
+	at    time.Time
+	index int
+	timed bool
+	dup   bool // an earlier slot a later duplicate copy replaces
+}
+
 // projectTeamChat projects the issue's archived messages into the bounded
-// chat stream. Duplicate archived copies of one event (same session and ID)
-// count once; the stream is ordered oldest to newest and cut to the most
-// recent maxTeamChatMessages entries.
+// chat stream. One linear pass collects a lightweight index (position and
+// pre-parsed time); a duplicate archived copy of one event (same session
+// and ID) keeps the later copy, mirroring the per-member activity
+// projection. The index is then stably sorted oldest to newest — equal
+// clocks keep their recorded order — and only the resulting most recent
+// maxTeamChatMessages entries are materialized and redacted.
 func projectTeamChat(es []p.Event, secrets ...string) *collabTeamChat {
-	// Walk backwards so an identical archive residue keeps the later copy,
-	// mirroring the per-member activity projection, and prepend so the
-	// collected slice stays in recorded order before the time sort.
-	var collected []collabTeamChatMessage
-	seen := map[[2]string]bool{}
-	for i := len(es) - 1; i >= 0; i-- {
-		e := es[i]
+	// One forward pass: a duplicate archived copy (same session and ID)
+	// keeps the later copy at the later copy's own recorded position, and
+	// the superseded earlier slot is dropped, mirroring the per-member
+	// activity projection.
+	seen := map[[2]string]int{}
+	var collected []teamChatCandidate
+	for i, e := range es {
 		if !teamChatMessageEvent(e) {
 			continue
 		}
 		if e.ID != "" {
 			key := [2]string{e.Session, e.ID}
-			if seen[key] {
-				continue
+			if prev, ok := seen[key]; ok {
+				collected[prev].dup = true
 			}
-			seen[key] = true
 		}
-		msg := collabTeamChatMessage{
+		at, timed := memberEventTime(e)
+		collected = append(collected, teamChatCandidate{at: at, index: i, timed: timed})
+		if e.ID != "" {
+			seen[[2]string{e.Session, e.ID}] = len(collected) - 1
+		}
+	}
+	sort.SliceStable(collected, func(i, j int) bool {
+		return collected[i].at.Before(collected[j].at)
+	})
+	total := 0
+	for _, c := range collected {
+		if !c.dup {
+			total++
+		}
+	}
+	truncated := total > maxTeamChatMessages
+	// Cut the window on the sorted index, then materialize and redact only
+	// the surviving entries; duplicates and dropped rows never reach the
+	// display path.
+	kept := make([]teamChatCandidate, 0, min(total, maxTeamChatMessages))
+	for _, c := range collected {
+		if !c.dup {
+			kept = append(kept, c)
+		}
+	}
+	if truncated {
+		kept = kept[len(kept)-maxTeamChatMessages:]
+	}
+	messages := make([]collabTeamChatMessage, 0, len(kept))
+	for _, c := range kept {
+		e := es[c.index]
+		messages = append(messages, collabTeamChatMessage{
 			ID: e.ID, Time: e.Time, Session: e.Session,
 			From: e.Agent, Role: e.Role, To: e.To,
 			Mentions: e.Mentions, Text: collaborationSummary(e.Text, secrets),
-		}
-		collected = append([]collabTeamChatMessage{msg}, collected...)
+		})
 	}
-	sort.SliceStable(collected, func(i, j int) bool {
-		ti, tj := teamChatTime(collected[i].Time), teamChatTime(collected[j].Time)
-		return ti.Before(tj)
-	})
-	total := len(collected)
-	truncated := total > maxTeamChatMessages
-	if truncated {
-		collected = collected[total-maxTeamChatMessages:]
-	}
-	if collected == nil {
-		collected = []collabTeamChatMessage{}
-	}
-	return &collabTeamChat{Messages: collected, Total: total, Truncated: truncated}
-}
-
-// teamChatTime parses one recorded instant; an unreadable clock sorts
-// first and keeps its recorded string, missing rather than guessed.
-func teamChatTime(s string) time.Time {
-	if strings.TrimSpace(s) == "" {
-		return time.Time{}
-	}
-	at, err := time.Parse(time.RFC3339Nano, s)
-	if err != nil {
-		return time.Time{}
-	}
-	return at
+	return &collabTeamChat{Messages: messages, Total: total, Truncated: truncated}
 }

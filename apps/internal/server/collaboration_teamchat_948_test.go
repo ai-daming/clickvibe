@@ -109,13 +109,23 @@ func TestTeamChat948ProjectsGroupMentionsAndPrivate(t *testing.T) {
 	if priv := chat.Messages[1]; priv.To != "worker-a" || priv.Mentions != nil || priv.Text != "note to self" {
 		t.Fatalf("private message = %+v", priv)
 	}
-	// "all" never became a member instance or a link counterparty.
+	// "all" never became a member instance, a link counterparty, or a
+	// member conversation counterparty; the sender's own activity (its
+	// message action) stays.
 	var raw struct {
 		Members []struct {
-			ID       string `json:"id"`
+			ID string `json:"id"`
 			Messages []struct {
 				With string `json:"with"`
 			} `json:"messages"`
+			Conversation []struct {
+				From string `json:"from"`
+				To   string `json:"to"`
+			} `json:"conversation"`
+			Actions []struct {
+				Kind string `json:"kind"`
+				To   string `json:"to"`
+			} `json:"actions"`
 		} `json:"members"`
 	}
 	if err := json.Unmarshal(tc948GetRaw(t, s), &raw); err != nil {
@@ -128,6 +138,22 @@ func TestTeamChat948ProjectsGroupMentionsAndPrivate(t *testing.T) {
 		for _, l := range m.Messages {
 			if l.With == "all" {
 				t.Fatalf("all must never become a link counterparty: %+v", m.Messages)
+			}
+		}
+		for _, c := range m.Conversation {
+			if c.To == "all" || c.From == "all" {
+				t.Fatalf("all must never become a conversation counterparty: %+v", m.Conversation)
+			}
+		}
+		if m.ID == "worker-a" {
+			found := false
+			for _, a := range m.Actions {
+				if a.Kind == "message" && a.To == "all" {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("broadcast sender's activity lost: %+v", m.Actions)
 			}
 		}
 	}
@@ -188,6 +214,27 @@ func TestTeamChat948DeduplicatesArchiveCopies(t *testing.T) {
 	chat := tc948GetChat(t, s)
 	if chat.Total != 1 || len(chat.Messages) != 1 {
 		t.Fatalf("chat = %+v, want one message", chat)
+	}
+}
+
+// A duplicate archived copy counts once and keeps the event's recorded
+// position among its neighbours (the Server rejects a same-ID replay with
+// differing content, so archive residue is always an identical copy).
+func TestTeamChat948DuplicateKeepsLaterCopy(t *testing.T) {
+	s, _, _, _ := setup(t, true)
+	j, _ := ready(t, s)
+	run := p.RunSession(j.Claim)
+	tc948Log(t, s, j.Claim, run, p.Event{ID: "d0", Time: tc948Time(1), Agent: "w", Role: "worker", Kind: "message", To: "all", Text: "before"})
+	e := p.Event{ID: "d2", Time: tc948Time(2), Agent: "w", Role: "worker", Kind: "message", To: "all", Text: "once"}
+	tc948Log(t, s, j.Claim, run, e)
+	tc948Log(t, s, j.Claim, run, e)
+	tc948Log(t, s, j.Claim, run, p.Event{ID: "d3", Time: tc948Time(3), Agent: "w", Role: "worker", Kind: "message", To: "all", Text: "after"})
+	chat := tc948GetChat(t, s)
+	if chat.Total != 3 || len(chat.Messages) != 3 {
+		t.Fatalf("chat = %+v, want three messages", chat)
+	}
+	if chat.Messages[1].ID == chat.Messages[0].ID || chat.Messages[1].Text != "once" {
+		t.Fatalf("duplicate copy displaced or duplicated: %+v", chat.Messages)
 	}
 }
 

@@ -182,23 +182,30 @@ func projectMemberActivity(es []p.Event, members map[[2]string]*collabMember, se
 				continue
 			}
 			at, timed := memberEventTime(e)
-			entry := conversationEntry(e)
 			from := members[[2]string{e.Session, e.Agent}]
-			to := members[[2]string{e.Session, e.To}]
-			if from != nil {
-				conversations[from] = append(conversations[from], messageCandidate{entry, at, timed})
+			if from != nil && timed {
 				// Only the sender's own action list names the message;
 				// the receiver's conversation entry is never a received
 				// action, and the private body stays in the archive.
-				if timed {
-					actions[from] = append(actions[from], actionCandidate{collabAction{
-						ID: e.ID, Time: at.UTC().Format(time.RFC3339Nano), Kind: "message",
-						To: e.To, Round: e.Delegation,
-					}, at})
-				}
+				actions[from] = append(actions[from], actionCandidate{collabAction{
+					ID: e.ID, Time: at.UTC().Format(time.RFC3339Nano), Kind: "message",
+					To: e.To, Round: e.Delegation,
+				}, at})
+			}
+			// A broadcast to "all" is a group statement, not a private
+			// exchange: the sender's activity above stays, but no
+			// conversation entry is built — the group stream lives in the
+			// centralized team chat projection (#948), so the console never
+			// renders "all" as a real private counterparty.
+			if e.To == "all" {
+				continue
+			}
+			to := members[[2]string{e.Session, e.To}]
+			if from != nil {
+				conversations[from] = append(conversations[from], messageCandidate{conversationEntry(e), at, timed})
 			}
 			if to != nil && to != from {
-				conversations[to] = append(conversations[to], messageCandidate{entry, at, timed})
+				conversations[to] = append(conversations[to], messageCandidate{conversationEntry(e), at, timed})
 			}
 			continue
 		}
