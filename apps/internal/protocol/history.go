@@ -57,3 +57,14 @@ type HistoryPage struct {
 type HistoryReader interface {
 	History(ctx context.Context, project, cursor string) (HistoryPage, error)
 }
+
+// DeliveredHistoryReader is the narrower optional capability for the
+// delivered-only view (#978): a Server that can order delivered issues by
+// their verifiable final completed-delivery time across the whole project
+// implements it, and callers narrow with a type assertion. Callers without
+// it keep the #977 source-order scan over HistoryReader pages, so every
+// existing path is preserved. The cursor follows the same opaque
+// first-page-""/NextCursor contract as HistoryReader.
+type DeliveredHistoryReader interface {
+	DeliveredHistory(ctx context.Context, project, cursor string) (HistoryPage, error)
+}

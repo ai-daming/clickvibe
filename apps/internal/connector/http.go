@@ -374,9 +374,10 @@ const historyUnavailable = "此部署不支持历史工单查询"
 // endpoint never interprets or rewrites it. outcome narrows the result to one
 // existing terminal state: omitted, empty or blank keeps the unfiltered
 // compatibility shape; any other non-empty value is a locatable 400 (#977).
-// With an outcome set, pages without a visible match are skipped by
-// following the source's own cursor until a match or exhaustion; the
-// cursor, partial notes and error contract stay the source's own.
+// outcome=delivered uses the Server's global delivered ordering when the
+// desk offers it (#978), and otherwise scans source pages in their own
+// order (#977); the cursor, partial notes and error contract stay the
+// source's own.
 func (h *Handler) itemsHistory(w http.ResponseWriter, r *http.Request, _ string) {
 	project := r.URL.Query().Get("project")
 	if project == "" {
@@ -395,14 +396,27 @@ func (h *Handler) itemsHistory(w http.ResponseWriter, r *http.Request, _ string)
 	}
 	cursor := r.URL.Query().Get("cursor")
 	var page protocol.HistoryPage
-	if outcome != "" {
+	switch {
+	case outcome == protocol.OutcomeDelivered:
+		// A Server that can order the whole project's delivered issues by
+		// their verifiable completed-delivery time serves the delivered
+		// view directly (#978): the newest delivery leads page one even
+		// when it sits on a later source page. Without that narrow
+		// capability the #977 source-order scan stays, so existing
+		// deployments keep their behavior unchanged.
+		if dh, ok := h.eng.desk.(protocol.DeliveredHistoryReader); ok {
+			page, err = dh.DeliveredHistory(r.Context(), project, cursor)
+			break
+		}
+		page, err = scanHistoryOutcome(r.Context(), reader, project, cursor, outcome)
+	case outcome != "":
 		// The scan starts at the requested cursor and follows the source's
 		// own cursor until the requested outcome hits or the source is
 		// exhausted (#977). It stops at the first page with a visible match,
 		// so continuation keeps the source order and the source cursor
 		// verbatim.
 		page, err = scanHistoryOutcome(r.Context(), reader, project, cursor, outcome)
-	} else {
+	default:
 		page, err = reader.History(r.Context(), project, cursor)
 	}
 	if err != nil {
