@@ -176,3 +176,153 @@ func TestWebFoldPrefersOriginalOverReusedBinding954(t *testing.T) {
 	default:
 	}
 }
+
+// The same operation is replayed through the real Web entry after it already
+// folded one binding: the delivered request id (persisted WebFoldedReqs)
+// must stop the replay on every applicable binding — no second patch, no
+// second receipt, and the other binding's pending card stays untouched.
+func TestWebFoldReplayNeverDeliversOnOtherBinding954(t *testing.T) {
+	fake := newCardFake()
+	h, desk, c := newWebFoldHub(t, fake)
+	bindConv(t, h.feishu, "oc_g", "om_root1", "ou_a", "d1", false)
+	h.feishu.eng.mu.Lock()
+	h.feishu.eng.cfg.FeishuDiscussion = true
+	reused := fsOwnedConv(h.feishu.eng, fsIdentity(fsChatGrp, "oc_g", "om_root2", "ou_a"), h.feishu.cfg.Project, "oc_g")
+	reused.Root, reused.IssueID, reused.Reused = "om_root2", "d1", true
+	h.feishu.eng.mu.Unlock()
+
+	cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "paused"})
+	it, err := desk.Item(t.Context(), "demo", "d1")
+	if err != nil {
+		t.Fatalf("item d1: %v", err)
+	}
+	if _, err := h.feishu.sendActions(t.Context(), "om_root1", "key-a", it); err != nil {
+		t.Fatalf("sendActions original: %v", err)
+	}
+	msgA := waitChan(t, fake.cards)
+	if _, err := h.feishu.sendActions(t.Context(), "om_root2", "key-b", it); err != nil {
+		t.Fatalf("sendActions reused: %v", err)
+	}
+	msgB := waitChan(t, fake.cards)
+
+	body, _ := json.Marshal(map[string]any{"project": "demo", "issue": "d1", "action": "resume", "request_id": "r-replay"})
+	if res, raw := c.do("POST", "/api/actions", "application/json", string(body), "alice"); res.StatusCode != http.StatusOK {
+		t.Fatalf("web resume d1: %d %s", res.StatusCode, raw)
+	}
+	if got := fake.waitPatch(t, msgA.msgID); !strings.Contains(got, "恢复执行") {
+		t.Fatalf("first delivery must fold the original binding's card: %s", got)
+	}
+	firstReceipt := waitChan(t, fake.replyRoots)
+	if firstReceipt != "om_root1" {
+		t.Fatalf("first receipt must go to the original topic, got %s", firstReceipt)
+	}
+	// Wait until the claim is durably marked before replaying, so this test
+	// exercises the replay path, not the in-flight race (covered below).
+	h.feishu.eng.mu.Lock()
+	orig := h.feishu.cardConvLocked("", "om_root1", "demo", "d1")
+	marked := len(orig.WebFoldedReqs) == 1
+	h.feishu.eng.mu.Unlock()
+	if !marked {
+		t.Fatal("first request must be marked on the delivered conversation")
+	}
+
+	// Idempotent replay of the same operation through the same Web entry.
+	if res, raw := c.do("POST", "/api/actions", "application/json", string(body), "alice"); res.StatusCode != http.StatusOK {
+		t.Fatalf("replayed web resume d1: %d %s", res.StatusCode, raw)
+	}
+	time.Sleep(150 * time.Millisecond)
+	select {
+	case p := <-fake.patches:
+		t.Fatalf("replay must not patch the other binding's card: msgB=%s %+v", msgB.msgID, p)
+	default:
+	}
+	select {
+	case r := <-fake.replyRoots:
+		t.Fatalf("replay must not receipt a second topic: %+v", r)
+	default:
+	}
+	h.feishu.eng.mu.Lock()
+	slot, _ := h.eng.st.st.Convs[reused.ID].actionCardFor("d1")
+	h.feishu.eng.mu.Unlock()
+	if slot.ID != msgB.msgID {
+		t.Fatalf("other binding's slot must stay pending, got %+v", slot)
+	}
+}
+
+// Narrow race case: a stale ref captured before another delivery claimed the
+// request reaches webActionFold after the claim. The lock-time claim must
+// cover the whole applicable set, so the stale ref folds nothing and sends
+// no receipt; a fresh request still folds the remaining card normally.
+func TestWebFoldStaleRefCannotDeliverOnOtherBinding954(t *testing.T) {
+	fake := newCardFake()
+	h, desk, _ := newWebFoldHub(t, fake)
+	bindConv(t, h.feishu, "oc_g", "om_root1", "ou_a", "d1", false)
+	h.feishu.eng.mu.Lock()
+	h.feishu.eng.cfg.FeishuDiscussion = true
+	reused := fsOwnedConv(h.feishu.eng, fsIdentity(fsChatGrp, "oc_g", "om_root2", "ou_a"), h.feishu.cfg.Project, "oc_g")
+	reused.Root, reused.IssueID, reused.Reused = "om_root2", "d1", true
+	h.feishu.eng.mu.Unlock()
+
+	cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "paused"})
+	it, err := desk.Item(t.Context(), "demo", "d1")
+	if err != nil {
+		t.Fatalf("item d1: %v", err)
+	}
+	if _, err := h.feishu.sendActions(t.Context(), "om_root1", "key-a", it); err != nil {
+		t.Fatalf("sendActions original: %v", err)
+	}
+	msgA := waitChan(t, fake.cards)
+	if _, err := h.feishu.sendActions(t.Context(), "om_root2", "key-b", it); err != nil {
+		t.Fatalf("sendActions reused: %v", err)
+	}
+	msgB := waitChan(t, fake.cards)
+
+	a := protocol.Action{Project: "demo", Issue: "d1", Action: "resume", RequestID: "r-race", Source: "web", Actor: "alice"}
+	h.feishu.eng.mu.Lock()
+	slotB, proven := reused.actionCardFor("d1")
+	h.feishu.eng.mu.Unlock()
+	if !proven || slotB.ID != msgB.msgID {
+		t.Fatalf("reused binding slot: %+v ok=%v", slotB, proven)
+	}
+	// Simulate the concurrent trigger that captured the reused binding
+	// before the original's fold claimed under the lock: a stale ref that
+	// still points at the other binding's pending card.
+	stale := &actionCardRef{convID: reused.ID, cardID: slotB.ID, key: slotB.Key, root: reused.Root, issue: "d1"}
+
+	h.feishu.webActionFold(h.feishu.captureActionCard("demo", "d1", "r-race"), a)
+	if got := fake.waitPatch(t, msgA.msgID); !strings.Contains(got, "恢复执行") {
+		t.Fatalf("first delivery must fold the original binding's card: %s", got)
+	}
+	waitChan(t, fake.replyRoots)
+
+	// The stale ref must not deliver: no second patch, no second receipt.
+	h.feishu.webActionFold(stale, a)
+	time.Sleep(150 * time.Millisecond)
+	select {
+	case p := <-fake.patches:
+		t.Fatalf("stale ref must not fold the other binding's card: %+v", p)
+	default:
+	}
+	select {
+	case r := <-fake.replyRoots:
+		t.Fatalf("stale ref must not receipt a second topic: %+v", r)
+	default:
+	}
+	h.feishu.eng.mu.Lock()
+	slotB2, _ := reused.actionCardFor("d1")
+	h.feishu.eng.mu.Unlock()
+	if slotB2.ID != msgB.msgID {
+		t.Fatalf("other binding's slot must stay pending, got %+v", slotB2)
+	}
+
+	// A fresh request on the same issue still folds the remaining card.
+	a2 := a
+	a2.RequestID = "r-race-fresh"
+	h.feishu.webActionFold(h.feishu.captureActionCard("demo", "d1", "r-race-fresh"), a2)
+	if got := fake.waitPatch(t, msgB.msgID); !strings.Contains(got, "恢复执行") {
+		t.Fatalf("fresh request must fold the reused binding's card: %s", got)
+	}
+	if root := waitChan(t, fake.replyRoots); root != "om_root2" {
+		t.Fatalf("fresh receipt must go to the reused topic, got %s", root)
+	}
+}

@@ -35,6 +35,29 @@ type actionCardRef struct {
 	issue string
 }
 
+// webFoldDeliveredOnAnyApplicable reports whether any conversation that is
+// applicable to this project, bot and issue already recorded the fold and
+// receipt for one desk operation request id. Binding shape (original or
+// reused) and the continuation-chat switch are deliberately not filtered:
+// once an operation delivered its receipt anywhere applicable, a replayed
+// or concurrent trigger must never deliver it again on another binding
+// (#954). Caller holds eng.mu.
+func (h *feishuHub) webFoldDeliveredOnAnyApplicable(project, issue, requestID string) bool {
+	if requestID == "" {
+		return false
+	}
+	for _, c := range h.eng.st.st.Convs {
+		if c.Kind != "feishu" || c.Root == "" || c.Project != project || !c.hasIssue(issue) ||
+			!h.eng.fsBotMatch(c) || (h.cfg.socketChat != "" && h.cfg.socketChat != c.Chat) {
+			continue
+		}
+		if c.webFoldDelivered(requestID) {
+			return true
+		}
+	}
+	return false
+}
+
 // webFoldDelivered reports whether this topic already recorded the fold and
 // receipt for one desk operation request id.
 func (c *conversation) webFoldDelivered(requestID string) bool {
@@ -63,8 +86,9 @@ func (c *conversation) markWebFolded(requestID string) {
 
 // captureActionCard records the pending action card of the issue's original
 // topic before the caller's desk write. The requestID is the desk operation
-// this fold belongs to: a conversation that already delivered the fold for
-// the same request (persisted WebFoldedReqs) is skipped entirely, so an
+// this fold belongs to: when any applicable conversation (same project,
+// bot and issue, any binding shape) already delivered the fold for the same
+// request (persisted WebFoldedReqs), the whole capture returns nil, so an
 // idempotent replay after a restart, after the provider uuid window or after
 // a newer operation stays silent while a fresh request still receipts. A nil
 // result means nothing to sync (no binding, already folded, or this operation
@@ -80,17 +104,22 @@ func (h *feishuHub) captureActionCard(project, issue, requestID string) *actionC
 	// capability off the legacy non-reused-only rule stays in force.
 	multi := h.eng.discussionEnabled("feishu")
 	var plain, plainReused, with, withReused, unproven, unprovenReused *conversation
+	delivered := false
 	for _, c := range h.eng.st.st.Convs {
 		if c.Kind != "feishu" || c.Root == "" || c.Project != project || !c.hasIssue(issue) ||
 			!h.eng.fsBotMatch(c) || (h.cfg.socketChat != "" && h.cfg.socketChat != c.Chat) {
 			continue
 		}
-		if !multi && c.Reused {
+		// This operation already delivered its fold/receipt on this topic:
+		// the whole operation is done, and a replayed or concurrent trigger
+		// must never deliver it again on any other applicable binding
+		// (#954). Checked before the binding-shape filters so a replay stays
+		// silent even when the continuation-chat switch has since turned off.
+		if c.webFoldDelivered(requestID) {
+			delivered = true
 			continue
 		}
-		// This operation already delivered its fold/receipt on this topic:
-		// a replayed request must never receipt again, on any binding shape.
-		if c.webFoldDelivered(requestID) {
+		if !multi && c.Reused {
 			continue
 		}
 		slot, proven := c.actionCardFor(issue)
@@ -131,6 +160,12 @@ func (h *feishuHub) captureActionCard(project, issue, requestID string) *actionC
 				plain = c
 			}
 		}
+	}
+	if delivered {
+		// The request already delivered its fold and receipt on one
+		// applicable topic; selecting another binding now would patch a
+		// second card or receipt a second topic for the same operation.
+		return nil
 	}
 	if with == nil {
 		with = withReused
@@ -220,7 +255,12 @@ func (h *feishuHub) webActionFold(ref *actionCardRef, a protocol.Action) {
 	// card is folded below purely by its own message id.
 	h.eng.mu.Lock()
 	c := h.eng.st.st.Convs[ref.convID]
-	if c == nil || c.webFoldDelivered(a.RequestID) {
+	// The claim covers the whole applicable set, not only the captured
+	// conversation: two concurrent triggers of the same operation can
+	// capture different bindings before either fold claims under the lock,
+	// and a stale ref must never deliver on a second topic (#954).
+	if c == nil || c.webFoldDelivered(a.RequestID) ||
+		h.webFoldDeliveredOnAnyApplicable(a.Project, a.Issue, a.RequestID) {
 		h.eng.mu.Unlock()
 		return
 	}
