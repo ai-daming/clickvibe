@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -127,8 +126,14 @@ func (h *localHost) RemoveTemporaryIgnore(ctx context.Context, issueID, requestI
 	// provenance, and a second fresh read must show the candidate still is
 	// the latest version, before the one write runs. Changed versions are
 	// reconciled by reading again, never by writing against stale facts.
+	// The decision loop pins the whole pm branch tip as its snapshot: the
+	// removal commits on top of that tip, and the atomic ref swap later
+	// demands the tip still be exactly it. The issue's own latest version
+	// only sources the preserved content; it is almost never the branch
+	// tip, because any unrelated issue write after this issue's last edit
+	// moves the branch forward.
 	var current nativeIssue
-	var prevLatest string
+	var prevLatest, pinnedTip string
 	checked, stable := false, false
 	for attempt := 0; attempt < unchangedVersionAttempts; attempt++ {
 		fresh, readErr := h.issueLocked(ws, issueID)
@@ -160,12 +165,20 @@ func (h *localHost) RemoveTemporaryIgnore(ctx context.Context, issueID, requestI
 		if !continuous {
 			return protocol.Issue{}, errCause("temporary ignore remove", fmt.Sprintf("project %q: issue %s: history shows %s was removed and re-added after creation; a manual decision stands, no labels changed", h.project.Name, issueID, protocol.TemporaryIgnoreLabel))
 		}
-		if checked && latest == prevLatest {
-			// The version whose history just passed is still the latest.
+		// The pm branch tip is part of every decision snapshot: the removal
+		// commits on top of it and the compare-and-swap demands the branch
+		// still point there.
+		tip, tipErr := gsgit.ReadRef(h.project.Path, "refs/heads/"+gspm.PMBranch)
+		if tipErr != nil || tip == "" {
+			return protocol.Issue{}, errCause("temporary ignore remove", fmt.Sprintf("project %q: issue %s: the pm branch tip is unreadable (%v); nothing was written", h.project.Name, issueID, tipErr))
+		}
+		if checked && latest == prevLatest && tip == pinnedTip {
+			// The version whose history just passed is still the issue's
+			// latest, and the branch still points at the pinned snapshot.
 			current, stable = fresh, true
 			break
 		}
-		current, prevLatest, checked = fresh, latest, true
+		current, prevLatest, pinnedTip, checked = fresh, latest, tip, true
 	}
 	if !stable {
 		return protocol.Issue{}, errCause("temporary ignore remove", fmt.Sprintf("project %q: issue %s: the repository kept changing while the removal was prepared; nothing was written, read the issue again", h.project.Name, issueID))
@@ -177,13 +190,8 @@ func (h *localHost) RemoveTemporaryIgnore(ctx context.Context, issueID, requestI
 		}
 		remaining = append(remaining, label)
 	}
-	// The removal lands as an atomic compare-and-swap on the pm branch ref:
-	// the new version is committed against the verified latest version and
-	// the ref only moves while it still points at that exact version. A
-	// concurrent write between the last verified read and this ref update
-	// cannot be clobbered — the swap fails, nothing was written, and the
-	// caller reconciles by reading, never by a blind second write.
-	newTip, casErr := h.casRemoveWrite(remaining, prevLatest, gsprotocol.ParseRef(issueID).Value)
+	// The decision settled on the pinned tip; build the removal against it.
+	newTip, casErr := h.casRemoveWrite(remaining, prevLatest, pinnedTip, gsprotocol.ParseRef(issueID).Value)
 	if casErr != nil {
 		return protocol.Issue{ID: issueID}, errCause("temporary ignore remove", fmt.Sprintf("project %q: issue %s: %v", h.project.Name, issueID, casErr))
 	}
@@ -212,20 +220,24 @@ func (h *localHost) RemoveTemporaryIgnore(ctx context.Context, issueID, requestI
 // leaves it nil.
 var ignoreBeforeCAS func(h *localHost)
 
-// casRemoveWrite builds the removal version of the issue's latest commit —
-// every byte of the verified version preserved except the labels header —
-// and moves the pm branch onto it only while the branch still points at
-// the verified latest version. It returns the new tip hash; an error means
-// nothing was written.
-func (h *localHost) casRemoveWrite(remaining []gspm.Label, verified, canonical string) (string, error) {
-	full, err := gitOut(h.project.Path, "rev-parse", "--verify", verified)
+// casRemoveWrite builds the removal version of the issue's proven latest
+// commit — every byte of that version preserved except the labels header —
+// commits it on top of the pinned whole-branch tip, and moves the pm branch
+// onto it only while the branch still points at the pinned tip. It returns
+// the new tip hash; an error means nothing was written.
+func (h *localHost) casRemoveWrite(remaining []gspm.Label, version, pinnedTip, canonical string) (string, error) {
+	full, err := gitOut(h.project.Path, "rev-parse", "--verify", version)
 	if err != nil {
-		return "", fmt.Errorf("verified version %s is not a commit: %v", short(verified), err)
+		return "", fmt.Errorf("proven version %s is not a commit: %v", short(version), err)
+	}
+	base, err := gitOut(h.project.Path, "rev-parse", "--verify", pinnedTip)
+	if err != nil {
+		return "", fmt.Errorf("pinned pm tip %s is not a commit: %v", short(pinnedTip), err)
 	}
 	full = strings.TrimSpace(full)
 	message, err := gitOut(h.project.Path, "show", "-s", "--format=%B", full)
 	if err != nil {
-		return "", fmt.Errorf("verified version %s is unreadable: %v", short(verified), err)
+		return "", fmt.Errorf("proven version %s is unreadable: %v", short(version), err)
 	}
 	edited, err := withReplacedLabels(message, remaining, short(canonical))
 	if err != nil {
@@ -241,7 +253,7 @@ func (h *localHost) casRemoveWrite(remaining []gspm.Label, verified, canonical s
 	}
 	gitDate := fmt.Sprintf("@%d +0000", stamp.Unix())
 	env := append(os.Environ(), "GIT_AUTHOR_DATE="+gitDate, "GIT_COMMITTER_DATE="+gitDate)
-	newHash, err := gitEnvOut(h.project.Path, env, "commit-tree", gsgit.EmptyTreeHash, "-m", edited, "-p", full)
+	newHash, err := gitEnvOut(h.project.Path, env, "commit-tree", gsgit.EmptyTreeHash, "-m", edited, "-p", base)
 	if err != nil {
 		return "", fmt.Errorf("building the removal commit failed: %v", err)
 	}
@@ -250,28 +262,36 @@ func (h *localHost) casRemoveWrite(remaining []gspm.Label, verified, canonical s
 		ignoreBeforeCAS(h)
 	}
 	ref := "refs/heads/" + gspm.PMBranch
-	if err := gsgit.WriteRefFrom(h.project.Path, ref, newHash, full); err != nil {
-		return "", fmt.Errorf("the pm branch moved while the removal was prepared (expected tip %s); nothing was written, read the issue again", short(full))
+	if err := gsgit.WriteRefFrom(h.project.Path, ref, newHash, base); err != nil {
+		return "", fmt.Errorf("the pm branch moved while the removal was prepared (pinned tip %s); nothing was written, read the issue again", short(base))
 	}
 	return newHash, nil
 }
 
-// labelsHeaderPattern matches the labels field inside a GitMsg header line;
-// header values never contain quotes or line breaks.
-var labelsHeaderPattern = regexp.MustCompile(`labels="[^"]*"`)
-
-// editsHeaderPattern matches the edits field inside a GitMsg header line;
-// a header value never contains quotes or line breaks.
-var editsHeaderPattern = regexp.MustCompile(`edits="[^"]*";? ?`)
-
 // withReplacedLabels returns the commit message of a removal version: the
 // labels header replaced by the given set and the edits header re-pointed
-// at the verified version, so the GitSocial library reads the commit as
-// the newest edit of that issue. Every other byte — content, header
-// fields, field order, reference sections — is preserved.
+// at the proven version, so the GitSocial library reads the commit as
+// the newest edit of that issue. The header is rewritten through the
+// library's own protocol parse and format, so no label name is ever
+// interpreted as a replacement pattern (`$` sequences survive verbatim)
+// and no `labels=` substring inside another field's value can misplace a
+// rewrite; content and reference sections outside the header line are
+// preserved byte for byte.
 func withReplacedLabels(message string, labels []gspm.Label, edits string) (string, error) {
 	if edits == "" {
-		return "", fmt.Errorf("the removal version needs the edits reference of its verified version")
+		return "", fmt.Errorf("the removal version needs the edits reference of its proven version")
+	}
+	start := gsprotocol.HeaderLineStart(message)
+	if start == -1 {
+		return "", fmt.Errorf("the proven version carries no GitMsg header")
+	}
+	headerLine := message[start:]
+	if end := strings.IndexByte(headerLine, '\n'); end != -1 {
+		headerLine = headerLine[:end]
+	}
+	header := gsprotocol.ParseHeader(headerLine)
+	if header == nil || header.Ext != "pm" || header.Fields["type"] != string(gspm.ItemTypeIssue) {
+		return "", fmt.Errorf("the proven version carries no parsable pm issue header")
 	}
 	values := make([]string, 0, len(labels))
 	for _, label := range labels {
@@ -281,28 +301,12 @@ func withReplacedLabels(message string, labels []gspm.Label, edits string) (stri
 			values = append(values, label.Value)
 		}
 	}
-	start := gsprotocol.HeaderLineStart(message)
-	if start == -1 {
-		return "", fmt.Errorf("the verified version carries no GitMsg header")
+	if _, ok := header.Fields["labels"]; !ok {
+		return "", fmt.Errorf("the proven version carries no labels header")
 	}
-	headerLine := message[start:]
-	if end := strings.IndexByte(headerLine, '\n'); end != -1 {
-		headerLine = headerLine[:end]
-	}
-	replacement := fmt.Sprintf("labels=%q", strings.Join(values, ","))
-	if !labelsHeaderPattern.MatchString(headerLine) {
-		return "", fmt.Errorf("the verified version carries no labels header")
-	}
-	edited := labelsHeaderPattern.ReplaceAllString(headerLine, replacement)
-	// Re-point the version chain at the canonical issue version, like every
-	// library edit does: drop any edits field the verified version carried
-	// and name the issue's creation commit, so the library applies this
-	// commit as the newest edit of the issue even when the verified version
-	// was the creation commit and carried no edits field at all.
-	edited = editsHeaderPattern.ReplaceAllString(edited, "")
-	edited = strings.Replace(edited,
-		"labels=", fmt.Sprintf("edits=%q; labels=", "#commit:"+edits+"@"+gspm.PMBranch), 1)
-	return strings.Replace(message, headerLine, edited, 1), nil
+	header.Fields["labels"] = strings.Join(values, ",")
+	header.Fields["edits"] = "#commit:" + edits + "@" + gspm.PMBranch
+	return strings.Replace(message, headerLine, gsprotocol.CreateHeader(*header), 1), nil
 }
 
 // gitEnvOut runs git with an explicit environment (the hand-built removal
@@ -341,7 +345,7 @@ func (h *localHost) ignoreProvenance(issueID string) (bornWith, continuous bool,
 	if root == "" {
 		return false, false, "", fmt.Errorf("issue id %q carries no commit hash", issueID)
 	}
-	out, gitErr := gitOut(h.project.Path, "log", "--format=%H%x00%B%x1e", gspm.PMBranch)
+	out, gitErr := gitOut(h.project.Path, "log", "-n", strconv.Itoa(maxProvenanceLogEntries), "--format=%H%x00%B%x1e", gspm.PMBranch)
 	if gitErr != nil {
 		return false, false, "", fmt.Errorf("pm branch history unreadable: %v", gitErr)
 	}
@@ -380,13 +384,23 @@ func (h *localHost) ignoreProvenance(issueID string) (bornWith, continuous bool,
 		entries = append(entries, entry)
 	}
 	if _, ok := byHash[root]; !ok {
-		return false, false, "", fmt.Errorf("creation commit %s is not in the pm branch history", short(root))
+		return false, false, "", fmt.Errorf("creation commit %s is not in the bounded pm branch history", short(root))
 	}
+	rootIdx := byHash[root]
 	// Every entry whose edits chain verifiably reaches the creation commit
 	// is a version of this issue; the newest of them is the latest version.
+	// Entries newer than the creation commit that stop on a chain longer
+	// than the evidence bound could still be this issue's versions — the
+	// bound would hide a relevant version — so the evidence fails closed.
+	// Entries older than the creation commit can never reach it, and a
+	// missing explicit parent hash is definitive for them; a version of
+	// this issue always names a parent that is itself in the bounded
+	// window, because every version of the issue is newer than its
+	// creation commit.
 	chain := map[string]bool{}
 	for i := range entries {
 		reached, at := false, i
+		exhausted := false
 		for step := 0; step < maxProvenanceVersions && at >= 0; step++ {
 			if entries[at].hash == root {
 				reached = true
@@ -401,9 +415,14 @@ func (h *localHost) ignoreProvenance(issueID string) (bornWith, continuous bool,
 			if !ok {
 				break // its parent is outside the bounded history
 			}
+			if step == maxProvenanceVersions-1 {
+				exhausted = true
+			}
 		}
 		if reached {
 			chain[entries[i].hash] = true
+		} else if exhausted && i <= rootIdx {
+			return false, false, "", fmt.Errorf("a newer commit's version chain exceeds the %d-step evidence bound; the evidence could hide a version of this issue", maxProvenanceVersions)
 		}
 	}
 	if len(chain) == 0 || !chain[root] {

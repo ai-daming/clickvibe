@@ -1,11 +1,14 @@
 package host
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"testing"
 
+	gsgit "github.com/gitsocial-org/gitsocial/library/core/git"
 	gsgitmsg "github.com/gitsocial-org/gitsocial/library/core/gitmsg"
 	gspm "github.com/gitsocial-org/gitsocial/library/extensions/pm"
 
@@ -452,6 +455,138 @@ func TestLocalCreateReplayReportsLostProtection(t *testing.T) {
 // recognized as the newest edit of the issue even when no other version
 // exists, and after a human edit the removal still chains from the issue's
 // canonical version. Both readbacks must show the label gone.
+// A pm write for a different issue that lands after the ignored issue is
+// created moves the pm branch tip past the ignored issue's latest version.
+// The removal must still succeed: its content comes from the issue's
+// proven latest version, and the compare-and-swap runs against the whole
+// branch tip pinned at decision time — never against the issue's own
+// latest version.
+func TestLocalRemoveTemporaryIgnoreAfterUnrelatedIssueWrite(t *testing.T) {
+	capable, h := newIgnoreHost(t)
+	ctx := t.Context()
+
+	issue, err := capable.CreateWithTemporaryIgnore(ctx, "removed after another write", "body", "req-1")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := h.Create(ctx, "unrelated issue", "body", "req-other"); err != nil {
+		t.Fatalf("unrelated create: %v", err)
+	}
+	other, found, err := h.FindCreate(ctx, "req-other")
+	if err != nil || !found {
+		t.Fatalf("unrelated issue lookup: found=%v err=%v", found, err)
+	}
+	after, err := capable.RemoveTemporaryIgnore(ctx, issue.ID, "req-1")
+	if err != nil {
+		t.Fatalf("remove after an unrelated issue write: %v", err)
+	}
+	if hasIssueLabel(after, protocol.TemporaryIgnoreLabel) {
+		t.Fatalf("readback still shows %s: %v", protocol.TemporaryIgnoreLabel, after.Labels)
+	}
+	if !hasIssueLabel(after, ignoreTestRequiredLabel) {
+		t.Fatalf("removal lost the required label: %v", after.Labels)
+	}
+	// The unrelated issue must survive untouched.
+	other, err = h.Get(ctx, other.ID)
+	if err != nil {
+		t.Fatalf("unrelated issue readback: %v", err)
+	}
+	if !hasIssueLabel(other, "request:"+requestDigest("req-other")) {
+		t.Fatalf("unrelated issue lost its marker: %v", other.Labels)
+	}
+}
+
+// Human label names and values reach the removal commit's rewritten
+// header verbatim: a `$` sequence must never be expanded, and a value
+// that contains a `labels=` substring must not misplace the edits
+// reference. The readback parses the header the way the library does.
+func TestLocalRemovePreservesTrickyLabelNames(t *testing.T) {
+	capable, h := newIgnoreHost(t)
+	ctx := t.Context()
+	repo := localRepo(h)
+
+	issue, err := capable.CreateWithTemporaryIgnore(ctx, "tricky labels", "body", "req-1")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	manualSetLabels(t, repo, issue.ID, []gspm.Label{
+		{Scope: "request", Value: requestDigest("req-1")},
+		{Value: ignoreTestRequiredLabel},
+		{Value: protocol.TemporaryIgnoreLabel},
+		{Value: "team$1 and $x"},
+		{Value: "xlabels=y"},
+	})
+	after, err := capable.RemoveTemporaryIgnore(ctx, issue.ID, "req-1")
+	if err != nil {
+		t.Fatalf("remove with tricky labels: %v", err)
+	}
+	for _, want := range []string{"team$1 and $x", "xlabels=y", ignoreTestRequiredLabel} {
+		if !hasIssueLabel(after, want) {
+			t.Fatalf("removal corrupted or lost label %q: %v", want, after.Labels)
+		}
+	}
+	if hasIssueLabel(after, protocol.TemporaryIgnoreLabel) {
+		t.Fatalf("readback still shows %s: %v", protocol.TemporaryIgnoreLabel, after.Labels)
+	}
+}
+
+// A version chain longer than the provenance evidence bound must fail
+// closed: the bound would hide a relevant version of this issue, and a
+// removal prepared from truncated evidence could carry stale labels. The
+// library writes star-shaped edits (every version names the canonical
+// root), so the over-long linear chain is hand-built through git plumbing
+// the way corrupt evidence would look.
+func TestLocalRemoveFailsClosedOnVersionChainBeyondEvidenceBound(t *testing.T) {
+	capable, h := newIgnoreHost(t)
+	ctx := t.Context()
+	repo := localRepo(h)
+
+	issue, err := capable.CreateWithTemporaryIgnore(ctx, "long history", "body", "req-1")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	root := issue.ID
+	if i := strings.IndexByte(root, '@'); i != -1 {
+		root = root[:i]
+	}
+	previous := root
+	base := 1700000000
+	for i := 0; i < 70; i++ { // more versions than the 64-step evidence bound
+		msg := fmt.Sprintf("GitMsg: ext=\"pm\"; v=\"0.1.0\"; type=\"issue\"; state=\"open\"; labels=\"clickvibe:ignore\"; edits=\"#commit:%s@gitmsg/pm\"\n\nhand-built\n", short(previous))
+		date := fmt.Sprintf("@%d +0000", base+i)
+		hash := gitIgnoreOut(t, repo, []string{"GIT_AUTHOR_DATE=" + date, "GIT_COMMITTER_DATE=" + date}, "commit-tree", gsgit.EmptyTreeHash, "-m", msg, "-p", previous)
+		gitIgnoreOut(t, repo, nil, "update-ref", "refs/heads/"+gspm.PMBranch, hash, previous)
+		previous = hash
+	}
+	before := pmCommitCount(t, repo)
+	if _, err := capable.RemoveTemporaryIgnore(ctx, issue.ID, "req-1"); err == nil {
+		t.Fatal("removal from evidence beyond the provenance bound succeeded; want a fail-closed refusal")
+	}
+	if n := pmCommitCount(t, repo); n != before {
+		t.Fatalf("fail-closed removal wrote %d commits", n-before)
+	}
+	fresh, err := h.Get(ctx, issue.ID)
+	if err != nil || !hasIssueLabel(fresh, protocol.TemporaryIgnoreLabel) {
+		t.Fatalf("refused removal changed the issue: %v, %v", fresh.Labels, err)
+	}
+}
+
+// gitIgnoreOut runs git with an environment for the hand-built history.
+func gitIgnoreOut(t *testing.T, dir string, env []string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=ClickVibe Server", "GIT_AUTHOR_EMAIL=server@clickvibe.test",
+		"GIT_COMMITTER_NAME=ClickVibe Server", "GIT_COMMITTER_EMAIL=server@clickvibe.test")
+	cmd.Env = append(cmd.Env, env...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
 func TestLocalRemoveTemporaryIgnoreImmediatelyAfterCreate(t *testing.T) {
 	capable, h := newIgnoreHost(t)
 	ctx := t.Context()

@@ -683,7 +683,7 @@ func TestClaimRealLocalHostTemporaryIgnore(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, ok := p.TemporaryIgnore(h); !ok {
-		t.Skip("local backend temporary-ignore capability not integrated yet; covered by the fixture tests and pending host integration")
+		t.Fatal("the local backend does not offer the temporary-ignore capability; the real claim path cannot be verified")
 	}
 	s, err := New(t.TempDir(), []p.Project{project}, map[string]p.Host{project.Name: h}, true)
 	if err != nil {
@@ -725,5 +725,17 @@ func TestClaimRealLocalHostTemporaryIgnore(t *testing.T) {
 	// unresolved dependency decides, admission must not hand it out.
 	if j, err := s.Claim(ctx); err != nil || j.Claim != "" {
 		t.Fatalf("dependent issue must stay unclaimed, got job %q err %v", j.Claim, err)
+	}
+	// Resolve the real dependency, and the released issue becomes claimable
+	// through the same entry.
+	if err := h.Close(ctx, blocker.ID); err != nil {
+		t.Fatalf("closing the blocker: %v", err)
+	}
+	j, err := s.Claim(ctx)
+	if err != nil {
+		t.Fatalf("claim after the dependency resolved: %v", err)
+	}
+	if j.Claim == "" || j.Issue.ID != issue.ID {
+		t.Fatalf("claim after removal must hand out the released issue %s, got %q (job %q)", issue.ID, j.Issue.ID, j.Claim)
 	}
 }
