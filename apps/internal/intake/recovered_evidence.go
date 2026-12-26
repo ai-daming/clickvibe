@@ -55,15 +55,42 @@ type evidenceItem struct {
 // the existing source access.
 func recoverRepositoryEvidence(ctx context.Context, reader archiveReader, open func(context.Context) (protocol.Source, error), q dialog.Request, hist []message) ([]evidenceItem, []string, []string) {
 	var notes, blocking []string
+	// The archive API only pages forward from a sequence lower bound, so a
+	// plain forward scan reaches only the earliest calls. After the bounded
+	// early scan, one extra page probes the bounded range just before the
+	// carried window so the latest candidate-useful code evidence is also
+	// considered; everything stays under the shared page budget.
+	oldest := int64(0)
+	for _, m := range hist {
+		if m.Seq > 0 && (oldest == 0 || m.Seq < oldest) {
+			oldest = m.Seq
+		}
+	}
+	budget := recoverMaxCallPages + 1
+	seen := map[string]bool{}
 	var callRecs []protocol.IntakeRecord
+	add := func(rec protocol.IntakeRecord) {
+		if rec.Call == nil || rec.Key == "" || seen[rec.Key] {
+			return
+		}
+		seen[rec.Key] = true
+		callRecs = append(callRecs, rec)
+	}
 	after := ""
+	capped := false
 	for page := 0; page < recoverMaxCallPages; page++ {
+		if !takePage(&budget) {
+			capped = true
+			break
+		}
 		batch, err := reader.ArchiveRecords(ctx, protocol.IntakeKindCall, 0, recoverPageSize, after)
-		callRecs = append(callRecs, batch...)
 		if err != nil {
 			notes = append(notes, boundedNote("历史调用留证回读失败："+failureReason(err)+"；已保留可用内容，未核实的代码结论按未知处理。"))
 			blocking = append(blocking, boundedNote("归档证据回查失败："+failureReason(err)))
 			break
+		}
+		for _, rec := range batch {
+			add(rec)
 		}
 		if len(batch) < recoverPageSize {
 			break
@@ -74,7 +101,41 @@ func recoverRepositoryEvidence(ctx context.Context, reader archiveReader, open f
 		}
 		after = next
 		if page == recoverMaxCallPages-1 {
-			notes = append(notes, boundedNote("历史调用留证超过分页上限，仅回查了较早的一部分；未展开的调用不作为已核实依据。"))
+			capped = true
+		}
+	}
+	probeRecent := capped && oldest > 0 && takePage(&budget)
+	if capped && oldest > 0 && !probeRecent {
+		// The probe itself is bounded; if the budget cannot cover it the
+		// middle calls stay unread and the gap is reported.
+		notes = append(notes, boundedNote("历史调用留证超过分页上限，仅回查了较早的一部分；未展开的调用不作为已核实依据。"))
+	}
+	if probeRecent {
+		span := int64(recoverMaxMessages)
+		if step := seqStep(hist); step > 0 {
+			span = step * int64(recoverMaxMessages)
+		}
+		lower := oldest - span
+		if lower < 0 {
+			lower = 0
+		}
+		batch, err := reader.ArchiveRecords(ctx, protocol.IntakeKindCall, lower, recoverPageSize, "")
+		if err != nil {
+			notes = append(notes, boundedNote("近期调用留证回读失败："+failureReason(err)+"；已保留可用内容，未核实的代码结论按未知处理。"))
+			blocking = append(blocking, boundedNote("归档证据回查失败："+failureReason(err)))
+		} else {
+			probed := 0
+			for _, rec := range batch {
+				if rec.Seq > 0 && rec.Seq < oldest {
+					add(rec)
+					probed++
+				}
+			}
+			if probed > 0 {
+				notes = append(notes, boundedNote("历史调用留证超过分页上限，仅回查了较早与窗口前最近的一部分；中段未展开的调用不作为已核实依据。"))
+			} else {
+				notes = append(notes, boundedNote("历史调用留证超过分页上限，仅回查了较早的一部分；未展开的调用不作为已核实依据。"))
+			}
 		}
 	}
 	if len(callRecs) == 0 {

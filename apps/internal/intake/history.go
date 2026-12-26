@@ -178,12 +178,31 @@ func recoverConversation(ctx context.Context, reader archiveReader, open func(co
 	if reader == nil {
 		return out
 	}
-	// Recovery runs when the request itself carried more history than the
-	// recent window, or when the archive is available and the request
-	// window is full (the Connector keeps at most a bounded window, so a
-	// full window may have dropped earlier turns).
+	// Message backfill runs only when the request carried more history
+	// than the recent window and the archive is authenticated: a full
+	// connector window (21 carried messages) means earlier turns were
+	// dropped, while a shorter window proves nothing was lost.
 	archiveAvailable := q.ArchiveToken != "" || q.IntakeScope != nil
-	if len(hist) < recentWindow || len(hist) == recentWindow && !archiveAvailable {
+	// Without archive credentials nothing can be recovered: the carried
+	// history is already usable as-is, so the round makes zero archive
+	// requests (#949 compatibility — an archive-disabled Start must never
+	// invoke ArchiveRecords on a request it cannot authenticate).
+	if !archiveAvailable {
+		return out
+	}
+	// Short history: the recent window was not truncated, so no message
+	// backfill read is needed. Prior repository tool evidence is still
+	// recovered on demand for a Start round (independently of the message
+	// window, so a Start after a short investigation keeps its verified
+	// code provenance) and for a full non-Start window as before; shorter
+	// ordinary message rounds stay read-free.
+	if len(hist) <= recentWindow {
+		if q.Event() == dialog.TriggerStart || q.Start || len(hist) == recentWindow {
+			evidence, evNotes, evBlocking := recoverRepositoryEvidence(ctx, reader, open, q, out.Hist)
+			out.Evidence = evidence
+			out.Notes = evNotes
+			out.Blocking = evBlocking
+		}
 		return out
 	}
 

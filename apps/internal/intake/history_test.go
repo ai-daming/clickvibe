@@ -476,15 +476,47 @@ func TestRecoveryPreservesBothEndsAndAppliesBounds(t *testing.T) {
 	if len(reader.queries) > recoverMaxPages+4 {
 		t.Fatalf("recovery reads must stay bounded: %d queries %v", len(reader.queries), reader.queries)
 	}
-	// No read at all for a short history.
+	// A short history reads no archived messages: the recent window was not
+	// truncated, so only on-demand call-evidence recovery may run.
 	short := hist[len(hist)-5:]
 	reader2 := &fakeArchiveReader{records: records}
 	rec2 := recoverConversation(context.Background(), reader2, nil, q, short)
-	if reader2.calls != 0 {
-		t.Fatalf("short history must not read the archive: %d calls", reader2.calls)
+	for _, query := range reader2.queries {
+		if strings.Contains(query, "kind="+protocol.IntakeKindMessage) {
+			t.Fatalf("short history must not read archived messages: %v", reader2.queries)
+		}
 	}
 	if len(rec2.Hist) != 5 {
 		t.Fatalf("short history changed: %d", len(rec2.Hist))
+	}
+	// The same short history without archive credentials makes zero archive
+	// requests at all: carried history is usable without authentication.
+	reader3 := &fakeArchiveReader{records: records}
+	unauthQ := q
+	unauthQ.ArchiveToken = ""
+	unauthQ.IntakeScope = nil
+	rec3 := recoverConversation(context.Background(), reader3, nil, unauthQ, short)
+	if reader3.calls != 0 {
+		t.Fatalf("unauthenticated short history must make zero archive requests: %d", reader3.calls)
+	}
+	if len(rec3.Blocking) != 0 || len(rec3.Evidence) != 0 {
+		t.Fatalf("unauthenticated short history must stay read-free and unblocked: %+v", rec3)
+	}
+	// A full carried window without archive credentials also makes zero
+	// archive requests and keeps the carried history usable (#949 Start
+	// compatibility defect: 21 carried messages must not invoke
+	// ArchiveRecords unauthenticated).
+	reader4 := &fakeArchiveReader{records: records}
+	full := hist[len(hist)-21:]
+	if len(full) != 21 {
+		t.Fatalf("fixture must carry 21 messages: %d", len(full))
+	}
+	rec4 := recoverConversation(context.Background(), reader4, nil, unauthQ, full)
+	if reader4.calls != 0 {
+		t.Fatalf("unauthenticated full window must make zero archive requests: %d", reader4.calls)
+	}
+	if len(rec4.Blocking) != 0 || len(rec4.Hist) != 21 {
+		t.Fatalf("unauthenticated full window must keep carried history without gaps: %+v", rec4)
 	}
 }
 
@@ -1242,6 +1274,235 @@ func TestStartRoundEvidenceFailuresBlockWriteButKeepUsable(t *testing.T) {
 		}
 		if backend.materialReads() == 0 {
 			t.Fatalf("successful material read must be observable")
+		}
+	})
+}
+
+// Compatibility regression for the #949 Start defect: the connector window
+// carries up to 21 historical messages. With archive disabled (no
+// ArchiveToken and no IntakeScope) a confirmed Start must make zero archive
+// requests and write exactly once from the carried history alone.
+func TestStartArchiveDisabledWritesOnceWithZeroArchiveRequests(t *testing.T) {
+	title := "分享链接直达"
+	body := "## Goal\n- 复制地址栏直达对应项目和工单页面"
+	createArgs, _ := json.Marshal(map[string]any{"title": title, "body": body})
+	backend, srv := newIssueTestBackend(t, "demo")
+	script := issueTestToolScript(t, []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_create_issue", args: string(createArgs)},
+	}, "已创建工单。")
+	h := issueTestHandler(t, srv, script)
+	var msgs []dialog.Message
+	for i := 1; i <= 20; i++ {
+		role := "user"
+		if i%2 == 0 {
+			role = "assistant"
+		}
+		msgs = append(msgs, dialog.Message{ID: fmt.Sprintf("w%02d", i), Seq: int64(i), Role: role, Text: fmt.Sprintf("历史消息%d：复制地址栏直达对应项目和工单页面", i)})
+	}
+	msgs = append(msgs, dialog.Message{ID: "w21", Seq: 21, Role: "assistant", Text: "范围已经清楚，可点击开始开发。"})
+	q := dialog.Request{
+		Scope: "scope-start-no-archive", Project: "demo", NextVersion: 1,
+		Trigger: dialog.Trigger{Kind: dialog.TriggerStart}, ArchiveSeq: 21,
+		Messages: msgs,
+	}
+	if len(q.Messages) != 21 {
+		t.Fatalf("fixture must model the full 21-message connector window: %d", len(q.Messages))
+	}
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if resp.Conflict != "" {
+		t.Fatalf("confirmed start without archive binding must not conflict: %+v", resp)
+	}
+	if reads := backend.archiveReads(); reads != 0 {
+		t.Fatalf("archive-disabled start must make zero archive requests, got %d", reads)
+	}
+	creates := backend.createLog()
+	if len(creates) != 1 || creates[0].Title != title || creates[0].Body != body {
+		t.Fatalf("confirmed start must write exactly once from carried history: %+v", creates)
+	}
+	if resp.Question != "" && strings.Contains(resp.Question, "未创建") {
+		t.Fatalf("successful start must not report a write gap: %+v", resp)
+	}
+}
+
+// A Start after a short code investigation: the recent window is short, so
+// no message backfill runs, but the actual captured prior cv_read call from
+// the investigation round is recovered on demand and verified against the
+// current project snapshot, and the confirmed write carries its provenance.
+func TestStartAfterShortInvestigationUsesCapturedEvidence(t *testing.T) {
+	appPath := "apps/web-console/src/App.tsx"
+	appTSX := "export default function App() { return <ShareRoute/>; } // INVESTIGATED"
+	title := "分享链接直达"
+	body := "## Goal\n- 按已核实的 App.tsx 路由入口实现分享直达"
+	createArgs, _ := json.Marshal(map[string]any{"title": title, "body": body})
+	backend, srv := newIssueTestBackend(t, "demo")
+	backend.setSource(map[string]string{appPath: appTSX})
+	captured := callRecord("m-investigate:call:01:discussion", 5, "2026-12-26T05:00:00Z", "scripted-model", "scripted-cli",
+		protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"` + appPath + `","start":1}`, Output: toolOutput(appTSX, false)})
+	backend.setRecords(captured)
+	dump := filepath.Join(t.TempDir(), "prompt.txt")
+	t.Setenv("PROMPT_DUMP", dump)
+	script := issueTestPromptDumpScript(t, []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_create_issue", args: string(createArgs)},
+	}, "已按已核实的入口创建工单。")
+	h := issueTestHandler(t, srv, script)
+	q := dialog.Request{
+		Scope: "scope-start-short-evidence", Project: "demo", NextVersion: 1,
+		Trigger: dialog.Trigger{Kind: dialog.TriggerStart}, ArchiveSeq: 9,
+		ArchiveToken: "at-short", IntakeScope: testArchiveScope(),
+		Messages: []dialog.Message{
+			{ID: "s-u1", Seq: 6, Role: "user", Text: "调查一下 App.tsx 里分享入口怎么写的"},
+			{ID: "s-a1", Seq: 7, Role: "assistant", Text: "已查看 App.tsx，路由入口清楚。"},
+			{ID: "s-u2", Seq: 8, Role: "user", Text: "按这个范围开工"},
+			{ID: "s-a2", Seq: 9, Role: "assistant", Text: "范围已经清楚，可点击开始开发。"},
+		},
+	}
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if resp.Conflict != "" {
+		t.Fatalf("start with verified captured evidence must not conflict: %+v", resp)
+	}
+	creates := backend.createLog()
+	if len(creates) != 1 || creates[0].Title != title || creates[0].Body != body {
+		t.Fatalf("start with verified evidence must write exactly once: %+v", creates)
+	}
+	if backend.sourceCallsFor("read") == 0 {
+		t.Fatalf("captured evidence must be verified against the current snapshot")
+	}
+	// Message backfill must not run for the short window; only the on-demand
+	// call-evidence read happens.
+	if reads := backend.archiveReads(); reads == 0 {
+		t.Fatalf("captured prior cv_read must be recovered from the archive")
+	}
+	raw, err := os.ReadFile(dump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := string(raw)
+	for _, want := range []string{
+		"## Recovered Repository Evidence",
+		"### cv_read 读取文件 " + appPath,
+		"call=m-investigate:call:01:discussion seq=5 time=2026-12-26T05:00:00Z",
+		"model=scripted-model cli=scripted-cli",
+		"已核实，与当前项目快照一致（版本相同）",
+		"export default function App() { return <ShareRoute/>; }",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("start prompt missing captured-evidence provenance %q: %s", want, prompt)
+		}
+	}
+}
+
+// cappedCallReader models an archive that pages forward from a lower
+// bound and returns at most pageSize records per call, so a forward scan
+// from the beginning caps out before reaching recent records.
+type cappedCallReader struct {
+	records  []protocol.IntakeRecord
+	pageSize int
+	failFrom int64 // when >0, fail reads with fromSeq >= failFrom
+	queries  []string
+}
+
+func (f *cappedCallReader) ArchiveRecords(_ context.Context, kind string, fromSeq int64, limit int, after string) ([]protocol.IntakeRecord, error) {
+	f.queries = append(f.queries, fmt.Sprintf("kind=%s from=%d limit=%d after=%s", kind, fromSeq, limit, after))
+	if f.failFrom > 0 && fromSeq >= f.failFrom {
+		return nil, &intakeapi.Failure{Operation: "archive/records", Reason: "upstream HTTP 503"}
+	}
+	var out []protocol.IntakeRecord
+	for _, rec := range f.records {
+		if kind != "" && rec.Kind != kind {
+			continue
+		}
+		if fromSeq > 0 && rec.Seq < fromSeq {
+			continue
+		}
+		out = append(out, rec)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Seq != out[j].Seq {
+			return out[i].Seq < out[j].Seq
+		}
+		return out[i].Key < out[j].Key
+	})
+	if after != "" {
+		idx := -1
+		for i := range out {
+			if out[i].Key == after {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 {
+			out = out[idx+1:]
+		} else {
+			out = nil
+		}
+	}
+	if len(out) > f.pageSize || limit > 0 && len(out) > limit {
+		if f.pageSize < limit || limit <= 0 {
+			out = out[:f.pageSize]
+		} else {
+			out = out[:limit]
+		}
+	}
+	return out, nil
+}
+
+// The archive API only pages forward, so when a long conversation caps the
+// early forward scan of archived call evidence, one bounded probe below the
+// carried window recovers the latest candidate-useful cv_read; a probe
+// failure stays an honest blocking gap.
+func TestCallEvidenceProbeCoversLatestWhenEarlyScanCaps(t *testing.T) {
+	appPath := "apps/web-console/src/App.tsx"
+	archived := "export default function App() { return <ShareRoute/>; } // LATEST"
+	var records []protocol.IntakeRecord
+	for i := 1; i <= 3*recoverPageSize+1; i++ {
+		records = append(records, callRecord(fmt.Sprintf("old-call-%05d", i), int64(i), "t", "m", "c",
+			protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"old/` + fmt.Sprint(i) + `.ts"}`, Output: toolOutput("old", false)}))
+	}
+	recent := callRecord("recent-call", 995, "2026-12-26T06:30:00Z", "scripted-model", "scripted-cli",
+		protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"` + appPath + `","start":1}`, Output: toolOutput(archived, false)})
+	records = append(records, recent)
+	var hist []message
+	for i := 0; i < recentWindow; i++ {
+		hist = append(hist, message{ID: fmt.Sprintf("h%02d", i), Seq: int64(1000 + i), Role: "user", Text: "讨论 App.tsx 的路由入口"})
+	}
+	q := dialog.Request{Scope: "s", Project: "demo", ArchiveToken: "at-test", IntakeScope: testArchiveScope()}
+	appTSX := archived
+
+	t.Run("probe recovers the latest call after the early scan caps", func(t *testing.T) {
+		reader := &cappedCallReader{records: records, pageSize: recoverPageSize}
+		src := &fakeEvidenceSource{files: map[string]string{appPath: appTSX}}
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist)
+		if len(rec.Blocking) != 0 {
+			t.Fatalf("successful probe recovery must not block: %+v", rec.Blocking)
+		}
+		found := false
+		for _, it := range rec.Evidence {
+			if it.CallKey == "recent-call" && it.Status == "verified" && it.Path == appPath {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("latest captured cv_read must be recovered and verified: %+v", rec.Evidence)
+		}
+		joined := strings.Join(rec.Notes, " ")
+		if !strings.Contains(joined, "较早与窗口前最近的一部分") {
+			t.Fatalf("cap note must name both ends honestly: %v", rec.Notes)
+		}
+		if len(reader.queries) > recoverMaxCallPages+1 {
+			t.Fatalf("call-evidence reads must stay within the bounded budget: %v", reader.queries)
+		}
+	})
+
+	t.Run("probe failure is a blocking gap", func(t *testing.T) {
+		reader := &cappedCallReader{records: records, pageSize: recoverPageSize, failFrom: 1}
+		rec := recoverConversation(context.Background(), reader, nil, q, hist)
+		if len(rec.Blocking) == 0 {
+			t.Fatalf("failed evidence reads must block the write")
+		}
+		if !strings.Contains(strings.Join(rec.Notes, " "), "503") {
+			t.Fatalf("gap must carry a bounded redacted cause: %v", rec.Notes)
 		}
 	})
 }
