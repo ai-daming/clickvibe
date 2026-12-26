@@ -113,7 +113,10 @@ func TestFullRunnerInConsole(t *testing.T) {
 	defer srv.Close()
 	cfg := node.Config{
 		Server: srv.URL, Runtime: t.TempDir(), Capacity: 1, PollSeconds: 60,
-		Models: p.Models{Lead: []string{"false"}, Worker: []string{"false"}, Reviewer: []string{"false"}},
+		// Keep the sweep away from the installation's real shared caches: a
+		// read-only or foreign host tool cache must never decide this test.
+		GoBuildCache: filepath.Join(t.TempDir(), "go-build"),
+		Models:       p.Models{Lead: []string{"false"}, Worker: []string{"false"}, Reviewer: []string{"false"}},
 	}
 	held, err := node.Lock(filepath.Join(cfg.Runtime, "retained.team"))
 	if err != nil {
