@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import App from './App'
 import { jsonResponse, makeConv, makeItem } from './test/helpers'
@@ -248,5 +248,92 @@ describe('workbench share links (#946)', () => {
     openAt('/?project=beta')
     await waitFor(() => expect(screen.getByRole('combobox', { name: '选择项目' })).toHaveValue('beta'))
     expect(window.location.search).toBe('?project=beta')
+  })
+
+  // The stored rules-page origin (#847 return location) is bound to the
+  // address it was saved from: only a same-address refresh restores the
+  // rules page. Any explicit link or real history navigation wins, and the
+  // origin never rewrites an address or revives afterwards.
+  const savedOrigin = (project = 'demo', issue = '42') =>
+    sessionStorage.setItem('cv.config-return', JSON.stringify({ project, issue }))
+
+  it('honors an explicit project link when the tab has a saved rules origin', async () => {
+    stubApi()
+    savedOrigin()
+    openAt('/?project=demo')
+    await expectSide()
+    // The explicit project address is kept: it is never rewritten into the
+    // origin's bound issue address, and the rules page never shows.
+    await waitFor(() => expect(window.location.search).toBe('?project=demo'))
+    await waitFor(() => expect(window.location.search).toBe('?project=demo'))
+    expect(window.location.search).toBe('?project=demo')
+    expect(screen.queryByTestId('project-config')).toBeNull()
+  })
+
+  it('restores the rules page only on a refresh of its own bound address', async () => {
+    stubApi()
+    savedOrigin()
+    openAt('/?project=demo&issue=42')
+    await screen.findByTestId('project-config')
+    expect(window.location.search).toBe('?project=demo&issue=42')
+  })
+
+  it('goes back from the restored rules page to the project and forward to the issue', async () => {
+    stubApi()
+    const user = userEvent.setup()
+    openAt('/?project=demo')
+    await (await expectSide()).findByRole('button', { name: /#42/ })
+    expect(window.location.search).toBe('?project=demo')
+    await user.click((await expectSide()).getByRole('button', { name: /#42/ }))
+    await expectCurrentIssue('42')
+    expect(window.location.search).toBe('?project=demo&issue=42')
+
+    // The user opens the rules page from the issue; a refresh re-lands on
+    // the restored rules page at the same bound address.
+    cleanup()
+    stubApi()
+    savedOrigin()
+    openAt('/?project=demo&issue=42')
+    await screen.findByTestId('project-config')
+    expect(window.location.search).toBe('?project=demo&issue=42')
+
+    // Back is real navigation: the project page, not the rules page.
+    window.history.back()
+    await waitFor(() => expect(screen.queryByTestId('project-config')).toBeNull())
+    expect(window.location.search).toBe('?project=demo')
+    await waitFor(() =>
+      expect(within(screen.getByRole('complementary', { name: '会话列表' })).getByRole('button', { name: /#42/ }))
+        .not.toHaveAttribute('aria-current', 'true'))
+
+    // Forward re-enters the issue itself — the origin must not revive the
+    // rules page in place of the linked issue.
+    window.history.forward()
+    await expectCurrentIssue('42')
+    expect(window.location.search).toBe('?project=demo&issue=42')
+    expect(screen.queryByTestId('project-config')).toBeNull()
+
+    // The consumed origin never revives, even on a later refresh.
+    cleanup()
+    stubApi()
+    openAt('/?project=demo&issue=42')
+    await expectCurrentIssue('42')
+    expect(screen.queryByTestId('project-config')).toBeNull()
+  })
+
+  it('an old saved origin never revives for explicit links to other projects or issues', async () => {
+    stubApi({ projects: ['demo', 'beta'], conversations: [makeConv({ id: 'c9', project: 'beta', issue_id: '7' })] })
+    savedOrigin('demo', '42')
+    openAt('/?project=beta&issue=7')
+    await expectCurrentIssue('7')
+    expect(window.location.search).toBe('?project=beta&issue=7')
+    expect(screen.queryByTestId('project-config')).toBeNull()
+
+    // The stale origin is gone: a refresh of the other project's link stays
+    // on that issue and never brings the rules page back.
+    cleanup()
+    stubApi({ projects: ['demo', 'beta'], conversations: [makeConv({ id: 'c9', project: 'beta', issue_id: '7' })] })
+    openAt('/?project=beta&issue=7')
+    await expectCurrentIssue('7')
+    expect(screen.queryByTestId('project-config')).toBeNull()
   })
 })

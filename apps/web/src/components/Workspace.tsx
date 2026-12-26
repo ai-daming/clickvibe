@@ -116,7 +116,18 @@ export default function Workspace(props: WorkspaceProps) {
   // state) outlives the per-project ProjectDesk remount, keyed by candidate.
   const approvalHost = useApprovalHost()
   // Keep the page and each project's recent visits across project switches.
-  const [page, setPage] = useState<Page>(() => (readConfigReturn() ? 'config' : 'desk'))
+  // #946: the stored rules-page origin only restores the rules page when
+  // the loaded address is the one it is bound to (a same-tab refresh).
+  // An explicit link — a project-only address or a different project/issue
+  // — is the user's intent and wins, so the origin never rewrites a
+  // shared address or resurrects after navigation.
+  const initialReturn = readConfigReturn()
+  const restoreConfig =
+    !!initialReturn &&
+    !props.deepLink?.project &&
+    (!props.focusIssue ||
+      (props.focusIssue.project === initialReturn.project && props.focusIssue.issue === initialReturn.issue))
+  const [page, setPage] = useState<Page>(() => (restoreConfig ? 'config' : 'desk'))
   // Body-decision recovery lives for this Workspace lifetime, keyed by
   // project + issue, so switching tickets or projects keeps an unknown
   // write scoped to its ticket without browser persistence.
@@ -146,7 +157,7 @@ export default function Workspace(props: WorkspaceProps) {
   // and across a refresh of the same tab. The stored origin is cleared on
   // any navigation away; a missing candidate falls back without opening
   // another issue.
-  const [configReturn, setConfigReturnRaw] = useState(readConfigReturn)
+  const [configReturn, setConfigReturnRaw] = useState(() => initialReturn)
   const setConfigReturn = useCallback((value: { project: string; issue: string } | null) => {
     writeConfigReturn(value)
     setConfigReturnRaw(value)
@@ -738,10 +749,15 @@ function ProjectDesk({
   useEffect(() => {
     if (!deepLink || deepLink.nonce <= appliedDeskLink.current) return
     appliedDeskLink.current = deepLink.nonce
+    // A project-only address — an explicit link or a popstate — is real
+    // navigation: the restored rules page follows the address, and the
+    // origin is cleared so it cannot revive later.
+    onClearConfigReturn()
+    if (page === 'config') setPage('desk')
     if (deepLink.project !== current || focusIssue?.project) return
     if (selectedIdRef.current || issueTarget) newRequirement()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deepLink, current, focusIssue?.project])
+  }, [deepLink, current, focusIssue?.project, page, setPage, onClearConfigReturn])
   useEffect(() => {
     if (focusIssue || linkLoading || deskLinkPending) return
     onWorkbenchLink?.({ project: current, issue: linkIssue })
@@ -855,10 +871,12 @@ function ProjectDesk({
     if (!focusIssue || focusIssue.project !== current) return
     // #847/#946: a refreshed tab whose URL names the same issue the stored
     // rules-page origin came from stays on the rules page; the focus request
-    // is consumed without switching to the desk. A different URL issue is a
-    // new user intent and still wins over the stored origin.
+    // is consumed without switching to the desk. Any later focus request is
+    // real navigation (popstate forward, ops jump) and wins over the stored
+    // origin — including a matching target, which lands on the issue.
     if (
       page === 'config' &&
+      focusIssue.nonce === 1 &&
       configReturn &&
       configReturn.project === focusIssue.project &&
       configReturn.issue === focusIssue.issue
@@ -866,6 +884,7 @@ function ProjectDesk({
       onFocusConsumed?.()
       return
     }
+    if (page === 'config') onClearConfigReturn()
     setProjectLocate(null)
     setBodyTabHint(null)
     const match = convs.find((c) => c.project === focusIssue.project && c.issue_id === focusIssue.issue)
@@ -882,7 +901,7 @@ function ProjectDesk({
       setDetails(false)
       onFocusConsumed?.()
     }
-  }, [focusIssue, current, convs, listLoaded, openConv, openIssueDiscussion, onFocusConsumed, page, configReturn])
+  }, [focusIssue, current, convs, listLoaded, openConv, openIssueDiscussion, onFocusConsumed, page, configReturn, onClearConfigReturn])
 
   useEffect(() => {
     if (!active) return
