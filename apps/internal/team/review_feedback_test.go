@@ -320,59 +320,38 @@ func TestReviewConversationRecoversAndChecksReworkAndLateFeedback(t *testing.T) 
 	// model until a formal decision lands (hosted CI runs 51977724128 and
 	// 51959956469). The brief is therefore a round marker that is stable
 	// across same-round re-calls and independent of the worktree content
-	// and the invocation count — unlike the count-keyed scripts that
-	// turned one legitimate re-invocation into the next round's content
-	// assertion, failing as "bwrap: exit status 48" against a round-1
-	// worktree. Round 1's first turn ends without a formal conclusion, so
-	// the same-round re-call is exercised deterministically: the next
-	// turn of the same round must meet the same assertions again and only
-	// then approve. Round 2 is matched before round 1: the round-1 summary
-	// also survives in the recorded history a round-2 turn may see.
+	// and the invocation count — unlike the count-keyed reviewer script
+	// that turned one legitimate re-invocation into the next round's
+	// content assertion, failing as "bwrap: exit status 48" against a
+	// round-1 worktree. Round 1's first turn ends without a formal
+	// conclusion, so the same-round re-call is exercised deterministically:
+	// the next turn of the same round must meet the same assertions again
+	// and only then approve. Round 2 is matched before round 1: the round-1
+	// summary also survives in the recorded history a round-2 turn may see.
 	// Assertion codes 41–48 keep their meaning and every Run-level
 	// assertion below stays.
-	leadHist := filepath.Join(bin, "lead.hist")
-	lead := fakeStatefulModel(t, bin, "lead", fmt.Sprintf(`{ echo "n=$n" >> %q; } 2>/dev/null
-if [ ! -f "$d.started" ]; then
-  : > "$d.started"
-  params='%s'
-elif [ ! -f "$d.reviewed1" ]; then
-  : > "$d.reviewed1"
-  params='%s'
-elif grep -q '请将交付内容调整为 v2' "$d.in-$n.md"; then
-  if [ ! -f "$d.acked" ]; then
-    : > "$d.acked"
-    grep -q '请将交付内容调整为 v2' "$d.in-$n.md" || exit 41
-    params='%s'
-  elif [ ! -f "$d.assigned2" ]; then
-    grep -q '请将交付内容调整为 v2' "$d.in-$n.md" || exit 42
-    grep -q '发布前请补一个说明文件' "$d.in-$n.md" || exit 43
-    grep -q 'Feedback entry 1 received a discussion reply during review' "$d.in-$n.md" || exit 44
-    grep -q 'Feedback entry 3 is a new or edited user message' "$d.in-$n.md" || exit 45
-    : > "$d.assigned2"
-    params='%s'
-  else
-    params='%s'
-  fi
-else
-  exit 41
-fi`, leadHist,
+	lead := fakeModelIn(t, bin, "lead", `case "$n" in
+3) grep -q '请将交付内容调整为 v2' "$d.in-$n.md" || exit 41 ;;
+4) grep -q '请将交付内容调整为 v2' "$d.in-$n.md" || exit 42
+   grep -q '发布前请补一个说明文件' "$d.in-$n.md" || exit 43
+   grep -q 'Feedback entry 1 received a discussion reply during review' "$d.in-$n.md" || exit 44
+   grep -q 'Feedback entry 3 is a new or edited user message' "$d.in-$n.md" || exit 45 ;;
+esac`, []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"add v1"}]}}`,
 		`{"name":"cv_review","arguments":{"summary":"first formal review round: judge the v1 baseline deliverable"}}`,
 		`{"name":"cv_comment","arguments":{"message":"已收到 v2 修改要求，评审结束后会检查并处理。"}}`,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"update to v2 and add a guide"}]}}`,
-		`{"name":"cv_review","arguments":{"summary":"second formal review round: judge the reworked v2 deliverable and its new guide"}}`))
-	workerDiag := filepath.Join(bin, "worker.hist")
-	worker := fakeStatefulModel(t, bin, "worker", fmt.Sprintf(`{ echo "n=$n" >> %q; } 2>/dev/null
-if [ -f feature.txt ]; then
+		`{"name":"cv_review","arguments":{"summary":"second formal review round: judge the reworked v2 deliverable and its new guide"}}`,
+	})
+	worker := fakeModelIn(t, bin, "worker", `if [ "$n" = 1 ]; then
+  echo v1 > feature.txt
+else
   echo v2 > feature.txt
   echo guide > guide.txt
-  params='%s'
-else
-  echo v1 > feature.txt
-  params='%s'
-fi`, workerDiag,
+fi`, []string{
+		`{"name":"cv_done","arguments":{"summary":"v1 ready"}}`,
 		`{"name":"cv_done","arguments":{"summary":"v2 and guide ready"}}`,
-		`{"name":"cv_done","arguments":{"summary":"v1 ready"}}`))
+	})
 	diag := filepath.Join(bin, "reviewer.hist")
 	approveUpdated := `{"name":"cv_approve","arguments":{"summary":"updated v2 and guide verified"}}`
 	approveBaseline := `{"name":"cv_approve","arguments":{"summary":"baseline feature verified"}}`
@@ -405,9 +384,7 @@ fi`, diag, approveUpdated, release, release, approveBaseline))
 	r, err := Run(ctx, j, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 55}, dir, sink, withCommentPollForTest(50*time.Millisecond))
 	if err != nil || r.Status != "ready" {
 		hist, _ := os.ReadFile(diag)
-		whist, _ := os.ReadFile(workerDiag)
-		lhist, _ := os.ReadFile(leadHist)
-		t.Fatalf("the recovered reply and both changes must be handled: result=%+v err=%v\nreviewer invocations:\n%s\nworker invocations:\n%s\nlead invocations:\n%s", r, err, hist, whist, lhist)
+		t.Fatalf("the recovered reply and both changes must be handled: result=%+v err=%v\nreviewer invocations:\n%s", r, err, hist)
 	}
 	if len(sink.comments) != 3 || len(sink.attempts) != 3 || !reflect.DeepEqual(sink.attempts[0], sink.attempts[1]) ||
 		!reflect.DeepEqual(sink.attempts[1], sink.attempts[2]) || sink.readBack != 3 {
