@@ -90,6 +90,11 @@ func (e *Engine) queueDuringRoundLocked(ctx context.Context, c *conversation, te
 	id := "q-" + rand.Text()
 	now := e.st.now()
 	c.Confirmable = 0
+	// The accepted message invalidates the previous round's「开始开发」
+	// button immediately, even while the round it was queued behind is still
+	// running (for example a failing Start round whose token would otherwise
+	// survive next to the newer correction).
+	c.DevRound = ""
 	c.ArchivedAt = time.Time{}
 	c.UpdatedAt = now
 	for _, a := range files {
@@ -121,6 +126,26 @@ func (e *Engine) queueDuringRoundLocked(ctx context.Context, c *conversation, te
 	}
 }
 
+// roundMessageWindow returns the recent history for one round, always
+// including the explicit triggering message even when it lies before the
+// ordinary 21-message window. Intake uses the trigger identity to find the
+// current utterance and must never be forced to fall back to another message.
+func roundMessageWindow(c *conversation, triggerID string) []message {
+	start := max(0, len(c.Messages)-21)
+	if triggerID != "" {
+		for i := range c.Messages {
+			if i >= start {
+				break
+			}
+			if c.Messages[i].ID == triggerID {
+				start = i
+				break
+			}
+		}
+	}
+	return c.Messages[start:]
+}
+
 // startRoundLocked journals one user event (unless it was already journalled
 // while queued behind a running round, id non-empty) and runs its round.
 // Entered and returned with e.mu held; owns the busy flag.
@@ -135,6 +160,26 @@ func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text str
 		if err := e.writeMaterialFiles(files); err != nil {
 			return Turn{}, err
 		}
+	} else {
+		// A queued event that is no longer the conversation's latest accepted
+		// event was superseded while it waited (several user messages can
+		// journal behind one running round). It must not open a stale round:
+		// no model call, authorization or derived output from its old words.
+		// Only the newest accepted event continues; the superseded caller gets
+		// the same expired result as any stale round.
+		if c.IssueID != "" {
+			return Turn{}, failStatus(409, "talk", "会话已绑定 Issue #%s，请在工单中继续讨论开发", c.IssueID)
+		}
+		idx := -1
+		for i := range c.Messages {
+			if c.Messages[i].RequestID == id {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 || idx != len(c.Messages)-1 {
+			return Turn{}, failStatus(409, "talk", "本轮结果已过期，已按最新的补充继续处理")
+		}
 	}
 	c.busy = true
 	defer func() { c.busy = false }()
@@ -146,47 +191,31 @@ func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text str
 	c.UpdatedAt = e.st.now()
 	// 追加消息是真正的重新激活，归档标记随之清除；仅查看不清。
 	c.ArchivedAt = time.Time{}
-	// Anchor Intake's per-call evidence and the triggering-message binding
-	// to the message that opened this round: the queued message when
-	// continuing, else the appended one.
-	triggerID := ""
-	if e.archiveEnabledFor(c) {
-		if id != "" {
-			for i := range c.Messages {
-				if c.Messages[i].RequestID == id && c.Messages[i].Seq != 0 {
-					q.ArchiveSeq = c.Messages[i].Seq
-					triggerID = c.Messages[i].ID
-					break
-				}
-			}
-		}
-		if q.ArchiveSeq == 0 && len(c.Messages) > 0 {
-			q.ArchiveSeq = c.Messages[len(c.Messages)-1].Seq
-		}
-	}
+	// Derive both the trigger binding and the archive anchor from the same
+	// accepted message that opens this round. A fresh message is appended
+	// first (it becomes the tail); a queued message was already journalled
+	// with its stable ID and sequence. Never pass the previous tail or zero
+	// on the first turn.
+	var triggerID string
+	var triggerSeq int64
 	if id == "" {
 		for _, a := range files {
 			e.enqueueAttachmentFactLocked(c, a, c.UpdatedAt)
 		}
 		appended := e.appendMessageLocked(c, message{At: c.UpdatedAt, Role: "user", Text: text, Attachments: files})
-		triggerID = appended.ID
+		triggerID, triggerSeq = appended.ID, appended.Seq
 		trimMessages(c)
 	} else {
-		// The queued message was already journalled with its identity; bind
-		// the round to that same accepted event.
-		for i := range c.Messages {
-			if c.Messages[i].RequestID == id {
-				triggerID = c.Messages[i].ID
-				break
-			}
-		}
+		trigger := &c.Messages[len(c.Messages)-1]
+		triggerID, triggerSeq = trigger.ID, trigger.Seq
 	}
+	q.Trigger = dialog.Trigger{Kind: dialog.TriggerMessage, MessageID: triggerID}
+	q.ArchiveSeq = triggerSeq
 	if err := e.saveLocked(); err != nil {
 		return Turn{}, err
 	}
-	q.Messages = c.Messages[max(0, len(c.Messages)-21):]
-	q.Trigger = dialog.Trigger{Kind: dialog.TriggerMessage, MessageID: triggerID}
-	turn, err := e.roundLocked(ctx, c, q)
+	q.Messages = roundMessageWindow(c, triggerID)
+	turn, err := e.roundLocked(ctx, c, q, triggerSeq)
 	if err != nil {
 		return Turn{}, err
 	}
@@ -273,7 +302,7 @@ func (e *Engine) Confirm(ctx context.Context, user, id string, version int, ack 
 			RequestID: d.RequestID, Outcome: "requested",
 		}, d.At)
 		_ = e.saveLocked()
-		turn, err = e.roundLocked(ctx, c, dialog.Request{Pending: d, Confirm: true, Ack: ack, ArchiveSeq: seq})
+		turn, err = e.roundLocked(ctx, c, dialog.Request{Pending: d, Confirm: true, Ack: ack, ArchiveSeq: seq}, 0)
 	}
 	if err != nil {
 		e.recordRefusalLocked(c, "confirm", version, d.RequestID, "failed", err)
@@ -312,9 +341,22 @@ func (e *Engine) resumeLocked(ctx context.Context, c *conversation) (Turn, error
 // A create may finish even if either HTTP response is lost. Persist both the
 // request identity before dispatch and the verified binding before replying.
 func (e *Engine) create(ctx context.Context, c *conversation, q dialog.Request, title, body, key string) (protocol.Issue, error) {
+	return e.createGuarded(ctx, c, q, title, body, key, nil)
+}
+
+// createGuarded is create with an optional freshness predicate evaluated in
+// the same e.mu critical section that validates the request and durably
+// records the local write intent (draft/Pending). A correction accepted before
+// this commit therefore refuses the create with zero external writes; once
+// Pending is durable a later correction cannot undo the dispatched request,
+// whose uncertain outcome is still reconciled by request ID.
+func (e *Engine) createGuarded(ctx context.Context, c *conversation, q dialog.Request, title, body, key string, fresh func() bool) (protocol.Issue, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if key == "" || validateIssueDraft(title, body) != nil || c.IssueID != "" {
+		return protocol.Issue{}, unavailable
+	}
+	if fresh != nil && !fresh() {
 		return protocol.Issue{}, unavailable
 	}
 	d := draft{Version: q.NextVersion, RequestID: key, Title: title, Body: body, At: e.st.now()}
@@ -405,7 +447,7 @@ func sameDraft(a, b draft) bool {
 
 // Enter and return with e.mu held. The per-round lock closes the create
 // capability against a late callback, without waiting on any other topic.
-func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Request) (_ Turn, turnErr error) {
+func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Request, triggerSeq int64) (_ Turn, turnErr error) {
 	cfg := e.cfg
 	if cfg.Registry == nil || cfg.Token == "" {
 		return Turn{}, unavailable
@@ -426,14 +468,19 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 	}
 	// 用户事件在 base 之后到达的，本轮派生结果一律过期：不发布、不建单。
 	// 每条已接受消息都有递增 Seq，所以即便中途裁剪把长度压回 base，
-	// 尾部 Seq 的变化仍然暴露新事件——裁剪不能掩护过时写入。
+	// 尾部 Seq 的变化仍然暴露新事件——裁剪不能掩护过时写入。以触发本轮
+	// 的消息/事件 Seq 为基线（普通消息和排队消息都是它自己的 Seq），
+	// 而不是等待结束后重新读取的尾部。
 	lastSeq := func() int64 {
 		if n := len(c.Messages); n > 0 {
 			return c.Messages[n-1].Seq
 		}
 		return 0
 	}
-	base := lastSeq()
+	base := triggerSeq
+	if base == 0 {
+		base = lastSeq()
+	}
 	newerAccepted := func() bool { return lastSeq() != base }
 	done := make(chan struct{})
 	c.roundDone = done
@@ -460,15 +507,10 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		if closed || attempted {
 			return protocol.Issue{}, unavailable
 		}
-		e.mu.Lock()
-		expired := newerAccepted()
-		e.mu.Unlock()
 		attempted = true
-		if expired {
-			// 新事件已到：过期分析不得建单。
-			return protocol.Issue{}, unavailable
-		}
-		issue, createErr = e.create(ctx, c, q, title, body, key)
+		// Freshness (no newer accepted event) and the durable Pending intent
+		// are committed in one e.mu critical section inside createGuarded.
+		issue, createErr = e.createGuarded(ctx, c, q, title, body, key, func() bool { return !newerAccepted() })
 		return issue, createErr
 	}
 	read := func(id string) ([]byte, error) { return e.readFile(files[id]) }

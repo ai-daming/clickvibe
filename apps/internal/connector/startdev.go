@@ -71,7 +71,7 @@ func (e *Engine) StartDevelopment(ctx context.Context, user, id, round string) (
 		// own suggestion that the button came with.
 		q := dialog.Request{Start: true, Trigger: dialog.Trigger{Kind: dialog.TriggerStart}, ArchiveSeq: seq}
 		q.Messages = c.Messages[max(0, len(c.Messages)-21):]
-		turn, err = e.roundLocked(ctx, c, q)
+		turn, err = e.roundLocked(ctx, c, q, 0)
 	}
 	if err != nil {
 		e.recordRefusalLocked(c, "start", version, round, "failed", err)
