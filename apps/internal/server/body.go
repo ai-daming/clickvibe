@@ -126,8 +126,9 @@ func (s *Server) proposeBody(ctx context.Context, key string, prop p.Proposal) e
 // decideBody applies or discards the open proposal on the proposer's explicit
 // decision. Act has already bound the decision to the live proposal token
 // inside the server lock; identity was checked by the channel entry (the Web
-// conversation of the original proposer, or the signed Feishu card of the
-// original topic owner).
+// conversation of the original proposer, the signed Feishu card of the
+// original topic owner, or a caller the Server authenticated with its own
+// management credentials).
 func (s *Server) decideBody(ctx context.Context, pr p.Project, i p.Issue, d *decision, a p.Action) error {
 	if a.Action == "reject_body" {
 		return s.rejectBody(ctx, pr, i, d, a)
@@ -143,7 +144,7 @@ func (s *Server) decideBody(ctx context.Context, pr p.Project, i p.Issue, d *dec
 // — an unrelated hold or a cancellation stays.
 func (s *Server) rejectBody(ctx context.Context, pr p.Project, i p.Issue, d *decision, a p.Action) error {
 	if d.Proposal.Status == "applying" {
-		return s.refuseEffect(a, "正文修改正在写入，请先核对写入结果再拒绝", "提案仍为 applying，正文未变更")
+		return s.refuseBodyApplying(a, "正文修改正在写入，请先核对写入结果再拒绝", "提案仍为 applying，正文未变更")
 	}
 	if i.Closed {
 		// A closed or merged issue takes no more external writes: discard
@@ -258,7 +259,7 @@ func (s *Server) adoptBody(ctx context.Context, pr p.Project, i p.Issue, d *deci
 		if ae := s.auditAction(a, "rejected", void, effect); ae != nil {
 			return ae
 		}
-		return errors.New("提案已过期：确认前正文已被更新，未写入任何修改")
+		return &bodyConflictErr{err: errors.New("提案已过期：确认前正文已被更新，未写入任何修改")}
 	}
 	if d.Proposal.Status != "applying" {
 		d.Proposal.Status = "applying"

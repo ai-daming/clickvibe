@@ -303,7 +303,15 @@ func writeErr(w http.ResponseWriter, err error) {
 		// Additive machine-readable phase so clients can distinguish failure
 		// kinds (e.g. an accepted-but-unanswerable message, #952) without
 		// parsing the localized text.
-		body["phase"] = pe.Phase()
+		phase := pe.Phase()
+		body["phase"] = phase
+		// The browser must classify the applying-body refusal without reading
+		// the error body (which may not complete): the header carries the
+		// bounded token for this one refusal only; the JSON phase above stays
+		// for compatibility with older clients.
+		if phase == "body-applying" {
+			w.Header().Set("X-Error-Phase", phase)
+		}
 	}
 	body["error"] = redact(obs.HTTPError(w, err.Error()), nil)
 	writeJSON(w, status, body)
@@ -748,9 +756,23 @@ func (h *Handler) bodyDecision(w http.ResponseWriter, r *http.Request, user stri
 		writeErr(w, failStatus(400, "body", "缺少明确的接受或拒绝"))
 		return
 	}
+	// The Server's management authentication, not the client, decides admin
+	// authority: only an identity the Server stamped after verifying the
+	// console credentials may decide across channels and without the
+	// original Web proposer session.
+	managed := false
+	if admin, ok := protocol.AdminUser(r.Context()); ok {
+		user, managed = prefixBasic+admin, true
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), h.roundTimeout())
 	defer cancel()
-	if err := h.eng.DecideBodyWithRequest(ctx, user, req.Project, req.Issue, *req.Accept, strings.TrimSpace(req.Digest), req.Text, strings.TrimSpace(req.RequestID)); err != nil {
+	var err error
+	if managed {
+		err = h.eng.DecideBodyManaged(ctx, user, req.Project, req.Issue, *req.Accept, strings.TrimSpace(req.Digest), req.Text, strings.TrimSpace(req.RequestID))
+	} else {
+		err = h.eng.DecideBodyWithRequest(ctx, user, req.Project, req.Issue, *req.Accept, strings.TrimSpace(req.Digest), req.Text, strings.TrimSpace(req.RequestID))
+	}
+	if err != nil {
 		writeErr(w, err)
 		return
 	}
