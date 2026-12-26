@@ -3,6 +3,7 @@ import { ArrowLeft, X } from 'lucide-react'
 import { apiGet } from '../api/client'
 import type { ConvView, Item, LogEventView, Message, TicketRecordRef } from '../api/types'
 import { chatIssueStatus, currentQuestion, itemWaitId } from './chatIssueState'
+import AttachmentEditor, { type AttachmentSet } from './AttachmentEditor'
 import { safeHttpUrl, safePRUrl } from '../lib/url'
 import { TicketNote } from './team/TicketNote'
 import { TodoReply } from './team/TodoReply'
@@ -112,6 +113,12 @@ export default function TicketDetail({ project, issue, conversationId, onClose, 
   const [error, setError] = useState<string | null>(null)
   const [loaded, setLoaded] = useState(false)
   const [quote, setQuote] = useState<TicketQuote | null>(null)
+  // #953: the note's own explicitly chosen materials, edited separately
+  // from any conversation composer draft. Only these are ever sent; a
+  // failed send keeps them for the retry, and the pinned retry intent
+  // never picks up edits made after the send.
+  const [noteAtts, setNoteAtts] = useState<AttachmentSet>({ files: [], refs: [] })
+  const [noteError, setNoteError] = useState('')
   const gen = useRef(0)
   useEffect(() => () => { gen.current++ }, [])
 
@@ -139,6 +146,8 @@ export default function TicketDetail({ project, issue, conversationId, onClose, 
     setDiscussion(null)
     setLogs(null)
     setQuote(null)
+    setNoteAtts({ files: [], refs: [] })
+    setNoteError('')
     setError(null)
     setLoaded(false)
     void refresh()
@@ -183,6 +192,10 @@ export default function TicketDetail({ project, issue, conversationId, onClose, 
           pickQuote={pickQuote}
           quote={quote}
           setQuote={setQuote}
+          noteAtts={noteAtts}
+          setNoteAtts={setNoteAtts}
+          noteError={noteError}
+          setNoteError={setNoteError}
           discussion={discussion}
           logs={logs}
           error={error}
@@ -203,6 +216,10 @@ function DetailBody({
   pickQuote,
   quote,
   setQuote,
+  noteAtts,
+  setNoteAtts,
+  noteError,
+  setNoteError,
   discussion,
   logs,
   error,
@@ -212,6 +229,10 @@ function DetailBody({
   pickQuote: (ref: TicketRecordRef, label: string) => void
   quote: TicketQuote | null
   setQuote: (quote: TicketQuote | null) => void
+  noteAtts: AttachmentSet
+  setNoteAtts: (next: AttachmentSet) => void
+  noteError: string
+  setNoteError: (message: string) => void
   discussion: DiscussionRead | null
   logs: LogsRead | null
   error: string | null
@@ -226,7 +247,15 @@ function DetailBody({
   const leadQuestions = (discussion?.messages ?? []).filter(
     (message) => message.role === 'lead' && (message.question_id || message.options?.length),
   )
-  const comments = (discussion?.messages ?? []).filter((message) => message.role === 'user' || message.role === 'server')
+  // #953: the note thread reads back into the detail — a plain Lead reply
+  // (no question identity) lands in the comments next to the user's notes;
+  // questions keep their own section.
+  const comments = (discussion?.messages ?? []).filter(
+    (message) =>
+      message.role === 'user' ||
+      message.role === 'server' ||
+      (message.role === 'lead' && !message.question_id && !(message.options && message.options.length > 0)),
+  )
   const groups = groupBySession(logs?.events ?? [])
 
   return (
@@ -387,11 +416,25 @@ function DetailBody({
               )}
             </section>
 
-            <TicketNote
-              target={{ project, issue, conversationId }}
-              waitId={item ? itemWaitId(item) : undefined}
-              scopeLabel="工单留言 · 只写入该工单评论，需求助手输入不受影响"
-            />
+            <div className="space-y-2">
+              <AttachmentEditor value={noteAtts} onChange={setNoteAtts} onError={setNoteError} />
+              {noteError && <p role="alert" className="text-xs text-danger">{noteError}</p>}
+              <TicketNote
+                target={{ project, issue, conversationId }}
+                waitId={item ? itemWaitId(item) : undefined}
+                scopeLabel="工单留言 · 只发送上方指定材料，写入该工单评论；需求助手输入不受影响"
+                files={noteAtts.files.map((file) => file.file)}
+                refs={noteAtts.refs}
+                // #953: a delivered note re-reads the DETAIL's own reads
+                // (discussion + logs) so the note and the Lead's follow-up
+                // replies show up here. A failed or stale refresh keeps the
+                // confirmed facts — refresh never clears what was already
+                // shown, and the generation guard discards out-of-scope
+                // reads. This is the detail's refresh, never the original
+                // conversation's.
+                onSent={() => void refresh()}
+              />
+            </div>
 
             {quote && (
               <div className="rounded-xl bg-accentSoft p-3 ring-1 ring-line" data-testid="ticket-detail-quote">

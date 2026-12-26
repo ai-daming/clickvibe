@@ -333,7 +333,9 @@ describe('OpsOverview jumps into the requirement workspace', () => {
     await user.click(screen.getByRole('tab', { name: '系统中心' }))
     await user.click(await screen.findByTestId('ops-item-demo-99'))
 
-    expect(await screen.findByText('Lead 提问：是否兼容旧接口？')).toBeInTheDocument()
+    // #953: the plain Lead reply reads back in the detail comments as well
+    // as the underlying view, so the same confirmed text may render twice.
+    expect((await screen.findAllByText('Lead 提问：是否兼容旧接口？')).length).toBeGreaterThan(0)
     expect(screen.getByLabelText('需求讨论输入框')).toBeInTheDocument()
     expect(screen.getByTestId('canvas-issue')).toBeInTheDocument()
     expect(fetchMock).toHaveBeenCalledWith(

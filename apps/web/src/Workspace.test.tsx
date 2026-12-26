@@ -757,13 +757,18 @@ describe('Workspace issue details', () => {
     const { rerender } = render(<Workspace focusIssue={focusIssue} />)
     await waitFor(() => expect(read).toHaveBeenCalled())
     rerender(<Workspace focusIssue={{ project: 'beta', issue: '42', nonce: 2 }} />)
-    expect(await screen.findByText('Beta 独立历史')).toBeInTheDocument()
+    // #953: the plain Lead reply now reads back in the detail comments as
+    // well as the rail, so the same confirmed text may legitimately render
+    // in both places. Assert inside the detail's own visible comment region.
+    const detail = await screen.findByTestId('ticket-detail')
+    const detailComments = within(detail).getByTestId('ticket-detail-comments')
+    expect(await within(detailComments).findByText('Beta 独立历史')).toBeVisible()
     await act(async () => finish(jsonResponse({
       item, messages: [{ at: '', role: 'lead', text: 'Demo 迟到历史' }],
     }, status)))
-    expect(screen.queryByText('Demo 迟到历史')).not.toBeInTheDocument()
+    expect(within(detail).queryByText('Demo 迟到历史')).not.toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-    expect(screen.getByText('Beta 独立历史')).toBeInTheDocument()
+    expect(within(detailComments).getByText('Beta 独立历史')).toBeVisible()
   })
 })
 
