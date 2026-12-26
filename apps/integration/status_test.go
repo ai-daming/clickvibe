@@ -113,7 +113,12 @@ func TestFullRunnerInConsole(t *testing.T) {
 	defer srv.Close()
 	cfg := node.Config{
 		Server: srv.URL, Runtime: t.TempDir(), Capacity: 1, PollSeconds: 60,
-		Models: p.Models{Lead: []string{"false"}, Worker: []string{"false"}, Reviewer: []string{"false"}},
+		// Isolate the managed caches from the install default: in managed
+		// environments the shared tool cache's lease.lock can be read-only,
+		// whose trim failure would make this real Runner send an unrelated
+		// /api/v1/exec/diagnostic. A missing cache root is skipped silently.
+		GoBuildCache: filepath.Join(t.TempDir(), "go-build"),
+		Models:       p.Models{Lead: []string{"false"}, Worker: []string{"false"}, Reviewer: []string{"false"}},
 	}
 	held, err := node.Lock(filepath.Join(cfg.Runtime, "retained.team"))
 	if err != nil {
