@@ -153,7 +153,7 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	// the authenticated project and carries the round context.
 	// An explicit start trigger is the click operation itself; the legacy
 	// Start flag remains the compatibility equivalent through Event().
-	actions := &chatActions{pending: q.Pending, authorized: q.Event() == dialog.TriggerStart, issues: newIssueAccess(ctx, q.Project, desk)}
+	actions := &chatActions{pending: q.Pending, authorized: q.Event() == dialog.TriggerStart, issues: newIssueAccess(ctx, q.Project, desk, q.AssociatedIssues())}
 	// The current event is resolved explicitly (#949): a start round has no
 	// fresh user speech, so its last message — even the assistant's own
 	// suggestion — never renders as the user's current utterance. An
@@ -172,7 +172,7 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	open := func(ctx context.Context) (protocol.Source, error) { return desk.IntakeSource(ctx, q.Project) }
 	recovered := recoverConversation(ctx, desk, open, q, res.Hist)
 	guard := newRoundGuard(recovered)
-	prompt := buildDiscussPromptWithContext(q.Project, recovered.Hist, res.Current, recovered) + actions.context()
+	prompt := buildDiscussPromptWithContext(q.Project, recovered.Hist, res.Current, recovered) + actions.issues.associatedContext() + actions.context()
 	media := &materialTurn{inputs: map[string]Attachment{}, limit: dialog.WebMaterialBytes, readFile: func(a Attachment) ([]byte, error) { return desk.Material(ctx, a.ID) }, transcriber: m.transcriber}
 	media.observe = func(a Attachment, b []byte) {
 		if m.capture != nil {

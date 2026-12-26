@@ -102,6 +102,7 @@ type issueTestBackend struct {
 	token        string
 	projects     []string
 	items        map[string][]protocol.Item
+	evidence     map[string]map[string]intakeapi.IssueEvidence
 	queues       map[string][][]protocol.Item
 	failList     bool
 	failListFrom map[string]int
@@ -136,6 +137,7 @@ func newIssueTestBackend(t *testing.T, projects ...string) (*issueTestBackend, s
 		token:        issueTestToken,
 		projects:     append([]string(nil), projects...),
 		items:        map[string][]protocol.Item{},
+		evidence:     map[string]map[string]intakeapi.IssueEvidence{},
 		queues:       map[string][][]protocol.Item{},
 		failListFrom: map[string]int{},
 		listCalls:    map[string]int{},
@@ -210,6 +212,12 @@ func (f *issueTestBackend) setFailMaterial(id string) {
 	f.mu.Unlock()
 }
 
+func (f *issueTestBackend) clearFailMaterial(id string) {
+	f.mu.Lock()
+	delete(f.failMaterials, id)
+	f.mu.Unlock()
+}
+
 func (f *issueTestBackend) materialReads() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -228,6 +236,23 @@ func (f *issueTestBackend) setItems(project string, items ...protocol.Item) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.items[project] = append([]protocol.Item(nil), items...)
+}
+
+// setEvidence attaches the optional #952 delivery/runtime projection to one
+// issue read; it mirrors the Server's item sidecar on the same callback path.
+func (f *issueTestBackend) setEvidence(project, issue string, ev intakeapi.IssueEvidence) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.evidence[project] == nil {
+		f.evidence[project] = map[string]intakeapi.IssueEvidence{}
+	}
+	f.evidence[project][issue] = ev
+}
+
+func (f *issueTestBackend) clearEvidence(project, issue string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.evidence[project], issue)
 }
 
 func (f *issueTestBackend) queueItems(project string, sets ...[]protocol.Item) {
@@ -333,12 +358,24 @@ func (f *issueTestBackend) serve(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		var ev *intakeapi.IssueEvidence
+		if ok {
+			if byIssue := f.evidence[project]; byIssue != nil {
+				if e, has := byIssue[id]; has {
+					copy := e
+					ev = &copy
+				}
+			}
+		}
 		f.mu.Unlock()
 		if !ok {
 			http.Error(w, "issue not found in this project", http.StatusNotFound)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(found)
+		_ = json.NewEncoder(w).Encode(struct {
+			protocol.Item
+			Evidence *intakeapi.IssueEvidence `json:"evidence,omitempty"`
+		}{Item: found, Evidence: ev})
 	case "create":
 		var req struct {
 			Project   string `json:"project"`
