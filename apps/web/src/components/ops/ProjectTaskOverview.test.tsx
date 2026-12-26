@@ -72,6 +72,35 @@ describe('ProjectTaskOverview', () => {
     expect(screen.getByTestId('project-task-total-available')).toHaveTextContent('17')
   })
 
+  it('names the project and column when a cell lacks its count', () => {
+    render(<ProjectTaskOverview rows={[
+      { project: '甲', running: 4, available: 12 },
+      { project: '乙' },
+      { project: '丙', availableError: '可用工单读取失败' },
+    ]} />)
+    // Each unknown cell names the project and the missing column; the
+    // available cell prefers the server diagnostic over the generic text.
+    const runningErrors = screen.getAllByTestId('project-task-running-error')
+    expect(runningErrors[0]).toHaveTextContent('缺少 乙 的执行中工单数')
+    expect(runningErrors[1]).toHaveTextContent('缺少 丙 的执行中工单数')
+    const availableErrors = screen.getAllByTestId('project-task-available-error')
+    expect(availableErrors[0]).toHaveTextContent('缺少 乙 的排队待领取工单数')
+    expect(availableErrors[1]).toHaveTextContent('可用工单读取失败')
+    // No cell is silently "—" without a project/column reason.
+    expect(screen.getAllByTestId('project-task-running-unknown')).toHaveLength(2)
+    expect(screen.getAllByTestId('project-task-available-unknown')).toHaveLength(2)
+  })
+
+  it("keeps the other column's total complete when only one column has unknown cells", () => {
+    render(<ProjectTaskOverview rows={[
+      { project: '甲', running: 4, available: 12 },
+      { project: '乙', available: 5 },
+    ]} />)
+    expect(screen.getByTestId('project-task-running-error')).toHaveTextContent('缺少 乙 的执行中工单数')
+    expect(screen.getByTestId('project-task-total-available')).toHaveTextContent('17')
+    expect(screen.getByTestId('project-task-total-running')).toHaveTextContent('—')
+  })
+
   it('distinguishes a missing project_tasks field from an empty project set', () => {
     const { rerender } = render(<ProjectTaskOverview rows={undefined} />)
     expect(screen.getByTestId('project-tasks-missing')).toHaveTextContent('数据未返回')
@@ -89,6 +118,15 @@ describe('ProjectTaskOverview', () => {
     expect(screen.getByTestId('project-tasks-missing')).toHaveTextContent('数据未返回')
   })
 
+  it('shows data abnormal, not an empty project set, when the opt-in list yielded no usable rows', () => {
+    // All rows lacked a valid project id and no configured project could
+    // backfill a row: an empty list with incomplete=true is a data fault,
+    // never 「暂无已配置项目」.
+    render(<ProjectTaskOverview rows={[]} incomplete />)
+    expect(screen.getByTestId('project-tasks-invalid')).toHaveTextContent('数据异常')
+    expect(screen.queryByTestId('project-tasks-empty')).not.toBeInTheDocument()
+  })
+
   it('shows verifiable rows with honest unknown totals when rows were dropped or are missing', () => {
     render(
       <ProjectTaskOverview
@@ -101,7 +139,7 @@ describe('ProjectTaskOverview', () => {
     )
     // Verifiable rows and their values stay visible; the totals refuse to
     // present the remaining rows as a complete 合计.
-    expect(screen.getAllByTestId('project-task-row').map((r) => r.textContent)).toEqual(['甲412', '丙1—'])
+    expect(screen.getAllByTestId('project-task-row').map((r) => r.textContent)).toMatchObject([/^甲412/, /^丙1—/])
     expect(screen.getByTestId('project-task-total-running')).toHaveTextContent('—')
     expect(screen.getByTestId('project-task-total-available')).toHaveTextContent('—')
     expect(screen.getByTestId('project-tasks-incomplete')).toHaveTextContent('合计不含这些项目')

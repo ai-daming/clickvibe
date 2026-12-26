@@ -1714,4 +1714,38 @@ describe('Runner 与 Team project task overview (#982)', () => {
     expect(screen.getAllByTestId('runtime-runner').length).toBeGreaterThan(0)
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
+
+  it('does not issue the opt-in read while hidden and does so once on becoming visible', async () => {
+    const plainStatus = makeStatus()
+    const optIn = optInStatus() as StatusResponse & { project_tasks?: unknown }
+    optIn.project_tasks = [
+      { project: '甲', running: 4, available: 12 },
+      { project: '乙', running: 2, available: 5 },
+      { project: '丙', running: 1, available: 0 },
+    ]
+    const paths: string[] = []
+    const fetchMock = vi.fn(async (path: string) => {
+      paths.push(path)
+      return path === '/api/status' ? jsonResponse(plainStatus) : jsonResponse(optIn)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { rerender } = render(<OpsRuntime {...props} />)
+    await screen.findByTestId('runtime-data')
+    expect(paths).toEqual(['/api/status'])
+
+    // Navigating to Runner 与 Team while the document is hidden issues no
+    // extra request; the shared snapshot stays visible.
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true })
+    document.dispatchEvent(new Event('visibilitychange'))
+    rerender(<OpsRuntime {...props} page={runnerTeamPage} />)
+    expect(screen.getByTestId('project-tasks-missing')).toBeInTheDocument()
+    expect(paths).toEqual(['/api/status'])
+
+    // Becoming visible again issues exactly one opt-in read.
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false })
+    document.dispatchEvent(new Event('visibilitychange'))
+    const overview = await screen.findByRole('region', { name: '项目任务概况' })
+    expect(paths).toEqual(['/api/status', '/api/status?project_tasks=1'])
+    expect(within(overview).getByTestId('project-task-total')).toHaveTextContent('17')
+  })
 })

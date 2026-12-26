@@ -125,7 +125,9 @@ export default function OpsRuntime({
     // project_tasks opt-in (or while a plain read is still in flight) issues
     // the opt-in read right away; load's generation ticket retires the
     // superseded request and the visibility pause/race handling stays intact.
-    if (page.id === 'runner-team' && !optedIn.current) void load()
+    // While the document is hidden no request is issued; the visibility
+    // handler issues the opt-in read when the page becomes visible again.
+    if (page.id === 'runner-team' && !optedIn.current && !document.hidden) void load()
   }, [page.id, load, clearTimer])
 
   const selected = lockedProject ? status?.projects.find(p => p.name === project) : undefined

@@ -22,8 +22,13 @@ export default function ProjectTaskOverview(
             : '项目任务概况数据未返回，当前无法统计各项目的执行中和排队待领取工单。'}
         </p>
       ) : !rows.length ? (
-        <p className="text-sm text-inkMuted" data-testid="project-tasks-empty">
-          暂无已配置项目。
+        <p
+          className="text-sm text-inkMuted"
+          data-testid={incomplete ? 'project-tasks-invalid' : 'project-tasks-empty'}
+        >
+          {incomplete
+            ? '项目任务概况数据异常，当前无法统计各项目的执行中和排队待领取工单。'
+            : '暂无已配置项目。'}
         </p>
       ) : (
         <table data-testid="project-tasks" className="w-full max-w-xl text-sm">
@@ -39,17 +44,22 @@ export default function ProjectTaskOverview(
               <tr key={row.project} data-testid="project-task-row" className="border-t border-line">
                 <th scope="row" className="py-1 pr-3 text-left font-normal break-all">{row.project}</th>
                 <td data-testid="project-task-running" className="py-1 pr-3 tabular-nums">
-                  {row.running === undefined ? '—' : row.running}
+                  {row.running === undefined ? (
+                    <span className="flex flex-col">
+                      <span data-testid="project-task-running-unknown">—</span>
+                      <span data-testid="project-task-running-error" className="text-xs text-danger">
+                        缺少 {row.project} 的执行中工单数。
+                      </span>
+                    </span>
+                  ) : row.running}
                 </td>
                 <td className="py-1 pr-3 tabular-nums">
                   {row.available === undefined ? (
                     <span className="flex flex-col">
                       <span data-testid="project-task-available-unknown">—</span>
-                      {row.availableError && (
-                        <span data-testid="project-task-available-error" className="text-xs text-danger">
-                          {row.availableError}
-                        </span>
-                      )}
+                      <span data-testid="project-task-available-error" className="text-xs text-danger">
+                        {row.availableError ?? `缺少 ${row.project} 的排队待领取工单数。`}
+                      </span>
                     </span>
                   ) : row.available}
                 </td>
