@@ -180,19 +180,97 @@ export type RuntimeRunner = Pick<RunnerStatusView, 'id'> & Partial<RunnerStatusV
 type TeamObservation = 'ttl_seconds' | 'started' | 'waiting'
 export type RuntimeTeam = Omit<TeamStatusView, TeamObservation | 'snapshot'> &
   Partial<Pick<TeamStatusView, TeamObservation>> & { snapshot?: unknown }
-type StatusArea = 'runners' | 'teams' | 'projects' | 'channels' | 'audit'
+type StatusArea = 'runners' | 'teams' | 'projects' | 'channels' | 'audit' | 'project_tasks'
 type ReportProblem = (message: string) => void
 type AuditSummaryFields = 'pending' | 'complete'
 export type RuntimeAudit = Omit<AuditPreservationView, AuditSummaryFields> &
   Partial<Pick<AuditPreservationView, AuditSummaryFields>>
 
-export interface RuntimeStatus extends Omit<StatusResponse, 'runners' | 'teams' | 'channels' | 'audit_preservation'> {
+export interface RuntimeStatus extends Omit<StatusResponse, 'runners' | 'teams' | 'channels' | 'audit_preservation' | 'project_tasks'> {
   runners: RuntimeRunner[]
   teams: RuntimeTeam[]
   channels: Partial<StatusResponse['channels']>
   audit_preservation?: RuntimeAudit
+  project_tasks?: RuntimeProjectTask[]
   problems?: Partial<Record<StatusArea, string[]>>
-  incompleteLists?: Partial<Record<'runners' | 'teams' | 'projects', true>>
+  incompleteLists?: Partial<Record<'runners' | 'teams' | 'projects' | 'project_tasks', true>>
+}
+
+// Issue #982: one configured project's row of the Runner 与 Team per-project
+// task overview. A missing running/available count stays undefined — an
+// unknown quantity is never displayed as 0; available_error carries the
+// server's bounded, redacted diagnostic for that cell.
+export interface RuntimeProjectTask {
+  project: string
+  running?: number
+  available?: number
+  availableError?: string
+}
+
+// Reads the opt-in project_tasks list. undefined (field absent — plain
+// caller or legacy server) keeps the whole overview unknown; null is Go's
+// nil slice and reads as present-but-empty. A malformed list also reads as
+// unknown (never as an empty project set). A row without a project id or a
+// duplicate row is dropped and reported — markIncomplete records that the
+// remaining rows no longer cover the full project set, so their totals must
+// not display as complete; a malformed count degrades only that cell.
+function readProjectTasks(
+  raw: unknown,
+  report: ReportProblem,
+  markIncomplete: () => void,
+): RuntimeProjectTask[] | undefined {
+  if (raw === undefined) return undefined
+  if (raw === null) return []
+  if (!Array.isArray(raw)) {
+    report('project_tasks 列表格式异常')
+    markIncomplete()
+    return undefined
+  }
+  const seen = new Set<string>()
+  return raw.flatMap((row, index): RuntimeProjectTask[] => {
+    if (!isRecord(row) || !nonempty(row.project)) {
+      report(`项目任务概况第 ${index + 1} 行缺少有效项目标识`)
+      markIncomplete()
+      return []
+    }
+    if (seen.has(row.project)) {
+      report(`项目 ${row.project} 的项目任务概况记录重复，已保留首条`)
+      markIncomplete()
+      return []
+    }
+    seen.add(row.project)
+    if (row.running !== undefined && !isCount(row.running)) {
+      report(`项目 ${row.project} 的执行中工单数格式异常`)
+    }
+    if (row.available !== undefined && !isCount(row.available)) {
+      report(`项目 ${row.project} 的排队待领取工单数格式异常`)
+    }
+    return [{
+      project: row.project,
+      running: isCount(row.running) ? row.running : undefined,
+      available: isCount(row.available) ? row.available : undefined,
+      availableError: optionalText(row.available_error),
+    }]
+  })
+}
+
+// Column totals are complete only when every row's cell is known: partial
+// data must not masquerade as a complete 合计, so any unknown cell turns
+// that column's total unknown (undefined).
+export function projectTaskTotals(rows: RuntimeProjectTask[]): {
+  running?: number
+  available?: number
+} {
+  const total = (pick: (row: RuntimeProjectTask) => number | undefined) => {
+    let sum = 0
+    for (const row of rows) {
+      const value = pick(row)
+      if (value === undefined) return undefined
+      sum += value
+    }
+    return sum
+  }
+  return { running: total((r) => r.running), available: total((r) => r.available) }
 }
 
 function nonempty(value: unknown): value is string {
@@ -403,10 +481,30 @@ export function normalizeStatus(raw: unknown): RuntimeStatus | null {
   if (raw.channels != null && !isRecord(raw.channels)) {
     report('channels')('渠道状态格式异常')
   }
+  const markProjectTasksIncomplete = () => {
+    incompleteLists.project_tasks = true
+  }
+  const projects = readList('projects', '项目', readProject)
+  const project_tasks = readProjectTasks(data.project_tasks, report('project_tasks'), markProjectTasksIncomplete)
+  // Issue #982: when the overview was requested and the configured project
+  // set itself read completely, every configured project must have a row. A
+  // missing row stays visible with unknown cells and keeps the totals from
+  // masquerading as complete over the projects that did report.
+  if (project_tasks !== undefined && !incompleteLists.projects) {
+    const known = new Set(project_tasks.map((row) => row.project))
+    for (const project of projects) {
+      if (!known.has(project.name)) {
+        report('project_tasks')(`项目 ${project.name} 缺少项目任务概况记录`)
+        markProjectTasksIncomplete()
+        project_tasks.push({ project: project.name })
+      }
+    }
+  }
   return {
     runners: readList('runners', 'Runner', readRunner),
     teams: readList('teams', 'Team', readTeam),
-    projects: readList('projects', '项目', readProject),
+    projects,
+    project_tasks,
     channels: {
       intake: readChannel(channels.intake, INTAKE_NAMES, 'Intake 讨论服务', report('channels')),
       feishu: readChannel(channels.feishu, FEISHU_NAMES, '飞书', report('channels')),

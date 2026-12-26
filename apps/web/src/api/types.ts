@@ -703,12 +703,27 @@ export interface AuditPreservationView {
   diagnostic?: string
 }
 
+// Issue #982: one configured project's row of the Runner 与 Team per-project
+// task overview (opt-in via GET /api/status?project_tasks=1). available is
+// omitted when the per-project availability read fails, in which case a
+// bounded, redacted diagnostic replaces it; a missing count must never be
+// shown as 0. present-but-empty array and explicit zeros stay representable.
+export interface ProjectTaskSummaryView {
+  project: string
+  running: number
+  available?: number
+  available_error?: string
+}
+
 export interface StatusResponse {
   runners: RunnerStatusView[]
   teams: TeamStatusView[]
   projects: ProjectStatusView[]
   channels: { intake: ChannelStatusView; feishu: ChannelStatusView }
   audit_preservation?: AuditPreservationView
+  // Opt-in only: plain /api/status callers never receive this envelope;
+  // when present it covers every configured project, including real zeros.
+  project_tasks?: ProjectTaskSummaryView[]
 }
 
 export interface StorageEntryView {
