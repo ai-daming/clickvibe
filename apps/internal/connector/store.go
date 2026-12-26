@@ -42,6 +42,13 @@ type conversation struct {
 	// unknown and the conversation keeps serving its chat as before.
 	Bot     string `json:"bot,omitempty"`
 	IssueID string `json:"issue_id,omitempty"`
+	// Issues holds the persisted many-issue associations of this
+	// conversation (issue #952 wave 1). Each association is one previously
+	// created, reused or explicitly linked issue; the legacy single binding
+	// above stays the authoritative first association so old readers and
+	// old state files keep working unchanged. issueLinks() is the single
+	// read path: legacy conversations surface exactly one association.
+	Issues []issueLink `json:"issues,omitempty"`
 	// Auto marks a topic root the connector created itself for a non-Feishu
 	// issue (GitHub/Web) in the bound group chat; there is no original
 	// proposer, so every allowed group member may reply and act.
@@ -176,8 +183,9 @@ type conversation struct {
 	// roundDone closes when the in-flight analysis round finishes
 	// (runtime-only); queued messages wait on it before running their own round.
 	roundDone chan struct{} `json:"-"`
-	Pending   *draft        `json:"pending,omitempty"`
-	UpdatedAt time.Time     `json:"updated_at"`
+
+	Pending   *draft    `json:"pending,omitempty"`
+	UpdatedAt time.Time `json:"updated_at"`
 	// Archived holds the checksummed gzip payload of Messages/Drafts after
 	// 90 idle days. Identity fields above stay live; ArchivedRefs lists
 	// the local material ids the archived messages reference, so
@@ -230,6 +238,79 @@ type archiveFact struct {
 type archiveTombstone struct {
 	Token string               `json:"token,omitempty"`
 	Scope protocol.IntakeScope `json:"scope"`
+}
+
+// issueLink is one persisted conversation-to-issue association (issue #952):
+// the conversation may carry several of them; the legacy IssueID field is the
+// first one and keeps old readers working unchanged.
+type issueLink struct {
+	ID  string    `json:"id"`
+	URL string    `json:"url,omitempty"`
+	At  time.Time `json:"at"`
+}
+
+// issueLinks returns the conversation's issue associations. A legacy
+// conversation with only the single IssueID field reads as exactly one
+// association; a repeated association (same ID as the legacy field) is
+// returned once. Empty when the conversation has no association.
+func (c *conversation) issueLinks() []issueLink {
+	seen := map[string]bool{}
+	var links []issueLink
+	add := func(id, url string, at time.Time) {
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		links = append(links, issueLink{ID: id, URL: url, At: at})
+	}
+	if c.IssueID != "" {
+		add(c.IssueID, c.IssueURL, time.Time{})
+	}
+	for _, l := range c.Issues {
+		add(l.ID, l.URL, l.At)
+	}
+	return links
+}
+
+// issueIDs returns just the association IDs, for the shared dialog request
+// evidence contract.
+func (c *conversation) issueIDs() []string {
+	links := c.issueLinks()
+	ids := make([]string, 0, len(links))
+	for _, l := range links {
+		ids = append(ids, l.ID)
+	}
+	return ids
+}
+
+// hasIssue reports whether the conversation is associated with the issue.
+func (c *conversation) hasIssue(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, l := range c.issueLinks() {
+		if l.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// associateIssue records one new conversation-to-issue association. The
+// first association keeps the legacy IssueID/IssueURL fields populated so
+// every existing consumer stays readable; later associations append to
+// Issues only. Re-associating a known issue is a no-op.
+func (c *conversation) associateIssue(id, url string, at time.Time) {
+	for _, l := range c.issueLinks() {
+		if l.ID == id {
+			return
+		}
+	}
+	if c.IssueID == "" {
+		c.IssueID, c.IssueURL = id, url
+		return
+	}
+	c.Issues = append(c.Issues, issueLink{ID: id, URL: url, At: at})
 }
 
 // state is the whole persisted intake state. One JSON file, atomic rename.

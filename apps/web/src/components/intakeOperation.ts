@@ -1,12 +1,22 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ApiError, apiGet, apiPost, discussionTimeout } from '../api/client'
 import type { Attachment, ConfirmResult, ConvView, DraftView, TalkTurn } from '../api/types'
+import { continuedDiscussion } from '../lib/derive'
 import { outcomeUnknown } from '../lib/writeintent'
 
 type Decision =
   | { kind: 'confirm'; version: number; ack: string[]; reuse?: string; draftKey: string }
   | { kind: 'start'; round: string }
-type Talk = { kind: 'talk'; text: string; files: File[]; refs: Attachment[] }
+type Talk = {
+  kind: 'talk'
+  text: string
+  files: File[]
+  refs: Attachment[]
+  // Message markers visible before this send was attempted. A refreshed
+  // snapshot containing a new matching user message proves the connector
+  // journaled it even when the HTTP response reported an error/outage.
+  baseline?: string[]
+}
 type Operation = Decision | Talk
 type Pending = {
   operation: Operation
@@ -37,14 +47,60 @@ function conversationKey(conv: ConvView) {
   return JSON.stringify([conv.project, conv.id])
 }
 
+function messageMarker(message: ConvView['messages'][number]) {
+  const names = (message.attachments ?? []).map((a) => a.name).sort()
+  return JSON.stringify([message.id ?? '', message.seq ?? 0, message.at, message.role, message.text, names])
+}
+
+function sentAttachmentNames(operation: Talk) {
+  return [...operation.files.map((file) => file.name), ...operation.refs.map((ref) => ref.name)].sort()
+}
+
+function matchesTalk(message: ConvView['messages'][number], operation: Talk) {
+  if (message.role !== 'user') return false
+  // Attachment-only turns keep their empty text (older relays may store
+  // the placeholder instead of dropping the attachment).
+  const textMatches = message.text === operation.text ||
+    (operation.text === '' && message.text === '[附件]')
+  if (!textMatches) return false
+  const viewNames = (message.attachments ?? []).map((a) => a.name).sort()
+  const sentNames = sentAttachmentNames(operation)
+  return viewNames.length === sentNames.length && viewNames.every((name, index) => name === sentNames[index])
+}
+
+// One copy of each baseline marker is consumed by the matching history line
+// that was already present. Any further matching user message in the
+// refreshed snapshot is the journaled accepted message, never a replay of
+// local unsent input.
+function talkJournaled(operation: Talk, view: ConvView) {
+  if (!operation.baseline) return false
+  const remaining = new Map<string, number>()
+  for (const marker of operation.baseline) remaining.set(marker, (remaining.get(marker) ?? 0) + 1)
+  for (const message of view.messages ?? []) {
+    if (!matchesTalk(message, operation)) continue
+    const marker = messageMarker(message)
+    const count = remaining.get(marker) ?? 0
+    if (count > 0) {
+      remaining.set(marker, count - 1)
+      continue
+    }
+    return true
+  }
+  return false
+}
+
 export function pendingTalk(conv: ConvView) {
-  if (conv.issue_id) return
+  // #952: under the server's continued-discussion opt-in the private
+  // thread keeps its conversation-addressed talk route after a binding,
+  // so unsent private input stays recoverable. Without the flag a bound
+  // conversation has no private route (legacy behaviour).
+  if (conv.issue_id && !continuedDiscussion(conv)) return
   const pending = pendingWrites.get(conversationKey(conv))
   return pending?.operation.kind === 'talk' && pending.state !== 'received' ? pending.operation : undefined
 }
 
 export function pendingDraft(conv: ConvView) {
-  if (conv.issue_id) return null
+  if (conv.issue_id && !continuedDiscussion(conv)) return null
   // The connector only exposes the active draft and drafts with receipts.
   // Start and duplicate rechecks can update it without a new message marker.
   const last = conv.messages?.[conv.messages.length - 1]
@@ -85,7 +141,12 @@ export function useIntakeOperation(
   const [notice, setNotice] = useState('')
   const [live, setLive] = useState<{ view: ConvView; round: ConvView['round'] }>()
   const activeCheck = useRef<{ checking: Pending; original: Pending }>()
-  const running = !conv.issue_id && conv.round?.state === 'running'
+  // #952: a conversation opted into continued discussion keeps its private
+  // talk and start routes after an issue binding, so "bound" no longer
+  // means "private writes impossible".
+  const continued = continuedDiscussion(conv)
+  const privateBlocked = !!conv.issue_id && !continued
+  const running = (!conv.issue_id || continued) && conv.round?.state === 'running'
   const writing = pending?.state === 'writing' && !(pending.operation.kind === 'confirm' && pending.operation.reuse)
   const path = `/api/conversations/${encodeURIComponent(conv.id)}`
   useEffect(() => () => {
@@ -103,9 +164,18 @@ export function useIntakeOperation(
     if (pending.state === 'received') {
       // Only the matching POST receipt settles a talk. A binding found by GET
       // can stop private writes but says nothing about this message and files.
-      if (!conv.issue_id) onTalkReceipt()
+      if (!conv.issue_id || continued) onTalkReceipt()
       save(key)
-    } else if (conv.issue_id) {
+    } else if (
+      continued && pending.state !== 'writing' && operation.kind === 'talk' && talkJournaled(operation, conv)
+    ) {
+      // The connector journaled the original message before reporting the
+      // disabled/uncertain failure. Keep the accepted history and clear only
+      // the local unsent copy: retrying it would duplicate the journaled line.
+      save(key)
+      onTalkReceipt()
+      setNotice('原消息已记录在原会话历史中，未重复发送。')
+    } else if (privateBlocked) {
       if (operation.kind !== 'talk') save(key)
       else if (pending.checked) save(key, pending.checked.original)
     } else if (pending.checked?.view === conv) {
@@ -139,7 +209,7 @@ export function useIntakeOperation(
 
   const checking = pending?.state === 'checking' && !pending.checked
   useEffect(() => {
-    if (conv.issue_id || checking || (!running && !writing)) return
+    if (privateBlocked || checking || (!running && !writing)) return
     let stopped = false
     let reading = false
     const timer = window.setInterval(async () => {
@@ -216,7 +286,13 @@ export function useIntakeOperation(
   }
 
   const send = (text: string, files: File[], refs: Attachment[], post: () => Promise<void>) =>
-    write({ kind: 'talk', text, files, refs }, post)
+    write({
+      kind: 'talk',
+      text,
+      files,
+      refs,
+      baseline: (conv.messages ?? []).map(messageMarker),
+    }, post)
 
   const check = async () => {
     const previous = pendingWrites.get(key)
@@ -234,6 +310,12 @@ export function useIntakeOperation(
           message: recheckNotice })
         return
       }
+      if (continued && operation.kind === 'talk' && talkJournaled(operation, view)) {
+        save(key)
+        onTalkReceipt()
+        setNotice('原消息已记录在原会话历史中，未重复发送。')
+        return
+      }
       save(key, { ...checking, checked: { view, original } })
     } catch (err) {
       if (pendingWrites.get(key) === checking) {
@@ -247,10 +329,10 @@ export function useIntakeOperation(
 
   const needsCheck = pending && (pending.checked || pending.reviewed && pending.reviewed !== conv)
   return {
-    pending: conv.issue_id ? undefined : needsCheck
+    pending: privateBlocked ? undefined : needsCheck
       ? { ...pending, state: 'unknown' as const, message: recheckNotice }
       : pending,
-    notice: conv.issue_id ? '' : notice,
+    notice: privateBlocked ? '' : notice,
     liveRound: live?.view === conv ? live.round : undefined,
     running,
     send,
