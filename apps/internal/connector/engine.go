@@ -901,6 +901,8 @@ func (e *Engine) Act(ctx context.Context, a protocol.Action) error {
 			return failStatus(409, "答复", "%s", redact(err.Error(), e.secrets))
 		case errors.Is(err, protocol.ErrReplyUnknown):
 			return failStatus(503, "答复", "%s", redact(err.Error(), e.secrets))
+		case errors.Is(err, protocol.ErrBodyConflict):
+			return failStatus(409, "正文", "%s", redact(err.Error(), e.secrets))
 		}
 		return causef("操作", e.secrets, err)
 	}

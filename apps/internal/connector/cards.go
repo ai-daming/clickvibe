@@ -786,6 +786,20 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 		}
 		a := cardAction()
 		if actErr := h.eng.desk.Act(ctx, a); actErr != nil {
+			// A write-time conflict (proposal already handled or replaced while
+			// this card acted) is the same known refusal the pre-checks above
+			// answer: keep the exact card wording instead of a generic failure.
+			if errors.Is(actErr, protocol.ErrBodyConflict) {
+				word, why := "提案已处理或有更新，请使用最新卡片。", "proposal stale at write time"
+				if errors.Is(actErr, protocol.ErrBodyApplying) {
+					// Keep the meaningful reason: the write is still in flight,
+					// so the card must not claim the proposal is gone.
+					word, why = "正文修改正在写入，请先核对写入结果。", "proposal applying at write time"
+				}
+				report(auditRejected, word, why)
+				fail("#"+b.Issue+" 操作未执行", word)
+				return
+			}
 			report(auditFailed, errMessage(causef("操作", h.eng.secrets, actErr), h.secrets), "proposal decision failed")
 			fail("#"+b.Issue+" 操作失败", errMessage(causef("操作", h.eng.secrets, actErr), h.secrets))
 			return
