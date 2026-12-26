@@ -1493,34 +1493,28 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 				// question.
 				s.setQuestion(s.owner(pr.Name, i.ID), a.QuestionID, "")
 			} else {
-				q := a.QuestionID
-				if q == "" && a.Action == "reply" && a.ExpectedWaitID != nil && *a.ExpectedWaitID != "" {
-					// A reply whose expected_wait_id the Server just verified
-					// (Feishu answer card) persists the verified binding as the
-					// comment's QuestionID: the Team ends its wait on that exact
-					// identity, and a supplement never acquires one.
-					if _, started, live := s.ownership(pr.Name, i.ID); started && live != "" && *a.ExpectedWaitID == live {
-						q = live
+				c := p.Comment{Role: "user", Text: a.Text, RequestID: a.RequestID,
+					QuestionID: a.QuestionID}
+				// A free-text reply whose expected_wait_id matched the running
+				// Team's actual question records that exact identity on the
+				// delivered comment (#950): the host thread carries the auditable
+				// target, and the shared postComment guard releases only the
+				// matching question — the same path a direct Comment.QuestionID
+				// answer takes. A reply bound to a hold's result wait identity
+				// (no running Team question) stays unbound and releases nothing
+				// here; a stale binding was already refused at the entry.
+				if a.Action == "reply" && a.QuestionID == "" && a.ExpectedWaitID != nil {
+					if _, started, q := s.ownership(pr.Name, i.ID); started && q != "" && *a.ExpectedWaitID == q {
+						c.QuestionID = q
 					}
 				}
-				c := p.Comment{Role: "user", Text: a.Text, RequestID: a.RequestID,
-					QuestionID: q}
 				if err := s.postComment(ctx, pr.Name, i.ID, c); err != nil {
-					unknown := q != "" || (a.Source == "web" && a.RequestID != "")
+					unknown := a.QuestionID != "" || (a.Source == "web" && a.RequestID != "")
 					if unknown {
 						uerr := fmt.Errorf("%w（评论写入结果未确认：%s）", p.ErrReplyUnknown, Safe(err))
 						return s.auditFailure(a, uerr, "评论写入结果未确认；先核对评论实际状态，勿重复写入")
 					}
 					return s.auditFailure(a, err, "评论写入结果未确认；先核对评论实际状态，勿重复写入")
-				}
-				// A free-text reply bound to the waiting instance it answered (#950)
-				// releases exactly that live question. An unbound reply is a
-				// supplement: it never implicitly answers, and the Team's own
-				// answered event clears the question only once it reads the reply.
-				if a.Action == "reply" && a.ExpectedWaitID != nil {
-					if key, started, q := s.ownership(pr.Name, i.ID); key != "" && started && q != "" && *a.ExpectedWaitID == q {
-						s.setQuestion(key, q, "")
-					}
 				}
 			}
 		}

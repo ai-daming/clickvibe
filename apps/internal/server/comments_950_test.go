@@ -183,11 +183,18 @@ func TestCommentQuestionIDAnswersExactLiveQuestion(t *testing.T) {
 	}
 	live("", 2)
 
-	// A duplicate of the answered reply finds no verifiable live question
-	// and never produces a second write or effect.
+	// A retry of the answered reply with the same request ID reconciles
+	// against the delivered comment first (#950): the answer already landed
+	// and its question is gone, so it is idempotent success with no second
+	// write. A fresh request ID against the answered question still refuses.
 	if err := s.Comment(ctx, pr.Name, j.Issue.ID,
-		p.Comment{Role: "user", Text: "方案 B", RequestID: "ans-b", QuestionID: "q-old"}); err == nil {
-		t.Fatal("duplicate answer must refuse after the question is gone")
+		p.Comment{Role: "user", Text: "方案 B", RequestID: "ans-b", QuestionID: "q-old"}); err != nil {
+		t.Fatal(err)
+	}
+	live("", 2)
+	if err := s.Comment(ctx, pr.Name, j.Issue.ID,
+		p.Comment{Role: "user", Text: "方案 B", RequestID: "ans-again", QuestionID: "q-old"}); err == nil {
+		t.Fatal("fresh answer against an answered question must refuse")
 	}
 	live("", 2)
 

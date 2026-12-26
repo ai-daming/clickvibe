@@ -18,7 +18,11 @@ import (
 // Matches are by request ID only, never by text: a user deliberately
 // sending the same words again carries a new ID and goes through the
 // ordinary path. The original request includes its QuestionID binding, so
-// the same request ID can never be rebound to another question. The issue's
+// the same request ID can never be rebound to another question. A free-text
+// request carries no question binding of its own: the Server records the
+// verified live question on the delivered comment, so the replay matches on
+// request ID and text only and the server-derived identity never conflicts
+// with its own retry.
 // own thread is the only one consulted, so no other session's IDs are
 // exposed or matched.
 //
@@ -39,7 +43,7 @@ func (s *Server) webReplyReplay(ctx context.Context, host p.Host, project, id, h
 		if c.RequestID != a.RequestID {
 			continue
 		}
-		if c.Role != "user" || c.Text != a.Text || c.QuestionID != a.QuestionID {
+		if c.Role != "user" || c.Text != a.Text || (a.QuestionID != "" && c.QuestionID != a.QuestionID) {
 			cerr := fmt.Errorf("%w（答复请求 ID 已绑定不同内容，请刷新后重新答复）", p.ErrReplyConflict)
 			return false, cs, s.auditFailure(a, cerr, "同 ID 答复内容冲突；未写入任何内容")
 		}
@@ -135,6 +139,39 @@ func optionReplyMisuse(a p.Action) error {
 		return fmt.Errorf("选项答复需要 request_id")
 	}
 	return nil
+}
+
+// commentAnswerReplay reconciles a retry of a direct Comment.QuestionID
+// answer against the issue's real thread (#950), mirroring webReplyReplay
+// for the Act entry: a retry whose response was lost reads the facts before
+// it writes again or refuses as stale, so the two explicit-answer entries
+// can never bypass each other's dedup. Matching is by request ID, never by
+// text alone; the same ID bound to different content conflicts. When the
+// delivered answer's question is still live (for example the host write
+// landed but the release's persistence failed), the replay completes
+// exactly that answer by clearing only the matching live question.
+func (s *Server) commentAnswerReplay(ctx context.Context, host p.Host, project, id string, c *p.Comment) (bool, error) {
+	cs, err := host.Comments(ctx, id)
+	if err != nil {
+		// The outcome is unknowable: reading the only authoritative record
+		// failed. Nothing written, sanitized cause, ErrReplyUnknown.
+		return false, fmt.Errorf("%w（读取工单评论核对答复身份失败：%s）", p.ErrReplyUnknown, Safe(err))
+	}
+	for _, rc := range cs {
+		if rc.RequestID != c.RequestID {
+			continue
+		}
+		if rc.Role != "user" || rc.Text != c.Text || rc.QuestionID != c.QuestionID {
+			return false, fmt.Errorf("%w（答复请求 ID 已绑定不同内容，请刷新后重新答复）", p.ErrReplyConflict)
+		}
+		if key, _, current := s.ownership(project, id); key != "" && current == c.QuestionID {
+			s.setQuestion(key, c.QuestionID, "")
+		}
+		// The delivered reply and its released question are both confirmed:
+		// idempotent success, no second write.
+		return true, nil
+	}
+	return false, nil
 }
 
 func optionReplyBound(a p.Action) bool {

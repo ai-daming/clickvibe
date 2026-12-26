@@ -77,6 +77,20 @@ func (s *Server) Comment(ctx context.Context, project, id string, c p.Comment) e
 		}
 		if c.QuestionID != "" {
 			cur := s.currentWaitID(pr, id, &d)
+			// Read the facts before refusing or writing a retry (#950): a lost
+			// write response lands its comment on the thread and releases the
+			// question, so the replay below recognizes it as done instead of
+			// duplicating the comment or misreporting it as stale. Same request
+			// ID bound to different content conflicts, mirroring the Act entry.
+			if c.RequestID != "" {
+				done, err := s.commentAnswerReplay(ctx, h, project, id, &c)
+				if err != nil {
+					return err
+				}
+				if done {
+					return nil
+				}
+			}
 			if cur == "" {
 				return errors.New("当前没有可核实的待答复问题，工单状态可能已变化，请刷新后重试")
 			}
