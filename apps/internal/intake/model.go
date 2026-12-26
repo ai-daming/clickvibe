@@ -122,10 +122,10 @@ var createTool = modeltools.Definition{Name: "cv_create_issue", Description: "Su
 var readyTool = modeltools.Definition{Name: "cv_ready", Description: "Mark this turn as converged only when the requirement scope is clear with no blocking ambiguity; the system will show the Start Development entry.", Schema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)}
 
 func (m *modelRunner) run(ctx context.Context, prompt string) (modelOutput, error) {
-	return m.discuss(ctx, prompt, "", nil, nil, nil, nil)
+	return m.discuss(ctx, prompt, "", nil, nil, nil, nil, nil)
 }
 
-func (m *modelRunner) discuss(ctx context.Context, prompt, text string, open func(context.Context) (protocol.Source, error), materials *materialTurn, actions *chatActions, emit func(dialog.Event)) (modelOutput, error) {
+func (m *modelRunner) discuss(ctx context.Context, prompt, text string, open func(context.Context) (protocol.Source, error), materials *materialTurn, actions *chatActions, emit func(dialog.Event), guard *roundGuard) (modelOutput, error) {
 	ctx, cancel := context.WithTimeout(ctx, m.timeout)
 	defer cancel()
 	var capture proposal
@@ -148,7 +148,11 @@ func (m *modelRunner) discuss(ctx context.Context, prompt, text string, open fun
 	}
 	// eventTools wraps the fully composed chain (project tools included) so
 	// repo read tools are observed too; it must stay the outermost layer.
-	reply, err := m.invoke(ctx, "discussion", prompt, materials.tools(eventTools(projectTools(ctx, h, open), emit, m.secrets)))
+	// roundGuard observes evidence failures at the same composed boundary.
+	chain := eventTools(projectTools(ctx, h, open), emit, m.secrets)
+	chain = materials.tools(chain)
+	chain = guard.observeTools(chain, m.secrets)
+	reply, err := m.invoke(ctx, "discussion", prompt, chain)
 	if err != nil {
 		m.decideLast("")
 		return modelOutput{}, err
@@ -178,6 +182,10 @@ func (m *modelRunner) discuss(ctx context.Context, prompt, text string, open fun
 	}
 	out := discussOut
 	if actions != nil && actions.request.Action != "" {
+		if guard.blocking() {
+			m.decideLast("evidence_gap")
+			return modelOutput{Question: guard.reply()}, nil
+		}
 		if out.Title != "" {
 			return modelOutput{}, errConflict
 		}
@@ -216,6 +224,10 @@ func (m *modelRunner) discuss(ctx context.Context, prompt, text string, open fun
 			out.Ready = ready.Load()
 		}
 		return out, nil
+	}
+	if guard.blocking() {
+		m.decideLast("evidence_gap")
+		return modelOutput{Question: guard.reply()}, nil
 	}
 	if out.Create && (actions == nil || !actions.authorized) {
 		ok, err := m.authorized(ctx, text)

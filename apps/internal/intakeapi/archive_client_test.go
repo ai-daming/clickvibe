@@ -129,7 +129,7 @@ func TestArchiveClientReadback(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := NewArchiveClient(srv.URL, "tok", "archive-token")
-	rows, err := c.ArchiveRecords(context.Background(), p.IntakeKindCall, 5, "after")
+	rows, err := c.ArchiveRecords(context.Background(), p.IntakeKindCall, 0, 5, "after")
 	if err != nil || len(rows) != 1 || rows[0].Key != "k1" || gotKind != p.IntakeKindCall {
 		t.Fatalf("records = %+v err=%v kind=%q", rows, err, gotKind)
 	}

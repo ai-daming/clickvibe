@@ -66,9 +66,12 @@ func (e *Engine) StartDevelopment(ctx context.Context, user, id, round string) (
 		// unknown: settle it instead of starting a new round.
 		turn, err = e.resumeLocked(ctx, c)
 	} else {
-		q := dialog.Request{Start: true, ArchiveSeq: seq}
+		// The click itself is the current event: no message in the window is
+		// the user's fresh utterance, even when the last one is the assistant's
+		// own suggestion that the button came with.
+		q := dialog.Request{Start: true, Trigger: dialog.Trigger{Kind: dialog.TriggerStart}, ArchiveSeq: seq}
 		q.Messages = c.Messages[max(0, len(c.Messages)-21):]
-		turn, err = e.roundLocked(ctx, c, q)
+		turn, err = e.roundLocked(ctx, c, q, 0)
 	}
 	if err != nil {
 		e.recordRefusalLocked(c, "start", version, round, "failed", err)
