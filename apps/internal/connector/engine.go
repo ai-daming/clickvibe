@@ -57,6 +57,13 @@ type Turn struct {
 
 // ConvView is an owner-readable snapshot of a conversation.
 type ConvView struct {
+	// ContinuedDiscussion reports whether the conversation may keep
+	// discussing with Intake after a binding: the view layer (Web) renders
+	// the flag only when the Web channel is opted in.
+	ContinuedDiscussion bool `json:"continued_discussion,omitempty"`
+	// Issues lists every issue association in order, the legacy first
+	// binding included.
+	Issues     []IssueLinkView       `json:"issues,omitempty"`
 	Item       *protocol.Item        `json:"item,omitempty"`
 	ID         string                `json:"id"`
 	Kind       string                `json:"kind"`
@@ -168,9 +175,21 @@ func (e *Engine) auditPreserver() protocol.AuditPreserver {
 	return e.audit
 }
 
+// IssueLinkView is one conversation-to-issue association as seen by the
+// owner (issue #952).
+type IssueLinkView struct {
+	ID  string    `json:"id"`
+	URL string    `json:"url,omitempty"`
+	At  time.Time `json:"at"`
+}
+
 // Talk appends one user message and runs one model round (when configured).
 // A conversation already bound to an issue never reaches the model: the
 // words go to the desk as a comment and the reply is the status template.
+// When the Web channel is opted into post-binding discussion (#952), the
+// bound conversation instead keeps running Intake rounds over its
+// associated issue context; the issue page comment path stays the explicit
+// route to the desk.
 func (e *Engine) Talk(ctx context.Context, in TalkInput) (Turn, error) {
 	if err := validateConversationInput(in.Project, in.Text, in.Attachments); err != nil {
 		return Turn{}, failStatus(400, "input", "%v", err)
@@ -204,7 +223,7 @@ func (e *Engine) Talk(ctx context.Context, in TalkInput) (Turn, error) {
 		e.mu.Unlock()
 		return Turn{}, err
 	}
-	if conv.IssueID != "" {
+	if conv.IssueID != "" && !e.discussionEnabled(conv.Kind) {
 		// An old Web private conversation never turns later words into a
 		// public comment: the issue page address is the only Web route that
 		// delivers them to the desk.
@@ -242,6 +261,16 @@ func (e *Engine) fsBotMatch(c *conversation) bool {
 	return c.Kind == "feishu" && c.Bot == e.cfg.Feishu.AppID
 }
 
+// discussionEnabled reports whether the conversation's channel is opted in
+// to post-association Intake discussion (#952). The legacy default keeps
+// every previous routing decision unchanged.
+func (e *Engine) discussionEnabled(kind string) bool {
+	if kind == "feishu" {
+		return e.cfg.FeishuDiscussion
+	}
+	return e.cfg.WebDiscussion
+}
+
 // TalkByFeishu routes a Feishu message into the conversation bound to
 // (chat, sender); the topic root follows the first message of the chat.
 func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text string, atts ...Attachment) (Turn, error) {
@@ -261,12 +290,21 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 		return Turn{}, err
 	}
 	if conv.IssueID == "" {
-		if owner := e.topicBinding(ref.Chat, ref.Root, user); owner != nil {
+		if owner := e.topicBinding(ref.Chat, ref.Root, user); owner != nil && !e.discussionEnabled("feishu") {
 			conv.IssueID, conv.IssueURL, conv.Reused = owner.IssueID, owner.IssueURL, true
 		}
+		// Opted-in channel (#952): a participant's ordinary message never
+		// inherits the topic owner's association, private materials or
+		// authority; it runs a plain round on their own conversation, whose
+		// evidence comes from their own associations or explicit reference.
 	}
 	if conv.IssueID != "" {
-		return e.boundTurnLocked(ctx, conv, "", text, atts, nil, nil)
+		if !e.discussionEnabled(conv.Kind) {
+			return e.boundTurnLocked(ctx, conv, "", text, atts, nil, nil)
+		}
+		// Opted-in channel: ordinary text in a bound topic is a discussion
+		// round, never a desk comment — including when Intake is down.
+		return e.talkLocked(ctx, conv, text, atts)
 	}
 	return e.talkLocked(ctx, conv, text, atts)
 }
@@ -535,6 +573,12 @@ func convView(e *Engine, c *conversation) *ConvView {
 		ArchivedAt: c.ArchivedAt,
 		UpdatedAt:  c.UpdatedAt,
 		Confirms:   map[int]confirmRecord{},
+	}
+	// continued_discussion is reported only when the Web channel is opted
+	// in (#952); the issues array includes the legacy first binding.
+	v.ContinuedDiscussion = e.cfg.WebDiscussion && c.IssueID != ""
+	for _, l := range c.issueLinks() {
+		v.Issues = append(v.Issues, IssueLinkView{ID: l.ID, URL: l.URL, At: l.At})
 	}
 	if c.round != nil {
 		e.roundMu.Lock()
@@ -1047,7 +1091,7 @@ func (e *Engine) reuseLocked(ctx context.Context, user, convID string, version i
 	if name := undeliveredMaterial(conv, version); name != "" {
 		return protocol.Item{}, failStatus(409, "reuse", "关键附件 %s 尚未确认送达原话题，暂不能视为同意；请核对附件后再选择", name)
 	}
-	if conv.IssueID != "" {
+	if conv.IssueID != "" && !e.discussionEnabled(conv.Kind) {
 		return protocol.Item{}, failStatus(409, "reuse", "会话已绑定 Issue #%s", conv.IssueID)
 	}
 	candidate := false
@@ -1070,11 +1114,12 @@ func (e *Engine) reuseLocked(ctx context.Context, user, convID string, version i
 	if item.Issue.Closed {
 		return protocol.Item{}, failStatus(409, "reuse", "该 Issue 已关闭，不能再沿用")
 	}
-	conv.IssueID = item.Issue.ID
-	conv.IssueURL = item.Issue.URL
 	conv.Reused = true
 	conv.ArchivedAt = time.Time{} // 绑定是真正的重新激活
 	conv.UpdatedAt = e.st.now()
+	// The first association keeps the legacy single binding fields; a
+	// further association appends (#952) without touching the first.
+	conv.associateIssue(item.Issue.ID, item.Issue.URL, conv.UpdatedAt)
 	e.enqueueDecisionFactLocked(conv, fmt.Sprintf("reuse:v%d:%s:%s", version, issueID, d.RequestID), protocol.IntakeDecision{
 		Action: "reuse", Actor: user, DraftVersion: version,
 		Issue: item.Issue.ID, RequestID: d.RequestID, Outcome: "reused",

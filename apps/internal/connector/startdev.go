@@ -32,7 +32,7 @@ func (e *Engine) StartDevelopment(ctx context.Context, user, id, round string) (
 		}
 		e.mu.Lock()
 	}
-	if c.IssueID != "" {
+	if c.IssueID != "" && !e.discussionEnabled(c.Kind) {
 		return Turn{ConversationID: c.ID, Reply: "本会话已创建 Issue #" + c.IssueID + "，请在工单中继续，无需重复开工。"}, nil
 	}
 	if round == "" || round != c.DevRound {
