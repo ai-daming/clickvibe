@@ -71,7 +71,16 @@ func TestQuestionWaitLoopAcrossChannels(t *testing.T) {
 	var fsReplies []string
 	var fsPatches []string
 	var fsSeq atomic.Int32
+	// fsBusy counts in-flight requests and fsLast is the nanosecond stamp of
+	// the most recent request start. The teardown drain below uses them to
+	// wait for the connector's asynchronous end-of-run Feishu writes instead
+	// of a fixed sleep.
+	var fsBusy atomic.Int32
+	var fsLast atomic.Int64
 	fs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fsLast.Store(time.Now().UnixNano())
+		fsBusy.Add(1)
+		defer fsBusy.Add(-1)
 		switch {
 		case r.URL.Path == "/open-apis/auth/v3/tenant_access_token/internal":
 			fmt.Fprint(w, `{"code":0,"tenant_access_token":"test","expire":3600}`)
@@ -106,6 +115,33 @@ func TestQuestionWaitLoopAcrossChannels(t *testing.T) {
 		}
 	}))
 	defer fs.Close()
+
+	// waitFeishuSettled blocks until the connector's asynchronous Feishu
+	// writes have drained: no request is in flight and the provider has seen
+	// no new request for fsQuiet. The real Team run ends with cv_no_changes,
+	// after which the connector still finishes its final progress-card patch
+	// and work-order action card asynchronously; each write also completes
+	// its channel-audit archive on the fixture's TempDir. Waiting here lets
+	// those goroutines finish while the provider and TempDir are still
+	// alive, instead of racing t.TempDir RemoveAll. fsQuiet is a quiescence
+	// window, not a fixed delay: the wait returns as soon as the connector
+	// has been silent for it, and fails loudly if the writes never drain.
+	fsQuiet := 500 * time.Millisecond
+	waitFeishuSettled := func() {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			busy := fsBusy.Load()
+			quiet := time.Since(time.Unix(0, fsLast.Load()))
+			if busy == 0 && quiet >= fsQuiet {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("connector Feishu writes never settled: %d in flight, last request %v ago", busy, quiet)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
 
 	// Reuse the existing intake creation flow so the Feishu topic is really
 	// bound to the issue; the intake model only creates the fixture issue.
@@ -852,4 +888,8 @@ echo 'Completed the tool request'
 	case <-time.After(30 * time.Second):
 		t.Fatal("real Team run did not finish after the explicit answers")
 	}
+	// Drain the connector's end-of-run asynchronous Feishu writes (final
+	// progress-card patch, work-order action card and their audit archives)
+	// while the provider and the fixture TempDirs are still alive.
+	waitFeishuSettled()
 }
