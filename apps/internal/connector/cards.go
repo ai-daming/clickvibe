@@ -749,12 +749,20 @@ func (h *feishuHub) handleCardAction(ev *larkcallback.CardActionTriggerEvent) *l
 		Candidate: b.Head, Version: cardBindVersion(b), Effect: "action=" + b.Action}
 	// One logical click: both keys are consumed before the toast, so platform
 	// redelivery and any replay reusing the same card can never execute twice.
-	// The accepted audit fact is persisted atomically with the dedup receipt
-	// so an interruption before the Server audit call can supplement it.
+	// A body-proposal click keys on the card plus the exact proposal token:
+	// the persistent progress card outlives one proposal, so a later,
+	// different proposal shown on the same card must stay clickable while a
+	// repeated click on the same proposal is still refused. The accepted
+	// audit fact is persisted atomically with the dedup receipt so an
+	// interruption before the Server audit call can supplement it.
+	dedupKey := fsDedupMid + msgID
+	if b.Digest != "" {
+		dedupKey += "\x00" + b.Digest
+	}
 	accepted := callbackAudit
 	accepted.Outcome = auditAccepted
 	acceptedEv := accepted.event(h.now())
-	first, err := h.eng.acceptLockedAudit(nil, []protocol.Event{acceptedEv}, hd.EventID, fsDedupMid+msgID)
+	first, err := h.eng.acceptLockedAudit(nil, []protocol.Event{acceptedEv}, hd.EventID, dedupKey)
 	if err != nil {
 		h.audit(func() auditFact {
 			f := callbackAudit
@@ -774,20 +782,48 @@ func (h *feishuHub) handleCardAction(ev *larkcallback.CardActionTriggerEvent) *l
 	}
 	h.audit(accepted)
 	h.eng.clearAuditInboxLocked(acceptedEv.ID)
-	response := processingCard(b)
-	h.audit(auditFact{Project: b.Project, Issue: b.Issue, Entry: auditEntryCardResponse,
-		Actor: feishuActor(openID), RequestID: requestID, MessageID: msgID,
-		Candidate: b.Head, Version: cardVersion(response), Outcome: auditReturned,
-		Effect: "callback response processing card"})
+	// The shared progress card is one persistent card written only by the
+	// authoritative onProgress render. A callback on it never returns a raw
+	// replacement card — that would overwrite the newest shared content for
+	// every viewer — and never patches it from the callback path; the
+	// acceptance toast plus the original-topic receipt below carry the
+	// outcome. Independent action cards keep their original contract: the
+	// raw processing card replaces the clicked card in place.
+	sharedCard := false
+	for _, c := range h.eng.st.st.Convs {
+		if c.Kind == "feishu" && c.Root == b.Root && c.IssueID == b.Issue && c.ProgressCardID == msgID {
+			sharedCard = true
+			break
+		}
+	}
 	resp := cardToast("success", "已受理，正在校验工单状态并执行")
-	resp.Card = &larkcallback.Card{Type: "raw", Data: response}
+	if sharedCard {
+		// The shared progress card answers with the acceptance toast only, so
+		// the response audit records exactly what was returned — the toast —
+		// and never a processing card that was not, and no card version that
+		// Feishu never received.
+		resp = cardToast("success", "已受理，正在校验工单状态并执行；结果将在原话题回复")
+		h.audit(auditFact{Project: b.Project, Issue: b.Issue, Entry: auditEntryCardResponse,
+			Actor: feishuActor(openID), RequestID: requestID, MessageID: msgID,
+			Candidate: b.Head, Outcome: auditReturned,
+			Effect: "callback response acceptance toast"})
+	} else {
+		response := processingCard(b)
+		resp.Card = &larkcallback.Card{Type: "raw", Data: response}
+		h.audit(auditFact{Project: b.Project, Issue: b.Issue, Entry: auditEntryCardResponse,
+			Actor: feishuActor(openID), RequestID: requestID, MessageID: msgID,
+			Candidate: b.Head, Version: cardVersion(response), Outcome: auditReturned,
+			Effect: "callback response processing card"})
+	}
 	go h.runCardAction(b, text, hd.EventID, msgID, openID, chat)
 	return resp
 }
 
 // runCardAction re-reads the item, refuses a stale card, and only then
 // performs one explicit desk action with the expected status bound; the
-// server re-checks both at write time. All outcomes update the same card.
+// server re-checks both at write time. Independent-card outcomes replace
+// the clicked card in place; shared-progress-card outcomes go to the
+// original topic as a receipt (sharedNotice), never onto the shared card.
 func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat string) {
 	ctx, cancel := context.WithTimeout(context.Background(), fsCardTimeout)
 	defer cancel()
@@ -795,6 +831,7 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 		h.runStartAction(b, openID, chat, ctx, msgID, eventID)
 		return
 	}
+	shared := h.isProgressCard(b.Root, b.Issue, msgID)
 	base := auditFact{Project: b.Project, Issue: b.Issue, Entry: auditEntryCardAction,
 		Actor: feishuActor(openID), RequestID: cardRequestID(b, eventID, msgID),
 		MessageID: msgID, Candidate: b.Head, Version: cardBindVersion(b),
@@ -808,6 +845,10 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 		h.audit(f)
 	}
 	fail := func(title, body string) {
+		if shared {
+			h.sharedNotice(b, eventID, title, body)
+			return
+		}
 		h.updateCard(b, msgID, eventID, cardResult{title: title, body: body + " " + cardGuidance, color: "red"})
 	}
 	// The card entry supplies its authenticated actor/message provenance;
@@ -837,6 +878,13 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 	// A body-proposal decision is bound to the exact proposal token the card
 	// showed; the desk re-checks proposer rules and the token inside its lock
 	// at write time. It applies even on a closed issue — the honest refusal.
+	// The shared progress card is written only by the authoritative
+	// onProgress render: the committed decision triggers the Server's
+	// progress tick, which re-renders the card without the decided proposal.
+	// Every outcome of a shared-card decision — stale proposal, read
+	// failure, act failure and success alike — reaches the original topic as
+	// a receipt through the existing card_result notice/audit mechanism;
+	// nothing is ever patched over the shared card from this path.
 	if b.Action == "adopt_body" || b.Action == "reject_body" {
 		if item.Proposal == nil || item.Proposal.ID == "" || item.Proposal.ID != b.Digest {
 			effect := "当前没有待确认提案"
@@ -873,6 +921,17 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 			done = "已拒绝正文修改提案"
 		}
 		report(auditAccepted, "", done)
+		if shared {
+			// The receipt must match the read-back truth per action: only an
+			// adoption updates the body; a rejection leaves it unchanged, so
+			// its receipt never claims the update.
+			body := "正文已按提案更新，请在原话题查看后续进展。"
+			if b.Action == "reject_body" {
+				body = "正文保持不变，请在原话题查看后续进展。"
+			}
+			h.sharedNotice(b, eventID, "#"+b.Issue+" "+done, body)
+			return
+		}
 		h.updateCard(b, msgID, eventID, cardResult{title: "#" + b.Issue + " " + done, body: "请在原话题查看后续进展。", color: "green"})
 		return
 	}
@@ -981,6 +1040,45 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 	}
 	report(auditAccepted, "", done)
 	h.updateCard(b, msgID, eventID, cardResult{title: "#" + b.Issue + " " + done, body: "请在原话题查看后续进展。", color: "green"})
+}
+
+// isProgressCard reports whether msgID is the shared progress card of the
+// bound original topic for this issue. The callback thread only; it reads
+// the store under the engine lock and never mutates it.
+func (h *feishuHub) isProgressCard(root, issue, msgID string) bool {
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	for _, c := range h.eng.st.st.Convs {
+		if c.Kind == "feishu" && c.Root == root && c.IssueID == issue && c.ProgressCardID == msgID {
+			return true
+		}
+	}
+	return false
+}
+
+// sharedNotice reports one shared-progress-card decision outcome in the
+// original topic as a plain receipt, reusing the card_result notice and its
+// audit trail: the shared card itself is written only by the authoritative
+// onProgress render — never patched from the callback path, never replaced
+// by a result card — so the card a viewer sees always matches the Server's
+// last authoritative tick, and a failed receipt send is audited on its own
+// without ever being reported as the decision's outcome.
+func (h *feishuHub) sharedNotice(b cardBind, eventID, title, body string) {
+	base := auditFact{Project: b.Project, Issue: b.Issue, Entry: auditEntryCardNotice,
+		RequestID: "cardres-" + eventID, Candidate: b.Head, Version: cardBindVersion(b),
+		Outcome: auditSent, Effect: "shared card decision receipt action=" + cardRequestID(b, eventID, "")}
+	att := h.beginAttempt(auditAttemptMeta{Kind: "card_notice", Target: b.Root,
+		RequestID: "cardres-" + eventID}, base)
+	id, err := h.cardNotice(b.Root, eventID, title+"。"+body)
+	base.MessageID = id
+	if err != nil {
+		base.Outcome = auditFailed
+		if fsOutcomeUnknown(err) {
+			base.Outcome = auditUnconfirmed
+		}
+		base.Reason = errMessage(err, h.secrets)
+	}
+	h.finishAttempt(att, base)
 }
 
 // runStartAction executes one explicitly authorized「开始开发」click: it

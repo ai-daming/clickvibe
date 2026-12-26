@@ -156,13 +156,42 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		return
 	}
 	cardID, cid, root := c.progressCardIDFor(issue), c.ID, c.Root
+	// Per-issue attempt state (pt): last is the last attempted summary,
+	// shown the last summary this card actually rendered (successful sends
+	// and patches only); at is the last attempt time either way. The
+	// throttle key includes the proposal brief: a proposal replaced or
+	// cleared on an otherwise unchanged stage is a decision-relevant change
+	// that must re-render at once, never be swallowed by the same-stage
+	// pulse window while other todos coexist. All of it is per issue, so
+	// two issues' ticks in one topic stay independent.
 	pt := c.progressAttemptFor(issue)
-	last, at, failed, hold := pt.last, pt.at, pt.failed, pt.hold
+	last, shown, at, hold := pt.last, pt.shown, pt.at, pt.hold
+	uncertain := pt.uncertain
 	now := h.eng.st.now()
-	unchanged := s.Stage == last.Stage && s.NeedsAction == last.NeedsAction && s.Terminal == last.Terminal
-	if s.Equal(last) || (unchanged && (failed || now.Sub(at) < fsProgressThrottle)) {
-		// Identical content, a failed stage without a key change, or a
-		// same-stage pulse inside the throttle window: nothing to render.
+	keyShown := s.Stage == shown.Stage && s.NeedsAction == shown.NeedsAction &&
+		s.Terminal == shown.Terminal && protocol.EqualProposal(s.Proposal, shown.Proposal)
+	// An unconfirmed patch outcome (fsOutcomeUnknown) leaves the card's real
+	// content unknown: Feishu may have applied the attempted summary while
+	// progShown still names the older one, so neither progShown nor the
+	// same-stage key derived from it can vouch for the card. While uncertain,
+	// only an identical re-attempt inside the throttle window is skipped —
+	// bounded, content-identical, never a new business decision and never a
+	// replacement card — and every other authoritative tick re-renders in
+	// place, so the latest authoritative summary converges onto the card
+	// even when it equals the stale progShown (a proposal ended through
+	// another entry while the card may still carry its buttons), and even
+	// when the summary changes again within 30s of the lost attempt (the
+	// old attempt must not block the new proposal from rendering).
+	if uncertain && s.Equal(last) && now.Sub(at) < fsProgressThrottle {
+		h.eng.mu.Unlock()
+		return
+	}
+	if !uncertain && (s.Equal(shown) || (now.Sub(at) < fsProgressThrottle && (s.Equal(last) || keyShown))) {
+		// The card already shows this content, this exact content was just
+		// attempted, or it is a same-stage pulse inside the throttle window:
+		// nothing to render. A definitely failed patch never updates
+		// progShown, so the next tick still sees the difference and recovers
+		// the card in place after the throttle spacing.
 		h.eng.mu.Unlock()
 		return
 	}
@@ -246,7 +275,7 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
 	defer cancel()
 	if cardID == "" {
-		card := progressCard(issue, s)
+		card := h.progressCard(issue, s, root)
 		key := fsProgressSendKey(root, issue)
 		f := auditFact{Project: project, Issue: issue, Entry: auditEntryProgressSend,
 			RequestID: key, Version: cardVersion(card),
@@ -273,7 +302,8 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		if c := h.eng.st.st.Convs[cid]; c != nil {
 			c.setProgressCardIDFor(issue, id)
 			pt := c.progressAttemptFor(issue)
-			pt.last, pt.at, pt.failed = copyProgress(s), now, false
+			pt.last, pt.shown, pt.at = copyProgress(s), copyProgress(s), now
+			pt.uncertain = false
 		}
 		saveErr := h.eng.st.save()
 		h.eng.mu.Unlock()
@@ -288,7 +318,7 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		h.recordCardFSRef(cid, project, issue, id, "progress")
 		return
 	}
-	card := progressCard(issue, s)
+	card := h.progressCard(issue, s, root)
 	key := fsProgressSendKey(root, issue)
 	f := auditFact{Project: project, Issue: issue, Entry: auditEntryProgressEdit,
 		RequestID: key, MessageID: cardID, Version: cardVersion(card),
@@ -303,11 +333,20 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		f.Reason = errMessage(err, h.secrets)
 		h.finishAttempt(att, f)
 		h.logf("intake: feishu 进展卡片更新未确认: %s", errMessage(err, h.secrets))
-		h.markProgress(cid, issue, s, now, true)
+		// A definite failure keeps the card content: shown stays the last
+		// rendered summary, so the next authoritative tick — even with the
+		// identical summary — still sees a difference and recovers the card
+		// in place after the throttle spacing. An unconfirmed outcome may
+		// instead have applied the attempt on the provider: uncertain then
+		// suspends the identical-summary skip until one patch confirms
+		// again, so the latest authoritative summary always corrects the
+		// card in place. State is per issue, so two issues' ticks in one
+		// topic stay independent.
+		h.markProgressAttempt(cid, issue, s, now, fsOutcomeUnknown(err))
 		return
 	}
 	h.finishAttempt(att, f)
-	h.markProgress(cid, issue, s, now, false)
+	h.markProgress(cid, issue, s, now)
 	// #954: a confirmed same-card PATCH is itself evidence that this exact
 	// message still carries the issue's card — re-bind a still pre-issue
 	// start ref (yielded display, restart recovery, lost display confirm)
@@ -316,16 +355,35 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	h.bindStartCardFSRef(cid, project, issue, cardID)
 }
 
-// markProgress records one attempt's outcome on the conversation. progLast
-// drives the identical-summary skip and the throttle; progFailed suppresses
-// same-stage retries until the stage or the action flag changes. State is
-// per issue, so two issues' ticks in one topic stay independent.
-func (h *feishuHub) markProgress(convID, issue string, s protocol.ProgressSummary, at time.Time, failed bool) {
+// markProgress records one successfully rendered summary on the issue's
+// attempt state: last and shown then drive the identical-summary skip, at
+// the throttle spacing, and a confirmed render ends any earlier
+// uncertainty.
+func (h *feishuHub) markProgress(convID, issue string, s protocol.ProgressSummary, at time.Time) {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
 	if c := h.eng.st.st.Convs[convID]; c != nil {
 		pt := c.progressAttemptFor(issue)
-		pt.last, pt.at, pt.failed = copyProgress(s), at, failed
+		pt.last, pt.shown, pt.at = copyProgress(s), copyProgress(s), at
+		pt.uncertain = false
+	}
+}
+
+// markProgressAttempt records a failed attempt's time and content without
+// touching the rendered summary. An unconfirmed outcome sets uncertain,
+// because the provider may have applied the attempt; a definite failure
+// never clears an existing uncertainty — after an unknown answer the
+// card's real content stays unknown no matter how many later attempts fail
+// outright, and only a confirmed render (markProgress) may end it.
+func (h *feishuHub) markProgressAttempt(convID, issue string, s protocol.ProgressSummary, at time.Time, unknown bool) {
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	if c := h.eng.st.st.Convs[convID]; c != nil {
+		pt := c.progressAttemptFor(issue)
+		pt.last, pt.at = copyProgress(s), at
+		if unknown {
+			pt.uncertain = true
+		}
 	}
 }
 
@@ -350,7 +408,7 @@ func copyProgress(s protocol.ProgressSummary) protocol.ProgressSummary {
 // progressCard renders the status card from safe business facts only: the
 // issue number, stage, pulse, per-member display lines and the existing
 // issue/PR links. No buttons, no free-form platform detail.
-func progressCard(issue string, s protocol.ProgressSummary) map[string]any {
+func (h *feishuHub) progressCard(issue string, s protocol.ProgressSummary, root string) map[string]any {
 	color, action := "blue", "当前无需你操作"
 	switch {
 	case s.Terminal:
@@ -368,6 +426,13 @@ func progressCard(issue string, s protocol.ProgressSummary) map[string]any {
 		md += "\n最近活跃 " + at
 	}
 	md += "\n" + action
+	// The open body proposal renders inline with its two signed decision
+	// buttons, reusing the standalone proposal card's excerpt bounds, copy
+	// and binding rules (digest = the proposal's own version token, the
+	// original proposer authorizes at run time). Ordinary replies never
+	// decide; the buttons live on this card only while this exact proposal
+	// version is still the open one.
+	extra := h.proposalButtons(issue, s, root, &md)
 	// The newest milestone surfaces in the default body — compact one-liner:
 	// time + actor + summary — never more than one line however many events
 	// the Server projects.
@@ -395,9 +460,40 @@ func progressCard(issue string, s protocol.ProgressSummary) map[string]any {
 		return m
 	}
 	md = compose(memberBlock(s.Members, func(block string) int {
-		return progressCardSize(issue, color, compose(block))
+		return progressCardSize(issue, color, compose(block), extra)
 	}, fsProgressCardBytes))
-	return renderProgressCard(issue, color, md, milestonePanel(issue, color, md, s.Milestones))
+	return renderProgressCard(issue, color, md, extra, milestonePanel(issue, color, md, extra, s.Milestones))
+}
+
+// proposalButtons renders the open body proposal's section onto the
+// progress card body and returns the two signed decision buttons plus the
+// fallback guidance as the card's extra elements. prop nil or tokenless
+// means no decision entry: the markdown stays untouched and no button is
+// ever rendered without an exact proposal token to bind to.
+func (h *feishuHub) proposalButtons(issue string, s protocol.ProgressSummary, root string, md *string) []any {
+	prop := s.Proposal
+	if prop == nil || prop.ID == "" {
+		return nil
+	}
+	var lines []string
+	if prop.Reason != "" {
+		lines = append(lines, "原因："+clipRunes(prop.Reason, protocol.ProgressProposalReasonRunes))
+	}
+	lines = append(lines,
+		"提议标题："+clipRunes(prop.Title, protocol.ProgressProposalTitleRunes),
+		"提议正文：\n"+clipRunes(prop.Body, protocol.ProgressProposalBodyRunes),
+		"只有下方按钮会确认或拒绝；普通回复不构成确认。")
+	*md += "\n\n**正文修改提案待确认**\n" + strings.Join(lines, "\n")
+	sign := func(action string) cardBind {
+		return cardBind{App: h.cfg.AppID, Project: h.cfg.Project, Issue: issue,
+			Root: root, Status: clipRunes(prop.Status, protocol.ProgressProposalStatusRunes),
+			Digest: prop.ID, Action: action}.signed(h.cfg.AppSecret)
+	}
+	return []any{
+		cardButton("adopt_body_btn", "采纳修改", sign("adopt_body"), false),
+		cardButton("reject_body_btn", "拒绝修改", sign("reject_body"), false),
+		map[string]any{"tag": "markdown", "content": "若卡片未启用，请到 Web Console 这张工单操作。"},
+	}
 }
 
 // milestonePanel renders the default-collapsed Feishu Schema 2.0
@@ -408,11 +504,11 @@ func progressCard(issue string, s protocol.ProgressSummary) map[string]any {
 // latest-milestone body line included — and folds from the tail; when even
 // one line cannot fit, or every milestone sanitizes empty, the panel is
 // omitted whole and the main progress card stays untouched.
-func milestonePanel(issue, color, md string, milestones []protocol.ProgressMilestone) map[string]any {
+func milestonePanel(issue, color, md string, extra []any, milestones []protocol.ProgressMilestone) map[string]any {
 	if len(milestones) == 0 {
 		return nil
 	}
-	skeleton := cardJSON(renderProgressCard(issue, color, md, map[string]any{
+	skeleton := cardJSON(renderProgressCard(issue, color, md, extra, map[string]any{
 		"tag": "collapsible_panel", "expanded": false,
 		"header":   map[string]any{"title": map[string]any{"tag": "markdown", "content": ""}},
 		"elements": []any{map[string]any{"tag": "markdown", "content": ""}},
@@ -449,8 +545,8 @@ func milestonePanel(issue, color, md string, milestones []protocol.ProgressMiles
 // given markdown body without marshalling the whole card: the skeleton's
 // cost with an empty body plus the body's escaped cost. Map key order does
 // not change the total length, so the arithmetic is exact.
-func progressCardSize(issue, color, md string) int {
-	skeleton := cardJSON(renderProgressCard(issue, color, "", nil))
+func progressCardSize(issue, color, md string, extra []any) int {
+	skeleton := cardJSON(renderProgressCard(issue, color, "", extra, nil))
 	if skeleton == nil {
 		return fsProgressCardBytes + 1
 	}
@@ -488,8 +584,9 @@ func cardJSON(card map[string]any) []byte {
 // markdown body. md carries only safe business facts; panel, when non-nil,
 // is the pre-sized default-collapsed milestone collapsible_panel appended
 // after the body markdown.
-func renderProgressCard(issue, color, md string, panel map[string]any) map[string]any {
+func renderProgressCard(issue, color, md string, extra []any, panel map[string]any) map[string]any {
 	elements := []any{map[string]any{"tag": "markdown", "content": md}}
+	elements = append(elements, extra...)
 	if panel != nil {
 		elements = append(elements, panel)
 	}

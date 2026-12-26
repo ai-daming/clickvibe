@@ -30,6 +30,7 @@ type mockDesk struct {
 	comments       []protocol.Comment // keyed by project/issue prefix
 	audits         []protocol.Event
 	createErr      error
+	itemErr        error
 	actErr         error
 	commentErr     error
 	pinErr         error
@@ -249,6 +250,9 @@ func (m *mockDesk) Item(ctx context.Context, project, issue string) (protocol.It
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.itemErr != nil {
+		return protocol.Item{}, m.itemErr
+	}
 	for _, it := range m.items[project] {
 		if it.Issue.ID == issue {
 			return it, nil

@@ -101,11 +101,17 @@ type conversation struct {
 	// a second time. Empty means the completion reaction was never armed.
 	DoneMarked string `json:"done_marked,omitempty"`
 	// Runtime-only progress attempt bookkeeping (never persisted), per issue:
-	// progLast and progAt drive the identical-summary skip and the 30s
-	// same-stage throttle; progFailed suppresses same-stage retries until the
-	// stage or the NeedsAction flag changes. Interleaved ticks of two issues
-	// in one topic must not consume each other's throttle window or suppress
-	// each other's retries.
+	// progLast is the last attempted summary, progShown the last summary the
+	// card actually rendered (a confirmed send or patch), progAt the last
+	// attempt time. Together they drive the identical-summary skip and the
+	// 30s same-stage throttle; a failed attempt never updates progShown, so
+	// the next tick always sees the difference and recovers in place.
+	// progUncertain marks an unconfirmed patch outcome (fsOutcomeUnknown):
+	// Feishu may have applied the attempted summary while progShown still
+	// names the older one, so progShown cannot vouch for the card until one
+	// patch confirms again. Interleaved ticks of two issues in one topic
+	// must not consume each other's throttle window, suppress each other's
+	// retries or clear each other's uncertainty.
 	progStates map[string]*fsProgressAttempt `json:"-"`
 	// progressStartPend is runtime-only bookkeeping for the clicked「开始开发」
 	// card of the one start request that currently owns this conversation's
@@ -337,9 +343,17 @@ func (c *conversation) issueIDs() []string {
 // fsProgressAttempt is the runtime-only per-issue progress attempt
 // bookkeeping (see conversation.progStates).
 type fsProgressAttempt struct {
-	last   protocol.ProgressSummary
-	at     time.Time
-	failed bool
+	// last is the last attempted summary; shown the last summary the card
+	// actually rendered (a confirmed send or patch). A failed attempt
+	// updates last but never shown, so the next tick always sees the
+	// difference and recovers the card in place. uncertain marks an
+	// unconfirmed patch outcome: the provider may have applied the attempt
+	// while shown still names the older one, so shown cannot vouch for the
+	// card until one patch confirms again.
+	last      protocol.ProgressSummary
+	shown     protocol.ProgressSummary
+	at        time.Time
+	uncertain bool
 	// hold is runtime-only: closed by the clicked「开始开发」callback once its
 	// own display patch has returned, so onProgress orders its PATCH of the
 	// claimed card after the start display (settleProgressHold).
