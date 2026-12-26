@@ -36,6 +36,20 @@ type Config struct {
 
 var errConflict = errors.New("同一轮不能同时提交草稿和工单操作")
 
+// validRequest reports the structural request checks shared by every
+// caller. A ProposalScope is a versioned snapshot from a previous response:
+// callers must declare the proposal-scope capability to send one, and a
+// discussion-context scope (version 0) is never a valid input.
+func validRequest(q dialog.Request) bool {
+	if q.ProposalScope != nil && (!q.SupportsProposalScope() || q.ProposalScope.Version < 1) {
+		return false
+	}
+	return q.Scope != "" && q.Project != "" && q.NextVersion >= 1 &&
+		!(q.Confirm && q.Pending == nil && q.ProposalScope == nil) &&
+		!(q.Confirm && q.Start) &&
+		(q.Confirm || len(q.Messages) > 0)
+}
+
 func Handler(cfg Config, token string) http.Handler {
 	timeout := time.Duration(cfg.ModelTimeout) * time.Second
 	if timeout <= 0 {
@@ -55,7 +69,7 @@ func Handler(cfg Config, token string) http.Handler {
 		var q dialog.Request
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<20))
 		decoder.DisallowUnknownFields()
-		if decoder.Decode(&q) != nil || decoder.Decode(new(any)) != io.EOF || q.Scope == "" || q.Project == "" || q.NextVersion < 1 || q.Confirm && q.Pending == nil || q.Confirm && q.Start || !q.Confirm && len(q.Messages) == 0 {
+		if decoder.Decode(&q) != nil || decoder.Decode(new(any)) != io.EOF || !validRequest(q) {
 			w.WriteHeader(400)
 			return
 		}
@@ -140,6 +154,12 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 		return result, errors.New("project unavailable")
 	}
 	if q.Confirm {
+		if q.ProposalScope != nil {
+			// Capable caller confirming a versioned scope: single item reuses
+			// the legacy confirm path, a group is refused without writes.
+			err = m.confirmScope(ctx, desk, q, &result)
+			return result, err
+		}
 		result.Draft = q.Pending
 		items, err := desk.Items(ctx, q.Project)
 		if err != nil {
@@ -153,7 +173,7 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	// the authenticated project and carries the round context.
 	// An explicit start trigger is the click operation itself; the legacy
 	// Start flag remains the compatibility equivalent through Event().
-	actions := &chatActions{pending: q.Pending, authorized: q.Event() == dialog.TriggerStart, issues: newIssueAccess(ctx, q.Project, desk)}
+	actions := &chatActions{pending: q.Pending, pendingScope: q.ProposalScope, scopeCapable: q.SupportsProposalScope(), authorized: q.Event() == dialog.TriggerStart, issues: newIssueAccess(ctx, q.Project, desk)}
 	// The current event is resolved explicitly (#949): a start round has no
 	// fresh user speech, so its last message — even the assistant's own
 	// suggestion — never renders as the user's current utterance. An
@@ -214,6 +234,11 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 		result.Content = append(result.Content, file.Data)
 	}
 	switch {
+	case out.Scope != nil:
+		err = m.scopeTurn(ctx, desk, q, actions, out, &result)
+		if err != nil {
+			return result, err
+		}
 	case strings.TrimSpace(out.Question) != "":
 		result.Question = strings.TrimSpace(out.Question)
 		result.Ready = out.Ready
