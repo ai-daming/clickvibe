@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -28,9 +29,28 @@ if [ -n "$FAKE_LOG" ]; then
   printf '%s\t' "$@" >> "$FAKE_LOG"
   echo >> "$FAKE_LOG"
 fi
+# A pattern may carry an "@N:" prefix: it matches only the Nth gh call
+# whose argv fits the rest of the pattern (previous matches counted from
+# the call log). This lets one argv shape answer differently per call,
+# e.g. an issue view before and after a label removal.
 while IFS= read -r pat && IFS= read -r ex && IFS= read -r out && IFS= read -r errout; do
   [ -z "$pat" ] && continue
+  nth=
+  if [[ "$pat" == @*:* ]]; then
+    nth="${pat%%:*}"; nth="${nth#@}"
+    pat="${pat#*:}"
+  fi
   if [[ "$*" == $pat ]]; then
+    if [ -n "$nth" ]; then
+      prev=0
+      if [ -f "$FAKE_LOG" ]; then
+        while IFS= read -r line; do
+          args="${line%$'\t'}"; args="${args//$'\t'/ }"
+          [[ "$args" == $pat ]] && prev=$((prev+1))
+        done < "$FAKE_LOG"
+      fi
+      [ "$prev" -eq "$nth" ] || continue
+    fi
     [ -n "$out" ] && printf '%b' "$out"
     [ -n "$errout" ] && printf '%b' "$errout" >&2
     exit "$ex"
@@ -87,6 +107,11 @@ func writeScript(t *testing.T, path, body string) {
 
 func (f *ghFixture) setRules(t *testing.T, rules ...ghRule) {
 	t.Helper()
+	// Start a fresh call log per phase: the @N: pattern prefix counts
+	// matches within the current phase only.
+	if err := os.Truncate(f.logPath, 0); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
 	var b strings.Builder
 	for _, r := range rules {
 		for i, field := range r {
@@ -148,12 +173,16 @@ func ghGraphPage(nodes string) string {
 }
 
 // TestClaimGitHubCLIFixtureTemporaryIgnore drives the actual Server claim
-// entry and the actual GitHub host over a fake gh CLI: the protected issue
-// is never handed out while clickvibe:ignore is present, and after the
-// label is removed by hand (the only removal GitHub admits) the same entry
-// hands the issue out. Partial evidence: no real GitHub repository, no
-// credentials, no production write; the manual removal stands in for the
-// blocked automatic removal and never satisfies it.
+// entry and the actual GitHub host's proof-carrying temporary-ignore path
+// over a fake gh CLI: the issue is created in ONE write carrying the two
+// labels and the request marker, the claim entry never hands it out while
+// clickvibe:ignore is present, the Server then removes the label
+// automatically — strictly matching the create preflight, the -F number
+// history reads, one delete by label id and the fresh read-back — and the
+// same entry hands the issue out once the blocker closes, with every other
+// label preserved. A human change in the label history (an extra event for
+// this label id) preserves the label with zero writes. Partial evidence:
+// no real GitHub repository, no credentials, no production write.
 func TestClaimGitHubCLIFixtureTemporaryIgnore(t *testing.T) {
 	f := newGhFixture(t)
 	defer func() {
@@ -190,17 +219,34 @@ func TestClaimGitHubCLIFixtureTemporaryIgnore(t *testing.T) {
 		return payload + "\\\\n\\\\n" + ghMarker(requestID)
 	}
 
-	// Phase A rules: the two creates. The ignored issue carries the
-	// marker, the required label and clickvibe:ignore from birth; the
-	// blocker is plain. The open identity check runs against them too.
+	// Node ids mirroring the live probe record (the create response, the
+	// current labels and the history events all carry the same immutable
+	// label node id) and the glob patterns for the proof path's gh calls.
+	const (
+		issueNodeID  = "I_kwDOdemo000010"
+		ignNodeID    = "LA_kwDOdemoign0001"
+		readyNodeID  = "LA_kwDOdemoready01"
+		projNodeID   = "LA_kwDOdemoproj001"
+		ghView10     = "issue view 10 --repo acme/demo*"
+		ghLabelsPage = "api graphql *labels(first:100*"
+		ghTimeline   = "api graphql *timelineItems(first:100*"
+		ghRemove     = "api graphql *removeLabelsFromLabelable*"
+	)
+
+	// Phase A rules: the two creates. The blocker is the ordinary REST
+	// create; the protected issue goes through the proof path — one
+	// capability preflight (viewerPermission + label node ids), then ONE
+	// createIssue mutation carrying both label node ids and the
+	// marker-bearing body. The open identity check runs against them too.
 	f.setRules(t,
 		ghRule{"auth status", "0", "", ""},
 		ghRule{"api user --jq *", "0", "octocat", ""},
 		ghRule{"issue list --repo acme/demo --state all --search *", "0", "[]", ""},
 		ghRule{"issue create --repo acme/demo --title blocker*", "0", "https://github.com/acme/demo/issues/9\\n", ""},
-		ghRule{"issue create --repo acme/demo --title protected work*", "0", "https://github.com/acme/demo/issues/10\\n", ""},
 		ghRule{"issue view 9 --repo acme/demo*", "0", ghIssueJSON(9, "OPEN", ghBody("goal", "b-req"), "ready"), ""},
-		ghRule{"issue view 10 --repo acme/demo*", "0", ghIssueJSON(10, "OPEN", ghBody("do it", "r"), "ready", "clickvibe", "clickvibe:ignore"), ""},
+		ghRule{"api graphql *viewerPermission*", "0", `{"data":{"repository":{"id":"R_kwDOdemorepo01","viewerPermission":"WRITE","req":{"id":"` + readyNodeID + `"},"ign":{"id":"` + ignNodeID + `","name":"clickvibe:ignore"}}}}`, ""},
+		ghRule{"api graphql *createIssue(input:*", "0", `{"data":{"createIssue":{"issue":{"id":"` + issueNodeID + `","number":10,"labels":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"` + ignNodeID + `","name":"clickvibe:ignore"},{"id":"` + readyNodeID + `","name":"ready"}]}}}}}`, ""},
+		ghRule{ghView10, "0", ghIssueJSON(10, "OPEN", ghBody("do it", "r"), "ready", "clickvibe", "clickvibe:ignore"), ""},
 	)
 	h, err := host.Open(project, t.TempDir())
 	if err != nil {
@@ -226,6 +272,35 @@ func TestClaimGitHubCLIFixtureTemporaryIgnore(t *testing.T) {
 	}
 	if issue.ID != "10" {
 		t.Fatalf("protected issue id = %q, want 10", issue.ID)
+	}
+	// Strict create contract: exactly ONE createIssue mutation carrying
+	// both resolved label node ids and the marker body; the capability
+	// preflight ran before the mutation; no second label write.
+	var preflightAt, mutationAt = -1, -1
+	mutations := 0
+	for i, call := range f.calls(t) {
+		if strings.Contains(call, preflightQuery) {
+			preflightAt = i
+		}
+		if strings.Contains(call, "createIssue(input:") {
+			mutations++
+			mutationAt = i
+			if !strings.Contains(call, `labelIds:["`+ignNodeID+`","`+readyNodeID+`"]`) {
+				t.Fatalf("create mutation must carry both label node ids in one write: %s", call)
+			}
+			if !strings.Contains(call, "-f body=") || !strings.Contains(call, "protected work") {
+				t.Fatalf("create mutation must carry the title and the marker body: %s", call)
+			}
+		}
+		if strings.Contains(call, "issue edit") || strings.Contains(call, "issues/10/labels") {
+			t.Fatalf("labels must not be attached in a second write: %s", call)
+		}
+	}
+	if mutations != 1 {
+		t.Fatalf("protected create must issue exactly one createIssue mutation, got %d", mutations)
+	}
+	if preflightAt < 0 || mutationAt < 0 || preflightAt > mutationAt {
+		t.Fatalf("capability preflight must run before the create mutation (preflight at %d, mutation at %d)", preflightAt, mutationAt)
 	}
 
 	// Phase B: before the removal, the claim entry hands out only the
@@ -253,28 +328,100 @@ func TestClaimGitHubCLIFixtureTemporaryIgnore(t *testing.T) {
 		t.Fatalf("protected issue must stay unclaimed, got job %q err %v", j2.Claim, err)
 	}
 
-	// Phase C: a human removes the label by hand — the only removal the
-	// GitHub backend admits. The Server removal then reconciles read-only.
+	// Phase B2: a human change in the label history — an UnlabeledEvent
+	// for the proof's exact label id after the create attach — breaks the
+	// ownership proof. The removal must preserve the label with ZERO
+	// writes, name the reason, and leave every other label untouched.
 	f.setRules(t,
 		ghRule{"auth status", "0", "", ""},
+		ghRule{"issue list --repo acme/demo --state all --search *", "0", "[" + ghIssueJSON(10, "OPEN", ghBody("do it", "r")+"\\\\n\\\\nDepends-on: demo#9", "ready", "clickvibe", "clickvibe:ignore") + "]", ""},
 		ghRule{"api user --jq *", "0", "octocat", ""},
-		ghRule{"issue view 10 --repo acme/demo*", "0", ghIssueJSON(10, "OPEN", ghBody("do it", "r")+"\\\\n\\\\nDepends-on: demo#9", "ready", "clickvibe"), ""},
-		ghRule{"api --paginate repos/acme/demo/issues/10/dependencies/blocked_by", "0", `[{"state":"open","number":9,"repository_url":"https://api.github.com/repos/acme/demo"}]`, ""},
-		ghRule{"api --paginate repos/acme/demo/issues/9/dependencies/blocked_by", "0", `[]`, ""},
-		ghRule{"pr list --repo acme/demo --state all --head *", "0", "[]", ""},
-		ghRule{"api --paginate repos/acme/demo/issues/*/comments?per_page=100", "0", "[]", ""},
+		ghRule{ghView10, "0", ghIssueJSON(10, "OPEN", ghBody("do it", "r")+"\\\\n\\\\nDepends-on: demo#9", "ready", "clickvibe", "clickvibe:ignore"), ""},
+		ghRule{ghLabelsPage, "0", ghLabelsJSON(issueNodeID, ignNodeID, readyNodeID, projNodeID), ""},
+		ghRule{ghTimeline, "0", ghTimelineJSON(
+			`{"__typename":"LabeledEvent","label":{"id":"`+ignNodeID+`","name":"clickvibe:ignore"}}`,
+			`{"__typename":"UnlabeledEvent","label":{"id":"`+ignNodeID+`","name":"clickvibe:ignore"}}`), ""},
+	)
+	preserved, perr := s.RemoveTemporaryIgnore(ctx, project.Name, issue.ID, "r")
+	if perr == nil {
+		t.Fatal("a human removal in the history must preserve the label, got success")
+	}
+	if !hasTemporaryIgnore(preserved) {
+		t.Fatalf("the preserved issue must still carry the ignore label, got %v", preserved.Labels)
+	}
+	if !strings.Contains(perr.Error(), "preserved") {
+		t.Fatalf("the refusal must name the preserved label and the reason: %v", perr)
+	}
+	for _, call := range f.calls(t) {
+		if strings.Contains(call, "removeLabelsFromLabelable") {
+			t.Fatalf("a preserved label must never be written: %s", call)
+		}
+	}
+
+	// Phase C: the Server removes the label automatically. The stored
+	// proof credential minted from the create response proves ownership
+	// over the repository facts — the current label with that exact node
+	// id and a complete one-page history with exactly one attach and zero
+	// removals of it. One removal write by label id, then a fresh
+	// read-back; every other label survives.
+	f.setRules(t,
+		ghRule{"auth status", "0", "", ""},
+		ghRule{"issue list --repo acme/demo --state all --search *", "0", "[" + ghIssueJSON(10, "OPEN", ghBody("do it", "r")+"\\\\n\\\\nDepends-on: demo#9", "ready", "clickvibe", "clickvibe:ignore") + "]", ""},
+		ghRule{"api user --jq *", "0", "octocat", ""},
+		ghRule{"@1:" + ghView10, "0", ghIssueJSON(10, "OPEN", ghBody("do it", "r")+"\\\\n\\\\nDepends-on: demo#9", "ready", "clickvibe", "clickvibe:ignore"), ""},
+		ghRule{"@2:" + ghView10, "0", ghIssueJSON(10, "OPEN", ghBody("do it", "r")+"\\\\n\\\\nDepends-on: demo#9", "ready", "clickvibe", "clickvibe:ignore"), ""},
+		ghRule{ghLabelsPage, "0", ghLabelsJSON(issueNodeID, ignNodeID, readyNodeID, projNodeID), ""},
+		ghRule{ghTimeline, "0", ghTimelineJSON(
+			`{"__typename":"LabeledEvent","label":{"id":"` + ignNodeID + `","name":"clickvibe:ignore"}}`), ""},
+		ghRule{ghRemove, "0", `{"data":{"removeLabelsFromLabelable":{"clientMutationId":"clickvibe-remove-ti-10"}}}`, ""},
+		ghRule{"@3:" + ghView10, "0", ghIssueJSON(10, "OPEN", ghBody("do it", "r")+"\\\\n\\\\nDepends-on: demo#9", "ready", "clickvibe", "clickvibe:ignore"), ""},
+		ghRule{"@4:" + ghView10, "0", ghIssueJSON(10, "OPEN", ghBody("do it", "r")+"\\\\n\\\\nDepends-on: demo#9", "ready", "clickvibe", "clickvibe:ignore"), ""},
+		ghRule{ghRemove, "0", `{"data":{"removeLabelsFromLabelable":{"clientMutationId":"clickvibe-remove-ti-10"}}}`, ""},
+		ghRule{"@5:" + ghView10, "0", ghIssueJSON(10, "OPEN", ghBody("do it", "r")+"\\\\n\\\\nDepends-on: demo#9", "ready", "clickvibe"), ""},
 	)
 	current, err := s.RemoveTemporaryIgnore(ctx, project.Name, issue.ID, "r")
 	if err != nil {
-		t.Fatalf("removal after the manual edit: %v", err)
+		t.Fatalf("automatic removal: %v", err)
 	}
 	if hasTemporaryIgnore(current) {
 		t.Fatalf("readback still shows the ignore label: %v", current.Labels)
 	}
-	for _, call := range f.calls(t) {
-		if strings.Contains(call, "label delete") || strings.Contains(call, "labels --remove") {
-			t.Fatalf("the backend issued a label deletion: %s", call)
+	// Every other label survives the removal.
+	for _, want := range []string{"ready", "clickvibe"} {
+		if !slices.ContainsFunc(current.Labels, func(v string) bool { return strings.EqualFold(v, want) }) {
+			t.Fatalf("removal must keep the other label %q, got %v", want, current.Labels)
 		}
+	}
+	// Strict removal contract: the history read passed the number via -F
+	// (gh sends Int! variables as JSON numbers), exactly ONE delete was
+	// issued by the proof's label id alone, and no name-based write ran.
+	removals, historyReads := 0, 0
+	for _, call := range f.calls(t) {
+		if strings.Contains(call, "removeLabelsFromLabelable") {
+			removals++
+			if !strings.Contains(call, `labelableId:"`+issueNodeID+`"`) ||
+				!strings.Contains(call, `labelIds:["`+ignNodeID+`"]`) {
+				t.Fatalf("the removal must target exactly the issue node and the proof's label id: %s", call)
+			}
+			if strings.Contains(call, readyNodeID) || strings.Contains(call, projNodeID) {
+				t.Fatalf("the removal must not touch other labels: %s", call)
+			}
+		}
+		if strings.Contains(call, "timelineItems(first:100") {
+			historyReads++
+			if !strings.Contains(call, "-F number=10") {
+				t.Fatalf("the label history read must pass the number via -F: %s", call)
+			}
+		}
+		if strings.Contains(call, "label delete") || strings.Contains(call, "labels --remove") {
+			t.Fatalf("a name-based label deletion ran: %s", call)
+		}
+	}
+	if removals != 1 {
+		t.Fatalf("exactly one removal write expected, got %d", removals)
+	}
+	if historyReads != 1 {
+		t.Fatalf("exactly one paginated history read expected, got %d", historyReads)
 	}
 
 	// Phase D: with the blocker leased, the released issue still waits for
@@ -318,6 +465,27 @@ func TestClaimGitHubCLIFixtureTemporaryIgnore(t *testing.T) {
 	if j4.Claim == "" || j4.Issue.ID != issue.ID {
 		t.Fatalf("claim after removal must hand out the released issue %s, got %q (job %q)", issue.ID, j4.Issue.ID, j4.Claim)
 	}
+}
+
+// preflightQuery is a stable fragment of the proof path's create
+// capability preflight query.
+const preflightQuery = `query($owner:String!,$name:String!,$req:String!,$ign:String!){repository`
+
+// ghLabelsJSON renders the paginated current-labels page: the issue node
+// id plus the project, required and temporary-ignore labels with their
+// immutable node ids.
+func ghLabelsJSON(issueNodeID, ignNodeID, readyNodeID, projNodeID string) string {
+	return `{"data":{"repository":{"issue":{"id":"` + issueNodeID + `","labels":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[` +
+		`{"id":"` + projNodeID + `","name":"clickvibe"},` +
+		`{"id":"` + readyNodeID + `","name":"ready"},` +
+		`{"id":"` + ignNodeID + `","name":"clickvibe:ignore"}]}}}}}`
+}
+
+// ghTimelineJSON renders one complete timeline page from the given event
+// nodes (LabeledEvent/UnlabeledEvent with immutable label ids).
+func ghTimelineJSON(events ...string) string {
+	return `{"data":{"repository":{"issue":{"timelineItems":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[` +
+		strings.Join(events, ",") + "]}}}}}"
 }
 
 func runGhGit(t *testing.T, dir string, args ...string) {
