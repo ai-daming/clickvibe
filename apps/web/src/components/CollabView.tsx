@@ -6,6 +6,7 @@ import CollabMembers from './replay/CollabMembers'
 import CollabRecords from './replay/CollabRecords'
 import CollabReview from './replay/CollabReview'
 import CollabSummary from './replay/CollabSummary'
+import CollabTeamChat from './replay/CollabTeamChat'
 import CollabTimeline from './replay/CollabTimeline'
 import type { ReplayReport } from './replay/contracts'
 import { parseReplayReport } from './replay/parse'
@@ -240,6 +241,8 @@ function ScopedCollabView({ project, issue, onLocate }: Props) {
       <CollabSummary report={report} range={timeline.range} timelineStatus={timeline.state.status} />
 
       <CollabMembers report={report} onLocate={onLocate} />
+
+      <CollabTeamChat report={report} />
 
       <CollabReview report={report} onLocate={onLocate} />
 
