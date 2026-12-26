@@ -594,6 +594,15 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			}
 		}
 	}
+	var talkMentionsPresent bool
+	var talkMentions []string
+	if name == "cv_talk" {
+		var err error
+		talkMentionsPresent, talkMentions, err = parseTalkMentions(fields)
+		if err != nil {
+			return "", err
+		}
+	}
 	if board {
 		return s.invokeBoard(name, args)
 	}
@@ -695,6 +704,13 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		return "", fmt.Errorf("tool arguments: %w", err)
 	}
 	op.Action = strings.TrimPrefix(name, "cv_")
+	if name == "cv_talk" {
+		if talkMentionsPresent {
+			op.Mentions = talkMentions
+		} else {
+			op.Mentions = nil
+		}
+	}
 	t, m := s.team, s.me
 	// A refused reviewer handoff records only the redacted arguments in the
 	// member's own history, so the correction in the next call restates the
@@ -741,9 +757,17 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			op.To = "review"
 		}
 		if op.To == "all" {
-			// deliverGroup validates mentions atomically before anything is
-			// queued, so a refused call records no delivered event anywhere.
-			if err := t.deliverGroup(s.ctx, m.id, op.Message, op.Mentions); err != nil {
+			// deliverGroup/postGroup validates mentions atomically before
+			// anything is queued, so a refused call records no delivered event
+			// anywhere. A reply round only enqueues, like private reply talk,
+			// so a reply group @ never starts a nested answer turn.
+			var err error
+			if s.reply {
+				err = t.postGroup(s.ctx, m.id, op.Message, op.Mentions, false)
+			} else {
+				err = t.deliverGroup(s.ctx, m.id, op.Message, op.Mentions)
+			}
+			if err != nil {
 				outcome, cause := "undelivered", oneLine(protocol.Diagnostic(err.Error()))
 				msgBody, _ := t.evidenceBody(op.Message)
 				t.emitEvidence(m, EvidenceRecord{Ident: t.evidenceIdent(EvidenceMessage, m),
@@ -755,9 +779,12 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			t.emitEvidence(m, EvidenceRecord{Ident: t.evidenceIdent(EvidenceMessage, m),
 				Outcome: "delivered", StartedAt: time.Now(), EndedAt: time.Now(),
 				Bodies: map[string]string{"bodies/to.txt": op.To, "bodies/message.txt": msgBody}})
+			if s.idleBoard && s.boardVisit != nil {
+				s.boardVisit.recordTalk(op.To)
+			}
 			return "Message sent.", nil
 		}
-		if len(op.Mentions) > 0 {
+		if talkMentionsPresent || len(op.Mentions) > 0 {
 			return "", fmt.Errorf("mentions only apply to a group post with to:\"all\"; send a private message without them")
 		}
 		t.mu.Lock()

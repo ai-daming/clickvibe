@@ -265,7 +265,10 @@ func TestGroupHistoryBoundedForNewcomer(t *testing.T) {
 		t.Fatal(err)
 	}
 	newcomer := &member{id: "new", role: "worker", argv: []string{script}, wt: root}
+	tm.mu.Lock()
 	tm.members[newcomer.id] = newcomer
+	tm.initGroupHistoryForNewcomerLocked(newcomer)
+	tm.mu.Unlock()
 	tm.dir = root
 	tm.models = p.Models{TimeoutSeconds: 30}
 	if _, err := tm.callTurn(t.Context(), newcomer, nil, "investigate", "", false, nil); err != nil {

@@ -147,7 +147,9 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 		// never before a launch that may still fail (#735).
 		initial := s.initial
 		for _, v := range initial {
-			if v.From != "system" {
+			// Group posts keep their single send record; private first-round
+			// input still logs its receipt here.
+			if v.From != "system" && !v.Group {
 				_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "received", v.From, v.Text)
 			}
 		}

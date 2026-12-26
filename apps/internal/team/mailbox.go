@@ -151,7 +151,9 @@ func (s *toolSession) confirmInput(id uint64) []msg {
 	}
 	t.mu.Unlock()
 	for _, v := range seen {
-		if v.From != "system" {
+		// A group post records its single delivery event at send and carries
+		// no per-recipient received record; private chat keeps its receipt log.
+		if v.From != "system" && !v.Group {
 			_ = t.logf(s.ctx, m.id, m.role, "received", v.From, v.Text)
 		}
 	}
@@ -160,15 +162,19 @@ func (s *toolSession) confirmInput(id uint64) []msg {
 }
 
 // emitReceivedEvidence closes one received message evidence record per
-// message that actually entered the model's context: each gets its own
-// sequence, duplicate texts stay individually pairable with their send, and
-// only a confirmed claim reaches here.
+// private message that actually entered the model's context: each gets its
+// own sequence, duplicate texts stay individually pairable with their send,
+// and only a confirmed claim reaches here. A group post already owns its one
+// team-wide delivery record at send, so recipient confirmation adds none.
 func (s *toolSession) emitReceivedEvidence(msgs []msg) {
 	t, m := s.team, s.me
 	if t == nil || m == nil {
 		return
 	}
 	for _, v := range msgs {
+		if v.Group {
+			continue
+		}
 		text, _ := t.evidenceBody(v.Text)
 		now := time.Now()
 		t.emitEvidence(m, EvidenceRecord{Ident: t.evidenceIdent(EvidenceMessage, m),

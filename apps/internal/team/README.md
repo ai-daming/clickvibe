@@ -42,8 +42,13 @@ discussion-only reply — a plain group post never wakes an idle member, a busy
 native session or a waiting Lead, and a waiting Lead wakes only on `@lead`.
 Group @ never resumes a delivered Worker's checkout; `"all"` is reserved and
 never a member ID, invalid mentions fail the whole call before anything is
-written, and each group post records one `To: "all"` message event with its
-`mentions` and one evidence record.
+written, a private message carrying `mentions` (even `[]` or `null`) is
+refused while a group post accepts omitted or `[]` (explicit `null` or
+non-string elements are schema errors), and each group post records one
+`To: "all"` message event with its `mentions` and one evidence record. A
+group @ from a reply round only enqueues, like private reply chat. Newcomer
+history is delivered once in the first prompt and never duplicates a post
+already sitting in that member's inbox.
 
 The Lead composes the team itself. `cv_assign` staffs each new member with any
 available specialist definition by ID; several instances of one specialty are
