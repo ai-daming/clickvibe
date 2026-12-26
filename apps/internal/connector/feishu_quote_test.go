@@ -1,0 +1,210 @@
+package connector
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+)
+
+// fsMsgBodyParent builds one im.message.receive_v1 webhook body with an
+// explicit parent_id (the exact quoted message id).
+func fsMsgBodyParent(evtID, msgID, rootID, parentID, chatID, chatType, senderIDJSON, text string) string {
+	content, _ := json.Marshal(map[string]string{"text": text})
+	// message.content is itself a JSON string (double-encoded).
+	contentStr, _ := json.Marshal(string(content))
+	sender := `{"sender_id":` + senderIDJSON + `,"sender_type":"user"}`
+	return `{"schema":"2.0","header":{"event_id":"` + evtID + `","event_type":"im.message.receive_v1","token":"vtok-1","tenant_key":"tk"},` +
+		`"event":{"sender":` + sender + `,"message":{"message_id":"` + msgID + `","root_id":"` + rootID + `","parent_id":"` + parentID + `","chat_id":"` + chatID + `","chat_type":"` + chatType + `","message_type":"text","content":` + string(contentStr) + `}}}`
+}
+
+
+// quoteContext stays inside the strict scope and never leaks content.
+func TestFSQuoteContextScopes(t *testing.T) {
+	hub, _ := newFSRefHub(t, "")
+	first := fsRefGroupJob("cli_a", "demo", "oc_g", "om_root", "ou_a", "om_in")
+	if err := hub.recordFSRef(first.ref()); err != nil {
+		t.Fatalf("recordFSRef: %v", err)
+	}
+	// Same-topic member quote: author and content are disclosed.
+	member := fsRefGroupJob("cli_a", "demo", "oc_g", "om_root", "ou_b", "om_q")
+	member.ParentID = "om_in"
+	got := hub.quoteContext(member)
+	if !strings.Contains(got, "同一话题成员") || !strings.Contains(got, "引用这条") {
+		t.Fatalf("member quote must name author and content: %q", got)
+	}
+	if strings.Contains(got, "ou_a") {
+		t.Fatalf("quote must not leak raw open_id: %q", got)
+	}
+	// Self-quote names the sender.
+	self := first
+	self.ParentID = "om_in"
+	if got := hub.quoteContext(self); !strings.Contains(got, "你自己") || !strings.Contains(got, "引用这条") {
+		t.Fatalf("self quote: %q", got)
+	}
+	// Out of scope: other topic, other chat, other bot, other project,
+	// unknown id — bounded notice only, never the quoted content.
+	for name, job := range map[string]fsJob{
+		"other topic":   fsRefGroupJob("cli_a", "demo", "oc_g", "om_root2", "ou_a", "om_q"),
+		"other chat":    fsRefGroupJob("cli_a", "demo", "oc_h", "om_root", "ou_a", "om_q"),
+		"other bot":     fsRefGroupJob("cli_b", "demo", "oc_g", "om_root", "ou_a", "om_q"),
+		"other project": fsRefGroupJob("cli_a", "other", "oc_g", "om_root", "ou_a", "om_q"),
+	} {
+		job.ParentID = "om_in"
+		if got := hub.quoteContext(job); !strings.Contains(got, "不在当前可引用范围") || strings.Contains(got, "引用这条") {
+			t.Fatalf("%s quote must degrade to a bounded notice: %q", name, got)
+		}
+	}
+	unknown := member
+	unknown.ParentID = "om_unknown"
+	if got := hub.quoteContext(unknown); !strings.Contains(got, "不在当前可引用范围") {
+		t.Fatalf("unknown quote: %q", got)
+	}
+	// No parent: no annotation at all.
+	if got := hub.quoteContext(first); got != "" {
+		t.Fatalf("plain message must carry no quote annotation: %q", got)
+	}
+}
+
+// A p2p requirement switch keeps old content quotable for the same sender
+// under a later message root, and never for another sender.
+func TestFSQuoteContextP2PSwitch(t *testing.T) {
+	hub, _ := newFSRefHub(t, "")
+	old := fsJob{AppID: "cli_a", Project: "demo", Chat: "oc_p",
+		Who: "feishu:p2p:oc_p:ou_a", Kind: fsChatP2P,
+		MsgID: "om_p1", User: "ou_a", Text: "需求A：做导出"}
+	if err := hub.recordFSRef(old.ref()); err != nil {
+		t.Fatalf("recordFSRef: %v", err)
+	}
+	// Same sender switches requirements in the same private chat and quotes
+	// the old message under a new root.
+	next := old
+	next.MsgID, next.Root = "om_p2", "om_p2"
+	next.ParentID = "om_p1"
+	if got := hub.quoteContext(next); !strings.Contains(got, "你自己") || !strings.Contains(got, "需求A") {
+		t.Fatalf("p2p same-sender quote must resolve across roots: %q", got)
+	}
+	// Another sender's private message is never quotable.
+	stranger := old
+	stranger.User, stranger.Who = "ou_b", "feishu:p2p:oc_p:ou_b"
+	stranger.MsgID, stranger.Root = "om_p3", "om_p3"
+	stranger.ParentID = "om_p1"
+	if got := hub.quoteContext(stranger); !strings.Contains(got, "不在当前可引用范围") || strings.Contains(got, "需求A") {
+		t.Fatalf("p2p cross-sender quote must stay private: %q", got)
+	}
+}
+
+// Quoting a card surfaces only the issue and bounded fact location, never
+// card internals, and quoting an assistant reply surfaces its text.
+func TestFSQuoteContextCardAndAssistant(t *testing.T) {
+	hub, _ := newFSRefHub(t, "")
+	job := fsRefGroupJob("cli_a", "demo", "oc_g", "om_root", "ou_a", "om_q")
+	card := fsCardRef(job, "om_card", "952", "review:3")
+	if err := hub.recordFSRef(card); err != nil {
+		t.Fatalf("record card ref: %v", err)
+	}
+	reply := fsAssistantRef(job, "om_reply")
+	reply.Text = "目标分支是什么？"
+	if err := hub.recordFSRef(reply); err != nil {
+		t.Fatalf("record reply ref: %v", err)
+	}
+	q := job
+	q.ParentID = "om_card"
+	got := hub.quoteContext(q)
+	if !strings.Contains(got, "#952") || !strings.Contains(got, "review:3") || !strings.Contains(got, "卡片") {
+		t.Fatalf("card quote must name issue and fact: %q", got)
+	}
+	q.ParentID = "om_reply"
+	if got := hub.quoteContext(q); !strings.Contains(got, "助手的回复") || !strings.Contains(got, "目标分支") {
+		t.Fatalf("assistant quote: %q", got)
+	}
+}
+
+// Accepted messages and provider-confirmed replies become quotable refs.
+func TestFSQuoteRecordUserAndReply(t *testing.T) {
+	hub, _ := newFSRefHub(t, "")
+	job := fsRefGroupJob("cli_a", "demo", "oc_g", "om_root", "ou_a", "om_in")
+	hub.recordUserRef(job)
+	if got, ok := hub.resolveFSRef(job, "om_in"); !ok || got.Text != job.Text {
+		t.Fatalf("user ref must resolve after record: %+v ok=%v", got, ok)
+	}
+	hub.recordReplyRef(job, "om_reply", "已收到，目标分支？")
+	replyJob := job
+	replyJob.MsgID = "om_next"
+	if got, ok := hub.resolveFSRef(replyJob, "om_reply"); !ok || got.Kind != fsRefAssistant || got.Author != "cli_a" {
+		t.Fatalf("assistant ref must resolve: %+v ok=%v", got, ok)
+	}
+	// An unconfirmed reply (no message id) records nothing.
+	hub.recordReplyRef(job, "", "丢失")
+	if _, ok := hub.resolveFSRef(replyJob, ""); ok {
+		t.Fatal("empty id must never record")
+	}
+}
+
+// End to end through the webhook: a quoted message in the same group topic
+// reaches the discussion as an author-named annotation; the ref ledger holds
+// the accepted message and the provider-confirmed reply.
+func TestFSQuoteWebhookEndToEnd(t *testing.T) {
+	ft := newFeishuTest(t, `目标分支？`, nil)
+	// Speaker A opens the topic.
+	body := fsMsgBody("evt-1", "om_a", "", "oc_g", "group", "user", fsOIDA, "需求A：修复登录超时")
+	if res, _ := ft.postEvent(body); res != 200 {
+		t.Fatalf("first event: %d", res)
+	}
+	_ = ft.feishu.waitReply(t)
+	// Speaker B continues the same topic quoting A's message.
+	b := fsMsgBodyParent("evt-2", "om_b", "om_a", "om_a", "oc_g", "group", fsOIDB, "我补充：也出现在移动端")
+	if res, _ := ft.postEvent(b); res != 200 {
+		t.Fatalf("second event: %d", res)
+	}
+	_ = ft.feishu.waitReply(t)
+	// Both accepted messages and the reply are quotable refs.
+	ft.eng.mu.Lock()
+	refs := append([]fsRef(nil), ft.eng.st.st.Refs...)
+	ft.eng.mu.Unlock()
+	var sawA, sawReply bool
+	for _, ref := range refs {
+		if ref.MsgID == "om_a" && ref.Kind == fsRefUser && ref.Author == "ou_a" {
+			sawA = true
+		}
+		if ref.MsgID == "om_reply" && ref.Kind == fsRefAssistant {
+			sawReply = true
+		}
+	}
+	if !sawA || !sawReply {
+		t.Fatalf("ledger must hold user and assistant refs: %+v", refs)
+	}
+	// B's quote of A's message resolves inside the shared scope.
+	bjob := fsRefGroupJob("cli_x", "demo", "oc_g", "om_a", "ou_b", "om_b")
+	bjob.ParentID = "om_a"
+	if got := ft.quoteOf(bjob); !strings.Contains(got, "同一话题成员") || !strings.Contains(got, "需求A") {
+		t.Fatalf("B quote context: %q", got)
+	}
+}
+
+// quoteOf is a test helper resolving the quote context on the fixture hub.
+func (ft *feishuTest) quoteOf(job fsJob) string {
+	ft.t.Helper()
+	hub := &feishuHub{eng: ft.eng, cfg: ft.eng.cfg.Feishu, secrets: []string{ft.eng.cfg.Feishu.AppSecret, ft.eng.cfg.Feishu.VerificationToken}}
+	return hub.quoteContext(job)
+}
+
+// An unprovable reference is rejected with a bounded cause and the round
+// continues: the helpers log and return instead of failing the delivery.
+func TestFSQuoteInvalidRefLogsAndContinues(t *testing.T) {
+	hub, _ := newFSRefHub(t, "")
+	job := fsRefGroupJob("cli_a", "demo", "oc_g", "om_root", "ou_a", "om_in")
+	bad := job
+	bad.MsgID = ""
+	hub.recordUserRef(bad) // must log-and-continue, not panic
+	done := make(chan struct{})
+	go func() {
+		hub.recordReplyRef(job, "om_reply", "ok")
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("recordReplyRef blocked")
+	}
+}

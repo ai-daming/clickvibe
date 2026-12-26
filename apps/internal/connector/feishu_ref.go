@@ -129,6 +129,81 @@ func (h *feishuHub) recordFSRef(ref fsRef) error {
 	return nil
 }
 
+// fsQuoteRunes bounds the quoted excerpt surfaced to the discussion: the
+// annotation must stay a bounded, single-purpose context line, never a
+// re-delivery of the whole original message.
+const fsQuoteRunes = 200
+
+// quoteContext resolves the job's quoted message (parent_id) into one
+// bounded annotation line the discussion sees ahead of the sender's own
+// words. Resolution stays inside the strict fsRef scope: a quote of another
+// topic, another private chat, another sender's private message, another
+// bot or an unknown id is never revealed — the annotation then says only
+// that the quote is out of the quotable range, never its content. Quoting
+// carries context, never authority: the annotation names the author and the
+// disclosable fact, and grants no start-work power, no association and no
+// access to attachments.
+func (h *feishuHub) quoteContext(job fsJob) string {
+	if job.ParentID == "" {
+		return ""
+	}
+	ref, ok := h.resolveFSRef(job, job.ParentID)
+	if !ok {
+		return "[引用：所引用的消息不在当前可引用范围（其他话题、他人私聊或已超出记录窗口），仅按本条文字理解]"
+	}
+	switch ref.Kind {
+	case fsRefUser:
+		who := "同一话题成员"
+		if ref.Author == job.User {
+			who = "你自己"
+		}
+		if ref.Text == "" {
+			return "[引用" + who + "之前的消息（无文字内容）]"
+		}
+		return "[引用" + who + "之前的消息：" + clipRunes(oneLine(ref.Text), fsQuoteRunes) + "]"
+	case fsRefAssistant:
+		if ref.Text == "" {
+			return "[引用助手的回复]"
+		}
+		return "[引用助手的回复：" + clipRunes(oneLine(ref.Text), fsQuoteRunes) + "]"
+	case fsRefCard:
+		fact := ""
+		if ref.Fact != "" {
+			fact = "，位置 " + ref.Fact
+		}
+		issue := "未知"
+		if ref.Issue != "" {
+			issue = "#" + ref.Issue
+		}
+		return "[引用工单 " + issue + " 的卡片" + fact + "]"
+	}
+	return ""
+}
+
+// recordUserRef persists the reference of one accepted incoming message so
+// later turns can quote it. The round never fails on ledger trouble: the
+// save failure is logged with its bounded cause and the discussion continues;
+// a lost entry only means later quotes of that message resolve as absent.
+func (h *feishuHub) recordUserRef(job fsJob) {
+	if err := h.recordFSRef(job.ref()); err != nil {
+		h.logf("intake: feishu 引用记录保存失败（本轮继续，后续引用该消息可能不可见）：%s", errMessage(err, h.secrets))
+	}
+}
+
+// recordReplyRef persists the reference of one reply the bot actually sent
+// (provider confirmed the message id). Same best-effort convention as
+// recordUserRef.
+func (h *feishuHub) recordReplyRef(job fsJob, msgID, text string) {
+	if msgID == "" {
+		return
+	}
+	ref := fsAssistantRef(job, msgID)
+	ref.Text = clipRunes(text, fsMaxContentRunes)
+	if err := h.recordFSRef(ref); err != nil {
+		h.logf("intake: feishu 引用记录保存失败（回复已送达，后续引用该回复可能不可见）：%s", errMessage(err, h.secrets))
+	}
+}
+
 // resolveFSRef resolves one exact referenced message id inside the job's
 // scope. The lookup never widens: only the same bot, project, chat and —
 // in a group — the same topic root resolve, and an empty topic root never

@@ -460,6 +460,9 @@ func (h *feishuHub) loop() {
 }
 
 func (h *feishuHub) process(job fsJob) {
+	// The accepted message itself becomes quotable before the round runs,
+	// so a later turn in the same scope can reference this exact message.
+	h.recordUserRef(job)
 	ctx, cancel := context.WithTimeout(context.Background(), h.eng.cfg.timeout()+2*time.Minute)
 	defer cancel()
 	if isFeishuArchiveCommand(job.Text) {
@@ -527,6 +530,8 @@ func (h *feishuHub) process(job fsJob) {
 			break
 		}
 		h.finishAttempt(att, f)
+		// A provider-confirmed reply is quotable context for later turns.
+		h.recordReplyRef(job, id, part)
 	}
 	// Per-item download failures never silence the round: every failed
 	// attachment is named (redacted) with its stage so the user can resend
@@ -740,7 +745,13 @@ func (h *feishuHub) handle(ctx context.Context, job fsJob) (Turn, []string, erro
 	if len(files) == 0 && len(failed) > 0 && strings.TrimSpace(job.Text) == "" {
 		return Turn{}, failed, failf("飞书附件", "全部 %d 个附件均未接收成功，消息未进入讨论；请逐件重发", len(job.Resources))
 	}
-	turn, err := h.eng.TalkByFeishu(ctx, FeishuRef{Chat: job.Chat, Root: job.Root, OpenID: job.User}, job.Who, job.Text, files...)
+	// The sender's own words travel after any resolvable quote context;
+	// an out-of-scope quote degrades to a bounded notice, never content.
+	text := job.Text
+	if q := h.quoteContext(job); q != "" {
+		text = q + "\n" + text
+	}
+	turn, err := h.eng.TalkByFeishu(ctx, FeishuRef{Chat: job.Chat, Root: job.Root, OpenID: job.User}, job.Who, text, files...)
 	return turn, failed, err
 }
 
