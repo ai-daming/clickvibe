@@ -438,3 +438,167 @@ it('shows no complete-sounding empty wording when the open read fails with zero 
   expect(screen.queryByText('暂无历史工单')).not.toBeInTheDocument()
   expect(screen.queryByText('没有匹配的工单')).not.toBeInTheDocument()
 })
+
+// Issue #977: the 历史 scope's outcome filter (已交付 / 已关闭 / 已取消) over
+// GET /api/items/history?outcome=…, with clearing back to all terminal states,
+// server-side skipping of unmatched pages, late-response isolation across
+// filter switches, scope-local search under a filter, and detail entries.
+
+it('filters 历史 by each outcome and clears back to all terminal states', async () => {
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/items/history?project=demo&cursor=')
+      return jsonResponse(
+        page([
+          historyItem('911', { outcome: 'delivered', status: 'closed' }),
+          historyItem('912', { outcome: 'closed' }),
+          historyItem('913', { outcome: 'cancelled' }),
+        ]),
+      )
+    if (path === '/api/items/history?project=demo&cursor=&outcome=delivered')
+      return jsonResponse(page([historyItem('911', { outcome: 'delivered', status: 'closed' })]))
+    if (path === '/api/items/history?project=demo&cursor=&outcome=closed')
+      return jsonResponse(page([historyItem('912', { outcome: 'closed' })]))
+    if (path === '/api/items/history?project=demo&cursor=&outcome=cancelled')
+      return jsonResponse(page([historyItem('913', { outcome: 'cancelled' })]))
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  renderList([])
+  await user.click(screen.getByTestId('scope-history'))
+  await screen.findByTestId('ops-item-demo-911')
+  const select = screen.getByTestId('history-outcome-filter')
+  // 已交付
+  await user.selectOptions(select, 'delivered')
+  expect(await screen.findByTestId('ops-item-demo-911')).toBeInTheDocument()
+  expect(screen.queryByTestId('ops-item-demo-912')).not.toBeInTheDocument()
+  expect(screen.queryByTestId('ops-item-demo-913')).not.toBeInTheDocument()
+  // 已关闭
+  await user.selectOptions(select, 'closed')
+  expect(await screen.findByTestId('ops-item-demo-912')).toBeInTheDocument()
+  expect(screen.queryByTestId('ops-item-demo-911')).not.toBeInTheDocument()
+  // 已取消
+  await user.selectOptions(select, 'cancelled')
+  expect(await screen.findByTestId('ops-item-demo-913')).toBeInTheDocument()
+  expect(screen.queryByTestId('ops-item-demo-912')).not.toBeInTheDocument()
+  // 清除筛选：all three states again.
+  await user.selectOptions(select, '')
+  expect(await screen.findByTestId('ops-item-demo-911')).toBeInTheDocument()
+  expect(screen.getByTestId('ops-item-demo-912')).toBeInTheDocument()
+  expect(screen.getByTestId('ops-item-demo-913')).toBeInTheDocument()
+  expect(screen.getAllByTestId('ops-item-demo-911')).toHaveLength(1)
+})
+
+it('surfaces matches beyond pages without any of the selected outcome, appending only matching records', async () => {
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/items/history?project=demo&cursor=&outcome=delivered')
+      // First pages hold only 已关闭; the server skips them and returns an
+      // empty matching page with a continuation cursor.
+      return jsonResponse(page([], 'tok-922'))
+    if (path === '/api/items/history?project=demo&cursor=tok-922&outcome=delivered')
+      return jsonResponse(page([historyItem('922', { outcome: 'delivered', status: 'closed' })]))
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  renderList([])
+  await user.click(screen.getByTestId('scope-history'))
+  await user.selectOptions(screen.getByTestId('history-outcome-filter'), 'delivered')
+  // The matched delivered record appears after the empty skipped pages.
+  await user.click(screen.getByTestId('history-more'))
+  expect(await screen.findByTestId('ops-item-demo-922')).toBeInTheDocument()
+  expect(screen.queryByTestId('ops-item-demo-921')).not.toBeInTheDocument()
+  expect(screen.queryByText('暂无历史工单')).not.toBeInTheDocument()
+})
+
+it('discards a late response from the previous outcome filter after switching filters', async () => {
+  let resolveDelivered: ((r: Response) => void) | null = null
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/items/history?project=demo&cursor=&outcome=delivered')
+      return new Promise<Response>((resolve) => {
+        resolveDelivered = resolve
+      })
+    if (path === '/api/items/history?project=demo&cursor=&outcome=closed')
+      return jsonResponse(page([historyItem('931', { outcome: 'closed' })]))
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  renderList([])
+  await user.click(screen.getByTestId('scope-history'))
+  await user.selectOptions(screen.getByTestId('history-outcome-filter'), 'delivered')
+  // Switch to 已关闭 before the delivered response arrives.
+  await user.selectOptions(screen.getByTestId('history-outcome-filter'), 'closed')
+  const closedRow = await screen.findByTestId('ops-item-demo-931')
+  resolveDelivered!(jsonResponse(page([historyItem('932', { outcome: 'delivered' })])))
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  // The superseded delivered response never renders.
+  expect(screen.queryByTestId('ops-item-demo-932')).not.toBeInTheDocument()
+  expect(closedRow).toBeInTheDocument()
+})
+
+it('searches under an active outcome filter over the loaded matching records only', async () => {
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/items/history?project=demo&cursor=&outcome=cancelled')
+      return jsonResponse(
+        page([
+          historyItem('941', { outcome: 'cancelled', issue: { id: '941', title: '导出 CSV', body: '' } }),
+          historyItem('942', { outcome: 'delivered', issue: { id: '942', title: 'CSV 导出增强', body: '' } }),
+        ]),
+      )
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  renderList([])
+  await user.click(screen.getByTestId('scope-history'))
+  await user.selectOptions(screen.getByTestId('history-outcome-filter'), 'cancelled')
+  await screen.findByTestId('ops-item-demo-941')
+  await user.type(screen.getByRole('searchbox', { name: '搜索当前项目工单' }), 'csv')
+  // Only the cancelled CSV record matches; the delivered one stays out.
+  expect(screen.getByTestId('ops-item-demo-941')).toBeInTheDocument()
+  expect(screen.queryByTestId('ops-item-demo-942')).not.toBeInTheDocument()
+})
+
+it('keeps a detail entry correct for a filtered history record', async () => {
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/items/history?project=demo&cursor=&outcome=delivered')
+      return jsonResponse(page([historyItem('951', { outcome: 'delivered', status: 'closed' })]))
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const onOpen = vi.fn()
+  const user = userEvent.setup()
+  renderList([], { openIssue: onOpen })
+  await user.click(screen.getByTestId('scope-history'))
+  await user.selectOptions(screen.getByTestId('history-outcome-filter'), 'delivered')
+  const row = await screen.findByTestId('ops-item-demo-951')
+  await user.click(within(row).getByTestId('open-issue'))
+  expect(onOpen).toHaveBeenCalledWith('demo', '951')
+})
+
+it('keeps filtered records visible on a continuation failure and continues after retry', async () => {
+  let fail = true
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path === '/api/items/history?project=demo&cursor=&outcome=delivered')
+      return jsonResponse(page([historyItem('961', { outcome: 'delivered', status: 'closed' })], 'tok-fail'))
+    if (path === '/api/items/history?project=demo&cursor=tok-fail&outcome=delivered') {
+      if (fail) return jsonResponse({ error: 'boom' }, 500)
+      return jsonResponse(page([historyItem('962', { outcome: 'delivered', status: 'closed' })]))
+    }
+    throw new Error('unexpected: ' + path)
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  const user = userEvent.setup()
+  renderList([])
+  await user.click(screen.getByTestId('scope-history'))
+  await user.selectOptions(screen.getByTestId('history-outcome-filter'), 'delivered')
+  await screen.findByTestId('ops-item-demo-961')
+  await user.click(screen.getByTestId('history-more'))
+  const alert = await screen.findByTestId('history-more-error')
+  expect(alert).toHaveTextContent('已保留已加载的 1 条')
+  expect(screen.getByTestId('ops-item-demo-961')).toBeInTheDocument()
+  fail = false
+  await user.click(within(alert).getByRole('button', { name: '继续读取' }))
+  expect(await screen.findByTestId('ops-item-demo-962')).toBeInTheDocument()
+})

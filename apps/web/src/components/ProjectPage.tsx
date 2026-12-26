@@ -3,9 +3,11 @@ import { Search } from 'lucide-react'
 import type { Item } from '../api/types'
 import type { OpsLocateTarget } from './ops/contracts'
 import {
+  historyOutcomeOptions,
   listScopeOptions,
   matchesNeedle,
   mergeAllScope,
+  type HistoryOutcomeFilter,
   type ListScopeKind,
 } from './ops/historyModel'
 import { useHistoryPages } from './ops/useHistoryPages'
@@ -82,10 +84,17 @@ export default function ProjectPage({
   // preferred). The scope lives per list page mount, so switching projects
   // (ProjectDesk remount) never carries records across pages.
   const [scopeKind, setScopeKind] = useState<ListScopeKind>('open')
+  // Issue #977: the 历史 scope's outcome filter (已交付 / 已关闭 / 已取消,
+  // '' lists all terminal states). Only 历史 uses it; 开放 keeps its open-list
+  // status filter and 全部 keeps its merged unfiltered behavior.
+  const [historyOutcome, setHistoryOutcome] = useState<HistoryOutcomeFilter>('')
+  // The filter reaches the API only in 历史; entering 全部 drops it so the
+  // merged scope still pages the unfiltered history as before.
+  const activeHistoryOutcome: HistoryOutcomeFilter = scopeKind === 'history' ? historyOutcome : ''
   const historyScope = page === 'list' && scopeKind !== 'open'
   const [now, setNow] = useState(Date.now)
   const { project } = scope
-  const history = useHistoryPages(project, historyScope)
+  const history = useHistoryPages(project, historyScope, activeHistoryOutcome)
   useEffect(() => {
     if (page !== 'list' && page !== 'todo') return
     const timer = setInterval(() => setNow(Date.now()), 1000)
@@ -236,6 +245,24 @@ export default function ProjectPage({
                 className="rounded-lg border border-line bg-surfaceRaised px-2 py-1 text-sm text-ink"
               >
                 {options.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {scopeKind === 'history' && (
+            <label className="flex items-center gap-1 text-xs text-inkMuted">
+              历史状态
+              <select
+                aria-label="历史状态筛选"
+                data-testid="history-outcome-filter"
+                value={historyOutcome}
+                onChange={(e) => setHistoryOutcome(e.target.value as HistoryOutcomeFilter)}
+                className="rounded-lg border border-line bg-surfaceRaised px-2 py-1 text-sm text-ink"
+              >
+                {historyOutcomeOptions.map((o) => (
                   <option key={o.value} value={o.value}>
                     {o.label}
                   </option>
