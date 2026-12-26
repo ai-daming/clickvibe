@@ -359,6 +359,26 @@ func TestStartCardCreateFailureThenRetry(t *testing.T) {
 	if len(desk.created) != 1 {
 		t.Fatalf("retry must create exactly once: %+v", desk.created)
 	}
+	// Drain the async callback worker: its trailing fsRef/save writes into
+	// the store must never race the managed TempDir cleanup (t.TempDir
+	// RemoveAll saw files appear mid-delete).
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		h.eng.mu.Lock()
+		busy := false
+		for _, cc := range h.eng.st.st.Convs {
+			if cc.Root == "om_root3" {
+				busy = busy || cc.busy || cc.confirming != nil
+			}
+		}
+		h.eng.mu.Unlock()
+		if !busy {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("callback worker never settled")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // The Web Console surfaces a create failure as an error response, keeps the

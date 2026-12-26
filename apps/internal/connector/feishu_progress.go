@@ -60,15 +60,19 @@ func fsProgressSendKey(root, issue string) string {
 }
 
 // claimStartProgressLocked reserves the issue's progress slot for the card
-// the user actually clicked. It runs inside Engine.StartDevelopment while the
-// engine lock is still held, in the same critical section that bound the
-// issue, so an asynchronous Server.started / snapshot onProgress(started=true)
-// can never observe an empty slot for a click-created issue and POST a second
-// card into the original topic. A slot that is already reserved (sentinel or
-// a racing first send) is left untouched. The claim rides the round's own
-// saveLocked: a failed persist turns the whole round into a recorded refusal
-// (existing diagnostics) and leaves the slot unpersisted, so a later tick
-// falls back to the existing first-send path.
+// the user actually clicked. It runs inside createGuarded's bind critical
+// section (Engine.StartDevelopment passes the clicked card on the verified
+// start request), in the same critical section that first publishes the
+// confirmed local binding, so an asynchronous Server.started / snapshot
+// onProgress(started=true) can never observe a bound issue with an empty
+// slot and POST a second card into the original topic — however much of the
+// round (statusItem read, remaining saves) still runs after the lock is
+// released. A slot that is already reserved (sentinel or a racing first
+// send) is left untouched. The claim persists with createGuarded's own
+// saveLocked: a failed persist keeps the in-process claim (progress still
+// patches the clicked card) but leaves nothing durable, so a restart falls
+// back to the existing first-send path and the round reports the known
+// created issue together with the persist failure.
 func (e *Engine) claimStartProgressLocked(c *conversation, issue, msgID string) {
 	if issue == "" || msgID == "" || c.progressCardIDFor(issue) != "" {
 		return
@@ -80,11 +84,10 @@ func (e *Engine) claimStartProgressLocked(c *conversation, issue, msgID string) 
 // settleProgressHold closes the clicked start card's progress hold: the
 // callback's own display patch has settled (confirmed, failed or unknown),
 // so a waiting onProgress may now PATCH the claimed card — ordering the
-// progress display after the start display, so the late-arriving start card
-// can never overwrite an earlier progress update. The display outcome
-// itself decides nothing here: an update failure only falls back to the
-// topic notice and never produces a second card, because the slot was
-// claimed for the clicked card regardless of the patch result.
+// progress display after the start display in the ordinary case. The
+// display outcome itself decides nothing here: an update failure only
+// falls back to the topic notice and never produces a second card, because
+// the slot was claimed for the clicked card regardless of the patch result.
 func (h *feishuHub) settleProgressHold(convID, issue string) {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
@@ -144,13 +147,19 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	h.eng.mu.Unlock()
 
 	// The clicked「开始开发」callback patches this same card after the claim
-	// (see Engine.StartDevelopment and settleProgressHold). Wait — outside
-	// every lock, bounded by the start patch's own budget plus margin — so
-	// this progress PATCH reaches the provider after the start display and
-	// the late-arriving start card can never overwrite an earlier progress
-	// update. A failed, unknown or absent start patch also settles the hold,
-	// and patching the claimed card afterwards only ever reuses it: the
-	// per-issue slot forbids a second POST either way.
+	// (see createGuarded / claimStartProgressLocked and settleProgressHold).
+	// Wait — outside every lock, bounded by the start patch's own budget plus
+	// margin. In the ordinary case this progress PATCH reaches the provider
+	// after the start display has settled. If the wait budget expires while
+	// the start patch is still in flight, the provider-side order between
+	// the two writes is NOT determined — no local mechanism can guarantee
+	// remote ordering — and each outcome is reported as it lands: both
+	// writes target the same card, later ticks keep converging on it, and a
+	// failed or unknown start patch is reported with its fallback topic
+	// notice and the known created issue. What is guaranteed locally: no
+	// second POST ever, and this process never dispatches a stale start
+	// display after a settled progress PATCH, because the start callback's
+	// display PATCH is dispatched exactly once before the hold closes.
 	if hold != nil {
 		select {
 		case <-hold:

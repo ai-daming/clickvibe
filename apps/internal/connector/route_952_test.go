@@ -390,7 +390,7 @@ func TestStartDevelopmentSecondIssueAppendsAssociation(t *testing.T) {
 		t.Fatalf("ready round: %+v %v", turn, err)
 	}
 	e.cfg.setModel(t, createScript(t, "修复登录超时", testDraftBody, ""))
-	first, err := e.StartDevelopment(ctx, "alice", turn.ConversationID, turn.DevRound)
+	first, err := e.StartDevelopment(ctx, "alice", turn.ConversationID, turn.DevRound, "")
 	if err != nil || first.Item == nil {
 		t.Fatalf("first start: %+v %v", first, err)
 	}
@@ -407,7 +407,7 @@ func TestStartDevelopmentSecondIssueAppendsAssociation(t *testing.T) {
 		t.Fatalf("second ready round: %+v %v", turn2, err)
 	}
 	e.cfg.setModel(t, createScript(t, "统一日志格式", testDraftBody, ""))
-	second, err := e.StartDevelopment(ctx, "alice", turn.ConversationID, turn2.DevRound)
+	second, err := e.StartDevelopment(ctx, "alice", turn.ConversationID, turn2.DevRound, "")
 	if err != nil || second.Item == nil {
 		t.Fatalf("second start: %+v %v", second, err)
 	}
@@ -434,7 +434,7 @@ func TestStartDevelopmentLegacyStillRefusesBound(t *testing.T) {
 	}}
 	e := discussionEngine(t, desk, cap.discuss, false, false)
 	c := boundConv(t, e, "web", "alice", "42")
-	turn, err := e.StartDevelopment(context.Background(), "alice", c.ID, "any-round")
+	turn, err := e.StartDevelopment(context.Background(), "alice", c.ID, "any-round", "")
 	if err != nil {
 		t.Fatalf("legacy start on bound conv: %v", err)
 	}

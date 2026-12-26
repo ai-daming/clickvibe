@@ -651,7 +651,7 @@ func TestFeishuIntakeStartDevelopmentRound(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	turn, err := it.eng.StartDevelopment(ctx, fsIdentity(fsChatGrp, "oc1", "om_r1", "ou_a"), c.ID, "round-tok-1")
+	turn, err := it.eng.StartDevelopment(ctx, fsIdentity(fsChatGrp, "oc1", "om_r1", "ou_a"), c.ID, "round-tok-1", "")
 	if err != nil {
 		t.Fatalf("start round: %v", err)
 	}

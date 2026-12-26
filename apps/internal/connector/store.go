@@ -108,12 +108,14 @@ type conversation struct {
 	// each other's retries.
 	progStates map[string]*fsProgressAttempt `json:"-"`
 	// progressStartPend is runtime-only bookkeeping for the clicked「开始开发」
-	// card whose callback is currently running StartDevelopment: the hub
-	// registers the card's message id before the round, and the engine claims
-	// the created issue's progress slot for it inside the same critical
-	// section that bound the issue, so a racing onProgress can never observe
-	// an empty slot and POST a second card into the original topic. Cleared
-	// on every round outcome.
+	// card of the one start request that currently owns this conversation's
+	// round: StartDevelopment records the card's message id only after the
+	// round token was verified, under the engine lock, and createGuarded
+	// consumes it inside the same critical section that binds the issue —
+	// claiming the progress slot before the binding ever becomes visible, so
+	// a racing onProgress can never observe an empty slot and POST a second
+	// card into the original topic. No unauthenticated callback selection
+	// writes it, and it is cleared on every round outcome.
 	progressStartPend string `json:"-"`
 	// ActionCardID is the Feishu message id of the newest pending
 	// human-action card (needs_input / paused / approval) delivered to this

@@ -948,7 +948,7 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 	user := fsIdentity(fsChatGrp, chat, b.Root, openID)
 	multi := h.eng.discussionEnabled("feishu")
 	h.eng.mu.Lock()
-	id, owner, cand := "", "", (*conversation)(nil)
+	id, owner := "", ""
 	for _, c := range h.eng.st.st.Convs {
 		if c.Kind != "feishu" || c.Root != b.Root || c.Project != h.cfg.Project ||
 			!h.eng.fsBotMatch(c) ||
@@ -962,20 +962,17 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 		// conversation whose live round token matches the card, and let the
 		// engine re-check the token as the final authority.
 		if multi && c.DevRound != "" && c.DevRound == b.Round {
-			id, owner, cand = c.ID, c.User, c
+			id, owner = c.ID, c.User
 			break
 		}
 		if id == "" {
-			id, owner, cand = c.ID, c.User, c
+			id, owner = c.ID, c.User
 		}
 	}
-	if cand != nil {
-		// Register the clicked card before the round starts: StartDevelopment
-		// claims the created issue's progress slot for it inside the same
-		// critical section that binds the issue, so a racing onProgress can
-		// never observe an empty slot and POST a second card (#954).
-		cand.progressStartPend = msgID
-	}
+	// The clicked card's message id travels with the start request itself
+	// (StartDevelopment's card argument); the engine records it only after
+	// the round token is verified, so an unauthenticated selection here
+	// never writes shared staging (#954).
 	h.eng.mu.Unlock()
 	if id == "" {
 		report(auditRejected, "未找到仍有效的需求讨论会话，请继续发送消息后再试。", "discussion missing")
@@ -986,13 +983,20 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 	// not the short desk-action one.
 	long, cancel := context.WithTimeout(context.Background(), h.eng.cfg.timeout()+2*time.Minute)
 	defer cancel()
-	turn, err := h.eng.StartDevelopment(long, owner, id, b.Round)
+	turn, err := h.eng.StartDevelopment(long, owner, id, b.Round, msgID)
 	if err != nil {
 		report(auditFailed, errMessage(err, h.secrets), "start development failed")
 		if turn.Item != nil {
-			// The round failed after the issue bound (e.g. the final persist):
-			// release any claimed progress hold so a waiting tick proceeds.
+			// The round failed after the issue bound (e.g. the binding persist):
+			// the known result is reported as such — the issue exists, the
+			// progress slot stays claimed for this clicked card, and the topic
+			// fallback notice of the patch below repeats the known result —
+			// never a claim that nothing was created (#954).
 			h.settleProgressHold(id, turn.Item.Issue.ID)
+			h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开工展示未完成",
+				body:  errMessage(err, h.secrets) + " 工单已创建且进度将继续更新在本卡片；请到工单页面核对接下来的进展。",
+				color: "orange"})
+			return
 		}
 		fail("开工入口未执行", errMessage(err, h.secrets))
 		return

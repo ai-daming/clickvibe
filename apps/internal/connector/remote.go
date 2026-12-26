@@ -508,6 +508,12 @@ func (e *Engine) resumeLocked(ctx context.Context, c *conversation) (Turn, error
 	defer e.mu.Lock()
 	issue, err := e.create(ctx, c, dialog.Request{Pending: &d, Confirm: true}, d.Title, d.Body, d.RequestID)
 	if err != nil {
+		if issue.ID != "" {
+			// Known created issue with a failed binding persist (#954): the
+			// caller must see the created item, not an empty turn.
+			item := e.statusItem(ctx, c.Project, issue)
+			return Turn{ConversationID: c.ID, Item: &item, Reply: item.Created()}, err
+		}
 		return Turn{}, err
 	}
 	item := e.statusItem(ctx, c.Project, issue)
@@ -585,6 +591,20 @@ func (e *Engine) createGuarded(ctx context.Context, c *conversation, q dialog.Re
 	// 否则后续讨论轮会把已提交草稿当作待确认操作携带给 Intake（#952）。
 	c.Confirmable = 0
 	c.Confirms[d.Version] = confirmRecord{IssueID: issue.ID, URL: issue.URL, Title: issue.Title, Body: issue.Body, At: c.UpdatedAt}
+	// #954: claim the clicked「开始开发」card's progress slot inside this same
+	// critical section that first publishes the confirmed local binding —
+	// before the association and the slot become visible together. A racing
+	// Server.started / snapshot onProgress can therefore never observe a
+	// bound issue with an empty slot and POST a second card into the topic,
+	// however long the rest of the round (statusItem read, remaining save)
+	// still runs after this lock is released. The claim persists with this
+	// same saveLocked: a failed persist keeps the in-process claim (progress
+	// still patches the clicked card) but leaves nothing durable, so a
+	// restart falls back to the existing first-send path and the round
+	// reports the known created issue with the persist failure.
+	pend := c.progressStartPend
+	c.progressStartPend = ""
+	e.claimStartProgressLocked(c, issue.ID, pend)
 	e.enqueueDecisionFactLocked(c, "create:"+key+":result", protocol.IntakeDecision{
 		Action: "create", Actor: c.User, DraftVersion: d.Version,
 		Issue: issue.ID, RequestID: key, Outcome: "created",
@@ -724,7 +744,11 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 	// after a successful create is a failed call even when the user gets an Issue.
 	defer func() { cfg.health.discussion(err == nil && turnErr != unavailable) }()
 	var item protocol.Item
-	if issue.ID != "" && createErr == nil {
+	if issue.ID != "" {
+		// Fetched while the engine lock is released, whether or not the round
+		// then fails: a create whose binding persist failed is still a known
+		// created issue, and the caller must be able to report it as such
+		// instead of claiming nothing was created (#954).
 		item = e.statusItem(ctx, q.Project, issue)
 	}
 	e.mu.Lock()
@@ -734,6 +758,12 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		return Turn{}, failStatus(409, "talk", "本轮结果已过期，已按最新的补充继续处理")
 	}
 	if createErr != nil {
+		if issue.ID != "" {
+			// The issue exists (e.g. the binding persist failed after a
+			// successful create): carry the known item so the caller reports
+			// the created issue, not a failed create from scratch (#954).
+			return Turn{ConversationID: c.ID, Item: &item, Reply: item.Created()}, createErr
+		}
 		return Turn{}, createErr
 	}
 	turn := Turn{ConversationID: c.ID}

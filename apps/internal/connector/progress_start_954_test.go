@@ -70,10 +70,9 @@ func clickStartFor954(t *testing.T, h *feishuHub, fake *cardFake, eventID, msgID
 		t.Fatal("no bound issue after the start click")
 	}
 	issue := ids[len(ids)-1]
-	// The callback worker claims the progress slot asynchronously, after
-	// the display patch: poll until the claim has landed so the caller's
-	// assertions never race the worker, and the temp directory never
-	// outlives it.
+	// The callback worker may return before these assertions: poll until the
+	// claim has landed so the caller's assertions never race the worker, and
+	// the temp directory never outlives it.
 	for deadline := time.Now().Add(5 * time.Second); ; {
 		if slot := progressSlotOf(t, h, b.Root, issue); slot == msgID {
 			return issue
