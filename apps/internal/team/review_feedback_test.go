@@ -36,7 +36,8 @@ cat > "$d.in-$n.md" || { echo "fake model: cannot save stdin $d.in-$n.md" >&2; e
 params=""
 %s
 if [ -n "$params" ]; then
-  curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":'"$params"'}' "$CLICKVIBE_MCP" >/dev/null || exit 23
+  out=$(curl -sS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":'"$params"'}' "$CLICKVIBE_MCP" 2>&1) || { echo "tool call failed: $out" >&2; exit 23; }
+  echo "$out" | grep -q '"isError":true' && { echo "tool call error: $out" >&2; exit 23; }
 fi
 echo "Completed the tool request"
 `, data, body)
@@ -313,14 +314,22 @@ func TestReviewConversationRecoversAndChecksReworkAndLateFeedback(t *testing.T) 
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/review-recovery"
 	release := filepath.Join(bin, "reply-attempted")
-	// Every member branches on its own round state, not the invocation
-	// count: a session is designed to re-call its model until a formal
-	// decision lands (the reviewer, hosted CI runs 51977724128 and
-	// 51959956469), so a re-invocation within one round must meet the same
-	// round's assertions again. Count-keyed scripts turned one legitimate
-	// re-invocation into the next round's content assertion, failing as
-	// "bwrap: exit status 48" against a round-1 worktree. Assertion codes
-	// 41–48 keep their meaning and every Run-level assertion below stays.
+	// Round marker: each formal round's cv_review carries a distinct
+	// summary, and reviewerSession passes that summary as the brief of
+	// every model call in the round (review_batch.go), re-calling the
+	// model until a formal decision lands (hosted CI runs 51977724128 and
+	// 51959956469). The brief is therefore a round marker that is stable
+	// across same-round re-calls and independent of the worktree content
+	// and the invocation count — unlike the count-keyed scripts that
+	// turned one legitimate re-invocation into the next round's content
+	// assertion, failing as "bwrap: exit status 48" against a round-1
+	// worktree. Round 1's first turn ends without a formal conclusion, so
+	// the same-round re-call is exercised deterministically: the next
+	// turn of the same round must meet the same assertions again and only
+	// then approve. Round 2 is matched before round 1: the round-1 summary
+	// also survives in the recorded history a round-2 turn may see.
+	// Assertion codes 41–48 keep their meaning and every Run-level
+	// assertion below stays.
 	leadHist := filepath.Join(bin, "lead.hist")
 	lead := fakeStatefulModel(t, bin, "lead", fmt.Sprintf(`{ echo "n=$n" >> %q; } 2>/dev/null
 if [ ! -f "$d.started" ]; then
@@ -348,10 +357,10 @@ else
   exit 41
 fi`, leadHist,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"add v1"}]}}`,
-		`{"name":"cv_review","arguments":{}}`,
+		`{"name":"cv_review","arguments":{"summary":"first formal review round: judge the v1 baseline deliverable"}}`,
 		`{"name":"cv_comment","arguments":{"message":"已收到 v2 修改要求，评审结束后会检查并处理。"}}`,
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"update to v2 and add a guide"}]}}`,
-		`{"name":"cv_review","arguments":{}}`))
+		`{"name":"cv_review","arguments":{"summary":"second formal review round: judge the reworked v2 deliverable and its new guide"}}`))
 	workerDiag := filepath.Join(bin, "worker.hist")
 	worker := fakeStatefulModel(t, bin, "worker", fmt.Sprintf(`{ echo "n=$n" >> %q; } 2>/dev/null
 if [ -f feature.txt ]; then
@@ -365,24 +374,31 @@ fi`, workerDiag,
 		`{"name":"cv_done","arguments":{"summary":"v2 and guide ready"}}`,
 		`{"name":"cv_done","arguments":{"summary":"v1 ready"}}`))
 	diag := filepath.Join(bin, "reviewer.hist")
+	approveUpdated := `{"name":"cv_approve","arguments":{"summary":"updated v2 and guide verified"}}`
+	approveBaseline := `{"name":"cv_approve","arguments":{"summary":"baseline feature verified"}}`
 	reviewer := fakeStatefulModel(t, bin, "reviewer", fmt.Sprintf(`{ echo "n=$n head=$(git rev-parse HEAD 2>&1) feature=$(cat feature.txt 2>&1) guide=$(cat guide.txt 2>&1) pwd=$(pwd)" >> %q; } 2>/dev/null
-if grep -qx v1 feature.txt 2>/dev/null; then
+if grep -q 'second formal review round' "$d.in-$n.md"; then
+  grep -qx v2 feature.txt 2>/dev/null || { echo "round 2 must see the reworked v2 deliverable" >&2; exit 48; }
+  test -f guide.txt || { echo "round 2 must see the new guide" >&2; exit 48; }
+  params='%s'
+elif grep -q 'first formal review round' "$d.in-$n.md"; then
+  grep -qx v1 feature.txt 2>/dev/null || { echo "round 1 must see the v1 baseline deliverable" >&2; exit 46; }
+  test ! -e guide.txt || { echo "round 1 must not see a guide yet" >&2; exit 46; }
   i=0
   while [ ! -f %q ] && [ "$i" -lt 950 ]; do
     sleep 0.05
     i=$((i+1))
   done
   test -f %q || { echo "review ended without a reply attempt" >&2; exit 47; }
-  params='%s'
-elif grep -qx v2 feature.txt 2>/dev/null && [ -f guide.txt ]; then
-  params='%s'
-elif grep -qx v2 feature.txt 2>/dev/null; then
-  exit 48
+  if [ -f "$d.r1.answered" ]; then
+    params='%s'
+  else
+    : > "$d.r1.answered"
+  fi
 else
+  echo "unknown review round: no round marker in the brief" >&2
   exit 46
-fi`, diag, release, release,
-		`{"name":"cv_approve","arguments":{"summary":"baseline feature verified"}}`,
-		`{"name":"cv_approve","arguments":{"summary":"updated v2 and guide verified"}}`))
+fi`, diag, approveUpdated, release, release, approveBaseline))
 	sink := &reviewRecoverySink{recSink: recSink{memSink: memSink{repo: repo}}, release: release, concluded: make(chan struct{})}
 	ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
 	defer cancel()
