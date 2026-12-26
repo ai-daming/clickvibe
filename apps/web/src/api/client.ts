@@ -47,18 +47,17 @@ function networkError(): ApiError {
   return new ApiError(0, '网络异常，请检查网络连接后重试')
 }
 
-// Extracts the error response's machine-readable phase only: a short
-// lowercase token, never prose. Anything malformed or oversized is ignored
-// so a caller falls back to status-based handling.
-async function machinePhase(res: Response): Promise<string | undefined> {
-  try {
-    const raw = await res.text()
-    if (raw.length > 4096) return undefined
-    const phase = (JSON.parse(raw) as { phase?: unknown }).phase
-    if (typeof phase === 'string' && /^[a-z0-9_-]{1,40}$/.test(phase)) return phase
-  } catch {
-    // The body is optional; a missing or unreadable one stays status-only.
-  }
+// Extracts the error response's machine-readable phase synchronously from a
+// dedicated header: a short lowercase token, never prose. The header is
+// emitted by the server only for the applying-body refusal, whose error
+// body must not be awaited (a hanging or interrupted body read must never
+// delay an already-known HTTP failure or erase the 409 classification).
+// Anything malformed or oversized is ignored so a caller falls back to
+// status-based handling. The JSON {phase} body field stays for older or
+// non-browser clients.
+function headerPhase(res: Response): string | undefined {
+  const phase = res.headers.get('X-Error-Phase')
+  if (phase && /^[a-z0-9_-]{1,40}$/.test(phase)) return phase
   return undefined
 }
 
@@ -95,10 +94,12 @@ async function apiFetch<T>(
       throw networkError()
     }
     if (!res.ok) {
-      // Error bodies can contain private diagnostics: only the bounded,
-      // machine-readable phase is extracted, and nothing from the body is
-      // ever shown to the user.
-      const phase = await machinePhase(res)
+      // Error bodies can contain private diagnostics and may never complete:
+      // the classification comes from the bounded header synchronously, the
+      // wording from the local status map, and the body is cancelled without
+      // being awaited. Nothing from the body is ever read or shown.
+      const phase = headerPhase(res)
+      void res.body?.cancel().catch(() => {})
       throw new ApiError(res.status, friendly(res.status), phase)
     }
     return await read(res)

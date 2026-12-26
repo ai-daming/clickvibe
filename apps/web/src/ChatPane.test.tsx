@@ -324,7 +324,15 @@ describe('ChatPane: decision cards', () => {
     // answer carries the body-applying phase and the console must neither
     // mark the token obsolete nor block a same-token confirm afterwards.
     const fetchMock = vi.fn()
-      .mockResolvedValueOnce(jsonResponse({ phase: 'body-applying', error: '正文修改正在写入，请先核对写入结果再拒绝' }, 409))
+      .mockResolvedValueOnce(
+        jsonResponse(
+          { phase: 'body-applying', error: '正文修改正在写入，请先核对写入结果再拒绝' },
+          409,
+          // The browser reads the phase from this header (the body is
+          // cancelled, never awaited); the JSON phase stays for older clients.
+          { 'X-Error-Phase': 'body-applying' },
+        ),
+      )
       .mockResolvedValueOnce(jsonResponse({ ok: true }))
     vi.stubGlobal('fetch', fetchMock)
     const conv = makeConv({ issue_id: '42' })

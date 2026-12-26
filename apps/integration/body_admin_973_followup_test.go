@@ -288,6 +288,11 @@ func TestAdminBodyAuditRaceAndReceipt973Followup(t *testing.T) {
 	if !strings.Contains(string(raw), `"phase":"body-applying"`) || !strings.Contains(string(raw), "正文修改正在写入") {
 		t.Fatalf("the applying 409 must carry its phase and the exact reason: %s", raw)
 	}
+	// The browser classifies this refusal from the header without reading
+	// the error body (which may never complete).
+	if res.Header.Get("X-Error-Phase") != "body-applying" {
+		t.Fatalf("the applying 409 must carry X-Error-Phase, got %q", res.Header.Get("X-Error-Phase"))
+	}
 	if strings.Contains(string(raw), "body proposal conflict") {
 		t.Fatalf("the English sentinel must not reach the console: %s", raw)
 	}
@@ -363,6 +368,11 @@ func TestAdminBodyAuditRaceAndReceipt973Followup(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), "提案已更新") {
 		t.Fatalf("the 409 must name the replacement: %s", raw)
+	}
+	// An obsolete 409 stays an ordinary conflict: no applying header, so
+	// the UI locks the token as superseded.
+	if res.Header.Get("X-Error-Phase") != "" {
+		t.Fatalf("an obsolete 409 must not carry X-Error-Phase, got %q", res.Header.Get("X-Error-Phase"))
 	}
 	// The replacement stays open and decidable with its own token.
 	it := pollItem(t, desk, "example", id6, func(it p.Item) bool { return it.Proposal != nil })

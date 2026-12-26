@@ -303,7 +303,15 @@ func writeErr(w http.ResponseWriter, err error) {
 		// Additive machine-readable phase so clients can distinguish failure
 		// kinds (e.g. an accepted-but-unanswerable message, #952) without
 		// parsing the localized text.
-		body["phase"] = pe.Phase()
+		phase := pe.Phase()
+		body["phase"] = phase
+		// The browser must classify the applying-body refusal without reading
+		// the error body (which may not complete): the header carries the
+		// bounded token for this one refusal only; the JSON phase above stays
+		// for compatibility with older clients.
+		if phase == "body-applying" {
+			w.Header().Set("X-Error-Phase", phase)
+		}
 	}
 	body["error"] = redact(obs.HTTPError(w, err.Error()), nil)
 	writeJSON(w, status, body)
