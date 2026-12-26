@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -11,6 +12,17 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
+
+// scopeChannelRefusal is the truthful refusal for a multi-item scope at an
+// incapable entry, both as the tool result and as the terminal round
+// output: nothing took effect, nothing is written, and the turn cannot
+// fall back to a reduced piece of the group.
+const scopeChannelRefusal = "当前渠道不支持整组提案：本次整组提交没有生效，系统没有创建任何工单，也不能改为只提交其中一项或一张；请继续以文字讨论，或让提出人使用支持整组的入口。"
+
+// scopeExtraRefusal is the deterministic refusal when a submission carries
+// items beyond the prior agreed scope: a click or an unverified message
+// never authorizes an expanded item set.
+const scopeExtraRefusal = "当前提交包含了已商定范围之外的新内容：系统没有创建任何工单，也没有沿用任何工单，原范围已原样保留。只有当前消息明确同意调整范围并经独立核对后，才会执行调整。"
 
 // scopeGroupPendingReply is the deterministic refusal for an authorized
 // start on a multi-item scope (#956): the group execution channel does not
@@ -60,41 +72,70 @@ func (m *modelRunner) scopeProceeds(ctx context.Context, text string, submitted,
 	if prior == nil || submitted == nil {
 		return true, nil
 	}
-	dropped := false
-	// Bijective coverage: each submitted item covers at most one prior item,
-	// so duplicate or changed titles and local IDs cannot let one submitted
-	// item stand in for two prior items and shrink the group silently.
-	used := make([]bool, len(submitted.Items))
-	for _, it := range prior.Items {
-		found := -1
-		for j, cur := range submitted.Items {
-			if used[j] {
-				continue
-			}
-			if cur.LocalID == it.LocalID || (it.Title != "" && cur.Title == it.Title) {
-				found = j
-				break
-			}
-		}
-		if found < 0 {
-			dropped = true
-			break
-		}
-		used[found] = true
-	}
-	if !dropped {
+	matched, extra := scopeDelta(submitted, prior)
+	mismatch := slices.Contains(matched, -1) || slices.Contains(extra, true)
+	if !mismatch {
 		return true, nil
 	}
 	if clicked {
+		// An authenticated click grants the carried scope only: it can
+		// neither drop items nor authorize an expanded item set.
 		return false, nil
 	}
 	return m.authorized(ctx, text, submitted, prior)
 }
 
-// guardScopeWrite applies the complete-scope constraint before a single
-// create or reuse: a submission that would drop pending-scope items without
-// an explicit verified narrowing is refused with no write and the pending
-// scope preserved.
+// scopeDelta compares a submission against the prior agreed scope with one
+// consistent, order-independent bijective matching (#956): matched[i] is
+// the submitted index covering prior item i (−1 when the prior item is
+// dropped), and extra[j] marks submitted items that cover no prior item.
+// Titles only match unambiguously through the bipartite matching, so
+// colliding titles can never let one submitted item stand in for two prior
+// items.
+func scopeDelta(submitted, prior *dialog.ProposalScope) (matched []int, extra []bool) {
+	n, m := len(prior.Items), len(submitted.Items)
+	matched = make([]int, n)
+	owner := make([]int, m)
+	for j := range owner {
+		owner[j] = -1
+	}
+	var assign func(i int, seen []bool) bool
+	assign = func(i int, seen []bool) bool {
+		for j := 0; j < m; j++ {
+			if seen[j] || !scopeItemCovers(submitted.Items[j], prior.Items[i]) {
+				continue
+			}
+			seen[j] = true
+			if owner[j] < 0 || assign(owner[j], seen) {
+				owner[j] = i
+				matched[i] = j
+				return true
+			}
+		}
+		return false
+	}
+	for i := range prior.Items {
+		matched[i] = -1
+		assign(i, make([]bool, m))
+	}
+	extra = make([]bool, m)
+	for j, o := range owner {
+		extra[j] = o < 0
+	}
+	return matched, extra
+}
+
+// scopeItemCovers reports whether a submitted item can stand for one prior
+// item: local IDs match exactly, or the prior title is kept verbatim.
+func scopeItemCovers(cur, prior dialog.Proposal) bool {
+	return (prior.LocalID != "" && cur.LocalID == prior.LocalID) ||
+		(prior.Title != "" && cur.Title == prior.Title)
+}
+
+// guardScopeWrite applies the complete-scope constraint before anything
+// actionable: a submission that would drop or add items against a pending
+// agreed scope without an explicitly verified adjustment is refused with no
+// write and the pending scope preserved.
 func (m *modelRunner) guardScopeWrite(ctx context.Context, text string, submitted, prior *dialog.ProposalScope, clicked bool, result *dialog.Response) (bool, error) {
 	ok, err := m.scopeProceeds(ctx, text, submitted, prior, clicked)
 	if err != nil {
@@ -103,7 +144,12 @@ func (m *modelRunner) guardScopeWrite(ctx context.Context, text string, submitte
 	if ok {
 		return true, nil
 	}
-	result.Question = fmt.Sprintf(scopeShrinkRefusal, len(prior.Items))
+	matched, _ := scopeDelta(submitted, prior)
+	if !slices.Contains(matched, -1) {
+		result.Question = scopeExtraRefusal
+	} else {
+		result.Question = fmt.Sprintf(scopeShrinkRefusal, len(prior.Items))
+	}
 	result.ProposalScope = contextScope(prior)
 	return false, nil
 }
@@ -192,6 +238,20 @@ func (m *modelRunner) scopeTurn(ctx context.Context, desk *intakeapi.Client, q d
 	if err := scope.Validate(); err != nil {
 		return failStatus(422, "model", "提交的范围不完整: %v", err)
 	}
+	// The whole-scope constraint applies at one pre-exposure boundary
+	// (#956): the cv_ready context, the items preview, the duplicate
+	// clarification and the immediate write all come after it, so no single
+	// item of a carried group can escape as an independently confirmable
+	// output, and every refusal preserves the prior group.
+	if actions.pendingScope != nil {
+		ok, gerr := m.guardScopeWrite(ctx, text, scope, actions.pendingScope, actions.authorized, result)
+		if gerr != nil {
+			return gerr
+		}
+		if !ok {
+			return nil
+		}
+	}
 	if out.ScopeReady {
 		// cv_ready-attached scope: agreed-scope context behind the Start
 		// entry. Duplicate candidates are still checked against the prepared
@@ -257,19 +317,10 @@ func (m *modelRunner) scopeTurn(ctx context.Context, desk *intakeapi.Client, q d
 		result.ProposalScope = materializeScope(scope, q.NextVersion, snap.Digest)
 		return nil
 	}
-	// Single-item authorized create: the existing one-issue path unchanged —
-	// but never as a silent shrink of a pending agreed scope.
+	// Single-item authorized create: the existing one-issue path unchanged.
+	// The whole-scope constraint was already enforced at the pre-exposure
+	// boundary above.
 	item := scope.Items[0]
-	if actions.pendingScope != nil {
-		sub := &dialog.ProposalScope{Items: []dialog.Proposal{item}}
-		ok, err := m.guardScopeWrite(ctx, text, sub, actions.pendingScope, actions.authorized, result)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return nil
-		}
-	}
 	if item.Decision == dialog.ProposalDecisionReuse {
 		if _, err := validateDuplicates(items, []string{item.Reuse}); err != nil {
 			return err

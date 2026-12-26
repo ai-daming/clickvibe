@@ -1043,3 +1043,225 @@ esac
 		t.Fatalf("a legacy preview must not be wrapped as a scope: %+v", resp.ProposalScope)
 	}
 }
+
+// F1: a cv_ready group refusal at an incapable entry is terminal: the
+// "valid" single-item submission the model attempts afterwards is refused,
+// the round output is the truthful group refusal, and nothing is written.
+func TestReadyGroupRefusalBlocksLaterSingleItem(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	script, dir := issueTestRecordedToolScript(t, []issueTestTool{
+		{name: "cv_ready", args: scopeItemArgs(scopeWorkbenchItem("", ""), scopeOpsItem(""))},
+		{name: "cv_draft", args: issueTestDraftJSON},
+	}, "那就先提交工作台。")
+	h := issueTestHandler(t, srv, script)
+	q := dialog.Request{
+		Scope: "scope-ready-block", Project: "demo", NextVersion: 1,
+		Messages: []dialog.Message{{ID: "m-ready-block", Role: "user", Text: "收敛一下，不行就先预览工作台"}},
+	}
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if !strings.Contains(recordedJSON(t, dir, "1.json"), "不支持整组提案") {
+		t.Fatalf("the cv_ready group refusal is missing: %s", recordedJSON(t, dir, "1.json"))
+	}
+	if !strings.Contains(recordedJSON(t, dir, "2.json"), "不能改为只提交") {
+		t.Fatalf("the later single-item call must be refused too: %s", recordedJSON(t, dir, "2.json"))
+	}
+	if resp.Draft != nil || resp.ProposalScope != nil || resp.Ready {
+		t.Fatalf("the refused group must be terminal for the round output: %+v", resp)
+	}
+	if !strings.Contains(resp.Question, "不支持整组提案") || !strings.Contains(resp.Question, "没有创建任何工单") {
+		t.Fatalf("the round must end with the truthful group refusal: %+v", resp)
+	}
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("blocked turn must not write: %+v", creates)
+	}
+}
+
+// F1: a single submission accepted earlier in the turn does not survive a
+// later incapable-entry group refusal: the refusal is terminal across the
+// round output, so the accepted single can never be written either.
+func TestAcceptedSingleDoesNotSurviveGroupRefusal(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	script, dir := issueTestRecordedToolScript(t, []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_draft", args: issueTestDraftJSON},
+		{name: "cv_create_issue", args: scopeItemArgs(scopeWorkbenchItem("", ""), scopeOpsItem(""))},
+	}, "工作台已收到，运维区也一起提一下。")
+	h := issueTestHandler(t, srv, script)
+	q := dialog.Request{
+		Scope: "scope-single-then-group", Project: "demo", NextVersion: 1,
+		Messages: []dialog.Message{{ID: "m-single-group", Role: "user", Text: "先预览工作台，然后把两区一起建了"}},
+	}
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if !strings.Contains(recordedJSON(t, dir, "3.json"), "不支持整组提案") {
+		t.Fatalf("the group refusal is missing: %s", recordedJSON(t, dir, "3.json"))
+	}
+	if resp.Draft != nil || resp.ProposalScope != nil {
+		t.Fatalf("the earlier accepted single must not survive the refusal: %+v", resp)
+	}
+	if !strings.Contains(resp.Question, "不支持整组提案") {
+		t.Fatalf("the round must end with the truthful group refusal: %+v", resp)
+	}
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("blocked turn must not write: %+v", creates)
+	}
+}
+
+// F1: after an incapable-entry group refusal, a cv_use_draft confirm request
+// on the legacy pending draft is never executed: the refusal is terminal.
+func TestGroupRefusalBlocksUseDraftRequest(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	script, dir := issueTestRecordedToolScript(t, []issueTestTool{
+		{name: "cv_create_issue", args: scopeItemArgs(scopeWorkbenchItem("", ""), scopeOpsItem(""))},
+		{name: "cv_use_draft", args: `{}`},
+	}, "那就把旧草稿建了吧。")
+	h := issueTestHandler(t, srv, script)
+	q := dialog.Request{
+		Scope: "scope-group-usedraft", Project: "demo", NextVersion: 1,
+		Messages: []dialog.Message{{ID: "m-group-usedraft", Role: "user", Text: "两区一起建，不行就按旧草稿建"}},
+	}
+	q.Pending = &dialog.Draft{Version: 1, RequestID: "pending-req", Title: "旧草稿", Body: "旧正文"}
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if !strings.Contains(recordedJSON(t, dir, "1.json"), "不支持整组提案") {
+		t.Fatalf("the group refusal is missing: %s", recordedJSON(t, dir, "1.json"))
+	}
+	if resp.Draft != nil || resp.Reuse != "" {
+		t.Fatalf("the pending draft request must not survive the refusal: %+v", resp)
+	}
+	if !strings.Contains(resp.Question, "不支持整组提案") {
+		t.Fatalf("the round must end with the truthful group refusal: %+v", resp)
+	}
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("blocked turn must not write: %+v", creates)
+	}
+}
+
+// F2: with a capable channel and a carried group, a cv_draft single item can
+// no longer materialize as a versioned standalone preview: the whole-scope
+// guard runs at the pre-exposure boundary, the refusal preserves the prior
+// group as version-0 context, and nothing confirmable escapes.
+func TestCarriedGroupSingleItemDraftRefusedBeforePreview(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	script, _ := issueTestRecordedToolScript(t, []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_draft", args: scopeItemArgs(scopeWorkbenchItem("", ""))},
+	}, "这是工作台那一项的预览。")
+	h := issueTestHandler(t, srv, script)
+	scope := dialog.ProposalScope{Version: 1, Items: []dialog.Proposal{jsonItem(t, scopeWorkbenchItem("", "")), jsonItem(t, scopeOpsItem(""))}}
+	q := startRequest("scope-capable-draft-single")
+	q.ProposalScope = &scope
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if resp.Draft != nil {
+		t.Fatalf("no single item may escape as a confirmable draft: %+v", resp.Draft)
+	}
+	if resp.ProposalScope == nil || len(resp.ProposalScope.Items) != 2 || resp.ProposalScope.Version != 0 {
+		t.Fatalf("the carried group must survive as version-0 context, got %+v", resp.ProposalScope)
+	}
+	if !strings.Contains(resp.Question, "完整范围已原样保留") {
+		t.Fatalf("refusal must state the preserved scope: %+v", resp)
+	}
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("refusal must not write: %+v", creates)
+	}
+}
+
+// F2: a capable cv_create_issue single item with an undecided duplicate can
+// no longer reach the clarification preview while a group is carried: the
+// guard runs before the duplicate clarification is materialized.
+func TestCarriedGroupUndecidedDuplicateRefusedBeforeClarification(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	backend.setItems("demo", issueTestItem("100", "工作台小改", "已有的工作台改动"))
+	item := scopeWorkbenchItem(`{"id":"100","title":"工作台小改"}`, "")
+	script, _ := issueTestRecordedToolScript(t, []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_create_issue", args: scopeItemArgs(item)},
+	}, "请逐项决定重复处理。")
+	h := issueTestHandler(t, srv, script)
+	scope := dialog.ProposalScope{Version: 1, Items: []dialog.Proposal{jsonItem(t, scopeWorkbenchItem("", "")), jsonItem(t, scopeOpsItem(""))}}
+	q := startRequest("scope-capable-dup-single")
+	q.ProposalScope = &scope
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if resp.Draft != nil {
+		t.Fatalf("the duplicate clarification must not materialize a confirmable draft: %+v", resp.Draft)
+	}
+	if resp.ProposalScope == nil || len(resp.ProposalScope.Items) != 2 || resp.ProposalScope.Version != 0 {
+		t.Fatalf("the carried group must survive as version-0 context, got %+v", resp.ProposalScope)
+	}
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("refusal must not write: %+v", creates)
+	}
+}
+
+// F2: a capable cv_ready single item cannot replace a carried group with
+// single-item context: after the verifier denies the narrowing, the refusal
+// preserves the prior group and no Start entry is shown on top of it.
+func TestCarriedGroupReadySingleItemPreservesGroup(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	var b strings.Builder
+	b.WriteString(`prompt=$(cat)
+case "$prompt" in
+  *"Determine only whether"*) printf '%s' '没有明确要求。' ;;
+  *)
+`)
+	for i, c := range []issueTestTool{
+		{name: "cv_ready", args: scopeItemArgs(scopeWorkbenchItem("", ""))},
+	} {
+		p := issueTestRPC(t, i+1, c.name, c.args)
+		b.WriteString("    curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data " + issueTestShellQuote(p) + " \"$CLICKVIBE_MCP\" >/dev/null || exit 23\n")
+	}
+	b.WriteString(`    printf '%s' '就先收敛工作台吧。'
+esac
+`)
+	script := issueTestWriteScript(t, "model.sh", b.String())
+	h := issueTestHandler(t, srv, script)
+	scope := dialog.ProposalScope{Version: 1, Items: []dialog.Proposal{jsonItem(t, scopeWorkbenchItem("", "")), jsonItem(t, scopeOpsItem(""))}}
+	q := capableRequest("scope-capable-ready-single",
+		dialog.Message{ID: "m-ready-single", Role: "user", Text: "先只收敛工作台这一项"})
+	q.ProposalScope = &scope
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if resp.Ready {
+		t.Fatalf("a denied narrowing must not keep a Start entry: %+v", resp)
+	}
+	if resp.ProposalScope == nil || len(resp.ProposalScope.Items) != 2 || resp.ProposalScope.Version != 0 {
+		t.Fatalf("the carried group must survive as version-0 context, got %+v", resp.ProposalScope)
+	}
+	if !strings.Contains(resp.Question, "完整范围已原样保留") {
+		t.Fatalf("refusal must state the preserved scope: %+v", resp)
+	}
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("refusal must not write: %+v", creates)
+	}
+}
+
+// F3: the one scope comparison is order-independent bijective matching: a
+// full carry succeeds irrespective of item order, colliding titles can
+// never let one item cover two, and a click cannot authorize an expanded
+// item set.
+func TestScopeDeltaOrderIndependentBijective(t *testing.T) {
+	wb := dialog.Proposal{LocalID: "wb", Title: "工作台", Body: "A"}
+	ops := dialog.Proposal{LocalID: "ops", Title: "运维区", Body: "B"}
+	prior := &dialog.ProposalScope{Version: 1, Items: []dialog.Proposal{wb, ops}}
+	// Full carry in swapped order: covered.
+	swapped := &dialog.ProposalScope{Items: []dialog.Proposal{ops, wb}}
+	if ok, err := (&modelRunner{}).scopeProceeds(t.Context(), "开工", swapped, prior, true); !ok || err != nil {
+		t.Fatalf("a whole resubmission must succeed irrespective of order: ok=%v err=%v", ok, err)
+	}
+	// Colliding titles: two prior items sharing a title, one submitted item
+	// with that title: dropped.
+	twin := dialog.Proposal{LocalID: "ops2", Title: "工作台", Body: "C"}
+	one := &dialog.ProposalScope{Items: []dialog.Proposal{wb}}
+	if ok, err := (&modelRunner{}).scopeProceeds(t.Context(), "开工", one, &dialog.ProposalScope{Items: []dialog.Proposal{wb, twin}}, true); ok || err != nil {
+		t.Fatalf("a colliding title must not cover two prior items: ok=%v err=%v", ok, err)
+	}
+	// Two prior items sharing a title, both resubmitted with their local IDs:
+	// covered.
+	both := &dialog.ProposalScope{Items: []dialog.Proposal{wb, twin}}
+	if ok, err := (&modelRunner{}).scopeProceeds(t.Context(), "开工", both, &dialog.ProposalScope{Items: []dialog.Proposal{wb, twin}}, true); !ok || err != nil {
+		t.Fatalf("an unambiguous full carry with colliding titles must proceed: ok=%v err=%v", ok, err)
+	}
+	// A click cannot authorize an expanded item set: prior plus an extra.
+	extra := dialog.Proposal{LocalID: "new", Title: "新内容", Body: "D"}
+	expanded := &dialog.ProposalScope{Items: []dialog.Proposal{wb, extra}}
+	if ok, err := (&modelRunner{}).scopeProceeds(t.Context(), "开工", expanded, &dialog.ProposalScope{Items: []dialog.Proposal{wb}}, true); ok || err != nil {
+		t.Fatalf("a click must not authorize an expanded item set: ok=%v err=%v", ok, err)
+	}
+}

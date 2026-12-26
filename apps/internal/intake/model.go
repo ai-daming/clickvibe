@@ -139,7 +139,7 @@ func (p *proposal) call(_ string, name string, args json.RawMessage) modeltools.
 			// refused here, no later single-item call this turn may capture a
 			// piece of it either.
 			p.blocked = true
-			return modeltools.Reply("", errors.New("当前渠道不支持整组提案：本次整组提交没有生效，也不能改为只提交其中一项或一张；请继续以文字讨论，或让提出人使用支持整组的入口"))
+			return modeltools.Reply("", errors.New(scopeChannelRefusal))
 		}
 		if len(scope.Items) == 1 && !p.capable {
 			// A single-item scope is equivalent to the legacy single draft:
@@ -202,19 +202,35 @@ func (p *proposal) markReadyScope(items []dialog.Proposal, capable bool) error {
 	if err := scope.Validate(); err != nil {
 		return err
 	}
-	if len(scope.Items) > 1 && !capable {
-		return errors.New("当前渠道不支持整组提案：请在回复中以文字继续讨论，本轮不能再提交单项或单张")
-	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if len(scope.Items) > 1 && !capable {
+		// The refusal and its blocked marker are recorded under the same lock
+		// as every other state check, so the refusal is terminal for anything
+		// this turn already accepted or requests afterwards.
 		p.blocked = true
+		return errors.New(scopeChannelRefusal)
+	}
+	if p.blocked {
+		return errors.New("本轮整组提案已被拒绝且没有生效：cv_ready 不能再标记收敛，请继续以文字讨论")
 	}
 	if p.draft.Title != "" || p.draft.Scope != nil {
 		return errors.New("本轮已提交草稿或建单内容，cv_ready 不能再携带范围")
 	}
 	p.ready = &scope
 	return nil
+}
+
+// roundRefusal returns the truthful group-specific refusal message when
+// this turn already refused a multi-item scope at an incapable entry, or ""
+// when the round may produce actionable output.
+func (p *proposal) roundRefusal() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.blocked {
+		return ""
+	}
+	return scopeChannelRefusal
 }
 
 // readyScope returns the scope attached to cv_ready this turn, if any.
@@ -274,6 +290,14 @@ func (m *modelRunner) discuss(ctx context.Context, prompt, text string, open fun
 	if err != nil {
 		m.decideLast("")
 		return modelOutput{}, err
+	}
+	// An incapable-entry group refusal is terminal for the whole round's
+	// actionable output: neither a submission accepted earlier this turn nor
+	// a cv_use_draft request recorded afterwards may survive it, and no
+	// Start entry is shown on top of a refused group.
+	if msg := capture.roundRefusal(); msg != "" {
+		m.decideLast("scope_refused")
+		return modelOutput{Question: msg}, nil
 	}
 	// Record the model's own discussion judgment before any independent
 	// authorization check adds its own call record.
@@ -429,17 +453,11 @@ Call cv_authorize_issue if the message explicitly asks to start now; otherwise r
 		}
 		tail.WriteString("These recorded per-item choices come from the model's submission, not from the user; do not treat them as user confirmation. An item with undecided similar issues has no confirmed choice: reuse requires the user's message to name it, and creating new despite the similar issue requires the message to accept that explicitly.\n")
 		if prior != nil {
+			matched, extra := scopeDelta(scope, prior)
 			var dropped []string
-			for _, it := range prior.Items {
-				found := false
-				for _, cur := range scope.Items {
-					if cur.LocalID == it.LocalID || cur.Title == it.Title {
-						found = true
-						break
-					}
-				}
-				if !found {
-					dropped = append(dropped, it.LocalID+": "+it.Title)
+			for i, mi := range matched {
+				if mi < 0 {
+					dropped = append(dropped, prior.Items[i].LocalID+": "+prior.Items[i].Title)
 				}
 			}
 			if len(dropped) > 0 {
@@ -449,9 +467,21 @@ Call cv_authorize_issue if the message explicitly asks to start now; otherwise r
 					tail.WriteString("- " + t + "\n")
 				}
 			}
+			var added []string
+			for j, e := range extra {
+				if e {
+					added = append(added, scope.Items[j].LocalID+": "+scope.Items[j].Title)
+				}
+			}
+			if len(added) > 0 {
+				tail.WriteString("This submission also contains items outside the earlier agreed scope:\n")
+				for _, t := range added {
+					tail.WriteString("- " + t + "\n")
+				}
+			}
 		}
 		tail.WriteString("--- End of system-provided scope data ---\n")
-		tail.WriteString("Grant only if the user's message explicitly starts this exact scope; starting different or unspecified work, or silently dropping items from the earlier agreed scope without an explicit narrowing, does not count.\n")
+		tail.WriteString("Grant only if the user's message explicitly starts this exact scope; starting different or unspecified work, or silently dropping items from or adding items beyond the earlier agreed scope without an explicit narrowing, does not count.\n")
 	}
 	tail.WriteString("\nUser message (only the text between the markers is the user's words):\n<<<USER\n")
 	tool := modeltools.Definition{Name: "cv_authorize_issue", Description: "Confirm that the user's current message explicitly asks to start work or create the issue now.", Schema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)}
