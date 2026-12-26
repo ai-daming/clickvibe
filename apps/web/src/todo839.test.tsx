@@ -10,6 +10,7 @@ import {
   todoSummary,
   todoTotal,
 } from './components/todoModel'
+import { resetPendingWritesForTest } from './components/intakeOperation'
 import { jsonResponse, makeConv, makeItem } from './test/helpers'
 
 // Issue #839 · V4 场景 01「待我处理」: sidebar count and todo page share one
@@ -24,6 +25,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
   localStorage.clear()
+  resetPendingWritesForTest()
 })
 
 function proposalOf(patch: Partial<Proposal> = {}): Proposal {
@@ -279,7 +281,7 @@ describe('#839 待我处理 page and sidebar', () => {
 
     await user.click(await screen.findByTestId('todo-row-demo-42'))
     expect(await screen.findByRole('heading', { name: '#42 外部工单' })).toBeVisible()
-    expect(await screen.findByLabelText('开发对话输入框')).toBeVisible()
+    expect(await screen.findByLabelText('需求讨论输入框')).toBeVisible()
     expect(calls).toContain('/api/issues/discussion?project=demo&issue=42')
     expect(calls.filter((path) => path.startsWith('/api/conversations/'))).toEqual([])
   })
@@ -502,7 +504,7 @@ describe('#839 待我处理 page and sidebar', () => {
 
     await user.click(await screen.findByTestId('todo-row-demo-42'))
     expect(await screen.findByRole('heading', { name: '#42 关联工单' })).toBeVisible()
-    expect(await screen.findByLabelText('开发对话输入框')).toBeVisible()
+    expect(await screen.findByLabelText('需求讨论输入框')).toBeVisible()
     expect(calls).toContain('/api/conversations/c42')
     expect(calls).toContain('/api/issues/discussion?project=demo&issue=42')
 
@@ -551,7 +553,7 @@ describe('#839 待我处理 page and sidebar', () => {
     await clickTodoNav(user)
     await user.click(await screen.findByTestId('todo-row-demo-42'))
 
-    const input = await screen.findByLabelText('开发对话输入框')
+    const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '使用预发环境')
     await user.click(screen.getByRole('button', { name: '发送' }))
     await waitFor(() => expect(actions).toHaveLength(1))

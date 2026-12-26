@@ -107,7 +107,7 @@ it('routes the same number from workload and queue by project and restores the p
   await user.selectOptions(screen.getByLabelText('系统项目筛选'), 'beta')
   expect(screen.queryByRole('article', { name: 'alpha' })).not.toBeInTheDocument()
   await user.click(screen.getByRole('button', { name: 'beta · #42 · B 的任务' }))
-  expect(await screen.findByLabelText('开发对话输入框')).toBeInTheDocument()
+  expect(await screen.findByLabelText('需求讨论输入框')).toBeInTheDocument()
   expect(screen.getByTestId('workspace-project-name')).toHaveTextContent('beta')
   expect(within(screen.getByTestId('workspace')).getByText('#42 beta 的工作台工单')).toBeInTheDocument()
 
@@ -118,7 +118,7 @@ it('routes the same number from workload and queue by project and restores the p
   await user.selectOptions(restoredFilter, 'alpha')
   await user.click(screen.getByRole('tab', { name: '项目工作台' }))
   expect(screen.getByTestId('workspace-project-name')).toHaveTextContent('beta')
-  await user.type(screen.getByLabelText('开发对话输入框'), '发给 beta 的工单')
+  await user.type(screen.getByLabelText('需求讨论输入框'), '发给 beta 的工单')
   await user.click(screen.getByRole('button', { name: '发送' }))
   await waitFor(() => expect(sends).toEqual([expect.objectContaining({
     project: 'beta', issue: '42', text: '发给 beta 的工单',
@@ -127,7 +127,7 @@ it('routes the same number from workload and queue by project and restores the p
   await user.click(screen.getByRole('tab', { name: '系统中心' }))
   expect(await screen.findByLabelText('系统项目筛选')).toHaveValue('alpha')
   await user.click(await screen.findByRole('button', { name: '打开工单 alpha #42' }))
-  expect(await screen.findByLabelText('开发对话输入框')).toBeInTheDocument()
+  expect(await screen.findByLabelText('需求讨论输入框')).toBeInTheDocument()
   expect(screen.getByTestId('workspace-project-name')).toHaveTextContent('alpha')
   expect(within(screen.getByTestId('workspace')).getByText('#42 alpha 的工作台工单')).toBeInTheDocument()
   expect(discussions).toContain('/api/issues/discussion?project=alpha&issue=42')

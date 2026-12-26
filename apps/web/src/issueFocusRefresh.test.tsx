@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event'
 import { useCallback, useState } from 'react'
 import Workspace from './components/Workspace'
 import type { FocusIssue } from './components/ops/contracts'
+import { resetPendingWritesForTest } from './components/intakeOperation'
 import { jsonResponse, makeItem, projectsResponse } from './test/helpers'
 
 // Regression test for the round-12 review finding: the ops jump into a
@@ -19,6 +20,7 @@ import { jsonResponse, makeItem, projectsResponse } from './test/helpers'
 afterEach(() => {
   vi.unstubAllGlobals()
   localStorage.clear()
+  resetPendingWritesForTest()
 })
 
 function AppLike({ initial }: { initial: FocusIssue }) {
@@ -56,7 +58,7 @@ describe('issueTarget refresh after focus consumed', () => {
       }),
     )
     render(<AppLike initial={{ project: 'demo', issue: '99', nonce: 1 }} />)
-    await user.type(await screen.findByLabelText('开发对话输入框'), '请补充验收标准')
+    await user.type(await screen.findByLabelText('需求讨论输入框'), '请补充验收标准')
     const before = discussionCalls.length
     await user.click(screen.getByRole('button', { name: '发送' }))
 

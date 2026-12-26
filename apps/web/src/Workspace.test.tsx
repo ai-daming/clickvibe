@@ -4,12 +4,14 @@ import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
 import ConversationList from './components/ConversationList'
 import Workspace from './components/Workspace'
+import { resetPendingWritesForTest } from './components/intakeOperation'
 import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { ConvView, Item, Message } from './api/types'
 
 afterEach(() => {
   vi.unstubAllGlobals()
   localStorage.clear()
+  resetPendingWritesForTest()
 })
 
 describe('ConversationList', () => {
@@ -115,11 +117,11 @@ describe('Workspace: stale response guard', () => {
     const user = userEvent.setup()
     render(<Workspace />)
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
-    await screen.findByLabelText('开发对话输入框')
+    await screen.findByLabelText('需求讨论输入框')
     await user.click(screen.getByRole('button', { name: '更多操作' }))
     await user.click(screen.getByRole('menuitem', { name: '取消工单' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('内部错误')
-    expect(screen.getByLabelText('开发对话输入框')).toBeInTheDocument()
+    expect(screen.getByLabelText('需求讨论输入框')).toBeInTheDocument()
     confirmSpy.mockRestore()
   })
 
@@ -240,24 +242,21 @@ it('opens a new discussion only after reading its snapshot and retries the read 
   fireEvent.click(screen.getByRole('button', { name: /开始讨论/ }))
   await waitFor(() => expect(read).toHaveBeenCalledTimes(1))
   expect(screen.queryByLabelText('需求讨论输入框')).not.toBeInTheDocument()
-  expect(screen.queryByLabelText('开发对话输入框')).not.toBeInTheDocument()
   expect(screen.getByText('正在打开会话…')).toBeVisible()
 
   await act(async () => finishFirstRead(jsonResponse({}, 503)))
   expect(await screen.findByRole('alert')).toHaveTextContent('读取 demo 的会话失败：服务暂时不可用')
   expect(screen.queryByLabelText('需求讨论输入框')).not.toBeInTheDocument()
-  expect(screen.queryByLabelText('开发对话输入框')).not.toBeInTheDocument()
   fireEvent.click(screen.getByRole('button', { name: '重试读取' }))
 
-  const input = await screen.findByLabelText('开发对话输入框')
-  expect(screen.queryByLabelText('需求讨论输入框')).not.toBeInTheDocument()
+  const input = await screen.findByLabelText('需求讨论输入框')
   fireEvent.change(input, { target: { value: '后续草稿' } })
   const file = new File(['png'], 'follow-up.png', { type: 'image/png' })
   fireEvent.paste(input, { clipboardData: { files: [file], items: [] } })
   const recent = within(screen.getByRole('complementary', { name: '会话列表' }))
   fireEvent.click(recent.getByRole('button', { name: /#42 登录页记住我/ }))
   expect(await screen.findByRole('alert')).toHaveTextContent('服务暂时不可用')
-  expect(screen.getByLabelText('开发对话输入框')).toBe(input)
+  expect(screen.getByLabelText('需求讨论输入框')).toBe(input)
   expect(input).toHaveValue('后续草稿')
   expect(screen.getByText(/follow-up\.png/)).toBeInTheDocument()
   expect(read).toHaveBeenCalledTimes(3)
@@ -327,7 +326,7 @@ it('shows a recovered issue binding in Workspace while an older conversation lis
   await user.click(screen.getByRole('button', { name: '确认新建' }))
   await user.click(await screen.findByRole('button', { name: '核对原操作' }))
 
-  expect(await screen.findByLabelText('开发对话输入框')).toBeVisible()
+  expect(await screen.findByLabelText('需求讨论输入框')).toBeVisible()
   expect(side().getByRole('button', { name: /#88/ })).toHaveAttribute('aria-current', 'true')
   expect(read).toHaveBeenCalledTimes(3)
   await user.click(side().getByRole('button', { name: '全部会话' }))
@@ -467,13 +466,14 @@ describe('Workspace private operation recovery', () => {
     await send()
     expect(await chat().findByRole('alert')).toHaveTextContent('结果未确认')
     await user.click(chat().getByRole('button', { name: '核对原操作' }))
-    const edit = await chat().findByRole('button', { name: '已核对，继续编辑' })
+    // The refreshed snapshot proves the connector journaled the message:
+    // the unsent copy settles without replaying and the composer is freed.
+    expect(await chat().findByText('原消息已记录在原会话历史中，未重复发送。')).toBeVisible()
     expect(chat().getByText(message, { selector: 'p' })).toBeVisible()
     expect(chat().getByRole('link', { name: '下载 spec.txt' })).toHaveAttribute('href', ref + '?download=1')
-    await user.click(edit)
     expect(input).toBeEnabled()
-    expect(input).toHaveValue(message)
-    expect(chat().getByRole('button', { name: '移除 spec.txt' })).toBeEnabled()
+    expect(input).toHaveValue('')
+    expect(chat().queryByRole('button', { name: '移除 spec.txt' })).not.toBeInTheDocument()
     expect(read).toHaveBeenCalledTimes(2)
     expect(post).toHaveBeenCalledTimes(1)
   })
@@ -495,10 +495,13 @@ describe('Workspace private operation recovery', () => {
     await select()
     expect(read).toHaveBeenCalledTimes(2)
     await user.click(chat().getByRole('button', { name: '核对原操作' }))
-    const edit = await chat().findByRole('button', { name: '已核对，继续编辑' })
+    expect(await chat().findByText('核对读取的已保存文字', { selector: 'p' })).toBeVisible()
+    expect(await chat().findByText('原消息已记录在原会话历史中，未重复发送。')).toBeVisible()
     await act(async () => finishRefresh(jsonResponse(read.mock.calls[0][0])))
+    // The stale older refresh lands after the verified snapshot: neither the
+    // journaled message nor the settled state may regress.
     expect(chat().getByText('核对读取的已保存文字', { selector: 'p' })).toBeVisible()
-    await user.click(edit)
+    expect(chat().getByText('原消息已记录在原会话历史中，未重复发送。')).toBeVisible()
     expect(input).toBeEnabled()
     expect(read).toHaveBeenCalledTimes(3)
     expect(post).toHaveBeenCalledTimes(1)
@@ -566,24 +569,51 @@ describe('Workspace private operation recovery', () => {
     if (state === 'rejected') expect(await chat().findByRole('status')).toHaveTextContent('失败')
     if (state === 'check binding') await user.click(chat().getByRole('button', { name: '核对原操作' }))
     else await select()
-    const issueInput = await screen.findByRole('textbox', { name: '开发对话输入框' })
-    expect(issueInput).toHaveValue('')
-    const issueFile = new File(['issue'], 'issue.txt')
-    fill(issueInput, '开发对话独立草稿', issueFile)
+    const issueInput = await screen.findByRole('textbox', { name: '需求讨论输入框' })
+    // #953: one composer per conversation. The pending private write keeps
+    // its unsent draft across the binding (recovery, not loss) and never
+    // reports a false failure in the bound view.
+    expect(issueInput).toHaveValue('私有讨论材料正文')
+    // A definite rejection released the pending write at once: only the
+    // composer draft remains. An unresolved write stays scoped to this
+    // conversation — its own recovery controls, locked attachment — and
+    // never reports an issue-directed failure in the bound view.
+    if (state === 'rejected') {
+      expect(chat().getByRole('button', { name: '移除 private.txt' })).toBeEnabled()
+      expect(screen.getByRole('button', { name: '发送' })).toBeEnabled()
+    } else if (state === 'check binding') {
+      expect(await chat().findByText(/无法确认本次消息和材料是否送达/)).toBeVisible()
+      expect(chat().getByRole('button', { name: '移除 private.txt' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
+    } else if (state === 'unknown') {
+      expect(chat().getByRole('button', { name: '移除 private.txt' })).toBeDisabled()
+      expect(chat().getByRole('alert')).toHaveTextContent('结果未确认')
+      expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
+    } else {
+      // Late receipt/failure: the first POST is still in flight, so the
+      // composer only shows the busy state until the turn resolves.
+      expect(chat().getByRole('button', { name: '移除 private.txt' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: '发送中…' })).toBeDisabled()
+    }
+    expect(post).toHaveBeenCalledTimes(1)
     if (state === 'late receipt') await act(async () => receipt(jsonResponse({ conversation_id: id })))
     if (state === 'late failure') await act(async () => receipt(jsonResponse({}, 499)))
-    expect(issueInput).toHaveValue('开发对话独立草稿')
-    expect(chat().getByRole('button', { name: '移除 issue.txt' })).toBeEnabled()
-    expect(chat().queryByRole('button', { name: '移除 private.txt' })).not.toBeInTheDocument()
-    expect(chat().queryByRole('alert')).not.toBeInTheDocument()
-    expect(post).toHaveBeenCalledTimes(1)
-    await send()
-    expect(post).toHaveBeenCalledTimes(2)
-    const [privateBody, issueBody] = post.mock.calls.map(([body]) => body as FormData)
+    // A late confirmed receipt settles the talk: the draft clears because
+    // the message is in the conversation history. A late 499 keeps the
+    // unresolved pending and its draft recoverable.
+    if (state === 'late receipt') {
+      expect(await screen.findByLabelText('需求讨论输入框')).toHaveValue('')
+    } else if (state === 'late failure') {
+      expect(await chat().findByRole('alert')).toHaveTextContent('结果未确认')
+      expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('私有讨论材料正文')
+    } else {
+      expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('私有讨论材料正文')
+    }
+    const privateBody = post.mock.calls[0][0] as FormData
     expect(privateBody.getAll('files')).toEqual([privateFile])
-    expect(issueBody.getAll('files')).toEqual([issueFile])
+    // #953: the main composer always talks on its conversation; the private
+    // pending write never turns into an issue write.
     expect(JSON.parse(String(privateBody.get('payload')))).toMatchObject({ conversation_id: id, text: '私有讨论材料正文' })
-    expect(JSON.parse(String(issueBody.get('payload')))).toMatchObject({ issue: '42', text: '开发对话独立草稿' })
   })
 })
 
@@ -653,7 +683,7 @@ describe('Workspace issue details', () => {
       return <Workspace focusIssue={focus} onFocusConsumed={() => setFocus(null)} />
     }
     render(<Desk />)
-    await screen.findByLabelText('开发对话输入框')
+    await screen.findByLabelText('需求讨论输入框')
     const toggle = screen.getByRole('button', { name: '进展与详情面板' })
     fireEvent.click(toggle)
     const dialog = screen.getByRole('dialog', { name: '进展与详情' })
@@ -686,7 +716,7 @@ describe('Workspace issue details', () => {
     setup()
     vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() })))
     render(<Workspace focusIssue={focusIssue} />)
-    const input = await screen.findByLabelText('开发对话输入框')
+    const input = await screen.findByLabelText('需求讨论输入框')
     fireEvent.change(input, { target: { value: '待续写的内容' } })
     const toggle = screen.getByRole('button', { name: '进展与详情面板' })
     fireEvent.click(toggle)
@@ -696,7 +726,7 @@ describe('Workspace issue details', () => {
     fireEvent.keyDown(document, { key: 'Escape' })
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
     expect(toggle).toHaveFocus()
-    expect(screen.getByLabelText('开发对话输入框')).toBe(input)
+    expect(screen.getByLabelText('需求讨论输入框')).toBe(input)
     expect(input).toHaveValue('待续写的内容')
   })
 

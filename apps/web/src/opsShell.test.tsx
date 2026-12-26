@@ -145,7 +145,7 @@ describe('Workspace focus entry point', () => {
     render(<Workspace focusIssue={focus('99')} onFocusConsumed={onConsumed} />)
 
     expect(await screen.findByText('Lead 提问：是否兼容旧接口？')).toBeInTheDocument()
-    expect(screen.getByLabelText('开发对话输入框')).toBeInTheDocument()
+    expect(screen.getByLabelText('需求讨论输入框')).toBeInTheDocument()
     expect(screen.getByTestId('canvas-issue')).toBeInTheDocument()
     expect(screen.queryByLabelText('需求描述')).not.toBeInTheDocument()
     expect(fetchMock).toHaveBeenCalledWith(
@@ -183,7 +183,7 @@ describe('Workspace focus entry point', () => {
       }),
     )
     render(<Workspace focusIssue={focus('99')} />)
-    await user.type(await screen.findByLabelText('开发对话输入框'), '请补充验收标准')
+    await user.type(await screen.findByLabelText('需求讨论输入框'), '请补充验收标准')
     await user.click(screen.getByRole('button', { name: '发送' }))
 
     expect(await screen.findByText('请补充验收标准')).toBeInTheDocument()

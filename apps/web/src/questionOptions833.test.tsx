@@ -3,6 +3,7 @@ import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ChatPane from './components/ChatPane'
 import Workspace from './components/Workspace'
+import { resetPendingWritesForTest } from './components/intakeOperation'
 import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { ConvView, Item, Message } from './api/types'
 
@@ -15,6 +16,7 @@ import type { ConvView, Item, Message } from './api/types'
 afterEach(() => {
   vi.unstubAllGlobals()
   localStorage.clear()
+  resetPendingWritesForTest()
 })
 
 function renderChat(conv: ConvView, item: Item | undefined, issueMessages?: Message[]) {
@@ -98,7 +100,7 @@ describe('#833 question options in issue discussion', () => {
     const user = userEvent.setup()
     const { onRefresh } = renderChat(conv, item, [lead('请选择', 'q1', ['方案 A', option])])
 
-    const input = screen.getByLabelText('开发对话输入框')
+    const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '尚未发送的手写草稿')
     await user.upload(screen.getByLabelText('选择要上传的文件'), new File(['png'], 'draft.png', { type: 'image/png' }))
     expect(screen.getByText(/draft\.png/)).toBeInTheDocument()
@@ -143,7 +145,7 @@ describe('#833 question options in issue discussion', () => {
     const user = userEvent.setup()
     renderChat(conv, item, [lead('请选择', 'q1', ['方案 A', '方案 B'])])
 
-    const input = screen.getByLabelText('开发对话输入框')
+    const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '我的手写草稿')
     await user.upload(screen.getByLabelText('选择要上传的文件'), new File(['png'], 'keep.png', { type: 'image/png' }))
 
@@ -292,7 +294,7 @@ describe('#833 question options in issue discussion', () => {
     )
     const user = userEvent.setup()
     renderChat(conv, item, [lead('请自由回答', 'q9', ['仅供选项'])])
-    await user.type(screen.getByLabelText('开发对话输入框'), '我手写回答')
+    await user.type(screen.getByLabelText('需求讨论输入框'), '我手写回答')
     await user.click(screen.getByRole('button', { name: '发送' }))
     await waitFor(() => expect(writes).toHaveLength(1))
     expect(writes[0]).toMatchObject({
@@ -343,7 +345,7 @@ describe('#833 workspace discussion integration', () => {
     expect(await screen.findByRole('button', { name: '新答案' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '旧答案' })).not.toBeInTheDocument()
 
-    const input = screen.getByLabelText('开发对话输入框')
+    const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '保留的草稿文字')
     await user.upload(screen.getByLabelText('选择要上传的文件'), new File(['png'], 'keep-draft.png', { type: 'image/png' }))
     await user.click(screen.getByRole('button', { name: '新答案' }))
