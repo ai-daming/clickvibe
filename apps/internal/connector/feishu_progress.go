@@ -202,7 +202,14 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	// Not locally guaranteed: a start display that yields is replaced by the
 	// topic fallback notice (a different message), and each write's own
 	// outcome — confirmed, failed or unknown — is reported via the audit
-	// attempt as it lands.
+	// attempt as it lands. The boundary between the local return and the
+	// remote application: this code can only prove a total dispatch order —
+	// no same-card write is sent before the previous bounded write returned
+	// — so under the provider's arrival-order semantics even a display that
+	// applied late (unknown outcome) precedes the progress write dispatched
+	// strictly after it. What a provider does with requests after they
+	// arrived is not locally verifiable; the audit attempts keep each
+	// write's outcome for fact-based reconciliation instead.
 	if hold != nil {
 		timer := time.NewTimer(fsProgressHoldWait)
 		select {
@@ -301,6 +308,12 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	}
 	h.finishAttempt(att, f)
 	h.markProgress(cid, issue, s, now, false)
+	// #954: a confirmed same-card PATCH is itself evidence that this exact
+	// message still carries the issue's card — re-bind a still pre-issue
+	// start ref (yielded display, restart recovery, lost display confirm)
+	// so quoting never keeps the stale pre-issue locator. A failed or
+	// unknown PATCH above records nothing.
+	h.bindStartCardFSRef(cid, project, issue, cardID)
 }
 
 // markProgress records one attempt's outcome on the conversation. progLast

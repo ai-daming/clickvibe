@@ -489,12 +489,14 @@ func TestStartDisplayYieldsToOvertookProgress954(t *testing.T) {
 }
 
 // TestNoCompensationWriteNewestProgressLast954 pins the removal of the
-// independent compensation write: multiple ticks delivered while the start
-// display holds the card's write right all wait behind it (each hold-wait
-// expiry sees the right held and waits for the hold to close), then dispatch
-// strictly after the display PATCH returns, in delivery order — and no
-// extra restore/compensation write exists. The last write of the whole
-// interleaving therefore carries the newest progress stage by construction.
+// independent compensation write: a tick delivered while the start display
+// holds the card's write right waits behind it (its hold-wait expiry sees
+// the right held and waits for the hold to close — closed only by the
+// production callback once its own PATCH has returned, never by the test),
+// then dispatches strictly after the display PATCH returns, and only the
+// FIRST tick's own confirmed return releases the SECOND tick for delivery.
+// The last write of the whole interleaving therefore carries the newest
+// progress stage by construction.
 func TestNoCompensationWriteNewestProgressLast954(t *testing.T) {
 	old := fsProgressHoldWait
 	fsProgressHoldWait = 150 * time.Millisecond
@@ -505,15 +507,6 @@ func TestNoCompensationWriteNewestProgressLast954(t *testing.T) {
 	h.eng.cfg.setModel(t, startReadyScript("范围已经清楚了。"))
 	p, b := startCardFor954(t, h, fake, "om_root1", "m1", "修复登录超时")
 	h.eng.cfg.setModel(t, startCreateScript(startDraftBody))
-
-	h.eng.mu.Lock()
-	convID := ""
-	for _, c := range h.eng.st.st.Convs {
-		if c.Root == "om_root1" && c.Project == "demo" {
-			convID = c.ID
-		}
-	}
-	h.eng.mu.Unlock()
 
 	// Park the start display's PATCH response: it is dispatched but never
 	// settles yet.
@@ -552,11 +545,17 @@ func TestNoCompensationWriteNewestProgressLast954(t *testing.T) {
 	// The display response is released first: the callback settles the
 	// hold only after its PATCH has returned.
 	fake.releasePatches()
-	h.settleProgressHold(convID, "demo-1")
+	// The production callback settles the hold itself once its PATCH has
+	// returned; the test never calls settleProgressHold by hand.
 	pr1 := waitChan(t, fake.patches)
 	if pr1.root != p.msgID || !strings.Contains(pr1.cardRaw, "编码中") {
 		t.Fatalf("tick 1 must dispatch after the display returned: %+v", pr1)
 	}
+
+	// The second tick is delivered only after the first one has fully
+	// returned (its PATCH confirmed, its sink call complete): the registered
+	// progress entry stays strictly serial per issue.
+	waitDone(t, done1)
 
 	// Tick 2 (审查中) arrives after the hold closed: it proceeds directly,
 	// and its newer content is the last same-card write of the interleaving.
@@ -572,12 +571,11 @@ func TestNoCompensationWriteNewestProgressLast954(t *testing.T) {
 
 	// No compensation write exists: the newest dispatch (审查中) is the last
 	// write of the whole interleaving by construction.
-	for _, done := range []chan struct{}{done1, done2} {
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("a delivered progress tick never finished")
-		}
+	waitDone(t, done2)
+	// Final content check: the last write the provider saw carries the
+	// newest stage — the stale start display never remains the final content.
+	if !strings.Contains(pr2.cardRaw, "审查中") || strings.Contains(pr2.cardRaw, "已建单 #") {
+		t.Fatalf("the final write must be the newest progress, not the start display: %+v", pr2)
 	}
 	// The stale start display never remains the final content: the last
 	// write of the whole interleaving carries the newest progress stage.

@@ -203,6 +203,44 @@ func (h *feishuHub) recordCardFSRef(convID, project, issue, msgID, fact string) 
 	}
 }
 
+// bindStartCardFSRef re-binds the pre-issue「开始开发」card's ledger ref to
+// the confirmed created issue (#954). Evidence used — never the display
+// PATCH alone: the card itself was confirmed sent before the issue existed
+// (its send recorded a card ref with fact "start" and no issue), and the
+// engine's own claim (claimStartProgressLocked, persisted with the binding)
+// proves this exact message is the issue's progress slot. Only such an
+// exact, same-scope pre-issue ref is re-bound: the upsert keeps the precise
+// reference and the start fact in place, never touches another card's
+// attribution, and stays silent when no provable pre-issue ref exists (a
+// card whose ref was already re-bound, or one whose send was never
+// confirmed). A failed or unknown display PATCH never records anything
+// here — binding speaks about the confirmed pre-issue card, not about the
+// unconfirmed write. Best effort like every ledger write.
+func (h *feishuHub) bindStartCardFSRef(convID, project, issue, msgID string) {
+	h.eng.mu.Lock()
+	var job fsJob
+	pre := false
+	if c := h.eng.st.st.Convs[convID]; c != nil {
+		job = fsJob{AppID: c.Bot, Project: project, Chat: c.Chat, Root: c.Root,
+			User: c.User, Who: c.User, Kind: fsChatGrp}
+		for _, r := range h.eng.st.st.Refs {
+			if r.AppID == c.Bot && r.MsgID == msgID && r.Kind == fsRefCard &&
+				r.Issue == "" && r.Fact == "start" &&
+				r.Chat == c.Chat && r.Root == c.Root && r.Project == project {
+				pre = true
+				break
+			}
+		}
+	}
+	h.eng.mu.Unlock()
+	if !pre || job.Chat == "" {
+		return
+	}
+	if err := h.recordFSRef(fsCardRef(job, msgID, issue, "start")); err != nil {
+		h.logf("intake: feishu 开工卡片引用未重绑: %s", errMessage(err, h.secrets))
+	}
+}
+
 // saveActionCard records the just-echoed action-card message id on the
 // bound conversation under the sending issue's own slot, so a later Web
 // Console action folds exactly that issue's card (#954): a second issue's
@@ -1000,14 +1038,22 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 			// overwrite) a same-card progress write. No compensation write
 			// exists.
 			if !h.claimStartCardWrite(id, turn.Item.Issue.ID) {
+				// Yielded display: the persistent slot claim is the evidence,
+				// not a display PATCH (#954).
 				h.settleProgressHold(id, turn.Item.Issue.ID)
+				h.bindStartCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID)
 				h.cardNotice(b.Root, eventID, "已建单 #"+turn.Item.Issue.ID+"，开工展示让位于进展卡片："+
 					clipRunes(errMessage(err, h.secrets), 200)+" 进度将继续更新在本卡片。")
 				return
 			}
-			h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开工展示未完成",
+			if outcome := h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开工展示未完成",
 				body:  errMessage(err, h.secrets) + " 工单已创建且进度将继续更新在本卡片；请到工单页面核对接下来的进展。",
-				color: "orange"})
+				color: "orange"}); outcome == auditConfirmed {
+				// The confirmed known-issue display re-binds the pre-issue
+				// card ref to the real issue (#954); a failed or unknown
+				// PATCH records nothing here.
+				h.bindStartCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID)
+			}
 			h.settleProgressHold(id, turn.Item.Issue.ID)
 			return
 		}
@@ -1051,15 +1097,15 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 		// display, as before.
 		// If the hold budget expired while this display was still undelivered
 		// and progress claimed the card's write right, the display yields to
-			// that render: the start result is reported by the topic notice
-			// instead of a display write that could land on top of newer
-			// progress (#954). Otherwise the claim grants the write and the
-			// hold only closes after this PATCH returns.
-			if !h.claimStartCardWrite(id, turn.Item.Issue.ID) {
-				h.settleProgressHold(id, turn.Item.Issue.ID)
-				h.cardNotice(b.Root, eventID, "已建单 #"+turn.Item.Issue.ID+"，开始开发；开工展示让位于进展卡片，进度将继续更新在本卡片。")
-				return
-			}
+		// that render: the start result is reported by the topic notice
+		// instead of a display write that could land on top of newer
+		// progress (#954). Otherwise the claim grants the write and the
+		// hold only closes after this PATCH returns.
+		if !h.claimStartCardWrite(id, turn.Item.Issue.ID) {
+			h.settleProgressHold(id, turn.Item.Issue.ID)
+			h.cardNotice(b.Root, eventID, "已建单 #"+turn.Item.Issue.ID+"，开始开发；开工展示让位于进展卡片，进度将继续更新在本卡片。")
+			return
+		}
 		outcome := h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开始开发",
 			body: clipRunes(turn.Reply, 600), color: "green"})
 		if outcome == auditConfirmed {
