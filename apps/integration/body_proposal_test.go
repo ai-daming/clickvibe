@@ -17,7 +17,11 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/server"
 )
 
-func draftConsole(t *testing.T, desk *server.Server) http.Handler {
+// webDiscussion opts the Web channel into continued discussion (#952):
+// the workbench fixture needs the bound conversation's composer to keep
+// reaching the assistant after the issue binding; the plain proposal test
+// passes false and keeps the legacy view.
+func draftConsole(t *testing.T, desk *server.Server, webDiscussion bool) http.Handler {
 	t.Helper()
 	// A real requirement session backs the discussion: the model hands the
 	// draft to the user, and only the user's explicit confirmation creates
@@ -33,7 +37,7 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 echo 草稿已交给你确认。`, "draft", draftJSON}
 	discuss := httptest.NewServer(intake.Handler(intake.Config{DataDir: t.TempDir(), Server: mcp.URL, Model: model, ModelTimeout: 10}, token))
 	t.Cleanup(discuss.Close)
-	ui, err := connector.New(desk, connector.Config{Intake: connector.Endpoint{URL: discuss.URL, Timeout: 20}, Token: token, Registry: registry})
+	ui, err := connector.New(desk, connector.Config{Intake: connector.Endpoint{URL: discuss.URL, Timeout: 20}, Token: token, Registry: registry, WebDiscussion: webDiscussion})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +53,7 @@ func TestBodyProposalProposerChainOnLocal(t *testing.T) {
 	ctx := t.Context()
 	pr := repo(t)
 	desk, h := open(t, pr, t.TempDir())
-	srv := httptest.NewServer(draftConsole(t, desk))
+	srv := httptest.NewServer(draftConsole(t, desk, false))
 	defer srv.Close()
 
 	// The console identity is the deployment's single authenticated user; the
