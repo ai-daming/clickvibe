@@ -32,23 +32,15 @@ func hasTemporaryIgnore(i p.Issue) bool {
 	})
 }
 
-// temporaryIgnoreHost returns the project's host as a TemporaryIgnoreHost,
-// failing closed before any mutation when the backend cannot attach a
-// label in the same write as the create: a create-then-label sequence
-// would leave a window in which a Runner could claim the issue.
-func (s *Server) temporaryIgnoreHost(name string) (interface {
-	CreateWithTemporaryIgnore(ctx context.Context, title, body, requestID string) (p.Issue, error)
-	RemoveTemporaryIgnore(ctx context.Context, issueID, requestID string) (p.Issue, error)
-}, error) {
-	h := s.hosts[name]
-	if h == nil {
-		return nil, errors.New("project not found")
-	}
-	ti, ok := p.TemporaryIgnore(h)
-	if !ok {
-		return nil, fmt.Errorf("backend does not support attaching a label in the same write as creation; %s cannot be carried from creation and the operation was stopped before any change", p.TemporaryIgnoreLabel)
-	}
-	return ti, nil
+// temporaryIgnoreSupported reports whether the backend can attach the
+// temporary exclusion label in the same write as the create, through the
+// proof-carrying capability, the plain same-write capability, or both.
+// A backend with neither stops before any mutation: a create-then-label
+// sequence would leave a window in which a Runner could claim the issue.
+func temporaryIgnoreSupported(h p.Host) bool {
+	_, plain := p.TemporaryIgnore(h)
+	_, proof := p.TemporaryIgnoreProof(h)
+	return plain || proof
 }
 
 // CreateWithTemporaryIgnore creates an issue that carries the temporary
@@ -64,11 +56,17 @@ func (s *Server) temporaryIgnoreHost(name string) (interface {
 func (s *Server) CreateWithTemporaryIgnore(ctx context.Context, name, title, body, id string) (p.Issue, error) {
 	// Capability first: an unsupported backend stops before any local
 	// binding or remote write, never falling back to create-then-label.
-	ti, err := s.temporaryIgnoreHost(name)
-	if err != nil {
-		return p.Issue{}, err
-	}
 	h := s.hosts[name]
+	if h == nil {
+		return p.Issue{}, errors.New("project not found")
+	}
+	// Capability first: an unsupported backend stops before any local
+	// binding or remote write, never falling back to create-then-label.
+	// The proof-carrying capability stands on its own: a host that offers
+	// only it is fully supported here.
+	if !temporaryIgnoreSupported(h) {
+		return p.Issue{}, fmt.Errorf("backend does not support attaching a label in the same write as creation; %s cannot be carried from creation and the operation was stopped before any change", p.TemporaryIgnoreLabel)
+	}
 	if strings.TrimSpace(title) == "" || id == "" {
 		return p.Issue{}, errors.New("title and request ID required")
 	}
@@ -132,7 +130,7 @@ func (s *Server) CreateWithTemporaryIgnore(ctx context.Context, name, title, bod
 		// replay of the request.
 		prev.Digest, prev.TemporaryIgnore = sum, true
 	}
-	issue, proof, e := s.temporaryIgnoreCreate(ctx, h, ti, title, body, requestID)
+	issue, proof, e := s.temporaryIgnoreCreate(ctx, h, title, body, requestID)
 	if e != nil {
 		if p.Preflight(e) {
 			// Nothing was written remotely: unbind so a retry can run
@@ -186,15 +184,16 @@ func (s *Server) CreateWithTemporaryIgnore(ctx context.Context, name, title, bod
 
 // temporaryIgnoreCreate issues the protected create through the strongest
 // capability the backend offers: the proof-carrying create when the host
-// provides it, the plain same-write create otherwise. The returned proof
-// is the bounded opaque credential minted from the original create
-// response; it is never reconstructed or substituted here.
-func (s *Server) temporaryIgnoreCreate(ctx context.Context, h p.Host, ti interface {
-	CreateWithTemporaryIgnore(ctx context.Context, title, body, requestID string) (p.Issue, error)
-}, title, body, requestID string) (p.Issue, string, error) {
+// provides it, the plain same-write create otherwise. The caller has
+// already confirmed at least one of the two capabilities
+// (temporaryIgnoreSupported). The returned proof is the bounded opaque
+// credential minted from the original create response; it is never
+// reconstructed or substituted here.
+func (s *Server) temporaryIgnoreCreate(ctx context.Context, h p.Host, title, body, requestID string) (p.Issue, string, error) {
 	if ph, ok := p.TemporaryIgnoreProof(h); ok {
 		return ph.CreateWithTemporaryIgnoreProof(ctx, title, body, requestID)
 	}
+	ti, _ := p.TemporaryIgnore(h)
 	issue, err := ti.CreateWithTemporaryIgnore(ctx, title, body, requestID)
 	return issue, "", err
 }
@@ -254,10 +253,12 @@ func (s *Server) RemoveTemporaryIgnore(ctx context.Context, name, issueID, id st
 	if h == nil || issueID == "" || id == "" {
 		return p.Issue{}, errors.New("project, issue and request ID required")
 	}
-	ti, tiErr := s.temporaryIgnoreHost(name)
 	ph, hasProof := p.TemporaryIgnoreProof(h)
-	if !hasProof && tiErr != nil {
-		return p.Issue{}, tiErr
+	// Capability: the proof-carrying capability stands alone, and a host
+	// with only the plain same-write capability keeps the original path.
+	// A backend with neither stops before any change.
+	if !temporaryIgnoreSupported(h) {
+		return p.Issue{}, fmt.Errorf("backend does not support attaching a label in the same write as creation; %s cannot be removed because it could never have been carried from creation and the operation was stopped before any change", p.TemporaryIgnoreLabel)
 	}
 	unlock, err := s.lockRequest(ctx, name, id)
 	if err != nil {
@@ -380,6 +381,7 @@ func (s *Server) RemoveTemporaryIgnore(ctx context.Context, name, issueID, id st
 			// persistence must not discard it (and no removal has run).
 			return current, e
 		}
+		ti, _ := p.TemporaryIgnore(h)
 		removed, e = ti.RemoveTemporaryIgnore(ctx, issueID, requestID)
 	}
 	if e != nil {

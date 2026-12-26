@@ -324,3 +324,86 @@ func writeReceipt(t *testing.T, root, project, id string, r requestReceipt) {
 		t.Fatal(err)
 	}
 }
+
+// proofOnlyRemote exposes ONLY the proof-carrying capability over a
+// proofTempIgnoreRemote. By embedding the Host as an interface value and
+// declaring nothing but the two proof methods, it deliberately omits
+// CreateWithTemporaryIgnore/RemoveTemporaryIgnore from its method set:
+// protocol.TemporaryIgnore reports false for it and only
+// TemporaryIgnoreProof holds. The Server must accept the proof capability
+// standing alone — both at create and at removal.
+type proofOnlyRemote struct {
+	p.Host
+	inner *proofTempIgnoreRemote
+}
+
+func (h *proofOnlyRemote) CreateWithTemporaryIgnoreProof(ctx context.Context, title, body, request string) (p.Issue, string, error) {
+	return h.inner.CreateWithTemporaryIgnoreProof(ctx, title, body, request)
+}
+
+func (h *proofOnlyRemote) RemoveTemporaryIgnoreWithProof(ctx context.Context, issueID, request, proof string) (p.Issue, error) {
+	return h.inner.RemoveTemporaryIgnoreWithProof(ctx, issueID, request, proof)
+}
+
+// TestProofOnlyHostSupportedWithoutPlainCapability proves the Server's
+// capability dispatch accepts a host that offers only the proof-carrying
+// capability: the protected create runs, the credential is bound to the
+// receipt, the claim entry is blocked, and the removal presents exactly
+// the stored credential to the same host. A host implementing only the
+// plain capability was already covered by the original tests; this pins
+// the other half of the unified Create/Remove probe.
+func TestProofOnlyHostSupportedWithoutPlainCapability(t *testing.T) {
+	t.Parallel()
+	s0, _, _, inner, project := withProofTempIgnoreServer(t, "ready")
+	pt := s0.hosts["demo"].(*proofTempIgnoreRemote)
+	only := &proofOnlyRemote{Host: pt, inner: pt}
+	if _, ok := p.TemporaryIgnore(only); ok {
+		t.Fatalf("proofOnlyRemote must not satisfy TemporaryIgnoreHost")
+	}
+	if _, ok := p.TemporaryIgnoreProof(only); !ok {
+		t.Fatalf("proofOnlyRemote must satisfy TemporaryIgnoreProofHost")
+	}
+	root := t.TempDir()
+	s, err := New(root, []p.Project{project}, map[string]p.Host{"demo": only}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s0
+	ctx := t.Context()
+	inner.fixture.issues = nil // only the created issue exists remotely
+
+	issue, err := s.CreateWithTemporaryIgnore(ctx, "demo", "held work", "do it", "r1")
+	if err != nil {
+		t.Fatalf("proof-only create: %v", err)
+	}
+	rec := receiptOnDisk(t, root, "demo", "r1")
+	if rec.IgnoreProof == "" || !rec.TemporaryIgnore || rec.Issue.ID != issue.ID {
+		t.Fatalf("receipt %+v must bind credential, issue and intent in one write", rec)
+	}
+	if !hasTemporaryIgnore(issue) {
+		t.Fatalf("proof-only create must carry %s, labels %v", p.TemporaryIgnoreLabel, issue.Labels)
+	}
+	if j, err := s.Claim(ctx); err != nil || j.Claim != "" {
+		t.Fatalf("ignored issue must not be claimable, got job %q err %v", j.Claim, err)
+	}
+
+	// Removal on a proof-only host must go through the proof method.
+	current, err := s.RemoveTemporaryIgnore(ctx, "demo", issue.ID, "r1")
+	if err != nil {
+		t.Fatalf("proof-only removal: %v", err)
+	}
+	if hasTemporaryIgnore(current) {
+		t.Fatalf("labels %v still carry %s", current.Labels, p.TemporaryIgnoreLabel)
+	}
+	minted := "proof:" + hash("demo", "r1") + ":" + issue.ID
+	presented := only.inner.presented()
+	if len(presented) != 1 || presented[0] != minted {
+		t.Fatalf("removal must present exactly the stored credential once, presented %v", presented)
+	}
+	if only.inner.proofRemoves != 1 || inner.removes != 1 {
+		t.Fatalf("exactly one removal write expected, proof=%d plain=%d", only.inner.proofRemoves, inner.removes)
+	}
+	if j, err := s.Claim(ctx); err != nil || j.Issue.ID != issue.ID {
+		t.Fatalf("after removal the issue must be claimable, got %q %v", j.Issue.ID, err)
+	}
+}
