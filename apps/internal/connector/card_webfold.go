@@ -30,6 +30,9 @@ const (
 // the capture (a newer status announcement) is never folded by mistake.
 type actionCardRef struct {
 	convID, cardID, key, root string
+	// issue is the card owner the capture resolved the slot for; the fold
+	// consumes exactly that issue's slot, never another issue's (#954).
+	issue string
 }
 
 // webFoldDelivered reports whether this topic already recorded the fold and
@@ -72,9 +75,9 @@ func (c *conversation) markWebFolded(requestID string) {
 func (h *feishuHub) captureActionCard(project, issue, requestID string) *actionCardRef {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
-	var plain, with *conversation
+	var plain, with, unproven *conversation
 	for _, c := range h.eng.st.st.Convs {
-		if c.Kind != "feishu" || c.Reused || c.Root == "" || c.Project != project || c.IssueID != issue ||
+		if c.Kind != "feishu" || c.Reused || c.Root == "" || c.Project != project || !c.hasIssue(issue) ||
 			!h.eng.fsBotMatch(c) || (h.cfg.socketChat != "" && h.cfg.socketChat != c.Chat) {
 			continue
 		}
@@ -83,17 +86,36 @@ func (h *feishuHub) captureActionCard(project, issue, requestID string) *actionC
 		if c.webFoldDelivered(requestID) {
 			continue
 		}
-		if c.ActionCardID != "" && c.ActionCardID != fsActionCardSentinel {
+		slot, proven := c.actionCardFor(issue)
+		if !proven {
+			// Multi-issue topic whose state predates the per-issue map: the
+			// shared legacy slot may hold another issue's card, so folding it
+			// could fold the wrong issue's card (#954). Degrade to the
+			// receipt-only path, never a patch from an unproven slot.
+			if unproven == nil && c.ActionCardID != "" && c.ActionCardID != fsActionCardSentinel {
+				unproven = c
+			}
+			continue
+		}
+		if slot.ID != "" && slot.ID != fsActionCardSentinel {
 			with = c
 			break
 		}
-		if c.ActionCardID == "" && plain == nil {
+		if slot.ID == "" && plain == nil {
 			plain = c
 		}
 	}
 	if with == nil {
-		if plain == nil {
+		if plain == nil && unproven == nil {
 			return nil
+		}
+		if unproven != nil {
+			// Bound multi-issue topic but the pending card's owner cannot be
+			// proven from old shared-slot state: receipt only, never a patch.
+			h.audit(auditFact{Project: project, Issue: issue, Entry: auditEntryCardPatch,
+				Outcome: auditSkipped, Reason: "action_card_ownership_unproven",
+				Effect: "legacy shared slot may hold another issue's card"})
+			return &actionCardRef{convID: unproven.ID, root: unproven.Root, issue: issue}
 		}
 		// Bound topic but no recorded card id: legacy binding degrade —
 		// receipt only, never a patch. A sentinel-only binding (already
@@ -101,9 +123,10 @@ func (h *feishuHub) captureActionCard(project, issue, requestID string) *actionC
 		h.audit(auditFact{Project: project, Issue: issue, Entry: auditEntryCardPatch,
 			Outcome: auditSkipped, Reason: "no_pending_action_card",
 			Effect: "legacy binding without action card id"})
-		return &actionCardRef{convID: plain.ID, root: plain.Root}
+		return &actionCardRef{convID: plain.ID, root: plain.Root, issue: issue}
 	}
-	return &actionCardRef{convID: with.ID, cardID: with.ActionCardID, key: with.ActionCardKey, root: with.Root}
+	slot, _ := with.actionCardFor(issue)
+	return &actionCardRef{convID: with.ID, cardID: slot.ID, key: slot.Key, root: with.Root, issue: issue}
 }
 
 // webActionLabel names one desk action in the receipt line.
@@ -165,8 +188,10 @@ func (h *feishuHub) webActionFold(ref *actionCardRef, a protocol.Action) {
 		h.eng.mu.Unlock()
 		return
 	}
-	if ref.cardID != "" && c.ActionCardID == ref.cardID {
-		c.ActionCardID, c.ActionCardKey = fsActionCardSentinel, ""
+	if ref.cardID != "" {
+		if slot, ok := c.actionCardFor(ref.issue); ok && slot.ID == ref.cardID {
+			c.setActionCardFor(ref.issue, fsActionCardSentinel, "")
+		}
 	}
 	c.markWebFolded(a.RequestID)
 	if err := h.eng.st.save(); err != nil {

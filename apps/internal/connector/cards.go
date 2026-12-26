@@ -160,7 +160,7 @@ func (h *feishuHub) sendActions(ctx context.Context, root, key string, item prot
 		}
 		h.finishAttempt(att, f)
 	} else {
-		h.saveActionCard(conv.ID, id, key)
+		h.saveActionCard(conv.ID, item.Issue.ID, id, key)
 		h.finishAttempt(att, f)
 		// #954 shared fsRef ledger: the card's echoed message id joins the
 		// topic's reference scope, so a later message can quote this exact
@@ -204,17 +204,19 @@ func (h *feishuHub) recordCardFSRef(convID, project, issue, msgID, fact string) 
 }
 
 // saveActionCard records the just-echoed action-card message id on the
-// bound conversation so a later Web Console action can fold that exact card
-// generation. The in-memory value is kept even when the persist fails: the
-// process can still patch the card it just sent.
-func (h *feishuHub) saveActionCard(convID, msgID, key string) {
+// bound conversation under the sending issue's own slot, so a later Web
+// Console action folds exactly that issue's card (#954): a second issue's
+// card in the same topic never takes over the first issue's slot. The
+// in-memory value is kept even when the persist fails: the process can
+// still patch the card it just sent.
+func (h *feishuHub) saveActionCard(convID, issue, msgID, key string) {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
 	c := h.eng.st.st.Convs[convID]
 	if c == nil {
 		return
 	}
-	c.ActionCardID, c.ActionCardKey = msgID, key
+	c.setActionCardFor(issue, msgID, key)
 	if err := h.eng.st.save(); err != nil {
 		h.logf("intake: feishu 操作卡消息号未持久化: %s", errMessage(err, h.secrets))
 	}

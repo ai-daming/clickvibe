@@ -118,6 +118,16 @@ type conversation struct {
 	// ActionCardKey is the request key (/actions send) that produced
 	// ActionCardID; it identifies the card generation alongside the id.
 	ActionCardKey string `json:"action_card_key,omitempty"`
+	// ActionCards maps each associated issue of a topic to its own pending
+	// action-card slot, so a Web Console action on one issue folds exactly
+	// that issue's card and never another issue's (#954 multi-issue topics).
+	// Every send records the slot here (primary included) as provenance; the
+	// legacy ActionCardID field above stays authoritative for the primary
+	// issue so older state files keep working unchanged. A topic hosting
+	// several issues whose state predates this map cannot prove which issue
+	// a legacy-slot card belongs to — such reads degrade to receipt-only and
+	// never fold another issue's card.
+	ActionCards map[string]fsActionCardSlot `json:"action_cards,omitempty"`
 	// WebFoldedReqs holds the request ids of the recent Web-side desk
 	// actions whose fold/receipt this topic already delivered. They are
 	// persisted BEFORE the provider POSTs (same at-most-once convention as
@@ -324,6 +334,48 @@ func (c *conversation) setProgressCardIDFor(issue, id string) {
 		c.ProgressCards = map[string]string{}
 	}
 	c.ProgressCards[issue] = id
+}
+
+// fsActionCardSlot is one issue's pending action-card generation on a
+// topic: the echoed message id plus the /actions send key that produced it.
+type fsActionCardSlot struct {
+	ID  string `json:"id,omitempty"`
+	Key string `json:"key,omitempty"`
+}
+
+// actionCardFor returns the issue's own pending action-card slot and whether
+// its ownership is proven. A per-issue map entry is always proven. The
+// legacy ActionCardID field is proven only when the topic hosts a single
+// issue (or for unscoped callers): in a multi-issue topic an old state file's
+// shared slot may hold another issue's card, so ownership is unproven and
+// callers must not fold from it. The sentinel "-" is returned like any id;
+// callers treat it as already folded. Caller holds eng.mu.
+func (c *conversation) actionCardFor(issue string) (fsActionCardSlot, bool) {
+	if issue != "" {
+		if s, ok := c.ActionCards[issue]; ok {
+			return s, true
+		}
+		if len(c.issueLinks()) > 1 {
+			return fsActionCardSlot{}, false
+		}
+	}
+	return fsActionCardSlot{ID: c.ActionCardID, Key: c.ActionCardKey}, true
+}
+
+// setActionCardFor records the issue's pending action-card slot. The
+// primary issue (and unscoped sends) also update the legacy fields so
+// existing readers and older state files stay unchanged; every issue
+// additionally gets a per-issue provenance entry. Caller holds eng.mu.
+func (c *conversation) setActionCardFor(issue, id, key string) {
+	if issue == "" || issue == c.IssueID {
+		c.ActionCardID, c.ActionCardKey = id, key
+	}
+	if issue != "" {
+		if c.ActionCards == nil {
+			c.ActionCards = map[string]fsActionCardSlot{}
+		}
+		c.ActionCards[issue] = fsActionCardSlot{ID: id, Key: key}
+	}
 }
 
 // progressAttemptFor returns the issue's runtime attempt state, creating
