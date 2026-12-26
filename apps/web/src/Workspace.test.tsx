@@ -460,7 +460,7 @@ describe('Workspace private operation recovery', () => {
         at: '', role: 'user', text: message, attachments: [{ id: 'saved', name: file.name, size: file.size, ref }],
       }] }))
     const post = vi.fn(() => jsonResponse({}, 499))
-    const { user, select, input, chat, send } = await open(id, read, post)
+    const { user, input, chat, send } = await open(id, read, post)
     fill(input, message, file)
     await send()
     // A bare 499 stays unknown: the draft and its attachment are kept and
