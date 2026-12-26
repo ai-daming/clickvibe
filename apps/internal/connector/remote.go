@@ -51,7 +51,8 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 		// event: journal it durably (provenance, stable id, token invalidation)
 		// before reconciling, so it is never silently lost. The resume reuses
 		// c.Pending's own request id, so this never starts a second create.
-		if _, err := e.journalPendingFollowupLocked(ctx, c, text, files); err != nil {
+		id, err := e.journalPendingFollowupLocked(ctx, c, text, files)
+		if err != nil {
 			return Turn{}, err
 		}
 		if c.busy {
@@ -78,12 +79,31 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 			}
 		}
 		if c.Pending != nil {
-			return e.resumeReplyLocked(ctx, c)
+			if !e.discussionEnabled(c.Kind) {
+				return e.resumeReplyLocked(ctx, c)
+			}
+			// Opted-in channel (#952): the resume keeps c.Pending's original
+			// request id — the create is never replayed under a fresh one and
+			// never becomes a comment — and after the verified resolution the
+			// journalled message continues as its own Intake round while it is
+			// still the latest accepted event (startRoundLocked refuses a
+			// superseded trigger). A failed resume reports the truthful 建单
+			// phase with the input kept durable.
+			resume, err := e.resumeLocked(ctx, c)
+			if err != nil {
+				return Turn{}, err
+			}
+			return e.continueJournalledLocked(ctx, c, resume, id)
 		}
 		// The authorized create bound the conversation (Pending is only ever
 		// cleared together with a verified binding); the journalled follow-up
 		// did not reach the desk and continues in the issue.
-		return Turn{ConversationID: c.ID, Reply: "工单已创建，本条消息没有发到工单，请在工单中继续。"}, nil
+		if !e.discussionEnabled(c.Kind) {
+			return Turn{ConversationID: c.ID, Reply: "工单已创建，本条消息没有发到工单，请在工单中继续。"}, nil
+		}
+		// Already resolved while an in-flight round owned the create: the
+		// journalled question continues in the newly bound issue's context.
+		return e.continueJournalledLocked(ctx, c, Turn{}, id)
 	}
 	if c.busy {
 		var journalled string
@@ -92,9 +112,18 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 			return Turn{}, err
 		}
 		// The event is durable. If the round we waited for ended with an
-		// uncertain create, only that authorized operation may continue.
+		// uncertain create, only that authorized operation may continue —
+		// reconciled by its original request id, then the journalled message
+		// continues as its own round on an opted-in channel (#952).
 		if c.Pending != nil {
-			return e.resumeReplyLocked(ctx, c)
+			if !e.discussionEnabled(c.Kind) {
+				return e.resumeReplyLocked(ctx, c)
+			}
+			resume, err := e.resumeLocked(ctx, c)
+			if err != nil {
+				return Turn{}, err
+			}
+			return e.continueJournalledLocked(ctx, c, resume, journalled)
 		}
 		text, files = "", nil
 		return e.startRoundLocked(ctx, c, text, files, journalled)
@@ -157,6 +186,28 @@ func (e *Engine) journalPendingFollowupLocked(ctx context.Context, c *conversati
 		return "", err
 	}
 	return id, nil
+}
+
+// continueJournalledLocked continues an already-journalled message through
+// Intake after the outstanding create was resolved with its original request
+// id (#952). The message is never appended again: it is already the durable
+// latest accepted event, and startRoundLocked refuses a superseded trigger.
+// The create receipt, when present, travels in the same reply as Intake's
+// answer. With the discussion service unavailable the truthful kept-input
+// phase is returned without a second journal write. Entered and returned
+// with e.mu held.
+func (e *Engine) continueJournalledLocked(ctx context.Context, c *conversation, receipt Turn, id string) (Turn, error) {
+	if e.cfg.Intake.URL == "" {
+		return Turn{}, disabledKept
+	}
+	turn, err := e.startRoundLocked(ctx, c, "", nil, id)
+	if err != nil {
+		return Turn{}, err
+	}
+	if receipt.Reply != "" {
+		turn.Reply = receipt.Reply + "\n" + turn.Reply
+	}
+	return turn, nil
 }
 
 // resumeReplyLocked reruns the journalled create and reports that the current
@@ -256,10 +307,13 @@ func roundMessageWindow(c *conversation, triggerID string) []message {
 func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text string, files []Attachment, id string) (Turn, error) {
 	if e.cfg.Intake.URL == "" {
 		// 讨论服务停用时保留输入（仅已切换渠道，#952）：消息先登记落盘，
-		// 之后恢复讨论时它就在历史里，绝不丢失；旧路由保持原语义。
+		// 之后恢复讨论时它就在历史里，绝不丢失；旧路由保持原语义。已在
+		// 排队时落过盘的消息（id 非空）不再重复追加。
 		if e.discussionEnabled(c.Kind) {
-			if _, err := e.journalAcceptedEventLocked(ctx, c, text, files); err != nil {
-				return Turn{}, err
+			if id == "" {
+				if _, err := e.journalAcceptedEventLocked(ctx, c, text, files); err != nil {
+					return Turn{}, err
+				}
 			}
 			return Turn{}, disabledKept
 		}

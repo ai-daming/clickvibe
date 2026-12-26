@@ -142,6 +142,71 @@ func TestConvViewContinuedDiscussionAndIssues(t *testing.T) {
 	}
 }
 
+// An unbound owner-private conversation also reports continued_discussion
+// when Web is opted in: its ordinary message may create and then discuss,
+// and after an outage the history is the reconciliation surface. Off-channel
+// legacy views keep omitting the flag. Includes the first-message disabled/
+// kept case: the input is journalled with a stable id and the view still
+// reports the flag so the client can settle the message from history.
+func TestConvViewUnboundContinuedDiscussionAfterKeptInput(t *testing.T) {
+	desk := newMockDesk()
+	cap := &captureStub{}
+	e := discussionEngine(t, desk, cap.discuss, true, false)
+	e.cfg.Intake.URL = ""
+	turn, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", Text: "第一次提问"})
+	status, phase := phaseOf(t, err)
+	if status != 503 || phase != "discuss" {
+		t.Fatalf("expected 503/discuss, got %d/%s (%v)", status, phase, err)
+	}
+	if turn.ConversationID != "" || turn.Reply != "" || turn.Question != "" || turn.Item != nil {
+		t.Fatalf("disabled first message must not return a turn: %+v", turn)
+	}
+	e.mu.Lock()
+	var convID string
+	for id, cv := range e.st.st.Convs {
+		if cv.User == "alice" {
+			convID = id
+		}
+	}
+	e.mu.Unlock()
+	if convID == "" {
+		t.Fatal("conversation must exist")
+	}
+	v, err := e.Conversation("alice", convID)
+	if err != nil {
+		t.Fatalf("conversation: %v", err)
+	}
+	if !v.ContinuedDiscussion {
+		t.Fatal("unbound opted-in view must report continued_discussion")
+	}
+	var kept bool
+	for _, m := range v.Messages {
+		if m.Role == "user" && m.Text == "第一次提问" && m.ID != "" {
+			kept = true
+		}
+	}
+	if !kept {
+		t.Fatalf("kept input must be visible in history: %+v", v.Messages)
+	}
+	if len(v.Issues) != 0 {
+		t.Fatalf("unbound view must carry no issues, got %+v", v.Issues)
+	}
+	// Off-channel legacy: an unbound conversation still talks normally, and
+	// the view keeps omitting the flag.
+	legacy := discussionEngine(t, newMockDesk(), cap.discuss, false, false)
+	lt, err := legacy.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", Text: "legacy 提问"})
+	if err != nil {
+		t.Fatalf("legacy talk: %v", err)
+	}
+	lv, err := legacy.Conversation("alice", lt.ConversationID)
+	if err != nil {
+		t.Fatalf("legacy conversation: %v", err)
+	}
+	if lv.ContinuedDiscussion {
+		t.Fatal("legacy unbound view must not report continued_discussion")
+	}
+}
+
 // Feishu opt-in: ordinary text in a bound topic is an Intake round with the
 // verified issue context — never a desk comment, also when Intake is down.
 func TestFeishuOptInDiscussionNoPublicComment(t *testing.T) {
