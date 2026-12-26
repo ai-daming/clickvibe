@@ -962,7 +962,17 @@ type Item struct {
 	// appears. Optional and additive: records persisted before the field
 	// existed deserialize as nil, which readers render as not waiting.
 	WaitingFor []string `json:"waiting_for,omitempty"`
-	PR         PR       `json:"pr"`
+	// PreEnrollment (#974) marks an issue whose stored original creation
+	// time is at or before its project's verified enrollment boundary. It is
+	// a display annotation computed on the shared Items and History
+	// payloads: the project issue list (开放/历史/全部 and search) drops such
+	// rows, while every other consumer of the same read — TodoPage, the
+	// dependency graph, OpsOverview, conversation todo references, intake —
+	// keeps the original facts. Optional and additive: readers from before
+	// the field existed ignore it, and a zero boundary (legacy "true"
+	// markers, label projects) never sets it.
+	PreEnrollment bool `json:"pre_enrollment,omitempty"`
+	PR            PR   `json:"pr"`
 	// Proposal is the open body correction awaiting the original proposer's
 	// explicit accept or reject; nil when none is pending.
 	Proposal *Proposal `json:"proposal,omitempty"`
@@ -1065,17 +1075,6 @@ type Desk interface {
 // durably in the authoritative archive; when the archive write did not
 // confirm, the Server preserves the fact for recovery and reports that
 // explicitly through AuditPreserver.
-// EnrolledLister is the optional Desk capability that scopes the Web
-// Console's issue list to issues created strictly after the project's own
-// enrollment time (#974). Operational readers — todo reference checks,
-// intake discussion — keep calling Items, which stays unfiltered: the
-// enrollment boundary is a display rule, never an operational one. A Desk
-// without this capability (label projects, test desks) keeps the original
-// unscoped list.
-type EnrolledLister interface {
-	EnrolledItems(ctx context.Context, name string) ([]Item, error)
-}
-
 type AuditRecorder interface {
 	RecordAudit(ctx context.Context, e Event) error
 }

@@ -16,6 +16,13 @@ import (
 
 type enrollment struct {
 	At time.Time `json:"enrolled_at"`
+	// VerifiedAt (#974) is a display-only cutoff for legacy "true" projects
+	// whose real enrollment instant was later verified from operational
+	// evidence. It scopes only the project issue list and never activates
+	// operational enrollment: claim skipping, Prior tracking and the paused
+	// synthesis keep the legacy true-marker behavior while a verified time
+	// is present alone.
+	VerifiedAt time.Time `json:"verified_enrolled_at"`
 }
 
 // The decision ref is a one-way hash. Only explicitly managed historical
@@ -25,12 +32,24 @@ type priorIssue struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-// Display readers can observe the boundary without taking the writer lock.
+// enrolledAt is the operational enrollment boundary: it drives claim
+// skipping, Prior tracking and the paused synthesis, exactly as before
+// #974. Legacy "true" markers keep it zero.
 func (lock *projectLock) enrolledAt() time.Time {
 	if at := lock.enrollmentTime.Load(); at != nil {
 		return *at
 	}
 	return time.Time{}
+}
+
+// displayBoundary (#974) is the list-only cutoff: the verified legacy time
+// when one was backfilled, otherwise the operational enrollment time. Zero
+// keeps every issue visible (legacy "true" markers, label projects).
+func (lock *projectLock) displayBoundary() time.Time {
+	if at := lock.verifiedTime.Load(); at != nil {
+		return *at
+	}
+	return lock.enrolledAt()
 }
 
 func historical(i p.Issue, at time.Time) bool {
@@ -62,23 +81,36 @@ func (s *Server) enrollProject(ctx context.Context, pr p.Project) error {
 		// snapshot now would also pause work created since the first enrollment.
 		if bytes.Equal(bytes.TrimSpace(data), []byte("true")) {
 			// Legacy marker: no time inside, so enrolledAt stays zero and the
-			// display boundary (#974) never hides anything for this project.
-			// Verified-time backfill procedure: only when operational
-			// evidence (e.g. the batch-pause records from the original
-			// enrollment) pins the boundary to an exact instant, rewrite this
-			// marker as JSON {"enrolled_at":"<RFC3339 UTC>"} — never the
-			// file's mtime, never the current time. The next Enroll load then
-			// applies the same strict created-after rule to the project;
-			// already-settled tasks keep their recorded state. #974 performs
+			// legacy operational behavior (claim skipping, Prior tracking,
+			// paused synthesis) keeps running unchanged across restart.
+			// #974 display boundary: only a verified time backfilled with
+			// explicit evidence scopes the project issue list. Supported
+			// backfill syntax: rewrite the whole marker as the JSON object
+			// {"verified_enrolled_at":"<RFC3339 UTC>"} — and only when
+			// operational evidence (e.g. the batch-pause records from the
+			// original enrollment) pins the boundary to an exact instant;
+			// never the file's mtime, never the current time. The field is
+			// display-only: it never activates operational enrollment.
+			// {"enrolled_at":...} stays reserved for the marker Enroll itself
+			// writes and does activate operational enrollment. #974 performs
 			// no production backfill; unverified projects stay unknown.
 			return nil
 		}
 		var m enrollment
-		if json.Unmarshal(data, &m) != nil || m.At.IsZero() {
+		if json.Unmarshal(data, &m) != nil || (m.At.IsZero() && m.VerifiedAt.IsZero()) {
 			return errors.New("invalid project enrollment marker")
 		}
-		at := m.At.UTC()
-		lock.enrollmentTime.Store(&at)
+		if !m.At.IsZero() {
+			at := m.At.UTC()
+			lock.enrollmentTime.Store(&at)
+			if m.VerifiedAt.IsZero() {
+				lock.verifiedTime.Store(&at)
+			}
+		}
+		if !m.VerifiedAt.IsZero() {
+			vt := m.VerifiedAt.UTC()
+			lock.verifiedTime.Store(&vt)
+		}
 		return nil
 	}
 	if !os.IsNotExist(err) {
@@ -126,6 +158,7 @@ func (s *Server) enrollProject(ctx context.Context, pr p.Project) error {
 		return err
 	}
 	lock.enrollmentTime.Store(&at)
+	lock.verifiedTime.Store(&at)
 	return nil
 }
 

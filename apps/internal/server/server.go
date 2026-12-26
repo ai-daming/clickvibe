@@ -810,8 +810,15 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 		if e != nil {
 			return nil, e
 		}
+		// #974 display annotation on the shared payload: the read stays
+		// complete for every consumer — Workspace shares it with TodoPage and
+		// the conversation todos, OpsOverview and the dependency graph read
+		// the same rows — and only the project issue list drops rows the
+		// project's own verified enrollment boundary excludes.
+		at := s.pl(n).displayBoundary()
 		for _, i := range issues {
 			it, d, l := s.liveItemWithLease(ctx, n, i, records[decisionRef(i.ID)])
+			it.PreEnrollment = historical(i, at)
 			items = append(items, it)
 			rows = append(rows, itemRuntimeRow{project: n, issue: i.ID, d: d, l: l})
 		}
@@ -820,28 +827,6 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 		return nil, err
 	}
 	return items, nil
-}
-
-// EnrolledItems is the console's open-issue list (#974): Items scoped by
-// each project's own enrollment boundary. An issue is eligible only when
-// its stored original CreatedAt is strictly after the project's enrolled
-// time — a later host update never makes a pre-enrollment issue visible
-// again. Zero enrollment (legacy "true" markers without a verified time,
-// label projects) keeps every issue visible. This is display-only: claim
-// eligibility, pauses, resumes and dependency checks keep their own rules,
-// and operational readers keep using Items.
-func (s *Server) EnrolledItems(ctx context.Context, name string) ([]p.Item, error) {
-	items, err := s.Items(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	visible := make([]p.Item, 0, len(items))
-	for _, it := range items {
-		if !historical(it.Issue, s.pl(it.Project).enrolledAt()) {
-			visible = append(visible, it)
-		}
-	}
-	return visible, nil
 }
 
 // requestReceipt is the persisted create state for one project+request ID.

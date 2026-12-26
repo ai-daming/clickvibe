@@ -76,8 +76,8 @@ export default function ProjectPage({
   // Issue #844: the 工单列表 page toggles between the list and the shared
   // dependency graph over the same project's open items.
   const [view, setView] = useState<'list' | 'graph'>('list')
-  // Issue #843: list scope. 开放 keeps the untouched default /api/items list;
-  // 历史 and 全部 page through GET /api/items/history for this project and
+  // Issue #843: list scope. 开放 keeps the default /api/items list (with
+  // the #974 pre-enrollment rows filtered below); 历史 and 全部 page through GET /api/items/history for this project and
   // merge with the open list (deduplicated by project+issue id, open record
   // preferred). The scope lives per list page mount, so switching projects
   // (ProjectDesk remount) never carries records across pages.
@@ -95,16 +95,23 @@ export default function ProjectPage({
   // once across page switches, so the hook order must not depend on the
   // current page (a hook count change would crash the switch).
   const needle = query.trim().replace(/^#/, '').toLowerCase()
-  const options = useMemo(() => statusOptions(items), [items])
+  // Issue #974: the project list (开放/历史/全部 and search) keeps only rows
+  // created strictly after the project's verified enrollment time, via the
+  // server-computed pre_enrollment annotation on the shared /api/items
+  // payload. TodoPage, the dependency graph and every other consumer of the
+  // same read keep the original facts.
+  const eligible = useMemo(() => items.filter((it) => !it.pre_enrollment), [items])
+  const eligibleHistory = useMemo(() => history.items.filter((it) => !it.pre_enrollment), [history.items])
+  const options = useMemo(() => statusOptions(eligible), [eligible])
   // Scope base (#843): 开放 keeps the untouched default /api/items list; 历史
   // is exactly the loaded history pages; 全部 merges both deduplicated by
   // project+issue id (open record preferred). Search always acts on the
   // selected scope's loaded records and can keep paging to find more matches.
   const base = useMemo(() => {
-    if (scopeKind === 'history') return history.items
-    if (scopeKind === 'all') return mergeAllScope(items, history.items)
-    return items
-  }, [scopeKind, items, history.items])
+    if (scopeKind === 'history') return eligibleHistory
+    if (scopeKind === 'all') return mergeAllScope(eligible, eligibleHistory)
+    return eligible
+  }, [scopeKind, eligible, eligibleHistory])
   const results = useMemo(() => {
     const filtered = base.filter(
       (item) =>
