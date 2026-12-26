@@ -338,7 +338,7 @@ func TestClaimGitHubCLIFixtureTemporaryIgnore(t *testing.T) {
 		ghRule{"api user --jq *", "0", "octocat", ""},
 		ghRule{ghView10, "0", ghIssueJSON(10, "OPEN", ghBody("do it", "r")+"\\\\n\\\\nDepends-on: demo#9", "ready", "clickvibe", "clickvibe:ignore"), ""},
 		ghRule{ghLabelsPage, "0", ghLabelsJSON(issueNodeID, ignNodeID, readyNodeID, projNodeID), ""},
-		ghRule{ghTimeline, "0", ghTimelineJSON(
+		ghRule{ghTimeline, "0", ghTimelineJSON(issueNodeID,
 			`{"__typename":"LabeledEvent","label":{"id":"`+ignNodeID+`","name":"clickvibe:ignore"}}`,
 			`{"__typename":"UnlabeledEvent","label":{"id":"`+ignNodeID+`","name":"clickvibe:ignore"}}`), ""},
 	)
@@ -352,6 +352,7 @@ func TestClaimGitHubCLIFixtureTemporaryIgnore(t *testing.T) {
 	if !strings.Contains(perr.Error(), "preserved") {
 		t.Fatalf("the refusal must name the preserved label and the reason: %v", perr)
 	}
+	assertHistoryReadRequestsIssueID(t, f.calls(t))
 	for _, call := range f.calls(t) {
 		if strings.Contains(call, "removeLabelsFromLabelable") {
 			t.Fatalf("a preserved label must never be written: %s", call)
@@ -371,7 +372,7 @@ func TestClaimGitHubCLIFixtureTemporaryIgnore(t *testing.T) {
 		ghRule{"@1:" + ghView10, "0", ghIssueJSON(10, "OPEN", ghBody("do it", "r")+"\\\\n\\\\nDepends-on: demo#9", "ready", "clickvibe", "clickvibe:ignore"), ""},
 		ghRule{"@2:" + ghView10, "0", ghIssueJSON(10, "OPEN", ghBody("do it", "r")+"\\\\n\\\\nDepends-on: demo#9", "ready", "clickvibe", "clickvibe:ignore"), ""},
 		ghRule{ghLabelsPage, "0", ghLabelsJSON(issueNodeID, ignNodeID, readyNodeID, projNodeID), ""},
-		ghRule{ghTimeline, "0", ghTimelineJSON(
+		ghRule{ghTimeline, "0", ghTimelineJSON(issueNodeID,
 			`{"__typename":"LabeledEvent","label":{"id":"` + ignNodeID + `","name":"clickvibe:ignore"}}`), ""},
 		ghRule{ghRemove, "0", `{"data":{"removeLabelsFromLabelable":{"clientMutationId":"clickvibe-remove-ti-10"}}}`, ""},
 		ghRule{"@3:" + ghView10, "0", ghIssueJSON(10, "OPEN", ghBody("do it", "r")+"\\\\n\\\\nDepends-on: demo#9", "ready", "clickvibe", "clickvibe:ignore"), ""},
@@ -393,8 +394,8 @@ func TestClaimGitHubCLIFixtureTemporaryIgnore(t *testing.T) {
 		}
 	}
 	// Strict removal contract: the history read passed the number via -F
-	// (gh sends Int! variables as JSON numbers), exactly ONE delete was
-	// issued by the proof's label id alone, and no name-based write ran.
+	// (gh sends Int! variables as JSON numbers) and requested the issue
+	// node id — the very id the removal write binds as labelableId —
 	removals, historyReads := 0, 0
 	for _, call := range f.calls(t) {
 		if strings.Contains(call, "removeLabelsFromLabelable") {
@@ -423,6 +424,7 @@ func TestClaimGitHubCLIFixtureTemporaryIgnore(t *testing.T) {
 	if historyReads != 1 {
 		t.Fatalf("exactly one paginated history read expected, got %d", historyReads)
 	}
+	assertHistoryReadRequestsIssueID(t, f.calls(t))
 
 	// Phase D: with the blocker leased, the released issue still waits for
 	// the dependency.
@@ -467,6 +469,23 @@ func TestClaimGitHubCLIFixtureTemporaryIgnore(t *testing.T) {
 	}
 }
 
+// assertHistoryReadRequestsIssueID pins the strict contract that the
+// label-history read requests the issue's node id in the same query, so
+// the fixture's timeline answer can only verify history when it also
+// carries the same original issue node id the removal binds.
+func assertHistoryReadRequestsIssueID(t *testing.T, calls []string) {
+	t.Helper()
+	for _, call := range calls {
+		if strings.Contains(call, "timelineItems(first:100") {
+			if !strings.Contains(call, `issue(number:$number){id timelineItems`) {
+				t.Fatalf("the history read must request the issue node id it binds the removal to: %s", call)
+			}
+			return
+		}
+	}
+	t.Fatal("no label-history read ran")
+}
+
 // preflightQuery is a stable fragment of the proof path's create
 // capability preflight query.
 const preflightQuery = `query($owner:String!,$name:String!,$req:String!,$ign:String!){repository`
@@ -481,10 +500,12 @@ func ghLabelsJSON(issueNodeID, ignNodeID, readyNodeID, projNodeID string) string
 		`{"id":"` + ignNodeID + `","name":"clickvibe:ignore"}]}}}}}`
 }
 
-// ghTimelineJSON renders one complete timeline page from the given event
-// nodes (LabeledEvent/UnlabeledEvent with immutable label ids).
-func ghTimelineJSON(events ...string) string {
-	return `{"data":{"repository":{"issue":{"timelineItems":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[` +
+// ghTimelineJSON renders one complete timeline page for the issue node:
+// the response carries the same immutable issue node id the host binds to
+// the removal write, followed by the given event nodes
+// (LabeledEvent/UnlabeledEvent with immutable label ids).
+func ghTimelineJSON(issueNodeID string, events ...string) string {
+	return `{"data":{"repository":{"issue":{"id":"` + issueNodeID + `","timelineItems":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[` +
 		strings.Join(events, ",") + "]}}}}}"
 }
 
