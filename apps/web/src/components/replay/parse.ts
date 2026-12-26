@@ -16,6 +16,8 @@ import type {
   ReplayReport,
   ReplayReview,
   ReplayReviewData,
+  ReplayTeamChat,
+  ReplayTeamChatMessage,
   ReplayWait,
 } from './contracts'
 import { parseRuntimeReport } from './parseRuntime'
@@ -52,6 +54,46 @@ function parseWait(v: unknown, notes: string[]): ReplayWait | undefined {
     return undefined
   }
   return w
+}
+
+function parseTeamChat(v: unknown, notes: string[]): ReplayTeamChat | undefined {
+  if (v === undefined || v === null) return undefined
+  if (!isRecord(v) || !Array.isArray(v.messages)) {
+    notes.push('队内消息分区字段异常，已跳过')
+    return undefined
+  }
+  const messages: ReplayTeamChatMessage[] = []
+  let dropped = false
+  for (const item of v.messages) {
+    if (!isRecord(item)) {
+      dropped = true
+      continue
+    }
+    const from = str(item.from)
+    const to = str(item.to)
+    const text = str(item.text)
+    if (!from || !to || !text) {
+      dropped = true
+      continue
+    }
+    const msg: ReplayTeamChatMessage = {
+      id: str(item.id),
+      time: str(item.time),
+      // Spec: session may legitimately be the empty string (unknown claim).
+      session: typeof item.session === 'string' ? item.session : undefined,
+      from,
+      role: str(item.role),
+      to,
+      // Legacy events without mentions parse as no mentions.
+      mentions: strList(item.mentions),
+      text,
+    }
+    messages.push(msg)
+  }
+  if (dropped) notes.push('部分队内消息字段异常，已跳过')
+  const total = isCount(v.total) ? v.total : messages.length
+  const truncated = v.truncated === true
+  return { messages, total, truncated }
 }
 
 function parseRecap(v: unknown, notes: string[]): ReplayRecap | undefined {
@@ -367,6 +409,8 @@ export function parseReplayReport(raw: unknown, project: string, issue: string):
   if (lane) report.lane = lane
   const runtime = parseRuntimeReport(raw.runtime, notes)
   if (runtime) report.runtime = runtime
+  const teamChat = parseTeamChat(raw.team_chat, notes)
+  if (teamChat) report.team_chat = teamChat
   return report
 }
 
