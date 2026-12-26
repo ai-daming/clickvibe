@@ -336,6 +336,23 @@ func TestPostMergeWebQuestions952ThroughProductionPaths(t *testing.T) {
 	// Provenance: the answer must cite the actually merged issue record, so
 	// the real issue ID — reachable only through the round's authorized
 	// desk read — must appear in the reply alongside the merged status.
+	// Provenance distinction (hardened scope): the double generates no
+	// issue ID or head in its answer lines — it derives the id from carried
+	// history and cites the record via the verbatim <record> echo. So the
+	// provenance assertions run on the echoed record, not on the generated
+	// answer part; if a future double generates provenance in answer
+	// lines, move these assertions onto q952AnswerPart output instead.
+	echoStart := strings.Index(q1.Reply, "<record>")
+	echoEnd := strings.Index(q1.Reply, "</record>")
+	if echoStart >= 0 && echoEnd > echoStart {
+		echo := q1.Reply[echoStart:echoEnd]
+		if !strings.Contains(echo, issue.ID) {
+			t.Fatalf("question1 record echo carries no verifiable issue record: %s", q1.Reply)
+		}
+		if head := merged.PR.Head; head != "" && !strings.Contains(echo, head) {
+			t.Fatalf("question1 record echo does not cite the actual candidate head %s: %s", head, q1.Reply)
+		}
+	}
 	if !strings.Contains(q1.Reply, issue.ID) {
 		t.Fatalf("question1 answer carries no verifiable issue record: %s", q1.Reply)
 	}
@@ -355,11 +372,14 @@ func TestPostMergeWebQuestions952ThroughProductionPaths(t *testing.T) {
 	if !strings.Contains(answer, "已完成（PR 已合并且工单已关闭）") {
 		t.Fatalf("question1 answer lines lack the exact closed+merged completion line:\n%s", answer)
 	}
-	// The testing answer must come from the real check record, not a
-	// hardcoded review claim: the marker check's evidence line is the
-	// verifiable basis, cited in a generated line.
-	if !strings.Contains(answer, "测试：交付证据中已执行的检查：") || !strings.Contains(answer, "q952-check-marker") {
-		t.Fatalf("question1 answer lines do not cite the real marker check record:\n%s", answer)
+	// The testing answer must come from the real executed check records,
+	// both of the project's configured checks as actually passed in the
+	// delivery evidence — not a hardcoded review claim and not a mere
+	// configured-check count. Exact logged wording, both commands:
+	if !strings.Contains(answer, "测试：交付证据中已执行的检查：") ||
+		!strings.Contains(answer, "check 0 passed (test -f feature.txt)") ||
+		!strings.Contains(answer, "check 1 passed (sh -c echo q952-check-marker)") {
+		t.Fatalf("question1 answer lines do not cite both real executed check records:\n%s", answer)
 	}
 	// Default and actual model asserted separately from payload facts, each
 	// as its own generated line. Neither has an observed source in this
@@ -369,8 +389,12 @@ func TestPostMergeWebQuestions952ThroughProductionPaths(t *testing.T) {
 	if !strings.Contains(answer, "模型（默认）：记录将 config.default_model 列为证据缺口") {
 		t.Fatalf("question1 answer lines lack the default-model gap line:\n%s", answer)
 	}
-	if !strings.Contains(answer, "模型（实际）：") {
-		t.Fatalf("question1 answer lines lack the actual-model line:\n%s", answer)
+	// The actual model has no observed source in this delivery
+	// (deterministic Team CLIs report no usage; no model config tool
+	// exists), so the payload names the runtime.model gap exactly — a bare
+	// 模型（实际）： prefix proves nothing.
+	if !strings.Contains(answer, "模型（实际）：记录将 runtime.model 列为证据缺口") {
+		t.Fatalf("question1 answer lines lack the exact runtime.model gap line:\n%s", answer)
 	}
 	if !strings.Contains(answer, "上线：记录将 deployment 列为证据缺口") {
 		t.Fatalf("question1 answer lines lack the deployment gap line:\n%s", answer)
