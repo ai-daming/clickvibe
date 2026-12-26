@@ -29,6 +29,14 @@ const LIVE_ANSWER = '每页五十条'
 const PLAIN_FOLLOW_UP = '追问：脱敏规则如何配置？'
 const SECOND_ANSWER = 'CSV 与 PDF 都要'
 
+// Scenarios can be selected individually: node live/browser.workbench.mjs
+// <base> <dir> 01,05,11 runs only those (in their fixed order). The entry
+// scenario 01 creates the shared precondition (the bound conversation);
+// any later scenario without that precondition is recorded as 'skipped'
+// with its reason instead of cascading into a sea of failures.
+const selected = (process.argv[4] ?? '').split(',').map((x) => x.trim()).filter(Boolean)
+const num = (name) => name.slice(0, 2)
+const want = (n) => selected.length === 0 || selected.includes(n) || selected.includes(num(n))
 const results = []
 let failed = 0
 async function record(name, fn) {
@@ -82,7 +90,7 @@ const reopen = async () => {
   await openConv()
 }
 
-await record('01-create-issue', async (page) => {
+if (want('01-create-issue')) await record('01-create-issue', async (page) => {
   await page.goto('/')
   const projects = page.getByLabel('选择项目')
   await projects.selectOption({ label: 'example' })
@@ -95,7 +103,9 @@ await record('01-create-issue', async (page) => {
   return `draft confirmed, conversation ${convId} bound (已创建 Issue divider visible)`
 })
 
-await record('02-explicit-answer-clears-todo', async (page) => {
+if (want('02-explicit-answer-clears-todo') && !convId) {
+  results.push({ name: '02-explicit-answer-clears-todo', status: 'skipped', detail: 'entry conversation unavailable: scenario 01 failed or was not selected' })
+} else if (want('02-explicit-answer-clears-todo')) await record('02-explicit-answer-clears-todo', async (page) => {
   const res = await advance('pause')
   if (!res.ok()) throw Error('fixture pause failed: ' + res.status() + ' ' + (await res.text()))
   await reopen()
@@ -113,7 +123,9 @@ await record('02-explicit-answer-clears-todo', async (page) => {
   return '答复问题 cleared the todo; answer read back from the temporary repository'
 })
 
-await record('03-ticket-note-delivered', async (page) => {
+if (want('03-ticket-note-delivered') && !convId) {
+  results.push({ name: '03-ticket-note-delivered', status: 'skipped', detail: 'entry conversation unavailable: scenario 01 failed or was not selected' })
+} else if (want('03-ticket-note-delivered')) await record('03-ticket-note-delivered', async (page) => {
   const res = await advance('ask')
   if (!res.ok()) throw Error('fixture ask failed: ' + res.status() + ' ' + (await res.text()))
   await reopen()
@@ -149,7 +161,9 @@ await record('03-ticket-note-delivered', async (page) => {
   return `note read back from the repository user comments ${JSON.stringify(users)}; todo untouched`
 })
 
-await record('04-explicit-reply-clears-only-its-todo', async (page) => {
+if (want('04-explicit-reply-clears-only-its-todo') && !convId) {
+  results.push({ name: '04-explicit-reply-clears-only-its-todo', status: 'skipped', detail: 'entry conversation unavailable: scenario 01 failed or was not selected' })
+} else if (want('04-explicit-reply-clears-only-its-todo')) await record('04-explicit-reply-clears-only-its-todo', async (page) => {
   await page.getByLabel('需求讨论输入框').fill(LIVE_ANSWER)
   await page.getByTestId('send-answer').click()
   await page.waitForFunction(() => !document.querySelector('[data-testid="decision-waiting"]'))
@@ -164,7 +178,9 @@ await record('04-explicit-reply-clears-only-its-todo', async (page) => {
   return '答复问题 cleared the live-question todo; repository holds exactly the pause answer, the note and the live answer'
 })
 
-await record('05-plain-follow-up-assistant-only', async (page) => {
+if (want('05-plain-follow-up-assistant-only') && !convId) {
+  results.push({ name: '05-plain-follow-up-assistant-only', status: 'skipped', detail: 'entry conversation unavailable: scenario 01 failed or was not selected' })
+} else if (want('05-plain-follow-up-assistant-only')) await record('05-plain-follow-up-assistant-only', async (page) => {
   const before = await facts()
   const beforeUsers = before.issue?.user_comments ?? []
   await page.getByLabel('需求讨论输入框').fill(PLAIN_FOLLOW_UP)
@@ -186,7 +202,9 @@ await record('05-plain-follow-up-assistant-only', async (page) => {
   return `follow-up present in the conversation timeline; repository user comments unchanged (${afterUsers.length}); claim comments ${JSON.stringify(claimComments)}`
 })
 
-await record('06-coexisting-todos', async (page) => {
+if (want('06-coexisting-todos') && !convId) {
+  results.push({ name: '06-coexisting-todos', status: 'skipped', detail: 'entry conversation unavailable: scenario 01 failed or was not selected' })
+} else if (want('06-coexisting-todos')) await record('06-coexisting-todos', async (page) => {
   for (const step of ['pause', 'ask2']) {
     const res = await advance(step)
     if (!res.ok()) throw Error(`fixture ${step} failed: ` + res.status() + ' ' + (await res.text()))
@@ -216,7 +234,9 @@ await record('06-coexisting-todos', async (page) => {
   return `replacement ask superseded the displayed question; answering cleared exactly one todo; repository user comments ${JSON.stringify(users)}`
 })
 
-await record('07-todo-authorize-handoff', async (page) => {
+if (want('07-todo-authorize-handoff') && !convId) {
+  results.push({ name: '07-todo-authorize-handoff', status: 'skipped', detail: 'entry conversation unavailable: scenario 01 failed or was not selected' })
+} else if (want('07-todo-authorize-handoff')) await record('07-todo-authorize-handoff', async (page) => {
   const res = await advance('ask')
   if (!res.ok()) throw Error('fixture ask failed: ' + res.status() + ' ' + (await res.text()))
   await reopen()
@@ -251,7 +271,9 @@ await record('07-todo-authorize-handoff', async (page) => {
   return `authorized hand-off read back from repository comments ${JSON.stringify(users)}; assistant composer untouched; revoke relocked the channel`
 })
 
-await record('08-coexisting-todos-two-claims', async (page) => {
+if (want('08-coexisting-todos-two-claims') && !convId) {
+  results.push({ name: '08-coexisting-todos-two-claims', status: 'skipped', detail: 'entry conversation unavailable: scenario 01 failed or was not selected' })
+} else if (want('08-coexisting-todos-two-claims')) await record('08-coexisting-todos-two-claims', async (page) => {
   let res = await advance('unbound')
   if (!res.ok()) throw Error('fixture unbound failed: ' + res.status() + ' ' + (await res.text()))
   res = await advance('claim2')
@@ -284,7 +306,9 @@ await record('08-coexisting-todos-two-claims', async (page) => {
   return 'two claims owed answers at once; answering the first cleared only its own todo; the second stays pending with no leaked comment'
 })
 
-await record('09-no-source-issue-record-and-quote', async (page) => {
+if (want('09-no-source-issue-record-and-quote') && !convId) {
+  results.push({ name: '09-no-source-issue-record-and-quote', status: 'skipped', detail: 'entry conversation unavailable: scenario 01 failed or was not selected' })
+} else if (want('09-no-source-issue-record-and-quote')) await record('09-no-source-issue-record-and-quote', async (page) => {
   const unbound = (await facts()).issue2.id
   await page.reload()
   // Open the standalone ticket detail through the real 工单列表 entry. The
@@ -328,7 +352,9 @@ await record('09-no-source-issue-record-and-quote', async (page) => {
   return `unbound issue detail opened from 工单列表; start-quote chip (${quoteLabel?.trim()}) rode into the new conversation's first message; repo comments unchanged (${after.issue.user_comments.length})`
 })
 
-await record('10-cross-project-switch', async (page) => {
+if (want('10-cross-project-switch') && !convId) {
+  results.push({ name: '10-cross-project-switch', status: 'skipped', detail: 'entry conversation unavailable: scenario 01 failed or was not selected' })
+} else if (want('10-cross-project-switch')) await record('10-cross-project-switch', async (page) => {
   // Leave 'example' for the second project and come back: the conversation,
   // its draft and any pending todo must survive without cross-project mixing.
   await page.getByLabel('选择项目').selectOption({ label: 'other' })
@@ -370,7 +396,10 @@ await record('10-cross-project-switch', async (page) => {
       try { await npage.screenshot({ path: join(outDir, name + '-fail.png') }) } catch {}
     }
   }
-  await nrecord('11-narrow-screen-list-and-composer', async (npage) => {
+  if (want('11-narrow-screen-list-and-composer') && !convId) {
+    results.push({ name: '11-narrow-screen-list-and-composer', status: 'skipped', detail: 'entry conversation unavailable: scenario 01 failed or was not selected' })
+  }
+  if (want('11-narrow-screen-list-and-composer') && convId) await nrecord('11-narrow-screen-list-and-composer', async (npage) => {
     await npage.goto('/')
     // The picker can be collapsed behind the shell on a narrow viewport;
     // the conversation list itself must stay reachable.
