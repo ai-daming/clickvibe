@@ -1,16 +1,11 @@
 import type { GraphEdge, GraphModel, GraphNode } from './dependencyGraphModel'
 
-// Issue #960 (skeleton wave): minimal shared layout contract for the
-// dependency graph. Pure grouping of an existing GraphModel through its
-// valid edges — no coordinates, routing, layer algorithm or rendering here.
-// The v1.31.2 reference (apps/internal/connector/depgraph.js) split the
-// connected nodes into weakly-connected components and sorted the
-// components so trees containing a pending question, a running or a
-// pending-approval item came first, larger trees before smaller ones, ties
-// broken by the component's first node key (project asc, then numeric
-// issue id asc). Isolated nodes (no valid in-scope edge on either side)
-// were rendered as the separate 独立工单 grid; that grouping — not the old
-// DOM layout — is what this module restores.
+// Issue #960: per-tree layout and edge routing for the dependency graph.
+// Grouping follows the v1.31.2 reference (apps/internal/connector/
+// depgraph.js): weakly-connected components, trees containing a pending
+// question, a running or a pending-approval item first, larger trees
+// before smaller ones, ties by the component's first node key. Isolated
+// nodes render as the separate 独立工单 grid.
 
 /** One connected group: nodes joined through valid edges, plus the edges
  *  among them (every model edge belongs to exactly one group). */
@@ -123,6 +118,22 @@ export function buildGraphLayout(model: GraphModel): GraphLayout {
 /** Every visible path must leave room for the arrowhead in front of the
  *  dependent card's left edge (v1.31.2 ended the line 2px short). */
 const ARROW_CLEARANCE = 2
+/** Edges that must cross an intervening column travel along a horizontal
+ *  lane inside a row gap; this is how far they dive into the adjacent
+ *  column gutters to leave and re-enter the lane. */
+const LANE_IN = Math.round(COLUMN_GAP * 0.55)
+/** Cycle (return) edges jog this far right of their source before turning
+ *  back along a lane above the dependent's row. */
+const CYCLE_JOG = 20
+/** When the dependent of a cycle edge sits in row 0 no row gap exists above
+ *  it, so the return lane lives in this top margin (reflected in height). */
+const CYCLE_TOP_MARGIN = 24
+/** When a single-row group needs a same-row skipping edge, its lane dips
+ *  below the cards into this bottom margin (reflected in height). */
+const LANE_BOTTOM_MARGIN = ROW_GAP
+/** Lanes sharing one row gap keep this much vertical distance and never
+ *  leave the gap themselves. */
+const MAX_LANE_OFFSET = Math.max(2, ROW_GAP / 2 - 2)
 
 /** Layer a component with Kahn topological order (longest path), breaking
  *  cycles the v1.31.2 way: when no node is ready, place the unplaced node
@@ -263,35 +274,26 @@ function reduceCrossings(
   }
 }
 
-/** One visible path. Forward edges run as a smooth horizontal Bézier; a
- *  same-row edge that skips a layer dips slightly so it reads as two hops,
- *  and a cycle edge arcs above both cards to keep its true direction. */
-function edgePathD(
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number,
-  span: number,
-  cycle: boolean,
-): string {
-  if (cycle) {
-    const lift = Math.max(36, Math.abs(x1 - x2) * 0.25)
-    const topY = Math.min(y1, y2) - lift
-    return `M ${x1} ${y1} C ${x1 + 36} ${topY}, ${x2 - 36} ${topY}, ${x2} ${y2}`
-  }
-  const dx = Math.max(32, Math.abs(x2 - x1) * 0.48)
-  if (span > 1 && Math.abs(y2 - y1) < 24) {
-    const dip = 22
-    return `M ${x1} ${y1} C ${x1 + dx} ${y1 + dip}, ${x2 - dx} ${y2 + dip}, ${x2} ${y2}`
-  }
-  return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
+const laneOffset = (index: number, count: number): number => {
+  if (count <= 1) return 0
+  const spacing = Math.min(4, (2 * MAX_LANE_OFFSET) / (count - 1))
+  return Math.max(-MAX_LANE_OFFSET, Math.min(MAX_LANE_OFFSET, (index - (count - 1) / 2) * spacing))
 }
+
+const cubic = (c1x: number, c1y: number, c2x: number, c2y: number, bx: number, by: number): string =>
+  `C ${c1x} ${c1y}, ${c2x} ${c2y}, ${bx} ${by}`
 
 /** Lay out one connected group on its own canvas. Layers run left to right
  *  (prerequisite → dependent), same-layer rows stack top to bottom, and
  *  every edge of the group keeps its true direction: forward edges, edges
  *  that skip a layer, multi-parent convergences and cycle back-edges each
- *  get exactly one path, none duplicated, no node repeated. */
+ *  get exactly one path, none duplicated, no node repeated.
+ *
+ *  Routing keeps every path clear of card interiors and inside the canvas:
+ *  adjacent edges stay inside their column gutter, layer-skipping edges
+ *  and cycle return edges travel along per-edge lanes inside row gaps (or
+ *  a top/bottom margin when no gap exists, which width/height include),
+ *  with per-edge offsets so lanes sharing one gap do not overlap. */
 export function layoutGroup(group: GraphLayoutGroup, card: { width: number; height: number }): GroupLayout {
   const byKey = new Map(group.nodes.map((n) => [n.key, n]))
   const positions = new Map<string, { x: number; y: number }>()
@@ -319,7 +321,98 @@ export function layoutGroup(group: GraphLayoutGroup, card: { width: number; heig
   })
 
   const layerOf = new Map<string, number>()
-  columns.forEach((col, c) => col.forEach((key) => layerOf.set(key, c)))
+  const rowOf = new Map<string, number>()
+  columns.forEach((col, c) =>
+    col.forEach((key, r) => {
+      layerOf.set(key, c)
+      rowOf.set(key, r)
+    }),
+  )
+
+  const maxRows = columns.reduce((m, col) => Math.max(m, col.length), 1)
+  const rowsHeight = maxRows * card.height + (maxRows - 1) * ROW_GAP
+  const bandCenter = (k: number): number => k * (card.height + ROW_GAP) + card.height + ROW_GAP / 2
+
+  // Classify edges and assign each lane-routing edge a horizontal lane:
+  // a row-gap band index, the top margin (cycle into row 0) or the bottom
+  // margin (same-row skip in a single-row group).
+  type Lane = { edge: GraphEdge; band: number | 'top' | 'bottom' }
+  const lanes: Lane[] = []
+  let anyCycle = false
+  const laneBandOf = new Map<string, number | 'top' | 'bottom'>()
+  for (const edge of group.edges) {
+    if (!positions.has(edge.from) || !positions.has(edge.to)) continue
+    const from = positions.get(edge.from)!
+    const to = positions.get(edge.to)!
+    const cycle = cycleEdges.has(`${edge.from}->${edge.to}`)
+    if (cycle) anyCycle = true
+    const span = Math.abs((layerOf.get(edge.to) ?? 0) - (layerOf.get(edge.from) ?? 0))
+    if (!cycle && span <= 1) continue
+    let band: number | 'top' | 'bottom'
+    if (cycle) {
+      // Enter the dependent from above: use the row gap directly above its
+      // row, or the top margin when it sits in row 0.
+      band = (rowOf.get(edge.to) ?? 0) >= 1 ? (rowOf.get(edge.to) ?? 1) - 1 : 'top'
+    } else {
+      const rf = rowOf.get(edge.from) ?? 0
+      const rt = rowOf.get(edge.to) ?? 0
+      if (rf !== rt) {
+        const midY = (from.y + to.y) / 2 + card.height / 2
+        let best = Math.min(rf, rt)
+        for (let k = Math.min(rf, rt); k <= Math.max(rf, rt) - 1; k++) {
+          if (Math.abs(bandCenter(k) - midY) < Math.abs(bandCenter(best) - midY)) best = k
+        }
+        band = best
+      } else if (rf <= maxRows - 2) band = rf
+      else if (rf >= 1) band = rf - 1
+      else band = 'bottom'
+    }
+    lanes.push({ edge, band })
+    laneBandOf.set(`${edge.from}->${edge.to}`, band)
+  }
+
+  // Per-edge lane offsets so edges sharing a band stay distinguishable.
+  const laneYOf = new Map<string, number>()
+  const byBand = new Map<string, Lane[]>()
+  for (const lane of lanes) {
+    const k = String(lane.band)
+    if (!byBand.has(k)) byBand.set(k, [])
+    byBand.get(k)!.push(lane)
+  }
+  // Routing margins join the bounds: a top margin only when a return edge
+  // needs a lane above row 0, a bottom margin only when a same-row skip
+  // needs a lane below the cards, and a right margin only when a cycle
+  // edge jogs past the last column. Groups without such edges keep the
+  // compact card bounds.
+  const needsTop = byBand.has('top')
+  const needsBottom = byBand.has('bottom')
+  const padTop = needsTop ? CYCLE_TOP_MARGIN : 0
+  const padBottom = needsBottom ? LANE_BOTTOM_MARGIN : 0
+  const padRight = anyCycle ? CYCLE_JOG : 0
+
+  for (const [k, members] of byBand) {
+    members.sort((a, b) => keyCompare(byKey, a.edge.from, b.edge.from) || keyCompare(byKey, a.edge.to, b.edge.to))
+    const center =
+      k === 'top'
+        ? -CYCLE_TOP_MARGIN / 2
+        : k === 'bottom'
+          ? rowsHeight + ROW_GAP / 2
+          : bandCenter(Number(k))
+    members.forEach((lane, i) =>
+      laneYOf.set(
+        `${lane.edge.from}->${lane.edge.to}`,
+        center + laneOffset(i, members.length) + padTop,
+      ),
+    )
+  }
+
+  columns.forEach((col) =>
+    col.forEach((key) => {
+      const p = positions.get(key)!
+      positions.set(key, { x: p.x, y: p.y + padTop })
+    }),
+  )
+
   const paths = group.edges
     .filter((edge) => positions.has(edge.from) && positions.has(edge.to))
     .map((edge) => {
@@ -329,14 +422,54 @@ export function layoutGroup(group: GraphLayoutGroup, card: { width: number; heig
       const y1 = from.y + card.height / 2
       const x2 = to.x - ARROW_CLEARANCE
       const y2 = to.y + card.height / 2
+      const cycle = cycleEdges.has(`${edge.from}->${edge.to}`)
       const span = Math.abs((layerOf.get(edge.to) ?? 0) - (layerOf.get(edge.from) ?? 0))
-      return { edge, d: edgePathD(x1, y1, x2, y2, span, cycleEdges.has(`${edge.from}->${edge.to}`)) }
+      const pair = `${edge.from}->${edge.to}`
+      if (cycle) {
+        // Return edge: jog right of the source, run leftward along the lane
+        // above the dependent's row, then enter the dependent's top edge
+        // from above — never to a negative x in front of column 0.
+        const laneY = laneYOf.get(pair)!
+        const bx = x1 + CYCLE_JOG
+        const dx = (bx - x1) / 2
+        const cx = to.x + card.width / 2
+        const desc = Math.min(16, (laneY - (to.y - ARROW_CLEARANCE)) / 2)
+        return {
+          edge,
+          d:
+            `M ${x1} ${y1} ` +
+            cubic(x1 + dx, y1, bx - dx, laneY, bx, laneY) +
+            ` ${cubic(bx - 12, laneY, cx + 12, laneY, cx, laneY)} ` +
+            cubic(cx, laneY, cx, to.y - ARROW_CLEARANCE + desc, cx, to.y - ARROW_CLEARANCE),
+        }
+      }
+      if (span > 1) {
+        // Layer-skipping edge: dive into the adjacent gutters, cross the
+        // intervening columns along the lane, then enter the dependent's
+        // left edge horizontally. Never crosses a card interior.
+        const laneY = laneYOf.get(pair)!
+        const ax = x1 + LANE_IN
+        const bx = x2 - LANE_IN
+        const dvIn = (ax - x1) / 2
+        const dvOut = (x2 - bx) / 2
+        return {
+          edge,
+          d:
+            `M ${x1} ${y1} ` +
+            cubic(x1 + dvIn, y1, ax - dvIn, laneY, ax, laneY) +
+            ` L ${bx} ${laneY} ` +
+            cubic(bx + dvOut, laneY, x2 - dvOut, y2, x2, y2),
+        }
+      }
+      // Adjacent edge: a straight Bézier fully inside its column gutter
+      // (control points clamped so the curve cannot bulge into a column).
+      const dx = Math.min(32, (x2 - x1) / 2)
+      return { edge, d: `M ${x1} ${y1} ${cubic(x1 + dx, y1, x2 - dx, y2, x2, y2)}` }
     })
 
-  const maxRows = columns.reduce((m, col) => Math.max(m, col.length), 1)
   return {
-    width: columns.length * card.width + (columns.length - 1) * COLUMN_GAP,
-    height: maxRows * card.height + (maxRows - 1) * ROW_GAP,
+    width: columns.length * card.width + (columns.length - 1) * COLUMN_GAP + padRight,
+    height: rowsHeight + padTop + padBottom,
     positions,
     paths,
   }
