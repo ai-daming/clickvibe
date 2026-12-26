@@ -27,6 +27,13 @@ type Message struct {
 	QuestionID   string       `json:"question_id,omitempty"`
 	Options      []string     `json:"options,omitempty"`
 	Attachments  []Attachment `json:"attachments,omitempty"`
+	// Record is the exact ticket-record identity this message quoted
+	// (#953), validated by the connector against the desk before the
+	// message was accepted. The quoted content itself travels inside Text;
+	// the echo lets a reader render the reference as a chip and keeps the
+	// exact identity readable back after a restart. Nil for ordinary
+	// messages.
+	Record *protocol.TicketRecordRef `json:"record,omitempty"`
 }
 
 // Duplicate is one similar existing issue surfaced at draft time.

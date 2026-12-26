@@ -15,6 +15,7 @@ const draftView = (id: string) => makeConv({
   id,
   messages: [{ role: 'assistant', at: '', text: '请核对这个草稿', draft_version: 1 }],
   drafts: [draft],
+  continued_discussion: false,
 })
 
 function show(conv: ConvView, enabled = true) {
@@ -82,7 +83,7 @@ describe('ChatPane intake', () => {
   })
 
   it('preserves a discussion attachment for manual review after a lost response and navigation', async () => {
-    const original = makeConv({ id: 'pending-material' })
+    const original = makeConv({ id: 'pending-material', continued_discussion: false })
     const recorded = { ...original, messages: [{
       at: '2025-01-01T01:00:00Z', role: 'user', text: '补充截图', attachments: [{
         id: 'm1', name: 'shot.png', size: 4, content_type: 'image/png', ref: '/api/conversations/pending-material/materials/m1',
@@ -122,7 +123,7 @@ describe('ChatPane intake', () => {
   })
 
   it('checks a queued 499 without resending while its conversation is running', async () => {
-    const original = makeConv({ id: 'queued-talk' })
+    const original = makeConv({ id: 'queued-talk', continued_discussion: false })
     const recorded: ConvView = { ...original, messages: [{
       role: 'user', at: '2026-12-24T00:00:00Z', text: '排队补充', request_id: 'q-server-only',
     }] }
@@ -181,7 +182,7 @@ describe('ChatPane intake', () => {
   })
 
   it.each([false, true])('keeps unconfirmed input out of the issue composer at binding (explicit check=%s)', async (checkBinding) => {
-    const original = makeConv({ id: `talk-bound-${checkBinding}` })
+    const original = makeConv({ id: `talk-bound-${checkBinding}`, continued_discussion: false })
     const bound = { ...original, issue_id: '42', messages: [{
       role: 'user', at: '2026-12-24T00:00:00Z', text: '同文补充',
     }] }
@@ -197,7 +198,11 @@ describe('ChatPane intake', () => {
       view.update(bound)
     }
     expect(await screen.findByRole('tablist', { name: '工单内容' })).toBeVisible()
-    expect(screen.getByRole('textbox', { name: '开发对话输入框' })).toHaveValue('')
+    // #953: the bound conversation without the opt-in has a stopped
+    // discussion — no public-comment fallback, the composer is disabled
+    // with a notice.
+    expect(screen.getByTestId('discussion-unavailable')).toBeVisible()
+    expect(screen.getByRole('textbox', { name: '需求讨论输入框' })).toBeDisabled()
     expect(screen.queryByRole('button', { name: '核对原操作' })).not.toBeInTheDocument()
     const expectedPaths = ['/api/conversations/talk']
     if (checkBinding) expectedPaths.push(`/api/conversations/${original.id}`)
@@ -317,14 +322,17 @@ describe('ChatPane intake', () => {
     expect(screen.getByText('找到相似工单')).toBeVisible()
   })
 
-  it('disables private intake when configured off and keeps the bound issue composer usable', () => {
+  it('disables private intake when configured off and keeps ticket operations usable', () => {
     const original = draftView('disabled-intake')
     const view = show(original, false)
-    expect(screen.getByText(/已有工单仍可查看和留言/)).toBeVisible()
+    expect(screen.getByText(/讨论服务或模型未启用/)).toBeVisible()
     expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
     expect(screen.getByRole('button', { name: '确认新建' })).toBeDisabled()
+    // #953: a legacy bound conversation has a stopped discussion — the
+    // notice says so and the composer stays disabled.
     view.update({ ...original, issue_id: '42' })
-    expect(screen.getByRole('textbox', { name: '开发对话输入框' })).toBeEnabled()
-    expect(screen.getByRole('button', { name: '发送' })).toBeEnabled()
+    expect(screen.getByTestId('discussion-unavailable')).toBeVisible()
+    expect(screen.getByRole('textbox', { name: '需求讨论输入框' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
   })
 })

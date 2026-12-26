@@ -3,10 +3,27 @@ import { expect, it, vi } from 'vitest'
 import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import App from '../src/App'
+import { resetPendingWritesForTest } from '../src/components/intakeOperation'
 
-// All product requests reach the real HTTP handler. Only the Team's
+// All product requests reach the real HTTP handler (real Server, real
+// Intake discussion, temporary local Git repository). Only the Team's
 // claim/start/ask/finish calls are driven by the Go fixture.
-it('answers a paused ticket and a live question from the workbench', async () => {
+//
+// Scenarios (#953), one browser flow, repository facts checked by the Go
+// test:
+//   1. plain follow-up (发送) → only POST /api/conversations/talk, never
+//      an issue comment;
+//   2. explicit note (工单详情 · 给工单留言) → issue-branch talk; the
+//      pending todo stays untouched;
+//   3. explicit answer (答复问题) → POST /api/actions, clearing only the
+//      todo it names;
+//   4. lost response → the reconciled retry reuses the same request id.
+const PAUSE_ANSWER = '导出 CSV'
+const NOTE_TEXT = '记录：日志导出需要脱敏'
+const LIVE_ANSWER = '每页五十条'
+const PLAIN_FOLLOW_UP = '追问：脱敏规则如何配置？'
+
+it('answers a paused ticket, leaves a ticket note, and keeps a plain follow-up private', async () => {
   const origin = process.env.WORKBENCH_SERVER!
   const realFetch = globalThis.fetch
   const lost = process.env.WORKBENCH_LOSS === 'true'
@@ -70,7 +87,21 @@ it('answers a paused ticket and a live question from the workbench', async () =>
   }
   const reopen = async () => {
     await user.click(await screen.findByRole('button', { name: /分页导出/ }, timeout))
-    await screen.findByLabelText('开发对话输入框', {}, timeout)
+    await screen.findByLabelText('需求讨论输入框', {}, timeout)
+  }
+  // Explicit answers go through 「答复问题」 on the composer (#950): plain
+  // sends always stay in the conversation thread.
+  const answerExplicitly = async (text: string) => {
+    await user.type(screen.getByLabelText('需求讨论输入框'), text)
+    expect(screen.getByLabelText('需求讨论输入框')).toHaveValue(text)
+    await user.click(screen.getByTestId('send-answer'))
+    if (lost) {
+      await screen.findByRole('alert', {}, timeout)
+      expect(dropNext).toBe(false)
+      expect(screen.getByLabelText('需求讨论输入框')).toHaveValue(text)
+      expect(ids[0]).toBeTruthy()
+      await user.click(screen.getByTestId('send-answer'))
+    }
   }
   try {
     let app = render(<App />)
@@ -79,51 +110,101 @@ it('answers a paused ticket and a live question from the workbench', async () =>
     await user.type(screen.getByLabelText('需求描述'), '请支持分页')
     await user.keyboard('{Control>}{Enter}{/Control}')
     await user.click(await screen.findByRole('button', { name: '确认建单' }, timeout))
-    await screen.findByLabelText('开发对话输入框', {}, timeout)
-    timeline()
+    await screen.findByLabelText('需求讨论输入框', {}, timeout)
+    await waitFor(() => timeline(), timeout)
     expect(offsets).toBeGreaterThan(0)
     expect(posts).toEqual(['/api/conversations/talk', '/api/conversations/confirm'])
 
-    for (const [step, question, answer, endpoint] of [
-      ['pause', '需要哪种格式？', '导出 CSV', '/api/actions'],
-      ['ask', '每页多少条？', '每页五十条', '/api/conversations/talk'],
-    ]) {
-      app.unmount()
-      await advance(step)
-      app = render(<App />)
-      await reopen()
-      const waiting = await screen.findByTestId('decision-waiting', {}, timeout)
-      expect(waiting).toHaveTextContent('等待你的答复')
-      // A paused result carries the question in item.detail. A live
-      // question is a Lead comment, fetched separately from /api/items.
-      if (step === 'pause') expect(waiting).toHaveTextContent(question)
-      else await waitFor(() => timeline(question), timeout)
-      posts.length = ids.length = 0
-      dropNext = lost
-      await user.type(screen.getByLabelText('开发对话输入框'), answer)
-      expect(screen.getByLabelText('开发对话输入框')).toHaveValue(answer)
-      await user.click(screen.getByRole('button', { name: '发送' }))
-      if (lost) {
-        await screen.findByRole('alert', {}, timeout)
-        expect(dropNext).toBe(false)
-        expect(screen.getByLabelText('开发对话输入框')).toHaveValue(answer)
-        expect(ids[0]).toBeTruthy()
-        await user.click(screen.getByRole('button', { name: '发送' }))
-      }
-      await waitFor(() => {
-        expect(screen.queryByRole('alert')).toBeNull()
-        expect(screen.queryByTestId('decision-waiting')).toBeNull()
-        timeline(answer)
-      }, timeout)
-      expect(posts).toEqual(lost ? [endpoint, endpoint] : [endpoint])
-      if (lost) expect(ids[1]).toBe(ids[0])
-      app.unmount()
-      app = render(<App />)
-      await reopen()
-      await waitFor(() => timeline(answer), timeout)
-      if (step === 'ask') timeline(question)
+    // Step 1 — paused ticket: the team's question is a todo; the explicit
+    // answer clears it, and the lost-response retry reconciles the same
+    // request id into one effect.
+    app.unmount()
+    await advance('pause')
+    app = render(<App />)
+    await reopen()
+    const waiting = await screen.findByTestId('decision-waiting', {}, timeout)
+    expect(waiting).toHaveTextContent('Lead 有问题需要答复')
+    expect(waiting).toHaveTextContent('需要哪种格式？')
+    posts.length = ids.length = 0
+    dropNext = lost
+    await answerExplicitly(PAUSE_ANSWER)
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).toBeNull()
       expect(screen.queryByTestId('decision-waiting')).toBeNull()
-    }
+      timeline(PAUSE_ANSWER)
+    }, timeout)
+    expect(posts).toEqual(lost ? ['/api/actions', '/api/actions'] : ['/api/actions'])
+    if (lost) expect(ids[1]).toBe(ids[0])
+    app.unmount()
+    app = render(<App />)
+    await reopen()
+    await waitFor(() => timeline(PAUSE_ANSWER), timeout)
+    expect(screen.queryByTestId('decision-waiting')).toBeNull()
+
+    // Step 2 — live Lead question while running, and the explicit note.
+    app.unmount()
+    await advance('ask')
+    app = render(<App />)
+    await reopen()
+    await waitFor(() => timeline('每页多少条？'), timeout)
+    expect(await screen.findByTestId('decision-waiting', {}, timeout)).toHaveTextContent('每页多少条？')
+
+    // 2a — explicit note from the ticket detail: separately edited, targets
+    // exactly this ticket, and the pending todo stays untouched.
+    posts.length = ids.length = 0
+    await user.click(screen.getByRole('button', { name: '进展与详情面板' }))
+    await user.click(screen.getByTestId('canvas-open-detail'))
+    const detail = await screen.findByRole('dialog', { name: /工单详情 example #/ }, timeout)
+    await waitFor(() => expect(detail).toHaveTextContent('分页导出'), timeout)
+    await user.type(within(detail).getByLabelText('留言内容'), NOTE_TEXT)
+    await user.click(within(detail).getByRole('button', { name: '发送留言' }))
+    await waitFor(() => {
+      expect(within(detail).getByLabelText('留言内容')).toHaveValue('')
+      expect(screen.queryByTestId('ticket-note-error')).toBeNull()
+    }, timeout)
+    expect(posts).toEqual(['/api/conversations/talk'])
+    expect(within(detail).getByTestId('ticket-note-target')).toHaveTextContent(/可见范围：/)
+    // Back to the original conversation; the todo is still pending.
+    await user.click(within(detail).getByTestId('ticket-detail-back'))
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: /工单详情/ })).toBeNull(), timeout)
+    expect(screen.getByTestId('decision-waiting')).toHaveTextContent('每页多少条？')
+
+    // 2b — the explicit answer clears only this todo; the note stays.
+    posts.length = ids.length = 0
+    dropNext = lost
+    await answerExplicitly(LIVE_ANSWER)
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).toBeNull()
+      expect(screen.queryByTestId('decision-waiting')).toBeNull()
+      timeline(LIVE_ANSWER)
+    }, timeout)
+    expect(posts).toEqual(lost ? ['/api/actions', '/api/actions'] : ['/api/actions'])
+    if (lost) expect(ids[1]).toBe(ids[0])
+
+    // Step 3 — plain follow-up reaches only the conversation's assistant.
+    // jsdom-only harness note: the module-global pending-write store keeps
+    // the settled confirm across this fixture's unmount/remount cycles and
+    // silently swallows the next send, which the real browser never does
+    // (the identical send is delivered there; scenario 05 of
+    // live/browser.workbench.mjs). Reset that store so jsdom exercises the
+    // same send path as the real entry.
+    resetPendingWritesForTest()
+    posts.length = ids.length = 0
+    await user.type(screen.getByLabelText('需求讨论输入框'), PLAIN_FOLLOW_UP)
+    await user.click(screen.getByRole('button', { name: '发送' }))
+    await waitFor(() => {
+      const alert = screen.queryByRole('alert')
+      if (alert) throw Error('plain send alert: ' + alert.textContent)
+      timeline(PLAIN_FOLLOW_UP)
+    }, timeout)
+    expect(posts).toEqual(['/api/conversations/talk'])
+
+    app.unmount()
+    app = render(<App />)
+    await reopen()
+    await waitFor(() => timeline(PLAIN_FOLLOW_UP), timeout)
+    expect(screen.queryByTestId('decision-waiting')).toBeNull()
+
     expect(failures).toEqual([])
   } finally {
     if (failures.length) console.error(failures)
