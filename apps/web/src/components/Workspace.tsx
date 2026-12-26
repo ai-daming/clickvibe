@@ -378,6 +378,11 @@ function ProjectDesk({
   // conversation it was opened for and cleared by ordinary selection.
   const [bodyTabHint, setBodyTabHint] = useState<{ project: string; issue: string; nonce: number } | null>(null)
   const bodyTabNonce = useRef(0)
+  // #946/#841: the ops jump must be applied once per focus request. The real
+  // App consumes focusIssue right away, but until it does a late conversation-
+  // list read re-runs the focus effect; re-applying the same request would
+  // close a team dialog the user had just opened.
+  const appliedFocus = useRef<FocusIssue | null>(null)
   // Authoritative ticket detail read for the conversation currently shown.
   // Body content, its proposal and body-decision eligibility all come from
   // this same-project, same-issue snapshot; the open /api/items list remains
@@ -911,10 +916,17 @@ function ProjectDesk({
   // session" — the request stays pending and is retried on the next load.
   useEffect(() => {
     if (!focusIssue || focusIssue.project !== current) return
+    const sameFocus =
+      appliedFocus.current &&
+      appliedFocus.current.project === focusIssue.project &&
+      appliedFocus.current.issue === focusIssue.issue &&
+      appliedFocus.current.nonce === focusIssue.nonce
+    if (sameFocus) return
     // #946/#847 F1: history returned onto the rules origin entry. The
     // workspace-level restore effect owns the page switch and origin
     // re-bind; this desk only steps aside without touching either.
     if (focusIssue.restoreConfig) {
+      appliedFocus.current = focusIssue
       onFocusConsumed?.()
       return
     }
@@ -930,6 +942,7 @@ function ProjectDesk({
       configReturn.project === focusIssue.project &&
       configReturn.issue === focusIssue.issue
     ) {
+      appliedFocus.current = focusIssue
       onFocusConsumed?.()
       return
     }
@@ -938,12 +951,14 @@ function ProjectDesk({
     setBodyTabHint(null)
     const match = convs.find((c) => c.project === focusIssue.project && c.issue_id === focusIssue.issue)
     if (match) {
+      appliedFocus.current = focusIssue
       setTeamDialog(null)
       void openConv(match.id)
       setPage('desk')
       setDetails(false)
       onFocusConsumed?.()
     } else if (listLoaded) {
+      appliedFocus.current = focusIssue
       setTeamDialog(null)
       void openIssueDiscussion(focusIssue.project, focusIssue.issue)
       setPage('desk')
