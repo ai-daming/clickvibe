@@ -116,6 +116,28 @@ export interface ReplayMessageLink {
   received?: number
 }
 
+/** One bounded team chat message projected by GET /api/logs/collaboration. */
+export interface ReplayTeamChatMessage {
+  id?: string
+  time?: string
+  /** Claim round that produced the message; empty string means unknown claim. */
+  session?: string
+  from: string
+  role?: string
+  /** "all" for a group message, otherwise the private counterpart member. */
+  to: string
+  /** @-mentioned member ids; absent on legacy events means no mentions. */
+  mentions?: string[]
+  text: string
+}
+
+export interface ReplayTeamChat {
+  messages: ReplayTeamChatMessage[]
+  /** Total team messages after filtering, including the truncated tail. */
+  total: number
+  truncated: boolean
+}
+
 export interface ReplayConversationMessage {
   id?: string
   time?: string
@@ -201,6 +223,7 @@ export interface ReplayReport {
   latest_event?: { time?: string; agent?: string; kind?: string }
   snapshot?: TeamSnapshotView
   runtime?: RuntimeReport
+  team_chat?: ReplayTeamChat
   recap?: ReplayRecap
   wait?: ReplayWait
   lane?: ReplayLane

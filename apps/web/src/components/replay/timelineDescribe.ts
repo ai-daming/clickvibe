@@ -260,7 +260,10 @@ export function describeTimelineEvent(ev: ReplayLogEvent): TimelineRow {
         break
       case 'message':
         group = 'message'
-        title = `消息：${ev.agent || '发送者未记录'} → ${ev.to || '接收者未记录'}`
+        // A broadcast goes to the whole team, not to a member named "all".
+        title = ev.to === 'all'
+          ? `消息（群发）：${ev.agent || '发送者未记录'} → 全体成员`
+          : `消息：${ev.agent || '发送者未记录'} → ${ev.to || '接收者未记录'}`
         details = ['消息正文不在此处展开；按来源定位到日志查看']
         break
       case 'asked':

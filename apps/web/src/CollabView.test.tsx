@@ -136,6 +136,86 @@ describe('CollabView', () => {
     )
   })
 
+  it('renders a newly arrived team chat message after a real SSE update refetch', async () => {
+    class FakeEventSource {
+      static instances: FakeEventSource[] = []
+      url: string
+      onopen: () => void = () => {}
+      onmessage: (ev: { data: string }) => void = () => {}
+      onerror: () => void = () => {}
+      closed = false
+      constructor(url: string) {
+        this.url = url
+        FakeEventSource.instances.push(this)
+        setTimeout(() => this.onopen(), 0)
+      }
+      close() {
+        this.closed = true
+      }
+      emit(type: string) {
+        this.onmessage({ data: JSON.stringify({ type }) })
+      }
+    }
+    FakeEventSource.instances = []
+    vi.stubGlobal('EventSource', FakeEventSource as unknown as typeof EventSource)
+    const base = {
+      ...report,
+      team_chat: {
+        messages: [
+          {
+            id: 'm1',
+            time: '2026-01-01T00:00:00Z',
+            session: 's1',
+            from: 'lead',
+            role: 'lead',
+            to: 'all',
+            text: '第一轮群发言',
+          },
+        ],
+        total: 1,
+        truncated: false,
+      },
+    }
+    let calls = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        if (path.startsWith('/api/events/stream')) throw new Error('SSE is never fetched')
+        calls += 1
+        if (calls === 1) return jsonResponse(base)
+        return jsonResponse({
+          ...base,
+          team_chat: {
+            messages: [
+              ...base.team_chat.messages,
+              {
+                id: 'm2',
+                time: '2026-01-01T00:01:00Z',
+                session: 's1',
+                from: 'web-chat',
+                role: 'worker',
+                to: 'all',
+                mentions: ['review'],
+                text: '收到，实现已完成',
+              },
+            ],
+            total: 2,
+            truncated: false,
+          },
+        })
+      }),
+    )
+    render(<CollabView project="demo" issue="42" />)
+    expect(await screen.findByTestId('team-chat-section')).toBeInTheDocument()
+    expect(screen.getByText('第一轮群发言')).toBeInTheDocument()
+    expect(screen.queryByText('收到，实现已完成')).not.toBeInTheDocument()
+    await waitFor(() => expect(screen.getByTestId('collab-mode')).toHaveTextContent('已连接'))
+    FakeEventSource.instances[0]!.emit('update')
+    expect(await screen.findByText('收到，实现已完成')).toBeInTheDocument()
+    expect(screen.getByText('@review')).toBeInTheDocument()
+    expect(screen.getByText(/共 2 条/)).toBeInTheDocument()
+  })
+
   it('discards late responses from a superseded scope (no cross-conversation bleed)', async () => {
     let release!: (v: Response) => void
     const slow = new Promise<Response>((resolve) => {

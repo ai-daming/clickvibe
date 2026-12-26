@@ -16,6 +16,8 @@ import type {
   ReplayReport,
   ReplayReview,
   ReplayReviewData,
+  ReplayTeamChat,
+  ReplayTeamChatMessage,
   ReplayWait,
 } from './contracts'
 import { parseRuntimeReport } from './parseRuntime'
@@ -52,6 +54,74 @@ function parseWait(v: unknown, notes: string[]): ReplayWait | undefined {
     return undefined
   }
   return w
+}
+
+function parseTeamChat(v: unknown, notes: string[]): ReplayTeamChat | undefined {
+  if (v === undefined || v === null) return undefined
+  if (!isRecord(v) || !Array.isArray(v.messages)) {
+    notes.push('队内消息分区字段异常，已跳过')
+    return undefined
+  }
+  const messages: ReplayTeamChatMessage[] = []
+  let dropped = false
+  let badMentions = false
+  let badMeta = false
+  for (const item of v.messages) {
+    if (!isRecord(item)) {
+      dropped = true
+      continue
+    }
+    const from = str(item.from)
+    const to = str(item.to)
+    const text = str(item.text)
+    if (!from || !to || !text) {
+      dropped = true
+      continue
+    }
+    // A mentions field that is present must be a string array without bad
+    // elements; legacy events simply omit it (no note, no mentions).
+    let mentions: string[] | undefined
+    if (item.mentions !== undefined && item.mentions !== null) {
+      if (Array.isArray(item.mentions)) {
+        mentions = strList(item.mentions)
+        if (item.mentions.some((x) => typeof x !== 'string' || (x as string).trim() === '')) {
+          badMentions = true
+        }
+      } else {
+        badMentions = true
+      }
+    }
+    // Metadata beyond from/to/text is display-only: a present-but-typed-wrong
+    // id/time/role/session falls back to missing with one bounded note.
+    for (const key of ['id', 'time', 'role'] as const) {
+      if (item[key] !== undefined && item[key] !== null && typeof item[key] !== 'string') badMeta = true
+    }
+    if (item.session !== undefined && item.session !== null && typeof item.session !== 'string') badMeta = true
+    const msg: ReplayTeamChatMessage = {
+      id: str(item.id),
+      time: str(item.time),
+      // Spec: session may legitimately be the empty string (unknown claim).
+      session: typeof item.session === 'string' ? item.session : undefined,
+      from,
+      role: str(item.role),
+      to,
+      mentions,
+      text,
+    }
+    messages.push(msg)
+  }
+  if (dropped) notes.push('部分队内消息字段异常，已跳过')
+  if (badMentions) notes.push('部分队内消息提及信息异常，已按无提及处理')
+  if (badMeta) notes.push('部分队内消息元信息异常，已按缺失处理')
+  const total = isCount(v.total) ? v.total : messages.length
+  if (v.total !== undefined && v.total !== null && !isCount(v.total)) {
+    notes.push('队内消息总数字段异常，已按消息数处理')
+  }
+  const truncated = v.truncated === true
+  if (v.truncated !== undefined && v.truncated !== null && typeof v.truncated !== 'boolean') {
+    notes.push('队内消息截断标记异常，已按未截断处理')
+  }
+  return { messages, total, truncated }
 }
 
 function parseRecap(v: unknown, notes: string[]): ReplayRecap | undefined {
@@ -367,6 +437,8 @@ export function parseReplayReport(raw: unknown, project: string, issue: string):
   if (lane) report.lane = lane
   const runtime = parseRuntimeReport(raw.runtime, notes)
   if (runtime) report.runtime = runtime
+  const teamChat = parseTeamChat(raw.team_chat, notes)
+  if (teamChat) report.team_chat = teamChat
   return report
 }
 

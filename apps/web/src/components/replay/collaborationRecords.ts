@@ -27,6 +27,12 @@ function describeRecord(event: ReplayLogEvent): CollaborationRecord | undefined 
   switch (kind) {
     case 'message':
       if (!isMember(event) || to === 'team' || to === 'system') return undefined
+      if (to === 'all') {
+        // A broadcast names every member, not a private counterpart. Keep
+        // the speaker so filtering by sender still finds it.
+        label = '群发消息'
+        break
+      }
       label = '成员消息'
       if (to) parties.push({ id: to, session })
       break
@@ -133,6 +139,8 @@ export function messageCounts(members: ReplayMember[], records: CollaborationRec
   const counts = new Map<string, MessageCount>()
   for (const { id, session, messages } of members) {
     for (const link of messages ?? []) {
+      // Broadcast traffic is not a private direction between two members.
+      if (link.with === 'all') continue
       const sent = keyFor(session, id, link.with)
       const received = keyFor(session, link.with, id)
       // Prefer a sender's total when both copies exist.
