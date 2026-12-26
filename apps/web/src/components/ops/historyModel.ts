@@ -27,6 +27,20 @@ export function outcomeLabel(outcome: HistoryOutcome | undefined): string | null
   return outcome ? OUTCOME_LABEL[outcome] ?? outcome : null
 }
 
+// Issue #977: the 历史 scope's outcome filter. '' clears the filter and lists
+// all three terminal states exactly as the unfiltered contract returns; the
+// three values reuse the existing evidence-backed terminal outcomes. The
+// 开放 and 全部 scopes never see this filter (开放 keeps its status filter,
+// 全部 keeps its merged unfiltered behavior).
+export type HistoryOutcomeFilter = HistoryOutcome | ''
+
+export const historyOutcomeOptions: { value: HistoryOutcomeFilter; label: string }[] = [
+  { value: '', label: '全部状态' },
+  { value: 'delivered', label: '已交付' },
+  { value: 'closed', label: '已关闭' },
+  { value: 'cancelled', label: '已取消' },
+]
+
 /** Terminal badges stay visually quiet: delivered is positive, closed and
  *  cancelled are neutral. */
 export function outcomeBadgeClass(outcome: HistoryOutcome | undefined): string {
