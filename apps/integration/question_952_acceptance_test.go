@@ -41,10 +41,11 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
-// q952Model is the deterministic Intake model double. Case order matters:
-// the authorization probe sees only the current message, the creation round
-// carries the whole history, and the question rounds carry history that
-// also mentions material_id — so the question cases must match first.
+// q952Model is the deterministic Intake model double. The authorization
+// probe sees only the current words; discussion rounds branch on the
+// current message under ## Current Message and read the carried history
+// separately (a recap question quotes the earlier question, so a
+// whole-prompt match would reroute Q2 into Q1).
 func q952Model(t *testing.T, dir string) []string {
 	t.Helper()
 	return fake(t, dir, "q952.sh", `set -eu
@@ -53,16 +54,30 @@ call(){
  curl --noproxy '*' -fsS -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"'"$1"'","arguments":'"$2"'}}' "$CLICKVIBE_MCP"
 }
 id=$(printf '%s\n' "$prompt" | sed -n 's/^> .*material_id=\([a-zA-Z0-9_-]*\).*/\1/p' | head -1)
+# Real Intake renders carried history under ## Recent Conversation and the
+# round's own words under ## Current Message: the history must never
+# select the branch (a recap question quotes the earlier question, so a
+# whole-prompt match would reroute Q2 into Q1). The branch keys on the
+# current message only; the carried history is read separately for the
+# recap and the associated issue identity.
+current=$(printf '%s\n' "$prompt" | sed -n '/^## Current Message$/,$p' | grep '^> ' || true)
+hist=$(printf '%s\n' "$prompt" | sed -n '1,/^## Current Message$/p')
 case "$prompt" in
   *cv_authorize_issue*)
-    # Authorization sees only the proposer's current words.
-    case "$prompt" in *按这个开始吧*) call cv_authorize_issue '{}' >/dev/null;; esac;;
+    # Authorization sees only the proposer's current words; its probe
+    # prompt carries the message after "User message".
+    authmsg=$(printf '%s\n' "$prompt" | sed -n '/^User message$/,$p' | grep '^> ' || true)
+    case "$authmsg" in *按这个开始吧*) call cv_authorize_issue '{}' >/dev/null;; esac;;
+  *)
+case "$current" in
   *产品完成度*)
     # Answer only from the round's authorized reads: the issue record(s)
-    # themselves, echoed verbatim so the test can check the provenance.
-    # The carried history states the issue identity as #<id> (creation
-    # receipt and delivery events); read that exact record by ID.
-    rid=$(printf '%s\n' "$prompt" | sed -n 's/^.*#\([0-9a-f]\{12,\}\).*$/\1/p' | head -1)
+    # themselves, echoed verbatim inside <record>…</record> so the test
+    # can check the provenance of the echo separately from the generated
+    # answer lines. The carried history states the issue identity as
+    # #<id> (creation receipt and delivery events); read that exact
+    # record by ID — from history, never from the current question.
+    rid=$(printf '%s\n' "$hist" | sed -n 's/^.*#\([0-9a-f]\{12,\}\).*$/\1/p' | head -1)
     if [ -n "$rid" ]; then
       record=$(call cv_issues "{\"id\":\"$rid\"}")
     else
@@ -74,7 +89,7 @@ case "$prompt" in
     # actual model separately from their named evidence gaps, deployment
     # from its always-present gap. Nothing is claimed that the record does
     # not carry.
-    echo "工单记录：$record"
+    echo "<record>$record</record>"
     if printf '%s' "$record" | grep -q 'merged=true'; then
       comp=$(printf '%s' "$record" | grep -o 'Completion: [^\\n"]*' | head -1)
       echo "合并：PR 字段 merged=true。${comp}"
@@ -106,7 +121,7 @@ case "$prompt" in
       echo "上线：记录未观测到上线证据。"
     fi;;
   *刚才问了什么*)
-    asked=$(printf '%s\n' "$prompt" | grep '产品完成度怎么样' | head -1)
+    asked=$(printf '%s\n' "$hist" | grep '^> .*产品完成度怎么样' | head -1)
     echo "你刚才问过：${asked#> }"
     echo "以上来自本会话的真实历史。";;
   *按这个开始吧*)
@@ -121,6 +136,7 @@ case "$prompt" in
     call cv_material '{"id":"'"$id"'","locate":{"lines":"3"}}' | grep -q '拒绝连接' || exit 23
     echo 好;;
   *) echo 这是测试;;
+esac;;
 esac`)
 }
 
@@ -231,6 +247,22 @@ func q952Talk(t *testing.T, consoleURL, convID, project, text string) (int, stri
 	return res.code, string(res.body)
 }
 
+// q952AnswerPart splits the reply into the generated answer lines and the
+// verbatim record echo: the double fences the echoed cv_issues output in
+// <record>…</record>, and every claim assertion below runs on what remains.
+// Seeing a field inside the verbatim echo alone can therefore never satisfy
+// a generated-line assertion, and a negative sentence mentioning a field
+// cannot stand in for the exact positive claim line.
+func q952AnswerPart(t *testing.T, reply string) string {
+	t.Helper()
+	start := strings.Index(reply, "<record>")
+	end := strings.Index(reply, "</record>")
+	if start < 0 || end < start {
+		t.Fatalf("reply carries no fenced record echo:\n%s", reply)
+	}
+	return reply[:start] + reply[end+len("</record>"):]
+}
+
 func TestPostMergeWebQuestions952ThroughProductionPaths(t *testing.T) {
 	pr := repo(t)
 	// A second existing real Runner check carrying a harmless stable
@@ -310,33 +342,36 @@ func TestPostMergeWebQuestions952ThroughProductionPaths(t *testing.T) {
 	if head := merged.PR.Head; head != "" && !strings.Contains(q1.Reply, head) {
 		t.Fatalf("question1 answer does not cite the actual candidate head %s: %s", head, q1.Reply)
 	}
-	// Exact merge field: the PR projection's merged=true field — never a
-	// generic substring that matches 'merged' anywhere — plus the exact
-	// completion wording the projection emits for closed+merged.
-	if !strings.Contains(q1.Reply, "merged=true") {
-		t.Fatalf("question1 answer does not carry the exact merged=true field: %s", q1.Reply)
+	// Generated answer lines, asserted apart from the verbatim record echo:
+	// the merge claim must be the exact positive line derived from the
+	// record's merged=true field plus the exact closed+merged completion
+	// wording — a negation or a bare field inside the echo proves nothing.
+	answer := q952AnswerPart(t, q1.Reply)
+	if !strings.Contains(answer, "合并：PR 字段 merged=true。") {
+		t.Fatalf("question1 answer lines lack the positive merged=true claim; full reply:\n%s", q1.Reply)
 	}
-	if !strings.Contains(q1.Reply, "已完成（PR 已合并且工单已关闭）") {
-		t.Fatalf("question1 answer does not carry the exact closed+merged completion line: %s", q1.Reply)
+	if !strings.Contains(answer, "已完成（PR 已合并且工单已关闭）") {
+		t.Fatalf("question1 answer lines lack the exact closed+merged completion line:\n%s", answer)
 	}
 	// The testing answer must come from the real check record, not a
 	// hardcoded review claim: the marker check's evidence line is the
-	// verifiable basis.
-	if !strings.Contains(q1.Reply, "q952-check-marker") {
-		t.Fatalf("question1 answer does not cite the real marker check record: %s", q1.Reply)
+	// verifiable basis, cited in a generated line.
+	if !strings.Contains(answer, "测试：交付证据中已执行的检查：") || !strings.Contains(answer, "q952-check-marker") {
+		t.Fatalf("question1 answer lines do not cite the real marker check record:\n%s", answer)
 	}
-	// Default and actual model asserted separately from payload facts.
-	// Neither has an observed source in this delivery (deterministic Team
-	// CLIs report no usage; no model config tool exists), so the payload
-	// names both gaps exactly, and deployment is explicitly absent.
-	if !strings.Contains(q1.Reply, "config.default_model") {
-		t.Fatalf("question1 answer does not name the default-model gap config.default_model: %s", q1.Reply)
+	// Default and actual model asserted separately from payload facts, each
+	// as its own generated line. Neither has an observed source in this
+	// delivery (deterministic Team CLIs report no usage; no model config
+	// tool exists), so the payload names both gaps exactly, and deployment
+	// is explicitly absent.
+	if !strings.Contains(answer, "模型（默认）：记录将 config.default_model 列为证据缺口") {
+		t.Fatalf("question1 answer lines lack the default-model gap line:\n%s", answer)
 	}
-	if !strings.Contains(q1.Reply, "runtime.model") {
-		t.Fatalf("question1 answer does not name the actual-model gap runtime.model: %s", q1.Reply)
+	if !strings.Contains(answer, "模型（实际）：") {
+		t.Fatalf("question1 answer lines lack the actual-model line:\n%s", answer)
 	}
-	if !strings.Contains(q1.Reply, "deployment") {
-		t.Fatalf("question1 answer does not name the deployment evidence gap: %s", q1.Reply)
+	if !strings.Contains(answer, "上线：记录将 deployment 列为证据缺口") {
+		t.Fatalf("question1 answer lines lack the deployment gap line:\n%s", answer)
 	}
 
 	// Post-merge question 2: the follow-up must be answered from the real
@@ -351,7 +386,7 @@ func TestPostMergeWebQuestions952ThroughProductionPaths(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &q2); err != nil {
 		t.Fatalf("question2 turn %s %v", body, err)
 	}
-	if !strings.Contains(q2.Reply, "产品完成度怎么样") {
+	if !strings.Contains(q2.Reply, "你刚才问过：") || !strings.Contains(q2.Reply, "产品完成度怎么样") {
 		t.Fatalf("question2 answer does not quote the previous question from history: %s", q2.Reply)
 	}
 
