@@ -5,14 +5,21 @@ import { projectTaskTotals } from './runtimeModel'
 // row per configured project with its running and queued-available counts,
 // and a totals footer. Unknown counts render as "—" (never as 0); a
 // per-project availability diagnostic is shown in that cell, and a column
-// with any unknown cell shows "—" instead of a partial total.
-export default function ProjectTaskOverview({ rows }: { rows?: RuntimeProjectTask[] }) {
+// with any unknown cell shows "—" instead of a partial total. `incomplete`
+// marks rows that could not be identified, duplicated or missing rows: the
+// totals then stay "—" with an explicit note instead of summing only the
+// verifiable rows.
+export default function ProjectTaskOverview(
+  { rows, incomplete = false }: { rows?: RuntimeProjectTask[]; incomplete?: boolean },
+) {
   return (
     <section aria-label="项目任务概况" className="space-y-2">
       <h3 className="text-sm font-semibold">项目任务概况</h3>
       {rows === undefined ? (
         <p className="text-sm text-inkMuted" data-testid="project-tasks-missing">
-          项目任务概况数据未返回，当前无法统计各项目的执行中和排队待领取工单。
+          {incomplete
+            ? '项目任务概况数据异常，当前无法统计各项目的执行中和排队待领取工单。'
+            : '项目任务概况数据未返回，当前无法统计各项目的执行中和排队待领取工单。'}
         </p>
       ) : !rows.length ? (
         <p className="text-sm text-inkMuted" data-testid="project-tasks-empty">
@@ -51,7 +58,9 @@ export default function ProjectTaskOverview({ rows }: { rows?: RuntimeProjectTas
           </tbody>
           <tfoot>
             {(() => {
-              const totals = projectTaskTotals(rows)
+              const totals = incomplete
+                ? { running: undefined, available: undefined }
+                : projectTaskTotals(rows)
               return (
                 <tr data-testid="project-task-total" className="border-t border-line font-medium">
                   <th scope="row" className="py-1 pr-3 text-left">合计</th>
@@ -66,6 +75,11 @@ export default function ProjectTaskOverview({ rows }: { rows?: RuntimeProjectTas
             })()}
           </tfoot>
         </table>
+      )}
+      {incomplete && rows !== undefined && rows.length > 0 && (
+        <p className="text-xs text-danger" data-testid="project-tasks-incomplete">
+          部分项目行无法识别、重复或缺失，合计不含这些项目，不是完整合计；详见上方错误提示。
+        </p>
       )}
     </section>
   )

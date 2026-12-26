@@ -80,6 +80,38 @@ describe('ProjectTaskOverview', () => {
     expect(screen.getByTestId('project-tasks-empty')).toHaveTextContent('暂无已配置项目')
     expect(screen.queryByTestId('project-tasks-missing')).not.toBeInTheDocument()
   })
+
+  it('marks an unidentifiable-row list as abnormal instead of an empty project set', () => {
+    const { rerender } = render(<ProjectTaskOverview rows={undefined} incomplete />)
+    expect(screen.getByTestId('project-tasks-missing')).toHaveTextContent('数据异常')
+    expect(screen.queryByTestId('project-tasks-empty')).not.toBeInTheDocument()
+    rerender(<ProjectTaskOverview rows={undefined} />)
+    expect(screen.getByTestId('project-tasks-missing')).toHaveTextContent('数据未返回')
+  })
+
+  it('shows verifiable rows with honest unknown totals when rows were dropped or are missing', () => {
+    render(
+      <ProjectTaskOverview
+        rows={[
+          { project: '甲', running: 4, available: 12 },
+          { project: '丙', running: 1 },
+        ]}
+        incomplete
+      />,
+    )
+    // Verifiable rows and their values stay visible; the totals refuse to
+    // present the remaining rows as a complete 合计.
+    expect(screen.getAllByTestId('project-task-row').map((r) => r.textContent)).toEqual(['甲412', '丙1—'])
+    expect(screen.getByTestId('project-task-total-running')).toHaveTextContent('—')
+    expect(screen.getByTestId('project-task-total-available')).toHaveTextContent('—')
+    expect(screen.getByTestId('project-tasks-incomplete')).toHaveTextContent('合计不含这些项目')
+  })
+
+  it('renders complete totals without the incomplete note when the list is whole', () => {
+    render(<ProjectTaskOverview rows={EXAMPLE} />)
+    expect(screen.getByTestId('project-task-total')).toHaveTextContent('17')
+    expect(screen.queryByTestId('project-tasks-incomplete')).not.toBeInTheDocument()
+  })
 })
 
 describe('normalizeStatus project_tasks', () => {
@@ -123,5 +155,90 @@ describe('normalizeStatus project_tasks', () => {
       '项目 乙 的排队待领取工单数格式异常',
     ])
     expect(projectTaskTotals(status?.project_tasks ?? [])).toEqual({ running: undefined, available: undefined })
+  })
+
+  it('keeps totals from the remaining rows from masquerading as complete when a row is dropped', () => {
+    const status = normalizeStatus({
+      runners: [], teams: [], projects: [], channels: {},
+      project_tasks: [
+        { project: '甲', running: 4, available: 12 },
+        { running: 2, available: 5 },
+      ],
+    })
+    expect(status?.project_tasks).toEqual([
+      { project: '甲', running: 4, available: 12, availableError: undefined },
+    ])
+    expect(status?.problems?.project_tasks).toEqual(['项目任务概况第 2 行缺少有效项目标识'])
+    // The dropped row's project and counts are unknown, so the surviving
+    // row must not be presented under a complete 合计.
+    expect(status?.incompleteLists?.project_tasks).toBe(true)
+  })
+
+  it('keeps the first row and reports duplicates of the same project', () => {
+    const status = normalizeStatus({
+      runners: [], teams: [], projects: [], channels: {},
+      project_tasks: [
+        { project: '甲', running: 4, available: 12 },
+        { project: '甲', running: 5, available: 11 },
+      ],
+    })
+    expect(status?.project_tasks).toEqual([
+      { project: '甲', running: 4, available: 12, availableError: undefined },
+    ])
+    expect(status?.problems?.project_tasks).toEqual(['项目 甲 的项目任务概况记录重复，已保留首条'])
+    expect(status?.incompleteLists?.project_tasks).toBe(true)
+  })
+
+  it('reads a malformed list as unknown, never as an empty project set', () => {
+    const status = normalizeStatus({
+      runners: [], teams: [], projects: [], channels: {},
+      project_tasks: { project: '甲' },
+    })
+    expect(status?.project_tasks).toBeUndefined()
+    expect(status?.problems?.project_tasks).toEqual(['project_tasks 列表格式异常'])
+    expect(status?.incompleteLists?.project_tasks).toBe(true)
+  })
+
+  it('appends unknown rows for configured projects the overview omitted', () => {
+    const status = normalizeStatus({
+      runners: [],
+      teams: [],
+      projects: [
+        { name: '甲', kind: 'local', base: 'main', manual: false, require_spec: false, queue: [] },
+        { name: '乙', kind: 'local', base: 'main', manual: false, require_spec: false, queue: [] },
+      ],
+      channels: {},
+      project_tasks: [{ project: '甲', running: 4, available: 12 }],
+    })
+    // 乙's row is restored with unknown cells so the omission stays visible
+    // and the totals stay honest; 甲's verifiable values are untouched.
+    expect(status?.project_tasks).toEqual([
+      { project: '甲', running: 4, available: 12, availableError: undefined },
+      { project: '乙', running: undefined, available: undefined, availableError: undefined },
+    ])
+    expect(status?.problems?.project_tasks).toEqual(['项目 乙 缺少项目任务概况记录'])
+    expect(status?.incompleteLists?.project_tasks).toBe(true)
+    expect(projectTaskTotals(status?.project_tasks ?? [])).toEqual({ running: undefined, available: undefined })
+  })
+
+  it('skips the configured-project cross-check when the projects list itself is incomplete', () => {
+    const status = normalizeStatus({
+      runners: [], teams: [], projects: 'oops', channels: {},
+      project_tasks: [{ project: '甲', running: 4, available: 12 }],
+    })
+    expect(status?.project_tasks).toEqual([
+      { project: '甲', running: 4, available: 12, availableError: undefined },
+    ])
+    // The projects list is reported under its own area; the overview keeps
+    // its rows without inventing missing configured projects.
+    expect(status?.problems?.projects).toEqual(['项目 列表格式异常'])
+  })
+
+  it('does not mark a complete overview as incomplete', () => {
+    const status = normalizeStatus({
+      runners: [], teams: [], projects: [], channels: {},
+      project_tasks: [{ project: '甲', running: 4, available: 12 }],
+    })
+    expect(status?.incompleteLists?.project_tasks).toBeUndefined()
   })
 })

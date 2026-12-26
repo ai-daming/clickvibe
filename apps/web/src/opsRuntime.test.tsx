@@ -588,7 +588,12 @@ it('routes the system runtime tabs to their own content using one status read', 
   expect(screen.getByRole('button', { name: 'foo · #12 · feat: demo' })).toBeVisible()
   navigate('项目运行状态')
   expect(screen.getByLabelText('系统项目筛选')).toHaveValue('bar')
-  expect(fetchMock.mock.calls.filter(([path]) => path.startsWith('/api/status'))).toHaveLength(1)
+  // One shared snapshot plus the opt-in project_tasks read issued on first
+  // entry to Runner 与 Team; further tab switches stay on that snapshot.
+  const statusCalls = fetchMock.mock.calls.filter(([path]) => path.startsWith('/api/status'))
+  expect(statusCalls).toHaveLength(2)
+  expect(statusCalls[0][0]).toBe('/api/status')
+  expect(statusCalls[1][0]).toBe('/api/status?project_tasks=1')
 })
 
 describe('OpsRuntime refresh lifecycle', () => {
@@ -1561,6 +1566,22 @@ describe('project merge queue (#846)', () => {
 describe('Runner 与 Team project task overview (#982)', () => {
   const runnerTeamPage = { id: 'runner-team', label: 'Runner 与 Team' } as const
 
+  // The overview cross-checks rows against the configured project set, so
+  // the fixture configures exactly the projects it reports.
+  function optInStatus(): StatusResponse {
+    const s = makeStatus()
+    s.projects = ['甲', '乙', '丙'].map((name) => ({
+      name,
+      kind: 'local',
+      base: 'main',
+      manual: false,
+      require_spec: false,
+      approval: { mode: 'auto', protected_branches: [], protected_paths: [] },
+      queue: [],
+    }))
+    return s
+  }
+
   it('opts into project_tasks, renders per-project counts above the runner details and updates on refresh', async () => {
     vi.useFakeTimers()
     const paths: string[] = []
@@ -1570,7 +1591,7 @@ describe('Runner 与 Team project task overview (#982)', () => {
         expect(init?.cache).toBe('no-store')
         paths.push(path)
         call++
-        const s = makeStatus() as StatusResponse & { project_tasks?: unknown }
+        const s = optInStatus() as StatusResponse & { project_tasks?: unknown }
         if (call === 1) {
           s.project_tasks = [
             { project: '甲', running: 4, available: 12 },
@@ -1618,7 +1639,7 @@ describe('Runner 与 Team project task overview (#982)', () => {
   it('surfaces per-project availability diagnostics in the cell and the shared warning banner, then recovers', async () => {
     const fetchMock = vi.fn(async (path: string) => {
       if (path.startsWith('/api/status')) {
-        const s = makeStatus() as StatusResponse & { project_tasks?: unknown }
+        const s = optInStatus() as StatusResponse & { project_tasks?: unknown }
         s.project_tasks = [
           { project: '甲', running: 4, available: 12 },
           { project: '乙', running: 2, available_error: '可用工单读取失败' },
@@ -1644,7 +1665,7 @@ describe('Runner 与 Team project task overview (#982)', () => {
     // Recovery: the next read shows the current value again.
     fetchMock.mockImplementation(async (path: string) => {
       if (path.startsWith('/api/status')) {
-        const s = makeStatus() as StatusResponse & { project_tasks?: unknown }
+        const s = optInStatus() as StatusResponse & { project_tasks?: unknown }
         s.project_tasks = [
           { project: '甲', running: 4, available: 12 },
           { project: '乙', running: 2, available: 5 },
@@ -1658,6 +1679,39 @@ describe('Runner 与 Team project task overview (#982)', () => {
     await waitFor(() => {
       expect(within(screen.getByRole('region', { name: '项目任务概况' })).getByTestId('project-task-total-available')).toHaveTextContent('17')
     })
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('requests the opt-in overview immediately when switching to Runner 与 Team with a plain snapshot', async () => {
+    const plainStatus = makeStatus()
+    const optIn = optInStatus() as StatusResponse & { project_tasks?: unknown }
+    optIn.project_tasks = [
+      { project: '甲', running: 4, available: 12 },
+      { project: '乙', running: 2, available: 5 },
+      { project: '丙', running: 1, available: 0 },
+    ]
+    const paths: string[] = []
+    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+      expect(init?.cache).toBe('no-store')
+      paths.push(path)
+      return path === '/api/status' ? jsonResponse(plainStatus) : jsonResponse(optIn)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { rerender } = render(<OpsRuntime {...props} />)
+    await screen.findByTestId('runtime-data')
+    // Other pages keep the plain endpoint; the shared snapshot has no
+    // project_tasks yet, so the overview section reads as unknown.
+    expect(paths).toEqual(['/api/status'])
+    expect(screen.getByTestId('project-tasks-missing')).toHaveTextContent('数据未返回')
+
+    // Tab navigation reuses the shared snapshot and issues the opt-in read
+    // at once instead of waiting for the next 10s poll.
+    rerender(<OpsRuntime {...props} page={runnerTeamPage} />)
+    const overview = await screen.findByRole('region', { name: '项目任务概况' })
+    expect(paths).toEqual(['/api/status', '/api/status?project_tasks=1'])
+    expect(within(overview).getByTestId('project-task-total')).toHaveTextContent('17')
+    // Shared runner details stay visible throughout the switch.
+    expect(screen.getAllByTestId('runtime-runner').length).toBeGreaterThan(0)
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 })

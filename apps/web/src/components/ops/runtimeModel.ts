@@ -209,23 +209,36 @@ export interface RuntimeProjectTask {
 
 // Reads the opt-in project_tasks list. undefined (field absent — plain
 // caller or legacy server) keeps the whole overview unknown; null is Go's
-// nil slice and reads as present-but-empty. A malformed row is dropped and
-// reported; a malformed count degrades only that cell to unknown.
+// nil slice and reads as present-but-empty. A malformed list also reads as
+// unknown (never as an empty project set). A row without a project id or a
+// duplicate row is dropped and reported — markIncomplete records that the
+// remaining rows no longer cover the full project set, so their totals must
+// not display as complete; a malformed count degrades only that cell.
 function readProjectTasks(
   raw: unknown,
   report: ReportProblem,
+  markIncomplete: () => void,
 ): RuntimeProjectTask[] | undefined {
   if (raw === undefined) return undefined
   if (raw === null) return []
   if (!Array.isArray(raw)) {
     report('project_tasks 列表格式异常')
-    return []
+    markIncomplete()
+    return undefined
   }
+  const seen = new Set<string>()
   return raw.flatMap((row, index): RuntimeProjectTask[] => {
     if (!isRecord(row) || !nonempty(row.project)) {
       report(`项目任务概况第 ${index + 1} 行缺少有效项目标识`)
+      markIncomplete()
       return []
     }
+    if (seen.has(row.project)) {
+      report(`项目 ${row.project} 的项目任务概况记录重复，已保留首条`)
+      markIncomplete()
+      return []
+    }
+    seen.add(row.project)
     if (row.running !== undefined && !isCount(row.running)) {
       report(`项目 ${row.project} 的执行中工单数格式异常`)
     }
@@ -468,11 +481,30 @@ export function normalizeStatus(raw: unknown): RuntimeStatus | null {
   if (raw.channels != null && !isRecord(raw.channels)) {
     report('channels')('渠道状态格式异常')
   }
+  const markProjectTasksIncomplete = () => {
+    incompleteLists.project_tasks = true
+  }
+  const projects = readList('projects', '项目', readProject)
+  const project_tasks = readProjectTasks(data.project_tasks, report('project_tasks'), markProjectTasksIncomplete)
+  // Issue #982: when the overview was requested and the configured project
+  // set itself read completely, every configured project must have a row. A
+  // missing row stays visible with unknown cells and keeps the totals from
+  // masquerading as complete over the projects that did report.
+  if (project_tasks !== undefined && !incompleteLists.projects) {
+    const known = new Set(project_tasks.map((row) => row.project))
+    for (const project of projects) {
+      if (!known.has(project.name)) {
+        report('project_tasks')(`项目 ${project.name} 缺少项目任务概况记录`)
+        markProjectTasksIncomplete()
+        project_tasks.push({ project: project.name })
+      }
+    }
+  }
   return {
     runners: readList('runners', 'Runner', readRunner),
     teams: readList('teams', 'Team', readTeam),
-    projects: readList('projects', '项目', readProject),
-    project_tasks: readProjectTasks(data.project_tasks, report('project_tasks')),
+    projects,
+    project_tasks,
     channels: {
       intake: readChannel(channels.intake, INTAKE_NAMES, 'Intake 讨论服务', report('channels')),
       feishu: readChannel(channels.feishu, FEISHU_NAMES, '飞书', report('channels')),

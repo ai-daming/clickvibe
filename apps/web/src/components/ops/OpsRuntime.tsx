@@ -55,6 +55,11 @@ export default function OpsRuntime({
   // reusing the shared snapshot without an extra status read.
   const pageRef = useRef(page.id)
   pageRef.current = page.id
+  // Whether the current snapshot (or the in-flight read) was requested with
+  // the opt-in query. Switching to Runner 与 Team with a plain snapshot still
+  // shows the shared data and requests the overview immediately instead of
+  // waiting for the next 10s poll.
+  const optedIn = useRef(false)
 
   const clearTimer = useCallback(() => {
     if (timer.current) {
@@ -66,6 +71,7 @@ export default function OpsRuntime({
   const load = useCallback(async () => {
     clearTimer()
     const mine = ++gen.current
+    optedIn.current = pageRef.current === 'runner-team'
     try {
       const raw = await apiGet<unknown>(
         pageRef.current === 'runner-team' ? '/api/status?project_tasks=1' : '/api/status',
@@ -113,6 +119,14 @@ export default function OpsRuntime({
       clearTimer()
     }
   }, [load, clearTimer])
+
+  useEffect(() => {
+    // Entering Runner 与 Team with a snapshot that was not read with the
+    // project_tasks opt-in (or while a plain read is still in flight) issues
+    // the opt-in read right away; load's generation ticket retires the
+    // superseded request and the visibility pause/race handling stays intact.
+    if (page.id === 'runner-team' && !optedIn.current) void load()
+  }, [page.id, load, clearTimer])
 
   const selected = lockedProject ? status?.projects.find(p => p.name === project) : undefined
   const problems = status?.problems

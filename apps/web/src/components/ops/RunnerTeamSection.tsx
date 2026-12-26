@@ -31,7 +31,10 @@ export default function RunnerTeamSection({ status, onOpenIssue }: RuntimeViewPr
   return (
     <>
       {/* Issue #982: per-project running/queued counts above the runner details. */}
-      <ProjectTaskOverview rows={status.project_tasks} />
+      <ProjectTaskOverview
+        rows={status.project_tasks}
+        incomplete={!!status.incompleteLists?.project_tasks}
+      />
       <section aria-label="Runner 与活跃 Team" className="space-y-2">
         <h3 className="text-sm font-semibold">Runner 与活跃 Team</h3>
       {!runners.length && !teams.length && !status.incompleteLists?.runners && !teamsIncomplete ? (
