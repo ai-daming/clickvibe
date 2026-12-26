@@ -1,9 +1,9 @@
 // Temporary-ignore capability of the GitHub host: a protected create whose
 // labels — the required project label, the clickvibe:ignore exclusion and
-// the request marker — land in the same issue-create write, and a removal
-// path that never deletes labels because GitHub offers no guarded label
-// write. See protocol.TemporaryIgnoreHost for the contract these methods
-// implement.
+// the request marker — land in the same issue-create write, and the plain
+// removal path that preserves the label unless a proof proves ownership
+// (see temporary_ignore_proof.go). See protocol.TemporaryIgnoreHost for
+// the contract these methods implement.
 package github
 
 import (
@@ -15,76 +15,16 @@ import (
 )
 
 // CreateWithTemporaryIgnore creates the issue with TemporaryIgnoreLabel,
-// the project's required label and the request marker in the single
-// `gh issue create --label … --label …` write GitHub natively supports, so
-// the issue is never claimable from the moment it exists. No
-// create-then-label fallback exists: if that sequence were ever required,
-// the method must fail before any mutation instead.
+// the project's required label and the request marker in one atomic write
+// — the same GraphQL createIssue write the proof-carrying variant issues —
+// so the issue is never claimable from the moment it exists. The proof
+// credential is not surfaced through the plain interface: a caller that
+// needs a later automatic removal must call CreateWithTemporaryIgnoreProof.
+// No create-then-label fallback exists: if that sequence were ever
+// required, the method must fail before any mutation instead.
 func (h *Host) CreateWithTemporaryIgnore(ctx context.Context, title, body, requestID string) (protocol.Issue, error) {
-	if requestID == "" {
-		return protocol.Issue{}, &failure{phase: "create issue", cause: "request id is empty"}
-	}
-	if err := requiredLabelConflicts(h.project); err != nil {
-		return protocol.Issue{}, &protocol.PreflightError{Err: err}
-	}
-	marker := RequestMarker(requestID)
-	fullBody := createBody(body, requestID)
-
-	// Same preflight as the ordinary create: an unparsable search is a
-	// preflight failure (nothing was written) the caller may retry safely.
-	issue, found, err := h.findCreate(ctx, requestID)
-	if found {
-		if err != nil {
-			// The located issue could not be fresh-read; keep the known ID.
-			return issue, err
-		}
-		if !hasLabel(issue.Labels, protocol.TemporaryIgnoreLabel) {
-			// The same request already produced an ordinary issue. Reusing it
-			// cannot grant the protection the request now asks for, and a
-			// second create would duplicate the request's issue: fail without
-			// writing and let the caller decide.
-			return issue, &failure{phase: "create issue",
-				cause: "issue #" + issue.ID + " of the same request already exists without " + protocol.TemporaryIgnoreLabel + "; a protected creation cannot reuse it"}
-		}
-		return h.verifyProtectedCreate(issue, marker)
-	}
-	if err != nil {
-		return protocol.Issue{}, &protocol.PreflightError{Err: err}
-	}
-
-	args := []string{"issue", "create", "--repo", h.project.Repo,
-		"--title", title, "--body", fullBody}
-	if h.project.RequiredLabel != "" {
-		args = append(args, "--label", h.project.RequiredLabel)
-	}
-	args = append(args, "--label", protocol.TemporaryIgnoreLabel)
-
-	out, werr := h.gh(ctx, "create issue", args...)
-	if werr != nil || issueNumberFromURL(out) == "" {
-		// Uncertain write (CLI error or lost URL receipt): re-read the same
-		// marker once before failing; never blind-write a duplicate issue.
-		if rec, found, rerr := h.findCreate(ctx, requestID); found {
-			if rerr != nil {
-				// Identity located, fresh read failed; keep the known ID.
-				return rec, rerr
-			}
-			return h.verifyProtectedCreate(rec, marker)
-		}
-	}
-	if werr != nil {
-		return protocol.Issue{}, werr
-	}
-	num := issueNumberFromURL(out)
-	if num == "" {
-		return protocol.Issue{}, &failure{phase: "create issue", cause: "create did not return an issue URL to read back"}
-	}
-	fresh, gerr := h.Get(ctx, num)
-	if gerr != nil {
-		// The identity is confirmed by the create receipt even though the
-		// fresh read failed; the caller keeps the issue and reconciles.
-		return protocol.Issue{ID: num}, gerr
-	}
-	return h.verifyProtectedCreate(fresh, marker)
+	issue, _, err := h.CreateWithTemporaryIgnoreProof(ctx, title, body, requestID)
+	return issue, err
 }
 
 // verifyProtectedCreate judges the fresh read-back of a protected create:

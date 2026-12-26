@@ -18,7 +18,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -33,42 +32,114 @@ type labelProof struct {
 	NodeID string `json:"node_id"`
 }
 
-// ghCreateLabel is one entry of the REST create response's labels array:
-// NodeID is the immutable global label id GraphQL exposes as Label.id.
-type ghCreateLabel struct {
-	Name   string `json:"name"`
-	NodeID string `json:"node_id"`
+// ---- proof-carrying create ----
+
+// temporaryIgnoreCreatePreflight resolves, before any write, everything
+// the create write needs and verifies the caller's write capability with
+// the same gh identity:
+//
+//   - the repository node id (the GraphQL createIssue input key);
+//   - the node id of every label the write will attach — a label the
+//     caller cannot resolve by name here would silently drop from a REST
+//     create, so an unresolvable label refuses the operation (zero
+//     creation) instead of creating a claimable issue;
+//   - viewerPermission, the permission of THIS token's identity (not the
+//     repo role of any other credential): attaching labels to a new issue
+//     needs push, i.e. WRITE, MAINTAIN or ADMIN. Anything weaker refuses
+//     before creation.
+//
+// Nothing is created when this fails: the error is a PreflightError the
+// caller may report and retry after fixing.
+func (h *Host) temporaryIgnoreCreatePreflight(ctx context.Context) (string, []string, error) {
+	owner, name, oerr := repoOwnerName(h.project.Repo)
+	if oerr != nil {
+		return "", nil, &protocol.PreflightError{Err: oerr}
+	}
+	// Two labels() aliases, so one round trip resolves both names.
+	query := `query($owner:String!,$name:String!,$req:String!,$ign:String!){repository(owner:$owner,name:$name){id viewerPermission req:label(name:$req){id} ign:label(name:$ign){id}}}`
+	out, gerr := h.graphql(ctx, "verify temporary-ignore create capability", query, []string{
+		"-f", "owner=" + owner, "-f", "name=" + name,
+		"-f", "req=" + h.project.RequiredLabel,
+		"-f", "ign=" + protocol.TemporaryIgnoreLabel,
+	})
+	if gerr != nil {
+		return "", nil, &protocol.PreflightError{Err: gerr}
+	}
+	var r struct {
+		Data struct {
+			Repository *struct {
+				ID               string `json:"id"`
+				ViewerPermission string `json:"viewerPermission"`
+				Req              *struct {
+					ID string `json:"id"`
+				} `json:"req"`
+				Ign *struct {
+					ID string `json:"id"`
+				} `json:"ign"`
+			} `json:"repository"`
+		} `json:"data"`
+	}
+	if uerr := json.Unmarshal([]byte(out), &r); uerr != nil || r.Data.Repository == nil {
+		return "", nil, &protocol.PreflightError{Err: &failure{phase: "verify temporary-ignore create capability",
+			cause: "the repository could not be read for the create capability check"}}
+	}
+	repo := r.Data.Repository
+	switch repo.ViewerPermission {
+	case "ADMIN", "MAINTAIN", "WRITE":
+	default:
+		return "", nil, &protocol.PreflightError{Err: &failure{phase: "verify temporary-ignore create capability",
+			cause: fmt.Sprintf("this token's identity holds %q on the repository, not the push-level access the label-carrying create needs, so the operation was refused before any write", repo.ViewerPermission)}}
+	}
+	if repo.Ign == nil || repo.Ign.ID == "" {
+		return "", nil, &protocol.PreflightError{Err: &failure{phase: "verify temporary-ignore create capability",
+			cause: "the label " + protocol.TemporaryIgnoreLabel + " does not exist in the repository; creating an issue without it would leave the issue claimable, so nothing was created"}}
+	}
+	labelIDs := []string{repo.Ign.ID}
+	if h.project.RequiredLabel != "" {
+		if repo.Req == nil || repo.Req.ID == "" {
+			return "", nil, &protocol.PreflightError{Err: &failure{phase: "verify temporary-ignore create capability",
+				cause: "the project's required label " + h.project.RequiredLabel + " does not exist in the repository, so the protected create was refused before any write"}}
+		}
+		labelIDs = append(labelIDs, repo.Req.ID)
+	}
+	return repo.ID, labelIDs, nil
 }
 
-// proofForLabel extracts the proof for TemporaryIgnoreLabel from the
-// labels array of the create response. An empty node id yields an empty
-// (unusable) proof.
-func proofForLabel(labels []ghCreateLabel) string {
-	for _, l := range labels {
-		if strings.EqualFold(l.Name, protocol.TemporaryIgnoreLabel) {
-			p := labelProof{Name: l.Name, NodeID: l.NodeID}
-			b, err := json.Marshal(p)
-			if err != nil {
+// temporaryIgnoreProofMaxLen bounds the opaque credential the Server
+// persists; real node ids are far shorter, so anything longer is refused
+// rather than stored or trusted.
+const temporaryIgnoreProofMaxLen = 512
+
+// proofFromNodes mints the proof strictly from the labels of the create
+// write's own response. A response without a usable node id for the
+// temporary label yields an empty (unusable) proof — never a fabricated
+// one.
+func proofFromNodes(nodes []ghLabelNode) string {
+	for _, l := range nodes {
+		if strings.EqualFold(l.Name, protocol.TemporaryIgnoreLabel) && l.ID != "" {
+			proof, err := json.Marshal(labelProof{Name: l.Name, NodeID: l.ID})
+			if err != nil || len(proof) > temporaryIgnoreProofMaxLen {
 				return ""
 			}
-			return string(b)
+			return string(proof)
 		}
 	}
 	return ""
 }
 
-// parseProof decodes a stored proof. ok is false for the empty or
-// unusable credential: those callers get the same preserve-only behavior
-// as the plain RemoveTemporaryIgnore.
+// parseProof decodes a stored proof. ok is false for the empty, over-long
+// or unusable credential: those callers get the same preserve-only
+// behavior as the plain RemoveTemporaryIgnore.
 func parseProof(proof string) (labelProof, bool) {
 	var p labelProof
-	if strings.TrimSpace(proof) == "" {
+	if proof == "" || len(proof) > temporaryIgnoreProofMaxLen {
 		return p, false
 	}
 	if err := json.Unmarshal([]byte(proof), &p); err != nil {
 		return labelProof{}, false
 	}
-	if p.NodeID == "" || !strings.EqualFold(p.Name, protocol.TemporaryIgnoreLabel) {
+	if p.NodeID == "" || len(p.NodeID) > temporaryIgnoreProofMaxLen ||
+		!strings.EqualFold(p.Name, protocol.TemporaryIgnoreLabel) {
 		return labelProof{}, false
 	}
 	return p, true
@@ -76,23 +147,21 @@ func parseProof(proof string) (labelProof, bool) {
 
 // ---- proof-carrying create ----
 
-// ghCreateResponse is the subset of the REST create response the proof
-// path reads. `gh api` returns the raw 201 issue representation, whose
-// labels carry name and the immutable node_id — the same string GraphQL
-// exposes as Label.id.
-type ghCreateResponse struct {
-	Number int             `json:"number"`
-	URL    string          `json:"html_url"`
-	Labels []ghCreateLabel `json:"labels"`
-}
-
 // CreateWithTemporaryIgnoreProof behaves like CreateWithTemporaryIgnore
-// but issues the create as `gh api POST repos/{repo}/issues` with the
-// labels in the same write, so the 201 response doubles as the ownership
-// credential for a later RemoveTemporaryIgnoreWithProof. The proof is
-// empty (unusable) whenever it does not come from this create response:
-// a recovered or replayed issue proves nothing about label ownership and
-// must never be minted a proof from a read-back or a marker search.
+// but additionally returns the bounded opaque proof credential minted
+// from the original create write's own response: the GraphQL createIssue
+// mutation returns the created issue with the labels the write attached,
+// including their immutable global node ids. The proof is empty
+// (unusable) whenever it does not come from this create response — a
+// recovered or replayed issue proves nothing about label ownership and is
+// never minted a proof from a read-back, a marker search or a lost
+// receipt.
+//
+// The write is one GraphQL createIssue mutation carrying all label node
+// ids resolved in the preflight; GitHub rejects the WHOLE mutation when a
+// label id cannot be applied (verified live: an unresolvable label id
+// yields createIssue:null plus errors and no issue), so there is no
+// silent label drop and no partial creation.
 func (h *Host) CreateWithTemporaryIgnoreProof(ctx context.Context, title, body, requestID string) (protocol.Issue, string, error) {
 	if requestID == "" {
 		return protocol.Issue{}, "", &failure{phase: "create issue", cause: "request id is empty"}
@@ -103,8 +172,8 @@ func (h *Host) CreateWithTemporaryIgnoreProof(ctx context.Context, title, body, 
 	marker := RequestMarker(requestID)
 	fullBody := createBody(body, requestID)
 
-	// Same preflight as the ordinary create: an unparsable search is a
-	// preflight failure (nothing was written) the caller may retry safely.
+	// Same preflight search as the ordinary create: an unparsable search is
+	// a preflight failure (nothing was written) the caller may retry safely.
 	issue, found, err := h.findCreate(ctx, requestID)
 	if found {
 		if err != nil {
@@ -126,33 +195,50 @@ func (h *Host) CreateWithTemporaryIgnoreProof(ctx context.Context, title, body, 
 		return protocol.Issue{}, "", &protocol.PreflightError{Err: err}
 	}
 
-	args := []string{"api", "repos/" + h.project.Repo + "/issues",
-		"-f", "title=" + title,
-		"-f", "body=" + fullBody}
-	if h.project.RequiredLabel != "" {
-		args = append(args, "-f", "labels[]="+h.project.RequiredLabel)
+	repoID, labelIDs, perr := h.temporaryIgnoreCreatePreflight(ctx)
+	if perr != nil {
+		return protocol.Issue{}, "", perr
 	}
-	args = append(args, "-f", "labels[]="+protocol.TemporaryIgnoreLabel)
+	ids := make([]string, 0, len(labelIDs))
+	for _, id := range labelIDs {
+		ids = append(ids, strconvQuote(id))
+	}
+	mutation := fmt.Sprintf(
+		`mutation($repo:ID!,$title:String!,$body:String!){createIssue(input:{repositoryId:$repo,title:$title,body:$body,labelIds:[%s]}){issue{id number labels(first:100){pageInfo{hasNextPage} nodes{id name}}}}}`,
+		strings.Join(ids, ","))
+	out, werr := h.gh(ctx, "create issue",
+		"api", "graphql", "-f", "query="+mutation,
+		"-f", "repo="+repoID, "-f", "title="+title, "-f", "body="+fullBody)
 
-	out, werr := h.gh(ctx, "create issue", args...)
-	var resp ghCreateResponse
-	perr := json.Unmarshal([]byte(out), &resp)
-	if werr == nil && perr == nil && resp.Number > 0 {
-		// Known write: the proof comes only from this response.
-		num := fmt.Sprintf("%d", resp.Number)
-		fresh, gerr := h.Get(ctx, num)
-		if gerr != nil {
-			// The identity is confirmed by the create receipt even though the
-			// fresh read failed; the caller keeps the issue and reconciles.
-			return protocol.Issue{ID: num}, proofForLabel(resp.Labels), gerr
+	if werr == nil {
+		resp, perr := parseCreateIssueResponse(out)
+		if perr == nil && resp.Number > 0 && !resp.LabelsTruncated {
+			// Known write: the proof comes only from this response.
+			num := fmt.Sprintf("%d", resp.Number)
+			fresh, gerr := h.Get(ctx, num)
+			if gerr != nil {
+				// The identity is confirmed by the create receipt even though
+				// the fresh read failed; the caller keeps the issue and
+				// reconciles.
+				return protocol.Issue{ID: num}, proofFromNodes(resp.Labels), gerr
+			}
+			issue, verr := h.verifyProtectedCreate(fresh, marker)
+			return issue, proofFromNodes(resp.Labels), verr
 		}
-		issue, verr := h.verifyProtectedCreate(fresh, marker)
-		return issue, proofForLabel(resp.Labels), verr
+		if perr == nil && resp.LabelsTruncated {
+			// A created issue whose response truncates the labels cannot be
+			// judged protected or minted a proof: treat as uncertain and
+			// reconcile below.
+			werr = &failure{phase: "create issue", cause: "create response truncated the label list"}
+		} else if perr != nil {
+			werr = perr
+		}
 	}
 
-	// Uncertain write (CLI error, unparsable or empty receipt): re-read the
-	// same marker once before failing; never blind-write a duplicate issue.
-	// A recovered issue carries no create response, hence no proof.
+	// Uncertain write (CLI error, GraphQL rejection or unusable receipt):
+	// re-read the same marker once before failing; never blind-write a
+	// duplicate issue. A recovered issue carries no create response, hence
+	// no proof.
 	if rec, found, rerr := h.findCreate(ctx, requestID); found {
 		if rerr != nil {
 			// Identity located, fresh read failed; keep the known ID.
@@ -164,20 +250,68 @@ func (h *Host) CreateWithTemporaryIgnoreProof(ctx context.Context, title, body, 
 	if werr != nil {
 		return protocol.Issue{}, "", werr
 	}
-	if perr != nil {
-		return protocol.Issue{}, "", &failure{phase: "create issue", cause: "create response was not parsable: " + errString(perr)}
-	}
 	return protocol.Issue{}, "", &failure{phase: "create issue", cause: "create did not return an issue number to read back"}
 }
 
-// ---- proof-carrying removal ----
-
-// ghLabelNode is a GraphQL label node: ID is the global node id, the same
-// immutable string the create response carried as node_id.
-type ghLabelNode struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+// ghCreateIssueResponse is the strict view of the createIssue mutation's
+// response. Pointers distinguish a missing/null field — which makes the
+// receipt unusable — from an empty one.
+// ghCreatedIssue is the raw created-issue node in the mutation response.
+type ghCreatedIssue struct {
+	ID     string `json:"id"`
+	Number int    `json:"number"`
+	Labels *struct {
+		PageInfo struct {
+			HasNextPage bool `json:"hasNextPage"`
+		} `json:"pageInfo"`
+		Nodes []ghLabelNode `json:"nodes"`
+	} `json:"labels"`
 }
+
+// ghCreateIssueWire is the full GraphQL envelope: data.createIssue.issue.
+type ghCreateIssueWire struct {
+	Data struct {
+		CreateIssue *struct {
+			Issue *ghCreatedIssue `json:"issue"`
+		} `json:"createIssue"`
+	} `json:"data"`
+}
+
+// ghCreateIssueResponse is the parsed, validated create receipt.
+type ghCreateIssueResponse struct {
+	Number          int
+	Labels          []ghLabelNode
+	LabelsTruncated bool
+}
+
+// parseCreateIssueResponse extracts the created issue. A null issue with
+// GraphQL errors (the whole mutation was rejected, verified to create
+// nothing) is an error, not a receipt.
+func parseCreateIssueResponse(out string) (ghCreateIssueResponse, error) {
+	var wire ghCreateIssueWire
+	if err := json.Unmarshal([]byte(out), &wire); err != nil {
+		return ghCreateIssueResponse{}, &failure{phase: "create issue", cause: "create response was not parsable"}
+	}
+	if wire.Data.CreateIssue == nil {
+		// createIssue:null with GraphQL errors — the whole mutation was
+		// rejected and, verified live, no issue was created.
+		return ghCreateIssueResponse{}, &failure{phase: "create issue", cause: "the create mutation was rejected"}
+	}
+	if wire.Data.CreateIssue.Issue == nil || wire.Data.CreateIssue.Issue.ID == "" ||
+		wire.Data.CreateIssue.Issue.Number <= 0 || wire.Data.CreateIssue.Issue.Labels == nil {
+
+		return ghCreateIssueResponse{}, &failure{phase: "create issue", cause: "create response is missing the created issue or its labels"}
+	}
+	created := wire.Data.CreateIssue.Issue
+	full := ghCreateIssueResponse{
+		Number:          created.Number,
+		Labels:          created.Labels.Nodes,
+		LabelsTruncated: created.Labels.PageInfo.HasNextPage,
+	}
+	return full, nil
+}
+
+// ---- proof-carrying removal ----
 
 // ghTimelineEvent is one LabeledEvent/UnlabeledEvent node. A nil Label or
 // an empty Label.ID is unidentifiable history and always preserves.
@@ -211,60 +345,98 @@ func (h *Host) ignoreFacts(ctx context.Context, num int) (issueNodeID string, la
 	return issueNodeID, labels, events, nil
 }
 
+// ghPageInfo is the strict pagination view: a missing or null hasNextPage
+// makes the page unusable — an absent field must never be read as "the
+// history ends here".
+type ghPageInfo struct {
+	HasNextPage *bool  `json:"hasNextPage"`
+	EndCursor   string `json:"endCursor"`
+}
+
+func (p ghPageInfo) valid() bool { return p.HasNextPage != nil }
+
+func (p ghPageInfo) hasNext() bool { return p.HasNextPage != nil && *p.HasNextPage }
+
+// ghLabelNode is a GraphQL label node: ID is the global node id, the same
+// immutable string the create response carries.
+type ghLabelNode struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// strictLabelsPage decodes one labels page, rejecting a missing/null
+// repository, issue, labels connection, pageInfo or nodes list: every
+// part must be present and finite for the page to count as facts.
+func strictLabelsPage(out string) (issueID string, nodes []ghLabelNode, pageInfo ghPageInfo, err error) {
+	var r struct {
+		Data struct {
+			Repository *struct {
+				Issue *struct {
+					ID     string `json:"id"`
+					Labels *struct {
+						PageInfo ghPageInfo    `json:"pageInfo"`
+						Nodes    []ghLabelNode `json:"nodes"`
+					} `json:"labels"`
+				} `json:"issue"`
+			} `json:"repository"`
+		} `json:"data"`
+	}
+	if uerr := json.Unmarshal([]byte(out), &r); uerr != nil {
+		return "", nil, ghPageInfo{}, &failure{phase: "read issue labels", cause: "unparsable label page"}
+	}
+	repo := r.Data.Repository
+	if repo == nil || repo.Issue == nil || repo.Issue.Labels == nil {
+		return "", nil, ghPageInfo{}, &failure{phase: "read issue labels", cause: "the label page is missing the issue or its labels"}
+	}
+	if !repo.Issue.Labels.PageInfo.valid() || repo.Issue.Labels.Nodes == nil {
+		return "", nil, ghPageInfo{}, &failure{phase: "read issue labels", cause: "the label page is missing pagination or node facts; the list cannot be judged complete"}
+	}
+	return repo.Issue.ID, repo.Issue.Labels.Nodes, repo.Issue.Labels.PageInfo, nil
+}
+
 func (h *Host) graphqlIssueLabels(ctx context.Context, owner, name string, num int) (string, []ghLabelNode, error) {
 	const q = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){id labels(first:100){pageInfo{hasNextPage endCursor} nodes{id name}}}}}`
 	issueNodeID := ""
 	var labels []ghLabelNode
-	cursor := ""
+	cursor, prevCursor := "", ""
 	for page := 0; page < maxLabelEventPages; page++ {
-		var query string
-		var args []string
-		if cursor == "" {
-			query = q
-			args = []string{"-f", "owner=" + owner, "-f", "name=" + name, "-f", fmt.Sprintf("number=%d", num)}
-		} else {
+		query := q
+		if cursor != "" {
 			// The cursor is GitHub's own opaque base64 token from the
 			// previous page's endCursor, embedded with %q escaping.
 			query = strings.Replace(q, "labels(first:100){",
 				fmt.Sprintf("labels(first:100,after:%s){", strconvQuote(cursor)), 1)
-			args = []string{"-f", "owner=" + owner, "-f", "name=" + name, "-f", fmt.Sprintf("number=%d", num)}
 		}
-		out, err := h.graphql(ctx, "read issue labels", query, args)
+		out, err := h.graphql(ctx, "read issue labels", query, []string{
+			"-f", "owner=" + owner, "-f", "name=" + name,
+			// Int! variables must arrive as JSON numbers: gh's -f always
+			// sends strings, so -F is required (verified live: -f number=
+			// fails with "Could not coerce value to Int").
+			"-F", fmt.Sprintf("number=%d", num),
+		})
 		if err != nil {
 			return "", nil, err
 		}
-		var r struct {
-			Data struct {
-				Repository struct {
-					Issue struct {
-						ID     string `json:"id"`
-						Labels struct {
-							PageInfo struct {
-								HasNextPage bool   `json:"hasNextPage"`
-								EndCursor   string `json:"endCursor"`
-							} `json:"pageInfo"`
-							Nodes []ghLabelNode `json:"nodes"`
-						} `json:"labels"`
-					} `json:"issue"`
-				} `json:"repository"`
-			} `json:"data"`
+		issueID, nodes, pageInfo, err := strictLabelsPage(out)
+		if err != nil {
+			return "", nil, err
 		}
-		if uerr := json.Unmarshal([]byte(out), &r); uerr != nil {
-			return "", nil, &failure{phase: "read issue labels", cause: "unparsable label page"}
-		}
-		iss := r.Data.Repository.Issue
-		if iss.ID == "" {
+		if issueID == "" {
 			return "", nil, &failure{phase: "read issue labels", cause: fmt.Sprintf("issue #%d not readable", num)}
 		}
-		issueNodeID = iss.ID
-		labels = append(labels, iss.Labels.Nodes...)
-		if !iss.Labels.PageInfo.HasNextPage {
+		if issueNodeID != "" && issueID != issueNodeID {
+			return "", nil, &failure{phase: "read issue labels", cause: "the issue identity changed between label pages; the read cannot be trusted"}
+		}
+		issueNodeID = issueID
+		labels = append(labels, nodes...)
+		if !pageInfo.hasNext() {
 			return issueNodeID, labels, nil
 		}
-		cursor = iss.Labels.PageInfo.EndCursor
-		if cursor == "" {
-			return "", nil, &failure{phase: "read issue labels", cause: "label pagination ended without a cursor; the label list may be incomplete"}
+		cursor = pageInfo.EndCursor
+		if cursor == "" || cursor == prevCursor {
+			return "", nil, &failure{phase: "read issue labels", cause: "label pagination stalled (missing or repeated cursor); the label list may be incomplete"}
 		}
+		prevCursor = cursor
 	}
 	return "", nil, &failure{phase: "read issue labels",
 		cause: fmt.Sprintf("label list exceeds %d pages (%d labels); it cannot be verified exhaustively", maxLabelEventPages, len(labels))}
@@ -273,30 +445,27 @@ func (h *Host) graphqlIssueLabels(ctx context.Context, owner, name string, num i
 func (h *Host) graphqlLabelEvents(ctx context.Context, owner, name string, num int) ([]ghTimelineEvent, error) {
 	const q = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){timelineItems(first:100,itemTypes:[LABELED_EVENT,UNLABELED_EVENT]){pageInfo{hasNextPage endCursor} nodes{__typename ... on LabeledEvent{label{id name}} ... on UnlabeledEvent{label{id name}}}}}}}`
 	var events []ghTimelineEvent
-	cursor := ""
+	cursor, prevCursor := "", ""
 	for page := 0; page < maxLabelEventPages; page++ {
-		var query string
-		args := []string{"-f", "owner=" + owner, "-f", "name=" + name, "-f", fmt.Sprintf("number=%d", num)}
-		if cursor == "" {
-			query = q
-		} else {
+		query := q
+		if cursor != "" {
 			query = strings.Replace(q, "timelineItems(first:100,itemTypes:",
 				fmt.Sprintf("timelineItems(first:100,after:%s,itemTypes:", strconvQuote(cursor)), 1)
 		}
-		out, err := h.graphql(ctx, "read label history", query, args)
+		out, err := h.graphql(ctx, "read label history", query, []string{
+			"-f", "owner=" + owner, "-f", "name=" + name,
+			"-F", fmt.Sprintf("number=%d", num),
+		})
 		if err != nil {
 			return nil, err
 		}
 		var r struct {
 			Data struct {
-				Repository struct {
-					Issue struct {
-						TimelineItems struct {
-							PageInfo struct {
-								HasNextPage bool   `json:"hasNextPage"`
-								EndCursor   string `json:"endCursor"`
-							} `json:"pageInfo"`
-							Nodes []ghTimelineEvent `json:"nodes"`
+				Repository *struct {
+					Issue *struct {
+						TimelineItems *struct {
+							PageInfo ghPageInfo        `json:"pageInfo"`
+							Nodes    []ghTimelineEvent `json:"nodes"`
 						} `json:"timelineItems"`
 					} `json:"issue"`
 				} `json:"repository"`
@@ -305,15 +474,23 @@ func (h *Host) graphqlLabelEvents(ctx context.Context, owner, name string, num i
 		if uerr := json.Unmarshal([]byte(out), &r); uerr != nil {
 			return nil, &failure{phase: "read label history", cause: "unparsable timeline page"}
 		}
-		items := r.Data.Repository.Issue.TimelineItems
+		repo := r.Data.Repository
+		if repo == nil || repo.Issue == nil || repo.Issue.TimelineItems == nil {
+			return nil, &failure{phase: "read label history", cause: "the timeline page is missing the issue or its label history"}
+		}
+		items := repo.Issue.TimelineItems
+		if !items.PageInfo.valid() || items.Nodes == nil {
+			return nil, &failure{phase: "read label history", cause: "the timeline page is missing pagination or node facts; the history cannot be judged complete"}
+		}
 		events = append(events, items.Nodes...)
-		if !items.PageInfo.HasNextPage {
+		if !items.PageInfo.hasNext() {
 			return events, nil
 		}
 		cursor = items.PageInfo.EndCursor
-		if cursor == "" {
-			return nil, &failure{phase: "read label history", cause: "timeline pagination ended without a cursor; the history may be incomplete"}
+		if cursor == "" || cursor == prevCursor {
+			return nil, &failure{phase: "read label history", cause: "timeline pagination stalled (missing or repeated cursor); the history may be incomplete"}
 		}
+		prevCursor = cursor
 	}
 	return nil, &failure{phase: "read label history",
 		cause: fmt.Sprintf("label history exceeds %d pages (%d events); it cannot be verified exhaustively", maxLabelEventPages, len(events))}
@@ -321,6 +498,8 @@ func (h *Host) graphqlLabelEvents(ctx context.Context, owner, name string, num i
 
 // graphql runs one `gh api graphql` call and rejects any GraphQL-level
 // errors array: a partial response is never treated as complete facts.
+// Diagnostics carry only bounded, fixed wording — never the provider's
+// raw response text and never the proof credential.
 func (h *Host) graphql(ctx context.Context, phase, query string, args []string) (string, error) {
 	all := append([]string{"api", "graphql", "-f", "query=" + query}, args...)
 	out, err := h.gh(ctx, phase, all...)
@@ -336,12 +515,7 @@ func (h *Host) graphql(ctx context.Context, phase, query string, args []string) 
 		return "", &failure{phase: phase, cause: "unparsable GraphQL response"}
 	}
 	if len(r.Errors) > 0 {
-		msgs := make([]string, 0, len(r.Errors))
-		for _, e := range r.Errors {
-			msgs = append(msgs, e.Message)
-		}
-		sort.Strings(msgs)
-		return "", &failure{phase: phase, cause: "GraphQL errors: " + strings.Join(msgs, "; ")}
+		return "", &failure{phase: phase, cause: fmt.Sprintf("GraphQL rejected the call with %d error(s)", len(r.Errors))}
 	}
 	return out, nil
 }
@@ -412,6 +586,16 @@ func (h *Host) RemoveTemporaryIgnoreWithProof(ctx context.Context, issueID, requ
 
 	labeled, unlabeled, unidentifiable := 0, 0, 0
 	for _, e := range events {
+		// The typename is judged FIRST: an event type this contract does
+		// not know is unidentifiable history even when its label id does
+		// not match the proof — the proof cannot vouch for what it cannot
+		// read.
+		switch e.Type {
+		case "LabeledEvent", "UnlabeledEvent":
+		default:
+			unidentifiable++
+			continue
+		}
 		if e.Label == nil || e.Label.ID == "" {
 			unidentifiable++
 			continue
@@ -424,8 +608,6 @@ func (h *Host) RemoveTemporaryIgnoreWithProof(ctx context.Context, issueID, requ
 			labeled++
 		case "UnlabeledEvent":
 			unlabeled++
-		default:
-			unidentifiable++
 		}
 	}
 	if unidentifiable > 0 {
@@ -477,24 +659,31 @@ func (h *Host) RemoveTemporaryIgnoreWithProof(ctx context.Context, issueID, requ
 // reconciliation shared by the plain and proof removals: verify the issue
 // is readable and carries this request's marker before anything else, and
 // treat an already-absent label as a read-only fact.
+// removeTemporaryIgnorePreflight carries the request binding and absence
+// reconciliation shared by the plain and proof removals: verify the issue
+// is readable and carries this request's marker before anything else, and
+// treat an already-absent label as a read-only fact. Every preflight
+// failure happens before any write, so it is wrapped in a PreflightError
+// — the caller must be able to distinguish "nothing written, may retry"
+// from an uncertain mutation instead of left pending forever.
 func (h *Host) removeTemporaryIgnorePreflight(ctx context.Context, issueID, requestID string) (protocol.Issue, error) {
 	if err := requiredLabelConflicts(h.project); err != nil {
 		return protocol.Issue{}, &protocol.PreflightError{Err: err}
 	}
 	num, err := issueNumber(issueID)
 	if err != nil {
-		return protocol.Issue{}, err
+		return protocol.Issue{}, &protocol.PreflightError{Err: err}
 	}
 	before, err := h.Get(ctx, num)
 	if err != nil {
 		// Without a readable issue the request binding cannot be verified:
 		// fail closed, no mutation.
-		return protocol.Issue{}, &failure{phase: "remove temporary ignore",
-			cause: "cannot verify that issue #" + num + " carries this request's marker: " + errString(err)}
+		return protocol.Issue{}, &protocol.PreflightError{Err: &failure{phase: "remove temporary ignore",
+			cause: "cannot verify that issue #" + num + " carries this request's marker: " + errString(err)}}
 	}
 	if !strings.Contains(before.Body, RequestMarker(requestID)) {
-		return before, &failure{phase: "remove temporary ignore",
-			cause: "issue #" + num + " does not carry this request's marker; refusing to change its labels"}
+		return before, &protocol.PreflightError{Err: &failure{phase: "remove temporary ignore",
+			cause: "issue #" + num + " does not carry this request's marker; refusing to change its labels"}}
 	}
 	return before, nil
 }

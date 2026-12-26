@@ -42,7 +42,8 @@ func TestCreateWithTemporaryIgnoreSingleWrite(t *testing.T) {
 	// the marker in one call and that no second label write is issued.
 	fakeBin(t, []fakeRule{
 		{"issue list --repo acme/demo --state all --search*", "0", "[]\\n", ""},
-		{"issue create --repo acme/demo*", "0", "https://github.com/acme/demo/issues/9\\n", ""},
+		{"*viewerPermission*", "0", tiPreflightGraphQL(otherLabelNodeID), ""},
+		{"*createIssue(input:*", "0", tiCreateMutationOK() + "\\n", ""},
 		{tiViewArgs, "0", tiIssueJSON(`{"name":"clickvibe"},{"name":"clickvibe:ignore"}`, tiBodyMarker) + "\\n", ""},
 	}...)
 	h := tiHost(t)
@@ -54,12 +55,11 @@ func TestCreateWithTemporaryIgnoreSingleWrite(t *testing.T) {
 		t.Fatalf("unexpected issue: %+v", issue)
 	}
 	full := tiLog(t)
-	if !strings.Contains(full, "issue create") {
-		t.Fatal("create never ran")
+	if strings.Count(full, "createIssue(input:") != 1 {
+		t.Fatalf("create must be exactly one createIssue mutation: %s", full)
 	}
-	if strings.Count(full, "--label") != 2 ||
-		!strings.Contains(full, "--label clickvibe ") && !strings.Contains(full, "--label clickvibe\\t") ||
-		!strings.Contains(full, "--label clickvibe:ignore") {
+	// Both labels ride in the same write as resolved node ids.
+	if !strings.Contains(full, proofLabelNodeID) || !strings.Contains(full, otherLabelNodeID) {
 		t.Fatalf("create must carry both labels in one write: %s", full)
 	}
 	if strings.Contains(full, "issue edit") || strings.Contains(full, "issues/9/labels") {
@@ -142,7 +142,9 @@ func TestCreateWithTemporaryIgnoreRefusesOrdinaryIssueOfSameRequest(t *testing.T
 func TestCreateWithTemporaryIgnoreReadBackMissingLabel(t *testing.T) {
 	fakeBin(t, []fakeRule{
 		{"issue list --repo acme/demo --state all --search*", "0", "[]\\n", ""},
-		{"issue create --repo acme/demo*", "0", "https://github.com/acme/demo/issues/9\\n", ""},
+		{"*viewerPermission*", "0", tiPreflightGraphQL(otherLabelNodeID), ""},
+		{"*createIssue(input:*", "0",
+			`{"data":{"createIssue":{"issue":{"id":"` + proofIssueNodeID + `","number":9,"labels":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"` + otherLabelNodeID + `","name":"clickvibe"}]}}}}}` + "\\n", ""},
 		{tiViewArgs, "0", tiIssueJSON(`{"name":"clickvibe"}`, tiBodyMarker) + "\\n", ""},
 	}...)
 	h := tiHost(t)
@@ -158,7 +160,8 @@ func TestCreateWithTemporaryIgnoreReadBackMissingLabel(t *testing.T) {
 func TestCreateWithTemporaryIgnoreLostReceiptRecovers(t *testing.T) {
 	fakeBin(t, []fakeRule{
 		{"@1:issue list --repo acme/demo --state all --search *", "0", "[]\\n", ""},
-		{"issue create --repo acme/demo*", "1", "", "gh: connection reset\\n"},
+		{"*viewerPermission*", "0", tiPreflightGraphQL(otherLabelNodeID), ""},
+		{"*createIssue(input:*", "1", "", "gh: connection reset\\n"},
 		{"@2:issue list --repo acme/demo --state all --search *", "0",
 			`[` + tiIssueJSON(`{"name":"clickvibe"}`, tiBodyMarker) + "]" + "\\n", ""},
 		{tiViewArgs, "0",
@@ -172,7 +175,7 @@ func TestCreateWithTemporaryIgnoreLostReceiptRecovers(t *testing.T) {
 	if issue.ID != "9" {
 		t.Fatalf("expected recovered issue 9, got %+v", issue)
 	}
-	if strings.Count(tiLog(t), "issue create") != 1 {
+	if strings.Count(tiLog(t), "createIssue(input:") != 1 {
 		t.Fatal("uncertain create must never be re-driven")
 	}
 }
@@ -180,7 +183,8 @@ func TestCreateWithTemporaryIgnoreLostReceiptRecovers(t *testing.T) {
 func TestCreateWithTemporaryIgnoreFreshReadFailsKeepsIdentity(t *testing.T) {
 	fakeBin(t, []fakeRule{
 		{"issue list --repo acme/demo --state all --search*", "0", "[]\\n", ""},
-		{"issue create --repo acme/demo*", "0", "https://github.com/acme/demo/issues/9\\n", ""},
+		{"*viewerPermission*", "0", tiPreflightGraphQL(otherLabelNodeID), ""},
+		{"*createIssue(input:*", "0", tiCreateMutationOK() + "\\n", ""},
 		{tiViewArgs, "1", "", "gh: HTTP 502\\n"},
 	}...)
 	h := tiHost(t)
