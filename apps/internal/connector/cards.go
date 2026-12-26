@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -779,6 +780,31 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 		return
 	}
 	if actErr != nil {
+		if b.Action == "reply" {
+			// Follow Engine.Act's sentinel mapping. An unknown outcome is
+			// never a definite failure: tell the operator to verify on the
+			// Web ticket instead of resubmitting, and record it as
+			// unconfirmed. Every other reply error means the server refused
+			// or failed the write before it landed, so the reply was not
+			// sent and the operator may retry through a fresh entry point.
+			// unknown; 409 is the write-time conflict that never landed.
+			var pe *phaseErr
+			if errors.As(actErr, &pe) {
+				if pe.Status == 503 {
+					report(auditUnconfirmed, errMessage(actErr, h.secrets), "reply result unknown")
+					fail("#"+b.Issue+" 答复待核实", "答复写入结果未确认，请勿重复提交；请前往 Web Console 这张工单核对原问题。"+errMessage(actErr, h.secrets))
+					return
+				}
+				if pe.Status == 409 {
+					report(auditFailed, errMessage(actErr, h.secrets), "reply refused, not sent")
+					fail("#"+b.Issue+" 答复未发送", errMessage(actErr, h.secrets))
+					return
+				}
+			}
+			report(auditFailed, errMessage(actErr, h.secrets), "reply not sent")
+			fail("#"+b.Issue+" 答复未发送", errMessage(actErr, h.secrets))
+			return
+		}
 		report(auditFailed, errMessage(actErr, h.secrets), "desk action failed")
 		fail("#"+b.Issue+" 操作失败", errMessage(actErr, h.secrets))
 		return

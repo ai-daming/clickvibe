@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -214,7 +215,7 @@ func TestActiveQuestionCardFailureInformsAndDoesNotRetry(t *testing.T) {
 		t.Fatalf("accept toast: %+v", resp)
 	}
 	patched := fake.waitPatch(t, "om_f1")
-	if !strings.Contains(patched, "操作失败") || !strings.Contains(patched, "write failed") ||
+	if !strings.Contains(patched, "答复未发送") || !strings.Contains(patched, "write failed") ||
 		strings.Contains(patched, "card-secret") || strings.Contains(patched, "vtok-card") ||
 		strings.Contains(patched, "\n") || strings.Contains(patched, `\n`) {
 		t.Fatalf("failure card must inform with a bounded redacted cause: %s", patched)
@@ -237,6 +238,50 @@ func TestActiveQuestionCardFailureInformsAndDoesNotRetry(t *testing.T) {
 	if !live {
 		t.Fatal("question card failure must not unbind or clear the topic binding")
 	}
+}
+
+// A reply whose write outcome cannot be determined must neither claim
+// success nor failure: the card asks the operator to verify on the Web
+// ticket without resubmitting, and the audit records it as unconfirmed.
+func TestActiveQuestionCardUnknownReplyAsksVerifyNotResubmit(t *testing.T) {
+	fake := newCardFake()
+	h, desk := newCardHub(t, fake, t.TempDir())
+	item := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "running",
+		QuestionID: "q-unk",
+		Result: &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "q-unk",
+			Question: "选哪个模型？"}})
+	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	if _, err := h.sendActions(context.Background(), "om_root1", "q-unk-card", item); err != nil {
+		t.Fatal(err)
+	}
+	binds, _ := cardAllBinds(t, waitChan(t, fake.cards).cardRaw)
+	desk.mu.Lock()
+	desk.actErr = fmt.Errorf("%w（评论写入结果未确认：reply-req-1）", protocol.ErrReplyUnknown)
+	desk.mu.Unlock()
+	if resp := h.handleCardAction(cardEvent(t, "ev-u1", "cli_card", "oc_g", "om_u1", "ou_a",
+		bindMap(t, binds["reply"]), map[string]any{"feedback": "B"})); !wantToast(resp, "success", "已受理") {
+		t.Fatalf("accept toast: %+v", resp)
+	}
+	patched := fake.waitPatch(t, "om_u1")
+	if !strings.Contains(patched, "答复待核实") || !strings.Contains(patched, "请勿重复提交") ||
+		!strings.Contains(patched, "Web Console") || !strings.Contains(patched, "reply-req-1") ||
+		strings.Contains(patched, "已提交答复") || strings.Contains(patched, "答复未发送") ||
+		strings.Contains(patched, "\n") || strings.Contains(patched, `\n`) {
+		t.Fatalf("unknown outcome card must ask to verify on Web without resubmitting: %s", patched)
+	}
+	ev := waitAudit(t, desk, func(e protocol.Event) bool {
+		return e.Audit != nil && e.Audit.Entry == auditEntryCardAction && e.Audit.Outcome == auditUnconfirmed
+	})
+	if !strings.Contains(ev.Audit.Reason, "评论写入结果未确认") ||
+		!strings.Contains(ev.Audit.Effect, "reply result unknown") {
+		t.Fatalf("unknown reply audit must stay unconfirmed with its cause: %+v", ev.Audit)
+	}
+	// A replayed click stays deduplicated: no blind second submission.
+	if resp := h.handleCardAction(cardEvent(t, "ev-u1", "cli_card", "oc_g", "om_u1", "ou_a",
+		bindMap(t, binds["reply"]), map[string]any{"feedback": "B"})); !wantToast(resp, "error", "已提交过") {
+		t.Fatalf("unknown-outcome click replay must not retry: %+v", resp)
+	}
+	assertActCount(t, desk, 0)
 }
 
 // An ordinary Feishu message on an issue with a live active question is
