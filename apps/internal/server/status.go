@@ -172,6 +172,23 @@ type statusView struct {
 	Projects          []projectView             `json:"projects"`
 	Channels          p.Channels                `json:"channels"`
 	AuditPreservation p.AuditPreservationStatus `json:"audit_preservation"`
+	// Issue #982: opt-in per-project task summary (GET
+	// /api/status?project_tasks=1). A nil field means the caller did not
+	// opt in, so plain /api/status callers keep the exact old envelope;
+	// present-but-empty and explicit zeros stay representable.
+	ProjectTasks *[]projectTaskSummaryView `json:"project_tasks,omitempty"`
+}
+
+// projectTaskSummaryView is one configured project's row of the Runner 与
+// Team per-project task overview. Running counts active teams of the
+// project; available counts queued issues waiting to be claimed. A
+// per-project availability read failure omits available and adds a
+// bounded, redacted diagnostic instead of presenting an unknown count as 0.
+type projectTaskSummaryView struct {
+	Project        string  `json:"project"`
+	Running        int     `json:"running"`
+	Available      *int    `json:"available,omitempty"`
+	AvailableError *string `json:"available_error,omitempty"`
 }
 
 // runnerViews projects the registry: the copies happen inside the lock, the
@@ -380,19 +397,27 @@ func (s *Server) projectViews(ctx context.Context, now time.Time) []projectView 
 // statusSnapshot assembles the whole overview at a single instant. The
 // channel health comes from the desk's optional ChannelStatus; without it
 // both channels report disabled, exactly what "not enabled" means here.
-func (s *Server) statusSnapshot(ctx context.Context, desk http.Handler) statusView {
+func (s *Server) statusSnapshot(ctx context.Context, desk http.Handler, projectTasks bool) statusView {
 	channels := p.Channels{Intake: p.ChannelStatus{State: "disabled"}, Feishu: p.ChannelStatus{State: "disabled"}}
 	if c, ok := desk.(interface{ ChannelStatus() p.Channels }); ok {
 		channels = c.ChannelStatus()
 	}
 	now := s.now()
-	return statusView{
+	v := statusView{
 		Runners:           s.runnerViews(now),
 		Teams:             s.activeTeams(now),
 		Projects:          s.projectViews(ctx, now),
 		Channels:          channels,
 		AuditPreservation: s.AuditPreservationStatus(ctx),
 	}
+	// Issue #982 skeleton: only the opt-in routing and the shape. Counts
+	// themselves (reads over the available state and the active Team
+	// snapshot) are filled in by the downstream implementation; the empty
+	// slice keeps the envelope present-but-empty rather than missing.
+	if projectTasks {
+		v.ProjectTasks = &[]projectTaskSummaryView{}
+	}
+	return v
 }
 
 // serveStatus answers the authenticated overview. The response is a
@@ -404,5 +429,8 @@ func (s *Server) serveStatus(w http.ResponseWriter, r *http.Request, desk http.H
 	defer cancel()
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(s.statusSnapshot(ctx, desk))
+	// Issue #982: only an explicit opt-in adds project_tasks; plain
+	// /api/status callers keep the old envelope byte-for-byte.
+	projectTasks := r.URL.Query().Get("project_tasks") == "1"
+	_ = json.NewEncoder(w).Encode(s.statusSnapshot(ctx, desk, projectTasks))
 }
