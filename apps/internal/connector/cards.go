@@ -204,39 +204,51 @@ func (h *feishuHub) recordCardFSRef(convID, project, issue, msgID, fact string) 
 }
 
 // bindStartCardFSRef re-binds the pre-issue「开始开发」card's ledger ref to
-// the confirmed created issue (#954). Evidence used — never the display
-// PATCH alone: the card itself was confirmed sent before the issue existed
-// (its send recorded a card ref with fact "start" and no issue), and the
+// the confirmed created issue (#954). Evidence used — never a display PATCH
+// alone: the card itself was confirmed sent before the issue existed (its
+// send recorded a card ref with fact "start" and no issue), and the
 // engine's own claim (claimStartProgressLocked, persisted with the binding)
 // proves this exact message is the issue's progress slot. Only such an
 // exact, same-scope pre-issue ref is re-bound: the upsert keeps the precise
 // reference and the start fact in place, never touches another card's
 // attribution, and stays silent when no provable pre-issue ref exists (a
 // card whose ref was already re-bound, or one whose send was never
-// confirmed). A failed or unknown display PATCH never records anything
-// here — binding speaks about the confirmed pre-issue card, not about the
-// unconfirmed write. Best effort like every ledger write.
+// confirmed). The pre-issue check, the slot re-check and the write-back
+// happen in one critical section, so a concurrent re-attribution of this
+// message can never be overwritten between check and write; a failed save
+// rolls the ledger back, reusing the standing store mechanism. A failed or
+// unknown display PATCH never records anything here — binding speaks about
+// the confirmed pre-issue card, not about any unconfirmed write. Best
+// effort like every ledger write.
 func (h *feishuHub) bindStartCardFSRef(convID, project, issue, msgID string) {
 	h.eng.mu.Lock()
-	var job fsJob
-	pre := false
-	if c := h.eng.st.st.Convs[convID]; c != nil {
-		job = fsJob{AppID: c.Bot, Project: project, Chat: c.Chat, Root: c.Root,
-			User: c.User, Who: c.User, Kind: fsChatGrp}
-		for _, r := range h.eng.st.st.Refs {
-			if r.AppID == c.Bot && r.MsgID == msgID && r.Kind == fsRefCard &&
-				r.Issue == "" && r.Fact == "start" &&
-				r.Chat == c.Chat && r.Root == c.Root && r.Project == project {
-				pre = true
-				break
-			}
-		}
-	}
-	h.eng.mu.Unlock()
-	if !pre || job.Chat == "" {
+	defer h.eng.mu.Unlock()
+	c := h.eng.st.st.Convs[convID]
+	if c == nil || c.progressCardIDFor(issue) != msgID {
+		// No provable same-card slot claim: this message is not (or no
+		// longer) the issue's progress slot, so nothing may be re-bound.
 		return
 	}
-	if err := h.recordFSRef(fsCardRef(job, msgID, issue, "start")); err != nil {
+	idx := -1
+	for i, r := range h.eng.st.st.Refs {
+		if r.AppID == c.Bot && r.MsgID == msgID && r.Kind == fsRefCard &&
+			r.Issue == "" && r.Fact == "start" &&
+			r.Chat == c.Chat && r.Root == c.Root && r.Project == project {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	ref := fsCardRef(fsJob{AppID: c.Bot, Project: project, Chat: c.Chat, Root: c.Root,
+		User: c.User, Who: c.User, Kind: fsChatGrp}, msgID, issue, "start")
+	prev := h.eng.st.st.Refs
+	refs := append([]fsRef(nil), prev...)
+	refs[idx] = ref
+	h.eng.st.st.Refs = refs
+	if err := h.eng.st.save(); err != nil {
+		h.eng.st.st.Refs = prev
 		h.logf("intake: feishu 开工卡片引用未重绑: %s", errMessage(err, h.secrets))
 	}
 }
@@ -1102,7 +1114,13 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 		// progress (#954). Otherwise the claim grants the write and the
 		// hold only closes after this PATCH returns.
 		if !h.claimStartCardWrite(id, turn.Item.Issue.ID) {
+			// Yielded display: the binding evidence is the confirmed issue
+			// (turn.Item), the pre-issue card ref recorded at the confirmed
+			// send, and this exact message's persistent slot claim — never a
+			// display PATCH (none went out) and never the progress write's
+			// own outcome, which may still fail or stay unknown (#954).
 			h.settleProgressHold(id, turn.Item.Issue.ID)
+			h.bindStartCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID)
 			h.cardNotice(b.Root, eventID, "已建单 #"+turn.Item.Issue.ID+"，开始开发；开工展示让位于进展卡片，进度将继续更新在本卡片。")
 			return
 		}
