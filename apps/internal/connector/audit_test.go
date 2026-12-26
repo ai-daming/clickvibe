@@ -448,7 +448,7 @@ func TestFeishuAuditCardVersionsProgressAndIntake(t *testing.T) {
 		return e.Audit.Entry == "progress_card_send" && e.Audit.Outcome == "sent"
 	})
 	if first.Audit.MessageID != "om_prog_1" || first.Audit.Version == "" ||
-		first.Project != "demo" || first.Issue != "demo-1" || first.Audit.RequestID != "progress-om_r1" {
+		first.Project != "demo" || first.Issue != "demo-1" || first.Audit.RequestID != fsProgressSendKey("om_r1", "demo-1") {
 		t.Fatalf("progress send receipt lost: %+v", first.Audit)
 	}
 	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "development", Pulse: "实现中"}, false)

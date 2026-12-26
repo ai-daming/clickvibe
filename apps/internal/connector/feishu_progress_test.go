@@ -25,6 +25,7 @@ import (
 type progressReq struct {
 	kind string // "post", "patch" or "delete"
 	id   string // topic root for posts, card message id for patches/deletes
+	uuid string // the dedup uuid the client put in the request body
 	body []byte
 }
 
@@ -34,6 +35,8 @@ type progressReq struct {
 type progressFeishu struct {
 	mu         sync.Mutex
 	seq        int
+	dedup      bool                        // when set, a repeated uuid returns the original message id, like the provider
+	seen       map[string]string           // uuid -> first message id, only with dedup
 	postHook   func(seq int) (int, string) // HTTP status + message id; nil = succeed
 	patchHook  func() (int, int)           // HTTP status + Feishu code; nil = succeed
 	deleteHook func() (int, int)           // HTTP status + Feishu code for recalls; nil = succeed
@@ -57,16 +60,36 @@ func newProgressFeishu(t *testing.T) *progressFeishu {
 	mux.HandleFunc("POST /open-apis/im/v1/messages/", func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		root := strings.Split(strings.Trim(r.URL.Path, "/"), "/")[4]
+		var env struct {
+			UUID string `json:"uuid"`
+		}
+		_ = json.Unmarshal(raw, &env)
 		pf.mu.Lock()
 		pf.posts.Add(1)
 		pf.seq++
 		seq, hook := pf.seq, pf.postHook
 		pf.mu.Unlock()
-		pf.reqs <- progressReq{kind: "post", id: root, body: raw}
+		pf.reqs <- progressReq{kind: "post", id: root, uuid: env.UUID, body: raw}
 		status, id := http.StatusOK, fmt.Sprintf("om_prog_%d", seq)
 		if hook != nil {
 			status, id = hook(seq)
 		}
+		pf.mu.Lock()
+		if pf.dedup {
+			if pf.seen == nil {
+				pf.seen = map[string]string{}
+			}
+			if prev, ok := pf.seen[env.UUID]; ok && status == http.StatusOK {
+				// Provider dedup: the uuid is already spent, no new message is
+				// created and the original message id comes back.
+				pf.mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"code":0,"data":{"message_id":%q}}`, prev)
+				return
+			}
+			pf.seen[env.UUID] = id
+		}
+		pf.mu.Unlock()
 		if status != http.StatusOK {
 			w.WriteHeader(status)
 		}

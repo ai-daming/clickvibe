@@ -49,6 +49,16 @@ const (
 	fsProgressCardBytes = 30000
 )
 
+// fsProgressSendKey derives the per-issue stable send key: each issue's
+// progress card is a distinct provider message, so its dedup uuid — and the
+// audit RequestID that records and later recovers the first send — must
+// differ per card. Sharing "progress-<root>" across issues made the
+// provider's uuid dedup collapse the second issue's first send onto the
+// first issue's card.
+func fsProgressSendKey(root, issue string) string {
+	return "progress-" + root + "/" + issue
+}
+
 // onProgress is the frozen OnProgress callback. Different issues may run
 // concurrently; per-issue order is the Server's contract. Each call performs
 // at most one bounded network step: POST the first card, or PATCH the single
@@ -98,12 +108,13 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	defer cancel()
 	if cardID == "" {
 		card := progressCard(issue, s)
+		key := fsProgressSendKey(root, issue)
 		f := auditFact{Project: project, Issue: issue, Entry: auditEntryProgressSend,
-			RequestID: "progress-" + root, Version: cardVersion(card),
+			RequestID: key, Version: cardVersion(card),
 			Outcome: auditSent, Effect: "stage=" + s.Stage}
 		att := h.beginAttempt(auditAttemptMeta{Kind: "progress_send", ConvID: cid, Target: root,
-			RequestID: "progress-" + root}, f)
-		id, err := h.cli.sendCard(ctx, root, "progress-"+root, card)
+			RequestID: key}, f)
+		id, err := h.cli.sendCard(ctx, root, key, card)
 		if err == nil && (!validFsID(id) || id == root) {
 			err = failf("feishu 进展卡片首发", "服务返回非法消息号")
 		}
@@ -139,11 +150,12 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		return
 	}
 	card := progressCard(issue, s)
+	key := fsProgressSendKey(root, issue)
 	f := auditFact{Project: project, Issue: issue, Entry: auditEntryProgressEdit,
-		RequestID: "progress-" + root, MessageID: cardID, Version: cardVersion(card),
+		RequestID: key, MessageID: cardID, Version: cardVersion(card),
 		Outcome: auditConfirmed, Effect: "stage=" + s.Stage}
 	att := h.beginAttempt(auditAttemptMeta{Kind: "progress_patch", ConvID: cid, Target: cardID,
-		RequestID: "progress-" + root}, f)
+		RequestID: key}, f)
 	if err := h.cli.patchCard(ctx, cardID, card); err != nil {
 		f.Outcome = auditFailed
 		if fsOutcomeUnknown(err) {
