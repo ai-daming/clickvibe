@@ -97,6 +97,11 @@ type fsJob struct {
 	Who            string // isolated engine identity feishu:<type>:<chat>:<root>:<user>
 	Kind           string // p2p or group
 	MsgID          string
+	// ParentID is the exact quoted message id (parent_id) of the incoming
+	// message when it replies to another message; empty otherwise. It is
+	// kept verbatim so later discussion turns can resolve the precise
+	// referenced fact inside the same isolated scope.
+	ParentID string `json:"parent_id,omitempty"`
 	// EventID is the raw platform webhook/socket event correlation accepted
 	// with the queue entry; restart can supplement the received audit fact.
 	EventID string `json:"event_id,omitempty"`
@@ -271,13 +276,14 @@ func (h *feishuHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		root = m.MessageID // the first message anchors the topic
 	}
 	job := fsJob{AppID: h.cfg.AppID, Project: h.cfg.Project,
-		Chat:  m.ChatID,
-		Root:  root,
-		User:  openID,
-		Who:   fsIdentity(m.ChatType, m.ChatID, root, openID),
-		Kind:  m.ChatType,
-		MsgID: m.MessageID,
-		Text:  text, Resources: resources,
+		Chat:     m.ChatID,
+		Root:     root,
+		User:     openID,
+		Who:      fsIdentity(m.ChatType, m.ChatID, root, openID),
+		Kind:     m.ChatType,
+		MsgID:    m.MessageID,
+		ParentID: strings.TrimSpace(m.ParentID),
+		Text:     text, Resources: resources,
 	}
 	first, err := h.enqueue(job, eventID)
 	if err != nil {
