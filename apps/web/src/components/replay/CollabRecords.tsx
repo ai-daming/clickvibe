@@ -56,7 +56,9 @@ function RecordRow({ row, report, onLocate }: {
       <div className="font-medium">
         {actor}
         {ev.kind === 'message'
-          ? ` → ${ev.to ? speaker(ev.to, ev.session) : '接收人未记录'}`
+          ? ev.to === 'all'
+            ? ' 发起群发'
+            : ` → ${ev.to ? speaker(ev.to, ev.session) : '接收人未记录'}`
           : target && ` → ${speaker(target.id, target.session)}${target.session !== ev.session ? `（${runLabel(target.session)}）` : ''}`}
         {ev.delegation ? ` · 派工第 ${ev.delegation} 轮` : ''}
       </div>
