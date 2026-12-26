@@ -4,6 +4,7 @@ import AttachmentEditor, { addDroppedFiles, addPastedFiles, type AttachmentSet }
 import { ApiError, apiGet, apiTalk } from '../api/client'
 import type { ConvView, ProjectStatusView, TalkTurn } from '../api/types'
 import { newClientRef } from '../lib/attachments'
+import { quoteLabel, type TicketQuote } from './TicketDetail'
 import {
   ProjectIdentity,
   projectName,
@@ -22,6 +23,10 @@ interface Props {
   roundTimeoutMs?: number
   onCreated: (turn: TalkTurn) => void
   firstSends?: FirstSends
+  /** #953: one removable ticket-record quote riding into the new
+   *  conversation's first message (payload `record`). */
+  quote?: TicketQuote | null
+  onQuoteRemove?: () => void
 }
 
 const EXAMPLES = [
@@ -67,7 +72,7 @@ export default function StartPage(props: Props) {
   return <StartComposer key={props.project} {...props} firstSends={firstSends} />
 }
 
-function StartComposer({ project, info, read, modelEnabled, roundTimeoutMs, onCreated, firstSends }: Props & { firstSends: FirstSends }) {
+function StartComposer({ project, info, read, modelEnabled, roundTimeoutMs, onCreated, firstSends, quote, onQuoteRemove }: Props & { firstSends: FirstSends }) {
   const [text, setText] = useState('')
   const [atts, setAtts] = useState<AttachmentSet>({ files: [], refs: [] })
   const [busy, setBusy] = useState(false)
@@ -134,7 +139,16 @@ function StartComposer({ project, info, read, modelEnabled, roundTimeoutMs, onCr
     let turn: TalkTurn
     try {
       turn = await apiTalk<TalkTurn>(
-        { conversation_id: '', project, text: trimmed, attachments: [], client_ref: send.ref },
+        {
+          conversation_id: '',
+          project,
+          text: trimmed,
+          attachments: [],
+          client_ref: send.ref,
+          // The quoted record rides only when still present; removing the
+          // chip drops the field entirely.
+          ...(quote ? { record: quote.ref } : {}),
+        },
         atts.files.map((f) => f.file),
         roundTimeoutMs,
       )
@@ -188,6 +202,14 @@ function StartComposer({ project, info, read, modelEnabled, roundTimeoutMs, onCr
       {!modelEnabled && (
         <div role="alert" className="cv-error">
           需求讨论暂时不可用（模型未启用），已建单会话的开发对话与审批不受影响。
+        </div>
+      )}
+      {quote && (
+        <div className="mb-3 flex flex-wrap items-center gap-2 rounded-xl bg-accentSoft px-3 py-2 text-sm ring-1 ring-line" data-testid="start-quote">
+          <span>将引用：{quoteLabel(project, quote.ref.issue_id, quote)}</span>
+          <button type="button" className="cv-button" data-testid="start-quote-remove" onClick={() => onQuoteRemove?.()}>
+            移除引用
+          </button>
         </div>
       )}
       <div

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import App from './App'
+import { resetPendingWritesForTest } from './components/intakeOperation'
 import { jsonResponse, makeConv, makeItem } from './test/helpers'
 
 // Issue #848 outer navigation: project observation keeps logs/usage in the
@@ -22,6 +23,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
   localStorage.clear()
+  resetPendingWritesForTest()
 })
 
 describe('V4 project observation and system center navigation', () => {
@@ -147,7 +149,7 @@ describe('V4 project observation and system center navigation', () => {
     const user = userEvent.setup()
     render(<App />)
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
-    await screen.findByLabelText('开发对话输入框')
+    await screen.findByLabelText('需求讨论输入框')
     await user.click(screen.getByRole('tab', { name: '协作记录' }))
     await screen.findByTestId('collab-members')
     await user.click(screen.getByRole('button', { name: '按成员定位日志' }))
@@ -215,7 +217,7 @@ describe('V4 project observation and system center navigation', () => {
     await waitFor(() => expect(logCalls(paths(calls))).toContain('/api/logs?project=beta&issue=42&page=1'))
     const row = await screen.findByTestId('log-row-beta-42-e1')
     await user.click(within(row).getByRole('button', { name: '打开工单' }))
-    expect(await screen.findByLabelText('开发对话输入框')).toBeInTheDocument()
+    expect(await screen.findByLabelText('需求讨论输入框')).toBeInTheDocument()
     expect(screen.getByLabelText('选择项目')).toHaveValue('beta')
     expect(calls).toContain('/api/issues/discussion?project=beta&issue=42')
 

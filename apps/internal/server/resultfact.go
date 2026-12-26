@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -193,8 +192,12 @@ func (s *Server) checkCommentWaitIdentity(c *p.Comment, pr p.Project, id string,
 	if want == cur {
 		return nil
 	}
+	// The refusal is a locally decidable conflict (nothing was written), so
+	// it carries the reply-guard sentinel: transports distinguish the stale
+	// 409 from a 503 unknown outcome and the caller refreshes instead of
+	// blindly retrying.
 	if cur == "" {
-		return errors.New("当前没有可核实的待答复问题，工单状态可能已变化，请刷新后重试")
+		return fmt.Errorf("%w（当前没有可核实的待答复问题，工单状态可能已变化，请刷新后重试）", p.ErrReplyConflict)
 	}
-	return fmt.Errorf("问题已更新或已处理，请刷新后以最新问题为准（当前等待身份 %s）", cur)
+	return fmt.Errorf("%w（问题已更新或已处理，请刷新后以最新问题为准，当前等待身份 %s）", p.ErrReplyConflict, cur)
 }

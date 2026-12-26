@@ -140,7 +140,7 @@ describe('waiting-for-reply uses the real hold', () => {
         readIntakeSnapshot={vi.fn()}
       />,
     )
-    await user.type(screen.getByLabelText('开发对话输入框'), '部署范围仅限演示环境')
+    await user.type(screen.getByLabelText('需求讨论输入框'), '部署范围仅限演示环境')
     await user.click(screen.getByRole('button', { name: '发送' }))
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled())
   })

@@ -448,6 +448,11 @@ type talkRequest struct {
 	// there and their behaviour is unchanged.
 	ExpectedWaitID optionalString `json:"expected_wait_id"`
 	Attachments    []attachment   `json:"attachments"`
+	// Record is the optional exact ticket-record reference carried with an
+	// assistant question (#953, protocol.TicketRecordRef); accepted on the
+	// conversation path only, in both JSON and multipart payloads. An
+	// unknown or unassociated identity fails explicitly before the round.
+	Record *protocol.TicketRecordRef `json:"record"`
 }
 
 type attachment struct {
@@ -504,6 +509,7 @@ func (h *Handler) talk(w http.ResponseWriter, r *http.Request, user string) {
 		RequestID:      strings.TrimSpace(req.RequestID),
 		ExpectedWaitID: waitID,
 		Attachments:    append(atts, files...),
+		Record:         req.Record,
 	})
 	if err != nil {
 		writeErr(w, err)

@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ApproveButton from './components/ApproveButton'
 import Workspace from './components/Workspace'
+import { resetPendingWritesForTest } from './components/intakeOperation'
 import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { Item } from './api/types'
 
@@ -26,6 +27,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
   localStorage.clear()
+  resetPendingWritesForTest()
 })
 
 function approvalItem(patch: Partial<Item> = {}): Item {
@@ -171,7 +173,7 @@ describe('#845 real approval receipts distinguish approved, queued and merged', 
     // The same ticket gets a new candidate: the old approval receipt belongs
     // to the old candidate and must not be shown for the new one.
     current = approvalItem({ status: 'approval', pr: { ...current.pr, head: 'bbbb2222bbbb2222' } })
-    await user.type(screen.getByLabelText('开发对话输入框'), '核对新候选')
+    await user.type(screen.getByLabelText('需求讨论输入框'), '核对新候选')
     await user.click(screen.getByRole('button', { name: '发送' }))
     await waitFor(() => expect(screen.queryByTestId('approval-notice')).not.toBeInTheDocument())
     expect(writes).toHaveLength(1)
@@ -556,7 +558,7 @@ describe('#845 approve binds the seen candidate and isolates candidates/projects
     current = next
     const itemReadsBefore = reads(mock, '/api/items')
     // Trigger a real refresh through the existing composer (not an approve).
-    await user.type(screen.getByLabelText('开发对话输入框'), '核对当前候选')
+    await user.type(screen.getByLabelText('需求讨论输入框'), '核对当前候选')
     await user.click(screen.getByRole('button', { name: '发送' }))
     await waitFor(() => expect(reads(mock, '/api/items')).toBeGreaterThan(itemReadsBefore))
     await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument())
@@ -654,7 +656,7 @@ describe('#845 non-approve actions never approve delivery', () => {
     render(<Workspace />)
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
     await screen.findAllByRole('button', { name: '批准交付' })
-    await user.type(screen.getByLabelText('开发对话输入框'), '这个候选的测试结果如何？')
+    await user.type(screen.getByLabelText('需求讨论输入框'), '这个候选的测试结果如何？')
     await user.click(screen.getByRole('button', { name: '发送' }))
     await waitFor(() => expect(reads(mock, '/api/conversations/talk')).toBe(1))
     expect(writes).toHaveLength(0)

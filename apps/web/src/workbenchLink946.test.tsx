@@ -79,7 +79,9 @@ async function expectSide() {
 async function expectCurrentIssue(issue: string) {
   const scope = await expectSide()
   const button = await scope.findByRole('button', { name: new RegExp(`#${issue}`) })
-  await expect(button).toHaveAttribute('aria-current', 'true')
+  // The highlight is applied by the focus effect right after the row
+  // renders; wait for it instead of racing the intermediate render.
+  await waitFor(() => expect(button).toHaveAttribute('aria-current', 'true'))
 }
 
 afterEach(() => {

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -185,6 +186,10 @@ func (s *store) sweepArchive(waiting map[string]bool) (sealed, failed []string) 
 		c.Archived = seal
 		c.ArchivedAt = now
 		c.ArchivedRefs = archivedRefs(c.Messages)
+		// Keep the pre-archive list title: the same first-user-sentence rule
+		// the Web list applies to live conversations, bounded so the state
+		// file never keeps an unbounded body copy.
+		c.ArchiveTitle = archiveTitleOf(c.Messages)
 		c.Messages, c.Drafts, c.Pending = nil, nil, nil
 		c.Confirmable = 0
 		sealed = append(sealed, c.ID)
@@ -245,6 +250,72 @@ func archivedRefs(msgs []message) []string {
 		}
 	}
 	return refs
+}
+
+// archiveTitleOf applies the existing unbound list title rule — the first
+// user message's first sentence, at most 42 units of the Web rule's measure
+// — so an archived conversation stays findable by the title it had before
+// archiving. Only the derived bounded title is kept, never the message body.
+func archiveTitleOf(msgs []message) string {
+	for _, m := range msgs {
+		if m.Role != "user" {
+			continue
+		}
+		t := strings.Join(strings.Fields(m.Text), " ")
+		runes := []rune(t)
+		if len(runes) == 0 {
+			continue
+		}
+		line := t
+		for i, r := range runes {
+			if strings.ContainsRune("。！？!?", r) {
+				line = string(runes[:i+1])
+				break
+			}
+		}
+		if utf16Len(line) > maxArchiveTitleUnits {
+			line = truncateTitleUnits(line) + "…"
+		}
+		return line
+	}
+	return ""
+}
+
+// maxArchiveTitleUnits matches the Web derive.ts rule's 42 UTF-16 code
+// units, so a title captured at seal time never shifts against the live
+// rule — including emoji and other astral characters, which count as two.
+const maxArchiveTitleUnits = 42
+
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		n++
+		if r >= 0x10000 {
+			n++
+		}
+	}
+	return n
+}
+
+// truncateTitleUnits cuts at 42 UTF-16 units without splitting a surrogate
+// pair: an astral character straddling the boundary is dropped whole. (The
+// Web rule's raw slice can render a broken half; the archive keeps a valid
+// whole-character prefix, which only differs for that edge case.)
+func truncateTitleUnits(s string) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		w := 1
+		if r >= 0x10000 {
+			w = 2
+		}
+		if n+w > maxArchiveTitleUnits {
+			break
+		}
+		b.WriteRune(r)
+		n += w
+	}
+	return b.String()
 }
 
 // restoreConv validates and unpacks an archived conversation in place.

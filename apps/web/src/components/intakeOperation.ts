@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ApiError, apiGet, apiPost, discussionTimeout } from '../api/client'
-import type { Attachment, ConfirmResult, ConvView, DraftView, TalkTurn } from '../api/types'
+import type { Attachment, ConfirmResult, ConvView, DraftView, TalkTurn, TicketRecordRef } from '../api/types'
 import { continuedDiscussion } from '../lib/derive'
 import { outcomeUnknown } from '../lib/writeintent'
 
@@ -12,10 +12,10 @@ type Talk = {
   text: string
   files: File[]
   refs: Attachment[]
-  // Message markers visible before this send was attempted. A refreshed
-  // snapshot containing a new matching user message proves the connector
-  // journaled it even when the HTTP response reported an error/outage.
-  baseline?: string[]
+  // #953: removable quote carried with the send; re-offered by pendingTalk
+  // so the quote survives navigation alongside the draft.
+  record?: TicketRecordRef
+  quoteLabel?: string
 }
 type Operation = Decision | Talk
 type Pending = {
@@ -47,47 +47,21 @@ function conversationKey(conv: ConvView) {
   return JSON.stringify([conv.project, conv.id])
 }
 
-function messageMarker(message: ConvView['messages'][number]) {
-  const names = (message.attachments ?? []).map((a) => a.name).sort()
-  return JSON.stringify([message.id ?? '', message.seq ?? 0, message.at, message.role, message.text, names])
+// Test hook: drop every unsent private write so a suite run starts from a
+// clean browser-tab state.
+export function resetPendingWritesForTest() {
+  pendingWrites.clear()
+  for (const listener of listeners) listener()
 }
 
-function sentAttachmentNames(operation: Talk) {
-  return [...operation.files.map((file) => file.name), ...operation.refs.map((ref) => ref.name)].sort()
-}
-
-function matchesTalk(message: ConvView['messages'][number], operation: Talk) {
-  if (message.role !== 'user') return false
-  // Attachment-only turns keep their empty text (older relays may store
-  // the placeholder instead of dropping the attachment).
-  const textMatches = message.text === operation.text ||
-    (operation.text === '' && message.text === '[附件]')
-  if (!textMatches) return false
-  const viewNames = (message.attachments ?? []).map((a) => a.name).sort()
-  const sentNames = sentAttachmentNames(operation)
-  return viewNames.length === sentNames.length && viewNames.every((name, index) => name === sentNames[index])
-}
-
-// One copy of each baseline marker is consumed by the matching history line
-// that was already present. Any further matching user message in the
-// refreshed snapshot is the journaled accepted message, never a replay of
-// local unsent input.
-function talkJournaled(operation: Talk, view: ConvView) {
-  if (!operation.baseline) return false
-  const remaining = new Map<string, number>()
-  for (const marker of operation.baseline) remaining.set(marker, (remaining.get(marker) ?? 0) + 1)
-  for (const message of view.messages ?? []) {
-    if (!matchesTalk(message, operation)) continue
-    const marker = messageMarker(message)
-    const count = remaining.get(marker) ?? 0
-    if (count > 0) {
-      remaining.set(marker, count - 1)
-      continue
-    }
-    return true
-  }
-  return false
-}
+// #953: a refreshed snapshot can never prove that THIS send was journaled.
+// The same text and attachment names also match the user's previous message
+// or an identical message sent from another entry point between the stale
+// frontend snapshot and the check, so text guessing would clear a draft that
+// was never delivered. Only the matching POST receipt settles a talk; an
+// uncertain outcome (including the connector's bare 499 cancellation, whose
+// status alone cannot be attributed to the connector rather than a proxy)
+// keeps the draft for the user's explicit check and decision.
 
 export function pendingTalk(conv: ConvView) {
   // #952: under the server's continued-discussion opt-in the private
@@ -166,15 +140,6 @@ export function useIntakeOperation(
       // can stop private writes but says nothing about this message and files.
       if (!conv.issue_id || continued) onTalkReceipt()
       save(key)
-    } else if (
-      continued && pending.state !== 'writing' && operation.kind === 'talk' && talkJournaled(operation, conv)
-    ) {
-      // The connector journaled the original message before reporting the
-      // disabled/uncertain failure. Keep the accepted history and clear only
-      // the local unsent copy: retrying it would duplicate the journaled line.
-      save(key)
-      onTalkReceipt()
-      setNotice('原消息已记录在原会话历史中，未重复发送。')
     } else if (privateBlocked) {
       if (operation.kind !== 'talk') save(key)
       else if (pending.checked) save(key, pending.checked.original)
@@ -250,8 +215,12 @@ export function useIntakeOperation(
       return true
     } catch (err) {
       if (pendingWrites.get(key) !== writing) return false
-      // The connector can cancel its wait after it has persisted a queued talk.
-      const unknown = outcomeUnknown(err) || operation.kind === 'talk' && err instanceof ApiError && err.status === 499
+      // An unknown outcome keeps the draft: no snapshot comparison can prove
+      // this send was journaled (#953), so only the user's explicit check and
+      // decision may clear or resend it. A bare 499 cancellation also stays
+      // unconfirmed: its status alone cannot be attributed to the connector.
+      const unknown = outcomeUnknown(err) ||
+        operation.kind === 'talk' && err instanceof ApiError && err.status === 499
       const conflict = err instanceof ApiError && err.status === 409
       const message = `${operationLabel(operation)}${unknown ? '结果未确认' : '失败'}。${conflict ? '请核对原会话的消息、草稿或相似工单。' : err instanceof Error ? err.message : ''}`
       if (unknown || conflict) save(key, { operation, state: 'unknown', conflict, message })
@@ -271,7 +240,10 @@ export function useIntakeOperation(
           conversation_id: conv.id,
           round: operation.round,
         }, { timeoutMs: discussionTimeout(roundTimeoutMs) })
-        if (turn?.conversation_id !== conv.id) throw new Error('未收到原会话回执')
+        // A 2xx without the expected receipt is not a definite failure: the
+        // write may already be journaled, so it follows the unknown-outcome
+        // path (#953) instead of unlocking a resend.
+        if (turn?.conversation_id !== conv.id) throw new ApiError(200, '未收到原会话回执')
         return turn.item?.issue.id
       }
       const reply = await apiPost<ConfirmResult>('/api/conversations/confirm', {
@@ -280,18 +252,18 @@ export function useIntakeOperation(
         ack: operation.ack,
         ...(operation.reuse ? { reuse: operation.reuse } : {}),
       }, { timeoutMs: operation.reuse ? undefined : discussionTimeout(roundTimeoutMs) })
-      if (!reply?.issue?.id) throw new Error('未收到工单回执')
+      if (!reply?.issue?.id) throw new ApiError(200, '未收到工单回执')
       return reply.issue.id
     })
   }
 
-  const send = (text: string, files: File[], refs: Attachment[], post: () => Promise<void>) =>
+  const send = (text: string, files: File[], refs: Attachment[], record: TicketRecordRef | undefined, quoteLabel: string | undefined, post: () => Promise<void>) =>
     write({
       kind: 'talk',
       text,
       files,
       refs,
-      baseline: (conv.messages ?? []).map(messageMarker),
+      ...(record ? { record, quoteLabel } : {}),
     }, post)
 
   const check = async () => {
@@ -310,12 +282,9 @@ export function useIntakeOperation(
           message: recheckNotice })
         return
       }
-      if (continued && operation.kind === 'talk' && talkJournaled(operation, view)) {
-        save(key)
-        onTalkReceipt()
-        setNotice('原消息已记录在原会话历史中，未重复发送。')
-        return
-      }
+      // No snapshot-based claim: text and attachment names also match older
+      // or foreign messages (#953). The refreshed view is only shown to the
+      // user, who decides whether to keep editing or resend.
       save(key, { ...checking, checked: { view, original } })
     } catch (err) {
       if (pendingWrites.get(key) === checking) {

@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject } from 'react'
 import type { ConvView, Item, Message } from '../api/types'
 import { formatTime, mergeTimeline, roleName } from '../lib/derive'
 import ChatIssueBody, { type BodyDecisionView } from './ChatIssueBody'
@@ -35,6 +35,9 @@ interface Props {
   answerBusy?: boolean
   optionIntent?: { text: string; accepted?: boolean } | null
   onAnswerOption?: (questionId: string, option: string) => void
+  // #953: shared handle on the flow's scroll container so the workspace
+  // can save/restore the per-conversation scroll position.
+  flowScrollRef?: MutableRefObject<HTMLDivElement | null>
 }
 
 const tabs = ['执行动态', '协作记录', '工单正文']
@@ -45,8 +48,8 @@ export default function ChatTimeline(props: Props) {
   return <Thread key={key} {...props} />
 }
 
-function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issueMessages, hideLastDraftText, approvalProps, targetBranch, onOpenProjectRules, round = conv.round, bodyDecision, bodyTabHint, answerBusy, optionIntent, onAnswerOption }: Props) {
-  const scrollRef = useRef<HTMLDivElement>(null)
+function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issueMessages, hideLastDraftText, approvalProps, targetBranch, onOpenProjectRules, round = conv.round, bodyDecision, bodyTabHint, answerBusy, optionIntent, onAnswerOption, flowScrollRef }: Props) {
+  const scrollRef = useRef<HTMLDivElement | null>(null)
   const originRef = useRef<HTMLDivElement>(null)
   const stuckToBottom = useRef(true)
   const tablist = useRef<HTMLDivElement>(null)
@@ -104,7 +107,10 @@ function Thread({ conv, item: candidate, bodyItem: candidateBody, onLocate, issu
 
   const flow = (
     <div
-      ref={scrollRef}
+      ref={(el) => {
+        scrollRef.current = el
+        if (flowScrollRef) flowScrollRef.current = el
+      }}
       data-testid="chat-flow"
       onScroll={(e) => {
         const el = e.currentTarget
@@ -253,6 +259,11 @@ function TimelineMessage({
     >
       {header}
       {!hideText && <SafeMarkdown text={message.text} />}
+      {message.record && (
+        <div data-testid="message-record" className="mt-1 text-xs text-inkMuted">
+          引用工单记录：{recordLabel(message.record)}
+        </div>
+      )}
       {(message.attachments ?? []).map((attachment, index) =>
         <MaterialView key={JSON.stringify([attachment.id, attachment.ref, index])} convID={convID} a={attachment} />,
       )}
@@ -322,6 +333,17 @@ function issueOrigin(conv: ConvView, item: Item | undefined, messages: Message[]
 }
 
 const teamStarted = '团队已接手'
+
+// Bounded locator summary for a message's ticket record reference.
+function recordLabel(ref: NonNullable<Message['record']>): string {
+  const issue = `Issue #${ref.issue_id}`
+  if (ref.comment_id) return `${issue} · 评论`
+  if (ref.event_id) return `${issue} · 团队事件`
+  if (ref.commit_oid) return `${issue} · 提交 ${ref.commit_oid.slice(0, 8)}`
+  if (ref.question_id) return `${issue} · 待办问题`
+  if (ref.todo_id) return `${issue} · 待办`
+  return issue
+}
 
 function transitionLabel(message: Message, issue: string | undefined): string | undefined {
   if (!issue || message.role !== 'server' || !formatTime(message.at)) return

@@ -23,6 +23,8 @@ interface Props extends ApprovalProps {
   onLocate?: (target: OpsLocateTarget) => void
   /** Issue #841: team detail read shared with the standalone team dialog. */
   team?: CanvasTeamProps
+  /** #953: open the standalone ticket detail for this bound issue. */
+  onOpenDetail?: () => void
 }
 
 export default function Canvas(props: Props) {
@@ -33,7 +35,7 @@ export default function Canvas(props: Props) {
   )
 }
 
-function CanvasBody({ conv, item, onLocate, team }: Props) {
+function CanvasBody({ conv, item, onLocate, team, onOpenDetail }: Props) {
   if (!conv.issue_id) {
     const draft = conv.drafts[conv.drafts.length - 1]
     return (
@@ -134,6 +136,11 @@ function CanvasBody({ conv, item, onLocate, team }: Props) {
           <ul className="space-y-1.5 text-accent">
             {issueUrl && <li><a href={issueUrl} target="_blank" rel="noopener noreferrer" className="underline">查看 GitHub Issue</a></li>}
             {prUrl && <li><a href={prUrl} target="_blank" rel="noopener noreferrer" className="underline">查看 PR</a></li>}
+            {onOpenDetail && conv.issue_id && (
+              <li>
+                <button type="button" onClick={onOpenDetail} className="underline" data-testid="canvas-open-detail">工单详情</button>
+              </li>
+            )}
             {onLocate && (
               <>
                 <li><button type="button" onClick={() => onLocate({ view: 'logs', locate })} className="underline">执行日志</button></li>

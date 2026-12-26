@@ -33,6 +33,9 @@ export function makeConv(patch: Partial<ConvView> = {}): ConvView {
     messages: [],
     drafts: [],
     confirms: {},
+    // #953: the server opt-in for continued discussion enables the main
+    // composer; absent would mean the legacy no-talk-after-binding route.
+    continued_discussion: true,
     updated_at: '2025-01-01T00:00:00Z',
     ...patch,
   }

@@ -139,7 +139,10 @@ describe('#841 team dialog lifecycle on same-selection refresh', () => {
 
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 Review target/ }))
+    // First mount waits on /api/items; under a loaded full-suite run the
+    // response can exceed the 1s default, so give the initial wait a bound
+    // wider than the fetch, not the assertion (see lead-ef50ca6b run).
+    await user.click(await screen.findByRole('button', { name: /#42 Review target/ }, { timeout: 10000 }))
     await user.click(await screen.findByRole('button', { name: 'Answer' }))
     await posted
 

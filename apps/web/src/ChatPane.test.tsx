@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ChatPane from './components/ChatPane'
+import { resetPendingWritesForTest } from './components/intakeOperation'
 import SafeMarkdown from './components/SafeMarkdown'
 import type { DetailReadSignal } from './components/chatIssueState'
 import { jsonResponse, makeConv, makeItem } from './test/helpers'
@@ -9,6 +10,7 @@ import { act } from 'react'
 
 afterEach(() => {
   vi.unstubAllGlobals()
+  resetPendingWritesForTest()
 })
 
 function renderChat(conv = makeConv(), item?: ReturnType<typeof makeItem>) {
@@ -58,25 +60,25 @@ function renderChat(conv = makeConv(), item?: ReturnType<typeof makeItem>) {
 }
 
 describe('ChatPane: no-fragmentation flow', () => {
-  it('keeps one composer after issue binding and sends development talk with project + issue', async () => {
+  it('keeps one composer after issue binding and sends requirements talk on the original conversation', async () => {
     const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
       expect(path).toBe('/api/conversations/talk')
       const body = JSON.parse(String(init?.body))
-      // Dev talk locates by project + issue only; conversation_id is
-      // intake-scoped and must not be sent once the issue exists.
-      expect(body).not.toHaveProperty('conversation_id')
-      expect(body).toMatchObject({ project: 'demo', issue: '42', text: '继续补充一个边界情况' })
+      // #953: ordinary input only reaches the conversation's assistant —
+      // never a ticket comment, never an issue-scoped write.
+      expect(body).not.toHaveProperty('issue')
+      expect(body).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '继续补充一个边界情况' })
       return jsonResponse({ conversation_id: 'c1', reply: '' })
     })
     vi.stubGlobal('fetch', fetchMock)
     const item = makeItem()
-    const conv = makeConv({ issue_id: '42', messages: [{ at: '2025-01-01T01:00:00Z', role: 'assistant', text: '已建单' }] })
+    const conv = makeConv({ issue_id: '42', continued_discussion: true, messages: [{ at: '2025-01-01T01:00:00Z', role: 'assistant', text: '已建单' }] })
     const user = userEvent.setup()
     renderChat(conv, item)
     // The composer is still there — no hidden input, no forced tab jump.
-    expect(screen.getByLabelText('开发对话输入框')).toBeInTheDocument()
+    expect(screen.getByLabelText('需求讨论输入框')).toBeInTheDocument()
     expect(screen.getByTestId('issue-divider')).toHaveTextContent('已创建 Issue #42')
-    await user.type(screen.getByLabelText('开发对话输入框'), '继续补充一个边界情况')
+    await user.type(screen.getByLabelText('需求讨论输入框'), '继续补充一个边界情况')
     await user.click(screen.getByRole('button', { name: '发送' }))
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled())
   })
@@ -113,14 +115,14 @@ describe('ChatPane: no-fragmentation flow', () => {
     await user.click(screen.getByTestId('draft-confirm-new'))
     expect(await screen.findByText(/已收到 Issue #42 的回执/)).toBeVisible()
     expect(screen.getByTestId('draft-confirm-new')).toBeDisabled()
-    view.update({ ...conv, issue_id: '42' })
+    view.update({ ...conv, issue_id: '42', continued_discussion: true })
     expect(screen.getByRole('button', { name: '发送' })).toBeEnabled()
-    expect(screen.getByLabelText('开发对话输入框')).toHaveValue('尚未发送的补充')
+    expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('尚未发送的补充')
   })
 
-  it('adds a pasted file to the pending list in development talk', () => {
-    renderChat(makeConv({ issue_id: '42' }), makeItem())
-    const input = screen.getByLabelText('开发对话输入框')
+  it('adds a pasted file to the pending list after binding', () => {
+    renderChat(makeConv({ issue_id: '42', continued_discussion: true }), makeItem())
+    const input = screen.getByLabelText('需求讨论输入框')
     const file = new File(['log'], 'trace.txt', { type: 'text/plain' })
     fireEvent.paste(input, {
       clipboardData: { files: [file], items: [], getData: () => '' },
@@ -268,7 +270,7 @@ describe('ChatPane: decision cards', () => {
   })
 
   it('does not fall back to the issue digest when a proposal has no version id', async () => {
-    const fetchMock = vi.fn(async () => jsonResponse({ ok: true }))
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
     vi.stubGlobal('fetch', fetchMock)
     const item = makeItem({
       status: 'needs_input',
@@ -748,13 +750,16 @@ describe('ChatPane: decision cards', () => {
       proposal: { title: '改', body: '新正文', digest: 'd0', id: 'p9' },
     })
     const user = userEvent.setup()
-    renderChat(makeConv({ issue_id: '42' }), item)
-    expect(screen.getByText(/这里的留言不会代替正文决定/)).toBeVisible()
-    fireEvent.change(screen.getByLabelText('开发对话输入框'), { target: { value: '请补充验收' } })
+    renderChat(makeConv({ issue_id: '42', continued_discussion: true }), item)
+    expect(screen.getByText('需求讨论 · 私有')).toBeVisible()
+    fireEvent.change(screen.getByLabelText('需求讨论输入框'), { target: { value: '请补充验收' } })
     fireEvent.click(screen.getByRole('button', { name: '发送' }))
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
     expect(fetchMock.mock.calls[0][0]).toBe('/api/conversations/talk')
-    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).not.toHaveProperty('accept')
+    const talkBody = JSON.parse(String(fetchMock.mock.calls[0][1]?.body))
+    expect(talkBody).not.toHaveProperty('accept')
+    expect(talkBody).not.toHaveProperty('issue')
+    expect(talkBody).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '请补充验收' })
     await user.click(screen.getByRole('button', { name: '批准交付' }))
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
     expect(fetchMock.mock.calls[1][0]).toBe('/api/actions')
@@ -789,96 +794,82 @@ describe('#835 composer recipients and operation scope', () => {
     const input = screen.getByLabelText('需求讨论输入框')
     fireEvent.change(input, { target: { value: '补充一个边界情况' } })
     fireEvent.paste(input, { clipboardData: { files: [new File(['draft'], 'unsent.txt')], items: [] } })
-    view.update({ ...privateConv, issue_id: '42' }, makeItem())
-    expect(screen.getByText('Lead · 同步至工单评论')).toBeVisible()
-    expect(screen.getByLabelText('开发对话输入框')).toHaveValue('补充一个边界情况')
+    view.update({ ...privateConv, issue_id: '42', continued_discussion: true }, makeItem())
+    expect(screen.getByText('需求讨论 · 私有')).toBeVisible()
+    expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('补充一个边界情况')
     expect(screen.getByRole('button', { name: '移除 unsent.txt' })).toBeEnabled()
   })
 
   it.each([
-    ['running', '方案与开发验证', 'Lead · 同步至工单评论', '等待 Lead 回复'],
-    ['running', '独立审查中', 'Lead · 同步至工单评论', '等待 Lead 回复'],
-    ['running', '等待合入', '工单留言', '合并队列'],
-    ['available', '待领取', '工单留言', '等待团队领取'],
-    ['starting', '启动中', '工单留言', '等待团队启动'],
-    ['paused', '已暂停', '工单留言', '留言不会恢复'],
-    ['approval', '等待批准', '工单留言', '留言不会批准交付或暂停合并'],
-  ])('routes %s / %s using the visible recipient and consequence', async (status, stage, recipient, effect) => {
+    ['running', '方案与开发验证'],
+    ['running', '独立审查中'],
+    ['running', '等待合入'],
+    ['available', '待领取'],
+    ['starting', '启动中'],
+    ['paused', '已暂停'],
+    ['approval', '等待批准'],
+  ])('routes %s / %s as private conversation talk, never a ticket comment', async (status, stage) => {
     const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
     vi.stubGlobal('fetch', fetchMock)
-    const view = renderChat(makeConv({ issue_id: '42' }), makeItem({ status, progress: { stage, pulse: '', needs_action: false } }))
-    expect(screen.getByText(recipient)).toBeVisible()
-    fireEvent.change(screen.getByLabelText('开发对话输入框'), { target: { value: '请确认当前进展' } })
+    renderChat(makeConv({ issue_id: '42', continued_discussion: true }), makeItem({ status, progress: { stage, pulse: '', needs_action: false } }))
+    expect(screen.getByText('需求讨论 · 私有')).toBeVisible()
+    fireEvent.change(screen.getByLabelText('需求讨论输入框'), { target: { value: '请确认当前进展' } })
     fireEvent.click(screen.getByRole('button', { name: '发送' }))
-    expect(await screen.findByText(new RegExp(effect))).toBeVisible()
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled())
     expect(fetchMock.mock.calls).toHaveLength(1)
     expect(fetchMock.mock.calls[0][0]).toBe('/api/conversations/talk')
-    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ project: 'demo', issue: '42', text: '请确认当前进展' })
-    await vi.waitFor(() => expect(view.onRefresh).toHaveBeenCalled())
-  })
-
-  it('stops showing the Lead waiting hint when an actual reply arrives', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ ok: true })))
-    const conv = makeConv({ issue_id: '42' })
-    const view = renderChat(conv, makeItem())
-    fireEvent.change(screen.getByLabelText('开发对话输入框'), { target: { value: '进度怎么样？' } })
-    fireEvent.click(screen.getByRole('button', { name: '发送' }))
-    expect(await screen.findByText(/等待 Lead 回复/)).toBeVisible()
-    view.update({ ...conv, messages: [{ role: 'lead', text: '已开始复核', at: '2026-06-21T00:00:00Z' }] })
-    expect(screen.queryByText(/等待 Lead 回复/)).not.toBeInTheDocument()
-    expect(screen.getByText('已开始复核')).toBeVisible()
-  })
-
-  it('keeps a Lead reply that arrived before the original send was reconciled', async () => {
-    const fetchMock = vi.fn(async () => jsonResponse({ ok: true })).mockRejectedValueOnce(new TypeError('Failed to fetch'))
-    vi.stubGlobal('fetch', fetchMock)
-    const conv = makeConv({ issue_id: '42' })
-    const view = renderChat(conv, makeItem())
-    fireEvent.change(screen.getByLabelText('开发对话输入框'), { target: { value: '请确认进度' } })
-    fireEvent.click(screen.getByRole('button', { name: '发送' }))
-    expect(await screen.findByTestId('intent-pending')).toBeVisible()
-    view.update({ ...conv, messages: [{ role: 'lead', text: '正在跑检查', at: '2026-06-21T00:00:00Z' }] })
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '发送' })) })
-    expect(screen.getByLabelText('开发对话输入框')).toHaveValue('')
-    expect(screen.getByText('正在跑检查')).toBeVisible()
-    expect(screen.queryByText(/等待 Lead 回复/)).not.toBeInTheDocument()
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body))
+    expect(body).not.toHaveProperty('issue')
+    expect(body).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '请确认当前进展' })
   })
 
   it.each([['other', '42'], ['demo', '43']])('keeps late failures and attachments out of %s#%s', async (project, issue) => {
     let fail!: (reason: Error) => void
     const fetchMock = vi.fn(() => new Promise<Response>((_, reject) => { fail = reject }))
     vi.stubGlobal('fetch', fetchMock)
-    const view = renderChat(makeConv({ issue_id: '42' }), makeItem())
-    const input = screen.getByLabelText('开发对话输入框')
-    fireEvent.change(input, { target: { value: '只属于 demo 的评论' } })
+    const view = renderChat(makeConv({ issue_id: '42', continued_discussion: true }), makeItem())
+    const input = screen.getByLabelText('需求讨论输入框')
+    fireEvent.change(input, { target: { value: '只属于 demo 的会话消息' } })
     fireEvent.paste(input, { clipboardData: { files: [new File(['shot'], 'draft.png', { type: 'image/png' })] } })
     expect(screen.getByRole('button', { name: '移除 draft.png' })).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: '发送' }))
-    view.update(makeConv({ project, issue_id: issue }), makeItem({
+    view.update(makeConv({ project, issue_id: issue, continued_discussion: true }), makeItem({
       project, issue: { id: issue, title: '另一张工单', body: '' },
     }))
     await act(async () => fail(new TypeError('Failed to fetch')))
-    expect(screen.getByLabelText('开发对话输入框')).toHaveValue('')
-    expect(screen.queryByRole('button', { name: '移除 draft.png' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    if (project === 'demo') {
+      // Same conversation, different ticket association: the unsent
+      // content follows the conversation (#953), so it is kept here.
+      expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('只属于 demo 的会话消息')
+      // The unresolved send keeps the composer locked for reconciliation,
+      // but the content (and the pending attachment) is preserved.
+      expect(screen.getByRole('button', { name: '移除 draft.png' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: '核对原操作' })).toBeEnabled()
+    } else {
+      // A different conversation never inherits another conversation's
+      // unsent content or late failure.
+      expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('')
+      expect(screen.queryByRole('button', { name: '移除 draft.png' })).not.toBeInTheDocument()
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    }
   })
 
   it('keeps an external issue draft when the server assigns a conversation ID', () => {
-    const external = makeConv({ id: 'external', issue_id: '42', kind: 'development' })
+    const external = makeConv({ id: 'external', issue_id: '42', kind: 'development', continued_discussion: true })
     const view = renderChat(external, makeItem())
-    const input = screen.getByLabelText('开发对话输入框')
+    const input = screen.getByLabelText('需求讨论输入框')
     fireEvent.change(input, { target: { value: '原工单草稿' } })
     fireEvent.paste(input, { clipboardData: { files: [new File(['shot'], 'draft.png', { type: 'image/png' })] } })
     view.update({ ...external, id: 'server-id' })
-    expect(screen.getByLabelText('开发对话输入框')).toHaveValue('原工单草稿')
+    expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('原工单草稿')
     expect(screen.getByRole('button', { name: '移除 draft.png' })).toBeVisible()
   })
 
   it('keeps an unconfirmed pause separate from chat and marks the original request for review', async () => {
     const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => { throw new TypeError('Failed to fetch') })
     vi.stubGlobal('fetch', fetchMock)
-    const view = renderChat(makeConv({ issue_id: '42' }), makeItem())
-    const input = screen.getByLabelText('开发对话输入框')
+    const view = renderChat(makeConv({ issue_id: '42', continued_discussion: true }), makeItem())
+    const input = screen.getByLabelText('需求讨论输入框')
     fireEvent.change(input, { target: { value: '保留原聊天草稿' } })
     fireEvent.click(screen.getByRole('button', { name: '更多操作' }))
     fireEvent.click(screen.getByRole('menuitem', { name: '暂停' }))
@@ -906,8 +897,8 @@ describe('#835 composer recipients and operation scope', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     const item = makeItem({ pr: { id: '7', head: 'candidate-head', branch: 'branch', base: 'dev' } })
-    const view = renderChat(makeConv({ issue_id: '42' }), item)
-    const input = screen.getByLabelText('开发对话输入框')
+    const view = renderChat(makeConv({ issue_id: '42', continued_discussion: true }), item)
+    const input = screen.getByLabelText('需求讨论输入框')
     fireEvent.change(input, { target: { value: '保留聊天草稿' } })
     const openPartial = () => {
       fireEvent.click(screen.getByRole('button', { name: '更多操作' }))
@@ -941,46 +932,37 @@ describe('#835 composer recipients and operation scope', () => {
     expect(fetchMock).toHaveBeenCalledOnce()
   })
 
-  it('does not answer a changed hold when an attachment upload completes late', async () => {
-    let uploaded!: (response: Response) => void
-    const fetchMock = vi.fn((_path: string, _init?: RequestInit) => new Promise<Response>((resolve) => { uploaded = resolve }))
-    vi.stubGlobal('fetch', fetchMock)
-    const conv = makeConv({ issue_id: '42' })
-    const view = renderChat(conv, makeItem({ status: 'needs_input', detail: '旧问题' }))
-    const input = screen.getByLabelText('开发对话输入框')
-    fireEvent.change(input, { target: { value: '选原来的方案' } })
-    fireEvent.paste(input, { clipboardData: { files: [new File(['shot'], 'draft.png', { type: 'image/png' })] } })
-    fireEvent.click(screen.getByRole('button', { name: '发送' }))
-    view.update(conv, makeItem({ status: 'needs_input', detail: '新的问题' }))
-    await act(async () => uploaded(jsonResponse({ ok: true })))
-    expect(screen.getByRole('alert')).toHaveTextContent('附件已送达。工单状态已变化')
-    expect(screen.getByTestId('sent-attachments')).toHaveTextContent('draft.png')
-    expect(input).toHaveValue('选原来的方案')
-    expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(['/api/conversations/talk'])
-  })
-
-  it('reconciles an attachment whose receipt was lost after the answer text was removed', async () => {
+  it('answers a question only with text; attachments must go to the conversation first', async () => {
     const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
-      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
     vi.stubGlobal('fetch', fetchMock)
-    renderChat(makeConv({ issue_id: '42' }), makeItem({ status: 'needs_input' }))
-    const input = screen.getByLabelText('开发对话输入框')
-    fireEvent.change(input, { target: { value: '原答复' } })
+    renderChat(makeConv({ issue_id: '42', continued_discussion: true }), makeItem({
+      status: 'needs_input',
+      result: { kind: 'needs_input', question: '请确认发布区域', wait_id: 'a' },
+    }))
+    const input = screen.getByLabelText('需求讨论输入框')
+    fireEvent.change(input, { target: { value: '华东' } })
     fireEvent.paste(input, { clipboardData: { files: [new File(['shot'], 'draft.png', { type: 'image/png' })] } })
+    fireEvent.click(screen.getByTestId('send-answer'))
+    expect(await screen.findByRole('alert')).toHaveTextContent('答复只发送文字')
+    expect(fetchMock).not.toHaveBeenCalled()
+    // The text and the attachments survive a refused answer gesture.
+    expect(input).toHaveValue('华东')
+    expect(screen.getByRole('button', { name: '移除 draft.png' })).toBeEnabled()
+    // A plain send delivers them to the conversation thread, never the ticket.
     fireEvent.click(screen.getByRole('button', { name: '发送' }))
-    expect(await screen.findByTestId('intent-pending')).toHaveTextContent('原操作为附件发送')
-    fireEvent.change(input, { target: { value: '' } })
-    fireEvent.click(screen.getByRole('button', { name: '核对说明' }))
-    expect(await screen.findByTestId('sent-attachments')).toHaveTextContent('draft.png')
-    expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(['/api/conversations/talk', '/api/conversations/talk'])
-    const [first, retry] = fetchMock.mock.calls.map(([, init]) => JSON.parse(String((init?.body as FormData).get('payload'))))
-    expect(retry).toEqual(first)
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled())
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/conversations/talk')
+    const body = JSON.parse(String((fetchMock.mock.calls[0][1]?.body as FormData).get('payload')))
+    expect(body).not.toHaveProperty('issue')
+    expect(body).not.toHaveProperty('expected_wait_id')
+    expect(body).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '华东' })
   })
 })
 
 
 describe('#876 execution results and wait identity', () => {
   const conv = makeConv({ issue_id: '42' })
+  const conv2 = makeConv({ issue_id: '42', continued_discussion: true })
   const ask = (wait_id: string) => ({ kind: 'needs_input', question: '请确认发布区域', wait_id })
 
   it.each([
@@ -1032,110 +1014,134 @@ describe('#876 execution results and wait identity', () => {
       detail: '等待确认正文修改',
       proposal: { title: '改', body: '新正文', reason: '修正', digest: 'd0', id: 'p9' },
     })
-    renderChat(conv, item)
+    renderChat(conv2, item)
     expect(screen.getByTestId('decision-result')).toHaveTextContent('待人工确认')
-    expect(screen.getByPlaceholderText('填写工单说明…')).toBeVisible()
-    fireEvent.change(screen.getByPlaceholderText('填写工单说明…'), { target: { value: '说明：保留原正文' } })
+    // #953: an unclassified hold no longer turns the composer into a
+    // public reply. The plain send goes to the conversation; the explicit
+    // answer and the ticket actions stay separate gestures.
+    expect(screen.getByText('需求讨论 · 私有')).toBeVisible()
+    fireEvent.change(screen.getByLabelText('需求讨论输入框'), { target: { value: '说明：保留原正文' } })
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '发送' })) })
-    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({
-      action: 'reply', text: '说明：保留原正文', expected_status: 'needs_input', expected_wait_id: '',
-    })
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled())
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/conversations/talk')
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body))
+    expect(body).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '说明：保留原正文' })
+    expect(body).not.toHaveProperty('action')
     fireEvent.click(screen.getByRole('button', { name: '更多操作' }))
     expect(screen.getByRole('menuitem', { name: '恢复' })).toBeEnabled()
   })
 
-  it('keeps the original draft bound when a poll replaces a question with identical wording', async () => {
-    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
+  it('keeps plain talk and the explicit answer separate when a poll replaces the question', async () => {
+    const fetchMock = vi.fn(async (path: string, _init?: RequestInit) => {
+      if (path === '/api/conversations/talk') return jsonResponse({ conversation_id: 'c1', reply: '' })
+      return jsonResponse({ ok: true })
+    })
     vi.stubGlobal('fetch', fetchMock)
-    const view = renderChat(conv, makeItem({ status: 'needs_input', result: ask('a') }))
-    const input = screen.getByLabelText('开发对话输入框')
+    const view = renderChat(conv2, makeItem({ status: 'needs_input', result: ask('a') }))
+    const input = screen.getByLabelText('需求讨论输入框')
     expect(screen.getByTestId('decision-waiting')).toHaveTextContent('请确认发布区域')
+    // A plain send never answers the question, whatever wait it saw.
     fireEvent.change(input, { target: { value: '华东' } })
-    view.update(conv, makeItem({ status: 'needs_input', result: ask('b') }))
+    view.update(conv2, makeItem({ status: 'needs_input', result: ask('b') }))
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '发送' })) })
-    expect(fetchMock).not.toHaveBeenCalled()
-    expect(input).toHaveValue('华东')
-    fireEvent.click(screen.getByRole('button', { name: '已核对，改发当前工单' }))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled())
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/conversations/talk')
+    const talk = JSON.parse(String(fetchMock.mock.calls[0][1]?.body))
+    expect(talk).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '华东' })
+    expect(talk).not.toHaveProperty('expected_wait_id')
+    expect(talk).not.toHaveProperty('question_id')
+    // Answering the replaced question is a separate explicit gesture bound
+    // to the wait identity actually shown.
+    fireEvent.change(screen.getByLabelText('需求讨论输入框'), { target: { value: '选新方案' } })
     await act(async () => { fireEvent.click(screen.getByTestId('send-answer')) })
-    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({
-      action: 'reply', expected_status: 'needs_input', expected_wait_id: 'b',
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/actions')
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toMatchObject({
+      action: 'reply', text: '选新方案', expected_status: 'needs_input', expected_wait_id: 'b',
     })
   })
 
-  it('submits recovery context for a failure through the existing hold action', async () => {
-    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
+  it('never turns a failed hold into an invented question or reply', async () => {
+    const fetchMock = vi.fn(async (path: string, _init?: RequestInit) => jsonResponse(path === '/api/conversations/talk' ? { conversation_id: 'c1', reply: '' } : { ok: true }))
     vi.stubGlobal('fetch', fetchMock)
-    renderChat(conv, makeItem({
+    renderChat(conv2, makeItem({
       status: 'needs_input',
       result: { kind: 'failed', detail: '托管检查超时', wait_id: 'failed-hold' },
     }))
-    fireEvent.change(screen.getByPlaceholderText('填写工单说明…'), { target: { value: '检查服务已恢复' } })
+    // No question is invented, so there is no answer gesture either.
+    expect(screen.queryByTestId('send-answer')).not.toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('需求讨论输入框'), { target: { value: '检查服务已恢复' } })
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '发送' })) })
-    const [path, init] = fetchMock.mock.calls[0]
-    expect(path).toBe('/api/actions')
-    expect(JSON.parse(String(init?.body))).toMatchObject({
-      action: 'reply', text: '检查服务已恢复', expected_status: 'needs_input', expected_wait_id: 'failed-hold',
-    })
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled())
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/conversations/talk')
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body))
+    expect(body).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '检查服务已恢复' })
+    expect(body).not.toHaveProperty('expected_wait_id')
   })
 
-  it('binds an attachment-only draft to the empty wait it started with', async () => {
-    const fetchMock = vi.fn(async () => jsonResponse({ ok: true }))
-    vi.stubGlobal('fetch', fetchMock)
-    const view = renderChat(conv, makeItem())
-    const input = screen.getByLabelText('开发对话输入框')
-    fireEvent.paste(input, { clipboardData: { files: [new File(['log'], 'trace.txt', { type: 'text/plain' })] } })
-    view.update(conv, makeItem({ question_id: 'new-question' }))
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '发送' })) })
-    expect(fetchMock).not.toHaveBeenCalled()
-    expect(screen.getByText(/trace\.txt/)).toBeVisible()
-  })
-
-  it('sends a running Lead answer with its attachment and question ID in one multipart request', async () => {
+  it('delivers an attachment-only send to the conversation even when a question appears', async () => {
     const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
     vi.stubGlobal('fetch', fetchMock)
-    renderChat(conv, makeItem({ status: 'running', question_id: 'lead-q', result: ask('lead-q') }))
-    const input = screen.getByLabelText('开发对话输入框')
+    const view = renderChat(conv2, makeItem())
+    const input = screen.getByLabelText('需求讨论输入框')
+    fireEvent.paste(input, { clipboardData: { files: [new File(['log'], 'trace.txt', { type: 'text/plain' })] } })
+    // A question appearing mid-edit never reroutes the pending send into
+    // an issue write or an answer.
+    view.update(conv2, makeItem({ question_id: 'new-question' }))
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '发送' })) })
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled())
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/conversations/talk')
+    const body = JSON.parse(String((fetchMock.mock.calls[0][1]?.body as FormData).get('payload')))
+    expect(body).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '' })
+    expect(body).not.toHaveProperty('issue')
+    expect(body).not.toHaveProperty('expected_wait_id')
+    expect((fetchMock.mock.calls[0][1]?.body as FormData).getAll('files')).toHaveLength(1)
+  })
+
+  it('keeps a running Lead question answer on the explicit path and the talk on the thread', async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+    renderChat(conv2, makeItem({ status: 'running', question_id: 'lead-q', result: ask('lead-q') }))
+    const input = screen.getByLabelText('需求讨论输入框')
     fireEvent.paste(input, { clipboardData: { files: [new File(['log'], 'trace.txt', { type: 'text/plain' })] } })
     fireEvent.change(input, { target: { value: '华东' } })
+    // Plain send goes to the conversation thread, never the ticket.
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '发送' })) })
-    expect(fetchMock).toHaveBeenCalledOnce()
-    const [path, init] = fetchMock.mock.calls[0]
-    expect(path).toBe('/api/conversations/talk')
-    const body = init?.body as FormData
-    expect(JSON.parse(String(body.get('payload')))).toMatchObject({ text: '华东', expected_wait_id: 'lead-q' })
-    expect(body.getAll('files')).toHaveLength(1)
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled())
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/conversations/talk')
+    const body = JSON.parse(String((fetchMock.mock.calls[0][1]?.body as FormData).get('payload')))
+    expect(body).toMatchObject({ project: 'demo', conversation_id: 'c1', text: '华东' })
+    expect(body).not.toHaveProperty('expected_wait_id')
+    expect(body).not.toHaveProperty('question_id')
+    expect((fetchMock.mock.calls[0][1]?.body as FormData).getAll('files')).toHaveLength(1)
   })
 
   it('keeps historical detail and its existing recovery action when there is no result', () => {
-    renderChat(conv, makeItem({ status: 'needs_input', detail: '早期执行记录' }))
+    renderChat(conv2, makeItem({ status: 'needs_input', detail: '早期执行记录' }))
     expect(screen.getByTestId('decision-result')).toHaveTextContent('早期执行记录')
     expect(screen.queryByTestId('decision-waiting')).not.toBeInTheDocument()
-    expect(screen.getByPlaceholderText('填写工单说明…')).toBeVisible()
+    expect(screen.getByLabelText('需求讨论输入框')).toBeEnabled()
     fireEvent.click(screen.getByRole('button', { name: '更多操作' }))
     expect(screen.getByRole('menuitem', { name: '恢复' })).toBeEnabled()
   })
 
-  it('keeps a plain comment with attachments one talk and retries it verbatim across a question replacement', async () => {
-    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
-      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+  it('keeps a failed plain send intact across a question replacement', async () => {
+    const fetchMock = vi.fn(async () => { throw new TypeError('Failed to fetch') })
     vi.stubGlobal('fetch', fetchMock)
-    const view = renderChat(conv, makeItem({ status: 'needs_input', result: ask('a') }))
-    const input = screen.getByLabelText('开发对话输入框')
-    // #950: with a question shown, a plain send is one ordinary comment
+    const view = renderChat(conv2, makeItem({ status: 'needs_input', result: ask('a') }))
+    const input = screen.getByLabelText('需求讨论输入框')
+    // A plain send with a question shown is one conversation message
     // (text and attachments together) that never answers the question.
     fireEvent.change(input, { target: { value: '华东' } })
     fireEvent.paste(input, { clipboardData: { files: [new File(['log'], 'trace.txt')] } })
     fireEvent.click(screen.getByRole('button', { name: '发送' }))
-    expect(await screen.findByTestId('intent-pending')).toHaveTextContent('工单留言')
-    view.update(conv, makeItem({ status: 'needs_input', result: ask('b') }))
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '发送' })) })
-    expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(['/api/conversations/talk', '/api/conversations/talk'])
-    const [first, retry] = fetchMock.mock.calls.map(([, init]) => JSON.parse(String((init?.body as FormData).get('payload'))))
-    expect(first).toMatchObject({ text: '华东', expected_wait_id: 'a' })
-    expect(first).not.toHaveProperty('question_id')
-    expect(retry).toEqual(first)
-    expect(screen.queryByTestId('sent-attachments')).not.toBeInTheDocument()
-    expect(input).toHaveValue('')
+    expect(await screen.findByText(/发送讨论材料（trace\.txt）结果未确认/)).toBeVisible()
+    view.update(conv2, makeItem({ status: 'needs_input', result: ask('b') }))
+    // The unsent content stays in the composer for the conversation —
+    // question replacement does not consume or reroute it.
+    expect(screen.getByLabelText('需求讨论输入框')).toBeDisabled()
+    expect(screen.getAllByText(/trace\.txt/).length).toBeGreaterThan(0)
+    expect(screen.getByRole('button', { name: '核对原操作' })).toBeEnabled()
   })
 
   it.each(['paused', 'blocked'])('shows consequences and binds the action for %s', async (status) => {
@@ -1176,20 +1182,21 @@ describe('#876 execution results and wait identity', () => {
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({ expected_wait_id: 'new-hold' })
   })
 
-  it.each(['running', 'needs_input'])('reconciles an unknown %s receipt using the original wait ID', async (status) => {
+  it.each(['running', 'needs_input'])('reconciles an unknown %s answer using the original wait ID', async (status) => {
     const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
       .mockRejectedValueOnce(new TypeError('Failed to fetch'))
     vi.stubGlobal('fetch', fetchMock)
     const snapshot = (id: string) => makeItem({ status, question_id: status === 'running' ? id : undefined, result: ask(id) })
-    const view = renderChat(conv, snapshot('a'))
-    fireEvent.change(screen.getByLabelText('开发对话输入框'), { target: { value: '华东' } })
-    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    const view = renderChat(conv2, snapshot('a'))
+    fireEvent.change(screen.getByLabelText('需求讨论输入框'), { target: { value: '华东' } })
+    await act(async () => { fireEvent.click(screen.getByTestId('send-answer')) })
     expect(await screen.findByTestId('intent-pending')).toBeVisible()
-    view.update(conv, snapshot('b'))
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '发送' })) })
+    view.update(conv2, snapshot('b'))
+    await act(async () => { fireEvent.click(screen.getByTestId('send-answer')) })
     const [first, retry] = fetchMock.mock.calls
+    expect(first[0]).toBe('/api/actions')
     expect(retry[0]).toBe(first[0])
-    expect(JSON.parse(String(first[1]?.body))).toMatchObject({ expected_wait_id: 'a' })
+    expect(JSON.parse(String(first[1]?.body))).toMatchObject({ action: 'reply', expected_wait_id: 'a' })
     expect(JSON.parse(String(retry[1]?.body))).toEqual(JSON.parse(String(first[1]?.body)))
   })
 })

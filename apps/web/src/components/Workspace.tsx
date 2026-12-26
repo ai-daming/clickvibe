@@ -21,8 +21,11 @@ import Canvas, { type CanvasTeamProps } from './Canvas'
 import ChatPane from './ChatPane'
 import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionStore'
 import { itemWaitId } from './chatIssueState'
+import { associatedIssues } from './conversationGroups'
 import ConversationList, { ConversationHistory, recentConversationLimit } from './ConversationList'
 import StartPage, { type FirstSends } from './StartPage'
+import TicketDetail, { type TicketQuote } from './TicketDetail'
+import ConversationTodos from './team/ConversationTodos'
 import { approvalCandidateKey, type ApprovalHost } from './ApproveButton'
 import { useApprovalHost } from './approvalRecovery'
 import TeamDialog from './team/TeamDialog'
@@ -62,6 +65,16 @@ interface WorkspaceProps {
 
 function discussionConvId(project: string, issue: string): string {
   return `issue:${project}#${issue}`
+}
+
+// #953: a legacy direct-entry discussion is keyed by a synthetic issue id
+// until the server assigns a real conversation id — it names no source
+// conversation, so the detail opened from it must stay source-less (only
+// 带引用新建对话, never 回原会话). A server-returned id is the verified
+// source (#952 associations): a direct entry to a second linked ticket
+// that carries the bound conversation's id may return to it.
+function hasSourceConversation(conv: Pick<ConvView, 'id'>): boolean {
+  return !conv.id.startsWith('issue:')
 }
 
 async function readDiscussion(project: string, issue: string) {
@@ -367,6 +380,25 @@ function ProjectDesk({
   const [convs, setConvs] = useState<ConvView[]>([])
   const [items, setItems] = useState<Item[]>([])
   const [itemsOrder, setItemsOrder] = useState(0)
+  // #953: the standalone ticket detail dialog. Keyed by exact project+issue
+  // and optionally the originating conversation; closing it never unmounts
+  // the conversation underneath, so the composer draft and position stay.
+  // It dies with the per-project ProjectDesk remount, so it never crosses
+  // projects.
+  const [ticketDetail, setTicketDetail] = useState<{
+    project: string
+    issue: string
+    conversationId?: string
+  } | null>(null)
+  // #953: one removable record quote waiting for its target conversation —
+  // either the original one (handed to its composer once it accepts quotes)
+  // or a new requirements conversation (StartPage sends it as `record`).
+  // Cleared on any other selection or explicit removal; a project switch
+  // remounts ProjectDesk, so quotes never cross projects.
+  const [pendingQuote, setPendingQuote] = useState<TicketQuote | null>(null)
+  // The conversation the quote is destined for ('' = the next new
+  // requirements conversation). Any other selection drops the quote.
+  const [pendingQuoteFor, setPendingQuoteFor] = useState<string>('')
   const snapshotReadSeq = useRef(0)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [conv, setConv] = useState<ConvView | null>(null)
@@ -374,6 +406,14 @@ function ProjectDesk({
   // project+issue: refresh re-reads /api/issues/discussion instead of a
   // conversation id that may not exist yet.
   const [issueTarget, setIssueTarget] = useState<{ project: string; issue: string } | null>(null)
+  // #953: a real direct/legacy ticket entry that landed on a conversation via
+  // a server-verified association (#952) rather than the conversation's own
+  // issue_id. The workbench link keeps naming the exact ticket the entry
+  // named — the displayed conversation's bound issue must not rewrite the
+  // address while this ticket's standalone detail is what the user opened.
+  // Cleared by any other selection, a group click, a new requirement or a
+  // non-associated focus, so it never outlives the entry that set it.
+  const [focusedTicket, setFocusedTicket] = useState<{ project: string; issue: string } | null>(null)
   // #839: a proposal row asks for the issue pane's body tab. Bound to the
   // conversation it was opened for and cleared by ordinary selection.
   const [bodyTabHint, setBodyTabHint] = useState<{ project: string; issue: string; nonce: number } | null>(null)
@@ -420,6 +460,35 @@ function ProjectDesk({
     seq: startDetailRead(),
     order: ++snapshotReadSeq.current,
   }), [startDetailRead])
+  // The standalone ticket detail's own discussion read is the single
+  // approval readback: after an explicit note (or its read-only recheck)
+  // the same read result also updates the shared item facts behind the
+  // conversation view's approval card — no second discussion read.
+  const applyTicketDetailRead = useCallback((project: string, issue: string, item?: Item) => {
+    if (!item) return
+    applyDetail(project, issue, startProjectDetailRead(), item)
+  }, [applyDetail, startProjectDetailRead])
+  // The detail's discussion read-back handler stays identity-stable across
+  // parent re-renders: its own successful bodyDetail write and every polling
+  // tick re-render this component, and a rebuilt handler handed to
+  // TicketDetail would let a refresh that depends on it reset and re-read
+  // in a loop. The open ticket is read through a ref, so the handler still
+  // verifies each read-back against the ticket that is open right now.
+  const ticketDetailRef = useRef(ticketDetail)
+  ticketDetailRef.current = ticketDetail
+  const onTicketDetailDiscussionRead = useCallback(
+    (d: { item?: Item }) => {
+      const current = ticketDetailRef.current
+      if (!current) return
+      const { project, issue } = current
+      // A remount by key keeps another ticket's in-flight note/refresh
+      // from borrowing this detail's state; an out-of-scope read-back
+      // never answers this ticket's facts.
+      if (!d.item || d.item.project !== project || d.item.issue.id !== issue) return
+      applyTicketDetailRead(project, issue, d.item)
+    },
+    [applyTicketDetailRead],
+  )
   // Issue-side discussion of the bound conversation, keyed by conversation
   // and issue identity. The key makes stale data from a previously opened
   // conversation invisible during the in-flight discussion fetch: setConv(B)
@@ -468,11 +537,15 @@ function ProjectDesk({
   // on the next approve attempt, a selection change or a new requirement.
   const [deskNotice, setDeskNotice] = useState<string | null>(null)
 
-  const itemOf = useCallback(
-    (c: ConvView) => {
-      if (!c.issue_id) return undefined
-      const open = items.find((i) => i.project === c.project && i.issue.id === c.issue_id)
-      const detail = bodyDetail && bodyDetail.project === c.project && bodyDetail.issue === c.issue_id
+  // #953: the single authoritative per-(project+issue) fact selection,
+  // shared by the legacy conversation entry (itemOf), the work-start
+  // groups and the conversation todos (itemFor). Desk items are the
+  // base; the displayed ticket's discussion detail read supplements
+  // them under the same staleness/failure rules for every entry.
+  const itemFacts = useCallback(
+    (project: string, issue: string) => {
+      const open = items.find((i) => i.project === project && i.issue.id === issue)
+      const detail = bodyDetail && bodyDetail.project === project && bodyDetail.issue === issue
         ? bodyDetail
         : undefined
       const fresh = detail?.item
@@ -516,8 +589,8 @@ function ProjectDesk({
       }
       if (
         detailFailure &&
-        detailFailure.project === c.project &&
-        detailFailure.issue === c.issue_id &&
+        detailFailure.project === project &&
+        detailFailure.issue === issue &&
         detailFailure.order > detail.order &&
         itemsOrder > detailFailure.order
       ) {
@@ -541,6 +614,10 @@ function ProjectDesk({
       return fresh
     },
     [items, itemsOrder, bodyDetail, detailFailure],
+  )
+  const itemOf = useCallback(
+    (c: ConvView) => (c.issue_id ? itemFacts(c.project, c.issue_id) : undefined),
+    [itemFacts],
   )
 
   const refreshList = useCallback(async () => {
@@ -734,6 +811,15 @@ function ProjectDesk({
         setConv(view)
         setSelectedId(selection)
         displayedIdRef.current = selection
+        // #953: a snapshot without a server-assigned conversation id is the
+        // legacy source-less direct entry — its synthetic view has no
+        // assistant route and no public-comment composer may serve it. Open
+        // the standalone ticket detail directly instead: goal, events,
+        // comments, review and result, an explicit TicketNote write, and
+        // quoting into a NEW requirements conversation. A snapshot carrying
+        // the bound conversation's id (#952 verified association) keeps the
+        // conversation view with its real source.
+        if (!hasSourceConversation(view)) setTicketDetail({ project: targetProject, issue: targetIssue })
         setIssueDiscussion(null)
         applyDetail(project, issue, detailSnapshot, d.item)
         setDetailError(null)
@@ -768,7 +854,9 @@ function ProjectDesk({
   // briefly overwrite the target with a project-only one.
   const linkIssue = issueTarget
     ? issueTarget.issue
-    : selectedId && conv
+    : focusedTicket && focusedTicket.project === current
+      ? focusedTicket.issue
+      : selectedId && conv
       ? conv.issue_id || null
       : page === 'config' && configReturn && configReturn.project === current
         ? configReturn.issue
@@ -816,13 +904,21 @@ function ProjectDesk({
       setDetailError(null)
       setProjectLocate(null)
       setBodyTabHint(null)
+      setTicketDetail(null)
+      // A quote waits for its own destination conversation only; selecting
+      // anything else drops it instead of silently re-attaching it.
+      if (pendingQuoteFor !== id) {
+        setPendingQuote(null)
+        setPendingQuoteFor('')
+      }
+      setFocusedTicket(null)
       onFocusConsumed?.()
       void openConv(id)
       setPage('desk')
       setDetails(false)
       onNavigate?.()
     },
-    [openConv, onNavigate, onFocusConsumed],
+    [openConv, onNavigate, onFocusConsumed, pendingQuoteFor],
   )
 
   // Project observation keeps issue/member/call locates inside the current
@@ -873,11 +969,13 @@ function ProjectDesk({
     loadingDetail.current = false
     setProjectLocate(null)
     setTeamDialog(null)
+    setTicketDetail(null)
     selectedIdRef.current = null
     displayedIdRef.current = null
     setSelectedId(null)
     setConv(null)
     setIssueTarget(null)
+    setFocusedTicket(null)
     setIssueDiscussion(null)
     setBodyTabHint(null)
     setDeskNotice(null)
@@ -898,6 +996,9 @@ function ProjectDesk({
         void refreshList()
         return
       }
+      // A quote aimed at a new conversation binds to the conversation the
+      // server just named, so it survives opening it.
+      setPendingQuoteFor((target) => (target === '' ? turn.conversation_id : target))
       if (selectedIdRef.current) {
         void refreshList()
         return
@@ -949,17 +1050,29 @@ function ProjectDesk({
     if (page === 'config') onClearConfigReturn()
     setProjectLocate(null)
     setBodyTabHint(null)
-    const match = convs.find((c) => c.project === focusIssue.project && c.issue_id === focusIssue.issue)
+    const primaryMatch = convs.find((c) => c.project === focusIssue.project && c.issue_id === focusIssue.issue)
+    const match = primaryMatch ??
+      convs.find((c) => c.project === focusIssue.project && associatedIssues(c).includes(focusIssue.issue))
     if (match) {
       appliedFocus.current = focusIssue
       setTeamDialog(null)
+      setFocusedTicket(primaryMatch ? null : { project: focusIssue.project, issue: focusIssue.issue })
       void openConv(match.id)
       setPage('desk')
       setDetails(false)
+      if (!primaryMatch) {
+        // #953: a direct entry naming a second linked ticket opens that
+        // exact ticket's standalone detail over the associated conversation
+        // — the conversation stays mounted, so closing the detail or asking
+        // with a quote returns to the correct original conversation with
+        // the draft and position intact.
+        setTicketDetail({ project: focusIssue.project, issue: focusIssue.issue, conversationId: match.id })
+      }
       onFocusConsumed?.()
     } else if (listLoaded) {
       appliedFocus.current = focusIssue
       setTeamDialog(null)
+      setFocusedTicket(null)
       void openIssueDiscussion(focusIssue.project, focusIssue.issue)
       setPage('desk')
       setDetails(false)
@@ -1124,10 +1237,19 @@ function ProjectDesk({
     setProjectLocate(null)
     setTeamDialog(null)
     const hint = tab === 'body' ? { project: target, issue: id, nonce: ++bodyTabNonce.current } : null
-    const linked = convs.find((c) => c.issue_id === id)
+    const linked = convs.find((c) => c.issue_id === id) ??
+      convs.find((c) => c.project === current && associatedIssues(c).includes(id))
     if (linked) {
       select(linked.id)
       if (hint) setBodyTabHint(hint)
+      // #953: the desk ticket entry reached the conversation through a
+      // second linked ticket's association — open that exact ticket's
+      // standalone detail over it (quote-back returns to this original
+      // conversation), and keep the entry's issue in the address.
+      if (linked.issue_id !== id) {
+        setFocusedTicket({ project: current, issue: id })
+        setTicketDetail({ project: current, issue: id, conversationId: linked.id })
+      }
     } else {
       setDeskNotice(null)
       setBodyTabHint(hint)
@@ -1162,6 +1284,33 @@ function ProjectDesk({
     setTeamDialog(null)
     handleLocate(target)
   }
+  // #953: quote a specific record. Back to the original conversation keeps
+  // everything mounted (draft, scroll); the quote waits for the composer's
+  // one-shot chip. Without a source conversation the quote rides into a new
+  // requirements conversation (StartPage sends it as `record`). The origin
+  // matches the DISPLAYED conversation's real id: a legacy direct entry
+  // selects a synthetic issue key while its discussion snapshot carries the
+  // bound conversation's id (#952 verified association) — that real id is
+  // the source.
+  const askWithQuote = useCallback((quote: TicketQuote, target: 'original' | 'new') => {
+    const origin = ticketDetail
+    setTicketDetail(null)
+    const displayedId = conv && hasSourceConversation(conv) ? conv.id : null
+    if (target === 'original' && origin?.conversationId &&
+      (origin.conversationId === selectedIdRef.current || origin.conversationId === displayedId)
+    ) {
+      setPendingQuote(quote)
+      setPendingQuoteFor(origin.conversationId)
+      return
+    }
+    newRequirement()
+    setPendingQuote(quote)
+    setPendingQuoteFor('')
+  }, [ticketDetail, conv, newRequirement])
+  const dropPendingQuote = useCallback(() => {
+    setPendingQuote(null)
+    setPendingQuoteFor('')
+  }, [])
   const openIssueFromTeam = (targetProject: string, targetIssue: string) => {
     setTeamDialog(null)
     if (targetProject === current) openItem(targetProject, targetIssue)
@@ -1205,7 +1354,28 @@ function ProjectDesk({
   // intent that navigates away from the config page first.
   const desk = page === 'desk' || (!!focusIssue && page !== 'config')
   const heading = !desk ? pages[page] : issue ? '#' + issue : conv ? '需求讨论' : pages.desk
-  const conversationList = { conversations: convs, itemOf, selectedId: desk ? selectedId : null, onSelect: select, modelEnabled }
+  // #953: work-start groups and conversation todos resolve per-issue
+  // facts through the same selection as the legacy entry above.
+  const itemFor = itemFacts
+  const conversationList = {
+    conversations: convs,
+    itemOf,
+    selectedId: desk ? selectedId : null,
+    onSelect: select,
+    modelEnabled,
+    itemFor,
+    onOpenGroup: (c: ConvView, issue: string) => {
+      // #953: a work-start group goes straight to that ticket's standalone
+      // detail — including a second linked ticket that no longer routes
+      // through the legacy issue page — while the conversation stays
+      // mounted underneath (closing the detail keeps draft and position).
+      if (selectedIdRef.current !== c.id) select(c.id)
+      // A group click is its own entry: any address the desk ticket entry
+      // pinned is released so the link reports the displayed conversation.
+      setFocusedTicket(null)
+      setTicketDetail({ project: c.project, issue, conversationId: c.id })
+    },
+  }
   const showConversations = listLoaded || convs.length > 0
   return (
     <>
@@ -1351,6 +1521,10 @@ function ProjectDesk({
                   }
                   modelEnabled={modelEnabled}
                   roundTimeoutMs={roundTimeoutMs}
+                  // #953: the quote returned from the ticket detail rides
+                  // into this conversation's composer as a removable chip.
+                  quote={pendingQuote && pendingQuoteFor === conv.id ? pendingQuote : null}
+                  onQuoteRemove={dropPendingQuote}
                   readIntakeSnapshot={readIntakeSnapshot}
                   onLocate={handleLocate}
                   targetBranch={scope.info?.base}
@@ -1404,8 +1578,31 @@ function ProjectDesk({
                   item={selectedTurn}
                   onLocate={handleLocate}
                   team={teamForRail}
+                  onOpenDetail={
+                    conv.project && conv.issue_id
+                      ? () => setTicketDetail({
+                          project: conv.project,
+                          issue: conv.issue_id as string,
+                          // A synthetic direct-entry discussion names no
+                          // origin: open the detail source-less instead of
+                          // pointing it at an id that is not a conversation.
+                          conversationId: hasSourceConversation(conv) ? conv.id : undefined,
+                        })
+                      : undefined
+                  }
                   {...approval}
                 />
+                <div className="px-4 pb-3">
+                  <ConversationTodos
+                    key={selectedId}
+                    conv={conv}
+                    itemFor={itemFor}
+                    onConflict={(message: string) => {
+                      if (selectedIdRef.current === selectedId) setDeskNotice(message)
+                    }}
+                    onRefresh={() => refreshSelected(selectedId ?? undefined)}
+                  />
+                </div>
               </div>
             </div>
           ) : error ? (
@@ -1429,6 +1626,8 @@ function ProjectDesk({
                 roundTimeoutMs={roundTimeoutMs}
                 onCreated={onCreated}
                 firstSends={firstSends}
+                quote={pendingQuote}
+                onQuoteRemove={dropPendingQuote}
               />
             </div>
           )}
@@ -1446,6 +1645,20 @@ function ProjectDesk({
           initialMember={teamDialog.member ?? null}
           onLocate={locateFromTeam}
           onOpenIssue={openIssueFromTeam}
+        />
+      )}
+      {ticketDetail && active && (
+        <TicketDetail
+          // #953: keyed by the exact target so switching tickets remounts
+          // with that ticket's own kept note draft and request identity —
+          // A→B→A never crosses or merges two tickets' unsent content.
+          key={`${ticketDetail.project}\u0000${ticketDetail.issue}`}
+          project={ticketDetail.project}
+          issue={ticketDetail.issue}
+          conversationId={ticketDetail.conversationId}
+          onClose={() => setTicketDetail(null)}
+          onAsk={askWithQuote}
+          onDiscussionRead={onTicketDetailDiscussionRead}
         />
       )}
     </>

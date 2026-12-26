@@ -293,7 +293,7 @@ describe('issue vs team clicks through the workspace (#842)', () => {
 
     // Title opens the issue conversation…
     await user.click(within(row).getByTestId('open-issue'))
-    expect(await screen.findByLabelText('开发对话输入框')).toBeInTheDocument()
+    expect(await screen.findByLabelText('需求讨论输入框')).toBeInTheDocument()
     const discussionCalls = () =>
       fetchMock.mock.calls.filter(([path]) => String(path).startsWith('/api/issues/discussion')).length
     // …then back to the list (navigating away re-creates the page, so the

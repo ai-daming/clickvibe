@@ -2,11 +2,13 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import App from './App'
+import { resetPendingWritesForTest } from './components/intakeOperation'
 import { jsonResponse, makeConv, makeItem } from './test/helpers'
 
 afterEach(() => {
   vi.unstubAllGlobals()
   localStorage.clear()
+  resetPendingWritesForTest()
 })
 
 function setup() {
@@ -71,12 +73,15 @@ it('keeps project scope, branch, attachments and targets consistent even after a
   await user.click(await screen.findByRole('button', { name: /#42 alpha 的任务/ }))
   await user.selectOptions(screen.getByLabelText('选择项目'), 'beta')
   await user.click(await screen.findByRole('button', { name: /#42 beta 的任务/ }))
-  const input = await screen.findByLabelText('开发对话输入框')
+  const input = await screen.findByLabelText('需求讨论输入框')
   await user.type(input, 'beta reply')
   await act(async () => release(jsonResponse(makeConv({ id: 'alpha', project: 'alpha', issue_id: '42' }))))
   expect(input).toHaveValue('beta reply')
   await user.click(screen.getByRole('button', { name: '发送' }))
-  await waitFor(() => expect(sends).toMatchObject([{ project: 'beta', issue: '42', text: 'beta reply' }]))
+  // #953: the reply goes to the beta conversation; the project scope and
+  // the target stay consistent with the opened conversation.
+  await waitFor(() => expect(sends).toMatchObject([{ project: 'beta', conversation_id: 'beta', text: 'beta reply' }]))
+  expect(sends[0]).not.toHaveProperty('issue')
 })
 
 it('searches only within the current project and preserves the separate system filter on return', async () => {
@@ -94,7 +99,7 @@ it('searches only within the current project and preserves the separate system f
   await user.click(screen.getByRole('tab', { name: '系统中心' }))
   expect(await screen.findByLabelText('项目筛选')).toHaveValue('beta')
   await user.click(await screen.findByTestId('ops-item-beta-42'))
-  expect(await screen.findByLabelText('开发对话输入框')).toBeInTheDocument()
+  expect(await screen.findByLabelText('需求讨论输入框')).toBeInTheDocument()
   expect(screen.getByLabelText('选择项目')).toHaveValue('beta')
 })
 
@@ -132,7 +137,7 @@ it('clears the previous target while opening another conversation and rejects a 
   expect(screen.queryByLabelText('需求描述')).toBeNull()
   await act(async () => release(jsonResponse(makeConv({ id: 'alpha', project: 'beta', issue_id: '42' }))))
   expect(await screen.findByRole('alert')).toHaveTextContent('会话与当前项目不匹配')
-  expect(screen.queryByLabelText('开发对话输入框')).toBeNull()
+  expect(screen.queryByLabelText('需求讨论输入框')).toBeNull()
 })
 
 it('switches the visible list to the new project and identifies the opened issue in the main panel', async () => {

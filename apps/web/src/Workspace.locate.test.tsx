@@ -37,7 +37,12 @@ describe('Workspace locate handoff', () => {
         if (path === '/api/projects') return jsonResponse({ projects: ['demo', 'beta'] })
         if (path === '/api/conversations') return jsonResponse({ conversations: [] })
         if (path === '/api/items?project=demo') return jsonResponse({ items: [item] })
-        if (path.startsWith('/api/issues/discussion?')) return jsonResponse({ item, messages: [] })
+        if (path.startsWith('/api/issues/discussion?')) {
+          // A real bound session: the server-returned conversation id is the
+          // verified association (#952), so the desk keeps the conversation
+          // view instead of opening the source-less ticket detail.
+          return jsonResponse({ id: 'c-bound-42', continued_discussion: true, item, messages: [] })
+        }
         if (path.startsWith('/api/logs/collaboration?')) {
           return jsonResponse({ project: 'demo', issue: '42', members: [], review: { rounds: [], ready: false } })
         }
