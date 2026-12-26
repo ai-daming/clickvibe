@@ -1,9 +1,9 @@
 // Temporary-ignore capability of the GitHub host: a protected create whose
 // labels — the required project label, the clickvibe:ignore exclusion and
 // the request marker — land in the same issue-create write, and a removal
-// that touches only the exclusion label after verifying the issue belongs
-// to the original request. See protocol.TemporaryIgnoreHost for the
-// contract these methods implement.
+// path that never deletes labels because GitHub offers no guarded label
+// write. See protocol.TemporaryIgnoreHost for the contract these methods
+// implement.
 package github
 
 import (
@@ -93,16 +93,25 @@ func (h *Host) verifyProtectedCreate(fresh protocol.Issue, marker string) (proto
 	return fresh, nil
 }
 
-// RemoveTemporaryIgnore removes TemporaryIgnoreLabel from the issue the
-// request created, after establishing from the repository itself that the
-// issue carries that request's marker. Ownership that cannot be verified
-// — an unreadable issue, a missing or foreign marker — fails closed with
-// no label write at all. An issue that already lacks the label is a fact
-// of absence, never a reason to write again: the removal returns the
-// fresh issue without mutating, whether the label was removed by a lost
-// earlier receipt or by a human decision. Otherwise the removal is one
-// `gh issue edit --remove-label` for the exclusion label only, confirmed
-// by a fresh read.
+// RemoveTemporaryIgnore never removes the label. GitHub exposes no
+// conditional or guarded label write — the REST endpoint
+// `DELETE /repos/{repo}/issues/{n}/labels/{name}` and the GraphQL
+// `removeLabelsFromLabelable` mutation carry no precondition, ETag guard
+// or optimistic-concurrency token — so a human remove/re-add between any
+// read and the delete cannot be excluded by the API, and the request
+// marker alone never proves who owns the label currently on the issue.
+// An automatic removal therefore cannot be performed safely, and this
+// host refuses to issue any label deletion:
+//   - a readable issue carrying the request's marker but still showing
+//     TemporaryIgnoreLabel is returned unchanged WITH an error naming the
+//     preserved label; the caller and the user decide what happens next
+//     (a human may remove the label by hand);
+//   - a readable issue carrying the marker WITHOUT the label is a fact of
+//     absence, reconciled read-only: the fresh issue is returned with no
+//     write, whether the label was removed by a lost earlier receipt or
+//     by a human decision;
+//   - an unreadable issue or a missing/foreign marker fails closed with
+//     zero writes and no claim of protection.
 func (h *Host) RemoveTemporaryIgnore(ctx context.Context, issueID, requestID string) (protocol.Issue, error) {
 	num, err := issueNumber(issueID)
 	if err != nil {
@@ -124,23 +133,10 @@ func (h *Host) RemoveTemporaryIgnore(ctx context.Context, issueID, requestID str
 		// Already absent — read-only reconciliation wins over any write.
 		return before, nil
 	}
-
-	_, werr := h.gh(ctx, "remove temporary ignore",
-		"issue", "edit", num, "--repo", h.project.Repo,
-		"--remove-label", protocol.TemporaryIgnoreLabel)
-	fresh, rerr := h.Get(ctx, num)
-	if rerr != nil {
-		if werr == nil {
-			return protocol.Issue{ID: num}, markWrite(&failure{phase: "remove temporary ignore",
-				cause: "label removal accepted but read-back failed: " + errString(rerr)})
-		}
-		// The removal command ran and its outcome is unknown however this
-		// read failed: the caller reconciles by reading the repository.
-		return protocol.Issue{ID: num}, markWrite(werr)
-	}
-	if hasLabel(fresh.Labels, protocol.TemporaryIgnoreLabel) {
-		return fresh, &failure{phase: "remove temporary ignore",
-			cause: protocol.TemporaryIgnoreLabel + " is still present after the removal; the issue remains excluded from claiming"}
-	}
-	return fresh, nil
+	// The label is still on the issue: it is preserved untouched. An
+	// automatic delete would be unguarded against a human remove/re-add
+	// and unproven in ownership, so the known issue is returned with the
+	// reason instead of any write.
+	return before, &failure{phase: "remove temporary ignore",
+		cause: protocol.TemporaryIgnoreLabel + " is still on issue #" + num + " and is preserved: GitHub offers no guarded label removal, so automatic removal is not safe and is not attempted; remove the label by hand or decide how to proceed"}
 }

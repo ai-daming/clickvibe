@@ -2,11 +2,8 @@ package github
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"testing"
-
-	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 // boundary fixtures shared by the temporary-ignore tests.
@@ -154,33 +151,28 @@ func TestCreateWithTemporaryIgnoreFreshReadFailsKeepsIdentity(t *testing.T) {
 	}
 }
 
-func TestRemoveTemporaryIgnoreRemovesOnlyTheNamedLabel(t *testing.T) {
+func TestRemoveTemporaryIgnorePreservesPresentLabelWithoutWriting(t *testing.T) {
+	// The label is still on the issue and stays there: automatic removal
+	// is unguarded on GitHub (no conditional label write), so the known
+	// issue is returned with the reason and zero writes.
 	fakeBin(t, []fakeRule{
-		{"@1:" + tiViewArgs, "0",
+		{tiViewArgs, "0",
 			tiIssueJSON(`{"name":"clickvibe"},{"name":"clickvibe:ignore"},{"name":"human-added"}`, tiBodyMarker) + "\\n", ""},
-		{"issue edit 9 --repo acme/demo --remove-label clickvibe:ignore", "0", "", ""},
-		{"@2:" + tiViewArgs, "0",
-			tiIssueJSON(`{"name":"clickvibe"},{"name":"human-added"}`, tiBodyMarker) + "\\n", ""},
 	}...)
 	h := tiHost(t)
 	issue, err := h.RemoveTemporaryIgnore(context.Background(), "9", "r1")
-	if err != nil {
-		t.Fatalf("RemoveTemporaryIgnore: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "preserved") {
+		t.Fatalf("expected preserved-label refusal, got %v (%+v)", err, issue)
 	}
-	if issue.ID != "9" || hasLabel(issue.Labels, "clickvibe:ignore") {
-		t.Fatalf("expected fresh issue without the label: %+v", issue)
+	if issue.ID != "9" || !hasLabel(issue.Labels, "clickvibe:ignore") {
+		t.Fatalf("current issue with the label must be returned: %+v", issue)
 	}
-	for _, keep := range []string{"clickvibe", "human-added"} {
-		if !hasLabel(issue.Labels, keep) {
-			t.Fatalf("label %q must survive removal: %+v", keep, issue.Labels)
-		}
+	if !hasLabel(issue.Labels, "human-added") {
+		t.Fatalf("human labels must be untouched: %+v", issue.Labels)
 	}
 	full := tiLog(t)
-	if strings.Count(full, "issue edit") != 1 || !strings.Contains(full, "--remove-label clickvibe:ignore") {
-		t.Fatalf("removal must be one selective edit: %s", full)
-	}
-	if strings.Contains(full, "--remove-label clickvibe ") || strings.Contains(full, "--remove-label human-added") {
-		t.Fatalf("only the temporary label may be removed: %s", full)
+	if strings.Contains(full, "issue edit") || strings.Contains(full, " api ") {
+		t.Fatalf("preservation must never write or read more than the one issue view: %s", full)
 	}
 }
 
@@ -220,7 +212,7 @@ func TestRemoveTemporaryIgnoreFailsClosedOnUnreadableIssue(t *testing.T) {
 func TestRemoveTemporaryIgnoreAlreadyAbsentIsReadOnly(t *testing.T) {
 	// Marker binding holds but the label is already gone: current facts
 	// establish absence; no removal write may be re-driven over a possible
-	// manual decision.
+	// manual decision, and nothing beyond the one issue view is read.
 	fakeBin(t, []fakeRule{
 		{tiViewArgs, "0", tiIssueJSON(`{"name":"clickvibe"}`, tiBodyMarker) + "\\n", ""},
 	}...)
@@ -232,62 +224,8 @@ func TestRemoveTemporaryIgnoreAlreadyAbsentIsReadOnly(t *testing.T) {
 	if issue.ID != "9" || hasLabel(issue.Labels, "clickvibe:ignore") {
 		t.Fatalf("unexpected issue: %+v", issue)
 	}
-	if strings.Contains(tiLog(t), "issue edit") {
-		t.Fatal("absence must not trigger a removal write")
+	full := tiLog(t)
+	if strings.Contains(full, "issue edit") || strings.Contains(full, "api ") {
+		t.Fatalf("absence must trigger only the identity read, never a write: %s", full)
 	}
-}
-
-func TestRemoveTemporaryIgnoreLostReceipt(t *testing.T) {
-	t.Run("write errored but label gone", func(t *testing.T) {
-		fakeBin(t, []fakeRule{
-			{"@1:" + tiViewArgs, "0",
-				tiIssueJSON(`{"name":"clickvibe:ignore"}`, tiBodyMarker) + "\\n", ""},
-			{"issue edit 9 --repo acme/demo --remove-label clickvibe:ignore", "1", "", "gh: connection reset\\n"},
-			{"@2:" + tiViewArgs, "0", tiIssueJSON(`{"name":"clickvibe"}`, tiBodyMarker) + "\\n", ""},
-		}...)
-		h := tiHost(t)
-		issue, err := h.RemoveTemporaryIgnore(context.Background(), "9", "r1")
-		if err != nil {
-			t.Fatalf("read-back proves the removal landed, got %v", err)
-		}
-		if hasLabel(issue.Labels, "clickvibe:ignore") {
-			t.Fatalf("unexpected labels: %+v", issue.Labels)
-		}
-		if strings.Count(tiLog(t), "issue edit") != 1 {
-			t.Fatal("uncertain removal must never be retried")
-		}
-	})
-	t.Run("label still present after write", func(t *testing.T) {
-		labels := `{"name":"clickvibe:ignore"}`
-		fakeBin(t, []fakeRule{
-			{"@1:" + tiViewArgs, "0", tiIssueJSON(labels, tiBodyMarker) + "\\n", ""},
-			{"issue edit 9 --repo acme/demo --remove-label clickvibe:ignore", "0", "", ""},
-			{"@2:" + tiViewArgs, "0", tiIssueJSON(labels, tiBodyMarker) + "\\n", ""},
-		}...)
-		h := tiHost(t)
-		issue, err := h.RemoveTemporaryIgnore(context.Background(), "9", "r1")
-		if err == nil || !strings.Contains(err.Error(), "still present") {
-			t.Fatalf("expected still-present error, got %v", err)
-		}
-		if issue.ID != "9" || !hasLabel(issue.Labels, "clickvibe:ignore") {
-			t.Fatalf("read-back issue must be returned with the error: %+v", issue)
-		}
-		if strings.Count(tiLog(t), "issue edit") != 1 {
-			t.Fatal("ambiguous removal must not be retried")
-		}
-	})
-	t.Run("read-back fails after write", func(t *testing.T) {
-		fakeBin(t, []fakeRule{
-			{"@1:" + tiViewArgs, "0",
-				tiIssueJSON(`{"name":"clickvibe:ignore"}`, tiBodyMarker) + "\\n", ""},
-			{"issue edit 9 --repo acme/demo --remove-label clickvibe:ignore", "0", "", ""},
-			{"@2:" + tiViewArgs, "1", "", "gh: HTTP 502\\n"},
-		}...)
-		h := tiHost(t)
-		_, err := h.RemoveTemporaryIgnore(context.Background(), "9", "r1")
-		var wa protocol.WriteAttempted
-		if err == nil || !errors.As(err, &wa) {
-			t.Fatalf("expected an attempted-write error for the lost receipt, got %v", err)
-		}
-	})
 }
