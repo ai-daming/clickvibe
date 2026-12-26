@@ -507,19 +507,26 @@ describe('#952 explicit feedback to a secondary association through the existing
     await user.click(screen.getByRole('button', { name: '发送' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('结果未确认')
     expect(privateAttempts).toBe(1)
-    // The secondary association opens the existing read-only issue entry.
-    // #953: without the discussion opt-in on that snapshot the composer is
-    // disabled with the discussion-stopped notice — it never becomes a
-    // public comment box, and the private pending input stays untouched.
+    // The secondary association opens the existing issue entry. #953: the
+    // standalone detail never turns the private composer into a public
+    // comment box, and the private pending input stays untouched.
     await user.click(screen.getByRole('button', { name: '关联工单 #43，查看工单' }))
-    const issueInput = await screen.findByTestId('discussion-unavailable')
-    expect(issueInput).toHaveTextContent('需求讨论已停用')
-    expect(screen.queryByRole('button', { name: '移除 private-only.txt' })).not.toBeInTheDocument()
-    expect(screen.queryByText(/私有停用输入只属于 #42/)).not.toBeInTheDocument()
+    // #953: the secondary association opens that exact ticket's standalone
+    // detail over the original conversation — records plus a quote-ask
+    // entry. The private pending input stays in the conversation composer
+    // underneath: untouched, still locked, and never replayed anywhere.
+    await screen.findByTestId('ticket-detail')
+    expect(screen.getByTestId('ticket-detail-goal')).toHaveTextContent('次级关联工单')
+    const behind = screen.getByLabelText('需求讨论输入框') as HTMLTextAreaElement
+    expect(behind).toHaveValue('私有停用输入只属于 #42')
+    expect(behind).toBeDisabled()
+    expect(screen.getByRole('button', { name: '移除 private-only.txt' })).toBeDisabled()
+    expect(screen.queryByTestId('composer-target')).not.toBeInTheDocument()
     expect(writes.some((w) => w.payload.text === '明确反馈给次级工单 #43')).toBe(false)
     expect(privateAttempts).toBe(1)
-    // Returning to the original conversation recovers the pending private input.
-    await user.click(screen.getByRole('button', { name: /^#42 登录页记住我/ }))
+    // Returning to the original conversation with the detail's back control
+    // recovers the pending private input.
+    await user.click(screen.getByTestId('ticket-detail-back'))
     const restored = await screen.findByLabelText('需求讨论输入框')
     expect(restored).toHaveValue('私有停用输入只属于 #42')
     expect(restored).toBeDisabled()

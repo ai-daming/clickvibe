@@ -71,6 +71,11 @@ func TestWorkbenchServe(t *testing.T) {
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/", draftConsole(t, desk, true))
+	if host, _, e := net.SplitHostPort(addr); e != nil {
+		t.Fatalf("WORKBENCH_SERVE_ADDR must be a loopback address, got %q", addr)
+	} else if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		t.Fatalf("WORKBENCH_SERVE_ADDR must be a loopback address, got %q", addr)
+	}
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
 		t.Fatal(err)
@@ -79,12 +84,6 @@ func TestWorkbenchServe(t *testing.T) {
 	srv.Listener = l
 	srv.Start()
 	defer srv.Close()
-	t.Logf("workbench fixture serving on http://%s", l.Addr())
-	if host, _, e := net.SplitHostPort(addr); e != nil {
-		t.Fatalf("WORKBENCH_SERVE_ADDR must be a loopback address, got %q", addr)
-	} else if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
-		t.Fatalf("WORKBENCH_SERVE_ADDR must be a loopback address, got %q", addr)
-	}
 	runtime := t.TempDir()
 	var mu sync.Mutex
 	var live, live2 *node.Client
@@ -207,6 +206,7 @@ func TestWorkbenchServe(t *testing.T) {
 		}
 		writeJSONFix(w, facts)
 	})
+	t.Logf("workbench fixture ready and serving on http://%s", l.Addr())
 	<-ctx.Done()
 }
 
