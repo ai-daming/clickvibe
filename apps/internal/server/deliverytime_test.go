@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -144,5 +145,92 @@ func TestCompletedDeliveryTimeLegacyAndArchive(t *testing.T) {
 	}
 	if _, err := s.CompletedDeliveryTime(t.Context(), pr, "3", completedDecision("3", "hx", 1, time.Time{})); err == nil {
 		t.Fatal("corrupt archive accepted as unknown")
+	}
+}
+
+// A large delivery summary survives the archival sweep: packOnline blanks
+// the compact stored body and the segments reattach it, so the completion
+// match judges the metadata first and verifies the text prefix only after
+// the body is back — a long "交付完成" summary is still found through the
+// archive.
+func TestCompletedDeliveryTimeArchivedLongSummary(t *testing.T) {
+	t.Parallel()
+	s, _, pr, _ := setup(t, false)
+	at := time.Date(2024, 3, 4, 5, 6, 7, 0, time.UTC)
+	id, head := "9", "h9"
+	round := 1
+	req := deliveryReq(pr, p.Issue{ID: id}, "deliver", head, round)
+	long := "交付完成：PR pr-9 已合入 " + pr.Base + "，工单已关闭。" + strings.Repeat("外部合并摘要。", 60000)
+	if len(long) < segBodyMin {
+		t.Fatalf("fixture body below the segment threshold: %d", len(long))
+	}
+	e := p.Event{
+		Project: pr.Name, Issue: id, ID: "evt-" + id, Time: at.UTC().Format(time.RFC3339Nano),
+		Agent: "server", Role: "server", Kind: deliveryKind, To: "deliver/confirmed",
+		Candidate: head, ReviewRound: round, Text: long,
+		Audit: &p.Audit{Source: "server", Outcome: attemptConfirmed, Effect: "交付完成", RequestID: req},
+	}
+	if err := os.MkdirAll(s.logdir(pr.Name, id), 0700); err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.logdir(pr.Name, id), e.ID+".json"), b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Online first: the authored body still matches.
+	got, err := s.CompletedDeliveryTime(t.Context(), pr, id, completedDecision(id, head, round, time.Time{}))
+	if err != nil || !got.Equal(at) {
+		t.Fatalf("online long summary: %v %v", got, err)
+	}
+	// The sweep packs it: the body moves to the segments and the stored
+	// record is compact.
+	a := issueArchive{Project: pr.Name, Issue: id, EndedAt: at.Add(time.Hour), Phase: "compressed", Prints: map[string]string{}}
+	if _, err := s.packOnline(pr.Name, id, s.logdir(pr.Name, id), a.EndedAt, &a); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.CompletedDeliveryTime(t.Context(), pr, id, completedDecision(id, head, round, time.Time{}))
+	if err != nil || !got.Equal(at) {
+		t.Fatalf("archived long summary: %v %v", got, err)
+	}
+}
+
+// An undecodable online evidence file is corruption, reported as an error
+// even when an unrelated archive exists: the archive can predate a
+// re-delivery and does not prove that file was ever packed. With no
+// undecodable file anywhere the absence is verified unknown.
+func TestCompletedDeliveryTimeCorruptOnlineVsArchive(t *testing.T) {
+	t.Parallel()
+	s, _, pr, _ := setup(t, false)
+	id, head, at := "7", "h7", time.Date(2024, 5, 6, 7, 8, 9, 0, time.UTC)
+	// An unrelated, perfectly readable archive from an earlier cycle.
+	a := issueArchive{Project: pr.Name, Issue: id, EndedAt: at.Add(-time.Hour), Phase: "compressed", Prints: map[string]string{}}
+	if err := os.MkdirAll(s.iaDir(pr.Name, id), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.saveArchive(s.iaDir(pr.Name, id), a); err != nil {
+		t.Fatal(err)
+	}
+	// One online evidence file exists but cannot be decoded.
+	if err := os.MkdirAll(s.logdir(pr.Name, id), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.logdir(pr.Name, id), "evt-7.json"), []byte("{not json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.CompletedDeliveryTime(t.Context(), pr, id, completedDecision(id, head, 1, time.Time{}))
+	if err == nil || !strings.Contains(err.Error(), "不可解码") {
+		t.Fatalf("corrupt online evidence with unrelated archive: %v", err)
+	}
+	// The same readable archive without the corrupt file reads as
+	// verified unknown, not corruption and not error.
+	if err := os.Remove(filepath.Join(s.logdir(pr.Name, id), "evt-7.json")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.CompletedDeliveryTime(t.Context(), pr, id, completedDecision(id, head, 1, time.Time{}))
+	if err != nil || !got.IsZero() {
+		t.Fatalf("missing evidence with unrelated archive: %v %v", got, err)
 	}
 }

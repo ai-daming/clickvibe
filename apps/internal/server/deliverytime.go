@@ -80,19 +80,28 @@ func (s *Server) CompletedDeliveryTime(ctx context.Context, pr p.Project, issueI
 // matches the request identity, in the online event directory first and
 // then in the per-issue archive. It returns nil when no event matches —
 // evidence of unknown, not of failure. Compaction keeps every delivery
-// event permanently (#636), so an event visible online today stays
-// visible after the sweep packs it into the archive.
+// event permanently (#636), but an archive can predate a re-delivery, so
+// an archive alone does not vouch for an online record that cannot be
+// decoded: unreadable evidence with no matching readable record anywhere
+// is corruption, reported as an error.
 //
 //	e, bad, err := s.onlineCompletionEvent(...)
 //	if err != nil { return nil, err }        // evidence unreadable
 //	if e != nil { return e, nil }
 //	... archive ...
-//	if !have && bad > 0 { return nil, err }  // uncompacted evidence unreadable
+//	if bad > 0 { return nil, err }           // undecodable evidence unarchived
 func (s *Server) deliverCompletionEvent(ctx context.Context, project, issue, req string) (*p.Event, error) {
-	match := func(e *p.Event) bool {
+	meta := func(e *p.Event) bool {
 		return e.Kind == deliveryKind && e.To == "deliver/confirmed" &&
 			e.Audit != nil && e.Audit.Outcome == attemptConfirmed &&
-			e.Audit.RequestID == req && strings.HasPrefix(e.Text, deliverCompletedPrefix)
+			e.Audit.RequestID == req
+	}
+	// Online records keep the authored body, so the text prefix rides on
+	// the online match. The archived matcher is metadata-only: packOnline
+	// blanks large bodies and the segments reattach on read, so a compact
+	// stored record cannot be judged by its text before the body is back.
+	match := func(e *p.Event) bool {
+		return meta(e) && strings.HasPrefix(e.Text, deliverCompletedPrefix)
 	}
 	e, bad, err := s.onlineCompletionEvent(project, issue, match)
 	if err != nil {
@@ -104,18 +113,18 @@ func (s *Server) deliverCompletionEvent(ctx context.Context, project, issue, req
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	return s.archivedCompletionEvent(ctx, project, issue, match, bad)
+	return s.archivedCompletionEvent(ctx, project, issue, meta, bad)
 }
 
 // onlineCompletionEvent scans the issue's online event records. A missing
 // online directory is a genuinely absent record: the scan yields nothing.
 // A directory that exists but cannot be read is unreadable evidence — an
 // error, never a silent unknown. One undecodable file is counted in the
-// returned total and skipped: once the archival sweep has run, the archive
-// retains every event and stays the authoritative record, so the archive
-// lookup after this scan settles the fact; the count lets the caller
-// surface the gap only when no archive exists and the event could not
-// have been compacted out of the online window.
+// returned total and skipped so the archive lookup can still settle the
+// fact; the count lets the caller report the corruption when no matching
+// readable evidence turns up anywhere — an archive does not clear it,
+// because the archive can predate a re-delivery and never have packed
+// that file.
 func (s *Server) onlineCompletionEvent(project, issue string, match func(*p.Event) bool) (*p.Event, int, error) {
 	dir := s.logdir(project, issue)
 	ents, err := os.ReadDir(dir)
@@ -152,21 +161,20 @@ func (s *Server) onlineCompletionEvent(project, issue string, match func(*p.Even
 }
 
 // archivedCompletionEvent reads the per-issue archive when the online
-// records no longer hold the completion event. A corrupt or out-of-scope
-// archive is an error — never a silent unknown. Without any archive, an
-// undecodable online file from the scan above is reported as unreadable
-// evidence too: nothing was ever compacted, so the event could only have
-// lived in the online window.
+// records no longer hold the completion event. The stored matcher is
+// metadata-only — a compact stored body may be blank until the segments
+// reattach — so a candidate is reattached first and its text prefix is
+// verified only on the restored body; a body that does not carry the
+// prefix is not this request's completion record and the scan continues.
+// A corrupt or out-of-scope archive is an error — never a silent unknown.
+// When no matching readable evidence turns up anywhere, an undecodable
+// online file is reported as corruption regardless of the archive: the
+// archive can predate a re-delivery and does not prove that file was ever
+// packed. Without unreadable online files the absence is verified unknown.
 func (s *Server) archivedCompletionEvent(ctx context.Context, project, issue string, match func(*p.Event) bool, unreadableOnline int) (*p.Event, error) {
-	a, have, err := loadArchiveIndexView(filepath.Join(s.iaDir(project, issue), issueArchiveFile))
+	a, _, err := loadArchiveIndexView(filepath.Join(s.iaDir(project, issue), issueArchiveFile))
 	if err != nil {
 		return nil, fmt.Errorf("completion evidence unreadable %s#%s: %w", p.Diagnostic(project), p.Diagnostic(issue), err)
-	}
-	if !have {
-		if unreadableOnline > 0 {
-			return nil, fmt.Errorf("completion evidence unreadable %s#%s: %d 条在线事件记录不可解码", p.Diagnostic(project), p.Diagnostic(issue), unreadableOnline)
-		}
-		return nil, nil
 	}
 	for i := range a.Events {
 		e := a.Events[i]
@@ -177,7 +185,12 @@ func (s *Server) archivedCompletionEvent(ctx context.Context, project, issue str
 		if err != nil {
 			return nil, err
 		}
-		return &full, nil
+		if strings.HasPrefix(full.Text, deliverCompletedPrefix) {
+			return &full, nil
+		}
+	}
+	if unreadableOnline > 0 {
+		return nil, fmt.Errorf("completion evidence unreadable %s#%s: %d 条在线事件记录不可解码", p.Diagnostic(project), p.Diagnostic(issue), unreadableOnline)
 	}
 	return nil, nil
 }

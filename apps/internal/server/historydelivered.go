@@ -27,13 +27,15 @@ import (
 // same page size the fallback history uses.
 const deliveredHistoryPage = recordHistoryPage
 
-// deliveredRow is one delivered issue in the global view: its display item
-// and the verified ordering key. known marks a verifiable delivery time; a
-// row with known=false — a verified-absent legacy time, or evidence that
-// could not be read, which additionally marks the page partial — sorts
-// after every verified row, by descending issue ID.
+// deliveredRow is one delivered issue in the global view with the verified
+// ordering key; the display item is projected only for the rows a page
+// actually returns. known marks a verifiable delivery time; a row with
+// known=false — a verified-absent legacy time, or evidence that could not
+// be read, which additionally marks the page partial — sorts after every
+// verified row, by descending issue ID.
 type deliveredRow struct {
-	it    p.Item
+	i     p.Issue
+	d     decision
 	at    time.Time
 	known bool
 }
@@ -41,15 +43,17 @@ type deliveredRow struct {
 // DeliveredHistory serves the outcome=delivered history view: every visible
 // delivered issue of the project, newest completed delivery first, with a
 // deterministic issue-ID tie break and verified-unknown records last. The
-// continuation is an opaque keyset cursor bound to this project, so pages
-// keep a stable order across refreshes without stored state and a token
-// cannot be reused across projects: each page re-reads the global view and
-// resumes strictly after the last row the caller received, so a retry
-// after a partial read can only append rows that belong after the already
-// displayed results. Ignored issues never count: visibility
-// is decided before pagination, so a hidden row can never occupy a page
-// slot or anchor a cursor. The fallback for hosts without paged history
-// keeps its explicitly partial known-scope note.
+// restart from the caller's own position. A transient upstream failure
+// never advances a continuation: from a non-empty cursor it is returned
+// as a locatable error alone — a partial scan can have missed rows that
+// sort before any new keyset, so advancing past them would skip them
+// permanently — and the caller keeps its loaded rows and exact cursor for
+// a retry. From the first page the partial rows stay visible as known
+// history, marked partial with refresh-to-recover guidance, and no
+// continuation is issued from that partial scan. Ignored issues never
+// count: visibility is decided before pagination, so a hidden row can
+// never occupy a page slot or anchor a cursor. The fallback for hosts
+// without paged history keeps its explicitly partial known-scope note.
 func (s *Server) DeliveredHistory(ctx context.Context, name, cursor string) (p.HistoryPage, error) {
 	if s.hosts[name] == nil {
 		return p.HistoryPage{}, errors.New("unknown project")
@@ -61,8 +65,12 @@ func (s *Server) DeliveredHistory(ctx context.Context, name, cursor string) (p.H
 	pr := s.projects[name]
 	issues, srcErr := s.historySourceIssues(ctx, name)
 	var notes []string
-	if srcErr != nil {
-		notes = append(notes, "历史来源读取中断，以下为已核实的部分结果："+p.Diagnostic(srcErr.Error()))
+	if srcErr != nil && !key.empty {
+		// A continuation upstream failure is returned alone: a partial
+		// scan may have missed rows that sort before any keyset computed
+		// from what it did see, so the page and its cursor survive and the
+		// caller retries the same position once the source recovers.
+		return p.HistoryPage{}, fmt.Errorf("已交付历史续页读取中断：%s", p.Diagnostic(srcErr.Error()))
 	}
 	records, unreadable, err := s.pageDecisions(ctx, pr, issues, "delivered history issues")
 	if err != nil {
@@ -80,6 +88,13 @@ func (s *Server) DeliveredHistory(ctx context.Context, name, cursor string) (p.H
 		// presented as complete history.
 		notes = append(notes, "该来源不支持历史分页，按来源当前列表列出，可能不含列表之外的已结束工单。")
 	}
+	if srcErr != nil {
+		// First-page partial: the verified rows stay visible as known
+		// history, but a transient scan that can have missed rows issues no
+		// continuation — a refresh re-reads the whole view and recovers
+		// everything in order.
+		notes = append(notes, "历史来源读取中断，以下为已核实的部分结果："+p.Diagnostic(srcErr.Error())+"；请刷新以恢复完整历史。")
+	}
 	sortDeliveredRows(rows)
 	rows = afterDeliveredKey(rows, key)
 	page := p.HistoryPage{Partial: len(notes) > 0, Reason: strings.Join(notes, " ")}
@@ -87,22 +102,24 @@ func (s *Server) DeliveredHistory(ctx context.Context, name, cursor string) (p.H
 	if total > deliveredHistoryPage {
 		rows = rows[:deliveredHistoryPage]
 	}
+	// Display items are projected only for the rows this page returns: the
+	// ordering and pagination never need them, so a one-page read does not
+	// pay the full project's item runtime.
+	at := s.pl(name).displayBoundary()
 	for _, r := range rows {
-		page.Items = append(page.Items, r.it)
+		it := s.item(name, r.i, r.d)
+		it.PreEnrollment = historical(r.i, at)
+		page.Items = append(page.Items, it)
 	}
-	// The keyset after the last row goes out only when rows remain (or the
-	// read was partial, so a retry should continue from here): an exhausted
-	// complete view reports no continuation.
-	if len(rows) > 0 && (total > deliveredHistoryPage || srcErr != nil) {
+	// The keyset after the last row goes out only from a complete read with
+	// rows remaining: a partial scan issues no continuation (see above),
+	// and an exhausted complete view reports none.
+	if srcErr == nil && total > deliveredHistoryPage {
 		last := rows[len(rows)-1]
 		page.NextCursor = encodeDeliveredCursor(name, last)
 	}
-	// A partial upstream read keeps the verified rows already collected and
-	// hands back the keyset after the last one, so a retry continues in
-	// order instead of restarting — but it never claims completeness. With
-	// nothing verified past the requested position the failure is returned
-	// alone: the caller keeps its loaded rows and can retry the same cursor.
 	if srcErr != nil && len(rows) == 0 {
+		// Nothing verified on the first page: the failure is the answer.
 		return p.HistoryPage{}, srcErr
 	}
 	return page, nil
@@ -125,8 +142,7 @@ func (s *Server) deliveredRows(ctx context.Context, name string, pr p.Project, i
 		if historyOutcome(i, d) != p.OutcomeDelivered {
 			continue
 		}
-		it := s.item(name, i, d)
-		row := deliveredRow{it: it}
+		row := deliveredRow{i: i, d: d}
 		at, err := s.CompletedDeliveryTime(ctx, pr, i.ID, d)
 		switch {
 		case err != nil:
@@ -223,7 +239,7 @@ func sortDeliveredRows(rows []deliveredRow) {
 		case x.known && !x.at.Equal(y.at):
 			return x.at.After(y.at)
 		default:
-			return x.it.Issue.ID > y.it.Issue.ID
+			return x.i.ID > y.i.ID
 		}
 	})
 }
@@ -248,7 +264,7 @@ func deliveredRowAfter(r deliveredRow, key deliveredKey) bool {
 	if !key.known {
 		// The cursor sits in the unknown group: only unknown rows with a
 		// smaller ID come after it.
-		return !r.known && r.it.Issue.ID < key.id
+		return !r.known && r.i.ID < key.id
 	}
 	if !r.known {
 		return true // every unknown row sorts after the whole verified group
@@ -256,7 +272,7 @@ func deliveredRowAfter(r deliveredRow, key deliveredKey) bool {
 	if !r.at.Equal(key.at) {
 		return r.at.Before(key.at)
 	}
-	return r.it.Issue.ID < key.id
+	return r.i.ID < key.id
 }
 
 // deliveredKey is the decoded keyset position: the last row the caller has
@@ -275,9 +291,9 @@ const deliveredCursorPrefix = "dh1"
 func encodeDeliveredCursor(project string, r deliveredRow) string {
 	var raw string
 	if r.known {
-		raw = deliveredCursorPrefix + "|" + project + "|t|" + r.at.UTC().Format(time.RFC3339Nano) + "|" + r.it.Issue.ID
+		raw = deliveredCursorPrefix + "|" + project + "|t|" + r.at.UTC().Format(time.RFC3339Nano) + "|" + r.i.ID
 	} else {
-		raw = deliveredCursorPrefix + "|" + project + "|u||" + r.it.Issue.ID
+		raw = deliveredCursorPrefix + "|" + project + "|u||" + r.i.ID
 	}
 	return base64.RawURLEncoding.EncodeToString([]byte(raw))
 }
