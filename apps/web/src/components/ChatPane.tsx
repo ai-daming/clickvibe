@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react'
-import { apiPost, apiTalk } from '../api/client'
+import { ApiError, apiPost, apiTalk } from '../api/client'
 import type { ConvView, DraftView, Item, Message, TicketRecordRef, TalkTurn } from '../api/types'
 import AttachmentEditor, { addPastedFiles, type AttachmentSet } from './AttachmentEditor'
 import { newClientRef } from '../lib/attachments'
@@ -247,7 +247,10 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
           attachments: validRefs,
           ...(quote ? { record: quote.ref } : {}),
         }, files, roundTimeoutMs)
-        if (turn?.conversation_id !== conv.id) throw new Error('未收到原会话回执')
+        // A 2xx without the expected conversation receipt is not a definite
+        // failure: the write may already be journaled, so it follows the
+        // unknown-outcome path (#953) instead of unlocking a resend.
+        if (turn?.conversation_id !== conv.id) throw new ApiError(200, '未收到原会话回执')
       })
       return
     } finally {
