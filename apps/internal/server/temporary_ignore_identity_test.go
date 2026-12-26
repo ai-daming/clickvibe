@@ -402,3 +402,105 @@ func TestRemovePreflightKeepsHostFreshEvidence(t *testing.T) {
 		t.Fatalf("the external label was disturbed: %v", stored.Labels)
 	}
 }
+
+// TestRemoveGuardRefusesWhenOwnershipUnverifiable proves the Server's
+// pre-write removal guard: when host.RecoverCreate cannot verify that the
+// issue carries this request's marker — the search fails, or it cannot
+// find the marker at all — no removal write runs and the known issue with
+// its label intact travels with the error.
+func TestRemoveGuardRefusesWhenOwnershipUnverifiable(t *testing.T) {
+	t.Parallel()
+	s, h, root := withTempIgnoreServer(t, "ready")
+	ctx := t.Context()
+
+	created, err := s.CreateWithTemporaryIgnore(ctx, "demo", "t", "b", "r")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	// 1. The marker search itself fails: ownership cannot be verified,
+	// the label must be left unchanged.
+	cause := errors.New("marker search unavailable")
+	h.recoverOnce = func() (p.Issue, bool, error) { return p.Issue{}, false, cause }
+	kept, err := s.RemoveTemporaryIgnore(ctx, "demo", created.ID, "r")
+	if err == nil || kept.ID != created.ID {
+		t.Fatalf("removal with a failed marker search = %q %v, want the known issue with an error", kept.ID, err)
+	}
+	if !errors.Is(err, cause) {
+		t.Fatalf("the search failure must travel with the error: %v", err)
+	}
+	if h.removeCount() != 0 {
+		t.Fatalf("a failed marker search ran a removal (removals = %d)", h.removeCount())
+	}
+	if stored, _ := h.Get(ctx, created.ID); !hasTemporaryIgnore(stored) {
+		t.Fatalf("the ignore label was disturbed: %v", stored.Labels)
+	}
+	rec := receiptOnDisk(t, root, "demo", "r")
+	if rec.RemovePending || rec.IgnoreRemoved {
+		t.Fatalf("a refused removal must not bind pending or removed state: %+v", rec)
+	}
+
+	// 2. The search runs but cannot find the marker: same refusal, and a
+	// later call with the search healthy may still remove.
+	h.recoverOnce = func() (p.Issue, bool, error) { return p.Issue{}, false, nil }
+	kept, err = s.RemoveTemporaryIgnore(ctx, "demo", created.ID, "r")
+	if err == nil || kept.ID != created.ID {
+		t.Fatalf("removal with an unresolved marker = %q %v, want the known issue with an error", kept.ID, err)
+	}
+	if h.removeCount() != 0 {
+		t.Fatalf("an unresolved marker ran a removal (removals = %d)", h.removeCount())
+	}
+	if stored, _ := h.Get(ctx, created.ID); !hasTemporaryIgnore(stored) {
+		t.Fatalf("the ignore label was disturbed: %v", stored.Labels)
+	}
+	if rec := receiptOnDisk(t, root, "demo", "r"); rec.RemovePending {
+		t.Fatalf("a refused removal must not bind pending state: %+v", rec)
+	}
+
+	// The guard is not sticky: with the search healthy again, the same
+	// call removes the label exactly once and readback confirms absence.
+	removed, err := s.RemoveTemporaryIgnore(ctx, "demo", created.ID, "r")
+	if err != nil || removed.ID != created.ID || hasTemporaryIgnore(removed) {
+		t.Fatalf("removal after a healthy search = %q %v labels %v, want a confirmed removal", removed.ID, err, removed.Labels)
+	}
+	if h.removeCount() != 1 {
+		t.Fatalf("removals = %d, want exactly 1", h.removeCount())
+	}
+}
+
+// TestRemoveGuardRefusesWhenMarkerPointsToAnotherIssue proves the other
+// half of the pre-write guard: when the marker search resolves this
+// request to a different issue, the label on the recorded issue must stay
+// and the known issue must travel with the error.
+func TestRemoveGuardRefusesWhenMarkerPointsToAnotherIssue(t *testing.T) {
+	t.Parallel()
+	s, h, root := withTempIgnoreServer(t, "ready")
+	ctx := t.Context()
+
+	created, err := s.CreateWithTemporaryIgnore(ctx, "demo", "t", "b", "r")
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	// A look-alike issue elsewhere carries the marker (an external copy,
+	// a fork, or a stale mirror): the guard must refuse, not delete by
+	// the receipt's word alone.
+	other := p.Issue{ID: "other-issue", Title: "copy", Labels: []string{p.TemporaryIgnoreLabel, "team"}}
+	h.recoverOnce = func() (p.Issue, bool, error) { return other, true, nil }
+	kept, err := s.RemoveTemporaryIgnore(ctx, "demo", created.ID, "r")
+	if err == nil || kept.ID != created.ID {
+		t.Fatalf("removal with a foreign marker hit = %q %v, want the known issue with an error", kept.ID, err)
+	}
+	if h.removeCount() != 0 {
+		t.Fatalf("a foreign marker hit ran a removal (removals = %d)", h.removeCount())
+	}
+	if stored, _ := h.Get(ctx, created.ID); !hasTemporaryIgnore(stored) {
+		t.Fatalf("the ignore label was disturbed: %v", stored.Labels)
+	}
+	// The look-alike exists only as the canned search hit; the guard
+	// refused before any write, so there is nothing on the backend to
+	// disturb and the recorded issue keeps its label.
+	if rec := receiptOnDisk(t, root, "demo", "r"); rec.RemovePending || rec.IgnoreRemoved {
+		t.Fatalf("a refused removal must not bind pending or removed state: %+v", rec)
+	}
+}
