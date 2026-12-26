@@ -38,8 +38,14 @@ export default function ConversationList({
   const visible = ordered.map((c) => {
     const item = itemOf(c)
     const archived = Boolean(c.archived_at)
-    const untitledArchive = archived && !c.issue_id && !c.messages.some((m) => m.role === 'user' && m.text?.trim())
-    const title = untitledArchive ? '已归档会话' : convTitle(c, item)
+    // Archived rows keep the title they had before archiving via the
+    // server's bounded archive_title (same first-user-sentence rule); the
+    // cleared body is never rendered or searched. Old archives without
+    // the metadata fall back to「已归档会话」.
+    const readable = c.messages.some((m) => m.role === 'user' && m.text?.trim())
+    const sealed = archived && !c.issue_id && !readable
+    const untitledArchive = sealed && !c.archive_title
+    const title = sealed ? (c.archive_title || '已归档会话') : convTitle(c, item)
     const turn = turnOf(c, item, modelEnabled)
     const label = untitledArchive ? '' : archived ? '已归档' : c.issue_id && !item ? '已绑定工单' : turn.label
     const updated = c.updated_at?.slice(0, 10)

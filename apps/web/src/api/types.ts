@@ -377,6 +377,10 @@ export interface ConvView {
   issues?: ConversationIssue[]
   reused?: boolean
   archived_at?: string
+  // Bounded pre-archive list title captured at seal time (first user
+  // sentence per the existing rule); absent in older archives, which the
+  // list falls back to「已归档会话」for. Never a message body.
+  archive_title?: string
   messages: Message[]
   drafts: DraftRecord[]
   confirms: Record<string, ConfirmRecord>
