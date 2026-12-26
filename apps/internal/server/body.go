@@ -126,8 +126,9 @@ func (s *Server) proposeBody(ctx context.Context, key string, prop p.Proposal) e
 // decideBody applies or discards the open proposal on the proposer's explicit
 // decision. Act has already bound the decision to the live proposal token
 // inside the server lock; identity was checked by the channel entry (the Web
-// conversation of the original proposer, or the signed Feishu card of the
-// original topic owner).
+// conversation of the original proposer, the signed Feishu card of the
+// original topic owner, or a caller the Server authenticated with its own
+// management credentials).
 func (s *Server) decideBody(ctx context.Context, pr p.Project, i p.Issue, d *decision, a p.Action) error {
 	if a.Action == "reject_body" {
 		return s.rejectBody(ctx, pr, i, d, a)
