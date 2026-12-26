@@ -39,14 +39,42 @@ func current(c *conversation) *draft {
 // that round and continues as its own round over the latest messages.
 func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, files []Attachment) (Turn, error) {
 	defer e.mu.Unlock()
-	journalled := ""
 	if c.Pending != nil {
 		// Only resume the already authorized, journalled operation (also after
 		// a restart). Never make a private follow-up public during an
-		// uncertain handoff.
-		return e.resumeReplyLocked(ctx, c)
+		// uncertain handoff. The message itself is still an accepted user
+		// event: journal it durably (provenance, stable id, token invalidation)
+		// before reconciling, so it is never silently lost. The resume reuses
+		// c.Pending's own request id, so this never starts a second create.
+		if _, err := e.journalPendingFollowupLocked(ctx, c, text, files); err != nil {
+			return Turn{}, err
+		}
+		if c.busy {
+			// An in-flight round owns the reconciliation; this caller waits
+			// behind it like any queued event.
+			for c.busy {
+				done := c.roundDone
+				e.mu.Unlock()
+				select {
+				case <-done:
+				case <-ctx.Done():
+				}
+				e.mu.Lock()
+				if ctx.Err() != nil {
+					return Turn{}, failStatus(499, "talk", "本条消息已记录，本次等待被取消")
+				}
+			}
+		}
+		if c.Pending != nil {
+			return e.resumeReplyLocked(ctx, c)
+		}
+		// The authorized create bound the conversation (Pending is only ever
+		// cleared together with a verified binding); the journalled follow-up
+		// did not reach the desk and continues in the issue.
+		return Turn{ConversationID: c.ID, Reply: "工单已创建，本条消息没有发到工单，请在工单中继续。"}, nil
 	}
 	if c.busy {
+		var journalled string
 		var err error
 		if journalled, err = e.queueDuringRoundLocked(ctx, c, text, files); err != nil {
 			return Turn{}, err
@@ -57,8 +85,37 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 			return e.resumeReplyLocked(ctx, c)
 		}
 		text, files = "", nil
+		return e.startRoundLocked(ctx, c, text, files, journalled)
 	}
-	return e.startRoundLocked(ctx, c, text, files, journalled)
+	return e.startRoundLocked(ctx, c, text, files, "")
+}
+
+// journalPendingFollowupLocked persists one message that arrived while an
+// uncertain create (c.Pending) is outstanding, with the same durable facts as
+// a queued message: materials, stable id, cleared Start token. It never
+// touches c.Pending or its request id. Entered and returned with e.mu held.
+func (e *Engine) journalPendingFollowupLocked(ctx context.Context, c *conversation, text string, files []Attachment) (string, error) {
+	if err := e.registerMaterialsLocked(c.ID, files); err != nil {
+		return "", err
+	}
+	if err := e.writeMaterialFiles(files); err != nil {
+		return "", err
+	}
+	id := "q-" + rand.Text()
+	now := e.st.now()
+	c.Confirmable = 0
+	c.DevRound = ""
+	c.ArchivedAt = time.Time{}
+	c.UpdatedAt = now
+	for _, a := range files {
+		e.enqueueAttachmentFactLocked(c, a, now)
+	}
+	e.appendMessageLocked(c, message{At: now, Role: "user", RequestID: id, Text: text, Attachments: files})
+	trimMessages(c)
+	if err := e.saveLocked(); err != nil {
+		return "", err
+	}
+	return id, nil
 }
 
 // resumeReplyLocked reruns the journalled create and reports that the current

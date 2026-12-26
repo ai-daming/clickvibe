@@ -867,3 +867,89 @@ func TestQueuedCorrectionInvalidatesStartTokenDuringFailingStart(t *testing.T) {
 		t.Fatalf("superseded Start click must not write, created=%d", created)
 	}
 }
+
+// The three Pending interleavings must stay distinct: a verified success
+// binds the conversation and clears Pending, an uncertain write keeps
+// Pending and reconciles by the original request id, and a known failure
+// before dispatch permits continued discussion. A follow-up message arriving
+// while an uncertain create is outstanding must still be journalled with its
+// provenance — never silently dropped, never a second create.
+func TestPendingInterleavingJournalsFollowupAndReconcilesByRequestID(t *testing.T) {
+	desk := newMockDesk()
+	e := mustEngine(t, desk, draftScript(testDraftJSON), "")
+	ctx := context.Background()
+	turn, err := e.Talk(ctx, TalkInput{Project: "demo", User: "alice", Text: "修复登录超时"})
+	if err != nil || turn.Draft == nil {
+		t.Fatalf("draft round: %+v %v", turn, err)
+	}
+
+	// Uncertain write: the authorized create dispatches, the desk fails, so
+	// the outcome is unknown — Pending stays, no binding, write_unknown fact.
+	desk.mu.Lock()
+	desk.createErr = fmt.Errorf("desk down")
+	desk.mu.Unlock()
+	if _, cerr := e.Confirm(ctx, "alice", turn.ConversationID, 1, nil); cerr == nil {
+		t.Fatal("confirm must fail while the desk is down")
+	} else {
+		t.Logf("confirm error: %v", cerr)
+	}
+	e.mu.Lock()
+	c := e.st.st.Convs[turn.ConversationID]
+	pendingID := ""
+	if c.Pending == nil || c.IssueID != "" {
+		e.mu.Unlock()
+		t.Fatal("failed create with unknown outcome must keep Pending and no binding")
+	}
+	pendingID = c.Pending.RequestID
+	e.mu.Unlock()
+	if pendingID == "" {
+		t.Fatal("uncertain create must keep a durable request id")
+	}
+
+	// Known-failure interleaving with a follow-up message: previously this
+	// message was silently dropped (never journalled nor run). It must be
+	// journalled durably with its provenance while the same authorized
+	// request reconciles — never a second request id.
+	// The desk is still down, so the reconciliation itself fails with the
+	// uncertain-create error; the message must nevertheless be journalled.
+	ft, ferr := e.Talk(ctx, TalkInput{Project: "demo", User: "alice", ConversationID: turn.ConversationID, Text: "补充：顺带处理注册超时"})
+	if ferr == nil && !strings.Contains(ft.Reply, "没有发到工单") {
+		t.Fatalf("follow-up reply must state it did not reach the desk, got %q", ft.Reply)
+	}
+	e.mu.Lock()
+	found := false
+	for _, m := range c.Messages {
+		if m.Role == "user" && m.Text == "补充：顺带处理注册超时" {
+			found = m.ID != ""
+		}
+	}
+	stillPending := c.Pending != nil && c.Pending.RequestID == pendingID
+	e.mu.Unlock()
+	if !found {
+		t.Fatal("follow-up message must be journalled with provenance during uncertain create")
+	}
+	if !stillPending {
+		t.Fatal("resume must reuse the original request id, never a second create")
+	}
+	desk.mu.Lock()
+	created := len(desk.created)
+	desk.mu.Unlock()
+	if created != 0 {
+		t.Fatalf("uncertain create must not bind while the desk fails, created=%d", created)
+	}
+
+	// The desk recovers: the next interaction reconciles the same request id
+	// exactly once, binds the conversation, and keeps the journalled message.
+	desk.mu.Lock()
+	desk.createErr = nil
+	desk.mu.Unlock()
+	if _, err := e.Talk(ctx, TalkInput{Project: "demo", User: "alice", ConversationID: turn.ConversationID, Text: "再试一次"}); err != nil {
+		t.Fatalf("resume after recovery: %v", err)
+	}
+	desk.mu.Lock()
+	defer desk.mu.Unlock()
+	if len(desk.created) != 1 || len(desk.createReqs) != 1 || desk.createReqs[0] != "demo/"+pendingID {
+		t.Fatalf("resume must reconcile the original request once, created=%d reqs=%v",
+			len(desk.created), desk.createReqs)
+	}
+}
