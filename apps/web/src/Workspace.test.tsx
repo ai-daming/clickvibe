@@ -709,7 +709,11 @@ describe('Workspace issue details', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('demo #42')
     await user.click(screen.getByRole('button', { name: '重试读取' }))
     expect(await screen.findByText('原工单已恢复读取')).toBeInTheDocument()
-    expect(fetch.mock.calls.filter(([path]) => path === discussion)).toHaveLength(2)
+    // The source-less snapshot (no server conversation id) opens the
+    // standalone ticket detail directly (#953): the third discussion read
+    // is the detail's own read of the same ticket.
+    expect(screen.getByTestId('ticket-detail')).toBeInTheDocument()
+    expect(fetch.mock.calls.filter(([path]) => path === discussion)).toHaveLength(3)
   })
 
   it('keeps the conversation mounted and returns focus after closing narrow details', async () => {

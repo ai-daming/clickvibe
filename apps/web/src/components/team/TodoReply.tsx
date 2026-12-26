@@ -5,11 +5,14 @@ import { conflictMessage, outcomeUnknown } from '../../lib/writeintent'
 
 // #953: one explicit answer to one pending team question, shareable by the
 // ticket detail and any other host. The write reuses the existing
-// POST /api/actions reply contract: question_id/expected_wait_id identity is
-// verified by the Server, so an expired authorization is a definite refusal,
+// POST /api/actions reply contract: the pinned expected_wait_id identity
+// is verified by the Server (a non-empty question_id would instead be
+// option-verified, so plain-text answers never send one), so an expired
+// authorization is a definite refusal,
 // never a silent republish. The draft survives every failure path; an
-// unknown outcome keeps the original request identity so a retry with the
-// same text reconciles that request instead of starting a new one.
+// unknown outcome keeps the pinned original request identity so a retry
+// with the same text reconciles that request instead of starting a new
+// one — even if polling has already moved the question or its wait.
 
 export interface TodoReplyProps {
   project: string
@@ -37,40 +40,63 @@ export const followUpHint = '追问会发给需求助手，不会清除该待办
 
 export function TodoReply({ project, issue, questionId, waitId, expectedStatus, disabled, onConflict, onSent }: TodoReplyProps) {
   const [text, setText] = useState('')
-  // One send = one identity. Same text is the same reply; edited text is a
-  // new intent, and the previous unresolved identity is surfaced before it
-  // is replaced.
-  const intent = useRef<{ requestId: string; text: string } | null>(null)
+  // One send = one identity, pinned at send time: the request id, the text,
+  // AND the target the user saw (project/issue/question wait/status). A
+  // retry reconciles the pinned identity — polling that moves the question
+  // or its wait never rewrites the retried write, so an expired
+  // authorization is a definite Server refusal and the answer can never
+  // silently become an answer to a NEW question. Edited text is a new
+  // intent, and the previous unresolved identity is surfaced before it is
+  // replaced.
+  const intent = useRef<{
+    requestId: string
+    text: string
+    project: string
+    issue: string
+    waitId: string
+    expectedStatus: string
+  } | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [unknown, setUnknown] = useState(false)
 
   useEffect(() => {
-    // The question moved to another todo (or expired): a kept identity would
-    // reconcile against the wrong target. The draft text stays; only the
-    // stale identity is dropped.
+    // An explicit target switch re-issues the authorization: the kept
+    // identity belongs to the previous ticket. The draft text stays; only
+    // the stale identity is dropped. Polling-driven question/wait changes
+    // are handled by the pinned retry identity above, never here.
     intent.current = null
     setError('')
     setUnknown(false)
-  }, [project, issue, questionId, waitId])
+  }, [project, issue])
 
   async function send() {
     const trimmed = text.trim()
     if (!trimmed || busy || disabled || !questionId.trim()) return
     setError('')
     setBusy(true)
-    const sameText = intent.current?.text === trimmed
-    const requestId = sameText && intent.current ? intent.current.requestId : newClientRef()
-    intent.current = { requestId, text: trimmed }
+    const pinned = intent.current
+    const sameIntent = pinned?.text === trimmed
+    const requestId = sameIntent && pinned ? pinned.requestId : newClientRef()
+    // Retry writes exactly what the original intent pinned — never the
+    // host's current poll (a moved question or wait can never be answered
+    // by this retry; the Server refuses the stale wait as a conflict).
+    const sendProject = sameIntent && pinned ? pinned.project : project
+    const sendIssue = sameIntent && pinned ? pinned.issue : issue
+    const sendWaitId = sameIntent && pinned ? pinned.waitId : waitId
+    const sendStatus = sameIntent && pinned ? pinned.expectedStatus : (expectedStatus ?? '')
+    intent.current = { requestId, text: trimmed, project: sendProject, issue: sendIssue, waitId: sendWaitId, expectedStatus: sendStatus }
     try {
       await apiPost('/api/actions', {
-        project,
-        issue,
+        project: sendProject,
+        issue: sendIssue,
         action: 'reply',
         text: trimmed,
-        expected_status: expectedStatus ?? '',
+        expected_status: sendStatus,
         // Always sent: an explicit value is verified, never silently dropped.
-        expected_wait_id: waitId,
+        // No question_id: a non-empty one is option-verified by the Server;
+        // the exact expected_wait_id is the binding for a free-text answer.
+        expected_wait_id: sendWaitId,
         request_id: requestId,
       })
       intent.current = null

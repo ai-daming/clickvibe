@@ -75,14 +75,25 @@ func (e *Engine) prepareRecord(ctx context.Context, in TalkInput) (rec *protocol
 	}
 	rec = &rec0
 	if in.ConversationID != "" {
-		// Association check only: a missing or foreign conversation is
-		// reported by the talk path itself, with its own identity wording.
+		// Identity is settled here, before any ticket reference is read
+		// (#953): an unknown, foreign-owner or foreign-project conversation
+		// is refused with the talk path's own wording, so the external desk
+		// reads below never run for a request that cannot continue. An
+		// existing conversation then still needs the association check.
 		e.mu.Lock()
 		conv := e.st.st.Convs[in.ConversationID]
-		linked := conv != nil && conv.User == in.User && conv.Project == in.Project && conv.hasIssue(rec.IssueID)
+		var refused error
+		switch {
+		case conv == nil || conv.User != in.User:
+			refused = failStatus(403, "query", "会话不存在或当前用户无权操作")
+		case conv.Project != in.Project:
+			refused = failStatus(403, "query", "会话属于其他项目，禁止跨项目操作")
+		case !conv.hasIssue(rec.IssueID):
+			refused = failStatus(403, "query", "引用的工单 #%s 不属于该会话的关联工单", rec.IssueID)
+		}
 		e.mu.Unlock()
-		if conv != nil && conv.User == in.User && conv.Project == in.Project && !linked {
-			return nil, "", failStatus(403, "query", "引用的工单 #%s 不属于该会话的关联工单", rec.IssueID)
+		if refused != nil {
+			return nil, "", refused
 		}
 	} else if _, err := e.desk.Item(ctx, in.Project, rec.IssueID); err != nil {
 		// New conversation without a source ticket: the reference is the
@@ -153,6 +164,12 @@ func (e *Engine) recordQuote(ctx context.Context, project string, rec protocol.T
 		for _, it := range items {
 			if it.Issue.ID != rec.TodoID {
 				continue
+			}
+			// The matched todo must belong to the already validated issue: a
+			// todo_id naming another ticket is never quoted as this ticket's
+			// record (#953).
+			if it.Issue.ID != rec.IssueID {
+				return "", failStatus(404, "query", "引用的待办与工单 #%s 不属于同一事项，请刷新后重新引用", rec.IssueID)
 			}
 			if rec.QuestionID != "" && it.QuestionID != rec.QuestionID {
 				return "", failStatus(404, "query", "引用的问题已不在该待办上等待，请刷新后重新引用")

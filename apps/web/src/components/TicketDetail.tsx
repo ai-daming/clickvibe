@@ -5,6 +5,7 @@ import type { ConvView, Item, LogEventView, Message, TicketRecordRef } from '../
 import { chatIssueStatus, currentQuestion, itemWaitId } from './chatIssueState'
 import { safeHttpUrl, safePRUrl } from '../lib/url'
 import { TicketNote } from './team/TicketNote'
+import { TodoReply } from './team/TodoReply'
 
 // #953: the standalone ticket detail. It reads existing facts only —
 // /api/issues/discussion (goal, status, team questions, comments, PR,
@@ -300,6 +301,20 @@ function DetailBody({
                 >
                   引用此问题提问
                 </button>
+                {/* #953: the explicit answer lives here too — one reply to
+                    exactly this question, verified by question/expected_wait
+                    identity; asking the assistant back in the conversation
+                    stays a separate gesture. */}
+                <div className="mt-2">
+                  <TodoReply
+                    project={project}
+                    issue={issue}
+                    questionId={item.question_id || ''}
+                    waitId={itemWaitId(item)}
+                    expectedStatus={item.status}
+                    onSent={() => void refresh()}
+                  />
+                </div>
               </section>
             )}
 
