@@ -22,7 +22,6 @@ import ChatPane from './ChatPane'
 import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionStore'
 import { itemWaitId } from './chatIssueState'
 import ConversationList, { ConversationHistory, recentConversationLimit } from './ConversationList'
-import TicketDetail, { type TicketQuote } from './TicketDetail'
 import StartPage, { type FirstSends } from './StartPage'
 import { approvalCandidateKey, type ApprovalHost } from './ApproveButton'
 import { useApprovalHost } from './approvalRecovery'
@@ -468,22 +467,6 @@ function ProjectDesk({
   // a head change and entry remounts, so it lives here and only clears
   // on the next approve attempt, a selection change or a new requirement.
   const [deskNotice, setDeskNotice] = useState<string | null>(null)
-  // #953: the standalone ticket detail stage. It belongs to the currently
-  // displayed ticket only; opening it keeps the conversation selection so
-  // 返回 brings the same conversation back with its draft (the composer
-  // persists it) and scroll position (scrollMemory).
-  const [ticketDetail, setTicketDetail] = useState(false)
-  // A quote asked from the ticket detail, routed to the original
-  // conversation (convId) or to the first conversation created after a
-  // fresh start (fresh). Delivered to the composer once — the composer
-  // keeps the removable chip beside its persisted draft.
-  const [pendingQuote, setPendingQuote] = useState<
-    { quote: TicketQuote; convId?: string; fresh?: boolean } | null
-  >(null)
-  // #953: per-conversation scroll memory for this project mount. Captured
-  // from the timeline's flow container before the view leaves a
-  // conversation and restored when the same conversation remounts.
-  const scrollMemory = useRef(new Map<string, number>())
 
   const itemOf = useCallback(
     (c: ConvView) => {
@@ -608,10 +591,6 @@ function ProjectDesk({
   const beginSelection = useCallback((id: string) => {
     loadingDetail.current = true
     selectedIdRef.current = id
-    // An explicit selection away abandons a still-fresh quote intent: it
-    // belongs to the conversation that will be created from it, never to
-    // the conversation the user happened to open instead.
-    setPendingQuote((pending) => (pending?.fresh ? null : pending))
     if (displayedIdRef.current === id) return
     // A refresh of the displayed selection keeps the open team dialog;
     // only a real selection change closes it.
@@ -723,13 +702,6 @@ function ProjectDesk({
     return result === false ? undefined : result
   }, [openConv])
 
-  const captureScroll = useCallback(() => {
-    const id = displayedIdRef.current
-    if (!id) return
-    const el = conversation.current?.querySelector('[data-testid="chat-flow"]')
-    if (el) scrollMemory.current.set(`${current}:${id}`, el.scrollTop)
-  }, [current])
-
   // The conversation-less entry: /api/issues/discussion answers for any
   // ticket the desk knows, including closed history and tickets that only
   // ever had a Feishu/development session (development conversations are
@@ -840,7 +812,6 @@ function ProjectDesk({
 
   const select = useCallback(
     (id: string) => {
-      captureScroll()
       setDeskNotice(null)
       setDetailError(null)
       setProjectLocate(null)
@@ -851,7 +822,7 @@ function ProjectDesk({
       setDetails(false)
       onNavigate?.()
     },
-    [openConv, onNavigate, onFocusConsumed, captureScroll],
+    [openConv, onNavigate, onFocusConsumed],
   )
 
   // Project observation keeps issue/member/call locates inside the current
@@ -902,7 +873,6 @@ function ProjectDesk({
     loadingDetail.current = false
     setProjectLocate(null)
     setTeamDialog(null)
-    setPendingQuote(null)
     selectedIdRef.current = null
     displayedIdRef.current = null
     setSelectedId(null)
@@ -923,11 +893,6 @@ function ProjectDesk({
 
   const onCreated = useCallback(
     (turn: TalkTurn) => {
-      // A quote asked from the ticket detail for a not-yet-existing
-      // conversation lands on the conversation this receipt created.
-      setPendingQuote((pending) =>
-        pending?.fresh ? { ...pending, fresh: false, convId: turn.conversation_id } : pending,
-      )
       if (turn.item && turn.item.project !== current) {
         setDeskNotice('讨论回执与当前项目不匹配，请检查会话列表。')
         void refreshList()
@@ -1132,30 +1097,6 @@ function ProjectDesk({
   const approveIntent = approvalHost.intent(approvalKey)
   const approvalBusy = selectedTurn ? approvalHost.busy(approvalKey) : false
   const actionBusy = deskActionBusy || approvalBusy
-  // Deliver the pending quote once its target conversation is displayed;
-  // the composer keeps the removable chip beside its persisted draft.
-  const quoteForPane =
-    pendingQuote && conv && pendingQuote.convId === conv.id ? pendingQuote.quote : null
-  useEffect(() => {
-    if (quoteForPane) setPendingQuote(null)
-  }, [quoteForPane])
-  // Restoring a conversation after the ticket detail (or a round trip) put
-  // the timeline back where the user left it. Runs only when the displayed
-  // conversation changes; same-conversation refreshes keep their mounted,
-  // scrolled timeline.
-  const threadKey = conv ? `${current}:${conv.id}` : ''
-  const viewKey = ticketDetail ? `detail:${threadKey}` : threadKey
-  const prevViewKey = useRef('')
-  useLayoutEffect(() => {
-    if (!threadKey || prevViewKey.current === viewKey) return
-    prevViewKey.current = viewKey
-    if (ticketDetail) return
-    const saved = scrollMemory.current.get(threadKey)
-    if (saved === undefined) return
-    const el = conversation.current?.querySelector('[data-testid="chat-flow"]')
-    if (el) el.scrollTop = saved
-  }, [viewKey, threadKey, ticketDetail])
-
   const readError = detailError ?? discussionReadError ?? itemsError
   const approval = {
     approveIntent,
@@ -1178,38 +1119,6 @@ function ProjectDesk({
   const approvalNotice = approvalHost.notice(approvalKey)
   const notice = approvalMessage ?? detailError ?? discussionReadError
 
-  // #953: the standalone ticket detail of the displayed ticket. Opening it
-  // captures the conversation's scroll position; 返回 restores the same
-  // conversation with its draft and position.
-  const openTicketDetail = useCallback(() => {
-    if (!issue) return
-    captureScroll()
-    setTicketDetail(true)
-  }, [issue, captureScroll])
-  const closeTicketDetail = useCallback(() => setTicketDetail(false), [])
-  // Route a quote ask from the detail: to the ticket's own conversation
-  // when one exists, otherwise to a fresh conversation created from the
-  // start page. In-flight reads die in either path; the quote survives as
-  // a one-shot intent until its target conversation is displayed.
-  const askFromDetail = useCallback(
-    (quote: TicketQuote) => {
-      if (!issue) return
-      const linked = convs.find((c) => c.project === current && c.issue_id === issue)
-      if (linked) {
-        setPendingQuote({ quote, convId: linked.id })
-        setTicketDetail(false)
-        select(linked.id)
-        return
-      }
-      // No related session: the quote waits for the conversation created
-      // from the fresh start page. newRequirement must run first — its own
-      // cleanup clears any older intent.
-      newRequirement()
-      setPendingQuote({ quote, fresh: true })
-      setTicketDetail(false)
-    },
-    [issue, convs, current, select, newRequirement],
-  )
   const openItem = (target: string, id: string, tab?: 'body') => {
     if (target !== current) return
     setProjectLocate(null)
@@ -1296,6 +1205,10 @@ function ProjectDesk({
   // intent that navigates away from the config page first.
   const desk = page === 'desk' || (!!focusIssue && page !== 'config')
   const heading = !desk ? pages[page] : issue ? '#' + issue : conv ? '需求讨论' : pages.desk
+  // #953: per-issue fact lookup for the work-start groups of the
+  // conversation list. Desk items are authoritative; the displayed
+  // ticket's authoritative detail read supplements them. Project-scoped:
+  // an item of another project never answers a group of this one.
   const itemFor = useCallback(
     (project: string, issue: string) => {
       if (bodyDetail && bodyDetail.project === project && bodyDetail.issue === issue) return bodyDetail.item
@@ -1373,17 +1286,6 @@ function ProjectDesk({
               <PanelRight />
             </button>
           )}
-          {desk && conv && issue && (
-            <button
-              type="button"
-              className="cv-button"
-              data-testid="open-ticket-detail"
-              aria-pressed={ticketDetail}
-              onClick={() => (ticketDetail ? closeTicketDetail() : openTicketDetail())}
-            >
-              工单详情
-            </button>
-          )}
         </div>
         {onReturnToSystem && (
           <div className="flex shrink-0 border-b border-line px-3 py-1.5 sm:px-5">
@@ -1452,38 +1354,11 @@ function ProjectDesk({
           {conv ? (
             <div className="cv-thread">
               <section ref={conversation} className="flex min-h-0 min-w-0 flex-1 flex-col">
-                {ticketDetail && issue ? (
-                  <TicketDetail
-                    project={current}
-                    issue={issue}
-                    item={selectedBodyItem ?? selectedTurn}
-                    comments={
-                      directDiscussion
-                        ? conv.messages
-                        : issueDiscussion &&
-                            issueDiscussion.convId === conv.id &&
-                            issueDiscussion.project === conv.project &&
-                            issueDiscussion.issueId === issue
-                          ? issueDiscussion.messages
-                          : null
-                    }
-                    commentsError={discussionReadError}
-                    onBack={closeTicketDetail}
-                    onAsk={askFromDetail}
-                    onOpenTeam={openTeam}
-                    onLocate={handleLocate}
-                  />
-                ) : (
-                  <ChatPane
-                    key={selectedId}
-                    conv={conv}
-                    // #953: removable quote from the ticket detail. The prop
-                    // shape is agreed with the composer ({ref, label}); the
-                    // cast stands only until the composer's ChatPane change
-                    // is integrated — then this becomes a typed prop.
-                    {...({ quote: quoteForPane } as object)}
-                    item={selectedTurn}
-                    bodyItem={selectedBodyItem}
+                <ChatPane
+                  key={selectedId}
+                  conv={conv}
+                  item={selectedTurn}
+                  bodyItem={selectedBodyItem}
                   bodyDecisionStore={bodyDecisionStore}
                   issueMessages={
                     issueDiscussion &&
@@ -1511,8 +1386,7 @@ function ProjectDesk({
                   }
                   onOpenIssue={openItem}
                   {...approval}
-                  />
-                )}
+                />
               </section>
               {details && <button type="button" tabIndex={-1} className="cv-veil" aria-label="返回对话" onClick={closeDetails} />}
               <div
