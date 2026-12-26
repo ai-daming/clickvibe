@@ -1,10 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { render, screen, within } from '@testing-library/react'
+import { fireEvent } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import Workspace from './components/Workspace'
 import type { ApprovalContext, Item } from './api/types'
 import { resetPendingWritesForTest } from './components/intakeOperation'
 import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+
+// A real macrotask yield that keeps working while fake timers are
+// installed: React commits through the event loop, which vitest's
+// fake-timer advance does not pump by itself.
+const realYield = () =>
+  new Promise<void>((resolve) => (globalThis as unknown as { setImmediate: (cb: () => void) => void }).setImmediate(resolve))
 
 // #668 Web Console regression coverage through the real workbench entry:
 // the issue discussion target (the same path used by an ops jump) renders
@@ -14,6 +21,7 @@ import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpe
 afterEach(() => {
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
+  vi.useRealTimers()
   localStorage.clear()
   resetPendingWritesForTest()
 })
@@ -281,7 +289,7 @@ describe('#668 Web Console approval evidence', () => {
     // request id, never a conversation id) and reads the ticket back.
     const beforeNote = discussionCalls()
     await user.type(screen.getByLabelText('留言内容'), '触发审批刷新')
-    await user.click(screen.getByRole('button', { name: '发送留言' }))
+    fireEvent.click(screen.getByRole('button', { name: '发送留言' }))
     await vi.waitFor(() => expect(notes).toHaveLength(1))
     const { request_id: noteRequestId, ...notePayload } = notes[0]
     expect(noteRequestId).toMatch(/^[A-Za-z0-9_-]+$/)
@@ -319,5 +327,68 @@ describe('#668 Web Console approval evidence', () => {
     })
     await vi.waitFor(() => expect(screen.queryByTestId('approval-evidence')).not.toBeInTheDocument())
     expect(screen.queryAllByRole('button', { name: '批准交付' })).toHaveLength(0)
+  })
+
+  it('keeps the detail read-back bounded and the note draft intact across parent re-renders', async () => {
+    // The workspace callback handed to TicketDetail must stay identity-stable:
+    // the detail's refresh depends on it and its [refresh] effect resets and
+    // re-reads when it changes, so every parent re-render (its own successful
+    // read-back write, a polling tick) would otherwise rebuild the callback
+    // and loop the discussion read. Real entry: source-less direct issue jump.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+    const current = approvalItem({
+      reason: '首次审批原因',
+      source: '首次交付',
+      protected_paths: ['AGENTS.md'],
+      stats: { files: 1, additions: 2, deletions: 0 },
+      ci_status: 'passed',
+    })
+    const fetchMock = setupIssueWorkspace(() => current)
+    render(<Workspace focusIssue={{ project: 'demo', issue: '668', nonce: 1 }} />)
+    // React commits through the event loop, which vitest's fake-timer
+    // advance does not pump; each settle also yields real macrotasks.
+    const settle = async (ms = 0) => {
+      // React schedules commits with (faked) timers while fetch responses
+      // settle on real microtasks; alternate advancing and yielding so both
+      // machines make progress.
+      for (let round = 0; round < 6; round++) {
+        await vi.advanceTimersByTimeAsync(ms > 0 ? Math.ceil(ms / 6) : 0)
+        for (let i = 0; i < 5; i++) await realYield()
+      }
+    }
+    await settle(50)
+
+    expect(screen.getByTestId('ticket-detail-title')).toHaveTextContent('demo #668')
+    const noteInput = () => screen.getByLabelText('留言内容') as HTMLTextAreaElement
+    fireEvent.change(noteInput(), { target: { value: '父级重渲染草稿保留' } })
+    expect(noteInput().value).toBe('父级重渲染草稿保留')
+
+    const discussionCalls = () =>
+      fetchMock.mock.calls.filter(([path]) => String(path).startsWith('/api/issues/discussion')).length
+    const afterOpen = discussionCalls()
+    // Settling the initial open adds no further reads: no loop already.
+    await settle()
+    await settle()
+    expect(discussionCalls()).toBe(afterOpen)
+
+    // A parent re-render from the 5s conversation poll must not rebuild the
+    // detail's read-back: exactly one read (the poll's own), draft intact,
+    // detail not remounted.
+    await settle(5_000)
+    const afterPoll = discussionCalls()
+    expect(afterPoll).toBe(afterOpen + 1)
+    await settle()
+    expect(noteInput().value).toBe('父级重渲染草稿保留')
+    expect(screen.getByTestId('ticket-detail-title')).toBeInTheDocument()
+    await settle(5_000)
+    expect(discussionCalls()).toBe(afterPoll + 1)
+
+    // The explicit note's re-read is likewise bounded: exactly one read, and
+    // the read-back's own parent re-render adds none.
+    fireEvent.click(screen.getByRole('button', { name: '发送留言' }))
+    await settle(50)
+    expect(discussionCalls()).toBe(afterPoll + 2)
+    expect(noteInput().value).toBe('')
+    expect(screen.getByTestId('ticket-detail-title')).toBeInTheDocument()
   })
 })
