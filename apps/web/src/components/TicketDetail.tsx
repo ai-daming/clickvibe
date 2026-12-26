@@ -4,7 +4,7 @@ import { apiGet } from '../api/client'
 import type { ConvView, Item, LogEventView, Message, TicketRecordRef } from '../api/types'
 import { chatIssueStatus, currentQuestion, itemWaitId } from './chatIssueState'
 import { safeHttpUrl, safePRUrl } from '../lib/url'
-import TicketNote from './team/TicketNote'
+import { TicketNote } from './team/TicketNote'
 
 // #953: the standalone ticket detail. It reads existing facts only —
 // /api/issues/discussion (goal, status, team questions, comments, PR,
