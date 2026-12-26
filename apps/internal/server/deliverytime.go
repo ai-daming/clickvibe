@@ -84,12 +84,6 @@ func (s *Server) CompletedDeliveryTime(ctx context.Context, pr p.Project, issueI
 // an archive alone does not vouch for an online record that cannot be
 // decoded: unreadable evidence with no matching readable record anywhere
 // is corruption, reported as an error.
-//
-//	e, bad, err := s.onlineCompletionEvent(...)
-//	if err != nil { return nil, err }        // evidence unreadable
-//	if e != nil { return e, nil }
-//	... archive ...
-//	if bad > 0 { return nil, err }           // undecodable evidence unarchived
 func (s *Server) deliverCompletionEvent(ctx context.Context, project, issue, req string) (*p.Event, error) {
 	meta := func(e *p.Event) bool {
 		return e.Kind == deliveryKind && e.To == "deliver/confirmed" &&

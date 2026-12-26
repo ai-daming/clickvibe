@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -393,6 +394,213 @@ func TestDeliveredHistoryCursorProjectBound(t *testing.T) {
 	partial, err := s.DeliveredHistory(t.Context(), pr.Name, "")
 	if err != nil || !partial.Partial || partial.NextCursor != "" {
 		t.Fatalf("partial first page must carry no cursor: %+v %v", partial, err)
+	}
+}
+
+// A cancelled read is a failed read, never a partial success: even with
+// verified rows already collected, a context cancelled mid-scan returns
+// the cancellation — the caller retries from the same position instead of
+// being handed a page that merely looks complete.
+func TestDeliveredHistoryCancelledReadIsError(t *testing.T) {
+	t.Parallel()
+	s, f, pr, root := setup(t, false)
+	h := newHistoryHost(t, f)
+	h.pages[""] = historyPage{issues: []p.Issue{{ID: "a1", Title: "delivered today", Body: "goal"}}, next: "c2"}
+	h.pages["c2"] = historyPage{issues: []p.Issue{{ID: "a2", Title: "delivered yesterday", Body: "goal"}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s = rehost(t, root, []p.Project{pr}, map[string]p.Host{pr.Name: &cancelAfterFirstPage{historyHost: h, cancel: cancel}})
+	seedDeliveredDecision(t, pr, "a1", deliveredT3, time.Time{})
+	seedDeliveredDecision(t, pr, "a2", deliveredT2, time.Time{})
+	if _, err := s.DeliveredHistory(ctx, pr.Name, ""); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled scan must surface the cancellation, got %v", err)
+	}
+}
+
+// cancelAfterFirstPage cancels the request's context right after the
+// first source page returns, so the global read stops mid-scan with rows
+// already collected.
+type cancelAfterFirstPage struct {
+	*historyHost
+	cancel context.CancelFunc
+}
+
+func (c *cancelAfterFirstPage) HistoryIssues(ctx context.Context, cursor string) ([]p.Issue, string, error) {
+	issues, next, err := c.historyHost.HistoryIssues(ctx, cursor)
+	if cursor == "" && err == nil {
+		c.cancel()
+	}
+	return issues, next, err
+}
+
+// gateRecoversFixture builds the shared shape of the completeness-gate
+// regressions: a1 delivered today, twenty fillers f01…f20 delivered hour
+// by hour down to yesterday afternoon, a hidden-relevant gap row with its
+// true key between f18 and f19, then a2 (yesterday) and a3 (two days ago)
+// on the source's second page — so a complete first page fills exactly
+// and a real keyset continuation exists.
+func gateRecoversFixture(t *testing.T) (*Server, *historyHost, p.Project, string, time.Time) {
+	t.Helper()
+	gap := deliveredT3.Add(-18*time.Hour - 30*time.Minute) // between f18 and f19
+	issues := []p.Issue{{ID: "a1", Title: "delivered today", Body: "goal"}}
+	for n := 1; n <= 20; n++ {
+		issues = append(issues, p.Issue{ID: fmt.Sprintf("f%02d", n), Title: "filler", Body: "goal"})
+	}
+	issues = append(issues, p.Issue{ID: "gap", Title: "late-repairable row", Body: "goal"})
+	s, h, pr, root := seededDelivered(t, map[string]historyPage{
+		"":   {issues: issues, next: "c2"},
+		"c2": {issues: []p.Issue{{ID: "a2", Title: "delivered yesterday", Body: "goal"}, {ID: "a3", Title: "delivered earlier", Body: "goal"}}},
+	})
+	seedDeliveredDecision(t, pr, "a1", deliveredT3, time.Time{})
+	for n := 1; n <= 20; n++ {
+		seedDeliveredDecision(t, pr, fmt.Sprintf("f%02d", n), deliveredT3.Add(-time.Duration(n)*time.Hour), time.Time{})
+	}
+	seedDeliveredDecision(t, pr, "a2", deliveredT2, time.Time{})
+	return s, h, pr, root, gap
+}
+
+// wantGatePage1 is the complete first page over the gate fixture: a1
+// leading, the nineteen newest fillers, then the gap row in its true
+// position (a1,f01…f18,gap) — twenty rows, a real continuation after it.
+func wantGatePage1(gapBehindF19 bool) string {
+	want := []string{"a1"}
+	for n := 1; n <= 18; n++ {
+		want = append(want, fmt.Sprintf("f%02d", n))
+	}
+	if gapBehindF19 {
+		want = append(want, "f19")
+	} else {
+		want = append(want, "gap")
+	}
+	return strings.Join(want, ",")
+}
+
+// An unreadable decision record must not let a continuation advance past
+// a row whose true delivered judgment would sort ahead of the new keyset:
+// the first page with a corrupt decision is marked partial and issues no
+// cursor; the repaired retry on the same (empty) cursor shows the row in
+// its true position; and a corrupt decision on a continuation is the
+// error alone, the exact retry cursor preserved, the repaired retry
+// appending the full remainder in order.
+func TestDeliveredHistoryUnreadableDecisionGateRecovers(t *testing.T) {
+	t.Parallel()
+	s, _, pr, _, gap := gateRecoversFixture(t)
+	seedDeliveredDecision(t, pr, "a3", deliveredT1, time.Time{})
+	seedDeliveredDecision(t, pr, "gap", gap, time.Time{})
+	// Corrupt gap's decision: the ref exists but its object is not a blob,
+	// so the record cannot be decoded. (Repoint by deleting and recreating
+	// the ref: some git builds refuse a bare update of an existing ref.)
+	head := gitTest(t, pr.Path, "rev-parse", "HEAD")
+	gitTest(t, pr.Path, "update-ref", "-d", decisionRef("gap"))
+	gitTest(t, pr.Path, "update-ref", decisionRef("gap"), head)
+
+	// First page: gap loses its delivered judgment, the page is marked
+	// partial with the counted note, and no continuation is issued — the
+	// buggy behavior would have advanced a cursor past f19 while gap's
+	// true key sorts ahead of it, permanently skipping the row.
+	page1, err := s.DeliveredHistory(t.Context(), pr.Name, "")
+	if err != nil || len(page1.Items) != deliveredHistoryPage || !page1.Partial || page1.NextCursor != "" {
+		t.Fatalf("partial first page: %d items %+v %v", len(page1.Items), page1, err)
+	}
+	if got := strings.Join(ids(page1.Items), ","); got != wantGatePage1(true) {
+		t.Fatalf("partial page order %v", got)
+	}
+	if !strings.Contains(page1.Reason, "1 条决策记录不可读") {
+		t.Fatalf("decision note missing: %+v", page1)
+	}
+
+	// Repair: the retry on the same empty cursor re-reads the whole view
+	// and now shows gap in its true delivered position, complete. (The
+	// ref must be deleted first: save writes create-only against an empty
+	// old revision.)
+	gitTest(t, pr.Path, "update-ref", "-d", decisionRef("gap"))
+	seedDecision(t, pr, "gap", completedDecision("gap", "head-gap", 1, gap))
+	full1, err := s.DeliveredHistory(t.Context(), pr.Name, "")
+	if err != nil || full1.Partial || full1.NextCursor == "" || strings.Join(ids(full1.Items), ",") != wantGatePage1(false) {
+		t.Fatalf("repaired first page: %+v %v", full1, err)
+	}
+
+	// On the continuation, a newly corrupt decision (a3) is the error
+	// alone even though f20 and a2 are fully readable — appending them
+	// would advance the keyset past nothing, but the read is incomplete.
+	head2 := gitTest(t, pr.Path, "rev-parse", "HEAD")
+	gitTest(t, pr.Path, "update-ref", "-d", decisionRef("a3"))
+	gitTest(t, pr.Path, "update-ref", decisionRef("a3"), head2)
+	_, err = s.DeliveredHistory(t.Context(), pr.Name, full1.NextCursor)
+	if err == nil || !strings.Contains(err.Error(), "续页记录不完整") || !strings.Contains(err.Error(), "1 条决策记录不可读") {
+		t.Fatalf("continuation gate error: %v", err)
+	}
+
+	// Repair: the retry on the exact same cursor appends the whole
+	// remainder in delivered order.
+	gitTest(t, pr.Path, "update-ref", "-d", decisionRef("a3"))
+	seedDecision(t, pr, "a3", completedDecision("a3", "head-a3", 1, deliveredT1))
+	rest, err := s.DeliveredHistory(t.Context(), pr.Name, full1.NextCursor)
+	if err != nil || rest.Partial || rest.NextCursor != "" || strings.Join(ids(rest.Items), ",") != "f19,f20,a2,a3" {
+		t.Fatalf("repaired continuation: %+v %v", rest, err)
+	}
+}
+
+// The same completeness gate covers unreadable delivery-time evidence:
+// the identified row stays in the view as a kept partial record on the
+// first page, but an incomplete read never advances the continuation, so
+// a repaired row whose true completion time sorts ahead of any keyset the
+// partial read could produce comes back on the retry instead of being
+// skipped for good.
+func TestDeliveredHistoryUnreadableEvidenceGateRecovers(t *testing.T) {
+	t.Parallel()
+	s, _, pr, _, gap := gateRecoversFixture(t)
+	// gap is a legacy record: no atomic time, the completion audit event
+	// carries its true completion time; a3 likewise, on the second page.
+	seedDeliveredDecision(t, pr, "gap", time.Time{}, gap)
+	writeCompletionEvent(t, s, pr, "gap", "head-gap", 1, gap)
+	seedDeliveredDecision(t, pr, "a3", time.Time{}, deliveredT1)
+	writeCompletionEvent(t, s, pr, "a3", "head-a3", 1, deliveredT1)
+	// Corrupt gap's evidence: its completion event file is undecodable,
+	// with no archive to settle the fact instead.
+	junk := filepath.Join(s.logdir(pr.Name, "gap"), "evt-gap.json")
+	if err := os.WriteFile(junk, []byte("not json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	page1, err := s.DeliveredHistory(t.Context(), pr.Name, "")
+	if err != nil || len(page1.Items) != deliveredHistoryPage || !page1.Partial || page1.NextCursor != "" {
+		t.Fatalf("partial first page: %d items %+v %v", len(page1.Items), page1, err)
+	}
+	// The identified record is retained: gap keeps its delivered row in
+	// the unknown-position group — beyond this page's window — while the
+	// verified fillers still fill the page.
+	if got := strings.Join(ids(page1.Items), ","); got != wantGatePage1(true) {
+		t.Fatalf("partial page order %v", got)
+	}
+	if !strings.Contains(page1.Reason, "1 个已交付工单的交付时间证据不可读") {
+		t.Fatalf("evidence note missing: %+v", page1)
+	}
+
+	// Repair: the same authored event is written back; the retry on the
+	// same empty cursor shows gap at its true time, ahead of f19, and the
+	// complete read hands a continuation.
+	writeCompletionEvent(t, s, pr, "gap", "head-gap", 1, gap)
+	full1, err := s.DeliveredHistory(t.Context(), pr.Name, "")
+	if err != nil || full1.Partial || full1.NextCursor == "" || strings.Join(ids(full1.Items), ",") != wantGatePage1(false) {
+		t.Fatalf("repaired first page: %+v %v", full1, err)
+	}
+
+	// A corrupt continuation-side evidence record (a3) is the error alone.
+	junk3 := filepath.Join(s.logdir(pr.Name, "a3"), "evt-a3.json")
+	if err := os.WriteFile(junk3, []byte("not json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.DeliveredHistory(t.Context(), pr.Name, full1.NextCursor)
+	if err == nil || !strings.Contains(err.Error(), "续页记录不完整") || !strings.Contains(err.Error(), "1 个交付时间证据不可读") {
+		t.Fatalf("continuation gate error: %v", err)
+	}
+
+	// Repair: the exact retry cursor appends the whole remainder in order.
+	writeCompletionEvent(t, s, pr, "a3", "head-a3", 1, deliveredT1)
+	rest, err := s.DeliveredHistory(t.Context(), pr.Name, full1.NextCursor)
+	if err != nil || rest.Partial || rest.NextCursor != "" || strings.Join(ids(rest.Items), ",") != "f19,f20,a2,a3" {
+		t.Fatalf("repaired continuation: %+v %v", rest, err)
 	}
 }
 

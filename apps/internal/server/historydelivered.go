@@ -42,18 +42,23 @@ type deliveredRow struct {
 
 // DeliveredHistory serves the outcome=delivered history view: every visible
 // delivered issue of the project, newest completed delivery first, with a
-// deterministic issue-ID tie break and verified-unknown records last. The
-// restart from the caller's own position. A transient upstream failure
-// never advances a continuation: from a non-empty cursor it is returned
-// as a locatable error alone — a partial scan can have missed rows that
-// sort before any new keyset, so advancing past them would skip them
+// deterministic issue-ID tie break and verified-unknown records last. A
+// transient upstream failure never advances a continuation: from a
+// non-empty cursor any incomplete read is returned as a locatable error
+// alone — a partial scan can have missed rows whose keys sort before any
+// keyset it could produce, so advancing past them would skip them
 // permanently — and the caller keeps its loaded rows and exact cursor for
-// a retry. From the first page the partial rows stay visible as known
+// a retry. From the first page the verified rows stay visible as known
 // history, marked partial with refresh-to-recover guidance, and no
-// continuation is issued from that partial scan. Ignored issues never
-// count: visibility is decided before pagination, so a hidden row can
-// never occupy a page slot or anchor a cursor. The fallback for hosts
-// without paged history keeps its explicitly partial known-scope note.
+// continuation is issued from that partial scan. One completeness gate
+// covers every read that can change visible membership or order: the
+// source pages, the decision records and the delivery-time evidence. A
+// cancelled read is a failed read, never a partial success. Ignored
+// issues never count in the gate: visibility is decided before it, so a
+// hidden row can never occupy a page slot, anchor a cursor or spoil an
+// otherwise complete read. A verified-absent legacy time is not an
+// incomplete read, and the fallback for hosts without paged history keeps
+// its explicitly partial known-scope note while still paging on.
 func (s *Server) DeliveredHistory(ctx context.Context, name, cursor string) (p.HistoryPage, error) {
 	if s.hosts[name] == nil {
 		return p.HistoryPage{}, errors.New("unknown project")
@@ -64,6 +69,11 @@ func (s *Server) DeliveredHistory(ctx context.Context, name, cursor string) (p.H
 	}
 	pr := s.projects[name]
 	issues, srcErr := s.historySourceIssues(ctx, name)
+	if srcErr != nil && ctx.Err() != nil {
+		// A cancelled read is a failed read, never a partial success: the
+		// caller retries from the same position once it stops cancelling.
+		return p.HistoryPage{}, srcErr
+	}
 	var notes []string
 	if srcErr != nil && !key.empty {
 		// A continuation upstream failure is returned alone: a partial
@@ -72,16 +82,36 @@ func (s *Server) DeliveredHistory(ctx context.Context, name, cursor string) (p.H
 		// caller retries the same position once the source recovers.
 		return p.HistoryPage{}, fmt.Errorf("已交付历史续页读取中断：%s", p.Diagnostic(srcErr.Error()))
 	}
-	records, unreadable, err := s.pageDecisions(ctx, pr, issues, "delivered history issues")
+	// Excluded issues leave the view before any record read, so a hidden
+	// row's unreadable decision never counts in the completeness gate.
+	visible := make([]p.Issue, 0, len(issues))
+	for _, i := range issues {
+		if !deliveredHidden(i) {
+			visible = append(visible, i)
+		}
+	}
+	records, unreadable, err := s.pageDecisions(ctx, pr, visible, "delivered history issues")
 	if err != nil {
 		return p.HistoryPage{}, err
 	}
 	if unreadable > 0 {
 		notes = append(notes, fmt.Sprintf("%d 条决策记录不可读，这些工单的终态判定可能不完整；其余记录已核实。", unreadable))
 	}
-	rows, evidenceErr := s.deliveredRows(ctx, name, pr, issues, records)
+	rows, evidenceErr := s.deliveredRows(ctx, name, pr, visible, records)
 	if evidenceErr > 0 {
 		notes = append(notes, fmt.Sprintf("%d 个已交付工单的交付时间证据不可读，这些工单未按交付时间排序。", evidenceErr))
+	}
+	// One completeness gate covers every read that can change visible
+	// membership or order: the source pages, the decision records and the
+	// delivery-time evidence. An incomplete read never advances the
+	// continuation — from a non-empty cursor it is the error alone, the
+	// caller keeps its exact retry cursor and appends nothing; from the
+	// first page the verified rows stay visible as known history below.
+	// A verified-absent legacy time is a complete read, and intrinsic
+	// list-only scope (its own note above) alone stays pageable.
+	complete := srcErr == nil && unreadable == 0 && evidenceErr == 0
+	if !complete && !key.empty {
+		return p.HistoryPage{}, fmt.Errorf("已交付历史续页记录不完整，已保留当前页与续页标记：%s", strings.Join(deliveredIncompleteCauses(srcErr, unreadable, evidenceErr), "；"))
 	}
 	if _, ok := s.hosts[name].(historyPager); !ok {
 		// No paging capability: the coverage is explicitly partial, never
@@ -114,7 +144,7 @@ func (s *Server) DeliveredHistory(ctx context.Context, name, cursor string) (p.H
 	// The keyset after the last row goes out only from a complete read with
 	// rows remaining: a partial scan issues no continuation (see above),
 	// and an exhausted complete view reports none.
-	if srcErr == nil && total > deliveredHistoryPage {
+	if complete && total > deliveredHistoryPage {
 		last := rows[len(rows)-1]
 		page.NextCursor = encodeDeliveredCursor(name, last)
 	}
@@ -123,6 +153,23 @@ func (s *Server) DeliveredHistory(ctx context.Context, name, cursor string) (p.H
 		return p.HistoryPage{}, srcErr
 	}
 	return page, nil
+}
+
+// deliveredIncompleteCauses names, in a bounded locatable form, which
+// read left the delivered view incomplete: the source pages, the decision
+// records or the delivery-time evidence.
+func deliveredIncompleteCauses(srcErr error, unreadable, evidenceErr int) []string {
+	var causes []string
+	if srcErr != nil {
+		causes = append(causes, "历史来源读取中断："+p.Diagnostic(srcErr.Error()))
+	}
+	if unreadable > 0 {
+		causes = append(causes, fmt.Sprintf("%d 条决策记录不可读", unreadable))
+	}
+	if evidenceErr > 0 {
+		causes = append(causes, fmt.Sprintf("%d 个交付时间证据不可读", evidenceErr))
+	}
+	return causes
 }
 
 // deliveredRows picks the visible delivered issues out of the gathered
