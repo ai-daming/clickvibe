@@ -129,7 +129,7 @@ describe('real reply from the waiting decision card', () => {
     expect(input).toHaveValue('答复：按截图改')
     // Retry: only the reply action is resubmitted — the delivered
     // attachment is never re-uploaded or written a second time.
-    await user.click(screen.getByRole('button', { name: '发送' }))
+    await user.click(screen.getByRole('button', { name: '核对说明' }))
     await vi.waitFor(() => {
       expect(fetchMock.mock.calls.filter(([p]) => p === '/api/actions')).toHaveLength(2)
       expect(fetchMock.mock.calls.filter(([p]) => p === '/api/conversations/talk')).toHaveLength(1)
@@ -191,7 +191,7 @@ describe('real reply from the waiting decision card', () => {
       request_id: expect.stringMatching(/^[A-Za-z0-9_-]+$/),
       expected_wait_id: '',
     })
-    await user.click(screen.getByRole('button', { name: '发送' }))
+    await user.click(screen.getByRole('button', { name: '核对说明' }))
     await vi.waitFor(() => {
       expect(fetchMock.mock.calls.filter(([p]) => p === '/api/actions')).toHaveLength(2)
       expect(screen.getByLabelText('开发对话输入框')).toHaveValue('')
@@ -233,7 +233,7 @@ describe('real reply from the waiting decision card', () => {
     expect(writePaths()).toEqual(['/api/conversations/talk'])
     expect(input).toHaveValue('看附件')
     expect(screen.getByText(/shot\.png/)).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: '发送' }))
+    await user.click(screen.getByRole('button', { name: '核对说明' }))
     await vi.waitFor(() => {
       expect(writePaths()).toEqual(['/api/conversations/talk', '/api/conversations/talk', '/api/actions'])
     })
