@@ -1,0 +1,72 @@
+package protocol
+
+import "context"
+
+// TemporaryIgnoreLabel is the exclusion label a temporary-ignore create
+// attaches atomically with the project's required label and the request
+// marker, so the new issue is never claimable from the moment it exists.
+// It matches the exclusion label the Server claim admission already
+// recognizes (server/project.go exclusionLabel).
+const TemporaryIgnoreLabel = "clickvibe:ignore"
+
+// TemporaryIgnoreHost is an optional host capability: create an issue that
+// carries TemporaryIgnoreLabel from the moment of creation, and later
+// remove only that label. Hosts that cannot attach a label in the same
+// write as the create must not implement this interface: a create-then-
+// label sequence leaves a window in which a Runner could claim the issue.
+//
+// Both methods belong to the request that produced the issue:
+//
+//   - Original request ownership. requestID identifies the original
+//     create request of the issue. The host verifies, from repository
+//     facts, that the issue carries that request's marker before writing.
+//     When ownership cannot be established — no request marker, a marker
+//     belonging to a different request, or the lookup itself fails — the
+//     method fails closed and returns an error without modifying labels:
+//     it never guesses.
+//
+//   - Fresh readback. The returned Issue is read back from the backend
+//     after the write, so the caller sees the labels as the backend holds
+//     them now, not as the write reported them. Callers must compare the
+//     readback against expectations instead of trusting the write alone.
+//
+//   - Protection missing is a known issue plus an error. When the readback
+//     does not show TemporaryIgnoreLabel after create, or still shows it
+//     after remove where removal was expected to have taken effect
+//     otherwise, the method returns the read-back Issue together with a
+//     non-nil error naming the discrepancy: the caller reports the actual
+//     risk and never claims the issue is protected.
+//
+//   - Only the temporary label changes. Removal removes only the label
+//     this capability set; human-added and other labels, the required
+//     project label and the request marker are preserved.
+//
+// Existing Create and Host behavior is untouched: ordinary creates never
+// gain this label, and hosts without the capability keep working through
+// Host alone.
+type TemporaryIgnoreHost interface {
+	Host
+	// CreateWithTemporaryIgnore creates an issue whose labels include
+	// TemporaryIgnoreLabel, the project's required label and the request
+	// marker, in the same write. On success it returns the freshly read
+	// back issue. If the readback lacks TemporaryIgnoreLabel it returns
+	// the issue plus an error. When the backend cannot attach labels in
+	// the same write as the create, it fails before any mutation instead
+	// of falling back to create-then-label.
+	CreateWithTemporaryIgnore(ctx context.Context, title, body, requestID string) (Issue, error)
+	// RemoveTemporaryIgnore removes TemporaryIgnoreLabel from the issue
+	// created by requestID, after verifying the issue's request marker,
+	// and returns the freshly read back issue. It removes no other label.
+	// If the readback still shows TemporaryIgnoreLabel it returns the
+	// issue plus an error. Ownership that cannot be verified fails closed.
+	RemoveTemporaryIgnore(ctx context.Context, issueID, requestID string) (Issue, error)
+}
+
+// TemporaryIgnore reports whether h offers the optional temporary-ignore
+// capability, and returns it as such. ok is false for hosts that only
+// implement Host, including backends that cannot attach a label in the
+// same write as the create.
+func TemporaryIgnore(h Host) (TemporaryIgnoreHost, bool) {
+	t, ok := h.(TemporaryIgnoreHost)
+	return t, ok
+}
