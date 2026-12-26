@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, within } from '@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from './App'
 import type { Item, Message } from './api/types'
+import { resetNoteStateForTest } from './components/team/noteDrafts'
 import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 
 const advance = (ms = 5_000) => act(() => vi.advanceTimersByTimeAsync(ms))
@@ -11,7 +12,10 @@ const message = (role: Message['role'], text: string): Message => ({
   at: new Date().toISOString(), role, text,
 })
 
-beforeEach(() => vi.useFakeTimers())
+beforeEach(() => {
+  vi.useFakeTimers()
+  resetNoteStateForTest()
+})
 afterEach(() => {
   cleanup()
   vi.useRealTimers()
@@ -447,5 +451,168 @@ describe('source-less direct entry ticket detail', () => {
     expect(posts[before]).toMatchObject({ text: '补一条结论', attachments: [] })
     // The follow-up went out as a JSON note with no files.
     expect(calls.slice(before + 1)).toEqual([null])
+  })
+
+  it('keeps a material chosen while the POST is in flight when the send confirms', async () => {
+    const posts: Array<Record<string, unknown>> = []
+    const messages: Message[] = [message('lead', '正在评审')]
+    const detail = await openSourcelessDetail(posts, messages)
+
+    let release!: (response: Response) => void
+    const sentNames: string[] = []
+    vi.mocked(fetch).mockImplementation(async (_path: string | URL | Request, init?: RequestInit) => {
+      const url = String(_path)
+      if (url === '/api/conversations/talk') {
+        const payload = init?.body instanceof FormData
+          ? (JSON.parse(String(init.body.get('payload'))) as Record<string, unknown>)
+          : (JSON.parse(String(init?.body)) as Record<string, unknown>)
+        posts.push(payload)
+        if (init?.body instanceof FormData) sentNames.push(...init.body.getAll('files').map((f) => (f as File).name))
+        messages.push(message('user', '附上排查材料'), message('lead', '已收到材料'))
+        return new Promise<Response>((resolve) => { release = resolve })
+      }
+      if (url === '/api/issues/discussion?project=demo&issue=42') return jsonResponse({ item: first, messages })
+      return jsonResponse({ events: [] })
+    })
+
+    const file = new File(['补充材料'], '材料.txt', { type: 'text/plain' })
+    fireEvent.change(within(detail).getByLabelText('选择要上传的文件'), { target: { files: [file] } })
+    fireEvent.change(screen.getByLabelText('留言内容'), { target: { value: '附上排查材料' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送留言' }))
+    await advance(0)
+    // The POST is held in flight; only the pinned material went out.
+    expect(posts).toHaveLength(1)
+    expect(sentNames).toEqual(['材料.txt'])
+
+    // The editor stays usable during the wait: the user picks another
+    // material while the send is unresolved.
+    const late = new File(['在途新选'], '在途新选.txt', { type: 'text/plain' })
+    fireEvent.change(within(detail).getByLabelText('选择要上传的文件'), { target: { files: [late] } })
+    expect(screen.getByTestId('ticket-note-materials')).toHaveTextContent('在途新选.txt')
+
+    // The send confirms now: consumption must filter from the LATEST
+    // state, so only the delivered material leaves and the late pick
+    // survives for the next note.
+    release(jsonResponse({ conversation_id: 'c-new', reply: '' }))
+    await advance(0)
+    expect(screen.getByTestId('ticket-detail-comments')).toHaveTextContent('已收到材料')
+    expect(screen.queryByTestId('ticket-note-materials')).toHaveTextContent('在途新选.txt')
+    expect(screen.getByTestId('ticket-note-materials')).not.toHaveTextContent('材料.txt')
+
+    // The late material is still attached to the draft composer: the
+    // follow-up send carries it, not a duplicate of the delivered one.
+    const calls: Array<string | null> = []
+    messages.push(message('lead', '继续'))
+    vi.mocked(fetch).mockImplementation(async (_path: string | URL | Request, init?: RequestInit) => {
+      const url = String(_path)
+      if (url === '/api/conversations/talk') {
+        const payload = init?.body instanceof FormData
+          ? (JSON.parse(String(init.body.get('payload'))) as Record<string, unknown>)
+          : (JSON.parse(String(init?.body)) as Record<string, unknown>)
+        posts.push(payload)
+        calls.push(...(init?.body instanceof FormData ? init.body.getAll('files').map((f) => (f as File).name) : [null]))
+        messages.push(message('user', '在途新选的结论'), message('lead', '收到'))
+        return jsonResponse({ conversation_id: 'c-new', reply: '' })
+      }
+      if (url === '/api/issues/discussion?project=demo&issue=42') return jsonResponse({ item: first, messages })
+      return jsonResponse({ events: [] })
+    })
+    fireEvent.change(screen.getByLabelText('留言内容'), { target: { value: '在途新选的结论' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送留言' }))
+    await advance(0)
+    expect(posts).toHaveLength(2)
+    expect(calls).toEqual(['在途新选.txt'])
+    expect(screen.getByTestId('ticket-detail-comments')).toHaveTextContent('收到')
+  })
+
+  it('keeps each ticket\u2019s unsent note draft and request identity across close and A\u2192B\u2192A', async () => {
+    const second = makeItem({ issue: { id: '43', title: '另一张工单', body: '' } })
+    const posts: Array<Record<string, unknown>> = []
+    const messages: Message[] = [message('lead', '正在评审')]
+    const messages43: Message[] = [message('lead', '另一张工单的评审')]
+    const requestIds: string[] = []
+    let failOnce = true
+    vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === '/api/projects') return jsonResponse(projectsResponse())
+      if (path === '/api/conversations') return jsonResponse({ conversations: [] })
+      if (path === '/api/items?project=demo' || path === '/api/items') return jsonResponse({ items: [first, second] })
+      if (path.startsWith('/api/logs/collaboration')) {
+        return jsonResponse({ project: 'demo', issue: '42', members: [], review: { rounds: [], ready: false } })
+      }
+      if (path === '/api/issues/discussion?project=demo&issue=42') return jsonResponse({ item: first, messages })
+      if (path === '/api/issues/discussion?project=demo&issue=43') return jsonResponse({ item: second, messages: messages43 })
+      if (path.startsWith('/api/logs?')) return jsonResponse({ events: [] })
+      if (path === '/api/conversations/talk') {
+        const payload = JSON.parse(String(init?.body instanceof FormData ? init.body.get('payload') : init?.body)) as Record<string, unknown>
+        requestIds.push(String(payload.request_id))
+        if (failOnce) {
+          failOnce = false
+          return jsonResponse({ error: 'fixture write failed' }, 503)
+        }
+        posts.push(payload)
+        messages.push(message('user', '尚未发送的结论'), message('lead', '已收到结论'))
+        return jsonResponse({ conversation_id: 'c-new', reply: '' })
+      }
+      if (path === '/api/status') return jsonResponse({ projects: [{ name: 'demo', repo: 'demo', target_branch: 'dev' }] })
+      console.log('UNMATCHED', path)
+      throw new Error('unexpected fetch: ' + path)
+    }))
+    render(<App />)
+    await advance(0)
+    fireEvent.click(screen.getByRole('tab', { name: '系统中心' }))
+    await advance(0)
+    fireEvent.click(screen.getByTestId('ops-item-demo-42'))
+    await advance(0)
+    expect(screen.getByTestId('ticket-detail-title')).toHaveTextContent('demo #42')
+    const detail = screen.getByTestId('ticket-detail')
+
+    // Ticket A: an unsent draft, a material, and an unknown-outcome send
+    // with a pinned request identity.
+    const file = new File(['补充材料'], '材料.txt', { type: 'text/plain' })
+    fireEvent.change(within(detail).getByLabelText('选择要上传的文件'), { target: { files: [file] } })
+    fireEvent.change(within(detail).getByLabelText('留言内容'), { target: { value: '尚未发送的结论' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送留言' }))
+    await advance(0)
+    expect(screen.getByTestId('ticket-note-error')).toHaveTextContent('留言结果未知')
+    expect(requestIds).toHaveLength(1)
+    const pinned = requestIds[0]
+
+    // Close: the unsent content and the identity leave the DOM but stay
+    // in the browser-tab store for this ticket.
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await advance(0)
+    expect(screen.queryByTestId('ticket-detail')).toBeNull()
+
+    // Ticket B: its own note starts empty — nothing from A crosses over.
+    fireEvent.click(screen.getByRole('tab', { name: '系统中心' }))
+    await advance(0)
+    fireEvent.click(screen.getByTestId('ops-item-demo-43'))
+    await advance(0)
+    expect(screen.getByTestId('ticket-detail-title')).toHaveTextContent('demo #43')
+    expect(within(screen.getByTestId('ticket-detail')).getByLabelText('留言内容')).toHaveValue('')
+    expect(screen.queryByTestId('ticket-note-materials')).toBeNull()
+    expect(screen.queryByTestId('ticket-note-recheck')).toBeNull()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    await advance(0)
+
+    // Back to A: the same draft, the same material and the same unknown
+    // request identity — the retry reconciles the ORIGINAL request.
+    fireEvent.click(screen.getByRole('tab', { name: '系统中心' }))
+    await advance(0)
+    fireEvent.click(screen.getByTestId('ops-item-demo-42'))
+    await advance(0)
+    const detailA = screen.getByTestId('ticket-detail')
+    expect(screen.getByTestId('ticket-detail-title')).toHaveTextContent('demo #42')
+    expect(within(detailA).getByLabelText('留言内容')).toHaveValue('尚未发送的结论')
+    expect(screen.getByTestId('ticket-note-materials')).toHaveTextContent('材料.txt')
+    expect(screen.getByTestId('ticket-note-recheck')).toBeInTheDocument()
+    fireEvent.click(within(detailA).getByRole('button', { name: '发送留言' }))
+    await advance(0)
+    expect(posts).toHaveLength(1)
+    expect(posts[0]).toMatchObject({ project: 'demo', issue: '42', text: '尚未发送的结论' })
+    expect(requestIds[1]).toBe(pinned)
+    expect(within(detailA).getByLabelText('留言内容')).toHaveValue('')
+    expect(screen.queryByTestId('ticket-note-materials')).toBeNull()
+    expect(screen.getByTestId('ticket-detail-comments')).toHaveTextContent('已收到结论')
   })
 })

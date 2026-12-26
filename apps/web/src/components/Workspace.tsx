@@ -1620,6 +1620,10 @@ function ProjectDesk({
       )}
       {ticketDetail && active && (
         <TicketDetail
+          // #953: keyed by the exact target so switching tickets remounts
+          // with that ticket's own kept note draft and request identity —
+          // A→B→A never crosses or merges two tickets' unsent content.
+          key={`${ticketDetail.project}\u0000${ticketDetail.issue}`}
           project={ticketDetail.project}
           issue={ticketDetail.issue}
           conversationId={ticketDetail.conversationId}

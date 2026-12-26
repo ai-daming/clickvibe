@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react'
 import { ArrowLeft, X } from 'lucide-react'
 import { apiGet } from '../api/client'
 import type { ConvView, Item, LogEventView, Message, TicketRecordRef } from '../api/types'
@@ -111,6 +111,8 @@ export function groupBySession(events: LogEventView[]): { session: string; label
   return groups
 }
 
+import { readNoteState, updateNoteState } from './team/noteDrafts'
+
 export default function TicketDetail({ project, issue, conversationId, onClose, onAsk, onDiscussionRead }: Props) {
   const [discussion, setDiscussion] = useState<DiscussionRead | null>(null)
   const [logs, setLogs] = useState<LogsRead | null>(null)
@@ -120,10 +122,23 @@ export default function TicketDetail({ project, issue, conversationId, onClose, 
   // #953: the note's own explicitly chosen materials, edited separately
   // from any conversation composer draft. Only these are ever sent; a
   // failed send keeps them for the retry, and the pinned retry intent
-  // never picks up edits made after the send.
-  const [noteAtts, setNoteAtts] = useState<AttachmentSet>({ files: [], refs: [] })
+  // never picks up edits made after the send. Kept per ticket in the
+  // browser-tab store: closing the detail or switching tickets keeps the
+  // unsent materials, and returning to the same ticket restores them.
+  const [noteAtts, setNoteAtts] = useState<AttachmentSet>(() => {
+    const kept = readNoteState(project, issue)
+    return { files: kept.files, refs: kept.refs }
+  })
+  useEffect(() => {
+    updateNoteState(project, issue, (current) => ({ ...current, files: noteAtts.files, refs: noteAtts.refs }))
+  }, [project, issue, noteAtts])
   const [noteError, setNoteError] = useState('')
   const gen = useRef(0)
+  // The host callback is kept in a ref: its identity may change on every
+  // parent render (e.g. an inline arrow in the Workspace), but it must
+  // never re-issue the refresh or reset the detail — only project/issue do.
+  const onDiscussionReadRef = useRef(onDiscussionRead)
+  onDiscussionReadRef.current = onDiscussionRead
   useEffect(() => () => { gen.current++ }, [])
 
   const refresh = useCallback(async () => {
@@ -142,20 +157,24 @@ export default function TicketDetail({ project, issue, conversationId, onClose, 
       setDiscussion(discussionResult.value)
       // The host merges its approval/detail evidence from this same read;
       // it never needs a second discussion fetch for what is shown here.
-      onDiscussionRead?.(discussionResult.value)
+      onDiscussionReadRef.current?.(discussionResult.value)
     }
     else failed = discussionResult.reason instanceof Error ? discussionResult.reason.message : String(discussionResult.reason)
     if (logsResult.status === 'fulfilled') setLogs(logsResult.value)
     else if (!failed) failed = logsResult.reason instanceof Error ? logsResult.reason.message : String(logsResult.reason)
     setError(failed ? `${scope}：${failed}` : null)
     setLoaded(true)
-  }, [project, issue, onDiscussionRead])
+    // Only the target re-issues the refresh; the host callback rides the
+    // ref above so an unstable callback identity cannot loop the reads.
+  }, [project, issue])
 
   useEffect(() => {
     setDiscussion(null)
     setLogs(null)
     setQuote(null)
-    setNoteAtts({ files: [], refs: [] })
+    // noteAtts is intentionally not cleared here: it hydrates from the
+    // per-ticket store on mount and is re-keyed by the host, so a
+    // project/issue change remounts with that ticket's own kept materials.
     setNoteError('')
     setError(null)
     setLoaded(false)
@@ -239,7 +258,7 @@ function DetailBody({
   quote: TicketQuote | null
   setQuote: (quote: TicketQuote | null) => void
   noteAtts: AttachmentSet
-  setNoteAtts: (next: AttachmentSet) => void
+  setNoteAtts: Dispatch<SetStateAction<AttachmentSet>>
   noteError: string
   setNoteError: (message: string) => void
   discussion: DiscussionRead | null
@@ -445,10 +464,14 @@ function DetailBody({
                 // everything, and the read-only recheck consumes nothing.
                 onSent={(sent) => {
                   if (sent) {
-                    setNoteAtts({
-                      files: noteAtts.files.filter((pending) => !sent.files.includes(pending.file)),
-                      refs: noteAtts.refs.filter((ref) => !sent.refs.some((sentRef) => sentRef.name === ref.name && sentRef.ref === ref.ref)),
-                    })
+                    // Filter from the LATEST state, not the snapshot the
+                    // send captured: the editor stays enabled while the
+                    // POST is in flight, so a material chosen during the
+                    // wait must survive the consumption.
+                    setNoteAtts((current) => ({
+                      files: current.files.filter((pending) => !sent.files.includes(pending.file)),
+                      refs: current.refs.filter((ref) => !sent.refs.some((sentRef) => sentRef.name === ref.name && sentRef.ref === ref.ref)),
+                    }))
                   }
                   void refresh()
                 }}
