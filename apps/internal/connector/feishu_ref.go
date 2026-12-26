@@ -223,15 +223,40 @@ func (h *feishuHub) quoteByID(job fsJob) string {
 		if ref.Fact != "" {
 			fact = "，位置 " + ref.Fact
 		}
-		// A pre-issue card (e.g. the「开始开发」entry before its click) is
-		// quoted by its bounded fact alone — never by a guessed issue and
-		// never with the round token the card carries.
+		// An unbound card is rendered by its confirmed type alone: only the
+		// "start" fact is the start-work entry; a pre-issue draft card keeps
+		// its accurate round locator; anything else stays generic. The
+		// locator is bounded either way — never a token, identity or old
+		// issue guess.
 		if ref.Issue == "" {
-			return "[引用开工入口卡片（尚未绑定工单）" + fact + "]"
+			switch {
+			case ref.Fact == "start":
+				return "[引用开工入口卡片（尚未绑定工单）" + fact + "]"
+			case fsRoundFact(ref.Fact):
+				return "[引用建单前草稿卡片（尚未绑定工单）" + fact + "]"
+			default:
+				return "[引用尚未绑定工单的卡片" + fact + "]"
+			}
 		}
 		return "[引用工单 #" + ref.Issue + " 的卡片" + fact + "]"
 	}
 	return ""
+}
+
+// fsRoundFact reports whether the fact is a bounded pre-issue draft-card
+// locator: "round:" followed by digits only. It gates the draft-card quote
+// label so a similar-looking fact cannot masquerade as a round.
+func fsRoundFact(fact string) bool {
+	rest, ok := strings.CutPrefix(fact, "round:")
+	if !ok || rest == "" {
+		return false
+	}
+	for _, r := range rest {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // fsIDTail renders a stable, bounded speaker label from the sender's

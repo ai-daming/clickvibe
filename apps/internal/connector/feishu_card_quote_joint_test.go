@@ -177,11 +177,18 @@ func TestFSCardQuoteIntakeCardRoundFact(t *testing.T) {
 	if ref == nil || ref.Kind != fsRefCard || ref.Fact != "round:1" || ref.Root != "om_r1" {
 		t.Fatalf("ledger must hold the intake card receipt with its round locator: %+v", ref)
 	}
-	// Same-topic quote: the round locator reaches the annotation.
+	// Same-topic quote: the card type is the confirmed pre-issue draft
+	// card, so the annotation names it as a draft card with its accurate
+	// round locator — never as the start-work entry, which is the
+	// "start" fact's label alone.
 	job := fsJob{AppID: ref.AppID, Project: ref.Project, Chat: ref.Chat, Root: ref.Root,
 		MsgID: "om_q", User: "ou_a", Kind: fsChatGrp, ParentID: "om_prog_1"}
-	if got := it.hub.quoteContext(job); !strings.Contains(got, "卡片") || !strings.Contains(got, "位置 round:1") {
-		t.Fatalf("intake card quote must carry the round locator: %q", got)
+	got := it.hub.quoteContext(job)
+	if !strings.Contains(got, "建单前草稿卡片") || !strings.Contains(got, "尚未绑定工单") || !strings.Contains(got, "位置 round:1") {
+		t.Fatalf("intake card quote must carry the draft-card locator: %q", got)
+	}
+	if strings.Contains(got, "开工入口") {
+		t.Fatalf("draft card must not be presented as the start entry: %q", got)
 	}
 	// Another topic in the same chat never resolves it.
 	other := job

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
@@ -117,6 +118,13 @@ type feishuHub struct {
 	logf     func(string, ...any) // per-hub log sink; the global logger stays untouched for parallel tests
 	delivery sync.Mutex           // preserve the order of replies and Team events
 	mu       sync.Mutex           // serializes see-event + enqueue so a slot is never lost after marking
+
+	// inflight counts accepted events a worker has not finished yet
+	// (queued, processing, or already replied but still inside the
+	// post-send ledger writes). idle() reports when it drains, so a caller
+	// can observe the real worker drain instead of the last reply the
+	// provider happened to receive.
+	inflight atomic.Int64
 
 	// Pre-issue intake progress card. intakeMu orders every card write
 	// (scheduled flush, in-round patch, terminal fold) against the others;
@@ -323,9 +331,21 @@ func (h *feishuHub) enqueue(job fsJob, eventID string) (bool, error) {
 	if err == nil && first {
 		h.auditEvent(enqEv)
 		h.eng.clearAuditInbox(enqEv.ID)
+		h.inflight.Add(1)
 		h.queue <- job
 	}
 	return first, err
+}
+
+// idle reports whether every accepted event has fully finished: nothing is
+// queued, and no worker is still inside begin/process — including the
+// post-send reference-ledger writes that happen after the last reply the
+// provider already confirmed. A restored (replay) entry counts like a
+// fresh one. It is a point-in-time observation: the dispatch loop may
+// accept a new event immediately after, so callers poll it for a quiet
+// moment and never treat one true as permanent.
+func (h *feishuHub) idle() bool {
+	return h.inflight.Load() == 0 && len(h.queue) == 0
 }
 
 func (h *feishuHub) allowedUser(openID string) bool {
@@ -363,6 +383,7 @@ func (h *feishuHub) restore() {
 	h.eng.mu.Lock()
 	for _, job := range h.eng.st.st.Queue {
 		if job.Project == h.cfg.Project && job.AppID == h.cfg.AppID && h.allowedUser(job.User) && (h.cfg.socketChat == "" || h.cfg.socketChat == job.Chat) {
+			h.inflight.Add(1)
 			h.queue <- job
 			jobs = append(jobs, job)
 		}
@@ -423,6 +444,10 @@ func (h *feishuHub) loop() {
 				h.process(job)
 			}
 			done <- keyOf(job)
+			// Only after the dispatch loop accepted the completion: an
+			// idle() observed before this could miss a follow-up job the
+			// dispatch is about to start for the same topic.
+			h.inflight.Add(-1)
 		}
 	}
 	go worker(discussions)
