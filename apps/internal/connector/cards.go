@@ -815,7 +815,16 @@ func (h *feishuHub) handleCardAction(ev *larkcallback.CardActionTriggerEvent) *l
 			Candidate: b.Head, Version: cardVersion(response), Outcome: auditReturned,
 			Effect: "callback response processing card"})
 	}
-	go h.runCardAction(b, text, hd.EventID, msgID, openID, chat)
+	// The card-action goroutine runs independently of the message workers
+	// and keeps writing into the store (reference ledger, audits, saves)
+	// after the toast the caller already received. Register it in inflight
+	// before dispatch and release it only once runCardAction has returned,
+	// so idle() also covers the callback path's trailing writes.
+	h.inflight.Add(1)
+	go func() {
+		defer h.inflight.Add(-1)
+		h.runCardAction(b, text, hd.EventID, msgID, openID, chat)
+	}()
 	return resp
 }
 

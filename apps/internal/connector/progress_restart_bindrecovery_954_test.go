@@ -23,7 +23,21 @@ func newCardHubShared(t *testing.T, fake *cardFake, desk *mockDesk, dir, baseURL
 	if err != nil {
 		t.Fatalf("newEngine: %v", err)
 	}
-	return newFeishuHub(eng, cfg.Feishu)
+	h := newFeishuHub(eng, cfg.Feishu)
+	// Same drain contract as newCardHub: trailing store writes from the
+	// message workers and card-action goroutines must not race the data
+	// directory's removal when this dir is a managed TempDir.
+	t.Cleanup(func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for !h.idle() {
+			if time.Now().After(deadline) {
+				t.Logf("hub did not drain before cleanup: %d in flight, %d queued", h.inflight.Load(), len(h.queue))
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
+	return h
 }
 
 // TestRestartAfterBindSaveFailureReconcilesOriginalRequest954 drives the

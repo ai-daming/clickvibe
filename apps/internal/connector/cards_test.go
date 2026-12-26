@@ -211,7 +211,23 @@ func newCardHub(t *testing.T, fake *cardFake, dir string) (*feishuHub, *mockDesk
 	if err != nil {
 		t.Fatalf("newEngine: %v", err)
 	}
-	return newFeishuHub(eng, cfg.Feishu), desk
+	h := newFeishuHub(eng, cfg.Feishu)
+	// Card clicks spawn runCardAction goroutines whose trailing store
+	// writes race the managed TempDir removal even when the test fails
+	// early and never reaches its own drain. No new callback can arrive
+	// after the test body ends, so one drained observation is a stable
+	// end signal before cleanup deletes the directory.
+	t.Cleanup(func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for !h.idle() {
+			if time.Now().After(deadline) {
+				t.Logf("hub did not drain before cleanup: %d in flight, %d queued", h.inflight.Load(), len(h.queue))
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
+	return h, desk
 }
 
 func bindConv(t *testing.T, h *feishuHub, chat, root, openID, issue string, reused bool) {

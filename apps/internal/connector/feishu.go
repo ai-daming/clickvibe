@@ -121,9 +121,10 @@ type feishuHub struct {
 
 	// inflight counts accepted events a worker has not finished yet
 	// (queued, processing, or already replied but still inside the
-	// post-send ledger writes). idle() reports when it drains, so a caller
-	// can observe the real worker drain instead of the last reply the
-	// provider happened to receive.
+	// post-send ledger writes) plus dispatched card-action callbacks
+	// until runCardAction has returned. idle() reports when it drains, so
+	// a caller can observe the real worker drain instead of the last
+	// reply the provider happened to receive.
 	inflight atomic.Int64
 
 	// Pre-issue intake progress card. intakeMu orders every card write

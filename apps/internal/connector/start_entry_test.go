@@ -361,21 +361,13 @@ func TestStartCardCreateFailureThenRetry(t *testing.T) {
 	}
 	// Drain the async callback worker: its trailing fsRef/save writes into
 	// the store must never race the managed TempDir cleanup (t.TempDir
-	// RemoveAll saw files appear mid-delete).
-	for deadline := time.Now().Add(5 * time.Second); ; {
-		h.eng.mu.Lock()
-		busy := false
-		for _, cc := range h.eng.st.st.Convs {
-			if cc.Root == "om_root3" {
-				busy = busy || cc.busy || cc.confirming != nil
-			}
-		}
-		h.eng.mu.Unlock()
-		if !busy {
-			break
-		}
+	// RemoveAll saw files appear mid-delete). The busy/confirming states
+	// only cover the engine turn, not runCardAction's return; idle() now
+	// includes the card-action goroutine itself, so this proves the
+	// callback has fully finished instead of approximating it.
+	for deadline := time.Now().Add(5 * time.Second); !h.idle(); {
 		if time.Now().After(deadline) {
-			t.Fatal("callback worker never settled")
+			t.Fatalf("callback worker never settled: %d in flight", h.inflight.Load())
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
