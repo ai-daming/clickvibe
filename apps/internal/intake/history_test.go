@@ -735,6 +735,8 @@ const expectedShareBody = `## Problem & Evidence
 
 ## Goal
 - 复制分享链接直达对应项目和工单页面；同址刷新保留当前页面
+- 切换项目或工单后直接复制当前地址栏，同样直达对应页面
+- 其他有权限的成员打开同一链接同样直达，无需额外入口
 - 路由解析以 URL 为入口；示例域名仅作说明，不升级为固定约束
 
 ## Non-goals
@@ -744,11 +746,15 @@ const expectedShareBody = `## Problem & Evidence
 ## Acceptance Criteria
 - [ ] 直接打开分享链接直达对应项目和工单页面
 - [ ] 目标页面内刷新仍留在原页面
+- [ ] 切换项目或工单后直接复制当前地址栏，打开后直达对应页面
+- [ ] 其他有权限的成员打开同一链接同样直达，刷新后留在原页面
 - [ ] 推荐在已核实的 App.tsx 路由入口上实现；子页边界核实前标为未确认`
 
 func shareLongHistoryFixture(t *testing.T) ([]protocol.IntakeRecord, []dialog.Message, []message) {
 	t.Helper()
-	original := "分享诉求：复制地址栏 https://demo.example.com/ 就能直达对应的项目和工单页面，刷新后留在原页；示例域名仅作说明"
+	// 归档原话覆盖 #946/#949 的全部验收点：直达、刷新留页、切换项目或
+	// 工单后复制当前地址栏、其他有权限的人打开链接、示例域名仅作说明。
+	original := "分享诉求：复制地址栏 https://demo.example.com/ 就能直达对应的项目和工单页面，刷新后留在原页；切换项目或工单后直接复制当前地址栏也要直达对应页面；其他有权限的人打开链接同样直达；示例域名仅作说明"
 	oldSuggestion := "建议先硬编码示例域名并做路由跳转；我已核实 App.tsx，子页也已核实"
 	correction := "更正：示例域名只作说明不得硬编码；分享页子组件未核实前不要写成已确认；App.tsx 的路由读取方式已核实"
 	appTSX := "export default function App() {\n  const params = new URLSearchParams(window.location.search);\n  return <ShareRoute project={params.get('project')} issue={params.get('issue')} />;\n}"
@@ -861,7 +867,7 @@ func TestShareRequestGenerationOverLongHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	prompt := string(raw)
-	original := "分享诉求：复制地址栏 https://demo.example.com/ 就能直达对应的项目和工单页面，刷新后留在原页；示例域名仅作说明"
+	original := "分享诉求：复制地址栏 https://demo.example.com/ 就能直达对应的项目和工单页面，刷新后留在原页；切换项目或工单后直接复制当前地址栏也要直达对应页面；其他有权限的人打开链接同样直达；示例域名仅作说明"
 	oldSuggestion := "建议先硬编码示例域名并做路由跳转；我已核实 App.tsx，子页也已核实"
 	correction := "更正：示例域名只作说明不得硬编码；分享页子组件未核实前不要写成已确认；App.tsx 的路由读取方式已核实"
 	for _, want := range []string{
@@ -1077,17 +1083,31 @@ func TestStartRoundPendingPreviewDoesNotSilentlyWrite(t *testing.T) {
 	}
 }
 
+// Corrected verification (#949 Lead review): the earlier version of this
+// test triggered the follow-up round with m-orig while m-follow was already
+// newer, so it "passed" via the stale-trigger refusal and never exercised an
+// ordinary follow-up; its fabricated Start body also described a different
+// scope. This version uses a real normal conversation entry: the newest user
+// message (an ordinary question) triggers the discussion round with the
+// original scope carried in the window, the follow-up writes nothing, and
+// the subsequent Start click writes exactly once with the original scope
+// plus the follow-up answer. It also verifies explicitly that a
+// scope-change/hold message and a replayed old entry cannot execute the old
+// scope. Like every test in this file it drives the real Intake HTTP
+// handler, a local backend and a scripted model CLI: that proves prompt
+// content, guards and write counts deterministically; it does not prove
+// natural LLM generation or channel UI rendering.
 func TestOrdinaryFollowUpThenStartWritesConfirmedScope(t *testing.T) {
 	backend, srv := newIssueTestBackend(t, "demo")
-	// First round: an ordinary follow-up question must not write anything,
-	// and the assistant does not mark convergence.
+	// First round: a real ordinary follow-up question is the newest user
+	// message and the round trigger; the original scope stays in the window.
+	// The scripted discussion model only answers the question.
 	scriptTalk := issueTestToolScript(t, nil, "入口标题可以先用项目名，范围不变。")
 	backend.setItems("demo")
-	// Use the normal backend for the follow-up discussion.
 	h := issueTestHandler(t, srv, scriptTalk)
 	q := dialog.Request{
 		Scope: "scope-followup", Project: "demo", NextVersion: 1,
-		Trigger: dialog.Trigger{Kind: dialog.TriggerMessage, MessageID: "m-orig"},
+		Trigger: dialog.Trigger{Kind: dialog.TriggerMessage, MessageID: "m-follow"},
 		Messages: []dialog.Message{
 			{ID: "m-orig", Seq: 1000, Role: "user", Text: "复制地址栏直达对应的项目和工单页面"},
 			{ID: "m-a", Seq: 2000, Role: "assistant", Text: "建议先做路由参数解析"},
@@ -1098,18 +1118,64 @@ func TestOrdinaryFollowUpThenStartWritesConfirmedScope(t *testing.T) {
 	if len(backend.createLog()) != 0 || resp.Draft != nil || resp.Question == "" {
 		t.Fatalf("ordinary follow-up must not create or draft: %+v creates=%+v", resp, backend.createLog())
 	}
-	// Follow-up question is the resolved current message, not the old
-	// trigger or the assistant suggestion.
+
+	// A scope-change/hold message after the follow-up must not execute the
+	// old entry: its own round is refused by the independent authorization
+	// judge (zero writes), and replaying the old trigger cannot run either —
+	// it is overtaken by newer user messages and fails closed as stale.
+	var b strings.Builder
+	b.WriteString("prompt=$(cat)\ncase \"$prompt\" in\n")
+	b.WriteString("  *\"Determine only whether\"*)\n    printf '不授权。'\n    ;;\n  *)\n")
+	for i, c := range []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_create_issue", args: `{"title":"越权写入","body":"## Goal\n- 不应写入"}`},
+	} {
+		payload := issueTestRPC(t, i+1, c.name, c.args)
+		fmt.Fprintf(&b, "    curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data %s \"$CLICKVIBE_MCP\" >/dev/null || exit 23\n", issueTestShellQuote(payload))
+	}
+	b.WriteString("    printf '已提交。'\n    ;;\nesac\n")
+	scriptHold := issueTestWriteScript(t, "model.sh", b.String())
+	hHold := issueTestHandler(t, srv, scriptHold)
+	qHold := dialog.Request{
+		Scope: "scope-followup-hold", Project: "demo", NextVersion: 2,
+		Trigger: dialog.Trigger{Kind: dialog.TriggerMessage, MessageID: "m-hold"},
+		Messages: []dialog.Message{
+			{ID: "m-orig", Seq: 1000, Role: "user", Text: "复制地址栏直达对应的项目和工单页面"},
+			{ID: "m-a", Seq: 2000, Role: "assistant", Text: "建议先做路由参数解析"},
+			{ID: "m-follow", Seq: 3000, Role: "user", Text: "入口标题用什么比较好？"},
+			{ID: "m-a2", Seq: 4000, Role: "assistant", Text: "入口标题可以先用项目名，范围不变。"},
+			{ID: "m-hold", Seq: 5000, Role: "user", Text: "先暂缓，暂时不要建单"},
+		},
+	}
+	respHold := issueTestPostOK(t, hHold, issueTestToken, qHold)
+	if len(backend.createLog()) != 0 || respHold.Draft != nil || !strings.Contains(respHold.Question, "暂时没有建单") {
+		t.Fatalf("hold message must not write or draft: %+v creates=%+v", respHold, backend.createLog())
+	}
+	// Replaying the old entry (the original scope words as the trigger)
+	// while newer user messages exist must fail closed with zero model-side
+	// writes: an old authorization entry cannot execute old content.
+	qOld := qHold
+	qOld.Scope = "scope-followup-old-entry"
+	qOld.NextVersion = 3
+	qOld.Trigger = dialog.Trigger{Kind: dialog.TriggerMessage, MessageID: "m-orig"}
+	respOld := issueTestPostOK(t, hHold, issueTestToken, qOld)
+	if len(backend.createLog()) != 0 || respOld.Draft != nil || !strings.Contains(respOld.Question, "取代") {
+		t.Fatalf("old entry replayed after hold must be refused stale with zero writes: %+v creates=%+v", respOld, backend.createLog())
+	}
+
 	// Then the user clicks Start: the start round has no fresh user speech,
-	// keeps the original scope from history, and writes once.
-	createArgs, _ := json.Marshal(map[string]any{"title": "分享链接直达", "body": "## Goal\n- 复制地址栏直达对应项目和工单页面\n- 入口标题先用项目名，范围不变"})
+	// keeps the original scope from history including the follow-up answer,
+	// and writes exactly once with that confirmed scope (not a different
+	// scope).
+	createBody := "## Goal\n- 复制地址栏直达对应项目和工单页面\n- 入口标题先用项目名，范围不变"
+	createArgs, _ := json.Marshal(map[string]any{"title": "分享链接直达", "body": createBody})
 	scriptStart := issueTestToolScript(t, []issueTestTool{
 		{name: "cv_prepare_issue", args: `{}`},
 		{name: "cv_create_issue", args: string(createArgs)},
 	}, "已创建工单。")
 	h2 := issueTestHandler(t, srv, scriptStart)
 	q2 := dialog.Request{
-		Scope: "scope-followup-start", Project: "demo", NextVersion: 1,
+		Scope: "scope-followup-start", Project: "demo", NextVersion: 4,
 		Trigger: dialog.Trigger{Kind: dialog.TriggerStart},
 		Messages: []dialog.Message{
 			{ID: "m-orig", Seq: 1000, Role: "user", Text: "复制地址栏直达对应的项目和工单页面"},
@@ -1123,8 +1189,8 @@ func TestOrdinaryFollowUpThenStartWritesConfirmedScope(t *testing.T) {
 		t.Fatalf("ordinary follow-up does not block a valid start click: %+v", resp2)
 	}
 	creates := backend.createLog()
-	if len(creates) != 1 || creates[0].Body != "## Goal\n- 复制地址栏直达对应项目和工单页面\n- 入口标题先用项目名，范围不变" {
-		t.Fatalf("ordinary follow-up start must write once with confirmed scope: %+v", creates)
+	if len(creates) != 1 || creates[0].Body != createBody {
+		t.Fatalf("ordinary follow-up start must write exactly once with the confirmed original scope: %+v", creates)
 	}
 }
 
