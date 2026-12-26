@@ -311,9 +311,12 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	if it, err := desk.Item(ctx, pr.Name, j.Issue.ID); err != nil || it.QuestionID != "ask123" || it.Status != "running" {
 		t.Fatal("plain Feishu reply cleared the live question", it, err)
 	}
-	// The ordinary reply path also refreshes the current question card.
-	if extra := receive("card:"); !strings.Contains(extra, `"action":"reply"`) || !strings.Contains(extra, `"wait_id":"ask123"`) {
-		t.Fatalf("reply path did not refresh the bound question card: %s", extra)
+	// No refreshed answer card is emitted for an ordinary reply: the card
+	// stays bound to ask123 exactly as delivered; only its signed form decides.
+	select {
+	case extra := <-replies:
+		t.Fatalf("ordinary reply must not emit a new card: %s", extra)
+	case <-time.After(200 * time.Millisecond):
 	}
 	if err = cli.Comment(ctx, p.Comment{RequestID: "lead-reply", Role: "lead", Text: "收到，改用浅蓝色"}); err != nil {
 		t.Fatal(err)
@@ -345,7 +348,7 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 		t.Fatal(err, string(data))
 	}
 	got, err = cli.Comments(ctx)
-	if err != nil || len(got) != 4 || got[3].Text != cardAnswer || got[3].QuestionID != "" {
+	if err != nil || len(got) != 4 || got[3].Text != cardAnswer || got[3].QuestionID != "ask123" {
 		t.Fatal(got, err)
 	}
 	if err = desk.Finish(ctx, j.Claim, p.Result{Status: "needs_input", Summary: "缺少最终图标", FeedbackDigest: p.FeedbackDigest(p.Transcript(got))}); err != nil {

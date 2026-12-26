@@ -1493,10 +1493,20 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 				// question.
 				s.setQuestion(s.owner(pr.Name, i.ID), a.QuestionID, "")
 			} else {
+				q := a.QuestionID
+				if q == "" && a.Action == "reply" && a.ExpectedWaitID != nil && *a.ExpectedWaitID != "" {
+					// A reply whose expected_wait_id the Server just verified
+					// (Feishu answer card) persists the verified binding as the
+					// comment's QuestionID: the Team ends its wait on that exact
+					// identity, and a supplement never acquires one.
+					if _, started, live := s.ownership(pr.Name, i.ID); started && live != "" && *a.ExpectedWaitID == live {
+						q = live
+					}
+				}
 				c := p.Comment{Role: "user", Text: a.Text, RequestID: a.RequestID,
-					QuestionID: a.QuestionID}
+					QuestionID: q}
 				if err := s.postComment(ctx, pr.Name, i.ID, c); err != nil {
-					unknown := a.QuestionID != "" || (a.Source == "web" && a.RequestID != "")
+					unknown := q != "" || (a.Source == "web" && a.RequestID != "")
 					if unknown {
 						uerr := fmt.Errorf("%w（评论写入结果未确认：%s）", p.ErrReplyUnknown, Safe(err))
 						return s.auditFailure(a, uerr, "评论写入结果未确认；先核对评论实际状态，勿重复写入")
