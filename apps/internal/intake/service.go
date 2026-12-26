@@ -36,6 +36,22 @@ type Config struct {
 
 var errConflict = errors.New("同一轮不能同时提交草稿和工单操作")
 
+// validRequest reports the structural request checks shared by every
+// caller. A ProposalScope is a versioned snapshot from a previous response:
+// callers must declare the proposal-scope capability to send one. A
+// discussion-context scope (version 0) may round-trip into a normal
+// discussion or Start round, but only a confirmable preview (version >= 1)
+// is valid for a confirm round.
+func validRequest(q dialog.Request) bool {
+	if q.ProposalScope != nil && (!q.SupportsProposalScope() || q.ProposalScope.Version < 0 || (q.Confirm && q.ProposalScope.Version < 1)) {
+		return false
+	}
+	return q.Scope != "" && q.Project != "" && q.NextVersion >= 1 &&
+		!(q.Confirm && q.Pending == nil && q.ProposalScope == nil) &&
+		!(q.Confirm && q.Start) &&
+		(q.Confirm || len(q.Messages) > 0)
+}
+
 func Handler(cfg Config, token string) http.Handler {
 	timeout := time.Duration(cfg.ModelTimeout) * time.Second
 	if timeout <= 0 {
@@ -55,7 +71,7 @@ func Handler(cfg Config, token string) http.Handler {
 		var q dialog.Request
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<20))
 		decoder.DisallowUnknownFields()
-		if decoder.Decode(&q) != nil || decoder.Decode(new(any)) != io.EOF || q.Scope == "" || q.Project == "" || q.NextVersion < 1 || q.Confirm && q.Pending == nil || q.Confirm && q.Start || !q.Confirm && len(q.Messages) == 0 {
+		if decoder.Decode(&q) != nil || decoder.Decode(new(any)) != io.EOF || !validRequest(q) {
 			w.WriteHeader(400)
 			return
 		}
@@ -140,6 +156,12 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 		return result, errors.New("project unavailable")
 	}
 	if q.Confirm {
+		if q.ProposalScope != nil {
+			// Capable caller confirming a versioned scope: single item reuses
+			// the legacy confirm path, a group is refused without writes.
+			err = m.confirmScope(ctx, desk, q, &result)
+			return result, err
+		}
 		result.Draft = q.Pending
 		items, err := desk.Items(ctx, q.Project)
 		if err != nil {
@@ -153,7 +175,7 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	// the authenticated project and carries the round context.
 	// An explicit start trigger is the click operation itself; the legacy
 	// Start flag remains the compatibility equivalent through Event().
-	actions := &chatActions{pending: q.Pending, authorized: q.Event() == dialog.TriggerStart, issues: newIssueAccess(ctx, q.Project, desk, q.AssociatedIssues())}
+	actions := &chatActions{pending: q.Pending, pendingScope: q.ProposalScope, scopeCapable: q.SupportsProposalScope(), authorized: q.Event() == dialog.TriggerStart, issues: newIssueAccess(ctx, q.Project, desk, q.AssociatedIssues())}
 	// The current event is resolved explicitly (#949): a start round has no
 	// fresh user speech, so its last message — even the assistant's own
 	// suggestion — never renders as the user's current utterance. An
@@ -203,7 +225,19 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	// user utterance for the round's authorization checks.
 	text := ""
 	if res.Current != nil && !res.Stale {
-		text = res.Current.Text
+		// #953: a record reference rides the current message as a Connector-
+		// rendered quote block ahead of the user's words, with the trusted
+		// boundary recorded at the Connector's construction site. The quote
+		// stays in the discussion context, but authorization judges only the
+		// words the user actually typed this round — quoted ticket content
+		// never counts as the sender's utterance. A legacy Record-bearing
+		// message has no verified boundary: it keeps its discussion role but
+		// yields no judgable input, so nothing quoted can reach the verifier.
+		var judgable bool
+		text, judgable = spokenWords(res.Current)
+		if !judgable {
+			prompt += boundaryNotice
+		}
 	}
 	out, err := m.discuss(ctx, prompt, text, open, media, actions, emit, guard)
 	if err != nil {
@@ -214,6 +248,11 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 		result.Content = append(result.Content, file.Data)
 	}
 	switch {
+	case out.Scope != nil:
+		err = m.scopeTurn(ctx, desk, q, text, actions, out, &result)
+		if err != nil {
+			return result, err
+		}
 	case strings.TrimSpace(out.Question) != "":
 		result.Question = strings.TrimSpace(out.Question)
 		result.Ready = out.Ready
@@ -258,6 +297,21 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 				return result, err
 			}
 			if result.Conflict != "" {
+				return result, nil
+			}
+		}
+		// The complete-scope constraint applies before anything actionable is
+		// exposed — preview, confirmable draft with duplicates, or immediate
+		// write — so no single item of a pending agreed scope can escape as an
+		// independently confirmable draft, and a refusal never carries a
+		// leftover draft alongside the preserved scope.
+		if actions.pendingScope != nil {
+			sub := &dialog.ProposalScope{Items: []dialog.Proposal{{LocalID: "submitted", Title: d.Title, Body: d.Body}}}
+			ok, gerr := m.guardScopeWrite(ctx, text, sub, actions.pendingScope, actions.authorized, &result)
+			if gerr != nil {
+				return result, gerr
+			}
+			if !ok {
 				return result, nil
 			}
 		}
