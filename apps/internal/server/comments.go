@@ -85,15 +85,14 @@ func (s *Server) postComment(ctx context.Context, project, id string, c p.Commen
 	if err := s.hosts[project].Comment(ctx, id, c); err != nil {
 		return err
 	}
-	if c.Role == "user" {
-		key := s.owner(project, id)
-		if c.QuestionID != "" {
-			// An option answer clears only the exact question it answered,
-			// never a later question.
-			s.setQuestion(key, c.QuestionID, "")
-		} else {
-			s.setQuestion(key, "", "")
-		}
+	if c.Role == "user" && c.QuestionID != "" {
+		// An option answer clears only the exact question it answered,
+		// never a later question. A plain comment or free-text reply is a
+		// supplement (#950): it never implicitly answers the live question.
+		// A free-text answer still releases its question through the wait
+		// identity its caller verified (Act reply) or the Team's own
+		// answered event once it actually reads the reply.
+		s.setQuestion(s.owner(project, id), c.QuestionID, "")
 	}
 	return nil
 }

@@ -218,6 +218,12 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 	if err = cli.Comment(ctx, p.Comment{RequestID: "lead-reply", Role: "lead", Text: "收到，改用浅蓝色"}); err != nil {
 		t.Fatal(err)
 	}
+	// The real Team ends its wait by answering the exact question it asked
+	// (#950): a plain user comment is only delivered, it never implicitly
+	// clears the Lead question.
+	if err = cli.Log(ctx, p.Event{ID: "answer-ask123", Agent: "lead", Role: "lead", Kind: "answered", To: "ask123", Text: "Human reply received"}); err != nil {
+		t.Fatal(err)
+	}
 	if msg := receive("浅蓝色"); strings.Contains(msg, "等待你答复") {
 		t.Fatal("ordinary progress was marked as a question", msg)
 	}

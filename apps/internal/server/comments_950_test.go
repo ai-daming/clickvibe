@@ -1,0 +1,129 @@
+package server
+
+import (
+	"errors"
+	"testing"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+// Issue #950: a plain user comment is a supplement, never an implicit
+// answer. The live Lead question and its published options survive any
+// ordinary comment; only a reply bound to the exact live question — an
+// option answer carrying its question ID, or a free-text reply verified
+// against the waiting instance — ends that one question.
+func TestPlainCommentKeepsLiveQuestion(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	ctx := t.Context()
+	j, _ := ready(t, s)
+	if err := s.started(j.Claim); err != nil {
+		t.Fatal(err)
+	}
+	ask := func(qid string, options bool) error {
+		c := p.Comment{RequestID: qid, Role: "lead", Text: "选哪个模型？", NeedsInput: true}
+		if options {
+			c.Options = []string{"方案 A", "方案 B"}
+		}
+		return s.leadComment(ctx, j.Claim, c)
+	}
+	if err := ask("q-heic", true); err != nil {
+		t.Fatal(err)
+	}
+	live := func(want string) {
+		t.Helper()
+		it, err := s.Item(ctx, pr.Name, j.Issue.ID)
+		if err != nil || it.QuestionID != want {
+			t.Fatalf("live question = %q, want %q (%v)", it.QuestionID, want, err)
+		}
+	}
+	live("q-heic")
+
+	// A forwarded format feedback (HEIC support) is a supplement: it only
+	// adds its comment, the todo and its options stay valid.
+	feedback := p.Comment{Role: "user", Text: "另外请支持 HEIC 图片", RequestID: "sup-1"}
+	if err := s.Comment(ctx, pr.Name, j.Issue.ID, feedback); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.comments[j.Issue.ID]) != 2 {
+		t.Fatalf("supplement must land as its own comment: %+v", f.comments[j.Issue.ID])
+	}
+	live("q-heic")
+
+	// A write failure never clears the todo, and a retry writes exactly one
+	// more comment with no second effect.
+	f.commentErr = errors.New("failed to send")
+	if err := s.Comment(ctx, pr.Name, j.Issue.ID, p.Comment{Role: "user", Text: "补充截图", RequestID: "sup-2"}); err == nil {
+		t.Fatal("comment write must fail")
+	}
+	live("q-heic")
+	f.commentErr = nil
+	if err := s.Comment(ctx, pr.Name, j.Issue.ID, p.Comment{Role: "user", Text: "补充截图", RequestID: "sup-2"}); err != nil {
+		t.Fatal(err)
+	}
+	live("q-heic")
+
+	// The explicit option answer B clears exactly that one question.
+	if err := s.Act(ctx, p.Action{Action: "reply", Project: pr.Name, Issue: j.Issue.ID,
+		Text: "方案 B", RequestID: "ans-b", QuestionID: "q-heic"}); err != nil {
+		t.Fatal(err)
+	}
+	live("")
+
+	// A new question replaces the old one; the old question's reply must
+	// never clear the new question, and a duplicate of the answered reply
+	// has no second effect.
+	if err := ask("q-next", true); err != nil {
+		t.Fatal(err)
+	}
+	live("q-next")
+	if err := s.Act(ctx, p.Action{Action: "reply", Project: pr.Name, Issue: j.Issue.ID,
+		Text: "方案 B", RequestID: "ans-b", QuestionID: "q-heic"}); err != nil {
+		t.Fatal(err)
+	}
+	live("q-next")
+}
+
+// A free-text reply is an answer only when it binds the actual live wait
+// (#950): the web/Feishu reply paths carry expected_wait_id, and only the
+// matching question is released. An unbound free-text reply stays a
+// supplement and the Team's answered event decides when the todo ends.
+func TestFreeTextReplyClearsOnlyBoundQuestion(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	ctx := t.Context()
+	j, _ := ready(t, s)
+	if err := s.started(j.Claim); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.leadComment(ctx, j.Claim, p.Comment{RequestID: "q1", Role: "lead",
+		Text: "用哪个方案？", NeedsInput: true}); err != nil {
+		t.Fatal(err)
+	}
+	// An unbound reply (CLI/API without wait binding) never clears.
+	if err := s.Act(ctx, p.Action{Action: "reply", Project: pr.Name, Issue: j.Issue.ID,
+		Text: "用 B", RequestID: "r1"}); err != nil {
+		t.Fatal(err)
+	}
+	it, err := s.Item(ctx, pr.Name, j.Issue.ID)
+	if err != nil || it.QuestionID != "q1" {
+		t.Fatalf("unbound reply must keep the question: %v %+v", err, it)
+	}
+	// A stale wait identity refuses before any effect.
+	stale := "q0"
+	err = s.Act(ctx, p.Action{Action: "reply", Project: pr.Name, Issue: j.Issue.ID,
+		Text: "用 B", RequestID: "r2", ExpectedWaitID: &stale})
+	if err == nil {
+		t.Fatal("stale wait identity must refuse the reply")
+	}
+	// The bound reply clears exactly the live question.
+	bound := "q1"
+	if err = s.Act(ctx, p.Action{Action: "reply", Project: pr.Name, Issue: j.Issue.ID,
+		Text: "用 B", RequestID: "r2", ExpectedWaitID: &bound}); err != nil {
+		t.Fatal(err)
+	}
+	if it, err = s.Item(ctx, pr.Name, j.Issue.ID); err != nil || it.QuestionID != "" {
+		t.Fatalf("bound reply must clear its question: %v %+v", err, it)
+	}
+	_ = f
+}

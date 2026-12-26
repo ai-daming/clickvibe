@@ -1503,6 +1503,15 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 					}
 					return s.auditFailure(a, err, "评论写入结果未确认；先核对评论实际状态，勿重复写入")
 				}
+				// A free-text reply bound to the waiting instance it answered (#950)
+				// releases exactly that live question. An unbound reply is a
+				// supplement: it never implicitly answers, and the Team's own
+				// answered event clears the question only once it reads the reply.
+				if a.Action == "reply" && a.ExpectedWaitID != nil {
+					if key, started, q := s.ownership(pr.Name, i.ID); key != "" && started && q != "" && *a.ExpectedWaitID == q {
+						s.setQuestion(key, q, "")
+					}
+				}
 			}
 		}
 		if d.Delivery != nil && !gateStale {

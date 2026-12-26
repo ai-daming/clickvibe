@@ -103,16 +103,27 @@ func TestLeadQuestionOptionsOnlyOnQuestions(t *testing.T) {
 		t.Fatal("plain comment with question_id must be rejected")
 	}
 
-	// A free-form reply still answers the question as before.
+	// A free-form reply is an answer only when it binds the actual live
+	// wait (#950); an unbound reply is a supplement that never clears.
 	if err := s.Act(ctx, p.Action{
 		Project: pr.Name, Issue: id, Action: "reply", Text: "自由文字答复",
 		RequestID: "free-reply", Source: "web", ExpectedStatus: "running",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	it, err = s.Item(ctx, pr.Name, id)
-	if err != nil || it.QuestionID != "" || it.Status != "running" {
-		t.Fatalf("free reply must clear the question: %+v %v", it, err)
+	if it, err = s.Item(ctx, pr.Name, id); err != nil || it.QuestionID != "q1" {
+		t.Fatalf("unbound free reply must keep the question: %+v %v", it, err)
+	}
+	bound := "q1"
+	if err := s.Act(ctx, p.Action{
+		Project: pr.Name, Issue: id, Action: "reply", Text: "自由文字答复",
+		RequestID: "free-reply-bound", Source: "web", ExpectedStatus: "running",
+		ExpectedWaitID: &bound,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if it, err = s.Item(ctx, pr.Name, id); err != nil || it.QuestionID != "" || it.Status != "running" {
+		t.Fatalf("bound free reply must clear the question: %+v %v", it, err)
 	}
 }
 
@@ -163,9 +174,11 @@ func TestOptionReplyMatchesCurrentQuestionAndRealOption(t *testing.T) {
 	if len(f.comments[id]) != 3 {
 		t.Fatalf("refused option answer wrote: %+v", f.comments[id])
 	}
+	bound := "free"
 	if err := s.Act(ctx, p.Action{
 		Project: pr.Name, Issue: id, Action: "reply", Text: "手写答复",
 		RequestID: "req-free-text", Source: "web", ExpectedStatus: "running",
+		ExpectedWaitID: &bound,
 	}); err != nil {
 		t.Fatal(err)
 	}
