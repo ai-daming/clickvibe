@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -45,19 +46,27 @@ func TestWorkbenchServe(t *testing.T) {
 	srv.Start()
 	defer srv.Close()
 	t.Logf("workbench fixture serving on http://%s", l.Addr())
+	if host, _, e := net.SplitHostPort(addr); e != nil {
+		t.Fatalf("WORKBENCH_SERVE_ADDR must be a loopback address, got %q", addr)
+	} else if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		t.Fatalf("WORKBENCH_SERVE_ADDR must be a loopback address, got %q", addr)
+	}
 	runtime := t.TempDir()
 	var mu sync.Mutex
 	var live *node.Client
-	var issue string
 	advance := func(step string) error {
+		mu.Lock()
+		defer mu.Unlock()
 		// Same live-question holds as the jsdom run (#876): one claim,
 		// replacement asks with fresh request ids.
 		if live == nil {
 			j, e := desk.Claim(ctx)
-			if e != nil || j.Claim == "" {
+			if e != nil {
 				return e
 			}
-			issue = j.Issue.ID
+			if j.Claim == "" {
+				return errors.New("claim is empty")
+			}
 			live = node.NewClient(srv.URL, "exec", j.Claim, runtime)
 		}
 		if err := live.Log(ctx, p.Event{Agent: "team", Role: "system", Kind: "start", ID: "team." + step}); err != nil {
@@ -80,5 +89,4 @@ func TestWorkbenchServe(t *testing.T) {
 		}
 	})
 	<-ctx.Done()
-	_ = issue
 }
