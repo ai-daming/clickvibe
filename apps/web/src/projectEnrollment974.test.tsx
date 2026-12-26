@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ProjectPage from './components/ProjectPage'
 import type { HistoryPageResponse, Item } from './api/types'
@@ -129,7 +129,6 @@ it('the dependency graph keeps the original facts: flagged rows render as nodes'
 })
 
 it('TodoPage over the shared items keeps the flagged row visible', async () => {
-  const user = userEvent.setup()
   render(
     <ProjectPage
       page="todo"
