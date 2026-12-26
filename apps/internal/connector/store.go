@@ -341,34 +341,20 @@ type fsProgressAttempt struct {
 	at     time.Time
 	failed bool
 	// hold is runtime-only: closed by the clicked「开始开发」callback once its
-	// own display patch has settled, so onProgress orders its PATCH of the
+	// own display patch has returned, so onProgress orders its PATCH of the
 	// claimed card after the start display (settleProgressHold).
 	hold chan struct{}
-	// seq, dispSeq and dispSummary are runtime-only: seq numbers every
-	// progress render decision monotonically; dispSeq/dispSummary snapshot
-	// the newest render DISPATCHED to the claimed card (recorded under the
-	// engine lock at the decision, before the network step). The settling
-	// start callback re-applies this newest dispatched content — never an
-	// expiry-time snapshot — so a compensation can never regress a newer
-	// stage that already went out (compensateStartOvertook).
-	seq, dispSeq int
-	dispSummary  protocol.ProgressSummary
-	// startOvertook is runtime-only: some onProgress hold wait ran out of
-	// budget while the start display was still in flight, so progress was
-	// already PATCHed (or is being PATCHed) onto the claimed card. The
-	// settling start callback reads (and clears) it: a display not yet
-	// dispatched yields to the progress render (startDisplayYields), and a
-	// display already in flight is followed by compensateStartOvertook.
-	startOvertook bool
-	// inflight counts progress renders dispatched but not yet settled
-	// (incremented at the dispatch decision, decremented by markProgress).
-	// The settling start callback's compensation waits — bounded by
-	// fsNoticeTimeout — for this to reach zero before re-applying, so its
-	// read of dispSeq/dispSummary happens after every dispatched render has
-	// recorded its outcome: the re-applied content is provably the newest
-	// locally known progress, never a stale stage racing a newer in-flight
-	// one (#954).
-	inflight int
+	// cardWriteHeld is runtime-only and decides — atomically under the
+	// engine lock — who owns the claimed card's next write in the start
+	// window: the start callback claims it right before dispatching its
+	// display PATCH (claimStartCardWrite), and an onProgress hold wait that
+	// ran out of budget claims it only when the callback has not claimed
+	// first, in which case the not-yet-dispatched display yields outright.
+	// Once held by the start display, progress never sends its next
+	// same-card write before the display PATCH has returned: the hold only
+	// closes after that write (settleProgressHold). No compensation write
+	// exists — at most one writer owns the card in this window.
+	cardWriteHeld bool
 }
 
 // progressCardIDFor returns the issue's own progress card slot: the legacy

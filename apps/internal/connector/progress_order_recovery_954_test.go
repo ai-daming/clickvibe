@@ -10,16 +10,15 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// TestProgressOvertookStartDisplayCompensated954 drives the one window where
-// the stale start display can land on the provider after newer progress: the
-// start display PATCH stays in flight past the hold wait budget, so the real
-// onProgress entry (desk.emitProgress, the Server's async call shape) stops
-// waiting and PATCHes the claimed card. The settling start callback must
-// compensate — re-applying the newest progress after its own display — so
-// the stale start display never remains the card's final content. The wait
-// budget is injected (fsProgressHoldWait) so the expiry is deterministic
-// without real waiting.
-func TestProgressOvertookStartDisplayCompensated954(t *testing.T) {
+// TestProgressWaitsForInFlightStartDisplay954 pins the write-right order:
+// the start display PATCH is dispatched (parked in flight) and the hold
+// wait budget expires behind it, so the real onProgress entry
+// (desk.emitProgress, the Server's async call shape) must NOT send its next
+// same-card write before the bounded start PATCH returns. After the display
+// settles, the progress PATCH follows — never the reverse, and no
+// independent compensation write exists. The wait budget is injected
+// (fsProgressHoldWait) so the expiry is deterministic without real waiting.
+func TestProgressWaitsForInFlightStartDisplay954(t *testing.T) {
 	old := fsProgressHoldWait
 	fsProgressHoldWait = 150 * time.Millisecond
 	defer func() { fsProgressHoldWait = old }()
@@ -58,23 +57,21 @@ func TestProgressOvertookStartDisplayCompensated954(t *testing.T) {
 	}()
 	fake.assertNoCard(t)
 
-	// The injected budget expires: the progress PATCH goes out while the
-	// start display is still in flight (provider order undetermined).
-	pr := waitChan(t, fake.patches)
-	if pr.root != p.msgID || !strings.Contains(pr.cardRaw, "编码中") || !strings.Contains(pr.cardRaw, "开发进展") {
-		t.Fatalf("expired wait must PATCH progress onto the clicked card: %+v", pr)
+	// The injected budget expires, but the start display holds the card's
+	// write right and is still in flight: the progress write must NOT go
+	// out before that bounded PATCH has returned.
+	select {
+	case early := <-fake.patches:
+		t.Fatalf("progress must not write before the in-flight start display returned: %+v", early)
+	case <-time.After(300 * time.Millisecond):
 	}
 
-	// The start display settles; the compensation must restore the progress
-	// display afterwards — the stale start result never stays the final
-	// content of the card.
+	// The start display returns; only then may the progress PATCH go out —
+	// strictly after the display write, with no compensation write behind it.
 	fake.releasePatches()
-	comp := waitChan(t, fake.patches)
-	if comp.root != p.msgID || !strings.Contains(comp.cardRaw, "开发进展") || !strings.Contains(comp.cardRaw, "编码中") {
-		t.Fatalf("settling start display must be compensated with the progress display: %+v", comp)
-	}
-	if strings.Contains(comp.cardRaw, "已建单") {
-		t.Fatalf("compensation must restore progress, not the start result: %+v", comp)
+	pr := waitChan(t, fake.patches)
+	if pr.root != p.msgID || !strings.Contains(pr.cardRaw, "编码中") || !strings.Contains(pr.cardRaw, "开发进展") {
+		t.Fatalf("the returned display must be followed by the progress PATCH: %+v", pr)
 	}
 	select {
 	case <-progressDone:
@@ -82,7 +79,13 @@ func TestProgressOvertookStartDisplayCompensated954(t *testing.T) {
 		t.Fatal("the delivered progress tick never finished")
 	}
 
-	// Never a second card, and the business write happened exactly once.
+	// Never a second card, no extra display-restore write, and the business
+	// write happened exactly once.
+	select {
+	case extra := <-fake.patches:
+		t.Fatalf("no compensation write may follow: %+v", extra)
+	case <-time.After(200 * time.Millisecond):
+	}
 	fake.assertNoCard(t)
 	desk.mu.Lock()
 	created := len(desk.created)
@@ -485,16 +488,14 @@ func TestStartDisplayYieldsToOvertookProgress954(t *testing.T) {
 	}
 }
 
-// TestStartCompensationReplaysNewestProgress954 pins the compensation's
-// content: it must re-apply the NEWEST progress render dispatched to the
-// claimed card — never an expiry-time snapshot. The display PATCH is parked,
-// the hold budget expires (overtook marked by tick 编码中), and then the hold
-// is closed the way the settling callback closes it (settleProgressHold, the
-// very method the callback runs after its display returns), so a NEWER tick
-// (审查中) proceeds without its own expiry. Both renders are released and the
-// compensation must wait for the in-flight renders and replay 审查中 — an
-// expiry-time snapshot would replay the stale 编码中 over the newer stage.
-func TestStartCompensationReplaysNewestProgress954(t *testing.T) {
+// TestNoCompensationWriteNewestProgressLast954 pins the removal of the
+// independent compensation write: multiple ticks delivered while the start
+// display holds the card's write right all wait behind it (each hold-wait
+// expiry sees the right held and waits for the hold to close), then dispatch
+// strictly after the display PATCH returns, in delivery order — and no
+// extra restore/compensation write exists. The last write of the whole
+// interleaving therefore carries the newest progress stage by construction.
+func TestNoCompensationWriteNewestProgressLast954(t *testing.T) {
 	old := fsProgressHoldWait
 	fsProgressHoldWait = 150 * time.Millisecond
 	defer func() { fsProgressHoldWait = old }()
@@ -514,8 +515,8 @@ func TestStartCompensationReplaysNewestProgress954(t *testing.T) {
 	}
 	h.eng.mu.Unlock()
 
-	// Park every PATCH response: the start display, then both progress
-	// renders, go out but none settles yet.
+	// Park the start display's PATCH response: it is dispatched but never
+	// settles yet.
 	fake.holdPatches()
 	if resp := h.handleCardAction(cardEvent(t, "ev-y3", "cli_card", "oc_g", p.msgID, "ou_a", bindMap(t, b), nil)); !wantToast(resp, "success", "已受理") {
 		t.Fatalf("proposer click must be accepted: %+v", resp)
@@ -534,43 +535,43 @@ func TestStartCompensationReplaysNewestProgress954(t *testing.T) {
 		t.Fatalf("first PATCH must be the parked start display: %+v", startPatch)
 	}
 
-	// Tick 1 (编码中): its hold wait expires, the overtook is marked and the
-	// render is dispatched (parked). dispSeq/dispSummary now carry 编码中.
+	// Tick 1 (编码中): its hold wait expires, but the start display holds
+	// the write right — the tick must wait on the hold, never dispatch a
+	// same-card write behind the in-flight display.
 	done1 := make(chan struct{})
 	go func() {
 		defer close(done1)
 		desk.emitProgress("demo", "demo-1", protocol.ProgressSummary{Stage: "编码中"}, true)
 	}()
-	pr1 := waitChan(t, fake.patches)
-	if !strings.Contains(pr1.cardRaw, "编码中") {
-		t.Fatalf("tick 1 must be dispatched onto the claimed card: %+v", pr1)
+	select {
+	case early := <-fake.patches:
+		t.Fatalf("tick 1 must not dispatch before the start display returned: %+v", early)
+	case <-time.After(300 * time.Millisecond):
 	}
 
-	// Close the hold exactly as the settling callback does, so tick 2
-	// (审查中) proceeds WITHOUT its own expiry — its content is newer than
-	// anything any expiry-time snapshot could hold.
+	// The display response is released first: the callback settles the
+	// hold only after its PATCH has returned.
+	fake.releasePatches()
 	h.settleProgressHold(convID, "demo-1")
+	pr1 := waitChan(t, fake.patches)
+	if pr1.root != p.msgID || !strings.Contains(pr1.cardRaw, "编码中") {
+		t.Fatalf("tick 1 must dispatch after the display returned: %+v", pr1)
+	}
+
+	// Tick 2 (审查中) arrives after the hold closed: it proceeds directly,
+	// and its newer content is the last same-card write of the interleaving.
 	done2 := make(chan struct{})
 	go func() {
 		defer close(done2)
 		desk.emitProgress("demo", "demo-1", protocol.ProgressSummary{Stage: "审查中"}, true)
 	}()
 	pr2 := waitChan(t, fake.patches)
-	if !strings.Contains(pr2.cardRaw, "审查中") {
-		t.Fatalf("tick 2 must proceed directly after the hold closed: %+v", pr2)
+	if pr2.root != p.msgID || !strings.Contains(pr2.cardRaw, "审查中") {
+		t.Fatalf("tick 2 must follow tick 1 in delivery order: %+v", pr2)
 	}
 
-	// Release everything: display, tick 1 and tick 2 settle, and the
-	// settling callback compensates. It must wait for the in-flight renders
-	// and replay the NEWEST dispatched stage 审查中 — never the stale 编码中.
-	fake.releasePatches()
-	comp := waitChan(t, fake.patches)
-	if comp.root != p.msgID || !strings.Contains(comp.cardRaw, "审查中") {
-		t.Fatalf("the compensation must replay the newest dispatched stage 审查中: %+v", comp)
-	}
-	if strings.Contains(comp.cardRaw, "已建单") {
-		t.Fatalf("the compensation must replay progress, not the start result: %+v", comp)
-	}
+	// No compensation write exists: the newest dispatch (审查中) is the last
+	// write of the whole interleaving by construction.
 	for _, done := range []chan struct{}{done1, done2} {
 		select {
 		case <-done:
@@ -582,7 +583,7 @@ func TestStartCompensationReplaysNewestProgress954(t *testing.T) {
 	// write of the whole interleaving carries the newest progress stage.
 	select {
 	case extra := <-fake.patches:
-		t.Fatalf("one compensation write only: %+v", extra)
+		t.Fatalf("no compensation write may follow the newest dispatch: %+v", extra)
 	case <-time.After(200 * time.Millisecond):
 	}
 	fake.assertNoCard(t)

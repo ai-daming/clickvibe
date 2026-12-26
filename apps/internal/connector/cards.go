@@ -991,15 +991,15 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 			// the known result is reported as such — the issue exists, the
 			// progress slot stays claimed for this clicked card, and the topic
 			// fallback notice of the patch below repeats the known result —
-			// never a claim that nothing was created (#954). The display patch
-			// settles first and the hold closes after it, the same order as the
-			// success path, so the start display can never land behind (and
-			// overwrite) an already settled progress PATCH. If the hold budget
-			// expired while this display was still undelivered, the display
-			// yields to the progress render already on the card (below); a
-			// display already in flight is followed by the compensation, which
-			// re-applies the newest dispatched progress.
-			if h.startDisplayYields(id, turn.Item.Issue.ID) {
+			// never a claim that nothing was created (#954). The display claim
+			// runs first (an atomic yield-or-write decision under the lock):
+			// a display whose write right was taken by an expired progress
+			// render yields outright, the hold closes right after, and the
+			// hold only closes after the dispatched display PATCH has returned
+			// otherwise — so the start display can never land behind (and
+			// overwrite) a same-card progress write. No compensation write
+			// exists.
+			if !h.claimStartCardWrite(id, turn.Item.Issue.ID) {
 				h.settleProgressHold(id, turn.Item.Issue.ID)
 				h.cardNotice(b.Root, eventID, "已建单 #"+turn.Item.Issue.ID+"，开工展示让位于进展卡片："+
 					clipRunes(errMessage(err, h.secrets), 200)+" 进度将继续更新在本卡片。")
@@ -1009,7 +1009,6 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 				body:  errMessage(err, h.secrets) + " 工单已创建且进度将继续更新在本卡片；请到工单页面核对接下来的进展。",
 				color: "orange"})
 			h.settleProgressHold(id, turn.Item.Issue.ID)
-			h.compensateStartOvertook(id, turn.Item.Issue.ID)
 			return
 		}
 		// No issue was returned bound to this round — but that alone does not
@@ -1050,22 +1049,23 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 		// (#954). The confirmed patch alone re-binds the pre-issue ledger ref
 		// to the real issue — that attribution stays tied to the confirmed
 		// display, as before.
-		// If the hold budget expired while this display was still undelivered,
-		// the display yields to the progress render already on the card: the
-		// start result is reported by the topic notice instead of a display
-		// write that could land on top of newer progress (#954).
-		if h.startDisplayYields(id, turn.Item.Issue.ID) {
-			h.settleProgressHold(id, turn.Item.Issue.ID)
-			h.cardNotice(b.Root, eventID, "已建单 #"+turn.Item.Issue.ID+"，开始开发；开工展示让位于进展卡片，进度将继续更新在本卡片。")
-			return
-		}
+		// If the hold budget expired while this display was still undelivered
+		// and progress claimed the card's write right, the display yields to
+			// that render: the start result is reported by the topic notice
+			// instead of a display write that could land on top of newer
+			// progress (#954). Otherwise the claim grants the write and the
+			// hold only closes after this PATCH returns.
+			if !h.claimStartCardWrite(id, turn.Item.Issue.ID) {
+				h.settleProgressHold(id, turn.Item.Issue.ID)
+				h.cardNotice(b.Root, eventID, "已建单 #"+turn.Item.Issue.ID+"，开始开发；开工展示让位于进展卡片，进度将继续更新在本卡片。")
+				return
+			}
 		outcome := h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开始开发",
 			body: clipRunes(turn.Reply, 600), color: "green"})
 		if outcome == auditConfirmed {
 			h.recordCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID, "start")
 		}
 		h.settleProgressHold(id, turn.Item.Issue.ID)
-		h.compensateStartOvertook(id, turn.Item.Issue.ID)
 		return
 	}
 	// The create was refused by an existing guard (duplicates awaiting
