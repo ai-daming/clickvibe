@@ -225,12 +225,19 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	// user utterance for the round's authorization checks.
 	text := ""
 	if res.Current != nil && !res.Stale {
-		// #953: a record reference rides the current message as a trusted
-		// quote block ahead of the user's words. The quote stays in the
-		// discussion context, but authorization judges only the words the
-		// user actually typed this round — quoted ticket content never
-		// counts as the sender's utterance.
-		text = spokenWords(res.Current.Text)
+		// #953: a record reference rides the current message as a Connector-
+		// rendered quote block ahead of the user's words, with the trusted
+		// boundary recorded at the Connector's construction site. The quote
+		// stays in the discussion context, but authorization judges only the
+		// words the user actually typed this round — quoted ticket content
+		// never counts as the sender's utterance. A legacy Record-bearing
+		// message has no verified boundary: it keeps its discussion role but
+		// yields no judgable input, so nothing quoted can reach the verifier.
+		var judgable bool
+		text, judgable = spokenWords(res.Current)
+		if !judgable {
+			prompt += boundaryNotice
+		}
 	}
 	out, err := m.discuss(ctx, prompt, text, open, media, actions, emit, guard)
 	if err != nil {

@@ -34,6 +34,17 @@ type Message struct {
 	// exact identity readable back after a restart. Nil for ordinary
 	// messages.
 	Record *protocol.TicketRecordRef `json:"record,omitempty"`
+	// SpokenFrom is the trusted boundary the Connector recorded when it
+	// accepted this message (#953): Text[:*SpokenFrom] is the quote block the
+	// Connector itself rendered from the validated record, and
+	// Text[*SpokenFrom:] is exactly what the user typed this round. It is set
+	// by the single trusted construction site in the Connector and never
+	// derived from the text's shape, so downstream authorization never parses
+	// display markers. Nil means no verified boundary — legacy persisted
+	// messages and every message without a Record; downstream consumers must
+	// treat such a Record-bearing message conservatively (discussion context
+	// only, no authorization from its quoted content).
+	SpokenFrom *int `json:"spoken_from,omitempty"`
 }
 
 // Duplicate is one similar existing issue surfaced at draft time.

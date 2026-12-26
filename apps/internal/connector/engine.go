@@ -230,9 +230,19 @@ func (e *Engine) Talk(ctx context.Context, in TalkInput) (Turn, error) {
 	if err != nil {
 		return Turn{}, err
 	}
+	// The quote joins the user's words only for the transcript and model
+	// context; the boundary of what the user actually typed is recorded here,
+	// at the trusted construction site (#953), so authorization downstream
+	// reads the exact user input from the ride instead of parsing the
+	// rendered block — an ordinary message typed to look like a quote, or a
+	// quoted text that itself contains an end marker, never blurs it.
 	text := in.Text
-	if quote != "" {
-		text = quote + "\n\n" + in.Text
+	var ride *recordRide
+	if rec != nil {
+		if quote != "" {
+			text = quote + "\n\n" + in.Text
+		}
+		ride = &recordRide{ref: rec, spoken: len(text) - len(in.Text)}
 	}
 	e.mu.Lock()
 	conv := e.lockedConversation(in.ConversationID, in.Project, in.User, "", "")
@@ -260,7 +270,7 @@ func (e *Engine) Talk(ctx context.Context, in TalkInput) (Turn, error) {
 		e.mu.Unlock()
 		return Turn{}, failStatus(409, "talk", "会话已绑定 Issue #%s，请在工单中继续讨论开发", conv.IssueID)
 	}
-	return e.talkLocked(ctx, conv, text, in.Attachments, rec)
+	return e.talkLocked(ctx, conv, text, in.Attachments, ride)
 }
 
 // Caller holds e.mu. Membership in an Issue topic does not grant access
