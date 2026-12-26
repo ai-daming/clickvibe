@@ -662,3 +662,45 @@ func TestTalkRecordBoundarySurvivesRestore(t *testing.T) {
 		t.Fatalf("restored message lost the trusted boundary: %+v %+v %q", user.Record, user.SpokenFrom, user.Text)
 	}
 }
+
+// A record-quote round may carry attachments with no typed words at all:
+// the quote block then ends the message exactly (boundary == len(Text)),
+// which is a legal empty own utterance. The Connector must record that
+// end boundary faithfully — the discussion and attachments continue, and
+// the quote alone can never authorize a write (#953, #956).
+func TestTalkRecordQuoteAttachmentOnlyEndsAtBoundary(t *testing.T) {
+	desk := newMockDesk()
+	desk.addItem("demo", protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "12", Title: "标题", URL: "u"}, Status: "available"})
+	if err := desk.Comment(context.Background(), "demo", "12", protocol.Comment{Role: "lead", Text: "请补充材料", RequestID: "q1"}); err != nil {
+		t.Fatalf("seed comment: %v", err)
+	}
+	comments, _ := desk.Comments(context.Background(), "demo", "12")
+	ref := protocol.TicketRecordRef{IssueID: "12", CommentID: comments[0].ID}
+	e, _ := stubStreamEngine(t, desk, talkRefStream(t), "")
+	turn, err := e.Talk(context.Background(), TalkInput{
+		Project: "demo", User: "alice", Text: "", Record: &ref,
+		Attachments: []dialog.Attachment{{Name: "note.txt", ContentType: "text/plain", Size: 6}},
+	})
+	if err != nil {
+		t.Fatalf("attachment-only talk with record: %v", err)
+	}
+	_ = turn
+	e.mu.Lock()
+	conv := e.st.st.Convs[turn.ConversationID]
+	var user message
+	for _, m := range conv.Messages {
+		if m.Role == "user" {
+			user = m
+		}
+	}
+	e.mu.Unlock()
+	if !strings.Contains(user.Text, "[引用 demo #12 评论") {
+		t.Fatalf("quote missing from model context: %q", user.Text)
+	}
+	if user.SpokenFrom == nil || *user.SpokenFrom != len(user.Text) {
+		t.Fatalf("empty own words must end exactly at the message end: %+v len=%d", user.SpokenFrom, len(user.Text))
+	}
+	if user.Record == nil || user.Record.CommentID != ref.CommentID {
+		t.Fatalf("record echo lost: %+v", user.Record)
+	}
+}

@@ -28,8 +28,13 @@ func spokenWords(m *dialog.Message) (string, bool) {
 	if m.Record == nil {
 		return m.Text, true
 	}
-	if m.SpokenFrom == nil || *m.SpokenFrom < 0 || *m.SpokenFrom > len(m.Text) ||
-		(*m.SpokenFrom > 0 && !utf8.RuneStart(m.Text[*m.SpokenFrom])) {
+	if m.SpokenFrom == nil || *m.SpokenFrom < 0 || *m.SpokenFrom > len(m.Text) {
+		return "", false
+	}
+	// A boundary at the very end is legal: the Connector allows an empty own
+	// utterance when the round carries attachments, so the quote ends the
+	// message and nothing typed this round can authorize a write.
+	if *m.SpokenFrom > 0 && *m.SpokenFrom < len(m.Text) && !utf8.RuneStart(m.Text[*m.SpokenFrom]) {
 		return "", false
 	}
 	return m.Text[*m.SpokenFrom:], true

@@ -151,6 +151,46 @@ func TestRecordQuoteInnerEndMarkerStaysQuoted(t *testing.T) {
 	}
 }
 
+// A real round may carry attachments with no typed words at all: the quote
+// block then ends the message exactly (boundary == len(Text)), which is a
+// legal empty own utterance. The discussion and the attachments continue,
+// the verifier is never called, and nothing can be written (#953, #956).
+func TestRecordQuoteAttachmentOnlyRoundNeverWrites(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	dump := filepath.Join(t.TempDir(), "prompts.txt")
+	// A plain discussion reply; the verifier branch exits 23, so the test
+	// fails loudly if any authorization check ever runs for this round.
+	script := issueTestWriteScript(t, "ref-att-model.sh", `prompt=$(cat)
+printf '%s\n' "$prompt" >> "$PROMPT_DUMP"
+case "$prompt" in
+  *"Determine only whether"*) exit 23 ;;
+  *) printf '%s' '已收到附件，我们继续看。' ;;
+esac
+`)
+	t.Setenv("PROMPT_DUMP", dump)
+	h := issueTestHandler(t, srv, script)
+	q := recordRefRequest("ref-att-only", refQuotedStart, "")
+	q.Messages[0].Attachments = []dialog.Attachment{{Name: "note.txt", ContentType: "text/plain", Size: 6}}
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("an empty own utterance behind a quote must not write: %+v", creates)
+	}
+	if resp.Question != "已收到附件，我们继续看。" {
+		t.Fatalf("the round must keep discussing the attachment: %+v", resp)
+	}
+	prompts, err := os.ReadFile(dump)
+	if err != nil {
+		t.Fatalf("no model prompts captured: %v", err)
+	}
+	p := string(prompts)
+	if !strings.Contains(p, "[引用 demo #12 评论 c1]") || !strings.Contains(p, refQuotedStart) {
+		t.Fatalf("the quote and attachment context must stay in the discussion prompt: %s", p)
+	}
+	if strings.Contains(p, "Determine only whether") {
+		t.Fatalf("the verifier must not run for an empty own utterance: %s", p)
+	}
+}
+
 // A legacy persisted message carries a Record but no verifiable boundary:
 // it keeps its discussion capability, but its quoted content never reaches
 // the verifier and can never authorize a write — the round asks the proposer
@@ -239,6 +279,8 @@ func TestSpokenWordsBoundaries(t *testing.T) {
 			Record: &protocol.TicketRecordRef{IssueID: "12"}, SpokenFrom: intp(0)}, "开工吧", true},
 		{"legacy record, no boundary", dialog.Message{Role: "user", Text: quote + "开工吧",
 			Record: &protocol.TicketRecordRef{IssueID: "12"}}, "", false},
+		{"boundary at end, quote-only round", dialog.Message{Role: "user", Text: quote,
+			Record: &protocol.TicketRecordRef{IssueID: "12"}, SpokenFrom: intp(len(quote))}, "", true},
 		{"boundary past end", dialog.Message{Role: "user", Text: "开工吧",
 			Record: &protocol.TicketRecordRef{IssueID: "12"}, SpokenFrom: intp(99)}, "", false},
 		{"negative boundary", dialog.Message{Role: "user", Text: "开工吧",
