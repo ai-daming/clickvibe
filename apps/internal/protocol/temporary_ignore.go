@@ -70,3 +70,16 @@ func TemporaryIgnore(h Host) (TemporaryIgnoreHost, bool) {
 	t, ok := h.(TemporaryIgnoreHost)
 	return t, ok
 }
+
+// RequestMarkerVerifier is an optional host capability that judges one
+// freshly read issue against the backend's own request-marker convention
+// without any search: GitHub hides the marker in the issue body, the
+// local backend carries it as a label. A replay of a recorded create
+// uses it to check the original protected-create facts against the
+// issue as the backend holds it now — a marker search that cannot run
+// or confirm says nothing about what the fresh read itself shows.
+type RequestMarkerVerifier interface {
+	// IssueHasRequestMarker reports whether issue carries the create
+	// request marker of requestID. It performs no I/O and never writes.
+	IssueHasRequestMarker(issue Issue, requestID string) bool
+}

@@ -450,6 +450,13 @@ func RequestMarker(requestID string) string {
 	return "<!-- " + requestMarkerPrefix + requestID + " -->"
 }
 
+// IssueHasRequestMarker implements protocol.RequestMarkerVerifier: an
+// issue carries this request's marker when its body contains the hidden
+// marker comment — the exact convention findCreate matches.
+func (h *Host) IssueHasRequestMarker(issue protocol.Issue, requestID string) bool {
+	return requestID != "" && strings.Contains(issue.Body, RequestMarker(requestID))
+}
+
 // createBody is the exact body persisted for payload: the trimmed payload
 // followed by the request idempotency marker.
 func createBody(payload, requestID string) string {

@@ -31,6 +31,8 @@ type tempIgnoreRemote struct {
 	// Removal injections. preflight fails before any mutation; fail
 	// reports an error without mutating; lose mutates and reports an
 	// error (the response was lost).
+	getCalls int // total Get calls, for getFailNth
+
 	preflightRemove error
 	failRemove      error
 	loseRemove      bool
@@ -41,6 +43,12 @@ type tempIgnoreRemote struct {
 	loseCreateMarker  bool                // the create lands with all labels but reports a lost response; the marker stays visible to the marker search
 	loseCreateReadout bool                // the create lands with all labels, returns the known issue WITH a readback failure
 	createTIReq       map[string]struct{} // requests that entered the temporary create
+
+	// Identity-preservation injections (one-shot unless noted).
+	getErr       error  // the Get numbered getFailNth fails with this error
+	getFailNth   int    // 1-based total Get call number to fail; 0 disables
+	duringCreate func() // runs inside CreateWithTemporaryIgnore before it returns
+	duringRemove func() // runs inside RemoveTemporaryIgnore before it mutates
 
 	removes int // actual label-removal mutations
 }
@@ -95,6 +103,9 @@ func (h *tempIgnoreRemote) CreateWithTemporaryIgnore(ctx context.Context, title,
 	h.createTIReq[request] = struct{}{}
 	fail := h.failCreateTI
 	h.mu.Unlock()
+	if h.duringCreate != nil {
+		h.duringCreate()
+	}
 	if fail != nil {
 		return p.Issue{}, fail
 	}
@@ -138,6 +149,9 @@ func (h *tempIgnoreRemote) CreateWithTemporaryIgnore(ctx context.Context, title,
 }
 
 func (h *tempIgnoreRemote) RemoveTemporaryIgnore(ctx context.Context, issueID, request string) (p.Issue, error) {
+	if h.duringRemove != nil {
+		h.duringRemove()
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.preflightRemove != nil {
@@ -187,10 +201,29 @@ func (h *tempIgnoreRemote) RemoveTemporaryIgnore(ctx context.Context, issueID, r
 func (h *tempIgnoreRemote) Get(_ context.Context, id string) (p.Issue, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.getCalls++
+	if h.getFailNth == h.getCalls {
+		return p.Issue{}, h.getErr
+	}
 	if i, ok := h.remote[id]; ok {
 		return i, nil
 	}
 	return h.fixture.Get(context.Background(), id)
+}
+
+// externalRemoveLabel simulates an out-of-band edit that strips one label
+// (matched case-insensitively) from the backend issue.
+func (h *tempIgnoreRemote) externalRemoveLabel(issueID, label string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	stored, ok := h.remote[issueID]
+	if !ok {
+		return
+	}
+	stored.Labels = slices.DeleteFunc(slices.Clone(stored.Labels), func(v string) bool {
+		return strings.EqualFold(v, label)
+	})
+	h.remote[issueID] = stored
 }
 
 // gitRun runs one git command in dir with a fixed test identity.
@@ -875,4 +908,10 @@ func TestRemoveTemporaryIgnoreKeepsKnownIssueOnFailure(t *testing.T) {
 	if gerr != nil || !hasTemporaryIgnore(now) {
 		t.Fatalf("the manual ignore was touched: %v, %v", now.Labels, gerr)
 	}
+}
+
+// IssueHasRequestMarker mirrors the real backends' fresh-read marker
+// convention: the local backend carries the request marker as a label.
+func (h *tempIgnoreRemote) IssueHasRequestMarker(issue p.Issue, requestID string) bool {
+	return slices.Contains(issue.Labels, "request:"+requestLabel(requestID))
 }

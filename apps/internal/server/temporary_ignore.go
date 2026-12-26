@@ -104,7 +104,7 @@ func (s *Server) CreateWithTemporaryIgnore(ctx context.Context, name, title, bod
 			// repository facts: a label that an external edit removed is
 			// reported as the actual risk, with the known issue ID
 			// preserved — never as protected.
-			return s.temporaryIgnoreReplay(ctx, name, prev.Issue)
+			return s.temporaryIgnoreReplay(ctx, name, requestID, prev.Issue)
 		}
 		// Digest-only state: an earlier temporary create is unconfirmed.
 		// Verify the facts first; a recovery never writes.
@@ -113,7 +113,7 @@ func (s *Server) CreateWithTemporaryIgnore(ctx context.Context, name, title, bod
 			return p.Issue{}, e
 		}
 		if found {
-			return s.temporaryIgnoreAdopt(ctx, name, path, prev, rec)
+			return s.temporaryIgnoreAdopt(ctx, name, requestID, path, prev, rec)
 		}
 		if !host.CreateMissFinal(kind) {
 			return p.Issue{}, errors.New("cannot confirm the earlier create for this request; not creating again to avoid a duplicate, retry later")
@@ -147,7 +147,7 @@ func (s *Server) CreateWithTemporaryIgnore(ctx context.Context, name, title, bod
 		rec, found, re := host.RecoverCreate(ctx, h, requestID)
 		if re == nil && found {
 			prev.TemporaryIgnore = true
-			return s.temporaryIgnoreAdopt(ctx, name, path, prev, rec)
+			return s.temporaryIgnoreAdopt(ctx, name, requestID, path, prev, rec)
 		}
 		if issue.ID != "" {
 			// The host returned the known issue together with the failure —
@@ -168,10 +168,11 @@ func (s *Server) CreateWithTemporaryIgnore(ctx context.Context, name, title, bod
 	}
 	// The known result is persisted even when the readback shows the
 	// protection missing: the issue ID stays bound to this request and a
-	// later replay reports the actual risk instead of re-creating.
+	// later replay reports the actual risk instead of re-creating. A
+	// receipt write that fails must not discard the known result.
 	prev.Digest, prev.Issue, prev.TemporaryIgnore = sum, issue, true
 	if e := s.atomicWrite(path, prev); e != nil {
-		return p.Issue{}, e
+		return issue, e
 	}
 	if !hasTemporaryIgnore(issue) {
 		return issue, fmt.Errorf("readback does not show %s; the issue is not protected from claiming — report the actual risk, do not proceed as if it were", p.TemporaryIgnoreLabel)
@@ -181,25 +182,41 @@ func (s *Server) CreateWithTemporaryIgnore(ctx context.Context, name, title, bod
 
 // temporaryIgnoreAdopt records a recovered issue under an unconfirmed
 // temporary create receipt and replays the fresh-facts protection check.
-func (s *Server) temporaryIgnoreAdopt(ctx context.Context, name, path string, prev requestReceipt, rec p.Issue) (p.Issue, error) {
+// A receipt write that fails still returns the recovered issue: the
+// backend result is known and must not be discarded with the error.
+func (s *Server) temporaryIgnoreAdopt(ctx context.Context, name, requestID, path string, prev requestReceipt, rec p.Issue) (p.Issue, error) {
 	prev.Issue = rec
 	if e := s.atomicWrite(path, prev); e != nil {
-		return p.Issue{}, e
+		return rec, e
 	}
-	return s.temporaryIgnoreReplay(ctx, name, rec)
+	return s.temporaryIgnoreReplay(ctx, name, requestID, rec)
 }
 
 // temporaryIgnoreReplay reads the issue as the backend holds it now and
 // reports the actual protection state: the known issue ID is preserved
-// whether or not the label is still there, and a failed read is reported
-// as unverified rather than protected.
-func (s *Server) temporaryIgnoreReplay(ctx context.Context, name string, issue p.Issue) (p.Issue, error) {
+// whether or not the protection is confirmed, a failed read is reported
+// as unverified rather than protected, and the same facts a protected
+// create must have (ignore label, this request's marker, the project's
+// required label) are checked. A missing ignore label is reported first;
+// a marker that resolves elsewhere or a missing required label never
+// lets a replay present the issue as protected.
+func (s *Server) temporaryIgnoreReplay(ctx context.Context, name, requestID string, issue p.Issue) (p.Issue, error) {
 	current, err := s.hosts[name].Get(ctx, issue.ID)
 	if err != nil {
 		return issue, fmt.Errorf("issue ID preserved, but its current protection state could not be read; do not treat it as protected: %w", err)
 	}
+	// The original protected-create facts are judged against the fresh
+	// read itself, using each backend's own marker convention: a marker
+	// search that cannot run or confirm says nothing about what the read
+	// shows, and a missing ignore label is reported first.
 	if !hasTemporaryIgnore(current) {
 		return current, fmt.Errorf("readback does not show %s; the issue is not protected from claiming — report the actual risk, do not proceed as if it were", p.TemporaryIgnoreLabel)
+	}
+	if v, ok := s.hosts[name].(p.RequestMarkerVerifier); ok && !v.IssueHasRequestMarker(current, requestID) {
+		return current, fmt.Errorf("issue ID preserved and %s is present, but the fresh read does not carry this request's marker; do not treat it as protected", p.TemporaryIgnoreLabel)
+	}
+	if pr := s.projects[name]; pr.RequiredLabel != "" && !hasRequiredLabel(pr, current) {
+		return current, fmt.Errorf("issue ID preserved and %s is present, but the fresh read lacks the required label %s; the issue no longer meets the project's own admission and must not proceed as protected", p.TemporaryIgnoreLabel, pr.RequiredLabel)
 	}
 	return current, nil
 }
@@ -254,7 +271,9 @@ func (s *Server) RemoveTemporaryIgnore(ctx context.Context, name, issueID, id st
 		}
 		prev.Issue = rec
 		if e := s.atomicWrite(path, prev); e != nil {
-			return p.Issue{}, e
+			// The recovered identity is known even though the receipt write
+			// failed; it must not be discarded.
+			return rec, e
 		}
 	}
 	if prev.Issue.ID != issueID {
@@ -269,7 +288,9 @@ func (s *Server) RemoveTemporaryIgnore(ctx context.Context, name, issueID, id st
 	}
 	current, e := h.Get(ctx, issueID)
 	if e != nil {
-		return p.Issue{}, fmt.Errorf("the issue's current labels could not be read; the label was left unchanged: %w", e)
+		// The issue identity is already bound to this request; it must
+		// travel with the error instead of being lost on a failed read.
+		return prev.Issue, fmt.Errorf("the issue's current labels could not be read; the label was left unchanged: %w", e)
 	}
 	if !hasTemporaryIgnore(current) {
 		// Facts already establish absence. Record the confirmed state so
@@ -340,11 +361,15 @@ func (s *Server) RemoveTemporaryIgnore(ctx context.Context, name, issueID, id st
 		if re == nil && !hasTemporaryIgnore(now) {
 			prev.RemovePending, prev.IgnoreRemoved, prev.Issue = false, true, now
 			if rm := s.atomicWrite(path, prev); rm != nil {
-				return p.Issue{}, rm
+				// The confirmed removal must not be lost to a receipt write
+				// failure: the freshest verified result travels with it.
+				return now, rm
 			}
 			return now, nil
 		}
-		return p.Issue{}, fmt.Errorf("%s (%w)", detail, e)
+		// The reconciliation read failed too: the pre-call read already
+		// confirmed the issue identity, so it travels with the error.
+		return current, fmt.Errorf("%s (%w)", detail, e)
 	}
 	// Fresh readback decides: only a confirmed absence counts as removed.
 	if now, re := h.Get(ctx, issueID); re == nil {
@@ -353,13 +378,15 @@ func (s *Server) RemoveTemporaryIgnore(ctx context.Context, name, issueID, id st
 	if !hasTemporaryIgnore(current) {
 		prev.RemovePending, prev.IgnoreRemoved, prev.Issue = false, true, current
 		if rm := s.atomicWrite(path, prev); rm != nil {
-			return p.Issue{}, rm
+			// The confirmed removal must not be lost to a receipt write
+			// failure: the freshest verified result travels with it.
+			return current, rm
 		}
 		return current, nil
 	}
 	prev.Issue = current
 	if rm := s.atomicWrite(path, prev); rm != nil {
-		return p.Issue{}, rm
+		return current, rm
 	}
 	return current, fmt.Errorf("readback still shows %s; the removal did not take effect and the issue remains protected — report the actual state, do not proceed as if it were removed", p.TemporaryIgnoreLabel)
 }
