@@ -143,30 +143,72 @@ func TestFSQuoteRecordUserAndReply(t *testing.T) {
 	}
 }
 
-// End to end through the webhook: a quoted message in the same group topic
-// reaches the discussion as an author-named annotation; the ref ledger holds
-// the accepted message and the provider-confirmed reply.
+// End to end through the webhook with the discussion channel enabled: the
+// actual /discuss request — not a local re-resolution — carries B's explicit
+// quote annotation and B's plain follow-up context, the ledger holds the
+// accepted message and the provider-confirmed reply, and another topic in
+// the same group sees none of it.
 func TestFSQuoteWebhookEndToEnd(t *testing.T) {
+	cap := &captureStub{}
 	ft := newFeishuTest(t, `目标分支？`, nil)
+	ft.eng.cfg.FeishuDiscussion = true
+	ft.eng.cfg.discussFn = cap.discuss
+	// Long senders prove the entry never leaks a raw open_id in annotations;
+	// the fixture allowlist includes ou_aaaa1234 / ou_bbbb5678 / ou_c.
+	const oidA = `{"open_id":"ou_aaaa1234"}`
+	const oidB = `{"open_id":"ou_bbbb5678"}`
+	lastUserText := func() string {
+		t.Helper()
+		cap.mu.Lock()
+		defer cap.mu.Unlock()
+		q := cap.reqs[len(cap.reqs)-1]
+		for i := len(q.Messages) - 1; i >= 0; i-- {
+			if q.Messages[i].Role == "user" {
+				return q.Messages[i].Text
+			}
+		}
+		return ""
+	}
 	// Speaker A opens the topic.
-	body := fsMsgBody("evt-1", "om_a", "", "oc_g", "group", "user", fsOIDA, "需求A：修复登录超时")
+	body := fsMsgBody("evt-1", "om_a", "", "oc_g", "group", "user", oidA, "需求A：修复登录超时")
 	if res, _ := ft.postEvent(body); res != 200 {
 		t.Fatalf("first event: %d", res)
 	}
 	_ = ft.feishu.waitReply(t)
-	// Speaker B continues the same topic quoting A's message.
-	b := fsMsgBodyParent("evt-2", "om_b", "om_a", "om_a", "oc_g", "group", fsOIDB, "我补充：也出现在移动端")
+	if got := lastUserText(); !strings.Contains(got, "修复登录超时") || strings.Contains(got, "引用") || strings.Contains(got, "接话上下文") {
+		t.Fatalf("opening request must carry the sender's words alone: %q", got)
+	}
+	// Speaker B continues the same topic quoting A's message; the explicit
+	// quote annotation reaches the discussion entry.
+	b := fsMsgBodyParent("evt-2", "om_b", "om_a", "om_a", "oc_g", "group", oidB, "我补充：也出现在移动端")
 	if res, _ := ft.postEvent(b); res != 200 {
 		t.Fatalf("second event: %d", res)
 	}
 	_ = ft.feishu.waitReply(t)
+	got := lastUserText()
+	if !strings.Contains(got, "同话题成员（ID 尾号") || !strings.Contains(got, "修复登录超时") || !strings.Contains(got, "移动端") {
+		t.Fatalf("explicit quote must reach the discussion request: %q", got)
+	}
+	if !strings.Contains(got, "尾号 1234") || strings.Contains(got, "aaaa") || strings.Contains(got, "ou_") {
+		t.Fatalf("annotation must label the sender by tail only, never the raw open_id: %q", got)
+	}
+	// B plainly continues the same topic (no parent_id); the bounded
+	// follow-up context reaches the discussion entry.
+	b2 := fsMsgBody("evt-3", "om_b2", "om_a", "oc_g", "group", "user", fsOIDB, "移动端也有第二处")
+	if res, _ := ft.postEvent(b2); res != 200 {
+		t.Fatalf("follow-up event: %d", res)
+	}
+	_ = ft.feishu.waitReply(t)
+	if got := lastUserText(); !strings.Contains(got, "接话上下文") || !strings.Contains(got, "尾号 5678") || !strings.Contains(got, "也出现在移动端") || !strings.Contains(got, "第二处") {
+		t.Fatalf("plain follow-up must carry the recent context in the request: %q", got)
+	}
 	// Both accepted messages and the reply are quotable refs.
 	ft.eng.mu.Lock()
 	refs := append([]fsRef(nil), ft.eng.st.st.Refs...)
 	ft.eng.mu.Unlock()
 	var sawA, sawReply bool
 	for _, ref := range refs {
-		if ref.MsgID == "om_a" && ref.Kind == fsRefUser && ref.Author == "ou_a" {
+		if ref.MsgID == "om_a" && ref.Kind == fsRefUser && ref.Author == "ou_aaaa1234" {
 			sawA = true
 		}
 		if ref.MsgID == "om_reply" && ref.Kind == fsRefAssistant {
@@ -176,19 +218,24 @@ func TestFSQuoteWebhookEndToEnd(t *testing.T) {
 	if !sawA || !sawReply {
 		t.Fatalf("ledger must hold user and assistant refs: %+v", refs)
 	}
-	// B's quote of A's message resolves inside the shared scope.
-	bjob := fsRefGroupJob("cli_x", "demo", "oc_g", "om_a", "ou_b", "om_b")
-	bjob.ParentID = "om_a"
-	if got := ft.quoteOf(bjob); !strings.Contains(got, "同话题成员（ID 尾号") || !strings.Contains(got, "需求A") {
-		t.Fatalf("B quote context: %q", got)
+	// Another topic in the same group: the request carries only its own
+	// words — no quote context, no other topic's text, no attachments.
+	if res, _ := ft.postEvent(fsMsgBody("evt-4", "om_c", "", "oc_g", "group", "user", `{"open_id":"ou_c"}`, "话题三：换个新需求")); res != 200 {
+		t.Fatalf("other-topic event: %d", res)
 	}
-}
-
-// quoteOf is a test helper resolving the quote context on the fixture hub.
-func (ft *feishuTest) quoteOf(job fsJob) string {
-	ft.t.Helper()
-	hub := &feishuHub{eng: ft.eng, cfg: ft.eng.cfg.Feishu, secrets: []string{ft.eng.cfg.Feishu.AppSecret, ft.eng.cfg.Feishu.VerificationToken}}
-	return hub.quoteContext(job)
+	_ = ft.feishu.waitReply(t)
+	cap.mu.Lock()
+	q := cap.reqs[len(cap.reqs)-1]
+	cap.mu.Unlock()
+	got = lastUserText()
+	if !strings.Contains(got, "新需求") || strings.Contains(got, "登录超时") || strings.Contains(got, "移动端") || strings.Contains(got, "接话上下文") {
+		t.Fatalf("other-topic request must stay isolated: %q", got)
+	}
+	for _, m := range q.Messages {
+		if len(m.Attachments) > 0 {
+			t.Fatalf("group request must carry no attachments: %+v", m.Attachments)
+		}
+	}
 }
 
 // An unprovable reference is rejected with a bounded cause and the round
@@ -379,5 +426,74 @@ func TestFSQuoteLegacyRouteKeepsOriginalTextOnly(t *testing.T) {
 	defer cap.mu.Unlock()
 	if len(cap.reqs) != 0 {
 		t.Fatal("legacy must not run intake rounds")
+	}
+}
+
+// Through the real webhook entry, a private chat that switches requirements
+// can still quote its own earlier message, a private attachment reaches the
+// sender's own discussion request only, and another group member's request
+// never carries private-chat text or private attachments.
+func TestFSQuoteP2PSwitchWebhookEntry(t *testing.T) {
+	cap := &captureStub{}
+	ft := newFeishuTest(t, `目标分支？`, nil)
+	ft.eng.cfg.FeishuDiscussion = true
+	ft.eng.cfg.discussFn = cap.discuss
+	lastUser := func() (string, []Attachment) {
+		t.Helper()
+		cap.mu.Lock()
+		defer cap.mu.Unlock()
+		q := cap.reqs[len(cap.reqs)-1]
+		for i := len(q.Messages) - 1; i >= 0; i-- {
+			if q.Messages[i].Role == "user" {
+				return q.Messages[i].Text, q.Messages[i].Attachments
+			}
+		}
+		return "", nil
+	}
+	assertNoPrivate := func(where string) {
+		t.Helper()
+		text, atts := lastUser()
+		if strings.Contains(text, "做导出") || strings.Contains(text, "私密需求") || strings.Contains(text, "你自己") {
+			t.Fatalf("%s must never carry private-chat text: %q", where, text)
+		}
+		if len(atts) > 0 {
+			t.Fatalf("%s must never carry private attachments: %+v", where, atts)
+		}
+	}
+	// The private chat opens with requirement A.
+	if res, _ := ft.postEvent(fsMsgBody("evt-p1", "om_p1", "", "oc_p", "p2p", "user", fsOIDA, "私密需求：做导出")); res != 200 {
+		t.Fatalf("p2p first event: %d", res)
+	}
+	_ = ft.feishu.waitReply(t)
+	if text, _ := lastUser(); !strings.Contains(text, "做导出") {
+		t.Fatalf("p2p request must carry the sender's words: %q", text)
+	}
+	// The same sender switches requirements and quotes the earlier message
+	// under a new root: the cross-root self quote reaches the entry.
+	if res, _ := ft.postEvent(fsMsgBodyParent("evt-p2", "om_p2", "om_p2", "om_p1", "oc_p", "p2p", fsOIDA, "改成导入，按之前的来")); res != 200 {
+		t.Fatalf("p2p switch event: %d", res)
+	}
+	_ = ft.feishu.waitReply(t)
+	if text, _ := lastUser(); !strings.Contains(text, "你自己") || !strings.Contains(text, "做导出") || !strings.Contains(text, "导入") {
+		t.Fatalf("cross-root self quote must reach the p2p request: %q", text)
+	}
+	// A private screenshot: it reaches only this sender's own request.
+	ft.feishu.addMedia("om_pimg", "ik_priv", "shot.png", "image/png", fsPNG)
+	if res, _ := ft.postEvent(fsMediaBody("evt-p3", "om_pimg", "om_p2", "oc_p", "p2p", "image", `{"image_key":"ik_priv"}`)); res != 200 {
+		t.Fatalf("p2p image event: %d", res)
+	}
+	_ = ft.feishu.waitReply(t)
+	if _, atts := lastUser(); len(atts) != 1 {
+		text, _ := lastUser()
+		t.Fatalf("private attachment must reach the sender's request: %q %+v", text, atts)
+	}
+	// Another member in a group chat: no private text, no private attachment.
+	if res, _ := ft.postEvent(fsMsgBody("evt-g1", "om_g1", "", "oc_g", "group", "user", fsOIDC, "群里的新需求")); res != 200 {
+		t.Fatalf("group event: %d", res)
+	}
+	_ = ft.feishu.waitReply(t)
+	assertNoPrivate("other member's group request")
+	if text, _ := lastUser(); !strings.Contains(text, "新需求") {
+		t.Fatalf("group request must carry its own words: %q", text)
 	}
 }
