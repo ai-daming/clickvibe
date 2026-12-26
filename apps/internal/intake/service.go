@@ -148,13 +148,18 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 		err = m.confirm(ctx, desk, q, items, &result)
 		return result, err
 	}
-	last := len(q.Messages) - 1
-	cur := q.Messages[last]
 	// Issue facts load on demand through cv_issues / cv_prepare_issue; a
 	// failing list read no longer ends the round. The access is fixed to
 	// the authenticated project and carries the round context.
 	actions := &chatActions{pending: q.Pending, authorized: q.Start, issues: newIssueAccess(ctx, q.Project, desk)}
-	prompt := buildDiscussPrompt(q.Project, q.Messages[:last], cur.Text, cur.Attachments) + actions.context()
+	// The current event is resolved explicitly (#949): a start round has no
+	// fresh user speech, so its last message — even the assistant's own
+	// suggestion — never renders as the user's current utterance. Long
+	// conversations recover the turns the window dropped from this
+	// conversation's own archive, on demand.
+	hist, cur, stale := resolveRoundMessages(q)
+	hist = recoverHistory(ctx, desk, q, hist)
+	prompt := buildDiscussPrompt(q.Project, hist, cur) + actions.context()
 	media := &materialTurn{inputs: map[string]Attachment{}, limit: dialog.WebMaterialBytes, readFile: func(a Attachment) ([]byte, error) { return desk.Material(ctx, a.ID) }, transcriber: m.transcriber}
 	media.observe = func(a Attachment, b []byte) {
 		if m.capture != nil {
@@ -172,7 +177,15 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 		}
 	}
 	open := func(ctx context.Context) (protocol.Source, error) { return desk.IntakeSource(ctx, q.Project) }
-	out, err := m.discuss(ctx, prompt, cur.Text, open, media, actions, emit)
+	// A trigger the window has already overtaken cannot authorize anything:
+	// with a newer user message on record, the triggering words are not the
+	// proposer's latest intent, so the natural-language authorization (and
+	// any draft/reuse request) runs without the stale text and is refused.
+	text := ""
+	if cur != nil && !stale {
+		text = cur.Text
+	}
+	out, err := m.discuss(ctx, prompt, text, open, media, actions, emit)
 	if err != nil {
 		return result, err
 	}

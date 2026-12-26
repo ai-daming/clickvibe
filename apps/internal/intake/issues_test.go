@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -107,6 +108,12 @@ type issueTestBackend struct {
 	itemCalls    map[string]int
 	creates      []issueTestCreate
 	nextID       int
+	// archive/records support: on-demand recovery reads (#949) served from
+	// a fixed oldest-first list, with optional failure injection and a
+	// call counter so tests can prove when no read happens.
+	records            []protocol.IntakeRecord
+	archiveRecordCalls int
+	failArchiveRecords bool
 }
 
 func newIssueTestBackend(t *testing.T, projects ...string) (*issueTestBackend, string) {
@@ -129,6 +136,26 @@ func newIssueTestBackend(t *testing.T, projects ...string) (*issueTestBackend, s
 	srv := httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(srv.Close)
 	return f, srv.URL
+}
+
+func (f *issueTestBackend) setRecords(records ...protocol.IntakeRecord) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.records = append([]protocol.IntakeRecord(nil), records...)
+}
+
+func (f *issueTestBackend) setFailArchiveRecords(v bool) {
+	f.mu.Lock()
+	f.failArchiveRecords = v
+	f.mu.Unlock()
+}
+
+// archiveReads returns how many archive/records reads this backend served;
+// a plain short-history round must make zero.
+func (f *issueTestBackend) archiveReads() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.archiveRecordCalls
 }
 
 func (f *issueTestBackend) setItems(project string, items ...protocol.Item) {
@@ -275,6 +302,31 @@ func (f *issueTestBackend) serve(w http.ResponseWriter, r *http.Request) {
 	case "archive":
 		_, _ = io.Copy(io.Discard, r.Body)
 		_, _ = io.WriteString(w, "{}")
+	case "archive/records":
+		f.mu.Lock()
+		f.archiveRecordCalls++
+		fail, all := f.failArchiveRecords, f.records
+		f.mu.Unlock()
+		if fail {
+			http.Error(w, "archive unavailable", http.StatusBadGateway)
+			return
+		}
+		kind := r.URL.Query().Get("kind")
+		var fromSeq int64
+		if v := r.URL.Query().Get("from_seq"); v != "" {
+			fromSeq, _ = strconv.ParseInt(v, 10, 64)
+		}
+		var out []protocol.IntakeRecord
+		for _, rec := range all {
+			if kind != "" && rec.Kind != kind {
+				continue
+			}
+			if fromSeq > 0 && rec.Seq < fromSeq {
+				continue
+			}
+			out = append(out, rec)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"records": out})
 	default:
 		http.Error(w, "not found", http.StatusNotFound)
 	}

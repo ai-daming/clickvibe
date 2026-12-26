@@ -36,6 +36,8 @@ func promptRole(r string) string {
 		return "Assistant"
 	case "lead":
 		return "Lead"
+	case "server", "system":
+		return "Server"
 	default:
 		return "User"
 	}
@@ -59,10 +61,10 @@ func writePromptMessage(b *strings.Builder, role string, m message) {
 	b.WriteString("\n")
 }
 
+// writePromptHistory renders every message it is given under its original
+// speaker role; the caller owns the recent window and any archive recovery
+// (#949), so this renderer no longer drops older turns on its own.
 func writePromptHistory(b *strings.Builder, hist []message) {
-	if len(hist) > 20 {
-		hist = hist[len(hist)-20:]
-	}
 	if len(hist) > 0 {
 		b.WriteString("## Recent Conversation\n\n")
 	}
@@ -72,16 +74,22 @@ func writePromptHistory(b *strings.Builder, hist []message) {
 	}
 }
 
-// buildDiscussPrompt 渲染普通讨论轮输入：指令、固定项目上下文、裁剪历史与
-// 当前消息。不携带工单契约或开放工单列表；工单事实按需经 cv_issues 查询，
-// 此前确认的约束与附件仍随历史保留。
-func buildDiscussPrompt(project string, hist []message, text string, atts []Attachment) string {
+// buildDiscussPrompt 渲染普通讨论轮输入：指令、固定项目上下文、历史与当前
+// 事件。不携带工单契约或开放工单列表；工单事实按需经 cv_issues 查询，此前
+// 确认的约束与附件仍随历史保留。cur 为 nil 表示本轮由「开始开发」操作触发：
+// 没有新的用户发言，历史按原发言角色渲染，末条消息即使是助手的建议也绝不
+// 被当作新增需求（#949）。
+func buildDiscussPrompt(project string, hist []message, cur *message) string {
 	var b strings.Builder
 	b.WriteString(modelInstructions)
 	b.WriteString("\n\n# Context\n\n## Project\n\n" + project + "\n\n")
 	writePromptHistory(&b, hist)
+	if cur == nil {
+		b.WriteString("## Current Operation\n\n提出人已点击「开始开发」。本轮没有新的用户发言：按上面的原始发言角色阅读历史，助手消息中的建议只是讨论内容，不是新增需求或授权依据。\n\n")
+		return b.String()
+	}
 	b.WriteString("## Current Message\n\n")
-	writePromptMessage(&b, "user", message{Text: text, Attachments: atts})
+	writePromptMessage(&b, cur.Role, *cur)
 	return b.String()
 }
 
