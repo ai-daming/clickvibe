@@ -554,8 +554,17 @@ func (e *Engine) createGuarded(ctx context.Context, c *conversation, q dialog.Re
 		return protocol.Issue{}, unavailable
 	}
 	previous := c.Pending
+	prevCard := c.PendingStartCard
 	e.putDraftLocked(c, d)
 	c.Pending = &d
+	// The journalled request keeps its clicked「开始开发」card attribution
+	// (#954): the first journalled request for this conversation owns the
+	// card, so a resume of the SAME request re-claims the original card at
+	// bind time — even across a restart — while a card-less journal (Web or
+	// legacy) keeps the empty value. Cleared together with Pending.
+	if c.PendingStartCard == "" {
+		c.PendingStartCard = c.progressStartPend
+	}
 	if previous == nil || previous.RequestID != key {
 		e.enqueueDecisionFactLocked(c, "create:"+key+":request", protocol.IntakeDecision{
 			Action: "create", Actor: c.User, DraftVersion: d.Version,
@@ -564,6 +573,7 @@ func (e *Engine) createGuarded(ctx context.Context, c *conversation, q dialog.Re
 	}
 	if err := e.saveLocked(); err != nil {
 		c.Pending = previous
+		c.PendingStartCard = prevCard
 		return protocol.Issue{}, failStatus(503, "建单", "请求记录保存失败，尚未提交")
 	}
 	e.mu.Unlock()
@@ -602,7 +612,11 @@ func (e *Engine) createGuarded(ctx context.Context, c *conversation, q dialog.Re
 	// still patches the clicked card) but leaves nothing durable, so a
 	// restart falls back to the existing first-send path and the round
 	// reports the known created issue with the persist failure.
-	pend := c.progressStartPend
+	pend := c.PendingStartCard
+	if pend == "" {
+		pend = c.progressStartPend
+	}
+	c.PendingStartCard = ""
 	c.progressStartPend = ""
 	e.claimStartProgressLocked(c, issue.ID, pend)
 	e.enqueueDecisionFactLocked(c, "create:"+key+":result", protocol.IntakeDecision{

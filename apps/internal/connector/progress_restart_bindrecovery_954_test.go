@@ -39,9 +39,12 @@ func newCardHubShared(t *testing.T, fake *cardFake, desk *mockDesk, dir, baseURL
 //     on the original request: the resume reconciles by the same request key
 //     (two requests, one actual issue creation downstream), never a fresh
 //     create round,
-//  4. never send a second progress card: the claim was lost with the failed
-//     persist, so the restarted process's first progress POST is the only
-//     progress card of the whole scenario.
+//  4. never send a second progress card: the durable Pending journal keeps
+//     the ORIGINAL clicked card's attribution, so when the resume reconciles
+//     the same request the restarted process re-claims the original start
+//     card — progress PATCHes it and the whole scenario POSTs zero extra
+//     cards, exactly what the start card's own promise (进度将继续更新在本卡片)
+//     and the issue's F1 requirement (恢复不另发卡) demand.
 func TestRestartAfterBindSaveFailureReconcilesOriginalRequest954(t *testing.T) {
 	dir := t.TempDir()
 	fake := newCardFake()
@@ -109,6 +112,20 @@ func TestRestartAfterBindSaveFailureReconcilesOriginalRequest954(t *testing.T) {
 	if devRound == "" {
 		t.Fatal("the round token must stay persisted so a retry entry stays authorized")
 	}
+	// The journal must also keep the ORIGINAL clicked card's attribution, so
+	// the resumed round can re-claim the original start card for progress
+	// instead of POSTing a fresh card (#954 F1: 恢复不另发卡).
+	h2.eng.mu.Lock()
+	journalledCard := ""
+	for _, c := range h2.eng.st.st.Convs {
+		if c.Root == "om_root1" && c.Project == "demo" {
+			journalledCard = c.PendingStartCard
+		}
+	}
+	h2.eng.mu.Unlock()
+	if journalledCard != p.msgID {
+		t.Fatalf("the durable journal must keep the original start card %q, got %q", p.msgID, journalledCard)
+	}
 
 	// The platform redelivers the consumed old card's callback: the
 	// message-id dedup must reject it without re-executing anything.
@@ -154,28 +171,25 @@ func TestRestartAfterBindSaveFailureReconcilesOriginalRequest954(t *testing.T) {
 	}
 	fake.assertNoCard(t)
 
-	// No second progress card: the claim was lost with the failed persist,
-	// so the restarted process's first progress POST is the only progress
-	// card of the whole scenario (the start card of step one was a
-	// discussion card, already consumed above).
+	// The start card of step one promised 工单已创建且进度将继续更新在本卡片.
+	// The recovery now honours that promise across the restart: the resumed
+	// round re-claims the ORIGINAL clicked card, so progress PATCHes it and
+	// zero extra cards are POSTed — the recovery never sends a second card.
 	h2.onProgress("demo", "demo-1", protocol.ProgressSummary{Stage: "编码中"}, true)
-	pr := waitChan(t, fake.cards)
-	if !strings.Contains(pr.cardRaw, "开发进展") || !strings.Contains(pr.cardRaw, "编码中") {
-		t.Fatalf("the restarted progress must POST the one progress card: %+v", pr)
-	}
-	if pr.msgID == p.msgID {
-		t.Fatal("the first progress send must be a fresh message, not a fake PATCH of the old card")
+	pr := waitChan(t, fake.patches)
+	if pr.root != p.msgID || !strings.Contains(pr.cardRaw, "开发进展") || !strings.Contains(pr.cardRaw, "编码中") {
+		t.Fatalf("the restarted progress must PATCH the original clicked card: %+v (want %q)", pr, p.msgID)
 	}
 	fake.assertNoCard(t)
-	// The next tick keeps patching that one card — still exactly one card.
+	// The next tick keeps patching that same original card — still zero POSTs.
 	h2.onProgress("demo", "demo-1", protocol.ProgressSummary{Stage: "审查中"}, true)
 	again := waitChan(t, fake.patches)
-	if again.root != pr.msgID || !strings.Contains(again.cardRaw, "审查中") {
-		t.Fatalf("later ticks must keep the same single progress card: %+v", again)
+	if again.root != p.msgID || !strings.Contains(again.cardRaw, "审查中") {
+		t.Fatalf("later ticks must keep the original start card: %+v", again)
 	}
 	select {
 	case extra := <-fake.cards:
-		t.Fatalf("never a second progress card: %+v", extra)
+		t.Fatalf("never a second progress card — the whole scenario must POST zero extra cards: %+v", extra)
 	case <-time.After(150 * time.Millisecond):
 	}
 }

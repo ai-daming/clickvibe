@@ -107,35 +107,57 @@ func (h *feishuHub) settleProgressHold(convID, issue string) {
 	}
 }
 
-// compensateStartOvertook restores the progress display when the hold wait
+// compensateStartOvertook restores the progress display when a hold wait
 // budget expired while the start display patch was still in flight: in that
-// window onProgress already PATCHed the claimed card, and the late start
-// display can land on the provider after that newer progress — the one case
-// where the stale start result could remain the card's final content. The
-// compensation re-applies the newest known progress summary onto the same
-// claimed card after the start display settled, so the card converges on
-// the progress display; it is one bounded patch of the existing message,
-// never a second POST and never a re-run of the start action. If the
-// in-flight progress PATCH carried a newer summary, its own write or the
-// next tick keeps converging on the newest content; the provider-side
-// ordering between concurrent writes stays undetermined, as documented at
-// the hold wait. No compensation without a recorded progress display.
+// window onProgress already PATCHed (or is PATCHing) the claimed card, and
+// the late start display can land on the provider after that newer progress.
+// The compensation re-applies the NEWEST progress render dispatched to the
+// claimed card (dispSeq/dispSummary, recorded by the normal progress chain
+// at every render decision) — never an expiry-time snapshot. It first waits
+// — bounded by fsNoticeTimeout — for every in-flight render to settle, so
+// the re-applied content is provably the newest locally known progress and
+// can never regress a newer stage that already went out. It is one bounded
+// patch of the existing message, never a second POST and never a re-run of
+// the start action.
+//
+// Local guarantees (#954): no second POST ever; the start callback
+// dispatches its display PATCH at most once (a not-yet-dispatched display
+// yields outright, startDisplayYields); and among locally known writes the
+// stale start display never remains the final content — after every
+// dispatched render has settled, the compensation always carries the newest
+// one, and later ticks keep converging on the newest content. NOT
+// guaranteed: the provider-side arrival order between two writes dispatched
+// concurrently stays undetermined (each write's own outcome — confirmed,
+// failed or unknown — is reported via the audit attempt; a failed or unknown
+// start display falls back to the topic notice); if renders keep arriving
+// without pause the bounded wait expires and a still-newer tick converges
+// the card afterwards.
 func (h *feishuHub) compensateStartOvertook(convID, issue string) {
-	h.eng.mu.Lock()
-	c := h.eng.st.st.Convs[convID]
-	if c == nil {
-		h.eng.mu.Unlock()
-		return
-	}
-	cardID, root, project := c.progressCardIDFor(issue), c.Root, c.Project
-	pt := c.progressAttemptFor(issue)
-	if pt.startOvertook {
-		s := copyProgress(pt.overtookSummary)
-		if s.Stage == "" {
-			s = copyProgress(pt.last)
+	deadline := time.Now().Add(fsNoticeTimeout)
+	for {
+		h.eng.mu.Lock()
+		c := h.eng.st.st.Convs[convID]
+		if c == nil {
+			h.eng.mu.Unlock()
+			return
+		}
+		cardID, root, project := c.progressCardIDFor(issue), c.Root, c.Project
+		pt := c.progressAttemptFor(issue)
+		if !pt.startOvertook {
+			h.eng.mu.Unlock()
+			return
+		}
+		if pt.inflight > 0 && time.Now().Before(deadline) {
+			// A dispatched render has not settled yet; give it its own bounded
+			// budget so the re-applied snapshot below provably includes its
+			// outcome (a newer stage must never be regressed by this patch).
+			h.eng.mu.Unlock()
+			time.Sleep(2 * time.Millisecond)
+			continue
 		}
 		pt.startOvertook = false
-		pt.overtookSummary = protocol.ProgressSummary{}
+		s := copyProgress(pt.dispSummary)
+		pt.dispSummary = protocol.ProgressSummary{}
 		if s.Stage == "" || cardID == "" || cardID == fsProgressSentinel || project == "" {
 			h.eng.mu.Unlock()
 			return
@@ -144,7 +166,31 @@ func (h *feishuHub) compensateStartOvertook(convID, issue string) {
 		h.patchProgressCompensation(convID, issue, cardID, root, project, s)
 		return
 	}
-	h.eng.mu.Unlock()
+}
+
+// startDisplayYields reports — and consumes — a decided yield: the hold wait
+// expired while the callback had NOT yet dispatched its own display patch,
+// so progress was already PATCHed (or is being PATCHed) onto the claimed
+// card. The not-yet-dispatched start display then yields outright: no
+// display write goes out at all, so the stale-start-display-over-progress
+// race cannot even arise in this interleaving, and no compensation write is
+// needed either — exactly one writer touches the card in this window. The
+// start result is reported by the caller's topic fallback notice instead of
+// overwriting the progress display (#954).
+func (h *feishuHub) startDisplayYields(convID, issue string) bool {
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	c := h.eng.st.st.Convs[convID]
+	if c == nil {
+		return false
+	}
+	pt := c.progressAttemptFor(issue)
+	if !pt.startOvertook {
+		return false
+	}
+	pt.startOvertook = false
+	pt.dispSummary = protocol.ProgressSummary{}
+	return true
 }
 
 // patchProgressCompensation performs the one bounded compensation PATCH of
@@ -214,6 +260,17 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 			h.logf("intake: feishu 进展卡片未持久化，首发取消: %s", errMessage(err, h.secrets))
 			return
 		}
+	} else {
+		// Record this render decision on the normal progress chain: the
+		// monotonic seq, the exact content about to be dispatched, and one
+		// in-flight marker. The settling start callback re-applies this
+		// newest dispatched content when its own late display overtook it
+		// (compensateStartOvertook), so a compensation can never regress a
+		// newer stage (#954).
+		pt.seq++
+		pt.dispSeq = pt.seq
+		pt.dispSummary = copyProgress(s)
+		pt.inflight++
 	}
 	h.eng.mu.Unlock()
 
@@ -242,18 +299,18 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 			timer.Stop()
 		case <-timer.C:
 			// The start display patch has not settled within budget. Mark the
-			// attempt so the settling start callback compensates: it re-applies
-			// the newest progress after its own display, so the stale start
-			// display never remains the card's final content. This PATCH may
-			// still race the start display at the provider — that remote order
-			// is not determined locally, and each outcome is reported as it
-			// lands; both writes target the same claimed card and later ticks
-			// keep converging on it.
+			// attempt so the settling start callback reacts: a display not yet
+			// dispatched yields to the progress render that is about to go
+			// out (startDisplayYields); a display already in flight is
+			// followed by a compensation that re-applies the newest dispatched
+			// progress (compensateStartOvertook). This PATCH may still race
+			// the start display at the provider — that remote order is not
+			// determined locally; both writes target the same claimed card and
+			// later ticks keep converging on the newest content.
 			h.eng.mu.Lock()
 			if c := h.eng.st.st.Convs[cid]; c != nil {
 				if pt := c.progressAttemptFor(issue); pt.hold == hold {
 					pt.startOvertook = true
-					pt.overtookSummary = copyProgress(s)
 				}
 			}
 			h.eng.mu.Unlock()
@@ -331,13 +388,19 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 // markProgress records one attempt's outcome on the conversation. progLast
 // drives the identical-summary skip and the throttle; progFailed suppresses
 // same-stage retries until the stage or the action flag changes. State is
-// per issue, so two issues' ticks in one topic stay independent.
+// per issue, so two issues' ticks in one topic stay independent. The
+// in-flight marker of the recorded render is released here, so the start
+// callback's compensation observes every dispatched render's outcome before
+// it re-applies (#954).
 func (h *feishuHub) markProgress(convID, issue string, s protocol.ProgressSummary, at time.Time, failed bool) {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
 	if c := h.eng.st.st.Convs[convID]; c != nil {
 		pt := c.progressAttemptFor(issue)
 		pt.last, pt.at, pt.failed = copyProgress(s), at, failed
+		if pt.inflight > 0 {
+			pt.inflight--
+		}
 	}
 }
 

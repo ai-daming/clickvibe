@@ -994,8 +994,17 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 			// never a claim that nothing was created (#954). The display patch
 			// settles first and the hold closes after it, the same order as the
 			// success path, so the start display can never land behind (and
-			// overwrite) an already settled progress PATCH; the compensation
-			// then restores the newest progress if the hold budget expired.
+			// overwrite) an already settled progress PATCH. If the hold budget
+			// expired while this display was still undelivered, the display
+			// yields to the progress render already on the card (below); a
+			// display already in flight is followed by the compensation, which
+			// re-applies the newest dispatched progress.
+			if h.startDisplayYields(id, turn.Item.Issue.ID) {
+				h.settleProgressHold(id, turn.Item.Issue.ID)
+				h.cardNotice(b.Root, eventID, "已建单 #"+turn.Item.Issue.ID+"，开工展示让位于进展卡片："+
+					clipRunes(errMessage(err, h.secrets), 200)+" 进度将继续更新在本卡片。")
+				return
+			}
 			h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开工展示未完成",
 				body:  errMessage(err, h.secrets) + " 工单已创建且进度将继续更新在本卡片；请到工单页面核对接下来的进展。",
 				color: "orange"})
@@ -1033,8 +1042,6 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 		f.Issue = turn.Item.Issue.ID
 		f.Outcome, f.Effect = auditAccepted, "action=start created #"+turn.Item.Issue.ID
 		h.audit(f)
-		outcome := h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开始开发",
-			body: clipRunes(turn.Reply, 600), color: "green"})
 		// The progress slot was already claimed for this clicked card when the
 		// issue was bound (Engine.StartDevelopment), so progress ticks PATCH
 		// this exact message even while this display patch is in flight or
@@ -1043,6 +1050,17 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 		// (#954). The confirmed patch alone re-binds the pre-issue ledger ref
 		// to the real issue — that attribution stays tied to the confirmed
 		// display, as before.
+		// If the hold budget expired while this display was still undelivered,
+		// the display yields to the progress render already on the card: the
+		// start result is reported by the topic notice instead of a display
+		// write that could land on top of newer progress (#954).
+		if h.startDisplayYields(id, turn.Item.Issue.ID) {
+			h.settleProgressHold(id, turn.Item.Issue.ID)
+			h.cardNotice(b.Root, eventID, "已建单 #"+turn.Item.Issue.ID+"，开始开发；开工展示让位于进展卡片，进度将继续更新在本卡片。")
+			return
+		}
+		outcome := h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开始开发",
+			body: clipRunes(turn.Reply, 600), color: "green"})
 		if outcome == auditConfirmed {
 			h.recordCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID, "start")
 		}

@@ -117,6 +117,20 @@ type conversation struct {
 	// card into the original topic. No unauthenticated callback selection
 	// writes it, and it is cleared on every round outcome.
 	progressStartPend string `json:"-"`
+	// PendingStartCard carries the clicked「开始开发」card's message id of the
+	// request journalled in Pending (#954). It is written in the same
+	// critical section and the same saveLocked that make Pending durable, so
+	// a create whose outcome stayed unknown — or whose binding persist later
+	// failed — keeps the original card attribution across a restart: when the
+	// resume reconciles the SAME request (createGuarded re-runs under the
+	// journalled key), the progress slot is re-claimed for the original
+	// clicked card and progress PATCHes it, never a second POST. It is
+	// cleared together with Pending (bind success, archive), so a Web-side or
+	// card-less journal keeps the empty value and degrades to the existing
+	// first-send path — older state files and non-card channels are
+	// unaffected. Recorded only from the round-token-verified staging above,
+	// so the authorization boundary is unchanged.
+	PendingStartCard string `json:"pending_start_card,omitempty"`
 	// ActionCardID is the Feishu message id of the newest pending
 	// human-action card (needs_input / paused / approval) delivered to this
 	// topic's /actions send. It is recorded only after the provider echoed
@@ -330,17 +344,31 @@ type fsProgressAttempt struct {
 	// own display patch has settled, so onProgress orders its PATCH of the
 	// claimed card after the start display (settleProgressHold).
 	hold chan struct{}
-	// startOvertook is runtime-only: the onProgress hold wait ran out of
-	// budget while the start display was still in flight, so this attempt
-	// already PATCHed progress onto the card. The settling start callback
-	// reads (and clears) it to compensate — re-applying the newest known
-	// progress after its own display — so the stale start display never
-	// remains the card's final content (compensateStartOvertook).
+	// seq, dispSeq and dispSummary are runtime-only: seq numbers every
+	// progress render decision monotonically; dispSeq/dispSummary snapshot
+	// the newest render DISPATCHED to the claimed card (recorded under the
+	// engine lock at the decision, before the network step). The settling
+	// start callback re-applies this newest dispatched content — never an
+	// expiry-time snapshot — so a compensation can never regress a newer
+	// stage that already went out (compensateStartOvertook).
+	seq, dispSeq int
+	dispSummary  protocol.ProgressSummary
+	// startOvertook is runtime-only: some onProgress hold wait ran out of
+	// budget while the start display was still in flight, so progress was
+	// already PATCHed (or is being PATCHed) onto the claimed card. The
+	// settling start callback reads (and clears) it: a display not yet
+	// dispatched yields to the progress render (startDisplayYields), and a
+	// display already in flight is followed by compensateStartOvertook.
 	startOvertook bool
-	// overtookSummary snapshots the summary the overtook progress was about
-	// to PATCH, captured at the timeout moment, so the compensation never
-	// depends on a markProgress that may not have landed yet.
-	overtookSummary protocol.ProgressSummary
+	// inflight counts progress renders dispatched but not yet settled
+	// (incremented at the dispatch decision, decremented by markProgress).
+	// The settling start callback's compensation waits — bounded by
+	// fsNoticeTimeout — for this to reach zero before re-applying, so its
+	// read of dispSeq/dispSummary happens after every dispatched render has
+	// recorded its outcome: the re-applied content is provably the newest
+	// locally known progress, never a stale stage racing a newer in-flight
+	// one (#954).
+	inflight int
 }
 
 // progressCardIDFor returns the issue's own progress card slot: the legacy

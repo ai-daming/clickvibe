@@ -385,3 +385,211 @@ func TestStartSaveFailureProgressOrdersAfterDisplay954(t *testing.T) {
 		t.Fatalf("exactly one issue must be created, got %d", created)
 	}
 }
+
+// TestStartDisplayYieldsToOvertookProgress954 pins the yield path: the hold
+// budget expires while the callback has NOT yet dispatched its start display
+// (the round is parked after the bind/claim), so progress is already PATCHed
+// onto the claimed card when the callback gets its turn. The not-yet-
+// dispatched start display must then yield outright — no display write goes
+// out at all, the start result is reported by the topic notice instead, and
+// no compensation write is needed: exactly one writer touches the card in
+// this interleaving (#954).
+func TestStartDisplayYieldsToOvertookProgress954(t *testing.T) {
+	old := fsProgressHoldWait
+	fsProgressHoldWait = 150 * time.Millisecond
+	defer func() { fsProgressHoldWait = old }()
+
+	fake := newCardFake()
+	h, desk := newCardHub(t, fake, t.TempDir())
+	h.eng.cfg.setModel(t, startReadyScript("范围已经清楚了。"))
+	p, b := startCardFor954(t, h, fake, "om_root1", "m1", "修复登录超时")
+	h.eng.cfg.setModel(t, startCreateScript(startDraftBody))
+
+	// Park the round after createGuarded bound the issue and claimed the
+	// slot: the callback has not reached its display patch yet.
+	gate := make(chan struct{})
+	gateClosed := false
+	closeGate := func() {
+		desk.mu.Lock()
+		desk.itemGate = nil
+		desk.mu.Unlock()
+		if !gateClosed {
+			gateClosed = true
+			close(gate)
+		}
+	}
+	defer closeGate()
+	desk.mu.Lock()
+	desk.itemGate = gate
+	desk.mu.Unlock()
+
+	if resp := h.handleCardAction(cardEvent(t, "ev-y2", "cli_card", "oc_g", p.msgID, "ou_a", bindMap(t, b), nil)); !wantToast(resp, "success", "已受理") {
+		t.Fatalf("proposer click must be accepted: %+v", resp)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		if slot := progressSlotOf(t, h, "om_root1", "demo-1"); slot == p.msgID {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slot never claimed: %q", progressSlotOf(t, h, "om_root1", "demo-1"))
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// The real progress entry fires inside the window: the hold budget
+	// expires and the progress PATCH goes out while no start display was
+	// ever dispatched.
+	progressDone := make(chan struct{})
+	go func() {
+		defer close(progressDone)
+		desk.emitProgress("demo", "demo-1", protocol.ProgressSummary{Stage: "编码中"}, true)
+	}()
+	pr := waitChan(t, fake.patches)
+	if pr.root != p.msgID || !strings.Contains(pr.cardRaw, "编码中") || !strings.Contains(pr.cardRaw, "开发进展") {
+		t.Fatalf("expired wait must PATCH progress onto the clicked card: %+v", pr)
+	}
+
+	// Release the round: the callback must let the start display yield — no
+	// display write, the start result is reported by the topic notice.
+	closeGate()
+	notice := waitChan(t, fake.replies)
+	if !strings.Contains(notice, "已建单 #demo-1") || !strings.Contains(notice, "让位于进展卡片") {
+		t.Fatalf("the yielded start result must be reported by the topic notice: %q", notice)
+	}
+	select {
+	case <-progressDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the delivered progress tick never finished")
+	}
+
+	// The hold is closed, so the next tick proceeds without waiting — and
+	// the FIFO patch stream proves no display patch (已建单) slipped in
+	// between: the very next PATCH is the new progress stage.
+	h.onProgress("demo", "demo-1", protocol.ProgressSummary{Stage: "审查中"}, true)
+	again := waitChan(t, fake.patches)
+	if again.root != p.msgID || !strings.Contains(again.cardRaw, "审查中") {
+		t.Fatalf("the next write must be the newer progress tick, not a late start display: %+v", again)
+	}
+	// No compensation patch and never a second card; exactly one create.
+	select {
+	case extra := <-fake.patches:
+		t.Fatalf("the yield path must not compensate — the card already shows the newest progress: %+v", extra)
+	case <-time.After(200 * time.Millisecond):
+	}
+	fake.assertNoCard(t)
+	desk.mu.Lock()
+	created := len(desk.created)
+	desk.mu.Unlock()
+	if created != 1 {
+		t.Fatalf("exactly one issue must be created, got %d", created)
+	}
+}
+
+// TestStartCompensationReplaysNewestProgress954 pins the compensation's
+// content: it must re-apply the NEWEST progress render dispatched to the
+// claimed card — never an expiry-time snapshot. The display PATCH is parked,
+// the hold budget expires (overtook marked by tick 编码中), and then the hold
+// is closed the way the settling callback closes it (settleProgressHold, the
+// very method the callback runs after its display returns), so a NEWER tick
+// (审查中) proceeds without its own expiry. Both renders are released and the
+// compensation must wait for the in-flight renders and replay 审查中 — an
+// expiry-time snapshot would replay the stale 编码中 over the newer stage.
+func TestStartCompensationReplaysNewestProgress954(t *testing.T) {
+	old := fsProgressHoldWait
+	fsProgressHoldWait = 150 * time.Millisecond
+	defer func() { fsProgressHoldWait = old }()
+
+	fake := newCardFake()
+	h, desk := newCardHub(t, fake, t.TempDir())
+	h.eng.cfg.setModel(t, startReadyScript("范围已经清楚了。"))
+	p, b := startCardFor954(t, h, fake, "om_root1", "m1", "修复登录超时")
+	h.eng.cfg.setModel(t, startCreateScript(startDraftBody))
+
+	h.eng.mu.Lock()
+	convID := ""
+	for _, c := range h.eng.st.st.Convs {
+		if c.Root == "om_root1" && c.Project == "demo" {
+			convID = c.ID
+		}
+	}
+	h.eng.mu.Unlock()
+
+	// Park every PATCH response: the start display, then both progress
+	// renders, go out but none settles yet.
+	fake.holdPatches()
+	if resp := h.handleCardAction(cardEvent(t, "ev-y3", "cli_card", "oc_g", p.msgID, "ou_a", bindMap(t, b), nil)); !wantToast(resp, "success", "已受理") {
+		t.Fatalf("proposer click must be accepted: %+v", resp)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		if slot := progressSlotOf(t, h, "om_root1", "demo-1"); slot == p.msgID {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("slot never claimed: %q", progressSlotOf(t, h, "om_root1", "demo-1"))
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	startPatch := waitChan(t, fake.patches)
+	if !strings.Contains(startPatch.cardRaw, "已建单 #demo-1") {
+		t.Fatalf("first PATCH must be the parked start display: %+v", startPatch)
+	}
+
+	// Tick 1 (编码中): its hold wait expires, the overtook is marked and the
+	// render is dispatched (parked). dispSeq/dispSummary now carry 编码中.
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		desk.emitProgress("demo", "demo-1", protocol.ProgressSummary{Stage: "编码中"}, true)
+	}()
+	pr1 := waitChan(t, fake.patches)
+	if !strings.Contains(pr1.cardRaw, "编码中") {
+		t.Fatalf("tick 1 must be dispatched onto the claimed card: %+v", pr1)
+	}
+
+	// Close the hold exactly as the settling callback does, so tick 2
+	// (审查中) proceeds WITHOUT its own expiry — its content is newer than
+	// anything any expiry-time snapshot could hold.
+	h.settleProgressHold(convID, "demo-1")
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done2)
+		desk.emitProgress("demo", "demo-1", protocol.ProgressSummary{Stage: "审查中"}, true)
+	}()
+	pr2 := waitChan(t, fake.patches)
+	if !strings.Contains(pr2.cardRaw, "审查中") {
+		t.Fatalf("tick 2 must proceed directly after the hold closed: %+v", pr2)
+	}
+
+	// Release everything: display, tick 1 and tick 2 settle, and the
+	// settling callback compensates. It must wait for the in-flight renders
+	// and replay the NEWEST dispatched stage 审查中 — never the stale 编码中.
+	fake.releasePatches()
+	comp := waitChan(t, fake.patches)
+	if comp.root != p.msgID || !strings.Contains(comp.cardRaw, "审查中") {
+		t.Fatalf("the compensation must replay the newest dispatched stage 审查中: %+v", comp)
+	}
+	if strings.Contains(comp.cardRaw, "已建单") {
+		t.Fatalf("the compensation must replay progress, not the start result: %+v", comp)
+	}
+	for _, done := range []chan struct{}{done1, done2} {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("a delivered progress tick never finished")
+		}
+	}
+	// The stale start display never remains the final content: the last
+	// write of the whole interleaving carries the newest progress stage.
+	select {
+	case extra := <-fake.patches:
+		t.Fatalf("one compensation write only: %+v", extra)
+	case <-time.After(200 * time.Millisecond):
+	}
+	fake.assertNoCard(t)
+	desk.mu.Lock()
+	created := len(desk.created)
+	desk.mu.Unlock()
+	if created != 1 {
+		t.Fatalf("exactly one issue must be created, got %d", created)
+	}
+}
