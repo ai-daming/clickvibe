@@ -460,6 +460,35 @@ function ProjectDesk({
     seq: startDetailRead(),
     order: ++snapshotReadSeq.current,
   }), [startDetailRead])
+  // The standalone ticket detail's own discussion read is the single
+  // approval readback: after an explicit note (or its read-only recheck)
+  // the same read result also updates the shared item facts behind the
+  // conversation view's approval card — no second discussion read.
+  const applyTicketDetailRead = useCallback((project: string, issue: string, item?: Item) => {
+    if (!item) return
+    applyDetail(project, issue, startProjectDetailRead(), item)
+  }, [applyDetail, startProjectDetailRead])
+  // The detail's discussion read-back handler stays identity-stable across
+  // parent re-renders: its own successful bodyDetail write and every polling
+  // tick re-render this component, and a rebuilt handler handed to
+  // TicketDetail would let a refresh that depends on it reset and re-read
+  // in a loop. The open ticket is read through a ref, so the handler still
+  // verifies each read-back against the ticket that is open right now.
+  const ticketDetailRef = useRef(ticketDetail)
+  ticketDetailRef.current = ticketDetail
+  const onTicketDetailDiscussionRead = useCallback(
+    (d: { item?: Item }) => {
+      const current = ticketDetailRef.current
+      if (!current) return
+      const { project, issue } = current
+      // A remount by key keeps another ticket's in-flight note/refresh
+      // from borrowing this detail's state; an out-of-scope read-back
+      // never answers this ticket's facts.
+      if (!d.item || d.item.project !== project || d.item.issue.id !== issue) return
+      applyTicketDetailRead(project, issue, d.item)
+    },
+    [applyTicketDetailRead],
+  )
   // Issue-side discussion of the bound conversation, keyed by conversation
   // and issue identity. The key makes stale data from a previously opened
   // conversation invisible during the in-flight discussion fetch: setConv(B)
@@ -1629,6 +1658,7 @@ function ProjectDesk({
           conversationId={ticketDetail.conversationId}
           onClose={() => setTicketDetail(null)}
           onAsk={askWithQuote}
+          onDiscussionRead={onTicketDetailDiscussionRead}
         />
       )}
     </>
