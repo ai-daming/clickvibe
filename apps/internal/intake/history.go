@@ -4,19 +4,22 @@ package intake
 // so the original agreements, corrections and code provenance of a long
 // conversation can fall out of it. Recovery reads them back, on demand,
 // from this conversation's own private archive through the existing
-// trusted callback channel (the same credential the round already holds).
-// The read never crosses conversations, never widens with an Issue
-// binding, and reaches records older than this round's ArchiveSeq because
-// the read is bounded per kind instead of per turn. Recovery only adds
-// background: nothing writes on recovered content alone, and a failed read
-// keeps the usable window and reports a bounded, redacted gap instead of
-// guessing.
+// trusted callback channel (the same credential the round already holds),
+// and checks archived repository tool evidence against the current project
+// snapshot. The read never crosses conversations, never widens with an
+// Issue binding, and reaches records older than this round's ArchiveSeq
+// because the read is bounded per kind instead of per turn. Recovery only
+// adds background: nothing writes on recovered content alone, an assistant
+// assertion archived as a message is not evidence, and a failed or partial
+// read keeps the usable data while reporting a bounded, redacted gap.
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
@@ -25,14 +28,17 @@ import (
 
 const (
 	// recentWindow is the number of immediately preceding messages always
-	// rendered from the request window — unchanged from the previous
-	// prompt behaviour.
+	// rendered from the request window.
 	recentWindow = 20
-	// recoverMaxMessages bounds how many older messages one round may
-	// recover; recovery enriches context, it never replaces the window.
+	// recoverMaxMessages bounds how many messages before the recent window
+	// one round may render (recovered older turns plus messages the request
+	// itself already carried just outside the window).
 	recoverMaxMessages = 60
-	// recoverMaxPages bounds the archive paging per recovery read so a
-	// huge conversation cannot stall the round.
+	// recoverEarlyQuota is the part of recoverMaxMessages reserved for the
+	// earliest archived agreement when the recovered span must be trimmed.
+	recoverEarlyQuota = 20
+	// recoverMaxPages bounds archive paging per recovery read so a huge
+	// conversation cannot stall the round.
 	recoverMaxPages = 5
 	// recoverPageSize asks for a bounded page; the Server caps it anyway.
 	recoverPageSize = 200
@@ -45,208 +51,327 @@ type archiveReader interface {
 	ArchiveRecords(ctx context.Context, kind string, fromSeq int64, limit int, after string) ([]protocol.IntakeRecord, error)
 }
 
+// roundResolution is the resolved current event of one round (#949).
+// Gap is non-empty when an explicit trigger is invalid or absent: such a
+// round fails closed with no model run, draft or write. Stale marks a
+// triggering message already overtaken by a newer user message; the newer
+// correction owns the conversation and the stale round must not produce a
+// stale draft or reply.
+type roundResolution struct {
+	Hist    []message
+	Current *message
+	Stale   bool
+	Gap     string
+}
+
 // resolveRoundMessages resolves the current event of a round (#949). An
-// explicit Trigger wins; a zero Trigger keeps the legacy inference so old
-// Connectors are unchanged. The returned current message is nil for a
-// start operation round: no message in the window is the user's current
-// speech then, even when the window ends with the assistant's own
-// suggestion. For a message round the triggering message is the one the
-// Connector identified and always included in the request window by
-// contract; when an older sender fails to include it, the fallback is the
-// last user message in the window — the newest user intent the request
-// actually carries — then the last message (the legacy shape, where the
-// window always ended with the user's words). Intake never refuses on an
-// out-of-window trigger ID; the Connector guarantees the trigger's
-// presence by keeping the window at least as long as the trigger's
-// position.
-//
-// stale reports whether the window already carries a newer user message
-// behind the triggering one: a queued or delayed trigger then no longer
-// represents the proposer's latest intent, so its own words must never
-// authorize a write (#949 — a newer accepted correction overrides it).
-func resolveRoundMessages(q dialog.Request) ([]message, *message, bool) {
+// explicit Trigger is authoritative and fails closed when its message
+// identity is missing, unknown in this request window, or does not name a
+// user message — it never falls back to another speaker or to a different
+// current user message for authorization. A zero Trigger keeps the legacy
+// inference for old Connectors: Start means an operation round (no current
+// message), otherwise the last user message is the current utterance.
+func resolveRoundMessages(q dialog.Request) roundResolution {
 	msgs := q.Messages
-	if q.Event() == dialog.TriggerStart {
-		return msgs, nil, false
-	}
-	idx := -1
-	if id := q.TriggerMessageID(); id != "" {
+	switch q.Trigger.Kind {
+	case "":
+		if q.Start {
+			return roundResolution{Hist: msgs}
+		}
+		// Legacy zero-Trigger requests predate role-bearing messages: an
+		// empty role in that compatibility path is the old implicit user
+		// utterance. Explicit triggers never get this allowance.
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].Role == "user" || msgs[i].Role == "" {
+				cur := msgs[i]
+				if cur.Role == "" {
+					cur.Role = "user"
+				}
+				return roundResolution{Hist: msgs[:i], Current: &cur}
+			}
+		}
+		return roundResolution{Gap: "本轮没有可识别的用户触发消息，未生成草稿或建单。"}
+	case dialog.TriggerStart:
+		if q.Trigger.MessageID != "" {
+			return roundResolution{Gap: "本轮开工事件的触发身份无效，未生成草稿或建单。"}
+		}
+		return roundResolution{Hist: msgs}
+	case dialog.TriggerMessage:
+		id := q.Trigger.MessageID
+		if id == "" {
+			return roundResolution{Gap: "本轮触发消息缺少身份标识，无法核对用户授权，未生成草稿或建单。"}
+		}
+		idx := -1
 		for i, m := range msgs {
 			if m.ID == id {
 				idx = i
 				break
 			}
 		}
-	}
-	if idx < 0 {
-		for i := len(msgs) - 1; i >= 0; i-- {
-			if msgs[i].Role == "user" {
-				idx = i
+		if idx < 0 {
+			return roundResolution{Gap: "本轮触发消息不在当前会话上下文中，无法核对用户授权，未生成草稿或建单。"}
+		}
+		if msgs[idx].Role != "user" {
+			return roundResolution{Gap: "本轮触发消息不是用户发言，不能作为授权依据，未生成草稿或建单。"}
+		}
+		stale := false
+		for _, m := range msgs[idx+1:] {
+			if m.Role == "user" {
+				stale = true
 				break
 			}
 		}
+		cur := msgs[idx]
+		return roundResolution{Hist: msgs[:idx], Current: &cur, Stale: stale}
+	default:
+		return roundResolution{Gap: "本轮触发事件类型无法识别，未生成草稿或建单。"}
 	}
-	if idx < 0 {
-		idx = len(msgs) - 1
-	}
-	stale := false
-	for _, m := range msgs[idx+1:] {
-		if m.Role == "user" {
-			stale = true
-			break
-		}
-	}
-	cur := msgs[idx]
-	return msgs[:idx], &cur, stale
 }
 
-// recoverHistory backfills the messages the recent window dropped, from
-// this conversation's own archive. It returns the history to render, with
-// any bounded, redacted gap or recovery note leading as a system entry; on
-// failure it keeps the usable window instead of guessing.
-func recoverHistory(ctx context.Context, reader archiveReader, q dialog.Request, hist []message) []message {
-	if reader == nil || len(hist) <= recentWindow {
-		return hist
+// recoveredContext is the bounded context recovered for one round: the
+// ordered history to render, honest non-blocking notes (intentional bounds,
+// version changes, recovery summaries), archived repository evidence with
+// its verification outcome, and blocking gaps that must keep a write at
+// zero when the usable inputs cannot establish the confirmed scope.
+type recoveredContext struct {
+	Hist     []message
+	Notes    []string
+	Evidence []evidenceItem
+	Blocking []string
+}
+
+// note lines are single-line, bounded and already redacted (archive
+// failure causes come only from the fixed Failure envelope or fixed
+// wording, never from raw transport text).
+func boundedNote(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' || r == 0 {
+			return ' '
+		}
+		return r
+	}, strings.TrimSpace(s))
+	if utf8.RuneCountInString(s) > 500 {
+		s = string([]rune(s)[:500]) + "…"
 	}
-	window, dropped := hist[len(hist)-recentWindow:], hist[:len(hist)-recentWindow]
+	return s
+}
+
+func failureReason(err error) string {
+	if err == nil {
+		return ""
+	}
+	var f *intakeapi.Failure
+	if errors.As(err, &f) && f.Reason != "" {
+		return redact(f.Reason, nil)
+	}
+	return "读取失败（原因未明）"
+}
+
+// recoverConversation backfills the messages the recent window did not
+// carry from this conversation's own archive, and recovers prior
+// repository tool evidence with its provenance checked against the current
+// project snapshot. On a partial or failed read it keeps everything
+// already usable and reports a bounded, redacted gap; the returned
+// Blocking list tells the round guard which gaps prevent a confident write.
+func recoverConversation(ctx context.Context, reader archiveReader, open func(context.Context) (protocol.Source, error), q dialog.Request, hist []message) recoveredContext {
+	out := recoveredContext{Hist: hist}
+	if reader == nil {
+		return out
+	}
+	// Recovery runs when the request itself carried more history than the
+	// recent window, or when the archive is available and the request
+	// window is full (the Connector keeps at most a bounded window, so a
+	// full window may have dropped earlier turns).
+	archiveAvailable := q.ArchiveToken != "" || q.IntakeScope != nil
+	if len(hist) < recentWindow || len(hist) == recentWindow && !archiveAvailable {
+		return out
+	}
+
+	windowStart := len(hist) - recentWindow
+	window := hist[windowStart:]
+	dropped := hist[:windowStart]
+	known := map[string]bool{}
 	oldest := int64(0)
-	inWindow := map[string]bool{}
-	for _, m := range window {
+	for _, m := range hist {
 		if m.ID != "" {
-			inWindow[m.ID] = true
+			known[m.ID] = true
 		}
 		if m.Seq > 0 && (oldest == 0 || m.Seq < oldest) {
 			oldest = m.Seq
 		}
 	}
-	recs, atts, err := readArchiveMessages(ctx, reader, oldest)
-	if err != nil {
-		return withNote(hist, recoveryGap(len(dropped), err))
+
+	var notes []string
+	var blocking []string
+	note := func(s string) {
+		if s = boundedNote(s); s != "" {
+			notes = append(notes, s)
+		}
 	}
-	var older []message
-	for _, rec := range recs {
-		if rec.Key == "" || inWindow[rec.Key] {
+	block := func(s string) {
+		if s = boundedNote(s); s != "" {
+			blocking = append(blocking, s)
+		}
+	}
+
+	// A shared page budget bounds all message paging for one recovery
+	// read; exhausting it is reported as a gap instead of silently
+	// stopping at an arbitrary page count.
+	pageBudget := recoverMaxPages
+
+	// 1) Early original agreement: the oldest archived messages, read from
+	// the beginning in one bounded page block. This keeps the original
+	// agreement even when the conversation is far longer than the paging
+	// budget would reach in a single forward scan.
+	var olderRecs []protocol.IntakeRecord
+	earlySeen := map[string]bool{}
+	earlyResp, _, earlyErr := readMessagePages(ctx, reader, 0, oldest, 1, &pageBudget)
+	if earlyErr != nil {
+		note("更早的归档消息回读失败：" + failureReason(earlyErr) + "；已保留可用内容，缺失部分按未知处理。")
+		block("归档回查失败：" + failureReason(earlyErr))
+	}
+	for _, rec := range earlyResp {
+		if rec.Message == nil || rec.Key == "" || known[rec.Key] || earlySeen[rec.Key] {
 			continue
 		}
-		if rec.Seq > 0 && oldest > 0 && rec.Seq >= oldest {
-			continue // already covered by the request window
+		if oldest > 0 && rec.Seq > 0 && rec.Seq >= oldest {
+			continue
 		}
+		earlySeen[rec.Key] = true
+		olderRecs = append(olderRecs, rec)
+		if len(olderRecs) >= recoverEarlyQuota {
+			break
+		}
+	}
+	// The first record of an oldest-first archive page proves whether any
+	// older message exists at all, avoiding pointless range probing on a
+	// conversation that has not dropped older messages.
+	hasOlder := len(earlyResp) > 0 && earlyResp[0].Seq > 0 && (oldest == 0 || earlyResp[0].Seq < oldest)
+
+	// 2) Recently archived corrections just outside the window: probe a
+	// bounded seq range below the oldest known message, adapting the range
+	// to the observed sequence step so both sparse and dense histories
+	// reach the window boundary within the paging budget.
+	if oldest > 0 && hasOlder {
+		recentRecs, recentNotes, recentBlocking := readRecentOlderMessages(ctx, reader, oldest, known, hist, &pageBudget)
+		notes = append(notes, recentNotes...)
+		blocking = append(blocking, recentBlocking...)
+		for _, rec := range recentRecs {
+			if rec.Key == "" || known[rec.Key] || earlySeen[rec.Key] {
+				continue
+			}
+			earlySeen[rec.Key] = true
+			olderRecs = append(olderRecs, rec)
+		}
+	} else if oldest == 0 && earlyErr == nil {
+		// Legacy records without client sequence numbers: read the shared
+		// page budget from the beginning and keep whatever is not already
+		// in the request history.
+		earlyRecs, complete, err := readAllMessagePages(ctx, reader, &pageBudget)
+		for _, rec := range earlyRecs {
+			if rec.Message == nil || rec.Key == "" || known[rec.Key] || earlySeen[rec.Key] {
+				continue
+			}
+			earlySeen[rec.Key] = true
+			olderRecs = append(olderRecs, rec)
+		}
+		if err != nil {
+			note("更早的归档消息回读失败：" + failureReason(err) + "；已保留可用内容，缺失部分按未知处理。")
+			block("归档回查失败：" + failureReason(err))
+		} else if !complete {
+			note("归档消息分页达到上限，窗口前的部分历史可能未回读；未回读部分按未知处理。")
+			block("归档回查不完整：分页达到上限")
+		}
+	}
+
+	// Collection and metadata for the archived older messages. Attachment
+	// metadata is best-effort enrichment; a failed metadata read keeps the
+	// archived keys (and derived material IDs where possible) and notes the
+	// gap without discarding usable messages.
+	sort.SliceStable(olderRecs, func(i, j int) bool {
+		if olderRecs[i].Seq != olderRecs[j].Seq {
+			return olderRecs[i].Seq < olderRecs[j].Seq
+		}
+		return olderRecs[i].Key < olderRecs[j].Key
+	})
+	neededAtts := map[string]bool{}
+	for _, rec := range olderRecs {
+		if rec.Message == nil {
+			continue
+		}
+		for _, key := range rec.Message.Attachments {
+			if key != "" {
+				neededAtts[key] = true
+			}
+		}
+	}
+	atts := map[string]Attachment{}
+	if len(neededAtts) > 0 {
+		got, err := readArchiveAttachments(ctx, reader, recoverMaxAttachmentPages)
+		for k, v := range got {
+			atts[k] = v
+		}
+		if err != nil {
+			note("归档附件元数据回读失败：" + failureReason(err) + "；已保留可用引用，材料明细按未知处理。")
+		}
+	}
+
+	var older []message
+	for _, rec := range olderRecs {
 		m, ok := archiveMessage(rec, atts)
 		if !ok {
 			continue
 		}
 		older = append(older, m)
 	}
-	if len(older) == 0 {
-		return withNote(hist, fmt.Sprintf("（历史窗口之前的 %d 条消息在归档中没有可读的原件记录；本轮仅使用近期窗口内可核实的内容，缺失部分按未知处理，不作为任何写入依据。）", len(dropped)))
+
+	// Keep both ends when the combined pre-window history exceeds the
+	// bound: the earliest original agreement and the most recent dropped
+	// turns/corrections, reporting the omitted middle honestly.
+	nonWindow := make([]message, 0, len(older)+len(dropped))
+	nonWindow = append(nonWindow, older...)
+	nonWindow = append(nonWindow, dropped...)
+	if allSequenced(nonWindow) {
+		sort.SliceStable(nonWindow, func(i, j int) bool { return nonWindow[i].Seq < nonWindow[j].Seq })
 	}
-	note := ""
-	if len(older) < len(dropped) {
-		note = fmt.Sprintf("（已回查 %d 条更早的归档消息，另有 %d 条未能回读，按未知处理。）", len(older), len(dropped)-len(older))
-	} else {
-		note = fmt.Sprintf("（已回查 %d 条近期窗口之外的归档消息，按原会话顺序排列。）", len(older))
+	nonWindow = dedupeMessages(nonWindow)
+	omitted := 0
+	if len(nonWindow) > recoverMaxMessages {
+		omitted = len(nonWindow) - recoverMaxMessages
+		early := recoverMaxMessages - (recoverMaxMessages - recoverEarlyQuota)
+		keepEarly := nonWindow[:early]
+		keepLate := nonWindow[len(nonWindow)-(recoverMaxMessages-early):]
+		nonWindow = append(append([]message(nil), keepEarly...), keepLate...)
+		note(fmt.Sprintf("（已省略历史中段 %d 条消息：保留最早 %d 条与最近 %d 条，其余未展开，不作为已核实依据。）", omitted, len(keepEarly), len(keepLate)))
 	}
-	return append(append([]message{{Role: "system", Text: note}}, older...), window...)
+	if len(older) > 0 {
+		note(fmt.Sprintf("（已回查 %d 条近期窗口之外的归档消息，按原会话顺序排列。）", len(older)))
+	}
+	histOut := make([]message, 0, len(nonWindow)+len(window))
+	histOut = append(histOut, nonWindow...)
+	histOut = append(histOut, window...)
+	out.Hist = histOut
+	out.Notes = notes
+	out.Blocking = blocking
+
+	// 3) Prior repository/tool evidence from archived model calls. Assistant
+	// assertions stored as messages are conversation text, never verified
+	// evidence; only real archived tool calls are recovered, and each is
+	// checked against the current project snapshot.
+	evidence, evNotes, evBlocking := recoverRepositoryEvidence(ctx, reader, open, q, out.Hist)
+	out.Evidence = evidence
+	out.Notes = append(out.Notes, evNotes...)
+	out.Blocking = append(out.Blocking, evBlocking...)
+	return out
 }
 
-// withNote prepends a bounded system note without mutating the caller's
-// message window backing array.
-func withNote(hist []message, note string) []message {
-	return append([]message{{Role: "system", Text: note}}, hist...)
-}
-
-// recoveryGap renders a bounded, already-redacted recovery failure. The
-// callback failure contract carries only the phase and a redacted reason;
-// anything else collapses to the phase-free fixed wording.
-func recoveryGap(dropped int, err error) string {
-	cause := "归档回读失败"
-	var f *intakeapi.Failure
-	if errors.As(err, &f) && f.Reason != "" {
-		cause = f.Reason
+func takePage(budget *int) bool {
+	if budget == nil {
+		return true
 	}
-	return fmt.Sprintf("（更早的 %d 条历史暂不可回查：%s。本轮仅使用近期窗口内可核实的内容，缺失部分按未知处理，不作为任何写入依据。）", dropped, cause)
-}
-
-// readArchiveMessages pages this conversation's archived message records
-// oldest-first until it passes the window boundary or hits its bounded
-// page budget. Attachment metadata is a best-effort enrichment; a failed
-// metadata read falls back to the record keys and keeps the recovery.
-func readArchiveMessages(ctx context.Context, reader archiveReader, before int64) ([]protocol.IntakeRecord, map[string]Attachment, error) {
-	var recs []protocol.IntakeRecord
-	after := ""
-	for page := 0; page < recoverMaxPages; page++ {
-		batch, err := reader.ArchiveRecords(ctx, protocol.IntakeKindMessage, 0, recoverPageSize, after)
-		if err != nil {
-			return nil, nil, err
-		}
-		recs = append(recs, batch...)
-		if len(batch) < recoverPageSize || batch[len(batch)-1].Seq >= before {
-			break
-		}
-		after = batch[len(batch)-1].Key
+	if *budget <= 0 {
+		return false
 	}
-	atts, err := readArchiveAttachments(ctx, reader)
-	if err != nil {
-		atts = nil
-	}
-	return recs, atts, nil
-}
-
-func readArchiveAttachments(ctx context.Context, reader archiveReader) (map[string]Attachment, error) {
-	recs, err := reader.ArchiveRecords(ctx, protocol.IntakeKindAttachment, 0, recoverPageSize, "")
-	if err != nil {
-		return nil, err
-	}
-	atts := map[string]Attachment{}
-	for _, rec := range recs {
-		if rec.Attachment == nil || rec.Key == "" {
-			continue
-		}
-		atts[rec.Key] = Attachment{ID: attachmentID(rec.Key), Name: rec.Attachment.Name, ContentType: rec.Attachment.ContentType, Size: int(rec.Attachment.Size)}
-	}
-	return atts, nil
-}
-
-// attachmentID maps an archived attachment record key back to the
-// conversation material ID the cv_material tool reads by.
-func attachmentID(key string) string {
-	if id, ok := strings.CutPrefix(key, "att-"); ok && id != "" {
-		return id
-	}
-	return ""
-}
-
-// archiveMessage converts one archived message record back into a prompt
-// message under its original speaker role, with attachments as references
-// the round's existing material access can resolve.
-func archiveMessage(rec protocol.IntakeRecord, atts map[string]Attachment) (message, bool) {
-	m := rec.Message
-	if m == nil {
-		return message{}, false
-	}
-	role := m.Sender
-	switch {
-	case m.Direction == "in":
-		role = "user"
-	case role == "" || role == "out":
-		role = "assistant"
-	}
-	var list []Attachment
-	for _, key := range m.Attachments {
-		if key == "" {
-			continue
-		}
-		if a, ok := atts[key]; ok && a.ID != "" {
-			list = append(list, a)
-			continue
-		}
-		if id := attachmentID(key); id != "" {
-			list = append(list, Attachment{ID: id, Name: id})
-			continue
-		}
-		// External reference or gap record: keep it as an honest reference,
-		// never as bytes the round does not actually have.
-		list = append(list, Attachment{Name: key, Ref: "archive://" + key})
-	}
-	return message{ID: rec.Key, Seq: rec.Seq, Role: role, Text: m.Text, Attachments: list}, true
+	*budget--
+	return true
 }

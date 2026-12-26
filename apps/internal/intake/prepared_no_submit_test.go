@@ -115,7 +115,7 @@ printf '%s' '` + falseCreationReply + `'`}, timeout: 10 * time.Second}
 		project:   "demo",
 		listItems: func(context.Context) ([]protocol.Item, error) { return nil, errors.New("issue list unavailable") },
 	}}
-	out, err := m.discuss(context.Background(), "prompt", "建单开始开发", nil, nil, actions, nil)
+	out, err := m.discuss(context.Background(), "prompt", "建单开始开发", nil, nil, actions, nil, nil)
 	if err != nil {
 		t.Fatalf("discuss: %v", err)
 	}
@@ -210,7 +210,7 @@ func TestPrepareThenFreeTextCreateStillWorks(t *testing.T) {
 func TestNoPrepareRoundUnaffected(t *testing.T) {
 	m := &modelRunner{argv: []string{"/bin/sh", "-c", `cat >/dev/null
 printf '%s' '先讨论缓存策略。'`}, timeout: 10 * time.Second}
-	out, err := m.discuss(context.Background(), "prompt", "看看缓存", nil, nil, &chatActions{}, nil)
+	out, err := m.discuss(context.Background(), "prompt", "看看缓存", nil, nil, &chatActions{}, nil, nil)
 	if err != nil {
 		t.Fatalf("discuss: %v", err)
 	}

@@ -17,7 +17,7 @@ import (
 func TestActionEventsFromRealToolCalls(t *testing.T) {
 	var got []dialog.Event
 	m := &modelRunner{argv: draftScript(testDraftJSON), timeout: 10 * time.Second}
-	if _, err := m.discuss(t.Context(), "prompt", "预览一下", nil, nil, &chatActions{}, func(ev dialog.Event) { got = append(got, ev) }); err != nil {
+	if _, err := m.discuss(t.Context(), "prompt", "预览一下", nil, nil, &chatActions{}, func(ev dialog.Event) { got = append(got, ev) }, nil); err != nil {
 		t.Fatalf("discuss: %v", err)
 	}
 	if len(got) != 1 || got[0].Seq != 1 || got[0].Phase != dialog.PhaseDraft || got[0].Summary != "整理草稿：修复登录超时" {
@@ -31,7 +31,7 @@ func TestActionEventsFromRealToolCalls(t *testing.T) {
 	m = &modelRunner{argv: []string{"/bin/sh", "-c", `cat >/dev/null
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_read","arguments":{"path":"internal/service.go"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 printf '%s' '看过了。'`}, timeout: 10 * time.Second}
-	if _, err := m.discuss(t.Context(), "prompt", "看看代码", open, nil, nil, func(ev dialog.Event) { got = append(got, ev) }); err != nil {
+	if _, err := m.discuss(t.Context(), "prompt", "看看代码", open, nil, nil, func(ev dialog.Event) { got = append(got, ev) }, nil); err != nil {
 		t.Fatalf("discuss: %v", err)
 	}
 	if len(got) != 1 || got[0].Phase != dialog.PhaseReadFile || got[0].Summary != "读取文件：internal/service.go" {
@@ -41,7 +41,7 @@ printf '%s' '看过了。'`}, timeout: 10 * time.Second}
 	// A plain conversational round (no tool call) emits nothing.
 	got = nil
 	m = &modelRunner{argv: []string{"/bin/sh", "-c", `cat >/dev/null; printf '%s' "好的，明白"`}, timeout: 10 * time.Second}
-	if _, err := m.discuss(t.Context(), "prompt", "好", nil, nil, nil, func(ev dialog.Event) { got = append(got, ev) }); err != nil {
+	if _, err := m.discuss(t.Context(), "prompt", "好", nil, nil, nil, func(ev dialog.Event) { got = append(got, ev) }, nil); err != nil {
 		t.Fatalf("discuss: %v", err)
 	}
 	if len(got) != 0 {
