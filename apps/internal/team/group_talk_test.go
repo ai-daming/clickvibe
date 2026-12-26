@@ -529,6 +529,20 @@ func TestGroupMentionWakesIdleReviewerForDiscussion(t *testing.T) {
 	if err := tm.deliverGroup(ctx, "w1", "rev, is the retry path safe?", []string{"rev"}); err != nil {
 		t.Fatal(err)
 	}
+	// The group @ wake runs its answer in the async goroutine; the script's
+	// redirect creates the prompt file before the content lands, so wait
+	// for the post text itself.
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		b, err := os.ReadFile(promptPath)
+		if err == nil && strings.Contains(string(b), "is the retry path safe?") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("reviewer discussion prompt never appeared")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	body, err := os.ReadFile(promptPath)
 	if err != nil {
 		t.Fatal(err)

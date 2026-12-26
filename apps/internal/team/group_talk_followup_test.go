@@ -324,6 +324,13 @@ func TestGroupMentionLeadWakePathAndGate(t *testing.T) {
 	if err := tm.deliverGroup(t.Context(), "rev", "review question for lead", []string{"lead"}); err != nil {
 		t.Fatal(err)
 	}
+	// The group @ wake is asynchronous: the Lead's discussion reply turn
+	// starts in its own cancelable goroutine. The script counts the turn
+	// before saving the prompt, so wait for the prompt content itself.
+	waitForTeam(t, "lead discussion prompt", func() bool {
+		b, err := os.ReadFile(filepath.Join(root, "lead.in-1.md"))
+		return err == nil && strings.Contains(string(b), "review question for lead")
+	})
 	if got := turns(); got != 1 {
 		t.Fatalf("reviewer @lead must wake an idle Lead for one discussion reply, got %d turns", got)
 	}
@@ -334,6 +341,11 @@ func TestGroupMentionLeadWakePathAndGate(t *testing.T) {
 	if !strings.Contains(body, "This turn is for discussion only") {
 		t.Fatalf("reviewer @lead must stay discussion-only:\n%s", body)
 	}
+	waitForTeam(t, "lead busy release", func() bool {
+		tm.mu.Lock()
+		defer tm.mu.Unlock()
+		return !tm.busy["lead"]
+	})
 	tm.mu.Lock()
 	busy := tm.busy["lead"]
 	tm.mu.Unlock()
@@ -354,28 +366,59 @@ func TestGroupMentionLeadWakePathAndGate(t *testing.T) {
 // A group @ from a reply round only enqueues (the private reply boundary):
 // it never starts a nested answer turn, while the same mention from a normal
 // turn still wakes the mentioned member precisely.
-func TestReplyGroupMentionEnqueuesWithoutNestedWake(t *testing.T) {
+// A reply-round group @ keeps the full group semantics: the post lands for
+// everyone, exactly one event and one delivered evidence record exist, and
+// the mentioned idle member still enters a pure discussion answer —
+// asynchronously, so it never nests inside the sender's held turn, never
+// re-enters the same session, and is not blocked by the sender's own slot.
+// A busy member is not woken again, and an illegal mention is refused even
+// in a reply round.
+func TestReplyGroupMentionWakesIdleMemberForDiscussion(t *testing.T) {
 	tm, sink := groupJournalTeam(t)
 	root := t.TempDir()
-	argv, turns, prompt := countingScript(t, root, "rev")
+	argv, turns, _ := countingScript(t, root, "rev")
 	rev := tm.members["rev"]
 	rev.argv, rev.wt = argv, root
 	tm.dir = root
 	tm.wctx = t.Context()
 	tm.models = p.Models{TimeoutSeconds: 30}
+	// The sender is in a reply round: its turn is busy and holds a slot.
+	tm.busy["w1"] = true
+	tm.active = 1
 	reply := newSession(t.Context(), tm, tm.members["w1"], true)
-	if _, err := reply.invoke("cv_talk", json.RawMessage(`{"to":"all","message":"reply ping","mentions":["rev"]}`)); err != nil {
+	out, err := reply.invoke("cv_talk", json.RawMessage(`{"to":"all","message":"reply ping","mentions":["rev"]}`))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got := turns(); got != 0 {
-		t.Fatalf("reply group @ must not start a nested answer turn, got %d", got)
+	if !strings.Contains(out, "Message sent") {
+		t.Fatalf("reply group @ must return to the sender, got %q", out)
 	}
+	// The mentioned idle reviewer enters one discussion-only answer turn,
+	// started outside the sender's tool call. The script counts the turn
+	// before saving the prompt, so wait for the prompt content itself.
+	waitForTeam(t, "reviewer discussion prompt", func() bool {
+		b, err := os.ReadFile(filepath.Join(root, "rev.in-1.md"))
+		return err == nil && strings.Contains(string(b), "reply ping")
+	})
+	body, err := os.ReadFile(filepath.Join(root, "rev.in-1.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "This turn is for discussion only") {
+		t.Fatalf("reviewer discussion prompt lost the discussion-only frame:\n%s", body)
+	}
+	waitForTeam(t, "reviewer busy release", func() bool {
+		tm.mu.Lock()
+		defer tm.mu.Unlock()
+		return !tm.busy["rev"]
+	})
 	tm.mu.Lock()
-	busy := tm.busy["rev"]
 	revInbox := len(tm.inbox["rev"])
 	tm.mu.Unlock()
-	if busy || revInbox != 1 {
-		t.Fatalf("reply group @ must enqueue only: busy=%v inbox=%d", busy, revInbox)
+	// The answer turn drains the mentioned member's inbox as direct input,
+	// so the prompt above is the delivery proof.
+	if revInbox > 1 {
+		t.Fatalf("reply group @ must enqueue the post once: inbox=%d", revInbox)
 	}
 	if n := countGroupMessageEvents(sink, "all", "rev"); n != 1 {
 		t.Fatalf("one group event expected from reply post, got %d", n)
@@ -384,22 +427,84 @@ func TestReplyGroupMentionEnqueuesWithoutNestedWake(t *testing.T) {
 		t.Fatalf("reply group post evidence wrong: %+v", outcomes)
 	}
 
-	normal := newSession(t.Context(), tm, tm.members["w2"], false)
-	if _, err := normal.invoke("cv_talk", json.RawMessage(`{"to":"all","message":"normal ping","mentions":["rev"]}`)); err != nil {
+	// A mentioned member already running is not woken again: the post stays
+	// queued for its next claim instead of nesting into its live turn.
+	tm.mu.Lock()
+	tm.busy["rev"] = true
+	tm.mu.Unlock()
+	if err := tm.deliverGroup(t.Context(), "w2", "second ping", []string{"rev"}); err != nil {
 		t.Fatal(err)
 	}
 	if got := turns(); got != 1 {
-		t.Fatalf("normal group @ must wake the reviewer once, got %d", got)
+		t.Fatalf("busy reviewer must not be woken again, got %d turns", got)
 	}
-	body := prompt(1)
-	if !strings.Contains(body, "This turn is for discussion only") || !strings.Contains(body, "normal ping") || !strings.Contains(body, "reply ping") {
-		t.Fatalf("reviewer discussion prompt missing queued posts:\n%s", body)
+
+	// A stopped mentioned target is refused in a reply round too, with no
+	// delivered record.
+	before := countGroupMessageEvents(sink, "all", "w2")
+	tm.members["w2"].stopped = true
+	reply2 := newSession(t.Context(), tm, tm.members["w1"], true)
+	if _, err := reply2.invoke("cv_talk", json.RawMessage(`{"to":"all","message":"x","mentions":["w2"]}`)); err == nil {
+		t.Fatal("reply round must refuse a stopped mention")
 	}
-	if n := countGroupMessageEvents(sink, "all", "rev"); n != 2 {
-		t.Fatalf("two group events expected, got %d", n)
+	if got := countGroupMessageEvents(sink, "all", "w2"); got != before {
+		t.Fatalf("refused reply mention recorded %d events", got-before)
 	}
-	if outcomes := messageEvidenceOutcomes(t, sink); outcomes["delivered"] != 2 || outcomes["undelivered"] != 0 {
-		t.Fatalf("two delivered group records expected: %+v", outcomes)
+}
+
+// An empty group post carrying an illegal mention is refused atomically:
+// the tool boundary refuses the empty message before any delivery or
+// evidence, and the delivery layer validates mentions even when the text is
+// empty, so no direct path can report an empty post as sent. A private
+// message keeps its boundary behavior.
+func TestGroupEmptyPostWithIllegalMentionsRefused(t *testing.T) {
+	tm, sink := groupJournalTeam(t)
+	root := t.TempDir()
+	tm.dir = root
+	tm.wctx = t.Context()
+	tm.members["w2"].stopped = true
+	s := newSession(t.Context(), tm, tm.members["w1"], false)
+	for _, args := range []string{
+		`{"to":"all","message":"","mentions":["ghost"]}`,
+		`{"to":"all","message":"","mentions":["all"]}`,
+		`{"to":"all","message":"","mentions":["w1"]}`,
+		`{"to":"all","message":"","mentions":["w2"]}`,
+	} {
+		if _, err := s.invoke("cv_talk", json.RawMessage(args)); err == nil {
+			t.Fatalf("empty group post with illegal mentions must be refused: %s", args)
+		}
+	}
+	// A boundary refusal writes neither events nor evidence records.
+	tm.mu.Lock()
+	queued := len(tm.inbox["rev"]) + len(tm.inbox["lead"]) + len(tm.groupLog)
+	tm.mu.Unlock()
+	if queued != 0 {
+		t.Fatalf("refused empty post queued something: inbox/history=%d", queued)
+	}
+	if n := countEventsMatching(sink, "message", "all", ""); n != 0 {
+		t.Fatalf("refused empty post recorded %d events", n)
+	}
+	if outcomes := messageEvidenceOutcomes(t, sink); len(outcomes) != 0 {
+		t.Fatalf("refused empty post must carry no evidence record: %+v", outcomes)
+	}
+	// The delivery layer itself refuses an empty post with illegal mentions
+	// before anything is queued or logged, and queues nothing when clean.
+	for _, mentions := range [][]string{{"ghost"}, {"all"}, {"w1"}, {"w2"}} {
+		if err := tm.deliverGroup(t.Context(), "w1", "", mentions); err == nil {
+			t.Fatalf("deliverGroup must refuse empty text with mentions %v", mentions)
+		}
+	}
+	if err := tm.deliverGroup(t.Context(), "w1", "", nil); err != nil {
+		t.Fatalf("empty mention-free group post must stay a no-op, got %v", err)
+	}
+	tm.mu.Lock()
+	queued = len(tm.inbox["rev"]) + len(tm.inbox["lead"]) + len(tm.groupLog)
+	tm.mu.Unlock()
+	if queued != 0 {
+		t.Fatalf("empty post must queue nothing, got %d", queued)
+	}
+	if n := countEventsMatching(sink, "message", "all", ""); n != 0 {
+		t.Fatalf("empty post recorded %d events", n)
 	}
 }
 
@@ -588,11 +693,18 @@ echo "$n" > "$d.n" || exit 21
 cat > "$d.in-$n.md"
 if [ "$n" = 1 ]; then
   curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_talk","arguments":{"to":"all","message":"formal reviewer asks lead","mentions":["lead"]}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
+  # The @lead discussion reply runs in its own async goroutine now: wait
+  # (bounded) for the Lead's answer turn to run its cv_talk before approving.
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -f %q ] && break
+    sleep 0.5
+  done
+  sleep 1
 else
   curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_approve","arguments":{"summary":"reviewed after lead answer"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 fi
 echo "Completed the tool request"
-`, filepath.Join(bin, "rev1.lines"))
+`, filepath.Join(bin, "rev1.lines"), filepath.Join(bin, "lead.lines.in-4.md"))
 	if err := os.WriteFile(revScript, []byte(sh), 0o755); err != nil {
 		t.Fatal(err)
 	}

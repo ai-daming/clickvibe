@@ -757,16 +757,12 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			op.To = "review"
 		}
 		if op.To == "all" {
-			// deliverGroup/postGroup validates mentions atomically before
-			// anything is queued, so a refused call records no delivered event
-			// anywhere. A reply round only enqueues, like private reply talk,
-			// so a reply group @ never starts a nested answer turn.
-			var err error
-			if s.reply {
-				err = t.postGroup(s.ctx, m.id, op.Message, op.Mentions, false)
-			} else {
-				err = t.deliverGroup(s.ctx, m.id, op.Message, op.Mentions)
-			}
+			// deliverGroup validates mentions atomically before anything is
+			// queued, so a refused call records no delivered event anywhere.
+			// A reply round delivers like any other round: the group @ wake
+			// always runs the answer in its own async goroutine, so it never
+			// nests inside this tool call or ping-pong synchronously.
+			err := t.deliverGroup(s.ctx, m.id, op.Message, op.Mentions)
 			if err != nil {
 				outcome, cause := "undelivered", oneLine(protocol.Diagnostic(err.Error()))
 				msgBody, _ := t.evidenceBody(op.Message)

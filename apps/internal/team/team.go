@@ -2041,14 +2041,18 @@ func (t *team) deliver(ctx context.Context, from, to, text string) (bool, error)
 	if err := t.queueMessage(ctx, from, to, text); err != nil {
 		return false, err
 	}
-	return t.wakeFor(ctx, from, to, true), nil
+	return t.wakeFor(ctx, from, to, true, false), nil
 }
 
 // wakeFor starts the idle-member answer for a message that has just landed
 // in `to`'s inbox. allowResume keeps the Lead's private reopen path; a
-// group @ passes false, so a mentioned member only ever discusses. The
-// return value reports a resumed worker checkout.
-func (t *team) wakeFor(ctx context.Context, from, to string, allowResume bool) bool {
+// group @ passes false, so a mentioned member only ever discusses.
+// forceAsync skips the synchronous discussion path: a group @ — also from a
+// reply round or an idle board visit — always runs its answer turn in the
+// cancelable goroutine, never nested inside the sender's own tool call and
+// never blocked by a worker slot the sender holds. The return value reports
+// a resumed worker checkout.
+func (t *team) wakeFor(ctx context.Context, from, to string, allowResume, forceAsync bool) bool {
 	t.mu.Lock()
 	m := t.members[to]
 	canWake, slot := false, false
@@ -2160,9 +2164,10 @@ func (t *team) wakeFor(ctx context.Context, from, to string, allowResume bool) b
 			t.logf(work, m.id, m.role, "failure", "", oneLine("answer turn: "+err.Error()))
 		}
 	}
-	// Only discussion replies are synchronous. A resumed worker can need
-	// another tool call from the same Lead session to finish.
-	if !resume {
+	// Only private discussion replies are synchronous. A resumed worker can
+	// need another tool call from the same Lead session to finish; a group
+	// @ (forceAsync) never runs inside the sender's turn.
+	if !resume && !forceAsync {
 		if !slot || t.sem == nil {
 			answered()
 			return false

@@ -99,20 +99,11 @@ func (t *team) initGroupHistoryForNewcomerLocked(m *member) {
 // decision gate. Validation is atomic under the team mutex: duplicates are
 // folded in order; "all", the sender itself, an unknown or stopped id, or a
 // reserved-but-absent id refuses the whole call before anything is queued,
-// logged or evidenced. A plain group post never pings a live session,
-// interrupts a busy member or starts an idle discussion.
+// logged or evidenced — even when the message text is empty, so an empty
+// post carrying illegal mentions never reads back as sent. A plain group
+// post never pings a live session, interrupts a busy member or starts an
+// idle discussion.
 func (t *team) deliverGroup(ctx context.Context, from, text string, mentions []string) error {
-	return t.postGroup(ctx, from, text, mentions, true)
-}
-
-// postGroup is deliverGroup with wake control. A reply round passes wake
-// false: like its private cv_talk path it only enqueues the post and its
-// single delivery record, so a discussion answer that is @-mentioned cannot
-// synchronously start another answer turn and nest or ping-pong deeply.
-func (t *team) postGroup(ctx context.Context, from, text string, mentions []string, wake bool) error {
-	if text == "" {
-		return nil
-	}
 	// Fold duplicate mentions before validation so one member is pinged and
 	// woken once, in the order given.
 	var unique []string
@@ -143,6 +134,11 @@ func (t *team) postGroup(ctx context.Context, from, text string, mentions []stri
 			t.mu.Unlock()
 			return fmt.Errorf("unknown teammate in mentions: %q", id)
 		}
+	}
+	if text == "" {
+		// Mentions validated atomically above; an empty post queues nothing.
+		t.mu.Unlock()
+		return nil
 	}
 	recipients := map[string]bool{}
 	add := func(id string) {
@@ -193,13 +189,13 @@ func (t *team) postGroup(ctx context.Context, from, text string, mentions []stri
 			default:
 			}
 		}
-		if !wake {
-			continue
-		}
 		// A Lead outside cv_wait keeps the existing decision gate: only a
 		// reviewer's message can start its idle discussion reply; a worker's
-		// @lead still waits for the Lead's next formal turn.
-		t.wakeFor(ctx, from, id, false)
+		// @lead still waits for the Lead's next formal turn. A group @ always
+		// takes the async wake path — also from a reply round or an idle
+		// board visit — so the answer turn never runs nested inside the
+		// sender's tool call and is never blocked by a slot the sender holds.
+		t.wakeFor(ctx, from, id, false, true)
 	}
 	return nil
 }

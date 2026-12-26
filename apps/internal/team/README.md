@@ -45,8 +45,11 @@ never a member ID, invalid mentions fail the whole call before anything is
 written, a private message carrying `mentions` (even `[]` or `null`) is
 refused while a group post accepts omitted or `[]` (explicit `null` or
 non-string elements are schema errors), and each group post records one
-`To: "all"` message event with its `mentions` and one evidence record. A
-group @ from a reply round only enqueues, like private reply chat. Newcomer
+`To: "all"` message event with its `mentions` and one evidence record; an
+empty post is refused when it carries illegal mentions. A group @ wakes the
+mentioned idle member from any round — including a reply round or an idle
+board visit — through the async wake path, so the answer never nests inside
+the sender's tool call or is blocked by a slot the sender holds. Newcomer
 history is delivered once in the first prompt and never duplicates a post
 already sitting in that member's inbox.
 
