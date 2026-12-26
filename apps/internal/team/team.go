@@ -799,18 +799,21 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			// Ask the human on the comment channel and keep the whole team and
 			// workspace alive until a user comment arrives. A transient
 			// read failure while waiting does not end the claim.
-			prop := protocol.Proposal{Digest: t.job.Digest, Title: out.ProposedTitle, Body: out.ProposedBody, Reason: out.Summary}
+			questionID := rand.Text()
+			prop := protocol.Proposal{Digest: t.job.Digest, Title: out.ProposedTitle, Body: out.ProposedBody, Reason: out.Summary, QuestionID: questionID}
 			text := out.Summary
 			if out.ProposedBody != "" || out.ProposedTitle != "" {
 				// Record the proposal before asking: a question that promises a
 				// body change without a verifiable proposal behind it would
-				// invite a confirmation the Server cannot honour.
+				// invite a confirmation the Server cannot honour. The ask
+				// identity travels with the proposal so a rejection in the
+				// window before the question is posted still binds that wait.
 				if err := t.sink.Propose(ctx, prop); err != nil {
 					return protocol.Result{}, t.failf(ctx, "lead", "propose body: %s", protocol.Diagnostic(err.Error()))
 				}
 				text += "\n\n" + proposalText(prop)
 			}
-			q := protocol.Comment{RequestID: rand.Text(), Role: "lead", Text: text, NeedsInput: true, Options: questionOptions(out.Options)}
+			q := protocol.Comment{RequestID: questionID, Role: "lead", Text: text, NeedsInput: true, Options: questionOptions(out.Options)}
 			if err := t.sink.Comment(ctx, q); err != nil {
 				return protocol.Result{}, t.failf(ctx, "lead", "post comment: %s", protocol.Diagnostic(err.Error()))
 			}
