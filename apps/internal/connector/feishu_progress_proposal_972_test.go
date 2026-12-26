@@ -318,4 +318,14 @@ func TestIndependentProposalCardKeepsRawContract(t *testing.T) {
 	if req.kind != "patch" || req.id != "om_other" {
 		t.Fatalf("the independent card outcome patches the clicked card: %+v", req)
 	}
+	// The response audit records exactly what was returned: the raw
+	// processing card, with its version — unlike a shared progress-card
+	// callback, which returns a toast only and audits no card version.
+	respEv := waitAudit(t, pt.desk, func(e protocol.Event) bool {
+		return e.Audit != nil && e.Audit.Entry == "card_response" && e.Audit.RequestID == "card-ev-i1"
+	})
+	if respEv.Audit.Outcome != "returned" || respEv.Audit.Version == "" ||
+		respEv.Audit.Effect != "callback response processing card" {
+		t.Fatalf("the independent click must audit the returned processing card version: %+v", respEv.Audit)
+	}
 }

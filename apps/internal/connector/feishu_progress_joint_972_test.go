@@ -402,6 +402,34 @@ func TestProgressProposalDecisionJoint972OverRealServer(t *testing.T) {
 	if strings.Contains(clean, "修正后的标题二") {
 		t.Fatalf("the adopted proposal must leave the shared card: %s", clean)
 	}
+
+	// The card_response audit must record exactly what the shared-card
+	// callback returned: the acceptance toast, never the unreturned
+	// processing card or a version for it. Both decisions answered by toast
+	// only, so both facts carry the toast effect and no version.
+	// joint972Settle then converges every trailing asynchronous write (the
+	// runCardAction goroutines' receipt audits and the sendProgress ticks'
+	// patch audits) before the test's temp directories are cleaned up.
+	joint972Settle(t, s, h, "demo", "7", func(events []protocol.Event) bool {
+		notices, patchConfirmed, toastResponses := 0, false, 0
+		for _, ev := range events {
+			if ev.Audit == nil {
+				continue
+			}
+			switch {
+			case ev.Audit.Entry == auditEntryCardNotice && ev.Audit.Outcome != auditAttemptOutcome:
+				notices++
+			case ev.Audit.Entry == auditEntryProgressEdit && ev.Audit.Outcome == auditConfirmed:
+				patchConfirmed = true
+			case ev.Audit.Entry == auditEntryCardResponse && ev.Audit.Outcome == auditReturned:
+				if ev.Audit.Version != "" || ev.Audit.Effect != "callback response acceptance toast" {
+					t.Fatalf("a shared-card callback response must audit the returned toast only, no card version: %+v", ev.Audit)
+				}
+				toastResponses++
+			}
+		}
+		return notices >= 2 && patchConfirmed && toastResponses >= 2
+	}, "both decisions' receipts, the final refresh patch and the two toast-only response audits")
 }
 
 // The provider applied the proposal patch (B) but its HTTP answer was lost
@@ -478,15 +506,11 @@ func TestProgressJoint972AppliedButAnswerLostRecoversInPlace(t *testing.T) {
 
 	// The update audit records the lost answer as unconfirmed and the
 	// recovery as confirmed, both in place on the same card message. The
-	// local ledger flushes asynchronously, so the read is bounded-polled.
-	deadline := time.After(15 * time.Second)
-	var unconfirmed, confirmed bool
-	for {
-		events, err := s.Logs(ctx, "demo", "7")
-		if err != nil {
-			t.Fatal(err)
-		}
-		unconfirmed, confirmed = false, false
+	// read is bounded-polled, and joint972Settle additionally converges the
+	// trailing finishAttempt ledger writes of the observed patches before
+	// the test's temp directories are cleaned up.
+	joint972Settle(t, s, h, "demo", "7", func(events []protocol.Event) bool {
+		unconfirmed, confirmed := false, false
 		for _, ev := range events {
 			if ev.Audit == nil || ev.Audit.Entry != auditEntryProgressEdit || ev.Audit.MessageID == "" {
 				continue
@@ -498,13 +522,38 @@ func TestProgressJoint972AppliedButAnswerLostRecoversInPlace(t *testing.T) {
 				confirmed = true
 			}
 		}
-		if unconfirmed && confirmed {
-			break
+		return unconfirmed && confirmed
+	}, "update audit must carry the unconfirmed lost answer and the confirmed recovery")
+}
+
+// joint972Settle waits, without any fixed sleep, for the flow's trailing
+// asynchronous writers to finish before the test returns: the Server's
+// `go sendProgress` tick and the connector's `go runCardAction` both persist
+// their audit facts after their provider call is already observed, and each
+// one's final local-ledger write lands after its Server archive write. The
+// completion boundary is therefore twofold: the expected terminal audit
+// facts are readable back from the Server archive, and the connector's
+// local audit ledger holds neither pending facts nor open attempts — every
+// in-flight writer keeps a ledger record from before its Server write, so
+// once both hold, no goroutine of this flow can write into the test
+// directories again (a later writer whose records are absent is a no-op).
+func joint972Settle(t *testing.T, s *server.Server, h *Handler, project, issue string, want func([]protocol.Event) bool, why string) {
+	t.Helper()
+	deadline := time.After(15 * time.Second)
+	for {
+		events, err := s.Logs(context.Background(), project, issue)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pending, attempts := len(h.eng.auditLedger.pendingSnapshot("", 0)), len(h.eng.auditLedger.attemptSnapshot())
+		if want(events) && pending == 0 && attempts == 0 {
+			return
 		}
 		select {
 		case <-deadline:
-			t.Fatalf("update audit must carry the unconfirmed lost answer and the confirmed recovery: %+v", auditFacts(events))
-		case <-time.After(100 * time.Millisecond):
+			t.Fatalf("trailing audit writes never settled (%s): ledger pending=%d attempts=%d: %v",
+				why, pending, attempts, auditFacts(events))
+		case <-time.After(20 * time.Millisecond):
 		}
 	}
 }

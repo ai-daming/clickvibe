@@ -684,16 +684,24 @@ func (h *feishuHub) handleCardAction(ev *larkcallback.CardActionTriggerEvent) *l
 			break
 		}
 	}
-	response := processingCard(b)
-	h.audit(auditFact{Project: b.Project, Issue: b.Issue, Entry: auditEntryCardResponse,
-		Actor: feishuActor(openID), RequestID: requestID, MessageID: msgID,
-		Candidate: b.Head, Version: cardVersion(response), Outcome: auditReturned,
-		Effect: "callback response processing card"})
 	resp := cardToast("success", "已受理，正在校验工单状态并执行")
 	if sharedCard {
+		// The shared progress card answers with the acceptance toast only, so
+		// the response audit records exactly what was returned — the toast —
+		// and never a processing card that was not, and no card version that
+		// Feishu never received.
 		resp = cardToast("success", "已受理，正在校验工单状态并执行；结果将在原话题回复")
+		h.audit(auditFact{Project: b.Project, Issue: b.Issue, Entry: auditEntryCardResponse,
+			Actor: feishuActor(openID), RequestID: requestID, MessageID: msgID,
+			Candidate: b.Head, Outcome: auditReturned,
+			Effect: "callback response acceptance toast"})
 	} else {
+		response := processingCard(b)
 		resp.Card = &larkcallback.Card{Type: "raw", Data: response}
+		h.audit(auditFact{Project: b.Project, Issue: b.Issue, Entry: auditEntryCardResponse,
+			Actor: feishuActor(openID), RequestID: requestID, MessageID: msgID,
+			Candidate: b.Head, Version: cardVersion(response), Outcome: auditReturned,
+			Effect: "callback response processing card"})
 	}
 	go h.runCardAction(b, text, hd.EventID, msgID, openID, chat)
 	return resp
