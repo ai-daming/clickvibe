@@ -253,3 +253,58 @@ func TestFSRefLegacyStateCompat(t *testing.T) {
 func containsJSON(s, sub string) bool {
 	return strings.Contains(s, sub)
 }
+
+// A failed save must roll the whole mutation back: the in-memory ledger,
+// the cap trim and the upsert all return to the pre-call state, and the
+// ref then resolves as absent — no ref survives only in memory.
+func TestFSRefSaveFailureRollsBackMemory(t *testing.T) {
+	dir := t.TempDir()
+	hub, eng := newFSRefHub(t, dir)
+	kept := fsRefGroupJob("cli_a", "demo", "oc_g", "om_root", "ou_a", "om_kept")
+	if err := hub.recordFSRef(kept.ref()); err != nil {
+		t.Fatalf("seed record: %v", err)
+	}
+	// Break persistence: point the store at a directory path, so the
+	// atomic save cannot write its target.
+	eng.mu.Lock()
+	broken := t.TempDir()
+	eng.st.path = filepath.Join(broken, "blocker")
+	if err := os.Mkdir(eng.st.path, 0o700); err != nil {
+		t.Fatalf("mkdir blocker: %v", err)
+	}
+	snapshot := append([]fsRef(nil), eng.st.st.Refs...)
+	eng.mu.Unlock()
+
+	// New append fails: error returned, memory exactly as before.
+	if err := hub.recordFSRef(fsRefGroupJob("cli_a", "demo", "oc_g", "om_root", "ou_a", "om_new").ref()); err == nil {
+		t.Fatal("broken save must report failure")
+	}
+	// Upsert fails: old stored ref stays intact.
+	if err := hub.recordFSRef(func() fsRef {
+		r := kept.ref()
+		r.Text = "落盘失败仍写入的文本"
+		return r
+	}()); err == nil {
+		t.Fatal("broken upsert save must report failure")
+	}
+	eng.mu.Lock()
+	now := append([]fsRef(nil), eng.st.st.Refs...)
+	eng.mu.Unlock()
+	if len(now) != len(snapshot) {
+		t.Fatalf("failed save must not change ledger size: %d -> %d", len(snapshot), len(now))
+	}
+	for i := range snapshot {
+		if now[i] != snapshot[i] {
+			t.Fatalf("failed save mutated entry %d: %+v -> %+v", i, snapshot[i], now[i])
+		}
+	}
+	if got, _ := hub.resolveFSRef(kept, "om_kept"); got.Text != kept.Text {
+		t.Fatalf("old ref must survive a failed upsert: %+v", got)
+	}
+	if _, ok := hub.resolveFSRef(kept, "om_new"); ok {
+		t.Fatal("failed append must resolve as absent")
+	}
+	if _, ok := hub.resolveFSRef(kept, "om_kept"); !ok {
+		t.Fatal("previously persisted ref must still resolve")
+	}
+}

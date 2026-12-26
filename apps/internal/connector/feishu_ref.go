@@ -94,17 +94,27 @@ const maxFSRefs = 1000
 // same message (same bot + message id) upserts in place — a re-delivered
 // event or a refreshed card never duplicates a ledger entry. A ref without
 // a provable bot/chat/message scope is rejected, never recorded on trust.
+// A failed save rolls the whole mutation back: memory, the cap trim and
+// any upsert all return to the pre-call state, so the ledger never holds
+// a ref that a restart would lose (a recorded ref whose enqueue was
+// accepted must not survive only in memory).
 func (h *feishuHub) recordFSRef(ref fsRef) error {
 	if ref.AppID == "" || ref.Chat == "" || ref.MsgID == "" || ref.Kind == "" {
 		return failf("feishu", "引用缺少 bot/chat/消息标识，拒绝记录")
 	}
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
-	refs := h.eng.st.st.Refs
+	prev := h.eng.st.st.Refs
+	refs := append([]fsRef(nil), prev...)
 	for i := range refs {
 		if refs[i].AppID == ref.AppID && refs[i].MsgID == ref.MsgID {
 			refs[i] = ref
-			return h.eng.st.save()
+			h.eng.st.st.Refs = refs
+			if err := h.eng.st.save(); err != nil {
+				h.eng.st.st.Refs = prev
+				return err
+			}
+			return nil
 		}
 	}
 	refs = append(refs, ref)
@@ -112,7 +122,11 @@ func (h *feishuHub) recordFSRef(ref fsRef) error {
 		refs = append(refs[:0], refs[len(refs)-maxFSRefs:]...)
 	}
 	h.eng.st.st.Refs = refs
-	return h.eng.st.save()
+	if err := h.eng.st.save(); err != nil {
+		h.eng.st.st.Refs = prev
+		return err
+	}
+	return nil
 }
 
 // resolveFSRef resolves one exact referenced message id inside the job's
