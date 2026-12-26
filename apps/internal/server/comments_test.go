@@ -227,7 +227,9 @@ func TestLiveQuestionTracksOnlyCurrentTeam(t *testing.T) {
 	if err = s.Comment(ctx, pr.Name, id, reply); err != nil {
 		t.Fatal(err)
 	}
-	check("")
+	// A plain comment is a supplement (#950): it never implicitly answers
+	// the live question; the Team's answered event clears it once read.
+	check("question1")
 	if err = ask("question2", true); err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +249,14 @@ func TestLiveQuestionTracksOnlyCurrentTeam(t *testing.T) {
 	if err = ask("question3", true); err != nil {
 		t.Fatal(err)
 	}
+	// An explicit reply must bind the actual wait (#950): without the
+	// verified wait identity it stays a supplement and the question holds.
 	if err = s.Act(ctx, p.Action{Action: "reply", Project: pr.Name, Issue: id, Text: "好"}); err != nil {
+		t.Fatal(err)
+	}
+	check("question3")
+	wait := "question3"
+	if err = s.Act(ctx, p.Action{Action: "reply", Project: pr.Name, Issue: id, Text: "好", RequestID: "r3", ExpectedWaitID: &wait}); err != nil {
 		t.Fatal(err)
 	}
 	check("")

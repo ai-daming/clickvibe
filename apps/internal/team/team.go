@@ -810,18 +810,21 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			// Ask the human on the comment channel and keep the whole team and
 			// workspace alive until a user comment arrives. A transient
 			// read failure while waiting does not end the claim.
-			prop := protocol.Proposal{Digest: t.job.Digest, Title: out.ProposedTitle, Body: out.ProposedBody, Reason: out.Summary}
+			questionID := rand.Text()
+			prop := protocol.Proposal{Digest: t.job.Digest, Title: out.ProposedTitle, Body: out.ProposedBody, Reason: out.Summary, QuestionID: questionID}
 			text := out.Summary
 			if out.ProposedBody != "" || out.ProposedTitle != "" {
 				// Record the proposal before asking: a question that promises a
 				// body change without a verifiable proposal behind it would
-				// invite a confirmation the Server cannot honour.
+				// invite a confirmation the Server cannot honour. The ask
+				// identity travels with the proposal so a rejection in the
+				// window before the question is posted still binds that wait.
 				if err := t.sink.Propose(ctx, prop); err != nil {
 					return protocol.Result{}, t.failf(ctx, "lead", "propose body: %s", protocol.Diagnostic(err.Error()))
 				}
 				text += "\n\n" + proposalText(prop)
 			}
-			q := protocol.Comment{RequestID: rand.Text(), Role: "lead", Text: text, NeedsInput: true, Options: questionOptions(out.Options)}
+			q := protocol.Comment{RequestID: questionID, Role: "lead", Text: text, NeedsInput: true, Options: questionOptions(out.Options)}
 			if err := t.sink.Comment(ctx, q); err != nil {
 				return protocol.Result{}, t.failf(ctx, "lead", "post comment: %s", protocol.Diagnostic(err.Error()))
 			}
@@ -832,16 +835,19 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			if err := t.logf(ctx, "lead", "lead", "asked", "", "needs_input: "+out.Summary); err != nil {
 				return protocol.Result{}, err
 			}
-			woken, err := t.awaitReply(ctx)
+			woken, err := t.awaitReply(ctx, q.RequestID)
 			if err != nil {
 				// The wait only ends early on cancellation, not a model failure.
 				return protocol.Result{}, err
 			}
-			// A reply can also be a native Issue comment or a direct platform
-			// edit, outside the connectors.
-			answered := "Human reply received"
-			if woken != "reply" {
-				answered = "The Issue changed on the platform; ending the wait"
+			// The answered event closes exactly this question identity. Only an
+			// explicit answer persisted for this question (woken == "reply")
+			// reports a human reply; a platform edit ends the wait with its own
+			// distinct reason so the Server can still retire the replaced
+			// question and old reply cards cannot answer the continued run.
+			answered := "The Issue changed on the platform; ending the wait"
+			if woken == "reply" {
+				answered = "Human reply received"
 			}
 			if err := t.logf(ctx, "lead", "lead", "answered", q.RequestID, answered); err != nil {
 				return protocol.Result{}, err
@@ -988,17 +994,23 @@ func (t *team) humanUpdated(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
-// awaitReply blocks after cv_needs_input until the wait can end: a new or
-// edited user comment, or a platform edit of the issue itself (a human
-// working directly on the tracker instead of the thread). The first read is
-// immediate, so a reply posted right after the question never incurs a wait.
-// It returns "reply" or "issue" for what ended the wait. Transient read
-// failures retry in place first (the bounded short backoff of
-// readCommentsBounded); once that window is exhausted the typed signal
-// ends the human wait at once, with only the first consecutive failure
-// noted (sanitized) per channel. A successful read resets the note.
-// Context cancellation or a canceled channel returns immediately.
-func (t *team) awaitReply(ctx context.Context) (string, error) {
+// awaitReply blocks after cv_needs_input until the wait can end for the
+// exact question identity: a newly observed user comment persisted with
+// QuestionID == question (an explicit answer to this question), or a platform
+// edit of the issue itself (a human working directly on the tracker instead
+// of the thread). Ordinary user comments and answers bound to another
+// (stale or replaced) question stay in the thread as feedback and never end
+// this wait. The first read is immediate, so a reply posted right after the
+// question never incurs a wait. It returns "reply" only for the explicit
+// answer and "issue" for a platform edit (the caller still closes only this
+// question with a distinct reason); read failures and cancellation return an
+// error without answering it. Transient read failures retry
+// in place first (the bounded short backoff of readCommentsBounded); once
+// that window is exhausted the typed signal ends the human wait at once,
+// with only the first consecutive failure noted (sanitized) per channel. A
+// successful read resets the note. Context cancellation or a canceled channel
+// returns immediately.
+func (t *team) awaitReply(ctx context.Context, question string) (string, error) {
 	// The wait for a human answer is not active work: hold the run budget
 	// clock for the whole wait, however long the human takes. The resume
 	// must read the clock when the wait actually ends, not when it starts,
@@ -1028,7 +1040,7 @@ func (t *team) awaitReply(ctx context.Context) (string, error) {
 			}
 		} else {
 			noted = false
-			if freshUser(cs, t.seen) {
+			if answeredQuestion(cs, question, t.seen) {
 				return "reply", nil
 			}
 		}
@@ -1052,6 +1064,25 @@ func (t *team) awaitReply(ctx context.Context) (string, error) {
 		case <-time.After(t.commentPollInterval()):
 		}
 	}
+}
+
+// answeredQuestion reports whether cs contains a user comment newly observed
+// for this exact question identity. Only the persisted QuestionID binding
+// counts: native comments carry no trusted machine metadata, and ordinary or
+// stale replies never implicitly answer a question.
+func answeredQuestion(cs []protocol.Comment, question string, seen map[string]string) bool {
+	if question == "" {
+		return false
+	}
+	for _, c := range cs {
+		if c.Role != "user" || c.QuestionID != question {
+			continue
+		}
+		if old, ok := seen[c.ID]; !ok || old != c.Text {
+			return true
+		}
+	}
+	return false
 }
 
 var errStoppedQueued = errors.New("stopped before start")
