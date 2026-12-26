@@ -357,17 +357,26 @@ func (h *Handler) items(w http.ResponseWriter, r *http.Request, _ string) {
 
 const historyUnavailable = "此部署不支持历史工单查询"
 
-// itemsHistory serves GET /api/items/history?project=<项目>&cursor=<续页>.
-// It reuses the console's existing authorization (the parent server's
-// Bearer/Basic gate and this handler's identify) and the same project
-// boundary as GET /api/items: the project is passed through to the desk's
-// HistoryReader, which scopes every record it returns. cursor is an opaque
-// NextCursor token handed back verbatim — this endpoint never interprets
-// or rewrites it.
+// itemsHistory serves GET /api/items/history?project=<项目>&cursor=<续页>
+// [&outcome=delivered|closed|cancelled]. It reuses the console's existing
+// authorization (the parent server's Bearer/Basic gate and this handler's
+// identify) and the same project boundary as GET /api/items: the project is
+// passed through to the desk's HistoryReader, which scopes every record it
+// returns. cursor is an opaque NextCursor token handed back verbatim — this
+// endpoint never interprets or rewrites it. outcome narrows the page to one
+// existing terminal state: omitted, empty or blank keeps the unfiltered
+// compatibility shape; any other non-empty value is a locatable 400 (#977).
+// Filtering stays inside the current page — the source cursor is the
+// source's own token, so it survives untouched and paging keeps its place.
 func (h *Handler) itemsHistory(w http.ResponseWriter, r *http.Request, _ string) {
 	project := r.URL.Query().Get("project")
 	if project == "" {
 		writeErr(w, failStatus(http.StatusBadRequest, "history", "缺少 project 参数"))
+		return
+	}
+	outcome, err := historyOutcomeFilter(r.URL.Query().Get("outcome"))
+	if err != nil {
+		writeErr(w, failStatus(http.StatusBadRequest, "history:project="+project, err.Error()))
 		return
 	}
 	reader, ok := h.eng.desk.(protocol.HistoryReader)
@@ -387,12 +396,44 @@ func (h *Handler) itemsHistory(w http.ResponseWriter, r *http.Request, _ string)
 	// the continuation cursor comes from the source, so filtering rows here
 	// never drops or rewrites next_cursor and paging keeps its place.
 	items := hideIgnoredItems(page.Items)
+	items = filterHistoryOutcome(items, outcome)
 	writeJSON(w, 200, protocol.HistoryPage{
 		Items:      items,
 		NextCursor: page.NextCursor,
 		Partial:    page.Partial,
 		Reason:     page.Reason,
 	})
+}
+
+// historyOutcomeFilter validates the request's outcome filter: empty or
+// blank means no filter (the unchanged compatibility shape) and one of the
+// three existing terminal states names it; anything else is an error the
+// handler answers with a locatable 400.
+func historyOutcomeFilter(raw string) (protocol.HistoryOutcome, error) {
+	switch o := protocol.HistoryOutcome(strings.TrimSpace(raw)); o {
+	case "", protocol.OutcomeDelivered, protocol.OutcomeClosed, protocol.OutcomeCancelled:
+		return o, nil
+	default:
+		return "", fmt.Errorf("未知的 outcome 筛选 %q：可用值为 delivered、closed、cancelled", string(o))
+	}
+}
+
+// filterHistoryOutcome keeps only the items whose verified terminal outcome
+// matches the requested one; an empty outcome returns the page unchanged.
+// A page whose source rows carry no outcome (an empty Outcome field never
+// reaches this endpoint's items today) simply yields no matches — the
+// filter never invents or rewrites a state.
+func filterHistoryOutcome(items []protocol.Item, outcome protocol.HistoryOutcome) []protocol.Item {
+	if outcome == "" {
+		return items
+	}
+	kept := make([]protocol.Item, 0, len(items))
+	for _, it := range items {
+		if it.Outcome == outcome {
+			kept = append(kept, it)
+		}
+	}
+	return kept
 }
 
 // hideIgnoredItems keeps issues explicitly deferred with clickvibe:ignore

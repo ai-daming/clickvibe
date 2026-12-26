@@ -248,3 +248,106 @@ func TestHistoryUnavailableLocatesProject(t *testing.T) {
 		t.Fatalf("no capability must not record the cursor: %s", raw)
 	}
 }
+
+// The outcome filter accepts the three existing terminal states and narrows
+// the current page to matching items; the source cursor and the partial
+// notes survive untouched (#977).
+func TestHistoryOutcomeFilter(t *testing.T) {
+	d := &historyDesk{
+		mockDesk: newMockDesk(),
+		pages: map[string]protocol.HistoryPage{
+			"": {Items: []protocol.Item{
+				{Issue: protocol.Issue{ID: "9", Title: "已交付"}, Outcome: protocol.OutcomeDelivered},
+				{Issue: protocol.Issue{ID: "10", Title: "仅关闭"}, Outcome: protocol.OutcomeClosed},
+				{Issue: protocol.Issue{ID: "11", Title: "已取消"}, Outcome: protocol.OutcomeCancelled},
+			}, NextCursor: "opaque-2", Partial: true, Reason: "来源仅覆盖前 100 条"},
+		},
+	}
+	_, c := newHistoryServer(t, d)
+	for _, tc := range []struct {
+		outcome string
+		wantID  string
+	}{
+		{"delivered", "9"},
+		{"closed", "10"},
+		{"cancelled", "11"},
+	} {
+		res, raw := c.do("GET", "/api/items/history?project=demo&outcome="+tc.outcome, "", "", "alice")
+		if res.StatusCode != 200 {
+			t.Fatalf("outcome %s: status %d body %s", tc.outcome, res.StatusCode, raw)
+		}
+		page := decodeHistory(t, raw)
+		if len(page.Items) != 1 || page.Items[0].Issue.ID != tc.wantID {
+			t.Fatalf("outcome %s: items %+v, want only %s", tc.outcome, page.Items, tc.wantID)
+		}
+		if page.NextCursor != "opaque-2" || !page.Partial {
+			t.Fatalf("outcome %s: cursor/partial lost: %+v", tc.outcome, page)
+		}
+	}
+}
+
+// Omitted, empty and blank outcome values keep the unfiltered compatibility
+// shape: every terminal state on the page is returned unchanged.
+func TestHistoryOutcomeEmptyKeepsAll(t *testing.T) {
+	d := &historyDesk{
+		mockDesk: newMockDesk(),
+		pages: map[string]protocol.HistoryPage{
+			"": {Items: []protocol.Item{
+				{Issue: protocol.Issue{ID: "9"}, Outcome: protocol.OutcomeDelivered},
+				{Issue: protocol.Issue{ID: "10"}, Outcome: protocol.OutcomeClosed},
+			}},
+		},
+	}
+	_, c := newHistoryServer(t, d)
+	for _, q := range []string{"", "&outcome=", "&outcome=%20"} {
+		res, raw := c.do("GET", "/api/items/history?project=demo"+q, "", "", "alice")
+		if res.StatusCode != 200 {
+			t.Fatalf("query %q: status %d body %s", q, res.StatusCode, raw)
+		}
+		if page := decodeHistory(t, raw); len(page.Items) != 2 {
+			t.Fatalf("query %q: items %+v, want both", q, page.Items)
+		}
+	}
+}
+
+// Any other non-empty outcome value is a redacted, locatable 400; the
+// reader is never called.
+func TestHistoryOutcomeRejectsUnknown(t *testing.T) {
+	d := &historyDesk{mockDesk: newMockDesk()}
+	_, c := newHistoryServer(t, d)
+	res, raw := c.do("GET", "/api/items/history?project=demo&outcome=merged", "", "", "alice")
+	if res.StatusCode != 400 {
+		t.Fatalf("unknown outcome: status %d body %s", res.StatusCode, raw)
+	}
+	if !strings.Contains(string(raw), "outcome") || !strings.Contains(string(raw), "history:project=demo") {
+		t.Fatalf("unknown outcome error not locatable: %s", raw)
+	}
+	if len(d.seen) != 0 {
+		t.Fatalf("reader called on invalid outcome: %v", d.seen)
+	}
+}
+
+// A filtered page with no matches on the current page still serializes
+// items as [] and keeps its continuation cursor.
+func TestHistoryOutcomeNoMatchKeepsCursor(t *testing.T) {
+	d := &historyDesk{
+		mockDesk: newMockDesk(),
+		pages: map[string]protocol.HistoryPage{
+			"": {Items: []protocol.Item{
+				{Issue: protocol.Issue{ID: "10"}, Outcome: protocol.OutcomeClosed},
+			}, NextCursor: "keep-me"},
+		},
+	}
+	_, c := newHistoryServer(t, d)
+	res, raw := c.do("GET", "/api/items/history?project=demo&outcome=delivered", "", "", "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("no match: status %d body %s", res.StatusCode, raw)
+	}
+	page := decodeHistory(t, raw)
+	if len(page.Items) != 0 || page.NextCursor != "keep-me" {
+		t.Fatalf("no match page: %+v (%s)", page, raw)
+	}
+	if !strings.Contains(string(raw), `"items":[]`) {
+		t.Fatalf("no match items not an array: %s", raw)
+	}
+}
