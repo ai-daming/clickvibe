@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"os"
 	"os/exec"
@@ -55,7 +56,9 @@ func (c Config) enterTeamScope(parent context.Context) error {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	pid := strconv.Itoa(os.Getpid())
-	unit := "clickvibe-team-" + pid + ".scope"
+	// An earlier scope can still exist when the same process serves another
+	// job or a PID is recycled. Only this attempt can confirm a lost reply.
+	unit := "clickvibe-team-" + pid + "-" + rand.Text() + ".scope"
 	// Keep CPU-only teams out of any memory slice left by an earlier run.
 	slice := "app.slice"
 	want := map[string]string{"cpu.weight": "100"}

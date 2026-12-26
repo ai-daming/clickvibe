@@ -46,6 +46,7 @@ exit 1
 `), 0700); err != nil {
 		t.Fatal(err)
 	}
+	units := make(map[string]bool)
 	for _, raw := range []string{`{}`, `{"memory_pool_mib":0}`, `{"memory_pool_mib":36864}`} {
 		t.Run(raw, func(t *testing.T) {
 			c := Config{Capacity: 6, Runtime: t.TempDir()}
@@ -63,6 +64,17 @@ exit 1
 				t.Fatal(err)
 			}
 			got := string(b)
+			var unit string
+			for _, field := range strings.Fields(got) {
+				if strings.HasSuffix(field, ".scope") {
+					unit = field
+					break
+				}
+			}
+			if unit == "" || units[unit] {
+				t.Fatalf("missing or reused scope %q for another job in this process", unit)
+			}
+			units[unit] = true
 			if !strings.Contains(got, "CPUWeight t 100") || strings.Contains(got, "CPUQuota") {
 				t.Fatal(got)
 			}
