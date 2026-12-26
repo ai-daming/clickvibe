@@ -11,11 +11,15 @@ package integration
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	iofs "io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -36,7 +40,8 @@ func TestQuestionWaitLoopAcrossChannels(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 120*time.Second)
 	defer cancel()
 	pr := repo(t)
-	desk, _ := open(t, pr, t.TempDir())
+	archive := t.TempDir()
+	desk, _ := open(t, pr, archive)
 
 	// Test-owned evidence endpoint: every real Lead launch posts the exact
 	// prompt it received here before calling its MCP tool. It is a fixture
@@ -107,6 +112,76 @@ func TestQuestionWaitLoopAcrossChannels(t *testing.T) {
 	}))
 	defer fs.Close()
 
+	// The teardown drain does not guess with a quiescence window: it reads
+	// the Server's durable channel audit (the same per-finish-request
+	// correlation connector exercises in
+	// TestFeishuAuditNotificationCorrelatesFinishRequestID) and waits for
+	// the terminal fact of the end-of-run delivery. Empirically the finish
+	// request R serializes: topic_reply (attempt→sent), then the progress
+	// card patch (attempt→confirmed on om_msg_3), then the work-order
+	// action card send (attempt→sent, request id R/actions) — the last
+	// provider write of the run. A terminal audit fact is archived only
+	// after its provider write returned, so waiting for the action card's
+	// terminal fact proves the reply, the patch and the card send all
+	// finished and their audit landed while the provider and TempDirs are
+	// still alive.
+	auditFacts := func() []p.Event {
+		t.Helper()
+		var facts []p.Event
+		_ = filepath.WalkDir(archive, func(path string, d iofs.DirEntry, err error) error {
+			if err != nil || d.IsDir() || !strings.HasSuffix(path, ".json") {
+				return nil
+			}
+			b, rerr := os.ReadFile(path)
+			if rerr != nil {
+				return nil
+			}
+			var ev p.Event
+			if json.Unmarshal(b, &ev) == nil && ev.Audit != nil {
+				facts = append(facts, ev)
+			}
+			return nil
+		})
+		return facts
+	}
+	waitAuditFact := func(desc string, match func(p.Event) bool) {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		var have []p.Event
+		for {
+			have = auditFacts()
+			for _, ev := range have {
+				if match(ev) {
+					return
+				}
+			}
+			if time.Now().After(deadline) {
+				seen := ""
+				for _, ev := range have {
+					seen += fmt.Sprintf(" %s/%s/%s", ev.Audit.Entry, ev.Audit.RequestID, ev.Audit.Outcome)
+				}
+				t.Fatalf("channel audit never recorded %s; archived facts:%s", desc, seen)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	// waitFeishuFinished blocks until the finish comment (the last
+	// cv_no_changes turn, identified by its stable request id) has fully
+	// drained through the connector: its topic reply is sent, the final
+	// progress-card patch is confirmed and the terminal action-card fact —
+	// the run's last provider write — is archived.
+	waitFeishuFinished := func(finishReq string) {
+		t.Helper()
+		waitAuditFact(fmt.Sprintf("topic_reply sent for finish request %s", finishReq), func(ev p.Event) bool {
+			return ev.Audit.Entry == "topic_reply" && ev.Audit.RequestID == finishReq && ev.Audit.Outcome == "sent"
+		})
+		waitAuditFact("confirmed final progress card patch", func(ev p.Event) bool {
+			return ev.Audit.Entry == "progress_card_patch" && ev.Audit.MessageID == "om_msg_3" && ev.Audit.Outcome == "confirmed"
+		})
+		waitAuditFact("terminal action card send for finish request "+finishReq, func(ev p.Event) bool {
+			return ev.Audit.Entry == "card_send" && ev.Audit.RequestID == finishReq+"/actions" && ev.Audit.Outcome != "attempt"
+		})
+	}
 	// Reuse the existing intake creation flow so the Feishu topic is really
 	// bound to the issue; the intake model only creates the fixture issue.
 	intakeModel := fake(t, t.TempDir(), "chat", `input=$(cat)
@@ -842,7 +917,31 @@ echo 'Completed the tool request'
 	}
 
 	// Lead turn 4 finishes with cv_no_changes after reading the real
-	// answers, the last one consumed from the signed Feishu card.
+	// answers, the last one consumed from the signed Feishu card. The
+	// claim token is read from its lease while the run still holds it: the
+	// end-of-run notice is announced with the deterministic request id
+	// hash(<claim>, "finish"), which correlates every end-of-run channel
+	// write in the Server's durable channel audit.
+	leaseDir := filepath.Join(archive, "leases")
+	var claimKey string
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); {
+		if ents, err := os.ReadDir(leaseDir); err == nil {
+			for _, e := range ents {
+				if strings.HasSuffix(e.Name(), ".json") {
+					claimKey = strings.TrimSuffix(e.Name(), ".json")
+				}
+			}
+		}
+		if claimKey != "" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if claimKey == "" {
+		t.Fatal("no live claim lease before the run finished")
+	}
+	finishSum := sha256.Sum256([]byte(claimKey + "\x00finish"))
+	finishReq := hex.EncodeToString(finishSum[:])
 	select {
 	case <-runnerDone:
 		runnerExited = true
@@ -852,4 +951,10 @@ echo 'Completed the tool request'
 	case <-time.After(30 * time.Second):
 		t.Fatal("real Team run did not finish after the explicit answers")
 	}
+	// Drain the connector's end-of-run asynchronous Feishu writes by the
+	// real completion signal: the finish announcement's stable request id
+	// must have its topic reply, final progress-card patch and terminal
+	// work-order action-card fact in the Server's durable channel audit —
+	// no duration inference — while the provider and TempDirs are alive.
+	waitFeishuFinished(finishReq)
 }
