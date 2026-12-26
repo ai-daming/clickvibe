@@ -241,6 +241,16 @@ type Request struct {
 	// negotiated one) so the caller can match results to its own rounds.
 	ClientRef string `json:"client_ref,omitempty"`
 	Ack       []string
+	// Capabilities names the additive transport capabilities the caller can
+	// interpret (see CapabilityProposalScope). An empty list is the legacy
+	// single-draft caller; Intake must fail closed instead of returning a
+	// multi-item scope or executing only its first item.
+	Capabilities []string `json:"capabilities,omitempty"`
+	// ProposalScope carries the current multi-item scope context into a
+	// follow-up, confirm or start round. It is the versioned snapshot from a
+	// previous response's ProposalScope (callers treat it as immutable); the
+	// existing single-item Pending/Confirm representation is unchanged.
+	ProposalScope *ProposalScope `json:"proposal_scope,omitempty"`
 }
 
 // Event resolves the current-event identity of this round. An explicit
@@ -273,10 +283,20 @@ type Response struct {
 	Files    []Attachment
 	Content  [][]byte
 	Conflict string
-	// Ready marks a converged discussion: the scope is clear with no
+	// Ready marks a converged discussion only: the scope is clear with no
 	// blocking ambiguity and no draft was produced, so the channel may
-	// offer the current round's "开始开发" button.
+	// offer the current round's "开始开发" button. It does not mean the
+	// proposer's start intent was independently verified (that is the next
+	// phase's separate start-handoff gate) and it is never proof that any
+	// issue was created.
 	Ready bool `json:"ready,omitempty"`
+	// ProposalScope is the complete multi-item proposal for a capable
+	// caller (Request.SupportsProposalScope): a confirmable preview when
+	// Version >= 1 and Ready is false, or the converged scope context behind
+	// the Start entry when Ready is true. Neither state is a creation receipt
+	// or an execution-handoff authorization. The legacy single-item
+	// Draft/Reuse fields stay intact.
+	ProposalScope *ProposalScope `json:"proposal_scope,omitempty"`
 }
 
 func ValidURL(raw string) bool {
