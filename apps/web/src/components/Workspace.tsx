@@ -499,11 +499,15 @@ function ProjectDesk({
   // on the next approve attempt, a selection change or a new requirement.
   const [deskNotice, setDeskNotice] = useState<string | null>(null)
 
-  const itemOf = useCallback(
-    (c: ConvView) => {
-      if (!c.issue_id) return undefined
-      const open = items.find((i) => i.project === c.project && i.issue.id === c.issue_id)
-      const detail = bodyDetail && bodyDetail.project === c.project && bodyDetail.issue === c.issue_id
+  // #953: the single authoritative per-(project+issue) fact selection,
+  // shared by the legacy conversation entry (itemOf), the work-start
+  // groups and the conversation todos (itemFor). Desk items are the
+  // base; the displayed ticket's discussion detail read supplements
+  // them under the same staleness/failure rules for every entry.
+  const itemFacts = useCallback(
+    (project: string, issue: string) => {
+      const open = items.find((i) => i.project === project && i.issue.id === issue)
+      const detail = bodyDetail && bodyDetail.project === project && bodyDetail.issue === issue
         ? bodyDetail
         : undefined
       const fresh = detail?.item
@@ -547,8 +551,8 @@ function ProjectDesk({
       }
       if (
         detailFailure &&
-        detailFailure.project === c.project &&
-        detailFailure.issue === c.issue_id &&
+        detailFailure.project === project &&
+        detailFailure.issue === issue &&
         detailFailure.order > detail.order &&
         itemsOrder > detailFailure.order
       ) {
@@ -572,6 +576,10 @@ function ProjectDesk({
       return fresh
     },
     [items, itemsOrder, bodyDetail, detailFailure],
+  )
+  const itemOf = useCallback(
+    (c: ConvView) => (c.issue_id ? itemFacts(c.project, c.issue_id) : undefined),
+    [itemFacts],
   )
 
   const refreshList = useCallback(async () => {
@@ -1283,17 +1291,9 @@ function ProjectDesk({
   // intent that navigates away from the config page first.
   const desk = page === 'desk' || (!!focusIssue && page !== 'config')
   const heading = !desk ? pages[page] : issue ? '#' + issue : conv ? '需求讨论' : pages.desk
-  // #953: per-issue fact lookup for the work-start groups of the
-  // conversation list. Desk items are authoritative; the displayed
-  // ticket's authoritative detail read supplements them. Project-scoped:
-  // an item of another project never answers a group of this one.
-  const itemFor = useCallback(
-    (project: string, issue: string) => {
-      if (bodyDetail && bodyDetail.project === project && bodyDetail.issue === issue) return bodyDetail.item
-      return items.find((i) => i.project === project && i.issue.id === issue)
-    },
-    [items, bodyDetail],
-  )
+  // #953: work-start groups and conversation todos resolve per-issue
+  // facts through the same selection as the legacy entry above.
+  const itemFor = itemFacts
   const conversationList = {
     conversations: convs,
     itemOf,
