@@ -17,14 +17,13 @@ import (
 // network request and never retries on its own.
 
 const (
-	fsProgressThrottle   = 30 * time.Second // minimum spacing for same-stage pulse updates
-	fsProgressSentinel   = "-"              // persisted before the first POST; a restart can never repost
-	fsProgressStageRunes = 64               // stage is a short protocol label
-	fsProgressPulseRunes = 600              // one bounded pulse line
-
-	fsProgressMemberRunes = 96 // one bounded member line
-	fsProgressIDRunes     = 40 // a member id on the card
-	fsProgressAtRunes     = 32 // the compact activity time
+	fsProgressThrottle    = 30 * time.Second // minimum spacing for same-stage pulse updates
+	fsProgressSentinel    = "-"              // persisted before the first POST; a restart can never repost
+	fsProgressStageRunes  = 64               // stage is a short protocol label
+	fsProgressPulseRunes  = 600              // one bounded pulse line
+	fsProgressMemberRunes = 96               // one bounded member line
+	fsProgressIDRunes     = 40               // a member id on the card
+	fsProgressAtRunes     = 32               // the compact activity time
 	// fsProgressMilestoneRunes bounds one milestone line (time + actor +
 	// summary); fsProgressPanelMax bounds the whole recent flow, so the
 	// folded panel can never flood the card however chatty the stream is.
@@ -48,6 +47,12 @@ const (
 	// test network — so the enforcement sits at the documented value.
 	fsProgressCardBytes = 30000
 )
+
+// fsProgressHoldWait bounds how long onProgress waits behind the clicked
+// start card's in-flight display patch before it proceeds anyway. It is a
+// variable only so tests can trigger the expiry deterministically; product
+// code never changes it.
+var fsProgressHoldWait = fsNoticeTimeout + fsNoticeTimeout/2
 
 // fsProgressSendKey derives the per-issue stable send key: each issue's
 // progress card is a distinct provider message, so its dedup uuid — and the
@@ -100,6 +105,72 @@ func (h *feishuHub) settleProgressHold(convID, issue string) {
 		close(pt.hold)
 		pt.hold = nil
 	}
+}
+
+// compensateStartOvertook restores the progress display when the hold wait
+// budget expired while the start display patch was still in flight: in that
+// window onProgress already PATCHed the claimed card, and the late start
+// display can land on the provider after that newer progress — the one case
+// where the stale start result could remain the card's final content. The
+// compensation re-applies the newest known progress summary onto the same
+// claimed card after the start display settled, so the card converges on
+// the progress display; it is one bounded patch of the existing message,
+// never a second POST and never a re-run of the start action. If the
+// in-flight progress PATCH carried a newer summary, its own write or the
+// next tick keeps converging on the newest content; the provider-side
+// ordering between concurrent writes stays undetermined, as documented at
+// the hold wait. No compensation without a recorded progress display.
+func (h *feishuHub) compensateStartOvertook(convID, issue string) {
+	h.eng.mu.Lock()
+	c := h.eng.st.st.Convs[convID]
+	if c == nil {
+		h.eng.mu.Unlock()
+		return
+	}
+	cardID, root, project := c.progressCardIDFor(issue), c.Root, c.Project
+	pt := c.progressAttemptFor(issue)
+	if pt.startOvertook {
+		s := copyProgress(pt.overtookSummary)
+		if s.Stage == "" {
+			s = copyProgress(pt.last)
+		}
+		pt.startOvertook = false
+		pt.overtookSummary = protocol.ProgressSummary{}
+		if s.Stage == "" || cardID == "" || cardID == fsProgressSentinel || project == "" {
+			h.eng.mu.Unlock()
+			return
+		}
+		h.eng.mu.Unlock()
+		h.patchProgressCompensation(convID, issue, cardID, root, project, s)
+		return
+	}
+	h.eng.mu.Unlock()
+}
+
+// patchProgressCompensation performs the one bounded compensation PATCH of
+// the already-claimed progress card outside every lock (audit convention:
+// beginAttempt/finishAttempt take their own locks).
+func (h *feishuHub) patchProgressCompensation(convID, issue, cardID, root, project string, s protocol.ProgressSummary) {
+	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
+	defer cancel()
+	card := progressCard(issue, s)
+	key := fsProgressSendKey(root, issue)
+	f := auditFact{Project: project, Issue: issue, Entry: auditEntryProgressEdit,
+		RequestID: key, MessageID: cardID, Version: cardVersion(card),
+		Outcome: auditConfirmed, Effect: "stage=" + s.Stage + " start_display_compensation"}
+	att := h.beginAttempt(auditAttemptMeta{Kind: "progress_patch", ConvID: convID, Target: cardID,
+		RequestID: key}, f)
+	if err := h.cli.patchCard(ctx, cardID, card); err != nil {
+		f.Outcome = auditFailed
+		if fsOutcomeUnknown(err) {
+			f.Outcome = auditUnconfirmed
+		}
+		f.Reason = errMessage(err, h.secrets)
+		h.finishAttempt(att, f)
+		h.logf("intake: feishu 开工展示补偿更新未确认: %s", errMessage(err, h.secrets))
+		return
+	}
+	h.finishAttempt(att, f)
 }
 
 // onProgress is the frozen OnProgress callback. Different issues may run
@@ -156,14 +227,36 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	// remote ordering — and each outcome is reported as it lands: both
 	// writes target the same card, later ticks keep converging on it, and a
 	// failed or unknown start patch is reported with its fallback topic
-	// notice and the known created issue. What is guaranteed locally: no
-	// second POST ever, and this process never dispatches a stale start
-	// display after a settled progress PATCH, because the start callback's
-	// display PATCH is dispatched exactly once before the hold closes.
+	// notice and the known created issue. When the wait budget does expire,
+	// the provider-side order between the start display and this PATCH stays
+	// undetermined, so the settling start callback compensates by re-applying
+	// the newest known progress after its own display
+	// (compensateStartOvertook) — the stale start display never remains the
+	// card's final content. What is guaranteed locally: no second POST ever,
+	// and the start callback's display PATCH is dispatched exactly once
+	// before the hold closes.
 	if hold != nil {
+		timer := time.NewTimer(fsProgressHoldWait)
 		select {
 		case <-hold:
-		case <-time.After(fsNoticeTimeout + fsNoticeTimeout/2):
+			timer.Stop()
+		case <-timer.C:
+			// The start display patch has not settled within budget. Mark the
+			// attempt so the settling start callback compensates: it re-applies
+			// the newest progress after its own display, so the stale start
+			// display never remains the card's final content. This PATCH may
+			// still race the start display at the provider — that remote order
+			// is not determined locally, and each outcome is reported as it
+			// lands; both writes target the same claimed card and later ticks
+			// keep converging on it.
+			h.eng.mu.Lock()
+			if c := h.eng.st.st.Convs[cid]; c != nil {
+				if pt := c.progressAttemptFor(issue); pt.hold == hold {
+					pt.startOvertook = true
+					pt.overtookSummary = copyProgress(s)
+				}
+			}
+			h.eng.mu.Unlock()
 		}
 	}
 

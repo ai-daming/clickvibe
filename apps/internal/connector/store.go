@@ -330,6 +330,17 @@ type fsProgressAttempt struct {
 	// own display patch has settled, so onProgress orders its PATCH of the
 	// claimed card after the start display (settleProgressHold).
 	hold chan struct{}
+	// startOvertook is runtime-only: the onProgress hold wait ran out of
+	// budget while the start display was still in flight, so this attempt
+	// already PATCHed progress onto the card. The settling start callback
+	// reads (and clears) it to compensate — re-applying the newest known
+	// progress after its own display — so the stale start display never
+	// remains the card's final content (compensateStartOvertook).
+	startOvertook bool
+	// overtookSummary snapshots the summary the overtook progress was about
+	// to PATCH, captured at the timeout moment, so the compensation never
+	// depends on a markProgress that may not have landed yet.
+	overtookSummary protocol.ProgressSummary
 }
 
 // progressCardIDFor returns the issue's own progress card slot: the legacy

@@ -991,10 +991,32 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 			// the known result is reported as such — the issue exists, the
 			// progress slot stays claimed for this clicked card, and the topic
 			// fallback notice of the patch below repeats the known result —
-			// never a claim that nothing was created (#954).
-			h.settleProgressHold(id, turn.Item.Issue.ID)
+			// never a claim that nothing was created (#954). The display patch
+			// settles first and the hold closes after it, the same order as the
+			// success path, so the start display can never land behind (and
+			// overwrite) an already settled progress PATCH; the compensation
+			// then restores the newest progress if the hold budget expired.
 			h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开工展示未完成",
 				body:  errMessage(err, h.secrets) + " 工单已创建且进度将继续更新在本卡片；请到工单页面核对接下来的进展。",
+				color: "orange"})
+			h.settleProgressHold(id, turn.Item.Issue.ID)
+			h.compensateStartOvertook(id, turn.Item.Issue.ID)
+			return
+		}
+		// No issue was returned bound to this round — but that alone does not
+		// prove none was created: a dispatched create whose outcome stayed
+		// unknown keeps its durable Pending journal. Only a journal-free
+		// failure may claim that nothing was created (#954 结果未明不得宣称未建单).
+		h.eng.mu.Lock()
+		createUnverified := false
+		if c := h.eng.st.st.Convs[id]; c != nil {
+			createUnverified = c.Pending != nil
+		}
+		h.eng.mu.Unlock()
+		if createUnverified {
+			report(auditFailed, errMessage(err, h.secrets), "start development failed; create outcome unverified")
+			h.updateCard(b, msgID, eventID, cardResult{title: "开工未完成，建单结果未核实",
+				body:  errMessage(err, h.secrets) + " 此前提交的建单可能已创建工单，也可能没有，正在按原请求核对：请到工单页面核对；再次点击「开始开发」会先核对原请求，不会重复建单。",
 				color: "orange"})
 			return
 		}
@@ -1020,6 +1042,7 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 			h.recordCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID, "start")
 		}
 		h.settleProgressHold(id, turn.Item.Issue.ID)
+		h.compensateStartOvertook(id, turn.Item.Issue.ID)
 		return
 	}
 	// The create was refused by an existing guard (duplicates awaiting
