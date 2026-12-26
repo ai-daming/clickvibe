@@ -270,7 +270,7 @@ describe('ChatPane: decision cards', () => {
   })
 
   it('does not fall back to the issue digest when a proposal has no version id', async () => {
-    const fetchMock = vi.fn(async () => jsonResponse({ ok: true }))
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
     vi.stubGlobal('fetch', fetchMock)
     const item = makeItem({
       status: 'needs_input',
@@ -933,7 +933,7 @@ describe('#835 composer recipients and operation scope', () => {
   })
 
   it('answers a question only with text; attachments must go to the conversation first', async () => {
-    const fetchMock = vi.fn(async () => jsonResponse({ ok: true }))
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
     vi.stubGlobal('fetch', fetchMock)
     renderChat(makeConv({ issue_id: '42', continued_discussion: true }), makeItem({
       status: 'needs_input',
@@ -1032,7 +1032,7 @@ describe('#876 execution results and wait identity', () => {
   })
 
   it('keeps plain talk and the explicit answer separate when a poll replaces the question', async () => {
-    const fetchMock = vi.fn(async (path: string) => {
+    const fetchMock = vi.fn(async (path: string, _init?: RequestInit) => {
       if (path === '/api/conversations/talk') return jsonResponse({ conversation_id: 'c1', reply: '' })
       return jsonResponse({ ok: true })
     })
@@ -1062,7 +1062,7 @@ describe('#876 execution results and wait identity', () => {
   })
 
   it('never turns a failed hold into an invented question or reply', async () => {
-    const fetchMock = vi.fn(async (path: string) => jsonResponse(path === '/api/conversations/talk' ? { conversation_id: 'c1', reply: '' } : { ok: true }))
+    const fetchMock = vi.fn(async (path: string, _init?: RequestInit) => jsonResponse(path === '/api/conversations/talk' ? { conversation_id: 'c1', reply: '' } : { ok: true }))
     vi.stubGlobal('fetch', fetchMock)
     renderChat(conv2, makeItem({
       status: 'needs_input',
@@ -1080,7 +1080,7 @@ describe('#876 execution results and wait identity', () => {
   })
 
   it('delivers an attachment-only send to the conversation even when a question appears', async () => {
-    const fetchMock = vi.fn(async () => jsonResponse({ ok: true }))
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
     vi.stubGlobal('fetch', fetchMock)
     const view = renderChat(conv2, makeItem())
     const input = screen.getByLabelText('需求讨论输入框')
@@ -1099,7 +1099,7 @@ describe('#876 execution results and wait identity', () => {
   })
 
   it('keeps a running Lead question answer on the explicit path and the talk on the thread', async () => {
-    const fetchMock = vi.fn(async () => jsonResponse({ ok: true }))
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
     vi.stubGlobal('fetch', fetchMock)
     renderChat(conv2, makeItem({ status: 'running', question_id: 'lead-q', result: ask('lead-q') }))
     const input = screen.getByLabelText('需求讨论输入框')
