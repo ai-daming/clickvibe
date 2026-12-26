@@ -576,14 +576,17 @@ func (h *feishuHub) process(job fsJob) {
 	// A converged discussion round adds the round-bound「开始开发」card;
 	// the token on it is the only one the engine will still accept.
 	if err == nil && turn.Item == nil && turn.DevRound != "" {
-		root := job.Root
-		if job.Kind == fsChatP2P {
-			h.eng.mu.Lock()
-			if c := h.eng.st.st.Convs[turn.ConversationID]; c != nil {
+		root, startIssue := job.Root, ""
+		h.eng.mu.Lock()
+		if c := h.eng.st.st.Convs[turn.ConversationID]; c != nil {
+			if job.Kind == fsChatP2P {
 				root = c.Root
 			}
-			h.eng.mu.Unlock()
+			if links := c.issueLinks(); len(links) > 0 {
+				startIssue = links[0].ID
+			}
 		}
+		h.eng.mu.Unlock()
 		key := "feishu-" + job.MsgID + "-start"
 		card := h.startCard(root, turn.DevRound)
 		f := auditFact{Project: routeProject, Entry: auditEntryStartCard, RequestID: key,
@@ -602,6 +605,11 @@ func (h *feishuHub) process(job fsJob) {
 			h.logf("intake: feishu 开始开发卡片发送失败：%s", errMessage(sendErr, h.secrets))
 		} else {
 			h.finishAttempt(att, f)
+			// #954 shared fsRef ledger: the echoed start card joins the
+			// topic's reference scope (bounded fact "start", issue number
+			// only) so a later message can quote this exact card. Best
+			// effort: a ledger failure never fails the delivered card.
+			h.recordCardFSRef(turn.ConversationID, routeProject, startIssue, id, "start")
 		}
 	}
 	// Deliver each part separately and record the per-part fact first: a
