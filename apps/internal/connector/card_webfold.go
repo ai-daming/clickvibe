@@ -75,10 +75,17 @@ func (c *conversation) markWebFolded(requestID string) {
 func (h *feishuHub) captureActionCard(project, issue, requestID string) *actionCardRef {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
-	var plain, with, unproven *conversation
+	// Continuation chat (#952) lets a reused binding host this issue's
+	// pending card, so it folds like any other owning topic; with the
+	// capability off the legacy non-reused-only rule stays in force.
+	multi := h.eng.discussionEnabled("feishu")
+	var plain, plainReused, with, withReused, unproven, unprovenReused *conversation
 	for _, c := range h.eng.st.st.Convs {
-		if c.Kind != "feishu" || c.Reused || c.Root == "" || c.Project != project || !c.hasIssue(issue) ||
+		if c.Kind != "feishu" || c.Root == "" || c.Project != project || !c.hasIssue(issue) ||
 			!h.eng.fsBotMatch(c) || (h.cfg.socketChat != "" && h.cfg.socketChat != c.Chat) {
+			continue
+		}
+		if !multi && c.Reused {
 			continue
 		}
 		// This operation already delivered its fold/receipt on this topic:
@@ -92,18 +99,47 @@ func (h *feishuHub) captureActionCard(project, issue, requestID string) *actionC
 			// shared legacy slot may hold another issue's card, so folding it
 			// could fold the wrong issue's card (#954). Degrade to the
 			// receipt-only path, never a patch from an unproven slot.
-			if unproven == nil && c.ActionCardID != "" && c.ActionCardID != fsActionCardSentinel {
+			if unproven == nil && !c.Reused && c.ActionCardID != "" && c.ActionCardID != fsActionCardSentinel {
 				unproven = c
+				continue
+			}
+			if unprovenReused == nil && c.Reused && c.ActionCardID != "" && c.ActionCardID != fsActionCardSentinel {
+				unprovenReused = c
 			}
 			continue
 		}
 		if slot.ID != "" && slot.ID != fsActionCardSentinel {
-			with = c
-			break
+			// Both an original and a reused binding can carry proven slots
+			// for the same issue (an old topic binding later reused). The
+			// original binding stays authoritative; the ordering only makes
+			// equal proofs deterministic — never a cross-topic fold.
+			if !c.Reused {
+				with = c
+				break
+			}
+			if withReused == nil {
+				withReused = c
+			}
+			continue
 		}
-		if slot.ID == "" && plain == nil {
-			plain = c
+		if slot.ID == "" {
+			if c.Reused {
+				if plainReused == nil {
+					plainReused = c
+				}
+			} else if plain == nil {
+				plain = c
+			}
 		}
+	}
+	if with == nil {
+		with = withReused
+	}
+	if plain == nil {
+		plain = plainReused
+	}
+	if unproven == nil {
+		unproven = unprovenReused
 	}
 	if with == nil {
 		if plain == nil && unproven == nil {
