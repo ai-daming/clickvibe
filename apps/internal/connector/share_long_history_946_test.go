@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,12 +65,25 @@ func TestShareLongHistoryStartRecoversOriginalAgreementThroughProductionEntries(
 		"- 示例域名 https://demo.example.com/ 仅用于说明，不作为硬编码约束\n" +
 		"- 已核实：" + appPath + " 的路由读取方式（归档 cv_read 工具结果与当前项目快照一致）\n" +
 		"- 未核实：分享页子组件边界尚未读取当前源码，按未知处理\n\n" +
+		"## Goal\n" +
+		"- 打开分享链接直达对应项目和工单页面，同址刷新仍留在原页\n" +
+		"- 切换项目或工单后直接复制当前地址栏同样直达；其他有权限成员同样直达\n\n" +
+		"## Non-goals\n" +
+		"- 示例域名不升级为硬编码约束\n" +
+		"- 子页边界核实前不写成已确认事实\n\n" +
+		"## Architecture & Technical Constraints\n" +
+		"- **Architecture impact**: Web 前端路由读取（已核实 " + appPath + "）\n" +
+		"- **Invariants**: 路由解析以 URL 为入口，不引入固定域名\n\n" +
 		"## Acceptance Criteria\n" +
 		"- [ ] 直接打开分享链接直达对应项目和工单页面\n" +
 		"- [ ] 目标页面内刷新仍留在原页面\n" +
 		"- [ ] 切换项目或工单后直接复制当前地址栏，打开后直达对应页面\n" +
 		"- [ ] 其他有权限的成员打开同一链接同样直达，刷新后留在原页面\n" +
-		"- [ ] 示例域名不升级为硬编码约束；子页边界核实前标为未确认"
+		"- [ ] 示例域名不升级为硬编码约束；子页边界核实前标为未确认\n" +
+		"- [ ] 子页边界未核实时页面行为不回退到已核实路由之外\n\n" +
+		"## Verification\n" +
+		"- 复制地址栏直达、同址刷新、切换项目或工单后复制当前地址栏、其他有权限成员打开链接，均观察直达与留页\n\n" +
+		"## Dependencies\nNone"
 	payload, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 		"params": map[string]any{"name": "cv_create_issue", "arguments": map[string]any{"title": title, "body": createBody}},
@@ -78,9 +92,10 @@ func TestShareLongHistoryStartRecoversOriginalAgreementThroughProductionEntries(
 		t.Fatal(err)
 	}
 	// The dump path and payload are baked into the script: the model process
-	// runs in the intake's working directory with no inherited TMPDIR.
-	dump := filepath.Join(os.TempDir(), "share-946-prompt.log")
-	_ = os.Remove(dump)
+	// runs in the intake's working directory with no inherited TMPDIR, so an
+	// absolute test-isolated path is baked in; overlapping runs never share
+	// or delete each other's capture.
+	dump := filepath.Join(t.TempDir(), "prompt.log")
 	script := writeScript(t, "share.sh", fmt.Sprintf(`prompt=$(cat)
 printf '%%s\n%%s\n' "=====ROUND=====" "$prompt" >> %q
 case "$prompt" in
@@ -109,28 +124,69 @@ esac`, dump, string(payload)))
 	h := newArchiveHandler(t, desk, cfg)
 	e := h.eng
 
-	user := "web:basic:alice"
-	ctx := context.Background()
-	first, err := e.Talk(ctx, TalkInput{Project: "demo", User: user, Text: original})
-	if err != nil {
-		t.Fatalf("first talk: %v", err)
+	// The reported entry is the Web console: every round goes through the
+	// real authenticated HTTP routes, not direct engine calls.
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	c := newClient(t, srv)
+	talk := func(body map[string]any) Turn {
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, raw := c.do("POST", "/api/conversations/talk", "application/json", string(b), "alice")
+		if res.StatusCode != 200 {
+			t.Fatalf("talk %d: %s", res.StatusCode, raw)
+		}
+		var turn Turn
+		if err := json.Unmarshal(raw, &turn); err != nil {
+			t.Fatalf("talk turn: %s %v", raw, err)
+		}
+		return turn
 	}
+	first := talk(map[string]any{"project": "demo", "text": original})
 	convID := first.ConversationID
+	if convID == "" {
+		t.Fatal("talk must open a conversation")
+	}
 	// Filler rounds push the original agreement out of the 21-message
 	// window; every round archives its messages through the real outbox.
 	for i := 2; i <= 12; i++ {
-		if _, err := e.Talk(ctx, TalkInput{Project: "demo", User: user, ConversationID: convID,
-			Text: "补充第" + string(rune('0'+i%10)) + "轮：继续讨论分享链接范围"}); err != nil {
-			t.Fatalf("talk %d: %v", i, err)
-		}
+		talk(map[string]any{"project": "demo", "conversation_id": convID,
+			"text": "补充第" + string(rune('0'+i%10)) + "轮：继续讨论分享链接范围"})
 	}
 	// An ordinary follow-up question opens its own round and must not write.
 	if len(desk.createdIssues()) != 0 {
 		t.Fatalf("discussion rounds must not create: %+v", desk.createdIssues())
 	}
-	ready, err := e.Talk(ctx, TalkInput{Project: "demo", User: user, ConversationID: convID, Text: "入口标题用什么比较好？"})
-	if err != nil || !ready.ReadyToDevelop || ready.DevRound == "" {
-		t.Fatalf("follow-up round should converge with a start token: %+v %v", ready, err)
+	ready := talk(map[string]any{"project": "demo", "conversation_id": convID, "text": "入口标题用什么比较好？"})
+	if !ready.ReadyToDevelop || ready.DevRound == "" {
+		t.Fatalf("follow-up round should converge with a start token: %+v", ready)
+	}
+	// The saved conversation keeps the real speakers: the original agreement
+	// stays a user message and assistant rounds never render as user.
+	if res, raw := c.do("GET", "/api/conversations/"+convID, "", "", "alice"); res.StatusCode != 200 {
+		t.Fatalf("conversation view: %d %s", res.StatusCode, raw)
+	} else {
+		var view ConvView
+		if err := json.Unmarshal(raw, &view); err != nil {
+			t.Fatalf("conversation view: %v", err)
+		}
+		sawOriginal, sawAssistant := false, false
+		for _, m := range view.Messages {
+			switch {
+			case m.Text == original:
+				sawOriginal = true
+				if m.Role != "user" {
+					t.Fatalf("original agreement saved with role %q, want user", m.Role)
+				}
+			case m.Role == "assistant":
+				sawAssistant = true
+			}
+		}
+		if !sawOriginal || !sawAssistant {
+			t.Fatalf("conversation view missing original user message or any assistant round: %+v", view.Messages)
+		}
 	}
 
 	// The Start click needs the archived original agreement already durable:
@@ -140,6 +196,7 @@ esac`, dump, string(payload)))
 		defer e.mu.Unlock()
 		return e.st.st.Convs[convID].archiveScope()
 	}()
+	ctx := context.Background()
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		rows, err := desk.IntakeRecords(ctx, protocol.IntakeArchiveFilter{Scope: scope, Kind: protocol.IntakeKindMessage})
@@ -161,12 +218,22 @@ esac`, dump, string(payload)))
 		t.Fatalf("fixture must carry more than the 21-message window: %d live messages", live)
 	}
 
-	if _, err := e.StartDevelopment(ctx, user, convID, ready.DevRound); err != nil {
-		t.Fatalf("start click: %v", err)
+	// The ordinary follow-up before the click must not have written.
+	if n := len(desk.createdIssues()); n != 0 {
+		t.Fatalf("follow-up must not create before the click: %d issues", n)
+	}
+	startBody, _ := json.Marshal(map[string]any{"conversation_id": convID, "round": ready.DevRound})
+	if res, raw := c.do("POST", "/api/conversations/start", "application/json", string(startBody), "alice"); res.StatusCode != 200 {
+		t.Fatalf("start click: %d %s", res.StatusCode, raw)
+	}
+	// A replayed click on the same start entry stays idempotent: the reply
+	// points at the existing issue and nothing new is written.
+	if res, raw := c.do("POST", "/api/conversations/start", "application/json", string(startBody), "alice"); res.StatusCode != 200 || !strings.Contains(string(raw), "Issue #") {
+		t.Fatalf("replayed click must point at the issue: %d %s", res.StatusCode, raw)
 	}
 	created := desk.createdIssues()
 	if len(created) != 1 {
-		t.Fatalf("start click must create exactly one issue: %+v", created)
+		t.Fatalf("start click must create exactly one issue even replayed: %+v", created)
 	}
 	if created[0].Title != title {
 		t.Fatalf("created title = %q", created[0].Title)
@@ -183,6 +250,26 @@ esac`, dump, string(payload)))
 		if !strings.Contains(created[0].Body, want) {
 			t.Fatalf("created body missing %q:\n%s", want, created[0].Body)
 		}
+	}
+	// The written body must follow the real issue-contract template: every
+	// required Section 6 header from docs/issue-contract.md must appear, so
+	// the scripted submission cannot bypass meaningful contract validation.
+	contractRaw, err := os.ReadFile(filepath.Join("..", "..", "..", "docs", "issue-contract.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, header := range []string{"## Problem & Evidence", "## Goal", "## Non-goals",
+		"## Architecture & Technical Constraints", "## Acceptance Criteria", "## Verification", "## Dependencies"} {
+		if !strings.Contains(string(contractRaw), header) {
+			t.Fatalf("fixture drift: contract template lost %q", header)
+		}
+		if !strings.Contains(created[0].Body, header) {
+			t.Fatalf("created body not contract-compliant, missing %q:\n%s", header, created[0].Body)
+		}
+	}
+	// A no-prerequisite body keeps the literal "None" dependency line.
+	if !strings.Contains(created[0].Body, "## Dependencies\nNone") {
+		t.Fatalf("no-prerequisite body must keep the standalone None dependency line:\n%s", created[0].Body)
 	}
 
 	raw, err := os.ReadFile(dump)
