@@ -326,3 +326,55 @@ func TestWebFoldStaleRefCannotDeliverOnOtherBinding954(t *testing.T) {
 		t.Fatalf("fresh receipt must go to the reused topic, got %s", root)
 	}
 }
+
+// The delivered request id was recorded on the reused binding, while the
+// original binding holds the issue's fresh pending card. The capture must
+// consult the whole applicable set before selecting a candidate, so the
+// request returns nil no matter which order the map yields the two
+// conversations in — and a fresh request still selects the original card.
+func TestWebFoldCaptureSilentWhenReusedRecordedRequest954(t *testing.T) {
+	fake := newCardFake()
+	h, desk, _ := newWebFoldHub(t, fake)
+	bindConv(t, h.feishu, "oc_g", "om_root1", "ou_a", "d1", false)
+	h.feishu.eng.mu.Lock()
+	h.feishu.eng.cfg.FeishuDiscussion = true
+	reused := fsOwnedConv(h.feishu.eng, fsIdentity(fsChatGrp, "oc_g", "om_root2", "ou_a"), h.feishu.cfg.Project, "oc_g")
+	reused.Root, reused.IssueID, reused.Reused = "om_root2", "d1", true
+	h.feishu.eng.mu.Unlock()
+
+	cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "paused"})
+	it, err := desk.Item(t.Context(), "demo", "d1")
+	if err != nil {
+		t.Fatalf("item d1: %v", err)
+	}
+	if _, err := h.feishu.sendActions(t.Context(), "om_root1", "key-a", it); err != nil {
+		t.Fatalf("sendActions original: %v", err)
+	}
+	msgA := waitChan(t, fake.cards)
+	if _, err := h.feishu.sendActions(t.Context(), "om_root2", "key-b", it); err != nil {
+		t.Fatalf("sendActions reused: %v", err)
+	}
+	msgB := waitChan(t, fake.cards)
+
+	// The request was already delivered on the reused topic.
+	h.feishu.eng.mu.Lock()
+	reused.markWebFolded("r-order")
+	h.feishu.eng.mu.Unlock()
+
+	// The delivered set is checked before any candidate is picked, so the
+	// answer must not depend on whether the map reaches the original
+	// card-bearing session first or the recorded reused session first.
+	for i := 0; i < 200; i++ {
+		if ref := h.feishu.captureActionCard("demo", "d1", "r-order"); ref != nil {
+			t.Fatalf("capture iteration %d: delivered request must stay silent, got ref %+v", i, ref)
+		}
+	}
+
+	// The candidate priority rules are untouched: a fresh request still
+	// selects the original binding's own card generation.
+	ref := h.feishu.captureActionCard("demo", "d1", "r-order-fresh")
+	if ref == nil || ref.convID == "" || ref.cardID != msgA.msgID || ref.root != "om_root1" || ref.issue != "d1" {
+		t.Fatalf("fresh request must capture the original card: msgA=%s ref=%+v", msgA.msgID, ref)
+	}
+	_ = msgB
+}

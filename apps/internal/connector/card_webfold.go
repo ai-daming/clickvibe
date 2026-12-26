@@ -99,24 +99,23 @@ func (c *conversation) markWebFolded(requestID string) {
 func (h *feishuHub) captureActionCard(project, issue, requestID string) *actionCardRef {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
+	// This operation already delivered its fold and receipt on one
+	// applicable topic: the whole operation is done, and a replayed or
+	// concurrent trigger must never deliver it again on any other applicable
+	// binding (#954). The full-range check runs before any candidate is
+	// selected — a conversation that recorded the request can be reached in
+	// any order, so an in-loop stop at a card-bearing session would miss it.
+	if h.webFoldDeliveredOnAnyApplicable(project, issue, requestID) {
+		return nil
+	}
 	// Continuation chat (#952) lets a reused binding host this issue's
 	// pending card, so it folds like any other owning topic; with the
 	// capability off the legacy non-reused-only rule stays in force.
 	multi := h.eng.discussionEnabled("feishu")
 	var plain, plainReused, with, withReused, unproven, unprovenReused *conversation
-	delivered := false
 	for _, c := range h.eng.st.st.Convs {
 		if c.Kind != "feishu" || c.Root == "" || c.Project != project || !c.hasIssue(issue) ||
 			!h.eng.fsBotMatch(c) || (h.cfg.socketChat != "" && h.cfg.socketChat != c.Chat) {
-			continue
-		}
-		// This operation already delivered its fold/receipt on this topic:
-		// the whole operation is done, and a replayed or concurrent trigger
-		// must never deliver it again on any other applicable binding
-		// (#954). Checked before the binding-shape filters so a replay stays
-		// silent even when the continuation-chat switch has since turned off.
-		if c.webFoldDelivered(requestID) {
-			delivered = true
 			continue
 		}
 		if !multi && c.Reused {
@@ -140,8 +139,11 @@ func (h *feishuHub) captureActionCard(project, issue, requestID string) *actionC
 		if slot.ID != "" && slot.ID != fsActionCardSentinel {
 			// Both an original and a reused binding can carry proven slots
 			// for the same issue (an old topic binding later reused). The
-			// original binding stays authoritative; the ordering only makes
-			// equal proofs deterministic — never a cross-topic fold.
+			// original binding stays authoritative: whichever original
+			// session is seen first wins over any reused one. Convs is a map,
+			// so sibling sessions of the same class are reached in
+			// non-deterministic order — the priority rules pin only the
+			// original-over-reused preference, never a cross-topic fold.
 			if !c.Reused {
 				with = c
 				break
@@ -160,12 +162,6 @@ func (h *feishuHub) captureActionCard(project, issue, requestID string) *actionC
 				plain = c
 			}
 		}
-	}
-	if delivered {
-		// The request already delivered its fold and receipt on one
-		// applicable topic; selecting another binding now would patch a
-		// second card or receipt a second topic for the same operation.
-		return nil
 	}
 	if with == nil {
 		with = withReused
