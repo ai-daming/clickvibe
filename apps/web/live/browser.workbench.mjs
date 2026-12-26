@@ -62,10 +62,24 @@ const facts = async () => {
   if (!res.ok()) throw Error('fixture facts unavailable: ' + res.status())
   return res.json()
 }
+// The fixture model opens a fresh draft session on every talk turn, so more
+// than one conversation can share the title. The original conversation is
+// tracked by its unique list id, captured once after scenario 01.
+let convId = ''
+const captureConvId = async () => {
+  const btn = page.getByRole('button', { name: /分页导出/ }).first()
+  const title = await btn.getAttribute('title')
+  const m = /#([0-9a-f]+)/.exec(title ?? '')
+  if (!m) throw Error('cannot read the bound conversation id from ' + title)
+  convId = m[1]
+}
+const openConv = async () => {
+  await page.getByRole('button', { name: new RegExp('#' + convId + ' 分页导出') }).first().click()
+  await page.getByLabel('需求讨论输入框').waitFor()
+}
 const reopen = async () => {
   await page.reload()
-  await page.getByRole('button', { name: /分页导出/ }).click()
-  await page.getByLabel('需求讨论输入框').waitFor()
+  await openConv()
 }
 
 await record('01-create-issue', async (page) => {
@@ -77,7 +91,8 @@ await record('01-create-issue', async (page) => {
   await page.getByRole('button', { name: '确认建单' }).click()
   await page.getByLabel('需求讨论输入框').waitFor()
   await page.getByTestId('issue-divider').waitFor()
-  return 'draft confirmed, conversation bound (已创建 Issue divider visible)'
+  await captureConvId()
+  return `draft confirmed, conversation ${convId} bound (已创建 Issue divider visible)`
 })
 
 await record('02-explicit-answer-clears-todo', async (page) => {
@@ -201,11 +216,80 @@ await record('06-coexisting-todos', async (page) => {
   return `replacement ask superseded the displayed question; answering cleared exactly one todo; repository user comments ${JSON.stringify(users)}`
 })
 
-await record('07-no-source-issue-record-and-quote', async (page) => {
-  const res = await advance('unbound')
+await record('07-todo-authorize-handoff', async (page) => {
+  const res = await advance('ask')
+  if (!res.ok()) throw Error('fixture ask failed: ' + res.status() + ' ' + (await res.text()))
+  await reopen()
+  const todos = page.getByTestId('conversation-todos')
+  await todos.waitFor()
+  const issueId = (await facts()).issue.id
+  const authorize = page.getByTestId(`conv-todo-authorize-${issueId}`)
+  if (!(await authorize.isVisible())) throw Error('authorize control not shown while the question is pending')
+  const composer = page.getByLabel('需求讨论输入框')
+  const before = await composer.inputValue()
+  await authorize.click()
+  const noteBox = page.getByTestId(`conv-todo-${issueId}`).getByLabel('留言内容')
+  await noteBox.waitFor()
+  const HANDOFF_NOTE = '转交：设计稿已同步到仓库 docs/'
+  await noteBox.fill(HANDOFF_NOTE)
+  await page.getByTestId(`conv-todo-${issueId}`).getByRole('button', { name: '发送留言' }).click()
+  // The hand-off is proven by the repository, not by the composer clearing.
+  let delivered = false
+  let users = []
+  for (let i = 0; i < 40 && !delivered; i++) {
+    const f = await facts()
+    users = f.issue?.user_comments ?? []
+    delivered = users.includes(HANDOFF_NOTE)
+    if (!delivered) await page.waitForTimeout(250)
+  }
+  if (!delivered) throw Error('hand-off note never reached the repository comments: ' + JSON.stringify(users))
+  // The private assistant composer keeps its draft and identity.
+  if ((await composer.inputValue()) !== before) throw Error('hand-off changed the assistant composer draft')
+  // Revoking drops the channel entirely.
+  await page.getByTestId(`conv-todo-revoke-${issueId}`).click()
+  if (await page.getByLabel('留言内容').count()) throw Error('note channel survived revocation')
+  return `authorized hand-off read back from repository comments ${JSON.stringify(users)}; assistant composer untouched; revoke relocked the channel`
+})
+
+await record('08-coexisting-todos-two-claims', async (page) => {
+  let res = await advance('unbound')
   if (!res.ok()) throw Error('fixture unbound failed: ' + res.status() + ' ' + (await res.text()))
+  res = await advance('claim2')
+  if (!res.ok()) throw Error('fixture claim2 failed: ' + res.status() + ' ' + (await res.text()))
+  const f0 = await facts()
+  if (!f0.issue?.question_id || !f0.issue2?.question_id) {
+    throw Error(`expected two coexisting questions: issue=${f0.issue?.question_id} issue2=${f0.issue2?.question_id}`)
+  }
   await page.reload()
-  // Open the standalone ticket detail through the real 工单列表 entry.
+  // Both tickets owe an answer at the same time. The second ticket is not
+  // associated with this conversation, so its todo lives in 待我处理.
+  await page.getByTestId('conversation-todos').waitFor()
+  await page.getByRole('button', { name: '待我处理' }).click()
+  const secondRow = page.getByTestId(`todo-row-example-${f0.issue2.id}`)
+  await secondRow.waitFor()
+  const rowText = await secondRow.textContent()
+  if (!rowText.includes('导出PDF')) throw Error('second ticket row lost its title: ' + rowText)
+  await page.getByRole('button', { name: '全部会话' }).click()
+  await openConv()
+  const issueId = f0.issue.id
+  await page.getByLabel('需求讨论输入框').fill('样式由值班评审确认')
+  await page.getByTestId('send-answer').click()
+  await page.waitForFunction(() => !document.querySelector('[data-testid="decision-waiting"]'))
+  const f1 = await facts()
+  if (f1.issue?.question_id) throw Error('first question not cleared after the answer')
+  if (!f1.issue2?.question_id) throw Error('the other ticket\'s coexisting todo was cleared by the first answer')
+  if ((f1.issue2.user_comments ?? []).length !== 0) {
+    throw Error('the answer leaked into the second ticket: ' + JSON.stringify(f1.issue2.user_comments))
+  }
+  return 'two claims owed answers at once; answering the first cleared only its own todo; the second stays pending with no leaked comment'
+})
+
+await record('09-no-source-issue-record-and-quote', async (page) => {
+  const unbound = (await facts()).issue2.id
+  await page.reload()
+  // Open the standalone ticket detail through the real 工单列表 entry. The
+  // unbound issue holds the second claim's live question, so a concrete
+  // record quote exists.
   await page.getByRole('button', { name: '工单列表' }).click()
   await page.getByText('导出PDF').first().waitFor()
   await page.getByText('导出PDF').first().click()
@@ -213,20 +297,38 @@ await record('07-no-source-issue-record-and-quote', async (page) => {
   await detail.waitFor()
   // No source conversation: the record is still readable, and asking with
   // a quote goes to a new conversation (never to a bound original).
-  await detail.getByTestId('ticket-quote-event').first().waitFor().catch(() => {})
-  const quoteButton = detail.getByRole('button', { name: /引用/ }).first()
+  const quoteLabel = await detail.getByTestId('ticket-quote-question').textContent()
+  const quoteButton = detail.getByTestId('ticket-quote-question')
   await quoteButton.click()
-  await page.getByTestId('composer-quote').waitFor()
-  const composer = page.getByLabel('需求讨论输入框')
-  if (!(await composer.isEnabled())) throw Error('composer disabled for a quote aimed at a new conversation')
-  const quoteText = '请评估导出PDF 的优先级'
-  await composer.fill(quoteText)
+  // The quote is confirmed by an explicit target choice in the detail.
+  const askNew = detail.getByTestId('ticket-quote-ask-new')
+  await askNew.waitFor()
+  await askNew.click()
+  // Source-less: askWithQuote('new') navigates to 新建需求 itself, and the
+  // quote rides in the FIRST message of the new conversation.
+  const chip = page.getByTestId('start-quote')
+  await chip.waitFor()
+  const chipText = await chip.textContent()
+  if (!chipText.includes(unbound) || !chipText.includes('团队问题')) {
+    throw Error('start quote lost the record identity: ' + chipText)
+  }
+  await page.getByLabel('需求描述').fill('请基于引用评估导出PDF')
   await page.keyboard.press('Control+Enter')
-  await page.getByText(quoteText).first().waitFor()
-  return 'unbound issue opened its standalone detail from 工单列表; quote rode into a new conversation without a source'
+  await page.getByRole('button', { name: '确认建单' }).click()
+  await page.getByLabel('需求讨论输入框').waitFor()
+  const before = await facts()
+  const quoteText = '请评估导出PDF 的优先级'
+  await page.getByLabel('需求讨论输入框').fill(quoteText)
+  await page.getByTestId('workspace').getByRole('button', { name: '发送' }).click()
+  await page.getByTestId('workspace').getByText(quoteText).first().waitFor()
+  const after = await facts()
+  if (JSON.stringify(after.issue.user_comments) !== JSON.stringify(before.issue.user_comments)) {
+    throw Error(`quoted ask leaked into the repository: ${JSON.stringify(after.issue.user_comments)}`)
+  }
+  return `unbound issue detail opened from 工单列表; start-quote chip (${quoteLabel?.trim()}) rode into the new conversation's first message; repo comments unchanged (${after.issue.user_comments.length})`
 })
 
-await record('08-cross-project-switch', async (page) => {
+await record('10-cross-project-switch', async (page) => {
   // Leave 'example' for the second project and come back: the conversation,
   // its draft and any pending todo must survive without cross-project mixing.
   await page.getByLabel('选择项目').selectOption({ label: 'other' })
@@ -236,8 +338,7 @@ await record('08-cross-project-switch', async (page) => {
   await otherComposer.fill('其他项目探针')
   await page.keyboard.press('Escape')
   await page.getByLabel('选择项目').selectOption({ label: 'example' })
-  await page.getByRole('button', { name: /分页导出/ }).click()
-  await page.getByLabel('需求讨论输入框').waitFor()
+  await openConv()
   const stale = await page.getByTestId('composer-quote').count()
   if (stale > 0) throw Error('a quote survived the cross-project switch')
   const f = await facts()
@@ -253,31 +354,44 @@ await record('08-cross-project-switch', async (page) => {
     baseURL: base,
     extraHTTPHeaders: AUTH,
     viewport: { width: 390, height: 844 },
+    storageState: await context.storageState(),
   })
   const npage = await narrow.newPage()
   npage.setDefaultTimeout(15000)
   const nrecord = async (name, fn) => {
     const started = Date.now()
-    const saved = page
     try {
-      page = npage
-      const detail = await fn()
+      const detail = await fn(npage)
       results.push({ name, status: 'pass', seconds: (Date.now() - started) / 1000, detail: detail ?? '' })
       await npage.screenshot({ path: join(outDir, name + '-pass.png'), fullPage: false })
     } catch (err) {
       failed++
       results.push({ name, status: 'fail', seconds: (Date.now() - started) / 1000, error: String(err).slice(0, 2000) })
       try { await npage.screenshot({ path: join(outDir, name + '-fail.png') }) } catch {}
-    } finally {
-      page = saved
     }
   }
-  await nrecord('09-narrow-screen-list-and-composer', async () => {
+  await nrecord('11-narrow-screen-list-and-composer', async (npage) => {
     await npage.goto('/')
-    await npage.getByLabel('选择项目').selectOption({ label: 'example' })
+    // The picker can be collapsed behind the shell on a narrow viewport;
+    // the conversation list itself must stay reachable.
+    const picker = npage.getByLabel('选择项目')
+    if (await picker.isVisible().catch(() => false)) {
+      await picker.selectOption({ label: 'example' })
+    }
     // The bound conversation stays reachable on a narrow screen and its
     // per-start groups can expand.
-    await npage.getByRole('button', { name: /分页导出/ }).click()
+    const composer = npage.getByLabel('需求讨论输入框')
+    if (!(await composer.isVisible().catch(() => false))) {
+      // On a narrow viewport the list lives behind the navigation drawer.
+      const burger = npage.getByRole('button', { name: '打开导航' })
+      if (await burger.isVisible().catch(() => false)) {
+        await burger.click()
+        await npage.getByRole('button', { name: new RegExp('#' + convId + ' 分页导出') }).first().click()
+        await npage.getByRole('button', { name: '关闭导航' }).click().catch(() => {})
+      } else {
+        await npage.getByRole('button', { name: new RegExp('#' + convId + ' 分页导出') }).first().click()
+      }
+    }
     await npage.getByLabel('需求讨论输入框').waitFor()
     const expand = npage.getByRole('button', { name: /的开工分组/ }).first()
     if (await expand.isVisible()) {

@@ -87,8 +87,8 @@ func TestWorkbenchServe(t *testing.T) {
 	}
 	runtime := t.TempDir()
 	var mu sync.Mutex
-	var live *node.Client
-	var issue string
+	var live, live2 *node.Client
+	var issue, issue2 string
 	ask := map[string]p.Comment{
 		"pause": {RequestID: "hold-question", Role: "lead", NeedsInput: true, Text: "需要哪种格式？"},
 		"ask":   {RequestID: "live-question", Role: "lead", NeedsInput: true, Text: "每页多少条？"},
@@ -116,6 +116,26 @@ func TestWorkbenchServe(t *testing.T) {
 		}
 		c, ok := ask[step]
 		if !ok {
+			if step == "claim2" {
+				// A second claim on the unbound issue holds its own Lead
+				// question at the same time as the first claim's question,
+				// so two tickets owe an answer at once.
+				j, e := desk.Claim(ctx)
+				if e != nil {
+					return e
+				}
+				if j.Claim == "" {
+					return errors.New("second claim is empty")
+				}
+				issue2 = j.Issue.ID
+				if live2 == nil {
+					live2 = node.NewClient(srv.URL, "exec", j.Claim, t.TempDir())
+				}
+				if err := live2.Log(ctx, p.Event{Agent: "team", Role: "system", Kind: "start", ID: "team.claim2"}); err != nil {
+					return err
+				}
+				return live2.Comment(ctx, p.Comment{RequestID: "hold-question-3", Role: "lead", NeedsInput: true, Text: "第二张工单：样式规范由谁确认？"})
+			}
 			if step != "unbound" {
 				return fmt.Errorf("unexpected step %q", step)
 			}
@@ -171,6 +191,20 @@ func TestWorkbenchServe(t *testing.T) {
 		}
 		facts["issue"] = map[string]any{"id": issue, "status": it.Status, "question_id": it.QuestionID, "user_comments": users}
 		facts["claim"] = claim
+		if issue2 != "" {
+			it2, cs2, err := desk.Discussion(r.Context(), pr.Name, issue2)
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			var users2 []string
+			for _, c := range cs2 {
+				if c.Role == "user" {
+					users2 = append(users2, c.Text)
+				}
+			}
+			facts["issue2"] = map[string]any{"id": issue2, "status": it2.Status, "question_id": it2.QuestionID, "user_comments": users2}
+		}
 		writeJSONFix(w, facts)
 	})
 	<-ctx.Done()
