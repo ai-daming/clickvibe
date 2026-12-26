@@ -42,7 +42,7 @@ func current(c *conversation) *draft {
 // its attachments) before the in-flight round closes, which invalidates every
 // derived result that round has not published yet. The caller then waits for
 // that round and continues as its own round over the latest messages.
-func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, files []Attachment) (Turn, error) {
+func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, files []Attachment, rec *protocol.TicketRecordRef) (Turn, error) {
 	defer e.mu.Unlock()
 	if c.Pending != nil {
 		// Only resume the already authorized, journalled operation (also after
@@ -108,7 +108,7 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 	if c.busy {
 		var journalled string
 		var err error
-		if journalled, err = e.queueDuringRoundLocked(ctx, c, text, files); err != nil {
+		if journalled, err = e.queueDuringRoundLocked(ctx, c, text, files, rec); err != nil {
 			return Turn{}, err
 		}
 		// The event is durable. If the round we waited for ended with an
@@ -126,9 +126,9 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 			return e.continueJournalledLocked(ctx, c, resume, journalled)
 		}
 		text, files = "", nil
-		return e.startRoundLocked(ctx, c, text, files, journalled)
+		return e.startRoundLocked(ctx, c, text, files, journalled, rec)
 	}
-	return e.startRoundLocked(ctx, c, text, files, "")
+	return e.startRoundLocked(ctx, c, text, files, "", rec)
 }
 
 // journalAcceptedEventLocked registers the round's materials and journals
@@ -200,7 +200,7 @@ func (e *Engine) continueJournalledLocked(ctx context.Context, c *conversation, 
 	if e.cfg.Intake.URL == "" {
 		return Turn{}, disabledKept
 	}
-	turn, err := e.startRoundLocked(ctx, c, "", nil, id)
+	turn, err := e.startRoundLocked(ctx, c, "", nil, id, nil)
 	if err != nil {
 		return Turn{}, err
 	}
@@ -226,7 +226,7 @@ func (e *Engine) resumeReplyLocked(ctx context.Context, c *conversation) (Turn, 
 // round is running: materials, event id and text all enter the same session
 // before the round closes, so no derived readback can publish over it.
 // Entered and returned with e.mu held; returns with the round closed.
-func (e *Engine) queueDuringRoundLocked(ctx context.Context, c *conversation, text string, files []Attachment) (string, error) {
+func (e *Engine) queueDuringRoundLocked(ctx context.Context, c *conversation, text string, files []Attachment, rec *protocol.TicketRecordRef) (string, error) {
 	if e.cfg.Intake.URL == "" {
 		// 讨论服务停用时保留输入（仅已切换渠道，#952），再如实报告。
 		if e.discussionEnabled(c.Kind) {
@@ -255,7 +255,7 @@ func (e *Engine) queueDuringRoundLocked(ctx context.Context, c *conversation, te
 	for _, a := range files {
 		e.enqueueAttachmentFactLocked(c, a, now)
 	}
-	e.appendMessageLocked(c, message{At: now, Role: "user", RequestID: id, Text: text, Attachments: files})
+	e.appendMessageLocked(c, message{At: now, Role: "user", RequestID: id, Text: text, Attachments: files, Record: rec})
 	trimMessages(c)
 	if err := e.saveLocked(); err != nil {
 		return "", err
@@ -304,7 +304,7 @@ func roundMessageWindow(c *conversation, triggerID string) []message {
 // startRoundLocked journals one user event (unless it was already journalled
 // while queued behind a running round, id non-empty) and runs its round.
 // Entered and returned with e.mu held; owns the busy flag.
-func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text string, files []Attachment, id string) (Turn, error) {
+func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text string, files []Attachment, id string, rec *protocol.TicketRecordRef) (Turn, error) {
 	if e.cfg.Intake.URL == "" {
 		// 讨论服务停用时保留输入（仅已切换渠道，#952）：消息先登记落盘，
 		// 之后恢复讨论时它就在历史里，绝不丢失；旧路由保持原语义。已在
@@ -368,7 +368,7 @@ func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text str
 		for _, a := range files {
 			e.enqueueAttachmentFactLocked(c, a, c.UpdatedAt)
 		}
-		appended := e.appendMessageLocked(c, message{At: c.UpdatedAt, Role: "user", Text: text, Attachments: files})
+		appended := e.appendMessageLocked(c, message{At: c.UpdatedAt, Role: "user", Text: text, Attachments: files, Record: rec})
 		triggerID, triggerSeq = appended.ID, appended.Seq
 		trimMessages(c)
 	} else {

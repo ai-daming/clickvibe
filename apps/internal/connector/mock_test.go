@@ -27,6 +27,7 @@ type mockDesk struct {
 	audits     []protocol.Event
 	createErr  error
 	actErr     error
+	commentErr error
 	pinErr     error
 	pinned     []string
 	createHook func()
@@ -135,6 +136,9 @@ func (m *mockDesk) Comments(_ context.Context, project, issue string) ([]protoco
 func (m *mockDesk) Comment(_ context.Context, project, issue string, c protocol.Comment) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.commentErr != nil {
+		return m.commentErr
+	}
 	c.ID = project + "/" + issue + "/" + fmt.Sprint(len(m.comments)+1)
 	if c.At.IsZero() {
 		c.At = time.Now()

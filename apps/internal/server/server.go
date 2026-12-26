@@ -1294,6 +1294,14 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	// returned, so a lost-response retry is never refused as stale.
 	if a.ExpectedWaitID != nil {
 		if e := s.checkWaitIdentity(a, pr, i.ID, &d); e != nil {
+			// A stale wait identity on a Web reply is a locally decidable
+			// conflict, never an unknown outcome: map it to the reply-guard
+			// sentinel so the transport layers answer 409 (refresh and
+			// re-decide) instead of a generic failure. Other sources keep
+			// the plain refusal unchanged.
+			if a.Source == "web" && a.Action == "reply" {
+				return fmt.Errorf("%w（%s）", p.ErrReplyConflict, e)
+			}
 			return e
 		}
 	}
