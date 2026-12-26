@@ -845,6 +845,14 @@ type requestReceipt struct {
 	// absent; later calls report the current state instead of removing
 	// again.
 	IgnoreRemoved bool `json:"ignoreRemoved,omitempty"`
+	// IgnoreProof is the bounded opaque credential a proof host minted
+	// from the original create response (#951). It is bound to this
+	// receipt in the same write as the digest and issue, is handed back
+	// only to the same host to verify a later removal, and is never
+	// reconstructed from a read-back, a marker search or a lost response:
+	// none of those carry the credential. It is never logged or echoed.
+	// Legacy receipts and non-proof hosts leave it empty.
+	IgnoreProof string `json:"ignoreProof,omitempty"`
 }
 
 func (s *Server) Create(ctx context.Context, name, title, body, id string) (p.Issue, error) {
