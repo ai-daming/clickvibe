@@ -129,10 +129,6 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     text: string
     accepted?: boolean
   } | null>(null)
-  // A plain send never answers the shown question (#950): it only adds an
-  // issue comment through the talk path. Answering free text is an explicit
-  // gesture bound to the exact shown question, like an option click.
-  const [answerFor, setAnswerFor] = useState<{ questionId: string; waitId: string } | null>(null)
   const [optionError, setOptionError] = useState<{ questionId: string; waitId: string; message: string } | null>(null)
   // Shown when an answer belonged to a question that has since changed or
   // been answered: the old answer is never applied to the new question, and
@@ -158,7 +154,6 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     setText('')
     setAtts({ files: [], refs: [] })
     setDraftWaitId(null)
-    setAnswerFor(null)
     setInputOwner('private-draft')
   }, [])
   const intake = useIntakeOperation(conv, roundTimeoutMs, onRefresh, readIntakeSnapshot, clearComposer)
@@ -180,11 +175,10 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   const waitId = itemWaitId(item)
   const currentQuestionId = item?.question_id ?? ''
   const convIssueId = conv.issue_id ?? ''
-  const answerGestureLive = !!answerFor && answerFor.questionId === currentQuestionId && answerFor.waitId === waitId
   // A live question keeps a plain send on the talk path; answering is an
   // explicit gesture (option click or 「答复问题」) or an unclassified hold
   // clarification, never an inference from needs_input with a question shown.
-  const wantsReply = retryUpload || retryReply || answerGestureLive ||
+  const wantsReply = retryUpload || retryReply ||
     (!retryTalk && item?.status === 'needs_input' && !currentQuestion(item))
   const activeLead = item?.status === 'running' && item.progress?.stage !== '等待合入'
   const expectedWaitId = draftWaitId ?? waitId
@@ -197,7 +191,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   // Lead question binds to the question ID the desk exposed.
   const commentWaitId = currentQuestion(item) ? waitId : activeLead ? item?.question_id ?? '' : ''
   const resultNotice = issueNotice(item)
-  const recipient = composerRecipient(devMode, item, activeLead, answerGestureLive)
+  const recipient = composerRecipient(devMode, item, activeLead)
   const lastLead = [...(issueMessages ?? conv.messages)].reverse().find((message) => message.role === 'lead')
   const leadReceipt = JSON.stringify([lastLead?.at, lastLead?.text])
   useEffect(() => {
@@ -256,7 +250,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   }
 
   const send = async (explicitAnswer = false) => {
-    const answering = answerGestureLive || (explicitAnswer && !!currentQuestion(item))
+    const answering = explicitAnswer && !!currentQuestion(item)
     const replyRound = wantsReply || answering
     if (composerDisabled || sending.current || optionSending.current || draftNeedsReview) return
     setError(null)
@@ -268,6 +262,14 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     }
     if (!trimmed && !atts.files.length && !validRefs.length) {
       setError('请输入消息或添加附件')
+      return
+    }
+    if (replyRound && retryTalk && !retryUpload) {
+      // #950: an unresolved plain comment with the same content keeps its
+      // own request identity. An answer gesture must not fork a second
+      // upload (new id) beside it — the original comment has to be
+      // reconciled on its own endpoint first (#876).
+      setError('上一条相同内容的工单留言结果未确认。请先用「发送」核对原留言，再答复问题。')
       return
     }
     if (!devMode) {
@@ -377,7 +379,6 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         if (talkIntent.leadReceipt !== null) setWaitingForLead(talkIntent.leadReceipt)
       }
       setText('')
-      setAnswerFor(null)
       // An unresolved reply only reconciles its original text. Files added
       // afterwards remain available for a separate send.
       if (!retryReply) setAtts({ files: [], refs: [] })
@@ -786,19 +787,17 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     </section>
   )
 }
-function composerRecipient(devMode: boolean, item: Item | undefined, activeLead: boolean, answering: boolean) {
+function composerRecipient(devMode: boolean, item: Item | undefined, activeLead: boolean) {
   if (!devMode) return { label: '需求讨论 · 私有', placeholder: '继续描述或补充需求…' }
   const proposalNote = item?.proposal
     ? '正文修改提案请在「工单正文」中采纳或拒绝；这里的留言不会代替正文决定。'
     : ''
   if (currentQuestion(item)) {
-    return answering
-      ? { label: '答复 · 同步至工单评论', detail: proposalNote || undefined, placeholder: '输入答复…' }
-      : {
-          label: '工单留言 · 不结束当前问题',
-          detail: ['发送仅作为工单留言，不会答复当前问题；要答复，请点击问题选项或选择「答复问题」。', proposalNote].filter(Boolean).join(' '),
-          placeholder: '给团队留言或补充说明…',
-        }
+    return {
+      label: '工单留言 · 不结束当前问题',
+      detail: ['发送仅作为工单留言，不会答复当前问题；要答复，请点击问题选项或选择「答复问题」。', proposalNote].filter(Boolean).join(' '),
+      placeholder: '给团队留言或补充说明…',
+    }
   }
   if (activeLead) return { label: 'Lead · 同步至工单评论', detail: proposalNote || undefined, placeholder: '给 Lead 留言…' }
   if (item?.status === 'needs_input') {

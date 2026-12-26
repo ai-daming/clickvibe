@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ChatPane from './components/ChatPane'
 import { jsonResponse, makeConv, makeItem } from './test/helpers'
@@ -149,5 +149,75 @@ describe('#950 plain comment vs explicit answer', () => {
     const [first, retry] = fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init?.body)))
     expect(first).toMatchObject({ action: 'reply', text: '方案 B', expected_wait_id: 'q-old' })
     expect(retry).toEqual(first)
+  })
+
+  it('refuses to fork an answer while an identical plain comment has an unknown receipt, then reconciles the original comment', async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderChat(makeConv({ issue_id: '42' }), activeQuestion('q-heic'), [
+      lead('请选择模型方案', 'q-heic', ['方案 A', '方案 B']),
+    ])
+    const input = screen.getByLabelText('开发对话输入框')
+    await user.type(input, 'HEIC 支持反馈')
+    fireEvent.paste(input, { clipboardData: { files: [new File(['shot'], 'note.png', { type: 'image/png' })] } })
+    await user.click(screen.getByRole('button', { name: '发送' }))
+    expect(await screen.findByTestId('intent-pending')).toHaveTextContent('工单留言')
+    const [first] = fetchMock.mock.calls
+    const firstPayload = JSON.parse(String((first![1]?.body as FormData).get('payload')))
+    // The answer gesture must not skip the unresolved plain comment: it
+    // never issues a second request beside the original talk identity.
+    await user.click(screen.getByTestId('send-answer'))
+    expect(screen.getByRole('alert')).toHaveTextContent('上一条相同内容的工单留言结果未确认')
+    expect(fetchMock).toHaveBeenCalledOnce()
+    // The ordinary send reconciles the exact original comment: same
+    // endpoint, same request id, same payload.
+    await user.click(screen.getByRole('button', { name: '发送' }))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    const [retryPath, retryInit] = fetchMock.mock.calls[1]
+    expect(retryPath).toBe('/api/conversations/talk')
+    expect(first![0]).toBe('/api/conversations/talk')
+    const retryPayload = JSON.parse(String((retryInit?.body as FormData).get('payload')))
+    expect(retryPayload.request_id).toBe(firstPayload.request_id)
+    expect(retryPayload).toEqual(firstPayload)
+    expect(fetchMock.mock.calls.filter(([p]) => p === '/api/actions')).toHaveLength(0)
+  })
+
+  it('keeps an explicit reply with attachments on the original upload identity when the question is replaced during a lost receipt', async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    const view = renderChat(makeConv({ issue_id: '42' }), activeQuestion('q-old'), [
+      lead('请选择模型方案', 'q-old', ['方案 A', '方案 B']),
+    ])
+    const input = screen.getByLabelText('开发对话输入框')
+    await user.type(input, '方案 B，附截图')
+    fireEvent.paste(input, { clipboardData: { files: [new File(['shot'], 'draft.png', { type: 'image/png' })] } })
+    await user.click(screen.getByTestId('send-answer'))
+    // The files-only upload rides the talk path; its receipt is lost.
+    expect(await screen.findByTestId('intent-pending')).toHaveTextContent('附件发送')
+    const [uploadPath, uploadInit] = fetchMock.mock.calls[0]
+    expect(uploadPath).toBe('/api/conversations/talk')
+    const uploadPayload = JSON.parse(String((uploadInit?.body as FormData).get('payload')))
+    expect(uploadPayload).toMatchObject({ text: '', expected_wait_id: 'q-old' })
+    // The question is replaced while the upload receipt is unknown. The
+    // shared-null replyHold must never let the old reply slip through to
+    // the new question: the retry reconciles the original upload (same
+    // endpoint and request id) and then blocks the reply text.
+    view.update(makeConv({ issue_id: '42' }), activeQuestion('q-new'), [
+      lead('请选择新模型方案', 'q-new', ['方案 A', '方案 B']),
+    ])
+    await user.click(screen.getByTestId('send-answer'))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+    const [retryPath, retryInit] = fetchMock.mock.calls[1]
+    expect(retryPath).toBe('/api/conversations/talk')
+    const retryPayload = JSON.parse(String((retryInit?.body as FormData).get('payload')))
+    expect(retryPayload.request_id).toBe(uploadPayload.request_id)
+    expect(retryPayload.expected_wait_id).toBe('q-old')
+    expect(fetchMock.mock.calls.filter(([p]) => p === '/api/actions')).toHaveLength(0)
+    expect(screen.getByRole('alert')).toHaveTextContent('工单状态已变化')
+    expect(screen.getByTestId('sent-attachments')).toHaveTextContent('draft.png')
   })
 })
