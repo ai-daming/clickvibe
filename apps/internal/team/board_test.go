@@ -480,7 +480,19 @@ func TestBoardAfterHandoff(t *testing.T) {
 			if r := boardCall(t, s, 4, "cv_"+tc.action, tc.args); !r.IsError {
 				t.Fatal("second handoff accepted")
 			}
-			if s.next.Action != tc.action || s.next.recorded != first.recorded || s.next.Summary != first.Summary || s.claimNow() != "" || !slices.Equal(tm.inbox[tc.id], []msg{{From: "lead", Text: "next task"}, {From: "system", Text: "board read failed: board offline. Continue without the board."}}) {
+			inboxOK := func() bool {
+				want := []msg{{From: "lead", Text: "next task"}, {From: "system", Text: "board read failed: board offline. Continue without the board."}}
+				if !slices.EqualFunc(tm.inbox[tc.id], want, func(a, b msg) bool { return a.From == b.From && a.Text == b.Text }) {
+					return false
+				}
+				for _, v := range tm.inbox[tc.id] {
+					if v.Group || len(v.Mentions) != 0 {
+						return false
+					}
+				}
+				return true
+			}()
+			if s.next.Action != tc.action || s.next.recorded != first.recorded || s.next.Summary != first.Summary || s.claimNow() != "" || !inboxOK {
 				t.Fatal("chat changed the decision or consumed follow-up work")
 			}
 			if tc.id == "rev" && (first.recorded == nil || len(sink.reviewRounds) != 1) {

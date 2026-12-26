@@ -72,7 +72,7 @@ type Specialist struct {
 
 // reservedIDs name built-in participants. They are never valid identifiers
 // for members or definitions, so no configuration can impersonate them.
-var reservedIDs = map[string]bool{"lead": true, "review": true, "reviewer": true, "team": true, "system": true}
+var reservedIDs = map[string]bool{"lead": true, "review": true, "reviewer": true, "team": true, "system": true, "all": true}
 
 // ValidID reports whether id is a safe opaque identifier: 1–64 characters of
 // [A-Za-z0-9._-], never "." or "..", never a reserved participant name.
@@ -488,6 +488,10 @@ type Event struct {
 	// WorkerDigest is the requirement version covered by this Worker done
 	// event. Older events did not record that version.
 	WorkerDigest string `json:"worker_digest,omitempty"`
+	// Mentions lists the member IDs a group message (To "all") explicitly
+	// at-marked. It is additive: private messages and older events leave it
+	// empty, and it carries only identifiers, never message bodies.
+	Mentions []string `json:"mentions,omitempty"`
 	// Call, Provider, Model, Result and PR are optional structured
 	// identifiers a producer may record explicitly: they let the log
 	// filters select an exact call, provider, model, result or pull

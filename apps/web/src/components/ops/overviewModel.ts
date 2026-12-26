@@ -249,6 +249,123 @@ export function memberTitle(m: MemberCapsule): string {
   return parts.join(' · ')
 }
 
+// ---- #959 open-list handling priority ----
+
+/** Handling-priority bucket (issue #959), lower sorts earlier:
+ *  0 待审批 / 待回复 — approval, needs_input, waiting, or any row carrying a
+ *    live question_id (a running item with an unanswered Lead question
+ *    still waits on the user first);
+ *  1 执行中 — running and starting;
+ *  2 待领取 — available;
+ *  3 受阻等待 — blocked (dependency, CI checks, retries and other blocks);
+ *  4 已暂停 — paused;
+ *  5 anything else (unrecognized statuses) — last, still visible and
+ *    openable, ordered by the same time rule. */
+export function openPriority(it: Item): number {
+  if (it.question_id) return 0
+  switch (it.status) {
+    case 'approval':
+    case 'needs_input':
+    case 'waiting':
+      return 0
+    case 'running':
+    case 'starting':
+      return 1
+    case 'available':
+      return 2
+    case 'blocked':
+      return 3
+    case 'paused':
+      return 4
+    default:
+      return 5
+  }
+}
+
+/** The issue's creation instant at full protocol precision, or null when
+ *  missing or unparseable — never a fallback to the number, first start or
+ *  an update time (issue #959 contract). RFC3339 fractional digits beyond
+ *  whole milliseconds are kept as a digit string: Date.parse alone collapses
+ *  distinct Go RFC3339Nano instants such as .123000001Z and .123000002Z.
+ *  Both branches share one primary unit — epoch milliseconds — so an
+ *  RFC3339 instant and a fallback parseable instant of the same moment
+ *  compare on the same scale; only RFC3339 keeps sub-millisecond digits as
+ *  a tie-breaker (fallback formats have no finer precision). */
+interface CreatedKey {
+  /** Epoch milliseconds (both branches: Date.parse at whole-ms). */
+  ms: number
+  /** Sub-millisecond digits with trailing zeros trimmed; '' when none. */
+  frac: string
+}
+// (frac holds only fractional digits beyond the first three, i.e. beyond ms.)
+
+const RFC3339_RE = /^(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2})(\.\d+)?([Zz]|[+-]\d{2}:\d{2})?$/
+
+function createdAtKey(it: Item): CreatedKey | null {
+  const raw = it.issue?.created_at
+  if (typeof raw !== 'string' || raw === '') return null
+  const m = RFC3339_RE.exec(raw)
+  if (m) {
+    // The UTC producers (internal/host/github/github.go,
+    // internal/host/local.go) always emit a trailing Z; a missing zone is
+    // read as UTC so a naive RFC3339 body still compares deterministically.
+    // Whole-millisecond epoch from the full string is the shared primary
+    // unit; only digits beyond ms remain as a tie-breaker.
+    const full = m[3] === undefined ? m[1] + (m[2] ?? '') + 'Z' : raw
+    const ms = Date.parse(full)
+    if (!Number.isFinite(ms)) return null
+    return { ms, frac: (m[2] ?? '').slice(4).replace(/0+$/, '') }
+  }
+  // Documented fallback for other parseable formats (e.g. date-only):
+  // whole-millisecond resolution on the same epoch-ms scale, no
+  // sub-millisecond digits.
+  const t = Date.parse(raw)
+  return Number.isFinite(t) ? { ms: t, frac: '' } : null
+}
+
+/** Newest first. The primary unit is whole-millisecond epoch time for both
+ *  branches; sub-millisecond RFC3339 digits compare numerically by
+ *  zero-padding to the longer length, so equal instants written with
+ *  different digit counts (.123Z vs .123000Z) compare equal. */
+function compareCreatedDesc(a: CreatedKey, b: CreatedKey): number {
+  if (a.ms !== b.ms) return b.ms - a.ms
+  const width = Math.max(a.frac.length, b.frac.length)
+  const fa = a.frac.padEnd(width, '0')
+  const fb = b.frac.padEnd(width, '0')
+  return fa === fb ? 0 : fa < fb ? 1 : -1
+}
+
+/** Shared stable open-list order (#959): priority buckets first, then a
+ *  total order within each bucket — items with a parseable created_at sort
+ *  newest first at the protocol's full fractional precision (Go RFC3339Nano
+ *  digits — a plain Date.parse would collapse .123000001Z and .123000002Z);
+ *  items with a missing or unparseable time always come after
+ *  all valid times in the same bucket and keep the caller's input order
+ *  among themselves (a consistent, transitive comparison: the previous
+ *  "fall back to input order whenever either side lacks a time" variant was
+ *  non-transitive and could leave [older, missing, newer] unchanged). Equal
+ *  instants — including the same moment written with different fractional
+ *  digit counts — and bucket-equal rows keep the caller's input order, so
+ *  the same input always renders the same sequence. Pure: returns a new
+ *  array, never mutates the source. */
+export function sortOpenItems(items: Item[]): Item[] {
+  return items
+    .map((it, index) => ({ it, index }))
+    .sort((a, b) => {
+      const byPriority = openPriority(a.it) - openPriority(b.it)
+      if (byPriority !== 0) return byPriority
+      const ta = createdAtKey(a.it)
+      const tb = createdAtKey(b.it)
+      if (ta !== null && tb !== null) {
+        const byTime = compareCreatedDesc(ta, tb)
+        if (byTime !== 0) return byTime
+      }
+      if (ta === null !== (tb === null)) return ta === null ? 1 : -1
+      return a.index - b.index
+    })
+    .map((e) => e.it)
+}
+
 // ---- #677 dependency counts ----
 
 /** Stable project#issue identity for dependency reference counting. */

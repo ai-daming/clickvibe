@@ -867,7 +867,7 @@ func (t *team) drainLocked(id string) []msg {
 	in := t.inbox[id]
 	if m := t.members[id]; m != nil && m.discussionFrom != "" {
 		for i, v := range in {
-			if v.item != "" || v.From == "lead" && m.discussionFrom != "lead" {
+			if v.item != "" || v.From == "lead" && !v.Group && m.discussionFrom != "lead" {
 				t.inbox[id] = in[i:]
 				return in[:i:i]
 			}
@@ -1247,7 +1247,7 @@ func (s *toolSession) observeCommandSnap(command, stage, output string, snap *na
 	if len(m.progress) > 6 {
 		m.progress = m.progress[len(m.progress)-6:]
 	}
-	pending := len(t.inbox[m.id]) > 0
+	pending := hasDirectInput(t.inbox[m.id], m.id)
 	t.mu.Unlock()
 	_ = t.logMemberEvent(s.logContext(), m, protocol.Event{Kind: "command", Text: line})
 	return pending

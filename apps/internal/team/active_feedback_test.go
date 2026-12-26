@@ -152,7 +152,7 @@ func TestActiveFeedback(t *testing.T) {
 					if err := tm.absorbComments(ctx); err != nil {
 						t.Fatal(err)
 					}
-					if hasDirectInput(tm.inbox["lead"]) {
+					if hasDirectInput(tm.inbox["lead"], "lead") {
 						t.Fatal("replayed body beside transcript")
 					}
 				} else {

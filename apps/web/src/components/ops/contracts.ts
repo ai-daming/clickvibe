@@ -41,12 +41,16 @@ export const DEFAULT_BOARD_SCOPE: BoardScope = { view: 'posts', member: '', keyw
  * The workspace jump target: open the conversation / development dialog of
  * one project+issue. `issue` is the plain Issue ID string (for example
  * "628"), not a URL. `nonce` lets the requester re-fire the same target —
- * App keys its effect on the nonce, not on the identity.
+ * App keys its effect on the nonce, not on the identity. `restoreConfig`
+ * is set only when the focus is a history return onto the very entry the
+ * rules page was opened from (#946/#847 F1): the workspace then restores
+ * the rules page on that entry's address instead of the desk.
  */
 export interface FocusIssue {
   project: string
   issue: string
   nonce: number
+  restoreConfig?: { project: string; issue: string }
 }
 
 /**

@@ -22,7 +22,7 @@ func TestAppConsoleRequiresConsoleAuth(t *testing.T) {
 	}
 	h := s.Handler("exec", "admin", "pw", ui)
 
-	for _, path := range []string{"/", "/assets/does-not-exist.js", "/app/"} {
+	for _, path := range []string{"/", "/?project=demo", "/?project=demo&issue=42", "/assets/does-not-exist.js", "/app/"} {
 		for _, creds := range [][2]string{{"", ""}, {"admin", "wrong"}} {
 			req := httptest.NewRequest("GET", path, nil)
 			if creds[0] != "" {
@@ -45,6 +45,8 @@ func TestAppConsoleRequiresConsoleAuth(t *testing.T) {
 		loc  string
 	}{
 		{"/", http.StatusOK, ""},
+		{"/?project=demo", http.StatusOK, ""},
+		{"/?project=demo&issue=42", http.StatusOK, ""},
 		{"/assets/does-not-exist.js", http.StatusNotFound, ""},
 		{"/app/", http.StatusMovedPermanently, "/"},
 	} {
@@ -62,7 +64,7 @@ func TestAppConsoleRequiresConsoleAuth(t *testing.T) {
 			w.Header().Get("X-Content-Type-Options") != "nosniff" {
 			t.Fatalf("authenticated GET %s: missing console security headers: %v", tc.path, w.Header())
 		}
-		if tc.path == "/" && !strings.Contains(w.Body.String(), `id="root"`) {
+		if (tc.path == "/" || strings.HasPrefix(tc.path, "/?")) && !strings.Contains(w.Body.String(), `id="root"`) {
 			t.Fatalf("authenticated GET / did not serve the app shell: %s", w.Body.String())
 		}
 	}

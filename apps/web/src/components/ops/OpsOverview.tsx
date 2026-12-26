@@ -6,7 +6,7 @@ import OpsItemCard from './OpsItemCard'
 import DependencyGraph from './DependencyGraph'
 import TeamDialog from '../team/TeamDialog'
 import { useTeamDetail } from '../team/useTeamDetail'
-import { downstreamCounts, hasRunClock, itemKey } from './overviewModel'
+import { downstreamCounts, hasRunClock, itemKey, sortOpenItems } from './overviewModel'
 import { openItems } from './dependencyGraphModel'
 
 // 工单总览 (issues #628, #677): reads GET /api/items behind the shared
@@ -116,10 +116,17 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
 
   // Defensive client-side guard: the Server already filters by project, and
   // keeping the filter here preserves the selected scope for any response.
+  // The visible set stays in the server-returned order — it feeds the
+  // dependency graph (#844) and the downstream counts; only the list view
+  // derives its own #959 priority ordering on top.
   const visible = useMemo(
     () => (project ? items.filter((it) => it.project === project) : items),
     [items, project],
   )
+  // #959: one shared priority order over the whole visible set, used by the
+  // list view only — a high-priority item never drops behind a low-priority
+  // one of a later-sorted project.
+  const ordered = useMemo(() => sortOpenItems(visible), [visible])
 
   // Downstream counts are summarised once per visible-list change rather
   // than scanning the whole list from every card on every render.
@@ -221,7 +228,7 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
       ) : (
         visible.length > 0 && (
           <ul className="space-y-2">
-            {visible.map((it) => (
+            {ordered.map((it) => (
               <li key={itemKey(it)}>
                 <OpsItemCard
                   item={it}

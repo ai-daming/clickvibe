@@ -11,6 +11,10 @@ export interface Issue {
   body: string
   url?: string
   closed?: boolean
+  // RFC3339 creation instant (protocol.Issue.CreatedAt). Optional: older
+  // servers omit it and open-list ordering (#959) degrades to stable input
+  // order instead of inferring one from the number or an update time.
+  created_at?: string
 }
 
 export interface PR {

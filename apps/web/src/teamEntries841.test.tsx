@@ -232,6 +232,24 @@ describe('#841 entry wiring: right rail and shared dialog', () => {
     expect(dialog).toHaveAttribute('data-error', '协作记录读取失败')
   })
 
+  it('a late conversation read does not re-apply the same focus and close the team dialog', async () => {
+    stubWide()
+    const conv42 = makeConv({ id: 'c42', project: 'demo', issue_id: '42' })
+    const base = fetchFor([item42], [conv42])
+    vi.stubGlobal('fetch', base)
+    const user = userEvent.setup()
+    // The same logical focus request re-delivered (what the parent does while
+    // a late read re-runs the effect before consuming the focus) must not be
+    // re-applied: the user's open team dialog survives it.
+    const { rerender } = render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
+    const rail = await screen.findByTestId('team-rail')
+    await user.click(within(rail).getByRole('button', { name: '打开团队' }))
+    const dialog = await screen.findByRole('dialog', { name: '团队详情' })
+    rerender(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
+    expect(screen.getByRole('dialog', { name: '团队详情' })).toBe(dialog)
+    expect(dialog).toHaveAttribute('data-issue', '42')
+  })
+
   it('clears the team dialog and re-targets the read on issue and project switches', async () => {
     stubWide()
     const conv42 = makeConv({ id: 'c42', project: 'demo', issue_id: '42' })

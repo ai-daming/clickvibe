@@ -280,7 +280,7 @@ func (s *toolSession) observeTool(report modeltools.ToolReport) bool {
 	if strings.HasPrefix(tool, "cv_") {
 		s.prog.touch()
 		t.mu.Lock()
-		pending := len(t.inbox[m.id]) > 0
+		pending := hasDirectInput(t.inbox[m.id], m.id)
 		t.mu.Unlock()
 		return pending
 	}
@@ -299,7 +299,7 @@ func (s *toolSession) observeTool(report modeltools.ToolReport) bool {
 	}
 	s.prog.touch()
 	t.mu.Lock()
-	pending := len(t.inbox[m.id]) > 0
+	pending := hasDirectInput(t.inbox[m.id], m.id)
 	t.mu.Unlock()
 	if stage == "started" {
 		if ej, _ := t.nativeToolEvidence(); ej != nil {

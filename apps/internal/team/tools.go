@@ -60,7 +60,7 @@ func toolsForBound(role string, board, reply bool, mustObject string) []modeltoo
 					"enum":        []string{protocol.BoardSortNewest, protocol.BoardSortQuoted},
 					"description": "newest for strict chronological order; quoted for most-cited visible posts first (cannot be combined with before); omit for pinned posts first then newest",
 				}
-			case "quotes", "integrate", "options":
+			case "quotes", "integrate", "options", "mentions":
 				props[key] = map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
 			case "commands":
 				props[key] = map[string]any{"type": "array", "minItems": 1, "items": map[string]any{
@@ -103,7 +103,7 @@ func toolsForBound(role string, board, reply bool, mustObject string) []modeltoo
 		defs = append(defs, modeltools.Definition{Name: "cv_" + name, Description: description, Schema: schema})
 	}
 	add("team", "See the team, roles, availability and worker capacity. Pass member to see a teammate's task, status, latest completed result and shared files. Recovered Workers are listed with a selector you can pass as member to inspect prior work. Pass member and artifact with an optional byte offset to read a page of a file from a member's shared artifacts directory; repeated calls with the returned offset page through large or UTF-8 text, and binary files come back as base64. Pass artifact and digest to read the exact archived version, including files published by a previous Team.", "member?", "artifact?", "offset?", "digest?")
-	add("talk", "Send a private, free-form message to a teammate by ID (including lead and review). A Lead message can resume a worker's checkout. A message alone never delivers changes.", "to", "message")
+	add("talk", "Send a message to a teammate by ID (including lead and review), or to the whole team with to: \"all\". A to:\"all\" post is a group message every non-stopped member sees in its inbox; pass mentions (array of member IDs, e.g. [\"lead\"]) to @ specific members: only mentioned members are woken for a discussion-only reply, and the Lead wakes from cv_wait only when at-marked as \"lead\". A plain group post wakes nobody. A Lead private message can resume a worker's checkout; a group @ never resumes work or delivers changes. mentions only apply to to:\"all\". A message alone never delivers changes.", "to", "message", "mentions?")
 	add("inbox", "Read your new messages.")
 	if board {
 		readDesc := "Read public posts across managed projects (pinned posts first then newest by default), or fetch one post by exact id. Filter by query (text), project, issue, mine, or pinned. Use sort \"quoted\" to discover the most-cited visible posts (cannot be combined with before) or \"newest\" for strict chronological order. id cannot be combined with other filters except limit. Pass next_before as before with the same filters to continue. Posts include id, pinned, quote_count, and quoted excerpts."
@@ -387,13 +387,10 @@ func newSession(ctx context.Context, t *team, m *member, reply bool) *toolSessio
 	gen := m.histGen
 	mb := newSessionMailbox()
 	m.mbActive = mb
-	waiting := t.inbox[m.id]
+	waiting := hasDirectInput(t.inbox[m.id], m.id)
 	t.mu.Unlock()
-	for _, v := range waiting {
-		if v.From != "system" {
-			mb.ping()
-			break
-		}
+	if waiting {
+		mb.ping()
 	}
 	return &toolSession{ctx: ctx, team: t, me: m, gen: gen, reply: reply, defs: memberTools(t, m, reply), prog: newProgressTracker(), receipts: map[string]receipt{}, mb: mb}
 }
@@ -597,6 +594,15 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			}
 		}
 	}
+	var talkMentionsPresent bool
+	var talkMentions []string
+	if name == "cv_talk" {
+		var err error
+		talkMentionsPresent, talkMentions, err = parseTalkMentions(fields)
+		if err != nil {
+			return "", err
+		}
+	}
 	if board {
 		return s.invokeBoard(name, args)
 	}
@@ -698,6 +704,13 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		return "", fmt.Errorf("tool arguments: %w", err)
 	}
 	op.Action = strings.TrimPrefix(name, "cv_")
+	if name == "cv_talk" {
+		if talkMentionsPresent {
+			op.Mentions = talkMentions
+		} else {
+			op.Mentions = nil
+		}
+	}
 	t, m := s.team, s.me
 	// A refused reviewer handoff records only the redacted arguments in the
 	// member's own history, so the correction in the next call restates the
@@ -729,6 +742,9 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 			if strings.TrimSpace(a.Task) == "" || a.ID == "" {
 				return "", fmt.Errorf("each assignment needs a worker ID and task")
 			}
+			if a.ID == "all" {
+				return "", fmt.Errorf("all is a reserved team name and cannot be a worker ID")
+			}
 		}
 	case "inbox":
 		// Claim through the session mailbox instead of a bare drain: the
@@ -739,6 +755,33 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 	case "talk":
 		if op.To == "reviewer" {
 			op.To = "review"
+		}
+		if op.To == "all" {
+			// deliverGroup validates mentions atomically before anything is
+			// queued, so a refused call records no delivered event anywhere.
+			// A reply round delivers like any other round: the group @ wake
+			// always runs the answer in its own async goroutine, so it never
+			// nests inside this tool call or ping-pong synchronously.
+			err := t.deliverGroup(s.ctx, m.id, op.Message, op.Mentions)
+			if err != nil {
+				outcome, cause := "undelivered", oneLine(protocol.Diagnostic(err.Error()))
+				msgBody, _ := t.evidenceBody(op.Message)
+				t.emitEvidence(m, EvidenceRecord{Ident: t.evidenceIdent(EvidenceMessage, m),
+					Outcome: outcome, Cause: cause, StartedAt: time.Now(), EndedAt: time.Now(),
+					Bodies: map[string]string{"bodies/to.txt": op.To, "bodies/message.txt": msgBody}})
+				return "", err
+			}
+			msgBody, _ := t.evidenceBody(op.Message)
+			t.emitEvidence(m, EvidenceRecord{Ident: t.evidenceIdent(EvidenceMessage, m),
+				Outcome: "delivered", StartedAt: time.Now(), EndedAt: time.Now(),
+				Bodies: map[string]string{"bodies/to.txt": op.To, "bodies/message.txt": msgBody}})
+			if s.idleBoard && s.boardVisit != nil {
+				s.boardVisit.recordTalk(op.To)
+			}
+			return "Message sent.", nil
+		}
+		if talkMentionsPresent || len(op.Mentions) > 0 {
+			return "", fmt.Errorf("mentions only apply to a group post with to:\"all\"; send a private message without them")
 		}
 		t.mu.Lock()
 		target := t.members[op.To]
@@ -844,6 +887,9 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		for i := range op.Reviewers {
 			if op.Reviewers[i].ID == "" {
 				return "", fmt.Errorf("reviewer %d needs a member id", i+1)
+			}
+			if op.Reviewers[i].ID == "all" {
+				return "", fmt.Errorf("all is a reserved team name and cannot be a reviewer ID")
 			}
 		}
 	}
