@@ -132,7 +132,7 @@ func (s *Server) CreateWithTemporaryIgnore(ctx context.Context, name, title, bod
 		// replay of the request.
 		prev.Digest, prev.TemporaryIgnore = sum, true
 	}
-	issue, e := ti.CreateWithTemporaryIgnore(ctx, title, body, requestID)
+	issue, proof, e := s.temporaryIgnoreCreate(ctx, h, ti, title, body, requestID)
 	if e != nil {
 		if p.Preflight(e) {
 			// Nothing was written remotely: unbind so a retry can run
@@ -171,8 +171,10 @@ func (s *Server) CreateWithTemporaryIgnore(ctx context.Context, name, title, bod
 	// The known result is persisted even when the readback shows the
 	// protection missing: the issue ID stays bound to this request and a
 	// later replay reports the actual risk instead of re-creating. A
-	// receipt write that fails must not discard the known result.
-	prev.Digest, prev.Issue, prev.TemporaryIgnore = sum, issue, true
+	// receipt write that fails must not discard the known result. The
+	// proof credential from the original create response is bound in the
+	// same write; a failed or ambiguous create never carries one.
+	prev.Digest, prev.Issue, prev.TemporaryIgnore, prev.IgnoreProof = sum, issue, true, proof
 	if e := s.atomicWrite(path, prev); e != nil {
 		return issue, e
 	}
@@ -180,6 +182,21 @@ func (s *Server) CreateWithTemporaryIgnore(ctx context.Context, name, title, bod
 		return issue, fmt.Errorf("readback does not show %s; the issue is not protected from claiming — report the actual risk, do not proceed as if it were", p.TemporaryIgnoreLabel)
 	}
 	return issue, nil
+}
+
+// temporaryIgnoreCreate issues the protected create through the strongest
+// capability the backend offers: the proof-carrying create when the host
+// provides it, the plain same-write create otherwise. The returned proof
+// is the bounded opaque credential minted from the original create
+// response; it is never reconstructed or substituted here.
+func (s *Server) temporaryIgnoreCreate(ctx context.Context, h p.Host, ti interface {
+	CreateWithTemporaryIgnore(ctx context.Context, title, body, requestID string) (p.Issue, error)
+}, title, body, requestID string) (p.Issue, string, error) {
+	if ph, ok := p.TemporaryIgnoreProof(h); ok {
+		return ph.CreateWithTemporaryIgnoreProof(ctx, title, body, requestID)
+	}
+	issue, err := ti.CreateWithTemporaryIgnore(ctx, title, body, requestID)
+	return issue, "", err
 }
 
 // temporaryIgnoreAdopt records a recovered issue under an unconfirmed
@@ -237,9 +254,10 @@ func (s *Server) RemoveTemporaryIgnore(ctx context.Context, name, issueID, id st
 	if h == nil || issueID == "" || id == "" {
 		return p.Issue{}, errors.New("project, issue and request ID required")
 	}
-	ti, err := s.temporaryIgnoreHost(name)
-	if err != nil {
-		return p.Issue{}, err
+	ti, tiErr := s.temporaryIgnoreHost(name)
+	ph, hasProof := p.TemporaryIgnoreProof(h)
+	if !hasProof && tiErr != nil {
+		return p.Issue{}, tiErr
 	}
 	unlock, err := s.lockRequest(ctx, name, id)
 	if err != nil {
@@ -330,15 +348,40 @@ func (s *Server) RemoveTemporaryIgnore(ctx context.Context, name, issueID, id st
 	if !found || owned.ID != issueID {
 		return current, errors.New("the issue does not carry this request's marker; the label ownership cannot be verified, the label was left unchanged")
 	}
-	// Persist the removal intent before the mutation, so a crash between
-	// the write and its receipt reconciles read-only on recovery.
-	prev.RemovePending = true
-	if e := s.atomicWrite(path, prev); e != nil {
-		// The fresh pre-call read is known evidence; a failed intent
-		// persistence must not discard it (and no removal has run).
-		return current, e
+	var removed p.Issue
+	mutate := func() error {
+		// Persist the removal intent before the mutation, so a crash
+		// between the write and its receipt reconciles read-only on
+		// recovery. A refusal below never reaches this.
+		prev.RemovePending = true
+		return s.atomicWrite(path, prev)
 	}
-	removed, e := ti.RemoveTemporaryIgnore(ctx, issueID, requestID)
+	switch {
+	case hasProof && prev.IgnoreProof != "":
+		// The credential recorded with the original create response goes
+		// back to the same host for verification. It is never logged or
+		// echoed: only the bounded phase and cause of a failure travel.
+		if e := mutate(); e != nil {
+			// The fresh pre-call read is known evidence; a failed intent
+			// persistence must not discard it (and no removal has run).
+			return current, e
+		}
+		removed, e = ph.RemoveTemporaryIgnoreWithProof(ctx, issueID, requestID, prev.IgnoreProof)
+	case hasProof:
+		// A proof-capable host without a stored credential: a historical
+		// receipt, or one adopted from a marker search — neither carries
+		// the credential, and it is never reconstructed. The present
+		// label stays; an absent label was already confirmed read-only
+		// above without needing the credential.
+		return current, errors.New("no create-response credential is recorded for this request; the label ownership cannot be verified, the label was left unchanged")
+	default:
+		if e := mutate(); e != nil {
+			// The fresh pre-call read is known evidence; a failed intent
+			// persistence must not discard it (and no removal has run).
+			return current, e
+		}
+		removed, e = ti.RemoveTemporaryIgnore(ctx, issueID, requestID)
+	}
 	if e != nil {
 		// The host's error result may still carry its latest verified
 		// read of the issue; when it matches the identity it is better
