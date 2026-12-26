@@ -12,6 +12,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 // captureStub records every discuss request so tests can assert on the
@@ -952,4 +953,187 @@ func TestPendingInterleavingJournalsFollowupAndReconcilesByRequestID(t *testing.
 		t.Fatalf("resume must reconcile the original request once, created=%d reqs=%v",
 			len(desk.created), desk.createReqs)
 	}
+}
+
+// gatingDesk parks the resumed create inside its external desk.Create call,
+// so a concurrent Talk deterministically observes busy=true while the
+// click-driven resume owns the reconciliation (roundDone is nil there).
+type gatingDesk struct {
+	*mockDesk
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (d *gatingDesk) Create(ctx context.Context, project, title, body, requestID string) (protocol.Issue, error) {
+	d.mu.Lock()
+	rel := d.release
+	d.mu.Unlock()
+	if rel != nil {
+		d.entered <- struct{}{}
+		<-rel
+	}
+	return d.mockDesk.Create(ctx, project, title, body, requestID)
+}
+
+// A Talk that lands while a click-driven resume (Confirm or StartDevelopment)
+// is inside its external desk.Create call must be journalled durably and
+// return promptly with a truthful response. It must never park on the nil
+// roundDone channel until context death and reply with a spurious
+// cancellation. Both click routes share the same resume path.
+func TestPendingClickResumeTalkJournalledAndPromptWhileResumeInFlight(t *testing.T) {
+	for _, route := range []string{"confirm", "startdev"} {
+		t.Run(route, func(t *testing.T) {
+			g := &gatingDesk{mockDesk: newMockDesk(), entered: make(chan struct{}, 1)}
+			e := mustEngineDesk(t, g, draftScript(testDraftJSON))
+			ctx := context.Background()
+			var conv string
+			var resumeClick func() error
+			g.mu.Lock()
+			g.createErr = fmt.Errorf("desk down")
+			g.mu.Unlock()
+			// The first click dispatches the create through the real intake
+			// entry with the desk down: outcome unknown, Pending stays.
+			if route == "confirm" {
+				draft, err := e.Talk(ctx, TalkInput{Project: "demo", User: "alice", Text: "修复登录超时"})
+				if err != nil || draft.Draft == nil {
+					t.Fatalf("draft round: %+v %v", draft, err)
+				}
+				conv = draft.ConversationID
+				resumeClick = func() error { _, err := e.Confirm(ctx, "alice", conv, 1, nil); return err }
+				if _, cerr := e.Confirm(ctx, "alice", conv, 1, nil); cerr == nil {
+					t.Fatal("confirm must fail while the desk is down")
+				}
+			} else {
+				e.cfg.setModel(t, readyScript("范围已经清楚了。"))
+				dev, derr := e.Talk(ctx, TalkInput{Project: "demo", User: "alice", Text: "修复登录超时"})
+				if derr != nil || dev.DevRound == "" {
+					t.Fatalf("ready round: %+v %v", dev, derr)
+				}
+				conv = dev.ConversationID
+				devRound := dev.DevRound
+				e.cfg.setModel(t, createScript(t, "修复登录超时", testDraftBody, ""))
+				resumeClick = func() error { _, err := e.StartDevelopment(ctx, "alice", conv, devRound); return err }
+				// The token stays valid so the failed or uncertain round can
+				// be retried; the resume settles the uncertain create.
+				if _, serr := e.StartDevelopment(ctx, "alice", conv, devRound); serr == nil {
+					t.Fatal("start click must fail while the desk is down")
+				}
+			}
+			e.mu.Lock()
+			c := e.st.st.Convs[conv]
+			if c.Pending == nil || c.IssueID != "" {
+				e.mu.Unlock()
+				t.Fatal("uncertain create must keep Pending without binding")
+			}
+			pendingID := c.Pending.RequestID
+			e.mu.Unlock()
+
+			// The desk recovers, but the resumed create parks inside its
+			// external call: busy=true with no round channel.
+			g.mu.Lock()
+			g.createErr = nil
+			g.release = make(chan struct{}) // arm the gate for the resume
+			g.mu.Unlock()
+			resumeDone := make(chan error, 1)
+			go func() { resumeDone <- resumeClick() }()
+			select {
+			case <-g.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("resume click never reached desk.Create")
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				e.mu.Lock()
+				parked := c.busy && c.roundDone == nil
+				e.mu.Unlock()
+				if parked {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("resume must hold busy without a round channel during desk.Create")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+
+			// The concurrent Talk must be journalled and return promptly with
+			// a truthful busy response — not the spurious 499 cancellation of
+			// a wait that parked until context death.
+			talkCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			defer cancel()
+			start := time.Now()
+			_, terr := e.Talk(talkCtx, TalkInput{Project: "demo", User: "alice", ConversationID: conv, Text: "补充：顺带处理注册超时"})
+			elapsed := time.Since(start)
+			if terr == nil || !strings.Contains(terr.Error(), "会话正在处理上一条消息") {
+				t.Fatalf("talk during click resume must return the truthful busy error promptly, got %v (elapsed %v)", terr, elapsed)
+			}
+			if phase, ok := terr.(*dialog.PhaseError); !ok || phase.Status != 409 {
+				t.Fatalf("busy response must keep its 409 status, got %T %v", terr, terr)
+			}
+			if elapsed > time.Second {
+				t.Fatalf("talk must not park until context death, elapsed %v", elapsed)
+			}
+			e.mu.Lock()
+			journalled := false
+			for _, m := range c.Messages {
+				if m.Role == "user" && m.Text == "补充：顺带处理注册超时" && m.ID != "" {
+					journalled = true
+				}
+			}
+			e.mu.Unlock()
+			if !journalled {
+				t.Fatal("concurrent talk must be journalled durably before returning")
+			}
+
+			// The resume fails again (outcome stays unknown, Pending kept, the
+			// journalled message survives), then the desk truly recovers and
+			// the same request reconciles exactly once with the message kept.
+			g.mu.Lock()
+			g.createErr = fmt.Errorf("desk down again")
+			close(g.release)
+			g.release = nil // later reconciliations pass straight through
+			g.mu.Unlock()
+			if rerr := <-resumeDone; rerr == nil || !strings.Contains(rerr.Error(), "结果尚未确认") {
+				t.Fatalf("released resume must keep the uncertain-outcome contract, got %v", rerr)
+			}
+			e.mu.Lock()
+			if c.Pending == nil || c.Pending.RequestID != pendingID || c.IssueID != "" {
+				e.mu.Unlock()
+				t.Fatal("failed reconciliation must keep the original Pending")
+			}
+			e.mu.Unlock()
+			g.mu.Lock()
+			g.createErr = nil
+			g.mu.Unlock()
+			if _, err := e.Talk(ctx, TalkInput{Project: "demo", User: "alice", ConversationID: conv, Text: "恢复后再试"}); err != nil {
+				t.Fatalf("resume after recovery: %v", err)
+			}
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			if len(g.created) != 1 || len(g.createReqs) != 1 || g.createReqs[0] != "demo/"+pendingID {
+				t.Fatalf("recovery must reconcile the original request once, created=%d reqs=%v", len(g.created), g.createReqs)
+			}
+			e.mu.Lock()
+			bound, kept := c.IssueID != "", false
+			for _, m := range c.Messages {
+				if m.Role == "user" && m.Text == "补充：顺带处理注册超时" {
+					kept = true
+				}
+			}
+			e.mu.Unlock()
+			if !bound || !kept {
+				t.Fatalf("recovery must bind and keep the journalled follow-up, bound=%v kept=%v", bound, kept)
+			}
+		})
+	}
+}
+
+func mustEngineDesk(t *testing.T, desk protocol.Desk, argv []string) *Engine {
+	t.Helper()
+	cfg := testIntake(t, argv)
+	cfg.Feishu = FeishuConfig{AppID: "cli_a", AppSecret: "s3cret", VerificationToken: "sup3rsecret", Project: "demo", AllowedUsers: []string{"ou_a"}, Approvers: []string{"ou_app"}}
+	e, err := newEngine(desk, cfg)
+	if err != nil {
+		t.Fatalf("newEngine: %v", err)
+	}
+	return e
 }

@@ -51,9 +51,16 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 		}
 		if c.busy {
 			// An in-flight round owns the reconciliation; this caller waits
-			// behind it like any queued event.
+			// behind it like any queued event. A click-driven resume
+			// (Confirm/StartDevelopment) reconciles inside its own external
+			// call without a round channel: there is nothing to wait behind,
+			// so park on a nil channel never happens — return the truthful
+			// busy response while the journalled message stays durable.
 			for c.busy {
 				done := c.roundDone
+				if done == nil {
+					return Turn{}, busy
+				}
 				e.mu.Unlock()
 				select {
 				case <-done:
