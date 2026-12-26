@@ -225,7 +225,12 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	// user utterance for the round's authorization checks.
 	text := ""
 	if res.Current != nil && !res.Stale {
-		text = res.Current.Text
+		// #953: a record reference rides the current message as a trusted
+		// quote block ahead of the user's words. The quote stays in the
+		// discussion context, but authorization judges only the words the
+		// user actually typed this round — quoted ticket content never
+		// counts as the sender's utterance.
+		text = spokenWords(res.Current.Text)
 	}
 	out, err := m.discuss(ctx, prompt, text, open, media, actions, emit, guard)
 	if err != nil {
