@@ -212,6 +212,13 @@ export interface Item {
   // block cause; see waiting_for for what it is actually waiting on.
   // Optional: legacy servers omit it and it reads as no known dependencies.
   blocked_by?: string[]
+  // Issue #974: server-computed display annotation — the issue's stored
+  // original creation time is at or before this project's verified
+  // enrollment boundary. The project issue list (开放/历史/全部 and search)
+  // drops such rows; every other consumer of the same /api/items read
+  // (TodoPage, the dependency graph, OpsOverview) keeps the original facts.
+  // Optional: legacy servers omit it and it reads as not pre-enrollment.
+  pre_enrollment?: boolean
   pr: PR
   proposal?: Proposal
   progress?: ProgressSummary
