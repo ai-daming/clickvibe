@@ -146,20 +146,16 @@ func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text str
 	c.UpdatedAt = e.st.now()
 	// 追加消息是真正的重新激活，归档标记随之清除；仅查看不清。
 	c.ArchivedAt = time.Time{}
-	if id == "" {
-		for _, a := range files {
-			e.enqueueAttachmentFactLocked(c, a, c.UpdatedAt)
-		}
-		e.appendMessageLocked(c, message{At: c.UpdatedAt, Role: "user", Text: text, Attachments: files})
-		trimMessages(c)
-	}
-	// Anchor Intake's per-call evidence to the message that triggered this
-	// round: the queued message when continuing, else the appended one.
+	// Anchor Intake's per-call evidence and the triggering-message binding
+	// to the message that opened this round: the queued message when
+	// continuing, else the appended one.
+	triggerID := ""
 	if e.archiveEnabledFor(c) {
 		if id != "" {
 			for i := range c.Messages {
 				if c.Messages[i].RequestID == id && c.Messages[i].Seq != 0 {
 					q.ArchiveSeq = c.Messages[i].Seq
+					triggerID = c.Messages[i].ID
 					break
 				}
 			}
@@ -168,10 +164,28 @@ func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text str
 			q.ArchiveSeq = c.Messages[len(c.Messages)-1].Seq
 		}
 	}
+	if id == "" {
+		for _, a := range files {
+			e.enqueueAttachmentFactLocked(c, a, c.UpdatedAt)
+		}
+		appended := e.appendMessageLocked(c, message{At: c.UpdatedAt, Role: "user", Text: text, Attachments: files})
+		triggerID = appended.ID
+		trimMessages(c)
+	} else {
+		// The queued message was already journalled with its identity; bind
+		// the round to that same accepted event.
+		for i := range c.Messages {
+			if c.Messages[i].RequestID == id {
+				triggerID = c.Messages[i].ID
+				break
+			}
+		}
+	}
 	if err := e.saveLocked(); err != nil {
 		return Turn{}, err
 	}
 	q.Messages = c.Messages[max(0, len(c.Messages)-21):]
+	q.Trigger = dialog.Trigger{Kind: dialog.TriggerMessage, MessageID: triggerID}
 	turn, err := e.roundLocked(ctx, c, q)
 	if err != nil {
 		return Turn{}, err
@@ -411,7 +425,16 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		q.Pending = &snapshot
 	}
 	// 用户事件在 base 之后到达的，本轮派生结果一律过期：不发布、不建单。
-	base := len(c.Messages)
+	// 每条已接受消息都有递增 Seq，所以即便中途裁剪把长度压回 base，
+	// 尾部 Seq 的变化仍然暴露新事件——裁剪不能掩护过时写入。
+	lastSeq := func() int64 {
+		if n := len(c.Messages); n > 0 {
+			return c.Messages[n-1].Seq
+		}
+		return 0
+	}
+	base := lastSeq()
+	newerAccepted := func() bool { return lastSeq() != base }
 	done := make(chan struct{})
 	c.roundDone = done
 	defer func() { close(done); c.roundDone = nil }()
@@ -438,7 +461,7 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 			return protocol.Issue{}, unavailable
 		}
 		e.mu.Lock()
-		expired := len(c.Messages) > base
+		expired := newerAccepted()
 		e.mu.Unlock()
 		attempted = true
 		if expired {
@@ -472,7 +495,7 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		item = e.statusItem(ctx, q.Project, issue)
 	}
 	e.mu.Lock()
-	if issue.ID == "" && len(c.Messages) > base {
+	if issue.ID == "" && newerAccepted() {
 		// 派生读回晚于新事件：整轮作废——不发布草稿、不沿用、不追问，
 		// 由最新消息的轮次继续。已建成的工单不受影响。
 		return Turn{}, failStatus(409, "talk", "本轮结果已过期，已按最新的补充继续处理")
