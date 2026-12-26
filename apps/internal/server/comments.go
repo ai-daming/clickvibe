@@ -76,6 +76,12 @@ func (s *Server) Comment(ctx context.Context, project, id string, c p.Comment) e
 			return err
 		}
 		if c.QuestionID != "" {
+			// A reply is text: a blank one is refused locally before any
+			// host read or replay, since the write it retries can never
+			// have happened (postComment refuses blank text).
+			if strings.TrimSpace(c.Text) == "" {
+				return errors.New("empty issue comment")
+			}
 			// Read the thread inside the issue lock before deciding (#950):
 			// a retry whose response was lost and a new request ID answering
 			// an already answered question both reconcile against the real
@@ -117,6 +123,14 @@ func (s *Server) Comment(ctx context.Context, project, id string, c p.Comment) e
 			if reuse {
 				s.clearLiveQuestion(project, id, c.QuestionID)
 				return nil
+			}
+			// New writes accept only a real active Team question (#950): a
+			// needs_input wait that outlived its Team stays a persisted fact
+			// on the issue and is completed through the existing Act reply
+			// bound by expected_wait_id, never by a direct comment write
+			// here. This entry has written nothing at this point.
+			if _, started, live := s.ownership(pr.Name, id); !(started && live != "" && live == c.QuestionID) {
+				return errors.New("该待答事项已没有运行中的团队在等待（持久待答事项），请使用带 expected_wait_id 的答复接口处理；此入口未写入任何内容")
 			}
 			if err := s.postComment(ctx, project, id, c); err != nil {
 				return fmt.Errorf("%w（评论写入结果未确认：%s）", p.ErrReplyUnknown, Safe(err))

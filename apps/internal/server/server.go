@@ -1235,6 +1235,16 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if emptyOptionAnswer(a) {
 		return s.refuse(a, "human decision requires text")
 	}
+	// A blank-text request-bound reply is refused locally before any host
+	// read or replay (#950): postComment refuses blank text, so the write
+	// such a request retries can never have happened — an unreadable thread
+	// must not turn a locally decidable refusal into ErrReplyUnknown. Only
+	// requests that would reach a host read are refused here; other flows
+	// keep the existing refusal order (an approval-bound empty reply is
+	// still judged by its breakpoint/status binding first).
+	if a.Action == "reply" && strings.TrimSpace(a.Text) == "" && replyReplayBound(a) {
+		return s.refuse(a, "human decision requires text")
+	}
 	i, e := s.hosts[pr.Name].Get(ctx, a.Issue)
 	if e != nil {
 		return e
