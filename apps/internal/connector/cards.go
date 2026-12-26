@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -61,9 +62,11 @@ func (b cardBind) verify(secret string) bool {
 }
 
 // cardAllowed fixes the status/action pairing: needs_input and paused offer
-// resume and reply, approval offers approve and rework reply. A body-proposal
-// decision is signed only against a proposal the card carried; the digest
-// check at run time, not the status, is its validity rule.
+// resume and reply; a running issue's active Lead question offers reply only
+// (its answer is bound to the displayed question); approval offers approve
+// and rework reply. A body-proposal decision is signed only against a
+// proposal the card carried; the digest check at run time, not the status,
+// is its validity rule.
 func cardAllowed(status, action string) bool {
 	switch action {
 	case "adopt_body", "reject_body":
@@ -72,6 +75,8 @@ func cardAllowed(status, action string) bool {
 	switch status {
 	case "needs_input", "paused":
 		return action == "resume" || action == "reply"
+	case "running":
+		return action == "reply"
 	case "approval":
 		return action == "approve" || action == "reply"
 	}
@@ -200,11 +205,15 @@ func (h *feishuHub) cardConvLocked(chat, root, project, issue string) *conversat
 }
 
 // waitID is the waiting instance identity an item's card showed and its
-// buttons bind: the confirmed result's wait identity when present, otherwise
-// the active Lead question. An empty result means the item carries neither,
-// and the bind carries the empty string — an empty identity is distinct from
-// an unbound card.
+// buttons bind: an active Lead question's QuestionID while running, otherwise
+// the confirmed result's wait identity when present and the active Lead
+// question otherwise. An empty result means the item carries neither, and
+// the bind carries the empty string — an empty identity is distinct from an
+// unbound card.
 func waitID(item protocol.Item) string {
+	if item.Status == "running" && item.QuestionID != "" {
+		return item.QuestionID
+	}
 	if item.Result != nil && item.Result.WaitID != "" {
 		return item.Result.WaitID
 	}
@@ -230,7 +239,14 @@ func (h *feishuHub) sign(item protocol.Item, root, action string) cardBind {
 // question; a failure or a no-change conclusion never yields one, so their
 // cards cannot invent a business question.
 func resultView(item protocol.Item) (color, title, fact, ph, sub string) {
+	activeQuestion := item.Status == "running" && item.QuestionID != ""
 	switch {
+	case activeQuestion && (item.Result == nil || item.Result.Kind == ""):
+		// A running issue's active Lead question: the notification carries
+		// the verified question text, and the card asks for its explicit
+		// answer without inventing a resume action.
+		color, title, ph, sub = "orange", "需要你的答复", "输入答复", "提交答复并继续"
+		fact = item.Detail
 	case item.Result == nil || item.Result.Kind == "":
 		// Unclassified: keep the legacy wording, facts and existing legal ops
 		// exactly as before — the legacy Detail is never echoed.
@@ -249,6 +265,9 @@ func resultView(item protocol.Item) (color, title, fact, ph, sub string) {
 		color, title, ph, sub = "orange", "等待你的输入", "补充答复，让开发继续", "提交补充并继续"
 		if item.Status == "paused" {
 			title, color = "已暂停", "grey"
+		}
+		if activeQuestion {
+			title, ph, sub = "需要你的答复", "输入答复", "提交答复并继续"
 		}
 		fact = item.Result.Detail
 	case item.Result.Kind == protocol.ResultFailed:
@@ -275,6 +294,10 @@ func (h *feishuHub) cardPayload(item protocol.Item, root string, mentions ...[]s
 	}
 	switch item.Status {
 	case "needs_input", "paused":
+	case "running":
+		if item.QuestionID == "" {
+			return nil, false
+		}
 	case "approval":
 		if item.PR.Head == "" || item.PR.Merged || item.PR.Closed {
 			return nil, false
@@ -288,7 +311,11 @@ func (h *feishuHub) cardPayload(item protocol.Item, root string, mentions ...[]s
 		return nil, false
 	}
 	color, title, fact, ph, sub := resultView(item)
-	primary, primaryLabel := h.sign(item, root, "resume"), "恢复执行"
+	var primary cardBind
+	primaryLabel := ""
+	if item.Status != "running" {
+		primary, primaryLabel = h.sign(item, root, "resume"), "恢复执行"
+	}
 	if item.Status == "approval" {
 		color, title, ph, sub = "green", "等待批准合并", "输入需要返工的补充要求", "提交补充要求返工"
 		primary, primaryLabel = h.sign(item, root, "approve"), "批准当前候选"
@@ -303,14 +330,20 @@ func (h *feishuHub) cardPayload(item protocol.Item, root string, mentions ...[]s
 	} else if fact != "" {
 		elements = append(elements, map[string]any{"tag": "markdown", "content": clipRunes(fact, 900)})
 	}
+	if item.Status != "running" {
+		elements = append(elements, cardButton("primary_btn", primaryLabel, primary, false))
+	}
+	guide := "若卡片未启用，请到 Web Console 这张工单操作。"
+	if item.Status == "running" {
+		guide = "若卡片未启用，请到 Web Console 这张工单答复。"
+	}
 	elements = append(elements,
-		cardButton("primary_btn", primaryLabel, primary, false),
 		map[string]any{"tag": "form", "name": fsCardForm, "elements": []any{
 			map[string]any{"tag": "input", "name": "feedback",
 				"placeholder": map[string]any{"tag": "plain_text", "content": ph}},
 			cardButton("submit_feedback", sub, h.sign(item, root, "reply"), true),
 		}},
-		map[string]any{"tag": "markdown", "content": "若卡片未启用，请到 Web Console 这张工单操作。"},
+		map[string]any{"tag": "markdown", "content": guide},
 	)
 	m := mentionMarkup(ids)
 	if m != "" {
@@ -747,6 +780,31 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 		return
 	}
 	if actErr != nil {
+		if b.Action == "reply" {
+			// Follow Engine.Act's sentinel mapping. An unknown outcome is
+			// never a definite failure: tell the operator to verify on the
+			// Web ticket instead of resubmitting, and record it as
+			// unconfirmed. Every other reply error means the server refused
+			// or failed the write before it landed, so the reply was not
+			// sent and the operator may retry through a fresh entry point.
+			// unknown; 409 is the write-time conflict that never landed.
+			var pe *phaseErr
+			if errors.As(actErr, &pe) {
+				if pe.Status == 503 {
+					report(auditUnconfirmed, errMessage(actErr, h.secrets), "reply result unknown")
+					fail("#"+b.Issue+" 答复待核实", "答复写入结果未确认，请勿重复提交；请前往 Web Console 这张工单核对原问题。"+errMessage(actErr, h.secrets))
+					return
+				}
+				if pe.Status == 409 {
+					report(auditFailed, errMessage(actErr, h.secrets), "reply refused, not sent")
+					fail("#"+b.Issue+" 答复未发送", errMessage(actErr, h.secrets))
+					return
+				}
+			}
+			report(auditFailed, errMessage(actErr, h.secrets), "reply not sent")
+			fail("#"+b.Issue+" 答复未发送", errMessage(actErr, h.secrets))
+			return
+		}
 		report(auditFailed, errMessage(actErr, h.secrets), "desk action failed")
 		fail("#"+b.Issue+" 操作失败", errMessage(actErr, h.secrets))
 		return
@@ -754,8 +812,11 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 	done := "已提交恢复请求"
 	if b.Action == "reply" {
 		done = "已提交补充要求"
-		if b.Status == "approval" {
+		switch b.Status {
+		case "approval":
 			done += "，申请返工"
+		case "running":
+			done = "已提交答复"
 		}
 	}
 	report(auditAccepted, "", done)

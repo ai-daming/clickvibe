@@ -252,6 +252,11 @@ type Proposal struct {
 	Reason string `json:"reason,omitempty"`
 	Digest string `json:"digest"`       // issue digest the proposal is bound to
 	ID     string `json:"id,omitempty"` // proposal version token, set by the Server
+	// QuestionID is the ask request the Lead will post with this proposal.
+	// A newer Lead sends it with Propose so an early rejection can bind its
+	// record before the ask exists; older callers omit it and the Server
+	// links the ask when it is posted.
+	QuestionID string `json:"question_id,omitempty"`
 }
 
 // Restricted claims use distinct execution paths. An older Server ignores

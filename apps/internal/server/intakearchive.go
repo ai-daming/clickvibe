@@ -344,6 +344,9 @@ func (s *Server) IntakeRecords(ctx context.Context, f p.IntakeArchiveFilter) ([]
 		if f.Key != "" && r.Key != f.Key {
 			continue
 		}
+		if r.Seq < f.FromSeq {
+			continue
+		}
 		out = append(out, r)
 	}
 	sort.SliceStable(out, func(i, j int) bool {

@@ -148,13 +148,31 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 		err = m.confirm(ctx, desk, q, items, &result)
 		return result, err
 	}
-	last := len(q.Messages) - 1
-	cur := q.Messages[last]
 	// Issue facts load on demand through cv_issues / cv_prepare_issue; a
 	// failing list read no longer ends the round. The access is fixed to
 	// the authenticated project and carries the round context.
-	actions := &chatActions{pending: q.Pending, authorized: q.Start, issues: newIssueAccess(ctx, q.Project, desk)}
-	prompt := buildDiscussPrompt(q.Project, q.Messages[:last], cur.Text, cur.Attachments) + actions.context()
+	// An explicit start trigger is the click operation itself; the legacy
+	// Start flag remains the compatibility equivalent through Event().
+	actions := &chatActions{pending: q.Pending, authorized: q.Event() == dialog.TriggerStart, issues: newIssueAccess(ctx, q.Project, desk)}
+	// The current event is resolved explicitly (#949): a start round has no
+	// fresh user speech, so its last message — even the assistant's own
+	// suggestion — never renders as the user's current utterance. An
+	// explicit trigger whose message is missing or not from the user fails
+	// closed with no draft or write; a trigger overtaken by a newer user
+	// message is stale and produces no stale draft or reply. Long
+	// conversations recover dropped turns and prior repository tool
+	// evidence from this conversation's own archive on demand.
+	res := resolveRoundMessages(q)
+	if res.Stale {
+		return dialog.Response{Question: "本轮触发消息已被更新的用户消息取代，没有生成草稿或建单；请以最新消息为准继续。"}, nil
+	}
+	if res.Gap != "" {
+		return dialog.Response{Question: res.Gap}, nil
+	}
+	open := func(ctx context.Context) (protocol.Source, error) { return desk.IntakeSource(ctx, q.Project) }
+	recovered := recoverConversation(ctx, desk, open, q, res.Hist)
+	guard := newRoundGuard(recovered)
+	prompt := buildDiscussPromptWithContext(q.Project, recovered.Hist, res.Current, recovered) + actions.context()
 	media := &materialTurn{inputs: map[string]Attachment{}, limit: dialog.WebMaterialBytes, readFile: func(a Attachment) ([]byte, error) { return desk.Material(ctx, a.ID) }, transcriber: m.transcriber}
 	media.observe = func(a Attachment, b []byte) {
 		if m.capture != nil {
@@ -164,15 +182,30 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	if q.Feishu {
 		media.limit = dialog.FsMaterialBytes
 	}
-	for _, msg := range q.Messages {
-		for _, a := range msg.Attachments {
-			if a.ID != "" {
-				media.inputs[a.ID] = a
+	addInputs := func(msgs []message) {
+		for _, msg := range msgs {
+			for _, a := range msg.Attachments {
+				if a.ID != "" {
+					media.inputs[a.ID] = a
+				}
 			}
 		}
 	}
-	open := func(ctx context.Context) (protocol.Source, error) { return desk.IntakeSource(ctx, q.Project) }
-	out, err := m.discuss(ctx, prompt, cur.Text, open, media, actions, emit)
+	addInputs(q.Messages)
+	addInputs(recovered.Hist)
+	if res.Current != nil {
+		addInputs([]message{*res.Current})
+	}
+	// A trigger the window has already overtaken cannot authorize anything:
+	// with a newer user message on record, the triggering words are not the
+	// proposer's latest intent. resolveRoundMessages already refused stale
+	// rounds before the model runs; text carries only the resolved current
+	// user utterance for the round's authorization checks.
+	text := ""
+	if res.Current != nil && !res.Stale {
+		text = res.Current.Text
+	}
+	out, err := m.discuss(ctx, prompt, text, open, media, actions, emit, guard)
 	if err != nil {
 		return result, err
 	}
