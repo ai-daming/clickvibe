@@ -313,6 +313,19 @@ func (s *Server) refuseEffect(a p.Action, reason, effect string) error {
 	return errors.New(reason)
 }
 
+// refuseBodyConflict records the rejection like refuseEffect and types the
+// returned error as a deterministic body-proposal conflict, so the connector
+// maps a write-time recheck refusal to 409 (a known conflict, refresh and
+// re-decide) instead of an uncertain generic failure. The refusal text stays
+// the single message the caller sees.
+func (s *Server) refuseBodyConflict(a p.Action, reason, effect string) error {
+	err := s.refuseEffect(a, reason, effect)
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w（%s）", p.ErrBodyConflict, reason)
+}
+
 // auditFailure records a failed manual attempt whose error is returned to
 // the caller (for example an external comment write that was not
 // confirmed). The original error is kept intact.

@@ -2,8 +2,10 @@ package connector
 
 import (
 	"context"
+	"errors"
 	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -96,6 +98,14 @@ func (e *Engine) decideBodyEntry(ctx context.Context, user string, managed bool,
 	// The dedicated entry, not the generic action path: identity and binding
 	// were checked here, and the desk re-checks the binding at write time.
 	if err := e.desk.Act(ctx, a); err != nil {
+		// A deterministic write-time refusal is a fact the Server knows: the
+		// proposal was already handled or replaced while this entry acted on
+		// the token it saw. It maps to 409 so the console refreshes and
+		// re-decides; the refusal is audited server-side and never reported
+		// as an uncertain write. Genuinely unresolved outcomes stay unknown.
+		if errors.Is(err, protocol.ErrBodyConflict) {
+			return failStatus(409, "body", dialog.ErrMessage(err, e.secrets))
+		}
 		return causef("操作", e.secrets, err)
 	}
 	return nil

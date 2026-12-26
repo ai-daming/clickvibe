@@ -1371,13 +1371,13 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	switch a.Action {
 	case "adopt_body", "reject_body":
 		if d.Proposal == nil {
-			return s.refuseEffect(a, "没有待确认的正文修改提案", "当前没有待确认提案")
+			return s.refuseBodyConflict(a, "没有待确认的正文修改提案", "当前没有待确认提案")
 		}
 		// Bind the decision to the exact proposal inside the server lock: a
 		// proposal replaced on the same body version carries a new token, so
 		// an entry bound to an older proposal can never act on the replacement.
 		if a.Digest == "" || a.Digest != d.Proposal.ID {
-			return s.refuseEffect(a, "提案已更新或已处理，请刷新后以最新提案为准", "当前提案 "+d.Proposal.ID)
+			return s.refuseBodyConflict(a, "提案已更新或已处理，请刷新后以最新提案为准", "当前提案 "+d.Proposal.ID)
 		}
 		// The body decision records its own outcome inside decideBody so a
 		// stale/expired proposal is a rejected audit record and an actual

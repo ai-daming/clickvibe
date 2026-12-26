@@ -144,7 +144,7 @@ func (s *Server) decideBody(ctx context.Context, pr p.Project, i p.Issue, d *dec
 // — an unrelated hold or a cancellation stays.
 func (s *Server) rejectBody(ctx context.Context, pr p.Project, i p.Issue, d *decision, a p.Action) error {
 	if d.Proposal.Status == "applying" {
-		return s.refuseEffect(a, "正文修改正在写入，请先核对写入结果再拒绝", "提案仍为 applying，正文未变更")
+		return s.refuseBodyConflict(a, "正文修改正在写入，请先核对写入结果再拒绝", "提案仍为 applying，正文未变更")
 	}
 	if i.Closed {
 		// A closed or merged issue takes no more external writes: discard
@@ -259,7 +259,7 @@ func (s *Server) adoptBody(ctx context.Context, pr p.Project, i p.Issue, d *deci
 		if ae := s.auditAction(a, "rejected", void, effect); ae != nil {
 			return ae
 		}
-		return errors.New("提案已过期：确认前正文已被更新，未写入任何修改")
+		return fmt.Errorf("%w（提案已过期：确认前正文已被更新，未写入任何修改）", p.ErrBodyConflict)
 	}
 	if d.Proposal.Status != "applying" {
 		d.Proposal.Status = "applying"
