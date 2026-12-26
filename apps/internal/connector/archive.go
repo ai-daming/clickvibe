@@ -11,7 +11,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 // Conversation archiving: after 90 idle days an unbound conversation's
@@ -254,9 +253,9 @@ func archivedRefs(msgs []message) []string {
 }
 
 // archiveTitleOf applies the existing unbound list title rule — the first
-// user message's first sentence, at most 42 runes — so an archived
-// conversation stays findable by the title it had before archiving. Only
-// the derived bounded title is kept, never the message body.
+// user message's first sentence, at most 42 units of the Web rule's measure
+// — so an archived conversation stays findable by the title it had before
+// archiving. Only the derived bounded title is kept, never the message body.
 func archiveTitleOf(msgs []message) string {
 	for _, m := range msgs {
 		if m.Role != "user" {
@@ -274,12 +273,49 @@ func archiveTitleOf(msgs []message) string {
 				break
 			}
 		}
-		if utf8.RuneCountInString(line) > 42 {
-			line = string([]rune(line)[:42]) + "…"
+		if utf16Len(line) > maxArchiveTitleUnits {
+			line = truncateTitleUnits(line) + "…"
 		}
 		return line
 	}
 	return ""
+}
+
+// maxArchiveTitleUnits matches the Web derive.ts rule's 42 UTF-16 code
+// units, so a title captured at seal time never shifts against the live
+// rule — including emoji and other astral characters, which count as two.
+const maxArchiveTitleUnits = 42
+
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		n++
+		if r >= 0x10000 {
+			n++
+		}
+	}
+	return n
+}
+
+// truncateTitleUnits cuts at 42 UTF-16 units without splitting a surrogate
+// pair: an astral character straddling the boundary is dropped whole. (The
+// Web rule's raw slice can render a broken half; the archive keeps a valid
+// whole-character prefix, which only differs for that edge case.)
+func truncateTitleUnits(s string) string {
+	var b strings.Builder
+	n := 0
+	for _, r := range s {
+		w := 1
+		if r >= 0x10000 {
+			w = 2
+		}
+		if n+w > maxArchiveTitleUnits {
+			break
+		}
+		b.WriteRune(r)
+		n += w
+	}
+	return b.String()
 }
 
 // restoreConv validates and unpacks an archived conversation in place.

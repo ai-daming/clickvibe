@@ -550,6 +550,20 @@ func (s *store) startupMaintenance() {
 	if s.path != "" {
 		s.sweepArchive(s.queueWaiting())
 	}
+	// One bounded pass backfills the title metadata of old-format archives:
+	// the payload is opened once through the same validated read as material
+	// verification, and only the derived bounded title is kept. Corrupt or
+	// identity-mismatched archives stay empty and keep the「已归档会话」
+	// fallback; nothing is overwritten.
+	for _, c := range s.st.Convs {
+		if c.Archived == nil || c.ArchiveTitle != "" {
+			continue
+		}
+		if p, err := openArchive(c.Archived); err == nil &&
+			p.ID == c.ID && p.Kind == c.Kind && p.User == c.User && p.Project == c.Project && p.Chat == c.Chat {
+			c.ArchiveTitle = archiveTitleOf(p.Messages)
+		}
+	}
 	if err := s.verifyArchivedMaterials(); err != nil {
 		storeTempNote(fmt.Sprintf("归档核验未通过，材料回收暂停，保留附件: %v", err))
 	} else if err := s.sweepMaterials(); err != nil {

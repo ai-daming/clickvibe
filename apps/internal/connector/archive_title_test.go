@@ -69,6 +69,12 @@ func TestArchiveTitleRule(t *testing.T) {
 	if got := archiveTitleOf(nil); got != "" {
 		t.Fatalf("无消息应无题名, got %q", got)
 	}
+	// emoji 按 Web 规则的 UTF-16 单位计（每个 2 单位），边界处整字符截断。
+	emojiTitle := strings.Repeat("长", 20) + strings.Repeat("\U0001F600", 12) // 20+24=44 单位
+	want := strings.Repeat("长", 20) + strings.Repeat("\U0001F600", 11) + "…" // 42 单位
+	if got := archiveTitleOf([]message{{Role: "user", Text: emojiTitle}}); got != want {
+		t.Fatalf("emoji 边界应按 UTF-16 单位整字符截断, got %q", got)
+	}
 }
 
 // 旧归档没有 archive_title 元数据：列表保持原兜底，不解包也不改写归档。
@@ -110,5 +116,65 @@ func TestCorruptArchiveListKeepsTitleMetadata(t *testing.T) {
 	views := e.Conversations("web:basic:alice")
 	if len(views) != 1 || views[0].ArchiveTitle != "损坏前的题名" || len(views[0].Messages) != 0 {
 		t.Fatalf("坏包列表应保持元数据兜底: %+v", views)
+	}
+}
+
+// 旧格式但可读的真实归档：启动维护一次性有界回填题名元数据并落盘；
+// 损坏或身份不符不回填，列表保持兜底。
+func TestStartupBackfillLegacyArchiveTitle(t *testing.T) {
+	dir := t.TempDir()
+	h := mustHandler(t, dir)
+	e := h.eng
+	id := webTalk(t, e, "web:basic:alice", nil)
+	e.mu.Lock()
+	c := e.st.st.Convs[id]
+	p := archivePayload{ID: c.ID, Kind: c.Kind, User: c.User, Project: c.Project,
+		Messages: []message{{At: time.Now(), Role: "user", Text: "旧归档里的正文。后面的句子不算题名。"}}, NextVersion: 1}
+	seal, err := sealArchive(p)
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+	c.Archived, c.ArchivedAt = seal, time.Now()
+	c.Messages, c.Drafts, c.Pending = nil, nil, nil
+	c.ArchiveTitle = ""
+	e.st.save()
+	e.mu.Unlock()
+
+	// 重新打开：启动维护回填题名并持久化。
+	h2 := mustHandler(t, dir)
+	view := h2.eng.Conversations("web:basic:alice")
+	if len(view) != 1 || view[0].ArchiveTitle != "旧归档里的正文。" || len(view[0].Messages) != 0 {
+		t.Fatalf("启动后应回填旧归档题名: %+v", view)
+	}
+	h2.eng.mu.Lock()
+	persisted := h2.eng.st.st.Convs[id].ArchiveTitle
+	h2.eng.mu.Unlock()
+	if persisted != "旧归档里的正文。" {
+		t.Fatalf("回填题名应落盘, got %q", persisted)
+	}
+
+	// 损坏归档与跨会话身份不符的归档不回填：用户/项目隔离保持，列表兜底。
+	h2.eng.mu.Lock()
+	bad := h2.eng.st.st.Convs[id]
+	bad.ArchiveTitle = ""
+	swap := archivePayload{ID: bad.ID, Kind: bad.Kind, User: "other", Project: "demo",
+		Messages: []message{{At: time.Now(), Role: "user", Text: "别人的正文。"}}}
+	swapSeal, err := sealArchive(swap)
+	if err != nil {
+		t.Fatalf("seal swap: %v", err)
+	}
+	bad.Archived = swapSeal
+	h2.eng.st.save()
+	h2.eng.mu.Unlock()
+	h3 := mustHandler(t, dir)
+	h3.eng.mu.Lock()
+	got := h3.eng.st.st.Convs[id]
+	h3.eng.mu.Unlock()
+	if got.ArchiveTitle != "" {
+		t.Fatalf("身份不符的归档不应回填题名, got %q", got.ArchiveTitle)
+	}
+	view = h3.eng.Conversations("web:basic:alice")
+	if len(view) != 1 || view[0].ArchiveTitle != "" || len(view[0].Messages) != 0 {
+		t.Fatalf("身份不符应保持兜底且不泄漏他人正文: %+v", view)
 	}
 }
