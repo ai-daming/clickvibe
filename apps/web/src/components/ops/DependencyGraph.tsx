@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Item } from '../../api/types'
 import {
   buildGraphModel,
@@ -78,7 +78,6 @@ const STATUS_BAR: Record<string, string> = {
   closed: '#94a3b8',
 }
 
-const UP_COLOR = '#0d9488'
 
 /** Temporary hover/focus trace state for one card. */
 type Trace = 'self' | 'up' | 'down' | 'dim'
@@ -112,11 +111,28 @@ export default function DependencyGraph({
   const [selected, setSelected] = useState<string | null>(null)
   /** Hover/keyboard focus driving the temporary lineage highlight. */
   const [trace, setTrace] = useState<string | null>(null)
+  // Hover and keyboard focus drive the same trace; each side remembers its
+  // own node so the other side's cleanup never drops an active trace
+  // (mouse leaving a card keeps the focused node's lineage, blur keeps the
+  // hovered node's).
+  const hoverRef = useRef<string | null>(null)
+  const focusRef = useRef<string | null>(null)
 
   // A refresh that removes the selected open item drops the selection.
   useEffect(() => {
     if (selected && !findNode(model, selected)) setSelected(null)
   }, [model, selected])
+
+  // A refresh that removes the traced open item (or the last in-graph edge)
+  // drops the temporary trace — a stale trace key would otherwise dim every
+  // unrelated node with no self node left to anchor the highlight.
+  useEffect(() => {
+    if (trace && (!findNode(model, trace) || model.edges.length === 0)) {
+      hoverRef.current = null
+      focusRef.current = null
+      setTrace(null)
+    }
+  }, [model, trace])
 
   const node = findNode(model, selected)
 
@@ -154,6 +170,9 @@ export default function DependencyGraph({
     }
     walk(trace, (k) => parents.get(k) ?? [], true, upNodes, upEdges)
     walk(trace, (k) => children.get(k) ?? [], false, downNodes, downEdges)
+    // A traced node that lost its last in-graph edge has no lineage to
+    // show — return null instead of dimming every other node.
+    if (upEdges.size === 0 && downEdges.size === 0) return null
     return { upNodes, downNodes, upEdges, downEdges }
   }, [model, trace])
 
@@ -197,16 +216,32 @@ export default function DependencyGraph({
         role="button"
         aria-pressed={active}
         aria-label={`#${n.item.issue.id} ${n.item.project}`}
-        onMouseEnter={() => setTrace(n.key)}
-        onMouseLeave={() => setTrace((cur) => (cur === n.key ? null : cur))}
-        onFocus={() => setTrace(n.key)}
+        onMouseEnter={() => {
+          hoverRef.current = n.key
+          setTrace(n.key)
+        }}
+        onMouseLeave={() => {
+          if (hoverRef.current !== n.key) return
+          hoverRef.current = null
+          // Keyboard focus on another card keeps its lineage active.
+          setTrace((cur) => (cur === n.key ? focusRef.current : cur))
+        }}
+        onFocus={() => {
+          focusRef.current = n.key
+          setTrace(n.key)
+        }}
         onBlur={(event) => {
-          if (!event.currentTarget.contains(event.relatedTarget as Node | null))
-            setTrace((cur) => (cur === n.key ? null : cur))
+          if (event.currentTarget.contains(event.relatedTarget as Node | null)) return
+          if (focusRef.current !== n.key) return
+          focusRef.current = null
+          // The pointer may still rest on some card: keep its lineage.
+          setTrace((cur) => (cur === n.key ? hoverRef.current : cur))
         }}
         onKeyDown={(event) => {
           if (event.key === 'Escape') {
             event.stopPropagation()
+            hoverRef.current = null
+            focusRef.current = null
             setTrace(null)
             setSelected(null)
           }
@@ -321,12 +356,6 @@ export default function DependencyGraph({
             <marker id={`graph-arrow-wait-${index}`} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
               <path d="M 0 0 L 8 4 L 0 8 z" fill="#ea8a1e" />
             </marker>
-            <marker id={`graph-arrow-up-${index}`} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-              <path d="M 0 0 L 8 4 L 0 8 z" fill={UP_COLOR} />
-            </marker>
-            <marker id={`graph-arrow-down-${index}`} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-              <path d="M 0 0 L 8 4 L 0 8 z" fill="var(--cv-accent, #1f6fe5)" />
-            </marker>
           </defs>
           {stage.paths.map(({ edge, d }) => {
             if (!d) return null
@@ -339,24 +368,21 @@ export default function DependencyGraph({
                   ? 'down'
                   : 'dim'
               : null
-            const stroke =
-              t === 'up' ? UP_COLOR : t === 'down' ? 'var(--cv-accent, #1f6fe5)' : style.stroke
-            const marker =
-              t === 'up'
-                ? `url(#graph-arrow-up-${index})`
-                : t === 'down'
-                  ? `url(#graph-arrow-down-${index})`
-                  : edge.waiting
-                    ? `url(#graph-arrow-wait-${index})`
-                    : `url(#graph-arrow-${index})`
+            // Tracing thickens and colour-tints lines but never erases the
+            // known-solid vs waiting-orange-dashed distinction (#960).
+            const traced = t === 'up' || t === 'down'
+            const stroke = style.stroke
+            const marker = edge.waiting
+              ? `url(#graph-arrow-wait-${index})`
+              : `url(#graph-arrow-${index})`
             return (
               <path
                 key={edgeKey}
                 d={d}
                 fill="none"
                 stroke={stroke}
-                strokeWidth={t === 'up' || t === 'down' ? 2.4 : edge.waiting ? 2 : 1.5}
-                strokeDasharray={t === 'up' || t === 'down' ? '6 4' : style.dash}
+                strokeWidth={traced ? 3 : edge.waiting ? 2 : 1.5}
+                strokeDasharray={style.dash}
                 opacity={t === 'dim' ? 0.15 : undefined}
                 markerEnd={marker}
                 data-edge-waiting={edge.waiting || undefined}
@@ -380,8 +406,8 @@ export default function DependencyGraph({
       className={flat ? 'grid gap-3' : 'grid gap-3'}
       style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${GRID_MIN}px, 1fr))` }}
     >
-      // Grid cards reuse the same renderer but flow instead of absolute
-      // positioning.
+      {/* Grid cards reuse the same renderer but flow instead of absolute
+          positioning. */}
       {nodes.map((n) => renderCard(n, null))}
     </div>
   )

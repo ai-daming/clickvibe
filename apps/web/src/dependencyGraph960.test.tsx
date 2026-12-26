@@ -263,6 +263,138 @@ describe('dependency graph data flow (#960)', () => {
   })
 })
 
+describe('dependency graph trace style contract (#960 follow-up)', () => {
+  // One known edge (1→2) and one actual-wait edge (3→4, waiting_for) in the
+  // same chain: tracing must keep solid vs orange-dashed distinguishable.
+  const mixed = [
+    item('1', { status: 'done' }),
+    item('2', { status: 'done', blocked_by: ['demo#1'] }),
+    item('3', { status: 'done', blocked_by: ['demo#2'] }),
+    item('4', { status: 'done', blocked_by: ['demo#3'], waiting_for: ['demo#3'] }),
+    item('5', { status: 'done', blocked_by: ['demo#4'] }),
+    item('6', { status: 'done' }),
+    item('7', { status: 'done', blocked_by: ['demo#6'] }),
+  ]
+
+  const edge = (c: HTMLElement, from: string, to: string) =>
+    c.querySelector(`[data-edge-from="demo#${from}"][data-edge-to="demo#${to}"]`)!
+
+  it('keeps known edges solid and waiting edges orange dashed while traced', () => {
+    const { container } = renderGraph(mixed)
+    fireEvent.mouseEnter(screen.getByTestId('graph-node-demo#2'))
+
+    const known = edge(container, '1', '2') as SVGPathElement
+    expect(known.getAttribute('data-edge-state')).toBe('up')
+    expect(known.getAttribute('stroke-dasharray')).toBeNull()
+    expect(known.getAttribute('stroke-width')).toBe('3')
+
+    const waiting = edge(container, '3', '4') as SVGPathElement
+    expect(waiting.getAttribute('data-edge-state')).toBe('down')
+    expect(waiting.getAttribute('stroke-dasharray')).toBe('6 4')
+    expect(waiting.getAttribute('stroke')).toBe('#ea8a1e')
+    expect(waiting.getAttribute('stroke-width')).toBe('3')
+
+    // Unrelated line stays thin and dimmed.
+    const dim = edge(container, '6', '7') as SVGPathElement
+    expect(dim.getAttribute('data-edge-state')).toBe('dim')
+    expect(dim.getAttribute('stroke-width')).toBe('1.5')
+
+    // Leaving restores the plain styles.
+    fireEvent.mouseLeave(screen.getByTestId('graph-node-demo#2'))
+    expect((edge(container, '3', '4') as SVGPathElement).getAttribute('stroke')).toBe('#ea8a1e')
+    expect((edge(container, '3', '4') as SVGPathElement).getAttribute('stroke-width')).toBe('2')
+    expect((edge(container, '1', '2') as SVGPathElement).getAttribute('stroke-width')).toBe('1.5')
+  })
+
+  it('never renders raw // comment text inside the grids', () => {
+    const { container } = renderGraph([item('1'), item('2'), item('3')])
+    expect(screen.getByTestId('graph-flat')).toBeTruthy()
+    expect(container.textContent).not.toContain('//')
+  })
+
+  it('keeps the keyboard lineage when the pointer leaves, and the hovered lineage on blur', () => {
+    renderGraph(mixed)
+    const node2 = screen.getByTestId('graph-node-demo#2')
+    const node3 = screen.getByTestId('graph-node-demo#3')
+
+    // Focus #3, then hover #2, then move the pointer away: #3 keeps its trace.
+    fireEvent.focus(node3)
+    fireEvent.mouseEnter(node2)
+    expect(screen.getByTestId('graph-node-demo#1').getAttribute('data-hl')).toBe('up')
+    fireEvent.mouseLeave(node2)
+    // #3 still holds the trace: its ancestors (#1, #2) stay highlighted.
+    expect(screen.getByTestId('graph-node-demo#1').getAttribute('data-hl')).toBe('up')
+    expect(screen.getByTestId('graph-node-demo#2').getAttribute('data-hl')).toBe('up')
+    expect(screen.getByTestId('graph-node-demo#7').getAttribute('data-hl')).toBe('dim')
+
+    // Blur #3 while the pointer still rests on #2: the hover trace survives.
+    fireEvent.mouseEnter(node2)
+    fireEvent.blur(node3)
+    expect(screen.getByTestId('graph-node-demo#4').getAttribute('data-hl')).toBe('down')
+
+    // Only when both are gone does the highlight fully clear.
+    fireEvent.mouseLeave(node2)
+    expect(screen.getByTestId('graph-node-demo#4').getAttribute('data-hl')).toBeNull()
+  })
+
+  it('clears the trace when a refresh removes the traced node or its last edge, without residual dimming', async () => {
+    const base = [item('1', { status: 'done' }), item('2', { status: 'done', blocked_by: ['demo#1'] }), item('3', { status: 'done' })]
+    const { container, rerender } = render(
+      <DependencyGraph items={base} error={null} stale={false} loading={false} now={1_000_000} onOpenIssue={vi.fn()} onOpenTeam={vi.fn()} />,
+    )
+    fireEvent.mouseEnter(screen.getByTestId('graph-node-demo#2'))
+    expect(screen.getByTestId('graph-node-demo#3').getAttribute('data-hl')).toBe('dim')
+
+    // Refresh removes the traced node: the temporary trace must vanish —
+    // nothing stays dimmed and the remaining tree stays fully visible.
+    rerender(
+      <DependencyGraph
+        items={[item('1', { status: 'done' }), item('3', { status: 'done' })]}
+        error={null}
+        stale={false}
+        loading={false}
+        now={1_000_000}
+        onOpenIssue={vi.fn()}
+        onOpenTeam={vi.fn()}
+      />,
+    )
+    await waitFor(() => {
+      expect([...container.querySelectorAll('[data-hl="dim"]')]).toHaveLength(0)
+      expect([...container.querySelectorAll('[data-hl="up"], [data-hl="down"], [data-hl="self"]')]).toHaveLength(0)
+    })
+
+    // Traced node survives but loses its last in-graph edge: same cleanup.
+    rerender(
+      <DependencyGraph
+        items={[item('1', { status: 'done' }), item('2', { status: 'done', blocked_by: ['demo#1'] }), item('3', { status: 'done' })]}
+        error={null}
+        stale={false}
+        loading={false}
+        now={1_000_000}
+        onOpenIssue={vi.fn()}
+        onOpenTeam={vi.fn()}
+      />,
+    )
+    fireEvent.mouseEnter(screen.getByTestId('graph-node-demo#2'))
+    expect(screen.getByTestId('graph-node-demo#1').getAttribute('data-hl')).toBe('up')
+    rerender(
+      <DependencyGraph
+        items={[item('1', { status: 'done' }), item('2', { status: 'done' }), item('3', { status: 'done' })]}
+        error={null}
+        stale={false}
+        loading={false}
+        now={1_000_000}
+        onOpenIssue={vi.fn()}
+        onOpenTeam={vi.fn()}
+      />,
+    )
+    await waitFor(() => {
+      expect([...container.querySelectorAll('[data-hl="dim"]')]).toHaveLength(0)
+      expect(screen.getByTestId('graph-flat')).toBeTruthy()
+    })
+  })
+})
+
 describe('dependency graph layout contract (#960)', () => {
   it('keeps multiple parents and shared prerequisites as single nodes with all edges', () => {
     const items = [
