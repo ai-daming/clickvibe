@@ -17,11 +17,13 @@ export function normalizeConvView(c: ConvView): ConvView {
   }
 }
 
-// #952: true only when the server opted this conversation into continued
-// discussion after create/reuse/close. Every change to post-binding
-// behaviour in the desk is gated on this flag; absent means legacy routes.
-export function continuedDiscussion(conv: Pick<ConvView, 'continued_discussion'>): boolean {
-  return conv.continued_discussion === true
+// #952: true only for an owner-private conversation the server opted into
+// continued discussion after create/reuse/close. An issue-detail snapshot
+// (`kind: 'development'`) is an explicit issue-targeted entry and keeps its
+// issue-comment composer even if a legacy server marks it. Absent means
+// legacy routes.
+export function continuedDiscussion(conv: Pick<ConvView, 'continued_discussion' | 'kind'>): boolean {
+  return conv.continued_discussion === true && conv.kind !== 'development'
 }
 
 // Single authoritative derivations of what the user sees: status wording,

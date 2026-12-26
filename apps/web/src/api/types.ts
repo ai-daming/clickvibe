@@ -250,6 +250,11 @@ export interface Attachment {
 }
 
 export interface Message {
+  // id/seq are the connector's stable message identity/order when present.
+  // The console uses them to tell a newly journaled message from an older
+  // identical line already in history.
+  id?: string
+  seq?: number
   draft_version?: number
   at: string
   role: string // user | assistant | server | lead | private

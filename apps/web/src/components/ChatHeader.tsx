@@ -52,7 +52,7 @@ export default function ChatHeader({ conv, item: candidate, modelEnabled, action
               const label = `#${linked.id}${current ? '（当前）' : ''}`
               const open = !current && onOpenIssue ? () => onOpenIssue(conv.project, linked.id) : null
               return (
-                <li key={linked.id}>
+                <li key={linked.id} className="flex items-baseline gap-1">
                   {url ? (
                     <a
                       href={url}
@@ -74,6 +74,16 @@ export default function ChatHeader({ conv, item: candidate, modelEnabled, action
                     </button>
                   ) : (
                     <span aria-label={`关联工单 ${label}`}>{label}</span>
+                  )}
+                  {url && open && (
+                    <button
+                      type="button"
+                      onClick={open}
+                      className="text-inkMuted underline hover:text-ink"
+                      aria-label={`关联工单 ${label}，查看工单`}
+                    >
+                      在工单中查看
+                    </button>
                   )}
                 </li>
               )
