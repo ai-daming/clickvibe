@@ -59,14 +59,18 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	}
 	h.eng.mu.Lock()
 	c := h.topicTargetLocked(project, issue)
-	if c == nil || (c.ProgressCardID == "" && !started) || c.ProgressCardID == fsProgressSentinel {
+	if c == nil || (c.progressCardIDFor(issue) == "" && !started) || c.progressCardIDFor(issue) == fsProgressSentinel {
 		// No reachable original topic, nothing may create the card yet, or
 		// a first send already happened (badly or well): never POST again.
+		// The card slot is per issue, so a second started issue in the same
+		// topic gets its own card instead of being blocked by (or patching
+		// over) the first issue's card.
 		h.eng.mu.Unlock()
 		return
 	}
-	cardID, cid, root := c.ProgressCardID, c.ID, c.Root
-	last, at, failed := c.progLast, c.progAt, c.progFailed
+	cardID, cid, root := c.progressCardIDFor(issue), c.ID, c.Root
+	pt := c.progressAttemptFor(issue)
+	last, at, failed := pt.last, pt.at, pt.failed
 	now := h.eng.st.now()
 	unchanged := s.Stage == last.Stage && s.NeedsAction == last.NeedsAction && s.Terminal == last.Terminal
 	if s.Equal(last) || (unchanged && (failed || now.Sub(at) < fsProgressThrottle)) {
@@ -78,10 +82,10 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	if cardID == "" {
 		// Persist the reserved sentinel before any network: from now on a
 		// restart, an unknown outcome or a bad message id can never produce
-		// a second card.
-		c.ProgressCardID = fsProgressSentinel
+		// a second card. The slot stays the issue's own.
+		c.setProgressCardIDFor(issue, fsProgressSentinel)
 		if err := h.eng.st.save(); err != nil {
-			c.ProgressCardID = "" // nothing was sent; a later tick may try again
+			c.setProgressCardIDFor(issue, "") // nothing was sent; a later tick may try again
 			h.eng.mu.Unlock()
 			h.logf("intake: feishu 进展卡片未持久化，首发取消: %s", errMessage(err, h.secrets))
 			return
@@ -116,17 +120,22 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		}
 		h.finishAttempt(att, f)
 		h.eng.mu.Lock()
-		defer h.eng.mu.Unlock()
 		if c := h.eng.st.st.Convs[cid]; c != nil {
-			c.ProgressCardID = id
-			c.progLast, c.progAt, c.progFailed = copyProgress(s), now, false
+			c.setProgressCardIDFor(issue, id)
+			pt := c.progressAttemptFor(issue)
+			pt.last, pt.at, pt.failed = copyProgress(s), now, false
 		}
-		if err := h.eng.st.save(); err != nil {
+		saveErr := h.eng.st.save()
+		h.eng.mu.Unlock()
+		if saveErr != nil {
 			// The card exists with this id; in-memory updates keep patching
 			// it until the process exits, and the persisted sentinel still
 			// forbids a repost after a restart.
-			h.logf("intake: feishu 进展卡片消息号未持久化: %s", errMessage(err, h.secrets))
+			h.logf("intake: feishu 进展卡片消息号未持久化: %s", errMessage(saveErr, h.secrets))
 		}
+		// The shared fsRef ledger entry records outside eng.mu: recordFSRef
+		// takes the lock itself (the hub's standing lock convention).
+		h.recordCardFSRef(cid, project, issue, id, "progress")
 		return
 	}
 	card := progressCard(issue, s)
@@ -143,21 +152,23 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		f.Reason = errMessage(err, h.secrets)
 		h.finishAttempt(att, f)
 		h.logf("intake: feishu 进展卡片更新未确认: %s", errMessage(err, h.secrets))
-		h.markProgress(cid, s, now, true)
+		h.markProgress(cid, issue, s, now, true)
 		return
 	}
 	h.finishAttempt(att, f)
-	h.markProgress(cid, s, now, false)
+	h.markProgress(cid, issue, s, now, false)
 }
 
 // markProgress records one attempt's outcome on the conversation. progLast
 // drives the identical-summary skip and the throttle; progFailed suppresses
-// same-stage retries until the stage or the action flag changes.
-func (h *feishuHub) markProgress(convID string, s protocol.ProgressSummary, at time.Time, failed bool) {
+// same-stage retries until the stage or the action flag changes. State is
+// per issue, so two issues' ticks in one topic stay independent.
+func (h *feishuHub) markProgress(convID, issue string, s protocol.ProgressSummary, at time.Time, failed bool) {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
 	if c := h.eng.st.st.Convs[convID]; c != nil {
-		c.progLast, c.progAt, c.progFailed = copyProgress(s), at, failed
+		pt := c.progressAttemptFor(issue)
+		pt.last, pt.at, pt.failed = copyProgress(s), at, failed
 	}
 }
 

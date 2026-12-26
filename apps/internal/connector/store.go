@@ -82,20 +82,31 @@ type conversation struct {
 	// first progress tick after a restart cannot duplicate it. The reserved
 	// sentinel "-" is persisted before the first POST and replaced by the
 	// echoed message id, so an unknown outcome never reposts either.
+	// It is the progress card of the conversation's primary issue (the
+	// legacy single-issue association); every further associated issue
+	// keeps its own card in ProgressCards.
 	ProgressCardID string `json:"progress_card_id,omitempty"`
+	// ProgressCards maps each non-primary associated issue of a multi-issue
+	// topic to its own progress card message id, with the same semantics
+	// (and the same "-" before-first-POST sentinel) as ProgressCardID. One
+	// card per issue means a second started issue never patches over the
+	// first issue's card: reads and writes go through
+	// progressCardIDFor/setProgressCardIDFor, which route the primary issue
+	// to the legacy field so older state files keep working unchanged.
+	ProgressCards map[string]string `json:"progress_cards,omitempty"`
 	// DoneMarked is the persisted one-attempt marker for the topic root's
 	// completion emoji reaction. It is set to the sentinel BEFORE the POST:
 	// the Reactions API carries no dedup uuid, so a restart, an unknown
 	// outcome or a duplicate completion notice can never post the reaction
 	// a second time. Empty means the completion reaction was never armed.
 	DoneMarked string `json:"done_marked,omitempty"`
-	// Runtime-only progress attempt bookkeeping (never persisted): progLast
-	// and progAt drive the identical-summary skip and the 30s same-stage
-	// throttle; progFailed suppresses same-stage retries until the stage or
-	// the NeedsAction flag changes.
-	progLast   protocol.ProgressSummary `json:"-"`
-	progAt     time.Time                `json:"-"`
-	progFailed bool                     `json:"-"`
+	// Runtime-only progress attempt bookkeeping (never persisted), per issue:
+	// progLast and progAt drive the identical-summary skip and the 30s
+	// same-stage throttle; progFailed suppresses same-stage retries until the
+	// stage or the NeedsAction flag changes. Interleaved ticks of two issues
+	// in one topic must not consume each other's throttle window or suppress
+	// each other's retries.
+	progStates map[string]*fsProgressAttempt `json:"-"`
 	// ActionCardID is the Feishu message id of the newest pending
 	// human-action card (needs_input / paused / approval) delivered to this
 	// topic's /actions send. It is recorded only after the provider echoed
@@ -281,6 +292,52 @@ func (c *conversation) issueIDs() []string {
 		ids = append(ids, l.ID)
 	}
 	return ids
+}
+
+// fsProgressAttempt is the runtime-only per-issue progress attempt
+// bookkeeping (see conversation.progStates).
+type fsProgressAttempt struct {
+	last   protocol.ProgressSummary
+	at     time.Time
+	failed bool
+}
+
+// progressCardIDFor returns the issue's own progress card slot: the legacy
+// ProgressCardID field for the primary issue, ProgressCards otherwise.
+// Empty means no card was ever attempted for this issue.
+func (c *conversation) progressCardIDFor(issue string) string {
+	if issue == "" || issue == c.IssueID {
+		return c.ProgressCardID
+	}
+	return c.ProgressCards[issue]
+}
+
+// setProgressCardIDFor records the issue's progress card slot, routing the
+// primary issue to the legacy field so existing readers and older state
+// files stay unchanged. Caller holds eng.mu.
+func (c *conversation) setProgressCardIDFor(issue, id string) {
+	if issue == "" || issue == c.IssueID {
+		c.ProgressCardID = id
+		return
+	}
+	if c.ProgressCards == nil {
+		c.ProgressCards = map[string]string{}
+	}
+	c.ProgressCards[issue] = id
+}
+
+// progressAttemptFor returns the issue's runtime attempt state, creating
+// it on first use. Caller holds eng.mu.
+func (c *conversation) progressAttemptFor(issue string) *fsProgressAttempt {
+	if c.progStates == nil {
+		c.progStates = map[string]*fsProgressAttempt{}
+	}
+	st := c.progStates[issue]
+	if st == nil {
+		st = &fsProgressAttempt{}
+		c.progStates[issue] = st
+	}
+	return st
 }
 
 // hasIssue reports whether the conversation is associated with the issue.
