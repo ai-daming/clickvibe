@@ -89,24 +89,19 @@ function postedFiles(init?: RequestInit) {
 }
 
 describe('#952 legacy behaviour without the flag', () => {
-  it('keeps the issue-only composer, issue comment route and no start button on a bound conversation', async () => {
-    const fetchMock = vi.fn(async (path: string) => {
-      expect(path).toBe('/api/conversations/talk')
-      return jsonResponse({ ok: true })
-    })
+  it('disables the composer with a discussion-stopped notice on a bound legacy conversation', async () => {
+    const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
-    const user = userEvent.setup()
     renderChat(makeConv({ id: `c-legacy-${++seq}`, issue_id: '42', dev_round: 'r-legacy' }))
     expect(screen.queryByTestId('composer-target')).not.toBeInTheDocument()
     // A valid dev_round alone never revives the start button in legacy mode.
     expect(screen.queryByTestId('start-development')).not.toBeInTheDocument()
-    const input = screen.getByLabelText('开发对话输入框')
-    await user.type(input, '遗留工单留言')
-    await user.click(screen.getByRole('button', { name: '发送' }))
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce())
-    const payload = postedBody(callInit(fetchMock.mock.calls[0]!))
-    expect(payload).toMatchObject({ project: 'demo', issue: '42', text: '遗留工单留言' })
-    expect(payload).not.toHaveProperty('conversation_id')
+    // #953: without the opt-in the discussion is stopped — the main input
+    // is disabled with a notice instead of falling back to public comments.
+    expect(screen.getByTestId('discussion-unavailable')).toHaveTextContent('需求讨论已停用')
+    expect(screen.getByLabelText('需求讨论输入框')).toBeDisabled()
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 
   it('does not show associations when the server omits the issues field', () => {
@@ -114,12 +109,16 @@ describe('#952 legacy behaviour without the flag', () => {
     expect(screen.queryByTestId('conv-issues')).not.toBeInTheDocument()
   })
 
-  it('keeps an issue-detail snapshot on the explicit issue-comment route even if the flag is present', async () => {
-    const fetchMock = vi.fn(async () => jsonResponse({ ok: true }))
+  it('talks on its conversation from an issue-detail snapshot when the flag is present', async () => {
+    const externalId = `issue:demo#42-${++seq}`
+    const fetchMock = vi.fn(async (path: string) => {
+      expect(path).toBe('/api/conversations/talk')
+      return jsonResponse({ conversation_id: externalId, reply: '' })
+    })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     const external = makeConv({
-      id: `issue:demo#42-${++seq}`,
+      id: externalId,
       kind: 'development',
       issue_id: '42',
       continued_discussion: true,
@@ -127,14 +126,14 @@ describe('#952 legacy behaviour without the flag', () => {
     })
     renderChat(external)
     expect(screen.queryByTestId('composer-target')).not.toBeInTheDocument()
-    expect(screen.queryByTestId('start-development')).not.toBeInTheDocument()
-    const input = screen.getByLabelText('开发对话输入框')
-    await user.type(input, '工单详情入口的明确留言')
+    const input = screen.getByLabelText('需求讨论输入框')
+    await user.type(input, '从工单详情继续提问')
     await user.click(screen.getByRole('button', { name: '发送' }))
     await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce())
     const payload = postedBody(callInit(fetchMock.mock.calls[0]!))
-    expect(payload).toMatchObject({ project: 'demo', issue: '42', text: '工单详情入口的明确留言' })
-    expect(payload).not.toHaveProperty('conversation_id')
+    // #953: even a ticket-direct entry talks on its conversation.
+    expect(payload).toMatchObject({ project: 'demo', conversation_id: externalId, text: '从工单详情继续提问' })
+    expect(payload).not.toHaveProperty('issue')
   })
 })
 
@@ -173,8 +172,7 @@ describe('#952 continued discussion opt-in', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     const first = renderChat(conv)
-    expect(screen.getByRole('button', { name: '私有需求讨论' })).toHaveAttribute('aria-pressed', 'true')
-    expect(screen.getByRole('button', { name: '工单留言' })).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.queryByTestId('composer-target')).not.toBeInTheDocument()
     expect(screen.getByText('需求讨论 · 私有')).toBeVisible()
     expect(screen.getByLabelText('需求讨论输入框')).toBeEnabled()
     await user.type(screen.getByLabelText('需求讨论输入框'), '测试覆盖了哪些平台？')
@@ -184,7 +182,7 @@ describe('#952 continued discussion opt-in', () => {
     first.unmount()
     // Reopening the bound conversation defaults to the same private target.
     renderChat(conv)
-    expect(screen.getByRole('button', { name: '私有需求讨论' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.queryByTestId('composer-target')).not.toBeInTheDocument()
     await user.type(screen.getByLabelText('需求讨论输入框'), '合并、测试和模型分别如何？')
     await user.click(screen.getByRole('button', { name: '发送' }))
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
@@ -212,8 +210,7 @@ describe('#952 continued discussion opt-in', () => {
       clipboardData: { files: [new File(['p'], 'before-binding.txt')] },
     })
     view.update(bound)
-    expect(screen.getByRole('button', { name: '私有需求讨论' })).toHaveAttribute('aria-pressed', 'true')
-    expect(screen.queryByLabelText('开发对话输入框')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('composer-target')).not.toBeInTheDocument()
     const input = screen.getByLabelText('需求讨论输入框')
     expect(input).toHaveValue('绑定前的私有输入')
     expect(screen.getByRole('button', { name: '移除 before-binding.txt' })).toBeEnabled()
@@ -223,71 +220,6 @@ describe('#952 continued discussion opt-in', () => {
     expect(payload).toMatchObject({ project: 'demo', conversation_id: unbound.id, text: '绑定前的私有输入' })
     expect(payload).not.toHaveProperty('issue')
     expect(payload).not.toHaveProperty('request_id')
-  })
-
-  it('requires explicit work-item selection and keeps private drafts/attachments from crossing targets', async () => {
-    const conv = continuedConv()
-    const fetchMock = vi.fn(async (path: string) => {
-      expect(path).toBe('/api/conversations/talk')
-      return jsonResponse({ ok: true })
-    })
-    vi.stubGlobal('fetch', fetchMock)
-    const user = userEvent.setup()
-    renderChat(conv)
-    const privateInput = screen.getByLabelText('需求讨论输入框')
-    await user.type(privateInput, '私有内容不能变成公开评论')
-    fireEvent.paste(privateInput, { clipboardData: { files: [new File(['private'], 'private-only.txt')] } })
-    expect(screen.getByRole('button', { name: '移除 private-only.txt' })).toBeEnabled()
-    await user.click(screen.getByRole('button', { name: '工单留言' }))
-    const devInput = screen.getByLabelText('开发对话输入框')
-    expect(devInput).toHaveValue('')
-    expect(screen.queryByRole('button', { name: '移除 private-only.txt' })).not.toBeInTheDocument()
-    await user.type(devInput, '工单草稿')
-    fireEvent.paste(devInput, { clipboardData: { files: [new File(['issue'], 'issue-only.txt')] } })
-    await user.click(screen.getByRole('button', { name: '私有需求讨论' }))
-    expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('')
-    expect(screen.queryByRole('button', { name: '移除 issue-only.txt' })).not.toBeInTheDocument()
-    expect(fetchMock).not.toHaveBeenCalled()
-    // The work-item comment is sent only after this explicit selection.
-    await user.click(screen.getByRole('button', { name: '工单留言' }))
-    await user.type(screen.getByLabelText('开发对话输入框'), '补充说明')
-    await user.click(screen.getByRole('button', { name: '发送' }))
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce())
-    const payload = postedBody(callInit(fetchMock.mock.calls[0]!))
-    expect(payload).toMatchObject({ project: 'demo', issue: '42', text: '补充说明' })
-    expect(payload).not.toHaveProperty('conversation_id')
-    expect(payload).not.toHaveProperty('question_id')
-  })
-
-  it('keeps an unresolved work-item comment on its issue target and original request id across polling', async () => {
-    const conv = continuedConv()
-    let calls = 0
-    const fetchMock = vi.fn(async (path: string) => {
-      expect(path).toBe('/api/conversations/talk')
-      calls += 1
-      if (calls === 1) throw new TypeError('Failed to fetch')
-      return jsonResponse({ ok: true })
-    })
-    vi.stubGlobal('fetch', fetchMock)
-    const user = userEvent.setup()
-    const view = renderChat(conv)
-    await user.click(screen.getByRole('button', { name: '工单留言' }))
-    const input = screen.getByLabelText('开发对话输入框')
-    await user.type(input, '未确认的工单留言')
-    await user.click(screen.getByRole('button', { name: '发送' }))
-    expect(await screen.findByTestId('intent-pending')).toHaveTextContent('工单留言')
-    expect(screen.getByRole('button', { name: '工单留言' })).toHaveAttribute('aria-pressed', 'true')
-    expect(screen.getByRole('button', { name: '私有需求讨论' })).toBeDisabled()
-    expect(screen.getByRole('button', { name: '工单留言' })).toBeDisabled()
-    // A poll must not move the unresolved operation to the default target.
-    view.update(conv, makeItem({ status: 'available' }))
-    expect(screen.getByLabelText('开发对话输入框')).toHaveValue('未确认的工单留言')
-    await user.click(screen.getByRole('button', { name: '发送' }))
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
-    const [first, second] = fetchMock.mock.calls.map((call) => postedBody(callInit(call)))
-    expect(second).toEqual(first)
-    expect(second).toMatchObject({ project: 'demo', issue: '42', text: '未确认的工单留言' })
-    expect(second).not.toHaveProperty('conversation_id')
   })
 
   it('recovers pending private input under the private target after remount and never sends it to the issue', async () => {
@@ -316,7 +248,7 @@ describe('#952 continued discussion opt-in', () => {
     expect(screen.getByRole('button', { name: '移除 private.txt' })).toBeDisabled()
     first.unmount()
     renderChat(conv, { readIntakeSnapshot: read })
-    expect(screen.getByRole('button', { name: '私有需求讨论' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.queryByTestId('composer-target')).not.toBeInTheDocument()
     const input = screen.getByLabelText('需求讨论输入框')
     expect(input).toHaveValue('网络失败后的私有输入')
     expect(input).toBeDisabled()
@@ -334,37 +266,29 @@ describe('#952 continued discussion opt-in', () => {
     expect(postedFiles(callInit(fetchMock.mock.calls[1]!))).toHaveLength(1)
   })
 
-  it('keeps explicit work-item comment and header operations usable while discussion service is disabled', async () => {
+  it('keeps header operations usable while discussion service is disabled', async () => {
     const conv = continuedConv({ dev_round: 'r-service' })
     const item = makeItem({ status: 'running' })
     const fetchMock = vi.fn(async (path: string) => {
-      if (path === '/api/conversations/talk') return jsonResponse({ ok: true })
       if (path === '/api/actions') return jsonResponse({ ok: true })
       throw new Error('unexpected fetch: ' + path)
     })
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     renderChat(conv, { item, modelEnabled: false })
-    expect(screen.getByRole('button', { name: '私有需求讨论' })).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByRole('alert')).toHaveTextContent('需求讨论暂时不可用')
-    expect(screen.getByLabelText('需求讨论输入框')).toBeDisabled()
+    // Plain sends stay disabled; composing remains possible so explicit
+    // answer gestures (none shown here) keep their text available.
+    expect(screen.getByLabelText('需求讨论输入框')).toBeEnabled()
+    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
     expect(screen.getByTestId('start-development')).toBeDisabled()
+    // Independent ticket operations stay usable without the discussion
+    // service; explicit note/reply components mount beside them.
     expect(screen.getByRole('button', { name: '更多操作' })).toBeEnabled()
     await user.click(screen.getByRole('button', { name: '更多操作' }))
     await user.click(screen.getByRole('menuitem', { name: '暂停' }))
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
     expect(postedBody(callInit(fetchMock.mock.calls[0]!))).toMatchObject({ project: 'demo', issue: '42', action: 'pause' })
-    await user.click(screen.getByRole('button', { name: '工单留言' }))
-    expect(screen.queryByText(/需求讨论暂时不可用/)).not.toBeInTheDocument()
-    expect(screen.getByTestId('start-development')).toBeDisabled()
-    const devInput = screen.getByLabelText('开发对话输入框')
-    expect(devInput).toBeEnabled()
-    await user.type(devInput, '服务停用时的明确留言')
-    await user.click(screen.getByRole('button', { name: '发送' }))
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
-    const payload = postedBody(callInit(fetchMock.mock.calls[1]!))
-    expect(payload).toMatchObject({ project: 'demo', issue: '42', text: '服务停用时的明确留言' })
-    expect(payload).not.toHaveProperty('conversation_id')
   })
 
   it('settles a journaled private message from refreshed history instead of replaying it after a disabled error', async () => {
@@ -460,43 +384,6 @@ describe('#952 continued discussion opt-in', () => {
     expect(await screen.findByText(/原消息已记录在原会话历史中，未重复发送/)).toBeVisible()
     expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('')
     expect(screen.queryByText(/结果未确认/)).not.toBeInTheDocument()
-    expect(fetchMock).toHaveBeenCalledOnce()
-  })
-
-  it('keeps an explicit issue draft and target when a pending private send is later confirmed by history', async () => {
-    const conv = continuedConv({ id: `c-late-private-${++seq}` })
-    const recorded = normalizeConvView({
-      ...conv,
-      messages: [{
-        id: 'm-journaled-late',
-        seq: 1,
-        at: '2025-01-02T00:00:00Z',
-        role: 'user',
-        text: '私有已落盘消息',
-        request_id: 'q-journaled-late',
-      }],
-    })
-    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
-      error: '需求讨论未启用（讨论服务或模型未配置），暂时无法讨论；本条消息已保留在会话中，恢复后可继续。已有工单仍可查看和讨论',
-      phase: 'discuss',
-    }), { status: 503, headers: { 'Content-Type': 'application/json' } }))
-    vi.stubGlobal('fetch', fetchMock)
-    const user = userEvent.setup()
-    const view = renderChat(conv)
-    await user.type(screen.getByLabelText('需求讨论输入框'), '私有已落盘消息')
-    await user.click(screen.getByRole('button', { name: '发送' }))
-    expect(await screen.findByRole('alert')).toHaveTextContent('结果未确认')
-    await user.click(screen.getByRole('button', { name: '工单留言' }))
-    const issueInput = screen.getByLabelText('开发对话输入框')
-    await user.type(issueInput, '工单草稿保留')
-    view.update(recorded)
-    await waitFor(() => expect(screen.getByLabelText('开发对话输入框')).toHaveValue('工单草稿保留'))
-    expect(screen.getByRole('button', { name: '工单留言' })).toHaveAttribute('aria-pressed', 'true')
-    expect(screen.getByRole('button', { name: '私有需求讨论' })).toHaveAttribute('aria-pressed', 'false')
-    expect(fetchMock).toHaveBeenCalledOnce()
-    await user.click(screen.getByRole('button', { name: '私有需求讨论' }))
-    expect(screen.getByLabelText('需求讨论输入框')).toHaveValue('')
-    expect(screen.getByText(/原消息已记录在原会话历史中/)).toBeVisible()
     expect(fetchMock).toHaveBeenCalledOnce()
   })
 
@@ -597,32 +484,26 @@ describe('#952 explicit feedback to a secondary association through the existing
     render(<Workspace />)
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
     const privateInput = await screen.findByLabelText('需求讨论输入框')
-    expect(screen.getByRole('button', { name: '私有需求讨论' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.queryByTestId('composer-target')).not.toBeInTheDocument()
     await user.type(privateInput, '私有停用输入只属于 #42')
     fireEvent.paste(privateInput, { clipboardData: { files: [new File(['p'], 'private-only.txt')] } })
     await user.click(screen.getByRole('button', { name: '发送' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('结果未确认')
     expect(privateAttempts).toBe(1)
-    // The secondary association opens the existing read-only issue entry (explicit target).
+    // The secondary association opens the existing read-only issue entry.
+    // #953: without the discussion opt-in on that snapshot the composer is
+    // disabled with the discussion-stopped notice — it never becomes a
+    // public comment box, and the private pending input stays untouched.
     await user.click(screen.getByRole('button', { name: '关联工单 #43，查看工单' }))
-    const issueInput = await screen.findByLabelText('开发对话输入框')
-    expect(screen.queryByTestId('composer-target')).not.toBeInTheDocument()
-    expect(issueInput).toHaveValue('')
+    const issueInput = await screen.findByTestId('discussion-unavailable')
+    expect(issueInput).toHaveTextContent('需求讨论已停用')
     expect(screen.queryByRole('button', { name: '移除 private-only.txt' })).not.toBeInTheDocument()
     expect(screen.queryByText(/私有停用输入只属于 #42/)).not.toBeInTheDocument()
-    await user.type(issueInput, '明确反馈给次级工单 #43')
-    await user.click(screen.getByRole('button', { name: '发送' }))
-    await waitFor(() => expect(writes.some((w) => w.payload.text === '明确反馈给次级工单 #43')).toBe(true))
-    const feedback = writes.find((w) => w.payload.text === '明确反馈给次级工单 #43')!
-    expect(feedback.path).toBe('/api/conversations/talk')
-    expect(feedback.payload).toMatchObject({ project: 'demo', issue: '43', text: '明确反馈给次级工单 #43' })
-    expect(feedback.payload).not.toHaveProperty('conversation_id')
-    expect(feedback.payload.request_id).toMatch(/^[A-Za-z0-9_-]+$/)
+    expect(writes.some((w) => w.payload.text === '明确反馈给次级工单 #43')).toBe(false)
     expect(privateAttempts).toBe(1)
-    // Returning to the original conversation recovers the pending private input under the private target.
+    // Returning to the original conversation recovers the pending private input.
     await user.click(screen.getByRole('button', { name: /#42 登录页记住我/ }))
     const restored = await screen.findByLabelText('需求讨论输入框')
-    expect(screen.getByRole('button', { name: '私有需求讨论' })).toHaveAttribute('aria-pressed', 'true')
     expect(restored).toHaveValue('私有停用输入只属于 #42')
     expect(restored).toBeDisabled()
     expect(screen.getByRole('button', { name: '移除 private-only.txt' })).toBeDisabled()
