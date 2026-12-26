@@ -252,6 +252,13 @@ type delivery struct {
 	// credentials. A queue park carries it into the lane slot; cancel and
 	// any unauthorized park leave it empty.
 	Approval *approvalTrace `json:",omitempty"`
+	// CompletedAt is the verifiable final completion time (#978), written
+	// atomically inside the same terminal decision save that sets the
+	// closed hold — never derived from maintenance or update clocks. A new
+	// delivery round starts from a fresh record, so the field resets with
+	// its cycle. Records delivered before the field existed leave it zero;
+	// their evidence is the delivery audit's completion event.
+	CompletedAt time.Time `json:"completed_at,omitempty"`
 	// Queue documents a merge queue's mechanical derivation of the merged
 	// candidate: the reviewed candidate it stands on and the synthesized
 	// candidate the checks re-ran on. It is a diagnosis, not an
