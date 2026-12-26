@@ -35,8 +35,8 @@ type tempIgnoreRemote struct {
 
 	preflightRemove     error
 	preflightRemoveWith error // fails before any mutation but returns the stored issue with the error
-	failRemove      error
-	loseRemove      bool
+	failRemove          error
+	loseRemove          bool
 
 	// Create injections for the temporary path.
 	failCreateTI      error               // the same-write create fails without landing
@@ -54,6 +54,13 @@ type tempIgnoreRemote struct {
 	duringRemove func() // runs inside RemoveTemporaryIgnore before it mutates
 
 	removes int // actual label-removal mutations
+
+	// recoverOnce intercepts the next FindCreate (which is what
+	// host.RecoverCreate delegates to) with a canned result: the Server's
+	// pre-write removal guard calls it exactly once per removal attempt,
+	// after the fresh Get, so a one-shot hook targets that guard alone.
+	// It is consumed on use.
+	recoverOnce func() (p.Issue, bool, error)
 }
 
 func newTempIgnoreRemote(f *fixture, required string) *tempIgnoreRemote {
@@ -213,6 +220,19 @@ func (h *tempIgnoreRemote) RemoveTemporaryIgnore(ctx context.Context, issueID, r
 }
 
 // Get exposes the remote issues to the Server, like a real backend read.
+// FindCreate serves the one-shot pre-write guard injection before
+// falling back to the backend marker search.
+func (h *tempIgnoreRemote) FindCreate(ctx context.Context, request string) (p.Issue, bool, error) {
+	h.mu.Lock()
+	hook := h.recoverOnce
+	h.recoverOnce = nil
+	h.mu.Unlock()
+	if hook != nil {
+		return hook()
+	}
+	return h.createRemote.FindCreate(ctx, request)
+}
+
 func (h *tempIgnoreRemote) Get(_ context.Context, id string) (p.Issue, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
