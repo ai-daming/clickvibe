@@ -28,7 +28,7 @@ const STATUS_VIEWS: Record<RuntimeSubview['id'], ComponentType<RuntimeViewProps>
 
 const REFRESH_MS = 10_000
 const STATUS_AREAS = {
-  'runner-team': ['runners', 'teams'],
+  'runner-team': ['runners', 'teams', 'project_tasks'],
   'project-runtime': ['projects', 'teams'],
   channels: ['channels'],
   audit: ['audit'],
@@ -50,6 +50,11 @@ export default function OpsRuntime({
   const [meta, setMeta] = useState('运行态每 10 秒自动刷新。')
   const gen = useRef(0)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Issue #982: only the Runner 与 Team page opts into project_tasks; the
+  // query is read at request time through a ref so switching tabs keeps
+  // reusing the shared snapshot without an extra status read.
+  const pageRef = useRef(page.id)
+  pageRef.current = page.id
 
   const clearTimer = useCallback(() => {
     if (timer.current) {
@@ -62,7 +67,9 @@ export default function OpsRuntime({
     clearTimer()
     const mine = ++gen.current
     try {
-      const raw = await apiGet<unknown>('/api/status')
+      const raw = await apiGet<unknown>(
+        pageRef.current === 'runner-team' ? '/api/status?project_tasks=1' : '/api/status',
+      )
       if (mine !== gen.current || document.hidden) return
       const next = normalizeStatus(raw)
       if (!next) {
