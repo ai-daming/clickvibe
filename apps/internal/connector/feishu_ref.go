@@ -1,5 +1,7 @@
 package connector
 
+import "strings"
+
 // fsRef is the shared, persistable reference to one concrete Feishu message:
 // a later ordinary message, an assistant reply, or an issue card. It is the
 // contract that discussion continuity, card updates, and issue evidence all
@@ -144,16 +146,66 @@ const fsQuoteRunes = 200
 // disclosable fact, and grants no start-work power, no association and no
 // access to attachments.
 func (h *feishuHub) quoteContext(job fsJob) string {
-	if job.ParentID == "" {
+	if job.ParentID != "" {
+		return h.quoteByID(job)
+	}
+	// No explicit quote: a same-topic follow-up continues the recent shared
+	// context when one exists in the ledger. Only a bounded excerpt of the
+	// last few same-topic messages travels with the turn — never the whole
+	// conversation, never another topic's content and never attachments.
+	refs := h.recentFSRefs(job, fsQuoteRecentMax)
+	if len(refs) == 0 {
 		return ""
 	}
+	parts := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		author := ""
+		switch ref.Kind {
+		case fsRefUser:
+			author = "同话题成员（ID 尾号 " + fsIDTail(ref.Author) + "）"
+			if ref.Author == job.User {
+				author = "你自己"
+			}
+		case fsRefAssistant:
+			author = "助手"
+		default:
+			continue
+		}
+		if ref.Text == "" {
+			parts = append(parts, author+"：（无文字内容）")
+			continue
+		}
+		parts = append(parts, author+"："+clipRunes(oneLine(ref.Text), fsQuoteRunes))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "[接话上下文（同话题最近消息）] " + strings.Join(parts, "；")
+}
+
+// fsQuoteRecentMax bounds how many recent same-topic messages a follow-up
+// without an explicit quote carries as context.
+const fsQuoteRecentMax = 2
+
+// quoteByID resolves one explicit parent_id quote into a single bounded,
+// author-named annotation line. Resolution stays inside the strict fsRef
+// scope: a quote of another topic, another private chat, another sender's
+// private message, another bot or an unknown id is never revealed — the
+// annotation then says only that the quote is out of the quotable range,
+// never its content. Quoting carries context, never authority: the
+// annotation names the author and the disclosable fact, and grants no
+// start-work power, no association and no access to attachments.
+func (h *feishuHub) quoteByID(job fsJob) string {
 	ref, ok := h.resolveFSRef(job, job.ParentID)
 	if !ok {
 		return "[引用：所引用的消息不在当前可引用范围（其他话题、他人私聊或已超出记录窗口），仅按本条文字理解]"
 	}
 	switch ref.Kind {
+	// The annotation replaces the previous generic "同一话题成员" label
+	// with a stable per-sender tail so two speakers in one topic stay
+	// distinguishable.
 	case fsRefUser:
-		who := "同一话题成员"
+		who := "同话题成员（ID 尾号 " + fsIDTail(ref.Author) + "）"
 		if ref.Author == job.User {
 			who = "你自己"
 		}
@@ -178,6 +230,53 @@ func (h *feishuHub) quoteContext(job fsJob) string {
 		return "[引用工单 " + issue + " 的卡片" + fact + "]"
 	}
 	return ""
+}
+
+// fsIDTail renders a stable, bounded speaker label from the sender's
+// platform id: the last few characters. It distinguishes speakers of one
+// topic without disclosing the full open_id or any profile data.
+func fsIDTail(id string) string {
+	r := []rune(id)
+	if len(r) > 4 {
+		r = r[len(r)-4:]
+	}
+	if len(r) == 0 {
+		return "未知"
+	}
+	return string(r)
+}
+
+// recentFSRefs returns up to limit recent refs of the job's strict scope in
+// ledger order (oldest first among the returned window), excluding the
+// incoming message itself. The same isolation rules as resolveFSRef apply:
+// group refs need the same non-empty topic root, p2p refs the same sender
+// identity under any later root of the same chat. Unknown scope never
+// matches.
+func (h *feishuHub) recentFSRefs(job fsJob, limit int) []fsRef {
+	if job.AppID == "" || job.Chat == "" {
+		return nil
+	}
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	var out []fsRef
+	for _, ref := range h.eng.st.st.Refs {
+		if ref.MsgID == "" || ref.MsgID == job.MsgID || ref.AppID != job.AppID ||
+			ref.Chat != job.Chat || ref.Project != job.Project {
+			continue
+		}
+		if job.Kind == fsChatP2P {
+			if job.Who == "" || ref.Who != job.Who {
+				continue
+			}
+		} else if ref.Root == "" || ref.Root != job.Root {
+			continue
+		}
+		out = append(out, ref)
+	}
+	if len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out
 }
 
 // recordUserRef persists the reference of one accepted incoming message so

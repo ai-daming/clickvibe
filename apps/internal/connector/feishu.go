@@ -745,13 +745,10 @@ func (h *feishuHub) handle(ctx context.Context, job fsJob) (Turn, []string, erro
 	if len(files) == 0 && len(failed) > 0 && strings.TrimSpace(job.Text) == "" {
 		return Turn{}, failed, failf("飞书附件", "全部 %d 个附件均未接收成功，消息未进入讨论；请逐件重发", len(job.Resources))
 	}
-	// The sender's own words travel after any resolvable quote context;
-	// an out-of-scope quote degrades to a bounded notice, never content.
-	text := job.Text
-	if q := h.quoteContext(job); q != "" {
-		text = q + "\n" + text
-	}
-	turn, err := h.eng.TalkByFeishu(ctx, FeishuRef{Chat: job.Chat, Root: job.Root, OpenID: job.User}, job.Who, text, files...)
+	// The quote annotation travels separately from the sender's own words:
+	// the original text alone keeps its validation and legacy comment
+	// semantics; only a discussion round carries the resolved quote context.
+	turn, err := h.eng.TalkByFeishu(ctx, FeishuRef{Chat: job.Chat, Root: job.Root, OpenID: job.User, Quote: h.quoteContext(job)}, job.Who, job.Text, files...)
 	return turn, failed, err
 }
 

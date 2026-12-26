@@ -1,10 +1,13 @@
 package connector
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 // fsMsgBodyParent builds one im.message.receive_v1 webhook body with an
@@ -18,11 +21,10 @@ func fsMsgBodyParent(evtID, msgID, rootID, parentID, chatID, chatType, senderIDJ
 		`"event":{"sender":` + sender + `,"message":{"message_id":"` + msgID + `","root_id":"` + rootID + `","parent_id":"` + parentID + `","chat_id":"` + chatID + `","chat_type":"` + chatType + `","message_type":"text","content":` + string(contentStr) + `}}}`
 }
 
-
 // quoteContext stays inside the strict scope and never leaks content.
 func TestFSQuoteContextScopes(t *testing.T) {
 	hub, _ := newFSRefHub(t, "")
-	first := fsRefGroupJob("cli_a", "demo", "oc_g", "om_root", "ou_a", "om_in")
+	first := fsRefGroupJob("cli_a", "demo", "oc_g", "om_root", "ou_aaa11", "om_in")
 	if err := hub.recordFSRef(first.ref()); err != nil {
 		t.Fatalf("recordFSRef: %v", err)
 	}
@@ -30,7 +32,7 @@ func TestFSQuoteContextScopes(t *testing.T) {
 	member := fsRefGroupJob("cli_a", "demo", "oc_g", "om_root", "ou_b", "om_q")
 	member.ParentID = "om_in"
 	got := hub.quoteContext(member)
-	if !strings.Contains(got, "同一话题成员") || !strings.Contains(got, "引用这条") {
+	if !strings.Contains(got, "同话题成员（ID 尾号") || !strings.Contains(got, "引用这条") {
 		t.Fatalf("member quote must name author and content: %q", got)
 	}
 	if strings.Contains(got, "ou_a") {
@@ -177,7 +179,7 @@ func TestFSQuoteWebhookEndToEnd(t *testing.T) {
 	// B's quote of A's message resolves inside the shared scope.
 	bjob := fsRefGroupJob("cli_x", "demo", "oc_g", "om_a", "ou_b", "om_b")
 	bjob.ParentID = "om_a"
-	if got := ft.quoteOf(bjob); !strings.Contains(got, "同一话题成员") || !strings.Contains(got, "需求A") {
+	if got := ft.quoteOf(bjob); !strings.Contains(got, "同话题成员（ID 尾号") || !strings.Contains(got, "需求A") {
 		t.Fatalf("B quote context: %q", got)
 	}
 }
@@ -206,5 +208,74 @@ func TestFSQuoteInvalidRefLogsAndContinues(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("recordReplyRef blocked")
+	}
+}
+
+// A same-topic follow-up without an explicit quote continues the recent
+// shared context: distinguishable stable speaker labels, bounded excerpt,
+// no content from another topic and nothing from the sender's own message.
+func TestFSQuoteFollowUpRecentContext(t *testing.T) {
+	hub, _ := newFSRefHub(t, "")
+	a := fsRefGroupJob("cli_a", "demo", "oc_g", "om_root", "ou_aaaa1234", "om_a")
+	a.Text = "需求：登录超时"
+	if err := hub.recordFSRef(a.ref()); err != nil {
+		t.Fatalf("record A: %v", err)
+	}
+	reply := fsAssistantRef(a, "om_reply")
+	reply.Text = "已收到，先复现。"
+	if err := hub.recordFSRef(reply); err != nil {
+		t.Fatalf("record reply: %v", err)
+	}
+	// Speaker B plainly continues the topic (no parent_id).
+	b := fsRefGroupJob("cli_a", "demo", "oc_g", "om_root", "ou_bbbb5678", "om_b")
+	b.Text = "移动端也有"
+	got := hub.quoteContext(b)
+	if !strings.Contains(got, "接话上下文") {
+		t.Fatalf("plain follow-up must carry recent context: %q", got)
+	}
+	if !strings.Contains(got, "尾号 1234") || strings.Contains(got, "ou_aaaa") {
+		t.Fatalf("speaker labels must be stable tails, never raw ids: %q", got)
+	}
+	if !strings.Contains(got, "助手：已收到，先复现") {
+		t.Fatalf("assistant entries must be labelled: %q", got)
+	}
+	if !strings.Contains(got, "登录超时") || !strings.Contains(got, "复现") {
+		t.Fatalf("recent context must carry the bounded excerpt: %q", got)
+	}
+	// Another topic's plain follow-up sees none of it.
+	other := fsRefGroupJob("cli_a", "demo", "oc_g", "om_root2", "ou_cccc", "om_c")
+	if got := hub.quoteContext(other); got != "" {
+		t.Fatalf("cross-topic follow-up must carry no context: %q", got)
+	}
+}
+
+// The legacy bound route keeps its semantics: the desk comment carries the
+// sender's original words only — never the quote annotation — and a
+// near-limit original message still passes validation.
+func TestFSQuoteLegacyRouteKeepsOriginalTextOnly(t *testing.T) {
+	desk := newMockDesk()
+	desk.addItem("demo", protocol.Item{Issue: protocol.Issue{ID: "42", Title: "已有工单"}})
+	cap := &captureStub{}
+	e := discussionEngine(t, desk, cap.discuss, false, false)
+	boundConv(t, e, "feishu", "ou_a", "42")
+	orig := strings.Repeat("字", maxMessageRunes) // exactly at the limit
+	quote := "[引用同话题成员（ID 尾号 abcd）之前的消息：早先的需求]"
+	turn, err := e.TalkByFeishu(context.Background(), FeishuRef{Chat: "chat1", Quote: quote}, "ou_a", orig)
+	if err != nil {
+		t.Fatalf("legacy bound talk with quote: %v", err)
+	}
+	if turn.Item == nil {
+		t.Fatalf("legacy path returns the desk status, got %+v", turn)
+	}
+	if len(desk.comments) != 1 {
+		t.Fatalf("legacy must comment once, got %+v", desk.comments)
+	}
+	if got := desk.comments[0].Text; got != orig {
+		t.Fatalf("desk comment must carry original words only: %q", got)
+	}
+	cap.mu.Lock()
+	defer cap.mu.Unlock()
+	if len(cap.reqs) != 0 {
+		t.Fatal("legacy must not run intake rounds")
 	}
 }
