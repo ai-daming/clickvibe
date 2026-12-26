@@ -125,7 +125,7 @@ Ubuntu 标准安装目录为 `~/.local/clickvibe/`，服务名沿用 `clickvibe-
 
 1. 持有两处的 `switch.lock`，备份程序、配置和 systemd 单元及其覆盖配置。核对 Runner 的 `KillMode=process`，执行 `systemctl --user stop clickvibe-standalone-runner.service` 停止领单。保持 Server 在线，核对实际持锁的 Team、租约和讨论请求，等在途工作交回后再停 Server 和 Intake。
 2. 停写后逐项迁移仓库、业务状态、运行目录与发布文件。保留目标目录里代理的 `etc/clickvibe-proxy.yaml` 和 `state/proxy/`，勿整目录覆盖。更新 `data_dir`、`projects[].path`、`runtime`、模型命令及 systemd 中的绝对路径。
-3. 项目路径参与[接入标记](internal/server/enroll.go)的[哈希计算](internal/server/project.go)。核对项目与仓库身份后，将已有标记原样转存至新数据目录，以新路径计算文件名。名称为 `enrolled-` 加上 `name + "\x00" + path + "\x00" + repo` 的 UTF-8 字节的 SHA-256 小写十六进制值。缺省 `repo` 取空串。设置了 `required_label` 的项目跳过自动登记。遇到应有标记缺失或目标冲突时先查明原因，避免重新登记。
+3. 项目路径参与[接入标记](internal/server/enroll.go)的[哈希计算](internal/server/project.go)。核对项目与仓库身份后，将已有标记原样转存至新数据目录，以新路径计算文件名。名称为 `enrolled-` 加上 `name + "\x00" + path + "\x00" + repo` 的 UTF-8 字节的 SHA-256 小写十六进制值。缺省 `repo` 取空串。设置了 `required_label` 的项目跳过自动登记。遇到应有标记缺失或目标冲突时先查明原因，避免重新登记。标记内容为 Server 自写的 JSON `{"enrolled_at":"<RFC3339 UTC>"}`。旧版内容为纯 `true` 的标记不携带时间，保持原有运营行为（补领 Prior、暂停合成、领单跳过规则不变）。仅当有可核实依据（如原始批量暂停记录）把接入时间钉到确切时刻时，才把整个标记改写为 JSON `{"verified_enrolled_at":"<RFC3339 UTC>"}`——绝不使用文件修改时间或当前时间推定；该字段只作为项目工单列表的展示边界（#974），不激活运营接入，也不回填生产数据。
 4. 比对 Git 决策引用、租约、会话及附件。执行 `systemctl --user daemon-reload`，按依赖启动已配置的 Intake、Server，核对项目和鉴权后再启动 Runner。回退时保留切换后产生的数据。部署验证成功后，按 [`../docs/release-gc.md`](../docs/release-gc.md) 的接入示例，在释放 `switch.lock` 后调用 `python3 scripts/release-gc.py gc --verify-stage …`，由该命令自动回收不再引用的历史发布与预检现场。
 
 ## 讨论中收发图片和文件
