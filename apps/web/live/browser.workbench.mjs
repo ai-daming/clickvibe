@@ -373,6 +373,59 @@ if (want('10-cross-project-switch') && !convId) {
   return 'switched to project other and back; conversation, history and pending question intact, no cross-project quote'
 })
 
+if (want('12-archived-history-recovery-by-title')) await record('12-archived-history-recovery-by-title', async (page) => {
+  // Standalone: this scenario never creates an issue. The fixture pre-seeds
+  // a 91-day-old unbound conversation that the product's own startup sweep
+  // archives; recovery goes through the stable list gestures only (open the
+  // full list, search by the pre-archive title rule — the first user
+  // message for an unbound conversation —, open the archived row). Finding
+  // the row by its original title depends on the #953 navigation-side
+  // title retention; before that lands this scenario fails by design.
+  const before = await facts()
+  await page.goto('/')
+  const picker = page.getByLabel('选择项目')
+  if (await picker.isVisible().catch(() => false)) {
+    await picker.selectOption({ label: 'example' })
+  }
+  await page.getByRole('button', { name: '全部会话' }).click()
+  await page.getByRole('searchbox').fill('登录页记住我')
+  const result = page.locator('.cv-conversation-results').getByRole('button', { name: /登录页记住我/ }).first()
+  await result.waitFor()
+  const rowTitle = (await result.getAttribute('title')) ?? ''
+  if (!rowTitle.includes('已归档')) throw Error('search result is not marked archived: ' + rowTitle)
+  await result.click()
+  // Reopening the archived conversation restores it; the pre-archive
+  // history is visible again and the dialogue continues.
+  const composer = page.getByLabel('需求讨论输入框')
+  await composer.waitFor()
+  await page.getByText('旧需求：登录页记住我（归档找回验收）').first().waitFor()
+  const FOLLOW_UP = '追问归档：登录页记住我还有必要吗？'
+  await composer.fill(FOLLOW_UP)
+  await page.getByTestId('workspace').getByRole('button', { name: '发送' }).click()
+  // The follow-up reaches the assistant conversation timeline (optimistic
+  // render alone is never proof): the real POST success is confirmed by
+  // reading the conversation back from the server — the appended user
+  // message must be the last entry in the restored conversation's history.
+  await page.getByTestId('workspace').getByText(FOLLOW_UP).first().waitFor()
+  const convRes = await page.request.get(base + '/api/conversations/arch-legacy', { headers: AUTH })
+  if (!convRes.ok()) throw Error('archived conversation read-back failed: ' + convRes.status())
+  const conv = await convRes.json()
+  const msgs = conv.messages ?? []
+  const last = msgs[msgs.length - 1]
+  if (!last || last.role !== 'user' || last.text !== FOLLOW_UP) {
+    throw Error('server read-back lost the follow-up: last=' + JSON.stringify(last))
+  }
+  // ...and never lands in local Git: the user comments read back from the
+  // repository facts are exactly as before (standalone: none at all).
+  const after = await facts()
+  const beforeUsers = before.issue?.user_comments ?? []
+  const afterUsers = after.issue?.user_comments ?? []
+  if (JSON.stringify(afterUsers) !== JSON.stringify(beforeUsers)) {
+    throw Error(`archived follow-up changed repository comments: ${JSON.stringify(beforeUsers)} -> ${JSON.stringify(afterUsers)}`)
+  }
+  return `archived conversation found by title (${rowTitle.trim()}), reopened and continued; server read-back confirms the follow-up message; repository user comments unchanged (${afterUsers.length})`
+})
+
 // Narrow-screen acceptance runs in its own mobile viewport so the desktop
 // layout above stays untouched.
 {
