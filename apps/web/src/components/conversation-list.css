@@ -52,3 +52,71 @@
 .cv-conversation-id {
   min-width: 0;
 }
+
+/* #953 work-start groups: a conversation row with more than one verified
+   association gains an expand toggle beside the main link. Works at every
+   width; on narrow screens this is how the grouped list unfolds. */
+.cv-conv-grouped {
+  min-width: 0;
+}
+
+.cv-conv-row {
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cv-conv-row .cv-link {
+  flex: 1;
+  min-width: 0;
+}
+
+.cv-group-toggle {
+  flex: 0 0 auto;
+  align-self: center;
+}
+
+.cv-group-count,
+.cv-conversation-groups-count {
+  color: var(--cv-ink-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.cv-work-groups {
+  margin: 2px 0 4px;
+  display: grid;
+  gap: 2px;
+}
+
+.cv-work-group {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 6px 10px;
+  border: 1px solid var(--cv-line);
+  border-radius: 8px;
+  background: var(--cv-surface);
+  text-align: left;
+  font-size: 13px;
+}
+
+.cv-work-group:hover {
+  background: #e7edfd;
+}
+
+.cv-work-group-title {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  font-weight: 500;
+}
+
+.cv-work-group-todos {
+  color: #b36300;
+}
