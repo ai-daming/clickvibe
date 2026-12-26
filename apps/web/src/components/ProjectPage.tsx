@@ -18,6 +18,7 @@ import ProjectIssueRow from './ops/ProjectIssueRow'
 import DependencyGraph from './ops/DependencyGraph'
 import { itemKey } from './ops/overviewModel'
 import { matchesStatus, statusOptions } from './ops/projectListModel'
+import { sortOpenItems } from './ops/overviewModel'
 import { ProjectIdentity, projectReadNotices } from './projectIdentity'
 import ProjectRules from './ProjectRules'
 import ProjectDeliveryPreview from './ProjectDeliveryPreview'
@@ -104,17 +105,18 @@ export default function ProjectPage({
     if (scopeKind === 'all') return mergeAllScope(items, history.items)
     return items
   }, [scopeKind, items, history.items])
-  const results = useMemo(
-    () =>
-      base.filter(
-        (item) =>
-          // The status filter is defined over the open list's statuses; the
-          // 历史 and 全部 scopes list every loaded record as returned.
-          matchesStatus(item, scopeKind === 'open' ? status : '') &&
-          matchesNeedle(item, needle),
-      ),
-    [base, scopeKind, status, needle],
-  )
+  const results = useMemo(() => {
+    const filtered = base.filter(
+      (item) =>
+        // The status filter is defined over the open list's statuses; the
+        // 历史 and 全部 scopes list every loaded record as returned.
+        matchesStatus(item, scopeKind === 'open' ? status : '') &&
+        matchesNeedle(item, needle),
+    )
+    // #959: the handling-priority order applies to the open scope only;
+    // 历史 and 全部 keep the server-returned record order exactly.
+    return scopeKind === 'open' ? sortOpenItems(filtered) : filtered
+  }, [base, scopeKind, status, needle])
   const searchLimited = historyScope && needle !== '' && history.hasMore
   // Stable scope array for the graph: the graph's model memo depends on it.
   const graphScope = useMemo(() => [project], [project])
