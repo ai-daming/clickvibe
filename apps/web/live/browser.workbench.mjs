@@ -402,8 +402,19 @@ if (want('12-archived-history-recovery-by-title')) await record('12-archived-his
   const FOLLOW_UP = '追问归档：登录页记住我还有必要吗？'
   await composer.fill(FOLLOW_UP)
   await page.getByTestId('workspace').getByRole('button', { name: '发送' }).click()
-  // The follow-up reaches the assistant conversation timeline...
+  // The follow-up reaches the assistant conversation timeline (optimistic
+  // render alone is never proof): the real POST success is confirmed by
+  // reading the conversation back from the server — the appended user
+  // message must be the last entry in the restored conversation's history.
   await page.getByTestId('workspace').getByText(FOLLOW_UP).first().waitFor()
+  const convRes = await page.request.get(base + '/api/conversations/arch-legacy', { headers: AUTH })
+  if (!convRes.ok()) throw Error('archived conversation read-back failed: ' + convRes.status())
+  const conv = await convRes.json()
+  const msgs = conv.messages ?? []
+  const last = msgs[msgs.length - 1]
+  if (!last || last.role !== 'user' || last.text !== FOLLOW_UP) {
+    throw Error('server read-back lost the follow-up: last=' + JSON.stringify(last))
+  }
   // ...and never lands in local Git: the user comments read back from the
   // repository facts are exactly as before (standalone: none at all).
   const after = await facts()
@@ -412,7 +423,7 @@ if (want('12-archived-history-recovery-by-title')) await record('12-archived-his
   if (JSON.stringify(afterUsers) !== JSON.stringify(beforeUsers)) {
     throw Error(`archived follow-up changed repository comments: ${JSON.stringify(beforeUsers)} -> ${JSON.stringify(afterUsers)}`)
   }
-  return `archived conversation found by title (${rowTitle.trim()}), reopened and continued; repository user comments unchanged (${afterUsers.length})`
+  return `archived conversation found by title (${rowTitle.trim()}), reopened and continued; server read-back confirms the follow-up message; repository user comments unchanged (${afterUsers.length})`
 })
 
 // Narrow-screen acceptance runs in its own mobile viewport so the desktop
