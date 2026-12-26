@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ApiError, apiGet, apiPost, discussionTimeout } from '../api/client'
 import type { Attachment, ConfirmResult, ConvView, DraftView, TalkTurn } from '../api/types'
+import { continuedDiscussion } from '../lib/derive'
 import { outcomeUnknown } from '../lib/writeintent'
 
 type Decision =
@@ -38,13 +39,17 @@ function conversationKey(conv: ConvView) {
 }
 
 export function pendingTalk(conv: ConvView) {
-  if (conv.issue_id) return
+  // #952: under the server's continued-discussion opt-in the private
+  // thread keeps its conversation-addressed talk route after a binding,
+  // so unsent private input stays recoverable. Without the flag a bound
+  // conversation has no private route (legacy behaviour).
+  if (conv.issue_id && !continuedDiscussion(conv)) return
   const pending = pendingWrites.get(conversationKey(conv))
   return pending?.operation.kind === 'talk' && pending.state !== 'received' ? pending.operation : undefined
 }
 
 export function pendingDraft(conv: ConvView) {
-  if (conv.issue_id) return null
+  if (conv.issue_id && !continuedDiscussion(conv)) return null
   // The connector only exposes the active draft and drafts with receipts.
   // Start and duplicate rechecks can update it without a new message marker.
   const last = conv.messages?.[conv.messages.length - 1]
@@ -85,7 +90,12 @@ export function useIntakeOperation(
   const [notice, setNotice] = useState('')
   const [live, setLive] = useState<{ view: ConvView; round: ConvView['round'] }>()
   const activeCheck = useRef<{ checking: Pending; original: Pending }>()
-  const running = !conv.issue_id && conv.round?.state === 'running'
+  // #952: a conversation opted into continued discussion keeps its private
+  // talk and start routes after an issue binding, so "bound" no longer
+  // means "private writes impossible".
+  const continued = continuedDiscussion(conv)
+  const privateBlocked = !!conv.issue_id && !continued
+  const running = (!conv.issue_id || continued) && conv.round?.state === 'running'
   const writing = pending?.state === 'writing' && !(pending.operation.kind === 'confirm' && pending.operation.reuse)
   const path = `/api/conversations/${encodeURIComponent(conv.id)}`
   useEffect(() => () => {
@@ -103,9 +113,9 @@ export function useIntakeOperation(
     if (pending.state === 'received') {
       // Only the matching POST receipt settles a talk. A binding found by GET
       // can stop private writes but says nothing about this message and files.
-      if (!conv.issue_id) onTalkReceipt()
+      if (!conv.issue_id || continued) onTalkReceipt()
       save(key)
-    } else if (conv.issue_id) {
+    } else if (privateBlocked) {
       if (operation.kind !== 'talk') save(key)
       else if (pending.checked) save(key, pending.checked.original)
     } else if (pending.checked?.view === conv) {
@@ -139,7 +149,7 @@ export function useIntakeOperation(
 
   const checking = pending?.state === 'checking' && !pending.checked
   useEffect(() => {
-    if (conv.issue_id || checking || (!running && !writing)) return
+    if (privateBlocked || checking || (!running && !writing)) return
     let stopped = false
     let reading = false
     const timer = window.setInterval(async () => {
@@ -247,10 +257,10 @@ export function useIntakeOperation(
 
   const needsCheck = pending && (pending.checked || pending.reviewed && pending.reviewed !== conv)
   return {
-    pending: conv.issue_id ? undefined : needsCheck
+    pending: privateBlocked ? undefined : needsCheck
       ? { ...pending, state: 'unknown' as const, message: recheckNotice }
       : pending,
-    notice: conv.issue_id ? '' : notice,
+    notice: privateBlocked ? '' : notice,
     liveRound: live?.view === conv ? live.round : undefined,
     running,
     send,

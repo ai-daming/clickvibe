@@ -9,7 +9,19 @@ export function normalizeConvView(c: ConvView): ConvView {
     messages: Array.isArray(c.messages) ? c.messages : [],
     drafts: Array.isArray(c.drafts) ? c.drafts : [],
     confirms: c.confirms && typeof c.confirms === 'object' ? c.confirms : {},
+    // #952: server-controlled opt-in and verified associations. A null or
+    // malformed array is the same as absent (legacy behaviour), and the
+    // list itself is display-only.
+    continued_discussion: c.continued_discussion === true,
+    issues: Array.isArray(c.issues) ? c.issues.filter((i) => i && typeof i.id === 'string') : undefined,
   }
+}
+
+// #952: true only when the server opted this conversation into continued
+// discussion after create/reuse/close. Every change to post-binding
+// behaviour in the desk is gated on this flag; absent means legacy routes.
+export function continuedDiscussion(conv: Pick<ConvView, 'continued_discussion'>): boolean {
+  return conv.continued_discussion === true
 }
 
 // Single authoritative derivations of what the user sees: status wording,
