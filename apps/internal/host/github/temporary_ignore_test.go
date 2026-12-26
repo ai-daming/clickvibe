@@ -2,8 +2,11 @@ package github
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 // boundary fixtures shared by the temporary-ignore tests.
@@ -29,6 +32,14 @@ func tiLog(t *testing.T) string {
 }
 
 func TestCreateWithTemporaryIgnoreSingleWrite(t *testing.T) {
+	// Boundary note (gh CLI source, v2.72.0 on this machine): pkg/cmd/issue/
+	// create/create.go runs AddMetadataToIssueParams then api.IssueCreate,
+	// and api/queries_issue.go's IssueCreate places labelIds in the single
+	// createIssue GraphQL mutation; later writes only cover projectV2Ids
+	// that were not passed. Server-side atomicity of the labels therefore
+	// rests on that documented single-mutation behavior, NOT on the CLI
+	// call count — this fake only proves the argv carries both labels and
+	// the marker in one call and that no second label write is issued.
 	fakeBin(t, []fakeRule{
 		{"issue list --repo acme/demo --state all --search*", "0", "[]\\n", ""},
 		{"issue create --repo acme/demo*", "0", "https://github.com/acme/demo/issues/9\\n", ""},
@@ -60,9 +71,13 @@ func TestCreateWithTemporaryIgnoreSingleWrite(t *testing.T) {
 }
 
 func TestCreateWithTemporaryIgnoreReusesProtectedIssue(t *testing.T) {
+	// The search hit is only a locator: the host must re-read the issue
+	// fresh by ID before judging protection (search output can be stale).
 	fakeBin(t, []fakeRule{
 		{"issue list --repo acme/demo --state all --search*", "0",
-			`[` + tiIssueJSON(`{"name":"clickvibe"},{"name":"clickvibe:ignore"}`, tiBodyMarker) + "]" + "\\n", ""},
+			`[` + tiIssueJSON(`{"name":"clickvibe"}`, tiBodyMarker) + "]" + "\\n", ""},
+		{tiViewArgs, "0",
+			tiIssueJSON(`{"name":"clickvibe"},{"name":"clickvibe:ignore"}`, tiBodyMarker) + "\\n", ""},
 	}...)
 	h := tiHost(t)
 	issue, err := h.CreateWithTemporaryIgnore(context.Background(), "t", "do it", "r1")
@@ -75,6 +90,30 @@ func TestCreateWithTemporaryIgnoreReusesProtectedIssue(t *testing.T) {
 	if strings.Contains(tiLog(t), "issue create") {
 		t.Fatal("duplicate create happened")
 	}
+	if !strings.Contains(tiLog(t), "issue view 9") {
+		t.Fatal("search hit must be fresh-read by ID, not trusted")
+	}
+}
+
+func TestCreateWithTemporaryIgnorePreflightFreshReadFailsKeepsID(t *testing.T) {
+	// A stale search hit whose fresh read by ID fails must keep the known
+	// identity and surface the read failure — never trust search output.
+	fakeBin(t, []fakeRule{
+		{"issue list --repo acme/demo --state all --search*", "0",
+			`[` + tiIssueJSON(`{"name":"clickvibe"},{"name":"clickvibe:ignore"}`, tiBodyMarker) + "]" + "\\n", ""},
+		{tiViewArgs, "1", "", "gh: HTTP 502\\n"},
+	}...)
+	h := tiHost(t)
+	issue, err := h.CreateWithTemporaryIgnore(context.Background(), "t", "do it", "r1")
+	if err == nil {
+		t.Fatal("expected fresh-read failure on preflight hit")
+	}
+	if issue.ID != "9" {
+		t.Fatalf("known identity must survive the fresh-read failure, got %+v", issue)
+	}
+	if strings.Contains(tiLog(t), "issue create") {
+		t.Fatal("failed read must not trigger a duplicate create")
+	}
 }
 
 func TestCreateWithTemporaryIgnoreRefusesOrdinaryIssueOfSameRequest(t *testing.T) {
@@ -84,6 +123,7 @@ func TestCreateWithTemporaryIgnoreRefusesOrdinaryIssueOfSameRequest(t *testing.T
 	fakeBin(t, []fakeRule{
 		{"issue list --repo acme/demo --state all --search*", "0",
 			`[` + tiIssueJSON(`{"name":"clickvibe"}`, tiBodyMarker) + "]" + "\\n", ""},
+		{tiViewArgs, "0", tiIssueJSON(`{"name":"clickvibe"}`, tiBodyMarker) + "\\n", ""},
 	}...)
 	h := tiHost(t)
 	issue, err := h.CreateWithTemporaryIgnore(context.Background(), "t", "do it", "r1")
@@ -120,7 +160,9 @@ func TestCreateWithTemporaryIgnoreLostReceiptRecovers(t *testing.T) {
 		{"@1:issue list --repo acme/demo --state all --search *", "0", "[]\\n", ""},
 		{"issue create --repo acme/demo*", "1", "", "gh: connection reset\\n"},
 		{"@2:issue list --repo acme/demo --state all --search *", "0",
-			`[` + tiIssueJSON(`{"name":"clickvibe"},{"name":"clickvibe:ignore"}`, tiBodyMarker) + "]" + "\\n", ""},
+			`[` + tiIssueJSON(`{"name":"clickvibe"}`, tiBodyMarker) + "]" + "\\n", ""},
+		{tiViewArgs, "0",
+			tiIssueJSON(`{"name":"clickvibe"},{"name":"clickvibe:ignore"}`, tiBodyMarker) + "\\n", ""},
 	}...)
 	h := tiHost(t)
 	issue, err := h.CreateWithTemporaryIgnore(context.Background(), "t", "do it", "r1")
@@ -163,6 +205,10 @@ func TestRemoveTemporaryIgnorePreservesPresentLabelWithoutWriting(t *testing.T) 
 	issue, err := h.RemoveTemporaryIgnore(context.Background(), "9", "r1")
 	if err == nil || !strings.Contains(err.Error(), "preserved") {
 		t.Fatalf("expected preserved-label refusal, got %v (%+v)", err, issue)
+	}
+	var pre *protocol.PreflightError
+	if !errors.As(err, &pre) {
+		t.Fatal("preserved refusal must be a PreflightError: this call wrote nothing")
 	}
 	if issue.ID != "9" || !hasLabel(issue.Labels, "clickvibe:ignore") {
 		t.Fatalf("current issue with the label must be returned: %+v", issue)

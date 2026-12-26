@@ -29,19 +29,23 @@ func (h *Host) CreateWithTemporaryIgnore(ctx context.Context, title, body, reque
 	// Same preflight as the ordinary create: an unparsable search is a
 	// preflight failure (nothing was written) the caller may retry safely.
 	issue, found, err := h.findCreate(ctx, requestID)
-	if err != nil {
-		return protocol.Issue{}, &protocol.PreflightError{Err: err}
-	}
 	if found {
+		if err != nil {
+			// The located issue could not be fresh-read; keep the known ID.
+			return issue, err
+		}
 		if !hasLabel(issue.Labels, protocol.TemporaryIgnoreLabel) {
 			// The same request already produced an ordinary issue. Reusing it
 			// cannot grant the protection the request now asks for, and a
 			// second create would duplicate the request's issue: fail without
 			// writing and let the caller decide.
 			return issue, &failure{phase: "create issue",
-				cause: "request " + requestID + " already created issue #" + issue.ID + " without " + protocol.TemporaryIgnoreLabel + "; a protected creation cannot reuse it"}
+				cause: "issue #" + issue.ID + " of the same request already exists without " + protocol.TemporaryIgnoreLabel + "; a protected creation cannot reuse it"}
 		}
-		return issue, nil
+		return h.verifyProtectedCreate(issue, marker)
+	}
+	if err != nil {
+		return protocol.Issue{}, &protocol.PreflightError{Err: err}
 	}
 
 	args := []string{"issue", "create", "--repo", h.project.Repo,
@@ -55,7 +59,11 @@ func (h *Host) CreateWithTemporaryIgnore(ctx context.Context, title, body, reque
 	if werr != nil || issueNumberFromURL(out) == "" {
 		// Uncertain write (CLI error or lost URL receipt): re-read the same
 		// marker once before failing; never blind-write a duplicate issue.
-		if rec, found, rerr := h.findCreate(ctx, requestID); rerr == nil && found {
+		if rec, found, rerr := h.findCreate(ctx, requestID); found {
+			if rerr != nil {
+				// Identity located, fresh read failed; keep the known ID.
+				return rec, rerr
+			}
 			return h.verifyProtectedCreate(rec, marker)
 		}
 	}
@@ -76,19 +84,19 @@ func (h *Host) CreateWithTemporaryIgnore(ctx context.Context, title, body, reque
 }
 
 // verifyProtectedCreate judges the fresh read-back of a protected create:
-// the marker and required label must be present, and a missing
-// TemporaryIgnoreLabel is the known issue plus an error — the caller
-// reports the actual risk instead of claiming protection.
+// the request marker must be present, and the exclusion label is checked
+// FIRST because a missing clickvibe:ignore is the actual claiming risk,
+// reported even when other fields are missing too.
 func (h *Host) verifyProtectedCreate(fresh protocol.Issue, marker string) (protocol.Issue, error) {
+	if !hasLabel(fresh.Labels, protocol.TemporaryIgnoreLabel) {
+		return fresh, &failure{phase: "create issue",
+			cause: "read back missing " + protocol.TemporaryIgnoreLabel + "; the issue is not protected from claiming"}
+	}
 	if !strings.Contains(fresh.Body, marker) {
 		return fresh, &failure{phase: "create issue", cause: "read back missing the idempotency marker"}
 	}
 	if h.project.RequiredLabel != "" && !hasLabel(fresh.Labels, h.project.RequiredLabel) {
 		return fresh, &failure{phase: "create issue", cause: "read back missing required label " + h.project.RequiredLabel}
-	}
-	if !hasLabel(fresh.Labels, protocol.TemporaryIgnoreLabel) {
-		return fresh, &failure{phase: "create issue",
-			cause: "read back missing " + protocol.TemporaryIgnoreLabel + "; the issue is not protected from claiming"}
 	}
 	return fresh, nil
 }
@@ -122,12 +130,12 @@ func (h *Host) RemoveTemporaryIgnore(ctx context.Context, issueID, requestID str
 		// Without a readable issue the request binding cannot be verified:
 		// fail closed, no mutation.
 		return protocol.Issue{}, &failure{phase: "remove temporary ignore",
-			cause: "cannot verify that issue #" + num + " belongs to request " + requestID + ": " + errString(err)}
+			cause: "cannot verify that issue #" + num + " carries this request's marker: " + errString(err)}
 	}
 	marker := RequestMarker(requestID)
 	if !strings.Contains(before.Body, marker) {
 		return before, &failure{phase: "remove temporary ignore",
-			cause: "issue #" + num + " does not carry the marker of request " + requestID + "; refusing to change its labels"}
+			cause: "issue #" + num + " does not carry this request's marker; refusing to change its labels"}
 	}
 	if !hasLabel(before.Labels, protocol.TemporaryIgnoreLabel) {
 		// Already absent — read-only reconciliation wins over any write.
@@ -136,7 +144,9 @@ func (h *Host) RemoveTemporaryIgnore(ctx context.Context, issueID, requestID str
 	// The label is still on the issue: it is preserved untouched. An
 	// automatic delete would be unguarded against a human remove/re-add
 	// and unproven in ownership, so the known issue is returned with the
-	// reason instead of any write.
-	return before, &failure{phase: "remove temporary ignore",
-		cause: protocol.TemporaryIgnoreLabel + " is still on issue #" + num + " and is preserved: GitHub offers no guarded label removal, so automatic removal is not safe and is not attempted; remove the label by hand or decide how to proceed"}
+	// reason instead of any write. The refusal is wrapped in a
+	// PreflightError: this call performed no write, so the caller can
+	// distinguish "nothing written" from "write result unknown".
+	return before, &protocol.PreflightError{Err: &failure{phase: "remove temporary ignore",
+		cause: protocol.TemporaryIgnoreLabel + " is still on issue #" + num + " and is preserved: GitHub offers no guarded label removal, so automatic removal is not safe and is not attempted; remove the label by hand or decide how to proceed"}}
 }
