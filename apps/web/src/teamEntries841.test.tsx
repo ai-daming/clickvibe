@@ -6,6 +6,7 @@ import Workspace from './components/Workspace'
 import OpsItemCard from './components/ops/OpsItemCard'
 import type { Item } from './api/types'
 import type { TeamDetailData, TeamDialogProps, TeamRailProps, TeamSurfaceScope } from './components/team/contracts'
+import { resetPendingWritesForTest } from './components/intakeOperation'
 import { jsonResponse, makeConv, makeItem } from './test/helpers'
 
 // Entry wiring for #841. The hook and the two display surfaces are owned by
@@ -169,6 +170,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
   localStorage.clear()
+  resetPendingWritesForTest()
 })
 
 describe('#841 entry wiring: right rail and shared dialog', () => {
@@ -333,7 +335,7 @@ describe('#841 entry wiring: narrow details drawer stays behind the team dialog'
     )
     const user = userEvent.setup()
     render(<Workspace focusIssue={{ project: 'demo', issue: '42', nonce: 1 }} />)
-    await screen.findByLabelText('开发对话输入框')
+    await screen.findByLabelText('需求讨论输入框')
     // The narrow rail is closed: no background team read yet.
     expect(mocks.hookCalls.every((call) => !call.project && !call.issue)).toBe(true)
     const toggle = screen.getByRole('button', { name: '进展与详情面板' })
@@ -439,7 +441,7 @@ describe('#841 entry wiring: issue list opens the same team dialog directly', ()
     expect(dialog).toHaveAttribute('data-issue', '42')
     // Still on the list, not in the issue conversation.
     expect(screen.getByTestId('ops-item-demo-42')).toBeInTheDocument()
-    expect(screen.queryByLabelText('开发对话输入框')).toBeNull()
+    expect(screen.queryByLabelText('需求讨论输入框')).toBeNull()
   })
 
   it('keeps OpsItemCard legacy behavior when onOpenTeam is omitted', async () => {
