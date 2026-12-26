@@ -1628,12 +1628,20 @@ function ProjectDesk({
       )}
       {ticketDetail && active && (
         <TicketDetail
+          key={`${ticketDetail.project}#${ticketDetail.issue}`}
           project={ticketDetail.project}
           issue={ticketDetail.issue}
           conversationId={ticketDetail.conversationId}
           onClose={() => setTicketDetail(null)}
           onAsk={askWithQuote}
-          onDiscussionRead={(d) => applyTicketDetailRead(ticketDetail.project, ticketDetail.issue, d.item)}
+          onDiscussionRead={(d) => {
+            // A remount by key keeps another ticket's in-flight note/refresh
+            // from borrowing this detail's state; an out-of-scope read-back
+            // never answers this ticket's facts.
+            const { project, issue } = ticketDetail
+            if (!d.item || d.item.project !== project || d.item.issue.id !== issue) return
+            applyTicketDetailRead(project, issue, d.item)
+          }}
         />
       )}
     </>
