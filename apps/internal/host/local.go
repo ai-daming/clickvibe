@@ -43,6 +43,21 @@ import (
 // digest, so a crafted request ID cannot inject labels or headers.
 const issueLabelScope = "request"
 
+// IssueHasRequestMarker implements protocol.RequestMarkerVerifier: an
+// issue carries this request's marker when its request-scope label equals
+// the digest of requestID — the exact convention findCreate matches.
+func (h *localHost) IssueHasRequestMarker(issue protocol.Issue, requestID string) bool {
+	if requestID == "" {
+		return false
+	}
+	for _, label := range issue.Labels {
+		if strings.HasPrefix(label, issueLabelScope+":") && label[len(issueLabelScope)+1:] == requestDigest(requestID) {
+			return true
+		}
+	}
+	return false
+}
+
 // prIssueLabelPrefix binds a pull request to the bare hash of its issue.
 const prIssueLabelPrefix = "clickvibe-issue="
 

@@ -757,3 +757,83 @@ func TestBodyProposalInvalidatesPendingApproval(t *testing.T) {
 		t.Fatalf("the next claim starts from the new body: %+v %v", next, err)
 	}
 }
+
+func TestLeadWithdrawProposalDelivery(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s, f, pr, _ := setup(t, false)
+	srv := httptest.NewServer(s.Handler("key", "admin", "pw", nil))
+	defer srv.Close()
+	j, r := ready(t, s)
+	c := node.NewClient(srv.URL, "key", j.Claim, t.TempDir())
+	propose(t, s, j.Claim, j.Digest, "work", "manual")
+	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "reply", Text: "这个极端情况不用考虑"}); err != nil {
+		t.Fatal(err)
+	}
+	prop, err := c.PendingProposal(ctx)
+	if err != nil || prop.ID == "" || prop.Body != "manual" {
+		t.Fatalf("pending: %+v %v", prop, err)
+	}
+	before, err := c.Comments(ctx)
+	if err != nil || !strings.Contains(p.Transcript(before), "这个极端情况不用考虑") {
+		t.Fatal(before, err)
+	}
+	r.FeedbackDigest = p.FeedbackDigest(p.Transcript(before))
+	if err := c.WithdrawProposal(ctx, prop.ID); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := f.Comments(ctx, j.Issue.ID)
+	if len(after) != len(before) || f.edits != 0 || openProposal(t, s, pr, j.Issue.ID) != nil {
+		t.Fatal("withdrawal must only retire the proposal")
+	}
+	if err := adopt(t, s, pr, j.Issue.ID, prop.ID, "stale"); err == nil {
+		t.Fatal("stale card accepted")
+	}
+	if err := s.Finish(ctx, j.Claim, r); err != nil || f.merges != 1 {
+		t.Fatalf("delivery: %v merges %d", err, f.merges)
+	}
+}
+
+func TestLeadWithdrawProposalBinding(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s, _, pr, _ := setup(t, false)
+	j, _ := ready(t, s)
+	propose(t, s, j.Claim, j.Digest, "work", "first")
+	old := openProposalID(t, s, pr, j.Issue.ID)
+	propose(t, s, j.Claim, j.Digest, "work", "second")
+	id := openProposalID(t, s, pr, j.Issue.ID)
+	for _, token := range []string{"", old} {
+		if err := s.withdrawProposal(ctx, j.Claim, token); err == nil {
+			t.Fatal("accepted stale or blank token")
+		}
+	}
+	if err := s.withdrawProposal(ctx, "revoked", id); err == nil {
+		t.Fatal("revoked claim")
+	}
+	d, err := readDecision(ctx, pr, j.Issue.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Proposal.Status = "applying"
+	if err := d.save(ctx, pr, j.Issue.ID); err != nil {
+		t.Fatal(err)
+	}
+	if prop, err := s.pendingProposal(ctx, j.Claim); err == nil || prop.ID != "" {
+		t.Fatal("unresolved write should not appear withdrawn or withdrawable")
+	}
+	if err := s.withdrawProposal(ctx, j.Claim, id); err == nil {
+		t.Fatal("withdrew uncertain write")
+	}
+	d.Proposal.Status = ""
+	d.Proposal.Session = p.RunSession("another-claim")
+	if err := d.save(ctx, pr, j.Issue.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.withdrawProposal(ctx, j.Claim, id); err == nil {
+		t.Fatal("withdrew another Lead's proposal")
+	}
+	if openProposalID(t, s, pr, j.Issue.ID) != id {
+		t.Fatal("replacement lost")
+	}
+}

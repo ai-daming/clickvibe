@@ -467,6 +467,13 @@ func RequestMarker(requestID string) string {
 	return "<!-- " + requestMarkerPrefix + requestID + " -->"
 }
 
+// IssueHasRequestMarker implements protocol.RequestMarkerVerifier: an
+// issue carries this request's marker when its body contains the hidden
+// marker comment — the exact convention findCreate matches.
+func (h *Host) IssueHasRequestMarker(issue protocol.Issue, requestID string) bool {
+	return requestID != "" && strings.Contains(issue.Body, RequestMarker(requestID))
+}
+
 // createBody is the exact body persisted for payload: the trimmed payload
 // followed by the request idempotency marker.
 func createBody(payload, requestID string) string {
@@ -485,11 +492,15 @@ func (h *Host) Create(ctx context.Context, title, body, requestID string) (proto
 	// would risk a duplicate issue. The failure is a definite preflight
 	// failure — nothing was written — so the caller may retry it safely.
 	issue, found, err := h.findCreate(ctx, requestID)
+	if found {
+		if err != nil {
+			// The fresh read by ID failed; the located identity survives.
+			return issue, err
+		}
+		return issue, nil
+	}
 	if err != nil {
 		return protocol.Issue{}, &protocol.PreflightError{Err: err}
-	}
-	if found {
-		return issue, nil
 	}
 
 	args := []string{"issue", "create", "--repo", h.project.Repo,
@@ -557,7 +568,14 @@ func (h *Host) findCreate(ctx context.Context, requestID string) (protocol.Issue
 	}
 	for _, i := range existing {
 		if strings.Contains(i.Body, marker) {
-			return i.toIssue(), true, nil
+			// The search result is only a locator: labels and body in the
+			// search output can lag the real issue. Re-read fresh by ID.
+			id := strconv.Itoa(i.Number)
+			fresh, gerr := h.Get(ctx, id)
+			if gerr != nil {
+				return protocol.Issue{ID: id}, true, gerr
+			}
+			return fresh, true, nil
 		}
 	}
 	return protocol.Issue{}, false, nil
