@@ -327,6 +327,10 @@ type lockKind uint8
 const (
 	lockKindIssue lockKind = iota + 1
 	lockKindRequest
+	// lockKindDeskSeries and lockKindDeskItem are the #955 Desk revision
+	// fence keys (#955 wave 1: declarations only, see desk_955.go).
+	lockKindDeskSeries
+	lockKindDeskItem
 )
 
 type lockKey struct {
