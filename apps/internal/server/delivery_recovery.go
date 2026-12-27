@@ -52,6 +52,15 @@ func (s *Server) offerRecovery(ctx context.Context, j *p.Job, jp *p.JobProgress,
 	if !ok {
 		return
 	}
+	// A hosted-CI failure bound to this candidate — directly, or through
+	// the handoff's queue derivation when the checks ran on its synthesized
+	// candidate — is still owed its Lead repair: the diagnosis travels in
+	// the handoff and the Lead must actually start on it before any
+	// recorded approval re-delivers the same failing commit (#988). A
+	// failure bound to another candidate never blocks this one.
+	if d.Handoff.BindsCI(cand) {
+		return
+	}
 	if cand != j.Head {
 		if err := verifyObject(ctx, j.Project.Path, cand); err != nil {
 			return
@@ -301,6 +310,13 @@ func (s *Server) confirmedEvidence(ctx context.Context, j p.Job, item p.Evidence
 func (s *Server) verifyRecovery(ctx context.Context, j p.Job, d decision, r p.Result) error {
 	if j.Recovery == nil || j.Recovery.Head != r.Head {
 		return errors.New("submission: this claim carries no recovery credential for the delivered candidate")
+	}
+	// A claim can only carry a recovery credential the dispatch issued; a
+	// stale credential over a candidate that meanwhile failed hosted CI —
+	// directly or through the queue derivation — is refused here too: the
+	// repair is still owed to the Lead (#988).
+	if d.Handoff.BindsCI(r.Head) {
+		return errors.New("submission: hosted CI failed on this exact candidate and its repair is still owed; recovery cannot re-deliver it")
 	}
 	rec, missing, _, err := s.recoveryPlan(ctx, j, r.Head, d)
 	if err != nil {
