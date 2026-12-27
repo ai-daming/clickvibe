@@ -232,8 +232,14 @@ func TestNativeSessionLifecycleCodexResume(t *testing.T) {
 		t.Fatalf("round 2: %v", err)
 	}
 	argv2 := logValue(t, log, "ARGV", 2)
-	if !strings.Contains(argv2, "exec resume T1") {
-		t.Fatalf("round 2 argv = %q, want explicit `exec resume T1`", argv2)
+	// `resume <id>` follows the configured exec options (they must stay
+	// before the subcommand; real Codex 0.178.0 rejects options placed
+	// after it) and precedes the trailing stdin placeholder.
+	if !strings.Contains(argv2, " resume T1") || !strings.Contains(argv2, "exec --json resume T1") {
+		t.Fatalf("round 2 argv = %q, want configured flags then `resume T1`", argv2)
+	}
+	if i := strings.Index(argv2, "resume T1"); i >= 0 && strings.Contains(argv2[i:], "mcp_servers") {
+		t.Fatalf("round 2 argv = %q: configured options must precede resume", argv2)
 	}
 	if got := logValue(t, log, "STATE", 2); got != state1 {
 		t.Fatalf("state dir changed: %q != %q", got, state1)
@@ -597,13 +603,13 @@ func TestNativeSessionModelMismatchDetected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("conversation: %v", err)
 	}
-	if conv.NoteModel("gpt-5") {
+	if changed, _ := conv.NoteModel("gpt-5"); changed {
 		t.Fatal("first model record is not a change")
 	}
-	if !conv.NoteModel("claude-x") {
+	if changed, _ := conv.NoteModel("claude-x"); !changed {
 		t.Fatal("model change must be reported")
 	}
-	if conv.NoteModel("claude-x") {
+	if changed, _ := conv.NoteModel("claude-x"); changed {
 		t.Fatal("the same new model again is not another change")
 	}
 	// The recorded model survives a restart through the durable meta file.
@@ -612,7 +618,48 @@ func TestNativeSessionModelMismatchDetected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reload: %v", err)
 	}
-	if !got.NoteModel("gpt-5") {
+	if changed, _ := got.NoteModel("gpt-5"); !changed {
 		t.Fatal("reloaded record must still detect the model change")
+	}
+}
+
+// ModelMismatch decides the rebuild BEFORE the old session is used: a
+// round configured with a different model must refuse to spawn on the old
+// session identity, keep the user input, and mark the rebuild for a later
+// critical section.
+func TestNativeSessionModelMismatchRefusesRoundBeforeSpawn(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("scripted CLI fakes require a POSIX shell")
+	}
+	log := filepath.Join(t.TempDir(), "fake.log")
+	t.Setenv("FAKE_LOG", log)
+	t.Setenv("FAKE_THREAD", "T1")
+	codex := lifecycleScript(t, "codex", codexFakeBody)
+	mgr := newNativeSessionManager(filepath.Join(t.TempDir(), "sessions"))
+	conv, err := mgr.Conversation("conv-mismatch", "codex")
+	if err != nil {
+		t.Fatalf("conversation: %v", err)
+	}
+	if _, err := conv.NoteModel("gpt-5"); err != nil {
+		t.Fatalf("note model: %v", err)
+	}
+	m := lifecycleRunner(t, []string{codex, "exec", "--json", "-m", "claude-x"}, conv)
+	_, rerr := m.run(context.Background(), "preserve this input")
+	if rerr == nil {
+		t.Fatal("expected the model-mismatch round to be refused")
+	}
+	var lf *lifecycleFailure
+	if !errors.As(rerr, &lf) || lf.Kind != lifecycleModelChanged {
+		t.Fatalf("want lifecycleModelChanged, got %v", rerr)
+	}
+	// The fake CLI never ran, so the log file is absent or empty.
+	if raw, err := os.ReadFile(log); err == nil && strings.TrimSpace(string(raw)) != "" {
+		t.Fatalf("CLI must not spawn on the old session, got %q", raw)
+	}
+	if conv.Rebuilt() == "" || conv.SessionID() != "" {
+		t.Fatal("the mismatch must mark a rebuild and clear the old id")
+	}
+	if filepath.Base(conv.StateDir()) == nativeSessionDirPrefix+"codex" {
+		t.Fatal("the mismatch rebuild must allocate a fresh state generation")
 	}
 }

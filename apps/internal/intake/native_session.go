@@ -171,18 +171,24 @@ func (m *nativeSessionManager) Conversation(scope, cli string) (*nativeConversat
 		}
 		// CLI switch: provision the new generation first — c is not
 		// touched until provisioning and metadata persistence succeed.
-		newStateDir := filepath.Join(m.base, key, nativeSessionDirPrefix+cli)
+		newStateDir := filepath.Join(m.base, key, genDirName(cli, c.gen+1))
 		if err := m.ensureStateDir(cli, newStateDir, filepath.Dir(newStateDir)); err != nil {
 			return nil, err
 		}
-		oldCLI, oldStateDir, oldCwd, oldSessionID, oldRebuilt := c.cli, c.stateDir, c.cwd, c.sessionID, c.rebuilt
-		c.rebuild("CLI 从 " + oldCLI + " 更换为 " + cli)
-		c.cli, c.stateDir, c.cwd = cli, newStateDir, oldCwd
+		oldCLI, oldStateDir, oldCwd, oldSessionID, oldRebuilt, oldGen, oldEstablished := c.cli, c.stateDir, c.cwd, c.sessionID, c.rebuilt, c.gen, c.established
+		c.cli = cli
+		if err := c.rebuild("CLI 从 " + oldCLI + " 更换为 " + cli); err != nil {
+			// The fresh generation could not be created; keep the old
+			// identity and the old generation untouched.
+			c.cli, c.stateDir, c.gen = oldCLI, oldStateDir, oldGen
+			return nil, err
+		}
+		c.cwd = oldCwd
 		if err := c.saveMetaLocked(); err != nil {
 			// Keep the old identity: the durable meta file is still the
 			// old CLI's, so the in-memory record must match it.
-			c.cli, c.stateDir = oldCLI, oldStateDir
-			c.sessionID, c.rebuilt = oldSessionID, oldRebuilt
+			c.cli, c.stateDir, c.cwd = oldCLI, oldStateDir, oldCwd
+			c.sessionID, c.rebuilt, c.gen, c.established = oldSessionID, oldRebuilt, oldGen, oldEstablished
 			_ = os.Remove(c.metaPath() + ".tmp")
 			return nil, fmt.Errorf("会话元数据持久化失败: %w", err)
 		}
@@ -207,8 +213,17 @@ func (m *nativeSessionManager) Conversation(scope, cli string) (*nativeConversat
 			c.sessionID = meta.SessionID
 			c.rebuilt = meta.Rebuilt
 			c.model = meta.Model
+			c.gen = meta.Generation
+			// A restart restores the exact generation the last rebuild
+			// allocated; re-derive its directory and make it usable.
+			c.stateDir = filepath.Join(root, genDirName(cli, c.gen))
+			if err := m.ensureStateDir(cli, c.stateDir, root); err != nil {
+				return nil, err
+			}
 		} else if json.Unmarshal(raw, &meta) == nil && meta.CLI != "" && meta.CLI != cli {
-			c.rebuild("CLI 从 " + meta.CLI + " 更换为 " + cli)
+			if err := c.rebuild("CLI 从 " + meta.CLI + " 更换为 " + cli); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if c.sessionID == "" && c.cli == intakeNativePi {
@@ -250,6 +265,11 @@ type sessionMeta struct {
 	Model     string `json:"model,omitempty"`
 	SessionID string `json:"session_id,omitempty"`
 	Rebuilt   string `json:"rebuilt,omitempty"`
+	// Generation counts rebuilds and CLI switches; the active state
+	// directory and (for Pi) the prefilled session id derive from it, so a
+	// restart restores the exact fresh generation a rebuild allocated
+	// instead of silently reopening the pre-rebuild session.
+	Generation int `json:"generation,omitempty"`
 }
 
 // nativeConversation is the durable lifecycle record of one conversation
@@ -263,12 +283,20 @@ type nativeConversation struct {
 	sessionID string
 	// rebuilt is empty for a live session; a bounded line naming why the
 	// session was recreated (state lost, corrupt, CLI changed).
+	// gen counts rebuilds and CLI switches; each rebuild names a fresh
+	// state directory (and a fresh Pi id) from it, so a rebuilt session
+	// never reuses — or reopens — possibly corrupt prior state.
+	// established records that the recorded id was matched to its native
+	// state file in call evidence; Pi's prefilled id starts unestablished
+	// (see confirmEstablished).
 	// mu serializes rounds of this conversation: one CLI process touches
 	// the state directory at a time.
-	mu      sync.Mutex
-	lockMu  sync.Mutex
-	model   string
-	rebuilt string
+	mu          sync.Mutex
+	lockMu      sync.Mutex
+	model       string
+	rebuilt     string
+	gen         int
+	established bool
 }
 
 // Lock serializes rounds of this conversation. The returned func releases.
@@ -298,7 +326,7 @@ func (c *nativeConversation) metaPath() string {
 }
 
 func (c *nativeConversation) saveMetaLocked() error {
-	meta := sessionMeta{CLI: c.cli, Model: c.model, SessionID: c.sessionID, Rebuilt: c.rebuilt}
+	meta := sessionMeta{CLI: c.cli, Model: c.model, SessionID: c.sessionID, Rebuilt: c.rebuilt, Generation: c.gen}
 	raw, err := json.Marshal(meta)
 	if err != nil {
 		return err
@@ -313,14 +341,50 @@ func (c *nativeConversation) saveMetaLocked() error {
 
 // rebuild marks the conversation for the minimal rebuild path: the recorded
 // identity is dropped and the next round starts a fresh session from the
-// conversation's own archived history. The durable state directory is left
-// untouched here; rebuilding never destroys original bytes.
-func (c *nativeConversation) rebuild(reason string) {
+// conversation's own archived history. The rebuild allocates a fresh state
+// directory generation and, for Pi, a fresh prefilled session id — a
+// rebuilt session never reuses or reopens the prior state (which stays on
+// disk untouched as archived evidence). Provisioning the fresh generation's
+// private config stays with ensureStateDir on the next Conversation call.
+func (c *nativeConversation) rebuild(reason string) error {
 	if len(reason) > 200 {
 		reason = reason[:200]
 	}
 	c.rebuilt = reason
 	c.sessionID = ""
+	c.established = false
+	c.gen++
+	c.stateDir = filepath.Join(c.base, c.key, genDirName(c.cli, c.gen))
+	if c.cli == intakeNativePi {
+		c.sessionID = piPrefillID(c.key, c.gen)
+	}
+	if err := os.MkdirAll(c.stateDir, 0o700); err != nil {
+		return fmt.Errorf("重建会话目录不可用: %w", err)
+	}
+	// The fresh identity is durable immediately: a crash after the rebuild
+	// must not bring back the pre-rebuild session id from the meta file.
+	if err := c.saveMetaLocked(); err != nil {
+		return fmt.Errorf("重建会话元数据持久化失败: %w", err)
+	}
+	return nil
+}
+
+// genDirName names the state directory of one generation: generation 0
+// keeps the original layout, later generations get a numbered sibling so
+// the prior generation's recorded native bytes stay intact as evidence.
+func genDirName(cli string, gen int) string {
+	if gen <= 0 {
+		return nativeSessionDirPrefix + cli
+	}
+	return fmt.Sprintf("%s%s.%d", nativeSessionDirPrefix, cli, gen)
+}
+
+// piPrefillID derives Pi's prefilled session id from the conversation key
+// and generation. Including the generation makes every rebuild and CLI
+// switch open a genuinely fresh Pi session: the pre-rebuild file (a
+// different id) is never reopened.
+func piPrefillID(key string, gen int) string {
+	return fmt.Sprintf("cv%s-g%d", key[:16], gen)
 }
 
 // Rebuilt reports whether the current identity came from a rebuild.
@@ -336,17 +400,21 @@ func (c *nativeConversation) Rebuilt() string {
 // marks the rebuild and the next round starts a fresh session from archived
 // history; the current round's result still stands. The latest observation
 // is recorded, so repeated calls with the same new model report the change
-// once and the caller decides the rebuild once.
-func (c *nativeConversation) NoteModel(model string) (changed bool) {
+// once and the caller decides the rebuild once. A metadata persistence
+// failure surfaces as an error: the round result stands, but the failed
+// write is never silently advanced past.
+func (c *nativeConversation) NoteModel(model string) (changed bool, err error) {
 	if model == "" {
-		return false
+		return false, nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	prev := c.model
 	c.model = model
-	_ = c.saveMetaLocked()
-	return prev != "" && prev != model
+	if serr := c.saveMetaLocked(); serr != nil {
+		return prev != "" && prev != model, fmt.Errorf("会话元数据持久化失败: %w", serr)
+	}
+	return prev != "" && prev != model, nil
 }
 
 // SessionID returns the explicit session id recorded from call evidence.
@@ -383,9 +451,23 @@ func (c *nativeConversation) roundArgv(argv []string) ([]string, error) {
 		if id == "" {
 			return append([]string(nil), argv...), nil
 		}
-		out := make([]string, 0, len(argv)+2)
-		out = append(out, argv[0], "exec", "resume", id)
-		return append(out, argv[2:]...), nil
+		// The configured exec options (sandbox, config overrides, --json…)
+		// must stay before the `resume` subcommand — Codex rejects options
+		// placed after it (real Codex 0.178.0: exit 2, "unexpected argument
+		// '--sandbox'"). `resume <id>` goes after the configured options
+		// and before the trailing stdin placeholder, which keeps the
+		// per-round `-c mcp_servers...` injection intact.
+		out := make([]string, 0, len(argv)+3)
+		out = append(out, argv[:2]...)
+		flags := argv[2:]
+		if len(flags) > 0 && flags[len(flags)-1] == "-" {
+			out = append(out, flags[:len(flags)-1]...)
+			out = append(out, "resume", id, "-")
+		} else {
+			out = append(out, flags...)
+			out = append(out, "resume", id)
+		}
+		return out, nil
 	case intakeNativeClaude:
 		if id == "" {
 			return append([]string(nil), argv...), nil
@@ -398,8 +480,7 @@ func (c *nativeConversation) roundArgv(argv []string) ([]string, error) {
 // recordOutput records the explicit session identity from this round's own
 // output/evidence and persists it. It must be called after every round.
 // Pi's id is fixed up front; before any later round resumes it, its session
-// file must exist in the durable state — an absent file after a failed
-// round classifies as missing state (rebuildable).
+// file must have been confirmed in call evidence (confirmEstablished).
 func (c *nativeConversation) recordOutput(rawOut string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -411,86 +492,6 @@ func (c *nativeConversation) recordOutput(rawOut string) error {
 	}
 	if err := c.saveMetaLocked(); err != nil {
 		return fmt.Errorf("会话标识持久化失败: %w", err)
-	}
-	return nil
-}
-
-// classifyRunError maps a failed round onto the lifecycle failure contract.
-// runErr is the exec result, stderr the CLI's bounded diagnostic. A resume
-// failure whose state file is absent is missing (rebuildable); corrupt
-// markers with the file present are corrupt (rebuildable); everything else
-// failed without a rebuild basis — the caller keeps the session and input
-// and does not rerun blindly. A nil result means the failure is not a
-// lifecycle failure (e.g. output-limit rejection).
-func (c *nativeConversation) classifyRunError(runErr error, stderr string) *lifecycleFailure {
-	if runErr == nil {
-		return nil
-	}
-	c.mu.Lock()
-	id := c.sessionID
-	c.mu.Unlock()
-	phase := "resume"
-	if id == "" {
-		phase = "start"
-		return &lifecycleFailure{Phase: phase, Kind: lifecycleStartFailed, cause: boundedLine(stderr, runErr)}
-	}
-	file := stateFileForCLI(c.cli, c.stateDir, id)
-	cause := boundedLine(stderr, runErr)
-	lower := strings.ToLower(cause)
-	if file == "" {
-		return &lifecycleFailure{Phase: phase, Kind: lifecycleStateMissing, cause: cause}
-	}
-	if matchesAny(lower, corruptMarkers(c.cli)) {
-		return &lifecycleFailure{Phase: phase, Kind: lifecycleStateCorrupt, cause: cause}
-	}
-	if matchesAny(lower, missingMarkers(c.cli)) {
-		return &lifecycleFailure{Phase: phase, Kind: lifecycleStateMissing, cause: cause}
-	}
-	return &lifecycleFailure{Phase: phase, Kind: lifecycleResumeFailed, cause: cause}
-}
-
-func boundedLine(stderr string, runErr error) string {
-	line := strings.TrimSpace(stderr)
-	if i := strings.IndexAny(line, "\r\n"); i >= 0 {
-		line = line[:i]
-	}
-	if line == "" && runErr != nil {
-		line = runErr.Error()
-	}
-	if len(line) > 300 {
-		line = line[:300]
-	}
-	return line
-}
-
-func matchesAny(lower string, markers []string) bool {
-	for _, m := range markers {
-		if strings.Contains(lower, m) {
-			return true
-		}
-	}
-	return false
-}
-
-// Markers documented from each CLI's resume-failure wording. They only ever
-// narrow a state-file-backed decision; an absent state file is missing
-// regardless of wording, and unknown wording stays a plain resume failure.
-func missingMarkers(cli string) []string {
-	switch cli {
-	case intakeNativeCodex:
-		return []string{"no session found", "no such thread", "thread not found", "conversation not found", "not found"}
-	case intakeNativeClaude:
-		return []string{"no conversation found", "session not found", "not found"}
-	case intakeNativePi:
-		return []string{"no session", "no such session", "session not found", "not found"}
-	}
-	return nil
-}
-
-func corruptMarkers(cli string) []string {
-	switch cli {
-	case intakeNativeCodex, intakeNativeClaude, intakeNativePi:
-		return []string{"corrupt", "failed to parse", "invalid session", "unexpected error decoding", "invalid rollout"}
 	}
 	return nil
 }

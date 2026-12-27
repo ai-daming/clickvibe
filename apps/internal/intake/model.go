@@ -558,13 +558,26 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	sessionCLI := nativeCLIFor(argv)
 
 	// Session lifecycle: compose this round's explicit resume argv before
-	// any capture or launch. A failure here never launches the CLI.
+	// any capture or launch. A failure here never launches the CLI, never
+	// advances the native cursor and never drops the user input.
 	if m.session != nil && sessionCLI != "" {
 		ra, rerr := m.session.roundArgv(argv)
 		if rerr != nil {
 			return "", &modelFailure{rerr, "session lifecycle"}
 		}
 		argv = ra
+		// Pre-spawn verification, still before any launch: a session whose
+		// recorded state file is proven gone fails now (rebuildable, input
+		// preserved), and a model change is decided before the old session
+		// is used — never resumed across.
+		if lf := m.session.checkState(); lf != nil {
+			return "", &modelFailure{lf, "session lifecycle " + lf.Phase}
+		}
+		if m.session.ModelMismatch(model) {
+			lf := &lifecycleFailure{Phase: "start", Kind: lifecycleModelChanged,
+				cause: "配置模型与会话模型不一致，需从对话历史重建会话"}
+			return "", &modelFailure{lf, "session lifecycle model changed"}
+		}
 	}
 
 	var call *captureCall
@@ -663,10 +676,13 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	var stateKey, stateDir string
 	if m.session != nil && sessionCLI != "" {
 		// Durable conversation state (#998): reuse the conversation's own
-		// private CLI state directory instead of a per-call ephemeral one.
+		// private CLI state directory instead of a per-call ephemeral one,
+		// and never let an ambient Pi session-dir override point the child
+		// at storage outside this conversation's private boundary.
 		stateKey = nativeStateEnvKey(sessionCLI)
 		stateDir = m.session.stateDir
 		env = envWithout(env, stateKey)
+		env = envWithout(env, "PI_CODING_AGENT_SESSION_DIR")
 		env = append(env, stateKey+"="+stateDir)
 		cmd.Env = env
 	} else if cli != "" {
@@ -693,10 +709,24 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 		locks = append(locks, call.occupancy)
 	}
 	runErr := startModel(cmd, locks...)
-	if runErr == nil {
+	launchFailed := runErr != nil
+	if !launchFailed {
 		runErr = cmd.Wait()
 	}
 	rawOut := out.String()
+
+	// redactedRunCause composes this round's bounded, single-line, redacted
+	// diagnostic: the tool endpoint URL and the configured secrets are
+	// removed before anything derived from stderr can enter a returned
+	// failure or the call record. This is the ONLY cause text lifecycle
+	// classification ever sees.
+	redactedRunCause := func() string {
+		detail := strings.ReplaceAll(strings.TrimSpace(errBuf.String()), ep.URL, "[tool endpoint]")
+		if detail == "" && runErr != nil {
+			detail = runErr.Error()
+		}
+		return boundedOneLine(redact(detail, m.secrets))
+	}
 
 	reply := ""
 	var retErr error
@@ -729,6 +759,22 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	default:
 		reply = strings.TrimSpace(rawOut)
 	}
+	// Lifecycle phasing: a failed session round is reported with its phase
+	// (launch / timeout / resume) and keeps the session, the durable state
+	// directory and the user input. Only proven missing/corrupt native
+	// state inside classifyRunError is rebuildable; a timeout or launch
+	// failure never is.
+	if m.session != nil && runErr != nil && sessionCLI == m.session.cli {
+		lf := func(phase string) *lifecycleFailure {
+			return &lifecycleFailure{Phase: phase, Kind: lifecycleResumeFailed, cause: redactedRunCause()}
+		}
+		switch {
+		case outcome == "timeout":
+			retErr = &modelFailure{lf("timeout"), "session lifecycle timeout"}
+		case launchFailed:
+			retErr = &modelFailure{lf("launch"), "session lifecycle launch"}
+		}
+	}
 	if call != nil {
 		cause := ""
 		if retErr != nil {
@@ -754,13 +800,35 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 				if cerr := captureDurableNative(call, sessionCLI, stateDir); cerr != nil {
 					slog.Warn("intake call archive pending", "reason", "native session capture incomplete")
 					call.addMissing("native session capture incomplete")
+					// Capture is part of the evidence contract: a failed
+					// capture must not be reported as a clean round. The
+					// failure is phase-specific and never rebuildable.
+					if retErr == nil {
+						lf := &lifecycleFailure{Phase: "capture", Kind: lifecycleResumeFailed,
+							cause: boundedOneLine(redact(cerr.Error(), m.secrets))}
+						retErr = &modelFailure{lf, "session lifecycle capture"}
+					}
 				}
 			}
 			if serr := m.session.recordOutput(rawOut); serr != nil {
-				slog.Warn("intake session identity persistence failed", "reason", redact(serr.Error(), m.secrets))
+				// The identity write failed: surface it instead of silently
+				// advancing past a durable-record loss. The in-memory id
+				// (if any) is unchanged, so a retry is a same-session round,
+				// never a blind rerun of an uncertain write.
+				lf := &lifecycleFailure{Phase: "record", Kind: lifecycleResumeFailed,
+					cause: boundedOneLine(redact(serr.Error(), m.secrets))}
+				if retErr == nil {
+					retErr = &modelFailure{lf, "session lifecycle record"}
+				}
+			} else if runErr == nil {
+				if eerr := m.session.confirmEstablished(); eerr != nil && retErr == nil {
+					lf := &lifecycleFailure{Phase: "record", Kind: lifecycleResumeFailed,
+						cause: boundedOneLine(redact(eerr.Error(), m.secrets))}
+					retErr = &modelFailure{lf, "session lifecycle record"}
+				}
 			}
-			if runErr != nil && outcome != "timeout" {
-				if lf := m.session.classifyRunError(runErr, errBuf.String()); lf != nil && sessionCLI == m.session.cli {
+			if runErr != nil && outcome != "timeout" && !launchFailed {
+				if lf := m.session.classifyRunError(runErr, redactedRunCause()); lf != nil && sessionCLI == m.session.cli {
 					retErr = &modelFailure{lf, "session lifecycle " + lf.Phase}
 				}
 			}
