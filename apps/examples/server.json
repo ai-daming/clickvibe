@@ -9,7 +9,7 @@
       "kind": "local",
       "path": "/absolute/path/to/repo",
       "base": "main",
-      "manual": true,
+      "manual": false,
       "checks": [["git", "diff", "--check", "HEAD^", "HEAD"]]
     }
   ],
