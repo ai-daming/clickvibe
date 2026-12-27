@@ -54,7 +54,7 @@ CV_SERVER_TOKEN="$CV_SERVER_TOKEN" ./dist/clickvibe-runner -config runner.json &
 runner_pid=$!
 ```
 
-使用 Bash 运行这段示例。打开 [本机控制台](http://127.0.0.1:8787/)。控制台登录默认关闭：不设置 `console_login` 时，能访问本机端口的访客无需凭据即可直接使用控制台（也不会出现浏览器认证弹窗）。在 server.json 中设 `"console_login": true` 并配置 `admin` 用户名后，打开控制台会先进入站内登录页，用该用户名和 `CV_ADMIN_PASSWORD` 登录；开启时未登录或凭据错误的访问无法使用控制台及其配套接口。默认只监听本机。若通过反向代理开放访问，自行配置 HTTPS，限定访问范围。执行令牌只可访问执行接口。Intake 令牌只用于 Server 与 Intake 之间的调用。
+使用 Bash 运行这段示例。打开 [本机控制台](http://127.0.0.1:8787/)。控制台登录默认关闭：不设置 `console_login` 时，能访问本机端口的访客无需凭据即可直接使用控制台（也不会出现浏览器认证弹窗），且保持普通访客身份、受原提出人与审批规则约束；只有发送与配置一致的 Basic 凭据（`admin` 用户名和 `CV_ADMIN_PASSWORD`）的调用方才具备控制台操作者权限。在 server.json 中设 `"console_login": true` 并配置 `admin` 用户名后，打开控制台会先进入站内登录页，用该用户名和 `CV_ADMIN_PASSWORD` 登录；开启时未登录或凭据错误的访问无法使用控制台及其配套接口。开启登录必须同时配置两项控制台凭据，且 `CV_ADMIN_PASSWORD` 不得与 `CV_SERVER_TOKEN` 相同；开关关闭时启动不要求控制台凭据。默认只监听本机。若通过反向代理开放访问，自行配置 HTTPS，限定访问范围。执行令牌只可访问执行接口。Intake 令牌只用于 Server 与 Intake 之间的调用。
 
 Intake 只通过 Server HTTP 接口获取项目名称、开放工单、目标分支快照及会话附件。请用无 Git 凭据、无需访问项目目录的账号运行 Intake。进程会清除 Git、GitHub、SSH 和 ClickVibe 的凭据环境变量，模型 CLI 也收不到 `CV_INTAKE_TOKEN`。环境变量过滤无法隔离同一系统账号保存在磁盘上的凭据。
 

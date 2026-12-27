@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -48,8 +47,13 @@ func sessionKey(secret, password string) []byte {
 }
 
 // mintConsoleSession signs a bounded-lifetime session token for user.
+// The signed payload carries the base64url-encoded username before the
+// expiry so any configured username — including one containing the '|'
+// separator — round-trips unambiguously: a login that succeeds must keep
+// working on every subsequent request.
 func mintConsoleSession(user, secret, password string, now time.Time) string {
-	payload := fmt.Sprintf("%s|%d", user, now.Add(consoleSessionTTL).Unix())
+	payload := base64.RawURLEncoding.EncodeToString([]byte(user)) + "|" +
+		strconv.FormatInt(now.Add(consoleSessionTTL).Unix(), 10)
 	mac := hmac.New(sha256.New, sessionKey(secret, password))
 	mac.Write([]byte(payload))
 	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." +
@@ -75,9 +79,16 @@ func validConsoleSession(token, user, secret, password string, now time.Time) bo
 	if subtle.ConstantTimeCompare(got, mac.Sum(nil)) != 1 {
 		return false
 	}
-	name, tail, ok := strings.Cut(string(payload), "|")
-	expiry, e := strconv.ParseInt(tail, 10, 64)
-	return ok && name == user && e == nil && now.Unix() < expiry
+	idx := strings.LastIndex(string(payload), "|")
+	if idx < 0 {
+		return false
+	}
+	name, err := base64.RawURLEncoding.DecodeString(string(payload[:idx]))
+	if err != nil {
+		return false
+	}
+	expiry, e := strconv.ParseInt(string(payload[idx+1:]), 10, 64)
+	return string(name) == user && e == nil && now.Unix() < expiry
 }
 
 // sameOriginLogin rejects cross-site login attempts: browsers send
@@ -98,14 +109,18 @@ func sameOriginLogin(r *http.Request) bool {
 	return true
 }
 
-// consoleAuthed reports whether the request already carries a valid console
-// session or the deployment's Basic admin credentials. It never challenges:
-// the caller decides how an unauthenticated request is answered.
-func consoleAuthed(r *http.Request, user, secret, password string, now time.Time) bool {
-	if c, err := r.Cookie(consoleSessionCookie); err == nil &&
-		validConsoleSession(c.Value, user, secret, password, now) {
-		return true
-	}
+// consoleSessionOK reports whether the request carries a valid console
+// session cookie for user.
+func consoleSessionOK(r *http.Request, user, secret, password string, now time.Time) bool {
+	c, err := r.Cookie(consoleSessionCookie)
+	return err == nil && validConsoleSession(c.Value, user, secret, password, now)
+}
+
+// consoleBasicOK reports whether the request carries exactly the
+// deployment's configured Basic admin credentials. An empty configured
+// username or password never matches, so an open console with no
+// credentials configured has no admin entry at all.
+func consoleBasicOK(r *http.Request, user, password string) bool {
 	u, pw, ok := r.BasicAuth()
 	return ok && matches(u, user) && matches(pw, password)
 }

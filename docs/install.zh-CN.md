@@ -182,7 +182,7 @@ git -C demo status --short
 | `CV_SERVER_TOKEN` | 执行令牌 | — | 与 Server 相同 |
 | `CV_INTAKE_TOKEN` | 讨论令牌 | 与 Server 相同 | — |
 
-**控制台登录可选，默认关闭。** 不在 server.json 中设置 `console_login` 时，能访问控制台的访客无需凭据即可直接使用（也不会出现浏览器认证弹窗）。设 `"console_login": true` 并显式配置 `admin` 用户名后，进入控制台需先通过站内登录页：用该用户名和 `CV_ADMIN_PASSWORD` 登录；未登录或凭据错误的访问无法使用控制台功能及其配套接口。
+**控制台登录可选，默认关闭。** 不在 server.json 中设置 `console_login` 时，能访问控制台的访客无需凭据即可直接使用（也不会出现浏览器认证弹窗）。开放控制台的访客保持普通浏览器会话身份，仍受原提出人与审批规则约束；只有发送与配置完全一致的 Basic 凭据（`admin` 用户名和 `CV_ADMIN_PASSWORD`）的调用方才具备控制台操作者权限（跨工单、跨渠道的正文决定权），既有 CLI 自动化因此继续可用；未通过校验的凭据不授予任何权限，也不会被转发到桌面端。设 `"console_login": true` 并显式配置 `admin` 用户名后，进入控制台需先通过站内登录页：用该用户名和 `CV_ADMIN_PASSWORD` 登录；未登录或凭据错误的访问无法使用控制台功能及其配套接口。开启登录必须同时具备两项控制台凭据，且 `CV_ADMIN_PASSWORD` 始终不得与 `CV_SERVER_TOKEN` 相同；开关关闭时启动不要求任何控制台凭据。
 
 ### Linux 和 macOS 用 Bash
 

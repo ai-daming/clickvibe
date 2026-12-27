@@ -84,14 +84,21 @@ func serve(file string) (serveErr error) {
 		cfg.Admin = "admin"
 	}
 	token, pw := os.Getenv("CV_SERVER_TOKEN"), os.Getenv("CV_ADMIN_PASSWORD")
-	if token == "" || pw == "" {
-		return errors.New("set CV_SERVER_TOKEN and CV_ADMIN_PASSWORD")
+	if token == "" {
+		return errors.New("set CV_SERVER_TOKEN")
+	}
+	// The Runner token and the console password are distinct credentials
+	// held by different parties; a collision would let a Runner token act
+	// as the console operator, so a configured pair must always differ.
+	if pw == token {
+		return errors.New("set a separate CV_ADMIN_PASSWORD")
 	}
 	if cfg.ConsoleLogin {
 		// The login switch requires both credentials explicitly: a configured
-		// admin username and the console password the deployment already
-		// holds. Nothing is defaulted or inferred on this path.
-		if cfg.Admin == "" {
+		// admin username and the console password from CV_ADMIN_PASSWORD.
+		// Nothing is defaulted or inferred on this path. With the switch off
+		// (the default) no console credentials are needed at all.
+		if cfg.Admin == "" || pw == "" {
 			return errors.New("console_login requires an explicit admin username and password")
 		}
 	}

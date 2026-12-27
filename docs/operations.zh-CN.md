@@ -127,7 +127,7 @@ Ubuntu 标准安装根为 `~/.local/clickvibe/`，用户级服务为 `clickvibe-
 ## 5. 凭据隔离与运行环境卫生
 
 - `CV_SERVER_TOKEN`（Server + Runner）、`CV_INTAKE_TOKEN`（Server + Intake）与 `CV_ADMIN_PASSWORD`（仅 Server）**必须是三个互不相同的随机值**；任两者相同会被 Server 拒绝启动。
-- **Web Console 登录开关（`console_login`）默认关闭**：能访问 Server 的访客可直接使用控制台。开启需显式配置 `admin` 用户名并配合 `CV_ADMIN_PASSWORD`；控制台会话为签名、HttpOnly、同站 Cookie，12 小时过期，控制台认证失败从不返回 Basic 质询。
+- **Web Console 登录开关（`console_login`）默认关闭**：能访问 Server 的访客可直接使用控制台。开放控制台的访客保持普通浏览器会话身份，仍受原提出人与审批规则约束；只有发送与配置完全一致的 Basic 凭据的调用方才具备控制台操作者权限，且两种模式下未通过校验的 Authorization 头都会在转发到桌面端之前被剥离。开启需显式配置 `admin` 用户名并配合 `CV_ADMIN_PASSWORD`（不得与 `CV_SERVER_TOKEN` 相同）；控制台会话为签名、HttpOnly、同站 Cookie，12 小时过期，控制台认证失败从不返回 Basic 质询。
 - 在交互式终端手工启动进程前，先 `unset` 这三个环境变量，避免子进程误继承其他角色的凭据。
 - `clickvibe-intake` 应使用**无磁盘 Git/SSH 凭据**的系统账号运行（环境变量过滤无法隔离同一 UID 磁盘上的 `~/.ssh` 或 `~/.git-credentials`）。
 - 不要在 `runner.json` 引用的 `skills` 文件中写入密钥、令牌或敏感私人路径——技能全文会进入模型输入并归档到执行日志。
