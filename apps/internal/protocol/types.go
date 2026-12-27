@@ -367,6 +367,39 @@ type Handoff struct {
 	CI *CIDiagnosis `json:"ci,omitempty"`
 }
 
+// CISource names the reviewed candidate the handoff's pending hosted-CI
+// failure is about. The diagnosis itself is bound to the exact candidate
+// the failed checks ran on — the synthesized head of the handoff's own
+// queue derivation when a merge queue produced it — and the reviewed
+// origin that derivation stands on is the same failing change. A
+// diagnosis of another candidate, or of a synthesized head with no
+// recorded derivation, stays bound to its own head only.
+func (h *Handoff) CISource() string {
+	if h == nil || h.CI == nil || h.CI.Head == "" {
+		return ""
+	}
+	if q := h.Queue; q != nil && h.CI.Head == q.Synth && q.Origin != "" {
+		return q.Origin
+	}
+	return h.CI.Head
+}
+
+// BindsCI reports whether the handoff's pending hosted-CI failure is
+// bound to candidate cand: the diagnosis names cand directly, or it names
+// the synthesized candidate of the handoff's own queue derivation whose
+// reviewed origin is cand (#988). A failure bound to another candidate
+// never binds this one, so an unrelated recovery or receipt stays free to
+// resume.
+func (h *Handoff) BindsCI(cand string) bool {
+	if h == nil || h.CI == nil || h.CI.Head == "" || cand == "" {
+		return false
+	}
+	if h.CI.Head == cand {
+		return true
+	}
+	return h.CISource() == cand
+}
+
 // CIDiagnosis is the platform-neutral shape of a hosted-CI failure
 // diagnosis. Head is the exact candidate the failed checks ran on — a
 // diagnosis naming another head is stale evidence, never presented.

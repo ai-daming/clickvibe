@@ -617,6 +617,15 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		}
 	}
 	t.progressStart = t.base
+	// A ready receipt and a pending hosted-CI failure can travel together
+	// in one handoff — legacy payloads, or any dispatch that did not gate
+	// the pair. The receipt predates the failure: resuming it would
+	// re-publish the exact candidate whose repair is still owed, so the
+	// fast path is skipped and the Lead starts on the bound diagnosis
+	// through the ordinary flow (#988).
+	if job.ResumeEvidence != "" && job.Handoff.BindsCI(job.Head) {
+		job.ResumeEvidence = ""
+	}
 	if job.ResumeEvidence != "" && job.Head != "" && job.Head == t.base && !t.outstanding() {
 		rec, reasons := protocol.DeliveryReadiness(t.rounds, job.Head, job.Base, job.Digest)
 		if len(reasons) == 0 && rec.Validate() == nil && strings.TrimSpace(rec.Evidence) != "" {

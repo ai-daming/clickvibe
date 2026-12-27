@@ -111,47 +111,38 @@ func mergeRefusalText(err error) string {
 	return "请检查 PR 状态"
 }
 
-// pendingCIDiag names the hosted-CI diagnosis a returned round still owes
-// its Lead: a handoff diagnosis means the last judged outcome of that
-// candidate was a hosted-CI failure and no repair has closed it yet. It
-// clears only when the candidate is delivered or a human ends the loop.
-func pendingCIDiag(d *decision) *p.CIDiagnosis {
-	if d == nil || d.Handoff == nil {
-		return nil
+// pendingCISource names the reviewed candidate the returned round's
+// pending hosted-CI failure is about: the handoff's own CISource, which
+// resolves a synthesized diagnosis through the queue derivation beside it.
+func pendingCISource(d *decision) string {
+	if d == nil {
+		return ""
 	}
-	return d.Handoff.CI
+	return d.Handoff.CISource()
 }
 
-// ciJobSet names the failed jobs one diagnosis carries.
-func ciJobSet(diag *p.CIDiagnosis) map[string]bool {
-	set := map[string]bool{}
-	for _, f := range diag.Failed {
-		if f.Job != "" {
-			set[f.Job] = true
-		}
+// ciSource names the reviewed candidate a fresh hosted-CI failure is
+// about: the origin of the delivery's own queue derivation when the
+// failed checks ran on that derivation's synthesized candidate, otherwise
+// the checked head itself.
+func ciSource(x *delivery, head string) string {
+	if x != nil && x.Queue != nil && x.Queue.Synth == head && x.Queue.Origin != "" {
+		return x.Queue.Origin
 	}
-	return set
+	return head
 }
 
-// sameCIFailure reports whether a diagnosis repeats the pending one: the
-// same candidate and the same failed-job set. One hosted-CI failure
-// observed again — after a reclaim, a Server restart or a manual resume
-// that left the candidate unchanged — is still the same failure; it never
-// charges the fix budget a second time (#988).
-func sameCIFailure(prev, diag *p.CIDiagnosis) bool {
-	if prev == nil || diag == nil || prev.Head == "" || prev.Head != diag.Head {
-		return false
-	}
-	a, b := ciJobSet(prev), ciJobSet(diag)
-	if len(a) != len(b) {
-		return false
-	}
-	for job := range a {
-		if !b[job] {
-			return false
-		}
-	}
-	return true
+// sameCIFailure reports whether a fresh diagnosis replays the pending
+// one: both are bound to the same reviewed candidate. Only the candidate
+// identity is compared, never the diagnostic details — the failed-job
+// list and logs are a best-effort read that a later fetch can enrich,
+// truncate or fail to reproduce, so a fuller or poorer diagnosis of the
+// same unrepaired candidate is still the same failure and never charges
+// the fix budget a second time (#988). A repaired candidate carries a new
+// head and charges its own round; three genuinely failed repair rounds
+// still reach the cap.
+func sameCIFailure(prevSrc, src string) bool {
+	return src != "" && src == prevSrc
 }
 
 // returnCIFailed charges one independent CI-fix round for the failed
@@ -163,7 +154,7 @@ func sameCIFailure(prev, diag *p.CIDiagnosis) bool {
 // never charges a second round: only a genuinely new failed candidate
 // consumes the budget (#988).
 func (s *Server) returnCIFailed(ctx context.Context, pr p.Project, i p.Issue, d *decision, diag *p.CIDiagnosis, cause string) error {
-	repeat := sameCIFailure(pendingCIDiag(d), diag)
+	repeat := sameCIFailure(pendingCISource(d), ciSource(d.Delivery, diag.Head))
 	if !repeat {
 		d.CIFixes++
 	}
