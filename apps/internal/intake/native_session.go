@@ -121,13 +121,14 @@ func nativeStateEnvKey(cli string) string {
 // nativeSessionManager owns the durable lifecycle records of one Intake
 // process. The base directory must live outside any per-call spool.
 type nativeSessionManager struct {
-	base  string
-	mu    sync.Mutex
-	convs map[string]*nativeConversation
+	base   string
+	mu     sync.Mutex
+	convs  map[string]*nativeConversation
+	scopes map[string]*scopeLock
 }
 
 func newNativeSessionManager(base string) *nativeSessionManager {
-	return &nativeSessionManager{base: base, convs: map[string]*nativeConversation{}}
+	return &nativeSessionManager{base: base, convs: map[string]*nativeConversation{}, scopes: map[string]*scopeLock{}}
 }
 
 // sessionKey derives a filesystem-safe directory name from the conversation
@@ -169,28 +170,17 @@ func (m *nativeSessionManager) Conversation(scope, cli string) (*nativeConversat
 			}
 			return c, nil
 		}
-		// CLI switch: provision the new generation first — c is not
-		// touched until provisioning and metadata persistence succeed.
+		// CLI switch: provision the new generation first, then persist the
+		// switched identity before any in-memory mutation (rebuildCLI does
+		// all I/O before touching the cached record), so a failure at any
+		// step leaves the cached conversation and the durable meta file
+		// pointing at the old CLI's generation together.
 		newStateDir := filepath.Join(m.base, key, genDirName(cli, c.gen+1))
 		if err := m.ensureStateDir(cli, newStateDir, filepath.Dir(newStateDir)); err != nil {
 			return nil, err
 		}
-		oldCLI, oldStateDir, oldCwd, oldSessionID, oldRebuilt, oldGen, oldEstablished := c.cli, c.stateDir, c.cwd, c.sessionID, c.rebuilt, c.gen, c.established
-		c.cli = cli
-		if err := c.rebuild("CLI 从 " + oldCLI + " 更换为 " + cli); err != nil {
-			// The fresh generation could not be created; keep the old
-			// identity and the old generation untouched.
-			c.cli, c.stateDir, c.gen = oldCLI, oldStateDir, oldGen
+		if err := c.rebuildCLI(cli, "CLI 从 "+c.cli+" 更换为 "+cli); err != nil {
 			return nil, err
-		}
-		c.cwd = oldCwd
-		if err := c.saveMetaLocked(); err != nil {
-			// Keep the old identity: the durable meta file is still the
-			// old CLI's, so the in-memory record must match it.
-			c.cli, c.stateDir, c.cwd = oldCLI, oldStateDir, oldCwd
-			c.sessionID, c.rebuilt, c.gen, c.established = oldSessionID, oldRebuilt, oldGen, oldEstablished
-			_ = os.Remove(c.metaPath() + ".tmp")
-			return nil, fmt.Errorf("会话元数据持久化失败: %w", err)
 		}
 		return c, nil
 	}
@@ -221,7 +211,13 @@ func (m *nativeSessionManager) Conversation(scope, cli string) (*nativeConversat
 				return nil, err
 			}
 		} else if json.Unmarshal(raw, &meta) == nil && meta.CLI != "" && meta.CLI != cli {
-			if err := c.rebuild("CLI 从 " + meta.CLI + " 更换为 " + cli); err != nil {
+			// Continue the durable generation counter across the restart so
+			// the switch allocates a genuinely fresh generation.
+			c.gen = meta.Generation
+			if err := c.rebuildCLI(cli, "CLI 从 "+meta.CLI+" 更换为 "+cli); err != nil {
+				return nil, err
+			}
+			if err := m.ensureStateDir(cli, c.stateDir, root); err != nil {
 				return nil, err
 			}
 		}
@@ -326,12 +322,17 @@ func (c *nativeConversation) metaPath() string {
 }
 
 func (c *nativeConversation) saveMetaLocked() error {
-	meta := sessionMeta{CLI: c.cli, Model: c.model, SessionID: c.sessionID, Rebuilt: c.rebuilt, Generation: c.gen}
+	return writeSessionMeta(c.metaPath(), sessionMeta{CLI: c.cli, Model: c.model, SessionID: c.sessionID, Rebuilt: c.rebuilt, Generation: c.gen})
+}
+
+// writeSessionMeta atomically publishes one meta file. Shared by
+// saveMetaLocked and rebuildCLI so a rebuild can persist the prospective
+// identity BEFORE the cached record is mutated (single publish).
+func writeSessionMeta(path string, meta sessionMeta) error {
 	raw, err := json.Marshal(meta)
 	if err != nil {
 		return err
 	}
-	path := c.metaPath()
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return err
@@ -347,25 +348,38 @@ func (c *nativeConversation) saveMetaLocked() error {
 // disk untouched as archived evidence). Provisioning the fresh generation's
 // private config stays with ensureStateDir on the next Conversation call.
 func (c *nativeConversation) rebuild(reason string) error {
+	return c.rebuildCLI(c.cli, reason)
+}
+
+// rebuildCLI is rebuild with an explicit target CLI (a CLI switch rebuilds
+// into the new CLI's generation). Every I/O step — directory creation and
+// meta persistence — happens BEFORE the cached record is mutated, so a
+// failure leaves memory and the durable meta file consistent on the old
+// identity; the identity is published exactly once.
+func (c *nativeConversation) rebuildCLI(cli, reason string) error {
 	if len(reason) > 200 {
 		reason = reason[:200]
 	}
-	c.rebuilt = reason
-	c.sessionID = ""
-	c.established = false
-	c.gen++
-	c.stateDir = filepath.Join(c.base, c.key, genDirName(c.cli, c.gen))
-	if c.cli == intakeNativePi {
-		c.sessionID = piPrefillID(c.key, c.gen)
-	}
-	if err := os.MkdirAll(c.stateDir, 0o700); err != nil {
+	newGen := c.gen + 1
+	newStateDir := filepath.Join(c.base, c.key, genDirName(cli, newGen))
+	if err := os.MkdirAll(newStateDir, 0o700); err != nil {
 		return fmt.Errorf("重建会话目录不可用: %w", err)
+	}
+	newID := ""
+	if cli == intakeNativePi {
+		newID = piPrefillID(c.key, newGen)
 	}
 	// The fresh identity is durable immediately: a crash after the rebuild
 	// must not bring back the pre-rebuild session id from the meta file.
-	if err := c.saveMetaLocked(); err != nil {
+	if err := writeSessionMeta(c.metaPath(), sessionMeta{CLI: cli, Model: c.model, SessionID: newID, Rebuilt: reason, Generation: newGen}); err != nil {
 		return fmt.Errorf("重建会话元数据持久化失败: %w", err)
 	}
+	c.cli = cli
+	c.stateDir = newStateDir
+	c.sessionID = newID
+	c.rebuilt = reason
+	c.established = false
+	c.gen = newGen
 	return nil
 }
 
