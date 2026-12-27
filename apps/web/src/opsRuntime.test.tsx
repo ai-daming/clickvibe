@@ -168,7 +168,7 @@ describe('OpsRuntime data rendering', () => {
 
     expect(screen.getByLabelText('系统总览')).toBeInTheDocument()
     expect(screen.getByTestId('runtime-meta')).toHaveTextContent('更新于')
-    expect(screen.getByTestId('runtime-meta')).toHaveTextContent('每 10 秒自动刷新')
+    expect(screen.getByTestId('runtime-meta')).toHaveTextContent('10 秒后自动刷新')
     expect(screen.getByTestId('runtime-summary')).toHaveTextContent(
       '在线 Runner 1 台 · 失联 1 台 · 运行中 1 / 2（可再领 1 单）',
     )
@@ -597,6 +597,33 @@ it('routes the system runtime tabs to their own content using one status read', 
 })
 
 describe('OpsRuntime refresh lifecycle', () => {
+  it('counts down on project runtime and restarts only after the manual read finishes', async () => {
+    vi.useFakeTimers()
+    const fetchMock = stubStatus()
+    render(<OpsRuntime {...props} page={{ id: 'project-runtime', label: '项目运行状态' }} />)
+    const advance = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+    await advance(3000)
+    const meta = screen.getByTestId('runtime-meta')
+    expect(meta).toHaveTextContent('7 秒后自动刷新')
+    let finish!: (response: Response) => void
+    fetchMock.mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve }))
+    const button = screen.getByRole('button', { name: '手动刷新运行态' })
+    fireEvent.click(button)
+    expect(button).toHaveTextContent('刷新中')
+    expect(meta).not.toHaveTextContent('秒后')
+    await advance(11000)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    finish(jsonResponse(makeStatus()))
+    await advance(0)
+    expect(meta).toHaveTextContent('10 秒后自动刷新')
+    await advance(9999)
+    expect(meta).toHaveTextContent('1 秒后自动刷新')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    await advance(1)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(meta).toHaveTextContent('10 秒后自动刷新')
+  })
+
   it('auto-refreshes every 10 seconds, supports manual refresh and stops on unmount', async () => {
     vi.useFakeTimers()
     let n = 0
@@ -1736,14 +1763,14 @@ describe('Runner 与 Team project task overview (#982)', () => {
     // Navigating to Runner 与 Team while the document is hidden issues no
     // extra request; the shared snapshot stays visible.
     Object.defineProperty(document, 'hidden', { configurable: true, value: true })
-    document.dispatchEvent(new Event('visibilitychange'))
+    act(() => { document.dispatchEvent(new Event('visibilitychange')) })
     rerender(<OpsRuntime {...props} page={runnerTeamPage} />)
     expect(screen.getByTestId('project-tasks-missing')).toBeInTheDocument()
     expect(paths).toEqual(['/api/status'])
 
     // Becoming visible again issues exactly one opt-in read.
     Object.defineProperty(document, 'hidden', { configurable: true, value: false })
-    document.dispatchEvent(new Event('visibilitychange'))
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
     const overview = await screen.findByRole('region', { name: '项目任务概况' })
     expect(paths).toEqual(['/api/status', '/api/status?project_tasks=1'])
     expect(within(overview).getByTestId('project-task-total')).toHaveTextContent('17')
