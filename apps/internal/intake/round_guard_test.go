@@ -3,9 +3,12 @@ package intake
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
@@ -177,6 +180,131 @@ func TestRoundGuardReplyNamesOperationAndSideFailures(t *testing.T) {
 	}
 	if s := g.reply("create"); !strings.HasSuffix(strings.Split(s, "。")[0], "本轮未创建工单，也未提交新的草稿") && !strings.Contains(s, "本轮未创建工单，也未提交新的草稿：") {
 		t.Fatalf("unexpected create reply shape: %s", s)
+	}
+}
+
+// Repeated failed declarations of one target accumulate: an earlier
+// "draft" declaration survives a later retry that declares only
+// "create" (union), and the failure stays a gap for both operations.
+func TestRoundGuardRepeatedDeclarationsAccumulateOps(t *testing.T) {
+	g := newRoundGuard(recoveredContext{})
+	var seen []string
+	guardObserve(t, g, "cv_read", `{"path":"a.go","operations":["draft"]}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
+	if !g.blocking("draft") || g.blocking("create") {
+		t.Fatalf("initial declaration must block draft only: %+v", g.failures)
+	}
+	guardObserve(t, g, "cv_read", `{"path":"a.go","operations":["create"]}`, modeltools.Reply("", errors.New("again")), &seen)
+	if !g.blocking("draft") || !g.blocking("create") {
+		t.Fatal("failed retry with a different operation must union with the earlier declaration, not overwrite it")
+	}
+	// A successful retry still resolves the whole accumulated gap.
+	guardObserve(t, g, "cv_read", `{"path":"a.go"}`, modeltools.Reply("content", nil), &seen)
+	if g.blocking("draft") || g.blocking("create") {
+		t.Fatal("same-target success must resolve the accumulated gap")
+	}
+}
+
+// A failed retry without the marker, or with a malformed marker, must not
+// silently clear a valid existing gap.
+func TestRoundGuardUndeclaredOrMalformedRetryKeepsGap(t *testing.T) {
+	g := newRoundGuard(recoveredContext{})
+	var seen []string
+	guardObserve(t, g, "cv_read", `{"path":"a.go","operations":["create"]}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
+	guardObserve(t, g, "cv_read", `{"path":"a.go"}`, modeltools.Reply("", errors.New("again")), &seen)
+	if !g.blocking("create") {
+		t.Fatal("undeclared failed retry must not erase the earlier declaration")
+	}
+	guardObserve(t, g, "cv_read", `{"path":"a.go","operations":"create"}`, modeltools.Reply("", errors.New("again")), &seen)
+	if !g.blocking("create") {
+		t.Fatal("malformed operations marker must not clear a valid existing gap")
+	}
+}
+
+// cv_read targets are (path, normalized start): a success at one start
+// proves nothing about a failed read of different lines of the same file,
+// and absent start is the same target as start 1.
+func TestRoundGuardReadStartIsPartOfTarget(t *testing.T) {
+	g := newRoundGuard(recoveredContext{})
+	var seen []string
+	guardObserve(t, g, "cv_read", `{"path":"a.go","start":300,"operations":["create"]}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
+	if !g.blocking("create") {
+		t.Fatal("declared ranged read failure must block")
+	}
+	// Same path, different start: not the same target, resolves nothing.
+	guardObserve(t, g, "cv_read", `{"path":"a.go","start":1}`, modeltools.Reply("top of file", nil), &seen)
+	guardObserve(t, g, "cv_read", `{"path":"a.go"}`, modeltools.Reply("whole file", nil), &seen)
+	if !g.blocking("create") {
+		t.Fatal("a success of a different start must not resolve the failed ranged read")
+	}
+	// Identical normalized target resolves.
+	guardObserve(t, g, "cv_read", `{"path":"a.go","start":300}`, modeltools.Reply("line 300 onwards", nil), &seen)
+	if g.blocking("create") {
+		t.Fatal("successful identical ranged retry must resolve the gap")
+	}
+
+	// Absent start and start 1 are one normalized target.
+	n := newRoundGuard(recoveredContext{})
+	guardObserve(t, n, "cv_read", `{"path":"b.go","operations":["draft"]}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
+	guardObserve(t, n, "cv_read", `{"path":"b.go","start":1}`, modeltools.Reply("content", nil), &seen)
+	if n.blocking("draft") {
+		t.Fatal("absent start and start 1 must be the same normalized target")
+	}
+}
+
+// Search substitution proof must reach the particular requested location:
+// a matched line before the read's start is a false positive and leaves
+// the gap unresolved; a matched line at or after the start resolves it.
+func TestRoundGuardSearchProofReachesRequestedLines(t *testing.T) {
+	g := newRoundGuard(recoveredContext{})
+	var seen []string
+	guardObserve(t, g, "cv_read", `{"path":"a.go","start":300,"operations":["create"]}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
+	// False positive: real matched content of a.go, but at line 12 — not
+	// the lines the failed read asked for.
+	guardObserve(t, g, "cv_search", `{"query":"x"}`, modeltools.Reply("a.go:12:hit\n", nil), &seen)
+	if !g.blocking("create") {
+		t.Fatal("a matched line before the read's start must not resolve the gap")
+	}
+	// Real proof: a matched line inside the requested range.
+	guardObserve(t, g, "cv_search", `{"query":"y"}`, modeltools.Reply("a.go:312:hit\n", nil), &seen)
+	if g.blocking("create") {
+		t.Fatal("a matched line at or after the read's start must resolve the gap")
+	}
+	// Same proof for a full-file read (absent start): any matched line works.
+	f := newRoundGuard(recoveredContext{})
+	guardObserve(t, f, "cv_read", `{"path":"c.go","operations":["draft"]}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
+	guardObserve(t, f, "cv_search", `{"query":"z"}`, modeltools.Reply("c.go:7:hit\n", nil), &seen)
+	if f.blocking("draft") {
+		t.Fatal("a matched line anywhere proves coverage for a full-file read")
+	}
+}
+
+// The user-visible gap diagnostic is bounded in total: many distinct gaps
+// are named only up to a fixed cap, the rest are counted, and each named
+// gap keeps its useful cause.
+func TestRoundGuardReplyBoundsTotalDiagnostic(t *testing.T) {
+	g := newRoundGuard(recoveredContext{})
+	var seen []string
+	for i := 0; i < maxReplyGaps+3; i++ {
+		guardObserve(t, g, "cv_read", fmt.Sprintf(`{"path":"p%d.md","operations":["create"]}`, i), modeltools.Reply("", fmt.Errorf("boom %d", i)), &seen)
+	}
+	reply := g.reply("create")
+	named := 0
+	for i := 0; i < maxReplyGaps+3; i++ {
+		if strings.Contains(reply, fmt.Sprintf("p%d.md", i)) {
+			named++
+		}
+	}
+	if named != maxReplyGaps {
+		t.Fatalf("reply must name exactly %d gaps, named %d: %s", maxReplyGaps, named, reply)
+	}
+	if !strings.Contains(reply, "未逐条列出") {
+		t.Fatalf("omitted gaps must be counted honestly: %s", reply)
+	}
+	if !strings.Contains(reply, "boom 0") {
+		t.Fatalf("named gaps must keep their cause: %s", reply)
+	}
+	if utf8.RuneCountInString(reply) > 8*502+800 {
+		t.Fatalf("total diagnostic must stay bounded: %d runes", utf8.RuneCountInString(reply))
 	}
 }
 

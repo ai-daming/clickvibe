@@ -26,27 +26,47 @@ import (
 //     Ordinary exploratory reads omit the marker; their failures are
 //     recorded for honesty but never block.
 //
-// A declared gap resolves when the same target is later read successfully —
-// an identical retry, or a provable same-fact verification (a successful
-// cv_search that actually returned matched lines from the failed cv_read's
-// path). Successes never clear a different, unresolved target, and a
-// success that predates the failure does not resolve it. The guard never
+// A declared gap resolves when the same normalized target is later read
+// successfully — an identical retry, or a provable same-fact verification
+// (a successful cv_search whose matched "path:line:content" lines actually
+// reach the failed cv_read's requested location: same path and a line at
+// or after the read's start). Successes never clear a different, unresolved
+// target, and a success that predates the failure does not resolve it.
+// Repeated failed declarations of one target accumulate their operations:
+// a later retry without the marker, with a malformed marker, or with a
+// different operation never erases an earlier declaration. The guard never
 // decides scope by text matching: relevance comes only from the model's
 // explicit declaration, target identity comes only from structured tool
 // arguments and tool result paths, and missing evidence pauses the write
 // instead of being guessed around.
+//
+// A success that predates a failure is deliberately never accepted as
+// proof, even for the identical target: the tool result carries no snapshot
+// or file identity (no hash, mtime or revision), and the project source may
+// be re-opened between observations, so prior coverage cannot be proven to
+// describe the same bytes the later failure saw. Only a success observed
+// after the failure resolves it.
 type roundGuard struct {
-	mu       sync.Mutex
-	seq      int
-	required []string
-	failures map[string]*gapRecord
-	verified map[string]int
+	mu            sync.Mutex
+	seq           int
+	required      []string
+	failures      map[string]*gapRecord
+	verified      map[string]int
+	verifiedLines map[string]map[int]int
 }
 
-// readTarget is the structured target identity of one read tool call.
+// readTarget is the structured target identity of one read tool call. For
+// cv_read it includes the normalized start line: reads of the same path
+// from different starts are different targets, because a success at one
+// start proves nothing about the lines another start was asking for.
 type readTarget struct {
 	Path, Query, Filter, ID string
+	Start                   int
 }
+
+// maxReplyGaps bounds the total user-visible gap diagnostic: at most this
+// many distinct gaps are named individually, the rest are counted.
+const maxReplyGaps = 8
 
 // gapRecord is one failed read of this round. ops holds the operations the
 // model declared the read for; an empty set means an exploratory read that
@@ -60,7 +80,7 @@ type gapRecord struct {
 }
 
 func newRoundGuard(rec recoveredContext) *roundGuard {
-	g := &roundGuard{failures: map[string]*gapRecord{}, verified: map[string]int{}}
+	g := &roundGuard{failures: map[string]*gapRecord{}, verified: map[string]int{}, verifiedLines: map[string]map[int]int{}}
 	for _, b := range rec.Blocking {
 		g.required = append(g.required, boundedNote(b))
 	}
@@ -100,12 +120,22 @@ func splitDeclaredOps(args json.RawMessage) (json.RawMessage, []string) {
 	return out, ops
 }
 
-// verifyKey maps one read tool plus its structured target to the key under
-// which a successful result of the same target is recorded.
-func verifyKey(tool string, t readTarget) string {
+// readStart normalizes a cv_read target's start: an absent or zero start
+// reads the whole file, which is exactly the range from line 1, so both
+// forms are one target. Negative starts are rejected by the reader.
+func normalizedReadStart(start int) int {
+	if start < 1 {
+		return 1
+	}
+	return start
+}
+
+// targetKey maps one read tool plus its structured, normalized target to
+// the canonical key under which its failures and successes are recorded.
+func targetKey(tool string, t readTarget) string {
 	switch tool {
 	case "cv_read":
-		return "path\x00" + t.Path
+		return "path\x00" + t.Path + "\x00" + strconv.Itoa(normalizedReadStart(t.Start))
 	case "cv_search":
 		return "query\x00" + t.Query
 	case "cv_files":
@@ -116,35 +146,59 @@ func verifyKey(tool string, t readTarget) string {
 }
 
 // resolved reports whether a later same-target success resolved this gap.
-// The declared target of a cv_search is the search itself, so only a
-// successful identical retry resolves it; no substitute query or unrelated
-// success is treated as proof.
-func (f *gapRecord) resolved(verified map[string]int) bool {
-	return verified[verifyKey(f.tool, f.target)] > f.seq
+// The declared target of a cv_search, cv_files or cv_material is the read
+// itself, so only a successful identical retry resolves it; no substitute
+// query, filter or unrelated success is treated as proof. A cv_read gap is
+// additionally resolved by proof that reaches the particular requested
+// location: matched output lines of the same path at or after the read's
+// normalized start. A match before the start is a false positive — the
+// failed read asked for different lines.
+func (f *gapRecord) resolved(g *roundGuard) bool {
+	if g.verified[targetKey(f.tool, f.target)] > f.seq {
+		return true
+	}
+	if f.tool != "cv_read" {
+		return false
+	}
+	start := normalizedReadStart(f.target.Start)
+	for line, seq := range g.verifiedLines[f.target.Path] {
+		if line >= start && seq > f.seq {
+			return true
+		}
+	}
+	return false
 }
 
-// searchPaths extracts the repository paths a successful cv_search actually
-// returned matched lines from ("path:line:content" per line). These are
-// same-fact verifications for cv_read targets: real matched content of that
-// path reached the model.
-func searchPaths(text string) []string {
-	var paths []string
+// searchLines extracts the path and line number of each matched line a
+// successful cv_search actually returned ("path:line:content" per line).
+// These are same-fact verifications for cv_read targets: real content of
+// that path at that line reached the model. The result is bounded.
+func searchLines(text string) []struct {
+	path string
+	line int
+} {
+	type hit = struct {
+		path string
+		line int
+	}
+	var hits []hit
 	for _, line := range strings.Split(text, "\n") {
 		parts := strings.SplitN(line, ":", 3)
 		if len(parts) != 3 {
 			continue
 		}
-		if _, err := strconv.Atoi(strings.TrimSpace(parts[1])); err != nil {
+		n, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+		if err != nil || n < 1 {
 			continue
 		}
 		if p := parts[0]; p != "" {
-			paths = append(paths, p)
+			hits = append(hits, hit{p, n})
 		}
-		if len(paths) >= 64 {
+		if len(hits) >= 64 {
 			break
 		}
 	}
-	return paths
+	return hits
 }
 
 // blocking reports whether the named operation ("draft" or "create") must
@@ -164,7 +218,7 @@ func (g *roundGuard) blocking(op string) bool {
 func (g *roundGuard) unresolved(op string) int {
 	n := 0
 	for _, f := range g.failures {
-		if f.ops[op] && !f.resolved(g.verified) {
+		if f.ops[op] && !f.resolved(g) {
 			n++
 		}
 	}
@@ -185,32 +239,47 @@ func (g *roundGuard) observeTools(h modeltools.Handler, secrets []string) modelt
 		res := next(id, name, stripped)
 		switch name {
 		case "cv_read", "cv_search", "cv_files", "cv_material":
-			key := name + "\x00" + string(stripped)
 			g.mu.Lock()
 			g.seq++
 			seq := g.seq
 			var t readTarget
 			_ = json.Unmarshal(stripped, &t)
+			key := targetKey(name, t)
 			if res.IsError {
-				declared := map[string]bool{}
-				for _, o := range ops {
-					declared[o] = true
-				}
-				g.failures[key] = &gapRecord{
-					seq:    seq,
-					tool:   name,
-					note:   g.describeFailure(name, stripped, toolResultText(res), secrets),
-					target: t,
-					ops:    declared,
+				if prev, ok := g.failures[key]; ok {
+					// Failed retries of the same target accumulate their
+					// declarations: a later attempt without the marker, with a
+					// malformed marker or with a different operation must not
+					// silently clear an existing unresolved gap.
+					for _, o := range ops {
+						prev.ops[o] = true
+					}
+					prev.seq = seq
+					prev.note = g.describeFailure(name, stripped, toolResultText(res), secrets)
+				} else {
+					declared := map[string]bool{}
+					for _, o := range ops {
+						declared[o] = true
+					}
+					g.failures[key] = &gapRecord{
+						seq:    seq,
+						tool:   name,
+						note:   g.describeFailure(name, stripped, toolResultText(res), secrets),
+						target: t,
+						ops:    declared,
+					}
 				}
 			} else {
 				delete(g.failures, key)
-				g.verified[verifyKey(name, t)] = seq
+				g.verified[key] = seq
 				if name == "cv_search" {
-					// Matched lines from these paths are real content of the
-					// same targets a failed cv_read declared.
-					for _, p := range searchPaths(toolResultText(res)) {
-						g.verified["path\x00"+p] = seq
+					// Matched path:line pairs are real content the model saw;
+					// they can prove a failed cv_read's requested location.
+					for _, h := range searchLines(toolResultText(res)) {
+						if g.verifiedLines[h.path] == nil {
+							g.verifiedLines[h.path] = map[int]int{}
+						}
+						g.verifiedLines[h.path][h.line] = seq
 					}
 				}
 			}
@@ -288,7 +357,7 @@ func (g *roundGuard) reply(op string) string {
 	for k, f := range g.failures {
 		switch {
 		case f.ops[op]:
-			if f.resolved(g.verified) {
+			if f.resolved(g) {
 				continue
 			}
 			keys = append(keys, k)
@@ -309,7 +378,17 @@ func (g *roundGuard) reply(op string) string {
 	if len(gaps) == 0 {
 		return header + "。"
 	}
+	// Bound the total user-visible diagnostic: name at most maxReplyGaps
+	// distinct gaps, count the rest. Each note keeps its own bounded cause.
+	omitted := 0
+	if len(gaps) > maxReplyGaps {
+		omitted = len(gaps) - maxReplyGaps
+		gaps = gaps[:maxReplyGaps]
+	}
 	msg := header + "：以下依据未能核实或读取（" + strings.Join(gaps, "；") + "）。已确认且可用的内容仍保留在会话中，可继续讨论；" + tail
+	if omitted > 0 {
+		msg += "另有 " + strconv.Itoa(omitted) + " 项缺口未逐条列出。"
+	}
 	if side > 0 {
 		msg += "另有 " + strconv.Itoa(side) + " 处未声明的旁支读取失败，不影响本次提交。"
 	}
