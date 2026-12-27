@@ -50,8 +50,9 @@ const (
 // topicTargetLocked returns the original Feishu conversation bound to the
 // issue in this hub's scope: same project, non-reused original binding with
 // a topic root, the hub's socket chat when set, and an allowed sender. When
-// several qualify, the conversation already hosting the progress card wins
-// so an issue keeps exactly one status card. The caller holds eng.mu.
+// several qualify, the conversation already hosting this issue's progress
+// card wins so an issue keeps exactly one status card — the slot is per
+// issue, so another issue's card never blocks or claims this one's. The caller holds eng.mu.
 func (h *feishuHub) topicTargetLocked(project, issue string) *conversation {
 	multi := h.eng.discussionEnabled("feishu")
 	var plain *conversation
@@ -72,7 +73,7 @@ func (h *feishuHub) topicTargetLocked(project, issue string) *conversation {
 				continue
 			}
 		}
-		if conv.ProgressCardID != "" {
+		if conv.progressCardIDFor(issue) != "" {
 			return conv
 		}
 		if plain == nil {

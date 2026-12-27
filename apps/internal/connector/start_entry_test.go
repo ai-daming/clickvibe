@@ -132,6 +132,12 @@ func TestStartCardFeishuLifecycle(t *testing.T) {
 	if len(desk.created) != 1 {
 		t.Fatalf("exactly one issue expected, got %+v", desk.created)
 	}
+	// The confirmed success patch re-binds the pre-issue card ref to the
+	// actually created issue (#954); waiting for it also drains the
+	// callback worker before the temp directory cleanup runs.
+	if ref := waitCardRef(t, h.eng, p.msgID, desk.created[0].ID); ref.Fact != "start" {
+		t.Fatalf("re-bound ref must keep the start fact: %+v", ref)
+	}
 	// A replayed callback (same event id and card message) never executes twice.
 	if resp := click("ev-y1", p.msgID, "ou_a", b); !wantToast(resp, "error", "仅原提出人") {
 		t.Fatalf("platform replay must be refused: %+v", resp)
@@ -352,6 +358,18 @@ func TestStartCardCreateFailureThenRetry(t *testing.T) {
 	}
 	if len(desk.created) != 1 {
 		t.Fatalf("retry must create exactly once: %+v", desk.created)
+	}
+	// Drain the async callback worker: its trailing fsRef/save writes into
+	// the store must never race the managed TempDir cleanup (t.TempDir
+	// RemoveAll saw files appear mid-delete). The busy/confirming states
+	// only cover the engine turn, not runCardAction's return; idle() now
+	// includes the card-action goroutine itself, so this proves the
+	// callback has fully finished instead of approximating it.
+	for deadline := time.Now().Add(5 * time.Second); !h.idle(); {
+		if time.Now().After(deadline) {
+			t.Fatalf("callback worker never settled: %d in flight", h.inflight.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

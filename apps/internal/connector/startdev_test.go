@@ -59,11 +59,11 @@ func TestStartDevelopmentTokenLifecycle(t *testing.T) {
 		t.Fatalf("view token: %+v %v", v, err)
 	}
 	// Foreign user can never click.
-	if _, err := e.StartDevelopment(ctx, "bob", turn.ConversationID, turn.DevRound); err == nil || !strings.Contains(err.Error(), "无权") {
+	if _, err := e.StartDevelopment(ctx, "bob", turn.ConversationID, turn.DevRound, ""); err == nil || !strings.Contains(err.Error(), "无权") {
 		t.Fatalf("foreign click must be 403, got %v", err)
 	}
 	// A forged token is expired.
-	if _, err := e.StartDevelopment(ctx, "alice", turn.ConversationID, "forged"); err == nil || !strings.Contains(err.Error(), "已过期") {
+	if _, err := e.StartDevelopment(ctx, "alice", turn.ConversationID, "forged", ""); err == nil || !strings.Contains(err.Error(), "已过期") {
 		t.Fatalf("forged token must be expired, got %v", err)
 	}
 	if len(desk.created) != 0 {
@@ -81,7 +81,7 @@ func TestStartDevelopmentTokenLifecycle(t *testing.T) {
 	if v, _ := e.Conversation("alice", turn.ConversationID); v.DevRound != "" {
 		t.Fatalf("old token must be cleared: %+v", v.DevRound)
 	}
-	if _, err := e.StartDevelopment(ctx, "alice", turn.ConversationID, turn.DevRound); err == nil || !strings.Contains(err.Error(), "已过期") {
+	if _, err := e.StartDevelopment(ctx, "alice", turn.ConversationID, turn.DevRound, ""); err == nil || !strings.Contains(err.Error(), "已过期") {
 		t.Fatalf("stale token click must be expired, got %v", err)
 	}
 	if len(desk.created) != 0 {
@@ -132,7 +132,7 @@ func TestStartDevelopmentAuthorizedCreateOnce(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			replies[i], errs[i] = e.StartDevelopment(ctx, "alice", turn.ConversationID, turn.DevRound)
+			replies[i], errs[i] = e.StartDevelopment(ctx, "alice", turn.ConversationID, turn.DevRound, "")
 		}(i)
 	}
 	wg.Wait()
@@ -179,7 +179,7 @@ func TestStartDevelopmentKeepsDuplicateGuard(t *testing.T) {
 		t.Fatalf("ready round: %+v %v", turn, err)
 	}
 	e.cfg.setModel(t, createScript(t, "修复登录超时", testDraftBody, `["d1"]`))
-	got, err := e.StartDevelopment(ctx, "alice", turn.ConversationID, turn.DevRound)
+	got, err := e.StartDevelopment(ctx, "alice", turn.ConversationID, turn.DevRound, "")
 	if err != nil {
 		t.Fatalf("click: %v", err)
 	}
@@ -207,7 +207,7 @@ func TestStartDevelopmentFailureThenRecovery(t *testing.T) {
 		t.Fatalf("ready round: %v", err)
 	}
 	e.cfg.setModel(t, createScript(t, "修复登录超时", testDraftBody, ""))
-	_, err = e.StartDevelopment(ctx, "alice", turn.ConversationID, turn.DevRound)
+	_, err = e.StartDevelopment(ctx, "alice", turn.ConversationID, turn.DevRound, "")
 	if err == nil {
 		t.Fatal("expected desk failure")
 	}
@@ -226,7 +226,7 @@ func TestStartDevelopmentFailureThenRecovery(t *testing.T) {
 	desk.mu.Lock()
 	desk.createErr = nil
 	desk.mu.Unlock()
-	got, err := e.StartDevelopment(ctx, "alice", turn.ConversationID, turn.DevRound)
+	got, err := e.StartDevelopment(ctx, "alice", turn.ConversationID, turn.DevRound, "")
 	if err != nil {
 		t.Fatalf("recovery click: %v", err)
 	}

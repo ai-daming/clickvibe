@@ -328,22 +328,34 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 		// authority; it runs a plain round on their own conversation, whose
 		// evidence comes from their own associations or explicit reference.
 	}
+	// Quote context belongs to discussion rounds only: a legacy bound
+	// route posts the sender's original words to the public desk comment,
+	// so the annotation must never travel with it there.
+	talk := text
+	if ref.Quote != "" && e.discussionEnabled("feishu") {
+		talk = ref.Quote + "\n" + text
+	}
 	if conv.IssueID != "" {
 		if !e.discussionEnabled(conv.Kind) {
 			return e.boundTurnLocked(ctx, conv, "", text, atts, nil, nil)
 		}
 		// Opted-in channel: ordinary text in a bound topic is a discussion
 		// round, never a desk comment — including when Intake is down.
-		return e.talkLocked(ctx, conv, text, atts, nil)
+		return e.talkLocked(ctx, conv, talk, atts, nil)
 	}
-	return e.talkLocked(ctx, conv, text, atts, nil)
+	return e.talkLocked(ctx, conv, talk, atts, nil)
 }
 
-// FeishuRef locates a Feishu topic for replies.
+// FeishuRef locates a Feishu topic for replies. Quote is the bounded
+// quote-annotation resolved by the connector: it is context for a
+// discussion round only — never part of the message text, so validation
+// and the legacy bound-route desk comment see the sender's original
+// words alone.
 type FeishuRef struct {
 	OpenID string // authenticated sender from Feishu
 	Chat   string
 	Root   string // root message id; empty on the very first message
+	Quote  string // bounded quote annotation; empty when no resolvable quote
 }
 
 // After binding only the original words are posted. Keep attachment

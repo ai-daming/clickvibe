@@ -25,6 +25,7 @@ import (
 type progressReq struct {
 	kind string // "post", "patch" or "delete"
 	id   string // topic root for posts, card message id for patches/deletes
+	uuid string // the dedup uuid the client put in the request body
 	body []byte
 }
 
@@ -34,6 +35,8 @@ type progressReq struct {
 type progressFeishu struct {
 	mu         sync.Mutex
 	seq        int
+	dedup      bool                        // when set, a repeated uuid returns the original message id, like the provider
+	seen       map[string]string           // uuid -> first message id, only with dedup
 	postHook   func(seq int) (int, string) // HTTP status + message id; nil = succeed
 	patchHook  func() (int, int)           // HTTP status + Feishu code; nil = succeed
 	patchDrop  bool                        // apply nothing, hijack and close the connection: a lost answer (unknown outcome)
@@ -58,16 +61,36 @@ func newProgressFeishu(t *testing.T) *progressFeishu {
 	mux.HandleFunc("POST /open-apis/im/v1/messages/", func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		root := strings.Split(strings.Trim(r.URL.Path, "/"), "/")[4]
+		var env struct {
+			UUID string `json:"uuid"`
+		}
+		_ = json.Unmarshal(raw, &env)
 		pf.mu.Lock()
 		pf.posts.Add(1)
 		pf.seq++
 		seq, hook := pf.seq, pf.postHook
 		pf.mu.Unlock()
-		pf.reqs <- progressReq{kind: "post", id: root, body: raw}
+		pf.reqs <- progressReq{kind: "post", id: root, uuid: env.UUID, body: raw}
 		status, id := http.StatusOK, fmt.Sprintf("om_prog_%d", seq)
 		if hook != nil {
 			status, id = hook(seq)
 		}
+		pf.mu.Lock()
+		if pf.dedup {
+			if pf.seen == nil {
+				pf.seen = map[string]string{}
+			}
+			if prev, ok := pf.seen[env.UUID]; ok && status == http.StatusOK {
+				// Provider dedup: the uuid is already spent, no new message is
+				// created and the original message id comes back.
+				pf.mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"code":0,"data":{"message_id":%q}}`, prev)
+				return
+			}
+			pf.seen[env.UUID] = id
+		}
+		pf.mu.Unlock()
 		if status != http.StatusOK {
 			w.WriteHeader(status)
 		}
@@ -568,7 +591,7 @@ func TestFeishuProgressUnknownOutcomeRecoversLatestAuthority(t *testing.T) {
 	}
 	unconfirmed, confirmed := false, false
 	for _, ev := range pt.desk.auditSnapshot() {
-		if ev.Audit == nil || ev.Audit.Entry != auditEntryProgressEdit || ev.Audit.RequestID != "progress-om_r1" {
+		if ev.Audit == nil || ev.Audit.Entry != auditEntryProgressEdit || ev.Audit.RequestID != "progress-om_r1/demo-1" {
 			continue
 		}
 		switch ev.Audit.Outcome {
@@ -665,7 +688,7 @@ func TestFeishuProgressUnknownThenRejectedCorrectionKeepsUncertainty(t *testing.
 	}
 	unconfirmed, failed, confirmed := false, false, false
 	for _, ev := range pt.desk.auditSnapshot() {
-		if ev.Audit == nil || ev.Audit.Entry != auditEntryProgressEdit || ev.Audit.RequestID != "progress-om_r1" {
+		if ev.Audit == nil || ev.Audit.Entry != auditEntryProgressEdit || ev.Audit.RequestID != "progress-om_r1/demo-1" {
 			continue
 		}
 		switch ev.Audit.Outcome {
@@ -1748,6 +1771,86 @@ func TestFeishuProgressTerminalCardIsGreenAndUnthrottled(t *testing.T) {
 	}
 	if md := cardMarkdown(t, card); !strings.Contains(md, "任务已完成") || strings.Contains(md, "需要你拍板") {
 		t.Fatalf("terminal card must state completion without an action ask: %q", md)
+	}
+	pt.assertNoReq()
+}
+
+// ---- #954: one started issue per progress card slot — multiple starts in
+// one multi-issue topic never patch over each other's card ----
+
+func TestFeishuProgressPerIssueCardsDoNotOverlap(t *testing.T) {
+	pf := newProgressFeishu(t)
+	pt := newProgressTest(t, "", pf)
+	pt.eng.cfg.FeishuDiscussion = true
+	c := pt.bindConv("demo", "demo-1", "oc1", "om_r1", "ou_a", false)
+	pt.eng.mu.Lock()
+	c.associateIssue("demo-2", "", time.Time{})
+	pt.eng.mu.Unlock()
+
+	// Issue one starts: its own card posts into the shared topic.
+	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "development", Pulse: "一期"}, true)
+	r1 := pt.waitReq()
+	if r1.kind != "post" || r1.id != "om_r1" {
+		t.Fatalf("issue 1 first card must post into the topic, got %s %s", r1.kind, r1.id)
+	}
+	if !strings.Contains(cardText(t, progressCardOf(t, r1)), "#demo-1 开发进展") {
+		t.Fatalf("issue 1 card must carry its own issue number")
+	}
+
+	// Issue two starts in the same topic: a second card, never a patch of
+	// issue one's card and never a silent reuse of its slot.
+	pt.emit("demo", "demo-2", protocol.ProgressSummary{Stage: "development", Pulse: "二期"}, true)
+	r2 := pt.waitReq()
+	if r2.kind != "post" {
+		t.Fatalf("issue 2 must get its own card, got %s %s", r2.kind, r2.id)
+	}
+	if !strings.Contains(cardText(t, progressCardOf(t, r2)), "#demo-2 开发进展") {
+		t.Fatalf("issue 2 card must carry its own issue number")
+	}
+	if n := pf.posts.Load(); n != 2 {
+		t.Fatalf("two started issues need two cards, posts=%d", n)
+	}
+
+	// Interleaved ticks patch strictly their own message, each carrying its
+	// own issue number — no cross-issue overwrite in either direction.
+	pt.clock.Add(time.Hour)
+	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "review", Pulse: "一审"}, false)
+	if r := pt.waitReq(); r.kind != "patch" || r.id != "om_prog_1" ||
+		strings.Contains(cardText(t, progressCardOf(t, r)), "#demo-2") {
+		t.Fatalf("issue 1 patch must stay on its own card, got %s %s", r.kind, r.id)
+	}
+	pt.emit("demo", "demo-2", protocol.ProgressSummary{Stage: "review", Pulse: "二审"}, false)
+	if r := pt.waitReq(); r.kind != "patch" || r.id != "om_prog_2" ||
+		strings.Contains(cardText(t, progressCardOf(t, r)), "#demo-1") {
+		t.Fatalf("issue 2 patch must stay on its own card, got %s %s", r.kind, r.id)
+	}
+	if n := pf.posts.Load(); n != 2 || pf.patches.Load() != 2 {
+		t.Fatalf("no third card may appear, posts=%d patches=%d", pf.posts.Load(), pf.patches.Load())
+	}
+
+	// The primary issue keeps the legacy field; the secondary issue keeps
+	// its own slot, so a restart reads both back correctly.
+	if got := pt.conv(c.ID).ProgressCardID; got != "om_prog_1" {
+		t.Fatalf("primary issue card must stay in the legacy field, got %q", got)
+	}
+	if got := pt.conv(c.ID).progressCardIDFor("demo-2"); got != "om_prog_2" {
+		t.Fatalf("secondary issue card must live in its own slot, got %q", got)
+	}
+	pt.assertNoReq()
+}
+
+// A legacy persisted binding (progress_card_id only, no per-issue map)
+// keeps working for its primary issue: the card is reused, never resent.
+func TestFeishuProgressLegacyFieldStaysAuthoritativeForPrimaryIssue(t *testing.T) {
+	pf := newProgressFeishu(t)
+	pt := newProgressTest(t, "", pf)
+	c := pt.bindConv("demo", "demo-1", "oc1", "om_r1", "ou_a", false)
+	pt.eng.mu.Lock()
+	c.ProgressCardID = "om_prog_legacy"
+	pt.eng.mu.Unlock()
+	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "review", Pulse: "续"}, false)
+	if r := pt.waitReq(); r.kind != "patch" || r.id != "om_prog_legacy" {
+		t.Fatalf("legacy card must be patched in place, got %s %s", r.kind, r.id)
 	}
 	pt.assertNoReq()
 }

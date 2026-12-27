@@ -169,7 +169,7 @@ func (c SocketConfig) deliver(routes map[string]*feishuHub, ev *larkim.P2Message
 			MessageID: id, Reason: "empty_content", Effect: "chat=" + chat + " root=" + root})
 		return nil
 	}
-	first, err := h.enqueue(fsJob{AppID: c.AppID, Project: h.cfg.Project, Chat: chat, Root: root, User: uid, Who: who, Kind: fsChatGrp, MsgID: id, Text: text, Resources: resources}, ev.EventV2Base.Header.EventID)
+	first, err := h.enqueue(fsJob{AppID: c.AppID, Project: h.cfg.Project, Chat: chat, Root: root, User: uid, Who: who, Kind: fsChatGrp, MsgID: id, ParentID: val(m.ParentId), Text: text, Resources: resources}, ev.EventV2Base.Header.EventID)
 	if err != nil {
 		h.audit(auditFact{Project: h.cfg.Project, Entry: auditEntryWebhook, Outcome: auditFailed,
 			Actor: feishuActor(uid), RequestID: ev.EventV2Base.Header.EventID,

@@ -485,7 +485,7 @@ func TestTalkRecordIdentitySurvivesPendingFollowupJournal(t *testing.T) {
 		t.Fatalf("ready round: %+v %v", turn, err)
 	}
 	e.cfg.setModel(t, createScript(t, "修复登录超时", testDraftBody, ""))
-	first, err := e.StartDevelopment(ctx, "alice", turn.ConversationID, turn.DevRound)
+	first, err := e.StartDevelopment(ctx, "alice", turn.ConversationID, turn.DevRound, "")
 	if err != nil || first.Item == nil {
 		t.Fatalf("first binding: %+v %v", first, err)
 	}

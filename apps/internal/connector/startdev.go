@@ -15,7 +15,7 @@ import (
 // existing create chain, so a repeat click, a replayed callback or an
 // uncertain write never creates a second issue — it waits, returns the bound
 // issue, or resumes the journalled operation.
-func (e *Engine) StartDevelopment(ctx context.Context, user, id, round string) (Turn, error) {
+func (e *Engine) StartDevelopment(ctx context.Context, user, id, round, card string) (Turn, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	c := e.st.st.Convs[id]
@@ -41,6 +41,13 @@ func (e *Engine) StartDevelopment(ctx context.Context, user, id, round string) (
 		_ = e.saveLocked()
 		return Turn{}, err
 	}
+	// The card the user clicked travels on this one verified start request:
+	// it is recorded only after the round token was checked, under the
+	// engine lock, by the single StartDevelopment that owns this round. No
+	// shared staging writable by an unauthenticated callback selection, so
+	// a concurrent click on another card can never redirect the claim
+	// (#954). It is consumed at bind time (createGuarded) and cleared on
+	// every outcome below.
 	if c.busy {
 		e.recordRefusalLocked(c, "start", c.Confirmable, round, "busy", busy)
 		_ = e.saveLocked()
@@ -55,6 +62,7 @@ func (e *Engine) StartDevelopment(ctx context.Context, user, id, round string) (
 	c.busy = true
 	defer func() { close(c.confirming); c.confirming = nil; c.busy = false }()
 	version := c.Confirmable
+	c.progressStartPend = card
 	seq := e.enqueueDecisionFactLocked(c, "start:"+round+":authorized", protocol.IntakeDecision{
 		Action: "start", Actor: user, DraftVersion: version, RequestID: round, Outcome: "authorized",
 	}, time.Time{})
@@ -72,6 +80,19 @@ func (e *Engine) StartDevelopment(ctx context.Context, user, id, round string) (
 		q := dialog.Request{Start: true, Trigger: dialog.Trigger{Kind: dialog.TriggerStart}, ArchiveSeq: seq}
 		q.Messages = c.Messages[max(0, len(c.Messages)-21):]
 		turn, err = e.roundLocked(ctx, c, q, 0)
+	}
+	// #954: the create path (createGuarded) already claimed the created
+	// issue's progress slot for the clicked card inside the same critical
+	// section that bound the issue — before the binding ever became visible
+	// to a racing Server.started / snapshot onProgress. What remains here is
+	// the reuse path (a duplicate round that adopts an existing issue never
+	// runs createGuarded) and the unconditional clear of any unconsumed
+	// staging, so a later non-start create can never inherit a stale card.
+	// A slot that is already reserved is left untouched.
+	pend := c.progressStartPend
+	c.progressStartPend = ""
+	if turn.Item != nil {
+		e.claimStartProgressLocked(c, turn.Item.Issue.ID, pend)
 	}
 	if err != nil {
 		e.recordRefusalLocked(c, "start", version, round, "failed", err)

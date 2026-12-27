@@ -229,7 +229,7 @@ func TestOutboundAttemptPreservedBeforeWriteAndClosedAfterResponse(t *testing.T)
 	foundAttempt := false
 	for _, ev := range pt.desk.auditSnapshot() {
 		if ev.Audit != nil && ev.Audit.Entry == auditEntryProgressEdit &&
-			ev.Audit.Outcome == auditAttemptOutcome && ev.Audit.RequestID == "progress-om_r1" &&
+			ev.Audit.Outcome == auditAttemptOutcome && ev.Audit.RequestID == fsProgressSendKey("om_r1", "demo-1") &&
 			ev.Audit.Version != "" && ev.Project == "demo" && ev.Issue == "demo-1" {
 			foundAttempt = true
 		}
@@ -245,7 +245,7 @@ func TestOutboundAttemptPreservedBeforeWriteAndClosedAfterResponse(t *testing.T)
 	foundOutcome := false
 	for _, ev := range pt.desk.auditSnapshot() {
 		if ev.Audit != nil && ev.Audit.Entry == auditEntryProgressEdit &&
-			ev.Audit.Outcome == auditConfirmed && ev.Audit.RequestID == "progress-om_r1" {
+			ev.Audit.Outcome == auditConfirmed && ev.Audit.RequestID == fsProgressSendKey("om_r1", "demo-1") {
 			foundOutcome = true
 		}
 	}
@@ -284,8 +284,8 @@ func TestInterruptedProgressAttemptKeepsUnknownAndResolvesWithoutResend(t *testi
 	}
 	pt1.eng.mu.Unlock()
 	base := auditFact{Project: "demo", Issue: "demo-1", Entry: auditEntryProgressSend,
-		RequestID: "progress-om_r1", Version: "v1", Outcome: auditSent, Effect: "stage=requirements"}
-	meta := auditAttemptMeta{Kind: "progress_send", ConvID: c.ID, Target: "om_r1", RequestID: "progress-om_r1"}
+		RequestID: fsProgressSendKey("om_r1", "demo-1"), Version: "v1", Outcome: auditSent, Effect: "stage=requirements"}
+	meta := auditAttemptMeta{Kind: "progress_send", ConvID: c.ID, Target: "om_r1", RequestID: fsProgressSendKey("om_r1", "demo-1")}
 	pt1.hub.beginAttempt(meta, base)
 	// Simulate the process dying with the attempt open and sentinel persisted.
 	if st := pt1.eng.auditLedger.status(); st.OpenAttempts != 1 {
@@ -316,7 +316,7 @@ func TestInterruptedProgressAttemptKeepsUnknownAndResolvesWithoutResend(t *testi
 	foundUnknown := false
 	for _, ev := range desk2.auditSnapshot() {
 		if ev.Audit != nil && ev.Audit.Entry == auditEntryProgressSend &&
-			ev.Audit.Outcome == auditUnconfirmed && ev.Audit.RequestID == "progress-om_r1" &&
+			ev.Audit.Outcome == auditUnconfirmed && ev.Audit.RequestID == fsProgressSendKey("om_r1", "demo-1") &&
 			strings.Contains(ev.Audit.Reason, "重启恢复") && ev.Audit.MessageID == "" {
 			foundUnknown = true
 		}
@@ -479,9 +479,9 @@ func TestUnpreservedAttemptEventSurvivesRestartAndReconciles(t *testing.T) {
 	}
 	eng1.mu.Unlock()
 	base := auditFact{Project: "demo", Issue: "demo-1", Entry: auditEntryProgressSend,
-		RequestID: "progress-om_r1", Version: "v1", Outcome: auditSent, Effect: "stage=requirements"}
+		RequestID: fsProgressSendKey("om_r1", "demo-1"), Version: "v1", Outcome: auditSent, Effect: "stage=requirements"}
 	att := hub1.beginAttempt(auditAttemptMeta{Kind: "progress_send", ConvID: c.ID, Target: "om_r1",
-		RequestID: "progress-om_r1"}, base)
+		RequestID: fsProgressSendKey("om_r1", "demo-1")}, base)
 	// The test interrupts before finishAttempt: only beginAttempt ran.
 	_ = att
 	st := eng1.auditLedger.status()
@@ -500,7 +500,7 @@ func TestUnpreservedAttemptEventSurvivesRestartAndReconciles(t *testing.T) {
 	}
 	hasAttempt, hasUnknown := false, false
 	for _, ev := range desk2.auditSnapshot() {
-		if ev.Audit == nil || ev.Audit.RequestID != "progress-om_r1" {
+		if ev.Audit == nil || ev.Audit.RequestID != fsProgressSendKey("om_r1", "demo-1") {
 			continue
 		}
 		switch {

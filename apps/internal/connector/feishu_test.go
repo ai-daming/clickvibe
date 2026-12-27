@@ -592,7 +592,7 @@ func newFeishuTest(t *testing.T, modelJSON string, mutate func(*mockDesk)) *feis
 		AppSecret:         ft.feishu.secret,
 		VerificationToken: "vtok-1",
 		Project:           "demo",
-		AllowedUsers:      []string{"ou_a", "ou_b", "ou_app"},
+		AllowedUsers:      []string{"ou_a", "ou_b", "ou_app", "ou_c", "ou_aaaa1234", "ou_bbbb5678"},
 		Approvers:         []string{"ou_app"},
 	}
 	// Build the engine and hub directly: the webhook under test must share
@@ -638,6 +638,7 @@ func fsMsgBody(evtID, msgID, rootID, chatID, chatType, senderType, senderIDJSON,
 
 const fsOIDA = `{"open_id":"ou_a"}`
 const fsOIDB = `{"open_id":"ou_b"}`
+const fsOIDC = `{"open_id":"ou_c"}`
 const fsOIDApp = `{"open_id":"ou_app"}`
 
 // ---- challenge and token rejection ----
