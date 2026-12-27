@@ -32,7 +32,7 @@
 | [Windows](install.zh-CN.md#windows) | Windows 11 x64、普通用户登录桌面、本地 NTFS。确认 `Get-Command wxc-exec.exe` 能找到 MXC x64 程序。若 CLI 批处理入口无法保真传参，改用原生程序。只通过 SSH 登录时，不把桌面运行记为已验收 |
 
 4. **生成或复用配置。** 按[项目配置](install.zh-CN.md#配置本地项目)在新目录中复制所需示例，使用绝对路径和 UTF-8 无 BOM 的 JSON。已存在的配置只改用户要求的字段，修改前保留可回退副本。重新执行时先核实路径和项目身份，避免重复初始化。
-   - [Server](../apps/examples/server.json) 独占项目写入。确认仓库、目标分支、Git 身份、检查命令及审批策略。样例保留 `manual: true`。`data_dir` 放在项目之外。
+   - [Server](../apps/examples/server.json) 独占项目写入。确认仓库、目标分支、Git 身份、检查命令及审批策略。样例保留 `manual: false`。用户要求每次合入都由人批准时，设为 `manual: true`。`data_dir` 放在项目之外。
    - [Runner](../apps/examples/runner.json) 使用独立的本机 `runtime`、可辨认的 `name` 和正确的 `server`。保留三个角色的完整模型参数。使用 [Pi 示例](../apps/examples/runner-pi.json)时核对实际授权的供应商和模型。
    - [Intake](../apps/examples/intake.json) 的监听地址与 Server 的 `intake.url` 对应，`server` 指回 Server。未启用时省略配置块、进程和令牌。
 5. **连接并启动。** 单机使用回环地址。跨机按[远端 Runner](install.zh-CN.md#跨机部署)设置已有 HTTPS 入口或获准的 SSH 隧道，先从 Runner 端验证转发后的 `/healthz`。只给 Runner 提供执行令牌，仓库仍由 Server 管理。按[启动步骤](install.zh-CN.md#启动)启动本机所需进程，记录运行目录和停止方式。Backup 只在离线操作时运行。
@@ -45,7 +45,7 @@
 
 - **本机服务**。按实际配置请求 `/healthz`。默认 Server 为 `http://127.0.0.1:8787/healthz`，Intake 为 `http://127.0.0.1:8788/healthz`，预期返回 `ok`。确认控制台能登录，项目和目标分支正确。
 - **执行节点**。通过「运行态」或获准的 `GET /api/status` 核对 `runners` 中目标节点的 `name`、`online`、`version` 和 `capacity`。跨机时同时核对实际访问地址。心跳通过只能证明已连接。
-- **真实交付**。只有授权包含模型消耗和样例写入时才执行[首单验证](install.zh-CN.md#验证第一张工单)。确认领取机器、独立评审、项目检查和当前候选。需要人工确认建单或审批时，把草稿或候选交给用户。完成后在 Server 上执行 `git -C demo show main:hello.txt`，应得到 `hello`。若中断，先读取已有工单和目标分支再决定如何继续。
+- **真实交付**。只有授权包含模型消耗和样例写入时才执行[首单验证](install.zh-CN.md#验证第一张工单)。确认领取机器、独立评审、必需检查和当前候选。按示例配置，独立评审和必需检查通过后应自动合入。通过需求会话建单时，先将工单草稿交给用户确认。若启用了全项目人工批准或命中分支或路径保护规则，将当前候选交给用户批准。完成后在 Server 上执行 `git -C demo show main:hello.txt`，应得到 `hello`。若中断，先读取已有工单和目标分支再决定如何继续。
 - **遇到故障**。区分版本、连接、鉴权、隔离和项目检查问题。记录失败步骤、脱敏原因和仍可用的部分。需要回退时只停止本次启动的进程或隧道，恢复本次改过的配置，保留用户数据和既有服务。
 
 交接时按机器列出角色、版本、安装与配置位置、控制台地址、启动和停止方法。分别列出通过、失败、尚未验证的项目，以及需要用户完成的登录或批准。说明哪些进程会在关闭终端后停止。常驻 Runner 停止领单后，已启动的 Team 仍可能继续运行。
