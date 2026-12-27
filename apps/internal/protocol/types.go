@@ -231,8 +231,18 @@ type PR struct {
 	Branch string `json:"branch"`
 	Head   string `json:"head"`
 	Base   string `json:"base"` // SHA
-	Merged bool   `json:"merged"`
-	Closed bool   `json:"closed"`
+	// BaseBranch is the target branch the platform itself records for this
+	// PR — not a value derived from the project configuration. A resume
+	// verification needs the platform's own word on where the PR merged;
+	// hosts that cannot observe it leave it empty.
+	BaseBranch string `json:"baseBranch,omitempty"`
+	// MergeCommit is the commit the platform created when it merged this
+	// PR, read back from the platform's own record — distinct from both
+	// the PR head and the base. Empty while the platform has not merged
+	// the PR or does not report the commit.
+	MergeCommit string `json:"mergeCommit,omitempty"`
+	Merged      bool   `json:"merged"`
+	Closed      bool   `json:"closed"`
 
 	// CIRecheck applies only to this read. The Server derives it from the
 	// candidate's existing poll or approval, never from a remote PR.
@@ -342,13 +352,20 @@ type Job struct {
 // Handoff carries one finished delivery round's facts to the next claim.
 // It is context for independent judgment, never an authorization.
 type Handoff struct {
-	Reason   string `json:"reason,omitempty"`   // why the round returned to the Lead
-	Digest   string `json:"digest,omitempty"`   // issue version the round was reviewed against
-	Title    string `json:"title,omitempty"`    // issue title of that version
-	Body     string `json:"body,omitempty"`     // issue body of that version
-	Head     string `json:"head,omitempty"`     // delivered candidate
-	Base     string `json:"base,omitempty"`     // target baseline it was built on
+	Reason string `json:"reason,omitempty"` // why the round returned to the Lead
+	Digest string `json:"digest,omitempty"` // issue version the round was reviewed against
+	Title  string `json:"title,omitempty"`  // issue title of that version
+	Body   string `json:"body,omitempty"`   // issue body of that version
+	Head   string `json:"head,omitempty"`   // delivered candidate
+	Base   string `json:"base,omitempty"`   // target baseline it was built on
+	// PR is the hosted pull-request reference the round published — the
+	// retained receipt of the original PR. A resume that finds the prior
+	// PR already merged reads back this exact number, so a later PR opened
+	// or moved onto the same branch can never stand in for the reviewed
+	// round (#992). Legacy handoffs recorded before the field existed read
+	// as empty and bind through the issue's audited publish history only.
 	Merged   bool   `json:"merged,omitempty"`   // whether that candidate was already merged
+	PR       string `json:"pr,omitempty"`       // hosted PR reference the round published
 	Decision string `json:"decision,omitempty"` // independent review decision
 	Message  string `json:"message,omitempty"`  // reviewer conclusion
 	Evidence string `json:"evidence,omitempty"` // verified facts of the round
@@ -766,6 +783,17 @@ type Host interface {
 	RecordReview(ctx context.Context, pr PR, review Review) error
 	Merge(ctx context.Context, pr PR) error // verify exact head/base and hosted checks
 	Close(ctx context.Context, id string) error
+}
+
+// PRReader reads one specific pull request back by its platform number.
+// A resume verification of an externally merged PR must read the exact
+// recorded PR — the ordinary Lookup is keyed by issue and branch, so a
+// replacement PR with the same head would be indistinguishable from the
+// original. Absent follows Lookup: an empty PR when the number names no
+// readable PR of this issue. Hosts without the capability do not
+// implement it (#992).
+type PRReader interface {
+	ReadPR(ctx context.Context, issueID, id string) (PR, error)
 }
 
 // PreflightError marks a Create failure that happened before any remote

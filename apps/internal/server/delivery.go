@@ -1119,7 +1119,7 @@ func keepRound(d *decision, reason string) {
 	// evidence of a re-verification is never presented as the reviewed
 	// round's own facts.
 	h := &p.Handoff{Reason: reason, Digest: x.Review.Digest, Title: x.IssueTitle, Body: x.IssueBody,
-		Head: x.Review.Head, Base: x.Review.Base, Merged: x.PR.Merged,
+		Head: x.Review.Head, Base: x.Review.Base, PR: x.PR.ID, Merged: x.PR.Merged,
 		Decision: x.Review.Decision, Message: x.Review.Message, Evidence: x.Evidence, Summary: x.Summary}
 	if x.Queue != nil {
 		h.Queue = x.Queue.derivation()
