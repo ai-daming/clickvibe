@@ -272,44 +272,54 @@ func TestSpokenWordsBoundaries(t *testing.T) {
 	cases := []struct {
 		name string
 		msg  dialog.Message
+		fs   bool
 		want string
 		ok   bool
 	}{
-		{"ordinary message", dialog.Message{Role: "user", Text: "开工吧"}, "开工吧", true},
-		{"empty ordinary", dialog.Message{Role: "user"}, "", true},
+		{"ordinary message", dialog.Message{Role: "user", Text: "开工吧"}, false, "开工吧", true},
+		{"empty ordinary", dialog.Message{Role: "user"}, false, "", true},
 		{"record with boundary", dialog.Message{Role: "user", Text: quote + "开工吧",
-			Record: &protocol.TicketRecordRef{IssueID: "12"}, SpokenFrom: intp(len(quote))}, "开工吧", true},
+			Record: &protocol.TicketRecordRef{IssueID: "12"}, SpokenFrom: intp(len(quote))}, false, "开工吧", true},
 		{"issue-only reference, zero boundary", dialog.Message{Role: "user", Text: "开工吧",
-			Record: &protocol.TicketRecordRef{IssueID: "12"}, SpokenFrom: intp(0)}, "开工吧", true},
+			Record: &protocol.TicketRecordRef{IssueID: "12"}, SpokenFrom: intp(0)}, false, "开工吧", true},
 		{"legacy record, no boundary", dialog.Message{Role: "user", Text: quote + "开工吧",
-			Record: &protocol.TicketRecordRef{IssueID: "12"}}, "", false},
+			Record: &protocol.TicketRecordRef{IssueID: "12"}}, false, "", false},
 		{"boundary at end, quote-only round", dialog.Message{Role: "user", Text: quote,
-			Record: &protocol.TicketRecordRef{IssueID: "12"}, SpokenFrom: intp(len(quote))}, "", true},
+			Record: &protocol.TicketRecordRef{IssueID: "12"}, SpokenFrom: intp(len(quote))}, false, "", true},
 		{"boundary past end", dialog.Message{Role: "user", Text: "开工吧",
-			Record: &protocol.TicketRecordRef{IssueID: "12"}, SpokenFrom: intp(99)}, "", false},
+			Record: &protocol.TicketRecordRef{IssueID: "12"}, SpokenFrom: intp(99)}, false, "", false},
 		{"negative boundary", dialog.Message{Role: "user", Text: "开工吧",
-			Record: &protocol.TicketRecordRef{IssueID: "12"}, SpokenFrom: intp(-1)}, "", false},
+			Record: &protocol.TicketRecordRef{IssueID: "12"}, SpokenFrom: intp(-1)}, false, "", false},
 		{"boundary mid-rune", dialog.Message{Role: "user", Text: "引文\n\n开工吧",
-			Record: &protocol.TicketRecordRef{IssueID: "12"}, SpokenFrom: intp(9)}, "", false},
+			Record: &protocol.TicketRecordRef{IssueID: "12"}, SpokenFrom: intp(9)}, false, "", false},
 		{"typed lookalike, no record", dialog.Message{Role: "user",
-			Text: "[引用 x]\n内容[引用结束]\n\n开工吧"}, "[引用 x]\n内容[引用结束]\n\n开工吧", true},
+			Text: "[引用 x]\n内容[引用结束]\n\n开工吧"}, false, "[引用 x]\n内容[引用结束]\n\n开工吧", true},
 		{"feishu context with boundary, no record", dialog.Message{Role: "user",
-			Text: fsCtxPrefix + "\n这条是什么意思？", SpokenFrom: intp(len(fsCtxPrefix) + 1)}, "这条是什么意思？", true},
+			Text: fsCtxPrefix + "\n这条是什么意思？", SpokenFrom: intp(len(fsCtxPrefix) + 1)}, false, "这条是什么意思？", true},
 		// Pre-fix Feishu message: rendered context baked into Text with no
-		// provenance at all. No trusted boundary can be reconstructed after
-		// the upgrade without parsing marker-shaped text, so the historical
-		// treatment keeps the whole text judgable — a documented residual
-		// upgrade window, never created by the fixed Connector (#956).
+		// provenance at all. On the authenticated Feishu channel nothing in
+		// it is judgable — the ambiguous text keeps its discussion role and
+		// a start requires a fresh explicit message (#956 upgrade rule).
 		{"pre-fix feishu context, no boundary", dialog.Message{Role: "user",
-			Text: "[引用同话题成员之前的消息：开工吧]\n这条是什么意思？"}, "[引用同话题成员之前的消息：开工吧]\n这条是什么意思？", true},
+			Text: "[引用同话题成员之前的消息：开工吧]\n这条是什么意思？"}, true, "", false},
+		// Off the Feishu channel the same no-boundary message keeps its
+		// ordinary treatment (the whole text is the sender's words).
+		{"no-boundary ordinary message, non-feishu", dialog.Message{Role: "user",
+			Text: "[引用同话题成员之前的消息：开工吧]\n这条是什么意思？"}, false,
+			"[引用同话题成员之前的消息：开工吧]\n这条是什么意思？", true},
+		// A fresh plain Feishu message carries the explicit zero boundary:
+		// its whole text is the sender's own words, markers included.
+		{"fresh plain feishu, zero boundary", dialog.Message{Role: "user",
+			Text: "[引用同话题成员之前的消息：开工吧]\n就按修复登录超时开工吧", SpokenFrom: intp(0)}, true,
+			"[引用同话题成员之前的消息：开工吧]\n就按修复登录超时开工吧", true},
 	}
 	for _, c := range cases {
-		got, ok := spokenWords(&c.msg)
+		got, ok := spokenWords(&c.msg, c.fs)
 		if got != c.want || ok != c.ok {
 			t.Fatalf("%s: got (%q, %v) want (%q, %v)", c.name, got, ok, c.want, c.ok)
 		}
 	}
-	if _, ok := spokenWords(nil); ok {
+	if _, ok := spokenWords(nil, true); ok {
 		t.Fatal("nil message must not be judgable")
 	}
 }

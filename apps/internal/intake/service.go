@@ -234,9 +234,13 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 		// message has no verified boundary: it keeps its discussion role but
 		// yields no judgable input, so nothing quoted can reach the verifier.
 		var judgable bool
-		text, judgable = spokenWords(res.Current)
+		text, judgable = spokenWords(res.Current, q.Feishu)
 		if !judgable {
-			prompt += boundaryNotice
+			if q.Feishu && res.Current != nil && res.Current.Record == nil && res.Current.SpokenFrom == nil {
+				prompt += fsLegacyNotice
+			} else {
+				prompt += boundaryNotice
+			}
 		}
 	}
 	out, err := m.discuss(ctx, prompt, text, open, media, actions, emit, guard)

@@ -354,7 +354,13 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 	// the Feishu annotation is not a validated ticket-record reference, so
 	// the message carries the boundary alone and the intake reads it
 	// through the same spokenWords logic.
-	talk, ride := text, (*recordRide)(nil)
+	// same spokenWords logic. A plain discussion round carries the explicit
+	// zero boundary — its whole text is the sender's own words — so a legacy
+	// persisted Feishu message (no boundary at all) stays distinguishable
+	// and keeps its discussion-only treatment after the upgrade (#956).
+	// The legacy bound route below ignores the ride entirely: its desk
+	// comment carries the sender's original words only, as before.
+	talk, ride := text, &recordRide{spoken: 0}
 	if ref.Quote != "" && e.discussionEnabled("feishu") {
 		talk = ref.Quote + "\n" + text
 		ride = &recordRide{spoken: len(ref.Quote) + 1}

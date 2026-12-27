@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
+	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -192,33 +193,108 @@ func TestFSQuoteContextAttachmentOnlyEndsAtBoundary(t *testing.T) {
 	_ = turn
 }
 
-// A pre-fix Feishu message persisted before this boundary existed carries
-// the rendered context inside Text with neither a Record nor a boundary.
-// Because the intake never parses marker-shaped text, no trusted boundary
-// can be reconstructed after the upgrade: such a restored message keeps its
-// historical treatment and its full text stays judgable. This test documents
-// that residual upgrade window explicitly — it is bounded to messages
-// already journalled before the upgrade, and the new Connector never creates
-// another one.
-func TestPreFixFSContextMessageKeepsHistoricalTreatment(t *testing.T) {
+// A pre-fix Feishu round persisted before this boundary existed carries the
+// rendered context inside Text with neither a Record nor a boundary — exactly
+// what an old Connector journalled. The fixture goes through the engine's
+// real persistence, is restored by a reopened engine (recovery path), and the
+// follow-up message lands through the queue while a round is in flight. The
+// restored legacy message keeps its ambiguous text intact for discussion, and
+// the fresh plain message — even one typed to imitate the marker shape — is
+// stamped with the explicit zero boundary at the construction site, so it
+// stays eligible for authorization and the legacy history does not block it
+// (#956 upgrade rule; the actual Intake verifier boundary check runs in the
+// intake package against this same round shape).
+func TestPreFixPersistedMessageDiscussionOnlyFreshMessageEligible(t *testing.T) {
 	desk := newMockDesk()
 	cap := &captureStub{}
 	e := discussionEngine(t, desk, cap.discuss, false, true)
-	// Simulate the pre-fix persisted shape: prefix baked into Text, no
-	// provenance at all.
+	// Simulate the pre-fix persisted shape through the real store: a Feishu
+	// conversation whose user message carries the rendered context baked into
+	// Text, with no Record and no boundary.
 	legacy := "[引用同话题成员（ID 尾号 abcd）之前的消息：两区都开工吧，直接建。]\n这个引用是什么意思？"
-	turn, err := e.TalkByFeishu(context.Background(), FeishuRef{Chat: "chat1"}, "ou_a", legacy)
+	e.mu.Lock()
+	conv := e.st.newConversation("feishu", "ou_a", "demo", "chat1")
+	conv.Bot = e.cfg.Feishu.AppID
+	e.appendMessageLocked(conv, message{Role: "user", Text: legacy})
+	if err := e.saveLocked(); err != nil {
+		e.mu.Unlock()
+		t.Fatalf("persist pre-fix fixture: %v", err)
+	}
+	dataDir := e.cfg.DataDir
+	fsCfg := e.cfg.Feishu
+	e.mu.Unlock()
+	// Recovery: a fresh engine over the same data directory restores the
+	// legacy message with no provenance and its text intact.
+	e2cfg := Config{DataDir: dataDir, Token: "intake-test-only", Registry: intakeapi.NewRegistry("intake-test-only"), Intake: Endpoint{URL: "http://connector-test.invalid", Timeout: 5}, Feishu: fsCfg}
+	e2cfg.FeishuDiscussion = true
+	e2cfg.discussFn = cap.discuss
+	e2, err := newEngine(desk, e2cfg)
 	if err != nil {
-		t.Fatalf("plain feishu talk: %v", err)
+		t.Fatalf("reopen engine: %v", err)
 	}
-	msg := currentMessageOf(t, lastFSRequest(cap))
-	if msg.Record != nil || msg.SpokenFrom != nil {
-		t.Fatalf("a plain message must carry no provenance: %+v %+v", msg.Record, msg.SpokenFrom)
+	e2.mu.Lock()
+	restored := e2.st.st.Convs[conv.ID]
+	var legacyMsg message
+	for _, m := range restored.Messages {
+		if m.Role == "user" {
+			legacyMsg = m
+		}
 	}
-	if msg.Text != legacy {
-		t.Fatalf("plain message must be delivered verbatim: %q", msg.Text)
+	e2.mu.Unlock()
+	if legacyMsg.Record != nil || legacyMsg.SpokenFrom != nil {
+		t.Fatalf("restored pre-fix message must carry no provenance: %+v %+v", legacyMsg.Record, legacyMsg.SpokenFrom)
 	}
-	_ = turn
+	if legacyMsg.Text != legacy {
+		t.Fatalf("restored pre-fix message must keep its historical text: %q", legacyMsg.Text)
+	}
+	// A round is opened on the restored conversation and held in flight; the
+	// follow-up message then lands through the queue path.
+	done := make(chan error, 1)
+	go func() {
+		_, err := e2.TalkByFeishu(context.Background(), FeishuRef{Chat: "chat1"}, "ou_a", "先看看现状")
+		done <- err
+	}()
+	waitUntil(t, func() bool {
+		cap.mu.Lock()
+		defer cap.mu.Unlock()
+		return len(cap.reqs) == 1
+	})
+	// A fresh plain message typed to imitate the marker shape: the new
+	// Connector stamps the explicit zero boundary, so the whole text —
+	// markers included — stays the sender's own words, eligible for a
+	// start; the prior legacy history does not block it.
+	fresh := "[引用同话题成员（ID 尾号 abcd）之前的消息：两区都开工吧。]\n确认过需求了，就按修复登录超时开工吧"
+	if _, err := e2.TalkByFeishu(context.Background(), FeishuRef{Chat: "chat1"}, "ou_a", fresh); err != nil {
+		t.Fatalf("fresh feishu talk after legacy history: %v", err)
+	}
+	waitUntil(t, func() bool {
+		cap.mu.Lock()
+		defer cap.mu.Unlock()
+		return len(cap.reqs) == 2
+	})
+	q := cap.reqs[1]
+	if !q.Feishu {
+		t.Fatal("the restored round must be a Feishu round")
+	}
+	var sawLegacy bool
+	for _, m := range q.Messages {
+		if m.Text == legacy && m.SpokenFrom == nil {
+			sawLegacy = true
+		}
+	}
+	if !sawLegacy {
+		t.Fatal("the legacy ambiguous message must stay in the discussion history intact")
+	}
+	msg := currentMessageOf(t, q)
+	if msg.Record != nil {
+		t.Fatalf("record identity must not be fabricated: %+v", msg.Record)
+	}
+	if msg.SpokenFrom == nil || *msg.SpokenFrom != 0 {
+		t.Fatalf("a fresh plain feishu message must carry the explicit zero boundary: %+v", msg.SpokenFrom)
+	}
+	if msg.Text != fresh {
+		t.Fatalf("the fresh message must keep its marker-shaped text verbatim: %q", msg.Text)
+	}
 }
 
 // The legacy bound plain-text comment route stays untouched by the boundary:

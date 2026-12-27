@@ -42,11 +42,17 @@ type Message struct {
 	// derived from the text's shape, so downstream authorization never parses
 	// display markers. A boundary without a Record is the Connector-
 	// rendered Feishu quote context (#956), which carries no ticket-record
-	// identity. Nil means no verified boundary — legacy persisted messages,
-	// every message without a Record, and every message without a rendered
-	// context prefix; downstream consumers must treat a Record-bearing
-	// message without a boundary conservatively (discussion context only,
-	// no authorization from its quoted content).
+	// identity. Zero means the whole text is the sender's own words — the
+	// Connector stamps it on every freshly accepted plain Feishu discussion
+	// message so it stays eligible for authorization. Nil means no verified
+	// boundary — a legacy persisted message. On a Feishu round such a
+	// message keeps its historical full text for discussion only, and
+	// nothing in it may authorize a write; a fresh explicit message
+	// re-establishes the boundary. Off the Feishu channel nil is the
+	// ordinary shape: the whole text is the sender's words. Downstream
+	// consumers must treat a Record-bearing message without a boundary
+	// conservatively (discussion context only, no authorization from its
+	// quoted content).
 	SpokenFrom *int `json:"spoken_from,omitempty"`
 }
 
