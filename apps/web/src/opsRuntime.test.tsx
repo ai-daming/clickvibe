@@ -133,7 +133,9 @@ function clone<T>(v: T): T {
 
 function stubStatus(status: unknown = makeStatus()) {
   const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
-    expect(path).toBe('/api/status')
+    // Issue #982: the Runner 与 Team page opts into project_tasks; other
+    // pages keep the plain endpoint byte-for-byte.
+    expect(path === '/api/status' || path === '/api/status?project_tasks=1').toBe(true)
     expect(init?.cache).toBe('no-store')
     return jsonResponse(status)
   })
@@ -166,7 +168,7 @@ describe('OpsRuntime data rendering', () => {
 
     expect(screen.getByLabelText('系统总览')).toBeInTheDocument()
     expect(screen.getByTestId('runtime-meta')).toHaveTextContent('更新于')
-    expect(screen.getByTestId('runtime-meta')).toHaveTextContent('每 10 秒自动刷新')
+    expect(screen.getByTestId('runtime-meta')).toHaveTextContent('10 秒后自动刷新')
     expect(screen.getByTestId('runtime-summary')).toHaveTextContent(
       '在线 Runner 1 台 · 失联 1 台 · 运行中 1 / 2（可再领 1 单）',
     )
@@ -541,7 +543,7 @@ it('routes the system runtime tabs to their own content using one status read', 
   const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
     if (path === '/api/projects') return jsonResponse({ projects: ['foo', 'bar'], version: 'v1.0' })
     if (path === '/api/items') return jsonResponse({ items: [] })
-    if (path === '/api/status') {
+    if (path === '/api/status' || path === '/api/status?project_tasks=1') {
       expect(init?.cache).toBe('no-store')
       return jsonResponse(status)
     }
@@ -586,10 +588,42 @@ it('routes the system runtime tabs to their own content using one status read', 
   expect(screen.getByRole('button', { name: 'foo · #12 · feat: demo' })).toBeVisible()
   navigate('项目运行状态')
   expect(screen.getByLabelText('系统项目筛选')).toHaveValue('bar')
-  expect(fetchMock.mock.calls.filter(([path]) => path === '/api/status')).toHaveLength(1)
+  // One shared snapshot plus the opt-in project_tasks read issued on first
+  // entry to Runner 与 Team; further tab switches stay on that snapshot.
+  const statusCalls = fetchMock.mock.calls.filter(([path]) => path.startsWith('/api/status'))
+  expect(statusCalls).toHaveLength(2)
+  expect(statusCalls[0][0]).toBe('/api/status')
+  expect(statusCalls[1][0]).toBe('/api/status?project_tasks=1')
 })
 
 describe('OpsRuntime refresh lifecycle', () => {
+  it('counts down on project runtime and restarts only after the manual read finishes', async () => {
+    vi.useFakeTimers()
+    const fetchMock = stubStatus()
+    render(<OpsRuntime {...props} page={{ id: 'project-runtime', label: '项目运行状态' }} />)
+    const advance = async (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+    await advance(3000)
+    const meta = screen.getByTestId('runtime-meta')
+    expect(meta).toHaveTextContent('7 秒后自动刷新')
+    let finish!: (response: Response) => void
+    fetchMock.mockImplementationOnce(() => new Promise<Response>(resolve => { finish = resolve }))
+    const button = screen.getByRole('button', { name: '手动刷新运行态' })
+    fireEvent.click(button)
+    expect(button).toHaveTextContent('刷新中')
+    expect(meta).not.toHaveTextContent('秒后')
+    await advance(11000)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    finish(jsonResponse(makeStatus()))
+    await advance(0)
+    expect(meta).toHaveTextContent('10 秒后自动刷新')
+    await advance(9999)
+    expect(meta).toHaveTextContent('1 秒后自动刷新')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    await advance(1)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(meta).toHaveTextContent('10 秒后自动刷新')
+  })
+
   it('auto-refreshes every 10 seconds, supports manual refresh and stops on unmount', async () => {
     vi.useFakeTimers()
     let n = 0
@@ -1553,5 +1587,192 @@ describe('project merge queue (#846)', () => {
     expect(await screen.findByRole('heading', { name: '暂无待合并工单' })).toBeVisible()
     expect(screen.getByTestId('runtime-queue-note')).toHaveTextContent('队列中没有记录不等于已合入')
     expect(screen.getByTestId('runtime-queue-note')).toHaveTextContent('协作记录')
+  })
+})
+
+describe('Runner 与 Team project task overview (#982)', () => {
+  const runnerTeamPage = { id: 'runner-team', label: 'Runner 与 Team' } as const
+
+  // The overview cross-checks rows against the configured project set, so
+  // the fixture configures exactly the projects it reports.
+  function optInStatus(): StatusResponse {
+    const s = makeStatus()
+    s.projects = ['甲', '乙', '丙'].map((name) => ({
+      name,
+      kind: 'local',
+      base: 'main',
+      manual: false,
+      require_spec: false,
+      approval: { mode: 'auto', protected_branches: [], protected_paths: [] },
+      queue: [],
+    }))
+    return s
+  }
+
+  it('opts into project_tasks, renders per-project counts above the runner details and updates on refresh', async () => {
+    vi.useFakeTimers()
+    const paths: string[] = []
+    let call = 0
+    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path.startsWith('/api/status')) {
+        expect(init?.cache).toBe('no-store')
+        paths.push(path)
+        call++
+        const s = optInStatus() as StatusResponse & { project_tasks?: unknown }
+        if (call === 1) {
+          s.project_tasks = [
+            { project: '甲', running: 4, available: 12 },
+            { project: '乙', running: 2, available: 5 },
+            { project: '丙', running: 1, available: 0 },
+          ]
+        } else {
+          s.project_tasks = [
+            { project: '甲', running: 5, available: 11 },
+            { project: '乙', running: 2, available: 5 },
+            { project: '丙', running: 1, available: 0 },
+          ]
+        }
+        return jsonResponse(s)
+      }
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<OpsRuntime {...props} page={runnerTeamPage} />)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(paths).toEqual(['/api/status?project_tasks=1'])
+    const overview = screen.getByRole('region', { name: '项目任务概况' })
+    expect(overview).toBeInTheDocument()
+    const rows = within(overview).getAllByTestId('project-task-row')
+    expect(rows.map((r) => r.textContent)).toEqual(['甲412', '乙25', '丙10'])
+    expect(within(overview).getByTestId('project-task-total')).toHaveTextContent('7')
+    expect(within(overview).getByTestId('project-task-total')).toHaveTextContent('17')
+    // Still above the existing runner / team details.
+    expect(screen.getAllByTestId('runtime-runner').length).toBeGreaterThan(0)
+
+    // 甲 has one queued issue claimed; the next 10s poll reflects it without
+    // re-entering the page.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000)
+    })
+    expect(paths).toEqual(['/api/status?project_tasks=1', '/api/status?project_tasks=1'])
+    expect(within(overview).getAllByTestId('project-task-row')[0]).toHaveTextContent('11')
+    expect(within(overview).getByTestId('project-task-total')).toHaveTextContent('8')
+    expect(within(overview).getByTestId('project-task-total')).toHaveTextContent('16')
+  })
+
+  it('surfaces per-project availability diagnostics in the cell and the shared warning banner, then recovers', async () => {
+    const fetchMock = vi.fn(async (path: string) => {
+      if (path.startsWith('/api/status')) {
+        const s = optInStatus() as StatusResponse & { project_tasks?: unknown }
+        s.project_tasks = [
+          { project: '甲', running: 4, available: 12 },
+          { project: '乙', running: 2, available_error: '可用工单读取失败' },
+          { project: '丙', running: 1, available: 'n/a' as unknown as number },
+        ]
+        return jsonResponse(s)
+      }
+      throw new Error('unexpected fetch: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    render(<OpsRuntime {...props} page={runnerTeamPage} />)
+
+    const overview = await screen.findByRole('region', { name: '项目任务概况' })
+    expect(within(overview).getAllByTestId('project-task-row')[1]).toHaveTextContent('可用工单读取失败')
+    expect(within(overview).getAllByTestId('project-task-available-unknown')).toHaveLength(2)
+    expect(within(overview).getByTestId('project-task-total-available')).toHaveTextContent('—')
+    expect(within(overview).getByTestId('project-task-total-running')).toHaveTextContent('7')
+    // The affected projects are named by the existing runner-team warning banner.
+    const warnings = screen.getByRole('alert')
+    expect(warnings).toHaveTextContent('排队待领取工单数格式异常')
+    expect(warnings).toHaveTextContent('丙')
+
+    // Recovery: the next read shows the current value again.
+    fetchMock.mockImplementation(async (path: string) => {
+      if (path.startsWith('/api/status')) {
+        const s = optInStatus() as StatusResponse & { project_tasks?: unknown }
+        s.project_tasks = [
+          { project: '甲', running: 4, available: 12 },
+          { project: '乙', running: 2, available: 5 },
+          { project: '丙', running: 1, available: 0 },
+        ]
+        return jsonResponse(s)
+      }
+      throw new Error('unexpected fetch: ' + path)
+    })
+    fireEvent.click(screen.getByRole('button', { name: '手动刷新运行态' }))
+    await waitFor(() => {
+      expect(within(screen.getByRole('region', { name: '项目任务概况' })).getByTestId('project-task-total-available')).toHaveTextContent('17')
+    })
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('requests the opt-in overview immediately when switching to Runner 与 Team with a plain snapshot', async () => {
+    const plainStatus = makeStatus()
+    const optIn = optInStatus() as StatusResponse & { project_tasks?: unknown }
+    optIn.project_tasks = [
+      { project: '甲', running: 4, available: 12 },
+      { project: '乙', running: 2, available: 5 },
+      { project: '丙', running: 1, available: 0 },
+    ]
+    const paths: string[] = []
+    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+      expect(init?.cache).toBe('no-store')
+      paths.push(path)
+      return path === '/api/status' ? jsonResponse(plainStatus) : jsonResponse(optIn)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { rerender } = render(<OpsRuntime {...props} />)
+    await screen.findByTestId('runtime-data')
+    // Other pages keep the plain endpoint; the shared snapshot has no
+    // project_tasks yet, so the overview section reads as unknown.
+    expect(paths).toEqual(['/api/status'])
+    expect(screen.getByTestId('project-tasks-missing')).toHaveTextContent('数据未返回')
+
+    // Tab navigation reuses the shared snapshot and issues the opt-in read
+    // at once instead of waiting for the next 10s poll.
+    rerender(<OpsRuntime {...props} page={runnerTeamPage} />)
+    const overview = await screen.findByRole('region', { name: '项目任务概况' })
+    expect(paths).toEqual(['/api/status', '/api/status?project_tasks=1'])
+    expect(within(overview).getByTestId('project-task-total')).toHaveTextContent('17')
+    // Shared runner details stay visible throughout the switch.
+    expect(screen.getAllByTestId('runtime-runner').length).toBeGreaterThan(0)
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('does not issue the opt-in read while hidden and does so once on becoming visible', async () => {
+    const plainStatus = makeStatus()
+    const optIn = optInStatus() as StatusResponse & { project_tasks?: unknown }
+    optIn.project_tasks = [
+      { project: '甲', running: 4, available: 12 },
+      { project: '乙', running: 2, available: 5 },
+      { project: '丙', running: 1, available: 0 },
+    ]
+    const paths: string[] = []
+    const fetchMock = vi.fn(async (path: string) => {
+      paths.push(path)
+      return path === '/api/status' ? jsonResponse(plainStatus) : jsonResponse(optIn)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { rerender } = render(<OpsRuntime {...props} />)
+    await screen.findByTestId('runtime-data')
+    expect(paths).toEqual(['/api/status'])
+
+    // Navigating to Runner 与 Team while the document is hidden issues no
+    // extra request; the shared snapshot stays visible.
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true })
+    act(() => { document.dispatchEvent(new Event('visibilitychange')) })
+    rerender(<OpsRuntime {...props} page={runnerTeamPage} />)
+    expect(screen.getByTestId('project-tasks-missing')).toBeInTheDocument()
+    expect(paths).toEqual(['/api/status'])
+
+    // Becoming visible again issues exactly one opt-in read.
+    Object.defineProperty(document, 'hidden', { configurable: true, value: false })
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')) })
+    const overview = await screen.findByRole('region', { name: '项目任务概况' })
+    expect(paths).toEqual(['/api/status', '/api/status?project_tasks=1'])
+    expect(within(overview).getByTestId('project-task-total')).toHaveTextContent('17')
   })
 })

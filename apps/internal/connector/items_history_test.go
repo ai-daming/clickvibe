@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -247,4 +248,281 @@ func TestHistoryUnavailableLocatesProject(t *testing.T) {
 	if strings.Contains(string(raw), "opaque") {
 		t.Fatalf("no capability must not record the cursor: %s", raw)
 	}
+}
+
+// The outcome filter accepts the three existing terminal states and narrows
+// the current page to matching items; the source cursor and the partial
+// notes survive untouched (#977).
+func TestHistoryOutcomeFilter(t *testing.T) {
+	d := &historyDesk{
+		mockDesk: newMockDesk(),
+		pages: map[string]protocol.HistoryPage{
+			"": {Items: []protocol.Item{
+				{Issue: protocol.Issue{ID: "9", Title: "已交付"}, Outcome: protocol.OutcomeDelivered},
+				{Issue: protocol.Issue{ID: "10", Title: "仅关闭"}, Outcome: protocol.OutcomeClosed},
+				{Issue: protocol.Issue{ID: "11", Title: "已取消"}, Outcome: protocol.OutcomeCancelled},
+			}, NextCursor: "opaque-2", Partial: true, Reason: "来源仅覆盖前 100 条"},
+		},
+	}
+	_, c := newHistoryServer(t, d)
+	for _, tc := range []struct {
+		outcome string
+		wantID  string
+	}{
+		{"delivered", "9"},
+		{"closed", "10"},
+		{"cancelled", "11"},
+	} {
+		res, raw := c.do("GET", "/api/items/history?project=demo&outcome="+tc.outcome, "", "", "alice")
+		if res.StatusCode != 200 {
+			t.Fatalf("outcome %s: status %d body %s", tc.outcome, res.StatusCode, raw)
+		}
+		page := decodeHistory(t, raw)
+		if len(page.Items) != 1 || page.Items[0].Issue.ID != tc.wantID {
+			t.Fatalf("outcome %s: items %+v, want only %s", tc.outcome, page.Items, tc.wantID)
+		}
+		if page.NextCursor != "opaque-2" || !page.Partial {
+			t.Fatalf("outcome %s: cursor/partial lost: %+v", tc.outcome, page)
+		}
+	}
+}
+
+// Omitted, empty and blank outcome values keep the unfiltered compatibility
+// shape: every terminal state on the page is returned unchanged.
+func TestHistoryOutcomeEmptyKeepsAll(t *testing.T) {
+	d := &historyDesk{
+		mockDesk: newMockDesk(),
+		pages: map[string]protocol.HistoryPage{
+			"": {Items: []protocol.Item{
+				{Issue: protocol.Issue{ID: "9"}, Outcome: protocol.OutcomeDelivered},
+				{Issue: protocol.Issue{ID: "10"}, Outcome: protocol.OutcomeClosed},
+			}},
+		},
+	}
+	_, c := newHistoryServer(t, d)
+	for _, q := range []string{"", "&outcome=", "&outcome=%20"} {
+		res, raw := c.do("GET", "/api/items/history?project=demo"+q, "", "", "alice")
+		if res.StatusCode != 200 {
+			t.Fatalf("query %q: status %d body %s", q, res.StatusCode, raw)
+		}
+		if page := decodeHistory(t, raw); len(page.Items) != 2 {
+			t.Fatalf("query %q: items %+v, want both", q, page.Items)
+		}
+	}
+}
+
+// Any other non-empty outcome value is a redacted, locatable 400; the
+// reader is never called.
+func TestHistoryOutcomeRejectsUnknown(t *testing.T) {
+	d := &historyDesk{mockDesk: newMockDesk()}
+	_, c := newHistoryServer(t, d)
+	res, raw := c.do("GET", "/api/items/history?project=demo&outcome=merged", "", "", "alice")
+	if res.StatusCode != 400 {
+		t.Fatalf("unknown outcome: status %d body %s", res.StatusCode, raw)
+	}
+	if !strings.Contains(string(raw), "outcome") || !strings.Contains(string(raw), "history:project=demo") {
+		t.Fatalf("unknown outcome error not locatable: %s", raw)
+	}
+	if len(d.seen) != 0 {
+		t.Fatalf("reader called on invalid outcome: %v", d.seen)
+	}
+}
+
+// With an outcome filter set, a page without a visible match is not the
+// answer: the scan follows the source cursor and returns the first page
+// whose visible rows contain the requested outcome, keeping the source
+// order and the source's own continuation cursor (#977).
+func TestHistoryOutcomeScanFindsLaterPage(t *testing.T) {
+	d := &historyDesk{
+		mockDesk: newMockDesk(),
+		pages: map[string]protocol.HistoryPage{
+			"": {Items: []protocol.Item{{Issue: protocol.Issue{ID: "10"}, Outcome: protocol.OutcomeClosed}}, NextCursor: "page-2"},
+			"page-2": {Items: []protocol.Item{
+				{Issue: protocol.Issue{ID: "11"}, Outcome: protocol.OutcomeCancelled},
+				{Issue: protocol.Issue{ID: "12", Title: "找到的已交付"}, Outcome: protocol.OutcomeDelivered},
+			}, NextCursor: "page-3"},
+			"page-3": {Items: []protocol.Item{{Issue: protocol.Issue{ID: "13"}, Outcome: protocol.OutcomeDelivered}}},
+		},
+	}
+	_, c := newHistoryServer(t, d)
+	res, raw := c.do("GET", "/api/items/history?project=demo&outcome=delivered", "", "", "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("scan: status %d body %s", res.StatusCode, raw)
+	}
+	page := decodeHistory(t, raw)
+	if len(page.Items) != 1 || page.Items[0].Issue.ID != "12" || page.Items[0].Outcome != protocol.OutcomeDelivered {
+		t.Fatalf("scan items: %+v (%s)", page.Items, raw)
+	}
+	if page.NextCursor != "page-3" {
+		t.Fatalf("scan next_cursor %q, want the hit page's own cursor page-3", page.NextCursor)
+	}
+	if len(d.seen) != 2 || d.seen[0][1] != "" || d.seen[1][1] != "page-2" {
+		t.Fatalf("reader saw %v, want first page then page-2 only", d.seen)
+	}
+	if !strings.Contains(string(raw), `"items":`) || strings.Contains(string(raw), "null") {
+		t.Fatalf("scan items not an array: %s", raw)
+	}
+}
+
+// A filtered scan that reaches the end without any visible match answers an
+// empty array and no continuation cursor — never an unbounded walk.
+func TestHistoryOutcomeScanExhausts(t *testing.T) {
+	d := &historyDesk{
+		mockDesk: newMockDesk(),
+		pages: map[string]protocol.HistoryPage{
+			"":       {Items: []protocol.Item{{Issue: protocol.Issue{ID: "10"}, Outcome: protocol.OutcomeClosed}}, NextCursor: "page-2"},
+			"page-2": {Items: []protocol.Item{{Issue: protocol.Issue{ID: "11"}, Outcome: protocol.OutcomeCancelled}}},
+		},
+	}
+	_, c := newHistoryServer(t, d)
+	res, raw := c.do("GET", "/api/items/history?project=demo&outcome=delivered", "", "", "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("exhausted scan: status %d body %s", res.StatusCode, raw)
+	}
+	page := decodeHistory(t, raw)
+	if len(page.Items) != 0 || page.NextCursor != "" || page.Partial {
+		t.Fatalf("exhausted scan: %+v (%s)", page, raw)
+	}
+	if !strings.Contains(string(raw), `"items":[]`) {
+		t.Fatalf("exhausted scan items not an empty array: %s", raw)
+	}
+	if len(d.seen) != 2 || d.seen[1][1] != "page-2" {
+		t.Fatalf("reader saw %v, want both pages then stop", d.seen)
+	}
+}
+
+// A source cursor that comes back a second time cannot advance the scan:
+// the request answers an explicit error instead of spinning forever.
+func TestHistoryOutcomeScanCursorLoop(t *testing.T) {
+	d := &historyDesk{
+		mockDesk: newMockDesk(),
+		pages: map[string]protocol.HistoryPage{
+			"":     {NextCursor: "loop"},
+			"loop": {NextCursor: "loop"},
+		},
+	}
+	_, c := newHistoryServer(t, d)
+	res, raw := c.do("GET", "/api/items/history?project=demo&outcome=delivered", "", "", "alice")
+	if res.StatusCode == 200 {
+		t.Fatalf("cursor loop must not answer 200: %s", raw)
+	}
+	if !strings.Contains(string(raw), "history:project=demo") {
+		t.Fatalf("cursor loop error not locatable: %s", raw)
+	}
+	if len(d.seen) != 2 {
+		t.Fatalf("reader saw %v, want the scan to stop after two reads", d.seen)
+	}
+}
+
+// An ignored item never reads as a scan hit: the scan skips the ignored
+// row and keeps following the cursor until a visible match or exhaustion.
+func TestHistoryOutcomeScanSkipsIgnored(t *testing.T) {
+	d := &historyDesk{
+		mockDesk: newMockDesk(),
+		pages: map[string]protocol.HistoryPage{
+			"": {Items: []protocol.Item{
+				{Issue: protocol.Issue{ID: "20", Title: "已交付但被忽略", Labels: []string{"clickvibe:ignore"}}, Outcome: protocol.OutcomeDelivered},
+			}, NextCursor: "page-2"},
+			"page-2": {Items: []protocol.Item{{Issue: protocol.Issue{ID: "21", Title: "可见的已交付"}, Outcome: protocol.OutcomeDelivered}}},
+		},
+	}
+	_, c := newHistoryServer(t, d)
+	res, raw := c.do("GET", "/api/items/history?project=demo&outcome=delivered", "", "", "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("ignored scan: status %d body %s", res.StatusCode, raw)
+	}
+	page := decodeHistory(t, raw)
+	if len(page.Items) != 1 || page.Items[0].Issue.ID != "21" {
+		t.Fatalf("ignored scan items: %+v (%s)", page.Items, raw)
+	}
+	if len(d.seen) != 2 || d.seen[1][1] != "page-2" {
+		t.Fatalf("reader saw %v, want the ignored page skipped as a non-hit", d.seen)
+	}
+}
+
+// Partial coverage notes from skipped pages stay attached to the scanned
+// answer: a hit found after a partial page still reports the partial note,
+// because unverifiable rows may have held matches.
+func TestHistoryOutcomeScanKeepsPartialNote(t *testing.T) {
+	d := &historyDesk{
+		mockDesk: newMockDesk(),
+		pages: map[string]protocol.HistoryPage{
+			"":       {Items: []protocol.Item{{Issue: protocol.Issue{ID: "10"}, Outcome: protocol.OutcomeClosed}}, NextCursor: "page-2", Partial: true, Reason: "来源仅覆盖前 100 条"},
+			"page-2": {Items: []protocol.Item{{Issue: protocol.Issue{ID: "12"}, Outcome: protocol.OutcomeDelivered}}, Partial: true, Reason: "1 条决策记录不可读"},
+		},
+	}
+	_, c := newHistoryServer(t, d)
+	res, raw := c.do("GET", "/api/items/history?project=demo&outcome=delivered", "", "", "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("partial scan: status %d body %s", res.StatusCode, raw)
+	}
+	page := decodeHistory(t, raw)
+	if len(page.Items) != 1 || page.Items[0].Issue.ID != "12" {
+		t.Fatalf("partial scan items: %+v (%s)", page.Items, raw)
+	}
+	if !page.Partial || !strings.Contains(page.Reason, "来源仅覆盖前 100 条") {
+		t.Fatalf("partial note lost under scan: %+v", page)
+	}
+}
+
+// A scan that fails mid-way answers the error alone; the caller keeps its
+// loaded records client-side and can retry the same original cursor, which
+// replays the scan and continues correctly.
+func TestHistoryOutcomeScanFailureAndRetrySameCursor(t *testing.T) {
+	d := &historyDesk{
+		mockDesk: newMockDesk(),
+		pages: map[string]protocol.HistoryPage{
+			"":       {Items: []protocol.Item{{Issue: protocol.Issue{ID: "10"}, Outcome: protocol.OutcomeClosed}}, NextCursor: "page-2"},
+			"page-2": {Items: []protocol.Item{{Issue: protocol.Issue{ID: "12", Title: "重试后找到"}, Outcome: protocol.OutcomeDelivered}}},
+		},
+		failCursor: "page-2",
+		err:        context.DeadlineExceeded,
+	}
+	_, c := newHistoryServer(t, d)
+	res, raw := c.do("GET", "/api/items/history?project=demo&outcome=delivered", "", "", "alice")
+	if res.StatusCode == 200 {
+		t.Fatalf("failed scan must not answer 200: %s", raw)
+	}
+	var fail struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &fail); err != nil || !strings.Contains(fail.Error, "history:project=demo") {
+		t.Fatalf("failed scan not locatable: %s (%v)", raw, err)
+	}
+	// The client retries the same original request: the scan replays from
+	// the same cursor and now finds the match.
+	d.err = nil
+	res, raw = c.do("GET", "/api/items/history?project=demo&outcome=delivered", "", "", "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("retried scan: status %d body %s", res.StatusCode, raw)
+	}
+	page := decodeHistory(t, raw)
+	if len(page.Items) != 1 || page.Items[0].Issue.ID != "12" {
+		t.Fatalf("retried scan items: %+v (%s)", page.Items, raw)
+	}
+}
+
+// A cancelled request context stops the scan with the context's own error
+// instead of one more read.
+func TestHistoryOutcomeScanContextCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reader := &cancelScanDesk{cancel: cancel}
+	if _, err := scanHistoryOutcome(ctx, reader, "demo", "", protocol.OutcomeDelivered); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled scan: err %v, want context.Canceled", err)
+	}
+}
+
+// cancelScanDesk answers one non-matching page with a cursor, cancels the
+// test context, and records every read so the test can assert the scan
+// stops before another read.
+type cancelScanDesk struct {
+	cancel context.CancelFunc
+	reads  int
+}
+
+func (d *cancelScanDesk) History(_ context.Context, _, _ string) (protocol.HistoryPage, error) {
+	d.reads++
+	d.cancel()
+	return protocol.HistoryPage{Items: []protocol.Item{{Issue: protocol.Issue{ID: "10"}, Outcome: protocol.OutcomeClosed}}, NextCursor: "next"}, nil
 }

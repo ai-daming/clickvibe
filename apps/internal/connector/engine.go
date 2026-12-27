@@ -230,9 +230,19 @@ func (e *Engine) Talk(ctx context.Context, in TalkInput) (Turn, error) {
 	if err != nil {
 		return Turn{}, err
 	}
+	// The quote joins the user's words only for the transcript and model
+	// context; the boundary of what the user actually typed is recorded here,
+	// at the trusted construction site (#953), so authorization downstream
+	// reads the exact user input from the ride instead of parsing the
+	// rendered block — an ordinary message typed to look like a quote, or a
+	// quoted text that itself contains an end marker, never blurs it.
 	text := in.Text
-	if quote != "" {
-		text = quote + "\n\n" + in.Text
+	var ride *recordRide
+	if rec != nil {
+		if quote != "" {
+			text = quote + "\n\n" + in.Text
+		}
+		ride = &recordRide{ref: rec, spoken: len(text) - len(in.Text)}
 	}
 	e.mu.Lock()
 	conv := e.lockedConversation(in.ConversationID, in.Project, in.User, "", "")
@@ -260,7 +270,7 @@ func (e *Engine) Talk(ctx context.Context, in TalkInput) (Turn, error) {
 		e.mu.Unlock()
 		return Turn{}, failStatus(409, "talk", "会话已绑定 Issue #%s，请在工单中继续讨论开发", conv.IssueID)
 	}
-	return e.talkLocked(ctx, conv, text, in.Attachments, rec)
+	return e.talkLocked(ctx, conv, text, in.Attachments, ride)
 }
 
 // Caller holds e.mu. Membership in an Issue topic does not grant access
@@ -328,22 +338,54 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 		// authority; it runs a plain round on their own conversation, whose
 		// evidence comes from their own associations or explicit reference.
 	}
+	// Quote context belongs to discussion rounds only: a legacy bound
+	// route posts the sender's original words to the public desk comment,
+	// so the annotation must never travel with it there.
+	//
+	// The rendered Feishu context (an explicit quote annotation or the
+	// same-topic recent-message follow-up window) travels ahead of the
+	// sender's own words exactly like a Web record quote, and it gets the
+	// same trusted spoken boundary (#953, #956): the boundary is recorded
+	// here, at the Connector's single trusted construction site, so the
+	// common persistence/intake logic downstream judges only the words the
+	// user actually typed this round. Other participants' words, assistant
+	// replies and prior context in the annotation stay discussion context
+	// and can never authorize a write. No Record identity is fabricated:
+	// the Feishu annotation is not a validated ticket-record reference, so
+	// the message carries the boundary alone and the intake reads it
+	// through the same spokenWords logic.
+	// same spokenWords logic. A plain discussion round carries the explicit
+	// zero boundary — its whole text is the sender's own words — so a legacy
+	// persisted Feishu message (no boundary at all) stays distinguishable
+	// and keeps its discussion-only treatment after the upgrade (#956).
+	// The legacy bound route below ignores the ride entirely: its desk
+	// comment carries the sender's original words only, as before.
+	talk, ride := text, &recordRide{spoken: 0}
+	if ref.Quote != "" && e.discussionEnabled("feishu") {
+		talk = ref.Quote + "\n" + text
+		ride = &recordRide{spoken: len(ref.Quote) + 1}
+	}
 	if conv.IssueID != "" {
 		if !e.discussionEnabled(conv.Kind) {
 			return e.boundTurnLocked(ctx, conv, "", text, atts, nil, nil)
 		}
 		// Opted-in channel: ordinary text in a bound topic is a discussion
 		// round, never a desk comment — including when Intake is down.
-		return e.talkLocked(ctx, conv, text, atts, nil)
+		return e.talkLocked(ctx, conv, talk, atts, ride)
 	}
-	return e.talkLocked(ctx, conv, text, atts, nil)
+	return e.talkLocked(ctx, conv, talk, atts, ride)
 }
 
-// FeishuRef locates a Feishu topic for replies.
+// FeishuRef locates a Feishu topic for replies. Quote is the bounded
+// quote-annotation resolved by the connector: it is context for a
+// discussion round only — never part of the message text, so validation
+// and the legacy bound-route desk comment see the sender's original
+// words alone.
 type FeishuRef struct {
 	OpenID string // authenticated sender from Feishu
 	Chat   string
 	Root   string // root message id; empty on the very first message
+	Quote  string // bounded quote annotation; empty when no resolvable quote
 }
 
 // After binding only the original words are posted. Keep attachment
@@ -901,6 +943,8 @@ func (e *Engine) Act(ctx context.Context, a protocol.Action) error {
 			return failStatus(409, "答复", "%s", redact(err.Error(), e.secrets))
 		case errors.Is(err, protocol.ErrReplyUnknown):
 			return failStatus(503, "答复", "%s", redact(err.Error(), e.secrets))
+		case errors.Is(err, protocol.ErrBodyConflict):
+			return failStatus(409, "正文", "%s", redact(err.Error(), e.secrets))
 		}
 		return causef("操作", e.secrets, err)
 	}

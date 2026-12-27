@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
@@ -97,6 +98,11 @@ type fsJob struct {
 	Who            string // isolated engine identity feishu:<type>:<chat>:<root>:<user>
 	Kind           string // p2p or group
 	MsgID          string
+	// ParentID is the exact quoted message id (parent_id) of the incoming
+	// message when it replies to another message; empty otherwise. It is
+	// kept verbatim so later discussion turns can resolve the precise
+	// referenced fact inside the same isolated scope.
+	ParentID string `json:"parent_id,omitempty"`
 	// EventID is the raw platform webhook/socket event correlation accepted
 	// with the queue entry; restart can supplement the received audit fact.
 	EventID string `json:"event_id,omitempty"`
@@ -112,6 +118,14 @@ type feishuHub struct {
 	logf     func(string, ...any) // per-hub log sink; the global logger stays untouched for parallel tests
 	delivery sync.Mutex           // preserve the order of replies and Team events
 	mu       sync.Mutex           // serializes see-event + enqueue so a slot is never lost after marking
+
+	// inflight counts accepted events a worker has not finished yet
+	// (queued, processing, or already replied but still inside the
+	// post-send ledger writes) plus dispatched card-action callbacks
+	// until runCardAction has returned. idle() reports when it drains, so
+	// a caller can observe the real worker drain instead of the last
+	// reply the provider happened to receive.
+	inflight atomic.Int64
 
 	// Pre-issue intake progress card. intakeMu orders every card write
 	// (scheduled flush, in-round patch, terminal fold) against the others;
@@ -271,13 +285,14 @@ func (h *feishuHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		root = m.MessageID // the first message anchors the topic
 	}
 	job := fsJob{AppID: h.cfg.AppID, Project: h.cfg.Project,
-		Chat:  m.ChatID,
-		Root:  root,
-		User:  openID,
-		Who:   fsIdentity(m.ChatType, m.ChatID, root, openID),
-		Kind:  m.ChatType,
-		MsgID: m.MessageID,
-		Text:  text, Resources: resources,
+		Chat:     m.ChatID,
+		Root:     root,
+		User:     openID,
+		Who:      fsIdentity(m.ChatType, m.ChatID, root, openID),
+		Kind:     m.ChatType,
+		MsgID:    m.MessageID,
+		ParentID: strings.TrimSpace(m.ParentID),
+		Text:     text, Resources: resources,
 	}
 	first, err := h.enqueue(job, eventID)
 	if err != nil {
@@ -317,9 +332,32 @@ func (h *feishuHub) enqueue(job fsJob, eventID string) (bool, error) {
 	if err == nil && first {
 		h.auditEvent(enqEv)
 		h.eng.clearAuditInbox(enqEv.ID)
+		h.inflight.Add(1)
 		h.queue <- job
 	}
 	return first, err
+}
+
+// idle reports whether every accepted event has fully finished: nothing is
+// queued, and no worker is still inside begin/process — including the
+// post-send reference-ledger writes that happen after the last reply the
+// provider already confirmed. A restored (replay) entry counts like a
+// fresh one. It is a point-in-time observation: the dispatch loop may
+// accept a new event immediately after, so callers poll it for a quiet
+// moment and never treat one true as permanent.
+func (h *feishuHub) idle() bool {
+	return h.inflight.Load() == 0 && len(h.queue) == 0
+}
+
+// FeishuDrained reports whether the Feishu hub has fully drained: nothing
+// queued and no worker still inside begin/process — including the post-send
+// reference-ledger store saves that happen after the provider already
+// confirmed the reply. True when the Feishu channel is disabled. Like
+// idle, it is a point-in-time observation: a caller that must hold the
+// drained state (test cleanup before a data-directory removal) polls it
+// and only acts once no new events can arrive anymore.
+func (h *Handler) FeishuDrained() bool {
+	return h.feishu == nil || h.feishu.idle()
 }
 
 func (h *feishuHub) allowedUser(openID string) bool {
@@ -357,6 +395,7 @@ func (h *feishuHub) restore() {
 	h.eng.mu.Lock()
 	for _, job := range h.eng.st.st.Queue {
 		if job.Project == h.cfg.Project && job.AppID == h.cfg.AppID && h.allowedUser(job.User) && (h.cfg.socketChat == "" || h.cfg.socketChat == job.Chat) {
+			h.inflight.Add(1)
 			h.queue <- job
 			jobs = append(jobs, job)
 		}
@@ -417,6 +456,10 @@ func (h *feishuHub) loop() {
 				h.process(job)
 			}
 			done <- keyOf(job)
+			// Only after the dispatch loop accepted the completion: an
+			// idle() observed before this could miss a follow-up job the
+			// dispatch is about to start for the same topic.
+			h.inflight.Add(-1)
 		}
 	}
 	go worker(discussions)
@@ -454,6 +497,9 @@ func (h *feishuHub) loop() {
 }
 
 func (h *feishuHub) process(job fsJob) {
+	// The accepted message itself becomes quotable before the round runs,
+	// so a later turn in the same scope can reference this exact message.
+	h.recordUserRef(job)
 	ctx, cancel := context.WithTimeout(context.Background(), h.eng.cfg.timeout()+2*time.Minute)
 	defer cancel()
 	if isFeishuArchiveCommand(job.Text) {
@@ -521,6 +567,8 @@ func (h *feishuHub) process(job fsJob) {
 			break
 		}
 		h.finishAttempt(att, f)
+		// A provider-confirmed reply is quotable context for later turns.
+		h.recordReplyRef(job, id, part)
 	}
 	// Per-item download failures never silence the round: every failed
 	// attachment is named (redacted) with its stage so the user can resend
@@ -566,13 +614,11 @@ func (h *feishuHub) process(job fsJob) {
 	// the token on it is the only one the engine will still accept.
 	if err == nil && turn.Item == nil && turn.DevRound != "" {
 		root := job.Root
-		if job.Kind == fsChatP2P {
-			h.eng.mu.Lock()
-			if c := h.eng.st.st.Convs[turn.ConversationID]; c != nil {
-				root = c.Root
-			}
-			h.eng.mu.Unlock()
+		h.eng.mu.Lock()
+		if c := h.eng.st.st.Convs[turn.ConversationID]; c != nil && job.Kind == fsChatP2P {
+			root = c.Root
 		}
+		h.eng.mu.Unlock()
 		key := "feishu-" + job.MsgID + "-start"
 		card := h.startCard(root, turn.DevRound)
 		f := auditFact{Project: routeProject, Entry: auditEntryStartCard, RequestID: key,
@@ -591,6 +637,15 @@ func (h *feishuHub) process(job fsJob) {
 			h.logf("intake: feishu 开始开发卡片发送失败：%s", errMessage(sendErr, h.secrets))
 		} else {
 			h.finishAttempt(att, f)
+			// #954 shared fsRef ledger: the echoed start card joins the
+			// topic's reference scope. The card is pre-issue — its click
+			// creates the round's issue, so any existing association is
+			// only a guess: record it with no issue and the bounded fact
+			// "start" (never the round token itself). The confirmed
+			// success callback later re-binds this exact ref to the
+			// actually created issue. Best effort: a ledger failure never
+			// fails the delivered card.
+			h.recordCardFSRef(turn.ConversationID, routeProject, "", id, "start")
 		}
 	}
 	// Deliver each part separately and record the per-part fact first: a
@@ -734,7 +789,10 @@ func (h *feishuHub) handle(ctx context.Context, job fsJob) (Turn, []string, erro
 	if len(files) == 0 && len(failed) > 0 && strings.TrimSpace(job.Text) == "" {
 		return Turn{}, failed, failf("飞书附件", "全部 %d 个附件均未接收成功，消息未进入讨论；请逐件重发", len(job.Resources))
 	}
-	turn, err := h.eng.TalkByFeishu(ctx, FeishuRef{Chat: job.Chat, Root: job.Root, OpenID: job.User}, job.Who, job.Text, files...)
+	// The quote annotation travels separately from the sender's own words:
+	// the original text alone keeps its validation and legacy comment
+	// semantics; only a discussion round carries the resolved quote context.
+	turn, err := h.eng.TalkByFeishu(ctx, FeishuRef{Chat: job.Chat, Root: job.Root, OpenID: job.User, Quote: h.quoteContext(job)}, job.Who, job.Text, files...)
 	return turn, failed, err
 }
 

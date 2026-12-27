@@ -22,11 +22,12 @@ import (
 )
 
 type Config struct {
-	Name        string `json:"name,omitempty"`
-	Server      string `json:"server"`
-	Runtime     string `json:"runtime"`
-	Capacity    int    `json:"capacity"`
-	PollSeconds int    `json:"poll_seconds"`
+	Name          string `json:"name,omitempty"`
+	Server        string `json:"server"`
+	Runtime       string `json:"runtime"`
+	Capacity      int    `json:"capacity"`
+	MemoryPoolMiB int    `json:"memory_pool_mib,omitempty"`
+	PollSeconds   int    `json:"poll_seconds"`
 	// SweepAfterSeconds is the grace bound before a claim directory whose
 	// spool lock is free is reclaimed; zero keeps the safe default and a
 	// negative value is rejected at load.
@@ -72,6 +73,9 @@ func (c *Config) Validate() error {
 	}
 	if !filepath.IsAbs(c.Runtime) {
 		return errors.New("runtime must be absolute")
+	}
+	if c.MemoryPoolMiB < 0 || uint64(c.MemoryPoolMiB) >= 1<<44 {
+		return errors.New("invalid memory_pool_mib")
 	}
 	if c.Capacity < 1 {
 		c.Capacity = 1
@@ -126,6 +130,9 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 		return fmt.Errorf("runner already running: %w", err)
 	}
 	defer guard.Close()
+	if err := c.prepareTeamPool(ctx); err != nil {
+		return err
+	}
 	// The main process logs to the process default — the loggers here are
 	// explicit locals, so nothing in this package ever touches the global
 	// handler; the team process alone swaps its client's logger for the
@@ -265,7 +272,7 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 		} else if job.Claim != "" {
 			if once {
 				defer lock.Close()
-				e := Execute(ctx, c, token, job, run)
+				e := execute(ctx, c, token, job, run, c.enterTeamScope(ctx))
 				if e == nil {
 					// The one-shot run ended normally and released its
 					// spool lock: reclaim this claim at once, skipping
@@ -397,9 +404,16 @@ func Child(ctx context.Context, c Config, token string, stdin io.Reader, run Run
 	if e != nil || !os.SameFile(info, actual) {
 		return errors.New("team owner descriptor mismatch")
 	}
-	return Execute(ctx, c, token, job, run)
+	return execute(ctx, c, token, job, run, c.enterTeamScope(ctx))
 }
-func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) (err error) {
+
+// Execute runs an embedded job. Only the dedicated team and -once processes
+// may change cgroup membership, which affects the entire calling process.
+func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) error {
+	return execute(ctx, c, token, j, run, nil)
+}
+
+func execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam, scopeErr error) (err error) {
 	if j.Claim == "" || filepath.Base(j.Claim) != j.Claim || strings.HasPrefix(j.Claim, ".") {
 		return errors.New("bad claim")
 	}
@@ -486,7 +500,13 @@ func Execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam) 
 	if e := client.Log(work, p.Event{ID: "node.start", Role: "runner", Kind: "start", Agent: "runner", Session: session, Text: j.Project.Name + "/" + j.Issue.ID}); e != nil {
 		return e
 	}
-	if j.Base != "" || j.Head != "" {
+	if scopeErr != nil && c.MemoryPoolMiB == 0 {
+		// A missing user manager must not break previously working Linux runners.
+		tlog.Warn("CPU scheduling unavailable", "err", scopeErr)
+	} else {
+		err = scopeErr
+	}
+	if err == nil && (j.Base != "" || j.Head != "") {
 		err = client.prepareGit(work, c.Runtime, j)
 		if err == nil {
 			j.LocalRepo = client.git.repo

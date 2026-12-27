@@ -164,7 +164,7 @@ The last command should print nothing. Get the absolute directory with `pwd` or 
 
 | File | Location and settings |
 | --- | --- |
-| [server.json](../apps/examples/server.json) | In `cv-demo` on the Server host, point `data_dir` to the `data` directory and `projects[0].path` to the new `demo` repository. Keep `kind: local`, `base: main` and `manual: true`. |
+| [server.json](../apps/examples/server.json) | In `cv-demo` on the Server host, point `data_dir` to the `data` directory and `projects[0].path` to the new `demo` repository. Keep `kind: local`, `base: main` and `manual: false`. |
 | [runner.json](../apps/examples/runner.json) | In `cv-demo` on each Runner host, set `runtime` to the absolute path of its own `cv-demo/runtime`. For a single machine, keep `server` at `http://127.0.0.1:8787`. |
 | [intake.json](../apps/examples/intake.json) | In `cv-demo` on the Intake host, the default listener `127.0.0.1:8788` must match `intake.url` in `server.json`. Point `server` back to Server. |
 
@@ -271,7 +271,7 @@ function Read-CvSecret([string]$Name) {
 
    > Add hello.txt at the repository root with a single line containing hello. Check the file contents and change only this file. Show me the issue draft first.
 
-4. Check which machine claimed the issue, the work log, the independent review and the project checks. Answer questions in the issue. When approval is requested, inspect the current candidate diff. Approve it only if the change matches your request.
+4. Check which machine claimed the issue, the work log, the independent review and the project checks. Answer questions in the issue. With the sample settings, the change merges automatically after independent review and required checks pass. If you set `manual: true` or the change matches a protected branch or path rule, inspect the current candidate diff and approve it only if it matches your request. If a required check fails, the merge is blocked. Check the issue status and check results for the reason.
 5. After the issue closes, run `git -C demo show main:hello.txt` from `cv-demo` on the Server host. Expect `hello`. If the change has not landed, inspect the issue and check results before creating another issue.
 
 ## Connect a remote Runner

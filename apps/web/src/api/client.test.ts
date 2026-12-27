@@ -188,20 +188,66 @@ describe('apiGet', () => {
   })
 
   it('returns the local non-2xx error immediately without awaiting the error body', async () => {
-    // A hanging error body (and even a hanging release of the connection)
-    // must not delay the failure: the local wording comes back at once.
-    const never = new Promise<never>(() => {})
+    // Regression: apiFetch used to await res.text() on every non-2xx, so an
+    // error body whose text() never settles delayed an already-known HTTP
+    // failure forever. The local wording must come back at once and the
+    // body must be cancelled without being awaited.
+    let cancelled = false
+    const hangingBody = {
+      cancel: () => {
+        cancelled = true
+        return Promise.resolve()
+      },
+    }
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => ({
         ok: false,
         status: 500,
-        body: { cancel: () => never },
+        headers: new Headers(),
+        body: hangingBody,
+        text: () => new Promise<string>(() => {}),
       }) as unknown as Response),
     )
     const err = await expectApiError(apiGet('/api/logs'))
     expect(err.status).toBe(500)
     expect(err.message).toBe('服务出现内部错误，请稍后重试')
+    expect(cancelled).toBe(true)
+  })
+
+  it('classifies the applying 409 from the header alone while the error body hangs', async () => {
+    // The applying-body refusal must stay classifiable even when the body
+    // read can never finish: the bounded phase token travels in the header.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 409,
+        headers: new Headers({ 'X-Error-Phase': 'body-applying' }),
+        body: { cancel: () => Promise.resolve() },
+        text: () => new Promise<string>(() => {}),
+      }) as unknown as Response),
+    )
+    const err = await expectApiError(apiPost('/api/issues/body', {}))
+    expect(err.status).toBe(409)
+    expect(err.phase).toBe('body-applying')
+    expect(err.message).toBe('请求失败（409）')
+  })
+
+  it('ignores a malformed header phase and an obsolete 409 stays status-only', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 409,
+        headers: new Headers({ 'X-Error-Phase': 'Already Written; extra prose' }),
+        body: { cancel: () => Promise.resolve() },
+        text: () => '',
+      }) as unknown as Response),
+    )
+    const err = await expectApiError(apiPost('/api/issues/body', {}))
+    expect(err.status).toBe(409)
+    expect(err.phase).toBeUndefined()
   })
 })
 

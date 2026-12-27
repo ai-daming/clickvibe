@@ -156,6 +156,11 @@ func (h *feishuHub) onRoundUpdate(convID string, rs RoundState) {
 			return
 		}
 		h.finishAttempt(att, f)
+		// #954 shared fsRef ledger: the echoed intake card joins the topic's
+		// reference scope with a bounded round locator, so a later message
+		// can quote this exact pre-issue card. Best effort: a ledger failure
+		// never fails the delivered card.
+		h.recordCardFSRef(cid, auditProject, auditIssue, id, "round:"+strconv.FormatInt(rs.Seq, 10))
 		h.eng.mu.Lock()
 		defer h.eng.mu.Unlock()
 		if c := h.eng.st.st.Convs[cid]; c != nil {

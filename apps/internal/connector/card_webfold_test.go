@@ -500,3 +500,59 @@ func TestWebActionApproveAndCancelThroughPOST744(t *testing.T) {
 	}
 	waitConvFolded(t, h.feishu)
 }
+
+// #954 joint path: the Web Console approves first, the Feishu card is folded,
+// and only afterwards does a click on the old card's button arrive — it must
+// never re-execute the approval (no second desk act) and must answer with the
+// known result instead.
+func TestWebFirstThenOldCardClickNeverReexecutes954(t *testing.T) {
+	fake := newCardFake()
+	h, desk, c := newWebFoldHub(t, fake)
+	bindConv(t, h.feishu, "oc_g", "om_root1", "ou_a", "d1", false)
+	head := "abc123def456"
+	patchItem(t, desk, "demo", "d1", func(it *protocol.Item) {
+		it.Status = "approval"
+		it.PR = protocol.PR{ID: "pr1", Branch: "cv/d1", Head: head, Base: "bas"}
+	})
+	approve, err := desk.Item(context.Background(), "demo", "d1")
+	if err != nil {
+		t.Fatalf("approval item: %v", err)
+	}
+	if _, err := h.feishu.sendActions(context.Background(), "om_root1", "key-954", approve); err != nil {
+		t.Fatalf("sendActions: %v", err)
+	}
+	approveMsg := waitChan(t, fake.cards)
+
+	// Web approves first.
+	body, _ := json.Marshal(map[string]any{"project": "demo", "issue": "d1", "action": "approve", "head": head, "request_id": "r-web-954"})
+	if res, raw := c.do("POST", "/api/actions", "application/json", string(body), "alice"); res.StatusCode != 200 {
+		t.Fatalf("web approve must succeed: %d %s", res.StatusCode, raw)
+	}
+	fake.waitPatch(t, approveMsg.msgID)
+	waitChan(t, fake.replyRoots)
+	waitChan(t, fake.replies)
+
+	// The desk item has moved on (approval consumed), exactly as the real
+	// Server would leave it after the Web-side approval.
+	patchItem(t, desk, "demo", "d1", func(it *protocol.Item) { it.Status = "running" })
+
+	// Only now does the old card's approve click arrive (a delayed client,
+	// a redelivered callback). The click is acknowledged for async
+	// validation, but the moved status must refuse it there — never a
+	// second executed approval, and the old card learns the known outcome.
+	before := len(waitActs(t, desk, 0))
+	bind := bindMap(t, cardButtons(t, approveMsg.cardRaw)["approve"])
+	resp := h.feishu.handleCardAction(cardEvent(t, "ev-954", "cli_card", "oc_g", "om_old954", "ou_app", bind, nil))
+	if !wantToast(resp, "success", "已受理") {
+		t.Fatalf("the click is acknowledged for validation: %+v", resp)
+	}
+	// The async validation refuses on the moved status and restores the
+	// card's display in place — with the refusal, not a second approval.
+	if n := fake.waitPatch(t, "om_old954"); !strings.Contains(n, "操作未执行") ||
+		strings.Contains(n, "已批准当前候选") || strings.Contains(n, "已受理，正在") {
+		t.Fatalf("the stale click must be refused in place, got %q", n)
+	}
+	if got := len(waitActs(t, desk, 0)); got != before {
+		t.Fatalf("no desk act may be added by the stale click: before=%d after=%d", before, got)
+	}
+}

@@ -759,6 +759,54 @@ func (h *localHost) getPRLocked(ws gitmsg.Workspace, id string) (protocol.PR, er
 	return h.localPR(res.Data), nil
 }
 
+// ReadPR reads one specific pull request back by its recorded reference
+// and maps it with the truth the platform itself recorded: the target
+// branch and base commit come from the PR's own record, never from the
+// project's configured branch — a PR that targeted another branch must
+// stay visible as such to a resume verification (#992). Ordinary Lookup
+// semantics are untouched. A reference that names no readable PR of this
+// issue reads as absent.
+func (h *localHost) ReadPR(ctx context.Context, issueID, id string) (protocol.PR, error) {
+	if err := ctx.Err(); err != nil {
+		return protocol.PR{}, err
+	}
+	cacheMu.Lock()
+	defer cacheMu.Unlock()
+	if err := h.prepareLocked(); err != nil {
+		return protocol.PR{}, err
+	}
+	ws := h.workspace()
+	res := review.GetPR(ws, id)
+	if !res.Success {
+		return protocol.PR{}, nil
+	}
+	rec := res.Data
+	if gsprotocol.RefHash(rec.ID) != id || !prHasLabel(rec, prIssueLabelPrefix+issueID) {
+		return protocol.PR{}, nil
+	}
+	out := h.localPR(rec)
+	// Recorded target branch and base commit, not the configured tip.
+	if _, baseBranch := resolve.BranchTarget(rec.Base, ws.RepoURL); baseBranch != "" {
+		out.BaseBranch = baseBranch
+	}
+	if sha, e := hex.DecodeString(rec.BaseTip); e == nil && len(sha) >= 6 {
+		if sha, e := gitOut(h.project.Path, "rev-parse", "--verify", rec.BaseTip+"^{commit}"); e == nil {
+			out.Base = sha
+		}
+	}
+	// The platform's own recorded merge result: the merge-head the review
+	// branch recorded when the PR was merged, resolved to the full object
+	// it names. It is present only on a merged PR's record — never derived
+	// from the head or base — so a resume verification can check where the
+	// merge actually landed (#992).
+	if rec.MergeHead != "" {
+		if sha, e := gitOut(h.project.Path, "rev-parse", "--verify", rec.MergeHead+"^{commit}"); e == nil {
+			out.MergeCommit = sha
+		}
+	}
+	return out, nil
+}
+
 // recordedPRLocked reads the recorded pull request back from the review
 // branch and checks the caller's copy against it: the ID must exist, the
 // branch, head and baseline must match, and the PR must not be closed. The

@@ -123,6 +123,18 @@ func (f *fixture) Lookup(_ context.Context, id string, _ string) (p.PR, error) {
 	}
 	return f.pr, nil
 }
+
+// ReadPR reads the exact PR back by its recorded reference (#992): the
+// fixture's single slot answers only its own ID, and only for the issue
+// that owns it — every other reference reads as absent.
+func (f *fixture) ReadPR(_ context.Context, issueID, id string) (p.PR, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.pr.ID != "" && f.pr.ID == id && (f.prOwner == "" || f.prOwner == issueID) {
+		return f.pr, nil
+	}
+	return p.PR{}, nil
+}
 func (f *fixture) Publish(_ context.Context, i p.Issue, b, h, a, s string) (p.PR, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -28,7 +28,7 @@ const STATUS_VIEWS: Record<RuntimeSubview['id'], ComponentType<RuntimeViewProps>
 
 const REFRESH_MS = 10_000
 const STATUS_AREAS = {
-  'runner-team': ['runners', 'teams'],
+  'runner-team': ['runners', 'teams', 'project_tasks'],
   'project-runtime': ['projects', 'teams'],
   channels: ['channels'],
   audit: ['audit'],
@@ -47,9 +47,20 @@ export default function OpsRuntime({
   const StatusView = STATUS_VIEWS[page.id]
   const [status, setStatus] = useState<RuntimeStatus | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [meta, setMeta] = useState('运行态每 10 秒自动刷新。')
+  const [meta, setMeta] = useState('')
+  const [refreshAt, setRefreshAt] = useState<number | null>(null)
   const gen = useRef(0)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Issue #982: only the Runner 与 Team page opts into project_tasks; the
+  // query is read at request time through a ref so switching tabs keeps
+  // reusing the shared snapshot without an extra status read.
+  const pageRef = useRef(page.id)
+  pageRef.current = page.id
+  // Whether the current snapshot (or the in-flight read) was requested with
+  // the opt-in query. Switching to Runner 与 Team with a plain snapshot still
+  // shows the shared data and requests the overview immediately instead of
+  // waiting for the next 10s poll.
+  const optedIn = useRef(false)
 
   const clearTimer = useCallback(() => {
     if (timer.current) {
@@ -60,9 +71,13 @@ export default function OpsRuntime({
 
   const load = useCallback(async () => {
     clearTimer()
+    setRefreshAt(null)
     const mine = ++gen.current
+    optedIn.current = pageRef.current === 'runner-team'
     try {
-      const raw = await apiGet<unknown>('/api/status')
+      const raw = await apiGet<unknown>(
+        pageRef.current === 'runner-team' ? '/api/status?project_tasks=1' : '/api/status',
+      )
       if (mine !== gen.current || document.hidden) return
       const next = normalizeStatus(raw)
       if (!next) {
@@ -72,7 +87,7 @@ export default function OpsRuntime({
       } else {
         setStatus(next)
         setError(null)
-        setMeta(`更新于 ${new Date().toLocaleTimeString()}，每 10 秒自动刷新。`)
+        setMeta(`更新于 ${new Date().toLocaleTimeString()}`)
       }
     } catch (err) {
       if (mine !== gen.current || document.hidden) return
@@ -81,6 +96,7 @@ export default function OpsRuntime({
       setMeta('未显示运行态数据。')
     } finally {
       if (mine === gen.current && !document.hidden) {
+        setRefreshAt(Date.now() + REFRESH_MS)
         timer.current = setTimeout(() => {
           timer.current = null
           void load()
@@ -94,6 +110,7 @@ export default function OpsRuntime({
       if (document.hidden) {
         gen.current++
         clearTimer()
+        setRefreshAt(null)
         return
       }
       void load()
@@ -106,6 +123,16 @@ export default function OpsRuntime({
       clearTimer()
     }
   }, [load, clearTimer])
+
+  useEffect(() => {
+    // Entering Runner 与 Team with a snapshot that was not read with the
+    // project_tasks opt-in (or while a plain read is still in flight) issues
+    // the opt-in read right away; load's generation ticket retires the
+    // superseded request and the visibility pause/race handling stays intact.
+    // While the document is hidden no request is issued; the visibility
+    // handler issues the opt-in read when the page becomes visible again.
+    if (page.id === 'runner-team' && !optedIn.current && !document.hidden) void load()
+  }, [page.id, load, clearTimer])
 
   const selected = lockedProject ? status?.projects.find(p => p.name === project) : undefined
   const problems = status?.problems
@@ -123,7 +150,12 @@ export default function OpsRuntime({
             {selected.queue.length}
           </span>
         )}
-        {!lockedProject && <span className="text-xs text-inkMuted" data-testid="runtime-meta">{meta}</span>}
+        {!lockedProject && (
+          <span className="text-xs tabular-nums text-inkMuted" data-testid="runtime-meta">
+            {meta}
+            {refreshAt !== null && <RefreshCountdown key={refreshAt} deadline={refreshAt} />}
+          </span>
+        )}
         {!lockedProject && page.id === 'project-runtime' && (
           <label className="flex min-w-0 max-w-full items-center gap-1 text-xs text-inkMuted">
             <span className="shrink-0">项目</span>
@@ -141,11 +173,12 @@ export default function OpsRuntime({
         <button
           type="button"
           onClick={() => void load()}
+          aria-busy={refreshAt === null}
           aria-label={lockedProject ? '刷新合并队列' : '手动刷新运行态'}
-          className="ml-auto flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-sm hover:bg-surface"
+          className="ml-auto flex cursor-pointer items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-sm hover:bg-surface"
         >
           {lockedProject && <RefreshCw size={14} />}
-          刷新
+          {refreshAt === null ? '刷新中…' : '刷新'}
         </button>
       </div>
       {error && (
@@ -206,4 +239,16 @@ export default function OpsRuntime({
       ) : <StatusView status={status} project={project} onOpenIssue={onOpenIssue} onLocate={onLocate} />)}
     </section>
   )
+}
+
+// Keep the one-second updates local so large project and team lists stay idle.
+function RefreshCountdown({ deadline }: { deadline: number }) {
+  const [seconds, setSeconds] = useState(() => Math.ceil((deadline - Date.now()) / 1000))
+  useEffect(() => {
+    const tick = setInterval(() => {
+      setSeconds(Math.ceil((deadline - Date.now()) / 1000))
+    }, 1000)
+    return () => clearInterval(tick)
+  }, [deadline])
+  return seconds > 0 ? <> · {seconds} 秒后自动刷新</> : null
 }

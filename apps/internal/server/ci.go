@@ -111,18 +111,103 @@ func mergeRefusalText(err error) string {
 	return "请检查 PR 状态"
 }
 
+// pendingCISource names the reviewed candidate the returned round's
+// pending hosted-CI failure is about: the handoff's own CISource, which
+// resolves a synthesized diagnosis through the queue derivation beside it.
+func pendingCISource(d *decision) string {
+	if d == nil {
+		return ""
+	}
+	return d.Handoff.CISource()
+}
+
+// ciSource names the reviewed candidate a fresh hosted-CI failure is
+// about: the origin of the delivery's own queue derivation when the
+// failed checks ran on that derivation's synthesized candidate, otherwise
+// the checked head itself.
+func ciSource(x *delivery, head string) string {
+	if x != nil && x.Queue != nil && x.Queue.Synth == head && x.Queue.Origin != "" {
+		return x.Queue.Origin
+	}
+	return head
+}
+
+// sameCIFailure reports whether a fresh diagnosis replays the pending
+// one: both are bound to the same reviewed candidate. Only the candidate
+// identity is compared, never the diagnostic details — the failed-job
+// list and logs are a best-effort read that a later fetch can enrich,
+// truncate or fail to reproduce, so a fuller or poorer diagnosis of the
+// same unrepaired candidate is still the same failure and never charges
+// the fix budget a second time (#988). A repaired candidate carries a new
+// head and charges its own round; three genuinely failed repair rounds
+// still reach the cap.
+func sameCIFailure(prevSrc, src string) bool {
+	return src != "" && src == prevSrc
+}
+
+// replaysCheckedHead reports whether a fresh diagnosis judged the exact
+// commit the pending diagnosis already judged. Derivation-bound identity
+// resolves a synthesized diagnosis to its reviewed origin, but a claim
+// made after a failed synthesis can name the synthesized head itself on
+// the task branch — no refs rewound, no new queue trace — so an ordinary
+// re-review of that head binds only the checked head and the derivation
+// comparison misses the replay. The same commit re-judged failed is the
+// same failing change whatever candidate name travels beside it (#988).
+func replaysCheckedHead(d *decision, diag *p.CIDiagnosis) bool {
+	return d != nil && d.Handoff != nil && d.Handoff.CI != nil &&
+		d.Handoff.CI.Head != "" && diag != nil && diag.Head == d.Handoff.CI.Head
+}
+
+// carryQueueDerivation preserves the pending handoff's origin binding
+// across a replay recorded from an ordinary round. keepRound rebuilds the
+// handoff from the fresh delivery alone, and a round that re-reviewed the
+// synthesized head directly carries no queue trace of its own — so the
+// derivation tying the checked head to its reviewed origin would be
+// erased and an older payload whose recoverable candidate is that origin
+// would slip past the pending-failure gates. Carrying the derivation onto
+// the delivery before keepRound runs keeps the binding under the existing
+// handoff field; it is compatible only when the derivation's synthesized
+// head is the very head this replay judged.
+func carryQueueDerivation(d *decision, diag *p.CIDiagnosis) {
+	if d == nil || d.Delivery == nil || d.Delivery.Queue != nil ||
+		d.Handoff == nil || d.Handoff.Queue == nil || diag == nil ||
+		d.Handoff.Queue.Synth != diag.Head {
+		return
+	}
+	q := d.Handoff.Queue
+	d.Delivery.Queue = &queueTrace{Origin: q.Origin, OriginBase: q.OriginBase, Synth: q.Synth, SynthBase: q.SynthBase}
+}
+
 // returnCIFailed charges one independent CI-fix round for the failed
 // hosted checks and either returns the round to the Lead with the bound
 // diagnosis or, at the independent cap, pauses the issue for a human while
 // releasing its lane position. It leaves the review and queue failure
-// counters unchanged.
+// counters unchanged. A diagnosis that repeats the already-pending one —
+// the same candidate judged failed again without any repair between —
+// never charges a second round: only a genuinely new failed candidate
+// consumes the budget (#988).
 func (s *Server) returnCIFailed(ctx context.Context, pr p.Project, i p.Issue, d *decision, diag *p.CIDiagnosis, cause string) error {
-	d.CIFixes++
+	repeat := sameCIFailure(pendingCISource(d), ciSource(d.Delivery, diag.Head))
+	if !repeat && replaysCheckedHead(d, diag) {
+		// The exact checked head was already judged failed and is still
+		// unrepaired: the same replay through the synthesized head's own
+		// name. Recording it must not erase the origin binding the pending
+		// derivation carried.
+		repeat = true
+		carryQueueDerivation(d, diag)
+	}
+	if !repeat {
+		d.CIFixes++
+	}
 	// Each component is redacted and bounded on its own, so the user-visible
 	// single line never loses the instructions to the trailing ellipsis.
 	summary := p.Diagnostic(failedJobs(diag))
-	if d.CIFixes < maxCIFixes {
-		reason := "hosted checks: " + cause + "（CI 修复第 " + strconv.Itoa(d.CIFixes) + "/" + strconv.Itoa(maxCIFixes) + " 轮，退回 Lead 修复，不消耗审查轮次）失败作业: " + summary
+	if repeat || d.CIFixes < maxCIFixes {
+		count := "CI 修复第 " + strconv.Itoa(d.CIFixes) + "/" + strconv.Itoa(maxCIFixes) + " 轮，退回 Lead 修复，不消耗审查轮次"
+		if repeat {
+			count = "同一候选的同一失败此前已计入返修额度，本次不重复计数，退回 Lead 继续修复"
+		}
+		reason := "hosted checks: " + cause + "（" + count + "）失败作业: " + summary
 		return s.returnToLeadDiag(ctx, pr, i, d, reason, diag)
 	}
 	keepRound(d, "托管 CI 连续修复已达上限，等待人工协调。")

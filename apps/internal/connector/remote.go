@@ -42,7 +42,7 @@ func current(c *conversation) *draft {
 // its attachments) before the in-flight round closes, which invalidates every
 // derived result that round has not published yet. The caller then waits for
 // that round and continues as its own round over the latest messages.
-func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, files []Attachment, rec *protocol.TicketRecordRef) (Turn, error) {
+func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, files []Attachment, ride *recordRide) (Turn, error) {
 	defer e.mu.Unlock()
 	if c.Pending != nil {
 		// Only resume the already authorized, journalled operation (also after
@@ -51,7 +51,7 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 		// event: journal it durably (provenance, stable id, token invalidation)
 		// before reconciling, so it is never silently lost. The resume reuses
 		// c.Pending's own request id, so this never starts a second create.
-		id, err := e.journalPendingFollowupLocked(ctx, c, text, files, rec)
+		id, err := e.journalPendingFollowupLocked(ctx, c, text, files, ride)
 		if err != nil {
 			return Turn{}, err
 		}
@@ -108,7 +108,7 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 	if c.busy {
 		var journalled string
 		var err error
-		if journalled, err = e.queueDuringRoundLocked(ctx, c, text, files, rec); err != nil {
+		if journalled, err = e.queueDuringRoundLocked(ctx, c, text, files, ride); err != nil {
 			return Turn{}, err
 		}
 		// The event is durable. If the round we waited for ended with an
@@ -126,20 +126,20 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 			return e.continueJournalledLocked(ctx, c, resume, journalled)
 		}
 		text, files = "", nil
-		return e.startRoundLocked(ctx, c, text, files, journalled, rec)
+		return e.startRoundLocked(ctx, c, text, files, journalled, ride)
 	}
-	return e.startRoundLocked(ctx, c, text, files, "", rec)
+	return e.startRoundLocked(ctx, c, text, files, "", ride)
 }
 
 // journalAcceptedEventLocked registers the round's materials and journals
 // one accepted user event with the same durable facts as a queued message
 // (stable id, token invalidation, reactivation). It is the shared write
 // path for messages that must survive even when no round can run (#952:
-// 讨论服务停用时保留输入). rec carries the validated ticket-record identity
+// 讨论服务停用时保留输入). ride carries the validated ticket-record identity with its trusted spoken boundary
 // (#953) so the journalled line keeps quoting the same record after a
 // restart; existing callers without a record pass nil. Entered and returned
 // with e.mu held.
-func (e *Engine) journalAcceptedEventLocked(ctx context.Context, c *conversation, text string, files []Attachment, rec *protocol.TicketRecordRef) (string, error) {
+func (e *Engine) journalAcceptedEventLocked(ctx context.Context, c *conversation, text string, files []Attachment, ride *recordRide) (string, error) {
 	if err := e.registerMaterialsLocked(c.ID, files); err != nil {
 		return "", err
 	}
@@ -155,7 +155,7 @@ func (e *Engine) journalAcceptedEventLocked(ctx context.Context, c *conversation
 	for _, a := range files {
 		e.enqueueAttachmentFactLocked(c, a, now)
 	}
-	e.appendMessageLocked(c, message{At: now, Role: "user", RequestID: id, Text: text, Attachments: files, Record: rec})
+	e.appendMessageLocked(c, message{At: now, Role: "user", RequestID: id, Text: text, Attachments: files, Record: rideRef(ride), SpokenFrom: ride.spokenFrom()})
 	trimMessages(c)
 	if err := e.saveLocked(); err != nil {
 		return "", err
@@ -168,7 +168,7 @@ func (e *Engine) journalAcceptedEventLocked(ctx context.Context, c *conversation
 // a queued message: materials, stable id, cleared Start token, and the
 // validated record identity (#953). It never touches c.Pending or its
 // request id. Entered and returned with e.mu held.
-func (e *Engine) journalPendingFollowupLocked(ctx context.Context, c *conversation, text string, files []Attachment, rec *protocol.TicketRecordRef) (string, error) {
+func (e *Engine) journalPendingFollowupLocked(ctx context.Context, c *conversation, text string, files []Attachment, ride *recordRide) (string, error) {
 	if err := e.registerMaterialsLocked(c.ID, files); err != nil {
 		return "", err
 	}
@@ -184,7 +184,7 @@ func (e *Engine) journalPendingFollowupLocked(ctx context.Context, c *conversati
 	for _, a := range files {
 		e.enqueueAttachmentFactLocked(c, a, now)
 	}
-	e.appendMessageLocked(c, message{At: now, Role: "user", RequestID: id, Text: text, Attachments: files, Record: rec})
+	e.appendMessageLocked(c, message{At: now, Role: "user", RequestID: id, Text: text, Attachments: files, Record: rideRef(ride), SpokenFrom: ride.spokenFrom()})
 	trimMessages(c)
 	if err := e.saveLocked(); err != nil {
 		return "", err
@@ -230,11 +230,11 @@ func (e *Engine) resumeReplyLocked(ctx context.Context, c *conversation) (Turn, 
 // round is running: materials, event id and text all enter the same session
 // before the round closes, so no derived readback can publish over it.
 // Entered and returned with e.mu held; returns with the round closed.
-func (e *Engine) queueDuringRoundLocked(ctx context.Context, c *conversation, text string, files []Attachment, rec *protocol.TicketRecordRef) (string, error) {
+func (e *Engine) queueDuringRoundLocked(ctx context.Context, c *conversation, text string, files []Attachment, ride *recordRide) (string, error) {
 	if e.cfg.Intake.URL == "" {
 		// 讨论服务停用时保留输入（仅已切换渠道，#952），再如实报告。
 		if e.discussionEnabled(c.Kind) {
-			if _, err := e.journalAcceptedEventLocked(ctx, c, text, files, rec); err != nil {
+			if _, err := e.journalAcceptedEventLocked(ctx, c, text, files, ride); err != nil {
 				return "", err
 			}
 		}
@@ -259,7 +259,7 @@ func (e *Engine) queueDuringRoundLocked(ctx context.Context, c *conversation, te
 	for _, a := range files {
 		e.enqueueAttachmentFactLocked(c, a, now)
 	}
-	e.appendMessageLocked(c, message{At: now, Role: "user", RequestID: id, Text: text, Attachments: files, Record: rec})
+	e.appendMessageLocked(c, message{At: now, Role: "user", RequestID: id, Text: text, Attachments: files, Record: rideRef(ride), SpokenFrom: ride.spokenFrom()})
 	trimMessages(c)
 	if err := e.saveLocked(); err != nil {
 		return "", err
@@ -308,14 +308,14 @@ func roundMessageWindow(c *conversation, triggerID string) []message {
 // startRoundLocked journals one user event (unless it was already journalled
 // while queued behind a running round, id non-empty) and runs its round.
 // Entered and returned with e.mu held; owns the busy flag.
-func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text string, files []Attachment, id string, rec *protocol.TicketRecordRef) (Turn, error) {
+func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text string, files []Attachment, id string, ride *recordRide) (Turn, error) {
 	if e.cfg.Intake.URL == "" {
 		// 讨论服务停用时保留输入（仅已切换渠道，#952）：消息先登记落盘，
 		// 之后恢复讨论时它就在历史里，绝不丢失；旧路由保持原语义。已在
 		// 排队时落过盘的消息（id 非空）不再重复追加。
 		if e.discussionEnabled(c.Kind) {
 			if id == "" {
-				if _, err := e.journalAcceptedEventLocked(ctx, c, text, files, rec); err != nil {
+				if _, err := e.journalAcceptedEventLocked(ctx, c, text, files, ride); err != nil {
 					return Turn{}, err
 				}
 			}
@@ -372,7 +372,7 @@ func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text str
 		for _, a := range files {
 			e.enqueueAttachmentFactLocked(c, a, c.UpdatedAt)
 		}
-		appended := e.appendMessageLocked(c, message{At: c.UpdatedAt, Role: "user", Text: text, Attachments: files, Record: rec})
+		appended := e.appendMessageLocked(c, message{At: c.UpdatedAt, Role: "user", Text: text, Attachments: files, Record: rideRef(ride), SpokenFrom: ride.spokenFrom()})
 		triggerID, triggerSeq = appended.ID, appended.Seq
 		trimMessages(c)
 	} else {
@@ -508,6 +508,12 @@ func (e *Engine) resumeLocked(ctx context.Context, c *conversation) (Turn, error
 	defer e.mu.Lock()
 	issue, err := e.create(ctx, c, dialog.Request{Pending: &d, Confirm: true}, d.Title, d.Body, d.RequestID)
 	if err != nil {
+		if issue.ID != "" {
+			// Known created issue with a failed binding persist (#954): the
+			// caller must see the created item, not an empty turn.
+			item := e.statusItem(ctx, c.Project, issue)
+			return Turn{ConversationID: c.ID, Item: &item, Reply: item.Created()}, err
+		}
 		return Turn{}, err
 	}
 	item := e.statusItem(ctx, c.Project, issue)
@@ -548,8 +554,17 @@ func (e *Engine) createGuarded(ctx context.Context, c *conversation, q dialog.Re
 		return protocol.Issue{}, unavailable
 	}
 	previous := c.Pending
+	prevCard := c.PendingStartCard
 	e.putDraftLocked(c, d)
 	c.Pending = &d
+	// The journalled request keeps its clicked「开始开发」card attribution
+	// (#954): the first journalled request for this conversation owns the
+	// card, so a resume of the SAME request re-claims the original card at
+	// bind time — even across a restart — while a card-less journal (Web or
+	// legacy) keeps the empty value. Cleared together with Pending.
+	if c.PendingStartCard == "" {
+		c.PendingStartCard = c.progressStartPend
+	}
 	if previous == nil || previous.RequestID != key {
 		e.enqueueDecisionFactLocked(c, "create:"+key+":request", protocol.IntakeDecision{
 			Action: "create", Actor: c.User, DraftVersion: d.Version,
@@ -558,6 +573,7 @@ func (e *Engine) createGuarded(ctx context.Context, c *conversation, q dialog.Re
 	}
 	if err := e.saveLocked(); err != nil {
 		c.Pending = previous
+		c.PendingStartCard = prevCard
 		return protocol.Issue{}, failStatus(503, "建单", "请求记录保存失败，尚未提交")
 	}
 	e.mu.Unlock()
@@ -585,6 +601,24 @@ func (e *Engine) createGuarded(ctx context.Context, c *conversation, q dialog.Re
 	// 否则后续讨论轮会把已提交草稿当作待确认操作携带给 Intake（#952）。
 	c.Confirmable = 0
 	c.Confirms[d.Version] = confirmRecord{IssueID: issue.ID, URL: issue.URL, Title: issue.Title, Body: issue.Body, At: c.UpdatedAt}
+	// #954: claim the clicked「开始开发」card's progress slot inside this same
+	// critical section that first publishes the confirmed local binding —
+	// before the association and the slot become visible together. A racing
+	// Server.started / snapshot onProgress can therefore never observe a
+	// bound issue with an empty slot and POST a second card into the topic,
+	// however long the rest of the round (statusItem read, remaining save)
+	// still runs after this lock is released. The claim persists with this
+	// same saveLocked: a failed persist keeps the in-process claim (progress
+	// still patches the clicked card) but leaves nothing durable, so a
+	// restart falls back to the existing first-send path and the round
+	// reports the known created issue with the persist failure.
+	pend := c.PendingStartCard
+	if pend == "" {
+		pend = c.progressStartPend
+	}
+	c.PendingStartCard = ""
+	c.progressStartPend = ""
+	e.claimStartProgressLocked(c, issue.ID, pend)
 	e.enqueueDecisionFactLocked(c, "create:"+key+":result", protocol.IntakeDecision{
 		Action: "create", Actor: c.User, DraftVersion: d.Version,
 		Issue: issue.ID, RequestID: key, Outcome: "created",
@@ -724,7 +758,11 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 	// after a successful create is a failed call even when the user gets an Issue.
 	defer func() { cfg.health.discussion(err == nil && turnErr != unavailable) }()
 	var item protocol.Item
-	if issue.ID != "" && createErr == nil {
+	if issue.ID != "" {
+		// Fetched while the engine lock is released, whether or not the round
+		// then fails: a create whose binding persist failed is still a known
+		// created issue, and the caller must be able to report it as such
+		// instead of claiming nothing was created (#954).
 		item = e.statusItem(ctx, q.Project, issue)
 	}
 	e.mu.Lock()
@@ -734,6 +772,12 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		return Turn{}, failStatus(409, "talk", "本轮结果已过期，已按最新的补充继续处理")
 	}
 	if createErr != nil {
+		if issue.ID != "" {
+			// The issue exists (e.g. the binding persist failed after a
+			// successful create): carry the known item so the caller reports
+			// the created issue, not a failed create from scratch (#954).
+			return Turn{ConversationID: c.ID, Item: &item, Reply: item.Created()}, createErr
+		}
 		return Turn{}, createErr
 	}
 	turn := Turn{ConversationID: c.ID}

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiGet } from '../../api/client'
-import type { HistoryPageResponse, Item } from '../../api/types'
+import type { HistoryOutcome, HistoryPageResponse, Item } from '../../api/types'
 import { dedupeByIssue } from './historyModel'
 
 // #843: paged project history reader for the 历史 / 全部 list scopes. Each
@@ -45,7 +45,7 @@ export interface HistoryPages {
   reload: () => void
 }
 
-export function useHistoryPages(project: string, enabled: boolean): HistoryPages {
+export function useHistoryPages(project: string, enabled: boolean, outcome: HistoryOutcome | '' = ''): HistoryPages {
   const [page, setPage] = useState<PageState>(EMPTY_PAGE)
   const [loading, setLoading] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
@@ -59,6 +59,10 @@ export function useHistoryPages(project: string, enabled: boolean): HistoryPages
   // Mirror of the kept cursor so retry/loadMore never read stale state.
   const cursorRef = useRef('')
 
+  // Issue #977: an active outcome filter narrows the server-side scan; a
+  // changed filter restarts from the first page so stale records never mix
+  // across filters. The cursor stays opaque and unchanged in shape.
+  const filterSuffix = outcome ? `&outcome=${encodeURIComponent(outcome)}` : ''
   const read = useCallback(
     async (from: string) => {
       const mine = ++seq.current
@@ -71,11 +75,17 @@ export function useHistoryPages(project: string, enabled: boolean): HistoryPages
       }
       try {
         const d = await apiGet<HistoryPageResponse>(
-          `/api/items/history?project=${encodeURIComponent(project)}&cursor=${encodeURIComponent(from)}`,
+          `/api/items/history?project=${encodeURIComponent(project)}&cursor=${encodeURIComponent(from)}${filterSuffix}`,
         )
         if (mine !== seq.current) return
         const fresh = (d.items ?? []).filter(
-          (it) => it && it.project === project && it.issue && typeof it.issue.id === 'string' && it.issue.id !== '',
+          (it) =>
+            it &&
+            it.project === project &&
+            it.issue &&
+            typeof it.issue.id === 'string' &&
+            it.issue.id !== '' &&
+            (!outcome || it.outcome === outcome),
         )
         const cursor = typeof d.next_cursor === 'string' ? d.next_cursor : ''
         cursorRef.current = cursor
@@ -105,12 +115,12 @@ export function useHistoryPages(project: string, enabled: boolean): HistoryPages
         }
       }
     },
-    [project],
+    [project, outcome],
   )
 
   useEffect(() => {
-    // A disabled scope leaves its state alone; enabling or switching project
-    // restarts from the first page.
+    // A disabled scope leaves its state alone; enabling, switching project or
+    // changing the outcome filter restarts from the first page.
     if (!enabled || !project) return
     seq.current++
     cursorRef.current = ''
@@ -119,7 +129,7 @@ export function useHistoryPages(project: string, enabled: boolean): HistoryPages
     setFirstError(null)
     setMoreError(null)
     void read('')
-  }, [enabled, project, read])
+  }, [enabled, project, outcome, read])
 
   const loadMore = useCallback(() => {
     if (!cursorRef.current || moreError || loading || loadingMore || firstError) return

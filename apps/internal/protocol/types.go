@@ -231,8 +231,18 @@ type PR struct {
 	Branch string `json:"branch"`
 	Head   string `json:"head"`
 	Base   string `json:"base"` // SHA
-	Merged bool   `json:"merged"`
-	Closed bool   `json:"closed"`
+	// BaseBranch is the target branch the platform itself records for this
+	// PR — not a value derived from the project configuration. A resume
+	// verification needs the platform's own word on where the PR merged;
+	// hosts that cannot observe it leave it empty.
+	BaseBranch string `json:"baseBranch,omitempty"`
+	// MergeCommit is the commit the platform created when it merged this
+	// PR, read back from the platform's own record — distinct from both
+	// the PR head and the base. Empty while the platform has not merged
+	// the PR or does not report the commit.
+	MergeCommit string `json:"mergeCommit,omitempty"`
+	Merged      bool   `json:"merged"`
+	Closed      bool   `json:"closed"`
 
 	// CIRecheck applies only to this read. The Server derives it from the
 	// candidate's existing poll or approval, never from a remote PR.
@@ -342,13 +352,20 @@ type Job struct {
 // Handoff carries one finished delivery round's facts to the next claim.
 // It is context for independent judgment, never an authorization.
 type Handoff struct {
-	Reason   string `json:"reason,omitempty"`   // why the round returned to the Lead
-	Digest   string `json:"digest,omitempty"`   // issue version the round was reviewed against
-	Title    string `json:"title,omitempty"`    // issue title of that version
-	Body     string `json:"body,omitempty"`     // issue body of that version
-	Head     string `json:"head,omitempty"`     // delivered candidate
-	Base     string `json:"base,omitempty"`     // target baseline it was built on
+	Reason string `json:"reason,omitempty"` // why the round returned to the Lead
+	Digest string `json:"digest,omitempty"` // issue version the round was reviewed against
+	Title  string `json:"title,omitempty"`  // issue title of that version
+	Body   string `json:"body,omitempty"`   // issue body of that version
+	Head   string `json:"head,omitempty"`   // delivered candidate
+	Base   string `json:"base,omitempty"`   // target baseline it was built on
+	// PR is the hosted pull-request reference the round published — the
+	// retained receipt of the original PR. A resume that finds the prior
+	// PR already merged reads back this exact number, so a later PR opened
+	// or moved onto the same branch can never stand in for the reviewed
+	// round (#992). Legacy handoffs recorded before the field existed read
+	// as empty and bind through the issue's audited publish history only.
 	Merged   bool   `json:"merged,omitempty"`   // whether that candidate was already merged
+	PR       string `json:"pr,omitempty"`       // hosted PR reference the round published
 	Decision string `json:"decision,omitempty"` // independent review decision
 	Message  string `json:"message,omitempty"`  // reviewer conclusion
 	Evidence string `json:"evidence,omitempty"` // verified facts of the round
@@ -365,6 +382,39 @@ type Handoff struct {
 	// required jobs failed and what their bounded root-cause tails show; it
 	// is machine evidence bound to CI.Head and never an authorization.
 	CI *CIDiagnosis `json:"ci,omitempty"`
+}
+
+// CISource names the reviewed candidate the handoff's pending hosted-CI
+// failure is about. The diagnosis itself is bound to the exact candidate
+// the failed checks ran on — the synthesized head of the handoff's own
+// queue derivation when a merge queue produced it — and the reviewed
+// origin that derivation stands on is the same failing change. A
+// diagnosis of another candidate, or of a synthesized head with no
+// recorded derivation, stays bound to its own head only.
+func (h *Handoff) CISource() string {
+	if h == nil || h.CI == nil || h.CI.Head == "" {
+		return ""
+	}
+	if q := h.Queue; q != nil && h.CI.Head == q.Synth && q.Origin != "" {
+		return q.Origin
+	}
+	return h.CI.Head
+}
+
+// BindsCI reports whether the handoff's pending hosted-CI failure is
+// bound to candidate cand: the diagnosis names cand directly, or it names
+// the synthesized candidate of the handoff's own queue derivation whose
+// reviewed origin is cand (#988). A failure bound to another candidate
+// never binds this one, so an unrelated recovery or receipt stays free to
+// resume.
+func (h *Handoff) BindsCI(cand string) bool {
+	if h == nil || h.CI == nil || h.CI.Head == "" || cand == "" {
+		return false
+	}
+	if h.CI.Head == cand {
+		return true
+	}
+	return h.CISource() == cand
 }
 
 // CIDiagnosis is the platform-neutral shape of a hosted-CI failure
@@ -735,6 +785,17 @@ type Host interface {
 	Close(ctx context.Context, id string) error
 }
 
+// PRReader reads one specific pull request back by its platform number.
+// A resume verification of an externally merged PR must read the exact
+// recorded PR — the ordinary Lookup is keyed by issue and branch, so a
+// replacement PR with the same head would be indistinguishable from the
+// original. Absent follows Lookup: an empty PR when the number names no
+// readable PR of this issue. Hosts without the capability do not
+// implement it (#992).
+type PRReader interface {
+	ReadPR(ctx context.Context, issueID, id string) (PR, error)
+}
+
 // PreflightError marks a Create failure that happened before any remote
 // mutation was attempted (for example a failed read-only idempotency
 // preflight), so a retry may safely write again: the caller may unbind a
@@ -962,7 +1023,17 @@ type Item struct {
 	// appears. Optional and additive: records persisted before the field
 	// existed deserialize as nil, which readers render as not waiting.
 	WaitingFor []string `json:"waiting_for,omitempty"`
-	PR         PR       `json:"pr"`
+	// PreEnrollment (#974) marks an issue whose stored original creation
+	// time is at or before its project's verified enrollment boundary. It is
+	// a display annotation computed on the shared Items and History
+	// payloads: the project issue list (开放/历史/全部 and search) drops such
+	// rows, while every other consumer of the same read — TodoPage, the
+	// dependency graph, OpsOverview, conversation todo references, intake —
+	// keeps the original facts. Optional and additive: readers from before
+	// the field existed ignore it, and a zero boundary (legacy "true"
+	// markers, label projects) never sets it.
+	PreEnrollment bool `json:"pre_enrollment,omitempty"`
+	PR            PR   `json:"pr"`
 	// Proposal is the open body correction awaiting the original proposer's
 	// explicit accept or reject; nil when none is pending.
 	Proposal *Proposal `json:"proposal,omitempty"`

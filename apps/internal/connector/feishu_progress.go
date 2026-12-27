@@ -17,14 +17,13 @@ import (
 // network request and never retries on its own.
 
 const (
-	fsProgressThrottle   = 30 * time.Second // minimum spacing for same-stage pulse updates
-	fsProgressSentinel   = "-"              // persisted before the first POST; a restart can never repost
-	fsProgressStageRunes = 64               // stage is a short protocol label
-	fsProgressPulseRunes = 600              // one bounded pulse line
-
-	fsProgressMemberRunes = 96 // one bounded member line
-	fsProgressIDRunes     = 40 // a member id on the card
-	fsProgressAtRunes     = 32 // the compact activity time
+	fsProgressThrottle    = 30 * time.Second // minimum spacing for same-stage pulse updates
+	fsProgressSentinel    = "-"              // persisted before the first POST; a restart can never repost
+	fsProgressStageRunes  = 64               // stage is a short protocol label
+	fsProgressPulseRunes  = 600              // one bounded pulse line
+	fsProgressMemberRunes = 96               // one bounded member line
+	fsProgressIDRunes     = 40               // a member id on the card
+	fsProgressAtRunes     = 32               // the compact activity time
 	// fsProgressMilestoneRunes bounds one milestone line (time + actor +
 	// summary); fsProgressPanelMax bounds the whole recent flow, so the
 	// folded panel can never flood the card however chatty the stream is.
@@ -49,6 +48,94 @@ const (
 	fsProgressCardBytes = 30000
 )
 
+// fsProgressHoldWait bounds how long onProgress waits behind the clicked
+// start card's in-flight display patch before it proceeds anyway. It is a
+// variable only so tests can trigger the expiry deterministically; product
+// code never changes it.
+var fsProgressHoldWait = fsNoticeTimeout + fsNoticeTimeout/2
+
+// fsProgressSendKey derives the per-issue stable send key: each issue's
+// progress card is a distinct provider message, so its dedup uuid — and the
+// audit RequestID that records and later recovers the first send — must
+// differ per card. Sharing "progress-<root>" across issues made the
+// provider's uuid dedup collapse the second issue's first send onto the
+// first issue's card.
+func fsProgressSendKey(root, issue string) string {
+	return "progress-" + root + "/" + issue
+}
+
+// claimStartProgressLocked reserves the issue's progress slot for the card
+// the user actually clicked. It runs inside createGuarded's bind critical
+// section (Engine.StartDevelopment passes the clicked card on the verified
+// start request), in the same critical section that first publishes the
+// confirmed local binding, so an asynchronous Server.started / snapshot
+// onProgress(started=true) can never observe a bound issue with an empty
+// slot and POST a second card into the original topic — however much of the
+// round (statusItem read, remaining saves) still runs after the lock is
+// released. A slot that is already reserved (sentinel or a racing first
+// send) is left untouched. The claim persists with createGuarded's own
+// saveLocked: a failed persist keeps the in-process claim (progress still
+// patches the clicked card) but leaves nothing durable, so a restart falls
+// back to the existing first-send path and the round reports the known
+// created issue together with the persist failure.
+func (e *Engine) claimStartProgressLocked(c *conversation, issue, msgID string) {
+	if issue == "" || msgID == "" || c.progressCardIDFor(issue) != "" {
+		return
+	}
+	c.setProgressCardIDFor(issue, msgID)
+	c.progressAttemptFor(issue).hold = make(chan struct{})
+}
+
+// settleProgressHold closes the clicked start card's progress hold: the
+// callback's own display patch has returned (confirmed, failed or unknown —
+// the bounded PATCH is over), so a waiting onProgress may now send its
+// next same-card write — ordering the progress display after the start
+// display in the ordinary case, and after the returned PATCH in every case.
+// The write right is released with the hold: no later decision consults it.
+// The display outcome itself decides nothing here: an update failure only
+// falls back to the topic notice and never produces a second card, because
+// the slot was claimed for the clicked card regardless of the patch result.
+func (h *feishuHub) settleProgressHold(convID, issue string) {
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	c := h.eng.st.st.Convs[convID]
+	if c == nil {
+		return
+	}
+	pt := c.progressAttemptFor(issue)
+	if pt.hold != nil {
+		close(pt.hold)
+		pt.hold = nil
+	}
+	pt.cardWriteHeld = false
+}
+
+// claimStartCardWrite is the atomic yield-or-write decision for the clicked
+// start card's display. Under the engine lock it either grants the card's
+// write right to the start callback (no expired progress render has claimed
+// it yet — the display PATCH may be dispatched) or reports that the right is
+// already held by an expired progress render, in which case the
+// not-yet-dispatched display yields outright: no display write goes out, the
+// start result is reported by the caller's topic fallback notice, and the
+// progress render is the only writer touching the card in this window
+// (#954). The grant is one decision — check and claim happen in the same
+// critical section, so a progress expiry racing the callback sees exactly one
+// of the two outcomes and no interleaving writer ever exists.
+func (h *feishuHub) claimStartCardWrite(convID, issue string) bool {
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	c := h.eng.st.st.Convs[convID]
+	if c == nil {
+		return false
+	}
+	pt := c.progressAttemptFor(issue)
+	if pt.cardWriteHeld {
+		return false
+	}
+	pt.cardWriteHeld = true
+	return true
+}
+
 // onProgress is the frozen OnProgress callback. Different issues may run
 // concurrently; per-issue order is the Server's contract. Each call performs
 // at most one bounded network step: POST the first card, or PATCH the single
@@ -59,29 +146,62 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	}
 	h.eng.mu.Lock()
 	c := h.topicTargetLocked(project, issue)
-	if c == nil || (c.ProgressCardID == "" && !started) || c.ProgressCardID == fsProgressSentinel {
+	if c == nil || (c.progressCardIDFor(issue) == "" && !started) || c.progressCardIDFor(issue) == fsProgressSentinel {
 		// No reachable original topic, nothing may create the card yet, or
 		// a first send already happened (badly or well): never POST again.
+		// The card slot is per issue, so a second started issue in the same
+		// topic gets its own card instead of being blocked by (or patching
+		// over) the first issue's card.
 		h.eng.mu.Unlock()
 		return
 	}
-	cardID, cid, root := c.ProgressCardID, c.ID, c.Root
-	last, at, failed := c.progLast, c.progAt, c.progFailed
+	cardID, cid, root := c.progressCardIDFor(issue), c.ID, c.Root
+	// Per-issue attempt state (pt): last is the last attempted summary,
+	// shown the last summary this card actually rendered (successful sends
+	// and patches only); at is the last attempt time either way. The
+	// throttle key includes the proposal brief: a proposal replaced or
+	// cleared on an otherwise unchanged stage is a decision-relevant change
+	// that must re-render at once, never be swallowed by the same-stage
+	// pulse window while other todos coexist. All of it is per issue, so
+	// two issues' ticks in one topic stay independent.
+	pt := c.progressAttemptFor(issue)
+	last, shown, at, hold := pt.last, pt.shown, pt.at, pt.hold
+	uncertain := pt.uncertain
 	now := h.eng.st.now()
-	unchanged := s.Stage == last.Stage && s.NeedsAction == last.NeedsAction && s.Terminal == last.Terminal
-	if s.Equal(last) || (unchanged && (failed || now.Sub(at) < fsProgressThrottle)) {
-		// Identical content, a failed stage without a key change, or a
-		// same-stage pulse inside the throttle window: nothing to render.
+	keyShown := s.Stage == shown.Stage && s.NeedsAction == shown.NeedsAction &&
+		s.Terminal == shown.Terminal && protocol.EqualProposal(s.Proposal, shown.Proposal)
+	// An unconfirmed patch outcome (fsOutcomeUnknown) leaves the card's real
+	// content unknown: Feishu may have applied the attempted summary while
+	// progShown still names the older one, so neither progShown nor the
+	// same-stage key derived from it can vouch for the card. While uncertain,
+	// only an identical re-attempt inside the throttle window is skipped —
+	// bounded, content-identical, never a new business decision and never a
+	// replacement card — and every other authoritative tick re-renders in
+	// place, so the latest authoritative summary converges onto the card
+	// even when it equals the stale progShown (a proposal ended through
+	// another entry while the card may still carry its buttons), and even
+	// when the summary changes again within 30s of the lost attempt (the
+	// old attempt must not block the new proposal from rendering).
+	if uncertain && s.Equal(last) && now.Sub(at) < fsProgressThrottle {
+		h.eng.mu.Unlock()
+		return
+	}
+	if !uncertain && (s.Equal(shown) || (now.Sub(at) < fsProgressThrottle && (s.Equal(last) || keyShown))) {
+		// The card already shows this content, this exact content was just
+		// attempted, or it is a same-stage pulse inside the throttle window:
+		// nothing to render. A definitely failed patch never updates
+		// progShown, so the next tick still sees the difference and recovers
+		// the card in place after the throttle spacing.
 		h.eng.mu.Unlock()
 		return
 	}
 	if cardID == "" {
 		// Persist the reserved sentinel before any network: from now on a
 		// restart, an unknown outcome or a bad message id can never produce
-		// a second card.
-		c.ProgressCardID = fsProgressSentinel
+		// a second card. The slot stays the issue's own.
+		c.setProgressCardIDFor(issue, fsProgressSentinel)
 		if err := h.eng.st.save(); err != nil {
-			c.ProgressCardID = "" // nothing was sent; a later tick may try again
+			c.setProgressCardIDFor(issue, "") // nothing was sent; a later tick may try again
 			h.eng.mu.Unlock()
 			h.logf("intake: feishu 进展卡片未持久化，首发取消: %s", errMessage(err, h.secrets))
 			return
@@ -89,17 +209,80 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	}
 	h.eng.mu.Unlock()
 
+	// The clicked「开始开发」callback patches this same card after the claim
+	// (see createGuarded / claimStartProgressLocked and settleProgressHold).
+	// Wait — outside every lock, bounded by fsProgressHoldWait plus, in the
+	// expired-with-dispatched-display case, the start patch's own bounded
+	// budget. In the ordinary case this progress PATCH reaches the provider
+	// after the start display has returned. The budget expiry is one atomic
+	// decision under the lock: if the callback has not yet claimed the
+	// card's write right, progress claims it — the not-yet-dispatched start
+	// display then yields outright (claimStartCardWrite) and progress is the
+	// only writer on the card in this window. If the callback has already
+	// dispatched its display PATCH, progress MUST NOT send its next
+	// same-card write before that bounded PATCH returns: it keeps waiting on
+	// the hold, which the settling callback closes exactly when its display
+	// write has returned (settleProgressHold). No independent compensation
+	// write exists: at most one writer owns the card in the start window,
+	// and the stale start display can never overwrite newer progress.
+	// Locally guaranteed: no second POST ever; the start callback's display
+	// PATCH is dispatched at most once, and every same-card progress write
+	// strictly follows the returned start PATCH when the display went out.
+	// Not locally guaranteed: a start display that yields is replaced by the
+	// topic fallback notice (a different message), and each write's own
+	// outcome — confirmed, failed or unknown — is reported via the audit
+	// attempt as it lands. The boundary between the local return and the
+	// remote application: this code proves only a total local dispatch
+	// order — no same-card write is sent before the previous bounded write
+	// returned. Nothing here claims anything about the order in which the
+	// provider applies requests after they arrived: no locally verifiable
+	// evidence supports treating provider arrival order as a guarantee;
+	// the audit attempts keep each write's outcome for fact-based
+	// reconciliation instead.
+	if hold != nil {
+		timer := time.NewTimer(fsProgressHoldWait)
+		select {
+		case <-hold:
+			timer.Stop()
+		case <-timer.C:
+			h.eng.mu.Lock()
+			waitSettled := false
+			if c := h.eng.st.st.Convs[cid]; c != nil {
+				if pt := c.progressAttemptFor(issue); pt.hold == hold && !pt.cardWriteHeld {
+					// Progress takes the card's write right atomically and
+					// releases the hold: the callback's display will yield
+					// when it reaches its claim (claimStartCardWrite still
+					// sees the held right even without a hold), and later
+					// ticks see no open start window and proceed directly.
+					pt.cardWriteHeld = true
+					close(pt.hold)
+					pt.hold = nil
+				} else if pt.hold == hold {
+					// The display was dispatched (right held by the
+					// callback): wait for the hold — it only closes after
+					// the bounded display PATCH has returned.
+					waitSettled = true
+				}
+			}
+			h.eng.mu.Unlock()
+			if waitSettled {
+				<-hold
+			}
+		}
+	}
+
 	// The single bounded network step runs outside every lock.
 	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
 	defer cancel()
 	if cardID == "" {
-		card := progressCard(issue, s)
+		card := h.progressCard(issue, s, root)
+		key := fsProgressSendKey(root, issue)
 		f := auditFact{Project: project, Issue: issue, Entry: auditEntryProgressSend,
-			RequestID: "progress-" + root, Version: cardVersion(card),
+			RequestID: key, Version: cardVersion(card),
 			Outcome: auditSent, Effect: "stage=" + s.Stage}
 		att := h.beginAttempt(auditAttemptMeta{Kind: "progress_send", ConvID: cid, Target: root,
-			RequestID: "progress-" + root}, f)
-		id, err := h.cli.sendCard(ctx, root, "progress-"+root, card)
+			RequestID: key}, f)
+		id, err := h.cli.sendCard(ctx, root, key, card)
 		if err == nil && (!validFsID(id) || id == root) {
 			err = failf("feishu 进展卡片首发", "服务返回非法消息号")
 		}
@@ -116,25 +299,32 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		}
 		h.finishAttempt(att, f)
 		h.eng.mu.Lock()
-		defer h.eng.mu.Unlock()
 		if c := h.eng.st.st.Convs[cid]; c != nil {
-			c.ProgressCardID = id
-			c.progLast, c.progAt, c.progFailed = copyProgress(s), now, false
+			c.setProgressCardIDFor(issue, id)
+			pt := c.progressAttemptFor(issue)
+			pt.last, pt.shown, pt.at = copyProgress(s), copyProgress(s), now
+			pt.uncertain = false
 		}
-		if err := h.eng.st.save(); err != nil {
+		saveErr := h.eng.st.save()
+		h.eng.mu.Unlock()
+		if saveErr != nil {
 			// The card exists with this id; in-memory updates keep patching
 			// it until the process exits, and the persisted sentinel still
 			// forbids a repost after a restart.
-			h.logf("intake: feishu 进展卡片消息号未持久化: %s", errMessage(err, h.secrets))
+			h.logf("intake: feishu 进展卡片消息号未持久化: %s", errMessage(saveErr, h.secrets))
 		}
+		// The shared fsRef ledger entry records outside eng.mu: recordFSRef
+		// takes the lock itself (the hub's standing lock convention).
+		h.recordCardFSRef(cid, project, issue, id, "progress")
 		return
 	}
-	card := progressCard(issue, s)
+	card := h.progressCard(issue, s, root)
+	key := fsProgressSendKey(root, issue)
 	f := auditFact{Project: project, Issue: issue, Entry: auditEntryProgressEdit,
-		RequestID: "progress-" + root, MessageID: cardID, Version: cardVersion(card),
+		RequestID: key, MessageID: cardID, Version: cardVersion(card),
 		Outcome: auditConfirmed, Effect: "stage=" + s.Stage}
 	att := h.beginAttempt(auditAttemptMeta{Kind: "progress_patch", ConvID: cid, Target: cardID,
-		RequestID: "progress-" + root}, f)
+		RequestID: key}, f)
 	if err := h.cli.patchCard(ctx, cardID, card); err != nil {
 		f.Outcome = auditFailed
 		if fsOutcomeUnknown(err) {
@@ -143,21 +333,57 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		f.Reason = errMessage(err, h.secrets)
 		h.finishAttempt(att, f)
 		h.logf("intake: feishu 进展卡片更新未确认: %s", errMessage(err, h.secrets))
-		h.markProgress(cid, s, now, true)
+		// A definite failure keeps the card content: shown stays the last
+		// rendered summary, so the next authoritative tick — even with the
+		// identical summary — still sees a difference and recovers the card
+		// in place after the throttle spacing. An unconfirmed outcome may
+		// instead have applied the attempt on the provider: uncertain then
+		// suspends the identical-summary skip until one patch confirms
+		// again, so the latest authoritative summary always corrects the
+		// card in place. State is per issue, so two issues' ticks in one
+		// topic stay independent.
+		h.markProgressAttempt(cid, issue, s, now, fsOutcomeUnknown(err))
 		return
 	}
 	h.finishAttempt(att, f)
-	h.markProgress(cid, s, now, false)
+	h.markProgress(cid, issue, s, now)
+	// #954: a confirmed same-card PATCH is itself evidence that this exact
+	// message still carries the issue's card — re-bind a still pre-issue
+	// start ref (yielded display, restart recovery, lost display confirm)
+	// so quoting never keeps the stale pre-issue locator. A failed or
+	// unknown PATCH above records nothing.
+	h.bindStartCardFSRef(cid, project, issue, cardID)
 }
 
-// markProgress records one attempt's outcome on the conversation. progLast
-// drives the identical-summary skip and the throttle; progFailed suppresses
-// same-stage retries until the stage or the action flag changes.
-func (h *feishuHub) markProgress(convID string, s protocol.ProgressSummary, at time.Time, failed bool) {
+// markProgress records one successfully rendered summary on the issue's
+// attempt state: last and shown then drive the identical-summary skip, at
+// the throttle spacing, and a confirmed render ends any earlier
+// uncertainty.
+func (h *feishuHub) markProgress(convID, issue string, s protocol.ProgressSummary, at time.Time) {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
 	if c := h.eng.st.st.Convs[convID]; c != nil {
-		c.progLast, c.progAt, c.progFailed = copyProgress(s), at, failed
+		pt := c.progressAttemptFor(issue)
+		pt.last, pt.shown, pt.at = copyProgress(s), copyProgress(s), at
+		pt.uncertain = false
+	}
+}
+
+// markProgressAttempt records a failed attempt's time and content without
+// touching the rendered summary. An unconfirmed outcome sets uncertain,
+// because the provider may have applied the attempt; a definite failure
+// never clears an existing uncertainty — after an unknown answer the
+// card's real content stays unknown no matter how many later attempts fail
+// outright, and only a confirmed render (markProgress) may end it.
+func (h *feishuHub) markProgressAttempt(convID, issue string, s protocol.ProgressSummary, at time.Time, unknown bool) {
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	if c := h.eng.st.st.Convs[convID]; c != nil {
+		pt := c.progressAttemptFor(issue)
+		pt.last, pt.at = copyProgress(s), at
+		if unknown {
+			pt.uncertain = true
+		}
 	}
 }
 
@@ -182,7 +408,7 @@ func copyProgress(s protocol.ProgressSummary) protocol.ProgressSummary {
 // progressCard renders the status card from safe business facts only: the
 // issue number, stage, pulse, per-member display lines and the existing
 // issue/PR links. No buttons, no free-form platform detail.
-func progressCard(issue string, s protocol.ProgressSummary) map[string]any {
+func (h *feishuHub) progressCard(issue string, s protocol.ProgressSummary, root string) map[string]any {
 	color, action := "blue", "当前无需你操作"
 	switch {
 	case s.Terminal:
@@ -200,6 +426,13 @@ func progressCard(issue string, s protocol.ProgressSummary) map[string]any {
 		md += "\n最近活跃 " + at
 	}
 	md += "\n" + action
+	// The open body proposal renders inline with its two signed decision
+	// buttons, reusing the standalone proposal card's excerpt bounds, copy
+	// and binding rules (digest = the proposal's own version token, the
+	// original proposer authorizes at run time). Ordinary replies never
+	// decide; the buttons live on this card only while this exact proposal
+	// version is still the open one.
+	extra := h.proposalButtons(issue, s, root, &md)
 	// The newest milestone surfaces in the default body — compact one-liner:
 	// time + actor + summary — never more than one line however many events
 	// the Server projects.
@@ -227,9 +460,40 @@ func progressCard(issue string, s protocol.ProgressSummary) map[string]any {
 		return m
 	}
 	md = compose(memberBlock(s.Members, func(block string) int {
-		return progressCardSize(issue, color, compose(block))
+		return progressCardSize(issue, color, compose(block), extra)
 	}, fsProgressCardBytes))
-	return renderProgressCard(issue, color, md, milestonePanel(issue, color, md, s.Milestones))
+	return renderProgressCard(issue, color, md, extra, milestonePanel(issue, color, md, extra, s.Milestones))
+}
+
+// proposalButtons renders the open body proposal's section onto the
+// progress card body and returns the two signed decision buttons plus the
+// fallback guidance as the card's extra elements. prop nil or tokenless
+// means no decision entry: the markdown stays untouched and no button is
+// ever rendered without an exact proposal token to bind to.
+func (h *feishuHub) proposalButtons(issue string, s protocol.ProgressSummary, root string, md *string) []any {
+	prop := s.Proposal
+	if prop == nil || prop.ID == "" {
+		return nil
+	}
+	var lines []string
+	if prop.Reason != "" {
+		lines = append(lines, "原因："+clipRunes(prop.Reason, protocol.ProgressProposalReasonRunes))
+	}
+	lines = append(lines,
+		"提议标题："+clipRunes(prop.Title, protocol.ProgressProposalTitleRunes),
+		"提议正文：\n"+clipRunes(prop.Body, protocol.ProgressProposalBodyRunes),
+		"只有下方按钮会确认或拒绝；普通回复不构成确认。")
+	*md += "\n\n**正文修改提案待确认**\n" + strings.Join(lines, "\n")
+	sign := func(action string) cardBind {
+		return cardBind{App: h.cfg.AppID, Project: h.cfg.Project, Issue: issue,
+			Root: root, Status: clipRunes(prop.Status, protocol.ProgressProposalStatusRunes),
+			Digest: prop.ID, Action: action}.signed(h.cfg.AppSecret)
+	}
+	return []any{
+		cardButton("adopt_body_btn", "采纳修改", sign("adopt_body"), false),
+		cardButton("reject_body_btn", "拒绝修改", sign("reject_body"), false),
+		map[string]any{"tag": "markdown", "content": "若卡片未启用，请到 Web Console 这张工单操作。"},
+	}
 }
 
 // milestonePanel renders the default-collapsed Feishu Schema 2.0
@@ -240,11 +504,11 @@ func progressCard(issue string, s protocol.ProgressSummary) map[string]any {
 // latest-milestone body line included — and folds from the tail; when even
 // one line cannot fit, or every milestone sanitizes empty, the panel is
 // omitted whole and the main progress card stays untouched.
-func milestonePanel(issue, color, md string, milestones []protocol.ProgressMilestone) map[string]any {
+func milestonePanel(issue, color, md string, extra []any, milestones []protocol.ProgressMilestone) map[string]any {
 	if len(milestones) == 0 {
 		return nil
 	}
-	skeleton := cardJSON(renderProgressCard(issue, color, md, map[string]any{
+	skeleton := cardJSON(renderProgressCard(issue, color, md, extra, map[string]any{
 		"tag": "collapsible_panel", "expanded": false,
 		"header":   map[string]any{"title": map[string]any{"tag": "markdown", "content": ""}},
 		"elements": []any{map[string]any{"tag": "markdown", "content": ""}},
@@ -281,8 +545,8 @@ func milestonePanel(issue, color, md string, milestones []protocol.ProgressMiles
 // given markdown body without marshalling the whole card: the skeleton's
 // cost with an empty body plus the body's escaped cost. Map key order does
 // not change the total length, so the arithmetic is exact.
-func progressCardSize(issue, color, md string) int {
-	skeleton := cardJSON(renderProgressCard(issue, color, "", nil))
+func progressCardSize(issue, color, md string, extra []any) int {
+	skeleton := cardJSON(renderProgressCard(issue, color, "", extra, nil))
 	if skeleton == nil {
 		return fsProgressCardBytes + 1
 	}
@@ -320,8 +584,9 @@ func cardJSON(card map[string]any) []byte {
 // markdown body. md carries only safe business facts; panel, when non-nil,
 // is the pre-sized default-collapsed milestone collapsible_panel appended
 // after the body markdown.
-func renderProgressCard(issue, color, md string, panel map[string]any) map[string]any {
+func renderProgressCard(issue, color, md string, extra []any, panel map[string]any) map[string]any {
 	elements := []any{map[string]any{"tag": "markdown", "content": md}}
+	elements = append(elements, extra...)
 	if panel != nil {
 		elements = append(elements, panel)
 	}
