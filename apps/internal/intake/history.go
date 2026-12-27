@@ -133,13 +133,13 @@ func resolveRoundMessages(q dialog.Request) roundResolution {
 // recoveredContext is the bounded context recovered for one round: the
 // ordered history to render, honest non-blocking notes (intentional bounds,
 // version changes, recovery summaries), archived repository evidence with
-// its verification outcome, and blocking gaps that must keep a write at
-// zero when the usable inputs cannot establish the confirmed scope.
+// its verification outcome. Archived evidence gaps stay notes and never
+// block: the write gate lives with the current round's own declared reads
+// (roundGuard) and the message-archive integrity (#995).
 type recoveredContext struct {
 	Hist     []message
 	Notes    []string
 	Evidence []evidenceItem
-	Blocking []string
 	// Complete reports whether the round's required message coverage was
 	// fully recovered: no backfill or catch-up was needed, or the read
 	// succeeded to the end of the archive. A bootstrap round (a new or
@@ -218,10 +218,9 @@ func recoverConversation(ctx context.Context, reader archiveReader, open func(co
 	// discussion.
 	if native {
 		if startRound {
-			evidence, evNotes, evBlocking := recoverRepositoryEvidence(ctx, reader, open, q, out.Hist, startRound)
+			evidence, evNotes := recoverRepositoryEvidence(ctx, reader, open, q, out.Hist)
 			out.Evidence = evidence
 			out.Notes = evNotes
-			out.Blocking = evBlocking
 		}
 		out.Complete = true
 		// Catch-up (#998): accepted main-discussion messages archived after
@@ -287,8 +286,8 @@ func recoverConversation(ctx context.Context, reader archiveReader, open func(co
 			out.Complete = true
 			return out
 		}
-		evidence, evNotes, evBlocking := recoverRepositoryEvidence(ctx, reader, open, q, out.Hist, false)
-		out.Evidence, out.Notes, out.Blocking = evidence, evNotes, evBlocking
+		evidence, evNotes := recoverRepositoryEvidence(ctx, reader, open, q, out.Hist)
+		out.Evidence, out.Notes = evidence, evNotes
 		out.Complete = true
 		return out
 	}
@@ -387,10 +386,9 @@ func recoverConversation(ctx context.Context, reader archiveReader, open func(co
 	// assertions stored as messages are conversation text, never verified
 	// evidence; only real archived tool calls are recovered, and each is
 	// checked against the current project snapshot.
-	evidence, evNotes, evBlocking := recoverRepositoryEvidence(ctx, reader, open, q, out.Hist, startRound)
+	evidence, evNotes := recoverRepositoryEvidence(ctx, reader, open, q, out.Hist)
 	out.Evidence = evidence
 	out.Notes = append(notes, evNotes...)
-	out.Blocking = evBlocking
 	return out
 }
 

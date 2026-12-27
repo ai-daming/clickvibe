@@ -38,10 +38,10 @@ const (
 // not establish the fact, so it must not be treated as verified evidence).
 type evidenceItem struct {
 	Tool, Path, Query, Filter, Input string
-	// Ops holds the write operations the archived read explicitly declared
-	// itself required evidence for (the roundGuard operations marker). An
-	// empty set means an exploratory or legacy read that never blocks.
-	Ops                           []string
+	// Start is the cv_read start line parsed once from the full archived
+	// tool Input, before the display copy is clipped. Verification, the
+	// dedupe identity and the evidence label all use this stored value.
+	Start                         int
 	CallKey                       string
 	CallSeq                       int64
 	CallTime                      string
@@ -59,15 +59,14 @@ type evidenceItem struct {
 // separate evidence) and verifies each against the current project snapshot
 // through the existing source access.
 //
-// Blocking is gated per item, never operation-wide (#995): an archival gap
-// blocks an operation round only when the archived read itself declared a
-// write operation (the roundGuard operations marker) and its fact is still
-// unresolvable. A scan or paging failure, and a failed snapshot
-// verification of an undeclared or unrelated read, stay honest bounded
-// notes and never pause the write by themselves; the current round's own
-// declared fresh reads still go through the round guard.
-func recoverRepositoryEvidence(ctx context.Context, reader archiveReader, open func(context.Context) (protocol.Source, error), q dialog.Request, hist []message, operationRound bool) ([]evidenceItem, []string, []string) {
-	var notes, blocking []string
+// Archived evidence never blocks a write (#995): a scan or paging failure,
+// and a failed snapshot verification — of an undeclared exploratory read
+// or of a previously declared but no-longer-relevant archived read — stay
+// honest bounded notes. The write gate lives entirely with the current
+// round's own declared reads through the round guard, and with the
+// message-archive integrity the caller enforces.
+func recoverRepositoryEvidence(ctx context.Context, reader archiveReader, open func(context.Context) (protocol.Source, error), q dialog.Request, hist []message) ([]evidenceItem, []string) {
+	var notes []string
 	// Full scan of this conversation's archived call records, bounded only
 	// by the paging budget; exhausting it is reported as a gap instead of
 	// silently dropping evidence.
@@ -115,7 +114,7 @@ func recoverRepositoryEvidence(ctx context.Context, reader archiveReader, open f
 		notes = append(notes, boundedNote("历史调用留证超过分页上限，部分调用未回查；未展开的调用不作为已核实依据。"))
 	}
 	if len(callRecs) == 0 {
-		return nil, notes, blocking
+		return nil, notes
 	}
 
 	type keyed struct {
@@ -137,14 +136,14 @@ func recoverRepositoryEvidence(ctx context.Context, reader archiveReader, open f
 			// guard's readTarget — so reads of one path from different starts
 			// stay separate evidence and a later whole-file read never erases
 			// the provenance of an earlier line-scoped read.
-			k := item.Tool + "\x00" + item.Path + "\x00" + strconv.Itoa(normalizedReadStart(readStart(item.Input))) + "\x00" + item.Query + "\x00" + item.Filter
+			k := item.Tool + "\x00" + item.Path + "\x00" + strconv.Itoa(normalizedReadStart(item.Start)) + "\x00" + item.Query + "\x00" + item.Filter
 			if old, exists := latest[k]; !exists || rec.Seq >= old.seq {
 				latest[k] = keyed{item: item, seq: rec.Seq}
 			}
 		}
 	}
 	if len(latest) == 0 {
-		return nil, notes, blocking
+		return nil, notes
 	}
 	items := make([]evidenceItem, 0, len(latest))
 	for _, e := range latest {
@@ -169,16 +168,13 @@ func recoverRepositoryEvidence(ctx context.Context, reader archiveReader, open f
 			}
 			note := boundedNote("核实归档证据失败：" + evidenceLabel(*it) + "（" + it.Reason + "）")
 			notes = append(notes, note)
-			if operationRound && len(it.Ops) > 0 {
-				blocking = append(blocking, note)
-			}
 			continue
 		}
 		var current string
 		var err error
 		switch it.Tool {
 		case "cv_read":
-			current, err = src.Read(ctx, it.Path, readStart(it.Input))
+			current, err = src.Read(ctx, it.Path, it.Start)
 		case "cv_search":
 			current, err = src.Search(ctx, it.Query)
 		case "cv_files":
@@ -187,15 +183,12 @@ func recoverRepositoryEvidence(ctx context.Context, reader archiveReader, open f
 		if err != nil {
 			it.Status = "unverified"
 			it.Reason = failureReason(err)
+			// Honest note, never a barrier (#995): an archived read whose
+			// current fact cannot be re-established — however it was declared
+			// back then — stays a visible unverified note; the current round's
+			// own declared reads gate the write through the round guard.
 			note := boundedNote("核实归档证据失败：" + evidenceLabel(*it) + "（" + it.Reason + "）")
 			notes = append(notes, note)
-			// Gated, not operation-wide (#995): only a read the archived call
-			// itself declared as required evidence for a write blocks the
-			// operation round while its fact stays unresolvable. Undeclared
-			// (exploratory or legacy) reads — however unrelated — never do.
-			if operationRound && len(it.Ops) > 0 {
-				blocking = append(blocking, note)
-			}
 			continue
 		}
 		it.Current = current
@@ -206,13 +199,13 @@ func recoverRepositoryEvidence(ctx context.Context, reader archiveReader, open f
 			it.Status = "changed"
 		}
 	}
-	return items, notes, blocking
+	return items, notes
 }
 
 func evidenceLabel(it evidenceItem) string {
 	switch it.Tool {
 	case "cv_read":
-		if start := normalizedReadStart(readStart(it.Input)); start > 1 {
+		if start := normalizedReadStart(it.Start); start > 1 {
 			return "读取文件 " + it.Path + "（自第 " + strconv.Itoa(start) + " 行起）"
 		}
 		return "读取文件 " + it.Path
@@ -241,18 +234,16 @@ func evidenceFromTool(rec protocol.IntakeRecord, tool protocol.IntakeToolCall) (
 		CallKind: rec.Call.Kind, CallModel: rec.Call.Model, CallCLI: rec.Call.CLI,
 		Archived: text, ArchivedDigest: digestText(text),
 	}
+	// Parse the structured arguments once from the full archived Input;
+	// the stored Input field is a bounded display copy that may cut the
+	// JSON short, so verification, identity and label must never re-parse
+	// it.
 	var args struct {
 		Path, Query, Filter string
 		Start               int
-		Operations          []string
 	}
 	if json.Unmarshal([]byte(tool.Input), &args) == nil {
-		it.Path, it.Query, it.Filter = args.Path, args.Query, args.Filter
-		for _, o := range args.Operations {
-			if o == "draft" || o == "create" {
-				it.Ops = append(it.Ops, o)
-			}
-		}
+		it.Path, it.Query, it.Filter, it.Start = args.Path, args.Query, args.Filter, args.Start
 	} else if tool.Name == "cv_read" {
 		it.Path = strings.TrimSpace(tool.Input)
 	}
@@ -260,12 +251,6 @@ func evidenceFromTool(rec protocol.IntakeRecord, tool protocol.IntakeToolCall) (
 		return evidenceItem{}, false
 	}
 	return it, true
-}
-
-func readStart(input string) int {
-	var args struct{ Start int }
-	_ = json.Unmarshal([]byte(input), &args)
-	return args.Start
 }
 
 func decodeToolOutput(raw string) (text string, isErr bool, ok bool) {

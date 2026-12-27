@@ -229,7 +229,7 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 			return result, errors.New("会话引导历史不完整，未启动模型；本轮输入已保留，请稍后重试")
 		}
 	}
-	guard := newRoundGuard(recovered)
+	guard := newRoundGuard()
 	// A resumed native session already carries the conversation memory, so
 	// the prompt sends only the current event; the system-provided verified
 	// evidence and recovery notes stay, and the history section is omitted.

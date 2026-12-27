@@ -97,21 +97,8 @@ func buildDiscussPromptWithContext(project string, hist []message, cur *message,
 	var b strings.Builder
 	b.WriteString(modelInstructions)
 	b.WriteString("\n\n# Context\n\n## Project\n\n" + project + "\n\n")
-	if len(recovered.Notes) > 0 || len(recovered.Blocking) > 0 {
+	if len(recovered.Notes) > 0 {
 		b.WriteString("## Recovery Notes\n\n")
-		if len(recovered.Blocking) > 0 {
-			// The model must know a submission would be held before it
-			// burns the round on a write: name the gap so it can retry the
-			// failed read or use an alternative within this same round.
-			b.WriteString("- 以下关键依据未能核实或读取，本轮在补齐或改用替代读取之前不会提交草稿或建单：")
-			for i, note := range recovered.Blocking {
-				if i > 0 {
-					b.WriteString("；")
-				}
-				b.WriteString(boundedNote(note))
-			}
-			b.WriteString("\n\n")
-		}
 		for _, note := range recovered.Notes {
 			b.WriteString("- " + boundedNote(note) + "\n")
 		}

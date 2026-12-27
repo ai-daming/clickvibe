@@ -57,29 +57,25 @@ func TestSplitDeclaredOpsStripsMarker(t *testing.T) {
 }
 
 // An ordinary exploratory read failure is a side observation: it never
-// blocks draft or create. Required archive gaps from recovery block both.
-func TestRoundGuardSideFailureVersusRequiredGap(t *testing.T) {
-	g := newRoundGuard(recoveredContext{})
+// does not block draft or create. Archived evidence gaps never block
+// (#995): the guard carries only the current round's own declared gaps.
+func TestRoundGuardSideFailureStaysNonBlocking(t *testing.T) {
+	g := newRoundGuard()
 	var seen []string
 	guardObserve(t, g, "cv_read", `{"path":"docs/unrelated.md"}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
 	if g.blocking("draft") || g.blocking("create") {
 		t.Fatalf("undeclared side failure must not block: %+v", g.failures)
 	}
 
-	rec := newRoundGuard(recoveredContext{Blocking: []string{"归档证据回查失败：测试"}})
-	if !rec.blocking("draft") || !rec.blocking("create") {
-		t.Fatal("required archive gap must block both operations")
-	}
-	// The side failure stays visible for honesty without becoming a block.
-	if reply := rec.reply("create"); !strings.Contains(reply, "归档证据回查失败") {
-		t.Fatalf("required gap must be named: %s", reply)
+	if reply := g.reply("create"); strings.Contains(reply, "本轮未创建工单：") {
+		t.Fatalf("a side failure alone must never pause the write: %s", reply)
 	}
 }
 
 func TestRoundGuardDeclaredGapIsOperationSpecific(t *testing.T) {
 	var seen []string
 	mk := func(ops string) *roundGuard {
-		g := newRoundGuard(recoveredContext{})
+		g := newRoundGuard()
 		guardObserve(t, g, "cv_read", `{"path":"docs/a.md","operations":`+ops+`}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
 		return g
 	}
@@ -101,7 +97,7 @@ func TestRoundGuardDeclaredGapIsOperationSpecific(t *testing.T) {
 }
 
 func TestRoundGuardRetryResolvesDeclaredGap(t *testing.T) {
-	g := newRoundGuard(recoveredContext{})
+	g := newRoundGuard()
 	var seen []string
 	guardObserve(t, g, "cv_read", `{"path":"a.go","operations":["create"]}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
 	if !g.blocking("create") {
@@ -123,7 +119,7 @@ func TestRoundGuardRetryResolvesDeclaredGap(t *testing.T) {
 // result, an undeclared search, a search declared only for another
 // operation, or a success recorded before the failure — resolve nothing.
 func TestRoundGuardAlternativeProofVersusUnrelatedSuccess(t *testing.T) {
-	g := newRoundGuard(recoveredContext{})
+	g := newRoundGuard()
 	var seen []string
 	// Unrelated success happens first: it must not pre-resolve anything.
 	guardObserve(t, g, "cv_read", `{"path":"other.go"}`, modeltools.Reply("other", nil), &seen)
@@ -157,7 +153,7 @@ func TestRoundGuardAlternativeProofVersusUnrelatedSuccess(t *testing.T) {
 	}
 
 	// Search gaps resolve only through an identical successful retry.
-	s := newRoundGuard(recoveredContext{})
+	s := newRoundGuard()
 	guardObserve(t, s, "cv_search", `{"query":"auth","operations":["draft"]}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
 	guardObserve(t, s, "cv_search", `{"query":"login"}`, modeltools.Reply("a.go:1:hit\n", nil), &seen)
 	if !s.blocking("draft") {
@@ -170,7 +166,7 @@ func TestRoundGuardAlternativeProofVersusUnrelatedSuccess(t *testing.T) {
 }
 
 func TestRoundGuardReplyNamesOperationAndSideFailures(t *testing.T) {
-	g := newRoundGuard(recoveredContext{Blocking: []string{"归档证据回查失败：测试"}})
+	g := newRoundGuard()
 	var seen []string
 	guardObserve(t, g, "cv_read", `{"path":"docs/a.md","operations":["create"]}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
 	guardObserve(t, g, "cv_files", `{"filter":"docs"}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
@@ -180,9 +176,6 @@ func TestRoundGuardReplyNamesOperationAndSideFailures(t *testing.T) {
 	}
 	if !strings.Contains(reply, "docs/a.md") || strings.Contains(reply, "列出项目文件失败") {
 		t.Fatalf("reply must list the declared create gap and not the undeclared side failure: %s", reply)
-	}
-	if !strings.Contains(reply, "归档证据回查失败") {
-		t.Fatalf("required archive gap must appear: %s", reply)
 	}
 	if !strings.Contains(reply, "旁支读取失败") || !strings.Contains(reply, "不影响本次提交") {
 		t.Fatalf("tolerated side failures must be reported honestly: %s", reply)
@@ -200,7 +193,7 @@ func TestRoundGuardReplyNamesOperationAndSideFailures(t *testing.T) {
 // "draft" declaration survives a later retry that declares only
 // "create" (union), and the failure stays a gap for both operations.
 func TestRoundGuardRepeatedDeclarationsAccumulateOps(t *testing.T) {
-	g := newRoundGuard(recoveredContext{})
+	g := newRoundGuard()
 	var seen []string
 	guardObserve(t, g, "cv_read", `{"path":"a.go","operations":["draft"]}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
 	if !g.blocking("draft") || g.blocking("create") {
@@ -220,7 +213,7 @@ func TestRoundGuardRepeatedDeclarationsAccumulateOps(t *testing.T) {
 // A failed retry without the marker, or with a malformed marker, must not
 // silently clear a valid existing gap.
 func TestRoundGuardUndeclaredOrMalformedRetryKeepsGap(t *testing.T) {
-	g := newRoundGuard(recoveredContext{})
+	g := newRoundGuard()
 	var seen []string
 	guardObserve(t, g, "cv_read", `{"path":"a.go","operations":["create"]}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
 	guardObserve(t, g, "cv_read", `{"path":"a.go"}`, modeltools.Reply("", errors.New("again")), &seen)
@@ -237,7 +230,7 @@ func TestRoundGuardUndeclaredOrMalformedRetryKeepsGap(t *testing.T) {
 // proves nothing about a failed read of different lines of the same file,
 // and absent start is the same target as start 1.
 func TestRoundGuardReadStartIsPartOfTarget(t *testing.T) {
-	g := newRoundGuard(recoveredContext{})
+	g := newRoundGuard()
 	var seen []string
 	guardObserve(t, g, "cv_read", `{"path":"a.go","start":300,"operations":["create"]}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
 	if !g.blocking("create") {
@@ -256,7 +249,7 @@ func TestRoundGuardReadStartIsPartOfTarget(t *testing.T) {
 	}
 
 	// Absent start and start 1 are one normalized target.
-	n := newRoundGuard(recoveredContext{})
+	n := newRoundGuard()
 	guardObserve(t, n, "cv_read", `{"path":"b.go","operations":["draft"]}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
 	guardObserve(t, n, "cv_read", `{"path":"b.go","start":1}`, modeltools.Reply("content", nil), &seen)
 	if n.blocking("draft") {
@@ -270,7 +263,7 @@ func TestRoundGuardReadStartIsPartOfTarget(t *testing.T) {
 // matched line at or after the start from a same-operation search
 // resolves it — scoped to the operations it declared.
 func TestRoundGuardSearchProofReachesRequestedLines(t *testing.T) {
-	g := newRoundGuard(recoveredContext{})
+	g := newRoundGuard()
 	var seen []string
 	guardObserve(t, g, "cv_read", `{"path":"a.go","start":300,"operations":["create"]}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
 	// False positive: real matched content of a.go, but at line 12 — not
@@ -286,7 +279,7 @@ func TestRoundGuardSearchProofReachesRequestedLines(t *testing.T) {
 	}
 	// Same proof for a full-file read (absent start): any matched line of a
 	// same-operation declared search works.
-	f := newRoundGuard(recoveredContext{})
+	f := newRoundGuard()
 	guardObserve(t, f, "cv_read", `{"path":"c.go","operations":["draft"]}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
 	guardObserve(t, f, "cv_search", `{"query":"z","operations":["draft"]}`, modeltools.Reply("c.go:7:hit\n", nil), &seen)
 	if f.blocking("draft") {
@@ -299,7 +292,7 @@ func TestRoundGuardSearchProofReachesRequestedLines(t *testing.T) {
 // leaves the other operation blocked; a later exploratory failure of the
 // same target cannot reopen the resolved operation.
 func TestRoundGuardSearchProofScopedPerOperation(t *testing.T) {
-	g := newRoundGuard(recoveredContext{})
+	g := newRoundGuard()
 	var seen []string
 	guardObserve(t, g, "cv_read", `{"path":"a.go","start":30,"operations":["draft","create"]}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
 	if !g.blocking("draft") || !g.blocking("create") {
@@ -327,7 +320,7 @@ func TestRoundGuardSearchProofScopedPerOperation(t *testing.T) {
 // are named only up to a fixed cap, the rest are counted, and each named
 // gap keeps its useful cause.
 func TestRoundGuardReplyBoundsTotalDiagnostic(t *testing.T) {
-	g := newRoundGuard(recoveredContext{})
+	g := newRoundGuard()
 	var seen []string
 	for i := 0; i < maxReplyGaps+3; i++ {
 		guardObserve(t, g, "cv_read", fmt.Sprintf(`{"path":"p%d.md","operations":["create"]}`, i), modeltools.Reply("", fmt.Errorf("boom %d", i)), &seen)

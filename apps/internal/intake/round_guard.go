@@ -11,20 +11,17 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 )
 
-// roundGuard keeps a round from writing when required evidence is still
-// missing (#949, #998). Two classes of gaps exist, and they block
-// differently:
+// roundGuard keeps a round from writing when the current round's declared
+// evidence is still missing (#949, #998). Archived evidence gaps stay
+// honest notes and never block (#995); the guard's own class of gap is:
 //
-//  1. Required archive gaps from recovery/verification (missing historical
-//     messages or unverified repository evidence that the round's writes
-//     genuinely depend on). They block both draft and create.
-//  2. Declared in-round read gaps: a read tool (cv_read, cv_search,
+//  1. Declared in-round read gaps: a read tool (cv_read, cv_search,
 //     cv_files, cv_material) the model explicitly marked with the optional
 //     operations argument ("draft", "create" or both) as required evidence
-//     for the operation it is preparing. Such a gap blocks only the
-//     operations it was declared for, and only while it stays unresolved.
-//     Ordinary exploratory reads omit the marker; their failures are
-//     recorded for honesty but never block.
+//     the operation it is preparing. Such a gap blocks only the operations
+//     it was declared for, and only while it stays unresolved. Ordinary
+//     exploratory reads omit the marker; their failures are recorded for
+//     honesty but never block.
 //
 // A declared gap resolves when the same normalized target is later read
 // successfully — an identical retry, or a provable same-fact verification
@@ -53,7 +50,6 @@ import (
 type roundGuard struct {
 	mu            sync.Mutex
 	seq           int
-	required      []string
 	failures      map[string]*gapRecord
 	verified      map[string]int
 	verifiedLines map[string]map[int]*lineProof
@@ -83,12 +79,8 @@ type gapRecord struct {
 	ops    map[string]bool
 }
 
-func newRoundGuard(rec recoveredContext) *roundGuard {
-	g := &roundGuard{failures: map[string]*gapRecord{}, verified: map[string]int{}, verifiedLines: map[string]map[int]*lineProof{}}
-	for _, b := range rec.Blocking {
-		g.required = append(g.required, boundedNote(b))
-	}
-	return g
+func newRoundGuard() *roundGuard {
+	return &roundGuard{failures: map[string]*gapRecord{}, verified: map[string]int{}, verifiedLines: map[string]map[int]*lineProof{}}
 }
 
 // splitDeclaredOps removes the optional operations marker from a read
@@ -228,15 +220,15 @@ func searchLines(text string) []struct {
 }
 
 // blocking reports whether the named operation ("draft" or "create") must
-// pause: required archive gaps block both operations; a declared read gap
-// blocks only its operations while unresolved.
+// pause: a declared current-round read gap blocks only its operations while
+// unresolved; archived evidence never blocks (#995).
 func (g *roundGuard) blocking(op string) bool {
 	if g == nil {
 		return false
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return len(g.required) > 0 || g.unresolved(op) > 0
+	return g.unresolved(op) > 0
 }
 
 // unresolved counts declared gaps of op that no later same-target success
@@ -395,13 +387,6 @@ func (g *roundGuard) reply(op string) string {
 	}
 	seen := map[string]bool{}
 	var gaps []string
-	for _, b := range g.required {
-		b = boundedNote(b)
-		if b != "" && !seen[b] {
-			seen[b] = true
-			gaps = append(gaps, b)
-		}
-	}
 	keys := make([]string, 0, len(g.failures))
 	side := 0
 	for k, f := range g.failures {
