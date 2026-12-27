@@ -22,6 +22,7 @@ func TestClaimArtifactDownload(t *testing.T) {
 	if err := os.MkdirAll(s.artifactDir(j.Project.Name, j.Issue.ID), 0700); err != nil {
 		t.Fatal(err)
 	}
+	s.EnableConsoleLogin()
 	h := s.Handler("runner", "admin", "secret", http.NotFoundHandler())
 	data := "browser evidence\x00\x01"
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(data)))

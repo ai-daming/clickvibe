@@ -14,6 +14,7 @@ import (
 func TestHTTPExecutionBoundary(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, false)
+	s.EnableConsoleLogin()
 	ui := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
 	h := s.Handler("private", "admin", "pass", ui)
 	call := func(path, token, claim string) *httptest.ResponseRecorder {

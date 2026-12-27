@@ -127,6 +127,7 @@ Standard Ubuntu installation root: `~/.local/clickvibe/` with user units `clickv
 ## 5. Credential Isolation & Process Hygiene
 
 - `CV_SERVER_TOKEN` (Server + Runner), `CV_INTAKE_TOKEN` (Server + Intake), and `CV_ADMIN_PASSWORD` (Server only) **must be three distinct random values**. Server refuses to start if any two collide.
+- **Web Console login (`console_login`)** is off by default: the console is open to whoever can reach the Server. Enabling it requires an explicit `admin` username plus `CV_ADMIN_PASSWORD`; console sessions are signed, HttpOnly, same-site, and expire after 12 hours, and console auth failures never send a Basic challenge.
 - When launching services from an interactive shell, `unset` all three variables first so unrelated child processes never inherit the wrong secret.
 - Run `clickvibe-intake` under an OS account that has **no** on-disk Git/SSH credentials (`~/.ssh`, `~/.git-credentials`); environment-variable filtering cannot isolate credentials stored on disk under the same UID.
 - Never place secrets, tokens, or private paths inside `skills` files configured in `runner.json` — their contents are injected into model inputs and archived in execution logs.

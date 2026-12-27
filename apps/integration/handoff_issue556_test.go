@@ -109,6 +109,7 @@ func handoffStart(t *testing.T, pr p.Project, hostRoot, archive, dataDir, modelD
 	// Production wiring (clickvibe-server main.go): the connector's
 	// persistent material store backs the claim-bound evidence entry.
 	desk.SetEvidenceSource(ui)
+	desk.EnableConsoleLogin()
 	console := httptest.NewServer(desk.Handler(handoffExec, "admin", handoffConsole, ui))
 	t.Cleanup(console.Close)
 	if callbacks != nil {
@@ -312,9 +313,11 @@ func TestIntakeHandoffEvidenceThroughProductionPaths(t *testing.T) {
 	}
 
 	// The Intake callback channel denies an unknown scope and a wrong token:
-	// the one-round capability is gone the moment the round ended.
-	if r := handoffCall(t, "GET", console.URL, "", "", "admin", "wrong", nil); r.code != 401 {
-		t.Fatalf("wrong console identity accepted: %d", r.code)
+	// the one-round capability is gone the moment the round ended. A wrong
+	// console identity on a console navigation gets only the login page,
+	// never the console view.
+	if r := handoffCall(t, "GET", console.URL, "", "", "admin", "wrong", nil); r.code != 200 || !strings.Contains(string(r.body), `action="/api/console/login"`) {
+		t.Fatalf("wrong console identity accepted: %d %s", r.code, r.body)
 	}
 
 	// Intake stops and the whole server cold-restarts: new desk, new

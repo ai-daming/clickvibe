@@ -22,8 +22,16 @@ func matches(got, want string) bool {
 }
 func (s *Server) Handler(secret, user, password string, desk http.Handler, extraSecrets ...string) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		// The liveness probe stays reachable and method-bound on its own
+		// route: with the console open by default a non-GET probe can never
+		// fall through to the desk.
 		w.Header().Set("Cache-Control", "no-store")
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			http.Error(w, "GET required", http.StatusMethodNotAllowed)
+			return
+		}
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc(execPath, func(w http.ResponseWriter, r *http.Request) {
@@ -265,18 +273,41 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 		}
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		// The Server's own management authentication is the single authority
-		// for console admin rights: the desk reads the verified identity from
-		// the request context, never from anything the client controls.
+		// The Server's own console gate is the single authority for console
+		// admin rights: the desk reads the verified identity from the request
+		// context, never from anything the client controls.
 		managed := ""
-		if r.URL.Path != "/feishu/webhook" {
-			u, pw, ok := r.BasicAuth()
-			if !ok || !matches(u, user) || !matches(pw, password) {
-				w.Header().Set("WWW-Authenticate", `Basic realm="ClickVibe", charset="UTF-8"`)
-				http.Error(w, "console authentication required", 401)
+		switch {
+		case r.URL.Path == "/feishu/webhook":
+			// The Feishu channel keeps its own verification boundary.
+		case s.consoleLogin:
+			// #995: the in-site login gate covers the console SPA and its deep
+			// links, the data and status reads, the write endpoints and the
+			// download and stream routes alike. Failures answer 401 without a
+			// Basic challenge — the browser never sees a credentials popup.
+			if r.URL.Path == consoleLoginPath {
+				s.serveConsoleLogin(w, r, user, secret, password)
 				return
 			}
-			managed = u
+			if !consoleAuthed(r, user, secret, password, s.now()) {
+				if r.Method == http.MethodGet && !strings.HasPrefix(r.URL.Path, "/api/") {
+					serveConsoleLoginPage(w, r)
+				} else {
+					w.Header().Set("Cache-Control", "no-store")
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = w.Write([]byte(`{"error":"console login required"}`))
+				}
+				return
+			}
+			managed = user
+		default:
+			// Login stays off (the deliberate default): the console is open to
+			// whoever can reach the Server, and console actions that rely on the
+			// admin identity keep working under the configured admin name — the
+			// deployment's single console operator identity, truthfully the
+			// anonymous console visitor of this instance.
+			managed = user
 		}
 		if managed != "" {
 			r = r.WithContext(p.WithAdmin(r.Context(), managed))

@@ -55,6 +55,7 @@ func usageHTTPEnv(t *testing.T) (srv *httptest.Server, key string) {
 	if err := s.Log(t.Context(), j.Claim, e); err != nil {
 		t.Fatal(err)
 	}
+	s.EnableConsoleLogin()
 	srv = httptest.NewServer(s.Handler("exec-secret", "admin", "pw", http.NotFoundHandler()))
 	t.Cleanup(srv.Close)
 	return srv, u1.Key()

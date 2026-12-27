@@ -244,6 +244,7 @@ func TestCollaborationV4ActionsAndConversation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.EnableConsoleLogin()
 	h := s.Handler("private", "admin", "pass", conn)
 
 	// Without console credentials both entry points stay closed.

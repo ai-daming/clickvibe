@@ -520,6 +520,7 @@ func TestArtifactPinRouteAuth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connector: %v", err)
 	}
+	s.EnableConsoleLogin()
 	h := s.Handler("exec", "admin", "pw", conn)
 	post := func(auth bool, site, ct string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("POST", "/api/logs/artifact/pin?project=demo&issue=opaque&digest="+digest, strings.NewReader("{}"))
@@ -573,6 +574,7 @@ func TestArtifactKeepLegacyRouteRemoved(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connector: %v", err)
 	}
+	s.EnableConsoleLogin()
 	h := s.Handler("exec", "admin", "pw", conn)
 	req := httptest.NewRequest("POST", "/api/logs/artifact/keep?project=demo&issue=opaque&digest="+digest, strings.NewReader("{}"))
 	req.SetBasicAuth("admin", "pw")
@@ -1068,6 +1070,7 @@ func TestLogsQueryPinnedCompressedProjection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connector: %v", err)
 	}
+	s.EnableConsoleLogin()
 	h := s.Handler("exec", "admin", "pw", conn)
 	getLogs := func() map[string]any {
 		req := httptest.NewRequest("GET", "/api/logs?project=demo&issue=opaque", nil)

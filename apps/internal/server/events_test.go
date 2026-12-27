@@ -44,6 +44,7 @@ func pendingWakes(s *Server, project, issue string) int {
 // streamServer starts a real HTTP server for the stream endpoint.
 func streamServer(t *testing.T, s *Server) *httptest.Server {
 	t.Helper()
+	s.EnableConsoleLogin()
 	ts := httptest.NewServer(s.Handler("private", "admin", "pass",
 		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })))
 	t.Cleanup(ts.Close)

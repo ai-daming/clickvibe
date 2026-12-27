@@ -65,6 +65,7 @@ func observeHandler(t *testing.T, s *Server) http.Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.EnableConsoleLogin()
 	return s.Handler("exec-secret", "admin", "pw", conn)
 }
 

@@ -288,6 +288,7 @@ func TestBoardPinHTTPAuthAndContract(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	e.s.EnableConsoleLogin()
 	h := e.s.Handler("runner-secret", "admin", "pw", desk)
 	doReq := func(method, path, body, ct, secFetch string, auth bool) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))

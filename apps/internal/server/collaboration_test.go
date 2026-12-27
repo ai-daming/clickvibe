@@ -19,6 +19,7 @@ import (
 // does. No authentication is attached when user is empty.
 func collaborationGet(t *testing.T, s *Server, user, pass, project, issue string) *httptest.ResponseRecorder {
 	t.Helper()
+	s.EnableConsoleLogin()
 	h := s.Handler("private", "admin", "pass", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) }))
 	r := httptest.NewRequest("GET", "/api/logs/collaboration?project="+project+"&issue="+issue, nil)
 	if user != "" {

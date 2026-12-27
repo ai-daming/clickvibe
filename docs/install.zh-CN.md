@@ -182,6 +182,8 @@ git -C demo status --short
 | `CV_SERVER_TOKEN` | 执行令牌 | — | 与 Server 相同 |
 | `CV_INTAKE_TOKEN` | 讨论令牌 | 与 Server 相同 | — |
 
+**控制台登录可选，默认关闭。** 不在 server.json 中设置 `console_login` 时，能访问控制台的访客无需凭据即可直接使用（也不会出现浏览器认证弹窗）。设 `"console_login": true` 并显式配置 `admin` 用户名后，进入控制台需先通过站内登录页：用该用户名和 `CV_ADMIN_PASSWORD` 登录；未登录或凭据错误的访问无法使用控制台功能及其配套接口。
+
 ### Linux 和 macOS 用 Bash
 
 每个窗口先执行 `bash`，然后进入 `cd "$HOME/cv-demo"`。每个窗口只运行对应的一段，运行前确认账号和工作目录正确。未启用 Intake 时，窗口一省略读取 `CV_INTAKE_TOKEN` 的整行，跳过窗口二。

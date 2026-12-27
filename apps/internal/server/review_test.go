@@ -23,6 +23,7 @@ func execCall(t *testing.T, s *Server, op, claim string, in any) *httptest.Respo
 		t.Fatal(err)
 	}
 	ui := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) })
+	s.EnableConsoleLogin()
 	h := s.Handler("private", "admin", "pass", ui)
 	r := httptest.NewRequest("POST", "/api/v1/exec/"+op, strings.NewReader(string(b)))
 	r.Header.Set("Authorization", "Bearer private")

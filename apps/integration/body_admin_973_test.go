@@ -53,6 +53,7 @@ func TestAdminBodyDecisionAcrossChannels973(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	desk.EnableConsoleLogin()
 	srv := httptest.NewServer(desk.Handler("exec", "admin", "pw", ui))
 	t.Cleanup(srv.Close)
 	console := func(method, path, payload, user, pw string) (*http.Response, []byte) {

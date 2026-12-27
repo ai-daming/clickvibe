@@ -182,6 +182,8 @@ Use a password manager to generate and save three distinct random values. Give e
 | `CV_SERVER_TOKEN` | Execution token | — | Same as Server |
 | `CV_INTAKE_TOKEN` | Discussion token | Same as Server | — |
 
+**Console login is optional and off by default.** Without `console_login` in `server.json`, anyone who can reach the console can use it without credentials and no browser authentication popup appears. Set `"console_login": true` together with an explicit `admin` username to require the in-site login page: sign in with that username and `CV_ADMIN_PASSWORD`; unauthenticated or wrong-credential access cannot use console features or their endpoints.
+
 ### Bash on Linux and macOS
 
 In each terminal, run `bash`, then `cd "$HOME/cv-demo"`. Confirm the account and working directory. Run only the block for that window. Without Intake, omit the entire line that reads `CV_INTAKE_TOKEN` in window 1 and skip window 2.
