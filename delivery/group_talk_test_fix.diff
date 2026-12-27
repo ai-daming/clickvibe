@@ -1,0 +1,27 @@
+diff --git a/apps/internal/team/group_talk_test.go b/apps/internal/team/group_talk_test.go
+index cff13999..2c3635f0 100644
+--- a/apps/internal/team/group_talk_test.go
++++ b/apps/internal/team/group_talk_test.go
+@@ -554,6 +554,22 @@ func TestGroupMentionWakesIdleReviewerForDiscussion(t *testing.T) {
+ 	if tm.members["rev"].deleg != 0 {
+ 		t.Fatal("reviewer discussion must not create a delegation")
+ 	}
++	// Join the async answer goroutine before returning: it keeps writing
++	// evidence under tm.dir after the prompt file lands, and t.TempDir's
++	// RemoveAll cleanup races with it (unlinkat: directory not empty).
++	deadline = time.Now().Add(8 * time.Second)
++	for {
++		tm.mu.Lock()
++		busy := tm.busy["rev"]
++		tm.mu.Unlock()
++		if !busy {
++			break
++		}
++		if time.Now().After(deadline) {
++			t.Fatal("reviewer discussion answer never finished")
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
+ }
+ 
+ // The shared history respects the byte bound as well as the entry bound,
