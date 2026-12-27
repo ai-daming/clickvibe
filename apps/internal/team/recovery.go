@@ -310,6 +310,15 @@ func (t *team) tryDeliveryRecovery(ctx context.Context) (protocol.Result, bool, 
 		t.note("lead", fmt.Sprintf("Not reusing recovered approval for %s: unfinished or unintegrated Worker work is still pending. The old round never judged it.", short(cand)))
 		return protocol.Result{}, false, nil
 	}
+	// A hosted-CI failure bound to this exact candidate is still owed its
+	// Lead repair; the diagnosis travels in the handoff and the Lead starts
+	// on it through the ordinary flow (#988). An older Server that could
+	// not gate this at dispatch never turns the old approval into a
+	// re-delivery of the same failing commit here.
+	if hand := t.job.Handoff; hand != nil && hand.CI != nil && hand.CI.Head == cand {
+		t.note("lead", fmt.Sprintf("Not reusing recovered approval for %s: hosted CI failed on this exact candidate and its repair is still owed; the diagnosis travels with the handoff. Running the ordinary flow.", short(cand)))
+		return protocol.Result{}, false, nil
+	}
 	rec, reasons := protocol.DeliveryReadiness(t.rounds, recov.Head, t.job.Base, t.job.Digest)
 	if len(reasons) > 0 {
 		t.note("lead", fmt.Sprintf("Not reusing recovered approval for %s: the recorded history does not support delivery (%s). Running the ordinary flow.", short(cand), strings.Join(reasons, "; ")))

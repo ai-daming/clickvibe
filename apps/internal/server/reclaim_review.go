@@ -129,6 +129,14 @@ func (s *Server) offerResume(ctx context.Context, j *p.Job, d decision) {
 	if j.Head == "" || liveProposal(&d, j.Issue) {
 		return
 	}
+	// A hosted-CI failure on the receipt's own candidate is still owed its
+	// Lead repair: the receipt predates the failure, and the Lead must
+	// start on the diagnosis before any recorded delivery re-publishes
+	// the same failing commit (#988).
+	if ci := pendingCIDiag(&d); ci != nil && ci.Head == j.Head {
+		j.ResumeUnavailableReason = "The archived ready receipt cannot resume: hosted CI failed on this exact candidate and its repair is still owed to the Lead."
+		return
+	}
 	if d.Ready == nil {
 		for _, review := range d.Rounds {
 			if review.Kind == "" && review.Object == "" && review.Decision == "approve" {
@@ -157,6 +165,12 @@ func (s *Server) verifyResume(ctx context.Context, j p.Job, d decision, r p.Resu
 	ready, err := s.archivedReady(ctx, j, d)
 	if err != nil {
 		return fmt.Errorf("submission: claim-time snapshot cannot resume: %w", err)
+	}
+	// A receipt recorded before a hosted-CI failure cannot deliver over it:
+	// the failure is bound to this exact candidate and its repair is still
+	// owed (#988).
+	if ci := pendingCIDiag(&d); ci != nil && ci.Head == r.Head {
+		return errors.New("submission: hosted CI failed on this exact candidate after the receipt was recorded; its repair is still owed to the Lead")
 	}
 	if j.ResumeEvidence != ready.Evidence || r.Evidence != ready.Evidence ||
 		r.Head != ready.Head || r.Spec != ready.Spec || !sameReview(r.Review, ready.Review) {

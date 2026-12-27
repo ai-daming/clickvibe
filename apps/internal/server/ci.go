@@ -111,18 +111,71 @@ func mergeRefusalText(err error) string {
 	return "请检查 PR 状态"
 }
 
+// pendingCIDiag names the hosted-CI diagnosis a returned round still owes
+// its Lead: a handoff diagnosis means the last judged outcome of that
+// candidate was a hosted-CI failure and no repair has closed it yet. It
+// clears only when the candidate is delivered or a human ends the loop.
+func pendingCIDiag(d *decision) *p.CIDiagnosis {
+	if d == nil || d.Handoff == nil {
+		return nil
+	}
+	return d.Handoff.CI
+}
+
+// ciJobSet names the failed jobs one diagnosis carries.
+func ciJobSet(diag *p.CIDiagnosis) map[string]bool {
+	set := map[string]bool{}
+	for _, f := range diag.Failed {
+		if f.Job != "" {
+			set[f.Job] = true
+		}
+	}
+	return set
+}
+
+// sameCIFailure reports whether a diagnosis repeats the pending one: the
+// same candidate and the same failed-job set. One hosted-CI failure
+// observed again — after a reclaim, a Server restart or a manual resume
+// that left the candidate unchanged — is still the same failure; it never
+// charges the fix budget a second time (#988).
+func sameCIFailure(prev, diag *p.CIDiagnosis) bool {
+	if prev == nil || diag == nil || prev.Head == "" || prev.Head != diag.Head {
+		return false
+	}
+	a, b := ciJobSet(prev), ciJobSet(diag)
+	if len(a) != len(b) {
+		return false
+	}
+	for job := range a {
+		if !b[job] {
+			return false
+		}
+	}
+	return true
+}
+
 // returnCIFailed charges one independent CI-fix round for the failed
 // hosted checks and either returns the round to the Lead with the bound
 // diagnosis or, at the independent cap, pauses the issue for a human while
 // releasing its lane position. It leaves the review and queue failure
-// counters unchanged.
+// counters unchanged. A diagnosis that repeats the already-pending one —
+// the same candidate judged failed again without any repair between —
+// never charges a second round: only a genuinely new failed candidate
+// consumes the budget (#988).
 func (s *Server) returnCIFailed(ctx context.Context, pr p.Project, i p.Issue, d *decision, diag *p.CIDiagnosis, cause string) error {
-	d.CIFixes++
+	repeat := sameCIFailure(pendingCIDiag(d), diag)
+	if !repeat {
+		d.CIFixes++
+	}
 	// Each component is redacted and bounded on its own, so the user-visible
 	// single line never loses the instructions to the trailing ellipsis.
 	summary := p.Diagnostic(failedJobs(diag))
-	if d.CIFixes < maxCIFixes {
-		reason := "hosted checks: " + cause + "（CI 修复第 " + strconv.Itoa(d.CIFixes) + "/" + strconv.Itoa(maxCIFixes) + " 轮，退回 Lead 修复，不消耗审查轮次）失败作业: " + summary
+	if repeat || d.CIFixes < maxCIFixes {
+		count := "CI 修复第 " + strconv.Itoa(d.CIFixes) + "/" + strconv.Itoa(maxCIFixes) + " 轮，退回 Lead 修复，不消耗审查轮次"
+		if repeat {
+			count = "同一候选的同一失败此前已计入返修额度，本次不重复计数，退回 Lead 继续修复"
+		}
+		reason := "hosted checks: " + cause + "（" + count + "）失败作业: " + summary
 		return s.returnToLeadDiag(ctx, pr, i, d, reason, diag)
 	}
 	keepRound(d, "托管 CI 连续修复已达上限，等待人工协调。")
