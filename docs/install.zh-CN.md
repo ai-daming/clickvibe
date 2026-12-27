@@ -164,7 +164,7 @@ git -C demo status --short
 
 | 文件 | 保存位置与需要修改的字段 |
 | --- | --- |
-| [server.json](../apps/examples/server.json) | Server 机器的 `cv-demo`。`data_dir` 填该目录下的 `data`，`projects[0].path` 填刚建的 `demo` 仓库。保留 `kind: local`、`base: main` 和 `manual: true` |
+| [server.json](../apps/examples/server.json) | Server 机器的 `cv-demo`。`data_dir` 填该目录下的 `data`，`projects[0].path` 填刚建的 `demo` 仓库。保留 `kind: local`、`base: main` 和 `manual: false` |
 | [runner.json](../apps/examples/runner.json) | 每台 Runner 的 `cv-demo`。`runtime` 填本机的 `cv-demo/runtime` 绝对路径。单机先保留 `server` 为 `http://127.0.0.1:8787` |
 | [intake.json](../apps/examples/intake.json) | 讨论进程的 `cv-demo`。单机默认监听 `127.0.0.1:8788`，要与 `server.json` 的 `intake.url` 匹配。`server` 指回 Server |
 
@@ -271,7 +271,7 @@ function Read-CvSecret([string]$Name) {
 
    > 请在仓库根目录新增 hello.txt，唯一一行内容为 hello。验收时检查文件内容，只改这个文件。请先给我工单草稿。
 
-4. 查看工单的执行机器、开发记录、独立评审和项目检查。有人提问时在工单中回复。待批准时核对当前候选差异，在确认只新增了约定的文件后批准。
+4. 查看工单的执行机器、开发记录、独立评审和项目检查。有人提问时在工单中回复。按示例配置，独立评审和必需检查通过后会自动合入。若设为 `manual: true`，或命中分支或路径保护规则，请核对当前候选差异，确认符合需求后再批准。必需检查失败时会阻止合入，可在工单状态和检查结果中查看原因。
 5. 工单关闭后，在 Server 的 `cv-demo` 下执行 `git -C demo show main:hello.txt`，预期输出 `hello`。如果还没合入，先看工单状态和检查结果，避免重复建单。
 
 ## 跨机部署

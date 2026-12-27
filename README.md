@@ -29,7 +29,7 @@ v1.x 版本保留在 [`main` 分支](https://github.com/ai-daming/clickvibe/tree
 
 按运行环境选择 [Linux](docs/install.zh-CN.md#linux)、[macOS](docs/install.zh-CN.md#macos)、[Windows](docs/install.zh-CN.md#windows) 或[跨机部署](docs/install.zh-CN.md#跨机部署)，用本地样例仓库跑通第一张工单。
 
-在 Web Console 的「需求会话」讨论需求、预览草稿，经你明确确认后建单；未启用 Intake 时页面会提示暂时无法讨论，已有工单仍可查看和讨论。示例项目默认需要人工批准候选才会合入。
+在 Web Console 的「需求会话」讨论需求、预览草稿，经你明确确认后建单；未启用 Intake 时页面会提示暂时无法讨论，已有工单仍可查看和讨论。示例项目默认使用 `manual: false`。未命中保护规则时，独立评审和必需检查通过后自动合入。需要每次合入都由人批准时，可设为 `manual: true`。
 
 ## 文档入口
 
