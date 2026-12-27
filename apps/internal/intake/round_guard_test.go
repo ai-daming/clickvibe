@@ -389,6 +389,89 @@ func TestUnrelatedReadFailureDoesNotBlockCreate(t *testing.T) {
 	}
 }
 
+// A same-path but unrelated search must not satisfy a declared critical
+// read gap: the search matches code/auth.go only at line 1, while the
+// declared read asked for start=30, so the creation stays paused.
+func TestCreateEntrySamePathUnrelatedSearchDoesNotResolveGap(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	backend.setSource(map[string]string{"code/auth.go": "placeholder\n" + strings.Repeat("auth line\n", 39)})
+	backend.setFailSourcePath("code/auth.go")
+	script := issueTestToolScript(t, []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_read", args: `{"path":"code/auth.go","start":30,"operations":["create"]}`},
+		{name: "cv_search", args: `{"query":"placeholder"}`},
+		{name: "cv_create_issue", args: issueTestDraftJSON},
+	}, "已创建工单 fake-1。")
+	h := issueTestHandler(t, srv, script)
+	q := dialog.Request{
+		Scope: "scope-guard-samepath", Project: "demo", NextVersion: 1, Start: true,
+		Messages: []dialog.Message{{ID: "m-guard-samepath", Role: "user", Text: "开始开发"}},
+	}
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if !strings.Contains(resp.Question, "未创建工单") || !strings.Contains(resp.Question, "code/auth.go") {
+		t.Fatalf("a same-path search that never reaches start=30 must not resolve the gap: %+v", resp)
+	}
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("unresolved declared gap must not write an issue: %+v", creates)
+	}
+}
+
+// A satisfied declared gap stays satisfied: after the failed declared read
+// is resolved through reaching search proof, a later exploratory (undeclared)
+// failure on the same target must not reopen the gap, and the creation
+// completes with exactly one write.
+func TestCreateEntryLaterExploratoryFailureDoesNotReopenResolvedGap(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	backend.setSource(map[string]string{"code/auth.go": "placeholder\n" + strings.Repeat("auth line\n", 39)})
+	backend.setFailSourcePath("code/auth.go")
+	script := issueTestToolScript(t, []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_read", args: `{"path":"code/auth.go","start":30,"operations":["create"]}`},
+		{name: "cv_search", args: `{"query":"auth line"}`},
+		{name: "cv_read", args: `{"path":"code/auth.go","start":30}`},
+		{name: "cv_create_issue", args: issueTestDraftJSON},
+	}, "已提交，工单已创建。")
+	h := issueTestHandler(t, srv, script)
+	q := dialog.Request{
+		Scope: "scope-guard-reopen", Project: "demo", NextVersion: 1, Start: true,
+		Messages: []dialog.Message{{ID: "m-guard-reopen", Role: "user", Text: "开始开发"}},
+	}
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if strings.Contains(resp.Question, "未创建工单") {
+		t.Fatalf("a later exploratory failure must not reopen a satisfied gap: %+v", resp)
+	}
+	if creates := backend.createLog(); len(creates) != 1 {
+		t.Fatalf("resolved gap plus later side failure must allow exactly one create: %+v", creates)
+	}
+}
+
+// Relevant alternate proof — a search that actually returns matched lines
+// from the declared path at or beyond the requested start — lets the
+// corresponding create entry through with exactly one write.
+func TestCreateEntryRelevantAlternativeProofAllowsWrite(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	backend.setSource(map[string]string{"code/auth.go": "placeholder\n" + strings.Repeat("auth line\n", 39), "docs/note.md": "note"})
+	backend.setFailSourcePath("code/auth.go")
+	script := issueTestToolScript(t, []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_read", args: `{"path":"code/auth.go","start":30,"operations":["create"]}`},
+		{name: "cv_search", args: `{"query":"auth line"}`},
+		{name: "cv_create_issue", args: issueTestDraftJSON},
+	}, "已提交，工单已创建。")
+	h := issueTestHandler(t, srv, script)
+	q := dialog.Request{
+		Scope: "scope-guard-altproof", Project: "demo", NextVersion: 1, Start: true,
+		Messages: []dialog.Message{{ID: "m-guard-altproof", Role: "user", Text: "开始开发"}},
+	}
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if strings.Contains(resp.Question, "未创建工单") {
+		t.Fatalf("relevant alternate proof must allow the create: %+v", resp)
+	}
+	if creates := backend.createLog(); len(creates) != 1 {
+		t.Fatalf("resolved declared gap must allow exactly one create: %+v", creates)
+	}
+}
+
 // A resolved declared gap — failed first, then verified through a
 // successful search that returns matched lines from the same path — lets
 // the draft entry through with the draft intact.

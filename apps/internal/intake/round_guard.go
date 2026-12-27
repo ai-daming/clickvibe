@@ -280,6 +280,16 @@ func (g *roundGuard) observeTools(h modeltools.Handler, secrets []string) modelt
 							g.verifiedLines[h.path] = map[int]int{}
 						}
 						g.verifiedLines[h.path][h.line] = seq
+						// Resolve eagerly: a proven read gap is deleted now, so
+						// a later failed read of the same target — exploratory
+						// or declared — cannot refresh the satisfied record's
+						// failure sequence and silently invalidate the proof.
+						for k, f := range g.failures {
+							if f.tool == "cv_read" && f.target.Path == h.path &&
+								normalizedReadStart(f.target.Start) <= h.line {
+								delete(g.failures, k)
+							}
+						}
 					}
 				}
 			}
