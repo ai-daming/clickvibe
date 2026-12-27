@@ -210,14 +210,20 @@ func (m *nativeSessionManager) Conversation(scope, cli string) (*nativeConversat
 			if err := m.ensureStateDir(cli, c.stateDir, root); err != nil {
 				return nil, err
 			}
+			c.seen = meta.LastSeenSeq
 		} else if json.Unmarshal(raw, &meta) == nil && meta.CLI != "" && meta.CLI != cli {
 			// Continue the durable generation counter across the restart so
 			// the switch allocates a genuinely fresh generation.
 			c.gen = meta.Generation
-			if err := c.rebuildCLI(cli, "CLI 从 "+meta.CLI+" 更换为 "+cli); err != nil {
+			// Provision the fresh generation BEFORE rebuildCLI publishes the
+			// switched identity: a provisioning failure here must leave the
+			// on-disk meta on the old CLI's identity, so the original session
+			// stays resumable.
+			newStateDir := filepath.Join(root, genDirName(cli, c.gen+1))
+			if err := m.ensureStateDir(cli, newStateDir, root); err != nil {
 				return nil, err
 			}
-			if err := m.ensureStateDir(cli, c.stateDir, root); err != nil {
+			if err := c.rebuildCLI(cli, "CLI 从 "+meta.CLI+" 更换为 "+cli); err != nil {
 				return nil, err
 			}
 		}
@@ -266,6 +272,10 @@ type sessionMeta struct {
 	// restart restores the exact fresh generation a rebuild allocated
 	// instead of silently reopening the pre-rebuild session.
 	Generation int `json:"generation,omitempty"`
+	// LastSeenSeq is the highest archived message sequence this session was
+	// fed (bootstrap or catch-up plus its own round's trigger). It lets the
+	// caller account for accepted messages the session has never seen.
+	LastSeenSeq int64 `json:"last_seen_seq,omitempty"`
 }
 
 // nativeConversation is the durable lifecycle record of one conversation
@@ -293,6 +303,8 @@ type nativeConversation struct {
 	rebuilt     string
 	gen         int
 	established bool
+	// seen is the highest archived message sequence fed into this session.
+	seen int64
 }
 
 // Lock serializes rounds of this conversation. The returned func releases.
@@ -322,7 +334,7 @@ func (c *nativeConversation) metaPath() string {
 }
 
 func (c *nativeConversation) saveMetaLocked() error {
-	return writeSessionMeta(c.metaPath(), sessionMeta{CLI: c.cli, Model: c.model, SessionID: c.sessionID, Rebuilt: c.rebuilt, Generation: c.gen})
+	return writeSessionMeta(c.metaPath(), sessionMeta{CLI: c.cli, Model: c.model, SessionID: c.sessionID, Rebuilt: c.rebuilt, Generation: c.gen, LastSeenSeq: c.seen})
 }
 
 // writeSessionMeta atomically publishes one meta file. Shared by
@@ -436,6 +448,33 @@ func (c *nativeConversation) SessionID() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.sessionID
+}
+
+// Seen returns the highest archived message sequence this session was fed.
+func (c *nativeConversation) Seen() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.seen
+}
+
+// NoteSeen advances and persists the highest archived message sequence fed
+// into this session. It never moves backwards, and the in-memory boundary
+// only moves after the durable record persisted: a failed persist leaves
+// the old boundary, so the next round re-reads the same range instead of
+// advancing past an unpersisted one.
+func (c *nativeConversation) NoteSeen(seq int64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if seq <= c.seen {
+		return nil
+	}
+	prev := c.seen
+	c.seen = seq
+	if err := c.saveMetaLocked(); err != nil {
+		c.seen = prev
+		return fmt.Errorf("会话进度持久化失败: %w", err)
+	}
+	return nil
 }
 
 // StateDir and Cwd expose the stable isolation boundary (tests and callers).

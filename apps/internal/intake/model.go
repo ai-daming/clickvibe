@@ -69,6 +69,10 @@ type modelRunner struct {
 	// call evidence is a mandatory precondition. Tests that construct a bare
 	// modelRunner exercise the independent model entry and do not set it.
 	requireEvidence bool
+	// sessionManager owns the durable native-session lifecycle of every
+	// conversation scope (#998). Nil keeps the legacy per-call ephemeral
+	// state behaviour unchanged.
+	sessionManager *nativeSessionManager
 	// session carries the durable native-session lifecycle of one
 	// conversation scope (#998): stable private state directory, stable cwd,
 	// explicit resume identity and same-scope serialization. Nil keeps the
@@ -554,13 +558,19 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	cli := nativeCLIForArgv(argv)
 	model := modelArgFromArgv(argv)
 	// The lifecycle only rides a supported native CLI (#998); a configured
-	// wrapper keeps the legacy behaviour even with a session wired.
-	sessionCLI := nativeCLIFor(argv)
+	// wrapper keeps the legacy behaviour even with a session wired. Isolated
+	// intent-qualification invokes never ride the session.
+	rideSession := m.session != nil && !isolatedIntentKind(kind)
+	sessionCLI := ""
+	if rideSession {
+		sessionCLI = nativeCLIFor(argv)
+		rideSession = sessionCLI != ""
+	}
 
 	// Session lifecycle: compose this round's explicit resume argv before
 	// any capture or launch. A failure here never launches the CLI, never
 	// advances the native cursor and never drops the user input.
-	if m.session != nil && sessionCLI != "" {
+	if rideSession {
 		ra, rerr := m.session.roundArgv(argv)
 		if rerr != nil {
 			return "", &modelFailure{rerr, "session lifecycle"}
@@ -652,7 +662,7 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	// of one conversation runs from the same directory; without a session
 	// the per-call temp directory keeps isolating the checkout as before.
 	workDir := dir
-	if m.session != nil && sessionCLI != "" {
+	if rideSession {
 		workDir = m.session.cwd
 	}
 	cmd := exec.CommandContext(ctx, ep.Args[0], ep.Args[1:]...)
@@ -674,7 +684,7 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	// sessions. Inside the call spool when capture exists so a crash leaves
 	// both the provisional input and native state recoverable together.
 	var stateKey, stateDir string
-	if m.session != nil && sessionCLI != "" {
+	if rideSession {
 		// Durable conversation state (#998): reuse the conversation's own
 		// private CLI state directory instead of a per-call ephemeral one,
 		// and never let an ambient Pi session-dir override point the child
@@ -705,7 +715,7 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	// 普通命令及其后代不应继承该锁，否则会阻挡已完成的超时记录交付。
 	// A durable conversation state lives outside the call spool, so its
 	// occupancy lock is not handed off either.
-	if call != nil && m.session == nil && stateDir != "" {
+	if call != nil && !rideSession && stateDir != "" {
 		locks = append(locks, call.occupancy)
 	}
 	runErr := startModel(cmd, locks...)
@@ -792,7 +802,7 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 		})
 	}
 	if stateDir != "" {
-		if m.session != nil {
+		if rideSession {
 			// Durable conversation state (#998): the per-call capture contract
 			// is preserved (allowlisted bytes copied into the call spool) but
 			// the durable directory itself is never removed.

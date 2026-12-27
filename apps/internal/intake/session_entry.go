@@ -1,24 +1,38 @@
 package intake
 
-// Lifecycle round entry (#998 checkpoint: same-scope serialization covers
-// session lookup/provision/switch). The saved production wiring called
-// Conversation(scope, cli) and then c.Lock(): between the two calls the
-// cached identity could be mutated or switched to another CLI, and a
-// switch could even run while a different round of the same scope owned
-// the round lock, because Conversation only serializes on the manager
-// mutex and c.mu protects fields independently of lockMu.
+// Production session-entry wiring (#998). This file owns the per-round
+// decision that binds a discussion round onto the conversation's durable
+// native CLI session, and the per-scope round entry that serializes the
+// session lookup/provision/CLI-switch with the round itself. It uses only
+// the lifecycle contract of native_session.go (Conversation / Lock /
+// roundArgv / recordOutput / classifyRunError / Seen / NoteSeen) and the
+// shared dialog transport vocabulary; the lifecycle itself is not
+// re-implemented here.
 //
-// Round closes that window: the same-scope lock is acquired FIRST, then
-// the conversation is resolved (lookup, provisioning, CLI switch) inside
-// the same critical section, and the returned release func must be held
-// through the caller's whole round (roundArgv, one invoke,
-// recordOutput/classifyRunError). Unrelated scopes use independent mutexes,
-// so one active round never blocks another conversation.
+// Decision, per round, from facts on the ground only:
+//   - no session manager, no native-capable caller (CapabilityNativeSession),
+//     no trusted conversation scope, or a configured wrapper/unknown CLI:
+//     legacy prompt transport, zero session side effects;
+//   - otherwise the conversation's durable session record is resolved under
+//     the per-scope serialization lock (Round below: the lock is acquired
+//     BEFORE lookup/provision/switch, so a CLI switch can never run under a
+//     concurrent round of the same scope). A live session resumes natively
+//     (explicit identity); a new or rebuilt session takes the prompt
+//     transport so this round's prompt carries the full archived bootstrap.
+//
+// Authorization stays unchanged: nothing inside a native session is write
+// authorization. Isolated intent-qualification invokes never ride the
+// session (isolatedIntentKind), so a security check cannot be swayed by the
+// session's accumulated conversation memory.
+
+import (
+	"context"
+	"sync"
+
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
+)
 
 // scopeLock serializes the rounds of exactly one conversation scope.
-
-import "sync"
-
 type scopeLock struct {
 	mu sync.Mutex
 }
@@ -58,4 +72,94 @@ func (m *nativeSessionManager) lockScope(scope string) func() {
 	m.mu.Unlock()
 	l.mu.Lock()
 	return l.mu.Unlock
+}
+
+// isolatedIntentKind reports whether an invoke kind is an isolated
+// intent-qualification call. These never ride the conversation's native
+// session: they run once, with their own single-purpose prompt and tool.
+func isolatedIntentKind(kind string) bool {
+	return kind == "work_intent" || kind == "draft_authorize"
+}
+
+// sessionScopeKey is the stable conversation identity the durable session
+// is keyed on: the trusted archive scope of the conversation (channel +
+// conversation + project). The per-round registered scope is random and
+// never keys anything durable.
+func sessionScopeKey(q dialog.Request) string {
+	if q.IntakeScope == nil {
+		return ""
+	}
+	return q.IntakeScope.Channel + "\x00" + q.IntakeScope.Conversation + "\x00" + q.IntakeScope.Project
+}
+
+// bootstrapRound reports whether this round must carry the full archived
+// bootstrap in its prompt: the session is wired but this round does not
+// resume (first round of a new session, or a rebuilt one).
+func bootstrapRound(plan dialog.RoundSessionPlan, session *nativeConversation) bool {
+	return session != nil && plan.Transport == dialog.HistoryTransportPrompt
+}
+
+// sessionSeen exposes the session's last seen archived sequence for the
+// round's catch-up read (0 when no session is wired).
+func (m *modelRunner) sessionSeen() int64 {
+	if m.session == nil {
+		return 0
+	}
+	return m.session.Seen()
+}
+
+// beginDiscussionSession starts this round's discussion session (#998).
+// It returns the round context, the per-round transport plan and the
+// per-scope release func (Round's release: holds the conversation's
+// serialization lock through the round's model and tool work, including
+// the session lookup/provision/CLI-switch inside the same critical
+// section). Fail closed: any error aborts the round before the CLI is
+// spawned, keeping the user input; there is no silent stateless fallback.
+func (m *modelRunner) beginDiscussionSession(ctx context.Context, q dialog.Request) (context.Context, dialog.RoundSessionPlan, func(), error) {
+	noop := func() {}
+	promptPlan := dialog.RoundSessionPlan{Transport: dialog.HistoryTransportPrompt}
+	if m.sessionManager == nil || !q.SupportsNativeSession() || q.IntakeScope == nil {
+		return ctx, promptPlan, noop, nil
+	}
+	argv, _ := sanitizeSessionlessArgs(m.argv)
+	cli := nativeCLIFor(argv)
+	if cli == "" {
+		// A configured wrapper or custom CLI has no explicit-resume contract;
+		// the round keeps the legacy prompt transport unchanged.
+		return ctx, promptPlan, noop, nil
+	}
+	c, release, err := m.sessionManager.Round(sessionScopeKey(q), cli)
+	if err != nil {
+		return ctx, promptPlan, noop, err
+	}
+	plan := dialog.RoundSessionPlan{Transport: dialog.HistoryTransportPrompt}
+	// A committed native session resumes explicitly. A nonempty id alone is
+	// never proof of committed memory: Pi's id is preassigned before the
+	// first run, so only a session that has actually completed a round
+	// (seen > 0) with intact state resumes; everything else takes the
+	// prompt-transport bootstrap, and its seen boundary only advances after
+	// a round whose required context was fully recovered.
+	id := c.SessionID()
+	if id != "" && c.Rebuilt() == "" && c.Seen() > 0 && stateFileForCLI(cli, c.StateDir(), id) != "" {
+		plan = dialog.RoundSessionPlan{
+			Transport: dialog.HistoryTransportNative,
+			Identity:  &dialog.SessionIdentity{CLI: cli, SessionID: id, CwdKey: c.Cwd()},
+		}
+	} else if id != "" && c.Rebuilt() == "" && c.Seen() > 0 {
+		// A recorded id whose native state file is gone is a missing-state
+		// rebuild (checkpoint contract): drop the identity before spawn and
+		// bootstrap from the archived history instead of resuming a guess.
+		c.rebuild("Native session state file lost")
+		if err := c.saveMetaLocked(); err != nil {
+			release()
+			return ctx, promptPlan, noop, err
+		}
+	}
+	if err := plan.Valid(); err != nil {
+		release()
+		return ctx, promptPlan, noop, err
+	}
+	// The round's CLI invocation rides this conversation's durable session.
+	m.session = c
+	return ctx, plan, release, nil
 }

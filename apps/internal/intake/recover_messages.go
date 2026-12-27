@@ -7,20 +7,21 @@ package intake
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// readMessagePages reads archived message records from fromSeq in bounded
-// pages under the shared page budget. complete is false when the budget
-// ran out before a short page or the boundary sequence was reached. On a
-// later-page error it returns the partial records gathered so far with
-// the error.
-func readMessagePages(ctx context.Context, reader archiveReader, fromSeq, boundary int64, maxPages int, budget *int) (recs []protocol.IntakeRecord, complete bool, err error) {
+func readAllMessagePages(ctx context.Context, reader archiveReader, budget *int) (recs []protocol.IntakeRecord, complete bool, err error) {
+	return readMessagePages(ctx, reader, budget, 0)
+}
+
+// readMessagePages pages archived messages from after the given sequence
+// (0 = from the beginning). Exhausting the page budget reports incomplete
+// so the caller never silently omits history.
+func readMessagePages(ctx context.Context, reader archiveReader, budget *int, fromSeq int64) (recs []protocol.IntakeRecord, complete bool, err error) {
 	after := ""
-	for page := 0; page < maxPages; page++ {
+	for {
 		if !takePage(budget) {
 			return recs, false, nil
 		}
@@ -32,135 +33,12 @@ func readMessagePages(ctx context.Context, reader archiveReader, fromSeq, bounda
 		if len(batch) < recoverPageSize {
 			return recs, true, nil
 		}
-		if boundary > 0 && batch[len(batch)-1].Seq >= boundary {
-			return recs, true, nil
-		}
 		next := batch[len(batch)-1].Key
 		if next == "" || next == after {
 			return recs, true, nil
 		}
 		after = next
 	}
-	return recs, false, nil
-}
-
-func readAllMessagePages(ctx context.Context, reader archiveReader, budget *int) (recs []protocol.IntakeRecord, complete bool, err error) {
-	after := ""
-	for {
-		if !takePage(budget) {
-			return recs, false, nil
-		}
-		batch, err := reader.ArchiveRecords(ctx, protocol.IntakeKindMessage, 0, recoverPageSize, after)
-		if err != nil {
-			return recs, false, err
-		}
-		recs = append(recs, batch...)
-		if len(batch) < recoverPageSize {
-			return recs, true, nil
-		}
-		next := batch[len(batch)-1].Key
-		if next == "" || next == after {
-			return recs, true, nil
-		}
-		after = next
-	}
-}
-
-// readRecentOlderMessages recovers the archived messages immediately
-// before the recent window. The archive API pages forward from a sequence
-// lower bound, so the read probes a bounded range below the window's
-// oldest sequence and adapts: expand when the range holds no older
-// messages, shrink when the range is too dense to reach the boundary
-// within the page budget. Partial data is returned with honest notes.
-func readRecentOlderMessages(ctx context.Context, reader archiveReader, oldest int64, known map[string]bool, hist []message, budget *int) ([]protocol.IntakeRecord, []string, []string) {
-	var notes, blocking []string
-	step := seqStep(hist)
-	span := int64(recoverMaxMessages)
-	if step > 0 {
-		span = step * int64(recoverMaxMessages)
-	}
-	if span <= 0 {
-		span = int64(recoverMaxMessages)
-	}
-	collect := func(recs []protocol.IntakeRecord) []protocol.IntakeRecord {
-		var found []protocol.IntakeRecord
-		for _, rec := range recs {
-			if rec.Message == nil || rec.Key == "" || known[rec.Key] {
-				continue
-			}
-			if rec.Seq > 0 && rec.Seq < oldest {
-				found = append(found, rec)
-			}
-		}
-		found = dedupeRecords(found)
-		sort.SliceStable(found, func(i, j int) bool { return found[i].Seq < found[j].Seq })
-		return found
-	}
-	for attempt := 0; attempt < 5; attempt++ {
-		lower := oldest - span
-		if lower < 0 {
-			lower = 0
-		}
-		recs, complete, err := readMessagePages(ctx, reader, lower, oldest, 2, budget)
-		if err != nil {
-			// Keep whatever was read before the failure.
-			found := lastN(collect(recs), recoverMaxMessages-recoverEarlyQuota)
-			notes = append(notes, boundedNote("窗口前的归档消息回读失败："+failureReason(err)+"；已保留可用内容，缺失部分按未知处理。"))
-			blocking = append(blocking, boundedNote("归档回查失败："+failureReason(err)))
-			return found, notes, blocking
-		}
-		if !complete && lower > 0 {
-			// Too dense to reach the window boundary within the page
-			// budget; narrow the range toward the window.
-			if span > 1 {
-				span /= 2
-			}
-			continue
-		}
-		found := collect(recs)
-		if !complete {
-			// The shared page budget ran out before reaching the window
-			// boundary even at the beginning of the archive.
-			notes = append(notes, boundedNote("窗口前的归档消息回读未完成：归档分页达到上限；已保留可用内容，未回读部分按未知处理。"))
-			blocking = append(blocking, boundedNote("归档回查不完整：分页达到上限"))
-			return lastN(found, recoverMaxMessages-recoverEarlyQuota), notes, blocking
-		}
-		if len(found) > 0 {
-			return lastN(found, recoverMaxMessages-recoverEarlyQuota), notes, blocking
-		}
-		if lower == 0 {
-			return nil, notes, blocking
-		}
-		// No older message in this range; widen and retry.
-		span *= 10
-		if span <= 0 {
-			span = oldest
-		}
-	}
-	notes = append(notes, boundedNote("未能在有界回查范围内定位到窗口前的全部归档消息；缺失部分按未知处理。"))
-	blocking = append(blocking, boundedNote("归档回查不完整：回查范围受限"))
-	return nil, notes, blocking
-}
-
-func seqStep(msgs []message) int64 {
-	var seqs []int64
-	for _, m := range msgs {
-		if m.Seq > 0 {
-			seqs = append(seqs, m.Seq)
-		}
-	}
-	if len(seqs) < 2 {
-		return 0
-	}
-	sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
-	var step int64
-	for i := 1; i < len(seqs); i++ {
-		d := seqs[i] - seqs[i-1]
-		if d > 0 && (step == 0 || d < step) {
-			step = d
-		}
-	}
-	return step
 }
 
 func dedupeRecords(recs []protocol.IntakeRecord) []protocol.IntakeRecord {
@@ -178,16 +56,6 @@ func dedupeRecords(recs []protocol.IntakeRecord) []protocol.IntakeRecord {
 		out = append(out, rec)
 	}
 	return out
-}
-
-func lastN[T any](in []T, n int) []T {
-	if n <= 0 {
-		return nil
-	}
-	if len(in) > n {
-		in = in[len(in)-n:]
-	}
-	return append([]T(nil), in...)
 }
 
 func allSequenced(msgs []message) bool {

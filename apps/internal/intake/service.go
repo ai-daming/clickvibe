@@ -8,9 +8,11 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -57,7 +59,7 @@ func Handler(cfg Config, token string) http.Handler {
 	if timeout <= 0 {
 		timeout = 90 * time.Second
 	}
-	model := modelRunner{argv: cfg.Model, timeout: timeout, secrets: []string{token}, transcriber: speechTranscriberFor(cfg.Transcribe), requireEvidence: true}
+	model := modelRunner{argv: cfg.Model, timeout: timeout, secrets: []string{token}, transcriber: speechTranscriberFor(cfg.Transcribe), requireEvidence: true, sessionManager: newNativeSessionManager(filepath.Join(intakeDataRoot(cfg), "native-sessions"))}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -192,9 +194,54 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 		return dialog.Response{Question: res.Gap}, nil
 	}
 	open := func(ctx context.Context) (protocol.Source, error) { return desk.IntakeSource(ctx, q.Project) }
-	recovered := recoverConversation(ctx, desk, open, q, res.Hist)
+	// Native CLI session lifecycle (#998): after the project and the current
+	// round event are resolved, begin the round's discussion session. A
+	// usable explicit resume returns a native-transport plan and a context
+	// whose CLI invocation rides the conversation's own durable session; a
+	// new, rebuilt or incapable caller returns a prompt-transport plan whose
+	// prompt carries the full scoped main-discussion archive bootstrap. The
+	// release func holds the per-scope serialization lock through the final
+	// model/tool work of the round. Fail closed on error: no silent
+	// stateless fallback, the bounded redacted diagnostic is returned as-is.
+	// The isolated intent-qualification invokes inside discuss never ride the
+	// session: their contexts are detached by the session layer itself.
+	currentID := ""
+	if res.Current != nil {
+		currentID = res.Current.ID
+	}
+	sctx, plan, release, err := m.beginDiscussionSession(ctx, q)
+	if err != nil {
+		return result, err
+	}
+	defer release()
+	native := plan.Transport == dialog.HistoryTransportNative
+	recovered := recoverConversation(ctx, desk, open, q, res.Hist, native, m.sessionSeen(), currentID)
+	// Bootstrap completeness (#998): a round that starts or rebuilds a
+	// native session must not spawn the CLI with an incomplete archive
+	// bootstrap, and a resumed session must not advance past a catch-up it
+	// could not read completely. Both fail before spawn/advancement, keeping
+	// the user input; the bounded diagnostic names the phase.
+	if !recovered.Complete {
+		if native {
+			return result, errors.New("会话补读不完整，未启动模型；本轮输入已保留，请稍后重试")
+		}
+		if bootstrapRound(plan, m.session) {
+			return result, errors.New("会话引导历史不完整，未启动模型；本轮输入已保留，请稍后重试")
+		}
+	}
 	guard := newRoundGuard(recovered)
-	prompt := buildDiscussPromptWithContext(q.Project, recovered.Hist, res.Current, recovered) + actions.issues.associatedContext() + actions.context()
+	// A resumed native session already carries the conversation memory, so
+	// the prompt sends only the current event; the system-provided verified
+	// evidence and recovery notes stay, and the history section is omitted.
+	// Catch-up messages a live session never saw ride once as history.
+	promptHist := recovered.Hist
+	if native {
+		promptHist = recovered.CatchUp
+		if len(promptHist) > 0 {
+			recovered.Notes = append(recovered.Notes, boundedNote(fmt.Sprintf("（本会话尚未见过以下 %d 条早前对话，已在本次一并补入。）", len(promptHist))))
+		}
+	}
+	prompt := buildDiscussPromptWithContext(q.Project, promptHist, res.Current, recovered) + actions.issues.associatedContext() + actions.context()
 	media := &materialTurn{inputs: map[string]Attachment{}, limit: dialog.WebMaterialBytes, readFile: func(a Attachment) ([]byte, error) { return desk.Material(ctx, a.ID) }, transcriber: m.transcriber}
 	media.observe = func(a Attachment, b []byte) {
 		if m.capture != nil {
@@ -243,9 +290,31 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 			}
 		}
 	}
-	out, err := m.discuss(ctx, prompt, text, open, media, actions, emit, guard)
+	out, err := m.discuss(sctx, prompt, text, open, media, actions, emit, guard)
 	if err != nil {
 		return result, err
+	}
+	// Session advancement (#998): only a successful round moves the
+	// session's seen boundary, and only when this round's required context
+	// was fully recovered — an incomplete bootstrap or catch-up never
+	// advances the boundary, so the next round re-reads the same range and
+	// no accepted message is skipped. The round's own result (reply, draft
+	// or created issue) still stands and stays available for reconciliation;
+	// a persistence failure of the boundary itself is surfaced as a bounded
+	// phase diagnostic without failing the delivered outcome, and the
+	// boundary is never blind-retried here.
+	if m.session != nil {
+		seq := recovered.MaxSeq
+		if q.ArchiveSeq > seq {
+			seq = q.ArchiveSeq
+		}
+		if recovered.Complete {
+			if serr := m.session.NoteSeen(seq); serr != nil {
+				slog.Error("session boundary persist failed", "phase", "session", "project", q.Project, "reason", redact(serr.Error(), m.secrets))
+			}
+		} else {
+			slog.Warn("session boundary not advanced", "phase", "session", "project", q.Project, "reason", "本轮所需上下文未完整恢复，会话进度保持原边界")
+		}
 	}
 	result.Files = media.result()
 	for _, file := range result.Files {

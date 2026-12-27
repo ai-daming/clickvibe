@@ -388,6 +388,10 @@ func TestStaleTriggerProducesNoStaleDraftOrReply(t *testing.T) {
 // 2) Cross-turn recovery bounds, two ends, partial/failed reads
 // ---------------------------------------------------------------------------
 
+// Full scoped main-discussion bootstrap (#998): a truncated window is
+// backfilled completely from the archive — no 20/60 bound, no omitted
+// middle; exhausting the paging budget would be a reported gap, never a
+// silent trim. A short ordinary round stays read-free.
 func TestRecoveryPreservesBothEndsAndAppliesBounds(t *testing.T) {
 	const total = 1300
 	original := "原始约定：复制地址栏就能直达对应的项目和工单页面"
@@ -429,24 +433,22 @@ func TestRecoveryPreservesBothEndsAndAppliesBounds(t *testing.T) {
 		Messages: nil,
 	}
 	reader := &fakeArchiveReader{records: records}
-	rec := recoverConversation(context.Background(), reader, nil, q, hist)
+	rec := recoverConversation(context.Background(), reader, nil, q, hist, false, 0, "")
 	if len(rec.Blocking) != 0 {
-		t.Fatalf("successful bounded recovery must not block: %+v", rec.Blocking)
-	}
-	if len(rec.Notes) == 0 || !strings.Contains(strings.Join(rec.Notes, " "), "已回查") {
-		t.Fatalf("recovery must report what was recovered: %+v", rec.Notes)
+		t.Fatalf("successful recovery must not block: %+v", rec.Blocking)
 	}
 	joinedNotes := strings.Join(rec.Notes, " ")
-	if !strings.Contains(joinedNotes, "省略历史中段") || !strings.Contains(joinedNotes, "5 条") {
-		t.Fatalf("bound must report the omitted middle count honestly: %v", rec.Notes)
+	if !strings.Contains(joinedNotes, "已回查") || !strings.Contains(joinedNotes, "1275 条") {
+		t.Fatalf("recovery must report the full backfill honestly: %v", rec.Notes)
 	}
-	// The recovered history keeps all recent window messages plus at most
-	// recoverMaxMessages pre-window messages.
-	if len(rec.Hist) > recentWindow+recoverMaxMessages {
-		t.Fatalf("recovered history %d exceeds bound %d", len(rec.Hist), recentWindow+recoverMaxMessages)
+	if strings.Contains(joinedNotes, "省略历史中段") {
+		t.Fatalf("no middle may be omitted under full bootstrap: %v", rec.Notes)
 	}
-	if len(rec.Hist) < recentWindow+30 {
-		t.Fatalf("recovered history unexpectedly short: %d", len(rec.Hist))
+	// Every message of the conversation is present exactly once, in
+	// chronological order — including the earliest agreement and the
+	// mid-conversation correction the old 20/60 window used to drop.
+	if len(rec.Hist) != total {
+		t.Fatalf("full bootstrap must recover all %d messages, got %d", total, len(rec.Hist))
 	}
 	seenText := map[string]int{}
 	for _, m := range rec.Hist {
@@ -473,14 +475,14 @@ func TestRecoveryPreservesBothEndsAndAppliesBounds(t *testing.T) {
 	if !(idx(original) < idx(oldSuggestion) && idx(oldSuggestion) < idx(correction)) {
 		t.Fatalf("recovered history must stay chronological: orig=%d sug=%d corr=%d", idx(original), idx(oldSuggestion), idx(correction))
 	}
-	if len(reader.queries) > recoverMaxPages+4 {
+	if len(reader.queries) > 10 {
 		t.Fatalf("recovery reads must stay bounded: %d queries %v", len(reader.queries), reader.queries)
 	}
 	// A short history reads no archived messages: the recent window was not
 	// truncated, so only on-demand call-evidence recovery may run.
 	short := hist[len(hist)-5:]
 	reader2 := &fakeArchiveReader{records: records}
-	rec2 := recoverConversation(context.Background(), reader2, nil, q, short)
+	rec2 := recoverConversation(context.Background(), reader2, nil, q, short, false, 0, "")
 	for _, query := range reader2.queries {
 		if strings.Contains(query, "kind="+protocol.IntakeKindMessage) {
 			t.Fatalf("short history must not read archived messages: %v", reader2.queries)
@@ -495,7 +497,7 @@ func TestRecoveryPreservesBothEndsAndAppliesBounds(t *testing.T) {
 	unauthQ := q
 	unauthQ.ArchiveToken = ""
 	unauthQ.IntakeScope = nil
-	rec3 := recoverConversation(context.Background(), reader3, nil, unauthQ, short)
+	rec3 := recoverConversation(context.Background(), reader3, nil, unauthQ, short, false, 0, "")
 	if reader3.calls != 0 {
 		t.Fatalf("unauthenticated short history must make zero archive requests: %d", reader3.calls)
 	}
@@ -511,7 +513,7 @@ func TestRecoveryPreservesBothEndsAndAppliesBounds(t *testing.T) {
 	if len(full) != 21 {
 		t.Fatalf("fixture must carry 21 messages: %d", len(full))
 	}
-	rec4 := recoverConversation(context.Background(), reader4, nil, unauthQ, full)
+	rec4 := recoverConversation(context.Background(), reader4, nil, unauthQ, full, false, 0, "")
 	if reader4.calls != 0 {
 		t.Fatalf("unauthenticated full window must make zero archive requests: %d", reader4.calls)
 	}
@@ -520,6 +522,9 @@ func TestRecoveryPreservesBothEndsAndAppliesBounds(t *testing.T) {
 	}
 }
 
+// Archived-message backfill failures are non-blocking gaps (notes only):
+// missing discussion memory degrades the prompt but never pauses a write
+// by itself. Usable window and dropped request messages survive.
 func TestRecoveryFailureKeepsUsableDataAndReportsGaps(t *testing.T) {
 	original := "原始约定：复制地址栏直达工单页面"
 	recent := "近期更正：示例域名只作说明"
@@ -535,9 +540,9 @@ func TestRecoveryFailureKeepsUsableDataAndReportsGaps(t *testing.T) {
 	hist := append(append([]message(nil), dropped...), window...)
 	q := dialog.Request{Scope: "s", Project: "demo", ArchiveToken: "at-test", IntakeScope: testArchiveScope()}
 	reader := &fakeArchiveReader{err: &intakeapi.Failure{Operation: "archive/records", Reason: "upstream HTTP 502"}}
-	rec := recoverConversation(context.Background(), reader, nil, q, hist)
-	if len(rec.Blocking) == 0 {
-		t.Fatalf("failed recovery must expose a blocking gap: %+v", rec)
+	rec := recoverConversation(context.Background(), reader, nil, q, hist, false, 0, "")
+	if len(rec.Blocking) != 0 {
+		t.Fatalf("message backfill failure must be a non-blocking gap: %+v", rec.Blocking)
 	}
 	noteText := strings.Join(rec.Notes, " ")
 	if !strings.Contains(noteText, "回读失败") || !strings.Contains(noteText, "upstream HTTP 502") {
@@ -555,13 +560,13 @@ func TestRecoveryFailureKeepsUsableDataAndReportsGaps(t *testing.T) {
 	}
 	// A reader failure without a Failure envelope must not leak raw text.
 	reader2 := &fakeArchiveReader{err: errors.New("connection refused secret-token")}
-	rec2 := recoverConversation(context.Background(), reader2, nil, q, hist)
+	rec2 := recoverConversation(context.Background(), reader2, nil, q, hist, false, 0, "")
 	allNotes := strings.Join(rec2.Notes, " ") + " " + strings.Join(rec2.Blocking, " ")
 	if strings.Contains(allNotes, "secret-token") {
 		t.Fatalf("raw error leaked into gap note: %q", allNotes)
 	}
-	if len(rec2.Blocking) == 0 || !strings.Contains(allNotes, "回读失败") {
-		t.Fatalf("unknown failure must still report an honest gap: %v %v", rec2.Notes, rec2.Blocking)
+	if !strings.Contains(allNotes, "读取失败（原因未明）") || len(rec2.Blocking) != 0 {
+		t.Fatalf("unknown failure must still report an honest non-blocking gap: %v %v", rec2.Notes, rec2.Blocking)
 	}
 	// Partial error: the early page read succeeded, the later read failed;
 	// earlier usable messages must survive alongside the gap.
@@ -571,9 +576,9 @@ func TestRecoveryFailureKeepsUsableDataAndReportsGaps(t *testing.T) {
 		partial = append(partial, msgRecord(fmt.Sprintf("old-%d", i), int64(i), "in", "user", fmt.Sprintf("旧消息%d", i)))
 	}
 	reader3 := &fakeArchiveReader{records: partial, err: &intakeapi.Failure{Operation: "archive/records", Reason: "upstream HTTP 503"}, failAfter: 1}
-	rec3 := recoverConversation(context.Background(), reader3, nil, q, hist)
-	if len(rec3.Blocking) == 0 {
-		t.Fatalf("partial error must still report a blocking gap")
+	rec3 := recoverConversation(context.Background(), reader3, nil, q, hist, false, 0, "")
+	if len(rec3.Blocking) != 0 {
+		t.Fatalf("partial message-backfill error must stay non-blocking: %+v", rec3.Blocking)
 	}
 	joined3 := ""
 	for _, m := range rec3.Hist {
@@ -608,7 +613,7 @@ func TestRecoverRepositoryEvidenceVerifiesCurrentSnapshot(t *testing.T) {
 	t.Run("verified identical", func(t *testing.T) {
 		reader := &fakeArchiveReader{records: []protocol.IntakeRecord{call}}
 		src := &fakeEvidenceSource{files: map[string]string{appPath: current}}
-		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist)
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, 0, "")
 		if len(rec.Blocking) != 0 {
 			t.Fatalf("verified evidence must not block: %+v", rec.Blocking)
 		}
@@ -645,7 +650,7 @@ func TestRecoverRepositoryEvidenceVerifiesCurrentSnapshot(t *testing.T) {
 		changed := "export default function App() { return <Routes><NewShareRoute/></Routes> } // CURRENT"
 		reader := &fakeArchiveReader{records: []protocol.IntakeRecord{call}}
 		src := &fakeEvidenceSource{files: map[string]string{appPath: changed}}
-		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist)
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, 0, "")
 		if len(rec.Blocking) != 0 {
 			t.Fatalf("version change verified against current snapshot is resolved, not blocking: %+v", rec.Blocking)
 		}
@@ -665,16 +670,59 @@ func TestRecoverRepositoryEvidenceVerifiesCurrentSnapshot(t *testing.T) {
 		}
 	})
 
-	t.Run("source verification failure is an unverified blocking gap", func(t *testing.T) {
+	t.Run("source verification failure is unverified: notes on ordinary rounds", func(t *testing.T) {
 		reader := &fakeArchiveReader{records: []protocol.IntakeRecord{call}}
 		src := &fakeEvidenceSource{files: map[string]string{appPath: current}, fail: map[string]bool{appPath: true}}
-		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist)
-		if len(rec.Blocking) == 0 || len(rec.Evidence) != 1 || rec.Evidence[0].Status != "unverified" {
-			t.Fatalf("failed current verification must be unverified and blocking: %+v %+v", rec.Evidence, rec.Blocking)
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, 0, "")
+		if len(rec.Blocking) != 0 || len(rec.Evidence) != 1 || rec.Evidence[0].Status != "unverified" {
+			t.Fatalf("failed current verification must be unverified and non-blocking on an ordinary round: %+v %+v", rec.Evidence, rec.Blocking)
+		}
+		if !strings.Contains(strings.Join(rec.Notes, " "), "核实归档证据失败") {
+			t.Fatalf("verification gap must stay visible in the notes: %v", rec.Notes)
 		}
 		raw := buildDiscussPromptWithContext("demo", rec.Hist, nil, rec)
 		if !strings.Contains(raw, "未核实") || strings.Contains(raw, "已核实，与当前项目快照一致（版本相同）") {
 			t.Fatalf("unverified evidence must not claim verification: %s", raw)
+		}
+	})
+
+	t.Run("verification failure blocks an operation round", func(t *testing.T) {
+		startQ := q
+		startQ.Start = true
+		reader := &fakeArchiveReader{records: []protocol.IntakeRecord{call}}
+		src := &fakeEvidenceSource{files: map[string]string{appPath: current}, fail: map[string]bool{appPath: true}}
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, startQ, hist, false, 0, "")
+		if len(rec.Blocking) == 0 || len(rec.Evidence) != 1 || rec.Evidence[0].Status != "unverified" {
+			t.Fatalf("failed verification on an operation round must be unverified and blocking: %+v %+v", rec.Evidence, rec.Blocking)
+		}
+	})
+
+	t.Run("no literal evidence filtering and no count cap (#995)", func(t *testing.T) {
+		// The user discussed auth middleware without ever naming the file;
+		// the old literal filter dropped this read and the #995 issue body
+		// then wrongly claimed the auth entry was unverified.
+		authPath := "apps/internal/server/http.go"
+		var records []protocol.IntakeRecord
+		for i := 1; i <= 12; i++ {
+			records = append(records, callRecord(fmt.Sprintf("call-%02d", i), int64(i), "t", "m", "c",
+				protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"doc` + fmt.Sprint(i) + `.md"}`, Output: toolOutput("文档内容", false)}))
+		}
+		records = append(records, callRecord("auth-call", 99, "2026-12-26T06:00:00Z", "m", "c",
+			protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"` + authPath + `","start":1}`, Output: toolOutput(current, false)}))
+		reader := &fakeArchiveReader{records: records}
+		src := &fakeEvidenceSource{files: map[string]string{authPath: current}}
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, 0, "")
+		foundAuth := false
+		for _, it := range rec.Evidence {
+			if it.Path == authPath && it.Status == "verified" {
+				foundAuth = true
+			}
+		}
+		if !foundAuth {
+			t.Fatalf("archived auth-source evidence must survive without literal filtering (#995): %+v", rec.Evidence)
+		}
+		if len(rec.Evidence) != 13 {
+			t.Fatalf("no evidence count cap may drop archived reads (#998): got %d", len(rec.Evidence))
 		}
 	})
 
@@ -688,7 +736,7 @@ func TestRecoverRepositoryEvidenceVerifiesCurrentSnapshot(t *testing.T) {
 				histWithClaim[i].Seq = int64(101 + i)
 			}
 		}
-		rec := recoverConversation(context.Background(), reader, nil, q, histWithClaim)
+		rec := recoverConversation(context.Background(), reader, nil, q, histWithClaim, false, 0, "")
 		if len(rec.Evidence) != 0 {
 			t.Fatalf("archived assistant text must not become tool evidence: %+v", rec.Evidence)
 		}
@@ -709,7 +757,7 @@ func TestRecoverRepositoryEvidenceVerifiesCurrentSnapshot(t *testing.T) {
 			protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"missing.ts"}`, Output: toolOutput("failed read", true)})
 		reader := &fakeArchiveReader{records: []protocol.IntakeRecord{longCall}}
 		src := &fakeEvidenceSource{files: map[string]string{appPath: long}}
-		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist)
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, 0, "")
 		if len(rec.Evidence) != 1 || rec.Evidence[0].Tool != "cv_read" {
 			t.Fatalf("only successful repository evidence should be kept: %+v", rec.Evidence)
 		}
@@ -1514,10 +1562,10 @@ func (f *cappedCallReader) ArchiveRecords(_ context.Context, kind string, fromSe
 	return out, nil
 }
 
-// The archive API only pages forward, so when a long conversation caps the
-// early forward scan of archived call evidence, one bounded probe below the
-// carried window recovers the latest candidate-useful cv_read; a probe
-// failure stays an honest blocking gap.
+// Full call-evidence scan (#998): no early-scan cap and no recent-window
+// probe — the latest archived cv_read is always considered, verified
+// against the current snapshot, and a scan failure blocks only the
+// operation round that needs the provenance.
 func TestCallEvidenceProbeCoversLatestWhenEarlyScanCaps(t *testing.T) {
 	appPath := "apps/web-console/src/App.tsx"
 	archived := "export default function App() { return <ShareRoute/>; } // LATEST"
@@ -1536,12 +1584,12 @@ func TestCallEvidenceProbeCoversLatestWhenEarlyScanCaps(t *testing.T) {
 	q := dialog.Request{Scope: "s", Project: "demo", ArchiveToken: "at-test", IntakeScope: testArchiveScope()}
 	appTSX := archived
 
-	t.Run("probe recovers the latest call after the early scan caps", func(t *testing.T) {
+	t.Run("full scan recovers the latest call", func(t *testing.T) {
 		reader := &cappedCallReader{records: records, pageSize: recoverPageSize}
 		src := &fakeEvidenceSource{files: map[string]string{appPath: appTSX}}
-		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist)
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, 0, "")
 		if len(rec.Blocking) != 0 {
-			t.Fatalf("successful probe recovery must not block: %+v", rec.Blocking)
+			t.Fatalf("successful scan must not block: %+v", rec.Blocking)
 		}
 		found := false
 		for _, it := range rec.Evidence {
@@ -1553,22 +1601,25 @@ func TestCallEvidenceProbeCoversLatestWhenEarlyScanCaps(t *testing.T) {
 			t.Fatalf("latest captured cv_read must be recovered and verified: %+v", rec.Evidence)
 		}
 		joined := strings.Join(rec.Notes, " ")
-		if !strings.Contains(joined, "较早与窗口前最近的一部分") {
-			t.Fatalf("cap note must name both ends honestly: %v", rec.Notes)
-		}
-		if len(reader.queries) > recoverMaxCallPages+1 {
-			t.Fatalf("call-evidence reads must stay within the bounded budget: %v", reader.queries)
+		if strings.Contains(joined, "分页上限") {
+			t.Fatalf("a scan under the paging budget must not report a cap: %v", rec.Notes)
 		}
 	})
 
-	t.Run("probe failure is a blocking gap", func(t *testing.T) {
-		reader := &cappedCallReader{records: records, pageSize: recoverPageSize, failFrom: 1}
-		rec := recoverConversation(context.Background(), reader, nil, q, hist)
-		if len(rec.Blocking) == 0 {
-			t.Fatalf("failed evidence reads must block the write")
+	t.Run("scan failure blocks only the operation round", func(t *testing.T) {
+		reader := &fakeArchiveReader{err: &intakeapi.Failure{Operation: "archive/records", Reason: "upstream HTTP 503"}}
+		rec := recoverConversation(context.Background(), reader, nil, q, hist, false, 0, "")
+		if len(rec.Blocking) != 0 {
+			t.Fatalf("call-evidence failure on an ordinary round stays non-blocking: %+v", rec.Blocking)
 		}
 		if !strings.Contains(strings.Join(rec.Notes, " "), "503") {
 			t.Fatalf("gap must carry a bounded redacted cause: %v", rec.Notes)
+		}
+		startQ := q
+		startQ.Start = true
+		rec2 := recoverConversation(context.Background(), reader, nil, startQ, hist, false, 0, "")
+		if len(rec2.Blocking) == 0 {
+			t.Fatalf("call-evidence failure on an operation round must block the write")
 		}
 	})
 }
@@ -1599,3 +1650,113 @@ func TestAuthorizationJudgesTriggeringUtteranceOnly(t *testing.T) {
 }
 
 func worddingHelpers(s string) string { return strings.ReplaceAll(s, "\n", "\n> ") }
+
+// ---------------------------------------------------------------------------
+// 4) Native-transport rounds and full bootstrap (#998)
+// ---------------------------------------------------------------------------
+
+// A resumed native session carries the conversation memory: an ordinary
+// round makes zero archive reads. A native operation round still recovers
+// the archived repository evidence the write gate needs.
+func TestNativeRoundSkipsMessageBackfillKeepsEvidence(t *testing.T) {
+	appPath := "apps/internal/server/http.go"
+	archived := "package http // 认证入口"
+	var records []protocol.IntakeRecord
+	for i := 1; i <= 40; i++ {
+		records = append(records, msgRecord(fmt.Sprintf("old-%02d", i), int64(i), "in", "user", fmt.Sprintf("更早消息%d", i)))
+	}
+	records = append(records, callRecord("auth-call", 99, "t", "m", "c",
+		protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"` + appPath + `"}`, Output: toolOutput(archived, false)}))
+	hist := make([]message, 0, 25)
+	for i := 20; i <= 44; i++ {
+		hist = append(hist, message{ID: fmt.Sprintf("old-%02d", i), Seq: int64(i), Role: "user", Text: fmt.Sprintf("更早消息%d", i)})
+	}
+	q := dialog.Request{Scope: "s", Project: "demo", ArchiveToken: "at-test", IntakeScope: testArchiveScope()}
+
+	// A live native session (seen at the archive top) makes only one bounded
+	// catch-up read from its own seen boundary — never a backfill of history
+	// it already carries. seen=0 cannot be native at production (a session
+	// with committed memory always has seen > 0; a preassigned Pi id alone
+	// never counts), so the old zero-read assertion becomes a bounded-read one.
+	reader := &fakeArchiveReader{records: records}
+	rec := recoverConversation(context.Background(), reader, nil, q, hist, true, 44, "")
+	if reader.calls != 1 || !strings.Contains(strings.Join(reader.queries, ";"), "from=44") {
+		t.Fatalf("native ordinary round must make exactly one bounded catch-up read: %v", reader.queries)
+	}
+	if len(rec.CatchUp) != 0 || !rec.Complete {
+		t.Fatalf("caught-up native round must carry no catch-up: %+v", rec)
+	}
+	if len(rec.Blocking) != 0 || len(rec.Evidence) != 0 {
+		t.Fatalf("native ordinary round must stay evidence-free: %+v", rec)
+	}
+
+	// Accepted messages archived after the session's seen boundary ride the
+	// next native round once as catch-up (#998 unseen-message contract).
+	readerSeen := &fakeArchiveReader{records: records}
+	recSeen := recoverConversation(context.Background(), readerSeen, nil, q, hist, true, 10, "")
+	if !recSeen.Complete || len(recSeen.CatchUp) == 0 {
+		t.Fatalf("native round must catch up accepted unseen messages: %+v", recSeen)
+	}
+
+	startQ := q
+	startQ.Start = true
+	reader2 := &fakeArchiveReader{records: records}
+	src := &fakeEvidenceSource{files: map[string]string{appPath: archived}}
+	rec2 := recoverConversation(context.Background(), reader2, func(context.Context) (protocol.Source, error) { return src, nil }, startQ, hist, true, 44, "")
+	found := false
+	for _, k := range reader2.queries {
+		if strings.Contains(k, "kind="+protocol.IntakeKindMessage) && !strings.Contains(k, "from=44") {
+			t.Fatalf("native round must not backfill messages even on Start: %v", reader2.queries)
+		}
+		if strings.Contains(k, "kind="+protocol.IntakeKindCall) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("native Start round must recover archived call evidence: %v", reader2.queries)
+	}
+	auth := false
+	for _, it := range rec2.Evidence {
+		if it.Path == appPath && it.Status == "verified" {
+			auth = true
+		}
+	}
+	if !auth {
+		t.Fatalf("native Start round must keep the verified auth evidence (#995): %+v", rec2.Evidence)
+	}
+}
+
+// The prompt for a native round renders only the current event (plus the
+// system-provided notes/evidence), never the history section; a blocking
+// recovery gap is named in the Recovery Notes so the model can resolve it
+// before submitting into a guaranteed block.
+func TestNativePromptSendsCurrentEventOnlyAndNamesBlocking(t *testing.T) {
+	hist := []message{
+		{ID: "m1", Seq: 1, Role: "user", Text: "第一轮：保留认证弹窗"},
+		{ID: "m2", Seq: 2, Role: "assistant", Text: "好的，保留认证弹窗"},
+	}
+	cur := &message{ID: "m3", Seq: 3, Role: "user", Text: "更正：改为默认免认证"}
+	recovered := recoveredContext{
+		Notes:    []string{"（已回查 2 条请求窗口之外的归档消息，按原会话顺序排列。）"},
+		Blocking: []string{"核实归档证据失败：读取文件 apps/internal/server/http.go（upstream HTTP 503）"},
+	}
+	raw := buildDiscussPromptWithContext("demo", nil, cur, recovered)
+	if strings.Contains(raw, "## Recent Conversation") || strings.Contains(raw, "保留认证弹窗") {
+		t.Fatalf("native round prompt must not carry history: %s", raw)
+	}
+	if !strings.Contains(raw, "## Current Message") || !strings.Contains(raw, "默认免认证") {
+		t.Fatalf("native round prompt must carry the current event: %s", raw)
+	}
+	if !strings.Contains(raw, "## Recovery Notes") || !strings.Contains(raw, "已回查 2 条") {
+		t.Fatalf("native round prompt must keep recovery notes: %s", raw)
+	}
+	if !strings.Contains(raw, "不会提交草稿或建单") || !strings.Contains(raw, "核实归档证据失败") {
+		t.Fatalf("blocking gap must be named in the prompt before the model submits: %s", raw)
+	}
+	// A prompt-transport round (new/rebuilt session bootstrap) renders the
+	// same recovered context with the full history section.
+	rawFull := buildDiscussPromptWithContext("demo", hist, cur, recovered)
+	if !strings.Contains(rawFull, "## Recent Conversation") || !strings.Contains(rawFull, "保留认证弹窗") {
+		t.Fatalf("bootstrap prompt must carry the full history: %s", rawFull)
+	}
+}

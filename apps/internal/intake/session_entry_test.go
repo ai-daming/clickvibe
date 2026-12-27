@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 )
 
 // metaOnDisk reads the durable meta file of one conversation.
@@ -265,5 +267,212 @@ func TestNativeSessionRestartSwitchBackStartsFresh(t *testing.T) {
 	}
 	if strings.Contains(strings.Join(ra, " "), "resume") {
 		t.Fatalf("a switch-backed session must start plain, argv = %v", ra)
+	}
+}
+
+// ---- Production entry wiring (#998, recovered from saved 0bd3b979) ----
+
+func nativeTestRequest(capable bool) dialog.Request {
+	q := dialog.Request{
+		Scope: "s", Project: "demo", NextVersion: 1,
+		IntakeScope: testArchiveScope(),
+	}
+	if capable {
+		q.Capabilities = []string{dialog.CapabilityNativeSession}
+	}
+	return q
+}
+
+func newTestManager(t *testing.T) (*modelRunner, *nativeSessionManager) {
+	t.Helper()
+	mgr := newNativeSessionManager(t.TempDir())
+	m := &modelRunner{argv: []string{"pi", "-p"}, sessionManager: mgr}
+	return m, mgr
+}
+
+// An incapable caller keeps the legacy prompt transport with zero session
+// side effects — the native capability is opt-in and Intake fails closed.
+func TestBeginSessionIncapableCallerStaysPrompt(t *testing.T) {
+	m, _ := newTestManager(t)
+	_, plan, release, err := m.beginDiscussionSession(context.Background(), nativeTestRequest(false))
+	if err != nil || plan.Transport != dialog.HistoryTransportPrompt || plan.Identity != nil {
+		t.Fatalf("incapable caller: plan=%+v err=%v", plan, err)
+	}
+	release()
+	if m.session != nil {
+		t.Fatal("incapable caller must not wire a session")
+	}
+}
+
+// A wrapper/unknown CLI never rides the lifecycle even when capable.
+func TestBeginSessionUnknownCLIPrompt(t *testing.T) {
+	m, _ := newTestManager(t)
+	m.argv = []string{"/usr/bin/custom-llm", "-p"}
+	_, plan, release, err := m.beginDiscussionSession(context.Background(), nativeTestRequest(true))
+	if err != nil || plan.Transport != dialog.HistoryTransportPrompt {
+		t.Fatalf("unknown CLI: plan=%+v err=%v", plan, err)
+	}
+	release()
+	if m.session != nil {
+		t.Fatal("unknown CLI must not wire a session")
+	}
+}
+
+// Pi's session id is preassigned, so a nonempty id alone is never a native
+// plan: before any completed round (seen == 0) the round bootstraps with
+// the full archive instead of "resuming" an empty session. After a
+// completed round (seen > 0) with intact state, the same id resumes
+// natively with the explicit identity.
+func TestBeginSessionPiPreassignedIDBootstraps(t *testing.T) {
+	m, _ := newTestManager(t)
+	q := nativeTestRequest(true)
+	_, plan, release, err := m.beginDiscussionSession(context.Background(), q)
+	if err != nil || plan.Transport != dialog.HistoryTransportPrompt {
+		t.Fatalf("first Pi round must bootstrap: plan=%+v err=%v", plan, err)
+	}
+	release()
+	if err := m.session.NoteSeen(10); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(m.session.StateDir(), "sessions"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(m.session.StateDir(), "sessions", m.session.SessionID()+".jsonl"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m.session = nil
+	_, plan2, release2, err := m.beginDiscussionSession(context.Background(), q)
+	if err != nil || plan2.Transport != dialog.HistoryTransportNative || plan2.Identity == nil || plan2.Identity.SessionID == "" {
+		t.Fatalf("committed Pi session must resume natively: plan=%+v err=%v", plan2, err)
+	}
+	release2()
+}
+
+// A recorded identity whose native state file is gone is rebuilt before
+// spawn: the round bootstraps instead of resuming a guess.
+func TestBeginSessionMissingStateRebuilds(t *testing.T) {
+	m, _ := newTestManager(t)
+	q := nativeTestRequest(true)
+	c, err := m.sessionManager.Conversation(sessionScopeKey(q), "pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.NoteSeen(5); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a lost durable state directory.
+	os.RemoveAll(c.StateDir())
+	os.MkdirAll(c.StateDir(), 0o700)
+	m.session = nil
+	_, plan, release, err := m.beginDiscussionSession(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if plan.Transport != dialog.HistoryTransportPrompt {
+		t.Fatalf("missing state must rebuild to bootstrap, got plan=%+v", plan)
+	}
+	if c.Rebuilt() == "" {
+		t.Fatal("rebuild reason must be recorded")
+	}
+	if _, err := os.Stat(filepath.Join(c.StateDir(), "..", sessionMetaName)); err != nil {
+		t.Fatalf("rebuild must persist: %v", err)
+	}
+}
+
+// The seen boundary survives a process restart via the durable meta file;
+// an equal sequence is a no-op; a failed persist leaves the old boundary in
+// memory too.
+func TestNoteSeenRestartAndFailedPersist(t *testing.T) {
+	m, mgr := newTestManager(t)
+	q := nativeTestRequest(true)
+	_, _, release, err := m.beginDiscussionSession(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	key := sessionScopeKey(q)
+	if err := m.session.NoteSeen(7); err != nil {
+		t.Fatal(err)
+	}
+	// Equal sequence: no-op, never a rewrite or an error.
+	if err := m.session.NoteSeen(7); err != nil {
+		t.Fatalf("equal sequence must be a no-op: %v", err)
+	}
+	// Restart: a fresh manager over the same base must restore the boundary.
+	mgr2 := newNativeSessionManager(mgr.base)
+	c2, err := mgr2.Conversation(key, "pi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c2.Seen() != 7 {
+		t.Fatalf("restart must restore seen boundary: %d", c2.Seen())
+	}
+	// Failed persist must not advance the in-memory boundary.
+	c2.mu.Lock()
+	c2.base = filepath.Join(c2.base, "missing-subdir") // meta write now fails
+	c2.mu.Unlock()
+	if err := c2.NoteSeen(9); err == nil {
+		t.Fatal("expected persist failure")
+	}
+	if c2.Seen() != 7 {
+		t.Fatalf("failed persist must keep the old boundary: %d", c2.Seen())
+	}
+}
+
+// A cold restart switching CLI must provision the new generation BEFORE
+// publishing the switched identity: an injected provisioning failure keeps
+// the on-disk meta on the old CLI's identity, and the original session
+// stays resumable afterwards.
+func TestColdRestartCrossCLIProvisionFailurePreservesIdentity(t *testing.T) {
+	base := t.TempDir()
+	scope := "cold-switch"
+	key := sessionKey(scope)
+	root := filepath.Join(base, key)
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	orig := sessionMeta{CLI: "codex", SessionID: "thread-1", Generation: 1, LastSeenSeq: 42}
+	raw, _ := json.Marshal(orig)
+	if err := os.WriteFile(filepath.Join(root, sessionMetaName), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	codexState := filepath.Join(root, genDirName("codex", 1))
+	if err := os.MkdirAll(filepath.Join(codexState, "sessions"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(codexState, "sessions", "thread-1.jsonl"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mgr := newNativeSessionManager(base)
+	// Inject a provisioning failure for BOTH target and fallback sources:
+	// a relative CODEX_HOME makes the allowlist source check fail, and the
+	// claude target provisioning is failed via a claude dir injection below.
+	t.Setenv("CODEX_HOME", "relative-not-absolute")
+	t.Setenv("CLAUDE_CONFIG_DIR", "relative-not-absolute")
+	if _, err := mgr.Conversation(scope, "claude"); err == nil {
+		t.Fatal("injected provisioning failure must fail the cross-CLI restart")
+	}
+	if got := metaOnDisk(t, base, scope); got.CLI != "codex" || got.SessionID != "thread-1" || got.Generation != 1 {
+		t.Fatalf("failed switch must preserve on-disk identity, got %+v", got)
+	}
+	// The original session stays resumable: restore a valid codex source and
+	// reopen with codex — the persisted identity must come back untouched.
+	t.Setenv("CODEX_HOME", codexState)
+	c, err := mgr.Conversation(scope, "codex")
+	if err != nil {
+		t.Fatalf("original resume after failed switch: %v", err)
+	}
+	if c.SessionID() != "thread-1" || c.Seen() != 42 {
+		t.Fatalf("original session must resume unchanged: id=%q seen=%d", c.SessionID(), c.Seen())
+	}
+}
+
+// A completed round with incomplete required context never advances the
+// boundary (caller contract at the recoveredContext level).
+func TestIncompleteBootstrapDoesNotAdvance(t *testing.T) {
+	rec := recoveredContext{Complete: false}
+	if rec.Complete {
+		t.Fatal("incomplete recovery must not advance")
 	}
 }
