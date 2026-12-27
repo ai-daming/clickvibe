@@ -531,8 +531,11 @@ esac`)
 		q := dialog.Request{
 			Scope: "callback-scope", IntakeScope: &scope, ArchiveToken: "archive-token-1", ArchiveSeq: 30,
 			Project: "demo", NextVersion: 3, Feishu: true,
-			Pending:  &dialog.Draft{Version: 2, RequestID: "req-2", Title: "已有草稿", Body: "正文", IssueDigest: issueDigest(nil)},
-			Messages: []dialog.Message{{ID: "msg-fs", Seq: 30, Role: "user", Text: "按草稿建单"}},
+			Pending: &dialog.Draft{Version: 2, RequestID: "req-2", Title: "已有草稿", Body: "正文", IssueDigest: issueDigest(nil)},
+			// Fresh Connector shape: a plain Feishu message carries the
+			// stamped zero boundary (#956); without it this round is legacy
+			// and discussion-only.
+			Messages: []dialog.Message{{ID: "msg-fs", Seq: 30, Role: "user", Text: "按草稿建单", SpokenFrom: intp(0)}},
 		}
 		body, _ := json.Marshal(q)
 		r := httptest.NewRequest("POST", "/v1/discuss", bytes.NewReader(body))

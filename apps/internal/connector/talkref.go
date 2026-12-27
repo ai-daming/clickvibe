@@ -197,6 +197,38 @@ func (e *Engine) recordQuote(ctx context.Context, project string, rec protocol.T
 	}
 }
 
+// recordRide is the trusted provenance the Connector attaches to one user
+// message that quotes a ticket record (#953): the validated reference plus
+// the exact boundary of the sender's own words inside the journalled text.
+// Both facts are produced at the same construction site in Talk, so every
+// downstream consumer — persistence, restore, the round request and the
+// authorization checks — reads the boundary from this structure instead of
+// parsing the rendered quote block, whose shape an ordinary message could
+// imitate. spoken is the byte offset where the user's typed words start
+// (0 when the reference carried no locator content and nothing was joined).
+type recordRide struct {
+	ref    *protocol.TicketRecordRef
+	spoken int
+}
+
+// spokenFrom returns the boundary as stored on the persisted message; nil
+// stays nil so ordinary messages never carry a boundary field at all.
+func (r *recordRide) spokenFrom() *int {
+	if r == nil {
+		return nil
+	}
+	off := r.spoken
+	return &off
+}
+
+// rideRef unwraps the validated reference; nil stays nil.
+func rideRef(r *recordRide) *protocol.TicketRecordRef {
+	if r == nil {
+		return nil
+	}
+	return r.ref
+}
+
 // recordQuote renders the bounded quote block joined ahead of the user's
 // own words. The block is honest history: it names project, ticket, locator
 // and kind so the reference stays attributable in the transcript even

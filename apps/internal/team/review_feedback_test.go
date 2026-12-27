@@ -14,6 +14,39 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
+// fakeStatefulModel is fakeModelIn with the scripted action chosen by the
+// body from the turn's own durable state (its saved stdin and the member's
+// workspace) instead of the invocation counter: the reviewer session is
+// designed to re-call the model until a formal decision lands, so a model
+// invoked once more within the same round must repeat that round's behavior
+// — never consume the next round's scripted turn. The body sets params (or
+// exits with its assertion code) after the stdin is saved to "$d.in-$n.md".
+func fakeStatefulModel(t *testing.T, bin, name, body string) []string {
+	t.Helper()
+	os.MkdirAll(bin, 0o755)
+	script := filepath.Join(bin, name)
+	data := filepath.Join(bin, name+".lines")
+	sh := fmt.Sprintf(`#!/bin/sh
+d=%q
+n=0
+if [ -f "$d.n" ]; then read -r n < "$d.n" || n=0; fi
+n=$((n+1))
+echo "$n" > "$d.n" || { echo "fake model: cannot write $d.n" >&2; exit 21; }
+cat > "$d.in-$n.md" || { echo "fake model: cannot save stdin $d.in-$n.md" >&2; exit 21; }
+params=""
+%s
+if [ -n "$params" ]; then
+  out=$(curl -sS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":'"$params"'}' "$CLICKVIBE_MCP" 2>&1) || { echo "tool call failed: $out" >&2; exit 23; }
+  echo "$out" | grep -q '"isError":true' && { echo "tool call error: $out" >&2; exit 23; }
+fi
+echo "Completed the tool request"
+`, data, body)
+	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return []string{script}
+}
+
 type reviewConversationSink struct {
 	recSink
 	release     string
@@ -276,71 +309,65 @@ func (s *reviewRecoverySink) RecordReview(ctx context.Context, r p.Review) error
 
 func TestReviewConversationRecoversAndChecksReworkAndLateFeedback(t *testing.T) {
 	parallelUnlessStandin(t)
-	repo, bin, dir := launchFixture(t)
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/review-recovery"
-	release := filepath.Join(bin, "reply-attempted")
-	lead := fakeModelIn(t, bin, "lead", `case "$n" in
-3) grep -q '请将交付内容调整为 v2' "$d.in-$n.md" || exit 41 ;;
-4) grep -q '请将交付内容调整为 v2' "$d.in-$n.md" || exit 42
-   grep -q '发布前请补一个说明文件' "$d.in-$n.md" || exit 43
-   grep -q 'Feedback entry 1 received a discussion reply during review' "$d.in-$n.md" || exit 44
-   grep -q 'Feedback entry 3 is a new or edited user message' "$d.in-$n.md" || exit 45 ;;
-esac`, []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"add v1"}]}}`,
-		`{"name":"cv_review","arguments":{}}`,
-		`{"name":"cv_comment","arguments":{"message":"已收到 v2 修改要求，评审结束后会检查并处理。"}}`,
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"update to v2 and add a guide"}]}}`,
-		`{"name":"cv_review","arguments":{}}`,
-	})
-	worker := fakeModelIn(t, bin, "worker", `if [ "$n" = 1 ]; then
+	// Round marker: each formal round's cv_review carries a distinct
+	// summary, and reviewerSession passes that summary as the brief of
+	// every model call in the round (review_batch.go), re-calling the
+	// model until a formal decision lands. The brief is therefore a round
+	// marker that is stable across same-round re-calls and independent of
+	// the worktree content and the invocation count — unlike the
+	// count-keyed reviewer script that turned one legitimate
+	// re-invocation into the next round's content assertion (hosted runs
+	// 51977724128 and 51959956469). Hosted facts for run 51996833619: the
+	// third reviewer invocation carried the round-2 brief and ran on the
+	// un-reworked v1 candidate; the original Worker/tool result for the
+	// handback turn is absent from the hosted log, so the hosted cause
+	// stays named by class and is never asserted as hosted fact.
+	// TestReviewRecoveryHandbackLossNamesTheInjectedCause reproduces that
+	// downstream shape deterministically by injecting a failed worker
+	// handback into this same fixture; the hosted trigger itself is not
+	// fixed by anything here. On failure this test reports one bounded
+	// line per member invocation plus the run's launch records (outcome
+	// and bounded redacted Cause; raw stderr stays out of this log), so a
+	// member whose turn died names its own real cause instead of leaving
+	// only the downstream reviewer refusal. Round 1's first turn ends
+	// without a formal conclusion, so the same-round re-call is exercised
+	// deterministically: the next turn of the same round must meet the
+	// same assertions again and only then approve. Round 2 is matched
+	// before round 1: the round-1 summary also survives in the recorded
+	// history a round-2 turn may see. Assertion codes 41–48 keep their
+	// meaning and every Run-level assertion below stays.
+	f := newReviewRecoveryFixture(t, "clickvibe/review-recovery", `{ echo "n=$n head=$(git rev-parse HEAD 2>&1) feature=$(cat feature.txt 2>&1)" >> %q; } 2>/dev/null
+if [ "$n" = 1 ]; then
   echo v1 > feature.txt
 else
   echo v2 > feature.txt
   echo guide > guide.txt
-fi`, []string{
-		`{"name":"cv_done","arguments":{"summary":"v1 ready"}}`,
-		`{"name":"cv_done","arguments":{"summary":"v2 and guide ready"}}`,
-	})
-	reviewer := fakeModelIn(t, bin, "reviewer", fmt.Sprintf(`if [ "$n" = 1 ]; then
-  grep -qx v1 feature.txt || exit 46
-  i=0
-  while [ ! -f %q ] && [ "$i" -lt 950 ]; do
-    sleep 0.05
-    i=$((i+1))
-  done
-  test -f %q || { echo "review ended without a reply attempt" >&2; exit 47; }
-else
-  grep -qx v2 feature.txt && test -f guide.txt || exit 48
-fi`, release, release), []string{
-		`{"name":"cv_approve","arguments":{"summary":"baseline feature verified"}}`,
-		`{"name":"cv_approve","arguments":{"summary":"updated v2 and guide verified"}}`,
-	})
-	sink := &reviewRecoverySink{recSink: recSink{memSink: memSink{repo: repo}}, release: release, concluded: make(chan struct{})}
-	ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
-	defer cancel()
-	r, err := Run(ctx, j, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 55}, dir, sink, withCommentPollForTest(50*time.Millisecond))
+fi`)
+	r, err := f.run(t)
 	if err != nil || r.Status != "ready" {
-		t.Fatalf("the recovered reply and both changes must be handled: result=%+v err=%v", r, err)
+		hist, _ := os.ReadFile(f.reviewerDiag)
+		lhist, _ := os.ReadFile(f.leadDiag)
+		whist, _ := os.ReadFile(f.workerDiag)
+		t.Fatalf("the recovered reply and both changes must be handled: result=%+v err=%v\nreviewer invocations:\n%s\nlead invocations:\n%s\nworker invocations:\n%s\nmember launch records (outcome and bounded actual cause):\n%s",
+			r, err, hist, lhist, whist, boundedLaunchCauses(f.journal))
 	}
-	if len(sink.comments) != 3 || len(sink.attempts) != 3 || !reflect.DeepEqual(sink.attempts[0], sink.attempts[1]) ||
-		!reflect.DeepEqual(sink.attempts[1], sink.attempts[2]) || sink.readBack != 3 {
-		t.Fatalf("comment recovery must check first and use the same request: comments=%+v attempts=%+v", sink.comments, sink.attempts)
+	if len(f.sink.comments) != 3 || len(f.sink.attempts) != 3 || !reflect.DeepEqual(f.sink.attempts[0], f.sink.attempts[1]) ||
+		!reflect.DeepEqual(f.sink.attempts[1], f.sink.attempts[2]) || f.sink.readBack != 3 {
+		t.Fatalf("comment recovery must check first and use the same request: comments=%+v attempts=%+v", f.sink.comments, f.sink.attempts)
 	}
 	for _, want := range []string{"review conversation read comments: tracker read unavailable", "review conversation post comment: tracker write unavailable", "New human comments arrived during review"} {
-		if !sink.hasEvent("note", want) {
-			t.Fatalf("missing %q: %v", want, sink.kinds())
+		if !f.sink.hasEvent("note", want) {
+			t.Fatalf("missing %q: %v", want, f.sink.kinds())
 		}
 	}
-	formal := rounds(&sink.recSink)
+	formal := rounds(&f.sink.recSink)
 	if len(formal) != 2 || formal[0].Head == formal[1].Head || r.Review.Round != 2 || r.Head != formal[1].Head ||
-		countEvents(&sink.memSink, "check", "passed") != 2 || len(publishes(&sink.memSink)) != 1 ||
-		r.FeedbackDigest != p.FeedbackDigest(p.Transcript(sink.comments)) {
+		countEvents(&f.sink.memSink, "check", "passed") != 2 || len(publishes(&f.sink.memSink)) != 1 ||
+		r.FeedbackDigest != p.FeedbackDigest(p.Transcript(f.sink.comments)) {
 		t.Fatalf("both changes must reach a newly checked and approved candidate: result=%+v rounds=%+v", r, formal)
 	}
-	if countEvents(&sink.memSink, "comment", "已收到 v2 修改要求") != 1 ||
+	if countEvents(&f.sink.memSink, "comment", "已收到 v2 修改要求") != 1 ||
 		strings.Contains(r.Summary, "baseline feature verified") {
-		t.Fatalf("record exactly one confirmed reply and use the new approval: %+v %v", r, sink.kinds())
+		t.Fatalf("record exactly one confirmed reply and use the new approval: %+v %v", r, f.sink.kinds())
 	}
 }
