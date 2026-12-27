@@ -230,6 +230,54 @@ func TestAppConsoleStripsUnverifiedAuthorization(t *testing.T) {
 	check(t, w, "", true)
 }
 
+// A session cookie is genuine browser-held authority minted under enabled
+// login. When the operator later disables the switch, that still-valid
+// cookie must not keep granting managed admin rights in off mode: the same
+// config and keys must yield a plain visitor identity without verified
+// Basic credentials.
+func TestAppConsoleOffModeIgnoresEnabledSession(t *testing.T) {
+	t.Parallel()
+	enabled, _, _ := consoleGateFixture(t, true, http.NotFoundHandler())
+	session := mintConsoleSession("admin", "exec", "pw", enabled.now())
+	cookie := &http.Cookie{Name: consoleSessionCookie, Value: session}
+
+	// Same config/keys, login switch off: the genuine cookie must not
+	// carry the admin stamp or the Authorization header to the desk.
+	var seen *http.Request
+	recorder := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = r.Clone(r.Context())
+		w.WriteHeader(http.StatusOK)
+	})
+	_, off, _ := consoleGateFixture(t, false, recorder)
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/api/items", nil)
+	req.AddCookie(cookie)
+	off.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || seen == nil {
+		t.Fatalf("off-mode session request: status %d", w.Code)
+	}
+	if got := seen.Header.Get("Authorization"); got != "" {
+		t.Fatalf("off-mode desk Authorization %q, want empty", got)
+	}
+	if _, ok := p.AdminUser(seen.Context()); ok {
+		t.Fatal("a session minted under enabled login must not grant admin rights in off mode")
+	}
+
+	// The behaviour rule, not just the header: the #973 managed proposer
+	// override stays closed for the cookie holder in off mode.
+	s, h, pr := consoleGateFixture(t, false, nil)
+	j, _ := ready(t, s)
+	propose(t, s, j.Claim, j.Digest, "work", "new body")
+	digest := openProposalID(t, s, pr, j.Issue.ID)
+	w = bodyDecision(h, true, pr.Name, j.Issue.ID, digest, nil, cookie)
+	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "仅原提出人") {
+		t.Fatalf("off-mode session body decision: status %d body %s", w.Code, w.Body.String())
+	}
+	if prop := openProposal(t, s, pr, j.Issue.ID); prop == nil {
+		t.Fatal("the refused cookie-holder decision must leave the proposal open")
+	}
+}
+
 // A configured admin username that the login form successfully
 // authenticates must keep working on every subsequent request: the session
 // token carries the username unambiguously, including one that contains the

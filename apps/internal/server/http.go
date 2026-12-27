@@ -292,7 +292,10 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			// visitor — the open console's default case — keeps the browser's
 			// own SID identity and the existing proposer and approval rules.
 			basicOK := consoleBasicOK(r, user, password)
-			authed := basicOK || consoleSessionOK(r, user, secret, password, s.now())
+			// #995: session authority exists only in enabled mode. In off mode a
+			// still-valid cookie minted before the switch was disabled must not
+			// carry managed admin rights — only the verified Basic pair does.
+			authed := basicOK || (s.consoleLogin && consoleSessionOK(r, user, secret, password, s.now()))
 			if s.consoleLogin && !authed {
 				// #995: the in-site login gate covers the console SPA and its
 				// deep links, the data and status reads, the write endpoints
