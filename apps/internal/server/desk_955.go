@@ -67,6 +67,12 @@ type deskItemRecord struct {
 	IssueID   string           `json:"issue_id,omitempty"`
 	DependsOn []string         `json:"depends_on,omitempty"`
 	Warnings  []string         `json:"warnings,omitempty"`
+	// Withdrawn marks an item that the current authorization no longer
+	// contains. A withdrawn created item keeps its ignore label and its
+	// recorded facts and is only ever reported, never closed or deleted;
+	// a withdrawn never-attempted item is dropped from Items entirely
+	// (its intent stays in History) and can never be created later.
+	Withdrawn bool `json:"withdrawn,omitempty"`
 }
 
 // deskEscrow snapshots the phase results of one revision, separately from
@@ -91,6 +97,10 @@ type deskSeriesState struct {
 	History []deskAuthorization       `json:"history,omitempty"`
 	Items   map[string]deskItemRecord `json:"items"`
 	Escrow  *deskEscrow               `json:"escrow,omitempty"`
+	// Closure is the immutable scoped credential binding: the series key
+	// accepts submits only from the closure of its first accepted submit.
+	// Persisted so the binding survives restarts.
+	Closure string `json:"closure,omitempty"`
 	// ReceiptsCount is the number of receipts in receipts.json; the log
 	// itself is append-only so a torn append can be detected and cut.
 	ReceiptsCount int `json:"receipts_count"`
@@ -135,6 +145,9 @@ func (s *Server) loadDeskState(project, series string) (*deskSeriesState, error)
 // saveDeskState atomically replaces the series state via the Server's
 // ordinary atomic write path. Callers must hold lockSeries.
 func (s *Server) saveDeskState(st *deskSeriesState) error {
+	if err := os.MkdirAll(s.deskDir(st.Project, st.Series), 0o700); err != nil {
+		return fmt.Errorf("desk dir %s: %w", deskSeriesID(st.Project, st.Series), err)
+	}
 	return s.atomicWrite(s.deskStatePath(st.Project, st.Series), st)
 }
 
@@ -173,19 +186,8 @@ func (s *Server) lockSeries(ctx context.Context, project, series string) (func()
 	return s.lockKey(ctx, lockKey{project: project, kind: lockKindDeskSeries, id: deskSeriesID(project, series)}, false)
 }
 
-// DeskSubmit replaces the series' authorized item set with the request's
-// revision (CAS on the expected current revision). Wave 2 implements it;
-// the signature is final.
-//
-// Contract: under lockSeries, reject when CAS != current
-// (DeskConflictStaleRevision, no state change). Otherwise persist the
-// deskAuthorization and updated deskSeriesState before any host write,
-// bind the series key immutably to the project on first use, and keep
-// withdrawn items' already-created facts intact (preserved dependency,
-// reported conflict for a removed prerequisite, never auto-closed).
-func (s *Server) DeskSubmit(ctx context.Context, req p.DeskSubmitRequest) (p.DeskSubmitResult, error) {
-	return p.DeskSubmitResult{}, errDeskPending
-}
+// DeskSubmit is implemented in desk_955_authorization.go; the signature
+// here is the agreed final contract.
 
 // DeskPrepare validates and reconciles the named revision: pre-write
 // conflicts (missing/removed prerequisite, invalid reference, dependency
