@@ -157,6 +157,8 @@ func TestCreateIsIdempotentByRequestID(t *testing.T) {
 	fakeBin(t, []fakeRule{
 		{"issue list --repo acme/demo --state all --search*", "0",
 			`[{"number":7,"title":"Add fizz","body":"x <!-- clickvibe:request:r1 -->","url":"https://github.com/acme/demo/issues/7","state":"OPEN","labels":[]}]` + "\\n", ""},
+		{"issue view 7 --repo acme/demo --json number,title,body,url,state,labels*", "0",
+			`{"number":7,"title":"Add fizz","body":"x <!-- clickvibe:request:r1 -->","url":"https://github.com/acme/demo/issues/7","state":"OPEN","labels":[]}` + "\\n", ""},
 	}...)
 	h := testHost(t)
 	issue, err := h.Create(context.Background(), "Add fizz", "do it", "r1")
@@ -179,6 +181,7 @@ func TestCreateRecoversLostReceipt(t *testing.T) {
 		{"@1:issue list --repo acme/demo --state all --search *", "0", "[]\\n", ""},
 		{"issue create --repo acme/demo*", "0", "", ""},
 		{"@2:issue list --repo acme/demo --state all --search *", "0", "[" + issueJSON + "]\\n", ""},
+		{"issue view 9 --repo acme/demo --json number,title,body,url,state,labels*", "0", issueJSON + "\\n", ""},
 	}...)
 	h := testHost(t)
 	issue, err := h.Create(context.Background(), "t", "b", "r1")
