@@ -336,7 +336,7 @@ func TestReviewConversationRecoversAndChecksReworkAndLateFeedback(t *testing.T) 
 	// before round 1: the round-1 summary also survives in the recorded
 	// history a round-2 turn may see. Assertion codes 41–48 keep their
 	// meaning and every Run-level assertion below stays.
-	f := newReviewRecoveryFixture(t, "clickvibe/review-recovery", `{ echo "n=$n head=$(git rev-parse HEAD 2>&1) feature=$(cat feature.txt 2>&1)" >> %s; } 2>/dev/null
+	f := newReviewRecoveryFixture(t, "clickvibe/review-recovery", `{ echo "n=$n head=$(git rev-parse HEAD 2>&1) feature=$(cat feature.txt 2>&1)" >> %q; } 2>/dev/null
 if [ "$n" = 1 ]; then
   echo v1 > feature.txt
 else

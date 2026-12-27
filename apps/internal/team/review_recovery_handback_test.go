@@ -39,7 +39,7 @@ import (
 // journal; the caller supplies only the branch name and the worker script
 // (identical except for the injected second-turn failure).
 type reviewRecoveryFixture struct {
-	repo, bin, dir                     string
+	dir                                string
 	job                                p.Job
 	release                            string
 	leadDiag, workerDiag, reviewerDiag string
@@ -51,7 +51,7 @@ type reviewRecoveryFixture struct {
 func newReviewRecoveryFixture(t *testing.T, branch, workerScript string) *reviewRecoveryFixture {
 	t.Helper()
 	repo, bin, dir := launchFixture(t)
-	f := &reviewRecoveryFixture{repo: repo, bin: bin, dir: dir, journal: &launchRecorder{}}
+	f := &reviewRecoveryFixture{dir: dir, journal: &launchRecorder{}}
 	f.job = baseJob(repo)
 	f.job.Base = headSHA(t, repo)
 	f.job.Branch = branch
@@ -94,11 +94,11 @@ elif [ "$brief" = round1 ]; then
   grep -qx v1 feature.txt 2>/dev/null || { echo "round 1 must see the v1 baseline deliverable" >&2; exit 46; }
   test ! -e guide.txt || { echo "round 1 must not see a guide yet" >&2; exit 46; }
   i=0
-  while [ ! -f %s ] && [ "$i" -lt 950 ]; do
+  while [ ! -f %q ] && [ "$i" -lt 950 ]; do
     sleep 0.05
     i=$((i+1))
   done
-  test -f %s || { echo "review ended without a reply attempt" >&2; exit 47; }
+  test -f %q || { echo "review ended without a reply attempt" >&2; exit 47; }
   if [ -f "$d.r1.answered" ]; then
     params='%s'
   else
@@ -124,7 +124,9 @@ func (f *reviewRecoveryFixture) run(t *testing.T) (p.Result, error) {
 // redacted Cause. RawStderr is captured raw (launch.go) and is never
 // rendered here. Successes are omitted so the failure output stays small;
 // a run that failed has at least one non-ok record on the member whose
-// turn actually died.
+// turn actually died. An empty journal is rendered as-is: a Run can
+// also fail through a non-launch path (for example the sink), so the
+// absence of records is reported rather than implied to be impossible.
 func boundedLaunchCauses(j *launchRecorder) string {
 	var b strings.Builder
 	j.mu.Lock()
@@ -148,7 +150,7 @@ func TestReviewRecoveryHandbackLossNamesTheInjectedCause(t *testing.T) {
 	// fails deterministically after the rework is written and before the
 	// cv_done handback is delivered — the injected class, not a hosted
 	// fact.
-	workerScript := `{ echo "n=$n head=$(git rev-parse HEAD 2>&1) feature=$(cat feature.txt 2>&1)" >> %s; } 2>/dev/null
+	workerScript := `{ echo "n=$n head=$(git rev-parse HEAD 2>&1) feature=$(cat feature.txt 2>&1)" >> %q; } 2>/dev/null
 if [ "$n" = 1 ]; then
   echo v1 > feature.txt
 else
@@ -202,6 +204,9 @@ fi`
 	causes := boundedLaunchCauses(j)
 	t.Logf("non-ok launch records naming their bounded cause:\n%s", causes)
 	if len(workerErrs) != 1 || workerErrs[0].Ident.Launch != 2 || !strings.Contains(workerErrs[0].Cause, "injected handback delivery failure") {
-		t.Fatalf("the single worker launch-2 error record must itself name the injected cause: %d records %+v\n%s", len(workerErrs), workerErrs, causes)
+		// Render only the count and the bounded cause summary: a full
+		// %+v of []LaunchRecord would leak RawStderr/RawStdout/RawStdin
+		// and the raw prompt (Input).
+		t.Fatalf("the single worker launch-2 error record must itself name the injected cause: %d records\n%s", len(workerErrs), causes)
 	}
 }
