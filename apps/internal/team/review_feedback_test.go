@@ -309,11 +309,6 @@ func (s *reviewRecoverySink) RecordReview(ctx context.Context, r p.Review) error
 
 func TestReviewConversationRecoversAndChecksReworkAndLateFeedback(t *testing.T) {
 	parallelUnlessStandin(t)
-	repo, bin, dir := launchFixture(t)
-	j := baseJob(repo)
-	j.Base = headSHA(t, repo)
-	j.Branch = "clickvibe/review-recovery"
-	release := filepath.Join(bin, "reply-attempted")
 	// Round marker: each formal round's cv_review carries a distinct
 	// summary, and reviewerSession passes that summary as the brief of
 	// every model call in the round (review_batch.go), re-calling the
@@ -321,113 +316,58 @@ func TestReviewConversationRecoversAndChecksReworkAndLateFeedback(t *testing.T) 
 	// marker that is stable across same-round re-calls and independent of
 	// the worktree content and the invocation count — unlike the
 	// count-keyed reviewer script that turned one legitimate
-	// re-invocation into the next round's content assertion, failing as
-	// "bwrap: exit status 48" against a round-1 worktree (hosted runs
-	// 51977724128 and 51959956469). Hosted run 51996833619 later showed the
-	// same exit 48 with the round-2 brief judged against a v1 workspace:
-	// the hosted log shows the third reviewer invocation on the un-reworked
-	// candidate. That matches the path where the worker's rework handback
-	// never lands — integration selects no new result, the round-2 review
-	// starts on the stale candidate, and the round-2 branch correctly
-	// refuses it. This fixture reproduces that path deterministically by
-	// forcing the worker's second handback to fail
-	// (TestReviewRecoveryHandbackLossNamesTheInjectedCause); the hosted
-	// trigger itself is not on record — the original Worker/tool result
-	// for that invocation is absent from the hosted log — so the cause
-	// stays named by class and is never asserted as hosted fact. To keep
-	// the next failure diagnosable, the failure output below keeps one
-	// bounded line per member invocation AND the per-member launch
-	// records (outcome plus bounded actual cause) the run already
-	// journals, so a member whose turn died names its own real cause
-	// instead of leaving only the downstream reviewer refusal. Round 1's first
-	// turn ends without a formal conclusion, so the same-round re-call is
-	// exercised deterministically:
-	// the next turn of the same round must meet the same assertions again
-	// and only then approve. Round 2 is matched before round 1: the round-1
-	// summary also survives in the recorded history a round-2 turn may see.
-	// Assertion codes 41–48 keep their meaning and every Run-level
-	// assertion below stays.
-	leadDiag := filepath.Join(bin, "lead.hist")
-	workerDiag := filepath.Join(bin, "worker.hist")
-	lead := fakeModelIn(t, bin, "lead", fmt.Sprintf(`{ echo "n=$n head=$(git rev-parse HEAD 2>&1) feature=$(cat feature.txt 2>&1) guide=$(cat guide.txt 2>&1)" >> %q; } 2>/dev/null
-case "$n" in
-3) grep -q '请将交付内容调整为 v2' "$d.in-$n.md" || exit 41 ;;
-4) grep -q '请将交付内容调整为 v2' "$d.in-$n.md" || exit 42
-   grep -q '发布前请补一个说明文件' "$d.in-$n.md" || exit 43
-   grep -q 'Feedback entry 1 received a discussion reply during review' "$d.in-$n.md" || exit 44
-   grep -q 'Feedback entry 3 is a new or edited user message' "$d.in-$n.md" || exit 45 ;;
-esac`, leadDiag), []string{
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"add v1"}]}}`,
-		`{"name":"cv_review","arguments":{"summary":"first formal review round: judge the v1 baseline deliverable"}}`,
-		`{"name":"cv_comment","arguments":{"message":"已收到 v2 修改要求，评审结束后会检查并处理。"}}`,
-		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"update to v2 and add a guide"}]}}`,
-		`{"name":"cv_review","arguments":{"summary":"second formal review round: judge the reworked v2 deliverable and its new guide"}}`,
-	})
-	worker := fakeModelIn(t, bin, "worker", fmt.Sprintf(`{ echo "n=$n head=$(git rev-parse HEAD 2>&1) feature=$(cat feature.txt 2>&1)" >> %q; } 2>/dev/null
+	// re-invocation into the next round's content assertion (hosted runs
+	// 51977724128 and 51959956469). Hosted facts for run 51996833619: the
+	// third reviewer invocation carried the round-2 brief and ran on the
+	// un-reworked v1 candidate; the original Worker/tool result for the
+	// handback turn is absent from the hosted log, so the hosted cause
+	// stays named by class and is never asserted as hosted fact.
+	// TestReviewRecoveryHandbackLossNamesTheInjectedCause reproduces that
+	// downstream shape deterministically by injecting a failed worker
+	// handback into this same fixture; the hosted trigger itself is not
+	// fixed by anything here. On failure this test reports one bounded
+	// line per member invocation plus the run's launch records (outcome
+	// and bounded redacted Cause; raw stderr stays out of this log), so a
+	// member whose turn died names its own real cause instead of leaving
+	// only the downstream reviewer refusal. Round 1's first turn ends
+	// without a formal conclusion, so the same-round re-call is exercised
+	// deterministically: the next turn of the same round must meet the
+	// same assertions again and only then approve. Round 2 is matched
+	// before round 1: the round-1 summary also survives in the recorded
+	// history a round-2 turn may see. Assertion codes 41–48 keep their
+	// meaning and every Run-level assertion below stays.
+	f := newReviewRecoveryFixture(t, "clickvibe/review-recovery", `{ echo "n=$n head=$(git rev-parse HEAD 2>&1) feature=$(cat feature.txt 2>&1)" >> %s; } 2>/dev/null
 if [ "$n" = 1 ]; then
   echo v1 > feature.txt
 else
   echo v2 > feature.txt
   echo guide > guide.txt
-fi`, workerDiag), []string{
-		`{"name":"cv_done","arguments":{"summary":"v1 ready"}}`,
-		`{"name":"cv_done","arguments":{"summary":"v2 and guide ready"}}`,
-	})
-	diag := filepath.Join(bin, "reviewer.hist")
-	approveUpdated := `{"name":"cv_approve","arguments":{"summary":"updated v2 and guide verified"}}`
-	approveBaseline := `{"name":"cv_approve","arguments":{"summary":"baseline feature verified"}}`
-	reviewer := fakeStatefulModel(t, bin, "reviewer", fmt.Sprintf(`{ echo "n=$n head=$(git rev-parse HEAD 2>&1) feature=$(cat feature.txt 2>&1) guide=$(cat guide.txt 2>&1) pwd=$(pwd)" >> %q; } 2>/dev/null
-if grep -q 'second formal review round' "$d.in-$n.md"; then
-  grep -qx v2 feature.txt 2>/dev/null || { echo "round 2 must see the reworked v2 deliverable" >&2; exit 48; }
-  test -f guide.txt || { echo "round 2 must see the new guide" >&2; exit 48; }
-  params='%s'
-elif grep -q 'first formal review round' "$d.in-$n.md"; then
-  grep -qx v1 feature.txt 2>/dev/null || { echo "round 1 must see the v1 baseline deliverable" >&2; exit 46; }
-  test ! -e guide.txt || { echo "round 1 must not see a guide yet" >&2; exit 46; }
-  i=0
-  while [ ! -f %q ] && [ "$i" -lt 950 ]; do
-    sleep 0.05
-    i=$((i+1))
-  done
-  test -f %q || { echo "review ended without a reply attempt" >&2; exit 47; }
-  if [ -f "$d.r1.answered" ]; then
-    params='%s'
-  else
-    : > "$d.r1.answered"
-  fi
-else
-  echo "unknown review round: no round marker in the brief" >&2
-  exit 46
-fi`, diag, approveUpdated, release, release, approveBaseline))
-	sink := &reviewRecoverySink{recSink: recSink{memSink: memSink{repo: repo}}, release: release, concluded: make(chan struct{})}
-	journal := &launchRecorder{}
-	ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
-	defer cancel()
-	r, err := Run(ctx, j, p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, TimeoutSeconds: 55}, dir, sink, withCommentPollForTest(50*time.Millisecond), withLaunchJournalForTest(journal))
+fi`)
+	r, err := f.run(t)
 	if err != nil || r.Status != "ready" {
-		hist, _ := os.ReadFile(diag)
-		lhist, _ := os.ReadFile(leadDiag)
-		whist, _ := os.ReadFile(workerDiag)
+		hist, _ := os.ReadFile(f.reviewerDiag)
+		lhist, _ := os.ReadFile(f.leadDiag)
+		whist, _ := os.ReadFile(f.workerDiag)
 		t.Fatalf("the recovered reply and both changes must be handled: result=%+v err=%v\nreviewer invocations:\n%s\nlead invocations:\n%s\nworker invocations:\n%s\nmember launch records (outcome and bounded actual cause):\n%s",
-			r, err, hist, lhist, whist, boundedLaunchCauses(journal))
+			r, err, hist, lhist, whist, boundedLaunchCauses(f.journal))
 	}
-	if len(sink.comments) != 3 || len(sink.attempts) != 3 || !reflect.DeepEqual(sink.attempts[0], sink.attempts[1]) ||
-		!reflect.DeepEqual(sink.attempts[1], sink.attempts[2]) || sink.readBack != 3 {
-		t.Fatalf("comment recovery must check first and use the same request: comments=%+v attempts=%+v", sink.comments, sink.attempts)
+	if len(f.sink.comments) != 3 || len(f.sink.attempts) != 3 || !reflect.DeepEqual(f.sink.attempts[0], f.sink.attempts[1]) ||
+		!reflect.DeepEqual(f.sink.attempts[1], f.sink.attempts[2]) || f.sink.readBack != 3 {
+		t.Fatalf("comment recovery must check first and use the same request: comments=%+v attempts=%+v", f.sink.comments, f.sink.attempts)
 	}
 	for _, want := range []string{"review conversation read comments: tracker read unavailable", "review conversation post comment: tracker write unavailable", "New human comments arrived during review"} {
-		if !sink.hasEvent("note", want) {
-			t.Fatalf("missing %q: %v", want, sink.kinds())
+		if !f.sink.hasEvent("note", want) {
+			t.Fatalf("missing %q: %v", want, f.sink.kinds())
 		}
 	}
-	formal := rounds(&sink.recSink)
+	formal := rounds(&f.sink.recSink)
 	if len(formal) != 2 || formal[0].Head == formal[1].Head || r.Review.Round != 2 || r.Head != formal[1].Head ||
-		countEvents(&sink.memSink, "check", "passed") != 2 || len(publishes(&sink.memSink)) != 1 ||
-		r.FeedbackDigest != p.FeedbackDigest(p.Transcript(sink.comments)) {
+		countEvents(&f.sink.memSink, "check", "passed") != 2 || len(publishes(&f.sink.memSink)) != 1 ||
+		r.FeedbackDigest != p.FeedbackDigest(p.Transcript(f.sink.comments)) {
 		t.Fatalf("both changes must reach a newly checked and approved candidate: result=%+v rounds=%+v", r, formal)
 	}
-	if countEvents(&sink.memSink, "comment", "已收到 v2 修改要求") != 1 ||
+	if countEvents(&f.sink.memSink, "comment", "已收到 v2 修改要求") != 1 ||
 		strings.Contains(r.Summary, "baseline feature verified") {
-		t.Fatalf("record exactly one confirmed reply and use the new approval: %+v %v", r, sink.kinds())
+		t.Fatalf("record exactly one confirmed reply and use the new approval: %+v %v", r, f.sink.kinds())
 	}
 }
