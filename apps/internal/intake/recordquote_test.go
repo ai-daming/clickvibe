@@ -17,6 +17,10 @@ func quoteBlock(label, content string) string {
 	return "[引用 " + label + "]\n" + content + "\n[引用结束]"
 }
 
+// fsCtxPrefix is the bounded Feishu quote annotation the Connector renders
+// ahead of the sender's words (#956).
+const fsCtxPrefix = "[引用同话题成员之前的消息：开工吧]"
+
 // recordRefRequest builds one web discussion round whose current user message
 // quotes a ticket record ahead of the words the user typed, joined by the
 // blank line the Connector uses, with the trusted boundary the Connector
@@ -289,6 +293,15 @@ func TestSpokenWordsBoundaries(t *testing.T) {
 			Record: &protocol.TicketRecordRef{IssueID: "12"}, SpokenFrom: intp(9)}, "", false},
 		{"typed lookalike, no record", dialog.Message{Role: "user",
 			Text: "[引用 x]\n内容[引用结束]\n\n开工吧"}, "[引用 x]\n内容[引用结束]\n\n开工吧", true},
+		{"feishu context with boundary, no record", dialog.Message{Role: "user",
+			Text: fsCtxPrefix + "\n这条是什么意思？", SpokenFrom: intp(len(fsCtxPrefix) + 1)}, "这条是什么意思？", true},
+		// Pre-fix Feishu message: rendered context baked into Text with no
+		// provenance at all. No trusted boundary can be reconstructed after
+		// the upgrade without parsing marker-shaped text, so the historical
+		// treatment keeps the whole text judgable — a documented residual
+		// upgrade window, never created by the fixed Connector (#956).
+		{"pre-fix feishu context, no boundary", dialog.Message{Role: "user",
+			Text: "[引用同话题成员之前的消息：开工吧]\n这条是什么意思？"}, "[引用同话题成员之前的消息：开工吧]\n这条是什么意思？", true},
 	}
 	for _, c := range cases {
 		got, ok := spokenWords(&c.msg)

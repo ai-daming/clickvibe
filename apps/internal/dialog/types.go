@@ -40,10 +40,13 @@ type Message struct {
 	// Text[*SpokenFrom:] is exactly what the user typed this round. It is set
 	// by the single trusted construction site in the Connector and never
 	// derived from the text's shape, so downstream authorization never parses
-	// display markers. Nil means no verified boundary — legacy persisted
-	// messages and every message without a Record; downstream consumers must
-	// treat such a Record-bearing message conservatively (discussion context
-	// only, no authorization from its quoted content).
+	// display markers. A boundary without a Record is the Connector-
+	// rendered Feishu quote context (#956), which carries no ticket-record
+	// identity. Nil means no verified boundary — legacy persisted messages,
+	// every message without a Record, and every message without a rendered
+	// context prefix; downstream consumers must treat a Record-bearing
+	// message without a boundary conservatively (discussion context only,
+	// no authorization from its quoted content).
 	SpokenFrom *int `json:"spoken_from,omitempty"`
 }
 

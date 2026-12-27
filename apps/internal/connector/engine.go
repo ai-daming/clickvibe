@@ -341,9 +341,23 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 	// Quote context belongs to discussion rounds only: a legacy bound
 	// route posts the sender's original words to the public desk comment,
 	// so the annotation must never travel with it there.
-	talk := text
+	//
+	// The rendered Feishu context (an explicit quote annotation or the
+	// same-topic recent-message follow-up window) travels ahead of the
+	// sender's own words exactly like a Web record quote, and it gets the
+	// same trusted spoken boundary (#953, #956): the boundary is recorded
+	// here, at the Connector's single trusted construction site, so the
+	// common persistence/intake logic downstream judges only the words the
+	// user actually typed this round. Other participants' words, assistant
+	// replies and prior context in the annotation stay discussion context
+	// and can never authorize a write. No Record identity is fabricated:
+	// the Feishu annotation is not a validated ticket-record reference, so
+	// the message carries the boundary alone and the intake reads it
+	// through the same spokenWords logic.
+	talk, ride := text, (*recordRide)(nil)
 	if ref.Quote != "" && e.discussionEnabled("feishu") {
 		talk = ref.Quote + "\n" + text
+		ride = &recordRide{spoken: len(ref.Quote) + 1}
 	}
 	if conv.IssueID != "" {
 		if !e.discussionEnabled(conv.Kind) {
@@ -351,9 +365,9 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 		}
 		// Opted-in channel: ordinary text in a bound topic is a discussion
 		// round, never a desk comment — including when Intake is down.
-		return e.talkLocked(ctx, conv, talk, atts, nil)
+		return e.talkLocked(ctx, conv, talk, atts, ride)
 	}
-	return e.talkLocked(ctx, conv, talk, atts, nil)
+	return e.talkLocked(ctx, conv, talk, atts, ride)
 }
 
 // FeishuRef locates a Feishu topic for replies. Quote is the bounded

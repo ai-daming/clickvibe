@@ -16,19 +16,28 @@ import (
 // that itself contains an end marker cannot move the boundary — only the
 // Connector's own record does.
 //
-// The second result is false when no verified boundary exists: a message
-// without a Record is wholly the user's words; a legacy Record-bearing
-// message persisted before boundaries existed yields no judgable input, so
-// it keeps its discussion capability but can never authorize a write — the
-// quoted content never reaches the verifier at all.
+// The second result is false when no verified boundary exists and the
+// message has a Record: a legacy Record-bearing message persisted before
+// boundaries existed yields no judgable input, so it keeps its discussion
+// capability but can never authorize a write — the quoted content never
+// reaches the verifier at all. A message without a Record and without a
+// boundary is wholly the user's words. A boundary without a Record is the
+// Connector-rendered Feishu quote context (#956): an explicit quote
+// annotation or the same-topic recent-message window travels ahead of the
+// sender's words with the same trusted boundary, but no ticket-record
+// identity is fabricated for it — the boundary alone moves the judgable
+// start to exactly what the user typed this round.
 func spokenWords(m *dialog.Message) (string, bool) {
 	if m == nil {
 		return "", false
 	}
-	if m.Record == nil {
+	if m.SpokenFrom == nil {
+		if m.Record != nil {
+			return "", false
+		}
 		return m.Text, true
 	}
-	if m.SpokenFrom == nil || *m.SpokenFrom < 0 || *m.SpokenFrom > len(m.Text) {
+	if *m.SpokenFrom < 0 || *m.SpokenFrom > len(m.Text) {
 		return "", false
 	}
 	// A boundary at the very end is legal: the Connector allows an empty own
