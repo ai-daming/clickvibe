@@ -246,10 +246,10 @@ func checkRoleTools(role string, sp *specialist) error {
 	}
 	for _, d := range toolsFor(role, false, false) {
 		// The Lead's design-reset record, the worker's baseline sync and the
-		// Lead's platform re-verify stay narrowable like the board tools: an
+		// Lead's platform re-verify and proposal withdrawal stay narrowable like the board tools: an
 		// allowlist written before they existed keeps binding unchanged, and a
 		// narrowed member can still run every other formal handoff.
-		if d.Name == "cv_reset" || d.Name == "cv_sync" || d.Name == "cv_platform_verify" {
+		if d.Name == "cv_reset" || d.Name == "cv_sync" || d.Name == "cv_platform_verify" || d.Name == "cv_withdraw_proposal" {
 			continue
 		}
 		if !slices.Contains(sp.def.Tools, d.Name) {

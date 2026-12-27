@@ -272,3 +272,18 @@ func TestReviewWriteDefinitiveRejection(t *testing.T) {
 		t.Fatalf("a 422 response must classify as definitively rejected: %v", err)
 	}
 }
+
+func TestProposalReadAndWithdrawalTransport(t *testing.T) {
+	if canRetry("withdraw-proposal", io.EOF) || !canRetry("proposal", io.EOF) {
+		t.Fatal("ambiguous withdrawal must not be replayed")
+	}
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	c := NewClient(srv.URL, "key", "claim", t.TempDir())
+	if prop, err := c.PendingProposal(t.Context()); err != nil || prop.ID != "" {
+		t.Fatalf("legacy server: %+v %v", prop, err)
+	}
+	if err := c.WithdrawProposal(t.Context(), "id"); err == nil {
+		t.Fatal("missing endpoint cannot confirm withdrawal")
+	}
+}

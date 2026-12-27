@@ -124,7 +124,7 @@ func canRetry(op string, err error) bool {
 		return true // connection never established: nothing was written
 	}
 	switch opName(op) {
-	case "base", "feedback", "comments", "issue", "reviews", "tick", "event", "board",
+	case "base", "feedback", "comments", "issue", "proposal", "reviews", "tick", "event", "board",
 		"platform-verify/receipt":
 		return true // reads, claim renewal, and dedup-ID-guarded writes
 	}
@@ -249,6 +249,10 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any, su
 	}
 	if op == "issue" && resp.StatusCode == http.StatusNotFound {
 		return p.ErrIssueUnavailable
+	}
+	// Older Servers do not offer Lead withdrawal. Keep their existing decision flow.
+	if op == "proposal" && resp.StatusCode == http.StatusNotFound {
+		return nil
 	}
 	// Older Servers cannot restrict a claim. Wait until both slot types
 	// are available before using their mixed endpoint.
@@ -426,6 +430,15 @@ func (c *Client) Spec(ctx context.Context, digest, spec string) error {
 // verifiable proposal before the question reaches the proposer.
 func (c *Client) Propose(ctx context.Context, prop p.Proposal) error {
 	return c.post(ctx, "propose", prop, nil)
+}
+
+func (c *Client) PendingProposal(ctx context.Context) (prop p.Proposal, err error) {
+	err = c.post(ctx, "proposal", nil, &prop)
+	return
+}
+
+func (c *Client) WithdrawProposal(ctx context.Context, id string) error {
+	return c.post(ctx, "withdraw-proposal", id, nil)
 }
 
 // RecordReview persists one formal review round on the claim while the run
