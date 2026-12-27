@@ -1167,6 +1167,21 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 		return p.Job{}, e
 	}
 	if (old.Merged || old.Closed) && d.Partial == "" {
+		if old.Merged {
+			// A merged prior PR is verified against the recorded round before
+			// anything holds (#992): a complete, verifiable external delivery
+			// closes the issue; anything else parks it with the concrete
+			// missing fact. A transient verification read propagates — it
+			// never decides.
+			done, e := s.resumeExternalMerge(ctx, pr, i, &d, old, base)
+			if e != nil {
+				return p.Job{}, e
+			}
+			if done {
+				return p.Job{}, nil
+			}
+			return p.Job{}, d.save(ctx, pr, i.ID)
+		}
 		d.Hold = "needs_input"
 		d.clearResult()
 		d.Detail = "Prior PR is closed. Verify external delivery before continuing."
