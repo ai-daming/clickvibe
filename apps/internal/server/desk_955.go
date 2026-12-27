@@ -68,10 +68,12 @@ type deskItemRecord struct {
 	DependsOn []string         `json:"depends_on,omitempty"`
 	Warnings  []string         `json:"warnings,omitempty"`
 	// Withdrawn marks an item that the current authorization no longer
-	// contains. A withdrawn created item keeps its ignore label and its
-	// recorded facts and is only ever reported, never closed or deleted;
-	// a withdrawn never-attempted item is dropped from Items entirely
-	// (its intent stays in History) and can never be created later.
+	// contains. Every withdrawn item keeps its durable record so removed
+	// prerequisites stay resolvable from facts: a withdrawn created item
+	// keeps its ignore label and recorded facts and is only ever
+	// reported, never closed or deleted; a withdrawn never-attempted item
+	// keeps only the withdrawal marker (its intent stays in History) and
+	// can never be created later.
 	Withdrawn bool `json:"withdrawn,omitempty"`
 }
 

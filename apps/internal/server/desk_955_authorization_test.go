@@ -210,10 +210,9 @@ func TestDeskSubmitWithdrawalPreservesCreatedFactsAndConflicts(t *testing.T) {
 		t.Fatalf("rev2 must not report withdrawn C: %+v", res.Items)
 	}
 	st = deskLoad(t, s, "demo", "conv-1")
-	if !st.Items["c"].Withdrawn || st.Items["c"].Intent.Title != "C" {
-		if _, ok := st.Items["c"]; ok {
-			t.Fatalf("unattempted withdrawn C must be dropped, got %+v", st.Items["c"])
-		}
+	if !st.Items["c"].Withdrawn || st.Items["c"].Intent.Title != "C" || st.Items["c"].IssueID != "" ||
+		st.Items["c"].State != p.DeskItemPending {
+		t.Fatalf("unattempted withdrawn C must persist withdrawn-only, got %+v", st.Items["c"])
 	}
 	if st.Items["a"].IssueID != "955-a" || st.Items["a"].State != p.DeskItemCreated || st.Items["a"].Withdrawn {
 		t.Fatalf("created A must keep its facts: %+v", st.Items["a"])
@@ -255,6 +254,267 @@ func TestDeskSubmitWithdrawalPreservesCreatedFactsAndConflicts(t *testing.T) {
 }
 
 func contains(s, sub string) bool { return strings.Contains(s, sub) }
+
+// A withdrawn never-attempted prerequisite never rejects the new
+// revision and never lets the old write through: the dependent survives
+// (accepted), the edge is preserved and the dependent is reported as
+// blocked — whether the new payload still names the edge or omits it.
+func TestDeskSubmitWithdrawnNeverAttemptedPrerequisiteDoesNotRejectRevision(t *testing.T) {
+	s, _, _, _ := deskSubmitTest(t)
+	req := p.DeskSubmitRequest{Scope: deskScope("dc-a"), Revision: 1, Items: []p.DeskItemIntent{
+		deskNewItem("c", "C", "r3"), deskNewItem("b", "B", "r2", "c"),
+	}}
+	if _, err := s.DeskSubmit(t.Context(), req); err != nil {
+		t.Fatal("submit:", err)
+	}
+
+	// Withdraw the never-attempted C; the new payload of B still names it.
+	req2 := p.DeskSubmitRequest{Scope: deskScope("dc-a"), Revision: 2, CAS: 1, Items: []p.DeskItemIntent{
+		deskNewItem("b", "B", "r2", "c"),
+	}}
+	res, err := s.DeskSubmit(t.Context(), req2)
+	if err != nil {
+		t.Fatalf("withdrawn never-attempted prerequisite must not reject the revision: %v", err)
+	}
+	st := deskLoad(t, s, "demo", "conv-1")
+	if !st.Items["c"].Withdrawn || st.Items["c"].IssueID != "" {
+		t.Fatalf("withdrawn C must persist withdrawn without facts: %+v", st.Items["c"])
+	}
+	if b := st.Items["b"]; len(b.DependsOn) != 1 || b.DependsOn[0] != "c" || !contains(b.Warnings[0], "c") {
+		t.Fatalf("edge to withdrawn C must be preserved with warning: %+v", b)
+	}
+	if len(res.Items) != 1 || res.Items[0].Key != "b" {
+		t.Fatalf("result must report only surviving items: %+v", res.Items)
+	}
+
+	// Same again, but the new payload of B omits the edge entirely: the
+	// removed prerequisite stays necessary from prior facts, so the edge
+	// and the block survive the omission.
+	req3 := p.DeskSubmitRequest{Scope: deskScope("dc-a"), Revision: 3, CAS: 2, Items: []p.DeskItemIntent{
+		deskNewItem("b", "B2", "r2"),
+	}}
+	if _, err := s.DeskSubmit(t.Context(), req3); err != nil {
+		t.Fatalf("omitting a withdrawn necessary prerequisite edge must not silently unblock: %v", err)
+	}
+	st = deskLoad(t, s, "demo", "conv-1")
+	b := st.Items["b"]
+	if len(b.DependsOn) != 1 || b.DependsOn[0] != "c" {
+		t.Fatalf("omitted edge to withdrawn necessary prerequisite must be preserved: %+v", b)
+	}
+	var preserved bool
+	for _, w := range b.Warnings {
+		if contains(w, "withdrawn") && contains(w, "remains necessary") {
+			preserved = true
+		}
+	}
+	if !preserved {
+		t.Fatalf("preserved omitted edge must warn explicitly: %+v", b.Warnings)
+	}
+}
+
+// A preserved withdrawn-prerequisite edge that closes a cycle —
+// including through the frozen edges of the withdrawn record — is a
+// dependency-cycle conflict, visible before any write.
+func TestDeskSubmitPreservedEdgesReceiveCycleValidation(t *testing.T) {
+	s2, _, _, _ := deskSubmitTest(t)
+	base := p.DeskSubmitRequest{Scope: deskScope("dc-a"), Revision: 1, Items: []p.DeskItemIntent{
+		deskNewItem("x", "X", "r1"), deskNewItem("y", "Y", "r2", "x"),
+	}}
+	if _, err := s2.DeskSubmit(t.Context(), base); err != nil {
+		t.Fatal("submit:", err)
+	}
+	// Withdraw the never-attempted y and make the surviving x depend on
+	// it: the preserved x->y edge plus y's frozen y->x edge form a cycle
+	// the new payload alone would not show.
+	req3 := p.DeskSubmitRequest{Scope: deskScope("dc-a"), Revision: 2, CAS: 1, Items: []p.DeskItemIntent{
+		deskNewItem("x", "X", "r1", "y"),
+	}}
+	_, err := s2.DeskSubmit(t.Context(), req3)
+	if err == nil {
+		t.Fatal("expected dependency-cycle rejection from preserved x->y edge plus frozen y->x")
+	}
+	deskWantReject(t, err, p.DeskConflictDependencyCycle, "")
+	st, err := s2.loadDeskState("demo", "conv-1")
+	if err != nil {
+		t.Fatal("load:", err)
+	}
+	if st.Current != 1 {
+		t.Fatalf("rejected cycle submit must not advance the revision: %d", st.Current)
+	}
+}
+
+// Re-authorizing a withdrawn item reuses its known issue number instead
+// of creating a duplicate, and a created item keeps its original
+// attempted intent immutably across re-authorization.
+func TestDeskSubmitReauthorizationReusesIssueAndKeepsOriginalIntent(t *testing.T) {
+	s, _, _, _ := deskSubmitTest(t)
+	if _, err := s.DeskSubmit(t.Context(), p.DeskSubmitRequest{
+		Scope: deskScope("dc-a"), Revision: 1, Items: []p.DeskItemIntent{deskNewItem("a", "A", "r1")},
+	}); err != nil {
+		t.Fatal("submit:", err)
+	}
+	st := deskLoad(t, s, "demo", "conv-1")
+	rec := st.Items["a"]
+	rec.State, rec.IssueID = p.DeskItemCreated, "955-a"
+	st.Items["a"] = rec
+	if err := s.saveDeskState(st); err != nil {
+		t.Fatal("seed:", err)
+	}
+
+	// Withdraw A, then re-authorize it with changed content.
+	req2 := p.DeskSubmitRequest{Scope: deskScope("dc-a"), Revision: 2, CAS: 1, Items: []p.DeskItemIntent{}}
+	if _, err := s.DeskSubmit(t.Context(), req2); err != nil {
+		t.Fatal("withdraw:", err)
+	}
+	req3 := p.DeskSubmitRequest{Scope: deskScope("dc-a"), Revision: 3, CAS: 2, Items: []p.DeskItemIntent{
+		deskNewItem("a", "A-rewritten", "r1-new"),
+	}}
+	if _, err := s.DeskSubmit(t.Context(), req3); err != nil {
+		t.Fatal("reauthorize:", err)
+	}
+	st = deskLoad(t, s, "demo", "conv-1")
+	a := st.Items["a"]
+	if a.IssueID != "955-a" || a.State != p.DeskItemCreated {
+		t.Fatalf("re-authorized created item must reuse its known issue, no duplicate: %+v", a)
+	}
+	if a.Intent.Title != "A" {
+		t.Fatalf("original attempted intent must stay immutable across re-authorization: %+v", a.Intent)
+	}
+	var rewrote, reauth bool
+	for _, w := range a.Warnings {
+		if contains(w, "original write stays authoritative") {
+			rewrote = true
+		}
+		if contains(w, "re-authorized") {
+			reauth = true
+		}
+	}
+	if !rewrote || !reauth {
+		t.Fatalf("must warn about changed content and re-authorization: %+v", a.Warnings)
+	}
+}
+
+// The new replacement semantics survive a restart: preserved edges,
+// withdrawal markers and immutable intents all reload from disk and the
+// next submit continues from them.
+func TestDeskSubmitReplacementSemanticsSurviveRestart(t *testing.T) {
+	s, _, project, root := deskSubmitTest(t)
+	req := p.DeskSubmitRequest{Scope: deskScope("dc-a"), Revision: 1, Items: []p.DeskItemIntent{
+		deskNewItem("c", "C", "r3"), deskNewItem("b", "B", "r2", "c"),
+	}}
+	if _, err := s.DeskSubmit(t.Context(), req); err != nil {
+		t.Fatal("submit:", err)
+	}
+	s2, err := New(root, []p.Project{project}, map[string]p.Host{"demo": &fixture{base: seed.base}}, true)
+	if err != nil {
+		t.Fatal("reload:", err)
+	}
+	// After restart, withdraw the never-attempted C with B omitting the
+	// edge: the preserved-edge rule must still apply from durable facts.
+	req2 := p.DeskSubmitRequest{Scope: deskScope("dc-a"), Revision: 2, CAS: 1, Items: []p.DeskItemIntent{
+		deskNewItem("b", "B2", "r2"),
+	}}
+	if _, err := s2.DeskSubmit(t.Context(), req2); err != nil {
+		t.Fatal("post-restart submit:", err)
+	}
+	st := deskLoad(t, s2, "demo", "conv-1")
+	if !st.Items["c"].Withdrawn {
+		t.Fatalf("withdrawn marker must persist across restart: %+v", st.Items["c"])
+	}
+	if b := st.Items["b"]; len(b.DependsOn) != 1 || b.DependsOn[0] != "c" {
+		t.Fatalf("preserved edge must survive restart: %+v", b)
+	}
+}
+
+// An admitted attempt with unknown outcome survives re-authorization of
+// the same key — including changed RequestID/content and withdrawal
+// followed by re-add — so a lost response can never trigger a second
+// create and the original evidence stays on the record.
+func TestDeskSubmitUnknownAttemptSurvivesReauthorization(t *testing.T) {
+	s, _, _, _ := deskSubmitTest(t)
+	if _, err := s.DeskSubmit(t.Context(), p.DeskSubmitRequest{
+		Scope: deskScope("dc-a"), Revision: 1, Items: []p.DeskItemIntent{deskNewItem("a", "A", "r1")},
+	}); err != nil {
+		t.Fatal("submit:", err)
+	}
+	// Simulate the execution worker having dispatched the create whose
+	// response was lost: admitted unknown attempt, no issue ID yet.
+	st := deskLoad(t, s, "demo", "conv-1")
+	rec := st.Items["a"]
+	rec.State = p.DeskItemUnknown
+	st.Items["a"] = rec
+	if err := s.saveDeskState(st); err != nil {
+		t.Fatal("seed:", err)
+	}
+
+	// Re-authorize with changed content and RequestID.
+	req2 := p.DeskSubmitRequest{Scope: deskScope("dc-a"), Revision: 2, CAS: 1, Items: []p.DeskItemIntent{
+		deskNewItem("a", "A-changed", "r1-rewritten"),
+	}}
+	if _, err := s.DeskSubmit(t.Context(), req2); err != nil {
+		t.Fatal("reauthorize:", err)
+	}
+	st = deskLoad(t, s, "demo", "conv-1")
+	a := st.Items["a"]
+	if a.State != p.DeskItemUnknown || a.IssueID != "" || a.Intent.Title != "A" || a.Intent.RequestID != "r1" {
+		t.Fatalf("unknown attempt must survive re-authorization with original evidence: %+v", a)
+	}
+	var unknown bool
+	for _, w := range a.Warnings {
+		if contains(w, "unknown outcome") {
+			unknown = true
+		}
+	}
+	if !unknown {
+		t.Fatalf("surviving unknown attempt must warn: %+v", a.Warnings)
+	}
+
+	// Withdraw it, then re-add: the unknown attempt still survives.
+	req3 := p.DeskSubmitRequest{Scope: deskScope("dc-a"), Revision: 3, CAS: 2, Items: []p.DeskItemIntent{}}
+	if _, err := s.DeskSubmit(t.Context(), req3); err != nil {
+		t.Fatal("withdraw:", err)
+	}
+	req4 := p.DeskSubmitRequest{Scope: deskScope("dc-a"), Revision: 4, CAS: 3, Items: []p.DeskItemIntent{
+		deskNewItem("a", "A-again", "r1-third"),
+	}}
+	if _, err := s.DeskSubmit(t.Context(), req4); err != nil {
+		t.Fatal("re-add:", err)
+	}
+	st = deskLoad(t, s, "demo", "conv-1")
+	a = st.Items["a"]
+	if a.State != p.DeskItemUnknown || a.Intent.Title != "A" || a.Intent.RequestID != "r1" || a.Withdrawn {
+		t.Fatalf("unknown attempt must survive withdrawal and re-add without a second create: %+v", a)
+	}
+}
+
+// Prewrite validation per review: whitespace-only titles and duplicate
+// create request identities within one authorization are rejected
+// before any I/O or persistence.
+func TestDeskSubmitRejectsBlankTitlesAndDuplicateRequestIdentities(t *testing.T) {
+	s, _, _, _ := deskSubmitTest(t)
+	cases := []struct {
+		name string
+		req  p.DeskSubmitRequest
+		key  string
+	}{
+		{"space title", p.DeskSubmitRequest{Scope: deskScope("dc-a"), Revision: 1, Items: []p.DeskItemIntent{
+			{Key: "a", Kind: p.DeskItemNew, Title: "   ", RequestID: "r1"},
+		}}, "a"},
+		{"tab title", p.DeskSubmitRequest{Scope: deskScope("dc-a"), Revision: 1, Items: []p.DeskItemIntent{
+			{Key: "a", Kind: p.DeskItemNew, Title: "\t", RequestID: "r1"},
+		}}, "a"},
+		{"duplicate request id", p.DeskSubmitRequest{Scope: deskScope("dc-a"), Revision: 1, Items: []p.DeskItemIntent{
+			deskNewItem("a", "A", "r1"), deskNewItem("b", "B", "r1"),
+		}}, "b"},
+	}
+	for _, tc := range cases {
+		_, err := s.DeskSubmit(t.Context(), tc.req)
+		deskWantReject(t, err, p.DeskConflictInvalidReference, tc.key)
+	}
+	if _, err := s.loadDeskState("demo", "conv-1"); !isNotExist(err) {
+		t.Fatalf("rejected submits must not persist state, got %v", err)
+	}
+}
 
 // A reuse target is verified against the project host before the
 // revision is accepted; an unknown target rejects the whole submit
