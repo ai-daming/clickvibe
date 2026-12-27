@@ -1,6 +1,16 @@
 package protocol
 
-import "time"
+import (
+	"errors"
+	"time"
+)
+
+// ErrDeskNotEnabled is the shared sentinel the Server's desk shell reports
+// while the capability is not enabled in the current wave. Adapters map it
+// to "capability not enabled" (HTTP 503), never to a failed authorized
+// write, so a caller can distinguish an unimplemented capability from an
+// uncertain external outcome.
+var ErrDeskNotEnabled = errors.New("desk capability not enabled in this wave")
 
 // Shared wire types for issue #955: the Desk capability through which one
 // trusted Connector submit can authorize one or more associated tickets
@@ -218,6 +228,12 @@ type DeskReleaseRequest struct {
 	// Keys lists the item keys to release. Independent items release
 	// independently; one item's failure never releases or blocks another.
 	Keys []string `json:"keys"`
+	// Associations is the Connector's complete durable item-key→issue
+	// mapping for this revision, recorded locally before the release was
+	// requested. Release verifies each entry's exact issue ID against
+	// backend facts before removing any label; a missing or mismatched
+	// entry keeps its item ignored with a bounded warning.
+	Associations map[string]string `json:"associations,omitempty"`
 }
 
 // DeskReceipt is one durable per-item create or release record, kept
@@ -244,6 +260,23 @@ const (
 	DeskReceiptCreate  = "create"
 	DeskReceiptRelease = "release"
 )
+
+// DeskError is a structured desk failure carrying pre-write conflicts
+// across a transport boundary. Adapters render it as a business conflict
+// (HTTP 409 with this JSON body), never as a generic transport failure,
+// so the caller always sees which items are affected and why before any
+// host write happened.
+type DeskError struct {
+	Revision  DeskRevision   `json:"revision"`
+	Conflicts []DeskConflict `json:"conflicts"`
+}
+
+func (e *DeskError) Error() string {
+	if len(e.Conflicts) == 0 {
+		return "desk: structured conflict"
+	}
+	return "desk: " + e.Conflicts[0].Reason
+}
 
 // DeskReleaseResult reports per-item release outcomes and the receipts of
 // the releases confirmed in this call, so the caller can persist the exact

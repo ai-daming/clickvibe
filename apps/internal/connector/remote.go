@@ -739,7 +739,15 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		return issue, createErr
 	}
 	read := func(id string) ([]byte, error) { return e.readFile(files[id]) }
-	scope, release := cfg.Registry.RegisterScoped(c.Project, e.desk, create, read, q.ArchiveToken, q.IntakeScope)
+	// The optional desk capability (#955) binds this round's callback scope
+	// to this conversation's scoped digest closure, generated and durably
+	// saved before dispatch, and only when the round carries actual durable
+	// authorization provenance (confirmation, authorized resume, or desk
+	// series recovery). Ordinary rounds register without it.
+	scope, release := e.registerDesk(c, create, read, q.ArchiveToken, q.IntakeScope, q.Confirm)
+	if scope == "" {
+		return Turn{}, unavailable
+	}
 	q.Scope = scope
 	e.mu.Unlock()
 	start := time.Now()

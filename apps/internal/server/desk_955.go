@@ -31,7 +31,6 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -41,9 +40,11 @@ import (
 )
 
 // errDeskPending marks Desk methods whose implementation is a later wave.
-// Callers must treat it as "capability not enabled", never as failure of
-// an authorized write.
-var errDeskPending = errors.New("desk capability not enabled in this wave")
+// It is the shared protocol sentinel so the intakeapi adapter can map it to
+// "capability not enabled" without importing the server package. Callers
+// must treat it as "capability not enabled", never as failure of an
+// authorized write.
+var errDeskPending = p.ErrDeskNotEnabled
 
 // deskAuthorization is the persisted current authorization of one series:
 // the exact accepted revision, its full immutable item intents and the

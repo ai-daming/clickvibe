@@ -5,7 +5,6 @@ package intakeapi
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -61,6 +60,19 @@ type session struct {
 	// binding of this round, set by the Connector; never supplied by Intake.
 	archiveToken string
 	archiveScope *p.IntakeScope
+	// Desk (#955): deskClosure is the Connector's own trusted closure
+	// credential for this round, set at registration and never taken from a
+	// request body; empty keeps the desk endpoints disabled. deskRecord and
+	// deskGuard are the Connector's durable-association hooks: record
+	// persists the confirmed item→issue facts, guard refuses a release when
+	// an association was not durably recorded (a save failure can never
+	// become a release).
+	deskClosure string
+	deskSeries  string
+	deskSubmitOK bool
+	deskRecord  DeskRecordFunc
+	deskGuard   DeskGuardFunc
+	deskOpen    DeskOpenFunc
 
 	snapOnce sync.Once
 	snap     p.Source
@@ -112,30 +124,7 @@ func (r *Registry) Register(project string, desk p.Desk, create func(context.Con
 // and original bytes to exactly one private conversation while the round is
 // active (the durable archive token covers resends after a restart too).
 func (r *Registry) RegisterScoped(project string, desk p.Desk, create func(context.Context, string, string, string) (p.Issue, error), material func(string) ([]byte, error), archiveToken string, archiveScope *p.IntakeScope) (string, func()) {
-	if r == nil || desk == nil || project == "" {
-		return "", func() {}
-	}
-	scope := rand.Text()
-	var bound *p.IntakeScope
-	if archiveScope != nil && archiveScope.Valid() == nil {
-		copy := *archiveScope
-		bound = &copy
-	}
-	r.mu.Lock()
-	r.sessions[scope] = &session{
-		project:      project,
-		desk:         desk,
-		create:       create,
-		material:     material,
-		archiveToken: archiveToken,
-		archiveScope: bound,
-	}
-	r.mu.Unlock()
-	return scope, func() {
-		r.mu.Lock()
-		delete(r.sessions, scope)
-		r.mu.Unlock()
-	}
+	return r.RegisterDesk(project, desk, DeskOptions{ArchiveToken: archiveToken, ArchiveScope: archiveScope, Create: create, Material: material})
 }
 
 type archiveResolver func(string) (p.IntakeScope, bool)
@@ -213,22 +202,32 @@ func (r *Registry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	// keep a released scope alive.
 	var createIn createRequest
 	var sourceIn sourceRequest
+	var deskSubmitIn deskSubmitRequest
+	var deskPrepareIn deskPrepareRequest
+	var deskReleaseIn deskReleaseRequest
 	switch rest {
 	case "projects", "items", "item", "material":
 		if req.Method != http.MethodGet {
 			writeErr(w, http.StatusMethodNotAllowed)
 			return
 		}
-	case "create", "source":
+	case "create", "source", "desk-submit", "desk-prepare", "desk-release":
 		if req.Method != http.MethodPost {
 			writeErr(w, http.StatusMethodNotAllowed)
 			return
 		}
 		var in any
-		if rest == "create" {
+		switch rest {
+		case "create":
 			in = &createIn
-		} else {
+		case "source":
 			in = &sourceIn
+		case "desk-submit":
+			in = &deskSubmitIn
+		case "desk-prepare":
+			in = &deskPrepareIn
+		default:
+			in = &deskReleaseIn
 		}
 		if err := decodeStrict(w, req, 1<<20, in); err != nil {
 			writeErr(w, http.StatusBadRequest)
@@ -248,6 +247,9 @@ func (r *Registry) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	switch rest {
+	case "desk-submit", "desk-prepare", "desk-release":
+		r.serveDesk(w, ctx, rest, sess, deskSubmitIn, deskPrepareIn, deskReleaseIn)
+		return
 	case "projects":
 		writeJSON(w, map[string][]string{"projects": sess.desk.Projects()})
 	case "items":
