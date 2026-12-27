@@ -52,6 +52,29 @@ func TestLocalReadPRExactNumber(t *testing.T) {
 	if got.BaseBranch != p.Base {
 		t.Fatalf("ReadPR base branch = %q, want the PR's own target %q", got.BaseBranch, p.Base)
 	}
+	// An open PR carries no merge-result commit: the platform has not
+	// merged it, and nothing may stand in for that fact.
+	if got.MergeCommit != "" {
+		t.Fatalf("ReadPR merge commit = %q, want empty before the merge", got.MergeCommit)
+	}
+	// After the merge, the platform's own record supplies the exact
+	// merge-result fact a resume verification judges (#992).
+	if err := h.Merge(ctx, pr); err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+	if got, err = reader.ReadPR(ctx, issue.ID, pr.ID); err != nil {
+		t.Fatalf("ReadPR after merge: %v", err)
+	}
+	if !got.Merged || got.MergeCommit == "" {
+		t.Fatalf("ReadPR after merge = %+v, want merged with a recorded merge result", got)
+	}
+	tip, err := h.Base(ctx)
+	if err != nil {
+		t.Fatalf("Base: %v", err)
+	}
+	if !isAncestor(p.Path, got.MergeCommit, tip) {
+		t.Fatalf("recorded merge result %s must sit in the target history (tip %s)", got.MergeCommit, tip)
+	}
 
 	// A reference that names no readable PR of this issue reads as absent.
 	for _, tc := range []struct{ name, issueID, id string }{
