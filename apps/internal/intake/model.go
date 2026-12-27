@@ -51,6 +51,10 @@ type modelFailure struct {
 	reason string
 }
 
+// Unwrap exposes the wrapped cause so callers can classify lifecycle
+// failures (errors.As to *lifecycleFailure) without parsing text.
+func (e *modelFailure) Unwrap() error { return e.error }
+
 type modelRunner struct {
 	argv    []string
 	timeout time.Duration
@@ -65,6 +69,11 @@ type modelRunner struct {
 	// call evidence is a mandatory precondition. Tests that construct a bare
 	// modelRunner exercise the independent model entry and do not set it.
 	requireEvidence bool
+	// session carries the durable native-session lifecycle of one
+	// conversation scope (#998): stable private state directory, stable cwd,
+	// explicit resume identity and same-scope serialization. Nil keeps the
+	// legacy per-call ephemeral state behaviour unchanged.
+	session *nativeConversation
 }
 
 func (m *modelRunner) decideLast(decision string) {
@@ -544,6 +553,19 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	}
 	cli := nativeCLIForArgv(argv)
 	model := modelArgFromArgv(argv)
+	// The lifecycle only rides a supported native CLI (#998); a configured
+	// wrapper keeps the legacy behaviour even with a session wired.
+	sessionCLI := nativeCLIFor(argv)
+
+	// Session lifecycle: compose this round's explicit resume argv before
+	// any capture or launch. A failure here never launches the CLI.
+	if m.session != nil && sessionCLI != "" {
+		ra, rerr := m.session.roundArgv(argv)
+		if rerr != nil {
+			return "", &modelFailure{rerr, "session lifecycle"}
+		}
+		argv = ra
+	}
 
 	var call *captureCall
 	if m.capture == nil {
@@ -612,11 +634,19 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 		return fail("error", causef("model tools", m.secrets, err))
 	}
 	defer ep.Close()
+	// The stable conversation working directory (#998): Claude Code keys its
+	// native store on the cwd and Pi stores sessions per cwd, so every round
+	// of one conversation runs from the same directory; without a session
+	// the per-call temp directory keeps isolating the checkout as before.
+	workDir := dir
+	if m.session != nil && sessionCLI != "" {
+		workDir = m.session.cwd
+	}
 	cmd := exec.CommandContext(ctx, ep.Args[0], ep.Args[1:]...)
 	env := modelEnv()
 	env = append(env, ep.Env...)
 	cmd.Env = env
-	cmd.Dir = dir
+	cmd.Dir = workDir
 	cmd.Stdin = bytes.NewReader([]byte(prompt))
 	var out, errBuf bytes.Buffer
 	// One extra byte is buffered past the limit so an over-limit output is
@@ -631,7 +661,15 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	// sessions. Inside the call spool when capture exists so a crash leaves
 	// both the provisional input and native state recoverable together.
 	var stateKey, stateDir string
-	if cli != "" {
+	if m.session != nil && sessionCLI != "" {
+		// Durable conversation state (#998): reuse the conversation's own
+		// private CLI state directory instead of a per-call ephemeral one.
+		stateKey = nativeStateEnvKey(sessionCLI)
+		stateDir = m.session.stateDir
+		env = envWithout(env, stateKey)
+		env = append(env, stateKey+"="+stateDir)
+		cmd.Env = env
+	} else if cli != "" {
 		parent := filepath.Join(dir, "cli-state")
 		if call != nil {
 			parent = call.dir
@@ -649,7 +687,9 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	locks := []*os.File{lock}
 	// 只有有私有状态目录的 CLI 会写调用目录，其占用锁才需要随句柄移交；
 	// 普通命令及其后代不应继承该锁，否则会阻挡已完成的超时记录交付。
-	if call != nil && stateDir != "" {
+	// A durable conversation state lives outside the call spool, so its
+	// occupancy lock is not handed off either.
+	if call != nil && m.session == nil && stateDir != "" {
 		locks = append(locks, call.occupancy)
 	}
 	runErr := startModel(cmd, locks...)
@@ -706,7 +746,25 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 		})
 	}
 	if stateDir != "" {
-		if call != nil {
+		if m.session != nil {
+			// Durable conversation state (#998): the per-call capture contract
+			// is preserved (allowlisted bytes copied into the call spool) but
+			// the durable directory itself is never removed.
+			if call != nil {
+				if cerr := captureDurableNative(call, sessionCLI, stateDir); cerr != nil {
+					slog.Warn("intake call archive pending", "reason", "native session capture incomplete")
+					call.addMissing("native session capture incomplete")
+				}
+			}
+			if serr := m.session.recordOutput(rawOut); serr != nil {
+				slog.Warn("intake session identity persistence failed", "reason", redact(serr.Error(), m.secrets))
+			}
+			if runErr != nil && outcome != "timeout" {
+				if lf := m.session.classifyRunError(runErr, errBuf.String()); lf != nil && sessionCLI == m.session.cli {
+					retErr = &modelFailure{lf, "session lifecycle " + lf.Phase}
+				}
+			}
+		} else if call != nil {
 			if serr := call.salvage(); serr != nil {
 				// Keep the private CLI state on capture failure; the call
 				// spool retains it for a later archive salvage retry.
