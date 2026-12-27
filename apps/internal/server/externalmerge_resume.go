@@ -115,6 +115,12 @@ func (s *Server) resumeExternalMerge(ctx context.Context, pr p.Project, i p.Issu
 			// persisted backoff and a due pass reads again.
 			return false, false, err
 		}
+		// The merged facts are used only over the exact reference asked for:
+		// a host that answers with a different PR's record can never stand
+		// in for the bound original.
+		if read.ID != "" && read.ID != bound.prID {
+			return false, true, s.parkResumeHold(d, "Prior PR "+bound.prID+" read back as a different pull request ("+read.ID+") on the platform; the exact reference cannot be verified. Confirm the external delivery manually.")
+		}
 	}
 	switch {
 	case bound.prID == "":
@@ -125,16 +131,18 @@ func (s *Server) resumeExternalMerge(ctx context.Context, pr p.Project, i p.Issu
 		}
 		return false, true, s.parkResumeHold(d, "Prior PR is merged, but the original PR reference cannot be verified for this round ("+bound.stage+"); confirm the external delivery manually.")
 	case read.ID == "":
-		if preLookup {
-			// The bound reference reads as nothing on its own; the generic
-			// branch lookup decides what the ordinary path sees.
-			return false, false, nil
-		}
+		// A known bound reference that reads as nothing on its own is
+		// missing evidence, whatever the generic lookup would report: an
+		// ordinary claim here could silently dispatch over a possibly
+		// already delivered issue, so the fact surfaces instead.
 		return false, true, s.parkResumeHold(d, "Prior PR "+bound.prID+" no longer reads back as this issue's pull request on the platform (it may be deleted, closed elsewhere or from another repository); verify the external delivery manually.")
 	case read.Closed && !read.Merged:
-		// Only closed, never merged: the original hold, verbatim — before
-		// any generic lookup, so a retargeted closed PR still shows it.
-		return false, true, s.parkResumeHold(d, "Prior PR is closed. Verify external delivery before continuing.")
+		// Only closed, never merged — before any generic lookup, so a
+		// retargeted closed PR still shows it. The platform has ruled out a
+		// merge of this exact PR: the hold states that recorded fact instead
+		// of pointing at an external delivery it already excludes. Legacy
+		// records without a bound read keep the original generic hold.
+		return false, true, s.parkResumeHold(d, "Prior PR "+bound.prID+" is recorded by the platform as closed without a merge; it did not deliver the reviewed candidate. Confirm how to continue.")
 	case !read.Merged:
 		if preLookup {
 			// The bound PR still stands open: nothing delivered externally,

@@ -174,6 +174,71 @@ func TestResumeCompletesExternallyMergedDelivery(t *testing.T) {
 	}
 }
 
+// A known bound reference that reads back as nothing — with the generic
+// branch lookup reporting either nothing or an open PR — is missing
+// evidence, never a dispatch: an ordinary claim here could silently run
+// over a possibly already delivered issue.
+func TestResumeBoundReferenceAbsentSurfacesMissingEvidence(t *testing.T) {
+	t.Parallel()
+	for name, lookup := range map[string]p.PR{
+		"empty lookup": {},
+		"open lookup":  {ID: "r2", Branch: "clickvibe/opaque", Head: "someone-else", Base: seed.base},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, f, pr, _ := setup(t, false)
+			ctx := t.Context()
+			pauseForCILimit(t, ctx, s, pr, "opaque", &decision{}, "pr")
+			h := &exactPRHost{fixture: f, lookup: lookup} // the bound reference reads absent
+			s.hosts[pr.Name] = h
+			job, err := s.Claim(ctx)
+			if err != nil || job.Claim != "" {
+				t.Fatalf("no job over a missing bound reference: %+v %v", job, err)
+			}
+			if f.closes != 0 {
+				t.Fatalf("missing evidence never closes the issue: %+v", f)
+			}
+			d := readDecisionOr(t, ctx, pr, "opaque")
+			if d.Hold != "needs_input" || !strings.Contains(d.Detail, "no longer reads back") {
+				t.Fatalf("the missing evidence is surfaced instead of dispatching: %+v", d)
+			}
+		})
+	}
+}
+
+// mismatchPRHost deliberately answers the exact-number read with another
+// PR's merged record — the identity failure a lenient reader can produce.
+type mismatchPRHost struct {
+	*fixture
+}
+
+func (h *mismatchPRHost) ReadPR(_ context.Context, _ string, _ string) (p.PR, error) {
+	return p.PR{ID: "other-pr", Branch: "clickvibe/opaque", Head: seed.head, Base: seed.base,
+		MergeCommit: h.base, BaseBranch: "main", Merged: true}, nil
+}
+
+// The merged facts are used only when the read-back carries the exact
+// bound reference: a host that answers with a different PR's record
+// parks the issue with the identity conflict instead of closing.
+func TestResumeExactReadbackMismatchRefuses(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	ctx := t.Context()
+	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{}, "pr")
+	f.base = advancedTip(t, pr)
+	s.hosts[pr.Name] = &mismatchPRHost{fixture: f}
+	job, err := s.Claim(ctx)
+	if err != nil || job.Claim != "" {
+		t.Fatalf("no job on a mismatching read-back: %+v %v", job, err)
+	}
+	if f.closes != 0 {
+		t.Fatalf("a mismatched read-back never closes the issue: %+v", f)
+	}
+	d := readDecisionOr(t, ctx, pr, "opaque")
+	if d.Hold != "needs_input" || !strings.Contains(d.Detail, "different pull request") || !strings.Contains(d.Detail, "other-pr") {
+		t.Fatalf("the identity conflict is named: %+v", d)
+	}
+}
+
 // A prior PR that was only closed — never merged — keeps the original
 // hold and never closes the issue.
 func TestResumeExternalMergeClosedOnlyStaysNeedsInput(t *testing.T) {
@@ -190,8 +255,8 @@ func TestResumeExternalMergeClosedOnlyStaysNeedsInput(t *testing.T) {
 		t.Fatalf("a closed-only PR never closes the issue: %+v", f)
 	}
 	d := readDecisionOr(t, ctx, pr, "opaque")
-	if d.Hold != "needs_input" || !strings.Contains(d.Detail, "Prior PR is closed") {
-		t.Fatalf("the closed-only PR parks for the human: %+v", d)
+	if d.Hold != "needs_input" || !strings.Contains(d.Detail, "closed without a merge") {
+		t.Fatalf("the platform's closed-without-merge fact is stated: %+v", d)
 	}
 }
 
@@ -221,13 +286,12 @@ func (h *exactPRHost) ReadPR(_ context.Context, _ string, id string) (p.PR, erro
 	return p.PR{}, nil
 }
 
-// A retargeted bound PR reads as absent from the generic branch lookup —
-// the hosted lookup filters by the project target branch and would
-// silently dispatch an ordinary claim over an already-delivered issue.
-// The bound exact-number read drives the recovery on its own: the
-// verified external delivery closes the issue with no merge and no close
-// duplication.
-func TestResumeRetargetedPRVerifiedWithoutLookupMatch(t *testing.T) {
+// The exact reported case: a retargeted bound PR reads as absent from
+// the generic branch lookup (the hosted lookup filters by the project
+// target branch), and the platform's own record shows it merged into a
+// foreign branch. The wrong-target hold surfaces with the concrete
+// branch difference — the issue never closes, never dispatches.
+func TestResumeRetargetedPRWrongTargetWithoutLookupMatch(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
@@ -236,20 +300,22 @@ func TestResumeRetargetedPRVerifiedWithoutLookupMatch(t *testing.T) {
 	f.base = tip
 	h := &exactPRHost{fixture: f,
 		lookup: p.PR{}, // the lookup's base-branch filter hides the retargeted PR
-		read:   p.PR{ID: "pr", Branch: "clickvibe/opaque", Head: seed.head, Base: seed.base, MergeCommit: merge, BaseBranch: "main", Merged: true}}
+		read: p.PR{ID: "pr", Branch: "clickvibe/opaque", Head: seed.head, Base: seed.base,
+			MergeCommit: merge, BaseBranch: "release", Merged: true}} // retargeted away from the project target
 	s.hosts[pr.Name] = h
 	job, err := s.Claim(ctx)
 	if err != nil || job.Claim != "" {
-		t.Fatalf("the bound exact read must decide without a lookup match: %+v %v", job, err)
+		t.Fatalf("no job while the exact read drives the decision: %+v %v", job, err)
 	}
-	if h.reads == 0 {
-		t.Fatal("the exact-number read must run before the generic lookup decides")
+	if h.lookups != 0 {
+		t.Fatalf("the bound exact read must decide before any generic lookup: lookups=%d", h.lookups)
 	}
-	if f.merges != 0 || f.closes != 1 {
-		t.Fatalf("exactly one close, zero merges: %+v", f)
+	if f.merges != 0 || f.closes != 0 {
+		t.Fatalf("a wrong-target merge never closes the issue: %+v", f)
 	}
-	if d := readDecisionOr(t, ctx, pr, "opaque"); d.Hold != "closed" {
-		t.Fatalf("the retargeted PR's verified delivery closed the issue: %+v", d)
+	d := readDecisionOr(t, ctx, pr, "opaque")
+	if d.Hold != "needs_input" || !strings.Contains(d.Detail, "not the project target") || !strings.Contains(d.Detail, "release") {
+		t.Fatalf("the wrong-target difference is named: %+v", d)
 	}
 }
 
