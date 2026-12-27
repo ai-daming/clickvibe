@@ -1252,7 +1252,7 @@ func TestStartRoundEvidenceFailuresBlockWriteButKeepUsable(t *testing.T) {
 		backend.setFailMaterial("mat-bad")
 		script, outDir := issueTestRecordedToolScript(t, []issueTestTool{
 			{name: "cv_prepare_issue", args: `{}`},
-			{name: "cv_material", args: `{"id":"mat-bad"}`},
+			{name: "cv_material", args: `{"id":"mat-bad","operations":["create"]}`},
 			{name: "cv_material", args: `{"id":"mat-good"}`},
 			{name: "cv_create_issue", args: string(createArgs)},
 		}, "已创建。")
@@ -1291,7 +1291,7 @@ func TestStartRoundEvidenceFailuresBlockWriteButKeepUsable(t *testing.T) {
 		backend.setFailSourcePath("README.md")
 		script := issueTestToolScript(t, []issueTestTool{
 			{name: "cv_prepare_issue", args: `{}`},
-			{name: "cv_read", args: `{"path":"README.md"}`},
+			{name: "cv_read", args: `{"path":"README.md","operations":["create"]}`},
 			{name: "cv_create_issue", args: string(createArgs)},
 		}, "已创建。")
 		h := issueTestHandler(t, srv, script)

@@ -332,9 +332,9 @@ func (m *modelRunner) discuss(ctx context.Context, prompt, text string, open fun
 		}
 	}
 	if actions != nil && actions.request.Action != "" {
-		if guard.blocking() {
+		if guard.blocking("draft") {
 			m.decideLast("evidence_gap")
-			return modelOutput{Question: guard.reply()}, nil
+			return modelOutput{Question: guard.reply("draft")}, nil
 		}
 		if out.Title != "" || out.Scope != nil {
 			return modelOutput{}, errConflict
@@ -376,9 +376,13 @@ func (m *modelRunner) discuss(ctx context.Context, prompt, text string, open fun
 		}
 		return out, nil
 	}
-	if guard.blocking() {
+	op := "draft"
+	if out.Create {
+		op = "create"
+	}
+	if guard.blocking(op) {
 		m.decideLast("evidence_gap")
-		return modelOutput{Question: guard.reply()}, nil
+		return modelOutput{Question: guard.reply(op)}, nil
 	}
 	// A cv_ready-attached scope keeps the closing reply and the Start entry:
 	// the scope is context only and no independent start verification has
