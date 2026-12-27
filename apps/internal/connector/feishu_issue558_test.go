@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fsMediaBody builds one im.message.receive_v1 webhook body whose message
@@ -238,7 +239,25 @@ func TestFeishuValidationFailureKeepsValidAttachments(t *testing.T) {
 // let the new bot continue, read or confirm the old bot's session, while
 // the old bot keeps its own binding when it comes back.
 func TestFeishuTwoBotConfigsAlternateOnSharedDataDir(t *testing.T) {
-	newSwapBot := func(t *testing.T, dataDir, appID, script string) (*feishuTest, *Engine) {
+	// waitHubIdle waits until the hub has fully drained — including the
+	// post-send reference-ledger writes that happen after the last reply
+	// the fake Feishu already confirmed. waitReply alone proves only that
+	// the reply request arrived; the worker's final save into the shared
+	// data directory can still be in flight, and a swap or the end of the
+	// test racing that save once left TempDir cleanup with a non-empty
+	// directory. No assertion is loosened: this only closes the worker
+	// drain before the next swap.
+	waitHubIdle := func(t *testing.T, h *feishuHub) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for !h.idle() {
+			if time.Now().After(deadline) {
+				t.Fatalf("hub did not drain: %d in flight, %d queued", h.inflight.Load(), len(h.queue))
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	newSwapBot := func(t *testing.T, dataDir, appID, script string) (*feishuTest, *Engine, *feishuHub) {
 		t.Helper()
 		ft := newFeishuTest(t, script, nil)
 		cfg := ft.eng.cfg
@@ -254,7 +273,7 @@ func TestFeishuTwoBotConfigsAlternateOnSharedDataDir(t *testing.T) {
 		mux := http.NewServeMux()
 		mux.Handle("/feishu/webhook", hub)
 		ft.srv = httptest.NewServer(mux)
-		return ft, eng
+		return ft, eng, hub
 	}
 	draftOf := func(t *testing.T, e *Engine, bot string) (string, string, string, map[string]bool) {
 		t.Helper()
@@ -282,7 +301,7 @@ func TestFeishuTwoBotConfigsAlternateOnSharedDataDir(t *testing.T) {
 
 	dataDir := t.TempDir()
 	const chat = "oc_swap"
-	ftA, engA := newSwapBot(t, dataDir, "cli_x", testDraftJSON)
+	ftA, engA, hubA := newSwapBot(t, dataDir, "cli_x", testDraftJSON)
 	if code, _ := ftA.postEvent(fsMediaBody("evt_a1", "om_a1", "", chat, "group", "text", `{"text":"第一版需求"}`)); code != 200 {
 		t.Fatalf("bot A webhook rejected: %d", code)
 	}
@@ -302,11 +321,12 @@ func TestFeishuTwoBotConfigsAlternateOnSharedDataDir(t *testing.T) {
 	if idA == "" || draftA == "" || len(materialsA) == 0 {
 		t.Fatalf("bot A session incomplete: conv=%q draft=%q materials=%d", idA, draftA, len(materialsA))
 	}
+	waitHubIdle(t, hubA)
 
 	// Bot B takes over the same data directory: same chat id and user, a
 	// different AppID must open its own session, not continue A's.
 	draftBJSON := strings.Replace(testDraftJSON, "修复登录超时", "换版后需求", 1)
-	ftB, engB := newSwapBot(t, dataDir, "cli_b", draftBJSON)
+	ftB, engB, hubB := newSwapBot(t, dataDir, "cli_b", draftBJSON)
 	if code, _ := ftB.postEvent(fsMediaBody("evt_b1", "om_b1", "om_a1", chat, "group", "text", `{"text":"换 B 继续说"}`)); code != 200 {
 		t.Fatalf("bot B webhook rejected: %d", code)
 	}
@@ -323,6 +343,7 @@ func TestFeishuTwoBotConfigsAlternateOnSharedDataDir(t *testing.T) {
 	if botB != "cli_b" {
 		t.Fatalf("bot B conversation stamped %q, want cli_b", botB)
 	}
+	waitHubIdle(t, hubB)
 	// A's materials and routing view are invisible through B.
 	for id := range materialsA {
 		if _, err := engB.readFile(Attachment{ID: id}); err == nil {
@@ -334,7 +355,7 @@ func TestFeishuTwoBotConfigsAlternateOnSharedDataDir(t *testing.T) {
 	}
 
 	// Bot A returns: its own session, drafts and materials continue.
-	ftA2, engA2 := newSwapBot(t, dataDir, "cli_x", testDraftJSON)
+	ftA2, engA2, hubA2 := newSwapBot(t, dataDir, "cli_x", testDraftJSON)
 	if code, _ := ftA2.postEvent(fsMediaBody("evt_a2", "om_a2", "om_a1", chat, "group", "text", `{"text":"A 回来了"}`)); code != 200 {
 		t.Fatalf("bot A (return) webhook rejected: %d", code)
 	}
@@ -348,4 +369,5 @@ func TestFeishuTwoBotConfigsAlternateOnSharedDataDir(t *testing.T) {
 	if draftA2 != draftA {
 		t.Fatalf("bot A draft not preserved across the swap: %q vs %q", draftA, draftA2)
 	}
+	waitHubIdle(t, hubA2)
 }

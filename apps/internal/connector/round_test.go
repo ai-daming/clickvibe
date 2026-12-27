@@ -233,7 +233,7 @@ func TestStartDevelopmentRoundStream(t *testing.T) {
 		t.Fatalf("talk: %v", err)
 	}
 	drainRound(t, notes, turn.ConversationID, RoundDone)
-	dev, err := e.StartDevelopment(ctx, "alice", turn.ConversationID, turn.DevRound)
+	dev, err := e.StartDevelopment(ctx, "alice", turn.ConversationID, turn.DevRound, "")
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}

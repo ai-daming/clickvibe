@@ -86,7 +86,7 @@ func TestStartDevelopmentTriggerStartWithoutUtterance(t *testing.T) {
 	cap.mu.Lock()
 	n := len(cap.reqs)
 	cap.mu.Unlock()
-	if _, err := e.StartDevelopment(context.Background(), "alice", turn.ConversationID, turn.DevRound); err != nil {
+	if _, err := e.StartDevelopment(context.Background(), "alice", turn.ConversationID, turn.DevRound, ""); err != nil {
 		t.Fatalf("click: %v", err)
 	}
 	cap.mu.Lock()
@@ -293,7 +293,7 @@ echo 已提交。`, "start"}
 	t.Setenv("INJECT", inject.URL)
 	// setModel passes argv only; the script reads INJECT from the process
 	// environment seeded above.
-	if _, err := e.StartDevelopment(context.Background(), "alice", turn.ConversationID, turn.DevRound); err == nil {
+	if _, err := e.StartDevelopment(context.Background(), "alice", turn.ConversationID, turn.DevRound, ""); err == nil {
 		t.Fatal("stale create must fail")
 	}
 	desk.mu.Lock()
@@ -813,7 +813,7 @@ func TestQueuedCorrectionInvalidatesStartTokenDuringFailingStart(t *testing.T) {
 	}
 	startCh := make(chan error, 1)
 	go func() {
-		_, err := e.StartDevelopment(ctx, "alice", ready.ConversationID, ready.DevRound)
+		_, err := e.StartDevelopment(ctx, "alice", ready.ConversationID, ready.DevRound, "")
 		startCh <- err
 	}()
 	select {
@@ -858,7 +858,7 @@ func TestQueuedCorrectionInvalidatesStartTokenDuringFailingStart(t *testing.T) {
 	if follow.err != nil || follow.turn.Question == "" {
 		t.Fatalf("correction round must continue: %+v %v", follow.turn, follow.err)
 	}
-	if _, err := e.StartDevelopment(context.Background(), "alice", ready.ConversationID, ready.DevRound); err == nil || !strings.Contains(err.Error(), "已过期") {
+	if _, err := e.StartDevelopment(context.Background(), "alice", ready.ConversationID, ready.DevRound, ""); err == nil || !strings.Contains(err.Error(), "已过期") {
 		t.Fatalf("superseded Start click must be refused as expired, got %v", err)
 	}
 	desk.mu.Lock()
@@ -1012,10 +1012,10 @@ func TestPendingClickResumeTalkJournalledAndPromptWhileResumeInFlight(t *testing
 				conv = dev.ConversationID
 				devRound := dev.DevRound
 				e.cfg.setModel(t, createScript(t, "修复登录超时", testDraftBody, ""))
-				resumeClick = func() error { _, err := e.StartDevelopment(ctx, "alice", conv, devRound); return err }
+				resumeClick = func() error { _, err := e.StartDevelopment(ctx, "alice", conv, devRound, ""); return err }
 				// The token stays valid so the failed or uncertain round can
 				// be retried; the resume settles the uncertain create.
-				if _, serr := e.StartDevelopment(ctx, "alice", conv, devRound); serr == nil {
+				if _, serr := e.StartDevelopment(ctx, "alice", conv, devRound, ""); serr == nil {
 					t.Fatal("start click must fail while the desk is down")
 				}
 			}

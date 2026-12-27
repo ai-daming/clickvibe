@@ -82,27 +82,61 @@ type conversation struct {
 	// first progress tick after a restart cannot duplicate it. The reserved
 	// sentinel "-" is persisted before the first POST and replaced by the
 	// echoed message id, so an unknown outcome never reposts either.
+	// It is the progress card of the conversation's primary issue (the
+	// legacy single-issue association); every further associated issue
+	// keeps its own card in ProgressCards.
 	ProgressCardID string `json:"progress_card_id,omitempty"`
+	// ProgressCards maps each non-primary associated issue of a multi-issue
+	// topic to its own progress card message id, with the same semantics
+	// (and the same "-" before-first-POST sentinel) as ProgressCardID. One
+	// card per issue means a second started issue never patches over the
+	// first issue's card: reads and writes go through
+	// progressCardIDFor/setProgressCardIDFor, which route the primary issue
+	// to the legacy field so older state files keep working unchanged.
+	ProgressCards map[string]string `json:"progress_cards,omitempty"`
 	// DoneMarked is the persisted one-attempt marker for the topic root's
 	// completion emoji reaction. It is set to the sentinel BEFORE the POST:
 	// the Reactions API carries no dedup uuid, so a restart, an unknown
 	// outcome or a duplicate completion notice can never post the reaction
 	// a second time. Empty means the completion reaction was never armed.
 	DoneMarked string `json:"done_marked,omitempty"`
-	// Runtime-only progress attempt bookkeeping (never persisted): progLast
-	// is the last attempted summary, progShown the last summary the card
-	// actually rendered (a confirmed send or patch), progAt the last attempt
-	// time. Together they drive the identical-summary skip and the 30s
-	// same-stage throttle; a failed attempt never updates progShown, so the
-	// next tick always sees the difference and recovers in place.
+	// Runtime-only progress attempt bookkeeping (never persisted), per issue:
+	// progLast is the last attempted summary, progShown the last summary the
+	// card actually rendered (a confirmed send or patch), progAt the last
+	// attempt time. Together they drive the identical-summary skip and the
+	// 30s same-stage throttle; a failed attempt never updates progShown, so
+	// the next tick always sees the difference and recovers in place.
 	// progUncertain marks an unconfirmed patch outcome (fsOutcomeUnknown):
 	// Feishu may have applied the attempted summary while progShown still
 	// names the older one, so progShown cannot vouch for the card until one
-	// patch confirms again.
-	progLast      protocol.ProgressSummary `json:"-"`
-	progShown     protocol.ProgressSummary `json:"-"`
-	progAt        time.Time                `json:"-"`
-	progUncertain bool                     `json:"-"`
+	// patch confirms again. Interleaved ticks of two issues in one topic
+	// must not consume each other's throttle window, suppress each other's
+	// retries or clear each other's uncertainty.
+	progStates map[string]*fsProgressAttempt `json:"-"`
+	// progressStartPend is runtime-only bookkeeping for the clicked「开始开发」
+	// card of the one start request that currently owns this conversation's
+	// round: StartDevelopment records the card's message id only after the
+	// round token was verified, under the engine lock, and createGuarded
+	// consumes it inside the same critical section that binds the issue —
+	// claiming the progress slot before the binding ever becomes visible, so
+	// a racing onProgress can never observe an empty slot and POST a second
+	// card into the original topic. No unauthenticated callback selection
+	// writes it, and it is cleared on every round outcome.
+	progressStartPend string `json:"-"`
+	// PendingStartCard carries the clicked「开始开发」card's message id of the
+	// request journalled in Pending (#954). It is written in the same
+	// critical section and the same saveLocked that make Pending durable, so
+	// a create whose outcome stayed unknown — or whose binding persist later
+	// failed — keeps the original card attribution across a restart: when the
+	// resume reconciles the SAME request (createGuarded re-runs under the
+	// journalled key), the progress slot is re-claimed for the original
+	// clicked card and progress PATCHes it, never a second POST. It is
+	// cleared together with Pending (bind success, archive), so a Web-side or
+	// card-less journal keeps the empty value and degrades to the existing
+	// first-send path — older state files and non-card channels are
+	// unaffected. Recorded only from the round-token-verified staging above,
+	// so the authorization boundary is unchanged.
+	PendingStartCard string `json:"pending_start_card,omitempty"`
 	// ActionCardID is the Feishu message id of the newest pending
 	// human-action card (needs_input / paused / approval) delivered to this
 	// topic's /actions send. It is recorded only after the provider echoed
@@ -114,6 +148,16 @@ type conversation struct {
 	// ActionCardKey is the request key (/actions send) that produced
 	// ActionCardID; it identifies the card generation alongside the id.
 	ActionCardKey string `json:"action_card_key,omitempty"`
+	// ActionCards maps each associated issue of a topic to its own pending
+	// action-card slot, so a Web Console action on one issue folds exactly
+	// that issue's card and never another issue's (#954 multi-issue topics).
+	// Every send records the slot here (primary included) as provenance; the
+	// legacy ActionCardID field above stays authoritative for the primary
+	// issue so older state files keep working unchanged. A topic hosting
+	// several issues whose state predates this map cannot prove which issue
+	// a legacy-slot card belongs to — such reads degrade to receipt-only and
+	// never fold another issue's card.
+	ActionCards map[string]fsActionCardSlot `json:"action_cards,omitempty"`
 	// WebFoldedReqs holds the request ids of the recent Web-side desk
 	// actions whose fold/receipt this topic already delivered. They are
 	// persisted BEFORE the provider POSTs (same at-most-once convention as
@@ -296,6 +340,117 @@ func (c *conversation) issueIDs() []string {
 	return ids
 }
 
+// fsProgressAttempt is the runtime-only per-issue progress attempt
+// bookkeeping (see conversation.progStates).
+type fsProgressAttempt struct {
+	// last is the last attempted summary; shown the last summary the card
+	// actually rendered (a confirmed send or patch). A failed attempt
+	// updates last but never shown, so the next tick always sees the
+	// difference and recovers the card in place. uncertain marks an
+	// unconfirmed patch outcome: the provider may have applied the attempt
+	// while shown still names the older one, so shown cannot vouch for the
+	// card until one patch confirms again.
+	last      protocol.ProgressSummary
+	shown     protocol.ProgressSummary
+	at        time.Time
+	uncertain bool
+	// hold is runtime-only: closed by the clicked「开始开发」callback once its
+	// own display patch has returned, so onProgress orders its PATCH of the
+	// claimed card after the start display (settleProgressHold).
+	hold chan struct{}
+	// cardWriteHeld is runtime-only and decides — atomically under the
+	// engine lock — who owns the claimed card's next write in the start
+	// window: the start callback claims it right before dispatching its
+	// display PATCH (claimStartCardWrite), and an onProgress hold wait that
+	// ran out of budget claims it only when the callback has not claimed
+	// first, in which case the not-yet-dispatched display yields outright.
+	// Once held by the start display, progress never sends its next
+	// same-card write before the display PATCH has returned: the hold only
+	// closes after that write (settleProgressHold). No compensation write
+	// exists — at most one writer owns the card in this window.
+	cardWriteHeld bool
+}
+
+// progressCardIDFor returns the issue's own progress card slot: the legacy
+// ProgressCardID field for the primary issue, ProgressCards otherwise.
+// Empty means no card was ever attempted for this issue.
+func (c *conversation) progressCardIDFor(issue string) string {
+	if issue == "" || issue == c.IssueID {
+		return c.ProgressCardID
+	}
+	return c.ProgressCards[issue]
+}
+
+// setProgressCardIDFor records the issue's progress card slot, routing the
+// primary issue to the legacy field so existing readers and older state
+// files stay unchanged. Caller holds eng.mu.
+func (c *conversation) setProgressCardIDFor(issue, id string) {
+	if issue == "" || issue == c.IssueID {
+		c.ProgressCardID = id
+		return
+	}
+	if c.ProgressCards == nil {
+		c.ProgressCards = map[string]string{}
+	}
+	c.ProgressCards[issue] = id
+}
+
+// fsActionCardSlot is one issue's pending action-card generation on a
+// topic: the echoed message id plus the /actions send key that produced it.
+type fsActionCardSlot struct {
+	ID  string `json:"id,omitempty"`
+	Key string `json:"key,omitempty"`
+}
+
+// actionCardFor returns the issue's own pending action-card slot and whether
+// its ownership is proven. A per-issue map entry is always proven. The
+// legacy ActionCardID field is proven only when the topic hosts a single
+// issue (or for unscoped callers): in a multi-issue topic an old state file's
+// shared slot may hold another issue's card, so ownership is unproven and
+// callers must not fold from it. The sentinel "-" is returned like any id;
+// callers treat it as already folded. Caller holds eng.mu.
+func (c *conversation) actionCardFor(issue string) (fsActionCardSlot, bool) {
+	if issue != "" {
+		if s, ok := c.ActionCards[issue]; ok {
+			return s, true
+		}
+		if len(c.issueLinks()) > 1 {
+			return fsActionCardSlot{}, false
+		}
+	}
+	return fsActionCardSlot{ID: c.ActionCardID, Key: c.ActionCardKey}, true
+}
+
+// setActionCardFor records the issue's pending action-card slot. The
+// primary issue (and unscoped sends) also update the legacy fields so
+// existing readers and older state files stay unchanged; every issue
+// additionally gets a per-issue provenance entry. Caller holds eng.mu.
+func (c *conversation) setActionCardFor(issue, id, key string) {
+	if issue == "" || issue == c.IssueID {
+		c.ActionCardID, c.ActionCardKey = id, key
+	}
+	if issue != "" {
+		if c.ActionCards == nil {
+			c.ActionCards = map[string]fsActionCardSlot{}
+		}
+		c.ActionCards[issue] = fsActionCardSlot{ID: id, Key: key}
+	}
+}
+
+// progressAttemptFor returns the issue's runtime attempt state, creating
+// it on first use. Caller holds eng.mu.
+func (c *conversation) progressAttemptFor(issue string) *fsProgressAttempt {
+	if c.progStates == nil {
+		c.progStates = map[string]*fsProgressAttempt{}
+	}
+	st := c.progStates[issue]
+	if st == nil {
+		st = &fsProgressAttempt{}
+		c.progStates[issue] = st
+	}
+	return st
+}
+
 // hasIssue reports whether the conversation is associated with the issue.
 func (c *conversation) hasIssue(id string) bool {
 	if id == "" {
@@ -342,6 +497,11 @@ type state struct {
 	// local durable ledger so an interruption before the Server call cannot
 	// lose the received fact.
 	AuditInbox map[string]protocol.Event `json:"audit_inbox,omitempty"`
+	// Refs is the shared, durable ledger of message references (issue #954):
+	// ordinary messages, assistant replies and issue cards that later turns
+	// may resolve inside the same isolated scope. It is legacy-JSON safe:
+	// a state file without the field loads as an empty ledger.
+	Refs []fsRef `json:"refs,omitempty"`
 	// Materials registers every local attachment file this store owns
 	// before its bytes are written (write-ahead ownership). ClearAt is
 	// the first persisted confirmation that no valid reference remains.

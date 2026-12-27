@@ -86,7 +86,7 @@ func (h *feishuHub) reconcileAuditAttempt(rec auditAttempt) (bool, string, strin
 		c := e.st.st.Convs[rec.ConvID]
 		id := ""
 		if c != nil {
-			id = c.ProgressCardID
+			id = c.progressCardIDFor(rec.Fact.Issue)
 		}
 		e.mu.Unlock()
 		if validFsID(id) && id != fsProgressSentinel {

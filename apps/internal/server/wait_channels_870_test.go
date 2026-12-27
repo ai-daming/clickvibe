@@ -66,6 +66,23 @@ func waitChannels870(t *testing.T, s *Server) (http.Handler, <-chan string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { drainReworkNotices761(t, s) })
+	// drainReworkNotices761 waits only on the Server's own notification and
+	// progress queues; the audit event waitForFeishuStatusAudit870 waits on
+	// proves only that the provider confirmed the reply. The hub worker's
+	// post-send reference-ledger store save lands after both, so wait for
+	// the hub's real end-of-work before the TempDir removal below races a
+	// staged .tmpwrite in the connector data directory. No new webhook
+	// events can arrive after the test body ends, so one drained
+	// observation is a stable end signal.
+	t.Cleanup(func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for !ui.FeishuDrained() {
+			if time.Now().After(deadline) {
+				t.Fatal("connector did not drain before cleanup")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	})
 	return s.Handler("runner-token", "admin", "pass", ui), replies
 }
 
