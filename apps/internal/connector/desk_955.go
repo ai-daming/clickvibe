@@ -90,6 +90,17 @@ func (e *Engine) openDeskSeries(c *conversation, revision p.DeskRevision) error 
 	return nil
 }
 
+// deskCurrentRevLocked is the runtime reader of the conversation's
+// durable desk provenance: the last revision whose accepted submit was
+// durably recorded. It feeds the submit-side supersession fence — a
+// confirmation replaying an older revision is refused before it reaches
+// the Server — and the restart-window recovery decision. The Server stays
+// the single authoritative revision; this value fences only, never
+// authorizes.
+func (e *Engine) deskCurrentRevLocked(c *conversation) p.DeskRevision {
+	return c.DeskRev
+}
+
 // deskRoundAuthorized reports whether this round carries the trusted
 // explicit confirmation that alone may submit a new revision. Recovery —
 // prepare and release of an existing series — never requires it: those
@@ -117,7 +128,11 @@ func (e *Engine) recordDeskItems(c *conversation, revision p.DeskRevision, items
 		next[k] = v
 	}
 	for _, it := range items {
-		if it.Key == "" {
+		if it.Key == "" || it.Withdrawn {
+			// A withdrawn entry — even one carrying an issue ID from an
+			// older revision — is never stored as a current association:
+			// the release association layer keeps only entries the current
+			// authorization still contains.
 			continue
 		}
 		cur, ok := next[it.Key]
@@ -203,6 +218,9 @@ func (e *Engine) buildDeskOptions(c *conversation, create func(context.Context, 
 		SeriesKey: deskSeriesKey(c),
 		// Only a trusted explicit confirmation may submit a new revision.
 		AllowSubmit: deskRoundAuthorized(confirm),
+		// Durable open-series provenance read at registration: desk-submit
+		// refuses a superseded revision before it reaches the Server.
+		KnownRev: e.deskCurrentRevLocked(c),
 		Record: func(revision p.DeskRevision, items []p.DeskItemResult) error {
 			return e.recordDeskItems(c, revision, items)
 		},

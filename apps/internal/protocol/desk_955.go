@@ -50,6 +50,10 @@ var ErrDeskNotEnabled = errors.New("desk capability not enabled in this wave")
 // revision; a submit whose CAS does not match the current revision is
 // rejected without any state change, and once a revision is accepted every
 // later operation names it and older revisions cannot write.
+// DeskPrepare with revision 0 is the recovery entry (recover-current): the
+// Server resolves its own authoritative current revision and answers under
+// it, so a restart or superseded round never needs a locally remembered
+// revision; the Server remains the single authority for what is current.
 type DeskRevision int64
 
 // DeskItemKind distinguishes a to-be-created ticket from an explicit
@@ -196,6 +200,11 @@ type DeskItemResult struct {
 	State    DeskItemState `json:"state"`
 	IssueID  string        `json:"issue_id,omitempty"`
 	Warnings []string      `json:"warnings,omitempty"`
+	// Withdrawn marks an item the current authorization no longer
+	// contains. Even when such an entry carries an issue ID from an older
+	// revision, it is never stored as a current release association: the
+	// association layer keeps only entries of the exact current revision.
+	Withdrawn bool `json:"withdrawn,omitempty"`
 }
 
 // DeskSubmitResult acknowledges one accepted revision. An accepted submit
@@ -205,6 +214,11 @@ type DeskItemResult struct {
 type DeskSubmitResult struct {
 	Revision DeskRevision     `json:"revision"`
 	Items    []DeskItemResult `json:"items"`
+	// Warnings are bounded, non-fatal findings that do not change the
+	// acceptance: the result stays the confirmed host fact while naming
+	// the affected phase (for example a Connector-side record save that
+	// failed and is recovered through the Server's current revision).
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // DeskPrepareResult reports validation and reconciliation of the named
@@ -285,4 +299,9 @@ type DeskReleaseResult struct {
 	Revision DeskRevision     `json:"revision"`
 	Items    []DeskItemResult `json:"items"`
 	Receipts []DeskReceipt    `json:"receipts,omitempty"`
+	// Warnings are bounded, non-fatal findings that do not change the
+	// confirmed releases; a Connector-side record failure after a
+	// successful release is reported here with the affected phase instead
+	// of being hidden.
+	Warnings []string `json:"warnings,omitempty"`
 }

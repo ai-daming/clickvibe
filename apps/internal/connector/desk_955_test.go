@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
 	"os"
 	"testing"
 
@@ -314,4 +315,177 @@ func (e *Engine) convDeskItem(t *testing.T, root, key string) deskLink {
 	}
 	t.Fatalf("conversation with root %q not found", root)
 	return deskLink{}
+}
+
+func TestDeskWithdrawnNeverCurrentAssociation(t *testing.T) {
+	// A withdrawn result entry carrying an issue ID from an older revision
+	// is never stored as a current release association — the durable map
+	// keeps only entries the current authorization still contains.
+	e, c := deskTestEngine(t, t.TempDir())
+	withdrawn := []p.DeskItemResult{
+		{Key: "c", State: p.DeskItemCreated, IssueID: "33", Withdrawn: true},
+		{Key: "a", State: p.DeskItemCreated, IssueID: "11"},
+	}
+	if err := e.recordDeskItems(c, 2, withdrawn); err != nil {
+		t.Fatalf("record: %v", err)
+	}
+	if l, ok := c.DeskItems["c"]; ok {
+		t.Fatalf("withdrawn entry stored as a current association: %+v", l)
+	}
+	assoc, err := e.guardDeskRelease(c, 2, []string{"a"})
+	if err != nil {
+		t.Fatalf("guard: %v", err)
+	}
+	if len(assoc) != 1 || assoc["a"] != "11" {
+		t.Fatalf("narrow current map polluted: %+v", assoc)
+	}
+	if _, gerr := e.guardDeskRelease(c, 2, []string{"c"}); !errors.Is(gerr, errDeskAssociation) {
+		t.Fatalf("withdrawn key released: %v, want errDeskAssociation", gerr)
+	}
+	// The withdrawn entry also never clobbers an earlier record of the key.
+	e2, c2 := deskTestEngine(t, t.TempDir())
+	if err := e2.recordDeskItems(c2, 1, mergeItems([3]any{"c", p.DeskItemCreated, "33"})); err != nil {
+		t.Fatalf("baseline record: %v", err)
+	}
+	if err := e2.recordDeskItems(c2, 2, []p.DeskItemResult{{Key: "c", State: p.DeskItemCreated, IssueID: "33", Withdrawn: true}}); err != nil {
+		t.Fatalf("record withdrawn: %v", err)
+	}
+	if l := c2.DeskItems["c"]; l.Revision != 1 || l.IssueID != "33" || l.Released {
+		t.Fatalf("withdrawn entry clobbered the older record: %+v", l)
+	}
+}
+
+func TestDeskCurrentRevReaderFencesSupersession(t *testing.T) {
+	// The runtime reader of the durable open-series provenance feeds the
+	// registration: desk-submit refuses a strictly older confirmation
+	// before it reaches the Server; the current revision itself is not
+	// fenced locally.
+	dir := t.TempDir()
+	e, c := deskTestEngine(t, dir)
+	if rev := e.deskCurrentRevLocked(c); rev != 0 {
+		t.Fatalf("fresh conversation has provenance: %v", rev)
+	}
+	if err := e.openDeskSeries(c, 3); err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	e.mu.Lock()
+	opts := e.buildDeskOptions(c, nil, nil, "", nil, true)
+	e.mu.Unlock()
+	if opts.KnownRev != 3 {
+		t.Fatalf("KnownRev not propagated from the runtime reader: %+v", opts)
+	}
+	// A restart reads the same provenance from the durable store.
+	e2, c2 := deskTestEngine(t, dir)
+	if rev := e2.deskCurrentRevLocked(c2); rev != 3 {
+		t.Fatalf("durable provenance lost across restart: %v", rev)
+	}
+}
+
+func TestDeskR2NarrowCurrentMapJoint955(t *testing.T) {
+	// Joint acceptance over the real wire: the real Server's DeskSubmit
+	// authorization and the adapter's durable association layer agree on
+	// the r2(A,B) supersession — the narrow current map holds exactly A
+	// and B, the withdrawn C never enters it, and a replayed older
+	// confirmation is refused at the callback entry.
+	s, _, _, _ := jointSetup(t)
+	reg := intakeapi.NewRegistry("tok")
+	e, err := newEngine(s, Config{DataDir: t.TempDir(), Registry: reg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := e.lockedConversation("", "demo", fsIdentity(fsChatGrp, "grp", "root", "uid"), "grp", "root")
+	e.mu.Lock()
+	if _, _, err := e.ensureDeskClosureLocked(c); err != nil {
+		e.mu.Unlock()
+		t.Fatal("closure:", err)
+	}
+	e.mu.Unlock()
+
+	r1 := []p.DeskItemIntent{
+		{Key: "a", Kind: p.DeskItemNew, Title: "a", Body: "b", RequestID: "ra"},
+		{Key: "b", Kind: p.DeskItemNew, Title: "b", Body: "b", RequestID: "rb"},
+		{Key: "c", Kind: p.DeskItemNew, Title: "c", Body: "b", RequestID: "rc"},
+	}
+	r2 := r1[:2] // C withdrawn: the narrower authorization of A and B
+
+	drive := func() *intakeapi.Client {
+		scope, release := e.registerDesk(c, nil, nil, "", nil, true)
+		srv := httptest.NewServer(reg)
+		t.Cleanup(func() { release(); srv.Close() })
+		return intakeapi.NewClient(srv.URL, "tok", scope)
+	}
+	ctx := context.Background()
+
+	// r1 accepted; the open provenance is durably recorded at the callback.
+	cl1 := drive()
+	res1, err := cl1.DeskSubmit(ctx, 1, 0, r1)
+	if err != nil {
+		t.Fatalf("r1 submit: %v", err)
+	}
+	if res1.Revision != 1 || len(res1.Items) != 3 {
+		t.Fatalf("r1 result: %+v", res1)
+	}
+	if c.DeskRev != 1 {
+		t.Fatalf("open provenance not recorded: %+v", c.DeskRev)
+	}
+
+	// A restart round: the identical replay of the current revision is not
+	// fenced locally and the Server accepts it idempotently.
+	cl2 := drive()
+	res1b, err := cl2.DeskSubmit(ctx, 1, 0, r1)
+	if err != nil {
+		t.Fatalf("r1 identical replay: %v", err)
+	}
+	if res1b.Revision != 1 {
+		t.Fatalf("replay result: %+v", res1b)
+	}
+
+	// r2(A,B) narrows the current authorization; C is withdrawn.
+	res2, err := cl2.DeskSubmit(ctx, 2, 1, r2)
+	if err != nil {
+		t.Fatalf("r2 submit: %v", err)
+	}
+	if res2.Revision != 2 || len(res2.Items) != 2 {
+		t.Fatalf("r2 result not narrow: %+v", res2)
+	}
+	for _, it := range res2.Items {
+		if it.Key == "c" || it.Withdrawn {
+			t.Fatalf("withdrawn C leaked into the r2 result: %+v", it)
+		}
+	}
+	if c.DeskRev != 2 {
+		t.Fatalf("r2 open provenance not recorded: %+v", c.DeskRev)
+	}
+
+	// The adapter records the r2 result; the durable map holds exactly the
+	// narrow current set — never the withdrawn C.
+	if err := e.recordDeskItems(c, res2.Revision, res2.Items); err != nil {
+		t.Fatalf("record r2: %v", err)
+	}
+	if len(c.DeskItems) != 2 {
+		t.Fatalf("narrow map polluted: %+v", c.DeskItems)
+	}
+	if _, ok := c.DeskItems["c"]; ok {
+		t.Fatal("withdrawn C entered the current association map")
+	}
+	// Pending items have no confirmed issue yet: the guard refuses a
+	// release — a real business refusal, not an environment exemption.
+	if _, gerr := e.guardDeskRelease(c, 2, []string{"a", "b"}); !errors.Is(gerr, errDeskAssociation) {
+		t.Fatalf("release with unconfirmed associations passed: %v", gerr)
+	}
+
+	// A replayed r1 confirmation after supersession is refused at the
+	// callback entry with the structured stale-revision conflict and never
+	// reaches the Server: the durable authorization stays r2(A,B).
+	cl3 := drive()
+	_, err = cl3.DeskSubmit(ctx, 1, 0, r1)
+	var derr *p.DeskError
+	if err == nil || !errors.As(err, &derr) || derr.Revision != 2 ||
+		len(derr.Conflicts) != 1 || derr.Conflicts[0].Reason != p.DeskConflictStaleRevision {
+		t.Fatalf("superseded r1 confirmation: err=%v, want DeskError stale-revision at revision 2", err)
+	}
+	res2b, err := cl3.DeskSubmit(ctx, 2, 1, r2)
+	if err != nil || res2b.Revision != 2 {
+		t.Fatalf("r2 current-revision submit after supersession: %+v err=%v", res2b, err)
+	}
 }

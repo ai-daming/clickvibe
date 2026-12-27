@@ -67,12 +67,18 @@ type session struct {
 	// persists the confirmed item→issue facts, guard refuses a release when
 	// an association was not durably recorded (a save failure can never
 	// become a release).
-	deskClosure string
-	deskSeries  string
+	deskClosure  string
+	deskSeries   string
 	deskSubmitOK bool
-	deskRecord  DeskRecordFunc
-	deskGuard   DeskGuardFunc
-	deskOpen    DeskOpenFunc
+	deskRecord   DeskRecordFunc
+	deskGuard    DeskGuardFunc
+	deskOpen     DeskOpenFunc
+	// deskKnownRev is the Connector's durable current revision read at
+	// registration. It is provenance only — the Server stays the single
+	// authoritative revision — but a submit strictly older than it is
+	// definitively superseded and is refused locally before any Server
+	// call; the identical replay of the current revision stays possible.
+	deskKnownRev p.DeskRevision
 
 	snapOnce sync.Once
 	snap     p.Source

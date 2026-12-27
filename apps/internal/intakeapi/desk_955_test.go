@@ -398,3 +398,123 @@ func TestDeskRegisterScopedKeepsDeskDisabled(t *testing.T) {
 		t.Fatal("desk-prepare accepted through legacy registration")
 	}
 }
+
+func TestDeskPrepareRecoverCurrent(t *testing.T) {
+	// Revision 0 is the recover-current entry: the request reaches the desk
+	// as 0, the Server's answer names the authoritative current revision,
+	// and the facts are recorded under exactly that revision — the adapter
+	// never consults a locally remembered revision.
+	desk := &deskCapture{prepareRev: 2}
+	var recordedRev p.DeskRevision
+	var recordedItems []p.DeskItemResult
+	c := newDeskServer(t, desk, DeskOptions{
+		Closure: "dcx",
+		Record: func(rev p.DeskRevision, items []p.DeskItemResult) error {
+			recordedRev, recordedItems = rev, items
+			return nil
+		},
+	})
+	ctx := context.Background()
+	res, err := c.DeskPrepare(ctx, 0)
+	if err != nil {
+		t.Fatalf("recover-current prepare: %v", err)
+	}
+	if res.Revision != 2 {
+		t.Fatalf("recover-current result revision: %+v", res.Revision)
+	}
+	if desk.prepares == nil {
+		t.Fatal("prepare never reached the desk")
+	}
+	if recordedRev != 2 || len(recordedItems) != 1 || recordedItems[0].Key != "a" {
+		t.Fatalf("recover-current facts recorded under the wrong revision: rev=%d items=%+v", recordedRev, recordedItems)
+	}
+
+	// A recover-current answer without a resolvable current revision is a
+	// fixed upstream failure, never an accepted fact.
+	desk2 := &deskCapture{} // echoes the requested revision 0 back
+	c2 := newDeskServer(t, desk2, DeskOptions{Closure: "dcx"})
+	if _, err := c2.DeskPrepare(ctx, 0); err == nil {
+		t.Fatal("recover-current with no accepted revision accepted")
+	}
+
+	// Negative revisions stay invalid.
+	if _, err := c.DeskPrepare(ctx, -1); err == nil {
+		t.Fatal("negative revision accepted")
+	}
+}
+
+func TestDeskSubmitSupersessionFence(t *testing.T) {
+	// A confirmation strictly older than the Connector's durably recorded
+	// revision is refused at the callback entry with the structured
+	// stale-revision conflict — nothing reaches the desk. The identical
+	// replay of the current revision stays possible.
+	desk := &deskCapture{}
+	items := []p.DeskItemIntent{{Key: "a", Kind: p.DeskItemNew, Title: "t", RequestID: "r"}}
+	c := newDeskServer(t, desk, DeskOptions{Closure: "dcx", AllowSubmit: true, KnownRev: 2})
+	ctx := context.Background()
+	_, err := c.DeskSubmit(ctx, 1, 0, items)
+	var derr *p.DeskError
+	if err == nil || !errors.As(err, &derr) || derr.Revision != 2 ||
+		len(derr.Conflicts) != 1 || derr.Conflicts[0].Reason != p.DeskConflictStaleRevision {
+		t.Fatalf("superseded submit: err=%v, want DeskError stale-revision at revision 2", err)
+	}
+	if len(desk.submits) != 0 {
+		t.Fatalf("superseded submit reached the desk: %+v", desk.submits)
+	}
+	// The current revision itself is not fenced locally; the desk decides.
+	c2 := newDeskServer(t, desk, DeskOptions{Closure: "dcx", AllowSubmit: true, KnownRev: 2})
+	if _, err := c2.DeskSubmit(ctx, 2, 1, items); err != nil {
+		t.Fatalf("current-revision submit fenced locally: %v", err)
+	}
+	if len(desk.submits) != 1 {
+		t.Fatalf("current-revision submit never reached the desk: %+v", desk.submits)
+	}
+	// Without provenance the fence stays silent.
+	c3 := newDeskServer(t, desk, DeskOptions{Closure: "dcx", AllowSubmit: true})
+	if _, err := c3.DeskSubmit(ctx, 1, 0, items); err != nil {
+		t.Fatalf("submit without provenance fenced: %v", err)
+	}
+}
+
+func TestDeskSubmitOpenSaveFailureSurfacesPhase(t *testing.T) {
+	// The confirmed submit stays the successful host fact; the failed
+	// Connector-side open save surfaces as a bounded warning naming the
+	// affected phase instead of being swallowed.
+	desk := &deskCapture{}
+	c := newDeskServer(t, desk, DeskOptions{
+		Closure:     "dcx",
+		AllowSubmit: true,
+		OpenSeries:  func(p.DeskRevision) error { return errors.New("save failed") },
+	})
+	res, err := c.DeskSubmit(context.Background(), 1, 0, []p.DeskItemIntent{{Key: "a", Kind: p.DeskItemNew, Title: "t", RequestID: "r"}})
+	if err != nil {
+		t.Fatalf("DeskSubmit: %v", err)
+	}
+	if res.Revision != 1 || len(res.Items) != 0 {
+		t.Fatalf("confirmed host fact altered: %+v", res)
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "phase open") {
+		t.Fatalf("open-save failure not surfaced with the phase: %+v", res.Warnings)
+	}
+}
+
+func TestDeskReleaseRecordFailureSurfacesPhase(t *testing.T) {
+	// The releases are confirmed server-side; a failed Connector-side
+	// record save keeps the host facts and surfaces the phase.
+	desk := &deskCapture{}
+	c := newDeskServer(t, desk, DeskOptions{
+		Closure:      "dcx",
+		GuardRelease: func(p.DeskRevision, []string) (map[string]string, error) { return map[string]string{"a": "11"}, nil },
+		Record:       func(p.DeskRevision, []p.DeskItemResult) error { return errors.New("save failed") },
+	})
+	res, err := c.DeskRelease(context.Background(), 1, []string{"a"})
+	if err != nil {
+		t.Fatalf("DeskRelease: %v", err)
+	}
+	if len(res.Items) != 1 || res.Items[0].State != p.DeskItemReleased {
+		t.Fatalf("confirmed release facts altered: %+v", res)
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "phase record") {
+		t.Fatalf("release record failure not surfaced with the phase: %+v", res.Warnings)
+	}
+}

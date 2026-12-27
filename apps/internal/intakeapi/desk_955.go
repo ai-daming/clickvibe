@@ -71,6 +71,12 @@ type DeskOptions struct {
 	// without it desk-submit stays disabled and only prepare/release of the
 	// existing series are exposed (recovery).
 	AllowSubmit bool
+	// KnownRev is the Connector's durable current revision read at
+	// registration (its open-series provenance). desk-submit refuses a
+	// strictly older revision as superseded before reaching the Server;
+	// the identical replay of the current revision stays possible and the
+	// Server's own CAS remains the authority.
+	KnownRev p.DeskRevision
 	// Record persists confirmed item facts; GuardRelease refuses a release
 	// whose associations are not durably recorded under this revision.
 	Record       DeskRecordFunc
@@ -139,6 +145,7 @@ func (r *Registry) RegisterDesk(project string, desk p.Desk, opts DeskOptions) (
 		deskRecord:   opts.Record,
 		deskGuard:    opts.GuardRelease,
 		deskOpen:     opts.OpenSeries,
+		deskKnownRev: opts.KnownRev,
 	}
 	r.mu.Unlock()
 	return scope, func() {
@@ -177,28 +184,53 @@ func (r *Registry) serveDesk(w http.ResponseWriter, ctx context.Context, rest st
 			writeErr(w, http.StatusBadRequest)
 			return
 		}
+		if sess.deskKnownRev > 0 && submitIn.Revision < sess.deskKnownRev {
+			// Superseded at the real callback entry: the Connector durably
+			// recorded a strictly newer accepted revision, so a replayed older
+			// confirmation can never write again. The identical replay of the
+			// current revision stays possible — the Server remains the single
+			// authority for what is current; this fence only refuses what is
+			// definitively older, with the same structured conflict shape the
+			// Server uses — nothing reached the desk.
+			writeDeskResult(w, p.DeskSubmitResult{}, &p.DeskError{
+				Revision: sess.deskKnownRev,
+				Conflicts: []p.DeskConflict{{Reason: p.DeskConflictStaleRevision,
+					Detail: "superseded by the connector's accepted revision"}},
+			})
+			return
+		}
 		res, err := ops.DeskSubmit(ctx, p.DeskSubmitRequest{
 			Scope: scope, Revision: submitIn.Revision, CAS: submitIn.CAS, Items: submitIn.Items,
 		})
 		if err == nil && sess.deskOpen != nil {
 			// Minimal durable provenance at the confirmation/callback
 			// boundary. A failed save is recoverable and never undoes the
-			// confirmed submission: the Server's own durable authorization
-			// covers the restart window, and prepare/release stay available
-			// on ordinary recovery rounds.
-			_ = sess.deskOpen(res.Revision)
+			// confirmed submission: the result stays the confirmed host fact
+			// while the bounded warning names the affected phase, and the
+			// restart window is covered by desk-prepare's recover-current.
+			if oerr := sess.deskOpen(res.Revision); oerr != nil {
+				res.Warnings = append(res.Warnings,
+					"connector: desk series open record save failed (phase open); recovery continues from the server's current revision")
+			}
 		}
 		writeDeskResult(w, res, err)
 	case "desk-prepare":
-		if prepareIn.Revision < 1 {
+		if prepareIn.Revision < 0 {
 			writeErr(w, http.StatusBadRequest)
 			return
 		}
 		res, err := ops.DeskPrepare(ctx, scope, prepareIn.Revision)
 		if err == nil {
-			// The association save is fenced on the exact revision: a stale
-			// Server response naming another revision is never recorded.
-			if res.Revision != prepareIn.Revision {
+			// The association save is fenced on the exact revision. Revision
+			// 0 is the recover-current entry: the Server's answer names the
+			// authoritative current revision, and the facts are recorded
+			// under only that revision — a locally remembered revision is
+			// never consulted.
+			if prepareIn.Revision == 0 && res.Revision < 1 {
+				writeErr(w, http.StatusBadGateway)
+				return
+			}
+			if prepareIn.Revision != 0 && res.Revision != prepareIn.Revision {
 				writeErr(w, http.StatusBadGateway)
 				return
 			}
@@ -207,7 +239,7 @@ func (r *Registry) serveDesk(w http.ResponseWriter, ctx context.Context, rest st
 				// any release; a failed save is a 503, so a release for
 				// these items is refused downstream until the associations
 				// are durable.
-				if rerr := sess.deskRecord(prepareIn.Revision, res.Items); rerr != nil {
+				if rerr := sess.deskRecord(res.Revision, res.Items); rerr != nil {
 					writeErr(w, http.StatusServiceUnavailable)
 					return
 				}
@@ -245,8 +277,12 @@ func (r *Registry) serveDesk(w http.ResponseWriter, ctx context.Context, rest st
 			if sess.deskRecord != nil {
 				// Release outcomes are recorded too; the release itself is
 				// already confirmed server-side, so a record failure here
-				// is still reported with the true result rather than hidden.
-				_ = sess.deskRecord(releaseIn.Revision, res.Items)
+				// keeps the successful host fact and surfaces a bounded
+				// warning with the affected phase instead of being hidden.
+				if rerr := sess.deskRecord(releaseIn.Revision, res.Items); rerr != nil {
+					res.Warnings = append(res.Warnings,
+						"connector: release record save failed (phase record); the confirmed releases stay authoritative")
+				}
 			}
 		}
 		writeDeskResult(w, res, err)
@@ -288,7 +324,8 @@ func (c *Client) DeskSubmit(ctx context.Context, revision, cas p.DeskRevision, i
 }
 
 // DeskPrepare validates and reconciles one revision, creating pending
-// items independently.
+// items independently. Revision 0 is the recover-current entry: the Server
+// resolves its authoritative current revision and answers under it.
 func (c *Client) DeskPrepare(ctx context.Context, revision p.DeskRevision) (p.DeskPrepareResult, error) {
 	var out p.DeskPrepareResult
 	err := c.deskCall(ctx, Prefix+"desk-prepare", deskPrepareRequest{Revision: revision}, &out)
