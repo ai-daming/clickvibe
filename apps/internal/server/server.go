@@ -1162,6 +1162,26 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	if b == "" {
 		b = branch(i.ID)
 	}
+	// A resumed CI-paused round binds its exact original PR first and lets
+	// that exact-number read drive the recovery before, and independently
+	// of, the generic branch lookup (#992): the hosted lookup filters by
+	// the project target branch and picks the first match, so a retargeted
+	// bound PR reads as absent and an open replacement can hide a merged
+	// original — both would silently fall into an ordinary claim over an
+	// already-delivered issue. Ordinary claims (no CI handoff, a partial
+	// delivery, an open bound PR) keep the lookup-first behavior.
+	if d.Handoff != nil && d.Handoff.CI != nil && d.Partial == "" {
+		done, driven, e := s.resumeExternalMerge(ctx, pr, i, &d, base, true)
+		if e != nil {
+			return p.Job{}, e
+		}
+		if driven {
+			if done {
+				return p.Job{}, nil
+			}
+			return p.Job{}, d.save(ctx, pr, i.ID)
+		}
+	}
 	old, e := h.Lookup(ctx, i.ID, b)
 	if e != nil {
 		return p.Job{}, e
@@ -1176,14 +1196,16 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 			// reference, so the branch lookup's merged/closed verdict never
 			// hides a retargeted or replacement PR. A transient verification
 			// read propagates — it never decides.
-			done, e := s.resumeExternalMerge(ctx, pr, i, &d, base)
+			done, driven, e := s.resumeExternalMerge(ctx, pr, i, &d, base, false)
 			if e != nil {
 				return p.Job{}, e
 			}
 			if done {
 				return p.Job{}, nil
 			}
-			return p.Job{}, d.save(ctx, pr, i.ID)
+			if driven {
+				return p.Job{}, d.save(ctx, pr, i.ID)
+			}
 		}
 		if old.Merged {
 			// A legacy merged record without handoff material cannot be

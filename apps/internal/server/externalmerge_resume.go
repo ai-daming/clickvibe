@@ -17,11 +17,16 @@ package server
 // a transient failure — it never manufactures a close.
 //
 // The round binds to its exact PR before any generic branch lookup is
-// consulted: the retained handoff receipt names the pull request the
-// round published, and a handoff recorded before that field existed
-// binds through the issue's own audited publish history — validated
-// metadata and the actual hosted-CI pause transition — never through an
-// unscoped log scan. The exact PR is then read back by number
+// consulted — including before the claim's own Lookup: the hosted
+// lookup filters by the project target branch and picks the first
+// match, so a retargeted bound PR or an open replacement can hide or
+// masquerade the original entirely. For a resumed CI-paused round the
+// bound exact-number read drives the recovery on its own; the generic
+// lookup is only ever consulted afterwards, for the ordinary claim.
+// The identity comes from the retained handoff receipt, or — for a
+// handoff recorded before that field existed — the issue's own audited
+// publish history with the persisted hosted-CI diagnosis it names,
+// never an unscoped log scan. The exact PR is read back by number
 // (PRReader), so a PR that was retargeted, replaced or moved onto the
 // branch can never stand in for the reviewed round, and the merge is
 // confirmed only over the platform's own recorded merge-result commit
@@ -54,115 +59,121 @@ type bindPriorPRHistory struct {
 // the hosted platform's merged PR is the exact PR the recorded round
 // published, carrying the exact reviewed candidate into the project's
 // target branch, with the reviewed requirement version unchanged and the
-// recorded approval still standing. It returns true when the delivery
-// was completed (the close chain ran); false with d.Detail naming the
-// concrete missing fact means the issue stays open for the human. A
-// transient read failure returns an error and never decides.
-func (s *Server) resumeExternalMerge(ctx context.Context, pr p.Project, i p.Issue, d *decision, base string) (bool, error) {
+// recorded approval still standing.
+//
+// The returned flags separate three outcomes. done: the delivery was
+// completed (the close chain ran). driven: the issue's record was decided
+// one way or the other — completed, or parked with the concrete missing
+// fact in d.Detail — so the caller persists it; only a driven false hands
+// the decision back to the caller's ordinary claim path (preLookup: the
+// bound read did not implicate a delivery, so the generic branch lookup
+// and the ordinary claim follow). A transient read failure returns an
+// error and never decides.
+func (s *Server) resumeExternalMerge(ctx context.Context, pr p.Project, i p.Issue, d *decision, base string, preLookup bool) (done, driven bool, err error) {
 	h := d.Handoff
-	if h == nil || h.Head == "" || h.Base == "" || h.Digest == "" || h.Decision != "approve" {
-		d.Hold = "needs_input"
-		d.clearResult()
-		d.Detail = "Prior PR is merged, but no verifiable reviewed delivery evidence is retained (reviewed candidate, baseline and requirement version); confirm the external delivery manually."
-		return false, nil
-	}
 	// The recorded history still has to support this exact round: a
-	// superseded approval can never complete a delivery.
-	rec, reasons := p.DeliveryReadiness(d.Rounds, h.Head, h.Base, h.Digest)
-	if len(reasons) > 0 {
-		d.Hold = "needs_input"
-		d.clearResult()
-		d.Detail = "Prior PR is merged, but the recorded review no longer supports it: " + Safe(fmt.Errorf("%s", reasons[0]))
-		return false, nil
-	}
-	if rec.Decision != "approve" {
-		d.Hold = "needs_input"
-		d.clearResult()
-		d.Detail = "Prior PR is merged, but the standing recorded review is not an approval; confirm the external delivery manually."
-		return false, nil
-	}
-	// The requirement version the review judged is the only one this merge
-	// can settle: an edited issue needs a fresh answer, not a close.
-	if digest(i) != h.Digest {
-		d.Hold = "needs_input"
-		d.clearResult()
-		d.Detail = "Prior PR is merged, but the requirement changed after the recorded review (judged " + h.Digest + ", current " + digest(i) + "); it does not settle this version."
-		return false, nil
+	// superseded approval can never complete a delivery. The readiness
+	// record also names the round the binding filters against; an
+	// unsupported round binds with no round filter and, once the bound PR
+	// proves merged, parks below instead of completing.
+	complete := h != nil && h.Head != "" && h.Base != "" && h.Digest != "" && h.Decision == "approve"
+	var rec p.Review
+	reasons := []string(nil)
+	round := 0
+	if complete {
+		rec, reasons = p.DeliveryReadiness(d.Rounds, h.Head, h.Base, h.Digest)
+		if len(reasons) == 0 {
+			round = rec.Round
+		}
 	}
 	// Bind the round to its exact PR before anything else looks at the
 	// branch: the retained receipt from the pause itself, or — for a
 	// record paused before that field existed — the issue's own audited
-	// publish history, validated for metadata and the actual CI pause
-	// transition. A generic branch lookup never supplies this identity.
-	bound, err := s.bindPriorPR(ctx, pr, i, h, rec.Round)
+	// publish history with the persisted hosted-CI diagnosis, validated
+	// for metadata and the actual CI pause transition. A generic branch
+	// lookup never supplies this identity.
+	bound, err := s.bindPriorPR(ctx, pr, i, h, round)
 	if err != nil {
-		return false, err
-	}
-	if bound.prID == "" {
-		d.Hold = "needs_input"
-		d.clearResult()
-		d.Detail = "Prior PR is merged, but the original PR reference cannot be verified for this round (" + bound.stage + "); confirm the external delivery manually."
-		return false, nil
+		return false, false, err
 	}
 	// Read the exact PR back by number: a retargeted, replaced or moved
 	// PR on the same branch can never stand in for the reviewed round,
 	// because identity comes from the platform's own record of this one
 	// number, never from what the branch lookup happens to return.
-	host, ok := s.hosts[pr.Name].(p.PRReader)
-	if !ok {
-		d.Hold = "needs_input"
-		d.clearResult()
-		d.Detail = "Prior PR is merged, but the project host cannot read a PR back by its exact reference; the external delivery cannot be verified."
-		return false, nil
-	}
-	read, err := host.ReadPR(ctx, i.ID, bound.prID)
-	if err != nil {
-		// A lost verification read decides nothing: the claim arms the
-		// persisted backoff and a due pass reads again.
-		return false, err
+	var read p.PR
+	if bound.prID != "" {
+		host, ok := s.hosts[pr.Name].(p.PRReader)
+		if !ok {
+			if preLookup {
+				return false, false, nil
+			}
+			return false, true, s.parkResumeHold(d, "Prior PR is merged, but the project host cannot read a PR back by its exact reference; the external delivery cannot be verified.")
+		}
+		read, err = host.ReadPR(ctx, i.ID, bound.prID)
+		if err != nil {
+			// A lost verification read decides nothing: the claim arms the
+			// persisted backoff and a due pass reads again.
+			return false, false, err
+		}
 	}
 	switch {
+	case bound.prID == "":
+		if preLookup {
+			// No verified reference: the generic branch lookup keeps the
+			// existing holds for whatever it reports.
+			return false, false, nil
+		}
+		return false, true, s.parkResumeHold(d, "Prior PR is merged, but the original PR reference cannot be verified for this round ("+bound.stage+"); confirm the external delivery manually.")
 	case read.ID == "":
-		d.Hold = "needs_input"
-		d.clearResult()
-		d.Detail = "Prior PR " + bound.prID + " no longer reads back as this issue's pull request on the platform (it may be deleted, closed elsewhere or from another repository); verify the external delivery manually."
-		return false, nil
+		if preLookup {
+			// The bound reference reads as nothing on its own; the generic
+			// branch lookup decides what the ordinary path sees.
+			return false, false, nil
+		}
+		return false, true, s.parkResumeHold(d, "Prior PR "+bound.prID+" no longer reads back as this issue's pull request on the platform (it may be deleted, closed elsewhere or from another repository); verify the external delivery manually.")
 	case read.Closed && !read.Merged:
-		// Only closed, never merged: the original hold, verbatim.
-		d.Hold = "needs_input"
-		d.clearResult()
-		d.Detail = "Prior PR is closed. Verify external delivery before continuing."
-		return false, nil
+		// Only closed, never merged: the original hold, verbatim — before
+		// any generic lookup, so a retargeted closed PR still shows it.
+		return false, true, s.parkResumeHold(d, "Prior PR is closed. Verify external delivery before continuing.")
 	case !read.Merged:
+		if preLookup {
+			// The bound PR still stands open: nothing delivered externally,
+			// the ordinary claim continues.
+			return false, false, nil
+		}
 		// The bound PR still stands while the branch lookup reported a
 		// merged or closed record: a replacement PR appeared. Park with
 		// the concrete conflict instead of guessing which one delivered.
-		d.Hold = "needs_input"
-		d.clearResult()
-		d.Detail = "Prior PR " + bound.prID + " is still open while the candidate branch reports a merged or closed pull request; the branch PR was likely replaced. Verify externally which PR delivered."
-		return false, nil
+		return false, true, s.parkResumeHold(d, "Prior PR "+bound.prID+" is still open while the candidate branch reports a merged or closed pull request; the branch PR was likely replaced. Verify externally which PR delivered.")
+	}
+	// The bound PR is merged. From here the record is decided: every
+	// missing fact parks, a full match completes.
+	if !complete {
+		return false, true, s.parkResumeHold(d, "Prior PR is merged, but no verifiable reviewed delivery evidence is retained (reviewed candidate, baseline and requirement version); confirm the external delivery manually.")
+	}
+	if len(reasons) > 0 {
+		return false, true, s.parkResumeHold(d, "Prior PR is merged, but the recorded review no longer supports it: "+Safe(fmt.Errorf("%s", reasons[0])))
+	}
+	if rec.Decision != "approve" {
+		return false, true, s.parkResumeHold(d, "Prior PR is merged, but the standing recorded review is not an approval; confirm the external delivery manually.")
+	}
+	// The requirement version the review judged is the only one this merge
+	// can settle: an edited issue needs a fresh answer, not a close.
+	if digest(i) != h.Digest {
+		return false, true, s.parkResumeHold(d, "Prior PR is merged, but the requirement changed after the recorded review (judged "+h.Digest+", current "+digest(i)+"); it does not settle this version.")
 	}
 	// The merged PR must name the exact reviewed candidate — any other
 	// head is a different delivery, whoever merged it.
 	if read.Head != h.Head {
-		d.Hold = "needs_input"
-		d.clearResult()
-		d.Detail = "Prior PR is merged with a different commit (merged " + p.Diagnostic(read.Head) + ", reviewed " + p.Diagnostic(h.Head) + "); it does not confirm the reviewed candidate."
-		return false, nil
+		return false, true, s.parkResumeHold(d, "Prior PR is merged with a different commit (merged "+p.Diagnostic(read.Head)+", reviewed "+p.Diagnostic(h.Head)+"); it does not confirm the reviewed candidate.")
 	}
 	// The platform itself must say the PR targeted the project's target
 	// branch: a base SHA alone can be shared across branches.
 	if read.BaseBranch == "" {
-		d.Hold = "needs_input"
-		d.clearResult()
-		d.Detail = "Prior PR is merged, but the hosted record names no target branch; the merge destination cannot be verified."
-		return false, nil
+		return false, true, s.parkResumeHold(d, "Prior PR is merged, but the hosted record names no target branch; the merge destination cannot be verified.")
 	}
 	if read.BaseBranch != pr.Base {
-		d.Hold = "needs_input"
-		d.clearResult()
-		d.Detail = "Prior PR is merged into branch " + read.BaseBranch + ", not the project target " + pr.Base + "; it does not confirm delivery of this issue."
-		return false, nil
+		return false, true, s.parkResumeHold(d, "Prior PR is merged into branch "+read.BaseBranch+", not the project target "+pr.Base+"; it does not confirm delivery of this issue.")
 	}
 	// The merge is confirmed only over the merge-result commit the
 	// platform itself recorded — never inferred from the PR's base or the
@@ -170,20 +181,14 @@ func (s *Server) resumeExternalMerge(ctx context.Context, pr p.Project, i p.Issu
 	// history: squash merges and a target that advanced afterwards both
 	// pass this check; a merge into another branch does not.
 	if read.MergeCommit == "" {
-		d.Hold = "needs_input"
-		d.clearResult()
-		d.Detail = "Prior PR is merged, but the platform records no merge-result commit for it; where the merge landed cannot be verified."
-		return false, nil
+		return false, true, s.parkResumeHold(d, "Prior PR is merged, but the platform records no merge-result commit for it; where the merge landed cannot be verified.")
 	}
 	inTarget, err := isAncestorSHA(ctx, pr, read.MergeCommit, base)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if !inTarget {
-		d.Hold = "needs_input"
-		d.clearResult()
-		d.Detail = "Prior PR's recorded merge result is outside the project target branch's current history, so it cannot confirm delivery; verify the branch externally."
-		return false, nil
+		return false, true, s.parkResumeHold(d, "Prior PR's recorded merge result is outside the project target branch's current history, so it cannot confirm delivery; verify the branch externally.")
 	}
 	// Every fact verified: rebuild the delivery the merge completed — with
 	// the exact reviewed facts and evidence the round kept — and finish
@@ -198,9 +203,18 @@ func (s *Server) resumeExternalMerge(ctx context.Context, pr p.Project, i p.Issu
 	d.Delivery = replacement
 	s.auditConfirmed(pr, i, d, "merge", "恢复核对：原 PR "+read.ID+" 已在外部将受审候选（head "+p.Diagnostic(h.Head)+"，合入结果 "+p.Diagnostic(read.MergeCommit)+"）合入目标分支，依据记录的审查结论完成交付")
 	if err := s.afterMerge(ctx, pr, i, d); err != nil {
-		return false, err
+		return false, true, err
 	}
-	return true, nil
+	return true, true, nil
+}
+
+// parkResumeHold parks the resumed issue on needs_input with one concrete
+// missing fact. The save stays with the caller.
+func (s *Server) parkResumeHold(d *decision, detail string) error {
+	d.Hold = "needs_input"
+	d.clearResult()
+	d.Detail = detail
+	return nil
 }
 
 // bindPriorPR binds the paused round to its exact hosted PR reference.
@@ -223,9 +237,12 @@ func (s *Server) bindPriorPR(ctx context.Context, pr p.Project, i p.Issue, h *p.
 // bindPriorPRFromHistory reads this project-and-issue's delivery audit
 // events — never an unscoped log scan — and reconstructs the PR
 // reference the reviewed round published, requiring the actual pause
-// transition the issue records: a publish confirmed for the reviewed
-// candidate, then the hosted-CI failure of that same candidate, then the
-// pause. Ambiguous or missing evidence refuses the binding.
+// transition the issue records: the persisted hosted-CI diagnosis binding
+// the reviewed candidate, a publish event confirmed for that same
+// candidate, then the hosted-CI failure of it after the publish. The cap
+// pause itself writes no pause audit event, so none is required — the
+// diagnosis and the matching trusted records are the transition.
+// Ambiguous or missing evidence refuses the binding.
 func (s *Server) bindPriorPRFromHistory(ctx context.Context, pr p.Project, i p.Issue, h *p.Handoff, round int) (string, string, error) {
 	// The query is scoped to the project and the issue; the kind narrows
 	// the scan to the delivery audit's own records.
@@ -249,6 +266,15 @@ func (s *Server) bindPriorPRFromHistory(ctx context.Context, pr p.Project, i p.I
 		tb, _ := time.Parse(time.RFC3339Nano, valid[b].Time)
 		return ta.Before(tb)
 	})
+	// The persisted CI diagnosis the cap pause itself retained must bind
+	// the same candidate the history names: a diagnosis of another head is
+	// an ambiguity that never binds.
+	if h.CI == nil || h.CI.Head == "" {
+		return "", "the paused round keeps no hosted-CI diagnosis binding the reviewed candidate", nil
+	}
+	if h.CI.Head != h.Head {
+		return "", "the retained hosted-CI diagnosis names candidate " + p.Diagnostic(h.CI.Head) + ", not the reviewed " + p.Diagnostic(h.Head), nil
+	}
 	// The publish confirmations of the exact reviewed candidate. A
 	// recorded review round must match the round the history claims.
 	prIDs := map[string]bool{}
@@ -280,7 +306,10 @@ func (s *Server) bindPriorPRFromHistory(ctx context.Context, pr p.Project, i p.I
 		prID = id
 	}
 	// The actual pause transition: the hosted-CI failure of this exact
-	// candidate after its publish, and the pause that followed it.
+	// candidate — the one the persisted diagnosis binds — after its
+	// publish. The cap pause itself writes no pause event, so no separate
+	// pause record is required; a different pause stage after the failure
+	// still refuses.
 	failed := false
 	var failedAt time.Time
 	pausedAfter := ""
@@ -289,7 +318,7 @@ func (s *Server) bindPriorPRFromHistory(ctx context.Context, pr p.Project, i p.I
 		if err != nil || t.Before(publishedAt) {
 			continue
 		}
-		if e.To == "checks/"+attemptFailed && e.Candidate == h.Head && e.Audit.Outcome == attemptFailed {
+		if e.To == "checks/"+attemptFailed && e.Candidate == h.CI.Head && e.Audit.Outcome == attemptFailed {
 			failed = true
 			failedAt = t
 			continue

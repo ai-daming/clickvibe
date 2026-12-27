@@ -23,9 +23,10 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// pauseForCILimit saves the record a CI-fix cap leaves behind: the handoff
-// material and review history stay, the delivery and queue records are
-// gone, and the issue holds for the human. The hosted PR has already been
+// pauseForCILimit saves the record a CI-fix cap leaves behind: the
+// handoff material and review history stay — including the hosted-CI
+// diagnosis the cap retained — the delivery and queue records are gone,
+// and the issue holds for the human. The hosted PR has already been
 // merged externally into the target. receipt is the retained handoff PR
 // reference: "" reproduces a record paused before that field existed.
 func pauseForCILimit(t *testing.T, ctx context.Context, s *Server, pr p.Project, issueID string, d *decision, receipt string) {
@@ -40,6 +41,11 @@ func pauseForCILimit(t *testing.T, ctx context.Context, s *Server, pr p.Project,
 	d.Handoff.Summary = "done"
 	d.Handoff.Evidence = "reviewed facts"
 	d.Handoff.PR = receipt
+	if d.Handoff.CI == nil {
+		// The cap pause retains the structured diagnosis of the candidate
+		// the hosted CI judged — the shape returnCIFailed leaves behind.
+		d.Handoff.CI = &p.CIDiagnosis{Head: seed.head, Failed: []p.CIFailure{{Job: "ci", Cause: "flaky"}}}
+	}
 	if d.Handoff.Title == "" {
 		d.Handoff.Title, d.Handoff.Body = "work", "goal"
 	}
@@ -75,20 +81,45 @@ func advancedTip(t *testing.T, pr p.Project) string {
 	return gitTest(t, pr.Path, "commit-tree", "HEAD^{tree}", "-p", seed.head, "-m", "forward")
 }
 
+// squashAdvanced builds what a squash merge leaves behind: the merge
+// result is a fresh commit carrying the reviewed candidate's tree onto
+// the target base — a distinct commit, never a descendant of the
+// reviewed head — and a later commit advances the target afterwards. It
+// returns the platform's merge result and the advanced target tip.
+func squashAdvanced(t *testing.T, pr p.Project, head string) (merge, tip string) {
+	t.Helper()
+	tree := gitTest(t, pr.Path, "rev-parse", head+"^{tree}")
+	merge = gitTest(t, pr.Path, "commit-tree", tree, "-p", seed.base, "-m", "squash")
+	tip = gitTest(t, pr.Path, "commit-tree", tree, "-p", merge, "-m", "forward")
+	if merge == head || tip == merge {
+		t.Fatalf("the squash result and the target tip must be distinct commits: %s %s %s", head, merge, tip)
+	}
+	return merge, tip
+}
+
 // A paused round whose prior PR the platform already merged into the
-// target — with the target advancing afterwards — completes on resume:
-// the issue closes through the existing post-merge chain, no merge is
-// written, and the recorded CI failure and review history stay traceable.
+// target — squash-merged so the reviewed head is not even an ancestor,
+// with the target advancing afterwards — completes on resume: the issue
+// closes through the existing post-merge chain, no merge is written, and
+// the recorded CI failure and review history stay traceable.
 func TestResumeCompletesExternallyMergedDelivery(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
-	d := decision{Handoff: &p.Handoff{CI: &p.CIDiagnosis{Head: seed.head, Failed: []p.CIFailure{{Job: "ci", Cause: "flaky"}}}}}
+	d := decision{}
 	pauseForCILimit(t, ctx, s, pr, "opaque", &d, "pr")
-	// The external merge landed and the target moved forward afterwards.
-	after := advancedTip(t, pr)
-	f.base = after
-	f.pr = externallyMergedPR(after)
+	// The external squash merge landed and the target moved forward after
+	// it: the merge result sits in the target history, the reviewed head
+	// itself never does.
+	merge, tip := squashAdvanced(t, pr, seed.head)
+	if ok, err := isAncestorSHA(ctx, pr, merge, tip); err != nil || !ok {
+		t.Fatalf("the squash result must sit in the advanced target history: %v %v", ok, err)
+	}
+	if ok, err := isAncestorSHA(ctx, pr, seed.head, tip); err != nil || ok {
+		t.Fatalf("a squash merge leaves the reviewed head outside the target history: %v %v", ok, err)
+	}
+	f.base = tip
+	f.pr = externallyMergedPR(merge)
 	job, err := s.Claim(ctx)
 	if err != nil || job.Claim != "" {
 		t.Fatalf("the verified external delivery must not hand out a job: %+v %v", job, err)
@@ -111,6 +142,31 @@ func TestResumeCompletesExternallyMergedDelivery(t *testing.T) {
 	}
 	if len(d.Rounds) != 1 || d.Rounds[0].Decision != "approve" {
 		t.Fatalf("the review history stays as recorded: %+v", d.Rounds)
+	}
+	// The audit records the external merge as its own fact beside the
+	// existing post-merge confirmation, invents no pause, and — in this
+	// hand-shaped record with no audit history — keeps the CI diagnosis in
+	// the handoff alone. The production-flow test below asserts the full
+	// audited CI history.
+	es, err := s.LogsQuery(ctx, p.LogQuery{Project: pr.Name, Issue: "opaque", Kind: deliveryKind})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed, confirmed, paused, failed := 0, 0, 0, 0
+	for _, e := range es {
+		switch {
+		case e.To == "merge/"+attemptConfirmed && strings.Contains(e.Text, "恢复核对"):
+			resumed++
+		case e.To == "merge/"+attemptConfirmed:
+			confirmed++
+		case e.To == "checks/"+attemptPaused:
+			paused++
+		case e.To == "checks/"+attemptFailed:
+			failed++
+		}
+	}
+	if resumed != 1 || confirmed != 1 || paused != 0 || failed != 0 {
+		t.Fatalf("the audit records the verified resume and the post-merge confirmation, inventing no pause or pass: resumed=%d confirmed=%d paused=%d failed=%d", resumed, confirmed, paused, failed)
 	}
 	got, err := f.Get(ctx, "opaque")
 	if err != nil || !got.Closed {
@@ -142,22 +198,109 @@ func TestResumeExternalMergeClosedOnlyStaysNeedsInput(t *testing.T) {
 // exactPRHost splits the branch lookup from the exact-number read: the
 // branch lookup can report a merged PR while the bound original PR reads
 // back as something else entirely — the conflict the verification must
-// surface instead of trusting the branch.
+// surface instead of trusting the branch. The counters record which read
+// drove the decision.
 type exactPRHost struct {
 	*fixture
-	lookup p.PR
-	read   p.PR
+	lookup  p.PR
+	read    p.PR
+	lookups int
+	reads   int
 }
 
 func (h *exactPRHost) Lookup(context.Context, string, string) (p.PR, error) {
+	h.lookups++
 	return h.lookup, nil
 }
 
 func (h *exactPRHost) ReadPR(_ context.Context, _ string, id string) (p.PR, error) {
+	h.reads++
 	if h.read.ID != "" && h.read.ID == id {
 		return h.read, nil
 	}
 	return p.PR{}, nil
+}
+
+// A retargeted bound PR reads as absent from the generic branch lookup —
+// the hosted lookup filters by the project target branch and would
+// silently dispatch an ordinary claim over an already-delivered issue.
+// The bound exact-number read drives the recovery on its own: the
+// verified external delivery closes the issue with no merge and no close
+// duplication.
+func TestResumeRetargetedPRVerifiedWithoutLookupMatch(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	ctx := t.Context()
+	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{}, "pr")
+	merge, tip := squashAdvanced(t, pr, seed.head)
+	f.base = tip
+	h := &exactPRHost{fixture: f,
+		lookup: p.PR{}, // the lookup's base-branch filter hides the retargeted PR
+		read:   p.PR{ID: "pr", Branch: "clickvibe/opaque", Head: seed.head, Base: seed.base, MergeCommit: merge, BaseBranch: "main", Merged: true}}
+	s.hosts[pr.Name] = h
+	job, err := s.Claim(ctx)
+	if err != nil || job.Claim != "" {
+		t.Fatalf("the bound exact read must decide without a lookup match: %+v %v", job, err)
+	}
+	if h.reads == 0 {
+		t.Fatal("the exact-number read must run before the generic lookup decides")
+	}
+	if f.merges != 0 || f.closes != 1 {
+		t.Fatalf("exactly one close, zero merges: %+v", f)
+	}
+	if d := readDecisionOr(t, ctx, pr, "opaque"); d.Hold != "closed" {
+		t.Fatalf("the retargeted PR's verified delivery closed the issue: %+v", d)
+	}
+}
+
+// An open replacement PR on the branch can stand first in the generic
+// lookup's answer and hide the merged original: the ordinary claim would
+// run a fresh Team over an already-delivered issue. The bound exact read
+// sees the merged original and completes the delivery.
+func TestResumeOpenReplacementHidesMergedOriginal(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	ctx := t.Context()
+	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{}, "pr")
+	merge, tip := squashAdvanced(t, pr, seed.head)
+	f.base = tip
+	h := &exactPRHost{fixture: f,
+		lookup: p.PR{ID: "r2", Branch: "clickvibe/opaque", Head: "someone-else", Base: seed.base}, // the open replacement, first in the lookup
+		read:   p.PR{ID: "pr", Branch: "clickvibe/opaque", Head: seed.head, Base: seed.base, MergeCommit: merge, BaseBranch: "main", Merged: true}}
+	s.hosts[pr.Name] = h
+	job, err := s.Claim(ctx)
+	if err != nil || job.Claim != "" {
+		t.Fatalf("the merged original behind an open replacement must complete, not dispatch: %+v %v", job, err)
+	}
+	if f.merges != 0 || f.closes != 1 {
+		t.Fatalf("exactly one close, zero merges: %+v", f)
+	}
+	if d := readDecisionOr(t, ctx, pr, "opaque"); d.Hold != "closed" {
+		t.Fatalf("the merged original closed the issue: %+v", d)
+	}
+}
+
+// A bound PR that still stands open — nothing delivered externally —
+// keeps the ordinary claim: the resumed round dispatches exactly as it
+// would have before the verification existed.
+func TestResumeOpenBoundPRClaimsOrdinarily(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	ctx := t.Context()
+	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{}, "pr")
+	open := p.PR{ID: "pr", Branch: "clickvibe/opaque", Head: seed.head, Base: seed.base}
+	h := &exactPRHost{fixture: f, lookup: open, read: open}
+	s.hosts[pr.Name] = h
+	job, err := s.Claim(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Claim == "" {
+		t.Fatalf("an open bound PR must keep the ordinary claim: %+v", job)
+	}
+	if f.closes != 0 {
+		t.Fatalf("an open PR never closes the issue: %+v", f)
+	}
 }
 
 // The branch lookup's merged verdict never hides a replaced PR: when the
@@ -390,25 +533,74 @@ func (a *resumeAudit) add(to, candidate, outcome, effect string) {
 	}
 }
 
-// A record paused before the handoff carried a PR reference binds through
-// the issue's own audited publish history — the confirmed publish of the
-// reviewed candidate, the hosted-CI failure of that same candidate and the
-// pause after it — and completes exactly like the retained-receipt path.
-func TestResumeLegacyPauseBindsThroughAuditedPublishHistory(t *testing.T) {
+// A production-shaped legacy record — the actual hosted-CI verdict chain
+// run to its repair cap: the real publish confirmations, the real
+// failure audits, the retained diagnosis, and no pause event at all —
+// binds through that history alone once only the new handoff receipt is
+// removed, and completes the externally merged delivery exactly like the
+// retained-receipt path.
+func TestResumeLegacyPauseBindsThroughProductionCIHistory(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
-	a := &resumeAudit{s: s, pr: pr, id: "opaque", base: time.Now().Add(-time.Hour)}
-	// The audited round: publish confirmed for the reviewed candidate,
-	// then the hosted-CI failure of that candidate, then the pause.
-	a.add("publish/"+attemptConfirmed, seed.head, attemptConfirmed, publishConfirmedMark+"77（head "+seed.head+"）")
-	a.add("checks/"+attemptFailed, seed.head, attemptFailed, "托管 CI 失败：ci flaky")
-	a.add("checks/"+attemptPaused, "", attemptPaused, "托管 CI 连续修复已达上限")
-	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{}, "")
-	after := advancedTip(t, pr)
-	f.base = after
-	f.pr = p.PR{ID: "77", Branch: "clickvibe/opaque", Head: seed.head, Base: seed.base,
-		MergeCommit: after, BaseBranch: "main", Merged: true}
+	dg := &diagnosing{gated: &gated{fixture: f, state: "failed"}, diag: ciDiagFor(seed.head)}
+	s.hosts[pr.Name] = dg
+	j, r := ready(t, s)
+	if err := s.Finish(ctx, j.Claim, r); err != nil {
+		t.Fatal(err)
+	}
+	branch := ""
+	var last p.Result
+	for n := 2; n <= 3; n++ {
+		jj, rr := fixRound(t, s, n)
+		if n == 3 {
+			dg.diag = ciDiagFor(rr.Head)
+			branch = jj.Branch
+			last = rr
+		}
+		if err := s.Finish(ctx, jj.Claim, rr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := readDecisionOr(t, ctx, pr, "opaque")
+	if d.Hold != "paused" || d.Handoff == nil || d.Handoff.CI == nil || d.Handoff.CI.Head != last.Head {
+		t.Fatalf("the repair cap pauses with the retained diagnosis: %+v", d)
+	}
+	// The production shape: the audited publish and failure records of the
+	// final candidate exist, and the cap wrote no pause event at all.
+	es, err := s.LogsQuery(ctx, p.LogQuery{Project: pr.Name, Issue: "opaque", Kind: deliveryKind})
+	if err != nil {
+		t.Fatal(err)
+	}
+	published, failed, paused := 0, 0, 0
+	for _, e := range es {
+		switch {
+		case e.To == "publish/"+attemptConfirmed && e.Candidate == last.Head:
+			published++
+		case e.To == "checks/"+attemptFailed && e.Candidate == last.Head:
+			failed++
+		case e.To == "checks/"+attemptPaused:
+			paused++
+		}
+	}
+	if published != 1 || failed < 1 || paused != 0 {
+		t.Fatalf("the production history has the publish and failure of the candidate and no pause audit: published=%d failed=%d paused=%d", published, failed, paused)
+	}
+	// Simulate a record paused before the receipt existed: remove only the
+	// new handoff PR reference.
+	d.Handoff.PR = ""
+	if err := d.save(ctx, pr, "opaque"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: "opaque", Action: "resume", Text: "继续"}); err != nil {
+		t.Fatal(err)
+	}
+	// The external squash merge of the exact reviewed candidate landed and
+	// the target advanced afterwards.
+	merge, tip := squashAdvanced(t, pr, last.Head)
+	f.base = tip
+	f.pr = p.PR{ID: "pr", Branch: branch, Head: last.Head, Base: seed.base,
+		MergeCommit: merge, BaseBranch: "main", Merged: true}
 	job, err := s.Claim(ctx)
 	if err != nil || job.Claim != "" {
 		t.Fatalf("the bound historical PR completes the delivery: %+v %v", job, err)
@@ -416,8 +608,12 @@ func TestResumeLegacyPauseBindsThroughAuditedPublishHistory(t *testing.T) {
 	if f.merges != 0 || f.closes != 1 {
 		t.Fatalf("exactly one close, zero merges: %+v", f)
 	}
-	if d := readDecisionOr(t, ctx, pr, "opaque"); d.Hold != "closed" {
-		t.Fatalf("the legacy record completed: %+v", d)
+	d = readDecisionOr(t, ctx, pr, "opaque")
+	if d.Hold != "closed" || d.Delivery == nil || d.Delivery.PR.ID != "pr" || d.Delivery.PR.Head != last.Head {
+		t.Fatalf("the legacy record completed over the exact bound PR: %+v", d)
+	}
+	if d.Handoff == nil || d.Handoff.CI == nil || d.Handoff.CI.Head != last.Head || len(d.Handoff.CI.Failed) != 1 {
+		t.Fatalf("the original CI diagnosis stays traceable: %+v", d.Handoff)
 	}
 }
 
@@ -446,6 +642,35 @@ func TestResumeLegacyPauseWithoutCITransitionRefuses(t *testing.T) {
 	d := readDecisionOr(t, ctx, pr, "opaque")
 	if d.Hold != "needs_input" || !strings.Contains(d.Detail, "no hosted-CI failure") {
 		t.Fatalf("the missing transition is named: %+v", d)
+	}
+}
+
+// A retained CI diagnosis that names a different candidate than the
+// reviewed one is an ambiguity the binding never resolves by guessing:
+// the issue parks with the concrete conflict.
+func TestResumeLegacyPauseAmbiguousDiagnosisRefuses(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	ctx := t.Context()
+	a := &resumeAudit{s: s, pr: pr, id: "opaque", base: time.Now().Add(-time.Hour)}
+	a.add("publish/"+attemptConfirmed, seed.head, attemptConfirmed, publishConfirmedMark+"77（head "+seed.head+"）")
+	a.add("checks/"+attemptFailed, seed.head, attemptFailed, "托管 CI 失败：ci flaky")
+	d := decision{Handoff: &p.Handoff{CI: &p.CIDiagnosis{Head: "another-candidate", Failed: []p.CIFailure{{Job: "ci"}}}}}
+	pauseForCILimit(t, ctx, s, pr, "opaque", &d, "")
+	merge, tip := squashAdvanced(t, pr, seed.head)
+	f.base = tip
+	f.pr = p.PR{ID: "77", Branch: "clickvibe/opaque", Head: seed.head, Base: seed.base,
+		MergeCommit: merge, BaseBranch: "main", Merged: true}
+	job, err := s.Claim(ctx)
+	if err != nil || job.Claim != "" {
+		t.Fatalf("no job on an ambiguous diagnosis: %+v %v", job, err)
+	}
+	if f.closes != 0 {
+		t.Fatalf("an ambiguous diagnosis never closes the issue: %+v", f)
+	}
+	d2 := readDecisionOr(t, ctx, pr, "opaque")
+	if d2.Hold != "needs_input" || !strings.Contains(d2.Detail, "not the reviewed") {
+		t.Fatalf("the ambiguity is named: %+v", d2)
 	}
 }
 
@@ -586,8 +811,10 @@ func TestResumeExternalMergeTransientReadWaitsNotCloses(t *testing.T) {
 		t.Fatalf("a lost verification read never issues the close: %+v", f)
 	}
 	d := readDecisionOr(t, ctx, pr, "opaque")
-	if d.Wait == nil || d.Hold == "closed" {
-		t.Fatalf("the lost read waits out the backoff instead of deciding: hold=%q wait=%+v", d.Hold, d.Wait)
+	// Stage and cause survive the claim failure: the persisted wait names
+	// the interrupted step (claim) and keeps the bounded redacted cause.
+	if d.Wait == nil || d.Wait.Kind != "claim" || !strings.Contains(d.Wait.Reason, "503") || d.Hold == "closed" {
+		t.Fatalf("the lost read waits out the backoff with its stage and cause instead of deciding: hold=%q wait=%+v", d.Hold, d.Wait)
 	}
 	// The due pass verifies and completes.
 	advanceClock(t, s, waitBackoff(1, "claim")+time.Minute)
