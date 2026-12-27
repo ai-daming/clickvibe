@@ -28,9 +28,13 @@ import (
 //
 // A declared gap resolves when the same normalized target is later read
 // successfully — an identical retry, or a provable same-fact verification
-// (a successful cv_search whose matched "path:line:content" lines actually
-// reach the failed cv_read's requested location: same path and a line at
-// or after the read's start). Successes never clear a different, unresolved
+// (a cv_search the model itself declared for the same operation, whose
+// matched "path:line:content" lines actually reach the failed cv_read's
+// requested location: same path and a line at or after the read's start).
+// Sharing a path or a late line is not proof: a search nobody declared as
+// creation or draft evidence says nothing about the fact the declared read
+// sought, so only a search declared for an operation the gap was declared
+// for counts, and the model stays accountable for its semantic relevance. Successes never clear a different, unresolved
 // target, and a success that predates the failure does not resolve it.
 // Repeated failed declarations of one target accumulate their operations:
 // a later retry without the marker, with a malformed marker, or with a
@@ -52,7 +56,7 @@ type roundGuard struct {
 	required      []string
 	failures      map[string]*gapRecord
 	verified      map[string]int
-	verifiedLines map[string]map[int]int
+	verifiedLines map[string]map[int]*lineProof
 }
 
 // readTarget is the structured target identity of one read tool call. For
@@ -80,7 +84,7 @@ type gapRecord struct {
 }
 
 func newRoundGuard(rec recoveredContext) *roundGuard {
-	g := &roundGuard{failures: map[string]*gapRecord{}, verified: map[string]int{}, verifiedLines: map[string]map[int]int{}}
+	g := &roundGuard{failures: map[string]*gapRecord{}, verified: map[string]int{}, verifiedLines: map[string]map[int]*lineProof{}}
 	for _, b := range rec.Blocking {
 		g.required = append(g.required, boundedNote(b))
 	}
@@ -149,10 +153,13 @@ func targetKey(tool string, t readTarget) string {
 // The declared target of a cv_search, cv_files or cv_material is the read
 // itself, so only a successful identical retry resolves it; no substitute
 // query, filter or unrelated success is treated as proof. A cv_read gap is
-// additionally resolved by proof that reaches the particular requested
-// location: matched output lines of the same path at or after the read's
-// normalized start. A match before the start is a false positive — the
-// failed read asked for different lines.
+// additionally resolved by declared same-fact proof that reaches the
+// particular requested location: a cv_search declared for one of this
+// gap's operations whose output contains matched lines of the same path at
+// or after the read's normalized start. A match before the start is a
+// false positive — the failed read asked for different lines — and an
+// undeclared or differently-declared search merely shares the path, so it
+// proves nothing about this gap.
 func (f *gapRecord) resolved(g *roundGuard) bool {
 	if g.verified[targetKey(f.tool, f.target)] > f.seq {
 		return true
@@ -161,12 +168,31 @@ func (f *gapRecord) resolved(g *roundGuard) bool {
 		return false
 	}
 	start := normalizedReadStart(f.target.Start)
-	for line, seq := range g.verifiedLines[f.target.Path] {
-		if line >= start && seq > f.seq {
+	for line, p := range g.verifiedLines[f.target.Path] {
+		if line >= start && p.seq > f.seq && sharesOps(p.ops, f.ops) {
 			return true
 		}
 	}
 	return false
+}
+
+// sharesOps reports whether the two declared-operation sets overlap. An
+// empty set (an undeclared read) overlaps nothing.
+func sharesOps(a, b map[string]bool) bool {
+	for k := range a {
+		if b[k] {
+			return true
+		}
+	}
+	return false
+}
+
+// lineProof records one matched search line the model actually saw: when
+// it was observed and which operations the search was declared for. Only
+// proof declared for a gap's operation can resolve that gap.
+type lineProof struct {
+	seq int
+	ops map[string]bool
 }
 
 // searchLines extracts the path and line number of each matched line a
@@ -273,20 +299,34 @@ func (g *roundGuard) observeTools(h modeltools.Handler, secrets []string) modelt
 				delete(g.failures, key)
 				g.verified[key] = seq
 				if name == "cv_search" {
-					// Matched path:line pairs are real content the model saw;
-					// they can prove a failed cv_read's requested location.
+					// Matched path:line pairs are real content the model saw; a
+					// search declared for a gap's operation is same-fact proof for
+					// that gap's read — the model asserts semantic relevance by the
+					// declaration, the guard verifies target, location and overlap.
+					declared := map[string]bool{}
+					for _, o := range ops {
+						declared[o] = true
+					}
 					for _, h := range searchLines(toolResultText(res)) {
 						if g.verifiedLines[h.path] == nil {
-							g.verifiedLines[h.path] = map[int]int{}
+							g.verifiedLines[h.path] = map[int]*lineProof{}
 						}
-						g.verifiedLines[h.path][h.line] = seq
-						// Resolve eagerly: a proven read gap is deleted now, so
-						// a later failed read of the same target — exploratory
-						// or declared — cannot refresh the satisfied record's
-						// failure sequence and silently invalidate the proof.
+						g.verifiedLines[h.path][h.line] = &lineProof{seq: seq, ops: declared}
+						// Resolve eagerly, per operation: the proven declared
+						// operations leave the gap, so a later failed read of the
+						// same target — exploratory or declared — cannot refresh the
+						// satisfied record's failure sequence and silently
+						// invalidate the proof. Operations the search did not
+						// declare stay blocked.
 						for k, f := range g.failures {
-							if f.tool == "cv_read" && f.target.Path == h.path &&
-								normalizedReadStart(f.target.Start) <= h.line {
+							if f.tool != "cv_read" || f.target.Path != h.path ||
+								normalizedReadStart(f.target.Start) > h.line {
+								continue
+							}
+							for _, o := range ops {
+								delete(f.ops, o)
+							}
+							if len(f.ops) == 0 {
 								delete(g.failures, k)
 							}
 						}

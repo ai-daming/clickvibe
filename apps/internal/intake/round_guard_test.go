@@ -117,10 +117,11 @@ func TestRoundGuardRetryResolvesDeclaredGap(t *testing.T) {
 	}
 }
 
-// Alternative proof: a successful cv_search that actually returned matched
-// lines from the same path resolves a declared cv_read gap. Unrelated
-// successes — a different path, a path-less search result, or a success
-// recorded before the failure — resolve nothing.
+// Alternative proof: a cv_search declared for the same operation that
+// actually returned matched lines from the same path resolves a declared
+// cv_read gap. Unrelated successes — a different path, a path-less search
+// result, an undeclared search, a search declared only for another
+// operation, or a success recorded before the failure — resolve nothing.
 func TestRoundGuardAlternativeProofVersusUnrelatedSuccess(t *testing.T) {
 	g := newRoundGuard(recoveredContext{})
 	var seen []string
@@ -137,10 +138,22 @@ func TestRoundGuardAlternativeProofVersusUnrelatedSuccess(t *testing.T) {
 	if !g.blocking("create") {
 		t.Fatal("a search without the failed path must not resolve the gap")
 	}
-	// Real matched content from a.go is provable same-fact verification.
-	guardObserve(t, g, "cv_search", `{"query":"a"}`, modeltools.Reply("a.go:12:hit\n", nil), &seen)
+	// An undeclared search that shares only the path and a late line is not
+	// proof: nobody asserted it addresses the fact the declared read sought.
+	guardObserve(t, g, "cv_search", `{"query":"unrelated"}`, modeltools.Reply("a.go:40:hit\n", nil), &seen)
+	if !g.blocking("create") {
+		t.Fatal("an undeclared same-path search hit must not resolve the gap")
+	}
+	// A search declared for another operation only is scoped away.
+	guardObserve(t, g, "cv_search", `{"query":"unrelated2","operations":["draft"]}`, modeltools.Reply("a.go:41:hit\n", nil), &seen)
+	if !g.blocking("create") {
+		t.Fatal("a draft-declared search must not resolve a create-only gap")
+	}
+	// Real proof: a search declared for the same operation whose matched
+	// content from a.go reaches the model.
+	guardObserve(t, g, "cv_search", `{"query":"a","operations":["create"]}`, modeltools.Reply("a.go:12:hit\n", nil), &seen)
 	if g.blocking("create") {
-		t.Fatal("searched matched lines from the same path must resolve the declared read gap")
+		t.Fatal("declared same-fact search lines from the same path must resolve the declared read gap")
 	}
 
 	// Search gaps resolve only through an identical successful retry.
@@ -251,30 +264,62 @@ func TestRoundGuardReadStartIsPartOfTarget(t *testing.T) {
 	}
 }
 
-// Search substitution proof must reach the particular requested location:
-// a matched line before the read's start is a false positive and leaves
-// the gap unresolved; a matched line at or after the start resolves it.
+// Search substitution proof must reach the particular requested location
+// AND be declared for the same operation: a matched line before the read's
+// start is a false positive, an undeclared hit shares nothing, and a
+// matched line at or after the start from a same-operation search
+// resolves it — scoped to the operations it declared.
 func TestRoundGuardSearchProofReachesRequestedLines(t *testing.T) {
 	g := newRoundGuard(recoveredContext{})
 	var seen []string
 	guardObserve(t, g, "cv_read", `{"path":"a.go","start":300,"operations":["create"]}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
 	// False positive: real matched content of a.go, but at line 12 — not
 	// the lines the failed read asked for.
-	guardObserve(t, g, "cv_search", `{"query":"x"}`, modeltools.Reply("a.go:12:hit\n", nil), &seen)
+	guardObserve(t, g, "cv_search", `{"query":"x","operations":["create"]}`, modeltools.Reply("a.go:12:hit\n", nil), &seen)
 	if !g.blocking("create") {
 		t.Fatal("a matched line before the read's start must not resolve the gap")
 	}
-	// Real proof: a matched line inside the requested range.
-	guardObserve(t, g, "cv_search", `{"query":"y"}`, modeltools.Reply("a.go:312:hit\n", nil), &seen)
+	// Real proof: a declared same-operation matched line inside the range.
+	guardObserve(t, g, "cv_search", `{"query":"y","operations":["create"]}`, modeltools.Reply("a.go:312:hit\n", nil), &seen)
 	if g.blocking("create") {
-		t.Fatal("a matched line at or after the read's start must resolve the gap")
+		t.Fatal("a declared matched line at or after the read's start must resolve the gap")
 	}
-	// Same proof for a full-file read (absent start): any matched line works.
+	// Same proof for a full-file read (absent start): any matched line of a
+	// same-operation declared search works.
 	f := newRoundGuard(recoveredContext{})
 	guardObserve(t, f, "cv_read", `{"path":"c.go","operations":["draft"]}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
-	guardObserve(t, f, "cv_search", `{"query":"z"}`, modeltools.Reply("c.go:7:hit\n", nil), &seen)
+	guardObserve(t, f, "cv_search", `{"query":"z","operations":["draft"]}`, modeltools.Reply("c.go:7:hit\n", nil), &seen)
 	if f.blocking("draft") {
-		t.Fatal("a matched line anywhere proves coverage for a full-file read")
+		t.Fatal("a declared matched line anywhere proves coverage for a full-file read")
+	}
+}
+
+// Search proof is scoped per operation: a search declared for only one of
+// a gap's accumulated operations resolves the gap for that operation and
+// leaves the other operation blocked; a later exploratory failure of the
+// same target cannot reopen the resolved operation.
+func TestRoundGuardSearchProofScopedPerOperation(t *testing.T) {
+	g := newRoundGuard(recoveredContext{})
+	var seen []string
+	guardObserve(t, g, "cv_read", `{"path":"a.go","start":30,"operations":["draft","create"]}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
+	if !g.blocking("draft") || !g.blocking("create") {
+		t.Fatal("accumulated gap must block both operations")
+	}
+	guardObserve(t, g, "cv_search", `{"query":"q","operations":["create"]}`, modeltools.Reply("a.go:35:hit\n", nil), &seen)
+	if g.blocking("create") {
+		t.Fatal("create-declared proof must resolve the create side")
+	}
+	if !g.blocking("draft") {
+		t.Fatal("draft side must stay blocked: the proof was not declared for draft")
+	}
+	// A later exploratory failure of the same target must not reopen the
+	// resolved create side.
+	guardObserve(t, g, "cv_read", `{"path":"a.go","start":30}`, modeltools.Reply("", context.DeadlineExceeded), &seen)
+	if g.blocking("create") {
+		t.Fatal("a later exploratory failure must not reopen the resolved create side")
+	}
+	if !g.blocking("draft") {
+		t.Fatal("the failed retry must not clear the still-open draft side")
 	}
 }
 
@@ -427,7 +472,7 @@ func TestCreateEntryLaterExploratoryFailureDoesNotReopenResolvedGap(t *testing.T
 	script := issueTestToolScript(t, []issueTestTool{
 		{name: "cv_prepare_issue", args: `{}`},
 		{name: "cv_read", args: `{"path":"code/auth.go","start":30,"operations":["create"]}`},
-		{name: "cv_search", args: `{"query":"auth line"}`},
+		{name: "cv_search", args: `{"query":"auth line","operations":["create"]}`},
 		{name: "cv_read", args: `{"path":"code/auth.go","start":30}`},
 		{name: "cv_create_issue", args: issueTestDraftJSON},
 	}, "已提交，工单已创建。")
@@ -445,9 +490,39 @@ func TestCreateEntryLaterExploratoryFailureDoesNotReopenResolvedGap(t *testing.T
 	}
 }
 
-// Relevant alternate proof — a search that actually returns matched lines
-// from the declared path at or beyond the requested start — lets the
-// corresponding create entry through with exactly one write.
+// The remaining false positive: a failed declared cv_read(path, start=30)
+// followed by an undeclared cv_search that hits unrelated content of the
+// same file at a line >= 30 must not delete the gap. A search that merely
+// shares the path and a late line was never declared as evidence for the
+// creation, so it proves nothing about the fact the declared read sought.
+func TestCreateEntryUndeclaredSearchHitCannotResolveGap(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	backend.setSource(map[string]string{"code/auth.go": strings.Repeat("filler\n", 45) + "todo comment\n"})
+	backend.setFailSourcePath("code/auth.go")
+	script := issueTestToolScript(t, []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_read", args: `{"path":"code/auth.go","start":30,"operations":["create"]}`},
+		{name: "cv_search", args: `{"query":"todo"}`},
+		{name: "cv_create_issue", args: issueTestDraftJSON},
+	}, "已创建工单 fake-1。")
+	h := issueTestHandler(t, srv, script)
+	q := dialog.Request{
+		Scope: "scope-guard-undeclared", Project: "demo", NextVersion: 1, Start: true,
+		Messages: []dialog.Message{{ID: "m-guard-undeclared", Role: "user", Text: "开始开发"}},
+	}
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if !strings.Contains(resp.Question, "未创建工单") || !strings.Contains(resp.Question, "code/auth.go") {
+		t.Fatalf("an undeclared search hit at a late line of the same file must not resolve the declared gap: %+v", resp)
+	}
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("unresolved declared gap must not write an issue: %+v", creates)
+	}
+}
+
+// Relevant alternate proof — a search the model itself declared for the
+// same operation, returning matched lines from the declared path at or
+// beyond the requested start — lets the corresponding create entry through
+// with exactly one write.
 func TestCreateEntryRelevantAlternativeProofAllowsWrite(t *testing.T) {
 	backend, srv := newIssueTestBackend(t, "demo")
 	backend.setSource(map[string]string{"code/auth.go": "placeholder\n" + strings.Repeat("auth line\n", 39), "docs/note.md": "note"})
@@ -455,7 +530,7 @@ func TestCreateEntryRelevantAlternativeProofAllowsWrite(t *testing.T) {
 	script := issueTestToolScript(t, []issueTestTool{
 		{name: "cv_prepare_issue", args: `{}`},
 		{name: "cv_read", args: `{"path":"code/auth.go","start":30,"operations":["create"]}`},
-		{name: "cv_search", args: `{"query":"auth line"}`},
+		{name: "cv_search", args: `{"query":"auth line","operations":["create"]}`},
 		{name: "cv_create_issue", args: issueTestDraftJSON},
 	}, "已提交，工单已创建。")
 	h := issueTestHandler(t, srv, script)
@@ -482,7 +557,7 @@ func TestDraftEntryProceedsWhenDeclaredGapResolvedByAlternative(t *testing.T) {
 	script := issueTestToolScript(t, []issueTestTool{
 		{name: "cv_prepare_issue", args: `{}`},
 		{name: "cv_read", args: `{"path":"docs/note.md","operations":["draft"]}`},
-		{name: "cv_search", args: `{"query":"note"}`},
+		{name: "cv_search", args: `{"query":"note","operations":["draft"]}`},
 		{name: "cv_draft", args: issueTestDraftJSON},
 	}, "草稿已生成，等待确认。")
 	h := issueTestHandler(t, srv, script)
