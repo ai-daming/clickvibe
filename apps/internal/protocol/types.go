@@ -352,13 +352,20 @@ type Job struct {
 // Handoff carries one finished delivery round's facts to the next claim.
 // It is context for independent judgment, never an authorization.
 type Handoff struct {
-	Reason   string `json:"reason,omitempty"`   // why the round returned to the Lead
-	Digest   string `json:"digest,omitempty"`   // issue version the round was reviewed against
-	Title    string `json:"title,omitempty"`    // issue title of that version
-	Body     string `json:"body,omitempty"`     // issue body of that version
-	Head     string `json:"head,omitempty"`     // delivered candidate
-	Base     string `json:"base,omitempty"`     // target baseline it was built on
+	Reason string `json:"reason,omitempty"` // why the round returned to the Lead
+	Digest string `json:"digest,omitempty"` // issue version the round was reviewed against
+	Title  string `json:"title,omitempty"`  // issue title of that version
+	Body   string `json:"body,omitempty"`   // issue body of that version
+	Head   string `json:"head,omitempty"`   // delivered candidate
+	Base   string `json:"base,omitempty"`   // target baseline it was built on
+	// PR is the hosted pull-request reference the round published — the
+	// retained receipt of the original PR. A resume that finds the prior
+	// PR already merged reads back this exact number, so a later PR opened
+	// or moved onto the same branch can never stand in for the reviewed
+	// round (#992). Legacy handoffs recorded before the field existed read
+	// as empty and bind through the issue's audited publish history only.
 	Merged   bool   `json:"merged,omitempty"`   // whether that candidate was already merged
+	PR       string `json:"pr,omitempty"`       // hosted PR reference the round published
 	Decision string `json:"decision,omitempty"` // independent review decision
 	Message  string `json:"message,omitempty"`  // reviewer conclusion
 	Evidence string `json:"evidence,omitempty"` // verified facts of the round

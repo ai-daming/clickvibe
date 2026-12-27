@@ -1,15 +1,21 @@
 package server
 
-// #992: the actual resume/claim entry verifies an externally merged prior
-// PR against the recorded round before anything holds. Complete verifiable
-// evidence closes the issue through the existing post-merge chain; closed-
-// only, a different head or branch, a changed requirement, missing
-// evidence and partial deliveries all keep the issue open with the
-// concrete missing fact; a lost close receipt reconciles by reading and
-// never closes twice; the original CI failure stays traceable.
+// #992: the actual resume/claim entry binds the paused round to its exact
+// original PR — through the retained handoff receipt or, for records
+// paused before that field existed, the issue's own audited publish
+// history and its actual hosted-CI pause transition — reads that exact PR
+// back by number, and completes the delivery only over the platform's own
+// recorded merge-result commit sitting in the current target history.
+// Closed-only PRs, a different head, a foreign target branch or merge
+// result, a changed requirement, missing evidence and partial deliveries
+// all keep the issue open with the concrete missing fact; a lost
+// verification or close receipt reconciles by reading and never closes
+// twice — including across a fresh Server restart; the original CI
+// failure stays traceable.
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -20,8 +26,9 @@ import (
 // pauseForCILimit saves the record a CI-fix cap leaves behind: the handoff
 // material and review history stay, the delivery and queue records are
 // gone, and the issue holds for the human. The hosted PR has already been
-// merged externally into the target.
-func pauseForCILimit(t *testing.T, ctx context.Context, s *Server, pr p.Project, issueID string, d *decision) {
+// merged externally into the target. receipt is the retained handoff PR
+// reference: "" reproduces a record paused before that field existed.
+func pauseForCILimit(t *testing.T, ctx context.Context, s *Server, pr p.Project, issueID string, d *decision, receipt string) {
 	t.Helper()
 	if d.Handoff == nil {
 		d.Handoff = &p.Handoff{}
@@ -32,6 +39,7 @@ func pauseForCILimit(t *testing.T, ctx context.Context, s *Server, pr p.Project,
 	d.Handoff.Digest = digest(p.Issue{ID: issueID, Title: "work", Body: "goal"})
 	d.Handoff.Summary = "done"
 	d.Handoff.Evidence = "reviewed facts"
+	d.Handoff.PR = receipt
 	if d.Handoff.Title == "" {
 		d.Handoff.Title, d.Handoff.Body = "work", "goal"
 	}
@@ -52,8 +60,19 @@ func pauseForCILimit(t *testing.T, ctx context.Context, s *Server, pr p.Project,
 	}
 }
 
-func externallyMergedPR() p.PR {
-	return p.PR{ID: "pr", Branch: "clickvibe/opaque", Head: seed.head, Base: seed.base, Merged: true}
+// externallyMergedPR builds the platform's record of the externally
+// merged PR: merge is the merge-result commit the platform itself
+// recorded, sitting in the target tip's history.
+func externallyMergedPR(merge string) p.PR {
+	return p.PR{ID: "pr", Branch: "clickvibe/opaque", Head: seed.head, Base: seed.base,
+		MergeCommit: merge, BaseBranch: "main", Merged: true}
+}
+
+// The target tip after the external merge advanced it: a commit distinct
+// from the reviewed head, holding it in its history.
+func advancedTip(t *testing.T, pr p.Project) string {
+	t.Helper()
+	return gitTest(t, pr.Path, "commit-tree", "HEAD^{tree}", "-p", seed.head, "-m", "forward")
 }
 
 // A paused round whose prior PR the platform already merged into the
@@ -65,11 +84,11 @@ func TestResumeCompletesExternallyMergedDelivery(t *testing.T) {
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	d := decision{Handoff: &p.Handoff{CI: &p.CIDiagnosis{Head: seed.head, Failed: []p.CIFailure{{Job: "ci", Cause: "flaky"}}}}}
-	pauseForCILimit(t, ctx, s, pr, "opaque", &d)
+	pauseForCILimit(t, ctx, s, pr, "opaque", &d, "pr")
 	// The external merge landed and the target moved forward afterwards.
-	after := gitTest(t, pr.Path, "commit-tree", "HEAD^{tree}", "-p", seed.head, "-m", "forward")
-	f.pr = externallyMergedPR()
+	after := advancedTip(t, pr)
 	f.base = after
+	f.pr = externallyMergedPR(after)
 	job, err := s.Claim(ctx)
 	if err != nil || job.Claim != "" {
 		t.Fatalf("the verified external delivery must not hand out a job: %+v %v", job, err)
@@ -105,7 +124,7 @@ func TestResumeExternalMergeClosedOnlyStaysNeedsInput(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
-	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{})
+	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{}, "pr")
 	f.pr = p.PR{ID: "pr", Branch: "clickvibe/opaque", Head: seed.head, Base: seed.base, Closed: true}
 	job, err := s.Claim(ctx)
 	if err != nil || job.Claim != "" {
@@ -120,15 +139,88 @@ func TestResumeExternalMergeClosedOnlyStaysNeedsInput(t *testing.T) {
 	}
 }
 
+// exactPRHost splits the branch lookup from the exact-number read: the
+// branch lookup can report a merged PR while the bound original PR reads
+// back as something else entirely — the conflict the verification must
+// surface instead of trusting the branch.
+type exactPRHost struct {
+	*fixture
+	lookup p.PR
+	read   p.PR
+}
+
+func (h *exactPRHost) Lookup(context.Context, string, string) (p.PR, error) {
+	return h.lookup, nil
+}
+
+func (h *exactPRHost) ReadPR(_ context.Context, _ string, id string) (p.PR, error) {
+	if h.read.ID != "" && h.read.ID == id {
+		return h.read, nil
+	}
+	return p.PR{}, nil
+}
+
+// The branch lookup's merged verdict never hides a replaced PR: when the
+// bound original PR still reads back open, the issue parks with the
+// concrete conflict instead of trusting the branch's merged record.
+func TestResumeExternalMergeReplacementPRRefuses(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	ctx := t.Context()
+	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{}, "pr")
+	after := advancedTip(t, pr)
+	f.base = after
+	s.hosts[pr.Name] = &exactPRHost{fixture: f,
+		lookup: externallyMergedPR(after),
+		read:   p.PR{ID: "pr", Branch: "clickvibe/opaque", Head: seed.head, Base: seed.base}}
+	job, err := s.Claim(ctx)
+	if err != nil || job.Claim != "" {
+		t.Fatalf("no job on a replaced PR: %+v %v", job, err)
+	}
+	if f.closes != 0 {
+		t.Fatalf("a replacement PR never closes the issue: %+v", f)
+	}
+	d := readDecisionOr(t, ctx, pr, "opaque")
+	if d.Hold != "needs_input" || !strings.Contains(d.Detail, "still open") {
+		t.Fatalf("the replacement conflict is named: %+v", d)
+	}
+}
+
+// The bound PR no longer reads back as this issue's PR: it parks with the
+// concrete fact instead of assuming a delivery.
+func TestResumeExternalMergeUnreadablePRRefuses(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	ctx := t.Context()
+	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{}, "pr")
+	after := advancedTip(t, pr)
+	f.base = after
+	s.hosts[pr.Name] = &exactPRHost{fixture: f, lookup: externallyMergedPR(after)}
+	job, err := s.Claim(ctx)
+	if err != nil || job.Claim != "" {
+		t.Fatalf("no job on an unreadable PR: %+v %v", job, err)
+	}
+	if f.closes != 0 {
+		t.Fatalf("an unreadable PR never closes the issue: %+v", f)
+	}
+	d := readDecisionOr(t, ctx, pr, "opaque")
+	if d.Hold != "needs_input" || !strings.Contains(d.Detail, "no longer reads back") {
+		t.Fatalf("the unreadable reference is named: %+v", d)
+	}
+}
+
 // A prior PR merged with a different commit does not confirm the reviewed
 // candidate; the user sees the concrete difference.
 func TestResumeExternalMergeOtherHeadRefuses(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
-	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{})
+	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{}, "pr")
 	other := gitTest(t, pr.Path, "commit-tree", "HEAD^{tree}", "-p", seed.base, "-m", "other")
-	f.pr = p.PR{ID: "pr", Branch: "clickvibe/opaque", Head: other, Base: seed.base, Merged: true}
+	after := advancedTip(t, pr)
+	f.base = after
+	f.pr = p.PR{ID: "pr", Branch: "clickvibe/opaque", Head: other, Base: seed.base,
+		MergeCommit: after, BaseBranch: "main", Merged: true}
 	job, err := s.Claim(ctx)
 	if err != nil || job.Claim != "" {
 		t.Fatalf("no job on a head mismatch: %+v %v", job, err)
@@ -148,8 +240,10 @@ func TestResumeExternalMergeRequirementChangedRefuses(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
-	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{})
-	f.pr = externallyMergedPR()
+	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{}, "pr")
+	after := advancedTip(t, pr)
+	f.base = after
+	f.pr = externallyMergedPR(after)
 	for i := range f.issues {
 		if f.issues[i].ID == "opaque" {
 			f.issues[i].Body = "changed goal"
@@ -181,7 +275,7 @@ func TestResumeExternalMergeWithoutEvidenceStaysOpen(t *testing.T) {
 	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: "opaque", Action: "resume", Text: "继续"}); err != nil {
 		t.Fatal(err)
 	}
-	f.pr = externallyMergedPR()
+	f.pr = externallyMergedPR(advancedTip(t, pr))
 	job, err := s.Claim(ctx)
 	if err != nil || job.Claim != "" {
 		t.Fatalf("no job without verifiable evidence: %+v %v", job, err)
@@ -189,31 +283,169 @@ func TestResumeExternalMergeWithoutEvidenceStaysOpen(t *testing.T) {
 	if f.closes != 0 {
 		t.Fatalf("assumed evidence never closes the issue: %+v", f)
 	}
-	d = readDecisionOr(t, ctx, pr, "opaque")
-	if d.Hold != "needs_input" || !strings.Contains(d.Detail, "no verifiable reviewed delivery evidence") {
+	if d := readDecisionOr(t, ctx, pr, "opaque"); d.Hold != "needs_input" || !strings.Contains(d.Detail, "no verifiable reviewed delivery evidence") {
 		t.Fatalf("the missing evidence is named: %+v", d)
 	}
 }
 
-// A merge whose record does not sit in the target branch's history — a
-// shared base SHA on another branch — cannot confirm delivery.
+// The platform-recorded target branch must be the project's target: a PR
+// merged into another branch never confirms delivery, whatever its base
+// SHA says.
+func TestResumeExternalMergeWrongTargetBranchRefuses(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	ctx := t.Context()
+	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{}, "pr")
+	after := advancedTip(t, pr)
+	f.base = after
+	x := externallyMergedPR(after)
+	x.BaseBranch = "release"
+	f.pr = x
+	job, err := s.Claim(ctx)
+	if err != nil || job.Claim != "" {
+		t.Fatalf("no job on a foreign target branch: %+v %v", job, err)
+	}
+	if f.closes != 0 {
+		t.Fatalf("a foreign target branch never closes the issue: %+v", f)
+	}
+	d := readDecisionOr(t, ctx, pr, "opaque")
+	if d.Hold != "needs_input" || !strings.Contains(d.Detail, "not the project target") {
+		t.Fatalf("the foreign branch is named: %+v", d)
+	}
+}
+
+// A merged PR whose platform record carries no merge-result commit fails
+// closed: where the merge landed cannot be verified.
+func TestResumeExternalMergeMissingMergeResultRefuses(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	ctx := t.Context()
+	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{}, "pr")
+	f.base = advancedTip(t, pr)
+	f.pr = externallyMergedPR("")
+	job, err := s.Claim(ctx)
+	if err != nil || job.Claim != "" {
+		t.Fatalf("no job without a recorded merge result: %+v %v", job, err)
+	}
+	if f.closes != 0 {
+		t.Fatalf("a missing merge result never closes the issue: %+v", f)
+	}
+	d := readDecisionOr(t, ctx, pr, "opaque")
+	if d.Hold != "needs_input" || !strings.Contains(d.Detail, "no merge-result commit") {
+		t.Fatalf("the missing merge result is named: %+v", d)
+	}
+}
+
+// A merge-result commit outside the current target history — an orphan
+// commit standing in for a merge on another branch — cannot confirm
+// delivery.
 func TestResumeExternalMergeOutsideTargetRefuses(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
-	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{})
+	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{}, "pr")
 	orphan := gitTest(t, pr.Path, "commit-tree", "HEAD^{tree}", "-m", "elsewhere")
-	f.pr = p.PR{ID: "pr", Branch: "clickvibe/opaque", Head: seed.head, Base: orphan, Merged: true}
+	f.base = advancedTip(t, pr)
+	f.pr = externallyMergedPR(orphan)
 	job, err := s.Claim(ctx)
 	if err != nil || job.Claim != "" {
-		t.Fatalf("no job on a foreign base: %+v %v", job, err)
+		t.Fatalf("no job on a foreign merge result: %+v %v", job, err)
 	}
 	if f.closes != 0 {
-		t.Fatalf("a foreign base never closes the issue: %+v", f)
+		t.Fatalf("a foreign merge result never closes the issue: %+v", f)
 	}
 	d := readDecisionOr(t, ctx, pr, "opaque")
-	if d.Hold != "needs_input" || !strings.Contains(d.Detail, "outside the project target branch") {
-		t.Fatalf("the foreign target is named: %+v", d)
+	if d.Hold != "needs_input" || !strings.Contains(d.Detail, "outside the project target") {
+		t.Fatalf("the foreign merge result is named: %+v", d)
+	}
+}
+
+// resumeAudit writes one trusted delivery-audit event into the server's
+// own archive, with increasing times so the history orders chronologically.
+type resumeAudit struct {
+	s    *Server
+	pr   p.Project
+	id   string
+	n    int
+	base time.Time
+}
+
+func (a *resumeAudit) add(to, candidate, outcome, effect string) {
+	a.n++
+	e := p.Event{
+		ID:        "resume992-" + strconv.Itoa(a.n),
+		Project:   a.pr.Name,
+		Issue:     a.id,
+		Time:      a.base.Add(time.Duration(a.n) * time.Minute).UTC().Format(time.RFC3339Nano),
+		Agent:     "server",
+		Role:      "server",
+		Kind:      deliveryKind,
+		To:        to,
+		Candidate: candidate,
+		Text:      effect,
+		Audit:     &p.Audit{Source: "server", Outcome: outcome, Effect: effect},
+	}
+	if res := a.s.PreserveAudit(context.Background(), e); res.Outcome != p.AuditArchived {
+		a.n = -1 << 30 // make the failure loud without a t.Fatal from a helper
+	}
+}
+
+// A record paused before the handoff carried a PR reference binds through
+// the issue's own audited publish history — the confirmed publish of the
+// reviewed candidate, the hosted-CI failure of that same candidate and the
+// pause after it — and completes exactly like the retained-receipt path.
+func TestResumeLegacyPauseBindsThroughAuditedPublishHistory(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	ctx := t.Context()
+	a := &resumeAudit{s: s, pr: pr, id: "opaque", base: time.Now().Add(-time.Hour)}
+	// The audited round: publish confirmed for the reviewed candidate,
+	// then the hosted-CI failure of that candidate, then the pause.
+	a.add("publish/"+attemptConfirmed, seed.head, attemptConfirmed, publishConfirmedMark+"77（head "+seed.head+"）")
+	a.add("checks/"+attemptFailed, seed.head, attemptFailed, "托管 CI 失败：ci flaky")
+	a.add("checks/"+attemptPaused, "", attemptPaused, "托管 CI 连续修复已达上限")
+	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{}, "")
+	after := advancedTip(t, pr)
+	f.base = after
+	f.pr = p.PR{ID: "77", Branch: "clickvibe/opaque", Head: seed.head, Base: seed.base,
+		MergeCommit: after, BaseBranch: "main", Merged: true}
+	job, err := s.Claim(ctx)
+	if err != nil || job.Claim != "" {
+		t.Fatalf("the bound historical PR completes the delivery: %+v %v", job, err)
+	}
+	if f.merges != 0 || f.closes != 1 {
+		t.Fatalf("exactly one close, zero merges: %+v", f)
+	}
+	if d := readDecisionOr(t, ctx, pr, "opaque"); d.Hold != "closed" {
+		t.Fatalf("the legacy record completed: %+v", d)
+	}
+}
+
+// Without the actual CI pause transition — no hosted-CI failure of the
+// reviewed candidate recorded after its publish — the historical binding
+// refuses and the issue parks with the concrete missing fact.
+func TestResumeLegacyPauseWithoutCITransitionRefuses(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	ctx := t.Context()
+	a := &resumeAudit{s: s, pr: pr, id: "opaque", base: time.Now().Add(-time.Hour)}
+	a.add("publish/"+attemptConfirmed, seed.head, attemptConfirmed, publishConfirmedMark+"77（head "+seed.head+"）")
+	// No checks/failed, no pause: the transition cannot be verified.
+	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{}, "")
+	after := advancedTip(t, pr)
+	f.base = after
+	f.pr = p.PR{ID: "77", Branch: "clickvibe/opaque", Head: seed.head, Base: seed.base,
+		MergeCommit: after, BaseBranch: "main", Merged: true}
+	job, err := s.Claim(ctx)
+	if err != nil || job.Claim != "" {
+		t.Fatalf("no job without the CI pause transition: %+v %v", job, err)
+	}
+	if f.closes != 0 {
+		t.Fatalf("an unverified transition never closes the issue: %+v", f)
+	}
+	d := readDecisionOr(t, ctx, pr, "opaque")
+	if d.Hold != "needs_input" || !strings.Contains(d.Detail, "no hosted-CI failure") {
+		t.Fatalf("the missing transition is named: %+v", d)
 	}
 }
 
@@ -226,8 +458,10 @@ func TestResumeExternalMergeCloseReceiptLostReconciles(t *testing.T) {
 	ctx := t.Context()
 	h := &closeThenLostRead{fixture: f}
 	s.hosts[pr.Name] = h
-	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{})
-	f.pr = externallyMergedPR()
+	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{}, "pr")
+	after := advancedTip(t, pr)
+	f.base = after
+	f.pr = externallyMergedPR(after)
 	if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
 		t.Fatal(err, job)
 	}
@@ -252,6 +486,44 @@ func TestResumeExternalMergeCloseReceiptLostReconciles(t *testing.T) {
 	}
 }
 
+// A fresh Server on the same durable state — after the close was already
+// committed but its receipt and read were lost — finds the pending-close
+// record, reconciles by reading, closes nothing again and delivers the
+// issue exactly once.
+func TestResumeExternalMergeFreshServerCompletesPendingClose(t *testing.T) {
+	t.Parallel()
+	s, f, pr, root := setup(t, false)
+	ctx := t.Context()
+	h := &closeThenLostRead{fixture: f}
+	s.hosts[pr.Name] = h
+	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{}, "pr")
+	after := advancedTip(t, pr)
+	f.base = after
+	f.pr = externallyMergedPR(after)
+	if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
+		t.Fatal(err, job)
+	}
+	if f.closes != 1 {
+		t.Fatalf("exactly one close was issued: %+v", f)
+	}
+	// A fresh Server over the same root and the same durable records.
+	s2, err := New(root, []p.Project{pr}, map[string]p.Host{pr.Name: h}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	advanceClock(t, s2, waitBackoff(1, "close")+time.Minute)
+	if job, err := s2.Claim(ctx); err != nil || job.Claim != "" {
+		t.Fatal(err, job)
+	}
+	if f.closes != 1 || f.merges != 0 {
+		t.Fatalf("the restarted server reads the closure back instead of closing again: closes=%d merges=%d", f.closes, f.merges)
+	}
+	d := readDecisionOr(t, ctx, pr, "opaque")
+	if d.Hold != "closed" || d.Wait != nil {
+		t.Fatalf("the fresh server completed the delivery from the read-back: %+v", d)
+	}
+}
+
 // A partial delivery keeps its remaining work: the existing rule is
 // untouched, the external merge verification never runs over it.
 func TestResumeExternalMergeKeepsPartialDelivery(t *testing.T) {
@@ -259,8 +531,10 @@ func TestResumeExternalMergeKeepsPartialDelivery(t *testing.T) {
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
 	d := decision{Partial: "剩余工作"}
-	pauseForCILimit(t, ctx, s, pr, "opaque", &d)
-	f.pr = externallyMergedPR()
+	pauseForCILimit(t, ctx, s, pr, "opaque", &d, "pr")
+	after := advancedTip(t, pr)
+	f.base = after
+	f.pr = externallyMergedPR(after)
 	job, err := s.Claim(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -278,30 +552,33 @@ func TestResumeExternalMergeKeepsPartialDelivery(t *testing.T) {
 	}
 }
 
-// lookupLostOnce fails exactly one PR lookup transiently: the verification
-// read is lost, the pass never decides — no close is issued, the claim
-// arms its transient wait, and the due pass completes by reading.
-type lookupLostOnce struct {
+// readPRLostOnce fails exactly one exact-PR read transiently: the
+// verification read is lost, the pass never decides — no close is issued,
+// the claim arms its transient wait, and the due pass completes by
+// reading.
+type readPRLostOnce struct {
 	*fixture
 	lost bool
 }
 
-func (l *lookupLostOnce) Lookup(ctx context.Context, id, branch string) (p.PR, error) {
+func (l *readPRLostOnce) ReadPR(ctx context.Context, issueID, id string) (p.PR, error) {
 	if !l.lost {
 		l.lost = true
 		return p.PR{}, waitErr("gh: HTTP 503: Service Unavailable")
 	}
-	return l.fixture.Lookup(ctx, id, branch)
+	return l.fixture.ReadPR(ctx, issueID, id)
 }
 
-func TestResumeExternalMergeTransientLookupWaitsNotCloses(t *testing.T) {
+func TestResumeExternalMergeTransientReadWaitsNotCloses(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
-	h := &lookupLostOnce{fixture: f}
+	h := &readPRLostOnce{fixture: f}
 	s.hosts[pr.Name] = h
-	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{})
-	f.pr = externallyMergedPR()
+	pauseForCILimit(t, ctx, s, pr, "opaque", &decision{}, "pr")
+	after := advancedTip(t, pr)
+	f.base = after
+	f.pr = externallyMergedPR(after)
 	if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
 		t.Fatal(err, job)
 	}

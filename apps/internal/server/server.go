@@ -1167,13 +1167,16 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 		return p.Job{}, e
 	}
 	if (old.Merged || old.Closed) && d.Partial == "" {
-		if old.Merged {
-			// A merged prior PR is verified against the recorded round before
-			// anything holds (#992): a complete, verifiable external delivery
-			// closes the issue; anything else parks it with the concrete
-			// missing fact. A transient verification read propagates — it
-			// never decides.
-			done, e := s.resumeExternalMerge(ctx, pr, i, &d, old, base)
+		if d.Handoff != nil {
+			// A resumed round with retained handoff material verifies its
+			// exact original PR against the recorded round before anything
+			// holds (#992): a complete, verifiable external delivery closes
+			// the issue; anything else parks it with the concrete missing
+			// fact. The verification reads the PR back by its exact bound
+			// reference, so the branch lookup's merged/closed verdict never
+			// hides a retargeted or replacement PR. A transient verification
+			// read propagates — it never decides.
+			done, e := s.resumeExternalMerge(ctx, pr, i, &d, base)
 			if e != nil {
 				return p.Job{}, e
 			}
@@ -1182,9 +1185,17 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 			}
 			return p.Job{}, d.save(ctx, pr, i.ID)
 		}
-		d.Hold = "needs_input"
-		d.clearResult()
-		d.Detail = "Prior PR is closed. Verify external delivery before continuing."
+		if old.Merged {
+			// A legacy merged record without handoff material cannot be
+			// verified against a recorded round; it parks exactly as before.
+			d.Hold = "needs_input"
+			d.clearResult()
+			d.Detail = "Prior PR is merged, but no verifiable reviewed delivery evidence is retained (reviewed candidate, baseline and requirement version); confirm the external delivery manually."
+		} else {
+			d.Hold = "needs_input"
+			d.clearResult()
+			d.Detail = "Prior PR is closed. Verify external delivery before continuing."
+		}
 		return p.Job{}, d.save(ctx, pr, i.ID)
 	}
 	head, e := git(ctx, pr.Path, nil, "for-each-ref", "--format=%(objectname)", "refs/heads/"+b)
