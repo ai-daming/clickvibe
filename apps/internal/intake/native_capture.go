@@ -56,36 +56,77 @@ type archivedNative struct {
 // CLI, linking/copying only the same configuration allowlist the Team uses.
 // Credentials and config stay outside any persistent store; the directory is
 // removed once its native session bytes are safely in the call spool.
+// privateCLIStateNames is the single authoritative config/auth allowlist of
+// each supported CLI: both the per-call ephemeral state (intakePrivateCLI)
+// and the durable conversation generations (provisionNativeStateDir) install
+// exactly these entries and nothing else, so ambient session roots and any
+// unlisted file never cross the isolation boundary.
+type privateCLIStateNames struct {
+	envKey     string
+	defaultDir string
+	files      []string
+}
+
+func privateCLIStateNamesFor(cli string) (privateCLIStateNames, bool) {
+	switch cli {
+	case intakeNativeCodex:
+		return privateCLIStateNames{"CODEX_HOME", ".codex", []string{"auth.json", "config.toml", "skills", "AGENTS.md", "hooks.json", "rules", "prompts"}}, true
+	case intakeNativeClaude:
+		return privateCLIStateNames{"CLAUDE_CONFIG_DIR", ".claude", []string{"settings.json", ".credentials.json", "skills", "hooks", "commands", "CLAUDE.md", "agents", "plugins", "rules"}}, true
+	case intakeNativePi:
+		return privateCLIStateNames{"PI_CODING_AGENT_DIR", ".pi/agent", []string{"auth.json", "models.json", "settings.json", "skills", "extensions", "prompts", "AGENTS.md", "themes"}}, true
+	}
+	return privateCLIStateNames{}, false
+}
+
+// privateCLISourceDir resolves the host-side config source directory the
+// same way for per-call and durable provisioning.
+func privateCLISourceDir(names privateCLIStateNames) (string, error) {
+	src := os.Getenv(names.envKey)
+	if src == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		src = filepath.Join(home, names.defaultDir)
+	}
+	if !filepath.IsAbs(src) {
+		return "", fmt.Errorf("%s must be absolute", names.envKey)
+	}
+	return src, nil
+}
+
+// installPrivateCLIState installs the allowlisted config/auth entries of one
+// CLI from src into dest via the platform installer. Absent entries are
+// skipped; any install failure aborts so the caller can discard the whole
+// destination instead of publishing a half-provisioned state directory.
+func installPrivateCLIState(cli string, names privateCLIStateNames, src, dest string) error {
+	for _, file := range names.files {
+		path := filepath.Join(src, file)
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		if err := installCLIState(cli, file, path, filepath.Join(dest, file)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func intakePrivateCLI(parent string, argv []string) (key, state string, err error) {
 	if len(argv) == 0 {
 		return "", "", nil
 	}
-	name := protocol.CommandName(argv)
-	var defaultDir string
-	var files []string
-	switch name {
-	case intakeNativeCodex:
-		key, defaultDir = "CODEX_HOME", ".codex"
-		files = []string{"auth.json", "config.toml", "skills", "AGENTS.md", "hooks.json", "rules", "prompts"}
-	case intakeNativeClaude:
-		key, defaultDir = "CLAUDE_CONFIG_DIR", ".claude"
-		files = []string{"settings.json", ".credentials.json", "skills", "hooks", "commands", "CLAUDE.md", "agents", "plugins", "rules"}
-	case intakeNativePi:
-		key, defaultDir = "PI_CODING_AGENT_DIR", ".pi/agent"
-		files = []string{"auth.json", "models.json", "settings.json", "skills", "extensions", "prompts", "AGENTS.md", "themes"}
-	default:
+	cli := protocol.CommandName(argv)
+	names, ok := privateCLIStateNamesFor(cli)
+	if !ok {
 		return "", "", nil
 	}
-	src := os.Getenv(key)
-	if src == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", "", err
-		}
-		src = filepath.Join(home, defaultDir)
-	}
-	if !filepath.IsAbs(src) {
-		return "", "", fmt.Errorf("%s must be absolute", key)
+	src, err := privateCLISourceDir(names)
+	if err != nil {
+		return "", "", err
 	}
 	if err := os.MkdirAll(parent, 0o700); err != nil {
 		return "", "", err
@@ -94,21 +135,41 @@ func intakePrivateCLI(parent string, argv []string) (key, state string, err erro
 	if err != nil {
 		return "", "", err
 	}
-	for _, file := range files {
-		path := filepath.Join(src, file)
-		if _, err = os.Stat(path); os.IsNotExist(err) {
-			continue
-		}
-		dest := filepath.Join(state, file)
-		if err == nil {
-			err = installCLIState(name, file, path, dest)
-		}
-		if err != nil {
-			os.RemoveAll(state)
-			return "", "", err
-		}
+	if err := installPrivateCLIState(cli, names, src, state); err != nil {
+		os.RemoveAll(state)
+		return "", "", err
 	}
-	return key, state, nil
+	return names.envKey, state, nil
+}
+
+// provisionNativeStateDir builds one durable generation of a conversation's
+// private CLI state directory: the allowlisted config/auth entries are
+// installed into a staging directory first and published by an atomic
+// rename, so a provisioning failure never leaves a half-provisioned usable
+// state directory behind. Ambient session roots are not part of the
+// allowlist and are never copied.
+func provisionNativeStateDir(cli, stateDir, stageParent string) error {
+	names, ok := privateCLIStateNamesFor(cli)
+	if !ok {
+		return fmt.Errorf("CLI %q 不支持显式会话恢复，不能作为 Intake 会话使用", cli)
+	}
+	src, err := privateCLISourceDir(names)
+	if err != nil {
+		return err
+	}
+	stage, err := os.MkdirTemp(stageParent, "gen-")
+	if err != nil {
+		return err
+	}
+	if err := installPrivateCLIState(cli, names, src, stage); err != nil {
+		os.RemoveAll(stage)
+		return err
+	}
+	if err := os.Rename(stage, stateDir); err != nil {
+		os.RemoveAll(stage)
+		return err
+	}
+	return nil
 }
 
 var sessionlessLogged sync.Map

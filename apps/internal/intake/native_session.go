@@ -29,6 +29,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -140,6 +141,15 @@ func sessionKey(scope string) string {
 // and CLI, creating it on first use. A stored record for a different CLI is
 // not resumed: the lifecycle records a rebuild (new session bootstrapped
 // from the conversation's archived history), never a cross-CLI guess.
+//
+// The switch is fail closed across retries: provisioning and metadata
+// persistence both happen BEFORE any in-memory mutation of the cached
+// conversation, and a metadata failure restores the old identity — a failed
+// switch never leaves the cached conversation pointing at an unprovisioned
+// directory or having lost its old session id. The same-CLI path re-verifies
+// the cached state directory each call and re-provisions it when it was
+// externally lost; provisioning failure fails the call closed and keeps the
+// cached record untouched.
 func (m *nativeSessionManager) Conversation(scope, cli string) (*nativeConversation, error) {
 	if nativeCLIFor([]string{cli}) == "" {
 		return nil, fmt.Errorf("CLI %q 不支持显式会话恢复，不能作为 Intake 会话使用", cli)
@@ -148,27 +158,46 @@ func (m *nativeSessionManager) Conversation(scope, cli string) (*nativeConversat
 	defer m.mu.Unlock()
 	key := sessionKey(scope)
 	if c, ok := m.convs[key]; ok {
-		if c.cli != cli {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			c.rebuild("CLI 从 " + c.cli + " 更换为 " + cli)
-			c.cli = cli
-			c.stateDir = filepath.Join(m.base, key, nativeSessionDirPrefix+cli)
-			c.cwd = filepath.Join(m.base, key, "cwd")
-			if err := c.saveMetaLocked(); err != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.cli == cli {
+			// The cached current state may have been externally lost; a
+			// missing directory is provisioned here (the proven rebuild
+			// path relies on this), a provisioning failure fails closed.
+			if err := m.ensureStateDir(cli, c.stateDir, filepath.Dir(c.stateDir)); err != nil {
 				return nil, err
 			}
 			return c, nil
+		}
+		// CLI switch: provision the new generation first — c is not
+		// touched until provisioning and metadata persistence succeed.
+		newStateDir := filepath.Join(m.base, key, nativeSessionDirPrefix+cli)
+		if err := m.ensureStateDir(cli, newStateDir, filepath.Dir(newStateDir)); err != nil {
+			return nil, err
+		}
+		oldCLI, oldStateDir, oldCwd, oldSessionID, oldRebuilt := c.cli, c.stateDir, c.cwd, c.sessionID, c.rebuilt
+		c.rebuild("CLI 从 " + oldCLI + " 更换为 " + cli)
+		c.cli, c.stateDir, c.cwd = cli, newStateDir, oldCwd
+		if err := c.saveMetaLocked(); err != nil {
+			// Keep the old identity: the durable meta file is still the
+			// old CLI's, so the in-memory record must match it.
+			c.cli, c.stateDir = oldCLI, oldStateDir
+			c.sessionID, c.rebuilt = oldSessionID, oldRebuilt
+			_ = os.Remove(c.metaPath() + ".tmp")
+			return nil, fmt.Errorf("会话元数据持久化失败: %w", err)
 		}
 		return c, nil
 	}
 	root := filepath.Join(m.base, key)
 	stateDir := filepath.Join(root, nativeSessionDirPrefix+cli)
 	cwd := filepath.Join(root, "cwd")
-	for _, dir := range []string{root, stateDir, cwd} {
+	for _, dir := range []string{root, cwd} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, fmt.Errorf("会话目录不可用: %w", err)
 		}
+	}
+	if err := m.ensureStateDir(cli, stateDir, root); err != nil {
+		return nil, err
 	}
 	c := &nativeConversation{key: key, cli: cli, stateDir: stateDir, cwd: cwd, base: m.base}
 	// Load a persisted identity from a previous process if one matches.
@@ -193,6 +222,26 @@ func (m *nativeSessionManager) Conversation(scope, cli string) (*nativeConversat
 	}
 	m.convs[key] = c
 	return c, nil
+}
+
+// ensureStateDir makes one conversation's durable private CLI state
+// directory usable: an absent directory is provisioned as a fresh
+// generation from the same config/auth allowlist the per-call capture uses
+// (staged and atomically published, so a failure publishes nothing and the
+// caller fails closed); an existing directory keeps its provisioned entries
+// and any recorded native session bytes across restarts.
+func (m *nativeSessionManager) ensureStateDir(cli, stateDir, root string) error {
+	_, err := os.Stat(stateDir)
+	switch {
+	case err == nil:
+		return os.MkdirAll(stateDir, 0o700)
+	case !errors.Is(err, fs.ErrNotExist):
+		return fmt.Errorf("会话目录不可用: %w", err)
+	}
+	if err := provisionNativeStateDir(cli, stateDir, root); err != nil {
+		return fmt.Errorf("会话私有配置不可用: %w", err)
+	}
+	return nil
 }
 
 // sessionMeta is the durable identity record of one conversation.
