@@ -249,6 +249,15 @@ type ghPR struct {
 	Body        string `json:"body"`
 	State       string `json:"state"`
 
+	// MergeCommit is the platform's own record of the commit it created
+	// when it merged this PR. `gh pr view --json` reports it separately
+	// from the head and base oids (and from potentialMergeCommit, which
+	// only predicts the merge for an open PR), so the actual merge
+	// identity of a merged PR is always this field, never a synthesis.
+	MergeCommit struct {
+		Oid string `json:"oid"`
+	} `json:"mergeCommit"`
+
 	// False for PRs that live in this repo. A cross-repository PR must
 	// never satisfy a lookup or read back: its head branch is not ours.
 	IsCrossRepository bool `json:"isCrossRepository"`
@@ -261,8 +270,16 @@ func (p ghPR) toPR() protocol.PR {
 		Branch: p.HeadRefName,
 		Head:   p.HeadRefOid,
 		Base:   p.BaseRefOid,
-		Merged: strings.EqualFold(p.State, "MERGED"),
-		Closed: strings.EqualFold(p.State, "CLOSED"),
+		// The platform's own word on where this PR targets — a resume
+		// verification checks it against the project base by name, because
+		// a shared base SHA alone cannot tell two branches apart (#992).
+		BaseBranch: p.BaseRefName,
+		// The actual merge commit the platform recorded, exactly as
+		// reported: absent when the provider omits it (an open or
+		// unmerged PR), never inferred from head or base (#992).
+		MergeCommit: p.MergeCommit.Oid,
+		Merged:      strings.EqualFold(p.State, "MERGED"),
+		Closed:      strings.EqualFold(p.State, "CLOSED"),
 	}
 }
 
@@ -625,6 +642,28 @@ func (h *Host) lookupPR(ctx context.Context, issueID, branch string) (ghPR, erro
 		return p, nil
 	}
 	return ghPR{}, nil
+}
+
+// ReadPR reads one specific pull request back by its number, with the
+// recorded target branch and base the platform itself holds. A PR from
+// another repository or one that does not reference this issue reads as
+// absent — it was never this round's PR. Ordinary Lookup semantics are
+// untouched (#992).
+func (h *Host) ReadPR(ctx context.Context, issueID, id string) (protocol.PR, error) {
+	out, err := h.gh(ctx, "read pr",
+		"pr", "view", id, "--repo", h.project.Repo,
+		"--json", "number,url,headRefName,baseRefName,headRefOid,baseRefOid,state,isCrossRepository,mergeCommit,body")
+	if err != nil {
+		return protocol.PR{}, err
+	}
+	var p ghPR
+	if err := json.Unmarshal([]byte(out), &p); err != nil {
+		return protocol.PR{}, &failure{phase: "read pr", cause: "unparsable PR"}
+	}
+	if p.IsCrossRepository || p.Number == 0 || !issueRefPattern(issueID).MatchString(p.Body) {
+		return protocol.PR{}, nil
+	}
+	return p.toPR(), nil
 }
 
 // Publish pushes the existing local branch from the given head object

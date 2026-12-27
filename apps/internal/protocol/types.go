@@ -231,8 +231,18 @@ type PR struct {
 	Branch string `json:"branch"`
 	Head   string `json:"head"`
 	Base   string `json:"base"` // SHA
-	Merged bool   `json:"merged"`
-	Closed bool   `json:"closed"`
+	// BaseBranch is the target branch the platform itself records for this
+	// PR — not a value derived from the project configuration. A resume
+	// verification needs the platform's own word on where the PR merged;
+	// hosts that cannot observe it leave it empty.
+	BaseBranch string `json:"baseBranch,omitempty"`
+	// MergeCommit is the commit the platform created when it merged this
+	// PR, read back from the platform's own record — distinct from both
+	// the PR head and the base. Empty while the platform has not merged
+	// the PR or does not report the commit.
+	MergeCommit string `json:"mergeCommit,omitempty"`
+	Merged      bool   `json:"merged"`
+	Closed      bool   `json:"closed"`
 
 	// CIRecheck applies only to this read. The Server derives it from the
 	// candidate's existing poll or approval, never from a remote PR.
@@ -766,6 +776,17 @@ type Host interface {
 	RecordReview(ctx context.Context, pr PR, review Review) error
 	Merge(ctx context.Context, pr PR) error // verify exact head/base and hosted checks
 	Close(ctx context.Context, id string) error
+}
+
+// PRReader reads one specific pull request back by its platform number.
+// A resume verification of an externally merged PR must read the exact
+// recorded PR — the ordinary Lookup is keyed by issue and branch, so a
+// replacement PR with the same head would be indistinguishable from the
+// original. Absent follows Lookup: an empty PR when the number names no
+// readable PR of this issue. Hosts without the capability do not
+// implement it (#992).
+type PRReader interface {
+	ReadPR(ctx context.Context, issueID, id string) (PR, error)
 }
 
 // PreflightError marks a Create failure that happened before any remote
