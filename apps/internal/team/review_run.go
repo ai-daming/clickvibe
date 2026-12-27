@@ -229,7 +229,7 @@ func (t *team) decideDelivery(ctx context.Context, wt, cand string) (protocol.Re
 // candidate, nothing else is active or unintegrated, and no human comment
 // went unread. The approval travels with its full round record, so the
 // published result carries the approving round's contract. An approval
-// stays standing only when publication was stopped by the very last human
+// stays standing only when publication was stopped by a pending proposal or late human
 // input; an approval of a partial round — other work still active or
 // unintegrated — never does, and a carried approval stays consumed unless
 // the same interruption happens.
@@ -260,14 +260,17 @@ func (t *team) finishApproval(ctx context.Context, wt, cand string, rec protocol
 		}
 		return protocol.Result{}, false, t.failf(ctx, "lead", "read comments: %s", protocol.Diagnostic(err.Error()))
 	}
-	if fresh {
-		// Publication stopped on the last input alone: this exact round's
-		// approval may be carried once the Lead has judged the comment. A
-		// carried approval that is interrupted the same way stays standing.
+	// A live proposal would make the Server refuse publication after the
+	// Lead has already exited. Keep the Lead and this exact review available.
+	if fresh || t.hasPendingProposal() {
 		ab := t.binding(cand)
 		t.mu.Lock()
 		t.approval, t.approvalMsg, t.approvalRec = &ab, summary, &rec
 		t.mu.Unlock()
+		if !fresh {
+			t.note("lead", "The candidate passed review. Resolve the pending body proposal before delivery. Carry this approval if the reviewed work and requirements still apply.")
+			return protocol.Result{}, false, nil
+		}
 		t.note("lead", "New human comments arrived during review; the candidate was not published. Check them against the delivery, including any already answered in discussion. Carry the standing approval if the conversation does not affect delivery. Handle any changes before requesting fresh review.")
 		return protocol.Result{}, false, nil
 	}

@@ -12,8 +12,7 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// The Issue body decides business acceptance. Only the original proposer can
-// change it, and only through an explicit confirmation entry: a Lead proposes
+// Only explicit human acceptance can change the Issue body. A Lead proposes
 // a concrete correction bound to the issue version it read, the proposer sees
 // before, after and reason, and the Server — the single writer — applies the
 // confirmed proposal after verifying the version and reading the result back.
@@ -32,6 +31,7 @@ import (
 //     first and finishes idempotently; it never rewrites blindly. A stale
 //     proposal (the body moved after it was bound) is voided, never applied.
 type proposal struct {
+	Session  string    `json:"session,omitempty"` // non-secret identity of the proposing Lead run
 	Title    string    `json:"title"`
 	Body     string    `json:"body"`
 	Reason   string    `json:"reason,omitempty"`
@@ -111,7 +111,10 @@ func (s *Server) proposeBody(ctx context.Context, key string, prop p.Proposal) e
 			return errors.New("proposal question id already names a live wait")
 		}
 	}
-	d.Proposal = &proposal{Title: title, Body: body, Reason: strings.TrimSpace(prop.Reason), Base: prop.Digest, ID: token(), Question: question, At: s.now().UTC()}
+	d.Proposal = &proposal{
+		Session: p.RunSession(key), Title: title, Body: body, Reason: strings.TrimSpace(prop.Reason),
+		Base: prop.Digest, ID: token(), Question: question, At: s.now().UTC(),
+	}
 	if err := d.save(ctx, pr, j.Issue.ID); err != nil {
 		return err
 	}

@@ -67,7 +67,7 @@ func SafeActivity(label string) string {
 	switch label {
 	case "cv_team", "cv_talk", "cv_inbox", "cv_board_read", "cv_board_post",
 		"cv_assign", "cv_stop", "cv_wait", "cv_integrate", "cv_review", "cv_reset",
-		"cv_needs_input", "cv_comment", "cv_no_changes", "cv_done", "cv_approve", "cv_changes", "cv_exec",
+		"cv_withdraw_proposal", "cv_needs_input", "cv_comment", "cv_no_changes", "cv_done", "cv_approve", "cv_changes", "cv_exec",
 		"command", "go", "go test", "go build", "go vet", "go run", "gofmt",
 		"git", "git status", "git diff", "git log", "git show", "git commit",
 		"npm", "npm test", "npm run", "pnpm", "pnpm test", "pnpm run", "node",

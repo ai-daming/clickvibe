@@ -145,6 +145,13 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			if e = decode(&v); e == nil {
 				e = s.recordSpec(ctx, key, r.URL.Query().Get("digest"), v)
 			}
+		case "proposal":
+			response, e = s.pendingProposal(ctx, key)
+		case "withdraw-proposal":
+			var id string
+			if e = decode(&id); e == nil {
+				e = s.withdrawProposal(ctx, key, id)
+			}
 		case "propose":
 			var v p.Proposal
 			if e = decode(&v); e == nil {

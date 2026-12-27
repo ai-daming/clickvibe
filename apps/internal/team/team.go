@@ -226,6 +226,8 @@ type workResult struct {
 }
 
 type team struct {
+	pendingProposal *protocol.Proposal // Lead loop only, refreshed after a proposal until decided
+
 	job        protocol.Job
 	models     protocol.Models
 	session    string                  // non-secret per-run marker recorded on every event; derived from the claim, never the claim itself
@@ -713,6 +715,7 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			}
 			t.note("lead", "current issue read failed, retrying: "+protocol.Diagnostic(err.Error()))
 		}
+		t.refreshProposal(ctx, lead)
 		in := t.drain("lead")
 		out, err := t.call(ctx, lead, in, "", "", false)
 		if err != nil {
@@ -831,6 +834,7 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 				if err := t.sink.Propose(ctx, prop); err != nil {
 					return protocol.Result{}, t.failf(ctx, "lead", "propose body: %s", protocol.Diagnostic(err.Error()))
 				}
+				t.pendingProposal = &prop
 				text += "\n\n" + proposalText(prop)
 			}
 			q := protocol.Comment{RequestID: questionID, Role: "lead", Text: text, NeedsInput: true, Options: questionOptions(out.Options)}
@@ -2613,6 +2617,9 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 		}
 	}
 	fmt.Fprintf(&b, "\n# Issue\n\nIssue: %s\nTitle: %s\n%s\n", iss.ID, iss.Title, iss.Body)
+	if owned["cv_withdraw_proposal"] && t.hasPendingProposal() && t.pendingProposal.ID != "" {
+		fmt.Fprintf(&b, "\n# Pending body proposal\n\nYour proposal still blocks delivery. If you are keeping the current Issue, call cv_withdraw_proposal instead of asking the user to reject it.\nProposed title: %s\nProposed body:\n%s\n", t.pendingProposal.Title, t.pendingProposal.Body)
+	}
 	if iss.URL != "" {
 		fmt.Fprintf(&b, "URL: %s\n", iss.URL)
 	}
