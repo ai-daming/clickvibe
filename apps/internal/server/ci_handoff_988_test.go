@@ -449,6 +449,111 @@ func TestCIFailureDedupIgnoresDiagnosticChanges(t *testing.T) {
 	}
 }
 
+// A real next claim after a failed queue synthesis can name the exact
+// synthesized head on the task branch — the refs stay where the failed
+// re-verification left them — and an ordinary review of that same head
+// submitted as a fresh result fails the same hosted checks again. The
+// exact checked head is the same failing change regardless of which
+// derivation resolves it, so the replay never charges a second round,
+// the returned handoff keeps the origin binding for an older payload,
+// and a repaired candidate still delivers (#988).
+func TestQueueSynthOrdinaryReviewReplayChargesOnce(t *testing.T) {
+	t.Parallel()
+	s, f, pr, _ := setup(t, false)
+	dg := &diagnosing{gated: &gated{fixture: f}}
+	s.hosts[pr.Name] = dg
+	j, r := readyFor(t, s, "opaque", "one.txt")
+	r.Review = completeApproval(j, r, 1)
+	origin := r.Head
+	advance(t, f, pr, "base0", "0")
+	ctx := t.Context()
+	if err := s.recordRound(ctx, j.Claim, r.Review); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Finish(ctx, j.Claim, r); err != nil {
+		t.Fatal(err)
+	}
+	vj, err := s.Claim(ctx)
+	if err != nil || vj.Queue == nil {
+		t.Fatal(vj, err)
+	}
+	syn := synth(t, pr, vj.Base, origin, j.Branch)
+	dg.state = "failed"
+	dg.diag = ciDiagFor(syn)
+	if err := s.Finish(ctx, vj.Claim, verifyResult(r, syn)); err != nil {
+		t.Fatal(err)
+	}
+	d, _ := readDecision(ctx, pr, "opaque")
+	if d.CIFixes != 1 || d.Handoff == nil || d.Handoff.CI == nil || d.Handoff.CI.Head != syn || d.Handoff.Queue == nil {
+		t.Fatalf("the failed synthesis charges once and binds the checked head: %+v", d.Handoff)
+	}
+
+	// No refs rewound and no new queue trace: the target stays advanced and
+	// the task branch still holds the synthesized head, so the real next
+	// claim names the exact head the failed checks ran on.
+	j2, err := s.Claim(ctx)
+	if err != nil || j2.Claim == "" {
+		t.Fatalf("reclaim: %v", err)
+	}
+	if j2.Head != syn {
+		t.Fatalf("the reclaim names the synthesized head still on the task branch: %q != %q", j2.Head, syn)
+	}
+	if j2.Recovery != nil || j2.ResumeEvidence != "" {
+		t.Fatalf("a pending CI failure blocks recovery and receipt resume: %+v %+v", j2.Recovery, j2.ResumeEvidence)
+	}
+	if j2.Handoff == nil || j2.Handoff.CI == nil || j2.Handoff.CI.Head != syn {
+		t.Fatalf("the reclaim carries the diagnosis of the actual checked head: %+v", j2.Handoff)
+	}
+
+	// The same synthesized head is reviewed and submitted as an ordinary
+	// result and fails the same hosted checks again: the exact checked head
+	// equals the pending diagnosis, so this is the same replay and never a
+	// second charge.
+	r2 := resubmitSame(j2, syn, 2)
+	if err := s.recordRound(ctx, j2.Claim, r2.Review); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Finish(ctx, j2.Claim, r2); err != nil {
+		t.Fatal(err)
+	}
+	d, _ = readDecision(ctx, pr, "opaque")
+	if d.CIFixes != 1 || d.Hold != "" || f.merges != 0 {
+		t.Fatalf("the same checked head is the same replay and never charges twice: %+v", d)
+	}
+	if !strings.Contains(d.Detail, "不重复计数") {
+		t.Fatalf("the user-visible return names the non-charging: %q", d.Detail)
+	}
+	// The recorded replay keeps the origin binding the derivation carried:
+	// an older payload whose recoverable candidate is the reviewed origin
+	// stays blocked from re-delivering the same failing change.
+	if d.Handoff == nil || d.Handoff.CI == nil || d.Handoff.CI.Head != syn || !d.Handoff.BindsCI(origin) {
+		t.Fatalf("the replay recording keeps the origin binding: %+v", d.Handoff)
+	}
+
+	// A repaired candidate passes the checks, delivers and clears the budget.
+	j3, err := s.Claim(ctx)
+	if err != nil || j3.Claim == "" {
+		t.Fatalf("claim after repair: %v", err)
+	}
+	h2 := gitTest(t, j3.Project.Path, "commit-tree", "HEAD^{tree}", "-p", j3.Base, "-m", "post-synth repair")
+	gitTest(t, j3.Project.Path, "update-ref", "refs/heads/"+j3.Branch, h2)
+	dg.state = ""
+	r3 := resubmitSame(j3, h2, 3)
+	if err := s.recordRound(ctx, j3.Claim, r3.Review); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Finish(ctx, j3.Claim, r3); err != nil {
+		t.Fatal(err)
+	}
+	if f.merges != 1 {
+		t.Fatalf("the repaired candidate delivers: %+v", f)
+	}
+	d, _ = readDecision(ctx, pr, "opaque")
+	if d.CIFixes != 0 {
+		t.Fatalf("a confirmed merge clears the fix budget: %+v", d)
+	}
+}
+
 // The resume offer is refused for the reviewed origin when the pending
 // diagnosis binds it only through the queue derivation — the synthesized
 // head is what the checks judged, the origin is what a receipt would
