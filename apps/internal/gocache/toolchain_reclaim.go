@@ -16,6 +16,13 @@ package gocache
 //     the release while holding the cache's shared lease; under the
 //     exclusive lease taken here no prepare can be concurrent, so any
 //     leftover staging directory is dead weight and is reclaimed;
+//   - reclaim first renames a release atomically out of its reusable
+//     version name to a .trash-<version>-<pid>-<rand> pending-delete
+//     sibling, then removes that recursively; an interruption leaves a
+//     .trash- residue that the next round cleans under the exclusive
+//     lease, and the version name is already free for republishing;
+//   - residue bytes (staging or pending-delete) are reported separately
+//     and never enter the published-release capacity accounting;
 //   - the supply wave sets the release directory's mtime to the publish
 //     time and touches it on every successful reuse — that mtime is the
 //     recency signal for this LRU.
@@ -31,6 +38,8 @@ package gocache
 // the managed cache.
 
 import (
+	crand "crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -50,6 +59,20 @@ const ToolchainTopDir = "toolchain"
 // stagingPrefix marks a leftover prepare directory under <os>-<arch>/.
 // It mirrors the supply wave's .staging-<version>-<pid>-<rand> convention.
 const stagingPrefix = ".staging-"
+
+// trashPrefix marks a pending-delete directory produced by this reclaim:
+// a release is first atomically renamed (one rename within the same parent
+// is atomic) out of its reusable version name to .trash-<version>-<pid>-<rand>,
+// and only then removed recursively. If the process dies between the rename
+// and the end of the recursive removal, the next round recognizes the
+// .trash- residue under the exclusive lease (no user or prepare can be
+// concurrent) and removes it wholesale; the version name was freed by the
+// rename, so the supply wave can republish the same version immediately.
+const trashPrefix = ".trash-"
+
+// removeReleaseDir is a package variable so failure-path tests can inject
+// a delete failure and exercise the interrupted-residue path.
+var removeReleaseDir = removeReleaseDirFn
 
 // TrimToolchains reclaims published toolchain releases under a managed
 // tool cache, reusing the same ownership check, global exclusive lease and
@@ -94,6 +117,14 @@ func TrimToolchains(l Layout, o Options, now time.Time, note func(string)) (recl
 	}
 	defer ex.Close()
 
+	// The toolchain top itself must be a real directory inside the cache:
+	// a symlink here would make ReadDir below follow it and scan (measure,
+	// inventory) content outside the managed cache.
+	if fi, serr := os.Lstat(filepath.Join(l.Path, ToolchainTopDir)); serr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		note(fmt.Sprintf("toolchain scan %s is a symlink, not trimming toolchains", ToolchainTopDir))
+		return 0, false, nil
+	}
+
 	topEntries, err := os.ReadDir(filepath.Join(l.Path, ToolchainTopDir))
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -110,6 +141,9 @@ func TrimToolchains(l Layout, o Options, now time.Time, note func(string)) (recl
 	}
 	var units []unit
 	var total int64
+	// Residue bytes freed by staging/pending-delete cleanup: never part
+	// of the reclaimable inventory above, reported separately.
+	var residual int64
 	for _, te := range topEntries {
 		if te.Type()&os.ModeSymlink != 0 || !te.IsDir() || !toolenv.Tool(te.Name()).Valid() {
 			continue
@@ -138,9 +172,11 @@ func TrimToolchains(l Layout, o Options, now time.Time, note func(string)) (recl
 			}
 			for _, ve := range versions {
 				name := ve.Name()
-				if strings.HasPrefix(name, stagingPrefix) {
-					// Under the exclusive lease no prepare is concurrent:
-					// a leftover staging directory is dead weight.
+				if strings.HasPrefix(name, stagingPrefix) || strings.HasPrefix(name, trashPrefix) {
+					// Under the exclusive lease no prepare is concurrent and
+					// no reclaim of this cache is concurrent: a leftover
+					// staging or pending-delete directory is dead weight
+					// left by an interrupted prepare or reclaim.
 					if !ve.IsDir() || ve.Type()&os.ModeSymlink != 0 {
 						continue
 					}
@@ -152,8 +188,8 @@ func TrimToolchains(l Layout, o Options, now time.Time, note func(string)) (recl
 						lastErr = rerr
 						continue
 					}
-					reclaimed += freed
-					note(fmt.Sprintf("toolchain reclaimed leftover staging %s", rel))
+					residual += freed
+					note(fmt.Sprintf("toolchain reclaimed leftover residue %s", rel))
 					continue
 				}
 				if ve.Type()&os.ModeSymlink != 0 || !ve.IsDir() {
@@ -196,7 +232,7 @@ func TrimToolchains(l Layout, o Options, now time.Time, note func(string)) (recl
 		if now.Sub(u.mtime) <= o.Retain {
 			break
 		}
-		freed, rerr := removeReleaseDir(root, l.Path, u.rel)
+		freed, rerr := reclaimRelease(root, l.Path, u.rel, note)
 		if rerr != nil {
 			note(fmt.Sprintf("toolchain reclaim %s: %s (kept for retry)", u.rel, oneLineErr(rerr)))
 			failed = true
@@ -206,14 +242,16 @@ func TrimToolchains(l Layout, o Options, now time.Time, note func(string)) (recl
 		reclaimed += freed
 		removed++
 	}
+	// Capacity accounting uses release bytes only; residue bytes are
+	// reported separately so leftover staging/pending-delete cleanup
+	// cannot distort the published-release capacity stats.
 	remaining := total - reclaimed
 	for ; i < len(units) && remaining > o.Capacity; i++ {
 		u := units[i]
 		if now.Sub(u.mtime) < goMtimePrecision {
 			break
 		}
-		before := reclaimed
-		freed, rerr := removeReleaseDir(root, l.Path, u.rel)
+		freed, rerr := reclaimRelease(root, l.Path, u.rel, note)
 		if rerr != nil {
 			note(fmt.Sprintf("toolchain reclaim %s: %s (kept for retry)", u.rel, oneLineErr(rerr)))
 			failed = true
@@ -221,7 +259,7 @@ func TrimToolchains(l Layout, o Options, now time.Time, note func(string)) (recl
 			continue
 		}
 		reclaimed += freed
-		remaining -= reclaimed - before
+		remaining -= freed
 		removed++
 	}
 
@@ -229,10 +267,34 @@ func TrimToolchains(l Layout, o Options, now time.Time, note func(string)) (recl
 	// the toolchain/ top itself.
 	pruneEmptyToolchainDirs(filepath.Join(l.Path, ToolchainTopDir))
 
-	if removed > 0 || reclaimed > 0 {
-		note(fmt.Sprintf("toolchain reclaimed %d bytes across %d releases; %d bytes remain", reclaimed, removed, remaining))
+	if removed > 0 || reclaimed > 0 || residual > 0 {
+		note(fmt.Sprintf("toolchain reclaimed %d bytes across %d releases; %d bytes remain; %d residue bytes from leftovers", reclaimed, removed, remaining, residual))
 	}
-	return reclaimed, failed, lastErr
+	return reclaimed + residual, failed, lastErr
+}
+
+// reclaimRelease atomically moves the release out of its reusable version
+// name (one rename within the same platform directory), then removes the
+// pending-delete copy recursively. Any error leaves a recoverable state:
+// before the rename the release is untouched; after it the residue carries
+// trashPrefix and the next round cleans it under the exclusive lease.
+func reclaimRelease(root *os.Root, rootPath, rel string, note func(string)) (int64, error) {
+	trashRel := filepath.Join(filepath.Dir(rel), fmt.Sprintf("%s%s-%d-%s", trashPrefix, filepath.Base(rel), os.Getpid(), trashToken()))
+	if err := root.Rename(rel, trashRel); err != nil {
+		return 0, err
+	}
+	note(fmt.Sprintf("toolchain release %s moved to %s for pending delete", rel, trashRel))
+	return removeReleaseDir(root, rootPath, trashRel)
+}
+
+// trashToken returns a short random hex suffix so residues from separate
+// interrupted rounds never collide on one name.
+func trashToken() string {
+	var b [4]byte
+	if _, err := crand.Read(b[:]); err != nil {
+		return "000000"
+	}
+	return hex.EncodeToString(b[:])
 }
 
 // splitPlatformDir parses "<goos>-<goarch>". Neither GOOS nor GOARCH
@@ -332,7 +394,7 @@ func releaseLocalSymlink(releaseDir, path string) bool {
 // removed release keeps its error so a later round can retry; consumers
 // never see a half release because the exclusive lease proves no user is
 // concurrent.
-func removeReleaseDir(root *os.Root, rootPath, rel string) (freed int64, err error) {
+func removeReleaseDirFn(root *os.Root, rootPath, rel string) (freed int64, err error) {
 	if !filepath.IsLocal(rel) {
 		return 0, fmt.Errorf("refusing to remove outside tool cache root")
 	}
