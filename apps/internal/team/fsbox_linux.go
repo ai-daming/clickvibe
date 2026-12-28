@@ -316,7 +316,7 @@ func linuxSandboxSpec(ctx context.Context, argv []string, paths sandboxLayout, e
 	if filepath.IsAbs(argv[0]) && tool.Executable != "" && tool.Executable != argv[0] {
 		runArgv[0] = tool.Executable
 	}
-	boxedEnv, err := boxHomeAlias(env, &spec)
+	boxedEnv, err := boxHomeAlias(env, &spec, readOnlyDir)
 	if err != nil {
 		return fsbox.Spec{}, nil, nil, err
 	}
@@ -332,14 +332,18 @@ func linuxSandboxSpec(ctx context.Context, argv []string, paths sandboxLayout, e
 // boundary (Ubuntu curl 8.18 exits 100, "a value or data field grew larger
 // than allowed", once the home-derived candidate path reaches 256 bytes).
 // The writable box alias exposes the same home content at a short sandbox
-// path, and every environment value carrying the host spelling — HOME,
-// USERPROFILE, the XDG directories, the JVM user.home pin — is rewritten
-// onto it, so sandboxed processes only ever see the short spelling. The
-// grants stay at their host paths: only the environment the boxed command
-// receives changes. A launch without a usable HOME entry is returned
-// unchanged (HOME is not on the inherited base environment; only the
-// managed member environment composes it).
-func boxHomeAlias(env []string, spec *fsbox.Spec) ([]string, error) {
+// path. Only authoritative managed path values are rewritten onto it: a
+// value that is the home or a managed path under it (HOME, USERPROFILE,
+// the XDG directories, CLI-state roots) and the structured JVM -Duser.home
+// token — never unrelated values or auth/config payloads. The grants stay
+// at their host paths; the alias only adds a short pathname for the home
+// the launch already approved as writable, and the environment the boxed
+// command receives is the only thing that changes. A launch without a
+// usable HOME entry, a read-only role, or a home that is not an approved
+// writable grant (including the runner's own home, which the boundary
+// exists to hide) keeps the host spellings and the existing fail-closed
+// validation governs it.
+func boxHomeAlias(env []string, spec *fsbox.Spec, readOnlyDir bool) ([]string, error) {
 	var home string
 	for _, kv := range env {
 		if v, ok := strings.CutPrefix(kv, "HOME="); ok && v != "" {
@@ -347,7 +351,19 @@ func boxHomeAlias(env []string, spec *fsbox.Spec) ([]string, error) {
 			break
 		}
 	}
-	if home == "" || !filepath.IsAbs(home) || home == "/" {
+	if home == "" || !filepath.IsAbs(home) || home == "/" || readOnlyDir {
+		return env, nil
+	}
+	// The alias is an alternate pathname of an already approved writable
+	// grant, never an independent write authority.
+	approved := false
+	for _, w := range spec.Writable {
+		if filepath.Clean(w) == home {
+			approved = true
+			break
+		}
+	}
+	if !approved {
 		return env, nil
 	}
 	// Never alias the runner's own home directory (or an ancestor of it):
@@ -368,29 +384,27 @@ func boxHomeAlias(env []string, spec *fsbox.Spec) ([]string, error) {
 	spec.Aliases = append(spec.Aliases, fsbox.Alias{Host: home, Box: box, Writable: true})
 	boxed := make([]string, len(env))
 	for i, kv := range env {
-		boxed[i] = strings.ReplaceAll(kv, home, box)
+		boxed[i] = rewriteBoxHomeValue(kv, home, box)
 	}
 	return boxed, nil
 }
 
-// boxHomeName reduces a home base name to a safe single path element: only
-// lowercase letters, digits, dot, dash and underscore survive, clipped to
-// 32 bytes, with a fixed fallback when nothing survives (member ids are
-// short simple names, so this is only a defensive bound).
-func boxHomeName(base string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(base) {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' {
-			b.WriteRune(r)
-		}
-		if b.Len() >= 32 {
-			break
-		}
+// rewriteBoxHomeValue rewrites one KEY=VALUE entry onto the box spelling:
+// a value that is the managed home or a managed path under it gets its
+// prefix replaced, and the JVM -Duser.home token inside JAVA_TOOL_OPTIONS
+// is rewritten structurally. Every other value passes through untouched.
+func rewriteBoxHomeValue(kv, home, box string) string {
+	key, v, ok := strings.Cut(kv, "=")
+	if !ok {
+		return kv
 	}
-	if b.Len() == 0 {
-		return "member"
+	if v == home || strings.HasPrefix(v, home+string(filepath.Separator)) {
+		return key + "=" + box + strings.TrimPrefix(v, home)
 	}
-	return b.String()
+	if key == "JAVA_TOOL_OPTIONS" && strings.Contains(v, `-Duser.home="`+home+`"`) {
+		return key + "=" + strings.Replace(v, `-Duser.home="`+home+`"`, `-Duser.home="`+box+`"`, 1)
+	}
+	return kv
 }
 
 func linuxIsDir(p string) bool {

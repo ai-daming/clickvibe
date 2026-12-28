@@ -56,54 +56,25 @@ func (t *team) envDirs(id, tmp, art string) ([]string, error) {
 	return append(env, t.toolCacheEnv(tmp)...), nil
 }
 
-// boxHomePath maps one host path onto the short sandbox spelling of the
-// managed identity home when it lies inside it: the sandbox environment is
-// rewritten onto the box spelling (boxHomeAlias), so an --add-dir grant
-// passed to a sandboxed Codex must use the same spelling or the tool would
-// resolve a directory that does not exist inside the box. Paths outside the
-// home are returned unchanged.
-func boxHomePath(env []string, path string) string {
-	var home string
-	for _, kv := range env {
-		if v, ok := strings.CutPrefix(kv, "HOME="); ok && v != "" {
-			home = filepath.Clean(v)
+// boxHomeName reduces a home base name to a safe single path element: only
+// lowercase letters, digits, dot, dash and underscore survive, clipped to
+// 32 bytes, with a fixed fallback when nothing survives (member ids are
+// short simple names, so this is only a defensive bound).
+func boxHomeName(base string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(base) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+		if b.Len() >= 32 {
 			break
 		}
 	}
-	if home == "" || home == "/" || !filepath.IsAbs(path) {
-		return path
+	if b.Len() == 0 {
+		return "member"
 	}
-	clean := filepath.Clean(path)
-	if clean == home || containsPath(home, clean) {
-		return filepath.Join("/home", boxHomeName(filepath.Base(home)), strings.TrimPrefix(clean, home))
-	}
-	return path
+	return b.String()
 }
-
-// writableArgv grants a Codex workspace-write sandbox access to the member's
-// writable paths via --add-dir entries inserted right after the exec
-// subcommand. Read-only sandboxes and non-Codex commands are returned
-// unchanged: an explicitly read-only role is never escalated.
-func writableArgv(argv, env []string) []string {
-	if !isCodexWorkspaceWrite(argv) {
-		return argv
-	}
-	i := slices.Index(argv, "exec")
-	var dirs []string
-	dirs = append(dirs, writableDirs(env)...)
-	for j := range dirs {
-		dirs[j] = boxHomePath(env, dirs[j])
-	}
-	if len(dirs) == 0 || i < 0 {
-		return argv
-	}
-	out := append([]string{}, argv[:i+1]...)
-	for _, d := range dirs {
-		out = append(out, "--add-dir", d)
-	}
-	return append(out, argv[i+1:]...)
-}
-
 func isCodexWorkspaceWrite(argv []string) bool {
 	if !isCodexCLI(argv) {
 		return false
@@ -160,4 +131,23 @@ func writableDirs(env []string) []string {
 		}
 	}
 	return dirs
+}
+func writableArgv(argv, env []string) []string {
+	if !isCodexWorkspaceWrite(argv) {
+		return argv
+	}
+	i := slices.Index(argv, "exec")
+	var dirs []string
+	dirs = append(dirs, writableDirs(env)...)
+	for j := range dirs {
+		dirs[j] = boxHomePath(env, dirs[j])
+	}
+	if len(dirs) == 0 || i < 0 {
+		return argv
+	}
+	out := append([]string{}, argv[:i+1]...)
+	for _, d := range dirs {
+		out = append(out, "--add-dir", d)
+	}
+	return append(out, argv[i+1:]...)
 }

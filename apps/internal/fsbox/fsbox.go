@@ -112,13 +112,15 @@ type Spec struct {
 	// descendants. Host is validated like any read-only grant; Box must be
 	// an absolute non-root path that does not collide with another bind or
 	// tmpfs and is not covered by a Writable grant. Aliases are read-only
-	// unless Writable is set; a writable alias binds its host directory
-	// read-write at the sandbox spelling (the managed identity home is
-	// pinned at a short box path so host path length never leaks into the
-	// sandboxed environment, Issue #1017). A writable grant nested inside an
-	// alias box composes like the read-only-parent case of Writable; a
-	// read-only grant inside a writable alias fails closed, because the
-	// writable box bind would override it.
+	// unless Writable is set; a writable alias is an alternate sandbox
+	// pathname of an already approved Writable host directory — the host
+	// must normalize to exactly one of the Spec.Writable entries, so the
+	// alias never creates an independent write grant (the managed identity
+	// home is pinned at a short box path so host path length never leaks
+	// into the sandboxed environment, Issue #1017). A writable grant nested
+	// inside an alias box composes like the read-only-parent case of
+	// Writable; a read-only grant inside a writable alias fails closed,
+	// because the writable box bind would override it.
 	Aliases []Alias
 	// Symlinks creates sandbox-visible symlinks (not binds) for authorized
 	// canonical files: Link is the new sandbox path and Target the sandbox
@@ -384,6 +386,25 @@ func validate(spec Spec) (layout, error) {
 		}
 		if herr != nil {
 			return layout{}, fmt.Errorf("fsbox alias[%d] host: %w", i, herr)
+		}
+		if a.Writable {
+			// A writable alias is never an independent grant: the host must
+			// be exactly an already approved writable directory, and the
+			// alias only adds a second sandbox pathname for it.
+			approved := false
+			for _, w := range spec.Writable {
+				n, werr := normalizeDir(w)
+				if werr != nil {
+					continue
+				}
+				if n == host {
+					approved = true
+					break
+				}
+			}
+			if !approved {
+				return layout{}, fmt.Errorf("fsbox alias[%d]: writable host %q is not an approved writable grant", i, host)
+			}
 		}
 		if err := rejectHomeAncestor(home, host, "fsbox alias host"); err != nil {
 			return layout{}, err
