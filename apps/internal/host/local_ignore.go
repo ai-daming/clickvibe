@@ -15,11 +15,11 @@
 package host
 
 import (
-	"slices"
 	"context"
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
