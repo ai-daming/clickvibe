@@ -10,6 +10,7 @@ on:
       - 'apps/internal/team/reviewer_default.md'
       - 'docs/issue-contract.md'
       - '.github/workflows/ci.yml'
+      - '.node-version'
       - 'scripts/sync-embedded-protocols.sh'
       - 'scripts/go-test-shard.sh'
   pull_request:
@@ -37,7 +38,7 @@ jobs:
           cache-dependency-path: apps/go.sum
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version-file: .node-version
           cache: npm
           cache-dependency-path: apps/web/package-lock.json
       - name: Check embedded issue contract
