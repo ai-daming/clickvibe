@@ -605,7 +605,11 @@ func (h *feishuHub) process(job fsJob) {
 		h.finishAttempt(att, f)
 		confirmed++
 		// A provider-confirmed reply is quotable context for later turns.
-		h.recordReplyRef(job, id, part)
+		// When this round created or bound an issue (turn.Item), the reply is
+		// the topic's system receipt for exactly that issue: the structured
+		// issue id joins the ledger entry, so disclosed-binding facts stay
+		// precise and never derive from chat text (#999 review fix).
+		h.recordReplyRef(job, id, part, routeIssue)
 	}
 	if confirmed == 0 {
 		// Not a single reply segment was confirmed sent (empty reply,

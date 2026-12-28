@@ -179,8 +179,15 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	// Start flag remains the compatibility equivalent through Event().
 	actions := &chatActions{pending: q.Pending, pendingScope: q.ProposalScope, scopeCapable: q.SupportsProposalScope(), authorized: q.Event() == dialog.TriggerStart, issues: newIssueAccess(ctx, q.Project, desk, q.AssociatedIssues())}
 	// 受控自然语言转交（#999）：仅带关联工单的轮次注入 cv_ticket_note。
-	if assoc := q.AssociatedIssues(); len(assoc) > 0 {
-		actions.note = newRelayAccess(assoc)
+	// 共享话题轮（#999 review fix）的目标集收窄为已在话题内由 Connector
+	// 确认送达的系统绑定事实（SharedIssues 卡片回执）∩ 本轮个人关联：
+	// 个人关联本身不能证明目标已在群内公开或无歧义。
+	roundTargets := q.AssociatedIssues()
+	if sharedSessionRound(q) {
+		roundTargets = intersectIDs(roundTargets, q.SharedIssues)
+	}
+	if len(roundTargets) > 0 {
+		actions.note = newRelayAccess(roundTargets)
 	}
 	// The current event is resolved explicitly (#949): a start round has no
 	// fresh user speech, so its last message — even the assistant's own
@@ -271,15 +278,19 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	if !shared {
 		prompt += actions.issues.associatedContext(actions.issues.roundIDs()) + actions.context()
 	} else {
-		// Shared group-topic round (#999): the association section narrows
-		// to the binding facts already disclosed to the topic — only IDs
-		// that appear in the Connector-rendered disclosable transcript —
-		// so a member can hand off to the team without repeating an issue
-		// number, while private binding details never enter the shared
-		// session. The per-sender discussion context (pending draft etc.)
+		// Shared group-topic round (#999 review fix): the association section
+		// narrows to the binding facts the Connector itself confirmed
+		// disclosed to this topic (structured SharedIssues card-receipt IDs
+		// intersected with this member's associations) — chat transcript
+		// text is never scanned for a binding, and private association
+		// details never enter the shared session. The same disclosed set is
+		// the relay target set built above, so a handoff target is grounded
+		// in a confirmed system binding fact, in topic scope, before any
+		// write. The per-sender discussion context (pending draft etc.)
 		// stays out entirely; authorization still judges exactly this
 		// sender's own words.
-		prompt += actions.issues.topicDisclosedContext(q.SharedMemory)
+		disclosed := intersectIDs(q.AssociatedIssues(), q.SharedIssues)
+		prompt += actions.issues.topicDisclosedContext(disclosed)
 	}
 	media := &materialTurn{inputs: map[string]Attachment{}, limit: dialog.WebMaterialBytes, readFile: func(a Attachment) ([]byte, error) { return desk.Material(ctx, a.ID) }, transcriber: m.transcriber}
 	media.observe = func(a Attachment, b []byte) {
@@ -401,7 +412,7 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 			// 与开工/草稿授权同一套隔离意图核验判定本轮原话是否明确要求向该
 			// 工单转交该内容作为公开评论；目标、内容或可见范围有歧义时不发送，
 			// 给出可操作的澄清请求，零写入。
-			granted, gerr := m.relayAuthorized(ctx, actions.note.spoken, n)
+			granted, gerr := m.relayAuthorized(ctx, actions.note.spoken, n, actions.note.targets())
 			if gerr != nil {
 				return result, gerr
 			}

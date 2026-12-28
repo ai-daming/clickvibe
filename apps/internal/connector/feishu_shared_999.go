@@ -105,6 +105,37 @@ func (e *Engine) fsSpeakerLabel(appID, chat, openID string) string {
 	return tail
 }
 
+// feishuSharedIssueIDsLocked collects, in ledger order, the issue IDs the
+// Connector itself confirmed disclosed to this exact topic: only
+// confirmed-delivered ledger entries count — issue-bound cards (progress,
+// start, audit) and assistant replies the connector sent as that issue's
+// system receipt (a create/bind receipt; the structured Issue field is set
+// at send time from the round's own turn result). Ordinary member or
+// assistant chat text is never scanned — a message merely mentioning an
+// issue id, or one that looks similar, is not a binding fact (#999 review
+// fix). Caller holds e.mu.
+func (e *Engine) feishuSharedIssueIDsLocked(appID, project, chat, root string) []string {
+	if appID == "" || chat == "" || root == "" {
+		return nil
+	}
+	seen := map[string]bool{}
+	var ids []string
+	for _, ref := range e.st.st.Refs {
+		if ref.Issue == "" || seen[ref.Issue] {
+			continue
+		}
+		if ref.Kind != fsRefCard && ref.Kind != fsRefAssistant {
+			continue
+		}
+		if ref.AppID != appID || ref.Project != project || ref.Chat != chat || ref.Root != root {
+			continue
+		}
+		seen[ref.Issue] = true
+		ids = append(ids, ref.Issue)
+	}
+	return ids
+}
+
 // feishuSessionKeyLocked derives the shared topic session boundary from the
 // conversation's persisted, bot-attributed group-topic identity. Empty for
 // p2p, Web, legacy non-attributed and rootless conversations — those keep

@@ -660,6 +660,10 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 	if key := feishuSessionKeyLocked(c); key != "" {
 		q.SessionKey = key
 		q.SharedMemory = e.feishuSharedMemoryLocked(c.Bot, c.Project, c.Chat, c.Root)
+		// Structured disclosed-binding facts (#999 review fix): the issue IDs
+		// the Connector itself confirmed delivered to this topic via bound
+		// cards. Chat text is never scanned for bindings.
+		q.SharedIssues = e.feishuSharedIssueIDsLocked(c.Bot, c.Project, c.Chat, c.Root)
 		// A prior round's model output was not provably disclosed to the
 		// topic: this round asks Intake to rebuild the shared session
 		// generation from the ledger-only transcript (#999). The flag is

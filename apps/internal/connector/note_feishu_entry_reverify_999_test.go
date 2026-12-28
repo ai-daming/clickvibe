@@ -4,6 +4,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -49,6 +50,59 @@ func feishuClarifyScript(dump string) []string {
 P=$(mktemp); cat > "$P"
 { [ -f "$1" ] && printf '\n===INVOKE===\n'; cat "$P"; } >> "$1"
 printf '本次没有发送任何工单评论：你想转交什么内容、发到哪个工单？请直接说明，确认后我再发送。'`, "clarify", dump}
+}
+
+// feishuWrongTargetScript relays with an explicit but wrong issue id
+// (never associated, never disclosed): the tool must refuse and the round
+// must end as a clarification with zero writes.
+func feishuWrongTargetScript(dump string) []string {
+	return []string{"/bin/sh", "-c", `set -eu
+P=$(mktemp); cat > "$P"
+{ [ -f "$1" ] && printf '\n===INVOKE===\n'; cat "$P"; } >> "$1"
+if grep -q '<<<RELAY' "$P"; then
+  curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_authorize_relay","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
+  printf '已核对转交授权。'
+elif [ "${CLICKVIBE_TOOLS#*cv_ticket_note}" != "$CLICKVIBE_TOOLS" ]; then
+  curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_ticket_note","arguments":{"issue":"demo-9","text":"上传还要支持 HEIC"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 22
+  printf '本次没有发送任何工单评论：目标工单无效。'
+else
+  printf '本次没有发送任何工单评论。'
+fi`, "wrong", dump}
+}
+
+// feishuOmitTargetScript calls cv_ticket_note without an issue while the
+// round has several trusted candidates: the tool must refuse (only a
+// unique target may omit the number) and the round clarifies.
+func feishuOmitTargetScript(dump string) []string {
+	return []string{"/bin/sh", "-c", `set -eu
+P=$(mktemp); cat > "$P"
+{ [ -f "$1" ] && printf '\n===INVOKE===\n'; cat "$P"; } >> "$1"
+if grep -q '<<<RELAY' "$P"; then
+  curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_authorize_relay","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
+  printf '已核对转交授权。'
+elif [ "${CLICKVIBE_TOOLS#*cv_ticket_note}" != "$CLICKVIBE_TOOLS" ]; then
+  curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_ticket_note","arguments":{"text":"上传还要支持 HEIC"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 22
+  printf '本次没有发送任何工单评论：目标工单不唯一，请指明要转交到哪个工单。'
+else
+  printf '本次没有发送任何工单评论。'
+fi`, "omit", dump}
+}
+
+// feishuNamedTargetScript relays to an explicitly named target among
+// several trusted candidates; the verbatim content stays the user's words.
+func feishuNamedTargetScript(dump, issue string) []string {
+	return []string{"/bin/sh", "-c", `set -eu
+P=$(mktemp); cat > "$P"
+{ [ -f "$1" ] && printf '\n===INVOKE===\n'; cat "$P"; } >> "$1"
+if grep -q '<<<RELAY' "$P"; then
+  curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_authorize_relay","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
+  printf '已核对转交授权。'
+elif [ "${CLICKVIBE_TOOLS#*cv_ticket_note}" != "$CLICKVIBE_TOOLS" ]; then
+  curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_ticket_note","arguments":{"issue":"'"$2"'","text":"HEIC 反馈也给 demo-2"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 22
+  printf '已按你的要求准备转交。'
+else
+  printf '本次没有发送任何工单评论。'
+fi`, "named", dump, issue}
 }
 
 func isIDByte(b byte) bool {
@@ -189,6 +243,93 @@ func TestFeishuGroupRelayEntryReverify999(t *testing.T) {
 		t.Fatalf("ambiguous round wrote extra comments: %+v", cs)
 	}
 	assertTodo(2)
+
+	// 5) 未公开私有绑定 + 群消息提到同/相似编号：demo-2 只私有关联到本
+	// 会话（无任何话题内系统回执或卡片），成员消息文字提到 demo-2 也不
+	// 能把它变成公开绑定；换一个明确但无效的编号同样被拒。
+	ft.eng.mu.Lock()
+	c := ft.eng.st.st.Convs["c1"]
+	if c == nil {
+		ft.eng.mu.Unlock()
+		t.Fatalf("conversation c1 missing")
+	}
+	c.Issues = append(c.Issues, issueLink{ID: "demo-2", At: time.Now()})
+	saveErr := ft.eng.st.save()
+	bot, proj, chat, root := c.Bot, c.Project, c.Chat, c.Root
+	ft.eng.mu.Unlock()
+	if saveErr != nil {
+		t.Fatalf("bind private association: %v", saveErr)
+	}
+	disclosedIDs := func() []string {
+		ft.eng.mu.Lock()
+		defer ft.eng.mu.Unlock()
+		return ft.eng.feishuSharedIssueIDsLocked(bot, proj, chat, root)
+	}
+	dumpPrivate := dir + "/prompt-alice-private.txt"
+	ft.eng.cfg.setModel(t, feishuWrongTargetScript(dumpPrivate))
+	if got := send("om_r7", "顺便告诉团队，demo-2 和相似的 demo-11 也要支持 HEIC，转交给 demo-2"); !strings.Contains(got, "没有发送") {
+		t.Fatalf("private-target relay must clarify, got %q", got)
+	}
+	if cs := deskUserComments(t, ft.desk, "demo", issue); len(cs) != 1 {
+		t.Fatalf("private-target round wrote comments: %+v", cs)
+	}
+	if ids := disclosedIDs(); len(ids) != 1 || ids[0] != issue {
+		t.Fatalf("chat text must never create a disclosed binding, got %v", ids)
+	}
+	if cs, err := ft.desk.Comments(t.Context(), "demo", "demo-2"); err != nil || len(cs) > 0 {
+		t.Fatalf("demo-2 comments: %+v err=%v", cs, err)
+	}
+	assertTodo(2)
+	privatePrompt := readDump(t, dumpPrivate)
+	if !strings.Contains(privatePrompt, "已关联以下工单（ID 由系统提供，模型不能增删或扩大关联）：#"+issue) ||
+		strings.Contains(privatePrompt, "#demo-2。") {
+		t.Fatalf("private association must stay out of the shared association section")
+	}
+
+	// 6) 多个可信候选：Connector 给 demo-2 记入话题内已确认送达的卡片
+	// 台账后，可信目标变为两个；省略编号必须澄清，不猜测发送。
+	ft.eng.mu.Lock()
+	c2 := ft.eng.st.st.Convs["c1"]
+	job := fsJob{AppID: c2.Bot, Project: c2.Project, Chat: c2.Chat, Root: c2.Root, User: c2.User, Who: c2.User, Kind: fsChatGrp}
+	ft.eng.mu.Unlock()
+	if err := ft.hub.recordFSRef(fsCardRef(job, "om_card_demo2", "demo-2", "progress")); err != nil {
+		t.Fatalf("record demo-2 card ref: %v", err)
+	}
+	if ids := disclosedIDs(); len(ids) != 2 {
+		t.Fatalf("disclosed bindings after confirmed card, got %v", ids)
+	}
+	dumpOmit := dir + "/prompt-alice-omit.txt"
+	ft.eng.cfg.setModel(t, feishuOmitTargetScript(dumpOmit))
+	if got := send("om_r8", "顺便告诉团队，上传还要支持 HEIC"); !strings.Contains(got, "没有发送") {
+		t.Fatalf("multi-candidate omit-number relay must clarify, got %q", got)
+	}
+	if cs := deskUserComments(t, ft.desk, "demo", issue); len(cs) != 1 {
+		t.Fatalf("omit round wrote comments: %+v", cs)
+	}
+	assertTodo(2)
+
+	// 7) 多候选下明确指定可信目标：只发送指定内容到指定工单，另一工单
+	// 零写入，待办保留。
+	dumpNamed := dir + "/prompt-alice-named.txt"
+	ft.eng.cfg.setModel(t, feishuNamedTargetScript(dumpNamed, issue))
+	if got := send("om_r9", "把「HEIC 反馈也给 demo-2」转交给 "+issue+"，作为公开评论发给团队"); !strings.Contains(got, "转交") {
+		t.Fatalf("named-target relay reply: %q", got)
+	}
+	cs = deskUserComments(t, ft.desk, "demo", issue)
+	if len(cs) != 2 || cs[1].Text != "HEIC 反馈也给 demo-2" {
+		t.Fatalf("named relay comments: %+v", cs)
+	}
+	if cs2, err := ft.desk.Comments(t.Context(), "demo", "demo-2"); err != nil || len(cs2) > 0 {
+		t.Fatalf("demo-2 must stay comment-free: %+v err=%v", cs2, err)
+	}
+	assertTodo(3)
+	// 隔离意图核验的 invoke 必须携带系统提供的可信候选集，且多候选时
+	// 明确要求原话指名目标。
+	namedPrompt := readDump(t, dumpNamed)
+	if !strings.Contains(namedPrompt, "System-provided trusted target set: #"+issue+"、#demo-2") ||
+		!strings.Contains(namedPrompt, "the message must name this exact target explicitly") {
+		t.Fatalf("multi-candidate relay invoke must carry the candidate set and the naming requirement")
+	}
 
 	// 模型实际看到的上下文（脚本模型落盘的 prompt）：
 	// 转交轮 —— 发言人边界、共享话题记忆（带发言人尾号）、个人关联工单、

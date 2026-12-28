@@ -314,6 +314,15 @@ type Request struct {
 	// It is a one-shot flag: the Connector clears it after attaching it to
 	// exactly one request. Per-conversation rounds never set it.
 	SharedRebuild bool `json:"shared_rebuild,omitempty"`
+	// SharedIssues (#999) lists the issue IDs the Connector itself confirmed
+	// disclosed to this exact shared topic: each one is backed by a
+	// confirmed-delivered ledger entry carrying the structured issue id (an
+	// issue-bound card, or an assistant reply sent as that issue's system
+	// receipt), never by chat text. It is the structured trust basis for
+	// a shared round's association section and controlled relay targets;
+	// an issue a member merely mentions in chat — or one privately
+	// associated but never carded into the topic — never appears here.
+	SharedIssues []string `json:"shared_issues,omitempty"`
 }
 
 // AssociatedIssues returns the round's associated issue IDs, deduplicated

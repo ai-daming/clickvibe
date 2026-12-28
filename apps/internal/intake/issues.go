@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -141,26 +140,31 @@ func (a *issueAccess) associatedContext(ids []string) string {
 func (a *issueAccess) roundIDs() []string { return a.associated }
 
 // topicDisclosedContext renders the shared-topic round's association
-// section (#999): only the associated IDs already disclosed to the topic —
-// they appear verbatim in the Connector-rendered SharedMemory transcript
-// (for example a create receipt the topic received) — count as trusted
-// context. Associations the topic never saw stay out: a shared session
-// must not carry any member's private binding details, and a participant
-// without associations renders nothing.
-func (a *issueAccess) topicDisclosedContext(mem []dialog.Message) string {
-	var disclosed []string
-	for _, id := range a.associated {
-		if id == "" {
-			continue
-		}
-		for _, m := range mem {
-			if strings.Contains(m.Text, id) {
-				disclosed = append(disclosed, id)
-				break
-			}
+// section (#999) from the caller-precomputed disclosed set: the
+// intersection of this member's associations with the Connector's
+// structured SharedIssues facts (confirmed-delivered, issue-bound card
+// ledger entries). Chat transcript text is never scanned — a message
+// mentioning an id, or a similar one, proves nothing (#999 review fix).
+// Associations the topic never saw stay out: a shared session must not
+// carry any member's private binding details, and a participant without
+// disclosed associations renders nothing.
+func (a *issueAccess) topicDisclosedContext(disclosed []string) string {
+	return a.associatedContext(disclosed)
+}
+
+// intersectIDs returns, in a's order, the ids present in both sets.
+func intersectIDs(a, b []string) []string {
+	set := make(map[string]bool, len(b))
+	for _, id := range b {
+		set[id] = true
+	}
+	var out []string
+	for _, id := range a {
+		if id != "" && set[id] {
+			out = append(out, id)
 		}
 	}
-	return a.associatedContext(disclosed)
+	return out
 }
 
 // prefixEach prefixes each id, keeping the caller's order.

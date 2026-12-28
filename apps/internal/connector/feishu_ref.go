@@ -255,14 +255,17 @@ func (h *feishuHub) recordUserRef(job fsJob) {
 }
 
 // recordReplyRef persists the reference of one reply the bot actually sent
-// (provider confirmed the message id). Same best-effort convention as
-// recordUserRef.
-func (h *feishuHub) recordReplyRef(job fsJob, msgID, text string) {
+// (provider confirmed the message id). issue carries the structured issue
+// id when this exact reply is the topic's system receipt for that issue
+// (a create or bind receipt the connector itself sent); it is empty for
+// ordinary replies. Same best-effort convention as recordUserRef.
+func (h *feishuHub) recordReplyRef(job fsJob, msgID, text, issue string) {
 	if msgID == "" {
 		return
 	}
 	ref := fsAssistantRef(job, msgID)
 	ref.Text = clipRunes(text, fsMaxContentRunes)
+	ref.Issue = issue
 	if err := h.recordFSRef(ref); err != nil {
 		h.logf("intake: feishu 引用记录保存失败（回复已送达，后续引用该回复可能不可见）：%s", errMessage(err, h.secrets))
 	}

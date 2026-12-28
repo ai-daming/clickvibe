@@ -81,17 +81,49 @@ func TestRelayToolRefusesOutsideAssociation(t *testing.T) {
 	}
 }
 
-// 缺目标或缺内容：拒绝并要求澄清，不猜测发送。
+// 缺目标或缺内容：拒绝并要求澄清，不猜测发送；唯一可信目标允许省略
+	// 编号（#999 review fix），多候选时省略编号必须拒绝。
 func TestRelayToolRefusesAmbiguous(t *testing.T) {
-	a := newRelayAccess([]string{"1001"})
-	for _, args := range []string{`{"text":"x"}`, `{"issue":"1001"}`, `{"issue":"","text":"x"}`, `{"issue":"1001","text":"  "}`} {
-		res := relayResult(t, a, args)
-		if !res.IsError {
-			t.Fatalf("args %q should be refused", args)
-		}
+	for _, tc := range []struct {
+		name       string
+		associated []string
+		args       string
+		wantIssue  string
+	}{
+		{"multi omit refused", []string{"1001", "1002"}, `{"text":"x"}`, ""},
+		{"multi empty omit refused", []string{"1001", "1002"}, `{"issue":"","text":"x"}`, ""},
+		{"unique omit filled", []string{"1001"}, `{"text":"顺便告诉团队，上传还需要支持 HEIC"}`, "1001"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newRelayAccess(tc.associated)
+			a.setSpoken("顺便告诉团队，上传还需要支持 HEIC")
+			res := relayResult(t, a, tc.args)
+			if tc.wantIssue == "" {
+				if !res.IsError {
+					t.Fatalf("args %q should be refused", tc.args)
+				}
+				if a.note() != nil {
+					t.Fatalf("refused call must not record a note")
+				}
+				return
+			}
+			if res.IsError {
+				t.Fatalf("unique-target omit should fill #%s, got %v", tc.wantIssue, resErrText(t, res))
+			}
+			if n := a.note(); n == nil || n.Issue != tc.wantIssue {
+				t.Fatalf("captured note = %+v", n)
+			}
+		})
 	}
-	if a.note() != nil {
-		t.Fatalf("ambiguous calls must not record a note")
+	// 缺内容仍然拒绝，无论候选几个。
+	for _, assoc := range [][]string{{"1001"}, {"1001", "1002"}} {
+		a := newRelayAccess(assoc)
+		a.setSpoken("顺便告诉团队，上传还需要支持 HEIC")
+		for _, args := range []string{"{}", `{"issue":"1001"}`, `{"issue":"1001","text":"  "}`} {
+			if res := relayResult(t, a, args); !res.IsError {
+				t.Fatalf("assoc %v args %q should be refused", assoc, args)
+			}
+		}
 	}
 }
 

@@ -131,14 +131,14 @@ func TestFSQuoteRecordUserAndReply(t *testing.T) {
 	if got, ok := hub.resolveFSRef(job, "om_in"); !ok || got.Text != job.Text {
 		t.Fatalf("user ref must resolve after record: %+v ok=%v", got, ok)
 	}
-	hub.recordReplyRef(job, "om_reply", "已收到，目标分支？")
+	hub.recordReplyRef(job, "om_reply", "已收到，目标分支？", "")
 	replyJob := job
 	replyJob.MsgID = "om_next"
 	if got, ok := hub.resolveFSRef(replyJob, "om_reply"); !ok || got.Kind != fsRefAssistant || got.Author != "cli_a" {
 		t.Fatalf("assistant ref must resolve: %+v ok=%v", got, ok)
 	}
 	// An unconfirmed reply (no message id) records nothing.
-	hub.recordReplyRef(job, "", "丢失")
+	hub.recordReplyRef(job, "", "丢失", "")
 	if _, ok := hub.resolveFSRef(replyJob, ""); ok {
 		t.Fatal("empty id must never record")
 	}
@@ -274,7 +274,7 @@ func TestFSQuoteInvalidRefLogsAndContinues(t *testing.T) {
 	hub.recordUserRef(bad) // must log-and-continue, not panic
 	done := make(chan struct{})
 	go func() {
-		hub.recordReplyRef(job, "om_reply", "ok")
+		hub.recordReplyRef(job, "om_reply", "ok", "")
 		close(done)
 	}()
 	select {

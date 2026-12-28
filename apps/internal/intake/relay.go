@@ -55,10 +55,15 @@ func (r *relayAccess) setSpoken(spoken string) {
 // enabled reports whether the tool may act this round.
 func (r *relayAccess) enabled() bool { return r.spoken != "" }
 
-// captured returns the round's recorded relay request, or nil.
+// note returns the round's recorded relay request, or nil.
 func (r *relayAccess) note() *dialog.RelayNote {
 	return r.captured
 }
+
+// targets returns this round's trusted relay target set: the round's fixed
+// associations, already narrowed by the service on a shared round to the
+// Connector's confirmed topic-disclosed binding facts (#999 review fix).
+func (r *relayAccess) targets() []string { return r.associated }
 
 // relayClarification is the actionable clarification returned when the
 // isolated relay-intent verification does not confirm an explicit,
@@ -94,14 +99,23 @@ func (r *relayAccess) tools(h modeltools.Handler) modeltools.Handler {
 		}
 		issue := strings.TrimSpace(q.Issue)
 		text := strings.TrimSpace(q.Text)
+		// 单一可信目标（#999 review fix）：目标由系统上下文唯一确定时才允
+		// 许省略编号；多个候选或无候选一律澄清，绝不猜测。先归一化目标，
+		// 再进入统一的校验链，避免省略编号绕过任何后续检查。
+		if issue == "" {
+			switch {
+			case len(r.associated) == 1:
+				issue = r.associated[0]
+			default:
+				return modeltools.Reply("", errors.New("目标工单不唯一，禁止省略编号转交；请向用户澄清要转交哪个工单"))
+			}
+		}
 		switch {
 		case !r.enabled():
 			// No trusted current speech this round: quotes, history and
 			// boundary-less legacy messages cannot authorize a relay, and a
 			// forged or premature call is refused before anything is recorded.
 			return modeltools.Reply("", errors.New("本轮没有可判定的当前原话，禁止转交；转交授权只能来自用户本条消息的明确原话"))
-		case issue == "":
-			return modeltools.Reply("", errors.New("缺少目标工单：目标不明确时不得转交，请向用户澄清"))
 		case !slices.Contains(r.associated, issue):
 			return modeltools.Reply("", errors.New("目标工单不在本轮已关联工单内，禁止转交；请向用户澄清"))
 		case text == "":
