@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ApiError, apiGet, apiPost, discussionTimeout } from '../api/client'
 import type { Attachment, ConfirmResult, ConvView, DraftView, TalkTurn, TicketRecordRef } from '../api/types'
 import { outcomeUnknown } from '../lib/writeintent'
+import { authorizedStartRound } from './scopeGroups957'
 
 type Decision =
   | { kind: 'confirm'; version: number; ack: string[]; reuse?: string; draftKey: string }
@@ -85,9 +86,14 @@ export function draftKey(draft: DraftView) {
 }
 
 function stillCurrent(operation: Decision, conv: ConvView) {
-  // #957: a multi-item scope start binds to the active scope's round token;
-  // the legacy single-item start keeps the dev_round comparison.
-  if (operation.kind === 'start') return operation.round === conv.dev_round || operation.round === conv.active_scope?.round
+  // #957: a multi-item scope start is executable only through the same
+  // fact the Connector verifies — the active scope's round is still the
+  // live DevRound token (unpaused). Legacy single-item start keeps the
+  // dev_round comparison.
+  if (operation.kind === 'start') {
+    if (conv.active_scope) return operation.round === authorizedStartRound(conv)
+    return operation.round === conv.dev_round
+  }
   const current = pendingDraft(conv)
   return !!current && operation.draftKey === draftKey(current.view)
 }

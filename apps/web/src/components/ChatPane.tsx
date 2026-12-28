@@ -13,7 +13,7 @@ import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionS
 import { useBodyDecision } from './useBodyDecision'
 import { draftKey, pendingDraft, pendingTalk, useIntakeOperation } from './intakeOperation'
 import { ActiveScopeCard, StartGroupCard } from './ScopeCards957'
-import { scopeTitles } from './scopeGroups957'
+import { authorizedStartRound, type ItemLookup } from './scopeGroups957'
 import type { OpsLocateTarget } from './ops/contracts'
 
 export { devDividerApplies, devDividerIndex } from './ChatTimeline'
@@ -57,6 +57,10 @@ interface Props extends ApprovalProps {
   // #952: in-app read-only navigation to one of the conversation's verified
   // associations (existing project+issue entry; never creates a link).
   onOpenIssue?: (project: string, issue: string) => void
+  // #957: the host's authoritative per-(project+issue) ticket snapshot
+  // (Workspace itemFacts); start-group items join live issue status by
+  // actual issue ID only — no independent polling or status source.
+  itemFor?: ItemLookup
   // #953: quote carried from a ticket detail ("就此提问"). Rendered as a
   // removable chip; removal is local, and onQuoteRemove lets the workspace
   // clear its own copy so the quote does not reappear on return.
@@ -99,7 +103,7 @@ const ACTION_LABELS: Record<string, string> = {
   reject_body: '拒绝正文修改',
 }
 
-function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, roundTimeoutMs, onLocate, detailRead, bodyDecisionStore, readIntakeSnapshot, bodyTabHint, targetBranch, onOpenProjectRules, onOpenIssue, quote: quoteProp, onQuoteRemove, scrollContainerRef, ...approval }: Props) {
+function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, roundTimeoutMs, onLocate, detailRead, bodyDecisionStore, readIntakeSnapshot, bodyTabHint, targetBranch, onOpenProjectRules, onOpenIssue, itemFor, quote: quoteProp, onQuoteRemove, scrollContainerRef, ...approval }: Props) {
   const { actionBusy, onActionBusyChange, onConflict, onRefresh } = approval
   const devMode = !!conv.issue_id
   // #999: continued discussion is the only route. A bound conversation
@@ -445,14 +449,20 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     detailRead,
   })
 
-  // Issue #957: the exact recoverable group is the latest failed group of
-  // the conversation's current, unpaused start round. Only that group may
-  // offer the resume action; paused or superseded groups stay read-only,
-  // and its resume is the round's single action entry (no second start
-  // button on the scope panel for the same round).
-  const recoverGroup = conv.active_scope && !conv.active_scope.paused
-    ? [...(conv.start_groups ?? [])].reverse().find((g) => g.phase === 'failed' && g.round === conv.active_scope!.round)
+  // Issue #957: the exact executable capability is the Connector's own
+  // fact — a non-paused active scope whose round is still the
+  // conversation's live DevRound token. Start and retry use that one
+  // authorized round. The retryable group is the latest group of that round
+  // while it is not done: Connector StartDevelopment resumes a running
+  // group by facts without resubmitting, and re-authorizes a failed group
+  // (pre-write conflict) as a fresh revision/group under the same token.
+  // Paused, consumed or superseded groups stay read-only. Only that exact
+  // group offers the retry action, so a round has exactly one action entry.
+  const authorizedRound = authorizedStartRound(conv)
+  const currentRoundGroup = authorizedRound
+    ? [...(conv.start_groups ?? [])].reverse().find((g) => g.round === authorizedRound)
     : undefined
+  const recoverGroup = currentRoundGroup && currentRoundGroup.phase !== 'done' ? currentRoundGroup : undefined
 
   const actionsDisabled = actionBusy || !!pendingAction || bodyDecision.busy
 
@@ -493,10 +503,12 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
               <StartGroupCard
                 key={group.id}
                 group={group}
-                titles={scopeTitles(conv.active_scope?.scope.items)}
+                project={conv.project}
+                itemFor={itemFor}
                 resumable={group.id === recoverGroup?.id}
                 disabled={!modelEnabled || intake.running || !!intake.pending}
                 onResume={() => void intake.decide({ kind: 'start', round: group.round })}
+                onOpenIssue={onOpenIssue}
               />
             ))}
           </div>
@@ -504,9 +516,12 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         {conv.active_scope && !draft && (
           <ActiveScopeCard
             active={conv.active_scope}
+            authorized={!!authorizedRound}
             disabled={!modelEnabled || intake.running || !!intake.pending}
-            resuming={recoverGroup?.round === conv.active_scope.round}
-            onStart={() => void intake.decide({ kind: 'start', round: conv.active_scope!.round })}
+            resuming={!!recoverGroup}
+            onStart={() => {
+              if (authorizedRound) void intake.decide({ kind: 'start', round: authorizedRound })
+            }}
           />
         )}
         {!conv.active_scope && conv.dev_round && !draft && (

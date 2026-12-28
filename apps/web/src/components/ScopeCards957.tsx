@@ -1,5 +1,9 @@
 import type { ActiveScopeView, ScopeItemOutcomeView, StartGroupView } from '../api/types'
-import { groupCountsText, groupPhaseLabel, itemIdentity, itemStateLabel, scopeItemCount, unresolvedDuplicate } from './scopeGroups957'
+import { chatIssueStatus } from './chatIssueState'
+import {
+  groupCountsText, groupItemTitle, groupPhaseLabel, itemIdentity, itemStateLabel,
+  scopeItemCount, unresolvedDuplicate, type ItemLookup,
+} from './scopeGroups957'
 
 // Issue #957: Web presentation of the conversation's active multi-item
 // scope and its persisted per-start receipts. Both panels render only
@@ -12,21 +16,23 @@ function depsLabel(item: { depends_on?: string[] }) {
   return `依赖 ${item.depends_on.join('、')}`
 }
 
-function itemLineLabel(item: ScopeItemOutcomeView, titles?: Record<string, string>) {
-  const parts = [itemIdentity(item, titles), itemStateLabel(item.state)]
-  if (item.withdrawn) parts.push('已撤回，不参与放行')
+function itemLineLabel(item: ScopeItemOutcomeView, title?: string) {
+  const parts = [itemIdentity(item, title), itemStateLabel(item.state)]
+  if (item.withdrawn) parts.push('已撤回（不放行）')
   const deps = depsLabel(item)
   if (deps) parts.push(deps)
   return parts.join(' · ')
 }
 
 // The current scope panel: exact item count, per-item titles, dependencies
-// and reuse choices, and exactly one start entry bound to the round token.
-// `resuming` marks that this round's recoverable resume lives on the failed
-// start group's card: the resume button there is the round's single action
-// entry, so this panel offers no second one.
-export function ActiveScopeCard({ active, disabled, resuming, onStart }: {
+// and reuse choices, and exactly one start entry bound to the authorized
+// round token. `resuming` marks that this round's recoverable retry lives on
+// the incomplete start group's card: that retry is the round's single
+// action entry, so this panel offers no second one. Without a live
+// authorized round token (consumed/expired/paused) no start entry renders.
+export function ActiveScopeCard({ active, authorized, disabled, resuming, onStart }: {
   active: ActiveScopeView
+  authorized: boolean
   disabled?: boolean
   resuming?: boolean
   onStart: () => void
@@ -58,7 +64,9 @@ export function ActiveScopeCard({ active, disabled, resuming, onStart }: {
       {active.paused ? (
         <p role="status" data-testid="scope-paused">已按你的要求暂缓，本范围暂不能开工；需要继续时可再确认。</p>
       ) : resuming ? (
-        <p role="status" data-testid="scope-resuming">上次开工已中断；可在下方对应开工组继续完成剩余项。</p>
+        <p role="status" data-testid="scope-resuming">上次开工尚未完成；可在下方对应开工组继续处理剩余项。</p>
+      ) : !authorized ? (
+        <p role="status" data-testid="scope-not-authorized">当前范围没有有效的开工授权；继续发送消息讨论后可重新获得开工入口。</p>
       ) : (
         <button type="button" data-testid="start-scope-development" disabled={disabled || undecided.length > 0}
           onClick={onStart}
@@ -71,22 +79,35 @@ export function ActiveScopeCard({ active, disabled, resuming, onStart }: {
 }
 
 // One persisted receipt per start. Groups render in the order the server
-// recorded; each keeps its own counts, reason and resume hint even after a
-// later start or an interruption. Retry is offered only for the exact
-// recoverable group (current, unpaused round) and only while no start or
-// answer is already running or pending and the model is available.
-export function StartGroupCard({ group, titles, resumable, disabled, onResume }: {
+// recorded; each keeps its own counts, reason and retry hint even after a
+// later start or an interruption. Titles come from the group's own durable
+// facts or the existing issue snapshot by actual issue ID — never by
+// joining a previous group's local IDs against the current active scope.
+// The live per-issue status is a separate, clearly labelled Workspace
+// snapshot fact; the group's own running/created states describe only the
+// opening receipt and never stand in for live issue status.
+export function StartGroupCard({ group, project, itemFor, resumable, disabled, onResume, onOpenIssue }: {
   group: StartGroupView
-  titles?: Record<string, string>
+  project: string
+  itemFor?: ItemLookup
   resumable?: boolean
   disabled?: boolean
   onResume?: () => void
+  onOpenIssue?: (project: string, issue: string) => void
 }) {
-  // Human-readable group label from the proposal item titles; the opaque
-  // group ID stays only as the fallback when no titles resolve.
-  const labels = group.items.map((item) => titles?.[item.local_id]).filter(Boolean) as string[]
-  const label = labels.length > 0
-    ? `开工组（${labels[0]}${labels.length > 1 ? ` 等 ${labels.length} 项` : ''}）`
+  const rows = group.items.map((item) => {
+    const title = groupItemTitle(item, project, itemFor)
+    // Only a confirmed actual issue ID has live status. Missing snapshot
+    // facts stay guarded as the shared 「状态待确认」 wording; an item that
+    // has no issue yet never shows a live ticket status.
+    const liveStatus = item.issue_id && itemFor
+      ? chatIssueStatus(itemFor(project, item.issue_id))
+      : undefined
+    return { item, title, liveStatus }
+  })
+  const resolvedTitles = rows.map((row) => row.title).filter(Boolean) as string[]
+  const label = resolvedTitles.length > 0
+    ? `开工组（${resolvedTitles[0]}${group.items.length > 1 ? ` 等 ${group.items.length} 项` : ''}）`
     : `开工组 ${group.id}`
   return (
     <div className="space-y-1 rounded-xl bg-surfaceRaised px-3 py-2 text-sm ring-1 ring-line" data-testid="start-group">
@@ -94,14 +115,30 @@ export function StartGroupCard({ group, titles, resumable, disabled, onResume }:
         {label} · {groupPhaseLabel(group.phase)} · {groupCountsText(group)}
       </p>
       <ul className="space-y-0.5">
-        {group.items.map((item) => (
-          <li key={item.local_id} className="break-words text-inkMuted">{itemLineLabel(item, titles)}</li>
+        {rows.map(({ item, title, liveStatus }, index) => (
+          <li key={`${item.local_id}\u0000${item.key ?? ''}\u0000${index}`} className="break-words text-inkMuted">
+            <span>{itemLineLabel(item, title)}</span>
+            {liveStatus && (
+              <span data-testid="start-group-item-status" className="text-inkMuted"> · 工单状态：{liveStatus}</span>
+            )}
+            {item.issue_id && onOpenIssue && (
+              <button
+                type="button"
+                data-testid="start-group-open-issue"
+                aria-label={`查看工单 #${item.issue_id}`}
+                onClick={() => onOpenIssue(project, item.issue_id!)}
+                className="ml-2 text-accent underline hover:text-ink"
+              >
+                查看工单 #{item.issue_id}
+              </button>
+            )}
+          </li>
         ))}
       </ul>
-      {group.phase === 'failed' && group.reason && (
+      {group.phase !== 'done' && group.reason && (
         <p role="alert" className="text-danger" data-testid="start-group-reason">中断原因：{group.reason}</p>
       )}
-      {group.phase === 'failed' && resumable && onResume && (
+      {group.phase !== 'done' && resumable && onResume && (
         <button type="button" data-testid="start-group-resume" onClick={onResume} disabled={disabled}
           className="rounded-md border border-line px-2 py-0.5 text-xs text-ink hover:bg-surface disabled:opacity-50">
           继续完成剩余项

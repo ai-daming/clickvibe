@@ -1,14 +1,16 @@
-import type { ActiveScopeView, DeskItemStateView, ProposalItemView, StartGroupView, ScopeItemOutcomeView } from '../api/types'
+import type { ActiveScopeView, ConvView, DeskItemStateView, Item, ProposalItemView, StartGroupView, ScopeItemOutcomeView } from '../api/types'
 
 // Issue #957: presentation helpers for the conversation's active multi-item
 // scope and its appended per-start receipts. Display-only: everything shown
 // here is a server fact from ConvView.active_scope / ConvView.start_groups;
 // the client never infers a count, a success or a replacement.
 
+export type ItemLookup = (project: string, issue: string) => Item | undefined
+
 // Desk item state wording. `unknown` deliberately reads as unconfirmed, and
 // a withdrawn item is a scope fact, never a creation failure.
 const ITEM_STATE_LABELS: Record<DeskItemStateView, string> = {
-  pending: '等待执行',
+  pending: '待开工',
   created: '已创建',
   reused: '已沿用',
   released: '已放行',
@@ -60,23 +62,26 @@ export function groupCounts(group: StartGroupView) {
   return { total: group.items.length, created, reused, released, pending, undetermined, blocked, withdrawn }
 }
 
-// Human-readable identity of one item line: the proposal/item title when
+// Historical title bug guard: a previous group's local IDs can repeat in
+// the current active scope, so a group title is never joined against the
+// current scope. Resolution uses the durable title carried by the group's
+// own receipt first, then the existing issue title by actual issue ID from
+// the Workspace snapshot, and only then the group item's local fallback.
+export function groupItemTitle(item: ScopeItemOutcomeView, project: string, itemFor?: ItemLookup): string | undefined {
+  const durable = item.title?.trim()
+  if (durable) return durable
+  if (!item.issue_id || !itemFor) return undefined
+  const issueTitle = itemFor(project, item.issue_id)?.issue.title?.trim()
+  return issueTitle || undefined
+}
+
+// Human-readable identity of one item line: the durable/issue title when
 // known, the actual issue ID kept verbatim once confirmed, and the
 // technical local ID only as the last fallback.
-export function itemIdentity(item: ScopeItemOutcomeView, titles?: Record<string, string>) {
-  const title = titles?.[item.local_id]
+export function itemIdentity(item: ScopeItemOutcomeView, title?: string) {
   if (title) return item.issue_id ? `${title}（#${item.issue_id}）` : title
   if (item.issue_id) return `#${item.issue_id}`
   return item.local_id
-}
-
-// Resolve group item titles from the active scope's proposal items by
-// local ID; unknown local IDs stay unresolved (undefined entries).
-export function scopeTitles(items?: ProposalItemView[]) {
-  if (!items?.length) return undefined
-  const titles: Record<string, string> = {}
-  for (const item of items) titles[item.local_id] = item.title
-  return titles
 }
 
 // Counts summary line of one group, only naming the numbers that exist —
@@ -84,13 +89,13 @@ export function scopeTitles(items?: ProposalItemView[]) {
 // so the stopped-short state names exactly what did and did not happen.
 export function groupCountsText(group: StartGroupView) {
   const c = groupCounts(group)
-  const parts: string[] = [`共 ${c.total} 项`, `新建 ${c.created}`]
+  const parts: string[] = [`共 ${c.total} 项`, `已建 ${c.created + c.reused}`, `新建 ${c.created}`]
   if (c.reused) parts.push(`沿用 ${c.reused}`)
-  if (c.released || group.phase === 'failed') parts.push(`已放行 ${c.released}`)
-  if (c.pending) parts.push(`等待执行 ${c.pending}`)
+  parts.push(`已放行 ${c.released}`)
+  if (c.pending) parts.push(`待开工 ${c.pending}`)
   if (c.blocked) parts.push(`受阻 ${c.blocked}`)
   if (c.undetermined) parts.push(`结果未确认 ${c.undetermined}`)
-  if (c.withdrawn) parts.push(`已撤回 ${c.withdrawn}（不参与放行）`)
+  if (c.withdrawn) parts.push(`已撤回 ${c.withdrawn}（不放行）`)
   return parts.join(' · ')
 }
 
@@ -98,9 +103,13 @@ export function scopeItemCount(active: ActiveScopeView) {
   return active.scope.items.length
 }
 
-// A start entry is offered only for an unpaused active scope; the exact
-// round token the Connector issued binds the click, exactly like the
-// legacy single-item button.
-export function scopeStartable(active: ActiveScopeView | undefined): boolean {
-  return !!active && !active.paused
+// The exact start capability the Connector authorizes: the durable active
+// scope is present, not paused, and its round token is still the
+// conversation's live DevRound token (the same fact StartDevelopment
+// verifies). Without that token neither start nor retry is executable.
+export function authorizedStartRound(conv: Pick<ConvView, 'active_scope' | 'dev_round'>): string | undefined {
+  const active = conv.active_scope
+  if (!active || active.paused) return undefined
+  if (!conv.dev_round || conv.dev_round !== active.round) return undefined
+  return active.round
 }
