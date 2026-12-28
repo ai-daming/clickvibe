@@ -24,9 +24,20 @@ type cardPost struct {
 }
 
 type cardFake struct {
-	mu          sync.Mutex
-	fail        bool
-	failStatus  int // HTTP status used when fail is set (0 means 500)
+	mu         sync.Mutex
+	fail       bool
+	failStatus int // HTTP status used when fail is set (0 means 500)
+	// deliverThenFail makes the POST handler record the card into the chat
+	// history (the platform processed the request) and then answer 503, so
+	// the client's receipt is lost while the card was actually delivered.
+	deliverThenFail bool
+	// histDenied makes the GET history endpoint answer 403: the bounded
+	// fact-check has no read capability and nothing about the receipt is
+	// provable.
+	histDenied bool
+	// history records the interactive cards the platform actually holds,
+	// serving the GET /open-apis/im/v1/messages fact-check endpoint.
+	history     []cardPost
 	patchFail   bool
 	patchStatus int // HTTP status used when patchFail is set (0 means 503, i.e. outcome unknown)
 	// patchFailIDs fails PATCHes to exactly these message ids, so a fixture
@@ -72,23 +83,34 @@ func (f *cardFake) server(t *testing.T) *httptest.Server {
 		}
 		f.mu.Lock()
 		fail := f.fail
+		deliverThenFail := f.deliverThenFail
 		f.sent++
 		// The platform assigns a fresh message id to every delivered message;
 		// a retry after a failure must ride on a card that was really sent.
 		msgID := fmt.Sprintf("om_card%d", f.sent)
+		root := strings.Split(strings.Trim(r.URL.Path, "/"), "/")[4]
+		if req.MsgType == "interactive" && (deliverThenFail || !fail) {
+			// The platform processed the request: the card is in the chat
+			// history whether or not the client ever learns the receipt.
+			f.history = append(f.history, cardPost{uuid: req.UUID, root: root, cardRaw: req.Content, msgID: msgID})
+		}
 		f.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		if fail {
 			status := f.failStatus
 			if status == 0 {
-				status = http.StatusInternalServerError
+				if deliverThenFail {
+					status = http.StatusServiceUnavailable
+				} else {
+					status = http.StatusInternalServerError
+				}
 			}
 			w.WriteHeader(status)
 			fmt.Fprint(w, `{"code":1,"msg":"boom from fake"}`)
 			return
 		}
 		if req.MsgType == "interactive" {
-			f.cards <- cardPost{uuid: req.UUID, root: strings.Split(strings.Trim(r.URL.Path, "/"), "/")[4], cardRaw: req.Content, msgID: msgID}
+			f.cards <- cardPost{uuid: req.UUID, root: root, cardRaw: req.Content, msgID: msgID}
 		} else {
 			var obj struct {
 				Text string `json:"text"`
@@ -100,6 +122,51 @@ func (f *cardFake) server(t *testing.T) *httptest.Server {
 			f.replies <- obj.Text
 		}
 		fmt.Fprintf(w, `{"code":0,"data":{"message_id":%q}}`, msgID)
+	})
+	mux.HandleFunc("GET /open-apis/im/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("container_id_type") != "chat" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		f.mu.Lock()
+		denied := f.histDenied
+		hist := append([]cardPost(nil), f.history...)
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if denied {
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"code":99991679,"msg":"no history permission"}`)
+			return
+		}
+		type sender struct {
+			ID         string `json:"id"`
+			SenderType string `json:"sender_type"`
+		}
+		type item struct {
+			MessageID string `json:"message_id"`
+			RootID    string `json:"root_id"`
+			MsgType   string `json:"msg_type"`
+			Body      struct {
+				Content string `json:"content"`
+			} `json:"body"`
+			Sender sender `json:"sender"`
+		}
+		type resp struct {
+			Code int `json:"code"`
+			Data struct {
+				Items   []item `json:"items"`
+				HasMore bool   `json:"has_more"`
+			} `json:"data"`
+		}
+		out := resp{}
+		for _, hp := range hist {
+			var it item
+			it.MessageID, it.RootID, it.MsgType = hp.msgID, hp.root, "interactive"
+			it.Body.Content = hp.cardRaw
+			it.Sender = sender{ID: "cli_card", SenderType: "app"}
+			out.Data.Items = append(out.Data.Items, it)
+		}
+		_ = json.NewEncoder(w).Encode(out)
 	})
 	mux.HandleFunc("POST /open-apis/im/v1/messages/{id}/reactions", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -182,7 +249,19 @@ func checkReadOnlyCard(t *testing.T, raw string) {
 	}
 }
 
-func (f *cardFake) setFail(v bool) { f.mu.Lock(); f.fail = v; f.mu.Unlock() }
+func (f *cardFake) setFail(v bool) { f.mu.Lock(); f.deliverThenFail, f.fail = false, v; f.mu.Unlock() }
+
+// setDeliverThenFail records every interactive POST into the chat history
+// (the platform processed it) and answers 503: the receipt is unknown while
+// the card may have been delivered.
+func (f *cardFake) setDeliverThenFail(v bool) {
+	f.mu.Lock()
+	f.fail, f.deliverThenFail = v, v
+	f.mu.Unlock()
+}
+
+// setHistDenied makes the bounded history fact-check fail with 403.
+func (f *cardFake) setHistDenied(v bool) { f.mu.Lock(); f.histDenied = v; f.mu.Unlock() }
 
 // setPatchFailID fails every PATCH to exactly this message id while set.
 func (f *cardFake) setPatchFailID(id string, fail bool) {

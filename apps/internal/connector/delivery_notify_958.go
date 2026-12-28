@@ -18,8 +18,48 @@ package connector
 // as ordinary clickable links.
 
 import (
+	"regexp"
+	"strings"
+
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
+
+// fsLinkPattern matches every URL a bounded evidence free-text field may
+// carry. Evidence fields are private-record projections: their links point
+// into the owner's own workspace (issue, PR, logs), which a shared topic
+// may follow only through the #999 disclosure of the issue itself — never
+// through a copied link inside a summary line.
+var fsLinkPattern = regexp.MustCompile(`https?://\S+`)
+
+// redactEvidenceLinks strips every URL from the bounded free-text evidence
+// fields and replaces it with a non-identifying pointer back to the item's
+// own issue conversation. The checkable anchors (IssueURL/PRURL) stay:
+// they are the delivered round's own version anchors and are gated on the
+// same disclosure as the issue identity; only embedded links inside
+// free-text fields are private material a group card never carries.
+func redactEvidenceLinks(ev []protocol.DeliveryItemEvidence) []protocol.DeliveryItemEvidence {
+	out := make([]protocol.DeliveryItemEvidence, len(ev))
+	copy(out, ev)
+	for i := range out {
+		e := &out[i]
+		e.Description = redactLinks(e.Description)
+		e.HowTo = redactLinks(e.HowTo)
+		e.Config = redactLinks(e.Config)
+		e.Tests = redactLinks(e.Tests)
+		e.Models = redactLinks(e.Models)
+		for j := range e.Unknowns {
+			e.Unknowns[j] = redactLinks(e.Unknowns[j])
+		}
+	}
+	return out
+}
+
+func redactLinks(s string) string {
+	if s == "" || !strings.Contains(s, "http") {
+		return s
+	}
+	return fsLinkPattern.ReplaceAllString(s, "（链接见其工单会话）")
+}
 
 // RenderedDelivery is the Web-side presentation of one settled start group's
 // delivery summary: the exact group identity, the facts version that gates
@@ -61,6 +101,32 @@ func (e *Engine) deliverySummaryText(convID, groupID string) (protocol.DeliveryS
 		return s, "", false
 	}
 	return s, RenderDelivery(s, e.deliveryEvidenceFor(convID, groupID, s.Version())), true
+}
+
+// redactGroupDelivery is the one shared group-chat redaction entry for the
+// #958 delivery facts (#999 boundary): it strips every URL embedded in the
+// bounded free-text evidence fields and replaces the summary's raw gap
+// diagnostics with safe generic statements. The group card renderer and the
+// group snapshot injection (delivery_snapshot_958.go, wired once that wave
+// lands in the baseline) both call exactly this function, so a private
+// link or a gap line naming a LocalID can never reach a shared topic
+// through either path. Personal conversations keep the full evidence.
+func redactGroupDelivery(s protocol.DeliverySummary, ev []protocol.DeliveryItemEvidence) (protocol.DeliverySummary, []protocol.DeliveryItemEvidence) {
+	// Even a disclosed item's free-text evidence fields may embed links
+	// into private material; the shared facts keep the fields bounded but
+	// never carry those links raw.
+	ev = redactEvidenceLinks(ev)
+	// The shared facts carry no raw gap diagnostics: a gap line generated
+	// elsewhere in the settlement may name a LocalID or carry private
+	// material from the owner's own record. Whatever the gaps held, the
+	// shared topic sees only safe generic statements, with the full facts
+	// staying in Items and the owner's own conversation.
+	hadGaps := len(s.Gaps) > 0
+	s.Gaps = nil
+	if hadGaps {
+		s.Gaps = append(s.Gaps, "部分结算诊断信息仅保留在其工单会话，不入本群卡片")
+	}
+	return s, ev
 }
 
 // deliveryGroupText is the shared-topic variant of deliverySummaryText
@@ -106,12 +172,10 @@ func (e *Engine) deliveryGroupText(convID, groupID string) (protocol.DeliverySum
 		it.Title, it.LocalID, it.IssueID, it.Undisclosed = "", "", "", true
 		redacted = true
 	}
-	if !redacted {
-		return s, RenderDelivery(s, public), true
+	s, public = redactGroupDelivery(s, public)
+	if redacted {
+		s.Gaps = append(s.Gaps, "部分工单未在本会话披露，其标题与依据不入本群卡片")
 	}
-	// One bounded diagnostic names the redaction explicitly; the facts the
-	// topic may see stay complete in Items.
-	s.Gaps = append(s.Gaps, "部分工单未在本会话披露，其标题与依据不入本群卡片")
 	return s, RenderDelivery(s, public), true
 }
 

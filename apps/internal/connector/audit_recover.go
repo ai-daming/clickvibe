@@ -132,10 +132,23 @@ func (h *feishuHub) reconcileAuditAttempt(rec auditAttempt) (bool, string, strin
 			return true, auditSent, id, "重启核对：交付总结消息号已持久化", ""
 		}
 		// Still the reserved sentinel: the first send never confirmed. The
-		// open attempt stays pending-check; recovery rebuilds under the same
-		// stable uuid key and facts version, which the provider dedups to
-		// the already delivered summary.
-		return false, "", "", "", "交付总结消息号未确认，等待同键重建"
+		// bounded platform history fact-checks the receipt before any later
+		// resend: a proven delivered card is bound, a proven absent card is
+		// resent under the same stable uuid key by the next dispatch, and
+		// an unprovable receipt keeps the pending check with its cause —
+		// an unverified uuid-dedup assumption never closes it.
+		if i := strings.LastIndex(rec.RequestID, "/"); i > 0 {
+			slot := rec.RequestID[i+1:]
+			switch out, id, cause := h.verifySentinelDelivery(rec.ConvID, slot); out {
+			case "bind":
+				return true, auditSent, id, "重启核对：平台历史已确认既有卡并绑定", ""
+			case "absent":
+				return false, "", "", "", "平台历史已核对：窗口内未发现既有卡，等待同键重发"
+			default:
+				return false, "", "", "", cause
+			}
+		}
+		return false, "", "", "", "交付总结消息号未确认且请求键缺少组名，等待同键重建"
 	case "delivery_summary_patch":
 		e.mu.Lock()
 		c := e.st.st.Convs[rec.ConvID]
