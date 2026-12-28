@@ -78,6 +78,35 @@ func TestVerifyAttemptEnvManagedAndScrubbed(t *testing.T) {
 	}
 }
 
+// TestFailedBeforeStartVerifyCommandBoundedRedacted proves the
+// before-start failure record itself bounds, collapses and redacts its
+// raw cause: the callers pass "phase: " + err.Error() untruncated, so the
+// phase stays at the head, the trailing cause stays at the tail, and a
+// credential-looking detail or 48-hex claim path never reaches the wire.
+func TestFailedBeforeStartVerifyCommandBoundedRedacted(t *testing.T) {
+	claim := "/tmp/x/" + strings.Repeat("a", 48) + "/sub"
+	tail := strings.Repeat("err line ", 80) + " token=sk-secretvalue123 exit 1"
+	res := failedBeforeStartVerifyCommand(p.PlatformVerifyCommand{Name: "c", Argv: []string{"t"}}, "tool lookup: "+claim+": "+tail)
+	if res.Outcome != p.PlatformVerifyFailed {
+		t.Fatalf("refused start: outcome %s, want failed", res.Outcome)
+	}
+	if !strings.Contains(res.Cause, "tool lookup") || !strings.Contains(res.Cause, "exit 1") {
+		t.Fatalf("cause lost phase head or cause tail: %q", res.Cause)
+	}
+	if r := len([]rune(res.Cause)); r > 400 {
+		t.Fatalf("cause is unbounded: %d runes", r)
+	}
+	if strings.Contains(res.Cause, "sk-secretvalue123") {
+		t.Fatalf("cause leaks the credential: %q", res.Cause)
+	}
+	if !strings.Contains(res.Cause, "[redacted]") || strings.Contains(res.Cause, strings.Repeat("a", 48)) {
+		t.Fatalf("cause did not redact the credential or claim path: %q", res.Cause)
+	}
+	if strings.ContainsAny(res.Cause, "\n\r\t") {
+		t.Fatalf("cause is not single-line: %q", res.Cause)
+	}
+}
+
 func TestVerifyCommandToolLookupRefusedBeforeStart(t *testing.T) {
 	work := t.TempDir()
 	scratch, env, toolPath := verifyTestEnv(t, work)
@@ -100,7 +129,7 @@ func TestVerifyCommandRelativeToolRefusedBeforeStart(t *testing.T) {
 		Name: "relative-tool",
 		Argv: []string{"./verifytool", "-v"},
 	}, 30*time.Second)
-	if res.Outcome != p.PlatformVerifyFailed || !strings.Contains(res.Cause, "lookup") || !strings.Contains(res.Cause, "verifytool") {
+	if res.Outcome != p.PlatformVerifyFailed || !strings.Contains(res.Cause, "lookup") || !strings.Contains(res.Cause, "[claim]") || strings.Contains(res.Cause, "verifytool") {
 		t.Fatalf("relative tool: %+v", res)
 	}
 }
@@ -208,6 +237,15 @@ func TestVerifyCommandLongPathRefusalKeepsPhaseAndCause(t *testing.T) {
 	}
 	if !strings.Contains(res.Cause, "tool lookup") || !strings.Contains(res.Cause, "verifytool") || !strings.Contains(res.Cause, "no such file or directory") {
 		t.Fatalf("long-path refusal lost its phase or trailing cause: %q", res.Cause)
+	}
+	if r := len([]rune(res.Cause)); r > 400 {
+		t.Fatalf("long-path refusal cause is unbounded: %d runes: %q", r, res.Cause)
+	}
+	if strings.ContainsAny(res.Cause, "\n\r\t") || strings.Contains(res.Cause, "  ") {
+		t.Fatalf("long-path refusal cause is not a collapsed single line: %q", res.Cause)
+	}
+	if strings.Contains(res.Cause, work) {
+		t.Fatalf("long-path refusal cause leaks the unbounded failing path: %q", res.Cause)
 	}
 
 	// Recovery: once the tool exists, the same entry through the same

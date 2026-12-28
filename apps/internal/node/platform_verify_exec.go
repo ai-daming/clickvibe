@@ -272,18 +272,18 @@ func failedBeforeStartVerifyCommand(cmd p.PlatformVerifyCommand, cause string) p
 	// The wire contract requires an executed failed command to carry an
 	// ordered window; a refused start has zero duration at the refusal.
 	now := time.Now().UTC()
-	// The cause arrives already bounded exactly once (callers compose
-	// "phase: " + DiagnosticTail of the detail), so the phase that names
-	// the refusal stays at the head and the trailing cause stays at the
-	// tail even when the failing path alone exceeds one window (#1016);
-	// re-truncating here would drop the phase.
+	// The callers pass the raw refusal detail ("phase: " + err.Error());
+	// this is the single place it is sanitized, collapsed to one line and
+	// bounded so the phase that names the refusal stays at the head and the
+	// trailing cause stays at the tail even when the failing path alone
+	// exceeds one window (#1016).
 	return p.PlatformVerifyCommandResult{
 		Name:      cmd.Name,
 		Argv:      cmd.Argv,
 		Outcome:   p.PlatformVerifyFailed,
 		StartedAt: now,
 		EndedAt:   now,
-		Cause:     cause,
+		Cause:     p.ExecutionDiagnosticSummary(cause, 400),
 	}
 }
 
