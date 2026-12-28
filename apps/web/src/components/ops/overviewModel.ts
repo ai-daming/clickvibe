@@ -1,5 +1,6 @@
 import type { Item } from '../../api/types'
 import { statusText } from '../../lib/derive'
+import { interventionAutoWait, interventionKinds } from '../../lib/intervention'
 import { MEMBER_STATE_NAMES, ROLE_NAMES, knownName } from './runtimeModel'
 
 // Pure derivations for the 工单总览 cards (issues #628, #677). The Server
@@ -14,16 +15,18 @@ const STALL_PLACEHOLDER: Record<string, string> = {
   blocked: '等待依赖或项目条件满足，暂不领取',
   paused: '已暂停，等待人工恢复',
   approval: '等待批准合并 PR',
-  needs_input: '等待你答复，请点开工单处理',
+  needs_input: '交回工单待人工判断，请点开工单处理',
   waiting: 'Lead 正在等待你的答复，请点开工单处理',
 }
 
 const STALL_MAX = 160
 
-/** Automatic backoff waits (status blocked + structured wait_kind) are not a
- *  manual blocker, matching the Server's autoWait distinction. */
+/** Automatic waits (status blocked + structured wait_kind or dependency
+ *  waiting_for) are not a manual blocker, matching the shared #1006
+ *  intervention distinction (lib/intervention.ts); the blocked-scoped check
+ *  stays here because wait_next timing only exists on blocked cards. */
 export function isAutoWait(it: Item): boolean {
-  return it.status === 'blocked' && typeof it.wait_kind === 'string' && it.wait_kind !== ''
+  return it.status === 'blocked' && interventionAutoWait(it)
 }
 
 /** The next retry/query moment in the browser's local zone, or '' when the
@@ -83,7 +86,12 @@ export function dependencyRefs(it: Item): string[] {
  *  admission/label interception, non-transient claim failures — stays the
  *  warning-colored 受阻. */
 export function blockedKind(it: Item): BlockedKind | '' {
-  if (it.status !== 'blocked' || it.question_id) return ''
+  if (it.status !== 'blocked') return ''
+  // A shared automatic wait (shared #1006 classification) keeps its own
+  // subclass even when an incidental question_id is present — the automatic
+  // wait never asks the human. A blocked row without one but with a live
+  // question stays out of the subclasses so the question wins.
+  if (!interventionAutoWait(it) && it.question_id) return ''
   if (waitingRefs(it).length > 0) return 'dependency'
   const wk = typeof it.wait_kind === 'string' ? it.wait_kind : ''
   if (wk === 'checks') return 'checks'
@@ -101,10 +109,28 @@ export function dependencyReason(it: Item): string {
   return `等待 ${short.join('、')}`
 }
 
-/** One-line stall summary shown on a card; empty for non-stalled items. */
+/** One-line stall summary shown on a card; empty for non-stalled items.
+ *  A needs_input handoff is named by its structured result (#1006): a
+ *  failed result shows the failure cause, a verified question shows as a
+ *  reply request, anything else stays the human-decision placeholder. */
 export function stallLine(it: Item): string {
-  const s = it.question_id ? 'waiting' : it.status
+  // The waiting-on-user wording follows the shared #1006 classification:
+  // only a real replyable question (a live Lead question outside a
+  // needs_input handback) shows it — never a failed handback or an
+  // automatic wait carrying an incidental question_id.
+  const kinds = interventionKinds(it)
+  const s = kinds.includes('ask') && it.status !== 'needs_input' ? 'waiting' : it.status
   if (!STALLED.has(s)) return ''
+  if (s === 'needs_input') {
+    const kind = it.result?.kind
+    const reason = String(it.result?.detail ?? '').replace(/\s+/g, ' ').trim()
+    if (kind === 'failed') {
+      return reason
+        ? '执行失败：' + (reason.length > STALL_MAX ? reason.slice(0, STALL_MAX) + '…' : reason)
+        : '执行失败，原因未随工单返回，请点开工单处理'
+    }
+    if (kind === 'needs_input' && it.result?.question?.trim()) return STALL_PLACEHOLDER.waiting
+  }
   if (blockedKind(it) === 'dependency') {
     const dep = dependencyReason(it)
     if (dep) return dep
@@ -122,11 +148,22 @@ export function stallLine(it: Item): string {
   return STALL_PLACEHOLDER[s] ?? ''
 }
 
-/** Badge wording for one card: blocked subclass, waiting-on-user or status. */
+/** Badge wording for one card: blocked subclass, waiting-on-user or status.
+ *  A needs_input handoff follows the structured result (#1006) so the list
+ *  matches the todo page and detail: failure shows 执行失败, a verified
+ *  question 等待你答复, anything else a human decision to confirm. */
 export function itemStatusLabel(it: Item): string {
   const kind = blockedKind(it)
   if (kind) return BLOCKED_BADGE[kind]
-  if (it.question_id) return '等待你答复'
+  // #1006/F1: one shared classification decides the badge, so the list can
+  // no longer rank a stale question_id above an execution failure or a
+  // human-decision handback.
+  const kinds = interventionKinds(it)
+  if (kinds.includes('ask')) return '等待你答复'
+  if (it.status === 'needs_input') {
+    if (kinds.includes('failed')) return '执行失败'
+    return '待确认'
+  }
   return statusText(it.status)
 }
 
@@ -251,10 +288,11 @@ export function memberTitle(m: MemberCapsule): string {
 
 // ---- #959 open-list handling priority ----
 
-/** Handling-priority bucket (issue #959), lower sorts earlier:
- *  0 待审批 / 待回复 — approval, needs_input, waiting, or any row carrying a
- *    live question_id (a running item with an unanswered Lead question
- *    still waits on the user first);
+/** Handling-priority bucket (issue #959, question bucket via the shared
+ *  #1006 classification), lower sorts earlier:
+ *  0 待审批 / 待回复 — approval, needs_input, waiting, or a row whose
+ *    shared classification says a real replyable question is live (an
+ *    automatic wait with a stale question_id never counts);
  *  1 执行中 — running and starting;
  *  2 待领取 — available;
  *  3 受阻等待 — blocked (dependency, CI checks, retries and other blocks);
@@ -262,7 +300,10 @@ export function memberTitle(m: MemberCapsule): string {
  *  5 anything else (unrecognized statuses) — last, still visible and
  *    openable, ordered by the same time rule. */
 export function openPriority(it: Item): number {
-  if (it.question_id) return 0
+  // #1006/F1: the manual-question bucket follows the shared classification,
+  // so an automatic wait carrying a stale question_id stays in its own
+  // blocked bucket instead of outranking real human todos.
+  if (interventionKinds(it).includes('ask')) return 0
   switch (it.status) {
     case 'approval':
     case 'needs_input':

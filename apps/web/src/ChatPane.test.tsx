@@ -1008,13 +1008,15 @@ describe('#876 execution results and wait identity', () => {
   const ask = (wait_id: string) => ({ kind: 'needs_input', question: '请确认发布区域', wait_id })
 
   it.each([
-    ['failed', '执行失败', '托管检查超时'],
-    ['no_changes', '无需改动', '当前实现已满足验收条件'],
-    ['needs_input', '待人工确认', '未记录具体事项'],
-  ])('shows %s without presenting it as a question', (kind, title, detail) => {
+    ['failed', '执行失败', '托管检查超时', ''],
+    ['no_changes', '待人工确认', '当前实现已满足验收条件', '无需改动'],
+    ['needs_input', '待人工确认', '未记录具体事项', ''],
+  ])('shows %s without presenting it as a question', (kind, title, detail, reason) => {
     renderChat(conv, makeItem({ status: 'needs_input', result: { kind, detail, wait_id: 'hold-a' } }))
-    expect(screen.getByTestId('decision-result')).toHaveTextContent(title)
-    expect(screen.getByTestId('decision-result')).toHaveTextContent(detail)
+    const card = screen.getByTestId('decision-result')
+    expect(card).toHaveTextContent(title)
+    expect(card).toHaveTextContent(detail)
+    if (reason) expect(card).toHaveTextContent(reason)
     expect(screen.queryByPlaceholderText('输入答复…')).not.toBeInTheDocument()
     expect(screen.queryByText('等待你答复')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '更多操作' }))

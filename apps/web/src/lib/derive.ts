@@ -1,4 +1,5 @@
 import type { ConvView, Item, Message } from '../api/types'
+import { interventionKinds } from './intervention'
 
 // Server tolerance: derived list fields may arrive as null (JSON null for
 // what the Go side marshals as a nil slice/map). Normalization happens once,
@@ -62,11 +63,13 @@ export function turnOf(conv: Pick<ConvView, 'issue_id' | 'archived_at'>, item?: 
     return { phase: 'discussing', label: '讨论中', dot: 'bg-accent' }
   }
   const s = item?.status ?? ''
+  // #1006/F1: the shared human-intervention classification decides whether
+  // a handback is a failure, a real question or a human decision to confirm.
+  const kinds = item ? interventionKinds(item) : []
   switch (s) {
     case 'needs_input':
-      if (item?.result?.kind === 'failed') return { phase: 'stalled', label: '执行失败', dot: 'bg-danger' }
-      if (item?.result?.kind === 'no_changes') return { phase: 'stalled', label: '无需改动', dot: 'bg-inkMuted' }
-      if (item?.result?.kind === 'needs_input' && item.result.question?.trim()) {
+      if (kinds.includes('failed')) return { phase: 'stalled', label: '执行失败', dot: 'bg-danger' }
+      if (kinds.includes('ask')) {
         return { phase: 'waiting_you', label: '等待你答复', dot: 'bg-danger' }
       }
       return { phase: 'stalled', label: '待人工确认', dot: 'bg-danger' }
@@ -80,10 +83,10 @@ export function turnOf(conv: Pick<ConvView, 'issue_id' | 'archived_at'>, item?: 
     case 'cancelled':
       return { phase: 'delivered', label: '已取消', dot: 'bg-inkMuted' }
     default:
-      // available / starting / running / unknown. A running desk can still
-      // hold a live Lead question (server leadComment keeps Status running
-      // and sets QuestionID): the user must answer, so it is waiting_you.
-      if (item?.question_id || (item?.result?.kind === 'needs_input' && item.result.question?.trim())) {
+      // available / starting / running / unknown. A running desk with a real
+      //       replyable Lead question (shared #1006 classification) waits on the
+      // user; automatic waits and plain running never do.
+      if (kinds.includes('ask')) {
         return { phase: 'waiting_you', label: '等待你答复', dot: 'bg-danger' }
       }
       return { phase: 'developing', label: 'Team 开发中 · 无需操作', dot: 'bg-ok' }
@@ -91,9 +94,14 @@ export function turnOf(conv: Pick<ConvView, 'issue_id' | 'archived_at'>, item?: 
 }
 
 // True when the desk is asking this user something (a Lead question or a
-// delivery approval) — these conversations pin to the top of the list.
+// delivery approval) — these conversations pin to the top of the list. The
+// judgement is the shared #1006 human-intervention classification (a body
+// proposal alone keeps its tab but does not pin the conversation, and an
+// automatic wait never pins).
 export function needsUserTurn(item?: Item): boolean {
-  return !!item && (item.status === 'needs_input' || item.status === 'approval' || !!item.question_id)
+  if (!item) return false
+  const kinds = interventionKinds(item)
+  return kinds.some((kind) => kind !== 'proposal')
 }
 
 // Readable list entry: before an issue exists, the first sentence of the
