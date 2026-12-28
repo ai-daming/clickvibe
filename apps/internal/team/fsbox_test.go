@@ -377,11 +377,41 @@ func TestSandboxExecutableContract(t *testing.T) {
 		t.Fatalf("SandboxExecutable = %q, want %q (first executable in run PATH)", got, tool)
 	}
 
-	// A program given with a path is used exactly as selected; nothing is
-	// derived around it.
+	// A program given with a path is validated the same way: it must be a
+	// regular executable file, never a directory or a non-executable file.
 	got, err = SandboxExecutable(tool, nil)
 	if err != nil || got != tool {
 		t.Fatalf("SandboxExecutable(%q) = %q, %v", tool, got, err)
+	}
+	if _, err = SandboxExecutable(bin, nil); err == nil {
+		t.Fatalf("SandboxExecutable accepted absolute directory")
+	}
+	plain := filepath.Join(base, "plain")
+	if err := os.WriteFile(plain, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = SandboxExecutable(plain, nil); err == nil {
+		t.Fatalf("SandboxExecutable accepted absolute non-executable file")
+	}
+	if _, err = SandboxExecutable(filepath.Join(base, "relative", "tool"), nil); err == nil {
+		t.Fatalf("SandboxExecutable accepted relative program")
+	}
+
+	// A symlinked program resolves to its real target file: a symlink to a
+	// directory is rejected, a symlink to a regular executable yields the
+	// real target path.
+	if err := os.Symlink(bin, filepath.Join(base, "dirlink")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = SandboxExecutable(filepath.Join(base, "dirlink"), nil); err == nil {
+		t.Fatalf("SandboxExecutable accepted symlink to directory")
+	}
+	link := filepath.Join(base, "toollink")
+	if err := os.Symlink(tool, link); err != nil {
+		t.Fatal(err)
+	}
+	if g, e := SandboxExecutable(link, nil); e != nil || g != tool {
+		t.Fatalf("SandboxExecutable(symlink) = %q, %v, want real file %q", g, e, tool)
 	}
 
 	// Outside the personal home is not a reason to drop the entry.

@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 )
 
 // sandboxLayout is the validated, canonical set of writable directories for a
@@ -199,47 +201,37 @@ func checkSandboxExecutable(path string) error {
 
 // SandboxExecutable is the shared transformation contract for the selected
 // tool of a managed launch (#1016 F1): given the program argv the caller
-// selected and that run's final environment, it returns the exact file the
-// kernel will execute, for use as an entry in the same readable []string
-// slice the read-grant entry points take. The program name is resolved only
-// against the run's own PATH — never the ambient one — and nothing else is
-// derived from it: no parent directory, no prefix, no extra grant for
-// shebang interpreters or PATH neighbors (each of those needs its own
-// authorization from #1015). The result may live anywhere, including under
-// the personal home; it is never filtered by location. The entry points
-// normalize the path and grant it as an exact literal file, so a symlinked
-// installation resolves to its real file and the containing directory stays
-// closed. An error means the launch must not start unprotected.
+// selected and that run's final environment, it returns the exact regular
+// executable file the kernel will execute, resolved to its real absolute
+// path, for use as an entry in the same readable []string slice the
+// read-grant entry points take. Resolution is the one authoritative rule of
+// procenv.ExecutableLookup: an absolute program must be a regular executable
+// file (never a directory), a bare name is resolved only against the run's
+// own PATH — never the ambient one or the working directory — and a relative
+// name is rejected. Nothing else is derived from the result: no parent
+// directory, no prefix, no extra grant for shebang interpreters or PATH
+// neighbors (each of those needs its own authorization from #1015). The
+// result may live anywhere, including under the personal home; it is never
+// filtered by location. The entry points normalize the path and grant it as
+// an exact literal file, so a symlinked installation resolves to its real
+// file and the containing directory stays closed. An error means the launch
+// must not start unprotected.
 func SandboxExecutable(program string, env []string) (string, error) {
-	if program == "" {
-		return "", errors.New("sandbox executable: empty program")
-	}
-	if strings.ContainsRune(program, '/') {
-		if _, err := os.Stat(program); err != nil {
-			return "", fmt.Errorf("sandbox executable: %w", err)
-		}
-		return program, nil
-	}
-	var search string
-	found := false
+	var path []string
 	for _, kv := range env {
 		if k, v, ok := strings.Cut(kv, "="); ok && k == "PATH" {
-			search, found = v, true
+			path = filepath.SplitList(v)
 		}
 	}
-	if !found {
-		return "", errors.New("sandbox executable: run environment has no PATH")
+	selected, err := procenv.ExecutableLookup(program, path)
+	if err != nil {
+		return "", fmt.Errorf("sandbox executable: %w", err)
 	}
-	for _, d := range filepath.SplitList(search) {
-		if d == "" {
-			continue
-		}
-		c := filepath.Join(d, program)
-		if fi, err := os.Stat(c); err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0 {
-			return c, nil
-		}
+	real, err := filepath.EvalSymlinks(selected)
+	if err != nil {
+		return "", fmt.Errorf("sandbox executable: %w", err)
 	}
-	return "", fmt.Errorf("sandbox executable: %q not found in run PATH", program)
+	return filepath.Clean(real), nil
 }
 
 // SandboxArgv wraps argv in the same filesystem write boundary the team's
