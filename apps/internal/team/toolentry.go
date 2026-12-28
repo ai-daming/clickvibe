@@ -194,7 +194,11 @@ func (t *team) toolchainEnv(ctx context.Context, argv []string, wt, tmp string, 
 	}
 	families := toolchainFamilies(argv)
 	if len(families) == 0 {
-		return nil, nil, func() {}, nil
+		// No managed family: the command runs untouched, and the launch
+		// argv must stay the complete original argv (including explicit
+		// path-qualified entries) so the sandbox build never sees an
+		// empty argv.
+		return argv, nil, func() {}, nil
 	}
 	// Only argv[0] names a family, so at most one entry exists.
 	entry := ""

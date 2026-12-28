@@ -18,14 +18,17 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
@@ -932,15 +935,47 @@ func TestToolchainUnrelatedAndPathQualifiedUntouched(t *testing.T) {
 		{"make", "check"}, {"pytest"}, {"cargo", "build"},
 		{"./node", "script.js"}, {"/usr/bin/node", "script.js"}, {"/usr/bin/go", "version"},
 	} {
-		_, add, closeFn, err := tk.toolchainEnv(context.Background(), argv, wt, tmp, nil, nil)
+		launch, add, closeFn, err := tk.toolchainEnv(context.Background(), argv, wt, tmp, nil, nil)
 		closeFn()
 		if err != nil || len(add) != 0 {
 			t.Fatalf("%v: command must be untouched, got %v, %v", argv, add, err)
+		}
+		if !slices.Equal(launch, argv) {
+			t.Fatalf("%v: launch argv must stay the complete original argv, got %v", argv, launch)
 		}
 	}
 	if acquired {
 		t.Fatal("unrelated/path-qualified commands must not trigger provisioning")
 	}
+}
+
+// writeProtectRelease toggles read-only bits over a release tree: on
+// (dirs 0o555, executables 0o555, other files 0o444) or back to the
+// writable defaults (0o755/0o644).
+func writeProtectRelease(root string, protect bool) error {
+	return filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		mode := info.Mode()
+		if protect {
+			if mode.IsDir() || mode.Perm()&0o111 != 0 {
+				return os.Chmod(p, 0o555)
+			}
+			return os.Chmod(p, 0o444)
+		}
+		if mode.IsDir() {
+			return os.Chmod(p, 0o755)
+		}
+		if mode.Perm()&0o111 != 0 {
+			return os.Chmod(p, 0o755)
+		}
+		return os.Chmod(p, 0o644)
+	})
 }
 
 // fakeReleaseTreeDigest records relative paths, permission bits and content
@@ -1508,20 +1543,78 @@ fs.writeFileSync(process.env.NPM_CONFIG_USERCONFIG, 'marker=' + marker + '\n');
 	if oldRelease == defaultRelease {
 		t.Fatalf("the two Node versions must occupy distinct release dirs: %s", oldRelease)
 	}
-	// The 22.14.0 release runs by its absolute entry path (a path-qualified
-	// command is untouched by the entry) beside the untouched 26.13.0.
+	// The old 22.14.0 release runs by its absolute entry path outside the
+	// managed check entry: a path-qualified command is untouched by the
+	// entry, so it does not receive the managed private tmp HOME. It runs
+	// under the current dev procenv (private HOME/TMPDIR via
+	// procenv.Prepare) with the release tree write-protected for the run,
+	// proving the actual script and version, the read-only release
+	// boundary, and that the shared-cache lease is held while running.
+	oldScript := `const fs = require('fs');
+console.log('version=' + process.version);
+console.log('home=' + process.env.HOME);
+try { fs.writeFileSync(process.argv[2] + '/task-tamper', 'x'); console.log('release_write=ok'); } catch (e) { console.log('release_write=denied'); }
+try { fs.renameSync(process.argv[2], process.argv[2] + '.moved'); console.log('release_rename=ok'); } catch (e) { console.log('release_rename=denied'); }
+fs.writeFileSync(process.env.HOME + '/state.txt', 'old-release');
+`
+	wtOld := filepath.Join(base, "wt-old")
+	if err := os.MkdirAll(wtOld, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldScriptPath := filepath.Join(wtOld, "version.js")
+	writeTextFile(t, oldScriptPath, oldScript, 0o644)
+	oldHome := filepath.Join(base, "old-home")
+	oldTmp := filepath.Join(base, "old-tmp")
+	managed, err := procenv.Prepare(oldHome, oldTmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeProtectRelease(oldRelease, true); err != nil {
+		t.Fatal(err)
+	}
+	oldCmd := exec.Command(oldBin, oldScriptPath, "old-release", oldRelease)
+	oldCmd.Env = append(os.Environ(), managed...)
+	oldCmd.Dir = wtOld
+	oldOut, runErr := oldCmd.CombinedOutput()
+	_ = writeProtectRelease(oldRelease, false)
+	if runErr != nil {
+		t.Fatalf("old %s release run failed: %v\n%s", oldSpec.Version, runErr, oldOut)
+	}
+	t.Logf("old release output:\n%s", oldOut)
+	for _, want := range []string{
+		"version=v" + oldSpec.Version,
+		"home=" + oldHome,
+		"release_write=denied",
+		"release_rename=denied",
+	} {
+		if !strings.Contains(string(oldOut), want) {
+			t.Fatalf("old release output missing %q:\n%s", want, oldOut)
+		}
+	}
+	if got, _ := os.ReadFile(filepath.Join(oldHome, "state.txt")); string(got) != "old-release" {
+		t.Fatalf("old run HOME state=%q, want old-release", got)
+	}
+	noStaging(oldSpec)
+
+	// Project b: a second project runs bare node through the real check
+	// entry and reuses the same published default 26.13.0 release. Its
+	// private HOME/config is distinct from project a's and the write
+	// boundary is identical: the release stays read-only while the shared
+	// dependency cache stays writable.
 	wtB, scriptB := writeProject("b")
 	tkB := &team{dir: filepath.Join(base, "claim-b"), cachePath: cachePath, sink: &memSink{}}
 	defer tkB.releaseCacheLease()
-	out, err = tkB.runCheckEvidence(ctx, []string{oldBin, scriptB, "project-b", oldRelease}, wtB, nil, EvidenceIdent{}, checkEvidenceRun{})
+	out, err = tkB.runCheckEvidence(ctx, []string{"node", scriptB, "project-b", defaultRelease}, wtB, nil, EvidenceIdent{}, checkEvidenceRun{})
 	if err != nil {
-		t.Fatalf("old node check failed: %v\n%s", err, out)
+		t.Fatalf("second project default node check failed: %v\n%s", err, out)
 	}
-	t.Logf("old project b output:\n%s", out)
+	t.Logf("second project b output:\n%s", out)
 	for _, want := range []string{
-		"version=v22.14.0",
+		"version=v" + defaultNodeVersion,
 		"marker=project-b",
 		"home=" + filepath.Join(tkB.dir, "tmp", "@checks", "home"),
+		"userconfig=" + filepath.Join(tkB.dir, "tmp", "@checks", "home", ".npmrc"),
+		"npmcache=" + filepath.Join(toolsRoot, "npm"),
 		"release_write=denied",
 		"release_rename=denied",
 		"depcache_write=ok",
@@ -1530,8 +1623,15 @@ fs.writeFileSync(process.env.NPM_CONFIG_USERCONFIG, 'marker=' + marker + '\n');
 			t.Fatalf("project b output missing %q:\n%s", want, out)
 		}
 	}
-	if got, _ := os.ReadFile(filepath.Join(tkB.dir, "tmp", "@checks", "home", "state.txt")); string(got) != "project-b" {
-		t.Fatalf("project b HOME state=%q, want project-b", got)
+	homeA := filepath.Join(tkA.dir, "tmp", "@checks", "home")
+	homeB := filepath.Join(tkB.dir, "tmp", "@checks", "home")
+	if homeA == homeB {
+		t.Fatalf("the two projects must not share a private HOME: %s", homeA)
+	}
+	for _, tc := range []struct{ home, marker string }{{homeA, "project-a"}, {homeB, "project-b"}} {
+		if got, _ := os.ReadFile(filepath.Join(tc.home, ".npmrc")); string(got) != "marker="+tc.marker+"\n" {
+			t.Fatalf("private config under %s = %q, want marker=%s", tc.home, got, tc.marker)
+		}
 	}
 	inst.Close()
 
