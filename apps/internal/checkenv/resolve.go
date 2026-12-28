@@ -37,11 +37,12 @@ import (
 //     executes repository code and never interprets beyond these
 //     conservative patterns.
 //
-// Conflict detection compares only same-dimension version constraints
-// and only when it can prove the intersection empty (two different exact
-// pins). A lock-file existence fact is a different dimension from a
-// version pin and is never compared against one; constraints whose
-// intersection cannot be proven empty stay as facts, not conflicts.
+// Conflict detection compares only same-dimension constraints (a version,
+// an os or a cpu pin) and only when it can prove the intersection empty
+// (two different exact pins of the same dimension). A lock-file existence
+// fact is a different dimension from a version pin and is never compared
+// against one; constraints whose intersection cannot be proven empty stay
+// as facts, not conflicts.
 //
 // Everything else — gradle/make-style tools, conditional branches, anything
 // requiring execution — is recorded as Unknown (unparsed) for the Team to
@@ -710,13 +711,15 @@ func firstField(src string) string {
 
 // traceLines splits a script into its bounded top-level lines.
 
-// recordConflicts groups a step's hard facts by tool and reports a group
-// only when it contains two different exact version pins of the same
-// dimension — the one case where the intersection is provably empty. A
-// lock-file existence fact is a different dimension from a version pin
-// and is never compared against one; constraints whose intersection
-// cannot be proven empty (ranges, wildcards, mixed forms) stay as facts
-// without a conflict, keeping the uncertainty instead of guessing.
+// recordConflicts groups a step's hard facts by tool and dimension and
+// reports a group only when it contains two different exact pins of the
+// same dimension — the one case where the intersection is provably empty.
+// Dimensions are kept separate: a lock-file existence fact, an os pin and
+// a cpu pin are never compared against each other or against a version
+// pin; constraints whose intersection cannot be proven empty (ranges,
+// wildcards, mixed forms) stay as facts without a conflict, keeping the
+// uncertainty instead of guessing. A conflict names every source, so a
+// known empty intersection locates its files.
 func (r *resolver) recordConflicts() {
 	type key struct {
 		entry int
@@ -745,45 +748,98 @@ func (r *resolver) recordConflicts() {
 		if len(fs) < 2 {
 			continue
 		}
-		// Keep only version-dimension facts; a lock-file existence fact
-		// never conflicts with anything.
-		var vers []Fact
+		// Partition the step's facts into comparable dimensions: version
+		// pins, os pins and cpu pins. A lock-file existence fact is its own
+		// dimension and never conflicts with anything.
+		dims := map[string][]Fact{}
+		var order []string
 		for _, f := range fs {
-			if !strings.HasPrefix(f.Constraint, "lockfile ") {
-				vers = append(vers, f)
+			dim, ok := factDimension(f)
+			if !ok {
+				continue
 			}
-		}
-		if len(vers) < 2 {
-			continue
-		}
-		seen := map[string]bool{}
-		for _, f := range vers {
-			seen[f.Constraint] = true
-		}
-		if len(seen) < 2 {
-			continue
-		}
-		// Conflict only when every value is an exact pin and at least two
-		// differ — provably an empty intersection. Otherwise the facts
-		// stay without a conflict verdict.
-		provable := true
-		for _, f := range vers {
-			if !exactVersion(f.Constraint) {
-				provable = false
+			if _, seen := dims[dim]; !seen {
+				order = append(order, dim)
 			}
+			dims[dim] = append(dims[dim], f)
 		}
-		if !provable {
-			continue
+		for _, dim := range order {
+			vers := dims[dim]
+			seen := map[string]bool{}
+			for _, f := range vers {
+				seen[f.Constraint] = true
+			}
+			if len(vers) < 2 || len(seen) < 2 {
+				continue
+			}
+			// Conflict only when every value in the dimension is an exact
+			// pin and at least two differ — provably an empty intersection.
+			// Otherwise the facts stay without a conflict verdict.
+			provable := true
+			for _, f := range vers {
+				v := dimValue(dim, f.Constraint)
+				if dim == "version" && !exactVersion(v) || dim != "version" && !plainToken(v) {
+					provable = false
+				}
+			}
+			if !provable {
+				continue
+			}
+			var files []string
+			for _, f := range vers {
+				files = append(files, f.Origin.File)
+			}
+			r.snap.Conflicts = append(r.snap.Conflicts, Conflict{
+				Facts: vers,
+				Note:  "same step declares different exact " + dim + " values: " + strings.Join(files, ", "),
+			})
 		}
-		var files []string
-		for _, f := range vers {
-			files = append(files, f.Origin.File)
-		}
-		r.snap.Conflicts = append(r.snap.Conflicts, Conflict{
-			Facts: vers,
-			Note:  "same step declares different exact versions: " + strings.Join(files, ", "),
-		})
 	}
+}
+
+// factDimension classifies a hard fact into one comparable dimension:
+// "version", "os" or "cpu". Lock-file existence facts are not comparable
+// and return false.
+func factDimension(f Fact) (string, bool) {
+	switch {
+	case strings.HasPrefix(f.Constraint, "lockfile "):
+		return "", false
+	case strings.HasPrefix(f.Constraint, "os="):
+		return "os", true
+	case strings.HasPrefix(f.Constraint, "cpu="):
+		return "cpu", true
+	default:
+		return "version", true
+	}
+}
+
+// dimValue strips the dimension prefix ("os=", "cpu=") from a
+// platform constraint, leaving the value to test for exactness. Version
+// constraints are returned unchanged — a range like ">=22" must not lose
+// its comparator.
+func dimValue(dim, s string) string {
+	if dim == "os" || dim == "cpu" {
+		return strings.TrimPrefix(s, dim+"=")
+	}
+	return s
+}
+
+// plainToken reports whether s is a single plain identifier value (an os
+// or cpu pin such as "linux", "win32", "x64") with no comparators,
+// separators or wildcards.
+func plainToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '_' || c == '.' || c == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // exactVersion reports whether s is a bare exact version pin (e.g.

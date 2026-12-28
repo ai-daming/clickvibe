@@ -529,3 +529,151 @@ if (command === "verify-workspace") {
 		t.Fatalf("gradlew must stay unparsed, got %+v", s.Unknowns)
 	}
 }
+
+// Regression from the confirmed real originals (commit 226109e9 of this
+// repository): the ClickVibe design snapshot's four entries resolved
+// against the verbatim apps/build.sh and the real declared files must
+// reproduce the recorded snapshot — the web sub-directory npm lock, the
+// apps/go.mod go pin, the .node-version node pin on every node-reaching
+// entry, the dynamic sh -c kept as an unparsed unknown, the root npm ci
+// missing its lock, and no conflicts (root packageManager pnpm@12.4.1
+// never overrides an npm entry).
+func TestResolveClickVibeOriginals226109e9(t *testing.T) {
+	// Verbatim apps/build.sh at 226109e9 (verified with git show).
+	build := `#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+dest=${1:-./dist}
+mkdir -p "$dest"
+names="clickvibe-runner clickvibe-server clickvibe-intake clickvibe-backup"
+suffix=
+if [ "${GOOS-}" = windows ]; then
+  suffix=.exe
+fi
+if [ "${CV_SKIP_WEB_BUILD-}" != 1 ]; then
+  (
+    cd web
+    npm ci --no-fund --no-audit
+    npm run build
+  )
+fi
+version=$(git describe --tags --always --dirty 2>/dev/null || echo dev)
+for name in $names; do
+  go build -trimpath -ldflags="-s -w -X github.com/ai-daming/clickvibe/apps/internal/buildinfo.Version=$version" -o "$dest/$name$suffix.new" "./cmd/$name"
+done
+for name in $names; do
+  mv -f "$dest/$name$suffix.new" "$dest/$name$suffix"
+done
+`
+	files := map[string]string{
+		".node-version":              "26.13.0\n",
+		"package.json":               "{\n  \"private\": true,\n  \"packageManager\": \"pnpm@12.4.1\"\n}\n",
+		"apps/build.sh":              build,
+		"apps/go.mod":                "module github.com/ai-daming/clickvibe/apps\n\ngo 1.27.4\n",
+		"apps/web/package.json":      "{\n  \"name\": \"clickvibe-web\",\n  \"private\": true,\n  \"version\": \"0.0.0\",\n  \"type\": \"module\"\n}\n",
+		"apps/web/package-lock.json": "{\n  \"name\": \"clickvibe-web\",\n  \"lockfileVersion\": 3\n}\n",
+	}
+	s := Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"npm", "ci", "--no-fund", "--no-audit"}, Dir: "apps/web"},
+		{Index: 1, Argv: []string{"./build.sh"}, Dir: "apps"},
+		{Index: 2, Argv: []string{"sh", "-c", "cd apps/web && npm ci --no-fund --no-audit"}, Dir: "."},
+		{Index: 3, Argv: []string{"npm", "ci", "--no-fund", "--no-audit"}, Dir: "."},
+	})
+	if len(s.Conflicts) != 0 {
+		t.Fatalf("real originals must have no conflicts, got %+v", s.Conflicts)
+	}
+	for _, want := range []Fact{
+		{Kind: FactHard, Tool: "node", Constraint: "26.13.0", Origin: Origin{File: ".node-version", Entry: 0}},
+		{Kind: FactHard, Tool: "npm", Constraint: "lockfile apps/web/package-lock.json", Origin: Origin{File: "apps/web/package-lock.json", Entry: 0}},
+		{Kind: FactHard, Tool: "node", Constraint: "26.13.0", Origin: Origin{File: ".node-version", Entry: 1}},
+		{Kind: FactHard, Tool: "go", Constraint: "1.27.4", Origin: Origin{File: "apps/go.mod", Entry: 1}},
+		{Kind: FactHard, Tool: "npm", Constraint: "lockfile apps/web/package-lock.json", Origin: Origin{File: "apps/web/package-lock.json", Entry: 1}},
+		{Kind: FactHard, Tool: "node", Constraint: "26.13.0", Origin: Origin{File: ".node-version", Entry: 2}},
+		{Kind: FactHard, Tool: "npm", Constraint: "lockfile apps/web/package-lock.json", Origin: Origin{File: "apps/web/package-lock.json", Entry: 2}},
+		{Kind: FactHard, Tool: "node", Constraint: "26.13.0", Origin: Origin{File: ".node-version", Entry: 3}},
+	} {
+		wantFact(t, s, want)
+	}
+	// The root pnpm declaration must not constrain any npm entry.
+	for _, f := range s.Facts {
+		if f.Tool == "pnpm" {
+			t.Fatalf("root pnpm packageManager leaked into npm entries: %+v", s.Facts)
+		}
+	}
+	// The sh -c deterministic form now parses — no -c unknown; entry 3's
+	// missing root lockfile is a missing unknown, not a failure.
+	for _, u := range s.Unknowns {
+		if u.Tool == "-c" {
+			t.Fatalf("deterministic sh -c must parse, got unknown %+v", s.Unknowns)
+		}
+	}
+	foundLock := false
+	for _, u := range s.Unknowns {
+		if u.Cause == UnknownMissing && u.Tool == "npm" && u.Origin.File == "package-lock.json" && u.Origin.Entry == 3 {
+			foundLock = true
+		}
+	}
+	if !foundLock {
+		t.Fatalf("expected root lockfile missing unknown, got %+v", s.Unknowns)
+	}
+}
+
+// Regression on dimension-separated conflict detection: two different
+// exact os pins on the same step are a provably empty intersection and
+// must conflict with both sources named; an os pin next to a cpu pin or
+// next to a version pin is a different dimension and never conflicts.
+func TestResolvePlatformDimensionConflicts(t *testing.T) {
+	base := map[string]string{
+		".node-version": "26.13.0\n",
+	}
+	mk := func(extra map[string]string) *mapReader {
+		f := map[string]string{}
+		for k, v := range base {
+			f[k] = v
+		}
+		for k, v := range extra {
+			f[k] = v
+		}
+		return &mapReader{files: f}
+	}
+	entry := []Entry{{Index: 0, Argv: []string{"npm", "ci"}, Dir: "apps/web"}}
+
+	// Same os dimension, disjoint exact pins from two same-level sources
+	// (the traced script's direct platform guard and the entry's nearest
+	// package.json engines): conflict naming both files.
+	script := `if (process.platform !== "win32")
+  throw Error("windows only");
+`
+	files := map[string]string{
+		".node-version":         "26.13.0\n",
+		"apps/web/package.json": `{"engines":{"os":["linux"]}}`,
+		"apps/web/tool.mjs":     script,
+	}
+	s := Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"node", "tool.mjs", "run"}, Dir: "apps/web"},
+	})
+	if len(s.Conflicts) != 1 || len(s.Conflicts[0].Facts) != 2 {
+		t.Fatalf("disjoint os pins must conflict, got %+v", s.Conflicts)
+	}
+	for _, f := range s.Conflicts[0].Facts {
+		if f.Tool != "platform" || f.Origin.Entry != 0 {
+			t.Fatalf("conflict must be same step same tool: %+v", s.Conflicts[0])
+		}
+	}
+
+	// os next to cpu: different dimensions, facts stay, no conflict.
+	s = Resolve(context.Background(), mk(map[string]string{
+		"apps/web/package.json": `{"engines":{"os":["linux"],"cpu":["x64"]}}`,
+	}), entry)
+	if len(s.Conflicts) != 0 {
+		t.Fatalf("os and cpu are different dimensions, got %+v", s.Conflicts)
+	}
+
+	// os pin next to a version pin: different dimensions, no conflict.
+	s = Resolve(context.Background(), mk(map[string]string{
+		"apps/web/package.json": `{"engines":{"node":"26.13.0","os":["linux"]}}`,
+	}), entry)
+	if len(s.Conflicts) != 0 {
+		t.Fatalf("os and node version are different dimensions, got %+v", s.Conflicts)
+	}
+}
