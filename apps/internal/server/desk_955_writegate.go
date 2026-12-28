@@ -19,8 +19,14 @@ package server
 //   - An old pending attempt whose outcome is unknown, or an item with a
 //     confirmed issue ID, refuses a second create: only read-only fact
 //     reconciliation is allowed until DeskPrepare resolves the item
-//     from backend facts. The host's own pre-write replay read (find by
-//     request marker) still runs before the checkpoint and is unaffected.
+//     from backend facts. The one exception is the write attempt itself:
+//     a gate constructed for the attempt ordinal and revision that the
+//     durable record marks as in-flight (Attempt/AttemptRevision) is
+//     that very write's authorization, so it passes; a gate with any
+//     other identity — a different attempt, a stale revision, or a gate
+//     not bound to an attempt at all — is refused. The host's own
+//     pre-write replay read (find by request marker) still runs before
+//     the checkpoint and is unaffected.
 //   - A series with no durable state, or a request ID no item of the
 //     series carries, refuses as an invalid reference.
 //   - Without a gate in the context, hosts behave exactly as before.
@@ -40,20 +46,25 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// deskWriteGate is the Server-backed DeskWriteGate for one series and
-// the revision its operation was prepared under.
+// deskWriteGate is the Server-backed DeskWriteGate for one series, the
+// revision its operation was prepared under, and the write attempt it
+// was built for (0 = not bound to a recorded attempt).
 type deskWriteGate struct {
 	s        *Server
 	project  string
 	series   string
 	revision p.DeskRevision
+	attempt  int
 }
 
 // DeskWriteGateFor returns the write-time gate for one series prepared
-// under the given revision. The desk execution passes it to host calls
-// via protocol.WithDeskWriteGate.
-func (s *Server) DeskWriteGateFor(project, series string, revision p.DeskRevision) p.DeskWriteGate {
-	return &deskWriteGate{s: s, project: project, series: series, revision: revision}
+// under the given revision and persisted attempt ordinal. The desk
+// execution persists Attempt/AttemptRevision on the item record before
+// calling this, then passes the returned gate to host calls via
+// protocol.WithDeskWriteGate. attempt must be positive for a write that
+// may pass an unknown-state item; 0 is a read-only reconciliation gate.
+func (s *Server) DeskWriteGateFor(project, series string, revision p.DeskRevision, attempt int) p.DeskWriteGate {
+	return &deskWriteGate{s: s, project: project, series: series, revision: revision, attempt: attempt}
 }
 
 func (g *deskWriteGate) AllowWrite(op p.DeskWriteOp, requestID string) error {
@@ -94,8 +105,13 @@ func (g *deskWriteGate) AllowWrite(op p.DeskWriteOp, requestID string) error {
 			"item %q already has confirmed issue %s; check the recorded facts instead of writing again", key, rec.IssueID))
 	}
 	if rec.State == p.DeskItemUnknown {
-		return refuse(deskConflictf(key, p.DeskConflictInvalidReference,
-			"item %q has a dispatched attempt with unknown outcome; only read-only fact checks are allowed until it is reconciled", key))
+		// This very attempt's authorized write passes; every other identity
+		// — a restart-pending 待查, an older attempt, a gate not bound to an
+		// attempt — may only be settled by read-only facts, never rewrite.
+		if !(g.attempt > 0 && rec.Attempt == g.attempt && rec.AttemptRevision == g.revision) {
+			return refuse(deskConflictf(key, p.DeskConflictInvalidReference,
+				"item %q has a dispatched attempt with unknown outcome; only read-only fact checks are allowed until it is reconciled", key))
+		}
 	}
 	return nil
 }

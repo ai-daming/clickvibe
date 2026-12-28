@@ -76,6 +76,19 @@ type deskItemRecord struct {
 	// keeps only the withdrawal marker (its intent stays in History) and
 	// can never be created later.
 	Withdrawn bool `json:"withdrawn,omitempty"`
+	// Attempt identifies the in-flight write attempt: the ordinal the
+	// desk execution persists (together with AttemptRevision) immediately
+	// before it puts the write gate into the host call's context, 0 when
+	// no write is in flight. This is the minimal contract with the
+	// execution worker (DeskPrepare/DeskRelease): the pair lets the
+	// write gate distinguish THIS attempt's authorized write from a
+	// pending attempt whose outcome is unknown (a restart-pending 待查
+	// state), which may only be settled by read-only facts and can never
+	// rewrite. After a restart the worker must reconcile the facts first;
+	// a re-write is a new attempt with a new ordinal only after the item
+	// left the unknown state.
+	Attempt         int            `json:"attempt,omitempty"`
+	AttemptRevision p.DeskRevision `json:"attempt_revision,omitempty"`
 }
 
 // deskEscrow snapshots the phase results of one revision, separately from

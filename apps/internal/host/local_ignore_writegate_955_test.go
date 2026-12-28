@@ -9,6 +9,8 @@ package host
 import (
 	"context"
 	"errors"
+	"os/exec"
+	"strings"
 	"testing"
 
 	gspm "github.com/gitsocial-org/gitsocial/library/extensions/pm"
@@ -38,6 +40,18 @@ func gateContext(t *testing.T, g *gateStub) context.Context {
 	return protocol.WithDeskWriteGate(context.Background(), g)
 }
 
+// gitObjectCount counts every object in the repository, reachable or not:
+// after a gate refusal at the split checkpoint the prepared commit object
+// exists but nothing references it.
+func gitObjectCount(t *testing.T, repo string) int {
+	t.Helper()
+	out, err := exec.Command("git", "-C", repo, "cat-file", "--batch-all-objects", "--batch-check").CombinedOutput()
+	if err != nil {
+		t.Fatalf("count git objects: %v: %s", err, out)
+	}
+	return len(strings.Fields(strings.TrimSpace(string(out)))) / 3
+}
+
 func TestDeskGate955LocalCreateAllowedUnchanged(t *testing.T) {
 	capable, h := newIgnoreHost(t)
 	before := pmCommitCount(t, localRepo(h))
@@ -56,7 +70,9 @@ func TestDeskGate955LocalCreateAllowedUnchanged(t *testing.T) {
 
 func TestDeskGate955LocalCreateRefusedBeforeWrite(t *testing.T) {
 	capable, h := newIgnoreHost(t)
-	before := pmCommitCount(t, localRepo(h))
+	repo := localRepo(h)
+	before := pmCommitCount(t, repo)
+	objBefore := gitObjectCount(t, repo)
 	g := &gateStub{refuse: true}
 	issue, err := capable.CreateWithTemporaryIgnore(gateContext(t, g), "t", "do it", "r1")
 	if err == nil || issue.ID != "" {
@@ -69,8 +85,47 @@ func TestDeskGate955LocalCreateRefusedBeforeWrite(t *testing.T) {
 	if !errors.Is(err, protocol.ErrDeskWriteRefused) {
 		t.Fatalf("refusal must unwrap to ErrDeskWriteRefused: %v", err)
 	}
-	if got := pmCommitCount(t, localRepo(h)); got != before {
+	if got := pmCommitCount(t, repo); got != before {
 		t.Fatalf("refused create must leave the pm branch untouched: %d commits (before %d)", got, before)
+	}
+	// Late-checkpoint proof (#955): the refusal is judged after the
+	// creation commit object was prepared, so exactly one unreferenced
+	// object was added — the gate sits between commit-tree and the ref
+	// update, not before the whole write.
+	if got, want := gitObjectCount(t, repo), objBefore+1; got != want {
+		t.Fatalf("refused create must leave exactly the prepared commit object: %d objects (before %d)", got, want)
+	}
+}
+
+func TestDeskGate955LocalReleaseRaceWithAllowingGate(t *testing.T) {
+	// Even an allowing gate cannot open the CAS window: a real concurrent
+	// repository write landing after the removal commit is prepared fails
+	// the compare-and-swap closed, and only the concurrent write lands.
+	capable, h := newIgnoreHost(t)
+	issue, cerr := capable.CreateWithTemporaryIgnore(context.Background(), "t", "do it", "r1")
+	if cerr != nil {
+		t.Fatal("setup create:", cerr)
+	}
+	repo := localRepo(h)
+	before := pmCommitCount(t, repo)
+	g := &gateStub{}
+	previous := ignoreBeforeCAS
+	ignoreBeforeCAS = func(*localHost) {
+		manualSetLabels(t, repo, issue.ID, []gspm.Label{
+			{Scope: issueLabelScope, Value: requestDigest("r1")},
+			{Value: ignoreTestRequiredLabel},
+			{Value: protocol.TemporaryIgnoreLabel},
+		})
+	}
+	defer func() { ignoreBeforeCAS = previous }()
+	if _, err := capable.RemoveTemporaryIgnore(gateContext(t, g), issue.ID, "r1"); err == nil {
+		t.Fatal("removal succeeded although a concurrent write landed; want the compare-and-swap to fail closed")
+	}
+	if len(g.ops) != 1 || g.ops[0] != protocol.DeskWriteRelease {
+		t.Fatalf("gate must see exactly one release checkpoint before the CAS: %+v", g.ops)
+	}
+	if n := pmCommitCount(t, repo); n != before+1 {
+		t.Fatalf("pm commits after the race = %d, want %d (only the concurrent write)", n, before+1)
 	}
 }
 
