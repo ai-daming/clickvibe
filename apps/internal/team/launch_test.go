@@ -493,8 +493,11 @@ func TestLaunchJournalLegacyDisableFlagStrippedAndRecorded(t *testing.T) {
 		}
 	}
 	nativeDir := captureNativeDir(t, bin, "pi")
-	if _, err := os.Stat(nativeDir); !os.IsNotExist(err) {
-		t.Fatalf("the private CLI state directory must be cleaned up after the spool: %v", err)
+	if want := filepath.Join(dir, "sessions", fmt.Sprintf("%x", "lead"), "g1"); nativeDir != want {
+		t.Fatalf("native source %q must be the persistent lead session dir %q", nativeDir, want)
+	}
+	if _, err := os.Stat(nativeDir); err != nil {
+		t.Fatalf("the persistent lead session directory must remain available for reuse within the claim: %v", err)
 	}
 	verifyDurableCapture(t, adir, dir, sink, durableCaptureWant{
 		cli:       "pi",
@@ -705,9 +708,14 @@ func verifyDurableCapture(t *testing.T, adir, claimDir string, sink *memSink, wa
 			t.Fatalf("archived metadata must not record a disabled-by-flag gap: %v", meta.Gaps)
 		}
 	}
-	// The private CLI state directory was cleaned up and no confirmed spool
-	// remains in the claim: only the archive holds the evidence now.
-	if _, err := os.Stat(want.nativeDir); !os.IsNotExist(err) {
+	// Persistent member session directories under claim/sessions remain
+	// available for reuse within the claim (cleaned up when claimDir is
+	// removed); ephemeral cli-* directories are removed right after spool.
+	if strings.HasPrefix(want.nativeDir, filepath.Join(claimDir, "sessions")+string(filepath.Separator)) {
+		if _, err := os.Stat(want.nativeDir); err != nil {
+			t.Fatalf("the persistent member session directory must remain available within the claim: %v", err)
+		}
+	} else if _, err := os.Stat(want.nativeDir); !os.IsNotExist(err) {
 		t.Fatalf("the private CLI state directory must be cleaned up after the spool: %v", err)
 	}
 	if entries, err := os.ReadDir(filepath.Join(claimDir, p.JournalRoot)); err == nil {
@@ -823,12 +831,12 @@ func TestLaunchJournalProductionCaptureCodexClaudePi(t *testing.T) {
 			} else if sink.hasEvent("note", "removed from the launch argv") {
 				t.Fatalf("a default configuration must not emit a legacy-flag removal note: %+v", sink.kinds())
 			}
-			// The native source is the launch's private CLI state directory:
-			// recorded before exec, cleaned up after the spool was confirmed
-			// into the archive.
+			// The native source is the Lead's persistent session directory under
+			// the claim; it is spooled into the archive and retained for reuse
+			// within the claim.
 			nativeDir := captureNativeDir(t, bin, tc.cli)
-			if filepath.Dir(nativeDir) != dir || !strings.HasPrefix(filepath.Base(nativeDir), "cli-") {
-				t.Fatalf("native source %q must be the private CLI state dir under the claim %q", nativeDir, dir)
+			if want := filepath.Join(dir, "sessions", fmt.Sprintf("%x", "lead"), "g1"); nativeDir != want {
+				t.Fatalf("native source %q must be the persistent lead session dir %q", nativeDir, want)
 			}
 			nativePathRaw, err := os.ReadFile(filepath.Join(bin, tc.cli+"-fixture", "lines.native-path"))
 			if err != nil {

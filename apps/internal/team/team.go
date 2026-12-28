@@ -201,6 +201,7 @@ type member struct {
 	groupHistory []msg
 
 	nativeSession    *memberSession
+	nativeHandoff    *memberHandoff
 	nativeGeneration int // guarded by team.mu
 	nativeEpoch      int // invalidates an attempt prepared before reset or withdrawal
 }
@@ -2779,17 +2780,23 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 	if t.guard.rotateBytes > 0 && len(hist) > 0 && b.Len()+historyLen(hist)+tail.Len() > t.guard.rotateBytes {
 		hist = t.rotateContext(ctx, m, contextRotatedNote)
 	}
+	historyStart := b.Len()
 	if len(hist) > 0 {
 		fmt.Fprintf(&b, "\n# History\n\n")
 		for _, h := range hist {
 			fmt.Fprintf(&b, "- %s\n", h)
 		}
 	}
+	historyEnd := b.Len()
 	b.WriteString(tail.String())
 	// The whole prompt travels to the model CLI's stdin, which rejects
 	// anything that is not valid UTF-8: sanitizing here is the last line of
 	// defense after per-message truncation and external-output cleanup.
-	fullInput := sanitizeUTF8(b.String())
+	fullInput := b.String()
+	cleanInput := fullInput
+	if m.role == "worker" && historyStart != historyEnd {
+		cleanInput = fullInput[:historyStart] + fullInput[historyEnd:]
+	}
 	timeout := defTimeout
 	if t.models.TimeoutSeconds > 0 {
 		timeout = time.Duration(t.models.TimeoutSeconds) * time.Second
@@ -2866,23 +2873,25 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 			inbox = append(inbox, fresh...)
 		}
 		if len(fresh) != 0 {
-			fullInput += "\n# Additional inbox\n" + sanitizeUTF8(renderInbox(fresh))
+			addition := "\n# Additional inbox\n" + renderInbox(fresh)
+			fullInput += addition
+			cleanInput += addition
 		}
-		cctx, cancel := context.WithTimeout(ctx, timeout)
-		session := newSession(cctx, t, m, reply)
+		session := newSession(ctx, t, m, reply)
 		session.reviewReply = reviewDialogue != nil
 		session.cand = cand
 		session.attempt = i + 1
 		session.native, err = session.prepareMemberSession(candArgv, m.wt)
 		if err != nil {
-			cancel()
 			session.finishInput(true)
 			return operation{}, t.modelCallFailure(fmt.Errorf("CLI state: %w", err))
 		}
-		in := fullInput
+		cctx, cancel := context.WithTimeout(ctx, timeout)
+		session.ctx = cctx
+		in := sanitizeUTF8(fullInput)
 		if session.native != nil {
 			session.nativeFacts = t.memberSessionFacts(cctx, m, session.native)
-			in = session.memberSessionInput(fullInput, inbox)
+			in = session.memberSessionInput(in, inbox, cleanInput)
 		}
 		// Log the actual prompt before starting the CLI, including failed launches.
 		if logErr := t.logModel(ctx, m.id, m.role, "model_in", in); logErr != nil {

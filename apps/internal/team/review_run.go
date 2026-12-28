@@ -216,6 +216,7 @@ func (t *team) decideDelivery(ctx context.Context, wt, cand string) (protocol.Re
 		}
 	}
 	if len(reasons) > 0 {
+		t.invalidateLeadNativeSession(ctx, "delivery review returned")
 		t.note("lead", fmt.Sprintf("Delivery of %s is blocked: %s. Resolve the blockers — fix, re-review or overturn with evidence — then request review again.", short(cand), strings.Join(reasons, "; ")))
 		return protocol.Result{}, false, nil
 	}
