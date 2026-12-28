@@ -669,6 +669,12 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		return Turn{}, unavailable
 	}
 	q.Project, q.NextVersion, q.Feishu = c.Project, c.NextVersion, c.Kind == "feishu"
+	// Native session reuse (#998): the Connector participates in the
+	// additive transport capability for every discussion round — ordinary
+	// messages and the Start click alike (both enter through roundLocked).
+	// Intake keeps failing closed for callers without the capability, so
+	// declaring it changes nothing against an old Intake.
+	q.Capabilities = append(q.Capabilities, dialog.CapabilityNativeSession)
 	// The request carries the conversation's own persisted, authorized
 	// association scope (#952); Intake does its own authenticated reads and
 	// distinguishes missing, unreachable and no-association cases, so the
@@ -739,7 +745,15 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		return issue, createErr
 	}
 	read := func(id string) ([]byte, error) { return e.readFile(files[id]) }
-	scope, release := cfg.Registry.RegisterScoped(c.Project, e.desk, create, read, q.ArchiveToken, q.IntakeScope)
+	// The optional desk capability (#955) binds this round's callback scope
+	// to this conversation's scoped digest closure, generated and durably
+	// saved before dispatch, and only when the round carries actual durable
+	// authorization provenance (confirmation, authorized resume, or desk
+	// series recovery). Ordinary rounds register without it.
+	scope, release := e.registerDesk(c, create, read, q.ArchiveToken, q.IntakeScope, q.Confirm)
+	if scope == "" {
+		return Turn{}, unavailable
+	}
 	q.Scope = scope
 	e.mu.Unlock()
 	start := time.Now()

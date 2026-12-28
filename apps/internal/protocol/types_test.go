@@ -166,3 +166,65 @@ func TestValidateSpecialistsRejectsConflicts(t *testing.T) {
 		}
 	}
 }
+
+func TestBoardTopicRequestJSON(t *testing.T) {
+	var omitted BoardTopicRequest
+	if err := json.Unmarshal([]byte(`{"project":"alpha","text":"open topic"}`), &omitted); err != nil {
+		t.Fatal(err)
+	}
+	if omitted.Project != "alpha" || omitted.Text != "open topic" || omitted.TTLHours != nil {
+		t.Fatalf("omitted ttl_hours = %+v, want nil", omitted)
+	}
+	zero := 0.0
+	var explicitZero BoardTopicRequest
+	if err := json.Unmarshal([]byte(`{"project":"alpha","text":"x","ttl_hours":0}`), &explicitZero); err != nil {
+		t.Fatal(err)
+	}
+	if explicitZero.TTLHours == nil || *explicitZero.TTLHours != zero {
+		t.Fatalf("explicit zero ttl_hours = %v, want non-nil 0", explicitZero.TTLHours)
+	}
+	encoded, err := json.Marshal(explicitZero)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), `"ttl_hours":0`) {
+		t.Fatalf("explicit zero ttl_hours must be encoded: %s", encoded)
+	}
+	encoded, err = json.Marshal(omitted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "ttl_hours") {
+		t.Fatalf("omitted ttl_hours must stay omitted: %s", encoded)
+	}
+}
+
+func TestPostPinExpiresAtAndHumanDisplay(t *testing.T) {
+	post := Post{BoardRequest: BoardRequest{Role: "human"}}
+	encoded, err := json.Marshal(post)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "pin_expires_at") {
+		t.Fatalf("empty pin_expires_at must be omitted: %s", encoded)
+	}
+	post.PinExpiresAt = "2026-12-27T12:00:00Z"
+	encoded, err = json.Marshal(post)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Post
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.PinExpiresAt != post.PinExpiresAt {
+		t.Fatalf("pin_expires_at round trip = %q, want %q", decoded.PinExpiresAt, post.PinExpiresAt)
+	}
+	if got := post.DisplayAuthor(); got != "human" {
+		t.Fatalf("human DisplayAuthor = %q, want human", got)
+	}
+	post.AuthorDisplay = "管理员"
+	if got := post.DisplayAuthor(); got != "管理员" {
+		t.Fatalf("captured DisplayAuthor = %q", got)
+	}
+}

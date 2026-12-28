@@ -89,6 +89,7 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 	api.HandleFunc("POST /api/logs/artifact/pin", h.api(h.artifactPin))
 	api.HandleFunc("GET /api/posts", h.api(h.posts))
 	api.HandleFunc("POST /api/posts/pin", h.api(h.postPin))
+	api.HandleFunc("POST /api/posts/topic", h.api(h.postTopic))
 	api.HandleFunc("GET /api/board-reads", h.api(h.boardReads))
 	api.HandleFunc("GET /api/board-reads/export", h.api(h.boardReadsExport))
 	api.HandleFunc("POST /feishu/webhook", h.feishuWebhook)
@@ -1359,6 +1360,8 @@ func (h *Handler) postPin(w http.ResponseWriter, r *http.Request, _ string) {
 		writeJSON(w, http.StatusOK, map[string]any{"post": post})
 	case errors.Is(err, os.ErrNotExist):
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "未找到该留言"})
+	case errors.Is(err, os.ErrPermission):
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "人类话题不支持重新置顶或续期"})
 	default:
 		writeErr(w, causef("board", nil, err))
 	}

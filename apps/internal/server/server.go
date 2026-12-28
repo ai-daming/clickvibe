@@ -86,6 +86,14 @@ type lease struct {
 type Server struct {
 	runnerDiagnostics sync.Mutex
 	root              string
+	// deskFlightMu/deskFlight track this Server's create attempts that are
+	// currently dispatched (see desk_955_execution.go). They are
+	// deliberately per-Server, not global: after a restart the new Server
+	// starts empty and recovery settles crashed attempts from the
+	// persisted facts, and concurrent test Servers sharing a series key
+	// never see each other's attempts.
+	deskFlightMu sync.Mutex
+	deskFlight   map[string]int
 	projects          map[string]p.Project // read-only after New
 	hosts             map[string]p.Host
 	board             bool

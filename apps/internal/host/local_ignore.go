@@ -15,11 +15,12 @@
 package host
 
 import (
-	"slices"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -83,6 +84,26 @@ func (h *localHost) CreateWithTemporaryIgnore(ctx context.Context, title, body, 
 		opts.Labels = append(opts.Labels, gspm.Label{Value: h.project.RequiredLabel})
 	}
 	opts.Labels = append(opts.Labels, gspm.Label{Value: protocol.TemporaryIgnoreLabel})
+	// Desk write-time authorization checkpoint (#955): with a gate in the
+	// context the creation write is split so the checkpoint sits between
+	// the prepared commit object and the actual pm branch reference update
+	// (see deskGateCreate). Without a gate the historical single atomic
+	// gspm.CreateIssue write runs unchanged.
+	if protocol.DeskWriteGateOf(ctx) != nil {
+		created, cErr := h.deskGateCreate(ctx, ws, title, body, requestID, opts)
+		if cErr != nil {
+			return protocol.Issue{}, cErr
+		}
+		// Fresh readback: judge the repository, not the write's own report.
+		back, backErr := h.issueLocked(ws, created.ID)
+		if backErr != nil {
+			return created, backErr // the known issue keeps its ID
+		}
+		if !hasLabel(back.Labels, protocol.TemporaryIgnoreLabel) {
+			return back.Issue, errCause("temporary ignore create", fmt.Sprintf("project %q: issue %s exists but the fresh readback lacks %s; it may be claimable now", h.project.Name, back.ID, protocol.TemporaryIgnoreLabel))
+		}
+		return back.Issue, nil
+	}
 	res := gspm.CreateIssue(ws, title, body, opts)
 	if !res.Success {
 		return protocol.Issue{}, errCause("temporary ignore create", fmt.Sprintf("project %q: %s: %s", h.project.Name, res.Error.Code, res.Error.Message))
@@ -215,8 +236,13 @@ func (h *localHost) RemoveTemporaryIgnore(ctx context.Context, issueID, requestI
 		remaining = append(remaining, label)
 	}
 	// The decision settled on the pinned tip; build the removal against it.
-	newTip, casErr := h.casRemoveWrite(remaining, prevLatest, pinnedTip, gsprotocol.ParseRef(issueID).Value)
+	newTip, casErr := h.casRemoveWrite(ctx, requestID, remaining, prevLatest, pinnedTip, gsprotocol.ParseRef(issueID).Value)
 	if casErr != nil {
+		// A write-time authorization refusal must stay recognizable as a
+		// zero-write preflight outcome across the wrapping boundary.
+		if errors.Is(casErr, protocol.ErrDeskWriteRefused) {
+			return protocol.Issue{ID: issueID}, casErr
+		}
 		return protocol.Issue{ID: issueID}, errCause("temporary ignore remove", fmt.Sprintf("project %q: issue %s: %v", h.project.Name, issueID, casErr))
 	}
 	// Ingest the hand-built commit into the pm cache before the readback.
@@ -255,7 +281,7 @@ var ignoreBeforeCAS func(h *localHost)
 // commits it on top of the pinned whole-branch tip, and moves the pm branch
 // onto it only while the branch still points at the pinned tip. It returns
 // the new tip hash; an error means nothing was written.
-func (h *localHost) casRemoveWrite(remaining []gspm.Label, version, pinnedTip, canonical string) (string, error) {
+func (h *localHost) casRemoveWrite(ctx context.Context, requestID string, remaining []gspm.Label, version, pinnedTip, canonical string) (string, error) {
 	full, err := gitOut(h.project.Path, "rev-parse", "--verify", version)
 	if err != nil {
 		return "", fmt.Errorf("proven version %s is not a commit: %v", short(version), err)
@@ -288,6 +314,14 @@ func (h *localHost) casRemoveWrite(remaining []gspm.Label, version, pinnedTip, c
 		return "", fmt.Errorf("building the removal commit failed: %v", err)
 	}
 	newHash = strings.TrimSpace(newHash)
+	// Desk write-time authorization checkpoint (#955): the removal commit
+	// object exists now, but no reference points at it; the gate is the
+	// last step before the compare-and-swap reference update, so a newer
+	// authorization that landed during the preparation refuses the write
+	// with the pm branch untouched.
+	if err := protocol.DeskWriteRefusal(ctx, protocol.DeskWriteRelease, requestID); err != nil {
+		return "", err
+	}
 	if ignoreBeforeCAS != nil {
 		ignoreBeforeCAS(h)
 	}

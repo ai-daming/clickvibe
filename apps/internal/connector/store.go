@@ -250,6 +250,19 @@ type conversation struct {
 	// ever decompressing the payload or exposing its body. Absent in older
 	// archives, which the Web list falls back to「已归档会话」for.
 	ArchiveTitle string `json:"archive_title,omitempty"`
+	// Desk (#955): DeskClosure is this conversation's persisted closure
+	// secret for the optional desk capability, generated on first round and
+	// stable across restarts and archives; only its scoped nonsecret digest
+	// ever travels or is persisted by the Server. DeskRev is the minimal
+	// durable provenance recorded when a DeskSubmit was confirmed (the
+	// accepted revision); DeskItems is the Connector's durable copy of the
+	// series' item-key→issue mapping. An entry is written only from a
+	// confirmed prepare/release result and a missing entry refuses the
+	// matching release (a save failure can never become a release). Nothing
+	// here is Intake-asserted.
+	DeskClosure string              `json:"desk_closure,omitempty"`
+	DeskRev     protocol.DeskRevision     `json:"desk_rev,omitempty"`
+	DeskItems   map[string]deskLink `json:"desk_items,omitempty"`
 	// Private intake archive (#641): every message, draft version,
 	// confirmation/refusal, Issue binding and original attachment of this
 	// conversation is queued in ArchiveOutbox and confirmed into the
@@ -267,6 +280,17 @@ type conversation struct {
 	ArchiveNextSeq    int64                 `json:"archive_next_seq,omitempty"`
 	ArchiveNextMsg    int64                 `json:"archive_next_msg,omitempty"`
 	ArchiveOutbox     []archiveFact         `json:"archive_outbox,omitempty"`
+}
+
+// deskLink is the Connector's durable item-key→issue mapping entry of one
+// desk series revision (issue #955). Written only from a confirmed
+// prepare/release result; a newer revision replaces an older record and an
+// older result never regresses a recorded issue ID.
+type deskLink struct {
+	Revision  protocol.DeskRevision `json:"revision"`
+	RequestID string                `json:"request_id,omitempty"`
+	IssueID   string                `json:"issue_id"`
+	Released  bool                  `json:"released,omitempty"`
 }
 
 // archiveFact is one pending private-archive write in a conversation's

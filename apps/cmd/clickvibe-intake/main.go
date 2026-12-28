@@ -50,6 +50,11 @@ func serve(file string) error {
 	if d.Decode(&cfg) != nil || d.Decode(new(any)) != io.EOF || !dialog.ValidURL(cfg.Server) || len(cfg.Model) == 0 || cfg.Model[0] == "" || cfg.ModelTimeout < 0 {
 		return errors.New("invalid intake configuration: check server, model and model_timeout")
 	}
+	// Startup admission (#998): the model command must carry an explicit
+	// session-resume contract, checked before any round is served.
+	if err := intake.ValidateModelCommand(cfg.Model); err != nil {
+		return errors.New("invalid intake configuration: " + err.Error())
+	}
 	if cfg.DataDir != "" && !filepath.IsAbs(cfg.DataDir) {
 		return errors.New("invalid intake configuration: data_dir must be absolute")
 	}
