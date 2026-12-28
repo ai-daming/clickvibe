@@ -366,7 +366,7 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 		prefix = ref.Quote + "\n"
 	}
 	if feishuSessionKeyLocked(conv) != "" {
-		prefix = "[本条发言人：" + e.fsSpeakerLabel(conv.Bot, conv.Chat, user) + "]\n" + prefix
+		prefix = "[本条发言人：" + e.fsSpeakerLabel(conv.Bot, conv.Chat, ref.OpenID) + "]\n" + prefix
 	}
 	talk, ride := prefix+text, &recordRide{spoken: len(prefix)}
 	// Ordinary text in a bound topic is a discussion round, never a desk

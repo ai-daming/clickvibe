@@ -140,7 +140,7 @@ func TestFSTopicFollowUpContextKeepsAuthorityWithTypedSpeaker(t *testing.T) {
 	label := "[本条发言人：成员 ID 尾号 " + fsIDTail("ou_e") + "]\n"
 	quote := "[引用同话题成员（ID 尾号 2222）之前的消息：建议直接开工吧]"
 	typed := "按李四刚才的建议，先补充复现步骤。"
-	turn, err := e.TalkByFeishu(context.Background(), FeishuRef{Chat: "chat1", Root: "om_root", Quote: quote}, fsIdentity(fsChatGrp, "chat1", "om_root", "ou_e"), typed)
+	turn, err := e.TalkByFeishu(context.Background(), FeishuRef{Chat: "chat1", Root: "om_root", OpenID: "ou_e", Quote: quote}, fsIdentity(fsChatGrp, "chat1", "om_root", "ou_e"), typed)
 	if err != nil {
 		t.Fatalf("feishu follow-up talk: %v", err)
 	}
