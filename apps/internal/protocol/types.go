@@ -729,6 +729,15 @@ type BoardRequest struct {
 	Quotes []string     `json:"quotes,omitempty"`
 }
 
+// BoardTopicRequest creates a human topic post for one hosted project.
+// Text is required. TTLHours is optional: nil selects the 24-hour default,
+// while an explicit value must be greater than zero and at most 48 hours.
+type BoardTopicRequest struct {
+	Project  string   `json:"project"`
+	Text     string   `json:"text"`
+	TTLHours *float64 `json:"ttl_hours,omitempty"`
+}
+
 type BoardQuote struct {
 	ID            string `json:"id"`
 	Project       string `json:"project"`
@@ -750,7 +759,9 @@ type Post struct {
 	QuoteCount    int          `json:"quote_count,omitempty"`
 	Pinned        bool         `json:"pinned,omitempty"`
 	PinnedAt      string       `json:"pinned_at,omitempty"`
-	NextBefore    string       `json:"next_before,omitempty"` // last returned post only, if another page exists
+	// PinExpiresAt is the RFC3339 expiry of an active time-limited pin.
+	PinExpiresAt string `json:"pin_expires_at,omitempty"`
+	NextBefore   string `json:"next_before,omitempty"` // last returned post only, if another page exists
 }
 
 // DisplayAuthor uses the identity captured at publication, even after a profile changes.
@@ -760,6 +771,9 @@ func (p Post) DisplayAuthor() string {
 	}
 	if p.Profile != nil && p.Profile.Name != "" {
 		return p.Profile.Name
+	}
+	if p.Role == "human" {
+		return "human"
 	}
 	return p.Agent
 }
