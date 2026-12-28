@@ -40,6 +40,9 @@ var verifySandboxArgv = func(argv []string, work string, writable, toolPath []st
 		}
 		spec.Aliases = append(spec.Aliases, fsbox.Alias{Host: m.Host, Box: m.Box})
 	}
+	for _, l := range tool.Links {
+		spec.Symlinks = append(spec.Symlinks, fsbox.Symlink{Link: l.Link, Target: l.Target})
+	}
 	boxed := append([]string{tool.Executable}, argv[1:]...)
 	return fsbox.Argv(boxed, spec)
 }
