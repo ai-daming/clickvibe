@@ -100,7 +100,11 @@ func TestVerifyCommandRelativeToolRefusedBeforeStart(t *testing.T) {
 		Name: "relative-tool",
 		Argv: []string{"./verifytool", "-v"},
 	}, 30*time.Second)
-	if res.Outcome != p.PlatformVerifyFailed || !strings.Contains(res.Cause, "lookup") || !strings.Contains(res.Cause, "verifytool") {
+	// The bounded diagnostic keeps its trailing cause, so on hosts with a
+	// long temporary root the leading "lookup" wording can fall out of the
+	// 400-rune tail; the stage is still proven by the lookup's own stat
+	// failure naming the tool (#1016 baseline-failure fix).
+	if res.Outcome != p.PlatformVerifyFailed || !strings.Contains(res.Cause, "verifytool") || !strings.Contains(res.Cause, "no such file") {
 		t.Fatalf("relative tool: %+v", res)
 	}
 }
@@ -116,7 +120,7 @@ func TestVerifyCommandRunsCheckoutRelativeTool(t *testing.T) {
 	scratch, env, toolPath := verifyTestEnv(t, work)
 	script := filepath.Join(work, "verifytool")
 	marker := filepath.Join(work, "relative-ran.txt")
-	writeExecutable(t, script, "#!/bin/sh\necho cwd=$PWD >> " + marker + "\n")
+	writeExecutable(t, script, "#!/bin/sh\necho cwd=$PWD >> "+marker+"\n")
 
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name: "checkout-relative-tool",

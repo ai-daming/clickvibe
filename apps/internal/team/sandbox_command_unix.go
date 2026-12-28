@@ -26,7 +26,11 @@ func sandboxCommand(ctx context.Context, argv []string, dir string, writable, en
 }
 
 func sandboxCommandReadOnly(ctx context.Context, argv []string, dir string, writable, env []string, duplex, readOnlyDir bool) (*exec.Cmd, func() error, error) {
-	boxed, err := sandboxArgvReadOnly(argv, dir, writable, readOnlyDir)
+	// Explicit read grants derived from the same argv and filtered env the
+	// launch was built from (#1016): the actual tool's installation and the
+	// identity configuration source behind the private CLI state's links.
+	// The derivation is a no-op off macOS.
+	boxed, err := sandboxArgvRead(argv, dir, writable, sandboxReadGrants(argv, env), readOnlyDir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("filesystem isolation: %w", err)
 	}

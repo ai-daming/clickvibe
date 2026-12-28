@@ -31,7 +31,7 @@ func requireRealVerifySandbox(t *testing.T) {
 	t.Helper()
 	work := t.TempDir()
 	outside := filepath.Join(t.TempDir(), "probe")
-	wrapped, err := verifySandboxArgv([]string{"/bin/sh", "-c", "echo x > " + outside}, work, nil)
+	wrapped, err := verifySandboxArgv([]string{"/bin/sh", "-c", "echo x > " + outside}, work, nil, nil)
 	if err != nil {
 		t.Skipf("filesystem isolation unavailable on this host: %v", err)
 	}
@@ -166,7 +166,7 @@ func TestPlatformVerifyIsolationFailureRefusesCommand(t *testing.T) {
 
 	origSandbox := verifySandboxArgv
 	origLauncher := verifyCommandLauncher
-	verifySandboxArgv = func(argv []string, work string, writable []string) ([]string, error) {
+	verifySandboxArgv = func(argv []string, work string, writable, readable []string) ([]string, error) {
 		return nil, errors.New("sandbox unavailable: injected failure")
 	}
 	launched := false

@@ -30,19 +30,8 @@ func privateCLI(parent string, argv []string) (string, string, string, error) {
 // returned note is a bounded, secret-safe diagnostic for a pending env
 // login that could not be mapped; it never carries a credential value.
 func provisionCLI(name string, argv []string, create func() (string, error)) (string, string, string, error) {
-	var key, defaultDir string
-	var files []string
-	switch name {
-	case nativeCLICodex:
-		key, defaultDir = "CODEX_HOME", ".codex"
-		files = []string{"auth.json", "config.toml", "skills", "AGENTS.md", "hooks.json", "rules", "prompts"}
-	case nativeCLIClaude:
-		key, defaultDir = "CLAUDE_CONFIG_DIR", ".claude"
-		files = []string{"settings.json", ".credentials.json", "skills", "hooks", "commands", "CLAUDE.md", "agents", "plugins", "rules"}
-	case nativeCLIPi:
-		key, defaultDir = "PI_CODING_AGENT_DIR", ".pi/agent"
-		files = []string{"auth.json", "models.json", "settings.json", "skills", "extensions", "prompts", "AGENTS.md", "themes"}
-	default:
+	key, defaultDir, files := cliStateManifest(name)
+	if key == "" {
 		return "", "", "", nil
 	}
 	src, err := cliStateSource(key, defaultDir)
@@ -88,6 +77,22 @@ func cliStateSource(key, defaultDir string) (string, error) {
 		return "", fmt.Errorf("%s must be absolute", key)
 	}
 	return src, nil
+}
+
+// cliStateManifest names the identity state variable, its default location
+// under the personal home and the manifest entries installed into a private
+// state generation. It is the single authoritative mapping, shared by the
+// provisioning boundary and the read-grant derivation (#1016).
+func cliStateManifest(name string) (key, defaultDir string, files []string) {
+	switch name {
+	case nativeCLICodex:
+		return "CODEX_HOME", ".codex", []string{"auth.json", "config.toml", "skills", "AGENTS.md", "hooks.json", "rules", "prompts"}
+	case nativeCLIClaude:
+		return "CLAUDE_CONFIG_DIR", ".claude", []string{"settings.json", ".credentials.json", "skills", "hooks", "commands", "CLAUDE.md", "agents", "plugins", "rules"}
+	case nativeCLIPi:
+		return "PI_CODING_AGENT_DIR", ".pi/agent", []string{"auth.json", "models.json", "settings.json", "skills", "extensions", "prompts", "AGENTS.md", "themes"}
+	}
+	return "", "", nil
 }
 
 // The explicit Runner-only value is invalid as a standalone Codex option.
