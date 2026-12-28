@@ -1145,16 +1145,30 @@ func TestDeskReleaseSubsetBlockedWhileItemNeverBuilt(t *testing.T) {
 
 	items := []p.DeskItemIntent{
 		deskItem("A", "first", "do A", "rA"),
-		deskItem("B", "second", "do B", "rB"),
+		deskItem("B", "second", "do B", "rB", "A"),
 	}
 	scope := deskSeedSeries(t, s, "cl-1", 1, items, nil)
 
-	// B's create fails definitively without landing: A is created, B ends
-	// unconfirmed with no issue number.
+	// B's create fails definitively without landing (parked until A is
+	// confirmed, so the injection cannot hit A's own write): A is created,
+	// B ends unconfirmed with no issue number.
+	h.blockRequest = hash(deskProject, "rB")
+	h.block = make(chan struct{})
+	done := make(chan struct{})
+	var res p.DeskPrepareResult
+	var err error
+	go func() {
+		defer close(done)
+		res, err = s.DeskPrepare(ctx, scope, 1)
+	}()
+	deskWaitFor(t, func() bool {
+		return deskState(t, s, scope).Items["A"].State == p.DeskItemCreated
+	})
 	h.mu.Lock()
 	h.failNext = errDefinite
 	h.mu.Unlock()
-	res, err := s.DeskPrepare(ctx, scope, 1)
+	close(h.block)
+	<-done
 	if err != nil {
 		t.Fatal(err)
 	}
