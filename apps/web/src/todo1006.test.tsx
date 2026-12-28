@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import Workspace from './components/Workspace'
-import { itemStatusLabel, stallLine } from './components/ops/overviewModel'
+import { chatIssueStatus, issueNotice } from './components/chatIssueState'
+import { itemStatusLabel, openPriority, stallLine } from './components/ops/overviewModel'
+import { needsUserTurn, turnOf } from './lib/derive'
 import type { ConvView, Item } from './api/types'
 import { todoActionLabel, todoKinds, todoSummary, todoTabLabel } from './components/todoModel'
 import { makeConv, makeItem, jsonResponse } from './test/helpers'
@@ -87,7 +89,10 @@ describe('#1006 todo classification', () => {
   it('separates execution failure, verified question and human confirmation', () => {
     expect(todoKinds(makeItem(reviewerTimeout()))).toEqual(['failed'])
     expect(todoKinds(makeItem({ status: 'needs_input', result: { kind: 'needs_input', question: '选哪个方案？' } }))).toEqual(['ask'])
-    expect(todoKinds(makeItem({ status: 'needs_input', question_id: 'q-1' }))).toEqual(['ask'])
+    // #1006/F1: a needs_input handback whose question_id is only the hold
+    // identity — no verified question body — is NOT replyable; every entry
+    // now agrees it is a human decision to confirm.
+    expect(todoKinds(makeItem({ status: 'needs_input', question_id: 'q-1' }))).toEqual(['confirm'])
     expect(todoKinds(makeItem({ status: 'needs_input', result: { kind: 'no_changes', detail: '当前实现已满足' } }))).toEqual(['confirm'])
     expect(todoKinds(makeItem({ status: 'needs_input' }))).toEqual(['confirm'])
     // A running desk with a live Lead question stays a reply todo.
@@ -131,6 +136,119 @@ describe('#1006 todo classification', () => {
     expect(itemStatusLabel(makeItem({ status: 'blocked', wait_kind: 'checks' }))).toBe('等待 CI')
     expect(itemStatusLabel(makeItem({ status: 'blocked', waiting_for: ['demo#7'] }))).toBe('等待依赖')
     expect(stallLine(makeItem({ status: 'blocked', wait_kind: 'checks', detail: '' }))).not.toContain('答复')
+  })
+})
+
+describe('#1006 F1: one shared classification across all entries', () => {
+  // A failed handback that still carries a stale question_id: the failure —
+  // not the question — is the human intervention every entry names.
+  const failedWithStaleQuestion = makeItem(reviewerTimeout({ question_id: 'hold-stale' }))
+  // A needs_input handback whose question_id is only the hold identity, with
+  // no verified question body: a human decision to confirm, not a reply.
+  const holdIdNoBody = makeItem({ status: 'needs_input', question_id: 'hold-1' })
+  // An automatic CI wait that happens to carry an incidental question_id:
+  // never a manual todo anywhere.
+  const autoWaitWithQuestion = makeItem({ status: 'blocked', wait_kind: 'checks', question_id: 'stale-q' })
+  // A real Lead question on a running desk: replyable everywhere.
+  const liveLeadQuestion = makeItem({ status: 'running', question_id: 'q-live' })
+
+  it('ranks the execution failure above a stale question_id in todo, list, conversation and detail', () => {
+    expect(todoKinds(failedWithStaleQuestion)).toEqual(['failed'])
+    expect(itemStatusLabel(failedWithStaleQuestion)).toBe('执行失败')
+    expect(stallLine(failedWithStaleQuestion)).toContain('执行失败')
+    expect(chatIssueStatus(failedWithStaleQuestion)).toBe('执行失败')
+    expect(turnOf({ issue_id: '42' }, failedWithStaleQuestion).label).toBe('执行失败')
+    expect(needsUserTurn(failedWithStaleQuestion)).toBe(true)
+  })
+
+  it('agrees a hold-identity question_id without a body is 待确认, not 待答复', () => {
+    expect(todoKinds(holdIdNoBody)).toEqual(['confirm'])
+    expect(itemStatusLabel(holdIdNoBody)).toBe('待确认')
+    expect(stallLine(holdIdNoBody)).toContain('待人工判断')
+    expect(chatIssueStatus(holdIdNoBody)).toBe('待人工确认')
+    expect(turnOf({ issue_id: '42' }, holdIdNoBody).label).toBe('待人工确认')
+    expect(needsUserTurn(holdIdNoBody)).toBe(true)
+  })
+
+  it('never turns an automatic wait into a manual ask, pin or top priority', () => {
+    expect(todoKinds(autoWaitWithQuestion)).toEqual([])
+    expect(itemStatusLabel(autoWaitWithQuestion)).toBe('等待 CI')
+    expect(stallLine(autoWaitWithQuestion)).not.toContain('答复')
+    expect(chatIssueStatus(autoWaitWithQuestion)).toBe('等待 CI')
+    expect(turnOf({ issue_id: '42' }, autoWaitWithQuestion).label).toBe('受阻')
+    expect(needsUserTurn(autoWaitWithQuestion)).toBe(false)
+    expect(openPriority(autoWaitWithQuestion)).toBe(3)
+    expect(openPriority(liveLeadQuestion)).toBe(0)
+  })
+
+  it('keeps a real Lead question on a running desk replyable everywhere', () => {
+    expect(todoKinds(liveLeadQuestion)).toEqual(['ask'])
+    expect(itemStatusLabel(liveLeadQuestion)).toBe('等待你答复')
+    expect(stallLine(liveLeadQuestion)).toContain('等待你的答复')
+    expect(chatIssueStatus(liveLeadQuestion)).toBe('等待你答复')
+    expect(turnOf({ issue_id: '42' }, liveLeadQuestion).label).toBe('等待你答复')
+    expect(needsUserTurn(liveLeadQuestion)).toBe(true)
+    expect(issueNotice(liveLeadQuestion)?.title).toBe('等待事项待核对')
+  })
+
+  it('reaches the reply entry from a running Lead question todo', async () => {
+    const item = makeItem({ issue: { id: '47', title: 'Lead 提问工单', body: '' }, status: 'running', question_id: 'q-live' })
+    const conv = makeConv({ id: 'c47', project: 'demo', issue_id: '47', messages: [] })
+    mockApi({
+      conversations: [conv],
+      items: () => jsonResponse({ items: [item] }),
+      extra: (url) => {
+        if (url.pathname === '/api/conversations/c47') return jsonResponse(conv)
+        if (url.pathname === '/api/issues/discussion') return jsonResponse(discussionOf(item))
+        return undefined
+      },
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+    await screen.findByLabelText('选择项目')
+    await waitFor(() => expect(todoBadge()).toBe('1'))
+    await user.click(sidebar().getByRole('button', { name: /^待我处理/ }))
+    const row = await screen.findByTestId('todo-row-demo-47')
+    expect(within(row).getByTestId('todo-kind-ask')).toHaveTextContent('待答复')
+    await user.click(row)
+    // The entry lands on the ticket's conversation, where the same reply
+    // entry lives; the status shown there matches the todo page.
+    const todo = await screen.findByTestId('conv-todo-47')
+    expect(todo).toBeVisible()
+    expect(within(todo).getByText('等待你答复')).toBeVisible()
+    expect(screen.getByTestId('todo-reply')).toBeVisible()
+  })
+  it('routes a hold-identity handback under 待确认 to the detail with recovery, no reply box', async () => {
+    const item = makeItem({
+      issue: { id: '48', title: '待确认工单', body: '' },
+      status: 'needs_input',
+      question_id: 'hold-48',
+      result: { kind: 'needs_input', wait_id: 'hold-48' },
+    })
+    mockApi({
+      conversations: [],
+      items: () => jsonResponse({ items: [item] }),
+      extra: (url) => {
+        if (url.pathname === '/api/issues/discussion') return jsonResponse(discussionOf(item))
+        return undefined
+      },
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+    await screen.findByLabelText('选择项目')
+    await waitFor(() => expect(todoBadge()).toBe('1'))
+    await user.click(sidebar().getByRole('button', { name: /^待我处理/ }))
+    await user.click(screen.getByTestId('todo-tab-confirm'))
+    const row = await screen.findByTestId('todo-row-demo-48')
+    expect(within(row).getByTestId('todo-kind-confirm')).toHaveTextContent('待确认')
+    expect(within(row).getByTestId('todo-action')).toHaveTextContent('查看确认')
+    await user.click(row)
+    // The standalone detail agrees: a human decision to confirm, with the
+    // existing recovery entry — and no reply box for a fabricated question.
+    expect(await screen.findByTestId('ticket-detail-status')).toHaveTextContent('待人工确认')
+    expect(screen.queryByTestId('ticket-detail-question')).toBeNull()
+    await user.click(screen.getByRole('button', { name: '更多操作' }))
+    expect(screen.getByRole('menuitem', { name: '恢复' })).toBeEnabled()
   })
 })
 

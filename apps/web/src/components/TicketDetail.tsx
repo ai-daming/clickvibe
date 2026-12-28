@@ -3,6 +3,7 @@ import { ArrowLeft, X } from 'lucide-react'
 import { apiGet } from '../api/client'
 import type { ConvView, Item, LogEventView, Message, TicketRecordRef } from '../api/types'
 import { chatIssueStatus, currentQuestion, itemWaitId } from './chatIssueState'
+import { liveQuestionId } from '../lib/intervention'
 import AttachmentEditor, { type AttachmentSet } from './AttachmentEditor'
 import { safeHttpUrl, safePRUrl } from '../lib/url'
 import { TicketNote } from './team/TicketNote'
@@ -343,10 +344,14 @@ function DetailBody({
               )}
             </section>
 
-            {question && item && (
+            {item && (question || liveQuestionId(item)) && (
               <section className="rounded-xl bg-surfaceRaised p-3 ring-1 ring-line" data-testid="ticket-detail-question">
                 <h3 className="text-base font-semibold">团队问题</h3>
-                <p className="mt-1">{question}</p>
+                {question ? (
+                  <p className="mt-1">{question}</p>
+                ) : (
+                  <p className="mt-1 text-inkMuted">问题内容未随工单详情返回，见下方历史提问或讨论记录。</p>
+                )}
                 <button
                   type="button"
                   className="cv-button mt-2"

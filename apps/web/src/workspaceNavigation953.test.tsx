@@ -14,7 +14,8 @@ afterEach(() => {
 
 describe('ConversationList: work-start groups (#953)', () => {
   const items: Item[] = [
-    makeItem({ issue: { id: '42', title: '登录页记住我', body: '' }, status: 'needs_input', question_id: 'q-42' }),
+    // #1006/F1: a real reply todo carries a verified question body.
+    makeItem({ issue: { id: '42', title: '登录页记住我', body: '' }, status: 'needs_input', question_id: 'q-42', result: { kind: 'needs_input', question: '继续使用记住我方案吗？', wait_id: 'q-42' } }),
     makeItem({ issue: { id: '7', title: '导出日历', body: '' }, status: 'approval' }),
   ]
   const itemOf = (c: ConvView) => items.find((i) => i.issue.id === c.issue_id)

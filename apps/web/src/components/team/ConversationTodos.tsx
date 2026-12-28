@@ -2,6 +2,7 @@ import { useState } from 'react'
 import type { ConvView, Item } from '../../api/types'
 import AttachmentEditor, { type AttachmentSet } from '../AttachmentEditor'
 import { chatIssueStatus, currentQuestion, itemWaitId } from '../chatIssueState'
+import { liveQuestionId } from '../../lib/intervention'
 import { associatedIssues } from '../conversationGroups'
 import { TicketNote } from './TicketNote'
 import { TodoReply } from './TodoReply'
@@ -40,7 +41,11 @@ function TicketTodo({ conv, issue, item, onConflict, onRefresh }: {
   const [authorized, setAuthorized] = useState(false)
   const [noteAtts, setNoteAtts] = useState<AttachmentSet>({ files: [], refs: [] })
   const [noteError, setNoteError] = useState('')
-  const questionId = item?.question_id ?? ''
+  // #1006/F1: the reply identity follows the shared classification — a live
+  // Lead question identity, or the hold identity when a verified question
+  // body exists. A needs_input handback whose question_id is only the hold
+  // identity (no verified body) is a 待确认 decision, never a reply box.
+  const questionId = item ? (liveQuestionId(item) || (currentQuestion(item) ? item.question_id ?? '' : '')) : ''
   const waitId = itemWaitId(item)
   const question = currentQuestion(item)
   return (

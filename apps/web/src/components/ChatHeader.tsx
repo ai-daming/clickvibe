@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react'
 import type { ConvView, Item } from '../api/types'
 import { convTitle, turnOf } from '../lib/derive'
+import { interventionKinds } from '../lib/intervention'
 import { safeHttpUrl } from '../lib/url'
 import { canResumeItem, chatIssueStatus, currentQuestion, isReviewing, itemWaitId, scopedChatItem } from './chatIssueState'
 import TurnIcon, { displayPhase } from './TurnIcon'
@@ -25,7 +26,7 @@ export default function ChatHeader({ conv, item: candidate, modelEnabled, action
   const phase = displayPhase(waitingWithoutQuestion ? 'stalled' : turn.phase, item)
   const title = conv.issue_id ? convTitle(conv, item) : '需求讨论'
   const status = conv.issue_id ? chatIssueStatus(item) : turn.label
-  const fallbackStage = item?.status === 'running' ? (question || item.question_id ? '等待你答复' : '开发中') : ''
+  const fallbackStage = item?.status === 'running' ? (interventionKinds(item).includes('ask') ? '等待你答复' : '开发中') : ''
   const stage = waitingWithoutQuestion ? '' : isReviewing(item) ? '独立评审中' : item?.progress?.stage || fallbackStage
 
   return (
