@@ -18,11 +18,6 @@ package server
 // DeskSubmit (authorization), DeskPrepare (creation), DeskRelease
 // (ignore-label removal) and Claim (ordinary admission) — against the
 // real GitHub host over the gh command surface.
-//
-// The desk execution implementation (DeskSubmit prepare/release wave) is
-// the execution draft; until it lands, the desk entries answer "capability
-// not enabled" and the desk scenarios below fail on that error. That is
-// the recorded gap, not a fixture failure.
 
 import (
 	"os"
@@ -54,9 +49,21 @@ if [ -n "$FAKE_LOG" ]; then
 fi
 
 # The simulated repository is shared state; concurrent gh processes
-# (independent creates run in parallel) must not race on it.
-exec 9>"$ST/.lock"
-flock 9
+# (independent creates run in parallel) must not race on it. A bounded
+# noclobber lock: the O_EXCL redirect is a bash builtin, so it works on
+# /bin/bash 3.2 (macOS has no flock CLI) and it stays atomic where an
+# external mkdir(1) has shown overlapping successes. A failed acquisition
+# must fail loudly instead of racing the state.
+tries=0
+until ( set -o noclobber; : > "$ST/.lock" ) 2>/dev/null; do
+  tries=$((tries + 1))
+  if [ "$tries" -ge 300 ]; then
+    echo "fake gh: repository lock not acquired after 300 tries" >&2
+    exit 75
+  fi
+  sleep 0.02
+done
+trap 'rm -f "$ST/.lock" 2>/dev/null' EXIT
 
 json_str() {
   local s=$1
@@ -547,21 +554,6 @@ func desk955SimDepRefs(body string) []string {
 	return out
 }
 
-var desk955SimUnwanted = regexp.MustCompile(`(?i)capability|not enabled|desk submit rejected`)
-
-// desk955SimNeedExec fails the test with the recorded gap when the desk
-// execution implementation is not present yet: the entry answers
-// "capability not enabled" and the scenario cannot run.
-func desk955SimNeedExec(t *testing.T, what string, err error) {
-	t.Helper()
-	if err == nil {
-		return
-	}
-	if desk955SimUnwanted.MatchString(err.Error()) {
-		t.Fatalf("NOT RUN (execution implementation still missing): %s answered %v", what, err)
-	}
-}
-
 // TestDesk955GitHubSimEndToEnd drives one authorization end to end over
 // the stateful fake gh: a cycle is visible at submit before any write;
 // the accepted revision creates A (new), B (new, depends on A) and R
@@ -597,7 +589,6 @@ func TestDesk955GitHubSimEndToEnd(t *testing.T) {
 		{Key: "R", Kind: p.DeskItemReuse, ReuseIssueID: "7", RequestID: "rR"},
 	}
 	sub, err := s.DeskSubmit(ctx, p.DeskSubmitRequest{Scope: scope, Revision: 1, CAS: 0, Items: items})
-	desk955SimNeedExec(t, "DeskSubmit", err)
 	if err != nil {
 		t.Fatalf("submit: %v", err)
 	}
@@ -606,7 +597,6 @@ func TestDesk955GitHubSimEndToEnd(t *testing.T) {
 	}
 
 	prep, err := s.DeskPrepare(ctx, scope, 1)
-	desk955SimNeedExec(t, "DeskPrepare", err)
 	if err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
@@ -668,7 +658,6 @@ func TestDesk955GitHubSimEndToEnd(t *testing.T) {
 		Scope: scope, Revision: 1, Keys: []string{"A", "B"},
 		Associations: map[string]string{"A": a.IssueID, "B": b.IssueID, "R": "7"},
 	})
-	desk955SimNeedExec(t, "DeskRelease", err)
 	if err != nil {
 		t.Fatalf("release: %v", err)
 	}
@@ -754,12 +743,10 @@ func TestDesk955GitHubSimSubsetReleaseGap(t *testing.T) {
 		desk955SimItem("A", "first", "do A", "rA"),
 		desk955SimItem("B", "second", "do B", "rB", "A"),
 	}})
-	desk955SimNeedExec(t, "DeskSubmit", err)
 	if err != nil {
 		t.Fatalf("submit: %v", err)
 	}
 	prep, err := s.DeskPrepare(ctx, scope, 1)
-	desk955SimNeedExec(t, "DeskPrepare", err)
 	if err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
@@ -779,7 +766,6 @@ func TestDesk955GitHubSimSubsetReleaseGap(t *testing.T) {
 		Scope: scope, Revision: 1, Keys: []string{"A"},
 		Associations: map[string]string{"A": a.IssueID},
 	})
-	desk955SimNeedExec(t, "DeskRelease", err)
 	if err != nil {
 		t.Fatalf("release reports outcomes in the payload: %v", err)
 	}
@@ -822,12 +808,10 @@ func TestDesk955GitHubSimReceiptLostReadback(t *testing.T) {
 		desk955SimItem("A", "ghost one", "do A", "rA"),
 		desk955SimItem("B", "plain two", "do B", "rB", "A"),
 	}})
-	desk955SimNeedExec(t, "DeskSubmit", err)
 	if err != nil {
 		t.Fatalf("submit: %v", err)
 	}
 	prep, err := s.DeskPrepare(ctx, scope, 1)
-	desk955SimNeedExec(t, "DeskPrepare", err)
 	if err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
@@ -856,7 +840,6 @@ func TestDesk955GitHubSimReceiptLostReadback(t *testing.T) {
 	// Read-back: the next prepare reconciles from the marker search and
 	// never writes again.
 	prep2, err := s.DeskPrepare(ctx, scope, 1)
-	desk955SimNeedExec(t, "DeskPrepare(reconcile)", err)
 	if err != nil {
 		t.Fatalf("reconciling prepare: %v", err)
 	}
@@ -875,7 +858,6 @@ func TestDesk955GitHubSimReceiptLostReadback(t *testing.T) {
 		Scope: scope, Revision: 1, Keys: []string{"A"},
 		Associations: map[string]string{"A": a.IssueID},
 	})
-	desk955SimNeedExec(t, "DeskRelease(recovered)", err)
 	if err != nil {
 		t.Fatalf("release reports outcomes in the payload: %v", err)
 	}
@@ -915,12 +897,10 @@ func TestDesk955GitHubSimReleaseRestartResumes(t *testing.T) {
 		desk955SimItem("A", "first", "do A", "rA"),
 		desk955SimItem("B", "second", "do B", "rB"),
 	}})
-	desk955SimNeedExec(t, "DeskSubmit", err)
 	if err != nil {
 		t.Fatalf("submit: %v", err)
 	}
 	prep, err := s.DeskPrepare(ctx, scope, 1)
-	desk955SimNeedExec(t, "DeskPrepare", err)
 	if err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
@@ -932,7 +912,6 @@ func TestDesk955GitHubSimReleaseRestartResumes(t *testing.T) {
 		Scope: scope, Revision: 1, Keys: []string{"A"},
 		Associations: map[string]string{"A": a.IssueID, "B": b.IssueID},
 	})
-	desk955SimNeedExec(t, "DeskRelease(A)", err)
 	if err != nil {
 		t.Fatalf("release A: %v", err)
 	}
@@ -944,7 +923,6 @@ func TestDesk955GitHubSimReleaseRestartResumes(t *testing.T) {
 	// simulated repository.
 	s2 := desk955SimServer(t, project, root)
 	prep2, err := s2.DeskPrepare(ctx, scope, 0)
-	desk955SimNeedExec(t, "DeskPrepare(recover-current)", err)
 	if err != nil {
 		t.Fatalf("recover-current prepare: %v", err)
 	}
@@ -975,7 +953,6 @@ func TestDesk955GitHubSimReleaseRestartResumes(t *testing.T) {
 		Scope: scope, Revision: 1, Keys: []string{"B"},
 		Associations: map[string]string{"A": a.IssueID, "B": b.IssueID},
 	})
-	desk955SimNeedExec(t, "DeskRelease(B)", err)
 	if err != nil {
 		t.Fatalf("release B: %v", err)
 	}
@@ -1020,12 +997,10 @@ func TestDesk955GitHubSimNarrowedAuthorizationReuse(t *testing.T) {
 		desk955SimItem("B", "keep two", "do B", "rB"),
 		desk955SimItem("C", "drop me", "do C", "rC"),
 	}})
-	desk955SimNeedExec(t, "DeskSubmit", err)
 	if err != nil {
 		t.Fatalf("submit: %v", err)
 	}
 	prep, err := s.DeskPrepare(ctx, scope, 1)
-	desk955SimNeedExec(t, "DeskPrepare", err)
 	if err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
@@ -1049,12 +1024,10 @@ func TestDesk955GitHubSimNarrowedAuthorizationReuse(t *testing.T) {
 		desk955SimItem("A", "keep one", "do A", "rA"),
 		desk955SimItem("B", "keep two", "do B", "rB"),
 	}})
-	desk955SimNeedExec(t, "DeskSubmit(rev2)", err)
 	if err != nil {
 		t.Fatalf("narrowed submit: %v", err)
 	}
 	prep2, err := s.DeskPrepare(ctx, scope, 2)
-	desk955SimNeedExec(t, "DeskPrepare(rev2)", err)
 	if err != nil {
 		t.Fatalf("narrowed prepare: %v", err)
 	}
@@ -1078,7 +1051,6 @@ func TestDesk955GitHubSimNarrowedAuthorizationReuse(t *testing.T) {
 		Scope: scope, Revision: 2, Keys: []string{"A", "B"},
 		Associations: map[string]string{"A": a.IssueID, "B": b.IssueID},
 	})
-	desk955SimNeedExec(t, "DeskRelease(rev2)", err)
 	if err != nil {
 		t.Fatalf("narrowed release: %v", err)
 	}
@@ -1126,12 +1098,10 @@ func TestDesk955GitHubSimNarrowedAuthorizationReuse(t *testing.T) {
 	_, err = s.DeskSubmit(ctx, p.DeskSubmitRequest{Scope: scope, Revision: 3, CAS: 2, Items: []p.DeskItemIntent{
 		desk955SimItem("D", "needs C", "do D", "rD", "C"),
 	}})
-	desk955SimNeedExec(t, "DeskSubmit(rev3)", err)
 	if err != nil {
 		t.Fatalf("rev3 submit: %v", err)
 	}
 	prep3, err := s.DeskPrepare(ctx, scope, 3)
-	desk955SimNeedExec(t, "DeskPrepare(rev3)", err)
 	if err != nil {
 		t.Fatalf("rev3 prepare: %v", err)
 	}
