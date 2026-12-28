@@ -379,8 +379,16 @@ func TestFSStartCardQuoteAttributionLifecycle(t *testing.T) {
 	if !strings.Contains(got, "开工入口卡片") || !strings.Contains(got, "位置 start") {
 		t.Fatalf("pre-issue quote must carry the bounded start locator: %q", got)
 	}
-	if strings.Contains(got, "#d0") || strings.Contains(got, b1.Round) || strings.Contains(got, p1.msgID) || strings.Contains(got, "ou_a") {
-		t.Fatalf("pre-issue quote must not guess the old issue, leak the token or identity: %q", got)
+	if strings.Contains(got, "#d0") || strings.Contains(got, b1.Round) || strings.Contains(got, p1.msgID) {
+		t.Fatalf("pre-issue quote must not guess the old issue or leak the token: %q", got)
+	}
+	// The shared-topic speaker label (#999) carries only the stable tail
+	// (here the whole short test id); the quoted locator lines themselves
+	// must not name the sender's identity.
+	for _, line := range strings.Split(got, "\n") {
+		if !strings.HasPrefix(line, "[本条发言人") && strings.Contains(line, "ou_a") {
+			t.Fatalf("quote locator must not leak the sender identity: %q", line)
+		}
 	}
 	// The quote round consumed the round token; card1 is stale and its ref
 	// stays pre-issue no matter what.

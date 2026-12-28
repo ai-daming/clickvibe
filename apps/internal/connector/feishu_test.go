@@ -82,6 +82,10 @@ type fakeFeishu struct {
 	failMedia   map[string]bool // keys that answer HTTP 500
 	uploads     []fsUploadRec
 	mediaNoAuth bool // reject resource downloads without a bearer token
+	// #999 display-name lookup: official member list per chat id, plus an
+	// independent failure switch so tests can prove the tail-only degrade.
+	memberNames map[string]map[string]string
+	failMembers bool
 }
 
 // fsHistItem is one top-level message as served by the fake history API.
@@ -117,7 +121,17 @@ type fsUploadRec struct {
 
 func newFakeFeishu(secret string) *fakeFeishu {
 	return &fakeFeishu{replies: make(chan fsReplyReq, 32), cards: make(chan fsCardReq, 32), roots: make(chan fsRootReq, 32), reacts: make(chan string, 32), secret: secret,
-		histBase: time.Now().Add(-89 * time.Minute), media: map[string]fsMediaFile{}, failMedia: map[string]bool{}}
+		histBase: time.Now().Add(-89 * time.Minute), media: map[string]fsMediaFile{}, failMedia: map[string]bool{},
+		memberNames: map[string]map[string]string{}}
+}
+
+// mustJSON marshals or panics test-side; fixtures are compile-time data.
+func mustJSONRaw(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
 }
 
 func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
@@ -409,6 +423,23 @@ func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
 	})
 	mux.HandleFunc("POST /open-apis/im/v1/images", f.handleUpload("image", "image_key", t))
 	mux.HandleFunc("POST /open-apis/im/v1/files", f.handleUpload("file", "file_key", t))
+	mux.HandleFunc("GET /open-apis/im/v1/chats/{chatID}/members", func(w http.ResponseWriter, r *http.Request) {
+		chatID := r.PathValue("chatID")
+		f.mu.Lock()
+		fail := f.failMembers
+		var items []map[string]string
+		for id, name := range f.memberNames[chatID] {
+			items = append(items, map[string]string{"member_id": id, "name": name})
+		}
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if fail {
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"code":99991672,"msg":"permission denied from fake feishu"}`)
+			return
+		}
+		fmt.Fprint(w, `{"code":0,"data":{"items":`+mustJSONRaw(items)+`,"has_more":false}}`)
+	})
 	mux.HandleFunc("GET /open-apis/im/v1/messages/{messageID}/resources/{key}", func(w http.ResponseWriter, r *http.Request) {
 		if f.mediaNoAuth && r.Header.Get("Authorization") == "" {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -577,6 +608,7 @@ type feishuTest struct {
 	srv    *httptest.Server // intake handler under test
 	feishu *fakeFeishu
 	eng    *Engine
+	hub    *feishuHub
 }
 
 func newFeishuTest(t *testing.T, modelJSON string, mutate func(*mockDesk)) *feishuTest {
@@ -604,6 +636,7 @@ func newFeishuTest(t *testing.T, modelJSON string, mutate func(*mockDesk)) *feis
 	}
 	ft.eng = eng
 	hub := newFeishuHub(eng, cfg.Feishu)
+	ft.hub = hub
 	mux := http.NewServeMux()
 	mux.Handle("/feishu/webhook", hub)
 	ft.srv = httptest.NewServer(mux)

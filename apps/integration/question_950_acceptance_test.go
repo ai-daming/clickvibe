@@ -102,6 +102,9 @@ func TestQuestionWaitLoopAcrossChannels(t *testing.T) {
 			fsPatches = append(fsPatches, filepath.Base(r.URL.Path))
 			fsMu.Unlock()
 			fmt.Fprint(w, `{"code":0}`)
+		case r.Method == http.MethodGet && r.URL.Path == "/open-apis/im/v1/chats/group/members":
+			// #999 display-name lookup: empty member list, labels degrade to tails.
+			fmt.Fprint(w, `{"code":0,"data":{"items":[],"has_more":false}}`)
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/resources/"):
 			w.Header().Set("Content-Type", "application/octet-stream")
 			fmt.Fprint(w, "fixture attachment")

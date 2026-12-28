@@ -219,8 +219,21 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	}
 	defer release()
 	native := plan.Transport == dialog.HistoryTransportNative
-	bootstrap := bootstrapRound(plan, m.session)
-	recovered := recoverConversation(ctx, desk, open, q, res.Hist, native, bootstrap, m.sessionSeen(), currentID)
+	// Bootstrap feeds the full history into the round's prompt: the first
+	// round of a wired native session, a rebuilt one, and every round of a
+	// deployment without a native session manager (plain prompt transport).
+	bootstrap := !native
+	var recovered recoveredContext
+	if sharedSessionRound(q) {
+		// Shared group-topic round (#999): the caller's private archive
+		// never feeds the shared topic context, with or without a native
+		// session manager. The prompt/native bootstrap rides only the
+		// Connector-rendered disclosable transcript; a resumed shared
+		// session skips the per-member catch-up read entirely.
+		recovered = sharedSessionRecovery(q, bootstrap)
+	} else {
+		recovered = recoverConversation(ctx, desk, open, q, res.Hist, native, bootstrap, m.sessionSeen(), currentID)
+	}
 	// Bootstrap completeness (#998): a round that starts or rebuilds a
 	// native session must not spawn the CLI with an incomplete archive
 	// bootstrap, and a resumed session must not advance past a catch-up it
@@ -246,7 +259,18 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 			recovered.Notes = append(recovered.Notes, boundedNote(fmt.Sprintf("（本会话尚未见过以下 %d 条早前对话，已在本次一并补入。）", len(promptHist))))
 		}
 	}
-	prompt := buildDiscussPromptWithContext(q.Project, promptHist, res.Current, recovered) + actions.issues.associatedContext() + actions.context()
+	// Shared group-topic round (#999): only provably disclosable topic
+	// content may enter the shared native session. The sender's own
+	// labelled words and same-topic quote context ride the prompt, and the
+	// per-sender issue-association and discussion context sections never
+	// enter a session another member resumes. Authorization still judges
+	// exactly this sender's own words below — the boundary stays per-sender
+	// even though the memory is shared.
+	shared := sharedSessionRound(q)
+	prompt := buildDiscussPromptWithContext(q.Project, promptHist, res.Current, recovered)
+	if !shared {
+		prompt += actions.issues.associatedContext() + actions.context()
+	}
 	media := &materialTurn{inputs: map[string]Attachment{}, limit: dialog.WebMaterialBytes, readFile: func(a Attachment) ([]byte, error) { return desk.Material(ctx, a.ID) }, transcriber: m.transcriber}
 	media.observe = func(a Attachment, b []byte) {
 		if m.capture != nil {
@@ -265,13 +289,28 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 			}
 		}
 	}
-	addInputs(q.Messages)
-	addInputs(recovered.Hist)
-	// Catch-up messages ride this round's prompt, so their attachments must
-	// be readable through the round's cv_material tool like any other input.
-	addInputs(recovered.CatchUp)
-	if res.Current != nil {
-		addInputs([]message{*res.Current})
+	// A shared round exposes only the current message's own attachments
+	// through the round's media tools (#999): they were posted by the
+	// sender into the shared topic, so they are provably topic material,
+	// and the reply that analyzes them is delivered to the topic (a failed
+	// delivery flags the shared session for rebuild). Attachments from the
+	// member's own carried history never enter the shared session's tools:
+	// anything a tool returns persists there and would reach the next
+	// member's resume.
+	if shared {
+		if res.Current != nil {
+			addInputs([]message{*res.Current})
+		}
+	} else {
+		addInputs(q.Messages)
+		addInputs(recovered.Hist)
+		// Catch-up messages ride this round's prompt, so their attachments
+		// must be readable through the round's cv_material tool like any
+		// other input.
+		addInputs(recovered.CatchUp)
+		if res.Current != nil {
+			addInputs([]message{*res.Current})
+		}
 	}
 	// A trigger the window has already overtaken cannot authorize anything:
 	// with a newer user message on record, the triggering words are not the

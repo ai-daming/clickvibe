@@ -535,6 +535,19 @@ type state struct {
 	// archive token; it is provenance and durability only, never a widening
 	// of visibility.
 	ArchiveTombstones map[string]archiveTombstone `json:"archive_tombstones,omitempty"`
+	// SharedRebuilds (#999) records, per shared-topic session boundary
+	// (bot\x00chat\x00root), that one shared round's model output was not
+	// provably disclosed to the topic. The flag lives on the TOPIC, not on
+	// the sending member's conversation: the shared native session spans
+	// every member's conversation of the topic, so the next round of ANY
+	// member must consume it (attaching one-shot Request.SharedRebuild) and
+	// Intake then rebuilds the shared session generation from the
+	// ledger-only SharedMemory transcript. The flag is dropped only after a
+	// round whose Intake call completed without transport error, so a
+	// timeout, a lost response or a restart can never lose it; a redundant
+	// second rebuild is idempotent and harmless. Legacy-JSON safe: a state
+	// file without the field loads as no pending rebuild.
+	SharedRebuilds map[string]string `json:"shared_rebuilds,omitempty"`
 }
 
 type createRecord struct {

@@ -653,6 +653,26 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 	// membership alone is injected: a participant's round carries only their
 	// own associations.
 	q.Issues = c.issueIDs()
+	rebuildPending := false
+	// Shared group-topic session boundary (#999): every member's round in a
+	// bound Feishu group topic rides the topic's one shared native session,
+	// bootstrapped only from the disclosable shared transcript below. P2p
+	// and Web rounds keep their own per-conversation session scope.
+	if key := feishuSessionKeyLocked(c); key != "" {
+		q.SessionKey = key
+		q.SharedMemory = e.feishuSharedMemoryLocked(c.Bot, c.Project, c.Chat, c.Root)
+		// A prior round's model output was not provably disclosed to the
+		// topic: this round asks Intake to rebuild the shared session
+		// generation from the ledger-only transcript (#999). The flag is
+		// topic-scoped — any member's next round consumes it — and is only
+		// dropped after the Intake call below completes: a timeout, a lost
+		// response or a restart keeps it durable, and the idempotent rebuild
+		// then simply runs again.
+		if e.pendingSharedRebuildLocked(key) {
+			q.SharedRebuild = true
+			rebuildPending = true
+		}
+	}
 	if e.archiveEnabledFor(c) {
 		e.ensureArchiveBindingLocked(c)
 		scope := c.archiveScope()
@@ -730,7 +750,17 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 	// live action stream in arrival order; an Intake answering plain JSON
 	// simply emits nothing.
 	onAction := func(ev dialog.Event) { e.roundEvent(c, ev.Phase, ev.Summary) }
+	// The conversation variable is captured before the engine lock is
+	// released below; a round snapshot is not re-read after the call.
+	topicKey := q.SessionKey
+	sentRebuild := rebuildPending
 	result, err := cfg.discussStream(ctx, q, onAction)
+	if sentRebuild && err == nil {
+		// Intake processed the round (transport-level success), so the
+		// rebuild it was asked for has happened; only now is the flag
+		// dropped. An error keeps it for the next round of any member.
+		e.clearSharedRebuild(topicKey)
+	}
 	release()
 	gate.Lock()
 	closed = true

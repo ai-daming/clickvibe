@@ -124,6 +124,15 @@ type Engine struct {
 	// freshMats 是本轮 registerMaterialsLocked 新登记的附件 ID：写盘冲突
 	// 时据此撤销本轮失败登记，绝不触碰更早的有效材料引用。仅在 e.mu 内使用。
 	freshMats map[string]bool
+
+	// fsDisplayNames resolves trusted group display names (open_id → name)
+	// for one bot's chat, sourced from the official member-list API by the
+	// Feishu hub (bounded cache, same-chat only). Display input for speaker
+	// labels ONLY: it never feeds authorization, speaker attribution or any
+	// judgable text — the stable fsIDTail remains the only identity
+	// representation that boundary logic reads. nil (p2p hub setups, tests)
+	// keeps tail-only labels.
+	fsDisplayNames func(appID, chat string) map[string]string
 }
 
 func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
@@ -315,10 +324,10 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 	// A participant's ordinary message never inherits the topic owner's
 	// association, private materials or authority; it runs a plain round
 	// on their own conversation, whose evidence comes from their own
-	// associations or explicit reference.
-	// Quote context belongs to discussion rounds only: a legacy bound
-	// route posts the sender's original words to the public desk comment,
-	// so the annotation must never travel with it there.
+	// associations or explicit reference. Every ordinary Feishu message is
+	// a discussion round that always enters Intake — before issue creation,
+	// while bound, and after close — and never becomes a public desk
+	// comment, even when Intake is unavailable.
 	//
 	// The rendered Feishu context (an explicit quote annotation or the
 	// same-topic recent-message follow-up window) travels ahead of the
@@ -331,18 +340,24 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 	// and can never authorize a write. No Record identity is fabricated:
 	// the Feishu annotation is not a validated ticket-record reference, so
 	// the message carries the boundary alone and the intake reads it
-	// through the same spokenWords logic.
-	// same spokenWords logic. A plain discussion round carries the explicit
-	// zero boundary — its whole text is the sender's own words — so a legacy
-	// persisted Feishu message (no boundary at all) stays distinguishable
-	// and keeps its discussion-only treatment after the upgrade (#956).
-	// The legacy bound route below ignores the ride entirely: its desk
-	// comment carries the sender's original words only, as before.
-	talk, ride := text, &recordRide{spoken: 0}
+	// through the same spokenWords logic. A plain discussion round carries
+	// the explicit zero boundary — its whole text is the sender's own
+	// words — so a legacy persisted Feishu message (no boundary at all)
+	// stays distinguishable and keeps its discussion-only treatment after
+	// the upgrade (#956).
+	// A shared group-topic round (#999) names the sender by the same
+	// stable tail the SharedMemory transcript uses, so the model can tell
+	// members apart across resumed shared rounds. The label is
+	// Connector-rendered context ahead of the spoken boundary: it never
+	// counts as the sender's typed words and can never authorize a write.
+	prefix := ""
 	if ref.Quote != "" {
-		talk = ref.Quote + "\n" + text
-		ride = &recordRide{spoken: len(ref.Quote) + 1}
+		prefix = ref.Quote + "\n"
 	}
+	if feishuSessionKeyLocked(conv) != "" {
+		prefix = "[本条发言人：" + e.fsSpeakerLabel(conv.Bot, conv.Chat, user) + "]\n" + prefix
+	}
+	talk, ride := prefix+text, &recordRide{spoken: len(prefix)}
 	// Ordinary text in a bound topic is a discussion round, never a desk
 	// comment — including when Intake is down.
 	// The Feishu message id is the event's stable identity: the appended
@@ -355,8 +370,8 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 // FeishuRef locates a Feishu topic for replies. Quote is the bounded
 // quote-annotation resolved by the connector: it is context for a
 // discussion round only — never part of the message text, so validation
-// and the legacy bound-route desk comment see the sender's original
-// words alone.
+// sees the sender's original words alone; the boundary downstream keeps
+// the annotation out of every judgable and desk-visible surface.
 type FeishuRef struct {
 	OpenID string // authenticated sender from Feishu
 	Chat   string
