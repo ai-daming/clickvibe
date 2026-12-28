@@ -808,6 +808,20 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 		return fail("error", causef("model", m.secrets, lerr))
 	}
 	launchArgs = append([]string{exe}, launchArgs[1:]...)
+	// #1016: on macOS the launch runs inside the shared team sandbox — the
+	// role's existing writes (temp work directory, private CLI state, call
+	// spool) stay writable, the resolved executable, the controlled tool
+	// directories and the conversation work directory are explicit read
+	// grants, and everything else under the personal home is system-denied.
+	// A boundary error refuses the launch; it never degrades to an
+	// unprotected start, and recovery re-uses this same entry.
+	boxed, serr := sandboxModelArgv(launchArgs, dir,
+		modelSandboxWritable(dir, stateDir, call),
+		modelSandboxReadable(toolPath, exe, workDir))
+	if serr != nil {
+		return fail("error", causef("model", m.secrets, serr))
+	}
+	launchArgs = boxed
 	cmd := exec.CommandContext(ctx, launchArgs[0], launchArgs[1:]...)
 	cmd.Env = env
 	cmd.Dir = workDir
