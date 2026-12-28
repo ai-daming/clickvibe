@@ -10,9 +10,12 @@ import (
 
 // sandboxLayout is the validated, canonical set of writable directories for a
 // sandboxed invocation. writable contains dir first unless readOnlyDir was requested.
+// readable lists additional directories the command may read (authorized
+// caches, tool roots, identity configuration) that are not writable.
 type sandboxLayout struct {
 	dir      string
 	writable []string
+	readable []string
 }
 
 // sandboxPaths validates argv and normalizes the writable directories. It is
@@ -25,6 +28,14 @@ func sandboxPaths(argv []string, dir string, writable []string) (sandboxLayout, 
 // validates dir without granting write access to it or any writable path
 // contained within it.
 func sandboxPathsReadOnly(argv []string, dir string, writable []string, readOnlyDir bool) (sandboxLayout, error) {
+	return sandboxPathsReadGrant(argv, dir, writable, nil, readOnlyDir)
+}
+
+// sandboxPathsReadGrant matches sandboxPathsReadOnly and additionally
+// validates the read-grant directories: each must be an existing absolute
+// directory resolving without an unexpected symlink, and the filesystem root
+// is refused. Read grants are deduplicated and never duplicated as writable.
+func sandboxPathsReadGrant(argv []string, dir string, writable, readable []string, readOnlyDir bool) (sandboxLayout, error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return sandboxLayout{}, errors.New("sandbox: empty argv")
 	}
@@ -56,7 +67,18 @@ func sandboxPathsReadOnly(argv []string, dir string, writable []string, readOnly
 			dirs = append(dirs, p)
 		}
 	}
-	return sandboxLayout{dir: work, writable: dirs}, nil
+	var reads []string
+	for _, r := range readable {
+		p, err := normalizeSandboxDir(r)
+		if err != nil {
+			return sandboxLayout{}, fmt.Errorf("sandbox readable: %w", err)
+		}
+		if !seen[p] {
+			seen[p] = true
+			reads = append(reads, p)
+		}
+	}
+	return sandboxLayout{dir: work, writable: dirs, readable: reads}, nil
 }
 
 func normalizeSandboxDir(p string) (string, error) {

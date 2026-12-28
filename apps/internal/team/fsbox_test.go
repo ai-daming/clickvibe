@@ -168,6 +168,38 @@ func TestFSBoxValidationRejectsUnsafeInputs(t *testing.T) {
 	}
 }
 
+func TestFSBoxReadGrantValidation(t *testing.T) {
+	base := t.TempDir()
+	dir := mustMkdir(t, filepath.Join(base, "work"))
+	cache := mustMkdir(t, filepath.Join(base, "cache"))
+	file := filepath.Join(base, "file")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symlink := filepath.Join(base, "link")
+	if err := os.Symlink(dir, symlink); err != nil {
+		t.Fatal(err)
+	}
+	writable := []string{mustMkdir(t, filepath.Join(base, "out"))}
+
+	if _, err := sandboxPathsReadGrant([]string{"/usr/bin/true"}, dir, writable, []string{"relative", file, "/", symlink, cache}, false); err == nil {
+		t.Fatalf("sandboxPathsReadGrant accepted invalid read grants")
+	} else if !strings.Contains(err.Error(), "sandbox readable") {
+		t.Fatalf("error %v does not name the read-grant entry", err)
+	}
+
+	layout, err := sandboxPathsReadGrant([]string{"/usr/bin/true"}, dir, writable, []string{cache, cache, dir, writable[0]}, false)
+	if err != nil {
+		t.Fatalf("sandboxPathsReadGrant: %v", err)
+	}
+	if len(layout.readable) != 1 || layout.readable[0] != cache {
+		t.Fatalf("readable = %v, want only %q", layout.readable, cache)
+	}
+	if len(layout.writable) != 2 || layout.writable[0] != dir || layout.writable[1] != writable[0] {
+		t.Fatalf("writable = %v, want [%q %q]", layout.writable, dir, writable[0])
+	}
+}
+
 func TestFSBoxWritesOnlyAuthorizedDirectories(t *testing.T) {
 	requireFSBoxTool(t)
 	base := t.TempDir()
