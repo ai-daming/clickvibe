@@ -541,42 +541,78 @@ func (r *resolver) traceScript(e Entry, arg string, dir string, args []string) {
 			}
 		}
 	}
+	// Subshell boundaries. Any `(` group scopes its cd changes: the body
+	// runs in a child directory scope and the matching `)` restores the
+	// outer directory — whether the group closes on the same line
+	// (`( cd web && npm ci )`, with or without spaces) or spans several
+	// lines. Quoted text and command substitutions (`$(...)`) are never
+	// subshell groups. A line whose parentheses this tracer cannot scope
+	// (a mid-line group, a stray close, an unterminated quote) narrows to
+	// an explicit unknown: it derives no directory-relative facts rather
+	// than wrong ones.
+	depth := 0
+	var runSegments func(seg string)
+	runSegments = func(seg string) {
+		seg = strings.TrimSpace(seg)
+		for {
+			i := strings.Index(seg, "&&")
+			if i < 0 {
+				run(seg)
+				return
+			}
+			run(strings.TrimSpace(seg[:i]))
+			seg = strings.TrimSpace(seg[i+2:])
+		}
+	}
 	for _, raw := range lines {
 		line := strings.TrimSpace(raw)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		// Subshell boundaries. `(` opens a scope whose cd changes are
-		// local; `)` restores the outer directory. A one-line subshell
-		// `( cd web && npm ci )` is scoped inline. Command substitutions
-		// like `$(git describe)` on a line are not subshells here and are
-		// never guessed — their lines simply carry no known-tool command.
-		inline := false
-		if line == "(" || strings.HasPrefix(line, "( ") {
-			stack = append(stack, shellScope{cwd, cwdKnown})
-			line = strings.TrimSpace(strings.TrimPrefix(line, "("))
-		} else if strings.HasPrefix(line, "(") && strings.HasSuffix(line, ")") &&
-			!strings.Contains(line[1:len(line)-1], "(") && !strings.Contains(line[1:len(line)-1], ")") {
-			stack = append(stack, shellScope{cwd, cwdKnown})
-			line = strings.TrimSpace(line[1 : len(line)-1])
-			inline = true
-		}
-		if line == ")" {
-			pop()
-			continue
-		}
-		seg := line
-		for {
-			i := strings.Index(seg, "&&")
-			if i < 0 {
-				run(seg)
-				break
+		for line != "" {
+			if depth > 0 {
+				// Inside a multi-line group: the body runs in the child
+				// scope until the group's closing `)` restores the outer
+				// directory (and any text after it continues the line).
+				body, rest, closed, ok := shellSplitClose(line)
+				if !ok {
+					r.addUnknown(e, "cwd", UnknownUnparsed, p)
+					break
+				}
+				runSegments(body)
+				if !closed {
+					break
+				}
+				pop()
+				depth--
+				line = strings.TrimSpace(rest)
+				continue
 			}
-			run(strings.TrimSpace(seg[:i]))
-			seg = strings.TrimSpace(seg[i+2:])
-		}
-		if inline {
-			pop()
+			first, last, state := shellScanGroup(line)
+			switch {
+			case state == 1:
+				// A group opens on this line and closes on a later one:
+				// commands before it run outside, the rest is its body.
+				if first > 0 {
+					runSegments(line[:first])
+				}
+				stack = append(stack, shellScope{cwd, cwdKnown})
+				depth++
+				runSegments(line[first+1:])
+				line = ""
+			case state == 0 && first < 0:
+				runSegments(line)
+				line = ""
+			case state == 0 && first == 0 && last == len(line)-1:
+				// A one-line group: scoped inline.
+				stack = append(stack, shellScope{cwd, cwdKnown})
+				runSegments(line[1:last])
+				pop()
+				line = ""
+			default:
+				r.addUnknown(e, "cwd", UnknownUnparsed, p)
+				line = ""
+			}
 		}
 	}
 }
@@ -772,6 +808,7 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 	var condOpen bool
 	var condPre, condBal int
 	var condQuote byte
+	var condText string
 	// chainMatch records, per chain level, whether a member of the active
 	// if/else-if chain at that level has been provably matched. It is reset
 	// when the chain's closing depth pops its region.
@@ -809,21 +846,64 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 		if terminated {
 			continue
 		}
-		// Advance an open multi-line condition. On its closing
-		// parenthesis the rest of the line is the guarded consequence;
-		// open its unproven branch region and continue after it.
+		// Advance an open multi-line condition. On its closing parenthesis
+		// the joined condition is classified like a single-line guard: a
+		// matched selector member opens a selected region, anything else
+		// opens an unproven branch region (with an explicit branch unknown
+		// only when the condition is not classifiable).
 		if condOpen {
 			var closeIdx int
 			condBal, condQuote, closeIdx = jsParenBalance(code[i], condBal, condQuote)
 			if condBal <= 0 {
 				condOpen = false
 				rest := ""
+				cond := condText
 				if closeIdx >= 0 {
+					cond += code[i][:closeIdx]
 					rest = strings.TrimSpace(code[i][closeIdx+1:])
+				} else {
+					cond += code[i]
 				}
-				braceless := rest == "" || !strings.Contains(rest, "{")
+				// A condition that reduces to the same selector shape as a
+				// single-line guard is provably classifiable: join the
+				// lines and apply the identical guard logic, so a chain
+				// member like `} else if (\n command === "package"\n)`
+				// selects or rejects exactly like its one-line form.
+				braceless := rest == ""
+				classified := false
+				if ident, lit, ok := jsGuardIdent("if (" + cond + ")"); ok {
+					classified = true
+					n, bound := lookupBinding(ident, i)
+					if dead[ident] {
+						bound = false
+					}
+					matched := false
+					if bound && n-2 >= 0 && n-2 < len(args) {
+						matched = args[n-2] == lit
+					}
+					if chainMatch[condPre] {
+						matched = false // superseded by an earlier chain member
+					}
+					chainMatch[condPre] = matched
+					guards = append(guards, guardRecord{ident, bound, matched})
+					stack = append(stack, region{pre: condPre, lit: lit, matched: matched, braceless: braceless && !matched})
+					if matched {
+						// A provably selected branch carries no branch
+						// unknown — the condition is proven, not guessed.
+						continue
+					}
+				}
+				if !classified {
+					r.addUnknown(e, "branch", UnknownUnparsed, p)
+				} else if rest != "" && !strings.Contains(rest, "{") {
+					// A classified, provably unmatched member's inline
+					// consequence is the whole body: no region waits for a
+					// body, and the next statement stays on the entry's path.
+					continue
+				}
 				stack = append(stack, region{pre: condPre, matched: false, braceless: braceless})
-				r.addUnknown(e, "branch", UnknownUnparsed, p)
+			} else {
+				condText += " " + code[i]
 			}
 			continue
 		}
@@ -916,8 +996,19 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 		// and the condition continuation lines are handled by the pending
 		// state above. Balanced conditions fall through to the normal
 		// guard handling below.
-		if bal, quote, opens := jsConditionOpens(code[i]); opens {
-			condOpen, condPre, condBal, condQuote = true, depth[i], bal, quote
+		if bal, quote, text, opens := jsConditionOpens(code[i]); opens {
+			// The region's pre-depth is the depth before the line's leading
+			// close braces: on `} else if (` the previous chain member's
+			// block already closed on this line, and the consequence block
+			// following the closing parenthesis lives at that outer depth.
+			// Counting the leading `}` would end the region at its first
+			// body statement and leak the unselected member's guards as
+			// hard facts or let its throw terminate the entry's path.
+			pre := depth[i]
+			for t := strings.TrimSpace(code[i]); strings.HasPrefix(t, "}"); t = strings.TrimSpace(t[1:]) {
+				pre--
+			}
+			condOpen, condPre, condBal, condQuote, condText = true, pre, bal, quote, text
 			continue
 		}
 		// A selector guard line opens a region (and closes the previous

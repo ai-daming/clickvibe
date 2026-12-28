@@ -11,6 +11,12 @@ import (
 	"testing"
 )
 
+func runBoundaryScript(t *testing.T, files map[string]string, scriptFile string, args ...string) Snapshot {
+	t.Helper()
+	return Resolve(context.Background(), &mapReader{files: files},
+		[]Entry{{Index: 0, Argv: append([]string{"node", scriptFile}, args...), Dir: "."}})
+}
+
 func runBoundary(script string, args ...string) Snapshot {
 	return Resolve(context.Background(), &mapReader{files: map[string]string{"entry.mjs": script}},
 		[]Entry{{Index: 0, Argv: append([]string{"node", "entry.mjs"}, args...), Dir: "."}})
@@ -204,4 +210,83 @@ if (
 	if !hasBranchUnknown {
 		t.Fatalf("unclassifiable multi-line condition must stay an explicit branch unknown, got %+v", s.Unknowns)
 	}
+}
+
+// F3 regression (issue #1020 round 3 review): a multi-line `} else if`
+// condition's region must take its pre-depth before the leading close
+// braces. Otherwise the unproven region ends at its first body statement
+// and the dead member leaks: its platform guard is reported hard, and a
+// bare throw in it terminates the entry path so later selected facts
+// disappear. Both directions below failed before the fix.
+
+func TestBoundaryMultilineElseIfChainMember(t *testing.T) {
+	// Dead chain member's guarded throw must not be hard...
+	s := runBoundary(`const command = process.argv[2];
+if (command === "install") {
+  console.log("install");
+} else if (
+  command === "package"
+) {
+  if (process.platform !== "win32")
+    throw Error("Windows required");
+}
+`, "install")
+	assertNoHardPlatform(t, s, "unselected chain member")
+
+	// ...and its bare throw must not swallow the later selected guard.
+	s = runBoundary(`const command = process.argv[2];
+if (command === "install") {
+  console.log("install");
+} else if (
+  command === "package"
+) {
+  throw Error("dead branch");
+}
+if (command === "install") {
+  if (process.platform !== "linux")
+    throw Error("Linux required");
+}
+`, "install")
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "os=linux",
+		Origin: Origin{File: "entry.mjs", Entry: 0}})
+}
+
+// F4 regression (issue #1020 round 3 review): an inline consequence on
+// the closing line of a multi-line condition is the whole body — it must
+// not open a region that swallows the following statement.
+func TestBoundaryMultilineCondInlineConsequence(t *testing.T) {
+	s := runBoundary(`const command = process.argv[2];
+if (
+  command === "package"
+) throw Error("dead branch");
+if (command === "install") {
+  if (process.platform !== "linux")
+    throw Error("Linux required");
+}
+`, "install")
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "os=linux",
+		Origin: Origin{File: "entry.mjs", Entry: 0}})
+	for _, f := range s.Facts {
+		if f.Tool == "platform" && f.Constraint == "os=win32" {
+			t.Fatalf("dead condition's inline body leaked a fact: %+v", s.Facts)
+		}
+	}
+}
+
+// Positive control: the multi-line chain member that IS selected still
+// reports its guard hard, with the branch unknown only for the
+// unclassifiable members.
+func TestBoundaryMultilineElseIfSelectedMember(t *testing.T) {
+	s := runBoundary(`const command = process.argv[2];
+if (command === "install") {
+  console.log("install");
+} else if (
+  command === "package"
+) {
+  if (process.platform !== "linux")
+    throw Error("Linux required");
+}
+`, "package")
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "os=linux",
+		Origin: Origin{File: "entry.mjs", Entry: 0}})
 }
