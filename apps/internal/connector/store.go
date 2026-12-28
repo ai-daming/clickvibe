@@ -77,15 +77,6 @@ type conversation struct {
 	// distinguishable from legacy. The absence of omitempty is deliberate:
 	// an empty ledger must survive a restart as an empty ledger.
 	Delivery map[string]bool `json:"delivery"`
-	// SharedRebuild (#999) records that a shared-topic round's reply failed
-	// or stayed unconfirmed on the platform: the model's own output of that
-	// round is not provably disclosed to the topic, so the shared native
-	// session must not carry it to the next member. The next round for
-	// this conversation consumes the flag (attaching one-shot
-	// Request.SharedRebuild) and Intake then rebuilds the shared session
-	// generation from the ledger-only SharedMemory transcript. Empty means
-	// no undisclosed output is known.
-	SharedRebuild string `json:"shared_rebuild,omitempty"`
 	// ProgressCardID is the Feishu message id of the single progress status
 	// card in the original topic; empty means no card was ever sent, so the
 	// first progress tick after a restart cannot duplicate it. The reserved
@@ -544,6 +535,19 @@ type state struct {
 	// archive token; it is provenance and durability only, never a widening
 	// of visibility.
 	ArchiveTombstones map[string]archiveTombstone `json:"archive_tombstones,omitempty"`
+	// SharedRebuilds (#999) records, per shared-topic session boundary
+	// (bot\x00chat\x00root), that one shared round's model output was not
+	// provably disclosed to the topic. The flag lives on the TOPIC, not on
+	// the sending member's conversation: the shared native session spans
+	// every member's conversation of the topic, so the next round of ANY
+	// member must consume it (attaching one-shot Request.SharedRebuild) and
+	// Intake then rebuilds the shared session generation from the
+	// ledger-only SharedMemory transcript. The flag is dropped only after a
+	// round whose Intake call completed without transport error, so a
+	// timeout, a lost response or a restart can never lose it; a redundant
+	// second rebuild is idempotent and harmless. Legacy-JSON safe: a state
+	// file without the field loads as no pending rebuild.
+	SharedRebuilds map[string]string `json:"shared_rebuilds,omitempty"`
 }
 
 type createRecord struct {
