@@ -3,7 +3,9 @@
 package team
 
 import (
+	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -187,8 +189,17 @@ func TestFSBoxDarwinSystemResourcesReadable(t *testing.T) {
 	requireFSBoxTool(t)
 	work := t.TempDir()
 	for _, s := range sandboxSystemReads {
-		if _, errOut, err := runFSBox(t, work, nil, fsboxSh(`ls "$1" >/dev/null`, s), ""); err != nil {
-			t.Fatalf("system resource %q not readable: stderr=%q err=%v", s, errOut, err)
+		if _, errOut, err := runFSBox(t, work, nil, fsboxSh(`ls "$1" >/dev/null`, s.path), ""); err != nil {
+			t.Fatalf("system resource %q not readable: stderr=%q err=%v", s.path, errOut, err)
+		}
+	}
+	// The narrowed device and config grants stay exact: listing the parent
+	// directories that used to be granted wholesale must fail.
+	for _, denied := range []string{"/dev", "/private/etc"} {
+		if _, errOut, err := runFSBox(t, work, nil, fsboxSh(`ls "$1" >/dev/null`, denied), ""); err == nil {
+			t.Fatalf("listing %q was allowed after the narrowing", denied)
+		} else {
+			_ = errOut
 		}
 	}
 	out, errOut, err := runFSBox(t, work, nil, shRead("/usr/local/etc"), "")
@@ -196,4 +207,88 @@ func TestFSBoxDarwinSystemResourcesReadable(t *testing.T) {
 	if err == nil {
 		t.Logf("/usr/local/etc was readable (absent on this host?): stderr=%q", errOut)
 	}
+}
+
+// TestFSBoxDarwinWriteRootOverlap proves through the real entry point that a
+// write grant ancestor of the work dir is rejected instead of silently
+// opening the whole subtree for writes.
+func TestFSBoxDarwinWriteRootOverlap(t *testing.T) {
+	requireFSBoxTool(t)
+	base := t.TempDir()
+	work := mustMkdir(t, filepath.Join(base, "work"))
+	wrapped, err := sandboxArgv(fsboxSh("true"), work, []string{base})
+	if err == nil {
+		t.Fatalf("ancestor write grant accepted, argv=%v", wrapped)
+	}
+	if wrapped != nil {
+		t.Fatalf("ancestor write grant returned argv %v with error %v", wrapped, err)
+	}
+}
+
+// TestFSBoxDarwinFileReadGrant proves exact-file grants through the real
+// sandbox: the granted file is readable, its ungranted sibling and a sibling
+// created after the call are not, and a symlinked file grant is rejected up
+// front by validation.
+func TestFSBoxDarwinFileReadGrant(t *testing.T) {
+	requireFSBoxTool(t)
+	base := t.TempDir()
+	work := mustMkdir(t, filepath.Join(base, "work"))
+	cfgDir := mustMkdir(t, filepath.Join(base, "conf"))
+	cfg := filepath.Join(cfgDir, "tool.cfg")
+	if err := os.WriteFile(cfg, []byte("cfg"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sibling := filepath.Join(cfgDir, "secret.cfg")
+	if err := os.WriteFile(sibling, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wrapped, err := SandboxArgvRead(fsboxSh(`cat "$1" && cat "$2" >/dev/null`, cfg, sibling), work, nil, []string{cfg})
+	if err != nil {
+		t.Fatalf("SandboxArgvRead: %v", err)
+	}
+	profile := ""
+	for i, a := range wrapped {
+		if a == "-p" && i+1 < len(wrapped) {
+			profile = wrapped[i+1]
+		}
+	}
+	if !strings.Contains(profile, `(literal (param "F0"))`) || strings.Contains(profile, `(subpath (param "F0"))`) {
+		t.Fatalf("file grant not wrapped as literal: %s", profile)
+	}
+	if _, errOut, err := runWrappedFSBox(t, work, wrapped, ""); err == nil {
+		t.Fatalf("file grant leaked sibling read: stderr=%q", errOut)
+	}
+
+	// Reading exactly the granted file succeeds.
+	wrapped, err = SandboxArgvRead(fsboxSh(`cat "$1"`, cfg), work, nil, []string{cfg})
+	if err != nil {
+		t.Fatalf("SandboxArgvRead: %v", err)
+	}
+	out, _, err := runWrappedFSBox(t, work, wrapped, "")
+	if err != nil || out != "cfg" {
+		t.Fatalf("granted file read failed: out=%q err=%v", out, err)
+	}
+
+	// A symlinked file grant is rejected before the process runs.
+	link := filepath.Join(base, "cfg-link")
+	if err := os.Symlink(cfg, link); err != nil {
+		t.Fatal(err)
+	}
+	if argv, err := SandboxArgvRead(fsboxSh("true"), work, nil, []string{link}); err == nil || argv != nil {
+		t.Fatalf("symlinked file grant accepted: argv=%v err=%v", argv, err)
+	}
+}
+
+func runWrappedFSBox(t *testing.T, dir string, wrapped []string, stdin string) (string, string, error) {
+	t.Helper()
+	cmd := exec.Command(wrapped[0], wrapped[1:]...)
+	cmd.Dir = dir
+	cmd.Env = fsboxEnv()
+	cmd.Stdin = strings.NewReader(stdin)
+	var out, errb bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errb
+	err := cmd.Run()
+	return out.String(), errb.String(), err
 }

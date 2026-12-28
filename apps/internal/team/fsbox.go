@@ -16,6 +16,11 @@ type sandboxLayout struct {
 	dir      string
 	writable []string
 	readable []string
+	// readFiles lists exact files granted for reading only. Call sites pass
+	// them in the same readable []string; the platform profile grants them as
+	// literals instead of recursive subpaths so a standalone config or
+	// executable does not open up its containing directory.
+	readFiles []string
 }
 
 // sandboxPaths validates argv and normalizes the writable directories. It is
@@ -32,9 +37,11 @@ func sandboxPathsReadOnly(argv []string, dir string, writable []string, readOnly
 }
 
 // sandboxPathsReadGrant matches sandboxPathsReadOnly and additionally
-// validates the read-grant directories: each must be an existing absolute
-// directory resolving without an unexpected symlink, and the filesystem root
-// is refused. Read grants are deduplicated and never duplicated as writable.
+// validates the read-grant entries: each must be an existing absolute path
+// resolving without an unexpected symlink — a directory grants a recursive
+// subpath, a regular file an exact literal — and the filesystem root is
+// refused. Read grants are deduplicated and never duplicated as writable.
+// Platform wrappers may impose extra constraints via validateSandboxWriteRoots.
 func sandboxPathsReadGrant(argv []string, dir string, writable, readable []string, readOnlyDir bool) (sandboxLayout, error) {
 	if len(argv) == 0 || argv[0] == "" {
 		return sandboxLayout{}, errors.New("sandbox: empty argv")
@@ -67,54 +74,76 @@ func sandboxPathsReadGrant(argv []string, dir string, writable, readable []strin
 			dirs = append(dirs, p)
 		}
 	}
-	var reads []string
+	var reads, readFiles []string
 	for _, r := range readable {
-		p, err := normalizeSandboxDir(r)
+		clean, fi, real, err := normalizeSandboxPath(r)
 		if err != nil {
 			return sandboxLayout{}, fmt.Errorf("sandbox readable: %w", err)
 		}
-		if !seen[p] {
-			seen[p] = true
-			reads = append(reads, p)
+		if !fi.IsDir() && !fi.Mode().IsRegular() {
+			return sandboxLayout{}, fmt.Errorf("sandbox readable: %q is not a directory or regular file", clean)
+		}
+		if !seen[real] {
+			seen[real] = true
+			if fi.IsDir() {
+				reads = append(reads, real)
+			} else {
+				readFiles = append(readFiles, real)
+			}
 		}
 	}
-	return sandboxLayout{dir: work, writable: dirs, readable: reads}, nil
+	layout := sandboxLayout{dir: work, writable: dirs, readable: reads, readFiles: readFiles}
+	if err := validateSandboxWriteRoots(layout); err != nil {
+		return sandboxLayout{}, err
+	}
+	return layout, nil
 }
 
-func normalizeSandboxDir(p string) (string, error) {
+// validateSandboxWriteRoots lets each platform reject combinations of the
+// validated layout that its sandbox would enforce too broadly; each platform
+// file provides its own implementation.
+func normalizeSandboxPath(p string) (string, os.FileInfo, string, error) {
 	if p == "" || !filepath.IsAbs(p) {
-		return "", fmt.Errorf("path %q is not absolute", p)
+		return "", nil, "", fmt.Errorf("path %q is not absolute", p)
 	}
 	for i := 0; i < len(p); i++ {
 		if p[i] < 0x20 || p[i] == 0x7f {
-			return "", fmt.Errorf("path %q contains a control character", p)
+			return "", nil, "", fmt.Errorf("path %q contains a control character", p)
 		}
 	}
 	clean := filepath.Clean(p)
 	if clean == string(filepath.Separator) {
-		return "", errors.New("refusing to grant filesystem root")
+		return "", nil, "", errors.New("refusing to grant filesystem root")
 	}
 	fi, err := os.Stat(clean)
+	if err != nil {
+		return "", nil, "", err
+	}
+	real, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		return "", nil, "", err
+	}
+	real = filepath.Clean(real)
+	if real == string(filepath.Separator) {
+		return "", nil, "", errors.New("refusing to grant filesystem root")
+	}
+	expected, err := expectedSandboxPath(clean)
+	if err != nil {
+		return "", nil, "", err
+	}
+	if real != expected {
+		return "", nil, "", fmt.Errorf("path %q resolves through symlink to %q", clean, real)
+	}
+	return clean, fi, real, nil
+}
+
+func normalizeSandboxDir(p string) (string, error) {
+	clean, fi, real, err := normalizeSandboxPath(p)
 	if err != nil {
 		return "", err
 	}
 	if !fi.IsDir() {
 		return "", fmt.Errorf("%q is not a directory", clean)
-	}
-	real, err := filepath.EvalSymlinks(clean)
-	if err != nil {
-		return "", err
-	}
-	real = filepath.Clean(real)
-	if real == string(filepath.Separator) {
-		return "", errors.New("refusing to grant filesystem root")
-	}
-	expected, err := expectedSandboxPath(clean)
-	if err != nil {
-		return "", err
-	}
-	if real != expected {
-		return "", fmt.Errorf("path %q resolves through symlink to %q", clean, real)
 	}
 	return real, nil
 }

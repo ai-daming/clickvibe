@@ -18,6 +18,9 @@ func sandboxArgvReadOnly(argv []string, dir string, writable []string, readOnlyD
 	return nil, fmt.Errorf("sandbox unsupported on %s", runtime.GOOS)
 }
 
+// validateSandboxWriteRoots: no sandbox is enforced on this platform.
+func validateSandboxWriteRoots(sandboxLayout) error { return nil }
+
 func expectedSandboxPath(clean string) (string, error) {
 	return clean, nil
 }
