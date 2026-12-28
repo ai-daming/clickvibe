@@ -67,7 +67,7 @@ func TestItemsHTTPRuntimeOmitAndRuntimePathOnLegacyDesk(t *testing.T) {
 		statsFixtureItem("demo", "1", nil),
 		statsFixtureItem("demo", "2", []string{"clickvibe:ignore"}),
 	}
-	srv := newTestServer(t, func(m *mockDesk) { *m = *desk }, "")
+	srv := newTestServer(t, func(m *mockDesk) { m.items["demo"] = desk.items["demo"] }, "")
 
 	code, body := itemsAPICall(t, srv, "/api/items?project=demo&runtime=omit")
 	if code != 200 {
