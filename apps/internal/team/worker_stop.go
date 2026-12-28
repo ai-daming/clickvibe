@@ -9,10 +9,12 @@ import (
 )
 
 func (t *team) stopWorker(ctx context.Context, out operation) {
+	t.workerProgressMu.Lock()
 	t.mu.Lock()
 	recovered, err := t.recoveredSelectionLocked(out.To)
 	if err != nil {
 		t.mu.Unlock()
+		t.workerProgressMu.Unlock()
 		t.note("lead", err.Error())
 		return
 	}
@@ -30,6 +32,7 @@ func (t *team) stopWorker(ctx context.Context, out operation) {
 		if !t.recoveredPendingLocked(recovered) {
 			status := t.recoveredStatusLocked(recovered)
 			t.mu.Unlock()
+			t.workerProgressMu.Unlock()
 			t.note("lead", fmt.Sprintf("cannot withdraw %s: %s", out.To, status))
 			return
 		}
@@ -96,6 +99,7 @@ func (t *team) stopWorker(ctx context.Context, out operation) {
 	}
 	removed := t.removeProgressWorkersLocked(removeSources)
 	t.mu.Unlock()
+	t.workerProgressMu.Unlock()
 	if member != nil && member.role == "worker" {
 		// The withdrawal destroys the member's round and eventually its
 		// worktree: preserve the unintegrated state as a scene record

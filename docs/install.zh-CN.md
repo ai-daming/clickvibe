@@ -26,7 +26,7 @@
 
 ### 从源码构建
 
-只在构建机上准备 [Git](https://git-scm.com/downloads)、[Go](https://go.dev/dl/)（版本见 [go.mod](../apps/go.mod)）和带 npm 的 [Node.js](https://nodejs.org/)（CI 使用 22）。在 Linux 或 Mac 的新工作目录运行以下命令。使用预编译程序可以跳过此节。
+只在构建机上准备 [Git](https://git-scm.com/downloads)、[Go](https://go.dev/dl/)（版本见 [go.mod](../apps/go.mod)）和带 npm 的 [Node.js](https://nodejs.org/)（版本见 [仓库根目录的 .node-version](../.node-version)）。在 Linux 或 Mac 的新工作目录运行以下命令。使用预编译程序可以跳过此节。
 
 ```bash
 git clone --branch dev https://github.com/ai-daming/clickvibe.git
