@@ -163,13 +163,13 @@ func TestStartCardInvalidatedByNewMessage(t *testing.T) {
 	fake := newCardFake()
 	h, desk := newCardHub(t, fake, t.TempDir())
 	h.eng.cfg.setModel(t, []string{"/bin/sh", "-c", `cat >/dev/null
-n=$(cat "$1" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "$1"
+n=$(curl -fsS --noproxy '*' -X POST "$1/count/start-calls")
 if [ "$n" = 1 ]; then
   curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_ready","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
   echo 范围已经清楚了。
 else
   printf '%s' "还差一点，失败时返回什么？"
-fi`, "counter", t.TempDir() + "/calls"})
+fi`, "counter", newFixtureSink(t).url})
 	who := fsIdentity(fsChatGrp, "oc_g", "om_root2", "ou_a")
 	bindConv(t, h, "oc_g", "om_root2", "ou_a", "", false)
 	h.process(fsJob{Kind: fsChatGrp, Chat: "oc_g", Root: "om_root2", Who: who, User: "ou_a", MsgID: "m1", Text: "修复登录超时", Project: "demo"})
