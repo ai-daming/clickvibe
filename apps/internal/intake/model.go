@@ -465,6 +465,12 @@ func (m *modelRunner) discuss(ctx context.Context, prompt, text string, open fun
 			return modelOutput{Question: "我们继续讨论，暂时没有建单。"}, nil
 		}
 	}
+	// Keep a meaningful model closing reply on an accepted scope round:
+	// scopeTurn falls back to the deterministic preview line when this is
+	// empty (#957). Arbitrary empty non-scope responses keep failing closed.
+	if out.Scope != nil && strings.TrimSpace(out.Question) == "" && strings.TrimSpace(reply) != "" {
+		out.Question = strings.TrimSpace(reply)
+	}
 	return out, nil
 }
 

@@ -292,3 +292,42 @@ func TestScopeRegeneratedIdentityVerifiedByTextRound(t *testing.T) {
 		t.Fatalf("the replacement must be the exact submitted scope: %+v", resp.Scope.Scope)
 	}
 }
+
+// A verified preview round stays usable end-to-end even when the model
+// emits an empty final reply after cv_draft (#957): the deterministic
+// minimal preview line carries the round, reusing the proposal scope as
+// the only item list. A supplied model reply is kept verbatim. Arbitrary
+// empty responses without a scope keep failing closed (unchanged).
+func TestScopePreviewEmptyModelReplyFallsBackDeterministically(t *testing.T) {
+	_, srv := newIssueTestBackend(t, "demo")
+	script, _ := issueTestRecordedToolScript(t, []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_draft", args: scopeItemArgs(scopeWorkbenchItem("", ""), scopeOpsItem("workbench"))},
+	}, "")
+	h := issueTestHandler(t, srv, script)
+	q := capableRequest("scope-empty-reply",
+		dialog.Message{ID: "m-empty", Role: "user", Text: "给我预览一下这两项"})
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if resp.Scope == nil || resp.ProposalScope == nil {
+		t.Fatalf("preview with an empty reply must still produce the scope: %+v", resp)
+	}
+	if strings.TrimSpace(resp.Question) != scopePreviewReply {
+		t.Fatalf("empty model reply must fall back to the deterministic preview line: %q", resp.Question)
+	}
+}
+
+// A meaningful model closing reply on a preview round is kept verbatim.
+func TestScopePreviewKeepsSuppliedModelReply(t *testing.T) {
+	_, srv := newIssueTestBackend(t, "demo")
+	script, _ := issueTestRecordedToolScript(t, []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_draft", args: scopeItemArgs(scopeWorkbenchItem("", ""), scopeOpsItem("workbench"))},
+	}, "这是双方说定的范围预览。")
+	h := issueTestHandler(t, srv, script)
+	q := capableRequest("scope-kept-reply",
+		dialog.Message{ID: "m-kept", Role: "user", Text: "给我预览一下这两项"})
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if strings.TrimSpace(resp.Question) != "这是双方说定的范围预览。" {
+		t.Fatalf("a supplied model reply must be kept: %q", resp.Question)
+	}
+}

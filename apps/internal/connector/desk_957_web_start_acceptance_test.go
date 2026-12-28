@@ -249,24 +249,33 @@ func TestScope957WebStartRealLocalHostEndToEnd(t *testing.T) {
 	ctx := context.Background()
 
 	turn := webTalk957(w, "", "做一个两步修复")
-	if turn.ConversationID == "" || turn.DevRound == "" {
-		t.Fatalf("talk round missing the start entry: %+v", turn)
+	if turn.ConversationID == "" || turn.StartGroupID == "" {
+		t.Fatalf("talk round missing the executed start: %+v", turn)
 	}
-	convID, round := turn.ConversationID, turn.DevRound
-
-	status, turn := webStart957(w, convID, round)
-	if status != 200 {
-		t.Fatalf("start HTTP %d: %+v", status, turn)
+	// The natural-language authorized round executes the scope itself and
+	// completes: the entry is consumed in the same round it ran (#957).
+	if turn.DevRound != "" {
+		t.Fatalf("completed natural start must consume the entry, got %q", turn.DevRound)
 	}
 	if !strings.Contains(turn.Reply, "新建 2") || !strings.Contains(turn.Reply, "已放行 2") {
-		t.Fatalf("start reply lacks the executed facts: %q", turn.Reply)
+		t.Fatalf("talk reply lacks the executed facts: %q", turn.Reply)
+	}
+	convID := turn.ConversationID
+
+	// A stale click on the consumed entry must not re-execute the
+	// completed scope: no second group, no duplicate issues.
+	if status, stale := webStart957(w, convID, "stale-token"); status == 200 || stale.Item != nil {
+		t.Fatalf("stale click must be refused: HTTP %d turn=%+v", status, stale)
 	}
 
 	// The projected durable receipt names the real numbers and the edge.
 	v := webConv957(w, convID)
 	g, ok := groupOf(v)
-	if !ok || g.Phase != RoundDone || g.Round != round {
+	if !ok || g.Phase != RoundDone {
 		t.Fatalf("projected receipt: %+v ok=%v", g, ok)
+	}
+	if len(v.StartGroups) != 1 {
+		t.Fatalf("stale click must not append a second group: %d groups", len(v.StartGroups))
 	}
 	alpha, okA := itemOf(g, "alpha")
 	beta, okB := itemOf(g, "beta")
@@ -394,7 +403,19 @@ func TestScope957WebStartInterruptedRealLocalHostRecovers(t *testing.T) {
 	if len(issues) != 2 {
 		t.Fatalf("recovery created %d real issues, want 2 (%+v)", len(issues), issues)
 	}
-	alphaID, betaID := issues[0].ID, issues[1].ID
+	// Identity comes from the durable group receipt (LocalID→IssueID),
+	// never from backend list order, which may swap.
+	v = webConv957(w, convID)
+	g, ok = groupOf(v)
+	if !ok || g.Phase != RoundDone {
+		t.Fatalf("recovered receipt: %+v ok=%v", g, ok)
+	}
+	alphaO, okA := itemOf(g, "alpha")
+	betaO, okB := itemOf(g, "beta")
+	if !okA || !okB || alphaO.IssueID == "" || betaO.IssueID == "" {
+		t.Fatalf("recovered receipt items: %+v / %+v (okA=%v okB=%v)", alphaO, betaO, okA, okB)
+	}
+	alphaID, betaID := alphaO.IssueID, betaO.IssueID
 	for _, id := range []string{alphaID, betaID} {
 		cur, err := w.host.Get(ctx, id)
 		if err != nil {

@@ -105,7 +105,11 @@ func applyScopeOutcomeLocked(c *conversation, turn *Turn, out *dialog.ScopeOutco
 		if c.ActiveScope.Paused {
 			c.ActiveScope.Paused = false
 		}
-		if c.DevRound == "" {
+		// Rebind only on an explicit authorization: a plain kept round
+		// (cost/model follow-up, ordinary question) must never resurrect a
+		// start token that was already consumed by a completed start (#957).
+		// The entry comes back only through an explicitly authorized round.
+		if c.DevRound == "" && out.Authorized {
 			// The scope is active and executable again (e.g. an explicit
 			// natural-language authorization of a paused scope): rebind the
 			// stored scope to a fresh token so the execution entry has one

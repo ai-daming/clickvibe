@@ -381,7 +381,11 @@ func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text str
 		// Bind the button to exactly this round; the next user message
 		// clears it again. A #957 scope round already minted and stored its
 		// own token (ActiveScope.Round) inside roundLocked — it is kept.
-		if c.DevRound == "" {
+		// A conversation whose multi-item scope exists but has no live token
+		// (e.g. the start already completed) must not be resurrected by a
+		// plain ready marker: the entry returns only through an explicitly
+		// authorized round (#957).
+		if c.DevRound == "" && c.ActiveScope == nil {
 			c.DevRound = rand.Text()
 		}
 		turn.DevRound = c.DevRound
@@ -847,7 +851,22 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		return Turn{}, failStatus(409, "Intake", "同一轮不能同时提交草稿和工单操作")
 	}
 	if result.Conflict == "changed" {
-		return Turn{}, failStatus(409, "confirm", "复核期间工单列表再次变化，请稍后重试")
+		// Scoped digest drift (#957): Intake verified nothing against the
+		// live open set and wrote nothing. When the round carries scope
+		// recovery data (a typed disposition or the attempted-scope context),
+		// the user gets the actual cause, the fact that nothing was created
+		// or reused, and an actionable retry; an existing confirmed scope and
+		// its entry stay through the byte-exact kept echo. The Version-0
+		// context scope itself is never exposed or installed. A legacy
+		// unscoped conflict keeps its plain 409.
+		if result.Scope == nil && result.ProposalScope == nil {
+			return Turn{}, failStatus(409, "confirm", "复核期间工单列表再次变化，请稍后重试")
+		}
+		if err := applyScopeOutcomeLocked(c, &turn, result.Scope); err != nil {
+			return Turn{}, err
+		}
+		turn.Question, turn.Reply = result.Question, result.Question
+		return turn, nil
 	}
 	// The typed scope disposition (#957): the stored exact scope is the
 	// single fact cards, authorization and execution use; the round's
@@ -869,6 +888,13 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		// so an adapter binds its card patch to this group's receipt —
 		// including the partial and interrupted ones.
 		turn.StartGroupID = st.StartGroupID
+		// A fully executed start consumes the authorization exactly as the
+		// explicit「开始开发」entry does; a partial or interrupted one keeps
+		// the token so the retry click resumes the running group (#957).
+		if g := latestStartGroup(c.StartGroups); g != nil && g.Phase == RoundDone {
+			c.DevRound = ""
+			turn.DevRound = ""
+		}
 		return turn, nil
 	}
 	if result.Reuse != "" && q.Pending != nil && !q.Confirm && issue.ID == "" {

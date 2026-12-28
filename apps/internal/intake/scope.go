@@ -34,13 +34,21 @@ const scopeGroupPendingReply = "整组建单的执行通道尚未开通：本次
 // set no longer matches the snapshot a scope was judged against: the whole
 // scope and its content survive, only the per-item duplicate conclusions
 // need rechecking.
-const scopeChangedReply = "开放工单在本轮查重快照之后发生了变化，原有的逐项查重结论已失效：本轮没有创建任何工单，也没有沿用任何工单。各项完整内容已保留并随本回复带回，需要重新核对的只有各项的查重结论。请重新调用 cv_prepare_issue 获取新快照后再次提交完整范围。"
+const scopeChangedReply = "开放工单在本轮查重快照之后发生了变化，原有的逐项查重结论已失效：本轮没有创建任何工单，也没有沿用任何工单。请在本对话发一条消息，让我重新核对你要开工的范围；如要调整范围，可以直接说明。"
+
+// scopeItemsFailedReply is the safe recovery feedback when the open-issue
+
+// scopePreviewReply is the deterministic fallback reply for a verified
+// preview round whose model closing reply is empty (#957): the proposal
+// scope itself is the complete item list, so the round stays usable with
+// no fabricated content.
+const scopePreviewReply = "已整理好本次开工范围，请查看提案。"
 
 // scopeItemsFailedReply is the safe recovery feedback when the open-issue
 // lookup itself fails after a scope submission: nothing is written, the
 // scope and its content survive, and the duplicate conclusions are exactly
 // what still needs verification.
-const scopeItemsFailedReply = "本轮查询开放工单失败，无法核对逐项查重结论：系统没有创建任何工单，也没有沿用任何工单。各项完整内容已保留并随本回复带回；请在下一轮重新查询工单列表并提交完整范围以完成核对。"
+const scopeItemsFailedReply = "本轮查询开放工单失败，无法核对逐项查重结论：本轮没有创建任何工单，也没有沿用任何工单。请在本对话发一条消息，让我重新核对你要开工的范围；如要调整范围，可以直接说明。"
 
 // scopeShrinkRefusal is the deterministic refusal for any single create or
 // reuse that would drop items from a pending agreed scope without an
@@ -352,7 +360,14 @@ func (m *modelRunner) scopeTurn(ctx context.Context, desk *intakeapi.Client, q d
 		// cv_ready-attached scope: agreed-scope context behind the Start
 		// entry. Duplicate candidates are still checked against the prepared
 		// snapshot when one exists; a context scope never writes.
+		// A deterministic fallback keeps the round usable even when the model
+		// emits an empty final reply after the tool round (#957); a supplied
+		// model reply is kept verbatim. Only scope rounds get this fallback —
+		// arbitrary empty responses keep failing closed.
 		result.Question = strings.TrimSpace(out.Question)
+		if result.Question == "" {
+			result.Question = scopePreviewReply
+		}
 		result.Ready = out.Ready
 		if snap := actions.issues.snapshot(); snap != nil {
 			if err := validateScopeDuplicates(scope, snap.Items); err != nil {
@@ -404,7 +419,15 @@ func (m *modelRunner) scopeTurn(ctx context.Context, desk *intakeapi.Client, q d
 		return nil
 	}
 	if !out.Create {
-		result.Question = strings.TrimSpace(out.Question)
+		// Verified preview: keep the model's closing reply when supplied,
+		// otherwise fall back to the deterministic minimal preview line so
+		// the round stays usable end-to-end (#957). The scope itself is the
+		// only item list; no content is fabricated here.
+		if q := strings.TrimSpace(out.Question); q != "" {
+			result.Question = q
+		} else {
+			result.Question = scopePreviewReply
+		}
 		result.ProposalScope = materializeScope(scope, q.NextVersion, snap.Digest)
 		return nil
 	}
