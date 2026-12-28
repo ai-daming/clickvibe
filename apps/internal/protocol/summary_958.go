@@ -59,6 +59,16 @@ type DeliveryItemFact struct {
 	Withdrawn bool          `json:"withdrawn,omitempty"`
 	Stage     string        `json:"stage,omitempty"`
 	Terminal  bool          `json:"terminal,omitempty"`
+	// Status, Merged and NoChanges repeat the item's final delivery result
+	// facts from the shared item record: the closing status ("closed",
+	// "cancelled", ...), whether the delivered PR actually merged into the
+	// target branch, and whether the team reported no changes were needed.
+	// Terminal alone never means "done": a cancelled or a closed-without-
+	// change item is terminal but is not a delivered result, and the
+	// renderer reads these fields — not Terminal — for the per-item truth.
+	Status    string `json:"status,omitempty"`
+	Merged    bool   `json:"merged,omitempty"`
+	NoChanges bool   `json:"no_changes,omitempty"`
 }
 
 // Version is the summary's facts version: the stable group identity plus

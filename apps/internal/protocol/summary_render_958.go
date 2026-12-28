@@ -14,14 +14,15 @@ import (
 
 // DeliveryItemEvidence carries one item's checkable delivery anchors and
 // the bounded, redacted facts the summary can cite: where the issue and
-// the delivered PR live (Head/Base are the version anchor a later
-// follow-up checks the current evidence against), what tests or checks
-// actually ran, how the result can be experienced, and what must be
-// configured before it works. Every text field is optional: an absent
-// field renders as an explicit gap, never as an inference. There is no
-// deployment field on purpose — the Server has no deployment records, so
-// the renderer always states deployment as unknown and never lets a
-// merged PR pass as deployed.
+// the delivered PR live (Head/Base are the version anchor; the Tests and
+// Models facts belong to that exact candidate, so a renderer cites them
+// only together with the anchor they were confirmed against), what tests
+// or checks actually ran, which model ran them, how the result can be
+// experienced, and what must be configured before it works. Every text
+// field is optional: an absent field renders as an explicit gap, never as
+// an inference. There is no deployment field on purpose — the Server has
+// no deployment records, so the renderer always states deployment as
+// unknown and never lets a merged PR pass as deployed.
 type DeliveryItemEvidence struct {
 	IssueID  string `json:"issue_id,omitempty"`
 	IssueURL string `json:"issue_url,omitempty"`
@@ -33,11 +34,19 @@ type DeliveryItemEvidence struct {
 	// head. Empty means: no confirmed basis — the summary must not claim
 	// tests passed.
 	Tests string `json:"tests,omitempty"`
+	// Models names the bounded model identity confirmed for this
+	// candidate's runs. Empty means: not recorded — the summary must not
+	// guess which model produced the result.
+	Models string `json:"models,omitempty"`
 	// HowTo is the bounded way to experience this item's result.
 	HowTo string `json:"how_to,omitempty"`
 	// Config is the bounded content the user must configure before the
 	// result works.
 	Config string `json:"config,omitempty"`
+	// Unknowns lists bounded, explicit uncertainties the confirming side
+	// recorded for this item (e.g. lost receipt, unverified claim). The
+	// renderer echoes them verbatim and never resolves them by wording.
+	Unknowns []string `json:"unknowns,omitempty"`
 }
 
 // renderClip bounds every free-text evidence line the renderer echoes; the
@@ -46,14 +55,17 @@ type DeliveryItemEvidence struct {
 const renderClip = 280
 
 // RenderDeliverySummary renders the one per-start delivery summary as
-// short user-facing text: what was done (withdrawn items explicitly not
-// counted, incomplete items never pass as done), how to experience it,
-// the test scope, the unverified items (including the always-unknown
+// short user-facing text: what was done (only a merged PR counts as a
+// delivered item — cancelled, closed-without-change and unmerged items
+// are terminal but never pass as done), how to experience it, the test
+// and model scope, the unverified items (including the always-unknown
 // deployment state — a merged PR is never reported as live), the required
 // configuration, and the checkable anchors (issue and PR URLs with the
-// delivered Head/Base). The caller passes the evidence it actually
-// confirmed; unmatched or absent entries render as gaps. The output is
-// deterministic: the same facts render byte-for-byte identically.
+// delivered Head/Base). The body never repeats the group's Round
+// authorization token. The caller passes the evidence it actually
+// confirmed; unmatched or absent entries render as explicit unknowns.
+// The output is deterministic: the same facts render byte-for-byte
+// identically.
 func RenderDeliverySummary(s DeliverySummary, ev []DeliveryItemEvidence) string {
 	byIssue := make(map[string]DeliveryItemEvidence, len(ev))
 	for _, e := range ev {
@@ -65,11 +77,10 @@ func RenderDeliverySummary(s DeliverySummary, ev []DeliveryItemEvidence) string 
 	var b strings.Builder
 	w := func(s string) { b.WriteString(s + "\n") }
 
-	w("# 交付总结（第 " + s.Round + " 轮 · 修订 " + strconv.FormatInt(int64(s.Revision), 10) + "）")
+	w("# 交付总结（修订 " + strconv.FormatInt(int64(s.Revision), 10) + "）")
 
 	done := false
-	var doneLines, openLines, howLines, testLines, confLines, anchorLines []string
-	missingTests := false
+	var doneLines, openLines, howLines, testLines, confLines, modelLines, unknownLines, anchorLines []string
 	for _, it := range s.Items {
 		name := it.Title
 		if name == "" {
@@ -88,24 +99,54 @@ func RenderDeliverySummary(s DeliverySummary, ev []DeliveryItemEvidence) string 
 			openLines = append(openLines, "- "+ref+"：已撤回，不计入本次交付")
 		case !it.Terminal:
 			openLines = append(openLines, "- "+ref+"：尚未确认完成（"+deskStateText(it.State)+"）")
-		default:
+		case it.Status == "cancelled":
+			openLines = append(openLines, "- "+ref+"：已取消，不计入本次交付")
+		case it.NoChanges:
+			openLines = append(openLines, "- "+ref+"：已确认无需改动，工单已关闭，未产生代码变更")
+		case it.Merged:
 			done = true
-			line := "- " + ref + "：已完成"
-			doneLines = append(doneLines, line)
+			doneLines = append(doneLines, "- "+ref+"：已完成（PR 已合并）")
 			if e.HowTo != "" {
 				howLines = append(howLines, "- "+ref+"："+clipRender(e.HowTo))
+			} else {
+				howLines = append(howLines, "- "+ref+"：交付记录未提供使用说明")
 			}
-			if e.Tests != "" {
+			switch {
+			case e.Tests == "":
+				testLines = append(testLines, "- "+ref+"：交付记录未提供测试依据")
+			case e.PRHead == "":
+				// Tests without the version anchor they were confirmed
+				// against cannot be tied to this delivered candidate; they
+				// stay an uncertainty, never a claim.
+				unknownLines = append(unknownLines, "- "+ref+"：测试依据缺少交付版本锚点（head/base），无法确认对应本次交付")
+			default:
 				testLines = append(testLines, "- "+ref+"："+clipRender(e.Tests))
-			} else if !it.Withdrawn {
-				missingTests = true
+			}
+			if e.Models != "" {
+				modelLines = append(modelLines, "- "+ref+"："+clipRender(e.Models))
 			}
 			if e.Config != "" {
 				confLines = append(confLines, "- "+ref+"："+clipRender(e.Config))
+			} else {
+				confLines = append(confLines, "- "+ref+"：交付记录未提供配置要求")
+			}
+			for _, u := range e.Unknowns {
+				if u != "" {
+					unknownLines = append(unknownLines, "- "+ref+"："+clipRender(u))
+				}
 			}
 			if e.IssueURL != "" || e.PRURL != "" {
 				anchorLines = append(anchorLines, renderAnchors(ref, e))
 			}
+		default:
+			// Terminal but not a delivered result: closed without merge,
+			// or another final state the DTO records. The raw status (or,
+			// absent that, the last confirmed tick stage) is echoed as-is.
+			final := it.Status
+			if final == "" {
+				final = it.Stage
+			}
+			openLines = append(openLines, "- "+ref+"：已到确认终点，但改动未确认合并（"+final+"）")
 		}
 	}
 
@@ -116,6 +157,16 @@ func RenderDeliverySummary(s DeliverySummary, ev []DeliveryItemEvidence) string 
 		}
 	} else {
 		w("已做：本次开工没有已确认完成的交付项。")
+	}
+	if len(openLines) > 0 || !s.Settled {
+		w("")
+		w("未计入 / 未完成：")
+		for _, l := range openLines {
+			w(l)
+		}
+	}
+	if !s.Settled {
+		w("- 本次开工还有项目未到确认终点，这不是整次交付的结束。")
 	}
 	if len(howLines) > 0 {
 		w("")
@@ -130,22 +181,15 @@ func RenderDeliverySummary(s DeliverySummary, ev []DeliveryItemEvidence) string 
 		for _, l := range testLines {
 			w(l)
 		}
-	} else if done {
-		w("")
-		w("测试范围：没有已确认的测试或检查依据；配置了检查不等于实际执行或通过。")
 	}
-	if missingTests && len(testLines) > 0 {
-		w("- 部分交付项没有已确认的测试依据，见上列各项。")
-	}
-
-	if len(openLines) > 0 || !s.Settled {
+	if len(modelLines) > 0 || len(unknownLines) > 0 {
 		w("")
-		w("未完成 / 未计入：")
-		for _, l := range openLines {
+		w("模型与不确定项：")
+		for _, l := range modelLines {
 			w(l)
 		}
-		if !s.Settled {
-			w("- 本次开工还有项目未到确认终点，这不是整次交付的结束。")
+		for _, l := range unknownLines {
+			w(l)
 		}
 	}
 	for _, g := range s.Gaps {
@@ -177,13 +221,13 @@ func RenderDeliverySummary(s DeliverySummary, ev []DeliveryItemEvidence) string 
 }
 
 // settledAllMerged reports whether every delivered (non-withdrawn,
-// terminal) item's confirmed evidence says its PR merged. Without per-item
+// merged) item's confirmed evidence says its PR merged. Without per-item
 // evidence it answers false, so the renderer states the conservative,
 // checkable wording instead of assuming a merge.
 func (s DeliverySummary) settledAllMerged(byIssue map[string]DeliveryItemEvidence) bool {
 	seen := false
 	for _, it := range s.Items {
-		if it.Withdrawn || !it.Terminal || it.IssueID == "" {
+		if it.Withdrawn || !it.Merged || it.IssueID == "" {
 			continue
 		}
 		e, ok := byIssue[it.IssueID]
