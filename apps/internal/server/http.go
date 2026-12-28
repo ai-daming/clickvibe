@@ -122,6 +122,7 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 		case p.ClaimAny, p.ClaimQueue, p.ClaimWork:
 			var j p.Job
 			ctx = context.WithValue(ctx, claimRunnerKey{}, requestRunner(r, log.secrets))
+			ctx = claimContext(ctx, r.Header.Get(p.ClaimPlatformHeader))
 			if op != p.ClaimQueue && r.Header.Get(p.ProgressCapabilityHeader) == p.ProgressFormatV2 {
 				ctx = context.WithValue(ctx, claimProgressFormatKey{}, p.ProgressFormatV2)
 			}
