@@ -45,9 +45,10 @@ type DeliverySummary struct {
 }
 
 // DeliveryItemFact is one item's delivery fact inside a summary. State is
-// the shared Desk vocabulary (#957); Stage and Terminal repeat the last
-// confirmed progress tick of the actual issue (empty/false before the
-// first tick). Withdrawn items are kept explicitly so a withdrawn item is
+// the shared Desk vocabulary (#957); Stage is the item's last confirmed
+// authoritative 工单 status word (desk status vocabulary, empty before the
+// first confirmed read) and Terminal reports that this status is a real
+// end (closed — merged or no-changes — or cancelled). Withdrawn items are kept explicitly so a withdrawn item is
 // never counted as delivered; the issue ID anchors every checkable
 // reference (issue record, per-issue progress card, later follow-up).
 type DeliveryItemFact struct {

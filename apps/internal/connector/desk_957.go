@@ -432,18 +432,29 @@ func scopeGroupReply(g StartGroup) string {
 	return b.String()
 }
 
-// markWithdrawnLocked flags the prior groups' items whose keys the newly
-// accepted revision no longer contains (`contained` holds the new scope's
-// item keys): already created withdrawn items keep their ignore label and
-// are never released.
+// markWithdrawnLocked flags the still-running groups' not-yet-created
+// items whose keys the newly accepted revision no longer contains
+// (`contained` holds the new scope's item keys). Withdrawal is scoped to
+// facts that can still change (#958): a finished group's receipt is
+// historical fact and a released item is already delivered, so neither is
+// ever re-flagged — LocalIDs repeat across starts, and an unrestricted key
+// scan misflagged unrelated historical groups and overwrote other starts'
+// released items while they were still executing. Already created items
+// of a still-running group keep the #957 rule: dropped items stay flagged
+// so their ignore label is never removed by a later release.
 func (e *Engine) markWithdrawnLocked(c *conversation, contained map[string]bool) {
 	for gi := range c.StartGroups {
 		g := &c.StartGroups[gi]
+		if g.Phase != RoundRunning {
+			continue
+		}
 		for i := range g.Items {
-			if !contained[g.Items[i].Key] && !g.Items[i].Withdrawn {
-				g.Items[i].Withdrawn = true
-				g.UpdatedAt = e.st.now()
+			it := &g.Items[i]
+			if contained[it.Key] || it.Withdrawn || it.State == p.DeskItemReleased {
+				continue
 			}
+			it.Withdrawn = true
+			g.UpdatedAt = e.st.now()
 		}
 	}
 }

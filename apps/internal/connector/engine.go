@@ -155,6 +155,10 @@ type Engine struct {
 	// representation that boundary logic reads. nil (p2p hub setups, tests)
 	// keeps tail-only labels.
 	fsDisplayNames func(appID, chat string) map[string]string
+
+	// delivery (#958) holds the registered delivery-summary consumers;
+	// dispatch happens strictly outside e.mu (see summary_958.go).
+	delivery deliveryNotifiers
 }
 
 func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
@@ -198,6 +202,11 @@ func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
 	if archiveEnabled {
 		e.reconcileArchiveLocked()
 	}
+	// #958: a real 工单 event (close, cancel, merge) triggers the delivery
+	// settlement pass for the start groups holding that issue. The hook
+	// only schedules its own goroutine — the desk's event chain never
+	// waits on settlement network reads.
+	desk.OnIssueMessage(e.settleOnIssueEvent)
 	e.recoverAuditOnStartup()
 	return e, nil
 }
