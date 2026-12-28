@@ -225,3 +225,12 @@ func TestIssue806ExecuteFailureSummarySanitizesRuntimeServerClaimToken(t *testin
 		}
 	}
 }
+
+func TestRunnerTransientExecutionWait(t *testing.T) {
+	posted, err := executeIssue806(t, "tok-transient", func(context.Context, p.Job, p.Models, string, p.Sink, ...team.RunOption) (p.Result, error) {
+		return p.Result{}, &serverFailure{msg: "project temporarily unavailable", transient: true}
+	})
+	if err != nil || posted.Status != "wait" || posted.Wait == nil || posted.Wait.Stage != p.WaitStageProjectStateRead {
+		t.Fatalf("%+v %v", posted, err)
+	}
+}

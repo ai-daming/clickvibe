@@ -105,13 +105,23 @@ func TestFailedStartAndStaleAction(t *testing.T) {
 	ctx := t.Context()
 	ch := make(chan p.Comment, 4)
 	s.OnIssueMessage(func(_ p.Item, c p.Comment) { ch <- c })
-	j, _ := s.Claim(ctx)
-	if e := s.Finish(ctx, j.Claim, p.Result{Status: "failed", Summary: "workspace not ready"}); e != nil {
+	j := waitClaim(t, s)
+	const cause = "workspace not ready: 需要答复，继续执行吗？"
+	if e := s.Finish(ctx, j.Claim, p.Result{Status: "failed", Summary: cause}); e != nil {
 		t.Fatal(e)
 	}
 	note := nextNotice(t, ch)
-	if strings.Contains(note.Text, "开始干活") || !strings.Contains(note.Text, "workspace not ready") || !strings.Contains(note.Text, "答复") {
-		t.Fatal(note)
+	it, err := s.Item(ctx, pr.Name, j.Issue.ID)
+	if err != nil || it.Result == nil || it.Result.Kind != p.ResultFailed || it.Result.Detail != cause || it.Result.WaitID != "" || it.Result.HasQuestion() || it.QuestionID != "" {
+		t.Fatalf("failure became a question: %+v %v", it, err)
+	}
+	if note.RequestID != hash(j.Claim, "finish") || !strings.HasSuffix(note.Text, it.Reply()) || !strings.Contains(note.Text, cause) || !strings.Contains(it.Progress.Pulse, cause) {
+		t.Fatal(note, it.Progress)
+	}
+	question := it
+	question.Result = &p.ResultFact{Kind: p.ResultNeedsInput, WaitID: "q", Question: cause, Detail: cause}
+	if question.Reply() == it.Reply() || progress(question, nil, time.Time{}, nil).Stage == it.Progress.Stage {
+		t.Fatal("same wording must not conflate a failure and a real question")
 	}
 	a := p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "resume", ExpectedStatus: "needs_input"}
 	if e := s.Act(ctx, a); e != nil {

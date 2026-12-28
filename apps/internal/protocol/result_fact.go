@@ -25,3 +25,8 @@ type ResultFact struct {
 	// current wait identity. Proposal decisions remain bound by Action.Digest.
 	WaitID string `json:"wait_id,omitempty"`
 }
+
+// HasQuestion distinguishes an actual Lead question from a stop summary.
+func (f *ResultFact) HasQuestion() bool {
+	return f != nil && f.Kind == ResultNeedsInput && f.Question != ""
+}

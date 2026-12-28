@@ -182,7 +182,7 @@ func TestQuestionWaitLoopAcrossChannels(t *testing.T) {
 			return ev.Audit.Entry == "progress_card_patch" && ev.Audit.MessageID == "om_msg_3" && ev.Audit.Outcome == "confirmed"
 		})
 		waitAuditFact("terminal action card send for finish request "+finishReq, func(ev p.Event) bool {
-			return ev.Audit.Entry == "card_send" && ev.Audit.RequestID == finishReq+"/actions" && ev.Audit.Outcome != "attempt"
+			return ev.Audit.Entry == "card_send" && ev.Audit.RequestID == finishReq+"/actions" && ev.Audit.Outcome == "skipped" && ev.Audit.Reason == "status_has_no_card"
 		})
 	}
 	// Reuse the existing intake creation flow so the Feishu topic is really
@@ -968,4 +968,8 @@ echo 'Completed the tool request'
 	// work-order action-card fact in the Server's durable channel audit —
 	// no duration inference — while the provider and TempDirs are alive.
 	waitFeishuFinished(finishReq)
+	final, err := desk.Item(ctx, pr.Name, issueID)
+	if err != nil || final.Status != "closed" || final.Progress.NeedsAction || !final.Issue.Closed || final.PR.Merged || !strings.Contains(final.Detail, "HEIC") {
+		t.Fatalf("the answered no-change issue should close without another human action: %+v %v", final, err)
+	}
 }

@@ -67,7 +67,12 @@ func newGateHarness(t *testing.T, dataDir string, answer func() dialog.Response)
 	mux := http.NewServeMux()
 	mux.Handle("/feishu/webhook", hub)
 	h.srv = httptest.NewServer(mux)
-	t.Cleanup(h.srv.Close)
+	// A provider reply precedes the final reference-ledger save. Stop
+	// accepting new events and drain that save before removing the store.
+	t.Cleanup(func() {
+		h.srv.Close()
+		waitHubIdle999(t, hub)
+	})
 	return h
 }
 
@@ -267,6 +272,7 @@ func TestSharedTopicRestartReopenHidesUndisclosedText999(t *testing.T) {
 	}
 	// Engine one is abandoned entirely; a fresh engine reopens the same
 	// durable state and member B speaks.
+	waitHubIdle999(t, h.hub)
 	h2 := newGateHarness(t, dir, func() dialog.Response {
 		return dialog.Response{Question: "收到，按公开历史继续。", ModelReply: true}
 	})
