@@ -79,7 +79,10 @@ func (e *Engine) startScope(ctx context.Context, c *conversation, user string) (
 	}
 	// A still-running group of the current revision is resumed, never
 	// resubmitted: the interrupted start reconciles its facts and continues.
-	if g := latestStartGroup(c.StartGroups); g != nil && g.Revision == c.DeskRev && g.Phase == RoundRunning {
+	// Only the same authorized round resumes its own group; a newer
+	// authorized round (scope adjusted or re-confirmed) submits a new
+	// revision, and the superseded items are withdrawn by facts.
+	if g := latestStartGroup(c.StartGroups); g != nil && g.Revision == c.DeskRev && g.Phase == RoundRunning && g.Round == round {
 		return e.resumeScopeGroup(ctx, ops, c, user, g.ID)
 	}
 	return e.submitScope(ctx, ops, c, user, round, scope)
@@ -114,12 +117,18 @@ func (e *Engine) submitScope(ctx context.Context, ops deskOps, c *conversation, 
 	}
 	// The submit is confirmed. Record the durable revision provenance
 	// before any prepare, then append the group receipt.
-	if err := e.openDeskSeries(c, res.Revision); err != nil {
+	if err := e.openDeskSeriesLocked(c, res.Revision); err != nil {
 		return Turn{}, failStatus(503, "store", "开工授权已受理但未能落盘，可再次点击开工恢复；不会重复建单")
 	}
 	rev = res.Revision
-	withdrawn := withdrawnKeys(res.Items)
-	e.markWithdrawnLocked(c, withdrawn)
+	// Withdrawal is derived from the accepted scope itself: every prior
+	// group item whose key the new revision drops is withdrawn by fact,
+	// whether the Server echoed a withdrawal flag or not (#957).
+	contained := make(map[string]bool, len(scope.Items))
+	for _, it := range scope.Items {
+		contained[it.LocalID] = true
+	}
+	e.markWithdrawnLocked(c, contained)
 	g := StartGroup{ID: "sg-" + rand.Text(), Round: round, Revision: rev, Phase: RoundRunning, UpdatedAt: e.st.now()}
 	for _, it := range scope.Items {
 		g.Items = append(g.Items, ScopeItemOutcome{
@@ -161,10 +170,25 @@ func (e *Engine) prepareScopeGroup(ctx context.Context, ops deskOps, c *conversa
 		// affected phase and the recovery, and keep the group running.
 		e.scopeGroupReasonLocked(c, groupID, "建单核对未确认，已确认的结果保持不变；可再次点击开工或继续追问恢复")
 		_ = e.saveLocked()
-		return e.scopeGroupTurn(c, groupID, err)
+		// Recoverable unknown outcome: the start stays accepted (facts +
+		// bounded reason), never surfaced as a failed start that would
+		// erase the authorization.
+		return e.scopeGroupTurn(c, groupID, nil)
 	}
 	e.mergeScopeFactsLocked(c, groupID, res.Items)
 	e.scopeGroupClearReasonLocked(c, groupID)
+	// Any item whose create outcome is still unknown holds the whole
+	// release: releasing a confirmed sibling while another item may or may
+	// not exist would report a half-known group as runnable. The resume
+	// reconciles the unknown first, then releases everything ready.
+	g = startGroupByID(c.StartGroups, groupID)
+	for _, it := range g.Items {
+		if !it.Withdrawn && it.State == p.DeskItemUnknown {
+			e.scopeGroupReasonLocked(c, groupID, "第"+it.Key+"项创建结果未确认：已建工单保持忽略；可再次点击开工核对后继续")
+			_ = e.saveLocked()
+			return e.scopeGroupTurn(c, groupID, nil)
+		}
+	}
 	// Conflicts are pre-write or blocked-item findings: record them as the
 	// group's bounded reason and stop; created facts stay untouched.
 	if len(res.Conflicts) > 0 {
@@ -192,7 +216,7 @@ func (e *Engine) releaseScopeGroup(ctx context.Context, ops deskOps, c *conversa
 		}
 		return e.scopeGroupTurn(c, groupID, nil)
 	}
-	assoc, err := e.guardDeskRelease(c, g.Revision, keys)
+	assoc, err := e.guardDeskReleaseLocked(c, g.Revision, keys)
 	if err != nil {
 		// A failed association save can never become a release: reconcile
 		// through prepare, then release again.
@@ -207,7 +231,10 @@ func (e *Engine) releaseScopeGroup(ctx context.Context, ops deskOps, c *conversa
 	if err != nil {
 		e.scopeGroupReasonLocked(c, groupID, "放行未确认：已建工单保持忽略，可再次点击开工恢复")
 		_ = e.saveLocked()
-		return e.scopeGroupTurn(c, groupID, err)
+		// Recoverable unknown outcome: the start stays accepted (facts +
+		// bounded reason), never surfaced as a failed start that would
+		// erase the authorization.
+		return e.scopeGroupTurn(c, groupID, nil)
 	}
 	e.mergeScopeFactsLocked(c, groupID, res.Items)
 	e.finalizeScopeGroupLocked(c, groupID)
@@ -237,7 +264,7 @@ func (e *Engine) adoptOrRecoverScope(ctx context.Context, ops deskOps, c *conver
 		return e.prepareScopeGroup(ctx, ops, c, user, g.ID)
 	}
 	// Adopt: record provenance and the group, then continue as a resume.
-	if err := e.openDeskSeries(c, res.Revision); err != nil {
+	if err := e.openDeskSeriesLocked(c, res.Revision); err != nil {
 		return Turn{}, failStatus(503, "store", "开工授权已受理但未能落盘，可再次点击开工恢复；不会重复建单")
 	}
 	g := StartGroup{ID: "sg-" + rand.Text(), Round: round, Revision: res.Revision, Phase: RoundRunning, UpdatedAt: e.st.now()}
@@ -358,14 +385,22 @@ func scopeGroupReply(g StartGroup) string {
 		if it.Withdrawn {
 			continue
 		}
-		switch {
-		case it.State == p.DeskItemReleased:
+		// The dimensions are independent, not exclusive: a released item
+		// is still a confirmed create (its actual issue number), so it
+		// counts in both 新建 and 已放行 (#957 receipts are the fact
+		// source).
+		if it.IssueID != "" {
+			if it.Reused || it.State == p.DeskItemReused {
+				reused++
+			} else {
+				created++
+			}
+		}
+		if it.State == p.DeskItemReleased {
 			released++
-		case it.Reused || it.State == p.DeskItemReused:
-			reused++
-		case it.IssueID != "":
-			created++
-		default:
+			continue
+		}
+		if it.IssueID == "" {
 			pending++
 		}
 	}
@@ -389,16 +424,14 @@ func scopeGroupReply(g StartGroup) string {
 }
 
 // markWithdrawnLocked flags the prior groups' items whose keys the newly
-// accepted revision no longer contains: already created withdrawn items
-// keep their ignore label and are never released.
-func (e *Engine) markWithdrawnLocked(c *conversation, keys map[string]bool) {
-	if len(keys) == 0 {
-		return
-	}
+// accepted revision no longer contains (`contained` holds the new scope's
+// item keys): already created withdrawn items keep their ignore label and
+// are never released.
+func (e *Engine) markWithdrawnLocked(c *conversation, contained map[string]bool) {
 	for gi := range c.StartGroups {
 		g := &c.StartGroups[gi]
 		for i := range g.Items {
-			if keys[g.Items[i].Key] && !g.Items[i].Withdrawn {
+			if !contained[g.Items[i].Key] && !g.Items[i].Withdrawn {
 				g.Items[i].Withdrawn = true
 				g.UpdatedAt = e.st.now()
 			}
@@ -504,16 +537,6 @@ func countWithdrawn(items []ScopeItemOutcome) int {
 		}
 	}
 	return n
-}
-
-func withdrawnKeys(items []p.DeskItemResult) map[string]bool {
-	m := map[string]bool{}
-	for _, it := range items {
-		if it.Withdrawn {
-			m[it.Key] = true
-		}
-	}
-	return m
 }
 
 func hasConflict(derr *p.DeskError, reason string) bool {
