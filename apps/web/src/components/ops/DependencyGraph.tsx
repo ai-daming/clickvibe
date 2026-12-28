@@ -89,6 +89,7 @@ export default function DependencyGraph({
   loading,
   now,
   scopeProjects,
+  excludedItemKeys,
   onOpenIssue,
   onOpenTeam,
 }: {
@@ -100,13 +101,18 @@ export default function DependencyGraph({
   /** Explicit scope: configured projects plus the active project filter.
    *  Omitted, the graph falls back to the open list's own projects. */
   scopeProjects?: string[]
+  /** Issue #1042: project-workbench boundary — the caller passes the
+   *  eligible items plus the keys of hidden pre_enrollment rows. Hidden
+   *  rows and references to them stay out of the graph; live waits on
+   *  hidden targets keep their 正在等待 entry. */
+  excludedItemKeys?: string[]
   onOpenIssue: (project: string, issue: string) => void
   /** Optional team dialog entry (#841 contract); without it the team action opens the issue. */
   onOpenTeam?: (project: string, issue: string) => void
 }) {
   const model = useMemo(
-    () => buildGraphModel(items, scopeProjects),
-    [items, scopeProjects],
+    () => buildGraphModel(items, scopeProjects, { excludedItemKeys }),
+    [items, scopeProjects, excludedItemKeys],
   )
   const [selected, setSelected] = useState<string | null>(null)
   /** Hover/keyboard focus driving the temporary lineage highlight. */
