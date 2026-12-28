@@ -398,6 +398,13 @@ type Response struct {
 	// or an execution-handoff authorization. The legacy single-item
 	// Draft/Reuse fields stay intact.
 	ProposalScope *ProposalScope `json:"proposal_scope,omitempty"`
+	// Scope is the typed scope disposition of this round for a capable
+	// caller (#957): keep vs replace vs paused vs invalidated, carrying the
+	// authoritative complete scope and — on an authorized start round — the
+	// execution handoff to the trusted Connector. It is nil for legacy or
+	// incapable callers, whose single-item Draft/Confirm behaviour is
+	// unchanged. Never a creation receipt.
+	Scope *ScopeOutcome `json:"scope_outcome,omitempty"`
 	// Note is the round's controlled handoff request (#999). Nonempty only
 	// when the user explicitly asked to relay specified content to one
 	// associated issue; the Connector performs the single guarded comment

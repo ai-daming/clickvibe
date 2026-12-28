@@ -260,9 +260,17 @@ type conversation struct {
 	// confirmed prepare/release result and a missing entry refuses the
 	// matching release (a save failure can never become a release). Nothing
 	// here is Intake-asserted.
-	DeskClosure string              `json:"desk_closure,omitempty"`
-	DeskRev     protocol.DeskRevision     `json:"desk_rev,omitempty"`
-	DeskItems   map[string]deskLink `json:"desk_items,omitempty"`
+	DeskClosure string                `json:"desk_closure,omitempty"`
+	DeskRev     protocol.DeskRevision `json:"desk_rev,omitempty"`
+	DeskItems   map[string]deskLink   `json:"desk_items,omitempty"`
+	// ActiveScope (#957) is the durable exact ProposalScope bound to the
+	// current active DevRound — see ActiveScope in scope_957.go. Nil means
+	// no active multi-item scope; absent in older state files reads as nil.
+	ActiveScope *ActiveScope `json:"active_scope,omitempty"`
+	// StartGroups (#957) appends one durable receipt per start of the
+	// active scope, so a second start never overwrites the first group's
+	// partial results. Absent in older state files reads as none.
+	StartGroups []StartGroup `json:"start_groups,omitempty"`
 	// Private intake archive (#641): every message, draft version,
 	// confirmation/refusal, Issue binding and original attachment of this
 	// conversation is queued in ArchiveOutbox and confirmed into the
