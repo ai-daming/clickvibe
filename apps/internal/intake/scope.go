@@ -133,6 +133,17 @@ func scopeMatch(submitted, prior *dialog.ProposalScope, covers func(cur, prior d
 	return matched, extra
 }
 
+// scopeSameItems reports whether two scopes agree item by item under the
+// same order-independent bijective coverage the guard uses: an identical
+// whole-scope resubmission is a kept round, never a replacement.
+func scopeSameItems(a, b *dialog.ProposalScope) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	matched, extra := scopeDelta(a, b)
+	return !containsInt(matched, -1) && !containsBool(extra, true)
+}
+
 // scopeItemIdentity reports whether a submitted item carries a prior item's
 // identity: an exact local ID match, or the prior title kept verbatim.
 func scopeItemIdentity(cur, prior dialog.Proposal) bool {

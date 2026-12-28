@@ -47,6 +47,11 @@ type modelOutput struct {
 	// ScopeReady marks a scope attached to cv_ready: agreed-scope context
 	// behind the Start entry, distinct from a confirmable preview.
 	ScopeReady bool
+	// ScopeDisposition is the discussion model's non-authoritative candidate
+	// disposition (#957: "paused" or "invalidated") for a carried scope. It
+	// only marks the round for the isolated confirming verifier; it never
+	// emits an outcome by itself and never carries authorization.
+	ScopeDisposition string
 }
 
 // The CLI can echo an entire private prompt on stderr. Keep the internal
@@ -272,6 +277,15 @@ func (m *modelRunner) discuss(ctx context.Context, prompt, text string, open fun
 	var ready atomic.Bool
 	h := discussionTools(ctx, &capture, nil)
 	h.Definitions = append(h.Definitions, readyTool)
+	// The scope-disposition marker (#957) is offered only over a carried
+	// scope: the discussion model may record a candidate "paused" or
+	// "invalidated" judgment, which the isolated confirming verifier alone
+	// can turn into a typed outcome. An unmarked round costs no extra model
+	// call, so ordinary follow-up questions keep their exact scope for free.
+	var disposition atomic.Value
+	if capable && actions != nil && actions.pendingScope != nil {
+		h.Definitions = append(h.Definitions, scopeDispositionCandidateTool)
+	}
 	next := h.Call
 	h.Call = func(id, name string, args json.RawMessage) modeltools.Result {
 		if name == "cv_ready" {
@@ -290,6 +304,20 @@ func (m *modelRunner) discuss(ctx context.Context, prompt, text string, open fun
 			}
 			ready.Store(true)
 			return modeltools.Reply("已标记收敛，系统会向提出人展示开始开发入口。", nil)
+		}
+		if name == scopeDispositionCandidateTool.Name {
+			var q struct {
+				Disposition string `json:"disposition"`
+			}
+			if len(strings.TrimSpace(string(args))) > 0 {
+				dec := json.NewDecoder(bytes.NewReader(args))
+				dec.DisallowUnknownFields()
+				if dec.Decode(&q) != nil || (q.Disposition != dialog.ScopePaused && q.Disposition != dialog.ScopeInvalid) {
+					return modeltools.Reply("", errors.New("参数无效"))
+				}
+			}
+			disposition.Store(q.Disposition)
+			return modeltools.Reply("已记录候选判断，系统会独立核对后才会生效。", nil)
 		}
 		return next(id, name, args)
 	}
@@ -342,6 +370,9 @@ func (m *modelRunner) discuss(ctx context.Context, prompt, text string, open fun
 		actions.mu.Unlock()
 	}
 	out := discussOut
+	if v := disposition.Load(); v != nil {
+		out.ScopeDisposition = v.(string)
+	}
 	// A cv_ready-attached scope is the agreed-scope context behind the Start
 	// entry; it never coexists with an accepted submission this turn.
 	if out.Title == "" && out.Scope == nil {

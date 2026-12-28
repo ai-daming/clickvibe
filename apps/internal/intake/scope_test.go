@@ -1290,6 +1290,29 @@ func TestScopeDeltaOrderIndependentBijective(t *testing.T) {
 
 // --- #957: typed scope dispositions on ordinary rounds ---
 
+// nominationScript builds a fake model CLI whose discussion invocation
+// nominates the round via the non-authoritative cv_scope_change marker and
+// whose isolated verifier invocation records cv_scope_disposition with the
+// same judgment: only a nominated round pays the confirming verifier, and
+// only its verdict types the outcome.
+func nominationScript(t *testing.T, judgment string, reply string) string {
+	t.Helper()
+	disposition := issueTestRPC(t, 1, "cv_scope_disposition", `{"disposition":"`+judgment+`"}`)
+	candidate := issueTestRPC(t, 2, "cv_scope_change", `{"disposition":"`+judgment+`"}`)
+	var b strings.Builder
+	b.WriteString("prompt=$(cat)\ncase \"$prompt\" in\n")
+	b.WriteString("  *\"Judge only whether\"*)\n")
+	b.WriteString("    curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data " +
+		issueTestShellQuote(disposition) + " \"$CLICKVIBE_MCP\" >/dev/null || exit 23\n")
+	b.WriteString("    printf '%s' " + issueTestShellQuote(reply) + "\n    ;;\n")
+	b.WriteString("  *\"Pending Scope\"*)\n")
+	b.WriteString("    curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data " +
+		issueTestShellQuote(candidate) + " \"$CLICKVIBE_MCP\" >/dev/null || exit 23\n")
+	b.WriteString("    printf '%s' " + issueTestShellQuote(reply) + "\n    ;;\n")
+	b.WriteString("  *)\n    printf '%s' '好的。'\n    ;;\nesac\n")
+	return issueTestWriteScript(t, "model.sh", b.String())
+}
+
 // dispositionScript builds a fake model CLI whose every invocation calls
 // cv_scope_disposition with the given judgment before replying: the
 // discussion chain treats the unknown tool as a refused call and ends with
@@ -1338,7 +1361,7 @@ func TestScopeFollowUpQuestionKeepsScopeAndVersion(t *testing.T) {
 // the start entry must be invalidated (Authorized stays false).
 func TestScopeExplicitPauseInvalidatesStartEntry(t *testing.T) {
 	_, srv := newIssueTestBackend(t, "demo")
-	h := issueTestHandler(t, srv, dispositionScript(t, "paused", "好的，那我们先停一下。"))
+	h := issueTestHandler(t, srv, nominationScript(t, "paused", "好的，那我们先停一下。"))
 	q, _ := pendingScopeRequest(t, "先暂停吧，下周再继续")
 	resp := issueTestPostOK(t, h, issueTestToken, q)
 	if resp.Scope == nil || resp.Scope.Disposition != dialog.ScopePaused || resp.Scope.Authorized {
@@ -1353,7 +1376,7 @@ func TestScopeExplicitPauseInvalidatesStartEntry(t *testing.T) {
 // authorization is possible.
 func TestScopeExplicitWithdrawalInvalidatesScope(t *testing.T) {
 	_, srv := newIssueTestBackend(t, "demo")
-	h := issueTestHandler(t, srv, dispositionScript(t, "invalidated", "明白了，这个方案我们不要了。"))
+	h := issueTestHandler(t, srv, nominationScript(t, "invalidated", "明白了，这个方案我们不要了。"))
 	q, _ := pendingScopeRequest(t, "算了，这两项都不做了")
 	resp := issueTestPostOK(t, h, issueTestToken, q)
 	if resp.Scope == nil || resp.Scope.Disposition != dialog.ScopeInvalid || resp.Scope.Authorized || resp.Scope.Scope != nil {

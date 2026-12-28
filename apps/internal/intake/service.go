@@ -522,8 +522,10 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 		return result, errors.New("empty result")
 	}
 	// Typed scope disposition (#957): only a capable caller receives one,
-	// after every structural outcome of the round is settled.
-	if aerr := m.attachScopeOutcome(ctx, q, actions, text, &result); aerr != nil {
+	// after every structural outcome of the round is settled. The
+	// discussion model's non-authoritative cv_scope_change marker decides
+	// whether an ordinary text round pays the isolated confirming verifier.
+	if aerr := m.attachScopeOutcome(ctx, q, actions, text, out.ScopeDisposition, &result); aerr != nil {
 		return result, aerr
 	}
 	return result, err
