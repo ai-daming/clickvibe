@@ -1,0 +1,529 @@
+package connector
+
+// #957 Feishu presentation tests: the multi-item start card, the stable
+// per-start group progress card and their stable delivery keys. Rendering
+// reads only the durable connector-owned facts (ActiveScope, StartGroup);
+// the signed button bindings reuse the existing start-entry contract, so
+// ownership, replay, expiry and routing checks stay unchanged.
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
+	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+func scope957() *ActiveScope {
+	return &ActiveScope{
+		Round: "rnd957",
+		Scope: dialog.ProposalScope{
+			Version: 3,
+			Items: []dialog.Proposal{
+				{LocalID: "api", Title: "接口层改造", DependsOn: nil},
+				{LocalID: "ui", Title: "界面联调", DependsOn: []string{"api"}},
+				{LocalID: "docs", Title: "文档补齐", Decision: dialog.ProposalDecisionReuse, Reuse: "#42",
+					Duplicates: []dialog.Duplicate{{ID: "#42"}}},
+			},
+		},
+	}
+}
+
+func cardText957(t *testing.T, card map[string]any) string {
+	t.Helper()
+	raw, err := json.Marshal(card)
+	if err != nil {
+		t.Fatalf("marshal card: %v", err)
+	}
+	return string(raw)
+}
+
+// The multi-item start card shows the exact current proposal count, every
+// item's title, reuse target and proposal-local dependencies, and exactly
+// one authorized action bound to the same round token.
+func TestScopeStartCardShowsCountItemsDepsOneButton(t *testing.T) {
+	h, _ := newCardHub(t, newCardFake(), t.TempDir())
+	card := h.scopeStartCard("om_root957", "rnd957", scope957())
+	raw := cardText957(t, card)
+	if !strings.Contains(raw, "共 3 项") {
+		t.Fatalf("start card must show the exact item count: %s", raw)
+	}
+	for _, want := range []string{"接口层改造", "界面联调", "文档补齐", "依赖：api", "沿用 #42"} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("start card must show %q: %s", want, raw)
+		}
+	}
+	buttons := requireTopLevelButtons(t, raw)
+	if len(buttons) != 1 {
+		t.Fatalf("start card must carry exactly one authorized action: %s", raw)
+	}
+	b, ok := buttons["start"]
+	if !ok || !b.verify("card-secret") || b.Round != "rnd957" || b.Root != "om_root957" {
+		t.Fatalf("start button must stay round-bound and signed: %+v", b)
+	}
+}
+
+// An explicitly paused scope renders its recoverable state without any
+// authorized action: the old entry must not be executable.
+func TestScopeStartCardPausedRendersNoButton(t *testing.T) {
+	h, _ := newCardHub(t, newCardFake(), t.TempDir())
+	as := scope957()
+	as.Paused = true
+	raw := cardText957(t, h.scopeStartCard("om_root957", "rnd957", as))
+	buttons := requireTopLevelButtons(t, raw)
+	if len(buttons) != 0 {
+		t.Fatalf("paused scope must not render a start button: %s", raw)
+	}
+	if !strings.Contains(raw, "暂缓") {
+		t.Fatalf("paused scope must say so: %s", raw)
+	}
+}
+
+// A nil scope keeps the legacy single-item lightweight card: identical
+// render to startCard.
+func TestScopeStartCardNilKeepsLegacyCard(t *testing.T) {
+	h, _ := newCardHub(t, newCardFake(), t.TempDir())
+	legacy := cardText957(t, h.startCard("om_root957", "rnd957"))
+	nilScope := cardText957(t, h.scopeStartCard("om_root957", "rnd957", nil))
+	if legacy != nilScope {
+		t.Fatalf("nil scope must keep the legacy card unchanged:\n%s\n%s", legacy, nilScope)
+	}
+}
+
+func group957() StartGroup {
+	return StartGroup{
+		ID: "sg-957", Round: "rnd957", Revision: protocol.DeskRevision(7),
+		Phase: RoundFailed, Reason: "第 2 项建单失败：后端超时", UpdatedAt: time.Unix(1700000000, 0),
+		Items: []ScopeItemOutcome{
+			{LocalID: "api", State: protocol.DeskItemReleased, IssueID: "101"},
+			{LocalID: "ui", State: protocol.DeskItemCreated, IssueID: "102", DependsOn: []string{"api"}},
+			{LocalID: "docs", State: protocol.DeskItemReused, IssueID: "42", Reused: true},
+			{LocalID: "chore", State: protocol.DeskItemPending},
+			{LocalID: "extra", State: protocol.DeskItemPending, Withdrawn: true},
+		},
+	}
+}
+
+// The group progress card shows actual issue IDs, reuse, dependencies,
+// pending/execution states, the partial counts and the interruption reason
+// with a working recovery entry bound to the still-valid round token.
+func TestScopeGroupCardPartialWithRetry(t *testing.T) {
+	h, _ := newCardHub(t, newCardFake(), t.TempDir())
+	raw := cardText957(t, h.scopeGroupCard("om_root957", group957(), "rnd957"))
+	for _, want := range []string{
+		"共 5 项：已建 3，已放行 1，待开工 1，撤回 1",
+		"#101", "#102", "#42（沿用）", "已放行", "已创建", "已沿用", "已撤回（不放行）", "待开工",
+		"依赖：api", "中断原因：第 2 项建单失败", "继续开工",
+	} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("group card must show %q: %s", want, raw)
+		}
+	}
+	buttons := requireTopLevelButtons(t, raw)
+	if len(buttons) != 1 {
+		t.Fatalf("interrupted group must carry exactly one recovery action: %s", raw)
+	}
+	if b := buttons["start"]; !b.verify("card-secret") || b.Round != "rnd957" {
+		t.Fatalf("recovery button must reuse the still-valid round token: %+v", b)
+	}
+}
+
+// Without a still-valid round token the card keeps the recovery guidance
+// text but carries no executable button; a done group never renders one.
+func TestScopeGroupCardNoStaleRetry(t *testing.T) {
+	h, _ := newCardHub(t, newCardFake(), t.TempDir())
+	raw := cardText957(t, h.scopeGroupCard("om_root957", group957(), ""))
+	if strings.Contains(raw, `"start"`) {
+		t.Fatalf("no valid token, no recovery button: %s", raw)
+	}
+	if !strings.Contains(raw, "新的「开始开发」入口") {
+		t.Fatalf("card must name the real recovery flow: %s", raw)
+	}
+	done := group957()
+	done.Phase = RoundDone
+	done.Reason = ""
+	raw = cardText957(t, h.scopeGroupCard("om_root957", done, "rnd957"))
+	if strings.Contains(raw, `"start"`) || strings.Contains(raw, "继续开工") {
+		t.Fatalf("done group must not offer a retry: %s", raw)
+	}
+}
+
+// A fully withdrawn group has nothing to resume: no retry entry even on a
+// still-valid token, and the withdrawn item never shows as releasable.
+func TestScopeGroupCardWithdrawnOnlyNoRetry(t *testing.T) {
+	h, _ := newCardHub(t, newCardFake(), t.TempDir())
+	g := StartGroup{ID: "sg-w", Round: "rnd957", Phase: RoundRunning,
+		Items: []ScopeItemOutcome{{LocalID: "extra", State: protocol.DeskItemPending, Withdrawn: true}}}
+	raw := cardText957(t, h.scopeGroupCard("om_root957", g, "rnd957"))
+	if strings.Contains(raw, `"start"`) {
+		t.Fatalf("withdrawn-only group must not offer a retry: %s", raw)
+	}
+	if !strings.Contains(raw, "已撤回（不放行）") {
+		t.Fatalf("withdrawn item must be explicit: %s", raw)
+	}
+}
+
+// The stable per-start card is delivered once per group under its stable
+// key, and a repeated (replayed/recovered) call reuses the same key — the
+// provider's uuid dedup and the audit ledger keep one card per group.
+func TestSendScopeGroupCardStableKey(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat957", "om_root957", "ou_a"), h.cfg.Project, "chat957")
+	c.Root = "om_root957"
+	c.DevRound = "rnd957"
+	c.StartGroups = []StartGroup{group957()}
+	id := c.ID
+	h.eng.mu.Unlock()
+
+	h.sendScopeGroupCard(id, "om_root957", "sg-957", "ev957")
+	p := waitChan(t, fake.cards)
+	want := replyUUID(fsScopeGroupSendKey("om_root957", "sg-957"))
+	if p.uuid != want {
+		t.Fatalf("group card send key must be stable: got %q want %q", p.uuid, want)
+	}
+	if !strings.Contains(p.cardRaw, "#101") || !strings.Contains(p.cardRaw, "中断原因") {
+		t.Fatalf("delivered card must carry the durable group facts: %s", p.cardRaw)
+	}
+	// A replayed/recovered call on the unchanged receipt performs no write
+	// at all: the persisted slot knows the card already renders exactly
+	// this content (patch-on-changed-receipt, #957).
+	h.sendScopeGroupCard(id, "om_root957", "sg-957", "ev957")
+	fake.assertNoCard(t)
+}
+
+// A conversation without start groups sends nothing: the single-item
+// lightweight path stays untouched.
+func TestSendScopeGroupCardWithoutGroupsSendsNothing(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat957b", "om_root957", "ou_a"), h.cfg.Project, "chat957b")
+	c.Root = "om_root957"
+	id := c.ID
+	h.eng.mu.Unlock()
+	h.sendScopeGroupCard(id, "om_root957", "sg-957", "ev957")
+	fake.assertNoCard(t)
+}
+
+// A failed card send records its audit fact and never blocks the caller:
+// the recovery ledger can replay it later under the same stable key.
+func TestSendScopeGroupCardFailedSendKeepsFact(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat957c", "om_root957", "ou_a"), h.cfg.Project, "chat957c")
+	c.Root = "om_root957"
+	c.DevRound = "rnd957"
+	c.StartGroups = []StartGroup{group957()}
+	id := c.ID
+	h.eng.mu.Unlock()
+	fake.setFail(true)
+	h.sendScopeGroupCard(id, "om_root957", "sg-957", "ev957")
+	fake.assertNoCard(t)
+	// The reconciler sees the still-reserved slot and keeps the attempt
+	// pending: the first send never confirmed (the actual reconciler, not
+	// the audit alone).
+	rec := auditAttempt{Kind: "scopegroup_send", ConvID: id,
+		RequestID: fsScopeGroupSendKey("om_root957", "sg-957")}
+	if ok, _, _, _, cause := h.reconcileAuditAttempt(rec); ok {
+		t.Fatalf("an unconfirmed first send must stay unresolved: %q", cause)
+	}
+	// Recover the send under the same stable key after the failure clears:
+	// the provider dedups the replayed uuid, so this is never a second card.
+	fake.setFail(false)
+	h.sendScopeGroupCard(id, "om_root957", "sg-957", "ev957")
+	p := waitChan(t, fake.cards)
+	if p.uuid != replyUUID(fsScopeGroupSendKey("om_root957", "sg-957")) {
+		t.Fatalf("recovery must keep the stable key: %q", p.uuid)
+	}
+	// With the message id persisted (the restart-surviving fact), the
+	// reconciler confirms the exact delivered message.
+	ok, outcome, messageID, _, _ := h.reconcileAuditAttempt(rec)
+	if !ok || outcome != auditSent || messageID != p.msgID {
+		t.Fatalf("reconciler must confirm the persisted slot: ok=%v outcome=%q id=%q", ok, outcome, messageID)
+	}
+}
+
+// A natural-language authorized first start has no previous card at all:
+// its own durable start group must still get its own per-start progress
+// card, and an unchanged group on later follow-up messages sends nothing.
+func TestNotifyNewScopeGroupCardFirstNaturalLanguageStart(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat957d", "om_root957", "ou_a"), h.cfg.Project, "chat957d")
+	c.Root = "om_root957"
+	id := c.ID
+	h.eng.mu.Unlock()
+
+	// No group yet: a plain follow-up message sends nothing.
+	h.notifyNewScopeGroupCard("chat957d", "om_root957", fsIdentity(fsChatGrp, "chat957d", "om_root957", "ou_a"), "")
+	fake.assertNoCard(t)
+
+	// The natural-language start appends the conversation's first durable
+	// start group: its own progress card goes out, no previous card needed.
+	h.eng.mu.Lock()
+	c.StartGroups = []StartGroup{group957()}
+	h.eng.mu.Unlock()
+	h.notifyNewScopeGroupCard("chat957d", "om_root957", fsIdentity(fsChatGrp, "chat957d", "om_root957", "ou_a"), "")
+	p := waitChan(t, fake.cards)
+	if p.uuid != replyUUID(fsScopeGroupSendKey("om_root957", "sg-957")) {
+		t.Fatalf("first NL start must send its own card under the stable key: %q", p.uuid)
+	}
+	if !strings.Contains(p.cardRaw, "#101") || !strings.Contains(p.cardRaw, "已建 3") {
+		t.Fatalf("card must show the actual group receipts: %s", p.cardRaw)
+	}
+
+	// A later follow-up on the same group must not re-deliver the card —
+	// an ordinary unrelated query never creates a duplicate active card.
+	h.notifyNewScopeGroupCard("chat957d", "om_root957", fsIdentity(fsChatGrp, "chat957d", "om_root957", "ou_a"), "sg-957")
+	fake.assertNoCard(t)
+	_ = id
+}
+
+// A partial start failure must never be reported as "nothing was created":
+// the clicked card shows the actual created/released receipts of the
+// durable group, and the full per-item progress card goes out first.
+func TestRunStartActionPartialFailureShowsActualReceipts(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat957e", "om_root957", "ou_a"), h.cfg.Project, "chat957e")
+	c.Root = "om_root957"
+	c.DevRound = "rnd957"
+	c.StartGroups = []StartGroup{group957()}
+	h.eng.mu.Unlock()
+
+	b := cardBind{App: h.cfg.AppID, Project: h.cfg.Project, Root: "om_root957",
+		Round: "rnd957", Action: "start"}.signed("card-secret")
+	h.runStartAction(b, "ou_a", "chat957e", context.Background(), "om_clicked", "ev957p")
+
+	// The per-start progress card goes out before the clicked card patch,
+	// under this round's own group key.
+	p := waitChan(t, fake.cards)
+	if p.uuid != replyUUID(fsScopeGroupSendKey("om_root957", "sg-957")) {
+		t.Fatalf("progress card must be sent under the stable key: %q", p.uuid)
+	}
+	// The clicked card's patch carries the actual partial receipts and never
+	// the misleading "nothing created" claim.
+	patch := waitChan(t, fake.patches)
+	if !strings.Contains(patch.cardRaw, "开工部分完成") ||
+		!strings.Contains(patch.cardRaw, "实际已建 3 项、已放行 1 项") {
+		t.Fatalf("partial failure must show actual receipts: %s", patch.cardRaw)
+	}
+	if strings.Contains(patch.cardRaw, "未创建 Issue") || strings.Contains(patch.cardRaw, "本次未创建") {
+		t.Fatalf("partial failure must not claim nothing was created: %s", patch.cardRaw)
+	}
+}
+
+// A pre-start refusal with no confirmed receipts keeps the legacy wording.
+func TestRunStartActionReceiptFreeFailureKeepsLegacyCard(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat957f", "om_root957", "ou_a"), h.cfg.Project, "chat957f")
+	c.Root = "om_root957"
+	c.DevRound = "rnd957"
+	h.eng.mu.Unlock()
+
+	b := cardBind{App: h.cfg.AppID, Project: h.cfg.Project, Root: "om_root957",
+		Round: "rnd957", Action: "start"}.signed("card-secret")
+	h.runStartAction(b, "ou_a", "chat957f", context.Background(), "om_clicked2", "ev957q")
+
+	patch := waitChan(t, fake.patches)
+	// Intake disabled: the round failed with no issue bound and no durable
+	// group — only here may the card say nothing was created.
+	if !strings.Contains(patch.cardRaw, "本次未创建 Issue，工单无变化") {
+		t.Fatalf("receipt-free failure keeps the legacy wording: %s", patch.cardRaw)
+	}
+	fake.assertNoCard(t)
+}
+
+// groupWithRound clones the shared fixture with a concrete round identity.
+func groupWithRound(id, round string, phase string) StartGroup {
+	g := group957()
+	g.ID, g.Round, g.Phase = id, round, phase
+	if phase == RoundDone {
+		g.Reason = ""
+		g.Items[3] = ScopeItemOutcome{LocalID: "chore", State: protocol.DeskItemReleased, IssueID: "103"}
+	}
+	return g
+}
+
+// A stale callback for an older start binds to its own group only: after a
+// second start appended a newer group, the old callback's clicked-card
+// patch reports the old group's receipts, and the unchanged old group's
+// card is not rewritten — no duplicate active card, no cross-start facts.
+func TestRunStartActionOldCallbackAfterTwoStartsBindsOwnGroup(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	gA := groupWithRound("sg-A", "rndA", RoundFailed)
+	gB := groupWithRound("sg-B", "rndB", RoundRunning)
+	gB.Items[0].State = protocol.DeskItemCreated
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat957g", "om_root957", "ou_a"), h.cfg.Project, "chat957g")
+	c.Root = "om_root957"
+	c.DevRound = "rndB"
+	c.StartGroups = []StartGroup{gA, gB}
+	// Group A's card was already delivered and renders its current receipt:
+	// record the exact content digest so the unchanged receipt skips writes.
+	verA := cardVersion(h.scopeGroupCard("om_root957", gA, ""))
+	c.setScopeGroupCardFor("sg-A", scopeCardSlot{ID: "om_sgcard_a", Version: verA})
+	h.eng.mu.Unlock()
+
+	b := cardBind{App: h.cfg.AppID, Project: h.cfg.Project, Root: "om_root957",
+		Round: "rndA", Action: "start"}.signed("card-secret")
+	h.runStartAction(b, "ou_a", "chat957g", context.Background(), "om_clicked_old", "ev957old")
+
+	// The expired round fails before any engine write; the clicked card is
+	// patched with group A's own receipts, and no group card write happens.
+	patch := waitChan(t, fake.patches)
+	if !strings.Contains(patch.cardRaw, "开工部分完成") ||
+		!strings.Contains(patch.cardRaw, "实际已建 3 项、已放行 1 项") {
+		t.Fatalf("stale callback must report its own group's receipts: %s", patch.cardRaw)
+	}
+	fake.assertNoCard(t)
+	// No patch reached group B's card (it has none yet) and no second write
+	// of any kind followed.
+	select {
+	case p := <-fake.patches:
+		t.Fatalf("unexpected extra patch: %+v", p)
+	default:
+	}
+}
+
+// A completed group is authoritative for success as well as error: a
+// multi-item start whose per-item facts live only in the durable group
+// receipt (Turn.Item nil) is displayed as a success, never as
+// 「尚未创建 Issue」.
+func TestRunStartActionGroupSuccessIsAuthoritative(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	done := groupWithRound("sg-done", "rnd-done", RoundDone)
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat957h", "om_root957", "ou_a"), h.cfg.Project, "chat957h")
+	c.Root = "om_root957"
+	c.DevRound = "rnd-done"
+	c.StartGroups = []StartGroup{done}
+	h.eng.mu.Unlock()
+	h.eng.cfg.Intake.URL = "stub"
+	h.eng.cfg.Token = "intake-test-only"
+	h.eng.cfg.Registry = intakeapi.NewRegistry("intake-test-only")
+	h.eng.cfg.discussFn = func(ctx context.Context, q dialog.Request) (dialog.Response, error) {
+		return dialog.Response{Question: "已按授权范围开工"}, nil
+	}
+
+	b := cardBind{App: h.cfg.AppID, Project: h.cfg.Project, Root: "om_root957",
+		Round: "rnd-done", Action: "start"}.signed("card-secret")
+	h.runStartAction(b, "ou_a", "chat957h", context.Background(), "om_clicked_done", "ev957done")
+
+	// The group progress card goes out first, then the clicked card shows
+	// the group's actual success — with the actual created/released counts.
+	p := waitChan(t, fake.cards)
+	if p.uuid != replyUUID(fsScopeGroupSendKey("om_root957", "sg-done")) {
+		t.Fatalf("group card must go out under the stable key: %q", p.uuid)
+	}
+	patch := waitChan(t, fake.patches)
+	if !strings.Contains(patch.cardRaw, "开工完成") ||
+		!strings.Contains(patch.cardRaw, "实际已建 4 项、已放行 2 项") {
+		t.Fatalf("group success must be authoritative: %s", patch.cardRaw)
+	}
+	if strings.Contains(patch.cardRaw, "未创建 Issue") {
+		t.Fatalf("a done group must never read as nothing created: %s", patch.cardRaw)
+	}
+}
+
+// Patch-on-changed-receipt: a confirmed group card is patched in place only
+// when the durable receipt actually changed; an unchanged receipt (same-
+// group resume, callback retry) performs no write at all.
+func TestSendScopeGroupCardPatchesOnlyChangedReceipt(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat957i", "om_root957", "ou_a"), h.cfg.Project, "chat957i")
+	c.Root = "om_root957"
+	c.DevRound = "rnd957"
+	c.StartGroups = []StartGroup{group957()}
+	id := c.ID
+	h.eng.mu.Unlock()
+
+	h.sendScopeGroupCard(id, "om_root957", "sg-957", "ev957a")
+	sent := waitChan(t, fake.cards)
+	// Same receipt again (e.g. a replayed callback or a same-group NL
+	// resume): nothing is written.
+	h.sendScopeGroupCard(id, "om_root957", "sg-957", "ev957a")
+	fake.assertNoCard(t)
+	select {
+	case p := <-fake.patches:
+		t.Fatalf("unchanged receipt must not patch: %+v", p)
+	default:
+	}
+	// The receipt changes (an item releases): the same card is patched in
+	// place — never a second card.
+	h.eng.mu.Lock()
+	cur := h.eng.st.st.Convs[id]
+	g := cur.StartGroups[0]
+	g.Items[1].State = protocol.DeskItemReleased
+	cur.StartGroups[0] = g
+	h.eng.mu.Unlock()
+	h.sendScopeGroupCard(id, "om_root957", "sg-957", "ev957b")
+	patch := waitChan(t, fake.patches)
+	if patch.root != sent.msgID {
+		t.Fatalf("changed receipt must patch the same card: got %q want %q", patch.root, sent.msgID)
+	}
+	if !strings.Contains(patch.cardRaw, "已建 3，已放行 2") {
+		t.Fatalf("patch must render the changed receipt: %s", patch.cardRaw)
+	}
+}
+
+// A DM conversation (existing durable topic root) gets the same per-start
+// card under its own stable key: group and DM paths share one contract.
+func TestSendScopeGroupCardDMPath(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatP2P, "chat957dm", "om_rootdm", "ou_a"), h.cfg.Project, "chat957dm")
+	c.Root = "om_rootdm"
+	c.DevRound = "rnd957"
+	c.StartGroups = []StartGroup{group957()}
+	h.eng.mu.Unlock()
+	h.sendScopeGroupCard(c.ID, "om_rootdm", "sg-957", "ev957dm")
+	p := waitChan(t, fake.cards)
+	if p.uuid != replyUUID(fsScopeGroupSendKey("om_rootdm", "sg-957")) || p.root != "om_rootdm" {
+		t.Fatalf("DM path must use the same stable per-group key: %+v", p)
+	}
+}
+
+// An unresolved newest group (first send failed or unknown) is rebuilt by
+// the next ordinary message round under the same stable key — an ordinary
+// unrelated query never creates a duplicate active card, but it does carry
+// the pending rebuild.
+func TestNotifyNewScopeGroupCardRebuildsUnresolvedFirstSend(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat957j", "om_root957", "ou_a"), h.cfg.Project, "chat957j")
+	c.Root = "om_root957"
+	c.DevRound = "rnd957"
+	c.StartGroups = []StartGroup{group957()}
+	// Simulate a reserved-but-unconfirmed first send (crash or unknown).
+	c.setScopeGroupCardFor("sg-957", scopeCardSlot{ID: fsScopeGroupSentinel})
+	h.eng.mu.Unlock()
+
+	who := fsIdentity(fsChatGrp, "chat957j", "om_root957", "ou_a")
+	h.notifyNewScopeGroupCard("chat957j", "om_root957", who, "sg-957")
+	p := waitChan(t, fake.cards)
+	if p.uuid != replyUUID(fsScopeGroupSendKey("om_root957", "sg-957")) {
+		t.Fatalf("rebuild must ride the same stable key: %q", p.uuid)
+	}
+	// Once confirmed, an ordinary unrelated query on the same newest group
+	// writes nothing at all.
+	h.notifyNewScopeGroupCard("chat957j", "om_root957", who, "sg-957")
+	fake.assertNoCard(t)
+}

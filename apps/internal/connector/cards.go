@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 	larkcallback "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 )
@@ -562,21 +564,53 @@ func (h *feishuHub) proposalCard(item protocol.Item, root string, mentions ...[]
 // summary line and one signed button bound to the exact round token. There
 // is no form — only the original proposer's click authorizes the create.
 func (h *feishuHub) startCard(root, round string) map[string]any {
+	return h.scopeStartCard(root, round, nil)
+}
+
+// scopeStartCard renders the「开始开发」card. When the round carries a
+// durable multi-item ActiveScope (#957), the card shows the exact current
+// proposal count, every item's local identity, title, duplicate-reuse
+// target and proposal-local dependencies, plus exactly one authorized
+// action: the same round-bound「开始开发」button, so the display, the
+// authorization and the execution all read one ProposalScope. A paused
+// scope renders its recoverable state without a button. A nil scope keeps
+// the legacy single-item lightweight card unchanged.
+func (h *feishuHub) scopeStartCard(root, round string, as *ActiveScope) map[string]any {
+	desc := "需求范围看起来已经清楚了。点击下方按钮，我会整理当前讨论并创建 Issue 开始开发；若继续补充需求，此按钮即失效。"
+	md := []string{desc}
+	template := "green"
+	if as != nil && len(as.Scope.Items) > 0 {
+		if as.Paused {
+			template = "grey"
+			md = []string{"本次范围已按你的要求暂缓，开工入口已失效；继续讨论或明确恢复后会有新的开工入口。"}
+		}
+		lines := []string{"**本次范围共 " + strconv.Itoa(len(as.Scope.Items)) + " 项工单：**"}
+		for _, p := range as.Scope.Items {
+			line := "- " + clipRunes(p.Title, 80)
+			if p.Decision == dialog.ProposalDecisionReuse {
+				line += "（沿用 #" + clipRunes(strings.TrimPrefix(p.Reuse, "#"), 40) + "）"
+			}
+			if len(p.DependsOn) > 0 {
+				line += "｜依赖：" + clipRunes(strings.Join(p.DependsOn, "、"), 120)
+			}
+			lines = append(lines, line)
+		}
+		md = append(md, strings.Join(lines, "\n"))
+	}
 	bind := cardBind{App: h.cfg.AppID, Project: h.cfg.Project, Root: root, Round: round, Action: "start"}.signed(h.cfg.AppSecret)
+	buttons := []any{}
+	if as == nil || !as.Paused {
+		buttons = append(buttons, cardButton("start_dev_btn", "开始开发", bind, false))
+	}
+	buttons = append(buttons, map[string]any{"tag": "markdown", "content": "若卡片未启用，请到 Web Console 该会话操作。"})
 	return map[string]any{
 		"schema": "2.0",
 		"config": map[string]any{"update_multi": true},
 		"header": map[string]any{
 			"title":    map[string]any{"tag": "plain_text", "content": "需求讨论已收敛"},
-			"template": "green",
+			"template": template,
 		},
-		"body": map[string]any{"elements": []any{
-			map[string]any{"tag": "markdown", "content": "需求范围看起来已经清楚了。点击下方按钮，我会整理当前讨论并创建 Issue 开始开发；若继续补充需求，此按钮即失效。"},
-			// Our card contract: the signed button sits directly in
-			// body.elements (action_group is unsupported in schema 2.0).
-			cardButton("start_dev_btn", "开始开发", bind, false),
-			map[string]any{"tag": "markdown", "content": "若卡片未启用，请到 Web Console 该会话操作。"},
-		}},
+		"body": map[string]any{"elements": append([]any{map[string]any{"tag": "markdown", "content": strings.Join(md, "\n\n")}}, buttons...)},
 	}
 }
 
@@ -1152,6 +1186,19 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 	long, cancel := context.WithTimeout(context.Background(), h.eng.cfg.timeout()+2*time.Minute)
 	defer cancel()
 	turn, err := h.eng.StartDevelopment(long, owner, id, b.Round, msgID)
+	// #957: the stable per-start progress card for the durable group this
+	// exact round authorized goes out regardless of the round's outcome:
+	// a partial or interrupted group reports its actual created/released
+	// counts, reason and recovery entry before the clicked card is patched.
+	// The group is resolved by the clicked card's own round token — never
+	// the conversation-wide newest group — so a stale or legacy callback can
+	// only ever deliver its own start's receipts. The stable group key keeps
+	// exactly one card per group across restarts and replayed callbacks
+	// (patch-on-changed-receipt); a failed send never blocks the display
+	// path and rebuilds through the existing delivery recovery.
+	if g, ok := h.scopeGroupForRound(id, b.Round); ok {
+		h.sendScopeGroupCard(id, b.Root, g.ID, eventID)
+	}
 	if err != nil {
 		report(auditFailed, errMessage(err, h.secrets), "start development failed")
 		if turn.Item != nil {
@@ -1195,8 +1242,12 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 		}
 		// No issue was returned bound to this round — but that alone does not
 		// prove none was created: a dispatched create whose outcome stayed
-		// unknown keeps its durable Pending journal. Only a journal-free
-		// failure may claim that nothing was created (#954 结果未明不得宣称未建单).
+		// unknown keeps its durable Pending journal (#954), and a multi-item
+		// start keeps its per-item durable receipts in the round's start group
+		// (#957). Only a journal-free, receipt-free failure may claim that
+		// nothing was created. A partial group always shows its actual
+		// created/released counts and points at the progress card already
+		// delivered above — never the misleading "nothing created" claim.
 		h.eng.mu.Lock()
 		createUnverified := false
 		if c := h.eng.st.st.Convs[id]; c != nil {
@@ -1212,6 +1263,22 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 			// start entry reconciles the journalled request (#954).
 			h.updateCard(b, msgID, eventID, cardResult{title: "开工未完成，建单结果未核实",
 				body:  errMessage(err, h.secrets) + " 此前提交的建单可能已创建工单，也可能没有，正在按原请求核对：请到工单页面核对；本卡片的按钮已失效，请在本话题继续发送消息，后续「开始开发」入口会先核对原请求，不会重复建单。",
+				color: "orange"})
+			return
+		}
+		// #957: a partial start group's confirmed receipts are facts — the
+		// clicked card reports the actual counts of the group this exact
+		// round authorized (never another start's receipts) instead of
+		// claiming that nothing was created; the full per-item receipt is
+		// the「开工进度」card sent above.
+		g, hasGroup := h.scopeGroupForRound(id, b.Round)
+		if hasGroup && g.HasConfirmedCreates() {
+			report(auditFailed, errMessage(err, h.secrets),
+				"start development failed; partial receipts preserved created="+strconv.Itoa(g.CountCreated())+" released="+strconv.Itoa(g.CountReleased()))
+			h.updateCard(b, msgID, eventID, cardResult{title: "开工部分完成",
+				body: "本次开工实际已建 " + strconv.Itoa(g.CountCreated()) + " 项、已放行 " + strconv.Itoa(g.CountReleased()) +
+					" 项，已确认的结果保持不变；未完成事项的中断原因：" + clipRunes(g.Reason, 200) +
+					" 完整逐项回执见上方「开工进度」卡片；请在本话题继续发送消息，新的「开始开发」入口会按未完成事项继续，不会重复建单。",
 				color: "orange"})
 			return
 		}
@@ -1261,8 +1328,33 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 	}
 	// The create was refused by an existing guard (duplicates awaiting
 	// confirmation, already-bound issue): the reply carries the next step.
-	report(auditRejected, "尚未创建 Issue："+clipRunes(turn.Reply, 400), "create refused")
-	h.updateCard(b, msgID, eventID, cardResult{title: "尚未创建 Issue", body: clipRunes(turn.Reply, 900), color: "orange"})
+	// Even here the display never contradicts durable receipts, and it binds
+	// to the group this exact round authorized (#957). A completed group is
+	// authoritative for success as well as error: a multi-item start whose
+	// per-item facts live only in the group receipt (Turn.Item nil) is a
+	// success and must never be reported as「尚未创建 Issue」. A partial
+	// group shows its actual counts; an unresolved-only refusal (duplicates
+	// awaiting confirmation, no confirmed receipt of its own) keeps the
+	// legacy wording.
+	rejected := "尚未创建 Issue"
+	g, hasGroup := h.scopeGroupForRound(id, b.Round)
+	switch {
+	case hasGroup && g.Phase == RoundDone:
+		f := base
+		f.Outcome, f.Effect = auditAccepted,
+			"action=start group done created="+strconv.Itoa(g.CountCreated())+" released="+strconv.Itoa(g.CountReleased())
+		h.audit(f)
+		h.updateCard(b, msgID, eventID, cardResult{title: "开工完成",
+			body: "本次开工共 " + strconv.Itoa(len(g.Items)) + " 项：实际已建 " + strconv.Itoa(g.CountCreated()) +
+				" 项、已放行 " + strconv.Itoa(g.CountReleased()) + " 项，逐项回执见「开工进度」卡片；各工单的后续进展在各自的进展卡片中更新。",
+			color: "green"})
+		return
+	case hasGroup && g.HasConfirmedCreates():
+		rejected = "部分结果已确认：已建 " + strconv.Itoa(g.CountCreated()) + " 项、已放行 " +
+			strconv.Itoa(g.CountReleased()) + " 项，逐项回执见「开工进度」卡片；剩余事项未创建 Issue"
+	}
+	report(auditRejected, clipRunes(turn.Reply, 400), "create refused")
+	h.updateCard(b, msgID, eventID, cardResult{title: rejected, body: clipRunes(turn.Reply, 900), color: "orange"})
 }
 
 // cardNotice reports one outcome in the original topic under its own timeout

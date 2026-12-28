@@ -271,6 +271,12 @@ type conversation struct {
 	// active scope, so a second start never overwrites the first group's
 	// partial results. Absent in older state files reads as none.
 	StartGroups []StartGroup `json:"start_groups,omitempty"`
+	// ScopeGroupCards (#957) keeps each start group's one provider card
+	// slot: the confirmed message id (or the reserved sentinel before any
+	// send) and the digest of the content the card provably renders. It is
+	// the delivery-recovery fact for the per-start progress card — see
+	// sendScopeGroupCard. Absent in older state files reads as none.
+	ScopeGroupCards map[string]scopeCardSlot `json:"scope_group_cards,omitempty"`
 	// Private intake archive (#641): every message, draft version,
 	// confirmation/refusal, Issue binding and original attachment of this
 	// conversation is queued in ArchiveOutbox and confirmed into the
@@ -288,6 +294,16 @@ type conversation struct {
 	ArchiveNextSeq    int64                 `json:"archive_next_seq,omitempty"`
 	ArchiveNextMsg    int64                 `json:"archive_next_msg,omitempty"`
 	ArchiveOutbox     []archiveFact         `json:"archive_outbox,omitempty"`
+}
+
+// scopeCardSlot is one start group's provider card slot (#957). ID holds
+// the confirmed message id; the shared "-" sentinel marks a reserved or
+// unresolved first send. Version is the digest of the content the card
+// provably renders after the last confirmed send or patch, so an unchanged
+// receipt never rewrites the card.
+type scopeCardSlot struct {
+	ID      string `json:"id,omitempty"`
+	Version string `json:"version,omitempty"`
 }
 
 // deskLink is the Connector's durable item-key→issue mapping entry of one
