@@ -12,7 +12,9 @@ package connector
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -214,5 +216,65 @@ func TestSingleStartGroup958EvidenceWiredByDefaultConstructor(t *testing.T) {
 	}
 	if ev.PRHead != "h1" || ev.PRBase != "main" || ev.GroupID != g.ID || !ev.Merged {
 		t.Fatalf("evidence binding: %+v", ev)
+	}
+}
+
+// The persisted single group is itself a settle trigger: reusing an
+// issue the Desk has already closed has no later decision event, so the
+// settle dispatch must happen automatically at the reuse entry — the
+// notifier registered before the operation sees exactly one delivery
+// with no manual SettleDeliveries, and a retry of the same request (and
+// any further settle pass) never dispatches a second time.
+func TestSingleStartGroup958ReuseAutoSettlesClosedIssue(t *testing.T) {
+	desk := newMockDesk()
+	desk.addItem("demo", protocol.Item{
+		Project: "demo",
+		Issue:   protocol.Issue{ID: "d1", Title: "登录超时修复"},
+		Status:  "closed",
+	})
+	ctx := context.Background()
+	e := mustEngine(t, desk, draftScript(duplicateDraftJSON("d1")), "")
+	turn, err := e.Talk(ctx, TalkInput{Project: "demo", User: "alice", Text: "登录总是超时，需要修复"})
+	if err != nil {
+		t.Fatalf("talk: %v", err)
+	}
+	// The notifier is registered BEFORE the reuse operation.
+	rec := &recordingNotifier{}
+	e.AddDeliveryNotifier(rec)
+	iss, err := e.Reuse(ctx, "alice", turn.ConversationID, 1, "d1")
+	if err != nil || iss.ID != "d1" {
+		t.Fatalf("reuse: %v %v", iss, err)
+	}
+	g := singleGroupOf958(t, e, turn.ConversationID)
+	// No manual SettleDeliveries anywhere: the persisted group itself
+	// schedules the settle pass, which dispatches exactly once.
+	waitDelivery958(t, rec, 1)
+	if got := rec.first(); !strings.HasSuffix(got, "/"+g.ID) || !strings.HasPrefix(got, turn.ConversationID+"/") {
+		t.Fatalf("dispatch = %q, want convID/root/%s", got, g.ID)
+	}
+	// A retry of the same reuse request (whatever its acceptance
+	// outcome — the same request key never appends a twin group) and a
+	// further settle pass must not dispatch again.
+	_, _ = e.Reuse(ctx, "alice", turn.ConversationID, 1, "d1")
+	if groups := e.startGroupsOf(turn.ConversationID); len(groups) != 1 {
+		t.Fatalf("retry duplicated the group: %+v", groups)
+	}
+	_ = e.settleForIssueSync(turn.ConversationID, "d1")
+	time.Sleep(50 * time.Millisecond)
+	if n := rec.count(); n != 1 {
+		t.Fatalf("dispatch count after retry = %d, want 1", n)
+	}
+}
+
+// waitDelivery958 polls the recorder until it has seen n deliveries,
+// because the trigger runs the settle pass on its own goroutine.
+func waitDelivery958(t *testing.T, rec *recordingNotifier, n int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for rec.count() < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("dispatch count = %d, want %d", rec.count(), n)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }

@@ -616,6 +616,13 @@ func (e *Engine) createGuarded(ctx context.Context, c *conversation, q dialog.Re
 		}
 		return issue, failStatus(503, "建单", "工单已创建，绑定保存失败，请核对工单")
 	}
+	// #958: the persisted group is itself a settle trigger — the classic
+	// single-item round has no later decision event, so an already
+	// desk-closed issue must settle in this pass, not only at the next
+	// restart. The shared wake short-circuits and de-duplicates.
+	if appended {
+		e.settleOnGroupDone(c.ID)
+	}
 	return issue, nil
 }
 

@@ -1269,5 +1269,11 @@ func (e *Engine) reuseLocked(ctx context.Context, user, convID string, version i
 		}
 		return protocol.Item{}, err
 	}
+	// #958: same trigger as the create path — the reuse of an already
+	// desk-closed issue has no later decision event, so the settle pass
+	// must run now, through the shared idempotent wake.
+	if appended {
+		e.settleOnGroupDone(conv.ID)
+	}
 	return item, nil
 }

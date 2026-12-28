@@ -30,19 +30,19 @@ const singleGroupPrefix = "sgs-"
 
 func singleGroupID(key string) string { return singleGroupPrefix + key }
 
-// hasStartGroupItemLocked reports whether a durable group already owns
-// this request key. Scope items key by proposal LocalID, single items by
-// the request ID; both spaces are opaque and disjoint (scope groups use
-// random IDs), so one flat scan is exact.
+// hasStartGroupItemLocked reports whether a durable single-item group
+// already owns this request key. The identity is the deterministic group
+// ID alone ("sgs-"+key): only this package's shape ever carries that ID,
+// so a scope item whose proposal LocalID happens to equal the request
+// key can never be mistaken for the same request.
 func hasStartGroupItemLocked(c *conversation, key string) bool {
 	if key == "" {
 		return false
 	}
+	id := singleGroupID(key)
 	for _, g := range c.StartGroups {
-		for _, it := range g.Items {
-			if it.Key == key {
-				return true
-			}
+		if g.ID == id {
+			return true
 		}
 	}
 	return false
