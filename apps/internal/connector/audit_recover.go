@@ -116,6 +116,40 @@ func (h *feishuHub) reconcileAuditAttempt(rec auditAttempt) (bool, string, strin
 		// trigger rebuilds the send under the same stable uuid key, which
 		// the provider dedups to the already delivered card.
 		return false, "", "", "", "开工进度卡片消息号未确认，等待同键重建"
+	case "delivery_summary_send":
+		e.mu.Lock()
+		c := e.st.st.Convs[rec.ConvID]
+		id := ""
+		if c != nil {
+			// The attempt's stable RequestID is deliverysummary-<root>/<group>;
+			// the group id after the last '/' names the exact summary slot.
+			if i := strings.LastIndex(rec.RequestID, "/"); i >= 0 {
+				id = c.deliveryCardFor(rec.RequestID[i+1:]).ID
+			}
+		}
+		e.mu.Unlock()
+		if validFsID(id) && id != deliveryCardSentinel {
+			return true, auditSent, id, "重启核对：交付总结消息号已持久化", ""
+		}
+		// Still the reserved sentinel: the first send never confirmed. The
+		// open attempt stays pending-check; recovery rebuilds under the same
+		// stable uuid key and facts version, which the provider dedups to
+		// the already delivered summary.
+		return false, "", "", "", "交付总结消息号未确认，等待同键重建"
+	case "delivery_summary_patch":
+		e.mu.Lock()
+		c := e.st.st.Convs[rec.ConvID]
+		id := ""
+		if c != nil {
+			if i := strings.LastIndex(rec.RequestID, "/"); i >= 0 {
+				id = c.deliveryCardFor(rec.RequestID[i+1:]).ID
+			}
+		}
+		e.mu.Unlock()
+		if id == rec.Target && validFsID(id) {
+			return true, auditConfirmed, id, "重启核对：交付总结更新已确认", ""
+		}
+		return false, "", "", "", "交付总结更新结果未确认"
 	case "intake_send":
 		e.mu.Lock()
 		c := e.st.st.Convs[rec.ConvID]

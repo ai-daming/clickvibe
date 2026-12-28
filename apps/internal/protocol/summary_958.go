@@ -62,7 +62,15 @@ type DeliveryItemFact struct {
 	State     DeskItemState `json:"state"`
 	Withdrawn bool          `json:"withdrawn,omitempty"`
 	Stage     string        `json:"stage,omitempty"`
-	Terminal  bool          `json:"terminal,omitempty"`
+	// Undisclosed is a channel-side rendering fact, never a persisted
+	// settlement fact: the delivering channel sets it for one item of a
+	// SHARED destination whose issue identity was never confirmed
+	// disclosed to that destination (#958/#999). The renderer then emits
+	// a non-identifying aggregate line for the item — its title, local
+	// id and issue binding must be empty when this flag is set, and no
+	// evidence is cited for it.
+	Undisclosed bool `json:"undisclosed,omitempty"`
+	Terminal    bool `json:"terminal,omitempty"`
 	// Status, Merged and NoChanges repeat the item's final delivery result
 	// facts from the shared item record: the closing status ("closed",
 	// "cancelled", ...), whether the delivered PR actually merged into the

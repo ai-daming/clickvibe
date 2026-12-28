@@ -277,6 +277,20 @@ type conversation struct {
 	// the delivery-recovery fact for the per-start progress card — see
 	// sendScopeGroupCard. Absent in older state files reads as none.
 	ScopeGroupCards map[string]scopeCardSlot `json:"scope_group_cards,omitempty"`
+	// DeliveryCards (#958) keeps each settled start group's one delivery
+	// summary message slot: the confirmed provider message id (or the
+	// reserved sentinel before any send) and the DeliverySummary.Version the
+	// message provably carries. It is the delivery-recovery fact for the
+	// per-start summary — see sendDeliverySummary — so a restart, a replayed
+	// trigger or a lost receipt recovers the same single message and never
+	// posts a second one. Absent in older state files reads as none.
+	DeliveryCards map[string]scopeCardSlot `json:"delivery_cards,omitempty"`
+	// DeliveryWebCards (#958) keeps each settled start group's Web-side
+	// delivery summary slot: the facts version and the rendered text the
+	// Web requirement dialog displays. Separate from the provider-id slot
+	// above so the two channels' delivery facts never collide. Absent in
+	// older state files reads as none.
+	DeliveryWebCards map[string]scopeCardSlot `json:"delivery_web_cards,omitempty"`
 	// ProgFacts (#957) keeps, per actual issue, the last confirmed progress
 	// tick the connector rendered (stage phrase, decision flag, terminal
 	// flag). It is the durable projection of the existing OnProgress facts —
@@ -328,6 +342,10 @@ type conversation struct {
 type scopeCardSlot struct {
 	ID      string `json:"id,omitempty"`
 	Version string `json:"version,omitempty"`
+	// Text is the rendered delivery-summary text for the Web-side slot
+	// (#958): the exact user-facing text recorded for Version, so the Web
+	// dialog shows the same deterministic rendering recovery delivered.
+	Text string `json:"text,omitempty"`
 }
 
 // scopeProgFact is one issue's last confirmed progress tick as the group

@@ -110,6 +110,12 @@ type ConvView struct {
 	// recent 8), so adapters render per-start progress without overwriting.
 	ActiveScope *ActiveScope `json:"active_scope,omitempty"`
 	StartGroups []StartGroup `json:"start_groups,omitempty"`
+	// DeliverySummaries (#958) carries each settled start group's rendered
+	// delivery summary for the Web requirement dialog, keyed by the exact
+	// group identity and facts version. Server-rendered deterministic text:
+	// the client only displays it and never recomputes a count or a
+	// deployment fact. Absent when no group has a delivered summary.
+	DeliverySummaries []RenderedDelivery `json:"delivery_summaries,omitempty"`
 	// Round is the last intake round's live action stream, including its
 	// terminal state; nil when no round ran in this process. Runtime-only:
 	// a restart mid-round leaves nothing running, so no channel can stay
@@ -228,6 +234,10 @@ func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
 	} else {
 		desk.OnIssueMessage(e.settleOnIssueEvent)
 	}
+	// #958: the Web requirement dialog is a delivery-summary consumer from
+	// the start, exactly like the Feishu hub registers itself in
+	// newFeishuHub (eng.AddDeliveryNotifier).
+	e.registerWebDelivery()
 	e.recoverAuditOnStartup()
 	return e, nil
 }
@@ -742,6 +752,10 @@ func convView(e *Engine, c *conversation) *ConvView {
 	if n := len(c.StartGroups); n > 0 {
 		v.StartGroups = append([]StartGroup(nil), c.StartGroups[max(0, n-8):]...)
 	}
+	// #958: the Web dialog reads the settled start groups' rendered
+	// delivery summaries straight off the conversation view (existing
+	// refresh), never a new page or a second endpoint.
+	v.DeliverySummaries = e.DeliverySummariesForView(c)
 	return v
 }
 
