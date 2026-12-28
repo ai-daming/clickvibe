@@ -48,6 +48,7 @@ package fsbox
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -60,8 +61,8 @@ type Spec struct {
 	// Dir is the working directory of the command. It is writable unless
 	// ReadOnlyDir is set, in which case it is bound read-only and nothing
 	// inside it may be granted as Writable. Dir must not be the home
-	// directory: a whole-home grant would expose every private directory
-	// the isolation exists to hide.
+	// directory or one of its ancestors: such a grant would expose every
+	// private directory the isolation exists to hide.
 	Dir string
 	// ReadOnlyDir binds Dir read-only instead of read-write.
 	ReadOnlyDir bool
@@ -79,7 +80,11 @@ type Spec struct {
 	// existing directories among /usr, /bin, /sbin, /lib, /lib32, /lib64
 	// and the necessary /etc runtime entries (dynamic loader cache and
 	// configuration, name resolution, user/group tables, zone data, CA
-	// trust). Nothing outside that closed list enters automatically.
+	// trust). Nothing outside that closed list enters automatically; entries
+	// absent on the current distribution are skipped. When false, no system
+	// path enters at all — the caller must grant every runtime path it
+	// needs. /usr/local and /etc/ssl/private are masked automatically
+	// whenever their parent is bound (see internalHides).
 	SystemRuntime bool
 	// Hide masks paths with an empty tmpfs inside an otherwise exposed
 	// directory: mount aliases and submounts of a bound directory are not
@@ -87,12 +92,36 @@ type Spec struct {
 	// sensitive subtree of an exposed tool directory) invisible even
 	// though its parent is bound. Hide entries must lie strictly inside an
 	// exposed directory and never inside or equal to a Writable path.
+	// Bubblewrap binds are non-recursive: a real recursive bind alias or an
+	// unauthorized submount inside a bound parent does not enter the
+	// sandbox by itself (verified live, Issue #1017) — Hide is for masking
+	// host-visible subtrees of a bound directory, and the internal masks
+	// (/usr/local, /etc/ssl/private) are applied without any Hide entry.
 	Hide []string
 	// Tmpfs creates synthetic empty writable directories in the sandbox
 	// (for example /tmp). Each entry is a grant: write permission is not
 	// expanded beyond this list, matching the earlier box where /tmp was
 	// not writable.
 	Tmpfs []string
+	// Aliases bind a host path (a file or directory, reached without
+	// crossing a symlink) at a different sandbox path — the primitive used
+	// for trusted PATH aliases and exact resolved symlink targets: the
+	// authorized real tool tree stays at its host path while the selected
+	// alias name (for example the resolved launcher path its consumers
+	// already use) also resolves inside the sandbox, for the launch and all
+	// descendants. Host is validated like any read-only grant; Box must be
+	// an absolute non-root path that does not collide with another bind or
+	// tmpfs and is not covered by a Writable grant. Aliases are read-only;
+	// a writable grant nested inside an alias box composes like the
+	// read-only-parent case of Writable.
+	Aliases []Alias
+}
+
+// Alias pairs the authorized host path of one grant with the sandbox path
+// it must appear at. Host is bound read-only.
+type Alias struct {
+	Host string
+	Box  string
 }
 
 // layout is the validated canonical path set of one Spec.
@@ -199,8 +228,10 @@ func validate(spec Spec) (layout, error) {
 	if err != nil {
 		return layout{}, fmt.Errorf("fsbox dir: %w", err)
 	}
-	if home != "" && work == home {
-		return layout{}, fmt.Errorf("fsbox dir: refusing to expose the home directory %q", home)
+	// The work dir obeys the same rule as every other grant: it must not be
+	// the home directory or an ancestor of it.
+	if err := rejectHomeAncestor(home, work, "fsbox dir"); err != nil {
+		return layout{}, err
 	}
 	l.dir = work
 
@@ -211,20 +242,28 @@ func validate(spec Spec) (layout, error) {
 	}
 
 	for _, s := range spec.SystemRuntimeDirectories() {
-		b, err := systemBind(s)
+		b, ok, err := systemBind(s)
 		if err != nil {
 			return layout{}, err
+		}
+		if !ok {
+			continue
 		}
 		l.readOnly = append(l.readOnly, b)
 		cover(b)
 	}
-	for _, f := range systemRuntimeFiles {
-		b, err := systemBind(f)
-		if err != nil {
-			return layout{}, err
+	if spec.SystemRuntime {
+		for _, f := range systemRuntimeFiles {
+			b, ok, err := systemBind(f)
+			if err != nil {
+				return layout{}, err
+			}
+			if !ok {
+				continue // absent on this distribution: a closed superset list
+			}
+			l.readOnly = append(l.readOnly, b)
+			cover(b)
 		}
-		l.readOnly = append(l.readOnly, b)
-		cover(b)
 	}
 
 	seen := map[string]bool{}
@@ -258,6 +297,42 @@ func validate(spec Spec) (layout, error) {
 		l.readOnly = append(l.readOnly, bind{p, p})
 		cover(l.readOnly[len(l.readOnly)-1])
 	}
+	boxTaken := map[string]bool{} // sandbox paths already used by a bind
+	for _, b := range l.readOnly {
+		boxTaken[b.box] = true
+	}
+	for i, a := range spec.Aliases {
+		host, err := normalizePath(a.Host)
+		if err != nil {
+			return layout{}, fmt.Errorf("fsbox alias[%d] host: %w", i, err)
+		}
+		if err := rejectHomeAncestor(home, host, "fsbox alias host"); err != nil {
+			return layout{}, err
+		}
+		if a.Box == "" || !filepath.IsAbs(a.Box) {
+			return layout{}, fmt.Errorf("fsbox alias[%d]: box path %q is not absolute", i, a.Box)
+		}
+		box := filepath.Clean(a.Box)
+		if box == "/" {
+			return layout{}, errors.New("fsbox alias: refusing to bind at the sandbox root")
+		}
+		if boxTaken[box] {
+			return layout{}, fmt.Errorf("fsbox alias[%d]: box path %q collides with another bind", i, box)
+		}
+		// An alias covered by write authority would be shadowed by the later
+		// writable bind (worktree or grant) and must fail closed.
+		if !spec.ReadOnlyDir && containsPath(work, box) {
+			return layout{}, fmt.Errorf("fsbox alias[%d]: box path %q lies inside writable dir %q and would be overridden", i, box, work)
+		}
+		for _, w := range l.writable {
+			if containsPath(w.box, box) {
+				return layout{}, fmt.Errorf("fsbox alias[%d]: box path %q lies inside writable %q and would be overridden", i, box, w.box)
+			}
+		}
+		boxTaken[box] = true
+		l.readOnly = append(l.readOnly, bind{host, box})
+		cover(l.readOnly[len(l.readOnly)-1])
+	}
 
 	if spec.ReadOnlyDir {
 		l.readOnly = append(l.readOnly, bind{work, work})
@@ -267,30 +342,18 @@ func validate(spec Spec) (layout, error) {
 		cover(l.writable[0])
 	}
 
-	// The worktree keeps its role: a writable worktree must not swallow a
-	// read-only entry, and nothing is writable inside a read-only worktree.
-	for _, w := range spec.Writable {
-		if spec.ReadOnlyDir && containsPath(work, normalize(w)) {
-			return layout{}, fmt.Errorf("fsbox writable: %q lies inside read-only dir %q", w, work)
-		}
-	}
-	if !spec.ReadOnlyDir {
-		for _, r := range spec.ReadOnly {
-			if containsPath(work, r) {
-				return layout{}, fmt.Errorf("fsbox read-only: %q lies inside writable dir %q and would be overridden", r, work)
-			}
-		}
-	}
-
-	// Disjointness between writable and read-only grants. A read-only path
-	// inside a writable one would be silently overridden by the later bind,
-	// and the reverse direction is the documented writable-subtree case.
-	// The worktree itself is handled above.
+	// Write authority never covers a read-only bind: writable binds are
+	// applied after read-only ones, so a read-only path inside a writable
+	// one would be silently turned writable — including a writable worktree
+	// covering a system runtime entry or a read-only grant, and a writable
+	// grant inside a read-only worktree. The allowed composition is the
+	// reverse, documented direction: a writable bind nested inside a
+	// read-only parent (Spec.Writable).
 	for _, w := range l.writable {
+		if spec.ReadOnlyDir && containsPath(work, w.host) {
+			return layout{}, fmt.Errorf("fsbox writable: %q lies inside read-only dir %q", w.host, work)
+		}
 		for _, r := range l.readOnly {
-			if w.host == work || r.host == work {
-				continue
-			}
 			if containsPath(w.host, r.host) {
 				return layout{}, fmt.Errorf("fsbox read-only: %q lies inside writable %q and would be overridden", r.host, w.host)
 			}
@@ -330,6 +393,58 @@ func validate(spec Spec) (layout, error) {
 		}
 		l.hide = append(l.hide, p)
 	}
+
+	// System runtime minimization, applied after every grant is validated:
+	// a bound /usr is masked at /usr/local (host-installed tools, not
+	// distribution runtime) and a bound /etc/ssl at /etc/ssl/private (host
+	// TLS private keys). An explicit caller tmpfs or writable grant of the
+	// same path overrides the mask; the mask applies only when its parent
+	// is actually bound. See internalHides.
+	if spec.SystemRuntime {
+		for _, h := range internalHides {
+			p := filepath.Clean(h)
+			covered := false
+			for _, t := range l.tmpfs {
+				if t == p {
+					covered = true
+				}
+			}
+			for _, w := range l.writable {
+				if containsPath(w.box, p) {
+					covered = true
+				}
+			}
+			if covered || !insideExposed(exposed, p) {
+				continue
+			}
+			l.hide = append(l.hide, p)
+		}
+	}
+
+	// Mounted trees never enter through a bound parent: bubblewrap binds
+	// are recursive (rbind), so every mount point the kernel reports under
+	// a bound path is masked automatically with an empty tmpfs (recursive
+	// bind aliases, unauthorized submounts). Mounts are read once here;
+	// the mask set is part of the built argv, so a caller that mounts into
+	// a granted path after building the argv must build a fresh argv.
+	mounts, err := mountPoints()
+	if err != nil {
+		return layout{}, fmt.Errorf("fsbox mount table: %w", err)
+	}
+	tmpfsSet := map[string]bool{}
+	for _, t := range l.tmpfs {
+		tmpfsSet[t] = true
+	}
+	hiddenSet := map[string]bool{}
+	for _, h := range l.hide {
+		hiddenSet[h] = true
+	}
+	allBinds := append(append([]bind{}, l.readOnly...), l.writable...)
+	masks := mountMasks(mounts, allBinds, tmpfsSet, hiddenSet)
+	if len(masks) > maxMountMasks {
+		return layout{}, fmt.Errorf("fsbox mount table: %d mounted trees under bound paths exceed the %d-mask bound; narrow the grants", len(masks), maxMountMasks)
+	}
+	l.hide = append(l.hide, masks...)
 	return l, nil
 }
 
@@ -376,18 +491,22 @@ var systemRuntimeFiles = []string{
 // systemBind turns one system runtime entry into a bind of its real target
 // at its original sandbox path: merged-/usr symlinks such as /lib64 ->
 // /usr/lib64 are bound as real directories at the name the dynamic loader
-// expects. Entries that do not exist are skipped silently — the list is a
-// superset across distributions.
-func systemBind(p string) (bind, error) {
+// expects. Entries that do not exist (or only as a dangling symlink) are
+// skipped — the list is a closed superset across distributions; every other
+// error fails closed.
+func systemBind(p string) (bind, bool, error) {
 	real, err := filepath.EvalSymlinks(p)
 	if err != nil {
-		return bind{}, fmt.Errorf("fsbox system runtime: %w", err)
+		if errors.Is(err, fs.ErrNotExist) {
+			return bind{}, false, nil
+		}
+		return bind{}, false, fmt.Errorf("fsbox system runtime: %w", err)
 	}
 	real = filepath.Clean(real)
 	if real == "/" {
-		return bind{}, fmt.Errorf("fsbox system runtime: %q resolves to the host root", p)
+		return bind{}, false, fmt.Errorf("fsbox system runtime: %q resolves to the host root", p)
 	}
-	return bind{real, p}, nil
+	return bind{real, p}, true, nil
 }
 
 // normalizeDir validates one directory grant: absolute, existing, a real
@@ -439,9 +558,6 @@ func normalizePath(p string) (string, error) {
 	}
 	return real, nil
 }
-
-// normalize cleans an already existence-checked path for prefix comparison.
-func normalize(p string) string { return filepath.Clean(p) }
 
 func homeDir() string {
 	h, err := os.UserHomeDir()
