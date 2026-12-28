@@ -137,13 +137,18 @@ func TestMemberEnvPerMemberWritable(t *testing.T) {
 	}
 }
 
-func TestMemberEnvSharedToolCacheAndInheritedSkip(t *testing.T) {
+// Ambient host cache variables present but not forwarded to the managed
+// child: every managed entry must still be emitted explicitly so the child
+// uses the managed directory instead of tool defaults derived from its
+// managed home (#1015). The host paths themselves are never adopted.
+func TestMemberEnvSharedToolCacheAndAmbientHostCache(t *testing.T) {
 	t.Setenv("GOCACHE", "")
 	for _, spec := range gocache.ToolCacheSpecs {
 		t.Setenv(spec.Env, "")
 	}
 	t.Setenv("MAVEN_OPTS", "")
-	// Protect user-owned GOMODCACHE and PLAYWRIGHT_BROWSERS_PATH.
+	// Host-owned GOMODCACHE and PLAYWRIGHT_BROWSERS_PATH stay untouched:
+	// the managed child env points elsewhere and never adopts them.
 	userGoMod := filepath.Join(t.TempDir(), "user-gomod")
 	userPW := filepath.Join(t.TempDir(), "user-pw")
 	t.Setenv("GOMODCACHE", userGoMod)
@@ -163,14 +168,15 @@ func TestMemberEnvSharedToolCacheAndInheritedSkip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Inherited vars must NOT be emitted/overwritten or added to writableDirs.
+	// Ambient entries present on the host must not leak into the managed
+	// child env, and must never be granted writable in the sandbox.
 	for _, k := range []string{"GOMODCACHE", "PLAYWRIGHT_BROWSERS_PATH"} {
-		if v := envValue(env1, k); v != "" {
-			t.Fatalf("inherited %s must not be overwritten, got %q", k, v)
+		if v := envValue(env1, k); v == userGoMod || v == userPW || !strings.HasPrefix(v, toolsRoot+string(filepath.Separator)) {
+			t.Fatalf("%s must resolve to the managed cache %s, got %q", k, toolsRoot, v)
 		}
 	}
-	// Non-inherited regenerable downloads share the managed sibling tools root across members.
-	for _, k := range []string{"npm_config_cache", "PIP_CACHE_DIR", "npm_config_cache_dir", "PNPM_CONFIG_CACHE_DIR", "YARN_GLOBAL_FOLDER"} {
+	// Every regenerable download shares the managed sibling tools root across members.
+	for _, k := range []string{"GOMODCACHE", "PLAYWRIGHT_BROWSERS_PATH", "npm_config_cache", "PIP_CACHE_DIR", "npm_config_cache_dir", "PNPM_CONFIG_CACHE_DIR", "YARN_GLOBAL_FOLDER"} {
 		v1, v2 := envValue(env1, k), envValue(env2, k)
 		if v1 == "" || v1 != v2 || !strings.HasPrefix(v1, toolsRoot+string(filepath.Separator)) {
 			t.Fatalf("%s not shared under %s: v1=%q v2=%q", k, toolsRoot, v1, v2)
@@ -200,8 +206,6 @@ func TestMemberEnvSharedToolCacheAndInheritedSkip(t *testing.T) {
 			}
 		}
 	}
-	// writableDirs includes the shared tool cache dirs (deduplicated) and Maven repo,
-	// and never includes the inherited user paths.
 	w := writableDirs(env1)
 	for _, want := range []string{
 		filepath.Join(toolsRoot, "npm"),
@@ -215,7 +219,7 @@ func TestMemberEnvSharedToolCacheAndInheritedSkip(t *testing.T) {
 	}
 	for _, forbidden := range []string{userGoMod, userPW} {
 		if slices.Contains(w, forbidden) {
-			t.Fatalf("writableDirs must not grant inherited path %s", forbidden)
+			t.Fatalf("writableDirs must not grant the ambient host path %s", forbidden)
 		}
 	}
 	// Ensure pnpm-cache is deduplicated.
@@ -228,23 +232,30 @@ func TestMemberEnvSharedToolCacheAndInheritedSkip(t *testing.T) {
 	if count != 1 {
 		t.Fatalf("pnpm-cache appeared %d times in writableDirs, want 1", count)
 	}
-	// Inherited MAVEN_OPTS without -Dmaven.repo.local= keeps its flags and redirects repo (#805).
+	// Ambient MAVEN_OPTS is never reintroduced into the managed child env:
+	// arbitrary JVM options such as -Duser.home would direct builds to host
+	// configuration; the managed repo redirect is always explicit (#1015).
 	t.Setenv("MAVEN_OPTS", "-Duser.home=/opt/maven-user")
 	envMaven, err := tt.memberEnv(&member{id: "worker-2"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := envValue(envMaven, "MAVEN_OPTS"); got != "-Duser.home=/opt/maven-user -Dmaven.repo.local="+filepath.Join(toolsRoot, gocache.MavenRepoSubdir) {
-		t.Fatalf("MAVEN_OPTS lost ambient flags or repo redirect: %q", got)
+	if got := envValue(envMaven, "MAVEN_OPTS"); got != "-Dmaven.repo.local="+filepath.Join(toolsRoot, gocache.MavenRepoSubdir) {
+		t.Fatalf("MAVEN_OPTS must be purely managed, got %q", got)
 	}
-	// Inherited MAVEN_OPTS with -Dmaven.repo.local= is user property and left untouched.
+	// An ambient -Dmaven.repo.local= is overridden by the managed repo too:
+	// the child never receives it, so leaving it in place would strand
+	// Maven on tool defaults instead of a managed directory.
 	t.Setenv("MAVEN_OPTS", "-Dmaven.repo.local=/custom/m2-repo")
 	envMavenUser, err := tt.memberEnv(&member{id: "worker-3"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := envValue(envMavenUser, "MAVEN_OPTS"); got != "" {
-		t.Fatalf("inherited -Dmaven.repo.local must not be overwritten, got %q", got)
+	if got := envValue(envMavenUser, "MAVEN_OPTS"); got != "-Dmaven.repo.local="+filepath.Join(toolsRoot, gocache.MavenRepoSubdir) {
+		t.Fatalf("MAVEN_OPTS must override the ambient repo, got %q", got)
+	}
+	if w := writableDirs(envMavenUser); slices.Contains(w, "/custom/m2-repo") {
+		t.Fatal("writableDirs must not grant the ambient repo path /custom/m2-repo")
 	}
 	t.Setenv("MAVEN_OPTS", "")
 

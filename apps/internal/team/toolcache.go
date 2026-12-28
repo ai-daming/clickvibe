@@ -13,14 +13,24 @@ import (
 
 // toolCacheEnv resolves the tool cache environment additions for one member
 // (Go modules, npm, pip, Playwright browsers, pnpm, Yarn, Gradle, Maven).
-// Any variable already set in the host environment is skipped untouched so
-// user-owned caches are never overwritten, adopted, or cleaned up. When the
-// run carries a managed cache path from the Runner and the sibling shared
-// tool cache passes validation, ownership and lease checks, every
-// non-inherited variable points at that shared root. Any failure — bad path,
-// overlap with repo or team dir, foreign/unmarked directory, symlink, lease
-// contention or unwritable subdir — records one bounded redacted note per
-// team and falls back safely to task-private paths under tmp.
+// Every managed entry is emitted explicitly: the managed-process base
+// environment (procBaseEnv) never forwards ambient cache variables, so
+// skipping a variable because the host happens to set it would leave the
+// child with tool defaults derived from its managed home — an unshared,
+// unintended location — instead of a managed directory (#1015). A host-set
+// cache variable stays untouched in its own right: the managed paths are
+// separate directories, so the host cache is never adopted, written, or
+// cleaned up. The managed MAVEN_OPTS never carries the ambient value over:
+// arbitrary JVM options such as -Duser.home would direct builds to host
+// configuration; the managed home and MAVEN_USER_HOME cover that role.
+// When the run carries a managed cache path from the Runner and the sibling
+// shared tool cache passes validation, ownership and lease checks, every
+// regenerable-download variable points at that shared root. Any failure —
+// bad path, overlap with repo or team dir, foreign/unmarked directory,
+// symlink, lease contention or unwritable subdir — records one bounded
+// redacted note per team and falls back safely to task-private paths under
+// tmp. GOCACHE keeps its existing explicit authorization rule in
+// buildCache and is not handled here.
 func (t *team) toolCacheEnv(tmp string) []string {
 	root := t.resolveSharedToolCache()
 	fallback := root == ""
@@ -38,9 +48,6 @@ func (t *team) toolCacheEnv(tmp string) []string {
 	// one member's writes can never change another member's execution or
 	// review result (#1015). Only regenerable downloads are shared.
 	for _, spec := range gocache.SharedToolCacheSpecs() {
-		if os.Getenv(spec.Env) != "" {
-			continue // inherited user cache: leave untouched
-		}
 		target := filepath.Join(root, spec.Subdir)
 		if !fallback && !created[spec.Subdir] {
 			if err := ensureToolSubdir(root, spec.Subdir); err != nil {
@@ -54,45 +61,31 @@ func (t *team) toolCacheEnv(tmp string) []string {
 	// Identity-scoped tool homes always stay under the member's private
 	// temporary directory, shared root or not.
 	for _, spec := range gocache.ToolCacheSpecs {
-		if spec.Shared || os.Getenv(spec.Env) != "" {
+		if spec.Shared {
 			continue
 		}
 		env = append(env, spec.Env+"="+filepath.Join(tmp, spec.Subdir))
 	}
-	if base := os.Getenv("MAVEN_OPTS"); mavenRepoFromOpts(base) == "" {
-		repoDir := filepath.Join(root, gocache.MavenRepoSubdir)
-		if !fallback {
-			if err := ensureToolSubdir(root, gocache.MavenRepoSubdir); err != nil {
-				t.failToolCache(root, err)
-				return privateToolCacheEnv(tmp)
-			}
+	repoDir := filepath.Join(root, gocache.MavenRepoSubdir)
+	if !fallback {
+		if err := ensureToolSubdir(root, gocache.MavenRepoSubdir); err != nil {
+			t.failToolCache(root, err)
+			return privateToolCacheEnv(tmp)
 		}
-		maven := "-Dmaven.repo.local=" + repoDir
-		if base != "" {
-			maven = base + " " + maven
-		}
-		env = append(env, "MAVEN_OPTS="+maven)
 	}
+	env = append(env, "MAVEN_OPTS=-Dmaven.repo.local="+repoDir)
 	return env
 }
 
 // privateToolCacheEnv builds task-private cache variables under tmp for
-// all non-inherited tool cache entries.
+// every managed tool cache entry; like toolCacheEnv it never carries the
+// ambient MAVEN_OPTS value over (#1015).
 func privateToolCacheEnv(tmp string) []string {
 	var env []string
 	for _, spec := range gocache.ToolCacheSpecs {
-		if os.Getenv(spec.Env) != "" {
-			continue
-		}
 		env = append(env, spec.Env+"="+filepath.Join(tmp, spec.Subdir))
 	}
-	if base := os.Getenv("MAVEN_OPTS"); mavenRepoFromOpts(base) == "" {
-		maven := "-Dmaven.repo.local=" + filepath.Join(tmp, gocache.MavenRepoSubdir)
-		if base != "" {
-			maven = base + " " + maven
-		}
-		env = append(env, "MAVEN_OPTS="+maven)
-	}
+	env = append(env, "MAVEN_OPTS=-Dmaven.repo.local="+filepath.Join(tmp, gocache.MavenRepoSubdir))
 	return env
 }
 

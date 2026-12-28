@@ -18,7 +18,10 @@ import (
 // (Go modules, npm, pip, Playwright browsers, pnpm, Yarn, Gradle and
 // Maven) share the Runner's managed sibling tool cache when configured and
 // healthy, fall back to task-private paths under TMPDIR on failure, and
-// leave explicitly inherited host cache variables untouched.
+// always resolve explicitly to a managed directory: ambient host cache
+// variables never reach a managed child (procBaseEnv), so none is adopted
+// or carried over — the host cache stays untouched in its own right, and
+// GOCACHE keeps its explicit authorization rule in buildCache (#1015).
 func (t *team) memberEnv(m *member) ([]string, error) {
 	tmp := filepath.Join(t.dir, "tmp", m.id)
 	art := filepath.Join(t.dir, "artifacts", m.id)
