@@ -49,12 +49,16 @@ const (
 
 // topicTargetLocked returns the original Feishu conversation bound to the
 // issue in this hub's scope: same project, non-reused original binding with
-// a topic root, the hub's socket chat when set, and an allowed sender. When
-// several qualify, the conversation already hosting this issue's progress
-// card wins so an issue keeps exactly one status card — the slot is per
-// issue, so another issue's card never blocks or claims this one's. The caller holds eng.mu.
+// a topic root, the hub's socket chat when set, and an allowed sender. The
+// choice is deterministic (Go map iteration is not): an issue keeps exactly
+// one status card, so the conversation already hosting this issue's progress
+// card wins — the slot is per issue, so another issue's card never blocks or
+// claims this one's. Without a card, the original (non-reused, non-auto)
+// Feishu binding of the issue is authoritative, matching the persisted
+// notice routing; a continuation (reused) binding of the same issue is the
+// last fallback. The caller holds eng.mu.
 func (h *feishuHub) topicTargetLocked(project, issue string) *conversation {
-	var plain *conversation
+	var card, orig, plain *conversation
 	for _, conv := range h.eng.st.st.Convs {
 		if conv.Kind != "feishu" || conv.Root == "" || conv.Project != project || !h.eng.fsBotMatch(conv) ||
 			!conv.hasIssue(issue) {
@@ -71,12 +75,20 @@ func (h *feishuHub) topicTargetLocked(project, issue string) *conversation {
 				continue
 			}
 		}
-		if conv.progressCardIDFor(issue) != "" {
-			return conv
-		}
-		if plain == nil {
+		switch {
+		case conv.progressCardIDFor(issue) != "" && card == nil:
+			card = conv
+		case !conv.Reused && !conv.Auto && orig == nil:
+			orig = conv
+		case plain == nil:
 			plain = conv
 		}
+	}
+	if card != nil {
+		return card
+	}
+	if orig != nil {
+		return orig
 	}
 	return plain
 }
