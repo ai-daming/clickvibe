@@ -284,14 +284,40 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, err.Error())
 	}
 	fresh.CreatedAt = fresh.CreatedAt.UTC()
+	// The dispatch gate (#1022): the re-verification will run the checks on
+	// the synthesized tree — the carried candidate merged onto the current
+	// target — so its proved hard platform facts match the request's
+	// declaration here, after the queue head, receipts, reviews, policy and
+	// PR truth all stood. A refused dispatch parks the head exactly where
+	// it was: no lease, no lane move, and the diagnostic lands on the
+	// original issue for page review. The next request re-derives
+	// everything, so a new machine or a moved target re-matches without any
+	// stored state.
 	job := p.Job{
-		Claim:   token(),
-		Project: pr, Issue: fresh, Branch: slot.Branch, Base: base, Head: tip,
+		Claim: token(), Project: pr, Issue: fresh, Branch: slot.Branch, Base: base, Head: tip,
 		Digest: slot.Digest, PriorPR: old,
 		Queue: &p.QueueVerify{Review: slot.Review, Base: base, CandidateBase: slot.Base},
 		Board: s.board,
 	}
+	// A real interruption of a dispatched verify job is settled before the
+	// platform gate has any say: the expired lease's run folds into the
+	// same transition, the interruption is charged exactly once, and a
+	// lease that meanwhile got renewed or released stays untouched — the
+	// dispatched job may still be running, like a reclaim would judge.
+	// No revival can slip between this live check and the dispatch below:
+	// a genuine tick that would bring an expired lease back takes the same
+	// keyed issue lock this turn already holds, and a lease that is still
+	// live renews without that lock but returned above — the bounded
+	// synthesis and fact reads below stay inside the same authoritative
+	// window without widening the race.
 	if slot.Stage == laneVerify {
+		s.leases.Lock()
+		l := s.active[expiredKey]
+		live := l != nil && !l.Released && s.now().Before(l.Until)
+		s.leases.Unlock()
+		if live {
+			return p.Job{}, nil
+		}
 		s.applyLeaseRunToDecision(&d, expiredKey, s.now())
 		paused, err := s.queueCharge(ctx, pr, fresh, &d, "重验任务在 Runner 上中断，未能给出结果。", "")
 		if err != nil || paused {
@@ -301,6 +327,29 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 			return p.Job{}, err
 		}
 	}
+	plat, declared := claimPlatformOf(ctx)
+	if reason := platformDispatchBlock(s.claimEnvironment(ctx, pr, head.id, base, tip, true), plat, declared); reason != "" {
+		if slot.Stage == laneVerify {
+			// The interrupted round was already charged above; persist that
+			// transition exactly once, in place, before the platform block
+			// parks the head: the slot releases its dead claim back to the
+			// waiting lane and the expired lease is dropped with it. The
+			// block itself counts no failure and moves nothing.
+			d.Lane.Stage, d.Lane.Claim = laneWait, ""
+			d.Hold = "queue"
+			d.clearResult()
+			d.Detail = "已进入合并队列：" + d.Lane.Note
+			if err := d.save(ctx, pr, head.id); err != nil {
+				return p.Job{}, err
+			}
+			if err := s.dropLease(expiredKey); err != nil {
+				return p.Job{}, err
+			}
+		}
+		s.setWait(pr.Name, head.id, reason)
+		return p.Job{}, nil
+	}
+	s.clearWait(pr.Name, head.id)
 	previous := *slot
 	d.Lane.Stage, d.Lane.Claim = laneVerify, job.Claim
 	d.Lane.PriorPR, d.Lane.Dispatched = old, true

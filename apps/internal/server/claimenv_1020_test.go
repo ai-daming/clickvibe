@@ -175,8 +175,8 @@ func TestClaimEnvironmentFailOpen(t *testing.T) {
 	ctx := t.Context()
 
 	// No configured checks: nothing is read at all, even a broken base.
-	s.claimEnvironment(ctx, p.Project{Name: pr.Name, Checks: nil}, "i", "not-a-sha")
-	s.claimEnvironment(ctx, p.Project{Name: pr.Name, Checks: [][]string{{"go", "test"}}}, "i", "not-a-sha")
+	s.claimEnvironment(ctx, p.Project{Name: pr.Name, Checks: nil}, "i", "not-a-sha", "not-a-sha", false)
+	s.claimEnvironment(ctx, p.Project{Name: pr.Name, Checks: [][]string{{"go", "test"}}}, "i", "not-a-sha", "not-a-sha", false)
 
 	// A real snapshot with declared files resolves without blocking; the
 	// caller only logs. Missing declared files stay unknown in the render,
@@ -186,7 +186,7 @@ func TestClaimEnvironmentFailOpen(t *testing.T) {
 	s.claimEnvironment(ctx, p.Project{
 		Name:   pr.Name,
 		Checks: [][]string{{"npm", "ci"}},
-	}, "1020", base)
+	}, "1020", base, "", false)
 
 	// An already-exhausted advisory budget (here an expired parent context,
 	// the same deadline mechanism the claim pass applies) skips recognition
@@ -196,7 +196,7 @@ func TestClaimEnvironmentFailOpen(t *testing.T) {
 	s.claimEnvironment(expired, p.Project{
 		Name:   pr.Name,
 		Checks: [][]string{{"npm", "ci"}},
-	}, "1020", base)
+	}, "1020", base, "", false)
 }
 
 // The real claim path keeps claiming with recognition wired in: a project
