@@ -1097,6 +1097,22 @@ type Item struct {
 	// The configured destination for delivery notices. PR.Base is a commit.
 	TargetBranch string `json:"-"`
 }
+
+// ItemRuntime is the runtime statistics projection of one listed item
+// (#1005): the same first-start, missing-start and usage facts the full
+// Items list wires, keyed by project and issue number alone. It exists so
+// the /api/items/runtime endpoint can serve the statistics independently
+// of the status list — a statistics read that blocks or fails can then
+// never hold back the statuses the todo view needs.
+type ItemRuntime struct {
+	Project string `json:"project"`
+	IssueID string `json:"issue_id"`
+	// Same semantics as the corresponding Item fields.
+	FirstStart   *FirstStart   `json:"first_start,omitempty"`
+	StartMissing string        `json:"start_missing,omitempty"`
+	Usage        *UsageSummary `json:"usage,omitempty"`
+}
+
 type Action struct {
 	ExpectedStatus string `json:"expected_status,omitempty"`
 	// ExpectedWaitID binds the action to the waiting instance the caller saw.

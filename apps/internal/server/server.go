@@ -882,6 +882,37 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 	return items, nil
 }
 
+// ItemRuntime serves the runtime statistics projection alone (#1005): the
+// same archive-scoped read and wiring Items performs, projected to the
+// project+issue keys and the first-start / missing-start / usage facts
+// only, so the /api/items/runtime endpoint can fill a status list the
+// lightweight ItemStatuses already served. Unknown projects error exactly
+// like Items; the scope, project isolation and archive gap reporting of
+// the shared wiring are untouched.
+func (s *Server) ItemRuntime(ctx context.Context, name string) ([]p.ItemRuntime, error) {
+	if name != "" && s.hosts[name] == nil {
+		return nil, errors.New("unknown project")
+	}
+	items, rows, err := s.itemStatusRows(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.wireItemRuntime(ctx, items, rows); err != nil {
+		return nil, err
+	}
+	out := make([]p.ItemRuntime, len(items))
+	for j := range items {
+		out[j] = p.ItemRuntime{
+			Project:      items[j].Project,
+			IssueID:      items[j].Issue.ID,
+			FirstStart:   items[j].FirstStart,
+			StartMissing: items[j].StartMissing,
+			Usage:        items[j].Usage,
+		}
+	}
+	return out, nil
+}
+
 // requestReceipt is the persisted create state for one project+request ID.
 // Digest is set before the remote create mutates anything, so every later
 // replay — with or without a completed issue — is digest-checked against
