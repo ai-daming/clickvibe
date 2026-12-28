@@ -118,12 +118,14 @@ describe('#839 todo classification model', () => {
     expect(todoKinds(multi)).toEqual(['ask', 'approval', 'proposal'])
     expect(isTodoPending(multi)).toBe(true)
 
+    // A wait alone never creates a manual item, even with a stale question
+    // id or approval marker. An independent proposal alongside a wait is
+    // covered by #1006/F2 in todo1006.test.tsx.
     const autoWait = makeItem({
       status: 'blocked',
       wait_kind: 'checks',
       question_id: 'q-ci',
       approval: { reason: '旧标记' },
-      proposal: proposalOf(),
     })
     const queued = makeItem({ status: 'queue', approval: { reason: '排队' }, proposal: proposalOf() })
     const closed = makeItem({ status: 'closed', question_id: 'q-old', proposal: proposalOf() })
@@ -310,7 +312,6 @@ describe('#839 待我处理 page and sidebar', () => {
       wait_kind: 'checks',
       detail: '等待托管检查',
       question_id: 'q-ci',
-      proposal: proposalOf(),
     })
     const queued = makeItem({
       project: 'demo',

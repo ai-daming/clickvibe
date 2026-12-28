@@ -17,7 +17,11 @@ describe('turnOf', () => {
     expect(turnOf(c, makeItem({ status: 'needs_input' })).label).toBe('待人工确认')
     expect(turnOf(c, makeItem({ status: 'needs_input', result: { kind: 'needs_input', question: '继续吗？', wait_id: 'a' } })).label).toBe('等待你答复')
     expect(turnOf(c, makeItem({ status: 'needs_input', result: { kind: 'failed', detail: '超时' } })).label).toBe('执行失败')
-    expect(turnOf(c, makeItem({ status: 'needs_input', result: { kind: 'no_changes', detail: '已满足' } })).label).toBe('无需改动')
+    // #1006/F1: the conversation phase uses the shared classification — a
+    // no_changes handback is a human decision to confirm, matching the
+    // detail's 待人工确认 instead of the old local 无需改动 wording.
+    expect(turnOf(c, makeItem({ status: 'needs_input', result: { kind: 'no_changes', detail: '已满足' } })).label).toBe('待人工确认')
+    expect(turnOf(c, makeItem({ status: 'needs_input', question_id: 'hold-1' })).label).toBe('待人工确认')
     expect(turnOf(c, makeItem({ status: 'approval' })).label).toBe('待批准交付')
     expect(turnOf(c, makeItem({ status: 'closed' })).label).toBe('已交付')
     expect(turnOf(c, makeItem({ status: 'paused' })).label).toBe('已暂停')

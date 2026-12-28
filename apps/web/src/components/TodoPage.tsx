@@ -20,9 +20,11 @@ type Tab = 'all' | TodoKind
 
 const tabs: { id: Tab; label: string }[] = [
   { id: 'all', label: '全部' },
+  { id: 'failed', label: todoTabLabel.failed },
   { id: 'ask', label: todoTabLabel.ask },
   { id: 'approval', label: todoTabLabel.approval },
   { id: 'proposal', label: todoTabLabel.proposal },
+  { id: 'confirm', label: todoTabLabel.confirm },
 ]
 
 interface Props {
@@ -39,9 +41,11 @@ export default function TodoPage({ items, error, stale, loading, openIssue }: Pr
   const entries = todoEntries(items)
   const counts: Record<Tab, number> = {
     all: entries.length,
+    failed: entries.filter((entry) => entry.kinds.includes('failed')).length,
     ask: entries.filter((entry) => entry.kinds.includes('ask')).length,
     approval: entries.filter((entry) => entry.kinds.includes('approval')).length,
     proposal: entries.filter((entry) => entry.kinds.includes('proposal')).length,
+    confirm: entries.filter((entry) => entry.kinds.includes('confirm')).length,
   }
   const rows = tab === 'all' ? entries : entries.filter((entry) => entry.kinds.includes(tab))
   // Before the first successful read the count is unknown, not zero; a
