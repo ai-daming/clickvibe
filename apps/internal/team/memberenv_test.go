@@ -30,6 +30,12 @@ func isAllowedMemberEnvKey(k string) bool {
 	if k == "TMPDIR" || k == "CV_ARTIFACT_DIR" || k == "GOCACHE" || k == "MAVEN_OPTS" {
 		return true
 	}
+	// Managed identity home entries prepared by procenv.Prepare (#1015).
+	switch k {
+	case "HOME", "USERPROFILE", "TEMP", "TMP",
+		"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME":
+		return true
+	}
 	return isToolCacheEnvKey(k)
 }
 
@@ -109,13 +115,15 @@ func TestMemberEnvPerMemberWritable(t *testing.T) {
 			if got := envValue(env, "MAVEN_OPTS"); got != "-Dmaven.repo.local="+filepath.Join(tmp, gocache.MavenRepoSubdir) {
 				t.Fatalf("%s: MAVEN_OPTS = %q", id, got)
 			}
-			// writableDirs skips fallback tool caches already inside TMPDIR.
-			if w := writableDirs(env); !slices.Equal(w, []string{tmp, art, cache}) {
-				t.Fatalf("%s: writableDirs = %v, want only TMPDIR/ART/GOCACHE", id, w)
+			// writableDirs skips fallback tool caches already inside TMPDIR;
+			// the managed identity home joins the task-private writable set.
+			home := filepath.Join(tt.dir, "home", id)
+			if w := writableDirs(env); !slices.Equal(w, []string{home, tmp, art, cache}) {
+				t.Fatalf("%s: writableDirs = %v, want only HOME/TMPDIR/ART/GOCACHE", id, w)
 			}
 			for _, kv := range env {
 				k, _, _ := strings.Cut(kv, "=")
-				if !isAllowedMemberEnvKey(k) || !slices.Contains(toolCacheKeys, k) && k != "TMPDIR" && k != "CV_ARTIFACT_DIR" && k != "GOCACHE" {
+				if !isAllowedMemberEnvKey(k) || !slices.Contains(toolCacheKeys, k) && k != "TMPDIR" && k != "CV_ARTIFACT_DIR" && k != "GOCACHE" && k != "HOME" && k != "USERPROFILE" && k != "TEMP" && k != "TMP" && !strings.HasPrefix(k, "XDG_") {
 					t.Fatalf("%s: unexpected env entry %q", id, kv)
 				}
 			}
@@ -161,14 +169,35 @@ func TestMemberEnvSharedToolCacheAndInheritedSkip(t *testing.T) {
 			t.Fatalf("inherited %s must not be overwritten, got %q", k, v)
 		}
 	}
-	// Non-inherited tool caches share the managed sibling tools root across members.
-	for _, k := range []string{"npm_config_cache", "PIP_CACHE_DIR", "npm_config_cache_dir", "PNPM_CONFIG_CACHE_DIR", "YARN_GLOBAL_FOLDER", "GRADLE_USER_HOME", "MAVEN_USER_HOME"} {
+	// Non-inherited regenerable downloads share the managed sibling tools root across members.
+	for _, k := range []string{"npm_config_cache", "PIP_CACHE_DIR", "npm_config_cache_dir", "PNPM_CONFIG_CACHE_DIR", "YARN_GLOBAL_FOLDER"} {
 		v1, v2 := envValue(env1, k), envValue(env2, k)
 		if v1 == "" || v1 != v2 || !strings.HasPrefix(v1, toolsRoot+string(filepath.Separator)) {
 			t.Fatalf("%s not shared under %s: v1=%q v2=%q", k, toolsRoot, v1, v2)
 		}
 		if _, err := os.Stat(v1); err != nil {
 			t.Fatalf("%s dir missing: %v", k, err)
+		}
+	}
+	// Identity-scoped tool homes (Gradle, Maven user homes) never share:
+	// each member resolves its own task-private path under its TMPDIR, so
+	// one member's init scripts, tool config or credentials can never
+	// change another member's execution (#1015).
+	tmp1 := envValue(env1, "TMPDIR")
+	tmp2 := envValue(env2, "TMPDIR")
+	for _, k := range []string{"GRADLE_USER_HOME", "MAVEN_USER_HOME"} {
+		v1, v2 := envValue(env1, k), envValue(env2, k)
+		if v1 == "" || v2 == "" || v1 == v2 {
+			t.Fatalf("%s must stay identity-scoped: v1=%q v2=%q", k, v1, v2)
+		}
+		for i, v := range [][]string{{v1, tmp1}, {v2, tmp2}} {
+			v, tmp := v[0], v[1]
+			if !strings.HasPrefix(v, tmp+string(filepath.Separator)) {
+				t.Fatalf("%s member %d path %q not under its TMPDIR %q", k, i+1, v, tmp)
+			}
+			if strings.HasPrefix(v, toolsRoot+string(filepath.Separator)) {
+				t.Fatalf("%s member %d path %q leaked into the shared root", k, i+1, v)
+			}
 		}
 	}
 	// writableDirs includes the shared tool cache dirs (deduplicated) and Maven repo,
@@ -374,7 +403,7 @@ func TestMemberEnvFailureDiagnosis(t *testing.T) {
 	if !strings.Contains(err.Error(), "member worker-7") {
 		t.Fatalf("error missing member id: %v", err)
 	}
-	if !strings.Contains(err.Error(), filepath.Join(blocker, "tmp", "worker-7")) {
+	if !strings.Contains(err.Error(), filepath.Join(blocker, "home", "worker-7")) {
 		t.Fatalf("error missing failing path: %v", err)
 	}
 	t.Setenv("GOCACHE", filepath.Join(blocker, "token=abcd12345\nhello"))

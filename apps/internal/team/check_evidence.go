@@ -556,7 +556,7 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 		startFailure(err)
 		return "", err
 	}
-	cmd, waitStarted, err := build(ctx, argv, wt, writableDirs(env), append(checkBaseEnv(), env...), false)
+	cmd, waitStarted, err := build(ctx, argv, wt, writableDirs(env), append(procBaseEnv(), env...), false)
 	if err != nil {
 		startFailure(err)
 		return "", err

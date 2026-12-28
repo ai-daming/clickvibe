@@ -64,9 +64,10 @@ func TestCheckEvidenceFormalEntryIsolatesCredentialsAndRedactsArchive(t *testing
 		t.Setenv(kv[0], kv[1])
 	}
 	t.Setenv("CHECK_SUPPORTED_FLAG", "keep-me-visible")
-	// Ordinary Git build configuration is provably supported by the checks
-	// and must survive the credential filter; only credential-bearing GIT_
-	// entries are removed.
+	// Under the #1015 allowlisted base environment the check no longer
+	// inherits arbitrary host configuration: ordinary Git build entries and
+	// ad-hoc flags stay out with the credential entries, and git keeps its
+	// authorized configuration only through the trusted-command boundary.
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("GIT_TERMINAL_PROMPT", "0")
 	t.Setenv("GIT_CONFIG_COUNT", "2")
@@ -139,15 +140,22 @@ printf 'TAIL-MARKER\n'`
 		t.Errorf("credential Git environment leaked: %q", envBlock)
 	}
 	for _, want := range []string{
-		"CHECK_SUPPORTED_FLAG=keep-me-visible",
-		"GIT_CONFIG_NOSYSTEM=1",
-		"GIT_TERMINAL_PROMPT=0",
 		"TMPDIR=" + tm.dir + "/tmp/@checks",
 		"CV_ARTIFACT_DIR=" + tm.dir + "/artifacts/@checks",
 		"GOCACHE=" + os.Getenv("GOCACHE"),
+		"PATH=",
 	} {
 		if !strings.Contains(envBlock, want) {
 			t.Errorf("supported check environment missing %q in %q", want, envBlock)
+		}
+	}
+	for _, gone := range []string{
+		"CHECK_SUPPORTED_FLAG=keep-me-visible",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_TERMINAL_PROMPT=0",
+	} {
+		if strings.Contains(envBlock, gone) {
+			t.Errorf("check subprocess inherited unlisted host entry %s: %q", gone, envBlock)
 		}
 	}
 
