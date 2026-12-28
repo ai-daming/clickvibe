@@ -268,14 +268,35 @@ func (e *Engine) SettleDeliveries(ctx context.Context, convID string) []string {
 				if ev, ok := evidence[issue]; ok {
 					f := rec.Facts[issue]
 					// Bind the payload to this group's exact version, project,
-					// issue identity and the confirmed candidate anchors — the
-					// full "组版本 + 工单 + 候选" tuple a later audit or
-					// follow-up verifies against.
+					// issue identity and the confirmed desk status — the
+					// "组版本 + 工单 + 候选" tuple a later audit or follow-up
+					// verifies against. The candidate anchors stay evidence-owned:
+					// the payload is accepted only when its PR head/base match
+					// the confirmed candidate (expected head/base), otherwise
+					// the mismatch stays an explicit gap, never a rewritten
+					// anchor.
+					if f.Head != "" && ev.PRHead != "" && ev.PRHead != f.Head ||
+						f.PRBase != "" && ev.PRBase != "" && ev.PRBase != f.PRBase {
+						continue
+					}
 					ev.Version = summaryVersionLocked(g.ID, g.UpdatedAt)
 					ev.GroupID = g.ID
 					ev.Project = c.Project
-					ev.Status, ev.Merged = f.Status, f.Merged
-					ev.PRHead, ev.PRBase, ev.PRURL, ev.At = f.Head, f.PRBase, f.PRURL, f.At
+					ev.Status = f.Status
+					ev.At = f.At.UTC().Format(time.RFC3339)
+					// The desk-confirmed merge fact and candidate anchors fill
+					// only what the projection did not confirm itself; a value
+					// the Server recorded is never overwritten.
+					ev.Merged = ev.Merged || f.Merged
+					if ev.PRHead == "" {
+						ev.PRHead = f.Head
+					}
+					if ev.PRBase == "" {
+						ev.PRBase = f.PRBase
+					}
+					if ev.PRURL == "" {
+						ev.PRURL = f.PRURL
+					}
 					f.Evidence = &ev
 					rec.Facts[issue] = f
 				}

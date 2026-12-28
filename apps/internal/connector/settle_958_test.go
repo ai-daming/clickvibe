@@ -438,17 +438,22 @@ type stubEvidence struct {
 	evs map[string]protocol.DeliveryItemEvidence
 }
 
-func (s *stubEvidence) DeliveryItemEvidence(_ context.Context, _, issue string) (protocol.DeliveryItemEvidence, bool) {
-	ev, ok := s.evs[issue]
-	return ev, ok
+func (s *stubEvidence) DeliveryItemEvidence(_ context.Context, _ string, issueIDs []string) []protocol.DeliveryItemEvidence {
+	out := make([]protocol.DeliveryItemEvidence, 0, len(issueIDs))
+	for _, id := range issueIDs {
+		if ev, ok := s.evs[id]; ok {
+			out = append(out, ev)
+		}
+	}
+	return out
 }
 
 // wrongIssueEvidence answers with a payload bound to a different issue —
 // the settlement must refuse to persist a mismatched payload.
 type wrongIssueEvidence struct{}
 
-func (wrongIssueEvidence) DeliveryItemEvidence(_ context.Context, _, _ string) (protocol.DeliveryItemEvidence, bool) {
-	return protocol.DeliveryItemEvidence{IssueID: "other-9", Tests: "t1"}, true
+func (wrongIssueEvidence) DeliveryItemEvidence(_ context.Context, _ string, _ []string) []protocol.DeliveryItemEvidence {
+	return []protocol.DeliveryItemEvidence{{IssueID: "other-9", Tests: "t1"}}
 }
 
 // wakeDesk is a scopeHost that reports the committed-decision-event
