@@ -126,10 +126,18 @@ func scopeDelta(submitted, prior *dialog.ProposalScope) (matched []int, extra []
 }
 
 // scopeItemCovers reports whether a submitted item can stand for one prior
-// item: local IDs match exactly, or the prior title is kept verbatim.
+// item: local IDs match exactly, or the prior title is kept verbatim
+// together with the identical body. A synonymous rename keeps matching
+// through the exact local_id; the same title over a different goal (a
+// different local_id and body) never covers a prior item (#957) — such a
+// submission counts as a scope change and needs the independent verifier,
+// and a bare click can never grant it.
 func scopeItemCovers(cur, prior dialog.Proposal) bool {
-	return (prior.LocalID != "" && cur.LocalID == prior.LocalID) ||
-		(prior.Title != "" && cur.Title == prior.Title)
+	if prior.LocalID != "" && cur.LocalID == prior.LocalID {
+		return true
+	}
+	return prior.Title != "" && cur.Title == prior.Title &&
+		strings.TrimSpace(cur.Body) == strings.TrimSpace(prior.Body)
 }
 
 // guardScopeWrite applies the complete-scope constraint before anything
@@ -270,6 +278,7 @@ func (m *modelRunner) scopeTurn(ctx context.Context, desk *intakeapi.Client, q d
 			}
 		}
 		result.ProposalScope = scope
+		emitScopeChanged(q, actions, scope, result)
 		return nil
 	}
 	// Submissions require this round's prepared contract snapshot.
@@ -303,11 +312,13 @@ func (m *modelRunner) scopeTurn(ctx context.Context, desk *intakeapi.Client, q d
 		// materialized preview.
 		result.Question = scopeClarification(scope)
 		result.ProposalScope = materializeScope(scope, q.NextVersion, snap.Digest)
+		emitScopeChanged(q, actions, scope, result)
 		return nil
 	}
 	if !out.Create {
 		result.Question = strings.TrimSpace(out.Question)
 		result.ProposalScope = materializeScope(scope, q.NextVersion, snap.Digest)
+		emitScopeChanged(q, actions, scope, result)
 		return nil
 	}
 	if len(scope.Items) > 1 {
@@ -315,6 +326,7 @@ func (m *modelRunner) scopeTurn(ctx context.Context, desk *intakeapi.Client, q d
 		// and no success receipt. The scope stays available as a preview.
 		result.Question = fmt.Sprintf(scopeGroupPendingReply, len(scope.Items))
 		result.ProposalScope = materializeScope(scope, q.NextVersion, snap.Digest)
+		emitScopeChanged(q, actions, scope, result)
 		return nil
 	}
 	// Single-item authorized create: the existing one-issue path unchanged.

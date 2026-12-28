@@ -53,8 +53,13 @@ type ScopeOutcome struct {
 // never authorizes).
 func (o ScopeOutcome) Valid() bool {
 	switch o.Disposition {
-	case ScopeKept, ScopeReplaced, ScopePaused:
+	case ScopeKept, ScopeReplaced:
 		return o.Scope != nil && (!o.Authorized || o.Scope.Validate() == nil)
+	case ScopePaused:
+		// An explicit deferral keeps the scope recoverable: it may carry it,
+		// or leave it nil so the Connector pauses its own stored exact scope
+		// (#957 contract). Either way it never authorizes execution.
+		return !o.Authorized && (o.Scope == nil || o.Scope.Validate() == nil)
 	case ScopeInvalid:
 		return !o.Authorized && o.Scope == nil
 	}

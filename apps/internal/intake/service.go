@@ -521,6 +521,33 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	case len(result.Files) == 0:
 		return result, errors.New("empty result")
 	}
+	// Typed round-scope disposition (#957): a text round over a carried scope
+	// with no accepted scope submission gets one isolated semantic check so an
+	// explicit deferral or an explicit contradiction reaches the Connector as
+	// a typed outcome instead of being re-derived from message shapes. Every
+	// other round emits nothing: absence of an outcome is the keep signal, and
+	// the Connector keeps its exact scope and start entry unchanged. Verifier
+	// failure keeps the scope unchanged too — a failed check never invents a
+	// change.
+	if result.Scope == nil && err == nil && out.Scope == nil && q.SupportsProposalScope() &&
+		actions != nil && actions.pendingScope != nil && !actions.authorized && !q.Confirm &&
+		q.Pending == nil && result.Draft == nil && result.Reuse == "" && result.Note == nil &&
+		out.ScopeDisposition != "" {
+		if d, ok, derr := m.scopeDisposition(ctx, text, actions.pendingScope); derr != nil {
+			slog.Warn("scope disposition check failed", "phase", "scope", "project", q.Project, "reason", redact(derr.Error(), m.secrets))
+		} else if ok {
+			switch d {
+			case dialog.ScopePaused:
+				// Paused with a nil echo per the locked Connector contract: the
+				// Connector pauses its stored durable exact scope (recoverable,
+				// start entry invalidated); a version-0 context echo would trip
+				// its exact-scope comparison.
+				result.Scope = &dialog.ScopeOutcome{Disposition: dialog.ScopePaused}
+			case dialog.ScopeInvalid:
+				result.Scope = &dialog.ScopeOutcome{Disposition: dialog.ScopeInvalid}
+			}
+		}
+	}
 	return result, err
 }
 
