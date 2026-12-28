@@ -277,8 +277,8 @@ func TestLockAndReuseRefuseAbnormalShapes(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := acquireReleaseLock(context.Background(), hostDir, spec, time.Second); err == nil || strings.Contains(err.Error(), "still held") {
-	t.Fatalf("symlinked lock file must be refused, got %v", err)
-}
+		t.Fatalf("symlinked lock file must be refused, got %v", err)
+	}
 	if _, err := os.Stat(outside); err != nil {
 		t.Fatalf("symlink target must stay untouched: %v", err)
 	}
