@@ -243,7 +243,7 @@ esac
 						t.Fatal(err)
 					}
 				}
-				if _, err := privateGit(t.Context(), repo, "", "commit", "--allow-empty", "-m", "external baseline advance"); err != nil {
+				if _, err := privateGit(t.Context(), repo, "", "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "external baseline advance"); err != nil {
 					t.Fatal(err)
 				}
 				tm.base, tm.job.Base, tm.job.Digest, tm.spec = headSHA(t, repo), headSHA(t, repo), "issue-after", "updated spec"
