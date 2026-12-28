@@ -21,7 +21,7 @@ func TestValidateModelCommand(t *testing.T) {
 		{"codex", "exec", "-c", "mcp_servers.clickvibe.url=http://127.0.0.1:1", "--last-but-not-a-flag", "--", "--last"},
 		{"codex", "exec", "-c", "model=xyz", "--", "resume the plan with a fresh session"},
 		{"claude", "--model", "sonnet", "-p", "--", "--continue"},
-		{"pi", "-p", "--", "--session", "--session-dir", "--resume"},
+		{"pi", "-p", "--", "--session", "--session-dir", "--resume", "--agent-dir"},
 	}
 	for _, argv := range accepted {
 		if err := ValidateModelCommand(argv); err != nil {
@@ -62,6 +62,11 @@ func TestValidateModelCommand(t *testing.T) {
 		{"pi", "--session=abc"},
 		{"pi", "--session-dir", "/tmp/pi-sessions"},
 		{"pi", "--session-dir=/tmp/pi-sessions"},
+		// Pi's `--agent-dir` outranks the app-controlled agent-dir env, so a
+		// configured value would bypass the app-managed private directory
+		// (both split and equals forms).
+		{"pi", "--agent-dir", "/tmp/ambient"},
+		{"pi", "--agent-dir=/tmp/ambient"},
 	}
 	for _, argv := range rejected {
 		err := ValidateModelCommand(argv)

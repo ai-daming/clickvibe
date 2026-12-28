@@ -17,6 +17,7 @@ import (
 	"io/fs"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // lifecycleModelChanged marks a round refused before spawn because the
@@ -94,9 +95,10 @@ func (c *nativeConversation) classifyRunError(runErr error, cause string) *lifec
 
 // provenStateFile locates the native state file backing an explicit session
 // id inside the durable state directory and reports whether the absence of
-// a result is proven. Unlike stateFileForCLI, uncertain walk I/O (a root
-// that exists but cannot be read) returns proven=false, so the caller never
-// classifies a rebuildable failure from inconclusive evidence.
+// a result is proven. Uncertain walk I/O (a root that exists but cannot be
+// read) returns proven=false, so the caller never classifies a rebuildable
+// failure from inconclusive evidence. stateFileForCLI delegates here so
+// resume selection and failure classification share one exact lookup rule.
 func provenStateFile(cli, stateDir, id string) (path string, proven bool) {
 	if id == "" {
 		return "", true
@@ -122,18 +124,9 @@ func provenStateFile(cli, stateDir, id string) (path string, proven bool) {
 			if d.IsDir() {
 				return nil
 			}
-			base := d.Name()
-			switch cli {
-			case intakeNativeCodex:
-				if strings.HasPrefix(base, "rollout-") && strings.Contains(base, "-"+id+".") {
-					found = p
-					return filepath.SkipAll
-				}
-			case intakeNativeClaude, intakeNativePi:
-				if base == id+".jsonl" {
-					found = p
-					return filepath.SkipAll
-				}
+			if nativeStateFileMatches(cli, d.Name(), id) {
+				found = p
+				return filepath.SkipAll
 			}
 			return nil
 		})
@@ -145,6 +138,54 @@ func provenStateFile(cli, stateDir, id string) (path string, proven bool) {
 		}
 	}
 	return "", true
+}
+
+// nativeStateFileMatches is the single exact-ID filename rule shared by
+// state lookup, resume selection and failure classification.
+//   - Codex: rollout-*-<thread_id>.jsonl[.zst]
+//   - Claude Code: <session_id>.jsonl
+//   - Pi: either the test/legacy `<session_id>.jsonl` or the real Pi
+//     filename `<ISO-timestamp with : and . replaced by ->_<session_id>.jsonl`
+//     (e.g. 2026-12-27T22-59-10-246Z_cv0123456789abcdef0123.jsonl).
+func nativeStateFileMatches(cli, base, id string) bool {
+	switch cli {
+	case intakeNativeCodex:
+		return strings.HasPrefix(base, "rollout-") && strings.Contains(base, "-"+id+".")
+	case intakeNativeClaude:
+		return base == id+".jsonl"
+	case intakeNativePi:
+		if base == id+".jsonl" {
+			return true
+		}
+		suffix := "_" + id + ".jsonl"
+		if !strings.HasSuffix(base, suffix) {
+			return false
+		}
+		return validPiFileTimestamp(strings.TrimSuffix(base, suffix))
+	}
+	return false
+}
+
+// validPiFileTimestamp reports whether s is exactly the timestamp prefix Pi
+// builds from `new Date().toISOString().replace(/[:.]/g, "-")`, i.e.
+// YYYY-MM-DDTHH-MM-SS-mmmZ. A real date is validated so an arbitrary
+// underscore-suffixed filename is not mistaken for an exact Pi session.
+func validPiFileTimestamp(s string) bool {
+	if len(s) != 24 || s[4] != '-' || s[7] != '-' || s[10] != 'T' ||
+		s[13] != '-' || s[16] != '-' || s[19] != '-' || s[23] != 'Z' {
+		return false
+	}
+	for i, c := range []byte(s) {
+		switch i {
+		case 4, 7, 10, 13, 16, 19, 23:
+			continue
+		}
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	_, err := time.Parse("2006-01-02T15-04-05.000Z", s[:19]+"."+s[20:])
+	return err == nil
 }
 
 // checkState verifies, before spawning the CLI, that an established session

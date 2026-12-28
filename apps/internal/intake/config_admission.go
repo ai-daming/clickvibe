@@ -55,6 +55,11 @@ var sessionSelectorFlags = map[string]map[string]bool{
 		// equals forms) open or redirect a specific session store directly,
 		// conflicting with the lifecycle-injected explicit session identity.
 		"--session": true, "--session-dir": true,
+		// Pi's `--agent-dir` outranks the app-controlled `PI_CODING_AGENT_DIR`
+		// environment variable, so a configured value would move Pi's config,
+		// credentials and default session store outside the app-managed private
+		// directory. Rejected in both split and equals forms.
+		"--agent-dir": true,
 	},
 }
 

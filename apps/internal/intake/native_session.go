@@ -580,47 +580,14 @@ func sessionIDForCLI(cli, rawOut string) string {
 }
 
 // stateFileForCLI returns the native state file path backing an explicit
-// session id inside the durable state directory, or "" when absent.
-//   - Codex: sessions/**/rollout-*-<thread_id>.jsonl[.zst]
-//   - Claude Code: projects/<encoded-cwd>/<session_id>.jsonl
-//   - Pi: sessions/<encoded-cwd>/<session_id>.jsonl
+// session id inside the durable state directory, or "" when absent or when
+// the lookup is inconclusive. It shares the exact lookup rule with
+// provenStateFile (including Pi's real `<timestamp>_<id>.jsonl` files);
+// callers that must distinguish proven absence from uncertain I/O use
+// provenStateFile directly.
 func stateFileForCLI(cli, stateDir, id string) string {
-	if id == "" {
-		return ""
-	}
-	var roots []string
-	switch cli {
-	case intakeNativeCodex, intakeNativePi:
-		roots = []string{filepath.Join(stateDir, "sessions")}
-	case intakeNativeClaude:
-		roots = []string{filepath.Join(stateDir, "projects")}
-	}
-	var found string
-	for _, root := range roots {
-		_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
-				return nil
-			}
-			base := d.Name()
-			switch cli {
-			case intakeNativeCodex:
-				if strings.HasPrefix(base, "rollout-") && strings.Contains(base, "-"+id+".") {
-					found = path
-					return filepath.SkipAll
-				}
-			case intakeNativeClaude, intakeNativePi:
-				if base == id+".jsonl" {
-					found = path
-					return filepath.SkipAll
-				}
-			}
-			return nil
-		})
-		if found != "" {
-			return found
-		}
-	}
-	return ""
+	path, _ := provenStateFile(cli, stateDir, id)
+	return path
 }
 
 // captureDurableNative preserves the call-capture contract for a durable

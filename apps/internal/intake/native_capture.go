@@ -11,6 +11,7 @@ package intake
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -108,11 +109,60 @@ func installPrivateCLIState(cli string, names privateCLIStateNames, src, dest st
 		} else if err != nil {
 			return err
 		}
+		if cli == intakeNativePi && file == "settings.json" {
+			if err := installPISettings(path, filepath.Join(dest, file)); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := installCLIState(cli, file, path, filepath.Join(dest, file)); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// installPISettings installs Pi's copied settings.json without its
+// `sessionDir` setting: Pi derives default session storage from the agent
+// directory, and a copied `sessionDir` outranks that default, so the value
+// would point Pi's session store outside the app-controlled private
+// directory. Every other setting is preserved verbatim; settings that are
+// not valid JSON are copied unchanged — an unreadable value cannot hide a
+// sessionDir, and Pi rejects malformed settings on its own.
+func installPISettings(path, dest string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var settings map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &settings); err == nil {
+		if _, ok := settings["sessionDir"]; ok {
+			delete(settings, "sessionDir")
+			if clean, merr := json.Marshal(settings); merr == nil {
+				raw = clean
+			}
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(dest, raw, 0o600)
+}
+
+// injectPrivatePiSessionDir adds Pi's highest-precedence storage selector to
+// one invocation's argv, pointing Pi at the call's app-controlled private
+// session store. `--session-dir` outranks both PI_CODING_AGENT_SESSION_DIR
+// and any pre-existing `sessionDir` in agent or project settings, so a
+// durable or isolated call can never write outside its own boundary. The
+// flag is inserted before any configured `--` positional separator.
+func injectPrivatePiSessionDir(argv []string, stateDir string) []string {
+	if len(argv) == 0 || stateDir == "" {
+		return argv
+	}
+	out := make([]string, 0, len(argv)+2)
+	out = append(out, argv[0], "--session-dir", filepath.Join(stateDir, "sessions"))
+	out = append(out, argv[1:]...)
+	return out
 }
 
 func intakePrivateCLI(parent string, argv []string) (key, state string, err error) {

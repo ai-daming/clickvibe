@@ -665,9 +665,43 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	if rideSession {
 		workDir = m.session.cwd
 	}
-	cmd := exec.CommandContext(ctx, ep.Args[0], ep.Args[1:]...)
+	// Create the private CLI state directory where the CLI writes native
+	// sessions. Inside the call spool when capture exists so a crash leaves
+	// both the provisional input and native state recoverable together.
+	var stateKey, stateDir string
+	if rideSession {
+		// Durable conversation state (#998): reuse the conversation's own
+		// private CLI state directory instead of a per-call ephemeral one.
+		stateKey = nativeStateEnvKey(sessionCLI)
+		stateDir = m.session.stateDir
+	} else if cli != "" {
+		parent := filepath.Join(dir, "cli-state")
+		if call != nil {
+			parent = call.dir
+		}
+		stateKey, stateDir, err = intakePrivateCLI(parent, ep.Args)
+		if err != nil {
+			return fail("error", causef("model", m.secrets, err))
+		}
+	}
 	env := modelEnv()
 	env = append(env, ep.Env...)
+	if stateDir != "" {
+		env = envWithout(env, stateKey)
+		if cli == intakeNativePi {
+			// Pi's env session-dir override outranks its agent directory;
+			// strip it so only the app-controlled private store can be used.
+			env = envWithout(env, "PI_CODING_AGENT_SESSION_DIR")
+		}
+		env = append(env, stateKey+"="+stateDir)
+	}
+	launchArgs := ep.Args
+	if stateDir != "" && cli == intakeNativePi {
+		// Explicit --session-dir has the highest precedence in Pi and beats
+		// pre-existing agent/project sessionDir settings and ambient env.
+		launchArgs = injectPrivatePiSessionDir(launchArgs, stateDir)
+	}
+	cmd := exec.CommandContext(ctx, launchArgs[0], launchArgs[1:]...)
 	cmd.Env = env
 	cmd.Dir = workDir
 	cmd.Stdin = bytes.NewReader([]byte(prompt))
@@ -679,37 +713,6 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	// Bound the wait even when a killed wrapper leaves an orphan holding the
 	// stdio pipes.
 	cmd.WaitDelay = 2 * time.Second
-
-	// Create the private CLI state directory where the CLI writes native
-	// sessions. Inside the call spool when capture exists so a crash leaves
-	// both the provisional input and native state recoverable together.
-	var stateKey, stateDir string
-	if rideSession {
-		// Durable conversation state (#998): reuse the conversation's own
-		// private CLI state directory instead of a per-call ephemeral one,
-		// and never let an ambient Pi session-dir override point the child
-		// at storage outside this conversation's private boundary.
-		stateKey = nativeStateEnvKey(sessionCLI)
-		stateDir = m.session.stateDir
-		env = envWithout(env, stateKey)
-		env = envWithout(env, "PI_CODING_AGENT_SESSION_DIR")
-		env = append(env, stateKey+"="+stateDir)
-		cmd.Env = env
-	} else if cli != "" {
-		parent := filepath.Join(dir, "cli-state")
-		if call != nil {
-			parent = call.dir
-		}
-		stateKey, stateDir, err = intakePrivateCLI(parent, ep.Args)
-		if err != nil {
-			return fail("error", causef("model", m.secrets, err))
-		}
-		if stateDir != "" {
-			env = envWithout(env, stateKey)
-			env = append(env, stateKey+"="+stateDir)
-			cmd.Env = env
-		}
-	}
 	locks := []*os.File{lock}
 	// 只有有私有状态目录的 CLI 会写调用目录，其占用锁才需要随句柄移交；
 	// 普通命令及其后代不应继承该锁，否则会阻挡已完成的超时记录交付。
