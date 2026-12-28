@@ -34,12 +34,25 @@ type SandboxMount struct {
 // in the sandboxed argv[0] (the alias spelling when it stays resolvable,
 // otherwise the real target). Mounts already include the selected tool,
 // verified companion roots of executable aliases in trusted PATH directories
-// and any explicitly authorized installation roots.
+// and any explicitly authorized installation roots. Links are sandbox-only
+// symlinks for exact executable entries: the link box path points at the
+// canonical real file, which every link target covers — a launcher reached
+// through a symlink keeps its real path and package context once the
+// sandbox resolves the link (a flat bind of the file would lose it).
 type LinuxTool struct {
 	Executable     string
 	RealExecutable string
 	InstallRoots   []string
 	Mounts         []SandboxMount
+	Links          []SandboxLink
+}
+
+// SandboxLink is one sandbox-visible symlink: Link is the new sandbox path
+// (never a host path) and Target the sandbox path of an already covered
+// file it resolves to.
+type SandboxLink struct {
+	Link   string
+	Target string
 }
 
 // LinuxExactMounts validates explicitly trusted exact host paths (an
@@ -128,14 +141,16 @@ func LinuxTLSMounts(env []string) ([]SandboxMount, error) {
 // would have to create a mountpoint on a read-only bind) unless the new
 // directory mount supersedes a narrower previous entry.
 type mountBuilder struct {
-	list  []SandboxMount
-	dir   map[string]bool
-	shape map[string]bool // key -> host is dir
-	byBox map[string]string
+	list   []SandboxMount
+	dir    map[string]bool
+	shape  map[string]bool // key -> host is dir
+	byBox  map[string]string
+	links  []SandboxLink
+	byLink map[string]string
 }
 
 func newMountBuilder() *mountBuilder {
-	return &mountBuilder{dir: map[string]bool{}, shape: map[string]bool{}, byBox: map[string]string{}}
+	return &mountBuilder{dir: map[string]bool{}, shape: map[string]bool{}, byBox: map[string]string{}, byLink: map[string]string{}}
 }
 
 func mountKey(host, box string) string { return host + "\x00" + box }
@@ -198,6 +213,49 @@ func (m *mountBuilder) covers(p string) bool {
 
 func (m *mountBuilder) hasRoot(root string) bool {
 	return m.dir[mountKey(root, root)]
+}
+
+// addFile grants one exact executable entry. A file at a different sandbox
+// spelling (a trusted PATH alias or resolved launcher name) becomes a
+// sandbox-visible symlink to the canonical file, never a flat bind: a flat
+// alias bind loses the launcher's real path, which Node and similar
+// runtimes need for module/package resolution (Issue #1017 follow-up). The
+// canonical file is granted exactly at its real path when no verified root
+// already covers it; siblings stay invisible either way.
+func (m *mountBuilder) addFile(host, box string) error {
+	if host == box {
+		return m.add(host, box, false)
+	}
+	if err := m.add(host, host, false); err != nil {
+		return err
+	}
+	return m.link(box, host)
+}
+
+// link records a sandbox-only symlink at link pointing to target. It fails
+// closed when the sandbox path is already bound from a different file or
+// already links elsewhere; a duplicate identical link is kept once.
+func (m *mountBuilder) link(link, target string) error {
+	if link == "" || target == "" {
+		return fmt.Errorf("empty sandbox link path")
+	}
+	if host, ok := m.byBox[link]; ok && host != target {
+		return fmt.Errorf("sandbox path %q is already bound from %q", link, host)
+	}
+	if cur, ok := m.byLink[link]; ok {
+		if cur == target {
+			return nil
+		}
+		return fmt.Errorf("sandbox path %q already links to %q", link, cur)
+	}
+	m.byLink[link] = target
+	m.links = append(m.links, SandboxLink{Link: link, Target: target})
+	return nil
+}
+
+// linkTarget returns the canonical file an existing sandbox link points to.
+func (m *mountBuilder) linkTarget(box string) string {
+	return m.byLink[box]
 }
 
 // linuxCleanAbsolute validates an absolute, control-character-free path and

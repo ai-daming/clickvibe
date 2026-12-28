@@ -241,7 +241,7 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 			if err := linuxRejectBroad(hostPath, "linux tool entry"); err != nil {
 				continue
 			}
-			_ = mb.add(realExe, hostPath, false)
+			_ = mb.addFile(realExe, hostPath)
 		}
 	}
 
@@ -279,18 +279,24 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 			if err := linuxRejectBroad(selReal, "linux tool selected"); err != nil {
 				return LinuxTool{}, err
 			}
-			if err := mb.add(selReal, selClean, false); err != nil {
+			if err := mb.addFile(selReal, selClean); err != nil {
 				return LinuxTool{}, err
 			}
 		}
 	}
 
 	executable := ""
-	if linuxAliasVisible(mb, selClean, selLinks, work) {
+	switch {
+	case mb.linkTarget(selClean) == selReal && linuxVisible(mb, selReal, work):
+		// A sandbox-visible link already resolves the alias spelling to the
+		// canonical file: the launcher keeps its alias name while the
+		// runtime sees the real path after resolving the link.
 		executable = selClean
-	} else if linuxVisible(mb, selReal, work) {
+	case linuxAliasVisible(mb, selClean, selLinks, work):
+		executable = selClean
+	case linuxVisible(mb, selReal, work):
 		executable = selReal
-	} else {
+	default:
 		return LinuxTool{}, fmt.Errorf("linux tool selected %q is not reachable inside the sandbox after verified grants", selClean)
 	}
 	return LinuxTool{
@@ -298,6 +304,7 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 		RealExecutable: selReal,
 		InstallRoots:   roots,
 		Mounts:         mb.list,
+		Links:          mb.links,
 	}, nil
 }
 
