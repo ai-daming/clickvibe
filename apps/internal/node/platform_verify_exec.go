@@ -144,11 +144,26 @@ func verifyEnvWithout(env []string, key string) []string {
 }
 
 // verifySandboxArgv wraps one acceptance command in the same filesystem
-// write boundary the project checks run under (team.SandboxArgv). The
-// sandbox grants the working directory itself; no extra writable directory
-// is ever added, so the ambient TMPDIR — which on a managed worker hosts
-// every sibling attempt's workspace — stays out of reach.
-var verifySandboxArgv = team.SandboxArgv
+// boundary the team launches use (team.SandboxArgvRead): the working
+// directory and the attempt scratch root stay writable, and the explicit
+// read grants carry the actual tool's installation when it lies under the
+// personal home (#1016). No extra writable directory is ever added, so the
+// ambient TMPDIR — which
+// on a managed worker hosts every sibling attempt's workspace — stays out
+// of reach.
+var verifySandboxArgv = func(argv []string, work string, writable, readable []string) ([]string, error) {
+	return team.SandboxArgvRead(argv, work, writable, readable)
+}
+
+// verifyReadGrants derives the acceptance command's explicit read grants
+// (#1016): exactly the real installation of the resolved tool executable
+// when it lies under the personal home. Ambient controlled-PATH directories
+// are deliberately not granted — ControlledPath sanitizes syntax but
+// preserves arbitrary absolute host entries, potentially private folders —
+// and no personal folder is scanned to probe tools.
+func verifyReadGrants(exe string) []string {
+	return team.ToolHomeReadGrants(exe)
+}
 
 // verifyCommandLauncher starts the already-isolated argv through the
 // platform process-group launcher. It is a variable so a failure-path test
@@ -174,7 +189,7 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 	// attempt's own managed scratch root (carrying its HOME and TMPDIR);
 	// the ambient TMPDIR — which on a managed worker hosts every sibling
 	// attempt's workspace — stays out of reach.
-	boxed, err := verifySandboxArgv(argv, work, []string{scratch})
+	boxed, err := verifySandboxArgv(argv, work, []string{scratch}, verifyReadGrants(exe0))
 	if err != nil {
 		return failedBeforeStartVerifyCommand(cmd, "filesystem isolation unavailable: "+p.DiagnosticTail(err.Error()))
 	}
