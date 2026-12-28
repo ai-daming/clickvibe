@@ -40,10 +40,29 @@ type config struct {
 	Socket   *connector.SocketConfig `json:"feishu_socket"`
 	Intake   connector.Endpoint      `json:"intake"`
 	// Deprecated #952 opt-ins, removed in #999: an old server.json with
-	// either field still decodes; both are ignored with a warning —
-	// continuous discussion is now the only route on every channel.
-	WebDiscussion    bool `json:"web_discussion"`
-	FeishuDiscussion bool `json:"feishu_discussion"`
+	// either field present (true or false) still decodes; both are ignored
+	// with a warning keyed on field presence — continuous discussion is now
+	// the only route on every channel. Absent fields stay silent.
+	WebDiscussion    deprecatedFlag `json:"web_discussion"`
+	FeishuDiscussion deprecatedFlag `json:"feishu_discussion"`
+}
+
+// deprecatedFlag records whether a deprecated boolean field appeared in the
+// JSON document (regardless of its value, which is discarded) so the
+// deprecation warning can be raised on presence alone.
+type deprecatedFlag struct{ present bool }
+
+func (f *deprecatedFlag) UnmarshalJSON(data []byte) error {
+	var v bool
+	if err := json.Unmarshal(data, &v); err != nil {
+		return fmt.Errorf("deprecated boolean field: %w", err)
+	}
+	f.present = true
+	return nil
+}
+
+func (f deprecatedFlag) MarshalJSON() ([]byte, error) {
+	return []byte("false"), nil // round-trip only; the value is never read
 }
 
 func main() {
@@ -74,7 +93,7 @@ func serve(file string) (serveErr error) {
 	if e != nil {
 		return e
 	}
-	if cfg.WebDiscussion || cfg.FeishuDiscussion {
+	if cfg.WebDiscussion.present || cfg.FeishuDiscussion.present {
 		slog.Warn("web_discussion / feishu_discussion 已废弃并忽略：持续讨论现在是所有渠道的唯一路由")
 	}
 	if cfg.Listen == "" {
