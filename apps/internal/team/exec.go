@@ -1061,7 +1061,6 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 	var passed, scopes []string
 	for i, argv := range project.Checks {
 		desc := fmt.Sprintf("check %d (%s)", i, checkCommand(argv))
-		location := fmt.Sprintf(" at %s in %s", baseline, t.checkWorkdirLabel(wt))
 		timeout := defTimeout
 		if t.models.TimeoutSeconds > 0 {
 			timeout = time.Duration(t.models.TimeoutSeconds) * time.Second
@@ -1075,7 +1074,8 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 		// the old path and production offers no switch to disable capture.
 		ident := EvidenceIdent{Kind: EvidenceCheck, Session: t.session, Member: "@checks",
 			Role: "system", Deleg: 0, Seq: t.nextCheckEvidenceSeq("@checks"), Inst: t.evidenceInstance()}
-		meta := checkEvidenceRun{Index: i, Phase: phase, Baseline: baseline}
+		var observedCommit string
+		meta := checkEvidenceRun{Index: i, Phase: phase, Baseline: baseline, ObservedCommit: &observedCommit}
 		if cfg, ok := project.CheckEvidence[i]; ok {
 			desc = t.checkDiagnostic(desc)
 			meta.Config = cfg
@@ -1086,6 +1086,13 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 			err = cctx.Err()
 		}
 		cancel()
+		if observedCommit == "" {
+			observedCommit = "unverified commit"
+		}
+		location := fmt.Sprintf(" at %s in %s", observedCommit, t.checkWorkdirLabel(wt))
+		if baseline != "" && baseline != observedCommit {
+			location += " (target baseline " + baseline + ")"
+		}
 		detail := ""
 		if out := strings.TrimSpace(redactSecrets(output)); out != "" {
 			// Preserve both the first failure and the final test summary.

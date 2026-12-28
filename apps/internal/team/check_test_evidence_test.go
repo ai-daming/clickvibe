@@ -84,6 +84,11 @@ test -s "$CV_CHECK_PLAN_PATH"`
 			if tc.gap == "" && err != nil || tc.gap != "" && (err == nil || !strings.Contains(err.Error(), tc.gap)) {
 				t.Fatalf("check error = %v, want gap %q", err, tc.gap)
 			}
+			checks := eventsOfKind(t, sink, "check")
+			if len(checks) != 1 || !strings.Contains(checks[0].Text, " at "+candidate+" in ") ||
+				!strings.Contains(checks[0].Text, "target baseline "+tm.job.Base) {
+				t.Fatalf("human check evidence must name the observed candidate and its target baseline: %+v", checks)
+			}
 			var rep checkReport
 			var summary protocol.JournalSummary
 			summaries, _ := journalKinds(sink)

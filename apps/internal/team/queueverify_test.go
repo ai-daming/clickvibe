@@ -442,6 +442,15 @@ printf 'QUEUE-ERR\n' >&2`},
 	if res.Status != "ready" {
 		t.Fatalf("status: %+v", res)
 	}
+	checks := eventsOfKind(t, sink, "check")
+	if len(checks) != 2 {
+		t.Fatalf("expected a check event for each command, got %+v", checks)
+	}
+	for _, check := range checks {
+		if !strings.Contains(check.Text, " at "+res.Head+" in ") || !strings.Contains(check.Text, "target baseline "+main) {
+			t.Fatalf("queue check must name the synthesized candidate and its target baseline: %s", check.Text)
+		}
+	}
 	reports := queueCheckSummaries(t, sink)
 	if len(reports) != 2 {
 		t.Fatalf("two archived check records expected, got %d (%v)", len(reports), sink.kinds())

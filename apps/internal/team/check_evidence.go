@@ -42,6 +42,9 @@ type checkEvidenceRun struct {
 	Tests    *protocol.CheckTestEvidence
 	StageEnv []string
 	StageDir string
+
+	// The human-facing event uses the same pre-exec commit as the report.
+	ObservedCommit *string
 }
 
 // checkReport is the bodies/report.json body of one project check. The
@@ -444,9 +447,12 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 
 	var commit string
 	var dirty *bool
-	if useJournal || meta.Tests != nil {
+	if useJournal || meta.Tests != nil || meta.ObservedCommit != nil {
 		var versionGaps []string
 		commit, dirty, _, versionGaps = t.checkVersionSnapshotWith(build, ctx, wt)
+		if meta.ObservedCommit != nil {
+			*meta.ObservedCommit = commit
+		}
 		for _, g := range versionGaps {
 			gaps.add(g)
 		}
