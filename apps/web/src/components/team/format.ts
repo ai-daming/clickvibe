@@ -137,12 +137,13 @@ export function roleLabel(role?: string): string {
 }
 
 export function memberHeading(member: TeamMemberSummary): string {
-  const name = member.name?.trim() ?? ''
-  return `${roleLabel(member.role)}${name ? ` · ${name}` : ''}`
+  return member.name?.trim() || member.id?.trim() || '成员名未记录'
 }
 
 export function memberIdentityLine(member: TeamMemberSummary): string {
-  const parts: string[] = [`成员 ID ${member.id?.trim() || '未记录'}`]
+  const parts = [roleLabel(member.role)]
+  const id = member.id?.trim()
+  if (id && id !== memberHeading(member)) parts.push(`成员 ID ${id}`)
   const specialist = member.specialist?.trim()
   if (specialist) parts.push(`专业 ${specialist}`)
   const version = member.version?.trim()

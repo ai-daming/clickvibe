@@ -47,6 +47,7 @@ function busyData() {
             id: 'w1',
             role: 'worker',
             name: '夏',
+            goal: '合并重复事件',
             state: 'running',
             activity: '按事件 ID 合并',
             elapsedSeconds: 65,
@@ -183,7 +184,8 @@ describe('TeamRail', () => {
     expect(currentRows).toHaveLength(5)
 
     const lead = currentRows[0]
-    expect(lead).toHaveTextContent('Lead · 沈')
+    expect(within(lead).getByTestId('team-member-heading')).toHaveTextContent(/^沈$/)
+    expect(within(lead).getByTestId('team-member-identity')).toHaveTextContent('Lead')
     expect(lead).toHaveTextContent('成员 ID lead · 专业 lead-def · 版本 v2')
     expect(lead).toHaveTextContent('空闲 · 等待答复')
     expect(lead).toHaveTextContent('当前模型：GPT-5 · OpenAI')
@@ -197,7 +199,9 @@ describe('TeamRail', () => {
     expect(lead).not.toHaveTextContent('旧动作不应出现在右栏')
 
     const worker = currentRows[1]
-    expect(worker).toHaveTextContent('Worker · 夏')
+    expect(within(worker).getByTestId('team-member-heading')).toHaveTextContent(/^夏$/)
+    expect(within(worker).getByTestId('team-member-identity')).toHaveTextContent('Worker')
+    expect(worker).toHaveTextContent('目标：合并重复事件')
     expect(worker).toHaveTextContent('执行中 · 按事件 ID 合并')
     expect(worker).toHaveTextContent('最近已报模型：')
     expect(worker).toHaveTextContent('Claude Sonnet')
@@ -215,7 +219,8 @@ describe('TeamRail', () => {
     expect(workerNoActions).toHaveTextContent('0 Tokens（真实零）')
 
     const reviewerWaiting = currentRows[3]
-    expect(reviewerWaiting).toHaveTextContent('Reviewer · 林')
+    expect(within(reviewerWaiting).getByTestId('team-member-heading')).toHaveTextContent(/^林$/)
+    expect(within(reviewerWaiting).getByTestId('team-member-identity')).toHaveTextContent('Reviewer')
     expect(reviewerWaiting).toHaveTextContent('排队')
     expect(reviewerWaiting).toHaveTextContent('模型未上报')
     expect(within(reviewerWaiting).getByTestId('team-member-duration')).toHaveTextContent(
@@ -226,7 +231,8 @@ describe('TeamRail', () => {
     )
 
     const reviewer2 = currentRows[4]
-    expect(reviewer2).toHaveTextContent('Reviewer · 尧')
+    expect(within(reviewer2).getByTestId('team-member-heading')).toHaveTextContent(/^尧$/)
+    expect(within(reviewer2).getByTestId('team-member-identity')).toHaveTextContent('Reviewer')
     expect(reviewer2).toHaveTextContent('状态未记录')
     expect(reviewer2).toHaveAttribute('data-member-id', 'r2')
 
@@ -357,7 +363,8 @@ describe('TeamRail', () => {
       <TeamRail project="demo" issue="42" data={data} onOpenTeam={vi.fn()} />,
     )
     expect(screen.getByTestId('team-notices')).toHaveTextContent('用量原文缺失')
-    expect(screen.getAllByTestId('team-member')[0]).toHaveTextContent('Lead · 沈')
+    expect(within(screen.getAllByTestId('team-member')[0]).getByTestId('team-member-heading')).toHaveTextContent(/^沈$/)
+    expect(within(screen.getAllByTestId('team-member')[0]).getByTestId('team-member-identity')).toHaveTextContent('Lead')
 
     rerender(
       <TeamRail

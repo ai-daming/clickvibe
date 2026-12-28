@@ -15,6 +15,7 @@ function makeMember(patch: Partial<TeamMemberSummary> = {}): TeamMemberSummary {
     role: 'worker',
     specialist: 'engineer',
     name: '开发',
+    goal: '验证回执恢复',
     version: 'v1',
     active: true,
     state: 'running',
@@ -132,6 +133,7 @@ describe('TeamMemberDetail member facts, actions and usage provenance', () => {
 
     expect(screen.getByTestId('team-member-detail')).toHaveTextContent('demo · #42')
     expect(screen.getByRole('heading', { name: '开发 · dev' })).toBeInTheDocument()
+    expect(screen.getByText('验证回执恢复')).toBeVisible()
     expect(screen.getByText('成员 ID dev · 运行标记 run-1')).toBeInTheDocument()
     expect(screen.getByText('当前在岗')).toBeInTheDocument()
 
