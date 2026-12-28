@@ -49,3 +49,18 @@ func (t *team) resumeCheckout(ctx context.Context, m *member, base string, prior
 	}
 	return head, reusable, nil
 }
+
+// Assignment still chooses its start from the current base and any pending
+// commits. Reuse the location for native sessions when that same start can
+// be checked out safely. Leave a dirty or unavailable checkout intact.
+func (t *team) assignmentCheckout(ctx context.Context, prior, start, id string) (string, error) {
+	if prior != "" {
+		status, err := privateGit(ctx, prior, "", "status", "--porcelain")
+		if err == nil && strings.TrimSpace(status) == "" {
+			if _, err := privateGit(ctx, prior, "", "checkout", "--detach", "--no-overwrite-ignore", start); err == nil {
+				return prior, nil
+			}
+		}
+	}
+	return t.worktree(ctx, start, id)
+}

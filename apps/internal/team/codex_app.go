@@ -88,8 +88,11 @@ func mapCodexAppArgs(args []string) (*codexAppLaunch, bool) {
 // the send error, so the pre-turn protocol marker is re-attached here after
 // the duplex call has joined: only a failure confirmed before turn/start
 // was written, and not caused by our own cancellation, may fall back.
-func (s *toolSession) runCodexApp(launch *codexAppLaunch, rawArgv []string, dir, input string, env, endpoint []string, stdoutW io.Writer, capture *launchCapture, notify func(int)) (string, error) {
+func (s *toolSession) runCodexApp(launch *codexAppLaunch, rawArgv []string, dir, input string, env, endpoint []string, stdoutW io.Writer, capture *launchCapture, notify func(int)) (string, string, error) {
 	app := newCodexApp()
+	if s.native != nil && s.native.file != "" {
+		app.resume = s.native.id
+	}
 	parser := app.parser(stdoutW, s.prog.touch)
 	var driveErr error
 	send := func(ctx context.Context, w io.Writer) error {
@@ -102,12 +105,19 @@ func (s *toolSession) runCodexApp(launch *codexAppLaunch, rawArgv []string, dir,
 		err = driveErr
 	}
 	if driveErr != nil && !app.started && s.ctx.Err() == nil {
-		return app.text(), fmt.Errorf("%w: %s", errCodexAppProtocol, oneLine(redactSecrets(err.Error())))
+		var rejected *codexThreadResumeError
+		if errors.As(driveErr, &rejected) {
+			if memberSessionStateError(rejected.message) {
+				return app.text(), "", rejected
+			}
+			return app.text(), "", classifyCommandFailure(rawArgv, rawArgv, rejected, nil, "")
+		}
+		return app.text(), "", fmt.Errorf("%w: %s", errCodexAppProtocol, oneLine(redactSecrets(err.Error())))
 	}
 	if err != nil {
-		return app.text(), err
+		return app.text(), app.thread, err
 	}
-	return app.text(), nil
+	return app.text(), app.thread, nil
 }
 
 // codexAppFrame is the single decode shape for every App Server line: a
@@ -127,6 +137,7 @@ type codexAppFrame struct {
 	} `json:"result"`
 	Error *struct {
 		Message string `json:"message"`
+		Code    int    `json:"code"`
 	} `json:"error"`
 	Params struct {
 		ThreadID string `json:"threadId"`
@@ -167,6 +178,7 @@ type codexApp struct {
 	bad     chan error
 	started bool
 	thread  string
+	resume  string
 	turn    string
 	texts   []string
 }
@@ -321,6 +333,9 @@ func (a *codexApp) drive(ctx context.Context, w io.Writer, s *toolSession, dir, 
 					if fr.Error != nil {
 						msg := oneLine(redactSecrets(fr.Error.Message))
 						if !a.started {
+							if id == 2 && a.resume != "" && (fr.Error.Code != -32601 || memberSessionStateError(fr.Error.Message)) {
+								return &codexThreadResumeError{message: msg}
+							}
 							return fmt.Errorf("%w: %s", errCodexAppProtocol, msg)
 						}
 						return fmt.Errorf("Codex turn/start: %s", msg)
@@ -335,13 +350,21 @@ func (a *codexApp) drive(ctx context.Context, w io.Writer, s *toolSession, dir, 
 						if model != "" {
 							params["model"] = model
 						}
-						if err := send(2, "thread/start", params); err != nil {
+						method := "thread/start"
+						if a.resume != "" {
+							method = "thread/resume"
+							params["threadId"] = a.resume
+						}
+						if err := send(2, method, params); err != nil {
 							return err
 						}
 					case 2:
 						a.thread = fr.Result.Thread.ID
 						if a.thread == "" {
 							return fmt.Errorf("%w: missing thread id", errCodexAppProtocol)
+						}
+						if a.resume != "" && a.resume != a.thread {
+							return &codexThreadResumeError{message: "invalid session file: thread/resume returned a different id"}
 						}
 						a.started = true
 						if err := send(3, "turn/start", map[string]any{"threadId": a.thread, "input": text(input)}); err != nil {

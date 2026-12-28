@@ -152,6 +152,10 @@ func (t *team) recordSession(pid int) {
 	line := strings.TrimRight(protocol.FormatSessionRecord(pid, started), "\n")
 	t.sessMu.Lock()
 	defer t.sessMu.Unlock()
+	if err := protocol.MigrateSessionLog(t.dir); err != nil {
+		t.reportRecordFailure(fmt.Sprintf("record session group %d: %v", pid, err))
+		return
+	}
 	f, err := os.OpenFile(filepath.Join(t.dir, protocol.SessionsFile), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		t.reportRecordFailure(fmt.Sprintf("record session group %d: %v", pid, err))

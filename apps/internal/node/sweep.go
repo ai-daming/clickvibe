@@ -773,8 +773,7 @@ func oneLineBytes(b []byte) string {
 // unverifiable and keeps the directory too; it is never silently passed
 // for an exited one. A missing record file means nothing was recorded.
 func reapSessions(dir string, kill func(int) error, label string, note func(string)) error {
-	path := filepath.Join(dir, p.SessionsFile)
-	fi, err := os.Lstat(path)
+	path, fi, err := p.LstatSessionLog(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}

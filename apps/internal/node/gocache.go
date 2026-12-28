@@ -262,8 +262,7 @@ const sessionRecordLimit = 1 << 20
 // carrying bad lines or records without a start marker — counts as live: the
 // trim never runs on unverifiable facts. Only ENOENT proves quiet.
 func straySessionsLive(dir, label string, note func(string), start func(int) (string, error)) bool {
-	path := filepath.Join(dir, p.SessionsFile)
-	fi, err := os.Lstat(path)
+	path, fi, err := p.LstatSessionLog(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return false
 	}
