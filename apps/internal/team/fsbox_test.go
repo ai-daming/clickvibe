@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -211,10 +212,15 @@ func TestFSBoxWritesOnlyAuthorizedDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Read-only control: files outside the granted directories stay readable.
+	// Read-only control: on Linux, where the sandbox keeps a read-only view
+	// of the whole filesystem, files outside the granted directories stay
+	// readable. On macOS reads outside the granted paths are denied by
+	// default, so this expectation is Linux-only (#1016).
 	out, errOut, err := runFSBox(t, work, []string{extra}, shRead(outsideFile), "")
-	if err != nil || out != "original" {
-		t.Fatalf("read outside: out=%q stderr=%q err=%v", out, errOut, err)
+	if runtime.GOOS == "linux" {
+		if err != nil || out != "original" {
+			t.Fatalf("read outside: out=%q stderr=%q err=%v", out, errOut, err)
+		}
 	}
 
 	// The working directory and the extra directory are writable.
