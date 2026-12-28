@@ -162,17 +162,23 @@ func TestResilienceRateLimitAutoWaitRecovery(t *testing.T) {
 	defer httpd.Close()
 
 	bin := t.TempDir()
-	// The Runner's first pass sets TEST_RATELIMIT: the Lead model CLI then
-	// fails with a typed 429 rate limit on its stderr. Later passes run the
-	// real delivery. TEST_* survives the Runner's env scrub. The second
-	// pass sets TEST_SECONDARY: that unit's worker writes a distinct file
-	// so the first unit's recovery produces a real change against the
-	// updated base instead of a no-op re-merge. Each Lead distinguishes its
-	// own new assignment from a follow-up review by its member TMPDIR flag
-	// file — never by prompt history.
-	lead := fake(t, bin, "lead", `in=$(mktemp "$TMPDIR/lead-in-XXXXXXXX")
+	// The managed model-launch environment is an explicit allowlist (#1015):
+	// the pass arming flags travel to the fixture scripts through marker
+	// files whose paths are baked into the scripts, created and removed as
+	// each pass arms and disarms them. The first pass arms LIMITFLAG: the
+	// Lead model CLI then fails with a typed 429 rate limit on its stderr.
+	// Later passes run the real delivery. The second pass arms
+	// SECONDARYFLAG: that unit's worker writes a distinct file so the first
+	// unit's recovery produces a real change against the updated base
+	// instead of a no-op re-merge. Each Lead distinguishes its own new
+	// assignment from a follow-up review by its member TMPDIR flag file —
+	// never by prompt history.
+	limitFlag := filepath.Join(t.TempDir(), "limit-armed")
+	secondaryFlag := filepath.Join(t.TempDir(), "secondary-armed")
+	flagRef := strings.NewReplacer("@LIMITFLAG@", limitFlag, "@SECONDARYFLAG@", secondaryFlag)
+	lead := fake(t, bin, "lead", flagRef.Replace(`in=$(mktemp "$TMPDIR/lead-in-XXXXXXXX")
 cat > "$in" || exit 22
-if [ -n "$TEST_RATELIMIT" ]; then
+if [ -f "@LIMITFLAG@" ]; then
   echo 'API Error: 429 rate limit exceeded' >&2
   exit 1
 fi
@@ -184,17 +190,17 @@ else
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"produce feature.txt now"}],"spec":"one file"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo 'I finished this turn.'
 fi
-`)
-	worker := fake(t, bin, "worker", `input=$(cat)
+`))
+	worker := fake(t, bin, "worker", flagRef.Replace(`input=$(cat)
 case "$input" in
  *'produce feature.txt now'*)
-   if [ -n "$TEST_SECONDARY" ]; then echo secondary > feature.txt
+   if [ -f "@SECONDARYFLAG@" ]; then echo secondary > feature.txt
    else echo complete > feature.txt; fi ;;
  *) exit 21 ;;
 esac
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_done","arguments":{"summary":"wrote file"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo 'I finished this turn.'
-`)
+`))
 	reviewer := fake(t, bin, "reviewer", `cat >/dev/null
 test -f feature.txt || exit 22
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_approve","arguments":{"summary":"verified"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
@@ -209,9 +215,9 @@ echo 'I finished this turn.'
 	if e != nil {
 		t.Fatal(e)
 	}
-	t.Setenv("TEST_RATELIMIT", "1")
+	os.WriteFile(limitFlag, nil, 0o600)
 	resServe(t, httpd.URL, runtime, models)
-	t.Setenv("TEST_RATELIMIT", "")
+	os.Remove(limitFlag)
 
 	// The failed unit reads as an automatic wait — reason, attempt count,
 	// absolute next retry, no human to-do, slot released.
@@ -272,9 +278,9 @@ echo 'I finished this turn.'
 	if e != nil {
 		t.Fatal(e)
 	}
-	t.Setenv("TEST_SECONDARY", "1")
+	os.WriteFile(secondaryFlag, nil, 0o600)
 	resServe(t, httpd.URL, runtime, models)
-	t.Setenv("TEST_SECONDARY", "")
+	os.Remove(secondaryFlag)
 	if closed, e := desk.Item(ctx, pr.Name, b.ID); e != nil || closed.Status != "closed" {
 		t.Fatalf("the second unit must complete serially while the first waits: %+v %v", closed, e)
 	}
@@ -379,21 +385,27 @@ func TestResilienceHostedCIFailureFixAndMerge(t *testing.T) {
 	defer httpd.Close()
 
 	bin := t.TempDir()
+	// The managed model-launch environment is an explicit allowlist (#1015):
+	// the failed head travels to the fixture scripts through a file whose
+	// path is baked into the scripts, written once the failure is observed.
+	headFile := filepath.Join(t.TempDir(), "failed-head")
+	headFileRef := strings.NewReplacer("@HEADFILE@", headFile)
 	// The Lead distinguishes its own new assignment from a follow-up review
 	// by its member TMPDIR flag files — never by prompt history — and the
 	// fix round refuses to dispatch until the diagnosis with the failed
 	// job, its root-cause tail and the bound head is really in its input.
-	lead := fake(t, bin, "lead", `in=$(mktemp "$TMPDIR/lead-in-XXXXXXXX")
+	lead := fake(t, bin, "lead", headFileRef.Replace(`in=$(mktemp "$TMPDIR/lead-in-XXXXXXXX")
 cat > "$in" || exit 22
-marker="$TMPDIR/assigned-$TEST_FAILED_HEAD"
+failed_head=$(cat "@HEADFILE@" 2>/dev/null || true)
+marker="$TMPDIR/assigned-$failed_head"
 if test -f "$marker"; then
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_review","arguments":{"summary":"integrate the fix"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
   echo 'I finished this turn.'
-elif test -n "$TEST_FAILED_HEAD"; then
+elif test -n "$failed_head"; then
   grep -q 'Hosted CI failed' "$in" || exit 25
   grep -q 'ci/go' "$in" || exit 26
   grep -q 'cannot find package fmt' "$in" || exit 27
-  grep -q "$TEST_FAILED_HEAD" "$in" || exit 27
+  grep -q "$failed_head" "$in" || exit 27
   touch "$marker"
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"apply the CI fix"}],"spec":"fix per diagnosis"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
   echo 'I finished this turn.'
@@ -402,7 +414,7 @@ else
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"create feature.txt"}],"spec":"one file"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
   echo 'I finished this turn.'
 fi
-`)
+`))
 	worker := fake(t, bin, "worker", `input=$(cat)
 case "$input" in
  *'apply the CI fix'*) echo fix >> feature.txt ;;
@@ -415,17 +427,18 @@ echo 'I finished this turn.'
 	// The reviewer approves the first real candidate once; on every later
 	// review of the same issue it confirms the real fix content before
 	// approving — never a stale candidate.
-	reviewer := fake(t, bin, "reviewer", `in=$(mktemp "$TMPDIR/reviewer-in-XXXXXXXX")
+	reviewer := fake(t, bin, "reviewer", headFileRef.Replace(`in=$(mktemp "$TMPDIR/reviewer-in-XXXXXXXX")
 cat > "$in" || exit 22
+failed_head=$(cat "@HEADFILE@" 2>/dev/null || true)
 test -f feature.txt || exit 22
-if test -n "$TEST_FAILED_HEAD"; then
+if test -n "$failed_head"; then
   grep -q fix feature.txt || exit 25
   grep -q "ci/go" "$in" || exit 25
-  grep -q "$TEST_FAILED_HEAD" "$in" || exit 25
+  grep -q "$failed_head" "$in" || exit 25
 fi
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_approve","arguments":{"summary":"verified"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
 echo 'I finished this turn.'
-`)
+`))
 	models := p.Models{Lead: lead, Worker: worker, Reviewer: reviewer, MaxWorkers: 1, TimeoutSeconds: 20}
 	runtime := t.TempDir()
 
@@ -433,7 +446,7 @@ echo 'I finished this turn.'
 	if e != nil {
 		t.Fatal(e)
 	}
-	t.Setenv("TEST_FAILED_HEAD", "") // replaced after the failure is observed
+	os.WriteFile(headFile, nil, 0o600) // empty: replaced after the failure is observed
 
 	// Round 1: the hosted gate fails exactly once on the published candidate.
 	resServe(t, httpd.URL, runtime, models)
@@ -441,7 +454,7 @@ echo 'I finished this turn.'
 	if failedHead == "" {
 		t.Fatal("the injected failure never saw a candidate head")
 	}
-	t.Setenv("TEST_FAILED_HEAD", failedHead)
+	os.WriteFile(headFile, []byte(failedHead), 0o600)
 	if _, e := gitE(t, pr.Path, "show", "main:feature.txt"); e == nil {
 		t.Fatal("a failed hosted CI must never merge")
 	}

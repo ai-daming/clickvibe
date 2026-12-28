@@ -150,7 +150,30 @@ func TestPullToMerge(t *testing.T) {
 		}
 	}))
 	defer upstream.Close()
-	t.Setenv("TEST_UPSTREAM", upstream.URL)
+	// The managed model-launch environment is an explicit allowlist (#1015):
+	// the fixture script bakes the upstream URL in as a literal instead of
+	// relying on an ambient host variable reaching the model process.
+	workerScript := strings.Replace(`input=$(cat)
+# Even if a project path is known to the model, its sandbox cannot write
+# in either Server-owned directory.
+for server_path do
+ if ( : > "$server_path" ) 2>/dev/null; then
+   echo "model could write to a Server directory" >&2
+   exit 29
+ fi
+done
+case "$input" in
+ *'Agent: one'*)
+   curl -fsS --noproxy '*' -X POST "@UPSTREAM@"
+   echo complete > feature.txt
+   printf "worker evidence" > "$CV_ARTIFACT_DIR/report.txt" ;;
+ *'Agent: two'*) echo docs > docs.txt ;;
+ *) exit 21 ;;
+esac
+test ! -f upstream.txt || exit 24
+curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_done","arguments":{"summary":"wrote file"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
+echo 'I finished this turn.'
+`, "@UPSTREAM@", upstream.URL, 1)
 	pr.Checks = append(pr.Checks, []string{"test", "-f", "upstream.txt"})
 	archive := t.TempDir()
 	desk, _ := open(t, pr, archive)
@@ -179,27 +202,7 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 echo 'I finished this turn.'
 fi
 `),
-		Worker: append(fake(t, bin, "worker", `input=$(cat)
-# Even if a project path is known to the model, its sandbox cannot write
-# in either Server-owned directory.
-for server_path do
- if ( : > "$server_path" ) 2>/dev/null; then
-   echo "model could write to a Server directory" >&2
-   exit 29
- fi
-done
-case "$input" in
- *'Agent: one'*)
-   curl -fsS --noproxy '*' -X POST "$TEST_UPSTREAM"
-   echo complete > feature.txt
-   printf "worker evidence" > "$CV_ARTIFACT_DIR/report.txt" ;;
- *'Agent: two'*) echo docs > docs.txt ;;
- *) exit 21 ;;
-esac
-test ! -f upstream.txt || exit 24
-curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_done","arguments":{"summary":"wrote file"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
-echo 'I finished this turn.'
-`), filepath.Join(pr.Path, "runner-write-probe"), filepath.Join(archive, "runner-write-probe")),
+		Worker: append(fake(t, bin, "worker", workerScript), filepath.Join(pr.Path, "runner-write-probe"), filepath.Join(archive, "runner-write-probe")),
 		Reviewer: fake(t, bin, "reviewer", `cat >/dev/null
 test -f feature.txt && test -f docs.txt && test -f upstream.txt || exit 22
 curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_approve","arguments":{"summary":"verified both"}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
