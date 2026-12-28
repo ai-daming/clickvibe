@@ -28,24 +28,50 @@ const toolsMarkerContent = "clickvibe managed tool cache\n"
 type ToolCacheSpec struct {
 	Env    string
 	Subdir string
+	// Shared marks variables whose target holds only regenerable downloads
+	// and may safely live under the shared managed tool cache root. Variables
+	// without Shared name per-identity tool homes that mix downloads with
+	// init scripts, tool configuration, credentials and daemon/session state;
+	// they must always resolve to a task-private path so one member's writes
+	// never change another member's execution or review result.
+	Shared bool
 }
+
 
 // ToolCacheSpecs is the single authoritative list of tool cache variables
 // managed across tasks. pnpm 10 and 12 each honour their own metadata and
 // store variables; Yarn Berry stores metadata under YARN_GLOBAL_FOLDER.
 var ToolCacheSpecs = []ToolCacheSpec{
-	{Env: "GOMODCACHE", Subdir: "go-mod"},
-	{Env: "npm_config_cache", Subdir: "npm"},
-	{Env: "npm_config_cache_dir", Subdir: "pnpm-cache"},
-	{Env: "npm_config_store_dir", Subdir: "pnpm"},
-	{Env: "PIP_CACHE_DIR", Subdir: "pip"},
-	{Env: "PLAYWRIGHT_BROWSERS_PATH", Subdir: "playwright"},
-	{Env: "PNPM_CONFIG_CACHE_DIR", Subdir: "pnpm-cache"},
-	{Env: "PNPM_CONFIG_STORE_DIR", Subdir: "pnpm"},
-	{Env: "YARN_GLOBAL_FOLDER", Subdir: "yarn"},
-	{Env: "YARN_CACHE_FOLDER", Subdir: filepath.Join("yarn", "cache")},
+	{Env: "GOMODCACHE", Subdir: "go-mod", Shared: true},
+	{Env: "npm_config_cache", Subdir: "npm", Shared: true},
+	{Env: "npm_config_cache_dir", Subdir: "pnpm-cache", Shared: true},
+	{Env: "npm_config_store_dir", Subdir: "pnpm", Shared: true},
+	{Env: "PIP_CACHE_DIR", Subdir: "pip", Shared: true},
+	{Env: "PLAYWRIGHT_BROWSERS_PATH", Subdir: "playwright", Shared: true},
+	{Env: "PNPM_CONFIG_CACHE_DIR", Subdir: "pnpm-cache", Shared: true},
+	{Env: "PNPM_CONFIG_STORE_DIR", Subdir: "pnpm", Shared: true},
+	{Env: "YARN_GLOBAL_FOLDER", Subdir: "yarn", Shared: true},
+	{Env: "YARN_CACHE_FOLDER", Subdir: filepath.Join("yarn", "cache"), Shared: true},
+	// Gradle cannot redirect its download cache out of the user home, and
+	// that home also holds init scripts, gradle.properties credentials and
+	// the daemon registry: keep it task-private. Maven's shareable local
+	// repository is handled separately via MAVEN_OPTS; MAVEN_USER_HOME
+	// itself holds settings.xml and security credentials.
 	{Env: "GRADLE_USER_HOME", Subdir: "gradle"},
 	{Env: "MAVEN_USER_HOME", Subdir: "maven"},
+}
+
+// SharedToolCacheSpecs returns the specs whose targets hold only
+// regenerable downloads and may live under the shared managed tool cache
+// root. Identity-scoped tool homes (Gradle, Maven user homes) are excluded.
+func SharedToolCacheSpecs() []ToolCacheSpec {
+	var out []ToolCacheSpec
+	for _, s := range ToolCacheSpecs {
+		if s.Shared {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // MavenRepoSubdir holds the local Maven repository pointed to by MAVEN_OPTS.
