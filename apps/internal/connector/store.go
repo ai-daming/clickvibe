@@ -277,6 +277,15 @@ type conversation struct {
 	// the delivery-recovery fact for the per-start progress card — see
 	// sendScopeGroupCard. Absent in older state files reads as none.
 	ScopeGroupCards map[string]scopeCardSlot `json:"scope_group_cards,omitempty"`
+	// ProgFacts (#957) keeps, per actual issue, the last confirmed progress
+	// tick the connector rendered (stage phrase, decision flag, terminal
+	// flag). It is the durable projection of the existing OnProgress facts —
+	// no new status source — so the per-start group card derives each
+	// issue's runtime display (待领取 before the first tick, then the
+	// authoritative stage) and stays stable across restarts. Written only
+	// from a confirmed render in markProgress; absent in older state files
+	// reads as none.
+	ProgFacts map[string]scopeProgFact `json:"prog_facts,omitempty"`
 	// StartCard (#957) is the newest confirmed「开始开发」card slot: the
 	// round token it was delivered for, its provider message id and the
 	// content digest it provably renders. reconcileScopeCards uses it to
@@ -311,6 +320,16 @@ type conversation struct {
 type scopeCardSlot struct {
 	ID      string `json:"id,omitempty"`
 	Version string `json:"version,omitempty"`
+}
+
+// scopeProgFact is one issue's last confirmed progress tick as the group
+// card derives it (#957): the Server's authoritative stage phrase plus the
+// decision and terminal flags. Stage empty means no confirmed tick yet —
+// the display then names the queue state (待领取).
+type scopeProgFact struct {
+	Stage       string `json:"stage,omitempty"`
+	NeedsAction bool   `json:"needs_action,omitempty"`
+	Terminal    bool   `json:"terminal,omitempty"`
 }
 
 // startCardSlot is the conversation's newest confirmed「开始开发」card
@@ -501,6 +520,34 @@ func (c *conversation) setActionCardFor(issue, id, key string) {
 		}
 		c.ActionCards[issue] = fsActionCardSlot{ID: id, Key: key}
 	}
+}
+
+// setProgFact records one issue's last confirmed progress tick (#957).
+// Caller holds eng.mu.
+func (c *conversation) setProgFact(issue string, s protocol.ProgressSummary) {
+	if c.ProgFacts == nil {
+		c.ProgFacts = map[string]scopeProgFact{}
+	}
+	c.ProgFacts[issue] = scopeProgFact{Stage: s.Stage, NeedsAction: s.NeedsAction, Terminal: s.Terminal}
+}
+
+// scopeRuntimeLabel derives the group card's runtime display label for one
+// actual issue from the durable progress facts (#957) — never a second
+// status source: before the first confirmed tick the released item sits in
+// the queue (待领取); afterwards the last authoritative stage wins, with
+// the decision and terminal flags named explicitly. Caller holds eng.mu.
+func (c *conversation) scopeRuntimeLabel(issue string) string {
+	f, ok := c.ProgFacts[issue]
+	if !ok || f.Stage == "" {
+		return "待领取"
+	}
+	switch {
+	case f.Terminal:
+		return "已完成"
+	case f.NeedsAction:
+		return "待拍板"
+	}
+	return clipRunes(f.Stage, 40)
 }
 
 // progressAttemptFor returns the issue's runtime attempt state, creating

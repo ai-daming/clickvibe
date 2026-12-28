@@ -304,6 +304,7 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 			pt := c.progressAttemptFor(issue)
 			pt.last, pt.shown, pt.at = copyProgress(s), copyProgress(s), now
 			pt.uncertain = false
+			c.setProgFact(issue, s)
 		}
 		saveErr := h.eng.st.save()
 		h.eng.mu.Unlock()
@@ -316,6 +317,9 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		// The shared fsRef ledger entry records outside eng.mu: recordFSRef
 		// takes the lock itself (the hub's standing lock convention).
 		h.recordCardFSRef(cid, project, issue, id, "progress", true)
+		// The first confirmed tick transitions the start group card's item
+		// line from 待领取 to this stage (#957), version-gated and in place.
+		h.refreshScopeGroupsForIssue(cid, issue)
 		return
 	}
 	card := h.progressCard(issue, s, root)
@@ -353,6 +357,11 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	// so quoting never keeps the stale pre-issue locator. A failed or
 	// unknown PATCH above records nothing.
 	h.bindStartCardFSRef(cid, project, issue, cardID, true)
+	// The confirmed stage transition patches the start group card's item
+	// line in place (#957): 待领取 → stage → 待拍板/已完成, version-gated,
+	// never a second card, and the per-issue card above stays the only
+	// writer of its own display.
+	h.refreshScopeGroupsForIssue(cid, issue)
 }
 
 // markProgress records one successfully rendered summary on the issue's
@@ -366,6 +375,9 @@ func (h *feishuHub) markProgress(convID, issue string, s protocol.ProgressSummar
 		pt := c.progressAttemptFor(issue)
 		pt.last, pt.shown, pt.at = copyProgress(s), copyProgress(s), at
 		pt.uncertain = false
+		// The durable per-issue projection (#957) the start group card
+		// derives its runtime display from — one fact, one writer.
+		c.setProgFact(issue, s)
 	}
 }
 

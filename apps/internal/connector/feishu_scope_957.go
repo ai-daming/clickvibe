@@ -116,7 +116,10 @@ func scopeItemStateLabel(it ScopeItemOutcome) string {
 // token valid on failure); a completed group carries no button. One button
 // only, bound exactly like the original「开始开发」entry, so the existing
 // ownership, signature, replay and expiry checks all apply unchanged.
-func (h *feishuHub) scopeGroupCard(root string, g StartGroup, retryRound string) map[string]any {
+// runtime maps each item's actual issue ID to its runtime display label
+// (scopeRuntimeLabel, derived only from the durable progress facts); an
+// issue with no entry falls back to its Desk opening-state label.
+func (h *feishuHub) scopeGroupCard(root string, g StartGroup, retryRound string, runtime map[string]string) map[string]any {
 	// A fully withdrawn group has nothing to resume: no retry entry, even
 	// on a still-valid token.
 	if g.WithdrawnOnly() {
@@ -155,7 +158,15 @@ func (h *feishuHub) scopeGroupCard(root string, g StartGroup, retryRound string)
 			}
 			line += " "
 		}
-		line += scopeItemStateLabel(it)
+		// A released item's live state is the actual issue's authoritative
+		// progress (#957): 待领取 before the first confirmed tick, then the
+		// last stage (执行中，待拍板，已完成). The Desk opening label keeps
+		// governing items not yet released and withdrawn ones.
+		if label, ok := runtime[it.IssueID]; ok && it.State == protocol.DeskItemReleased && !it.Withdrawn {
+			line += label
+		} else {
+			line += scopeItemStateLabel(it)
+		}
 		if len(it.DependsOn) > 0 {
 			line += "｜依赖：" + clipRunes(strings.Join(it.DependsOn, "、"), 120)
 		}
@@ -258,14 +269,16 @@ func (h *feishuHub) feishuConvForJob(chat, root, user string) *conversation {
 // notifyScopeCardsAfterRound reconciles every #957 card this round may
 // have durably changed, against the conversation's durable facts:
 //
-//   - the start group card of the newest group (a natural-language
-//     authorized start appends its own group) and, distinct from it, the
-//     group bound to the conversation's still-valid DevRound (a
-//     natural-language resume or withdrawal changed that group's receipt
-//     in place). Each send is version-gated inside sendScopeGroupCard — a
-//     confirmed, unchanged receipt performs no write, so an ordinary
-//     unrelated follow-up never re-delivers a card, while a changed
-//     receipt patches the already delivered card in place.
+//   - every durable start group whose rendered content differs from its
+//     recorded card slot: the version-gated sendScopeGroupCard diffs the
+//     freshly rendered card against the slot's confirmed version, so a
+//     natural-language resume or withdrawal patches the previously sent
+//     card in place, an unchanged receipt performs no write (no
+//     re-delivery on ordinary follow-ups or replayed callbacks), and an
+//     OLDER group whose withdrawal or retry validity changed after the
+//     DevRound was cleared (replacement, pause) is still caught — the
+//     durable diff over all groups never relies on a newest/still-active
+//     lookup.
 //   - the「开始开发」card slot: when the recorded card's round token is no
 //     longer the conversation's valid one (replaced by a newer converged
 //     round, cleared by a follow-up, or paused), the old card is patched
@@ -285,17 +298,14 @@ func (h *feishuHub) notifyScopeCardsAfterRound(chat, root, user string) {
 	}
 	convID := c.ID
 	h.eng.mu.Lock()
+	// The durable diff (#957): every group is re-rendered and version-gated
+	// inside sendScopeGroupCard, so exactly the groups whose receipts (or
+	// whose retry validity against the current DevRound) changed get
+	// patched — including an older group a newest/still-active lookup
+	// would miss after the DevRound was cleared.
 	var gids []string
-	if len(c.StartGroups) > 0 {
-		gids = append(gids, c.StartGroups[len(c.StartGroups)-1].ID)
-	}
-	if c.DevRound != "" {
-		for _, g := range c.StartGroups {
-			if g.Round == c.DevRound && (len(gids) == 0 || gids[0] != g.ID) {
-				gids = append(gids, g.ID)
-				break
-			}
-		}
+	for _, g := range c.StartGroups {
+		gids = append(gids, g.ID)
 	}
 	var old *startCardSlot
 	if c.StartCard != nil && validFsID(c.StartCard.ID) && c.StartCard.ID != fsScopeGroupSentinel && c.StartCard.Round != c.DevRound {
@@ -409,12 +419,26 @@ func (h *feishuHub) sendScopeGroupCard(convID, root, groupID, eventID string) {
 	}
 	var retry string
 	cardID, shown := "", ""
+	var runtime map[string]string
 	if c := h.eng.st.st.Convs[convID]; c != nil {
 		if !g.WithdrawnOnly() && c.DevRound != "" && c.DevRound == g.Round {
 			retry = c.DevRound
 		}
 		slot := c.scopeGroupCardFor(g.ID)
 		cardID, shown = slot.ID, slot.Version
+		// The runtime display labels derive only from the durable progress
+		// facts (#957): 待领取 before the first confirmed tick, then each
+		// issue's last authoritative stage. Derived under the same lock that
+		// read the receipt, so the rendered card is self-consistent.
+		for _, it := range g.Items {
+			if it.IssueID == "" {
+				continue
+			}
+			if runtime == nil {
+				runtime = map[string]string{}
+			}
+			runtime[it.IssueID] = c.scopeRuntimeLabel(it.IssueID)
+		}
 		if cardID == "" {
 			// Reserve the slot before any network, like the per-issue
 			// progress card: from now on a restart, an unknown outcome or a
@@ -431,7 +455,7 @@ func (h *feishuHub) sendScopeGroupCard(convID, root, groupID, eventID string) {
 	}
 	h.eng.mu.Unlock()
 
-	card := h.scopeGroupCard(root, g, retry)
+	card := h.scopeGroupCard(root, g, retry, runtime)
 	version := cardVersion(card)
 	key := fsScopeGroupSendKey(root, g.ID)
 	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
@@ -508,4 +532,38 @@ func (h *feishuHub) sendScopeGroupCard(convID, root, groupID, eventID string) {
 	}
 	h.eng.mu.Unlock()
 	h.recordCardFSRef(convID, h.cfg.Project, "", id, "start", false)
+}
+
+// refreshScopeGroupsForIssue re-renders exactly the start groups whose
+// durable receipts contain this actual issue (#957), after a confirmed
+// progress tick changed its runtime fact. Called outside every lock after
+// onProgress's own bounded network step; each group's send is version-gated
+// inside sendScopeGroupCard, so an unchanged group performs no write and a
+// changed group is patched in place — never a second card. A reused issue
+// shared by two starts patches every group that references it, so both
+// cards stay truthful. The original per-issue progress cards are untouched:
+// their own writer remains onProgress. Never blocks and never sends for an
+// unknown conversation or an issue bound to no group.
+func (h *feishuHub) refreshScopeGroupsForIssue(convID, issue string) {
+	h.eng.mu.Lock()
+	var root string
+	var gids []string
+	if c := h.eng.st.st.Convs[convID]; c != nil && issue != "" {
+		root = c.Root
+		for _, g := range c.StartGroups {
+			for _, it := range g.Items {
+				if it.IssueID == issue {
+					gids = append(gids, g.ID)
+					break
+				}
+			}
+		}
+	}
+	h.eng.mu.Unlock()
+	if root == "" {
+		return
+	}
+	for _, gid := range gids {
+		h.sendScopeGroupCard(convID, root, gid, "")
+	}
 }
