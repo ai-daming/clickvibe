@@ -710,12 +710,18 @@ func (h *feishuHub) process(job fsJob) {
 	if err == nil && turn.Item == nil && turn.DevRound != "" {
 		root := job.Root
 		h.eng.mu.Lock()
-		if c := h.eng.st.st.Convs[turn.ConversationID]; c != nil && job.Kind == fsChatP2P {
-			root = c.Root
+		var as *ActiveScope
+		if c := h.eng.st.st.Convs[turn.ConversationID]; c != nil {
+			if job.Kind == fsChatP2P {
+				root = c.Root
+			}
+			// #957: the start card renders the conversation's durable exact
+			// scope — the same fact the authorization and the execution use.
+			as = c.ActiveScope
 		}
 		h.eng.mu.Unlock()
 		key := "feishu-" + job.MsgID + "-start"
-		card := h.startCard(root, turn.DevRound)
+		card := h.scopeStartCard(root, turn.DevRound, as)
 		f := auditFact{Project: routeProject, Entry: auditEntryStartCard, RequestID: key,
 			Version: cardVersion(card), Outcome: auditSent,
 			Effect: "round=" + turn.DevRound}
