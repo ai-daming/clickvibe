@@ -474,10 +474,25 @@ var prepareIssueTool = modeltools.Definition{Name: "cv_prepare_issue", Descripti
 // Both calls read through the round's fixed-project callbacks; failures come
 // back as retriable tool errors and the round continues.
 func (a *issueAccess) tools(h modeltools.Handler) modeltools.Handler {
-	h.Definitions = append(h.Definitions, issuesTool, prepareIssueTool)
+	h.Definitions = append(h.Definitions, issuesTool, prepareIssueTool, issueHistoryTool)
 	next := h.Call
 	h.Call = func(id, name string, args json.RawMessage) modeltools.Result {
 		switch name {
+		case "cv_issue_version":
+			var q struct {
+				ID      string `json:"id"`
+				Version string `json:"version"`
+			}
+			dec := json.NewDecoder(strings.NewReader(string(args)))
+			dec.DisallowUnknownFields()
+			if dec.Decode(&q) != nil || strings.TrimSpace(q.ID) == "" {
+				return modeltools.Reply("", errors.New("参数无效：需要工单 ID"))
+			}
+			text, err := a.issueVersion(a.ctx, strings.TrimSpace(q.ID), q.Version)
+			if err != nil {
+				return modeltools.Reply("", err)
+			}
+			return modeltools.Reply(text, nil)
 		case "cv_issues":
 			var q struct {
 				ID string `json:"id"`

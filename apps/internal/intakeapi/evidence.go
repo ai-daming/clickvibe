@@ -30,6 +30,14 @@ type DeliveryEvidence struct {
 	GatePassed bool            `json:"gate_passed,omitempty"`
 	Manual     bool            `json:"manual,omitempty"`
 	Review     *ReviewEvidence `json:"review,omitempty"`
+	// #958 version anchor: the delivered round's own PR identity recorded on
+	// the delivery (never the issue's later, moved PR). A follow-up compares
+	// these against the issue's current PR/evidence to tell whether the
+	// current record still describes the delivered version.
+	PRURL    string `json:"pr_url,omitempty"`
+	PRHead   string `json:"pr_head,omitempty"`
+	PRBase   string `json:"pr_base,omitempty"`
+	PRMerged bool   `json:"pr_merged,omitempty"`
 }
 
 // ReviewEvidence is the delivered formal review's display-redacted
