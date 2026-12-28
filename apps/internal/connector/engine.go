@@ -64,6 +64,12 @@ type Turn struct {
 	// only a system receipt. Confirming that receipt does not disclose the
 	// model output, so the shared-topic pending-disclosure flag stays set.
 	NoteRelay bool `json:"note_relay,omitempty"`
+	// ModelReply marks a round whose reply text is the round's raw model
+	// output (an ordinary answer/clarification, delivered verbatim) rather
+	// than a result hint replacing it (#999). Only such a fully confirmed
+	// delivery proves the shared native session's content is public to the
+	// topic, so only it may drop the pending-disclosure flag.
+	ModelReply bool `json:"model_reply,omitempty"`
 }
 
 // ConvView is an owner-readable snapshot of a conversation.
