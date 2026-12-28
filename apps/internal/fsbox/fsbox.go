@@ -126,11 +126,15 @@ type Alias struct {
 
 // layout is the validated canonical path set of one Spec.
 type layout struct {
-	dir      string
-	readOnly []bind // system, spec read-only, then dir when ReadOnlyDir
-	writable []bind // dir first when writable, then spec writable
-	hide     []string
-	tmpfs    []string
+	dir          string
+	readOnly     []bind   // system, spec read-only, then dir when ReadOnlyDir
+	nSystemRO    int      // readOnly[:nSystemRO] are the system runtime binds
+	writable     []bind   // dir first when writable, then spec writable
+	hide         []string // user Hide and mount masks, applied after all binds
+	hideInternal []string // /usr/local-style masks, applied right after the system binds so grants inside them can be created
+	rebindRO     []bind   // authorized child grants re-applied after the masks
+	rebindRW     []bind
+	tmpfs        []string
 }
 
 // bind pairs a host path with its sandbox path (they differ when a system
@@ -190,7 +194,17 @@ func Argv(argv []string, spec Spec) ([]string, error) {
 		out = append(out, "--tmpfs", t)
 	}
 	out = append(out, "--chdir", l.dir)
-	for _, b := range l.readOnly {
+	// System runtime binds first, then the internal runtime masks: a grant
+	// strictly inside a masked tree (an authorized tool under /usr/local)
+	// must have its destination created on the empty mask, not inside the
+	// read-only bound parent.
+	for _, b := range l.readOnly[:l.nSystemRO] {
+		out = append(out, "--ro-bind", b.host, b.box)
+	}
+	for _, h := range l.hideInternal {
+		out = append(out, "--tmpfs", h)
+	}
+	for _, b := range l.readOnly[l.nSystemRO:] {
 		out = append(out, "--ro-bind", b.host, b.box)
 	}
 	for _, b := range l.writable {
@@ -200,6 +214,16 @@ func Argv(argv []string, spec Spec) ([]string, error) {
 	// bound directory.
 	for _, h := range l.hide {
 		out = append(out, "--tmpfs", h)
+	}
+	// Authorized child grants inside a masked mounted tree are re-applied
+	// after the mask: bubblewrap applies mounts in argv order, so the child
+	// survives the mask of the mounted tree around it while the mount's
+	// other content stays hidden (Issue #1017).
+	for _, b := range l.rebindRO {
+		out = append(out, "--ro-bind", b.host, b.box)
+	}
+	for _, b := range l.rebindRW {
+		out = append(out, "--bind", b.host, b.box)
 	}
 	out = append(out, "--")
 	return append(out, argv...), nil
@@ -265,6 +289,7 @@ func validate(spec Spec) (layout, error) {
 			cover(b)
 		}
 	}
+	l.nSystemRO = len(l.readOnly)
 
 	seen := map[string]bool{}
 	for i, w := range spec.Writable {
@@ -397,36 +422,89 @@ func validate(spec Spec) (layout, error) {
 	// System runtime minimization, applied after every grant is validated:
 	// a bound /usr is masked at /usr/local (host-installed tools, not
 	// distribution runtime) and a bound /etc/ssl at /etc/ssl/private (host
-	// TLS private keys). An explicit caller tmpfs or writable grant of the
-	// same path overrides the mask; the mask applies only when its parent
-	// is actually bound. See internalHides.
+	// TLS private keys). The mask is computed against every projected
+	// destination that exposes the parent, so an aliased /usr is masked at
+	// its aliased path too — one authoritative runtime boundary, not a
+	// canonical-path special case (Issue #1017). An explicit grant that
+	// covers the projected mask path replaces it; a grant strictly inside
+	// the masked path (an authorized tool under /usr/local/bin, say) keeps
+	// the mask and is re-applied after it, like a nested child grant under
+	// a mounted tree. See internalHides.
+	allBinds := append(append([]bind{}, l.readOnly...), l.writable...)
+	writableSet := map[string]bool{}
+	for _, b := range l.writable {
+		writableSet[b.host+"\x00"+b.box] = true
+	}
 	if spec.SystemRuntime {
 		for _, h := range internalHides {
 			p := filepath.Clean(h)
-			covered := false
-			for _, t := range l.tmpfs {
-				if t == p {
-					covered = true
-				}
-			}
-			for _, w := range l.writable {
-				if containsPath(w.box, p) {
-					covered = true
-				}
-			}
-			if covered || !insideExposed(exposed, p) {
+			if !insideExposed(exposed, p) {
 				continue
 			}
-			l.hide = append(l.hide, p)
+			for _, b := range allBinds {
+				if !containsPath(b.host, p) {
+					continue // this bind does not expose the mask parent
+				}
+				proj := b.box + p[len(b.host):]
+				covered := false
+				for _, t := range l.tmpfs {
+					if t == proj {
+						covered = true
+					}
+				}
+				for _, w := range l.writable {
+					if containsPath(w.box, proj) {
+						covered = true // write authority covering the mask path wins
+					}
+				}
+				for _, r := range l.readOnly {
+					if r.box == proj {
+						covered = true // an explicit grant replaces the ambient mask
+					}
+				}
+				if covered {
+					continue
+				}
+				l.hideInternal = append(l.hideInternal, proj)
+				for _, c := range allBinds {
+					if c.box == proj || !containsPath(proj, c.box) {
+						continue // not a grant strictly inside the masked path
+					}
+					dup := false
+					for _, r := range l.rebindRO {
+						if r.host == c.host && r.box == c.box {
+							dup = true
+							break
+						}
+					}
+					for _, r := range l.rebindRW {
+						if r.host == c.host && r.box == c.box {
+							dup = true
+							break
+						}
+					}
+					if dup {
+						continue
+					}
+					if writableSet[c.host+"\x00"+c.box] {
+						l.rebindRW = append(l.rebindRW, c)
+					} else {
+						l.rebindRO = append(l.rebindRO, c)
+					}
+				}
+			}
 		}
 	}
 
 	// Mounted trees never enter through a bound parent: bubblewrap binds
 	// are recursive (rbind), so every mount point the kernel reports under
 	// a bound path is masked automatically with an empty tmpfs (recursive
-	// bind aliases, unauthorized submounts). Mounts are read once here;
-	// the mask set is part of the built argv, so a caller that mounts into
-	// a granted path after building the argv must build a fresh argv.
+	// bind aliases, unauthorized submounts); only an exact bind of the
+	// mount root keeps the tree, and a grant strictly inside a mounted
+	// tree is re-applied after the mask of its mounted parent. Mounts are
+	// read once here; the mask set is part of the built argv, so a caller
+	// that mounts into a granted path after building the argv must build a
+	// fresh argv.
 	mounts, err := mountPoints()
 	if err != nil {
 		return layout{}, fmt.Errorf("fsbox mount table: %w", err)
@@ -436,15 +514,25 @@ func validate(spec Spec) (layout, error) {
 		tmpfsSet[t] = true
 	}
 	hiddenSet := map[string]bool{}
-	for _, h := range l.hide {
+	for _, h := range append(append([]string{}, l.hide...), l.hideInternal...) {
 		hiddenSet[h] = true
 	}
-	allBinds := append(append([]bind{}, l.readOnly...), l.writable...)
-	masks := mountMasks(mounts, allBinds, tmpfsSet, hiddenSet)
+	allBinds = append(append([]bind{}, l.readOnly...), l.writable...)
+	masks, rebinds := mountMasks(mounts, allBinds, tmpfsSet, hiddenSet)
 	if len(masks) > maxMountMasks {
 		return layout{}, fmt.Errorf("fsbox mount table: %d mounted trees under bound paths exceed the %d-mask bound; narrow the grants", len(masks), maxMountMasks)
 	}
 	l.hide = append(l.hide, masks...)
+	// A masked mounted tree must not take an authorized child grant with
+	// it: rebinds are re-applied after the masks, read-only or writable as
+	// the original grant was.
+	for _, c := range rebinds {
+		if writableSet[c.host+"\x00"+c.box] {
+			l.rebindRW = append(l.rebindRW, c)
+		} else {
+			l.rebindRO = append(l.rebindRO, c)
+		}
+	}
 	return l, nil
 }
 

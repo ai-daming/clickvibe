@@ -358,20 +358,110 @@ func TestMountMasksSubmounts(t *testing.T) {
 	binds := []bind{{"/h/work", "/h/work"}}
 	tmpfs := map[string]bool{}
 	hidden := map[string]bool{}
-	got := mountMasks([]string{
+	masks, rebinds := mountMasks([]string{
 		"/", "/proc", "/h/work", // bind root itself: no mask
 		"/h/work/alias",    // recursive alias: masked
 		"/h/work/mnt/deep", // nested mount: masked
 		"/h/other",         // outside the bind: ignored
 	}, binds, tmpfs, hidden)
 	want := []string{"/h/work/alias", "/h/work/mnt/deep"}
-	if strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("mountMasks = %v, want %v", got, want)
+	if strings.Join(masks, ",") != strings.Join(want, ",") || len(rebinds) != 0 {
+		t.Fatalf("mountMasks = %v, %v, want %v, none", masks, rebinds, want)
 	}
-	// An explicit grant at or inside the mount point wins over the mask.
-	got = mountMasks([]string{"/h/work/alias"}, append(binds, bind{"/h/work/alias/data", "/h/work/alias/data"}), tmpfs, hidden)
-	if len(got) != 0 {
-		t.Fatalf("explicit grant inside mount must suppress the mask: %v", got)
+
+	// Only an exact bind of the mount root authorizes the whole mounted
+	// tree: nothing is masked and nothing is re-applied.
+	withRoot := append(append([]bind{}, binds...), bind{"/h/work/alias", "/h/work/alias"})
+	masks, rebinds = mountMasks([]string{"/h/work/alias"}, withRoot, tmpfs, hidden)
+	if len(masks) != 0 || len(rebinds) != 0 {
+		t.Fatalf("exact mount-root bind must keep the tree: %v, %v", masks, rebinds)
+	}
+
+	// A grant strictly inside a mounted tree must not unmask its mounted
+	// parent: the parent destination is masked and the child bind is
+	// re-applied after the mask (Issue #1017 boundary fix).
+	withChild := append(append([]bind{}, binds...), bind{"/h/work/alias/data", "/h/work/alias/data"})
+	masks, rebinds = mountMasks([]string{"/h/work/alias"}, withChild, tmpfs, hidden)
+	if strings.Join(masks, ",") != "/h/work/alias" {
+		t.Fatalf("mounted parent not masked despite nested child grant: %v", masks)
+	}
+	if len(rebinds) != 1 || rebinds[0].host != "/h/work/alias/data" || rebinds[0].box != "/h/work/alias/data" {
+		t.Fatalf("authorized child not re-applied after the mask: %v", rebinds)
+	}
+
+	// Cover is computed against the projected sandbox destination: an
+	// aliased bind masks the mount at the aliased path, and a child grant
+	// whose destination the mask does not cover is not re-applied (its own
+	// bind already scoped it to the authorized subtree).
+	masks, rebinds = mountMasks([]string{"/h/work/mnt"}, []bind{{"/h/work", "/opt/work"}}, tmpfs, hidden)
+	if strings.Join(masks, ",") != "/opt/work/mnt" || len(rebinds) != 0 {
+		t.Fatalf("alias projection mask wrong: %v, %v", masks, rebinds)
+	}
+	masks, rebinds = mountMasks([]string{"/h/work/mnt"}, []bind{{"/h/work", "/opt/work"}, {"/h/work/mnt/child", "/h/work/mnt/child"}}, tmpfs, hidden)
+	if strings.Join(masks, ",") != "/opt/work/mnt" || len(rebinds) != 0 {
+		t.Fatalf("child outside the masked destination must not be re-applied: %v, %v", masks, rebinds)
+	}
+}
+
+func TestMountinfoTruncatedTableFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mountinfo")
+	old := mountinfoPath
+	mountinfoPath = path
+	defer func() { mountinfoPath = old }()
+
+	line := "36 60 8:1 / / rw - ext4 /dev/sda1 rw\n"
+	// A table whose truncation lands exactly on a newline boundary: the
+	// padded first line (leading spaces are valid field separators) makes
+	// the total exactly maxMountinfoBytes+1 bytes of complete lines.
+	pad := maxMountinfoBytes + 1 - 2*len(line)
+	if pad < 0 {
+		pad = 0
+	}
+	table := strings.Repeat(" ", pad) + line + line
+	if len(table) != maxMountinfoBytes+1 {
+		t.Fatalf("fixture misbuilt: %d bytes", len(table))
+	}
+	if err := os.WriteFile(path, []byte(table), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mountPoints(); err == nil || !strings.Contains(err.Error(), "truncated") {
+		t.Fatalf("newline-boundary truncation not detected: %v", err)
+	}
+
+	// A cut inside a line (no trailing newline) is detected too, even when
+	// the partial line still parses: few enough lines to stay under the
+	// entry bound, with the byte total exactly at the read bound.
+	padded := strings.Repeat(" ", 263) + line // 300 bytes, still a valid line
+	full := strings.Repeat(padded, 3495)      // 1048500 bytes
+	partial := strings.Repeat(" ", 43) + line[:34] // 77 bytes, parses as a mount point
+	if len(full)+len(partial) != maxMountinfoBytes+1 {
+		t.Fatalf("fixture misbuilt: %d bytes", len(full)+len(partial))
+	}
+	if err := os.WriteFile(path, []byte(full+partial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mountPoints(); err == nil || !strings.Contains(err.Error(), "truncated") {
+		t.Fatalf("mid-line truncation not detected: %v", err)
+	}
+}
+
+func TestMountinfoMalformedDiagnosticBounded(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mountinfo")
+	long := "x" + strings.Repeat("y", 4000) + " garbage line without separator\n"
+	if err := os.WriteFile(path, []byte(long), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := mountinfoPath
+	mountinfoPath = path
+	defer func() { mountinfoPath = old }()
+	_, err := mountPoints()
+	if err == nil || !strings.Contains(err.Error(), "malformed mountinfo") {
+		t.Fatalf("malformed table must fail closed: %v", err)
+	}
+	if len(err.Error()) > 300 || strings.Contains(err.Error(), strings.Repeat("y", 300)) {
+		t.Fatalf("diagnostic not bounded/redacted (%d bytes): %.120q", len(err.Error()), err.Error())
 	}
 }
 
@@ -429,5 +519,95 @@ func TestArgvAutoMasksDiscoveredMounts(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(argv, "\n"), "--tmpfs\n"+sub) {
 		t.Fatalf("submount under a writable grant not masked: %v", argv)
+	}
+}
+
+// TestArgvNestedChildGrantMaskedThenReapplied: a read-only grant strictly
+// inside a mounted tree must not expose the mounted parent or its other
+// content; the argv masks the projected parent destination and re-applies
+// the child bind after the mask.
+func TestArgvNestedChildGrantMaskedThenReapplied(t *testing.T) {
+	work := t.TempDir()
+	mnt := filepath.Join(work, "mnt")
+	child := filepath.Join(mnt, "child")
+	if err := os.MkdirAll(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	table := "1 0 8:1 / / rw - ext4 - rw\n" +
+		"2 1 8:1 /x " + mnt + " rw - ext4 - rw\n"
+	path := filepath.Join(work, "mountinfo")
+	if err := os.WriteFile(path, []byte(table), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := mountinfoPath
+	mountinfoPath = path
+	defer func() { mountinfoPath = old }()
+	argv, err := Argv([]string{"sh"}, Spec{Dir: t.TempDir(), ReadOnly: []string{work, child}})
+	if err != nil {
+		t.Fatalf("Argv: %v", err)
+	}
+	maskIdx := findArgvIndex(argv, mnt)
+	rebindIdx := -1
+	for i, a := range argv {
+		if a == child && argv[i-1] == "--ro-bind" {
+			rebindIdx = i
+		}
+	}
+	workBindIdx := findArgvIndex(argv, work)
+	if maskIdx < 0 || rebindIdx < 0 {
+		t.Fatalf("missing mask or child re-bind: %v", argv)
+	}
+	if argv[maskIdx-1] != "--tmpfs" {
+		t.Fatalf("mounted parent not masked: %v", argv)
+	}
+	if !(maskIdx < rebindIdx && workBindIdx < maskIdx) {
+		t.Fatalf("child re-bind must follow the mask, mask after the parent bind: %v", argv)
+	}
+}
+
+// TestArgvSystemRuntimeMaskProjectedOverAliases: an aliased /usr is masked
+// at its aliased destination too, so /usr/local leaks nowhere; an explicit
+// grant strictly inside /usr/local keeps the mask and is re-applied after
+// it, while the unauthorized sibling stays masked.
+func TestArgvSystemRuntimeMaskProjectedOverAliases(t *testing.T) {
+	tool := filepath.Join(t.TempDir(), "tool")
+	if err := os.WriteFile(tool, []byte("x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	argv, err := Argv([]string{"sh"}, Spec{
+		Dir:     t.TempDir(),
+		SystemRuntime: true,
+		Aliases: []Alias{{Host: "/usr", Box: "/opt/sysusr"}},
+	})
+	if err != nil {
+		t.Fatalf("Argv: %v", err)
+	}
+	joined := strings.Join(argv, "\n")
+	for _, want := range []string{"--tmpfs\n/usr/local", "--tmpfs\n/opt/sysusr/local", "--tmpfs\n/etc/ssl/private"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing projected mask %q: %v", want, argv)
+		}
+	}
+
+	// An authorized /usr/local-equivalent tool path (here through an alias
+	// into the masked tree): mask stays, grant re-applied after it.
+	argv, err = Argv([]string{"sh"}, Spec{
+		Dir:           t.TempDir(),
+		SystemRuntime: true,
+		Aliases:       []Alias{{Host: tool, Box: "/usr/local/bin/tool"}},
+	})
+	if err != nil {
+		t.Fatalf("Argv with authorized /usr/local tool: %v", err)
+	}
+	joined = strings.Join(argv, "\n")
+	maskIdx := findArgvIndex(argv, "/usr/local")
+	rebindIdx := -1
+	for i := 1; i < len(argv); i++ {
+		if argv[i] == tool && argv[i-1] == "--ro-bind" {
+			rebindIdx = i
+		}
+	}
+	if argv[maskIdx-1] != "--tmpfs" || rebindIdx < 0 || rebindIdx < maskIdx {
+		t.Fatalf("/usr/local mask or tool re-bind wrong: %v", argv)
 	}
 }
