@@ -31,7 +31,7 @@ func requireRealVerifySandbox(t *testing.T) {
 	t.Helper()
 	work := t.TempDir()
 	outside := filepath.Join(t.TempDir(), "probe")
-	wrapped, err := verifySandboxArgv([]string{"/bin/sh", "-c", "echo x > " + outside}, work, nil)
+	wrapped, err := verifySandboxArgv([]string{"/bin/sh", "-c", "echo x > " + outside}, work, nil, nil)
 	if err != nil {
 		t.Skipf("filesystem isolation unavailable on this host: %v", err)
 	}
@@ -159,19 +159,31 @@ func TestPlatformVerifyAPIKeyExcluded(t *testing.T) {
 func TestPlatformVerifyIsolationFailureRefusesCommand(t *testing.T) {
 	f, req := newVerifyFixture(t, "issue-isolation-fail")
 	marker := filepath.Join(t.TempDir(), "ran")
-	req.Commands = []p.PlatformVerifyCommand{{Name: "touch-marker", Argv: []string{"sh", "-c", "echo ran > " + marker}}}
+	// Written relative to the sandboxed checkout: the attempt workspace is
+	// the only writable tree inside the boundary, so the recovery evidence
+	// must land there.
+	marker2 := "recovered"
+	req.Commands = []p.PlatformVerifyCommand{
+		{Name: "touch-marker", Argv: []string{"sh", "-c", "echo ran > " + marker}},
+		{Name: "same-entry-recovery", Argv: []string{"sh", "-c", "echo recovered > " + marker2}},
+	}
 	f.mu.Lock()
-	f.claimAck = func() (int, any) { return 200, f.claimResponse(t, req, 1) }
+	f.claimAck = func() (int, any) { return 200, f.claimResponse(t, req, 2) }
 	f.mu.Unlock()
 
 	origSandbox := verifySandboxArgv
 	origLauncher := verifyCommandLauncher
-	verifySandboxArgv = func(argv []string, work string, writable []string) ([]string, error) {
-		return nil, errors.New("sandbox unavailable: injected failure")
+	failures := 0
+	verifySandboxArgv = func(argv []string, work string, writable, toolPath []string) ([]string, error) {
+		failures++
+		if failures == 1 {
+			return nil, errors.New("sandbox unavailable: injected failure")
+		}
+		return origSandbox(argv, work, writable, toolPath)
 	}
-	launched := false
+	var launchedArgv []string
 	verifyCommandLauncher = func(ctx context.Context, argv ...string) *exec.Cmd {
-		launched = true
+		launchedArgv = append(launchedArgv, argv...)
 		return origLauncher(ctx, argv...)
 	}
 	t.Cleanup(func() {
@@ -187,9 +199,6 @@ func TestPlatformVerifyIsolationFailureRefusesCommand(t *testing.T) {
 	if got != p.PlatformVerifyReceiptAccepted {
 		t.Fatalf("receipt ack: %s", got)
 	}
-	if launched {
-		t.Fatal("acceptance command was launched through the plain launcher when isolation failed")
-	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("acceptance command ran despite isolation failure: %v", err)
 	}
@@ -202,9 +211,24 @@ func TestPlatformVerifyIsolationFailureRefusesCommand(t *testing.T) {
 	if r.Outcome != p.PlatformVerifyFailed {
 		t.Fatalf("receipt outcome: %s, want failed; receipt %+v", r.Outcome, r)
 	}
-	if len(r.Commands) != 1 || r.Commands[0].Outcome != p.PlatformVerifyFailed ||
+	if len(r.Commands) != 2 {
+		t.Fatalf("command results: %+v", r.Commands)
+	}
+	if r.Commands[0].Outcome != p.PlatformVerifyFailed ||
 		!strings.Contains(r.Commands[0].Cause, "filesystem isolation unavailable") {
-		t.Fatalf("command result: %+v", r.Commands)
+		t.Fatalf("first command result: %+v", r.Commands[0])
+	}
+	if r.Commands[1].Outcome != p.PlatformVerifyPassed {
+		t.Fatalf("recovery command result: %+v", r.Commands[1])
+	}
+	if len(launchedArgv) == 0 || !strings.Contains(strings.Join(launchedArgv, " "), "recovered") {
+		t.Fatalf("plain launcher ran beyond the recovered same-entry command: %v", launchedArgv)
+	}
+	// The same attempt recovers: the second command runs through the real
+	// boundary once it is available again.
+	if len(launchedArgv) == 0 || !strings.Contains(strings.Join(launchedArgv, " "), "recovered") ||
+		filepath.Base(launchedArgv[0]) != "bwrap" {
+		t.Fatalf("same-entry recovery did not run through the real boundary: %v", launchedArgv)
 	}
 	if !strings.Contains(r.Cause, "sandbox unavailable") {
 		t.Fatalf("receipt cause: %q", r.Cause)

@@ -190,8 +190,15 @@ func TestLinuxToolMountsGoAliasAndDescendantDiscovery(t *testing.T) {
 	if !mountFor(tool.Mounts, goRoot, goRoot) || !mountFor(tool.Mounts, goRoot, aliasDir) {
 		t.Fatalf("Go root real/alias mounts missing: %+v", tool.Mounts)
 	}
-	if !mountFor(tool.Mounts, toolDir, toolDir) {
-		t.Fatalf("trusted tool directory not mounted: %+v", tool.Mounts)
+	if !mountFor(tool.Mounts, filepath.Join(goRoot, "bin", "go"), goLink) {
+		t.Fatalf("exact PATH-spelled entry mount missing: %+v", tool.Mounts)
+	}
+	if hasMountBox(tool.Mounts, toolDir) {
+		t.Fatalf("ordinary PATH directory granted wholesale: %+v", tool.Mounts)
+	}
+	writeTestFile(t, filepath.Join(toolDir, "not-a-tool.txt"), "private\n", 0o600)
+	if hasMountBox(tool.Mounts, filepath.Join(toolDir, "not-a-tool.txt")) {
+		t.Fatalf("non-tool PATH file granted: %+v", tool.Mounts)
 	}
 	if hasMountBox(tool.Mounts, filepath.Join(base, "opt")) || hasMountBox(tool.Mounts, filepath.Join(base, "opt", "private-secret.txt")) {
 		t.Fatalf("helper widened to mixed parent/private sibling: %+v", tool.Mounts)
@@ -283,8 +290,11 @@ func TestLinuxToolMountsJSPackageAndReleaseTree(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LinuxToolMounts package: %v", err)
 	}
-	if !mountFor(cli.Mounts, pkg, pkg) || !mountFor(cli.Mounts, toolDir, toolDir) {
-		t.Fatalf("package root/tool dir missing: %+v", cli.Mounts)
+	if !mountFor(cli.Mounts, filepath.Join(pkg, "bin", "cli.exe"), cliLink) {
+		t.Fatalf("exact PATH-spelled entry mount missing: %+v", cli.Mounts)
+	}
+	if hasMountBox(cli.Mounts, toolDir) {
+		t.Fatalf("ordinary PATH directory granted wholesale: %+v", cli.Mounts)
 	}
 	if hasMountBox(cli.Mounts, filepath.Join(base, "local", "lib")) || hasMountBox(cli.Mounts, filepath.Join(base, "local")) {
 		t.Fatalf("mixed global prefix granted: %+v", cli.Mounts)
@@ -398,6 +408,69 @@ func TestLinuxToolMountsJDKRequiresTrustedSelectionOrRoot(t *testing.T) {
 	}
 	if !mountFor(trusted.Mounts, jdk, jdk) {
 		t.Fatalf("trusted JDK root not inferred from marker: %+v", trusted.Mounts)
+	}
+}
+
+// TestLinuxToolMountsOrdinaryPathEntryExactOnly proves the ~/.local/bin
+// contract: an ordinary user-owned PATH directory is authorized for
+// executable discovery and launch only. Each executable receives one exact
+// entry (plus its verified companion root when it has one); sibling files,
+// subdirectories and unverified trees stay outside every grant.
+func TestLinuxToolMountsOrdinaryPathEntryExactOnly(t *testing.T) {
+	base := t.TempDir()
+	work := filepath.Join(base, "work")
+	mkdirTest(t, work)
+	localBin := filepath.Join(base, ".local", "bin")
+	mkdirTest(t, localBin)
+	plainScript := filepath.Join(localBin, "deploy")
+	writeTestFile(t, plainScript, "#!/bin/sh\n", 0o755)
+	writeTestFile(t, filepath.Join(localBin, "notes.txt"), "private\n", 0o600)
+	mkdirTest(t, filepath.Join(localBin, "subdir"))
+	writeTestFile(t, filepath.Join(localBin, "subdir", "nested.sh"), "#!/bin/sh\n", 0o755)
+	writeTestFile(t, filepath.Join(base, ".local", "private-state"), "secret\n", 0o600)
+
+	selected, err := ExecutableLookup("deploy", []string{localBin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool, err := LinuxToolMounts(selected, work, []string{localBin}, nil, false)
+	if err != nil {
+		t.Fatalf("LinuxToolMounts ordinary PATH entry: %v", err)
+	}
+	if !mountFor(tool.Mounts, plainScript, plainScript) {
+		t.Fatalf("exact executable entry missing: %+v", tool.Mounts)
+	}
+	if tool.Executable != plainScript {
+		t.Fatalf("executable spelling = %q, want %q", tool.Executable, plainScript)
+	}
+	for _, denied := range []string{
+		localBin,
+		filepath.Join(localBin, "notes.txt"),
+		filepath.Join(localBin, "subdir"),
+		filepath.Join(localBin, "subdir", "nested.sh"),
+		filepath.Join(base, ".local"),
+		filepath.Join(base, ".local", "private-state"),
+	} {
+		if hasMountBox(tool.Mounts, denied) {
+			t.Fatalf("grant widened to %s: %+v", denied, tool.Mounts)
+		}
+	}
+
+	// A descendant shell in the same entry resolves the alias name again:
+	// the exact entry mount carries it without any directory grant.
+	shell, err := ExecutableLookup("sh", []string{"/usr/bin", "/bin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc, err := LinuxToolMounts(shell, work, []string{localBin}, nil, false)
+	if err != nil {
+		t.Fatalf("LinuxToolMounts descendant: %v", err)
+	}
+	if !mountFor(desc.Mounts, plainScript, plainScript) {
+		t.Fatalf("descendant exact entry missing: %+v", desc.Mounts)
+	}
+	if hasMountBox(desc.Mounts, localBin) {
+		t.Fatalf("descendant grant widened to the PATH directory: %+v", desc.Mounts)
 	}
 }
 

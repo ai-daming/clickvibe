@@ -1,0 +1,45 @@
+//go:build linux
+
+package node
+
+// Platform-verify Linux filesystem boundary (#1017): the acceptance command
+// runs under the shared fsbox synthetic runtime root instead of the earlier
+// whole-host read-only bind. Nothing from the host is visible unless
+// granted: the attempt workspace is writable, the attempt's own scratch
+// root (managed HOME/TMPDIR) is writable, the discovered system runtime is
+// read-only, and the trusted tool grants come from the shared procenv
+// resolver — exact authorized executable entries plus verified companion
+// roots, never a wholesale PATH directory. /usr/local and /etc/ssl/private
+// stay masked by fsbox; an authorized tool there receives its exact narrow
+// grant, which fsbox re-applies after the mask.
+
+import (
+	"fmt"
+
+	"github.com/ai-daming/clickvibe/apps/internal/fsbox"
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
+)
+
+var verifySandboxArgv = func(argv []string, work string, writable, toolPath []string) ([]string, error) {
+	if len(argv) == 0 || argv[0] == "" {
+		return nil, fmt.Errorf("verify sandbox: empty argv")
+	}
+	tool, err := procenv.LinuxToolMounts(argv[0], work, toolPath, nil, false)
+	if err != nil {
+		return nil, fmt.Errorf("verify sandbox tool grants: %w", err)
+	}
+	spec := fsbox.Spec{
+		Dir:           work,
+		Writable:      writable,
+		SystemRuntime: true,
+	}
+	for _, m := range tool.Mounts {
+		if m.Host == m.Box {
+			spec.ReadOnly = append(spec.ReadOnly, m.Host)
+			continue
+		}
+		spec.Aliases = append(spec.Aliases, fsbox.Alias{Host: m.Host, Box: m.Box})
+	}
+	boxed := append([]string{tool.Executable}, argv[1:]...)
+	return fsbox.Argv(boxed, spec)
+}

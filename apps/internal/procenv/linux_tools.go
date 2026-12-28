@@ -170,6 +170,12 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 		if work != "" && (clean == work || linuxPathContains(clean, work) || linuxPathContains(work, clean)) {
 			continue // never bind a worktree ancestor/relative PATH entry
 		}
+		// A trusted PATH directory is never granted wholesale: an ordinary
+		// directory (for example ~/.local/bin) is authorized for executable
+		// discovery and launch only, so its entries are resolved below and
+		// granted exactly — the executable file itself plus its verified
+		// companion root. Unrelated files and subdirectories stay invisible
+		// and are never read.
 		if real != clean {
 			if root := firstUsableRoot(findRootCandidatesForDir(real), work); root != "" {
 				recordRoot(root)
@@ -177,12 +183,7 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 				addRootMount(root, aliasRootFor(root, real, clean))
 				continue
 			}
-			addRootMount(real, real)
-			addRootMount(real, clean)
-			scans = append(scans, scanDir{clean: clean, real: real})
-			continue
 		}
-		addRootMount(clean, clean)
 		scans = append(scans, scanDir{clean: clean, real: real})
 	}
 
@@ -229,6 +230,18 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 				addRootWithLinks(root, links)
 				break
 			}
+			// The PATH spelling itself stays resolvable for descendants:
+			// the exact executable is granted at its trusted alias name
+			// (omitted when a verified root bind already covers it). Only
+			// the file enters the grant — never its directory, its other
+			// files or any subdirectory.
+			if err := linuxRejectBroad(realExe, "linux tool entry"); err != nil {
+				continue
+			}
+			if err := linuxRejectBroad(hostPath, "linux tool entry"); err != nil {
+				continue
+			}
+			_ = mb.add(realExe, hostPath, false)
 		}
 	}
 
@@ -260,11 +273,13 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 		}
 		if pickedRoot == "" && !mb.covers(selReal) && !linuxSystemRuntime(selReal) {
 			// Explicit trusted selection may mount an exact standalone
-			// executable target; no companion directory is inferred.
+			// executable target; no companion directory is inferred. The
+			// alias spelling is kept as the sandbox path when it differs, so
+			// the launcher and its shell descendants resolve the same name.
 			if err := linuxRejectBroad(selReal, "linux tool selected"); err != nil {
 				return LinuxTool{}, err
 			}
-			if err := mb.add(selReal, selReal, false); err != nil {
+			if err := mb.add(selReal, selClean, false); err != nil {
 				return LinuxTool{}, err
 			}
 		}
