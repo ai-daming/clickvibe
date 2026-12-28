@@ -438,10 +438,14 @@ func TestDeskSubmitUnknownAttemptSurvivesReauthorization(t *testing.T) {
 		t.Fatal("submit:", err)
 	}
 	// Simulate the execution worker having dispatched the create whose
-	// response was lost: admitted unknown attempt, no issue ID yet.
+	// response was lost: admitted unknown attempt with its persisted
+	// attempt identity, no issue ID yet.
 	st := deskLoad(t, s, "demo", "conv-1")
 	rec := st.Items["a"]
 	rec.State = p.DeskItemUnknown
+	rec.Attempt = 1
+	rec.AttemptRevision = 1
+	rec.AttemptFacts = &deskAttempt{RequestID: "r1", Title: "A", Body: "body", StartedAt: st.Auth.AcceptedAt}
 	st.Items["a"] = rec
 	if err := s.saveDeskState(st); err != nil {
 		t.Fatal("seed:", err)
@@ -458,6 +462,10 @@ func TestDeskSubmitUnknownAttemptSurvivesReauthorization(t *testing.T) {
 	a := st.Items["a"]
 	if a.State != p.DeskItemUnknown || a.IssueID != "" || a.Intent.Title != "A" || a.Intent.RequestID != "r1" {
 		t.Fatalf("unknown attempt must survive re-authorization with original evidence: %+v", a)
+	}
+	if a.Attempt != 1 || a.AttemptRevision != 1 || a.AttemptFacts == nil || a.AttemptFacts.RequestID != "r1" ||
+		a.AttemptFacts.Title != "A" || a.AttemptFacts.Body != "body" {
+		t.Fatalf("re-authorization must keep the attempt identity and dispatch facts verbatim: %+v", a)
 	}
 	var unknown bool
 	for _, w := range a.Warnings {
@@ -484,6 +492,160 @@ func TestDeskSubmitUnknownAttemptSurvivesReauthorization(t *testing.T) {
 	a = st.Items["a"]
 	if a.State != p.DeskItemUnknown || a.Intent.Title != "A" || a.Intent.RequestID != "r1" || a.Withdrawn {
 		t.Fatalf("unknown attempt must survive withdrawal and re-add without a second create: %+v", a)
+	}
+	if a.Attempt != 1 || a.AttemptRevision != 1 || a.AttemptFacts == nil || a.AttemptFacts.RequestID != "r1" ||
+		a.AttemptFacts.Title != "A" || a.AttemptFacts.Body != "body" {
+		t.Fatalf("withdrawal and re-add must keep the attempt identity and dispatch facts verbatim: %+v", a)
+	}
+}
+
+// A narrowed authorization keeps the surviving item's admitted attempt
+// identity and dispatch facts (withdrawn siblings stay verbatim too),
+// and the new revision immediately blocks the older in-flight write
+// while the write gate still admits a fresh attempt of the current
+// revision.
+func TestDeskSubmitNarrowedAuthorizationKeepsAttemptIdentityAndBlocksOldWrites(t *testing.T) {
+	s, _, _, _ := deskSubmitTest(t)
+	if _, err := s.DeskSubmit(t.Context(), p.DeskSubmitRequest{
+		Scope: deskScope("dc-a"), Revision: 1,
+		Items: []p.DeskItemIntent{deskNewItem("a", "A", "r1"), deskNewItem("b", "B", "r2")},
+	}); err != nil {
+		t.Fatal("submit:", err)
+	}
+	// Execution dispatches a's create under revision 1; the response is
+	// still unknown when the narrowed authorization is accepted.
+	st := deskLoad(t, s, "demo", "conv-1")
+	rec := st.Items["a"]
+	rec.State = p.DeskItemUnknown
+	rec.Attempt = 1
+	rec.AttemptRevision = 1
+	rec.AttemptFacts = &deskAttempt{RequestID: "r1", Title: "A", Body: "body", StartedAt: st.Auth.AcceptedAt}
+	st.Items["a"] = rec
+	if err := s.saveDeskState(st); err != nil {
+		t.Fatal("seed:", err)
+	}
+
+	if _, err := s.DeskSubmit(t.Context(), p.DeskSubmitRequest{
+		Scope: deskScope("dc-a"), Revision: 2, CAS: 1,
+		Items: []p.DeskItemIntent{deskNewItem("a", "A-narrowed", "r1")},
+	}); err != nil {
+		t.Fatal("narrow:", err)
+	}
+	st = deskLoad(t, s, "demo", "conv-1")
+	a, b := st.Items["a"], st.Items["b"]
+	if a.Intent.Title != "A" || a.Intent.RequestID != "r1" {
+		t.Fatalf("surviving item must keep the attempted intent frozen: %+v", a)
+	}
+	if a.State != p.DeskItemUnknown {
+		t.Fatalf("surviving item must stay unknown until facts are checked: %+v", a)
+	}
+	if a.Attempt != 1 || a.AttemptRevision != 1 || a.AttemptFacts == nil || a.AttemptFacts.Body != "body" {
+		t.Fatalf("narrowing must keep the attempt identity and facts verbatim: %+v", a)
+	}
+	if !b.Withdrawn || b.Intent.Title != "B" {
+		t.Fatalf("withdrawn sibling record must stay verbatim: %+v", b)
+	}
+
+	// The newer authorization immediately refuses the older in-flight
+	// write (stale revision), and no unbound or mismatched attempt may
+	// rewrite the surviving item either.
+	for _, tc := range []struct {
+		rev      p.DeskRevision
+		attempt  int
+		refusing bool
+	}{
+		{rev: 1, attempt: 1, refusing: true},
+		{rev: 2, attempt: 0, refusing: true},
+		{rev: 2, attempt: 1, refusing: true}, // persisted AttemptRevision is 1, not 2
+	} {
+		gate := s.DeskWriteGateFor("demo", "conv-1", tc.rev, tc.attempt)
+		err := gate.AllowWrite(p.DeskWriteCreate, "r1")
+		if !tc.refusing || err == nil {
+			t.Fatalf("gate rev=%d attempt=%d must refuse: %v", tc.rev, tc.attempt, err)
+		}
+	}
+
+	// A fresh attempt of the current revision (execution re-admits) is
+	// the only write that passes.
+	st = deskLoad(t, s, "demo", "conv-1")
+	rec = st.Items["a"]
+	rec.Attempt, rec.AttemptRevision = 2, 2
+	st.Items["a"] = rec
+	if err := s.saveDeskState(st); err != nil {
+		t.Fatal("reseed:", err)
+	}
+	gate := s.DeskWriteGateFor("demo", "conv-1", 2, 2)
+	if err := gate.AllowWrite(p.DeskWriteCreate, "r1"); err != nil {
+		t.Fatalf("current attempt must pass the gate: %v", err)
+	}
+}
+
+// Create request identities stay owned by their item: a different key
+// (including a historical withdrawn one) must not reuse another item's
+// RequestID within the series or across series of the same project,
+// while the SAME key reusing its own historical identity stays
+// compatible.
+func TestDeskSubmitRejectsRequestIdReuseByDifferentItem(t *testing.T) {
+	s, _, _, _ := deskSubmitTest(t)
+	if _, err := s.DeskSubmit(t.Context(), p.DeskSubmitRequest{
+		Scope: deskScope("dc-a"), Revision: 1,
+		Items: []p.DeskItemIntent{deskNewItem("a", "A", "r1"), deskNewItem("b", "B", "r2")},
+	}); err != nil {
+		t.Fatal("submit:", err)
+	}
+	// a is dispatched, then withdrawn; b stays.
+	st := deskLoad(t, s, "demo", "conv-1")
+	rec := st.Items["a"]
+	rec.AttemptFacts = &deskAttempt{RequestID: "r1", Title: "A", Body: "body", StartedAt: st.Auth.AcceptedAt}
+	st.Items["a"] = rec
+	if err := s.saveDeskState(st); err != nil {
+		t.Fatal("seed:", err)
+	}
+	if _, err := s.DeskSubmit(t.Context(), p.DeskSubmitRequest{
+		Scope: deskScope("dc-a"), Revision: 2, CAS: 1,
+		Items: []p.DeskItemIntent{deskNewItem("b", "B", "r2")},
+	}); err != nil {
+		t.Fatal("withdraw:", err)
+	}
+
+	// A different item must not take over the withdrawn item's identity.
+	_, err := s.DeskSubmit(t.Context(), p.DeskSubmitRequest{
+		Scope: deskScope("dc-a"), Revision: 3, CAS: 2,
+		Items: []p.DeskItemIntent{deskNewItem("b", "B", "r2"), deskNewItem("c", "C", "r1")},
+	})
+	deskWantReject(t, err, p.DeskConflictInvalidReference, "c")
+	st = deskLoad(t, s, "demo", "conv-1")
+	if st.Current != 2 {
+		t.Fatalf("a rejected submit must leave no state change: current=%d", st.Current)
+	}
+
+	// The same item re-added with its own historical identity stays
+	// compatible.
+	if _, err := s.DeskSubmit(t.Context(), p.DeskSubmitRequest{
+		Scope: deskScope("dc-a"), Revision: 3, CAS: 2,
+		Items: []p.DeskItemIntent{deskNewItem("b", "B", "r2"), deskNewItem("a", "A-again", "r1")},
+	}); err != nil {
+		t.Fatal("re-add with own request id:", err)
+	}
+
+	// Another series of the same project owning the identity is also
+	// rejected: the host create marker and receipt path carry no series
+	// component.
+	scope2 := p.DeskScope{Project: "demo", SeriesKey: "conv-2", Closure: "dc-b"}
+	if _, err := s.DeskSubmit(t.Context(), p.DeskSubmitRequest{
+		Scope: scope2, Revision: 1,
+		Items: []p.DeskItemIntent{deskNewItem("x", "X", "r9")},
+	}); err != nil {
+		t.Fatal("second series:", err)
+	}
+	_, err = s.DeskSubmit(t.Context(), p.DeskSubmitRequest{
+		Scope: deskScope("dc-a"), Revision: 4, CAS: 3,
+		Items: []p.DeskItemIntent{deskNewItem("b", "B", "r2"), deskNewItem("a", "A-again", "r9")},
+	})
+	deskWantReject(t, err, p.DeskConflictInvalidReference, "a")
+	st = deskLoad(t, s, "demo", "conv-1")
+	if st.Current != 3 {
+		t.Fatalf("a cross-series collision must leave no state change: current=%d", st.Current)
 	}
 }
 

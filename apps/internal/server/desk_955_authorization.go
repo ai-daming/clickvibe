@@ -24,9 +24,11 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -293,6 +295,76 @@ func (s *Server) DeskSubmit(ctx context.Context, req p.DeskSubmitRequest) (p.Des
 		}}
 	}
 
+	// Create request identities stay owned by their item across the
+	// whole durable history of the series: a different key (including a
+	// historical withdrawn one) reusing another item's RequestID would
+	// make every later fact lookup, receipt and gate decision mistake
+	// the new write for the old order. The SAME key reusing its own
+	// historical RequestID — a withdrawn item re-authorized with the
+	// identity it was first dispatched under — stays compatible and is
+	// resolved to its own record, never to another item's.
+	requestOwner := map[string]string{}
+	for key, rec := range st.Items {
+		if id := rec.Intent.RequestID; id != "" && requestOwner[id] == "" {
+			requestOwner[id] = key
+		}
+		if rec.AttemptFacts != nil && rec.AttemptFacts.RequestID != "" && requestOwner[rec.AttemptFacts.RequestID] == "" {
+			requestOwner[rec.AttemptFacts.RequestID] = key
+		}
+	}
+	// The same identity must not be owned by ANOTHER series of this
+	// project either: the host create marker (hash(project, requestID))
+	// and the request receipt path carry no series component, so a
+	// cross-series reuse would make fact recovery alias the two orders
+	// (agreed with the execution worker). Sibling series are enumerated
+	// from their durable state files, which name their own project and
+	// series; unreadable or foreign entries are skipped.
+	crossOwner := map[string]string{}
+	if entries, err := os.ReadDir(filepath.Join(s.root, "desk")); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			b, err := os.ReadFile(filepath.Join(s.root, "desk", e.Name(), "state.json"))
+			if err != nil {
+				continue
+			}
+			var other deskSeriesState
+			if json.Unmarshal(b, &other) != nil || other.Project != req.Scope.Project ||
+				other.Series == "" || other.Series == req.Scope.SeriesKey {
+				continue
+			}
+			for key, rec := range other.Items {
+				ids := []string{rec.Intent.RequestID}
+				if rec.AttemptFacts != nil {
+					ids = append(ids, rec.AttemptFacts.RequestID)
+				}
+				for _, id := range ids {
+					if id != "" && crossOwner[id] == "" {
+						crossOwner[id] = other.Series + "/" + key
+					}
+				}
+			}
+		}
+	}
+	for _, it := range req.Items {
+		if it.RequestID == "" {
+			continue
+		}
+		if owner := requestOwner[it.RequestID]; owner != "" && owner != it.Key {
+			return p.DeskSubmitResult{}, &deskValidationError{Conflicts: []p.DeskConflict{
+				deskConflictf(it.Key, p.DeskConflictInvalidReference,
+					"request_id %q already belongs to item %q in this series; a different item must not reuse it", it.RequestID, owner),
+			}}
+		}
+		if owner := crossOwner[it.RequestID]; owner != "" {
+			return p.DeskSubmitResult{}, &deskValidationError{Conflicts: []p.DeskConflict{
+				deskConflictf(it.Key, p.DeskConflictInvalidReference,
+					"request_id %q already belongs to item %q of another series; the create marker would alias the two series", it.RequestID, owner),
+			}}
+		}
+	}
+
 	// Merge the new authorization into the durable per-item records.
 	// Items absent from the new revision are withdrawn: their durable
 	// record stays (Withdrawn=true) so a removed prerequisite is always
@@ -315,21 +387,30 @@ func (s *Server) DeskSubmit(ctx context.Context, req p.DeskSubmitRequest) (p.Des
 	for _, it := range req.Items {
 		rec := deskItemRecord{Intent: it, State: p.DeskItemPending, DependsOn: append([]string(nil), it.DependsOn...)}
 		prior, hadPrior := st.Items[it.Key]
-		if hadPrior && (prior.IssueID != "" || prior.State == p.DeskItemUnknown) {
-			// The write already happened or was dispatched with an unknown
-			// outcome (including one created before an earlier withdrawal):
-			// the known number is reused whatever the new revision says, so
-			// no duplicate is ever created, and an admitted unknown attempt
-			// survives re-authorization — even with a changed RequestID or
-			// content, or after withdrawal and re-add — so a lost response
-			// can never trigger a second create. The original attempted
-			// intent stays immutable on the record; a changed new payload
-			// cannot rewrite the original write content and only warns —
-			// DeskPrepare decides the item's fate from facts.
+		if hadPrior && (prior.IssueID != "" || prior.State == p.DeskItemUnknown ||
+			prior.Attempt > 0 || prior.AttemptFacts != nil) {
+			// The write already happened, was dispatched with an unknown
+			// outcome (including one created before an earlier withdrawal),
+			// or carries an admitted in-flight attempt (the execution worker
+			// persists Attempt/AttemptRevision/AttemptFacts BEFORE the host
+			// write, while the record may still read Pending): the known
+			// number and the exact attempt identity are reused whatever the
+			// new revision says, so no duplicate is ever created and a lost
+			// response can never trigger a second create — even with a
+			// changed RequestID or content, or after withdrawal and re-add.
+			// The original attempted intent stays immutable on the record; a
+			// changed new payload cannot rewrite the original write content
+			// and only warns — DeskPrepare decides the item's fate from
+			// facts. Attempt, AttemptRevision and AttemptFacts travel
+			// verbatim so the write gate still admits exactly this
+			// attempt's authorized write after the re-authorization.
 			rec.State = prior.State
 			rec.IssueID = prior.IssueID
 			rec.Intent = prior.Intent
-			if prior.State == p.DeskItemUnknown {
+			rec.Attempt = prior.Attempt
+			rec.AttemptRevision = prior.AttemptRevision
+			rec.AttemptFacts = prior.AttemptFacts
+			if prior.State == p.DeskItemUnknown || (prior.Attempt > 0 && prior.IssueID == "") {
 				rec.Warnings = append(rec.Warnings,
 					fmt.Sprintf("item %s has an admitted attempt with unknown outcome; facts must be checked before any retry", it.Key))
 			}
