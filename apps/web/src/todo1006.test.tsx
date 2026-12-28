@@ -898,3 +898,17 @@ describe('#1006 remaining acceptance gaps', () => {
     expect(bodies[0]).toMatchObject({ project: 'demo', issue: '60', accept: true, digest: 'p-claim' })
   })
 })
+
+it('uses verified questions and recovery facts even when their text is identical', () => {
+  for (const detail of ['需要答复，继续执行吗？', '网络超时', 'A 或 B']) {
+    const failed = makeItem({ status: 'needs_input', detail, result: { kind: 'failed', detail } })
+    const asked = makeItem({ status: 'needs_input', detail, result: { kind: 'needs_input', detail, question: detail, wait_id: 'q' } })
+    const checking = makeItem({ status: 'blocked', detail, wait_kind: 'publish' })
+    expect(todoKinds(failed)).toEqual(['failed'])
+    expect(replyWaitId(failed)).toBe('')
+    expect(todoKinds(asked)).toEqual(['ask'])
+    expect(replyWaitId(asked)).toBe('q')
+    expect(todoKinds(checking)).toEqual([])
+    expect(replyWaitId(checking)).toBe('')
+  }
+})

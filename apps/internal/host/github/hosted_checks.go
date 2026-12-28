@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"slices"
+	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -80,6 +81,7 @@ func (h *Host) hostedChecks(ctx context.Context, pr protocol.PR, view mergeView,
 		checks = make([]ghCheck, len(roll.checks))
 		for i, c := range roll.checks {
 			checks[i] = c.ghCheck
+			checks[i].WorkflowName = c.CheckSuite.WorkflowRun.Workflow.Name
 		}
 		if err := reportedChecks(checks); err != nil {
 			return err
@@ -91,6 +93,45 @@ func (h *Host) hostedChecks(ctx context.Context, pr protocol.PR, view mergeView,
 	// For merge, an existing platform block already prevents the write.
 	if approval && len(checks) == 0 && !pr.CIRecheck {
 		return initialCheckWait()
+	}
+	return h.repositoryChecks(ctx, pr.Base, checks)
+}
+
+// Read the reviewed base, never a policy edited by the candidate itself.
+func (h *Host) repositoryChecks(ctx context.Context, base string, checks []ghCheck) error {
+	const path = ".github/required-checks"
+	const phase = "read repository checks"
+	entry, err := h.git(ctx, phase, "ls-tree", "--name-only", base, "--", path)
+	if err != nil || entry == "" {
+		return err
+	}
+	policy, err := h.git(ctx, phase, "show", base+":"+path)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(policy) == "" {
+		return &failure{phase: phase, cause: "empty " + path}
+	}
+	for line := range strings.Lines(policy) {
+		name := strings.TrimSpace(line)
+		if name == "" {
+			continue
+		}
+		passed := false
+		for _, c := range checks {
+			if c.WorkflowName == "" || c.WorkflowName+" / "+c.Name != name {
+				continue
+			}
+			if c.skipped() {
+				return &ciStateError{job: name, jobs: []string{name}, state: "interrupted", cause: "required repository check did not succeed (" + c.Conclusion + ")"}
+			}
+			if c.Status == "COMPLETED" && c.Conclusion == "SUCCESS" {
+				passed = true
+			}
+		}
+		if !passed {
+			return &ciStateError{job: name, jobs: []string{name}, state: "pending", cause: "required repository check has not succeeded"}
+		}
 	}
 	return nil
 }

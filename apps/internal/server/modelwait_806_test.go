@@ -325,15 +325,8 @@ func TestModelPermanentRefusalStaysNeedsInput806(t *testing.T) {
 				t.Fatalf("the item is a needs_input hold, not an automatic wait: %+v err=%v", it, err)
 			}
 			reply := it.Reply()
-			for _, want := range []string{"正在等待你的答复", tc.want} {
-				if !strings.Contains(reply, want) {
-					t.Fatalf("the refusal reply %q lacks %q", reply, want)
-				}
-			}
-			for _, absent := range []string{"自动重试", "无需人工介入", "+08:00"} {
-				if strings.Contains(reply, absent) {
-					t.Fatalf("a permanent refusal must not promise automatic recovery: %q", reply)
-				}
+			if it.Result == nil || it.Result.Kind != p.ResultFailed || it.Result.HasQuestion() || it.Result.WaitID != "" || it.WaitText != "" || !strings.Contains(reply, tc.want) {
+				t.Fatalf("permanent refusal must expose the cause without a question or automatic wait: %+v %q", it, reply)
 			}
 			fixed = fixed.Add(time.Hour)
 			if next, err := s.Claim(ctx); err != nil || next.Claim != "" {

@@ -263,7 +263,7 @@ func TestApproveMergeFailureStillFails664(t *testing.T) {
 		t.Fatalf("a failed merge must never record a queue entry: %+v", es)
 	}
 	it, err := s.Item(ctx, pr.Name, "opaque")
-	if err != nil || it.Status != "needs_input" || it.PR.Head != r.Head || it.PR.Merged ||
+	if err != nil || it.Status != "blocked" || it.WaitKind != "merge" || it.Progress.NeedsAction || it.PR.Head != r.Head || it.PR.Merged ||
 		strings.Contains(it.Detail, "已进入合并队列") {
 		t.Fatalf("the failed merge readback must not claim a queued/merged candidate: %+v %v", it, err)
 	}

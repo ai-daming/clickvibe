@@ -276,10 +276,10 @@ func TestResumeBreakpointPolicyChangedStopsAtGate(t *testing.T) {
 		t.Fatalf("a changed delivery rule never merges: %+v", f)
 	}
 	d, _ := readDecision(ctx, pr, j.Issue.ID)
-	if d.Hold != "needs_input" || !strings.Contains(d.Detail, "项目交付规则已变更") {
+	if d.Hold != "" || !strings.Contains(d.Detail, "项目交付规则已变更") {
 		t.Fatalf("the changed rule must stop visibly: hold=%s detail=%s", d.Hold, d.Detail)
 	}
-	if d.Delivery == nil || d.Delivery.PreMerge || d.Delivery.Authorized {
+	if d.Delivery != nil || d.Handoff == nil || d.Handoff.Head != seed.head {
 		t.Fatalf("the invalidated breakpoint must not stay resumable: %+v", d.Delivery)
 	}
 }
