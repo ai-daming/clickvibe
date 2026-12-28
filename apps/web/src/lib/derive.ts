@@ -9,22 +9,13 @@ export function normalizeConvView(c: ConvView): ConvView {
     messages: Array.isArray(c.messages) ? c.messages : [],
     drafts: Array.isArray(c.drafts) ? c.drafts : [],
     confirms: c.confirms && typeof c.confirms === 'object' ? c.confirms : {},
-    // #952: server-controlled opt-in and verified associations. A null or
-    // malformed array is the same as absent (legacy behaviour), and the
-    // list itself is display-only.
+    // #999: the legacy server-controlled opt-in is no longer consulted by
+    // the frontend; continued discussion is the only route. The field is
+    // normalized (a null or malformed value is the same as absent) purely
+    // to tolerate older server responses.
     continued_discussion: c.continued_discussion === true,
     issues: Array.isArray(c.issues) ? c.issues.filter((i) => i && typeof i.id === 'string') : undefined,
   }
-}
-
-// #952/#953: true only for a conversation the server opted into continued
-// discussion after create/reuse/close. #953 removed the `kind:
-// 'development'` exception: the main input reaches the conversation's
-// assistant everywhere (history, association and after close), so a
-// ticket-direct entry with the server opt-in talks on its conversation
-// too. Absent means legacy routes (no talk after binding).
-export function continuedDiscussion(conv: Pick<ConvView, 'continued_discussion' | 'kind'>): boolean {
-  return conv.continued_discussion === true
 }
 
 // Single authoritative derivations of what the user sees: status wording,

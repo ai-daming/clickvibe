@@ -7,13 +7,13 @@ import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpe
 import { normalizeConvView } from './lib/derive'
 import type { ConvView, Item } from './api/types'
 
-// #952: everything below is gated on the server-advertised
-// continued_discussion flag. When the server omits it, the bound
-// conversation keeps the legacy single-issue routes and behaviour
-// (issue-comment composer only, no repeated start). Under the opt-in the
-// ordinary composer belongs to the owner-private conversation_id route; a
-// work-item comment requires an explicit target selection and keeps its
-// original target while reconciling.
+// #952 originally gated continued discussion on the server-advertised
+// continued_discussion flag. #999 removed the gate: continued discussion
+// is the only route everywhere — the ordinary composer always belongs to
+// the owner-private conversation_id route, and a work-item comment
+// requires an explicit target selection and keeps its original target
+// while reconciling. The fixtures below still carry the legacy flag to
+// prove old server responses stay tolerated.
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -89,18 +89,18 @@ function postedFiles(init?: RequestInit) {
 }
 
 describe('#952 legacy behaviour without the flag', () => {
-  it('disables the composer with a discussion-stopped notice on a bound legacy conversation', async () => {
+  it('keeps the continued-discussion route on a legacy bound conversation (#999: the flag is no longer consulted)', async () => {
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
     renderChat(makeConv({ id: `c-legacy-${++seq}`, issue_id: '42', dev_round: 'r-legacy', continued_discussion: false }))
     expect(screen.queryByTestId('composer-target')).not.toBeInTheDocument()
-    // A valid dev_round alone never revives the start button in legacy mode.
-    expect(screen.queryByTestId('start-development')).not.toBeInTheDocument()
-    // #953: without the opt-in the discussion is stopped — the main input
-    // is disabled with a notice instead of falling back to public comments.
-    expect(screen.getByTestId('discussion-unavailable')).toHaveTextContent('需求讨论已停用')
-    expect(screen.getByLabelText('需求讨论输入框')).toBeDisabled()
-    expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
+    // The composer stays usable for private input; a comment still needs
+    // an explicit target.
+    expect(screen.queryByTestId('discussion-unavailable')).toBeNull()
+    expect(screen.getByLabelText('需求讨论输入框')).toBeEnabled()
+    // A valid dev_round now offers the start button again (history-bound
+    // conversations can continue asking and start development).
+    expect(screen.getByTestId('start-development')).toBeVisible()
     expect(fetchMock).not.toHaveBeenCalled()
   })
 

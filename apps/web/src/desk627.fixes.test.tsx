@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, render, screen } from '@testing-library/react'
+import { act, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
 import Workspace from './components/Workspace'
@@ -113,7 +113,7 @@ describe('#727 waiting reply attachment scope', () => {
     expect(await screen.findByRole('link', { name: 'https://example.com/historical.txt' }))
       .toHaveAttribute('href', 'https://example.com/historical.txt')
     await user.type(input, '答复：按新材料改')
-    await user.upload(screen.getByLabelText('选择要上传的文件'), new File(['new'], 'new.txt'))
+    await user.upload(within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'), new File(['new'], 'new.txt'))
     // #953: the plain send is a files-only talk on the conversation; the
     // reply is the explicit gesture afterwards.
     await user.click(screen.getByRole('button', { name: '发送' }))
@@ -546,7 +546,7 @@ describe('#729 request identity across unknown outcomes', () => {
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '按截图改')
-    await user.upload(screen.getByLabelText('选择要上传的文件'), new File(['png'], 'shot.png', { type: 'image/png' }))
+    await user.upload(within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'), new File(['png'], 'shot.png', { type: 'image/png' }))
     // First send: the upload's receipt is lost mid-stream.
     await user.click(screen.getByRole('button', { name: '发送' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('结果未确认')
@@ -598,7 +598,7 @@ describe('#729 request identity across unknown outcomes', () => {
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '答复：按截图改')
-    const picker = screen.getByLabelText('选择要上传的文件')
+    const picker = within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件')
     await user.upload(picker, new File(['a'], 'selected.txt'))
     await user.upload(picker, Array.from({ length: 10 }, (_, index) => new File(['b'], `extra-${index}.txt`)))
     expect(await screen.findByRole('alert')).toHaveTextContent('附件上限 10 个')
@@ -627,7 +627,7 @@ describe('#729 request identity across unknown outcomes', () => {
     await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '按截图改')
-    await user.upload(screen.getByLabelText('选择要上传的文件'), new File(['png'], 'shot.png', { type: 'image/png' }))
+    await user.upload(within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'), new File(['png'], 'shot.png', { type: 'image/png' }))
     // First send: the talk's response is lost.
     await user.click(screen.getByRole('button', { name: '发送' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('结果未确认')
@@ -640,7 +640,7 @@ describe('#729 request identity across unknown outcomes', () => {
     // Replace the attachment with a DIFFERENT File object of the same name:
     // the resend carries exactly the re-chosen file round.
     await user.click(screen.getByRole('button', { name: '移除 shot.png' }))
-    await user.upload(screen.getByLabelText('选择要上传的文件'), new File(['png2'], 'shot.png', { type: 'image/png' }))
+    await user.upload(within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'), new File(['png2'], 'shot.png', { type: 'image/png' }))
     await user.click(screen.getByRole('button', { name: '发送' }))
     await vi.waitFor(() => expect(fetchMock.mock.calls.filter(([p]) => p === '/api/conversations/talk')).toHaveLength(2))
     const secondForm = fetchMock.mock.calls.filter(([p]) => p === '/api/conversations/talk')[1][1]?.body as FormData

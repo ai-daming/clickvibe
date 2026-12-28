@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ChatPane from './components/ChatPane'
 import Workspace from './components/Workspace'
@@ -102,7 +102,7 @@ describe('#833 question options in issue discussion', () => {
 
     const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '尚未发送的手写草稿')
-    await user.upload(screen.getByLabelText('选择要上传的文件'), new File(['png'], 'draft.png', { type: 'image/png' }))
+    await user.upload(within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'), new File(['png'], 'draft.png', { type: 'image/png' }))
     expect(screen.getByText(/draft\.png/)).toBeInTheDocument()
 
     await user.click(screen.getByRole('button', { name: option }))
@@ -147,7 +147,7 @@ describe('#833 question options in issue discussion', () => {
 
     const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '我的手写草稿')
-    await user.upload(screen.getByLabelText('选择要上传的文件'), new File(['png'], 'keep.png', { type: 'image/png' }))
+    await user.upload(within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'), new File(['png'], 'keep.png', { type: 'image/png' }))
 
     await user.click(screen.getByRole('button', { name: '方案 A' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('网络异常')
@@ -352,7 +352,7 @@ describe('#833 workspace discussion integration', () => {
 
     const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '保留的草稿文字')
-    await user.upload(screen.getByLabelText('选择要上传的文件'), new File(['png'], 'keep-draft.png', { type: 'image/png' }))
+    await user.upload(within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'), new File(['png'], 'keep-draft.png', { type: 'image/png' }))
     await user.click(screen.getByRole('button', { name: '新答案' }))
     await waitFor(() => expect(writes).toHaveLength(1))
     expect(writes[0]).toMatchObject({

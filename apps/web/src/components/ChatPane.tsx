@@ -3,7 +3,7 @@ import { ApiError, apiPost, apiTalk } from '../api/client'
 import type { ConvView, DraftView, Item, Message, TicketRecordRef, TalkTurn } from '../api/types'
 import AttachmentEditor, { addPastedFiles, type AttachmentSet } from './AttachmentEditor'
 import { newClientRef } from '../lib/attachments'
-import { continuedDiscussion } from '../lib/derive'
+
 import { conflictMessage, outcomeUnknown } from '../lib/writeintent'
 import type { ApprovalProps } from './ApproveButton'
 import ChatHeader from './ChatHeader'
@@ -100,11 +100,9 @@ const ACTION_LABELS: Record<string, string> = {
 function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, roundTimeoutMs, onLocate, detailRead, bodyDecisionStore, readIntakeSnapshot, bodyTabHint, targetBranch, onOpenProjectRules, onOpenIssue, quote: quoteProp, onQuoteRemove, scrollContainerRef, ...approval }: Props) {
   const { actionBusy, onActionBusyChange, onConflict, onRefresh } = approval
   const devMode = !!conv.issue_id
-  // #953: the main input only ever reaches the conversation's assistant.
-  // Without the server's continued-discussion opt-in (#952), a bound
-  // conversation has no talk route — the composer is disabled with an
-  // explicit notice, and the independent ticket operations stay usable.
-  const talkAllowed = !devMode || continuedDiscussion(conv)
+  // #999: continued discussion is the only route. A bound conversation
+  // keeps its conversation-addressed talk route; a work-item comment
+  // always requires an explicit target (TicketNote / TodoReply).
   const [text, setText] = useState(() => pendingTalk(conv)?.text ?? '')
   const [atts, setAtts] = useState<AttachmentSet>(() => {
     const talk = pendingTalk(conv)
@@ -168,7 +166,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     onQuoteRemove?.()
   }, [onQuoteRemove])
   const intake = useIntakeOperation(conv, roundTimeoutMs, onRefresh, readIntakeSnapshot, clearComposer)
-  const composerDisabled = !talkAllowed || busy || intake.running ||
+  const composerDisabled = busy || intake.running ||
     (!!intake.pending && !['settled', 'received'].includes(intake.pending.state))
   // A pending explicit answer is a reconciliation, not a fresh send: the
   // primary button (and the shortcut) must say so instead of hiding an
@@ -474,10 +472,10 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             })}
           />
         )}
-        {conv.dev_round && (!conv.issue_id || continuedDiscussion(conv)) && !draft && (
+        {conv.dev_round && !draft && (
           <div className="flex flex-wrap items-center gap-2 rounded-xl bg-accentSoft px-3 py-2 text-sm">
             <span>需求看起来已经清楚了。</span>
-            <button type="button" data-testid="start-development" disabled={!talkAllowed || !modelEnabled || intake.running || !!intake.pending} onClick={() => void intake.decide({ kind: 'start', round: conv.dev_round! })} className="rounded-lg bg-accent px-3 py-1 text-sm text-white disabled:opacity-50">
+            <button type="button" data-testid="start-development" disabled={!modelEnabled || intake.running || !!intake.pending} onClick={() => void intake.decide({ kind: 'start', round: conv.dev_round! })} className="rounded-lg bg-accent px-3 py-1 text-sm text-white disabled:opacity-50">
               开始开发
             </button>
           </div>
@@ -580,24 +578,19 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
               : '原问题已变更或已回答，已刷新原问题，未向新问题提交。请核对当前问题后再答复。'}
           </div>
         )}
-        {!talkAllowed && (
-          <p className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger" role="status" data-testid="discussion-unavailable">
-            该工单的需求讨论已停用，主输入不再接收新消息。工单操作与明确留言仍可用。
-          </p>
-        )}
-        {talkAllowed && !modelEnabled && (
+        {!modelEnabled && (
           <p className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger" role="alert">
             需求讨论暂时不可用（讨论服务或模型未启用）。已有工单仍可查看，工单操作与明确留言仍可用。
           </p>
         )}
-        {talkAllowed && intake.notice && <p role="status" className="break-words text-sm">{intake.notice}</p>}
-        {talkAllowed && intake.running && !intake.pending && (
+        {intake.notice && <p role="status" className="break-words text-sm">{intake.notice}</p>}
+        {intake.running && !intake.pending && (
           <p className="text-sm text-inkMuted" role="status">
             原会话正在处理本轮讨论。 <button type="button" className="text-accent underline" onClick={onRefresh}>刷新原会话</button>
           </p>
         )}
-        {talkAllowed && intake.pending?.state === 'writing' && <p className="break-words text-sm" role="status">{intake.pending.message}</p>}
-        {talkAllowed && intake.pending && intake.pending.state !== 'writing' && (
+        {intake.pending?.state === 'writing' && <p className="break-words text-sm" role="status">{intake.pending.message}</p>}
+        {intake.pending && intake.pending.state !== 'writing' && (
           <div className="space-y-1 rounded-lg bg-accentSoft px-3 py-2 text-sm">
             <p className="break-words" role={intake.pending.state === 'unknown' ? 'alert' : 'status'}>
               {intake.pending.message ?? '正在读取原会话…'}
