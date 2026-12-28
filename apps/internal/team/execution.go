@@ -55,7 +55,7 @@ func runModelIsolatedMode(ctx context.Context, argv, rawArgv []string, dir, inpu
 	}
 	dctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd, waitStarted, err := sandboxCommandReadOnly(dctx, argv, dir, writable, append(append(scrubEnv(), endpoint...), env...), send != nil, readOnlyDir)
+	cmd, waitStarted, err := sandboxCommandReadOnly(dctx, argv, dir, writable, append(append(procBaseEnv(), endpoint...), env...), send != nil, readOnlyDir)
 	if err != nil {
 		return "", err
 	}

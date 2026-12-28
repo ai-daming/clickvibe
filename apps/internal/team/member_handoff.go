@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 )
 
 const (
@@ -267,10 +268,17 @@ func (s *toolSession) runMemberHandoff(g *memberSession, argv []string, timeout 
 // Worktree, artifacts, and shared build caches receive no writable grant.
 func (s *toolSession) memberHandoffEnv() ([]string, error) {
 	tmp := filepath.Join(s.native.dir, "handoff-tmp")
-	if err := os.MkdirAll(tmp, 0700); err != nil {
-		return nil, fmt.Errorf("prepare pointer handoff temp: %w", err)
+	// The handoff relaunch runs under the same managed identity home as any
+	// other model invocation; the native CLI state itself stays in its own
+	// explicit directory, so the session lifecycle is untouched (#1015).
+	// procenv.Prepare carries the shared JVM user.home pin, so JVM-based
+	// CLI children stay inside the handoff identity home too.
+	home := filepath.Join(s.team.dir, "home", s.me.id+"-handoff")
+	managed, err := procenv.Prepare(home, tmp)
+	if err != nil {
+		return nil, fmt.Errorf("prepare pointer handoff env: %s", redactSecrets(oneLine(err.Error())))
 	}
-	return []string{"TMPDIR=" + tmp}, nil
+	return managed, nil
 }
 
 func writeHandoffInput(b *strings.Builder, note string) {

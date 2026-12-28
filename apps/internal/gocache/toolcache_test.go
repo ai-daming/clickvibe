@@ -270,3 +270,83 @@ func TestTrimToolsSkipsForeignAndMissing(t *testing.T) {
 		f.Close()
 	}
 }
+
+func TestToolCacheSpecSharingClassification(t *testing.T) {
+	// Identity-scoped tool homes: Gradle cannot redirect its download cache
+	// out of GRADLE_USER_HOME, and that home also holds init scripts,
+	// gradle.properties credentials and the daemon registry; MAVEN_USER_HOME
+	// holds settings.xml and security credentials. They must never resolve to
+	// the shared root; Maven's shareable repo goes through MAVEN_OPTS.
+	identityScoped := map[string]bool{"GRADLE_USER_HOME": true, "MAVEN_USER_HOME": true}
+	seen := map[string]bool{}
+	for _, spec := range ToolCacheSpecs {
+		if seen[spec.Env] {
+			t.Errorf("duplicate spec for %s", spec.Env)
+		}
+		seen[spec.Env] = true
+		if spec.Shared == identityScoped[spec.Env] {
+			t.Errorf("%s: Shared=%v does not match identity-scoped expectation", spec.Env, spec.Shared)
+		}
+	}
+	for _, env := range []string{"GRADLE_USER_HOME", "MAVEN_USER_HOME"} {
+		if !identityScoped[env] {
+			t.Fatalf("test setup: %s must be listed as identity-scoped", env)
+		}
+	}
+	shared := SharedToolCacheSpecs()
+	if len(shared) == 0 || len(shared) >= len(ToolCacheSpecs) {
+		t.Fatalf("SharedToolCacheSpecs returned %d of %d specs", len(shared), len(ToolCacheSpecs))
+	}
+	for _, spec := range shared {
+		if identityScoped[spec.Env] {
+			t.Errorf("identity-scoped %s must be excluded from SharedToolCacheSpecs", spec.Env)
+		}
+	}
+}
+
+func TestTrimToolsStillTrimsLegacyGradleMavenHomes(t *testing.T) {
+	// GRADLE_USER_HOME / MAVEN_USER_HOME no longer point at the shared root,
+	// but remnants written by older runners remain regenerable downloads and
+	// must still be trimmable under their exclusive lease.
+	base := t.TempDir()
+	tools := ToolsLayout(filepath.Join(base, "go-build"))
+	if err := tools.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-20 * 24 * time.Hour)
+	write := func(rel string, size int, mt time.Time) {
+		t.Helper()
+		p := filepath.Join(tools.Path, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, make([]byte, size), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("gradle/caches/modules-2_old/file.jar", 700, old)
+	write("maven/old/artifact.jar", 300, old)
+	hot := filepath.Join(tools.Path, "gradle", "caches", "modules-2_hot")
+	if err := os.MkdirAll(hot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hot, "file.jar"), make([]byte, 100), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reclaimed, failed, err := TrimTools(tools, Options{Retain: time.Hour, Capacity: 1 << 30}, time.Now(), nil, nil)
+	if err != nil || failed {
+		t.Fatalf("trim failed: %v %v", err, failed)
+	}
+	if reclaimed != 1000 {
+		t.Fatalf("reclaimed = %d, want 1000", reclaimed)
+	}
+	if _, err := os.Stat(filepath.Join(tools.Path, "gradle", "caches", "modules-2_old")); !os.IsNotExist(err) {
+		t.Fatalf("expired legacy gradle entry must be removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(hot, "file.jar")); err != nil {
+		t.Fatalf("recent gradle entry must be kept: %v", err)
+	}
+}
