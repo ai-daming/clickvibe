@@ -50,6 +50,13 @@ func TestProvisionEnvLoginCodexKeepsExistingFileLogin(t *testing.T) {
 // (through a shell), it yields the key — including a state path containing
 // spaces, which proves the command quoting.
 func TestProvisionEnvLoginClaudeHelperProducesTheKey(t *testing.T) {
+	// Isolate documented ambient gateway/profile variables: the test's own
+	// synthetic ANTHROPIC_API_KEY must be the only credential source, so a
+	// session carrying a gateway login (exactly the shape #1015 keeps
+	// compatible) cannot steer the provisioning or leak into assertions.
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+	t.Setenv("ANTHROPIC_BASE_URL", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	t.Setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-1015")
 	state := filepath.Join(t.TempDir(), "state dir with spaces")
 	if err := os.MkdirAll(state, 0o700); err != nil {
@@ -83,7 +90,8 @@ func TestProvisionEnvLoginClaudeHelperProducesTheKey(t *testing.T) {
 	helper := exec.Command("sh", "-c", settings.APIKeyHelper)
 	out, err := helper.Output()
 	if err != nil || !strings.Contains(string(out), "synthetic-anthropic-1015") {
-		t.Fatalf("apiKeyHelper output: %q %v", out, err)
+		// The helper output is credential material: report shape, not value.
+		t.Fatalf("apiKeyHelper output unusable: len=%d err=%v", len(out), err)
 	}
 	if info, err := os.Stat(filepath.Join(state, "api-key")); err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("api-key mode: %v %v", info, err)
@@ -285,8 +293,14 @@ func TestProvisionEnvLoginPiKeepsExistingAuth(t *testing.T) {
 }
 
 func TestProvisionEnvLoginWithoutAmbientCredentialDoesNothing(t *testing.T) {
+	// Ambient gateway/profile variables are credentials in their own right:
+	// clear them so "no ambient credential" holds even in sessions that
+	// carry a documented gateway login.
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+	t.Setenv("ANTHROPIC_BASE_URL", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	state := t.TempDir()
 	for _, cli := range []string{"codex", "claude", "pi", "unknown"} {
 		if note, err := ProvisionEnvLogin(cli, state, nil); err != nil || note != "" {

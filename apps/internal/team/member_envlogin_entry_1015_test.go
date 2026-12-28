@@ -34,6 +34,11 @@ func TestMemberSessionGenerationCarriesEnvLogin(t *testing.T) {
 		{name: "claude", stateEnv: "CLAUDE_CONFIG_DIR", stateSubdir: ".claude", argv: []string{"claude", "-p"}, authFile: "settings.json"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// Isolate ambient gateway/profile variables: a session carrying a
+			// documented gateway login (the shape #1015 keeps compatible) must
+			// not steer the provisioned login or leak into assertions.
+			t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+			t.Setenv("ANTHROPIC_BASE_URL", "")
 			home := t.TempDir()
 			hostState := t.TempDir()
 			if tc.stateSubdir != "" {
@@ -62,13 +67,14 @@ func TestMemberSessionGenerationCarriesEnvLogin(t *testing.T) {
 			authPath := filepath.Join(g.dir, tc.authFile)
 			data, err := os.ReadFile(authPath)
 			if err != nil {
-				t.Fatalf("generation %s missing the provisioned env login: %q %v", tc.authFile, data, err)
+				// Provisioned auth material must not appear in test output.
+				t.Fatalf("generation %s missing the provisioned env login: len=%d err=%v", tc.authFile, len(data), err)
 			}
 			if tc.name == "pi" && !strings.Contains(string(data), "synthetic-entry-envlogin-1015") {
 				t.Fatalf("pi generation auth.json missing the named provider key: %q", data)
 			}
 			if strings.Contains(string(data), "ambient-openai-dormant") {
-				t.Fatalf("a dormant host credential entered the generation: %q", data)
+				t.Fatalf("a dormant host credential entered the generation (auth.json, len=%d)", len(data))
 			}
 			if tc.name == "claude" {
 				if !strings.Contains(string(data), "apiKeyHelper") {
@@ -76,7 +82,8 @@ func TestMemberSessionGenerationCarriesEnvLogin(t *testing.T) {
 				}
 				keyData, err := os.ReadFile(filepath.Join(g.dir, "api-key"))
 				if err != nil || !strings.Contains(string(keyData), "synthetic-entry-envlogin-1015") {
-					t.Fatalf("claude generation api-key file: %q %v", keyData, err)
+					// The api-key file is credential material: report shape, not value.
+					t.Fatalf("claude generation api-key file unusable: len=%d err=%v", len(keyData), err)
 				}
 			}
 			// The host configuration is never mutated by a member launch.

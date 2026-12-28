@@ -195,8 +195,14 @@ func TestMemberModelLaunchClaudeEnvKeyLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", home)
+	// Isolate the documented ambient gateway/profile variables: this test's
+	// own synthetic ANTHROPIC_API_KEY must be the only credential source in
+	// sessions carrying a gateway login (the shape #1015 keeps compatible).
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+	t.Setenv("ANTHROPIC_BASE_URL", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	t.Setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-envlogin-1015")
-	// ANTHROPIC_AUTH_TOKEN is deliberately not set: it now governs the login
+	// ANTHROPIC_AUTH_TOKEN is deliberately cleared above: it now governs the login
 	// kind and, without ANTHROPIC_BASE_URL routing, fails closed instead of
 	// mapping the API key (procenv routing tests cover that rule).
 	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "ambient-oauth")
@@ -225,7 +231,8 @@ func TestMemberModelLaunchClaudeEnvKeyLogin(t *testing.T) {
 	helper.Env = append(os.Environ(), key+"="+state)
 	out, err := helper.Output()
 	if err != nil || !strings.Contains(string(out), "synthetic-anthropic-envlogin-1015") {
-		t.Fatalf("apiKeyHelper output: %q %v", out, err)
+		// The helper output is credential material: report shape, not value.
+		t.Fatalf("apiKeyHelper output unusable: len=%d err=%v", len(out), err)
 	}
 	// The mixed case never mutates the host configuration: the host
 	// settings.json keeps its original content (the private entry was an
@@ -351,6 +358,12 @@ func TestMemberModelLaunchClaudeConfigDirLogin(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "ambient-oauth")
 	t.Setenv("ANTHROPIC_AUTH_TOKEN", "ambient-auth-token")
+	// The token above is deliberately unrouteable: clear the ambient routing
+	// and profile variables so a session carrying a gateway login (the shape
+	// #1015 keeps compatible) cannot turn it into a mapped gateway login or
+	// divert the private state away from the host CLAUDE_CONFIG_DIR case.
+	t.Setenv("ANTHROPIC_BASE_URL", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	t.Setenv("HOST_UNRELATED", "unrelated")
 
 	tm := &team{dir: t.TempDir()}
@@ -364,7 +377,8 @@ func TestMemberModelLaunchClaudeConfigDirLogin(t *testing.T) {
 	for _, name := range []string{".credentials.json", "settings.json"} {
 		data, err := os.ReadFile(filepath.Join(state, name))
 		if err != nil || len(data) == 0 {
-			t.Fatalf("provisioned %s: %q %v", name, data, err)
+			// Provisioned auth material must not appear in test output.
+			t.Fatalf("provisioned %s: len=%d err=%v", name, len(data), err)
 		}
 	}
 	modelDump, childDump, launchDir := launchFakeMemberModel(t, cli, key, state)
