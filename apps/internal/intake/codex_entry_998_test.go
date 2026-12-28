@@ -808,7 +808,7 @@ func TestCodexEntry998TimeoutNeverPublishesActiveIdentity(t *testing.T) {
 	}
 	script := issueTestWriteScript(t, "codex", `cat >/dev/null
 echo '{"type":"thread.started","thread_id":"T-TIMEOUT-1"}'
-sleep 5
+sleep 60
 `)
 	mgr := newNativeSessionManager(filepath.Join(t.TempDir(), "sessions"))
 	conv, err := mgr.Conversation("conv-timeout-identity", intakeNativeCodex)
@@ -816,7 +816,13 @@ sleep 5
 		t.Fatal(err)
 	}
 	rc := newRoundCapture(Config{DataDir: t.TempDir()}, "", dialogRequestForCapture("conv-timeout-identity"), nil)
-	m := &modelRunner{argv: []string{script, "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"}, timeout: 150 * time.Millisecond, session: conv, capture: rc}
+	// The timeout must land long after the fake has emitted and the reader has
+	// ingested the thread.started event, and long before the fake's own sleep
+	// ends: a tight timeout turned the assertion into a scheduling race on a
+	// loaded host (the raw call evidence could end up empty without any
+	// capture loss). The 3s/60s gap keeps the order deterministic while the
+	// runner still kills the fake at the timeout.
+	m := &modelRunner{argv: []string{script, "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"}, timeout: 3 * time.Second, session: conv, capture: rc}
 	_, rerr := m.run(context.Background(), "timeout input to preserve")
 	if rerr == nil || (!strings.Contains(rerr.Error(), "超时") && !strings.Contains(rerr.Error(), "timeout")) {
 		t.Fatalf("want timeout failure, got %v", rerr)

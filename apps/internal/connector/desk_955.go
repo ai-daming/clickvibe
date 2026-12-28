@@ -78,6 +78,11 @@ func (e *Engine) ensureDeskClosureLocked(c *conversation) (string, bool, error) 
 func (e *Engine) openDeskSeries(c *conversation, revision p.DeskRevision) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.openDeskSeriesLocked(c, revision)
+}
+
+// openDeskSeriesLocked is openDeskSeries for callers already holding e.mu.
+func (e *Engine) openDeskSeriesLocked(c *conversation, revision p.DeskRevision) error {
 	if revision <= c.DeskRev {
 		return nil
 	}
@@ -173,6 +178,12 @@ func (e *Engine) recordDeskItems(c *conversation, revision p.DeskRevision, items
 func (e *Engine) guardDeskRelease(c *conversation, revision p.DeskRevision, keys []string) (map[string]string, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.guardDeskReleaseLocked(c, revision, keys)
+}
+
+// guardDeskReleaseLocked is guardDeskRelease for a caller already holding
+// e.mu.
+func (e *Engine) guardDeskReleaseLocked(c *conversation, revision p.DeskRevision, keys []string) (map[string]string, error) {
 	for _, k := range keys {
 		l, ok := c.DeskItems[k]
 		if !ok || l.IssueID == "" || l.Revision != revision {
