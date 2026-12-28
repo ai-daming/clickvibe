@@ -139,6 +139,7 @@ interface MemberDraft {
   role?: string
   specialist?: string
   name?: string
+  goal?: string
   version?: string
   active?: boolean
   state?: string
@@ -194,6 +195,7 @@ function finalizeMember(member: MemberDraft): TeamMemberSummary {
   if (member.role !== undefined) out.role = member.role
   if (member.specialist !== undefined) out.specialist = member.specialist
   if (member.name !== undefined) out.name = member.name
+  if (member.goal !== undefined) out.goal = member.goal
   if (member.version !== undefined) out.version = member.version
   if (member.active !== undefined) out.active = member.active
   if (member.state !== undefined) out.state = member.state
@@ -372,6 +374,8 @@ export function buildTeamDetailData({
     if (draft.name === undefined && member.name !== undefined) draft.name = member.name
     if (draft.version === undefined && member.version !== undefined) draft.version = member.version
     if (member.active !== undefined) draft.active = member.active
+    const latest = member.rounds?.reduce((a, b) => b.round > a.round ? b : a, member.rounds[0])
+    if (latest?.task?.trim()) draft.goal = latest.task.trim()
     const actions = recentActions(member.actions)
     if (actions) draft.actions = actions
     if (member.conversation?.length) draft.conversation = [...member.conversation]

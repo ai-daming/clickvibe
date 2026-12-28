@@ -1,3 +1,4 @@
+import { memberDisplayName } from './memberDetailModel'
 import type { OpsLocateTarget } from '../ops/contracts'
 import { logTarget, usageTarget } from '../replay/locateTargets'
 import type { TeamMemberSummary, TeamSurfaceScope } from './contracts'
@@ -65,6 +66,12 @@ export default function TeamMemberRow({
         </div>
         {variant === 'dialog' && <span className="shrink-0 text-inkMuted" aria-hidden="true">›</span>}
       </div>
+      {member.goal && (
+        <p className="line-clamp-2 break-words text-xs" title={member.goal}>
+          <span className="text-inkMuted">目标：</span>
+          <span>{member.goal}</span>
+        </p>
+      )}
       <p className="break-words text-xs text-inkMuted" data-testid="team-member-identity">
         {identity}
       </p>
@@ -173,7 +180,7 @@ export default function TeamMemberRow({
           type="button"
           className="block w-full rounded text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
           onClick={onSelect}
-          aria-label={`查看成员详情：${heading}（${member.id}）`}
+          aria-label={`查看成员详情：${memberDisplayName(member)}`}
         >
           {main}
         </button>
