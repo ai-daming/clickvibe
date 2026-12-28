@@ -895,45 +895,86 @@ func TestDeskCallbackAcceptanceRealLocalHost955(t *testing.T) {
 		t.Fatalf("ignored issues must not be claimable, got job %+v err=%v", j, err)
 	}
 
-	// Restart over the original DataDir, then recover-current: no new
-	// issue is created and the numbers stay the same.
-	e2, c2 := deskRestart(t, s, dataDir, reg)
+	// Partial release: only A is released; B must stay ignored. The
+	// release of A verifies from the real readback before the label is
+	// removed.
+	if rel, err := cl.DeskRelease(ctx, 1, []string{"a"}); err != nil {
+		t.Fatalf("release a: %+v err=%v", rel, err)
+	}
+	if cur, err := h.Get(ctx, aID); err != nil || slices.Contains(cur.Labels, p.TemporaryIgnoreLabel) {
+		t.Fatalf("released issue %s still ignored on the real backend: %+v err=%v", aID, cur, err)
+	}
+	if cur, err := h.Get(ctx, bID); err != nil || !slices.Contains(cur.Labels, p.TemporaryIgnoreLabel) {
+		t.Fatalf("unreleased issue %s must stay ignored on the real backend: %+v err=%v", bID, cur, err)
+	}
+
+	// Full restart after the partial release: a NEW Server over the
+	// original archive, the SAME real Local repository reopened as the
+	// host, a NEW Engine over the ORIGINAL Connector DataDir and the
+	// callback re-registered. recover-current: no new issue is created,
+	// the numbers stay the same, and the released state of A survives.
+	h2, err := host.Open(pr, filepath.Join(root, "hostdata"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := server.New(archive, []p.Project{pr}, map[string]p.Host{pr.Name: h2}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2, c2 := deskRestart(t, s2, dataDir, reg)
 	cl2 := deskCallbackDial(t, e2, reg, c2, true)
-	if rep, err := cl2.DeskPrepare(ctx, 0); err != nil || rep.Revision != 1 {
+	rep, err := cl2.DeskPrepare(ctx, 0)
+	if err != nil || rep.Revision != 1 {
 		t.Fatalf("recover-current prepare: %+v err=%v", rep, err)
 	}
-	issues, err := h.List(ctx)
+	if got := deskResult(rep.Items, "a").IssueID; got != aID {
+		t.Fatalf("recovery moved a's number: got %q, want %s", got, aID)
+	}
+	if got := deskResult(rep.Items, "b").IssueID; got != bID {
+		t.Fatalf("recovery moved b's number: got %q, want %s", got, bID)
+	}
+	issues, err := h2.List(ctx)
 	if err != nil || len(issues) != 2 {
 		t.Fatalf("recovery duplicated real issues: %d on the backend, want 2 (err=%v)", len(issues), err)
 	}
-
-	// Release A, then B — the release of B verifies from the real readback
-	// that its body names A's real number before the label is removed.
-	for _, key := range []string{"a", "b"} {
-		if rel, err := cl2.DeskRelease(ctx, 1, []string{key}); err != nil {
-			t.Fatalf("release %s: %+v err=%v", key, rel, err)
-		}
-	}
-	for _, id := range []string{aID, bID} {
-		if cur, err := h.Get(ctx, id); err != nil || slices.Contains(cur.Labels, p.TemporaryIgnoreLabel) {
-			t.Fatalf("released issue %s still ignored on the real backend: %+v err=%v", id, cur, err)
-		}
+	// The real Depends-on reference survives the restart: read b back from
+	// the reopened repository and require its body to name A's number.
+	if cur, err := h2.Get(ctx, bID); err != nil || !strings.Contains(cur.Body, "#"+aID) {
+		t.Fatalf("after restart b must still reference #%s: %q err=%v", aID, cur.Body, err)
 	}
 
-	// The real claim journey: A first; B waits until its prerequisite is
-	// finished, then the same admission serves it.
-	ja, err := s.Claim(ctx)
+	// On the new instance A is actually claimable, while B — still
+	// ignored and with its prerequisite unfinished — stays unclaimable.
+	ja, err := s2.Claim(ctx)
 	if err != nil || ja.Issue.ID != aID {
-		t.Fatalf("claim: got %q err=%v, want the released a (%s)", ja.Issue.ID, err, aID)
+		t.Fatalf("claim on the restarted instance: got %q err=%v, want the released a (%s)", ja.Issue.ID, err, aID)
 	}
-	if jb, err := s.Claim(ctx); err != nil || jb.Claim != "" {
-		t.Fatalf("b must wait for its unfinished prerequisite: got %+v err=%v", jb, err)
+	if jb, err := s2.Claim(ctx); err != nil || jb.Claim != "" {
+		t.Fatalf("ignored b must stay unclaimable while a is unfinished: got %+v err=%v", jb, err)
 	}
-	if err := h.Close(ctx, aID); err != nil {
+
+	// Retry the release of the remaining item through the new instance;
+	// it verifies from the real readback that b's body names A's real
+	// number before the label is removed, and B becomes claimable once
+	// its prerequisite is finished.
+	if rel, err := cl2.DeskRelease(ctx, 1, []string{"b"}); err != nil {
+		t.Fatalf("release b after restart: %+v err=%v", rel, err)
+	}
+	if cur, err := h2.Get(ctx, bID); err != nil || slices.Contains(cur.Labels, p.TemporaryIgnoreLabel) {
+		t.Fatalf("released issue %s still ignored on the real backend: %+v err=%v", bID, cur, err)
+	}
+	if jb, err := s2.Claim(ctx); err != nil || jb.Claim != "" {
+		t.Fatalf("b must wait for its unfinished prerequisite even released: got %+v err=%v", jb, err)
+	}
+	if err := h2.Close(ctx, aID); err != nil {
 		t.Fatalf("finishing a: %v", err)
 	}
-	jb, err := s.Claim(ctx)
+	jb, err := s2.Claim(ctx)
 	if err != nil || jb.Issue.ID != bID {
 		t.Fatalf("claim after the prerequisite finished: got %q err=%v, want %s", jb.Issue.ID, err, bID)
+	}
+	issues, err = h2.List(ctx)
+	if err != nil || len(issues) != 2 {
+		t.Fatalf("the journey changed the repository issue count: %d, want 2 (err=%v)", len(issues), err)
 	}
 }
