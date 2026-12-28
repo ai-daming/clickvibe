@@ -32,7 +32,8 @@ function stubWorkspace(convItem: Item, actions: (path: string, init?: RequestIni
     if (path.endsWith('/api/status')) return jsonResponse({ projects: [] })
     if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
     if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [conv] })
-    if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [convItem] })
+    if (path.startsWith('/api/items?project=demo')) return jsonResponse({ items: [convItem] })
+    if (path.startsWith('/api/items/runtime?project=demo')) return jsonResponse({ items: [] })
     if (path.includes('/api/conversations/c1')) return jsonResponse(conv)
     if (path.startsWith('/api/issues/discussion')) return jsonResponse(conv)
     if (path.startsWith('/api/logs/collaboration')) return jsonResponse(collaborationResponse())
@@ -320,7 +321,7 @@ describe('canvas approve refreshes immediately', () => {
       vi.fn(async (path: string) => {
         if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
         if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [conv] })
-        if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items })
+        if (path.startsWith('/api/items?project=demo')) return jsonResponse({ items })
         if (path.includes('/api/conversations/c1')) return jsonResponse(conv)
         if (path.startsWith('/api/logs/collaboration')) return jsonResponse(collaborationResponse())
         if (path === '/api/actions') {

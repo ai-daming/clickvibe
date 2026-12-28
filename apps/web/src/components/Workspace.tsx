@@ -378,7 +378,26 @@ function ProjectDesk({
     nonce: number
   } | null>(null)
   const [convs, setConvs] = useState<ConvView[]>([])
-  const [items, setItems] = useState<Item[]>([])
+  const [itemsRaw, setItemsRaw] = useState<Item[]>([])
+  // Issue #1005: the execution statistics load independently of the list
+  // (GET /api/items/runtime) and are kept as their own projection keyed by
+  // issue id, so a list refresh can never wipe them and a statistics
+  // refresh can never overwrite the list. A failure never blocks the list
+  // or the todo page; a previous successful read keeps its fields on
+  // screen and the notice says so, mirroring the list's stale rules.
+  const [runtimeStats, setRuntimeStats] = useState<Record<string, Pick<Item, 'first_start' | 'start_missing' | 'usage'>>>({})
+  const [runtimeError, setRuntimeError] = useState<string | null>(null)
+  const [runtimeHadResult, setRuntimeHadResult] = useState(false)
+  // The rows every consumer sees: the lightweight list with the statistics
+  // projection filled in. The list alone owns every other field.
+  const items = useMemo(
+    () =>
+      itemsRaw.map((it) => {
+        const stats = runtimeStats[it.issue.id]
+        return stats ? { ...it, first_start: stats.first_start, start_missing: stats.start_missing, usage: stats.usage } : it
+      }),
+    [itemsRaw, runtimeStats],
+  )
   const [itemsOrder, setItemsOrder] = useState(0)
   // #953: the standalone ticket detail dialog. Keyed by exact project+issue
   // and optionally the originating conversation; closing it never unmounts
@@ -524,6 +543,9 @@ function ProjectDesk({
   )
   const listGen = useRef(0)
   const itemsGen = useRef(0)
+  // Issue #1005: the statistics read has its own generation ticket, so a
+  // late runtime response can never be applied to a newer list scope.
+  const runtimeGen = useRef(0)
   const locateNonce = useRef(0)
   // The conversation the user intends to view, updated the moment a
   // selection is made (not on render): refreshes started by an older
@@ -637,12 +659,59 @@ function ProjectDesk({
     }
   }, [current])
 
+  // Issue #1005: the statistics read never blocks or fails the list — it
+  // only fills the runtime fields (first_start, start_missing, usage) of
+  // this project's rows. A successful read replaces the whole projection
+  // for this project: the response names exactly the rows whose runtime
+  // fields exist now (keyed by issue id), so a row it does not name loses
+  // its previous fields and an absent field proves the field is gone. A
+  // failure — including a response without a valid items array, which
+  // cannot be read as an empty projection — keeps the previous projection
+  // and is reported through runtimeError without touching items.
+  const refreshRuntime = useCallback(async () => {
+    const mine = ++runtimeGen.current
+    try {
+      const d = await apiGet<{ items?: { project: string; issue_id: string; first_start?: Item['first_start']; start_missing?: Item['start_missing']; usage?: Item['usage'] }[] }>(
+        `/api/items/runtime?project=${encodeURIComponent(current)}`,
+      )
+      if (mine !== runtimeGen.current) return
+      // A response without a valid items array proves nothing about the
+      // projection: treating it as an empty success would silently wipe
+      // the previous statistics. It follows the same failure path.
+      if (!Array.isArray(d.items)) {
+        setRuntimeError('执行统计响应缺少有效的 items 数组')
+        return
+      }
+      const rows = d.items.filter((r) => r && r.project === current)
+      // A successful read replaces the whole projection: a row it names
+      // with absent fields proves the fields are gone; rows are keyed by
+      // issue id within this project-scoped read.
+      const next: Record<string, Pick<Item, 'first_start' | 'start_missing' | 'usage'>> = {}
+      for (const r of rows) next[r.issue_id] = { first_start: r.first_start, start_missing: r.start_missing, usage: r.usage }
+      setRuntimeStats(next)
+      setRuntimeError(null)
+      setRuntimeHadResult(true)
+    } catch (err) {
+      if (mine !== runtimeGen.current) return
+      const message = '读取执行统计失败'
+      setRuntimeError(err instanceof Error ? err.message : message)
+    }
+  }, [current])
+
   const refreshItems = useCallback(async () => {
     const mine = ++itemsGen.current
     const order = ++snapshotReadSeq.current
+    // The statistics load independently (#1005): it is started with the
+    // list but can neither block it nor fail it, and its own generation
+    // ticket discards a response that arrives after a newer scope.
+    void refreshRuntime()
     setItemsLoading(true)
     try {
-      const d = await apiGet<ItemsResponse>(`/api/items?project=${encodeURIComponent(current)}`)
+      // The lightweight list (#1005) keeps the original response shape
+      // without the runtime statistics wiring, so an event scan holding
+      // the archive lock cannot delay the list, the todo page or the
+      // sidebar count.
+      const d = await apiGet<ItemsResponse>(`/api/items?project=${encodeURIComponent(current)}&runtime=omit`)
       if (mine !== itemsGen.current) return false
       // A missing/invalid items array is not an empty refresh: the previous
       // same-scope result stays on screen behind a bounded object failure.
@@ -650,7 +719,7 @@ function ProjectDesk({
         setItemsError('读取工单失败：响应缺少有效的 items 数组')
         return false
       }
-      setItems(d.items.filter((i) => i.project === current))
+      setItemsRaw(d.items.filter((i) => i.project === current))
       setItemsOrder(order)
       setItemsError(null)
       setItemsHadResult(true)
@@ -661,7 +730,7 @@ function ProjectDesk({
     } finally {
       if (mine === itemsGen.current) setItemsLoading(false)
     }
-  }, [current])
+  }, [current, refreshRuntime])
 
   // A selection in flight has no write target. A refresh of the same
   // selection, however, must keep its mounted composer and attachments.
@@ -1096,6 +1165,17 @@ function ProjectDesk({
   useEffect(() => {
     if (!active) setTeamDialog(null)
   }, [active])
+  // Issue #1005: entering 「待我处理」 from another page refreshes this
+  // project's list (and, through it, the statistics) immediately instead
+  // of waiting for the next poll. The first render of a page does not
+  // re-trigger: the active-load effect already owns the initial read.
+  const enteredPage = useRef(page)
+  useEffect(() => {
+    if (enteredPage.current === page) return
+    enteredPage.current = page
+    if (page === 'todo' && active) void refreshItems()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page, active])
 
   const project = conv?.project
   const issue = conv?.issue_id
@@ -1462,6 +1542,8 @@ function ProjectDesk({
                 error={itemsError}
                 stale={itemsHadResult}
                 loading={itemsLoading}
+                runtimeError={runtimeError}
+                runtimeStale={runtimeHadResult}
                 refresh={() => void refreshItems()}
                 openIssue={openItem}
                 configReturn={configReturn}

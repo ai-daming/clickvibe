@@ -1,3 +1,5 @@
+import { parseReplayReport } from '../replay/parse'
+import { buildTeamDetailData } from './teamModel'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -530,4 +532,30 @@ describe('TeamDialog', () => {
     expect(screen.getByTestId('mock-member-detail')).toBeInTheDocument()
     expect(screen.getByTestId('mock-detail-loading')).toHaveTextContent('false')
   })
+})
+
+it('shows member names and the latest assignment for each archived worker', () => {
+  const report = parseReplayReport({
+    project: 'demo', issue: '42', review: { rounds: [], ready: false },
+    members: [
+      { session: 'last', id: 'docs', role: 'worker', rounds: [
+        { round: 2, assigned: true, task: '修正飞书说明' },
+        { round: 1, assigned: true, task: '检查旧文档' },
+      ] },
+      { session: 'last', id: 'handoff', role: 'worker', name: '夏', rounds: [
+        { round: 1, assigned: true, task: '验证回执恢复' },
+      ] },
+    ],
+  }, 'demo', '42')!
+  const data = buildTeamDetailData({ project: 'demo', issue: '42', report })
+  render(<TeamDialog project="demo" issue="42" data={data} onClose={vi.fn()} />)
+  const rows = screen.getAllByTestId('team-member')
+  const docs = within(rows[0])
+  expect(docs.getByTestId('team-member-heading')).toHaveTextContent(/^docs$/)
+  expect(docs.getByTestId('team-member-identity')).toHaveTextContent('Worker')
+  expect(docs.getByText('修正飞书说明')).toBeVisible()
+  expect(screen.queryByText('检查旧文档')).toBeNull()
+  const handoff = within(rows[1])
+  expect(handoff.getByTestId('team-member-heading')).toHaveTextContent(/^夏$/)
+  expect(handoff.getByText('验证回执恢复')).toBeVisible()
 })
