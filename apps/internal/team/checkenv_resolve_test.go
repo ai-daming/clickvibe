@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -188,9 +189,10 @@ func (r *readCountingReader) Read(ctx context.Context, path string) (checkenv.Fi
 // TestResolveCheckEnvRereadsAfterDeclarationChange: a later derivation must
 // observe the current copy, not a snapshot frozen at the first call — a
 // check that rewrites .node-version (e.g. a version-manager step) must be
-// visible to the next step's derivation. What is contract-tested here is
-// the re-read of the current copy; what the real Resolve concludes from the
-// new content is the resolver's acceptance, not this wiring's.
+// visible to the next step's derivation. The real Resolve must conclude a
+// new hard fact from the new content: the first derivation logs node
+// 26.13.0, the one after the rewrite logs node 24.4.0 — content facts, not
+// just re-read counts.
 func TestResolveCheckEnvRereadsAfterDeclarationChange(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, ".node-version"), []byte("26.13.0\n"), 0o644); err != nil {
@@ -204,35 +206,52 @@ func TestResolveCheckEnvRereadsAfterDeclarationChange(t *testing.T) {
 	if r.reads[".node-version"] == 0 {
 		t.Fatalf("first derivation never read .node-version: %v", r.reads)
 	}
+	first := strings.Join(sinkEvents(sink), "\n")
+	if !strings.Contains(first, "entry 0: node 26.13.0 (from .node-version)") {
+		t.Fatalf("first derivation did not log the declared node fact: %s", first)
+	}
 
-	// The step-0 check rewrites the declaration; step 1 must re-read it.
+	// The step-0 check rewrites the declaration; step 1 must re-read it and
+	// derive the new version, not the stale one.
 	if err := os.WriteFile(filepath.Join(root, ".node-version"), []byte("24.4.0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	before := r.reads[".node-version"]
+	before := len(sinkEvents(sink))
+	readsBefore := r.reads[".node-version"]
 	tm.resolveCheckEnv(context.Background(), root, r, checkenvEntry(1, []string{"node", "test"}))
-	if r.reads[".node-version"] <= before {
+	if r.reads[".node-version"] <= readsBefore {
 		t.Fatalf("derivation after the change did not re-read: %v", r.reads)
+	}
+	second := strings.Join(sinkEvents(sink)[before:], "\n")
+	if !strings.Contains(second, "entry 1: node 24.4.0 (from .node-version)") {
+		t.Fatalf("derivation after the change did not log the new declared version:\n%s", second)
+	}
+	if strings.Contains(second, "26.13.0") {
+		t.Fatalf("stale version still reported after the change:\n%s", second)
 	}
 }
 
 // TestChecksDeriveOncePerCheckBeforeExecution proves the loop wiring through
-// the real formal entry: one derivation per configured check, in order,
-// each logged before that check's own result line, with the checks
-// themselves unchanged (both pass). Step 0 also rewrites .node-version;
-// that step 1's derivation still happens against the current copy is
-// covered by TestResolveCheckEnvRereadsAfterDeclarationChange (whether the
-// real Resolve concludes a new fact from the new content is the resolver's
-// acceptance).
+// the real formal entry with the real Resolve: one derivation per configured
+// check, in order, each logged before that check's own result line, with the
+// checks themselves unchanged (both pass). Step 0 rewrites go.mod with
+// /bin/sh (portable: no Node needed in the test host); step 1 runs `go
+// version`, an argv the real Resolve understands, so the derivation must
+// log the rewritten version as a hard fact with go.mod provenance — the
+// fact content of the modified copy, not merely a log-entry count. The
+// rewrite target is the currently running toolchain's own version so the
+// executed `go version` stays local and downloads nothing; the
+// pre-change placeholder 1.21.0 must not be reported after the rewrite.
 func TestChecksDeriveOncePerCheckBeforeExecution(t *testing.T) {
 	tm, sink, journal, repo := checkEvidenceFixture(t)
 	tm.launch = journal
-	if err := os.WriteFile(filepath.Join(repo, ".node-version"), []byte("26.13.0\n"), 0o644); err != nil {
+	cur := strings.TrimPrefix(strings.Fields(runtime.Version())[0], "go")
+	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module copy\n\ngo 1.21.0\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	tm.job.Project.Checks = [][]string{
-		{"/bin/sh", "-c", "printf 24.4.0 > .node-version"}, // step 0 changes the declaration
-		{"/bin/sh", "-c", "true"},
+		{"/bin/sh", "-c", "printf 'module copy\\ngo " + cur + "\\n' > go.mod"}, // step 0 changes the declaration
+		{"go", "version"},
 	}
 	if err := tm.checks(context.Background(), repo, "review"); err != nil {
 		t.Fatal(err)
@@ -253,6 +272,16 @@ func TestChecksDeriveOncePerCheckBeforeExecution(t *testing.T) {
 	}
 	if derived != len(tm.job.Project.Checks) || passed != len(tm.job.Project.Checks) {
 		t.Fatalf("derivations=%d passed=%d, want %d each\n%s", derived, passed, len(tm.job.Project.Checks), strings.Join(events, "\n"))
+	}
+	// Real content fact from the modified copy: step 1's derivation reads
+	// the rewritten go.mod and logs the new version as the step's hard
+	// condition, in the persisted check channel the review handoff keeps.
+	joined := strings.Join(events, "\n")
+	if !strings.Contains(joined, "entry 1: go "+cur+" (from go.mod)") {
+		t.Fatalf("derivation after the rewrite did not log the new go version fact:\n%s", joined)
+	}
+	if strings.Contains(joined, "go 1.21.0") {
+		t.Fatalf("stale go version still reported after the rewrite:\n%s", joined)
 	}
 }
 
