@@ -189,8 +189,11 @@ func TestScopeSameTitleDifferentGoalClickRefused(t *testing.T) {
 
 // A synonymous rename keeps matching through the exact local_id: a click
 // carrying the same items under reworded titles passes the guard and hands
-// off the complete authorized group as a kept round — the unchanged content
-// must not invalidate the start entry the click re-claims.
+// off the complete authorized group as a kept round whose payload is the
+// exact stored scope byte for byte (#957 joint contract: the Connector
+// accepts a kept payload only byte-exact or nil). The unchanged content
+// must not invalidate the start entry the click re-claims; the display
+// synonym never becomes a durable scope change.
 func TestScopeSynonymRenameClickProceeds(t *testing.T) {
 	backend, srv := newIssueTestBackend(t, "demo")
 	script, _ := issueTestRecordedToolScript(t, []issueTestTool{
@@ -208,12 +211,13 @@ func TestScopeSynonymRenameClickProceeds(t *testing.T) {
 		t.Fatalf("group writes stay on the Connector: creates=%+v", creates)
 	}
 	// Guard passed: the identical carry (renamed titles) is a kept authorized
-	// handoff of the exact submitted scope, never a replacement or a refusal.
+	// handoff of the exact stored scope, never a replacement or a refusal.
 	if resp.Scope == nil || resp.Scope.Disposition != dialog.ScopeKept || !resp.Scope.Authorized {
 		t.Fatalf("a synonymous rename via local_id must hand off as a kept authorized scope: %+v", resp.Scope)
 	}
-	if resp.Scope.Scope == nil || len(resp.Scope.Scope.Items) != 2 || resp.Scope.Scope.Items[0].Title != "工作台改造（同义改名）" {
-		t.Fatalf("the handoff must carry the exact submitted scope: %+v", resp.Scope.Scope)
+	stored := carried957Scope(t)
+	if resp.Scope.Scope == nil || !reflect.DeepEqual(*resp.Scope.Scope, *stored) {
+		t.Fatalf("the kept handoff must carry the exact stored scope byte for byte: %+v", resp.Scope.Scope)
 	}
 }
 

@@ -56,11 +56,13 @@ func scopeDispositionOf(submitted, prior *dialog.ProposalScope) string {
 }
 
 // scopeDisposition classifies one submission against a prior scope under
-// the same bijective coverage the guard uses: full coverage is kept,
-// anything else is an explicit replacement.
+// the same bijective coverage the guard uses: full coverage with unchanged
+// duplicate decisions is kept; anything else — including a decision just
+// filled in on a previously undecided item — is an exact replacement whose
+// handoff must carry the new scope (#957 joint contract: the Connector
+// accepts a kept payload only byte-exact or nil).
 func scopeDisposition(submitted, prior *dialog.ProposalScope) string {
-	matched, extra := scopeDelta(submitted, prior)
-	if !containsInt(matched, -1) && !containsBool(extra, true) {
+	if scopeSameItems(submitted, prior) {
 		return dialog.ScopeKept
 	}
 	return dialog.ScopeReplaced
