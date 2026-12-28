@@ -1,0 +1,13 @@
+=== RUN   TestSharedDisclosureTruncatedTailNeverEntersLedgerOrResume999
+2026/12/29 02:21:58 INFO external call phase=intake.discuss duration_ms=16 session=a73ddde693eb421be7210b2364b9c9f3 project=demo
+2026/12/29 02:21:58 INFO external call phase=intake.discuss duration_ms=16 session=bc2c0edd8c055ff81167c544171952d3 project=demo
+2026/12/29 02:21:58 INFO external call phase=intake.discuss duration_ms=15 session=f9c80a42f1cce0e40aceaa658d908af0 project=demo
+--- PASS: TestSharedDisclosureTruncatedTailNeverEntersLedgerOrResume999 (0.08s)
+=== RUN   TestSharedDisclosureReplacedModelOutputInvalidatesNativeGeneration999
+2026/12/29 02:21:58 INFO external call phase=intake.discuss duration_ms=15 session=fafdacc9c8b361b5ee4db086c1597b20 project=demo
+2026/12/29 02:21:58 INFO external call phase=intake.discuss duration_ms=23 session=1bc311a1314f3d2acc8be1ce3c4bbd94 project=demo
+2026/12/29 02:21:58 INFO external call phase=intake.discuss duration_ms=16 session=4861a0ab0e801690ca78be6bce080ea4 project=demo
+2026/12/29 02:21:58 INFO external call phase=intake.discuss duration_ms=15 session=5d4e8bf0e74bb32e3b0cfc43827f42d8 project=demo
+--- PASS: TestSharedDisclosureReplacedModelOutputInvalidatesNativeGeneration999 (0.12s)
+PASS
+ok  	github.com/ai-daming/clickvibe/apps/internal/connector	0.224s
