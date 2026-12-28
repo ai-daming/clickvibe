@@ -176,6 +176,16 @@ func (r *Registry) RegisterDesk(project string, desk p.Desk, opts DeskOptions) (
 	}
 }
 
+// RegisteredDesks reports how many desk sessions are currently registered.
+// Capability-lifecycle observation: tests use it to assert that a failed or
+// aborted round revoked its one-turn callback capability; production paths
+// never read it.
+func (r *Registry) RegisteredDesks() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.sessions)
+}
+
 // serveDesk dispatches one desk endpoint. Every check that keeps the
 // capability optional, trusted and split from recovery happens before any
 // Server call.

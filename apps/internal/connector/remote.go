@@ -762,6 +762,10 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		// before this point) and the bounded notice keeps the user's input
 		// intact for a retry.
 		if err := e.markSharedTopicRebuild(c.ID, "共享话题本轮模型输出尚未确认公开送达"); err != nil {
+			// This round's one-turn desk callback capability was already
+			// registered above; the shared call never runs, so the capability
+			// must be revoked now instead of surviving the failed round (#999).
+			release()
 			e.mu.Lock() // roundLocked returns with the engine lock held
 			return Turn{}, failStatus(503, "store", "共享话题状态未能落盘，本条消息已保留，请稍后重试")
 		}
