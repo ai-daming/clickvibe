@@ -28,6 +28,19 @@ var sandboxExecutableGrant = func(exe string) (string, error) {
 	return exe, nil
 }
 
+// modelSandboxReadGrants collects the explicit read grants of one model
+// call BEFORE the platform boundary is built. The default (non-darwin)
+// platform builds no boundary — sandboxModelArgv is a passthrough — so it
+// performs no host grant collection at all: no executable re-resolution
+// and no trusted link metadata reads. Only darwin replaces it
+// (modelstart_sandbox_darwin.go) with the real-resolved executable plus
+// the trusted config-source entries behind the selected CLI's private
+// state directory (#1016, cliStateLinkGrants), failing closed on a
+// resolution error so the launch never starts unprotected.
+var modelSandboxReadGrants = func(exe, cli, stateDir string) ([]string, error) {
+	return nil, nil
+}
+
 // modelSandboxWritable collects the directories this model call already
 // writes in the current role: the per-call temp work directory (managed
 // HOME/TMPDIR, per-call CLI state, lock files) and the private CLI state
@@ -102,6 +115,11 @@ func cliStateLinkGrants(cli, stateDir string) []string {
 		trusted := filepath.Join(srcReal, entry.name)
 		tfi, err := os.Stat(trusted)
 		if err != nil || entry.dir != tfi.IsDir() {
+			continue
+		}
+		// A file-typed manifest entry must be a regular file: a device,
+		// FIFO or socket in the trusted source grants nothing.
+		if !entry.dir && !tfi.Mode().IsRegular() {
 			continue
 		}
 		grant, err := filepath.EvalSymlinks(trusted)

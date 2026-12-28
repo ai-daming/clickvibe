@@ -234,16 +234,7 @@ func lookupVerifyExecutable(name, work string, toolPath []string) (string, error
 		return "", errors.New("executable lookup: empty name")
 	}
 	if strings.ContainsAny(trimmed, "/\\") && !filepath.IsAbs(trimmed) {
-		abs := filepath.Clean(filepath.Join(work, trimmed))
-		exe, err := procenv.ExecutableLookup(abs, nil)
-		if err != nil {
-			// Keep the trailing cause but name the tool the way the protocol
-			// received it: the absolute work-dir path would otherwise appear
-			// twice in the refusal and a bounded diagnostic could truncate
-			// away the lookup cause itself.
-			return "", fmt.Errorf("executable lookup: %s: %s", trimmed, strings.ReplaceAll(err.Error(), abs, trimmed))
-		}
-		return exe, nil
+		return procenv.ExecutableLookup(filepath.Clean(filepath.Join(work, trimmed)), nil)
 	}
 	return procenv.ExecutableLookup(trimmed, toolPath)
 }

@@ -11,6 +11,20 @@ import (
 func init() {
 	sandboxModelArgv = sandboxModelArgvDarwin
 	sandboxExecutableGrant = sandboxExecutableGrantDarwin
+	modelSandboxReadGrants = modelSandboxReadGrantsDarwin
+}
+
+// modelSandboxReadGrantsDarwin is the darwin-only grant collection for one
+// model call: the selected executable is real-resolved through the shared
+// team contract, then the trusted config-source entries behind the private
+// state manifest are collected. A resolution failure refuses the launch
+// (the caller fails closed); there is no unprotected fallback.
+func modelSandboxReadGrantsDarwin(exe, cli, stateDir string) ([]string, error) {
+	grant, err := sandboxExecutableGrant(exe)
+	if err != nil {
+		return nil, err
+	}
+	return modelSandboxReadable(grant, cli, stateDir), nil
 }
 
 // sandboxExecutableGrantDarwin real-resolves the selected CLI entry through

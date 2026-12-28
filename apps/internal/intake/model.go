@@ -856,13 +856,22 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	// dir argument), while everything else under the personal home is
 	// system-denied. A boundary error refuses the launch; it never degrades
 	// to an unprotected start, and recovery re-uses this same entry.
-	grantExe, gerr := sandboxExecutableGrant(exe)
+	// The explicit read grants are collected platform-specifically before
+	// the boundary is built: on macOS only, the resolved executable is
+	// real-resolved (sandboxExecutableGrant) so the boundary authorizes the
+	// exact file the kernel executes, and the private state manifest's
+	// effective symlink targets are read from the trusted source (never
+	// parent directories, ambient PATH entries, or a duplicate of the
+	// sandbox's own dir argument), while everything else under the personal
+	// home is system-denied. A grant failure refuses the launch; it never
+	// degrades to an unprotected start, and recovery re-uses this same
+	// entry. Non-darwin platforms build no boundary and collect nothing.
+	readable, gerr := modelSandboxReadGrants(exe, stateCLI, stateDir)
 	if gerr != nil {
 		return fail("error", causef("model", m.secrets, gerr))
 	}
 	boxed, serr := sandboxModelArgv(launchArgs, dir, workDir,
-		modelSandboxWritable(dir, stateDir),
-		modelSandboxReadable(grantExe, stateCLI, stateDir))
+		modelSandboxWritable(dir, stateDir), readable)
 	if serr != nil {
 		return fail("error", causef("model", m.secrets, serr))
 	}

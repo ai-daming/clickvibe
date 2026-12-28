@@ -11,7 +11,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	"testing"
@@ -300,15 +302,19 @@ echo '{"type":"turn.completed"}'`)
 	if !foundTemp {
 		t.Fatalf("the per-call temp dir is missing from writable grants: %v", capturedWritable)
 	}
-	// Non-session shape: the model cwd IS the per-call temp dir, and the
-	// only explicit read grant is the resolved executable itself as an
-	// existing regular file — the cwd arrives through the sandbox's dir
+	// Grant collection is darwin-only (#1016 F1): on darwin the only
+	// explicit read grant is the real-resolved executable itself as an
+	// existing regular file; non-darwin passes no grants at all through the
+	// passthrough boundary. The cwd arrives through the sandbox's dir
 	// argument, never as a duplicate read grant.
 	if capturedWorkDir != capturedDir {
 		t.Fatalf("work dir = %q, want the per-call temp dir %q", capturedWorkDir, capturedDir)
 	}
-	if len(capturedReadable) != 1 {
-		t.Fatalf("read grants = %v, want exactly the resolved executable", capturedReadable)
+	if len(capturedReadable) != 1 && runtime.GOOS == "darwin" || len(capturedReadable) != 0 && runtime.GOOS != "darwin" {
+		t.Fatalf("read grants = %v, want exactly the resolved executable on darwin and none elsewhere", capturedReadable)
+	}
+	if runtime.GOOS != "darwin" {
+		return
 	}
 	if fi, err := os.Stat(capturedReadable[0]); err != nil || !fi.Mode().IsRegular() {
 		t.Fatalf("read grant %q is not an existing regular file: %v", capturedReadable[0], err)
@@ -385,5 +391,52 @@ func TestModelSandboxApplyClassification1016(t *testing.T) {
 		if sandboxApplyIsolationFailure(tc.argv0, tc.stderr) {
 			t.Fatalf("%s was classified as an isolation failure", name)
 		}
+	}
+}
+
+// #1016 F1 follow-up: grant collection is darwin-only. The default
+// (non-darwin) hook performs no host grant collection at all — no
+// executable re-resolution and no trusted link metadata reads — because
+// the passthrough boundary ignores the readable argument entirely.
+func TestModelSandboxReadGrantsPlatformDefault1016(t *testing.T) {
+	if runtime.GOOS == "darwin" {
+		t.Skip("the darwin override collects grants; only the default is platform-neutral")
+	}
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "codex")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	grants, err := modelSandboxReadGrants(exe, intakeNativeCodex, filepath.Join(dir, "state"))
+	if err != nil {
+		t.Fatalf("non-darwin grant collection failed: %v", err)
+	}
+	if len(grants) != 0 {
+		t.Fatalf("non-darwin model path collected host grants %v, want none", grants)
+	}
+}
+
+// A file-typed manifest entry grants nothing unless the trusted source
+// entry is a regular file: a FIFO (or any other non-regular file) in the
+// controlled source never becomes a read grant.
+func TestModelSandboxFileEntryRequiresRegularFile1016(t *testing.T) {
+	dir := t.TempDir()
+	host := filepath.Join(dir, "host-codex")
+	t.Setenv("CODEX_HOME", host)
+	if err := os.MkdirAll(host, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(host, "auth.json"), 0o600); err != nil {
+		t.Skip("FIFOs unavailable: ", err)
+	}
+	state := filepath.Join(dir, "cli-state", "codex")
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(host, "auth.json"), filepath.Join(state, "auth.json")); err != nil {
+		t.Skip("symlinks unavailable: ", err)
+	}
+	if got := cliStateLinkGrants(intakeNativeCodex, state); len(got) != 0 {
+		t.Fatalf("non-regular file manifest entry granted %v, want nothing", got)
 	}
 }
