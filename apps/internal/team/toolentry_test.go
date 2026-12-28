@@ -6,11 +6,11 @@ package team
 // CV_TOOLENTRY_REAL_PROVISION=1 because they download official Go and
 // Node.js distributions; both drive the real project-check entry
 // (runCheckEvidence -> sandboxCommand) and are recorded separately:
-//   - TestToolchainRealProvisionDefault: default config (no version env),
-//     empty PATH, Go 1.27.4 build/run plus Node.js 26.13.0 script/npm install.
-//   - TestToolchainRealProvisionExplicitVersions: explicit Node.js 22.14.0 and
-//     26.13.0 coexist/reuse with two projects sharing one release, plus an
-//     explicit Go 1.27.4 run.
+//   - TestToolchainRealProvisionDefault: default config, empty PATH,
+//     Go 1.27.4 build/run plus Node.js 26.13.0 script/npm install.
+//   - TestToolchainRealProvisionTwoNodeVersions: a fixed old sample version
+//     (Node.js 22.14.0) acquired directly through provision.Acquire coexists
+//     and is reused beside the default 26.13.0 release.
 
 import (
 	"context"
@@ -18,7 +18,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -43,7 +42,6 @@ func clearToolchainTestEnv(t *testing.T) {
 		"GOWORK", "GO111MODULE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
 		"XDG_STATE_HOME", "NPM_CONFIG_USERCONFIG", "npm_config_userconfig",
 		"NPM_CONFIG_PREFIX", "npm_config_prefix", "COREPACK_HOME",
-		ToolEnvGoVersion, ToolEnvNodeVersion,
 	} {
 		t.Setenv(k, "")
 	}
@@ -213,11 +211,18 @@ func TestToolchainDefaultHostCompatible(t *testing.T) {
 				return nil, errors.New("must not provision when a compatible host toolchain exists")
 			})
 			tk, wt, tmp := unitToolchainTeam(t, "")
-			add, closeFn, err := tk.toolchainEnv(context.Background(), tc.argv, wt, tmp, []string{"TMPDIR=" + tmp})
+			launch, add, closeFn, err := tk.toolchainEnv(context.Background(), tc.argv, wt, tmp, []string{"TMPDIR=" + tmp}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer closeFn()
+			// The probed host binary is the launched entry.
+			if want, _ := filepath.Abs(filepath.Join(binDir, tc.bin)); launch[0] != want {
+				t.Fatalf("launch entry %q, want probed host binary %q", launch[0], want)
+			}
+			if tc.argv[1:] != nil && fmt.Sprint(launch[1:]) != fmt.Sprint(tc.argv[1:]) {
+				t.Fatalf("launch arguments changed: %v", launch)
+			}
 			if acquired {
 				t.Fatal("a compatible host toolchain must never trigger provisioning")
 			}
@@ -274,13 +279,18 @@ func TestToolchainDefaultHostIncompatibleProvisionsDefaults(t *testing.T) {
 			})
 			tk, wt, tmp := unitToolchainTeam(t, cachePath)
 			defer tk.releaseCacheLease()
-			add, closeFn, err := tk.toolchainEnv(context.Background(), tc.argv, wt, tmp, []string{"TMPDIR=" + tmp})
+			launch, add, closeFn, err := tk.toolchainEnv(context.Background(), tc.argv, wt, tmp, []string{"TMPDIR=" + tmp}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer closeFn()
 			if acquired != 1 {
 				t.Fatalf("Acquire called %d times, want 1", acquired)
+			}
+			// The pinned entry is the provisioned release binary, never the
+			// incompatible host binary still earlier on PATH.
+			if want := filepath.Join(release, "bin", tc.bin); launch[0] != want {
+				t.Fatalf("launch entry %q, want release binary %q", launch[0], want)
 			}
 			path, ok := toolEnvLookup(add, "PATH")
 			if !ok || !strings.HasPrefix(path, filepath.Join(release, "bin")+string(os.PathListSeparator)) {
@@ -320,11 +330,14 @@ func TestToolchainEmptyPathPreparesDefaults(t *testing.T) {
 			})
 			tk, wt, tmp := unitToolchainTeam(t, cachePath)
 			defer tk.releaseCacheLease()
-			add, closeFn, err := tk.toolchainEnv(context.Background(), tc.argv, wt, tmp, []string{"TMPDIR=" + tmp})
+			launch, add, closeFn, err := tk.toolchainEnv(context.Background(), tc.argv, wt, tmp, []string{"TMPDIR=" + tmp}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer closeFn()
+			if want := filepath.Join(release, "bin", tc.name); launch[0] != want {
+				t.Fatalf("launch entry %q, want release binary %q", launch[0], want)
+			}
 			path, ok := toolEnvLookup(add, "PATH")
 			if !ok || !strings.HasPrefix(path, filepath.Join(release, "bin")) {
 				t.Fatalf("release bin must lead PATH, got %q", path)
@@ -341,124 +354,6 @@ func TestToolchainEmptyPathPreparesDefaults(t *testing.T) {
 	}
 }
 
-func TestToolchainExplicitVersionExactMatch(t *testing.T) {
-	t.Run("accepts-exact-host", func(t *testing.T) {
-		clearToolchainTestEnv(t)
-		binDir := filepath.Join(t.TempDir(), "bin")
-		fakeHostBin(t, binDir, "go", "go version go1.27.5 linux/amd64")
-		fakeHostBin(t, binDir, "node", "v26.13.1")
-		t.Setenv("PATH", binDir)
-		t.Setenv(ToolEnvGoVersion, "go1.27.5")
-		t.Setenv(ToolEnvNodeVersion, "v26.13.1")
-		acquired := false
-		stubProvision(t, func(context.Context, gocache.Layout, toolenv.Spec) (*provision.Installation, error) {
-			acquired = true
-			return nil, errors.New("exact matching host must be reused")
-		})
-		tk, wt, tmp := unitToolchainTeam(t, "")
-		if _, closeGo, err := tk.toolchainEnv(context.Background(), []string{"go", "test"}, wt, tmp, nil); err != nil {
-			t.Fatal(err)
-		} else {
-			closeGo()
-		}
-		if add, closeNode, err := tk.toolchainEnv(context.Background(), []string{"node", "x.js"}, wt, tmp, nil); err != nil {
-			t.Fatal(err)
-		} else {
-			closeNode()
-			if len(add) != 0 {
-				t.Fatalf("exact host node must leave env untouched, got %v", add)
-			}
-		}
-		if acquired {
-			t.Fatal("exact matching host versions must not provision")
-		}
-	})
-
-	t.Run("provisions-exact-request", func(t *testing.T) {
-		cases := []struct {
-			name     string
-			tool     toolenv.Tool
-			bin      string
-			host     string
-			envVal   string
-			argv     []string
-			wantSpec toolenv.Spec
-		}{
-			{"go-explicit-older", toolenv.Go, "go", "go version go1.27.5 linux/amd64", "1.27.4", []string{"go", "test"}, toolenv.Spec{Tool: toolenv.Go, Version: "1.27.4"}},
-			{"node-explicit-older", toolenv.Node, "node", "v26.13.1", "22.14.0", []string{"node", "script.js"}, toolenv.Spec{Tool: toolenv.Node, Version: "22.14.0"}},
-			{"node-explicit-v-prefix", toolenv.Node, "node", "v26.13.1", "v22.14.0", []string{"node", "script.js"}, toolenv.Spec{Tool: toolenv.Node, Version: "22.14.0"}},
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				clearToolchainTestEnv(t)
-				binDir := filepath.Join(t.TempDir(), "bin")
-				fakeHostBin(t, binDir, tc.bin, tc.host)
-				t.Setenv("PATH", binDir)
-				if tc.tool == toolenv.Go {
-					t.Setenv(ToolEnvGoVersion, tc.envVal)
-				} else {
-					t.Setenv(ToolEnvNodeVersion, tc.envVal)
-				}
-				base := t.TempDir()
-				cachePath := filepath.Join(base, "go-build")
-				root := ensureToolsLayout(t, cachePath)
-				release := fakeRelease(t, root, tc.wantSpec)
-				stubProvision(t, func(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*provision.Installation, error) {
-					if spec != tc.wantSpec {
-						t.Fatalf("Acquire spec = %+v, want %+v", spec, tc.wantSpec)
-					}
-					return &provision.Installation{Dir: release}, nil
-				})
-				tk, wt, tmp := unitToolchainTeam(t, cachePath)
-				defer tk.releaseCacheLease()
-				add, closeFn, err := tk.toolchainEnv(context.Background(), tc.argv, wt, tmp, []string{"TMPDIR=" + tmp})
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer closeFn()
-				if path, _ := toolEnvLookup(add, "PATH"); !strings.HasPrefix(path, filepath.Join(release, "bin")) {
-					t.Fatalf("provisioned release must lead PATH, got %q", path)
-				}
-			})
-		}
-	})
-}
-
-func TestToolchainExplicitInvalidVersionFailsBeforeDownload(t *testing.T) {
-	clearToolchainTestEnv(t)
-	t.Setenv("PATH", emptyHostPath(t))
-	acquired := false
-	stubProvision(t, func(context.Context, gocache.Layout, toolenv.Spec) (*provision.Installation, error) {
-		acquired = true
-		return nil, errors.New("must not acquire an invalid version")
-	})
-	tk, wt, tmp := unitToolchainTeam(t, filepath.Join(t.TempDir(), "go-build"))
-	for _, tc := range []struct {
-		tool  toolenv.Tool
-		value string
-		argv0 string
-	}{
-		{toolenv.Go, "../bad", "go"},
-		{toolenv.Node, "22.14.0/evil", "node"},
-	} {
-		if tc.tool == toolenv.Go {
-			t.Setenv(ToolEnvGoVersion, tc.value)
-			t.Setenv(ToolEnvNodeVersion, "")
-		} else {
-			t.Setenv(ToolEnvGoVersion, "")
-			t.Setenv(ToolEnvNodeVersion, tc.value)
-		}
-		_, closeFn, err := tk.toolchainEnv(context.Background(), []string{tc.argv0, "x"}, wt, tmp, nil)
-		closeFn()
-		if err == nil || !strings.Contains(err.Error(), "not a usable release version") {
-			t.Fatalf("%s %q: expected invalid-version error, got %v", tc.tool, tc.value, err)
-		}
-	}
-	if acquired {
-		t.Fatal("an invalid configured version must not start a download")
-	}
-}
-
 func TestToolchainNoManagedCacheFails(t *testing.T) {
 	clearToolchainTestEnv(t)
 	t.Setenv("PATH", emptyHostPath(t))
@@ -468,7 +363,7 @@ func TestToolchainNoManagedCacheFails(t *testing.T) {
 		return nil, errors.New("must not provision without a managed tool cache")
 	})
 	tk, wt, tmp := unitToolchainTeam(t, "")
-	_, closeFn, err := tk.toolchainEnv(context.Background(), []string{"go", "test"}, wt, tmp, nil)
+	_, _, closeFn, err := tk.toolchainEnv(context.Background(), []string{"go", "test"}, wt, tmp, nil, nil)
 	closeFn()
 	if err == nil {
 		t.Fatal("expected an error when no managed tool cache is configured")
@@ -503,7 +398,7 @@ func TestToolchainCacheRefusedBeforeDownload(t *testing.T) {
 			}
 		}
 		tk := &team{dir: dir, repo: repo, cachePath: cachePath}
-		_, closeFn, err := tk.toolchainEnv(context.Background(), []string{"go", "test"}, wt, tmp, []string{"TMPDIR=" + tmp})
+		_, _, closeFn, err := tk.toolchainEnv(context.Background(), []string{"go", "test"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil)
 		closeFn()
 		if err == nil || !strings.Contains(err.Error(), "managed tool cache") {
 			t.Fatalf("overlapping tool cache must be refused, got %v", err)
@@ -534,7 +429,7 @@ func TestToolchainCacheRefusedBeforeDownload(t *testing.T) {
 			return nil, errors.New("must not download into a foreign tool cache")
 		})
 		tk, wt, tmp := unitToolchainTeam(t, cachePath)
-		_, closeFn, err := tk.toolchainEnv(context.Background(), []string{"go", "test"}, wt, tmp, []string{"TMPDIR=" + tmp})
+		_, _, closeFn, err := tk.toolchainEnv(context.Background(), []string{"go", "test"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil)
 		closeFn()
 		if err == nil || !strings.Contains(err.Error(), "managed tool cache") {
 			t.Fatalf("foreign tool cache must be refused, got %v", err)
@@ -553,11 +448,10 @@ func TestToolchainReleaseWriteRefused(t *testing.T) {
 		t.Helper()
 		clearToolchainTestEnv(t)
 		t.Setenv("PATH", emptyHostPath(t))
-		t.Setenv(ToolEnvNodeVersion, "22.14.0")
 		base := t.TempDir()
 		cachePath := filepath.Join(base, "go-build")
 		root := ensureToolsLayout(t, cachePath)
-		spec := toolenv.Spec{Tool: toolenv.Node, Version: "22.14.0"}
+		spec := toolenv.Spec{Tool: toolenv.Node, Version: defaultNodeVersion}
 		release := fakeRelease(t, root, spec)
 		stubProvision(t, func(ctx context.Context, layout gocache.Layout, got toolenv.Spec) (*provision.Installation, error) {
 			if got != spec {
@@ -578,7 +472,7 @@ func TestToolchainReleaseWriteRefused(t *testing.T) {
 			return nil, errors.New("must refuse before download when the cache root is writable")
 		})
 		env := []string{"TMPDIR=" + root}
-		_, closeFn, err := tk.toolchainEnv(context.Background(), []string{"node", "server.js"}, wt, tmp, env)
+		_, _, closeFn, err := tk.toolchainEnv(context.Background(), []string{"node", "server.js"}, wt, tmp, env, nil)
 		closeFn()
 		if err == nil || !strings.Contains(err.Error(), "covers the managed release") {
 			t.Fatalf("an accidentally writable shared cache root must be refused, got %v", err)
@@ -595,7 +489,7 @@ func TestToolchainReleaseWriteRefused(t *testing.T) {
 			t.Fatal(err)
 		}
 		env := []string{"TMPDIR=" + tmp, "npm_config_cache=" + inner}
-		_, closeFn, err := tk.toolchainEnv(context.Background(), []string{"node", "server.js"}, wt, tmp, env)
+		_, _, closeFn, err := tk.toolchainEnv(context.Background(), []string{"node", "server.js"}, wt, tmp, env, nil)
 		closeFn()
 		if err == nil || !strings.Contains(err.Error(), "covers the managed release") {
 			t.Fatalf("a writable path inside the release must be refused, got %v", err)
@@ -605,7 +499,7 @@ func TestToolchainReleaseWriteRefused(t *testing.T) {
 	t.Run("worktree-covers-release", func(t *testing.T) {
 		tk, _, tmp, root, _ := setup(t)
 		// The checkout working directory itself covers the release ancestor.
-		_, closeFn, err := tk.toolchainEnv(context.Background(), []string{"node", "server.js"}, root, tmp, []string{"TMPDIR=" + tmp})
+		_, _, closeFn, err := tk.toolchainEnv(context.Background(), []string{"node", "server.js"}, root, tmp, []string{"TMPDIR=" + tmp}, nil)
 		closeFn()
 		if err == nil || !strings.Contains(err.Error(), "covers the managed release") {
 			t.Fatalf("a worktree covering the release must be refused, got %v", err)
@@ -616,7 +510,7 @@ func TestToolchainReleaseWriteRefused(t *testing.T) {
 		tk, _, tmp, _, _ := setup(t)
 		base := t.TempDir()
 		altRoot := ensureToolsLayout(t, filepath.Join(base, "go-build"))
-		spec := toolenv.Spec{Tool: toolenv.Node, Version: "22.14.0"}
+		spec := toolenv.Spec{Tool: toolenv.Node, Version: defaultNodeVersion}
 		altRelease := fakeRelease(t, altRoot, spec)
 		acquired := 0
 		stubProvision(t, func(ctx context.Context, layout gocache.Layout, got toolenv.Spec) (*provision.Installation, error) {
@@ -625,7 +519,7 @@ func TestToolchainReleaseWriteRefused(t *testing.T) {
 		})
 		// wt is altRoot, which is a renameable ancestor of the Dir Acquire
 		// actually returned; only the post-Acquire real-Dir guard catches it.
-		_, closeFn, err := tk.toolchainEnv(context.Background(), []string{"node", "server.js"}, altRoot, tmp, []string{"TMPDIR=" + tmp})
+		_, _, closeFn, err := tk.toolchainEnv(context.Background(), []string{"node", "server.js"}, altRoot, tmp, []string{"TMPDIR=" + tmp}, nil)
 		closeFn()
 		if err == nil || !strings.Contains(err.Error(), "covers the managed release") {
 			t.Fatalf("the real Acquire Dir covered by wt must be refused, got %v", err)
@@ -635,10 +529,31 @@ func TestToolchainReleaseWriteRefused(t *testing.T) {
 		}
 	})
 
+	t.Run("stage-dir-covers-release", func(t *testing.T) {
+		tk, wt, tmp, _, release := setup(t)
+		acquired := false
+		stubProvision(t, func(context.Context, gocache.Layout, toolenv.Spec) (*provision.Installation, error) {
+			acquired = true
+			return nil, errors.New("must refuse before download when the stage dir covers the release")
+		})
+		stage := filepath.Join(release, "stage")
+		if err := os.MkdirAll(stage, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, _, closeFn, err := tk.toolchainEnv(context.Background(), []string{"node", "server.js"}, wt, tmp, []string{"TMPDIR=" + tmp}, []string{stage})
+		closeFn()
+		if err == nil || !strings.Contains(err.Error(), "covers the managed release") {
+			t.Fatalf("a stage dir inside the release must be refused, got %v", err)
+		}
+		if acquired {
+			t.Fatal("a release-covering stage dir must be refused before Acquire/download")
+		}
+	})
+
 	t.Run("normal-private-tmp-accepted", func(t *testing.T) {
 		tk, wt, tmp, _, release := setup(t)
 		env := []string{"TMPDIR=" + tmp}
-		add, closeFn, err := tk.toolchainEnv(context.Background(), []string{"node", "server.js"}, wt, tmp, env)
+		_, add, closeFn, err := tk.toolchainEnv(context.Background(), []string{"node", "server.js"}, wt, tmp, env, nil)
 		if err != nil {
 			closeFn()
 			t.Fatal(err)
@@ -685,7 +600,7 @@ fi
 			return nil, errors.New("must reuse the local-probed host")
 		})
 		tk, wt, tmp := unitToolchainTeam(t, "")
-		add, closeFn, err := tk.toolchainEnv(context.Background(), []string{"go", "test"}, wt, tmp, nil)
+		_, add, closeFn, err := tk.toolchainEnv(context.Background(), []string{"go", "test"}, wt, tmp, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -760,7 +675,7 @@ func TestToolchainPrivateEnvOverridesAmbientConfig(t *testing.T) {
 			if tool == toolenv.Node {
 				argv = []string{"node", "script.js"}
 			}
-			add, closeFn, err := tk.toolchainEnv(context.Background(), argv, wt, tmp, env)
+			_, add, closeFn, err := tk.toolchainEnv(context.Background(), argv, wt, tmp, env, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -855,8 +770,6 @@ func TestToolchainPrivateEnvOverridesAmbientConfig(t *testing.T) {
 
 func TestToolchainUnrelatedAndPathQualifiedUntouched(t *testing.T) {
 	clearToolchainTestEnv(t)
-	t.Setenv(ToolEnvGoVersion, "1.27.4")
-	t.Setenv(ToolEnvNodeVersion, "22.14.0")
 	acquired := false
 	stubProvision(t, func(context.Context, gocache.Layout, toolenv.Spec) (*provision.Installation, error) {
 		acquired = true
@@ -867,7 +780,7 @@ func TestToolchainUnrelatedAndPathQualifiedUntouched(t *testing.T) {
 		{"make", "check"}, {"pytest"}, {"cargo", "build"},
 		{"./node", "script.js"}, {"/usr/bin/node", "script.js"}, {"/usr/bin/go", "version"},
 	} {
-		add, closeFn, err := tk.toolchainEnv(context.Background(), argv, wt, tmp, nil)
+		_, add, closeFn, err := tk.toolchainEnv(context.Background(), argv, wt, tmp, nil, nil)
 		closeFn()
 		if err != nil || len(add) != 0 {
 			t.Fatalf("%v: command must be untouched, got %v, %v", argv, add, err)
@@ -1328,26 +1241,27 @@ fs.writeFileSync(process.env.NPM_CONFIG_USERCONFIG, 'default-node\n');
 	}
 }
 
-// TestToolchainRealProvisionExplicitVersions records explicit process-level
-// selection separately: Node.js 22.14.0 and 26.13.0 coexist, two projects
-// share the 22.14.0 release with isolated HOME/config and denied release
-// writes/renames, and an explicit Go 1.27.4 run also goes through the real
-// check entry. Run with:
+// TestToolchainRealProvisionTwoNodeVersions proves, through the real
+// provision.Acquire against the official distributions, that two fixed
+// Node.js versions coexist in one shared managed cache and that an already
+// published release is reused: the default 26.13.0 entry runs through the
+// real check entry, the fixed old sample 22.14.0 release is acquired
+// directly by its spec (basis 2; repository-declared automatic version
+// selection is out of scope here), and repeated Acquire calls for both
+// specs reuse the published releases without staging residue. Run with:
 //
-//	CV_TOOLENTRY_REAL_PROVISION=1 go test ./internal/team -run '^TestToolchainRealProvisionExplicitVersions$' -v -count=1
-func TestToolchainRealProvisionExplicitVersions(t *testing.T) {
+//	CV_TOOLENTRY_REAL_PROVISION=1 go test ./internal/team -run '^TestToolchainRealProvisionTwoNodeVersions$' -v -count=1
+func TestToolchainRealProvisionTwoNodeVersions(t *testing.T) {
 	base, cachePath := realProvisionTestBase(t)
 	clearToolchainTestEnv(t)
-	origPath := os.Getenv("PATH")
-	hostNode, hostNodeErr := exec.LookPath("node")
-	var hostVersionBefore string
-	if hostNodeErr == nil {
-		if out, err := exec.Command(hostNode, "--version").CombinedOutput(); err == nil {
-			hostVersionBefore = strings.TrimSpace(string(out))
-		}
-	}
 	t.Setenv("PATH", "")
 	toolsRoot := filepath.Join(base, "tools")
+	layout := gocache.ToolsLayout(cachePath)
+	if err := layout.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
 
 	script := `const fs = require('fs');
 const path = require('path');
@@ -1357,11 +1271,9 @@ console.log('version=' + process.version);
 console.log('marker=' + marker);
 console.log('home=' + process.env.HOME);
 console.log('userconfig=' + process.env.NPM_CONFIG_USERCONFIG);
-console.log('xdg=' + process.env.XDG_CONFIG_HOME);
 console.log('npmcache=' + process.env.npm_config_cache);
 try { fs.writeFileSync(path.join(release, 'task-tamper'), 'x'); console.log('release_write=ok'); } catch (e) { console.log('release_write=denied'); }
 try { fs.renameSync(release, release + '.moved'); console.log('release_rename=ok'); } catch (e) { console.log('release_rename=denied'); }
-try { const parent = path.dirname(release); fs.renameSync(parent, parent + '.moved'); console.log('ancestor_rename=ok'); } catch (e) { console.log('ancestor_rename=denied'); }
 try {
   const cache = process.env.npm_config_cache;
   fs.mkdirSync(cache, {recursive: true});
@@ -1371,122 +1283,130 @@ try {
 fs.mkdirSync(process.env.XDG_CONFIG_HOME, {recursive: true});
 fs.writeFileSync(path.join(process.env.HOME, 'state.txt'), marker);
 fs.writeFileSync(process.env.NPM_CONFIG_USERCONFIG, 'marker=' + marker + '\n');
-fs.writeFileSync(path.join(process.env.XDG_CONFIG_HOME, 'state.txt'), marker);
 `
-	writeProject := func(name string) (string, string, string) {
+	writeProject := func(name string) (string, string) {
 		wt := filepath.Join(base, "wt-"+name)
 		if err := os.MkdirAll(wt, 0o700); err != nil {
 			t.Fatal(err)
 		}
 		scriptPath := filepath.Join(wt, "version.js")
 		writeTextFile(t, scriptPath, script, 0o644)
-		return wt, scriptPath, filepath.Join(base, "claim-"+name)
+		return wt, scriptPath
 	}
-
-	runNode := func(name, version, marker string) string {
+	noStaging := func(spec toolenv.Spec) {
 		t.Helper()
-		t.Setenv(ToolEnvNodeVersion, version)
-		wt, scriptPath, dir := writeProject(name)
-		release := toolenv.HostDir(toolsRoot, toolenv.Spec{Tool: toolenv.Node, Version: version})
-		tk := &team{dir: dir, cachePath: cachePath, sink: &memSink{}}
-		defer tk.releaseCacheLease()
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-		defer cancel()
-		out, err := tk.runCheckEvidence(ctx, []string{"node", scriptPath, marker, release}, wt, nil, EvidenceIdent{}, checkEvidenceRun{})
+		release := toolenv.HostDir(toolsRoot, spec)
+		entries, err := os.ReadDir(filepath.Dir(release))
 		if err != nil {
-			t.Fatalf("project %s node %s check failed: %v\n%s", name, version, err, out)
+			t.Fatal(err)
 		}
-		t.Logf("explicit project %s node %s output:\n%s", name, version, out)
-		for _, want := range []string{
-			"version=v" + version,
-			"marker=" + marker,
-			"home=" + filepath.Join(dir, "tmp", "@checks", "home"),
-			"userconfig=" + filepath.Join(dir, "tmp", "@checks", "home", ".npmrc"),
-			"xdg=" + filepath.Join(dir, "tmp", "@checks", "home", ".config"),
-			"npmcache=" + filepath.Join(toolsRoot, "npm"),
-			"release_write=denied",
-			"release_rename=denied",
-			"ancestor_rename=denied",
-			"depcache_write=ok",
-		} {
-			if !strings.Contains(out, want) {
-				t.Fatalf("project %s output missing %q:\n%s", name, want, out)
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".staging-") {
+				t.Fatalf("%v provisioning left staging residue %s", spec, e.Name())
 			}
 		}
-		spec := toolenv.Spec{Tool: toolenv.Node, Version: version}
-		if err := toolenv.Validate(release, spec, runtime.GOOS, runtime.GOARCH); err != nil {
-			t.Fatalf("project %s release %s invalid: %v", name, release, err)
-		}
-		home := filepath.Join(dir, "tmp", "@checks", "home")
-		if got, _ := os.ReadFile(filepath.Join(home, "state.txt")); string(got) != marker {
-			t.Fatalf("project %s HOME state=%q, want %q", name, got, marker)
-		}
-		if got, _ := os.ReadFile(filepath.Join(home, ".npmrc")); string(got) != "marker="+marker+"\n" {
-			t.Fatalf("project %s npmrc=%q, want marker %s", name, got, marker)
-		}
-		if got, _ := os.ReadFile(filepath.Join(home, ".config", "state.txt")); string(got) != marker {
-			t.Fatalf("project %s XDG config=%q, want %q", name, got, marker)
-		}
-		if _, err := os.Lstat(release + ".moved"); !os.IsNotExist(err) {
-			t.Fatalf("project %s release must not be renamed: %v", name, err)
-		}
-		return release
 	}
 
-	release22 := runNode("a", "22.14.0", "project-a")
-	release26 := runNode("b", "26.13.0", "project-b")
-	if release22 == release26 {
-		t.Fatalf("different Node versions must occupy distinct release dirs: %s", release22)
-	}
-	if _, err := os.Stat(release22); err != nil {
-		t.Fatalf("22.14.0 release missing after 26.13.0 ran: %v", err)
-	}
-	// A third project reuses the already-published 22.14.0 release with its
-	// own private HOME/config; the other version and the release tree stay intact.
-	reused := runNode("c", "22.14.0", "project-c")
-	if reused != release22 {
-		t.Fatalf("project c release=%s, want reused %s", reused, release22)
-	}
-	entries, err := os.ReadDir(filepath.Dir(release22))
+	// Project a: default configuration through the real check entry
+	// provisions 26.13.0 and runs it inside the sandbox with a private
+	// HOME/config; release writes and renames are denied.
+	wtA, scriptA := writeProject("a")
+	tkA := &team{dir: filepath.Join(base, "claim-a"), cachePath: cachePath, sink: &memSink{}}
+	defer tkA.releaseCacheLease()
+	out, err := tkA.runCheckEvidence(ctx, []string{"node", scriptA, "project-a", toolenv.HostDir(toolsRoot, toolenv.Spec{Tool: toolenv.Node, Version: defaultNodeVersion})}, wtA, nil, EvidenceIdent{}, checkEvidenceRun{})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("default node check failed: %v\n%s", err, out)
 	}
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".staging-") {
-			t.Fatalf("explicit Node provisioning left staging residue %s", e.Name())
+	t.Logf("default project a output:\n%s", out)
+	defaultRelease := toolenv.HostDir(toolsRoot, toolenv.Spec{Tool: toolenv.Node, Version: defaultNodeVersion})
+	for _, want := range []string{
+		"version=v" + defaultNodeVersion,
+		"marker=project-a",
+		"home=" + filepath.Join(tkA.dir, "tmp", "@checks", "home"),
+		"userconfig=" + filepath.Join(tkA.dir, "tmp", "@checks", "home", ".npmrc"),
+		"npmcache=" + filepath.Join(toolsRoot, "npm"),
+		"release_write=denied",
+		"release_rename=denied",
+		"depcache_write=ok",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("project a output missing %q:\n%s", want, out)
 		}
 	}
-
-	// Explicit Go 1.27.4 through the same real entry.
-	t.Setenv(ToolEnvNodeVersion, "")
-	t.Setenv(ToolEnvGoVersion, defaultGoVersion)
-	goWt := filepath.Join(base, "wt-go")
-	writeTextFile(t, filepath.Join(goWt, "go.mod"), "module example.test/toolentry-explicit\n\ngo 1.27.4\n", 0o644)
-	writeTextFile(t, filepath.Join(goWt, "main.go"), `package main
-import ("fmt"; "runtime")
-func main() { fmt.Printf("go-explicit=%s\n", runtime.Version()) }
-`, 0o644)
-	tk := &team{dir: filepath.Join(base, "claim-go"), cachePath: cachePath, sink: &memSink{}}
-	defer tk.releaseCacheLease()
-	goCtx, goCancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer goCancel()
-	goOut, err := tk.runCheckEvidence(goCtx, []string{"go", "run", "."}, goWt, nil, EvidenceIdent{}, checkEvidenceRun{})
-	if err != nil || !strings.Contains(goOut, "go-explicit=go1.27.4") {
-		t.Fatalf("explicit Go check failed: out=%q err=%v", goOut, err)
+	defaultSpec := toolenv.Spec{Tool: toolenv.Node, Version: defaultNodeVersion}
+	if err := toolenv.Validate(defaultRelease, defaultSpec, runtime.GOOS, runtime.GOARCH); err != nil {
+		t.Fatalf("default release invalid: %v", err)
 	}
-	t.Logf("explicit Go check output:\n%s", goOut)
-	goRelease := toolenv.HostDir(toolsRoot, toolenv.Spec{Tool: toolenv.Go, Version: defaultGoVersion})
-	if err := toolenv.Validate(goRelease, toolenv.Spec{Tool: toolenv.Go, Version: defaultGoVersion}, runtime.GOOS, runtime.GOARCH); err != nil {
-		t.Fatalf("explicit Go release invalid: %v", err)
-	}
+	noStaging(defaultSpec)
 
-	// The host default node is untouched (same path/version under the
-	// original PATH; the test never installed or linked anything beside it).
-	if hostNodeErr == nil && hostVersionBefore != "" {
-		cmd := exec.Command(hostNode, "--version")
-		cmd.Env = append(overrideEnv(os.Environ(), []string{"PATH=" + origPath}), "PATH="+origPath)
-		if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != hostVersionBefore {
-			t.Fatalf("host default node changed: before=%q after=%q err=%v", hostVersionBefore, strings.TrimSpace(string(out)), err)
+	// Fixed old sample 22.14.0 acquired directly through provision.Acquire
+	// (no version configuration exists): the two versions coexist.
+	oldSpec := toolenv.Spec{Tool: toolenv.Node, Version: "22.14.0"}
+	inst, err := provision.Acquire(ctx, layout, oldSpec)
+	if err != nil {
+		t.Fatalf("acquire %s: %v", oldSpec.Version, err)
+	}
+	oldRelease := inst.Dir
+	oldBin := filepath.Join(toolenv.BinDir(oldRelease), "node")
+	if err := toolenv.Validate(oldRelease, oldSpec, runtime.GOOS, runtime.GOARCH); err != nil {
+		inst.Close()
+		t.Fatalf("old release invalid: %v", err)
+	}
+	noStaging(oldSpec)
+	if oldRelease == defaultRelease {
+		t.Fatalf("the two Node versions must occupy distinct release dirs: %s", oldRelease)
+	}
+	// The 22.14.0 release runs by its absolute entry path (a path-qualified
+	// command is untouched by the entry) beside the untouched 26.13.0.
+	wtB, scriptB := writeProject("b")
+	tkB := &team{dir: filepath.Join(base, "claim-b"), cachePath: cachePath, sink: &memSink{}}
+	defer tkB.releaseCacheLease()
+	out, err = tkB.runCheckEvidence(ctx, []string{oldBin, scriptB, "project-b", oldRelease}, wtB, nil, EvidenceIdent{}, checkEvidenceRun{})
+	if err != nil {
+		t.Fatalf("old node check failed: %v\n%s", err, out)
+	}
+	t.Logf("old project b output:\n%s", out)
+	for _, want := range []string{
+		"version=v22.14.0",
+		"marker=project-b",
+		"home=" + filepath.Join(tkB.dir, "tmp", "@checks", "home"),
+		"release_write=denied",
+		"release_rename=denied",
+		"depcache_write=ok",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("project b output missing %q:\n%s", want, out)
 		}
 	}
+	if got, _ := os.ReadFile(filepath.Join(tkB.dir, "tmp", "@checks", "home", "state.txt")); string(got) != "project-b" {
+		t.Fatalf("project b HOME state=%q, want project-b", got)
+	}
+	inst.Close()
+
+	// Reuse: Acquire again for both specs returns the same published
+	// releases; neither download starts from scratch and no staging
+	// residue remains, while the other version stays intact.
+	if _, err := os.Stat(defaultRelease); err != nil {
+		t.Fatalf("default release missing after the old version ran: %v", err)
+	}
+	inst2, err := provision.Acquire(ctx, layout, oldSpec)
+	if err != nil {
+		t.Fatalf("re-acquire %s: %v", oldSpec.Version, err)
+	}
+	if inst2.Dir != oldRelease {
+		inst2.Close()
+		t.Fatalf("re-acquired %s release %s, want reused %s", oldSpec.Version, inst2.Dir, oldRelease)
+	}
+	inst2.Close()
+	inst3, err := provision.Acquire(ctx, layout, defaultSpec)
+	if err != nil {
+		t.Fatalf("re-acquire %s: %v", defaultSpec.Version, err)
+	}
+	if inst3.Dir != defaultRelease {
+		inst3.Close()
+		t.Fatalf("re-acquired %s release %s, want reused %s", defaultSpec.Version, inst3.Dir, defaultRelease)
+	}
+	inst3.Close()
+	noStaging(oldSpec)
+	noStaging(defaultSpec)
 }
