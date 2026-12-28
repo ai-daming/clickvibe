@@ -247,6 +247,7 @@ func TestBoardTopicValidationHostedVisibilityAndPinRules(t *testing.T) {
 		{"zero ttl", p.BoardTopicRequest{Project: "demo", Text: "hello", TTLHours: boardTopicFloat(0)}, os.ErrInvalid},
 		{"negative ttl", p.BoardTopicRequest{Project: "demo", Text: "hello", TTLHours: boardTopicFloat(-1)}, os.ErrInvalid},
 		{"ttl above max", p.BoardTopicRequest{Project: "demo", Text: "hello", TTLHours: boardTopicFloat(48.0001)}, os.ErrInvalid},
+		{"ttl below single unit", p.BoardTopicRequest{Project: "demo", Text: "hello", TTLHours: boardTopicFloat(1e-20)}, os.ErrInvalid},
 		{"ttl nan", p.BoardTopicRequest{Project: "demo", Text: "hello", TTLHours: boardTopicFloat(math.NaN())}, os.ErrInvalid},
 		{"ttl inf", p.BoardTopicRequest{Project: "demo", Text: "hello", TTLHours: boardTopicFloat(math.Inf(1))}, os.ErrInvalid},
 	}
@@ -384,7 +385,8 @@ func TestBoardTopicWriteFailuresRollbackAndRedact(t *testing.T) {
 	}
 	boardDir := filepath.Join(e.root, "board")
 
-	// First file (board record) fails: read-only board directory.
+	// The pin record is persisted first, so an archive write failure after it
+	// must roll the pins back to their previous state and leave no post.
 	if err := os.Chmod(boardDir, 0o500); err != nil {
 		t.Fatal(err)
 	}
@@ -405,9 +407,12 @@ func TestBoardTopicWriteFailuresRollbackAndRedact(t *testing.T) {
 	if got := boardTopicPins(t, e.root); len(got) != len(pinsBefore) || got[existing.ID] != pinsBefore[existing.ID] {
 		t.Fatalf("board write failure changed pins: %+v", got)
 	}
+	if gotBytes, err := os.ReadFile(filepath.Join(e.root, "board_pins.json")); err != nil || !bytes.Equal(gotBytes, pinsBytes) {
+		t.Fatalf("board write failure did not restore pins bytes: %s (%v)", gotBytes, err)
+	}
 
-	// Second file (pin record) fails after the board record landed: the new
-	// board record must be rolled back and the prior post/pin must survive.
+	// A pin write failure happens before any archive record exists, so the
+	// board archive and the previous pins file stay byte-identical.
 	if err := os.Chmod(e.root, 0o500); err != nil {
 		t.Fatal(err)
 	}
@@ -446,6 +451,77 @@ func TestBoardTopicWriteFailuresRollbackAndRedact(t *testing.T) {
 	}
 	if got := boardTopicFiles(t, e.root); !mapsEqual(got, boardBefore) {
 		t.Fatal("corrupt pins request changed archive")
+	}
+}
+
+func TestBoardTopicWriteFailureWithoutPriorPinsFileRestoresAbsence(t *testing.T) {
+	t.Parallel()
+	e := boardEnvFor(t)
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	e.s.now = func() time.Time { return now }
+	claimFor(t, e, "demo")
+	boardBefore := boardTopicFiles(t, e.root)
+	pinsPath := filepath.Join(e.root, "board_pins.json")
+	if _, err := os.Stat(pinsPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("fixture unexpectedly has pins file: %v", err)
+	}
+	boardDir := filepath.Join(e.root, "board")
+	if err := os.MkdirAll(boardDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(boardDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(boardDir, 0o700) })
+	_, err := e.s.CreateBoardTopic(t.Context(), p.BoardTopicRequest{Project: "demo", Text: "no pins was here"})
+	if err == nil || !strings.Contains(err.Error(), "persist board topic") {
+		t.Fatalf("board write failure not surfaced: %v", err)
+	}
+	if err := os.Chmod(boardDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := boardTopicFiles(t, e.root); !mapsEqual(got, boardBefore) {
+		t.Fatal("failed topic creation changed archive")
+	}
+	if _, err := os.Stat(pinsPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed topic creation left a pins file behind: %v", err)
+	}
+	posts, err := e.s.Posts(t.Context(), "")
+	if err != nil || len(posts) != 0 {
+		t.Fatalf("failed topic creation left visible post: %+v %v", posts, err)
+	}
+}
+
+func TestBoardTopicResidualPinWithoutArchiveIsInvisible(t *testing.T) {
+	t.Parallel()
+	e := boardEnvFor(t)
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	e.s.now = func() time.Time { return now }
+	j := claimFor(t, e, "demo")
+	existing := boardPost(t, e, j.Claim, "api", "worker", "existing", "existing agent post")
+	if _, err := e.s.PinPost(t.Context(), existing.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a crash between the pin write and the archive publish (or a
+	// failed rollback): the pin names an ID that never got an archive record.
+	ghostID := hash("human-topic", "ghost-without-archive")
+	pins := boardTopicPins(t, e.root)
+	pins[ghostID] = boardPinRecord{
+		PinnedAt:  now.Format(time.RFC3339Nano),
+		ExpiresAt: now.Add(24 * time.Hour).Format(time.RFC3339Nano),
+	}
+	if err := e.s.atomicWrite(e.s.boardPinsPath(), pins); err != nil {
+		t.Fatal(err)
+	}
+	web, err := e.s.Posts(t.Context(), "")
+	if err != nil || len(web) != 1 || web[0].ID != existing.ID || !web[0].Pinned || web[0].PinExpiresAt != "" {
+		t.Fatalf("residual pin became visible: %+v %v", web, err)
+	}
+	if pinned := boardRead(t, e, j.Claim, "api", "worker", "", &p.BoardFilter{Pinned: true}); len(pinned) != 1 || pinned[0].ID != existing.ID {
+		t.Fatalf("residual pin appeared in pinned filter: %+v", pinned)
+	}
+	if byID, err := e.s.Board(t.Context(), j.Claim, p.BoardRequest{Op: "read", Agent: "api", Role: "worker", Filter: &p.BoardFilter{ID: ghostID}}); err == nil || len(byID) != 0 {
+		t.Fatalf("residual pin exposed an archive record: %+v %v", byID, err)
 	}
 }
 

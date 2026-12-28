@@ -80,16 +80,12 @@ func TestBoardTopicConsoleContract(t *testing.T) {
 		t.Fatalf("GET topic status: %d allow=%q", res.StatusCode, res.Header.Get("Allow"))
 	}
 
-	// Request validation rejects malformed bodies before reaching the desk.
+	// The connector only rejects malformed wire bodies before reaching the
+	// desk; semantic validation is owned by the Server.
 	for _, body := range []string{
 		`{`,
 		`{"project":"demo","text":"x"} trailing`,
 		`{"project":"demo","text":"x","extra":1}`,
-		`{"project":"demo","text":""}`,
-		`{"project":"","text":"x"}`,
-		`{"project":"demo","text":"x","ttl_hours":0}`,
-		`{"project":"demo","text":"x","ttl_hours":-2}`,
-		`{"project":"demo","text":"x","ttl_hours":48.001}`,
 		`{"project":"demo","text":"x","ttl_hours":"24"}`,
 	} {
 		if res, raw := c.do("POST", "/api/posts/topic", "application/json", body, "alice"); res.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), `"error"`) {
@@ -98,7 +94,7 @@ func TestBoardTopicConsoleContract(t *testing.T) {
 	}
 	desk.topicMu.Lock()
 	if len(desk.topics) != 0 {
-		t.Fatalf("invalid requests reached the desk: %+v", desk.topics)
+		t.Fatalf("malformed wire requests reached the desk: %+v", desk.topics)
 	}
 	desk.topicMu.Unlock()
 
@@ -132,6 +128,28 @@ func TestBoardTopicConsoleContract(t *testing.T) {
 	desk.topicMu.Lock()
 	if len(desk.topics) != 2 || desk.topics[1].TTLHours == nil || *desk.topics[1].TTLHours != ttl {
 		t.Fatalf("explicit ttl not forwarded: %+v", desk.topics[1])
+	}
+	desk.topicMu.Unlock()
+
+	// Semantically invalid field values are forwarded verbatim: the Server
+	// stays the single source of truth for project, text and TTL rules.
+	desk.topicMu.Lock()
+	desk.topics = nil
+	desk.topicMu.Unlock()
+	for _, body := range []string{
+		`{"project":"","text":"x"}`,
+		`{"project":"demo","text":""}`,
+		`{"project":"demo","text":"x","ttl_hours":0}`,
+		`{"project":"demo","text":"x","ttl_hours":-2}`,
+		`{"project":"demo","text":"x","ttl_hours":48.001}`,
+	} {
+		if res, raw := c.do("POST", "/api/posts/topic", "application/json", body, "alice"); res.StatusCode != http.StatusOK {
+			t.Fatalf("semantic request %s must be forwarded to the desk, got %d %s", body, res.StatusCode, raw)
+		}
+	}
+	desk.topicMu.Lock()
+	if len(desk.topics) != 5 {
+		t.Fatalf("semantic requests not forwarded: %+v", desk.topics)
 	}
 	desk.topicMu.Unlock()
 

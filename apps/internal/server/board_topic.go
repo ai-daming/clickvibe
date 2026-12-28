@@ -38,9 +38,11 @@ func boardTopicTTL(hours *float64) (time.Duration, error) {
 // CreateBoardTopic publishes a human-authored project topic with a bounded
 // pin lifetime. The topic belongs only to a hosted project and to the board
 // archive; it never enters scheduling, tickets, approvals, or Team wakeups.
-// The archive record and the pin record are two files: if the second write
-// fails, the newly written archive record is removed so existing posts and
-// pins stay intact.
+// The pin and archive records live in two files, so the pin is persisted
+// first and the archive record is published last. A failed pin write leaves
+// no archive record; a failed archive write restores the prior pins, and any
+// residual pin from a failed rollback or an interrupted write names no
+// archived post and therefore stays invisible to every reader.
 func (s *Server) CreateBoardTopic(_ context.Context, req protocol.BoardTopicRequest) (protocol.Post, error) {
 	if !s.board {
 		return protocol.Post{}, fmt.Errorf("%w: board disabled", os.ErrInvalid)
@@ -90,17 +92,26 @@ func (s *Server) CreateBoardTopic(_ context.Context, req protocol.BoardTopicRequ
 	if err := os.MkdirAll(boardDir, 0o700); err != nil {
 		return protocol.Post{}, fmt.Errorf("persist board topic: %s", Safe(err))
 	}
-	path := recordPath(boardDir, id)
-	if err := s.atomicWrite(path, rec); err != nil {
-		return protocol.Post{}, fmt.Errorf("persist board topic: %s", Safe(err))
-	}
+	pinsPath := s.boardPinsPath()
+	_, statErr := os.Stat(pinsPath)
+	pinsExisted := !errors.Is(statErr, os.ErrNotExist)
 	next := maps.Clone(b.pins)
 	next[id] = boardPinRecord{PinnedAt: stamp, ExpiresAt: at.Add(ttl).Format(time.RFC3339Nano)}
-	if err := s.atomicWrite(s.boardPinsPath(), next); err != nil {
-		if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-			return protocol.Post{}, fmt.Errorf("persist board pins for topic: %s (rollback board topic failed: %s)", Safe(err), Safe(rmErr))
-		}
+	if err := s.atomicWrite(pinsPath, next); err != nil {
 		return protocol.Post{}, fmt.Errorf("persist board pins for topic: %s", Safe(err))
+	}
+	path := recordPath(boardDir, id)
+	if err := s.atomicWrite(path, rec); err != nil {
+		var rollbackErr error
+		if pinsExisted {
+			rollbackErr = s.atomicWrite(pinsPath, b.pins)
+		} else if rmErr := os.Remove(pinsPath); !errors.Is(rmErr, os.ErrNotExist) {
+			rollbackErr = rmErr
+		}
+		if rollbackErr != nil {
+			return protocol.Post{}, fmt.Errorf("persist board topic: %s (rollback board pins failed: %s)", Safe(err), Safe(rollbackErr))
+		}
+		return protocol.Post{}, fmt.Errorf("persist board topic: %s", Safe(err))
 	}
 	b.pins = next
 	b.now = at
