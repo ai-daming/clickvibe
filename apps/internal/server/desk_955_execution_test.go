@@ -30,8 +30,15 @@ const deskProject = "demo"
 // prepare/release contract verifiable on its own.
 func deskSeedSeries(t *testing.T, s *Server, closure string, revision p.DeskRevision, items []p.DeskItemIntent, mutate func(map[string]deskItemRecord)) p.DeskScope {
 	t.Helper()
+	return deskSeedSeriesKey(t, s, "series-1", closure, revision, items, mutate)
+}
+
+// deskSeedSeriesKey is deskSeedSeries with an explicit series key, for
+// tests that exercise several independent series on one Server.
+func deskSeedSeriesKey(t *testing.T, s *Server, series, closure string, revision p.DeskRevision, items []p.DeskItemIntent, mutate func(map[string]deskItemRecord)) p.DeskScope {
+	t.Helper()
 	ctx := t.Context()
-	scope := p.DeskScope{Project: deskProject, SeriesKey: "series-1", Closure: closure}
+	scope := p.DeskScope{Project: deskProject, SeriesKey: series, Closure: closure}
 	unlock, err := s.lockSeries(ctx, scope.Project, scope.SeriesKey)
 	if err != nil {
 		t.Fatal(err)
@@ -1128,5 +1135,684 @@ func TestDeskPrepareGateRefusesSupersededWrite(t *testing.T) {
 	}
 	if err := s.DeskWriteGateFor(scope.Project, scope.SeriesKey, 2, 0).AllowWrite(p.DeskWriteCreate, "rA"); err == nil {
 		t.Fatal("a gate for an unaccepted revision must be refused")
+	}
+}
+
+// TestDeskReleaseSubsetBlockedWhileItemNeverBuilt proves the F1 whole-group
+// gate covers the never-built branch: when the second item's create failed
+// outright (no issue number at all), a release request naming only the
+// healthy first item is refused before any label is touched, the claim
+// entry keeps handing out nothing, and once the failed item is retried and
+// confirmed the same subset release runs.
+func TestDeskReleaseSubsetBlockedWhileItemNeverBuilt(t *testing.T) {
+	t.Parallel()
+	s, h, _ := withTempIgnoreServer(t, "ready")
+	h.fixture.issues = nil
+	ctx := t.Context()
+
+	items := []p.DeskItemIntent{
+		deskItem("A", "first", "do A", "rA"),
+		deskItem("B", "second", "do B", "rB", "A"),
+	}
+	scope := deskSeedSeries(t, s, "cl-1", 1, items, nil)
+
+	// B's create fails definitively without landing (parked until A is
+	// confirmed, so the injection cannot hit A's own write): A is created,
+	// B ends unconfirmed with no issue number.
+	h.blockRequest = hash(deskProject, "rB")
+	h.block = make(chan struct{})
+	done := make(chan struct{})
+	var res p.DeskPrepareResult
+	var err error
+	go func() {
+		defer close(done)
+		res, err = s.DeskPrepare(ctx, scope, 1)
+	}()
+	deskWaitFor(t, func() bool {
+		return deskState(t, s, scope).Items["A"].State == p.DeskItemCreated
+	})
+	h.mu.Lock()
+	h.failNext = errDefinite
+	h.mu.Unlock()
+	close(h.block)
+	<-done
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := deskFindResult(res.Items, "A"); got.State != p.DeskItemCreated || got.IssueID == "" {
+		t.Fatalf("A = %+v, want created", got)
+	}
+	if got := deskFindResult(res.Items, "B"); got.IssueID != "" || len(got.Warnings) == 0 {
+		t.Fatalf("B = %+v, want no issue number and a bounded failure warning", got)
+	}
+
+	// Releasing only the healthy item must be refused by the whole-group
+	// gate: the unconfirmed item is never skipped.
+	before := h.removeCount()
+	rel, err := s.DeskRelease(ctx, p.DeskReleaseRequest{Scope: scope, Revision: 1, Keys: []string{"A"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotA := deskFindResult(rel.Items, "A")
+	if gotA.State == p.DeskItemReleased || len(gotA.Warnings) == 0 {
+		t.Fatalf("A = %+v, want a whole-group refusal warning", gotA)
+	}
+	if h.removeCount() != before {
+		t.Fatalf("an unconfirmed group item must touch no label at all (removes=%d)", h.removeCount()-before)
+	}
+	if j, err := s.Claim(ctx); err != nil || j.Claim != "" {
+		t.Fatalf("the claim entry must hand out nothing while an item of the group is unconfirmed, got %q err %v", j.Claim, err)
+	}
+
+	// Retry prepare confirms B; the same subset release now runs.
+	res2, err := s.DeskPrepare(ctx, scope, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := deskFindResult(res2.Items, "B"); got.State != p.DeskItemCreated || got.IssueID == "" {
+		t.Fatalf("B = %+v, want created on retry", got)
+	}
+	rel, err = s.DeskRelease(ctx, p.DeskReleaseRequest{Scope: scope, Revision: 1, Keys: []string{"A"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotA = deskFindResult(rel.Items, "A"); gotA.State != p.DeskItemReleased {
+		t.Fatalf("A = %+v, want released once the whole group verifies", gotA)
+	}
+	if j, err := s.Claim(ctx); err != nil || j.Issue.ID != deskFindResult(res2.Items, "A").IssueID {
+		t.Fatalf("released A must be claimable, got %q %v", j.Claim, err)
+	}
+}
+
+// TestDeskReleaseMixedReuseAndNewGroup proves the reuse branch of the
+// whole-group release: a reuse item verifies its number on the backend but
+// never requires a create receipt and never enters a label write, so a
+// mixed reuse+new group releases cleanly (the reused issue keeps its
+// labels and only the new item's release is receipted).
+func TestDeskReleaseMixedReuseAndNewGroup(t *testing.T) {
+	t.Parallel()
+	s, h, _ := withTempIgnoreServer(t, "ready")
+	ctx := t.Context()
+	existing := p.Issue{ID: "7", Title: "existing", Labels: []string{"ready"}}
+	h.fixture.issues = []p.Issue{existing}
+
+	items := []p.DeskItemIntent{
+		deskItem("A", "first", "do A", "rA"),
+		{Key: "C", Kind: p.DeskItemReuse, ReuseIssueID: "7", RequestID: "rC"},
+	}
+	scope := deskSeedSeries(t, s, "cl-1", 1, items, nil)
+	if _, err := s.DeskPrepare(ctx, scope, 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := deskState(t, s, scope).Items["C"]; got.State != p.DeskItemReused || got.IssueID != "7" {
+		t.Fatalf("C = %+v, want reused as 7", got)
+	}
+
+	rel, err := s.DeskRelease(ctx, p.DeskReleaseRequest{Scope: scope, Revision: 1, Keys: []string{"A", "C"}})
+	if err != nil {
+		t.Fatalf("mixed reuse+new group release: %v", err)
+	}
+	gotA := deskFindResult(rel.Items, "A")
+	if gotA.State != p.DeskItemReleased {
+		t.Fatalf("A = %+v, want released", gotA)
+	}
+	gotC := deskFindResult(rel.Items, "C")
+	if gotC.State != p.DeskItemReused || gotC.IssueID != "7" || len(gotC.Warnings) == 0 {
+		t.Fatalf("C = %+v, want still reused with a no-label-write note", gotC)
+	}
+	// Exactly one release receipt (the new item); the reuse never enters a
+	// label write, and its labels are unchanged.
+	if len(rel.Receipts) != 1 || rel.Receipts[0].Key != "A" {
+		t.Fatalf("receipts = %+v, want exactly A's release receipt", rel.Receipts)
+	}
+	if h.removeCount() != 1 {
+		t.Fatalf("removes = %d, want only the new item's label removal", h.removeCount())
+	}
+	cIssue, err := h.Get(ctx, "7")
+	if err != nil || !slices.Equal(cIssue.Labels, existing.Labels) {
+		t.Fatalf("reuse changed labels: %+v err %v", cIssue.Labels, err)
+	}
+	// The new item follows the ordinary claim rules; the reused issue was
+	// never hidden, so both are claimable and nothing else is.
+	aid := deskState(t, s, scope).Items["A"].IssueID
+	first, err := s.Claim(ctx)
+	if err != nil || (first.Issue.ID != aid && first.Issue.ID != "7") {
+		t.Fatalf("a released or reused item must be claimable, got %q %v", first.Issue.ID, err)
+	}
+	second, err := s.Claim(ctx)
+	if err != nil || (second.Issue.ID != aid && second.Issue.ID != "7") || second.Issue.ID == first.Issue.ID {
+		t.Fatalf("the other item must be claimable too, got %q %v", second.Issue.ID, err)
+	}
+	if j, err := s.Claim(ctx); err != nil || j.Claim != "" {
+		t.Fatalf("only the two items may be claimable, got %q err %v", j.Claim, err)
+	}
+	// Releasing the reuse item again stays idempotent and writes nothing.
+	before := h.removeCount()
+	rel, err = s.DeskRelease(ctx, p.DeskReleaseRequest{Scope: scope, Revision: 1, Keys: []string{"C"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotC = deskFindResult(rel.Items, "C"); gotC.State != p.DeskItemReused || h.removeCount() != before || len(rel.Receipts) != 0 {
+		t.Fatalf("C = %+v removes=%d receipts=%+v, want an idempotent no-write reuse result", gotC, h.removeCount(), rel.Receipts)
+	}
+}
+
+// TestDeskPrepareTwoItemsMeetNewAuthorization proves the fence for two
+// independent items whose writes are dispatched together: when a newer
+// authorization is accepted while both creates are mid-flight, both
+// completed outcomes are merged only by attempt identity, each visibly
+// marked as recorded from the superseded revision, the whole set stays
+// ignored, and each item's stale warning is reported (never dropped).
+func TestDeskPrepareTwoItemsMeetNewAuthorization(t *testing.T) {
+	t.Parallel()
+	s, h, _ := withTempIgnoreServer(t, "ready")
+	h.fixture.issues = nil
+	ctx := t.Context()
+
+	items := []p.DeskItemIntent{
+		deskItem("A", "first", "do A", "rA"),
+		deskItem("B", "second", "do B", "rB"),
+	}
+	scope := deskSeedSeries(t, s, "cl-1", 1, items, nil)
+
+	// Park both creates until they have both entered the dispatch.
+	entered := make(chan string, 2)
+	release := make(chan struct{})
+	h.duringCreate = func() {
+		// duringCreate runs before the dispatch proceeds; identify the
+		// caller through the title it parked on is not available, so park
+		// twice and identify later through the recorded facts.
+		entered <- ""
+		<-release
+	}
+	type outcome struct {
+		res p.DeskPrepareResult
+		err error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		res, err := s.DeskPrepare(ctx, scope, 1)
+		done <- outcome{res, err}
+	}()
+	for i := 0; i < 2; i++ {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the two creates never both entered the dispatch")
+		}
+	}
+
+	// Accept a newer authorization over the same items while both writes
+	// are parked.
+	unlock, err := s.lockSeries(ctx, scope.Project, scope.SeriesKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := deskState(t, s, scope)
+	st.Current = 2
+	st.Auth = &deskAuthorization{Revision: 2, Scope: scope, Items: items, AcceptedAt: time.Now()}
+	if err := s.saveDeskState(st); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+	close(release)
+
+	out := <-done
+	if out.err != nil {
+		t.Fatalf("prepare: %v", out.err)
+	}
+	perItem := 0
+	for _, c := range out.res.Conflicts {
+		if c.Key == "A" || c.Key == "B" {
+			if c.Reason != p.DeskConflictStaleRevision {
+				t.Fatalf("conflict %+v, want a stale-revision fence per item", c)
+			}
+			perItem++
+		}
+	}
+	if perItem != 2 {
+		t.Fatalf("conflicts = %+v, want both items' stale warnings reported", out.res.Conflicts)
+	}
+	st = deskState(t, s, scope)
+	for _, key := range []string{"A", "B"} {
+		rec := st.Items[key]
+		if rec.State != p.DeskItemCreated || rec.IssueID == "" || rec.Attempt != 1 || rec.AttemptRevision != 1 {
+			t.Fatalf("%s = %+v, want the completed create merged by its attempt identity", key, rec)
+		}
+		found := false
+		for _, w := range rec.Warnings {
+			if strings.Contains(w, "superseded revision 1") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("%s warnings %+v, want the superseded-merge warning", key, rec.Warnings)
+		}
+	}
+	if h.count() != 2 {
+		t.Fatalf("remote creates = %d, want exactly the two dispatched writes", h.count())
+	}
+	// Both merged facts are creates only: nothing of the group is
+	// claimable, and no label was touched.
+	if h.removeCount() != 0 {
+		t.Fatalf("removes = %d, want none", h.removeCount())
+	}
+	if j, err := s.Claim(ctx); err != nil || j.Claim != "" {
+		t.Fatalf("both items must stay ignored, got %q err %v", j.Claim, err)
+	}
+}
+
+// TestDeskPrepareActiveAttemptRepeatCallAndRestart proves: while a create
+// attempt is actively dispatched, a repeated prepare neither re-admits the
+// item nor mistakes the marker search's miss for a final fact; and a
+// crashed attempt (persisted Unknown with its full attempt identity, no
+// in-process writer) is settled read-only from the original attempted
+// facts after the restart without any re-write.
+func TestDeskPrepareActiveAttemptRepeatCallAndRestart(t *testing.T) {
+	s, h, _ := withTempIgnoreServer(t, "ready")
+	h.fixture.issues = nil
+	ctx := t.Context()
+
+	items := []p.DeskItemIntent{deskItem("A", "first", "do A", "rA")}
+	scope := deskSeedSeries(t, s, "cl-1", 1, items, nil)
+
+	// Phase 1: the attempt is admitted (Unknown, attempt identity
+	// persisted) and its write is parked mid-flight.
+	h.blockRequest = hash(deskProject, "rA")
+	h.block = make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = s.DeskPrepare(ctx, scope, 1)
+	}()
+	deskWaitFor(t, func() bool {
+		rec := deskState(t, s, scope).Items["A"]
+		return rec.State == p.DeskItemUnknown && rec.Attempt == 1 && rec.AttemptRevision == 1 && rec.AttemptFacts != nil
+	})
+
+	// The repeated prepare while the write is in flight: the marker search
+	// misses (nothing landed), but the active attempt makes that miss
+	// not a fact — the item is never re-admitted and never re-written.
+	res2, err := s.DeskPrepare(ctx, scope, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.count() != 0 {
+		t.Fatalf("a repeated prepare re-wrote an active attempt: %d creates", h.count())
+	}
+	rec := deskState(t, s, scope).Items["A"]
+	if rec.State != p.DeskItemUnknown || rec.Attempt != 1 {
+		t.Fatalf("A = %+v, want the active attempt left untouched", rec)
+	}
+	if got := deskFindResult(res2.Items, "A"); got.State != p.DeskItemUnknown {
+		t.Fatalf("repeat-call result A = %+v, want unknown", got)
+	}
+
+	// Let the dispatched write finish: exactly one create, recorded once.
+	close(h.block)
+	<-done
+	if h.count() != 1 {
+		t.Fatalf("remote creates = %d, want exactly one", h.count())
+	}
+	if rec = deskState(t, s, scope).Items["A"]; rec.State != p.DeskItemCreated || rec.IssueID == "" {
+		t.Fatalf("A = %+v, want created by the dispatched attempt", rec)
+	}
+
+	// Phase 2: a crashed attempt after the restart — the persisted record
+	// carries Unknown with the full attempt identity (Attempt/Attempt
+	// Revision/AttemptFacts) but no in-process writer, and the create
+	// landed on the backend before the crash. Recovery adopts the facts
+	// read-only; nothing is re-written.
+	h.loseCreateMarker = true
+	landed, err := s.CreateWithTemporaryIgnore(ctx, deskProject, "second", "do B", "rB")
+	if err != nil {
+		t.Fatalf("seed lost-response create: %v", err)
+	}
+	if landed.ID == "" {
+		t.Fatal("seed create must land remotely")
+	}
+	itemsB := []p.DeskItemIntent{deskItem("B", "second", "do B", "rB")}
+	scope2 := deskSeedSeries(t, s, "cl-2", 1, itemsB, func(recs map[string]deskItemRecord) {
+		b := recs["B"]
+		b.State = p.DeskItemUnknown
+		b.Attempt = 2
+		b.AttemptRevision = 1
+		b.AttemptFacts = &deskAttempt{RequestID: "rB", Title: "second", Body: "do B", StartedAt: time.Now()}
+		recs["B"] = b
+	})
+	creates := h.count()
+	res3, err := s.DeskPrepare(ctx, scope2, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := deskFindResult(res3.Items, "B"); got.State != p.DeskItemCreated || got.IssueID != landed.ID {
+		t.Fatalf("B = %+v, want the crashed attempt adopted read-only as %q", got, landed.ID)
+	}
+	if h.count() != creates {
+		t.Fatalf("recovery re-wrote: %d creates, want %d", h.count(), creates)
+	}
+	if j, err := s.Claim(ctx); err != nil || j.Claim != "" {
+		t.Fatalf("the adopted item must stay ignored, got %q err %v", j.Claim, err)
+	}
+}
+
+// TestDeskReleaseExternalLabelChangeRefusesGroup proves the whole-group
+// gate covers the current temporary-ignore label: when an external change
+// strips one item's ignore label while it is still recorded created, a
+// release request naming only the healthy item is refused with the
+// external-change risk reported and no label touched.
+func TestDeskReleaseExternalLabelChangeRefusesGroup(t *testing.T) {
+	t.Parallel()
+	s, h, _ := withTempIgnoreServer(t, "ready")
+	h.fixture.issues = nil
+	ctx := t.Context()
+
+	items := []p.DeskItemIntent{
+		deskItem("A", "first", "do A", "rA"),
+		deskItem("B", "second", "do B", "rB"),
+	}
+	scope := deskSeedSeries(t, s, "cl-1", 1, items, nil)
+	if _, err := s.DeskPrepare(ctx, scope, 1); err != nil {
+		t.Fatal(err)
+	}
+	bid := deskState(t, s, scope).Items["B"].IssueID
+
+	// An out-of-band edit strips B's ignore label; the request has no
+	// confirmed removal of its own.
+	h.externalRemoveLabel(bid, p.TemporaryIgnoreLabel)
+	before := h.removeCount()
+	rel, err := s.DeskRelease(ctx, p.DeskReleaseRequest{Scope: scope, Revision: 1, Keys: []string{"A"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotA := deskFindResult(rel.Items, "A")
+	if gotA.State == p.DeskItemReleased || len(gotA.Warnings) == 0 || !strings.Contains(gotA.Warnings[0], "outside the desk flow") {
+		t.Fatalf("A = %+v, want the external-change risk and no release", gotA)
+	}
+	if h.removeCount() != before {
+		t.Fatalf("an externally changed group item must touch no label (removes=%d)", h.removeCount()-before)
+	}
+	// The stripped issue is exposed to claiming already — that is exactly
+	// the risk being reported; the desk flow itself released nothing, and
+	// A stays ignored and unclaimable (the claim entry can only hand out
+	// the exposed B).
+	if j, err := s.Claim(ctx); err != nil || j.Claim == "" || j.Issue.ID == gotA.IssueID {
+		t.Fatalf("only the externally exposed B may be claimable, got %q (A=%q) err %v", j.Issue.ID, gotA.IssueID, err)
+	}
+}
+
+// TestDeskReleaseReceiptLostRecoveryNotBlocked proves the restart recovery
+// for a release whose desk receipt never persisted: this request's own
+// removal landed and the request receipt records the confirmed removal
+// (the original attempt's persisted release credential), so the release
+// completes from facts without a second write; an external strip without
+// that credential stays refused.
+func TestDeskReleaseReceiptLostRecoveryNotBlocked(t *testing.T) {
+	t.Parallel()
+	s, h, _ := withTempIgnoreServer(t, "ready")
+	h.fixture.issues = nil
+	ctx := t.Context()
+
+	items := []p.DeskItemIntent{
+		deskItem("A", "first", "do A", "rA"),
+		deskItem("B", "second", "do B", "rB"),
+	}
+	scope := deskSeedSeries(t, s, "cl-1", 1, items, nil)
+	if _, err := s.DeskPrepare(ctx, scope, 1); err != nil {
+		t.Fatal(err)
+	}
+	st := deskState(t, s, scope)
+	aid, bid := st.Items["A"].IssueID, st.Items["B"].IssueID
+
+	// A's removal landed under its own request credential (as a previous
+	// release run would have), but the desk release receipt is lost.
+	if _, err := s.RemoveTemporaryIgnore(ctx, deskProject, aid, "rA"); err != nil {
+		t.Fatalf("seed confirmed removal: %v", err)
+	}
+	rcpt, err := deskRequestReceipt(s.root, deskProject, "rA")
+	if err != nil || !rcpt.IgnoreRemoved {
+		t.Fatalf("request receipt must record the confirmed removal: %+v err %v", rcpt, err)
+	}
+	receiptsBefore, _, err := s.deskLoadReceipts(scope.Project, scope.SeriesKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var releaseReceipts int
+	for _, r := range receiptsBefore {
+		if r.Op == p.DeskReceiptRelease {
+			releaseReceipts++
+		}
+	}
+	if releaseReceipts != 0 {
+		t.Fatalf("seed left %d release receipts, want none", releaseReceipts)
+	}
+
+	// The recovery release records A from facts without a second write;
+	// B, whose label was stripped externally without any confirmed
+	// removal, refuses the call — so run them one at a time.
+	relA, err := s.DeskRelease(ctx, p.DeskReleaseRequest{Scope: scope, Revision: 1, Keys: []string{"A"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotA := deskFindResult(relA.Items, "A")
+	if gotA.State != p.DeskItemReleased || len(relA.Receipts) != 1 {
+		t.Fatalf("A = %+v receipts %+v, want the recovery recorded as released with its receipt", gotA, relA.Receipts)
+	}
+	removes := h.removeCount() // exactly the seeded removal
+	if j, err := s.Claim(ctx); err != nil || j.Issue.ID != aid {
+		t.Fatalf("recovered A must be claimable, got %q %v", j.Issue.ID, err)
+	}
+
+	// B's label was changed outside the desk flow: the same release is
+	// refused with the risk and writes nothing.
+	h.externalRemoveLabel(bid, p.TemporaryIgnoreLabel)
+	relB, err := s.DeskRelease(ctx, p.DeskReleaseRequest{Scope: scope, Revision: 1, Keys: []string{"B"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotB := deskFindResult(relB.Items, "B")
+	if gotB.State == p.DeskItemReleased || len(gotB.Warnings) == 0 || !strings.Contains(gotB.Warnings[0], "outside the desk flow") {
+		t.Fatalf("B = %+v, want the external-change risk and no release", gotB)
+	}
+	if h.removeCount() != removes {
+		t.Fatalf("an externally stripped label must not be written (removes=%d want %d)", h.removeCount(), removes)
+	}
+	if st = deskState(t, s, scope); st.Items["A"].State != p.DeskItemReleased {
+		t.Fatalf("A = %+v, want the recovery preserved", st.Items["A"])
+	}
+}
+
+// TestDeskPrepareConcurrentIndependentSeriesNoReset proves the in-flight
+// registration survives concurrent admission of two independent series:
+// both creates are parked mid-flight, a duplicate recovery prepare of each
+// series runs while both writes are in flight, and neither series may
+// re-admit its item (the other series' registration must not have reset
+// this one's, and no marker miss may be mistaken for a fact). Exactly one
+// create per item lands in total.
+func TestDeskPrepareConcurrentIndependentSeriesNoReset(t *testing.T) {
+	s, h, _ := withTempIgnoreServer(t, "ready")
+	h.fixture.issues = nil
+	ctx := t.Context()
+
+	itemsA := []p.DeskItemIntent{deskItem("A", "first", "do A", "rA")}
+	itemsB := []p.DeskItemIntent{deskItem("B", "second", "do B", "rB")}
+	scopeA := deskSeedSeriesKey(t, s, "series-1", "cl-1", 1, itemsA, nil)
+	scopeB := deskSeedSeriesKey(t, s, "series-2", "cl-2", 1, itemsB, nil)
+
+	// Park both writes inside the backend once both have been admitted:
+	// the hook fires after each admission transaction persisted the
+	// Unknown state and registered the in-flight attempt.
+	arrived := make(chan struct{}, 2)
+	release := make(chan struct{})
+	h.duringCreate = func() {
+		arrived <- struct{}{}
+		<-release
+	}
+	doneA := make(chan struct{})
+	doneB := make(chan struct{})
+	go func() { defer close(doneA); _, _ = s.DeskPrepare(ctx, scopeA, 1) }()
+	go func() { defer close(doneB); _, _ = s.DeskPrepare(ctx, scopeB, 1) }()
+	<-arrived
+	<-arrived
+
+	// Both items are durably Unknown with the attempt registered; sample
+	// the registry directly: a lost registration here is exactly the
+	// concurrent-init reset this test exists to catch.
+	for _, tc := range []struct {
+		scope p.DeskScope
+		key   string
+	}{{scopeA, "A"}, {scopeB, "B"}} {
+		if a := s.deskFlightActive(tc.scope.Project, tc.scope.SeriesKey, tc.key); a != 1 {
+			close(release)
+			<-doneA
+			<-doneB
+			t.Fatalf("in-flight attempt of %s not registered (active=%d)", tc.key, a)
+		}
+	}
+
+	// Duplicate recovery prepares while both writes are in flight: the
+	// marker search misses, but neither miss is a fact — neither item is
+	// re-admitted and no second create is dispatched.
+	for range 3 {
+		resA, err := s.DeskPrepare(ctx, scopeA, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resB, err := s.DeskPrepare(ctx, scopeB, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := deskFindResult(resA.Items, "A"); got.State != p.DeskItemUnknown ||
+			deskFindResult(resB.Items, "B").State != p.DeskItemUnknown {
+			close(release)
+			<-doneA
+			<-doneB
+			t.Fatalf("in-flight items re-admitted by recovery: A=%+v B=%+v",
+				deskFindResult(resA.Items, "A"), deskFindResult(resB.Items, "B"))
+		}
+	}
+	if n := h.count(); n != 0 {
+		close(release)
+		<-doneA
+		<-doneB
+		t.Fatalf("recovery dispatched %d extra creates during flight", n)
+	}
+
+	// Let both writes land: exactly one create each, recorded once.
+	close(release)
+	<-doneA
+	<-doneB
+	if n := h.count(); n != 2 {
+		t.Fatalf("remote creates = %d, want exactly one per series", n)
+	}
+	stA, stB := deskState(t, s, scopeA), deskState(t, s, scopeB)
+	if stA.Items["A"].State != p.DeskItemCreated || stA.Items["A"].IssueID == "" ||
+		stB.Items["B"].State != p.DeskItemCreated || stB.Items["B"].IssueID == "" {
+		t.Fatalf("A = %+v, B = %+v, want both created by their dispatched attempt", stA.Items["A"], stB.Items["B"])
+	}
+	if a := s.deskFlightActive(scopeA.Project, scopeA.SeriesKey, "A"); a != 0 {
+		t.Fatalf("A's registration survived completion (active=%d)", a)
+	}
+	if a := s.deskFlightActive(scopeB.Project, scopeB.SeriesKey, "B"); a != 0 {
+		t.Fatalf("B's registration survived completion (active=%d)", a)
+	}
+}
+
+// TestDeskReleaseConfirmedRemovalDeletedDependencyRefuses proves the
+// release order: even when this request's own removal already landed (the
+// persisted IgnoreRemoved credential), a Depends-on reference deleted from
+// the issue body externally blocks the recovery — the first issue is not
+// recorded released and no receipt appears, until the repository facts
+// verify again.
+func TestDeskReleaseConfirmedRemovalDeletedDependencyRefuses(t *testing.T) {
+	s, h, _ := withTempIgnoreServer(t, "ready")
+	h.fixture.issues = nil
+	ctx := t.Context()
+
+	// A depends on B: A's body carries the Depends-on reference once both
+	// are created.
+	items := []p.DeskItemIntent{
+		deskItem("B", "prereq", "do B", "rB"),
+		deskItem("A", "first", "do A", "rA", "B"),
+	}
+	scope := deskSeedSeries(t, s, "cl-1", 1, items, nil)
+	if _, err := s.DeskPrepare(ctx, scope, 1); err != nil {
+		t.Fatal(err)
+	}
+	st := deskState(t, s, scope)
+	aid := st.Items["A"].IssueID
+	originalBody := ""
+	if aid != "" {
+		issue, _ := h.Get(ctx, aid)
+		originalBody = issue.Body
+		if !strings.Contains(originalBody, "Depends-on:") {
+			t.Fatalf("A's body must carry the Depends-on reference, got %q", originalBody)
+		}
+	}
+
+	// A's removal landed under its own request credential, as a previous
+	// release run would have (the desk receipt is lost afterwards).
+	if _, err := s.RemoveTemporaryIgnore(ctx, deskProject, aid, "rA"); err != nil {
+		t.Fatalf("seed confirmed removal: %v", err)
+	}
+	rcpt, err := deskRequestReceipt(s.root, deskProject, "rA")
+	if err != nil || !rcpt.IgnoreRemoved {
+		t.Fatalf("request receipt must record the confirmed removal: %+v err %v", rcpt, err)
+	}
+
+	// The dependency is deleted externally: A's body loses the Depends-on
+	// line while the ignore label is already gone.
+	issue, _ := h.Get(ctx, aid)
+	issue.Body = strings.ReplaceAll(issue.Body, "Depends-on:", "")
+	h.mu.Lock()
+	h.remote[aid] = issue
+	h.mu.Unlock()
+
+	removes := h.removeCount()
+	receiptsBefore, _, err := s.deskLoadReceipts(scope.Project, scope.SeriesKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := s.DeskRelease(ctx, p.DeskReleaseRequest{Scope: scope, Revision: 1, Keys: []string{"A"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := deskFindResult(rel.Items, "A")
+	if got.State == p.DeskItemReleased || len(got.Warnings) == 0 || !strings.Contains(got.Warnings[0], "Depends-on") {
+		t.Fatalf("A = %+v, want the missing-dependency refusal, not a release", got)
+	}
+	if h.removeCount() != removes {
+		t.Fatalf("the refused release must write nothing (removes=%d want %d)", h.removeCount(), removes)
+	}
+	receiptsAfter, _, err := s.deskLoadReceipts(scope.Project, scope.SeriesKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(receiptsAfter) != len(receiptsBefore) {
+		t.Fatalf("a refused recovery must not record a release receipt (%d -> %d)", len(receiptsBefore), len(receiptsAfter))
+	}
+	if st = deskState(t, s, scope); st.Items["A"].State == p.DeskItemReleased {
+		t.Fatalf("A = %+v, the externally deleted dependency must keep the first issue unreleased", st.Items["A"])
+	}
+	// Note: A's ignore label is factually gone (that is the seeded
+	// precondition), so A is already exposed to ordinary claiming — the
+	// risk the refusal reports. The desk flow itself records nothing.
+
+	// Control: with the repository facts restored, the same credential
+	// completes the recovery without a second write.
+	issue, _ = h.Get(ctx, aid)
+	issue.Body = originalBody
+	h.mu.Lock()
+	h.remote[aid] = issue
+	h.mu.Unlock()
+	rel, err = s.DeskRelease(ctx, p.DeskReleaseRequest{Scope: scope, Revision: 1, Keys: []string{"A"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got = deskFindResult(rel.Items, "A"); got.State != p.DeskItemReleased || len(rel.Receipts) != 1 {
+		t.Fatalf("A = %+v receipts %+v, want the recovery recorded once facts verify", got, rel.Receipts)
+	}
+	if h.removeCount() != removes {
+		t.Fatalf("the recovery must not write a second removal (removes=%d want %d)", h.removeCount(), removes)
 	}
 }
