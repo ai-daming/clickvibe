@@ -25,10 +25,12 @@ import (
 // bot-attributed topic) to ride one topic-level session across members,
 // bootstrapped only from Request.SharedMemory — the disclosable shared
 // transcript; archive reads always stay bound to the caller's own scope.
-// No other wire field is introduced, and session ownership is never
-// guessed with `--continue` / `--last` style flags: a session id is used
-// only when it was recorded from the conversation's own archived call
-// evidence.
+// The one shared-topic exception besides the key itself is the one-shot
+// Request.SharedRebuild invalidation flag, which discards an unproven
+// session generation; no other wire field is introduced, and session
+// ownership is never guessed with `--continue` / `--last` style flags: a
+// session id is used only when it was recorded from the conversation's own
+// archived call evidence.
 //
 // Authorization rule: a native session carries conversation and verification
 // memory only. Nothing inside the session — history, assistant replies, tool

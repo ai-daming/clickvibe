@@ -149,49 +149,14 @@ func (h *feishuHub) quoteContext(job fsJob) string {
 	if job.ParentID != "" {
 		return h.quoteByID(job)
 	}
-	// No explicit quote: a same-topic follow-up continues the recent shared
-	// context when one exists in the ledger. Only a bounded excerpt of the
-	// last few same-topic messages travels with the turn — never the whole
-	// conversation, never another topic's content and never attachments.
-	refs := h.recentFSRefs(job, fsQuoteRecentMax)
-	if len(refs) == 0 {
-		return ""
-	}
-	parts := make([]string, 0, len(refs))
-	for _, ref := range refs {
-		author := ""
-		switch ref.Kind {
-		case fsRefUser:
-			author = "同话题成员（ID 尾号 " + fsIDTail(ref.Author) + "）"
-			if ref.Author == job.User {
-				author = "你自己"
-			}
-		case fsRefAssistant:
-			author = "助手"
-		default:
-			continue
-		}
-		if ref.Text == "" {
-			parts = append(parts, author+"：（无文字内容）")
-			continue
-		}
-		parts = append(parts, author+"："+clipRunes(oneLine(ref.Text), fsQuoteRunes))
-	}
-	if len(parts) == 0 {
-		return ""
-	}
-	return "[接话上下文（同话题最近消息）] " + strings.Join(parts, "；")
+	// No explicit quote: a group-topic round carries its same-topic history
+	// as the SharedMemory transcript (feishu_shared_999.go) instead of a
+	// per-request window annotation (#999) — the transcript covers the
+	// whole ledger with the same speaker tails and strict scope, so a
+	// bounded window would only duplicate it. A follow-up without an
+	// explicit quote therefore carries no extra annotation.
+	return ""
 }
-
-// fsQuoteRecentMax bounds how many recent same-topic messages a follow-up
-// without an explicit quote carries as context. It must comfortably exceed
-// a burst of several members interjecting in turn: with a two-entry window
-// a member who says "按李四刚才的建议继续" after three or more people spoke
-// loses the referenced message, so the discussion continues without its
-// context basis (#999). The window stays bounded: each entry is a clipped,
-// tail-labelled excerpt, and anything older resolves only through an
-// explicit quote while its ref is still in the ledger window.
-const fsQuoteRecentMax = 20
 
 // quoteByID resolves one explicit parent_id quote into a single bounded,
 // author-named annotation line. Resolution stays inside the strict fsRef
@@ -277,45 +242,6 @@ func fsIDTail(id string) string {
 		return "未知"
 	}
 	return string(r)
-}
-
-// recentFSRefs returns up to limit recent refs of the job's strict scope in
-// ledger order (oldest first among the returned window), excluding the
-// incoming message itself. Only quotable conversation kinds (user and
-// assistant messages) count toward the window: issue cards are filtered
-// before truncation, so newly recorded cards can never squeeze the last
-// visible conversation out of a bounded follow-up context. The same isolation rules as resolveFSRef apply:
-// group refs need the same non-empty topic root, p2p refs the same sender
-// identity under any later root of the same chat. Unknown scope never
-// matches.
-func (h *feishuHub) recentFSRefs(job fsJob, limit int) []fsRef {
-	if job.AppID == "" || job.Chat == "" {
-		return nil
-	}
-	h.eng.mu.Lock()
-	defer h.eng.mu.Unlock()
-	var out []fsRef
-	for _, ref := range h.eng.st.st.Refs {
-		if ref.MsgID == "" || ref.MsgID == job.MsgID || ref.AppID != job.AppID ||
-			ref.Chat != job.Chat || ref.Project != job.Project {
-			continue
-		}
-		if ref.Kind != fsRefUser && ref.Kind != fsRefAssistant {
-			continue
-		}
-		if job.Kind == fsChatP2P {
-			if job.Who == "" || ref.Who != job.Who {
-				continue
-			}
-		} else if ref.Root == "" || ref.Root != job.Root {
-			continue
-		}
-		out = append(out, ref)
-	}
-	if len(out) > limit {
-		out = out[len(out)-limit:]
-	}
-	return out
 }
 
 // recordUserRef persists the reference of one accepted incoming message so

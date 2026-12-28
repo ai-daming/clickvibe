@@ -653,6 +653,11 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 	if key := feishuSessionKeyLocked(c); key != "" {
 		q.SessionKey = key
 		q.SharedMemory = e.feishuSharedMemoryLocked(c.Bot, c.Project, c.Chat, c.Root)
+		// A prior round's reply failed or stayed unconfirmed on the
+		// platform: its model output is not provably disclosed to the
+		// topic, so this one round asks Intake to rebuild the shared
+		// session generation from the ledger-only transcript (#999).
+		q.SharedRebuild = e.consumeSharedRebuildLocked(c)
 	}
 	if e.archiveEnabledFor(c) {
 		e.ensureArchiveBindingLocked(c)

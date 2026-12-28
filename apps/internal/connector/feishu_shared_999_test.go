@@ -1,8 +1,12 @@
 package connector
 
 import (
+	"runtime"
+
 	"strings"
 	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 // Regressions for the shared Feishu group-topic session boundary (#999):
@@ -22,14 +26,14 @@ func fsSeedSharedRefs(t *testing.T, hub *feishuHub, n int) {
 	}
 }
 
-// More than fsQuoteRecentMax members interleave in one topic: the shared
-// bootstrap transcript must carry the whole ledger (distinguishing the
-// shared-session memory from merely widening the per-request window),
-// labelled by real speaker tails, with cross-topic, p2p, card and foreign
-// bot content strictly excluded and no raw open ids.
+// More than the retired per-request window (formerly fsQuoteRecentMax=20)
+// members interleave in one topic: the shared bootstrap transcript must
+// carry the whole ledger — beyond any per-request window — labelled by real
+// speaker tails, with cross-topic, p2p, card and foreign bot content
+// strictly excluded and no raw open ids.
 func TestFSSharedMemoryCarriesBeyondWindowAndIsolates(t *testing.T) {
 	hub, eng := newFSRefHub(t, "")
-	const n = fsQuoteRecentMax + 5
+	const n = 20 + 5
 	fsSeedSharedRefs(t, hub, n)
 	// Noise that must never enter the shared transcript.
 	other := fsTopicGroupJob("ou_aaaa1111", "om_xtopic", "另一话题")
@@ -135,11 +139,11 @@ func TestFeishuSessionKeyRequiresAttributedGroupTopic(t *testing.T) {
 		t.Fatalf("group topic key = %q", got)
 	}
 	for name, mutate := range map[string]func(*conversation){
-		"p2p (empty root)":  func(c *conversation) { c.Root = "" },
-		"web kind":          func(c *conversation) { c.Kind = "web"; c.Bot = ""; c.Root = "" },
-		"legacy unbound":    func(c *conversation) { c.Bot = "" },
-		"missing chat":      func(c *conversation) { c.Chat = "" },
-		"nil conversation":  func(c *conversation) {},
+		"p2p (empty root)": func(c *conversation) { c.Root = "" },
+		"web kind":         func(c *conversation) { c.Kind = "web"; c.Bot = ""; c.Root = "" },
+		"legacy unbound":   func(c *conversation) { c.Bot = "" },
+		"missing chat":     func(c *conversation) { c.Chat = "" },
+		"nil conversation": func(c *conversation) {},
 	} {
 		c := base
 		c.ID = "c-" + name
@@ -154,5 +158,88 @@ func TestFeishuSessionKeyRequiresAttributedGroupTopic(t *testing.T) {
 		if got := feishuSessionKeyLocked(&c); got != "" {
 			t.Fatalf("%s: key = %q, want empty", name, got)
 		}
+	}
+}
+
+// A reply that failed or stayed unconfirmed on the platform is not provably
+// disclosed to the topic: the shared-topic conversation is flagged once, the
+// next round consumes the flag into the one-shot request field, and the
+// intake then rebuilds the shared session generation from the ledger-only
+// transcript — the undisclosed model output never reaches the next member's
+// resume (#999). P2p and legacy conversations are never flagged.
+func TestSharedTopicReplyFailureFlagsRebuild(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("scripted CLI fake requires a POSIX shell")
+	}
+	ft := newFeishuTest(t, `目标分支？`, nil)
+	// Member A opens the topic; the reply send fails definitely.
+	ft.feishu.mu.Lock()
+	ft.feishu.failReply = true
+	ft.feishu.mu.Unlock()
+	if res, _ := ft.postEvent(fsMsgBody("evt-1", "om_a", "", "oc_g", "group", "user", `{"open_id":"ou_a"}`, "需求A")); res != 200 {
+		t.Fatalf("first event: %d", res)
+	}
+	// The fake's HTTP 500 is treated as unconfirmed: the reply may or may
+	// not have landed, so in both cases the model output is not provably
+	// disclosed and must not linger in the shared session.
+	waitAudit(t, ft.desk, func(e protocol.Event) bool {
+		return e.Audit != nil && e.Audit.Entry == auditEntryReply && e.Audit.Outcome == auditUnconfirmed
+	})
+	ft.eng.mu.Lock()
+	var conv *conversation
+	for _, c := range ft.eng.st.st.Convs {
+		if c.User == "feishu:group:oc_g:om_a:ou_a" {
+			conv = c
+		}
+	}
+	flagged := conv != nil && conv.SharedRebuild != ""
+	ft.eng.mu.Unlock()
+	if !flagged {
+		t.Fatalf("failed shared-topic reply must flag the conversation for rebuild")
+	}
+	// The next round consumes the flag exactly once.
+	ft.feishu.mu.Lock()
+	ft.feishu.failReply = false
+	ft.feishu.mu.Unlock()
+	if res, _ := ft.postEvent(fsMsgBody("evt-2", "om_a2", "om_a", "oc_g", "group", "user", `{"open_id":"ou_a"}`, "继续")); res != 200 {
+		t.Fatalf("second event: %d", res)
+	}
+	_ = ft.feishu.waitReply(t)
+	ft.eng.mu.Lock()
+	cleared := conv.SharedRebuild == ""
+	ft.eng.mu.Unlock()
+	if !cleared {
+		t.Fatalf("rebuild flag must be consumed by exactly one round")
+	}
+}
+
+// A member referring to another by bare nickname ("按李四刚才的建议继续")
+// stays data: the only trusted speaker representation is the Connector-
+// rendered stable tail of the real platform id, so a nickname can never
+// select, impersonate or authorize another member, and a nickname typed by
+// one member never becomes a second speaker in the shared transcript.
+func TestSharedTranscriptSpeakerAttributionIsTailOnly(t *testing.T) {
+	hub, eng := newFSRefHub(t, "")
+	// 李四's real id is ou_lisi9999; member A (ou_aaaa1111) merely types
+	// the nickname "李四" inside their own words.
+	lisi := fsTopicGroupJob("ou_lisi9999", "om_l", "先复现，再看网关日志")
+	if err := hub.recordFSRef(lisi.ref()); err != nil {
+		t.Fatalf("record 李四: %v", err)
+	}
+	a := fsTopicGroupJob("ou_aaaa1111", "om_a", "按李四刚才的建议继续，我先试了")
+	if err := hub.recordFSRef(a.ref()); err != nil {
+		t.Fatalf("record A: %v", err)
+	}
+	eng.mu.Lock()
+	msgs := eng.feishuSharedMemoryLocked("cli_a", "demo", "oc_g", "om_root")
+	eng.mu.Unlock()
+	if len(msgs) != 2 {
+		t.Fatalf("transcript entries = %d, want 2", len(msgs))
+	}
+	if !strings.Contains(msgs[0].Text, "ID 尾号 9999") || strings.Contains(msgs[0].Text, "ou_lisi") {
+		t.Fatalf("李四's entry must be attributed by tail only: %q", msgs[0].Text)
+	}
+	if !strings.Contains(msgs[1].Text, "ID 尾号 1111") || !strings.Contains(msgs[1].Text, "按李四刚才的建议") {
+		t.Fatalf("the nickname mention stays inside A's own tail-labelled entry: %q", msgs[1].Text)
 	}
 }

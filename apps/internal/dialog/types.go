@@ -305,6 +305,15 @@ type Request struct {
 	// source for a newly created or rebuilt shared session; a member's
 	// private archive never enters the shared session through it.
 	SharedMemory []Message `json:"shared_memory,omitempty"`
+	// SharedRebuild (#999) asks Intake to discard the shared session's
+	// current generation and re-bootstrap from SharedMemory on this round:
+	// the Connector sets it only when a shared topic round's reply failed
+	// or stayed unconfirmed on the platform, so the model's own output of
+	// that round is not provably disclosed to the topic and must not
+	// linger in the shared native session for the next member's resume.
+	// It is a one-shot flag: the Connector clears it after attaching it to
+	// exactly one request. Per-conversation rounds never set it.
+	SharedRebuild bool `json:"shared_rebuild,omitempty"`
 }
 
 // AssociatedIssues returns the round's associated issue IDs, deduplicated

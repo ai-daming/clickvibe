@@ -336,11 +336,19 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 	// words — so a legacy persisted Feishu message (no boundary at all)
 	// stays distinguishable and keeps its discussion-only treatment after
 	// the upgrade (#956).
-	talk, ride := text, &recordRide{spoken: 0}
+	// A shared group-topic round (#999) names the sender by the same
+	// stable tail the SharedMemory transcript uses, so the model can tell
+	// members apart across resumed shared rounds. The label is
+	// Connector-rendered context ahead of the spoken boundary: it never
+	// counts as the sender's typed words and can never authorize a write.
+	prefix := ""
 	if ref.Quote != "" {
-		talk = ref.Quote + "\n" + text
-		ride = &recordRide{spoken: len(ref.Quote) + 1}
+		prefix = ref.Quote + "\n"
 	}
+	if feishuSessionKeyLocked(conv) != "" {
+		prefix = "[本条发言人：成员 ID 尾号 " + fsIDTail(user) + "]\n" + prefix
+	}
+	talk, ride := prefix+text, &recordRide{spoken: len(prefix)}
 	// Ordinary text in a bound topic is a discussion round, never a desk
 	// comment — including when Intake is down.
 	return e.talkLocked(ctx, conv, talk, atts, ride)

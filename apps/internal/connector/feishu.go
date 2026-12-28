@@ -563,6 +563,11 @@ func (h *feishuHub) process(job fsJob) {
 			f.Reason = errMessage(sendErr, h.secrets)
 			f.Effect += "; later segments not sent"
 			h.finishAttempt(att, f)
+			// The reply (or its remaining segments) is not provably
+			// disclosed to the topic, so a shared-topic native session
+			// must not carry this round's output to the next member's
+			// resume: flag the shared generation for rebuild (#999).
+			h.eng.markSharedTopicRebuild(turn.ConversationID, "共享话题回复未确认送达")
 			h.logf("intake: feishu 分段 %d 发送失败，后续分段不再发送：%s", i+1, errMessage(sendErr, h.secrets))
 			break
 		}

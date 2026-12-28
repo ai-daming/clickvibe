@@ -198,6 +198,15 @@ func (m *modelRunner) beginDiscussionSession(ctx context.Context, q dialog.Reque
 	id := c.SessionID()
 	seen := c.Seen()
 	pending := c.PendingRebuild()
+	// A one-shot shared-topic invalidation (#999): the Connector recorded
+	// that a prior shared round's reply was never (provably) delivered, so
+	// the current session generation carries undisclosed model output. A
+	// committed shared session rebuilds before this round and re-bootstraps
+	// from the ledger-only SharedMemory transcript; an uncommitted session
+	// has no proven memory to discard.
+	if pending == "" && q.SharedRebuild && sharedSessionRound(q) && seen > 0 {
+		pending = "共享话题上一轮回复未确认送达，按台账重建"
+	}
 	if id != "" && (seen > 0 || pending != "") {
 		// Proven-state inspection only: an inconclusive walk (unreadable
 		// state root) proves nothing about the identity or input. Stop
