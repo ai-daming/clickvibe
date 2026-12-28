@@ -712,6 +712,16 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 			q.SharedRebuild = true
 		}
 	}
+	// 已结算交付版本快照（#958）：在授权范围确定之后注入。普通轮按本轮
+	// 关联工单；共享话题轮先与本话题已确认披露的 SharedIssues 取交集——
+	// 未披露的关联工单的快照事实绝不进共享会话。快照 payload 只含命中
+	// 工单的证据条目与最小组绑定，不含其他成员的标题/诊断；Intake 到达
+	// 后还会按自身授权重过滤。持有 e.mu，直接走锁内读取。
+	snapshotScope := q.Issues
+	if q.SessionKey != "" {
+		snapshotScope = snapshotScopeIntersect(q.Issues, q.SharedIssues)
+	}
+	q.DeliverySnapshots = e.deliverySnapshotsLocked(c, snapshotScope)
 	if e.archiveEnabledFor(c) {
 		e.ensureArchiveBindingLocked(c)
 		scope := c.archiveScope()
