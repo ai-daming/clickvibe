@@ -380,9 +380,7 @@ func (m *modelRunner) scopeTurn(ctx context.Context, desk *intakeapi.Client, q d
 		// content survives as recoverable context.
 		result.Question = scopeItemsFailedReply
 		result.ProposalScope = contextScope(scope)
-		if actions.scopeCapable {
-			result.Scope = keptOutcome(contextScope(scope))
-		}
+		result.Scope = recoveryKept(actions.pendingScope)
 		return nil
 	}
 	if issueDigest(items) != snap.Digest {
@@ -391,9 +389,7 @@ func (m *modelRunner) scopeTurn(ctx context.Context, desk *intakeapi.Client, q d
 		result.Conflict = "changed"
 		result.Question = scopeChangedReply
 		result.ProposalScope = contextScope(scope)
-		if actions.scopeCapable {
-			result.Scope = keptOutcome(contextScope(scope))
-		}
+		result.Scope = recoveryKept(actions.pendingScope)
 		return nil
 	}
 	if err := validateScopeDuplicates(scope, items); err != nil {
@@ -496,14 +492,14 @@ func (m *modelRunner) confirmScope(ctx context.Context, desk *intakeapi.Client, 
 		// confirmed scope and its content survive as recoverable context.
 		result.Question = scopeItemsFailedReply
 		result.ProposalScope = contextScope(s)
-		result.Scope = keptOutcome(contextScope(s))
+		result.Scope = recoveryKept(s)
 		return nil
 	}
 	if issueDigest(items) != s.IssueDigest {
 		result.Conflict = "changed"
 		result.Question = scopeChangedReply
 		result.ProposalScope = contextScope(s)
-		result.Scope = keptOutcome(contextScope(s))
+		result.Scope = recoveryKept(s)
 		return nil
 	}
 	if len(s.Items) == 1 {

@@ -28,6 +28,23 @@ func keptOutcome(s *dialog.ProposalScope) *dialog.ScopeOutcome {
 	return &dialog.ScopeOutcome{Disposition: dialog.ScopeKept, Scope: s}
 }
 
+// recoveryKept is the typed disposition for a capable caller's recovery
+// round (failed open-issue lookup or digest drift): the attempted scope was
+// never verified against live issues, so it is never installed. A prior
+// durable scope is echoed byte-exact to preserve the existing authorized
+// state; with no prior scope the kept round stays plain (nil scope) so a
+// fresh verified proposal can replace the attempted one next round.
+// Recovery never authorizes, writes or fabricates a Version-0 payload.
+func recoveryKept(prior *dialog.ProposalScope) *dialog.ScopeOutcome {
+	if prior == nil {
+		// No durable scope to preserve: no typed disposition at all. The
+		// Connector keeps nothing and binds no token, so the next round's
+		// fresh verified proposal can replace the attempted scope cleanly.
+		return nil
+	}
+	return keptOutcome(prior)
+}
+
 func pausedOutcome(s *dialog.ProposalScope) *dialog.ScopeOutcome {
 	return &dialog.ScopeOutcome{Disposition: dialog.ScopePaused, Scope: s}
 }
