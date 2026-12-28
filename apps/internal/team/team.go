@@ -199,6 +199,10 @@ type member struct {
 	// groupHistory is the bounded group-talk snapshot for a genuinely new
 	// Worker/Reviewer, shown once in its first prompt and then cleared.
 	groupHistory []msg
+
+	nativeSession    *memberSession
+	nativeGeneration int // guarded by team.mu
+	nativeEpoch      int // invalidates an attempt prepared before reset or withdrawal
 }
 
 type workResult struct {
@@ -1206,8 +1210,8 @@ func (t *team) assign(ctx context.Context, out operation) error {
 	t.mu.Lock()
 	baseSnap := t.base // baseline snapshot before any spawn
 	t.mu.Unlock()
-	// Build the roster serially: register each member and create its detached
-	// worktree at the snapshot base before any model session starts.
+	// Build the roster and prepare each detached checkout at its assignment
+	// start before any model session begins.
 	type spawn struct {
 		a     assignment
 		m     *member
@@ -1302,6 +1306,10 @@ func (t *team) assign(ctx context.Context, out operation) error {
 		m.item = a.item // the batch identity this round answers
 		m.deleg++       // one more delegation of this member identity within this run
 		d := m.deleg
+		reusableWT := ""
+		if m.nativeSession != nil {
+			reusableWT = m.wt
+		}
 		t.mu.Unlock()
 		if isNew {
 			_ = t.logIdentity(ctx, m) // failures are kept in t.logErr and end the run
@@ -1338,7 +1346,7 @@ func (t *team) assign(ctx context.Context, out operation) error {
 				continue
 			}
 		}
-		wt, err := t.worktree(ctx, start, a.ID)
+		wt, err := t.assignmentCheckout(ctx, reusableWT, start, a.ID)
 		if err != nil {
 			r := &workResult{id: a.ID, base: baseSnap, err: fmt.Errorf("worktree: %v", err), item: a.item, deleg: d}
 			t.finishWorker(ctx, r)
@@ -1350,7 +1358,7 @@ func (t *team) assign(ctx context.Context, out operation) error {
 		t.mu.Lock()
 		m.wt = wt
 		m.start = start
-		// The fresh checkout stands on start, so a previous baseline does
+		// The checkout stands on start, so a previous baseline does
 		// not carry over (#691).
 		m.syncedBase = ""
 		t.mu.Unlock()
@@ -2781,7 +2789,7 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 	// The whole prompt travels to the model CLI's stdin, which rejects
 	// anything that is not valid UTF-8: sanitizing here is the last line of
 	// defense after per-message truncation and external-output cleanup.
-	in := sanitizeUTF8(b.String())
+	fullInput := sanitizeUTF8(b.String())
 	timeout := defTimeout
 	if t.models.TimeoutSeconds > 0 {
 		timeout = time.Duration(t.models.TimeoutSeconds) * time.Second
@@ -2852,23 +2860,36 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 		// attempt's read and unconfirmed claims, and anything queued since,
 		// are back in order, so they travel in this attempt's actual input
 		// and never through two delivery paths (#735).
+		var fresh []msg
 		if reviewDialogue == nil {
-			if fresh := t.drain(m.id); len(fresh) != 0 {
-				inbox = append(inbox, fresh...)
-				in += "\n# Additional inbox\n" + sanitizeUTF8(renderInbox(fresh))
-			}
+			fresh = t.drain(m.id)
+			inbox = append(inbox, fresh...)
 		}
-		// model_in is logged before the attempt is even spawned, full
-		// contents, never truncated — so a failed launch never leaves the
-		// actual prompt off the record (#735).
-		if logErr := t.logModel(ctx, m.id, m.role, "model_in", in); logErr != nil {
-			return operation{}, logErr
+		if len(fresh) != 0 {
+			fullInput += "\n# Additional inbox\n" + sanitizeUTF8(renderInbox(fresh))
 		}
 		cctx, cancel := context.WithTimeout(ctx, timeout)
 		session := newSession(cctx, t, m, reply)
 		session.reviewReply = reviewDialogue != nil
 		session.cand = cand
 		session.attempt = i + 1
+		session.native, err = session.prepareMemberSession(candArgv, m.wt)
+		if err != nil {
+			cancel()
+			session.finishInput(true)
+			return operation{}, t.modelCallFailure(fmt.Errorf("CLI state: %w", err))
+		}
+		in := fullInput
+		if session.native != nil {
+			session.nativeFacts = t.memberSessionFacts(cctx, m, session.native)
+			in = session.memberSessionInput(fullInput, inbox)
+		}
+		// Log the actual prompt before starting the CLI, including failed launches.
+		if logErr := t.logModel(ctx, m.id, m.role, "model_in", in); logErr != nil {
+			cancel()
+			session.finishInput(true)
+			return operation{}, logErr
+		}
 		session.initial = append([]msg(nil), inbox...) // received-logged at actual CLI start
 		// The tick snapshot samples this live round under mu, and the size of
 		// the prompt it actually runs with is the member's context occupancy.
