@@ -265,7 +265,7 @@ func TestScope957SecondItemFailureThenResume(t *testing.T) {
 		t.Fatalf("interrupted group: %+v", g)
 	}
 	// The created item keeps its ignore label; nothing is released.
-	if h.ignored(g.Items[0].IssueID) {
+	if !h.ignored(g.Items[0].IssueID) {
 		t.Fatal("created item must stay ignored on interruption")
 	}
 	// The token stays valid for the resume click; the resume reconciles by
@@ -414,22 +414,17 @@ func TestScope957TwoStartsAppend(t *testing.T) {
 }
 
 func TestScope957NoDeskCapabilityRefusedCleanly(t *testing.T) {
-	// A desk without the #955 wave: the scope cannot execute, the refusal
-	// is the fixed unavailable diagnostic, nothing is written and the
-	// token stays valid.
-	h := &scopeHost{mockDesk: newMockDesk()}
-	// DeskSubmit etc. are nil — the type assertion must fail. scopeHost
-	// implements them, so wrap in a plain interface stub instead.
-	e := stubEngineDesk(t, h, readyStub(false, ""), "")
+	// A desk without the #955 wave: mockDesk satisfies protocol.Desk but
+	// not deskOps, so the type assertion must fail and the scope cannot
+	// execute. The refusal is the fixed unavailable diagnostic, nothing is
+	// written and the token stays valid.
+	desk := newMockDesk()
+	e := stubEngineDesk(t, desk, readyStub(false, ""), "")
 	ctx := context.Background()
-	c, token := scopeConv(t, e, h)
+	c, token := scopeConv(t, e, nil)
 	_, err := e.StartDevelopment(ctx, c.User, c.ID, token, "")
 	if err == nil || !strings.Contains(err.Error(), "建单能力暂不可用") {
 		t.Fatalf("expected unavailable refusal, got %v", err)
-	}
-	g := groupState(t, e, c.ID)
-	if len(g.Items) != 0 && g.Phase == RoundDone {
-		t.Fatal("no group must be created")
 	}
 	e.mu.Lock()
 	n := len(c.StartGroups)
@@ -457,7 +452,7 @@ func TestScope957RoundTripKeptKeepsToken(t *testing.T) {
 	}
 	token = turn.DevRound
 	// An ordinary follow-up (cost question) keeps the scope and the token.
-	turn2, err := e.Talk(ctx, TalkInput{Project: "demo", User: "alice", Text: "成本大概多少？"})
+	turn2, err := e.Talk(ctx, TalkInput{ConversationID: turn.ConversationID, Project: "demo", User: "alice", Text: "成本大概多少？"})
 	if err != nil {
 		t.Fatalf("follow-up: %v", err)
 	}
@@ -486,7 +481,7 @@ func TestScope957KeptWithModifiedScopeRefused(t *testing.T) {
 	fn := func(_ context.Context, q dialog.Request) (dialog.Response, error) {
 		calls++
 		if calls == 1 {
-			return dialog.Response{Ready: true, Scope: &dialog.ScopeOutcome{Disposition: dialog.ScopeKept, Scope: &stored}}, nil
+			return dialog.Response{Ready: true, Question: "。", Scope: &dialog.ScopeOutcome{Disposition: dialog.ScopeKept, Scope: &stored}}, nil
 		}
 		// A stray model scope result on an ordinary follow-up.
 		return dialog.Response{Question: "已了解。", Scope: &dialog.ScopeOutcome{Disposition: dialog.ScopeKept, Scope: &stray}}, nil
@@ -497,7 +492,7 @@ func TestScope957KeptWithModifiedScopeRefused(t *testing.T) {
 		t.Fatalf("first talk: %v", err)
 	}
 	token := turn.DevRound
-	_, err = e.Talk(ctx, TalkInput{Project: "demo", User: "alice", Text: "顺便问下进度"})
+	_, err = e.Talk(ctx, TalkInput{ConversationID: turn.ConversationID, Project: "demo", User: "alice", Text: "顺便问下进度"})
 	if err == nil || !strings.Contains(err.Error(), "范围回执与当前范围不一致") {
 		t.Fatalf("modified kept payload must be refused: %v", err)
 	}
@@ -533,7 +528,7 @@ func TestScope957ReplacePauseInvalidate(t *testing.T) {
 		t.Fatal("replace must mint a token")
 	}
 	old := turn.DevRound
-	turn, err = e.Talk(ctx, TalkInput{Project: "demo", User: "alice", Text: "改成另一版"})
+	turn, err = e.Talk(ctx, TalkInput{ConversationID: turn.ConversationID, Project: "demo", User: "alice", Text: "改成另一版"})
 	if err != nil {
 		t.Fatalf("talk2: %v", err)
 	}
@@ -546,7 +541,7 @@ func TestScope957ReplacePauseInvalidate(t *testing.T) {
 		t.Fatal("old token must be expired after replacement")
 	}
 	// Pause: token cleared, scope stays.
-	if _, err := e.Talk(ctx, TalkInput{Project: "demo", User: "alice", Text: "先缓一缓"}); err != nil {
+	if _, err := e.Talk(ctx, TalkInput{ConversationID: turn.ConversationID, Project: "demo", User: "alice", Text: "先缓一缓"}); err != nil {
 		t.Fatalf("talk3: %v", err)
 	}
 	v, _ = e.Conversation("alice", turn.ConversationID)
@@ -557,7 +552,7 @@ func TestScope957ReplacePauseInvalidate(t *testing.T) {
 		t.Fatal("paused scope must not start")
 	}
 	// Invalidate: everything cleared.
-	if _, err := e.Talk(ctx, TalkInput{Project: "demo", User: "alice", Text: "作废吧"}); err != nil {
+	if _, err := e.Talk(ctx, TalkInput{ConversationID: turn.ConversationID, Project: "demo", User: "alice", Text: "作废吧"}); err != nil {
 		t.Fatalf("talk4: %v", err)
 	}
 	v, _ = e.Conversation("alice", turn.ConversationID)
@@ -589,5 +584,40 @@ func TestScope957NaturalLanguageAuthorizedStarts(t *testing.T) {
 	n := len(e.startGroupsOf(turn.ConversationID))
 	if n != 1 {
 		t.Fatalf("groups: %d", n)
+	}
+}
+
+// TestScope957JointDupFillKeptShape verifies the joint Intake handoff shape
+// for duplicate resolution (#957): a submission that only fills an
+// undecided duplicate decision covers the prior scope, so Intake's
+// authorized handoff classifies it as ScopeKept while still handing a
+// freshly materialized scope object (new version, decision filled). The
+// Connector contract (locked with intake-scope) accepts a Kept payload only
+// byte-exact or nil — a differing Kept payload is refused with the stored
+// scope untouched, so this exact shape must come from Intake as Replaced.
+// This test pins the Connector side of that contract.
+func TestScope957JointDupFillKeptShape(t *testing.T) {
+	h := newScopeHost()
+	e := stubEngineDesk(t, h, readyStub(false, ""), "")
+	c, _ := scopeConv(t, e, h)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	turn := Turn{}
+	stored := c.ActiveScope.Scope
+	filled := stored // same items, version bumped and one decision filled: Intake's materialized handoff
+	filled.Version = 2
+	filled.Items[0].Decision = dialog.ProposalDecisionNew
+	err := applyScopeOutcomeLocked(c, &turn, &dialog.ScopeOutcome{Disposition: dialog.ScopeKept, Scope: &filled, Authorized: true})
+	if err == nil {
+		t.Fatal("a Kept payload differing from the stored scope must be refused (contract: Intake emits Replaced for it)")
+	}
+	if c.ActiveScope.Scope.Version != stored.Version || c.ActiveScope.Scope.Items[0].Decision != stored.Items[0].Decision {
+		t.Fatalf("stored scope must stay untouched: %+v", c.ActiveScope.Scope)
+	}
+	// The same object byte-exact with authorization executes the keep path
+	// without error and keeps the stored scope.
+	ok := stored
+	if err := applyScopeOutcomeLocked(c, &turn, &dialog.ScopeOutcome{Disposition: dialog.ScopeKept, Scope: &ok, Authorized: true}); err != nil {
+		t.Fatalf("byte-exact Kept+Authorized must be accepted: %v", err)
 	}
 }

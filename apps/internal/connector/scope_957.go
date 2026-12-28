@@ -117,17 +117,3 @@ func (g StartGroup) CountReleased() int {
 	return n
 }
 
-// HasConfirmedCreates reports whether the group holds at least one item
-// whose creation or adoption is a confirmed fact (a real issue ID, not
-// withdrawn). Adapters use it to never report「本次未创建」when partial
-// success already happened (#957).
-func (g StartGroup) HasConfirmedCreates() bool {
-	for _, it := range g.Items {
-		if !it.Withdrawn && it.IssueID != "" && (it.State == protocol.DeskItemCreated ||
-			it.State == protocol.DeskItemReused || it.State == protocol.DeskItemReleased ||
-			it.State == protocol.DeskItemPartiallyReleased) {
-			return true
-		}
-	}
-	return false
-}
