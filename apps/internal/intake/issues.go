@@ -64,6 +64,13 @@ type issueAccess struct {
 	// delivered version after the history window was trimmed. Nil on
 	// rounds without snapshots: every rendering keeps its exact old shape.
 	deliverySnapshots []dialog.SettledDelivery
+	// versionScope lists the issue IDs cv_issue_version may read this
+	// round: the round's own association set, intersected with the topic's
+	// disclosed SharedIssues on a shared round — the same authorized set
+	// that filtered deliverySnapshots. An id outside it, notably an
+	// undisclosed association of a shared session, is denied before any
+	// read: the model cannot widen the scope by naming an id.
+	versionScope []string
 }
 
 // preparedSnapshot is the full contract plus the duplicate-check snapshot

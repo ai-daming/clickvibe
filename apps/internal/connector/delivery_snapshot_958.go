@@ -4,14 +4,18 @@ package connector
 // the dialog request. The conversation's own durable settlement records
 // (DeliverySettles + StartGroups) are the single source: for each start
 // group at least one of whose items is associated with this round, the
-// helper attaches the group's durable summary digest plus the persisted
-// per-item evidence payload bound to the settle's version anchor. Only
-// associated issues' entries travel — the other members' items never
-// enter another conversation's round — and Intake re-filters against its
-// own authorization on arrival, so a forged request cannot widen what a
-// round sees. No model call, no Server read, no channel send: the
-// snapshot is a pure projection of facts this connector already durably
-// settled for this very conversation.
+// helper attaches only those associated issues' evidence entries plus the
+// minimal group binding (group ID, settle time). No group summary digest
+// travels: the other items' titles, diagnostics and stage facts stay in
+// the connector's durable state and never enter another conversation's
+// round. Every evidence entry re-states its own group/version/project
+// binding, so the read-back needs nothing else. The caller decides the
+// authorized issue set — on a shared topic round it is the association set
+// intersected with the topic's confirmed SharedIssues — and Intake
+// re-filters against its own authorization on arrival, so a forged request
+// cannot widen what a round sees. No model call, no Server read, no
+// channel send: the snapshot is a pure projection of facts this connector
+// already durably settled for this very conversation.
 
 import (
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
@@ -24,7 +28,8 @@ import (
 const maxRoundDeliverySnapshots = 8
 
 // deliverySnapshotsLocked builds the settled delivery snapshots for the
-// given associated issue IDs. Caller holds e.mu (the round path already
+// given authorized issue IDs (the round's association set, intersected
+// with the topic's disclosed SharedIssues on a shared round). Caller holds e.mu (the round path already
 // runs under it): the helper reads the conversation's durable state
 // directly instead of the locking accessors, which would deadlock.
 // Newest groups come first so an issue delivered by several rounds
@@ -64,9 +69,28 @@ func (e *Engine) deliverySnapshotsLocked(c *conversation, issueIDs []string) []d
 			continue
 		}
 		out = append(out, dialog.SettledDelivery{
-			Summary:  deliveryDigestLocked(c, g),
+			GroupID:  g.ID,
+			At:       rec.At,
 			Evidence: evs,
 		})
+	}
+	return out
+}
+
+// snapshotScopeIntersect returns, in a's order, the ids present in both
+// sets — the shared-round snapshot authorization (association ∩ disclosed).
+func snapshotScopeIntersect(a, b []string) []string {
+	set := make(map[string]bool, len(b))
+	for _, id := range b {
+		if id != "" {
+			set[id] = true
+		}
+	}
+	var out []string
+	for _, id := range a {
+		if id != "" && set[id] {
+			out = append(out, id)
+		}
 	}
 	return out
 }

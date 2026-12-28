@@ -17,6 +17,7 @@ package intake
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
@@ -56,6 +57,13 @@ func renderIssueVersion(it protocol.Item, ev *intakeapi.IssueEvidence, version s
 	}
 	switch {
 	case !hasDelivery || !anchorKnown:
+		if named != "" {
+			if e, ok := snapshotForVersion(snaps, it.Issue.ID, named); ok {
+				b.WriteString("> 交付记录没有可对比的 PR 版本锚点，当前记录属于哪个交付版本未知；请求版本 " + clipRunes(named, 200) + " 与当前记录的模型观测无法确认对应。本次开工结算留档的该版本证据快照如下。\n")
+				b.WriteString(renderSnapshotVersion(it.Issue.ID, named, e))
+				return b.String()
+			}
+		}
 		b.WriteString("> 交付记录没有可对比的 PR 版本锚点；无法确认当前证据属于哪个交付版本，当前测试/模型事实只对应当前记录。\n")
 	case named == "":
 		b.WriteString("> 交付记录版本锚点: pr_head=" + clipRunes(anchorHead, 200) + " pr_base=" + clipRunes(anchorBase, 200) + "\n")
@@ -104,18 +112,72 @@ var issueHistoryTool = modeltools.Definition{
 }
 
 // issueVersion reads one issue plus the version check through the round's
-// fixed-project read callback. Failures are retriable tool errors; nothing
-// is cached between calls so a retry re-reads the live Server evidence.
-// When the current record has moved past the named version, the round's
-// connector-attested settled-group snapshots (#958) may still hold that
-// version's own delivery-time facts; they are rendered explicitly as the
-// snapshot of the delivered round, never as the current record.
+// fixed-project read callback. The readable set is the round's authorized
+// scope (its own association set, intersected with the topic's disclosed
+// SharedIssues on a shared round): an undisclosed associated issue of a
+// shared session is never readable here, with or without a snapshot.
+// When the Server read itself fails, an authorized issue whose named
+// version hits the round's connector-attested snapshot still gets an
+// answer: the snapshot's own delivery-time facts are returned explicitly
+// as the delivered version's evidence, with the current record's state
+// declared unknown — the current read's failure never lets the round
+// invent or borrow the record's model observations. Nothing is cached
+// between calls so a retry re-reads the live Server evidence.
 func (a *issueAccess) issueVersion(ctx context.Context, id, version string) (string, error) {
+	if !a.versionReadable(id) {
+		return "", errors.New("该工单不在本轮可见关联范围内，无法做版本回查")
+	}
 	it, ev, err := a.readItem(ctx, id)
 	if err != nil {
+		if e, ok := snapshotForVersion(a.deliverySnapshots, id, version); ok {
+			return renderSnapshotCurrentUnavailable(id, version, e), nil
+		}
 		return "", err
 	}
 	return renderIssueVersion(it, ev, version, a.deliverySnapshots), nil
+}
+
+// versionReadable reports whether the model may read this issue's version
+// facts this round. The scope is the caller-fixed authorized set; the
+// model cannot widen it by naming an id.
+func (a *issueAccess) versionReadable(id string) bool {
+	for _, ok := range a.versionScope {
+		if ok == id {
+			return true
+		}
+	}
+	return false
+}
+
+// renderSnapshotCurrentUnavailable renders one matched settled-group
+// evidence entry as the delivered version's own facts when the current
+// record could not be read at all. It states the failure and the resulting
+// unknown plainly, renders only the snapshot's attested facts, and never
+// borrows or infers the current record's model observations for the
+// version — those observations, wherever they came from, belong to the
+// current record, not to a named candidate version.
+func renderSnapshotCurrentUnavailable(id, version string, e protocol.DeliveryItemEvidence) string {
+	var b strings.Builder
+	b.WriteString("# 交付时证据快照（版本 " + clipRunes(version, 200) + "）\n\n")
+	b.WriteString("> 当前工单记录本次读取失败，当前状态与最新版本未知；以下是本次开工结算时确认并留档的版本 " + clipRunes(version, 200) + " 的交付时事实。当前记录的模型观测（如有）属于当前记录，不归属该版本。恢复后可用同一 ID 重新读取核对。\n\n")
+	b.WriteString("- 工单 " + id + "：交付版本锚点 pr_head=" + clipRunes(e.PRHead, 200) + " pr_base=" + clipRunes(e.PRBase, 200) + "（merged=" + boolText(e.Merged) + "）\n")
+	if e.Tests != "" {
+		b.WriteString("- 测试依据：" + clipRunes(e.Tests, 200) + "\n")
+	} else {
+		b.WriteString("- 测试依据：快照未记录该版本的已确认测试依据\n")
+	}
+	if e.Models != "" {
+		b.WriteString("- 模型：" + clipRunes(e.Models, 200) + "\n")
+	} else {
+		b.WriteString("- 模型：快照未记录该版本的已确认模型\n")
+	}
+	if e.Description != "" {
+		b.WriteString("- 交付说明：" + clipRunes(e.Description, 200) + "\n")
+	}
+	for _, u := range e.Unknowns {
+		b.WriteString("- 未确认：" + clipRunes(u, 200) + "\n")
+	}
+	return b.String()
 }
 
 // renderSnapshotVersion renders one matched settled-group evidence entry
@@ -170,9 +232,9 @@ func snapshotForVersion(snaps []dialog.SettledDelivery, id, version string) (pro
 }
 
 // followupSnapshotBounds bound one round's carried snapshot context: at
-// most 8 settled groups and, inside them, only the round's own associated
-// issues; the group's other items and their facts are dropped before
-// rendering so a shared session never receives another member's items.
+// most 8 settled groups and, inside them, only the round's own authorized
+// evidence entries; another issue's facts are dropped before rendering so
+// a shared session never receives another member's items.
 const (
 	followupMaxSnapshotGroups = 8
 )
@@ -181,8 +243,8 @@ const (
 // round's authorized association set. Intake re-filters even though the
 // Connector already scoped the field: a forged or stale direct request
 // must not widen what this round sees (same trust posture as SharedIssues).
-// Each kept group keeps only the matched evidence entries and items; a
-// group with no matched entry is dropped entirely.
+// The payload is already minimal (group binding + per-issue evidence);
+// a group with no matched entry is dropped entirely.
 func filterDeliverySnapshots(snaps []dialog.SettledDelivery, allowed []string) []dialog.SettledDelivery {
 	if len(snaps) == 0 || len(allowed) == 0 {
 		return nil
@@ -196,25 +258,19 @@ func filterDeliverySnapshots(snaps []dialog.SettledDelivery, allowed []string) [
 	out := make([]dialog.SettledDelivery, 0, len(snaps))
 	for _, s := range snaps {
 		var ev []protocol.DeliveryItemEvidence
-		var items []protocol.DeliveryItemFact
 		for _, e := range s.Evidence {
 			if ok[e.IssueID] {
 				ev = append(ev, e)
 			}
 		}
-		for _, it := range s.Summary.Items {
-			if ok[it.IssueID] {
-				items = append(items, it)
-			}
-		}
-		if len(ev) == 0 && len(items) == 0 {
+		if len(ev) == 0 {
 			continue
 		}
 		if len(out) == followupMaxSnapshotGroups {
 			break
 		}
 		f := s
-		f.Evidence, f.Summary.Items = ev, items
+		f.Evidence = ev
 		out = append(out, f)
 	}
 	return out
@@ -237,7 +293,7 @@ func snapshotAnchorsContext(snaps []dialog.SettledDelivery) string {
 				b.WriteString("本次对话的开工结算留档了下列交付版本的证据快照（测试/模型事实属于该确切版本）。用户追问旧版本时，即使历史消息已被裁剪，也可用 cv_issue_version 传入工单 ID 与下列锚点回查：\n")
 				wrote = true
 			}
-			b.WriteString("- 工单 " + e.IssueID + "：交付版本 pr_head=" + clipRunes(e.PRHead, 200) + " pr_base=" + clipRunes(e.PRBase, 200) + "（结算于 " + s.Summary.At.UTC().Format("2006-01-02 15:04") + "）\n")
+			b.WriteString("- 工单 " + e.IssueID + "：交付版本 pr_head=" + clipRunes(e.PRHead, 200) + " pr_base=" + clipRunes(e.PRBase, 200) + "（结算于 " + s.At.UTC().Format("2006-01-02 15:04") + "）\n")
 		}
 	}
 	return b.String()

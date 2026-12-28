@@ -195,7 +195,10 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	}
 	// 已结算交付版本快照（#958）：只按本轮可见关联集重过滤（防伪造字段
 	// 越权），过滤后的锚点与事实才进入上下文与 cv_issue_version 回查。
+	// cv_issue_version 的可读集严格限定为同一授权集：共享轮未披露的关联
+	// 工单一律不可读，模型不能靠报名 ID 扩大范围。
 	actions.issues.deliverySnapshots = filterDeliverySnapshots(q.DeliverySnapshots, roundTargets)
+	actions.issues.versionScope = roundTargets
 	// The current event is resolved explicitly (#949): a start round has no
 	// fresh user speech, so its last message — even the assistant's own
 	// suggestion — never renders as the user's current utterance. An

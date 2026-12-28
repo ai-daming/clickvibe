@@ -193,22 +193,14 @@ func TestFollowup958TrimmedHistoryAnchorsOnly(t *testing.T) {
 }
 
 // followupSnapshotGroup builds one settled-group snapshot as the Connector
-// would attest it: the durable summary plus the per-item evidence payload
-// bound to the exact delivered version.
+// now attests it: the minimal group binding plus the per-issue evidence
+// payload bound to the exact delivered version.
 func followupSnapshotGroup(groupID string, at time.Time, entries ...protocol.DeliveryItemEvidence) dialog.SettledDelivery {
-	s := dialog.SettledDelivery{
-		Summary: protocol.DeliverySummary{
-			GroupID: groupID, Round: "round-" + groupID, Revision: 3, Settled: true, At: at,
-		},
+	return dialog.SettledDelivery{
+		GroupID:  groupID,
+		At:       at,
 		Evidence: entries,
 	}
-	for _, e := range entries {
-		s.Summary.Items = append(s.Summary.Items, protocol.DeliveryItemFact{
-			LocalID: "item-" + e.IssueID, IssueID: e.IssueID,
-			State: "done", Terminal: true, Merged: e.Merged,
-		})
-	}
-	return s
 }
 
 // TestFollowup958SnapshotReadBackAfterMove pins the actual old-version fact
@@ -393,6 +385,228 @@ func TestFollowup958SnapshotForgedFieldStaysOutside(t *testing.T) {
 	for _, banned := range []string{"交付时证据快照", "伪造"} {
 		if strings.Contains(text, banned) {
 			t.Fatalf("tool reply leaked forged snapshot %q:\n%s", banned, text)
+		}
+	}
+}
+
+// issueTestPromptRecordingScript wraps the scripted model with PROMPT_DUMP
+// recording so a test can assert exactly what entered the round prompt.
+func issueTestPromptRecordingScript(t *testing.T, calls []issueTestTool, reply string) (script, toolDir, promptDump string) {
+	t.Helper()
+	promptDump = filepath.Join(t.TempDir(), "prompt.txt")
+	t.Setenv("PROMPT_DUMP", promptDump)
+	script, toolDir = issueTestRecordedToolScript(t, calls, reply)
+	raw, err := os.ReadFile(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	b.WriteString("#!/bin/sh\nprompt=$(cat)\nprintf '%s' \"$prompt\" > \"$PROMPT_DUMP\"\n")
+	b.WriteString(strings.TrimPrefix(string(raw), "#!/bin/sh\n"))
+	if err := os.WriteFile(script, []byte(b.String()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return script, toolDir, promptDump
+}
+
+// issueTestToolText reads back the recorded tool reply frame.
+func issueTestToolText(t *testing.T, toolDir string, idx int) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(toolDir, strconv.Itoa(idx)+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frame struct {
+		Result struct {
+			Content []struct{ Text string }
+		}
+	}
+	if err := json.Unmarshal(raw, &frame); err != nil {
+		t.Fatalf("decode tool reply %d: %v", idx, err)
+	}
+	return frame.Result.Content[0].Text
+}
+
+// TestFollowup958SnapshotWhenCurrentReadUnavailable drives the real Intake
+// HTTP entry (web round shape): the Server read of #71 fails outright (the
+// record is absent from the backend), while the round carries the settled
+// snapshot of the delivered v1 round. cv_issue_version must return the
+// snapshot's own attested facts with the current state declared unknown —
+// never the current record's model observations passed off as the version's
+// — and a request naming an issue outside the round's authorized set must
+// be denied before any read, with no snapshot fact leaking.
+func TestFollowup958SnapshotWhenCurrentReadUnavailable(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	// #71 is deliberately NOT in the backend: its current record cannot be
+	// read at all this round.
+	snaps := []dialog.SettledDelivery{followupSnapshotGroup("g-71",
+		time.Date(2026, 2, 25, 10, 0, 0, 0, time.UTC),
+		protocol.DeliveryItemEvidence{
+			IssueID: "71", PRHead: "head-v1-71", PRBase: "base", Merged: true,
+			Tests:    "go test ./internal/connector -count=1 全部通过（v1 交付轮）",
+			Models:   "zai/glm-5.3（worker，2026-02-25）",
+			Unknowns: []string{"部署状态未知：无上线记录"},
+		},
+		// A wider-than-authorized payload (a forged or over-wide connector):
+		// #77 is not associated with this round and must never surface.
+		protocol.DeliveryItemEvidence{
+			IssueID: "77", PRHead: "head-v1-77", PRBase: "base", Merged: true,
+			Tests: "其他工单的测试依据，不属于本轮",
+		})}
+
+	calls := []issueTestTool{
+		{name: "cv_issue_version", args: `{"id":"71","version":"head-v1-71"}`},
+		{name: "cv_issue_version", args: `{"id":"77","version":"head-v1-77"}`},
+	}
+	const reply = "#71 当前记录读取失败，当前状态未知；该版本交付时快照显示 go test 全部通过、模型 zai/glm-5.3、部署状态未知。#77 不在本轮可见关联范围内，无法回查。"
+	script, toolDir, promptDump := issueTestPromptRecordingScript(t, calls, reply)
+	h := issueTestHandler(t, srv, script)
+
+	q := dialog.Request{
+		Scope: "scope-958-unavail", Project: "demo", NextVersion: 1,
+		Issues: []string{"71"},
+		Messages: []dialog.Message{{
+			ID: "m-now", At: time.Now(), Role: "user",
+			Text: "head-v1-71 那次交付的测试和模型现在还能查吗？",
+		}},
+		Trigger:           dialog.Trigger{Kind: dialog.TriggerMessage, MessageID: "m-now"},
+		DeliverySnapshots: snaps,
+	}
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if resp.Draft != nil || resp.Conflict != "" || len(resp.Content) != 0 {
+		t.Fatalf("version question produced side effects: %+v", resp)
+	}
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("version question wrote issues: %+v", creates)
+	}
+
+	// The prompt may carry #71's snapshot anchor; #77 never entered.
+	prompt, err := os.ReadFile(promptDump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(prompt), "工单 71") || !strings.Contains(string(prompt), "pr_head=head-v1-71") {
+		t.Fatalf("prompt missing the authorized snapshot anchor:\n%s", prompt)
+	}
+	for _, banned := range []string{"工单 77", "head-v1-77", "不属于本轮"} {
+		if strings.Contains(string(prompt), banned) {
+			t.Fatalf("prompt leaked unauthorized snapshot fact %q:\n%s", banned, prompt)
+		}
+	}
+
+	// Tool reply 1: the snapshot fallback with the explicit unknown.
+	text := issueTestToolText(t, toolDir, 1)
+	for _, want := range []string{
+		"当前工单记录本次读取失败", "当前状态与最新版本未知",
+		"# 交付时证据快照（版本 head-v1-71）",
+		"pr_head=head-v1-71", "merged=true",
+		"go test ./internal/connector -count=1 全部通过（v1 交付轮）",
+		"zai/glm-5.3（worker，2026-02-25）",
+		"当前记录的模型观测", "不归属该版本",
+		"部署状态未知：无上线记录",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("tool reply 1 missing %q:\n%s", want, text)
+		}
+	}
+	// The unavailable current record's own observations must not be passed
+	// off as the named version's: no current-record anchor line can appear.
+	for _, banned := range []string{"与交付记录锚点一致", "pr_head=head-v2"} {
+		if strings.Contains(text, banned) {
+			t.Fatalf("tool reply 1 disguised the current record as the version: %q", banned)
+		}
+	}
+
+	// Tool reply 2: out-of-scope id denied before any read, no leak.
+	text = issueTestToolText(t, toolDir, 2)
+	if !strings.Contains(text, "不在本轮可见关联范围内") {
+		t.Fatalf("tool reply 2 must deny the out-of-scope id:\n%s", text)
+	}
+	for _, banned := range []string{"不属于本轮", "head-v1-77"} {
+		if strings.Contains(text, banned) {
+			t.Fatalf("tool reply 2 leaked the unauthorized issue %q:\n%s", banned, text)
+		}
+	}
+}
+
+// TestFollowup958SharedRoundSnapshotDisclosure drives the real Intake HTTP
+// entry with the shared Feishu group-topic round shape (SessionKey +
+// SharedIssues): of two associated issues, only #42 was card-disclosed to
+// the topic. The prompt and cv_issue_version must carry only #42's
+// snapshot facts; the undisclosed #71 association is denied even though a
+// direct request carried its snapshot.
+func TestFollowup958SharedRoundSnapshotDisclosure(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	snaps := []dialog.SettledDelivery{followupSnapshotGroup("g-share",
+		time.Date(2026, 2, 25, 10, 0, 0, 0, time.UTC),
+		protocol.DeliveryItemEvidence{
+			IssueID: "42", PRHead: "head-v1-42", PRBase: "base", Merged: true,
+			Tests:  "go test ./internal/protocol（v1 共享交付轮）",
+			Models: "zai/glm-5.3（worker，2026-02-25）",
+		},
+		protocol.DeliveryItemEvidence{
+			IssueID: "71", PRHead: "head-v1-71", PRBase: "base", Merged: true,
+			Tests:  "未披露工单的私有测试依据",
+			Models: "未披露工单的模型",
+		})}
+
+	calls := []issueTestTool{
+		{name: "cv_issue_version", args: `{"id":"42","version":"head-v1-42"}`},
+		{name: "cv_issue_version", args: `{"id":"71","version":"head-v1-71"}`},
+	}
+	const reply = "#42 的 head-v1-42 交付时快照显示 go test 通过、模型 zai/glm-5.3；#71 未在本话题披露，不能回查。"
+	script, toolDir, promptDump := issueTestPromptRecordingScript(t, calls, reply)
+	h := issueTestHandler(t, srv, script)
+
+	q := dialog.Request{
+		Scope: "scope-958-shared", Project: "demo", NextVersion: 1,
+		Feishu: true, SessionKey: "cli_x\x00oc_g\x00om_root",
+		Issues: []string{"42", "71"}, SharedIssues: []string{"42"},
+		Messages: []dialog.Message{{
+			ID: "m-now", At: time.Now(), Role: "user",
+			Text: "head-v1-42 那次交付的测试和模型怎么样？",
+		}},
+		Trigger:           dialog.Trigger{Kind: dialog.TriggerMessage, MessageID: "m-now"},
+		DeliverySnapshots: snaps,
+	}
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if resp.Draft != nil || resp.Conflict != "" || len(resp.Content) != 0 {
+		t.Fatalf("shared version question produced side effects: %+v", resp)
+	}
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("shared version question wrote issues: %+v", creates)
+	}
+
+	prompt, err := os.ReadFile(promptDump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(prompt), "工单 42") || !strings.Contains(string(prompt), "pr_head=head-v1-42") {
+		t.Fatalf("shared prompt missing the disclosed snapshot anchor:\n%s", prompt)
+	}
+	for _, banned := range []string{"工单 71", "head-v1-71", "未披露工单的私有测试依据"} {
+		if strings.Contains(string(prompt), banned) {
+			t.Fatalf("shared prompt leaked the undisclosed issue fact %q:\n%s", banned, prompt)
+		}
+	}
+
+	text := issueTestToolText(t, toolDir, 1)
+	for _, want := range []string{
+		"交付时证据快照（版本 head-v1-42）",
+		"go test ./internal/protocol（v1 共享交付轮）",
+		"zai/glm-5.3（worker，2026-02-25）",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("shared tool reply 1 missing %q:\n%s", want, text)
+		}
+	}
+	text = issueTestToolText(t, toolDir, 2)
+	if !strings.Contains(text, "不在本轮可见关联范围内") {
+		t.Fatalf("shared tool reply 2 must deny the undisclosed association:\n%s", text)
+	}
+	for _, banned := range []string{"未披露工单的私有测试依据", "head-v1-71"} {
+		if strings.Contains(text, banned) {
+			t.Fatalf("shared tool reply 2 leaked the undisclosed issue %q:\n%s", banned, text)
 		}
 	}
 }
