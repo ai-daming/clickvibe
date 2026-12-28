@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -16,9 +17,18 @@ import (
 // cv_ticket_note with the verbatim designated text, the isolated relay-intent
 // qualification invoke (its prompt carries the <<<RELAY marker) grants the
 // authorization, and any other round answers as a plain question.
-func relayRoundScript(issue string) []string {
+//
+// The scratch file is minted inside the fixture's own writable directory
+// (dump, under t.TempDir()); a bare mktemp would target the ambient TMPDIR,
+// which is restricted in the managed worker environment. Every invoke's full
+// prompt is appended to dump, so a failure keeps its input evidence.
+func relayRoundScript(t *testing.T, issue string) []string {
+	t.Helper()
+	dump := filepath.Join(t.TempDir(), "relay-prompt.log")
 	args := `{"issue":"` + issue + `","text":"上传还要支持 HEIC"}`
-	body := `P=$(mktemp); cat > "$P"
+	body := `set -eu
+P=$(mktemp "$(dirname "$1")/p.XXXXXX"); cat > "$P"
+{ [ -f "$1" ] && printf '\n===INVOKE===\n'; cat "$P"; } >> "$1"
 if grep -q '<<<RELAY' "$P"; then
   curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_authorize_relay","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 23
   printf '已核对转交授权。'
@@ -28,8 +38,9 @@ elif grep -q 'HEIC' "$P"; then
 else
   printf '该工单进行中，等你确认选方案 A 还是方案 B。'
 fi
+rm -f "$P"
 `
-	return []string{"/bin/sh", "-c", body, "relay", issue}
+	return []string{"/bin/sh", "-c", body, "relay", dump}
 }
 
 // issueTestShellQuoteLocal embeds a JSON fragment into a single-quoted shell
@@ -185,7 +196,7 @@ func TestRelayEntrySequenceWebHTTP(t *testing.T) {
 	otherTodo()
 
 	// 2) 自然语言转交 HEIC：只发送指定内容，待办不变。
-	setModel(relayRoundScript(issueID))
+	setModel(relayRoundScript(t, issueID))
 	turn = talk("顺便告诉团队，上传还要支持 HEIC")
 	cs, _ := desk.Comments(context.Background(), "demo", issueID)
 	if len(cs) != 2 {
@@ -295,7 +306,7 @@ func TestRelayEntrySequenceFeishuHTTP(t *testing.T) {
 	relayTodo(t, ft.desk, "demo", issueID, todo, 1)
 
 	// 2) 转交 HEIC：写入已落但回读暂失败 → 结果不明（不盲目重发）。
-	ft.eng.cfg.setModel(t, relayRoundScript(issueID))
+	ft.eng.cfg.setModel(t, relayRoundScript(t, issueID))
 	waitIdle(t, ft.eng, convID)
 	flaky.commentReceiptLost, flaky.failReads = true, 1
 	post("evt-e4", "om-e4", "顺便告诉团队，上传还要支持 HEIC")

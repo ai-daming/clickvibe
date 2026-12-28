@@ -59,7 +59,7 @@ func TestRelayWebHTTPReceiptLostKeepsInputThenReconciles(t *testing.T) {
 
 	// 1) 转交轮遭遇「写入已落、回读暂失败」：HTTP 503、有界脱敏提示、
 	// 输入仍保留在原对话；桌面上恰好一次写入（评论已落）。
-	setModel(relayRoundScript(issueID))
+	setModel(relayRoundScript(t, issueID))
 	flaky.commentReceiptLost, flaky.failReads = true, 1
 	relayBody, _ := json.Marshal(map[string]any{"conversation_id": convID, "project": "demo", "text": "顺便告诉团队，上传还要支持 HEIC"})
 	res, raw = c.do("POST", "/api/conversations/talk", "application/json", string(relayBody), "alice")
