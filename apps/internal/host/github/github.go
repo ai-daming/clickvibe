@@ -283,11 +283,12 @@ func (p ghPR) toPR() protocol.PR {
 }
 
 type ghCheck struct {
-	Name       string `json:"name"`
-	Context    string `json:"context"`
-	Status     string `json:"status"`
-	Conclusion string `json:"conclusion"`
-	State      string `json:"state"`
+	WorkflowName string `json:"workflowName"`
+	Name         string `json:"name"`
+	Context      string `json:"context"`
+	Status       string `json:"status"`
+	Conclusion   string `json:"conclusion"`
+	State        string `json:"state"`
 }
 
 // checkName is the check run or status context name.
