@@ -22,7 +22,6 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
-	"github.com/ai-daming/clickvibe/apps/internal/team"
 	tw "github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
@@ -798,7 +797,7 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 			return fail("error", causef("model", m.secrets, err))
 		}
 	}
-	env, merr := modelEnv(dir)
+	env, toolPath, merr := modelEnv(dir)
 	if merr != nil {
 		return fail("error", failf("model", "受管模型环境不可用: %v", merr))
 	}
@@ -828,11 +827,13 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 		// pre-existing agent/project sessionDir settings and ambient env.
 		launchArgs = injectPrivatePiSessionDir(launchArgs, stateDir)
 	}
-	// Real lookup of the model CLI against the run environment's controlled
-	// PATH via the shared contract: the returned value is the exact regular
-	// executable file the kernel will execute, resolved to its real absolute
-	// path, ready both to launch and to serve as the exact-file read grant.
-	exe, lerr := team.SandboxExecutable(launchArgs[0], env)
+	// Real lookup of the model CLI against the controlled PATH (#1015 tool
+	// selection: modelEnv's toolPath, never an endpoint Env PATH or ambient
+	// entries). The selected value is the launch argv[0] — its symlink path
+	// stays the CLI entry on every platform; only the macOS read grant is
+	// real-resolved (sandboxExecutableGrant) so the boundary authorizes the
+	// exact file the kernel executes.
+	exe, lerr := procenv.ExecutableLookup(launchArgs[0], toolPath)
 	if lerr != nil {
 		if m.session != nil && sessionCLI == m.session.cli {
 			// A configured CLI that cannot be resolved never starts: for a
@@ -855,9 +856,13 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	// dir argument), while everything else under the personal home is
 	// system-denied. A boundary error refuses the launch; it never degrades
 	// to an unprotected start, and recovery re-uses this same entry.
+	grantExe, gerr := sandboxExecutableGrant(exe)
+	if gerr != nil {
+		return fail("error", causef("model", m.secrets, gerr))
+	}
 	boxed, serr := sandboxModelArgv(launchArgs, dir, workDir,
 		modelSandboxWritable(dir, stateDir),
-		modelSandboxReadable(exe, stateCLI, stateDir))
+		modelSandboxReadable(grantExe, stateCLI, stateDir))
 	if serr != nil {
 		return fail("error", causef("model", m.secrets, serr))
 	}
@@ -1306,12 +1311,12 @@ var modelEnvFixture func(key string) bool
 // inside the call's own work directory. The selected CLI's private state
 // directory is the only identity material layered on afterwards, so an
 // unselected identity's state never enters the environment at all.
-func modelEnv(work string) (env []string, err error) {
+func modelEnv(work string) (env, toolPath []string, err error) {
 	entries, err := procenv.Prepare(filepath.Join(work, "home"), filepath.Join(work, "tmp"))
 	if err != nil {
-		return nil, fmt.Errorf("managed model environment: %w", err)
+		return nil, nil, fmt.Errorf("managed model environment: %w", err)
 	}
-	toolPath := procenv.ControlledPath(work, nil, filepath.SplitList(os.Getenv("PATH")))
+	toolPath = procenv.ControlledPath(work, nil, filepath.SplitList(os.Getenv("PATH")))
 	env = procenv.BaseEnv(os.Environ(), toolPath)
 	for _, key := range []string{"HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP",
 		"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"} {
@@ -1331,7 +1336,7 @@ func modelEnv(work string) (env []string, err error) {
 			}
 		}
 	}
-	return env, nil
+	return env, toolPath, nil
 }
 
 // limitedWriter keeps at most n bytes and silently drops the excess;

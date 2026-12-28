@@ -55,11 +55,13 @@ func TestModelSandboxGrantCollections1016(t *testing.T) {
 		t.Fatalf("unsupported CLI granted %v", got)
 	}
 
-	// A symlinked manifest file item grants exactly its resolved real file;
-	// a type mismatch (file item pointing at a directory) authorizes
+	// A symlinked manifest item grants exactly the trusted config-source
+	// entry (CODEX_HOME) — the state directory's own contents never decide a
+	// grant; a type mismatch (file item linked at a directory) authorizes
 	// nothing, and a directory item keeps only that single directory's
 	// original scope.
 	host := filepath.Join(dir, "host-codex")
+	t.Setenv("CODEX_HOME", host)
 	if err := os.MkdirAll(host, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -92,18 +94,27 @@ func TestModelSandboxGrantCollections1016(t *testing.T) {
 	if err := os.Symlink(skills, filepath.Join(state, "skills")); err != nil {
 		t.Fatal(err)
 	}
-	grants = modelSandboxReadable(exe, intakeNativeCodex, state)
-	if len(grants) != 3 || grants[0] != exe || grants[1] != auth || grants[2] != skills {
-		t.Fatalf("read grants = %v, want exe + resolved auth.json file + skills dir only", grants)
+	authReal, aerr := filepath.EvalSymlinks(auth)
+	if aerr != nil {
+		t.Fatal(aerr)
 	}
-	// A file manifest item whose target is a directory is never promoted.
+	skillsReal, serr := filepath.EvalSymlinks(skills)
+	if serr != nil {
+		t.Fatal(serr)
+	}
+	grants = modelSandboxReadable(exe, intakeNativeCodex, state)
+	if len(grants) != 3 || grants[0] != exe || grants[1] != authReal || grants[2] != skillsReal {
+		t.Fatalf("read grants = %v, want exe + trusted auth.json file + skills dir only", grants)
+	}
+	// A file manifest item whose link target is a directory is never
+	// promoted (the link no longer matches the trusted file entry).
 	if err := os.Remove(filepath.Join(state, "auth.json")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(skills, filepath.Join(state, "auth.json")); err != nil {
 		t.Fatal(err)
 	}
-	if got := cliStateLinkGrants(intakeNativeCodex, state); len(got) != 1 || got[0] != skills {
+	if got := cliStateLinkGrants(intakeNativeCodex, state); len(got) != 1 || got[0] != skillsReal {
 		t.Fatalf("file-item→directory mismatch granted %v, want only the skills dir", got)
 	}
 	// A broken symlink grants nothing.
@@ -116,6 +127,48 @@ func TestModelSandboxGrantCollections1016(t *testing.T) {
 	if got := cliStateLinkGrants(intakeNativeCodex, state); len(got) != 1 {
 		t.Fatalf("broken symlink produced grants %v", got)
 	}
+	// A link whose real target no longer equals the trusted source entry —
+	// a planted link from the writable state or a changed source — grants
+	// nothing, and never the planted target's scope.
+	outsider := filepath.Join(dir, "outside", "secret.json")
+	if err := os.MkdirAll(filepath.Dir(outsider), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outsider, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"auth.json", "skills"} {
+		if err := os.Remove(filepath.Join(state, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(outsider, filepath.Join(state, "auth.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsider, filepath.Join(state, "skills")); err != nil {
+		t.Fatal(err)
+	}
+	if got := cliStateLinkGrants(intakeNativeCodex, state); len(got) != 0 {
+		t.Fatalf("planted off-source links granted %v, want nothing (and never %q)", got, outsider)
+	}
+	// Restoring the exact expected links re-authorizes the trusted entries —
+	// the link is a presence/match filter, the controlled source decides.
+	if err := os.Remove(filepath.Join(state, "auth.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(state, "skills")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(authReal, filepath.Join(state, "auth.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(skillsReal, filepath.Join(state, "skills")); err != nil {
+		t.Fatal(err)
+	}
+	got := cliStateLinkGrants(intakeNativeCodex, state)
+	if len(got) != 2 || got[0] != authReal || got[1] != skillsReal {
+		t.Fatalf("restored links granted %v, want the trusted source entries", got)
+	}
 }
 
 // The hook sits on the normal launch path: when the platform boundary
@@ -127,6 +180,7 @@ func TestModelSandboxGrantCollections1016(t *testing.T) {
 // its host source back into the read boundary. Only genuinely linked
 // manifest entries (here Pi's models.json) produce host grants.
 func TestModelSandboxPrivateCopiesNotGranted1016(t *testing.T) {
+	piHost := t.TempDir()
 	state := filepath.Join(t.TempDir(), "cli-pi")
 	if err := os.MkdirAll(state, 0o700); err != nil {
 		t.Fatal(err)
@@ -136,44 +190,46 @@ func TestModelSandboxPrivateCopiesNotGranted1016(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	models := filepath.Join(t.TempDir(), "models.json")
+	models := filepath.Join(piHost, "models.json")
 	if err := os.WriteFile(models, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("PI_CODING_AGENT_DIR", piHost)
 	if err := os.Symlink(models, filepath.Join(state, "models.json")); err != nil {
 		t.Skip("symlinks unavailable: ", err)
 	}
-	if got := cliStateLinkGrants(intakeNativePi, state); len(got) != 1 || got[0] != models {
-		t.Fatalf("Pi private copies granted %v, want only the linked models.json %q", got, models)
+	modelsReal, merr := filepath.EvalSymlinks(models)
+	if merr != nil {
+		t.Fatal(merr)
+	}
+	if got := cliStateLinkGrants(intakeNativePi, state); len(got) != 1 || got[0] != modelsReal {
+		t.Fatalf("Pi private copies granted %v, want only the linked models.json %q", got, modelsReal)
 	}
 
 	claudeState := filepath.Join(t.TempDir(), "cli-claude")
 	if err := os.MkdirAll(claudeState, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	replaced := filepath.Join(t.TempDir(), "env-login-settings.json")
-	if err := os.WriteFile(replaced, []byte("{}"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(replaced, filepath.Join(claudeState, "settings.json")); err != nil {
-		t.Fatal(err)
-	}
-	// env-login replacement turns the link into a private copy:
-	if err := os.Remove(filepath.Join(claudeState, "settings.json")); err != nil {
-		t.Fatal(err)
-	}
+	// An env-login replacement is a plain private copy: it grants nothing
+	// even when the host source still exists.
 	if err := os.WriteFile(filepath.Join(claudeState, "settings.json"), []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	creds := filepath.Join(t.TempDir(), ".credentials.json")
+	claudeHost := t.TempDir()
+	creds := filepath.Join(claudeHost, ".credentials.json")
 	if err := os.WriteFile(creds, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("CLAUDE_CONFIG_DIR", claudeHost)
 	if err := os.Symlink(creds, filepath.Join(claudeState, ".credentials.json")); err != nil {
 		t.Fatal(err)
 	}
-	if got := cliStateLinkGrants(intakeNativeClaude, claudeState); len(got) != 1 || got[0] != creds {
-		t.Fatalf("env-login-replaced settings granted %v, want only .credentials.json %q", got, creds)
+	credsReal, cerr := filepath.EvalSymlinks(creds)
+	if cerr != nil {
+		t.Fatal(cerr)
+	}
+	if got := cliStateLinkGrants(intakeNativeClaude, claudeState); len(got) != 1 || got[0] != credsReal {
+		t.Fatalf("env-login-replaced settings granted %v, want only .credentials.json %q", got, credsReal)
 	}
 }
 

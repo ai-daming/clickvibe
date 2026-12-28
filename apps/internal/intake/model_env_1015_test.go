@@ -23,7 +23,7 @@ func TestModelEnvManagedAndScrubbed(t *testing.T) {
 	t.Setenv("HOME", "/users/personal")
 
 	work := t.TempDir()
-	env, err := modelEnv(work)
+	env, toolPath, err := modelEnv(work)
 	if err != nil {
 		t.Fatalf("modelEnv: %v", err)
 	}
@@ -56,15 +56,9 @@ func TestModelEnvManagedAndScrubbed(t *testing.T) {
 	if strings.Contains(joined, "SAFE_VARIABLE=kept") {
 		t.Fatalf("an unlisted host variable entered the model environment")
 	}
-	for _, kv := range env {
-		name, value, _ := strings.Cut(kv, "=")
-		if name != "PATH" {
-			continue
-		}
-		for _, dir := range filepath.SplitList(value) {
-			if !filepath.IsAbs(dir) {
-				t.Fatalf("controlled PATH carries a non-absolute entry: %s", dir)
-			}
+	for _, dir := range toolPath {
+		if !filepath.IsAbs(dir) {
+			t.Fatalf("controlled PATH carries a non-absolute entry: %s", dir)
 		}
 	}
 }
@@ -78,7 +72,7 @@ func TestModelEnvSelectedIdentityOnly(t *testing.T) {
 	t.Setenv("CODEX_HOME", "/ambient/codex")
 	t.Setenv("CLAUDE_CONFIG_DIR", "/ambient/claude")
 
-	env, err := modelEnv(t.TempDir())
+	env, _, err := modelEnv(t.TempDir())
 	if err != nil {
 		t.Fatalf("modelEnv: %v", err)
 	}
@@ -94,7 +88,7 @@ func TestModelEnvSelectedIdentityOnly(t *testing.T) {
 func TestModelEnvAmbientJVMOptionsNeverCarried(t *testing.T) {
 	t.Setenv("JAVA_TOOL_OPTIONS", `-Duser.home="/host/jvm" -javaagent:/evil.jar`)
 	t.Setenv("_JAVA_OPTIONS", `-Duser.home=/host/jvm-opts`)
-	env, err := modelEnv(t.TempDir())
+	env, _, err := modelEnv(t.TempDir())
 	if err != nil {
 		t.Fatalf("modelEnv: %v", err)
 	}

@@ -17,6 +17,17 @@ var sandboxModelArgv = func(argv []string, dir, workDir string, writable, readab
 	return argv, nil
 }
 
+// sandboxExecutableGrant converts the selected CLI entry (procenv
+// .ExecutableLookup over modelEnv's controlled toolPath) into the read
+// grant the filesystem boundary needs. The default is the selected path
+// itself: only darwin replaces it, real-resolving the entry through the
+// shared team contract so the exact-file literal matches the file the
+// kernel actually executes, while the launch argv keeps the symlinked CLI
+// entry path (#1016 F1).
+var sandboxExecutableGrant = func(exe string) (string, error) {
+	return exe, nil
+}
+
 // modelSandboxWritable collects the directories this model call already
 // writes in the current role: the per-call temp work directory (managed
 // HOME/TMPDIR, per-call CLI state, lock files) and the private CLI state
@@ -37,22 +48,19 @@ func modelSandboxWritable(dir, stateDir string) []string {
 }
 
 // modelSandboxReadable collects the explicit read grants of one model call:
-// the real resolved model executable (from team.SandboxExecutable) and the
-// actual effective symlink targets of the selected CLI's private state
-// directory (#1016). The state manifest (privateCLIStateNamesFor, the same
-// single source installPrivateCLIState installs from) classifies each entry
-// as file or directory: a symlinked file entry grants exactly its resolved
-// real file, a symlinked directory entry grants only that one directory in
-// its original scope. Absent entries grant nothing; entries that are plain
-// private copies inside stateDir — Pi's auth.json/settings.json and any
-// env-login-replaced settings.json — grant nothing (the copy is already
-// inside the writable state), a type mismatch between the manifest entry
-// and its target authorizes nothing, and no parent directory, the identity
-// source directory, HOME, PATH entries, or shebang interpreter trees are
-// ever derived from these grants. The same collection covers the per-call
-// ephemeral state and a durable conversation state: both read whatever is
-// actually linked in the state directory at launch time, so a first round
-// and a resumed round authorize the same effective targets.
+// the selected model executable (real-resolved on darwin via
+// sandboxExecutableGrant) and the trusted config-source entries behind the
+// selected CLI's private state directory (#1016, cliStateLinkGrants). The
+// grants come from the controlled source (privateCLISourceDir) filtered by
+// what the state directory actually links; the writable state itself never
+// decides a grant. Plain private copies (Pi auth.json/settings.json and
+// env-login-replaced settings.json), missing entries, broken links, and
+// links that no longer match the trusted source authorize nothing, and no
+// parent directory, the identity source directory, HOME, PATH entries, or
+// shebang interpreter trees are ever derived from these grants. The same
+// collection covers the per-call ephemeral state and a durable conversation
+// state, so a first round and a resumed round authorize the same trusted
+// entries.
 func modelSandboxReadable(exe, cli, stateDir string) []string {
 	var out []string
 	if exe != "" {
@@ -61,41 +69,56 @@ func modelSandboxReadable(exe, cli, stateDir string) []string {
 	return append(out, cliStateLinkGrants(cli, stateDir)...)
 }
 
-// cliStateLinkGrants resolves the effective host targets behind one private
-// CLI state directory. Only manifest entries that are actually symlinks
-// produce grants — a symlink points back at the host identity source, so
-// its resolved target is the real file the CLI must be able to read. A
-// missing or broken link, a private copy, or a target whose type does not
-// match the manifest entry grants nothing: nothing is guessed about a
-// target the CLI cannot effectively use anyway.
+// cliStateLinkGrants resolves the host read grants behind one private CLI
+// state directory from the TRUSTED config source (#1016 F1): the state
+// directory is writable by the CLI, so its own contents must never decide
+// a grant. The controlled source directory (privateCLISourceDir, the same
+// single source installPrivateCLIState installs from) and the same manifest
+// determine the grants: for each manifest entry that exists in the source
+// with the manifest's type, the grant is that source entry resolved to its
+// real path. The state directory entry is only a presence/match filter —
+// a missing entry, a plain private copy, a broken link, a link whose real
+// target no longer equals the trusted source entry (a planted link or a
+// changed source), or a manifest/source type mismatch grants nothing, and
+// a source that cannot be resolved grants nothing at all. No new scope is
+// ever derived from the writable state: not the link's own target beyond
+// the trusted entry, no parent directory, no HOME, PATH or interpreter
+// tree.
 func cliStateLinkGrants(cli, stateDir string) []string {
 	names, ok := privateCLIStateNamesFor(cli)
 	if !ok || stateDir == "" {
 		return nil
 	}
+	src, err := privateCLISourceDir(cli, names)
+	if err != nil {
+		return nil
+	}
+	srcReal, err := filepath.EvalSymlinks(src)
+	if err != nil {
+		return nil
+	}
 	var out []string
 	for _, entry := range names.files {
+		trusted := filepath.Join(srcReal, entry.name)
+		tfi, err := os.Stat(trusted)
+		if err != nil || entry.dir != tfi.IsDir() {
+			continue
+		}
+		grant, err := filepath.EvalSymlinks(trusted)
+		if err != nil || grant == string(filepath.Separator) {
+			continue
+		}
+		grant = filepath.Clean(grant)
 		p := filepath.Join(stateDir, entry.name)
 		fi, err := os.Lstat(p)
 		if err != nil || fi.Mode()&os.ModeSymlink == 0 {
 			continue
 		}
 		real, err := filepath.EvalSymlinks(p)
-		if err != nil {
+		if err != nil || filepath.Clean(real) != grant {
 			continue
 		}
-		real = filepath.Clean(real)
-		if real == string(filepath.Separator) {
-			continue
-		}
-		fi, err = os.Stat(real)
-		if err != nil {
-			continue
-		}
-		if entry.dir != fi.IsDir() {
-			continue
-		}
-		out = append(out, real)
+		out = append(out, grant)
 	}
 	return out
 }
