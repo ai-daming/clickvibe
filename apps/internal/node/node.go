@@ -272,7 +272,7 @@ func Serve(ctx context.Context, c Config, token, configPath string, once bool, r
 		} else if job.Claim != "" {
 			if once {
 				defer lock.Close()
-				e := execute(ctx, c, token, job, run, c.enterTeamScope(ctx))
+				e := execute(ctx, c, token, job, run, enterTeamScopeFn(c, ctx))
 				if e == nil {
 					// The one-shot run ended normally and released its
 					// spool lock: reclaim this claim at once, skipping
@@ -404,7 +404,7 @@ func Child(ctx context.Context, c Config, token string, stdin io.Reader, run Run
 	if e != nil || !os.SameFile(info, actual) {
 		return errors.New("team owner descriptor mismatch")
 	}
-	return execute(ctx, c, token, job, run, c.enterTeamScope(ctx))
+	return execute(ctx, c, token, job, run, enterTeamScopeFn(c, ctx))
 }
 
 // Execute runs an embedded job. Only the dedicated team and -once processes
