@@ -51,6 +51,10 @@ got=$(cat "$other_tmp/identity")
 [ "$MAVEN_OPTS" = "-Dmaven.repo.local=$EXPECTED_REPO" ] || { echo "MAVEN_OPTS=$MAVEN_OPTS"; exit 4; }
 # The managed HOME is task-specific, not the host home.
 [ "$HOME" != "$HOSTHOME" ] || exit 5
+# The JVM user.home pin is purely managed: it targets the managed HOME and
+# no ambient JVM option string reaches the child.
+[ "$JAVA_TOOL_OPTIONS" = "-Duser.home=$HOME" ] || { echo "JAVA_TOOL_OPTIONS=$JAVA_TOOL_OPTIONS"; exit 6; }
+[ -z "${_JAVA_OPTIONS:-}" ] || exit 8
 printf 'OK\n'
 `
 
@@ -145,6 +149,26 @@ printf 'OK\n'
 			} else if v != first {
 				t.Fatalf("%s differs between members: %q vs %q", k, first, v)
 			}
+		}
+	}
+	// A real JVM child, when a JDK is present on the host, proves the pin is
+	// actually consumed: without it the JVM derives user.home from the
+	// account database, never from HOME. Unavailable JDKs skip the probe;
+	// the composition itself is asserted by the shell children above.
+	java, jerr := exec.LookPath("java")
+	if jerr != nil {
+		t.Logf("no host JDK on PATH; JVM consumption not verified in this run")
+	} else {
+		home := filepath.Join(tt.dir, "home", ids[0])
+		cmd := exec.Command(java, "-XshowSettings:properties", "-version")
+		cmd.Env = append(append([]string{}, procBaseEnv()...), envs[ids[0]]...)
+		var out strings.Builder
+		cmd.Stdout, cmd.Stderr = &out, &out
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("probe java: %v\noutput: %s", err, out.String())
+		}
+		if want := " user.home = " + home + "\n"; !strings.Contains(out.String(), want) {
+			t.Fatalf("JVM user.home not pinned to %s\noutput: %s", home, out.String())
 		}
 	}
 	// The host home stayed untouched: the children never wrote into it.

@@ -27,7 +27,7 @@ var toolCacheKeys = []string{
 }
 
 func isAllowedMemberEnvKey(k string) bool {
-	if k == "TMPDIR" || k == "CV_ARTIFACT_DIR" || k == "GOCACHE" || k == "MAVEN_OPTS" {
+	if k == "TMPDIR" || k == "CV_ARTIFACT_DIR" || k == "GOCACHE" || k == "MAVEN_OPTS" || k == "JAVA_TOOL_OPTIONS" {
 		return true
 	}
 	// Managed identity home entries prepared by procenv.Prepare (#1015).
@@ -117,13 +117,18 @@ func TestMemberEnvPerMemberWritable(t *testing.T) {
 			}
 			// writableDirs skips fallback tool caches already inside TMPDIR;
 			// the managed identity home joins the task-private writable set.
+			// The JVM user.home pin targets the same managed home, so no
+			// extra writable directory is needed.
 			home := filepath.Join(tt.dir, "home", id)
+			if got := envValue(env, "JAVA_TOOL_OPTIONS"); got != "-Duser.home="+home {
+				t.Fatalf("%s: JAVA_TOOL_OPTIONS = %q, want managed user.home", id, got)
+			}
 			if w := writableDirs(env); !slices.Equal(w, []string{home, tmp, art, cache}) {
 				t.Fatalf("%s: writableDirs = %v, want only HOME/TMPDIR/ART/GOCACHE", id, w)
 			}
 			for _, kv := range env {
 				k, _, _ := strings.Cut(kv, "=")
-				if !isAllowedMemberEnvKey(k) || !slices.Contains(toolCacheKeys, k) && k != "TMPDIR" && k != "CV_ARTIFACT_DIR" && k != "GOCACHE" && k != "HOME" && k != "USERPROFILE" && k != "TEMP" && k != "TMP" && !strings.HasPrefix(k, "XDG_") {
+				if !isAllowedMemberEnvKey(k) || !slices.Contains(toolCacheKeys, k) && k != "TMPDIR" && k != "CV_ARTIFACT_DIR" && k != "GOCACHE" && k != "HOME" && k != "USERPROFILE" && k != "TEMP" && k != "TMP" && k != "JAVA_TOOL_OPTIONS" && !strings.HasPrefix(k, "XDG_") {
 					t.Fatalf("%s: unexpected env entry %q", id, kv)
 				}
 			}
@@ -434,5 +439,38 @@ func TestMemberEnvFailureDiagnosis(t *testing.T) {
 	}
 	if err := os.WriteFile(filepath.Join(envValue(env, "GOCACHE"), "probe"), nil, 0600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Ambient host JVM option strings are never adopted, carried over or
+// extended: the managed JAVA_TOOL_OPTIONS user.home pin is purely managed,
+// and ambient JAVA_TOOL_OPTIONS/_JAVA_OPTIONS never reach the composed
+// managed child environment (procBaseEnv allowlist), because either could
+// override or extend the managed -Duser.home with host configuration
+// (#1015).
+func TestMemberEnvAmbientJVMOptionsNeverCarried(t *testing.T) {
+	t.Setenv("GOCACHE", "")
+	for _, spec := range gocache.ToolCacheSpecs {
+		t.Setenv(spec.Env, "")
+	}
+	t.Setenv("MAVEN_OPTS", "")
+	t.Setenv("JAVA_TOOL_OPTIONS", "-Duser.home=/host/jvm -Xmx64m")
+	t.Setenv("_JAVA_OPTIONS", "-Duser.home=/host/jvm-opts")
+	cfgCache := filepath.Join(t.TempDir(), "go-build")
+	tt := &team{dir: t.TempDir(), cachePath: cfgCache}
+	defer tt.releaseCacheLease()
+	env, err := tt.memberEnv(&member{id: "lead"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(tt.dir, "home", "lead")
+	if got := envValue(env, "JAVA_TOOL_OPTIONS"); got != "-Duser.home="+home {
+		t.Fatalf("JAVA_TOOL_OPTIONS must be purely managed, got %q", got)
+	}
+	composed := append(procBaseEnv(), env...)
+	for _, kv := range composed {
+		if k, _, _ := strings.Cut(kv, "="); k == "_JAVA_OPTIONS" {
+			t.Fatalf("ambient _JAVA_OPTIONS reached the managed child: %q", kv)
+		}
 	}
 }
