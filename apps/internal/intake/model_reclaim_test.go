@@ -145,16 +145,16 @@ func TestUnlockedResidueRetries(t *testing.T) {
 // The model subprocess inherits the marker's flock through ExtraFiles, so
 // a parent crash cannot make a live run look abandoned.
 func TestModelChildInheritsLock(t *testing.T) {
-	root := withIsolatedTemp(t)
+	withIsolatedTemp(t)
 	script := writeScript(t, "fd.sh", `cat >/dev/null
-if [ -e /dev/fd/3 ]; then : > "$TMPDIR/fd3-inherited"; fi
+if [ -e /dev/fd/3 ]; then : > "$(dirname "$0")/fd3-inherited"; fi
 printf '{"question":"q"}'
 `)
 	m := &modelRunner{argv: []string{script}, timeout: 10 * time.Second}
 	if _, err := m.run(context.Background(), "p"); err != nil {
 		t.Fatalf("run: %v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(root, "fd3-inherited")); err != nil {
+	if _, err := os.Lstat(filepath.Dir(script) + "/fd3-inherited"); err != nil {
 		t.Fatalf("model subprocess must inherit the marker lock fd: %v", err)
 	}
 }

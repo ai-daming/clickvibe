@@ -81,18 +81,20 @@ func privateCLIStateNamesFor(cli string) (privateCLIStateNames, bool) {
 }
 
 // privateCLISourceDir resolves the host-side config source directory the
-// same way for per-call and durable provisioning.
-func privateCLISourceDir(names privateCLIStateNames) (string, error) {
+// same way for per-call and durable provisioning. A failure names the CLI
+// identity whose configuration could not be resolved, so a configuration
+// error identifies its source instead of a bare path error.
+func privateCLISourceDir(cli string, names privateCLIStateNames) (string, error) {
 	src := os.Getenv(names.envKey)
 	if src == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("CLI %s 配置来源不可解析（%s 未配置且无法确定用户主目录）: %w", cli, names.envKey, err)
 		}
 		src = filepath.Join(home, names.defaultDir)
 	}
 	if !filepath.IsAbs(src) {
-		return "", fmt.Errorf("%s must be absolute", names.envKey)
+		return "", fmt.Errorf("CLI %s 配置来源不可用: %s 必须是绝对路径，当前为 %q", cli, names.envKey, src)
 	}
 	return src, nil
 }
@@ -174,7 +176,7 @@ func intakePrivateCLI(parent string, argv []string) (key, state string, err erro
 	if !ok {
 		return "", "", nil
 	}
-	src, err := privateCLISourceDir(names)
+	src, err := privateCLISourceDir(cli, names)
 	if err != nil {
 		return "", "", err
 	}
@@ -203,7 +205,7 @@ func provisionNativeStateDir(cli, stateDir, stageParent string) error {
 	if !ok {
 		return fmt.Errorf("CLI %q 不支持显式会话恢复，不能作为 Intake 会话使用", cli)
 	}
-	src, err := privateCLISourceDir(names)
+	src, err := privateCLISourceDir(cli, names)
 	if err != nil {
 		return err
 	}
