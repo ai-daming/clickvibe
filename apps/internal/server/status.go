@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -33,6 +34,13 @@ const runnerRetention = 24 * time.Hour
 // context for every project's scan keeps a stuck git read from stalling a
 // console read indefinitely; the affected project degrades to queue_error.
 const statusScanTimeout = 5 * time.Second
+
+// statusProjectTasksTimeout bounds the opt-in project_tasks overview
+// (/api/status?project_tasks=1), which performs remote host reads across
+// projects in addition to local lane scans. It stays below the console's
+// 30s request timeout so a slow host degrades per-project instead of
+// aborting the whole status snapshot.
+const statusProjectTasksTimeout = 20 * time.Second
 
 // Heartbeat fields are echoed verbatim by the overview, so they accept only
 // the shapes the real Runner produces: the id is the 16 lowercase hex
@@ -461,15 +469,35 @@ type prefetchAvailable struct {
 	err     error
 }
 
-func (s *Server) prefetchAvailability(ctx context.Context) map[string]prefetchAvailable {
-	out := make(map[string]prefetchAvailable, len(s.projects))
-	for _, name := range s.Projects() {
-		issues, err := s.hosts[name].List(ctx)
-		var records map[string]decision
-		if err == nil {
-			records, err = scanDecisions(ctx, s.projects[name], "list issues")
-		}
-		out[name] = prefetchAvailable{issues: issues, records: records, err: err}
+func (s *Server) prefetchAvailability(ctx context.Context, now time.Time) map[string]prefetchAvailable {
+	names := s.Projects()
+	results := make([]prefetchAvailable, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
+		wg.Add(1)
+		go func(i int, name string) {
+			defer wg.Done()
+			records, err := scanDecisions(ctx, s.projects[name], "list issues")
+			if err != nil {
+				results[i] = prefetchAvailable{err: err}
+				return
+			}
+			at := s.pl(name).enrolledAt()
+			var issues []p.Issue
+			for page, perr := range claimPages(ctx, s.hosts[name], at, records, now) {
+				if perr != nil {
+					results[i] = prefetchAvailable{err: perr}
+					return
+				}
+				issues = append(issues, page...)
+			}
+			results[i] = prefetchAvailable{issues: issues, records: records}
+		}(i, name)
+	}
+	wg.Wait()
+	out := make(map[string]prefetchAvailable, len(names))
+	for i, name := range names {
+		out[name] = results[i]
 	}
 	return out
 }
@@ -574,7 +602,7 @@ func (s *Server) statusSnapshot(ctx context.Context, desk http.Handler, projectT
 	// reads; plain /api/status keeps its old shape and read volume.
 	var prefetched map[string]prefetchAvailable
 	if projectTasks {
-		prefetched = s.prefetchAvailability(ctx)
+		prefetched = s.prefetchAvailability(ctx, now)
 	}
 	// One authoritative in-memory issue identity snapshot, taken after the
 	// slow project/host reads: the Team list, the running counts and the
@@ -599,12 +627,16 @@ func (s *Server) statusSnapshot(ctx context.Context, desk http.Handler, projectT
 // observations as current, and the shared scan timeout keeps a stuck Git
 // read from holding the request open.
 func (s *Server) serveStatus(w http.ResponseWriter, r *http.Request, desk http.Handler) {
-	ctx, cancel := context.WithTimeout(r.Context(), statusScanTimeout)
-	defer cancel()
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Type", "application/json")
 	// Issue #982: only an explicit opt-in adds project_tasks; plain
 	// /api/status callers keep the old envelope byte-for-byte.
 	projectTasks := r.URL.Query().Get("project_tasks") == "1"
+	timeout := statusScanTimeout
+	if projectTasks {
+		timeout = statusProjectTasksTimeout
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(s.statusSnapshot(ctx, desk, projectTasks))
 }
