@@ -20,6 +20,7 @@ const (
 	memberHandoffLimit   = 4096
 	memberHandoffTimeout = 30 * time.Second
 	memberHandoffPrompt  = `This is a read-only session rotation handoff. From your working memory, leave a concise pointer note for the next session with file:line references, key artifact paths, one-line verified conclusions, unfinished items, and known pitfalls. Omit code and log dumps, secrets, and facts you did not verify. Call cv_handoff with the note (up to 4 KiB), or return the note as your final text if the tool is unavailable. Do not continue the assignment, edit files, or commit.`
+	leadHandoffPrompt    = `This is a read-only session rotation handoff for the Lead. From your working memory, leave a concise coordination pointer note for the next Lead session: delegation plan and reasoning, checked artifact paths or file:line references, remaining open items, and known pitfalls. Record coordination and reasoning pointers only — never replace or restate system ledgers, approval bindings, or formal review state. Omit code and log dumps, secrets, and facts you did not verify. Call cv_handoff with the note (up to 4 KiB), or return the note as your final text if the tool is unavailable. Do not assign work, integrate, review, edit files, or commit.`
 )
 
 // A pending bootstrap survives failed first turns. An empty path means the
@@ -238,7 +239,11 @@ func (s *toolSession) runMemberHandoff(g *memberSession, argv []string, timeout 
 		ctx: ctx, team: s.team, me: s.me, prog: newProgressTracker(), reply: true,
 		readOnlyDir: true, native: g, handoff: &memberHandoffCapture{}, attempt: s.attempt,
 	}
-	_, stdout, err := h.run(readOnlyBoardArgv(argv), g.cwd, memberHandoffPrompt, launchSwitch{})
+	prompt := memberHandoffPrompt
+	if s.me.role == "lead" {
+		prompt = leadHandoffPrompt
+	}
+	_, stdout, err := h.run(readOnlyBoardArgv(argv), g.cwd, prompt, launchSwitch{})
 	timedOut := ctx.Err() == context.DeadlineExceeded
 	outcome, cause := classifyLaunchOutcome(err, timedOut, "", false, s.ctx.Err() != nil)
 	if cause != "" {
