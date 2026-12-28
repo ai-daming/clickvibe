@@ -39,6 +39,11 @@ func sandboxArgvReadOnly(argv []string, dir string, writable []string, readOnlyD
 	return append(out, argv...), nil
 }
 
+// validateSandboxWriteRoots: bubblewrap re-binds each writable path over the
+// read-only root, and the platform contract keeps ancestor grants allowed,
+// so no extra layout constraint applies beyond the shared validation.
+func validateSandboxWriteRoots(sandboxLayout) error { return nil }
+
 func expectedSandboxPath(clean string) (string, error) {
 	return filepath.Clean(clean), nil
 }

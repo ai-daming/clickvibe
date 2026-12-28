@@ -11,12 +11,62 @@ import (
 
 var fsboxToolPath = "/usr/bin/sandbox-exec"
 
-// sandboxArgv wraps argv in a macOS sandbox profile that allows normal
-// engineering activity but denies all file writes except the working
-// directory, the extra writable directories and the basic device nodes, and
-// denies every read under the operator's personal home directory. Paths the
-// identity legitimately needs inside that home must arrive as explicit read
-// grants; no per-tool authorization exists here (#1016).
+// sandboxSystemReads is the minimal set of macOS system resources every
+// sandboxed process needs to start and run. Directories are granted as
+// recursive subpaths, standalone files as exact literals. The set covers the
+// dynamic linker and system libraries, frameworks, share data, the synthetic
+// /bin and /sbin trees with their /private targets, the individual BSD config
+// files and shell startup files the CLI tools read, their resolution targets
+// (/etc/resolv.conf and /etc/localtime are symlinks into /private/var/run and
+// /var/db/timezone), the timezone database, and the device files the runtime
+// needs: null, zero, tty, urandom and the /dev/fd stdio tree. Nothing here
+// reaches operator or application data: it deliberately excludes broad
+// /System, /Users, /private, /Library, /usr/local, /opt, /Volumes, whole-
+// directory /dev and /private/etc grants, and the later personal-home deny
+// re-closes any overlap such as /System/Volumes/Data/Users (#1016).
+type sandboxSystemRead struct {
+	path string
+	file bool
+}
+
+var sandboxSystemReads = []sandboxSystemRead{
+	{"/usr/lib", false},
+	{"/usr/share", false},
+	{"/System/Library", false},
+	{"/bin", false},
+	{"/sbin", false},
+	{"/private/bin", false},
+	{"/private/sbin", false},
+	{"/private/etc/paths.d", false},
+	{"/var/db/timezone", false},
+	{"/dev/fd", false},
+	{"/private/etc/hosts", true},
+	{"/private/etc/resolv.conf", true},
+	{"/private/etc/localtime", true},
+	{"/private/etc/services", true},
+	{"/private/etc/protocols", true},
+	{"/private/etc/networks", true},
+	{"/private/etc/gitconfig", true},
+	{"/private/etc/paths", true},
+	{"/private/etc/profile", true},
+	{"/private/etc/bashrc", true},
+	{"/private/etc/zshenv", true},
+	{"/private/etc/zprofile", true},
+	{"/private/etc/zshrc", true},
+	{"/private/var/run/resolv.conf", true},
+	{"/dev/null", true},
+	{"/dev/zero", true},
+	{"/dev/tty", true},
+	{"/dev/urandom", true},
+}
+
+// sandboxArgv wraps argv in a macOS sandbox profile that denies all file
+// reads except the platform runtime resources, the working directory, the
+// extra writable directories and explicit read grants, regardless of where
+// the host HOME points. It also denies all file writes except the working
+// directory, the extra writable directories and the basic device nodes.
+// Paths the identity legitimately needs elsewhere must arrive as explicit
+// read grants; no per-tool authorization exists here (#1016).
 func sandboxArgv(argv []string, dir string, writable []string) ([]string, error) {
 	return sandboxArgvRead(argv, dir, writable, nil, false)
 }
@@ -32,6 +82,13 @@ func SandboxArgvRead(argv []string, dir string, writable, readable []string) ([]
 	return sandboxArgvRead(argv, dir, writable, readable, false)
 }
 
+// SandboxArgvReadOnly is the read-only work-dir form of SandboxArgvRead: dir
+// stays readable but receives no write grant. An error means the boundary
+// could not be established and the command must not run.
+func SandboxArgvReadOnly(argv []string, dir string, writable, readable []string) ([]string, error) {
+	return sandboxArgvRead(argv, dir, writable, readable, true)
+}
+
 func sandboxArgvRead(argv []string, dir string, writable, readable []string, readOnlyDir bool) ([]string, error) {
 	paths, err := sandboxPathsReadGrant(argv, dir, writable, readable, readOnlyDir)
 	if err != nil {
@@ -41,7 +98,7 @@ func sandboxArgvRead(argv []string, dir string, writable, readable []string, rea
 		return nil, err
 	}
 	ph, _ := personalHomePath()
-	params, profile := sandboxProfileHomeParams(ph, paths.dir, paths.writable, paths.readable)
+	params, profile := sandboxProfileHomeParams(ph, paths.dir, paths.writable, paths.readable, paths.readFiles)
 	out := []string{fsboxToolPath}
 	for _, kv := range params {
 		out = append(out, "-D", kv)
@@ -50,20 +107,31 @@ func sandboxArgvRead(argv []string, dir string, writable, readable []string, rea
 	return append(out, argv...), nil
 }
 
-// sandboxProfileParams is pure: it pairs the sandbox parameters with the
-// profile that consumes them. The profile denies reads of the personal home
-// (param PH) and then re-allows reads of the work directory (D0), every
-// writable directory (Wi) and every explicit read grant (Ri), so a grant or
-// work dir inside the home still works. Later SBPL rules override earlier
-// ones. Writes stay limited to the writable subpaths and the device nodes.
-func sandboxProfileParams(dir string, writable, readable []string) ([]string, string) {
-	home, _ := personalHomePath()
-	return sandboxProfileHomeParams(home, dir, writable, readable)
+// validateSandboxWriteRoots rejects a write grant that contains the working
+// directory: the SBPL write rule is a recursive subpath, so an ancestor
+// write grant would make the entire worktree (and everything else under it)
+// writable, defeating the boundary. The work dir itself is the only write
+// root allowed to contain it.
+func validateSandboxWriteRoots(l sandboxLayout) error {
+	for _, w := range l.writable {
+		if w != l.dir && containsPath(w, l.dir) {
+			return fmt.Errorf("sandbox writable: %q is an ancestor of work dir %q and would grant writes to the whole subtree", w, l.dir)
+		}
+	}
+	return nil
 }
 
 // sandboxProfileHomeParams is pure and injectable for tests: home may be
 // empty, in which case the profile imposes no home-specific read deny.
-func sandboxProfileHomeParams(home string, dir string, writable, readable []string) ([]string, string) {
+//
+// The profile denies every file read by default, then re-allows the platform
+// runtime resources, then denies reads of the personal home (param PH, which
+// re-closes system-path overlap such as /System/Volumes/Data/Users), then
+// re-allows reads of the work directory (D0), every writable directory (Wi)
+// and every explicit read grant (Ri), so a grant or work dir inside the home
+// still works. Later SBPL rules override earlier ones. Writes stay limited
+// to the writable subpaths and the device nodes.
+func sandboxProfileHomeParams(home string, dir string, writable, readable, readFiles []string) ([]string, string) {
 	var params []string
 	hasHome := home != ""
 	if hasHome {
@@ -76,9 +144,20 @@ func sandboxProfileHomeParams(home string, dir string, writable, readable []stri
 	for i, d := range readable {
 		params = append(params, fmt.Sprintf("R%d=%s", i, d))
 	}
+	for i, f := range readFiles {
+		params = append(params, fmt.Sprintf("F%d=%s", i, f))
+	}
 
 	var b strings.Builder
-	b.WriteString(`(version 1) (allow default)`)
+	b.WriteString(`(version 1) (allow default) (deny file-read*) (allow file-read*`)
+	for _, s := range sandboxSystemReads {
+		if s.file {
+			fmt.Fprintf(&b, ` (literal %q)`, s.path)
+		} else {
+			fmt.Fprintf(&b, ` (subpath %q)`, s.path)
+		}
+	}
+	b.WriteString(`)`)
 	if hasHome {
 		b.WriteString(` (deny file-read* (subpath (param "PH")))`)
 	}
@@ -88,6 +167,9 @@ func sandboxProfileHomeParams(home string, dir string, writable, readable []stri
 	}
 	for i := range readable {
 		fmt.Fprintf(&b, ` (subpath (param "R%d"))`, i)
+	}
+	for i := range readFiles {
+		fmt.Fprintf(&b, ` (literal (param "F%d"))`, i)
 	}
 	b.WriteString(`) (deny file-write*) (allow file-write*`)
 	for i := range writable {

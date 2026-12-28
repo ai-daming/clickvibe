@@ -7,7 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -180,20 +182,33 @@ func TestFSBoxReadGrantValidation(t *testing.T) {
 	if err := os.Symlink(dir, symlink); err != nil {
 		t.Fatal(err)
 	}
+	symlinkFile := filepath.Join(base, "filelink")
+	if err := os.Symlink(file, symlinkFile); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(base, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	writable := []string{mustMkdir(t, filepath.Join(base, "out"))}
 
-	if _, err := sandboxPathsReadGrant([]string{"/usr/bin/true"}, dir, writable, []string{"relative", file, "/", symlink, cache}, false); err == nil {
+	if _, err := sandboxPathsReadGrant([]string{"/usr/bin/true"}, dir, writable, []string{"relative", "/", symlink, symlinkFile, fifo, filepath.Join(base, "missing")}, false); err == nil {
 		t.Fatalf("sandboxPathsReadGrant accepted invalid read grants")
 	} else if !strings.Contains(err.Error(), "sandbox readable") {
 		t.Fatalf("error %v does not name the read-grant entry", err)
 	}
 
-	layout, err := sandboxPathsReadGrant([]string{"/usr/bin/true"}, dir, writable, []string{cache, cache, dir, writable[0]}, false)
+	// Exact files are accepted as read grants and stay distinct from
+	// directory grants; duplicates and paths already writable are dropped.
+	layout, err := sandboxPathsReadGrant([]string{"/usr/bin/true"}, dir, writable, []string{cache, file, file, cache, dir, writable[0]}, false)
 	if err != nil {
 		t.Fatalf("sandboxPathsReadGrant: %v", err)
 	}
 	if len(layout.readable) != 1 || layout.readable[0] != cache {
 		t.Fatalf("readable = %v, want only %q", layout.readable, cache)
+	}
+	if len(layout.readFiles) != 1 || layout.readFiles[0] != file {
+		t.Fatalf("readFiles = %v, want only %q", layout.readFiles, file)
 	}
 	if len(layout.writable) != 2 || layout.writable[0] != dir || layout.writable[1] != writable[0] {
 		t.Fatalf("writable = %v, want [%q %q]", layout.writable, dir, writable[0])
@@ -211,10 +226,15 @@ func TestFSBoxWritesOnlyAuthorizedDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Read-only control: files outside the granted directories stay readable.
+	// Read-only control: on Linux, where the sandbox keeps a read-only view
+	// of the whole filesystem, files outside the granted directories stay
+	// readable. On macOS reads outside the granted paths are denied by
+	// default, so this expectation is Linux-only (#1016).
 	out, errOut, err := runFSBox(t, work, []string{extra}, shRead(outsideFile), "")
-	if err != nil || out != "original" {
-		t.Fatalf("read outside: out=%q stderr=%q err=%v", out, errOut, err)
+	if runtime.GOOS == "linux" {
+		if err != nil || out != "original" {
+			t.Fatalf("read outside: out=%q stderr=%q err=%v", out, errOut, err)
+		}
 	}
 
 	// The working directory and the extra directory are writable.

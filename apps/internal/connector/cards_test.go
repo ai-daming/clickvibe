@@ -29,11 +29,14 @@ type cardFake struct {
 	failStatus  int // HTTP status used when fail is set (0 means 500)
 	patchFail   bool
 	patchStatus int // HTTP status used when patchFail is set (0 means 503, i.e. outcome unknown)
-	sent        int // delivered message counter for platform-assigned ids
-	patches     chan cardPost
-	replyRoots  chan string
-	cards       chan cardPost
-	replies     chan string
+	// patchFailIDs fails PATCHes to exactly these message ids, so a fixture
+	// can break one card's delivery while another card's writes succeed.
+	patchFailIDs map[string]bool
+	sent         int // delivered message counter for platform-assigned ids
+	patches      chan cardPost
+	replyRoots   chan string
+	cards        chan cardPost
+	replies      chan string
 	// patchGate, when set, holds every PATCH response open until the gate is
 	// closed (the handler also bails out if the request context dies), so a
 	// test can deliver traffic while a patch is provably still in flight.
@@ -103,6 +106,9 @@ func (f *cardFake) server(t *testing.T) *httptest.Server {
 		w.Header().Set("Content-Type", "application/json")
 		f.mu.Lock()
 		gate, patchFail := f.patchGate, f.patchFail
+		if idFail := f.patchFailIDs[r.PathValue("id")]; idFail {
+			patchFail = true
+		}
 		f.mu.Unlock()
 		if gate != nil {
 			select {
@@ -157,6 +163,20 @@ func checkReadOnlyCard(t *testing.T, raw string) {
 }
 
 func (f *cardFake) setFail(v bool) { f.mu.Lock(); f.fail = v; f.mu.Unlock() }
+
+// setPatchFailID fails every PATCH to exactly this message id while set.
+func (f *cardFake) setPatchFailID(id string, fail bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if fail {
+		if f.patchFailIDs == nil {
+			f.patchFailIDs = map[string]bool{}
+		}
+		f.patchFailIDs[id] = true
+		return
+	}
+	delete(f.patchFailIDs, id)
+}
 
 // holdPatches blocks all PATCH responses until releasePatches.
 func (f *cardFake) holdPatches() {

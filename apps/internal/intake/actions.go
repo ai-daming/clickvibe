@@ -34,6 +34,12 @@ type chatActions struct {
 	// finished flips once the model run has ended; later tool calls are
 	// refused inside the lock instead of mutating the finished round.
 	finished bool
+	// scopedWriteRefused records that the model attempted a scope-barred
+	// single write (for example cv_use_draft under a pending agreed scope)
+	// and was refused at the actions layer. The round changed nothing about
+	// the scope: the typed disposition is kept without another verifier
+	// round trip.
+	scopedWriteRefused bool
 	// authorized marks an explicit "开始开发" button click on this round;
 	// the click replaces the natural-language authorization re-check.
 	authorized bool
@@ -108,6 +114,7 @@ func (a *chatActions) tools(h modeltools.Handler) modeltools.Handler {
 			return modeltools.Reply("", errors.New("本轮已结束，不能提交新请求"))
 		}
 		if a.pendingScope != nil {
+			a.scopedWriteRefused = true
 			return modeltools.Reply("", errors.New("已商定的整组范围仍在等待完整处理：不能只对旧草稿建单或沿用单项"))
 		}
 		if a.pending == nil || dec.Decode(&q) != nil {
