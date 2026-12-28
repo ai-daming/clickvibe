@@ -291,6 +291,7 @@ type team struct {
 	evdSeq         map[string]int    // per-kind per-member evidence record sequences (#642, tools.go); guarded by mu
 	execObsMu      sync.Mutex        // guards the bounded recent execution facts (#824)
 	execObs        []ExecObservation // recent execution facts, oldest first, kept for reviewer handoff (#824)
+	checkObs       []ExecObservation // current review's project test evidence, retained across unrelated commands
 	pvEvidenceMu   sync.Mutex
 	pvEvidence     []platformVerifyRecord // recent cv_platform_verify outcomes, oldest first, kept for reviewer handoff (#828)
 	logErr         error

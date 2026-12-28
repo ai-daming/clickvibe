@@ -115,10 +115,24 @@ func (t *team) recordExecObservation(obs ExecObservation) {
 	obs.Cause = oneLine(obs.Cause)
 	t.execObsMu.Lock()
 	defer t.execObsMu.Unlock()
+	if obs.Member == "@checks" && obs.Entry == "review" {
+		if obs.CheckIndex == 0 {
+			t.checkObs = nil
+		}
+		if obs.TestEvidence != nil {
+			t.checkObs = append(t.checkObs, obs)
+		}
+	}
 	t.execObs = append(t.execObs, obs)
 	if n := len(t.execObs) - execObservationKeep; n > 0 {
 		t.execObs = t.execObs[n:]
 	}
+}
+
+func (t *team) projectCheckObservations() []ExecObservation {
+	t.execObsMu.Lock()
+	defer t.execObsMu.Unlock()
+	return append([]ExecObservation(nil), t.checkObs...)
 }
 
 // execObservations returns a copy of the bounded recent execution facts,

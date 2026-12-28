@@ -17,6 +17,7 @@ package team
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -25,6 +26,81 @@ import (
 // and in the archived evidence; the handoff names the limit rather than
 // silently implying full coverage.
 const execHandoffKeep = 8
+
+// projectTestHandoffNotes uses the latest formal project-check observation
+// for each check on this exact candidate and target baseline. It keeps the
+// selected and executed scopes visible to the existing independent review.
+func projectTestHandoffNotes(obs []ExecObservation, candidate, baseline string) string {
+	if candidate == "" || baseline == "" {
+		return ""
+	}
+	current := map[int]ExecObservation{}
+	for _, o := range obs {
+		if o.Member == "@checks" && o.Entry == "review" && o.Commit == candidate && o.Baseline == baseline {
+			current[o.CheckIndex] = o
+		}
+	}
+	var indexes []int
+	for i, o := range current {
+		if o.TestEvidence != nil && o.Dirty != nil && !*o.Dirty {
+			indexes = append(indexes, i)
+		}
+	}
+	if len(indexes) == 0 {
+		return ""
+	}
+	slices.Sort(indexes)
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n\nProject test evidence from the local Runner (candidate %s, target baseline %s):", oneLine(candidate), oneLine(baseline))
+	b.WriteString("\nCompare what was selected and what ran with the Issue, the change, and affected callers. A matched plan can still omit a needed scenario. Reuse sufficient evidence, verify the missing scenario when feasible, and use cv_wait to record a gap if acceptance still needs evidence the current or authorized environment can supply.")
+	const maxHandoffBytes = 2 * textBound
+	const remainder = "\nAdditional items are in the archived project-check reports; this excerpt does not establish their coverage."
+	for _, index := range indexes {
+		o := current[index]
+		e := o.TestEvidence
+		fmt.Fprintf(&b, "\n- Project check %d, run #%d", index, o.Seq)
+		if e.Plan == nil {
+			b.WriteString("\n  selection plan unavailable")
+		} else {
+			fmt.Fprintf(&b, "\n  selected %d items: %q", len(e.Plan.Items), oneLine(e.Plan.Reason))
+			for _, scope := range e.Plan.Unknown {
+				fmt.Fprintf(&b, "\n  unknown scope: %q", oneLine(scope))
+				if b.Len() > maxHandoffBytes {
+					return headCut(b.String(), maxHandoffBytes) + remainder
+				}
+			}
+		}
+		for _, gap := range e.Gaps {
+			fmt.Fprintf(&b, "\n  evidence gap: %q", oneLine(gap))
+			if b.Len() > maxHandoffBytes {
+				return headCut(b.String(), maxHandoffBytes) + remainder
+			}
+		}
+		if e.Plan != nil {
+			for _, p := range e.Plan.Items {
+				fmt.Fprintf(&b, "\n  planned %q: %q", oneLine(p.ID), oneLine(p.Reason))
+				if b.Len() > maxHandoffBytes {
+					return headCut(b.String(), maxHandoffBytes) + remainder
+				}
+			}
+		}
+		if e.Results == nil {
+			b.WriteString("\n  per-test results unavailable")
+		} else {
+			fmt.Fprintf(&b, "\n  reported %d items", len(e.Results.Items))
+			for _, r := range e.Results.Items {
+				fmt.Fprintf(&b, "\n  reported %q: %s (source %q)", oneLine(r.ID), oneLine(r.Status), oneLine(r.Source))
+				if b.Len() > maxHandoffBytes {
+					return headCut(b.String(), maxHandoffBytes) + remainder
+				}
+			}
+		}
+		if b.Len() > maxHandoffBytes {
+			return headCut(b.String(), maxHandoffBytes) + remainder
+		}
+	}
+	return b.String()
+}
 
 // execHandoffNotes renders the bounded execution-facts section for a
 // reviewer brief. An empty window renders no section at all: the brief
