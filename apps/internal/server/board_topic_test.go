@@ -577,6 +577,7 @@ func TestBoardTopicHTTPAuthContractAndRollback(t *testing.T) {
 	j := claimFor(t, e, "demo")
 	agentPost := boardPost(t, e, j.Claim, "api", "worker", "agent1", "agent permanent pin")
 
+	e.s.EnableConsoleLogin()
 	desk, err := connector.New(e.s, connector.Config{DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
