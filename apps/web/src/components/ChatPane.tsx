@@ -497,6 +497,17 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             })}
           />
         )}
+        {conv.delivery_summaries && conv.delivery_summaries.length > 0 && (
+          <div className="space-y-2" data-testid="delivery-summaries">
+            {conv.delivery_summaries.map((summary) => (
+              <section key={summary.group_id}
+                className="space-y-1 rounded-xl bg-surfaceRaised px-3 py-2 text-sm ring-1 ring-line"
+                data-testid="delivery-summary" data-group-id={summary.group_id} data-version={summary.version}>
+                <p className="whitespace-pre-wrap break-words">{summary.text}</p>
+              </section>
+            ))}
+          </div>
+        )}
         {conv.start_groups && conv.start_groups.length > 0 && (
           <div className="space-y-2" data-testid="start-groups">
             {conv.start_groups.map((group) => (

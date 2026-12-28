@@ -191,6 +191,11 @@ func newFeishuHub(eng *Engine, cfg FeishuConfig) *feishuHub {
 	}); ok {
 		p.OnProgress(h.onProgress)
 	}
+	// #958: the Feishu hub is the delivery-summary consumer for every
+	// original topic its settlement engine settles. (Temporary seam until
+	// contract-958's Engine.AddDeliveryNotifier is integrated — see
+	// delivery_notify_958.go.)
+	eng.addDeliverySink958(h)
 	h.recoverAuditAttempts()
 	if cfg.socketChat == "" {
 		h.restore()

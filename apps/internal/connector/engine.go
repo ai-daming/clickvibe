@@ -110,6 +110,12 @@ type ConvView struct {
 	// recent 8), so adapters render per-start progress without overwriting.
 	ActiveScope *ActiveScope `json:"active_scope,omitempty"`
 	StartGroups []StartGroup `json:"start_groups,omitempty"`
+	// DeliverySummaries (#958) carries each settled start group's rendered
+	// delivery summary for the Web requirement dialog, keyed by the exact
+	// group identity and facts version. Server-rendered deterministic text:
+	// the client only displays it and never recomputes a count or a
+	// deployment fact. Absent when no group has a delivered summary.
+	DeliverySummaries []RenderedDelivery `json:"delivery_summaries,omitempty"`
 	// Round is the last intake round's live action stream, including its
 	// terminal state; nil when no round ran in this process. Runtime-only:
 	// a restart mid-round leaves nothing running, so no channel can stay
@@ -142,6 +148,13 @@ type Engine struct {
 	logf     func(string, ...any) // per-engine log sink; the global logger stays untouched for parallel tests
 	mu       sync.Mutex
 	directMu sync.Mutex // serialize direct submissions without locking channel state
+
+	// webDeliveryRegistered guards the one-time Web delivery-summary
+	// consumer registration (#958).
+	webDeliveryRegistered bool
+	// deliverySinks958 holds channel consumers until contract-958's
+	// authoritative notifier registry lands (see delivery_notify_958.go).
+	deliverySinks958 deliverySink
 
 	// freshMats 是本轮 registerMaterialsLocked 新登记的附件 ID：写盘冲突
 	// 时据此撤销本轮失败登记，绝不触碰更早的有效材料引用。仅在 e.mu 内使用。
@@ -198,6 +211,10 @@ func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
 	if archiveEnabled {
 		e.reconcileArchiveLocked()
 	}
+	// #958: the Web requirement dialog is a delivery-summary consumer from
+	// the start, exactly like the Feishu hub registers itself in
+	// newFeishuHub (eng.AddDeliveryNotifier).
+	e.registerWebDelivery()
 	e.recoverAuditOnStartup()
 	return e, nil
 }
@@ -712,6 +729,10 @@ func convView(e *Engine, c *conversation) *ConvView {
 	if n := len(c.StartGroups); n > 0 {
 		v.StartGroups = append([]StartGroup(nil), c.StartGroups[max(0, n-8):]...)
 	}
+	// #958: the Web dialog reads the settled start groups' rendered
+	// delivery summaries straight off the conversation view (existing
+	// refresh), never a new page or a second endpoint.
+	v.DeliverySummaries = e.DeliverySummariesForView(c)
 	return v
 }
 
