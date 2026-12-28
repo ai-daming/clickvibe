@@ -170,29 +170,32 @@ func (e *Engine) markSharedTopicRebuild(convID, reason string) error {
 // flag under it would let a restart resume undisclosed content. The check
 // is in-memory by design: a restart ends every in-flight round, and the
 // durable flag is exactly what the reopened engine then obeys.
+//
+// Quiescence check and deletion share ONE e.mu critical section: a
+// same-topic round always sets busy under the lock before it persists its
+// own mark, so a round seen as not busy here either has not marked yet
+// (and re-persists its mark after this clear completes) or is seen busy
+// and blocks the clear. Splitting the check from the delete across two
+// acquisitions would let this clear drop exactly such a fresher mark
+// (#999). A persist failure restores the flag — keeping it costs one
+// redundant rebuild, losing it would let undisclosed content survive.
 func (e *Engine) clearSharedRebuildIfQuiescent(convID string) {
-	key := e.sharedTopicKeyOf(convID)
-	if key == "" {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	key := feishuSessionKeyLocked(e.st.st.Convs[convID])
+	if key == "" || e.st.st.SharedRebuilds == nil || e.st.st.SharedRebuilds[key] == "" {
 		return
 	}
-	e.mu.Lock()
 	for _, c := range e.st.st.Convs {
 		if c.busy && feishuSessionKeyLocked(c) == key {
-			e.mu.Unlock()
 			return
 		}
 	}
-	e.mu.Unlock()
-	e.clearSharedRebuild(key)
-}
-
-// sharedTopicKeyOf resolves one conversation's shared-topic session
-// boundary outside a lock (delivery confirmation runs after the round).
-// Empty for non-shared conversations.
-func (e *Engine) sharedTopicKeyOf(convID string) string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return feishuSessionKeyLocked(e.st.st.Convs[convID])
+	delete(e.st.st.SharedRebuilds, key)
+	if err := e.st.save(); err != nil {
+		e.st.st.SharedRebuilds[key] = "重建标记清除持久化失败，保守重建一次"
+		log.Printf("intake: feishu 共享话题重建标记清除持久化失败（已保留标记）：%v", err)
+	}
 }
 
 // pendingSharedRebuildLocked reports a pending shared-session invalidation
@@ -202,25 +205,6 @@ func (e *Engine) sharedTopicKeyOf(convID string) string {
 // the idempotent rebuild simply runs again. Caller holds e.mu.
 func (e *Engine) pendingSharedRebuildLocked(key string) bool {
 	return e.st.st.SharedRebuilds[key] != ""
-}
-
-// clearSharedRebuild drops the topic's pending rebuild flag after a round
-// whose model output is fully confirmed delivered (see
-// clearSharedRebuildIfQuiescent for the concurrent-round guard): the rebuild has
-// happened, and carrying it again would only cause a harmless redundant
-// rebuild. A persist failure restores the flag — keeping it costs one
-// redundant rebuild, losing it would let undisclosed content survive.
-func (e *Engine) clearSharedRebuild(key string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.st.st.SharedRebuilds == nil || e.st.st.SharedRebuilds[key] == "" {
-		return
-	}
-	delete(e.st.st.SharedRebuilds, key)
-	if err := e.st.save(); err != nil {
-		e.st.st.SharedRebuilds[key] = "重建标记清除持久化失败，保守重建一次"
-		log.Printf("intake: feishu 共享话题重建标记清除持久化失败（已保留标记）：%v", err)
-	}
 }
 
 // sharedTopicSession reports whether the job's conversation rides a shared
