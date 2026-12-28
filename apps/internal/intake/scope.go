@@ -25,15 +25,10 @@ const scopeChannelRefusal = "当前渠道不支持整组提案：本次整组提
 const scopeExtraRefusal = "当前提交包含了已商定范围之外的新内容：系统没有创建任何工单，也没有沿用任何工单，原范围已原样保留。只有当前消息明确同意调整范围并经独立核对后，才会执行调整。"
 
 // scopeGroupPendingReply is the deterministic refusal for an authorized
-// start on a multi-item scope (#956): the group execution channel does not
-// exist yet, so nothing is written, only the first item is never executed,
-// and no success receipt is produced. The confirmed scope stays available
-// as a preview for a capable caller.
+// start on a multi-item scope by a caller without the proposal-scope
+// capability: nothing is written, only the first item is never executed,
+// and no success receipt is produced.
 const scopeGroupPendingReply = "整组建单的执行通道尚未开通：本次范围共 %d 项，系统没有创建任何工单，也没有只执行第一项。已确认的范围与各项重复处理决定已保留；你可以先确认预览内容，等整组开工能力上线后再执行。"
-
-// scopeGroupConfirmRefusal is the same refusal when a capable caller
-// confirms a multi-item preview: confirmation is not a group write yet.
-const scopeGroupConfirmRefusal = "整组建单的执行通道尚未开通：本次范围共 %d 项，确认没有创建任何工单，也没有只执行第一项。范围与各项决定已保留，未丢失任何内容。"
 
 // scopeChangedReply is the safe recovery feedback when the live open-issue
 // set no longer matches the snapshot a scope was judged against: the whole
@@ -93,6 +88,19 @@ func (m *modelRunner) scopeProceeds(ctx context.Context, text string, submitted,
 // colliding titles can never let one submitted item stand in for two prior
 // items.
 func scopeDelta(submitted, prior *dialog.ProposalScope) (matched []int, extra []bool) {
+	return scopeMatch(submitted, prior, scopeItemCovers)
+}
+
+// scopeIdentityDelta is the same bijective matching on identity alone
+// (local ID or verbatim title, ignoring content), used to classify a
+// refused submission: same-name items whose content diverged must be named
+// as divergence, not as a dropped or added item.
+func scopeIdentityDelta(submitted, prior *dialog.ProposalScope) (matched []int, extra []bool) {
+	return scopeMatch(submitted, prior, scopeItemIdentity)
+}
+
+// scopeMatch runs the bijective matching with one covering predicate.
+func scopeMatch(submitted, prior *dialog.ProposalScope, covers func(cur, prior dialog.Proposal) bool) (matched []int, extra []bool) {
 	n, m := len(prior.Items), len(submitted.Items)
 	matched = make([]int, n)
 	owner := make([]int, m)
@@ -102,7 +110,7 @@ func scopeDelta(submitted, prior *dialog.ProposalScope) (matched []int, extra []
 	var assign func(i int, seen []bool) bool
 	assign = func(i int, seen []bool) bool {
 		for j := 0; j < m; j++ {
-			if seen[j] || !scopeItemCovers(submitted.Items[j], prior.Items[i]) {
+			if seen[j] || !covers(submitted.Items[j], prior.Items[i]) {
 				continue
 			}
 			seen[j] = true
@@ -125,32 +133,84 @@ func scopeDelta(submitted, prior *dialog.ProposalScope) (matched []int, extra []
 	return matched, extra
 }
 
-// scopeItemCovers reports whether a submitted item can stand for one prior
-// item: local IDs match exactly, or the prior title is kept verbatim.
-func scopeItemCovers(cur, prior dialog.Proposal) bool {
+// scopeItemIdentity reports whether a submitted item carries a prior item's
+// identity: an exact local ID match, or the prior title kept verbatim.
+func scopeItemIdentity(cur, prior dialog.Proposal) bool {
 	return (prior.LocalID != "" && cur.LocalID == prior.LocalID) ||
 		(prior.Title != "" && cur.Title == prior.Title)
+}
+
+// scopeItemCovers reports whether a submitted item can stand for one prior
+// item (#957): one-to-one identity (exact local ID or verbatim prior
+// title) plus agreement of everything that decides what would be written —
+// the body, the dependency set, and an already recorded duplicate decision
+// or reuse target. A renamed item keeps coverage through its unchanged
+// local ID and body; a same-name item whose body, dependencies or reuse
+// target diverged never covers the prior item and can only proceed as an
+// explicitly verified scope adjustment. Filling in a decision on a
+// previously undecided item is never divergence: answering the duplicate
+// clarification reopens only the unresolved items.
+func scopeItemCovers(cur, prior dialog.Proposal) bool {
+	if !scopeItemIdentity(cur, prior) {
+		return false
+	}
+	if strings.TrimSpace(cur.Body) != strings.TrimSpace(prior.Body) {
+		return false
+	}
+	if !sameDependencySet(cur.DependsOn, prior.DependsOn) {
+		return false
+	}
+	if prior.Decision == dialog.ProposalDecisionReuse && cur.Reuse != prior.Reuse {
+		return false
+	}
+	if prior.Decision != "" && cur.Decision != prior.Decision {
+		return false
+	}
+	return true
+}
+
+// sameDependencySet compares dependency references order-independently.
+func sameDependencySet(a, b []string) bool {
+	return slices.Equal(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
 }
 
 // guardScopeWrite applies the complete-scope constraint before anything
 // actionable: a submission that would drop or add items against a pending
 // agreed scope without an explicitly verified adjustment is refused with no
 // write and the pending scope preserved.
-func (m *modelRunner) guardScopeWrite(ctx context.Context, text string, submitted, prior *dialog.ProposalScope, clicked bool, result *dialog.Response) (bool, error) {
-	ok, err := m.scopeProceeds(ctx, text, submitted, prior, clicked)
+func (m *modelRunner) guardScopeWrite(ctx context.Context, text string, submitted, prior *dialog.ProposalScope, actions *chatActions, result *dialog.Response) (bool, error) {
+	ok, err := m.scopeProceeds(ctx, text, submitted, prior, actions.authorized)
 	if err != nil {
 		return false, err
 	}
 	if ok {
 		return true, nil
 	}
-	matched, _ := scopeDelta(submitted, prior)
-	if !slices.Contains(matched, -1) {
-		result.Question = scopeExtraRefusal
-	} else {
+	matched, extra := scopeIdentityDelta(submitted, prior)
+	switch {
+	case slices.Contains(matched, -1):
 		result.Question = fmt.Sprintf(scopeShrinkRefusal, len(prior.Items))
+	case slices.Contains(extra, true):
+		result.Question = scopeExtraRefusal
+	default:
+		// Every prior item was identified one-to-one but at least one
+		// diverged in content: the refusal names the divergence instead of
+		// pretending an item was dropped or added.
+		result.Question = scopeDivergedRefusal
 	}
 	result.ProposalScope = contextScope(prior)
+	if actions.scopeCapable {
+		if actions.authorized {
+			// A click grants only the carried scope; the exact stored scope
+			// and its start entry stay executable, so the user can retry the
+			// start without re-discussing.
+			result.Scope = keptOutcome(prior)
+		} else {
+			// The message attempted a change without explicit verified
+			// authorization: the old start entry must not survive it.
+			result.Scope = invalidatedOutcome()
+		}
+	}
 	return false, nil
 }
 
@@ -244,7 +304,7 @@ func (m *modelRunner) scopeTurn(ctx context.Context, desk *intakeapi.Client, q d
 	// item of a carried group can escape as an independently confirmable
 	// output, and every refusal preserves the prior group.
 	if actions.pendingScope != nil {
-		ok, gerr := m.guardScopeWrite(ctx, text, scope, actions.pendingScope, actions.authorized, result)
+		ok, gerr := m.guardScopeWrite(ctx, text, scope, actions.pendingScope, actions, result)
 		if gerr != nil {
 			return gerr
 		}
@@ -284,6 +344,9 @@ func (m *modelRunner) scopeTurn(ctx context.Context, desk *intakeapi.Client, q d
 		// content survives as recoverable context.
 		result.Question = scopeItemsFailedReply
 		result.ProposalScope = contextScope(scope)
+		if actions.scopeCapable {
+			result.Scope = keptOutcome(contextScope(scope))
+		}
 		return nil
 	}
 	if issueDigest(items) != snap.Digest {
@@ -292,6 +355,9 @@ func (m *modelRunner) scopeTurn(ctx context.Context, desk *intakeapi.Client, q d
 		result.Conflict = "changed"
 		result.Question = scopeChangedReply
 		result.ProposalScope = contextScope(scope)
+		if actions.scopeCapable {
+			result.Scope = keptOutcome(contextScope(scope))
+		}
 		return nil
 	}
 	if err := validateScopeDuplicates(scope, items); err != nil {
@@ -311,10 +377,21 @@ func (m *modelRunner) scopeTurn(ctx context.Context, desk *intakeapi.Client, q d
 		return nil
 	}
 	if len(scope.Items) > 1 {
-		// No group writes in #956, no partial execution of the first item,
-		// and no success receipt. The scope stays available as a preview.
-		result.Question = fmt.Sprintf(scopeGroupPendingReply, len(scope.Items))
-		result.ProposalScope = materializeScope(scope, q.NextVersion, snap.Digest)
+		mat := materializeScope(scope, q.NextVersion, snap.Digest)
+		if !actions.scopeCapable {
+			// Incapable caller: truthful refusal, no group write, no partial
+			// execution of the first item, no success receipt (#956).
+			result.Question = fmt.Sprintf(scopeGroupPendingReply, len(scope.Items))
+			result.ProposalScope = mat
+			return nil
+		}
+		// Capable trusted caller (#957): the complete authorized scope is
+		// handed off for group execution. This is a typed authorization
+		// handoff, never a creation receipt — the Connector records actual
+		// outcomes in its own durable start groups, and no per-item write
+		// happens on the Intake side.
+		result.ProposalScope = mat
+		result.Scope = authorizedOutcome(scopeDispositionOf(scope, actions.pendingScope), mat)
 		return nil
 	}
 	// Single-item authorized create: the existing one-issue path unchanged.
@@ -352,6 +429,12 @@ func (m *modelRunner) confirmScope(ctx context.Context, desk *intakeapi.Client, 
 	if err := s.Validate(); err != nil {
 		return failStatus(422, "model", "提交的范围不完整: %v", err)
 	}
+	// Only a caller that declared the proposal-scope transport capability
+	// may confirm a scope at all; a legacy confirm round with a scope blob
+	// is rejected before anything is judged.
+	if !q.SupportsProposalScope() {
+		return failStatus(422, "model", "当前渠道不支持整组提案，已拒绝确认")
+	}
 	// Confirmation is bound to the exact displayed preview: a version-0
 	// context or a missing snapshot digest is never confirmable, and no
 	// fallback fabricates either.
@@ -369,12 +452,14 @@ func (m *modelRunner) confirmScope(ctx context.Context, desk *intakeapi.Client, 
 		// confirmed scope and its content survive as recoverable context.
 		result.Question = scopeItemsFailedReply
 		result.ProposalScope = contextScope(s)
+		result.Scope = keptOutcome(contextScope(s))
 		return nil
 	}
 	if issueDigest(items) != s.IssueDigest {
 		result.Conflict = "changed"
 		result.Question = scopeChangedReply
 		result.ProposalScope = contextScope(s)
+		result.Scope = keptOutcome(contextScope(s))
 		return nil
 	}
 	if len(s.Items) == 1 {
@@ -403,7 +488,9 @@ func (m *modelRunner) confirmScope(ctx context.Context, desk *intakeapi.Client, 
 		result.Draft = d
 		return m.confirm(ctx, desk, q, items, result)
 	}
-	result.Question = fmt.Sprintf(scopeGroupConfirmRefusal, len(s.Items))
-	result.ProposalScope = contextScope(s)
+	// Capable trusted caller (#957): confirming the displayed complete
+	// group hands the exact confirmed scope to the Connector for execution.
+	// This is an authorization handoff, never a creation receipt.
+	result.Scope = authorizedOutcome(dialog.ScopeKept, s)
 	return nil
 }

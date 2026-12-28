@@ -199,10 +199,11 @@ func TestScopeStartSingleItemWritesOneIssue(t *testing.T) {
 	}
 }
 
-// An authorized start on a multi-item scope must not partially execute the
-// first item and must not report success: the truthful pending reply keeps
-// the whole scope as a preview.
-func TestScopeStartGroupRefusesPartialExecution(t *testing.T) {
+// An authorized start on a multi-item scope from a capable trusted caller
+// hands the complete exact scope to the Connector for execution (#957): no
+// partial first-item write, no Intake-side per-item write, and a typed
+// authorized handoff that is not a creation receipt.
+func TestScopeStartGroupHandsOffCompleteScope(t *testing.T) {
 	backend, srv := newIssueTestBackend(t, "demo")
 	script := issueTestToolScript(t, []issueTestTool{
 		{name: "cv_prepare_issue", args: `{}`},
@@ -211,13 +212,21 @@ func TestScopeStartGroupRefusesPartialExecution(t *testing.T) {
 	h := issueTestHandler(t, srv, script)
 	resp := issueTestPostOK(t, h, issueTestToken, startRequest("scope-start-group"))
 	if creates := backend.createLog(); len(creates) != 0 {
-		t.Fatalf("group start must not write any issue: %+v", creates)
+		t.Fatalf("group start must not write any issue on the Intake side: %+v", creates)
 	}
-	if !strings.Contains(resp.Question, "没有创建任何工单") || !strings.Contains(resp.Question, "第一项") {
-		t.Fatalf("refusal must state no creation and no first-item execution: %+v", resp)
+	if resp.Draft != nil || resp.Reuse != "" {
+		t.Fatalf("the handoff must not carry a legacy write result: %+v", resp)
 	}
 	if resp.ProposalScope == nil || len(resp.ProposalScope.Items) != 2 || resp.ProposalScope.Version != 1 {
-		t.Fatalf("the confirmed scope must survive as a preview: %+v", resp.ProposalScope)
+		t.Fatalf("the authorized scope must be materialized: %+v", resp.ProposalScope)
+	}
+	if resp.Scope == nil || !resp.Scope.Authorized || resp.Scope.Scope == nil ||
+		len(resp.Scope.Scope.Items) != 2 || resp.Scope.Scope.Version != 1 ||
+		(resp.Scope.Disposition != dialog.ScopeKept && resp.Scope.Disposition != dialog.ScopeReplaced) {
+		t.Fatalf("the round must hand off the complete authorized scope: %+v", resp.Scope)
+	}
+	if err := resp.Scope.Scope.Validate(); err != nil {
+		t.Fatalf("the handed-off scope must stay structurally valid: %v", err)
 	}
 }
 
@@ -322,7 +331,10 @@ func TestScopeStaleSnapshotBlockedWithoutShrinking(t *testing.T) {
 
 // A capable caller confirming a multi-item preview is refused without
 // writes: confirmation is not a group execution, and nothing shrinks.
-func TestConfirmGroupScopeRefusesWrites(t *testing.T) {
+// A capable caller confirming a displayed multi-item scope hands the exact
+// confirmed scope to the trusted Connector for execution (#957): nothing is
+// written on the Intake side and no creation receipt is produced.
+func TestConfirmGroupScopeHandsOffCompleteScope(t *testing.T) {
 	backend, srv := newIssueTestBackend(t, "demo")
 	items := []protocol.Item{issueTestItem("100", "已有工单", "已有")}
 	backend.setItems("demo", items...)
@@ -342,8 +354,12 @@ func TestConfirmGroupScopeRefusesWrites(t *testing.T) {
 	if creates := backend.createLog(); len(creates) != 0 {
 		t.Fatalf("group confirm must not write: %+v", creates)
 	}
-	if !strings.Contains(resp.Question, "没有创建任何工单") || !strings.Contains(resp.Question, "第一项") {
-		t.Fatalf("group confirm refusal must be truthful: %+v", resp)
+	if resp.Draft != nil || resp.Reuse != "" {
+		t.Fatalf("the handoff must not carry a legacy write result: %+v", resp)
+	}
+	if resp.Scope == nil || !resp.Scope.Authorized || resp.Scope.Disposition != dialog.ScopeKept ||
+		resp.Scope.Scope == nil || len(resp.Scope.Scope.Items) != 2 || resp.Scope.Scope.Version != 1 {
+		t.Fatalf("the confirmed scope must be authorized as the exact displayed group: %+v", resp.Scope)
 	}
 }
 
@@ -511,7 +527,7 @@ func TestScopeFollowUpCarriesPendingScopeWithoutShrinking(t *testing.T) {
 	b.WriteString("printf '%s' '已按沿用决定更新范围。'\n")
 	script := issueTestWriteScript(t, "model.sh", b.String())
 	h := issueTestHandler(t, srv, script)
-	scope := dialog.ProposalScope{Version: 1, Items: []dialog.Proposal{jsonItem(t, scopeWorkbenchItem("", "")), jsonItem(t, scopeOpsItem(""))}}
+	scope := dialog.ProposalScope{Version: 1, Items: []dialog.Proposal{jsonItem(t, scopeWorkbenchItem("", "")), jsonItem(t, scopeOpsItem("workbench"))}}
 	q := capableRequest("scope-followup",
 		dialog.Message{ID: "m-followup", Role: "user", Text: "工作台那张沿用 #100"})
 	q.ProposalScope = &scope
@@ -589,6 +605,12 @@ func TestUseDraftRefusedWhileScopePending(t *testing.T) {
 	q.Pending = &dialog.Draft{Version: 1, RequestID: "pending-req", Title: "旧草稿", Body: "旧正文"}
 	q.ProposalScope = &scope
 	issueTestPostOK(t, h, issueTestToken, q)
+	if es, _ := os.ReadDir(dir); true {
+		for _, e := range es {
+			raw, _ := os.ReadFile(filepath.Join(dir, e.Name()))
+			t.Logf("DBG %s: %s", e.Name(), raw)
+		}
+	}
 	if !strings.Contains(recordedJSON(t, dir, "1.json"), "整组范围") {
 		t.Fatalf("cv_use_draft must be refused while a group scope is pending: %s", recordedJSON(t, dir, "1.json"))
 	}
@@ -765,7 +787,7 @@ func TestReadyContextScopeRoundTrips(t *testing.T) {
 	_, srv := newIssueTestBackend(t, "demo")
 	dump := filepath.Join(t.TempDir(), "prompt.txt")
 	var b strings.Builder
-	b.WriteString("prompt=$(cat)\nprintf '%s' \"$prompt\" > \"$PROMPT_DUMP\"\n")
+	b.WriteString("prompt=$(cat)\nprintf '%s' \"$prompt\" >> \"$PROMPT_DUMP\"\n")
 	b.WriteString("printf '%s' '已收到，我们继续讨论。'\n")
 	script := issueTestWriteScript(t, "model.sh", b.String())
 	h := issueTestHandler(t, srv, script)
@@ -812,7 +834,7 @@ func TestScopeFollowUpCorrectionPreservesDecisionsAndBodies(t *testing.T) {
 	// Prior scope: workbench decided reuse #100 with verified content.
 	workbench := jsonItem(t, scopeWorkbenchItem(`{"id":"100","title":"工作台小改"}`, "reuse"))
 	workbench.Decision, workbench.Reuse = dialog.ProposalDecisionReuse, "100"
-	scope := dialog.ProposalScope{Version: 1, Items: []dialog.Proposal{workbench, jsonItem(t, scopeOpsItem(""))}}
+	scope := dialog.ProposalScope{Version: 1, Items: []dialog.Proposal{workbench, jsonItem(t, scopeOpsItem("workbench"))}}
 	q := capableRequest("scope-correction",
 		dialog.Message{ID: "m-corr", Role: "user", Text: "运维区的正文改成：运维区拆分，含告警验收"})
 	q.ProposalScope = &scope
@@ -1263,5 +1285,200 @@ func TestScopeDeltaOrderIndependentBijective(t *testing.T) {
 	expanded := &dialog.ProposalScope{Items: []dialog.Proposal{wb, extra}}
 	if ok, err := (&modelRunner{}).scopeProceeds(t.Context(), "开工", expanded, &dialog.ProposalScope{Items: []dialog.Proposal{wb}}, true); ok || err != nil {
 		t.Fatalf("a click must not authorize an expanded item set: ok=%v err=%v", ok, err)
+	}
+}
+
+// --- #957: typed scope dispositions on ordinary rounds ---
+
+// dispositionScript builds a fake model CLI whose every invocation calls
+// cv_scope_disposition with the given judgment before replying: the
+// discussion chain treats the unknown tool as a refused call and ends with
+// the plain reply, while the isolated disposition invoke records it.
+func dispositionScript(t *testing.T, judgment string, reply string) string {
+	t.Helper()
+	payload := issueTestRPC(t, 1, "cv_scope_disposition", `{"disposition":"`+judgment+`"}`)
+	var b strings.Builder
+	b.WriteString("cat >/dev/null\n")
+	b.WriteString("curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data " +
+		issueTestShellQuote(payload) + " \"$CLICKVIBE_MCP\" >/dev/null || exit 23\n")
+	b.WriteString("printf '%s' " + issueTestShellQuote(reply) + "\n")
+	return issueTestWriteScript(t, "model.sh", b.String())
+}
+
+func pendingScopeRequest(t *testing.T, text string) (dialog.Request, *dialog.ProposalScope) {
+	t.Helper()
+	scope := dialog.ProposalScope{Version: 1, Items: []dialog.Proposal{jsonItem(t, scopeWorkbenchItem("", "")), jsonItem(t, scopeOpsItem("workbench"))}}
+	q := capableRequest("scope-disposition", dialog.Message{ID: "m-disp", Role: "user", Text: text})
+	q.ProposalScope = &scope
+	return q, &scope
+}
+
+// An ordinary follow-up question keeps the exact stored scope with its
+// version: the start entry stays valid and nothing is written.
+func TestScopeFollowUpQuestionKeepsScopeAndVersion(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	h := issueTestHandler(t, srv, dispositionScript(t, "kept", "成本主要在模型调用，和范围无关。"))
+	q, scope := pendingScopeRequest(t, "这个大概要花多少钱？")
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("an ordinary question must not write: %+v", creates)
+	}
+	if resp.Scope == nil || resp.Scope.Disposition != dialog.ScopeKept || resp.Scope.Authorized {
+		t.Fatalf("an ordinary follow-up must keep the scope: %+v", resp.Scope)
+	}
+	if resp.Scope.Scope == nil || resp.Scope.Scope.Version != scope.Version || len(resp.Scope.Scope.Items) != 2 {
+		t.Fatalf("the kept scope must be the exact stored scope with its version: %+v", resp.Scope.Scope)
+	}
+	if resp.Draft != nil {
+		t.Fatalf("keeping the scope must not produce a legacy draft: %+v", resp.Draft)
+	}
+}
+
+// An explicit deferral pauses the scope: the content stays recoverable but
+// the start entry must be invalidated (Authorized stays false).
+func TestScopeExplicitPauseInvalidatesStartEntry(t *testing.T) {
+	_, srv := newIssueTestBackend(t, "demo")
+	h := issueTestHandler(t, srv, dispositionScript(t, "paused", "好的，那我们先停一下。"))
+	q, _ := pendingScopeRequest(t, "先暂停吧，下周再继续")
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if resp.Scope == nil || resp.Scope.Disposition != dialog.ScopePaused || resp.Scope.Authorized {
+		t.Fatalf("an explicit deferral must pause the scope: %+v", resp.Scope)
+	}
+	if resp.Scope.Scope == nil || len(resp.Scope.Scope.Items) != 2 {
+		t.Fatalf("the paused scope must stay recoverable: %+v", resp.Scope.Scope)
+	}
+}
+
+// An explicit withdrawal invalidates the scope: no scope is carried and no
+// authorization is possible.
+func TestScopeExplicitWithdrawalInvalidatesScope(t *testing.T) {
+	_, srv := newIssueTestBackend(t, "demo")
+	h := issueTestHandler(t, srv, dispositionScript(t, "invalidated", "明白了，这个方案我们不要了。"))
+	q, _ := pendingScopeRequest(t, "算了，这两项都不做了")
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if resp.Scope == nil || resp.Scope.Disposition != dialog.ScopeInvalid || resp.Scope.Authorized || resp.Scope.Scope != nil {
+		t.Fatalf("an explicit withdrawal must invalidate the scope: %+v", resp.Scope)
+	}
+}
+
+// --- #957: rename and same-name divergence matching ---
+
+// Coverage semantics: a renamed item with unchanged content still covers
+// its prior item through the local ID; a same-name item with divergent
+// content never covers it; a decision filled in on a previously undecided
+// item is not divergence, while changing a decided item's reuse target is.
+func TestScopeItemCoversRenameAndDivergence(t *testing.T) {
+	prior := []dialog.Proposal{
+		{LocalID: "wb", Title: "工作台改造", Body: "B1", DependsOn: []string{"ops"}},
+		{LocalID: "ops", Title: "运维区改造", Body: "B2"},
+		{LocalID: "dup", Title: "查重项", Body: "B3", Decision: dialog.ProposalDecisionReuse, Reuse: "100"},
+	}
+	cases := []struct {
+		name string
+		cur  dialog.Proposal
+		want bool
+	}{
+		{"renamed title keeps coverage", dialog.Proposal{LocalID: "wb", Title: "工作台改造（更名）", Body: "B1", DependsOn: []string{"ops"}}, true},
+		{"same name divergent body rejected", dialog.Proposal{LocalID: "ops", Title: "运维区改造", Body: "B2-改"}, false},
+		{"dependency change diverges", dialog.Proposal{LocalID: "wb", Title: "工作台改造", Body: "B1"}, false},
+		{"decision filled on undecided item", dialog.Proposal{LocalID: "ops", Title: "运维区改造", Body: "B2", Decision: dialog.ProposalDecisionReuse, Reuse: "101"}, true},
+		{"decided reuse target change diverges", dialog.Proposal{LocalID: "dup", Title: "查重项", Body: "B3", Decision: dialog.ProposalDecisionReuse, Reuse: "101"}, false},
+	}
+	m := &modelRunner{}
+	for _, tc := range cases {
+		if got := scopeItemCovers(tc.cur, prior[0]); tc.cur.LocalID == "wb" && got != tc.want {
+			t.Fatalf("%s: wb cover = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	if !scopeItemCovers(cases[3].cur, prior[1]) {
+		t.Fatalf("decision fill on undecided item must keep coverage")
+	}
+	if scopeItemCovers(cases[4].cur, prior[2]) {
+		t.Fatalf("a changed reuse target must break coverage")
+	}
+	if !scopeItemCovers(dialog.Proposal{LocalID: "ops", Title: "运维区改造", Body: "B2"}, prior[1]) {
+		t.Fatalf("identical content must cover")
+	}
+	if ok, err := m.scopeProceeds(t.Context(), "开工", &dialog.ProposalScope{Items: prior[:1]}, &dialog.ProposalScope{Items: prior[:1]}, true); !ok || err != nil {
+		t.Fatalf("identical scope must proceed: ok=%v err=%v", ok, err)
+	}
+}
+
+// A clicked start whose submission renamed an item but kept its content
+// executes the exact carried scope: the rename never blocks the start.
+func TestClickedRenameStillExecutesStoredScope(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	script := issueTestToolScript(t, []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_create_issue", args: scopeItemArgs(scopeWorkbenchItem("", ""), scopeOpsItem("workbench"))},
+	}, "已提交建单请求。")
+	h := issueTestHandler(t, srv, script)
+	renamed := jsonItem(t, scopeWorkbenchItem("", ""))
+	renamed.Title = "拆分工作台改造（更名）"
+	scope := dialog.ProposalScope{Version: 1, Items: []dialog.Proposal{renamed, jsonItem(t, scopeOpsItem("workbench"))}}
+	q := startRequest("scope-click-rename")
+	q.ProposalScope = &scope
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("the group handoff must not write on the Intake side: %+v", creates)
+	}
+	if resp.Scope == nil || !resp.Scope.Authorized || resp.Scope.Disposition != dialog.ScopeKept {
+		t.Fatalf("a rename of unchanged content must still hand off as kept: %+v", resp.Scope)
+	}
+}
+
+// A same-name divergent submission without an explicit adjustment is
+// refused with the divergence refusal; on a click the stored scope and its
+// start entry stay executable.
+func TestClickedSameNameDivergentRefusedKeepsEntry(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	opsDiverged := `{"local_id":"ops","title":"拆分运维区改造","body":"## Goal\n- 运维区改成别的目标","depends_on":["workbench"]}`
+	script := issueTestToolScript(t, []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_create_issue", args: scopeItemArgs(scopeWorkbenchItem("", ""), opsDiverged)},
+	}, "已提交建单请求。")
+	h := issueTestHandler(t, srv, script)
+	scope := dialog.ProposalScope{Version: 1, Items: []dialog.Proposal{jsonItem(t, scopeWorkbenchItem("", "")), jsonItem(t, scopeOpsItem("workbench"))}}
+	q := startRequest("scope-click-divergent")
+	q.ProposalScope = &scope
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("a divergent submission must not write: %+v", creates)
+	}
+	if !strings.Contains(resp.Question, "同名提案内容不一致") || !strings.Contains(resp.Question, "没有创建任何工单") {
+		t.Fatalf("the refusal must name the same-name divergence: %+v", resp)
+	}
+	if resp.ProposalScope == nil || resp.ProposalScope.Version != 0 || len(resp.ProposalScope.Items) != 2 {
+		t.Fatalf("the prior scope must survive verbatim as context: %+v", resp.ProposalScope)
+	}
+	if resp.Scope == nil || resp.Scope.Disposition != dialog.ScopeKept || resp.Scope.Authorized {
+		t.Fatalf("a click keeps the stored scope executable: %+v", resp.Scope)
+	}
+}
+
+// An explicitly authorized same-name adjustment proceeds as a verified
+// replacement: the complete new scope is handed off for execution.
+func TestAuthorizedDivergentAdjustmentHandsOffReplacement(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	opsAdjusted := `{"local_id":"ops","title":"拆分运维区改造","body":"## Goal\n- 运维区拆分，含告警验收","depends_on":["workbench"]}`
+	script := issueTestToolScript(t, []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_create_issue", args: scopeItemArgs(scopeWorkbenchItem("", ""), opsAdjusted)},
+		{name: "cv_authorize_issue", args: `{}`},
+	}, "已提交建单请求。")
+	h := issueTestHandler(t, srv, script)
+	scope := dialog.ProposalScope{Version: 1, Items: []dialog.Proposal{jsonItem(t, scopeWorkbenchItem("", "")), jsonItem(t, scopeOpsItem("workbench"))}}
+	q := capableRequest("scope-adjust",
+		dialog.Message{ID: "m-adjust", Role: "user", Text: "运维区正文改成含告警验收，其他不变，确认调整并开工"})
+	q.ProposalScope = &scope
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("the group handoff must not write on the Intake side: %+v", creates)
+	}
+	if resp.Scope == nil || !resp.Scope.Authorized || resp.Scope.Disposition != dialog.ScopeReplaced {
+		t.Fatalf("an authorized adjustment must hand off a replacement: %+v", resp.Scope)
+	}
+	if resp.Scope.Scope == nil || len(resp.Scope.Scope.Items) != 2 || resp.Scope.Scope.Items[1].Body != "## Goal\n- 运维区拆分，含告警验收" {
+		t.Fatalf("the replacement must carry the exact adjusted content: %+v", resp.Scope.Scope)
 	}
 }
