@@ -24,7 +24,7 @@ func relayDefinitions(h modeltools.Handler) []modeltools.Definition {
 
 // 只有带关联工单的轮次注入 cv_ticket_note；普通提问轮次没有该工具。
 func TestRelayToolOnlyWithAssociations(t *testing.T) {
-	withNote := &chatActions{note: newRelayAccess([]string{"1001"})}
+	withNote := &chatActions{note: newRelayAccess([]string{"1001"}, []string{"1001"})}
 	h := withNote.tools(modeltools.Handler{})
 	found := false
 	for _, d := range relayDefinitions(h) {
@@ -57,7 +57,7 @@ func relayResult(t *testing.T, a *relayAccess, args string) modeltools.Result {
 
 // 明确转交：目标在关联内且内容逐字明确时登记请求。
 func TestRelayToolCapturesExplicitRequest(t *testing.T) {
-	a := newRelayAccess([]string{"1001", "1002"})
+	a := newRelayAccess([]string{"1001", "1002"}, []string{"1001", "1002"})
 	a.setSpoken("顺便告诉团队，上传还需要支持 HEIC")
 	res := relayResult(t, a, `{"issue":"1001","text":"上传还需要支持 HEIC"}`)
 	if res.IsError {
@@ -71,7 +71,7 @@ func TestRelayToolCapturesExplicitRequest(t *testing.T) {
 
 // 目标不在关联内：拒绝（权限边界）。
 func TestRelayToolRefusesOutsideAssociation(t *testing.T) {
-	a := newRelayAccess([]string{"1001"})
+	a := newRelayAccess([]string{"1001"}, []string{"1001"})
 	res := relayResult(t, a, `{"issue":"2002","text":"x"}`)
 	if !res.IsError || !strings.Contains(resErrText(t, res), "关联") {
 		t.Fatalf("expected association refusal, got %v", resErrText(t, res))
@@ -93,9 +93,16 @@ func TestRelayToolRefusesAmbiguous(t *testing.T) {
 		{"multi omit refused", []string{"1001", "1002"}, `{"text":"x"}`, ""},
 		{"multi empty omit refused", []string{"1001", "1002"}, `{"issue":"","text":"x"}`, ""},
 		{"unique omit filled", []string{"1001"}, `{"text":"顺便告诉团队，上传还需要支持 HEIC"}`, "1001"},
+		// 公开多个候选而个人只关联其中一个：缺编号是真实歧义，权限过滤
+		// 不得自动消解——仍拒绝省略编号（#999）。
+		{"public multi personal one omit refused", []string{"1001"}, `{"text":"顺便告诉团队，上传还需要支持 HEIC"}`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			a := newRelayAccess(tc.associated)
+			disclosed := tc.associated
+			if tc.name == "public multi personal one omit refused" {
+				disclosed = []string{"1001", "1002"}
+			}
+			a := newRelayAccess(tc.associated, disclosed)
 			a.setSpoken("顺便告诉团队，上传还需要支持 HEIC")
 			res := relayResult(t, a, tc.args)
 			if tc.wantIssue == "" {
@@ -117,7 +124,7 @@ func TestRelayToolRefusesAmbiguous(t *testing.T) {
 	}
 	// 缺内容仍然拒绝，无论候选几个。
 	for _, assoc := range [][]string{{"1001"}, {"1001", "1002"}} {
-		a := newRelayAccess(assoc)
+		a := newRelayAccess(assoc, assoc)
 		a.setSpoken("顺便告诉团队，上传还需要支持 HEIC")
 		for _, args := range []string{"{}", `{"issue":"1001"}`, `{"issue":"1001","text":"  "}`} {
 			if res := relayResult(t, a, args); !res.IsError {
@@ -129,7 +136,7 @@ func TestRelayToolRefusesAmbiguous(t *testing.T) {
 
 // 超限内容：拒绝，不截断改写用户原话。
 func TestRelayToolRefusesOversize(t *testing.T) {
-	a := newRelayAccess([]string{"1001"})
+	a := newRelayAccess([]string{"1001"}, []string{"1001"})
 	res := relayResult(t, a, `{"issue":"1001","text":"`+strings.Repeat("长", noteTextMaxRunes+1)+`"}`)
 	if !res.IsError {
 		t.Fatalf("oversize text should be refused")
@@ -138,7 +145,7 @@ func TestRelayToolRefusesOversize(t *testing.T) {
 
 // 同轮第二次不同的转交请求：拒绝，不允许悄悄扩大范围。
 func TestRelayToolRefusesSecondDifferentRequest(t *testing.T) {
-	a := newRelayAccess([]string{"1001"})
+	a := newRelayAccess([]string{"1001"}, []string{"1001"})
 	a.setSpoken("a b")
 	if res := relayResult(t, a, `{"issue":"1001","text":"a"}`); res.IsError {
 		t.Fatalf("first call: %v", resErrText(t, res))
@@ -156,7 +163,7 @@ func TestRelayToolRefusesSecondDifferentRequest(t *testing.T) {
 // 覆盖改写、引用块文字、历史消息文字三类注入来源。
 func TestRelayToolRefusesTextOutsideSpokenWords(t *testing.T) {
 	// 改写/模型代拟：原话里没有这句话。
-	a := newRelayAccess([]string{"1001"})
+	a := newRelayAccess([]string{"1001"}, []string{"1001"})
 	a.setSpoken("顺便告诉团队，上传还要支持 HEIC")
 	res := relayResult(t, a, `{"issue":"1001","text":"上传还需要支持 HEIC 格式"}`)
 	if !res.IsError || !strings.Contains(resErrText(t, res), "逐字") {
@@ -166,14 +173,14 @@ func TestRelayToolRefusesTextOutsideSpokenWords(t *testing.T) {
 		t.Fatalf("forged call must not record a note")
 	}
 	// 引用块文字：spokenWords 只回边界之后的原话，引用内容进不了授权。
-	q := newRelayAccess([]string{"1001"})
+	q := newRelayAccess([]string{"1001"}, []string{"1001"})
 	q.setSpoken("选方案 B") // 引用块里的「转交 HEIC 反馈」不在可信原话里
 	res = relayResult(t, q, `{"issue":"1001","text":"转交 HEIC 反馈"}`)
 	if !res.IsError || q.note() != nil {
 		t.Fatalf("quoted text must never authorize a relay")
 	}
 	// 历史消息文字同理：不在本轮原话内。
-	h := newRelayAccess([]string{"1001"})
+	h := newRelayAccess([]string{"1001"}, []string{"1001"})
 	h.setSpoken("这个工单现在什么状态？")
 	res = relayResult(t, h, `{"issue":"1001","text":"历史消息里出现过的转交文字"}`)
 	if !res.IsError || h.note() != nil {
@@ -185,7 +192,7 @@ func TestRelayToolRefusesTextOutsideSpokenWords(t *testing.T) {
 // 判定发言（旧版引用/无边界飞书消息）以及仅有引用的空发言都进不来。
 func TestRelayToolDisabledWithoutJudgableSpeech(t *testing.T) {
 	for name, spoken := range map[string]string{"empty": "", "whitespace": "   "} {
-		a := newRelayAccess([]string{"1001"})
+		a := newRelayAccess([]string{"1001"}, []string{"1001"})
 		a.setSpoken(spoken)
 		if a.enabled() {
 			t.Fatalf("%s: relay tool must be disabled without judgable speech", name)
@@ -203,7 +210,7 @@ func TestRelayToolDisabledWithoutJudgableSpeech(t *testing.T) {
 // 逐字但超限的原话片段：字数上限仍在逐字校验之后生效。
 func TestRelayToolRefusesOversizeVerbatim(t *testing.T) {
 	big := strings.Repeat("长", noteTextMaxRunes+1)
-	a := newRelayAccess([]string{"1001"})
+	a := newRelayAccess([]string{"1001"}, []string{"1001"})
 	a.setSpoken(big)
 	res := relayResult(t, a, `{"issue":"1001","text":"`+big+`"}`)
 	if !res.IsError || !strings.Contains(resErrText(t, res), "字数") {

@@ -179,15 +179,19 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	// Start flag remains the compatibility equivalent through Event().
 	actions := &chatActions{pending: q.Pending, pendingScope: q.ProposalScope, scopeCapable: q.SupportsProposalScope(), authorized: q.Event() == dialog.TriggerStart, issues: newIssueAccess(ctx, q.Project, desk, q.AssociatedIssues())}
 	// 受控自然语言转交（#999）：仅带关联工单的轮次注入 cv_ticket_note。
-	// 共享话题轮（#999 review fix）的目标集收窄为已在话题内由 Connector
-	// 确认送达的系统绑定事实（SharedIssues 卡片回执）∩ 本轮个人关联：
-	// 个人关联本身不能证明目标已在群内公开或无歧义。
+	// 共享话题轮（#999 review fix）的可写目标集收窄为已在话题内由
+	// Connector 确认送达的系统绑定事实（SharedIssues 卡片回执）∩ 本轮
+	// 个人关联：个人关联本身不能证明目标已在群内公开或无歧义。歧义的
+	// 判定基准则保持整个已公开集（disclosed）：权限过滤只决定「能否写」，
+	// 永不替用户消解「该写哪个」的真实歧义（#999）。
 	roundTargets := q.AssociatedIssues()
+	disclosed := roundTargets
 	if sharedSessionRound(q) {
-		roundTargets = intersectIDs(roundTargets, q.SharedIssues)
+		disclosed = q.SharedIssues
+		roundTargets = intersectIDs(roundTargets, disclosed)
 	}
 	if len(roundTargets) > 0 {
-		actions.note = newRelayAccess(roundTargets)
+		actions.note = newRelayAccess(roundTargets, disclosed)
 	}
 	// The current event is resolved explicitly (#949): a start round has no
 	// fresh user speech, so its last message — even the assistant's own
@@ -412,7 +416,7 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 			// 与开工/草稿授权同一套隔离意图核验判定本轮原话是否明确要求向该
 			// 工单转交该内容作为公开评论；目标、内容或可见范围有歧义时不发送，
 			// 给出可操作的澄清请求，零写入。
-			granted, gerr := m.relayAuthorized(ctx, actions.note.spoken, n, actions.note.targets())
+			granted, gerr := m.relayAuthorized(ctx, actions.note.spoken, n, actions.note.disclosedTargets())
 			if gerr != nil {
 				return result, gerr
 			}

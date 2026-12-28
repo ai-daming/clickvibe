@@ -519,11 +519,12 @@ func actionsScope(a *chatActions) *dialog.ProposalScope {
 // invoke judges only the sender's current verbatim words and decides
 // whether they explicitly ask to relay the recorded content, to the named
 // target, as a public comment the team can see. The trusted targets come
-// only from the system-provided candidate set (confirmed topic-disclosed
-// bindings ∩ this round's associations): a target outside that set is
-// denied without any model call, an omitted number is valid only when the
-// set holds exactly one target, and with several candidates the message
-// must name its target explicitly. Quotes, discussion, vague targets,
+// only from the system-provided disclosed set (confirmed topic-disclosed
+// bindings in this round's scope; permission against the sender's own
+// associations is already enforced by the tool before anything is
+// recorded): a target outside that set is denied without any model call,
+// an omitted number is valid only when the set holds exactly one target,
+// and with several candidates the message must name its target explicitly. Quotes, discussion, vague targets,
 // unclear visibility or paraphrased content never grant it — the user is
 // asked for clarification instead.
 func (m *modelRunner) relayAuthorized(ctx context.Context, spoken string, n *dialog.RelayNote, trusted []string) (bool, error) {

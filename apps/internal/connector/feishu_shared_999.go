@@ -107,13 +107,13 @@ func (e *Engine) fsSpeakerLabel(appID, chat, openID string) string {
 
 // feishuSharedIssueIDsLocked collects, in ledger order, the issue IDs the
 // Connector itself confirmed disclosed to this exact topic: only
-// confirmed-delivered ledger entries count — issue-bound cards (progress,
-// start, audit) and assistant replies the connector sent as that issue's
-// system receipt (a create/bind receipt; the structured Issue field is set
-// at send time from the round's own turn result). Ordinary member or
-// assistant chat text is never scanned — a message merely mentioning an
-// issue id, or one that looks similar, is not a binding fact (#999 review
-// fix). Caller holds e.mu.
+// confirmed-delivered ledger entries marked Disclosed count — success
+// receipt replies and confirmed card renders that showed the issue number.
+// Ordinary member or assistant chat text is never scanned, and an entry
+// that merely carries the internal Issue attribution (a failed round's
+// substitute reply, an unconfirmed PATCH or notice, the stage-only intake
+// progress card) is quotable context, never a disclosure fact (#999).
+// Caller holds e.mu.
 func (e *Engine) feishuSharedIssueIDsLocked(appID, project, chat, root string) []string {
 	if appID == "" || chat == "" || root == "" {
 		return nil
@@ -121,7 +121,7 @@ func (e *Engine) feishuSharedIssueIDsLocked(appID, project, chat, root string) [
 	seen := map[string]bool{}
 	var ids []string
 	for _, ref := range e.st.st.Refs {
-		if ref.Issue == "" || seen[ref.Issue] {
+		if ref.Issue == "" || seen[ref.Issue] || !ref.Disclosed {
 			continue
 		}
 		if ref.Kind != fsRefCard && ref.Kind != fsRefAssistant {

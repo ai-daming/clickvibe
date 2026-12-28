@@ -28,6 +28,15 @@ type fsRef struct {
 	Text    string `json:"text,omitempty"`    // disclosable plain text only (no attachments)
 	Issue   string `json:"issue,omitempty"`   // issue number when the fact belongs to an issue
 	Fact    string `json:"fact,omitempty"`    // precise issue or review fact location
+	// Disclosed marks entries whose issue identity the Connector itself
+	// confirmed displayed to this exact topic (a success receipt reply or a
+	// confirmed card render showing the issue number). The ledger's Issue
+	// field keeps the #954 quoting semantics for every issue-bound entry,
+	// but only Disclosed entries are shared-topic disclosure facts (#999):
+	// an internally known binding (failed round, unconfirmed PATCH or
+	// notice, intake progress card) is quotable context, never proof that
+	// the topic saw the number.
+	Disclosed bool `json:"disclosed,omitempty"`
 }
 
 // Reference kinds shared by ordinary messages, assistant replies and cards.
@@ -266,6 +275,10 @@ func (h *feishuHub) recordReplyRef(job fsJob, msgID, text, issue string) {
 	ref := fsAssistantRef(job, msgID)
 	ref.Text = clipRunes(text, fsMaxContentRunes)
 	ref.Issue = issue
+	// A structured receipt reply is itself the topic's confirmed view of the
+	// issue identity (#999); ordinary replies stay quotable but never
+	// disclosed-binding facts.
+	ref.Disclosed = issue != ""
 	if err := h.recordFSRef(ref); err != nil {
 		h.logf("intake: feishu 引用记录保存失败（回复已送达，后续引用该回复可能不可见）：%s", errMessage(err, h.secrets))
 	}

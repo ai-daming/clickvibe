@@ -24,8 +24,19 @@ const noteTextMaxRunes = 64000
 // clear that any ambiguity about target, visibility or content is resolved
 // by asking the user, never by sending.
 type relayAccess struct {
-	// associated is the round's fixed association set from the Connector.
+	// associated is the round's fixed association set from the Connector —
+	// the permission boundary: only these issues may ever be written, and
+	// on a shared round it is already narrowed to the disclosed set.
 	associated []string
+	// disclosed is the set of issue identities the Connector itself
+	// confirmed disclosed in this round's scope (on a shared group-topic
+	// round the topic's confirmed binding facts; otherwise the round's own
+	// associations). Ambiguity is judged against THIS set, never the
+	// personal intersection: a single permitted target inside several
+	// publicly disclosed candidates is still a real ambiguity that only
+	// the user's explicit number resolves — the permission filter must
+	// not silently collapse it (#999).
+	disclosed []string
 	// spoken is this round's trusted verbatim user speech (the judgable
 	// words behind the quote boundary, never quoted or historical text).
 	// It is the required authorization basis: the tool exists only on a
@@ -37,8 +48,8 @@ type relayAccess struct {
 	captured *dialog.RelayNote
 }
 
-func newRelayAccess(associated []string) *relayAccess {
-	return &relayAccess{associated: associated}
+func newRelayAccess(associated, disclosed []string) *relayAccess {
+	return &relayAccess{associated: associated, disclosed: disclosed}
 }
 
 // setSpoken installs this round's trusted speech. An empty judgable speech
@@ -60,10 +71,16 @@ func (r *relayAccess) note() *dialog.RelayNote {
 	return r.captured
 }
 
-// targets returns this round's trusted relay target set: the round's fixed
-// associations, already narrowed by the service on a shared round to the
-// Connector's confirmed topic-disclosed binding facts (#999 review fix).
+// targets returns this round's permitted relay target set: the round's
+// fixed associations, already narrowed by the service on a shared round
+// to the Connector's confirmed topic-disclosed binding facts (#999
+// review fix). Authorization permission is judged against this set.
 func (r *relayAccess) targets() []string { return r.associated }
+
+// disclosedTargets returns the scope's confirmed disclosed issue set —
+// the ambiguity basis for both the omit-number fill and the isolated
+// intent verification's uniqueness grounding (#999).
+func (r *relayAccess) disclosedTargets() []string { return r.disclosed }
 
 // relayClarification is the actionable clarification returned when the
 // isolated relay-intent verification does not confirm an explicit,
@@ -100,12 +117,14 @@ func (r *relayAccess) tools(h modeltools.Handler) modeltools.Handler {
 		issue := strings.TrimSpace(q.Issue)
 		text := strings.TrimSpace(q.Text)
 		// 单一可信目标（#999 review fix）：目标由系统上下文唯一确定时才允
-		// 许省略编号；多个候选或无候选一律澄清，绝不猜测。先归一化目标，
-		// 再进入统一的校验链，避免省略编号绕过任何后续检查。
+		// 许省略编号——唯一性以本轮范围的已公开绑定集为准，不是个人关联：
+		// 群内公开多个工单而个人只关联其中一个时，缺编号是真实歧义，权限
+		// 过滤不得自动消解它。多个候选或无候选一律澄清，绝不猜测。先归
+		// 一化目标，再进入统一的校验链，避免省略编号绕过任何后续检查。
 		if issue == "" {
 			switch {
-			case len(r.associated) == 1:
-				issue = r.associated[0]
+			case len(r.disclosed) == 1 && slices.Contains(r.associated, r.disclosed[0]):
+				issue = r.disclosed[0]
 			default:
 				return modeltools.Reply("", errors.New("目标工单不唯一，禁止省略编号转交；请向用户澄清要转交哪个工单"))
 			}

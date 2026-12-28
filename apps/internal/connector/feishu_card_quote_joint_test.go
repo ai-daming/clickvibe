@@ -266,7 +266,7 @@ func TestFSCardQuoteTwoWaitCardsJointSend(t *testing.T) {
 func TestFSCardQuoteApprovalWaitFactPreserved(t *testing.T) {
 	it := newIntakeTest(t, "", nil)
 	c := it.bindConv("oc_w", "om_rw", "ou_a")
-	it.hub.recordCardFSRef(c.ID, "demo", "952", "om_wait1", "wait:ap-9")
+	it.hub.recordCardFSRef(c.ID, "demo", "952", "om_wait1", "wait:ap-9", true)
 	it.eng.mu.Lock()
 	var ref *fsRef
 	for i := range it.eng.st.st.Refs {

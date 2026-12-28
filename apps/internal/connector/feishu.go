@@ -605,11 +605,21 @@ func (h *feishuHub) process(job fsJob) {
 		h.finishAttempt(att, f)
 		confirmed++
 		// A provider-confirmed reply is quotable context for later turns.
-		// When this round created or bound an issue (turn.Item), the reply is
-		// the topic's system receipt for exactly that issue: the structured
-		// issue id joins the ledger entry, so disclosed-binding facts stay
-		// precise and never derive from chat text (#999 review fix).
-		h.recordReplyRef(job, id, part, routeIssue)
+		// When this round created or bound an issue (turn.Item) and the
+		// round itself succeeded, the reply is the topic's system receipt
+		// for exactly that issue: the structured issue id joins the ledger
+		// entry, so disclosed-binding facts stay precise and never derive
+		// from chat text (#999 review fix). A failed round's reply is the
+		// bounded failure notice — it names no issue, and turn.Item may
+		// still be set (a known created issue whose binding persist failed,
+		// #954) — so it never joins the ledger with an issue: the topic has
+		// not been shown the identity, and an internally known binding is
+		// not a disclosed fact (#999).
+		receipt := routeIssue
+		if err != nil {
+			receipt = ""
+		}
+		h.recordReplyRef(job, id, part, receipt)
 	}
 	if confirmed == 0 {
 		// Not a single reply segment was confirmed sent (empty reply,
@@ -709,7 +719,7 @@ func (h *feishuHub) process(job fsJob) {
 			// success callback later re-binds this exact ref to the
 			// actually created issue. Best effort: a ledger failure never
 			// fails the delivered card.
-			h.recordCardFSRef(turn.ConversationID, routeProject, "", id, "start")
+			h.recordCardFSRef(turn.ConversationID, routeProject, "", id, "start", false)
 		}
 	}
 	// Deliver each part separately and record the per-part fact first: a
