@@ -120,7 +120,7 @@ func TestMemberEnvPerMemberWritable(t *testing.T) {
 			// The JVM user.home pin targets the same managed home, so no
 			// extra writable directory is needed.
 			home := filepath.Join(tt.dir, "home", id)
-			if got := envValue(env, "JAVA_TOOL_OPTIONS"); got != "-Duser.home="+home {
+			if got := envValue(env, "JAVA_TOOL_OPTIONS"); got != `-Duser.home="`+home+`"` {
 				t.Fatalf("%s: JAVA_TOOL_OPTIONS = %q, want managed user.home", id, got)
 			}
 			if w := writableDirs(env); !slices.Equal(w, []string{home, tmp, art, cache}) {
@@ -464,7 +464,7 @@ func TestMemberEnvAmbientJVMOptionsNeverCarried(t *testing.T) {
 		t.Fatal(err)
 	}
 	home := filepath.Join(tt.dir, "home", "lead")
-	if got := envValue(env, "JAVA_TOOL_OPTIONS"); got != "-Duser.home="+home {
+	if got := envValue(env, "JAVA_TOOL_OPTIONS"); got != `-Duser.home="`+home+`"` {
 		t.Fatalf("JAVA_TOOL_OPTIONS must be purely managed, got %q", got)
 	}
 	composed := append(procBaseEnv(), env...)

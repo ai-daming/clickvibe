@@ -22,11 +22,11 @@ import (
 // variables never reach a managed child (procBaseEnv), so none is adopted
 // or carried over — the host cache stays untouched in its own right, and
 // GOCACHE keeps its explicit authorization rule in buildCache (#1015).
-// JVM user.home is pinned to the managed identity home (jvmHomeEnv): the
-// Linux JVM derives user.home from the account database, never from HOME,
-// so without the pin a Maven, Gradle or plain java child would read and
-// write personal configuration such as ~/.m2/settings.xml outside every
-// managed path (#1015).
+// The managed home and the JVM user.home pin come from procenv.Prepare,
+// the shared preparation every managed process uses (#1015): the JVM
+// derives user.home from the account database, never from HOME, so the
+// pin keeps a Maven, Gradle or plain java child inside the managed
+// identity home.
 func (t *team) memberEnv(m *member) ([]string, error) {
 	tmp := filepath.Join(t.dir, "tmp", m.id)
 	art := filepath.Join(t.dir, "artifacts", m.id)
@@ -43,7 +43,7 @@ func (t *team) envDirs(id, tmp, art string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("member %s env: %s", id, redactSecrets(oneLine(err.Error())))
 	}
-	env := append(managed, jvmHomeEnv(home))
+	env := managed
 	if err := os.MkdirAll(art, 0o700); err != nil {
 		return nil, fmt.Errorf("member %s env: %s", id, redactSecrets(oneLine(fmt.Sprintf("create %s: %v", art, err))))
 	}
@@ -54,24 +54,6 @@ func (t *team) envDirs(id, tmp, art string) ([]string, error) {
 	}
 	env = append(env, "GOCACHE="+cache)
 	return append(env, t.toolCacheEnv(tmp)...), nil
-}
-
-// jvmHomeEnv pins the JVM system property user.home to the managed identity
-// home. On Linux the HotSpot JVM fills user.home from the account database
-// (getpwuid), never from the HOME environment variable — verified locally on
-// JDK 21.0.1, 21.0.13 and 25.0.2 with an isolated HOME — so env-only home
-// isolation cannot reach JVM tools. JAVA_TOOL_OPTIONS reaches every JVM
-// launcher (java, javac, mvn, gradle and their daemons) and is applied
-// before the command line, so an explicit -Duser.home from a tool's own
-// deployment configuration still wins; ambient JAVA_TOOL_OPTIONS and
-// _JAVA_OPTIONS never enter the managed composition (procBaseEnv
-// allowlist), so the managed value is never overridden or extended by the
-// host. Gradle reads GRADLE_USER_HOME and Maven the MAVEN_OPTS repo
-// redirect independently; the pin covers what those leave open: Maven's
-// default settings.xml lookup under user.home/.m2 on Maven 3.8 and earlier,
-// the JVM preferences and .java directories, and any plain java tool.
-func jvmHomeEnv(home string) string {
-	return "JAVA_TOOL_OPTIONS=-Duser.home=" + home
 }
 
 // writableArgv grants a Codex workspace-write sandbox access to the member's

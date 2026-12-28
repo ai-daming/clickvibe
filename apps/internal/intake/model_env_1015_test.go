@@ -85,6 +85,24 @@ func TestModelEnvSelectedIdentityOnly(t *testing.T) {
 	}
 }
 
+func TestModelEnvAmbientJVMOptionsNeverCarried(t *testing.T) {
+	t.Setenv("JAVA_TOOL_OPTIONS", `-Duser.home="/host/jvm" -javaagent:/evil.jar`)
+	t.Setenv("_JAVA_OPTIONS", `-Duser.home=/host/jvm-opts`)
+	env, _, err := modelEnv(t.TempDir())
+	if err != nil {
+		t.Fatalf("modelEnv: %v", err)
+	}
+	for _, kv := range env {
+		k, v, _ := strings.Cut(kv, "=")
+		if k == "_JAVA_OPTIONS" {
+			t.Fatalf("ambient _JAVA_OPTIONS entered the managed model environment")
+		}
+		if k == "JAVA_TOOL_OPTIONS" && (!strings.HasPrefix(v, `-Duser.home="`) || strings.Contains(v, "evil")) {
+			t.Fatalf("JAVA_TOOL_OPTIONS is not the purely managed pin: %q", kv)
+		}
+	}
+}
+
 func TestModelConfigSourceErrorNamesItsSource(t *testing.T) {
 	names, ok := privateCLIStateNamesFor(intakeNativeCodex)
 	if !ok {

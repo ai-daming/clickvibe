@@ -53,7 +53,7 @@ got=$(cat "$other_tmp/identity")
 [ "$HOME" != "$HOSTHOME" ] || exit 5
 # The JVM user.home pin is purely managed: it targets the managed HOME and
 # no ambient JVM option string reaches the child.
-[ "$JAVA_TOOL_OPTIONS" = "-Duser.home=$HOME" ] || { echo "JAVA_TOOL_OPTIONS=$JAVA_TOOL_OPTIONS"; exit 6; }
+[ "$JAVA_TOOL_OPTIONS" = "-Duser.home=\"$HOME\"" ] || { echo "JAVA_TOOL_OPTIONS=$JAVA_TOOL_OPTIONS"; exit 6; }
 [ -z "${_JAVA_OPTIONS:-}" ] || exit 8
 printf 'OK\n'
 `

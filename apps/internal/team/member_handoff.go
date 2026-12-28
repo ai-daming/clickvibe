@@ -271,6 +271,8 @@ func (s *toolSession) memberHandoffEnv() ([]string, error) {
 	// The handoff relaunch runs under the same managed identity home as any
 	// other model invocation; the native CLI state itself stays in its own
 	// explicit directory, so the session lifecycle is untouched (#1015).
+	// procenv.Prepare carries the shared JVM user.home pin, so JVM-based
+	// CLI children stay inside the handoff identity home too.
 	home := filepath.Join(s.team.dir, "home", s.me.id+"-handoff")
 	managed, err := procenv.Prepare(home, tmp)
 	if err != nil {
