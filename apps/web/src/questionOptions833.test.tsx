@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event'
 import ChatPane from './components/ChatPane'
 import Workspace from './components/Workspace'
 import { resetPendingWritesForTest } from './components/intakeOperation'
-import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { openFixtureButton, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { ConvView, Item, Message } from './api/types'
 
 // #833: minimal option answers in the existing issue discussion/reply flow.
@@ -346,7 +346,7 @@ describe('#833 workspace discussion integration', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     expect(await screen.findByRole('button', { name: '新答案' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '旧答案' })).not.toBeInTheDocument()
 

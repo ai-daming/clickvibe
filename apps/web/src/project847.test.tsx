@@ -3,7 +3,7 @@ import { cleanup, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import Workspace from './App'
 import ProjectDeliveryPreview from './components/ProjectDeliveryPreview'
-import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { openFixtureButton, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { Item } from './api/types'
 
 // #847 delivery-rule preview and rules entry coverage, driven through the
@@ -85,7 +85,7 @@ function stubWorkspace(item: () => Item, preview?: (url: URL) => Response) {
 async function openDeskAndRules(user: ReturnType<typeof userEvent.setup>, item: () => Item, preview?: (url: URL) => Response) {
   const mock = stubWorkspace(item, preview)
   render(<Workspace />)
-  await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+  await user.click(await openFixtureButton(/#42 登录页记住我/))
   const entry = await screen.findByTestId('open-project-rules')
   await user.click(entry)
   return mock
@@ -325,7 +325,7 @@ describe('#847 project rules entry, trial preview and documented save limit', ()
     const user = userEvent.setup()
     stubWorkspace(() => approvalItem({ pr: { id: '', branch: '', head: '', base: '' } }))
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     // No candidate head means no rules entry on the approval card; the nav
     // still reaches the config page.
     expect(screen.queryByTestId('open-project-rules')).toBeNull()

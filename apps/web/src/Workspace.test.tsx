@@ -5,7 +5,7 @@ import { useState } from 'react'
 import ConversationList from './components/ConversationList'
 import Workspace from './components/Workspace'
 import { resetPendingWritesForTest } from './components/intakeOperation'
-import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { flushInitialLoad, openFixtureButton, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { ConvView, Item, Message } from './api/types'
 
 afterEach(() => {
@@ -81,7 +81,8 @@ describe('Workspace: stale response guard', () => {
     const user = userEvent.setup()
     render(<Workspace />)
     // Both conversations visible
-    await screen.findByRole('button', { name: /会话A内容/ })
+    await flushInitialLoad()
+    expect(screen.getByRole('button', { name: /会话A内容/ })).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: /会话A内容/ }))
     // Immediately switch to B before A's slow response arrives.
     await user.click(screen.getByRole('button', { name: /会话B内容/ }))
@@ -116,7 +117,7 @@ describe('Workspace: stale response guard', () => {
     )
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     await screen.findByLabelText('需求讨论输入框')
     await user.click(screen.getByRole('button', { name: '更多操作' }))
     await user.click(screen.getByRole('menuitem', { name: '取消工单' }))

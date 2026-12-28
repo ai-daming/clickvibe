@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ChatPane from './components/ChatPane'
 import Workspace from './components/Workspace'
-import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { openFixtureButton, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import { normalizeConvView } from './lib/derive'
 import type { ConvView, Item } from './api/types'
 
@@ -499,7 +499,7 @@ describe('#952 explicit feedback to a secondary association through the existing
     render(<Workspace />)
     // The work-start group toggle of the same row also matches the loose
     // title; anchor to the row button itself.
-    await user.click(await screen.findByRole('button', { name: /^#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/^#42 登录页记住我/))
     const privateInput = await screen.findByLabelText('需求讨论输入框')
     expect(screen.queryByTestId('composer-target')).not.toBeInTheDocument()
     await user.type(privateInput, '私有停用输入只属于 #42')

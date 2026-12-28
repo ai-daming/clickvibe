@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event'
 import ChatPane from './components/ChatPane'
 import Workspace from './components/Workspace'
 import { resetPendingWritesForTest } from './components/intakeOperation'
-import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { openFixtureButton, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { ConvView, Item, Message } from './api/types'
 
 // #837: option answers stay bound to the exact live Lead question, preserve
@@ -392,7 +392,7 @@ describe('#837 workspace stale options after refresh', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     expect(await screen.findByRole('button', { name: '旧答案' })).toBeInTheDocument()
 
     const input = screen.getByLabelText('需求讨论输入框')
@@ -445,7 +445,7 @@ describe('#837 workspace stale options after refresh', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '已答后保留的草稿')
     await user.upload(
@@ -498,7 +498,7 @@ describe('#837 workspace stale options after refresh', () => {
     )
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const e2e = screen.getByRole('button', { name: '方案 A' })
     expect(e2e).toBeVisible()
     const input = screen.getByLabelText('需求讨论输入框')

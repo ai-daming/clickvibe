@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event'
 import ChatPane from './components/ChatPane'
 import ConversationTodos from './components/team/ConversationTodos'
 import Workspace from './components/Workspace'
-import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { flushInitialLoad, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { ConvView, Item } from './api/types'
 
 // Issue #953 · targeted regression for the remaining wiring:
@@ -306,7 +306,8 @@ describe('Workspace: a second linked ticket group opens the standalone detail (#
     vi.stubGlobal('fetch', workspaceFetch())
     const user = userEvent.setup()
     render(<Workspace />)
-    const opener = (await screen.findAllByRole('button', { name: /#42 登录页记住我/ }))[0]
+    await flushInitialLoad()
+    const opener = screen.getAllByRole('button', { name: /#42 登录页记住我/ })[0]
     await user.click(opener)
     await screen.findByLabelText('需求讨论输入框')
 

@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event'
 import ApproveButton from './components/ApproveButton'
 import Workspace from './components/Workspace'
 import { resetPendingWritesForTest } from './components/intakeOperation'
-import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { openFixtureButton, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { Item } from './api/types'
 
 // #845 Web approve operation and receipt verification, driven through the
@@ -104,7 +104,7 @@ function stubWorkspace(
 }
 
 async function openDesk(user: ReturnType<typeof userEvent.setup>) {
-  await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+  await user.click(await openFixtureButton(/#42 登录页记住我/))
   const buttons = await screen.findAllByRole('button', { name: '批准交付' })
   await user.click(buttons[0])
 }
@@ -199,7 +199,7 @@ describe('#845 unusable approval receipts', () => {
     )
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const itemsBefore = reads(mock, '/api/items')
     const buttons = await screen.findAllByRole('button', { name: '批准交付' })
     await user.click(buttons[0])
@@ -234,7 +234,7 @@ describe('#845 unusable approval receipts', () => {
     )
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const itemsBefore = reads(mock, '/api/items')
     const buttons = await screen.findAllByRole('button', { name: '批准交付' })
     await user.click(buttons[0])
@@ -353,7 +353,7 @@ describe('#845 readback timing and read failure', () => {
     vi.stubGlobal('fetch', mock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const buttons = await screen.findAllByRole('button', { name: '批准交付' })
     // Two synchronous clicks before React can disable the button.
     fireEvent.click(buttons[0])
@@ -620,7 +620,7 @@ describe('#845 approve binds the seen candidate and isolates candidates/projects
     )
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     await user.click((await screen.findAllByRole('button', { name: '批准交付' }))[0])
     await waitFor(() => expect(writes).toHaveLength(1))
 
@@ -654,7 +654,7 @@ describe('#845 non-approve actions never approve delivery', () => {
     })
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     await screen.findAllByRole('button', { name: '批准交付' })
     await user.type(screen.getByLabelText('需求讨论输入框'), '这个候选的测试结果如何？')
     await user.click(screen.getByRole('button', { name: '发送' }))
@@ -696,7 +696,7 @@ describe('#845 non-approve actions never approve delivery', () => {
     )
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     // dev moved the body decision into the issue-body tab; open it first.
     await user.click(await screen.findByRole('tab', { name: '工单正文' }))
     await user.click(await screen.findByRole('button', { name: '采纳修改' }))
@@ -716,7 +716,7 @@ describe('#845 non-approve actions never approve delivery', () => {
     })
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     await screen.findAllByRole('button', { name: '批准交付' })
     await user.click(screen.getByRole('button', { name: '合并队列' }))
     await waitFor(() => expect(screen.getByRole('button', { name: '合并队列' })).toHaveAttribute('aria-current', 'true'))
@@ -821,7 +821,7 @@ describe('#845 approval failure lock survives switching records', () => {
     const user = userEvent.setup()
     render(<Workspace />)
 
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     await user.click((await screen.findAllByRole('button', { name: '批准交付' }))[0])
     await waitFor(() => expect(writes).toHaveLength(1))
     expect(await screen.findByTestId('approval-read-check')).toBeInTheDocument()

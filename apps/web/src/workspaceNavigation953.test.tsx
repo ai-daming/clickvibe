@@ -3,7 +3,7 @@ import { cleanup, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ConversationList from './components/ConversationList'
 import Workspace from './components/Workspace'
-import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { flushInitialLoad, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { ConvView, Item } from './api/types'
 
 afterEach(() => {
@@ -142,7 +142,8 @@ describe('ConversationList: work-start groups (#953)', () => {
       throw new Error('unexpected: ' + path)
     }))
     render(<Workspace />)
-    await screen.findAllByRole('listitem')
+    await flushInitialLoad()
+    expect(screen.getAllByRole('listitem').length).toBeGreaterThan(0)
     await user.click(screen.getByRole('button', { name: '全部会话' }))
     await screen.findByRole('searchbox')
     await user.type(screen.getByRole('searchbox'), '登录页')

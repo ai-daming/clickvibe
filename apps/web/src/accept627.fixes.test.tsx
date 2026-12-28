@@ -3,7 +3,7 @@ import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ChatPane from './components/ChatPane'
 import Workspace from './components/Workspace'
-import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { flushInitialLoad, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import { normalizeConvView } from './lib/derive'
 
 // Regression tests pinning the production contracts flagged in
@@ -40,7 +40,7 @@ describe('nullable API lists', () => {
     )
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /（未输入内容）/ }))
+    await user.click((await flushInitialLoad(), screen.getByRole('button', { name: /（未输入内容）/ })))
     await screen.findByLabelText('需求讨论输入框')
     expect(screen.getByTestId('canvas-discussing')).toBeInTheDocument()
   })

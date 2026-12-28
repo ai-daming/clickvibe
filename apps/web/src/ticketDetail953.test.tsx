@@ -8,7 +8,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import Workspace from './components/Workspace'
 import TicketDetail, { groupBySession, quoteLabel } from './components/TicketDetail'
-import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { openFixtureButton, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { LogEventView } from './api/types'
 
 afterEach(() => {
@@ -177,7 +177,7 @@ describe('Workspace ticket detail round trip', () => {
     vi.stubGlobal('fetch', workspaceFetch())
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     await screen.findByLabelText('需求讨论输入框')
 
     // Type a draft, then open the detail from the canvas entry.
@@ -209,7 +209,7 @@ describe('Workspace ticket detail round trip', () => {
     vi.stubGlobal('fetch', workspaceFetch())
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     await screen.findByLabelText('需求讨论输入框')
     await user.click(screen.getByTestId('canvas-open-detail'))
     await screen.findByTestId('ticket-detail')
