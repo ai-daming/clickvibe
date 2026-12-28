@@ -181,6 +181,45 @@ func deskStaleError(revision, current p.DeskRevision) *p.DeskError {
 	}}}
 }
 
+// deskInFlight tracks the create attempts that are currently dispatched
+// (admitted, persisted, write still running or its recording pending), in
+// process. It closes the one window the durable record alone cannot: a
+// concurrent prepare must never re-admit an item whose write is still in
+// flight, even when the backend's marker search misses (a Local store can
+// hide a landed write; a laggy backend hides any). The registry is
+// process-local by design: after a real restart it is empty and recovery
+// settles the attempt read-only from the persisted AttemptFacts. It never
+// blocks a new authorization or an independent item — only the one item
+// whose attempt is active.
+var (
+	deskInFlightMu sync.Mutex
+	deskInFlight   = map[string]int{}
+)
+
+func deskFlightKey(project, series, key string) string {
+	return deskSeriesID(project, series) + "/" + key
+}
+
+func deskFlightBegin(project, series, key string, attempt int) {
+	deskInFlightMu.Lock()
+	defer deskInFlightMu.Unlock()
+	deskInFlight[deskFlightKey(project, series, key)] = attempt
+}
+
+func deskFlightEnd(project, series, key string) {
+	deskInFlightMu.Lock()
+	defer deskInFlightMu.Unlock()
+	delete(deskInFlight, deskFlightKey(project, series, key))
+}
+
+// deskFlightActive returns the attempt ordinal currently dispatched for
+// the item, or 0 when none is.
+func deskFlightActive(project, series, key string) int {
+	deskInFlightMu.Lock()
+	defer deskInFlightMu.Unlock()
+	return deskInFlight[deskFlightKey(project, series, key)]
+}
+
 // deskTransact runs one short durable state transition of the series
 // under the shared per-series lock: fn reads the fresh state, mutates it
 // in memory and must not perform host I/O; the mutated state is saved
@@ -349,17 +388,30 @@ func (s *Server) DeskPrepare(ctx context.Context, scope p.DeskScope, revision p.
 	}
 
 	// Create pass, wave by wave; independent items run concurrently.
+	// Warnings — stale-revision fences and persistence failures alike —
+	// are collected under a mutex: every non-empty warning is reported,
+	// never dropped.
 	plan := deskTopoOrder(st.Items, ids)
+	var (
+		warnMu sync.Mutex
+		wg     sync.WaitGroup
+	)
 	for _, wave := range plan {
-		var wg sync.WaitGroup
 		for _, key := range wave {
 			wg.Add(1)
 			go func(key string) {
 				defer wg.Done()
-				if fenced, warning := s.deskPrepareItem(ctx, scope, revision, key); fenced && warning != "" {
-					conflicts = append(conflicts, p.DeskConflict{Key: key,
-						Reason: p.DeskConflictStaleRevision, Detail: warning})
+				fenced, warning := s.deskPrepareItem(ctx, scope, revision, key)
+				if warning == "" {
+					return
 				}
+				reason := p.DeskConflictInvalidReference
+				if fenced {
+					reason = p.DeskConflictStaleRevision
+				}
+				warnMu.Lock()
+				defer warnMu.Unlock()
+				conflicts = append(conflicts, p.DeskConflict{Key: key, Reason: reason, Detail: warning})
 			}(key)
 		}
 		wg.Wait()
@@ -414,10 +466,17 @@ func (s *Server) deskReconcileUnknown(ctx context.Context, project, series, key 
 		// Otherwise the result stays unconfirmed — never re-written.
 		if host.CreateMissFinal(s.projects[project].Kind) {
 			s.deskRecordItem(ctx, project, series, key, revision, func(r *deskItemRecord) {
-				if r.State == p.DeskItemUnknown {
-					r.State = p.DeskItemPending
-					r.Warnings = []string{"the marker search confirms nothing landed; the item may be attempted again"}
+				if r.State != p.DeskItemUnknown {
+					return
 				}
+				if a := deskFlightActive(project, series, key); a > 0 && a == r.Attempt {
+					// The recorded attempt is dispatched right now: its
+					// outcome is simply not known yet, never a final miss.
+					r.Warnings = []string{"the recorded attempt is still in flight; the marker miss is not a fact yet"}
+					return
+				}
+				r.State = p.DeskItemPending
+				r.Warnings = []string{"the marker search confirms nothing landed; the item may be attempted again"}
 			})
 		} else {
 			s.deskRecordItem(ctx, project, series, key, revision, func(r *deskItemRecord) {
@@ -435,6 +494,11 @@ func (s *Server) deskReconcileUnknown(ctx context.Context, project, series, key 
 		}
 		cur := st.Items[key]
 		if cur.State != p.DeskItemUnknown {
+			return
+		}
+		if a := deskFlightActive(project, series, key); a > 0 && a == cur.Attempt {
+			// The recorded attempt is still dispatched: its own recording
+			// transaction settles the outcome; reconciliation stays out.
 			return
 		}
 		cur.IssueID = found.ID
@@ -543,7 +607,10 @@ func (s *Server) deskPrepareItem(ctx context.Context, scope p.DeskScope, revisio
 		admitted = true
 		// The attempt identity the write gate checks: the ordinal is
 		// persisted together with AttemptRevision and the immutable dispatch
-		// facts BEFORE the gate is put into the host call's context.
+		// facts BEFORE the gate is put into the host call's context, and
+		// atomically with it the item leaves pending: while the write is in
+		// flight its outcome is unconfirmed (unknown), so no concurrent
+		// prepare can re-admit it and no miss can be mistaken for a fact.
 		rec.Attempt++
 		rec.AttemptRevision = revision
 		rec.AttemptFacts = &deskAttempt{
@@ -552,6 +619,8 @@ func (s *Server) deskPrepareItem(ctx context.Context, scope p.DeskScope, revisio
 			Body:      body,
 			StartedAt: time.Now(),
 		}
+		rec.State = p.DeskItemUnknown
+		rec.Warnings = nil
 		attemptOrdinal = rec.Attempt
 		st.Items[key] = rec
 	})
@@ -562,6 +631,10 @@ func (s *Server) deskPrepareItem(ctx context.Context, scope p.DeskScope, revisio
 		// Never admitted (fenced, blocked prerequisites or already done).
 		return false, ""
 	}
+	// The dispatched write is in flight: while it runs, no other operation
+	// may settle this item from a search miss.
+	deskFlightBegin(scope.Project, scope.SeriesKey, key, attemptOrdinal)
+	defer deskFlightEnd(scope.Project, scope.SeriesKey, key)
 
 	// 2. The dispatched write, outside every lock. It replays the exact
 	// attempted content persisted in step 1. The write gate travels in the
@@ -574,12 +647,14 @@ func (s *Server) deskPrepareItem(ctx context.Context, scope p.DeskScope, revisio
 	// on the current authorization.
 	e := s.deskTransact(ctx, scope.Project, scope.SeriesKey, func(st *deskSeriesState) {
 		cur, ok := st.Items[key]
-		if !ok || cur.Intent.RequestID != requestID {
-			// Not the same write: the attempt identity does not match the
-			// current authorization, so nothing of this operation may be
-			// merged. The dispatched outcome stays in the request receipt
-			// and the next prepare of the current revision reconciles it
-			// from facts.
+		if !ok || cur.Intent.RequestID != requestID ||
+			cur.Attempt != attemptOrdinal || cur.AttemptRevision != revision {
+			// Not the same write: the attempt identity (request ID plus the
+			// exact Attempt/AttemptRevision pair) does not match the current
+			// record, so nothing of this operation may be merged — a newer
+			// attempt or a newer authorization owns the record. The
+			// dispatched outcome stays in the request receipt and the next
+			// prepare of the current revision reconciles it from facts.
 			return
 		}
 		switch cur.State {
@@ -690,7 +765,11 @@ func (s *Server) deskRecordItem(ctx context.Context, project, series string, key
 		if rec.IssueID == "" {
 			rec.IssueID = keep
 		}
-		rec.DependsOn = rec.Intent.DependsOn
+		// The effective dependency edges stay exactly as persisted:
+		// deskItemRecord.DependsOn is the single source the release checks
+		// read, and re-recording the item never rewrites it from the intent
+		// (an old edge whose prerequisite a newer request omitted is a real
+		// dependency of the created issue and must keep blocking).
 		st.Items[key] = rec
 		st.Escrow = &deskEscrow{Revision: revision, Items: deskSnapshotItems(st), At: time.Now()}
 		ok = true
@@ -698,33 +777,53 @@ func (s *Server) deskRecordItem(ctx context.Context, project, series string, key
 	return err == nil && ok
 }
 
-// deskVerifyReleaseGroup checks every currently authorized item still
-// holding its ignore label against backend facts, BEFORE any release
-// subset runs: the issue resolves on the project's host and carries the
-// required label, its durable request receipt names exactly the recorded
-// issue, each confirmed prerequisite's Depends-on reference is in its
-// body, and no direct prerequisite was withdrawn (a withdrawn necessary
-// prerequisite blocks the downstream release). It returns per-key bounded
-// failure warnings; an empty map means the whole group verified.
+// deskVerifyReleaseGroup checks every currently authorized item against
+// backend facts, BEFORE any release subset runs: nothing unconfirmed may
+// stay invisible — an item without an exact issue ID (pending, unknown
+// result or blocked) fails the whole group with its own reason, a reuse
+// item verifies its number resolves on the backend (it never had a create
+// receipt and never enters a label write), a created item's durable
+// request receipt must name exactly the recorded issue and its body must
+// carry every confirmed prerequisite's Depends-on reference, and no
+// direct prerequisite on the item's effective persisted dependency edges
+// (deskItemRecord.DependsOn — old edges survive newer requests that omit
+// them) may have been withdrawn. It returns per-key bounded failure
+// warnings; an empty map means the whole group verified.
 func (s *Server) deskVerifyReleaseGroup(ctx context.Context, st *deskSeriesState) map[string]string {
 	fails := map[string]string{}
 	h := s.hosts[st.Project]
 	if h == nil {
+		for key, rec := range st.Items {
+			if !rec.Withdrawn && rec.State != p.DeskItemReleased {
+				fails[key] = "the project's backend is unavailable; no item can be verified"
+			}
+		}
 		return fails
 	}
 	pr := s.projects[st.Project]
 	ids := deskResolvedIDs(st)
 	for key, rec := range st.Items {
-		if rec.Withdrawn || rec.IssueID == "" || rec.State == p.DeskItemReleased {
+		if rec.Withdrawn || rec.State == p.DeskItemReleased {
 			continue
 		}
-		for _, dep := range rec.Intent.DependsOn {
+		for _, dep := range rec.DependsOn {
 			if depRec, ok := st.Items[dep]; ok && depRec.Withdrawn {
 				fails[key] = "prerequisite " + dep + " was withdrawn by the current authorization; the release is blocked"
 				break
 			}
 		}
 		if _, bad := fails[key]; bad {
+			continue
+		}
+		if rec.IssueID == "" {
+			switch rec.State {
+			case p.DeskItemUnknown:
+				fails[key] = "the item's write result is still unknown; reconcile it from the backend facts before any release"
+			case p.DeskItemBlocked:
+				fails[key] = "the item is blocked by an invalid or withdrawn prerequisite; it was never created"
+			default:
+				fails[key] = "the item has not been created yet and carries no issue number; nothing of this group may be released"
+			}
 			continue
 		}
 		current, e := h.Get(ctx, rec.IssueID)
@@ -740,8 +839,13 @@ func (s *Server) deskVerifyReleaseGroup(ctx context.Context, st *deskSeriesState
 			fails[key] = "the fresh read lacks the required label"
 			continue
 		}
+		if rec.State == p.DeskItemReused {
+			// A reuse never received a create write of ours: there is no
+			// create receipt to check and no ignore label to remove.
+			continue
+		}
 		if data, e := os.ReadFile(deskReceiptPath(s.root, st.Project, rec.Intent.RequestID)); e != nil {
-			fails[key] = "no durable create record for this item's request"
+			fails[key] = "no durable create record for this item's request; releasing without the original request credential risks an untraceable association"
 			continue
 		} else {
 			var rcpt requestReceipt
@@ -750,7 +854,7 @@ func (s *Server) deskVerifyReleaseGroup(ctx context.Context, st *deskSeriesState
 				continue
 			}
 		}
-		for _, dep := range rec.Intent.DependsOn {
+		for _, dep := range rec.DependsOn {
 			if depID := ids[dep]; depID != "" && !deskHasDependsOnRef(current.Body, st.Project, depID) {
 				fails[key] = "the issue body does not carry the Depends-on reference to prerequisite " + dep
 				break
@@ -830,14 +934,31 @@ func (s *Server) DeskRelease(ctx context.Context, req p.DeskReleaseRequest) (p.D
 	}
 
 	if refused {
+		// Name every group failure so the caller sees the full unconfirmed
+		// set, not only the keys it asked about.
+		failedKeys := make([]string, 0, len(groupFails))
+		for k := range groupFails {
+			failedKeys = append(failedKeys, k)
+		}
+		sort.Strings(failedKeys)
+		groupNote := ""
+		if len(failedKeys) > 0 {
+			parts := make([]string, 0, len(failedKeys))
+			for _, k := range failedKeys {
+				parts = append(parts, k+": "+groupFails[k])
+			}
+			groupNote = "whole-group fact check failed (" + strings.Join(parts, "; ") + ")"
+		} else {
+			groupNote = "the persisted current association map does not match the series' durable records exactly"
+		}
 		items := make([]p.DeskItemResult, 0, len(req.Keys))
 		for _, key := range req.Keys {
 			rec, ok := st.Items[key]
 			res := p.DeskItemResult{Key: key, State: p.DeskItemUnknown,
-				Warnings: []string{"the persisted current association map or the whole-group fact check does not match the series' durable records exactly; no label was touched"}}
+				Warnings: []string{groupNote + "; no label was touched"}}
 			if ok {
 				res.State, res.IssueID, res.Withdrawn = rec.State, rec.IssueID, rec.Withdrawn
-				if warn, ok := groupFails[key]; ok {
+				if warn, bad := groupFails[key]; bad {
 					res.Warnings = []string{warn}
 				}
 			}
@@ -911,6 +1032,18 @@ func (s *Server) deskReleaseItem(ctx context.Context, scope p.DeskScope, revisio
 		res.State = p.DeskItemReleased
 		return res, nil
 	}
+	if rec.State == p.DeskItemReused {
+		// A reuse never carried the ignore label and never gets a create
+		// receipt: no label write, no receipt — the reused issue follows
+		// the ordinary claim rules already, and its recorded state stays.
+		current, e := s.hosts[scope.Project].Get(ctx, rec.IssueID)
+		if e != nil || current.ID != rec.IssueID || current.Closed {
+			res.Warnings = append(res.Warnings, "the reuse target could not be confirmed on the backend; nothing was touched")
+			return res, nil
+		}
+		res.Warnings = append(res.Warnings, "reused issue: already claimable by the ordinary rules; no label write and no receipt")
+		return res, nil
+	}
 	if rec.State != p.DeskItemCreated && rec.State != p.DeskItemReused {
 		res.Warnings = append(res.Warnings, "the item is not confirmed created or reused; nothing was released")
 		return res, nil
@@ -949,7 +1082,7 @@ func (s *Server) deskReleaseItem(ctx context.Context, scope p.DeskScope, revisio
 		return res, nil
 	}
 	ids := deskResolvedIDs(st)
-	for _, dep := range rec.Intent.DependsOn {
+	for _, dep := range rec.DependsOn {
 		if depID := ids[dep]; depID != "" && !deskHasDependsOnRef(current.Body, scope.Project, depID) {
 			res.Warnings = append(res.Warnings, "the issue body does not carry the Depends-on reference to prerequisite "+dep+"; the label was left unchanged")
 			return res, nil
