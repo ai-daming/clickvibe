@@ -393,6 +393,11 @@ export type DeskItemStateView = 'pending' | 'created' | 'reused' | 'released' | 
 export interface ScopeItemOutcomeView {
   local_id: string
   key?: string
+  // Durable item title captured from the authorizing scope at start time.
+  // Local ids can repeat across starts, and an unconfirmed item has no issue
+  // ID to join, so a previous group's title never comes from the current
+  // active scope.
+  title?: string
   state: DeskItemStateView
   issue_id?: string
   reused?: boolean

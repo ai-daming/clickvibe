@@ -1622,6 +1622,7 @@ function ProjectDesk({
                       : null
                   }
                   onOpenIssue={openItem}
+                  itemFor={itemFacts}
                   {...approval}
                 />
               </section>
