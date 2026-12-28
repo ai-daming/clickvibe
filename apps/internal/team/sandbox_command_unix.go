@@ -26,7 +26,7 @@ func sandboxCommand(ctx context.Context, argv []string, dir string, writable, en
 }
 
 func sandboxCommandReadOnly(ctx context.Context, argv []string, dir string, writable, env []string, duplex, readOnlyDir bool) (*exec.Cmd, func() error, error) {
-	boxed, runArgv, err := sandboxArgvCommandReadOnly(withSandboxTrustedSelection(ctx), argv, dir, writable, env, readOnlyDir)
+	boxed, runArgv, boxedEnv, err := sandboxArgvCommandReadOnly(withSandboxTrustedSelection(ctx), argv, dir, writable, env, readOnlyDir)
 	if err != nil {
 		return nil, nil, fmt.Errorf("filesystem isolation: %w", err)
 	}
@@ -34,7 +34,7 @@ func sandboxCommandReadOnly(ctx context.Context, argv []string, dir string, writ
 		return nil, nil, fmt.Errorf("filesystem isolation: Codex App Server must run inside the Runner sandbox")
 	}
 	managedCodex(boxed, runArgv)
-	cmd := newCommand(ctx, boxed, dir, env)
-	cmd.Env = env
+	cmd := newCommand(ctx, boxed, dir, boxedEnv)
+	cmd.Env = boxedEnv
 	return cmd, func() error { return nil }, nil
 }

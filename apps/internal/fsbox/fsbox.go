@@ -111,9 +111,14 @@ type Spec struct {
 	// already use) also resolves inside the sandbox, for the launch and all
 	// descendants. Host is validated like any read-only grant; Box must be
 	// an absolute non-root path that does not collide with another bind or
-	// tmpfs and is not covered by a Writable grant. Aliases are read-only;
-	// a writable grant nested inside an alias box composes like the
-	// read-only-parent case of Writable.
+	// tmpfs and is not covered by a Writable grant. Aliases are read-only
+	// unless Writable is set; a writable alias binds its host directory
+	// read-write at the sandbox spelling (the managed identity home is
+	// pinned at a short box path so host path length never leaks into the
+	// sandboxed environment, Issue #1017). A writable grant nested inside an
+	// alias box composes like the read-only-parent case of Writable; a
+	// read-only grant inside a writable alias fails closed, because the
+	// writable box bind would override it.
 	Aliases []Alias
 	// Symlinks creates sandbox-visible symlinks (not binds) for authorized
 	// canonical files: Link is the new sandbox path and Target the sandbox
@@ -137,10 +142,13 @@ type Symlink struct {
 }
 
 // Alias pairs the authorized host path of one grant with the sandbox path
-// it must appear at. Host is bound read-only.
+// it must appear at. Host is bound read-only unless Writable is set, in
+// which case Host must be an existing directory and is bound read-write at
+// the sandbox spelling.
 type Alias struct {
-	Host string
-	Box  string
+	Host     string
+	Box      string
+	Writable bool
 }
 
 // layout is the validated canonical path set of one Spec.
@@ -367,9 +375,15 @@ func validate(spec Spec) (layout, error) {
 		dirBox[b.box] = isDirPath(b.host)
 	}
 	for i, a := range spec.Aliases {
-		host, err := normalizePath(a.Host)
-		if err != nil {
-			return layout{}, fmt.Errorf("fsbox alias[%d] host: %w", i, err)
+		var host string
+		var herr error
+		if a.Writable {
+			host, herr = normalizeDir(a.Host)
+		} else {
+			host, herr = normalizePath(a.Host)
+		}
+		if herr != nil {
+			return layout{}, fmt.Errorf("fsbox alias[%d] host: %w", i, herr)
 		}
 		if err := rejectHomeAncestor(home, host, "fsbox alias host"); err != nil {
 			return layout{}, err
@@ -396,8 +410,13 @@ func validate(spec Spec) (layout, error) {
 		}
 		boxTaken[box] = true
 		dirBox[box] = isDirPath(host)
-		l.readOnly = append(l.readOnly, bind{host, box})
-		cover(l.readOnly[len(l.readOnly)-1])
+		b := bind{host, box}
+		if a.Writable {
+			l.writable = append(l.writable, b)
+		} else {
+			l.readOnly = append(l.readOnly, b)
+		}
+		cover(b)
 	}
 
 	if spec.ReadOnlyDir {
