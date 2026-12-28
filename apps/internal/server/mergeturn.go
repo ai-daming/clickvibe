@@ -304,6 +304,12 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 	// same transition, the interruption is charged exactly once, and a
 	// lease that meanwhile got renewed or released stays untouched — the
 	// dispatched job may still be running, like a reclaim would judge.
+	// No revival can slip between this live check and the dispatch below:
+	// a genuine tick that would bring an expired lease back takes the same
+	// keyed issue lock this turn already holds, and a lease that is still
+	// live renews without that lock but returned above — the bounded
+	// synthesis and fact reads below stay inside the same authoritative
+	// window without widening the race.
 	if slot.Stage == laneVerify {
 		s.leases.Lock()
 		l := s.active[expiredKey]
@@ -322,8 +328,7 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 		}
 	}
 	plat, declared := claimPlatformOf(ctx)
-	facts := claimFactsTree(ctx, pr.Path, base, tip, true)
-	if reason := platformDispatchBlock(s.claimEnvironment(ctx, pr, head.id, facts), plat, declared); reason != "" {
+	if reason := platformDispatchBlock(s.claimEnvironment(ctx, pr, head.id, base, tip, true), plat, declared); reason != "" {
 		if slot.Stage == laneVerify {
 			// The interrupted round was already charged above; persist that
 			// transition exactly once, in place, before the platform block

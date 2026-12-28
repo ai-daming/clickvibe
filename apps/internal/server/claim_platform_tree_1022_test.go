@@ -2,6 +2,10 @@ package server
 
 import (
 	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -224,13 +228,14 @@ func parkConditioned(t *testing.T, s *Server, f *fixture, pr p.Project, targetJS
 	return j, head, nil
 }
 
-// A merge conflict, an unsupported git or any synthesis read failure keeps
-// the original semantics: claimFactsTree falls back to the target tip under
-// the fail-open advisory recognition, so the dispatch is neither blocked by
-// phantom conditions nor crashed. The read-only reproduction itself is
+// A merge conflict, an unsupported git or any synthesis read failure
+// reports the dispatch-time facts as undetermined: no tree is named, so
+// the target tip's conditions are never passed off as the synthesized
+// tree's proof — a candidate that lifts exactly those conditions would
+// otherwise be judged against them. The read-only reproduction itself is
 // judged directly here — a real lane conflict is unreachable at this gate
 // because the affected-scope guard withdraws the candidate first.
-func TestSynthTreeSHAConflictFallsBackToBase(t *testing.T) {
+func TestSynthTreeSHAConflictReportsUndetermined(t *testing.T) {
 	t.Parallel()
 	_, _, pr, _ := setup(t, false)
 	ctx := t.Context()
@@ -246,23 +251,100 @@ func TestSynthTreeSHAConflictFallsBackToBase(t *testing.T) {
 	}
 	x := child("x side", "x wins")
 	y := child("y side", "y wins")
-	if _, ok := synthTreeSHA(ctx, pr.Path, x, y); ok {
-		t.Fatal("conflicting sides must not synthesize a tree")
+	if _, _, cleanup, err := claimFactsTree(ctx, pr.Path, x, y, true); err == nil {
+		t.Fatal("conflict proves nothing: no facts tree may be named")
+	} else if cleanup != nil {
+		cleanup()
 	}
 	clean := child("clean", "line one")
-	tree, ok := synthTreeSHA(ctx, pr.Path, x, clean)
-	if !ok || tree == "" {
-		t.Fatalf("a clean merge synthesizes a tree: %q %v", tree, ok)
+	tree, err := synthTreeSHA(ctx, pr.Path, x, clean)
+	if err != nil || tree == "" {
+		t.Fatalf("a clean merge synthesizes a tree: %q %v", tree, err)
 	}
-	if got := claimFactsTree(ctx, pr.Path, x, y, true); got != x {
-		t.Fatalf("conflict keeps the tip facts: %q", got)
+	if _, tree, _, err := claimFactsTree(ctx, pr.Path, x, "", false); err != nil || tree != x {
+		t.Fatalf("no head keeps the baseline facts: %q %v", tree, err)
 	}
-	if got := claimFactsTree(ctx, pr.Path, base, "", false); got != base {
-		t.Fatalf("no head keeps the baseline facts: %q", got)
+	if _, tree, _, err := claimFactsTree(ctx, pr.Path, base, clean, false); err != nil || tree != clean {
+		t.Fatalf("a resumed round uses its actual head: %q %v", tree, err)
 	}
-	if got := claimFactsTree(ctx, pr.Path, base, clean, false); got != clean {
-		t.Fatalf("a resumed round uses its actual head: %q", got)
+}
+
+// A repository that pins a custom merge driver through .gitattributes —
+// with the driver defined in the repository config or the global config —
+// can never make the dispatch-time synthesis execute anything: the
+// disposable bare repository has no configuration to resolve the driver
+// name with and git runs no driver there at all, objects land only in the
+// disposable store, and the content-level conflict the driver would have
+// masked reports as an undetermined synthesis instead.
+func TestSynthTreeSANeverRunsMergeDriver(t *testing.T) {
+	_, _, pr, _ := setup(t, false)
+	ctx := t.Context()
+	write(t, pr.Path, "package.json", `{}`)
+	f := commitAll(t, pr)
+	marker := filepath.Join(pr.Path, "DRIVER-RAN")
+	// An in-tree attribute naming the driver, both in the base and on the
+	// sides that change the pinned file with conflicting content.
+	write(t, pr.Path, ".gitattributes", "package.json merge=evil\n")
+	gitTest(t, pr.Path, "add", "-A")
+	base := gitTest(t, pr.Path, "commit-tree", gitTest(t, pr.Path, "write-tree"),
+		"-p", f, "-m", "attributes pinned")
+	gitTest(t, pr.Path, "update-ref", "refs/heads/t", base)
+	child := func(msg, content string) string {
+		write(t, pr.Path, "package.json", content)
+		gitTest(t, pr.Path, "add", "-A")
+		tree := gitTest(t, pr.Path, "write-tree")
+		h := gitTest(t, pr.Path, "commit-tree", tree, "-p", base, "-m", msg)
+		resetIndex(t, pr.Path)
+		return h
 	}
+	x := child("x side", `{"a":1}`)
+	y := child("y side", `{"a":2}`)
+	gitTest(t, pr.Path, "config", "merge.evil.driver", "touch "+marker+" && true")
+
+	if _, err := synthTreeSHA(ctx, pr.Path, x, y); err == nil {
+		t.Fatal("a conflicting pinned file proves nothing: no tree may be named")
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the repository-defined driver must never execute: %v", err)
+	}
+	// An ambient global configuration naming the same driver is overridden
+	// by the neutralized command environment: the synthesis never reads it.
+	evil := filepath.Join(t.TempDir(), "evil.config")
+	write(t, filepath.Dir(evil), filepath.Base(evil),
+		"[merge \"evil\"]\n\tdriver = touch "+marker+" && true\n")
+	t.Setenv("GIT_CONFIG_GLOBAL", evil)
+	if _, _, cleanup, err := claimFactsTree(ctx, pr.Path, x, y, true); err == nil {
+		t.Fatal("an ambient global driver proves nothing either")
+	} else if cleanup != nil {
+		cleanup()
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the global driver must never execute: %v", err)
+	}
+	// Objects the synthesis writes stay out of the project store. Two
+	// independent changes synthesize a tree that exists nowhere else.
+	if _, err := synthTreeSHA(ctx, pr.Path, base, x); err != nil {
+		t.Fatal("a clean merge still synthesizes: candidate-added state must be judged")
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("no synthesis step may run the driver: %v", err)
+	}
+	write(t, pr.Path, "package.json", `{}`)
+	write(t, pr.Path, "other.json", `{}`)
+	gitTest(t, pr.Path, "add", "-A")
+	w := gitTest(t, pr.Path, "commit-tree", gitTest(t, pr.Path, "write-tree"), "-p", base, "-m", "w side")
+	resetIndex(t, pr.Path)
+	_, tree, cleanup, err := claimFactsTree(ctx, pr.Path, x, w, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", pr.Path, "cat-file", "-t", tree).CombinedOutput(); err == nil {
+		t.Fatalf("the synthesized tree must not land in the project store: %s %s", tree, out)
+	}
+	if out, err := exec.Command("git", "-C", pr.Path, "cat-file", "-t", base).CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "commit" {
+		t.Fatalf("the project store still serves its own objects: %q %v", out, err)
+	}
+	cleanup()
 }
 
 // renewOnGetHost renews a lease the moment the lane reads the issue — the
