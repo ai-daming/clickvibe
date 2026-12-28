@@ -30,7 +30,7 @@ const scope: ActiveScopeView = {
 const doneGroup: StartGroupView = {
   id: 'g1',
   round: 'r-scope-1',
-  revision: 'rev-1',
+  revision: 101,
   phase: 'done',
   updated_at: '2025-01-01T01:00:00Z',
   items: [
@@ -43,7 +43,7 @@ const doneGroup: StartGroupView = {
 const partialGroup: StartGroupView = {
   id: 'g2',
   round: 'r-scope-2',
-  revision: 'rev-2',
+  revision: 102,
   phase: 'failed',
   reason: '第 2 项创建结果未确认，已停止后续写入',
   updated_at: '2025-01-01T02:00:00Z',

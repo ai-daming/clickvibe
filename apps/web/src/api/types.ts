@@ -406,7 +406,7 @@ export interface ScopeItemOutcomeView {
 export interface StartGroupView {
   id: string
   round: string
-  revision?: string
+  revision?: number
   items: ScopeItemOutcomeView[]
   phase: 'running' | 'done' | 'failed'
   reason?: string
