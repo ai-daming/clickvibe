@@ -3,6 +3,7 @@ package intake
 import (
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // sandboxModelArgv wraps the fully resolved model launch argv in the
@@ -18,11 +19,12 @@ var sandboxModelArgv = func(argv []string, dir, workDir string, writable, readab
 
 // modelSandboxWritable collects the directories this model call already
 // writes in the current role: the per-call temp work directory (managed
-// HOME/TMPDIR, per-call CLI state, lock files), the durable private CLI
-// state directory of a conversation and the captured call spool directory.
-// Nothing else gains a write grant — the role's write scope stays exactly
-// as it was.
-func modelSandboxWritable(dir, stateDir string, call *captureCall) []string {
+// HOME/TMPDIR, per-call CLI state, lock files) and the private CLI state
+// directory of a conversation or captured call. The call evidence spool
+// directory itself gains no grant: when capture exists the private state
+// directory already lives inside it, the occupancy lock is an open file
+// handle, and every other spool write belongs to Intake, not to the CLI.
+func modelSandboxWritable(dir, stateDir string) []string {
 	var out []string
 	add := func(p string) {
 		if p != "" {
@@ -31,49 +33,32 @@ func modelSandboxWritable(dir, stateDir string, call *captureCall) []string {
 	}
 	add(dir)
 	add(stateDir)
-	if call != nil {
-		add(call.dir)
-	}
 	return out
 }
 
 // modelSandboxReadable collects the explicit read grants of one model call:
-// the real directory of the resolved model executable and the conversation
-// working directory as a read-only grant (the CLI reads its cwd but must
-// not write it). It deliberately does NOT grant the controlled PATH's
-// ambient host entries: sanitizing their syntax does not authorize their
-// content, and a recursive read of such an entry (or of an executable's
-// parent reached through it) can expose the operator's personal home or
-// another data folder. Only the exact resolved executable location is
-// granted; additional installation roots would need explicit authorization
-// they do not have today. A candidate that does not exist grants nothing;
-// a symlinked candidate grants its resolved real location, never the link.
-// No host-home, cache or other identity directory is added here.
-func modelSandboxReadable(exe, workDir string) []string {
-	var out []string
-	if exe != "" {
-		out = append(out, filepath.Dir(exe))
+// the fully resolved model executable as an exact regular file and nothing
+// else. It deliberately does NOT grant the controlled PATH's ambient host
+// entries, the executable's parent directory (that would recursively grant
+// e.g. the operator's home or Downloads just because a CLI lives there), or
+// the conversation working directory (the sandbox already reads its own dir
+// argument, so a separate grant would duplicate it). A candidate that does
+// not exist grants nothing; a symlinked candidate grants its resolved real
+// location as a file, never the link's directory and never the link.
+func modelSandboxReadable(exe string) []string {
+	if exe == "" {
+		return nil
 	}
-	if workDir != "" {
-		out = append(out, workDir)
+	real, ok := sandboxReadCandidate(exe)
+	if !ok {
+		return nil
 	}
-	seen := map[string]bool{}
-	var grants []string
-	for _, p := range out {
-		real, ok := sandboxReadCandidate(p)
-		if !ok || seen[real] {
-			continue
-		}
-		seen[real] = true
-		grants = append(grants, real)
-	}
-	return grants
+	return []string{real}
 }
 
 // sandboxReadCandidate resolves one read-grant candidate to an existing,
-// non-root, absolute directory. Everything else is skipped: a nonexistent
-// PATH entry can contain neither the CLI nor a tool, and the filesystem
-// root is never granted.
+// non-root, absolute regular file or directory. Everything else is skipped:
+// the filesystem root is never granted, and neither is a special file.
 func sandboxReadCandidate(p string) (string, bool) {
 	if p == "" || !filepath.IsAbs(p) {
 		return "", false
@@ -87,8 +72,21 @@ func sandboxReadCandidate(p string) (string, bool) {
 		return "", false
 	}
 	fi, err := os.Stat(real)
-	if err != nil || !fi.IsDir() {
+	if err != nil || (!fi.IsDir() && !fi.Mode().IsRegular()) {
 		return "", false
 	}
 	return real, true
+}
+
+// sandboxApplyIsolationFailure reports whether a launch failure is the
+// macOS sandbox wrapper failing to apply its boundary (#1016): the wrapped
+// argv starts with the sandbox-exec wrapper and its stderr opens with the
+// wrapper's own sandbox_apply diagnostic. A plain CLI that merely prints
+// "sandbox_apply" somewhere in its stderr (or exits 71 with its own text,
+// or runs on any platform where nothing was wrapped) stays a model failure.
+func sandboxApplyIsolationFailure(wrappedArgv0, stderr string) bool {
+	if filepath.Base(wrappedArgv0) != "sandbox-exec" {
+		return false
+	}
+	return strings.HasPrefix(strings.TrimLeft(stderr, " \t"), "sandbox-exec: sandbox_apply:")
 }

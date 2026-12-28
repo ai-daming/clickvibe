@@ -12,10 +12,11 @@ func init() { sandboxModelArgv = sandboxModelArgvDarwin }
 
 // sandboxModelArgvDarwin wraps the normal independent model launch in the
 // shared Darwin read-boundary profile (#1016): the call's existing writes
-// (temp work directory, private CLI state, call spool) stay writable and
-// the only explicit read grants are the resolved executable directory and
-// the conversation work directory; every other read under the personal home
-// is system-denied — including for descendant processes.
+// (temp work directory, private CLI state) stay writable and the only
+// explicit read grant is the fully resolved executable as an exact file —
+// never its parent directory, an ambient PATH entry, or a duplicate of the
+// sandbox's own dir argument; every other read under the personal home is
+// system-denied — including for descendant processes.
 //
 // When the process cwd is the per-call temp dir itself (dir == workDir) the
 // write grant on that dir already carries its read, so plain SandboxArgvRead

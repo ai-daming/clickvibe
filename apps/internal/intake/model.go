@@ -846,15 +846,16 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	}
 	launchArgs = append([]string{exe}, launchArgs[1:]...)
 	// #1016: on macOS the launch runs inside the shared team sandbox — the
-	// role's existing writes (temp work directory, private CLI state, call
-	// spool) stay writable, the resolved executable directory and the
-	// conversation work directory are the only explicit read grants (ambient
-	// PATH entries are never granted), and everything else under the personal
-	// home is system-denied. A boundary error refuses the launch; it never
-	// degrades to an unprotected start, and recovery re-uses this same entry.
+	// role's existing writes (temp work directory, private CLI state) stay
+	// writable, the resolved executable itself is the only explicit read
+	// grant (never its parent directory, ambient PATH entries, or a duplicate
+	// of the sandbox's own dir argument), and everything else under the
+	// personal home is system-denied. A boundary error refuses the launch;
+	// it never degrades to an unprotected start, and recovery re-uses this
+	// same entry.
 	boxed, serr := sandboxModelArgv(launchArgs, dir, workDir,
-		modelSandboxWritable(dir, stateDir, call),
-		modelSandboxReadable(exe, workDir))
+		modelSandboxWritable(dir, stateDir),
+		modelSandboxReadable(exe))
 	if serr != nil {
 		return fail("error", causef("model", m.secrets, serr))
 	}
@@ -988,9 +989,12 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 			}
 			// A wrapper sandbox_apply failure is an isolation failure, not a
 			// model failure: the CLI never ran and nothing unprotected happened.
-			// Name the isolation and the recovery so the diagnostic matches the
-			// construction-time refusal instead of reading as a CLI crash.
-			if strings.Contains(stderrCause(), "sandbox_apply") {
+			// Only the wrapped sandbox-exec's own opening diagnostic counts —
+			// a plain CLI that merely prints "sandbox_apply" anywhere in its
+			// stderr, or any launch on a platform without the wrapper, stays a
+			// model failure. The wording names the isolation and the same-entry
+			// recovery instead of reading as a CLI crash.
+			if sandboxApplyIsolationFailure(launchArgs[0], stderrCause()) {
 				detail = "macOS 文件系统隔离应用失败，模型未启动（恢复后用同一入口重试）: " + detail
 			}
 			reason := "model launch failed"

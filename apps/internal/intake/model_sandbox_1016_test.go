@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	"testing"
@@ -20,20 +21,20 @@ import (
 
 func TestModelSandboxGrantCollections1016(t *testing.T) {
 	dir := t.TempDir()
-	call := &captureCall{dir: filepath.Join(dir, "spool")}
 	state := filepath.Join(dir, "cli-state", "codex")
 
-	writable := modelSandboxWritable(dir, state, call)
-	if len(writable) != 3 || writable[0] != dir || writable[1] != state || writable[2] != call.dir {
-		t.Fatalf("writable grants = %v, want temp dir, private state and call spool", writable)
+	writable := modelSandboxWritable(dir, state)
+	if len(writable) != 2 || writable[0] != dir || writable[1] != state {
+		t.Fatalf("writable grants = %v, want temp dir and private state only", writable)
 	}
-	if got := modelSandboxWritable(dir, "", nil); len(got) != 1 || got[0] != dir {
-		t.Fatalf("writable grants without state/call = %v, want only the temp dir", got)
+	if got := modelSandboxWritable(dir, ""); len(got) != 1 || got[0] != dir {
+		t.Fatalf("writable grants without state = %v, want only the temp dir", got)
 	}
 
-	// Read grants: ONLY the resolved executable's real directory and the
-	// work dir — ambient controlled-PATH entries are never granted, because
-	// sanitizing their syntax does not authorize their content.
+	// Read grants: ONLY the resolved executable itself as an exact file —
+	// never its parent directory (that would recursively expose the private
+	// sibling), an ambient PATH entry, or the work dir (already carried by
+	// the sandbox's own dir argument).
 	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -42,45 +43,45 @@ func TestModelSandboxGrantCollections1016(t *testing.T) {
 		t.Fatal(err)
 	}
 	exe := filepath.Join(dir, "bin", "codex")
-	grants := modelSandboxReadable(exe, dir)
-	want := map[string]bool{
-		filepath.Join(dir, "bin"): false,
-		dir:                       false,
-	}
-	for _, g := range grants {
-		if _, ok := want[g]; !ok {
-			t.Fatalf("unexpected read grant %q (grants=%v) — ambient dir %q must not be granted", g, grants, ambient)
-		}
-		want[g] = true
-	}
-	for g, seen := range want {
-		if !seen {
-			t.Fatalf("missing expected read grant %q (grants=%v)", g, grants)
-		}
-	}
-	if len(grants) != len(want) {
-		t.Fatalf("read grants not deduplicated: %v", grants)
-	}
-
-	// Grant candidates resolve through the shared helper: a symlinked
-	// candidate resolves to its real location, never the link; the
-	// filesystem root and non-directories grant nothing.
-	link := filepath.Join(dir, "link")
-	target := filepath.Join(dir, "real-target")
-	if err := os.MkdirAll(target, 0o700); err != nil {
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	grants := modelSandboxReadable(exe)
+	if len(grants) != 1 || grants[0] != exe {
+		t.Fatalf("read grants = %v, want exactly the resolved executable %q — its parent dir must not be granted", grants, exe)
+	}
+	if got := modelSandboxReadable(""); got != nil {
+		t.Fatalf("empty executable granted %v", got)
+	}
+	if got := modelSandboxReadable(filepath.Join(dir, "bin", "missing")); got != nil {
+		t.Fatalf("missing executable granted %v", got)
+	}
+
+	// A symlinked candidate resolves to its real location as a file, never
+	// the link's directory and never the link; the filesystem root and a
+	// special file grant nothing.
+	target := filepath.Join(dir, "outside", "real-codex")
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "bin", "linked-codex")
 	if err := os.Symlink(target, link); err != nil {
 		t.Skip("symlinks unavailable: ", err)
 	}
-	if real, ok := sandboxReadCandidate(link); !ok || real != target {
-		t.Fatalf("symlinked candidate resolved to %q (%v), want %q", real, ok, target)
-	}
-	if _, ok := sandboxReadCandidate(exe); ok {
-		t.Fatalf("non-directory %q was accepted as a grant candidate", exe)
+	if got := modelSandboxReadable(link); len(got) != 1 || got[0] != target {
+		t.Fatalf("symlinked executable granted %v, want the resolved real file %q only", got, target)
 	}
 	if _, ok := sandboxReadCandidate(string(filepath.Separator)); ok {
 		t.Fatal("filesystem root was accepted as a grant candidate")
+	}
+	fifo := filepath.Join(dir, "pipe")
+	if err := syscall.Mkfifo(fifo, 0o600); err == nil {
+		if _, ok := sandboxReadCandidate(fifo); ok {
+			t.Fatal("a FIFO was accepted as a grant candidate")
+		}
 	}
 }
 
@@ -155,14 +156,17 @@ echo '{"type":"turn.completed"}'`)
 		t.Fatalf("the per-call temp dir is missing from writable grants: %v", capturedWritable)
 	}
 	// Non-session shape: the model cwd IS the per-call temp dir, and the
-	// only read grants are the resolved executable directory and that cwd.
+	// only explicit read grant is the resolved executable itself as an
+	// existing regular file — the cwd arrives through the sandbox's dir
+	// argument, never as a duplicate read grant.
 	if capturedWorkDir != capturedDir {
 		t.Fatalf("work dir = %q, want the per-call temp dir %q", capturedWorkDir, capturedDir)
 	}
-	for _, r := range capturedReadable {
-		if r != capturedDir && r != capturedReadable[0] {
-			t.Fatalf("unexpected read grant %q (all=%v) — only the exe dir and the cwd may be granted", r, capturedReadable)
-		}
+	if len(capturedReadable) != 1 {
+		t.Fatalf("read grants = %v, want exactly the resolved executable", capturedReadable)
+	}
+	if fi, err := os.Stat(capturedReadable[0]); err != nil || !fi.Mode().IsRegular() {
+		t.Fatalf("read grant %q is not an existing regular file: %v", capturedReadable[0], err)
 	}
 }
 
@@ -200,9 +204,10 @@ func TestModelSandboxLaunchSameEntryRecovery1016(t *testing.T) {
 	}
 }
 
-// A wrapper sandbox_apply failure at exec time is reported as an isolation
-// failure naming the non-start and the same-entry recovery — not as a
-// generic CLI crash.
+// Only the wrapped sandbox-exec's own opening sandbox_apply diagnostic is
+// an isolation failure. A plain CLI that merely prints "sandbox_apply"
+// anywhere in its stderr — or any launch whose argv was never wrapped —
+// stays a model failure; other platforms are unchanged (nothing is wrapped).
 func TestModelSandboxApplyFailureDiagnostic1016(t *testing.T) {
 	script := issueTestWriteScript(t, "codex", `echo 'sandbox_apply: Operation not permitted' >&2
 exit 1`)
@@ -212,9 +217,28 @@ exit 1`)
 	m := &modelRunner{argv: []string{script, "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"}, timeout: 10 * time.Second}
 	_, err := m.invoke(context.Background(), "work_intent", "apply probe", modeltools.Handler{})
 	if err == nil {
-		t.Fatal("a sandbox_apply failure must fail the launch")
+		t.Fatal("a sandbox_apply-printing CLI must still fail the launch")
 	}
-	if !strings.Contains(err.Error(), "文件系统隔离应用失败") || !strings.Contains(err.Error(), "未启动") {
-		t.Fatalf("sandbox_apply failure does not name the isolation and non-start: %v", err)
+	if strings.Contains(err.Error(), "文件系统隔离应用失败") {
+		t.Fatalf("a plain CLI's stderr was misclassified as an isolation failure: %v", err)
+	}
+}
+
+func TestModelSandboxApplyClassification1016(t *testing.T) {
+	wrapper := "sandbox-exec: sandbox_apply: Operation not permitted\n"
+	if !sandboxApplyIsolationFailure("/usr/bin/sandbox-exec", wrapper) {
+		t.Fatal("the wrapper's own opening diagnostic is an isolation failure")
+	}
+	for name, tc := range map[string]struct {
+		argv0, stderr string
+	}{
+		"plain cli":           {"/home/op/bin/codex", wrapper},
+		"mid substring":       {"/usr/bin/sandbox-exec", "cli log: sandbox_apply: Operation not permitted\n"},
+		"other wrapper error": {"/usr/bin/sandbox-exec", "sandbox-exec: profile invalid: parse error\n"},
+		"empty stderr":        {"/usr/bin/sandbox-exec", ""},
+	} {
+		if sandboxApplyIsolationFailure(tc.argv0, tc.stderr) {
+			t.Fatalf("%s was classified as an isolation failure", name)
+		}
 	}
 }
