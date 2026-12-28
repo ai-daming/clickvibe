@@ -78,3 +78,59 @@ func TestResolveShellInlineSubshell(t *testing.T) {
 	wantFact(t, s, Fact{Kind: FactHard, Tool: "go", Constraint: "1.27.4",
 		Origin: Origin{File: "apps/go.mod", Entry: 0}})
 }
+
+// Nested subshell scope (issue #1020 round 4 review): the group stack is
+// carried across lines, so an inner `( ... )` opens and closes its own
+// scope and its `)` never pops the outer group — commands after the
+// inner close resolve in the outer group's directory, and commands after
+// the outer close resolve in the caller's directory.
+func TestResolveShellNestedSubshell(t *testing.T) {
+	build := "#!/bin/sh\n(\ncd web\n(\ncd nested\n)\ngo build ./cmd/x\n)\ngo build ./cmd/y\n"
+	files := map[string]string{
+		"apps/build.sh":          build,
+		"apps/go.mod":            "module outer\n\ngo 1.27.4\n",
+		"apps/web/go.mod":        "module web\n\ngo 1.26.0\n",
+		"apps/web/nested/go.mod": "module nested\n\ngo 1.25.0\n",
+	}
+	s := Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"./build.sh"}, Dir: "apps"},
+	})
+	// Inside the inner group the directory is apps/web/nested; after the
+	// inner close it is apps/web; after the outer close it is apps. The
+	// probe shape runs `go build` only after the inner close, so the
+	// nested go.mod never yields a fact and neither does the outer one
+	// leak into the web scope.
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "go", Constraint: "1.26.0",
+		Origin: Origin{File: "apps/web/go.mod", Entry: 0}})
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "go", Constraint: "1.27.4",
+		Origin: Origin{File: "apps/go.mod", Entry: 0}})
+	// Exactly one go fact per directory: no leaked duplicates.
+	seen := map[string]int{}
+	for _, f := range s.Facts {
+		if f.Tool == "go" {
+			seen[f.Origin.File]++
+		}
+	}
+	for file, n := range seen {
+		if n != 1 {
+			t.Fatalf("go fact from %s reported %d times: %+v", file, n, s.Facts)
+		}
+	}
+	if len(seen) != 2 {
+		t.Fatalf("unexpected go fact set: %+v", s.Facts)
+	}
+
+	// A command inside the inner group resolves in its own directory:
+	// the inner scope is real, not merely pass-through.
+	build = "#!/bin/sh\n(\ncd web\n(\ncd nested\ngo build ./cmd/n\n)\ngo build ./cmd/x\n)\ngo build ./cmd/y\n"
+	files["apps/build.sh"] = build
+	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"./build.sh"}, Dir: "apps"},
+	})
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "go", Constraint: "1.25.0",
+		Origin: Origin{File: "apps/web/nested/go.mod", Entry: 0}})
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "go", Constraint: "1.26.0",
+		Origin: Origin{File: "apps/web/go.mod", Entry: 0}})
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "go", Constraint: "1.27.4",
+		Origin: Origin{File: "apps/go.mod", Entry: 0}})
+}

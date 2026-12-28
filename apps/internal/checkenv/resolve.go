@@ -544,13 +544,17 @@ func (r *resolver) traceScript(e Entry, arg string, dir string, args []string) {
 	// Subshell boundaries. Any `(` group scopes its cd changes: the body
 	// runs in a child directory scope and the matching `)` restores the
 	// outer directory — whether the group closes on the same line
-	// (`( cd web && npm ci )`, with or without spaces) or spans several
-	// lines. Quoted text and command substitutions (`$(...)`) are never
-	// subshell groups. A line whose parentheses this tracer cannot scope
-	// (a mid-line group, a stray close, an unterminated quote) narrows to
-	// an explicit unknown: it derives no directory-relative facts rather
+	// (`( cd web && npm ci )`, with or without spaces), spans several
+	// lines, or nests (`( cd web; ( cd nested; ) ... )`): one scanner
+	// carries the group stack across lines, so each group enters and
+	// exits its own scope and an inner close never pops an outer one.
+	// Quoted text and command substitutions (`$(...)`) never open a
+	// group. A line this scanner cannot scope (an unterminated quote or
+	// a stray close) narrows to an explicit unknown and stops deriving
+	// directory facts: it derives no directory-relative facts rather
 	// than wrong ones.
-	depth := 0
+	var groups shellGroupState
+	scoped := true
 	var runSegments func(seg string)
 	runSegments = func(seg string) {
 		seg = strings.TrimSpace(seg)
@@ -569,49 +573,27 @@ func (r *resolver) traceScript(e Entry, arg string, dir string, args []string) {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		for line != "" {
-			if depth > 0 {
-				// Inside a multi-line group: the body runs in the child
-				// scope until the group's closing `)` restores the outer
-				// directory (and any text after it continues the line).
-				body, rest, closed, ok := shellSplitClose(line)
-				if !ok {
-					r.addUnknown(e, "cwd", UnknownUnparsed, p)
-					break
-				}
-				runSegments(body)
-				if !closed {
-					break
-				}
+		if !scoped {
+			break
+		}
+		acts, ok := groups.scanLine(line)
+		if !ok {
+			scoped = false
+			r.addUnknown(e, "cwd", UnknownUnparsed, p)
+			for range groups.depth() {
 				pop()
-				depth--
-				line = strings.TrimSpace(rest)
-				continue
 			}
-			first, last, state := shellScanGroup(line)
-			switch {
-			case state == 1:
-				// A group opens on this line and closes on a later one:
-				// commands before it run outside, the rest is its body.
-				if first > 0 {
-					runSegments(line[:first])
-				}
+			break
+		}
+		for _, a := range acts {
+			if a.text != "" {
+				runSegments(a.text)
+			}
+			if a.open {
 				stack = append(stack, shellScope{cwd, cwdKnown})
-				depth++
-				runSegments(line[first+1:])
-				line = ""
-			case state == 0 && first < 0:
-				runSegments(line)
-				line = ""
-			case state == 0 && first == 0 && last == len(line)-1:
-				// A one-line group: scoped inline.
-				stack = append(stack, shellScope{cwd, cwdKnown})
-				runSegments(line[1:last])
+			}
+			if a.close {
 				pop()
-				line = ""
-			default:
-				r.addUnknown(e, "cwd", UnknownUnparsed, p)
-				line = ""
 			}
 		}
 	}

@@ -173,111 +173,103 @@ found:
 	return bal, quote, cond, bal > 0
 }
 
-// shellScanGroup scans one shell line's parentheses with quoted text
-// (', ", `) and command substitution (`$(...)`) as contexts of their
-// own: their parens never open a subshell group. It returns the index of
-// the top-level group's `(` and of the `)` closing it (-1/-1 when the
-// line has no top-level group), and a state: 0 when the line is fully
-// scanned, 1 when a top-level group stays open past the line (a
-// multi-line group), 2 when the line cannot be scoped (unterminated
-// quote, a stray close, or more than one top-level group).
-func shellScanGroup(line string) (first, last, state int) {
-	first, last = -1, -1
-	var group []bool // parallel to open contexts: true = top-level subshell group
-	quote := byte(0)
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		if quote != 0 {
-			if quote == '"' && c == '\\' {
-				i++
-			} else if c == quote {
-				quote = 0
-			}
-			continue
-		}
-		switch c {
-		case '\'', '"', '`':
-			quote = c
-		case '$':
-			if i+1 < len(line) && line[i+1] == '(' {
-				group = append(group, false)
-				i++
-			}
-		case '(':
-			top := len(group) == 0
-			group = append(group, top)
-			if top {
-				if first >= 0 {
-					return -1, -1, 2
-				}
-				first = i
-			}
-		case ')':
-			if len(group) == 0 {
-				return -1, -1, 2
-			}
-			top := group[len(group)-1]
-			group = group[:len(group)-1]
-			if top {
-				last = i
-			}
-		}
-	}
-	if quote != 0 {
-		return -1, -1, 2
-	}
-	if len(group) > 0 {
-		return first, -1, 1
-	}
-	return first, last, 0
+// shellGroupState carries the subshell-group scan state across the
+// lines of one script: the stack of open parenthesis contexts (true = a
+// real subshell group, false = a command substitution — both are
+// subshells for the shell, but a substitution's parens are part of its
+// own syntax and their contents were never scoped by this tracer, so
+// they stay boundary-neutral) and an unterminated quote.
+type shellGroupState struct {
+	group []bool
+	quote byte
 }
 
-// shellSplitClose splits a line inside a multi-line subshell group at
-// the `)` that closes that group (nested groups and command
-// substitutions are skipped). It returns the body text before the close,
-// the remainder after it, and whether the group closes on this line. ok
-// is false when the line cannot be scanned (unterminated quote, a
-// substitution left open, or a stray close): the caller narrows to an
-// unknown.
-func shellSplitClose(line string) (body, rest string, closed, ok bool) {
-	depth := 1 // the group opened on an earlier line
-	subst := 0
-	quote := byte(0)
+// depth reports how many subshell groups are still open.
+func (st *shellGroupState) depth() int {
+	n := 0
+	for _, g := range st.group {
+		if g {
+			n++
+		}
+	}
+	return n
+}
+
+func (st *shellGroupState) reset() {
+	st.group = nil
+	st.quote = 0
+}
+
+// shellAction is one step of a scanned line: a command text to run at
+// the current scope, and/or a group boundary to apply after (open) or
+// before (close) it.
+type shellAction struct {
+	text        string
+	open, close bool
+}
+
+// scanLine scans one shell line's parentheses with quoted text (', ",
+// `) and command substitution (`$(...)`) as contexts of their own,
+// carrying the group stack across lines. It returns the line's ordered
+// actions — text segments and group opens/closes — and false when the
+// line cannot be scoped (unterminated quote or a stray close), in which
+// case the state is reset and the caller must stop deriving directory
+// facts. Nested groups (`( ( cd x ) )`) open and close their own
+// scopes; the outer group's `)` restores the outer directory only after
+// the inner ones have closed.
+func (st *shellGroupState) scanLine(line string) ([]shellAction, bool) {
+	var acts []shellAction
+	start := 0
+	flush := func(end int) {
+		if end > start {
+			if text := strings.TrimSpace(line[start:end]); text != "" {
+				acts = append(acts, shellAction{text: text})
+			}
+		}
+	}
 	for i := 0; i < len(line); i++ {
 		c := line[i]
-		if quote != 0 {
-			if quote == '"' && c == '\\' {
+		if st.quote != 0 {
+			if st.quote == '"' && c == '\\' {
 				i++
-			} else if c == quote {
-				quote = 0
+			} else if c == st.quote {
+				st.quote = 0
 			}
 			continue
 		}
 		switch c {
 		case '\'', '"', '`':
-			quote = c
+			st.quote = c
 		case '$':
 			if i+1 < len(line) && line[i+1] == '(' {
-				subst++
+				st.group = append(st.group, false)
 				i++
 			}
 		case '(':
-			depth++
+			st.group = append(st.group, true)
+			flush(i)
+			start = i + 1
+			acts = append(acts, shellAction{open: true})
 		case ')':
-			if subst > 0 {
-				subst--
-				continue
+			if len(st.group) == 0 {
+				st.reset()
+				return nil, false
 			}
-			depth--
-			if depth == 0 {
-				return strings.TrimSpace(line[:i]), strings.TrimSpace(line[i+1:]), true, true
+			top := st.group[len(st.group)-1]
+			st.group = st.group[:len(st.group)-1]
+			flush(i)
+			start = i + 1
+			if top {
+				acts = append(acts, shellAction{close: true})
 			}
 		}
 	}
-	if quote != 0 || subst > 0 {
-		return "", "", false, false
+	if st.quote != 0 {
+		st.reset()
+		return nil, false
 	}
-	return line, "", false, true
+	flush(len(line))
+	return acts, true
 }
 
 // jsParenBalance scans one line of code text, carrying a parenthesis
