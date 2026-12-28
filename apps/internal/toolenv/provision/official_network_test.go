@@ -33,7 +33,7 @@ func TestOfficialDistributionsNetwork(t *testing.T) {
 		want  string
 	}{
 		{toolenv.Spec{Tool: toolenv.Go, Version: "1.27.4"}, []string{"version"}, "go1.27.4"},
-		{toolenv.Spec{Tool: toolenv.Node, Version: "22.14.0"}, []string{"--version"}, "v22.14.0"},
+		{toolenv.Spec{Tool: toolenv.Node, Version: "26.13.0"}, []string{"--version"}, "v26.13.0"},
 	}
 	log := &strings.Builder{}
 	for _, c := range checks {
@@ -121,7 +121,7 @@ func TestOfficialDistributionsNetwork(t *testing.T) {
 		}
 	})
 	t.Run("node-script", func(t *testing.T) {
-		inst, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Node, Version: "22.14.0"})
+		inst, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Node, Version: "26.13.0"})
 		if err != nil {
 			t.Fatal(err)
 		}

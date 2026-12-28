@@ -20,11 +20,16 @@ var redirectHostError = errors.New("redirect leaves the official distribution ho
 // restrictedClient builds an HTTP client whose redirects may only touch
 // hosts in allowed (https only, enforced on every hop), with concrete
 // network timeouts.
+//
+// No http.Client.Timeout is set on purpose: Client.Timeout is a wall-clock
+// bound covering the whole exchange including body reads, and a slow but
+// steadily progressing download (a large distribution on a slow link) would
+// be cut off even though it honours the caller's deadline. The overall
+// duration of every attempt is bounded instead by the shared downloadTimeout
+// deadline passed in the request context; the stage timeouts below still end
+// a connection that stalls before or at the response headers.
 func restrictedClient(allowed map[string]bool) *http.Client {
 	return &http.Client{
-		// Overall response-header deadline; body streaming is bounded by
-		// the caller's context and byte limits.
-		Timeout: 60 * time.Second,
 		Transport: &http.Transport{
 			Proxy:                 nil, // never route official downloads through ambient proxies
 			DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
