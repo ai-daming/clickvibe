@@ -34,18 +34,18 @@ func TestPreparePinsJVMUserHome(t *testing.T) {
 }
 
 func TestJVMHomeEnvQuotesSpaceBearingAndBackslashPaths(t *testing.T) {
-	if got, want := JVMHomeEnv("/managed root/home"), `JAVA_TOOL_OPTIONS=-Duser.home="/managed root/home"`; got != want {
-		t.Fatalf("JVMHomeEnv = %q, want %q", got, want)
+	if got, want := jvmHomeEnv("/managed root/home"), `JAVA_TOOL_OPTIONS=-Duser.home="/managed root/home"`; got != want {
+		t.Fatalf("jvmHomeEnv = %q, want %q", got, want)
 	}
 	// A Windows absolute path keeps its separators: the JVM launcher does
 	// not treat backslashes as escapes inside the quoted value (verified on
 	// JDK 21.0.1 and 25.0.2), so no slash rewriting is applied.
-	if got, want := JVMHomeEnv(`C:\Users\Da ming\home`), `JAVA_TOOL_OPTIONS=-Duser.home="C:\Users\Da ming\home"`; got != want {
-		t.Fatalf("JVMHomeEnv = %q, want %q", got, want)
+	if got, want := jvmHomeEnv(`C:\Users\Da ming\home`), `JAVA_TOOL_OPTIONS=-Duser.home="C:\Users\Da ming\home"`; got != want {
+		t.Fatalf("jvmHomeEnv = %q, want %q", got, want)
 	}
 	// The quotes are the JVM launcher's token quoting: they wrap the value
 	// only, so the property value itself never carries quote characters.
-	v := strings.TrimPrefix(JVMHomeEnv("/h"), "JAVA_TOOL_OPTIONS=")
+	v := strings.TrimPrefix(jvmHomeEnv("/h"), "JAVA_TOOL_OPTIONS=")
 	if strings.HasPrefix(v, `"`) || !strings.HasPrefix(v, `-Duser.home="`) {
 		t.Fatalf("pin value %q does not quote only the property value", v)
 	}

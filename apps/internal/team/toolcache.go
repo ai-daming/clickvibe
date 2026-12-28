@@ -73,8 +73,29 @@ func (t *team) toolCacheEnv(tmp string) []string {
 			return privateToolCacheEnv(tmp)
 		}
 	}
-	env = append(env, "MAVEN_OPTS=-Dmaven.repo.local="+repoDir)
+	if mvn := mavenRepoEnv(repoDir); mvn != "" {
+		env = append(env, mvn)
+	}
 	return env
+}
+
+// mavenRepoEnv renders the managed shared-repository redirect for MAVEN_OPTS
+// and "" when the repository path cannot survive the Maven launcher: the
+// bin/mvn shell script expands $MAVEN_OPTS unquoted, so the shell splits on
+// whitespace and does not re-parse embedded quotes or backslashes — a
+// space-bearing repo dir breaks the java argv before Maven starts, no
+// quoting form helps (verified against the launcher's exec line with the
+// system shell), and no Maven distribution exists locally to test one.
+// Rather than break startup, the override is omitted and Maven falls back
+// to its default user.home/.m2/repository — the JVM user.home pin
+// (procenv jvmHomeEnv) already points that inside the managed home, which
+// is writable and task-private, so the boundary holds; only the sharing of
+// the local repo is lost for such roots.
+func mavenRepoEnv(repoDir string) string {
+	if strings.ContainsAny(repoDir, " \t\n\r") {
+		return ""
+	}
+	return "MAVEN_OPTS=-Dmaven.repo.local=" + repoDir
 }
 
 // privateToolCacheEnv builds task-private cache variables under tmp for
@@ -85,7 +106,9 @@ func privateToolCacheEnv(tmp string) []string {
 	for _, spec := range gocache.ToolCacheSpecs {
 		env = append(env, spec.Env+"="+filepath.Join(tmp, spec.Subdir))
 	}
-	env = append(env, "MAVEN_OPTS=-Dmaven.repo.local="+filepath.Join(tmp, gocache.MavenRepoSubdir))
+	if mvn := mavenRepoEnv(filepath.Join(tmp, gocache.MavenRepoSubdir)); mvn != "" {
+		env = append(env, mvn)
+	}
 	return env
 }
 

@@ -1,6 +1,6 @@
 package procenv
 
-// JVMHomeEnv pins the JVM system property user.home to the managed home.
+// jvmHomeEnv pins the JVM system property user.home to the managed home.
 // The HotSpot JVM fills user.home from the account database (getpwuid on
 // Unix, the Windows profile), never from the HOME environment variable —
 // verified locally on JDK 21.0.1, 21.0.13 and 25.0.2 with an isolated
@@ -25,6 +25,6 @@ package procenv
 // the property value. Backslashes are preserved literally inside the
 // quotes, so a Windows absolute path keeps its separators. Both verified
 // against the local JDKs with a space-bearing home.
-func JVMHomeEnv(home string) string {
+func jvmHomeEnv(home string) string {
 	return `JAVA_TOOL_OPTIONS=-Duser.home="` + home + `"`
 }
