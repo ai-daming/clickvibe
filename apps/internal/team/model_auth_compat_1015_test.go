@@ -12,41 +12,50 @@ package team
 //     CLAUDE_CONFIG_DIR: provisionCLI copies the manifest entries into the
 //     identity's private state directory and the launch carries only that
 //     directory's override variable;
-//   - env-backed logins (ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN,
-//     CLAUDE_CODE_OAUTH_TOKEN, ambient OPENAI_API_KEY) are no longer
-//     inherited: passing them in the model environment would hand the
-//     credentials to the CLI's native Bash tool and hooks, which the
-//     invariant "model auth material stays with its identity" forbids. The
-//     supported per-identity mechanism for key-based logins is the CLI's
-//     own provisioned configuration (e.g. Claude settings.json
-//     apiKeyHelper, Pi auth.json, Codex auth.json), which stays inside the
-//     private state directory;
-//   - the CLI's native shell child (Bash tool) inherits the same filtered
-//     environment: no provider credential, no host variable;
+//   - env-backed logins (ANTHROPIC_API_KEY, OPENAI_API_KEY, and the
+//     other documented provider API-key variables) are no longer inherited:
+//     passing them in the model environment would hand the credentials to
+//     the CLI's own shell tool and hooks, which the invariant "model auth
+//     material stays with its identity" forbids. The supported per-identity
+//     mechanism is procenv.ProvisionEnvLogin, which maps a documented
+//     environment login into the private state directory through the CLI's
+//     own native file/helper login (Codex auth.json, Claude settings.json
+//     apiKeyHelper, Pi auth.json) whenever the provisioned state carries
+//     no file login of its own;
+//   - the fixture subprocess shell (a stand-in: it is not the CLI-native
+//     Bash tool, it only proves what a native shell child would inherit)
+//     inherits the same filtered environment: no provider credential, no
+//     host variable; where the test asserts usable auth it reads it from
+//     the subprocess itself, not only from the host side;
 //   - real Git keeps executing with its configured identity through the
 //     trusted-command boundary (scrubEnv), which keeps the host Git
 //     configuration by design.
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	"github.com/ai-daming/clickvibe/apps/internal/sandboxtest"
 )
 
-// fakeModelCLI writes a fake model CLI that dumps its own environment and
-// the environment of a native shell child (the CLI's Bash tool) into the
-// two dump paths given as arguments, simulating a CLI that logs in from
-// its state directory and then spawns project scripts.
+// fakeModelCLI writes a fake model CLI that dumps its own environment,
+// the environment of a fixture subprocess shell, and a state file read
+// inside the process into the dump paths given as arguments. The shell
+// child is a stand-in for the CLI's own shell tool: it proves what a
+// native child environment would contain, not the CLI itself.
 func fakeModelCLI(t *testing.T) string {
 	t.Helper()
 	cli := filepath.Join(t.TempDir(), "fake-cli")
 	const script = `#!/bin/sh
 env | sort > "$1"
 sh -c 'env | sort' > "$2"
+cat "$3" > "$4" 2>/dev/null || :
 `
 	if err := os.WriteFile(cli, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
@@ -113,7 +122,8 @@ func launchFakeMemberModel(t *testing.T, cli, stateKey, state string) (string, s
 	tmp := envValue(env, "TMPDIR")
 	modelDump := filepath.Join(tmp, "model-env")
 	childDump := filepath.Join(tmp, "child-env")
-	argv := []string{cli, modelDump, childDump}
+	authDump := filepath.Join(tmp, "state-auth")
+	argv := []string{cli, modelDump, childDump, filepath.Join(state, "auth.json"), authDump}
 	var out bytes.Buffer
 	if _, err := runModelIsolatedMode(t.Context(), argv, argv, tm.dir, "", env,
 		[]string{"CLICKVIBE_MCP=http://127.0.0.1:1/mcp", "CLICKVIBE_TOOLS=[]"},
@@ -121,6 +131,150 @@ func launchFakeMemberModel(t *testing.T, cli, stateKey, state string) (string, s
 		t.Fatalf("runModelIsolatedMode: %v", err)
 	}
 	return modelDump, childDump, tm.dir
+}
+
+// assertAuthUsableFromSubprocess reads the state auth file the fixture
+// process itself read at runtime, so usable auth is proven from inside the
+// launched process, not only from the host side.
+func assertAuthUsableFromSubprocess(t *testing.T, path, want string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(data), want) {
+		t.Fatalf("the launched process could not read its provisioned auth (%q): %q %v", path, data, err)
+	}
+}
+
+// TestMemberModelLaunchCodexEnvKeyLogin: a Codex identity whose login is
+// the documented OPENAI_API_KEY environment variable keeps working — the
+// variable is mapped into the fresh private state auth.json through the
+// CLI's native file login, the launched process and its fixture subprocess
+// shell read the usable key from there, and the credential itself never
+// appears in any process environment.
+func TestMemberModelLaunchCodexEnvKeyLogin(t *testing.T) {
+	// Isolate the host Codex state: an existing host auth.json file login
+	// (OAuth or API key) correctly governs over the env mapping.
+	t.Setenv("CODEX_HOME", t.TempDir())
+	t.Setenv("OPENAI_API_KEY", "synthetic-key-envlogin-1015")
+	t.Setenv("ANTHROPIC_API_KEY", "ambient-anthropic")
+	t.Setenv("HOST_UNRELATED", "unrelated")
+
+	cli := fakeModelCLI(t)
+	tm := &team{dir: t.TempDir()}
+	key, state, err := privateCLI(tm.dir, []string{"codex", "exec"})
+	if err != nil {
+		t.Fatalf("privateCLI: %v", err)
+	}
+	// The same mapping call the launch path performs (session.go).
+	if err := procenv.ProvisionEnvLogin("codex", state); err != nil {
+		t.Fatalf("ProvisionEnvLogin: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(state, "auth.json")); err != nil {
+		t.Fatalf("provisioned env-login auth.json: %v", err)
+	}
+	modelDump, childDump, launchDir := launchFakeMemberModel(t, cli, key, state)
+	assertCompatEnv(t, modelDump, "model process", key, state, launchDir)
+	assertCompatEnv(t, childDump, "fixture subprocess shell", key, state, launchDir)
+	assertAuthUsableFromSubprocess(t, filepath.Join(envValue(readEnvDump(t, modelDump), "TMPDIR"), "state-auth"), "synthetic-key-envlogin-1015")
+}
+
+// TestMemberModelLaunchClaudeEnvKeyLogin: a Claude identity whose login is
+// the documented ANTHROPIC_API_KEY environment variable keeps working —
+// the key is mapped into the fresh private state as the CLI's native
+// apiKeyHelper configuration, and the fixture subprocess shell executing
+// the helper yields the key while no environment carries the credential.
+func TestMemberModelLaunchClaudeEnvKeyLogin(t *testing.T) {
+	// Isolate the host Claude state with a settings.json that carries other
+	// configuration but no login of its own: the mixed real-world case the
+	// augmentation must serve without touching the host file.
+	home := t.TempDir()
+	claudeDir := filepath.Join(home, ".claude")
+	if err := os.MkdirAll(claudeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(claudeDir, "settings.json"), []byte(`{"model":"claude-x","hooks":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-envlogin-1015")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "ambient-auth-token")
+	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "ambient-oauth")
+	t.Setenv("HOST_UNRELATED", "unrelated")
+
+	cli := fakeModelCLI(t)
+	tm := &team{dir: t.TempDir()}
+	key, state, err := privateCLI(tm.dir, []string{"claude", "-p"})
+	if err != nil {
+		t.Fatalf("privateCLI: %v", err)
+	}
+	if err := procenv.ProvisionEnvLogin("claude", state); err != nil {
+		t.Fatalf("ProvisionEnvLogin: %v", err)
+	}
+	var settings struct {
+		APIKeyHelper string `json:"apiKeyHelper"`
+	}
+	data, err := os.ReadFile(filepath.Join(state, "settings.json"))
+	if err != nil || json.Unmarshal(data, &settings) != nil || settings.APIKeyHelper == "" {
+		t.Fatalf("provisioned settings.json: %q %v", data, err)
+	}
+	modelDump, childDump, launchDir := launchFakeMemberModel(t, cli, key, state)
+	assertCompatEnv(t, modelDump, "model process", key, state, launchDir)
+	assertCompatEnv(t, childDump, "fixture subprocess shell", key, state, launchDir)
+	// The helper mechanism the CLI itself uses: executed as a real
+	// subprocess with the launch environment, it yields the key.
+	helper := exec.Command(settings.APIKeyHelper)
+	helper.Env = append(os.Environ(), key+"="+state)
+	out, err := helper.Output()
+	if err != nil || !strings.Contains(string(out), "synthetic-anthropic-envlogin-1015") {
+		t.Fatalf("apiKeyHelper output: %q %v", out, err)
+	}
+	// The mixed case never mutates the host configuration: the host
+	// settings.json keeps its original content (the private entry was an
+	// augmented copy, provisioning is per-launch).
+	host, err := os.ReadFile(filepath.Join(claudeDir, "settings.json"))
+	if err != nil || string(host) != `{"model":"claude-x","hooks":{}}` {
+		t.Fatalf("host settings.json was touched: %q %v", host, err)
+	}
+}
+
+// TestMemberModelLaunchPiEnvKeyLogin: a Pi identity whose login is the
+// documented ANTHROPIC_API_KEY environment variable keeps working — the
+// variable is mapped into the fresh private state auth.json through the
+// CLI's native auth store, and the launched process reads the usable key
+// from there without any environment carrying the credential.
+func TestMemberModelLaunchPiEnvKeyLogin(t *testing.T) {
+	// Isolate the host Pi state: the private provisioning links whatever
+	// PI_CODING_AGENT_DIR points at, and a host file login would govern.
+	t.Setenv("PI_CODING_AGENT_DIR", t.TempDir())
+	t.Setenv("ANTHROPIC_API_KEY", "synthetic-pi-envlogin-1015")
+	t.Setenv("OPENAI_API_KEY", "ambient-openai")
+	t.Setenv("HOST_UNRELATED", "unrelated")
+
+	cli := fakeModelCLI(t)
+	tm := &team{dir: t.TempDir()}
+	key, state, err := privateCLI(tm.dir, []string{"pi", "-p"})
+	if err != nil {
+		t.Fatalf("privateCLI: %v", err)
+	}
+	if err := procenv.ProvisionEnvLogin("pi", state); err != nil {
+		t.Fatalf("ProvisionEnvLogin: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(state, "auth.json"))
+	if err != nil || !strings.Contains(string(data), "synthetic-pi-envlogin-1015") {
+		t.Fatalf("provisioned pi auth.json: %q %v", data, err)
+	}
+	modelDump, childDump, launchDir := launchFakeMemberModel(t, cli, key, state)
+	assertCompatEnv(t, modelDump, "model process", key, state, launchDir)
+	assertCompatEnv(t, childDump, "fixture subprocess shell", key, state, launchDir)
+	assertAuthUsableFromSubprocess(t, filepath.Join(envValue(readEnvDump(t, modelDump), "TMPDIR"), "state-auth"), "synthetic-pi-envlogin-1015")
+}
+
+func readEnvDump(t *testing.T, path string) []string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("env dump: %v", err)
+	}
+	return strings.Split(string(data), "\n")
 }
 
 // TestMemberModelLaunchCodexFileLogin: a Codex identity logs in from its
@@ -284,7 +438,8 @@ func TestMemberModelLaunchInsideRealSandbox(t *testing.T) {
 	tmp := envValue(env, "TMPDIR")
 	modelDump := filepath.Join(tmp, "model-env")
 	childDump := filepath.Join(tmp, "child-env")
-	argv := []string{cli, modelDump, childDump}
+	authDump := filepath.Join(tmp, "state-auth")
+	argv := []string{cli, modelDump, childDump, filepath.Join(state, "auth.json"), authDump}
 	var out bytes.Buffer
 	if _, err := runModelIsolatedMode(t.Context(), argv, argv, tm.dir, "", env,
 		[]string{"CLICKVIBE_MCP=http://127.0.0.1:1/mcp", "CLICKVIBE_TOOLS=[]"},
@@ -293,9 +448,9 @@ func TestMemberModelLaunchInsideRealSandbox(t *testing.T) {
 	}
 	assertCompatEnv(t, modelDump, "sandboxed model process", key, state, tm.dir)
 	assertCompatEnv(t, childDump, "sandboxed shell child", key, state, tm.dir)
-	if auth, err := os.ReadFile(filepath.Join(state, "auth.json")); err != nil || !strings.Contains(string(auth), "fake-key-1015") {
-		t.Fatalf("provisioned auth not usable inside the sandbox: %q %v", auth, err)
-	}
+	// Usable auth is proven from inside the sandboxed process: it read its
+	// provisioned auth at runtime.
+	assertAuthUsableFromSubprocess(t, authDump, "fake-key-1015")
 }
 
 // TestRealSandboxActuallyContainsWrites: the same launch that succeeded in

@@ -772,6 +772,13 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 			env = envWithout(env, "PI_CODING_AGENT_SESSION_DIR")
 		}
 		env = append(env, stateKey+"="+stateDir)
+		// Env-backed CLI logins stay compatible (#1015): a documented
+		// provider credential variable is mapped into the private state
+		// through the CLI's own file/helper login instead of the process
+		// environment. An existing provisioned file login always governs.
+		if err := procenv.ProvisionEnvLogin(cli, stateDir); err != nil {
+			return fail("error", causef("model", m.secrets, err))
+		}
 	}
 	launchArgs := ep.Args
 	if stateDir != "" && cli == intakeNativePi {

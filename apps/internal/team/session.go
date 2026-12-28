@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 )
 
 func (s *toolSession) handler() modeltools.Handler {
@@ -88,6 +89,15 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 		key, state, err = privateCLI(s.team.dir, ep.Args)
 		if err != nil {
 			return operation{}, "", fmt.Errorf("CLI state: %s", redactSecrets(oneLine(err.Error())))
+		}
+		// Env-backed CLI logins stay compatible (#1015): a documented
+		// provider credential variable is mapped into the fresh private
+		// state through the CLI's own file/helper login instead of the
+		// process environment, so project scripts never inherit it.
+		if state != "" {
+			if err := procenv.ProvisionEnvLogin(nativeCLIFor(ep.Args), state); err != nil {
+				return operation{}, "", fmt.Errorf("CLI state: %s", redactSecrets(oneLine(err.Error())))
+			}
 		}
 	}
 	if s.native != nil && s.handoff == nil {
