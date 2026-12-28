@@ -327,6 +327,14 @@ type lockKind uint8
 const (
 	lockKindIssue lockKind = iota + 1
 	lockKindRequest
+	// lockKindDeskProject serializes the cross-series create-identity
+	// admission inside DeskSubmit across every series of one project
+	// (#955: check-then-save atomicity; see desk_955.go).
+	lockKindDeskProject
+	// lockKindDeskSeries and lockKindDeskItem are the #955 Desk revision
+	// fence keys (#955 wave 1: declarations only, see desk_955.go).
+	lockKindDeskSeries
+	lockKindDeskItem
 )
 
 type lockKey struct {
