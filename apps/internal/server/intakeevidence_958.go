@@ -49,7 +49,7 @@ func (s *Server) DeliveryItemEvidence(ctx context.Context, name string, issueIDs
 }
 
 func (s *Server) oneDeliveryItemEvidence(ctx context.Context, name, id string) p.DeliveryItemEvidence {
-	ev := p.DeliveryItemEvidence{IssueID: id}
+	ev := p.DeliveryItemEvidence{Project: name, IssueID: id}
 	if name == "" || id == "" {
 		return ev
 	}
@@ -85,18 +85,28 @@ func (s *Server) oneDeliveryItemEvidence(ctx context.Context, name, id string) p
 		ev.Description = clipIntakeEvidence(desc)
 	}
 	// Test basis: the delivery record's verified evidence; the review
-	// record may carry the round's stated verification basis instead.
+	// record may carry the round's stated verification basis instead —
+	// but only a review that judged this exact delivered candidate (or
+	// a queue derivation of it). A later or earlier round's review
+	// evidence never stands in for this round's tests.
 	if t := p.Diagnostic(x.Evidence); t != "" {
 		ev.Tests = clipIntakeEvidence(t)
-	} else if r := x.Review; r.Evidence != "" {
-		ev.Tests = clipIntakeEvidence(p.Diagnostic(r.Evidence))
+	} else if t, ok := deliveredReviewEvidence958(x); ok {
+		ev.Tests = clipIntakeEvidence(t)
+	}
+	if ev.Tests == "" {
+		ev.Unknowns = append(ev.Unknowns, "交付记录没有可核对的测试依据，本轮测试依据未知。")
 	}
 	// Actual models: reuse the #952 observation projection. Attribution
-	// is allowed only because this issue has a delivery record — the
-	// journal facts read here are scoped to this issue's own run, so they
-	// correspond to the delivered candidate. Without that record the
-	// observations could belong to an undelivered state and stay unknown.
-	models, modelGap := s.deliveredModelFacts958(ctx, name, id)
+	// requires more than a delivery record: the journal must verifiably
+	// bind a run to this delivered candidate (a done/adopt event naming
+	// the delivered head in its own session). One issue can hold several
+	// runs' records — an earlier round and this delivery — so unbound
+	// observations stay the issue's history and never join this round's
+	// evidence.
+	es, logsErr := s.Logs(ctx, name, id)
+	sessions := deliveredSessions958(es, x.PR.Head)
+	models, modelGap := s.deliveredModelFacts958(ctx, name, id, es, sessions, logsErr)
 	if models != "" {
 		ev.Models = models
 	} else {
@@ -105,18 +115,120 @@ func (s *Server) oneDeliveryItemEvidence(ctx context.Context, name, id string) p
 	return clipEvidenceUnknowns(ev)
 }
 
-// deliveredModelFacts958 projects the issue's actual executed models per
-// the #952 rules (reported usage facts; a configured launch label is
-// never an executed model). It returns a bounded one-line fact, or an
-// explicit unknown reason: a distinct one for an unreadable journal, a
-// distinct one for an empty record.
-func (s *Server) deliveredModelFacts958(ctx context.Context, name, id string) (fact, gap string) {
-	es, err := s.Logs(ctx, name, id)
-	if err != nil {
+// deliveredSessions958 returns the distinct non-secret session markers of
+// the runs the journal verifiably binds to the delivered candidate: a done
+// or adopt event whose candidate or commits name the delivered head. Only
+// these runs' reported model facts can belong to this delivery round. A
+// normal run, a queue re-verification and a recovery run attribute alike —
+// each binds the same delivered candidate inside its own session marker;
+// an unbound run stays the issue's history.
+func deliveredSessions958(es []p.Event, head string) []string {
+	var seen []string
+	for _, e := range es {
+		if e.Kind != "done" && e.Kind != "adopt" || !eventBindsHead958(e, head) {
+			continue
+		}
+		dup := false
+		for _, s := range seen {
+			if s == e.Session {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			seen = append(seen, e.Session)
+		}
+	}
+	return seen
+}
+
+// eventBindsHead958 reports whether one journal event names the delivered
+// head — as its candidate or among its commits. Exact match or a shared
+// prefix of at least seven characters (an abbreviated SHA) counts; an
+// event without its own session marker can never attribute a run.
+func eventBindsHead958(e p.Event, head string) bool {
+	if e.Session == "" {
+		return false
+	}
+	match := func(a, b string) bool {
+		if a == "" || b == "" {
+			return false
+		}
+		if a == b {
+			return true
+		}
+		n := len(a)
+		if len(b) < n {
+			n = len(b)
+		}
+		return n >= 7 && a[:n] == b[:n]
+	}
+	if match(e.Candidate, head) {
+		return true
+	}
+	for _, c := range e.Commits {
+		if match(c, head) {
+			return true
+		}
+	}
+	return false
+}
+
+// deliveredReviewEvidence958 accepts the delivery record's review evidence
+// as this round's test basis only when the review judged this exact
+// candidate — same head and base — or a queue derivation of it (the
+// reviewed origin synthesized into the delivered head). Anything else is
+// another round's judgment and stays uncited.
+func deliveredReviewEvidence958(x *delivery) (string, bool) {
+	r := x.Review
+	if r.Evidence == "" {
+		return "", false
+	}
+	if r.Head == x.PR.Head && r.Base == x.PR.Base {
+		return p.Diagnostic(r.Evidence), true
+	}
+	if q := x.Queue; q != nil && q.Origin == r.Head && q.Synth == x.PR.Head {
+		return p.Diagnostic(r.Evidence), true
+	}
+	return "", false
+}
+
+// deliveredModelFacts958 projects the delivered round's actual executed
+// models per the #952 rules (reported usage facts; a configured launch
+// label is never an executed model), restricted to the sessions the
+// journal verifiably binds to the delivered candidate. It returns a
+// bounded one-line fact, or an explicit unknown reason: a distinct one
+// for an unreadable journal, a distinct one for no bound run, a distinct
+// one for a bound run without reported models.
+func (s *Server) deliveredModelFacts958(ctx context.Context, name, id string, es []p.Event, sessions []string, logsErr error) (fact, gap string) {
+	if logsErr != nil {
 		return "", "执行记录暂时无法读取，实际模型未知。"
 	}
+	if len(sessions) == 0 {
+		return "", "没有绑定交付候选的执行记录，实际模型未知；工单历史观测不归属本轮交付。"
+	}
+	bound := func(session string) bool {
+		for _, s2 := range sessions {
+			if s2 == session {
+				return true
+			}
+		}
+		return false
+	}
 	entries, launches, _ := s.teamUsageFromEvents(ctx, es, name, id)
-	obs, _ := intakeModelObservations(entries, launches, nil, "")
+	var boundEntries []usageEntry
+	var boundLaunches []launchRef
+	for _, e := range entries {
+		if bound(e.RecordKey) {
+			boundEntries = append(boundEntries, e)
+		}
+	}
+	for _, l := range launches {
+		if bound(l.sum.Session) {
+			boundLaunches = append(boundLaunches, l)
+		}
+	}
+	obs, _ := intakeModelObservations(boundEntries, boundLaunches, nil, "")
 	var seen []string
 	for _, o := range obs {
 		identity := o.Model
