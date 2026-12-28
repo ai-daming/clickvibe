@@ -819,10 +819,12 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 	}
 	return x
 }
-func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
-	if name != "" && s.hosts[name] == nil {
-		return nil, errors.New("unknown project")
-	}
+// itemStatusRows is the shared status projection behind both Items and
+// ItemStatuses: host list, decision and lease facts per visible issue, plus
+// the already-read runtime inputs the statistics wiring consumes. It never
+// takes the archive lock — only the later statistics wiring does — so a
+// lightweight list stays readable while a history scan holds it.
+func (s *Server) itemStatusRows(ctx context.Context, name string) ([]p.Item, []itemRuntimeRow, error) {
 	items := []p.Item{}
 	rows := []itemRuntimeRow{}
 	for _, n := range s.Projects() {
@@ -831,11 +833,11 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 		}
 		issues, e := s.hosts[n].List(ctx)
 		if e != nil {
-			return nil, e
+			return nil, nil, e
 		}
 		records, e := scanDecisions(ctx, s.projects[n], "list issues")
 		if e != nil {
-			return nil, e
+			return nil, nil, e
 		}
 		// #974 display annotation on the shared payload: the read stays
 		// complete for every consumer — Workspace shares it with TodoPage and
@@ -849,6 +851,30 @@ func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
 			items = append(items, it)
 			rows = append(rows, itemRuntimeRow{project: n, issue: i.ID, d: d, l: l})
 		}
+	}
+	return items, rows, nil
+}
+
+// ItemStatuses serves the lightweight list (#1005): host list, decision and
+// lease facts only — status, question, hold, run clock — with the runtime
+// statistics wiring left out entirely, so it never waits on the archive
+// lock and cannot be blocked by an event scan. project scopes to one
+// configured project; an unknown project errors.
+func (s *Server) ItemStatuses(ctx context.Context, project string) ([]p.Item, error) {
+	if project != "" && s.hosts[project] == nil {
+		return nil, errors.New("unknown project")
+	}
+	items, _, err := s.itemStatusRows(ctx, project)
+	return items, err
+}
+
+func (s *Server) Items(ctx context.Context, name string) ([]p.Item, error) {
+	if name != "" && s.hosts[name] == nil {
+		return nil, errors.New("unknown project")
+	}
+	items, rows, err := s.itemStatusRows(ctx, name)
+	if err != nil {
+		return nil, err
 	}
 	if err := s.wireItemRuntime(ctx, items, rows); err != nil {
 		return nil, err
