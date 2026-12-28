@@ -54,6 +54,13 @@ type fakeFeishu struct {
 	failReply   bool
 	dropReply   bool // response lost after the reply landed on the platform
 	replyLanded int
+	// uniqueReplyIDs makes the reply endpoint echo a distinct message id
+	// per reply (om_reply-1, om_reply-2, …), like the real platform. The
+	// default constant "om_reply" stays for existing tests; with unique ids
+	// the fsRef ledger keeps every assistant reply instead of upserting the
+	// latest one over the previous (#999 shared-transcript scenarios).
+	uniqueReplyIDs bool
+	uniqueReplySeq int
 	failToken   bool
 	failRoot    bool // definite failure: HTTP 500 on a top-level send
 	dropRoot    bool // unknown outcome: connection closed without a response
@@ -419,7 +426,14 @@ func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
 			fmt.Fprint(w, `{"code":99991672,"msg":"internal error from fake feishu"}`)
 			return
 		}
-		fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_reply"}}`)
+		id := "om_reply"
+		if f.uniqueReplyIDs {
+			f.mu.Lock()
+			f.uniqueReplySeq++
+			id = fmt.Sprintf("om_reply-%d", f.uniqueReplySeq)
+			f.mu.Unlock()
+		}
+		fmt.Fprintf(w, `{"code":0,"data":{"message_id":%q}}`, id)
 	})
 	mux.HandleFunc("POST /open-apis/im/v1/images", f.handleUpload("image", "image_key", t))
 	mux.HandleFunc("POST /open-apis/im/v1/files", f.handleUpload("file", "file_key", t))
@@ -473,6 +487,12 @@ func (f *fakeFeishu) setFailReply(v bool) {
 
 // setDropReply makes the reply land and then lose the response, the classic
 // unknown-outcome write whose effect is real but unconfirmed.
+func (f *fakeFeishu) setUniqueReplyIDs(v bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.uniqueReplyIDs = v
+}
+
 func (f *fakeFeishu) setDropReply(v bool) {
 	f.mu.Lock()
 	f.dropReply = v

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -115,12 +116,13 @@ func (a *issueAccess) prepare() (string, error) {
 	return buildPreparePrompt(a.project, items, nil, "", nil, issueContract), nil
 }
 
-// associatedContext renders the round's associated-issue context section.
-// It names only the IDs the Connector supplied; it fetches nothing, so an
-// unavailable callback never blocks the round from building — the model
-// reads the issues on demand through cv_issues and reports any gap.
-func (a *issueAccess) associatedContext() string {
-	ids := a.associated
+// associatedContext renders the round's associated-issue context section
+// for the given IDs (the round's own associated list, or the topic-
+// disclosed subset on a shared round). It names only the IDs the caller
+// supplied; it fetches nothing, so an unavailable callback never blocks
+// the round from building — the model reads the issues on demand through
+// cv_issues and reports any gap.
+func (a *issueAccess) associatedContext(ids []string) string {
 	if len(ids) == 0 {
 		return ""
 	}
@@ -133,6 +135,32 @@ func (a *issueAccess) associatedContext() string {
 	b.WriteString("读取失败或证据带 gaps 时先回答已知部分，指出具体哪个工单、哪个字段或哪个来源暂时读不到；恢复后按同一 ID 继续查。\n")
 	b.WriteString("本轮讨论只做答复：不发表评论，不修改工单正文，不重开已关闭工单；追加需求按现状讨论，未经用户明确要求不新建工单，也不能用本轮引用的旧授权代替新的明确授权。\n")
 	return b.String()
+}
+
+// roundIDs returns this round's own associated issue IDs.
+func (a *issueAccess) roundIDs() []string { return a.associated }
+
+// topicDisclosedContext renders the shared-topic round's association
+// section (#999): only the associated IDs already disclosed to the topic —
+// they appear verbatim in the Connector-rendered SharedMemory transcript
+// (for example a create receipt the topic received) — count as trusted
+// context. Associations the topic never saw stay out: a shared session
+// must not carry any member's private binding details, and a participant
+// without associations renders nothing.
+func (a *issueAccess) topicDisclosedContext(mem []dialog.Message) string {
+	var disclosed []string
+	for _, id := range a.associated {
+		if id == "" {
+			continue
+		}
+		for _, m := range mem {
+			if strings.Contains(m.Text, id) {
+				disclosed = append(disclosed, id)
+				break
+			}
+		}
+	}
+	return a.associatedContext(disclosed)
 }
 
 // prefixEach prefixes each id, keeping the caller's order.

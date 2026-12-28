@@ -269,7 +269,17 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	shared := sharedSessionRound(q)
 	prompt := buildDiscussPromptWithContext(q.Project, promptHist, res.Current, recovered)
 	if !shared {
-		prompt += actions.issues.associatedContext() + actions.context()
+		prompt += actions.issues.associatedContext(actions.issues.roundIDs()) + actions.context()
+	} else {
+		// Shared group-topic round (#999): the association section narrows
+		// to the binding facts already disclosed to the topic — only IDs
+		// that appear in the Connector-rendered disclosable transcript —
+		// so a member can hand off to the team without repeating an issue
+		// number, while private binding details never enter the shared
+		// session. The per-sender discussion context (pending draft etc.)
+		// stays out entirely; authorization still judges exactly this
+		// sender's own words.
+		prompt += actions.issues.topicDisclosedContext(q.SharedMemory)
 	}
 	media := &materialTurn{inputs: map[string]Attachment{}, limit: dialog.WebMaterialBytes, readFile: func(a Attachment) ([]byte, error) { return desk.Material(ctx, a.ID) }, transcriber: m.transcriber}
 	media.observe = func(a Attachment, b []byte) {
