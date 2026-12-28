@@ -284,6 +284,20 @@ func (s *Server) queueTurn(ctx context.Context, pr p.Project, queueOnly, expired
 		return p.Job{}, s.queueWithdraw(ctx, pr, fresh, &d, err.Error())
 	}
 	fresh.CreatedAt = fresh.CreatedAt.UTC()
+	// The dispatch gate (#1022): the re-verification will run the checks on
+	// the current target baseline, so its proved hard platform facts match
+	// the request's declaration here — after the queue head, receipts,
+	// reviews, policy and PR truth all stood. A refused dispatch parks the
+	// head exactly where it was: no lease, no failure charge, no lane move,
+	// and the diagnostic lands on the original issue for page review. The
+	// next request re-derives everything, so a new machine or a moved
+	// target re-matches without any stored state.
+	plat, declared := claimPlatformOf(ctx)
+	if reason := platformDispatchBlock(s.claimEnvironment(ctx, pr, head.id, base), plat, declared); reason != "" {
+		s.setWait(pr.Name, head.id, reason)
+		return p.Job{}, nil
+	}
+	s.clearWait(pr.Name, head.id)
 	job := p.Job{
 		Claim:   token(),
 		Project: pr, Issue: fresh, Branch: slot.Branch, Base: base, Head: tip,

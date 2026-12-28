@@ -91,11 +91,13 @@ func claimEnvEntries(checks [][]string) []checkenv.Entry {
 // checks against the exact baseline commit the claim already selected.
 // Recognition is advisory: a snapshot or resolve failure is a bounded
 // redacted diagnostic, never a claim error, and an empty check list reads
-// nothing at all.
-func (s *Server) claimEnvironment(ctx context.Context, pr p.Project, issue string, base string) {
+// nothing at all. The snapshot is returned for the caller's dispatch-time
+// platform matching (#1022); only its proved hard platform facts ever
+// block a dispatch.
+func (s *Server) claimEnvironment(ctx context.Context, pr p.Project, issue string, base string) checkenv.Snapshot {
 	entries := claimEnvEntries(pr.Checks)
 	if len(entries) == 0 {
-		return
+		return checkenv.Snapshot{}
 	}
 	// One overall deadline for all advisory reads below; the per-git cap
 	// stays as the tighter inner bound but no longer stacks per read.
@@ -106,7 +108,7 @@ func (s *Server) claimEnvironment(ctx context.Context, pr p.Project, issue strin
 		slog.Warn("claim environment recognition skipped",
 			"project", pr.Name, "issue", issue, "base", base,
 			"cause", p.Diagnostic(Safe(err)))
-		return
+		return checkenv.Snapshot{}
 	}
 	// Resolve never fails a claim: read failures land in the snapshot's
 	// unknowns (missing/truncated/error causes) and the caller stays
@@ -123,6 +125,7 @@ func (s *Server) claimEnvironment(ctx context.Context, pr p.Project, issue strin
 			"project", pr.Name, "issue", issue, "base", base,
 			"diagnostic", p.Diagnostic(renderEnvConflict(c)))
 	}
+	return snapshot
 }
 
 // renderEnvSnapshot folds a snapshot's facts and unknowns into a single
