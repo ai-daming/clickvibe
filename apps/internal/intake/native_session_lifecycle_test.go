@@ -58,7 +58,8 @@ else
   echo '{"type":"session_meta","payload":{"id":"'$FAKE_THREAD'"}}' > "$CODEX_HOME/sessions/rollout-1-$FAKE_THREAD.jsonl"
   echo "{\"type\":\"thread.started\",\"thread_id\":\"$FAKE_THREAD\"}"
 fi
-echo '{"type":"item.completed","item":{"text":"ok"}}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
+echo '{"type":"turn.completed"}'
 `
 
 const claudeFakeBody = `echo "MCP $CLICKVIBE_MCP" >> "$FAKE_LOG"
@@ -138,6 +139,17 @@ sleep 0.4
 echo end >> "$FAKE_LOG"
 cat >/dev/null
 echo ok
+`
+
+const codexSerialFakeBody = `echo begin >> "$FAKE_LOG"
+sleep 0.4
+echo end >> "$FAKE_LOG"
+cat >/dev/null
+mkdir -p "$CODEX_HOME/sessions"
+echo '{"type":"session_meta"}' > "$CODEX_HOME/sessions/rollout-1-TSERIAL.jsonl"
+echo '{"type":"thread.started","thread_id":"TSERIAL"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
+echo '{"type":"turn.completed"}'
 `
 
 func lifecycleScript(t *testing.T, name, body string) string {
@@ -346,7 +358,7 @@ func TestNativeSessionSameScopeSerialization(t *testing.T) {
 	}
 	log := filepath.Join(t.TempDir(), "fake.log")
 	t.Setenv("FAKE_LOG", log)
-	serial := lifecycleScript(t, "codex", serialFakeBody)
+	serial := lifecycleScript(t, "codex", codexSerialFakeBody)
 	mgr := newNativeSessionManager(filepath.Join(t.TempDir(), "sessions"))
 	conv, err := mgr.Conversation("conv-998", "codex")
 	if err != nil {

@@ -72,7 +72,8 @@ if [ "$mode" = "resume" ]; then
 else
   echo "{\"type\":\"thread.started\",\"thread_id\":\"$FAKE_THREAD\"}"
 fi
-echo 本轮回复
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"本轮回复"}}'
+echo '{"type":"turn.completed"}'
 `
 
 func boundaryPromptDump(t *testing.T, path string) string {

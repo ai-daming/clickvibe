@@ -853,12 +853,19 @@ JSON`, ""},
 			fake, srvURL := newFakeArchiveServer(t, map[string]protocol.IntakeScope{"archive-token-1": scope})
 			argvOut := filepath.Join(t.TempDir(), "argv.txt")
 			t.Setenv("ARGV_OUT", argvOut)
+			replyScript := `printf '已处理。'`
+			if tc.cli == intakeNativeCodex {
+				// Codex always runs under the normalized --json contract.
+				replyScript = `echo '{"type":"thread.started","thread_id":"codex-legacy"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"已处理。"}}'
+echo '{"type":"turn.completed"}'`
+			}
 			script := writeFakeCLI(t, tc.cli, `
 printf '%s' "$*" > "$ARGV_OUT"
 case " $* " in *" `+tc.oldFlag+` "*) exit 23 ;; esac
 cat >/dev/null
 `+tc.sessionScript+`
-printf '已处理。'`)
+`+replyScript)
 			// No data_dir: an old intake.json without the new optional field
 			// must work unchanged and still archive every call.
 			cfg := Config{Server: srvURL, Model: []string{script, tc.oldFlag, "-p"}, ModelTimeout: 10}

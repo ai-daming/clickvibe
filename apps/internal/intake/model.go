@@ -556,6 +556,13 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 		noteSessionless(removed)
 	}
 	cli := nativeCLIForArgv(argv)
+	// Codex explicit session identity is carried by the `--json` JSONL
+	// stream (`thread.started`). Normalize the configured launch argv to
+	// request it when the documented plain `codex exec ...` form omits it;
+	// an explicitly configured `--json` is preserved and never duplicated.
+	if cli == intakeNativeCodex {
+		argv = codexNormalizeArgv(argv)
+	}
 	model := modelArgFromArgv(argv)
 	// Claude's configured output format decides how its stdout is rendered
 	// into the model reply (#998): plain text stays untouched, admitted
@@ -755,10 +762,15 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	if structuredClaude && out.Len() <= modelOutputLimit {
 		claudeOut = parseClaudeOutput(claudeFormat, rawOut)
 	}
+	structuredCodex := cli == intakeNativeCodex
+	var codexOut codexParsedOutput
+	if structuredCodex && out.Len() <= modelOutputLimit {
+		codexOut = parseCodexOutput(rawOut)
+	}
 	// redactedRunCause composes the bounded, single-line, redacted diagnostic
-	// lifecycle classification sees: a structured Claude error/malformed
-	// envelope is the actual cause even when stderr is empty; otherwise stderr
-	// (or the launch error) is used.
+	// lifecycle classification sees: a structured Claude/Codex error or
+	// malformed envelope is the actual cause even when stderr is empty;
+	// otherwise stderr (or the launch error) is used.
 	redactedRunCause := func() string {
 		detail := ""
 		if structuredClaude {
@@ -767,6 +779,19 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 				detail = "Claude 输出无效: " + claudeOut.Malformed.Error()
 			case claudeOut.Failure != "":
 				detail = "Claude 返回错误结果: " + claudeOut.Failure
+			}
+		}
+		if detail == "" && structuredCodex {
+			switch {
+			case codexOut.Failure != "":
+				detail = "Codex 返回错误结果: " + codexOut.Failure
+			case codexOut.Malformed != nil:
+				stderr := strings.ReplaceAll(strings.TrimSpace(errBuf.String()), ep.URL, "[tool endpoint]")
+				if runErr != nil && stderr != "" {
+					detail = stderr
+				} else {
+					detail = "Codex 输出无效: " + codexOut.Malformed.Error()
+				}
 			}
 		}
 		if detail == "" {
@@ -801,6 +826,16 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 					detail = "Claude 返回错误结果: " + claudeOut.Failure
 				}
 			}
+			if detail == "" && structuredCodex {
+				switch {
+				case codexOut.Failure != "":
+					detail = "Codex 返回错误结果: " + codexOut.Failure
+				case codexOut.Malformed != nil:
+					if strings.TrimSpace(errBuf.String()) == "" {
+						detail = "Codex 输出无效: " + codexOut.Malformed.Error()
+					}
+				}
+			}
 			if detail == "" {
 				detail = strings.ReplaceAll(strings.TrimSpace(errBuf.String()), ep.URL, "[tool endpoint]")
 				if detail == "" {
@@ -822,7 +857,8 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 		outcome = "error"
 		retErr = failf("model", "输出超过 %d 字节上限，已拒绝", modelOutputLimit)
 	default:
-		if structuredClaude {
+		switch {
+		case structuredClaude:
 			switch {
 			case claudeOut.Malformed != nil:
 				outcome = "error"
@@ -833,7 +869,29 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 			default:
 				reply = strings.TrimSpace(claudeOut.Reply)
 			}
-		} else {
+		case structuredCodex:
+			if detail := codexOut.failureDetail(); detail != "" {
+				outcome = "error"
+				reason := "codex error result"
+				if codexOut.Malformed != nil {
+					reason = "codex output malformed"
+				}
+				retErr = &modelFailure{causef("model", m.secrets, errors.New(redactCause(detail))), reason}
+			} else if rideSession && m.session.SessionID() == "" && codexOut.SessionID == "" {
+				// A first session round without any recorded identity would
+				// silently start a fresh process next round instead of resuming.
+				outcome = "error"
+				retErr = &modelFailure{causef("model", m.secrets, errors.New("Codex 输出无效: 缺少 thread.started 会话标识")), "codex output malformed"}
+			} else if rideSession && m.session.SessionID() != "" && codexOut.SessionID != "" && codexOut.SessionID != m.session.SessionID() {
+				// An explicit resume must continue the same thread. A different
+				// reported id fails the round before advancing identity or cursor.
+				outcome = "error"
+				cause := "Codex 恢复输出报告了不同的会话标识：期望 " + shortID(m.session.SessionID()) + "，实际 " + shortID(codexOut.SessionID)
+				retErr = &modelFailure{causef("model", m.secrets, errors.New(redactCause(cause))), "codex session identity mismatch"}
+			} else {
+				reply = strings.TrimSpace(codexOut.Reply)
+			}
+		default:
 			reply = strings.TrimSpace(rawOut)
 		}
 	}
@@ -890,6 +948,16 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 			}
 			var serr error
 			switch {
+			case cli == intakeNativeCodex:
+				// Codex identity comes from the validated `--json` stream;
+				// malformed output yields no id and keeps the current one. A
+				// round may establish an empty identity once, but never switch
+				// an existing one to a different reported thread id.
+				id := codexOut.SessionID
+				if current := m.session.SessionID(); current != "" && id != current {
+					id = ""
+				}
+				serr = m.session.recordSessionIdentity(id)
 			case cli == intakeNativeClaude && structuredClaude:
 				// Structured stdout is the validated identity source; malformed
 				// output yields no id and keeps the preassigned one.
