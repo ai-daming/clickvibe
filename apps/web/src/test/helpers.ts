@@ -56,20 +56,13 @@ export function itemsResponse(items: Item[]): ItemsResponse {
   return { items }
 }
 
-// Real Workspace initial-load synchronization. The load is a promise-only
-// fixture chain — /api/projects + /api/status, then /api/conversations +
-// /api/items, then the sidebar list render — with no timers on the path,
-// so one async act flush settles every link of it inside React's act queue
-// deterministically, no matter how loaded the host is. A wall-clock findBy,
-// by contrast, can burn its 1s default budget under a full-suite run before
-// the chain finishes (reproduced 8 failures under controlled CPU load;
-// DOM snapshots showed the sidebar mounted with an empty list). After the
-// flush, the synchronous getByRole below is the explicit fixture-ready
-// barrier: a genuinely missing fixture fails fast here instead of after a
-// timeout, and every business assertion stays unchanged.
+// The Workspace initial load is a promise-only fixture chain (projects +
+// status, then conversations + items, then the sidebar list render) with no
+// timers on the path, so one async act flush settles it deterministically
+// inside React's act queue, independent of host load; the synchronous
+// getByRole that follows acts as the fixture-ready barrier.
 export async function flushInitialLoad(): Promise<void> {
   await act(async () => {})
-  return
 }
 
 export async function openFixtureButton(name: RegExp | string): Promise<HTMLElement> {
