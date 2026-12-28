@@ -1015,6 +1015,9 @@ export interface PostView {
   quote_count?: number
   pinned?: boolean
   pinned_at?: string
+  // RFC3339 expiry of an active time-limited pin (#979). Omitted for
+  // permanent pins, expired topics, and legacy servers.
+  pin_expires_at?: string
   next_before?: string
 }
 
