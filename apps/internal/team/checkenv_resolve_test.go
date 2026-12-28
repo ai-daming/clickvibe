@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ai-daming/clickvibe/apps/internal/checkenv"
@@ -98,40 +99,19 @@ func TestWorktreeReaderUnreadableFileIsError(t *testing.T) {
 	}
 }
 
-func TestCheckenvEntriesMirrorActualChecks(t *testing.T) {
-	checks := [][]string{{"git", "diff", "--check", "HEAD^", "HEAD"}, {"npm", "ci"}}
-	entries := checkenvEntries(checks, "/wt/root")
-	if len(entries) != 2 {
-		t.Fatalf("entries: got %d", len(entries))
+func TestCheckenvEntryMirrorsActualCheck(t *testing.T) {
+	argv := []string{"git", "diff", "--check", "HEAD^", "HEAD"}
+	entry := checkenvEntry(3, argv)
+	if entry.Index != 3 {
+		t.Fatalf("index %d", entry.Index)
 	}
-	for i, e := range entries {
-		if e.Index != i {
-			t.Fatalf("entry %d index %d", i, e.Index)
-		}
-		if strings.Join(e.Argv, " ") != strings.Join(checks[i], " ") {
-			t.Fatalf("entry %d argv %v", i, e.Argv)
-		}
-		if e.Dir != "." {
-			t.Fatalf("entry %d dir %q", i, e.Dir)
-		}
+	if strings.Join(entry.Argv, " ") != strings.Join(argv, " ") || entry.Dir != "." {
+		t.Fatalf("entry %+v", entry)
 	}
-	// Entries are copies: mutating them must not touch the configured argv.
-	entries[0].Argv[0] = "rewritten"
-	if checks[0][0] != "git" {
-		t.Fatalf("configured argv was rewritten: %v", checks[0])
-	}
-}
-
-func TestCheckEnvRelDirStaysInsideRoot(t *testing.T) {
-	root := t.TempDir()
-	if got := checkEnvRelDir(root, filepath.Join(root, "apps", "web")); got != "apps/web" {
-		t.Fatalf("subdir: got %q", got)
-	}
-	if got := checkEnvRelDir(root, "/elsewhere"); got != "." {
-		t.Fatalf("outside: got %q", got)
-	}
-	if got := checkEnvRelDir(root, root); got != "." {
-		t.Fatalf("root: got %q", got)
+	// The entry is a copy: mutating it must not touch the configured argv.
+	entry.Argv[0] = "rewritten"
+	if argv[0] != "git" {
+		t.Fatalf("configured argv was rewritten: %v", argv)
 	}
 }
 
@@ -139,11 +119,10 @@ func TestResolveCheckEnvFailOpenKeepsChecksUnchanged(t *testing.T) {
 	root := t.TempDir() // empty copy: nothing declared, everything unknown
 	sink := &memSink{}
 	tm := &team{job: baseJob("repo"), dir: t.TempDir(), sink: sink, inbox: map[string][]msg{}}
-	tm.job.Project.Checks = [][]string{{"git", "diff", "--check", "HEAD^", "HEAD"}}
 
 	// Must not panic: unknown or unparsed leads stay inside the snapshot
 	// and the formal checks proceed unchanged.
-	tm.resolveCheckEnv(context.Background(), root)
+	tm.resolveCheckEnv(context.Background(), root, newWorktreeReader(root), checkenvEntry(0, []string{"true"}))
 
 	// Nothing declared in an empty copy: no hard fact may ever appear —
 	// unknown must not be misreported as a missing hard constraint.
@@ -187,5 +166,126 @@ func TestLogCheckEnvSnapshotSectionsAreBoundedAndAttributed(t *testing.T) {
 	// CI example stays non-gating: it must never appear as a hard fact.
 	if strings.Contains(joined, "hard environment facts: entry 0: node 22") {
 		t.Fatalf("CI example promoted to hard fact: %s", joined)
+	}
+}
+
+// readCountingReader counts reads per path and delegates to a worktree
+// reader, so a test can observe that a later derivation re-reads the copy
+// instead of relying on a stale snapshot.
+type readCountingReader struct {
+	inner checkenv.Reader
+	mu    sync.Mutex
+	reads map[string]int
+}
+
+func (r *readCountingReader) Read(ctx context.Context, path string) (checkenv.File, error) {
+	r.mu.Lock()
+	r.reads[path]++
+	r.mu.Unlock()
+	return r.inner.Read(ctx, path)
+}
+
+// TestResolveCheckEnvRereadsAfterDeclarationChange: a later derivation must
+// observe the current copy, not a snapshot frozen at the first call — a
+// check that rewrites .node-version (e.g. a version-manager step) must be
+// visible to the next step's derivation. What is contract-tested here is
+// the re-read of the current copy; what the real Resolve concludes from the
+// new content is the resolver's acceptance, not this wiring's.
+func TestResolveCheckEnvRereadsAfterDeclarationChange(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, ".node-version"), []byte("26.13.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sink := &memSink{}
+	tm := &team{dir: t.TempDir(), sink: sink, inbox: map[string][]msg{}}
+	r := &readCountingReader{inner: newWorktreeReader(root), reads: map[string]int{}}
+
+	tm.resolveCheckEnv(context.Background(), root, r, checkenvEntry(0, []string{"node", "build"}))
+	if r.reads[".node-version"] == 0 {
+		t.Fatalf("first derivation never read .node-version: %v", r.reads)
+	}
+
+	// The step-0 check rewrites the declaration; step 1 must re-read it.
+	if err := os.WriteFile(filepath.Join(root, ".node-version"), []byte("24.4.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := r.reads[".node-version"]
+	tm.resolveCheckEnv(context.Background(), root, r, checkenvEntry(1, []string{"node", "test"}))
+	if r.reads[".node-version"] <= before {
+		t.Fatalf("derivation after the change did not re-read: %v", r.reads)
+	}
+}
+
+// TestChecksDeriveOncePerCheckBeforeExecution proves the loop wiring through
+// the real formal entry: one derivation per configured check, in order,
+// each logged before that check's own result line, with the checks
+// themselves unchanged (both pass). Step 0 also rewrites .node-version;
+// that step 1's derivation still happens against the current copy is
+// covered by TestResolveCheckEnvRereadsAfterDeclarationChange (whether the
+// real Resolve concludes a new fact from the new content is the resolver's
+// acceptance).
+func TestChecksDeriveOncePerCheckBeforeExecution(t *testing.T) {
+	tm, sink, journal, repo := checkEvidenceFixture(t)
+	tm.launch = journal
+	if err := os.WriteFile(filepath.Join(repo, ".node-version"), []byte("26.13.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tm.job.Project.Checks = [][]string{
+		{"/bin/sh", "-c", "printf 24.4.0 > .node-version"}, // step 0 changes the declaration
+		{"/bin/sh", "-c", "true"},
+	}
+	if err := tm.checks(context.Background(), repo, "review"); err != nil {
+		t.Fatal(err)
+	}
+
+	events := sinkEvents(sink)
+	var derived, passed int
+	for _, text := range events {
+		switch {
+		case strings.Contains(text, "checkenv "):
+			derived++
+			if passed >= derived {
+				t.Fatalf("derivation %d logged after check %d result:\n%s", derived, passed, strings.Join(events, "\n"))
+			}
+		case strings.Contains(text, " passed at "):
+			passed++
+		}
+	}
+	if derived != len(tm.job.Project.Checks) || passed != len(tm.job.Project.Checks) {
+		t.Fatalf("derivations=%d passed=%d, want %d each\n%s", derived, passed, len(tm.job.Project.Checks), strings.Join(events, "\n"))
+	}
+}
+
+// failureReader stands in for a copy whose declaration reads go wrong in
+// one specific way; the derivation must absorb each into unknowns, never
+// panic and never produce a hard fact from it.
+type failureReader struct{ err error }
+
+func (r failureReader) Read(context.Context, string) (checkenv.File, error) {
+	return checkenv.File{}, r.err
+}
+
+// TestResolveCheckEnvAbsorbsReaderFailures keeps the three read-failure
+// modes independent: a missing declaration, a truncated one and a failing
+// read each stay unknown-with-cause and never become a missing hard
+// constraint. (These stub the Reader, not Resolve — Resolve itself runs.)
+func TestResolveCheckEnvAbsorbsReaderFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"missing", checkenv.ErrNotFound},
+		{"truncated", errors.New("read: truncated")},
+		{"read failure", errors.New("permission denied")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &memSink{}
+			tm := &team{dir: t.TempDir(), sink: sink, inbox: map[string][]msg{}}
+			tm.resolveCheckEnv(context.Background(), "/wt", failureReader{err: tc.err}, checkenvEntry(0, []string{"npm", "ci"}))
+			joined := strings.Join(sinkEvents(sink), "\n")
+			if strings.Contains(joined, "hard environment facts:") {
+				t.Fatalf("%s must not produce hard facts: %s", tc.name, joined)
+			}
+		})
 	}
 }

@@ -12,55 +12,36 @@ package team
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/checkenv"
 )
 
 // resolveCheckEnv derives one in-memory environment-fact snapshot for the
-// copy rooted at wt and logs a bounded, redacted summary into the existing
-// check channel. The entries mirror exactly what the checks loop is about
-// to execute: the same argv slices, the same order, the same zero-based
-// indices, each with the working directory it will actually run in. Any
-// failure of the derivation itself is logged as an unknown lead — never as
-// a check result — and the formal checks proceed unchanged.
-func (t *team) resolveCheckEnv(ctx context.Context, wt string) {
+// entry about to execute and logs a bounded, redacted summary into the
+// existing check channel. It is called before each actual check with that
+// step's argv and a fresh reader over the current copy, so a check that
+// changes a declaration (e.g. rewrites .node-version) is seen by the next
+// step's derivation. Any failure of the derivation itself is logged as an
+// unknown lead — never as a check result — and the formal checks proceed
+// unchanged.
+func (t *team) resolveCheckEnv(ctx context.Context, wt string, r checkenv.Reader, entry checkenv.Entry) {
 	if t.sink == nil {
 		return // test or unlaunched team: nothing to make visible to
 	}
-	entries := checkenvEntries(t.job.Project.Checks, wt)
 	// Resolve never fails: unreadable, truncated or unparsable leads land in
 	// Snapshot.Unknowns with their cause, so the formal checks always
 	// proceed unchanged.
-	t.logCheckEnvSnapshot(wt, checkenv.Resolve(ctx, newWorktreeReader(wt), entries))
+	t.logCheckEnvSnapshot(wt, checkenv.Resolve(ctx, r, []checkenv.Entry{entry}))
 }
 
-// checkenvEntries mirrors the configured ordered checks into snapshot
-// entries: argv kept verbatim, zero-based position kept, and Dir set to the
-// working directory the entry runs in relative to the copy root. Checks run
-// at the copy root, so the relative directory is "." — computed, not
-// assumed, so a future per-entry directory keeps this wiring correct.
-func checkenvEntries(checks [][]string, wt string) []checkenv.Entry {
-	entries := make([]checkenv.Entry, len(checks))
-	for i, argv := range checks {
-		entries[i] = checkenv.Entry{
-			Index: i,
-			Argv:  append([]string(nil), argv...),
-			Dir:   checkEnvRelDir(wt, wt),
-		}
-	}
-	return entries
-}
-
-// checkEnvRelDir expresses dir as a slash path relative to root ("." when
-// equal). It never returns an escaping path: anything outside the root
-// collapses to "." because the checks never execute there.
-func checkEnvRelDir(root, dir string) string {
-	if rel, err := filepath.Rel(root, dir); err == nil && filepath.IsLocal(rel) {
-		return filepath.ToSlash(rel)
-	}
-	return "."
+// checkenvEntry mirrors one configured check into a snapshot entry: argv
+// kept verbatim, zero-based position kept, and Dir fixed at the copy root
+// because that is where protocol.Job.Checks actually run. No per-entry
+// directory exists in the protocol, and none is invented here for a future
+// that has not arrived.
+func checkenvEntry(i int, argv []string) checkenv.Entry {
+	return checkenv.Entry{Index: i, Argv: append([]string(nil), argv...), Dir: "."}
 }
 
 // logCheckEnvSnapshot renders the derived snapshot for the existing roles:

@@ -1048,14 +1048,6 @@ func checkCommand(argv []string) string {
 }
 
 func (t *team) checks(ctx context.Context, wt, phase string) error {
-	// Environment-fact derivation (issue #1020): from the actual argv, the
-	// actual working directory and the current copy, at the shared formal
-	// local-check entry. Every caller of t.checks — review, queue-verify,
-	// recovery runs and synthesized candidates — re-derives its own snapshot
-	// from its own copy; nothing is persisted or reused across candidates.
-	// Fail-open: any resolution problem is logged as unknowns and never
-	// changes the checks, their order or their outcome.
-	t.resolveCheckEnv(ctx, wt)
 	journal := t.evidenceJournalOf()
 	var passed []string
 	for i, argv := range t.job.Project.Checks {
@@ -1066,6 +1058,16 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 			timeout = time.Duration(t.models.TimeoutSeconds) * time.Second
 		}
 		cctx, cancel := context.WithTimeout(ctx, timeout)
+		// Environment-fact derivation (issue #1020): re-derived before each
+		// actual check from that step's argv, zero-based index and the current
+		// copy, so a check that changes a declaration (e.g. rewrites
+		// .node-version) is seen by the next step's derivation. Every caller
+		// of t.checks — review, queue-verify, recovery runs and synthesized
+		// candidates — re-derives its own snapshot from its own copy; nothing
+		// is persisted or reused across candidates. Fail-open: any resolution
+		// problem is logged as unknowns and never changes the checks, their
+		// order or their outcome.
+		t.resolveCheckEnv(ctx, wt, newWorktreeReader(wt), checkenvEntry(i, argv))
 		// The formal check entry (#642): one attributable evidence record per
 		// configured check, real phase and pinned baseline. Checks run with no
 		// member binding — Worker IDs cannot contain '@', and no reviewer or
