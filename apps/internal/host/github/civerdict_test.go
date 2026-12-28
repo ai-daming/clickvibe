@@ -45,7 +45,7 @@ func civRestRules(state, mergeState, mergeable, rollup, ruleJSON, protectionJSON
 		{"pr view 12 --repo acme/demo --json number,headRefName,baseRefName,headRefOid,state,mergeStateStatus,mergeable,isDraft,statusCheckRollup,baseRefOid,isCrossRepository*", "0",
 			fmt.Sprintf(`{"number":12,"headRefName":"fix-1","baseRefName":"main","headRefOid":"aaa111","state":"%s","mergeStateStatus":"%s","mergeable":"%s","isDraft":false,"statusCheckRollup":[%s],"baseRefOid":"bbb000","isCrossRepository":false}`, state, mergeState, mergeable, rollup) + "\\n", ""},
 		{"api repos/acme/demo/branches/main", "0", branchJSON + "\\n", ""},
-		{"api repos/acme/demo/rules/branches/main", "0", ruleJSON + "\\n", ""},
+		{"api repos/acme/demo/rules/branches/main?per_page=100&page=1", "0", ruleJSON + "\\n", ""},
 		{"api repos/acme/demo/branches/main/protection/required_status_checks", protectionEx, protectionOut, protectionErr},
 	}
 }
@@ -64,8 +64,8 @@ func civWithReview(rules []fakeRule, decision string) []fakeRule {
 	for i, r := range rules {
 		if strings.HasPrefix(r[0], "api graphql") {
 			rules[i][2] = strings.Replace(rules[i][2],
-				`"pullRequest":{"headRefOid":"aaa111","statusCheckRollup"`,
-				`"pullRequest":{"headRefOid":"aaa111","reviewDecision":`+fmt.Sprintf("%q", decision)+`,"statusCheckRollup"`, 1)
+				`"pullRequest":{"headRefOid":"aaa111","baseRefName":"main","statusCheckRollup"`,
+				`"pullRequest":{"headRefOid":"aaa111","baseRefName":"main","reviewDecision":`+fmt.Sprintf("%q", decision)+`,"statusCheckRollup"`, 1)
 		}
 	}
 	return rules
@@ -106,7 +106,7 @@ func civGraphQLPages(page1 string, more ...string) []fakeRule {
 	out := make([]fakeRule, 0, len(pages))
 	for i, nodes := range pages {
 		hasNext := i < len(pages)-1
-		resp := fmt.Sprintf(`{"data":{"repository":{"pullRequest":{"headRefOid":"aaa111","statusCheckRollup":{"contexts":{"nodes":[%s],"pageInfo":{"hasNextPage":%t,"endCursor":"CUR"}}}}}}}`, nodes, hasNext)
+		resp := fmt.Sprintf(`{"data":{"repository":{"pullRequest":{"headRefOid":"aaa111","baseRefName":"main","statusCheckRollup":{"commit":{"oid":"aaa111"},"contexts":{"nodes":[%s],"pageInfo":{"hasNextPage":%t,"endCursor":"CUR"}}}}}}}`, nodes, hasNext)
 		if hasNext {
 			out = append(out, fakeRule{"@1:" + first, "0", resp + "\\n", ""})
 		} else if i == 0 {
@@ -368,18 +368,15 @@ func protectionPinned(name string, appID int) string {
 	return fmt.Sprintf(`{"strict":false,"contexts":[%q],"checks":[{"context":%q,"app_id":%d}]}`, name, name, appID)
 }
 
-// GitHub counts a required check concluded SKIPPED or NEUTRAL as
-// satisfied: such a conclusion cannot explain the BLOCKED and must not be
-// judged a CI failure that would drag a green-enough PR into repair.
-
-func TestCIVerdictSkippedRequiredCheckSatisfies(t *testing.T) {
+// A skipped or neutral required check pauses delivery for a genuine result.
+func TestCIVerdictSkippedRequiredCheckPauses(t *testing.T) {
 	for _, conclusion := range []string{"SKIPPED", "NEUTRAL"} {
 		rules := civRulesFull("OPEN", "BLOCKED", "MERGEABLE",
 			civCheck("ci/skip", "COMPLETED", conclusion),
 			"[]", "",
 			grCheck("ci/skip", "COMPLETED", conclusion, true))
-		if err := civVerdict(t, rules); err != nil {
-			t.Fatalf("required %s must satisfy, got %v", conclusion, err)
+		if err := civVerdict(t, rules); err == nil || ciVerdictState(t, err) != "interrupted" || !strings.Contains(err.Error(), conclusion) {
+			t.Fatalf("required %s must pause, got %v", conclusion, err)
 		}
 	}
 	// An actual failure of the same entry still repairs.
@@ -567,7 +564,7 @@ func TestCIVerdictRequiredChecksReadFailurePropagates(t *testing.T) {
 	// reported checks explain nothing and absent requirements must be
 	// enumerated.
 	rules = civRulesFull("OPEN", "BLOCKED", "MERGEABLE", "", "[]", "", "")
-	rules[2] = fakeRule{"api repos/acme/demo/rules/branches/main", "1", "", "gh: network error\\n"}
+	rules[2] = fakeRule{"api repos/acme/demo/rules/branches/main?per_page=100&page=1", "1", "", "gh: network error\\n"}
 	if err := civVerdict(t, rules); err == nil {
 		t.Fatal("expected the failed rules read to propagate")
 	}
@@ -651,7 +648,7 @@ func TestCIVerdictUnreadableRulesDoesNotPass(t *testing.T) {
 	for _, review := range []string{"", "REVIEW_REQUIRED"} {
 		for _, stderr := range []string{"gh: Not Found (HTTP 404)\\n", "gh: Forbidden (HTTP 403)\\n"} {
 			rules := civRulesFull("OPEN", "BLOCKED", "MERGEABLE", "", "[]", "", "")
-			rules[2] = fakeRule{"api repos/acme/demo/rules/branches/main", "1", "", stderr}
+			rules[2] = fakeRule{"api repos/acme/demo/rules/branches/main?per_page=100&page=1", "1", "", stderr}
 			if review != "" {
 				rules = civWithReview(rules, review)
 			}

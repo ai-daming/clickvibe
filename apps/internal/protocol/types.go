@@ -199,6 +199,8 @@ type Project struct {
 	// and the safe defaults. A pointer keeps the projection (and the lease
 	// policy hash) unchanged for configurations that never set it.
 	Guardrails *Guardrails `json:"guardrails,omitempty"`
+
+	CheckEvidence map[int]CheckEvidenceConfig `json:"check_evidence,omitempty"` // per-check project reports, indexed by checks position
 }
 
 // IssuePager lets remote hosts stream oldest-first open issues. Prior IDs

@@ -166,7 +166,7 @@ func (s *Server) recoveryPlan(ctx context.Context, j p.Job, candidate string, d 
 	// absent fingerprint with checks configured is equally unverifiable;
 	// with no checks configured an absent fingerprint is the recorded
 	// no-checks set.
-	if rec.Basis.Checks == "" && len(j.Project.Checks) > 0 || rec.Basis.Checks != "" && rec.Basis.Checks != p.CheckSet(j.Project.Checks) {
+	if rec.Basis.Checks == "" && len(j.Project.Checks) > 0 || rec.Basis.Checks != "" && rec.Basis.Checks != j.Project.CheckFingerprint() {
 		return p.Review{}, nil, false, errors.New("the configured check list changed since the recorded approval")
 	}
 	missing := make([]p.EvidenceItem, 0, len(rec.Basis.Pending))

@@ -38,6 +38,13 @@ type checkEvidenceRun struct {
 	Index    int
 	Phase    string
 	Baseline string
+	Config   protocol.CheckEvidenceConfig
+	Tests    *protocol.CheckTestEvidence
+	StageEnv []string
+	StageDir string
+
+	// The human-facing event uses the same pre-exec commit as the report.
+	ObservedCommit *string
 }
 
 // checkReport is the bodies/report.json body of one project check. The
@@ -77,15 +84,18 @@ type checkReport struct {
 	StdoutBytes  int64    `json:"stdout_bytes"`
 	StderrBytes  int64    `json:"stderr_bytes"`
 	Gaps         []string `json:"gaps,omitempty"`
+
+	TestEvidence *protocol.CheckTestEvidence `json:"test_evidence,omitempty"`
 }
 
 // Check outcome words recorded in the evidence summary and report.
 const (
-	CheckPassed      = "passed"
-	CheckFailed      = "failed"
-	CheckTimeout     = "timeout"
-	CheckCancelled   = "cancelled"
-	CheckStartFailed = "start_failed"
+	CheckPassed         = "passed"
+	CheckFailed         = "failed"
+	CheckTimeout        = "timeout"
+	CheckCancelled      = "cancelled"
+	CheckStartFailed    = "start_failed"
+	CheckEvidenceFailed = "evidence_failed"
 )
 
 // checkGapRecorder collects explicit capture gaps; repeated fragment errors
@@ -437,9 +447,12 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 
 	var commit string
 	var dirty *bool
-	if useJournal {
+	if useJournal || meta.Tests != nil || meta.ObservedCommit != nil {
 		var versionGaps []string
 		commit, dirty, _, versionGaps = t.checkVersionSnapshotWith(build, ctx, wt)
+		if meta.ObservedCommit != nil {
+			*meta.ObservedCommit = commit
+		}
 		for _, g := range versionGaps {
 			gaps.add(g)
 		}
@@ -484,7 +497,12 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 		}
 	}
 
+	var testRun *checkTestRun
 	finish := func(outcome, cause string, started bool, exitCode *int, signal string, signalNumber *int) {
+		if meta.Tests != nil {
+			t.redactCheckTestEvidence(meta.Tests)
+			report.TestEvidence = meta.Tests
+		}
 		endedAt := time.Now()
 		report.Status = "complete"
 		report.Outcome = outcome
@@ -513,6 +531,9 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 			return
 		}
 		bodies := map[string]string{}
+		if testRun != nil {
+			bodies = testRun.bodies
+		}
 		if len(stdout.Bytes()) > 0 {
 			// stdout is already kept whole for the existing return contract:
 			// writing the redacted complete stream once at the end guarantees
@@ -526,6 +547,14 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 			gaps.add("encode report: " + protocol.Diagnostic(err.Error()))
 			report.Gaps = gaps.snapshot()
 		}
+		journalGaps := gaps.snapshot()
+		if meta.Tests != nil {
+			const shown = 8
+			journalGaps = append(journalGaps, meta.Tests.Gaps[:min(shown, len(meta.Tests.Gaps))]...)
+			if extra := len(meta.Tests.Gaps) - shown; extra > 0 {
+				journalGaps = append(journalGaps, fmt.Sprintf("%d more test evidence gaps in bodies/report.json", extra))
+			}
+		}
 		journal.EvidenceRecord(EvidenceRecord{
 			Ident:     ident,
 			Outcome:   outcome,
@@ -533,7 +562,7 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 			StartedAt: startedAt,
 			EndedAt:   endedAt,
 			Bodies:    bodies,
-			Gaps:      gaps.snapshot(),
+			Gaps:      journalGaps,
 		})
 		// Recorded after the archive writes so the observation carries every
 		// post-report gap the archive pass named. EvidenceRecord reports no
@@ -548,7 +577,31 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 			ctxCause = t.checkCause("start failed: " + err.Error())
 		}
 		gaps.add("no exit status: the process did not start")
+		if meta.Tests != nil {
+			meta.Tests.Gaps = append(meta.Tests.Gaps, "check did not start: "+t.checkDiagnostic(err.Error()))
+		}
 		finish(outcome, ctxCause, false, nil, "", nil)
+	}
+
+	stageEnv := meta.StageEnv
+	stageDir := meta.StageDir
+	if meta.Tests != nil {
+		var err error
+		testRun, err = t.startCheckTestRun(build, ctx, wt, journal, ident, meta, commit, dirty)
+		if testRun != nil {
+			defer testRun.close()
+		}
+		if err != nil {
+			cause := t.checkDiagnostic(err.Error())
+			meta.Tests.Gaps = append(meta.Tests.Gaps, cause)
+			gaps.add("no exit status: test evidence preparation failed before starting the check")
+			finish(CheckEvidenceFailed, cause, false, nil, "", nil)
+			return "", errors.New(cause)
+		}
+		stageEnv = testRun.env
+		if testRun.resultsRoot != nil {
+			stageDir = testRun.resultsRoot.Name()
+		}
 	}
 
 	env, err := t.memberEnv(&member{id: "@checks"})
@@ -556,7 +609,11 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 		startFailure(err)
 		return "", err
 	}
-	cmd, waitStarted, err := build(ctx, argv, wt, writableDirs(env), append(checkBaseEnv(), env...), false)
+	writable := writableDirs(env)
+	if stageDir != "" {
+		writable = append(writable, stageDir)
+	}
+	cmd, waitStarted, err := build(ctx, argv, wt, writable, append(append(checkBaseEnv(), env...), stageEnv...), false)
 	if err != nil {
 		startFailure(err)
 		return "", err
@@ -568,6 +625,9 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 	var waitErr error
 	var drain drainResult
 	toolName := filepath.Base(diagArgvOf(cmd, argv)[0])
+	if testRun != nil {
+		testRun.started = time.Now().Truncate(time.Second)
+	}
 	watch, startErr := attachSandboxDrain(cmd, io.MultiWriter(&stdout, stdoutTap), io.MultiWriter(bounded, stderrTap), waitStarted)
 	if startErr != nil {
 		causeSource := startErr.Error()
@@ -634,6 +694,22 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 	}
 
 	outcome, ctxCause, ctxGap := checkInterruption(ctx)
+	if testRun != nil {
+		commandErr := err
+		if ctx.Err() != nil {
+			commandErr = ctx.Err()
+		}
+		testRun.collect(t, meta.Tests, stdoutTap.bytes.Load(), stderrTap.bytes.Load(), commandErr)
+		if commandErr == nil {
+			if head, dirty, _, readGaps := t.checkVersionSnapshotWith(build, ctx, wt); head != commit || dirty == nil || *dirty {
+				cause := "check changed the candidate or its version could not be confirmed"
+				if len(readGaps) > 0 {
+					cause += ": " + strings.Join(readGaps, " | ")
+				}
+				meta.Tests.Gaps = append(meta.Tests.Gaps, t.checkDiagnostic(cause))
+			}
+		}
+	}
 	if outcome != "" {
 		// A context stop is never a successful check, even if the command
 		// happened to exit before the stop landed. Capture is fail-open and
@@ -662,6 +738,11 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 		}
 		finish(CheckFailed, t.checkCauseWithTag(causeText, tag), startedProc, exitCode, signalName, signalNumber)
 		return stdout.String(), err
+	}
+	if meta.Tests != nil && len(meta.Tests.Gaps) > 0 {
+		cause := t.checkDiagnostic(checkTestScope(meta.Tests))
+		finish(CheckEvidenceFailed, cause, startedProc, exitCode, signalName, signalNumber)
+		return stdout.String(), errors.New(cause)
 	}
 	finish(CheckPassed, "", startedProc, exitCode, signalName, signalNumber)
 	return stdout.String(), nil
