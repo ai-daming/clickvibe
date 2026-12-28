@@ -95,7 +95,7 @@ func newCodexEntryFixture(t *testing.T, model []string) *codexEntryFixture {
 	t.Setenv("FAKE_STDERR", "")
 	t.Setenv("FAKE_EXIT", "")
 	// Isolate any ambient host Codex config for the per-call private state.
-	t.Setenv("HOME", t.TempDir())
+	t.Setenv("HOME", ambientHome(t))
 	t.Setenv("CODEX_HOME", "")
 	h := Handler(Config{Server: srvURL, DataDir: dataDir, Model: model, ModelTimeout: 20}, "intake-token")
 	return &codexEntryFixture{h: h, fake: fake, srvURL: srvURL, scope: scope, data: dataDir, log: log, prompt: prompt, token: "intake-token"}
@@ -560,7 +560,7 @@ echo '{"type":"thread.started","thread_id":"T-ISOLATED"}'
 echo '{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"独立核验文本"}}'
 echo '{"type":"turn.completed"}'
 `)
-	t.Setenv("HOME", t.TempDir())
+	t.Setenv("HOME", ambientHome(t))
 	t.Setenv("CODEX_HOME", "")
 	mgr := newNativeSessionManager(t.TempDir())
 	conv, err := mgr.Conversation("conv-isolated", intakeNativeCodex)

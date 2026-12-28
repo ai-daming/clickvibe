@@ -715,7 +715,7 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	// handle handoff, so a parent crash cannot make a live run look
 	// abandoned; a failed call cleans up, a killed one leaves a marked,
 	// reclaimable directory.
-	lock, dir, err := tw.Create(os.TempDir(), modelTempPrefix)
+	lock, dir, err := tw.Create(modelTempRoot(), modelTempPrefix)
 	if err != nil {
 		return fail("error", failf("model", "无法创建临时工作目录: %v", err))
 	}
@@ -807,8 +807,39 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 		}
 		return fail("error", causef("model", m.secrets, lerr))
 	}
+	// Linux model entry under the shared fsbox isolation (#1017): the
+	// production entry (the one that already enforces mandatory call
+	// evidence, #641) launches the CLI and all descendants under explicit
+	// #1015 grants — per-call work directory with managed HOME/TMPDIR, call
+	// spool, private CLI state, authorized tool directories and the
+	// necessary system runtime — and nothing else from the host. An
+	// isolation failure never falls back to an unprotected launch: the call
+	// fails with the actionable fsbox diagnostic and can be retried once
+	// the condition is fixed. The independent entry (bare modelRunner, the
+	// documented test seam that never carries production evidence) keeps
+	// launching directly.
+	sb := modelSandbox{
+		dir:      dir,
+		workDir:  workDir,
+		callDir:  callDirName(call),
+		stateDir: stateDir,
+		tools:    toolPath,
+		exe:      exe,
+	}
+	if modelTempRootFixture != nil {
+		sb.tempRoot = modelTempRoot()
+	}
 	launchArgs = append([]string{exe}, launchArgs[1:]...)
-	cmd := exec.CommandContext(ctx, launchArgs[0], launchArgs[1:]...)
+	cmdArgs := launchArgs
+	if m.requireEvidence {
+		sandboxArgs, serr := sb.argv(launchArgs)
+		if serr != nil {
+			return fail("error", causef("model", m.secrets,
+				fmt.Errorf("Linux 文件系统隔离不可用，拒绝无保护启动: %v", boundedOneLine(serr.Error()))))
+		}
+		cmdArgs = sandboxArgs
+	}
+	cmd := exec.CommandContext(ctx, cmdArgs[0], cmdArgs[1:]...)
 	cmd.Env = env
 	cmd.Dir = workDir
 	cmd.Stdin = bytes.NewReader([]byte(prompt))
@@ -1234,6 +1265,14 @@ func ClearCredentials() {
 // allowlist stays closed; the test hook itself still refuses credential and
 // host identity names.
 var modelEnvFixture func(key string) bool
+
+var modelTempRootFixture func() string
+
+// modelTempRootFixture is a test-only extension point mirroring
+// modelEnvFixture: when non-nil it supplies the parent directory for the
+// per-call model work directory, so production-entry tests can pin the
+// sandbox's writable call directory to a path their fake CLI fixtures
+// reference by exact path. Production always leaves it nil.
 
 // modelEnv builds the managed environment one model call starts from
 // (#1015): an allowlisted base environment from the host — the intake

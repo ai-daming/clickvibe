@@ -20,6 +20,16 @@ import (
 
 const modelTempPrefix = "cv-model-"
 
+// modelTempRoot returns the parent directory of the per-call model work
+// directory; the fixture hook is nil in production, so the system temp root
+// is used.
+func modelTempRoot() string {
+	if modelTempRootFixture != nil {
+		return modelTempRootFixture()
+	}
+	return os.TempDir()
+}
+
 func modelTempNote(note string) {
 	os.Stderr.WriteString("intake temp: " + note + "\n")
 }

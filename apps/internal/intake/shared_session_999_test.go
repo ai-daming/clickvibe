@@ -177,7 +177,7 @@ func TestSharedSessionTwoMemberResumeAndRebuild999(t *testing.T) {
 	t.Setenv("FAKE_EXIT", "")
 	t.Setenv("FAKE_OUT_FILE", "")
 	t.Setenv("FAKE_REJECT_DUPLICATE", "")
-	t.Setenv("HOME", t.TempDir())
+	t.Setenv("HOME", ambientHome(t))
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	script := issueTestWriteScript(t, "claude", claudeEntryFakeBody)
 	h := Handler(Config{Server: srvURL, DataDir: t.TempDir(), Model: []string{script, "-p"}, ModelTimeout: 20}, "intake-token")
