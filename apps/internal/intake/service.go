@@ -280,7 +280,7 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	shared := sharedSessionRound(q)
 	prompt := buildDiscussPromptWithContext(q.Project, promptHist, res.Current, recovered)
 	if !shared {
-		prompt += actions.issues.associatedContext(actions.issues.roundIDs()) + actions.context()
+		prompt += actions.issues.associatedContext(actions.issues.roundIDs()) + followupContext(actions.issues.roundIDs()) + actions.context()
 	} else {
 		// Shared group-topic round (#999 review fix): the association section
 		// narrows to the binding facts the Connector itself confirmed
@@ -294,7 +294,7 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 		// stays out entirely; authorization still judges exactly this
 		// sender's own words.
 		disclosed := intersectIDs(q.AssociatedIssues(), q.SharedIssues)
-		prompt += actions.issues.topicDisclosedContext(disclosed)
+		prompt += actions.issues.topicDisclosedContext(disclosed) + followupContext(disclosed)
 	}
 	media := &materialTurn{inputs: map[string]Attachment{}, limit: dialog.WebMaterialBytes, readFile: func(a Attachment) ([]byte, error) { return desk.Material(ctx, a.ID) }, transcriber: m.transcriber}
 	media.observe = func(a Attachment, b []byte) {
