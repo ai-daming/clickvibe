@@ -376,13 +376,29 @@ func TestNativeSessionCaptureFailureFailsTheRound(t *testing.T) {
 	}
 	defer os.Chmod(blocked, 0o600) //nolint:errcheck
 	m := lifecycleRunner(t, []string{codex, "exec", "--json"}, conv)
-	m.capture = newRoundCapture(Config{DataDir: t.TempDir()}, "", dialogRequestForCapture("conv-capture"), nil)
+	rc := newRoundCapture(Config{DataDir: t.TempDir()}, "", dialogRequestForCapture("conv-capture"), nil)
+	m.capture = rc
 	_, rerr := m.run(context.Background(), "capture input to preserve")
 	var lf *lifecycleFailure
 	if !errors.As(rerr, &lf) || lf.Phase != "capture" || lf.Rebuildable() {
 		t.Fatalf("want non-rebuildable capture-phase failure, got %v", rerr)
 	}
-	if conv.SessionID() != "T1" {
-		t.Fatalf("session id must still be recorded, got %q", conv.SessionID())
+	// A failed capture round must not publish a new active identity even
+	// though the raw stdout observed thread.started; the raw stream stays in
+	// the call evidence.
+	if got := conv.SessionID(); got != "" {
+		t.Fatalf("capture failure must not publish an active session id, got %q", got)
+	}
+	if meta := metaOnDisk(t, mgr.base, "conv-capture"); meta.SessionID != "" {
+		t.Fatalf("capture failure persisted an active session id: %+v", meta)
+	}
+	rc.mu.Lock()
+	call := rc.calls[0]
+	rc.mu.Unlock()
+	call.mu.Lock()
+	out := call.env.Record.Call.Output
+	call.mu.Unlock()
+	if !strings.Contains(out, `"type":"thread.started"`) {
+		t.Fatalf("call evidence lost raw thread.started output: %q", out)
 	}
 }

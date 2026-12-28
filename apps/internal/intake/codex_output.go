@@ -100,6 +100,9 @@ func parseCodexOutput(raw string) codexParsedOutput {
 					return codexParsedOutput{Malformed: fmt.Errorf("Codex JSONL 第 %d 行 thread_id 不是字符串", lineNo)}
 				}
 				if id != "" {
+					if out.SessionID != "" && out.SessionID != id {
+						return codexParsedOutput{Malformed: fmt.Errorf("Codex JSONL 第 %d 行 thread.started 会话标识不一致", lineNo)}
+					}
 					out.SessionID = id
 				}
 			}

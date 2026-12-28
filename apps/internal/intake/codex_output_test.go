@@ -84,6 +84,15 @@ func TestParseCodexOutputValidStreamWithoutAgentMessage(t *testing.T) {
 	}
 }
 
+func TestParseCodexOutputRepeatedSameThreadIDAllowed(t *testing.T) {
+	out := parseCodexOutput(`{"type":"thread.started","thread_id":"T-same"}` + "\n" +
+		`{"type":"thread.started","thread_id":"T-same"}` + "\n" +
+		`{"type":"turn.completed"}` + "\n")
+	if out.Malformed != nil || out.Failure != "" || out.SessionID != "T-same" {
+		t.Fatalf("same repeated thread id must stay valid: %+v", out)
+	}
+}
+
 func TestParseCodexOutputMalformed(t *testing.T) {
 	cases := map[string]string{
 		"empty":                  "",
@@ -100,6 +109,8 @@ func TestParseCodexOutputMalformed(t *testing.T) {
 		"agent text wrong type":  `{"type":"item.completed","item":{"type":"agent_message","text":5}}` + "\n" + `{"type":"turn.completed"}`,
 		"missing terminal event": `{"type":"thread.started","thread_id":"T1"}` + "\n" + `{"type":"item.completed","item":{"type":"agent_message","text":"hi"}}`,
 		"object without events":  `{"type":"unknown.event"}` + "\n",
+		"contradictory thread ids": `{"type":"thread.started","thread_id":"T1"}` + "\n" +
+			`{"type":"thread.started","thread_id":"T2"}` + "\n" + `{"type":"turn.completed"}`,
 	}
 	for name, raw := range cases {
 		t.Run(name, func(t *testing.T) {

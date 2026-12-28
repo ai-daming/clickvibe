@@ -373,7 +373,7 @@ func TestCodexEntry998OutputFailuresFailClosedNoReplay(t *testing.T) {
 		{
 			name:       "error event with secret",
 			output:     `{"type":"thread.started","thread_id":"T-CODEX-1"}` + "\n" + `{"type":"turn.failed","error":{"message":"upstream failed token=intake-token"}}` + "\n",
-			wantID:     "T-CODEX-1",
+			wantID:     "",
 			wantSeen:   0,
 			wantsCause: []string{"Codex 返回错误结果", "upstream failed", "[已脱敏]"},
 		},
@@ -610,6 +610,49 @@ echo '{"type":"turn.completed"}'
 
 // Direct model-run diagnostics for Codex failures stay bounded, redacted and
 // truthful for malformed output, error events, and stderr with empty stdout.
+// A timeout or capture failure must not publish a new active identity from
+// a partially observed thread.started event; the raw stream still remains in
+// call evidence.
+func TestCodexEntry998TimeoutNeverPublishesActiveIdentity(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("scripted CLI fake requires a POSIX shell")
+	}
+	script := issueTestWriteScript(t, "codex", `cat >/dev/null
+echo '{"type":"thread.started","thread_id":"T-TIMEOUT-1"}'
+sleep 5
+`)
+	mgr := newNativeSessionManager(filepath.Join(t.TempDir(), "sessions"))
+	conv, err := mgr.Conversation("conv-timeout-identity", intakeNativeCodex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc := newRoundCapture(Config{DataDir: t.TempDir()}, "", dialogRequestForCapture("conv-timeout-identity"), nil)
+	m := &modelRunner{argv: []string{script, "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"}, timeout: 150 * time.Millisecond, session: conv, capture: rc}
+	_, rerr := m.run(context.Background(), "timeout input to preserve")
+	if rerr == nil || (!strings.Contains(rerr.Error(), "超时") && !strings.Contains(rerr.Error(), "timeout")) {
+		t.Fatalf("want timeout failure, got %v", rerr)
+	}
+	if got := conv.SessionID(); got != "" {
+		t.Fatalf("timeout must not publish an active session identity, got %q", got)
+	}
+	meta := metaOnDisk(t, mgr.base, "conv-timeout-identity")
+	if meta.SessionID != "" || meta.LastSeenSeq != 0 {
+		t.Fatalf("timeout changed durable identity/cursor: %+v", meta)
+	}
+	rc.mu.Lock()
+	call := rc.calls[0]
+	rc.mu.Unlock()
+	call.mu.Lock()
+	out, outcome := call.env.Record.Call.Output, call.env.Record.Call.Outcome
+	call.mu.Unlock()
+	if !strings.Contains(out, `"type":"thread.started"`) {
+		t.Fatalf("raw timeout output lost the observed event: %q", out)
+	}
+	if outcome != "timeout" {
+		t.Fatalf("call outcome = %q, want timeout", outcome)
+	}
+}
+
 func TestCodexEntry998FailureReturnedDiagnostic(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("scripted CLI fake requires a POSIX shell")
