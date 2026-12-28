@@ -720,6 +720,13 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		}
 		x.Detail = waitLine(d.Wait)
 		x.WaitText = renderWaitLine(d.Wait, true)
+	case reconcilingDelivery(&d, i):
+		// The receipt scan still owns the next action, even between a
+		// failed write and its first read-back after a restart.
+		x.Status = "blocked"
+		x.WaitKind = d.Delivery.Pending
+		x.WaitText = "系统正在自动核对交付结果，无需人工介入。"
+		x.Detail = x.WaitText + " " + p.Diagnostic(d.Detail)
 	case d.Hold != "":
 		if d.Hold == "paused" && isLegacyRunnerWait(d.Wait) {
 			x.Detail = legacyWaitDiagnostic(x.Detail)
@@ -783,18 +790,21 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 			x.Detail = p.Diagnostic(x.Detail)
 		}
 	}
-	summary := progress(view, l.snapshot, l.observed, d.Rounds)
-	x.Progress = &summary
 	// The structured result fact (#876) rides only on the current hold it
 	// describes: the stored result on a needs_input hold, or the active Lead
-	// question while running. A resumed, paused, approved or closed issue
-	// keeps its history in the review rounds instead of showing a stale fact.
+	// question while running. Only a verified no-change closure
+	// retains its conclusion without a PR.
 	switch {
+	case view.Status == "closed" && d.Hold == "closed" && d.Result != nil && d.Result.Kind == p.ResultNoChanges:
+		x.Result = &p.ResultFact{Kind: p.ResultNoChanges, Detail: p.Diagnostic(d.Result.Detail)}
 	case view.Status == "needs_input":
 		x.Result = itemResult(&d)
 	case view.Status == "running" && x.QuestionID != "":
 		x.Result = &p.ResultFact{Kind: p.ResultNeedsInput, WaitID: x.QuestionID}
 	}
+	view.Result = x.Result
+	summary := progress(view, l.snapshot, l.observed, d.Rounds)
+	x.Progress = &summary
 	// Run timing (issue #677): the settled total is authoritative even
 	// outside the running view (a closed or parked card keeps its total);
 	// the current round's closed segments ride on the live lease and the
@@ -1321,6 +1331,12 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	head, e := git(ctx, pr.Path, nil, "for-each-ref", "--format=%(objectname)", "refs/heads/"+b)
 	if e != nil {
 		return p.Job{}, e
+	}
+	if d.Handoff != nil && head != "" {
+		head, e = alignMerge(ctx, pr, h, b, head, old)
+		if e != nil {
+			return p.Job{}, e
+		}
 	}
 	branchMissing := head == "" && old.Head != ""
 	if branchMissing {

@@ -61,6 +61,11 @@ func requiredChecks(required branchRequirements, roll prRollup) error {
 // requiredness for classic branch protection, rulesets and GitHub-App-
 // pinned requirements alike, which the REST rollup cannot report.
 type ghGQLCheck struct {
+	CheckSuite struct {
+		WorkflowRun struct {
+			Workflow struct{ Name string }
+		}
+	}
 	ghCheck
 	Required *bool `json:"isRequired"`
 }
@@ -81,7 +86,7 @@ const prRollupQuery = "query($after:String,$name:String!,$number:Int!,$owner:Str
 	"repository(owner:$owner,name:$name){pullRequest(number:$number){headRefOid baseRefName " +
 	"statusCheckRollup{commit{oid} contexts(first:100,after:$after){nodes{" +
 	"__typename ... on StatusContext{context state isRequired(pullRequestNumber:$number)} " +
-	"... on CheckRun{name status conclusion isRequired(pullRequestNumber:$number)}}" +
+	"... on CheckRun{name status conclusion checkSuite{workflowRun{workflow{name}}} isRequired(pullRequestNumber:$number)}}" +
 	"pageInfo{hasNextPage endCursor}}}}}}"
 
 // maxRollupPages bounds how many rollup pages the requiredness read

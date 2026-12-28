@@ -416,8 +416,8 @@ func TestQueuePolicyRefusalReleasesQueuePosition(t *testing.T) {
 		t.Fatal(err)
 	}
 	d1, _ = readDecision(ctx, pr, "1")
-	if d1.Hold != "needs_input" || !strings.Contains(d1.Detail, "交付规则") {
-		t.Fatalf("the policy refusal reaches the human: %+v", d1)
+	if d1.Hold != "" || d1.Delivery != nil || d1.Handoff == nil || !strings.Contains(d1.Detail, "交付规则") {
+		t.Fatalf("the changed rules require a fresh review: %+v", d1)
 	}
 	if d1.Lane != nil {
 		t.Fatalf("the refused round must release its queue position: %+v", d1.Lane)
@@ -427,6 +427,10 @@ func TestQueuePolicyRefusalReleasesQueuePosition(t *testing.T) {
 	// forever behind the refused head.
 	if len(h.mergeLog) != 0 {
 		t.Fatalf("a refused policy merges nothing: %+v", h.mergeLog)
+	}
+	first, err := changed.Claim(ctx)
+	if err != nil || first.Issue.ID != "1" || first.Claim == "" || first.Queue != nil || first.Handoff == nil || first.Handoff.Reason != deliveryRulesChanged {
+		t.Fatalf("first issue must return for review under the new policy: %+v %v", first, err)
 	}
 	next, err := changed.Claim(ctx)
 	if err != nil || next.Claim == "" || next.Issue.ID != "2" || next.Queue != nil || next.Handoff == nil {

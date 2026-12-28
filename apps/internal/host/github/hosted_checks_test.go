@@ -245,3 +245,54 @@ func TestHostedRequiredCheckSkipCannotHideBehindSameNameSuccess(t *testing.T) {
 		}
 	}
 }
+
+func TestRepositoryChecksBeforeApprovalAndMerge(t *testing.T) {
+	server := `{"workflowName":"server","name":"test","status":"COMPLETED","conclusion":"SUCCESS"}`
+	web := strings.Replace(server, "server", "web", 1)
+	for _, tc := range []struct{ name, checks, want string }{
+		{"empty recheck", "", "pending"},
+		{"missing sibling", server, "pending"},
+		{"same job other workflow", server + "," + server, "pending"},
+		{"both passed", server + "," + web, ""},
+		{"required skipped", server + "," + strings.Replace(web, "SUCCESS", "SKIPPED", 1), "interrupted"},
+		{"optional skipped", server + "," + web + "," + civCheck("lint", "COMPLETED", "SKIPPED"), ""},
+		{"empty file", server + "," + web, "error"},
+		{"read failure", server + "," + web, "error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rules := mergeRules("OPEN", "CLEAN", "MERGEABLE", false, "["+tc.checks+"]")
+			read := fakeRule{"show bbb000:.github/required-checks", "0", "server / test\\nweb / test\\n", ""}
+			if strings.Contains(tc.name, "skipped") {
+				graph := func(name, result string) string {
+					return strings.TrimSuffix(grCheck("test", "COMPLETED", result, false), "}") + `,"checkSuite":{"workflowRun":{"workflow":{"name":"` + name + `"}}}}`
+				}
+				nodes := graph("server", "SUCCESS") + "," + graph("web", "SKIPPED")
+				if tc.name == "optional skipped" {
+					nodes = graph("server", "SUCCESS") + "," + graph("web", "SUCCESS") + "," + grCheck("lint", "COMPLETED", "SKIPPED", false)
+				}
+				rules = append(rules, civGraphQLRule(nodes)...)
+			}
+			if tc.name == "empty file" {
+				read[2] = ""
+			}
+			if tc.name == "read failure" {
+				read = fakeRule{read[0], "1", "", "read failed"}
+			}
+			fakeBin(t, append(rules, fakeRule{"ls-tree --name-only bbb000 -- .github/required-checks", "0", ".github/required-checks", ""}, read)...)
+			h := testHost(t)
+			pr := protocol.PR{ID: "12", Branch: "fix-1", Head: "aaa111", Base: "bbb000", CIRecheck: true}
+			for _, err := range []error{h.CIVerdict(t.Context(), pr), h.Merge(t.Context(), pr)} {
+				if tc.want == "error" {
+					if err == nil || tc.name == "read failure" && !strings.Contains(err.Error(), "read failed") || tc.name == "empty file" && !strings.Contains(err.Error(), "empty .github/required-checks") {
+						t.Fatal(err)
+					}
+				} else if tc.want == "" && err != nil || tc.want != "" && ciVerdictState(t, err) != tc.want {
+					t.Fatal(err)
+				}
+			}
+			if hasCall(t, "pr merge") != (tc.want == "") {
+				t.Fatal("unexpected merge decision")
+			}
+		})
+	}
+}
