@@ -225,6 +225,11 @@ func Argv(argv []string, spec Spec) ([]string, error) {
 	for _, b := range l.rebindRW {
 		out = append(out, "--bind", b.host, b.box)
 	}
+	// Read-only finalization comes after every mount: the synthetic root
+	// and the empty masks must stay default-mode while bubblewrap creates
+	// bind destination directories inside them, and are remounted
+	// read-only once the mount tree is complete (see finalize.go).
+	out = finalizeReadOnly(out, l)
 	out = append(out, "--")
 	return append(out, argv...), nil
 }

@@ -239,13 +239,24 @@ func TestArgvHideCoversLast(t *testing.T) {
 		t.Fatalf("hide inside read-only: %v", err)
 	}
 	// The hide tmpfs must come after the read-only bind of the parent and
-	// directly before the "--" terminator.
+	// before the trailing read-only finalization (--remount-ro ... --).
 	secretIdx := findArgvIndex(argv, secret)
 	if argv[secretIdx-1] != "--tmpfs" || secretIdx-2 <= findArgvIndex(argv, "--ro-bind") {
 		t.Fatalf("hide cover before bind: %v", argv)
 	}
-	if secretIdx != len(argv)-3 {
-		t.Fatalf("hide cover not last mount: %v", argv)
+	finalIdx := -1
+	for i, a := range argv {
+		if a == "--remount-ro" {
+			finalIdx = i
+			break
+		}
+	}
+	if !(secretIdx < finalIdx) {
+		t.Fatalf("hide cover not before the finalization: %v", argv)
+	}
+	// The hide destination itself is remounted read-only with the mask.
+	if argv[finalIdx+1] != "/" || argv[finalIdx+3] != secret {
+		t.Fatalf("finalization does not cover root and hide mask: %v", argv)
 	}
 }
 
