@@ -70,6 +70,11 @@ type Turn struct {
 	// delivery proves the shared native session's content is public to the
 	// topic, so only it may drop the pending-disclosure flag.
 	ModelReply bool `json:"model_reply,omitempty"`
+	// StartGroupID (#957) is the immutable identity of the start group this
+	// turn produced or advanced — set on every scoped start turn, including
+	// partial and interrupted ones, so an adapter binds its card patch to
+	// exactly that group's receipt instead of a conversation-wide latest.
+	StartGroupID string `json:"start_group_id,omitempty"`
 }
 
 // ConvView is an owner-readable snapshot of a conversation.
@@ -99,6 +104,12 @@ type ConvView struct {
 	// DevRound exposes the still-valid start-development token; empty means
 	// the channel must not render the button (new message or restart).
 	DevRound string `json:"dev_round,omitempty"`
+	// ActiveScope (#957) is the durable exact ProposalScope bound to
+	// DevRound; nil when the conversation has no active multi-item scope.
+	// StartGroups appends one durable receipt per start (newest last, most
+	// recent 8), so adapters render per-start progress without overwriting.
+	ActiveScope *ActiveScope `json:"active_scope,omitempty"`
+	StartGroups []StartGroup `json:"start_groups,omitempty"`
 	// Round is the last intake round's live action stream, including its
 	// terminal state; nil when no round ran in this process. Runtime-only:
 	// a restart mid-round leaves nothing running, so no channel can stay
@@ -694,6 +705,13 @@ func convView(e *Engine, c *conversation) *ConvView {
 		v.Confirms[k] = r
 	}
 	v.DevRound = c.DevRound
+	if c.ActiveScope != nil {
+		sc := *c.ActiveScope
+		v.ActiveScope = &sc
+	}
+	if n := len(c.StartGroups); n > 0 {
+		v.StartGroups = append([]StartGroup(nil), c.StartGroups[max(0, n-8):]...)
+	}
 	return v
 }
 
