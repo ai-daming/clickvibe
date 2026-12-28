@@ -114,7 +114,7 @@ func newToolsLayout(t *testing.T) gocache.Layout {
 	if err := os.MkdirAll(base, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	t.Cleanup(func() { _ = forceRemoveAll(base) })
 	layout := gocache.ToolsLayout(filepath.Join(base, "go-build"))
 	if err := layout.Ensure(); err != nil {
 		t.Fatal(err)
@@ -307,11 +307,28 @@ func TestAcquireCleansStaleStagingAndRecovers(t *testing.T) {
 	pinSource(t, src)
 	layout := newToolsLayout(t)
 	releaseDir := toolenv.HostDir(layout.Path, toolenv.Spec{Tool: toolenv.Go, Version: v})
-	stale := filepath.Join(filepath.Dir(releaseDir), stagingPrefix+v+"-123-junk")
+	parent := filepath.Dir(releaseDir)
+	// Leftover of an interrupted preparation of exactly this version,
+	// tightened read-only before the interruption: the retry must still
+	// be able to clear it.
+	stale := filepath.Join(parent, stagingPrefix+v+"-1234567")
 	if err := os.MkdirAll(filepath.Join(stale, "half-extracted"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(stale, "half-extracted", "partial"), []byte("x"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(stale, "half-extracted", "partial"), []byte("x"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	// Tighten to the post-tightenModes shape: read-only tree all the way
+	// down (directories included), as an interruption would leave it.
+	if err := os.Chmod(filepath.Join(stale, "half-extracted"), 0o555); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(stale, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	// A version sharing only a textual prefix must survive untouched.
+	sibling := filepath.Join(parent, stagingPrefix+v+"-rc1-7654321")
+	if err := os.MkdirAll(sibling, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	inst, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: toolenv.Go, Version: v})
@@ -320,7 +337,10 @@ func TestAcquireCleansStaleStagingAndRecovers(t *testing.T) {
 	}
 	defer inst.Close()
 	if _, err := os.Stat(stale); !os.IsNotExist(err) {
-		t.Fatalf("stale staging must be cleaned under the release lock: %v", err)
+		t.Fatalf("read-only stale staging must be cleaned under the release lock: %v", err)
+	}
+	if _, err := os.Stat(sibling); err != nil {
+		t.Fatalf("a prefix-sharing version's staging must not be deleted: %v", err)
 	}
 }
 

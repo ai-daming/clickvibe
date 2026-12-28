@@ -31,6 +31,11 @@ func openLeaseFile(root *os.Root) (*os.File, error) {
 	f, err := root.OpenFile(LeaseName, os.O_RDWR, 0o600)
 	if errors.Is(err, os.ErrNotExist) {
 		f, err = root.OpenFile(LeaseName, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+		if errors.Is(err, os.ErrExist) {
+			// A concurrent first holder won the exclusive create; open the
+			// existing lease instead of failing the acquire.
+			f, err = root.OpenFile(LeaseName, os.O_RDWR, 0o600)
+		}
 	}
 
 	return f, err

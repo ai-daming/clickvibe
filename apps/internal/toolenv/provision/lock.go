@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
@@ -27,7 +28,7 @@ func acquireReleaseLock(ctx context.Context, releaseDir string, spec toolenv.Spe
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
-	lockPath := filepath.Join(filepath.Dir(releaseDir), spec.Version+lockSuffix)
+	lockPath := lockPathFor(releaseDir, spec)
 	f, err := openLockFile(lockPath)
 	if err != nil {
 		return nil, fmt.Errorf("acquire %s %s: open release lock %s: %w", spec.Tool, spec.Version, lockPath, err)
@@ -54,6 +55,12 @@ func acquireReleaseLock(ctx context.Context, releaseDir string, spec toolenv.Spe
 	}
 }
 
+// lockPathFor names the per-release lock file for a release directory:
+// it sits beside the release directories, in the same parent.
+func lockPathFor(releaseDir string, spec toolenv.Spec) string {
+	return filepath.Join(filepath.Dir(releaseDir), spec.Version+lockSuffix)
+}
+
 // Close releases the per-release lock. The lock file itself stays in
 // place: removing it under a waiter would let a second holder appear.
 func (l *releaseLock) Close() error {
@@ -69,18 +76,34 @@ func (l *releaseLock) Close() error {
 }
 
 // openLockFile creates or opens the lock file without ever following a
-// symlink: a swapped-in link must not carry the lock outside the managed
-// cache. The leaf directory is created only as a real directory.
+// symlink: the leaf directory is verified as a real directory, and the
+// lock file itself is opened through an os.Root, so a swapped-in symlink
+// can neither carry the lock outside the managed cache nor alias another
+// file. Ancestor components between the cache root and this directory are
+// checked by verifyRealDirPath in Acquire.
 func openLockFile(path string) (*os.File, error) {
 	dir := filepath.Dir(path)
-	if fi, err := os.Lstat(dir); err != nil {
+	name := filepath.Base(path)
+	if fi, err := os.Lstat(dir); err == nil {
+		if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("lock directory %s is not a real directory, refusing", dir)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("inspect lock directory %s: %w", dir, err)
+	}
+	root, err := os.OpenRoot(dir)
+	if errors.Is(err, fs.ErrNotExist) {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, fmt.Errorf("prepare lock directory: %w", err)
 		}
-	} else if !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("lock directory %s is not a real directory, refusing", dir)
+		if root, err = os.OpenRoot(dir); err != nil {
+			return nil, fmt.Errorf("open lock directory %s: %w", dir, err)
+		}
+	} else if err != nil {
+		return nil, fmt.Errorf("open lock directory %s: %w", dir, err)
 	}
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	defer root.Close()
+	f, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, err
 	}

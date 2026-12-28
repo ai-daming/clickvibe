@@ -64,6 +64,19 @@ func TestOfficialDistributionsNetwork(t *testing.T) {
 			if inst2.Dir != inst.Dir {
 				t.Fatalf("reuse dir %s != %s", inst2.Dir, inst.Dir)
 			}
+			// The v-spelled Node alias must reuse the same published
+			// release, never publish a second copy.
+			if c.spec.Tool == toolenv.Node {
+				alias, err := Acquire(context.Background(), layout, toolenv.Spec{Tool: c.spec.Tool, Version: "v" + strings.TrimPrefix(c.spec.Version, "v")})
+				if err != nil {
+					t.Fatalf("acquire alias %s: %v", aliasVersion(c.spec.Version), err)
+				}
+				defer alias.Close()
+				if alias.Dir != inst.Dir {
+					t.Fatalf("alias %s reused dir %s != %s", aliasVersion(c.spec.Version), alias.Dir, inst.Dir)
+				}
+				fmt.Fprintf(log, "alias %s reused the same release: %s\n", aliasVersion(c.spec.Version), alias.Dir)
+			}
 		})
 	}
 	// Real workloads: one minimal Go compile+run and one Node script,
@@ -138,10 +151,15 @@ func TestOfficialDistributionsNetwork(t *testing.T) {
 		}
 	})
 	t.Logf("official distribution evidence:\n%s", log.String())
-	// Persist the raw evidence next to the delivery.
+	// Persist the raw evidence next to the delivery; a failed write is a
+	// failed acceptance, not a silent gap.
 	evDir := os.Getenv("CV_TOOL_SUPPLY_EVIDENCE_DIR")
 	if evDir != "" {
-		_ = os.WriteFile(filepath.Join(evDir, "official-download-evidence.txt"), []byte(log.String()), 0o644)
+		if err := os.WriteFile(filepath.Join(evDir, "official-download-evidence.txt"), []byte(log.String()), 0o644); err != nil {
+			t.Fatalf("write official-download-evidence.txt to %s: %v", evDir, err)
+		}
 	}
 	_ = gocache.ToolsLayout // referenced to keep the import pinned for readers
 }
+
+func aliasVersion(v string) string { return "v" + strings.TrimPrefix(v, "v") }

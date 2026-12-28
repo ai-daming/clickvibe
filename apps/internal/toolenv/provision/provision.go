@@ -118,6 +118,13 @@ func acquire(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*In
 	if !spec.Valid() {
 		return nil, false, fmt.Errorf("acquire: invalid tool spec %s/%q: only go and node with a path-safe version are supported", spec.Tool, spec.Version)
 	}
+	if spec.Tool == toolenv.Node {
+		// Canonical Node version: the optional leading "v" is dropped so
+		// "v22.14.0" and "22.14.0" name exactly one release directory,
+		// lock file and download. Without this normalization the two
+		// spellings would publish and retain two identical copies.
+		spec.Version = strings.TrimPrefix(spec.Version, "v")
+	}
 	if !layout.Managed {
 		return nil, false, errors.New("acquire requires the managed tool cache layout (gocache.ResolveTools), an unmanaged layout has no lease or ownership marker")
 	}
@@ -141,20 +148,38 @@ func acquire(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*In
 		return nil, false, fmt.Errorf("acquire %s %s: shared tool cache lease: %w", spec.Tool, spec.Version, err)
 	}
 	inst := &Installation{Dir: toolenv.HostDir(layout.Path, spec), lease: lease}
-	// From here on every return must give the lease back on failure.
+	// From here on every failed return gives the lease back; a successful
+	// return keeps it with the Installation until Close.
+	succeeded := false
 	defer func() {
-		if inst.lease != nil {
+		if !succeeded && inst.lease != nil {
 			_ = inst.lease.Close()
 			inst.lease = nil
 		}
 	}()
 
+	// Every managed path component between the cache root and the release
+	// parent must be a real directory: a swapped-in symlink anywhere in
+	// between would carry lock, staging and release files outside the
+	// managed cache.
+	if err := verifyRealDirPath(layout.Path, filepath.Dir(inst.Dir)); err != nil {
+		return nil, false, fmt.Errorf("acquire %s %s: %w", spec.Tool, spec.Version, err)
+	}
 	lock, err := acquireReleaseLock(ctx, inst.Dir, spec, lockWaitTimeout)
 	if err != nil {
 		return nil, false, err
 	}
 	defer lock.Close()
 
+	// A reuse candidate must be a real directory: a symlinked or special
+	// path is never used as if it were the published release.
+	if fi, lerr := os.Lstat(inst.Dir); lerr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return nil, false, fmt.Errorf("acquire %s %s: existing path %s is not a real release directory, refusing", spec.Tool, spec.Version, inst.Dir)
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return nil, false, fmt.Errorf("acquire %s %s: inspect release directory %s: %w", spec.Tool, spec.Version, inst.Dir, lerr)
+	}
 	if err := toolenv.Validate(inst.Dir, spec, runtime.GOOS, runtime.GOARCH); err == nil {
 		// Published release: touch its mtime for the recycle LRU and hand
 		// it out. Content is never modified, so an active version is never
@@ -162,6 +187,7 @@ func acquire(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*In
 		if err := touchRelease(inst.Dir); err != nil {
 			return nil, false, err
 		}
+		succeeded = true
 		return inst, false, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		// A directory exists but is not a matching published release. It
@@ -171,69 +197,76 @@ func acquire(ctx context.Context, layout gocache.Layout, spec toolenv.Spec) (*In
 		return nil, false, fmt.Errorf("acquire %s %s: refusing to overwrite existing release directory %s: %w", spec.Tool, spec.Version, inst.Dir, err)
 	}
 
-	if err := prepare(ctx, layout.Path, inst.Dir, spec, src); err != nil {
-		return nil, false, err
+	fresh, perr := prepare(ctx, layout.Path, inst.Dir, spec, src)
+	if perr != nil {
+		return nil, false, perr
+	} else if !fresh {
+		succeeded = true
+		return inst, false, nil
 	}
+	succeeded = true
 	return inst, true, nil
 }
 
 // prepare downloads, verifies, extracts, probes and publishes one release.
 // It runs under the per-release exclusive lock: only one preparation for
 // exactly this tool/version/os/arch is ever in flight.
-func prepare(ctx context.Context, root, releaseDir string, spec toolenv.Spec, src distSource) error {
+func prepare(ctx context.Context, root, releaseDir string, spec toolenv.Spec, src distSource) (bool, error) {
 	parent := filepath.Dir(releaseDir)
 	if err := cleanStaging(parent, spec); err != nil {
-		return err
+		return false, err
 	}
 	staged, err := os.MkdirTemp(parent, stagingPrefix+spec.Version+"-")
 	if err != nil {
-		return fmt.Errorf("acquire %s %s: create staging directory: %w", spec.Tool, spec.Version, err)
+		return false, fmt.Errorf("acquire %s %s: create staging directory: %w", spec.Tool, spec.Version, err)
 	}
-	published := false
+	// The staged tree is always ours to remove: on failure (including an
+	// interruption after modes were tightened read-only, which
+	// forceRemoveAll handles), after a successful publish (the staged path
+	// no longer exists), and in the ErrAlreadyPublished branch where a
+	// concurrent publisher won the rename race and our copy is discarded.
 	defer func() {
-		if !published {
-			_ = os.RemoveAll(staged)
-		}
+		_ = forceRemoveAll(staged)
 	}()
 
 	artifactName := src.artifactName(spec.Version, runtime.GOOS, runtime.GOARCH)
 	if artifactName == "" {
-		return fmt.Errorf("acquire %s %s: no official %s distribution is published for %s/%s", spec.Tool, spec.Version, spec.Tool, runtime.GOOS, runtime.GOARCH)
+		return false, fmt.Errorf("acquire %s %s: no official %s distribution is published for %s/%s", spec.Tool, spec.Version, spec.Tool, runtime.GOOS, runtime.GOARCH)
 	}
 	wantSum, err := src.checksum(ctx, artifactName)
 	if err != nil {
-		return err
+		return false, err
 	}
 	fetch := src.fetch
 	if fetch == nil {
 		fetch = src.fetchHTTP
 	}
 	if err := fetch(ctx, src.artifactURL(artifactName), filepath.Join(staged, "distribution.archive"), maxArtifactBytes); err != nil {
-		return err
+		return false, err
 	}
 	if err := verifySum(filepath.Join(staged, "distribution.archive"), wantSum, src.checksumSource); err != nil {
-		return err
+		return false, err
 	}
 	if err := extractArchive(filepath.Join(staged, "distribution.archive"), staged); err != nil {
-		return err
+		return false, err
 	}
 	if err := os.Remove(filepath.Join(staged, "distribution.archive")); err != nil {
-		return fmt.Errorf("acquire %s %s: remove downloaded archive: %w", spec.Tool, spec.Version, err)
+		return false, fmt.Errorf("acquire %s %s: remove downloaded archive: %w", spec.Tool, spec.Version, err)
 	}
 	if err := probeFn(ctx, staged, spec, runtime.GOOS, runtime.GOARCH); err != nil {
-		return err
+		return false, err
 	}
 	if err := toolenv.WriteManifest(staged, toolenv.Manifest{Tool: spec.Tool, Version: spec.Version, OS: runtime.GOOS, Arch: runtime.GOARCH}); err != nil {
-		return fmt.Errorf("acquire %s %s: %w", spec.Tool, spec.Version, err)
+		return false, fmt.Errorf("acquire %s %s: %w", spec.Tool, spec.Version, err)
 	}
 	if err := toolenv.Validate(staged, spec, runtime.GOOS, runtime.GOARCH); err != nil {
-		return fmt.Errorf("acquire %s %s: staged release failed validation: %w", spec.Tool, spec.Version, err)
+		return false, fmt.Errorf("acquire %s %s: staged release failed validation: %w", spec.Tool, spec.Version, err)
 	}
 	// Tighten modes last so the manifest write above still works; after
 	// this the whole staged tree is read-only, and it stays that way in
 	// its published location.
 	if err := tightenModes(staged); err != nil {
-		return fmt.Errorf("acquire %s %s: tighten release modes: %w", spec.Tool, spec.Version, err)
+		return false, fmt.Errorf("acquire %s %s: tighten release modes: %w", spec.Tool, spec.Version, err)
 	}
 	if err := toolenv.PublishStaged(staged, releaseDir); err != nil {
 		if errors.Is(err, toolenv.ErrAlreadyPublished) {
@@ -241,26 +274,32 @@ func prepare(ctx context.Context, root, releaseDir string, spec toolenv.Spec, sr
 			// we prepared; its release is verified by the manifest below.
 			// The staged copy is discarded.
 			if verr := toolenv.Validate(releaseDir, spec, runtime.GOOS, runtime.GOARCH); verr != nil {
-				return fmt.Errorf("acquire %s %s: release published concurrently but invalid: %w", spec.Tool, spec.Version, verr)
+				return false, fmt.Errorf("acquire %s %s: release published concurrently but invalid: %w", spec.Tool, spec.Version, verr)
 			}
 			if err := touchRelease(releaseDir); err != nil {
-				return err
+				return false, err
 			}
-			published = true // staged is reused, not ours to remove
-			return nil
+			return false, nil // staged is discarded by the deferred forceRemoveAll
 		}
-		return fmt.Errorf("acquire %s %s: %w", spec.Tool, spec.Version, err)
+		return false, fmt.Errorf("acquire %s %s: %w", spec.Tool, spec.Version, err)
 	}
-	published = true
 	if err := touchRelease(releaseDir); err != nil {
-		return err
+		return false, err
 	}
-	return nil
+	return true, nil
 }
 
-// cleanStaging removes leftover staging directories of this version left
-// by an interrupted earlier preparation. Safe because we hold the
-// per-release lock: no other stager for this version exists.
+// cleanStaging removes leftover staging directories of exactly this
+// version left by an interrupted earlier preparation. The staging name is
+// ".staging-<version>-<random>": the suffix must be precisely the MkdirTemp
+// random digits, so a version that merely shares a textual prefix —
+// acquiring 1.27.4 never deletes 1.27.4-rc1's staging ("-rc1" is not
+// digits) — is left untouched. The reclaim wave clears every .staging-*
+// leftover under the tool cache's exclusive lease, which is why anything
+// outside this exact shape is not deleted here. Removal uses
+// forceRemoveAll: an interruption after mode tightening leaves a fully
+// read-only tree that a plain RemoveAll cannot unlink. Safe because we
+// hold the per-release lock: no other stager for this version exists.
 func cleanStaging(parent string, spec toolenv.Spec) error {
 	entries, err := os.ReadDir(parent)
 	if err != nil {
@@ -270,15 +309,30 @@ func cleanStaging(parent string, spec toolenv.Spec) error {
 		return fmt.Errorf("acquire %s %s: list release parent for stale staging: %w", spec.Tool, spec.Version, err)
 	}
 	for _, e := range entries {
-		name := e.Name()
-		if !strings.HasPrefix(name, stagingPrefix+spec.Version+"-") || !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+		rest, ok := strings.CutPrefix(e.Name(), stagingPrefix+spec.Version+"-")
+		if !ok || !isRandomSuffix(rest) || !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
 			continue
 		}
-		if err := os.RemoveAll(filepath.Join(parent, name)); err != nil {
-			return fmt.Errorf("acquire %s %s: remove stale staging %s: %w", spec.Tool, spec.Version, name, err)
+		if err := forceRemoveAll(filepath.Join(parent, e.Name())); err != nil {
+			return fmt.Errorf("acquire %s %s: remove stale staging %s: %w", spec.Tool, spec.Version, e.Name(), err)
 		}
 	}
 	return nil
+}
+
+// isRandomSuffix reports whether s is exactly an os.MkdirTemp random
+// suffix: non-empty decimal digits only. This is the unambiguous version
+// boundary of a staging name.
+func isRandomSuffix(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // touchRelease refreshes the release directory's mtime — the recycle

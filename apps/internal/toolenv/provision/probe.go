@@ -40,8 +40,10 @@ func probeGo(ctx context.Context, staged string, spec toolenv.Spec, goos, goarch
 		return err
 	}
 	want := fmt.Sprintf("go version go%s %s/%s", spec.Version, goos, goarch)
-	if !strings.Contains(out, want) {
-		return fmt.Errorf("staged go reports %q, expected a build containing %q, refusing to publish", out, want)
+	// Strict equality: any other version string, even one that merely
+	// contains the requested one, refuses publication.
+	if got := strings.TrimSpace(out); got != want {
+		return fmt.Errorf("staged go reports %q, expected exactly %q, refusing to publish", got, want)
 	}
 	return nil
 }
@@ -55,8 +57,10 @@ func probeNode(ctx context.Context, staged string, spec toolenv.Spec, goos, goar
 	if err != nil {
 		return err
 	}
-	if !strings.HasPrefix(out, "v"+version) {
-		return fmt.Errorf("staged node reports version %q, expected v%s, refusing to publish", out, version)
+	// Strict equality on the full reported version: v22.14.0 never passes
+	// for v22.14 or v22.14.0-rc1, and vice versa.
+	if got := strings.TrimSpace(out); got != "v"+version {
+		return fmt.Errorf("staged node reports version %q, expected exactly v%s, refusing to publish", got, version)
 	}
 	wantPlatform := nodeOS(goos) + ":" + nodeArch(goarch)
 	out, err = runProbe(ctx, bin, "-p", "process.platform+':'+process.arch")
