@@ -68,7 +68,10 @@ func (t *team) runReviewerRoster(ctx context.Context, roster []reviewerSlot, bri
 	// candidate so a record captured before an integration never reads as
 	// current evidence for the candidate under review; untested and unknown
 	// render explicitly as untested.
-	execNotes := execHandoffNotes(t.execObservations()) + platformVerifyHandoffNotes(t.recheckPlatformVerifyEvidence(t.platformVerifyEvidenceSnapshot()))
+	observations := t.execObservations()
+	base, _ := t.bindingContext()
+	execNotes := projectTestHandoffNotes(t.projectCheckObservations(), cand, base) + execHandoffNotes(observations) +
+		platformVerifyHandoffNotes(t.recheckPlatformVerifyEvidence(t.platformVerifyEvidenceSnapshot()))
 	for _, s := range roster {
 		m, fresh := t.memberFor(s, brief, object, objectDigest)
 		wt, err := t.worktree(ctx, wtBase, s.id)
