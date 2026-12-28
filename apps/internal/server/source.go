@@ -44,6 +44,17 @@ func (s *Server) IntakeSource(ctx context.Context, project string) (p.Source, er
 	if err != nil {
 		return nil, fmt.Errorf("intake: base: %s", Safe(err))
 	}
+	return s.fixedCommitSnapshot(ctx, pr, sha)
+}
+
+// fixedCommitSnapshot reads the immutable file table of one exact commit
+// object. It never refreshes the base and never checks out or reads a
+// worktree, so callers that already selected the commit to judge — the
+// claim path's chosen baseline — reuse it without re-resolving the base.
+func (s *Server) fixedCommitSnapshot(ctx context.Context, pr p.Project, sha string) (*intakeSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	typ, err := git(ctx, pr.Path, nil, "--no-replace-objects", "cat-file", "-t", sha)
 	if err != nil {
 		return nil, fmt.Errorf("intake: cat-file -t: %s", Safe(err))
