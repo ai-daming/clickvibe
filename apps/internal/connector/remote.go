@@ -605,7 +605,15 @@ func (e *Engine) createGuarded(ctx context.Context, c *conversation, q dialog.Re
 		Action: "create", Actor: c.User, DraftVersion: d.Version,
 		Issue: issue.ID, RequestID: key, Outcome: "created",
 	}, c.UpdatedAt)
+	// #958: the durable single-item start group joins the same critical
+	// section and the same persist as the confirmed binding, keyed by the
+	// request ID — an already-created receipt recovered through this very
+	// function (resumeLocked) finds its group instead of appending a twin.
+	appended := appendSingleStartGroupLocked(c, key, d.Title, issue.ID, false, c.DevRound, c.UpdatedAt)
 	if err := e.saveLocked(); err != nil {
+		if appended {
+			dropSingleStartGroupLocked(c, key)
+		}
 		return issue, failStatus(503, "建单", "工单已创建，绑定保存失败，请核对工单")
 	}
 	return issue, nil

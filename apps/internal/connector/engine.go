@@ -205,6 +205,16 @@ func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
 	if archiveEnabled {
 		e.reconcileArchiveLocked()
 	}
+	// #958: the conditional evidence read boundary is installed here from
+	// the one production implementation — the Desk is the in-process
+	// Server, whose projection answers the batch read directly — so every
+	// default-constructed engine settles with real evidence without any
+	// manual registration. Assigned strictly before any recovery or wake
+	// hook can fire below; a Desk without the capability (tests, fakes)
+	// keeps the explicit-gap behaviour instead.
+	if r, ok := desk.(protocol.DeliveryEvidenceReader); ok {
+		e.evidence = r
+	}
 	// #958 shared wake: the engine owns the settlement triggers. A desk
 	// that reports committed decision transitions per (project, issue) —
 	// the in-process Server fires from progressChanged, covering Web-only
@@ -1250,7 +1260,13 @@ func (e *Engine) reuseLocked(ctx context.Context, user, convID string, version i
 		Action: "reuse", Actor: user, DraftVersion: version,
 		Issue: item.Issue.ID, RequestID: d.RequestID, Outcome: "reused",
 	}, conv.UpdatedAt)
+	// #958: an adopted issue is a real delivery the settle pass must see;
+	// its durable single-item group rides the same persist as the reuse.
+	appended := appendSingleStartGroupLocked(conv, d.RequestID, item.Issue.Title, item.Issue.ID, true, conv.DevRound, conv.UpdatedAt)
 	if err := e.saveLocked(); err != nil {
+		if appended {
+			dropSingleStartGroupLocked(conv, d.RequestID)
+		}
 		return protocol.Item{}, err
 	}
 	return item, nil

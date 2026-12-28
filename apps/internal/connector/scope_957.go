@@ -59,6 +59,11 @@ type StartGroup struct {
 	// and interrupted middle states — the counts below are read from Items,
 	// never assumed complete.
 	Phase string `json:"phase"`
+	// Single marks a classic single-item start association (#958): a group
+	// recorded for the non-scope create/reuse round. It participates in
+	// the delivery settlement exactly like a scope group, but owns no #957
+	// start card — the scope-card machinery skips it.
+	Single bool `json:"single,omitempty"`
 	// Reason is one bounded, redacted line naming why the group stopped
 	// short (failed or interrupted only).
 	Reason string `json:"reason,omitempty"`
