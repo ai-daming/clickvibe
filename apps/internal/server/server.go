@@ -1409,7 +1409,7 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	// no failure and arms no backoff — the scan moves on and the next
 	// request re-judges against whatever machines and baseline stand then.
 	plat, declared := claimPlatformOf(ctx)
-	if reason := platformDispatchBlock(s.claimEnvironment(ctx, pr, i.ID, claimFactsTree(ctx, pr.Path, base, head, false)), plat, declared); reason != "" {
+	if reason := platformDispatchBlock(s.claimEnvironment(ctx, pr, i.ID, base, head, false), plat, declared); reason != "" {
 		return p.Job{}, errPlatformBlocked(reason)
 	}
 	return job, nil

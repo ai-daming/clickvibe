@@ -88,25 +88,50 @@ func claimEnvEntries(checks [][]string) []checkenv.Entry {
 }
 
 // claimEnvironment resolves the declared environment facts of the project's
-// checks against the exact commit or tree object the caller already judged
-// as the tree the checks will run on — the selected baseline for fresh
-// work, a resumed candidate's actual head, or a queue synthesis's merged
-// tree.
+// checks against the exact commit or tree object the checks will run on —
+// the selected baseline for fresh work, a resumed candidate's actual head,
+// or a queue synthesis's merged tree derived here driver-free. The whole
+// derivation, preview included, is bounded by one claimEnvBudget and is
+// skipped entirely when no checks are configured. When the queue synthesis
+// cannot be reproduced without executing anything, the facts are
+// undetermined: nothing is proved, nothing blocks.
 // Recognition is advisory: a snapshot or resolve failure is a bounded
 // redacted diagnostic, never a claim error, and an empty check list reads
 // nothing at all. The snapshot is returned for the caller's dispatch-time
 // platform matching (#1022); only its proved hard platform facts ever
 // block a dispatch.
-func (s *Server) claimEnvironment(ctx context.Context, pr p.Project, issue string, tree string) checkenv.Snapshot {
+func (s *Server) claimEnvironment(ctx context.Context, pr p.Project, issue, base, head string, synth bool) checkenv.Snapshot {
 	entries := claimEnvEntries(pr.Checks)
 	if len(entries) == 0 {
+		// No checks: nothing will run on any tree, so no preview is
+		// derived at all — not even the synthesis reads.
 		return checkenv.Snapshot{}
 	}
-	// One overall deadline for all advisory reads below; the per-git cap
-	// stays as the tighter inner bound but no longer stacks per read.
+	// One overall deadline for the synthesis preview and every advisory
+	// read below — the per-git cap stays as the tighter inner bound but no
+	// longer stacks per read.
 	ctx, cancel := context.WithTimeout(ctx, claimEnvBudget)
 	defer cancel()
-	snap, err := s.fixedCommitSnapshot(ctx, pr, tree)
+	readDir, tree, cleanup, err := claimFactsTree(ctx, pr.Path, base, head, synth)
+	if err != nil {
+		// The synthesis could not be reproduced without executing anything:
+		// the target tip's proved conditions are not the synthesized tree's
+		// proof (the candidate may have lifted exactly those), so this
+		// dispatch proves nothing and blocks nothing.
+		slog.Warn("claim environment synthesis undetermined",
+			"project", pr.Name, "issue", issue,
+			"cause", p.Diagnostic(Safe(err)))
+		return checkenv.Snapshot{}
+	}
+	if cleanup != nil {
+		defer cleanup()
+	}
+	// A synthesized tree is readable only inside the disposable repository
+	// that produced it; ordinary heads and baselines read from the project
+	// repository itself.
+	fixed := pr
+	fixed.Path = readDir
+	snap, err := s.fixedCommitSnapshot(ctx, fixed, tree)
 	if err != nil {
 		slog.Warn("claim environment recognition skipped",
 			"project", pr.Name, "issue", issue, "tree", tree,
