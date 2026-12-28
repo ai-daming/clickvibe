@@ -864,6 +864,11 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		}
 		turn.Reply = st.Reply
 		turn.Item = st.Item
+		// The authorized round is itself a scoped start turn: its group
+		// identity travels exactly as on the explicit「开始开发」entry,
+		// so an adapter binds its card patch to this group's receipt —
+		// including the partial and interrupted ones.
+		turn.StartGroupID = st.StartGroupID
 		return turn, nil
 	}
 	if result.Reuse != "" && q.Pending != nil && !q.Confirm && issue.ID == "" {
