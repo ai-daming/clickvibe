@@ -62,9 +62,16 @@ func corruptMarkers() []string {
 // and configured secrets BEFORE calling this — raw CLI output never enters
 // a returned failure). Classification is state-anchored:
 //
-//   - no recorded id            → start failure (next round starts fresh)
-//   - state file proven absent  → missing state (rebuildable)
-//   - state file present + corrupt wording → corrupt state (rebuildable)
+//   - no recorded id, or a prefilled Pi id never yet established by a
+//     completed round → start failure (next round starts fresh); a prefilled
+//     id alone is not invocation history, so its missing state is never
+//     classified as proven loss
+//   - state file proven absent  → missing state (rebuildable; the next
+//     round's entry detects the proven absence and rebuilds)
+//   - state file present + corrupt wording → corrupt state (rebuildable;
+//     the corruption is recorded as a pending rebuild so the next user
+//     round rebuilds from the complete archive instead of resuming the
+//     corrupt state again)
 //   - anything else (upstream, auth, timeout, unknown wording, uncertain
 //     state-walk I/O) → plain resume failure: keep session and input,
 //     report, never rerun blindly.
@@ -73,23 +80,30 @@ func (c *nativeConversation) classifyRunError(runErr error, cause string) *lifec
 		return nil
 	}
 	c.mu.Lock()
-	id := c.sessionID
+	id, cli, established := c.sessionID, c.cli, c.established
 	c.mu.Unlock()
-	phase := "resume"
-	if id == "" {
+	if id == "" || (cli == intakeNativePi && !established) {
 		return &lifecycleFailure{Phase: "start", Kind: lifecycleStartFailed, cause: boundedOneLine(cause)}
 	}
 	cause = boundedOneLine(cause)
 	file, proven := provenStateFile(c.cli, c.stateDir, id)
 	switch {
 	case proven && file == "":
-		return &lifecycleFailure{Phase: phase, Kind: lifecycleStateMissing, cause: cause}
+		return &lifecycleFailure{Phase: "resume", Kind: lifecycleStateMissing, cause: cause}
 	case file != "" && matchesAny(strings.ToLower(cause), corruptMarkers()):
-		return &lifecycleFailure{Phase: phase, Kind: lifecycleStateCorrupt, cause: cause}
+		// Proven corruption: record the rebuild for the conversation's next
+		// round (never rerun the failed attempt automatically). The identity
+		// and cursor stay as they are; only the decision is persisted. A
+		// persistence failure is folded into the returned cause so it is
+		// surfaced, never silently dropped.
+		if perr := c.NotePendingRebuild("原生会话状态损坏（" + c.cli + "）"); perr != nil {
+			cause = boundedOneLine(cause + "; " + perr.Error())
+		}
+		return &lifecycleFailure{Phase: "resume", Kind: lifecycleStateCorrupt, cause: cause}
 	default:
 		// Unknown, upstream, auth or uncertain-state failures get no
 		// rebuild basis: rerunning would repeat the same failure blindly.
-		return &lifecycleFailure{Phase: phase, Kind: lifecycleResumeFailed, cause: cause}
+		return &lifecycleFailure{Phase: "resume", Kind: lifecycleResumeFailed, cause: cause}
 	}
 }
 
@@ -192,10 +206,10 @@ func validPiFileTimestamp(s string) bool {
 // id still has its native state file. A proven absence fails the round
 // BEFORE invoke with a rebuildable missing-state diagnostic: the session is
 // not advanced, the user input is preserved, and the caller's next critical
-// section performs the minimal rebuild from archived history. Unestablished
-// ids (Pi's fresh prefill) and unproven (unreadable) state are not failures
-// here — the round proceeds and the run-error classification handles what
-// actually happens.
+// section performs the minimal rebuild from archived history. An uncertain
+// inspection (unreadable state root) fails closed BEFORE spawn as a
+// non-rebuildable resume diagnostic with identity and input intact.
+// Unestablished ids (Pi's fresh prefill) are never inspected as losses.
 func (c *nativeConversation) checkState() *lifecycleFailure {
 	c.mu.Lock()
 	id, cli, stateDir, established := c.sessionID, c.cli, c.stateDir, c.established
@@ -204,7 +218,14 @@ func (c *nativeConversation) checkState() *lifecycleFailure {
 		return nil
 	}
 	file, proven := provenStateFile(cli, stateDir, id)
-	if !proven || file != "" {
+	if !proven {
+		return &lifecycleFailure{
+			Phase: "resume",
+			Kind:  lifecycleResumeFailed,
+			cause: "会话状态无法确认（" + cli + "），未启动模型；本轮输入已保留",
+		}
+	}
+	if file != "" {
 		return nil
 	}
 	return &lifecycleFailure{
@@ -236,6 +257,15 @@ func (c *nativeConversation) confirmEstablished() error {
 	}
 	c.mu.Lock()
 	c.established = true
+	// Persist Pi's establishment so a restart does not turn a proven
+	// corruption/missing-state resume into a first-spawn classification.
+	if cli == intakeNativePi {
+		if err := c.saveMetaLocked(); err != nil {
+			c.established = false
+			c.mu.Unlock()
+			return fmt.Errorf("会话建立状态持久化失败: %w", err)
+		}
+	}
 	c.mu.Unlock()
 	return nil
 }
@@ -250,18 +280,32 @@ func shortID(id string) string {
 // ModelMismatch decides the model-change rebuild BEFORE the old session is
 // used (#998: never resume across a model change). When both the session's
 // established model and this round's configured model are known and differ,
-// the rebuild is marked immediately (bounded reason, fresh generation, id
-// cleared) and the caller must refuse this round before spawn; the next
-// critical section bootstraps the fresh session from archived history.
-func (c *nativeConversation) ModelMismatch(model string) bool {
+// a fresh generation is provisioned and its metadata (including the new
+// model, cleared identity and zero cursor) is published in one write, and
+// the caller refuses this round before spawn; the next critical section
+// bootstraps the fresh session from archived history under the new model.
+// A provisioning or metadata failure surfaces as an error and leaves the
+// old identity, cursor and model intact.
+func (c *nativeConversation) ModelMismatch(model string) (bool, error) {
 	if model == "" {
-		return false
+		return false, nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.model == "" || c.model == model {
-		return false
+	// Compare the configured selector against the previously configured
+	// selector; an observed model name reported by call evidence may be an
+	// unqualified/versioned form of the same alias and must not trigger a
+	// rebuild on every round. Legacy records without a selector fall back
+	// to the previously recorded model identity.
+	selector := c.modelSelector
+	if selector == "" {
+		selector = c.model
 	}
-	_ = c.rebuild("模型从 " + c.model + " 变为 " + model)
-	return true
+	if selector == "" || selector == model {
+		return false, nil
+	}
+	if err := c.rebuildState(c.cli, model, "", "模型从 "+selector+" 变为 "+model); err != nil {
+		return false, err
+	}
+	return true, nil
 }
