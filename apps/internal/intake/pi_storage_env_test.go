@@ -208,11 +208,22 @@ func TestPIStorageWinsOverAmbientSelectors(t *testing.T) {
 	}
 }
 
-// TestPIPiTimestampStateLookupAndClassification covers the real Pi filename
-// shape for both lookup (resume selection) and failure classification,
-// keeps uncertain I/O distinct from proven absence, and ignores similar but
-// non-exact IDs or malformed timestamp prefixes.
-func TestPIPiTimestampStateLookupAndClassification(t *testing.T) {
+// piTimestampFixture is one fresh Pi conversation with its private sessions
+// root created; each subtest plants its own state so scenarios with durable
+// side effects (corruption records a pending rebuild) never leak into the
+// healthy exact-ID resume assertion.
+type piTimestampFixture struct {
+	m        *modelRunner
+	mgr      *nativeSessionManager
+	q        dialog.Request
+	conv     *nativeConversation
+	id       string
+	sess     string
+	realPath string
+}
+
+func newPITimestampFixture(t *testing.T) piTimestampFixture {
+	t.Helper()
 	m, mgr := newTestManager(t)
 	q := nativeTestRequest(true)
 	conv, err := mgr.Conversation(sessionScopeKey(q), "pi")
@@ -224,79 +235,169 @@ func TestPIPiTimestampStateLookupAndClassification(t *testing.T) {
 	if err := os.MkdirAll(sess, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// Decoys: similar ID and invalid timestamp prefix must never match.
-	for _, name := range []string{
-		"2026-12-27T22-59-10-246Z_" + id + "x.jsonl",
-		"not-a-timestamp_" + id + ".jsonl",
-		id[:len(id)-1] + ".jsonl",
-	} {
-		if err := os.WriteFile(filepath.Join(sess, name), []byte("{}"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	return piTimestampFixture{
+		m: m, mgr: mgr, q: q, conv: conv, id: id, sess: sess,
+		realPath: filepath.Join(sess, "2026-12-27T22-59-10-246Z_"+id+".jsonl"),
 	}
-	if got := stateFileForCLI("pi", conv.StateDir(), id); got != "" {
-		t.Fatalf("decoy files matched Pi session lookup: %q", got)
-	}
+}
 
-	realPath := filepath.Join(sess, "2026-12-27T22-59-10-246Z_"+id+".jsonl")
-	if err := os.WriteFile(realPath, []byte(`{"type":"session","id":"`+id+`"}`+"\n"), 0o600); err != nil {
+func (f piTimestampFixture) plantRealState(t *testing.T) {
+	t.Helper()
+	if err := os.WriteFile(f.realPath, []byte(`{"type":"session","id":"`+f.id+`"}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := stateFileForCLI("pi", conv.StateDir(), id); got != realPath {
-		t.Fatalf("stateFileForCLI = %q, want %q", got, realPath)
-	}
-	if got, proven := provenStateFile("pi", conv.StateDir(), id); !proven || got != realPath {
-		t.Fatalf("provenStateFile = (%q,%v), want (%q,true)", got, proven, realPath)
-	}
-	if err := conv.confirmEstablished(); err != nil {
+}
+
+func (f piTimestampFixture) establish(t *testing.T) {
+	t.Helper()
+	f.plantRealState(t)
+	if err := f.conv.confirmEstablished(); err != nil {
 		t.Fatalf("confirm real timestamp-prefixed state: %v", err)
 	}
-	if lf := conv.checkState(); lf != nil {
-		t.Fatalf("established state must pass pre-spawn check: %+v", lf)
-	}
-	// Present state: corrupt wording is corrupt/rebuildable; other wording is
-	// a non-rebuildable resume failure.
-	if lf := conv.classifyRunError(errors.New("x"), "failed to parse session file"); lf == nil || lf.Kind != lifecycleStateCorrupt || !lf.Rebuildable() {
-		t.Fatalf("corrupt classification = %+v, want corrupt/rebuildable", lf)
-	}
-	if lf := conv.classifyRunError(errors.New("x"), "request failed: upstream 500"); lf == nil || lf.Kind != lifecycleResumeFailed || lf.Rebuildable() {
-		t.Fatalf("upstream classification = %+v, want non-rebuildable resume failure", lf)
-	}
+}
 
-	// Resume selection through the production entry recognizes the same file.
-	if err := conv.NoteSeen(10); err != nil {
-		t.Fatal(err)
-	}
-	m.session = nil
-	_, plan, release, err := m.beginDiscussionSession(context.Background(), q)
-	if err != nil {
-		t.Fatalf("beginDiscussionSession: %v", err)
-	}
-	if plan.Transport != dialog.HistoryTransportNative || plan.Identity == nil || plan.Identity.SessionID != id {
-		release()
-		t.Fatalf("real Pi filename did not resume committed session: transport=%s plan=%+v", plan.Transport, plan.Identity)
-	}
-	release()
+// TestPIPiTimestampStateLookupAndClassification covers the real Pi filename
+// shape for both lookup (resume selection) and failure classification,
+// keeps uncertain I/O distinct from proven absence, and ignores similar but
+// non-exact IDs or malformed timestamp prefixes. Scenarios are isolated
+// because a proven corruption now durably records a pending rebuild that
+// would otherwise divert the healthy exact-ID resume fixture into bootstrap.
+func TestPIPiTimestampStateLookupAndClassification(t *testing.T) {
+	t.Run("ExactLookupAndHealthyResume", func(t *testing.T) {
+		f := newPITimestampFixture(t)
+		// Decoys: similar ID and invalid timestamp prefix must never match.
+		for _, name := range []string{
+			"2026-12-27T22-59-10-246Z_" + f.id + "x.jsonl",
+			"not-a-timestamp_" + f.id + ".jsonl",
+			f.id[:len(f.id)-1] + ".jsonl",
+		} {
+			if err := os.WriteFile(filepath.Join(f.sess, name), []byte("{}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := stateFileForCLI("pi", f.conv.StateDir(), f.id); got != "" {
+			t.Fatalf("decoy files matched Pi session lookup: %q", got)
+		}
+		f.plantRealState(t)
+		if got := stateFileForCLI("pi", f.conv.StateDir(), f.id); got != f.realPath {
+			t.Fatalf("stateFileForCLI = %q, want %q", got, f.realPath)
+		}
+		if got, proven := provenStateFile("pi", f.conv.StateDir(), f.id); !proven || got != f.realPath {
+			t.Fatalf("provenStateFile = (%q,%v), want (%q,true)", got, proven, f.realPath)
+		}
+		if err := f.conv.confirmEstablished(); err != nil {
+			t.Fatalf("confirm real timestamp-prefixed state: %v", err)
+		}
+		if lf := f.conv.checkState(); lf != nil {
+			t.Fatalf("established state must pass pre-spawn check: %+v", lf)
+		}
 
-	// Proven absence with a real filename is missing/rebuildable.
-	if err := os.Remove(realPath); err != nil {
-		t.Fatal(err)
-	}
-	if lf := conv.classifyRunError(errors.New("x"), "no such session"); lf == nil || lf.Kind != lifecycleStateMissing || !lf.Rebuildable() {
-		t.Fatalf("missing classification = %+v, want missing/rebuildable", lf)
-	}
-
-	// Uncertain walk I/O stays unproven, never proven absent.
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(sess, 0o000); err != nil {
+		// Resume selection through the production entry recognizes the same file.
+		if err := f.conv.NoteSeen(10); err != nil {
 			t.Fatal(err)
 		}
-		defer os.Chmod(sess, 0o700) //nolint:errcheck
-		if _, proven := provenStateFile("pi", conv.StateDir(), id); proven {
+		f.m.session = nil
+		_, plan, release, err := f.m.beginDiscussionSession(context.Background(), f.q)
+		if err != nil {
+			t.Fatalf("beginDiscussionSession: %v", err)
+		}
+		if plan.Transport != dialog.HistoryTransportNative || plan.Identity == nil || plan.Identity.SessionID != f.id {
+			release()
+			t.Fatalf("real Pi filename did not resume committed session: transport=%s plan=%+v", plan.Transport, plan.Identity)
+		}
+		release()
+	})
+
+	t.Run("CorruptionRecordsPendingRebuild", func(t *testing.T) {
+		f := newPITimestampFixture(t)
+		f.establish(t)
+		if err := f.conv.NoteSeen(10); err != nil {
+			t.Fatal(err)
+		}
+		// Present state with corrupt wording is corrupt/rebuildable and
+		// records a durable pending rebuild while keeping identity/cursor.
+		if lf := f.conv.classifyRunError(errors.New("x"), "failed to parse session file"); lf == nil || lf.Kind != lifecycleStateCorrupt || !lf.Rebuildable() {
+			t.Fatalf("corrupt classification = %+v, want corrupt/rebuildable", lf)
+		}
+		if f.conv.PendingRebuild() == "" {
+			t.Fatal("proven corruption must record a pending rebuild")
+		}
+		if f.conv.SessionID() != f.id || f.conv.Seen() != 10 {
+			t.Fatalf("corrupt classification must keep identity/cursor: id=%q seen=%d", f.conv.SessionID(), f.conv.Seen())
+		}
+		meta := metaOnDisk(t, f.mgr.base, sessionScopeKey(f.q))
+		if meta.PendingRebuild == "" || meta.SessionID != f.id || meta.LastSeenSeq != 10 {
+			t.Fatalf("pending rebuild was not durably published with identity/cursor: %+v", meta)
+		}
+
+		// The next round consumes the pending rebuild into a fresh generation
+		// bootstrap instead of resuming the corrupt identity; old evidence stays.
+		_, plan, release, err := f.m.beginDiscussionSession(context.Background(), f.q)
+		if err != nil {
+			t.Fatalf("pending rebuild round: %v", err)
+		}
+		defer release()
+		if plan.Transport != dialog.HistoryTransportPrompt || plan.Identity != nil {
+			t.Fatalf("pending rebuild must bootstrap, got transport=%s identity=%+v", plan.Transport, plan.Identity)
+		}
+		if f.conv.PendingRebuild() != "" || f.conv.Seen() != 0 || f.conv.SessionID() == "" || f.conv.SessionID() == f.id {
+			t.Fatalf("pending rebuild must publish fresh identity at zero cursor: pending=%q seen=%d id=%q want-id!=%q", f.conv.PendingRebuild(), f.conv.Seen(), f.conv.SessionID(), f.id)
+		}
+		if got, err := os.ReadFile(f.realPath); err != nil || string(got) != `{"type":"session","id":"`+f.id+`"}`+"\n" {
+			t.Fatalf("corrupt state file must stay untouched as evidence: err=%v data=%q", err, got)
+		}
+	})
+
+	t.Run("OtherFailureKeepsSession", func(t *testing.T) {
+		f := newPITimestampFixture(t)
+		f.establish(t)
+		if err := f.conv.NoteSeen(10); err != nil {
+			t.Fatal(err)
+		}
+		// Present state with non-corruption wording is a non-rebuildable
+		// resume failure and must not mark a pending rebuild.
+		if lf := f.conv.classifyRunError(errors.New("x"), "request failed: upstream 500"); lf == nil || lf.Kind != lifecycleResumeFailed || lf.Rebuildable() {
+			t.Fatalf("upstream classification = %+v, want non-rebuildable resume failure", lf)
+		}
+		if f.conv.PendingRebuild() != "" {
+			t.Fatalf("upstream failure must not record a pending rebuild: %q", f.conv.PendingRebuild())
+		}
+	})
+
+	t.Run("ProvenAbsence", func(t *testing.T) {
+		f := newPITimestampFixture(t)
+		f.establish(t)
+		if err := os.Remove(f.realPath); err != nil {
+			t.Fatal(err)
+		}
+		if got, proven := provenStateFile("pi", f.conv.StateDir(), f.id); !proven || got != "" {
+			t.Fatalf("removed state lookup = (%q,%v), want (\"\",true)", got, proven)
+		}
+		// Proven absence with a real filename is missing/rebuildable.
+		if lf := f.conv.classifyRunError(errors.New("x"), "no such session"); lf == nil || lf.Kind != lifecycleStateMissing || !lf.Rebuildable() {
+			t.Fatalf("missing classification = %+v, want missing/rebuildable", lf)
+		}
+	})
+
+	t.Run("UncertainStateWalk", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("permission-based uncertainty fixture requires POSIX modes")
+		}
+		f := newPITimestampFixture(t)
+		f.establish(t)
+		// Uncertain walk I/O stays unproven, never proven absent.
+		if err := os.Chmod(f.sess, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(f.sess, 0o700) })
+		if _, proven := provenStateFile("pi", f.conv.StateDir(), f.id); proven {
 			t.Fatal("unreadable Pi sessions root must not prove absence")
 		}
-		if lf := conv.classifyRunError(errors.New("x"), "anything"); lf == nil || lf.Kind != lifecycleResumeFailed || lf.Rebuildable() {
+		if lf := f.conv.classifyRunError(errors.New("x"), "anything"); lf == nil || lf.Kind != lifecycleResumeFailed || lf.Rebuildable() {
 			t.Fatalf("uncertain classification = %+v, want non-rebuildable resume failure", lf)
 		}
-	}
+		if f.conv.PendingRebuild() != "" {
+			t.Fatalf("uncertain failure must not record a pending rebuild: %q", f.conv.PendingRebuild())
+		}
+	})
 }
