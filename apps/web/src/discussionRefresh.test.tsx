@@ -39,7 +39,7 @@ function setup(entry: 'bound' | 'direct') {
   let read = discussion
   vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
     if (path === '/api/projects') return jsonResponse(projectsResponse())
-    if (path === '/api/items?project=demo' || path === '/api/items') return jsonResponse({ items })
+    if (path.startsWith('/api/items?project=demo') || path === '/api/items') return jsonResponse({ items })
     if (path === '/api/conversations') return jsonResponse({ conversations: entry === 'bound' ? [bound, other] : [other] })
     if (path === '/api/conversations/c1') return jsonResponse(bound)
     if (path === '/api/conversations/c2') return jsonResponse(other)
@@ -212,7 +212,7 @@ describe('source-less direct entry ticket detail', () => {
     vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
       if (path === '/api/projects') return jsonResponse(projectsResponse())
       if (path === '/api/conversations') return jsonResponse({ conversations: [] })
-      if (path === '/api/items?project=demo' || path === '/api/items') return jsonResponse({ items: [first] })
+      if (path.startsWith('/api/items?project=demo') || path === '/api/items') return jsonResponse({ items: [first] })
       if (path.startsWith('/api/logs/collaboration')) {
         return jsonResponse({ project: 'demo', issue: '42', members: [], review: { rounds: [], ready: false } })
       }
@@ -279,7 +279,7 @@ describe('source-less direct entry ticket detail', () => {
     const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
       if (path === '/api/projects') return jsonResponse(projectsResponse())
       if (path === '/api/conversations') return jsonResponse({ conversations: [] })
-      if (path === '/api/items?project=demo' || path === '/api/items') return jsonResponse({ items: [first] })
+      if (path.startsWith('/api/items?project=demo') || path === '/api/items') return jsonResponse({ items: [first] })
       if (path.startsWith('/api/logs/collaboration')) {
         return jsonResponse({ project: 'demo', issue: '42', members: [], review: { rounds: [], ready: false } })
       }
@@ -535,7 +535,7 @@ describe('source-less direct entry ticket detail', () => {
     vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
       if (path === '/api/projects') return jsonResponse(projectsResponse())
       if (path === '/api/conversations') return jsonResponse({ conversations: [] })
-      if (path === '/api/items?project=demo' || path === '/api/items') return jsonResponse({ items: [first, second] })
+      if (path.startsWith('/api/items?project=demo') || path === '/api/items') return jsonResponse({ items: [first, second] })
       if (path.startsWith('/api/logs/collaboration')) {
         return jsonResponse({ project: 'demo', issue: '42', members: [], review: { rounds: [], ready: false } })
       }

@@ -234,8 +234,8 @@ describe('project identity and read-only config (#834)', () => {
       projects((path) => {
         if (path === '/api/status') return jsonResponse(fullStatus())
         if (path === '/api/conversations') return jsonResponse({ conversations: [convA, convB] })
-        if (path === '/api/items?project=alpha') return jsonResponse({ items: [itemA] })
-        if (path === '/api/items?project=beta') return jsonResponse({ items: [itemB] })
+        if (path.startsWith('/api/items?project=alpha')) return jsonResponse({ items: [itemA] })
+        if (path.startsWith('/api/items?project=beta')) return jsonResponse({ items: [itemB] })
         if (path === '/api/conversations/a42') return jsonResponse(convA)
         if (path === '/api/conversations/b42') return jsonResponse(convB)
         if (path.startsWith('/api/issues/discussion'))

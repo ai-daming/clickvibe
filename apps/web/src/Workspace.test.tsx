@@ -72,7 +72,7 @@ describe('Workspace: stale response guard', () => {
     const fetchMock = vi.fn(async (path: string) => {
       if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
       if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [convA, convB] })
-      if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [] })
+      if (path.startsWith('/api/items?project=demo')) return jsonResponse({ items: [] })
       if (path.includes('/api/conversations/a')) return slow
       if (path.includes('/api/conversations/b')) return jsonResponse(convB)
       throw new Error('unexpected: ' + path)
@@ -102,7 +102,7 @@ describe('Workspace: stale response guard', () => {
       vi.fn(async (path: string) => {
         if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
         if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [conv] })
-        if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [item] })
+        if (path.startsWith('/api/items?project=demo')) return jsonResponse({ items: [item] })
         if (path.includes('/api/conversations/c1')) return jsonResponse(conv)
         if (path.startsWith('/api/issues/discussion?')) return jsonResponse({ item, messages: [] })
         if (path.startsWith('/api/logs/collaboration')) {
@@ -133,7 +133,7 @@ describe('Workspace: stale response guard', () => {
         if (path.endsWith('/api/conversations')) {
           return new Response('{"error":"x"}', { status: 500, headers: { 'Content-Type': 'application/json' } })
         }
-        if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [] })
+        if (path.startsWith('/api/items?project=demo')) return jsonResponse({ items: [] })
         throw new Error('unexpected: ' + path)
       }),
     )
@@ -191,7 +191,7 @@ it('reopens a first discussion by its receipt after leaving the new requirement 
   const pending = new Promise<Response>((resolve) => { finishSend = resolve })
   const fetchMock = vi.fn(async (path: string) => {
     if (path === '/api/projects') return jsonResponse(projectsResponse())
-    if (path === '/api/items?project=demo') return jsonResponse({ items: [] })
+    if (path.startsWith('/api/items?project=demo')) return jsonResponse({ items: [] })
     if (path === '/api/conversations') return jsonResponse({ conversations: [existing] })
     if (path === '/api/conversations/talk') return pending
     if (path === '/api/conversations/existing') return jsonResponse(existing)
@@ -228,7 +228,7 @@ it('opens a new discussion only after reading its snapshot and retries the read 
     .mockResolvedValueOnce(jsonResponse({}, 503))
   const fetchMock = vi.fn(async (path: string) => {
     if (path === '/api/projects') return jsonResponse(projectsResponse())
-    if (path === '/api/items?project=demo') return jsonResponse({ items: [item] })
+    if (path.startsWith('/api/items?project=demo')) return jsonResponse({ items: [item] })
     if (path === '/api/conversations') return jsonResponse({ conversations: [conv] })
     if (path === '/api/conversations/talk') return jsonResponse({ conversation_id: conv.id, reply: '已收到' })
     if (path === snapshotPath) return read()
@@ -296,7 +296,7 @@ it('shows a recovered issue binding in Workspace while an older conversation lis
   const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
     if (path === '/api/projects') return jsonResponse(projectsResponse())
     if (path === '/api/conversations') return list()
-    if (path === '/api/items?project=demo') return readItems()
+    if (path.startsWith('/api/items?project=demo')) return readItems()
     if (path === detailPath) return read()
     if (path === '/api/conversations/talk') {
       const { client_ref } = JSON.parse(String(init?.body))
@@ -371,7 +371,7 @@ it.each([false, true])('keeps the second unsent message after a failed refresh (
   const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
     if (path === '/api/projects') return jsonResponse(projectsResponse())
     if (path === '/api/conversations') return jsonResponse({ conversations: [original] })
-    if (path === '/api/items?project=demo') return jsonResponse({ items: [] })
+    if (path.startsWith('/api/items?project=demo')) return jsonResponse({ items: [] })
     if (path === detailPath) return read()
     if (path === talkPath) return post(init?.body)
     throw new Error('unexpected: ' + path)
@@ -647,7 +647,7 @@ describe('Workspace issue details', () => {
     const fetch = vi.fn(async (path: string) => {
       if (path === '/api/projects') return jsonResponse({ projects: ['demo', 'beta'] })
       if (path === '/api/conversations') return jsonResponse({ conversations: [] })
-      if (path === '/api/items?project=demo') return jsonResponse({ items: [item] })
+      if (path.startsWith('/api/items?project=demo')) return jsonResponse({ items: [item] })
       if (path.startsWith('/api/logs/collaboration?')) {
         const project = new URLSearchParams(path.split('?')[1]).get('project')
         return jsonResponse({ project, issue: '42', members: [], review: { rounds: [], ready: false } })

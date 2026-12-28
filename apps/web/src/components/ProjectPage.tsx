@@ -35,6 +35,11 @@ interface Props {
   /** #839: a previous successful read of this project exists; a failed refresh keeps its result. */
   stale: boolean
   loading: boolean
+  /** Issue #1005: independent statistics read failure. With a previous
+   *  successful read the statistics columns keep that result; the notice
+   *  says which. It never blocks the list or the todo page. */
+  runtimeError?: string | null
+  runtimeStale?: boolean
   refresh: () => void
   openIssue: (project: string, id: string, tab?: 'body') => void
   /** Issue #841: open the shared team dialog for one listed issue. */
@@ -60,6 +65,8 @@ export default function ProjectPage({
   error,
   stale,
   loading,
+  runtimeError = null,
+  runtimeStale = false,
   refresh,
   openIssue,
   onOpenTeam,
@@ -193,6 +200,17 @@ export default function ProjectPage({
           刷新
         </button>
       </div>
+      {page === 'list' && runtimeError && (
+        <p
+          role="status"
+          data-testid={runtimeStale ? 'runtime-stale' : 'runtime-error'}
+          className="cv-error"
+        >
+          {runtimeStale
+            ? `执行统计刷新失败，统计列显示的是上次结果：${runtimeError}`
+            : `执行统计读取失败：${runtimeError}`}
+        </p>
+      )}
       {page === 'todo' ? (
         <TodoPage
           items={items}
