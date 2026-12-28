@@ -226,10 +226,10 @@ esac`, dump, string(payload)))
 	if res, raw := c.do("POST", "/api/conversations/start", "application/json", string(startBody), "alice"); res.StatusCode != 200 {
 		t.Fatalf("start click: %d %s", res.StatusCode, raw)
 	}
-	// A replayed click on the same start entry stays idempotent: the reply
-	// points at the existing issue and nothing new is written.
-	if res, raw := c.do("POST", "/api/conversations/start", "application/json", string(startBody), "alice"); res.StatusCode != 200 || !strings.Contains(string(raw), "Issue #") {
-		t.Fatalf("replayed click must point at the issue: %d %s", res.StatusCode, raw)
+	// A replayed click on the consumed start entry is refused as expired and
+	// writes nothing.
+	if res, raw := c.do("POST", "/api/conversations/start", "application/json", string(startBody), "alice"); res.StatusCode != 409 || !strings.Contains(string(raw), "已过期") {
+		t.Fatalf("replayed click must be refused as expired: %d %s", res.StatusCode, raw)
 	}
 	created := desk.createdIssues()
 	if len(created) != 1 {

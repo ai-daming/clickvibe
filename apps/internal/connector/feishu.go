@@ -134,6 +134,16 @@ type feishuHub struct {
 	intakeThrottle time.Duration
 	foldRetries    int
 	foldBackoff    time.Duration
+
+	// Trusted display-name cache (#999): per bot+chat, refreshed from the
+	// official member-list API outside every engine lock (a worker calls
+	// refreshDisplayNames before the round), read-only under e.mu by the
+	// engine's label rendering. A failed refresh caches an empty map for
+	// the TTL: the lookup degrades to tail-only labels instead of
+	// hammering a refusing API on every message. Display only — never an
+	// authorization input.
+	namesMu sync.Mutex
+	names   map[string]fsNameCache
 }
 
 func newFeishuHub(eng *Engine, cfg FeishuConfig) *feishuHub {
@@ -147,7 +157,13 @@ func newFeishuHub(eng *Engine, cfg FeishuConfig) *feishuHub {
 		foldBackoff:    fsIntakeFoldBackoff,
 		secrets:        []string{cfg.AppSecret, cfg.VerificationToken},
 		logf:           log.Printf,
+		names:          map[string]fsNameCache{},
 	}
+	// The engine renders speaker labels through this hub's trusted lookup.
+	// Single-hub deployments own the field; a second hub would simply
+	// replace it — every hub serves its own bot's chats through the same
+	// appID-keyed lookup contract.
+	eng.fsDisplayNames = h.displayNameLookup
 	if d, ok := eng.desk.(interface {
 		OnIssueMessageDeferred(func(protocol.Item, protocol.Comment))
 	}); ok {
@@ -534,6 +550,14 @@ func (h *feishuHub) process(job fsJob) {
 		Actor: feishuActor(job.User), MessageID: job.MsgID, Candidate: routeCandidate,
 		Outcome: routeOutcome, Reason: routeReason, Effect: routeEffect})
 
+	// A failed round's model output never reaches the topic through the
+	// ordinary reply (it is replaced by the bounded failure notice): the
+	// shared native session generation must not carry it to the next
+	// member's resume (#999). markSharedTopicRebuild no-ops for non-shared
+	// conversations.
+	if err != nil {
+		_ = h.eng.markSharedTopicRebuild(turn.ConversationID, "共享话题轮次失败，模型输出未随回复送达")
+	}
 	reply := []string{turn.Reply}
 	if turn.Draft != nil && turn.Item == nil {
 		reply = fsDraftSegments(turn.Draft, fsMaxReply-fsSegBudget)
@@ -541,6 +565,23 @@ func (h *feishuHub) process(job fsJob) {
 	if err != nil {
 		reply = []string{"处理失败：" + errMessage(err, h.secrets)}
 	}
+	confirmed := 0
+	segs := 0
+	for _, part := range reply {
+		if part != "" {
+			segs++
+		}
+	}
+	// Only a round whose complete raw model output is exactly the payload
+	// the provider confirmed sent may drop the shared-topic rebuild flag.
+	// fullModelSent requires no transport truncation: the reply transport
+	// clips at fsMaxReply, so a longer raw model reply leaves its tail
+	// undisclosed in the native session and must keep the flag. ledgerOK
+	// requires the confirmed public text to be durably recorded: if the
+	// ledger save fails, the next round cannot safely rebuild from it and
+	// must conservatively invalidate the generation instead of resuming.
+	fullModelSent := false
+	ledgerOK := true
 	for i, part := range reply {
 		if part == "" {
 			continue
@@ -549,11 +590,12 @@ func (h *feishuHub) process(job fsJob) {
 		if i > 0 {
 			key += "-" + strconv.Itoa(i)
 		}
+		sent := fsReplyText(part)
 		f := auditFact{Project: routeProject, Issue: routeIssue, Entry: auditEntryReply,
 			RequestID: key, Candidate: routeCandidate, Outcome: auditSent,
 			Effect: "segment " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(reply))}
 		att := h.beginAttempt(auditAttemptMeta{Kind: "reply", Target: job.Root, RequestID: key}, f)
-		id, sendErr := h.cli.replyReceipt(ctx, job.Root, key, part)
+		id, sendErr := h.cli.replyReceipt(ctx, job.Root, key, sent)
 		f.MessageID = id
 		if sendErr != nil {
 			f.Outcome = auditFailed
@@ -563,12 +605,65 @@ func (h *feishuHub) process(job fsJob) {
 			f.Reason = errMessage(sendErr, h.secrets)
 			f.Effect += "; later segments not sent"
 			h.finishAttempt(att, f)
+			// The reply (or its remaining segments) is not provably
+			// disclosed to the topic, so a shared-topic native session
+			// must not carry this round's output to the next member's
+			// resume: flag the shared generation for rebuild (#999).
+			_ = h.eng.markSharedTopicRebuild(turn.ConversationID, "共享话题回复未确认送达")
 			h.logf("intake: feishu 分段 %d 发送失败，后续分段不再发送：%s", i+1, errMessage(sendErr, h.secrets))
 			break
 		}
 		h.finishAttempt(att, f)
+		confirmed++
+		if err == nil && turn.ModelReply && len(reply) == 1 && i == 0 &&
+			part == turn.Question && sent == part && len(turn.Attachments) == 0 {
+			fullModelSent = true
+		}
 		// A provider-confirmed reply is quotable context for later turns.
-		h.recordReplyRef(job, id, part)
+		// When this round created or bound an issue (turn.Item) and the
+		// round itself succeeded, the reply is the topic's system receipt
+		// for exactly that issue: the structured issue id joins the ledger
+		// entry, so disclosed-binding facts stay precise and never derive
+		// from chat text (#999 review fix). A failed round's reply is the
+		// bounded failure notice — it names no issue, and turn.Item may
+		// still be set (a known created issue whose binding persist failed,
+		// #954) — so it never joins the ledger with an issue: the topic has
+		// not been shown the identity, and an internally known binding is
+		// not a disclosed fact (#999). The ledger stores only the exact
+		// payload actually sent, never an unsent truncated tail.
+		receipt := routeIssue
+		if err != nil {
+			receipt = ""
+		}
+		if lerr := h.recordReplyRef(job, id, sent, receipt); lerr != nil {
+			ledgerOK = false
+			h.logf("intake: feishu 引用记录保存失败（回复已送达，后续引用该回复可能不可见）：%s", errMessage(lerr, h.secrets))
+		}
+	}
+	if confirmed == 0 {
+		// Not a single reply segment was confirmed sent (empty reply,
+		// dropped before any send, or the failure notice itself lost): the
+		// model output of this shared round was never disclosed anywhere,
+		// so the session generation must not keep it (#999).
+		_ = h.eng.markSharedTopicRebuild(turn.ConversationID, "共享话题回复没有任何分段确认送达")
+	} else if err == nil && fullModelSent && confirmed == segs && segs == 1 && ledgerOK && len(turn.Attachments) == 0 {
+		// Every segment confirmed delivered, the exact raw model output was
+		// sent without truncation, the durable ledger recorded that exact
+		// public text, and no attachment is outstanding: the shared native
+		// session's content is now fully public to the topic, so the
+		// pending-disclosure flag persisted before the Intake call is
+		// dropped (#999). Rounds whose reply is replaced (system guard,
+		// clarification, draft/created/reused/note receipt), truncated by
+		// the transport, unconfirmed or missing a ledger entry never clear
+		// here: the next round rebuilds the generation from confirmed
+		// public ledger content instead of resuming undisclosed output.
+		// The clear is also skipped while another same-topic round is in
+		// flight, so one member's confirmed reply can never drop another
+		// member's still-undisclosed fact. A persist failure restores the
+		// flag (one redundant rebuild) instead of losing the fact; a
+		// restart between this confirmation and the clear is the same safe
+		// direction.
+		h.eng.clearSharedRebuildIfQuiescent(turn.ConversationID)
 	}
 	// Per-item download failures never silence the round: every failed
 	// attachment is named (redacted) with its stage so the user can resend
@@ -645,7 +740,7 @@ func (h *feishuHub) process(job fsJob) {
 			// success callback later re-binds this exact ref to the
 			// actually created issue. Best effort: a ledger failure never
 			// fails the delivered card.
-			h.recordCardFSRef(turn.ConversationID, routeProject, "", id, "start")
+			h.recordCardFSRef(turn.ConversationID, routeProject, "", id, "start", false)
 		}
 	}
 	// Deliver each part separately and record the per-part fact first: a
@@ -792,7 +887,12 @@ func (h *feishuHub) handle(ctx context.Context, job fsJob) (Turn, []string, erro
 	// The quote annotation travels separately from the sender's own words:
 	// the original text alone keeps its validation and legacy comment
 	// semantics; only a discussion round carries the resolved quote context.
-	turn, err := h.eng.TalkByFeishu(ctx, FeishuRef{Chat: job.Chat, Root: job.Root, OpenID: job.User, Quote: h.quoteContext(job)}, job.Who, job.Text, files...)
+	// The trusted display-name cache is refreshed outside every engine lock
+	// before the round reads it; a failure degrades to tail-only labels.
+	if jobRoundSharedTopic(job) {
+		h.refreshDisplayNames(job.AppID, job.Chat)
+	}
+	turn, err := h.eng.TalkByFeishu(ctx, FeishuRef{Chat: job.Chat, Root: job.Root, OpenID: job.User, Quote: h.quoteContext(job), MsgID: job.MsgID}, job.Who, job.Text, files...)
 	return turn, failed, err
 }
 

@@ -178,6 +178,21 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	// An explicit start trigger is the click operation itself; the legacy
 	// Start flag remains the compatibility equivalent through Event().
 	actions := &chatActions{pending: q.Pending, pendingScope: q.ProposalScope, scopeCapable: q.SupportsProposalScope(), authorized: q.Event() == dialog.TriggerStart, issues: newIssueAccess(ctx, q.Project, desk, q.AssociatedIssues())}
+	// 受控自然语言转交（#999）：仅带关联工单的轮次注入 cv_ticket_note。
+	// 共享话题轮（#999 review fix）的可写目标集收窄为已在话题内由
+	// Connector 确认送达的系统绑定事实（SharedIssues 卡片回执）∩ 本轮
+	// 个人关联：个人关联本身不能证明目标已在群内公开或无歧义。歧义的
+	// 判定基准则保持整个已公开集（disclosed）：权限过滤只决定「能否写」，
+	// 永不替用户消解「该写哪个」的真实歧义（#999）。
+	roundTargets := q.AssociatedIssues()
+	disclosed := roundTargets
+	if sharedSessionRound(q) {
+		disclosed = q.SharedIssues
+		roundTargets = intersectIDs(roundTargets, disclosed)
+	}
+	if len(roundTargets) > 0 {
+		actions.note = newRelayAccess(roundTargets, disclosed)
+	}
 	// The current event is resolved explicitly (#949): a start round has no
 	// fresh user speech, so its last message — even the assistant's own
 	// suggestion — never renders as the user's current utterance. An
@@ -215,8 +230,21 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	}
 	defer release()
 	native := plan.Transport == dialog.HistoryTransportNative
-	bootstrap := bootstrapRound(plan, m.session)
-	recovered := recoverConversation(ctx, desk, open, q, res.Hist, native, bootstrap, m.sessionSeen(), currentID)
+	// Bootstrap feeds the full history into the round's prompt: the first
+	// round of a wired native session, a rebuilt one, and every round of a
+	// deployment without a native session manager (plain prompt transport).
+	bootstrap := !native
+	var recovered recoveredContext
+	if sharedSessionRound(q) {
+		// Shared group-topic round (#999): the caller's private archive
+		// never feeds the shared topic context, with or without a native
+		// session manager. The prompt/native bootstrap rides only the
+		// Connector-rendered disclosable transcript; a resumed shared
+		// session skips the per-member catch-up read entirely.
+		recovered = sharedSessionRecovery(q, bootstrap)
+	} else {
+		recovered = recoverConversation(ctx, desk, open, q, res.Hist, native, bootstrap, m.sessionSeen(), currentID)
+	}
 	// Bootstrap completeness (#998): a round that starts or rebuilds a
 	// native session must not spawn the CLI with an incomplete archive
 	// bootstrap, and a resumed session must not advance past a catch-up it
@@ -242,7 +270,32 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 			recovered.Notes = append(recovered.Notes, boundedNote(fmt.Sprintf("（本会话尚未见过以下 %d 条早前对话，已在本次一并补入。）", len(promptHist))))
 		}
 	}
-	prompt := buildDiscussPromptWithContext(q.Project, promptHist, res.Current, recovered) + actions.issues.associatedContext() + actions.context()
+	// Shared group-topic round (#999): only provably disclosable topic
+	// content may enter the shared native session. The sender's own
+	// labelled words and same-topic quote context ride the prompt, and the
+	// per-sender issue-association and discussion context sections never
+	// enter a session another member resumes. Authorization still judges
+	// exactly this sender's own words below — the boundary stays per-sender
+	// even though the memory is shared.
+	shared := sharedSessionRound(q)
+	prompt := buildDiscussPromptWithContext(q.Project, promptHist, res.Current, recovered)
+	if !shared {
+		prompt += actions.issues.associatedContext(actions.issues.roundIDs()) + actions.context()
+	} else {
+		// Shared group-topic round (#999 review fix): the association section
+		// narrows to the binding facts the Connector itself confirmed
+		// disclosed to this topic (structured SharedIssues card-receipt IDs
+		// intersected with this member's associations) — chat transcript
+		// text is never scanned for a binding, and private association
+		// details never enter the shared session. The same disclosed set is
+		// the relay target set built above, so a handoff target is grounded
+		// in a confirmed system binding fact, in topic scope, before any
+		// write. The per-sender discussion context (pending draft etc.)
+		// stays out entirely; authorization still judges exactly this
+		// sender's own words.
+		disclosed := intersectIDs(q.AssociatedIssues(), q.SharedIssues)
+		prompt += actions.issues.topicDisclosedContext(disclosed)
+	}
 	media := &materialTurn{inputs: map[string]Attachment{}, limit: dialog.WebMaterialBytes, readFile: func(a Attachment) ([]byte, error) { return desk.Material(ctx, a.ID) }, transcriber: m.transcriber}
 	media.observe = func(a Attachment, b []byte) {
 		if m.capture != nil {
@@ -261,13 +314,28 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 			}
 		}
 	}
-	addInputs(q.Messages)
-	addInputs(recovered.Hist)
-	// Catch-up messages ride this round's prompt, so their attachments must
-	// be readable through the round's cv_material tool like any other input.
-	addInputs(recovered.CatchUp)
-	if res.Current != nil {
-		addInputs([]message{*res.Current})
+	// A shared round exposes only the current message's own attachments
+	// through the round's media tools (#999): they were posted by the
+	// sender into the shared topic, so they are provably topic material,
+	// and the reply that analyzes them is delivered to the topic (a failed
+	// delivery flags the shared session for rebuild). Attachments from the
+	// member's own carried history never enter the shared session's tools:
+	// anything a tool returns persists there and would reach the next
+	// member's resume.
+	if shared {
+		if res.Current != nil {
+			addInputs([]message{*res.Current})
+		}
+	} else {
+		addInputs(q.Messages)
+		addInputs(recovered.Hist)
+		// Catch-up messages ride this round's prompt, so their attachments
+		// must be readable through the round's cv_material tool like any
+		// other input.
+		addInputs(recovered.CatchUp)
+		if res.Current != nil {
+			addInputs([]message{*res.Current})
+		}
 	}
 	// A trigger the window has already overtaken cannot authorize anything:
 	// with a newer user message on record, the triggering words are not the
@@ -292,6 +360,22 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 			} else {
 				prompt += boundaryNotice
 			}
+		}
+	}
+	// 受控转交的授权只能来自当前发言（#999）：引用块、历史消息或无验证
+	// 边界的旧消息不能代替本轮发言授权。可判定且非空的原话是必需条件：
+	// 开始轮次（res.Current==nil）、不可判定发言或仅有引用的空发言一律
+	// 禁用转交工具；工具收到的内容也必须逐字取自这段可信原话。
+	if actions.note != nil {
+		spoken := ""
+		if res.Current != nil {
+			if s, judgable := spokenWords(res.Current, q.Feishu); judgable {
+				spoken = s
+			}
+		}
+		actions.note.setSpoken(spoken)
+		if !actions.note.enabled() {
+			actions.note = nil
 		}
 	}
 	out, err := m.discuss(sctx, prompt, text, open, media, actions, emit, guard)
@@ -320,6 +404,35 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 			slog.Warn("session boundary not advanced", "phase", "session", "project", q.Project, "reason", "本轮所需上下文未完整恢复，会话进度保持原边界")
 		}
 	}
+	// 受控自然语言转交（#999）：本轮记录的转交请求原样带出，只含用户
+	// 指定的内容；与草稿、沿用或范围提交并存视为同一轮混合提交，拒绝
+	// 而不落任何写入。普通提问轮次没有记录，Note 保持空（零评论）。
+	if actions.note != nil {
+		if n := actions.note.note(); n != nil {
+			if out.Title != "" || out.Scope != nil || actions.request.Action != "" {
+				return result, errConflict
+			}
+			// 独立隔离意图核验（#999）：即使工具已按逐字约束登记，发送前仍用
+			// 与开工/草稿授权同一套隔离意图核验判定本轮原话是否明确要求向该
+			// 工单转交该内容作为公开评论；目标、内容或可见范围有歧义时不发送，
+			// 给出可操作的澄清请求，零写入。
+			granted, gerr := m.relayAuthorized(ctx, actions.note.spoken, n, actions.note.disclosedTargets())
+			if gerr != nil {
+				return result, gerr
+			}
+			if !granted {
+				// 歧义：不发送，把可操作的澄清请求作为本轮答复（零写入）。
+				out.Question = relayClarification(n.Issue)
+				out.ModelReply = false
+			} else {
+				result.Note = n
+				if strings.TrimSpace(out.Question) == "" {
+					out.Question = "已登记转交请求，等待系统校验权限与发送结果。"
+					out.ModelReply = false
+				}
+			}
+		}
+	}
 	result.Files = media.result()
 	for _, file := range result.Files {
 		result.Content = append(result.Content, file.Data)
@@ -333,6 +446,12 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	case strings.TrimSpace(out.Question) != "":
 		result.Question = strings.TrimSpace(out.Question)
 		result.Ready = out.Ready
+		// Native shared-session output provenance (#999): carry the raw
+		// model-output marker only when this response still returns exactly
+		// that text (no relay/draft/scope substitution or extra file
+		// result). Old Intake responses omit the field and stay false.
+		result.ModelReply = out.ModelReply && result.Note == nil && len(result.Files) == 0 &&
+			result.Question == out.Question
 	case actions.request.Action == "reuse":
 		result.Reuse = actions.request.Issue
 	case actions.request.Action == "confirm":

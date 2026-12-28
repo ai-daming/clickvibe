@@ -7,12 +7,13 @@ import { associatedIssues } from '../conversationGroups'
 import { TicketNote } from './TicketNote'
 import { TodoReply } from './TodoReply'
 
-// #953: the original conversation's view of its associated tickets' team
-// todos. One section per server-verified association (conv.issues, falling
-// back to the legacy issue_id): the ticket's status, an explicit
+// #953/#999: the original conversation's view of its associated tickets'
+// team todos. One section per server-verified association (conv.issues,
+// falling back to the legacy issue_id): the ticket's status, an explicit
 // TodoReply for its pending question, and a per-ticket hand-off channel —
-// the TicketNote composer stays locked until the user explicitly
-// authorizes the transfer for that exact ticket, and sends only the
+// the TicketNote composer is always available (no separate local
+// authorization switch: the explicit target, the visible-scope label and
+// the server's permission check carry the contract) and sends only the
 // materials named in that composer. No new storage: the todos are the
 // desk's /api/items facts via the host's itemFor, the writes reuse the
 // existing /api/actions reply and the explicit issue-comment contract,
@@ -34,11 +35,11 @@ function TicketTodo({ conv, issue, item, onConflict, onRefresh }: {
   onConflict?: (message: string) => void
   onRefresh?: () => void
 }) {
-  // The hand-off is an explicit per-ticket authorization: nothing is sent
-  // for this ticket until the user turns the channel on, and revoking it
-  // drops the authorization (the note composer never had a draft to lose —
-  // it mounts only after the authorization).
-  const [authorized, setAuthorized] = useState(false)
+  // The hand-off names its explicit target and visible scope up front; the
+  // Server still verifies the sender's permission on every write. Only a
+  // confirmed send consumes exactly the materials that went out — filtered
+  // from the LATEST selection, so a material chosen while the POST is in
+  // flight survives (mirrors TicketDetail).
   const [noteAtts, setNoteAtts] = useState<AttachmentSet>({ files: [], refs: [] })
   const [noteError, setNoteError] = useState('')
   // #1006/F1: the reply identity follows the shared classification — a real
@@ -70,47 +71,27 @@ function TicketTodo({ conv, issue, item, onConflict, onRefresh }: {
       ) : (
         <p className="text-xs text-inkMuted">该工单当前没有待答问题；追问请直接在下方输入，追问只发给需求助手。</p>
       )}
-      {!authorized ? (
-        <div>
-          <button
-            type="button"
-            className="cv-button"
-            data-testid={`conv-todo-authorize-${issue}`}
-            onClick={() => setAuthorized(true)}
-          >
-            授权转交该工单材料
-          </button>
-          <p className="mt-1 text-xs text-inkMuted">授权后可单独编辑一条只发送指定材料的工单留言；主输入不受影响。</p>
-        </div>
-      ) : (
-        <div className="space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-inkMuted">已授权转交：#{issue}</span>
-            <button
-              type="button"
-              className="text-xs underline"
-              data-testid={`conv-todo-revoke-${issue}`}
-              onClick={() => {
-                setAuthorized(false)
-                setNoteAtts({ files: [], refs: [] })
-              }}
-            >
-              撤销授权
-            </button>
-          </div>
-          <AttachmentEditor value={noteAtts} onChange={setNoteAtts} onError={setNoteError} disabled={false} />
-          {noteError && <p role="alert" className="text-xs text-danger">{noteError}</p>}
-          <TicketNote
-            target={{ project: conv.project, issue, conversationId: conv.id }}
-            waitId={waitId}
-            scopeLabel="工单留言 · 只发送上方指定材料，写入该工单评论；需求助手输入不受影响"
-            files={noteAtts.files.map((file) => file.file)}
-            refs={noteAtts.refs}
-            onConflict={onConflict}
-            onSent={onRefresh}
-          />
-        </div>
-      )}
+      <div className="space-y-2">
+        <AttachmentEditor value={noteAtts} onChange={setNoteAtts} onError={setNoteError} disabled={false} />
+        {noteError && <p role="alert" className="text-xs text-danger">{noteError}</p>}
+        <TicketNote
+          target={{ project: conv.project, issue, conversationId: conv.id }}
+          waitId={waitId}
+          scopeLabel="工单留言 · 只发送上方指定材料，写入该工单评论；需求助手输入不受影响"
+          files={noteAtts.files.map((file) => file.file)}
+          refs={noteAtts.refs}
+          onConflict={onConflict}
+          onSent={(sent) => {
+            if (sent) {
+              setNoteAtts((current) => ({
+                files: current.files.filter((pending) => !sent.files.includes(pending.file)),
+                refs: current.refs.filter((ref) => !sent.refs.some((sentRef) => sentRef.name === ref.name && sentRef.ref === ref.ref)),
+              }))
+            }
+            onRefresh?.()
+          }}
+        />
+      </div>
     </li>
   )
 }

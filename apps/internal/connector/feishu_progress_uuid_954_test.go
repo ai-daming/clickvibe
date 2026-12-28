@@ -28,7 +28,6 @@ func TestFeishuProgressSendUUIDsDifferPerIssue954(t *testing.T) {
 	pf.dedup = true
 	pf.mu.Unlock()
 	pt := newProgressTest(t, "", pf)
-	pt.eng.cfg.FeishuDiscussion = true
 	c := pt.bindConv("demo", "demo-1", "oc1", "om_r1", "ou_a", false)
 	pt.eng.mu.Lock()
 	c.associateIssue("demo-2", "", time.Time{})

@@ -73,14 +73,15 @@ func TestWaitLegacyQuota870(t *testing.T) {
 	}
 	web, replies = waitChannels870(t, s2)
 	queryFeishuWait870(t, web)
-	it, notice := webWait870(t, web), feishuWait870(t, replies)
-	waitForFeishuStatusAudit870(t, s2)
+	it, kept := webWait870(t, web), feishuWait870(t, replies)
 	if it.WaitNext != nil || it.WaitKind != "" || it.Status != "paused" {
 		t.Fatalf("restarted pause exposes an automatic schedule: %+v", it)
 	}
 	assertLegacyQuota870(t, it.Detail)
-	assertLegacyQuota870(t, notice)
-	assertWaitText870(t, "Feishu", notice, []string{"等我确认配额"}, []string{"将于", "无需人工介入"})
+	// The on-demand chat status render is gone since #999: the plain query
+	// is a private Intake round; with Intake unconfigured the input is kept
+	// with a bounded, redacted notice instead of any wait template.
+	assertWaitText870(t, "Feishu kept input", kept, []string{"讨论未启用", "已保留"}, []string{"1308", "等我确认配额"})
 }
 
 func TestWaitLegacyQuotaExhausted870(t *testing.T) {
@@ -176,14 +177,6 @@ func TestWaitNativeAdmission870(t *testing.T) {
 			if item.WaitNext == nil || !item.WaitNext.Equal(d.Wait.Next) || len(item.BlockedBy) != 0 {
 				t.Fatalf("clearing the blocker did not restore the original schedule: %+v", item)
 			}
-			if !prefetched {
-				queryFeishuWait870(t, web)
-				notice = feishuWait870(t, replies)
-				waitForFeishuStatusAudit870(t, s)
-				assertWaitText870(t, "Feishu after clearance", notice,
-					[]string{d.Wait.Next.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00")},
-					[]string{"原生阻塞工单"})
-			}
 
 			setTime(d.Wait.Next.Add(-time.Nanosecond))
 			if job, err := s.Claim(t.Context()); job.Claim != "" || err != nil {
@@ -191,13 +184,6 @@ func TestWaitNativeAdmission870(t *testing.T) {
 			}
 			setBlockers("42")
 			checkBlocked("Console after a new blocker", webWait870(t, web))
-			if prefetched {
-				queryFeishuWait870(t, web)
-				notice = feishuWait870(t, replies)
-				waitForFeishuStatusAudit870(t, s)
-				assertWaitText870(t, "Feishu after a new blocker", notice,
-					[]string{"原生阻塞工单 42", waitCause870}, []string{"将于", "无需人工介入"})
-			}
 			setTime(d.Wait.Next)
 			if job, err := s.Claim(t.Context()); job.Claim != "" || err != nil {
 				t.Fatalf("blocked issue was claimed or read failed: %+v %v", job, err)

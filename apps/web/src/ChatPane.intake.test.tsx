@@ -198,12 +198,13 @@ describe('ChatPane intake', () => {
       view.update(bound)
     }
     expect(await screen.findByRole('tablist', { name: '工单内容' })).toBeVisible()
-    // #953: the bound conversation without the opt-in has a stopped
-    // discussion — no public-comment fallback, the composer is disabled
-    // with a notice.
-    expect(screen.getByTestId('discussion-unavailable')).toBeVisible()
+    // #999: continued discussion is the only route — there is no
+    // discussion-stopped notice, the unresolved talk keeps its
+    // explicit-check recovery (which holds the composer until settled),
+    // and there is still no public-comment fallback.
+    expect(screen.queryByTestId('discussion-unavailable')).toBeNull()
+    expect(await screen.findByRole('button', { name: '核对原操作' })).toBeVisible()
     expect(screen.getByRole('textbox', { name: '需求讨论输入框' })).toBeDisabled()
-    expect(screen.queryByRole('button', { name: '核对原操作' })).not.toBeInTheDocument()
     const expectedPaths = ['/api/conversations/talk']
     if (checkBinding) expectedPaths.push(`/api/conversations/${original.id}`)
     expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(expectedPaths)
@@ -328,11 +329,12 @@ describe('ChatPane intake', () => {
     expect(screen.getByText(/讨论服务或模型未启用/)).toBeVisible()
     expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
     expect(screen.getByRole('button', { name: '确认新建' })).toBeDisabled()
-    // #953: a legacy bound conversation has a stopped discussion — the
-    // notice says so and the composer stays disabled.
+    // #999: a bound conversation keeps its continued-discussion route —
+    // the composer stays usable (still gated on the disabled model for
+    // actual sends), with no discussion-stopped notice.
     view.update({ ...original, issue_id: '42' })
-    expect(screen.getByTestId('discussion-unavailable')).toBeVisible()
-    expect(screen.getByRole('textbox', { name: '需求讨论输入框' })).toBeDisabled()
+    expect(screen.queryByTestId('discussion-unavailable')).toBeNull()
+    expect(screen.getByRole('textbox', { name: '需求讨论输入框' })).toBeEnabled()
     expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
   })
 })

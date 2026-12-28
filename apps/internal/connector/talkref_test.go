@@ -106,7 +106,6 @@ func TestTalkRecordRequiresAssociationOnExistingConversation(t *testing.T) {
 	// After the conversation really owns the association and the channel is
 	// opted into post-binding discussion, the same reference is accepted.
 	e.mu.Lock()
-	e.cfg.WebDiscussion = true
 	e.st.st.Convs[first.ConversationID].associateIssue("12", "u", time.Now())
 	e.mu.Unlock()
 	if _, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", ConversationID: first.ConversationID, Text: "追问", Record: &ref}); err != nil {
@@ -162,16 +161,15 @@ func TestTalkRecordRejectedOnDevelopmentPath(t *testing.T) {
 	}
 }
 
-// A channel that is not opted into post-binding discussion fails the
-// record-carrying question explicitly, like any other bound-conversation
-// talk — it never degrades into a desk comment.
-func TestTalkRecordFailsExplicitlyWhenDiscussionDisabled(t *testing.T) {
+// A record-carrying question on a bound conversation runs a private round
+// (#999) — it never degrades into a desk comment.
+func TestTalkRecordRoundsPrivately(t *testing.T) {
 	desk := newMockDesk()
 	desk.addItem("demo", protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "12"}, Status: "available"})
 	if err := desk.Comment(context.Background(), "demo", "12", protocol.Comment{Role: "lead", Text: "待确认", RequestID: "q1"}); err != nil {
 		t.Fatalf("seed comment: %v", err)
 	}
-	// stubStreamEngine leaves WebDiscussion unset, so a Web conversation
+	// stubStreamEngine runs a Web conversation
 	// bound to an issue is not opted in (#952 legacy default).
 	e, _ := stubStreamEngine(t, desk, talkRefStream(t), "")
 	if _, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", Text: "需求"}); err != nil {
@@ -191,13 +189,13 @@ func TestTalkRecordFailsExplicitlyWhenDiscussionDisabled(t *testing.T) {
 	comments, _ := desk.Comments(context.Background(), "demo", "12")
 	before := len(comments)
 	ref := protocol.TicketRecordRef{IssueID: "12", CommentID: comments[0].ID}
-	_, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", ConversationID: conv.ID, Text: "继续问", Record: &ref})
-	if got := phaseStatus(t, err); got != 409 {
-		t.Fatalf("record with discussion disabled: status %d, err %v", got, err)
+	turn, err := e.Talk(context.Background(), TalkInput{Project: "demo", User: "alice", ConversationID: conv.ID, Text: "继续问", Record: &ref})
+	if err != nil || turn.Question == "" {
+		t.Fatalf("record question must run a private round: %+v %v", turn, err)
 	}
 	comments, _ = desk.Comments(context.Background(), "demo", "12")
 	if len(comments) != before {
-		t.Fatalf("disabled discussion must not fall into the comment path: %d -> %d", before, len(comments))
+		t.Fatalf("record question must never fall into the comment path: %d -> %d", before, len(comments))
 	}
 }
 
@@ -440,7 +438,6 @@ func TestTalkRecordIdentitySurvivesDisabledKeptInput(t *testing.T) {
 	// The discussion service is off, but the Web channel opted into kept
 	// input (#952): the message is journalled, then answered with 503.
 	e.cfg.Intake.URL = ""
-	e.cfg.WebDiscussion = true
 	comments, _ := desk.Comments(context.Background(), "demo", "12")
 	ref := protocol.TicketRecordRef{IssueID: "12", CommentID: comments[0].ID}
 	_, err := e.Talk(context.Background(), TalkInput{
@@ -496,7 +493,6 @@ func TestTalkRecordIdentitySurvivesPendingFollowupJournal(t *testing.T) {
 	}
 	// Opted-in channel (#952): the bound conversation keeps its private
 	// talk route, so a second draft and the quoted follow-up stay private.
-	e.cfg.WebDiscussion = true
 	// A second draft on the same conversation; confirming it creates a
 	// second issue, and that create fails with an unknown outcome.
 	e.cfg.setModel(t, draftScript(testDraftJSON))

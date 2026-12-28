@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
+	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -32,18 +34,24 @@ func TestIssueDiscussionAcrossChannels(t *testing.T) {
 	c.Messages = []message{{Role: "user", Text: "建单前的私聊内容"}}
 	c.IssueID = "541"
 	e.mu.Unlock()
-	// The model must never run on a bound topic: this script fails loudly
-	// if it is invoked at all.
-	e.cfg.setModel(t, []string{"/bin/sh", "-c", "echo unexpected-model-round >&2; exit 3"})
+	// The bound ordinary message is a private Intake round: the desk sees
+	// no new comment, and the words stay in the sender's own history.
+	cap := &captureStub{fn: func(dialog.Request) dialog.Response {
+		return dialog.Response{Question: "需要我在工单里补充什么？"}
+	}}
+	e.cfg.Intake = Endpoint{URL: "http://connector-test.invalid", Timeout: 5}
+	e.cfg.Token = "intake-test-only"
+	e.cfg.Registry = intakeapi.NewRegistry("intake-test-only")
+	e.cfg.discussFn = cap.discuss
 	turn, err := e.TalkByFeishu(ctx, FeishuRef{Chat: "chat", Root: "topic"}, "sender", "第二个")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if turn.Item == nil || turn.Item.Issue.ID != "541" || turn.Reply != "" {
-		t.Fatalf("a running issue must return the item with an empty reply: %+v %q", turn.Item, turn.Reply)
+	if turn.Question == "" {
+		t.Fatalf("a bound ordinary message must run an intake round: %+v", turn)
 	}
-	if len(d.comments) != 3 || d.comments[2].Role != "user" || d.comments[2].Text != "第二个" || d.comments[2].RequestID == "" {
-		t.Fatalf("a bound message must be exactly one new user comment: %+v", d.comments)
+	if len(d.comments) != 2 {
+		t.Fatalf("a bound message must write no comment: %+v", d.comments)
 	}
 	rec := httptest.NewRecorder()
 	h.discussion(rec, httptest.NewRequest("GET", "/api/issues/discussion?project=demo&issue=541", nil), "alice")
@@ -51,9 +59,9 @@ func TestIssueDiscussionAcrossChannels(t *testing.T) {
 	if rec.Code != 200 || strings.Contains(b, "建单前的私聊内容") {
 		t.Fatal(rec.Code, b)
 	}
-	// The shared view shows the desk comments in order; the bound round
-	// adds the user's own words and never an assistant or template comment.
-	want := []string{"lead", "Lead 提问：哪个浏览器复现？", "user", "外部用户补充：Safari 17 稳定复现", "user", "第二个"}
+	// The shared view shows the desk comments in order and never the
+	// private round's words or an assistant comment.
+	want := []string{"lead", "Lead 提问：哪个浏览器复现？", "user", "外部用户补充：Safari 17 稳定复现"}
 	pos := 0
 	for _, w := range want {
 		i := strings.Index(b[pos:], w)

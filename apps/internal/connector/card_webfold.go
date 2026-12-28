@@ -108,17 +108,12 @@ func (h *feishuHub) captureActionCard(project, issue, requestID string) *actionC
 	if h.webFoldDeliveredOnAnyApplicable(project, issue, requestID) {
 		return nil
 	}
-	// Continuation chat (#952) lets a reused binding host this issue's
-	// pending card, so it folds like any other owning topic; with the
-	// capability off the legacy non-reused-only rule stays in force.
-	multi := h.eng.discussionEnabled("feishu")
+	// Continuation chat lets a reused binding host this issue's pending
+	// card, so it folds like any other owning topic.
 	var plain, plainReused, with, withReused, unproven, unprovenReused *conversation
 	for _, c := range h.eng.st.st.Convs {
 		if c.Kind != "feishu" || c.Root == "" || c.Project != project || !c.hasIssue(issue) ||
 			!h.eng.fsBotMatch(c) || (h.cfg.socketChat != "" && h.cfg.socketChat != c.Chat) {
-			continue
-		}
-		if !multi && c.Reused {
 			continue
 		}
 		slot, proven := c.actionCardFor(issue)

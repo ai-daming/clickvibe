@@ -245,17 +245,18 @@ describe('source-less direct entry ticket detail', () => {
     const messages: Message[] = [message('lead', '正在评审')]
     await openSourcelessDetail(posts, messages)
     expect(screen.getByTestId('ticket-detail-title')).toHaveTextContent('demo #42')
-    // The conversationless entry has no talk route: the underlying
-    // synthetic conversation's composer is present but disabled.
-    expect(screen.getByLabelText('需求讨论输入框')).toBeDisabled()
+    // The conversationless entry keeps the continued-discussion route (#999):
+    // the underlying synthetic conversation's composer stays usable for
+    // private questions; public comments still require the explicit note.
+    expect(screen.getByLabelText('需求讨论输入框')).toBeEnabled()
 
     for (const [note, reply] of [
       ['测试盘有空间了', '我记下了，继续在测试盘验证'],
       ['日志需要保留吗？', '请保留评审期间的日志'],
     ] as const) {
       expect(screen.queryByText(reply)).not.toBeInTheDocument()
-      fireEvent.change(screen.getByLabelText('留言内容'), { target: { value: note } })
-      fireEvent.click(screen.getByRole('button', { name: '发送留言' }))
+      fireEvent.change(within(screen.getByTestId('ticket-detail')).getByLabelText('留言内容'), { target: { value: note } })
+      fireEvent.click(within(screen.getByTestId('ticket-detail')).getByRole('button', { name: '发送留言' }))
       messages.push(message('user', note), message('lead', reply))
       // The delivered note re-reads the detail's own reads (discussion +
       // logs); the Lead's follow-up reply comes back into the comments.
@@ -302,8 +303,8 @@ describe('source-less direct entry ticket detail', () => {
     fireEvent.click(screen.getByTestId('ops-item-demo-42'))
     await advance(0)
 
-    fireEvent.change(screen.getByLabelText('留言内容'), { target: { value: '还没收到环境结论' } })
-    fireEvent.click(screen.getByRole('button', { name: '发送留言' }))
+    fireEvent.change(within(screen.getByTestId('ticket-detail')).getByLabelText('留言内容'), { target: { value: '还没收到环境结论' } })
+    fireEvent.click(within(screen.getByTestId('ticket-detail')).getByRole('button', { name: '发送留言' }))
     await advance(0)
     expect(screen.getByTestId('ticket-detail-comments')).toHaveTextContent('请继续补充环境信息')
 
@@ -320,8 +321,8 @@ describe('source-less direct entry ticket detail', () => {
       }
       return jsonResponse({ events: [] })
     })
-    fireEvent.change(screen.getByLabelText('留言内容'), { target: { value: '日志需要保留吗？' } })
-    fireEvent.click(screen.getByRole('button', { name: '发送留言' }))
+    fireEvent.change(within(screen.getByTestId('ticket-detail')).getByLabelText('留言内容'), { target: { value: '日志需要保留吗？' } })
+    fireEvent.click(within(screen.getByTestId('ticket-detail')).getByRole('button', { name: '发送留言' }))
     await advance(0)
     expect(screen.getByTestId('ticket-detail-error')).toHaveTextContent('读取工单详情失败')
     expect(screen.getByTestId('ticket-detail-comments')).toHaveTextContent('请继续补充环境信息')
@@ -330,7 +331,7 @@ describe('source-less direct entry ticket detail', () => {
     // detail keeps the confirmed facts instead of guessing, and the write
     // itself did go out (verified below via the posts log).
     expect(screen.getByTestId('ticket-detail-comments')).not.toHaveTextContent('日志需要保留吗？')
-    expect(screen.getByLabelText('留言内容')).toHaveValue('')
+    expect(within(screen.getByTestId('ticket-detail')).getByLabelText('留言内容')).toHaveValue('')
 
     // Recovery re-reads in place: the pending note and the newer Lead
     // reply both arrive; no duplicate send happened.
@@ -352,8 +353,9 @@ describe('source-less direct entry ticket detail', () => {
   it('takes a source-less private question to a quoted new conversation, not a comment', async () => {
     const posts: Array<Record<string, unknown>> = []
     await openSourcelessDetail(posts, [message('lead', '正在评审')])
-    // The synthetic conversation's composer is disabled — no talk route.
-    expect(screen.getByLabelText('需求讨论输入框')).toBeDisabled()
+    // The synthetic conversation's composer keeps the continued-discussion
+    // route (#999): private questions stay private, never a comment.
+    expect(screen.getByLabelText('需求讨论输入框')).toBeEnabled()
 
     fireEvent.click(screen.getByTestId('ticket-quote-event-e1'))
     expect(screen.getByTestId('ticket-detail-quote')).toHaveTextContent('将引用：事件 start')
@@ -386,7 +388,7 @@ describe('source-less direct entry ticket detail', () => {
     fireEvent.change(within(detail).getByLabelText('选择要上传的文件'), { target: { files: [file] } })
     expect(screen.getByTestId('ticket-note-materials')).toHaveTextContent('材料.txt')
 
-    fireEvent.change(screen.getByLabelText('留言内容'), { target: { value: '附上排查材料' } })
+    fireEvent.change(within(screen.getByTestId('ticket-detail')).getByLabelText('留言内容'), { target: { value: '附上排查材料' } })
     const calls: Array<string | null> = []
     const requestIds: string[] = []
     let failedOnce = false
@@ -417,16 +419,16 @@ describe('source-less direct entry ticket detail', () => {
 
     // The first send fails: the draft and the chosen material stay, the
     // failure is reported, nothing was recorded.
-    fireEvent.click(screen.getByRole('button', { name: '发送留言' }))
+    fireEvent.click(within(screen.getByTestId('ticket-detail')).getByRole('button', { name: '发送留言' }))
     await advance(0)
     expect(screen.getByTestId('ticket-note-error')).toHaveTextContent('留言结果未知')
-    expect(screen.getByLabelText('留言内容')).toHaveValue('附上排查材料')
+    expect(within(screen.getByTestId('ticket-detail')).getByLabelText('留言内容')).toHaveValue('附上排查材料')
     expect(screen.getByTestId('ticket-note-materials')).toHaveTextContent('材料.txt')
     expect(posts).toHaveLength(0)
 
     // The retry with the same text settles the ORIGINAL request identity
     // and the same explicit material — never a second write.
-    fireEvent.click(screen.getByRole('button', { name: '发送留言' }))
+    fireEvent.click(within(screen.getByTestId('ticket-detail')).getByRole('button', { name: '发送留言' }))
     await advance(0)
     expect(posts).toHaveLength(1)
     expect(posts[0]).toMatchObject({ project: 'demo', issue: '42', text: '附上排查材料' })
@@ -442,9 +444,9 @@ describe('source-less direct entry ticket detail', () => {
     // The confirmed send consumed exactly the delivered material: the
     // editor no longer lists it, and a follow-up note never re-carries it.
     expect(screen.queryByTestId('ticket-note-materials')).toBeNull()
-    fireEvent.change(screen.getByLabelText('留言内容'), { target: { value: '补一条结论' } })
+    fireEvent.change(within(screen.getByTestId('ticket-detail')).getByLabelText('留言内容'), { target: { value: '补一条结论' } })
     const before = posts.length
-    fireEvent.click(screen.getByRole('button', { name: '发送留言' }))
+    fireEvent.click(within(screen.getByTestId('ticket-detail')).getByRole('button', { name: '发送留言' }))
     await advance(0)
     expect(posts).toHaveLength(before + 1)
     expect(posts[before]).toMatchObject({ text: '补一条结论' })
@@ -477,8 +479,8 @@ describe('source-less direct entry ticket detail', () => {
 
     const file = new File(['补充材料'], '材料.txt', { type: 'text/plain' })
     fireEvent.change(within(detail).getByLabelText('选择要上传的文件'), { target: { files: [file] } })
-    fireEvent.change(screen.getByLabelText('留言内容'), { target: { value: '附上排查材料' } })
-    fireEvent.click(screen.getByRole('button', { name: '发送留言' }))
+    fireEvent.change(within(screen.getByTestId('ticket-detail')).getByLabelText('留言内容'), { target: { value: '附上排查材料' } })
+    fireEvent.click(within(screen.getByTestId('ticket-detail')).getByRole('button', { name: '发送留言' }))
     await advance(0)
     // The POST is held in flight; only the pinned material went out.
     expect(posts).toHaveLength(1)
@@ -517,8 +519,8 @@ describe('source-less direct entry ticket detail', () => {
       if (url === '/api/issues/discussion?project=demo&issue=42') return jsonResponse({ item: first, messages })
       return jsonResponse({ events: [] })
     })
-    fireEvent.change(screen.getByLabelText('留言内容'), { target: { value: '在途新选的结论' } })
-    fireEvent.click(screen.getByRole('button', { name: '发送留言' }))
+    fireEvent.change(within(screen.getByTestId('ticket-detail')).getByLabelText('留言内容'), { target: { value: '在途新选的结论' } })
+    fireEvent.click(within(screen.getByTestId('ticket-detail')).getByRole('button', { name: '发送留言' }))
     await advance(0)
     expect(posts).toHaveLength(2)
     expect(calls).toEqual(['在途新选.txt'])
@@ -571,7 +573,7 @@ describe('source-less direct entry ticket detail', () => {
     const file = new File(['补充材料'], '材料.txt', { type: 'text/plain' })
     fireEvent.change(within(detail).getByLabelText('选择要上传的文件'), { target: { files: [file] } })
     fireEvent.change(within(detail).getByLabelText('留言内容'), { target: { value: '尚未发送的结论' } })
-    fireEvent.click(screen.getByRole('button', { name: '发送留言' }))
+    fireEvent.click(within(screen.getByTestId('ticket-detail')).getByRole('button', { name: '发送留言' }))
     await advance(0)
     expect(screen.getByTestId('ticket-note-error')).toHaveTextContent('留言结果未知')
     expect(requestIds).toHaveLength(1)
@@ -591,7 +593,7 @@ describe('source-less direct entry ticket detail', () => {
     expect(screen.getByTestId('ticket-detail-title')).toHaveTextContent('demo #43')
     expect(within(screen.getByTestId('ticket-detail')).getByLabelText('留言内容')).toHaveValue('')
     expect(screen.queryByTestId('ticket-note-materials')).toBeNull()
-    expect(screen.queryByTestId('ticket-note-recheck')).toBeNull()
+    expect(within(screen.getByTestId('ticket-detail')).queryByTestId('ticket-note-recheck')).toBeNull()
     fireEvent.keyDown(window, { key: 'Escape' })
     await advance(0)
 
@@ -605,7 +607,7 @@ describe('source-less direct entry ticket detail', () => {
     expect(screen.getByTestId('ticket-detail-title')).toHaveTextContent('demo #42')
     expect(within(detailA).getByLabelText('留言内容')).toHaveValue('尚未发送的结论')
     expect(screen.getByTestId('ticket-note-materials')).toHaveTextContent('材料.txt')
-    expect(screen.getByTestId('ticket-note-recheck')).toBeInTheDocument()
+    expect(within(screen.getByTestId('ticket-detail')).getByTestId('ticket-note-recheck')).toBeInTheDocument()
     fireEvent.click(within(detailA).getByRole('button', { name: '发送留言' }))
     await advance(0)
     expect(posts).toHaveLength(1)

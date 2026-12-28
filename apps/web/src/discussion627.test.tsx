@@ -3,7 +3,7 @@ import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { mergeTimeline } from './lib/derive'
 import Workspace from './components/Workspace'
-import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { openFixtureButton, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { ConvView, Item, Message } from './api/types'
 
 // Regressions for candidate 1a31a436 findings:
@@ -61,7 +61,7 @@ describe('G1: discussion data is bound to the conversation identity', () => {
     )
     render(<Workspace />)
     // A loads fully, including its successful discussion read.
-    await user.click(await screen.findByRole('button', { name: /#42 工单A/ }))
+    await user.click(await openFixtureButton(/#42 工单A/))
     expect(await screen.findByText(/A 的 Lead 提问/)).toBeInTheDocument()
     // Switch to B: the snapshot renders immediately, B's discussion hangs.
     await user.click(await screen.findByRole('button', { name: /#43 工单B/ }))
@@ -130,7 +130,7 @@ describe('G2: merged timeline keeps pre-issue history without duplicates', () =>
     const user = userEvent.setup()
     vi.stubGlobal('fetch', stub())
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     // Pre-issue history survives the discussion read.
     expect(await screen.findByText('帮我做登录页记住我')).toBeInTheDocument()
     expect(screen.getByText('好的，我整理需求草稿')).toBeInTheDocument()

@@ -11,26 +11,69 @@ import (
 )
 
 type memberSessionFacts struct {
+	isLead                                   bool
 	base, target, checkout, checkoutRelation string
 	baseChange, targetChange                 string
 	digest, title, body, spec                string
+	supersededSpec, pendingProposal          string
 	lastReview, findings                     string
+	reviewRounds                             int
+	newRounds                                []string
+	resetStatus                              string
 	feedback                                 string
 	comments                                 map[string]string
 	ci                                       *protocol.CIDiagnosis
+	roster                                   []string
+	returned                                 []string
+	recovered                                []string
 	integrated                               []string
 	adoption                                 string
 }
 
 func (t *team) memberSessionFacts(ctx context.Context, m *member, g *memberSession) memberSessionFacts {
+	isLead := m.role == "lead"
 	t.mu.Lock()
 	facts := memberSessionFacts{
-		base: t.base, target: t.job.Base, checkout: m.start, digest: t.job.Digest,
+		isLead: isLead,
+		base:   t.base, target: t.job.Base, checkout: m.start, digest: t.job.Digest,
 		title: t.job.Issue.Title, body: t.job.Issue.Body, spec: t.spec,
-		lastReview: t.lastReview, comments: maps.Clone(t.seen), feedback: t.job.Feedback,
+		supersededSpec: t.priorSpec,
+		lastReview:     t.lastReview, reviewRounds: len(t.rounds),
+		comments: maps.Clone(t.seen), feedback: t.job.Feedback,
 		ci: presentableCIDiagnosis(t.job.Handoff),
 	}
-	if r := t.res[m.id]; r != nil && r.head != "" && r.err == nil {
+	if isLead {
+		if t.hasPendingProposal() && t.pendingProposal.ID != "" {
+			facts.pendingProposal = fmt.Sprintf("Proposal %s (%s) still blocks delivery.", t.pendingProposal.ID, t.pendingProposal.Title)
+		}
+		for _, id := range t.order {
+			mm := t.members[id]
+			if mm == nil || mm.role != "worker" {
+				continue
+			}
+			line := id + ": " + mm.role
+			if mm.prof != nil {
+				line += " (specialist " + mm.prof.def.ID + ")"
+			}
+			line += " [" + t.memberStatusLocked(id)
+			if mm.item != "" {
+				line += fmt.Sprintf(", item %s, round %d", mm.item, mm.deleg)
+			}
+			line += "]"
+			facts.roster = append(facts.roster, line)
+		}
+		facts.returned = t.returnedWorkerLinesLocked()
+		facts.recovered = t.recoveredRosterLocked(true)
+		if g.established && len(t.rounds) > g.facts.reviewRounds {
+			for _, rec := range t.rounds[g.facts.reviewRounds:] {
+				entry := fmt.Sprintf("Round %d (%s, %s): %s", rec.Round, rec.Member, rec.Decision, oneLine(rec.Message))
+				if len(rec.Findings) > 0 {
+					entry += " [" + protocol.FormatFindings(rec.Findings) + "]"
+				}
+				facts.newRounds = append(facts.newRounds, entry)
+			}
+		}
+	} else if r := t.res[m.id]; r != nil && r.head != "" && r.err == nil {
 		facts.adoption = "Awaiting integration"
 		if r.adopted {
 			facts.adoption = "Integrated"
@@ -61,6 +104,10 @@ func (t *team) memberSessionFacts(ctx context.Context, m *member, g *memberSessi
 	}
 	facts.findings = t.workerFindings()
 	facts.integrated = t.workerEvidence(facts.base)
+	if isLead {
+		owned := toolNames(memberTools(t, m, false))
+		facts.resetStatus = t.resetStatus(facts.base, owned["cv_reset"])
+	}
 	return facts
 }
 
@@ -84,12 +131,16 @@ func gitAncestor(ctx context.Context, cwd, ancestor, head string) bool {
 	return err == nil
 }
 
-func (s *toolSession) memberSessionInput(full string, inbox []msg) string {
+func (s *toolSession) memberSessionInput(full string, inbox []msg, clean string) string {
 	g, facts := s.native, s.nativeFacts
 	var b strings.Builder
+	bootstrap, note := s.memberHandoffInput(g)
 	if !g.established {
-		b.WriteString(full)
-		b.WriteString("\n# Authoritative facts\n\n")
+		if !bootstrap {
+			b.WriteString(full)
+			b.WriteByte('\n')
+		}
+		b.WriteString("# Authoritative facts\n\n")
 	} else {
 		fmt.Fprintf(&b, "# Authoritative facts\n\nAgent: %s\n", s.me.id)
 	}
@@ -112,13 +163,46 @@ func (s *toolSession) memberSessionInput(full string, inbox []msg) string {
 		if prev.spec != facts.spec {
 			fmt.Fprintf(&b, "Updated spec: %s\n", facts.spec)
 		}
+		if facts.isLead && prev.supersededSpec != facts.supersededSpec && facts.supersededSpec != "" {
+			fmt.Fprintf(&b, "Superseded spec (not confirmed for the current issue version): %s\n", facts.supersededSpec)
+		}
+	}
+	if bootstrap {
+		fmt.Fprintf(&b, "Current requirement (%s): %s\n%s\nCurrent spec: %s\n", facts.digest, facts.title, facts.body, facts.spec)
+		if facts.isLead && facts.supersededSpec != "" {
+			fmt.Fprintf(&b, "Superseded spec (not confirmed for the current issue version): %s\n", facts.supersededSpec)
+		}
+	}
+	if facts.isLead && facts.pendingProposal != "" {
+		fmt.Fprintf(&b, "Pending body proposal: %s\n", facts.pendingProposal)
+	}
+	if g.established || bootstrap {
 		if facts.lastReview != "" {
 			fmt.Fprintf(&b, "Latest review finding: %s\n", facts.lastReview)
+		}
+		if len(facts.newRounds) > 0 {
+			fmt.Fprintf(&b, "New review rounds recorded:\n- %s\n", strings.Join(facts.newRounds, "\n- "))
 		}
 		if facts.findings != "" {
 			fmt.Fprintln(&b, facts.findings)
 		} else {
 			b.WriteString("Open tracked findings: none.\n")
+		}
+		if facts.isLead && facts.resetStatus != "" {
+			fmt.Fprintf(&b, "%s\n", facts.resetStatus)
+		}
+	}
+	if facts.isLead {
+		if len(facts.roster) > 0 {
+			fmt.Fprintf(&b, "Live worker roster:\n- %s\n", strings.Join(facts.roster, "\n- "))
+		} else {
+			b.WriteString("Live worker roster: none.\n")
+		}
+		if len(facts.returned) > 0 {
+			fmt.Fprintf(&b, "Returned work awaiting integration:\n- %s\n", strings.Join(facts.returned, "\n- "))
+		}
+		if len(facts.recovered) > 0 {
+			fmt.Fprintf(&b, "Recovered Worker results:\n- %s\n", strings.Join(facts.recovered, "\n- "))
 		}
 	}
 	if facts.adoption != "" {
@@ -143,7 +227,7 @@ func (s *toolSession) memberSessionInput(full string, inbox []msg) string {
 	if g.established {
 		b.WriteString("\n# This round\n\n")
 		if s.reply {
-			b.WriteString("This turn is for discussion. Use cv_talk to answer.\n")
+			b.WriteString("This turn is for discussion only. Use cv_talk to answer.\n")
 		}
 		for _, m := range inbox {
 			label := "From " + m.From + groupLabel(m)
@@ -151,6 +235,13 @@ func (s *toolSession) memberSessionInput(full string, inbox []msg) string {
 				label = "Assignment from " + m.From
 			}
 			fmt.Fprintf(&b, "- %s: %s\n", label, m.Text)
+		}
+	}
+	if bootstrap {
+		b.WriteByte('\n')
+		b.WriteString(clean)
+		if note != "" {
+			writeHandoffInput(&b, note)
 		}
 	}
 	return sanitizeUTF8(b.String())

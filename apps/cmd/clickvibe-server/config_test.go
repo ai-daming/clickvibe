@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -155,5 +157,53 @@ func TestConsoleLoginConfig(t *testing.T) {
 	err = serve(write(`{"listen":"127.0.0.1:0","console_login":false,"data_dir":"` + tokenFile + `"}`))
 	if err == nil || strings.Contains(err.Error(), "console_login") {
 		t.Fatalf("explicit-off console_login must not demand an admin: %v", err)
+	}
+}
+
+// 旧 server.json 中残留的 web_discussion / feishu_discussion 只被忽略并告
+// 警，不阻断启动；持续讨论自 #999 起是所有渠道的唯一路由。
+func TestLegacyDiscussionFieldsIgnoredWithWarning(t *testing.T) {
+	for name, body := range map[string]string{
+		"true":                       `{"web_discussion":true,"feishu_discussion":true}`,
+		"false":                      `{"web_discussion":false,"feishu_discussion":false}`,
+		"explicit_false_then_absent": `{"web_discussion":false}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "server.json")
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var buf bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+			defer slog.SetDefault(prev)
+			// 配置解析必须成功：启动继续走到凭据检查（测试环境未设置令牌）。
+			err := serve(path)
+			if err == nil || !strings.Contains(err.Error(), "CV_SERVER_TOKEN") {
+				t.Fatalf("legacy config must parse and proceed to credential check, got %v", err)
+			}
+			if !strings.Contains(buf.String(), "已废弃") {
+				t.Fatalf("missing deprecation warning, log: %s", buf.String())
+			}
+		})
+	}
+}
+
+// 缺省（字段未出现）时不告警：新配置零噪音。
+func TestAbsentLegacyDiscussionFieldsStaySilent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server.json")
+	if err := os.WriteFile(path, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer slog.SetDefault(prev)
+	err := serve(path)
+	if err == nil || !strings.Contains(err.Error(), "CV_SERVER_TOKEN") {
+		t.Fatalf("config must parse and proceed to credential check, got %v", err)
+	}
+	if strings.Contains(buf.String(), "已废弃") {
+		t.Fatalf("absent legacy fields must not warn, log: %s", buf.String())
 	}
 }

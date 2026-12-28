@@ -420,11 +420,17 @@ func TestCardSendAndSchema(t *testing.T) {
 	if again := waitChan(t, fake.cards); again.uuid != p.uuid {
 		t.Fatalf("stable uuid required: %q vs %q", again.uuid, p.uuid)
 	}
-	// Cards never go to reused topics or foreign projects; other statuses and
-	// an approval without an open candidate send nothing.
+	// Continuation chat (#999): a reused binding still receives cards for
+	// its associated issues; other statuses, an approval without an open
+	// candidate and foreign projects send nothing.
 	bindConv(t, h, "oc_g", "om_root2", "ou_a", "e1", true)
+	if _, err := h.sendActions(ctx, "om_root2", "k-reuse", protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "e1"}, Status: "paused"}); err != nil {
+		t.Fatalf("reused binding card: %v", err)
+	}
+	if p := waitChan(t, fake.cards); p.root != "om_root2" {
+		t.Fatalf("reused binding card must reach its own topic: %+v", p)
+	}
 	for _, it := range []protocol.Item{
-		{Project: "demo", Issue: protocol.Issue{ID: "e1"}, Status: "paused"},
 		{Issue: protocol.Issue{ID: "d2"}, Status: "running"},
 		{Issue: protocol.Issue{ID: "d3"}, Status: "approval"},
 		{Project: "other", Issue: protocol.Issue{ID: "d1"}, Status: "needs_input"},
@@ -566,8 +572,8 @@ func TestCardResumeAndReply(t *testing.T) {
 			t.Fatalf("%+v: %+v", tt, resp)
 		}
 	}
-	// A card sent before its topic was reused must stop working once the
-	// topic binding is reused.
+	// Continuation chat (#999): a reused binding's own card keeps working —
+	// the conversation still owns the association and the proposer identity.
 	e1 := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "e1"}, Status: "needs_input"})
 	bindConv(t, h, "oc_g", "om_root2", "ou_a", "e1", false)
 	if _, err := h.sendActions(ctx, "om_root2", "k2", e1); err != nil {
@@ -581,10 +587,12 @@ func TestCardResumeAndReply(t *testing.T) {
 		}
 	}
 	h.eng.mu.Unlock()
-	if resp := h.handleCardAction(cardEvent(t, "ev-x2", "cli_card", "oc_g", "om_x2", "ou_a", bindMap(t, e1buttons["resume"]), nil)); !wantToast(resp, "error", "仅原提出人") {
-		t.Fatalf("reused topic: %+v", resp)
+	if resp := h.handleCardAction(cardEvent(t, "ev-x2", "cli_card", "oc_g", "om_x2", "ou_a", bindMap(t, e1buttons["resume"]), nil)); !wantToast(resp, "success", "已受理") {
+		t.Fatalf("reused topic must keep working: %+v", resp)
 	}
-	assertActCount(t, desk, 2)
+	if a := waitActs(t, desk, 3)[2]; a.Action != "resume" || a.Issue != "e1" {
+		t.Fatalf("reused topic resume act: %+v", a)
+	}
 }
 
 // ---- desk failure is reported redacted in the original topic ----
