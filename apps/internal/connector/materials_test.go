@@ -205,6 +205,10 @@ func TestMediaWebhookDownloadAndReply(t *testing.T) {
 			reply = append(reply, d.Content)
 			kinds = append(kinds, d.Kind)
 			w.Write([]byte(`{"code":0,"data":{"message_id":"om_reply"}}`))
+		case "/open-apis/im/v1/chats/oc-x/members":
+			// #999 display-name lookup; this strict mock serves an empty
+			// group so labels degrade to tails.
+			w.Write([]byte(`{"code":0,"data":{"items":[],"has_more":false}}`))
 		default:
 			t.Errorf("unexpected request %s", r.URL.Path)
 			w.WriteHeader(404)

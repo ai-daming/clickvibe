@@ -134,6 +134,16 @@ type feishuHub struct {
 	intakeThrottle time.Duration
 	foldRetries    int
 	foldBackoff    time.Duration
+
+	// Trusted display-name cache (#999): per bot+chat, refreshed from the
+	// official member-list API outside every engine lock (a worker calls
+	// refreshDisplayNames before the round), read-only under e.mu by the
+	// engine's label rendering. A failed refresh caches an empty map for
+	// the TTL: the lookup degrades to tail-only labels instead of
+	// hammering a refusing API on every message. Display only — never an
+	// authorization input.
+	namesMu sync.Mutex
+	names   map[string]fsNameCache
 }
 
 func newFeishuHub(eng *Engine, cfg FeishuConfig) *feishuHub {
@@ -147,7 +157,13 @@ func newFeishuHub(eng *Engine, cfg FeishuConfig) *feishuHub {
 		foldBackoff:    fsIntakeFoldBackoff,
 		secrets:        []string{cfg.AppSecret, cfg.VerificationToken},
 		logf:           log.Printf,
+		names:          map[string]fsNameCache{},
 	}
+	// The engine renders speaker labels through this hub's trusted lookup.
+	// Single-hub deployments own the field; a second hub would simply
+	// replace it — every hub serves its own bot's chats through the same
+	// appID-keyed lookup contract.
+	eng.fsDisplayNames = h.displayNameLookup
 	if d, ok := eng.desk.(interface {
 		OnIssueMessageDeferred(func(protocol.Item, protocol.Comment))
 	}); ok {
@@ -534,6 +550,14 @@ func (h *feishuHub) process(job fsJob) {
 		Actor: feishuActor(job.User), MessageID: job.MsgID, Candidate: routeCandidate,
 		Outcome: routeOutcome, Reason: routeReason, Effect: routeEffect})
 
+	// A failed round's model output never reaches the topic through the
+	// ordinary reply (it is replaced by the bounded failure notice): the
+	// shared native session generation must not carry it to the next
+	// member's resume (#999). markSharedTopicRebuild no-ops for non-shared
+	// conversations.
+	if err != nil {
+		h.eng.markSharedTopicRebuild(turn.ConversationID, "共享话题轮次失败，模型输出未随回复送达")
+	}
 	reply := []string{turn.Reply}
 	if turn.Draft != nil && turn.Item == nil {
 		reply = fsDraftSegments(turn.Draft, fsMaxReply-fsSegBudget)
@@ -541,6 +565,7 @@ func (h *feishuHub) process(job fsJob) {
 	if err != nil {
 		reply = []string{"处理失败：" + errMessage(err, h.secrets)}
 	}
+	confirmed := 0
 	for i, part := range reply {
 		if part == "" {
 			continue
@@ -567,13 +592,21 @@ func (h *feishuHub) process(job fsJob) {
 			// disclosed to the topic, so a shared-topic native session
 			// must not carry this round's output to the next member's
 			// resume: flag the shared generation for rebuild (#999).
-			h.eng.markSharedTopicRebuild(turn.ConversationID, "共享话题回复未确认送达")
+		h.eng.markSharedTopicRebuild(turn.ConversationID, "共享话题回复未确认送达")
 			h.logf("intake: feishu 分段 %d 发送失败，后续分段不再发送：%s", i+1, errMessage(sendErr, h.secrets))
 			break
 		}
 		h.finishAttempt(att, f)
+		confirmed++
 		// A provider-confirmed reply is quotable context for later turns.
 		h.recordReplyRef(job, id, part)
+	}
+	if confirmed == 0 {
+		// Not a single reply segment was confirmed sent (empty reply,
+		// dropped before any send, or the failure notice itself lost): the
+		// model output of this shared round was never disclosed anywhere,
+		// so the session generation must not keep it (#999).
+		h.eng.markSharedTopicRebuild(turn.ConversationID, "共享话题回复没有任何分段确认送达")
 	}
 	// Per-item download failures never silence the round: every failed
 	// attachment is named (redacted) with its stage so the user can resend
@@ -797,6 +830,11 @@ func (h *feishuHub) handle(ctx context.Context, job fsJob) (Turn, []string, erro
 	// The quote annotation travels separately from the sender's own words:
 	// the original text alone keeps its validation and legacy comment
 	// semantics; only a discussion round carries the resolved quote context.
+	// The trusted display-name cache is refreshed outside every engine lock
+	// before the round reads it; a failure degrades to tail-only labels.
+	if jobRoundSharedTopic(job) {
+		h.refreshDisplayNames(job.AppID, job.Chat)
+	}
 	turn, err := h.eng.TalkByFeishu(ctx, FeishuRef{Chat: job.Chat, Root: job.Root, OpenID: job.User, Quote: h.quoteContext(job), MsgID: job.MsgID}, job.Who, job.Text, files...)
 	return turn, failed, err
 }

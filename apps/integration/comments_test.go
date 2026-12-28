@@ -97,6 +97,10 @@ func TestFeishuIssueCommentsAcrossChannels(t *testing.T) {
 			}
 			replies <- c.Text
 			fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_text"}}`)
+		case "/open-apis/im/v1/chats/group/members":
+			// #999 display-name lookup: this strict integration fake serves
+			// an empty member list so labels degrade to tails.
+			fmt.Fprint(w, `{"code":0,"data":{"items":[],"has_more":false}}`)
 		default:
 			t.Errorf("unexpected Feishu route %s", r.URL.Path)
 		}

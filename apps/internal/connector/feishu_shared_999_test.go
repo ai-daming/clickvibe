@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"encoding/json"
 	"runtime"
 
 	"strings"
@@ -173,9 +174,7 @@ func TestSharedTopicReplyFailureFlagsRebuild(t *testing.T) {
 	}
 	ft := newFeishuTest(t, `目标分支？`, nil)
 	// Member A opens the topic; the reply send fails definitely.
-	ft.feishu.mu.Lock()
-	ft.feishu.failReply = true
-	ft.feishu.mu.Unlock()
+	ft.feishu.setFailReply(true)
 	if res, _ := ft.postEvent(fsMsgBody("evt-1", "om_a", "", "oc_g", "group", "user", `{"open_id":"ou_a"}`, "需求A")); res != 200 {
 		t.Fatalf("first event: %d", res)
 	}
@@ -185,32 +184,56 @@ func TestSharedTopicReplyFailureFlagsRebuild(t *testing.T) {
 	waitAudit(t, ft.desk, func(e protocol.Event) bool {
 		return e.Audit != nil && e.Audit.Entry == auditEntryReply && e.Audit.Outcome == auditUnconfirmed
 	})
+	key := sharedRebuildKey(t, ft.eng, "cli_x", "oc_g", "om_a")
+	if key == "" {
+		t.Fatalf("failed shared-topic reply must flag the topic for rebuild")
+	}
+	// The flag survives a restart: it is a durable topic fact in the state
+	// file, not in-memory bookkeeping on one member's conversation.
 	ft.eng.mu.Lock()
-	var conv *conversation
-	for _, c := range ft.eng.st.st.Convs {
-		if c.User == "feishu:group:oc_g:om_a:ou_a" {
-			conv = c
-		}
-	}
-	flagged := conv != nil && conv.SharedRebuild != ""
+	raw, jerr := json.Marshal(ft.eng.st.st)
+	want := ft.eng.st.st.SharedRebuilds[key]
 	ft.eng.mu.Unlock()
-	if !flagged {
-		t.Fatalf("failed shared-topic reply must flag the conversation for rebuild")
+	if jerr != nil {
+		t.Fatalf("marshal state: %v", jerr)
 	}
-	// The next round consumes the flag exactly once.
-	ft.feishu.mu.Lock()
-	ft.feishu.failReply = false
-	ft.feishu.mu.Unlock()
-	if res, _ := ft.postEvent(fsMsgBody("evt-2", "om_a2", "om_a", "oc_g", "group", "user", `{"open_id":"ou_a"}`, "继续")); res != 200 {
+	var reloaded state
+	if err := json.Unmarshal(raw, &reloaded); err != nil {
+		t.Fatalf("unmarshal state: %v", err)
+	}
+	if reloaded.SharedRebuilds[key] != want {
+		t.Fatalf("rebuild flag must survive a state reload: got %q", reloaded.SharedRebuilds[key])
+	}
+	// A DIFFERENT member (own private conversation, same topic boundary)
+	// consumes the flag exactly once: the shared session spans members, so
+	// the failure by one member must invalidate the generation for all.
+	ft.feishu.setFailReply(false)
+	if res, _ := ft.postEvent(fsMsgBody("evt-2", "om_b", "om_a", "oc_g", "group", "user", `{"open_id":"ou_b"}`, "B 也问一句：继续")); res != 200 {
 		t.Fatalf("second event: %d", res)
 	}
 	_ = ft.feishu.waitReply(t)
 	ft.eng.mu.Lock()
-	cleared := conv.SharedRebuild == ""
+	cleared := ft.eng.st.st.SharedRebuilds[key] == ""
 	ft.eng.mu.Unlock()
 	if !cleared {
-		t.Fatalf("rebuild flag must be consumed by exactly one round")
+		t.Fatalf("member B's round must consume the topic-wide rebuild flag")
 	}
+}
+
+// sharedRebuildKey returns the topic rebuild flag key after member openID's
+// round, asserting exactly one topic is flagged.
+func sharedRebuildKey(t *testing.T, eng *Engine, app, chat, root string) string {
+	t.Helper()
+	eng.mu.Lock()
+	defer eng.mu.Unlock()
+	key := strings.Join([]string{app, chat, root}, "\x00")
+	if eng.st.st.SharedRebuilds[key] == "" {
+		return ""
+	}
+	if len(eng.st.st.SharedRebuilds) != 1 {
+		t.Fatalf("expected exactly one flagged topic, got %d", len(eng.st.st.SharedRebuilds))
+	}
+	return key
 }
 
 // A member referring to another by bare nickname ("按李四刚才的建议继续")
@@ -242,4 +265,127 @@ func TestSharedTranscriptSpeakerAttributionIsTailOnly(t *testing.T) {
 	if !strings.Contains(msgs[1].Text, "ID 尾号 1111") || !strings.Contains(msgs[1].Text, "按李四刚才的建议") {
 		t.Fatalf("the nickname mention stays inside A's own tail-labelled entry: %q", msgs[1].Text)
 	}
+}
+
+// The trusted display-name entry point (#999): the shared transcript's
+// speaker labels resolve 李四 from the OFFICIAL group member list, matched
+// by exact open_id inside the same chat only. The stable tail always stays
+// in the label — duplicates remain distinguishable, unresolvable members
+// fall back to tail-only, and a permission refusal degrades to tails
+// instead of failing the round. A name is display data: it never feeds
+// authorization, speaker attribution or any judgable surface.
+func TestSharedTranscriptDisplayNamesFromMemberList999(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("scripted CLI fake requires a POSIX shell")
+	}
+	ft := newFeishuTest(t, `目标分支？`, nil)
+	ft.feishu.mu.Lock()
+	ft.feishu.memberNames["oc_g"] = map[string]string{
+		"ou_lisi9999": "李四",
+		"ou_wangwu01": "王五",
+		"ou_wangwu02": "王五", // duplicate display name in the same chat
+	}
+	ft.feishu.mu.Unlock()
+	// Record three same-topic user entries, then render the shared memory
+	// after one real refresh against the fake member-list API.
+	lisi := fsTopicGroupJob("ou_lisi9999", "om_l", "先复现，再看网关日志")
+	wang1 := fsTopicGroupJob("ou_wangwu01", "om_w1", "我这边也复现了")
+	wang2 := fsTopicGroupJob("ou_wangwu02", "om_w2", "补充：日志在网关侧")
+	for _, j := range []fsJob{lisi, wang1, wang2} {
+		if err := ft.hub.recordFSRef(j.ref()); err != nil {
+			t.Fatalf("record ref: %v", err)
+		}
+	}
+	ft.eng.fsDisplayNames("cli_a", "oc_g") // lookup before refresh: empty cache
+	ft.hub.refreshDisplayNames("cli_a", "oc_g")
+	ft.eng.mu.Lock()
+	msgs := ft.eng.feishuSharedMemoryLocked("cli_a", "demo", "oc_g", "om_root")
+	ft.eng.mu.Unlock()
+	if len(msgs) != 3 {
+		t.Fatalf("transcript entries = %d, want 3", len(msgs))
+	}
+	if !strings.Contains(msgs[0].Text, "成员 李四（ID 尾号 9999）") {
+		t.Fatalf("李四 must resolve from the official member list with the stable tail: %q", msgs[0].Text)
+	}
+	if strings.Contains(msgs[0].Text, "ou_lisi") {
+		t.Fatalf("raw open_id must never surface: %q", msgs[0].Text)
+	}
+	// Duplicates stay distinguishable: same display name, different tails.
+	if !strings.Contains(msgs[1].Text, "王五（ID 尾号") || !strings.Contains(msgs[2].Text, "王五（ID 尾号") ||
+		msgs[1].Text == msgs[2].Text {
+		t.Fatalf("duplicate names must keep distinguishable tails: %q / %q", msgs[1].Text, msgs[2].Text)
+	}
+	// A member absent from the member list (left the chat, unresolvable)
+	// falls back to tail-only — no invented name.
+	ghost := fsTopicGroupJob("ou_ghost7777", "om_g", "幽灵成员")
+	if err := ft.hub.recordFSRef(ghost.ref()); err != nil {
+		t.Fatalf("record ghost: %v", err)
+	}
+	ft.eng.mu.Lock()
+	msgs = ft.eng.feishuSharedMemoryLocked("cli_a", "demo", "oc_g", "om_root")
+	ft.eng.mu.Unlock()
+	if !strings.Contains(msgs[3].Text, "ID 尾号 7777") || strings.Contains(msgs[3].Text, "（ID 尾号") {
+		t.Fatalf("unresolvable member must fall back to tail-only: %q", msgs[3].Text)
+	}
+	// Permission refusal: the round still works, labels degrade to tails.
+	ft.feishu.mu.Lock()
+	ft.feishu.failMembers = true
+	ft.feishu.mu.Unlock()
+	ft.hub.namesMu.Lock()
+	ft.hub.names = map[string]fsNameCache{} // expire the cache
+	ft.hub.namesMu.Unlock()
+	ft.hub.refreshDisplayNames("cli_a", "oc_g")
+	ft.eng.mu.Lock()
+	msgs = ft.eng.feishuSharedMemoryLocked("cli_a", "demo", "oc_g", "om_root")
+	ft.eng.mu.Unlock()
+	for i, m := range msgs {
+		if strings.Contains(m.Text, "李四（") || strings.Contains(m.Text, "王五（") {
+			t.Fatalf("degraded lookup must not keep resolved names: entry %d %q", i, m.Text)
+		}
+	}
+	// Same-chat boundary: another chat's member list never labels this chat.
+	ft.feishu.mu.Lock()
+	ft.feishu.failMembers = false
+	ft.feishu.mu.Unlock()
+	ft.hub.namesMu.Lock()
+	ft.hub.names = map[string]fsNameCache{}
+	ft.hub.namesMu.Unlock()
+	ft.hub.refreshDisplayNames("cli_a", "oc_other")
+	ft.eng.mu.Lock()
+	msgs = ft.eng.feishuSharedMemoryLocked("cli_a", "demo", "oc_g", "om_root")
+	ft.eng.mu.Unlock()
+	if strings.Contains(msgs[0].Text, "李四（") {
+		t.Fatalf("another chat's member list must not label this chat: %q", msgs[0].Text)
+	}
+}
+
+// A failed intake-card write must also flag the shared topic: the card's
+// step record is the topic's only view of the round's progress, so when it
+// is never (provably) disclosed the round's steps stay undisclosed and the
+// shared session generation must be rebuilt (#999). Drives the real
+// onRoundUpdate path against the fake Feishu as the platform stand-in: the
+// first send failing (sentinel path) and the terminal fold failing.
+func TestSharedTopicFoldFailureFlagsRebuild999(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("scripted CLI fake requires a POSIX shell")
+	}
+	ft := newFeishuTest(t, `目标分支？`, nil)
+	ft.feishu.setFailCard(true)
+	ft.eng.mu.Lock()
+	c := fsOwnedConv(ft.eng, fsIdentity(fsChatGrp, "oc_g", "om_root", "ou_a"), "demo", "oc_g")
+	c.Bot, c.Root = "cli_x", "om_a"
+	ft.eng.mu.Unlock()
+	// First card send fails definitely: the sentinel branch marks the topic.
+	ft.hub.onRoundUpdate(c.ID, RoundState{Seq: 1, State: RoundRunning})
+	sharedRebuildKey(t, ft.eng, "cli_x", "oc_g", "om_a")
+	ft.eng.mu.Lock()
+	ft.eng.st.st.SharedRebuilds = map[string]string{}
+	ft.eng.mu.Unlock()
+	// Terminal fold with an existing card fails every attempt: the ladder
+	// degrades, but the undisclosed fact stands and the flag is set.
+	ft.eng.mu.Lock()
+	c.IntakeCardID = "om_card"
+	ft.eng.mu.Unlock()
+	ft.hub.onRoundUpdate(c.ID, RoundState{Seq: 1, State: RoundDone})
+	_ = sharedRebuildKey(t, ft.eng, "cli_x", "oc_g", "om_a")
 }
