@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ChatPane from './components/ChatPane'
 import ConversationList from './components/ConversationList'
@@ -114,6 +114,21 @@ describe('ChatPane: active multi-item scope (#957)', () => {
     expect(screen.getByTestId('start-scope-development')).toBeDisabled()
   })
 
+  it('stops marking an already resolved new/reuse decision as 待选择 and unblocks the start', () => {
+    const resolved: ActiveScopeView = {
+      round: 'r-scope-1',
+      scope: {
+        items: [
+          { local_id: 'A', title: '登录页记住我', body: '正文A', duplicates: [{ id: '7', title: '相似的旧需求' }], decision: 'new' },
+          { local_id: 'B', title: '导出按钮', body: '正文B', duplicates: [{ id: '8', title: '旧导出' }], decision: 'reuse', reuse: '8' },
+        ],
+      },
+    }
+    renderChat(makeConv({ active_scope: resolved }))
+    expect(screen.queryByText(/待选择/)).not.toBeInTheDocument()
+    expect(screen.getByTestId('start-scope-development')).toBeEnabled()
+  })
+
   it('renders a paused scope without any start entry', () => {
     renderChat(makeConv({ active_scope: { ...scope, paused: true } }))
     expect(screen.getByTestId('scope-paused')).toBeInTheDocument()
@@ -132,12 +147,14 @@ describe('ChatPane: persisted start-group receipts (#957)', () => {
   it('renders each start group distinct with real created/reused/released counts', () => {
     renderChat(makeConv({ active_scope: scope, start_groups: [doneGroup] }))
     const group = screen.getByTestId('start-group')
-    expect(group).toHaveTextContent('开工组 g1')
+    expect(group).toHaveTextContent('开工组（登录页记住我 等 3 项）')
     expect(group).toHaveTextContent('已完成')
     expect(group).toHaveTextContent('共 3 项')
-    expect(group).toHaveTextContent('已建/沿用 3')
+    // Newly created and reused are distinguished; actual issue IDs stay.
+    expect(group).toHaveTextContent('新建 2')
+    expect(group).toHaveTextContent('沿用 1')
     expect(group).toHaveTextContent('已放行 3')
-    expect(within(group).getByText('#42 · 已放行')).toBeInTheDocument()
+    expect(within(group).getByText('登录页记住我（#42） · 已放行')).toBeInTheDocument()
     expect(within(group).getByText(/依赖 A/)).toBeInTheDocument()
     expect(screen.queryByTestId('start-group-reason')).not.toBeInTheDocument()
   })
@@ -153,17 +170,88 @@ describe('ChatPane: persisted start-group receipts (#957)', () => {
     renderChat(makeConv({ active_scope: { round: 'r-scope-2', scope: { items: scope.scope.items.concat([{ local_id: 'D', title: '多余项', body: '正文D' }]) } }, start_groups: [partialGroup] }))
     const group = screen.getByTestId('start-group')
     expect(group).toHaveTextContent('已中断')
-    // 4 items, one withdrawn: 44 created, 1 unknown, 1 pending, 1 withdrawn.
+    // 4 items, one withdrawn: #44 and the withdrawn #47 keep their confirmed
+    // created receipts, 1 unknown, 1 pending; release shows its actual zero
+    // and names the withdrawal exclusion.
     expect(group).toHaveTextContent('共 4 项')
-    expect(group).toHaveTextContent('已建/沿用 1')
+    expect(group).toHaveTextContent('新建 2')
+    expect(group).toHaveTextContent('已放行 0')
     expect(group).toHaveTextContent('等待执行 1')
     expect(group).toHaveTextContent('结果未确认 1')
-    expect(group).toHaveTextContent('已撤回 1')
-    // The withdrawn item is never rendered as a success.
-    expect(within(group).getByText(/已撤回，不参与放行/)).toBeInTheDocument()
+    expect(group).toHaveTextContent('已撤回 1（不参与放行）')
+    // The withdrawn item keeps its confirmed receipt visible but is never
+    // rendered as a release success.
+    expect(within(group).getByText('多余项（#47） · 已创建 · 已撤回，不参与放行')).toBeInTheDocument()
     expect(screen.getByTestId('start-group-reason')).toHaveTextContent('第 2 项创建结果未确认')
     await user.click(screen.getByTestId('start-group-resume'))
     await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled())
+  })
+
+  it('shows live running progress per actual issue identity', () => {
+    const runningGroup: StartGroupView = {
+      id: 'g0',
+      round: 'r-scope-1',
+      revision: 100,
+      phase: 'running',
+      updated_at: '2025-01-01T00:30:00Z',
+      items: [
+        { local_id: 'A', state: 'created', issue_id: '41' },
+        { local_id: 'B', state: 'pending', depends_on: ['A'] },
+      ],
+    }
+    renderChat(makeConv({ active_scope: scope, start_groups: [runningGroup] }))
+    const group = screen.getByTestId('start-group')
+    expect(group).toHaveTextContent('执行中')
+    expect(group).toHaveTextContent('登录页记住我（#41） · 已创建')
+    expect(within(group).getByText('导出按钮 · 等待执行 · 依赖 A')).toBeInTheDocument()
+    expect(screen.queryByTestId('start-group-resume')).not.toBeInTheDocument()
+  })
+
+  it('keeps one action entry per round: the recoverable group resumes and the scope panel offers no second start', () => {
+    renderChat(makeConv({ active_scope: { round: 'r-scope-2', scope: { items: scope.scope.items.concat([{ local_id: 'D', title: '多余项', body: '正文D' }]) } }, start_groups: [partialGroup] }))
+    expect(screen.getByTestId('start-group-resume')).toBeInTheDocument()
+    expect(screen.getByTestId('scope-resuming')).toBeInTheDocument()
+    expect(screen.queryByTestId('start-scope-development')).not.toBeInTheDocument()
+  })
+
+  it('offers no actionable retry for a paused or superseded failed group', () => {
+    // Superseded round: the failed group belongs to an older round token.
+    renderChat(makeConv({ active_scope: scope, start_groups: [partialGroup] }))
+    expect(screen.queryByTestId('start-group-resume')).not.toBeInTheDocument()
+    expect(screen.getByTestId('start-scope-development')).toBeEnabled()
+    cleanup()
+    // Paused scope: no resume anywhere and no start entry either.
+    renderChat(makeConv({ active_scope: { round: 'r-scope-2', scope: { items: scope.scope.items }, paused: true }, start_groups: [partialGroup] }))
+    expect(screen.queryByTestId('start-group-resume')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('start-scope-development')).not.toBeInTheDocument()
+    expect(screen.getByTestId('scope-paused')).toBeInTheDocument()
+  })
+
+  it('disables the resume retry while the model is unavailable and while the start request is pending', async () => {
+    let resolveFetch: (v: Response) => void = () => {}
+    const fetchMock = vi.fn(() => new Promise<Response>((res) => { resolveFetch = res }))
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    const conv = makeConv({ active_scope: { round: 'r-scope-2', scope: { items: scope.scope.items } }, start_groups: [partialGroup] })
+    const pane = (nextConv: typeof conv, modelEnabled: boolean) => (
+      <ChatPane
+        conv={nextConv}
+        modelEnabled={modelEnabled}
+        actionBusy={false}
+        approveIntent={{ current: null }}
+        detailRead={{ started: () => 0, last: null }}
+        onRefresh={vi.fn()} readIntakeSnapshot={vi.fn()} onActionBusyChange={vi.fn()} onConflict={vi.fn()} onApprovalError={vi.fn()} onLocate={vi.fn()}
+      />
+    )
+    const view = render(pane(conv, false))
+    expect(screen.getByTestId('start-group-resume')).toBeDisabled()
+    view.rerender(pane(conv, true))
+    expect(screen.getByTestId('start-group-resume')).toBeEnabled()
+    await user.click(screen.getByTestId('start-group-resume'))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled())
+    // While the start request is still pending, the retry stays disabled.
+    expect(screen.getByTestId('start-group-resume')).toBeDisabled()
+    resolveFetch(jsonResponse({ conversation_id: 'c1', reply: '' }))
   })
 
   it('keeps earlier groups intact after a later overlapping start (reload shows both)', () => {
@@ -174,9 +262,9 @@ describe('ChatPane: persisted start-group receipts (#957)', () => {
     chat.update(makeConv({ active_scope: scope, start_groups: [doneGroup, partialGroup] }))
     const groups = screen.getAllByTestId('start-group')
     expect(groups).toHaveLength(2)
-    expect(groups[0]).toHaveTextContent('开工组 g1')
+    expect(groups[0]).toHaveTextContent('开工组（登录页记住我 等 3 项）')
     expect(groups[0]).toHaveTextContent('已放行 3')
-    expect(groups[1]).toHaveTextContent('开工组 g2')
+    expect(groups[1]).toHaveTextContent('开工组（登录页记住我 等 3 项）')
     expect(groups[1]).toHaveTextContent('已中断')
   })
 })

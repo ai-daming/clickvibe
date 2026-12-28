@@ -13,6 +13,7 @@ import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionS
 import { useBodyDecision } from './useBodyDecision'
 import { draftKey, pendingDraft, pendingTalk, useIntakeOperation } from './intakeOperation'
 import { ActiveScopeCard, StartGroupCard } from './ScopeCards957'
+import { scopeTitles } from './scopeGroups957'
 import type { OpsLocateTarget } from './ops/contracts'
 
 export { devDividerApplies, devDividerIndex } from './ChatTimeline'
@@ -444,6 +445,15 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     detailRead,
   })
 
+  // Issue #957: the exact recoverable group is the latest failed group of
+  // the conversation's current, unpaused start round. Only that group may
+  // offer the resume action; paused or superseded groups stay read-only,
+  // and its resume is the round's single action entry (no second start
+  // button on the scope panel for the same round).
+  const recoverGroup = conv.active_scope && !conv.active_scope.paused
+    ? [...(conv.start_groups ?? [])].reverse().find((g) => g.phase === 'failed' && g.round === conv.active_scope!.round)
+    : undefined
+
   const actionsDisabled = actionBusy || !!pendingAction || bodyDecision.busy
 
   return (
@@ -483,7 +493,9 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
               <StartGroupCard
                 key={group.id}
                 group={group}
-                resumable={!!conv.active_scope && !conv.active_scope.paused && conv.active_scope.round === group.round}
+                titles={scopeTitles(conv.active_scope?.scope.items)}
+                resumable={group.id === recoverGroup?.id}
+                disabled={!modelEnabled || intake.running || !!intake.pending}
                 onResume={() => void intake.decide({ kind: 'start', round: group.round })}
               />
             ))}
@@ -493,6 +505,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
           <ActiveScopeCard
             active={conv.active_scope}
             disabled={!modelEnabled || intake.running || !!intake.pending}
+            resuming={recoverGroup?.round === conv.active_scope.round}
             onStart={() => void intake.decide({ kind: 'start', round: conv.active_scope!.round })}
           />
         )}
