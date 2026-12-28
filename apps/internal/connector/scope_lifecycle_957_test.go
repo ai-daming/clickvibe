@@ -252,3 +252,44 @@ func TestScope957LookupFailureRecoveryReply(t *testing.T) {
 		t.Fatalf("lookup failure wrote issues: %+v", h.issues)
 	}
 }
+
+// TestScope957LegacyNarrowInvalidationRetiresOldEntry: a verifier-confirmed
+// legacy single-item narrowing arrives as the typed invalidation on the
+// create round (#957). The Connector consumes it on the real talk entry:
+// the old multi-item scope and its start entry are retired in the same
+// round, so the stale「开始开发」click can no longer start the original
+// work. The Intake half (real Intake handler, scripted verifier) is pinned
+// by TestLegacyNarrowedWriteRetiresScopeEntry in internal/intake.
+func TestScope957LegacyNarrowInvalidationRetiresOldEntry(t *testing.T) {
+	h := newScopeHost()
+	ctx := context.Background()
+	e := stubEngineDesk(t, h, func(_ context.Context, q dialog.Request) (dialog.Response, error) {
+		return dialog.Response{
+			Question: "已提交。",
+			Draft:    &dialog.Draft{Version: q.NextVersion, RequestID: "req-narrow", Title: "修复登录超时", Body: "只做修复登录超时。"},
+			Scope:    &dialog.ScopeOutcome{Disposition: dialog.ScopeInvalid},
+		}, nil
+	}, "")
+	c, token := scopeConv(t, e, h)
+
+	turn, err := e.Talk(ctx, TalkInput{ConversationID: c.ID, Project: "demo", User: c.User, Text: "这次明确只建修复登录超时，运维区先不做"})
+	if err != nil {
+		t.Fatalf("narrowing round: %v", err)
+	}
+	if turn.Draft == nil {
+		t.Fatalf("the narrowed single-item write must still carry its draft: %+v", turn)
+	}
+	v, _ := e.Conversation(c.User, c.ID)
+	if v.ActiveScope != nil || v.DevRound != "" {
+		t.Fatalf("verified narrowing must retire the old scope and entry: %+v %q", v.ActiveScope, v.DevRound)
+	}
+
+	// The stale click on the retired entry cannot start the original work.
+	before := h.submits
+	if _, err := e.StartDevelopment(ctx, c.User, c.ID, token, ""); err == nil {
+		t.Fatal("the retired multi-item entry must be refused")
+	}
+	if h.submits != before {
+		t.Fatal("the retired entry wrote a revision")
+	}
+}
