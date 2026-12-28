@@ -1,13 +1,7 @@
-// TODO(#958 pending contract-958 integration): this file drives the real
-// settlement entries Engine.SettleDeliveries / Engine.RecoverDeliveries and
-// the store's DeliverySettles fact, which live in contract-958's commit
-// 0a5b3746 (not yet integrated into the shared baseline 0811067c). The
-// build tag keeps the package compilable until cv_sync brings them in;
-// REMOVE THE TAG AND THIS COMMENT after the integration — the tests then
-// run unconditionally. They were executed for real in the diagnostic
-// overlay of this round (fixture cards_test.go reactions gap fixed there
-// first); the final acceptance run happens on the integrated baseline.
-//go:build connector958pending
+// Issue #958 channel delivery tests. These drive the real settlement
+// entries (Engine.SettleDeliveries / Engine.RecoverDeliveries, integrated
+// with the settle wave) and the channel consumers registered on the
+// engine's deliveryNotifier registry (Feishu hub + Web adapter).
 
 package connector
 
@@ -36,7 +30,9 @@ func deliveryItem958(project, issue string, status string, merged bool, prHead s
 
 // deliveryConv958 creates a conversation with one finished start group
 // whose every item maps to an actual issue, persisting it through the
-// store so a restart reopens the same facts.
+// store so a restart reopens the same facts. Every item's issue is marked
+// as confirmed-disclosed to this exact topic (#999): the group delivery
+// card may then render the item's full identifying facts.
 func deliveryConv958(t *testing.T, h *feishuHub, chat, root string, g StartGroup) string {
 	t.Helper()
 	h.eng.mu.Lock()
@@ -44,10 +40,28 @@ func deliveryConv958(t *testing.T, h *feishuHub, chat, root string, g StartGroup
 	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, chat, root, "ou_a"), h.cfg.Project, chat)
 	c.Root = root
 	c.StartGroups = []StartGroup{g}
+	markDisclosed958(h, c, g)
 	if err := h.eng.st.save(); err != nil {
 		t.Fatalf("save: %v", err)
 	}
 	return c.ID
+}
+
+// markDisclosed958 records one confirmed card disclosure per issue of the
+// group in the fsRef ledger (#999): exactly the evidence the group
+// delivery filter accepts for rendering the item's identity. Caller holds
+// eng.mu.
+func markDisclosed958(h *feishuHub, c *conversation, g StartGroup) {
+	for _, it := range g.Items {
+		if it.IssueID == "" {
+			continue
+		}
+		h.eng.st.st.Refs = append(h.eng.st.st.Refs, fsRef{
+			AppID: c.Bot, Project: c.Project, Chat: c.Chat, Root: c.Root,
+			MsgID: "om_disclose_" + it.IssueID, Kind: fsRefCard, Author: c.Bot,
+			Issue: it.IssueID, Fact: "card:disclose-test", Disclosed: true,
+		})
+	}
 }
 
 // TestDelivery958FeishuSingleStartSettlesOneSummary: a settled single-item
@@ -118,6 +132,8 @@ func TestDelivery958FeishuInterleavedStartsSummarizeIndependently(t *testing.T) 
 	c.Root = "om_root958b"
 	c.StartGroups = []StartGroup{share, login}
 	convID := c.ID
+	markDisclosed958(h, c, share)
+	markDisclosed958(h, c, login)
 	_ = h.eng.st.save()
 	h.eng.mu.Unlock()
 
@@ -340,14 +356,9 @@ func TestDelivery958OrdinaryCompletionNotASummary(t *testing.T) {
 	// The ordinary completion reaction is a separate mechanism with its own
 	// marker (bound to the root's card conversation); it emits no card and
 	// never reads as a summary. The delivery summary already took its own
-	// key, so the completion path cannot collapse into it.
-	h.eng.mu.Lock()
-	h.eng.st.st.Convs[convID].associateIssue("801", "https://issue/801", time.Unix(1700000700, 0).UTC())
-	h.eng.mu.Unlock()
-	// The ordinary completion reaction uses the issue's own card
-	// conversation and its own durable marker; it emits no card and is
-	// never the delivery summary. A conversation bound to the issue is the
-	// one markDone resolves through cardConvLocked.
+	// key, so the completion path cannot collapse into it. The issue is
+	// associated only on its own bound card conversation, so the exact
+	// conversation markDone resolves through cardConvLocked is deterministic.
 	h.eng.mu.Lock()
 	bound := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat958g", "om_root958g", "ou_a"), h.cfg.Project, "chat958g")
 	bound.ID = "c-bound-801"

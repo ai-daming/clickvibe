@@ -10,6 +10,7 @@ import ChatHeader from './ChatHeader'
 import ChatTimeline, { type BodyTabHint } from './ChatTimeline'
 import { canResumeItem, currentQuestionText, issueNotice, itemWaitId, scopedChatItem, type DetailReadTracker } from './chatIssueState'
 import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionStore'
+import SafeMarkdown from './SafeMarkdown'
 import { useBodyDecision } from './useBodyDecision'
 import { draftKey, pendingDraft, pendingTalk, useIntakeOperation } from './intakeOperation'
 import { ActiveScopeCard, StartGroupCard } from './ScopeCards957'
@@ -503,7 +504,13 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
               <section key={summary.group_id}
                 className="space-y-1 rounded-xl bg-surfaceRaised px-3 py-2 text-sm ring-1 ring-line"
                 data-testid="delivery-summary" data-group-id={summary.group_id} data-version={summary.version}>
-                <p className="whitespace-pre-wrap break-words">{summary.text}</p>
+                {/* #958: the server-rendered summary text verbatim, through
+                    the same markdown renderer as every message (SafeMarkdown,
+                    no raw HTML) so the evidence anchors are ordinary
+                    clickable links; the client never recomputes facts. The
+                    text updates through the conversation refresh that
+                    already feeds conv.delivery_summaries (ConvView). */}
+                <SafeMarkdown text={summary.text} />
               </section>
             ))}
           </div>

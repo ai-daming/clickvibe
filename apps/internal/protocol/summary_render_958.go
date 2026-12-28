@@ -98,7 +98,25 @@ func RenderDeliverySummary(s DeliverySummary, ev []DeliveryItemEvidence) string 
 
 	done := false
 	var doneLines, openLines, howLines, testLines, confLines, modelLines, unknownLines, anchorLines []string
+	// Undisclosed items (#999) never name themselves: they aggregate into
+	// non-identifying count lines per delivery bucket, in the same order
+	// as the identifying sections below.
+	uDone, uWithdrawn, uCancelled, uOpen := 0, 0, 0, 0
 	for _, it := range s.Items {
+		if it.Undisclosed {
+			switch {
+			case it.Withdrawn:
+				uWithdrawn++
+			case it.Status == "cancelled":
+				uCancelled++
+			case it.Terminal && it.Merged:
+				uDone++
+				done = true
+			default:
+				uOpen++
+			}
+			continue
+		}
 		name := it.Title
 		if name == "" {
 			name = it.LocalID
@@ -169,7 +187,18 @@ func RenderDeliverySummary(s DeliverySummary, ev []DeliveryItemEvidence) string 
 			openLines = append(openLines, "- "+ref+"：已到确认终点，但改动未确认合并（"+final+"）")
 		}
 	}
-
+	if uDone > 0 {
+		doneLines = append(doneLines, "- "+strconv.Itoa(uDone)+" 项未在本会话披露的工单：已确认交付，详情见其工单会话")
+	}
+	if uWithdrawn > 0 {
+		openLines = append(openLines, "- "+strconv.Itoa(uWithdrawn)+" 项未在本会话披露的项：已撤回，不计入本次交付")
+	}
+	if uCancelled > 0 {
+		openLines = append(openLines, "- "+strconv.Itoa(uCancelled)+" 项未在本会话披露的工单：已取消，不计入本次交付")
+	}
+	if uOpen > 0 {
+		openLines = append(openLines, "- "+strconv.Itoa(uOpen)+" 项未在本会话披露的工单：未到确认终点，未计入本次交付")
+	}
 	if done {
 		w("已做：")
 		for _, l := range doneLines {
@@ -262,14 +291,18 @@ func (s DeliverySummary) settledAllMerged(byIssue map[string]DeliveryItemEvidenc
 // renderAnchors renders one item's checkable references on one bounded
 // line: the issue record and the delivered PR with its exact Head/Base —
 // the version anchor a later follow-up checks the current PR and evidence
-// against (a moved current PR never rewrites the delivered round).
+// against (a moved current PR never rewrites the delivered round). The
+// anchors are markdown links: both consumers render them as ordinary
+// clickable links (the Feishu card body is a markdown element; the Web
+// dialog renders the text through the same markdown renderer as every
+// message).
 func renderAnchors(ref string, e DeliveryItemEvidence) string {
 	parts := []string{"- " + ref}
 	if e.IssueURL != "" {
-		parts = append(parts, "工单记录 "+e.IssueURL)
+		parts = append(parts, "[工单记录]("+e.IssueURL+")")
 	}
 	if e.PRURL != "" {
-		pr := "PR " + e.PRURL
+		pr := "[PR](" + e.PRURL + ")"
 		if e.PRHead != "" {
 			pr += "（head " + clipRender(e.PRHead) + " / base " + clipRender(e.PRBase) + "）"
 		}

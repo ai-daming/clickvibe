@@ -29,8 +29,50 @@ package connector
 //     in this wave.
 
 import (
+	"sync"
+	"time"
+
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
+
+// deliverySettle is the durable settlement fact of one start group's
+// delivery summary (#958). Settled records that every non-withdrawn item
+// holds a confirmed terminal 工单 fact; Facts keeps, per actual issue, the
+// last confirmed authoritative desk item read — written only from a
+// confirmed desk.Item read (never from a progress tick, which Web
+// conversations never produce and which depends on channel send success).
+type deliverySettle struct {
+	Settled bool      `json:"settled"`
+	At      time.Time `json:"at,omitempty"`
+	// Version binds the settle to the exact summary version
+	// (DeliverySummary.Version) it settled — the stable evidence anchor a
+	// later audit, follow-up or channel consumer verifies against.
+	Version string                       `json:"version,omitempty"`
+	Facts   map[string]deliveryIssueFact `json:"facts,omitempty"`
+}
+
+// deliveryIssueFact is one issue's last confirmed authoritative 工单 fact
+// as the settlement read it. Status is the desk item status vocabulary
+// (running/approval/paused/cancelled/closed/…); Merged and NoChanges
+// repeat the verified close variants so a summary can name 已完成 vs
+// 无需改动 without re-reading. An absent entry means the status was never
+// confirmed — it is never guessed.
+type deliveryIssueFact struct {
+	Status    string    `json:"status,omitempty"`
+	Merged    bool      `json:"merged,omitempty"`
+	NoChanges bool      `json:"no_changes,omitempty"`
+	At        time.Time `json:"at,omitempty"`
+	// Head, PRBase and PRURL repeat the candidate anchor of the confirmed
+	// read (merged PR head/base/URL when the item delivered changes).
+	Head   string `json:"head,omitempty"`
+	PRBase string `json:"pr_base,omitempty"`
+	PRURL  string `json:"pr_url,omitempty"`
+	// Evidence is the checkable evidence payload the settlement read and
+	// persisted in the same transaction as the settle fact (#958): exact
+	// issue binding, candidate anchors, evidence-owned Tests/Models/Gaps.
+	// nil means no confirmed evidence — an explicit gap, never a guess.
+	Evidence *protocol.DeliveryItemEvidence `json:"evidence,omitempty"`
+}
 
 // fsDeliverySendKey derives the per-group stable send key for the one
 // delivery summary of a start group (#958): one distinct provider message
@@ -45,16 +87,22 @@ func fsDeliverySendKey(root, group string) string {
 // deliveryGroupSettledLocked reports that this start group's delivery has
 // ended: the group's own receipt is complete (RoundDone — the submission
 // finished) AND every non-withdrawn item holds a confirmed terminal
-// runtime fact (the last confirmed progress tick of its actual issue is
-// Terminal). Withdrawn items never block the settle and never count as
-// delivered. A partial scope, an item still running, an item awaiting a
-// decision, or a group that failed during submission all keep the group
-// unsettled — no summary fires until every remaining item's real end is
-// confirmed. Caller holds eng.mu.
+// authoritative 工单 fact (desk item closed — with or without changes — or
+// cancelled). The source is the confirmed desk.Item fact in
+// DeliverySettles, never the progress tick: Web conversations feed no
+// ticks and a tick's confirmation depends on channel send success. A
+// paused item — even one with a merged PR — and an item still executing
+// keep the group unsettled: a held delivery awaits its human decision.
+// Withdrawn items never block the settle and never count as delivered. A
+// partial scope, an item whose create result is unknown, or a group that
+// failed during submission all keep the group unsettled — no summary
+// fires until every remaining item's real end is confirmed. Caller holds
+// eng.mu.
 func deliveryGroupSettledLocked(c *conversation, g StartGroup) bool {
 	if g.Phase != RoundDone {
 		return false
 	}
+	rec := c.DeliverySettles[g.ID]
 	for _, it := range g.Items {
 		if it.Withdrawn {
 			continue
@@ -62,12 +110,24 @@ func deliveryGroupSettledLocked(c *conversation, g StartGroup) bool {
 		if it.IssueID == "" {
 			return false
 		}
-		f, ok := c.ProgFacts[it.IssueID]
-		if !ok || !f.Terminal {
+		f, ok := rec.Facts[it.IssueID]
+		if !ok || !deliveryFactTerminal(f) {
 			return false
 		}
 	}
 	return true
+}
+
+// deliveryFactTerminal reports the confirmed 工单 fact's end: closed
+// (merged or no-changes) and cancelled are real ends; paused — even one
+// with a merged PR, still awaiting its next-step decision — and every
+// still-executing status are not.
+func deliveryFactTerminal(f deliveryIssueFact) bool {
+	switch f.Status {
+	case "closed", "cancelled":
+		return true
+	}
+	return false
 }
 
 // deliveryDigestLocked assembles the group's versioned summary DTO purely
@@ -77,12 +137,17 @@ func deliveryGroupSettledLocked(c *conversation, g StartGroup) bool {
 // item without a confirmed tick keeps Stage empty and Terminal false, and
 // a missing fact stays explicit. Caller holds eng.mu.
 func deliveryDigestLocked(c *conversation, g StartGroup) protocol.DeliverySummary {
+	rec := c.DeliverySettles[g.ID]
 	s := protocol.DeliverySummary{
 		GroupID:  g.ID,
 		Round:    g.Round,
 		Revision: g.Revision,
 		At:       g.UpdatedAt,
-		Settled:  deliveryGroupSettledLocked(c, g),
+		// Settled is the durable settle flag — the authority the settlement
+		// persists transactionally with the facts. The predicate alone would
+		// lie after a rolled-back save: only the persisted flag reports the
+		// group as settled.
+		Settled: c.DeliverySettles[g.ID].Settled,
 	}
 	for _, it := range g.Items {
 		f := protocol.DeliveryItemFact{
@@ -94,11 +159,21 @@ func deliveryDigestLocked(c *conversation, g StartGroup) protocol.DeliverySummar
 			Withdrawn: it.Withdrawn,
 		}
 		if !it.Withdrawn && it.IssueID != "" {
-			if p, ok := c.ProgFacts[it.IssueID]; ok {
-				f.Stage, f.Terminal = p.Stage, p.Terminal
+			if pf, ok := rec.Facts[it.IssueID]; ok {
+				f.Stage, f.Terminal = pf.Status, deliveryFactTerminal(pf)
+				// The three final facts are the authoritative judgement basis:
+				// readers never infer "已完成" from Terminal alone.
+				f.Status, f.Merged, f.NoChanges = pf.Status, pf.Merged, pf.NoChanges
 			}
 		}
 		s.Items = append(s.Items, f)
+		// Bounded, redacted gaps keep every unconfirmed fact explicit; a
+		// confirmed result is never upgraded or downgraded by them.
+		if !it.Withdrawn && it.IssueID == "" {
+			s.Gaps = append(s.Gaps, "第"+it.LocalID+"项建单结果未确认")
+		} else if !it.Withdrawn && it.IssueID != "" && !f.Terminal && f.Stage == "" {
+			s.Gaps = append(s.Gaps, "第"+it.LocalID+"项工单状态未确认")
+		}
 	}
 	return s
 }
@@ -125,6 +200,40 @@ func (e *Engine) DeliveryDigest(convID, groupID string) (protocol.DeliverySummar
 	return protocol.DeliverySummary{}, false
 }
 
+// DeliveryEvidence is the structured read entry for a settled group's
+// durably persisted evidence (#958): the bound summary version plus one
+// payload per non-withdrawn item that holds confirmed evidence. It is a
+// pure projection of the settlement snapshot — no channel message, no
+// model call, no inference; an item without persisted evidence is simply
+// absent. A follow-up question, the Intake narration or an audit reads
+// this; the authorized-conversation boundary of the reading channel
+// governs disclosure (#999).
+func (e *Engine) DeliveryEvidence(convID, groupID string) (string, []protocol.DeliveryItemEvidence, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	c := e.st.st.Convs[convID]
+	if c == nil {
+		return "", nil, false
+	}
+	for _, g := range c.StartGroups {
+		if g.ID != groupID {
+			continue
+		}
+		rec := c.DeliverySettles[g.ID]
+		var out []protocol.DeliveryItemEvidence
+		for _, it := range g.Items {
+			if it.Withdrawn || it.IssueID == "" {
+				continue
+			}
+			if ev := rec.Facts[it.IssueID].Evidence; ev != nil {
+				out = append(out, *ev)
+			}
+		}
+		return rec.Version, out, true
+	}
+	return "", nil, false
+}
+
 // deliveryNotifier is the channel consumption boundary for the one
 // per-start delivery summary (#958). Implementations deliver in the
 // original conversation of the group's own start, keyed by
@@ -147,4 +256,43 @@ type deliveryNotifier interface {
 	// records one bounded redacted attempt, and is retried by the same
 	// recovery path as every other card — never by a second key.
 	NotifyDeliverySummary(convID, root, groupID string)
+}
+
+// deliveryMu guards the engine's registered delivery notifiers; it is
+// distinct from the engine state lock because dispatch happens strictly
+// outside e.mu (network sends never hold the state lock).
+type deliveryNotifiers struct {
+	mu   sync.Mutex
+	regs []deliveryNotifier
+}
+
+// AddDeliveryNotifier registers one channel consumer for settled delivery
+// summaries (#958). The engine never delivers by itself: after a group's
+// settlement is persisted (and at startup recovery) every registered
+// notifier is invoked once per settled group with the stable identities;
+// the consumer's own persisted slot and DeliverySummary.Version gating
+// deduplicate. A send failure never rolls back the settlement — the
+// recovery path re-invokes the same notifier with the same version.
+func (e *Engine) AddDeliveryNotifier(n deliveryNotifier) {
+	e.delivery.mu.Lock()
+	defer e.delivery.mu.Unlock()
+	e.delivery.regs = append(e.delivery.regs, n)
+}
+
+// dispatchDeliverySummaries hands the named settled groups of one
+// conversation to every registered notifier, outside the engine lock. A
+// missing or failed consumer never affects the already-persisted facts;
+// the recovery entry re-dispatches with the same version.
+func (e *Engine) dispatchDeliverySummaries(convID, root string, groups []string) {
+	if len(groups) == 0 {
+		return
+	}
+	e.delivery.mu.Lock()
+	regs := append([]deliveryNotifier(nil), e.delivery.regs...)
+	e.delivery.mu.Unlock()
+	for _, n := range regs {
+		for _, g := range groups {
+			n.NotifyDeliverySummary(convID, root, g)
+		}
+	}
 }

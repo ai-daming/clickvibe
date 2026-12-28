@@ -20,7 +20,30 @@ package connector
 import (
 	"context"
 	"strings"
+	"sync"
+
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
+
+// lockDeliverySend serializes delivery-summary sends per stable key: two
+// concurrent dispatches of the same settled group take turns locally, so
+// the provider uuid dedup is a fallback (restart-time unknown outcomes)
+// and never the only thing standing between a group and a second POST.
+// The returned func releases the key's lock.
+func (h *feishuHub) lockDeliverySend(key string) func() {
+	h.deliverySerialMu.Lock()
+	if h.deliverySerials == nil {
+		h.deliverySerials = map[string]*sync.Mutex{}
+	}
+	m := h.deliverySerials[key]
+	if m == nil {
+		m = &sync.Mutex{}
+		h.deliverySerials[key] = m
+	}
+	h.deliverySerialMu.Unlock()
+	m.Lock()
+	return m.Unlock
+}
 
 // deliveryCardSentinel reserves a delivery summary slot before any network.
 const deliveryCardSentinel = fsScopeGroupSentinel
@@ -93,20 +116,59 @@ func (h *feishuHub) NotifyDeliverySummary(convID, root, groupID string) {
 	if h == nil || h.eng == nil || convID == "" || groupID == "" {
 		return
 	}
-	summary, text, ok := h.eng.deliverySummaryText(convID, groupID)
+	// Destination validation BEFORE any render or network step: only a
+	// Feishu conversation this hub's own bot owns, in this hub's project,
+	// may receive the summary, and the exact destination is the
+	// conversation's own durable original topic root — never a caller's
+	// root argument. A foreign bot, a foreign project or a web conversation
+	// is simply not this hub's delivery destination.
+	h.eng.mu.Lock()
+	c := h.eng.st.st.Convs[convID]
+	if c == nil || c.Kind != "feishu" || !h.eng.fsBotMatch(c) || c.Project != h.cfg.Project {
+		h.eng.mu.Unlock()
+		return
+	}
+	if strings.TrimSpace(c.Root) == "" {
+		h.eng.mu.Unlock()
+		// No reachable original topic: nothing is sent and nothing is
+		// reserved; a later dispatch after the topic anchor persisted
+		// rebuilds under the same stable key.
+		h.logf("intake: feishu 交付总结缺少可送达的原话题根，暂不发送：group=%s", clipRunes(groupID, 40))
+		return
+	}
+	root = c.Root
+	isGroup := strings.HasPrefix(c.User, fsIDPre+fsChatGrp+":")
+	h.eng.mu.Unlock()
+
+	// Local send serialization per stable key: a concurrent dispatch of
+	// the same settled group waits here; when it proceeds, the version
+	// gate below re-reads the (by then possibly confirmed) slot and
+	// performs no write. The provider uuid dedup remains the fallback for
+	// the restart-time unknown-outcome path.
+	unlock := h.lockDeliverySend(fsDeliverySendKey(root, groupID))
+	defer unlock()
+
+	var summary protocol.DeliverySummary
+	var text string
+	var ok bool
+	if isGroup {
+		// Shared topic: the #999 disclosure boundary renders only the
+		// items whose issue identity the Connector confirmed disclosed to
+		// this exact topic; everything else stays a non-identifying line.
+		summary, text, ok = h.eng.deliveryGroupText(convID, groupID)
+	} else {
+		// P2P/Web-owned original topic: the single owner's private summary.
+		summary, text, ok = h.eng.deliverySummaryText(convID, groupID)
+	}
 	if !ok {
 		return
 	}
 	version := summary.Version()
-
 	h.eng.mu.Lock()
-	c := h.eng.st.st.Convs[convID]
+	c = h.eng.st.st.Convs[convID]
 	if c == nil {
 		h.eng.mu.Unlock()
 		return
-	}
-	if strings.TrimSpace(root) == "" {
-		root = c.Root
 	}
 	slot := c.deliveryCardFor(groupID)
 	// Already confirmed for this exact facts version: no write at all.
@@ -140,10 +202,9 @@ func (h *feishuHub) NotifyDeliverySummary(convID, root, groupID string) {
 	h.eng.mu.Unlock()
 
 	if !validFsID(root) {
-		// No reachable original topic: keep the reserved slot (facts are
-		// settled and preserved) and leave one bounded log line; a later
-		// dispatch with a valid root rebuilds under the same key.
-		h.logf("intake: feishu 交付总结缺少可送达的原话题根，暂不发送：group=%s", clipRunes(groupID, 40))
+		// The slot stays reserved (facts are settled and preserved); a
+		// later dispatch with a valid root rebuilds under the same key.
+		h.logf("intake: feishu 交付总结原话题根不可达，暂不发送：group=%s", clipRunes(groupID, 40))
 		return
 	}
 
@@ -186,9 +247,10 @@ func (h *feishuHub) NotifyDeliverySummary(convID, root, groupID string) {
 		}
 	}
 	h.eng.mu.Unlock()
-	// Record the delivered card as a card ref (no issue attribution): the
-	// summary names the actual issues but the shared-topic disclosure facts
-	// stay governed by the existing #999 rules — this ref only makes the
-	// message quotable in the same topic like every other card.
+	// Record the delivered card as a card ref (no issue attribution, not a
+	// disclosure fact): the send itself was already gated on the #999
+	// disclosure boundary, so this ref only makes the delivered summary
+	// quotable in the same topic like every other card — it is bookkeeping,
+	// never a protection for the outbound message.
 	h.recordCardFSRef(convID, h.cfg.Project, "", id, "delivery", false)
 }

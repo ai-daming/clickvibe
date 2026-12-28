@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, render, screen, within } from '@testing-library/react'
 import ChatPane from './components/ChatPane'
 import { resetPendingWritesForTest } from './components/intakeOperation'
 import { makeConv } from './test/helpers'
@@ -31,8 +31,8 @@ function renderChat(conv = makeConv()) {
 }
 
 describe('ChatPane: per-start delivery summary (#958)', () => {
-  it('renders the server-rendered summary text verbatim, one card per settled start group', () => {
-    const text = '# 交付总结（修订 2）\n已做：\n- 分享（工单 42）：已完成（PR 已合并）\n部署：PR 已合并，线上部署状态未知（合并不代表已上线）。'
+  it('renders the server-rendered summary text verbatim, one card per settled start group, with clickable evidence links', () => {
+    const text = '# 交付总结（修订 2）\n已做：\n- 分享（工单 42）：已完成（PR 已合并）\n\n依据：\n- 分享（工单 42） · [工单记录](https://example/42) · [PR](https://example/pr-42)\n部署：PR 已合并，线上部署状态未知（合并不代表已上线）。'
     renderChat(makeConv({
       delivery_summaries: [{ group_id: 'sg-share', version: 'sg-share/261229000000', text }],
     }))
@@ -44,6 +44,10 @@ describe('ChatPane: per-start delivery summary (#958)', () => {
     expect(cards[0]).toHaveAttribute('data-version', 'sg-share/261229000000')
     // Verbatim text: the merged-never-deployed wording is not rewritten by the client.
     expect(cards[0]).toHaveTextContent('线上部署状态未知（合并不代表已上线）')
+    // The evidence anchors are ordinary clickable links (same markdown
+    // renderer as every message), not a dead <p> blob.
+    const links = within(cards[0]).getAllByRole('link')
+    expect(links.map((a) => a.getAttribute('href'))).toEqual(['https://example/42', 'https://example/pr-42'])
   })
 
   it('shows the interleaved starts as separate summaries and none for an unsettled start', () => {

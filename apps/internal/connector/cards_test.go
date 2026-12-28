@@ -37,6 +37,12 @@ type cardFake struct {
 	replyRoots   chan string
 	cards        chan cardPost
 	replies      chan string
+	// reacts records completion reactions as "<messageID>\x00<emoji>":
+	// the Reactions API is a distinct endpoint the messages prefix pattern
+	// would otherwise swallow as an empty notice, so the fixture must
+	// register it explicitly to let tests tell a DONE reaction from a
+	// delivered card.
+	reacts chan string
 	// patchGate, when set, holds every PATCH response open until the gate is
 	// closed (the handler also bails out if the request context dies), so a
 	// test can deliver traffic while a patch is provably still in flight.
@@ -44,7 +50,7 @@ type cardFake struct {
 }
 
 func newCardFake() *cardFake {
-	return &cardFake{patches: make(chan cardPost, 16), replyRoots: make(chan string, 16), cards: make(chan cardPost, 16), replies: make(chan string, 16)}
+	return &cardFake{patches: make(chan cardPost, 16), replyRoots: make(chan string, 16), cards: make(chan cardPost, 16), replies: make(chan string, 16), reacts: make(chan string, 16)}
 }
 
 func (f *cardFake) server(t *testing.T) *httptest.Server {
@@ -94,6 +100,20 @@ func (f *cardFake) server(t *testing.T) *httptest.Server {
 			f.replies <- obj.Text
 		}
 		fmt.Fprintf(w, `{"code":0,"data":{"message_id":%q}}`, msgID)
+	})
+	mux.HandleFunc("POST /open-apis/im/v1/messages/{id}/reactions", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ReactionType struct {
+				EmojiType string `json:"emoji_type"`
+			} `json:"reaction_type"`
+		}
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 8<<10))
+		if err := json.Unmarshal(raw, &req); err != nil || req.ReactionType.EmojiType == "" {
+			t.Errorf("bad reaction envelope: %v", err)
+		}
+		f.reacts <- r.PathValue("id") + "\x00" + req.ReactionType.EmojiType
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"code":0,"data":{"reaction_id":"re_1"}}`)
 	})
 	mux.HandleFunc("PATCH /open-apis/im/v1/messages/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {

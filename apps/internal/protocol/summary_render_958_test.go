@@ -259,3 +259,45 @@ func TestRenderDeliverySummaryDescription958(t *testing.T) {
 		t.Fatalf("cancelled item rendered a description: %s", RenderDeliverySummary(cancelled, ev2))
 	}
 }
+
+// Undisclosed items (#958/#999) never name themselves: a shared-destination
+// summary renders them as non-identifying aggregate lines only — no title,
+// local id, issue number or anchor — while disclosed items keep their full
+// facts, and the anchors of delivered evidence render as markdown links so
+// both consumers show clickable references.
+func TestRenderDeliverySummaryUndisclosedAndAnchors958(t *testing.T) {
+	t.Parallel()
+	s := DeliverySummary{GroupID: "g", Settled: true, Items: []DeliveryItemFact{
+		{LocalID: "pub", Title: "公开项", IssueID: "31", State: DeskItemReleased,
+			Terminal: true, Status: "closed", Merged: true},
+		{LocalID: "priv", Title: "私有项", IssueID: "32", State: DeskItemReleased,
+			Terminal: true, Status: "closed", Merged: true, Undisclosed: true},
+		{LocalID: "wd", Title: "私有撤回", IssueID: "", State: DeskItemReleased,
+			Withdrawn: true, Undisclosed: true},
+	}}
+	out := RenderDeliverySummary(s, []DeliveryItemEvidence{
+		{IssueID: "31", IssueURL: "https://example/31", PRURL: "https://example/pr-31",
+			PRHead: "h31", PRBase: "b31", Merged: true},
+	})
+	if !strings.Contains(out, "公开项（工单 31）：已完成（PR 已合并）") {
+		t.Fatalf("disclosed item must keep its identity: %s", out)
+	}
+	for _, leak := range []string{"32", "私有项", "priv", "私有撤回", "wd"} {
+		if strings.Contains(out, leak) {
+			t.Fatalf("undisclosed item leaked %q: %s", leak, out)
+		}
+	}
+	if !strings.Contains(out, "1 项未在本会话披露的工单：已确认交付") ||
+		!strings.Contains(out, "1 项未在本会话披露的项：已撤回") {
+		t.Fatalf("aggregate undisclosed lines missing: %s", out)
+	}
+	// The undisclosed item blocks the all-merged deployment claim: without
+	// its evidence the conservative wording stays.
+	if !strings.Contains(out, "PR 未合并或合并状态未确认") {
+		t.Fatalf("undisclosed item must not pass as deployed: %s", out)
+	}
+	// The disclosed item's evidence anchors render as markdown links.
+	if !strings.Contains(out, "[工单记录](https://example/31)") || !strings.Contains(out, "[PR](https://example/pr-31)") {
+		t.Fatalf("anchors must render as markdown links: %s", out)
+	}
+}

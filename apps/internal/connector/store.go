@@ -300,6 +300,14 @@ type conversation struct {
 	// from a confirmed render in markProgress; absent in older state files
 	// reads as none.
 	ProgFacts map[string]scopeProgFact `json:"prog_facts,omitempty"`
+	// DeliverySettles (#958) keeps, per start group, the settlement fact of
+	// the one delivery summary: whether the group has settled and, per
+	// actual issue, the last confirmed authoritative desk item fact
+	// (status/merged/no-changes) the settlement read. Written only from a
+	// confirmed desk.Item read — never from a progress tick — so the
+	// summary derives from the 工单 facts themselves (Web conversations
+	// feed no progress ticks). Absent in older state files reads as none.
+	DeliverySettles map[string]deliverySettle `json:"delivery_settles,omitempty"`
 	// StartCard (#957) is the newest confirmed「开始开发」card slot: the
 	// round token it was delivered for, its provider message id and the
 	// content digest it provably renders. reconcileScopeCards uses it to

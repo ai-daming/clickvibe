@@ -9,15 +9,15 @@ package connector
 // reuse the existing per-version slot discipline so a restart, a replayed
 // trigger or a lost receipt never produces a second summary.
 //
-// The Web side has no provider message: its "slot" is the rendered text
-// recorded once per facts version and surfaced in the conversation view's
-// delivery_summaries field. The Web client only displays the server's
-// already-rendered text — it never recomputes a count, a completion or a
-// deployment fact.
+// The Web side has no provider message and no shared-topic boundary: its
+// "slot" is the rendered text recorded once per facts version and surfaced
+// in the conversation view's delivery_summaries field. The Web client only
+// displays the server's already-rendered text through the same markdown
+// renderer as every other message (SafeMarkdown) — it never recomputes a
+// count, a completion or a deployment fact, and the evidence anchors render
+// as ordinary clickable links.
 
 import (
-	"context"
-
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -36,33 +36,18 @@ func RenderDelivery(s protocol.DeliverySummary, ev []protocol.DeliveryItemEviden
 	return protocol.RenderDeliverySummary(s, ev)
 }
 
-// renderEvidenceFor returns the shared renderer's evidence slice. Evidence
-// is only cited when its binding matches this exact summary: an absent or
-// foreign binding yields nil so the renderer states the gap instead of
-// citing a candidate that was never confirmed for this summary.
-func renderEvidenceFor(settledVersion string, ev []protocol.DeliveryItemEvidence) []protocol.DeliveryItemEvidence {
-	return evidenceForSummary958(settledVersion, ev)
-}
-
-// evidenceForSummary958 filters persisted settlement evidence to the items
-// bound to the exact summary version.
-//
-// TODO(#958 pending contract-958 integration): contract-958's settlement
-// (commit 0a5b3746) persists per-group evidence and exposes it through the
-// engine; until that lands in the shared baseline the engine cannot read
-// any persisted evidence, so this returns nil and the renderer honestly
-// states the missing anchors ("暂无已确认依据"). After cv_sync brings the
-// settlement in, this reads the persisted evidence bound to the group's
-// facts version — no other change.
-func (e *Engine) deliveryEvidenceFor958(convID, groupID string) (string, []protocol.DeliveryItemEvidence, bool) {
-	return "", nil, false
-}
-
-// evidenceForSummary958 is the version-binding filter over an evidence
-// slice; the shared renderer matches items by IssueID against s.Items, so
-// unbound evidence is never cited.
-func evidenceForSummary958(settledVersion string, ev []protocol.DeliveryItemEvidence) []protocol.DeliveryItemEvidence {
-	_ = settledVersion
+// deliveryEvidenceFor renders the settled group's persisted evidence bound
+// to this exact facts version. Evidence is only cited when its settlement
+// binding names the summary version at hand: an empty version (the group
+// exists but has not settled) or a foreign binding yields nil so the
+// renderer states the gap instead of citing a candidate that was never
+// confirmed for this summary. ok=false only for an unknown conversation or
+// group identity.
+func (e *Engine) deliveryEvidenceFor(convID, groupID, version string) []protocol.DeliveryItemEvidence {
+	bound, ev, ok := e.DeliveryEvidence(convID, groupID)
+	if !ok || bound == "" || bound != version {
+		return nil
+	}
 	return ev
 }
 
@@ -75,19 +60,59 @@ func (e *Engine) deliverySummaryText(convID, groupID string) (protocol.DeliveryS
 	if !ok || !s.Settled {
 		return s, "", false
 	}
-	version, ev, bound := e.deliveryEvidenceFor958(convID, groupID)
-	if bound && version != "" && version != s.Version() {
-		// Evidence persisted for a different facts version is not cited.
-		ev = nil
-	}
-	return s, RenderDelivery(s, renderEvidenceFor(version, ev)), true
+	return s, RenderDelivery(s, e.deliveryEvidenceFor(convID, groupID, s.Version())), true
 }
 
-// deliverySummaryTextWithContext is deliverySummaryText under a caller's
-// bounded context; rendering itself is pure and does no I/O, so the context
-// only documents the same bounded caller contract as every channel send.
-func (e *Engine) deliverySummaryTextWithContext(_ context.Context, convID, groupID string) (protocol.DeliverySummary, string, bool) {
-	return e.deliverySummaryText(convID, groupID)
+// deliveryGroupText is the shared-topic variant of deliverySummaryText
+// (#999): one settled group's summary rendered for a Feishu GROUP
+// destination. An item whose issue identity was never confirmed disclosed
+// to this exact topic (bot, project, chat, topic root — feishuShared-
+// IssueIDsLocked) renders as a non-identifying aggregate line only: the
+// private title, description, how-to, config, model or issue/PR anchor of
+// that item never enters the group card. Items whose issue number the
+// Connector itself showed to the topic keep their full facts. ok=false
+// under the same conditions as deliverySummaryText.
+func (e *Engine) deliveryGroupText(convID, groupID string) (protocol.DeliverySummary, string, bool) {
+	s, ok := e.DeliveryDigest(convID, groupID)
+	if !ok || !s.Settled {
+		return s, "", false
+	}
+	version := s.Version()
+	ev := e.deliveryEvidenceFor(convID, groupID, version)
+	e.mu.Lock()
+	c := e.st.st.Convs[convID]
+	disclosed := map[string]bool{}
+	if c != nil {
+		for _, id := range e.feishuSharedIssueIDsLocked(c.Bot, c.Project, c.Chat, c.Root) {
+			disclosed[id] = true
+		}
+	}
+	e.mu.Unlock()
+	var public []protocol.DeliveryItemEvidence
+	for _, item := range ev {
+		if disclosed[item.IssueID] {
+			public = append(public, item)
+		}
+	}
+	redacted := false
+	for i := range s.Items {
+		it := &s.Items[i]
+		if it.IssueID != "" && disclosed[it.IssueID] {
+			continue
+		}
+		// No confirmed disclosure of this item's issue to this topic: drop
+		// every identifying fact (title, local id, issue binding) and let
+		// the renderer state the item as an aggregate non-identifying line.
+		it.Title, it.LocalID, it.IssueID, it.Undisclosed = "", "", "", true
+		redacted = true
+	}
+	if !redacted {
+		return s, RenderDelivery(s, public), true
+	}
+	// One bounded diagnostic names the redaction explicitly; the facts the
+	// topic may see stay complete in Items.
+	s.Gaps = append(s.Gaps, "部分工单未在本会话披露，其标题与依据不入本群卡片")
+	return s, RenderDelivery(s, public), true
 }
 
 // webDeliveryNotifier adapts the Web requirement-dialog consumer to the
@@ -204,36 +229,11 @@ func (c *conversation) setDeliveryWebCardFor(groupID string, s scopeCardSlot) {
 }
 
 // registerWebDelivery wires the Web delivery-summary consumer onto the
-// engine once (at newEngine time): the settlement dispatcher calls it after
-// a group settles and on startup recovery, exactly like the Feishu hub.
-// Guarded by the engine lock: only one Web consumer is ever registered.
+// engine's notifier registry once (at newEngine time): the settlement
+// dispatcher calls it after a group settles and on startup recovery,
+// exactly like the Feishu hub. AddDeliveryNotifier is idempotent in
+// effect for this consumer — the Web slot's version/text gate makes a
+// duplicate registration harmless, so newEngine calls it exactly once.
 func (e *Engine) registerWebDelivery() {
-	e.mu.Lock()
-	already := e.webDeliveryRegistered
-	e.webDeliveryRegistered = true
-	e.mu.Unlock()
-	if already {
-		return
-	}
-	e.addDeliverySink958(&webDeliveryNotifier{eng: e})
-}
-
-// deliverySink holds the channel consumers registered so far.
-//
-// TODO(#958 pending contract-958 integration): contract-958's engine
-// provides the authoritative deliveryNotifier registry and dispatcher
-// (Engine.AddDeliveryNotifier + settlement dispatch + startup recovery);
-// this local sink only keeps the channel adapters compilable against the
-// integrated baseline until that lands. After cv_sync, register through
-// Engine.AddDeliveryNotifier and remove this sink.
-type deliverySink struct {
-	notifiers []deliveryNotifier
-}
-
-// addDeliverySink958 registers one channel consumer of the settled-group
-// summaries (the Feishu hub and the Web adapter register at construction).
-func (e *Engine) addDeliverySink958(n deliveryNotifier) {
-	e.mu.Lock()
-	e.deliverySinks958.notifiers = append(e.deliverySinks958.notifiers, n)
-	e.mu.Unlock()
+	e.AddDeliveryNotifier(&webDeliveryNotifier{eng: e})
 }
