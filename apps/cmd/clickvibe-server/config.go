@@ -16,6 +16,9 @@ import (
 // gh selects the repository by name. Git pushes to origin. Reject an
 // accidental split between the two, including additional push URLs.
 func validateProject(ctx context.Context, pr p.Project) error {
+	if err := pr.ValidateCheckEvidence(); err != nil {
+		return err
+	}
 	ctx, stop := context.WithTimeout(ctx, 10*time.Second)
 	defer stop()
 	git := func(args ...string) (string, error) {

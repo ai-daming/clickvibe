@@ -12,7 +12,11 @@ package team
 // bounded per-team storage and the snapshot API that hands the recent
 // facts to the reviewer.
 
-import "runtime"
+import (
+	"runtime"
+
+	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
 
 // execObservationVersion is the observation schema version.
 const execObservationVersion = 1
@@ -51,6 +55,10 @@ type ExecObservation struct {
 	StartedAt  string   `json:"started_at,omitempty"` // RFC3339Nano, UTC, observed by the producer
 	EndedAt    string   `json:"ended_at,omitempty"`   // RFC3339Nano, UTC, observed by the producer
 	Gaps       []string `json:"gaps,omitempty"`       // named capture gaps carried by the finalized report
+
+	CheckIndex   int                         `json:"check_index,omitempty"`
+	Baseline     string                      `json:"baseline,omitempty"`
+	TestEvidence *protocol.CheckTestEvidence `json:"test_evidence,omitempty"`
 }
 
 // localLaunchPlatform returns the platform of the process that actually
@@ -68,23 +76,26 @@ func localLaunchPlatform() (string, string) { return runtime.GOOS, runtime.GOARC
 // the named capture gaps. Nothing is re-derived, guessed or filled in.
 func observationFromReport(r *checkReport) ExecObservation {
 	return ExecObservation{
-		Entry:      r.Phase,
-		Session:    r.Session,
-		Seq:        r.Seq,
-		Member:     r.Member,
-		Role:       r.Role,
-		Delegation: r.Delegation,
-		HostOS:     r.HostOS,
-		HostArch:   r.HostArch,
-		Command:    r.Command,
-		Commit:     r.Commit,
-		Dirty:      r.Dirty,
-		Started:    r.Started,
-		Outcome:    r.Outcome,
-		Cause:      r.Cause,
-		StartedAt:  r.StartedAt,
-		EndedAt:    r.EndedAt,
-		Gaps:       r.Gaps,
+		Entry:        r.Phase,
+		Session:      r.Session,
+		Seq:          r.Seq,
+		Member:       r.Member,
+		Role:         r.Role,
+		Delegation:   r.Delegation,
+		HostOS:       r.HostOS,
+		HostArch:     r.HostArch,
+		Command:      r.Command,
+		Commit:       r.Commit,
+		Dirty:        r.Dirty,
+		Started:      r.Started,
+		Outcome:      r.Outcome,
+		Cause:        r.Cause,
+		StartedAt:    r.StartedAt,
+		EndedAt:      r.EndedAt,
+		Gaps:         r.Gaps,
+		CheckIndex:   r.CheckIndex,
+		Baseline:     r.Baseline,
+		TestEvidence: r.TestEvidence,
 	}
 }
 

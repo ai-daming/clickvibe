@@ -81,6 +81,7 @@ Plain free text in `## Verification` is guidance written for the independent Rev
 What machines check are project configuration and delivery records, not body declarations:
 
 - **Project checks**. The check commands configured in project settings run on each candidate's isolated checkout; tasks delivered with configured checks must carry actual check evidence, and its absence is rejected by the Server.
+- **Optional project test evidence**. A project can attach a before-run test plan, actual test results, or both to any configured command. The Runner binds them to the actual baseline, isolated candidate and current check, and reports the verified scope and named gaps alongside the observed command exit. See the [project check evidence guide](project-check-evidence.md).
 - **Hosted checks**. For every GitHub project, check all reported jobs and commit statuses on the current candidate before requesting approval and before merging. Wait for pending checks and return explicit failures for repair. An empty first snapshot requires a short wait and another read. GitHub branch protection still applies.
 - **Implementation spec**. In projects with `require_spec` enabled, delivery must carry the Lead's implementation spec, and its absence is rejected.
 

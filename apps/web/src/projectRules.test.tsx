@@ -406,3 +406,16 @@ describe('ops runtime rules, failure paths and project switching', () => {
     expect(screen.queryByText('暂无待合并工单')).toBeNull()
   })
 })
+
+describe('Project check evidence settings', () => {
+  it('links to the setup guide without running anything', () => {
+    const fetchSpy = vi.fn()
+    vi.stubGlobal('fetch', fetchSpy)
+    render(<ProjectRules project={project()} />)
+    expect(screen.getByRole('link', { name: '测试证据接入指南' })).toHaveAttribute(
+      'href',
+      'https://github.com/ai-daming/clickvibe/blob/dev/docs/project-check-evidence.md',
+    )
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+})
