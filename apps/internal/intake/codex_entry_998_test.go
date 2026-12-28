@@ -610,6 +610,43 @@ echo '{"type":"turn.completed"}'
 
 // Direct model-run diagnostics for Codex failures stay bounded, redacted and
 // truthful for malformed output, error events, and stderr with empty stdout.
+// A real Codex warning item (e.g. missing model metadata) before a
+// successful turn.completed is a recoverable diagnostic: the round succeeds
+// with plain assistant text, the raw warning event stays in call evidence,
+// and the first-round thread id is recorded.
+func TestCodexEntry998RecoveredWarningItemSucceeds(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("scripted CLI fake requires a POSIX shell")
+	}
+	script := issueTestWriteScript(t, "codex", codexEntryFakeBody)
+	f := newCodexEntryFixture(t, []string{script, "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"})
+	rawOut := `{"type":"thread.started","thread_id":"T-WARN-1"}` + "\n" +
+		`{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for probe not found. Defaulting to fallback metadata.","severity":"warning"}}` + "\n" +
+		`{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"恢复后的助手文本"}}` + "\n" +
+		`{"type":"turn.completed","usage":{"input_tokens":20,"output_tokens":4}}` + "\n"
+	out := filepath.Join(t.TempDir(), "warning-turn")
+	if err := os.WriteFile(out, []byte(rawOut), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FAKE_THREAD", "T-WARN-1")
+	t.Setenv("FAKE_OUT_FILE", out)
+	code, resp := f.post(t, 1, "m-1", "告警后继续的输入")
+	if code != 200 || resp.Question != "恢复后的助手文本" {
+		t.Fatalf("recovered warning round: status=%d reply=%q", code, resp.Question)
+	}
+	if strings.Contains(resp.Question, "Model metadata") || strings.Contains(resp.Question, "warning") {
+		t.Fatalf("warning diagnostic leaked into user reply: %q", resp.Question)
+	}
+	calls := f.callRecords(t)
+	if len(calls) != 1 || calls[0].Outcome != "ok" || calls[0].Output != rawOut {
+		t.Fatalf("raw warning output not preserved exactly in call evidence: %+v", calls)
+	}
+	meta := f.meta(t)
+	if meta.SessionID != "T-WARN-1" || meta.LastSeenSeq != 1 {
+		t.Fatalf("recovered warning round meta = %+v", meta)
+	}
+}
+
 // A timeout or capture failure must not publish a new active identity from
 // a partially observed thread.started event; the raw stream still remains in
 // call evidence.

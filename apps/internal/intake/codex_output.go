@@ -76,6 +76,7 @@ func parseCodexOutput(raw string) codexParsedOutput {
 	var texts []string
 	foundEvent := false
 	terminal := false
+	pendingDiagnostic := ""
 	lineNo := 0
 	for _, line := range strings.Split(raw, "\n") {
 		lineNo++
@@ -140,15 +141,24 @@ func parseCodexOutput(raw string) codexParsedOutput {
 					texts = append(texts, text)
 				}
 			case "error":
+				// Codex emits recoverable warning/error items (for example a
+				// model-metadata warning) before continuing the turn. Keep the
+				// diagnostic for a failed/truncated stream, but let a later
+				// successful turn.completed settle the round; the raw event
+				// stays in call evidence.
 				msg := codexErrorItemMessage(item)
 				if msg == "" {
 					msg = "Codex 返回错误事件"
 				}
-				out.Failure = msg
-				return out
+				if pendingDiagnostic == "" {
+					pendingDiagnostic = msg
+				}
 			}
 		case "turn.completed":
 			terminal = true
+			// A recovered diagnostic before the successful terminal does not
+			// fail the round; only a failed/missing terminal does.
+			pendingDiagnostic = ""
 		case "turn.failed":
 			msg := codexErrorMessage(obj)
 			if msg == "" {
@@ -157,18 +167,25 @@ func parseCodexOutput(raw string) codexParsedOutput {
 			out.Failure = msg
 			return out
 		case "error":
+			// A nonterminal error event may precede a recovered turn; hold
+			// it as a diagnostic unless the stream ends without success.
 			msg := codexErrorMessage(obj)
 			if msg == "" {
 				msg = "Codex 返回错误事件"
 			}
-			out.Failure = msg
-			return out
+			if pendingDiagnostic == "" {
+				pendingDiagnostic = msg
+			}
 		}
 	}
 	switch {
 	case !foundEvent:
 		return codexParsedOutput{Malformed: errors.New("Codex JSONL 输出为空")}
 	case !terminal:
+		if pendingDiagnostic != "" {
+			out.Failure = pendingDiagnostic
+			return out
+		}
 		return codexParsedOutput{Malformed: errors.New("Codex JSONL 输出缺少 turn.completed 结束事件")}
 	}
 	out.Reply = strings.TrimSpace(strings.Join(texts, "\n"))

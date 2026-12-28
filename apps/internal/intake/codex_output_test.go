@@ -84,6 +84,50 @@ func TestParseCodexOutputValidStreamWithoutAgentMessage(t *testing.T) {
 	}
 }
 
+// Real Codex 0.178.0 can emit a nonterminal warning/error item (for example
+// model metadata missing) and then continue the same turn to a successful
+// turn.completed. Success keys on the terminal event and identity; the raw
+// event stream stays in call evidence.
+func TestParseCodexOutputRecoveredErrorBeforeTurnCompleted(t *testing.T) {
+	raw := strings.Join([]string{
+		`{"type":"thread.started","thread_id":"01a2ba4a-41c8-78b0-a37e-6af330b1426a"}`,
+		`{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata for probe not found. Defaulting to fallback metadata.","severity":"warning"}}`,
+		`{"type":"turn.started"}`,
+		`{"type":"item.started","item":{"id":"item_1","type":"mcp_tool_call","server":"clickvibe","tool":"cv_read","arguments":{"path":"app/first.go"},"status":"in_progress"}}`,
+		`{"type":"item.completed","item":{"id":"item_1","type":"mcp_tool_call","server":"clickvibe","tool":"cv_read","status":"completed"}}`,
+		`{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"DISCUSSED_ORCHID_6042"}}`,
+		`{"type":"turn.completed","usage":{"input_tokens":20,"output_tokens":4}}`,
+	}, "\n") + "\n"
+	out := parseCodexOutput(raw)
+	if out.Malformed != nil || out.Failure != "" {
+		t.Fatalf("recovered warning item must not fail the turn: %+v", out)
+	}
+	if out.SessionID != "01a2ba4a-41c8-78b0-a37e-6af330b1426a" || out.Reply != "DISCUSSED_ORCHID_6042" {
+		t.Fatalf("recovered stream parsed wrong: %+v", out)
+	}
+}
+
+func TestParseCodexOutputRecoveredTopLevelErrorBeforeTurnCompleted(t *testing.T) {
+	raw := `{"type":"thread.started","thread_id":"T-rec"}` + "\n" +
+		`{"type":"error","message":"transient warning"}` + "\n" +
+		`{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}` + "\n" +
+		`{"type":"turn.completed"}` + "\n"
+	out := parseCodexOutput(raw)
+	if out.Malformed != nil || out.Failure != "" || out.Reply != "ok" {
+		t.Fatalf("recovered error event must not fail the turn: %+v", out)
+	}
+}
+
+func TestParseCodexOutputFailedTerminalStillFails(t *testing.T) {
+	raw := `{"type":"thread.started","thread_id":"T-f"}` + "\n" +
+		`{"type":"turn.failed","error":{"message":"fatal failure"}}` + "\n" +
+		`{"type":"turn.completed"}` + "\n"
+	out := parseCodexOutput(raw)
+	if out.Malformed != nil || out.Failure != "fatal failure" || out.Reply != "" {
+		t.Fatalf("failed terminal must still fail even before a later completed event: %+v", out)
+	}
+}
+
 func TestParseCodexOutputRepeatedSameThreadIDAllowed(t *testing.T) {
 	out := parseCodexOutput(`{"type":"thread.started","thread_id":"T-same"}` + "\n" +
 		`{"type":"thread.started","thread_id":"T-same"}` + "\n" +
