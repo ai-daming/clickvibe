@@ -21,7 +21,6 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
-	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
 const (
@@ -144,26 +143,14 @@ func verifyEnvWithout(env []string, key string) []string {
 }
 
 // verifySandboxArgv wraps one acceptance command in the same filesystem
-// boundary the team launches use (team.SandboxArgvRead): the working
-// directory and the attempt scratch root stay writable, and the explicit
-// read grants carry the actual tool's installation when it lies under the
-// personal home (#1016). No extra writable directory is ever added, so the
-// ambient TMPDIR — which
-// on a managed worker hosts every sibling attempt's workspace — stays out
-// of reach.
-var verifySandboxArgv = func(argv []string, work string, writable, readable []string) ([]string, error) {
-	return team.SandboxArgvRead(argv, work, writable, readable)
-}
-
-// verifyReadGrants derives the acceptance command's explicit read grants
-// (#1016): exactly the real installation of the resolved tool executable
-// when it lies under the personal home. Ambient controlled-PATH directories
-// are deliberately not granted — ControlledPath sanitizes syntax but
-// preserves arbitrary absolute host entries, potentially private folders —
-// and no personal folder is scanned to probe tools.
-func verifyReadGrants(exe string) []string {
-	return team.ToolHomeReadGrants(exe)
-}
+// write boundary the project checks run under, with the command's exact
+// selected executable granted as an explicit read grant (#1016): the
+// granted program is team.SandboxExecutable's resolution of the already
+// selected argv[0] against the same environment the command receives, so
+// the granted file is the file the exec runs. The sandbox grants the
+// working directory itself; no extra writable directory is ever added, so
+// the ambient TMPDIR — which on a managed worker hosts every sibling
+// attempt's workspace — stays out of reach.
 
 // verifyCommandLauncher starts the already-isolated argv through the
 // platform process-group launcher. It is a variable so a failure-path test
@@ -182,16 +169,16 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 	}
 	exe0, err := lookupVerifyExecutable(cmd.Argv[0], work, toolPath)
 	if err != nil {
-		return failedBeforeStartVerifyCommand(cmd, "tool lookup: "+p.DiagnosticTail(err.Error()))
+		return failedBeforeStartVerifyCommand(cmd, "tool lookup: "+err.Error())
 	}
 	argv := append([]string{exe0}, cmd.Argv[1:]...)
 	// The only writable locations beyond the workspace itself are the
 	// attempt's own managed scratch root (carrying its HOME and TMPDIR);
 	// the ambient TMPDIR — which on a managed worker hosts every sibling
 	// attempt's workspace — stays out of reach.
-	boxed, err := verifySandboxArgv(argv, work, []string{scratch}, verifyReadGrants(exe0))
+	boxed, err := verifySandboxArgv(argv, work, []string{scratch}, env)
 	if err != nil {
-		return failedBeforeStartVerifyCommand(cmd, "filesystem isolation unavailable: "+p.DiagnosticTail(err.Error()))
+		return failedBeforeStartVerifyCommand(cmd, "filesystem isolation unavailable: "+err.Error())
 	}
 	cctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
@@ -285,13 +272,18 @@ func failedBeforeStartVerifyCommand(cmd p.PlatformVerifyCommand, cause string) p
 	// The wire contract requires an executed failed command to carry an
 	// ordered window; a refused start has zero duration at the refusal.
 	now := time.Now().UTC()
+	// The cause arrives already bounded exactly once (callers compose
+	// "phase: " + DiagnosticTail of the detail), so the phase that names
+	// the refusal stays at the head and the trailing cause stays at the
+	// tail even when the failing path alone exceeds one window (#1016);
+	// re-truncating here would drop the phase.
 	return p.PlatformVerifyCommandResult{
 		Name:      cmd.Name,
 		Argv:      cmd.Argv,
 		Outcome:   p.PlatformVerifyFailed,
 		StartedAt: now,
 		EndedAt:   now,
-		Cause:     p.DiagnosticTail(cause),
+		Cause:     cause,
 	}
 }
 

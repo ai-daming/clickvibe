@@ -166,7 +166,7 @@ func TestPlatformVerifyIsolationFailureRefusesCommand(t *testing.T) {
 
 	origSandbox := verifySandboxArgv
 	origLauncher := verifyCommandLauncher
-	verifySandboxArgv = func(argv []string, work string, writable, readable []string) ([]string, error) {
+	verifySandboxArgv = func(argv []string, work string, writable, env []string) ([]string, error) {
 		return nil, errors.New("sandbox unavailable: injected failure")
 	}
 	launched := false

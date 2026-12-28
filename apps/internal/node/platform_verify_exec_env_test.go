@@ -100,11 +100,7 @@ func TestVerifyCommandRelativeToolRefusedBeforeStart(t *testing.T) {
 		Name: "relative-tool",
 		Argv: []string{"./verifytool", "-v"},
 	}, 30*time.Second)
-	// The bounded diagnostic keeps its trailing cause, so on hosts with a
-	// long temporary root the leading "lookup" wording can fall out of the
-	// 400-rune tail; the stage is still proven by the lookup's own stat
-	// failure naming the tool (#1016 baseline-failure fix).
-	if res.Outcome != p.PlatformVerifyFailed || !strings.Contains(res.Cause, "verifytool") || !strings.Contains(res.Cause, "no such file") {
+	if res.Outcome != p.PlatformVerifyFailed || !strings.Contains(res.Cause, "lookup") || !strings.Contains(res.Cause, "verifytool") {
 		t.Fatalf("relative tool: %+v", res)
 	}
 }
@@ -120,7 +116,7 @@ func TestVerifyCommandRunsCheckoutRelativeTool(t *testing.T) {
 	scratch, env, toolPath := verifyTestEnv(t, work)
 	script := filepath.Join(work, "verifytool")
 	marker := filepath.Join(work, "relative-ran.txt")
-	writeExecutable(t, script, "#!/bin/sh\necho cwd=$PWD >> "+marker+"\n")
+	writeExecutable(t, script, "#!/bin/sh\necho cwd=$PWD >> " + marker + "\n")
 
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name: "checkout-relative-tool",
@@ -171,10 +167,63 @@ func TestVerifyCommandRelativeSubdirectoryTool(t *testing.T) {
 	}
 }
 
-func writeExecutable(t *testing.T, path, body string) {
+func writeExecutable(t testing.TB, path, body string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// longTestWorkspace builds a candidate working directory whose absolute
+// path alone exceeds one bounded diagnostic window, so a refusal cause that
+// quotes the failing program path cannot keep both its phase and its
+// trailing cause through naive tail truncation (#1016).
+func longTestWorkspace(t testing.TB) string {
+	t.Helper()
+	work := t.TempDir()
+	component := strings.Repeat("d", 200)
+	for i := 0; i < 3; i++ {
+		work = filepath.Join(work, component)
+		if err := os.MkdirAll(work, 0o755); err != nil {
+			t.Skipf("long-path workspace unavailable on this host: %v", err)
+		}
+	}
+	return work
+}
+
+// TestVerifyCommandLongPathRefusalKeepsPhaseAndCause proves a missing
+// checkout-relative tool under a very long workspace path is still refused
+// before start with a diagnostic that keeps both the lookup phase and the
+// trailing cause, and that after the tool appears the same entry through
+// the same command really runs and recovers (#1016).
+func TestVerifyCommandLongPathRefusalKeepsPhaseAndCause(t *testing.T) {
+	work := longTestWorkspace(t)
+	scratch, env, toolPath := verifyTestEnv(t, work)
+	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
+		Name: "long-path-relative-tool",
+		Argv: []string{"./verifytool", "-v"},
+	}, 30*time.Second)
+	if res.Outcome != p.PlatformVerifyFailed {
+		t.Fatalf("missing relative tool: outcome %s, want failed: %+v", res.Outcome, res)
+	}
+	if !strings.Contains(res.Cause, "tool lookup") || !strings.Contains(res.Cause, "verifytool") || !strings.Contains(res.Cause, "no such file or directory") {
+		t.Fatalf("long-path refusal lost its phase or trailing cause: %q", res.Cause)
+	}
+
+	// Recovery: once the tool exists, the same entry through the same
+	// command starts and runs it from the candidate working directory.
+	requireRealVerifySandbox(t)
+	marker := filepath.Join(work, "long-ran.txt")
+	writeExecutable(t, filepath.Join(work, "verifytool"), "#!/bin/sh\necho cwd=$PWD >> "+marker+"\n")
+	recovered := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
+		Name: "long-path-relative-tool",
+		Argv: []string{"./verifytool"},
+	}, 30*time.Second)
+	if recovered.Outcome != p.PlatformVerifyPassed {
+		t.Fatalf("recovery after the tool appeared: %+v", recovered)
+	}
+	if b, err := os.ReadFile(marker); err != nil || strings.TrimSpace(string(b)) != "cwd="+work {
+		t.Fatalf("the recovered run never executed the tool: %v", err)
 	}
 }
 
