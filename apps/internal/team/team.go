@@ -214,6 +214,10 @@ type workResult struct {
 	adopted    bool // selected by the Lead and copied into t.adopted
 	answerOnly bool // a clean Lead answer without edits: the prior result stays valid
 	err        error
+	// progressRecorded marks that cv_done already committed the handed-back
+	// Worker entry to t.progressWorkers; finishWorker only queues its snapshot.
+	progressRecorded bool
+	progressFullNote string
 
 	// Recovered results keep their original delegation apart from any live
 	// member the new Team starts under the same ID.
@@ -334,13 +338,18 @@ type team struct {
 	// optional ProgressSaver seam once at startup; expect stays the claim's
 	// initial progress version (or empty) for every save, while Node tracks
 	// consecutive confirmed versions internally.
-	progressSaver     protocol.ProgressSaver
-	progressExpect    string
-	progressParent    context.Context
-	progressInitial   protocol.ProgressCommitMeta
-	progressStart     string
-	progressMu        sync.Mutex // serializes snapshot requests and finalization
-	progressClosed    bool
+	progressSaver   protocol.ProgressSaver
+	progressExpect  string
+	progressParent  context.Context
+	progressInitial protocol.ProgressCommitMeta
+	progressStart   string
+	progressMu      sync.Mutex // serializes snapshot requests and finalization
+	progressClosed  bool
+	// workerProgressMu serializes Worker progress ancestry validation with
+	// every progressWorkers/progressWithdrawn mutation (observation apply,
+	// cv_done handback, withdrawal, adoption sync). It is always acquired
+	// before t.mu, never while holding t.mu, and Git/events run outside t.mu.
+	workerProgressMu  sync.Mutex
 	progressWorkers   []protocol.ProgressWorker
 	progressWithdrawn map[protocol.WorkerSource]bool
 	progress          *devProgress
@@ -1461,26 +1470,13 @@ func (t *team) finishWorker(ctx context.Context, r *workResult) bool {
 		answerMarker = true
 		markerDeleg = r.deleg
 	}
-	if r.err == nil && !r.answerOnly && m != nil && m.role == "worker" &&
+	if r.err == nil && r.progressRecorded && !r.answerOnly && m != nil && m.role == "worker" &&
 		!m.stopped && m.wt != "" && t.job.Queue == nil && t.progressSaver != nil &&
 		t.progressV2EnabledLocked() {
-		start, head := r.start, r.head
-		if start == "" {
-			start = m.start
-		}
-		if head == "" {
-			head = start
-		}
-		source := protocol.WorkerSource{Session: t.session, Member: m.id, Delegation: r.deleg}
-		if _, full := t.upsertProgressWorkerLocked(source, start, head, true); full {
-			origin := r.origin
-			if !origin.Valid() {
-				origin = source
-			}
-			fullNote = fmt.Sprintf("development progress holds %d Worker sources; cannot save continuation %s at %s",
-				protocol.ProgressMaxSources, workerSourceSelector(origin), head)
-		}
+		// cv_done already validated ancestry and wrote the handed-back entry
+		// under workerProgressMu; finishWorker only queues its snapshot.
 		handbackSync = true
+		fullNote = r.progressFullNote
 	}
 	follow := r.err == nil && ctx.Err() == nil && t.reserveFollowLocked(m)
 	if !follow {
@@ -1698,6 +1694,7 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 		return protocol.Result{}, false, nil
 	}
 
+	t.workerProgressMu.Lock()
 	t.mu.Lock()
 	t.base, t.job.Base = cand, target
 	type adoption struct {
@@ -1741,6 +1738,7 @@ func (t *team) integrateResults(ctx context.Context, out operation) (protocol.Re
 	// this moment, so later restores of the old values cannot revive it.
 	t.invalidateApproval()
 	t.mu.Unlock()
+	t.workerProgressMu.Unlock()
 	// The candidate and adopted set are now consistent: queue the progress
 	// save here, before any adopt/candidate event write can end this turn.
 	// A failed logEvent or logf below must not drop an integrated candidate's
@@ -1942,18 +1940,15 @@ func (t *team) workerTurn(ctx context.Context, m *member, base string, inputs []
 			} else {
 				res.head = effective
 			}
-			if recoveredHead != "" {
-				if err := t.verifyContinuationHead(ctx, res, recoveredHead); err != nil {
-					res.err, res.commits = err, nil
-					return
-				}
-			}
-			// The result record carries the exact delivered commits, so the
-			// adoption and the projection can bind them without parsing the
-			// summary.
-			if err := t.logEvent(ctx, protocol.Event{Agent: m.id, Role: m.role, Delegation: res.deleg,
-				Kind: "done", Text: out.Summary, Commits: commits, WorkerDigest: res.handoffDigest}); err != nil {
-				res.err = fmt.Errorf("record Worker handback: %w", err)
+			// Enforce the round ancestry invariant before recording the done
+			// event or updating v2 progress. The mutex serializes validation
+			// with observation, withdrawal and adoption while Git runs
+			// outside t.mu.
+			t.workerProgressMu.Lock()
+			err = t.recordWorkerHandback(ctx, m, res, recoveredHead, out.Summary, out.workerDigest, commits)
+			t.workerProgressMu.Unlock()
+			if err != nil {
+				res.err, res.commits = err, nil
 			}
 			return
 		}
