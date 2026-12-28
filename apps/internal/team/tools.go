@@ -192,6 +192,8 @@ type toolSession struct {
 	execBodies    map[string]string // cv_exec's run bodies (exit report, full stdout); nil otherwise
 	execGaps      []string          // cv_exec's capture gaps (version, start, interruption, drain); nil otherwise
 
+	handoff         *memberHandoffCapture
+	contextLaunch   memberContextLaunch
 	native          *memberSession
 	nativeEpoch     int
 	nativeFacts     memberSessionFacts

@@ -84,12 +84,16 @@ func gitAncestor(ctx context.Context, cwd, ancestor, head string) bool {
 	return err == nil
 }
 
-func (s *toolSession) memberSessionInput(full string, inbox []msg) string {
+func (s *toolSession) memberSessionInput(full string, inbox []msg, clean string) string {
 	g, facts := s.native, s.nativeFacts
 	var b strings.Builder
+	bootstrap, note := s.memberHandoffInput(g)
 	if !g.established {
-		b.WriteString(full)
-		b.WriteString("\n# Authoritative facts\n\n")
+		if !bootstrap {
+			b.WriteString(full)
+			b.WriteByte('\n')
+		}
+		b.WriteString("# Authoritative facts\n\n")
 	} else {
 		fmt.Fprintf(&b, "# Authoritative facts\n\nAgent: %s\n", s.me.id)
 	}
@@ -112,6 +116,11 @@ func (s *toolSession) memberSessionInput(full string, inbox []msg) string {
 		if prev.spec != facts.spec {
 			fmt.Fprintf(&b, "Updated spec: %s\n", facts.spec)
 		}
+	}
+	if bootstrap {
+		fmt.Fprintf(&b, "Current requirement (%s): %s\n%s\nCurrent spec: %s\n", facts.digest, facts.title, facts.body, facts.spec)
+	}
+	if g.established || bootstrap {
 		if facts.lastReview != "" {
 			fmt.Fprintf(&b, "Latest review finding: %s\n", facts.lastReview)
 		}
@@ -151,6 +160,13 @@ func (s *toolSession) memberSessionInput(full string, inbox []msg) string {
 				label = "Assignment from " + m.From
 			}
 			fmt.Fprintf(&b, "- %s: %s\n", label, m.Text)
+		}
+	}
+	if bootstrap {
+		b.WriteByte('\n')
+		b.WriteString(clean)
+		if note != "" {
+			writeHandoffInput(&b, note)
 		}
 	}
 	return sanitizeUTF8(b.String())

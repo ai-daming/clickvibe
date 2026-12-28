@@ -226,11 +226,19 @@ func (g *memberSession) newCodexThread(before map[string]bool) string {
 // Read only the observation fields we need. Harvest owns the full evidence
 // parse and keeps its existing native artifact format.
 func readMemberJSONL(path string, visit func([]byte) bool) error {
+	return scanMemberJSONL(path, func(line []byte, _ int64, _ os.FileInfo) bool { return visit(line) })
+}
+
+func scanMemberJSONL(path string, visit func([]byte, int64, os.FileInfo) bool) error {
 	f, err := openNativeFile(nativeFile{path: path, Size: -1})
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
 	var r io.Reader = f
 	if strings.HasSuffix(path, ".zst") {
 		zr, err := newNativeZstdReader(f)
@@ -242,44 +250,20 @@ func readMemberJSONL(path string, visit func([]byte) bool) error {
 	}
 	scan := bufio.NewScanner(r)
 	scan.Buffer(nil, nativeMaxLine)
+	var offset, next int64
+	scan.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		advance, token, err := bufio.ScanLines(data, atEOF)
+		if token != nil {
+			offset, next = next, next+int64(advance)
+		}
+		return advance, token, err
+	})
 	for scan.Scan() {
-		if !visit(scan.Bytes()) {
+		if !visit(scan.Bytes(), offset, info) {
 			break
 		}
 	}
 	return scan.Err()
-}
-
-func (g *memberSession) latestModel() string {
-	var model string
-	_ = readMemberJSONL(g.file, func(line []byte) bool {
-		var event struct {
-			Type     string `json:"type"`
-			ModelID  string `json:"modelId"`
-			Provider string `json:"provider"`
-			Payload  struct {
-				Model string `json:"model"`
-			} `json:"payload"`
-			Message struct {
-				Role, Model, Provider string
-			} `json:"message"`
-		}
-		if json.Unmarshal(line, &event) != nil {
-			return true
-		}
-		switch {
-		case g.cli == nativeCLICodex && event.Type == "turn_context" && event.Payload.Model != "":
-			model = event.Payload.Model
-		case g.cli == nativeCLIClaude && event.Type == "assistant" && event.Message.Model != "" && event.Message.Model != "<synthetic>":
-			model = event.Message.Model
-		case g.cli == nativeCLIPi && event.Type == "model_change" && event.ModelID != "":
-			model = event.Provider + "/" + event.ModelID
-		case g.cli == nativeCLIPi && event.Type == "message" && event.Message.Role == "assistant" && event.Message.Model != "":
-			model = event.Message.Provider + "/" + event.Message.Model
-		}
-		return true
-	})
-	return model
 }
 
 func memberModelConfig(cli string) [32]byte {

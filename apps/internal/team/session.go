@@ -13,6 +13,9 @@ import (
 )
 
 func (s *toolSession) handler() modeltools.Handler {
+	if s.handoff != nil {
+		return s.handoff.handler()
+	}
 	h := modeltools.Handler{Definitions: s.defs, Call: s.call, Command: s.observeLegacyCommand, Tool: s.observeTool}
 	if s.reviewReply || s.idleBoard {
 		return h
@@ -30,10 +33,14 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	if len(argv) == 0 {
 		argv = s.me.argv
 	}
-	s.defs = memberToolsForArgv(s.team, s.me, argv, s.reply)
+	if s.handoff == nil {
+		s.defs = memberToolsForArgv(s.team, s.me, argv, s.reply)
+	}
 	var env []string
 	var err error
-	if s.idleBoard {
+	if s.handoff != nil {
+		env, err = s.memberHandoffEnv()
+	} else if s.idleBoard {
 		s.defs = narrowTools(s.defs, idleBoardTools)
 		scratch := filepath.Join(s.team.dir, "board", s.me.id)
 		env, err = s.team.envDirs(s.me.id, scratch, filepath.Join(scratch, "artifacts"))
@@ -83,6 +90,9 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 			return operation{}, "", fmt.Errorf("CLI state: %s", redactSecrets(oneLine(err.Error())))
 		}
 	}
+	if s.native != nil && s.handoff == nil {
+		s.contextLaunch = s.native.beginContextLaunch()
+	}
 	if s.native != nil && s.native.cli == nativeCLICodex {
 		if err := s.native.refreshCodexAuth(); err != nil {
 			return operation{}, "", fmt.Errorf("CLI state: %s", s.team.modelCallCause(err))
@@ -112,6 +122,9 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	var dpx *claudeDuplex
 	if streamClaude {
 		extractor = newClaudeStreamExtractor()
+		if s.native != nil && s.handoff == nil {
+			extractor.context = &memberContext{}
+		}
 		if claudeDuplexArgv(argv) {
 			args = claudeDuplexInputArgv(args)
 			dpx = newClaudeDuplex(s, input, extractor)
@@ -204,6 +217,9 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 			s.launch = span
 		}
 		if s.native != nil && s.native.cli == nativeCLICodex {
+			if s.handoff == nil {
+				s.contextLaunch = s.native.beginContextLaunch()
+			}
 			args = s.native.args(args)
 			if s.native.id == "" {
 				s.codexBeforeExec = make(map[string]bool)
@@ -224,7 +240,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	// record — a failure or skip in any of those can never leave a residual
 	// model in flight (#832).
 	s.team.endLaunchObservation(span)
-	if explicitTee != nil {
+	if explicitTee != nil && s.handoff == nil {
 		// Explicit --output-format stream-json keeps its pre-existing raw
 		// successful output; the observer only feeds failure classification.
 		stdout = explicitTee.raw.String()
@@ -240,7 +256,18 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	if err != nil {
 		memberErr = &redactedSessionError{msg: strings.ReplaceAll(err.Error(), ep.URL, "[tool endpoint]"), err: err}
 	}
-	s.completeMemberSession(threadID, stdout, memberErr)
+	observed := s.completeMemberSession(threadID, stdout, memberErr)
+	if g := s.native; g != nil && s.handoff == nil && g.established && !g.rebuild {
+		var stream memberContext
+		if extractor != nil && extractor.context != nil {
+			stream = *extractor.context
+		} else {
+			for line := range strings.SplitSeq(stdout, "\n") {
+				stream.observe(g.cli, []byte(line), true)
+			}
+		}
+		g.observeRotation(observed, stream, argv, len(input), len(stdout), s.team.guard.rotateBytes)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true

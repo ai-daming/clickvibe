@@ -95,7 +95,7 @@ func TestMemberSessionClaudeTransport(t *testing.T) {
 			retry := prepareMemberTest(t, tm, m, argv...)
 			checkArgv(retry, "--resume")
 			full := "# Role\n\nWorker\n# Project\n\nProject\n# Issue\n\nIssue text\n# Shared context\n\nSpec"
-			if in := retry.memberSessionInput(full, nil); !strings.Contains(in, full) {
+			if in := retry.memberSessionInput(full, nil, full); !strings.Contains(in, full) {
 				t.Fatalf("a failed bootstrap must retry with full context: %q", in)
 			}
 			retry.nativeFacts = memberSessionFacts{base: "old-base", comments: map[string]string{"1": "original decision"}}
@@ -111,7 +111,7 @@ func TestMemberSessionClaudeTransport(t *testing.T) {
 				lastReview: "fix the failing case", findings: "F1 open", integrated: []string{"Worker B integrated"},
 				ci: &protocol.CIDiagnosis{Head: "ci-candidate"},
 			}
-			in := resumed.memberSessionInput(full, []msg{{From: "lead", Text: "repair regression", item: "a2"}, {From: "system", Text: "new notice"}})
+			in := resumed.memberSessionInput(full, []msg{{From: "lead", Text: "repair regression", item: "a2"}, {From: "system", Text: "new notice"}}, full)
 			for _, want := range []string{"# Authoritative facts", "working memory only", "new-base", "checkout-head", "Baseline changed", "Current base advanced", "updated acceptance", "fix the failing case", "F1 open", "ci-candidate", "Worker B integrated", "Assignment from lead: repair regression", "new notice"} {
 				if !strings.Contains(in, want) {
 					t.Errorf("delta missing %q:\n%s", want, in)
@@ -309,7 +309,7 @@ func TestMemberSessionGenerationTransitions(t *testing.T) {
 			t.Fatalf("want fresh generation %s, got %+v", want, s.native)
 		}
 		full := "# Role\n\ncomplete prompt"
-		if !strings.Contains(s.memberSessionInput(full, nil), full) {
+		if !strings.Contains(s.memberSessionInput(full, nil, full), full) {
 			t.Fatal("fresh generation didn't receive bootstrap")
 		}
 		oldFiles = append(oldFiles, memberTestTranscript(t, s.native, s.native.id))

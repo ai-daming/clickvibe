@@ -242,8 +242,12 @@ func withCodexAuthLock(codexDir, fallbackLockDir string, fn func() error) error 
 }
 
 func writeAuthFileAtomic(path string, data []byte) error {
+	return writePrivateFileAtomic(path, ".auth.json.tmp-*", data)
+}
+
+func writePrivateFileAtomic(path, pattern string, data []byte) error {
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".auth.json.tmp-*")
+	tmp, err := os.CreateTemp(dir, pattern)
 	if err != nil {
 		return err
 	}

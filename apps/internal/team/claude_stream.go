@@ -120,6 +120,7 @@ type claudeStreamExtractor struct {
 	rawFallback    bytes.Buffer
 	failureSeen    bool
 	failure        claudeFailureEvidence
+	context        *memberContext
 	// onLine, when set (#739 duplex), sees every non-empty NDJSON line for
 	// lightweight side-channel parsing; it must never block stdout.
 	onLine func([]byte)
@@ -192,6 +193,9 @@ func (e *claudeStreamExtractor) flushLine() {
 	e.lineBuf = e.lineBuf[:0]
 	if len(line) == 0 {
 		return
+	}
+	if e.context != nil {
+		e.context.observe(nativeCLIClaude, line, true)
 	}
 	if e.onLine != nil {
 		e.onLine(line)
