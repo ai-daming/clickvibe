@@ -770,4 +770,131 @@ describe('#1006 remaining acceptance gaps', () => {
     await user.click(remaining)
     expect(await screen.findByTestId('decision-proposal')).toBeVisible()
   })
+
+  it('keeps an independent body proposal during a claim wait without turning the wait into a manual item', () => {
+    const proposal = { title: '修正验收说明', body: '提案首行\n提案第二行', reason: '补充验收', digest: 'd0', id: 'p-claim' }
+    const claimWait = makeItem({
+      status: 'blocked',
+      wait_kind: 'claim',
+      detail: '外部服务暂时不可用，已自动退避（第 1 次）；到期重试：读取失败',
+      wait_next: '2026-12-24T05:00:00Z',
+      question_id: 'stale-q',
+      result: { kind: 'needs_input', question: '旧问题', wait_id: 'stale-q' },
+      approval: { reason: '旧标记' },
+    })
+    expect(todoKinds(claimWait)).toEqual([])
+    expect(itemStatusLabel(claimWait)).toBe('等待重试')
+    expect(chatIssueStatus(claimWait)).toBe('等待重试')
+    expect(turnOf({ issue_id: '42' }, claimWait).label).toBe('受阻')
+    expect(needsUserTurn(claimWait)).toBe(false)
+    expect(openPriority(claimWait)).toBe(3)
+    expect(replyWaitId(claimWait)).toBe('')
+    expect(stallLine(claimWait)).toContain('外部服务暂时不可用')
+    expect(issueNotice(claimWait)?.title).toBe('等待重试')
+
+    // The Server projects an open body proposal alongside the claim wait;
+    // it stays the one manual action, while the ordinary wait copy is
+    // unchanged (status, stall line and conversation phase still say wait).
+    const withProposal = makeItem({
+      status: 'blocked',
+      wait_kind: 'claim',
+      detail: claimWait.detail,
+      wait_next: '2026-12-24T05:00:00Z',
+      proposal,
+    })
+    expect(todoKinds(withProposal)).toEqual(['proposal'])
+    expect(itemStatusLabel(withProposal)).toBe(itemStatusLabel(claimWait))
+    expect(stallLine(withProposal)).toBe(stallLine(claimWait))
+    expect(chatIssueStatus(withProposal)).toBe(chatIssueStatus(claimWait))
+    expect(turnOf({ issue_id: '42' }, withProposal)).toEqual(turnOf({ issue_id: '42' }, claimWait))
+    expect(needsUserTurn(withProposal)).toBe(false)
+    expect(openPriority(withProposal)).toBe(openPriority(claimWait))
+    expect(replyWaitId(withProposal)).toBe('')
+
+    // Terminal and queue projections still take no human action, proposal or not.
+    expect(todoKinds(makeItem({ status: 'queue', proposal }))).toEqual([])
+    expect(todoKinds(makeItem({ status: 'closed', proposal }))).toEqual([])
+    expect(todoKinds(makeItem({ status: 'cancelled', proposal }))).toEqual([])
+    expect(todoKinds(makeItem({
+      status: 'blocked',
+      wait_kind: 'claim',
+      proposal,
+      issue: { id: '42', title: '已关闭', body: '', closed: true },
+    }))).toEqual([])
+  })
+
+  it('shows a claim-wait proposal under 全部 and 正文提案, counts it once, and opens the decision entry', async () => {
+    const proposal = { title: '修正验收说明', body: '提案首行\n提案第二行', reason: '补充验收', digest: 'd0', id: 'p-claim' }
+    const claimProposal = makeItem({
+      project: 'demo',
+      issue: { id: '60', title: '领取失败待决提案', body: '现行正文' },
+      status: 'blocked',
+      wait_kind: 'claim',
+      detail: '外部服务暂时不可用，已自动退避（第 1 次）；到期重试：读取失败',
+      wait_next: '2026-12-24T05:00:00Z',
+      proposal,
+    })
+    const claimWaitAlone = makeItem({
+      project: 'demo',
+      issue: { id: '61', title: '仅自动等待', body: '' },
+      status: 'blocked',
+      wait_kind: 'claim',
+      detail: '外部服务暂时不可用，已自动退避（第 1 次）；到期重试：读取失败',
+      wait_next: '2026-12-24T05:00:00Z',
+      question_id: 'stale-61',
+      result: { kind: 'needs_input', question: '旧问题', wait_id: 'stale-61' },
+    })
+    const bodies: Record<string, unknown>[] = []
+    mockApi({
+      conversations: [],
+      items: () => jsonResponse({ items: [claimProposal, claimWaitAlone] }),
+      extra: (url, _path, init) => {
+        if (url.pathname === '/api/issues/discussion') {
+          const issue = url.searchParams.get('issue')
+          return jsonResponse(discussionOf(issue === '61' ? claimWaitAlone : claimProposal))
+        }
+        if (url.pathname === '/api/issues/body') {
+          bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+          return jsonResponse({ ok: true })
+        }
+        return undefined
+      },
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+    await screen.findByLabelText('选择项目')
+    await waitFor(() => expect(todoBadge()).toBe('1'))
+    expect(todoBadge()).toBe('1')
+
+    await user.click(sidebar().getByRole('button', { name: /^待我处理/ }))
+    const row = await screen.findByTestId('todo-row-demo-60')
+    expect(row).toBeVisible()
+    expect(within(row).getByTestId('todo-kind-proposal')).toHaveTextContent('正文提案')
+    expect(within(row).getByTestId('todo-action')).toHaveTextContent('核对正文')
+    expect(within(row).getByTestId('todo-summary')).toHaveTextContent('修正验收说明 · 提案首行')
+    expect(screen.getByTestId('todo-count-all')).toHaveTextContent('1')
+    expect(screen.getByTestId('todo-count-proposal')).toHaveTextContent('1')
+    expect(screen.queryByTestId('todo-row-demo-61')).toBeNull()
+
+    await user.click(screen.getByTestId('todo-tab-proposal'))
+    expect(screen.getByTestId('todo-row-demo-60')).toBeVisible()
+    expect(screen.getAllByTestId(/^todo-row-/)).toHaveLength(1)
+    expect(screen.getByTestId('todo-count-proposal')).toHaveTextContent('1')
+    expect(screen.queryByTestId('todo-row-demo-61')).toBeNull()
+    expect(todoBadge()).toBe('1')
+
+    await user.click(screen.getByTestId('todo-row-demo-60'))
+    const bodyTab = await screen.findByRole('tab', { name: '工单正文' })
+    await waitFor(() => expect(bodyTab).toHaveAttribute('aria-selected', 'true'))
+    const decision = await screen.findByTestId('decision-proposal')
+    expect(decision).toHaveTextContent('修正验收说明')
+    expect(decision).toHaveTextContent('提案首行')
+    const adopt = within(decision).getByRole('button', { name: '采纳修改' })
+    const reject = within(decision).getByRole('button', { name: '拒绝修改' })
+    expect(adopt).toBeEnabled()
+    expect(reject).toBeEnabled()
+    await user.click(adopt)
+    await waitFor(() => expect(bodies).toHaveLength(1))
+    expect(bodies[0]).toMatchObject({ project: 'demo', issue: '60', accept: true, digest: 'p-claim' })
+  })
 })

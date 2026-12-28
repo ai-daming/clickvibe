@@ -87,15 +87,21 @@ export function replyWaitId(item: Item): string {
  *    a human decision to confirm.
  *  - `confirm` — a needs_input handback still needing human judgment with
  *    no verified question (no_changes, unclassified result, no body).
- *  - `approval` / `proposal` — delivery approval and body proposal facts.
- *  wait_kind automatic waits, queue verification and terminal statuses yield
- *  []. A dependency wait (blocked + waiting_for) yields no automatic ask,
- *  but an independent open body proposal projected by the Server alongside
- *  the wait stays a valid human action. */
+ *  - `approval` — the interrupted execution hold's delivery approval fact.
+ *  - `proposal` — an independent open body proposal projected by the Server.
+ *  Terminal statuses and queue verification yield []. Automatic waits
+ *  (wait_kind or blocked dependency waiting_for) never derive execution-stage
+ *  human actions: stale question ids, result facts and an old approval marker
+ *  are ignored (the Server does not project approval context on a blocked
+ *  wait, and approve is refused while a wait is armed). An open body proposal
+ *  is its own token-bound decision the Server projects alongside a wait (e.g.
+ *  a claim read failure waiting to retry), and adopt/reject stay allowed
+ *  there, so it remains a valid human action. */
 export function interventionKinds(item: Item): InterventionKind[] {
-  if (notPending(item) || waitKindAuto(item)) return []
+  if (notPending(item)) return []
+  const autoWait = interventionAutoWait(item)
   const kinds: InterventionKind[] = []
-  if (!dependencyWait(item)) {
+  if (!autoWait) {
     if (item.status === 'needs_input') {
       if (item.result?.kind === 'failed') kinds.push('failed')
       else if (verifiedQuestion(item)) kinds.push('ask')
@@ -103,8 +109,8 @@ export function interventionKinds(item: Item): InterventionKind[] {
     } else if (liveQuestionId(item) || verifiedQuestion(item)) {
       kinds.push('ask')
     }
+    if (item.status === 'approval' || !!item.approval) kinds.push('approval')
   }
-  if (item.status === 'approval' || !!item.approval) kinds.push('approval')
   if (item.proposal) kinds.push('proposal')
   return kinds
 }
