@@ -556,7 +556,7 @@ func (h *feishuHub) process(job fsJob) {
 	// member's resume (#999). markSharedTopicRebuild no-ops for non-shared
 	// conversations.
 	if err != nil {
-		h.eng.markSharedTopicRebuild(turn.ConversationID, "共享话题轮次失败，模型输出未随回复送达")
+		_ = h.eng.markSharedTopicRebuild(turn.ConversationID, "共享话题轮次失败，模型输出未随回复送达")
 	}
 	reply := []string{turn.Reply}
 	if turn.Draft != nil && turn.Item == nil {
@@ -566,6 +566,12 @@ func (h *feishuHub) process(job fsJob) {
 		reply = []string{"处理失败：" + errMessage(err, h.secrets)}
 	}
 	confirmed := 0
+	segs := 0
+	for _, part := range reply {
+		if part != "" {
+			segs++
+		}
+	}
 	for i, part := range reply {
 		if part == "" {
 			continue
@@ -592,7 +598,7 @@ func (h *feishuHub) process(job fsJob) {
 			// disclosed to the topic, so a shared-topic native session
 			// must not carry this round's output to the next member's
 			// resume: flag the shared generation for rebuild (#999).
-		h.eng.markSharedTopicRebuild(turn.ConversationID, "共享话题回复未确认送达")
+			_ = h.eng.markSharedTopicRebuild(turn.ConversationID, "共享话题回复未确认送达")
 			h.logf("intake: feishu 分段 %d 发送失败，后续分段不再发送：%s", i+1, errMessage(sendErr, h.secrets))
 			break
 		}
@@ -606,7 +612,23 @@ func (h *feishuHub) process(job fsJob) {
 		// dropped before any send, or the failure notice itself lost): the
 		// model output of this shared round was never disclosed anywhere,
 		// so the session generation must not keep it (#999).
-		h.eng.markSharedTopicRebuild(turn.ConversationID, "共享话题回复没有任何分段确认送达")
+		_ = h.eng.markSharedTopicRebuild(turn.ConversationID, "共享话题回复没有任何分段确认送达")
+	} else if err == nil && confirmed == segs && turn.ModelReply && len(turn.Attachments) == 0 {
+		// Every segment confirmed delivered and the reply is the round's
+		// raw model output with no attachment outstanding: the shared
+		// native session's content is now fully public to the topic, so
+		// the pending-disclosure flag persisted before the Intake call is
+		// dropped (#999). Rounds whose reply is only a result hint — a
+		// created/reused issue receipt, a draft view, a note-relay receipt
+		// — or that still owe attachment deliveries never clear here: the
+		// hint's delivery does not disclose the model output, and the next
+		// round rebuilds the generation instead of resuming it. The clear
+		// is also skipped while another same-topic round is in flight, so
+		// one member's confirmed reply can never drop another member's
+		// still-undisclosed fact. A persist failure restores the flag (one
+		// redundant rebuild) instead of losing the fact; a restart between
+		// this confirmation and the clear is the same safe direction.
+		h.eng.clearSharedRebuildIfQuiescent(turn.ConversationID)
 	}
 	// Per-item download failures never silence the round: every failed
 	// attachment is named (redacted) with its stage so the user can resend

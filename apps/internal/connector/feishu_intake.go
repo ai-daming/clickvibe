@@ -155,7 +155,7 @@ func (h *feishuHub) onRoundUpdate(convID string, rs RoundState) {
 			// The card's step record was never (provably) disclosed to the
 			// topic, so a shared topic's next round rebuilds the session
 			// generation (#999); no-op for non-shared conversations.
-			h.eng.markSharedTopicRebuild(cid, "共享话题进展卡片未确认送达")
+			_ = h.eng.markSharedTopicRebuild(cid, "共享话题进展卡片未确认送达")
 			h.logf("intake: feishu 进展卡片首发未确认: %s", errMessage(err, h.secrets))
 			return
 		}

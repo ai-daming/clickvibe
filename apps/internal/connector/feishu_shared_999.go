@@ -110,30 +110,44 @@ func (e *Engine) fsSpeakerLabel(appID, chat, openID string) string {
 // p2p, Web, legacy non-attributed and rootless conversations — those keep
 // their own per-conversation session scope unchanged. Caller holds e.mu.
 func feishuSessionKeyLocked(c *conversation) string {
-	if c == nil || c.Kind != "feishu" || c.Bot == "" || c.Chat == "" || c.Root == "" {
+	// Only GROUP-attributed conversations ride the shared topic session: a
+	// P2P conversation also persists a Root (its first message id), but its
+	// identity is fsIDPre+fsChatP2P and the session there stays private to
+	// its single owner — deriving a shared key from Kind/Bot/Chat/Root alone
+	// would leak a private session across a group boundary (#999).
+	if c == nil || c.Kind != "feishu" || c.Bot == "" || c.Chat == "" || c.Root == "" ||
+		!strings.HasPrefix(c.User, fsIDPre+fsChatGrp+":") {
 		return ""
 	}
 	return strings.Join([]string{c.Bot, c.Chat, c.Root}, "\x00")
 }
 
-// markSharedTopicRebuild records that one shared-topic round's model
-// output was not provably disclosed to the topic (reply send failed or
-// stayed unconfirmed, the whole round failed, or no segment was sent at
-// all): the shared native session generation still carries it, so the
-// next round of ANY member of this topic must invalidate that generation
-// (Request.SharedRebuild) instead of resuming a session with undisclosed
-// content. The flag is stored per TOPIC boundary, not per conversation —
-// the next speaker usually writes through a different conversation but
-// resumes the same shared session. P2p, Web and legacy conversations
-// without a shared boundary are a no-op. Safe to call from reply and card
-// paths.
-func (e *Engine) markSharedTopicRebuild(convID, reason string) {
+// markSharedTopicRebuild records that one shared-topic round's session
+// generation may carry content not provably disclosed to the topic. It is
+// persisted BEFORE every shared-topic round's Intake call (the session only
+// starts carrying that round's output once Intake runs), and again on the
+// delivery failure paths (reply send failed or stayed unconfirmed, the
+// whole round failed, no segment was sent at all, intake card/fold not
+// confirmed): the next round of ANY member of this topic must invalidate
+// that generation (Request.SharedRebuild) instead of resuming a session
+// with undisclosed content. The flag is cleared only after a round's full
+// model-output reply is confirmed delivered to the topic (feishu process
+// path; result-hint replies — created/reused issue receipts, drafts,
+// note-relay receipts — never clear it, because they replace the round's
+// actual model output). The flag is stored per TOPIC boundary, not per
+// conversation — the next speaker usually writes through a different
+// conversation but resumes the same shared session. P2p, Web and legacy
+// conversations without a shared boundary are a no-op. Safe to call from
+// reply and card paths. A persist failure is returned so the round gate can
+// refuse to advance the shared session (#999); the in-memory flag is kept
+// either way.
+func (e *Engine) markSharedTopicRebuild(convID, reason string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	c := e.st.st.Convs[convID]
 	key := feishuSessionKeyLocked(c)
 	if key == "" {
-		return
+		return nil
 	}
 	if e.st.st.SharedRebuilds == nil {
 		e.st.st.SharedRebuilds = map[string]string{}
@@ -142,8 +156,43 @@ func (e *Engine) markSharedTopicRebuild(convID, reason string) {
 		e.st.st.SharedRebuilds[key] = reason // keep the earliest cause
 	}
 	if err := e.st.save(); err != nil {
-		log.Printf("intake: feishu 共享话题重建标记持久化失败（已保留内存标记）：%v", err)
+		log.Printf("intake: feishu 共享话题重建标记持久化失败（已保留内存标记，拒绝推进共享会话）：%v", err)
+		return err
 	}
+	return nil
+}
+
+// clearSharedRebuildIfQuiescent drops the topic's pending-disclosure flag
+// only when no conversation riding this shared boundary has a round in
+// flight (#999): an in-flight round has already put (or is about to put)
+// its model output into the shared native session, and that output is not
+// provably disclosed until its own reply is confirmed — clearing the topic
+// flag under it would let a restart resume undisclosed content. The check
+// is in-memory by design: a restart ends every in-flight round, and the
+// durable flag is exactly what the reopened engine then obeys.
+func (e *Engine) clearSharedRebuildIfQuiescent(convID string) {
+	key := e.sharedTopicKeyOf(convID)
+	if key == "" {
+		return
+	}
+	e.mu.Lock()
+	for _, c := range e.st.st.Convs {
+		if c.busy && feishuSessionKeyLocked(c) == key {
+			e.mu.Unlock()
+			return
+		}
+	}
+	e.mu.Unlock()
+	e.clearSharedRebuild(key)
+}
+
+// sharedTopicKeyOf resolves one conversation's shared-topic session
+// boundary outside a lock (delivery confirmation runs after the round).
+// Empty for non-shared conversations.
+func (e *Engine) sharedTopicKeyOf(convID string) string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return feishuSessionKeyLocked(e.st.st.Convs[convID])
 }
 
 // pendingSharedRebuildLocked reports a pending shared-session invalidation
@@ -156,7 +205,8 @@ func (e *Engine) pendingSharedRebuildLocked(key string) bool {
 }
 
 // clearSharedRebuild drops the topic's pending rebuild flag after a round
-// whose Intake call completed (transport-level success): the rebuild has
+// whose model output is fully confirmed delivered (see
+// clearSharedRebuildIfQuiescent for the concurrent-round guard): the rebuild has
 // happened, and carrying it again would only cause a harmless redundant
 // rebuild. A persist failure restores the flag — keeping it costs one
 // redundant rebuild, losing it would let undisclosed content survive.
