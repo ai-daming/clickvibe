@@ -182,3 +182,132 @@ func TestFsboxVerifyLivePathEntryExactGrantOnly(t *testing.T) {
 		t.Fatalf("PATH directory sibling leaked into the sandbox: %q %q", stdout.String(), stderr.String())
 	}
 }
+
+// TestFsboxVerifyLiveSymlinkedLauncherKeepsPackageContext is the live
+// regression for the production launcher defect: pi (and every other
+// symlinked PATH launcher) resolves through a chain of host symlinks into a
+// Node package bundle. A flat alias bind of the bundle entry file lost the
+// launcher's real path, so Node failed with MODULE_NOT_FOUND; the resolver
+// now grants the canonical file plus a sandbox-visible symlink at the alias
+// spelling. The real pi launcher must report its version inside the fsbox
+// boundary, and an ambient home file outside every grant stays unreadable.
+func TestFsboxVerifyLiveSymlinkedLauncherKeepsPackageContext(t *testing.T) {
+	requireFsboxVerifyHost(t)
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skipf("no home directory on this host: %v", err)
+	}
+	piPath := filepath.Join(home, ".local", "bin", "pi")
+	if fi, err := os.Lstat(piPath); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Skip("real pi symlink launcher not installed on this host")
+	}
+	work := t.TempDir()
+	scratch := t.TempDir()
+	env, toolPath, err := verifyAttemptEnv(work, scratch)
+	if err != nil {
+		t.Fatalf("verify attempt environment: %v", err)
+	}
+	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
+		Name: "pi-version",
+		Argv: []string{"pi", "--version"},
+	}, 120*time.Second)
+	if res.Outcome != p.PlatformVerifyPassed || res.ExitCode == nil || *res.ExitCode != 0 {
+		t.Fatalf("real pi launcher failed inside the boundary: %+v", res)
+	}
+
+	// Harmless adjacent denial: the ambient home file next to the granted
+	// tool trees (never a grant) must stay unreadable through the launcher
+	// entry, and the alias spelling must resolve to the canonical file.
+	ambient := filepath.Join(home, ".profile")
+	if _, err := os.Stat(ambient); err == nil {
+		boxed, err := verifySandboxArgv([]string{"/bin/sh", "-c",
+			"cat " + ambient + " 2>/dev/null && echo AMBIENT-READ; " +
+				"test -L " + piPath + " && echo LINK-RESOLVES; " +
+				"readlink -f " + piPath + " | grep -q cli.js && echo REALPATH-KEPT"},
+			work, []string{scratch}, toolPath)
+		if err != nil {
+			t.Fatalf("verify sandbox argv: %v", err)
+		}
+		cmd := exec.Command(boxed[0], boxed[1:]...)
+		cmd.Dir = work
+		cmd.Env = env
+		var out strings.Builder
+		cmd.Stdout, cmd.Stderr = &out, &out
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("sandboxed probe: %v\noutput: %s", err, out.String())
+		}
+		if strings.Contains(out.String(), "AMBIENT-READ") {
+			t.Fatalf("ambient home file leaked into the sandbox: %q", out.String())
+		}
+		if !strings.Contains(out.String(), "LINK-RESOLVES") || !strings.Contains(out.String(), "REALPATH-KEPT") {
+			t.Fatalf("alias spelling lost its symlink semantics: %q", out.String())
+		}
+	}
+}
+
+// TestFsboxVerifyLiveChildToolDiscovery runs the authorized child tools the
+// way the acceptance command reaches them — through /bin/sh and the
+// controlled PATH — and requires each present tool to run under the shared
+// boundary with its verified companion roots.
+func TestFsboxVerifyLiveChildToolDiscovery(t *testing.T) {
+	requireFsboxVerifyHost(t)
+	var probes []string
+	for _, probe := range []struct{ name, argv string }{
+		{"go", "go version"},
+		{"npm", "npm --version"},
+		{"node", "node --version"},
+		{"pi", "pi --version"},
+		{"claude", "claude --version"},
+		{"codex", "codex --version"},
+	} {
+		if _, err := exec.LookPath(probe.name); err != nil {
+			continue // not installed on this host: nothing to verify
+		}
+		probes = append(probes, probe.argv+" >/dev/null 2>&1 && echo "+probe.name+"-OK; ")
+	}
+	if len(probes) == 0 {
+		t.Skip("no authorized child tools installed on this host")
+	}
+	work := t.TempDir()
+	scratch := t.TempDir()
+	env, toolPath, err := verifyAttemptEnv(work, scratch)
+	if err != nil {
+		t.Fatalf("verify attempt environment: %v", err)
+	}
+	script := strings.Join(probes, "")
+	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
+		Name: "child-tools",
+		Argv: []string{"/bin/sh", "-c", script},
+	}, 180*time.Second)
+	if res.Outcome != p.PlatformVerifyPassed || res.ExitCode == nil || *res.ExitCode != 0 {
+		t.Fatalf("child tool discovery failed under the boundary: %+v", res)
+	}
+	// Capture the per-tool markers directly.
+	boxed, err := verifySandboxArgv([]string{"/bin/sh", "-c", script}, work, []string{scratch}, toolPath)
+	if err != nil {
+		t.Fatalf("verify sandbox argv: %v", err)
+	}
+	cmd := exec.Command(boxed[0], boxed[1:]...)
+	cmd.Dir = work
+	cmd.Env = env
+	var out strings.Builder
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("sandboxed child tools: %v\noutput: %s", err, out.String())
+	}
+	for _, probe := range []struct{ name, argv string }{
+		{"go", "go version"},
+		{"npm", "npm --version"},
+		{"node", "node --version"},
+		{"pi", "pi --version"},
+		{"claude", "claude --version"},
+		{"codex", "codex --version"},
+	} {
+		if _, err := exec.LookPath(probe.name); err != nil {
+			continue
+		}
+		if !strings.Contains(out.String(), probe.name+"-OK") {
+			t.Fatalf("authorized child tool %q did not run under the boundary: %q", probe.name, out.String())
+		}
+	}
+}
