@@ -56,12 +56,14 @@ func entries[T any](dir string) ([]T, error) {
 	}
 	return rows, nil
 }
+func recordPath(dir, id string) string {
+	return filepath.Join(dir, fmt.Sprintf("%020d-%s.json", time.Now().UnixNano(), hash(id)))
+}
 func (s *Server) record(dir, id string, v any) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	path := filepath.Join(dir, fmt.Sprintf("%020d-%s.json", time.Now().UnixNano(), hash(id)))
-	return s.atomicWrite(path, v)
+	return s.atomicWrite(recordPath(dir, id), v)
 }
 func (s *Server) logdir(name, id string) string {
 	return filepath.Join(s.root, "events", hash(name, id))

@@ -10,9 +10,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"iter"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -667,4 +671,195 @@ func TestStatusProjectTasksDependencyActual(t *testing.T) {
 	s.setBlockedWait(s.projects["demo"], "d1", "等待依赖 demo#d2", []string{"demo#d2"})
 	_, v = tasksGet(h, "?project_tasks=1")
 	assertTasksRow(t, v, "demo", 0, 18)
+}
+
+type statusPagerHost struct {
+	*fixture
+	mu         sync.Mutex
+	listCalls  int
+	seenSince  time.Time
+	seenPrior  []string
+	seenCtxDL  time.Time
+	openErr    error
+	onOpen     func(ctx context.Context)
+}
+
+func (h *statusPagerHost) List(ctx context.Context) ([]p.Issue, error) {
+	h.mu.Lock()
+	h.listCalls++
+	h.mu.Unlock()
+	return h.fixture.List(ctx)
+}
+
+func (h *statusPagerHost) OpenIssues(ctx context.Context, since time.Time, prior []string) iter.Seq2[[]p.Issue, error] {
+	return func(yield func([]p.Issue, error) bool) {
+		if h.onOpen != nil {
+			h.onOpen(ctx)
+		}
+		h.mu.Lock()
+		h.seenSince = since
+		h.seenPrior = slices.Clone(prior)
+		if dl, ok := ctx.Deadline(); ok {
+			h.seenCtxDL = dl
+		}
+		err := h.openErr
+		h.mu.Unlock()
+		if err != nil {
+			yield(nil, err)
+			return
+		}
+		h.fixture.mu.Lock()
+		all := slices.Clone(h.fixture.issues)
+		h.fixture.mu.Unlock()
+		priorSet := make(map[string]bool, len(prior))
+		for _, id := range prior {
+			priorSet[id] = true
+		}
+		var page []p.Issue
+		for _, iss := range all {
+			if since.IsZero() || iss.CreatedAt.After(since) || priorSet[iss.ID] {
+				page = append(page, iss)
+			}
+		}
+		yield(page, nil)
+	}
+}
+
+// TestStatusProjectTasksUsesEnrolledPagerAndPrior verifies that
+// prefetchAvailability reuses Claim's OpenIssues(since, prior) path for
+// IssuePager hosts instead of falling back to an unfiltered List(), and
+// scopes OpenIssues failures to the affected project.
+func TestStatusProjectTasksUsesEnrolledPagerAndPrior(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	enrolledAt := base.Add(24 * time.Hour)
+
+	demo := p.Project{Name: "demo", Kind: "local", Path: testRepo(t), Base: "main"}
+	other := p.Project{Name: "other", Kind: "local", Path: testRepo(t), Base: "main"}
+	fd := &statusPagerHost{
+		fixture: &fixture{
+			issues: []p.Issue{
+				{ID: "old-ignored", Title: "legacy", Body: "goal", CreatedAt: base},
+				{ID: "old-prior", Title: "prior", Body: "goal", CreatedAt: base.Add(time.Hour)},
+				{ID: "new-open", Title: "new", Body: "goal", CreatedAt: enrolledAt.Add(time.Hour)},
+			},
+			base: seed.base,
+		},
+	}
+	fo := &statusPagerHost{
+		fixture: &fixture{
+			issues: []p.Issue{{ID: "o1", Title: "other", Body: "goal", CreatedAt: enrolledAt.Add(time.Hour)}},
+			base:   seed.base,
+		},
+	}
+
+	root := t.TempDir()
+	s, err := New(root, []p.Project{demo, other}, map[string]p.Host{"demo": fd, "other": fo}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := newClock()
+	s.now = clock.Now
+
+	// Write enrollment markers and a tracked Prior decision for old-prior.
+	if err := s.atomicWrite(filepath.Join(root, "enrolled-"+hash(demo.Name, demo.Path, demo.Repo)), enrollment{At: enrolledAt}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.atomicWrite(filepath.Join(root, "enrolled-"+hash(other.Name, other.Path, other.Repo)), enrollment{At: enrolledAt}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Enroll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&decision{Seq: 1, Prior: &priorIssue{ID: "old-prior", CreatedAt: base.Add(time.Hour)}}).save(context.Background(), demo, "old-prior"); err != nil {
+		t.Fatal(err)
+	}
+
+	h := s.Handler("private", "admin", "pass", &deskProbe{})
+	_, v := tasksGet(h, "?project_tasks=1")
+	assertTasksRow(t, v, "demo", 0, 2) // old-prior + new-open; old-ignored filtered by since
+	assertTasksRow(t, v, "other", 0, 1)
+
+	fd.mu.Lock()
+	if fd.listCalls != 0 {
+		t.Fatalf("expected OpenIssues pager instead of List, got %d List calls", fd.listCalls)
+	}
+	if !fd.seenSince.Equal(enrolledAt) {
+		t.Fatalf("expected since=%v, got %v", enrolledAt, fd.seenSince)
+	}
+	if !slices.Equal(fd.seenPrior, []string{"old-prior"}) {
+		t.Fatalf("expected prior=[old-prior], got %v", fd.seenPrior)
+	}
+	// Verify project_tasks=1 gets the extended remote-read timeout budget.
+	remaining := time.Until(fd.seenCtxDL)
+	fd.mu.Unlock()
+	if remaining <= statusScanTimeout {
+		t.Fatalf("project_tasks=1 deadline remaining %v must exceed statusScanTimeout %v", remaining, statusScanTimeout)
+	}
+
+	// Failure path: OpenIssues error is scoped to the failing project and does
+	// not break sibling projects.
+	fd.mu.Lock()
+	fd.openErr = context.DeadlineExceeded
+	fd.mu.Unlock()
+	_, v = tasksGet(h, "?project_tasks=1")
+	assertTasksRow(t, v, "other", 0, 1)
+	for _, row := range derefTasks(v.ProjectTasks) {
+		if row.Project == "demo" {
+			if row.Available != nil || row.AvailableError == nil || !strings.Contains(*row.AvailableError, "待领取统计读取失败") {
+				t.Fatalf("expected scoped available_error on demo, got %+v", row)
+			}
+		}
+	}
+}
+
+// TestStatusProjectTasksPrefetchParallel verifies that per-project availability
+// reads execute concurrently rather than serially: two projects rendezvous
+// inside OpenIssues and would deadlock if executed sequentially.
+func TestStatusProjectTasksPrefetchParallel(t *testing.T) {
+	t.Parallel()
+	demo := p.Project{Name: "demo", Kind: "local", Path: testRepo(t), Base: "main"}
+	zeta := p.Project{Name: "zeta", Kind: "local", Path: testRepo(t), Base: "main"}
+	demoStarted := make(chan struct{})
+	zetaStarted := make(chan struct{})
+	fd := &statusPagerHost{
+		fixture: &fixture{issues: []p.Issue{{ID: "d1", Title: "work", Body: "goal"}}, base: seed.base},
+		onOpen: func(ctx context.Context) {
+			close(demoStarted)
+			select {
+			case <-zetaStarted:
+			case <-ctx.Done():
+			}
+		},
+	}
+	fz := &statusPagerHost{
+		fixture: &fixture{issues: []p.Issue{{ID: "z1", Title: "work", Body: "goal"}, {ID: "z2", Title: "work", Body: "goal"}}, base: seed.base},
+		onOpen: func(ctx context.Context) {
+			close(zetaStarted)
+			select {
+			case <-demoStarted:
+			case <-ctx.Done():
+			}
+		},
+	}
+	s, err := New(t.TempDir(), []p.Project{demo, zeta}, map[string]p.Host{"demo": fd, "zeta": fz}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := s.Handler("private", "admin", "pass", &deskProbe{})
+	reqCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	r := httptest.NewRequest("GET", "/api/status?project_tasks=1", nil).WithContext(reqCtx)
+	r.SetBasicAuth("admin", "pass")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	var v statusView
+	if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
+		t.Fatal(err)
+	}
+	assertTasksRow(t, v, "demo", 0, 1)
+	assertTasksRow(t, v, "zeta", 0, 2)
 }

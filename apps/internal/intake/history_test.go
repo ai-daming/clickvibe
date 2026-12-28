@@ -388,6 +388,10 @@ func TestStaleTriggerProducesNoStaleDraftOrReply(t *testing.T) {
 // 2) Cross-turn recovery bounds, two ends, partial/failed reads
 // ---------------------------------------------------------------------------
 
+// Full scoped main-discussion bootstrap (#998): a truncated window is
+// backfilled completely from the archive — no 20/60 bound, no omitted
+// middle; exhausting the paging budget would be a reported gap, never a
+// silent trim. A short ordinary round stays read-free.
 func TestRecoveryPreservesBothEndsAndAppliesBounds(t *testing.T) {
 	const total = 1300
 	original := "原始约定：复制地址栏就能直达对应的项目和工单页面"
@@ -429,24 +433,19 @@ func TestRecoveryPreservesBothEndsAndAppliesBounds(t *testing.T) {
 		Messages: nil,
 	}
 	reader := &fakeArchiveReader{records: records}
-	rec := recoverConversation(context.Background(), reader, nil, q, hist)
-	if len(rec.Blocking) != 0 {
-		t.Fatalf("successful bounded recovery must not block: %+v", rec.Blocking)
-	}
-	if len(rec.Notes) == 0 || !strings.Contains(strings.Join(rec.Notes, " "), "已回查") {
-		t.Fatalf("recovery must report what was recovered: %+v", rec.Notes)
-	}
+	rec := recoverConversation(context.Background(), reader, nil, q, hist, false, false, 0, "")
 	joinedNotes := strings.Join(rec.Notes, " ")
-	if !strings.Contains(joinedNotes, "省略历史中段") || !strings.Contains(joinedNotes, "5 条") {
-		t.Fatalf("bound must report the omitted middle count honestly: %v", rec.Notes)
+	if !strings.Contains(joinedNotes, "已回查") || !strings.Contains(joinedNotes, "1275 条") {
+		t.Fatalf("recovery must report the full backfill honestly: %v", rec.Notes)
 	}
-	// The recovered history keeps all recent window messages plus at most
-	// recoverMaxMessages pre-window messages.
-	if len(rec.Hist) > recentWindow+recoverMaxMessages {
-		t.Fatalf("recovered history %d exceeds bound %d", len(rec.Hist), recentWindow+recoverMaxMessages)
+	if strings.Contains(joinedNotes, "省略历史中段") {
+		t.Fatalf("no middle may be omitted under full bootstrap: %v", rec.Notes)
 	}
-	if len(rec.Hist) < recentWindow+30 {
-		t.Fatalf("recovered history unexpectedly short: %d", len(rec.Hist))
+	// Every message of the conversation is present exactly once, in
+	// chronological order — including the earliest agreement and the
+	// mid-conversation correction the old 20/60 window used to drop.
+	if len(rec.Hist) != total {
+		t.Fatalf("full bootstrap must recover all %d messages, got %d", total, len(rec.Hist))
 	}
 	seenText := map[string]int{}
 	for _, m := range rec.Hist {
@@ -473,14 +472,14 @@ func TestRecoveryPreservesBothEndsAndAppliesBounds(t *testing.T) {
 	if !(idx(original) < idx(oldSuggestion) && idx(oldSuggestion) < idx(correction)) {
 		t.Fatalf("recovered history must stay chronological: orig=%d sug=%d corr=%d", idx(original), idx(oldSuggestion), idx(correction))
 	}
-	if len(reader.queries) > recoverMaxPages+4 {
+	if len(reader.queries) > 10 {
 		t.Fatalf("recovery reads must stay bounded: %d queries %v", len(reader.queries), reader.queries)
 	}
 	// A short history reads no archived messages: the recent window was not
 	// truncated, so only on-demand call-evidence recovery may run.
 	short := hist[len(hist)-5:]
 	reader2 := &fakeArchiveReader{records: records}
-	rec2 := recoverConversation(context.Background(), reader2, nil, q, short)
+	rec2 := recoverConversation(context.Background(), reader2, nil, q, short, false, false, 0, "")
 	for _, query := range reader2.queries {
 		if strings.Contains(query, "kind="+protocol.IntakeKindMessage) {
 			t.Fatalf("short history must not read archived messages: %v", reader2.queries)
@@ -495,11 +494,11 @@ func TestRecoveryPreservesBothEndsAndAppliesBounds(t *testing.T) {
 	unauthQ := q
 	unauthQ.ArchiveToken = ""
 	unauthQ.IntakeScope = nil
-	rec3 := recoverConversation(context.Background(), reader3, nil, unauthQ, short)
+	rec3 := recoverConversation(context.Background(), reader3, nil, unauthQ, short, false, false, 0, "")
 	if reader3.calls != 0 {
 		t.Fatalf("unauthenticated short history must make zero archive requests: %d", reader3.calls)
 	}
-	if len(rec3.Blocking) != 0 || len(rec3.Evidence) != 0 {
+	if len(rec3.Evidence) != 0 {
 		t.Fatalf("unauthenticated short history must stay read-free and unblocked: %+v", rec3)
 	}
 	// A full carried window without archive credentials also makes zero
@@ -511,15 +510,18 @@ func TestRecoveryPreservesBothEndsAndAppliesBounds(t *testing.T) {
 	if len(full) != 21 {
 		t.Fatalf("fixture must carry 21 messages: %d", len(full))
 	}
-	rec4 := recoverConversation(context.Background(), reader4, nil, unauthQ, full)
+	rec4 := recoverConversation(context.Background(), reader4, nil, unauthQ, full, false, false, 0, "")
 	if reader4.calls != 0 {
 		t.Fatalf("unauthenticated full window must make zero archive requests: %d", reader4.calls)
 	}
-	if len(rec4.Blocking) != 0 || len(rec4.Hist) != 21 {
+	if len(rec4.Hist) != 21 {
 		t.Fatalf("unauthenticated full window must keep carried history without gaps: %+v", rec4)
 	}
 }
 
+// Archived-message backfill failures are non-blocking gaps (notes only):
+// missing discussion memory degrades the prompt but never pauses a write
+// by itself. Usable window and dropped request messages survive.
 func TestRecoveryFailureKeepsUsableDataAndReportsGaps(t *testing.T) {
 	original := "原始约定：复制地址栏直达工单页面"
 	recent := "近期更正：示例域名只作说明"
@@ -535,10 +537,7 @@ func TestRecoveryFailureKeepsUsableDataAndReportsGaps(t *testing.T) {
 	hist := append(append([]message(nil), dropped...), window...)
 	q := dialog.Request{Scope: "s", Project: "demo", ArchiveToken: "at-test", IntakeScope: testArchiveScope()}
 	reader := &fakeArchiveReader{err: &intakeapi.Failure{Operation: "archive/records", Reason: "upstream HTTP 502"}}
-	rec := recoverConversation(context.Background(), reader, nil, q, hist)
-	if len(rec.Blocking) == 0 {
-		t.Fatalf("failed recovery must expose a blocking gap: %+v", rec)
-	}
+	rec := recoverConversation(context.Background(), reader, nil, q, hist, false, false, 0, "")
 	noteText := strings.Join(rec.Notes, " ")
 	if !strings.Contains(noteText, "回读失败") || !strings.Contains(noteText, "upstream HTTP 502") {
 		t.Fatalf("gap must be reported with bounded redacted cause: %v", rec.Notes)
@@ -555,13 +554,13 @@ func TestRecoveryFailureKeepsUsableDataAndReportsGaps(t *testing.T) {
 	}
 	// A reader failure without a Failure envelope must not leak raw text.
 	reader2 := &fakeArchiveReader{err: errors.New("connection refused secret-token")}
-	rec2 := recoverConversation(context.Background(), reader2, nil, q, hist)
-	allNotes := strings.Join(rec2.Notes, " ") + " " + strings.Join(rec2.Blocking, " ")
+	rec2 := recoverConversation(context.Background(), reader2, nil, q, hist, false, false, 0, "")
+	allNotes := strings.Join(rec2.Notes, " ")
 	if strings.Contains(allNotes, "secret-token") {
 		t.Fatalf("raw error leaked into gap note: %q", allNotes)
 	}
-	if len(rec2.Blocking) == 0 || !strings.Contains(allNotes, "回读失败") {
-		t.Fatalf("unknown failure must still report an honest gap: %v %v", rec2.Notes, rec2.Blocking)
+	if !strings.Contains(allNotes, "读取失败（原因未明）") {
+		t.Fatalf("unknown failure must still report an honest non-blocking gap: %v", rec2.Notes)
 	}
 	// Partial error: the early page read succeeded, the later read failed;
 	// earlier usable messages must survive alongside the gap.
@@ -571,10 +570,7 @@ func TestRecoveryFailureKeepsUsableDataAndReportsGaps(t *testing.T) {
 		partial = append(partial, msgRecord(fmt.Sprintf("old-%d", i), int64(i), "in", "user", fmt.Sprintf("旧消息%d", i)))
 	}
 	reader3 := &fakeArchiveReader{records: partial, err: &intakeapi.Failure{Operation: "archive/records", Reason: "upstream HTTP 503"}, failAfter: 1}
-	rec3 := recoverConversation(context.Background(), reader3, nil, q, hist)
-	if len(rec3.Blocking) == 0 {
-		t.Fatalf("partial error must still report a blocking gap")
-	}
+	rec3 := recoverConversation(context.Background(), reader3, nil, q, hist, false, false, 0, "")
 	joined3 := ""
 	for _, m := range rec3.Hist {
 		joined3 += m.Text + "\n"
@@ -608,10 +604,7 @@ func TestRecoverRepositoryEvidenceVerifiesCurrentSnapshot(t *testing.T) {
 	t.Run("verified identical", func(t *testing.T) {
 		reader := &fakeArchiveReader{records: []protocol.IntakeRecord{call}}
 		src := &fakeEvidenceSource{files: map[string]string{appPath: current}}
-		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist)
-		if len(rec.Blocking) != 0 {
-			t.Fatalf("verified evidence must not block: %+v", rec.Blocking)
-		}
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, false, 0, "")
 		if len(rec.Evidence) != 1 || rec.Evidence[0].Status != "verified" || rec.Evidence[0].Tool != "cv_read" || rec.Evidence[0].Path != appPath {
 			t.Fatalf("unexpected evidence: %+v", rec.Evidence)
 		}
@@ -645,10 +638,7 @@ func TestRecoverRepositoryEvidenceVerifiesCurrentSnapshot(t *testing.T) {
 		changed := "export default function App() { return <Routes><NewShareRoute/></Routes> } // CURRENT"
 		reader := &fakeArchiveReader{records: []protocol.IntakeRecord{call}}
 		src := &fakeEvidenceSource{files: map[string]string{appPath: changed}}
-		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist)
-		if len(rec.Blocking) != 0 {
-			t.Fatalf("version change verified against current snapshot is resolved, not blocking: %+v", rec.Blocking)
-		}
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, false, 0, "")
 		if len(rec.Evidence) != 1 || rec.Evidence[0].Status != "changed" || rec.Evidence[0].Current != changed {
 			t.Fatalf("expected changed evidence with current result: %+v", rec.Evidence)
 		}
@@ -665,16 +655,138 @@ func TestRecoverRepositoryEvidenceVerifiesCurrentSnapshot(t *testing.T) {
 		}
 	})
 
-	t.Run("source verification failure is an unverified blocking gap", func(t *testing.T) {
+	t.Run("source verification failure is unverified: notes on ordinary rounds", func(t *testing.T) {
 		reader := &fakeArchiveReader{records: []protocol.IntakeRecord{call}}
 		src := &fakeEvidenceSource{files: map[string]string{appPath: current}, fail: map[string]bool{appPath: true}}
-		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist)
-		if len(rec.Blocking) == 0 || len(rec.Evidence) != 1 || rec.Evidence[0].Status != "unverified" {
-			t.Fatalf("failed current verification must be unverified and blocking: %+v %+v", rec.Evidence, rec.Blocking)
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, false, 0, "")
+		if len(rec.Evidence) != 1 || rec.Evidence[0].Status != "unverified" {
+			t.Fatalf("failed current verification must be unverified: %+v", rec.Evidence)
+		}
+		if !strings.Contains(strings.Join(rec.Notes, " "), "核实归档证据失败") {
+			t.Fatalf("verification gap must stay visible in the notes: %v", rec.Notes)
 		}
 		raw := buildDiscussPromptWithContext("demo", rec.Hist, nil, rec)
 		if !strings.Contains(raw, "未核实") || strings.Contains(raw, "已核实，与当前项目快照一致（版本相同）") {
 			t.Fatalf("unverified evidence must not claim verification: %s", raw)
+		}
+	})
+
+	t.Run("previously declared but irrelevant archived gap never gates the write (#995)", func(t *testing.T) {
+		startQ := q
+		startQ.Start = true
+		// The archived read once declared itself creation evidence, but it is
+		// no longer relevant to the current write. Its snapshot verification
+		// failure stays a visible unverified note; an old declaration never
+		// becomes a current-round barrier.
+		declared := callRecord("m-early:call:02:discussion", 52, "2026-12-26T06:00:00Z", "scripted-model", "scripted-cli",
+			protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"` + appPath + `","start":1,"operations":["create"]}`, Output: toolOutput(archived, false)})
+		reader := &fakeArchiveReader{records: []protocol.IntakeRecord{declared}}
+		src := &fakeEvidenceSource{files: map[string]string{appPath: current}, fail: map[string]bool{appPath: true}}
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, startQ, hist, false, false, 0, "")
+		if len(rec.Evidence) != 1 || rec.Evidence[0].Status != "unverified" {
+			t.Fatalf("previously declared evidence must stay honest unverified: %+v", rec.Evidence)
+		}
+		if !strings.Contains(strings.Join(rec.Notes, " "), "核实归档证据失败") {
+			t.Fatalf("the gap must stay visible as a bounded note: %v", rec.Notes)
+		}
+		raw := buildDiscussPromptWithContext("demo", rec.Hist, nil, rec)
+		if strings.Contains(raw, "不会提交草稿或建单") {
+			t.Fatalf("an archived gap must never render as a write barrier: %s", raw)
+		}
+	})
+
+	t.Run("undeclared archival verification failure never blocks an operation round (#995)", func(t *testing.T) {
+		startQ := q
+		startQ.Start = true
+		// The archived read is exploratory (no operations marker): an
+		// unrelated or legacy read whose snapshot verification fails stays a
+		// visible note and never pauses the write by itself.
+		reader := &fakeArchiveReader{records: []protocol.IntakeRecord{call}}
+		src := &fakeEvidenceSource{files: map[string]string{appPath: current}, fail: map[string]bool{appPath: true}}
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, startQ, hist, false, false, 0, "")
+		if len(rec.Evidence) != 1 || rec.Evidence[0].Status != "unverified" {
+			t.Fatalf("undeclared unverified evidence must stay honest: %+v", rec.Evidence)
+		}
+		if !strings.Contains(strings.Join(rec.Notes, " "), "核实归档证据失败") {
+			t.Fatalf("the gap must stay visible in the notes: %v", rec.Notes)
+		}
+	})
+
+	t.Run("ranged-read identity keeps line-scoped provenance (#998)", func(t *testing.T) {
+		// Two reads of one path from different starts are two distinct
+		// targets: the later whole-file read must not erase the earlier
+		// line-scoped evidence, and both keep their own verification.
+		wide := callRecord("call-wide", 60, "2026-12-26T06:10:00Z", "m", "c",
+			protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"` + appPath + `","start":1}`, Output: toolOutput(archived, false)})
+		lines := callRecord("call-lines", 50, "2026-12-26T06:00:00Z", "m", "c",
+			protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"` + appPath + `","start":40}`, Output: toolOutput(archived, false)})
+		reader := &fakeArchiveReader{records: []protocol.IntakeRecord{lines, wide}}
+		src := &fakeEvidenceSource{files: map[string]string{appPath: current}}
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, false, 0, "")
+		if len(rec.Evidence) != 2 {
+			t.Fatalf("both ranges must stay separate evidence: %+v", rec.Evidence)
+		}
+		raw := buildDiscussPromptWithContext("demo", rec.Hist, nil, rec)
+		if !strings.Contains(raw, "### cv_read 读取文件 "+appPath+"（自第 40 行起）") {
+			t.Fatalf("line-scoped evidence must keep its range in the label: %s", raw)
+		}
+		if strings.Count(raw, "已核实，与当前项目快照一致（版本相同）") != 2 {
+			t.Fatalf("each range must be verified on its own: %s", raw)
+		}
+	})
+
+	t.Run("start parsed once from full Input before clipping (#998)", func(t *testing.T) {
+		// The stored display Input is clipped at 300 runes; the start line
+		// sits beyond the clip boundary in the full archived Input, so
+		// verification, identity and label must use the value parsed once
+		// from the full Input.
+		longPath := "very/deeply/nested/" + strings.Repeat("segment/", 40) + "target.go"
+		if len(longPath) <= 300 {
+			t.Fatalf("fixture path must exceed the display clip bound: %d", len(longPath))
+		}
+		longCall := callRecord("call-long", 70, "2026-12-26T06:20:00Z", "m", "c",
+			protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"` + longPath + `","start":276}`, Output: toolOutput(archived, false)})
+		reader := &fakeArchiveReader{records: []protocol.IntakeRecord{longCall}}
+		src := &fakeEvidenceSource{files: map[string]string{longPath: current}}
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, false, 0, "")
+		if len(rec.Evidence) != 1 || rec.Evidence[0].Status != "verified" || rec.Evidence[0].Start != 276 {
+			t.Fatalf("start must be parsed from the full Input and drive verification: %+v", rec.Evidence)
+		}
+		if len(src.reads) == 0 || src.reads[0] != longPath {
+			t.Fatalf("current snapshot read must target the full path: %v", src.reads)
+		}
+		raw := buildDiscussPromptWithContext("demo", rec.Hist, nil, rec)
+		if !strings.Contains(raw, "### cv_read 读取文件 "+longPath+"（自第 276 行起）") {
+			t.Fatalf("label must carry the start parsed from the full Input: %s", raw)
+		}
+	})
+
+	t.Run("no literal evidence filtering and no count cap (#995)", func(t *testing.T) {
+		// The user discussed auth middleware without ever naming the file;
+		// the old literal filter dropped this read and the #995 issue body
+		// then wrongly claimed the auth entry was unverified.
+		authPath := "apps/internal/server/http.go"
+		var records []protocol.IntakeRecord
+		for i := 1; i <= 12; i++ {
+			records = append(records, callRecord(fmt.Sprintf("call-%02d", i), int64(i), "t", "m", "c",
+				protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"doc` + fmt.Sprint(i) + `.md"}`, Output: toolOutput("文档内容", false)}))
+		}
+		records = append(records, callRecord("auth-call", 99, "2026-12-26T06:00:00Z", "m", "c",
+			protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"` + authPath + `","start":1}`, Output: toolOutput(current, false)}))
+		reader := &fakeArchiveReader{records: records}
+		src := &fakeEvidenceSource{files: map[string]string{authPath: current}}
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, false, 0, "")
+		foundAuth := false
+		for _, it := range rec.Evidence {
+			if it.Path == authPath && it.Status == "verified" {
+				foundAuth = true
+			}
+		}
+		if !foundAuth {
+			t.Fatalf("archived auth-source evidence must survive without literal filtering (#995): %+v", rec.Evidence)
+		}
+		if len(rec.Evidence) != 13 {
+			t.Fatalf("no evidence count cap may drop archived reads (#998): got %d", len(rec.Evidence))
 		}
 	})
 
@@ -688,7 +800,7 @@ func TestRecoverRepositoryEvidenceVerifiesCurrentSnapshot(t *testing.T) {
 				histWithClaim[i].Seq = int64(101 + i)
 			}
 		}
-		rec := recoverConversation(context.Background(), reader, nil, q, histWithClaim)
+		rec := recoverConversation(context.Background(), reader, nil, q, histWithClaim, false, false, 0, "")
 		if len(rec.Evidence) != 0 {
 			t.Fatalf("archived assistant text must not become tool evidence: %+v", rec.Evidence)
 		}
@@ -709,7 +821,7 @@ func TestRecoverRepositoryEvidenceVerifiesCurrentSnapshot(t *testing.T) {
 			protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"missing.ts"}`, Output: toolOutput("failed read", true)})
 		reader := &fakeArchiveReader{records: []protocol.IntakeRecord{longCall}}
 		src := &fakeEvidenceSource{files: map[string]string{appPath: long}}
-		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist)
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, false, 0, "")
 		if len(rec.Evidence) != 1 || rec.Evidence[0].Tool != "cv_read" {
 			t.Fatalf("only successful repository evidence should be kept: %+v", rec.Evidence)
 		}
@@ -790,7 +902,7 @@ func shareLongHistoryFixture(t *testing.T) ([]protocol.IntakeRecord, []dialog.Me
 	records := []protocol.IntakeRecord{
 		attRecord("att-mat-9", "share.png"),
 		callRecord("m-orig:call:01:discussion", 1001, "2026-12-26T06:00:00Z", "scripted-model", "scripted-cli",
-			protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"apps/web-console/src/App.tsx","start":1}`, Output: toolOutput(appTSX, false)}),
+			protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"apps/web-console/src/App.tsx","start":1,"operations":["create"]}`, Output: toolOutput(appTSX, false)}),
 	}
 	var winMsgs []dialog.Message
 	for _, sp := range specs {
@@ -966,12 +1078,16 @@ func TestShareRequestVersionAndGapCases(t *testing.T) {
 		}
 	})
 
-	t.Run("archive failure blocks write and keeps usable window", func(t *testing.T) {
+	t.Run("archival scan failure is a non-blocking gap; the write gate stays with declared reads (#995)", func(t *testing.T) {
+		// An unrelated archival failure (the history scan failing) must not
+		// pause the whole Start: the round proceeds on the usable window,
+		// reports the gap honestly, and the write gate remains with the
+		// current round's own declared reads (roundGuard).
 		backend, srv := newBackend(t)
 		backend.setSource(map[string]string{appPath: currentApp})
 		backend.setRecords(records...)
 		backend.setFailArchiveRecords(true)
-		createArgs, _ := json.Marshal(map[string]any{"title": "不应写入", "body": expectedShareBody})
+		createArgs, _ := json.Marshal(map[string]any{"title": "分享链接直达对应项目和工单页面", "body": expectedShareBody})
 		dump := filepath.Join(t.TempDir(), "prompt.txt")
 		t.Setenv("PROMPT_DUMP", dump)
 		script := issueTestPromptDumpScript(t, []issueTestTool{
@@ -986,14 +1102,12 @@ func TestShareRequestVersionAndGapCases(t *testing.T) {
 			Messages: window21,
 		}
 		resp := issueTestPostOK(t, h, issueTestToken, q)
-		if creates := backend.createLog(); len(creates) != 0 {
-			t.Fatalf("archive failure affecting confirmed scope must write zero: %+v", creates)
+		creates := backend.createLog()
+		if len(creates) != 1 || creates[0].Body != expectedShareBody {
+			t.Fatalf("an unrelated archival failure must not block the confirmed write: %+v", creates)
 		}
-		if resp.Draft != nil {
-			t.Fatalf("blocked round must not silently return a draft: %+v", resp.Draft)
-		}
-		if resp.Question == "" || !strings.Contains(resp.Question, "未创建工单") || !strings.Contains(resp.Question, "归档") {
-			t.Fatalf("blocked round must show a visible gap: %+v", resp)
+		if resp.Question != "" && strings.Contains(resp.Question, "未创建工单") {
+			t.Fatalf("non-blocking archival gap must not pause the write: %+v", resp)
 		}
 		raw, err := os.ReadFile(dump)
 		if err != nil {
@@ -1013,7 +1127,7 @@ func TestShareRequestVersionAndGapCases(t *testing.T) {
 		}
 	})
 
-	t.Run("current source verification failure blocks write", func(t *testing.T) {
+	t.Run("previously declared archived verification failure stays a note and writes once (#995)", func(t *testing.T) {
 		backend, srv := newBackend(t)
 		backend.setSource(map[string]string{appPath: currentApp})
 		backend.setFailSourcePath(appPath)
@@ -1033,11 +1147,12 @@ func TestShareRequestVersionAndGapCases(t *testing.T) {
 			Messages: window21,
 		}
 		resp := issueTestPostOK(t, h, issueTestToken, q)
-		if creates := backend.createLog(); len(creates) != 0 {
-			t.Fatalf("unverified archived evidence affecting confirmed scope must write zero: %+v", creates)
+		creates := backend.createLog()
+		if len(creates) != 1 || creates[0].Body != expectedShareBody {
+			t.Fatalf("a stale archived declaration must never gate the confirmed write: %+v", creates)
 		}
-		if resp.Draft != nil || resp.Question == "" || !strings.Contains(resp.Question, "未创建工单") || !strings.Contains(resp.Question, "核实归档证据失败") {
-			t.Fatalf("verification failure must show a visible gap and no write: %+v", resp)
+		if resp.Question != "" && strings.Contains(resp.Question, "未创建工单") {
+			t.Fatalf("an archived verification failure must not pause the write: %+v", resp)
 		}
 		raw, err := os.ReadFile(dump)
 		if err != nil {
@@ -1252,7 +1367,7 @@ func TestStartRoundEvidenceFailuresBlockWriteButKeepUsable(t *testing.T) {
 		backend.setFailMaterial("mat-bad")
 		script, outDir := issueTestRecordedToolScript(t, []issueTestTool{
 			{name: "cv_prepare_issue", args: `{}`},
-			{name: "cv_material", args: `{"id":"mat-bad"}`},
+			{name: "cv_material", args: `{"id":"mat-bad","operations":["create"]}`},
 			{name: "cv_material", args: `{"id":"mat-good"}`},
 			{name: "cv_create_issue", args: string(createArgs)},
 		}, "已创建。")
@@ -1291,7 +1406,7 @@ func TestStartRoundEvidenceFailuresBlockWriteButKeepUsable(t *testing.T) {
 		backend.setFailSourcePath("README.md")
 		script := issueTestToolScript(t, []issueTestTool{
 			{name: "cv_prepare_issue", args: `{}`},
-			{name: "cv_read", args: `{"path":"README.md"}`},
+			{name: "cv_read", args: `{"path":"README.md","operations":["create"]}`},
 			{name: "cv_create_issue", args: string(createArgs)},
 		}, "已创建。")
 		h := issueTestHandler(t, srv, script)
@@ -1459,6 +1574,165 @@ func TestStartAfterShortInvestigationUsesCapturedEvidence(t *testing.T) {
 	}
 }
 
+// Real Start handler, #995 contrast (#998): the archived line-scoped auth
+// read keeps its provenance and its verified evidence rides the Start
+// prompt, while an unrelated archival read whose snapshot verification
+// fails — previously declared for the write, now irrelevant — stays a
+// visible note and never blocks the confirmed write.
+func TestStartArchivedEvidenceRetainedWithUnrelatedGap(t *testing.T) {
+	authPath := "apps/internal/server/http.go"
+	authFile := strings.Repeat("// filler line\n", 39) + "func requireOperator(r *http.Request) (string, bool) { ... } // LINE-40-REGION"
+	authBody := "func requireOperator(r *http.Request) (string, bool) { ... } // LINE-40-REGION"
+	title := "保留认证弹窗的实现依据"
+	body := "## Goal\n- 按已核实的认证入口实现弹窗保留"
+	createArgs, _ := json.Marshal(map[string]any{"title": title, "body": body})
+	backend, srv := newIssueTestBackend(t, "demo")
+	backend.setSource(map[string]string{authPath: authFile, "docs/legacy.md": "旧文档"})
+	backend.setFailSourcePath("docs/legacy.md")
+	authCall := callRecord("m-auth:call:01:discussion", 12, "2026-12-26T05:00:00Z", "scripted-model", "scripted-cli",
+		protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"` + authPath + `","start":40}`, Output: toolOutput(authBody, false)})
+	// An unrelated docs read from the same earlier round that once declared
+	// itself creation evidence; its current snapshot verification now fails
+	// (file changed since), and the stale declaration still never gates the
+	// current write.
+	docsCall := callRecord("m-docs:call:01:discussion", 11, "2026-12-26T05:00:00Z", "scripted-model", "scripted-cli",
+		protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"docs/legacy.md","start":1,"operations":["create"]}`, Output: toolOutput("旧文档内容", false)})
+	backend.setRecords(docsCall, authCall)
+	dump := filepath.Join(t.TempDir(), "prompt.txt")
+	t.Setenv("PROMPT_DUMP", dump)
+	script := issueTestPromptDumpScript(t, []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_create_issue", args: string(createArgs)},
+	}, "已创建工单。")
+	h := issueTestHandler(t, srv, script)
+	q := dialog.Request{
+		Scope: "scope-start-auth-evidence", Project: "demo", NextVersion: 1,
+		Trigger: dialog.Trigger{Kind: dialog.TriggerStart}, ArchiveSeq: 9,
+		ArchiveToken: "at-auth", IntakeScope: testArchiveScope(),
+		Messages: []dialog.Message{
+			{ID: "a-u1", Seq: 6, Role: "user", Text: "先看看认证入口怎么写的，弹窗要保留"},
+			{ID: "a-a1", Seq: 7, Role: "assistant", Text: "已查看认证入口，实现方式清楚。"},
+			{ID: "a-u2", Seq: 8, Role: "user", Text: "按这个范围开工"},
+			{ID: "a-a2", Seq: 9, Role: "assistant", Text: "范围已经清楚，可点击开始开发。"},
+		},
+	}
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	creates := backend.createLog()
+	if len(creates) != 1 || creates[0].Title != title || creates[0].Body != body {
+		t.Fatalf("unrelated archival gap must not block the confirmed write: %+v %+v", creates, resp)
+	}
+	if resp.Question != "" && strings.Contains(resp.Question, "未创建工单") {
+		t.Fatalf("unrelated archival gap must not pause the write: %+v", resp)
+	}
+	raw, err := os.ReadFile(dump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := string(raw)
+	for _, want := range []string{
+		"## Recovered Repository Evidence",
+		"### cv_read 读取文件 " + authPath + "（自第 40 行起）",
+		"call=m-auth:call:01:discussion seq=12",
+		"已核实，与当前项目快照一致（版本相同）",
+		"LINE-40-REGION",
+		// The unrelated gap stays visible as unverified, without blocking.
+		"docs/legacy.md",
+		"未核实",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("start prompt missing archived-evidence entry %q: %s", want, prompt)
+		}
+	}
+}
+
+// Real Start handler, #995 replay in full (#998): the discussion first keeps
+// the auth dialog, is then corrected to default no auth, and the archived
+// line-scoped auth read of http.go starting at line 276 keeps its provenance
+// and rides the Start prompt verified against the current snapshot, while an
+// unrelated historical docs read whose verification fails stays a visible
+// note — and the confirmed write happens exactly once with no
+// "auth entry not yet verified" claim anywhere.
+func TestStartDefaultNoAuthKeepsVerifiedAuthEvidence(t *testing.T) {
+	authPath := "apps/internal/server/http.go"
+	authFile := strings.Repeat("// filler line\n", 275) + "func requireOperator(r *http.Request) (string, bool) { ... } // LINE-276-REGION"
+	authBody := "func requireOperator(r *http.Request) (string, bool) { ... } // LINE-276-REGION"
+	title := "分享直达改为默认免认证"
+	body := "## Goal\n- 按最新更正默认免认证，不再保留认证弹窗；认证入口已按归档证据核实"
+	createArgs, _ := json.Marshal(map[string]any{"title": title, "body": body})
+	backend, srv := newIssueTestBackend(t, "demo")
+	backend.setSource(map[string]string{authPath: authFile, "docs/legacy.md": "旧文档"})
+	backend.setFailSourcePath("docs/legacy.md")
+	// The earlier investigation rounds actually read http.go from line 276
+	// and an unrelated legacy doc; both are archived real tool calls.
+	authCall := callRecord("m-auth:call:01:discussion", 12, "2026-12-26T05:00:00Z", "scripted-model", "scripted-cli",
+		protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"` + authPath + `","start":276}`, Output: toolOutput(authBody, false)})
+	docsCall := callRecord("m-docs:call:01:discussion", 11, "2026-12-26T05:00:00Z", "scripted-model", "scripted-cli",
+		protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"docs/legacy.md","start":1}`, Output: toolOutput("旧文档内容", false)})
+	backend.setRecords(docsCall, authCall)
+	dump := filepath.Join(t.TempDir(), "prompt.txt")
+	t.Setenv("PROMPT_DUMP", dump)
+	script := issueTestPromptDumpScript(t, []issueTestTool{
+		{name: "cv_prepare_issue", args: `{}`},
+		{name: "cv_create_issue", args: string(createArgs)},
+	}, "已按已核实的认证入口创建工单。")
+	h := issueTestHandler(t, srv, script)
+	q := dialog.Request{
+		Scope: "scope-start-default-noauth", Project: "demo", NextVersion: 1,
+		Trigger: dialog.Trigger{Kind: dialog.TriggerStart}, ArchiveSeq: 9,
+		ArchiveToken: "at-auth", IntakeScope: testArchiveScope(),
+		Messages: []dialog.Message{
+			{ID: "r-u1", Seq: 1, Role: "user", Text: "第一轮：认证弹窗要保留"},
+			{ID: "r-a1", Seq: 2, Role: "assistant", Text: "好的，保留认证弹窗。"},
+			{ID: "r-u2", Seq: 3, Role: "user", Text: "更正：改为默认免认证"},
+			{ID: "r-a2", Seq: 4, Role: "assistant", Text: "已更正为默认免认证。"},
+			{ID: "r-u3", Seq: 5, Role: "user", Text: "先核实一下认证入口的实现"},
+			{ID: "r-a3", Seq: 6, Role: "assistant", Text: "已查看认证入口，实现方式清楚。"},
+			{ID: "r-u4", Seq: 8, Role: "user", Text: "按这个范围开工"},
+			{ID: "r-a4", Seq: 9, Role: "assistant", Text: "范围已经清楚，可点击开始开发。"},
+		},
+	}
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if resp.Conflict != "" {
+		t.Fatalf("start with verified archived auth evidence must not conflict: %+v", resp)
+	}
+	creates := backend.createLog()
+	if len(creates) != 1 || creates[0].Title != title || creates[0].Body != body {
+		t.Fatalf("the corrected default-no-auth scope must write exactly once: %+v", creates)
+	}
+	if backend.sourceCallsFor("read") == 0 {
+		t.Fatalf("archived auth evidence must be verified against the current snapshot")
+	}
+	raw, err := os.ReadFile(dump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := string(raw)
+	for _, want := range []string{
+		"## Recovered Repository Evidence",
+		"### cv_read 读取文件 " + authPath + "（自第 276 行起）",
+		"call=m-auth:call:01:discussion seq=12",
+		"已核实，与当前项目快照一致（版本相同）",
+		"LINE-276-REGION",
+		"## Recent Conversation",
+		"保留",
+		"默认免认证",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("start prompt missing verified auth evidence or the correction %q: %s", want, prompt)
+		}
+	}
+	// The unrelated historical read failure stays visible as unverified
+	// without blocking, and the auth entry is never claimed unverified.
+	if !strings.Contains(prompt, "docs/legacy.md") || !strings.Contains(prompt, "未核实") {
+		t.Fatalf("unrelated gap must stay visible as unverified: %s", prompt)
+	}
+	for _, banned := range []string{"认证入口尚未核实", "实际认证入口尚未核实", "不会提交草稿或建单"} {
+		if strings.Contains(prompt, banned) {
+			t.Fatalf("start prompt must not carry %q: %s", banned, prompt)
+		}
+	}
+}
+
 // cappedCallReader models an archive that pages forward from a lower
 // bound and returns at most pageSize records per call, so a forward scan
 // from the beginning caps out before reaching recent records.
@@ -1514,10 +1788,10 @@ func (f *cappedCallReader) ArchiveRecords(_ context.Context, kind string, fromSe
 	return out, nil
 }
 
-// The archive API only pages forward, so when a long conversation caps the
-// early forward scan of archived call evidence, one bounded probe below the
-// carried window recovers the latest candidate-useful cv_read; a probe
-// failure stays an honest blocking gap.
+// Full call-evidence scan (#998): no early-scan cap and no recent-window
+// probe — the latest archived cv_read is always considered and verified
+// against the current snapshot. A scan failure is a coverage gap: it is
+// reported honestly and never blocks, on any round.
 func TestCallEvidenceProbeCoversLatestWhenEarlyScanCaps(t *testing.T) {
 	appPath := "apps/web-console/src/App.tsx"
 	archived := "export default function App() { return <ShareRoute/>; } // LATEST"
@@ -1536,13 +1810,10 @@ func TestCallEvidenceProbeCoversLatestWhenEarlyScanCaps(t *testing.T) {
 	q := dialog.Request{Scope: "s", Project: "demo", ArchiveToken: "at-test", IntakeScope: testArchiveScope()}
 	appTSX := archived
 
-	t.Run("probe recovers the latest call after the early scan caps", func(t *testing.T) {
+	t.Run("full scan recovers the latest call", func(t *testing.T) {
 		reader := &cappedCallReader{records: records, pageSize: recoverPageSize}
 		src := &fakeEvidenceSource{files: map[string]string{appPath: appTSX}}
-		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist)
-		if len(rec.Blocking) != 0 {
-			t.Fatalf("successful probe recovery must not block: %+v", rec.Blocking)
-		}
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, false, 0, "")
 		found := false
 		for _, it := range rec.Evidence {
 			if it.CallKey == "recent-call" && it.Status == "verified" && it.Path == appPath {
@@ -1553,22 +1824,26 @@ func TestCallEvidenceProbeCoversLatestWhenEarlyScanCaps(t *testing.T) {
 			t.Fatalf("latest captured cv_read must be recovered and verified: %+v", rec.Evidence)
 		}
 		joined := strings.Join(rec.Notes, " ")
-		if !strings.Contains(joined, "较早与窗口前最近的一部分") {
-			t.Fatalf("cap note must name both ends honestly: %v", rec.Notes)
-		}
-		if len(reader.queries) > recoverMaxCallPages+1 {
-			t.Fatalf("call-evidence reads must stay within the bounded budget: %v", reader.queries)
+		if strings.Contains(joined, "分页上限") {
+			t.Fatalf("a scan under the paging budget must not report a cap: %v", rec.Notes)
 		}
 	})
 
-	t.Run("probe failure is a blocking gap", func(t *testing.T) {
-		reader := &cappedCallReader{records: records, pageSize: recoverPageSize, failFrom: 1}
-		rec := recoverConversation(context.Background(), reader, nil, q, hist)
-		if len(rec.Blocking) == 0 {
-			t.Fatalf("failed evidence reads must block the write")
-		}
+	t.Run("scan failure stays non-blocking on every round (#995)", func(t *testing.T) {
+		// An archival scan failure is a coverage gap, not a verdict on any
+		// write-critical fact: it never blocks, on an ordinary or an
+		// operation round; the current round's own declared reads gate the
+		// write through the round guard.
+		reader := &fakeArchiveReader{err: &intakeapi.Failure{Operation: "archive/records", Reason: "upstream HTTP 503"}}
+		rec := recoverConversation(context.Background(), reader, nil, q, hist, false, false, 0, "")
 		if !strings.Contains(strings.Join(rec.Notes, " "), "503") {
 			t.Fatalf("gap must carry a bounded redacted cause: %v", rec.Notes)
+		}
+		startQ := q
+		startQ.Start = true
+		rec2 := recoverConversation(context.Background(), reader, nil, startQ, hist, false, false, 0, "")
+		if !strings.Contains(strings.Join(rec2.Notes, " "), "503") {
+			t.Fatalf("the operation round must still report the gap: %v", rec2.Notes)
 		}
 	})
 }
@@ -1599,3 +1874,117 @@ func TestAuthorizationJudgesTriggeringUtteranceOnly(t *testing.T) {
 }
 
 func worddingHelpers(s string) string { return strings.ReplaceAll(s, "\n", "\n> ") }
+
+// ---------------------------------------------------------------------------
+// 4) Native-transport rounds and full bootstrap (#998)
+// ---------------------------------------------------------------------------
+
+// A resumed native session carries the conversation memory: an ordinary
+// round makes zero archive reads. A native operation round still recovers
+// the archived repository evidence the write gate needs.
+func TestNativeRoundSkipsMessageBackfillKeepsEvidence(t *testing.T) {
+	appPath := "apps/internal/server/http.go"
+	archived := "package http // 认证入口"
+	var records []protocol.IntakeRecord
+	for i := 1; i <= 40; i++ {
+		records = append(records, msgRecord(fmt.Sprintf("old-%02d", i), int64(i), "in", "user", fmt.Sprintf("更早消息%d", i)))
+	}
+	records = append(records, callRecord("auth-call", 99, "t", "m", "c",
+		protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"` + appPath + `"}`, Output: toolOutput(archived, false)}))
+	hist := make([]message, 0, 25)
+	for i := 20; i <= 44; i++ {
+		hist = append(hist, message{ID: fmt.Sprintf("old-%02d", i), Seq: int64(i), Role: "user", Text: fmt.Sprintf("更早消息%d", i)})
+	}
+	q := dialog.Request{Scope: "s", Project: "demo", ArchiveToken: "at-test", IntakeScope: testArchiveScope()}
+
+	// A live native session (seen at the archive top) makes only one bounded
+	// catch-up read from its own seen boundary — never a backfill of history
+	// it already carries. seen=0 cannot be native at production (a session
+	// with committed memory always has seen > 0; a preassigned Pi id alone
+	// never counts), so the old zero-read assertion becomes a bounded-read one.
+	reader := &fakeArchiveReader{records: records}
+	rec := recoverConversation(context.Background(), reader, nil, q, hist, true, false, 44, "")
+	if reader.calls != 1 || !strings.Contains(strings.Join(reader.queries, ";"), "from=45") {
+		t.Fatalf("native ordinary round must make exactly one bounded catch-up read: %v", reader.queries)
+	}
+	if len(rec.CatchUp) != 0 || !rec.Complete {
+		t.Fatalf("caught-up native round must carry no catch-up: %+v", rec)
+	}
+	if len(rec.Evidence) != 0 {
+		t.Fatalf("native ordinary round must stay evidence-free: %+v", rec)
+	}
+
+	// Accepted messages archived after the session's seen boundary ride the
+	// next native round once as catch-up (#998 unseen-message contract).
+	readerSeen := &fakeArchiveReader{records: records}
+	recSeen := recoverConversation(context.Background(), readerSeen, nil, q, hist, true, false, 10, "")
+	if !recSeen.Complete || len(recSeen.CatchUp) == 0 {
+		t.Fatalf("native round must catch up accepted unseen messages: %+v", recSeen)
+	}
+
+	startQ := q
+	startQ.Start = true
+	reader2 := &fakeArchiveReader{records: records}
+	src := &fakeEvidenceSource{files: map[string]string{appPath: archived}}
+	rec2 := recoverConversation(context.Background(), reader2, func(context.Context) (protocol.Source, error) { return src, nil }, startQ, hist, true, false, 44, "")
+	found := false
+	for _, k := range reader2.queries {
+		if strings.Contains(k, "kind="+protocol.IntakeKindMessage) && !strings.Contains(k, "from=45") {
+			t.Fatalf("native round must not backfill messages even on Start: %v", reader2.queries)
+		}
+		if strings.Contains(k, "kind="+protocol.IntakeKindCall) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("native Start round must recover archived call evidence: %v", reader2.queries)
+	}
+	auth := false
+	for _, it := range rec2.Evidence {
+		if it.Path == appPath && it.Status == "verified" {
+			auth = true
+		}
+	}
+	if !auth {
+		t.Fatalf("native Start round must keep the verified auth evidence (#995): %+v", rec2.Evidence)
+	}
+}
+
+// The prompt for a native round renders only the current event (plus the
+// system-provided recovery notes), never the history section; archived
+// evidence gaps render as honest notes, never as a write barrier (#995).
+func TestNativePromptSendsCurrentEventOnlyWithRecoveryNotes(t *testing.T) {
+	hist := []message{
+		{ID: "m1", Seq: 1, Role: "user", Text: "第一轮：保留认证弹窗"},
+		{ID: "m2", Seq: 2, Role: "assistant", Text: "好的，保留认证弹窗"},
+	}
+	cur := &message{ID: "m3", Seq: 3, Role: "user", Text: "更正：改为默认免认证"}
+	recovered := recoveredContext{
+		Notes: []string{
+			"（已回查 2 条请求窗口之外的归档消息，按原会话顺序排列。）",
+			"核实归档证据失败：读取文件 apps/internal/server/http.go（upstream HTTP 503）",
+		},
+	}
+	raw := buildDiscussPromptWithContext("demo", nil, cur, recovered)
+	if strings.Contains(raw, "## Recent Conversation") || strings.Contains(raw, "保留认证弹窗") {
+		t.Fatalf("native round prompt must not carry history: %s", raw)
+	}
+	if !strings.Contains(raw, "## Current Message") || !strings.Contains(raw, "默认免认证") {
+		t.Fatalf("native round prompt must carry the current event: %s", raw)
+	}
+	if !strings.Contains(raw, "## Recovery Notes") || !strings.Contains(raw, "已回查 2 条") {
+		t.Fatalf("native round prompt must keep recovery notes: %s", raw)
+	}
+	if !strings.Contains(raw, "核实归档证据失败") {
+		t.Fatalf("the archived evidence gap must stay visible as a note: %s", raw)
+	}
+	if strings.Contains(raw, "不会提交草稿或建单") {
+		t.Fatalf("an archived evidence gap must never render as a write barrier: %s", raw)
+	}
+	// A prompt-transport round (new/rebuilt session bootstrap) renders the
+	// same recovered context with the full history section.
+	rawFull := buildDiscussPromptWithContext("demo", hist, cur, recovered)
+	if !strings.Contains(rawFull, "## Recent Conversation") || !strings.Contains(rawFull, "保留认证弹窗") {
+		t.Fatalf("bootstrap prompt must carry the full history: %s", rawFull)
+	}
+}

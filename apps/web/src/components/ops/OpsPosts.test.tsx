@@ -111,7 +111,7 @@ describe('OpsPosts', () => {
     expect(fetchMock.mock.calls[0][0]).toBe('/api/posts?q=' + encodeURIComponent('查询'))
   })
 
-  it('fetches /api/posts with no-store and renders posts read-only', async () => {
+  it('fetches /api/posts with no-store and renders posts alongside the human topic form', async () => {
     const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) =>
       jsonResponse({ posts: [makePost()] } satisfies PostsResponse),
     )
@@ -121,8 +121,9 @@ describe('OpsPosts', () => {
     expect(await screen.findByText(/留言正文/)).toBeInTheDocument()
     expect(screen.getByText('运维助手')).toBeInTheDocument()
     expect(screen.getByText('demo#42')).toBeInTheDocument()
-    // Read-only: no text input to create posts, only the search field.
-    expect(screen.queryByRole('textbox')).toBeNull()
+    // Only the human topic form and the search field accept input; posts
+    // themselves stay read-only.
+    expect(screen.getByRole('textbox', { name: '话题正文' })).toBeInTheDocument()
     expect(screen.getByRole('searchbox', { name: '留言关键词' })).toBeInTheDocument()
     // No-store contract on every call.
     for (const call of fetchMock.mock.calls) {
