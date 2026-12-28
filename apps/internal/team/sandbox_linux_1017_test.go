@@ -5,6 +5,7 @@ package team
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -38,7 +39,7 @@ func teamLinux1017Fixture(t *testing.T) (*team, string, string) {
 	return tm, repo, base
 }
 
-func TestTeamLinuxShellToolsAndPrivateDenial(t *testing.T) {
+func TestTeamLinuxShellEntryGoNpmAndPrivateDenial(t *testing.T) {
 	tm, _, base := teamLinux1017Fixture(t)
 	ctx := t.Context()
 	wt, err := tm.worktree(ctx, base, "worker")
@@ -50,39 +51,71 @@ func TestTeamLinuxShellToolsAndPrivateDenial(t *testing.T) {
 	if err := os.WriteFile(secret, []byte("team-private-sample\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(wt, "leak"), []byte("not a link"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(filepath.Join(wt, "leak")); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.Symlink(secret, filepath.Join(wt, "leak")); err != nil {
 		t.Fatal(err)
 	}
 	script := fmt.Sprintf(`set -eu
 test -f base.txt
 printf ok > "$TMPDIR/tmp-probe"
-printf ok > "$CV_ARTIFACT_DIR/artifact-probe"
 if cat %q >/dev/null 2>&1; then echo secret-direct; exit 21; fi
 if cat leak >/dev/null 2>&1; then echo secret-link; exit 22; fi
 if sh -ec 'cat "$1"' sh %q >/dev/null 2>&1; then echo secret-child; exit 23; fi
 if ls %q >/dev/null 2>&1; then echo private-listed; exit 24; fi
 if touch %q 2>/dev/null; then echo private-written; exit 25; fi
-if command -v go >/dev/null 2>&1; then go version >/dev/null; fi
-if command -v npm >/dev/null 2>&1; then npm --version >/dev/null; fi
-echo ok`, secret, secret, outside, filepath.Join(outside, "new"))
-	if _, err := exec.LookPath("go"); err != nil {
-		// CI's Go suites always carry a toolchain; keep the child check honest.
-		script = strings.Replace(script, "if command -v go >/dev/null 2>&1; then go version >/dev/null; fi", "command -v go >/dev/null && go version >/dev/null", 1)
-	} else {
-		script = strings.Replace(script, "if command -v go >/dev/null 2>&1; then go version >/dev/null; fi", "test \"$(go version)\" != ''", 1)
+echo shell-ok`, secret, secret, outside, filepath.Join(outside, "new"))
+	if _, err := exec.LookPath("go"); err == nil {
+		script += "\ntest \"$(go version)\" != ''"
 	}
 	if _, err := exec.LookPath("npm"); err == nil {
-		script = strings.Replace(script, "if command -v npm >/dev/null 2>&1; then npm --version >/dev/null; fi", "test \"$(npm --version)\" != ''", 1)
+		script += "\ntest \"$(npm --version)\" != ''"
 	}
-	tm.job.Project.Checks = [][]string{{"sh", "-ec", script}}
+	m := &member{id: "worker", role: "worker", wt: wt, argv: []string{"sh"}}
+	tm.members[m.id] = m
+	tm.models.ShellFallback = []string{"sh"}
+	args, err := json.Marshal(map[string]string{"command": script})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := newSession(ctx, tm, m, false).invoke("cv_exec", args)
+	if err != nil || !strings.Contains(out, "shell-ok") {
+		t.Fatalf("cv_exec shell entry failed: out=%q err=%v", out, err)
+	}
+	if data, err := os.ReadFile(secret); err != nil || string(data) != "team-private-sample\n" {
+		t.Fatalf("private sample changed: %q %v", data, err)
+	}
+}
+
+func TestTeamLinuxProjectCheckEntryAndPrivateDenial(t *testing.T) {
+	tm, _, base := teamLinux1017Fixture(t)
+	ctx := t.Context()
+	wt, err := tm.worktree(ctx, base, "worker")
+	if err != nil {
+		t.Fatalf("worktree: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "project-change.txt"), []byte("candidate\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stage2Git(t, wt, "add", "project-change.txt")
+	stage2Git(t, wt, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "project change")
+	outside := t.TempDir()
+	secret := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secret, []byte("team-private-sample\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf(`set -eu
+test -f project-change.txt
+printf ok > "$CV_ARTIFACT_DIR/artifact-probe"
+if cat %q >/dev/null 2>&1; then echo secret-direct; exit 21; fi
+if sh -ec 'cat "$1"' sh %q >/dev/null 2>&1; then echo secret-child; exit 22; fi
+if touch %q 2>/dev/null; then echo private-written; exit 23; fi
+test "$(git rev-parse HEAD)" = %q
+echo check-ok`, secret, secret, filepath.Join(outside, "new"), headSHA(t, wt))
+	tm.job.Project.Checks = [][]string{
+		{"git", "diff", "--check", "HEAD^", "HEAD"},
+		{"sh", "-ec", script},
+	}
 	if err := tm.checks(ctx, wt, "review"); err != nil {
-		t.Fatalf("Linux check in worktree failed: %v", err)
+		t.Fatalf("project check entry failed: %v", err)
 	}
 	if data, err := os.ReadFile(secret); err != nil || string(data) != "team-private-sample\n" {
 		t.Fatalf("private sample changed: %q %v", data, err)
