@@ -90,8 +90,7 @@ func assertCompatEnv(t *testing.T, path, label, stateKey, state, teamDir string)
 		t.Fatalf("%s does not see its private CLI state %s=%s", label, stateKey, state)
 	}
 	if !dumpContains(t, path, label, "HOME="+filepath.Join(teamDir, "home", "worker-1")) {
-		data, _ := os.ReadFile(path)
-		t.Fatalf("%s does not see the managed identity home; dump:\n%s", label, data)
+		t.Fatalf("%s does not see the managed identity home %s", label, filepath.Join(teamDir, "home", "worker-1"))
 	}
 	if !dumpContains(t, path, label, "CLICKVIBE_MCP=http://127.0.0.1:1/mcp") {
 		t.Fatalf("%s does not see the tool endpoint", label)
