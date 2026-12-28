@@ -116,11 +116,19 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
 
   // Defensive client-side guard: the Server already filters by project, and
   // keeping the filter here preserves the selected scope for any response.
-  // The visible set stays in the server-returned order — it feeds the
-  // dependency graph (#844) and the downstream counts; only the list view
-  // derives its own #959 priority ordering on top.
+  // Issue #1041: the same visible set also applies ProjectPage's server
+  // pre_enrollment judgment (#974) at this presentation boundary — the card
+  // list, dependency graph, downstream counts, statistics and empty states
+  // all read from it, so a ticket created at or before its project's
+  // enrollment boundary never re-enters the overview. The API payload keeps
+  // the original facts; absent or false keeps the original visibility, and
+  // the graph model itself is untouched (a hidden upstream stays an
+  // unconfirmed reference, never read as closed).
   const visible = useMemo(
-    () => (project ? items.filter((it) => it.project === project) : items),
+    () =>
+      (project ? items.filter((it) => it.project === project) : items).filter(
+        (it) => !it.pre_enrollment,
+      ),
     [items, project],
   )
   // #959: one shared priority order over the whole visible set, used by the
