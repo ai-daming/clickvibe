@@ -5,6 +5,8 @@ import type { ConvView, Item, LogEventView, Message, TicketRecordRef } from '../
 import { chatIssueStatus, currentQuestion, itemWaitId } from './chatIssueState'
 import AttachmentEditor, { type AttachmentSet } from './AttachmentEditor'
 import { safeHttpUrl, safePRUrl } from '../lib/url'
+import { TicketEvents } from './TicketEvents'
+import { formatInstant } from './team/format'
 import { TicketNote } from './team/TicketNote'
 import { TodoReply } from './team/TodoReply'
 
@@ -397,7 +399,7 @@ function DetailBody({
                 <ul className="mt-2 space-y-2">
                   {comments.map((message, index) => (
                     <li key={message.id || `${message.at}:${index}`} className="rounded-lg bg-surface px-2 py-1.5">
-                      <p className="text-xs text-inkMuted">{message.role === 'user' ? '我' : '系统'} · {message.at.slice(0, 16).replace('T', ' ')}</p>
+                      <p className="text-xs text-inkMuted">{message.role === 'user' ? '我' : '系统'} · {formatInstant(message.at)}</p>
                       <p className="mt-0.5 whitespace-pre-wrap">{message.text}</p>
                     </li>
                   ))}
@@ -413,31 +415,14 @@ function DetailBody({
                 <div className="mt-2 space-y-3">
                   {groups.map((group, groupIndex) => (
                     <details key={`${group.session}:${groupIndex}`} open={groupIndex === 0} data-testid="ticket-detail-batch">
-                      <summary className="cursor-pointer font-medium">
-                        开工批次 {groups.length - groupIndex} · {group.label}
+                      <summary className="cursor-pointer font-medium" title={group.label}>
+                        开工批次 {groups.length - groupIndex}
                         <span className="ml-2 text-xs text-inkMuted">{group.events.length} 条</span>
                       </summary>
-                      <ul className="mt-2 space-y-2">
-                        {group.events.map((event) => (
-                          <li key={event.id} className="rounded-lg bg-surface px-2 py-1.5">
-                            <p className="text-xs text-inkMuted">
-                              {event.time?.slice(0, 16).replace('T', ' ')} · {event.kind}{event.agent ? ` · ${event.agent}` : ''}
-                            </p>
-                            <p className="mt-0.5 whitespace-pre-wrap">{event.summary || event.text}</p>
-                            {event.commits && event.commits.length > 0 && (
-                              <p className="mt-0.5 text-xs text-inkMuted">提交：{event.commits.map((commit) => commit.slice(0, 12)).join('、')}</p>
-                            )}
-                            <button
-                              type="button"
-                              className="cv-button mt-1"
-                              data-testid={`ticket-quote-event-${event.id}`}
-                              onClick={() => pickQuote({ issue_id: issue, event_id: event.id }, `事件 ${event.kind || ''}`.trim())}
-                            >
-                              引用此事件提问
-                            </button>
-                          </li>
-                        ))}
-                      </ul>
+                      <TicketEvents
+                        events={group.events}
+                        onQuote={(id, label) => pickQuote({ issue_id: issue, event_id: id }, label)}
+                      />
                     </details>
                   ))}
                 </div>
