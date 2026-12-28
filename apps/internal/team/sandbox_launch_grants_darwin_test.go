@@ -10,6 +10,18 @@ import (
 	"testing"
 )
 
+// realPath normalizes a fixture path through the host's root aliases
+// (/var → /private/var on macOS): every grant resolution evaluates
+// symlinks, so expectations must be compared against resolved paths.
+func realPath(t *testing.T, p string) string {
+	t.Helper()
+	real, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Clean(real)
+}
+
 // Construction fixtures for the macOS launch read grants (#1016): the
 // granted program is the exact real executable file the entry resolves,
 // identity configuration is granted only as the exact real files behind
@@ -19,7 +31,7 @@ import (
 // an authorized Mac and stays a separate acceptance item.
 
 func TestLaunchGrantExecutableResolution(t *testing.T) {
-	base := t.TempDir()
+	base := realPath(t, t.TempDir())
 	real := filepath.Join(base, "lib", "tool-real")
 	writeExecutableFile(t, real)
 	link := filepath.Join(base, "bin", "tool")
@@ -66,7 +78,7 @@ func TestLaunchGrantExecutableResolution(t *testing.T) {
 
 func TestCliIdentityReadGrantsLinkedOnly(t *testing.T) {
 	t.Setenv("CODEX_HOME", "")
-	base := t.TempDir()
+	base := realPath(t, t.TempDir())
 	t.Setenv("HOME", base)
 	src := filepath.Join(base, ".codex")
 	auth := filepath.Join(src, "auth.json")
@@ -160,7 +172,7 @@ func TestCliIdentityReadGrantsLinkedOnly(t *testing.T) {
 
 func TestSandboxLaunchReadGrantsModelVsPlain(t *testing.T) {
 	t.Setenv("CODEX_HOME", "")
-	base := t.TempDir()
+	base := realPath(t, t.TempDir())
 	t.Setenv("HOME", base)
 	tool := filepath.Join(base, "codex")
 	writeExecutableFile(t, tool)
@@ -251,7 +263,7 @@ func TestSandboxLaunchReadGrantsModelVsPlain(t *testing.T) {
 }
 
 func TestSandboxArgvReadGrantsCarryExactFiles(t *testing.T) {
-	base := t.TempDir()
+	base := realPath(t, t.TempDir())
 	dir := filepath.Join(base, "work")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
@@ -263,10 +275,43 @@ func TestSandboxArgvReadGrantsCarryExactFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	params, profile := sandboxProfileHomeParams("/users/op", dir, []string{dir}, nil, []string{tool, auth})
-	joined := params[0] + "\x00" + profile
-	for _, want := range []string{tool, auth} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("granted exact file %q missing from the sandbox parameters", want)
+
+	// The real absolute grant values ride only in the sandbox parameters:
+	// exactly PH, the resolved work dir (D0 and its W0 write root), and the
+	// two exact files as F0/F1 — no readable grants, no extra write roots,
+	// no parent-directory or whole-set grant.
+	want := map[string]string{
+		"PH": "/users/op",
+		"D0": dir,
+		"W0": dir,
+		"F0": tool,
+		"F1": auth,
+	}
+	if len(params) != len(want) {
+		t.Fatalf("sandbox parameters = %v, want exactly the %d entries of %v", params, len(want), want)
+	}
+	for _, p := range params {
+		name, value, ok := strings.Cut(p, "=")
+		if !ok {
+			t.Fatalf("sandbox parameter %q is not NAME=VALUE", p)
+		}
+		if want[name] != value {
+			t.Fatalf("sandbox parameter %s=%q, want %q", name, value, want[name])
+		}
+		delete(want, name)
+	}
+	if len(want) != 0 {
+		t.Fatalf("sandbox parameters %v are missing: %v", params, want)
+	}
+
+	// The profile references the exact-file grants only as literal param
+	// rules — never the values, never a parent-directory subpath grant.
+	if got := strings.Count(profile, `(literal (param "F`); got != 2 {
+		t.Fatalf("profile has %d exact-file literal rules, want 2:\n%s", got, profile)
+	}
+	for _, forbidden := range []string{"(subpath (param \"R", `(param "F2")`, `(param "W1")`, tool, auth, filepath.Dir(tool), filepath.Dir(auth), base} {
+		if strings.Contains(profile, forbidden) {
+			t.Fatalf("profile leaks %q; it must reference parameters only:\n%s", forbidden, profile)
 		}
 	}
 }
