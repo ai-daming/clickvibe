@@ -37,6 +37,7 @@ type boardView struct {
 	visible    map[string]int
 	pins       map[string]boardPinRecord
 	quoteCount map[string]int
+	now        time.Time
 }
 
 func (s *Server) loadBoard() (*boardView, error) {
@@ -53,6 +54,7 @@ func (s *Server) loadBoard() (*boardView, error) {
 		visible:    make(map[string]int, len(rows)),
 		pins:       pins,
 		quoteCount: make(map[string]int),
+		now:        s.now(),
 	}
 	for i, row := range rows {
 		if _, hosted := s.projects[row.Project]; hosted {
@@ -85,6 +87,20 @@ func parseBoardTime(raw string) time.Time {
 	return t
 }
 
+// pinActive reports whether a persisted pin currently applies. Permanent
+// pins (no expires_at) stay active; a malformed expiry never grants an
+// indefinite pin, and expiry is exclusive at the exact instant.
+func (b *boardView) pinActive(pin boardPinRecord) bool {
+	if pin.ExpiresAt == "" {
+		return true
+	}
+	expires := parseBoardTime(pin.ExpiresAt)
+	if expires.IsZero() {
+		return false
+	}
+	return b.now.Before(expires)
+}
+
 // orderIndices returns slice positions of visible rows in the requested
 // deterministic order:
 //   - "": pinned visible rows (pinned_at desc, then ingestion desc), then
@@ -100,7 +116,7 @@ func (b *boardView) orderIndices(sort string, pinnedOnly bool) []int {
 				continue
 			}
 			if pinnedOnly {
-				if _, pinned := b.pins[id]; !pinned {
+				if pin, pinned := b.pins[id]; !pinned || !b.pinActive(pin) {
 					continue
 				}
 			}
@@ -125,7 +141,7 @@ func (b *boardView) orderIndices(sort string, pinnedOnly bool) []int {
 		if _, ok := b.visible[id]; !ok {
 			continue
 		}
-		if _, isPinned := b.pins[id]; isPinned {
+		if pin, isPinned := b.pins[id]; isPinned && b.pinActive(pin) {
 			pinned = append(pinned, i)
 		} else if !pinnedOnly {
 			unpinned = append(unpinned, i)
@@ -170,12 +186,14 @@ func (b *boardView) publicPost(row *boardRecord) p.Post {
 		}
 	}
 	v.QuoteCount = b.quoteCount[row.ID]
-	if pin, ok := b.pins[row.ID]; ok {
+	if pin, ok := b.pins[row.ID]; ok && b.pinActive(pin) {
 		v.Pinned = true
 		v.PinnedAt = pin.PinnedAt
+		v.PinExpiresAt = pin.ExpiresAt
 	} else {
 		v.Pinned = false
 		v.PinnedAt = ""
+		v.PinExpiresAt = ""
 	}
 	return v
 }

@@ -179,6 +179,8 @@ func TestBoardMCPSchemaPermissionsAndMapping(t *testing.T) {
 		{worker, "cv_board_read", `{"worker":"go-dev"}`, "workers cannot select the filter"},
 		{worker, "cv_board_post", `{}`, "post without message"},
 		{worker, "cv_board_post", `{"id":"p1","message":"x"}`, "post does not accept id"},
+		{worker, "cv_board_post", `{"message":"x","role":"human"}`, "agents cannot post as human"},
+		{worker, "cv_board_post", `{"message":"x","pin_expires_at":"2026-12-27T12:00:00Z"}`, "agents cannot set pin expiry"},
 		{worker, "cv_board_read", `{"id":"   "}`, "whitespace-only id"},
 		{worker, "cv_board_read", `{"id":"p1 p2"}`, "id containing space"},
 		{worker, "cv_board_read", `{"id":"p1\np2"}`, "id containing newline"},
@@ -375,6 +377,9 @@ func TestBoardMCPReadPostQuotesAndPaging(t *testing.T) {
 		{BoardRequest: p.BoardRequest{ID: "p-pin", Agent: "dev", Role: "worker", Op: "post", Text: "pinned pitfall"},
 			Time: "2026-01-01T00:00:00Z", Project: "alpha", Issue: "I-1", AuthorDisplay: "Dev One",
 			QuoteCount: 4, Pinned: true, PinnedAt: "2026-01-03T00:00:00Z"},
+		{BoardRequest: p.BoardRequest{ID: "h-pin", Role: "human", Op: "post", Text: "human topic"},
+			Time: "2026-01-02T00:00:00Z", Project: "alpha", Pinned: true, PinnedAt: "2026-01-03T00:00:00Z",
+			PinExpiresAt: "2026-01-04T00:00:00Z"},
 	}
 	sink.onBoard = func(r p.BoardRequest) ([]p.Post, error) {
 		last = r
@@ -385,7 +390,9 @@ func TestBoardMCPReadPostQuotesAndPaging(t *testing.T) {
 		t.Fatal("sort/pinned mapping failed", disc, last)
 	}
 	discText := disc.Content[0]["text"]
-	if !strings.Contains(discText, `"quote_count":4`) || !strings.Contains(discText, `"pinned":true`) || !strings.Contains(discText, `"pinned_at":"2026-01-03T00:00:00Z"`) {
+	if !strings.Contains(discText, `"quote_count":4`) || !strings.Contains(discText, `"pinned":true`) || !strings.Contains(discText, `"pinned_at":"2026-01-03T00:00:00Z"`) ||
+		!strings.Contains(discText, `"role":"human"`) || !strings.Contains(discText, `"author_display":"human"`) ||
+		!strings.Contains(discText, `"pin_expires_at":"2026-01-04T00:00:00Z"`) {
 		t.Fatal("sort/pinned metadata missing from view", discText)
 	}
 	if !sink.hasEvent("board", "read sort=quoted pinned=true") {
