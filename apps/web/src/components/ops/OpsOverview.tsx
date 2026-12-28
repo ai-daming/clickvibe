@@ -7,7 +7,7 @@ import DependencyGraph from './DependencyGraph'
 import TeamDialog from '../team/TeamDialog'
 import { useTeamDetail } from '../team/useTeamDetail'
 import { downstreamCounts, hasRunClock, itemKey, sortOpenItems } from './overviewModel'
-import { openItems } from './dependencyGraphModel'
+import { itemKeyOf, openItems } from './dependencyGraphModel'
 
 // 工单总览 (issues #628, #677): reads GET /api/items behind the shared
 // project filter, shows each item's card (two-micro-row header, blocked
@@ -116,12 +116,22 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
 
   // Defensive client-side guard: the Server already filters by project, and
   // keeping the filter here preserves the selected scope for any response.
-  // The visible set stays in the server-returned order — it feeds the
-  // dependency graph (#844) and the downstream counts; only the list view
-  // derives its own #959 priority ordering on top.
-  const visible = useMemo(
+  // Issue #1041: the same visible set also applies ProjectPage's server
+  // pre_enrollment judgment (#974) at this presentation boundary — the card
+  // list, dependency graph, downstream counts, statistics and empty states
+  // all read from it. Issue #1042 follow-up: the scoped flagged rows' keys
+  // go to the graph as excludedItemKeys (ProjectPage's interface), so a
+  // reference to a hidden upstream leaves the upstream count and the
+  // 状态未确认 bucket instead of being mislabelled, while a live
+  // waiting_for on it still surfaces. Absent or false keeps visibility.
+  const scoped = useMemo(
     () => (project ? items.filter((it) => it.project === project) : items),
     [items, project],
+  )
+  const visible = useMemo(() => scoped.filter((it) => !it.pre_enrollment), [scoped])
+  const graphExcludedKeys = useMemo(
+    () => scoped.filter((it) => it.pre_enrollment).map(itemKeyOf),
+    [scoped],
   )
   // #959: one shared priority order over the whole visible set, used by the
   // list view only — a high-priority item never drops behind a low-priority
@@ -217,6 +227,7 @@ export default function OpsOverview({ projects, project, onProjectChange, onOpen
       {view === 'graph' ? (
         <DependencyGraph
           items={visible}
+          excludedItemKeys={graphExcludedKeys}
           error={error}
           stale={stale}
           loading={loading}
