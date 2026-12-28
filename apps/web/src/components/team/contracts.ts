@@ -75,6 +75,7 @@ export interface TeamMemberSummary extends TeamMemberKey {
   role?: string
   specialist?: string
   name?: string
+  goal?: string
   version?: string
   /** Member of the active session as recorded by the collaboration report. */
   active?: boolean
