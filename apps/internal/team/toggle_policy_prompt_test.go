@@ -65,6 +65,7 @@ func TestReviewerToggleBoundaryPrompt(t *testing.T) {
 			for _, phrase := range []string{
 				"item by item, directly to the Issue body or an explicit user decision",
 				"is a blocker",
+				"did not ask to be default-off",
 				"controlling rollout pace",
 				"normal permission or security gates are not flagged",
 			} {
@@ -84,6 +85,7 @@ func TestReviewerDefaultSpecToggleTraceability(t *testing.T) {
 	for _, phrase := range []string{
 		"trace each addition item by item to the Issue body or an explicit user decision",
 		"is a `blocker`",
+		"did not ask to be default-off",
 		"does not take effect under the default configuration",
 		"normal permission or security gates are not flagged",
 	} {

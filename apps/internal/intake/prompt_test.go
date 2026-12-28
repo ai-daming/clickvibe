@@ -164,15 +164,16 @@ func TestDiscussPromptMessageClipping(t *testing.T) {
 // TestPromptFeatureToggleContract (#1000) keeps the no-unrequested-switches
 // rule present in the contract the Intake model must load before drafting:
 // no feature flags or default-off configuration without an explicit
-// request, Expand-Contract first for split compatibility, explicit removal
-// conditions for temporary transition protection, and default-configuration
-// effectiveness for new features.
+// request, Expand-Contract first for split compatibility, user consent to
+// introduce temporary transition protection with downstream removal and
+// default-on acceptance, and default-configuration effectiveness for new
+// features.
 func TestPromptFeatureToggleContract(t *testing.T) {
 	raw := buildPreparePrompt("demo", nil, nil, "", nil, issueContract)
 	for _, want := range []string{
 		"must not introduce feature flags, gradual-release toggles, environment variables, CLI flags, or default-off configuration the user did not explicitly request",
 		"prefer Expand-Contract",
-		"when that protection is removed",
+		"when a preceding item genuinely needs temporary transition protection and the user approves introducing it",
 		"never by a default-off product configuration",
 		"take effect under the default configuration",
 		"fixtures that manually enable a switch",
@@ -184,8 +185,9 @@ func TestPromptFeatureToggleContract(t *testing.T) {
 	}
 	for _, want := range []string{
 		"prefers Expand-Contract without runtime switches",
-		"needs the proposer's explicit consent and a stated removal condition",
-		"unrequested feature flags or default-off configuration are never written into bodies",
+		"requires the proposer's explicit consent to introduce",
+		"remove it and accept the default-on behavior",
+		"unrequested feature toggles, environment variables, CLI flags, or default-off configuration are never written into bodies",
 	} {
 		if !strings.Contains(modelInstructions, want) {
 			t.Fatalf("model instructions missing split toggle rule %q", want)
