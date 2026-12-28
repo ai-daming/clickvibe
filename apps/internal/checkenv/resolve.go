@@ -585,13 +585,65 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 		}
 		after[i] = d
 	}
-	// Provable argv bindings: only a top-level `const/let/var ident =
-	// process.argv[N]` proves that a guard on ident is selected by the
-	// entry's argv. Guards on any other variable are not provably tied to
-	// the entry and can never select a branch.
+	// Provable argv bindings: only a provably reachable statement of the
+	// exact shapes below proves that a guard on the bound identifier is
+	// selected by the entry's argv. Reachable statements are top-level
+	// lines and the direct body of a top-level function the file invokes
+	// as its entry (see entryFnRanges). Guards on any other variable are
+	// not provably tied to the entry and can never select a branch.
+	declared := map[string]int{}
+	for i, line := range lines {
+		if depth[i] != 0 {
+			continue
+		}
+		if name, ok := jsFuncDecl(line); ok {
+			if _, seen := declared[name]; !seen {
+				declared[name] = i
+			}
+		}
+	}
+	// Direct entry functions: a top-level declared function invoked by a
+	// brace-depth-0 statement `NAME(...)` (direct execution, e.g. the
+	// run-as-main idiom `main().catch(...)` reached from a top-level
+	// guard) is entry control flow; any other function body stays
+	// unreachable — reachability of calls is not provable statically.
+	var entryFnRanges [][2]int
+	for i, line := range lines {
+		if depth[i] != 0 {
+			continue
+		}
+		t := strings.TrimSpace(line)
+		if _, ok := jsFuncDecl(t); ok {
+			continue
+		}
+		if callee, ok := jsDirectCall(t); ok {
+			if start, ok2 := declared[callee]; ok2 {
+				end := len(lines)
+				for j := start + 1; j < len(lines); j++ {
+					if after[j] <= depth[start] {
+						end = j
+						break
+					}
+				}
+				entryFnRanges = append(entryFnRanges, [2]int{start, end})
+			}
+		}
+	}
 	bind := map[string]int{}
-	for _, line := range lines {
-		if id, n, ok := jsArgvBinding(line); ok {
+	for i, line := range lines {
+		reachable := depth[i] == 0
+		if !reachable && depth[i] == 1 {
+			for _, rg := range entryFnRanges {
+				if i > rg[0] && i < rg[1] {
+					reachable = true
+					break
+				}
+			}
+		}
+		if !reachable {
+			continue
+		}
+		for id, n := range jsArgvBindings(line) {
 			bind[id] = n
 		}
 	}
@@ -670,10 +722,22 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 			stack = append(stack, region{pre: chainPre, lit: lit, matched: matched})
 			continue
 		}
-		// A function declaration opens an unprovable region: whether the
-		// entry ever reaches its body is not a static fact.
+		// A function declaration opens a region: a direct entry function's
+		// body is entry control flow (provably invoked); any other function
+		// body is unreachable — reachability of its calls is not proven.
 		if jsOpensFunction(line) {
-			stack = append(stack, region{pre: depth[i], fn: true})
+			fn := true
+			if depth[i] == 0 {
+				if _, ok := jsFuncDecl(line); ok {
+					for _, rg := range entryFnRanges {
+						if rg[0] == i {
+							fn = false
+							break
+						}
+					}
+				}
+			}
+			stack = append(stack, region{pre: depth[i], fn: fn, matched: !fn})
 			continue
 		}
 		if !onPath(i) {
@@ -687,9 +751,9 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 		// of comparisons does not prove each dimension individually hard —
 		// only an `||` (or single) guard does. A non-terminating comparison
 		// stays an explicit unknown for Team review.
-		if pfs, conj := jsPlatformGuard(line); len(pfs) > 0 {
-			if conj != "&&" && jsGuardTerminates(lines, i) {
-				for _, pf := range pfs {
+		if facts, conj, saw := jsPlatformGuard(line); saw {
+			if len(facts) > 0 && (conj == "" || conj == "||") && jsGuardTerminates(lines, i) {
+				for _, pf := range facts {
 					r.addFact(e, p, Fact{Kind: FactHard, Tool: "platform", Constraint: pf})
 				}
 			} else {
@@ -738,11 +802,14 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 	}
 }
 
-// jsArgvBinding reports whether a top-level line has the exact shape
-// `const|let|var IDENT = process.argv[N]` (optionally `;`-terminated) and
-// returns the identifier and N. Anything else (destructuring, computed
-// indices, expressions) is not a provable argv binding.
-func jsArgvBinding(line string) (string, int, bool) {
+// jsArgvBindings returns the provable argv bindings declared on one
+// line: either the exact shape `const|let|var IDENT = process.argv[N];`
+// (one binding) or the destructuring `const|let|var [A, B, ...] =
+// process.argv.slice(N);` (positional bindings from N). Anything else
+// (computed indices, arbitrary expressions) is not a provable argv
+// binding and yields nil. Reachability is the caller's concern: only
+// provably reachable statements may be scanned.
+func jsArgvBindings(line string) map[string]int {
 	s := strings.TrimSpace(line)
 	for _, kw := range []string{"const ", "let ", "var "} {
 		if !strings.HasPrefix(s, kw) {
@@ -750,28 +817,104 @@ func jsArgvBinding(line string) (string, int, bool) {
 		}
 		rest := strings.TrimSpace(s[len(kw):])
 		id, rhs, ok := strings.Cut(rest, "=")
-		if !ok || strings.Contains(id, ",") {
-			continue
+		if !ok {
+			return nil
 		}
 		id = strings.TrimSpace(id)
 		rhs = strings.TrimSuffix(strings.TrimSpace(rhs), ";")
+		// Destructuring: `const [a, b, ...] = process.argv.slice(N)` binds
+		// each identifier positionally from N.
+		if strings.HasPrefix(id, "[") {
+			j := strings.Index(id, "]")
+			if j < 0 {
+				return nil
+			}
+			ids := strings.Split(id[1:j], ",")
+			for _, one := range ids {
+				if !isIdentifier(strings.TrimSpace(one)) {
+					return nil
+				}
+			}
+			if !strings.HasPrefix(rhs, "process.argv.slice(") || !strings.HasSuffix(rhs, ")") {
+				return nil
+			}
+			n := rhs[len("process.argv.slice(") : len(rhs)-1]
+			v, err := strconv.Atoi(strings.TrimSpace(n))
+			if err != nil || strings.TrimSpace(n) != strconv.Itoa(v) {
+				return nil
+			}
+			out := map[string]int{}
+			for i, one := range ids {
+				out[strings.TrimSpace(one)] = v + i
+			}
+			return out
+		}
+		if strings.Contains(id, ",") {
+			return nil
+		}
 		if !isIdentifier(id) {
-			continue
+			return nil
 		}
 		if strings.HasPrefix(rhs, "process.argv[") && strings.HasSuffix(rhs, "]") {
 			n := rhs[len("process.argv[") : len(rhs)-1]
 			if v, err := strconv.Atoi(n); err == nil && strings.TrimSpace(n) == strconv.Itoa(v) {
-				return id, v, true
+				return map[string]int{id: v}
 			}
 		}
+		return nil
 	}
-	return "", 0, false
+	return nil
 }
 
 // jsOpensFunction reports whether a line starts a function declaration or
 // expression whose body is a brace block: `function name(...) {`,
 // `async function ... {`, `name = function (...) {` or an arrow
 // `(...) => {` / `x => {`. Reachability of such a body is not proven.
+// jsFuncDecl reports whether a line declares a named function —
+// `function NAME(...)` or `async function NAME(...)` — and returns the
+// name.
+func jsFuncDecl(line string) (string, bool) {
+	t := strings.TrimPrefix(line, "export ")
+	if rest, ok := strings.CutPrefix(t, "async function "); ok {
+		t = rest
+	} else if rest, ok := strings.CutPrefix(t, "function "); ok {
+		t = rest
+	} else {
+		return "", false
+	}
+	name, rest, _ := strings.Cut(t, "(")
+	name = strings.TrimSpace(name)
+	if !isIdentifier(name) || !strings.HasPrefix(rest, ")") {
+		return "", false
+	}
+	return name, true
+}
+
+// jsDirectCall reports whether a statement is a direct invocation of a
+// named function — `NAME(...` at statement start, allowing a `.catch`
+// chain (e.g. the run-as-main idiom `main().catch(...)`). Control keywords
+// are excluded.
+func jsDirectCall(line string) (string, bool) {
+	t := strings.TrimSpace(line)
+	t = strings.TrimPrefix(t, "await ")
+	name := ""
+	for _, c := range t {
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '$' || c >= '0' && c <= '9' && name != "" {
+			name += string(c)
+			continue
+		}
+		break
+	}
+	switch name {
+	case "", "if", "for", "while", "switch", "catch", "return", "throw", "function", "await", "const", "let", "var":
+		return "", false
+	}
+	if strings.HasPrefix(t[len(name):], "(") {
+		return name, true
+	}
+	return "", false
+}
+
 func jsOpensFunction(line string) bool {
 	t := strings.TrimPrefix(line, "export ")
 	t = strings.TrimPrefix(t, "default ")
@@ -848,9 +991,8 @@ func nextSignificantLine(lines []string, i int) string {
 	return ""
 }
 
-// jsTerminates and jsPlatformChecks were replaced by jsGuardTerminates and
-// jsPlatformGuard (provable ownership of the terminating statement and
-// conjunction semantics).
+// jsTerminates was replaced by jsGuardTerminates (provable ownership of
+// the terminating statement and conjunction semantics).
 
 // jsGuardTerminates reports whether the platform guard opening on line i
 // provably terminates on mismatch: the guard's own consequence statement —
@@ -901,20 +1043,86 @@ func jsIsTerminating(s string) bool {
 		strings.HasPrefix(t, "process.exit(")
 }
 
-// jsPlatformGuard extracts the platform comparisons from an `if`
-// condition line and reports how they are joined: "" for a single
-// comparison, "||" when every join is a disjunction (each comparison alone
-// triggers the consequence — each dimension is provably hard on
-// termination), or "&&" when a conjunction appears (the consequence fires
-// only when all comparisons fail — no single dimension is provably hard).
-func jsPlatformGuard(line string) ([]string, string) {
-	open := strings.Index(line, "(")
+// jsPlatformGuard inspects an `if` guard line for process.platform /
+// process.arch comparisons. It returns the provable hard constraints, how
+// they are joined ("" single comparison, "||" disjunction — each
+// comparison alone triggers the consequence, so each dimension is provably
+// hard on termination — "&&" conjunction, or "mixed" both), and whether
+// the condition contains any platform comparison at all, including shapes
+// it cannot prove (non-literal operands, ===, conjunctions, mixed joins).
+// Only `if` statements are branch guards; any other statement is not.
+func jsPlatformGuard(line string) (facts []string, conj string, saw bool) {
+	cond, ok := jsIfCondition(line)
+	if !ok {
+		return nil, "", false
+	}
+	parts := []string{""}
+	for i := 0; i < len(cond); {
+		switch {
+		case strings.HasPrefix(cond[i:], "&&"):
+			if conj == "||" {
+				conj = "mixed"
+			} else if conj == "" {
+				conj = "&&"
+			}
+			parts = append(parts, "")
+			i += 2
+		case strings.HasPrefix(cond[i:], "||"):
+			if conj == "&&" {
+				conj = "mixed"
+			} else if conj == "" {
+				conj = "||"
+			}
+			parts = append(parts, "")
+			i += 2
+		default:
+			parts[len(parts)-1] += cond[i : i+1]
+			i++
+		}
+	}
+	for _, part := range parts {
+		t := strings.TrimSpace(part)
+		if f, ok := platformComparison(t); ok {
+			facts = append(facts, f)
+			saw = true
+		} else if mentionsPlatformComparison(t) {
+			saw = true
+		}
+	}
+	return facts, conj, saw
+}
+
+// jsIfCondition reports whether the line is an `if` statement — after
+// stripping a `} else` chain prefix — and returns its parenthesized
+// condition. Any other statement is not a branch guard.
+func jsIfCondition(line string) (string, bool) {
+	s := strings.TrimSpace(line)
+	sawIf := false
+	for {
+		t := strings.TrimSpace(s)
+		switch {
+		case strings.HasPrefix(t, "}"):
+			s = strings.TrimSpace(strings.TrimPrefix(t, "}"))
+		case strings.HasPrefix(t, "else "):
+			s = strings.TrimSpace(strings.TrimPrefix(t, "else"))
+		case strings.HasPrefix(t, "if "), strings.HasPrefix(t, "if("):
+			s = strings.TrimSpace(strings.TrimPrefix(t, "if"))
+			sawIf = true
+		default:
+			if !sawIf {
+				return "", false
+			}
+			goto stripped
+		}
+	}
+stripped:
+	open := strings.Index(s, "(")
 	if open < 0 {
-		return nil, ""
+		return "", false
 	}
 	closeIdx := -1
-	for j, n := open+1, 1; j < len(line); j++ {
-		switch line[j] {
+	for j, n := open+1, 1; j < len(s); j++ {
+		switch s[j] {
 		case '(':
 			n++
 		case ')':
@@ -928,23 +1136,45 @@ func jsPlatformGuard(line string) ([]string, string) {
 		}
 	}
 	if closeIdx < 0 {
-		return nil, ""
+		return "", false
 	}
-	cond := line[open+1 : closeIdx]
-	conj := ""
-	if strings.Contains(cond, "&&") {
-		conj = "&&"
-	} else if strings.Contains(cond, "||") {
-		conj = "||"
-	}
-	if conj == "&&" {
-		// A conjunction proves nothing about any single dimension.
-		if jsPlatformChecks(cond) != nil {
-			return []string{}, "&&"
+	return s[open+1 : closeIdx], true
+}
+
+// platformComparison parses exactly `process.platform|arch !== "lit"`
+// (or `!=`) and returns the dimension constraint. Reversed operand order,
+// === comparisons and non-literal operands are not provable hard facts.
+func platformComparison(t string) (string, bool) {
+	for _, kind := range [][2]string{{"process.platform", "os="}, {"process.arch", "cpu="}} {
+		if !strings.HasPrefix(t, kind[0]) {
+			continue
 		}
-		return nil, ""
+		rest := strings.TrimSpace(t[len(kind[0]):])
+		switch {
+		case strings.HasPrefix(rest, "!=="):
+			rest = strings.TrimSpace(rest[3:])
+		case strings.HasPrefix(rest, "!="):
+			rest = strings.TrimSpace(rest[2:])
+		default:
+			return "", false
+		}
+		if isQuotedLiteral(rest) {
+			return kind[1] + unquote(rest), true
+		}
+		return "", false
 	}
-	return jsPlatformChecks(cond), conj
+	return "", false
+}
+
+// mentionsPlatformComparison reports whether s compares process.platform
+// or process.arch with an equality operator in a shape platformComparison
+// cannot prove. A bare mention without an equality (e.g. concatenation)
+// is not a comparison.
+func mentionsPlatformComparison(s string) bool {
+	if !strings.Contains(s, "process.platform") && !strings.Contains(s, "process.arch") {
+		return false
+	}
+	return strings.Contains(s, "!") && strings.Contains(s, "=") || strings.Contains(s, "==")
 }
 
 func isIdentifier(s string) bool {
@@ -971,37 +1201,6 @@ func unquote(s string) string { return strings.Trim(s, "\"") }
 // simpleLiteral reports whether s is a plain subcommand token usable for
 // guard matching.
 func simpleLiteral(s string) bool { return simplePath(s) } // retained for shell argv tokens
-
-// jsPlatformChecks extracts hard platform constraints from a line that
-// directly compares process.platform or process.arch with !== or !=.
-// Comparisons with === (a positive branch) are not recognized — their
-// meaning depends on the surrounding control flow.
-func jsPlatformChecks(line string) []string {
-	var out []string
-	for _, kind := range [][2]string{{"platform", "os="}, {"arch", "cpu="}} {
-		i := strings.Index(line, "process."+kind[0])
-		if i < 0 {
-			continue
-		}
-		rest := strings.TrimSpace(line[i+len(kind[0])+len("process."):])
-		if !strings.HasPrefix(rest, "!==") && !strings.HasPrefix(rest, "!=") {
-			continue
-		}
-		if strings.HasPrefix(rest, "!==") {
-			rest = rest[3:]
-		} else {
-			rest = rest[2:]
-		}
-		// The compared value is the next quoted literal.
-		rest = strings.TrimSpace(rest)
-		if len(rest) > 0 && rest[0] == '"' {
-			if j := strings.IndexByte(rest[1:], '"'); j >= 0 {
-				out = append(out, kind[1]+rest[1:1+j])
-			}
-		}
-	}
-	return out
-}
 
 // jsExecsPython reports whether a line invokes python through a simple
 // exec("python...", ...) call.

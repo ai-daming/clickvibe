@@ -1036,3 +1036,212 @@ func TestResolveVersionRangeAndSetConflicts(t *testing.T) {
 		t.Fatalf("exclusion list fact must still be recorded: %+v", s.Facts)
 	}
 }
+
+// The actual MamaMate aa4ea37 entry point: the Lead-supplied verbatim
+// excerpt of apps/mamamate-dsh-host/runtime-control.mjs (see
+// acceptance/1020-aa4ea37-runtime-entry.txt). The selector is a
+// destructured binding `const [command, value, expectedFile] =
+// process.argv.slice(2)`, all branching lives inside `async function
+// main()`, and the file executes it via the run-as-main idiom
+// `main().catch(...)`. The `package` command carries the production
+// platform guard (|| + next-line throw) — hard os=linux cpu=x64; the
+// `install` command carries no platform constraint. The selector variable
+// must not stay an unparsed unknown once provably argv-bound.
+func TestResolveMamaMateVerbatimEntry(t *testing.T) {
+	// Verbatim entry-point excerpt (acceptance/1020-aa4ea37-runtime-entry.txt).
+	verbatim := `async function main() {
+  const [command, value, expectedFile] = process.argv.slice(2);
+  if (command === "install") {
+    if (process.versions.node !== contract.nodeVersion)
+      throw Error("Install with pinned Node " + contract.nodeVersion);
+    const { stdout } = await exec("python3", [
+      path.join(runtimeDir, "../deploy/prepare_runtime.py"),
+      process.execPath, process.platform + "-" + process.arch,
+    ], { maxBuffer: 8 * 1024 * 1024 });
+    process.stdout.write(stdout);
+  } else if (command === "prepare") {
+    await checkWorkspace(value);
+    await patchRuntime(value, true);
+    await fs.mkdir(path.join(value, "bin"));
+    await fs.copyFile(process.execPath, path.join(value, "bin/node"));
+    await fs.chmod(path.join(value, "bin/node"), 0o755);
+    await fs.writeFile(
+      path.join(value, "bin/dsh"),
+      '#!/bin/sh\nDIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nexec "$DIR/node" "$DIR/../node_modules/@deepseek-ai/dsh/lib/bin.js" "$@"\n',
+      { mode: 0o755 },
+    );
+    console.log(JSON.stringify(await verifyRuntime(value)));
+  } else if (command === "verify-workspace") {
+    await checkWorkspace(value);
+    console.log(JSON.stringify(await verifyRuntime(value)));
+  } else if (command === "verify") {
+    const expected = expectedFile
+      ? JSON.parse(await fs.readFile(expectedFile, "utf8"))
+      : contract;
+    console.log(
+      JSON.stringify(await verifyRuntime(value || runtimeRoot, expected)),
+    );
+  } else if (command === "package") {
+    if (process.platform !== "linux" || process.arch !== "x64")
+      throw Error("Production DSH archive must be built on Linux x64");
+    await checkWorkspace(runtimeRoot);
+    await verifyRuntime();
+    if (!value) throw Error("Archive path required");
+    await exec(
+      "python3",
+      [
+        path.join(
+          path.dirname(fileURLToPath(import.meta.url)),
+          "deploy/pack_runtime.py",
+        ),
+        runtimeRoot,
+        path.resolve(value),
+      ],
+      { maxBuffer: 1024 * 1024 },
+    );
+    console.log(
+      createHash("sha256")
+        .update(await fs.readFile(path.resolve(value)))
+        .digest("hex"),
+    );
+  } else
+    throw Error(
+      "Usage: runtime-control.mjs install|verify [runtime] [contract]|package <archive>",
+    );
+}
+if (
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+)
+  main().catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+`
+	files := map[string]string{
+		".node-version": "26.13.0\n",
+		"apps/mamamate-dsh-host/runtime-control.mjs": verbatim,
+	}
+
+	// package: the actual production packaging entry — the platform guard
+	// is provably selected and provably terminating: hard on both dims.
+	s := Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"node", "apps/mamamate-dsh-host/runtime-control.mjs", "package", "/tmp/mamamate-dsh-runtime.tar.gz"}, Dir: "."},
+	})
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "os=linux",
+		Origin: Origin{File: "apps/mamamate-dsh-host/runtime-control.mjs", Entry: 0}})
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "cpu=x64",
+		Origin: Origin{File: "apps/mamamate-dsh-host/runtime-control.mjs", Entry: 0}})
+	// The selector is provably argv-bound — not an unparsed unknown.
+	for _, u := range s.Unknowns {
+		if u.Tool == "command" || u.Tool == "platform" {
+			t.Fatalf("provably bound selector and terminating guard must not stay unknown: %+v", s.Unknowns)
+		}
+	}
+
+	// install: the actual host-install entry — no production platform fact.
+	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"node", "runtime-control.mjs", "install"}, Dir: "apps/mamamate-dsh-host"},
+	})
+	for _, f := range s.Facts {
+		if f.Tool == "platform" {
+			t.Fatalf("install entry must carry no platform fact: %+v", s.Facts)
+		}
+	}
+	for _, u := range s.Unknowns {
+		if u.Tool == "command" {
+			t.Fatalf("provably bound selector must not stay unknown: %+v", s.Unknowns)
+		}
+	}
+}
+
+// Structural guards for the platform-recognition shape, each a small
+// verifiable form: only `if` guards with provably terminating literal
+// comparisons produce hard platform facts.
+func TestResolveJSPlatformGuardShape(t *testing.T) {
+	resolve := func(script string) Snapshot {
+		return Resolve(context.Background(), &mapReader{files: map[string]string{
+			".node-version":     "26.13.0\n",
+			"tools/control.mjs": script,
+		}}, []Entry{
+			{Index: 0, Argv: []string{"node", "tools/control.mjs", "package"}, Dir: "."},
+		})
+	}
+	hasHardPlatform := func(s Snapshot) bool {
+		for _, f := range s.Facts {
+			if f.Kind == FactHard && f.Tool == "platform" {
+				return true
+			}
+		}
+		return false
+	}
+	hasPlatformUnknown := func(s Snapshot) bool {
+		for _, u := range s.Unknowns {
+			if u.Tool == "platform" {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("comparison-outside-if-not-a-guard", func(t *testing.T) {
+		// A platform comparison outside an `if` guard is not a branch
+		// condition — never a hard fact.
+		s := resolve(`const command = process.argv[2];
+if (command === "package") {
+  console.assert(process.platform !== "linux", "host os");
+}
+`)
+		if hasHardPlatform(s) {
+			t.Fatalf("non-if comparison must not be hard: %+v", s.Facts)
+		}
+	})
+
+	t.Run("conjunction-stays-explicit-unknown", func(t *testing.T) {
+		// An && guard proves no single dimension; it must surface as an
+		// explicit unknown, not silently vanish.
+		s := resolve(`const command = process.argv[2];
+if (command === "package") {
+  if (process.platform !== "linux" && process.arch !== "x64") throw Error("unsupported host");
+}
+`)
+		if hasHardPlatform(s) {
+			t.Fatalf("&& guard must not be hard: %+v", s.Facts)
+		}
+		if !hasPlatformUnknown(s) {
+			t.Fatalf("&& guard must stay an explicit unknown: %+v", s.Unknowns)
+		}
+	})
+
+	t.Run("positive-comparison-stays-unknown", func(t *testing.T) {
+		// A === comparison's meaning depends on surrounding control flow —
+		// unprovable, so unknown, never hard.
+		s := resolve(`const command = process.argv[2];
+if (command === "package") {
+  if (process.platform === "win32") throw Error("windows only");
+}
+`)
+		if hasHardPlatform(s) {
+			t.Fatalf("=== comparison must not be hard: %+v", s.Facts)
+		}
+		if !hasPlatformUnknown(s) {
+			t.Fatalf("=== comparison must stay an explicit unknown: %+v", s.Unknowns)
+		}
+	})
+
+	t.Run("binding-inside-uninvoked-function-unprovable", func(t *testing.T) {
+		// An argv binding inside a function the entry never provably calls
+		// is not a reachable binding: its guard stays unprovable.
+		s := resolve(`function hidden() {
+  const command = process.argv[2];
+  if (command === "package") {
+    if (process.platform !== "linux") throw Error("linux only");
+  }
+}
+console.log("ready");
+`)
+		if hasHardPlatform(s) {
+			t.Fatalf("unreachable binding must not prove a branch: %+v", s.Facts)
+		}
+	})
+}
