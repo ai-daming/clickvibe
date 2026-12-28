@@ -2,9 +2,8 @@ package team
 
 // CLI adapters and native session capture for Codex, Claude and Pi (#637).
 //
-// The Team already runs each model CLI inside its own private, writable
-// state directory (privateCLI) and removes that directory when the launch
-// returns. This adapter knows, for each supported CLI, which session files
+// The Team runs each model CLI inside a private, writable state directory.
+// Ephemeral directories are removed when the launch returns. This adapter knows, for each supported CLI, which session files
 // are native session evidence inside that directory, which argv flags
 // disable persistence, and how to copy exactly those allowlisted bytes into
 // the launch journal before the private directory is removed.
@@ -303,6 +302,24 @@ func discoverNativeFiles(cli, stateDir string, roots []string) ([]nativeFile, []
 			path: full,
 		})
 	}
+	// Managed Pi sessions use an explicit flat --session-dir. Keep
+	// scanning the original sessions root for ephemeral launches.
+	if cli == nativeCLIPi {
+		entries, err := os.ReadDir(stateDir)
+		if err != nil && !os.IsNotExist(err) {
+			gaps = append(gaps, nativeGap{Reason: nativeGapReadError, Detail: scrubNativeErr(err, stateDir)})
+		}
+		for _, entry := range entries {
+			if !entry.Type().IsRegular() || !memberPiJournalFile(entry.Name()) {
+				continue
+			}
+			if info, err := entry.Info(); err == nil {
+				addFile(filepath.Join(stateDir, entry.Name()), entry.Name(), info)
+			} else {
+				gaps = append(gaps, nativeGap{Reason: nativeGapReadError, File: entry.Name(), Detail: scrubNativeErr(err, stateDir)})
+			}
+		}
+	}
 	for _, root := range roots {
 		if root == "" || filepath.IsAbs(root) || strings.Contains(root, "..") {
 			gaps = append(gaps, nativeGap{Reason: nativeGapUnsafeEntry, Detail: "invalid capture root"})
@@ -428,7 +445,7 @@ func nativeFileAllowlist(cli, rel string) (kind, format, encoding string, ok boo
 			return "claude_tool_result", "raw", "", true
 		}
 	case nativeCLIPi:
-		if strings.HasPrefix(clean, "sessions/") && strings.HasSuffix(clean, ".jsonl") {
+		if (strings.HasPrefix(clean, "sessions/") && strings.HasSuffix(clean, ".jsonl")) || memberPiJournalFile(clean) {
 			return "pi_session", "pi-session-jsonl", "", true
 		}
 	}

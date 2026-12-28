@@ -593,8 +593,10 @@ func writeClaimSceneSpool(claimDir string, id EvidenceIdent, ended time.Time, wt
 		bodies["bodies/diff.patch"] = diff
 	}
 	gaps = append(gaps, gaps2...)
-	if sessions, serr := os.ReadFile(filepath.Join(claimDir, protocol.SessionsFile)); serr == nil && len(sessions) > 0 {
-		bodies["bodies/sessions.txt"] = string(sessions)
+	if path, info, err := protocol.LstatSessionLog(claimDir); err == nil && info.Mode().IsRegular() {
+		if sessions, err := os.ReadFile(path); err == nil && len(sessions) > 0 {
+			bodies["bodies/sessions.txt"] = string(sessions)
+		}
 	}
 	for rel, content := range bodies {
 		if _, werr := writeSpoolFile(spool, rel, []byte(content)); werr != nil {
