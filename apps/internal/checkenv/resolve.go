@@ -39,15 +39,40 @@ import (
 //     process.argv[N]`) and the entry's token at that argv position equals
 //     the literal; guards on other variables, and bodies of functions the
 //     entry does not provably call, are never treated as entry control
-//     flow. A process.platform / process.arch guard on that proven path is
+//     flow. An if/else-if chain executes exactly one branch: a chain
+//     member after an already matched member is dead, so its body —
+//     including any platform guard inside it — yields no fact. A braceless
+//     guard scopes its single next significant statement, not itself.
+//     A process.platform / process.arch guard on that proven path is
 //     a hard platform constraint only when a mismatch provably terminates
 //     — the guard's own consequence statement (same-line remainder, or a
-//     braceless guard's next significant line) throws or exits — and only
+//     braceless guard's next significant line) throws or exits, and the
+//     throw is not recovered by a local catch clause (a guard inside a
+//     try with catch does not provably terminate) — and only
 //     when the comparisons are joined by `||` (an `&&` guard proves no
 //     single dimension hard); a non-terminating comparison stays an
-//     explicit unknown; unmatched or absent selections stay unknown. The
-//     resolver never executes repository code and never interprets beyond
-//     these conservative patterns.
+//     explicit unknown; unmatched or absent selections stay unknown.
+//     Argv bindings are scope-respecting: a binding declared inside a
+//     function body selects guards only within that function, never
+//     across same-named identifiers in other scopes. A terminating
+//     statement (`process.exit(...)`, an unrecovered `throw`, a bare
+//     `return`) reached on the proven path makes every later line
+//     unreachable — no fact or unknown is derived from them.
+//     Comments (line and block) and template-literal text are never code:
+//     comment stripping happens before any recognition, so a pseudo
+//     statement inside a comment or template text yields nothing. A
+//     constant condition is decided statically (`if (false)` is provably
+//     dead — its body is skipped without an unknown; `if (true)` is
+//     provably on the path); any other single-line conditional whose
+//     condition is neither a provable selector nor a platform guard opens
+//     an unproven branch — its body is skipped, not negated, and the
+//     branch stays an explicit unknown. An argv binding survives only
+//     while no provable reassignment (`id = ...`, compound assignment,
+//     `id++`, or a fresh declaration) of the identifier occurs earlier on
+//     a control-reachable path; a guard on a reassigned identifier is
+//     unprovable and never selects a branch. The resolver never executes
+//     repository code and never interprets beyond these conservative
+//     patterns.
 //
 // Conflict detection compares only same-dimension constraints (a version,
 // an os or a cpu pin) and only when it can prove the intersection empty
@@ -572,16 +597,20 @@ func isScriptDirIdiom(tok string) bool {
 // guards none of which is argv-bound and matched leaves the branch
 // dimension explicitly unknown for Team review.
 func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
+	// Comments and template-literal text are never code. code[i] is line
+	// i's code-only text (comments and template text removed); live[i]
+	// reports whether any code remains. Every recognition step below works
+	// on code, never on the raw text.
+	code, live := jsStripComments(lines)
 	// Brace depth before each line, and after it, for branch containment
-	// only. Comment lines contribute no braces.
+	// only. Lines with no code contribute no braces.
 	depth := make([]int, len(lines))
 	after := make([]int, len(lines))
 	d := 0
-	for i, line := range lines {
+	for i := range lines {
 		depth[i] = d
-		trimmed := strings.TrimSpace(line)
-		if !strings.HasPrefix(trimmed, "//") {
-			d += strings.Count(line, "{") - strings.Count(line, "}")
+		if live[i] {
+			d += strings.Count(code[i], "{") - strings.Count(code[i], "}")
 		}
 		after[i] = d
 	}
@@ -592,11 +621,11 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 	// as its entry (see entryFnRanges). Guards on any other variable are
 	// not provably tied to the entry and can never select a branch.
 	declared := map[string]int{}
-	for i, line := range lines {
-		if depth[i] != 0 {
+	for i := range lines {
+		if depth[i] != 0 || !live[i] {
 			continue
 		}
-		if name, ok := jsFuncDecl(line); ok {
+		if name, ok := jsFuncDecl(code[i]); ok {
 			if _, seen := declared[name]; !seen {
 				declared[name] = i
 			}
@@ -608,11 +637,11 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 	// guard) is entry control flow; any other function body stays
 	// unreachable — reachability of calls is not provable statically.
 	var entryFnRanges [][2]int
-	for i, line := range lines {
-		if depth[i] != 0 {
+	for i := range lines {
+		if depth[i] != 0 || !live[i] {
 			continue
 		}
-		t := strings.TrimSpace(line)
+		t := strings.TrimSpace(code[i])
 		if _, ok := jsFuncDecl(t); ok {
 			continue
 		}
@@ -629,13 +658,59 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 			}
 		}
 	}
-	bind := map[string]int{}
-	for i, line := range lines {
+	// Bindings are function-scoped: a binding declared at depth 0 applies
+	// everywhere at top level; a binding declared inside a function body
+	// applies only within that function's range (a same-named binding in
+	// another scope must never select a guard outside it — cross-function
+	// same-name identifiers otherwise leak one scope's argv position into
+	// another's guard and can spuriously match an unentered branch).
+	type jsBinding struct {
+		n       int
+		fnRange [2]int // valid only inside this range; [-1,-1] = top level
+	}
+	bind := map[string][]jsBinding{}
+	addBinding := func(id string, b jsBinding) {
+		bind[id] = append(bind[id], b)
+	}
+	lookupBinding := func(id string, i int) (int, bool) {
+		cands, ok := bind[id]
+		if !ok {
+			return 0, false
+		}
+		inFn := -1
+		for _, rg := range entryFnRanges {
+			if i > rg[0] && i < rg[1] {
+				inFn = rg[0]
+				break
+			}
+		}
+		var found *jsBinding
+		for k := range cands {
+			c := &cands[k]
+			if c.fnRange == [2]int{-1, -1} {
+				if inFn >= 0 {
+					continue // top-level binding does not scope into a function
+				}
+				found = c // later top-level binding overwrites earlier
+				continue
+			}
+			if inFn >= 0 && c.fnRange[0] == inFn {
+				found = c // later binding in the same function overwrites earlier
+			}
+		}
+		if found == nil {
+			return 0, false
+		}
+		return found.n, true
+	}
+	for i, c := range code {
 		reachable := depth[i] == 0
+		fnLo, fnHi := -1, -1
 		if !reachable && depth[i] == 1 {
 			for _, rg := range entryFnRanges {
 				if i > rg[0] && i < rg[1] {
 					reachable = true
+					fnLo, fnHi = rg[0], rg[1]
 					break
 				}
 			}
@@ -643,23 +718,53 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 		if !reachable {
 			continue
 		}
-		for id, n := range jsArgvBindings(line) {
-			bind[id] = n
+		for id, n := range jsArgvBindings(c) {
+			if fnLo >= 0 {
+				addBinding(id, jsBinding{n: n, fnRange: [2]int{fnLo, fnHi}})
+			} else {
+				addBinding(id, jsBinding{n: n, fnRange: [2]int{-1, -1}})
+			}
 		}
 	}
-	// Control-flow regions: each selector guard or function body opens a
-	// region at its line's pre-depth; the region ends on the first later
-	// line whose after-depth returns to that pre-depth (the closing `}` or
-	// an `} else if` chain member). A line is provably on the entry's path
+	// An identifier whose provable argv binding has been overwritten by a
+	// reassignment earlier on a control-reachable path is dead: guards on
+	// it are no longer provably argv-bound. Reassignments inside function
+	// bodies (invocation not provable) and provably dead branches cannot
+	// have run before the guard and are ignored.
+	dead := map[string]bool{}
+	// Early termination on the selected path: once a provably reached,
+	// terminating statement (`process.exit(...)`, an unrecovered `throw`,
+	// or a bare `return`) executes on the entry's path, every later line
+	// of the file is unreachable on that path — guards there can never
+	// constrain the entry, so no fact or unknown may be derived from them.
+	terminated := false
+	// Control-flow regions: each selector guard, function body, static
+	// condition or `try` block opens a region at its line's pre-depth; the
+	// region ends on the first later line whose after-depth returns to that
+	// pre-depth (the closing `}` or an `} else if` chain member). A braceless
+	// region covers its single next significant body statement (and a block
+	// body until the depth returns). A line is provably on the entry's path
 	// only when every open region is (a) a selector region whose guard is
-	// argv-bound and matched by the entry's argv, and (b) not a function
-	// body — reachability of function calls is not proven statically.
+	// argv-bound and matched by the entry's argv, (b) not a function body —
+	// reachability of function calls is not proven statically — and (c) not
+	// a chain member superseded by an already matched earlier member: an
+	// if/else-if chain executes exactly one branch, so a member later in
+	// the chain is dead once an earlier member is provably selected.
 	type region struct {
-		pre     int
-		lit     string
-		matched bool
-		fn      bool
+		pre       int
+		lit       string
+		matched   bool
+		fn        bool
+		dead      bool
+		braceless bool
+		bodySeen  bool
+		tryOpen   bool
+		caught    bool
 	}
+	// chainMatch records, per chain level, whether a member of the active
+	// if/else-if chain at that level has been provably matched. It is reset
+	// when the chain's closing depth pops its region.
+	chainMatch := map[int]bool{}
 	var stack []region
 	onPath := func(i int) bool {
 		for _, f := range stack {
@@ -677,9 +782,9 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 		bound, matched bool
 	}
 	var guards []guardRecord
-	for i, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "//") {
+	for i := range lines {
+		line := strings.TrimSpace(code[i])
+		if !live[i] {
 			continue
 		}
 		// Close regions ended by this line. A selector guard line of an
@@ -688,36 +793,121 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 		// close braces; every region at or outside that level ends here.
 		// Any other line ends the regions whose depth returns to (or
 		// below) the region's pre-depth after the line.
+		// Once the selected path has provably terminated, nothing later can
+		// constrain the entry: skip all recognition and reporting.
+		if terminated {
+			continue
+		}
 		chainPre := -1
-		if _, _, ok := jsGuardIdent(lines[i]); ok {
+		if _, _, ok := jsGuardIdent(code[i]); ok {
 			chainPre = depth[i] - strings.Count(line[:len(line)-len(strings.TrimLeft(line, "} "))], "}")
 		}
-		for len(stack) > 0 {
-			top := stack[len(stack)-1]
+		for idx := len(stack) - 1; idx >= 0; idx-- {
+			top := stack[idx]
+			if top.braceless && top.bodySeen {
+				if top.pre >= after[i] {
+					delete(chainMatch, top.pre)
+				}
+				stack = stack[:idx]
+				continue
+			}
+			if top.tryOpen {
+				if top.pre >= after[i] {
+					if strings.HasPrefix(line, "} catch") {
+						stack[idx].caught = true // the catch clause keeps the region open
+						continue
+					}
+					delete(chainMatch, top.pre)
+					stack = stack[:idx]
+					continue
+				}
+				break
+			}
+			if top.braceless && !top.bodySeen {
+				break // a braceless region stays open until its body statement
+			}
 			if chainPre >= 0 {
 				if top.pre >= chainPre {
-					stack = stack[:len(stack)-1]
+					stack = stack[:idx]
 					continue
 				}
 				break
 			}
 			if top.pre >= after[i] {
-				stack = stack[:len(stack)-1]
+				delete(chainMatch, top.pre)
+				stack = stack[:idx]
 				continue
 			}
 			break
 		}
+		// A braceless region's body is the next significant statement: the
+		// first live line after the guard marks it seen; the region closes
+		// once that statement's depth (and any block it opens) returns.
+		if n := len(stack); n > 0 && stack[n-1].braceless && !stack[n-1].bodySeen {
+			stack[n-1].bodySeen = true
+		}
+		// A provable reassignment on a control-reachable line kills the
+		// affected identifiers' argv bindings from here on. Lines inside a
+		// function body (invocation not provable) or a provably dead branch
+		// cannot have executed before the guard and are ignored.
+		inFn, inDead := false, false
+		for _, f := range stack {
+			if f.fn {
+				inFn = true
+			}
+			if f.dead {
+				inDead = true
+			}
+		}
+		if !inFn && !inDead {
+			for id := range bind {
+				if jsReassigned(line, id) {
+					dead[id] = true
+				}
+			}
+		}
+		// Termination detection: a terminating statement on the proven path,
+		// outside any try block (a try-with-catch recovers throws), proves
+		// the rest of the entry unreachable. Nothing after this line may
+		// contribute a fact or an unknown.
+		if !terminated && !inFn && !inDead && onPath(i) {
+			inTry := false
+			for _, f := range stack {
+				if f.tryOpen {
+					inTry = true
+					break
+				}
+			}
+			if !inTry && jsTerminatingStatement(line) {
+				terminated = true
+				continue
+			}
+		}
 		// A selector guard line opens a region (and closes the previous
 		// member of its chain above).
-		if ident, lit, ok := jsGuardIdent(lines[i]); ok {
+		if ident, lit, ok := jsGuardIdent(code[i]); ok {
 			if chainPre < 0 {
 				chainPre = depth[i]
 			}
-			n, bound := bind[ident]
+			n, bound := lookupBinding(ident, i)
+			if dead[ident] {
+				bound = false
+			}
 			matched := false
 			if bound && n-2 >= 0 && n-2 < len(args) {
 				matched = args[n-2] == lit
 			}
+			// An if/else-if chain executes exactly one branch: once an earlier
+			// member of the chain at this level is provably matched, every
+			// later member is dead and its body cannot be entry control flow.
+			earlierMatched := chainMatch[chainPre]
+			if earlierMatched {
+				matched = false
+				guards = append(guards, guardRecord{ident, bound, false})
+				stack = append(stack, region{pre: chainPre, lit: lit, dead: true})
+				continue
+			}
+			chainMatch[chainPre] = matched
 			guards = append(guards, guardRecord{ident, bound, matched})
 			stack = append(stack, region{pre: chainPre, lit: lit, matched: matched})
 			continue
@@ -740,6 +930,41 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 			stack = append(stack, region{pre: depth[i], fn: fn, matched: !fn})
 			continue
 		}
+		// A platform guard `if` is fully handled by jsPlatformGuard below
+		// (its own fact or unknown); it opens no generic branch region.
+		// A `try {` block opens a region: its body executes normally, but a
+		// `throw` inside it is recovered by a following catch clause, so a
+		// platform guard inside a try-with-catch provably does NOT terminate
+		// on mismatch — the consequence must stay an explicit unknown.
+		if t := strings.TrimPrefix(strings.TrimSpace(line), "export "); t == "try {" || strings.HasPrefix(t, "try {") {
+			stack = append(stack, region{pre: depth[i], matched: true, tryOpen: true})
+			continue
+		}
+		if _, _, saw := jsPlatformGuard(line); !saw {
+			if cond, ok := jsIfCondition(line); ok {
+				// A single-line condition decided statically: `false` is
+				// provably dead (body skipped, no unknown), `true` is
+				// provably on the path. Any other non-selector condition is
+				// an unproven branch: the body is skipped, not negated, and
+				// the branch stays an explicit unknown. A condition spanning
+				// several lines is not classified — no region opens.
+				// A braceless guard's body is its next significant statement;
+				// the region must cover that line, not close on it.
+				braceless := !strings.Contains(line, "{")
+				switch strings.TrimSpace(strings.Trim(cond, "()")) {
+				case "false":
+					stack = append(stack, region{pre: depth[i], matched: false, dead: true, braceless: braceless})
+					continue
+				case "true":
+					stack = append(stack, region{pre: depth[i], matched: true, braceless: braceless})
+					continue
+				default:
+					stack = append(stack, region{pre: depth[i], matched: false, braceless: braceless})
+					r.addUnknown(e, "branch", UnknownUnparsed, p)
+					continue
+				}
+			}
+		}
 		if !onPath(i) {
 			continue
 		}
@@ -752,7 +977,32 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 		// only an `||` (or single) guard does. A non-terminating comparison
 		// stays an explicit unknown for Team review.
 		if facts, conj, saw := jsPlatformGuard(line); saw {
-			if len(facts) > 0 && (conj == "" || conj == "||") && jsGuardTerminates(lines, i) {
+			caught := false
+			for _, f := range stack {
+				if f.tryOpen && f.caught {
+					caught = true
+				}
+			}
+			// The catch clause of an enclosing try appears after the throw in
+			// a single pass: scan forward inside each enclosing try block for
+			// its `} catch` before trusting a terminating throw.
+			for _, f := range stack {
+				if !f.tryOpen || caught {
+					continue
+				}
+				for j := i + 1; j < len(code); j++ {
+					if after[j] < f.pre {
+						break
+					}
+					// The catch line's after-depth stays pre+1 (its `}` closes
+					// the try, its `{` opens the catch), so the prefix decides.
+					if strings.HasPrefix(strings.TrimSpace(code[j]), "} catch") {
+						caught = true
+						break
+					}
+				}
+			}
+			if len(facts) > 0 && (conj == "" || conj == "||") && jsGuardTerminates(code, i) && !caught {
 				for _, pf := range facts {
 					r.addFact(e, p, Fact{Kind: FactHard, Tool: "platform", Constraint: pf})
 				}
