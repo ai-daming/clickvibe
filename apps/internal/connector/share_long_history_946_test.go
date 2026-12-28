@@ -291,7 +291,7 @@ esac`, dump, string(payload)))
 	// The original agreement fell out of the carried 21-message window; it
 	// is present only because the round rebuilt it with real scoped archive
 	// reads, and the notes must say so honestly.
-	if !strings.Contains(start, "已回查") || !strings.Contains(start, "近期窗口之外") {
+	if !strings.Contains(start, "已回查") || !strings.Contains(start, "请求窗口之外") {
 		t.Fatalf("start prompt must show bounded recovery of out-of-window messages:\n%s", clip(start, 4000))
 	}
 	for _, want := range []string{

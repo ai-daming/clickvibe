@@ -10,8 +10,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
@@ -19,15 +19,13 @@ import (
 )
 
 const (
-	// recoverMaxCallPages bounds how many archived call pages are inspected
-	// for prior repository tool evidence.
-	recoverMaxCallPages = 3
 	// recoverMaxAttachmentPages bounds metadata reads for archived
 	// attachments referenced by recovered messages.
 	recoverMaxAttachmentPages = 2
-	// recoverMaxEvidence and recoverEvidenceRunes bound the archived tool
-	// evidence rendered into the prompt.
-	recoverMaxEvidence   = 8
+	// recoverEvidenceRunes bounds each archived tool result rendered into
+	// the prompt. There is no per-count evidence cap: every distinct
+	// archived repository read stays represented so a correction's
+	// context is never dropped (#998, #995).
 	recoverEvidenceRunes = 1200
 )
 
@@ -40,33 +38,39 @@ const (
 // not establish the fact, so it must not be treated as verified evidence).
 type evidenceItem struct {
 	Tool, Path, Query, Filter, Input string
-	CallKey                          string
-	CallSeq                          int64
-	CallTime                         string
-	CallKind, CallModel, CallCLI     string
-	Archived, Current                string
-	ArchivedDigest, CurrentDigest    string
-	Status, Reason                   string
+	// Start is the cv_read start line parsed once from the full archived
+	// tool Input, before the display copy is clipped. Verification, the
+	// dedupe identity and the evidence label all use this stored value.
+	Start                         int
+	CallKey                       string
+	CallSeq                       int64
+	CallTime                      string
+	CallKind, CallModel, CallCLI  string
+	Archived, Current             string
+	ArchivedDigest, CurrentDigest string
+	Status, Reason                string
 }
 
 // recoverRepositoryEvidence reads archived call records (built-in evidence
-// of prior actual model tool calls), selects bounded relevant repository
-// results and verifies each against the current project snapshot through
-// the existing source access.
-func recoverRepositoryEvidence(ctx context.Context, reader archiveReader, open func(context.Context) (protocol.Source, error), q dialog.Request, hist []message) ([]evidenceItem, []string, []string) {
-	var notes, blocking []string
-	// The archive API only pages forward from a sequence lower bound, so a
-	// plain forward scan reaches only the earliest calls. After the bounded
-	// early scan, one extra page probes the bounded range just before the
-	// carried window so the latest candidate-useful code evidence is also
-	// considered; everything stays under the shared page budget.
-	oldest := int64(0)
-	for _, m := range hist {
-		if m.Seq > 0 && (oldest == 0 || m.Seq < oldest) {
-			oldest = m.Seq
-		}
-	}
-	budget := recoverMaxCallPages + 1
+// of prior actual model tool calls), keeps every distinct repository result
+// (no literal keyword filter, no count cap — the user's words and a code
+// identifier never have to overlap, #995; ranged cv_read targets keep their
+// start-line identity, so two reads of one path from different starts stay
+// separate evidence) and verifies each against the current project snapshot
+// through the existing source access.
+//
+// Archived evidence never blocks a write (#995): a scan or paging failure,
+// and a failed snapshot verification — of an undeclared exploratory read
+// or of a previously declared but no-longer-relevant archived read — stay
+// honest bounded notes. The write gate lives entirely with the current
+// round's own declared reads through the round guard, and with the
+// message-archive integrity the caller enforces.
+func recoverRepositoryEvidence(ctx context.Context, reader archiveReader, open func(context.Context) (protocol.Source, error), q dialog.Request, hist []message) ([]evidenceItem, []string) {
+	var notes []string
+	// Full scan of this conversation's archived call records, bounded only
+	// by the paging budget; exhausting it is reported as a gap instead of
+	// silently dropping evidence.
+	budget := bootstrapMaxPages
 	seen := map[string]bool{}
 	var callRecs []protocol.IntakeRecord
 	add := func(rec protocol.IntakeRecord) {
@@ -78,15 +82,20 @@ func recoverRepositoryEvidence(ctx context.Context, reader archiveReader, open f
 	}
 	after := ""
 	capped := false
-	for page := 0; page < recoverMaxCallPages; page++ {
+	var err error
+	for {
 		if !takePage(&budget) {
 			capped = true
 			break
 		}
-		batch, err := reader.ArchiveRecords(ctx, protocol.IntakeKindCall, 0, recoverPageSize, after)
+		var batch []protocol.IntakeRecord
+		batch, err = reader.ArchiveRecords(ctx, protocol.IntakeKindCall, 0, recoverPageSize, after)
 		if err != nil {
+			// Coverage gap, not a verdict on any fact: report it honestly and
+			// keep the round usable. The write gate stays with the current
+			// round's own declared reads (roundGuard), not with the history
+			// scan (#995 — an unrelated archival failure never blocks).
 			notes = append(notes, boundedNote("历史调用留证回读失败："+failureReason(err)+"；已保留可用内容，未核实的代码结论按未知处理。"))
-			blocking = append(blocking, boundedNote("归档证据回查失败："+failureReason(err)))
 			break
 		}
 		for _, rec := range batch {
@@ -100,49 +109,14 @@ func recoverRepositoryEvidence(ctx context.Context, reader archiveReader, open f
 			break
 		}
 		after = next
-		if page == recoverMaxCallPages-1 {
-			capped = true
-		}
 	}
-	probeRecent := capped && oldest > 0 && takePage(&budget)
-	if capped && oldest > 0 && !probeRecent {
-		// The probe itself is bounded; if the budget cannot cover it the
-		// middle calls stay unread and the gap is reported.
-		notes = append(notes, boundedNote("历史调用留证超过分页上限，仅回查了较早的一部分；未展开的调用不作为已核实依据。"))
-	}
-	if probeRecent {
-		span := int64(recoverMaxMessages)
-		if step := seqStep(hist); step > 0 {
-			span = step * int64(recoverMaxMessages)
-		}
-		lower := oldest - span
-		if lower < 0 {
-			lower = 0
-		}
-		batch, err := reader.ArchiveRecords(ctx, protocol.IntakeKindCall, lower, recoverPageSize, "")
-		if err != nil {
-			notes = append(notes, boundedNote("近期调用留证回读失败："+failureReason(err)+"；已保留可用内容，未核实的代码结论按未知处理。"))
-			blocking = append(blocking, boundedNote("归档证据回查失败："+failureReason(err)))
-		} else {
-			probed := 0
-			for _, rec := range batch {
-				if rec.Seq > 0 && rec.Seq < oldest {
-					add(rec)
-					probed++
-				}
-			}
-			if probed > 0 {
-				notes = append(notes, boundedNote("历史调用留证超过分页上限，仅回查了较早与窗口前最近的一部分；中段未展开的调用不作为已核实依据。"))
-			} else {
-				notes = append(notes, boundedNote("历史调用留证超过分页上限，仅回查了较早的一部分；未展开的调用不作为已核实依据。"))
-			}
-		}
+	if capped {
+		notes = append(notes, boundedNote("历史调用留证超过分页上限，部分调用未回查；未展开的调用不作为已核实依据。"))
 	}
 	if len(callRecs) == 0 {
-		return nil, notes, blocking
+		return nil, notes
 	}
 
-	corpus := conversationCorpus(hist)
 	type keyed struct {
 		item evidenceItem
 		seq  int64
@@ -157,37 +131,23 @@ func recoverRepositoryEvidence(ctx context.Context, reader archiveReader, open f
 			if !ok {
 				continue
 			}
-			k := item.Tool + "\x00" + item.Path + "\x00" + item.Query + "\x00" + item.Filter
+			// Ranged-read identity (#998): a cv_read's normalized start line
+			// is part of its target identity — the same rule as the round
+			// guard's readTarget — so reads of one path from different starts
+			// stay separate evidence and a later whole-file read never erases
+			// the provenance of an earlier line-scoped read.
+			k := item.Tool + "\x00" + item.Path + "\x00" + strconv.Itoa(normalizedReadStart(item.Start)) + "\x00" + item.Query + "\x00" + item.Filter
 			if old, exists := latest[k]; !exists || rec.Seq >= old.seq {
 				latest[k] = keyed{item: item, seq: rec.Seq}
 			}
 		}
 	}
 	if len(latest) == 0 {
-		return nil, notes, blocking
+		return nil, notes
 	}
-	all := make([]keyed, 0, len(latest))
-	relevant := make([]keyed, 0, len(latest))
+	items := make([]evidenceItem, 0, len(latest))
 	for _, e := range latest {
-		all = append(all, e)
-		if evidenceRelevant(e.item, corpus) {
-			relevant = append(relevant, e)
-		}
-	}
-	chosen := relevant
-	if len(chosen) == 0 {
-		// No path/query was named in the conversation: keep the most
-		// recent bounded evidence rather than an unbounded dump.
-		chosen = all
-	}
-	sort.SliceStable(chosen, func(i, j int) bool { return chosen[i].seq > chosen[j].seq })
-	if len(chosen) > recoverMaxEvidence {
-		notes = append(notes, boundedNote(fmt.Sprintf("另有 %d 条归档工具证据未展开（按相关性与数量上限保留）。", len(chosen)-recoverMaxEvidence)))
-		chosen = chosen[:recoverMaxEvidence]
-	}
-	items := make([]evidenceItem, 0, len(chosen))
-	for _, c := range chosen {
-		items = append(items, c.item)
+		items = append(items, e.item)
 	}
 	sort.SliceStable(items, func(i, j int) bool { return items[i].CallSeq < items[j].CallSeq })
 
@@ -206,14 +166,15 @@ func recoverRepositoryEvidence(ctx context.Context, reader archiveReader, open f
 			if srcErr != nil && failureReason(srcErr) != "读取失败（原因未明）" {
 				it.Reason += "（" + failureReason(srcErr) + "）"
 			}
-			blocking = append(blocking, boundedNote("核实归档证据失败："+evidenceLabel(*it)+"（"+it.Reason+"）"))
+			note := boundedNote("核实归档证据失败：" + evidenceLabel(*it) + "（" + it.Reason + "）")
+			notes = append(notes, note)
 			continue
 		}
 		var current string
 		var err error
 		switch it.Tool {
 		case "cv_read":
-			current, err = src.Read(ctx, it.Path, readStart(it.Input))
+			current, err = src.Read(ctx, it.Path, it.Start)
 		case "cv_search":
 			current, err = src.Search(ctx, it.Query)
 		case "cv_files":
@@ -222,7 +183,12 @@ func recoverRepositoryEvidence(ctx context.Context, reader archiveReader, open f
 		if err != nil {
 			it.Status = "unverified"
 			it.Reason = failureReason(err)
-			blocking = append(blocking, boundedNote("核实归档证据失败："+evidenceLabel(*it)+"（"+it.Reason+"）"))
+			// Honest note, never a barrier (#995): an archived read whose
+			// current fact cannot be re-established — however it was declared
+			// back then — stays a visible unverified note; the current round's
+			// own declared reads gate the write through the round guard.
+			note := boundedNote("核实归档证据失败：" + evidenceLabel(*it) + "（" + it.Reason + "）")
+			notes = append(notes, note)
 			continue
 		}
 		it.Current = current
@@ -233,12 +199,15 @@ func recoverRepositoryEvidence(ctx context.Context, reader archiveReader, open f
 			it.Status = "changed"
 		}
 	}
-	return items, notes, blocking
+	return items, notes
 }
 
 func evidenceLabel(it evidenceItem) string {
 	switch it.Tool {
 	case "cv_read":
+		if start := normalizedReadStart(it.Start); start > 1 {
+			return "读取文件 " + it.Path + "（自第 " + strconv.Itoa(start) + " 行起）"
+		}
 		return "读取文件 " + it.Path
 	case "cv_search":
 		return "搜索代码 " + it.Query
@@ -265,12 +234,16 @@ func evidenceFromTool(rec protocol.IntakeRecord, tool protocol.IntakeToolCall) (
 		CallKind: rec.Call.Kind, CallModel: rec.Call.Model, CallCLI: rec.Call.CLI,
 		Archived: text, ArchivedDigest: digestText(text),
 	}
+	// Parse the structured arguments once from the full archived Input;
+	// the stored Input field is a bounded display copy that may cut the
+	// JSON short, so verification, identity and label must never re-parse
+	// it.
 	var args struct {
 		Path, Query, Filter string
 		Start               int
 	}
 	if json.Unmarshal([]byte(tool.Input), &args) == nil {
-		it.Path, it.Query, it.Filter = args.Path, args.Query, args.Filter
+		it.Path, it.Query, it.Filter, it.Start = args.Path, args.Query, args.Filter, args.Start
 	} else if tool.Name == "cv_read" {
 		it.Path = strings.TrimSpace(tool.Input)
 	}
@@ -278,12 +251,6 @@ func evidenceFromTool(rec protocol.IntakeRecord, tool protocol.IntakeToolCall) (
 		return evidenceItem{}, false
 	}
 	return it, true
-}
-
-func readStart(input string) int {
-	var args struct{ Start int }
-	_ = json.Unmarshal([]byte(input), &args)
-	return args.Start
 }
 
 func decodeToolOutput(raw string) (text string, isErr bool, ok bool) {
@@ -311,45 +278,4 @@ func decodeToolOutput(raw string) (text string, isErr bool, ok bool) {
 func digestText(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])[:12]
-}
-
-func conversationCorpus(hist []message) string {
-	var b strings.Builder
-	for _, m := range hist {
-		b.WriteString(m.Text)
-		b.WriteByte('\n')
-		for _, a := range m.Attachments {
-			b.WriteString(a.Name)
-			b.WriteByte(' ')
-			b.WriteString(a.Description)
-			b.WriteByte('\n')
-		}
-	}
-	return strings.ToLower(b.String())
-}
-
-func evidenceRelevant(it evidenceItem, corpus string) bool {
-	if corpus == "" {
-		return false
-	}
-	var terms []string
-	if it.Path != "" {
-		terms = append(terms, it.Path)
-		if i := strings.LastIndex(it.Path, "/"); i >= 0 && i+1 < len(it.Path) {
-			terms = append(terms, it.Path[i+1:])
-		}
-	}
-	if it.Query != "" {
-		terms = append(terms, it.Query)
-	}
-	if it.Filter != "" {
-		terms = append(terms, it.Filter)
-	}
-	for _, term := range terms {
-		term = strings.ToLower(strings.TrimSpace(term))
-		if len([]rune(term)) >= 3 && strings.Contains(corpus, term) {
-			return true
-		}
-	}
-	return false
 }
