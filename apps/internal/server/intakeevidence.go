@@ -53,6 +53,14 @@ type intakeDeliveryEvidence struct {
 	GatePassed bool                  `json:"gate_passed,omitempty"`
 	Manual     bool                  `json:"manual,omitempty"`
 	Review     *intakeReviewEvidence `json:"review,omitempty"`
+	// #958 version anchor: the delivered round's own PR identity. A later
+	// follow-up compares these against the issue's current PR and evidence
+	// to tell whether an answer still describes this delivered version;
+	// the anchor never follows a moved current PR.
+	PRURL    string `json:"pr_url,omitempty"`
+	PRHead   string `json:"pr_head,omitempty"`
+	PRBase   string `json:"pr_base,omitempty"`
+	PRMerged bool   `json:"pr_merged,omitempty"`
 }
 
 type intakeReviewEvidence struct {
@@ -128,6 +136,10 @@ func (s *Server) IntakeIssueEvidence(ctx context.Context, name, id string) (json
 			Evidence:   p.Diagnostic(x.Evidence),
 			GatePassed: x.GatePassed,
 			Manual:     x.Manual,
+			PRURL:      x.PR.URL,
+			PRHead:     x.PR.Head,
+			PRBase:     x.PR.Base,
+			PRMerged:   x.PR.Merged,
 		}
 		if r := x.Review; r.Decision != "" {
 			dr := displayReview(r)
