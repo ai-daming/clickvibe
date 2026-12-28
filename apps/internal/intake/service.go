@@ -503,7 +503,7 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 		// leftover draft alongside the preserved scope.
 		if actions.pendingScope != nil {
 			sub := &dialog.ProposalScope{Items: []dialog.Proposal{{LocalID: "submitted", Title: d.Title, Body: d.Body}}}
-			ok, gerr := m.guardScopeWrite(ctx, text, sub, actions.pendingScope, actions.authorized, &result)
+			ok, gerr := m.guardScopeWrite(ctx, text, sub, actions.pendingScope, actions, &result)
 			if gerr != nil {
 				return result, gerr
 			}
@@ -520,6 +520,11 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 		}
 	case len(result.Files) == 0:
 		return result, errors.New("empty result")
+	}
+	// Typed scope disposition (#957): only a capable caller receives one,
+	// after every structural outcome of the round is settled.
+	if aerr := m.attachScopeOutcome(ctx, q, actions, text, &result); aerr != nil {
+		return result, aerr
 	}
 	return result, err
 }
