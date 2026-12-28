@@ -211,6 +211,13 @@ func (h *Host) CreateWithTemporaryIgnoreProof(ctx context.Context, title, body, 
 	for _, id := range labelIDs {
 		ids = append(ids, strconvQuote(id))
 	}
+	// Desk write-time authorization checkpoint (#955): the preflight has
+	// resolved repo and label ids — everything the one createIssue
+	// mutation needs — so the external write is the very next step; a
+	// refusal is a zero-write outcome.
+	if err := protocol.DeskWriteRefusal(ctx, protocol.DeskWriteCreate, requestID); err != nil {
+		return protocol.Issue{}, "", err
+	}
 	mutation := fmt.Sprintf(
 		`mutation($repo:ID!,$title:String!,$body:String!){createIssue(input:{repositoryId:$repo,title:$title,body:$body,labelIds:[%s]}){issue{id number labels(first:100){pageInfo{hasNextPage} nodes{id name}}}}}`,
 		strings.Join(ids, ","))
