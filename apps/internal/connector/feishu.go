@@ -522,7 +522,21 @@ func (h *feishuHub) process(job fsJob) {
 		h.processArchiveCommand(ctx, job)
 		return
 	}
+	// #957: snapshot the newest durable start group before the round; a
+	// natural-language authorized start appends its own group and gets its
+	// own per-start progress card afterwards, even when no previous card
+	// ever existed to patch. A button-click start patches its clicked card
+	// through runStartAction instead, whose stable group key dedups.
+	beforeGroup := ""
+	if c := h.feishuConvForJob(job.Chat, job.Root, job.Who); c != nil {
+		h.eng.mu.Lock()
+		if len(c.StartGroups) > 0 {
+			beforeGroup = c.StartGroups[len(c.StartGroups)-1].ID
+		}
+		h.eng.mu.Unlock()
+	}
 	turn, attFailed, err := h.handle(ctx, job)
+	h.notifyNewScopeGroupCard(job.Chat, job.Root, job.Who, beforeGroup)
 	h.delivery.Lock()
 	defer h.delivery.Unlock()
 	routeProject, routeIssue, routeCandidate := job.Project, "", ""

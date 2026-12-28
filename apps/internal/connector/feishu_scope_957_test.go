@@ -7,6 +7,7 @@ package connector
 // ownership, replay, expiry and routing checks stay unchanged.
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -233,4 +234,97 @@ func TestSendScopeGroupCardFailedSendKeepsFact(t *testing.T) {
 	if p.uuid != replyUUID(fsScopeGroupSendKey("om_root957", "sg-957")) {
 		t.Fatalf("recovery must keep the stable key: %q", p.uuid)
 	}
+}
+
+// A natural-language authorized first start has no previous card at all:
+// its own durable start group must still get its own per-start progress
+// card, and an unchanged group on later follow-up messages sends nothing.
+func TestNotifyNewScopeGroupCardFirstNaturalLanguageStart(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat957d", "om_root957", "ou_a"), h.cfg.Project, "chat957d")
+	c.Root = "om_root957"
+	id := c.ID
+	h.eng.mu.Unlock()
+
+	// No group yet: a plain follow-up message sends nothing.
+	h.notifyNewScopeGroupCard("chat957d", "om_root957", fsIdentity(fsChatGrp, "chat957d", "om_root957", "ou_a"), "")
+	fake.assertNoCard(t)
+
+	// The natural-language start appends the conversation's first durable
+	// start group: its own progress card goes out, no previous card needed.
+	h.eng.mu.Lock()
+	c.StartGroups = []StartGroup{group957()}
+	h.eng.mu.Unlock()
+	h.notifyNewScopeGroupCard("chat957d", "om_root957", fsIdentity(fsChatGrp, "chat957d", "om_root957", "ou_a"), "")
+	p := waitChan(t, fake.cards)
+	if p.uuid != replyUUID(fsScopeGroupSendKey("om_root957", "sg-957")) {
+		t.Fatalf("first NL start must send its own card under the stable key: %q", p.uuid)
+	}
+	if !strings.Contains(p.cardRaw, "#101") || !strings.Contains(p.cardRaw, "已建 3") {
+		t.Fatalf("card must show the actual group receipts: %s", p.cardRaw)
+	}
+
+	// A later follow-up on the same group must not re-deliver the card.
+	h.notifyNewScopeGroupCard("chat957d", "om_root957", fsIdentity(fsChatGrp, "chat957d", "om_root957", "ou_a"), "sg-957")
+	fake.assertNoCard(t)
+	_ = id
+}
+
+// A partial start failure must never be reported as "nothing was created":
+// the clicked card shows the actual created/released receipts of the
+// durable group, and the full per-item progress card goes out first.
+func TestRunStartActionPartialFailureShowsActualReceipts(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat957e", "om_root957", "ou_a"), h.cfg.Project, "chat957e")
+	c.Root = "om_root957"
+	c.DevRound = "rnd957"
+	c.StartGroups = []StartGroup{group957()}
+	h.eng.mu.Unlock()
+
+	b := cardBind{App: h.cfg.AppID, Project: h.cfg.Project, Root: "om_root957",
+		Round: "rnd957", Action: "start"}.signed("card-secret")
+	h.runStartAction(b, "ou_a", "chat957e", context.Background(), "om_clicked", "ev957p")
+
+	// The per-start progress card goes out before the clicked card patch.
+	p := waitChan(t, fake.cards)
+	if p.uuid != replyUUID(fsScopeGroupSendKey("om_root957", "sg-957")) {
+		t.Fatalf("progress card must be sent under the stable key: %q", p.uuid)
+	}
+	// The clicked card's patch carries the actual partial receipts and never
+	// the misleading "nothing created" claim.
+	patch := waitChan(t, fake.patches)
+	if !strings.Contains(patch.cardRaw, "开工部分完成") ||
+		!strings.Contains(patch.cardRaw, "实际已建 3 项、已放行 1 项") {
+		t.Fatalf("partial failure must show actual receipts: %s", patch.cardRaw)
+	}
+	if strings.Contains(patch.cardRaw, "未创建 Issue") || strings.Contains(patch.cardRaw, "本次未创建") {
+		t.Fatalf("partial failure must not claim nothing was created: %s", patch.cardRaw)
+	}
+}
+
+// A pre-start refusal with no confirmed receipts keeps the legacy wording.
+func TestRunStartActionReceiptFreeFailureKeepsLegacyCard(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat957f", "om_root957", "ou_a"), h.cfg.Project, "chat957f")
+	c.Root = "om_root957"
+	c.DevRound = "rnd957"
+	h.eng.mu.Unlock()
+
+	b := cardBind{App: h.cfg.AppID, Project: h.cfg.Project, Root: "om_root957",
+		Round: "rnd957", Action: "start"}.signed("card-secret")
+	h.runStartAction(b, "ou_a", "chat957f", context.Background(), "om_clicked2", "ev957q")
+
+	patch := waitChan(t, fake.patches)
+	// Intake disabled: the round failed with no issue bound and no durable
+	// group — only here may the card say nothing was created.
+	if !strings.Contains(patch.cardRaw, "本次未创建 Issue，工单无变化") {
+		t.Fatalf("receipt-free failure keeps the legacy wording: %s", patch.cardRaw)
+	}
+	fake.assertNoCard(t)
 }

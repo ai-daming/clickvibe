@@ -29,6 +29,24 @@ func fsScopeGroupSendKey(root, group string) string {
 	return "scopegroup-" + root + "/" + group
 }
 
+// HasConfirmedCreates reports whether the group holds at least one item
+// whose create or reuse is a confirmed fact (an actual issue id, never
+// withdrawn). A partial group must never be reported as "nothing was
+// created" (#957): the receipts are the fact source for every display.
+func (g StartGroup) HasConfirmedCreates() bool {
+	for _, it := range g.Items {
+		if it.Withdrawn || it.IssueID == "" {
+			continue
+		}
+		switch it.State {
+		case protocol.DeskItemCreated, protocol.DeskItemReused,
+			protocol.DeskItemReleased, protocol.DeskItemPartiallyReleased:
+			return true
+		}
+	}
+	return false
+}
+
 // WithdrawnOnly reports whether every item of the group was withdrawn
 // before any create: there is nothing to resume, so no retry entry.
 func (g StartGroup) WithdrawnOnly() bool {
@@ -157,6 +175,49 @@ func (h *feishuHub) scopeGroupCard(root string, g StartGroup, retryRound string)
 		},
 		"body": map[string]any{"elements": elements},
 	}
+}
+
+// lastGroup reads the conversation's newest durable start group under the
+// engine lock: the fact source for every partial-success display (#957).
+func (h *feishuHub) lastGroup(convID string) (StartGroup, bool) {
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	c := h.eng.st.st.Convs[convID]
+	if c == nil || len(c.StartGroups) == 0 {
+		return StartGroup{}, false
+	}
+	return c.StartGroups[len(c.StartGroups)-1], true
+}
+
+// feishuConvForJob resolves the conversation TalkByFeishu would route this
+// job to, with exactly the same lookup, or "" when none exists yet.
+func (h *feishuHub) feishuConvForJob(chat, root, user string) *conversation {
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	return h.eng.lockedConversation("", h.cfg.Project, user, chat, root)
+}
+
+// notifyNewScopeGroupCard sends the per-start progress card when this round
+// produced a durable start group the conversation did not have before —
+// including the first natural-language authorized start, which has no
+// previous card to patch at all (#957). The stable group key keeps exactly
+// one card per group; an unchanged newest group sends nothing, so ordinary
+// follow-up messages never re-deliver an old start's card.
+func (h *feishuHub) notifyNewScopeGroupCard(chat, root, user, before string) {
+	c := h.feishuConvForJob(chat, root, user)
+	if c == nil {
+		return
+	}
+	h.eng.mu.Lock()
+	var gid string
+	if len(c.StartGroups) > 0 {
+		gid = c.StartGroups[len(c.StartGroups)-1].ID
+	}
+	h.eng.mu.Unlock()
+	if gid == "" || gid == before {
+		return
+	}
+	h.sendScopeGroupCard(c.ID, root, "")
 }
 
 // sendScopeGroupCard delivers the stable per-start progress card for the

@@ -1238,8 +1238,12 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 		}
 		// No issue was returned bound to this round — but that alone does not
 		// prove none was created: a dispatched create whose outcome stayed
-		// unknown keeps its durable Pending journal. Only a journal-free
-		// failure may claim that nothing was created (#954 结果未明不得宣称未建单).
+		// unknown keeps its durable Pending journal (#954), and a multi-item
+		// start keeps its per-item durable receipts in the round's start group
+		// (#957). Only a journal-free, receipt-free failure may claim that
+		// nothing was created. A partial group always shows its actual
+		// created/released counts and points at the progress card already
+		// delivered above — never the misleading "nothing created" claim.
 		h.eng.mu.Lock()
 		createUnverified := false
 		if c := h.eng.st.st.Convs[id]; c != nil {
@@ -1255,6 +1259,20 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 			// start entry reconciles the journalled request (#954).
 			h.updateCard(b, msgID, eventID, cardResult{title: "开工未完成，建单结果未核实",
 				body:  errMessage(err, h.secrets) + " 此前提交的建单可能已创建工单，也可能没有，正在按原请求核对：请到工单页面核对；本卡片的按钮已失效，请在本话题继续发送消息，后续「开始开发」入口会先核对原请求，不会重复建单。",
+				color: "orange"})
+			return
+		}
+		// #957: a partial start group's confirmed receipts are facts — the
+		// clicked card reports the actual counts instead of claiming that
+		// nothing was created; the full per-item receipt is the「开工进度」
+		// card sent above.
+		if g, ok := h.lastGroup(id); ok && g.HasConfirmedCreates() {
+			report(auditFailed, errMessage(err, h.secrets),
+				"start development failed; partial receipts preserved created="+strconv.Itoa(g.CountCreated())+" released="+strconv.Itoa(g.CountReleased()))
+			h.updateCard(b, msgID, eventID, cardResult{title: "开工部分完成",
+				body: "本次开工实际已建 " + strconv.Itoa(g.CountCreated()) + " 项、已放行 " + strconv.Itoa(g.CountReleased()) +
+					" 项，已确认的结果保持不变；未完成事项的中断原因：" + clipRunes(g.Reason, 200) +
+					" 完整逐项回执见上方「开工进度」卡片；请在本话题继续发送消息，新的「开始开发」入口会按未完成事项继续，不会重复建单。",
 				color: "orange"})
 			return
 		}
@@ -1304,8 +1322,17 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 	}
 	// The create was refused by an existing guard (duplicates awaiting
 	// confirmation, already-bound issue): the reply carries the next step.
-	report(auditRejected, "尚未创建 Issue："+clipRunes(turn.Reply, 400), "create refused")
-	h.updateCard(b, msgID, eventID, cardResult{title: "尚未创建 Issue", body: clipRunes(turn.Reply, 900), color: "orange"})
+	// Even here the display never contradicts durable receipts: if the
+	// round's start group already holds confirmed creates (e.g. an earlier
+	// item released before a later refusal), the actual counts join the
+	// reply (#957 部分成功必须展示真实回执).
+	rejected := "尚未创建 Issue"
+	if g, ok := h.lastGroup(id); ok && g.HasConfirmedCreates() {
+		rejected = "部分结果已确认：已建 " + strconv.Itoa(g.CountCreated()) + " 项、已放行 " +
+			strconv.Itoa(g.CountReleased()) + " 项，逐项回执见「开工进度」卡片；剩余事项未创建 Issue"
+	}
+	report(auditRejected, clipRunes(turn.Reply, 400), "create refused")
+	h.updateCard(b, msgID, eventID, cardResult{title: rejected, body: clipRunes(turn.Reply, 900), color: "orange"})
 }
 
 // cardNotice reports one outcome in the original topic under its own timeout
