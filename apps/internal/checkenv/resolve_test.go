@@ -3,6 +3,7 @@ package checkenv
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -55,7 +56,7 @@ func TestResolveWebSubdirNpmEntryAndFullBuild(t *testing.T) {
 		"apps/web/package.json":      `{"name":"web"}`,
 		"apps/web/package-lock.json": `{"lockfileVersion":3}`,
 		"apps/go.mod":                "module example.com/apps\n\ngo 1.27.4\n",
-		"apps/build.sh":              "npm ci --no-fund --no-audit\nnpm run build\ngo build ./...\n",
+		"apps/build.sh":              "#!/bin/sh\ncd \"$(dirname \"$0\")\"\nnpm ci --no-fund --no-audit\nnpm run build\ngo build ./...\n",
 	}}
 	s := Resolve(context.Background(), r, []Entry{
 		{Index: 0, Argv: []string{"npm", "ci", "--no-fund", "--no-audit"}, Dir: "apps/web"},
@@ -675,5 +676,248 @@ func TestResolvePlatformDimensionConflicts(t *testing.T) {
 	}), entry)
 	if len(s.Conflicts) != 0 {
 		t.Fatalf("os and node version are different dimensions, got %+v", s.Conflicts)
+	}
+}
+
+// Lead counterexample 1 (46f8e9a3, shell): the real build.sh changes the
+// working directory only inside a subshell `( cd web && ... )`. A subshell
+// boundary is local: after `)` the script continues in the caller's
+// directory, so a later `go build` resolves the caller-directory go.mod
+// (apps), never the subshell's apps/web/go.mod. A script invoked as an
+// independent child inherits the caller's working directory; its own
+// directory is selected only by a recognized cd (the script-dir idiom).
+// A dynamic cd keeps the cwd unknown, and a subshell's unknown cwd never
+// leaks across the `)` boundary.
+func TestResolveShellSubshellBoundary(t *testing.T) {
+	build := `#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+(
+  cd web
+  npm ci --no-fund --no-audit
+)
+go build -o dist/x ./cmd/x
+`
+	files := map[string]string{
+		"apps/build.sh":              build,
+		"apps/go.mod":                "module x\n\ngo 1.27.4\n",
+		"apps/web/go.mod":            "module y\n\ngo 1.26.0\n",
+		"apps/web/.node-version":     "24.0.0\n",
+		"apps/web/package-lock.json": `{"lockfileVersion":3}`,
+	}
+	s := Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"./build.sh"}, Dir: "apps"},
+	})
+	// After the subshell closes, go build runs in apps: the caller
+	// directory go.mod is the constraint, not the subshell's web one.
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "go", Constraint: "1.27.4",
+		Origin: Origin{File: "apps/go.mod", Entry: 0}})
+	for _, f := range s.Facts {
+		if f.Origin.File == "apps/web/go.mod" {
+			t.Fatalf("subshell cd web leaked past the ) boundary: %+v", s.Facts)
+		}
+	}
+	// The npm ci inside the subshell resolves in apps/web: web's own
+	// .node-version and npm lock apply there.
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "node", Constraint: "24.0.0",
+		Origin: Origin{File: "apps/web/.node-version", Entry: 0}})
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "npm", Constraint: "lockfile apps/web/package-lock.json",
+		Origin: Origin{File: "apps/web/package-lock.json", Entry: 0}})
+
+	// An independent child script inherits the caller's working directory;
+	// its own directory is selected only by a recognized cd.
+	files["scripts/go.mod"] = "module z\n\ngo 1.22.0\n"
+	files["scripts/plain.sh"] = "#!/bin/sh\ngo build ./cmd/x\n"
+	files["scripts/idiom.sh"] = "#!/bin/sh\ncd \"$(dirname \"$0\")\"\ngo build ./cmd/x\n"
+	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"sh", "scripts/plain.sh"}, Dir: "apps"},
+	})
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "go", Constraint: "1.27.4",
+		Origin: Origin{File: "apps/go.mod", Entry: 0}})
+	for _, f := range s.Facts {
+		if f.Origin.File == "scripts/go.mod" {
+			t.Fatalf("child script must inherit the caller directory, not its own: %+v", s.Facts)
+		}
+	}
+	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"sh", "scripts/idiom.sh"}, Dir: "apps"},
+	})
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "go", Constraint: "1.22.0",
+		Origin: Origin{File: "scripts/go.mod", Entry: 0}})
+
+	// A dynamic cd inside a subshell leaves the cwd unknown; the unknown
+	// never leaks past the `)` boundary — the later go build is again
+	// measured in the caller directory.
+	build = "#!/bin/sh\n(\n  cd \"$SOMEWHERE\"\n  npm ci\n)\ngo build -o dist/x ./cmd/x\n"
+	files["apps/build.sh"] = build
+	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"./build.sh"}, Dir: "apps"},
+	})
+	noFactTool(t, s, "npm")
+	noFactTool(t, s, "node")
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "go", Constraint: "1.27.4",
+		Origin: Origin{File: "apps/go.mod", Entry: 0}})
+}
+
+// Lead counterexample 2 (46f8e9a3, js): a process.platform comparison
+// yields a hard Linux condition only when mismatch provably terminates
+// (throw / process.exit) inside the branch selected by the entry's argv.
+// A non-terminating comparison (console.warn) never produces a hard
+// condition — it stays an explicit unknown; the plain install command of
+// the real runtime-control script carries no production platform limit.
+func TestResolveJSTerminationRequired(t *testing.T) {
+	script := `const command = process.argv[2];
+if (command === "package") {
+  if (process.platform !== "linux" || process.arch !== "x64")
+    throw Error("Production DSH archive must be built on Linux x64");
+  await exec("python3", ["deploy/pack_runtime.py"]);
+} else if (command === "install") {
+  if (process.platform !== "linux")
+    console.warn("unverified host platform, continuing");
+  await checkWorkspace(runtimeRoot);
+} else if (command === "audit") {
+  if (process.platform !== allowedOS)
+    process.exit(1);
+}
+`
+	files := map[string]string{
+		".node-version":     "26.13.0\n",
+		"tools/control.mjs": script,
+	}
+	// package: the guard terminates on mismatch — hard platform facts.
+	s := Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"node", "tools/control.mjs", "package"}, Dir: "."},
+	})
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "os=linux",
+		Origin: Origin{File: "tools/control.mjs", Entry: 0}})
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "cpu=x64",
+		Origin: Origin{File: "tools/control.mjs", Entry: 0}})
+
+	// install: the comparison only warns — never a hard condition, and
+	// the unprovable termination is recorded as an explicit unknown.
+	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"node", "tools/control.mjs", "install"}, Dir: "."},
+	})
+	for _, f := range s.Facts {
+		if f.Tool == "platform" && f.Kind == FactHard {
+			t.Fatalf("non-terminating comparison must not be a hard condition: %+v", s.Facts)
+		}
+	}
+	found := false
+	for _, u := range s.Unknowns {
+		if u.Cause == UnknownUnparsed && u.Tool == "platform" && u.Origin.File == "tools/control.mjs" && u.Origin.Entry == 0 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("non-terminating platform comparison must stay an unknown, got %+v", s.Unknowns)
+	}
+
+	// audit: the comparison is against a variable, not a literal — the
+	// constraint cannot be determined, so it stays unknown, not hard.
+	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"node", "tools/control.mjs", "audit"}, Dir: "."},
+	})
+	noFactTool(t, s, "platform")
+}
+
+// Lead counterexample 3 (46f8e9a3, version): .node-version 26.13.0 and
+// engines.node >=27 on the same step are a provably empty intersection
+// (26.13.0 does not satisfy >=27) and must conflict with both sources
+// named. A satisfied range is no conflict. engines os/cpu lists are sets:
+// their elements must not become mutually exclusive hard pins, and a
+// disjoint set pair conflicts while a subset pair and an exclusion list
+// keep the facts without a conflict verdict.
+func TestResolveVersionRangeAndSetConflicts(t *testing.T) {
+	entry := []Entry{{Index: 0, Argv: []string{"node", "--version"}, Dir: "."}}
+
+	// 26.13.0 vs >=27: provably disjoint — conflict naming both sources.
+	s := Resolve(context.Background(), &mapReader{files: map[string]string{
+		".node-version": "26.13.0\n",
+		"package.json":  `{"engines":{"node":">=27"}}`,
+	}}, entry)
+	if len(s.Conflicts) != 1 || len(s.Conflicts[0].Facts) != 2 {
+		t.Fatalf("26.13.0 vs >=27 must conflict, got %+v", s.Conflicts)
+	}
+	note := s.Conflicts[0].Note
+	if !strings.Contains(note, ".node-version") || !strings.Contains(note, "package.json") {
+		t.Fatalf("conflict must name both sources, got %q", note)
+	}
+
+	// 26.13.0 satisfies >=26: facts stay, no conflict.
+	s = Resolve(context.Background(), &mapReader{files: map[string]string{
+		".node-version": "26.13.0\n",
+		"package.json":  `{"engines":{"node":">=26"}}`,
+	}}, entry)
+	if len(s.Conflicts) != 0 {
+		t.Fatalf("satisfied range must not conflict, got %+v", s.Conflicts)
+	}
+
+	// Two exact pins still conflict (existing behavior preserved).
+	s = Resolve(context.Background(), &mapReader{files: map[string]string{
+		".node-version": "26.13.0\n",
+		"package.json":  `{"engines":{"node":"27.0.0"}}`,
+	}}, entry)
+	if len(s.Conflicts) != 1 {
+		t.Fatalf("two different exact pins must conflict, got %+v", s.Conflicts)
+	}
+
+	// An engines os/cpu list is one set-valued fact, not several mutually
+	// exclusive pins, and never conflicts with itself.
+	s = Resolve(context.Background(), &mapReader{files: map[string]string{
+		".node-version": "26.13.0\n",
+		"package.json":  `{"engines":{"os":["linux","darwin"],"cpu":["x64","arm64"]}}`,
+	}}, entry)
+	if len(s.Conflicts) != 0 {
+		t.Fatalf("list elements must not become mutually exclusive pins, got %+v", s.Conflicts)
+	}
+	platform := 0
+	for _, f := range s.Facts {
+		if f.Tool == "platform" {
+			platform++
+		}
+	}
+	if platform != 2 {
+		t.Fatalf("an os list and a cpu list are two facts, got %d: %+v", platform, s.Facts)
+	}
+
+	// Disjoint set vs exact pin from a terminating script guard: conflict.
+	guard := `if (process.platform !== "win32")
+  throw Error("windows only");
+`
+	files := map[string]string{
+		".node-version": "26.13.0\n",
+		"package.json":  `{"engines":{"os":["linux","darwin"]}}`,
+		"tool.mjs":      guard,
+	}
+	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"node", "tool.mjs", "run"}, Dir: "."},
+	})
+	if len(s.Conflicts) != 1 || len(s.Conflicts[0].Facts) != 2 {
+		t.Fatalf("disjoint os set vs pin must conflict, got %+v", s.Conflicts)
+	}
+
+	// Overlapping set vs pin: no provable conflict.
+	files["package.json"] = `{"engines":{"os":["linux","darwin"]}}`
+	files["tool.mjs"] = `if (process.platform !== "linux")
+  throw Error("linux only");
+`
+	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"node", "tool.mjs", "run"}, Dir: "."},
+	})
+	if len(s.Conflicts) != 0 {
+		t.Fatalf("overlapping os set and pin must not conflict, got %+v", s.Conflicts)
+	}
+
+	// An exclusion list never produces a provable conflict verdict.
+	files["package.json"] = `{"engines":{"os":["!win32"]}}`
+	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"node", "tool.mjs", "run"}, Dir: "."},
+	})
+	if len(s.Conflicts) != 0 {
+		t.Fatalf("exclusion list must not produce a conflict verdict, got %+v", s.Conflicts)
+	}
+	if len(s.Facts) == 0 {
+		t.Fatalf("exclusion list fact must still be recorded: %+v", s.Facts)
 	}
 }

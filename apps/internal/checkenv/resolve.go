@@ -25,15 +25,20 @@ import (
 //     not a failed constraint;
 //   - a script named by the argv (shell, Python, .mjs/.js) is traced
 //     statically and bounded: known tool invocations on its top-level
-//     lines derive facts with the script's file origin. Shell scripts
-//     shift the working directory on unambiguous `cd` lines only (a
-//     literal path, or the `cd "$(dirname "$0")"` script-dir idiom);
-//     anything dynamic leaves the cwd unknown. A .mjs/.js script named
-//     by a node entry is branch-aware: a simple `identifier ===
-//     "literal"` guard matched by the entry's first extra argv token
-//     selects that branch's own declarations (a direct process.platform
-//     / process.arch guard there is a hard platform constraint);
-//     unmatched or absent selections stay unknown. The resolver never
+//     lines derive facts with the script's file origin. A shell script
+//     inherits the caller's working directory; its own directory is
+//     selected only by a recognized `cd` (a literal path, the
+//     `cd "$(dirname "$0")"` script-dir idiom, or an absolute literal
+//     path). A subshell `( ... )` scopes its cd changes: at `)` the
+//     outer directory is restored, so a subshell's cd never leaks into
+//     later commands. Anything dynamic leaves the cwd unknown. A .mjs/.js
+//     script named by a node entry is branch-aware: a simple `identifier
+//     === "literal"` guard matched by the entry's first extra argv token
+//     selects that branch's own declarations; a process.platform /
+//     process.arch guard there is a hard platform constraint only when a
+//     mismatch provably terminates (throw / process.exit) — a
+//     non-terminating comparison stays an explicit unknown; unmatched or
+//     absent selections stay unknown. The resolver never
 //     executes repository code and never interprets beyond these
 //     conservative patterns.
 //
@@ -266,12 +271,8 @@ func (r *resolver) packageJSON(e Entry, dir, prog string, traced bool) {
 			if pkg.Engines.Node != "" {
 				r.addFact(e, p, Fact{Kind: FactHard, Tool: "node", Constraint: pkg.Engines.Node})
 			}
-			for _, osName := range pkg.Engines.OS {
-				r.addFact(e, p, Fact{Kind: FactHard, Tool: "platform", Constraint: "os=" + osName})
-			}
-			for _, cpu := range pkg.Engines.CPU {
-				r.addFact(e, p, Fact{Kind: FactHard, Tool: "platform", Constraint: "cpu=" + cpu})
-			}
+			r.addEngineListFact(e, p, "os", pkg.Engines.OS)
+			r.addEngineListFact(e, p, "cpu", pkg.Engines.CPU)
 		}
 	}
 	// packageManager pins only its own manager's entries, and pnpm/corepack
@@ -281,6 +282,38 @@ func (r *resolver) packageJSON(e Entry, dir, prog string, traced bool) {
 	if manager, ver, ok := r.packageManagerUp(dir); ok && manager == prog {
 		r.addFact(e, ver.file, Fact{Kind: FactHard, Tool: manager, Constraint: ver.value})
 	}
+}
+
+// addEngineListFact records an engines os/cpu list as one set-valued hard
+// fact: the elements are alternatives (npm set semantics), not mutually
+// exclusive pins. An exclusion list (every element prefixed "!") keeps
+// the exclusion semantics in the constraint; a mixed inclusion/exclusion
+// list or a non-token element cannot be interpreted statically and stays
+// an unknown.
+func (r *resolver) addEngineListFact(e Entry, p, dim string, vals []string) {
+	if len(vals) == 0 {
+		return
+	}
+	excl := false
+	for _, v := range vals {
+		if strings.HasPrefix(v, "!") {
+			excl = true
+		}
+	}
+	set := make([]string, 0, len(vals))
+	for _, v := range vals {
+		if excl != strings.HasPrefix(v, "!") || !plainToken(strings.TrimPrefix(v, "!")) {
+			r.addUnknown(e, "platform", UnknownUnparsed, p)
+			return
+		}
+		set = append(set, strings.TrimPrefix(v, "!"))
+	}
+	sort.Strings(set)
+	sep := "="
+	if excl {
+		sep = "!="
+	}
+	r.addFact(e, p, Fact{Kind: FactHard, Tool: "platform", Constraint: dim + sep + strings.Join(set, "|")})
 }
 
 // packageManagerUp walks dir's ancestors for the nearest package.json with
@@ -401,34 +434,67 @@ func (r *resolver) traceScript(e Entry, arg string, dir string, args []string) {
 		return
 	}
 	// Shell script: track the working directory across unambiguous `cd`
-	// lines. A dynamic cd leaves the cwd unknown; subsequent commands then
-	// derive no directory-relative facts rather than wrong ones.
-	cwd := path.Dir(p)
+	// lines. The script inherits the caller's working directory; its own
+	// directory is selected only by a recognized cd (the script-dir idiom
+	// or an absolute literal path). A subshell `( ... )` scopes its cd
+	// changes: at `)` the outer directory is restored, so a subshell's cd
+	// never leaks into later commands. A dynamic cd leaves the cwd unknown;
+	// subsequent commands then derive no directory-relative facts rather
+	// than wrong ones, and only a later recognized cd (absolute or the
+	// script-dir idiom) selects a directory again.
+	cwd := dir
 	cwdKnown := true
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
+	scriptDir := path.Dir(p)
+	type shellScope struct {
+		cwd   string
+		known bool
+	}
+	var stack []shellScope
+	pop := func() {
+		if len(stack) == 0 {
+			return
 		}
-		fields := strings.Fields(line)
+		top := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		cwd, cwdKnown = top.cwd, top.known
+	}
+	var run func(seg string)
+	run = func(seg string) {
+		seg = strings.TrimSpace(seg)
+		if seg == "" || strings.HasPrefix(seg, "#") {
+			return
+		}
+		fields := strings.Fields(seg)
 		if len(fields) == 0 {
-			continue
+			return
 		}
 		if fields[0] == "cd" {
-			rest := strings.TrimSpace(strings.TrimPrefix(line, "cd"))
+			rest := strings.TrimSpace(strings.TrimPrefix(seg, "cd"))
+			tail := ""
+			if i := strings.Index(rest, "&&"); i >= 0 {
+				tail = strings.TrimSpace(rest[i+2:])
+				rest = strings.TrimSpace(rest[:i])
+			}
 			switch {
 			case isScriptDirIdiom(rest):
-				cwd = path.Dir(p)
-			case simplePath(rest):
+				cwd, cwdKnown = scriptDir, true
+			case strings.HasPrefix(rest, "/") && simplePath(rest):
+				cwd, cwdKnown = rest, true
+			case simplePath(rest) && cwdKnown:
 				cwd = path.Join(cwd, rest)
+			case simplePath(rest):
+				// A relative cd with an unknown cwd stays unknown.
 			default:
 				cwdKnown = false
 				r.addUnknown(e, "cwd", UnknownUnparsed, p)
 			}
-			continue
+			if tail != "" {
+				run(tail)
+			}
+			return
 		}
 		if !cwdKnown {
-			continue
+			return
 		}
 		switch programName(fields[0]) {
 		case "npm", "npx", "node", "pnpm", "yarn":
@@ -441,6 +507,44 @@ func (r *resolver) traceScript(e Entry, arg string, dir string, args []string) {
 			if len(fields) > 1 && r.budget > 0 {
 				r.traceArg(e, fields[1], 1, cwd, nil)
 			}
+		}
+	}
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		// Subshell boundaries. `(` opens a scope whose cd changes are
+		// local; `)` restores the outer directory. A one-line subshell
+		// `( cd web && npm ci )` is scoped inline. Command substitutions
+		// like `$(git describe)` on a line are not subshells here and are
+		// never guessed — their lines simply carry no known-tool command.
+		inline := false
+		if line == "(" || strings.HasPrefix(line, "( ") {
+			stack = append(stack, shellScope{cwd, cwdKnown})
+			line = strings.TrimSpace(strings.TrimPrefix(line, "("))
+		} else if strings.HasPrefix(line, "(") && strings.HasSuffix(line, ")") &&
+			!strings.Contains(line[1:len(line)-1], "(") && !strings.Contains(line[1:len(line)-1], ")") {
+			stack = append(stack, shellScope{cwd, cwdKnown})
+			line = strings.TrimSpace(line[1 : len(line)-1])
+			inline = true
+		}
+		if line == ")" {
+			pop()
+			continue
+		}
+		seg := line
+		for {
+			i := strings.Index(seg, "&&")
+			if i < 0 {
+				run(seg)
+				break
+			}
+			run(strings.TrimSpace(seg[:i]))
+			seg = strings.TrimSpace(seg[i+2:])
+		}
+		if inline {
+			pop()
 		}
 	}
 }
@@ -527,10 +631,20 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 				continue // inside an unmatched branch: not selected here
 			}
 		}
-		// A direct runtime platform guard on a selected line is a hard
-		// platform constraint with the script as origin.
-		for _, pf := range jsPlatformChecks(line) {
-			r.addFact(e, p, Fact{Kind: FactHard, Tool: "platform", Constraint: pf})
+		// A direct runtime platform comparison on a selected line is a
+		// hard platform constraint with the script as origin only when a
+		// mismatch provably terminates: the same line or the statement's
+		// next line throws or exits. A non-terminating comparison
+		// (console.warn, logging) never becomes a hard condition — it
+		// stays an explicit unknown for Team review.
+		if pfs := jsPlatformChecks(line); len(pfs) > 0 {
+			if jsTerminates(line, nextSignificantLine(lines, i)) {
+				for _, pf := range pfs {
+					r.addFact(e, p, Fact{Kind: FactHard, Tool: "platform", Constraint: pf})
+				}
+			} else {
+				r.addUnknown(e, "platform", UnknownUnparsed, p)
+			}
 		}
 		if jsExecsPython(line) {
 			r.pythonEntry(e, "python3", path.Dir(p))
@@ -548,6 +662,33 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 			r.pythonEntry(e, programName(fields[0]), path.Dir(p))
 		}
 	}
+}
+
+// jsTerminates reports whether a mismatch of the platform comparison on
+// line provably terminates: the line itself or the statement's next
+// significant line throws or calls process.exit.
+func jsTerminates(line, next string) bool {
+	for _, s := range []string{line, next} {
+		t := strings.TrimSpace(s)
+		if strings.Contains(t, "throw ") || strings.Contains(t, "process.exit(") {
+			return true
+		}
+	}
+	return false
+}
+
+// nextSignificantLine returns the next non-empty, non-comment line after
+// index i — the continuation line of an if statement whose guard ends the
+// line — or "".
+func nextSignificantLine(lines []string, i int) string {
+	for j := i + 1; j < len(lines); j++ {
+		t := strings.TrimSpace(lines[j])
+		if t == "" || strings.HasPrefix(t, "//") {
+			continue
+		}
+		return t
+	}
+	return ""
 }
 
 // jsGuardLiteral reports whether a line opens a branch with the simple
@@ -772,22 +913,13 @@ func (r *resolver) recordConflicts() {
 			if len(vers) < 2 || len(seen) < 2 {
 				continue
 			}
-			// Conflict only when every value in the dimension is an exact
-			// pin and at least two differ — provably an empty intersection.
-			// Otherwise the facts stay without a conflict verdict.
-			provable := true
-			for _, f := range vers {
-				v := dimValue(dim, f.Constraint)
-				if dim == "version" && !exactVersion(v) || dim != "version" && !plainToken(v) {
-					provable = false
-				}
-			}
-			if !provable {
+			// Conflict only when the dimension's constraints provably have
+			// an empty intersection: distinct exact pins, an exact pin that
+			// violates a simple comparator range, or disjoint inclusion
+			// sets. Otherwise the facts stay without a conflict verdict.
+			files, ok := provableEmpty(dim, vers)
+			if !ok {
 				continue
-			}
-			var files []string
-			for _, f := range vers {
-				files = append(files, f.Origin.File)
 			}
 			r.snap.Conflicts = append(r.snap.Conflicts, Conflict{
 				Facts: vers,
@@ -804,9 +936,9 @@ func factDimension(f Fact) (string, bool) {
 	switch {
 	case strings.HasPrefix(f.Constraint, "lockfile "):
 		return "", false
-	case strings.HasPrefix(f.Constraint, "os="):
+	case strings.HasPrefix(f.Constraint, "os=") || strings.HasPrefix(f.Constraint, "os!="):
 		return "os", true
-	case strings.HasPrefix(f.Constraint, "cpu="):
+	case strings.HasPrefix(f.Constraint, "cpu=") || strings.HasPrefix(f.Constraint, "cpu!="):
 		return "cpu", true
 	default:
 		return "version", true
@@ -858,4 +990,169 @@ func exactVersion(s string) bool {
 		}
 	}
 	return true
+}
+
+// provableEmpty reports whether a dimension's hard facts provably have an
+// empty intersection, and returns every source file either way. Version
+// dimensions: distinct exact pins conflict; an exact pin that violates a
+// simple comparator range (>=, >, <=, <, =) conflicts; ranges alone are
+// not provable. Platform dimensions: disjoint inclusion sets conflict;
+// exclusion lists and unrecognized values keep the uncertainty instead of
+// guessing a verdict.
+func provableEmpty(dim string, fs []Fact) ([]string, bool) {
+	var files []string
+	for _, f := range fs {
+		files = append(files, f.Origin.File)
+	}
+	if dim == "version" {
+		exacts := map[string][]int{}
+		var ranges []verRange
+		for _, f := range fs {
+			v := f.Constraint
+			if rg, ok := parseVerRange(v); ok {
+				ranges = append(ranges, rg)
+				continue
+			}
+			n := numericVersion(v)
+			if n == nil {
+				return files, false
+			}
+			exacts[v] = n
+		}
+		if len(exacts) > 1 {
+			return files, true
+		}
+		if len(exacts) == 1 {
+			for _, n := range exacts {
+				for _, rg := range ranges {
+					if !satisfies(n, rg) {
+						return files, true
+					}
+				}
+			}
+		}
+		return files, false
+	}
+	// os/cpu: inclusion sets; an exclusion list never yields a verdict.
+	var acc map[string]bool
+	for _, f := range fs {
+		if strings.HasPrefix(f.Constraint, dim+"!=") {
+			return files, false
+		}
+		cur := map[string]bool{}
+		for _, v := range strings.Split(dimValue(dim, f.Constraint), "|") {
+			if !plainToken(v) {
+				return files, false
+			}
+			cur[v] = true
+		}
+		if acc == nil {
+			acc = cur
+			continue
+		}
+		inter := map[string]bool{}
+		for v := range cur {
+			if acc[v] {
+				inter[v] = true
+			}
+		}
+		acc = inter
+	}
+	return files, len(acc) == 0
+}
+
+// verRange is a simple semver comparator range: operator and numeric
+// version.
+type verRange struct {
+	op string
+	v  []int
+}
+
+// parseVerRange parses a constraint of the form ">=1.2", ">2", "<=3.4.5",
+// "<5" or "=6" (a leading "v" is allowed). Anything else — bare pins,
+// wildcards, compound ranges — yields no match and stays unprovable.
+func parseVerRange(s string) (verRange, bool) {
+	s = strings.TrimSpace(s)
+	var op string
+	for _, cand := range []string{">=", "<=", ">", "<", "="} {
+		if strings.HasPrefix(s, cand) {
+			op = cand
+			s = strings.TrimPrefix(s, cand)
+			break
+		}
+	}
+	if op == "" {
+		return verRange{}, false
+	}
+	if n := numericVersion(s); n != nil {
+		return verRange{op: op, v: n}, true
+	}
+	return verRange{}, false
+}
+
+// numericVersion parses a bare dotted numeric version ("26.13.0",
+// "1.27"); nil when s is not one — ranges, wildcards and pre-release
+// tags stay unprovable rather than guessed.
+func numericVersion(s string) []int {
+	s = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), "v"))
+	if s == "" {
+		return nil
+	}
+	parts := strings.Split(s, ".")
+	out := make([]int, len(parts))
+	for i, p := range parts {
+		if p == "" {
+			return nil
+		}
+		n := 0
+		for _, c := range p {
+			if c < '0' || c > '9' {
+				return nil
+			}
+			n = n*10 + int(c-'0')
+		}
+		out[i] = n
+	}
+	return out
+}
+
+// cmpVersions compares two dotted numeric versions, padding with zeros.
+func cmpVersions(a, b []int) int {
+	n := len(a)
+	if len(b) > n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		var x, y int
+		if i < len(a) {
+			x = a[i]
+		}
+		if i < len(b) {
+			y = b[i]
+		}
+		if x != y {
+			if x < y {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
+// satisfies reports whether a numeric version satisfies a simple range.
+func satisfies(v []int, rg verRange) bool {
+	c := cmpVersions(v, rg.v)
+	switch rg.op {
+	case ">=":
+		return c >= 0
+	case ">":
+		return c > 0
+	case "<=":
+		return c <= 0
+	case "<":
+		return c < 0
+	default: // "="
+		return c == 0
+	}
 }
