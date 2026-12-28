@@ -33,6 +33,9 @@ func realPath(t *testing.T, p string) string {
 func TestLaunchGrantExecutableResolution(t *testing.T) {
 	base := realPath(t, t.TempDir())
 	real := filepath.Join(base, "lib", "tool-real")
+	if err := os.MkdirAll(filepath.Dir(real), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	writeExecutableFile(t, real)
 	link := filepath.Join(base, "bin", "tool")
 	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
@@ -81,6 +84,9 @@ func TestCliIdentityReadGrantsLinkedOnly(t *testing.T) {
 	base := realPath(t, t.TempDir())
 	t.Setenv("HOME", base)
 	src := filepath.Join(base, ".codex")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	auth := filepath.Join(src, "auth.json")
 	if err := os.WriteFile(auth, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
