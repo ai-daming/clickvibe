@@ -68,12 +68,17 @@ echo "ARGV $*" >> "$FAKE_LOG"
 cat >/dev/null
 proj="$CLAUDE_CONFIG_DIR/projects/work"
 mkdir -p "$proj"
-id=""; prev=""
+mode=""; id=""; prev=""
 for a in "$@"; do
-  if [ "$prev" = "--resume" ]; then id="$a"; fi
+  if [ "$prev" = "--session-id" ]; then id="$a"; mode="start"; fi
+  if [ "$prev" = "--resume" ]; then id="$a"; mode="resume"; fi
   prev="$a"
 done
-if [ -n "$id" ]; then
+if [ -z "$id" ]; then
+  echo "Claude fake requires --session-id or --resume" >&2
+  exit 2
+fi
+if [ "$mode" = "resume" ]; then
   if [ -f "$FAKE_CORRUPT" ]; then
     echo "failed to parse session file" >&2
     exit 1
@@ -82,16 +87,14 @@ if [ -n "$id" ]; then
     echo "No conversation found with session ID $id" >&2
     exit 1
   fi
+else
   if [ -f "$FAKE_FAIL" ]; then
     echo "request failed: upstream 500" >&2
     exit 1
   fi
-else
-  id="$FAKE_SESSION"
 fi
 echo "turn" >> "$proj/$id.jsonl"
-echo "{\"type\":\"result\",\"session_id\":\"$id\"}
-done"
+echo "ok"
 `
 
 const piFakeBody = `echo "MCP $CLICKVIBE_MCP" >> "$FAKE_LOG"
@@ -262,7 +265,6 @@ func TestNativeSessionLifecycleClaudeResume(t *testing.T) {
 	}
 	log := filepath.Join(t.TempDir(), "fake.log")
 	t.Setenv("FAKE_LOG", log)
-	t.Setenv("FAKE_SESSION", "C1")
 	claude := lifecycleScript(t, "claude", claudeFakeBody)
 	mgr := newNativeSessionManager(filepath.Join(t.TempDir(), "sessions"))
 	conv, err := mgr.Conversation("conv-998", "claude")
@@ -275,15 +277,20 @@ func TestNativeSessionLifecycleClaudeResume(t *testing.T) {
 	if _, err := m.run(context.Background(), "round 1"); err != nil {
 		t.Fatalf("round 1: %v", err)
 	}
-	if got := conv.SessionID(); got != "C1" {
-		t.Fatalf("session id = %q, want C1", got)
+	id := conv.SessionID()
+	if id == "" || len(id) != 36 || strings.Count(id, "-") != 4 {
+		t.Fatalf("claude session id = %q, want a preassigned UUID", id)
+	}
+	argv1 := logValue(t, log, "ARGV", 1)
+	if !strings.Contains(argv1, "--session-id "+id) || strings.Contains(argv1, "--resume") {
+		t.Fatalf("round 1 argv = %q, want explicit `--session-id %s`", argv1, id)
 	}
 	if _, err := m.run(context.Background(), "round 2"); err != nil {
 		t.Fatalf("round 2: %v", err)
 	}
 	argv2 := logValue(t, log, "ARGV", 2)
-	if !strings.Contains(argv2, "--resume C1") {
-		t.Fatalf("round 2 argv = %q, want explicit `--resume C1`", argv2)
+	if !strings.Contains(argv2, "--resume "+id) || strings.Contains(argv2, "--session-id") {
+		t.Fatalf("round 2 argv = %q, want explicit `--resume %s`", argv2, id)
 	}
 	if got := logValue(t, log, "STATE", 2); got != logValue(t, log, "STATE", 1) {
 		t.Fatal("claude state dir must stay stable across rounds")
@@ -291,9 +298,7 @@ func TestNativeSessionLifecycleClaudeResume(t *testing.T) {
 	if got := logValue(t, log, "CWD", 2); got != logValue(t, log, "CWD", 1) {
 		t.Fatal("claude cwd must stay stable across rounds")
 	}
-	argvR1 := logValue(t, log, "ARGV", 1)
-	argvR2 := logValue(t, log, "ARGV", 2)
-	if argvR1 == argvR2 || !strings.Contains(argvR2, "--mcp-config") {
+	if argv1 == argv2 || !strings.Contains(argv2, "--mcp-config") {
 		t.Fatal("claude round 2 must get a fresh MCP endpoint config")
 	}
 }
@@ -343,11 +348,11 @@ func TestNativeSessionSameScopeSerialization(t *testing.T) {
 	t.Setenv("FAKE_LOG", log)
 	serial := lifecycleScript(t, "codex", serialFakeBody)
 	mgr := newNativeSessionManager(filepath.Join(t.TempDir(), "sessions"))
-	conv, err := mgr.Conversation("conv-998", "claude")
+	conv, err := mgr.Conversation("conv-998", "codex")
 	if err != nil {
 		t.Fatalf("conversation: %v", err)
 	}
-	m := lifecycleRunner(t, []string{serial}, conv)
+	m := lifecycleRunner(t, []string{serial, "exec"}, conv)
 	var wg sync.WaitGroup
 	for i := 0; i < 2; i++ {
 		wg.Add(1)
@@ -431,14 +436,18 @@ func TestNativeSessionCLIChangeRebuilds(t *testing.T) {
 	if got := claude.Rebuilt(); got == "" {
 		t.Fatal("CLI change must record a rebuild reason")
 	}
-	if got := claude.SessionID(); got != "" {
-		t.Fatalf("CLI change must drop the old session id, got %q", got)
+	if got := claude.SessionID(); got == "" || got == "T1" || len(got) != 36 {
+		t.Fatalf("CLI change must allocate a fresh Claude UUID, got %q", got)
 	}
 	if claude.StateDir() == oldState {
 		t.Fatal("CLI change must use a fresh state dir, never resume across CLIs")
 	}
-	if _, err := claude.roundArgv([]string{"claude", "-p"}); err != nil {
-		t.Fatalf("rebuilt conversation starts plain: %v", err)
+	ra, err := claude.roundArgv([]string{"claude", "-p"})
+	if err != nil {
+		t.Fatalf("rebuilt conversation argv: %v", err)
+	}
+	if !strings.Contains(strings.Join(ra, " "), "--session-id "+claude.SessionID()) {
+		t.Fatalf("rebuilt conversation must pin its fresh UUID, argv = %v", ra)
 	}
 }
 
