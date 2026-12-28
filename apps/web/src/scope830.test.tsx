@@ -91,7 +91,7 @@ it('searches only within the current project and preserves the separate system f
   fireEvent.change(screen.getByRole('searchbox'), { target: { value: '42' } })
   expect(await screen.findByTestId('ops-item-alpha-42')).toBeVisible()
   expect(screen.queryByTestId('ops-item-beta-42')).toBeNull()
-  expect(calls).toContain('/api/items?project=alpha')
+  expect(calls.some((c) => c.startsWith('/api/items?project=alpha'))).toBe(true)
   await user.click(screen.getByRole('tab', { name: '系统中心' }))
   await user.selectOptions(await screen.findByLabelText('项目筛选'), 'beta')
   await user.click(screen.getByRole('tab', { name: '项目工作台' }))

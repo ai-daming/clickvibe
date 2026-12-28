@@ -52,11 +52,13 @@ function mockApi({
   projects = ['alpha', 'beta'],
   conversations = [],
   items,
+  runtime,
   extra,
 }: {
   projects?: string[]
   conversations?: ConvView[]
   items?: (project: string, call: number) => Response | Promise<Response> | undefined
+  runtime?: (project: string) => Response | Promise<Response> | undefined
   extra?: ExtraRoute
 } = {}) {
   const calls: string[] = []
@@ -79,6 +81,10 @@ function mockApi({
       counts.set(project, call)
       const response = await items?.(project, call)
       return response ?? jsonResponse({ items: [] })
+    }
+    if (url.pathname === '/api/items/runtime') {
+      const project = url.searchParams.get('project') ?? ''
+      return runtime?.(project) ?? jsonResponse({ items: [] })
     }
     if (extra) {
       const response = await extra(url, path, init)
@@ -399,7 +405,10 @@ describe('#839 待我处理 page and sidebar', () => {
       projects: ['demo'],
       items: (_project, call) => {
         if (call === 1) return jsonResponse({ items: [item] })
-        if (call === 2) return jsonResponse({ error: 'secret internal detail' }, 503)
+        // #1005: entering the todo page itself issues a fresh read before
+        // the manual refresh below.
+        if (call === 2) return jsonResponse({ items: [item] })
+        if (call === 3) return jsonResponse({ error: 'secret internal detail' }, 503)
         return jsonResponse({ items: [] })
       },
     })

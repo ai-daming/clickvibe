@@ -64,7 +64,7 @@ function stubWorkspace(item: () => Item, preview?: (url: URL) => Response) {
     }
     if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
     if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [conv] })
-    if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [item()] })
+    if (path.startsWith('/api/items?project=demo')) return jsonResponse({ items: [item()] })
     if (path.includes('/api/conversations/c1')) return jsonResponse(conv)
     if (path.startsWith('/api/issues/discussion')) {
       return jsonResponse({ ...conv, issue_id: '42', messages: [], item: item() })
