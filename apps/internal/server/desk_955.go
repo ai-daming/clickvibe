@@ -105,10 +105,10 @@ type deskItemRecord struct {
 // deskItemRecord.AttemptRevision — the single source of the pair the
 // write gate checks.
 type deskAttempt struct {
-	RequestID string     `json:"request_id"`
-	Title     string     `json:"title"`
-	Body      string     `json:"body"`
-	StartedAt time.Time  `json:"started_at"`
+	RequestID string    `json:"request_id"`
+	Title     string    `json:"title"`
+	Body      string    `json:"body"`
+	StartedAt time.Time `json:"started_at"`
 }
 
 // deskEscrow snapshots the phase results of one revision, separately from
@@ -200,6 +200,16 @@ func (s *Server) saveDeskState(st *deskSeriesState) error {
 //     append) — as one short transition with no host I/O held across it.
 //     This makes an old operation structurally unable to interleave its
 //     save with a newer authorization's save.
+//   - DeskSubmit additionally holds lockDeskProject, one lock per
+//     project, across the cross-series create-identity scan and the
+//     atomic save. Two different series of the same project submitting
+//     concurrently both scan sibling state and both save under that one
+//     lock, so only one of them can observe an unowned RequestID and
+//     claim it — the check and the durable write are one atomic step.
+//     Different projects still key on distinct locks and stay fully
+//     independent. The lock is taken only after the series lock, is
+//     held by no other code path, and spans only local desk-state reads
+//     and the existing saveDeskState — never host or external I/O.
 //   - Independent host creates of different items run concurrently
 //     outside the lock; they fence against a newer accepted revision by
 //     re-checking the current revision and matching the immutable attempt
@@ -207,10 +217,13 @@ func (s *Server) saveDeskState(st *deskSeriesState) error {
 //     dispatched operation may finish and be reconciled while later old
 //     operations are refused.
 //
-// Lock order: lockSeries only; a transaction never nests another lock.
+// Lock order: lockSeries first, then lockDeskProject (DeskSubmit only);
+// a transaction never nests any other lock. No path takes lockDeskProject
+// and then a series lock, so the two cannot cycle.
 type deskFence interface {
 	leaseItem(ctx context.Context, project, series, key string) (func(), error)
 	lockSeries(ctx context.Context, project, series string) (func(), error)
+	lockDeskProject(ctx context.Context, project string) (func(), error)
 }
 
 // leaseItem implements deskFence.lesseeItem on the existing keyed locks.
@@ -221,6 +234,14 @@ func (s *Server) leaseItem(ctx context.Context, project, series, key string) (fu
 // lockSeries implements deskFence.lockSeries on the existing keyed locks.
 func (s *Server) lockSeries(ctx context.Context, project, series string) (func(), error) {
 	return s.lockKey(ctx, lockKey{project: project, kind: lockKindDeskSeries, id: deskSeriesID(project, series)}, false)
+}
+
+// lockDeskProject implements deskFence.lockDeskProject. It keys on the
+// project alone: two series of one project serialize their cross-series
+// identity admission, while different projects hold different keys and
+// never block each other.
+func (s *Server) lockDeskProject(ctx context.Context, project string) (func(), error) {
+	return s.lockKey(ctx, lockKey{project: project, kind: lockKindDeskProject}, false)
 }
 
 // DeskSubmit is implemented in desk_955_authorization.go; the signature

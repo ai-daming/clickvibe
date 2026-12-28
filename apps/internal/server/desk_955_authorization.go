@@ -255,6 +255,17 @@ func (s *Server) DeskSubmit(ctx context.Context, req p.DeskSubmitRequest) (p.Des
 		return p.DeskSubmitResult{}, fmt.Errorf("desk series lock: %w", err)
 	}
 	defer unlock()
+	// The cross-series create-identity check and the atomic save are one
+	// step under the per-project Desk lock: two concurrent submits of
+	// different series of this project cannot both observe an unowned
+	// RequestID and both claim it. Different projects key on different
+	// locks and stay independent. The lock spans only local desk-state
+	// reads and the save — no host or external I/O is run while held.
+	unlockProject, err := s.lockDeskProject(ctx, req.Scope.Project)
+	if err != nil {
+		return p.DeskSubmitResult{}, fmt.Errorf("desk project lock: %w", err)
+	}
+	defer unlockProject()
 
 	st, err := s.loadDeskState(req.Scope.Project, req.Scope.SeriesKey)
 	if errors.Is(err, os.ErrNotExist) {
@@ -318,31 +329,47 @@ func (s *Server) DeskSubmit(ctx context.Context, req p.DeskSubmitRequest) (p.Des
 	// cross-series reuse would make fact recovery alias the two orders
 	// (agreed with the execution worker). Sibling series are enumerated
 	// from their durable state files, which name their own project and
-	// series; unreadable or foreign entries are skipped.
+	// series. An absent sibling state (a directory with no state.json —
+	// the series never persisted anything) is a confirmed no-owner; an
+	// existing but unreadable or corrupt sibling state is NOT treated as
+	// confirmed absence — the submit fails so the caller can retry after
+	// the facts are restored, rather than admitting an aliased identity.
+	// A foreign state (different project) cannot own this project's
+	// identities and is skipped.
 	crossOwner := map[string]string{}
-	if entries, err := os.ReadDir(filepath.Join(s.root, "desk")); err == nil {
-		for _, e := range entries {
-			if !e.IsDir() {
+	deskDir := filepath.Join(s.root, "desk")
+	entries, err := os.ReadDir(deskDir)
+	if err != nil && !os.IsNotExist(err) {
+		return p.DeskSubmitResult{}, fmt.Errorf("desk: sibling series scan: %w", err)
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(deskDir, e.Name(), "state.json"))
+		if err != nil {
+			if os.IsNotExist(err) {
+				// The series directory exists but never persisted a
+				// state file: no authorized items, no owner.
 				continue
 			}
-			b, err := os.ReadFile(filepath.Join(s.root, "desk", e.Name(), "state.json"))
-			if err != nil {
-				continue
+			return p.DeskSubmitResult{}, fmt.Errorf("desk: cannot read sibling series state %s; ownership unconfirmed: %w", e.Name(), err)
+		}
+		var other deskSeriesState
+		if json.Unmarshal(b, &other) != nil {
+			return p.DeskSubmitResult{}, fmt.Errorf("desk: sibling series state %s is corrupt; ownership unconfirmed", e.Name())
+		}
+		if other.Project != req.Scope.Project || other.Series == "" || other.Series == req.Scope.SeriesKey {
+			continue
+		}
+		for key, rec := range other.Items {
+			ids := []string{rec.Intent.RequestID}
+			if rec.AttemptFacts != nil {
+				ids = append(ids, rec.AttemptFacts.RequestID)
 			}
-			var other deskSeriesState
-			if json.Unmarshal(b, &other) != nil || other.Project != req.Scope.Project ||
-				other.Series == "" || other.Series == req.Scope.SeriesKey {
-				continue
-			}
-			for key, rec := range other.Items {
-				ids := []string{rec.Intent.RequestID}
-				if rec.AttemptFacts != nil {
-					ids = append(ids, rec.AttemptFacts.RequestID)
-				}
-				for _, id := range ids {
-					if id != "" && crossOwner[id] == "" {
-						crossOwner[id] = other.Series + "/" + key
-					}
+			for _, id := range ids {
+				if id != "" && crossOwner[id] == "" {
+					crossOwner[id] = other.Series + "/" + key
 				}
 			}
 		}

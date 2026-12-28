@@ -10,6 +10,7 @@ package server
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -746,4 +747,133 @@ func TestDeskSubmitSeriesKeyProjectIsolation(t *testing.T) {
 		Items: []p.DeskItemIntent{deskNewItem("a", "A", "r1")},
 	})
 	deskWantReject(t, err, p.DeskConflictInvalidReference, "")
+}
+
+// Two concurrent DeskSubmits of DIFFERENT series of the same project
+// using the same create RequestID must not both pass the cross-series
+// scan and both save: the scan and the durable save are one atomic step
+// under the per-project Desk lock, so exactly one submit is admitted and
+// the other is rejected as an aliased identity. Different projects stay
+// independent and are not exercised here (distinct lock keys).
+func TestDeskSubmitConcurrentCrossSeriesRequestIdAdmitsExactlyOne(t *testing.T) {
+	s, _, _, _ := deskSubmitTest(t)
+	const shared = "shared-r"
+	start := make(chan struct{})
+	type outcome struct {
+		series string
+		err    error
+	}
+	results := make(chan outcome, 2)
+	for _, series := range []string{"conv-1", "conv-2"} {
+		go func(series string) {
+			<-start
+			_, err := s.DeskSubmit(t.Context(), p.DeskSubmitRequest{
+				Scope:    p.DeskScope{Project: "demo", SeriesKey: series, Closure: "dc-" + series},
+				Revision: 1,
+				Items:    []p.DeskItemIntent{deskNewItem("x", "X", shared)},
+			})
+			results <- outcome{series, err}
+		}(series)
+	}
+	close(start)
+	admitted, rejected := 0, 0
+	for i := 0; i < 2; i++ {
+		o := <-results
+		if o.err == nil {
+			admitted++
+		} else {
+			rejected++
+			if cs := deskConflicts(o.err); len(cs) == 0 || cs[0].Reason != p.DeskConflictInvalidReference {
+				t.Fatalf("series %s rejected with unexpected error: %v", o.series, o.err)
+			}
+		}
+	}
+	if admitted != 1 || rejected != 1 {
+		t.Fatalf("exactly one concurrent cross-series submit must be admitted: admitted=%d rejected=%d", admitted, rejected)
+	}
+	// The winner's durable state owns the identity; the loser left no
+	// state behind (its series never persisted an authorization).
+	owners := 0
+	for _, series := range []string{"conv-1", "conv-2"} {
+		st, err := s.loadDeskState("demo", series)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			t.Fatal("load:", err)
+		}
+		if st.Current == 1 {
+			owners++
+		}
+	}
+	if owners != 1 {
+		t.Fatalf("exactly one series may durably own the identity: %d", owners)
+	}
+}
+
+// An existing but unreadable sibling series state must NOT be treated as
+// confirmed absence: the submit fails with an ownership-unconfirmed
+// error instead of admitting a possibly aliased identity.
+func TestDeskSubmitFailsWhenSiblingStateUnreadable(t *testing.T) {
+	s, _, _, root := deskSubmitTest(t)
+	// A sibling series directory whose state.json is a directory:
+	// reading it fails with an error that is not NotExist.
+	dir := filepath.Join(root, "desk", hash("desk", "demo", "conv-2"))
+	if err := os.MkdirAll(filepath.Join(dir, "state.json"), 0o700); err != nil {
+		t.Fatal("seed:", err)
+	}
+	_, err := s.DeskSubmit(t.Context(), p.DeskSubmitRequest{
+		Scope:    deskScope("dc-a"),
+		Revision: 1,
+		Items:    []p.DeskItemIntent{deskNewItem("a", "A", "r1")},
+	})
+	if err == nil || !strings.Contains(err.Error(), "ownership unconfirmed") {
+		t.Fatalf("unreadable sibling state must fail with ownership unconfirmed, got %v", err)
+	}
+	if st, err := s.loadDeskState("demo", "conv-1"); !errors.Is(err, os.ErrNotExist) {
+		if err != nil {
+			t.Fatal("load:", err)
+		}
+		if st.Current != 0 {
+			t.Fatalf("a failed submit must leave no state change: current=%d", st.Current)
+		}
+	}
+}
+
+// A corrupt sibling state is likewise not confirmed absence.
+func TestDeskSubmitFailsWhenSiblingStateCorrupt(t *testing.T) {
+	s, _, _, root := deskSubmitTest(t)
+	dir := filepath.Join(root, "desk", hash("desk", "demo", "conv-2"))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal("seed:", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte("{not json"), 0o600); err != nil {
+		t.Fatal("seed:", err)
+	}
+	_, err := s.DeskSubmit(t.Context(), p.DeskSubmitRequest{
+		Scope:    deskScope("dc-a"),
+		Revision: 1,
+		Items:    []p.DeskItemIntent{deskNewItem("a", "A", "r1")},
+	})
+	if err == nil || !strings.Contains(err.Error(), "ownership unconfirmed") {
+		t.Fatalf("corrupt sibling state must fail with ownership unconfirmed, got %v", err)
+	}
+}
+
+// A sibling series directory without a state file — a series that never
+// persisted an authorization — is a confirmed no-owner and does not
+// block the submit.
+func TestDeskSubmitAcceptsSiblingDirWithoutState(t *testing.T) {
+	s, _, _, root := deskSubmitTest(t)
+	dir := filepath.Join(root, "desk", hash("desk", "demo", "conv-2"))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal("seed:", err)
+	}
+	if _, err := s.DeskSubmit(t.Context(), p.DeskSubmitRequest{
+		Scope:    deskScope("dc-a"),
+		Revision: 1,
+		Items:    []p.DeskItemIntent{deskNewItem("a", "A", "r1")},
+	}); err != nil {
+		t.Fatal("submit:", err)
+	}
 }
