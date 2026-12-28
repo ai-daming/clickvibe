@@ -661,10 +661,13 @@ function ProjectDesk({
 
   // Issue #1005: the statistics read never blocks or fails the list — it
   // only fills the runtime fields (first_start, start_missing, usage) of
-  // this project's rows. A successful read replaces those fields for the
-  // rows the response names; rows it does not name keep their previous
-  // fields (absence alone proves nothing). A failure keeps the previous
-  // fields and is reported through runtimeError without touching items.
+  // this project's rows. A successful read replaces the whole projection
+  // for this project: the response names exactly the rows whose runtime
+  // fields exist now (keyed by issue id), so a row it does not name loses
+  // its previous fields and an absent field proves the field is gone. A
+  // failure — including a response without a valid items array, which
+  // cannot be read as an empty projection — keeps the previous projection
+  // and is reported through runtimeError without touching items.
   const refreshRuntime = useCallback(async () => {
     const mine = ++runtimeGen.current
     try {
@@ -672,7 +675,14 @@ function ProjectDesk({
         `/api/items/runtime?project=${encodeURIComponent(current)}`,
       )
       if (mine !== runtimeGen.current) return
-      const rows = Array.isArray(d.items) ? d.items.filter((r) => r && r.project === current) : []
+      // A response without a valid items array proves nothing about the
+      // projection: treating it as an empty success would silently wipe
+      // the previous statistics. It follows the same failure path.
+      if (!Array.isArray(d.items)) {
+        setRuntimeError('执行统计响应缺少有效的 items 数组')
+        return
+      }
+      const rows = d.items.filter((r) => r && r.project === current)
       // A successful read replaces the whole projection: a row it names
       // with absent fields proves the fields are gone; rows are keyed by
       // issue id within this project-scoped read.

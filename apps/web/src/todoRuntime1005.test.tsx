@@ -165,6 +165,36 @@ describe('#1005 web: independent runtime statistics', () => {
     })
   })
 
+  it('a runtime response without a valid items array follows the failure path, not an empty success', async () => {
+    const item = makeItem({ issue: { id: '42', title: '缺 items', body: '' }, status: 'running' })
+    // First read: the response has no items array — a first failure, so the
+    // notice is the plain read-failure one and nothing was assumed empty.
+    let calls = 0
+    const { user } = await renderShell({
+      '/api/items?': listRoute([item]),
+      '/api/items/runtime?': () => {
+        calls++
+        if (calls === 1) return jsonResponse({ error: 'malformed' })
+        if (calls === 2) return jsonResponse({ items: [{ project: 'demo', issue_id: '42', usage }] })
+        return jsonResponse({})
+      },
+    })
+    await user.click(await screen.findByRole('button', { name: /工单列表/ }))
+    await screen.findByTestId('ops-item-demo-42')
+    expect(await screen.findByTestId('runtime-error')).toHaveTextContent('执行统计读取失败')
+    // A later success fills the column normally.
+    await user.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => {
+      expect(within(screen.getByTestId('ops-item-demo-42')).getByTestId('tokens-cell')).toHaveTextContent('12')
+    })
+    // After a success, another response without a valid items array keeps
+    // the previous projection and reports stale — it must not wipe 12 to
+    // 未记录 by posing as an empty success.
+    await user.click(screen.getByRole('button', { name: '刷新' }))
+    expect(await screen.findByTestId('runtime-stale')).toHaveTextContent('执行统计刷新失败，统计列显示的是上次结果')
+    expect(within(screen.getByTestId('ops-item-demo-42')).getByTestId('tokens-cell')).toHaveTextContent('12')
+  })
+
   it('a superseded runtime response never overwrites the refreshed todo rows', async () => {
     const item = makeItem({ issue: { id: '42', title: '旧请求', body: '' }, status: 'running' })
     let releaseRuntime: (() => void) | undefined
@@ -201,5 +231,83 @@ describe('#1005 web: independent runtime statistics', () => {
       expect(screen.getByTestId('todo-row-demo-42')).toBeVisible()
     })
     expect(screen.getByTestId('todo-count-all')).toHaveTextContent('1')
+  })
+
+  it('an older runtime response that lands after a newer one never overwrites the new statistics', async () => {
+    // Two independent runtime reads for the same project: the newer read
+    // succeeds first, the older one returns afterwards. The stale value
+    // must not overwrite the fresh one.
+    const item = makeItem({ issue: { id: '42', title: '乱序统计', body: '' }, status: 'running' })
+    let runtimeCalls = 0
+    let releaseOld: (() => void) | undefined
+    const oldResponse = new Promise<Response>((resolve) => {
+      releaseOld = () => resolve(jsonResponse({ items: [{ project: 'demo', issue_id: '42', usage: { ...usage, input_tokens: 900, output_tokens: 100 } }] }))
+    })
+    const { user } = await renderShell({
+      '/api/items?': listRoute([item]),
+      '/api/items/runtime?': () => {
+        runtimeCalls++
+        if (runtimeCalls === 1) return oldResponse
+        return jsonResponse({ items: [{ project: 'demo', issue_id: '42', usage }] })
+      },
+    })
+    await user.click(await screen.findByRole('button', { name: /工单列表/ }))
+    await screen.findByTestId('ops-item-demo-42')
+    // Trigger a refresh: the new statistics read succeeds while the old one
+    // is still pending.
+    await user.click(screen.getByRole('button', { name: '刷新' }))
+    await waitFor(() => {
+      expect(within(screen.getByTestId('ops-item-demo-42')).getByTestId('tokens-cell')).toHaveTextContent('12')
+    })
+    // Now the old response arrives — it must be discarded.
+    releaseOld?.()
+    await oldResponse
+    expect(within(screen.getByTestId('ops-item-demo-42')).getByTestId('tokens-cell')).toHaveTextContent('12')
+    expect(screen.queryByTestId('runtime-stale')).toBeNull()
+    expect(screen.queryByTestId('runtime-error')).toBeNull()
+  })
+
+  it('switching projects keeps the current project’s statistics, todos and sidebar when an old response lands late', async () => {
+    // Same issue id in two projects with very different statistics; the
+    // demo response is held until beta is already current.
+    const demoItem = makeItem({ issue: { id: '42', title: 'demo 工单', body: '' }, status: 'running' })
+    const betaItem = makeItem({ project: 'beta', issue: { id: '42', title: 'beta 工单', body: '' }, status: 'needs_input', question_id: 'q-b' })
+    let releaseDemo: (() => void) | undefined
+    const demoResponse = new Promise<Response>((resolve) => {
+      releaseDemo = () => resolve(jsonResponse({ items: [{ project: 'demo', issue_id: '42', usage: { ...usage, input_tokens: 900, output_tokens: 100 } }] }))
+    })
+    const { mock, user } = await renderShell({
+      '/api/items?': (path) => {
+        if (path.includes('project=demo')) return jsonResponse({ items: [demoItem] })
+        return jsonResponse({ items: [betaItem] })
+      },
+      '/api/items/runtime?': (path) => {
+        if (path.includes('project=demo')) return demoResponse
+        return jsonResponse({ items: [{ project: 'beta', issue_id: '42', usage: { ...usage, input_tokens: 3, output_tokens: 9 } }] })
+      },
+    })
+    await user.click(await screen.findByRole('button', { name: /工单列表/ }))
+    await screen.findByTestId('ops-item-demo-42')
+    // Actually switch to beta: the sidebar badge and todo reflect beta's
+    // open ticket, and the beta statistics fill in.
+    await user.selectOptions(await screen.findByLabelText('选择项目'), 'beta')
+    const betaRow = await screen.findByTestId('ops-item-beta-42')
+    await waitFor(() => {
+      expect(within(betaRow).getByTestId('tokens-cell')).toHaveTextContent('12')
+    })
+    expect(screen.getByRole('button', { name: /待我处理\s*1/ })).toBeVisible()
+    // Now the late demo response (1000 tokens, same issue id 42) arrives;
+    // beta's statistics, todos and sidebar must stay untouched.
+    releaseDemo?.()
+    await demoResponse
+    await waitFor(() => {
+      expect(mock.calls.some((c) => c.startsWith('/api/items/runtime?project=beta'))).toBe(true)
+    })
+    expect(within(screen.getByTestId('ops-item-beta-42')).getByTestId('tokens-cell')).toHaveTextContent('12')
+    expect(screen.queryByTestId('ops-item-demo-42')).toBeNull()
+    expect(screen.getByRole('button', { name: /待我处理\s*1/ })).toBeVisible()
+    await user.click(screen.getByRole('button', { name: /待我处理/ }))
+    expect(await screen.findByTestId('todo-row-beta-42')).toBeVisible()
+    expect(screen.queryByTestId('todo-row-demo-42')).toBeNull()
   })
 })
