@@ -661,6 +661,17 @@ func TestDeskCallbackAcceptanceAssociationSaveFailure955(t *testing.T) {
 	// Server's durable state, which is what the recovery reads.
 	if _, err := cl.DeskPrepare(ctx, 1); err == nil {
 		t.Fatal("prepare with a broken association store was accepted")
+	} else {
+		// The caller learns the stage and the recovery method: the prepare
+		// already obtained the real numbers server-side, the failure is in
+		// the association record save, and retrying desk-prepare restores
+		// the association under the original numbers before any release.
+		var f *intakeapi.Failure
+		if !errors.As(err, &f) || f.Operation != "desk-prepare" ||
+			!strings.Contains(f.Reason, "503") || !strings.Contains(f.Reason, "阶段 record") ||
+			!strings.Contains(f.Reason, "desk-prepare") || !strings.Contains(f.Reason, "desk-release") {
+			t.Fatalf("prepare record failure diagnostic: %v", err)
+		}
 	}
 	t.Cleanup(func() { _ = os.Chmod(dataDir, 0o700) })
 	st := deskCallbackReadState(t, archive)
@@ -670,9 +681,22 @@ func TestDeskCallbackAcceptanceAssociationSaveFailure955(t *testing.T) {
 	aID := st.Items["a"].IssueID
 	bID := st.Items["b"].IssueID
 	// The release is refused before any dispatch: no durable association,
-	// no label removal.
+	// no label removal — zero label writes on the whole refused cycle.
 	if _, err := cl.DeskRelease(ctx, 1, []string{"a"}); err == nil {
 		t.Fatal("release without durable associations was accepted")
+	} else {
+		var f *intakeapi.Failure
+		if !errors.As(err, &f) || f.Operation != "desk-release" ||
+			!strings.Contains(f.Reason, "503") || !strings.Contains(f.Reason, "阶段 guard") ||
+			!strings.Contains(f.Reason, "desk-prepare") || !strings.Contains(f.Reason, "desk-release") {
+			t.Fatalf("release guard refusal diagnostic: %v", err)
+		}
+	}
+	if h.removes != 0 {
+		t.Fatalf("the refused cycle wrote labels: %d removals, want 0", h.removes)
+	}
+	if !h.deskIgnore(aID) || !h.deskIgnore(bID) {
+		t.Fatal("the refused cycle touched an ignore label")
 	}
 	if !h.deskIgnore(aID) {
 		t.Fatal("a refused release still removed the ignore label")
@@ -691,6 +715,14 @@ func TestDeskCallbackAcceptanceAssociationSaveFailure955(t *testing.T) {
 	pr2, err := cl2.DeskPrepare(ctx, 0)
 	if err != nil || pr2.Revision != 1 {
 		t.Fatalf("recovery prepare: %+v err=%v", pr2, err)
+	}
+	// The retry reconciles the SAME numbers: nothing is re-created, and no
+	// label was written anywhere along the recovery prepare itself.
+	if h.deskCount() != 3 {
+		t.Fatalf("the retry re-created issues: %d on the backend, want 3", h.deskCount())
+	}
+	if h.removes != 0 {
+		t.Fatalf("the recovery prepare wrote labels: %d removals, want 0", h.removes)
 	}
 	if l := deskLinkRead(e2, c2, "a"); l.IssueID == "" {
 		t.Fatalf("associations not recorded after recovery: %+v", l)

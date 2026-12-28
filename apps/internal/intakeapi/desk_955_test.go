@@ -287,16 +287,18 @@ func TestDeskRecordFailureKeepsReleaseRefused(t *testing.T) {
 	})
 	ctx := context.Background()
 	// Prepare reports the created facts, but the association save failed:
-	// the caller sees 503 and never reaches a release with these facts.
-	if _, err := c.DeskPrepare(ctx, 1); err == nil {
-		t.Fatal("prepare with failed record accepted")
-	}
+	// the caller sees 503 with a bounded diagnostic naming the record stage
+	// and the recovery method — retry prepare to restore the association
+	// under the already-confirmed numbers, then release.
+	_, err := c.DeskPrepare(ctx, 1)
+	checkDeskDiag(t, "prepare record failure", err, "desk-prepare", "阶段 record")
 	// A release without a trusted guard is refused outright — request-
 	// supplied association evidence is never a fallback.
 	desk2 := &deskCapture{}
 	c2 := newDeskServer(t, desk2, DeskOptions{Closure: "dcx"})
-	if _, err := c2.DeskRelease(ctx, 1, []string{"a"}); err == nil {
-		t.Fatal("release without a trusted guard accepted")
+	_, err = c2.DeskRelease(ctx, 1, []string{"a"})
+	if ferr := (*Failure)(nil); !errors.As(err, &ferr) || ferr.Operation != "desk-release" || !strings.Contains(ferr.Reason, "403") {
+		t.Fatalf("unguarded release: %v, want the fixed 403 refusal", err)
 	}
 	if len(desk2.releases) != 0 {
 		t.Fatalf("unguarded release reached the desk: %+v", desk2.releases)
@@ -306,8 +308,36 @@ func TestDeskRecordFailureKeepsReleaseRefused(t *testing.T) {
 		Closure:      "dcx",
 		GuardRelease: func(p.DeskRevision, []string) (map[string]string, error) { return nil, errors.New("not durable") },
 	})
-	if _, err := c3.DeskRelease(ctx, 1, []string{"a"}); err == nil {
-		t.Fatal("release with refusing guard accepted")
+	_, err = c3.DeskRelease(ctx, 1, []string{"a"})
+	checkDeskDiag(t, "refusing guard", err, "desk-release", "阶段 guard")
+	// The fixed "not enabled" sentinel keeps its plain 503 — its semantics
+	// and body are unchanged by the stage diagnostics.
+	pending := newDeskServer(t, &pendingDeskShell{}, DeskOptions{Closure: "dcx"})
+	if _, err := pending.DeskPrepare(ctx, 1); err == nil {
+		t.Fatal("sentinel prepare accepted")
+	} else {
+		var f *Failure
+		if !errors.As(err, &f) || f.Reason != "upstream HTTP 503" {
+			t.Fatalf("sentinel 503 semantics changed: %v", err)
+		}
+	}
+}
+
+// checkDeskDiag asserts one stage diagnostic: still HTTP 503 (a *Failure
+// carrying the status), naming the endpoint and the affected stage, and
+// naming the prepare-then-release recovery. The body is fixed and redacted
+// by construction — the test pins only the bounded category words.
+func checkDeskDiag(t *testing.T, what string, err error, op, stage string) {
+	t.Helper()
+	var f *Failure
+	if !errors.As(err, &f) {
+		t.Fatalf("%s: %v, want a 503 Failure", what, err)
+	}
+	if f.Operation != op || !strings.Contains(f.Reason, "503") || !strings.Contains(f.Reason, stage) {
+		t.Fatalf("%s: op=%q reason=%q, want op %q, status 503 and stage %q", what, f.Operation, f.Reason, op, stage)
+	}
+	if !strings.Contains(f.Reason, "desk-prepare") || !strings.Contains(f.Reason, "desk-release") {
+		t.Fatalf("%s: recovery method missing: %q", what, f.Reason)
 	}
 }
 

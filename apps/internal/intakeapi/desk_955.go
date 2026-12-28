@@ -85,6 +85,27 @@ type DeskOptions struct {
 	OpenSeries DeskOpenFunc
 }
 
+// Fixed, bounded, redacted diagnostics for the two association-failure
+// stages. Each names the affected stage and the recovery method — retry
+// desk-prepare to restore the association under the already-confirmed
+// issue numbers, then release — and carries no item key, issue number or
+// storage-cause detail.
+const (
+	deskDiagPrepareRecord = "desk-prepare: 关联保存失败（阶段 record）；工单编号已确认，请重试 desk-prepare 以恢复原编号的关联，再用 desk-release 放行"
+	deskDiagReleaseGuard  = "desk-release: 放行已拒绝（阶段 guard）；关联尚未落盘，请先重试 desk-prepare 以恢复原编号的关联，再用 desk-release 放行"
+)
+
+// writeDeskUnavailable answers 503 with the fixed bounded diagnostic body.
+// The status stays 503 — the same category the sentinel uses — only the
+// body now names the stage and the recovery method.
+func writeDeskUnavailable(w http.ResponseWriter, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	_ = json.NewEncoder(w).Encode(struct {
+		Error string `json:"error"`
+	}{Error: msg})
+}
+
 // deskDesk is the Server desk slice the endpoints dispatch onto. The
 // Server's desk shell defines the methods from wave 1, so the type
 // assertion succeeds there while any other desk keeps the endpoints
@@ -240,7 +261,11 @@ func (r *Registry) serveDesk(w http.ResponseWriter, ctx context.Context, rest st
 				// these items is refused downstream until the associations
 				// are durable.
 				if rerr := sess.deskRecord(res.Revision, res.Items); rerr != nil {
-					writeErr(w, http.StatusServiceUnavailable)
+					// The prepare already succeeded server-side — the issue
+					// numbers exist — so the diagnostic names the record stage
+					// and the recovery method; a release for these items stays
+					// refused downstream until the associations are durable.
+					writeDeskUnavailable(w, deskDiagPrepareRecord)
 					return
 				}
 			}
@@ -260,8 +285,9 @@ func (r *Registry) serveDesk(w http.ResponseWriter, ctx context.Context, rest st
 		assoc, gerr := sess.deskGuard(releaseIn.Revision, releaseIn.Keys)
 		if gerr != nil {
 			// Refused before dispatch: an association that was not
-			// durably recorded never releases, not even partially.
-			writeErr(w, http.StatusServiceUnavailable)
+			// durably recorded never releases, not even partially. The
+			// diagnostic names the guard stage and the recovery method.
+			writeDeskUnavailable(w, deskDiagReleaseGuard)
 			return
 		}
 		releaseIn.Associations = assoc
@@ -354,6 +380,23 @@ func (c *Client) deskCall(ctx context.Context, path string, in, out any) error {
 			return &Failure{strings.TrimPrefix(path, Prefix), "invalid conflict JSON"}
 		}
 		return &derr
+	}
+	if status == http.StatusServiceUnavailable {
+		// A 503 on this surface is either the fixed "not enabled" sentinel
+		// (no JSON body) or one of the fixed association-failure diagnostics.
+		// The body is server-authored, bounded and redacted; it is capped
+		// again client-side and never replaces the status in the reason.
+		reason := fmt.Sprintf("upstream HTTP %d", status)
+		var body struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(data, &body) == nil && body.Error != "" {
+			if len(body.Error) > 512 {
+				body.Error = body.Error[:512]
+			}
+			reason += ": " + body.Error
+		}
+		return &Failure{strings.TrimPrefix(path, Prefix), reason}
 	}
 	if status != http.StatusOK {
 		return &Failure{strings.TrimPrefix(path, Prefix), fmt.Sprintf("upstream HTTP %d", status)}
