@@ -1,8 +1,8 @@
 package server
 
 import (
-	"encoding/json"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -639,6 +639,7 @@ func TestDeliveredHistoryHTTPFixture(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connector: %v", err)
 	}
+	s.EnableConsoleLogin()
 	srv := httptest.NewServer(s.Handler("exec-secret", "admin", "pw", ui))
 	t.Cleanup(srv.Close)
 	get := func(path string) (int, []byte) {

@@ -35,6 +35,7 @@ const startedAt = "2026-12-20T00:00:00Z"
 func statusServer(t *testing.T, desk http.Handler) (*Server, *fakeClock, http.Handler) {
 	t.Helper()
 	s, _, _, _ := setup(t, false)
+	s.EnableConsoleLogin()
 	clock := newClock()
 	s.now = clock.Now
 	return s, clock, s.Handler("private", "admin", "pass", desk)

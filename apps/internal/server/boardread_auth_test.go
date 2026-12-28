@@ -3,16 +3,20 @@ package server
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
 // The board-read query and export are admin-only observation routes. They
-// ride the parent server's console Basic authentication like /api/posts:
-// no credentials or the runner execution Bearer token must never reach the
-// desk, and only valid console Basic credentials pass through.
+// ride the parent server's console login gate like /api/posts: with the
+// optional login enabled (#995), no credentials, the runner execution
+// Bearer token and wrong Basic credentials must never reach the desk, and
+// only valid console Basic credentials pass through — with no Basic
+// challenge header, so no browser popup can appear.
 func TestBoardReadRoutesRequireConsoleAuth(t *testing.T) {
 	t.Parallel()
 	s, _, _, _ := setup(t, false)
+	s.EnableConsoleLogin()
 	served := false
 	desk := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/board/reads" || r.URL.Path == "/api/board/reads/export" {
@@ -40,6 +44,9 @@ func TestBoardReadRoutesRequireConsoleAuth(t *testing.T) {
 			}
 			if served {
 				t.Fatalf("%s credentials GET %s reached the desk", creds[0], path)
+			}
+			if strings.Contains(w.Header().Get("WWW-Authenticate"), "Basic") {
+				t.Fatalf("%s credentials GET %s: unexpected Basic challenge", creds[0], path)
 			}
 		}
 		req := httptest.NewRequest("GET", path, nil)

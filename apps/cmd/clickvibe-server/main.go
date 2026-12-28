@@ -39,6 +39,10 @@ type config struct {
 	Board    bool                    `json:"board"`
 	Socket   *connector.SocketConfig `json:"feishu_socket"`
 	Intake   connector.Endpoint      `json:"intake"`
+	// Web Console optional admin login (#995): deliberately default-off;
+	// an unset switch keeps the console open exactly as before. Enabling
+	// requires an explicit admin username and the console password.
+	ConsoleLogin bool `json:"console_login"`
 	// Post-association Intake discussion opt-ins (#952), one per channel;
 	// both default to false, keeping the legacy routing unchanged.
 	WebDiscussion    bool `json:"web_discussion"`
@@ -76,12 +80,27 @@ func serve(file string) (serveErr error) {
 	if cfg.Listen == "" {
 		cfg.Listen = "127.0.0.1:8787"
 	}
-	if cfg.Admin == "" {
+	if !cfg.ConsoleLogin && cfg.Admin == "" {
 		cfg.Admin = "admin"
 	}
 	token, pw := os.Getenv("CV_SERVER_TOKEN"), os.Getenv("CV_ADMIN_PASSWORD")
-	if token == "" || pw == "" {
-		return errors.New("set CV_SERVER_TOKEN and CV_ADMIN_PASSWORD")
+	if token == "" {
+		return errors.New("set CV_SERVER_TOKEN")
+	}
+	// The Runner token and the console password are distinct credentials
+	// held by different parties; a collision would let a Runner token act
+	// as the console operator, so a configured pair must always differ.
+	if pw == token {
+		return errors.New("set a separate CV_ADMIN_PASSWORD")
+	}
+	if cfg.ConsoleLogin {
+		// The login switch requires both credentials explicitly: a configured
+		// admin username and the console password from CV_ADMIN_PASSWORD.
+		// Nothing is defaulted or inferred on this path. With the switch off
+		// (the default) no console credentials are needed at all.
+		if cfg.Admin == "" || pw == "" {
+			return errors.New("console_login requires an explicit admin username and password")
+		}
 	}
 	if !filepath.IsAbs(cfg.DataDir) {
 		return errors.New("data_dir must be absolute")
@@ -184,6 +203,9 @@ func serve(file string) (serveErr error) {
 	// #556: 接手侧的获准证据解析后端——工单正文引用的材料片段经 connector
 	// 的持久材料存储按 ID 与定位读取，不依赖 Intake 进程继续运行。
 	s.SetEvidenceSource(ui)
+	if cfg.ConsoleLogin {
+		s.EnableConsoleLogin()
+	}
 	mux := http.NewServeMux()
 	mux.Handle("/", s.Handler(token, cfg.Admin, pw, ui, channels.Token, channels.Feishu.AppSecret, channels.Feishu.VerificationToken, socketSecret))
 	if channels.Registry != nil {

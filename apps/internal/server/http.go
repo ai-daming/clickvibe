@@ -22,8 +22,16 @@ func matches(got, want string) bool {
 }
 func (s *Server) Handler(secret, user, password string, desk http.Handler, extraSecrets ...string) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		// The liveness probe stays reachable and method-bound on its own
+		// route: with the console open by default a non-GET probe can never
+		// fall through to the desk.
 		w.Header().Set("Cache-Control", "no-store")
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			http.Error(w, "GET required", http.StatusMethodNotAllowed)
+			return
+		}
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc(execPath, func(w http.ResponseWriter, r *http.Request) {
@@ -272,21 +280,54 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 		}
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		// The Server's own management authentication is the single authority
-		// for console admin rights: the desk reads the verified identity from
-		// the request context, never from anything the client controls.
-		managed := ""
+		// The Server's own console gate is the single authority for console
+		// admin rights: the desk reads the verified identity from the request
+		// context, never from anything the client controls.
 		if r.URL.Path != "/feishu/webhook" {
-			u, pw, ok := r.BasicAuth()
-			if !ok || !matches(u, user) || !matches(pw, password) {
-				w.Header().Set("WWW-Authenticate", `Basic realm="ClickVibe", charset="UTF-8"`)
-				http.Error(w, "console authentication required", 401)
+			// Feishu keeps its own verification boundary. Every other console
+			// request is classified here: admin rights exist only after the
+			// Server verified the configured credentials — a valid site
+			// session when the login gate is enabled, or exactly the
+			// configured Basic pair for existing automation. An ordinary
+			// visitor — the open console's default case — keeps the browser's
+			// own SID identity and the existing proposer and approval rules.
+			basicOK := consoleBasicOK(r, user, password)
+			// #995: session authority exists only in enabled mode. In off mode a
+			// still-valid cookie minted before the switch was disabled must not
+			// carry managed admin rights — only the verified Basic pair does.
+			authed := basicOK || (s.consoleLogin && consoleSessionOK(r, user, secret, password, s.now()))
+			if s.consoleLogin && !authed {
+				// #995: the in-site login gate covers the console SPA and its
+				// deep links, the data and status reads, the write endpoints
+				// and the download and stream routes alike. Failures answer
+				// 401 without a Basic challenge — the browser never sees a
+				// credentials popup.
+				if r.URL.Path == consoleLoginPath {
+					s.serveConsoleLogin(w, r, user, secret, password)
+					return
+				}
+				if r.Method == http.MethodGet && !strings.HasPrefix(r.URL.Path, "/api/") {
+					serveConsoleLoginPage(w, r)
+				} else {
+					w.Header().Set("Cache-Control", "no-store")
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = w.Write([]byte(`{"error":"console login required"}`))
+				}
 				return
 			}
-			managed = u
-		}
-		if managed != "" {
-			r = r.WithContext(p.WithAdmin(r.Context(), managed))
+			// The connector trusts raw Basic/Bearer headers because it only
+			// ever received them after the parent's authentication. This gate
+			// is that parent: strip every Authorization header the Server did
+			// not verify, in both modes, so a wrong Basic or an arbitrary
+			// Bearer can never select another caller's actor at the desk —
+			// not even alongside a valid site session.
+			if !basicOK {
+				r.Header.Del("Authorization")
+			}
+			if authed {
+				r = r.WithContext(p.WithAdmin(r.Context(), user))
+			}
 		}
 		if log, ok := w.(*requestLog); ok {
 			q := r.URL.Query()
@@ -334,6 +375,21 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			return
 		}
 		if r.URL.Path == "/api/tier" {
+			// The direct tier write accepts JSON bytes with any content type
+			// and has no same-site guard of its own, so the console entry
+			// enforces the same same-origin, JSON mutation contract as the
+			// connector for every caller that is not the verified Basic
+			// operator (CLI automation keeps its unrestricted caller).
+			if r.Method == http.MethodPost && !consoleBasicOK(r, user, password) {
+				if !sameOriginLogin(r) {
+					http.Error(w, "拒绝跨站请求", http.StatusForbidden)
+					return
+				}
+				if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+					http.Error(w, "请求体必须为 application/json", http.StatusUnsupportedMediaType)
+					return
+				}
+			}
 			s.serveTier(w, r)
 			return
 		}

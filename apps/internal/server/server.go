@@ -97,7 +97,11 @@ type Server struct {
 	projects          map[string]p.Project // read-only after New
 	hosts             map[string]p.Host
 	board             bool
-	now               func() time.Time
+	// consoleLogin is the Web Console's optional in-site login gate (#995).
+	// It defaults to false; cmd enables it only when the configuration
+	// explicitly opts in with both admin credentials present.
+	consoleLogin bool
+	now          func() time.Time
 	// locks serializes each project's decisions and deliveries. A slow
 	// write of one project never blocks another project's claims,
 	// heartbeats or deliveries. keyLocks is the per-issue and per-request
@@ -215,6 +219,12 @@ type Server struct {
 	tempMu   sync.Mutex
 	lastTemp time.Time
 }
+
+// EnableConsoleLogin turns on the Web Console's in-site login gate (#995).
+// The command layer calls it only after verifying the configuration has an
+// explicit admin username and password; the gate itself stays closed-by-
+// default whenever this is not called.
+func (s *Server) EnableConsoleLogin() { s.consoleLogin = true }
 
 func New(root string, projects []p.Project, hosts map[string]p.Host, board bool) (*Server, error) {
 	s := &Server{waits: map[string]waitNote{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}, subs: map[[2]string][]*eventStream{}, segMaxOriginal: segMaxOriginalDef, verify: verifyTable{records: map[string]map[string]*verifyRecord{}}}

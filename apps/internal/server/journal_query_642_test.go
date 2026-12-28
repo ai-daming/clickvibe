@@ -32,6 +32,7 @@ func journalTestHandler(t *testing.T, s *Server) http.Handler {
 	if err != nil {
 		t.Fatalf("connector: %v", err)
 	}
+	s.EnableConsoleLogin()
 	return s.Handler("exec-secret", "admin", "pw", conn)
 }
 

@@ -93,3 +93,67 @@ func TestProjectGuardrailsValidatedAtLoad(t *testing.T) {
 		t.Fatalf("unset guardrails must stay out of the projection (policy stability): %s %v", data, err)
 	}
 }
+
+// #995: the Web Console login switch is deliberately default-off, and
+// enabling it requires both admin credentials explicitly. The console
+// password is only demanded when the console login (or another configured
+// consumer) needs it, and it must never reuse the Runner token.
+func TestConsoleLoginConfig(t *testing.T) {
+	write := func(body string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "server.json")
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	tokenFile := filepath.Join(t.TempDir(), "not-a-dir")
+
+	t.Setenv("CV_SERVER_TOKEN", "tok")
+	t.Setenv("CV_ADMIN_PASSWORD", "pw")
+
+	// Enabled without an explicit admin username: refused.
+	err := serve(write(`{"listen":"127.0.0.1:0","console_login":true,"data_dir":"` + tokenFile + `"}`))
+	if err == nil || !strings.Contains(err.Error(), "console_login requires an explicit admin username") {
+		t.Fatalf("console_login without admin: %v", err)
+	}
+
+	// Enabled without the console password: refused.
+	t.Setenv("CV_ADMIN_PASSWORD", "")
+	err = serve(write(`{"listen":"127.0.0.1:0","console_login":true,"admin":"ops","data_dir":"` + tokenFile + `"}`))
+	if err == nil || !strings.Contains(err.Error(), "console_login requires an explicit admin username") {
+		t.Fatalf("console_login without password: %v", err)
+	}
+	t.Setenv("CV_ADMIN_PASSWORD", "pw")
+
+	// The console password never reuses the Runner token.
+	t.Setenv("CV_ADMIN_PASSWORD", "tok")
+	for _, login := range []string{"", `"console_login":true,"admin":"ops",`} {
+		err = serve(write(`{"listen":"127.0.0.1:0",` + login + `"data_dir":"` + tokenFile + `"}`))
+		if err == nil || !strings.Contains(err.Error(), "separate CV_ADMIN_PASSWORD") {
+			t.Fatalf("CV_ADMIN_PASSWORD equal to CV_SERVER_TOKEN (login %q): %v", login, err)
+		}
+	}
+	t.Setenv("CV_ADMIN_PASSWORD", "pw")
+
+	// Enabled with both credentials explicit: passes credential validation;
+	// serve proceeds until the unusable data directory stops it.
+	err = serve(write(`{"listen":"127.0.0.1:0","console_login":true,"admin":"ops","data_dir":"` + tokenFile + `"}`))
+	if err == nil || strings.Contains(err.Error(), "console_login") {
+		t.Fatalf("console_login with credentials: %v", err)
+	}
+
+	// Unset switch: no console credential requirement at all — the server
+	// boots without CV_ADMIN_PASSWORD when nothing consumes it.
+	t.Setenv("CV_ADMIN_PASSWORD", "")
+	err = serve(write(`{"listen":"127.0.0.1:0","data_dir":"` + tokenFile + `"}`))
+	if err == nil || strings.Contains(err.Error(), "console_login") || strings.Contains(err.Error(), "CV_ADMIN_PASSWORD") {
+		t.Fatalf("default-off console_login must boot without console credentials: %v", err)
+	}
+
+	// Explicitly off behaves like unset.
+	err = serve(write(`{"listen":"127.0.0.1:0","console_login":false,"data_dir":"` + tokenFile + `"}`))
+	if err == nil || strings.Contains(err.Error(), "console_login") {
+		t.Fatalf("explicit-off console_login must not demand an admin: %v", err)
+	}
+}

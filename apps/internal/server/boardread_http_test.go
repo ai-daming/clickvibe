@@ -13,13 +13,15 @@ import (
 )
 
 // The board-read observation endpoints are connector routes mounted under
-// the parent server's console Basic authentication. These tests exercise
-// the real server+connector stack (not the connector's mock Desk) for the
-// auth contract and the corrupt-archive failure path that only the real
-// archive can produce.
+// the parent server's console login gate. These tests exercise the real
+// server+connector stack (not the connector's mock Desk) for the auth
+// contract and the corrupt-archive failure path that only the real archive
+// can produce. The optional in-site login (#995) is enabled here so the
+// gating assertions keep their force.
 func boardReadHTTPEnv(t *testing.T) (*httptest.Server, string) {
 	t.Helper()
 	s, _, _, _ := setup(t, false)
+	s.EnableConsoleLogin()
 	ui, err := connector.New(s, connector.Config{DataDir: t.TempDir()})
 	if err != nil {
 		t.Fatalf("connector: %v", err)
@@ -35,8 +37,8 @@ func TestBoardReadConnectorRoutesRequireConsoleAuth(t *testing.T) {
 	srv, _ := boardReadHTTPEnv(t)
 	client := srv.Client()
 	for _, path := range []string{"/api/board-reads", "/api/board-reads/export"} {
-		// No credentials and wrong credentials both hit the console Basic
-		// challenge before the connector runs.
+		// No credentials and wrong credentials both hit the console login
+		// gate before the connector runs, without ever challenging Basic.
 		for _, creds := range [][2]string{{"", ""}, {"admin", "wrong"}, {"who", "pw"}} {
 			req, err := http.NewRequest("GET", srv.URL+path, nil)
 			if err != nil {
@@ -53,8 +55,8 @@ func TestBoardReadConnectorRoutesRequireConsoleAuth(t *testing.T) {
 			if res.StatusCode != http.StatusUnauthorized {
 				t.Fatalf("%s creds %v: status %d, want 401", path, creds, res.StatusCode)
 			}
-			if !strings.Contains(res.Header.Get("WWW-Authenticate"), "Basic") {
-				t.Fatalf("%s: missing Basic challenge", path)
+			if strings.Contains(res.Header.Get("WWW-Authenticate"), "Basic") {
+				t.Fatalf("%s: unexpected Basic challenge", path)
 			}
 		}
 

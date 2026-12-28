@@ -24,6 +24,9 @@ import (
 func storageServer(t *testing.T) (*Server, *fakeClock, http.Handler, string, p.Project) {
 	t.Helper()
 	s, _, project, root := setup(t, false)
+	// The console login gate is enabled so view-auth assertions keep their
+	// force; the exec bearer routes are unaffected by the console gate.
+	s.EnableConsoleLogin()
 	clock := newClock()
 	s.now = clock.Now
 	return s, clock, s.Handler("private", "admin", "pass", &deskProbe{}), root, project
