@@ -99,6 +99,22 @@ func TestRecheckChild(t *testing.T) {
 	}
 }
 
+// checkResultEvents returns the kind:"check" events that carry an actual
+// check result. Since issue #1020 each check also emits a preceding
+// checkenv environment-fact line on the same channel; those derivation
+// lines are not check results and must not enter this count.
+func checkResultEvents(t *testing.T, sink *memSink) []protocol.Event {
+	t.Helper()
+	var out []protocol.Event
+	for _, ev := range eventsOfKind(t, sink, "check") {
+		if strings.HasPrefix(ev.Text, "checkenv ") {
+			continue
+		}
+		out = append(out, ev)
+	}
+	return out
+}
+
 func TestFailedChecksRecheckRepairedCandidate(t *testing.T) {
 	repo, bin, dir := parallelFixture(t)
 	job := baseJob(repo)
@@ -137,7 +153,7 @@ func TestFailedChecksRecheckRepairedCandidate(t *testing.T) {
 	if first == "" || second == "" || first == second {
 		t.Fatalf("candidate SHAs = %q, %q, want two distinct SHAs", first, second)
 	}
-	checks := eventsOfKind(t, sink, "check")
+	checks := checkResultEvents(t, sink)
 	if len(checks) != 2 {
 		t.Fatalf("check events = %d, want 2", len(checks))
 	}
