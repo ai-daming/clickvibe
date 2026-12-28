@@ -111,6 +111,9 @@ func sandboxPreflight() error {
 // linuxSystemRuntimePath reports whether p is already part of the closed
 // system runtime the sandbox binds automatically.
 func linuxSystemRuntimePath(p string) bool {
+	if p == "/usr/local" || containsPath("/usr/local", p) {
+		return false
+	}
 	for _, root := range []string{"/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64"} {
 		if p == root || containsPath(root, p) {
 			return true
@@ -244,12 +247,67 @@ func linuxSandboxSpec(ctx context.Context, argv []string, paths sandboxLayout, e
 		Writable:      extras,
 		SystemRuntime: true,
 	}
+	exactBoxes := map[string]string{}
 	for _, m := range merged {
 		if m.host == m.box {
 			spec.ReadOnly = append(spec.ReadOnly, m.host)
 		} else {
 			spec.Aliases = append(spec.Aliases, fsbox.Alias{Host: m.host, Box: m.box})
 		}
+		exactBoxes[m.box] = m.host
+	}
+	// Sandbox-visible symlinks preserve the trusted PATH/launcher spelling
+	// for Node/package resolution. Only links whose target is already
+	// visible through the final bind set are kept; links inside the writable
+	// set are dropped because the host bind already carries the same entry.
+	visible := func(box string) bool {
+		if containsPath(paths.dir, box) {
+			return true
+		}
+		if linuxSystemRuntimePath(box) {
+			return true
+		}
+		for _, w := range extras {
+			if containsPath(w, box) {
+				return true
+			}
+		}
+		for _, m := range merged {
+			if m.box == box || (m.dir && containsPath(m.box, box)) {
+				return true
+			}
+		}
+		return false
+	}
+	seenLinks := map[string]string{}
+	for _, l := range tool.Links {
+		if l.Link == "" || l.Target == "" {
+			continue
+		}
+		link := filepath.Clean(l.Link)
+		target := filepath.Clean(l.Target)
+		if coveredByWritable(link) {
+			continue
+		}
+		if prev, ok := seenLinks[link]; ok {
+			if prev != target {
+				return fsbox.Spec{}, nil, fmt.Errorf("filesystem isolation: sandbox link %q has conflicting targets %q and %q", link, prev, target)
+			}
+			continue
+		}
+		if host, ok := exactBoxes[link]; ok {
+			if host == target || host == "" {
+				continue
+			}
+			// An existing bind already owns this sandbox path; fail closed
+			// instead of silently overriding it with a link.
+			return fsbox.Spec{}, nil, fmt.Errorf("filesystem isolation: sandbox link %q collides with an existing grant", link)
+		}
+		if !visible(target) {
+			return fsbox.Spec{}, nil, fmt.Errorf("filesystem isolation: sandbox link %q target %q is not covered by the approved grants", link, target)
+		}
+		seenLinks[link] = target
+		spec.Symlinks = append(spec.Symlinks, fsbox.Symlink{Link: link, Target: target})
 	}
 	runArgv := append([]string(nil), argv...)
 	if filepath.IsAbs(argv[0]) && tool.Executable != "" && tool.Executable != argv[0] {
