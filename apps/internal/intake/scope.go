@@ -221,14 +221,20 @@ func sameDependencySet(a, b []string) bool {
 // guardScopeWrite applies the complete-scope constraint before anything
 // actionable: a submission that would drop or add items against a pending
 // agreed scope without an explicitly verified adjustment is refused with no
-// write and the pending scope preserved.
-func (m *modelRunner) guardScopeWrite(ctx context.Context, text string, submitted, prior *dialog.ProposalScope, actions *chatActions, result *dialog.Response) (bool, error) {
-	ok, err := m.scopeProceeds(ctx, text, submitted, prior, actions.authorized)
+// write and the pending scope preserved. It reports whether the write may
+// proceed and whether it proceeds only through the verifier-granted
+// explicit narrowing (#957): a narrowed legacy single write must retire the
+// old multi-item scope and its start entry, so the caller attaches the
+// typed invalidation.
+func (m *modelRunner) guardScopeWrite(ctx context.Context, text string, submitted, prior *dialog.ProposalScope, actions *chatActions, result *dialog.Response) (ok, narrowed bool, err error) {
+	ok, err = m.scopeProceeds(ctx, text, submitted, prior, actions.authorized)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	if ok {
-		return true, nil
+		matched, extra := scopeDelta(submitted, prior)
+		narrowed = (slices.Contains(matched, -1) || slices.Contains(extra, true)) && !actions.authorized
+		return true, narrowed, nil
 	}
 	matched, extra := scopeIdentityDelta(submitted, prior)
 	switch {
@@ -255,7 +261,7 @@ func (m *modelRunner) guardScopeWrite(ctx context.Context, text string, submitte
 			result.Scope = invalidatedOutcome()
 		}
 	}
-	return false, nil
+	return false, false, nil
 }
 
 // scopeDuplicateIDs returns an item's duplicate candidate IDs.
@@ -348,7 +354,7 @@ func (m *modelRunner) scopeTurn(ctx context.Context, desk *intakeapi.Client, q d
 	// item of a carried group can escape as an independently confirmable
 	// output, and every refusal preserves the prior group.
 	if actions.pendingScope != nil {
-		ok, gerr := m.guardScopeWrite(ctx, text, scope, actions.pendingScope, actions, result)
+		ok, _, gerr := m.guardScopeWrite(ctx, text, scope, actions.pendingScope, actions, result)
 		if gerr != nil {
 			return gerr
 		}
