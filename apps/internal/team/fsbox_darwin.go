@@ -27,13 +27,14 @@ func sandboxArgvEnvReadOnly(_ context.Context, argv []string, dir string, writab
 }
 
 // sandboxArgvCommandReadOnly builds the macOS sandbox prefix and returns the
-// exact inner argv it wraps; macOS keeps the original argv spelling.
-func sandboxArgvCommandReadOnly(_ context.Context, argv []string, dir string, writable, env []string, readOnlyDir bool) ([]string, []string, error) {
+// exact inner argv it wraps plus the unchanged environment; macOS keeps the
+// original argv spelling and host paths.
+func sandboxArgvCommandReadOnly(_ context.Context, argv []string, dir string, writable, env []string, readOnlyDir bool) ([]string, []string, []string, error) {
 	boxed, err := sandboxArgvEnvReadOnly(context.Background(), argv, dir, writable, env, readOnlyDir)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return boxed, append([]string(nil), argv...), nil
+	return boxed, append([]string(nil), argv...), env, nil
 }
 
 func sandboxArgvReadOnly(argv []string, dir string, writable []string, readOnlyDir bool) ([]string, error) {

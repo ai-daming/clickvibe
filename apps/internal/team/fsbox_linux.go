@@ -37,38 +37,41 @@ func sandboxArgvReadOnly(argv []string, dir string, writable []string, readOnlyD
 }
 
 func sandboxArgvEnvReadOnly(ctx context.Context, argv []string, dir string, writable, env []string, readOnlyDir bool) ([]string, error) {
-	boxed, _, err := sandboxArgvCommandReadOnly(ctx, argv, dir, writable, env, readOnlyDir)
+	boxed, _, _, err := sandboxArgvCommandReadOnly(ctx, argv, dir, writable, env, readOnlyDir)
 	return boxed, err
 }
 
 // sandboxArgvCommandReadOnly builds the bubblewrap prefix and returns the
-// effective inner argv. A resolved absolute symlink executable whose alias
-// path is not itself visible is invoked by its real target inside the
-// sandbox; bare and checkout-relative spellings stay unchanged, so PATH
-// lookup and existing argv[0] conventions keep working.
-func sandboxArgvCommandReadOnly(ctx context.Context, argv []string, dir string, writable, env []string, readOnlyDir bool) ([]string, []string, error) {
+// effective inner argv and the sandbox environment. A resolved absolute
+// symlink executable whose alias path is not itself visible is invoked by
+// its real target inside the sandbox; bare and checkout-relative spellings
+// stay unchanged, so PATH lookup and existing argv[0] conventions keep
+// working. The returned environment carries the box spellings of the
+// sandbox (the managed identity home is pinned at its short box path), so
+// it is the only environment the boxed command may receive.
+func sandboxArgvCommandReadOnly(ctx context.Context, argv []string, dir string, writable, env []string, readOnlyDir bool) ([]string, []string, []string, error) {
 	if err := linuxCheckSandboxToolPath(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	paths, err := sandboxPathsReadOnly(argv, dir, writable, readOnlyDir)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if env == nil {
 		env = procBaseEnv()
 	}
-	spec, runArgv, err := linuxSandboxSpec(ctx, argv, paths, env, readOnlyDir)
+	spec, runArgv, boxedEnv, err := linuxSandboxSpec(ctx, argv, paths, env, readOnlyDir)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	boxed, err := fsbox.Argv(runArgv, spec)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if fsboxToolPath != "/usr/bin/bwrap" {
 		boxed[0] = fsboxToolPath
 	}
-	return boxed, runArgv, nil
+	return boxed, runArgv, boxedEnv, nil
 }
 
 // linuxCheckSandboxToolPath keeps the Team test stand-in/refusal contract:
@@ -168,18 +171,18 @@ type linuxMount struct {
 // linuxSandboxSpec composes the complete fsbox Spec from the trusted launch
 // inputs and returns the effective inner argv (possibly rewritten to the
 // real target when an absolute alias spelling cannot be materialized).
-func linuxSandboxSpec(ctx context.Context, argv []string, paths sandboxLayout, env []string, readOnlyDir bool) (fsbox.Spec, []string, error) {
+func linuxSandboxSpec(ctx context.Context, argv []string, paths sandboxLayout, env []string, readOnlyDir bool) (fsbox.Spec, []string, []string, error) {
 	if len(argv) == 0 {
-		return fsbox.Spec{}, nil, errors.New("sandbox: empty argv")
+		return fsbox.Spec{}, nil, nil, errors.New("sandbox: empty argv")
 	}
 	toolPath := linuxEnvToolPath(env)
 	selected, err := linuxResolveSelection(argv[0], paths.dir, toolPath)
 	if err != nil {
-		return fsbox.Spec{}, nil, fmt.Errorf("filesystem isolation: resolve selected executable: %w", err)
+		return fsbox.Spec{}, nil, nil, fmt.Errorf("filesystem isolation: resolve selected executable: %w", err)
 	}
 	tool, err := procenv.LinuxToolMounts(selected, paths.dir, toolPath, nil, sandboxTrustedSelectionFromContext(ctx))
 	if err != nil {
-		return fsbox.Spec{}, nil, fmt.Errorf("filesystem isolation: %w", err)
+		return fsbox.Spec{}, nil, nil, fmt.Errorf("filesystem isolation: %w", err)
 	}
 
 	// Exact trusted grants: the trusted private-clone object directories
@@ -202,7 +205,7 @@ func linuxSandboxSpec(ctx context.Context, argv []string, paths sandboxLayout, e
 	if len(exact) > 0 {
 		ms, merr := procenv.LinuxExactMounts(exact)
 		if merr != nil {
-			return fsbox.Spec{}, nil, fmt.Errorf("filesystem isolation: %w", merr)
+			return fsbox.Spec{}, nil, nil, fmt.Errorf("filesystem isolation: %w", merr)
 		}
 		for _, m := range ms {
 			mounts = append(mounts, linuxMount{host: m.Host, box: m.Box, dir: linuxIsDir(m.Host)})
@@ -210,7 +213,7 @@ func linuxSandboxSpec(ctx context.Context, argv []string, paths sandboxLayout, e
 	}
 	tlsMounts, err := procenv.LinuxTLSMounts(env)
 	if err != nil {
-		return fsbox.Spec{}, nil, fmt.Errorf("filesystem isolation: %w", err)
+		return fsbox.Spec{}, nil, nil, fmt.Errorf("filesystem isolation: %w", err)
 	}
 	for _, m := range tlsMounts {
 		mounts = append(mounts, linuxMount{host: m.Host, box: m.Box, dir: linuxIsDir(m.Host)})
@@ -239,7 +242,7 @@ func linuxSandboxSpec(ctx context.Context, argv []string, paths sandboxLayout, e
 	}
 	merged, err := linuxMergeMounts(mounts, coveredByWritable)
 	if err != nil {
-		return fsbox.Spec{}, nil, fmt.Errorf("filesystem isolation: %w", err)
+		return fsbox.Spec{}, nil, nil, fmt.Errorf("filesystem isolation: %w", err)
 	}
 	spec := fsbox.Spec{
 		Dir:           paths.dir,
@@ -291,7 +294,7 @@ func linuxSandboxSpec(ctx context.Context, argv []string, paths sandboxLayout, e
 		}
 		if prev, ok := seenLinks[link]; ok {
 			if prev != target {
-				return fsbox.Spec{}, nil, fmt.Errorf("filesystem isolation: sandbox link %q has conflicting targets %q and %q", link, prev, target)
+				return fsbox.Spec{}, nil, nil, fmt.Errorf("filesystem isolation: sandbox link %q has conflicting targets %q and %q", link, prev, target)
 			}
 			continue
 		}
@@ -301,10 +304,10 @@ func linuxSandboxSpec(ctx context.Context, argv []string, paths sandboxLayout, e
 			}
 			// An existing bind already owns this sandbox path; fail closed
 			// instead of silently overriding it with a link.
-			return fsbox.Spec{}, nil, fmt.Errorf("filesystem isolation: sandbox link %q collides with an existing grant", link)
+			return fsbox.Spec{}, nil, nil, fmt.Errorf("filesystem isolation: sandbox link %q collides with an existing grant", link)
 		}
 		if !visible(target) {
-			return fsbox.Spec{}, nil, fmt.Errorf("filesystem isolation: sandbox link %q target %q is not covered by the approved grants", link, target)
+			return fsbox.Spec{}, nil, nil, fmt.Errorf("filesystem isolation: sandbox link %q target %q is not covered by the approved grants", link, target)
 		}
 		seenLinks[link] = target
 		spec.Symlinks = append(spec.Symlinks, fsbox.Symlink{Link: link, Target: target})
@@ -313,7 +316,81 @@ func linuxSandboxSpec(ctx context.Context, argv []string, paths sandboxLayout, e
 	if filepath.IsAbs(argv[0]) && tool.Executable != "" && tool.Executable != argv[0] {
 		runArgv[0] = tool.Executable
 	}
-	return spec, runArgv, nil
+	boxedEnv, err := boxHomeAlias(env, &spec)
+	if err != nil {
+		return fsbox.Spec{}, nil, nil, err
+	}
+	return spec, runArgv, boxedEnv, nil
+}
+
+// boxHomeAlias pins the managed identity home at a short sandbox spelling
+// and rewrites the environment onto it. Host paths of a managed run sit
+// under the Runner's runtime directory, so the absolute home path is as
+// long as the surrounding runtime layout; a home path long enough to push
+// a tool's derived path (curl's ~/.ssh/known_hosts probe, for one) past an
+// internal fixed bound makes the tool fail inside a perfectly valid
+// boundary (Ubuntu curl 8.18 exits 100, "a value or data field grew larger
+// than allowed", once the home-derived candidate path reaches 256 bytes).
+// The writable box alias exposes the same home content at a short sandbox
+// path, and every environment value carrying the host spelling — HOME,
+// USERPROFILE, the XDG directories, the JVM user.home pin — is rewritten
+// onto it, so sandboxed processes only ever see the short spelling. The
+// grants stay at their host paths: only the environment the boxed command
+// receives changes. A launch without a usable HOME entry is returned
+// unchanged (HOME is not on the inherited base environment; only the
+// managed member environment composes it).
+func boxHomeAlias(env []string, spec *fsbox.Spec) ([]string, error) {
+	var home string
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "HOME="); ok && v != "" {
+			home = filepath.Clean(v)
+			break
+		}
+	}
+	if home == "" || !filepath.IsAbs(home) || home == "/" {
+		return env, nil
+	}
+	// Never alias the runner's own home directory (or an ancestor of it):
+	// that home is exactly what the boundary exists to hide, and fsbox
+	// refuses such a grant; the launch keeps the host spellings so the
+	// existing fail-closed validation governs it.
+	if own, err := os.UserHomeDir(); err == nil && own != "" {
+		own = filepath.Clean(own)
+		if own == home || strings.HasPrefix(own, home+string(filepath.Separator)) {
+			return env, nil
+		}
+	}
+	fi, err := os.Stat(home)
+	if err != nil || !fi.IsDir() {
+		return env, nil
+	}
+	box := filepath.Join("/home", boxHomeName(filepath.Base(home)))
+	spec.Aliases = append(spec.Aliases, fsbox.Alias{Host: home, Box: box, Writable: true})
+	boxed := make([]string, len(env))
+	for i, kv := range env {
+		boxed[i] = strings.ReplaceAll(kv, home, box)
+	}
+	return boxed, nil
+}
+
+// boxHomeName reduces a home base name to a safe single path element: only
+// lowercase letters, digits, dot, dash and underscore survive, clipped to
+// 32 bytes, with a fixed fallback when nothing survives (member ids are
+// short simple names, so this is only a defensive bound).
+func boxHomeName(base string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(base) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+		if b.Len() >= 32 {
+			break
+		}
+	}
+	if b.Len() == 0 {
+		return "member"
+	}
+	return b.String()
 }
 
 func linuxIsDir(p string) bool {
