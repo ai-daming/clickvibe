@@ -161,8 +161,13 @@ func TestResolveReDerivesAfterChangesAndKeepsUnknowns(t *testing.T) {
 		"apps/web/package-lock.json": `{"lockfileVersion":3}`,
 	}
 
-	// Conflict: same step, same tool, two hard constraints from two files.
-	s := Resolve(ctx, &mapReader{files: files}, []Entry{
+	// Conflict: same step, same tool, two hard exact pins that provably
+	// have an empty intersection. Every source keeps its file and entry.
+	provably := map[string]string{
+		".node-version":         "24.4.0\n",
+		"apps/web/package.json": `{"engines":{"node":"26.13.0"}}`,
+	}
+	s := Resolve(ctx, &mapReader{files: provably}, []Entry{
 		{Index: 0, Argv: []string{"npm", "ci"}, Dir: "apps/web"},
 	})
 	if len(s.Conflicts) != 1 || len(s.Conflicts[0].Facts) != 2 {
@@ -172,6 +177,43 @@ func TestResolveReDerivesAfterChangesAndKeepsUnknowns(t *testing.T) {
 	if cf.Facts[0].Origin.File == cf.Facts[1].Origin.File {
 		t.Fatalf("conflict facts must keep distinct origins: %+v", cf)
 	}
+
+	// Not a conflict: an exact pin inside a range — the intersection is
+	// provably non-empty, so both facts stay and no conflict is declared.
+	rangeFiles := map[string]string{
+		".node-version":              "26.13.0\n",
+		"apps/web/package.json":      `{"engines":{"node":">=22"}}`,
+		"apps/web/package-lock.json": `{"lockfileVersion":3}`,
+	}
+	s = Resolve(ctx, &mapReader{files: rangeFiles}, []Entry{
+		{Index: 0, Argv: []string{"npm", "ci"}, Dir: "apps/web"},
+	})
+	if len(s.Conflicts) != 0 {
+		t.Fatalf("non-empty intersection must not conflict: %+v", s.Conflicts)
+	}
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "node", Constraint: "26.13.0",
+		Origin: Origin{File: ".node-version", Entry: 0}})
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "node", Constraint: ">=22",
+		Origin: Origin{File: "apps/web/package.json", Entry: 0}})
+
+	// Not a conflict: a lock-file existence fact is a different dimension
+	// from a version pin and is never compared against one. The real
+	// MamaMate case: pnpm 10.34.10 (packageManager) plus pnpm-lock.yaml
+	// both hold with no conflict verdict.
+	pnpmFiles := map[string]string{
+		"package.json":   `{"packageManager":"pnpm@10.34.10"}`,
+		"pnpm-lock.yaml": "lockfileVersion: 9\n",
+	}
+	s = Resolve(ctx, &mapReader{files: pnpmFiles}, []Entry{
+		{Index: 0, Argv: []string{"pnpm", "typecheck"}, Dir: "."},
+	})
+	if len(s.Conflicts) != 0 {
+		t.Fatalf("lockfile must not conflict with version pin: %+v", s.Conflicts)
+	}
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "pnpm", Constraint: "10.34.10",
+		Origin: Origin{File: "package.json", Entry: 0}})
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "pnpm", Constraint: "lockfile pnpm-lock.yaml",
+		Origin: Origin{File: "pnpm-lock.yaml", Entry: 0}})
 
 	// Version file modified: re-derive picks up the new constraint.
 	files[".node-version"] = "24.4.0\n"
@@ -278,5 +320,212 @@ func TestResolveMissingNodeVersionIsUnknown(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("missing node-version unknown: %+v", s.Unknowns)
+	}
+}
+
+// Regression: sh -c with the deterministic `cd <literal> && <tool>` form
+// resolves the subcommand in the named sub-directory; a dynamic command
+// string stays unknown. Real-shape case: root-configured argv running the
+// web sub-directory install.
+func TestResolveShDashCLiteralCd(t *testing.T) {
+	files := map[string]string{
+		".node-version":              "26.13.0\n",
+		"apps/web/package-lock.json": `{"lockfileVersion":3}`,
+	}
+	s := Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"sh", "-c", "cd apps/web && npm ci --no-fund --no-audit"}, Dir: "."},
+	})
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "node", Constraint: "26.13.0",
+		Origin: Origin{File: ".node-version", Entry: 0}})
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "npm", Constraint: "lockfile apps/web/package-lock.json",
+		Origin: Origin{File: "apps/web/package-lock.json", Entry: 0}})
+	for _, u := range s.Unknowns {
+		if u.Tool == "-c" {
+			t.Fatalf("deterministic sh -c must parse, got unknown %+v", s.Unknowns)
+		}
+	}
+
+	// Dynamic command: variables and chaining leave the cwd unknown.
+	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"sh", "-c", "cd $1 && npm ci"}, Dir: "."},
+	})
+	found := false
+	for _, u := range s.Unknowns {
+		if u.Cause == UnknownUnparsed && u.Tool == "-c" && u.Origin.Entry == 0 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("dynamic sh -c must stay unparsed, got %+v", s.Unknowns)
+	}
+	noFactTool(t, s, "npm")
+}
+
+// Regression: a traced shell script shifts its working directory on
+// unambiguous cd lines only — the `cd "$(dirname "$0")"` script-dir idiom
+// and a plain literal path. A dynamic cd leaves the cwd unknown and the
+// later commands derive no directory-relative facts.
+func TestResolveScriptCdDirectoryTracking(t *testing.T) {
+	build := `#!/bin/sh
+set -e
+cd "$(dirname "$0")"
+cd web
+npm ci --no-fund --no-audit
+go build ./cmd/x
+`
+	files := map[string]string{
+		".node-version":              "26.13.0\n",
+		"apps/go.mod":                "module x\n\ngo 1.27.4\n",
+		"apps/build.sh":              build,
+		"apps/web/package-lock.json": `{"lockfileVersion":3}`,
+	}
+	s := Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"./build.sh"}, Dir: "apps"},
+	})
+	// npm ci runs in apps/web: the web sub-directory lock is the measured
+	// difference — it is expected there, not at apps/ or the root.
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "npm", Constraint: "lockfile apps/web/package-lock.json",
+		Origin: Origin{File: "apps/web/package-lock.json", Entry: 0}})
+	// go build from apps/web resolves the nearest ancestor go.mod.
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "go", Constraint: "1.27.4",
+		Origin: Origin{File: "apps/go.mod", Entry: 0}})
+
+	// Dynamic cd: cwd unknown, no directory-relative facts.
+	files["apps/build.sh"] = "#!/bin/sh\ncd \"$DIR\" && npm ci\n"
+	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"./build.sh"}, Dir: "apps"},
+	})
+	found := false
+	for _, u := range s.Unknowns {
+		if u.Cause == UnknownUnparsed && u.Tool == "cwd" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("dynamic cd must leave cwd unknown, got %+v", s.Unknowns)
+	}
+	noFactTool(t, s, "npm")
+}
+
+// Regression: a .mjs entry script is branch-aware only for the simple
+// `command === "literal"` guard matched by the entry's first extra argv
+// token. A direct process.platform/process.arch !== check inside the
+// matched branch is a hard platform constraint; other branches (install,
+// frontend) do not inherit it, and an unmatched selection stays unknown.
+func TestResolveJSBranchGuardPlatform(t *testing.T) {
+	script := `import fs from "node:fs";
+const command = process.argv[2];
+if (command === "verify") {
+  console.log(JSON.stringify(await verifyRuntime()));
+} else if (command === "package") {
+  if (process.platform !== "linux" || process.arch !== "x64")
+    throw Error("must be linux x64");
+  await exec("python3", ["deploy/pack_runtime.py"]);
+} else if (command === "install") {
+  await exec("node", ["setup.mjs"]);
+}
+`
+	files := map[string]string{
+		".node-version":             "26.13.0\n",
+		"tools/runtime-control.mjs": script,
+		"runtime-control.mjs":       script,
+	}
+	// packaging entry selects "package": platform hard facts from the
+	// script guard itself, plus the python invocation it performs.
+	s := Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"node", "tools/runtime-control.mjs", "package", "/tmp/x.tar.gz"}, Dir: "."},
+	})
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "os=linux",
+		Origin: Origin{File: "tools/runtime-control.mjs", Entry: 0}})
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "cpu=x64",
+		Origin: Origin{File: "tools/runtime-control.mjs", Entry: 0}})
+
+	// install entry: same script, different selection — no platform fact
+	// is inherited from the unreachable package branch.
+	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"node", "runtime-control.mjs", "install"}, Dir: "."},
+	})
+	noFactTool(t, s, "platform")
+
+	// Unmatched selection: the branch dimension stays explicitly unknown.
+	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"node", "runtime-control.mjs", "other"}, Dir: "."},
+	})
+	found := false
+	for _, u := range s.Unknowns {
+		if u.Cause == UnknownUnparsed && u.Tool == "other" && u.Origin.Entry == 0 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("unmatched branch must stay unparsed, got %+v", s.Unknowns)
+	}
+	noFactTool(t, s, "platform")
+}
+
+// Regression on the real MamaMate design-snapshot shape (aa4ea37, excerpts
+// from the source-trace originals): the same entry dimension compares the
+// packageManager pin and the matched lock as separate dimensions — no
+// conflict; the runtime-control.mjs `command === "package"` branch carries
+// the direct platform guard, install and the frontend entry do not; gradle
+// stays an explicit unparsed unknown for the Team.
+func TestResolveMamaMateSnapshotShape(t *testing.T) {
+	// Lines quoted verbatim from the aa4ea37 runtime-control.mjs source
+	// trace; surrounding lines are the same if/else-if chain shape.
+	control := `const command = process.argv[2];
+if (command === "verify-workspace") {
+  await checkWorkspace(value);
+} else if (command === "verify") {
+  console.log(JSON.stringify(await verifyRuntime(value || runtimeRoot)));
+} else if (command === "package") {
+  if (process.platform !== "linux" || process.arch !== "x64")
+    throw Error("Production DSH archive must be built on Linux x64");
+  await exec("python3", [path.join(path.dirname(fileURLToPath(import.meta.url)), "deploy/pack_runtime.py")]);
+} else if (command === "install") {
+  await checkWorkspace(runtimeRoot);
+}
+`
+	files := map[string]string{
+		".node-version":             "26.13.0\n",
+		"package.json":              `{"packageManager":"pnpm@10.34.10"}`,
+		"pnpm-lock.yaml":            "lockfileVersion: 9\n",
+		"tools/runtime-control.mjs": control,
+	}
+	s := Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"pnpm", "typecheck"}, Dir: "apps/web-admin-dashboard"},
+		{Index: 1, Argv: []string{"./gradlew", "test"}, Dir: "apps/server"},
+		{Index: 2, Argv: []string{"node", "tools/runtime-control.mjs", "package", "/tmp/x.tar.gz"}, Dir: "."},
+		{Index: 3, Argv: []string{"node", "runtime-control.mjs", "install"}, Dir: "apps/mamamate-dsh-host"},
+	})
+	if len(s.Conflicts) != 0 {
+		t.Fatalf("pnpm pin and lockfile are different dimensions, got conflict: %+v", s.Conflicts)
+	}
+	// Entry 0: workspace-root pnpm pin (pnpm/corepack workspace semantics)
+	// plus the pnpm lock, both hard, no conflict between them.
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "pnpm", Constraint: "10.34.10",
+		Origin: Origin{File: "package.json", Entry: 0}})
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "pnpm", Constraint: "lockfile pnpm-lock.yaml",
+		Origin: Origin{File: "pnpm-lock.yaml", Entry: 0}})
+	// Entry 2 selects the package branch: the direct platform guard is a
+	// hard constraint from the script itself; entry 3 (install) gets none.
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "os=linux",
+		Origin: Origin{File: "tools/runtime-control.mjs", Entry: 2}})
+	wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "cpu=x64",
+		Origin: Origin{File: "tools/runtime-control.mjs", Entry: 2}})
+	for _, f := range s.Facts {
+		if f.Tool == "platform" && f.Origin.Entry == 3 {
+			t.Fatalf("install entry must not inherit package-branch platform: %+v", s.Facts)
+		}
+	}
+	// gradle is dynamic: unparsed unknown, left for Team review, never a
+	// failed hard constraint.
+	found := false
+	for _, u := range s.Unknowns {
+		if u.Cause == UnknownUnparsed && u.Tool == "gradlew" && u.Origin.Entry == 1 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("gradlew must stay unparsed, got %+v", s.Unknowns)
 	}
 }

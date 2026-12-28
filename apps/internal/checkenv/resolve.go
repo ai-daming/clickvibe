@@ -25,8 +25,23 @@ import (
 //     not a failed constraint;
 //   - a script named by the argv (shell, Python, .mjs/.js) is traced
 //     statically and bounded: known tool invocations on its top-level
-//     lines derive facts with the script's file origin. The resolver never
-//     executes repository code and never interprets control flow.
+//     lines derive facts with the script's file origin. Shell scripts
+//     shift the working directory on unambiguous `cd` lines only (a
+//     literal path, or the `cd "$(dirname "$0")"` script-dir idiom);
+//     anything dynamic leaves the cwd unknown. A .mjs/.js script named
+//     by a node entry is branch-aware: a simple `identifier ===
+//     "literal"` guard matched by the entry's first extra argv token
+//     selects that branch's own declarations (a direct process.platform
+//     / process.arch guard there is a hard platform constraint);
+//     unmatched or absent selections stay unknown. The resolver never
+//     executes repository code and never interprets beyond these
+//     conservative patterns.
+//
+// Conflict detection compares only same-dimension version constraints
+// and only when it can prove the intersection empty (two different exact
+// pins). A lock-file existence fact is a different dimension from a
+// version pin and is never compared against one; constraints whose
+// intersection cannot be proven empty stay as facts, not conflicts.
 //
 // Everything else — gradle/make-style tools, conditional branches, anything
 // requiring execution — is recorded as Unknown (unparsed) for the Team to
@@ -122,21 +137,70 @@ func (r *resolver) resolveEntry(e Entry) {
 		return
 	}
 	r.budget = maxTraceFiles
-	prog := programName(e.Argv[0])
+	r.resolveArgv(e, e.Argv, e.Dir)
+}
+
+// resolveArgv derives facts for one argv run in dir. dir is the entry's
+// working directory, or a directory derived from an unambiguous `cd` in a
+// `sh -c` command string.
+func (r *resolver) resolveArgv(e Entry, argv []string, dir string) {
+	if len(argv) == 0 {
+		return
+	}
+	prog := programName(argv[0])
 	switch prog {
 	case "npm", "npx", "node", "pnpm", "yarn":
-		r.nodeEntry(e, prog, e.Dir, false)
+		r.nodeEntry(e, prog, dir, false)
+		// A node entry naming a .mjs/.js file is traced with its
+		// subcommand arguments so a simple branch guard can be matched.
+		if prog == "node" && len(argv) > 1 {
+			r.traceArg(e, argv[1], 0, dir, argv[2:])
+		}
 	case "go":
-		r.goEntry(e, e.Dir)
+		r.goEntry(e, dir)
 	case "python", "python3":
-		r.pythonEntry(e, prog, e.Dir)
+		r.pythonEntry(e, prog, dir)
 	case "bash", "sh":
-		if len(e.Argv) > 1 {
-			r.traceArg(e, e.Argv[1], 0)
+		switch {
+		case len(argv) > 2 && argv[1] == "-c":
+			r.shDashC(e, argv[2], dir)
+		case len(argv) > 1:
+			r.traceArg(e, argv[1], 0, dir, nil)
 		}
 	default:
-		r.traceArg(e, e.Argv[0], 0)
+		r.traceArg(e, argv[0], 0, dir, nil)
 	}
+}
+
+// shDashC resolves a `sh -c '<command>'` entry when the command is the
+// common deterministic form `cd <literal-path> && <tool ...>`: the
+// sub-directory is unambiguous, so the remaining argv is resolved in it.
+// Anything else (variables, pipes, multiple statements) is dynamic cwd —
+// an explicit unknown, never a guess.
+func (r *resolver) shDashC(e Entry, cmd, dir string) {
+	tokens := strings.Fields(cmd)
+	if len(tokens) >= 4 && tokens[0] == "cd" && tokens[2] == "&&" && simplePath(tokens[1]) {
+		r.resolveArgv(e, tokens[3:], path.Join(dir, tokens[1]))
+		return
+	}
+	r.addUnknown(e, "-c", UnknownUnparsed, "")
+}
+
+// simplePath reports whether p is a plain literal path: alphanumerics and
+// ./-_ only, no quotes, variables, globs or shell metacharacters.
+func simplePath(p string) bool {
+	if p == "" {
+		return false
+	}
+	for _, c := range p {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9',
+			c == '/', c == '.', c == '-', c == '_':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // programName strips directory and "./" prefixes from an argv program.
@@ -187,31 +251,32 @@ func (r *resolver) packageJSON(e Entry, dir, prog string, traced bool) {
 		if st == readMissing && !traced {
 			r.addUnknown(e, "", UnknownMissing, p)
 		}
-		return
-	}
-	var pkg struct {
-		Engines struct {
-			Node string   `json:"node"`
-			OS   []string `json:"os"`
-			CPU  []string `json:"cpu"`
-		} `json:"engines"`
-	}
-	if err := json.Unmarshal([]byte(src), &pkg); err != nil {
-		r.addUnknown(e, "", UnknownUnparsed, p)
-		return
-	}
-	if pkg.Engines.Node != "" {
-		r.addFact(e, p, Fact{Kind: FactHard, Tool: "node", Constraint: pkg.Engines.Node})
-	}
-	for _, osName := range pkg.Engines.OS {
-		r.addFact(e, p, Fact{Kind: FactHard, Tool: "platform", Constraint: "os=" + osName})
-	}
-	for _, cpu := range pkg.Engines.CPU {
-		r.addFact(e, p, Fact{Kind: FactHard, Tool: "platform", Constraint: "cpu=" + cpu})
+	} else {
+		var pkg struct {
+			Engines struct {
+				Node string   `json:"node"`
+				OS   []string `json:"os"`
+				CPU  []string `json:"cpu"`
+			} `json:"engines"`
+		}
+		if err := json.Unmarshal([]byte(src), &pkg); err != nil {
+			r.addUnknown(e, "", UnknownUnparsed, p)
+		} else {
+			if pkg.Engines.Node != "" {
+				r.addFact(e, p, Fact{Kind: FactHard, Tool: "node", Constraint: pkg.Engines.Node})
+			}
+			for _, osName := range pkg.Engines.OS {
+				r.addFact(e, p, Fact{Kind: FactHard, Tool: "platform", Constraint: "os=" + osName})
+			}
+			for _, cpu := range pkg.Engines.CPU {
+				r.addFact(e, p, Fact{Kind: FactHard, Tool: "platform", Constraint: "cpu=" + cpu})
+			}
+		}
 	}
 	// packageManager pins only its own manager's entries, and pnpm/corepack
 	// resolve it up the workspace tree: walk ancestors for the nearest
-	// package.json that declares it.
+	// package.json that declares it. This lookup runs even when the entry's
+	// own directory has no package.json.
 	if manager, ver, ok := r.packageManagerUp(dir); ok && manager == prog {
 		r.addFact(e, ver.file, Fact{Kind: FactHard, Tool: manager, Constraint: ver.value})
 	}
@@ -280,8 +345,9 @@ func (r *resolver) pythonEntry(e Entry, prog, dir string) {
 
 // traceArg statically traces a script argument when it names a traceable
 // file in the snapshot; otherwise the program is recorded as unparsed so
-// the Team can supplement it.
-func (r *resolver) traceArg(e Entry, arg string, depth int) {
+// the Team can supplement it. args are the argv tokens after the script
+// path, used to match a simple branch guard in a traced .mjs/.js file.
+func (r *resolver) traceArg(e Entry, arg string, depth int, dir string, args []string) {
 	if r.budget <= 0 || depth > maxTraceDepth {
 		return
 	}
@@ -290,7 +356,7 @@ func (r *resolver) traceArg(e Entry, arg string, depth int) {
 	case strings.HasSuffix(prog, ".sh"), strings.HasSuffix(prog, ".bash"),
 		strings.HasSuffix(prog, ".py"), strings.HasSuffix(prog, ".mjs"),
 		strings.HasSuffix(prog, ".js"):
-		r.traceScript(e, arg)
+		r.traceScript(e, arg, dir, args)
 	default:
 		// gradle, make, go run of generated code, anything dynamic: not a
 		// rule failure — an explicit unknown for Team-level review.
@@ -301,10 +367,14 @@ func (r *resolver) traceArg(e Entry, arg string, depth int) {
 // traceScript reads a script file and derives facts from its top-level
 // known-tool invocations. It never executes the script and stops at the
 // bounded line and file budgets. Unreadable scripts become unknowns.
-func (r *resolver) traceScript(e Entry, arg string) {
-	// The argv is written from the entry's cwd: resolve the argument
-	// against the entry's Dir first, then the repository root.
-	p := path.Join(e.Dir, arg)
+func (r *resolver) traceScript(e Entry, arg string, dir string, args []string) {
+	// The argv is written from a cwd: resolve the argument against the
+	// (possibly cd-derived) dir first, then the entry's Dir, then the
+	// repository root.
+	p := path.Join(dir, arg)
+	if _, st := r.readFileQuiet(p); st == readMissing && dir != e.Dir {
+		p = path.Join(e.Dir, arg)
+	}
 	if _, st := r.readFileQuiet(p); st == readMissing {
 		p = arg
 	}
@@ -325,10 +395,144 @@ func (r *resolver) traceScript(e Entry, arg string) {
 	if len(lines) > maxTraceLines {
 		lines = lines[:maxTraceLines]
 	}
+	if strings.HasSuffix(arg, ".mjs") || strings.HasSuffix(arg, ".js") {
+		r.traceJS(e, p, lines, args)
+		return
+	}
+	// Shell script: track the working directory across unambiguous `cd`
+	// lines. A dynamic cd leaves the cwd unknown; subsequent commands then
+	// derive no directory-relative facts rather than wrong ones.
+	cwd := path.Dir(p)
+	cwdKnown := true
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == "cd" {
+			rest := strings.TrimSpace(strings.TrimPrefix(line, "cd"))
+			switch {
+			case isScriptDirIdiom(rest):
+				cwd = path.Dir(p)
+			case simplePath(rest):
+				cwd = path.Join(cwd, rest)
+			default:
+				cwdKnown = false
+				r.addUnknown(e, "cwd", UnknownUnparsed, p)
+			}
+			continue
+		}
+		if !cwdKnown {
+			continue
+		}
+		switch programName(fields[0]) {
+		case "npm", "npx", "node", "pnpm", "yarn":
+			r.nodeEntry(e, programName(fields[0]), cwd, true)
+		case "go":
+			r.goEntry(e, cwd)
+		case "python", "python3":
+			r.pythonEntry(e, programName(fields[0]), cwd)
+		case "bash", "sh":
+			if len(fields) > 1 && r.budget > 0 {
+				r.traceArg(e, fields[1], 1, cwd, nil)
+			}
+		}
+	}
+}
+
+// isScriptDirIdiom reports whether tok is the unambiguous `cd
+// "$(dirname "$0")"` idiom (with any single-level quoting): the command
+// runs in the script's own directory, which is statically known.
+func isScriptDirIdiom(tok string) bool {
+	return strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(tok), "\"", ""), "'", "") == "$(dirname $0)"
+}
+
+// traceJS derives facts from a bounded .mjs/.js listing. Branch selection
+// is conservative: a guard line of the exact form `identifier ===
+// "literal"` (either order) opens a branch; the branch applies only when
+// its literal equals the entry's first extra argv token. Declarations
+// under an unmatched branch are skipped, not negated. A script with
+// guards whose argv selection is absent or matches no guard leaves the
+// branch dimension explicitly unknown for Team review.
+func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
+	// Brace depth before each line, and after it, for branch containment
+	// only. Comment lines contribute no braces.
+	depth := make([]int, len(lines))
+	after := make([]int, len(lines))
+	d := 0
+	for i, line := range lines {
+		depth[i] = d
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "//") {
+			d += strings.Count(line, "{") - strings.Count(line, "}")
+		}
+		after[i] = d
+	}
+	type guard struct {
+		line, inner int
+		lit         string
+	}
+	var guards []guard
+	for i, line := range lines {
+		if lit, ok := jsGuardLiteral(line); ok {
+			guards = append(guards, guard{i, after[i], lit})
+		}
+	}
+	// innermostGuard returns the most recently opened guard that can
+	// contain line i: the latest guard whose block depth is at or below
+	// the line's. A zero result means the line is treated as top-level.
+	innermostGuard := func(i int) (guard, bool) {
+		var best guard
+		found := false
+		for _, g := range guards {
+			if g.line >= i || g.inner > depth[i] {
+				continue
+			}
+			if !found || g.line > best.line {
+				best = g
+				found = true
+			}
+		}
+		return best, found
+	}
+	selected, haveSelection := "", false
+	if len(args) > 0 && simpleLiteral(args[0]) {
+		selected, haveSelection = args[0], true
+	}
+	if len(guards) > 0 {
+		matched := false
+		for _, g := range guards {
+			if haveSelection && g.lit == selected {
+				matched = true
+			}
+		}
+		if !haveSelection || !matched {
+			// Uncertain branch: leave unknown, never assert a hard fact
+			// the entry may not reach.
+			r.addUnknown(e, selected, UnknownUnparsed, p)
+		}
+	}
+	for i, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "//") {
+			continue
+		}
+		if len(guards) > 0 {
+			if g, ok := innermostGuard(i); ok && (!haveSelection || g.lit != selected) {
+				continue // inside an unmatched branch: not selected here
+			}
+		}
+		// A direct runtime platform guard on a selected line is a hard
+		// platform constraint with the script as origin.
+		for _, pf := range jsPlatformChecks(line) {
+			r.addFact(e, p, Fact{Kind: FactHard, Tool: "platform", Constraint: pf})
+		}
+		if jsExecsPython(line) {
+			r.pythonEntry(e, "python3", path.Dir(p))
 		}
 		fields := strings.Fields(line)
 		if len(fields) == 0 {
@@ -341,12 +545,110 @@ func (r *resolver) traceScript(e Entry, arg string) {
 			r.goEntry(e, path.Dir(p))
 		case "python", "python3":
 			r.pythonEntry(e, programName(fields[0]), path.Dir(p))
-		case "bash", "sh":
-			if len(fields) > 1 && r.budget > 0 {
-				r.traceArg(e, fields[1], 1)
+		}
+	}
+}
+
+// jsGuardLiteral reports whether a line opens a branch with the simple
+// guard `identifier === "literal"` (either operand order) and returns the
+// literal. Quotes, operators or extra comparisons beyond this exact shape
+// yield no match — the branch then stays unknown.
+func jsGuardLiteral(line string) (string, bool) {
+	s := strings.TrimSpace(line)
+	s = strings.TrimPrefix(s, "} ")
+	s = strings.TrimPrefix(s, "else ")
+	s = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), "if "))
+	s = strings.TrimPrefix(s, "(")
+	if i := strings.Index(s, ")"); i >= 0 && !strings.Contains(strings.TrimPrefix(s, "("), "(") {
+		s = s[:i]
+	} else {
+		s = strings.TrimSuffix(s, " {")
+	}
+	for _, op := range []string{"===", "=="} {
+		lhs, rest, found := strings.Cut(s, op)
+		if !found {
+			continue
+		}
+		if op == "==" {
+			rest = strings.TrimPrefix(rest, "=") // == vs ===
+		}
+		rhs := rest
+		lhs, rhs = strings.TrimSpace(lhs), strings.TrimSpace(rhs)
+		if isIdentifier(lhs) && isQuotedLiteral(rhs) {
+			return unquote(rhs), true
+		}
+		if isIdentifier(rhs) && isQuotedLiteral(lhs) {
+			return unquote(lhs), true
+		}
+	}
+	return "", false
+}
+
+func isIdentifier(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, c := range s {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_', c == '$':
+		case c >= '0' && c <= '9' && i > 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isQuotedLiteral(s string) bool {
+	return len(s) >= 2 && (s[0] == '"' && s[len(s)-1] == '"')
+}
+
+func unquote(s string) string { return strings.Trim(s, "\"") }
+
+// simpleLiteral reports whether s is a plain subcommand token usable for
+// guard matching.
+func simpleLiteral(s string) bool { return simplePath(s) }
+
+// jsPlatformChecks extracts hard platform constraints from a line that
+// directly compares process.platform or process.arch with !== or !=.
+// Comparisons with === (a positive branch) are not recognized — their
+// meaning depends on the surrounding control flow.
+func jsPlatformChecks(line string) []string {
+	var out []string
+	for _, kind := range [][2]string{{"platform", "os="}, {"arch", "cpu="}} {
+		i := strings.Index(line, "process."+kind[0])
+		if i < 0 {
+			continue
+		}
+		rest := strings.TrimSpace(line[i+len(kind[0])+len("process."):])
+		if !strings.HasPrefix(rest, "!==") && !strings.HasPrefix(rest, "!=") {
+			continue
+		}
+		if strings.HasPrefix(rest, "!==") {
+			rest = rest[3:]
+		} else {
+			rest = rest[2:]
+		}
+		// The compared value is the next quoted literal.
+		rest = strings.TrimSpace(rest)
+		if len(rest) > 0 && rest[0] == '"' {
+			if j := strings.IndexByte(rest[1:], '"'); j >= 0 {
+				out = append(out, kind[1]+rest[1:1+j])
 			}
 		}
 	}
+	return out
+}
+
+// jsExecsPython reports whether a line invokes python through a simple
+// exec("python...", ...) call.
+func jsExecsPython(line string) bool {
+	i := strings.Index(line, "exec(")
+	if i < 0 {
+		return false
+	}
+	rest := strings.TrimSpace(line[i+len("exec("):])
+	return isQuotedLiteral(rest) && strings.HasPrefix(unquote(rest), "python")
 }
 
 // readFileQuiet reads without recording unknowns (used for probing only).
@@ -408,8 +710,13 @@ func firstField(src string) string {
 
 // traceLines splits a script into its bounded top-level lines.
 
-// recordConflicts groups a step's hard facts by tool and reports the ones
-// that disagree, keeping every source's fact and naming the files.
+// recordConflicts groups a step's hard facts by tool and reports a group
+// only when it contains two different exact version pins of the same
+// dimension — the one case where the intersection is provably empty. A
+// lock-file existence fact is a different dimension from a version pin
+// and is never compared against one; constraints whose intersection
+// cannot be proven empty (ranges, wildcards, mixed forms) stay as facts
+// without a conflict, keeping the uncertainty instead of guessing.
 func (r *resolver) recordConflicts() {
 	type key struct {
 		entry int
@@ -438,20 +745,61 @@ func (r *resolver) recordConflicts() {
 		if len(fs) < 2 {
 			continue
 		}
-		seen := map[string]bool{}
+		// Keep only version-dimension facts; a lock-file existence fact
+		// never conflicts with anything.
+		var vers []Fact
 		for _, f := range fs {
+			if !strings.HasPrefix(f.Constraint, "lockfile ") {
+				vers = append(vers, f)
+			}
+		}
+		if len(vers) < 2 {
+			continue
+		}
+		seen := map[string]bool{}
+		for _, f := range vers {
 			seen[f.Constraint] = true
 		}
 		if len(seen) < 2 {
 			continue
 		}
+		// Conflict only when every value is an exact pin and at least two
+		// differ — provably an empty intersection. Otherwise the facts
+		// stay without a conflict verdict.
+		provable := true
+		for _, f := range vers {
+			if !exactVersion(f.Constraint) {
+				provable = false
+			}
+		}
+		if !provable {
+			continue
+		}
 		var files []string
-		for _, f := range fs {
+		for _, f := range vers {
 			files = append(files, f.Origin.File)
 		}
 		r.snap.Conflicts = append(r.snap.Conflicts, Conflict{
-			Facts: fs,
-			Note:  "same step declares different values: " + strings.Join(files, ", "),
+			Facts: vers,
+			Note:  "same step declares different exact versions: " + strings.Join(files, ", "),
 		})
 	}
+}
+
+// exactVersion reports whether s is a bare exact version pin (e.g.
+// "1.27.4", "v26.13.0") with no range, comparison or wildcard syntax.
+func exactVersion(s string) bool {
+	s = strings.TrimPrefix(s, "v")
+	if s == "" {
+		return false
+	}
+	for i, c := range s {
+		switch {
+		case c >= '0' && c <= '9':
+		case (c >= 'a' && c <= 'z' || c == '-' || c == '+' || c == '.') && i > 0:
+		default:
+			return false
+		}
+	}
+	return true
 }
