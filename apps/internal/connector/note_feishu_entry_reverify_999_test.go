@@ -622,6 +622,18 @@ func TestStartYieldNoticeDisclosure999(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("the delivered progress tick never finished")
 		}
+		// 卡片回调 goroutine 在派发前登记 h.inflight（cards.go），idle() 覆盖
+		// 回调路径尾部的引用台账写入：在这里等待它真正完成，才能既保证负例
+		// 的失败注入先于唯一一次通知尝试被观察到，又保证随后读取台账时
+		// bindStartCardFSRef 已经落库（不能以 fake.replies/sent 这类平台请求
+		// 回执替代处理完成的边界）。
+		for deadline := time.Now().Add(5 * time.Second); !h.idle(); {
+			if time.Now().After(deadline) {
+				t.Fatalf("card callback never drained: %d in flight, %d queued",
+					h.inflight.Load(), len(h.queue))
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
 		if noticeFails {
 			// The notice POST attempt (counted even when it fails) must be
 			// observed before the injection is lifted.
