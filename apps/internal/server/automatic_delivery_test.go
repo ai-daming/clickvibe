@@ -36,15 +36,15 @@ func TestAutomaticDeliveryConcurrentMerge(t *testing.T) {
 	gitTest(t, pr.Path, "update-ref", "refs/heads/"+j.Branch, r.Head)
 	remote := merge("remote")
 	s.hosts[pr.Name] = &concurrentMergeHost{f, remote}
-	notices := make(chan string, 4)
-	s.OnIssueMessage(func(_ p.Item, c p.Comment) { notices <- c.Text })
+	notices := make(chan p.Item, 4)
+	s.OnIssueMessage(func(it p.Item, _ p.Comment) { notices <- it })
 	if err := s.Finish(ctx, j.Claim, r); err != nil {
 		t.Fatal(err)
 	}
 	select {
-	case msg := <-notices:
-		if strings.Contains(msg, "答复") || !strings.Contains(msg, "独立核对") {
-			t.Fatal(msg)
+	case it := <-notices:
+		if it.Status != "available" || it.Progress.NeedsAction || it.Result != nil || it.QuestionID != "" {
+			t.Fatal(it)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("missing release")
@@ -65,7 +65,7 @@ func TestAutomaticDeliveryReceipts(t *testing.T) {
 	for _, stage := range []string{"publish", "review", "merge", "close", "gate"} {
 		d := decision{Hold: "needs_input", Detail: "unconfirmed", Delivery: &delivery{Issue: i.ID, Pending: stage}}
 		it := s.item(pr.Name, i, d)
-		if it.Status != "blocked" || it.Progress.NeedsAction || !strings.Contains(it.Reply(), "自动核对") || strings.Contains(it.Reply(), "答复") {
+		if it.Status != "blocked" || it.Progress.NeedsAction || it.WaitKind != stage || it.WaitText == "" || !strings.Contains(it.Reply(), it.WaitText) || it.Result != nil || it.QuestionID != "" {
 			t.Fatalf("%s: %+v", stage, it)
 		}
 		d.Hold = "paused"

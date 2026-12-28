@@ -98,7 +98,7 @@ func TestHostedChecksInterruptionRecoversWithoutResume(t *testing.T) {
 		if d.Hold != "blocked" || d.Delivery.Pending != wantStage || d.Lane != nil || d.Wait == nil || d.CIFixes != 0 || f.merges != 0 || !strings.Contains(d.Detail, "interrupted") {
 			t.Fatalf("manual %v: %+v", manual, d)
 		}
-		if it := s.item(pr.Name, j.Issue, d); it.Progress.NeedsAction || strings.Contains(it.Reply(), "等待你的答复") {
+		if it := s.item(pr.Name, j.Issue, d); it.Progress.NeedsAction || it.WaitKind == "" || it.Result != nil || it.QuestionID != "" {
 			t.Fatal(it)
 		}
 		if _, err := s.Claim(ctx); err != nil || len(h.reads) != 1 {

@@ -204,3 +204,38 @@ func TestParseCardActionCarriesWaitID(t *testing.T) {
 		t.Error("parsed bind failed signature verification")
 	}
 }
+
+func TestHandbackActionsDependOnFacts(t *testing.T) {
+	h := &feishuHub{cfg: FeishuConfig{AppID: "app", AppSecret: "card-secret"}}
+	for _, detail := range []string{"需要答复，继续执行吗？", "网络超时", "A 或 B"} {
+		for _, kind := range []protocol.ResultKind{protocol.ResultFailed, protocol.ResultNeedsInput, protocol.ResultNoChanges} {
+			for _, ask := range []bool{false, true} {
+				if ask && kind != protocol.ResultNeedsInput {
+					continue
+				}
+				result := &protocol.ResultFact{Kind: kind, Detail: detail}
+				if ask {
+					result.WaitID = "wait"
+					result.Question = detail
+				}
+				item := protocol.Item{Status: "needs_input", Detail: detail, Result: result}
+				card, ok := h.cardPayload(item, "om_root")
+				if !ok {
+					t.Fatal("missing handback")
+				}
+				raw, err := json.Marshal(card)
+				if err != nil {
+					t.Fatal(err)
+				}
+				buttons, input := cardAllBinds(t, string(raw))
+				reply, ok := buttons["reply"]
+				if ok != ask || input != ask || buttons["resume"].Action != "resume" {
+					t.Fatalf("kind %s ask %v actions %v", kind, ask, buttons)
+				}
+				if ask && (reply.WaitID != result.WaitID || !reply.verify("card-secret")) {
+					t.Fatal(reply)
+				}
+			}
+		}
+	}
+}

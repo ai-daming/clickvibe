@@ -187,26 +187,11 @@ func progressStage(it p.Item, snap *p.TeamSnapshot, live liveFacts, rounds []p.R
 		// ask or the Server's stop diagnostic). It surfaces here, redacted
 		// and bounded to one line, so the top card names what waits; a
 		// Detail-less hold falls back to the fixed phrase, never to a blank.
-		stage := "等待答复"
-		if it.Result != nil {
-			switch it.Result.Kind {
-			case p.ResultFailed:
-				stage = "执行失败"
-			case p.ResultNoChanges:
-				stage = "无需改动"
-			case p.ResultNeedsInput:
-				if it.Result.WaitID == "" {
-					stage = "执行已停止"
-				}
-			}
-		}
+		stage, notice := it.HandbackText()
 		if reason := strings.TrimSpace(p.Diagnostic(it.Detail)); reason != "" {
 			return stage, stage + "：" + clipRunes(reason, needsReasonRunes)
 		}
-		if stage != "等待答复" {
-			return stage, stage
-		}
-		return "等待答复", "有事项正在等待答复"
+		return stage, strings.TrimSuffix(notice, "。")
 	case "paused":
 		if it.PR.Merged {
 			return "已暂停", "候选已合入，本次为部分交付，任务已暂停，等待确认下一步"
