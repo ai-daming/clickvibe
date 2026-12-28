@@ -54,17 +54,34 @@ the narrow per-call grant.
    - `claude -p --model claude-haiku` → PASS (2.8s), reply 正常.
    - `pi -p` → PASS (3.4s), reply 正常 (tool-endpoint extension loaded under
      isolation).
-   - `codex exec --json --skip-git-repo-check --sandbox read-only -` at the
-     resolved release path → PASS (11.8s), JSONL stream parsed, reply 正常.
+   - `codex exec --json --skip-git-repo-check --sandbox read-only -` → PASS
+     (15.3s) through the configured wrapper spelling
+     (`~/.local/clickvibe/bin/codex` → `~/.local/bin/codex` → `current` →
+     release dir), and PASS (9.8s) at the resolved release path. The wrapper
+     spelling works through an fsbox Aliases bind of the verified
+     codex-package.json release root at its as-spelled `current` path
+     (integrated fsbox alias API, baseline 14097da1/0af5812b).
+
+5. Masked /usr/local alignment (integrated baseline): the spec keeps
+   `--tmpfs /usr/local` while narrow child grants re-apply inside the masked
+   tree — verified by argv inspection (authorized `/usr/local/bin` bound;
+   provenance-verified companion roots under `/usr/local/lib/node_modules`
+   bound as exact trees) and live: inside the sandbox `ls /usr/local` shows
+   only the granted mountpoints (`bin lib`), `ls /usr/local/etc` fails with
+   `No such file or directory`.
+
+6. Suite stability on the integrated baseline: eight consecutive
+   `go test ./internal/intake/ -count=1` runs all ok (65–109s each). One
+   earlier run failed once without reproducing in the following runs and
+   without a captured per-test record; if it reappears it must be
+   reproduced before it is attributed. The shared fsbox writable-implicit-
+   ancestor defect the Lead reported is upstream of this entry and is being
+   fixed in shared fsbox; intake adds no per-entry workaround.
 
 ## Gaps / unverified
 
-- Codex through its configured wrapper spelling (`~/.local/clickvibe/bin/codex`
-  → `~/.local/bin/codex` → `current` → release dir) is NOT verified: the
-  symlink chain crosses the `current` symlink, which does not exist inside the
-  synthetic root. This needs the fsbox alias Host→Box bind support that
-  linux-boundary is adding; I did not modify fsbox. With the alias API, the
-  alias target should be granted read-only at its `current` spelling.
+- All three provider spellings verified (see §4); the codex wrapper-symlink
+  spelling works via the fsbox alias API as of the integrated baseline.
 - Non-Ubuntu distro layouts, AppArmor/sysctl-restricted hosts: not tested here
   (fsbox Wave 1 noted the same). Not executed, not inferred.
 - The interim local composition of tool-dir/exe/install-root grants in
@@ -74,3 +91,5 @@ the narrow per-call grant.
   are currently covered by procenv's filtered cert env vars plus the closed
   /etc/ssl system grant only.
 - macOS/Windows behavior unchanged and only compile-checked.
+- One unreproduced suite failure (see §6) — recorded honestly, attribution
+  pending reproduction.

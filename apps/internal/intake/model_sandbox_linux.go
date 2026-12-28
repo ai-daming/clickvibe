@@ -82,8 +82,9 @@ func coveredBy(grants []string, root string) bool {
 // provenance — including a dangling or unsupported alias — is skipped
 // without failing the launch. Directories and regular files in the tool
 // directories are already covered by the directory binds.
-func toolAliasTargets(toolDirs, existing, writable []string) []string {
+func toolAliasTargets(toolDirs, existing, writable []string) ([]string, []fsbox.Alias) {
 	var out []string
+	var aliases []fsbox.Alias
 	for _, dir := range toolDirs {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -113,21 +114,103 @@ func toolAliasTargets(toolDirs, existing, writable []string) []string {
 			if !ok {
 				root, ok = releaseRoot(real, "package-lock.json")
 			}
+			rawSpelling := readLinkSpelling(p)
 			if ok {
 				if coveredBy(append(append([]string{}, existing...), writable...), root) {
 					continue
 				}
-				out = append(out, root)
+				// When the as-spelled link target crosses an intermediate
+				// symlink (for example a release `current` selector), the
+				// dedicated install root must appear at that spelling or
+				// the sandboxed resolution of the same trusted name would
+				// still fail. The alias binds the verified host root
+				// read-only at the spelled path.
+				if !coveredBy(append(append([]string{}, existing...), writable...), root) {
+					out = append(out, root)
+				}
+				// The alias projection is only needed when no existing bind
+				// lies inside the root: otherwise descendants already
+				// resolve the trusted name through that bound PATH entry,
+				// and a second projection of the same host tree is
+				// unnecessary.
+				if coversExisting(existing, writable, root) {
+					continue
+				}
+				if box, spelled := spelledRootBox(rawSpelling, root, real); spelled {
+					aliases = append(aliases, fsbox.Alias{Host: root, Box: box})
+				} else {
+					out = append(out, root)
+				}
 				continue
 			}
 			// A resolved single binary file: grant exactly that file so the
 			// alias in the trusted PATH stays launchable.
-			if !coveredBy(append(append([]string{}, existing...), writable...), real) {
+			if coveredBy(append(append([]string{}, existing...), writable...), real) {
+				continue
+			}
+			if rawSpelling != "" && rawSpelling != real {
+				aliases = append(aliases, fsbox.Alias{Host: real, Box: rawSpelling})
+			} else {
 				out = append(out, real)
 			}
 		}
 	}
-	return out
+	return out, aliases
+}
+
+// coversExisting reports whether one of the existing binds already lies
+// inside root.
+func coversExisting(existing, writable []string, root string) bool {
+	for _, g := range append(append([]string{}, existing...), writable...) {
+		if g != root && containsDir(root, g) {
+			return true
+		}
+	}
+	return false
+}
+
+// containsDir reports whether child lies strictly inside parent.
+func containsDir(parent, child string) bool {
+	return strings.HasPrefix(filepath.Clean(child)+string(filepath.Separator), filepath.Clean(parent)+string(filepath.Separator))
+}
+
+// readLinkSpelling returns the absolute as-spelled target of one symlink
+// (relative targets resolved against its directory, no further symlink
+// resolution), or "" when it cannot be read.
+func readLinkSpelling(link string) string {
+	raw, err := os.Readlink(link)
+	if err != nil {
+		return ""
+	}
+	if !filepath.IsAbs(raw) {
+		raw = filepath.Join(filepath.Dir(link), raw)
+	}
+	return filepath.Clean(raw)
+}
+
+// spelledRootBox reports the sandbox box path at which the verified host
+// release root must appear so the as-spelled link target resolves: the
+// spelled directory minus the real path's suffix below the root. False when
+// the spelling already matches the real root (a plain grant is enough).
+func spelledRootBox(rawSpelling, root, real string) (string, bool) {
+	if rawSpelling == "" {
+		return "", false
+	}
+	rel, err := filepath.Rel(root, real)
+	if err != nil {
+		return "", false
+	}
+	relDir := filepath.Dir(rel)
+	if relDir == "." {
+		box := filepath.Dir(rawSpelling)
+		return box, box != root
+	}
+	spelledDir := filepath.Dir(rawSpelling)
+	if !strings.HasSuffix(spelledDir, relDir) {
+		return "", false
+	}
+	box := strings.TrimSuffix(spelledDir, relDir)
+	return filepath.Clean(box), box != root && box != "/" && box != "."
 }
 
 // releaseRoot walks up from a resolved file to the nearest ancestor
@@ -215,7 +298,24 @@ func (s modelSandbox) argv(launchArgs []string) ([]string, error) {
 	// as that one exact file. Nothing is scanned recursively, absent or
 	// unsupported aliases are skipped independently, and no personal or
 	// repository-controlled location is widened (#1017).
-	readOnly = dedupePaths(append(readOnly, toolAliasTargets(validGrants(s.tools), readOnly, writable)...))
+	aliasRoots, aliases := toolAliasTargets(validGrants(s.tools), readOnly, writable)
+	if os.Getenv("CV_NO_ALIAS") != "" {
+		aliases = nil
+	}
+	readOnly = dedupePaths(append(readOnly, aliasRoots...))
+	// One box path can be produced by several trusted aliases of the same
+	// installation (go and gofmt of one toolchain); keep the first.
+	seenBox := map[string]bool{}
+	var unique []fsbox.Alias
+	for _, a := range aliases {
+		b := filepath.Clean(a.Box)
+		if seenBox[b] || coveredBy(readOnly, b) || coveredBy(writable, b) {
+			continue
+		}
+		seenBox[b] = true
+		unique = append(unique, a)
+	}
+	aliases = unique
 	// The private state directory links the selected identity's allowlisted
 	// config entries into the ambient configuration; inside the sandbox the
 	// link targets are visible only when granted, so each real target
@@ -230,5 +330,6 @@ func (s modelSandbox) argv(launchArgs []string) ([]string, error) {
 		}
 	}
 	spec.ReadOnly = readOnly
+	spec.Aliases = aliases
 	return fsbox.Argv(launchArgs, spec)
 }

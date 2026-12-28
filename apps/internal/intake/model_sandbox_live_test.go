@@ -69,8 +69,13 @@ func TestModelSandboxProductionEntryBoundaryLive(t *testing.T) {
   printf 'listing: '; ls "$FAKE_BOUNDARY_DIR" 2>&1 || true
   printf 'tmpwrite: '; (echo probe > /tmp/cv-probe) 2>&1; cat /tmp/cv-probe 2>&1 || true
   printf 'fd3: '; ([ -e /proc/self/fd/3 ] && echo present) || echo absent
+  gopath="$(command -v go)"
+  printf 'gowhich: %s\n' "$gopath"
+  printf 'goroot-list: '; ls "$(dirname "$(dirname "$gopath")")" 2>&1 | head -2
   printf 'goalias: '; go version 2>&1 | head -1
   printf 'scratch: '; (echo written > "$FAKE_BOUNDARY_OUT") 2>&1 || echo denied
+  printf 'usrlocal: '; ls /usr/local 2>&1 | tr '\n' ' '
+  printf '\nusrlocaletc: '; ls /usr/local/etc 2>&1 | head -1
 } > "$FAKE_BOUNDARY_RECORD" 2>&1
 cat >/dev/null
 printf 'done'
@@ -102,6 +107,8 @@ printf 'done'
 		{"fd3", "fd3: present"},
 		{"goalias", "go version go1."},
 		{"scratch", "scratch: "},
+		{"usrlocal", "usrlocal: bin lib"},
+		{"usrlocaletc", "usrlocaletc: ls: cannot access"},
 	}
 	for _, c := range checks {
 		if !strings.Contains(rec, c.want) {
