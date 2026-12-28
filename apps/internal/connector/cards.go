@@ -1189,12 +1189,18 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 	defer cancel()
 	turn, err := h.eng.StartDevelopment(long, owner, id, b.Round, msgID)
 	// #957: the stable per-start progress card for the durable group this
-	// start produced (if any) goes out regardless of the round's outcome:
+	// exact round authorized goes out regardless of the round's outcome:
 	// a partial or interrupted group reports its actual created/released
 	// counts, reason and recovery entry before the clicked card is patched.
-	// The stable group key keeps exactly one card per group across restarts
-	// and replayed callbacks; a failed send never blocks the display path.
-	h.sendScopeGroupCard(id, b.Root, eventID)
+	// The group is resolved by the clicked card's own round token — never
+	// the conversation-wide newest group — so a stale or legacy callback can
+	// only ever deliver its own start's receipts. The stable group key keeps
+	// exactly one card per group across restarts and replayed callbacks
+	// (patch-on-changed-receipt); a failed send never blocks the display
+	// path and rebuilds through the existing delivery recovery.
+	if g, ok := h.scopeGroupForRound(id, b.Round); ok {
+		h.sendScopeGroupCard(id, b.Root, g.ID, eventID)
+	}
 	if err != nil {
 		report(auditFailed, errMessage(err, h.secrets), "start development failed")
 		if turn.Item != nil {
@@ -1263,10 +1269,12 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 			return
 		}
 		// #957: a partial start group's confirmed receipts are facts — the
-		// clicked card reports the actual counts instead of claiming that
-		// nothing was created; the full per-item receipt is the「开工进度」
-		// card sent above.
-		if g, ok := h.lastGroup(id); ok && g.HasConfirmedCreates() {
+		// clicked card reports the actual counts of the group this exact
+		// round authorized (never another start's receipts) instead of
+		// claiming that nothing was created; the full per-item receipt is
+		// the「开工进度」card sent above.
+		g, hasGroup := h.scopeGroupForRound(id, b.Round)
+		if hasGroup && g.HasConfirmedCreates() {
 			report(auditFailed, errMessage(err, h.secrets),
 				"start development failed; partial receipts preserved created="+strconv.Itoa(g.CountCreated())+" released="+strconv.Itoa(g.CountReleased()))
 			h.updateCard(b, msgID, eventID, cardResult{title: "开工部分完成",
@@ -1322,12 +1330,28 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 	}
 	// The create was refused by an existing guard (duplicates awaiting
 	// confirmation, already-bound issue): the reply carries the next step.
-	// Even here the display never contradicts durable receipts: if the
-	// round's start group already holds confirmed creates (e.g. an earlier
-	// item released before a later refusal), the actual counts join the
-	// reply (#957 部分成功必须展示真实回执).
+	// Even here the display never contradicts durable receipts, and it binds
+	// to the group this exact round authorized (#957). A completed group is
+	// authoritative for success as well as error: a multi-item start whose
+	// per-item facts live only in the group receipt (Turn.Item nil) is a
+	// success and must never be reported as「尚未创建 Issue」. A partial
+	// group shows its actual counts; an unresolved-only refusal (duplicates
+	// awaiting confirmation, no confirmed receipt of its own) keeps the
+	// legacy wording.
 	rejected := "尚未创建 Issue"
-	if g, ok := h.lastGroup(id); ok && g.HasConfirmedCreates() {
+	g, hasGroup := h.scopeGroupForRound(id, b.Round)
+	switch {
+	case hasGroup && g.Phase == RoundDone:
+		f := base
+		f.Outcome, f.Effect = auditAccepted,
+			"action=start group done created="+strconv.Itoa(g.CountCreated())+" released="+strconv.Itoa(g.CountReleased())
+		h.audit(f)
+		h.updateCard(b, msgID, eventID, cardResult{title: "开工完成",
+			body: "本次开工共 " + strconv.Itoa(len(g.Items)) + " 项：实际已建 " + strconv.Itoa(g.CountCreated()) +
+				" 项、已放行 " + strconv.Itoa(g.CountReleased()) + " 项，逐项回执见「开工进度」卡片；各工单的后续进展在各自的进展卡片中更新。",
+			color: "green"})
+		return
+	case hasGroup && g.HasConfirmedCreates():
 		rejected = "部分结果已确认：已建 " + strconv.Itoa(g.CountCreated()) + " 项、已放行 " +
 			strconv.Itoa(g.CountReleased()) + " 项，逐项回执见「开工进度」卡片；剩余事项未创建 Issue"
 	}

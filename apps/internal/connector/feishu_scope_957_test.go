@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
+	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -180,7 +181,7 @@ func TestSendScopeGroupCardStableKey(t *testing.T) {
 	id := c.ID
 	h.eng.mu.Unlock()
 
-	h.sendScopeGroupCard(id, "om_root957", "ev957")
+	h.sendScopeGroupCard(id, "om_root957", "sg-957", "ev957")
 	p := waitChan(t, fake.cards)
 	want := replyUUID(fsScopeGroupSendKey("om_root957", "sg-957"))
 	if p.uuid != want {
@@ -189,13 +190,11 @@ func TestSendScopeGroupCardStableKey(t *testing.T) {
 	if !strings.Contains(p.cardRaw, "#101") || !strings.Contains(p.cardRaw, "中断原因") {
 		t.Fatalf("delivered card must carry the durable group facts: %s", p.cardRaw)
 	}
-	// A replayed/recovered call rides the same stable key again; the
-	// provider dedups it to the already delivered card.
-	h.sendScopeGroupCard(id, "om_root957", "ev957")
-	p2 := waitChan(t, fake.cards)
-	if p2.uuid != want {
-		t.Fatalf("recovery send must reuse the stable key: got %q", p2.uuid)
-	}
+	// A replayed/recovered call on the unchanged receipt performs no write
+	// at all: the persisted slot knows the card already renders exactly
+	// this content (patch-on-changed-receipt, #957).
+	h.sendScopeGroupCard(id, "om_root957", "sg-957", "ev957")
+	fake.assertNoCard(t)
 }
 
 // A conversation without start groups sends nothing: the single-item
@@ -208,7 +207,7 @@ func TestSendScopeGroupCardWithoutGroupsSendsNothing(t *testing.T) {
 	c.Root = "om_root957"
 	id := c.ID
 	h.eng.mu.Unlock()
-	h.sendScopeGroupCard(id, "om_root957", "ev957")
+	h.sendScopeGroupCard(id, "om_root957", "sg-957", "ev957")
 	fake.assertNoCard(t)
 }
 
@@ -225,14 +224,29 @@ func TestSendScopeGroupCardFailedSendKeepsFact(t *testing.T) {
 	id := c.ID
 	h.eng.mu.Unlock()
 	fake.setFail(true)
-	h.sendScopeGroupCard(id, "om_root957", "ev957")
+	h.sendScopeGroupCard(id, "om_root957", "sg-957", "ev957")
 	fake.assertNoCard(t)
-	// Recover the send under the same stable key after the failure clears.
+	// The reconciler sees the still-reserved slot and keeps the attempt
+	// pending: the first send never confirmed (the actual reconciler, not
+	// the audit alone).
+	rec := auditAttempt{Kind: "scopegroup_send", ConvID: id,
+		RequestID: fsScopeGroupSendKey("om_root957", "sg-957")}
+	if ok, _, _, _, cause := h.reconcileAuditAttempt(rec); ok {
+		t.Fatalf("an unconfirmed first send must stay unresolved: %q", cause)
+	}
+	// Recover the send under the same stable key after the failure clears:
+	// the provider dedups the replayed uuid, so this is never a second card.
 	fake.setFail(false)
-	h.sendScopeGroupCard(id, "om_root957", "ev957")
+	h.sendScopeGroupCard(id, "om_root957", "sg-957", "ev957")
 	p := waitChan(t, fake.cards)
 	if p.uuid != replyUUID(fsScopeGroupSendKey("om_root957", "sg-957")) {
 		t.Fatalf("recovery must keep the stable key: %q", p.uuid)
+	}
+	// With the message id persisted (the restart-surviving fact), the
+	// reconciler confirms the exact delivered message.
+	ok, outcome, messageID, _, _ := h.reconcileAuditAttempt(rec)
+	if !ok || outcome != auditSent || messageID != p.msgID {
+		t.Fatalf("reconciler must confirm the persisted slot: ok=%v outcome=%q id=%q", ok, outcome, messageID)
 	}
 }
 
@@ -266,7 +280,8 @@ func TestNotifyNewScopeGroupCardFirstNaturalLanguageStart(t *testing.T) {
 		t.Fatalf("card must show the actual group receipts: %s", p.cardRaw)
 	}
 
-	// A later follow-up on the same group must not re-deliver the card.
+	// A later follow-up on the same group must not re-deliver the card —
+	// an ordinary unrelated query never creates a duplicate active card.
 	h.notifyNewScopeGroupCard("chat957d", "om_root957", fsIdentity(fsChatGrp, "chat957d", "om_root957", "ou_a"), "sg-957")
 	fake.assertNoCard(t)
 	_ = id
@@ -289,7 +304,8 @@ func TestRunStartActionPartialFailureShowsActualReceipts(t *testing.T) {
 		Round: "rnd957", Action: "start"}.signed("card-secret")
 	h.runStartAction(b, "ou_a", "chat957e", context.Background(), "om_clicked", "ev957p")
 
-	// The per-start progress card goes out before the clicked card patch.
+	// The per-start progress card goes out before the clicked card patch,
+	// under this round's own group key.
 	p := waitChan(t, fake.cards)
 	if p.uuid != replyUUID(fsScopeGroupSendKey("om_root957", "sg-957")) {
 		t.Fatalf("progress card must be sent under the stable key: %q", p.uuid)
@@ -326,5 +342,188 @@ func TestRunStartActionReceiptFreeFailureKeepsLegacyCard(t *testing.T) {
 	if !strings.Contains(patch.cardRaw, "本次未创建 Issue，工单无变化") {
 		t.Fatalf("receipt-free failure keeps the legacy wording: %s", patch.cardRaw)
 	}
+	fake.assertNoCard(t)
+}
+
+// groupWithRound clones the shared fixture with a concrete round identity.
+func groupWithRound(id, round string, phase string) StartGroup {
+	g := group957()
+	g.ID, g.Round, g.Phase = id, round, phase
+	if phase == RoundDone {
+		g.Reason = ""
+		g.Items[3] = ScopeItemOutcome{LocalID: "chore", State: protocol.DeskItemReleased, IssueID: "103"}
+	}
+	return g
+}
+
+// A stale callback for an older start binds to its own group only: after a
+// second start appended a newer group, the old callback's clicked-card
+// patch reports the old group's receipts, and the unchanged old group's
+// card is not rewritten — no duplicate active card, no cross-start facts.
+func TestRunStartActionOldCallbackAfterTwoStartsBindsOwnGroup(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	gA := groupWithRound("sg-A", "rndA", RoundFailed)
+	gB := groupWithRound("sg-B", "rndB", RoundRunning)
+	gB.Items[0].State = protocol.DeskItemCreated
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat957g", "om_root957", "ou_a"), h.cfg.Project, "chat957g")
+	c.Root = "om_root957"
+	c.DevRound = "rndB"
+	c.StartGroups = []StartGroup{gA, gB}
+	// Group A's card was already delivered and renders its current receipt:
+	// record the exact content digest so the unchanged receipt skips writes.
+	verA := cardVersion(h.scopeGroupCard("om_root957", gA, ""))
+	c.setScopeGroupCardFor("sg-A", scopeCardSlot{ID: "om_sgcard_a", Version: verA})
+	h.eng.mu.Unlock()
+
+	b := cardBind{App: h.cfg.AppID, Project: h.cfg.Project, Root: "om_root957",
+		Round: "rndA", Action: "start"}.signed("card-secret")
+	h.runStartAction(b, "ou_a", "chat957g", context.Background(), "om_clicked_old", "ev957old")
+
+	// The expired round fails before any engine write; the clicked card is
+	// patched with group A's own receipts, and no group card write happens.
+	patch := waitChan(t, fake.patches)
+	if !strings.Contains(patch.cardRaw, "开工部分完成") ||
+		!strings.Contains(patch.cardRaw, "实际已建 3 项、已放行 1 项") {
+		t.Fatalf("stale callback must report its own group's receipts: %s", patch.cardRaw)
+	}
+	fake.assertNoCard(t)
+	// No patch reached group B's card (it has none yet) and no second write
+	// of any kind followed.
+	select {
+	case p := <-fake.patches:
+		t.Fatalf("unexpected extra patch: %+v", p)
+	default:
+	}
+}
+
+// A completed group is authoritative for success as well as error: a
+// multi-item start whose per-item facts live only in the durable group
+// receipt (Turn.Item nil) is displayed as a success, never as
+// 「尚未创建 Issue」.
+func TestRunStartActionGroupSuccessIsAuthoritative(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	done := groupWithRound("sg-done", "rnd-done", RoundDone)
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat957h", "om_root957", "ou_a"), h.cfg.Project, "chat957h")
+	c.Root = "om_root957"
+	c.DevRound = "rnd-done"
+	c.StartGroups = []StartGroup{done}
+	h.eng.mu.Unlock()
+	h.eng.cfg.Intake.URL = "stub"
+	h.eng.cfg.Token = "intake-test-only"
+	h.eng.cfg.Registry = intakeapi.NewRegistry("intake-test-only")
+	h.eng.cfg.discussFn = func(ctx context.Context, q dialog.Request) (dialog.Response, error) {
+		return dialog.Response{Question: "已按授权范围开工"}, nil
+	}
+
+	b := cardBind{App: h.cfg.AppID, Project: h.cfg.Project, Root: "om_root957",
+		Round: "rnd-done", Action: "start"}.signed("card-secret")
+	h.runStartAction(b, "ou_a", "chat957h", context.Background(), "om_clicked_done", "ev957done")
+
+	// The group progress card goes out first, then the clicked card shows
+	// the group's actual success — with the actual created/released counts.
+	p := waitChan(t, fake.cards)
+	if p.uuid != replyUUID(fsScopeGroupSendKey("om_root957", "sg-done")) {
+		t.Fatalf("group card must go out under the stable key: %q", p.uuid)
+	}
+	patch := waitChan(t, fake.patches)
+	if !strings.Contains(patch.cardRaw, "开工完成") ||
+		!strings.Contains(patch.cardRaw, "实际已建 4 项、已放行 2 项") {
+		t.Fatalf("group success must be authoritative: %s", patch.cardRaw)
+	}
+	if strings.Contains(patch.cardRaw, "未创建 Issue") {
+		t.Fatalf("a done group must never read as nothing created: %s", patch.cardRaw)
+	}
+}
+
+// Patch-on-changed-receipt: a confirmed group card is patched in place only
+// when the durable receipt actually changed; an unchanged receipt (same-
+// group resume, callback retry) performs no write at all.
+func TestSendScopeGroupCardPatchesOnlyChangedReceipt(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat957i", "om_root957", "ou_a"), h.cfg.Project, "chat957i")
+	c.Root = "om_root957"
+	c.DevRound = "rnd957"
+	c.StartGroups = []StartGroup{group957()}
+	id := c.ID
+	h.eng.mu.Unlock()
+
+	h.sendScopeGroupCard(id, "om_root957", "sg-957", "ev957a")
+	sent := waitChan(t, fake.cards)
+	// Same receipt again (e.g. a replayed callback or a same-group NL
+	// resume): nothing is written.
+	h.sendScopeGroupCard(id, "om_root957", "sg-957", "ev957a")
+	fake.assertNoCard(t)
+	select {
+	case p := <-fake.patches:
+		t.Fatalf("unchanged receipt must not patch: %+v", p)
+	default:
+	}
+	// The receipt changes (an item releases): the same card is patched in
+	// place — never a second card.
+	h.eng.mu.Lock()
+	cur := h.eng.st.st.Convs[id]
+	g := cur.StartGroups[0]
+	g.Items[1].State = protocol.DeskItemReleased
+	cur.StartGroups[0] = g
+	h.eng.mu.Unlock()
+	h.sendScopeGroupCard(id, "om_root957", "sg-957", "ev957b")
+	patch := waitChan(t, fake.patches)
+	if patch.root != sent.msgID {
+		t.Fatalf("changed receipt must patch the same card: got %q want %q", patch.root, sent.msgID)
+	}
+	if !strings.Contains(patch.cardRaw, "已建 3，已放行 2") {
+		t.Fatalf("patch must render the changed receipt: %s", patch.cardRaw)
+	}
+}
+
+// A DM conversation (existing durable topic root) gets the same per-start
+// card under its own stable key: group and DM paths share one contract.
+func TestSendScopeGroupCardDMPath(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatP2P, "chat957dm", "om_rootdm", "ou_a"), h.cfg.Project, "chat957dm")
+	c.Root = "om_rootdm"
+	c.DevRound = "rnd957"
+	c.StartGroups = []StartGroup{group957()}
+	h.eng.mu.Unlock()
+	h.sendScopeGroupCard(c.ID, "om_rootdm", "sg-957", "ev957dm")
+	p := waitChan(t, fake.cards)
+	if p.uuid != replyUUID(fsScopeGroupSendKey("om_rootdm", "sg-957")) || p.root != "om_rootdm" {
+		t.Fatalf("DM path must use the same stable per-group key: %+v", p)
+	}
+}
+
+// An unresolved newest group (first send failed or unknown) is rebuilt by
+// the next ordinary message round under the same stable key — an ordinary
+// unrelated query never creates a duplicate active card, but it does carry
+// the pending rebuild.
+func TestNotifyNewScopeGroupCardRebuildsUnresolvedFirstSend(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat957j", "om_root957", "ou_a"), h.cfg.Project, "chat957j")
+	c.Root = "om_root957"
+	c.DevRound = "rnd957"
+	c.StartGroups = []StartGroup{group957()}
+	// Simulate a reserved-but-unconfirmed first send (crash or unknown).
+	c.setScopeGroupCardFor("sg-957", scopeCardSlot{ID: fsScopeGroupSentinel})
+	h.eng.mu.Unlock()
+
+	who := fsIdentity(fsChatGrp, "chat957j", "om_root957", "ou_a")
+	h.notifyNewScopeGroupCard("chat957j", "om_root957", who, "sg-957")
+	p := waitChan(t, fake.cards)
+	if p.uuid != replyUUID(fsScopeGroupSendKey("om_root957", "sg-957")) {
+		t.Fatalf("rebuild must ride the same stable key: %q", p.uuid)
+	}
+	// Once confirmed, an ordinary unrelated query on the same newest group
+	// writes nothing at all.
+	h.notifyNewScopeGroupCard("chat957j", "om_root957", who, "sg-957")
 	fake.assertNoCard(t)
 }

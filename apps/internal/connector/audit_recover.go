@@ -1,6 +1,9 @@
 package connector
 
-import "context"
+import (
+	"context"
+	"strings"
+)
 
 // recoverAuditAttempts re-checks every open outbound attempt against the
 // authoritative facts already on disk. A confirmed attempt gets its final
@@ -93,6 +96,26 @@ func (h *feishuHub) reconcileAuditAttempt(rec auditAttempt) (bool, string, strin
 			return true, auditSent, id, "重启核对：进展卡片消息号已持久化", ""
 		}
 		return false, "", "", "", "进展卡片消息号未确认"
+	case "scopegroup_send":
+		e.mu.Lock()
+		c := e.st.st.Convs[rec.ConvID]
+		id := ""
+		if c != nil {
+			// The attempt's stable RequestID is scopegroup-<root>/<group>;
+			// the group id after the last '/' names the exact card slot.
+			if i := strings.LastIndex(rec.RequestID, "/"); i >= 0 {
+				id = c.scopeGroupCardFor(rec.RequestID[i+1:]).ID
+			}
+		}
+		e.mu.Unlock()
+		if validFsID(id) && id != fsScopeGroupSentinel {
+			return true, auditSent, id, "重启核对：开工进度卡片消息号已持久化", ""
+		}
+		// The slot is still the reserved sentinel: the first send never
+		// confirmed. The open attempt stays pending-check; the next topic
+		// trigger rebuilds the send under the same stable uuid key, which
+		// the provider dedups to the already delivered card.
+		return false, "", "", "", "开工进度卡片消息号未确认，等待同键重建"
 	case "intake_send":
 		e.mu.Lock()
 		c := e.st.st.Convs[rec.ConvID]

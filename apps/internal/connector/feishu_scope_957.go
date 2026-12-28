@@ -29,6 +29,30 @@ func fsScopeGroupSendKey(root, group string) string {
 	return "scopegroup-" + root + "/" + group
 }
 
+// fsScopeGroupSentinel is reserved in the group's card slot before any
+// network step, exactly like the per-issue progress card: a restart or an
+// unknown outcome can never produce a second send slot. Unlike the per-issue
+// card, the first send itself is rebuilt by resending under the same stable
+// uuid key — the provider dedups a replayed uuid to the already delivered
+// message, so a lost or unknown first send recovers as the same card.
+const fsScopeGroupSentinel = "-"
+
+// scopeGroupCardFor reads the group's persisted card slot under eng.mu.
+func (c *conversation) scopeGroupCardFor(groupID string) scopeCardSlot {
+	if c.ScopeGroupCards == nil {
+		return scopeCardSlot{}
+	}
+	return c.ScopeGroupCards[groupID]
+}
+
+// setScopeGroupCardFor writes the group's card slot under eng.mu.
+func (c *conversation) setScopeGroupCardFor(groupID string, s scopeCardSlot) {
+	if c.ScopeGroupCards == nil {
+		c.ScopeGroupCards = map[string]scopeCardSlot{}
+	}
+	c.ScopeGroupCards[groupID] = s
+}
+
 // HasConfirmedCreates reports whether the group holds at least one item
 // whose create or reuse is a confirmed fact (an actual issue id, never
 // withdrawn). A partial group must never be reported as "nothing was
@@ -177,16 +201,50 @@ func (h *feishuHub) scopeGroupCard(root string, g StartGroup, retryRound string)
 	}
 }
 
-// lastGroup reads the conversation's newest durable start group under the
-// engine lock: the fact source for every partial-success display (#957).
-func (h *feishuHub) lastGroup(convID string) (StartGroup, bool) {
+// scopeGroupFor reads one durable start group by exact identity under the
+// engine lock (#957): every send and every clicked-card display binds to
+// the group named by its own round token — never to the conversation-wide
+// newest group — so a stale, rejected or legacy callback can only ever
+// report its own start's receipts.
+func (h *feishuHub) scopeGroupFor(convID, groupID string) (StartGroup, bool) {
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	return h.scopeGroupForLocked(convID, groupID)
+}
+
+// scopeGroupForLocked is scopeGroupFor for callers already holding eng.mu.
+func (h *feishuHub) scopeGroupForLocked(convID, groupID string) (StartGroup, bool) {
+	c := h.eng.st.st.Convs[convID]
+	if c == nil || groupID == "" {
+		return StartGroup{}, false
+	}
+	for _, g := range c.StartGroups {
+		if g.ID == groupID {
+			return g, true
+		}
+	}
+	return StartGroup{}, false
+}
+
+// scopeGroupForRound resolves the durable start group authorized by one
+// exact DevRound token under the engine lock: the clicked card's bind round
+// is the immutable per-round group identity (#957). A round without a group
+// (legacy single-item start, expired entry before any group existed) has
+// none, and only a journal-free, group-free failure may then claim that
+// nothing was created.
+func (h *feishuHub) scopeGroupForRound(convID, round string) (StartGroup, bool) {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
 	c := h.eng.st.st.Convs[convID]
-	if c == nil || len(c.StartGroups) == 0 {
+	if c == nil || round == "" {
 		return StartGroup{}, false
 	}
-	return c.StartGroups[len(c.StartGroups)-1], true
+	for _, g := range c.StartGroups {
+		if g.Round == round {
+			return g, true
+		}
+	}
+	return StartGroup{}, false
 }
 
 // feishuConvForJob resolves the conversation TalkByFeishu would route this
@@ -200,9 +258,11 @@ func (h *feishuHub) feishuConvForJob(chat, root, user string) *conversation {
 // notifyNewScopeGroupCard sends the per-start progress card when this round
 // produced a durable start group the conversation did not have before —
 // including the first natural-language authorized start, which has no
-// previous card to patch at all (#957). The stable group key keeps exactly
-// one card per group; an unchanged newest group sends nothing, so ordinary
-// follow-up messages never re-deliver an old start's card.
+// previous card to patch at all (#957). An unchanged newest group sends
+// nothing — an ordinary unrelated follow-up never re-delivers an old
+// start's card and never creates a duplicate active card — except when the
+// newest group's own first send never confirmed: that rebuild rides the
+// same stable uuid key (sendScopeGroupCard).
 func (h *feishuHub) notifyNewScopeGroupCard(chat, root, user, before string) {
 	c := h.feishuConvForJob(chat, root, user)
 	if c == nil {
@@ -210,44 +270,117 @@ func (h *feishuHub) notifyNewScopeGroupCard(chat, root, user, before string) {
 	}
 	h.eng.mu.Lock()
 	var gid string
+	unresolved := false
 	if len(c.StartGroups) > 0 {
-		gid = c.StartGroups[len(c.StartGroups)-1].ID
-	}
-	h.eng.mu.Unlock()
-	if gid == "" || gid == before {
-		return
-	}
-	h.sendScopeGroupCard(c.ID, root, "")
-}
-
-// sendScopeGroupCard delivers the stable per-start progress card for the
-// conversation's newest durable start group, if any, and records the send
-// through the existing audit attempt helpers. The stable key keeps one card
-// per group across restarts and replays; a failed send keeps its fact and
-// never blocks the caller's own display path. Called outside every lock.
-func (h *feishuHub) sendScopeGroupCard(convID, root, eventID string) {
-	h.eng.mu.Lock()
-	var g *StartGroup
-	var retry string
-	if c := h.eng.st.st.Convs[convID]; c != nil && len(c.StartGroups) > 0 {
 		last := c.StartGroups[len(c.StartGroups)-1]
-		g = &last
-		if !last.WithdrawnOnly() && c.DevRound != "" && c.DevRound == last.Round {
-			retry = c.DevRound
+		gid = last.ID
+		if slot := c.scopeGroupCardFor(gid); slot.ID == "" || slot.ID == fsScopeGroupSentinel {
+			unresolved = true
 		}
 	}
 	h.eng.mu.Unlock()
-	if g == nil || len(g.Items) == 0 {
+	if gid == "" || (gid == before && !unresolved) {
 		return
 	}
+	h.sendScopeGroupCard(c.ID, root, gid, "")
+}
+
+// sendScopeGroupCard delivers the exact named start group's progress card —
+// never the conversation-wide newest group — under its stable uuid key, and
+// records every write through the existing audit attempt helpers (#957).
+// The persisted per-group slot keeps exactly one provider card per group:
+// the first send reserves the slot before any network (a restart or an
+// unknown outcome can never reserve twice); a confirmed card is only ever
+// patched in place, and only when the durable receipt actually changed —
+// a same-group natural-language resume or a replayed callback whose receipt
+// is unchanged performs no write at all. A failed or unknown first send
+// keeps the reserved slot and rebuilds by resending under the same stable
+// key, which the provider dedups to the already delivered card; the open
+// audit attempt reconciles through the existing delivery recovery. A failed
+// send never blocks the caller's own display path. Called outside every
+// lock. groupID names the group exactly; an unknown or empty group sends
+// nothing.
+func (h *feishuHub) sendScopeGroupCard(convID, root, groupID, eventID string) {
+	h.eng.mu.Lock()
+	g, ok := h.scopeGroupForLocked(convID, groupID)
+	if !ok || len(g.Items) == 0 {
+		h.eng.mu.Unlock()
+		return
+	}
+	var retry string
+	cardID, shown := "", ""
+	if c := h.eng.st.st.Convs[convID]; c != nil {
+		if !g.WithdrawnOnly() && c.DevRound != "" && c.DevRound == g.Round {
+			retry = c.DevRound
+		}
+		slot := c.scopeGroupCardFor(g.ID)
+		cardID, shown = slot.ID, slot.Version
+		if cardID == "" {
+			// Reserve the slot before any network, like the per-issue
+			// progress card: from now on a restart, an unknown outcome or a
+			// crash can never produce a second first-send slot for this
+			// group; recovery resends under the same stable uuid key.
+			c.setScopeGroupCardFor(g.ID, scopeCardSlot{ID: fsScopeGroupSentinel})
+			if err := h.eng.st.save(); err != nil {
+				c.setScopeGroupCardFor(g.ID, scopeCardSlot{}) // nothing was sent; a later trigger may try again
+				h.eng.mu.Unlock()
+				h.logf("intake: feishu 开工进度卡片未持久化，首发取消: %s", errMessage(err, h.secrets))
+				return
+			}
+		}
+	}
+	h.eng.mu.Unlock()
+
+	card := h.scopeGroupCard(root, g, retry)
+	version := cardVersion(card)
 	key := fsScopeGroupSendKey(root, g.ID)
-	card := h.scopeGroupCard(root, *g, retry)
-	f := auditFact{Project: h.cfg.Project, Entry: auditEntryStartCard, RequestID: key,
-		Version: cardVersion(card), Outcome: auditSent, Effect: "scopegroup=" + g.ID}
-	att := h.beginAttempt(auditAttemptMeta{Kind: "card_send", ConvID: convID, Target: root, RequestID: key}, f)
 	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
 	defer cancel()
+	if validFsID(cardID) && cardID != fsScopeGroupSentinel {
+		// The card exists and is confirmed: patch it in place, and only when
+		// the receipt changed. A callback retry or an unrelated message round
+		// on an unchanged group performs no write at all (#957).
+		if version == shown {
+			return
+		}
+		f := auditFact{Project: h.cfg.Project, Entry: auditEntryScopeGroupPatch, RequestID: key,
+			MessageID: cardID, Version: version, Outcome: auditConfirmed, Effect: "scopegroup=" + g.ID}
+		att := h.beginAttempt(auditAttemptMeta{Kind: "scopegroup_patch", ConvID: convID, Target: cardID,
+			RequestID: key}, f)
+		err := h.cli.patchCard(ctx, cardID, card)
+		if err != nil {
+			f.Outcome = auditFailed
+			if fsOutcomeUnknown(err) {
+				f.Outcome = auditUnconfirmed
+			}
+			f.Reason = errMessage(err, h.secrets)
+			h.finishAttempt(att, f)
+			// shown keeps naming the last provably rendered content, so the
+			// next trigger still sees the difference and recovers the card
+			// in place — exactly like the per-issue progress patch.
+			h.logf("intake: feishu 开工进度卡片更新未确认: %s", errMessage(err, h.secrets))
+			return
+		}
+		h.finishAttempt(att, f)
+		h.eng.mu.Lock()
+		if c := h.eng.st.st.Convs[convID]; c != nil {
+			c.setScopeGroupCardFor(g.ID, scopeCardSlot{ID: cardID, Version: version})
+			_ = h.eng.st.save()
+		}
+		h.eng.mu.Unlock()
+		return
+	}
+	// First send (or its rebuild): the stable uuid key rides the provider's
+	// dedup, so even an unknown earlier attempt cannot turn this resend into
+	// a second card — the same key resolves to the same message.
+	f := auditFact{Project: h.cfg.Project, Entry: auditEntryScopeGroupSend, RequestID: key,
+		Version: version, Outcome: auditSent, Effect: "scopegroup=" + g.ID}
+	att := h.beginAttempt(auditAttemptMeta{Kind: "scopegroup_send", ConvID: convID, Target: root,
+		RequestID: key}, f)
 	id, err := h.cli.sendCard(ctx, root, key, card)
+	if err == nil && (!validFsID(id) || id == root) {
+		err = failf("feishu 开工进度卡片首发", "服务返回非法消息号")
+	}
 	f.MessageID = id
 	if err != nil {
 		f.Outcome = auditFailed
@@ -256,9 +389,23 @@ func (h *feishuHub) sendScopeGroupCard(convID, root, eventID string) {
 		}
 		f.Reason = errMessage(err, h.secrets)
 		h.finishAttempt(att, f)
+		// The reserved slot stays; the open attempt reconciles through the
+		// existing delivery recovery and the next trigger rebuilds under the
+		// same stable key. The caller's own display path is never blocked.
 		h.logf("intake: feishu 开工进度卡片发送失败：%s", errMessage(err, h.secrets))
 		return
 	}
 	h.finishAttempt(att, f)
+	h.eng.mu.Lock()
+	if c := h.eng.st.st.Convs[convID]; c != nil {
+		c.setScopeGroupCardFor(g.ID, scopeCardSlot{ID: id, Version: version})
+		if err := h.eng.st.save(); err != nil {
+			// The card exists with this id; in-memory state keeps patching it,
+			// and the persisted slot still forbids a second first-send slot
+			// after a restart (the reconciler reads it for confirmation).
+			h.logf("intake: feishu 开工进度卡片消息号未持久化: %s", errMessage(err, h.secrets))
+		}
+	}
+	h.eng.mu.Unlock()
 	h.recordCardFSRef(convID, h.cfg.Project, "", id, "start", false)
 }
