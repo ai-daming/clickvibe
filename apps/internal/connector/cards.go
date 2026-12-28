@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 	larkcallback "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 )
@@ -564,21 +566,53 @@ func (h *feishuHub) proposalCard(item protocol.Item, root string, mentions ...[]
 // summary line and one signed button bound to the exact round token. There
 // is no form — only the original proposer's click authorizes the create.
 func (h *feishuHub) startCard(root, round string) map[string]any {
+	return h.scopeStartCard(root, round, nil)
+}
+
+// scopeStartCard renders the「开始开发」card. When the round carries a
+// durable multi-item ActiveScope (#957), the card shows the exact current
+// proposal count, every item's local identity, title, duplicate-reuse
+// target and proposal-local dependencies, plus exactly one authorized
+// action: the same round-bound「开始开发」button, so the display, the
+// authorization and the execution all read one ProposalScope. A paused
+// scope renders its recoverable state without a button. A nil scope keeps
+// the legacy single-item lightweight card unchanged.
+func (h *feishuHub) scopeStartCard(root, round string, as *ActiveScope) map[string]any {
+	desc := "需求范围看起来已经清楚了。点击下方按钮，我会整理当前讨论并创建 Issue 开始开发；若继续补充需求，此按钮即失效。"
+	md := []string{desc}
+	template := "green"
+	if as != nil && len(as.Scope.Items) > 0 {
+		if as.Paused {
+			template = "grey"
+			md = []string{"本次范围已按你的要求暂缓，开工入口已失效；继续讨论或明确恢复后会有新的开工入口。"}
+		}
+		lines := []string{"**本次范围共 " + strconv.Itoa(len(as.Scope.Items)) + " 项工单：**"}
+		for _, p := range as.Scope.Items {
+			line := "- " + clipRunes(p.Title, 80)
+			if p.Decision == dialog.ProposalDecisionReuse {
+				line += "（沿用 #" + clipRunes(strings.TrimPrefix(p.Reuse, "#"), 40) + "）"
+			}
+			if len(p.DependsOn) > 0 {
+				line += "｜依赖：" + clipRunes(strings.Join(p.DependsOn, "、"), 120)
+			}
+			lines = append(lines, line)
+		}
+		md = append(md, strings.Join(lines, "\n"))
+	}
 	bind := cardBind{App: h.cfg.AppID, Project: h.cfg.Project, Root: root, Round: round, Action: "start"}.signed(h.cfg.AppSecret)
+	buttons := []any{}
+	if as == nil || !as.Paused {
+		buttons = append(buttons, cardButton("start_dev_btn", "开始开发", bind, false))
+	}
+	buttons = append(buttons, map[string]any{"tag": "markdown", "content": "若卡片未启用，请到 Web Console 该会话操作。"})
 	return map[string]any{
 		"schema": "2.0",
 		"config": map[string]any{"update_multi": true},
 		"header": map[string]any{
 			"title":    map[string]any{"tag": "plain_text", "content": "需求讨论已收敛"},
-			"template": "green",
+			"template": template,
 		},
-		"body": map[string]any{"elements": []any{
-			map[string]any{"tag": "markdown", "content": "需求范围看起来已经清楚了。点击下方按钮，我会整理当前讨论并创建 Issue 开始开发；若继续补充需求，此按钮即失效。"},
-			// Our card contract: the signed button sits directly in
-			// body.elements (action_group is unsupported in schema 2.0).
-			cardButton("start_dev_btn", "开始开发", bind, false),
-			map[string]any{"tag": "markdown", "content": "若卡片未启用，请到 Web Console 该会话操作。"},
-		}},
+		"body": map[string]any{"elements": append([]any{map[string]any{"tag": "markdown", "content": strings.Join(md, "\n\n")}}, buttons...)},
 	}
 }
 
@@ -1154,6 +1188,13 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 	long, cancel := context.WithTimeout(context.Background(), h.eng.cfg.timeout()+2*time.Minute)
 	defer cancel()
 	turn, err := h.eng.StartDevelopment(long, owner, id, b.Round, msgID)
+	// #957: the stable per-start progress card for the durable group this
+	// start produced (if any) goes out regardless of the round's outcome:
+	// a partial or interrupted group reports its actual created/released
+	// counts, reason and recovery entry before the clicked card is patched.
+	// The stable group key keeps exactly one card per group across restarts
+	// and replayed callbacks; a failed send never blocks the display path.
+	h.sendScopeGroupCard(id, b.Root, eventID)
 	if err != nil {
 		report(auditFailed, errMessage(err, h.secrets), "start development failed")
 		if turn.Item != nil {
