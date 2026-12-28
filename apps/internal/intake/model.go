@@ -576,17 +576,21 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 			return "", &modelFailure{rerr, "session lifecycle"}
 		}
 		argv = ra
-		// Pre-spawn verification, still before any launch: a session whose
-		// recorded state file is proven gone fails now (rebuildable, input
-		// preserved), and a model change is decided before the old session
-		// is used — never resumed across.
-		if lf := m.session.checkState(); lf != nil {
-			return "", &modelFailure{lf, "session lifecycle " + lf.Phase}
-		}
-		if m.session.ModelMismatch(model) {
+		// Pre-spawn verification, still before any launch: a configured
+		// model change is decided before the old session is used (never
+		// resumed across), and a session whose recorded state file is proven
+		// gone or unverifiable fails now with identity and input preserved.
+		if mismatch, merr := m.session.ModelMismatch(model); merr != nil {
+			lf := &lifecycleFailure{Phase: "start", Kind: lifecycleResumeFailed,
+				cause: boundedOneLine(redact("会话模型变更重建不可用："+merr.Error(), m.secrets))}
+			return "", &modelFailure{lf, "session lifecycle model rebuild"}
+		} else if mismatch {
 			lf := &lifecycleFailure{Phase: "start", Kind: lifecycleModelChanged,
 				cause: "配置模型与会话模型不一致，需从对话历史重建会话"}
 			return "", &modelFailure{lf, "session lifecycle model changed"}
+		}
+		if lf := m.session.checkState(); lf != nil {
+			return "", &modelFailure{lf, "session lifecycle " + lf.Phase}
 		}
 	}
 
@@ -835,6 +839,35 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 					lf := &lifecycleFailure{Phase: "record", Kind: lifecycleResumeFailed,
 						cause: boundedOneLine(redact(eerr.Error(), m.secrets))}
 					retErr = &modelFailure{lf, "session lifecycle record"}
+				} else if eerr == nil && retErr == nil {
+					// Record the effective model after a successful round
+					// (native evidence when present, else the configured
+					// argv model). Persistence failures surface as a bounded
+					// record-phase diagnostic and never silently advance.
+					effectiveModel := model
+					if call != nil {
+						call.mu.Lock()
+						if rec := call.env.Record.Call; rec != nil && rec.Model != "" {
+							effectiveModel = rec.Model
+						}
+						call.mu.Unlock()
+					}
+					changed, merr := m.session.NoteModel(effectiveModel)
+					if merr != nil {
+						lf := &lifecycleFailure{Phase: "record", Kind: lifecycleResumeFailed,
+							cause: boundedOneLine(redact(merr.Error(), m.secrets))}
+						retErr = &modelFailure{lf, "session lifecycle record"}
+					} else if changed {
+						// A different effective model was observed only after
+						// this round: the result stands, and the next safe
+						// round rebuilds from archived history instead of
+						// resuming the old-model session state.
+						if perr := m.session.NotePendingRebuild("会话模型发生变更，需从对话历史重建"); perr != nil {
+							lf := &lifecycleFailure{Phase: "record", Kind: lifecycleResumeFailed,
+								cause: boundedOneLine(redact(perr.Error(), m.secrets))}
+							retErr = &modelFailure{lf, "session lifecycle record"}
+						}
+					}
 				}
 			}
 			if runErr != nil && outcome != "timeout" && !launchFailed {

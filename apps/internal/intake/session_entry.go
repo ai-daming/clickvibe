@@ -140,19 +140,54 @@ func (m *modelRunner) beginDiscussionSession(ctx context.Context, q dialog.Reque
 	// prompt-transport bootstrap, and its seen boundary only advances after
 	// a round whose required context was fully recovered.
 	id := c.SessionID()
-	if id != "" && c.Rebuilt() == "" && c.Seen() > 0 && stateFileForCLI(cli, c.StateDir(), id) != "" {
-		plan = dialog.RoundSessionPlan{
-			Transport: dialog.HistoryTransportNative,
-			Identity:  &dialog.SessionIdentity{CLI: cli, SessionID: id, CwdKey: c.Cwd()},
-		}
-	} else if id != "" && c.Rebuilt() == "" && c.Seen() > 0 {
-		// A recorded id whose native state file is gone is a missing-state
-		// rebuild (checkpoint contract): drop the identity before spawn and
-		// bootstrap from the archived history instead of resuming a guess.
-		c.rebuild("Native session state file lost")
-		if err := c.saveMetaLocked(); err != nil {
+	seen := c.Seen()
+	pending := c.PendingRebuild()
+	if id != "" && (seen > 0 || pending != "") {
+		// Proven-state inspection only: an inconclusive walk (unreadable
+		// state root) proves nothing about the identity or input. Stop
+		// before spawn with the recorded identity, cursor and input intact;
+		// the next round inspects again instead of guessing a rebuild or
+		// resuming an unverified state.
+		file, proven := provenStateFile(cli, c.StateDir(), id)
+		if !proven {
 			release()
-			return ctx, promptPlan, noop, err
+			return ctx, promptPlan, noop, &lifecycleFailure{
+				Phase: "resume",
+				Kind:  lifecycleResumeFailed,
+				cause: "会话状态无法确认（" + cli + "），未启动模型；本轮输入已保留",
+			}
+		}
+		switch {
+		case file != "" && pending == "":
+			// A committed session with intact state resumes explicitly. A
+			// previously rebuilt generation becomes resumable only after its
+			// successful full-history bootstrap advanced the seen cursor.
+			if seen > 0 {
+				plan = dialog.RoundSessionPlan{
+					Transport: dialog.HistoryTransportNative,
+					Identity:  &dialog.SessionIdentity{CLI: cli, SessionID: id, CwdKey: c.Cwd()},
+				}
+			}
+		default:
+			// Confirmed missing state (proven absence) or a proven-corruption
+			// pending rebuild recorded by a prior round: provision the fresh
+			// generation's private config first and publish its identity and
+			// zero cursor in the same single metadata write, then bootstrap
+			// from the complete archived history. A provisioning or publish
+			// failure fails the round closed with the old identity, cursor
+			// and user input intact; there is no second publish here.
+			reason := pending
+			if reason == "" {
+				reason = "Native session state file lost"
+			}
+			if err := c.rebuild(reason); err != nil {
+				release()
+				return ctx, promptPlan, noop, &lifecycleFailure{
+					Phase: "resume",
+					Kind:  lifecycleResumeFailed,
+					cause: boundedOneLine(redact(err.Error(), m.secrets)),
+				}
+			}
 		}
 	}
 	if err := plan.Valid(); err != nil {
