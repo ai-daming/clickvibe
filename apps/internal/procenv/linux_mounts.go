@@ -261,8 +261,13 @@ func linuxPathContains(parent, child string) bool {
 // linuxSystemRuntime reports whether p lies in the closed system runtime
 // set shared with the sandbox layer (/usr, /bin, /sbin, /lib*). Those paths
 // are already read-only in every managed sandbox, so no extra mount is
-// emitted for them.
+// emitted for them. /usr/local is explicitly outside the distribution
+// runtime: fsbox masks it as a host-installed tree, so an authorized tool
+// there needs its own narrow grant like any other tool directory.
 func linuxSystemRuntime(p string) bool {
+	if p == "/usr/local" || linuxPathContains("/usr/local", p) {
+		return false
+	}
 	for _, root := range []string{"/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64"} {
 		if p == root || linuxPathContains(root, p) {
 			return true

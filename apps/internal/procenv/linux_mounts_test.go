@@ -45,6 +45,17 @@ func hasMountBox(mounts []SandboxMount, box string) bool {
 	return false
 }
 
+func TestLinuxSystemRuntimeDoesNotClaimLocalTree(t *testing.T) {
+	if !linuxSystemRuntime("/usr/bin/git") || !linuxSystemRuntime("/lib64/ld-linux-x86-64.so.2") {
+		t.Fatal("distribution runtime paths must stay system runtime")
+	}
+	for _, p := range []string{"/usr/local", "/usr/local/bin", "/usr/local/bin/tool"} {
+		if linuxSystemRuntime(p) {
+			t.Fatalf("%s must need an explicit narrow grant, not ambient system runtime", p)
+		}
+	}
+}
+
 func TestLinuxExactMountsPreservesExactTargetAndSpelling(t *testing.T) {
 	base := t.TempDir()
 	realFile := filepath.Join(base, "cert.pem")
