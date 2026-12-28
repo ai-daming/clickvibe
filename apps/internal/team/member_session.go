@@ -1,6 +1,7 @@
 package team
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -34,7 +35,7 @@ type memberSession struct {
 }
 
 func (s *toolSession) prepareMemberSession(argv []string, cwd string) (*memberSession, error) {
-	if s.me.role != "worker" || s.idleBoard || s.reviewReply {
+	if (s.me.role != "worker" && s.me.role != "lead") || s.idleBoard || s.reviewReply {
 		return nil, nil
 	}
 	t, m := s.team, s.me
@@ -52,7 +53,7 @@ func (s *toolSession) prepareMemberSession(argv []string, cwd string) (*memberSe
 	changed := m.stopped || m.nativeEpoch != s.nativeEpoch
 	t.mu.Unlock()
 	if changed {
-		return nil, errors.New("worker session changed during launch preparation")
+		return nil, fmt.Errorf("%s session changed during launch preparation", m.role)
 	}
 	if cli == "" {
 		return nil, nil
@@ -140,7 +141,7 @@ func (s *toolSession) prepareMemberSession(argv []string, cwd string) (*memberSe
 	// A reset or withdrawal may have landed while the directory was being
 	// assembled. Leave its files available for evidence and refuse that launch.
 	if m.nativeSession != current || m.stopped || m.nativeEpoch != s.nativeEpoch {
-		return nil, errors.New("worker session changed during launch preparation")
+		return nil, fmt.Errorf("%s session changed during launch preparation", m.role)
 	}
 	m.nativeSession = g
 	return g, nil
@@ -148,8 +149,12 @@ func (s *toolSession) prepareMemberSession(argv []string, cwd string) (*memberSe
 
 func (s *toolSession) memberSessionNote(g *memberSession, cause string) {
 	if s.team.sink != nil {
+		label := "Worker"
+		if s.me.role == "lead" {
+			label = "Lead"
+		}
 		s.team.logBestEffort(s.logContext(), s.me.id, s.me.role, "note", "",
-			fmt.Sprintf("Worker native session g%d (%s): %s", g.number, g.cli,
+			fmt.Sprintf("%s native session g%d (%s): %s", label, g.number, g.cli,
 				s.team.modelCallCause(errors.New(cause))))
 	}
 }
@@ -244,4 +249,22 @@ func (m *member) invalidateNativeSession() {
 	m.nativeSession = nil
 	m.nativeHandoff.clear()
 	m.nativeHandoff = nil
+}
+
+// invalidateLeadNativeSession forces the Lead onto a fresh native session
+// generation with a full bootstrap at major phase boundaries (such as a
+// returned delivery review), so stale working memory cannot pollute the new
+// delivery round.
+func (t *team) invalidateLeadNativeSession(ctx context.Context, reason string) {
+	t.mu.Lock()
+	lead := t.members["lead"]
+	rotated := false
+	if lead != nil && (lead.nativeSession != nil || lead.nativeHandoff != nil) {
+		lead.invalidateNativeSession()
+		rotated = true
+	}
+	t.mu.Unlock()
+	if rotated && t.sink != nil {
+		_ = t.logf(ctx, "lead", "lead", "context_rotation", "", reason)
+	}
 }

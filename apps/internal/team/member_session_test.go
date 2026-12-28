@@ -142,7 +142,7 @@ func TestMemberSessionPiAndIsolation(t *testing.T) {
 		role        string
 		idle, reply bool
 	}{
-		{role: "lead"}, {role: "reviewer"}, {role: "reviewer", reply: true}, {role: "worker", idle: true},
+		{role: "lead", idle: true}, {role: "lead", reply: true}, {role: "reviewer"}, {role: "reviewer", reply: true}, {role: "worker", idle: true},
 	} {
 		visitor := &member{id: m.id, role: sc.role, nativeSession: m.nativeSession}
 		s := &toolSession{team: tm, me: visitor, ctx: t.Context(), idleBoard: sc.idle, reviewReply: sc.reply}
