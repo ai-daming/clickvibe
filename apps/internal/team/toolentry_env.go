@@ -17,32 +17,12 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
-// toolEnvVersionVar names the Runner configuration variable that selects
-// the explicit version of a family.
-func toolEnvVersionVar(tool toolenv.Tool) string {
-	if tool == toolenv.Go {
-		return ToolEnvGoVersion
-	}
-	return ToolEnvNodeVersion
-}
-
 // toolEnvDefaultVersion is the built-in default release for a family.
 func toolEnvDefaultVersion(tool toolenv.Tool) string {
 	if tool == toolenv.Go {
 		return defaultGoVersion
 	}
 	return defaultNodeVersion
-}
-
-// toolEnvTargetVersion resolves the requested version and whether it came
-// from an explicit operator setting. Without one the built-in default is
-// requested, so an empty PATH under the default configuration can still be
-// prepared.
-func toolEnvTargetVersion(tool toolenv.Tool) (version string, explicit bool) {
-	if raw := strings.TrimSpace(os.Getenv(toolEnvVersionVar(tool))); raw != "" {
-		return toolEnvNormalized(tool, raw), true
-	}
-	return toolEnvDefaultVersion(tool), false
 }
 
 // toolchainPrivateEnv is the environment for a provisioned run: a private
@@ -84,8 +64,11 @@ func toolchainPrivateEnv(tool toolenv.Tool, tmp string) (string, []string) {
 
 // toolchainEnvWritable computes the writable set for a composed toolchain
 // environment, adding the caller's task tmp when env does not already name
-// a TMPDIR (as in direct unit calls).
-func toolchainEnvWritable(env, additions []string, tmp string) []string {
+// a TMPDIR (as in direct unit calls). extraWritable names additional
+// task-writable directories already decided for this run (the evidence
+// stage dir); it is appended verbatim because writableDirs only derives
+// directories from recognized environment keys.
+func toolchainEnvWritable(env, additions []string, tmp string, extraWritable []string) []string {
 	combined := append(append([]string{}, env...), additions...)
 	hasTmp := false
 	for _, kv := range combined {
@@ -97,7 +80,8 @@ func toolchainEnvWritable(env, additions []string, tmp string) []string {
 	if !hasTmp && tmp != "" {
 		combined = append(combined, "TMPDIR="+tmp)
 	}
-	return writableDirs(combined)
+	out := writableDirs(combined)
+	return append(out, extraWritable...)
 }
 
 // toolEnvPath reports the PATH the additions prepend to: an explicit PATH
@@ -141,7 +125,7 @@ func toolEnvPrivateHome(tmp string) string {
 	return home
 }
 
-// toolEnvNormalized normalizes a configured or probed version for
+// toolEnvNormalized normalizes a probed version for
 // comparison: leading "go"/"v" markers are stripped, so "1.27.5",
 // "go1.27.5" and "v22.14.0"/"22.14.0" compare by their version cores.
 func toolEnvNormalized(tool toolenv.Tool, version string) string {

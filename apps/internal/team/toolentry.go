@@ -9,27 +9,26 @@ package team
 // ("./node", "/usr/bin/node") are left alone: prepending PATH cannot
 // replace an explicit executable path.
 //
-// Resolution per named family:
-//  1. A binary already on the host PATH wins when it is compatible. With
-//     an explicit process-level version (CV_TOOLCHAIN_GO_VERSION /
-//     CV_TOOLCHAIN_NODE_VERSION) compatibility is an exact version match.
-//     Under the default configuration a stable host release with the same
-//     major version and not lower than the default (Go 1.27.4, Node.js
-//     26.13.0) is reused; a next major version or a pre-release is not
-//     assumed compatible.
+// Resolution for the named family:
+//  1. A binary already on the host PATH wins when it is compatible: a
+//     stable host release with the same major version and not lower than
+//     the default (Go 1.27.4, Node.js 26.13.0) is reused; a next major
+//     version or a pre-release is not assumed compatible.
 //  2. Otherwise the managed toolchain is provisioned through
 //     provision.Acquire against the shared managed tool cache, which
 //     requires the cache's ownership, overlap and shared-lease checks to
-//     pass first. A failed cache check never starts a download. The
-//     explicit version variables are an operator decision in the Runner
-//     process; they are never read from repository content or job input.
+//     pass first. A failed cache check never starts a download.
 //
-// A provisioned release contributes: the release bin/ prepended to PATH,
-// a task-private HOME, config/cache/state/temp directories and tool config
-// files under the member tmp (ambient XDG/GOENV/NPM_CONFIG_USERCONFIG
-// overrides cannot send configuration outside it), and GOTOOLCHAIN=local
-// for Go so a build can never silently download a toolchain past the
-// selected one. Existing dependency caches and the worktree install remain
+// The selected entry is what actually launches: the resolved absolute
+// binary path (host or release) replaces argv[0], so PATH differences
+// between the Runner process and the sandbox, relative PATH entries, or a
+// Windows go.exe name can never make the probe see one binary while the
+// task executes another. A provisioned release contributes: the release
+// bin/ prepended to PATH, a task-private HOME, config/cache/state/temp
+// directories and tool config files under the member tmp (ambient
+// XDG/GOENV/NPM_CONFIG_USERCONFIG overrides cannot send configuration
+// outside it), and GOTOOLCHAIN=local for Go so a build can never silently
+// download a toolchain past the selected one. Existing dependency caches and the worktree install remain
 // the caller's (memberEnv) variables. The release directory stays outside
 // the sandbox's writable set: before any bind, the real Acquire release
 // Dir is compared with the fully normalized writable set that
@@ -54,19 +53,9 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
 
-// Runner-process environment variables holding explicitly configured
-// toolchain versions. They are read from the Runner's own environment (an
-// operator decision), never derived from repository content or job input.
-// They were introduced for this explicit selection path; no earlier Runner
-// configuration selected toolchain versions.
-const (
-	ToolEnvGoVersion   = "CV_TOOLCHAIN_GO_VERSION"
-	ToolEnvNodeVersion = "CV_TOOLCHAIN_NODE_VERSION"
-)
-
-// Default release versions used when the host has no compatible binary
-// and no explicit process-level version is configured. These match the
-// versions approved for the current Runner environment manifest.
+// Default release versions used when the host has no compatible binary.
+// These match the versions approved for the current Runner environment
+// manifest (apps/go.mod and .node-version).
 const (
 	defaultGoVersion   = "1.27.4"
 	defaultNodeVersion = "26.13.0"
@@ -141,16 +130,21 @@ func overrideEnv(env, overrides []string) []string {
 	return out
 }
 
-// toolchainEnv resolves the explicit Go/Node execution entry for one task
-// command. env is the environment additions already composed for this run;
-// the returned additions are appended after it. wt is the checkout the
-// command will run in, so the writable-coverage guard sees the same
-// normalized directories the sandbox will bind. The returned close
+// toolchainEnv resolves the Go/Node execution entry for one task command.
+// env is the environment additions already composed for this run; the
+// returned additions are appended after it. wt is the checkout the command
+// will run in, and extraWritable names additional task-writable directories
+// already decided for this run (the evidence stage dir), so the
+// writable-coverage guard sees the same complete normalized set the
+// sandbox will bind. The returned argv is the launch argv: when a managed
+// family matched, argv[0] is replaced by the resolved absolute binary
+// (host or release), so the probed entry and the executed entry are the
+// same file; the caller's report argv stays the original. The close
 // function releases every installation acquired here (their shared
 // tool-cache leases) and is always non-nil. An error means the command
 // cannot run with a usable, unambiguous toolchain: nothing is started and
 // nothing was downloaded for a refused family/cache.
-func (t *team) toolchainEnv(ctx context.Context, argv []string, wt, tmp string, env []string) ([]string, func(), error) {
+func (t *team) toolchainEnv(ctx context.Context, argv []string, wt, tmp string, env, extraWritable []string) ([]string, []string, func(), error) {
 	var additions []string
 	var closes []func() error
 	closeAll := func() {
@@ -160,41 +154,51 @@ func (t *team) toolchainEnv(ctx context.Context, argv []string, wt, tmp string, 
 	}
 	families := toolchainFamilies(argv)
 	if len(families) == 0 {
-		return nil, func() {}, nil
+		return nil, nil, func() {}, nil
 	}
+	// Only argv[0] names a family, so at most one entry exists.
+	entry := ""
 	var releases []string
 	for _, tool := range families {
-		add, release, closeFn, err := t.resolveToolchain(ctx, argv, wt, tool, tmp, env)
+		bin, add, release, closeFn, err := t.resolveToolchain(ctx, argv, wt, tool, tmp, env, extraWritable)
 		if err != nil {
 			if closeFn != nil {
 				_ = closeFn()
 			}
 			closeAll()
-			return nil, func() {}, err
+			return nil, nil, func() {}, err
 		}
 		if closeFn != nil {
 			closes = append(closes, closeFn)
 		}
 		additions = append(additions, add...)
+		entry = bin
 		if release != "" {
 			releases = append(releases, release)
 		}
 	}
 	// Final guard against the real Acquire Dir and the complete normalized
-	// writable set that sandboxPaths derives (including wt). Any refusal
-	// closes every installation acquired for this command.
+	// writable set that sandboxPaths derives (including wt and the stage
+	// dir). Any refusal closes every installation acquired for this command.
 	for _, release := range releases {
 		real, err := normalizeSandboxDir(release)
 		if err != nil {
 			closeAll()
-			return nil, func() {}, fmt.Errorf("managed release %s: %w", release, err)
+			return nil, nil, func() {}, fmt.Errorf("managed release %s: %w", release, err)
 		}
-		if err := checkReleaseWritable(argv, wt, toolchainEnvWritable(env, additions, tmp), real); err != nil {
+		if err := checkReleaseWritable(argv, wt, toolchainEnvWritable(env, additions, tmp, extraWritable), real); err != nil {
 			closeAll()
-			return nil, func() {}, err
+			return nil, nil, func() {}, err
 		}
 	}
-	return additions, closeAll, nil
+	// The selected entry is the launched entry: pin argv[0] to the resolved
+	// absolute binary so the sandbox's PATH or working directory can never
+	// resolve the command to a different file than the one probed here.
+	launch := append([]string{}, argv...)
+	if entry != "" {
+		launch[0] = entry
+	}
+	return launch, additions, closeAll, nil
 }
 
 // toolCacheIssueText returns the bounded, already-redacted reason the
@@ -205,53 +209,49 @@ func (t *team) toolCacheIssueText() string {
 	return t.toolCacheIssue
 }
 
-// resolveToolchain resolves one family to environment additions. Host wins
-// when it is present and compatible; the managed release is provisioned
-// when the host is absent or clearly incompatible.
-func (t *team) resolveToolchain(ctx context.Context, argv []string, wt string, tool toolenv.Tool, tmp string, env []string) ([]string, string, func() error, error) {
+// resolveToolchain resolves one family to its absolute entry binary and
+// environment additions. Host wins when it is present and compatible; the
+// managed release is provisioned when the host is absent or clearly
+// incompatible. The returned entry is always the exact file that must
+// launch: the probed host binary or the release binary.
+func (t *team) resolveToolchain(ctx context.Context, argv []string, wt string, tool toolenv.Tool, tmp string, env, extraWritable []string) (string, []string, string, func() error, error) {
 	bin := toolchainBinary(tool)
-	target, explicit := toolEnvTargetVersion(tool)
-	if explicit {
-		if raw := strings.TrimSpace(os.Getenv(toolEnvVersionVar(tool))); !(toolenv.Spec{Tool: tool, Version: target}).Valid() {
-			return nil, "", nil, fmt.Errorf("%s: configured version %q is not a usable release version", tool, raw)
-		}
-	}
+	target := toolEnvDefaultVersion(tool)
 	spec := toolenv.Spec{Tool: tool, Version: target}
 	if !spec.Valid() {
-		return nil, "", nil, fmt.Errorf("%s: release version %q is not usable", tool, target)
+		return "", nil, "", nil, fmt.Errorf("%s: release version %q is not usable", tool, target)
 	}
 	if host, hostErr := exec.LookPath(bin); hostErr == nil {
-		hostVersion := toolchainProbeVersion(ctx, host, bin, tool)
-		compatible := false
-		if explicit {
-			compatible = hostVersion != "" && hostVersion == target
-		} else {
-			compatible = toolEnvDefaultCompatible(hostVersion, target)
+		// Pin the probe to an absolute path: a relative PATH entry resolves
+		// against the Runner's own working directory, which the sandboxed
+		// launch does not share.
+		if abs, absErr := filepath.Abs(host); absErr == nil {
+			host = abs
 		}
-		if compatible {
-			// The approved host version stays the host default: PATH is
-			// untouched. Go still may not download a different toolchain
-			// past the selected one.
+		hostVersion := toolchainProbeVersion(ctx, host, bin, tool)
+		if toolEnvDefaultCompatible(hostVersion, target) {
+			// The probed host binary is the entry. Go still may not download
+			// a different toolchain past the selected one.
 			if tool == toolenv.Go {
-				return []string{"GOTOOLCHAIN=local"}, "", nil, nil
+				return host, []string{"GOTOOLCHAIN=local"}, "", nil, nil
 			}
-			return nil, "", nil, nil
+			return host, nil, "", nil, nil
 		}
 	}
 	// No usable host binary (or a clearly incompatible one): provision.
 	if t.cachePath == "" {
-		return nil, "", nil, fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, bin)
+		return "", nil, "", nil, fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, bin)
 	}
 	root := t.resolveSharedToolCache()
 	if root == "" {
 		if reason := t.toolCacheIssueText(); reason != "" {
-			return nil, "", nil, fmt.Errorf("%s: managed tool cache unavailable: %s", tool, reason)
+			return "", nil, "", nil, fmt.Errorf("%s: managed tool cache unavailable: %s", tool, reason)
 		}
-		return nil, "", nil, fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, bin)
+		return "", nil, "", nil, fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, bin)
 	}
 	layout := gocache.ToolsLayout(t.cachePath)
 	if layout.Path != root {
-		return nil, "", nil, fmt.Errorf("%s: managed tool cache %s does not match the validated layout", tool, root)
+		return "", nil, "", nil, fmt.Errorf("%s: managed tool cache %s does not match the validated layout", tool, root)
 	}
 	// Check the planned release path before Acquire so an accidentally
 	// writable release/ancestor refuses before any download starts. The
@@ -259,19 +259,19 @@ func (t *team) resolveToolchain(ctx context.Context, argv []string, wt string, t
 	planned := toolenv.HostDir(root, spec)
 	plannedReal, err := canonicalPlannedDir(planned)
 	if err != nil {
-		return nil, "", nil, fmt.Errorf("%s %s: inspect managed release path: %w", tool, spec.Version, err)
+		return "", nil, "", nil, fmt.Errorf("%s %s: inspect managed release path: %w", tool, spec.Version, err)
 	}
-	if err := checkReleaseWritable(argv, wt, toolchainEnvWritable(env, nil, tmp), plannedReal); err != nil {
-		return nil, "", nil, err
+	if err := checkReleaseWritable(argv, wt, toolchainEnvWritable(env, nil, tmp, extraWritable), plannedReal); err != nil {
+		return "", nil, "", nil, err
 	}
 	inst, err := provisionAcquire(ctx, layout, spec)
 	if err != nil {
-		return nil, "", nil, fmt.Errorf("%s %s: %w", tool, spec.Version, err)
+		return "", nil, "", nil, fmt.Errorf("%s %s: %w", tool, spec.Version, err)
 	}
 	dir := inst.Dir
-	fail := func(err error) ([]string, string, func() error, error) {
+	fail := func(err error) (string, []string, string, func() error, error) {
 		_ = inst.Close()
-		return nil, "", nil, err
+		return "", nil, "", nil, err
 	}
 	if err := toolenv.Validate(dir, spec, runtime.GOOS, runtime.GOARCH); err != nil {
 		return fail(fmt.Errorf("%s %s: %w", tool, spec.Version, err))
@@ -289,10 +289,10 @@ func (t *team) resolveToolchain(ctx context.Context, argv []string, wt string, t
 	if err != nil {
 		return fail(fmt.Errorf("managed release %s: %w", dir, err))
 	}
-	if err := checkReleaseWritable(argv, wt, toolchainEnvWritable(env, add, tmp), realDir); err != nil {
+	if err := checkReleaseWritable(argv, wt, toolchainEnvWritable(env, add, tmp, extraWritable), realDir); err != nil {
 		return fail(err)
 	}
-	return add, dir, inst.Close, nil
+	return binPath, add, dir, inst.Close, nil
 }
 
 // checkReleaseWritable compares a canonical release directory with the
