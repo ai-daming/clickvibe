@@ -216,7 +216,16 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	defer release()
 	native := plan.Transport == dialog.HistoryTransportNative
 	bootstrap := bootstrapRound(plan, m.session)
-	recovered := recoverConversation(ctx, desk, open, q, res.Hist, native, bootstrap, m.sessionSeen(), currentID)
+	var recovered recoveredContext
+	if sharedSessionRound(q) && m.session != nil {
+		// Shared group-topic session (#999): the caller's private archive
+		// never feeds the shared memory. Bootstrap rides the Connector-
+		// rendered disclosable transcript; a resumed session skips the
+		// per-member catch-up read entirely.
+		recovered = sharedSessionRecovery(q, bootstrap)
+	} else {
+		recovered = recoverConversation(ctx, desk, open, q, res.Hist, native, bootstrap, m.sessionSeen(), currentID)
+	}
 	// Bootstrap completeness (#998): a round that starts or rebuilds a
 	// native session must not spawn the CLI with an incomplete archive
 	// bootstrap, and a resumed session must not advance past a catch-up it

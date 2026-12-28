@@ -19,10 +19,16 @@ import (
 //
 // Identity rule: the conversation's existing trusted protocol.IntakeScope
 // (already carried on Request.IntakeScope) is the single key for native
-// session reuse, durable CLI state and archived session evidence. No new
-// wire field is introduced, and session ownership is never guessed with
-// `--continue` / `--last` style flags: a session id is used only when it was
-// recorded from the conversation's own archived call evidence.
+// session reuse, durable CLI state and archived session evidence. The one
+// #999 exception is the shared Feishu group-topic boundary: a round may
+// carry Request.SessionKey (Connector-derived from the persisted,
+// bot-attributed topic) to ride one topic-level session across members,
+// bootstrapped only from Request.SharedMemory — the disclosable shared
+// transcript; archive reads always stay bound to the caller's own scope.
+// No other wire field is introduced, and session ownership is never
+// guessed with `--continue` / `--last` style flags: a session id is used
+// only when it was recorded from the conversation's own archived call
+// evidence.
 //
 // Authorization rule: a native session carries conversation and verification
 // memory only. Nothing inside the session — history, assistant replies, tool

@@ -646,6 +646,14 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 	// membership alone is injected: a participant's round carries only their
 	// own associations.
 	q.Issues = c.issueIDs()
+	// Shared group-topic session boundary (#999): every member's round in a
+	// bound Feishu group topic rides the topic's one shared native session,
+	// bootstrapped only from the disclosable shared transcript below. P2p
+	// and Web rounds keep their own per-conversation session scope.
+	if key := feishuSessionKeyLocked(c); key != "" {
+		q.SessionKey = key
+		q.SharedMemory = e.feishuSharedMemoryLocked(c.Bot, c.Project, c.Chat, c.Root)
+	}
 	if e.archiveEnabledFor(c) {
 		e.ensureArchiveBindingLocked(c)
 		scope := c.archiveScope()
