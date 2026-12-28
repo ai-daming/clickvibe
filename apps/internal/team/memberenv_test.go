@@ -212,11 +212,24 @@ func TestMemberEnvSharedToolCacheAndAmbientHostCache(t *testing.T) {
 		}
 	}
 	w := writableDirs(env1)
+	// The Maven local repository never shares: the install phase writes
+	// project-built JAR/POM artifacts into it next to the downloads, so
+	// each member keeps its own task-private repository under its TMPDIR
+	// even with the shared root active (#1015).
+	repo1 := envValue(env1, "MAVEN_OPTS")
+	repo2 := envValue(env2, "MAVEN_OPTS")
+	wantRepo1 := "-Dmaven.repo.local=" + filepath.Join(tmp1, gocache.MavenRepoSubdir)
+	wantRepo2 := "-Dmaven.repo.local=" + filepath.Join(tmp2, gocache.MavenRepoSubdir)
+	if repo1 != wantRepo1 || repo2 != wantRepo2 {
+		t.Fatalf("MAVEN_OPTS = %q / %q, want %q / %q", repo1, repo2, wantRepo1, wantRepo2)
+	}
+	if strings.Contains(repo1, toolsRoot) || strings.Contains(repo2, toolsRoot) {
+		t.Fatalf("MAVEN_OPTS leaked into the shared root: %q %q", repo1, repo2)
+	}
 	for _, want := range []string{
 		filepath.Join(toolsRoot, "npm"),
 		filepath.Join(toolsRoot, "pip"),
 		filepath.Join(toolsRoot, "pnpm-cache"),
-		filepath.Join(toolsRoot, gocache.MavenRepoSubdir),
 	} {
 		if !slices.Contains(w, want) {
 			t.Fatalf("writableDirs missing %s: %v", want, w)
@@ -245,8 +258,8 @@ func TestMemberEnvSharedToolCacheAndAmbientHostCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := envValue(envMaven, "MAVEN_OPTS"); got != "-Dmaven.repo.local="+filepath.Join(toolsRoot, gocache.MavenRepoSubdir) {
-		t.Fatalf("MAVEN_OPTS must be purely managed, got %q", got)
+	if got := envValue(envMaven, "MAVEN_OPTS"); got != "-Dmaven.repo.local="+filepath.Join(envValue(envMaven, "TMPDIR"), gocache.MavenRepoSubdir) {
+		t.Fatalf("MAVEN_OPTS must be purely managed and task-private, got %q", got)
 	}
 	// An ambient -Dmaven.repo.local= is overridden by the managed repo too:
 	// the child never receives it, so leaving it in place would strand
@@ -256,8 +269,8 @@ func TestMemberEnvSharedToolCacheAndAmbientHostCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := envValue(envMavenUser, "MAVEN_OPTS"); got != "-Dmaven.repo.local="+filepath.Join(toolsRoot, gocache.MavenRepoSubdir) {
-		t.Fatalf("MAVEN_OPTS must override the ambient repo, got %q", got)
+	if got := envValue(envMavenUser, "MAVEN_OPTS"); got != "-Dmaven.repo.local="+filepath.Join(envValue(envMavenUser, "TMPDIR"), gocache.MavenRepoSubdir) {
+		t.Fatalf("MAVEN_OPTS must override the ambient repo with the task-private one, got %q", got)
 	}
 	if w := writableDirs(envMavenUser); slices.Contains(w, "/custom/m2-repo") {
 		t.Fatal("writableDirs must not grant the ambient repo path /custom/m2-repo")

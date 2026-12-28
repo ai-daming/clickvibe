@@ -230,7 +230,7 @@ func CredentialEntry(key string) bool {
 // managed home. HOME itself stays the managed home, so a process that
 // ignores XDG still writes under it instead of the personal home. The JVM
 // system property user.home is pinned to the same managed home
-// (JVMHomeEnv): the JVM derives it from the account database, never from
+// (jvmHomeEnv): the JVM derives it from the account database, never from
 // HOME, so every managed process that may run a JVM child — member model
 // invocation, handoff relaunch, project check, queue re-verification,
 // platform verification, Intake — carries the same one rule.
@@ -260,7 +260,7 @@ func Prepare(home, tmp string) ([]string, error) {
 		"XDG_CACHE_HOME=" + xdg(".cache"),
 		"XDG_STATE_HOME=" + xdg(".local/state"),
 		"XDG_DATA_HOME=" + xdg(".local/share"),
-		JVMHomeEnv(home),
+		jvmHomeEnv(home),
 	}, nil
 }
 

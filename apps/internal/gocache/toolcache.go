@@ -37,7 +37,6 @@ type ToolCacheSpec struct {
 	Shared bool
 }
 
-
 // ToolCacheSpecs is the single authoritative list of tool cache variables
 // managed across tasks. pnpm 10 and 12 each honour their own metadata and
 // store variables; Yarn Berry stores metadata under YARN_GLOBAL_FOLDER.
@@ -54,9 +53,11 @@ var ToolCacheSpecs = []ToolCacheSpec{
 	{Env: "YARN_CACHE_FOLDER", Subdir: filepath.Join("yarn", "cache"), Shared: true},
 	// Gradle cannot redirect its download cache out of the user home, and
 	// that home also holds init scripts, gradle.properties credentials and
-	// the daemon registry: keep it task-private. Maven's shareable local
-	// repository is handled separately via MAVEN_OPTS; MAVEN_USER_HOME
-	// itself holds settings.xml and security credentials.
+	// the daemon registry: keep it task-private. Maven's local repository
+	// is handled separately via MAVEN_OPTS and also stays task-private:
+	// the install phase writes project-built artifacts into it next to the
+	// downloads. MAVEN_USER_HOME itself holds settings.xml and security
+	// credentials.
 	{Env: "GRADLE_USER_HOME", Subdir: "gradle"},
 	{Env: "MAVEN_USER_HOME", Subdir: "maven"},
 }
@@ -74,7 +75,11 @@ func SharedToolCacheSpecs() []ToolCacheSpec {
 	return out
 }
 
-// MavenRepoSubdir holds the local Maven repository pointed to by MAVEN_OPTS.
+// MavenRepoSubdir holds the task-private local Maven repository pointed to
+// by MAVEN_OPTS. The name is kept for the shared tool cache root too so old
+// directories left there by earlier deliveries are still recognized as
+// owned tool cache subdirectories and trimmed conservatively under the
+// exclusive lease.
 const MavenRepoSubdir = "maven-repo"
 
 // toolCacheTopDirs lists the direct subdirectories owned under the tool
