@@ -797,7 +797,7 @@ func (h *feishuHub) handle(ctx context.Context, job fsJob) (Turn, []string, erro
 	// The quote annotation travels separately from the sender's own words:
 	// the original text alone keeps its validation and legacy comment
 	// semantics; only a discussion round carries the resolved quote context.
-	turn, err := h.eng.TalkByFeishu(ctx, FeishuRef{Chat: job.Chat, Root: job.Root, OpenID: job.User, Quote: h.quoteContext(job)}, job.Who, job.Text, files...)
+	turn, err := h.eng.TalkByFeishu(ctx, FeishuRef{Chat: job.Chat, Root: job.Root, OpenID: job.User, Quote: h.quoteContext(job), MsgID: job.MsgID}, job.Who, job.Text, files...)
 	return turn, failed, err
 }
 
