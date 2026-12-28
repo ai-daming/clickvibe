@@ -242,6 +242,19 @@ func (s *Server) deskFlightActive(project, series, key string) int {
 // records instead of clobbering, and no state save can interleave with
 // DeskSubmit's authorization write.
 func (s *Server) deskTransact(ctx context.Context, project, series string, fn func(st *deskSeriesState)) error {
+	return s.deskTransactOnSaveErr(ctx, project, series, fn, nil)
+}
+
+// deskTransactOnSaveErr is deskTransact with one addition: when the durable
+// save fails, onSaveErr runs while the series lock is still held, before the
+// next operation of the series can acquire the lock and act on the
+// unpersisted state. A caller that mutated state inside fn can thereby undo
+// its instance-level side effects in the same critical interval — a failed
+// save consumes no persisted attempt ordinal, so an immediate retry of the
+// same item re-reads Pending, re-admits and registers the very same ordinal,
+// and any cleanup this attempt still owes must happen before that retry can
+// even begin.
+func (s *Server) deskTransactOnSaveErr(ctx context.Context, project, series string, fn func(st *deskSeriesState), onSaveErr func()) error {
 	unlock, err := s.lockSeries(ctx, project, series)
 	if err != nil {
 		return err
@@ -252,7 +265,13 @@ func (s *Server) deskTransact(ctx context.Context, project, series string, fn fu
 		return err
 	}
 	fn(st)
-	return s.saveDeskState(st)
+	if err := s.saveDeskState(st); err != nil {
+		if onSaveErr != nil {
+			onSaveErr()
+		}
+		return err
+	}
+	return nil
 }
 
 // deskRead reads the series state under the shared per-series lock.
@@ -604,7 +623,7 @@ func (s *Server) deskPrepareItem(ctx context.Context, scope p.DeskScope, revisio
 	var body, title, requestID string
 	var attemptOrdinal int
 	admitted := false
-	err := s.deskTransact(ctx, scope.Project, scope.SeriesKey, func(st *deskSeriesState) {
+	err := s.deskTransactOnSaveErr(ctx, scope.Project, scope.SeriesKey, func(st *deskSeriesState) {
 		if st.Current != revision {
 			return
 		}
@@ -649,14 +668,15 @@ func (s *Server) deskPrepareItem(ctx context.Context, scope p.DeskScope, revisio
 		// registered, so a concurrent prepare (or a recovery) can never
 		// mistake a backend search miss for the fact that nothing landed.
 		s.deskFlightBegin(scope.Project, scope.SeriesKey, key, attemptOrdinal)
+	}, func() {
+		// The admission did not persist: unregister this attempt while the
+		// series lock is still held. A failed save consumes no persisted
+		// ordinal, so an immediate retry of the same item re-admits with the
+		// very same ordinal — this cleanup must be done before that retry's
+		// registration can exist, or it would delete the live one.
+		s.deskFlightEnd(scope.Project, scope.SeriesKey, key, attemptOrdinal)
 	})
 	if err != nil {
-		if attemptOrdinal > 0 {
-			// The admission did not persist: unregister this attempt by its
-			// identity so a failed save cannot leave a phantom registration
-			// blocking the item forever.
-			s.deskFlightEnd(scope.Project, scope.SeriesKey, key, attemptOrdinal)
-		}
 		return false, "the attempt could not be persisted: " + deskBounded(err)
 	}
 	if !admitted {

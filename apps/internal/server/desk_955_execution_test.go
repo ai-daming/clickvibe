@@ -1937,6 +1937,177 @@ func TestDeskPrepareSaveFailureUnregistersAttempt(t *testing.T) {
 	}
 }
 
+// TestDeskPrepareFailedSaveCleanupBeforeUnlock reproduces the controlled
+// failed-save → immediate-retry interleaving. A failed admission consumes no
+// persisted attempt ordinal, so an immediate retry of the same item re-reads
+// Pending, re-admits and registers the very same ordinal. The failed attempt
+// therefore owes its registration cleanup while the series lock is still
+// held: if the cleanup runs only after the lock release (the pre-fix defect),
+// it lands after the retry registered the same ordinal and deletes the live
+// registration of the in-flight write — a duplicate prepare would then treat
+// that write's marker miss as a final fact and re-admit a second create.
+func TestDeskPrepareFailedSaveCleanupBeforeUnlock(t *testing.T) {
+	s, h, _ := withTempIgnoreServer(t, "ready")
+	h.fixture.issues = nil
+	ctx := t.Context()
+
+	items := []p.DeskItemIntent{deskItem("A", "first", "do A", "rA")}
+	scope := deskSeedSeries(t, s, "cl-1", 1, items, nil)
+	deskDir := s.deskDir(scope.Project, scope.SeriesKey)
+
+	// The failing attempt: its registration becomes visible, then its save
+	// fails; the test freezes it there by holding the registry mutex, so
+	// the attempt cannot reach its cleanup while everyone else proceeds.
+	// A round whose save window is missed before the freeze lands is simply
+	// retried: the failed admission persists nothing, so the item stays
+	// exactly re-admittable for the next round.
+	var res1 p.DeskPrepareResult
+	var done1 chan struct{}
+	caught := false
+	for round := 0; round < 5 && !caught; round++ {
+		if err := os.Chmod(deskDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		done1 = make(chan struct{})
+		go func() { res1, _ = s.DeskPrepare(ctx, scope, 1); close(done1) }()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			s.deskFlightMu.Lock()
+			if s.deskFlight != nil && s.deskFlight[deskFlightKey(scope.Project, scope.SeriesKey, "A")] == 1 {
+				caught = true
+				break // hold the mutex: the cleanup cannot run
+			}
+			s.deskFlightMu.Unlock()
+		}
+		if !caught {
+			<-done1
+			if err := os.Chmod(deskDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if !caught {
+		t.Fatal("could not freeze the failed attempt inside its save window")
+	}
+
+	// The series lock tells the two orderings apart. Fixed code: the
+	// frozen attempt still holds the series lock — its cleanup runs inside
+	// the transaction, before the unlock — so acquiring it must time out.
+	// Pre-fix code: the lock was already released while the cleanup is
+	// still pending — the buggy handover, caught with the registration
+	// still live.
+	lockCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	unlockSeries, lockErr := s.lockSeries(lockCtx, scope.Project, scope.SeriesKey)
+	cancel()
+	armed := lockErr == nil
+	if !armed {
+		// The failed attempt still owns the series lock: let it finish its
+		// in-transaction cleanup, then take the lock the normal way. From
+		// here on the run is the fixed behaviour, verified end to end.
+		s.deskFlightMu.Unlock()
+		lockCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		unlockSeries, err := s.lockSeries(lockCtx, scope.Project, scope.SeriesKey)
+		cancel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		unlockSeries()
+		if err := os.Chmod(deskDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		<-done1
+		persistFailed := false
+		for _, c := range res1.Conflicts {
+			if c.Key == "A" && strings.Contains(c.Detail, "could not be persisted") {
+				persistFailed = true
+			}
+		}
+		if !persistFailed {
+			t.Fatalf("A conflicts %+v, want the persist-failure diagnostic", res1.Conflicts)
+		}
+		if a := s.deskFlightActive(scope.Project, scope.SeriesKey, "A"); a != 0 {
+			t.Fatalf("the cleanup left a registration behind after the failed save (active=%d)", a)
+		}
+	}
+
+	// The immediate retry: same item, same ordinal — the failed save
+	// consumed nothing. Its create parks mid-flight in the backend. In the
+	// armed run the registry mutex is swapped so the retry's registration
+	// can proceed while the failed attempt stays parked on the semaphore it
+	// already queued on.
+	arrived := make(chan struct{}, 2)
+	release := make(chan struct{})
+	h.duringCreate = func() { arrived <- struct{}{}; <-release }
+	if armed {
+		if err := os.Chmod(deskDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		s.deskFlightMu = sync.Mutex{}
+		unlockSeries()
+	}
+	done2 := make(chan struct{})
+	go func() { _, _ = s.DeskPrepare(ctx, scope, 1); close(done2) }()
+	select {
+	case <-arrived:
+	case <-time.After(10 * time.Second):
+		close(release)
+		<-done2
+		t.Fatal("the immediate retry never dispatched its create")
+	}
+	if a := s.deskFlightActive(scope.Project, scope.SeriesKey, "A"); a != 1 {
+		close(release)
+		<-done2
+		t.Fatalf("the in-flight retry is not registered (active=%d)", a)
+	}
+	var res3 p.DeskPrepareResult
+	if armed {
+		// Pre-fix interleaving, completed: the failed attempt still owes its
+		// cleanup — exactly this call, same receiver and arguments, parked
+		// only because the test swapped the mutex it queued on. It removes
+		// the live registration of the in-flight retry, and a duplicate
+		// prepare then treats the in-flight write's marker miss as a final
+		// fact, resets the item and dispatches a second create.
+		s.deskFlightEnd(scope.Project, scope.SeriesKey, "A", 1)
+		close(release)
+		<-done2
+		if a := s.deskFlightActive(scope.Project, scope.SeriesKey, "A"); a != 0 {
+			t.Fatalf("expected the pending late cleanup to remove the live registration (active=%d)", a)
+		}
+		t.Fatal("pre-fix interleaving reproduced: the failed admission released the series lock with its registration live and its cleanup still pending; that late cleanup — exactly the call above, same receiver and arguments — deletes the immediate retry's live registration while its write is in flight, so a duplicate prepare would treat that write's marker miss as a final fact and re-admit a second create")
+	}
+
+	// Fixed behaviour while the retry is in flight: duplicate prepares take
+	// the marker miss for what it is — not a fact — the item stays unknown
+	// and no second create dispatches.
+	done3 := make(chan struct{})
+	go func() { res3, _ = s.DeskPrepare(ctx, scope, 0); close(done3) }()
+	secondCreate := false
+	select {
+	case <-arrived:
+		secondCreate = true
+	case <-time.After(3 * time.Second):
+	}
+	close(release)
+	<-done2
+	<-done3
+	if secondCreate {
+		t.Fatalf("a duplicate prepare re-admitted the in-flight item and dispatched a second create")
+	}
+	if got := deskFindResult(res3.Items, "A"); got.State != p.DeskItemUnknown {
+		t.Fatalf("A = %+v, want the duplicate prepare to leave the in-flight item unknown", got)
+	}
+	st := deskState(t, s, scope)
+	if st.Items["A"].State != p.DeskItemCreated || st.Items["A"].IssueID == "" {
+		t.Fatalf("A = %+v, want created exactly once by the retried attempt", st.Items["A"])
+	}
+	if n := h.count(); n != 1 {
+		t.Fatalf("remote creates = %d, want exactly one", n)
+	}
+	if a := s.deskFlightActive(scope.Project, scope.SeriesKey, "A"); a != 0 {
+		t.Fatalf("the registration survived completion (active=%d)", a)
+	}
+}
+
 // hookHost wraps the test remote with a per-request hook that runs before
 // each CreateWithTemporaryIgnore dispatch.
 type hookHost struct {
