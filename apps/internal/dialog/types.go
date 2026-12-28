@@ -325,6 +325,32 @@ type Request struct {
 	// an issue a member merely mentions in chat — or one privately
 	// associated but never carded into the topic — never appears here.
 	SharedIssues []string `json:"shared_issues,omitempty"`
+	// DeliverySnapshots (#958) carries the Connector's own settled start-
+	// group delivery-fact snapshots: the confirmed per-item evidence payload
+	// (test basis, model identity, PR version anchor), bound to the exact
+	// delivered version (group, project, issue, version are on every
+	// evidence entry). It lets a later follow-up answer about an earlier
+	// delivered version even after the history window was trimmed. The
+	// Connector is the single source: only groups it durably settled may
+	// appear, the payload carries only the round's authorized issues' facts
+	// (on a shared round, only the topic-disclosed intersection), and Intake
+	// re-filters every entry against its own authorization, so a forged
+	// field can never widen what this round sees. No other item's title,
+	// diagnostic or summary text travels: the payload is the minimal fact
+	// set the version read-back needs. Entries carry no attachments and no
+	// private conversation material.
+	DeliverySnapshots []SettledDelivery `json:"delivery_snapshots,omitempty"`
+}
+
+// SettledDelivery is one settled start group's snapshot (#958): the
+// minimal group binding (group ID, settle time) plus the confirmed
+// per-item evidence of only the round's authorized issues. Every evidence
+// entry itself re-states the group/version/project binding, so the read-
+// back never depends on a summary that could carry other members' facts.
+type SettledDelivery struct {
+	GroupID  string                          `json:"group_id"`
+	At       time.Time                       `json:"at"`
+	Evidence []protocol.DeliveryItemEvidence `json:"evidence,omitempty"`
 }
 
 // AssociatedIssues returns the round's associated issue IDs, deduplicated
