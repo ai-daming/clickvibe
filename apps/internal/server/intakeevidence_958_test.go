@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -41,6 +42,27 @@ func TestDeliveryItemEvidenceAnchors958(t *testing.T) {
 	}
 	if !strings.Contains(e.Tests, "go test ./... passed") || strings.Contains(e.Tests, "review-verified") {
 		t.Fatalf("test basis: %q", e.Tests)
+	}
+	// The per-issue Intake evidence projection carries the same version
+	// anchor, so cv_issues answers stay checkable against the delivered
+	// round even after the conversation's history window was trimmed.
+	raw, err := s.IntakeIssueEvidence(ctx, pr.Name, j.Issue.ID)
+	if err != nil {
+		t.Fatalf("per-issue evidence: %v", err)
+	}
+	var probe struct {
+		Delivery *struct {
+			PRURL    string `json:"pr_url"`
+			PRHead   string `json:"pr_head"`
+			PRBase   string `json:"pr_base"`
+			PRMerged bool   `json:"pr_merged"`
+		} `json:"delivery"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		t.Fatalf("decode per-issue evidence: %v", err)
+	}
+	if probe.Delivery == nil || probe.Delivery.PRHead != "head-1" || probe.Delivery.PRBase != j.Base || !probe.Delivery.PRMerged {
+		t.Fatalf("per-issue anchor missing: %s", raw)
 	}
 	// Unknown issue and empty ID: bare entries, nothing invented.
 	if out[1].IssueID != "999" || out[1].IssueURL != "" || out[1].PRHead != "" || out[1].Tests != "" {
