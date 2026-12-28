@@ -137,68 +137,69 @@ func (t *team) observeWorkerTool(ctx context.Context, m *member, snaps ...*nativ
 		}
 	}
 
-	apply := func() bool {
-		_, full := t.upsertProgressWorkerLocked(source, start, head, false)
-		m.sync.seenHead, m.sync.seenClean, m.sync.seenValid = head, clean, true
-		return full
-	}
-	t.mu.Lock()
-	if m.stopped || m.wt != wt || m.deleg != deleg {
-		t.mu.Unlock()
-		return
-	}
-	idx2 := progressWorkerIndex(t.progressWorkers, source)
-	if idx2 < 0 {
-		if entryExists {
+	full, queued := func() (full, queued bool) {
+		// Serialize the final apply with cv_done handback, withdrawal and
+		// adoption sync; Git ancestry checks stay outside t.mu.
+		t.workerProgressMu.Lock()
+		defer t.workerProgressMu.Unlock()
+		apply := func() bool {
+			_, full := t.upsertProgressWorkerLocked(source, start, head, false)
+			m.sync.seenHead, m.sync.seenClean, m.sync.seenValid = head, clean, true
+			return full
+		}
+		t.mu.Lock()
+		if m.stopped || m.wt != wt || m.deleg != deleg {
 			t.mu.Unlock()
-			return // removed concurrently by a stop
+			return false, false
 		}
-		full := apply()
-		t.mu.Unlock()
-		if full {
-			t.noteWorkerProgressFull(m.id, deleg, head)
+		idx2 := progressWorkerIndex(t.progressWorkers, source)
+		if idx2 < 0 {
+			if entryExists {
+				t.mu.Unlock()
+				return false, false // removed concurrently by a stop
+			}
+			full := apply()
+			t.mu.Unlock()
+			return full, true
 		}
-		t.queueV2Progress(ctx)
-		return
-	}
-	curHead := t.progressWorkers[idx2].Head
-	if t.progressWorkers[idx2].Start != start {
-		t.mu.Unlock()
-		return
-	}
-	if curHead == head || (entryExists && curHead == entryHead) {
-		full := apply()
-		t.mu.Unlock()
-		if full {
-			t.noteWorkerProgressFull(m.id, deleg, head)
+		curHead := t.progressWorkers[idx2].Head
+		if t.progressWorkers[idx2].Start != start {
+			t.mu.Unlock()
+			return false, false
 		}
-		t.queueV2Progress(ctx)
-		return
-	}
-	t.mu.Unlock()
-	// Another observation/commit already moved this round's head. Only
-	// advance when our imported head strictly contains the current one;
-	// an older concurrent observation must never overwrite a newer HEAD.
-	ok, err := gitIsAncestor(ctx, t.repo, curHead, head)
-	if err != nil || !ok {
-		return
-	}
-	t.mu.Lock()
-	if m.stopped || m.wt != wt || m.deleg != deleg {
+		if curHead == head || (entryExists && curHead == entryHead) {
+			full := apply()
+			t.mu.Unlock()
+			return full, true
+		}
 		t.mu.Unlock()
-		return
-	}
-	idx2 = progressWorkerIndex(t.progressWorkers, source)
-	if idx2 < 0 || t.progressWorkers[idx2].Head != curHead || t.progressWorkers[idx2].Start != start {
+		// Another observation/commit already moved this round's head. Only
+		// advance when our imported head strictly contains the current one;
+		// an older concurrent observation must never overwrite a newer HEAD.
+		ok, err := gitIsAncestor(ctx, t.repo, curHead, head)
+		if err != nil || !ok {
+			return false, false
+		}
+		t.mu.Lock()
+		if m.stopped || m.wt != wt || m.deleg != deleg {
+			t.mu.Unlock()
+			return false, false
+		}
+		idx2 = progressWorkerIndex(t.progressWorkers, source)
+		if idx2 < 0 || t.progressWorkers[idx2].Head != curHead || t.progressWorkers[idx2].Start != start {
+			t.mu.Unlock()
+			return false, false // state moved while checking; preserve the newer observation
+		}
+		full = apply()
 		t.mu.Unlock()
-		return // state moved while checking; preserve the newer observation
-	}
-	full := apply()
-	t.mu.Unlock()
+		return full, true
+	}()
 	if full {
 		t.noteWorkerProgressFull(m.id, deleg, head)
 	}
-	t.queueV2Progress(ctx)
+	if queued {
+		t.queueV2Progress(ctx)
+	}
 }
 
 func privateGitIsAncestor(ctx context.Context, wt, ancestor, descendant string) (bool, error) {
