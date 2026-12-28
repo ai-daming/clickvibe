@@ -191,3 +191,39 @@ bwrap --die-with-parent --unshare-pid --tmpfs / --proc /proc --dev /dev --perms 
 		t.Fatalf("worktree write did not reach the host: %v", err)
 	}
 }
+
+// TestLiveSymlinksSurviveReadOnlyFinalization: synthetic symlinks are
+// assembled on the still-writable root during setup and must resolve after
+// the final read-only remount, while the root itself stays read-only.
+func TestLiveSymlinksSurviveReadOnlyFinalization(t *testing.T) {
+	requireLive(t)
+	root := t.TempDir()
+	work := filepath.Join(root, "work")
+	ro := filepath.Join(root, "ro")
+	if err := os.Mkdir(work, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(ro, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(ro, "runner")
+	if err := os.WriteFile(target, []byte("authorized"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runIn(t, Spec{
+		Dir:      work,
+		ReadOnly: []string{target},
+		Symlinks: []Symlink{{Target: target, Link: "/usr/local/bin/tool"}},
+	}, []string{"sh", "-c", `
+echo link-read:$(cat /usr/local/bin/tool)
+if touch /x 2>/dev/null; then echo FAIL-root-write; else echo ok-root-denied; fi
+`})
+	if err != nil {
+		t.Fatalf("sandbox run failed: %v", err)
+	}
+	for _, want := range []string{"link-read:authorized", "ok-root-denied"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in output:\n%s", want, out)
+		}
+	}
+}
