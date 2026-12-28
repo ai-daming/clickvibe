@@ -510,3 +510,65 @@ func TestLiveSymlinkAliasLauncherShape(t *testing.T) {
 		t.Fatalf("ungranted sibling of the package root leaked: %q", out)
 	}
 }
+
+// TestLiveWritableAliasWritesOnlyAuthorizedHome proves the writable alias
+// primitive: writes through the alias spelling reach exactly the host
+// directory the launch already approved as writable, while the alias
+// parent, the synthetic root and an ungranted neighbor stay denied.
+func TestLiveWritableAliasWritesOnlyAuthorizedHome(t *testing.T) {
+	requireLive(t)
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	neighbor := filepath.Join(root, "neighbor")
+	work := filepath.Join(root, "work")
+	for _, d := range []string{home, neighbor, work} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(home, "marker"), []byte("before"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(neighbor, "secret"), []byte("s3cret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := runIn(t, Spec{
+		Dir:      work,
+		Writable: []string{home},
+		Aliases:  []Alias{{Host: home, Box: "/home/boxhome", Writable: true}},
+	}, []string{"sh", "-c", `
+set -u
+echo alias-write:$(echo after >> /home/boxhome/marker && cat /home/boxhome/marker)
+echo home-list:$(ls /home | grep -c boxhome)
+if touch /home/other 2>/dev/null; then echo FAIL-alias-parent-writable; else echo ok-alias-parent-denied; fi
+if touch /x 2>/dev/null; then echo FAIL-root-writable; else echo ok-root-denied; fi
+if cat ` + neighbor + `/secret >/dev/null 2>&1; then echo FAIL-neighbor-readable; else echo ok-neighbor-denied; fi
+if touch ` + neighbor + `/write 2>/dev/null; then echo FAIL-neighbor-writable; else echo ok-neighbor-write-denied; fi
+`})
+	if err != nil {
+		t.Fatalf("sandbox run failed: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"alias-write:beforeafter",
+		"home-list:1",
+		"ok-alias-parent-denied", "ok-root-denied",
+		"ok-neighbor-denied", "ok-neighbor-write-denied",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in output:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "FAIL-") {
+		t.Fatalf("isolation violated:\n%s", out)
+	}
+	// The alias write reached the real host home.
+	b, err := os.ReadFile(filepath.Join(home, "marker"))
+	if err != nil || !strings.Contains(string(b), "after") {
+		t.Fatalf("alias write did not reach the authorized host home: %v %q", err, b)
+	}
+	// And the neighbor stayed untouched on the host.
+	if _, err := os.Stat(filepath.Join(neighbor, "write")); !os.IsNotExist(err) {
+		t.Fatalf("neighbor was written: %v", err)
+	}
+}

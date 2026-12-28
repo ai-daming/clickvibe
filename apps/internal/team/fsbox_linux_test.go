@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/internal/fsbox"
 )
 
 func TestFSBoxLinuxBwrapContract(t *testing.T) {
@@ -98,4 +100,71 @@ func TestFSBoxLinuxBwrapContract(t *testing.T) {
 	if err == nil || out != "" {
 		t.Fatalf("child process read private sample: out=%q stderr=%q err=%v", out, errOut, err)
 	}
+}
+
+// TestBoxHomeAliasScope pins the writable home alias contract: the alias is
+// added only for a managed home that is already an approved writable grant
+// on a writable launch; a read-only role or an unapproved home keeps the
+// host spellings and adds no sandbox path.
+func TestBoxHomeAliasScope(t *testing.T) {
+	requireFSBoxTool(t)
+	root := t.TempDir()
+	home := filepath.Join(root, "members", "m1", "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=" + home,
+		"XDG_CONFIG_HOME=" + filepath.Join(home, ".config"),
+		"UNRELATED=/elsewhere/state",
+	}
+	box := filepath.Join("/home", boxHomeName(filepath.Base(home)))
+
+	// Unapproved home: not an approved writable grant, no alias, env intact.
+	spec := fsbox.Spec{Dir: t.TempDir()}
+	boxed := boxHomeAliasMust(t, env, &spec, false)
+	if len(spec.Aliases) != 0 {
+		t.Fatalf("unapproved home must not gain an alias: %v", spec.Aliases)
+	}
+	if !slices.Equal(boxed, env) {
+		t.Fatalf("unapproved home env must be unchanged: %v", boxed)
+	}
+
+	// Read-only role: never pinned, even when the home is a writable grant.
+	spec = fsbox.Spec{Dir: t.TempDir(), Writable: []string{home}}
+	boxed = boxHomeAliasMust(t, env, &spec, true)
+	if len(spec.Aliases) != 0 {
+		t.Fatalf("read-only role must not gain an alias: %v", spec.Aliases)
+	}
+	if !slices.Equal(boxed, env) {
+		t.Fatalf("read-only role env must be unchanged: %v", boxed)
+	}
+
+	// Approved writable home on a writable launch: the alias is a second
+	// sandbox pathname of the same grant, and only managed values are
+	// rewritten onto it.
+	spec = fsbox.Spec{Dir: t.TempDir(), Writable: []string{home}}
+	boxed = boxHomeAliasMust(t, env, &spec, false)
+	if len(spec.Aliases) != 1 || spec.Aliases[0].Host != home || spec.Aliases[0].Box != box || !spec.Aliases[0].Writable {
+		t.Fatalf("approved home alias wrong: %v", spec.Aliases)
+	}
+	want := []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=" + box,
+		"XDG_CONFIG_HOME=" + filepath.Join(box, ".config"),
+		"UNRELATED=/elsewhere/state", // unrelated values keep host spellings
+	}
+	if !slices.Equal(boxed, want) {
+		t.Fatalf("boxed env mismatch:\n got %v\nwant %v", boxed, want)
+	}
+}
+
+func boxHomeAliasMust(t *testing.T, env []string, spec *fsbox.Spec, readOnlyDir bool) []string {
+	t.Helper()
+	boxed, err := boxHomeAlias(env, spec, readOnlyDir)
+	if err != nil {
+		t.Fatalf("boxHomeAlias: %v", err)
+	}
+	return boxed
 }

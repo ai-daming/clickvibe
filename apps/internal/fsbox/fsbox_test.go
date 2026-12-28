@@ -365,6 +365,52 @@ func TestArgvAliases(t *testing.T) {
 	}
 }
 
+func TestArgvWritableAlias(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	neighbor := filepath.Join(root, "neighbor")
+	for _, d := range []string{home, neighbor} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A writable alias whose host is not an approved writable grant is an
+	// undeclared write source and must fail closed.
+	_, err := Argv([]string{"sh"}, Spec{
+		Dir:      t.TempDir(),
+		Writable: []string{neighbor},
+		Aliases:  []Alias{{Host: home, Box: "/home/boxhome", Writable: true}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "not an approved writable grant") {
+		t.Fatalf("undeclared writable alias source must be refused: %v", err)
+	}
+	// The same alias with the host declared writable composes: the alias is
+	// only a second sandbox pathname for the already approved grant.
+	argv, err := Argv([]string{"sh"}, Spec{
+		Dir:      t.TempDir(),
+		Writable: []string{home},
+		Aliases:  []Alias{{Host: home, Box: "/home/boxhome", Writable: true}},
+	})
+	if err != nil {
+		t.Fatalf("approved writable alias refused: %v", err)
+	}
+	if !strings.Contains(strings.Join(argv, "\n"), "--bind\n"+home+"\n/home/boxhome") {
+		t.Fatalf("writable alias not bound read-write at its box path: %v", argv)
+	}
+	// A read-only alias of the same host stays a distinct, non-writable
+	// grant and must not smuggle write permission.
+	argv, err = Argv([]string{"sh"}, Spec{
+		Dir:     t.TempDir(),
+		Aliases: []Alias{{Host: home, Box: "/home/boxhome"}},
+	})
+	if err != nil {
+		t.Fatalf("read-only alias refused: %v", err)
+	}
+	if !strings.Contains(strings.Join(argv, "\n"), "--ro-bind\n"+home+"\n/home/boxhome") {
+		t.Fatalf("read-only alias must be bound read-only: %v", argv)
+	}
+}
+
 func TestMountMasksSubmounts(t *testing.T) {
 	binds := []bind{{"/h/work", "/h/work"}}
 	tmpfs := map[string]bool{}
