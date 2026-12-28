@@ -232,3 +232,30 @@ func TestRenderDeliverySummaryGapsEcho958(t *testing.T) {
 		t.Fatalf("unknown state not kept raw: %s", out)
 	}
 }
+
+// The delivered round's own recorded description renders under its done
+// line, and only there: a merged item without a description keeps the
+// bare done line, and no description is ever invented for a cancelled,
+// withdrawn or unmerged item.
+func TestRenderDeliverySummaryDescription958(t *testing.T) {
+	t.Parallel()
+	s := render958Fixture()
+	ev := render958Evidence()
+	ev[0].Description = "修复分享页渲染并补充字段"
+	out := RenderDeliverySummary(s, ev)
+	if !strings.Contains(out, "已完成（PR 已合并）") || !strings.Contains(out, "修复分享页渲染并补充字段") {
+		t.Fatalf("description not rendered under done line: %s", out)
+	}
+	// Issue 13 is merged with no recorded description: no invented line.
+	if strings.Count(out, "修复分享页渲染并补充字段") != 1 {
+		t.Fatalf("description repeated or invented: %s", out)
+	}
+	// A non-delivered (cancelled) item never gains a description line.
+	ev2 := []DeliveryItemEvidence{{IssueID: "13", Description: "不应出现"}}
+	cancelled := DeliverySummary{GroupID: "g", Items: []DeliveryItemFact{
+		{LocalID: "c", Title: "取消项", IssueID: "13", State: DeskItemReleased, Terminal: true, Status: "cancelled"},
+	}}
+	if strings.Contains(RenderDeliverySummary(cancelled, ev2), "不应出现") {
+		t.Fatalf("cancelled item rendered a description: %s", RenderDeliverySummary(cancelled, ev2))
+	}
+}

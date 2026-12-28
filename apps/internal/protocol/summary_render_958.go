@@ -34,6 +34,10 @@ type DeliveryItemEvidence struct {
 	// head. Empty means: no confirmed basis — the summary must not claim
 	// tests passed.
 	Tests string `json:"tests,omitempty"`
+	// Description is the bounded delivery description the delivered round
+	// itself recorded. Empty means the record provides none — the renderer
+	// invents no wording and the item stays a bare done line.
+	Description string `json:"description,omitempty"`
 	// Models names the bounded model identity confirmed for this
 	// candidate's runs. Empty means: not recorded — the summary must not
 	// guess which model produced the result.
@@ -106,6 +110,9 @@ func RenderDeliverySummary(s DeliverySummary, ev []DeliveryItemEvidence) string 
 		case it.Merged:
 			done = true
 			doneLines = append(doneLines, "- "+ref+"：已完成（PR 已合并）")
+			if e.Description != "" {
+				doneLines = append(doneLines, "- "+ref+"："+clipRender(e.Description))
+			}
 			if e.HowTo != "" {
 				howLines = append(howLines, "- "+ref+"："+clipRender(e.HowTo))
 			} else {
