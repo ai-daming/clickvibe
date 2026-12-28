@@ -234,11 +234,23 @@ func (m *nativeSessionManager) Conversation(scope, cli string) (*nativeConversat
 			}
 		}
 	}
-	if c.sessionID == "" && c.cli == intakeNativePi {
-		// Pi keys sessions by an explicit id (`--session-id <id>` opens or
-		// creates that exact id). The id is fixed up front and only used by
-		// later rounds after its session file was recorded in call evidence.
-		c.sessionID = "cv" + sessionKey(scope)[:20]
+	if c.sessionID == "" {
+		switch c.cli {
+		case intakeNativePi:
+			// Pi keys sessions by an explicit id (`--session-id <id>` opens or
+			// creates that exact id). The id is fixed up front and only used by
+			// later rounds after its session file was recorded in call evidence.
+			c.sessionID = "cv" + sessionKey(scope)[:20]
+		case intakeNativeClaude:
+			// Claude Code accepts `--session-id <uuid>` (must be a valid UUID)
+			// for the first round and `--resume <uuid>` afterwards. Fixing the
+			// identity up front makes plain `claude -p` (which prints only the
+			// assistant text) resume explicitly without parsing its stdout.
+			// A newly allocated id has no native state yet, even if an older
+			// anonymous record carried a cursor: never treat that as established.
+			c.sessionID = claudePrefillID(c.key, c.gen)
+			c.established = false
+		}
 	}
 	if err := c.saveMetaLocked(); err != nil {
 		return nil, err
@@ -423,8 +435,11 @@ func (c *nativeConversation) rebuildState(cli, selector, observed, reason string
 		return fmt.Errorf("重建会话私有目录不可用: %w", err)
 	}
 	newID := ""
-	if cli == intakeNativePi {
+	switch cli {
+	case intakeNativePi:
 		newID = piPrefillID(c.key, newGen)
+	case intakeNativeClaude:
+		newID = claudePrefillID(c.key, newGen)
 	}
 	// The fresh identity and zero position are durable immediately: a crash
 	// after the rebuild must not bring back the pre-rebuild session id or
@@ -462,6 +477,18 @@ func genDirName(cli string, gen int) string {
 // different id) is never reopened.
 func piPrefillID(key string, gen int) string {
 	return fmt.Sprintf("cv%s-g%d", key[:16], gen)
+}
+
+// claudePrefillID derives a valid UUID (version 4 variant bits set) from the
+// conversation key and generation. Claude Code requires `--session-id` to be
+// a UUID; deriving it deterministically keeps the identity stable across
+// restarts and allocates a genuinely fresh one on every rebuild/CLI switch.
+func claudePrefillID(key string, gen int) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("claude-session\x00%s\x00%d", key, gen)))
+	b := sum[:16]
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 // Rebuilt reports whether the current identity came from a rebuild.
@@ -610,14 +637,15 @@ func (c *nativeConversation) StateDir() string { return c.stateDir }
 func (c *nativeConversation) Cwd() string      { return c.cwd }
 
 // roundArgv returns the argv for this round: the configured argv with the
-// explicit session flags this CLI needs. The first round of Codex/Claude
-// runs plain (the id is only known after that call's evidence); Pi always
-// carries `--session-id <id>` because Pi opens or creates that exact id.
-// A resume round requires a recorded id: native memory without an explicit
-// id would silently fall back to guessing, which the contract forbids.
+// explicit session flags this CLI needs. The first round of Codex runs plain
+// (the id is only known after that call's evidence); Pi and Claude carry
+// `--session-id <id>` on a fresh generation because both CLI open or create
+// exactly that id, and resume with the explicit flag afterwards. A resume
+// round requires a recorded id: native memory without an explicit id would
+// silently fall back to guessing, which the contract forbids.
 func (c *nativeConversation) roundArgv(argv []string) ([]string, error) {
 	c.mu.Lock()
-	id := c.sessionID
+	id, established := c.sessionID, c.established
 	c.mu.Unlock()
 	switch c.cli {
 	case intakeNativePi:
@@ -653,7 +681,16 @@ func (c *nativeConversation) roundArgv(argv []string) ([]string, error) {
 		if id == "" {
 			return append([]string(nil), argv...), nil
 		}
-		return append([]string{argv[0], "--resume", id}, argv[1:]...), nil
+		if established {
+			return append([]string{argv[0], "--resume", id}, argv[1:]...), nil
+		}
+		// A failed first round may already have left this session's file;
+		// continue it explicitly rather than asking Claude to create an id
+		// that already exists. Otherwise pin the preassigned id up front.
+		if file, proven := provenStateFile(intakeNativeClaude, c.stateDir, id); proven && file != "" {
+			return append([]string{argv[0], "--resume", id}, argv[1:]...), nil
+		}
+		return append([]string{argv[0], "--session-id", id}, argv[1:]...), nil
 	}
 	return nil, fmt.Errorf("CLI %q 不支持显式会话恢复", c.cli)
 }
@@ -663,9 +700,15 @@ func (c *nativeConversation) roundArgv(argv []string) ([]string, error) {
 // Pi's id is fixed up front; before any later round resumes it, its session
 // file must have been confirmed in call evidence (confirmEstablished).
 func (c *nativeConversation) recordOutput(rawOut string) error {
+	return c.recordSessionIdentity(sessionIDForCLI(c.cli, rawOut))
+}
+
+// recordSessionIdentity persists the session identity decided by the round's
+// own structured output or preassigned upfront ("" keeps the current one).
+func (c *nativeConversation) recordSessionIdentity(id string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if id := sessionIDForCLI(c.cli, rawOut); id != "" {
+	if id != "" {
 		c.sessionID = id
 	}
 	if c.sessionID == "" {

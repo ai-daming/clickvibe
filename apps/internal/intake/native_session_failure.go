@@ -82,7 +82,7 @@ func (c *nativeConversation) classifyRunError(runErr error, cause string) *lifec
 	c.mu.Lock()
 	id, cli, established := c.sessionID, c.cli, c.established
 	c.mu.Unlock()
-	if id == "" || (cli == intakeNativePi && !established) {
+	if id == "" || (claudeOrPi(cli) && !established) {
 		return &lifecycleFailure{Phase: "start", Kind: lifecycleStartFailed, cause: boundedOneLine(cause)}
 	}
 	cause = boundedOneLine(cause)
@@ -209,12 +209,13 @@ func validPiFileTimestamp(s string) bool {
 // section performs the minimal rebuild from archived history. An uncertain
 // inspection (unreadable state root) fails closed BEFORE spawn as a
 // non-rebuildable resume diagnostic with identity and input intact.
-// Unestablished ids (Pi's fresh prefill) are never inspected as losses.
+// Unestablished ids (Pi's and Claude's fresh prefills) are never inspected
+// as losses.
 func (c *nativeConversation) checkState() *lifecycleFailure {
 	c.mu.Lock()
 	id, cli, stateDir, established := c.sessionID, c.cli, c.stateDir, c.established
 	c.mu.Unlock()
-	if id == "" || (cli == intakeNativePi && !established) {
+	if id == "" || (claudeOrPi(cli) && !established) {
 		return nil
 	}
 	file, proven := provenStateFile(cli, stateDir, id)
@@ -257,9 +258,10 @@ func (c *nativeConversation) confirmEstablished() error {
 	}
 	c.mu.Lock()
 	c.established = true
-	// Persist Pi's establishment so a restart does not turn a proven
-	// corruption/missing-state resume into a first-spawn classification.
-	if cli == intakeNativePi {
+	// Persist the establishment of preassigned CLI identities (Pi, Claude)
+	// so a restart does not turn a proven corruption/missing-state resume
+	// back into a first-spawn classification.
+	if claudeOrPi(cli) {
 		if err := c.saveMetaLocked(); err != nil {
 			c.established = false
 			c.mu.Unlock()
@@ -268,6 +270,12 @@ func (c *nativeConversation) confirmEstablished() error {
 	}
 	c.mu.Unlock()
 	return nil
+}
+
+// claudeOrPi reports the CLIs whose session id is preassigned before the
+// first round instead of parsed from that round's stdout.
+func claudeOrPi(cli string) bool {
+	return cli == intakeNativePi || cli == intakeNativeClaude
 }
 
 func shortID(id string) string {

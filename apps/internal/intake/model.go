@@ -557,6 +557,15 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	}
 	cli := nativeCLIForArgv(argv)
 	model := modelArgFromArgv(argv)
+	// Claude's configured output format decides how its stdout is rendered
+	// into the model reply (#998): plain text stays untouched, admitted
+	// JSON/stream-json envelopes yield their result while raw stdout stays
+	// in call evidence. Determined from the configured argv before any
+	// lifecycle session flags are injected.
+	claudeFormat := ""
+	if cli == intakeNativeClaude {
+		claudeFormat = claudeOutputFormat(argv)
+	}
 	// The lifecycle only rides a supported native CLI (#998); a configured
 	// wrapper keeps the legacy behaviour even with a session wired. Isolated
 	// intent-qualification invokes never ride the session.
@@ -737,12 +746,36 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	// removed before anything derived from stderr can enter a returned
 	// failure or the call record. This is the ONLY cause text lifecycle
 	// classification ever sees.
-	redactedRunCause := func() string {
-		detail := strings.ReplaceAll(strings.TrimSpace(errBuf.String()), ep.URL, "[tool endpoint]")
-		if detail == "" && runErr != nil {
-			detail = runErr.Error()
-		}
+	redactCause := func(detail string) string {
+		detail = strings.ReplaceAll(detail, ep.URL, "[tool endpoint]")
 		return boundedOneLine(redact(detail, m.secrets))
+	}
+	structuredClaude := cli == intakeNativeClaude && (claudeFormat == "json" || claudeFormat == "stream-json")
+	var claudeOut claudeParsedOutput
+	if structuredClaude && out.Len() <= modelOutputLimit {
+		claudeOut = parseClaudeOutput(claudeFormat, rawOut)
+	}
+	// redactedRunCause composes the bounded, single-line, redacted diagnostic
+	// lifecycle classification sees: a structured Claude error/malformed
+	// envelope is the actual cause even when stderr is empty; otherwise stderr
+	// (or the launch error) is used.
+	redactedRunCause := func() string {
+		detail := ""
+		if structuredClaude {
+			switch {
+			case claudeOut.Malformed != nil:
+				detail = "Claude 输出无效: " + claudeOut.Malformed.Error()
+			case claudeOut.Failure != "":
+				detail = "Claude 返回错误结果: " + claudeOut.Failure
+			}
+		}
+		if detail == "" {
+			detail = strings.ReplaceAll(strings.TrimSpace(errBuf.String()), ep.URL, "[tool endpoint]")
+			if detail == "" && runErr != nil {
+				detail = runErr.Error()
+			}
+		}
+		return redactCause(detail)
 	}
 
 	reply := ""
@@ -755,11 +788,26 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 			retErr = &modelFailure{failf("model", "执行超时（%s）", m.timeout), "model timeout"}
 		} else {
 			outcome = "error"
-			// Surface the actual stderr diagnostic (bounded and redacted), never
-			// just the bare exit code.
-			detail := strings.ReplaceAll(strings.TrimSpace(errBuf.String()), ep.URL, "[tool endpoint]")
+			// Surface the actual diagnostic (bounded and redacted), never just
+			// the bare exit code. For structured Claude output a protocol error
+			// envelope or malformed stdout is the actual diagnostic even when
+			// stderr is empty.
+			detail := ""
+			if structuredClaude {
+				switch {
+				case claudeOut.Malformed != nil:
+					detail = "Claude 输出无效: " + claudeOut.Malformed.Error()
+				case claudeOut.Failure != "":
+					detail = "Claude 返回错误结果: " + claudeOut.Failure
+				}
+			}
 			if detail == "" {
-				detail = runErr.Error()
+				detail = strings.ReplaceAll(strings.TrimSpace(errBuf.String()), ep.URL, "[tool endpoint]")
+				if detail == "" {
+					detail = runErr.Error()
+				} else {
+					detail = detail + " (" + runErr.Error() + ")"
+				}
 			} else {
 				detail = detail + " (" + runErr.Error() + ")"
 			}
@@ -768,13 +816,26 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 			if errors.As(runErr, &exit) {
 				reason = exit.Error()
 			}
-			retErr = &modelFailure{causef("model", m.secrets, errors.New(detail)), reason}
+			retErr = &modelFailure{causef("model", m.secrets, errors.New(redactCause(detail))), reason}
 		}
 	case out.Len() > modelOutputLimit:
 		outcome = "error"
 		retErr = failf("model", "输出超过 %d 字节上限，已拒绝", modelOutputLimit)
 	default:
-		reply = strings.TrimSpace(rawOut)
+		if structuredClaude {
+			switch {
+			case claudeOut.Malformed != nil:
+				outcome = "error"
+				retErr = &modelFailure{causef("model", m.secrets, errors.New(redactCause("Claude 输出无效: "+claudeOut.Malformed.Error()))), "claude output malformed"}
+			case claudeOut.Failure != "":
+				outcome = "error"
+				retErr = &modelFailure{causef("model", m.secrets, errors.New(redactCause("Claude 返回错误结果: "+claudeOut.Failure))), "claude error result"}
+			default:
+				reply = strings.TrimSpace(claudeOut.Reply)
+			}
+		} else {
+			reply = strings.TrimSpace(rawOut)
+		}
 	}
 	// Lifecycle phasing: a failed session round is reported with its phase
 	// (launch / timeout / resume) and keeps the session, the durable state
@@ -827,7 +888,21 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 					}
 				}
 			}
-			if serr := m.session.recordOutput(rawOut); serr != nil {
+			var serr error
+			switch {
+			case cli == intakeNativeClaude && structuredClaude:
+				// Structured stdout is the validated identity source; malformed
+				// output yields no id and keeps the preassigned one.
+				serr = m.session.recordSessionIdentity(claudeOut.SessionID)
+			case cli == intakeNativeClaude:
+				// Plain Claude stdout is assistant text, never an identity
+				// source: the preassigned UUID remains authoritative even if the
+				// reply itself contains JSON that looks like a session event.
+				serr = m.session.recordSessionIdentity("")
+			default:
+				serr = m.session.recordOutput(rawOut)
+			}
+			if serr != nil {
 				// The identity write failed: surface it instead of silently
 				// advancing past a durable-record loss. The in-memory id
 				// (if any) is unchanged, so a retry is a same-session round,
@@ -837,12 +912,16 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 				if retErr == nil {
 					retErr = &modelFailure{lf, "session lifecycle record"}
 				}
-			} else if runErr == nil {
-				if eerr := m.session.confirmEstablished(); eerr != nil && retErr == nil {
+			} else if runErr == nil && retErr == nil {
+				// A failed round (malformed/error output, failed capture or
+				// output limit) never confirms the preassigned identity against
+				// its native file: the next round must not treat it as a
+				// successfully established session.
+				if eerr := m.session.confirmEstablished(); eerr != nil {
 					lf := &lifecycleFailure{Phase: "record", Kind: lifecycleResumeFailed,
 						cause: boundedOneLine(redact(eerr.Error(), m.secrets))}
 					retErr = &modelFailure{lf, "session lifecycle record"}
-				} else if eerr == nil && retErr == nil {
+				} else {
 					// Record the effective model after a successful round
 					// (native evidence when present, else the configured
 					// argv model). Persistence failures surface as a bounded
