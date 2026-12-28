@@ -1,6 +1,7 @@
 package team
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -28,10 +29,13 @@ type memberSession struct {
 	facts         memberSessionFacts
 	hostConfig    [32]byte
 	hostAuth      string
+	pendingRotate string
+	contextBytes  int64
+	contextTurns  int
 }
 
 func (s *toolSession) prepareMemberSession(argv []string, cwd string) (*memberSession, error) {
-	if s.me.role != "worker" || s.idleBoard || s.reviewReply {
+	if (s.me.role != "worker" && s.me.role != "lead") || s.idleBoard || s.reviewReply {
 		return nil, nil
 	}
 	t, m := s.team, s.me
@@ -41,13 +45,15 @@ func (s *toolSession) prepareMemberSession(argv []string, cwd string) (*memberSe
 	}
 	t.mu.Lock()
 	current := m.nativeSession
-	if cli == "" {
+	if cli == "" && !m.stopped && m.nativeEpoch == s.nativeEpoch {
+		m.nativeHandoff.clear()
+		m.nativeHandoff = nil
 		m.nativeSession = nil
 	}
 	changed := m.stopped || m.nativeEpoch != s.nativeEpoch
 	t.mu.Unlock()
 	if changed {
-		return nil, errors.New("worker session changed during launch preparation")
+		return nil, fmt.Errorf("%s session changed during launch preparation", m.role)
 	}
 	if cli == "" {
 		return nil, nil
@@ -60,24 +66,32 @@ func (s *toolSession) prepareMemberSession(argv []string, cwd string) (*memberSe
 	hostConfig := memberModelConfig(cli)
 	if current != nil && !current.rebuild && current.key == key && current.cwd == cwd && current.hostConfig == hostConfig {
 		file, err := current.findFile(current.id)
-		if err != nil {
-			return nil, fmt.Errorf("verify member native session: %w", err)
-		}
-		if file != "" && (current.file == "" || current.file == file) {
-			current.file = file
-			return current, nil
-		}
-		if current.file == "" {
-			// A transient first-round failure can precede file creation.
-			// Reuse the prepared directory unless it too disappeared.
-			if info, err := os.Lstat(current.dir); err == nil && info.IsDir() {
-				return current, nil
-			} else if err != nil && !os.IsNotExist(err) {
-				return nil, err
+		switch {
+		case err != nil:
+			if current.pendingRotate == "" {
+				return nil, fmt.Errorf("verify member native session: %w", err)
 			}
+			s.memberSessionNote(current, "verify native state for pointer handoff: "+err.Error())
+		case file != "" && (current.file == "" || current.file == file):
+			current.file = file
+			if current.pendingRotate == "" {
+				return current, nil
+			}
+			s.rotateMemberSession(current, argv, true)
+		default:
+			if current.file == "" {
+				// A transient first-round failure can precede file creation.
+				// Reuse the prepared directory unless it too disappeared.
+				if info, err := os.Lstat(current.dir); err == nil && info.IsDir() {
+					return current, nil
+				} else if err != nil && !os.IsNotExist(err) {
+					return nil, err
+				}
+			}
+			s.memberSessionNote(current, "native state file is missing; rebuilding")
 		}
-		s.memberSessionNote(current, "native state file is missing; rebuilding")
 	}
+	s.rotateMemberSession(current, argv, false)
 
 	// Hex encoding keeps distinct IDs distinct even on case-insensitive
 	// filesystems, including reserved Windows names and trailing periods.
@@ -127,7 +141,7 @@ func (s *toolSession) prepareMemberSession(argv []string, cwd string) (*memberSe
 	// A reset or withdrawal may have landed while the directory was being
 	// assembled. Leave its files available for evidence and refuse that launch.
 	if m.nativeSession != current || m.stopped || m.nativeEpoch != s.nativeEpoch {
-		return nil, errors.New("worker session changed during launch preparation")
+		return nil, fmt.Errorf("%s session changed during launch preparation", m.role)
 	}
 	m.nativeSession = g
 	return g, nil
@@ -135,8 +149,12 @@ func (s *toolSession) prepareMemberSession(argv []string, cwd string) (*memberSe
 
 func (s *toolSession) memberSessionNote(g *memberSession, cause string) {
 	if s.team.sink != nil {
+		label := "Worker"
+		if s.me.role == "lead" {
+			label = "Lead"
+		}
 		s.team.logBestEffort(s.logContext(), s.me.id, s.me.role, "note", "",
-			fmt.Sprintf("Worker native session g%d (%s): %s", g.number, g.cli,
+			fmt.Sprintf("%s native session g%d (%s): %s", label, g.number, g.cli,
 				s.team.modelCallCause(errors.New(cause))))
 	}
 }
@@ -144,15 +162,15 @@ func (s *toolSession) memberSessionNote(g *memberSession, cause string) {
 // Complete only after the process has exited. A round that failed may have
 // written its first session file, but remains on the bootstrap prompt until
 // a successful round has established the session.
-func (s *toolSession) completeMemberSession(id, stdout string, runErr error) {
+func (s *toolSession) completeMemberSession(id, stdout string, runErr error) memberContext {
 	g := s.native
-	if g == nil {
-		return
+	if g == nil || s.handoff != nil {
+		return memberContext{}
 	}
 	if runErr != nil && g.file != "" && s.ctx.Err() == nil && !protocol.IsTransient(runErr) && memberSessionStateError(runErr.Error()) {
 		g.rebuild = true
 		s.memberSessionNote(g, "resume failed; rebuilding on the next turn: "+runErr.Error())
-		return
+		return memberContext{}
 	}
 	if g.cli == nativeCLICodex && id == "" && g.id == "" {
 		id = codexOutputThread(stdout)
@@ -164,24 +182,25 @@ func (s *toolSession) completeMemberSession(id, stdout string, runErr error) {
 		if id != "" && g.id != id {
 			g.rebuild = true
 			s.memberSessionNote(g, "CLI returned a different session identity; rebuilding")
-			return
+			return memberContext{}
 		}
 		id = g.id
 	}
 	file, err := g.findFile(id)
 	if err != nil {
 		s.memberSessionNote(g, "native state verification failed: "+err.Error())
-		return
+		return memberContext{}
 	}
 	if file == "" {
 		if runErr == nil {
 			s.memberSessionNote(g, "native session was not established; no matching state file")
 			g.rebuild = true
 		}
-		return
+		return memberContext{}
 	}
 	g.id, g.file = id, file
-	if model := g.latestModel(); model != "" {
+	observed := g.readContext(s.contextLaunch)
+	if model := observed.model; model != "" {
 		if g.model != "" && g.model != model {
 			g.rebuild = true
 			s.memberSessionNote(g, "effective model changed; rebuilding on the next turn")
@@ -191,7 +210,15 @@ func (s *toolSession) completeMemberSession(id, stdout string, runErr error) {
 	if runErr == nil {
 		g.established = true
 		g.facts = s.nativeFacts
+		t, m := s.team, s.me
+		t.mu.Lock()
+		if m.nativeHandoff != nil && m.nativeSession == g && m.nativeEpoch == s.nativeEpoch {
+			m.nativeHandoff.clear()
+			m.nativeHandoff = nil
+		}
+		t.mu.Unlock()
 	}
+	return observed
 }
 
 func memberSessionStateError(cause string) bool {
@@ -220,4 +247,24 @@ func memberSessionStateError(cause string) bool {
 func (m *member) invalidateNativeSession() {
 	m.nativeEpoch++
 	m.nativeSession = nil
+	m.nativeHandoff.clear()
+	m.nativeHandoff = nil
+}
+
+// invalidateLeadNativeSession forces the Lead onto a fresh native session
+// generation with a full bootstrap at major phase boundaries (such as a
+// returned delivery review), so stale working memory cannot pollute the new
+// delivery round.
+func (t *team) invalidateLeadNativeSession(ctx context.Context, reason string) {
+	t.mu.Lock()
+	lead := t.members["lead"]
+	rotated := false
+	if lead != nil && (lead.nativeSession != nil || lead.nativeHandoff != nil) {
+		lead.invalidateNativeSession()
+		rotated = true
+	}
+	t.mu.Unlock()
+	if rotated && t.sink != nil {
+		_ = t.logf(ctx, "lead", "lead", "context_rotation", "", reason)
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/ai-daming/clickvibe/apps/internal/fileopen"
+	"golang.org/x/sys/windows"
 )
 
 // nonblockFlag is the no-op on Windows: opening a named pipe there does not
@@ -18,4 +19,10 @@ const nonblockFlag = 0
 // O_NONBLOCK on Unix). The caller closes the file.
 func openReadNoFollow(path string) (*os.File, error) {
 	return fileopen.ReadNoFollow(path)
+}
+
+func checkEvidenceSingleLink(f *os.File, _ os.FileInfo) bool {
+	var info windows.ByHandleFileInformation
+	err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &info)
+	return err == nil && info.NumberOfLinks == 1
 }

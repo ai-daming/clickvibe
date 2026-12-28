@@ -260,6 +260,17 @@ export default function ProjectRules({
           项目规则只决定是否需要人工审批；单个候选的审批原因按当前变更与规则匹配后单独展示。任何交付都仍需独立评审、托管检查与合入条件约束。
         </span>
       </p>
+      <p className="text-inkMuted">
+        项目检查可关联本次计划与测试结果。{' '}
+        <a
+          href="https://github.com/ai-daming/clickvibe/blob/dev/docs/project-check-evidence.md"
+          className="text-accent underline underline-offset-2"
+          target="_blank"
+          rel="noreferrer"
+        >
+          测试证据接入指南
+        </a>
+      </p>
       {issues.length > 0 && (
         <div
           data-testid="project-rules-warning"

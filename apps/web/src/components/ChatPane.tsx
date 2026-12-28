@@ -8,7 +8,7 @@ import { conflictMessage, outcomeUnknown } from '../lib/writeintent'
 import type { ApprovalProps } from './ApproveButton'
 import ChatHeader from './ChatHeader'
 import ChatTimeline, { type BodyTabHint } from './ChatTimeline'
-import { currentQuestionText, issueNotice, itemWaitId, scopedChatItem, type DetailReadTracker } from './chatIssueState'
+import { canResumeItem, currentQuestionText, issueNotice, itemWaitId, scopedChatItem, type DetailReadTracker } from './chatIssueState'
 import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionStore'
 import { useBodyDecision } from './useBodyDecision'
 import { draftKey, pendingDraft, pendingTalk, useIntakeOperation } from './intakeOperation'
@@ -443,9 +443,11 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
     detailRead,
   })
 
+  const actionsDisabled = actionBusy || !!pendingAction || bodyDecision.busy
+
   return (
     <section aria-label="对话" className="flex h-full min-h-0 flex-col">
-      <ChatHeader conv={conv} item={item} modelEnabled={modelEnabled} actionBusy={actionBusy || !!pendingAction || bodyDecision.busy} onAction={doAction} onOpenIssue={onOpenIssue} />
+      <ChatHeader conv={conv} item={item} modelEnabled={modelEnabled} actionBusy={actionsDisabled} onAction={doAction} onOpenIssue={onOpenIssue} />
       <ChatTimeline
         conv={conv}
         round={intake.liveRound ?? conv.round}
@@ -484,9 +486,22 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         )}
         {resultNotice && (
           <div className="space-y-1 rounded-xl bg-surfaceRaised px-3 py-2 text-sm ring-1 ring-line" role="status" data-testid={resultNotice.question ? 'decision-waiting' : 'decision-result'}>
-            <p className="font-medium">{resultNotice.title}</p>
-            {resultNotice.question && <p className="whitespace-pre-wrap">{resultNotice.question}</p>}
-            {resultNotice.detail && <p className="whitespace-pre-wrap">{resultNotice.detail}</p>}
+            <div className="flex items-center justify-between gap-2">
+              <p className="font-medium">{resultNotice.title}</p>
+              {canResumeItem(item) && (
+                <button
+                  key={JSON.stringify([item?.status, item?.pr?.head, waitId])}
+                  type="button"
+                  disabled={actionsDisabled}
+                  onClick={() => void doAction('resume')}
+                  className="shrink-0 rounded-lg bg-accent px-3 py-1.5 font-medium text-white disabled:opacity-50"
+                >
+                  恢复工单
+                </button>
+              )}
+            </div>
+            {resultNotice.question && <p className="whitespace-pre-wrap break-words">{resultNotice.question}</p>}
+            {resultNotice.detail && <p className="whitespace-pre-wrap break-words">{resultNotice.detail}</p>}
             {resultNotice.next && <p className="text-inkMuted">{resultNotice.next}</p>}
           </div>
         )}

@@ -223,6 +223,7 @@ export function outcomeLabel(outcome: string | undefined): string {
       interrupted: '已中断',
       delivered: '已送达',
       failed: '失败',
+      evidence_failed: '测试证据有缺口',
     }[outcome] ?? outcome
   return label === outcome ? outcome : `${label}（${outcome}）`
 }

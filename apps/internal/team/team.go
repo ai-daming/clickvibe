@@ -201,6 +201,7 @@ type member struct {
 	groupHistory []msg
 
 	nativeSession    *memberSession
+	nativeHandoff    *memberHandoff
 	nativeGeneration int // guarded by team.mu
 	nativeEpoch      int // invalidates an attempt prepared before reset or withdrawal
 }
@@ -251,6 +252,8 @@ type team struct {
 	checksDesc string
 	oldRef     string // expected task branch tip before publication
 
+	checkTestScopes []string
+
 	approval    *roundBinding    // the reviewer's standing approve of one exact round
 	approvalMsg string           // the approval message that approval carries
 	approvalRec *protocol.Review // the approving round's full record
@@ -288,6 +291,7 @@ type team struct {
 	evdSeq         map[string]int    // per-kind per-member evidence record sequences (#642, tools.go); guarded by mu
 	execObsMu      sync.Mutex        // guards the bounded recent execution facts (#824)
 	execObs        []ExecObservation // recent execution facts, oldest first, kept for reviewer handoff (#824)
+	checkObs       []ExecObservation // current review's project test evidence, retained across unrelated commands
 	pvEvidenceMu   sync.Mutex
 	pvEvidence     []platformVerifyRecord // recent cv_platform_verify outcomes, oldest first, kept for reviewer handoff (#828)
 	logErr         error
@@ -2045,7 +2049,7 @@ func (t *team) invalidateApproval() {
 		return
 	}
 	cur := roundBinding{cand: t.approval.cand, base: t.job.Base, digest: t.job.Digest,
-		spec: t.spec, checks: checkSet(t.job.Project.Checks), adopted: len(t.adopted)}
+		spec: t.spec, checks: t.job.Project.CheckFingerprint(), adopted: len(t.adopted)}
 	if *t.approval != cur {
 		t.approval, t.approvalMsg, t.approvalRec = nil, "", nil
 	}
@@ -2056,7 +2060,7 @@ func (t *team) binding(cand string) roundBinding {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return roundBinding{cand: cand, base: t.job.Base, digest: t.job.Digest, spec: t.spec,
-		checks: checkSet(t.job.Project.Checks), adopted: len(t.adopted)}
+		checks: t.job.Project.CheckFingerprint(), adopted: len(t.adopted)}
 }
 
 // ensureNetChange refuses to publish a candidate whose tree is identical to
@@ -2779,17 +2783,23 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 	if t.guard.rotateBytes > 0 && len(hist) > 0 && b.Len()+historyLen(hist)+tail.Len() > t.guard.rotateBytes {
 		hist = t.rotateContext(ctx, m, contextRotatedNote)
 	}
+	historyStart := b.Len()
 	if len(hist) > 0 {
 		fmt.Fprintf(&b, "\n# History\n\n")
 		for _, h := range hist {
 			fmt.Fprintf(&b, "- %s\n", h)
 		}
 	}
+	historyEnd := b.Len()
 	b.WriteString(tail.String())
 	// The whole prompt travels to the model CLI's stdin, which rejects
 	// anything that is not valid UTF-8: sanitizing here is the last line of
 	// defense after per-message truncation and external-output cleanup.
-	fullInput := sanitizeUTF8(b.String())
+	fullInput := b.String()
+	cleanInput := fullInput
+	if m.role == "worker" && historyStart != historyEnd {
+		cleanInput = fullInput[:historyStart] + fullInput[historyEnd:]
+	}
 	timeout := defTimeout
 	if t.models.TimeoutSeconds > 0 {
 		timeout = time.Duration(t.models.TimeoutSeconds) * time.Second
@@ -2866,23 +2876,25 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 			inbox = append(inbox, fresh...)
 		}
 		if len(fresh) != 0 {
-			fullInput += "\n# Additional inbox\n" + sanitizeUTF8(renderInbox(fresh))
+			addition := "\n# Additional inbox\n" + renderInbox(fresh)
+			fullInput += addition
+			cleanInput += addition
 		}
-		cctx, cancel := context.WithTimeout(ctx, timeout)
-		session := newSession(cctx, t, m, reply)
+		session := newSession(ctx, t, m, reply)
 		session.reviewReply = reviewDialogue != nil
 		session.cand = cand
 		session.attempt = i + 1
 		session.native, err = session.prepareMemberSession(candArgv, m.wt)
 		if err != nil {
-			cancel()
 			session.finishInput(true)
 			return operation{}, t.modelCallFailure(fmt.Errorf("CLI state: %w", err))
 		}
-		in := fullInput
+		cctx, cancel := context.WithTimeout(ctx, timeout)
+		session.ctx = cctx
+		in := sanitizeUTF8(fullInput)
 		if session.native != nil {
 			session.nativeFacts = t.memberSessionFacts(cctx, m, session.native)
-			in = session.memberSessionInput(fullInput, inbox)
+			in = session.memberSessionInput(in, inbox, cleanInput)
 		}
 		// Log the actual prompt before starting the CLI, including failed launches.
 		if logErr := t.logModel(ctx, m.id, m.role, "model_in", in); logErr != nil {
