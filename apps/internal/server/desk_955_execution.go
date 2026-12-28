@@ -181,43 +181,43 @@ func deskStaleError(revision, current p.DeskRevision) *p.DeskError {
 	}}}
 }
 
-// deskInFlight tracks the create attempts that are currently dispatched
-// (admitted, persisted, write still running or its recording pending), in
-// process. It closes the one window the durable record alone cannot: a
-// concurrent prepare must never re-admit an item whose write is still in
-// flight, even when the backend's marker search misses (a Local store can
-// hide a landed write; a laggy backend hides any). The registry is
-// process-local by design: after a real restart it is empty and recovery
-// settles the attempt read-only from the persisted AttemptFacts. It never
-// blocks a new authorization or an independent item — only the one item
-// whose attempt is active.
-var (
-	deskInFlightMu sync.Mutex
-	deskInFlight   = map[string]int{}
-)
-
+// deskFlight tracks the create attempts that are currently dispatched
+// (admitted, persisted, write still running or its recording pending), on
+// this Server instance. It closes the one window the durable record alone
+// cannot: a concurrent prepare must never re-admit an item whose write is
+// still in flight, even when the backend's marker search misses (a Local
+// store can hide a landed write; a laggy backend hides any). The registry
+// is process- and instance-local by design: after a real restart it is
+// empty and recovery settles the attempt read-only from the persisted
+// AttemptFacts. It never blocks a new authorization or an independent
+// item — only the one item whose attempt is active.
 func deskFlightKey(project, series, key string) string {
 	return deskSeriesID(project, series) + "/" + key
 }
 
-func deskFlightBegin(project, series, key string, attempt int) {
-	deskInFlightMu.Lock()
-	defer deskInFlightMu.Unlock()
-	deskInFlight[deskFlightKey(project, series, key)] = attempt
+func (s *Server) deskFlightBegin(project, series, key string, attempt int) {
+	if s.deskFlight == nil {
+		s.deskFlightMu.Lock()
+		s.deskFlight = map[string]int{}
+		s.deskFlightMu.Unlock()
+	}
+	s.deskFlightMu.Lock()
+	defer s.deskFlightMu.Unlock()
+	s.deskFlight[deskFlightKey(project, series, key)] = attempt
 }
 
-func deskFlightEnd(project, series, key string) {
-	deskInFlightMu.Lock()
-	defer deskInFlightMu.Unlock()
-	delete(deskInFlight, deskFlightKey(project, series, key))
+func (s *Server) deskFlightEnd(project, series, key string) {
+	s.deskFlightMu.Lock()
+	defer s.deskFlightMu.Unlock()
+	delete(s.deskFlight, deskFlightKey(project, series, key))
 }
 
 // deskFlightActive returns the attempt ordinal currently dispatched for
-// the item, or 0 when none is.
-func deskFlightActive(project, series, key string) int {
-	deskInFlightMu.Lock()
-	defer deskInFlightMu.Unlock()
-	return deskInFlight[deskFlightKey(project, series, key)]
+// the item on this Server, or 0 when none is.
+func (s *Server) deskFlightActive(project, series, key string) int {
+	s.deskFlightMu.Lock()
+	defer s.deskFlightMu.Unlock()
+	return s.deskFlight[deskFlightKey(project, series, key)]
 }
 
 // deskTransact runs one short durable state transition of the series
@@ -469,7 +469,7 @@ func (s *Server) deskReconcileUnknown(ctx context.Context, project, series, key 
 				if r.State != p.DeskItemUnknown {
 					return
 				}
-				if a := deskFlightActive(project, series, key); a > 0 && a == r.Attempt {
+				if a := s.deskFlightActive(project, series, key); a > 0 && a == r.Attempt {
 					// The recorded attempt is dispatched right now: its
 					// outcome is simply not known yet, never a final miss.
 					r.Warnings = []string{"the recorded attempt is still in flight; the marker miss is not a fact yet"}
@@ -496,7 +496,7 @@ func (s *Server) deskReconcileUnknown(ctx context.Context, project, series, key 
 		if cur.State != p.DeskItemUnknown {
 			return
 		}
-		if a := deskFlightActive(project, series, key); a > 0 && a == cur.Attempt {
+		if a := s.deskFlightActive(project, series, key); a > 0 && a == cur.Attempt {
 			// The recorded attempt is still dispatched: its own recording
 			// transaction settles the outcome; reconciliation stays out.
 			return
@@ -633,8 +633,8 @@ func (s *Server) deskPrepareItem(ctx context.Context, scope p.DeskScope, revisio
 	}
 	// The dispatched write is in flight: while it runs, no other operation
 	// may settle this item from a search miss.
-	deskFlightBegin(scope.Project, scope.SeriesKey, key, attemptOrdinal)
-	defer deskFlightEnd(scope.Project, scope.SeriesKey, key)
+	s.deskFlightBegin(scope.Project, scope.SeriesKey, key, attemptOrdinal)
+	defer s.deskFlightEnd(scope.Project, scope.SeriesKey, key)
 
 	// 2. The dispatched write, outside every lock. It replays the exact
 	// attempted content persisted in step 1. The write gate travels in the
@@ -853,6 +853,18 @@ func (s *Server) deskVerifyReleaseGroup(ctx context.Context, st *deskSeriesState
 				fails[key] = "the durable create record does not match the recorded issue"
 				continue
 			}
+		}
+		if !hasTemporaryIgnore(current) {
+			if rcptIgnoreRemoved, e := deskRequestReceipt(s.root, st.Project, rec.Intent.RequestID); e == nil && rcptIgnoreRemoved.IgnoreRemoved {
+				// This request's own removal already landed and its
+				// readback confirmed the absence (the desk release receipt
+				// may never have persisted, e.g. a crash before the
+				// append): a legitimate recovery, verified by the original
+				// attempt's persisted release credential.
+				continue
+			}
+			fails[key] = "the fresh read no longer carries " + p.TemporaryIgnoreLabel + " and this request has no confirmed removal; the label was changed outside the desk flow — verify the backend"
+			continue
 		}
 		for _, dep := range rec.DependsOn {
 			if depID := ids[dep]; depID != "" && !deskHasDependsOnRef(current.Body, st.Project, depID) {
@@ -1081,6 +1093,18 @@ func (s *Server) deskReleaseItem(ctx context.Context, scope p.DeskScope, revisio
 		res.Warnings = append(res.Warnings, "the fresh read lacks the required label; the label was left unchanged")
 		return res, nil
 	}
+	if !hasTemporaryIgnore(current) {
+		if rcpt.IgnoreRemoved {
+			// This request's own removal already landed and its readback
+			// confirmed the absence (the desk release receipt may never
+			// have persisted): the recovery records the release from the
+			// persisted credential and the fresh facts — no write.
+			out, rcOut := s.deskRecordReleaseOutcome(ctx, scope, revision, key, rec.Intent.RequestID, current)
+			return out, rcOut
+		}
+		res.Warnings = append(res.Warnings, "the fresh read no longer carries "+p.TemporaryIgnoreLabel+" and this request has no confirmed removal; the label was changed outside the desk flow — verify the backend; the label was left unchanged")
+		return res, nil
+	}
 	ids := deskResolvedIDs(st)
 	for _, dep := range rec.DependsOn {
 		if depID := ids[dep]; depID != "" && !deskHasDependsOnRef(current.Body, scope.Project, depID) {
@@ -1103,12 +1127,47 @@ func (s *Server) deskReleaseItem(ctx context.Context, scope p.DeskScope, revisio
 		res.Warnings = append(res.Warnings, "the ignore label is still in place: "+deskBounded(e))
 		return res, nil
 	}
-	rc := p.DeskReceipt{Key: key, IssueID: rec.IssueID, Op: p.DeskReceiptRelease, Revision: revision, At: time.Now()}
+	return s.deskRecordReleaseOutcome(ctx, scope, revision, key, rec.Intent.RequestID, released)
+}
+
+// deskRequestReceipt reads the durable request receipt of one desk item's
+// create request. The receipt's IgnoreRemoved flag is the original
+// attempt's persisted release credential: it is set only after THIS
+// request's removal landed and a fresh readback confirmed the absence.
+func deskRequestReceipt(root, project, requestID string) (requestReceipt, error) {
+	data, e := os.ReadFile(deskReceiptPath(root, project, requestID))
+	if e != nil {
+		return requestReceipt{}, e
+	}
+	var rcpt requestReceipt
+	if e := json.Unmarshal(data, &rcpt); e != nil {
+		return requestReceipt{}, e
+	}
+	return rcpt, nil
+}
+
+// deskResolvedIDs collects the exact issue IDs the series currently knows.
+func deskResolvedIDs(st *deskSeriesState) map[string]string {
+	ids := map[string]string{}
+	for key, rec := range st.Items {
+		if rec.IssueID != "" {
+			ids[key] = rec.IssueID
+		}
+	}
+	return ids
+}
+
+// deskRecordReleaseOutcome merges one completed release (already verified
+// by the fresh readback) into the series state by attempt identity. It is
+// the single recording path for both the ordinary removal and the recovery
+// of a removal whose receipt never persisted.
+func (s *Server) deskRecordReleaseOutcome(ctx context.Context, scope p.DeskScope, revision p.DeskRevision, key, requestID string, released p.Issue) (p.DeskItemResult, *p.DeskReceipt) {
+	rc := p.DeskReceipt{Key: key, IssueID: released.ID, Op: p.DeskReceiptRelease, Revision: revision, At: time.Now()}
 	out := p.DeskItemResult{Key: key, State: p.DeskItemReleased, IssueID: released.ID}
 	var rcOut *p.DeskReceipt = &rc
-	e = s.deskTransact(ctx, scope.Project, scope.SeriesKey, func(stNow *deskSeriesState) {
+	e := s.deskTransact(ctx, scope.Project, scope.SeriesKey, func(stNow *deskSeriesState) {
 		cur, ok := stNow.Items[key]
-		if !ok || cur.Intent.RequestID != rec.Intent.RequestID {
+		if !ok || cur.Intent.RequestID != requestID {
 			// The attempt identity does not match the current record: a
 			// newer authorization owns this key. The dispatched removal may
 			// have landed on the backend — its fact stays in the request
@@ -1141,15 +1200,4 @@ func (s *Server) deskReleaseItem(ctx context.Context, scope p.DeskScope, revisio
 		return out, nil
 	}
 	return out, rcOut
-}
-
-// deskResolvedIDs collects the exact issue IDs the series currently knows.
-func deskResolvedIDs(st *deskSeriesState) map[string]string {
-	ids := map[string]string{}
-	for key, rec := range st.Items {
-		if rec.IssueID != "" {
-			ids[key] = rec.IssueID
-		}
-	}
-	return ids
 }

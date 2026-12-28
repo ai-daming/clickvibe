@@ -1488,3 +1488,129 @@ func TestDeskPrepareActiveAttemptRepeatCallAndRestart(t *testing.T) {
 		t.Fatalf("the adopted item must stay ignored, got %q err %v", j.Claim, err)
 	}
 }
+
+// TestDeskReleaseExternalLabelChangeRefusesGroup proves the whole-group
+// gate covers the current temporary-ignore label: when an external change
+// strips one item's ignore label while it is still recorded created, a
+// release request naming only the healthy item is refused with the
+// external-change risk reported and no label touched.
+func TestDeskReleaseExternalLabelChangeRefusesGroup(t *testing.T) {
+	t.Parallel()
+	s, h, _ := withTempIgnoreServer(t, "ready")
+	h.fixture.issues = nil
+	ctx := t.Context()
+
+	items := []p.DeskItemIntent{
+		deskItem("A", "first", "do A", "rA"),
+		deskItem("B", "second", "do B", "rB"),
+	}
+	scope := deskSeedSeries(t, s, "cl-1", 1, items, nil)
+	if _, err := s.DeskPrepare(ctx, scope, 1); err != nil {
+		t.Fatal(err)
+	}
+	bid := deskState(t, s, scope).Items["B"].IssueID
+
+	// An out-of-band edit strips B's ignore label; the request has no
+	// confirmed removal of its own.
+	h.externalRemoveLabel(bid, p.TemporaryIgnoreLabel)
+	before := h.removeCount()
+	rel, err := s.DeskRelease(ctx, p.DeskReleaseRequest{Scope: scope, Revision: 1, Keys: []string{"A"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotA := deskFindResult(rel.Items, "A")
+	if gotA.State == p.DeskItemReleased || len(gotA.Warnings) == 0 || !strings.Contains(gotA.Warnings[0], "outside the desk flow") {
+		t.Fatalf("A = %+v, want the external-change risk and no release", gotA)
+	}
+	if h.removeCount() != before {
+		t.Fatalf("an externally changed group item must touch no label (removes=%d)", h.removeCount()-before)
+	}
+	// The stripped issue is exposed to claiming already — that is exactly
+	// the risk being reported; the desk flow itself released nothing, and
+	// A stays ignored and unclaimable (the claim entry can only hand out
+	// the exposed B).
+	if j, err := s.Claim(ctx); err != nil || j.Claim == "" || j.Issue.ID == gotA.IssueID {
+		t.Fatalf("only the externally exposed B may be claimable, got %q (A=%q) err %v", j.Issue.ID, gotA.IssueID, err)
+	}
+}
+
+// TestDeskReleaseReceiptLostRecoveryNotBlocked proves the restart recovery
+// for a release whose desk receipt never persisted: this request's own
+// removal landed and the request receipt records the confirmed removal
+// (the original attempt's persisted release credential), so the release
+// completes from facts without a second write; an external strip without
+// that credential stays refused.
+func TestDeskReleaseReceiptLostRecoveryNotBlocked(t *testing.T) {
+	t.Parallel()
+	s, h, _ := withTempIgnoreServer(t, "ready")
+	h.fixture.issues = nil
+	ctx := t.Context()
+
+	items := []p.DeskItemIntent{
+		deskItem("A", "first", "do A", "rA"),
+		deskItem("B", "second", "do B", "rB"),
+	}
+	scope := deskSeedSeries(t, s, "cl-1", 1, items, nil)
+	if _, err := s.DeskPrepare(ctx, scope, 1); err != nil {
+		t.Fatal(err)
+	}
+	st := deskState(t, s, scope)
+	aid, bid := st.Items["A"].IssueID, st.Items["B"].IssueID
+
+	// A's removal landed under its own request credential (as a previous
+	// release run would have), but the desk release receipt is lost.
+	if _, err := s.RemoveTemporaryIgnore(ctx, deskProject, aid, "rA"); err != nil {
+		t.Fatalf("seed confirmed removal: %v", err)
+	}
+	rcpt, err := deskRequestReceipt(s.root, deskProject, "rA")
+	if err != nil || !rcpt.IgnoreRemoved {
+		t.Fatalf("request receipt must record the confirmed removal: %+v err %v", rcpt, err)
+	}
+	receiptsBefore, _, err := s.deskLoadReceipts(scope.Project, scope.SeriesKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var releaseReceipts int
+	for _, r := range receiptsBefore {
+		if r.Op == p.DeskReceiptRelease {
+			releaseReceipts++
+		}
+	}
+	if releaseReceipts != 0 {
+		t.Fatalf("seed left %d release receipts, want none", releaseReceipts)
+	}
+
+	// The recovery release records A from facts without a second write;
+	// B, whose label was stripped externally without any confirmed
+	// removal, refuses the call — so run them one at a time.
+	relA, err := s.DeskRelease(ctx, p.DeskReleaseRequest{Scope: scope, Revision: 1, Keys: []string{"A"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotA := deskFindResult(relA.Items, "A")
+	if gotA.State != p.DeskItemReleased || len(relA.Receipts) != 1 {
+		t.Fatalf("A = %+v receipts %+v, want the recovery recorded as released with its receipt", gotA, relA.Receipts)
+	}
+	removes := h.removeCount() // exactly the seeded removal
+	if j, err := s.Claim(ctx); err != nil || j.Issue.ID != aid {
+		t.Fatalf("recovered A must be claimable, got %q %v", j.Issue.ID, err)
+	}
+
+	// B's label was changed outside the desk flow: the same release is
+	// refused with the risk and writes nothing.
+	h.externalRemoveLabel(bid, p.TemporaryIgnoreLabel)
+	relB, err := s.DeskRelease(ctx, p.DeskReleaseRequest{Scope: scope, Revision: 1, Keys: []string{"B"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotB := deskFindResult(relB.Items, "B")
+	if gotB.State == p.DeskItemReleased || len(gotB.Warnings) == 0 || !strings.Contains(gotB.Warnings[0], "outside the desk flow") {
+		t.Fatalf("B = %+v, want the external-change risk and no release", gotB)
+	}
+	if h.removeCount() != removes {
+		t.Fatalf("an externally stripped label must not be written (removes=%d want %d)", h.removeCount(), removes)
+	}
+	if st = deskState(t, s, scope); st.Items["A"].State != p.DeskItemReleased {
+		t.Fatalf("A = %+v, want the recovery preserved", st.Items["A"])
+	}
+}
