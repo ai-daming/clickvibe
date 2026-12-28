@@ -125,6 +125,12 @@ export default function TeamMemberDetail({
           <Badge tone="info">{memberRoleLabel(member)}</Badge>
           {member.active && <Badge tone="ok">当前在岗</Badge>}
         </div>
+        {member.goal && (
+          <p className="break-words text-xs">
+            <span className="text-inkMuted">目标：</span>
+            <span>{member.goal}</span>
+          </p>
+        )}
         <p className="break-all text-xs text-inkMuted">
           成员 ID {member.id || '未记录'} · 运行标记 {member.session || '未记录（历史记录）'}
         </p>
