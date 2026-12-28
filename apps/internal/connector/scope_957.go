@@ -73,6 +73,11 @@ type StartGroup struct {
 type ScopeItemOutcome struct {
 	LocalID string                 `json:"local_id"`
 	Key     string                 `json:"key,omitempty"`
+	// Title is the durable item title captured from the exact authorizing
+	// scope at group append. Groups never join the current ActiveScope by
+	// local ID (IDs repeat across starts); adapters use this title, else
+	// the issue title by the actual issue ID.
+	Title string `json:"title,omitempty"`
 	State   protocol.DeskItemState `json:"state"`
 	// IssueID is the actual issue this item created or reused.
 	IssueID string `json:"issue_id,omitempty"`
@@ -110,4 +115,19 @@ func (g StartGroup) CountReleased() int {
 		}
 	}
 	return n
+}
+
+// HasConfirmedCreates reports whether the group holds at least one item
+// whose creation or adoption is a confirmed fact (a real issue ID, not
+// withdrawn). Adapters use it to never report「本次未创建」when partial
+// success already happened (#957).
+func (g StartGroup) HasConfirmedCreates() bool {
+	for _, it := range g.Items {
+		if !it.Withdrawn && it.IssueID != "" && (it.State == protocol.DeskItemCreated ||
+			it.State == protocol.DeskItemReused || it.State == protocol.DeskItemReleased ||
+			it.State == protocol.DeskItemPartiallyReleased) {
+			return true
+		}
+	}
+	return false
 }
