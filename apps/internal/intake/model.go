@@ -796,6 +796,13 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 		if err != nil {
 			return fail("error", causef("model", m.secrets, err))
 		}
+		// #1016 F2: a per-call (sessionless or isolated-intent) launch with a
+		// supported CLI owns the same trusted identity as a durable round —
+		// intakePrivateCLI derives its state from this exact CLI (the same
+		// CommandName the grant hook receives), so the manifest-linked host
+		// entries of the just-provisioned state are collected under it and
+		// readable on macOS instead of being silently dropped.
+		stateCLI = cli
 	}
 	env, toolPath, merr := modelEnv(dir)
 	if merr != nil {
