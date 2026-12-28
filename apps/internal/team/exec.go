@@ -1049,10 +1049,19 @@ func checkCommand(argv []string) string {
 
 func (t *team) checks(ctx context.Context, wt, phase string) error {
 	journal := t.evidenceJournalOf()
-	var passed []string
-	for i, argv := range t.job.Project.Checks {
+	t.mu.Lock()
+	baseline, project := t.job.Base, t.job.Project
+	if baseline == "" && len(project.CheckEvidence) == 0 {
+		baseline = t.base
+	}
+	t.mu.Unlock()
+	if err := project.ValidateCheckEvidence(); err != nil {
+		return err
+	}
+	var passed, scopes []string
+	for i, argv := range project.Checks {
 		desc := fmt.Sprintf("check %d (%s)", i, checkCommand(argv))
-		location := fmt.Sprintf(" at %s in %s", t.base, wt)
+		location := fmt.Sprintf(" at %s in %s", baseline, t.checkWorkdirLabel(wt))
 		timeout := defTimeout
 		if t.models.TimeoutSeconds > 0 {
 			timeout = time.Duration(t.models.TimeoutSeconds) * time.Second
@@ -1066,7 +1075,13 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 		// the old path and production offers no switch to disable capture.
 		ident := EvidenceIdent{Kind: EvidenceCheck, Session: t.session, Member: "@checks",
 			Role: "system", Deleg: 0, Seq: t.nextCheckEvidenceSeq("@checks"), Inst: t.evidenceInstance()}
-		output, err := t.runCheckEvidence(cctx, argv, wt, journal, ident, checkEvidenceRun{Index: i, Phase: phase, Baseline: t.base})
+		meta := checkEvidenceRun{Index: i, Phase: phase, Baseline: baseline}
+		if cfg, ok := project.CheckEvidence[i]; ok {
+			desc = t.checkDiagnostic(desc)
+			meta.Config = cfg
+			meta.Tests = &protocol.CheckTestEvidence{}
+		}
+		output, err := t.runCheckEvidence(cctx, argv, wt, journal, ident, meta)
 		if cctx.Err() != nil {
 			err = cctx.Err()
 		}
@@ -1084,17 +1099,27 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 			detail = " — " + oneLine(out)
 		}
 		if err != nil {
-			failure := oneLine(fmt.Sprintf("%s failed: %v%s", desc+location, err, detail))
+			scope := ""
+			if meta.Tests != nil && len(meta.Tests.Gaps) > 0 {
+				scope = " — " + checkTestScope(meta.Tests)
+			}
+			failure := oneLine(fmt.Sprintf("%s failed: %v%s%s", desc+location, err, scope, detail))
 			t.logf(ctx, "team", "system", "check", "", failure)
 			return errors.New(failure)
 		}
-		line := oneLine(desc + " passed" + location + detail)
+		line := oneLine(desc + " passed" + location + " — " + checkTestScope(meta.Tests) + detail)
 		if err := t.logf(ctx, "team", "system", "check", "", line); err != nil {
 			return err
 		}
 		passed = append(passed, line)
+		if meta.Tests != nil {
+			scopes = append(scopes, t.checkDiagnostic(fmt.Sprintf("check %d evidence scope: %s", i, checkTestScope(meta.Tests))))
+		}
 	}
+	t.mu.Lock()
 	t.checksDesc = strings.Join(passed, "\n")
+	t.checkTestScopes = scopes
+	t.mu.Unlock()
 	return nil
 }
 
@@ -1166,6 +1191,14 @@ func (t *team) publishWithWorkers(ctx context.Context, base, cand string, rec pr
 	} else {
 		for i := range t.job.Project.Checks {
 			ev = append(ev, fmt.Sprintf("check %d passed (%s)", i, checkCommand(t.job.Project.Checks[i])))
+		}
+		for i := range t.job.Project.Checks {
+			if _, configured := t.job.Project.CheckEvidence[i]; !configured {
+				ev = append(ev, fmt.Sprintf("check %d evidence scope: %s", i, checkTestScope(nil)))
+			}
+		}
+		if rec.Basis != nil {
+			ev = append(ev, rec.Basis.CheckTestScopes...)
 		}
 	}
 	res.Evidence = strings.Join(ev, "\n")
