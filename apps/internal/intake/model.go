@@ -780,12 +780,13 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	// Create the private CLI state directory where the CLI writes native
 	// sessions. Inside the call spool when capture exists so a crash leaves
 	// both the provisional input and native state recoverable together.
-	var stateKey, stateDir string
+	var stateKey, stateDir, stateCLI string
 	if rideSession {
 		// Durable conversation state (#998): reuse the conversation's own
 		// private CLI state directory instead of a per-call ephemeral one.
 		stateKey = nativeStateEnvKey(sessionCLI)
 		stateDir = m.session.stateDir
+		stateCLI = sessionCLI
 	} else if cli != "" {
 		parent := filepath.Join(dir, "cli-state")
 		if call != nil {
@@ -826,10 +827,12 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 		// pre-existing agent/project sessionDir settings and ambient env.
 		launchArgs = injectPrivatePiSessionDir(launchArgs, stateDir)
 	}
-	// Real lookup of the model CLI against the controlled PATH: an
-	// absolute configured executable stays as configured, a bare name is
-	// resolved in the authorized directories only, and an unresolvable
-	// configuration fails before anything starts with its own cause.
+	// Real lookup of the model CLI against the controlled PATH (#1015 tool
+	// selection: modelEnv's toolPath, never an endpoint Env PATH or ambient
+	// entries). The selected value is the launch argv[0] — its symlink path
+	// stays the CLI entry on every platform; only the macOS read grant is
+	// real-resolved (sandboxExecutableGrant) so the boundary authorizes the
+	// exact file the kernel executes.
 	exe, lerr := procenv.ExecutableLookup(launchArgs[0], toolPath)
 	if lerr != nil {
 		if m.session != nil && sessionCLI == m.session.cli {
@@ -845,6 +848,34 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 		return fail("error", causef("model", m.secrets, lerr))
 	}
 	launchArgs = append([]string{exe}, launchArgs[1:]...)
+	// #1016: on macOS the launch runs inside the shared team sandbox — the
+	// role's existing writes (temp work directory, private CLI state) stay
+	// writable, and the read grants are the resolved executable plus the
+	// private state manifest's effective symlink targets (never parent
+	// directories, ambient PATH entries, or a duplicate of the sandbox's own
+	// dir argument), while everything else under the personal home is
+	// system-denied. A boundary error refuses the launch; it never degrades
+	// to an unprotected start, and recovery re-uses this same entry.
+	// The explicit read grants are collected platform-specifically before
+	// the boundary is built: on macOS only, the resolved executable is
+	// real-resolved (sandboxExecutableGrant) so the boundary authorizes the
+	// exact file the kernel executes, and the private state manifest's
+	// effective symlink targets are read from the trusted source (never
+	// parent directories, ambient PATH entries, or a duplicate of the
+	// sandbox's own dir argument), while everything else under the personal
+	// home is system-denied. A grant failure refuses the launch; it never
+	// degrades to an unprotected start, and recovery re-uses this same
+	// entry. Non-darwin platforms build no boundary and collect nothing.
+	readable, gerr := modelSandboxReadGrants(exe, stateCLI, stateDir)
+	if gerr != nil {
+		return fail("error", causef("model", m.secrets, gerr))
+	}
+	boxed, serr := sandboxModelArgv(launchArgs, dir, workDir,
+		modelSandboxWritable(dir, stateDir), readable)
+	if serr != nil {
+		return fail("error", causef("model", m.secrets, serr))
+	}
+	launchArgs = boxed
 	cmd := exec.CommandContext(ctx, launchArgs[0], launchArgs[1:]...)
 	cmd.Env = env
 	cmd.Dir = workDir
@@ -971,6 +1002,16 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 				detail = runErr.Error()
 			} else {
 				detail = detail + " (" + runErr.Error() + ")"
+			}
+			// A wrapper sandbox_apply failure is an isolation failure, not a
+			// model failure: the CLI never ran and nothing unprotected happened.
+			// Only the wrapped sandbox-exec's own opening diagnostic counts —
+			// a plain CLI that merely prints "sandbox_apply" anywhere in its
+			// stderr, or any launch on a platform without the wrapper, stays a
+			// model failure. The wording names the isolation and the same-entry
+			// recovery instead of reading as a CLI crash.
+			if sandboxApplyIsolationFailure(launchArgs[0], stderrCause()) {
+				detail = "macOS 文件系统隔离应用失败，模型未启动（恢复后用同一入口重试）: " + detail
 			}
 			reason := "model launch failed"
 			var exit *exec.ExitError
