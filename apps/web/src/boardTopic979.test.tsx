@@ -62,6 +62,14 @@ async function flushPromises() {
   })
 }
 
+function deferredResponse() {
+  let resolve!: (response: Response) => void
+  const promise = new Promise<Response>((res) => {
+    resolve = res
+  })
+  return { promise, resolve }
+}
+
 afterEach(() => {
   vi.useRealTimers()
   vi.restoreAllMocks()
@@ -188,6 +196,204 @@ describe('#979 human board topic form', () => {
     })
     expect(await screen.findByText('边界话题')).toBeVisible()
     expect(postsCalls).toBe(2)
+  })
+
+  it('refreshes with the latest submitted keyword after publishing while the new search is still pending', async () => {
+    const user = userEvent.setup()
+    const oldKeywordPath = '/api/posts?q=' + encodeURIComponent('旧词')
+    const newKeywordPath = '/api/posts?q=' + encodeURIComponent('新词')
+    const created = makeHumanPost({
+      id: 'h-pending-search',
+      text: '发布期间提交新搜索',
+      pinned: true,
+      pinned_at: new Date().toISOString(),
+      pin_expires_at: futureIso(),
+    })
+    const pendingNewSearch = deferredResponse()
+    const pendingTopic = deferredResponse()
+    let topicCalls = 0
+    let newKeywordCalls = 0
+    const postPaths: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        if (path === '/api/posts/topic') {
+          topicCalls++
+          return pendingTopic.promise
+        }
+        if (path.startsWith('/api/posts')) {
+          postPaths.push(path)
+          if (path === '/api/posts') {
+            return jsonResponse({ posts: [makeAgentPost({ text: '初始列表' })] } satisfies PostsResponse)
+          }
+          if (path === oldKeywordPath) {
+            return jsonResponse({ posts: [makeAgentPost({ id: 'old', text: '旧词结果' })] } satisfies PostsResponse)
+          }
+          if (path === newKeywordPath) {
+            newKeywordCalls++
+            if (newKeywordCalls === 1) return pendingNewSearch.promise
+            return jsonResponse({
+              posts: [created, makeAgentPost({ id: 'new', text: '新词结果' })],
+            } satisfies PostsResponse)
+          }
+        }
+        if (path.startsWith('/api/board-reads')) return jsonResponse({ reads: [] })
+        throw new Error('unexpected fetch: ' + path)
+      }),
+    )
+    render(<OpsPosts {...props()} />)
+    expect(await screen.findByText('初始列表')).toBeVisible()
+
+    const search = screen.getByRole('searchbox', { name: '留言关键词' })
+    await user.type(search, '旧词')
+    await user.click(screen.getByRole('button', { name: '检索' }))
+    expect(await screen.findByText('旧词结果')).toBeVisible()
+
+    await user.selectOptions(screen.getByLabelText('话题项目'), 'demo')
+    await user.type(screen.getByRole('textbox', { name: '话题正文' }), '发布期间提交新搜索')
+    await user.click(screen.getByRole('button', { name: '发布话题' }))
+    await waitFor(() => expect(topicCalls).toBe(1))
+
+    await user.clear(search)
+    await user.type(search, '新词')
+    await user.click(screen.getByRole('button', { name: '检索' }))
+    await waitFor(() => expect(newKeywordCalls).toBe(1))
+
+    await act(async () => {
+      pendingTopic.resolve(jsonResponse(created))
+      for (let i = 0; i < 16; i++) await Promise.resolve()
+    })
+
+    await waitFor(() => expect(newKeywordCalls).toBe(2))
+    expect(postPaths[postPaths.length - 1]).toBe(newKeywordPath)
+    expect(postPaths.filter((path) => path === oldKeywordPath)).toHaveLength(1)
+
+    // The pre-publish search response is stale now; releasing it must not
+    // replace the post-publish refresh.
+    await act(async () => {
+      pendingNewSearch.resolve(
+        jsonResponse({ posts: [makeAgentPost({ id: 'stale-b', text: '过期的首次新词结果' })] } satisfies PostsResponse),
+      )
+      for (let i = 0; i < 16; i++) await Promise.resolve()
+    })
+    expect(await screen.findByText('发布期间提交新搜索')).toBeVisible()
+    expect(screen.getByText('新词结果')).toBeVisible()
+    expect(screen.queryByText('旧词结果')).toBeNull()
+    expect(screen.queryByText('过期的首次新词结果')).toBeNull()
+    expect(screen.getByRole('searchbox', { name: '留言关键词' })).toHaveValue('新词')
+  })
+
+  it('does not overwrite a completed new search with the keyword captured before publishing', async () => {
+    const user = userEvent.setup()
+    const oldKeywordPath = '/api/posts?q=' + encodeURIComponent('旧词')
+    const newKeywordPath = '/api/posts?q=' + encodeURIComponent('新词')
+    const created = makeHumanPost({
+      id: 'h-completed-search',
+      text: '完成搜索后发布的话题',
+      pinned: true,
+      pinned_at: new Date().toISOString(),
+      pin_expires_at: futureIso(),
+    })
+    const pendingTopic = deferredResponse()
+    let topicCalls = 0
+    let newKeywordCalls = 0
+    const postPaths: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        if (path === '/api/posts/topic') {
+          topicCalls++
+          return pendingTopic.promise
+        }
+        if (path.startsWith('/api/posts')) {
+          postPaths.push(path)
+          if (path === '/api/posts') {
+            return jsonResponse({ posts: [makeAgentPost({ text: '初始列表' })] } satisfies PostsResponse)
+          }
+          if (path === oldKeywordPath) {
+            return jsonResponse({ posts: [makeAgentPost({ id: 'old', text: '旧词结果' })] } satisfies PostsResponse)
+          }
+          if (path === newKeywordPath) {
+            newKeywordCalls++
+            return jsonResponse({
+              posts: newKeywordCalls === 1
+                ? [makeAgentPost({ id: 'new', text: '新词结果' })]
+                : [created, makeAgentPost({ id: 'new', text: '新词结果' })],
+            } satisfies PostsResponse)
+          }
+        }
+        if (path.startsWith('/api/board-reads')) return jsonResponse({ reads: [] })
+        throw new Error('unexpected fetch: ' + path)
+      }),
+    )
+    render(<OpsPosts {...props()} />)
+    expect(await screen.findByText('初始列表')).toBeVisible()
+
+    const search = screen.getByRole('searchbox', { name: '留言关键词' })
+    await user.type(search, '旧词')
+    await user.click(screen.getByRole('button', { name: '检索' }))
+    expect(await screen.findByText('旧词结果')).toBeVisible()
+
+    await user.selectOptions(screen.getByLabelText('话题项目'), 'demo')
+    await user.type(screen.getByRole('textbox', { name: '话题正文' }), '完成搜索后发布的话题')
+    await user.click(screen.getByRole('button', { name: '发布话题' }))
+    await waitFor(() => expect(topicCalls).toBe(1))
+
+    await user.clear(search)
+    await user.type(search, '新词')
+    await user.click(screen.getByRole('button', { name: '检索' }))
+    expect(await screen.findByText('新词结果')).toBeVisible()
+    expect(newKeywordCalls).toBe(1)
+
+    await act(async () => {
+      pendingTopic.resolve(jsonResponse(created))
+      for (let i = 0; i < 16; i++) await Promise.resolve()
+    })
+
+    await waitFor(() => expect(newKeywordCalls).toBe(2))
+    expect(postPaths[postPaths.length - 1]).toBe(newKeywordPath)
+    expect(postPaths.filter((path) => path === oldKeywordPath)).toHaveLength(1)
+    expect(await screen.findByText('完成搜索后发布的话题')).toBeVisible()
+    expect(screen.getByText('新词结果')).toBeVisible()
+    expect(screen.queryByText('旧词结果')).toBeNull()
+    expect(screen.getByRole('searchbox', { name: '留言关键词' })).toHaveValue('新词')
+  })
+
+  it('does not refresh after publishing resolves once the board has unmounted', async () => {
+    const user = userEvent.setup()
+    const created = makeHumanPost({ id: 'h-unmounted', text: '卸载后不再刷新' })
+    const pendingTopic = deferredResponse()
+    let topicCalls = 0
+    const postPaths: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        if (path === '/api/posts/topic') {
+          topicCalls++
+          return pendingTopic.promise
+        }
+        if (path.startsWith('/api/posts')) {
+          postPaths.push(path)
+          return jsonResponse({ posts: [makeAgentPost({ text: '初始列表' })] } satisfies PostsResponse)
+        }
+        if (path.startsWith('/api/board-reads')) return jsonResponse({ reads: [] })
+        throw new Error('unexpected fetch: ' + path)
+      }),
+    )
+    const view = render(<OpsPosts {...props()} />)
+    expect(await screen.findByText('初始列表')).toBeVisible()
+
+    await user.selectOptions(screen.getByLabelText('话题项目'), 'demo')
+    await user.type(screen.getByRole('textbox', { name: '话题正文' }), '卸载后不再刷新')
+    await user.click(screen.getByRole('button', { name: '发布话题' }))
+    await waitFor(() => expect(topicCalls).toBe(1))
+
+    view.unmount()
+    await act(async () => {
+      pendingTopic.resolve(jsonResponse(created))
+      for (let i = 0; i < 16; i++) await Promise.resolve()
+    })
+    expect(postPaths).toEqual(['/api/posts'])
   })
 
   it.each([

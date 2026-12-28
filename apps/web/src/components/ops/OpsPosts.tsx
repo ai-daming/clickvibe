@@ -122,6 +122,9 @@ export default function OpsPosts({
   const [nowMs, setNowMs] = useState(() => Date.now())
 
   const postRequest = useRef(0)
+  // The latest submitted search term, not the render-scoped keyword: a topic
+  // POST can resolve after the admin has submitted a newer search.
+  const submittedKeyword = useRef(current.keyword)
   const readRequest = useRef(0)
   const sourceRequest = useRef(0)
   const mounted = useRef(true)
@@ -302,7 +305,7 @@ export default function OpsPosts({
     if (!created || typeof created.id !== 'string' || !created.id) {
       throw new Error('返回的话题数据无效')
     }
-    await load(current.keyword)
+    await load(submittedKeyword.current)
   }
 
   async function exportReads() {
@@ -420,6 +423,7 @@ export default function OpsPosts({
           const keyword = query.trim()
           clearSourceCheck()
           setQuery(keyword)
+          submittedKeyword.current = keyword
           updateScope({ ...current, keyword })
           void load(keyword)
         }}
