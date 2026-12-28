@@ -160,3 +160,37 @@ func TestDiscussPromptMessageClipping(t *testing.T) {
 		t.Fatalf("current message over 2000 runes must be kept whole and once: %s", raw)
 	}
 }
+
+// TestPromptFeatureToggleContract (#1000) keeps the no-unrequested-switches
+// rule present in the contract the Intake model must load before drafting:
+// no feature flags or default-off configuration without an explicit
+// request, Expand-Contract first for split compatibility, user consent to
+// introduce temporary transition protection with downstream removal and
+// default-on acceptance, and default-configuration effectiveness for new
+// features.
+func TestPromptFeatureToggleContract(t *testing.T) {
+	raw := buildPreparePrompt("demo", nil, nil, "", nil, issueContract)
+	for _, want := range []string{
+		"must not introduce feature flags, gradual-release toggles, environment variables, CLI flags, or default-off configuration the user did not explicitly request",
+		"prefer Expand-Contract",
+		"when a preceding item genuinely needs temporary transition protection and the user approves introducing it",
+		"never by a default-off product configuration",
+		"take effect under the default configuration",
+		"fixtures that manually enable a switch",
+		"a default-off admin login",
+	} {
+		if !strings.Contains(raw, want) {
+			t.Fatalf("prepare prompt missing feature-toggle contract rule %q", want)
+		}
+	}
+	for _, want := range []string{
+		"prefers Expand-Contract without runtime switches",
+		"requires the proposer's explicit consent to introduce",
+		"remove it and accept the default-on behavior",
+		"unrequested feature toggles, environment variables, CLI flags, or default-off configuration are never written into bodies",
+	} {
+		if !strings.Contains(modelInstructions, want) {
+			t.Fatalf("model instructions missing split toggle rule %q", want)
+		}
+	}
+}
