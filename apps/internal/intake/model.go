@@ -832,7 +832,7 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	launchArgs = append([]string{exe}, launchArgs[1:]...)
 	cmdArgs := launchArgs
 	if m.requireEvidence {
-		sandboxArgs, serr := sb.argv(launchArgs)
+		sandboxArgs, serr := sb.argv(launchArgs, env)
 		if serr != nil {
 			return fail("error", causef("model", m.secrets,
 				fmt.Errorf("Linux 文件系统隔离不可用，拒绝无保护启动: %v", boundedOneLine(serr.Error()))))
