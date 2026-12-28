@@ -356,7 +356,7 @@ func (s *Server) DeskPrepare(ctx context.Context, scope p.DeskScope, revision p.
 			continue
 		}
 		blocked := false
-		for _, dep := range rec.Intent.DependsOn {
+		for _, dep := range rec.DependsOn {
 			depRec, ok := st.Items[dep]
 			if !ok {
 				conflicts = append(conflicts, p.DeskConflict{Key: key, Reason: p.DeskConflictInvalidReference,
@@ -844,33 +844,42 @@ func (s *Server) deskVerifyReleaseGroup(ctx context.Context, st *deskSeriesState
 			// create receipt to check and no ignore label to remove.
 			continue
 		}
-		if data, e := os.ReadFile(deskReceiptPath(s.root, st.Project, rec.Intent.RequestID)); e != nil {
+		rcpt, rcptErr := deskRequestReceipt(s.root, st.Project, rec.Intent.RequestID)
+		if rcptErr != nil {
 			fails[key] = "no durable create record for this item's request; releasing without the original request credential risks an untraceable association"
 			continue
-		} else {
-			var rcpt requestReceipt
-			if e := json.Unmarshal(data, &rcpt); e != nil || rcpt.Issue.ID != rec.IssueID {
-				fails[key] = "the durable create record does not match the recorded issue"
-				continue
+		}
+		if rcpt.Issue.ID != rec.IssueID {
+			fails[key] = "the durable create record does not match the recorded issue"
+			continue
+		}
+		// Every applicable repository fact is verified BEFORE any release
+		// state, in every path: the body's Depends-on references are
+		// checked even when this request's own removal already landed, so
+		// an externally deleted dependency can never let the first issue
+		// through on the strength of its persisted release credential.
+		depFail := ""
+		for _, dep := range rec.DependsOn {
+			if depID := ids[dep]; depID != "" && !deskHasDependsOnRef(current.Body, st.Project, depID) {
+				depFail = "the issue body does not carry the Depends-on reference to prerequisite " + dep
+				break
 			}
 		}
+		if depFail != "" {
+			fails[key] = depFail
+			continue
+		}
 		if !hasTemporaryIgnore(current) {
-			if rcptIgnoreRemoved, e := deskRequestReceipt(s.root, st.Project, rec.Intent.RequestID); e == nil && rcptIgnoreRemoved.IgnoreRemoved {
+			if rcpt.IgnoreRemoved {
 				// This request's own removal already landed and its
 				// readback confirmed the absence (the desk release receipt
 				// may never have persisted, e.g. a crash before the
 				// append): a legitimate recovery, verified by the original
-				// attempt's persisted release credential.
+				// attempt's persisted release credential — after every
+				// other repository fact checked above.
 				continue
 			}
 			fails[key] = "the fresh read no longer carries " + p.TemporaryIgnoreLabel + " and this request has no confirmed removal; the label was changed outside the desk flow — verify the backend"
-			continue
-		}
-		for _, dep := range rec.DependsOn {
-			if depID := ids[dep]; depID != "" && !deskHasDependsOnRef(current.Body, st.Project, depID) {
-				fails[key] = "the issue body does not carry the Depends-on reference to prerequisite " + dep
-				break
-			}
 		}
 	}
 	return fails
@@ -1066,22 +1075,20 @@ func (s *Server) deskReleaseItem(ctx context.Context, scope p.DeskScope, revisio
 	}
 
 	// Durable association: the request receipt bound to the item's
-	// RequestID must name exactly the recorded issue.
-	path := deskReceiptPath(s.root, scope.Project, rec.Intent.RequestID)
-	data, e := os.ReadFile(path)
-	if e != nil {
+	// RequestID must name exactly the recorded issue. One read serves the
+	// association check and the release credential below.
+	rcpt, rcptErr := deskRequestReceipt(s.root, scope.Project, rec.Intent.RequestID)
+	if rcptErr != nil {
 		res.Warnings = append(res.Warnings, "no durable create record for this item's request; the label was left unchanged")
 		return res, nil
 	}
-	var rcpt requestReceipt
-	if e := json.Unmarshal(data, &rcpt); e != nil || rcpt.Issue.ID != rec.IssueID {
+	if rcpt.Issue.ID != rec.IssueID {
 		res.Warnings = append(res.Warnings, "the durable create record does not match the recorded issue; the label was left unchanged")
 		return res, nil
 	}
 
 	// Backend facts, fresh read: the issue must belong to this project's
-	// host, carry the required label and every prerequisite's Depends-on
-	// reference, or the item stays ignored.
+	// host and carry the required label, or the item stays ignored.
 	h := s.hosts[scope.Project]
 	current, e := h.Get(ctx, rec.IssueID)
 	if e != nil {
@@ -1093,24 +1100,29 @@ func (s *Server) deskReleaseItem(ctx context.Context, scope p.DeskScope, revisio
 		res.Warnings = append(res.Warnings, "the fresh read lacks the required label; the label was left unchanged")
 		return res, nil
 	}
-	if !hasTemporaryIgnore(current) {
-		if rcpt.IgnoreRemoved {
-			// This request's own removal already landed and its readback
-			// confirmed the absence (the desk release receipt may never
-			// have persisted): the recovery records the release from the
-			// persisted credential and the fresh facts — no write.
-			out, rcOut := s.deskRecordReleaseOutcome(ctx, scope, revision, key, rec.Intent.RequestID, current)
-			return out, rcOut
-		}
-		res.Warnings = append(res.Warnings, "the fresh read no longer carries "+p.TemporaryIgnoreLabel+" and this request has no confirmed removal; the label was changed outside the desk flow — verify the backend; the label was left unchanged")
-		return res, nil
-	}
+	// Every prerequisite's Depends-on reference is verified BEFORE any
+	// release recording, in every path — including the recovery below:
+	// a dependency deleted externally must never let the first issue be
+	// recorded released on the strength of its persisted credential.
 	ids := deskResolvedIDs(st)
 	for _, dep := range rec.DependsOn {
 		if depID := ids[dep]; depID != "" && !deskHasDependsOnRef(current.Body, scope.Project, depID) {
 			res.Warnings = append(res.Warnings, "the issue body does not carry the Depends-on reference to prerequisite "+dep+"; the label was left unchanged")
 			return res, nil
 		}
+	}
+	if !hasTemporaryIgnore(current) {
+		if rcpt.IgnoreRemoved {
+			// This request's own removal already landed and its readback
+			// confirmed the absence (the desk release receipt may never
+			// have persisted): the recovery records the release from the
+			// persisted credential and the fresh facts — no write. Every
+			// other repository fact has been verified above.
+			out, rcOut := s.deskRecordReleaseOutcome(ctx, scope, revision, key, rec.Intent.RequestID, current)
+			return out, rcOut
+		}
+		res.Warnings = append(res.Warnings, "the fresh read no longer carries "+p.TemporaryIgnoreLabel+" and this request has no confirmed removal; the label was changed outside the desk flow — verify the backend; the label was left unchanged")
+		return res, nil
 	}
 
 	// The removal itself re-verifies ownership through the existing #951
