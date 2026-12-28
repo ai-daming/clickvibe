@@ -4,7 +4,8 @@ package team
 // environment facts at the shared formal local-check entry from the actual
 // argv (protocol.Job.Checks, never rewritten), the actual working directory
 // and the current copy, and make the confirmed facts and the unknowns
-// visible to the existing roles through the ordinary run log. The derived
+// visible to the existing roles through the ordinary run log (advisory
+// "note" events, never kind "check"). The derived
 // snapshot stays in memory: no permanent configuration, no change to the
 // checks, their order or their outcome — an unknown never blocks claiming,
 // never skips a check and is never reported as a missing hard constraint.
@@ -52,6 +53,12 @@ func checkenvEntry(i int, argv []string) checkenv.Entry {
 // says so, and a fully empty one stays silent.
 func (t *team) logCheckEnvSnapshot(wt string, snap checkenv.Snapshot) {
 	ctx := context.Background()
+	// Advisory kind, never "check": kind=check is reserved for exactly one
+	// attributable result per configured check command, bound to the
+	// candidate and baseline. checkenv lines are advisory diagnostics, so
+	// they ride the existing "note" diagnostic channel and stay visible in
+	// the ordinary run log without entering check-evidence archives.
+	const advisoryKind = "note"
 	location := t.checkWorkdirLabel(wt)
 	var hard, soft, unknowns, conflicts []string
 	for _, f := range snap.Facts {
@@ -87,7 +94,7 @@ func (t *team) logCheckEnvSnapshot(wt string, snap checkenv.Snapshot) {
 		if len(section.lines) == 0 {
 			continue
 		}
-		t.logf(ctx, "team", "system", "check", "",
+		t.logf(ctx, "team", "system", advisoryKind, "",
 			oneLine(t.redactCheckText(fmt.Sprintf("checkenv %s at %s: %s",
 				section.name, location, strings.Join(section.lines, "; ")))))
 	}

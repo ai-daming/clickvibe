@@ -116,6 +116,36 @@ func TestCheckenvEntryMirrorsActualCheck(t *testing.T) {
 	}
 }
 
+// TestLogCheckEnvSnapshotIsAdvisoryNotCheck: checkenv diagnostics ride the
+// advisory "note" channel. kind=check is reserved for exactly one result per
+// configured check command, bound to candidate and baseline (#1047 CI): an
+// advisory emitted as kind=check breaks that one-command-one-result
+// contract and pollutes check-evidence archives.
+func TestLogCheckEnvSnapshotIsAdvisoryNotCheck(t *testing.T) {
+	sink := &memSink{}
+	tm := &team{sink: sink}
+	snap := checkenv.Snapshot{
+		Unknowns: []checkenv.Unknown{{Tool: "-c", Cause: checkenv.UnknownUnparsed, Origin: checkenv.Origin{Entry: 0}}},
+	}
+	tm.logCheckEnvSnapshot("/wt", snap)
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if len(sink.events) == 0 {
+		t.Fatal("advisory was swallowed: diagnostics must stay visible")
+	}
+	for _, e := range sink.events {
+		if e.Kind == "check" {
+			t.Fatalf("checkenv advisory emitted as kind=check: %s", e.Text)
+		}
+		if e.Kind != "note" {
+			t.Fatalf("checkenv advisory emitted as kind=%q, want note: %s", e.Kind, e.Text)
+		}
+		if !strings.Contains(e.Text, "checkenv unknown environment facts") {
+			t.Fatalf("advisory text changed: %s", e.Text)
+		}
+	}
+}
+
 func TestResolveCheckEnvFailOpenKeepsChecksUnchanged(t *testing.T) {
 	root := t.TempDir() // empty copy: nothing declared, everything unknown
 	sink := &memSink{}
