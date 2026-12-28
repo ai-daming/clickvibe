@@ -287,6 +287,44 @@ type Request struct {
 	// previous response's ProposalScope (callers treat it as immutable); the
 	// existing single-item Pending/Confirm representation is unchanged.
 	ProposalScope *ProposalScope `json:"proposal_scope,omitempty"`
+
+	// SessionKey (#999) opts this round into a shared native-session
+	// boundary instead of the caller conversation's own scope: a Feishu
+	// group topic (bot, chat, topic root) shares one durable discussion
+	// memory across its members. The Connector derives it only from the
+	// persisted, bot-attributed group-topic conversation; p2p and Web
+	// rounds never set it. It keys session reuse and per-scope round
+	// serialization only — never archive reads, which stay bound to the
+	// caller's own IntakeScope below.
+	SessionKey string `json:"session_key,omitempty"`
+	// SharedMemory (#999) is the Connector-rendered, provably disclosable
+	// transcript of the shared SessionKey boundary: same-topic member
+	// messages and group-visible assistant replies only, each labelled with
+	// a bounded speaker tail and text-clipped, no attachments and never any
+	// member's private archive, drafts or materials. It is the bootstrap
+	// source for a newly created or rebuilt shared session; a member's
+	// private archive never enters the shared session through it.
+	SharedMemory []Message `json:"shared_memory,omitempty"`
+	// SharedRebuild (#999) asks Intake to discard the shared session's
+	// current generation and re-bootstrap from SharedMemory on this round:
+	// the Connector keeps its pending-disclosure flag until a round's
+	// explicit raw model output is confirmed delivered exactly, durably
+	// recorded as that same public text, and free of truncation/replacement.
+	// Any failed, unconfirmed, replaced, truncated or old/ambiguous-source
+	// round therefore asks the next member's round to discard the generated
+	// native memory instead of resuming undisclosed output.
+	// It is a one-shot flag: the Connector clears it after attaching it to
+	// exactly one request. Per-conversation rounds never set it.
+	SharedRebuild bool `json:"shared_rebuild,omitempty"`
+	// SharedIssues (#999) lists the issue IDs the Connector itself confirmed
+	// disclosed to this exact shared topic: each one is backed by a
+	// confirmed-delivered ledger entry carrying the structured issue id (an
+	// issue-bound card, or an assistant reply sent as that issue's system
+	// receipt), never by chat text. It is the structured trust basis for
+	// a shared round's association section and controlled relay targets;
+	// an issue a member merely mentions in chat — or one privately
+	// associated but never carded into the topic — never appears here.
+	SharedIssues []string `json:"shared_issues,omitempty"`
 }
 
 // AssociatedIssues returns the round's associated issue IDs, deduplicated
@@ -330,11 +368,22 @@ func (q Request) TriggerMessageID() string {
 
 type Response struct {
 	Question string
-	Draft    *Draft
-	Reuse    string
-	Files    []Attachment
-	Content  [][]byte
-	Conflict string
+	// ModelReply reports that Question is the complete raw output of this
+	// round's model invocation, returned verbatim with no system
+	// replacement (guard message, scope refusal, relay clarification, stale
+	// or gap notice, draft receipt, etc.). It is the native shared-session
+	// output provenance (#999): only a round carrying this explicit marker
+	// may prove that confirming the delivered reply disclosed the model
+	// output. Absent or false — including an older Intake that does not
+	// know the field — is ambiguous and never clears the shared-topic
+	// pending-disclosure flag; Intake must rebuild the generation from
+	// confirmed public ledger content instead.
+	ModelReply bool `json:"model_reply,omitempty"`
+	Draft      *Draft
+	Reuse      string
+	Files      []Attachment
+	Content    [][]byte
+	Conflict   string
 	// Ready marks a converged discussion only: the scope is clear with no
 	// blocking ambiguity and no draft was produced, so the channel may
 	// offer the current round's "开始开发" button. It does not mean the
@@ -349,6 +398,23 @@ type Response struct {
 	// or an execution-handoff authorization. The legacy single-item
 	// Draft/Reuse fields stay intact.
 	ProposalScope *ProposalScope `json:"proposal_scope,omitempty"`
+	// Note is the round's controlled handoff request (#999). Nonempty only
+	// when the user explicitly asked to relay specified content to one
+	// associated issue; the Connector performs the single guarded comment
+	// write and reports its verified result.
+	Note *RelayNote `json:"note,omitempty"`
+}
+
+// RelayNote is one controlled natural-language handoff (#999): the user
+// explicitly asked to relay specified content to the team, the target issue
+// is one of the round's own associations and both target and content were
+// clear, so Intake recorded exactly that content for the Connector to write
+// as one desk comment. It carries no identity, credential or draft: the
+// Connector re-verifies the association and the content bounds at write
+// time, and ordinary questions never produce one.
+type RelayNote struct {
+	Issue string `json:"issue"`
+	Text  string `json:"text"`
 }
 
 func ValidURL(raw string) bool {

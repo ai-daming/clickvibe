@@ -97,6 +97,10 @@ func TestFeishuIssueCommentsAcrossChannels(t *testing.T) {
 			}
 			replies <- c.Text
 			fmt.Fprint(w, `{"code":0,"data":{"message_id":"om_text"}}`)
+		case "/open-apis/im/v1/chats/group/members":
+			// #999 display-name lookup: this strict integration fake serves
+			// an empty member list so labels degrade to tails.
+			fmt.Fprint(w, `{"code":0,"data":{"items":[],"has_more":false}}`)
 		default:
 			t.Errorf("unexpected Feishu route %s", r.URL.Path)
 		}
@@ -293,8 +297,21 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 		t.Fatal("missing live question", it, cs, err)
 	}
 	expectProgress("需要你拍板")
-	send("m2", answer)
-	send("m2", answer)
+	// 普通飞书文字自 #999 起是私有讨论轮次，不再写评论；补充留言改走
+	// Web 工单页的显式发送入口（discussion 已停用也不影响该路径）。
+	webTalk := func(id, text string) {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{"project": pr.Name, "issue": j.Issue.ID, "text": text, "request_id": id})
+		req, _ := http.NewRequest("POST", srv.URL+"/api/conversations/talk", bytes.NewReader(payload))
+		req.SetBasicAuth("admin", "pw")
+		req.Header.Set("Content-Type", "application/json")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil || res.StatusCode != 200 {
+			t.Fatalf("web supplement %s: %v %v", id, err, res)
+		}
+		res.Body.Close()
+	}
+	webTalk("supplement-1", answer)
 	var got []p.Comment
 	for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); {
 		got, err = cli.Comments(ctx)
@@ -303,8 +320,10 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 		}
 		time.Sleep(40 * time.Millisecond)
 	}
-	if err != nil || downloads.Load() != 1 || len(got) != 2 || got[0].Text != question || got[1].Text != answer || got[1].Role != "user" || got[1].QuestionID != "" {
-		t.Fatal(err, got)
+	// 普通飞书文字（即使带附件）是私有讨论轮次：Intake 停用时附件不下载、
+	// 输入保留、不写评论；评论文本经 Web 显式补充入口到达。
+	if err != nil || downloads.Load() != 0 || len(got) != 2 || got[0].Text != question || got[1].Text != answer || got[1].Role != "user" || got[1].QuestionID != "" {
+		t.Fatal(err, got, downloads.Load())
 	}
 	// An ordinary Feishu reply (even with an attachment) is a supplement:
 	// it adds its comment but leaves the live question and its options.
@@ -355,11 +374,11 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 		t.Fatal(err)
 	}
 	receive("缺少最终图标")
-	receive("card:")
-	unblock()
-	send("m3", "恢复，批准合并")
-	receive("正在等待你的答复")
+	// #999: the needs_input answer card arrives with the state change; a
+	// plain follow-up no longer re-renders a status reply in the topic.
 	resume := receive("card:")
+	unblock()
+	webTalk("resume-ask", "恢复，批准合并")
 	it, err := desk.Item(ctx, pr.Name, j.Issue.ID)
 	if err != nil || it.Status != "needs_input" {
 		t.Fatal(err, it)

@@ -211,9 +211,13 @@ func TestReviewChannelsRoundTrip816(t *testing.T) {
 		t.Logf("Reviewer running | Runner read %q | Original Feishu topic and Web discussion show %q", userText, answer)
 	}
 
+	// 飞书普通文字自 #999 起是私有讨论轮次：Intake 未配置时保留输入，
+	// 不写评论，Runner 读不到；Runner 可见的留言入口是 Web 工单页发送。
+	// 话题去重与保留语义照旧生效。
 	postFeishu("om_first", "有空间了", false)
-	reply("有空间了", "lead-first", "收到，目前可以继续跑磁盘相关检查。")
 	postFeishu("om_first", "有空间了", true)
+	postWeb("web-space", "有空间了")
+	reply("有空间了", "lead-first", "收到，目前可以继续跑磁盘相关检查。")
 	postWeb("web-follow-up", "还需要多少磁盘空间？")
 	postWeb("web-follow-up", "还需要多少磁盘空间？")
 	reply("还需要多少磁盘空间？", "lead-second", "这轮检查需要预留 2 GB。")
@@ -242,7 +246,7 @@ func TestReviewChannelsRoundTrip816(t *testing.T) {
 	}
 	host.failWrite.Store(false)
 
-	postFeishu("om_follow", "旧缓存可以清理吗？", false)
+	postWeb("web-follow-cache", "旧缓存可以清理吗？")
 	reply("旧缓存可以清理吗？", "lead-recovery", "旧缓存可以先清理。")
 	if conv := readWeb("/api/issues/discussion?project=demo&issue=other"); len(conv.Messages) != 0 {
 		t.Fatalf("discussion leaked into another issue: %+v", conv.Messages)

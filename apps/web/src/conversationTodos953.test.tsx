@@ -1,15 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ChatPane from './components/ChatPane'
 import ConversationTodos from './components/team/ConversationTodos'
 import Workspace from './components/Workspace'
-import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { flushInitialLoad, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { ConvView, Item } from './api/types'
 
 // Issue #953 · targeted regression for the remaining wiring:
 // 1. the original conversation shows each associated ticket's todos with an
-//    explicit per-ticket reply (TodoReply) and an authorized hand-off note
+//    explicit per-ticket reply (TodoReply) and an explicit hand-off note
 //    (TicketNote) that sends only the named materials and never carries
 //    conversation_id;
 // 2. ChatPane's main send never turns into a reply reconciliation just
@@ -61,8 +61,9 @@ describe('ConversationTodos: the original conversation todos per ticket', () => 
     expect(screen.getByTestId('conv-todo-7')).toHaveTextContent('#7')
     expect(screen.getAllByTestId('todo-reply')).toHaveLength(1)
     expect(screen.getByTestId('conv-todo-7')).toHaveTextContent('该工单当前没有待答问题')
-    // Nothing sends without the explicit per-ticket authorization.
-    expect(screen.queryByTestId('ticket-note')).toBeNull()
+    // #999: the note composer no longer needs a local authorization
+    // switch — it is present with its explicit target and scope label.
+    expect(within(screen.getByTestId('conv-todo-7')).getByTestId('ticket-note')).toHaveTextContent('目标：demo #7')
   })
 
   it('replies through /api/actions with the question identity and refreshes on success', async () => {
@@ -98,7 +99,7 @@ describe('ConversationTodos: the original conversation todos per ticket', () => 
     expect(onRefresh).toHaveBeenCalled()
   })
 
-  it('the hand-off channel stays locked until the user authorizes that exact ticket, then sends only the named materials', async () => {
+  it('the hand-off note names its target and scope and sends only the named materials (#999: no local authorization switch)', async () => {
     const calls: { path: string; body: Record<string, unknown> }[] = []
     vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
       if (path === '/api/conversations/talk') {
@@ -109,21 +110,50 @@ describe('ConversationTodos: the original conversation todos per ticket', () => 
     }))
     const user = userEvent.setup()
     renderPanel()
-    await user.click(screen.getByTestId('conv-todo-authorize-7'))
-    const note = screen.getByTestId('ticket-note')
+    const note = within(screen.getByTestId('conv-todo-7')).getByTestId('ticket-note')
     expect(note).toHaveTextContent('目标：demo #7')
     expect(note).toHaveTextContent('可见范围')
-    await user.type(screen.getByLabelText('留言内容'), '设计稿已同步到仓库 docs/')
-    await user.click(screen.getByRole('button', { name: '发送留言' }))
+    await user.type(within(screen.getByTestId('conv-todo-7')).getByLabelText('留言内容'), '设计稿已同步到仓库 docs/')
+    await user.click(within(screen.getByTestId('conv-todo-7')).getByRole('button', { name: '发送留言' }))
     await vi.waitFor(() => expect(calls).toHaveLength(1))
     // The issue-comment write identity is (project, issue) — never a
     // conversation route, and nothing beyond the composer's own text.
     expect(calls[0].body).toMatchObject({ project: 'demo', issue: '7', text: '设计稿已同步到仓库 docs/' })
     expect(calls[0].body).not.toHaveProperty('conversation_id')
-    // Revoking drops the channel entirely.
-    await user.click(screen.getByTestId('conv-todo-revoke-7'))
-    expect(screen.queryByTestId('ticket-note')).toBeNull()
-    expect(screen.getByTestId('conv-todo-authorize-7')).toBeInTheDocument()
+  })
+
+  it('a follow-up text-only note does not re-attach the screenshot the first note already delivered (#999)', async () => {
+    const calls: { body: Record<string, unknown>; files: File[] }[] = []
+    vi.stubGlobal('fetch', vi.fn(async (_path: string, init?: RequestInit) => {
+      const form = init?.body
+      if (form instanceof FormData) {
+        calls.push({ body: JSON.parse(String(form.get('payload'))), files: form.getAll('files') as File[] })
+      } else {
+        calls.push({ body: JSON.parse(String(form)), files: [] })
+      }
+      return jsonResponse({ conversation_id: 'note', reply: '' })
+    }))
+    const user = userEvent.setup()
+    renderPanel()
+    const todo = () => within(screen.getByTestId('conv-todo-7'))
+    const drop = todo().getByLabelText('选择要上传的文件') as HTMLInputElement
+    await user.upload(drop, new File(['png'], 'shot.png', { type: 'image/png' }))
+    await user.type(todo().getByLabelText('留言内容'), '带截图留言')
+    await user.click(todo().getByRole('button', { name: '发送留言' }))
+    await vi.waitFor(() => expect(calls).toHaveLength(1))
+    expect(calls[0].files.map((f) => f.name)).toEqual(['shot.png'])
+    // The first send must settle (receipt handled) before composing the
+    // second note.
+    await vi.waitFor(() =>
+      expect((todo().getByLabelText('留言内容') as HTMLTextAreaElement).value).toBe(''))
+    // The confirmed send consumed exactly the delivered screenshot; a
+    // second, text-only note goes out without it.
+    await user.type(todo().getByLabelText('留言内容'), '纯文字留言')
+    await user.click(todo().getByRole('button', { name: '发送留言' }))
+    await vi.waitFor(() => expect(calls).toHaveLength(2))
+    expect(calls[1].body).toMatchObject({ project: 'demo', issue: '7', text: '纯文字留言' })
+    expect(calls[1].files).toEqual([])
+    expect(todo().queryByTestId('ticket-note-materials')).toBeNull()
   })
 
   it('renders nothing for a conversation without associations', () => {
@@ -276,7 +306,8 @@ describe('Workspace: a second linked ticket group opens the standalone detail (#
     vi.stubGlobal('fetch', workspaceFetch())
     const user = userEvent.setup()
     render(<Workspace />)
-    const opener = (await screen.findAllByRole('button', { name: /#42 登录页记住我/ }))[0]
+    await flushInitialLoad()
+    const opener = screen.getAllByRole('button', { name: /#42 登录页记住我/ })[0]
     await user.click(opener)
     await screen.findByLabelText('需求讨论输入框')
 
@@ -388,7 +419,6 @@ describe('#953 pinned retry identities and synthetic direct-entry detail', () =>
         itemFor={() => replyConvItem({ result: { kind: 'needs_input', question: 'q?', wait_id: waitId, detail: '' } })}
       />,
     )
-    await user.click(screen.getByTestId('conv-todo-authorize-42'))
     const first = new File(['v1'], 'design-v1.txt')
     const drop = screen.getByLabelText('选择要上传的文件') as HTMLInputElement
     await user.upload(drop, first)
@@ -419,7 +449,10 @@ describe('#953 pinned retry identities and synthetic direct-entry detail', () =>
     })
     expect(calls[0].body).not.toHaveProperty('conversation_id')
     expect(calls[0].files.map((file) => file.name)).toEqual(['design-v1.txt'])
-    expect(screen.getByTestId('ticket-note-materials')).toHaveTextContent('design-v1.txt')
+    // #999: the confirmed send consumed exactly the delivered design-v1;
+    // design-v2, chosen while the POST was in flight, stays selected.
+    expect(screen.getByTestId('ticket-note-materials')).toHaveTextContent('design-v2.txt')
+    expect(screen.getByTestId('ticket-note-materials')).not.toHaveTextContent('design-v1.txt')
   })
 
   it('a legacy direct-entry discussion without a server conversation id opens the detail source-less', async () => {

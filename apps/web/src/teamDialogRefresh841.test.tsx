@@ -3,7 +3,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import userEvent from '@testing-library/user-event'
 import Workspace from './components/Workspace'
 import type { Item } from './api/types'
-import { jsonResponse, makeConv, makeItem } from './test/helpers'
+import { openFixtureButton, jsonResponse, makeConv, makeItem } from './test/helpers'
 
 // #841 regression: a same-conversation question/body refresh must not close
 // the team dialog or the member detail the user is viewing. Only a real
@@ -139,10 +139,7 @@ describe('#841 team dialog lifecycle on same-selection refresh', () => {
 
     const user = userEvent.setup()
     render(<Workspace />)
-    // First mount waits on /api/items; under a loaded full-suite run the
-    // response can exceed the 1s default, so give the initial wait a bound
-    // wider than the fetch, not the assertion (see lead-ef50ca6b run).
-    await user.click(await screen.findByRole('button', { name: /#42 Review target/ }, { timeout: 10000 }))
+    await user.click(await openFixtureButton(/#42 Review target/))
     await user.click(await screen.findByRole('button', { name: 'Answer' }))
     await posted
 

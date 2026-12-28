@@ -61,7 +61,7 @@ func lastRequest(cap *captureStub) (int, dialog.Request) {
 func TestOptInPendingTalkResumesThenContinuesRound(t *testing.T) {
 	desk := newMockDesk()
 	cap := &captureStub{}
-	e := discussionEngine(t, desk, cap.discuss, true, false)
+	e := discussionEngine(t, desk, cap.discuss)
 	c := pendingConv(t, e, "req-1")
 	turn, err := e.Talk(context.Background(), TalkInput{ConversationID: c.ID, Project: "demo", User: "alice", Text: "那测试怎么覆盖？"})
 	if err != nil {
@@ -112,7 +112,7 @@ func TestOptInPendingTalkResumesThenContinuesRound(t *testing.T) {
 func TestOptInPendingResolvedInFlightContinues(t *testing.T) {
 	desk := newMockDesk()
 	cap := &captureStub{}
-	e := discussionEngine(t, desk, cap.discuss, true, false)
+	e := discussionEngine(t, desk, cap.discuss)
 	c := pendingConv(t, e, "req-1")
 	e.mu.Lock()
 	done := make(chan struct{})
@@ -194,7 +194,7 @@ func TestOptInQueueDuringRoundResumesThenContinues(t *testing.T) {
 		}
 		return dialog.Response{Question: "第一轮答复。"}
 	}}
-	e := discussionEngine(t, desk, cap.discuss, true, false)
+	e := discussionEngine(t, desk, cap.discuss)
 	eng = e
 	// Round 1 runs in the background while the queued message arrives.
 	type result struct {
@@ -287,7 +287,7 @@ func TestOptInQueueDuringRoundResumesThenContinues(t *testing.T) {
 func TestOptInPendingTalkWithoutServiceKeepsInputOnce(t *testing.T) {
 	desk := newMockDesk()
 	cap := &captureStub{}
-	e := discussionEngine(t, desk, cap.discuss, true, false)
+	e := discussionEngine(t, desk, cap.discuss)
 	e.cfg.Intake.URL = ""
 	c := pendingConv(t, e, "req-1")
 	_, err := e.Talk(context.Background(), TalkInput{ConversationID: c.ID, Project: "demo", User: "alice", Text: "那测试怎么覆盖？"})
@@ -320,7 +320,7 @@ func TestOptInPendingResumeFailureTruthfulPhase(t *testing.T) {
 	desk := newMockDesk()
 	desk.createErr = errors.New("desk down")
 	cap := &captureStub{}
-	e := discussionEngine(t, desk, cap.discuss, true, false)
+	e := discussionEngine(t, desk, cap.discuss)
 	c := pendingConv(t, e, "req-1")
 	_, err := e.Talk(context.Background(), TalkInput{ConversationID: c.ID, Project: "demo", User: "alice", Text: "那测试怎么覆盖？"})
 	status, phase := phaseOf(t, err)
@@ -343,27 +343,32 @@ func TestOptInPendingResumeFailureTruthfulPhase(t *testing.T) {
 	}
 }
 
-// The legacy path is byte-for-byte unchanged: without the channel opt-in the
-// same pending talk resumes the create with the original request id and
-// answers with the canned no-round reply, and no intake round runs.
-func TestLegacyPendingTalkUnchanged(t *testing.T) {
+// A pending talk resumes the create with the original request id, then the
+// journalled message continues as its own Intake round (#999): the reply
+// carries both the create receipt and the round answer, and no comment.
+func TestPendingTalkResumesThenRounds(t *testing.T) {
 	desk := newMockDesk()
-	cap := &captureStub{}
-	e := discussionEngine(t, desk, cap.discuss, false, false)
+	cap := &captureStub{fn: func(dialog.Request) dialog.Response {
+		return dialog.Response{Question: "继续说说。"}
+	}}
+	e := discussionEngine(t, desk, cap.discuss)
 	c := pendingConv(t, e, "req-1")
 	turn, err := e.Talk(context.Background(), TalkInput{ConversationID: c.ID, Project: "demo", User: "alice", Text: "那测试怎么覆盖？"})
 	if err != nil {
-		t.Fatalf("legacy pending talk: %v", err)
+		t.Fatalf("pending talk: %v", err)
 	}
-	if !strings.Contains(turn.Reply, "本条消息没有发到工单，请在工单中继续。") || !strings.Contains(turn.Reply, "已创建 Issue") {
-		t.Fatalf("legacy reply changed: %q", turn.Reply)
+	if !strings.Contains(turn.Reply, "已创建 Issue") || !strings.Contains(turn.Reply, "继续说说。") {
+		t.Fatalf("reply must carry receipt and round answer: %q", turn.Reply)
 	}
 	for _, key := range desk.createReqs {
 		if key != "demo/req-1" {
-			t.Fatalf("legacy reconcile must keep the original request id, got %v", desk.createReqs)
+			t.Fatalf("reconcile must keep the original request id, got %v", desk.createReqs)
 		}
 	}
-	if n, _ := lastRequest(cap); n != 0 {
-		t.Fatalf("legacy must not run intake rounds, got %d", n)
+	if len(desk.comments) != 0 {
+		t.Fatalf("pending talk must not comment: %+v", desk.comments)
+	}
+	if n, _ := lastRequest(cap); n != 1 {
+		t.Fatalf("expected exactly one intake round, got %d", n)
 	}
 }

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi, type MockInstance } from 'vitest'
 import { act, cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import Workspace from './components/Workspace'
-import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { flushInitialLoad, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { ConvView, Item } from './api/types'
 
 // Issue #953 · targeted regression for the shared per-(project+issue) fact
@@ -86,7 +86,8 @@ describe('itemFacts953: the shared per-ticket fact selection', () => {
     const user = userEvent.setup()
     try {
       render(<Workspace />)
-      await user.click(await screen.findByRole('button', { name: /#42/ }))
+      await flushInitialLoad()
+      await user.click(screen.getByRole('button', { name: /#42/ }))
       // The detail read answered with the pending question.
       expect(await screen.findByTestId('conv-todo-question-42')).toHaveTextContent('登录态用哪种存储？')
       // The desk list refreshes to a processed ticket, then the discussion

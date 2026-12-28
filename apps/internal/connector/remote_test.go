@@ -100,26 +100,26 @@ func TestOfflineIntakeDoesNotBlockBoundTopic(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("no remote call")
 	}
+	// The bound topic's own round (#999) also waits on its own remote call
+	// without a privileged fast path; neither conversation blocks the other.
 	send("bound")
-	if got := ft.feishu.waitReply(t); got.rootID != "bound" || !strings.Contains(got.text, "暂停") {
-		t.Fatal(got)
-	}
-	if calls.Load() != 1 {
-		t.Fatal("bound topic reached Intake")
-	}
 	if _, err := ft.eng.DirectCreate(t.Context(), "demo", "independent", "body"); err != nil {
 		t.Fatal(err)
 	}
 	finish()
-	for {
+	seen := map[string]bool{}
+	for len(seen) < 2 {
 		got := ft.feishu.waitReply(t)
-		if got.rootID != "slow" {
+		if seen[got.rootID] || (got.rootID != "slow" && got.rootID != "bound") {
 			continue
 		}
 		if !strings.Contains(got.text, "服务暂时不可用") || strings.Contains(got.text, "hidden") || strings.Contains(got.text, "/private") {
 			t.Fatal(got)
 		}
-		break
+		seen[got.rootID] = true
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("each topic must reach Intake exactly once, got %d", calls.Load())
 	}
 }
 
@@ -178,9 +178,15 @@ func TestLostResponseAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The follow-up is a private Intake round (#999): the remote is made to
+	// fail, so the round reports a bounded failure and the message with its
+	// private attachment stays in the conversation, never on the desk.
 	follow, err := e.TalkByFeishu(t.Context(), ref, user, "follow up", file)
-	if err != nil || follow.Item == nil || follow.Item.Issue.ID != issue.ID || calls.Load() != 2 || len(d.created) != 1 || len(d.comments) != 1 || d.comments[0].Text != "follow up" {
+	if err == nil || !strings.Contains(errMessage(err, nil), "暂时不可用") {
 		t.Fatal(follow, err, calls.Load())
+	}
+	if calls.Load() != 3 || len(d.created) != 1 || len(d.comments) != 0 {
+		t.Fatal(follow, err, calls.Load(), d.comments)
 	}
 	view, _ := e.Conversation(user, turn.ConversationID)
 	a := view.Messages[len(view.Messages)-1].Attachments[0]
@@ -217,10 +223,13 @@ func TestUncertainCreateUsesSameRequestAfterRestart(t *testing.T) {
 	if !ok || v.IssueID != "" || len(d.created) != 1 {
 		t.Fatal("premature binding", v)
 	}
-	e = mustEngine(t, d.mockDesk, nil, dir)
+	e = mustEngine(t, d.mockDesk, draftScript("查询结果如下。"), dir)
 	e.desk = d
 	turn, err := e.TalkByFeishu(t.Context(), ref, user, "查一下结果")
-	if err != nil || turn.Item == nil || turn.Item.Issue.ID != d.created[0].ID || len(d.keys) != 2 || d.keys[0] == "" || d.keys[0] != d.keys[1] || len(d.created) != 1 || len(d.comments) != 0 {
+	if err != nil || turn.Question == "" {
+		t.Fatal(turn, err)
+	}
+	if len(d.keys) != 2 || d.keys[0] == "" || d.keys[0] != d.keys[1] || len(d.created) != 1 || len(d.comments) != 0 {
 		t.Fatal(turn, err, d.keys, d.created, d.comments)
 	}
 }

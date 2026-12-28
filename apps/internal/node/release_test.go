@@ -90,6 +90,19 @@ func TestNeedsInputResultReleasesSlot(t *testing.T) {
 // (the slot is taken), ends as a needs_input stop, and only then does the
 // accounting return to zero and the second job get its turn.
 func TestServeClaimsNextJobAfterTeamExit(t *testing.T) {
+	// The test owns the real Serve loop and the .team slot lifecycle, not
+	// the host's user systemd: on Linux the real enterTeamScope would call
+	// busctl and move this very test process into a transient scope (up to
+	// 5s per Serve), so isolate it behind the platform seam — the real
+	// implementation keeps its own coverage in team_resources_linux_test.go.
+	scopeCalls := 0
+	prevScope := enterTeamScopeFn
+	enterTeamScopeFn = func(_ Config, _ context.Context) error {
+		scopeCalls++
+		return nil
+	}
+	t.Cleanup(func() { enterTeamScopeFn = prevScope })
+
 	runtime := t.TempDir()
 	cfg := Config{Runtime: runtime, Capacity: 1, PollSeconds: 1,
 		Models: p.Models{Lead: []string{"x"}, Worker: []string{"x"}, Reviewer: []string{"x"}}}
@@ -161,5 +174,8 @@ func TestServeClaimsNextJobAfterTeamExit(t *testing.T) {
 	}
 	if len(runErrs) != 0 {
 		t.Fatalf("slot accounting broken while teams ran: %v", runErrs)
+	}
+	if scopeCalls != 2 {
+		t.Fatalf("each claimed job must pass through the team scope step, got %d calls", scopeCalls)
 	}
 }

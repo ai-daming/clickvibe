@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
+	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -53,12 +55,19 @@ func TestCardReplyForwardsShownWaitID(t *testing.T) {
 	}
 }
 
-// A plain Feishu chat message on a bound issue is an ordinary comment: it
-// never binds question_id or expected_wait_id, so forwarding format
-// feedback during a pending question must not clear or answer it (#950).
-func TestFeishuPlainMessageIsOrdinaryComment(t *testing.T) {
+// A plain Feishu chat message on a bound issue is a private Intake round:
+// it never writes a desk comment, so it can never bind question_id or
+// expected_wait_id and a pending question stays untouched (#950).
+func TestFeishuPlainMessageStaysPrivate(t *testing.T) {
 	fake := newCardFake()
 	h, desk := newCardHub(t, fake, t.TempDir())
+	cap := &captureStub{fn: func(dialog.Request) dialog.Response {
+		return dialog.Response{Question: "收到，HEIC 反馈已记录。"}
+	}}
+	h.eng.cfg.Intake = Endpoint{URL: "http://connector-test.invalid", Timeout: 5}
+	h.eng.cfg.Token = "intake-test-only"
+	h.eng.cfg.Registry = intakeapi.NewRegistry("intake-test-only")
+	h.eng.cfg.discussFn = cap.discuss
 	cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "needs_input",
 		Result: &protocol.ResultFact{Kind: protocol.ResultNeedsInput, Question: "选 A 还是 B？", WaitID: "w-1"}})
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
@@ -67,16 +76,15 @@ func TestFeishuPlainMessageIsOrdinaryComment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TalkByFeishu: %v", err)
 	}
-	if turn.Item == nil || turn.Item.Status != "needs_input" {
-		t.Fatalf("plain comment must not resolve the wait, item status = %+v", turn.Item)
+	if turn.Question == "" {
+		t.Fatalf("plain message must run a private intake round: %+v", turn)
 	}
 	desk.mu.Lock()
 	defer desk.mu.Unlock()
-	if len(desk.comments) != 1 {
-		t.Fatalf("comments = %d, want 1", len(desk.comments))
+	if len(desk.comments) != 0 {
+		t.Fatalf("plain message must not comment, got %+v", desk.comments)
 	}
-	c := desk.comments[0]
-	if c.Role != "user" || c.QuestionID != "" || c.ExpectedWaitID != nil {
-		t.Fatalf("plain message wrote QuestionID=%q ExpectedWaitID=%v, want unbound ordinary comment", c.QuestionID, c.ExpectedWaitID)
+	if len(desk.acts) != 0 {
+		t.Fatalf("plain message must not act on the pending question: %+v", desk.acts)
 	}
 }

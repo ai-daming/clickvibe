@@ -449,12 +449,110 @@ func (c *fsClient) recallMessage(ctx context.Context, messageID string) error {
 	return err
 }
 
+// fsMembersMaxPages bounds the member-list walk: 100 per page is the
+// provider maximum, so 10 pages cap a group at 1000 members — far above
+// any discussion topic this connector serves; beyond the bound the lookup
+// degrades to tail-only labels instead of an unbounded walk.
+const fsMembersMaxPages = 10
+
+// chatMembers fetches the group's member list from the official
+// GET /open-apis/im/v1/chats/{chat_id}/members API and returns open_id →
+// display name. This is the only trusted display-name source: the platform
+// itself owns the mapping, names are matched by exact open_id, and the bot
+// must already be in the chat (same-group boundary by construction). It
+// needs the im:chat read permission; when the tenant has not granted it,
+// the API refuses and the caller degrades to tail-only labels. Names are
+// display facts for speaker labels only — never authorization inputs.
+func (c *fsClient) chatMembers(ctx context.Context, chatID string) (map[string]string, error) {
+	if !validFsID(chatID) {
+		return nil, failf("feishu members", "非法的会话 ID")
+	}
+	tok, err := c.accessToken(ctx)
+	if err != nil {
+		return nil, err
+	}
+	members := map[string]string{}
+	for page, pageToken := 0, ""; page < fsMembersMaxPages; page++ {
+		q := url.Values{}
+		q.Set("member_id_type", "open_id")
+		q.Set("page_size", "100")
+		if pageToken != "" {
+			q.Set("page_token", pageToken)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+			c.base+"/open-apis/im/v1/chats/"+url.PathEscape(chatID)+"/members?"+q.Encode(), nil)
+		if err != nil {
+			return nil, failf("feishu members", "构造请求失败")
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		res, err := c.http.Do(req)
+		if err != nil {
+			return nil, causef("feishu members", append(c.secrets, tok), err)
+		}
+		raw, err := func() ([]byte, error) {
+			defer res.Body.Close()
+			return io.ReadAll(io.LimitReader(res.Body, 1<<20))
+		}()
+		if err != nil {
+			return nil, causef("feishu members", append(c.secrets, tok), err)
+		}
+		if res.StatusCode != http.StatusOK {
+			// A 403/permission refusal is an explicit, bounded degrade: the
+			// caller reports the phase and renders tail-only labels.
+			return nil, failf("feishu members", "http %d", res.StatusCode)
+		}
+		var ack struct {
+			fsAck
+			Data struct {
+				Items []struct {
+					MemberID string `json:"member_id"`
+					Name     string `json:"name"`
+				} `json:"items"`
+				HasMore   bool   `json:"has_more"`
+				PageToken string `json:"page_token"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &ack); err != nil {
+			return nil, failf("feishu members", "响应不是有效 JSON")
+		}
+		if err := ack.check("feishu members"); err != nil {
+			return nil, err
+		}
+		for _, it := range ack.Data.Items {
+			if it.MemberID != "" && clipRunes(it.Name, 100) != "" {
+				members[it.MemberID] = clipRunes(it.Name, 100)
+			}
+		}
+		if !ack.Data.HasMore || ack.Data.PageToken == "" {
+			return members, nil
+		}
+		pageToken = ack.Data.PageToken
+	}
+	return members, nil
+}
+
+// fsReplyText is the exact plain-text payload the reply transport can send
+// (and therefore the only text a provider confirmation can prove was shown).
+func fsReplyText(text string) string {
+	return clipRunes(text, fsMaxReply)
+}
+
 // replyReceipt posts one in-thread text reply and returns Feishu's echoed
 // platform message id (the receipt #638 preserves for a segment) alongside
-// the bounded, redacted failure that may leave the outcome unknown.
+// the bounded, redacted failure that may leave the outcome unknown. A code-0
+// response with a missing or unusable echoed message id is an incomplete
+// receipt: the message may have landed, so it is reported as outcome-unknown
+// rather than confirmed.
 func (c *fsClient) replyReceipt(ctx context.Context, rootID, key, text string) (string, error) {
-	content, _ := json.Marshal(map[string]string{"text": clipRunes(text, fsMaxReply)})
-	return c.post(ctx, "feishu reply", rootID, key, "text", string(content))
+	content, _ := json.Marshal(map[string]string{"text": fsReplyText(text)})
+	id, err := c.post(ctx, "feishu reply", rootID, key, "text", string(content))
+	if err != nil {
+		return "", err
+	}
+	if !validFsID(id) || id == rootID {
+		return "", unknownFailf("feishu reply", "服务返回缺失或非法的 message_id")
+	}
+	return id, nil
 }
 
 // reply posts one in-thread text reply.

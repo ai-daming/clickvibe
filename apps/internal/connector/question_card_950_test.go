@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
+	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -77,6 +79,8 @@ func TestActiveQuestionNotificationSendsBoundAnswerCard(t *testing.T) {
 	fake := newCardFake()
 	h, desk := newCardHub(t, fake, t.TempDir())
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	// The active question lives on the desk item; the plain message must
+	// never touch it.
 	live := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "running",
 		QuestionID: "q-live",
 		Result: &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "q-live",
@@ -289,26 +293,36 @@ func TestActiveQuestionCardUnknownReplyAsksVerifyNotResubmit(t *testing.T) {
 func TestPlainMessageDuringActiveQuestionStaysOrdinaryComment(t *testing.T) {
 	fake := newCardFake()
 	h, desk := newCardHub(t, fake, t.TempDir())
-	live := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "running",
+	// The active question lives on the desk item; the plain message must
+	// never touch it.
+	_ = cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "running",
 		QuestionID: "q-live",
 		Result: &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "q-live",
 			Question: "选哪个模型？"}})
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
 	ident := fsIdentity(fsChatGrp, "oc_g", "om_root1", "ou_a")
+	// A plain message is a private Intake round (#999): the desk never sees
+	// it, so the active question and its credential stay untouched.
+	cap := &captureStub{fn: func(dialog.Request) dialog.Response {
+		return dialog.Response{Question: "已记录，待答问题保持原样。"}
+	}}
+	h.eng.cfg.Intake = Endpoint{URL: "http://connector-test.invalid", Timeout: 5}
+	h.eng.cfg.Token = "intake-test-only"
+	h.eng.cfg.Registry = intakeapi.NewRegistry("intake-test-only")
+	h.eng.cfg.discussFn = cap.discuss
 	turn, err := h.eng.TalkByFeishu(context.Background(), FeishuRef{Chat: "oc_g", Root: "om_root1"}, ident, "转交：HEIC 上传失败")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if turn.Item == nil || turn.Item.Status != "running" || turn.Item.QuestionID != live.QuestionID {
-		t.Fatalf("ordinary comment changed the active question: %+v", turn.Item)
+	if turn.Question == "" {
+		t.Fatalf("plain message must run a private round: %+v", turn)
 	}
 	desk.mu.Lock()
 	defer desk.mu.Unlock()
-	if len(desk.comments) != 1 {
-		t.Fatalf("comments = %d, want 1", len(desk.comments))
+	if len(desk.comments) != 0 {
+		t.Fatalf("comments = %+v, want none", desk.comments)
 	}
-	c := desk.comments[0]
-	if c.Role != "user" || c.QuestionID != "" || c.ExpectedWaitID != nil || c.Text != "转交：HEIC 上传失败" {
-		t.Fatalf("plain message wrote %+v, want unbound ordinary comment", c)
+	if len(desk.acts) != 0 {
+		t.Fatalf("plain message must not act: %+v", desk.acts)
 	}
 }

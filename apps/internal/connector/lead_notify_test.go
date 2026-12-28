@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
+	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 	larkcallback "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 )
@@ -18,7 +20,7 @@ type notifyDesk struct {
 
 func (d *notifyDesk) OnIssueMessage(fn func(protocol.Item, protocol.Comment)) { d.send = fn }
 
-func TestLeadNotifiesOnlyOriginalFeishuTopic(t *testing.T) {
+func TestLeadNotifiesBoundFeishuTopic(t *testing.T) {
 	f := newFakeFeishu("secret")
 	cfg := FeishuConfig{AppID: "test", AppSecret: f.secret, VerificationToken: "token", BaseURL: f.server(t).URL, AllowedUsers: []string{"uid"}, Project: "demo"}
 	d := &notifyDesk{mockDesk: newMockDesk()}
@@ -30,28 +32,35 @@ func TestLeadNotifiesOnlyOriginalFeishuTopic(t *testing.T) {
 	if d.send == nil {
 		t.Fatal("Lead comments are not connected to Feishu")
 	}
-	for _, root := range []string{"original", "other", "reused", "removed"} {
-		sender := "uid"
-		if root == "removed" {
-			sender = "no-longer-allowed"
-		}
-		c := e.lockedConversation("", "demo", fsIdentity(fsChatGrp, "group", root, sender), "group", root)
+	// Continuation chat (#999): a reused binding of the same issue is
+	// notified like the original; a foreign issue's and a removed sender's
+	// topic stay silent.
+	for _, root := range []string{"original", "reused"} {
+		c := e.lockedConversation("", "demo", fsIdentity(fsChatGrp, "group", root, "uid"), "group", root)
 		c.IssueID = "7"
 		c.Reused = root == "reused"
-		if root == "other" {
-			c.IssueID = "8"
-		}
 	}
+	other := e.lockedConversation("", "demo", fsIdentity(fsChatGrp, "group", "other", "uid"), "group", "other")
+	other.IssueID = "8"
+	removed := e.lockedConversation("", "demo", fsIdentity(fsChatGrp, "group", "removed", "no-longer-allowed"), "group", "removed")
+	removed.IssueID = "7"
 	msg := protocol.Comment{Role: "lead", RequestID: "turn", Text: strings.Repeat("问", fsMaxReply) + "末尾"}
 	it := protocol.Item{Project: "other", Issue: protocol.Issue{ID: "7"}, Status: "running"}
 	d.send(it, msg)
 	it.Project = "demo"
 	d.send(it, msg)
+	// One issue maps to one hosting topic: the original binding or, under
+	// continuation chat (#999), the reused binding of the same issue.
 	a, b := f.waitReply(t), f.waitReply(t)
-	if a.rootID != "original" || b.rootID != "original" || !strings.Contains(a.text+b.text, msg.Text) || len(f.replies) != 0 {
+	host := a.rootID
+	if host != "original" && host != "reused" {
+		t.Fatal("unexpected host topic", a.rootID)
+	}
+	if b.rootID != host || !strings.Contains(a.text+b.text, msg.Text) || len(f.replies) != 0 {
 		t.Fatal(a.rootID, b.rootID, len(f.replies))
 	}
 	d.send(it, protocol.Comment{Role: "server", Text: "开始干活了", RequestID: "event"})
+	// The server receipt always prefers the original binding's topic.
 	if got := f.waitReply(t); got.rootID != "original" || got.text != "开始干活了" {
 		t.Fatal(got)
 	}
@@ -74,7 +83,9 @@ func TestNoticesPrivateToOriginalWebConversation(t *testing.T) {
 	e.notifyWeb(it, protocol.Comment{Role: "lead", Text: "不重复推送"})
 	e.notifyWeb(it, protocol.Comment{Role: "server", ID: "feishu-card", Text: "只更新点过的卡片"})
 	e.notifyWeb(it, protocol.Comment{Role: "server", Text: "本次执行结束"})
-	if len(orig.Messages) != 1 || orig.Messages[0].Text != "本次执行结束" || len(other.Messages) != 0 || len(dup.Messages) != 0 || len(d.comments) > 0 {
+	// Continuation chat (#999): a reused binding of the same issue is
+	// notified like the original; a foreign development conversation is not.
+	if len(orig.Messages) != 1 || orig.Messages[0].Text != "本次执行结束" || len(other.Messages) != 0 || len(dup.Messages) != 1 || len(d.comments) > 0 {
 		t.Fatal(orig.Messages, other.Messages, dup.Messages)
 	}
 }
@@ -137,14 +148,29 @@ func TestOtherParticipantInBoundTopicCannotRestartIntake(t *testing.T) {
 	c := e.lockedConversation("", "demo", topic("alice"), "group", "topic")
 	c.IssueID = "7"
 	c.Messages = []message{{Role: "user", Text: "private draft"}}
+	// The participant's plain message runs its own discussion round and
+	// never inherits the owner's association or writes to the desk.
+	cap := &captureStub{fn: func(dialog.Request) dialog.Response {
+		return dialog.Response{Question: "这是你自己会话里的讨论。"}
+	}}
+	e.cfg.Intake = Endpoint{URL: "http://connector-test.invalid", Timeout: 5}
+	e.cfg.Token = "intake-test-only"
+	e.cfg.Registry = intakeapi.NewRegistry("intake-test-only")
+	e.cfg.discussFn = cap.discuss
 	ref := FeishuRef{Chat: "group", Root: "topic", OpenID: "bob"}
 	turn, err := e.TalkByFeishu(t.Context(), ref, topic("bob"), "怎么样了？")
-	if err != nil || turn.Item == nil || turn.Item.Issue.ID != "7" || turn.Reply != "" {
+	if err != nil || turn.Question == "" {
 		t.Fatal(err, turn)
 	}
 	other := e.st.st.Convs[turn.ConversationID]
-	if !other.Reused || other == c || len(other.Messages) != 0 || len(d.comments) != 1 || d.comments[0].Role != "user" {
+	if other.Reused || other == c || other.IssueID != "" || len(d.comments) != 0 {
 		t.Fatal(other, d.comments)
+	}
+	cap.mu.Lock()
+	defer cap.mu.Unlock()
+	q := cap.reqs[len(cap.reqs)-1]
+	if len(q.Issues) != 0 {
+		t.Fatalf("participant round must carry no inherited issue scope, got %v", q.Issues)
 	}
 }
 
