@@ -32,7 +32,12 @@ func (t *team) toolCacheEnv(tmp string) []string {
 	if !fallback {
 		created = map[string]bool{}
 	}
-	for _, spec := range gocache.ToolCacheSpecs {
+	// Identity-scoped tool homes (Gradle, Maven user homes) mix init
+	// scripts, tool configuration, credentials and session state into the
+	// same tree as their downloads: they never enter the shared root, so
+	// one member's writes can never change another member's execution or
+	// review result (#1015). Only regenerable downloads are shared.
+	for _, spec := range gocache.SharedToolCacheSpecs() {
 		if os.Getenv(spec.Env) != "" {
 			continue // inherited user cache: leave untouched
 		}
@@ -45,6 +50,14 @@ func (t *team) toolCacheEnv(tmp string) []string {
 			created[spec.Subdir] = true
 		}
 		env = append(env, spec.Env+"="+target)
+	}
+	// Identity-scoped tool homes always stay under the member's private
+	// temporary directory, shared root or not.
+	for _, spec := range gocache.ToolCacheSpecs {
+		if spec.Shared || os.Getenv(spec.Env) != "" {
+			continue
+		}
+		env = append(env, spec.Env+"="+filepath.Join(tmp, spec.Subdir))
 	}
 	if base := os.Getenv("MAVEN_OPTS"); mavenRepoFromOpts(base) == "" {
 		repoDir := filepath.Join(root, gocache.MavenRepoSubdir)

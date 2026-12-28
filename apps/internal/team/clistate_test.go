@@ -39,21 +39,24 @@ func TestRunnerManagedCLI(t *testing.T) {
 				t.Setenv(key, src)
 			}
 			t.Setenv("GOCACHE", t.TempDir())
-			t.Setenv("TEST_STATE", filepath.Join(t.TempDir(), "unused"))
 			cmd := filepath.Join(root, cli)
+			// The host source state directory lies outside the sandbox mount
+			// and writable set: creating a file there must fail even though
+			// the path is known to the script.
 			script := `#!/bin/sh
 set -eu
 d="$` + key + `"
 test -r "$d/` + config + `"
 test "$d" != "$TMPDIR"
 echo ok > "$d/initialized"
-if touch "$TEST_STATE" 2>/dev/null; then exit 23; fi
+if touch "%SRC%/unused-probe" 2>/dev/null; then exit 23; fi
 if [ "${0##*/}" = pi ]; then
  test "$1" = -e && test -s "$2" && test -w "$CV_ARTIFACT_DIR" && test -w "$TMPDIR" || exit 24
  case "$*" in *cv_talk*) ;; *) exit 25;; esac
 fi
 echo "$d"
 `
+			script = strings.ReplaceAll(script, "%SRC%", src)
 			if err := os.WriteFile(cmd, []byte(script), 0700); err != nil {
 				t.Fatal(err)
 			}

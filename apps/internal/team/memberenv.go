@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 )
 
 // memberEnv builds the environment additions for one member's model
@@ -24,12 +26,19 @@ func (t *team) memberEnv(m *member) ([]string, error) {
 }
 
 func (t *team) envDirs(id, tmp, art string) ([]string, error) {
-	for _, d := range []string{tmp, art} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			return nil, fmt.Errorf("member %s env: %s", id, redactSecrets(oneLine(fmt.Sprintf("create %s: %v", d, err))))
-		}
+	// Managed identity home: the model CLI, the check and the queue
+	// re-verification never see or write the personal home (#1015). A
+	// preparation failure names the entry point and the cause and never
+	// falls back to the personal HOME.
+	managed, err := procenv.Prepare(filepath.Join(t.dir, "home", id), tmp)
+	if err != nil {
+		return nil, fmt.Errorf("member %s env: %s", id, redactSecrets(oneLine(err.Error())))
 	}
-	env := []string{"TMPDIR=" + tmp, "CV_ARTIFACT_DIR=" + art}
+	env := managed
+	if err := os.MkdirAll(art, 0o700); err != nil {
+		return nil, fmt.Errorf("member %s env: %s", id, redactSecrets(oneLine(fmt.Sprintf("create %s: %v", art, err))))
+	}
+	env = append(env, "CV_ARTIFACT_DIR="+art)
 	cache, err := t.buildCache()
 	if err != nil {
 		return nil, fmt.Errorf("member %s env: %s", id, redactSecrets(oneLine(err.Error())))
@@ -103,7 +112,7 @@ func writableDirs(env []string) []string {
 			continue
 		}
 		switch {
-		case k == "TMPDIR" || k == "CV_ARTIFACT_DIR" || k == "GOCACHE" || k == "PI_CODING_AGENT_DIR" || k == "CODEX_HOME" || k == "CLAUDE_CONFIG_DIR":
+		case k == "TMPDIR" || k == "CV_ARTIFACT_DIR" || k == "GOCACHE" || k == "HOME" || k == "PI_CODING_AGENT_DIR" || k == "CODEX_HOME" || k == "CLAUDE_CONFIG_DIR":
 			add(v)
 		case isToolCacheEnvKey(k):
 			add(v)
