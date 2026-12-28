@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import type { ConvView, Item } from '../../api/types'
 import AttachmentEditor, { type AttachmentSet } from '../AttachmentEditor'
-import { chatIssueStatus, currentQuestion, itemWaitId } from '../chatIssueState'
+import { chatIssueStatus, currentQuestionText, itemWaitId } from '../chatIssueState'
+import { replyWaitId } from '../../lib/intervention'
 import { associatedIssues } from '../conversationGroups'
 import { TicketNote } from './TicketNote'
 import { TodoReply } from './TodoReply'
@@ -40,9 +41,15 @@ function TicketTodo({ conv, issue, item, onConflict, onRefresh }: {
   const [authorized, setAuthorized] = useState(false)
   const [noteAtts, setNoteAtts] = useState<AttachmentSet>({ files: [], refs: [] })
   const [noteError, setNoteError] = useState('')
-  const questionId = item?.question_id ?? ''
+  // #1006/F1: the reply identity follows the shared classification — a real
+  // needs_input handback question binds to the result's verified wait
+  // identity (real Server rows have no top-level question_id), and a live
+  // Lead question binds to its live question identity. A handback whose
+  // question_id is only the hold identity (no verified body) is a 待确认
+  // decision, never a reply box.
+  const replyWait = item ? replyWaitId(item) : ''
   const waitId = itemWaitId(item)
-  const question = currentQuestion(item)
+  const question = currentQuestionText(item)
   return (
     <li className="space-y-2 rounded-xl bg-surfaceRaised p-3 ring-1 ring-line" data-testid={`conv-todo-${issue}`}>
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -50,12 +57,12 @@ function TicketTodo({ conv, issue, item, onConflict, onRefresh }: {
         <span className="text-xs text-inkMuted">{chatIssueStatus(item)}</span>
       </div>
       {question && <p className="text-sm" data-testid={`conv-todo-question-${issue}`}>{question}</p>}
-      {questionId ? (
+      {replyWait ? (
         <TodoReply
           project={conv.project}
           issue={issue}
-          questionId={questionId}
-          waitId={waitId}
+          questionId={item?.question_id ?? ''}
+          waitId={replyWait}
           expectedStatus={item?.status ?? ''}
           onConflict={onConflict}
           onSent={onRefresh}

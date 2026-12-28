@@ -212,7 +212,7 @@ func TestClaim971ReadFailureKeepsProposalPending(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := setup(t, false)
 	ctx := t.Context()
-	injectProposal(t, s, pr, "opaque", digest(f.issues[0]), "new body", "")
+	propID := injectProposal(t, s, pr, "opaque", digest(f.issues[0]), "new body", "")
 	// A transient read failure: the claim waits, it never decides the
 	// proposal from an unreadable version.
 	f.failGet = 1
@@ -228,6 +228,19 @@ func TestClaim971ReadFailureKeepsProposalPending(t *testing.T) {
 	}
 	if d.Wait == nil {
 		t.Fatal("the failed claim read must arm its transient wait")
+	}
+	// #1006/F2: the real Server.Item projection overlaps the armed claim
+	// wait with the independent pending proposal; the console must retain
+	// the proposal's decision entry while the wait itself adds no manual item.
+	it, err := s.Item(ctx, pr.Name, "opaque")
+	if err != nil {
+		t.Fatalf("Item must read the armed wait with the pending proposal: %v", err)
+	}
+	if it.Status != "blocked" || it.WaitKind != "claim" {
+		t.Fatalf("armed claim wait projection: status=%q wait_kind=%q", it.Status, it.WaitKind)
+	}
+	if it.Proposal == nil || it.Proposal.ID != propID {
+		t.Fatalf("Item must carry the same pending proposal token %q: %+v", propID, it.Proposal)
 	}
 	f.failGet = 0
 	s.hosts[pr.Name] = orig

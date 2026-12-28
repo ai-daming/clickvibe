@@ -143,9 +143,12 @@ describe('OpsOverview status and redacted stall summaries', () => {
       makeItem({ issue: { id: '1', title: '阻塞', body: '' }, status: 'blocked', detail: '等待依赖 #602 完成，暂不领取' }),
       makeItem({ issue: { id: '2', title: '暂停', body: '' }, status: 'paused', detail: '已暂停：CI 修复轮次达上限' }),
       makeItem({ issue: { id: '3', title: '批准', body: '' }, status: 'approval', detail: '等待批准合并 PR' }),
-      makeItem({ issue: { id: '4', title: '等待', body: '' }, status: 'needs_input', question_id: 'q-1', detail: '' }),
+      // #1006/F1: a card that says 等待你答复 carries a verified question body.
+      makeItem({ issue: { id: '4', title: '等待', body: '' }, status: 'needs_input', question_id: 'q-1', detail: '', result: { kind: 'needs_input', question: '采用哪个方案？', wait_id: 'q-1' } }),
       makeItem({ issue: { id: '5', title: '旧响应', body: '' }, status: 'blocked', detail: '' }),
       makeItem({ issue: { id: '6', title: '运行', body: '' }, status: 'running', detail: '不应出现在列表摘要' }),
+      // #1006/F1: card 7 is a handback without a verified question — a 待确认
+      // human decision whose folded detail is the shown summary.
       makeItem({ issue: { id: '7', title: '空白', body: '' }, status: 'needs_input', question_id: 'q-7', detail: '多  \n 行\t空白折叠' }),
       makeItem({ issue: { id: '8', title: '超长', body: '' }, status: 'blocked', detail: '长'.repeat(200) }),
     ]
@@ -163,13 +166,18 @@ describe('OpsOverview status and redacted stall summaries', () => {
     expect(within(card4).getByText('等待你答复')).toBeInTheDocument()
     expect(within(card4).getByText('Lead 正在等待你的答复，请点开工单处理')).toBeInTheDocument()
 
+    // #1006/F1: a hold-identity question_id without a verified body is a
+    // 待确认 human decision, not a reply request.
+    const card7 = screen.getByTestId('ops-item-demo-7')
+    expect(within(card7).getByText('待确认')).toBeInTheDocument()
+    expect(within(card7).getByText('多 行 空白折叠')).toBeInTheDocument()
+
     expect(within(screen.getByTestId('ops-item-demo-5')).getByText('等待依赖或项目条件满足，暂不领取')).toBeInTheDocument()
 
     const card6 = screen.getByTestId('ops-item-demo-6')
     expect(within(card6).getByText('进行中')).toBeInTheDocument()
     expect(within(card6).queryByText('不应出现在列表摘要')).not.toBeInTheDocument()
 
-    const card7 = screen.getByTestId('ops-item-demo-7')
     expect(within(card7).getByText('多 行 空白折叠')).toBeInTheDocument()
 
     const card8 = screen.getByTestId('ops-item-demo-8')

@@ -8,7 +8,7 @@ import { conflictMessage, outcomeUnknown } from '../lib/writeintent'
 import type { ApprovalProps } from './ApproveButton'
 import ChatHeader from './ChatHeader'
 import ChatTimeline, { type BodyTabHint } from './ChatTimeline'
-import { currentQuestion, issueNotice, itemWaitId, scopedChatItem, type DetailReadTracker } from './chatIssueState'
+import { currentQuestionText, issueNotice, itemWaitId, scopedChatItem, type DetailReadTracker } from './chatIssueState'
 import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionStore'
 import { useBodyDecision } from './useBodyDecision'
 import { draftKey, pendingDraft, pendingTalk, useIntakeOperation } from './intakeOperation'
@@ -181,7 +181,9 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   const waitId = itemWaitId(item)
   const currentQuestionId = item?.question_id ?? ''
   const convIssueId = conv.issue_id ?? ''
-  const resultNotice = issueNotice(item)
+  const discussionMessages = Array.isArray(issueMessages) ? issueMessages : []
+  const currentLiveQuestion = currentQuestionText(item, discussionMessages)
+  const resultNotice = issueNotice(item, discussionMessages)
   const activeOptionIntent =
     optionIntent &&
     currentQuestionId &&
@@ -262,7 +264,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   const sendAnswer = async () => {
     // An unresolved original answer reconciles even after the question it
     // answered disappeared; a fresh gesture needs the live question (#950).
-    if (composerDisabled || sending.current || optionSending.current || (!currentQuestion(item) && !retryReply)) return
+    if (composerDisabled || sending.current || optionSending.current || (!currentLiveQuestion && !retryReply)) return
     setError(null)
     if (!trimmed) {
       setError('答复需要文字内容，请先输入答复正文')
@@ -661,7 +663,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
         />
         <AttachmentEditor value={atts} onChange={(next) => { if (!composerDisabled) updateAttachments(next) }} onError={setError} disabled={composerDisabled} />
         <div className="flex justify-end gap-2">
-          {currentQuestion(item) && (
+          {currentLiveQuestion && (
             <button
               type="button"
               data-testid="send-answer"

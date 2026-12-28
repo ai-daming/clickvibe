@@ -130,9 +130,25 @@ describe('TodoReply（待答问题显式答复）', () => {
     expect(screen.getByLabelText('答复内容')).toHaveValue('答复')
   })
 
-  it('缺少 question_id 时发送禁用并提示追问走原对话', () => {
+  it('确认的等待身份足以启用自由文本答复，不发送 question_id', async () => {
+    const bodies: Record<string, unknown>[] = []
+    stubFetch((_path, init) => {
+      bodies.push(postBody(init))
+      return jsonResponse({ ok: true })
+    })
+    const user = userEvent.setup()
+    render(<TodoReply {...base} questionId="" waitId="ask-real-1" />)
+    expect(screen.getByRole('button', { name: '发送答复' })).toBeDisabled()
+    await user.type(screen.getByLabelText('答复内容'), '返回登录页')
+    await user.click(screen.getByRole('button', { name: '发送答复' }))
+    await waitFor(() => expect(bodies).toHaveLength(1))
+    expect(bodies[0]).toMatchObject({ action: 'reply', expected_wait_id: 'ask-real-1', text: '返回登录页' })
+    expect(bodies[0]).not.toHaveProperty('question_id')
+  })
+
+  it('缺少可核对的回复身份时发送禁用并提示追问走原对话', () => {
     stubFetch(() => { throw new Error('unexpected fetch') })
-    render(<TodoReply {...base} questionId="" />)
+    render(<TodoReply {...base} questionId="" waitId="" />)
     expect(screen.getByRole('button', { name: '发送答复' })).toBeDisabled()
     expect(screen.getByText('追问会发给需求助手，不会清除该待办；此处只处理对应问题。')).toBeTruthy()
   })
