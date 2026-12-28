@@ -67,6 +67,7 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 	api := http.NewServeMux()
 	api.HandleFunc("GET /api/projects", h.api(h.projects))
 	api.HandleFunc("GET /api/items", h.api(h.items))
+	api.HandleFunc("GET /api/items/runtime", h.api(h.itemsRuntime))
 	api.HandleFunc("GET /api/items/history", h.api(h.itemsHistory))
 	api.HandleFunc("GET /api/conversations", h.api(h.conversations))
 	api.HandleFunc("GET /api/conversations/{id}", h.api(h.conversation))
@@ -351,8 +352,44 @@ func (h *Handler) projects(w http.ResponseWriter, r *http.Request, _ string) {
 	})
 }
 
+// statusDesk is the optional lightweight-list capability (#1005): a Desk
+// that serves host list, decision and lease facts without the runtime
+// statistics wiring. The Server implements it; older desks and test mocks
+// simply do not, and the callers fall back to the full Items read.
+type statusDesk interface {
+	ItemStatuses(context.Context, string) ([]protocol.Item, error)
+}
+
+// runtimeDesk is the optional runtime-projection capability (#1005): the
+// first-start / missing-start / usage facts per listed issue, read
+// independently of the status list.
+type runtimeDesk interface {
+	ItemRuntime(context.Context, string) ([]protocol.ItemRuntime, error)
+}
+
+// items serves GET /api/items?project=<项目>[&runtime=omit]. Without the
+// parameter this is the existing full list, unchanged for existing
+// callers. With runtime=omit the same response shape carries the
+// lightweight status list only: no statistics wiring, so a history scan
+// holding the archive lock can never block the todo view. A desk without
+// the lightweight capability keeps the old full read (its statistics
+// fields are stripped, never served stale).
 func (h *Handler) items(w http.ResponseWriter, r *http.Request, _ string) {
-	items, err := h.eng.desk.Items(r.Context(), r.URL.Query().Get("project"))
+	project := r.URL.Query().Get("project")
+	var items []protocol.Item
+	var err error
+	if r.URL.Query().Get("runtime") == "omit" {
+		if sd, ok := h.eng.desk.(statusDesk); ok {
+			items, err = sd.ItemStatuses(r.Context(), project)
+		} else {
+			items, err = h.eng.desk.Items(r.Context(), project)
+			for j := range items {
+				items[j].FirstStart, items[j].StartMissing, items[j].Usage = nil, "", nil
+			}
+		}
+	} else {
+		items, err = h.eng.desk.Items(r.Context(), project)
+	}
 	if err != nil {
 		writeErr(w, causef("desk", nil, err))
 		return
@@ -362,6 +399,64 @@ func (h *Handler) items(w http.ResponseWriter, r *http.Request, _ string) {
 		items = []protocol.Item{}
 	}
 	writeJSON(w, 200, map[string]any{"items": items})
+}
+
+// itemsRuntime serves GET /api/items/runtime?project=<项目> (#1005): the
+// per-issue runtime statistics projection {items:[{project,issue_id,
+// first_start?,start_missing?,usage?}]}, read independently of the status
+// list so a statistics failure or an archive-scan stall never withholds
+// the statuses. The ignore boundary matches GET /api/items: the visible
+// issue set comes from the lightweight status list when the desk offers
+// one, otherwise from one full Items read whose facts are reused instead
+// of a second expensive scan. The endpoints fail independently — a
+// statistics read failure here is this endpoint's own desk-stage error
+// and never touches the status list callers already received.
+func (h *Handler) itemsRuntime(w http.ResponseWriter, r *http.Request, _ string) {
+	project := r.URL.Query().Get("project")
+	visible := map[string]bool{}
+	sd, hasStatus := h.eng.desk.(statusDesk)
+	rd, hasRuntime := h.eng.desk.(runtimeDesk)
+	if hasStatus && hasRuntime {
+		statuses, err := sd.ItemStatuses(r.Context(), project)
+		if err != nil {
+			writeErr(w, causef("desk", nil, err))
+			return
+		}
+		for _, it := range hideIgnoredItems(statuses) {
+			visible[it.Project+"#"+it.Issue.ID] = true
+		}
+		rows, err := rd.ItemRuntime(r.Context(), project)
+		if err != nil {
+			writeErr(w, causef("desk", nil, err))
+			return
+		}
+		out := make([]protocol.ItemRuntime, 0, len(rows))
+		for _, row := range rows {
+			if visible[row.Project+"#"+row.IssueID] {
+				out = append(out, row)
+			}
+		}
+		writeJSON(w, 200, map[string]any{"items": out})
+		return
+	}
+	// Legacy desk: the full Items read already carries every runtime fact
+	// and the labels the ignore boundary needs, so one read serves both.
+	items, err := h.eng.desk.Items(r.Context(), project)
+	if err != nil {
+		writeErr(w, causef("desk", nil, err))
+		return
+	}
+	out := []protocol.ItemRuntime{}
+	for _, it := range hideIgnoredItems(items) {
+		out = append(out, protocol.ItemRuntime{
+			Project:      it.Project,
+			IssueID:      it.Issue.ID,
+			FirstStart:   it.FirstStart,
+			StartMissing: it.StartMissing,
+			Usage:        it.Usage,
+		})
+	}
+	writeJSON(w, 200, map[string]any{"items": out})
 }
 
 const historyUnavailable = "此部署不支持历史工单查询"

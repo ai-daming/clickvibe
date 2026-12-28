@@ -80,13 +80,13 @@ function stubWorkspace(
       return options.onAction(JSON.parse(String(init?.body)) as Record<string, unknown>, actionCalls)
     }
     if (options.failReads?.() && (
-      path.endsWith('/api/items?project=demo') ||
+      path.startsWith('/api/items?project=demo') ||
       path.includes('/api/conversations/c1') ||
       path.startsWith('/api/issues/discussion')
     )) {
       return new Response('{"error":"read failed"}', { status: 503, headers: { 'Content-Type': 'application/json' } })
     }
-    if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [item()] })
+    if (path.startsWith('/api/items?project=demo')) return jsonResponse({ items: [item()] })
     if (path.includes('/api/conversations/c1')) return jsonResponse(conv)
     if (path.startsWith('/api/issues/discussion')) {
       const it = item()
@@ -336,13 +336,13 @@ describe('#845 readback timing and read failure', () => {
         return response()
       }
       if (holdReads && (
-        path.endsWith('/api/items?project=demo') ||
+        path.startsWith('/api/items?project=demo') ||
         path.includes('/api/conversations/c1') ||
         path.startsWith('/api/issues/discussion')
       )) {
         await gate
       }
-      if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [current] })
+      if (path.startsWith('/api/items?project=demo')) return jsonResponse({ items: [current] })
       if (path.includes('/api/conversations/c1')) return jsonResponse(conv)
       if (path.startsWith('/api/issues/discussion')) {
         return jsonResponse({ ...conv, project: 'demo', issue_id: '42', messages: [], item: current })
@@ -595,8 +595,8 @@ describe('#845 approve binds the seen candidate and isolates candidates/projects
         if (path.endsWith('/api/status')) return jsonResponse({ projects: [] })
         if (path.endsWith('/api/projects')) return jsonResponse({ projects: ['demo', 'beta'], model_enabled: true })
         if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [demoConv, betaConv] })
-        if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [demo] })
-        if (path.endsWith('/api/items?project=beta')) return jsonResponse({ items: [beta] })
+        if (path.startsWith('/api/items?project=demo')) return jsonResponse({ items: [demo] })
+        if (path.startsWith('/api/items?project=beta')) return jsonResponse({ items: [beta] })
         if (path.includes('/api/conversations/cd')) return jsonResponse(demoConv)
         if (path.includes('/api/conversations/cb')) return jsonResponse(betaConv)
         if (path.startsWith('/api/issues/discussion')) {
@@ -679,7 +679,7 @@ describe('#845 non-approve actions never approve delivery', () => {
         if (path.endsWith('/api/status')) return jsonResponse({ projects: [] })
         if (path.endsWith('/api/projects')) return jsonResponse(projectsResponse())
         if (path.endsWith('/api/conversations')) return jsonResponse({ conversations: [conv] })
-        if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [current] })
+        if (path.startsWith('/api/items?project=demo')) return jsonResponse({ items: [current] })
         if (path.includes('/api/conversations/c1')) return jsonResponse(conv)
         if (path.startsWith('/api/issues/discussion')) return jsonResponse({ ...conv, project: 'demo', issue_id: '42', messages: [], item: current })
         if (path.startsWith('/api/logs/collaboration')) return jsonResponse(collaboration())
@@ -796,13 +796,13 @@ describe('#845 approval failure lock survives switching records', () => {
         return jsonResponse({ ok: true })
       }
       if (failReads && (
-        path.endsWith('/api/items?project=demo') ||
+        path.startsWith('/api/items?project=demo') ||
         path.includes('/api/conversations/') ||
         path.startsWith('/api/issues/discussion')
       )) {
         return new Response('{"error":"read failed"}', { status: 503, headers: { 'Content-Type': 'application/json' } })
       }
-      if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [current, other] })
+      if (path.startsWith('/api/items?project=demo')) return jsonResponse({ items: [current, other] })
       if (path.includes('/api/conversations/c1')) return jsonResponse(conv1)
       if (path.includes('/api/conversations/c2')) return jsonResponse(conv2)
       if (path.startsWith('/api/issues/discussion')) {
@@ -886,8 +886,8 @@ describe('#845 approval recovery survives project A→B→A switches (same issue
       const gate = options.gateRead?.(path, project)
       if (gate) await gate
       const items = options.items()
-      if (path.endsWith('/api/items?project=demo')) return jsonResponse({ items: [items.demo] })
-      if (path.endsWith('/api/items?project=beta')) return jsonResponse({ items: [items.beta] })
+      if (path.startsWith('/api/items?project=demo')) return jsonResponse({ items: [items.demo] })
+      if (path.startsWith('/api/items?project=beta')) return jsonResponse({ items: [items.beta] })
       if (path.includes('/api/conversations/cd')) return jsonResponse(demoConv)
       if (path.includes('/api/conversations/cb')) return jsonResponse(betaConv)
       if (path.startsWith('/api/issues/discussion')) {
@@ -1058,7 +1058,7 @@ describe('#845 approval recovery survives project A→B→A switches (same issue
       gateRead: (path, project) => {
         if (
           holdDemoReads && !allowNewDemoReads && project === 'demo' &&
-          (path.includes('/api/conversations/cd') || path.endsWith('/api/items?project=demo') || path.startsWith('/api/issues/discussion'))
+          (path.includes('/api/conversations/cd') || path.startsWith('/api/items?project=demo') || path.startsWith('/api/issues/discussion'))
         ) {
           readStarted = true
           return gate
@@ -1146,7 +1146,7 @@ describe('#845 approval recovery survives project A→B→A switches (same issue
       gateRead: (path, project) => {
         if (
           holdDemoReads && !allowNewDemoReads && project === 'demo' &&
-          (path.includes('/api/conversations/cd') || path.endsWith('/api/items?project=demo') || path.startsWith('/api/issues/discussion'))
+          (path.includes('/api/conversations/cd') || path.startsWith('/api/items?project=demo') || path.startsWith('/api/issues/discussion'))
         ) {
           readStarted = true
           return gate
@@ -1228,7 +1228,7 @@ describe('#845 approval recovery survives project A→B→A switches (same issue
       gateRead: (path, project) => {
         if (
           holdRecheckReads && !allowNewDemoReads && project === 'demo' &&
-          (path.includes('/api/conversations/cd') || path.endsWith('/api/items?project=demo') || path.startsWith('/api/issues/discussion'))
+          (path.includes('/api/conversations/cd') || path.startsWith('/api/items?project=demo') || path.startsWith('/api/issues/discussion'))
         ) {
           readStarted = true
           return gate

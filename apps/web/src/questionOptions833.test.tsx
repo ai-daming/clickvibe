@@ -329,7 +329,7 @@ describe('#833 workspace discussion integration', () => {
       if (path === '/api/status') return jsonResponse({ projects: [] })
       if (path === '/api/projects') return jsonResponse(projectsResponse())
       if (path === '/api/conversations') return jsonResponse({ conversations: [conv] })
-      if (path === '/api/items?project=demo') return jsonResponse({ items: [staleItem] })
+      if (path.startsWith('/api/items?project=demo')) return jsonResponse({ items: [staleItem] })
       if (path.includes('/api/conversations/c1')) return jsonResponse(conv)
       if (path.startsWith('/api/issues/discussion')) {
         return jsonResponse({ item: freshItem, messages })
