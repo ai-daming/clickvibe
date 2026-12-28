@@ -1,6 +1,6 @@
-import type { ConvView, Item } from '../api/types'
+import type { ConvView, Item, Message } from '../api/types'
 import { statusText } from '../lib/derive'
-import { interventionKinds, verifiedQuestion } from '../lib/intervention'
+import { interventionKinds, liveQuestionId, verifiedQuestion } from '../lib/intervention'
 import { outcomeLabel } from './ops/historyModel'
 import { BLOCKED_BADGE, blockedKind, dependencyReason, waitNextLabel, waitNextText } from './ops/overviewModel'
 
@@ -60,21 +60,49 @@ export function currentQuestion(item?: Item): string {
   return item ? verifiedQuestion(item) : ''
 }
 
+// The verified current question text for a detail read: prefer the structured
+// result.question; for a live running Lead question whose text came through
+// Discussion bound to Item.question_id (the matching Lead message, or the
+// Discussion-populated item.detail for that same identity), use that verified
+// text. Never invents text from an unbound detail or a stale wait.
+export function currentQuestionText(item?: Item, messages: Message[] = []): string {
+  if (!item) return ''
+  const structured = verifiedQuestion(item)
+  const liveId = item.status === 'running' ? liveQuestionId(item) : ''
+  if (structured && (!liveId || !item.result?.wait_id || item.result.wait_id === liveId)) return structured
+  if (!liveId) return structured
+  const bound = messages.find(
+    (message) => message.role === 'lead' && message.request_id === liveId && message.text.trim() !== '',
+  )
+  if (bound) return bound.text.trim()
+  // Item() clears Detail for a live question; Discussion fills it from the
+  // Lead comment bound to QuestionID, so a non-empty value here is identity-bound.
+  return item.detail?.trim() || ''
+}
+
 function resultTitle(item: Item): string {
   if (item.result?.kind === 'failed') return '执行失败'
-  if (item.result?.kind === 'no_changes') return '无需改动'
   return ''
+}
+
+// The structured result fact's explanation, preserving the no_changes meaning
+// as a reason while the status itself names the human confirmation still needed.
+function resultReason(item: Item): string {
+  const detail = item.result?.detail || item.detail || ''
+  if (item.result?.kind !== 'no_changes') return detail
+  if (!detail) return '无需改动'
+  return detail.includes('无需改动') ? detail : `无需改动：${detail}`
 }
 
 export function canResumeItem(item?: Item): boolean {
   return !!item && !item.issue.closed && ['paused', 'needs_input'].includes(item.status)
 }
 
-export function issueNotice(item?: Item) {
+export function issueNotice(item?: Item, messages: Message[] = []) {
   if (!item) return null
   const { status } = item
-  const question = currentQuestion(item)
-  const reason = item.result?.detail || item.detail
+  const question = currentQuestionText(item, messages)
+  const reason = resultReason(item)
   const resume = canResumeItem(item) ? '可在工单操作中选择恢复。' : ''
   if (question) {
     return {

@@ -2,9 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import Workspace from './components/Workspace'
-import { chatIssueStatus, issueNotice } from './components/chatIssueState'
-import { itemStatusLabel, openPriority, stallLine } from './components/ops/overviewModel'
+import { chatIssueStatus, currentQuestionText, issueNotice } from './components/chatIssueState'
+import { blockedKind, itemStatusLabel, openPriority, stallLine } from './components/ops/overviewModel'
 import { needsUserTurn, turnOf } from './lib/derive'
+import { replyWaitId } from './lib/intervention'
 import type { ConvView, Item } from './api/types'
 import { todoActionLabel, todoKinds, todoSummary, todoTabLabel } from './components/todoModel'
 import { makeConv, makeItem, jsonResponse } from './test/helpers'
@@ -434,5 +435,339 @@ describe('#1006 待我处理 entry and recovery', () => {
     expect(screen.getByTestId('todo-row-demo-45')).toBeVisible()
     expect(screen.getByTestId('todo-count-failed')).toHaveTextContent('0')
     expect(screen.getByTestId('todo-count-confirm')).toHaveTextContent('1')
+  })
+})
+
+describe('#1006 remaining acceptance gaps', () => {
+  it('treats no_changes as human confirmation and preserves 无需改动 as the reason', () => {
+    const item = makeItem({
+      status: 'needs_input',
+      result: { kind: 'no_changes', detail: '当前实现已满足验收条件' },
+    })
+    expect(todoKinds(item)).toEqual(['confirm'])
+    expect(todoSummary(item, 'confirm')).toBe('当前实现已满足验收条件')
+    expect(itemStatusLabel(item)).toBe('待确认')
+    expect(turnOf({ issue_id: '42' }, item).label).toBe('待人工确认')
+    expect(chatIssueStatus(item)).toBe('待人工确认')
+    const notice = issueNotice(item)
+    expect(notice?.title).toBe('待人工确认')
+    expect(notice?.detail).toContain('无需改动')
+    expect(notice?.detail).toContain('当前实现已满足验收条件')
+    // Without a detail, the preserved reason is still explicit.
+    const bare = issueNotice(makeItem({ status: 'needs_input', result: { kind: 'no_changes' } }))
+    expect(bare?.title).toBe('待人工确认')
+    expect(bare?.detail).toBe('无需改动')
+  })
+
+  it('treats a dependency wait like an automatic wait without dropping an independent proposal', () => {
+    const dep = makeItem({ status: 'blocked', waiting_for: ['demo#7'], detail: '等待依赖 demo#7' })
+    expect(todoKinds(dep)).toEqual([])
+    expect(blockedKind(dep)).toBe('dependency')
+    expect(itemStatusLabel(dep)).toBe('等待依赖')
+    expect(stallLine(dep)).toBe('等待 #7')
+    expect(chatIssueStatus(dep)).toBe('等待依赖')
+    expect(turnOf({ issue_id: '42' }, dep).label).toBe('受阻')
+    expect(needsUserTurn(dep)).toBe(false)
+    expect(openPriority(dep)).toBe(3)
+
+    // An incidental question_id/result on a dependency wait is not an ask.
+    const depWithQuestion = makeItem({
+      status: 'blocked',
+      waiting_for: ['demo#7'],
+      question_id: 'stale-q',
+      result: { kind: 'needs_input', question: '不应该出现的问题', wait_id: 'stale-q' },
+    })
+    expect(todoKinds(depWithQuestion)).toEqual([])
+    expect(blockedKind(depWithQuestion)).toBe('dependency')
+    expect(itemStatusLabel(depWithQuestion)).toBe('等待依赖')
+    expect(stallLine(depWithQuestion)).toBe('等待 #7')
+    expect(chatIssueStatus(depWithQuestion)).toBe('等待依赖')
+    expect(needsUserTurn(depWithQuestion)).toBe(false)
+    expect(openPriority(depWithQuestion)).toBe(3)
+    expect(replyWaitId(depWithQuestion)).toBe('')
+
+    // The Server can project an open body proposal alongside a blocked
+    // dependency wait: that independent human action stays a valid todo.
+    const depWithProposal = makeItem({
+      status: 'blocked',
+      waiting_for: ['demo#7'],
+      proposal: { title: '修正正文', body: '新正文', reason: '修正', digest: 'd0', id: 'p1' },
+    })
+    expect(todoKinds(depWithProposal)).toEqual(['proposal'])
+    expect(blockedKind(depWithProposal)).toBe('dependency')
+    expect(itemStatusLabel(depWithProposal)).toBe('等待依赖')
+    expect(stallLine(depWithProposal)).toBe('等待 #7')
+    expect(needsUserTurn(depWithProposal)).toBe(false)
+  })
+
+  it('binds a reply only to a confirmed question wait, never a hold or stale id', () => {
+    expect(replyWaitId(makeItem({
+      status: 'needs_input',
+      result: { kind: 'needs_input', question: '登录失败后跳转哪里？', wait_id: 'ask-1' },
+    }))).toBe('ask-1')
+    // Real Server handback has no top-level question_id; question_id alone
+    // on a needs_input hold is not a reply binding.
+    expect(replyWaitId(makeItem({ status: 'needs_input', question_id: 'hold-1' }))).toBe('')
+    expect(replyWaitId(makeItem({
+      status: 'needs_input', question_id: 'hold-2', result: { kind: 'needs_input', question: '有正文吗？' },
+    }))).toBe('')
+    expect(replyWaitId(makeItem({
+      status: 'needs_input',
+      question_id: 'stale',
+      result: { kind: 'failed', question: '不应出现', wait_id: 'stale' },
+    }))).toBe('')
+    expect(replyWaitId(makeItem({ status: 'running', question_id: 'q-live' }))).toBe('q-live')
+    expect(replyWaitId(makeItem({ status: 'running', question_id: 'q-live', result: { kind: 'needs_input', question: '继续吗？', wait_id: 'q-live' } }))).toBe('q-live')
+    expect(replyWaitId(makeItem({ status: 'blocked', wait_kind: 'checks', question_id: 'stale' }))).toBe('')
+  })
+
+  it('prefers the verified structured question and falls back to Discussion identity-bound text for a live running question', () => {
+    const live = makeItem({ status: 'running', question_id: 'q1' })
+    expect(currentQuestionText(live, [
+      { at: '', role: 'lead', text: '绑定到当前问题的文本', request_id: 'q1' },
+    ])).toBe('绑定到当前问题的文本')
+    expect(currentQuestionText(live)).toBe('')
+    expect(currentQuestionText(makeItem({ status: 'running', question_id: 'q1', detail: 'Discussion 身份绑定的正文' })))
+      .toBe('Discussion 身份绑定的正文')
+    expect(currentQuestionText(live, [
+      { at: '', role: 'lead', text: '旧问题', request_id: 'q0' },
+    ])).toBe('')
+    const structured = makeItem({
+      status: 'running',
+      question_id: 'q1',
+      result: { kind: 'needs_input', question: '结构化确认的问题', wait_id: 'q1' },
+    })
+    expect(currentQuestionText(structured, [
+      { at: '', role: 'lead', text: '消息文本', request_id: 'q1' },
+    ])).toBe('结构化确认的问题')
+    // A stale structured question for another wait never stands in for the live one.
+    const stale = makeItem({
+      status: 'running',
+      question_id: 'q2',
+      result: { kind: 'needs_input', question: '旧结构化问题', wait_id: 'q1' },
+    })
+    expect(currentQuestionText(stale, [
+      { at: '', role: 'lead', text: '当前问题文本', request_id: 'q2' },
+    ])).toBe('当前问题文本')
+    // Unbound free-form detail never invents a question for a handback.
+    expect(currentQuestionText(makeItem({ status: 'needs_input', question_id: 'hold', detail: '普通说明' }))).toBe('')
+    // The live detail notice follows the same verified source and keeps the
+    // fallback when no identity-bound text exists.
+    expect(issueNotice(live, [
+      { at: '', role: 'lead', text: 'Discussion 当前问题', request_id: 'q1' },
+    ])).toMatchObject({ question: 'Discussion 当前问题', title: 'Lead 有问题需要答复' })
+    expect(issueNotice(live)?.title).toBe('等待事项待核对')
+  })
+
+  it('enables and binds the free-text reply for a real needs_input handback without top-level question_id', async () => {
+    const item = makeItem({
+      issue: { id: '50', title: '登录跳转确认', body: '' },
+      status: 'needs_input',
+      // Real Server shape: displayItem sets QuestionID only for a running
+      // lease; the verified handback question rides on Result{Kind,Question,WaitID}.
+      result: { kind: 'needs_input', question: '登录失败后应跳转哪里？', wait_id: 'ask-real-1', detail: '请确认跳转地址' },
+    })
+    const { actions } = mockApi({
+      conversations: [],
+      items: () => jsonResponse({ items: [item] }),
+      extra: (url) => {
+        if (url.pathname === '/api/issues/discussion') {
+          return jsonResponse({ project: 'demo', issue_id: '50', item, messages: [] })
+        }
+        if (url.pathname === '/api/logs') return jsonResponse({ events: [] })
+        return undefined
+      },
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+    await screen.findByLabelText('选择项目')
+    await waitFor(() => expect(todoBadge()).toBe('1'))
+    await user.click(sidebar().getByRole('button', { name: /^待我处理/ }))
+    const row = await screen.findByTestId('todo-row-demo-50')
+    expect(within(row).getByTestId('todo-kind-ask')).toHaveTextContent('待答复')
+    await user.click(row)
+
+    const detail = screen.getByTestId('ticket-detail')
+    const section = await within(detail).findByTestId('ticket-detail-question')
+    expect(section).toHaveTextContent('登录失败后应跳转哪里？')
+    expect(within(detail).getByTestId('todo-reply')).toBeVisible()
+    await user.type(within(detail).getByLabelText('答复内容'), '返回登录页')
+    await user.click(within(detail).getByRole('button', { name: '发送答复' }))
+    await waitFor(() => expect(actions).toHaveLength(1))
+    expect(actions[0]).toMatchObject({
+      project: 'demo',
+      issue: '50',
+      action: 'reply',
+      text: '返回登录页',
+      expected_status: 'needs_input',
+      expected_wait_id: 'ask-real-1',
+    })
+    expect(actions[0]).not.toHaveProperty('question_id')
+  })
+
+  it('shows the enabled reply for the real handback shape in the conversation todos', async () => {
+    const item = makeItem({
+      issue: { id: '51', title: '部署区域确认', body: '' },
+      status: 'needs_input',
+      result: { kind: 'needs_input', question: '采用哪个部署区域？', wait_id: 'ask-real-2', detail: '请确认部署区域' },
+    })
+    const conv = makeConv({ id: 'c51', project: 'demo', issue_id: '51', messages: [] })
+    const { actions } = mockApi({
+      conversations: [conv],
+      items: () => jsonResponse({ items: [item] }),
+      extra: (url) => {
+        if (url.pathname === '/api/conversations/c51') return jsonResponse(conv)
+        if (url.pathname === '/api/issues/discussion') return jsonResponse(discussionOf(item))
+        if (url.pathname === '/api/logs/collaboration') {
+          return jsonResponse({ project: 'demo', issue: '51', members: [], review: { rounds: [], ready: false } })
+        }
+        return undefined
+      },
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+    await screen.findByLabelText('选择项目')
+    await waitFor(() => expect(todoBadge()).toBe('1'))
+    await user.click(sidebar().getByRole('button', { name: /^待我处理/ }))
+    await user.click(await screen.findByTestId('todo-row-demo-51'))
+
+    const todo = await screen.findByTestId('conv-todo-51')
+    expect(todo).toHaveTextContent('采用哪个部署区域？')
+    expect(screen.getByTestId('todo-reply')).toBeVisible()
+    await user.type(screen.getByLabelText('答复内容'), '华东')
+    await user.click(screen.getByRole('button', { name: '发送答复' }))
+    await waitFor(() => expect(actions).toHaveLength(1))
+    expect(actions[0]).toMatchObject({
+      project: 'demo',
+      issue: '51',
+      action: 'reply',
+      text: '华东',
+      expected_status: 'needs_input',
+      expected_wait_id: 'ask-real-2',
+    })
+    expect(actions[0]).not.toHaveProperty('question_id')
+  })
+
+  it('shows the live running question text from Discussion with options, keeping the fallback when unbound', async () => {
+    const live = makeItem({
+      issue: { id: '52', title: '选择发布区域', body: '' },
+      status: 'running',
+      question_id: 'q-live-52',
+    })
+    const messages = [
+      { id: 'm1', at: '2026-01-01T01:00:00Z', role: 'lead', text: '请选择发布区域', request_id: 'q-live-52', options: ['华东', '华北'] },
+    ]
+    mockApi({
+      conversations: [],
+      items: () => jsonResponse({ items: [live] }),
+      extra: (url) => {
+        if (url.pathname === '/api/issues/discussion') {
+          return jsonResponse({ project: 'demo', issue_id: '52', item: live, messages })
+        }
+        if (url.pathname === '/api/logs') return jsonResponse({ events: [] })
+        return undefined
+      },
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+    await screen.findByLabelText('选择项目')
+    await waitFor(() => expect(todoBadge()).toBe('1'))
+    await user.click(sidebar().getByRole('button', { name: /^待我处理/ }))
+    await user.click(await screen.findByTestId('todo-row-demo-52'))
+
+    const detail = screen.getByTestId('ticket-detail')
+    const section = await within(detail).findByTestId('ticket-detail-question')
+    expect(section).toHaveTextContent('请选择发布区域')
+    expect(section).not.toHaveTextContent('问题内容未随工单详情返回')
+    expect(within(detail).getByTestId('ticket-detail-team-questions')).toHaveTextContent('华东 / 华北')
+    expect(within(detail).getByTestId('todo-reply')).toBeVisible()
+  })
+
+  it('keeps the live running question fallback when Discussion has no identity-bound text', async () => {
+    const live = makeItem({
+      issue: { id: '53', title: '未返回文本', body: '' },
+      status: 'running',
+      question_id: 'q-live-53',
+    })
+    const messages = [
+      { id: 'm2', at: '2026-01-01T01:00:00Z', role: 'lead', text: '别的问题', request_id: 'q-old' },
+    ]
+    mockApi({
+      conversations: [],
+      items: () => jsonResponse({ items: [live] }),
+      extra: (url) => {
+        if (url.pathname === '/api/issues/discussion') {
+          return jsonResponse({ project: 'demo', issue_id: '53', item: live, messages })
+        }
+        if (url.pathname === '/api/logs') return jsonResponse({ events: [] })
+        return undefined
+      },
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+    await screen.findByLabelText('选择项目')
+    await waitFor(() => expect(todoBadge()).toBe('1'))
+    await user.click(sidebar().getByRole('button', { name: /^待我处理/ }))
+    await user.click(await screen.findByTestId('todo-row-demo-53'))
+
+    const detail = screen.getByTestId('ticket-detail')
+    const section = await within(detail).findByTestId('ticket-detail-question')
+    expect(section).toHaveTextContent('问题内容未随工单详情返回')
+    expect(section).not.toHaveTextContent('别的问题')
+    expect(within(detail).getByTestId('todo-reply')).toBeVisible()
+  })
+
+  it('keeps the same-ticket proposal todo after recovering its failed result', async () => {
+    const proposal = { title: '修正提示', body: '新正文', reason: '修正', digest: 'd0', id: 'p55' }
+    let item = makeItem({
+      issue: { id: '55', title: '异常与提案工单', body: '' },
+      status: 'needs_input',
+      result: { kind: 'failed', detail: '独立审查超时', wait_id: 'hold-55' },
+      proposal,
+    })
+    const conv = makeConv({ id: 'c55', project: 'demo', issue_id: '55', messages: [] })
+    const { actions } = mockApi({
+      conversations: [conv],
+      items: () => jsonResponse({ items: [item] }),
+      extra: (url, _path, init) => {
+        if (url.pathname === '/api/conversations/c55') return jsonResponse(conv)
+        if (url.pathname === '/api/issues/discussion') return jsonResponse(discussionOf(item))
+        if (url.pathname === '/api/actions') {
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+          if (body.action === 'resume') {
+            item = makeItem({ issue: { id: '55', title: '异常与提案工单', body: '' }, status: 'running', proposal })
+          }
+          return jsonResponse({ ok: true })
+        }
+        return undefined
+      },
+    })
+    const user = userEvent.setup()
+    render(<Workspace />)
+    await screen.findByLabelText('选择项目')
+    await waitFor(() => expect(todoBadge()).toBe('1'))
+    await user.click(sidebar().getByRole('button', { name: /^待我处理/ }))
+    const row = await screen.findByTestId('todo-row-demo-55')
+    expect(within(row).getByTestId('todo-kind-failed')).toHaveTextContent('执行异常')
+    expect(within(row).getByTestId('todo-kind-proposal')).toHaveTextContent('正文提案')
+
+    await user.click(row)
+    await user.click(await screen.findByRole('button', { name: '更多操作' }))
+    await user.click(screen.getByRole('menuitem', { name: '恢复' }))
+    await waitFor(() => expect(actions).toHaveLength(1))
+    expect(actions[0]).toMatchObject({ project: 'demo', issue: '55', action: 'resume', expected_status: 'needs_input' })
+
+    // The recovered failure clears, while the same ticket's independent
+    // proposal remains a valid todo and the sidebar keeps counting it.
+    await waitFor(() => expect(todoBadge()).toBe('1'))
+    await user.click(sidebar().getByRole('button', { name: /^待我处理/ }))
+    const remaining = await screen.findByTestId('todo-row-demo-55')
+    expect(within(remaining).getByTestId('todo-kind-proposal')).toHaveTextContent('正文提案')
+    expect(within(remaining).queryByTestId('todo-kind-failed')).toBeNull()
+    expect(screen.getByTestId('todo-count-failed')).toHaveTextContent('0')
+    expect(screen.getByTestId('todo-count-proposal')).toHaveTextContent('1')
+    // Proposal navigation still lands on the body decision tab.
+    await user.click(remaining)
+    expect(await screen.findByTestId('decision-proposal')).toBeVisible()
   })
 })

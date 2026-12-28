@@ -17,13 +17,16 @@ import { conflictMessage, outcomeUnknown } from '../../lib/writeintent'
 export interface TodoReplyProps {
   project: string
   issue: string
-  // The pending question's identity (Item.question_id / Message.question_id).
-  // Empty disables sending: follow-up questions belong to the original
-  // conversation, never to a specific todo.
+  // The pending question's identity when the host has one (Item.question_id /
+  // Message.question_id). A needs_input handback has no top-level question_id
+  // on real Server responses; its confirmed wait identity alone enables the
+  // free-text reply. Both identities empty disables sending: follow-up
+  // questions belong to the original conversation, never to a specific todo.
   questionId: string
   // expected_wait_id: the waiting instance identity the host showed
-  // (itemWaitId(item)). An empty string is sent explicitly — it expects no
-  // current wait identity instead of degrading into no expectation (#876).
+  // (result.wait_id for a confirmed handback, or the live question identity).
+  // An empty string is sent explicitly — it expects no current wait identity
+  // instead of degrading into no expectation (#876).
   waitId: string
   // The ticket status the answer was composed under; the retry reconciles
   // the original request, not the host's current poll.
@@ -70,9 +73,11 @@ export function TodoReply({ project, issue, questionId, waitId, expectedStatus, 
     setUnknown(false)
   }, [project, issue])
 
+  const hasReplyTarget = questionId.trim() !== '' || waitId.trim() !== ''
+
   async function send() {
     const trimmed = text.trim()
-    if (!trimmed || busy || disabled || !questionId.trim()) return
+    if (!trimmed || busy || disabled || !hasReplyTarget) return
     setError('')
     setBusy(true)
     const pinned = intent.current
@@ -129,11 +134,11 @@ export function TodoReply({ project, issue, questionId, waitId, expectedStatus, 
     }
   }
 
-  const locked = disabled || !questionId.trim()
+  const locked = disabled || !hasReplyTarget
   return (
     <div className="space-y-2 rounded-xl border border-line px-3 py-2" data-testid="todo-reply">
       <div className="text-sm font-medium">答复团队问题</div>
-      {!questionId.trim() && <div className="text-xs text-muted">{followUpHint}</div>}
+      {!hasReplyTarget && <div className="text-xs text-muted">{followUpHint}</div>}
       <textarea
         aria-label="答复内容"
         className="min-h-16 w-full rounded-lg border border-line bg-surface px-2 py-1 text-sm"

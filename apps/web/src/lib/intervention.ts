@@ -8,12 +8,27 @@ import type { Item } from '../api/types'
 
 export type InterventionKind = 'failed' | 'ask' | 'approval' | 'proposal' | 'confirm'
 
-/** A server-side automatic wait (CI checks, backoff retries and the hold
- *  beneath an interrupted wait). Automatic waits never ask the human, so a
- *  stale or incidental question_id on such a row never produces a manual
- *  todo, badge or pinned conversation. */
-export function interventionAutoWait(item: Item): boolean {
+function hasWaitingRefs(value: unknown): boolean {
+  return Array.isArray(value) && value.some((ref) => typeof ref === 'string' && ref.trim() !== '')
+}
+
+function waitKindAuto(item: Item): boolean {
   return typeof item.wait_kind === 'string' && item.wait_kind.trim() !== ''
+}
+
+// Server projection: a dependency wait is a blocked row whose structured
+// waiting_for names the open dependencies; wait_kind stays unset there. A
+// running row may carry waiting_for in legacy fixtures without being a wait.
+function dependencyWait(item: Item): boolean {
+  return item.status === 'blocked' && hasWaitingRefs(item.waiting_for)
+}
+
+/** A server-side automatic wait (CI checks, backoff retries, and dependency
+ *  waits signalled by waiting_for alongside wait_kind). Automatic waits never
+ *  ask the human, so a stale or incidental question_id on such a row never
+ *  produces a manual todo, badge or pinned conversation. */
+export function interventionAutoWait(item: Item): boolean {
+  return waitKindAuto(item) || dependencyWait(item)
 }
 
 // Server-side automatic waits keep the interrupted hold beneath them; they
@@ -48,6 +63,19 @@ export function liveQuestionId(item: Item): string {
   return typeof item.question_id === 'string' && item.question_id.trim() !== '' ? item.question_id.trim() : ''
 }
 
+/** The expected_wait_id a free-text reply must bind to, or '' when this
+ *  item has no confirmed replyable question. A needs_input handback binds to
+ *  its structured result's verified wait identity (the client never sends a
+ *  question_id for free text); a live Lead question binds to its live
+ *  question identity. Stale/automatic-wait rows yield ''. */
+export function replyWaitId(item: Item): string {
+  if (!interventionKinds(item).includes('ask')) return ''
+  if (item.status === 'needs_input') {
+    return verifiedQuestion(item) ? (item.result?.wait_id ?? '').trim() : ''
+  }
+  return liveQuestionId(item) || (verifiedQuestion(item) ? (item.result?.wait_id ?? '').trim() : '')
+}
+
 /** Zero or more intervention categories per item, independent so a ticket
  *  can be several (e.g. a proposal plus an approval):
  *  - `failed` — a needs_input handback whose structured result failed
@@ -60,16 +88,21 @@ export function liveQuestionId(item: Item): string {
  *  - `confirm` — a needs_input handback still needing human judgment with
  *    no verified question (no_changes, unclassified result, no body).
  *  - `approval` / `proposal` — delivery approval and body proposal facts.
- *  Automatic waits, queue verification and terminal statuses yield []. */
+ *  wait_kind automatic waits, queue verification and terminal statuses yield
+ *  []. A dependency wait (blocked + waiting_for) yields no automatic ask,
+ *  but an independent open body proposal projected by the Server alongside
+ *  the wait stays a valid human action. */
 export function interventionKinds(item: Item): InterventionKind[] {
-  if (interventionAutoWait(item) || notPending(item)) return []
+  if (notPending(item) || waitKindAuto(item)) return []
   const kinds: InterventionKind[] = []
-  if (item.status === 'needs_input') {
-    if (item.result?.kind === 'failed') kinds.push('failed')
-    else if (verifiedQuestion(item)) kinds.push('ask')
-    else kinds.push('confirm')
-  } else if (liveQuestionId(item)) {
-    kinds.push('ask')
+  if (!dependencyWait(item)) {
+    if (item.status === 'needs_input') {
+      if (item.result?.kind === 'failed') kinds.push('failed')
+      else if (verifiedQuestion(item)) kinds.push('ask')
+      else kinds.push('confirm')
+    } else if (liveQuestionId(item) || verifiedQuestion(item)) {
+      kinds.push('ask')
+    }
   }
   if (item.status === 'approval' || !!item.approval) kinds.push('approval')
   if (item.proposal) kinds.push('proposal')

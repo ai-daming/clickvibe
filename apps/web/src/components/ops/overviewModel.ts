@@ -21,12 +21,12 @@ const STALL_PLACEHOLDER: Record<string, string> = {
 
 const STALL_MAX = 160
 
-/** Automatic backoff waits (status blocked + structured wait_kind) are not a
- *  manual blocker, matching the shared #1006 intervention distinction
- *  (lib/intervention.ts); the blocked-scoped check stays here because
- *  wait_next timing only exists on blocked cards. */
+/** Automatic waits (status blocked + structured wait_kind or dependency
+ *  waiting_for) are not a manual blocker, matching the shared #1006
+ *  intervention distinction (lib/intervention.ts); the blocked-scoped check
+ *  stays here because wait_next timing only exists on blocked cards. */
 export function isAutoWait(it: Item): boolean {
-  return it.status === 'blocked' && typeof it.wait_kind === 'string' && it.wait_kind !== ''
+  return it.status === 'blocked' && interventionAutoWait(it)
 }
 
 /** The next retry/query moment in the browser's local zone, or '' when the

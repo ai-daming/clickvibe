@@ -265,6 +265,59 @@ func TestFinishNeedsInputRecordsVerifiedLeadQuestion(t *testing.T) {
 	if it.Status != "needs_input" || it.Result == nil || it.Result.WaitID != "ask-1" || it.Result.Question != "登录失败后应跳转哪里？" {
 		t.Fatalf("read question fact = %+v result=%+v", it, it.Result)
 	}
+	// Real handback payload: displayItem sets QuestionID only while a lease is
+	// running; the stopped handback carries the ask on Result{Question,WaitID}
+	// with no top-level QuestionID.
+	if it.QuestionID != "" {
+		t.Fatalf("handback item must not carry a top-level QuestionID: %+v", it)
+	}
+}
+
+// A free-text reply to a stopped needs_input handback is bound to the
+// structured result's expected_wait_id (the same identity Web binds), never
+// to an unrelated or empty expectation, and stays free of question_id.
+func TestNeedsInputHandbackFreeTextReplyBindsExpectedWaitID(t *testing.T) {
+	t.Parallel()
+	s, f, pr, j := currentQuestionTestSetup(t)
+	ctx := t.Context()
+	id := j.Issue.ID
+	if err := s.leadComment(ctx, j.Claim, p.Comment{Role: "lead", RequestID: "ask-1", Text: "登录失败后应跳转哪里？", NeedsInput: true}); err != nil {
+		t.Fatal(err)
+	}
+	cs, err := f.Comments(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Finish(ctx, j.Claim, p.Result{Status: "needs_input", Summary: "等待用户确认跳转地址",
+		FeedbackDigest: p.FeedbackDigest(p.Transcript(cs))}); err != nil {
+		t.Fatal(err)
+	}
+	it, err := s.Item(ctx, pr.Name, id)
+	if err != nil || it.QuestionID != "" || it.Result == nil || it.Result.WaitID != "ask-1" || it.Result.Question != "登录失败后应跳转哪里？" {
+		t.Fatalf("handback payload = %+v result=%+v err=%v", it, it.Result, err)
+	}
+	for _, stale := range []string{"", "ask-old"} {
+		err := s.Act(ctx, p.Action{Project: pr.Name, Issue: id, Action: "reply", Text: "返回登录页", Source: "web", ExpectedWaitID: wsp(stale)})
+		if !errors.Is(err, p.ErrReplyConflict) {
+			t.Fatalf("expected_wait_id %q must be a definite conflict, got %v", stale, err)
+		}
+	}
+	cs, err = f.Comments(ctx, id)
+	if err != nil || len(cs) != 1 {
+		t.Fatalf("refused replies must not write: %+v %v", cs, err)
+	}
+	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: id, Action: "reply", Text: "返回登录页",
+		Source: "web", ExpectedWaitID: wsp("ask-1")}); err != nil {
+		t.Fatal(err)
+	}
+	cs, err = f.Comments(ctx, id)
+	if err != nil || len(cs) != 2 || cs[1].Role != "user" || cs[1].Text != "返回登录页" || cs[1].QuestionID != "" {
+		t.Fatalf("bound free-text handback reply did not land cleanly: %+v %v", cs, err)
+	}
+	d, err := readDecision(ctx, pr, id)
+	if err != nil || d.Hold != "" || d.Result != nil {
+		t.Fatalf("a confirmed handback reply must release the hold and its result: hold=%q result=%+v err=%v", d.Hold, d.Result, err)
+	}
 }
 
 // A proposal wait's question is filled only from the Lead comment bound to

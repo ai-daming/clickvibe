@@ -2,8 +2,8 @@ import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateA
 import { ArrowLeft, X } from 'lucide-react'
 import { apiGet } from '../api/client'
 import type { ConvView, Item, LogEventView, Message, TicketRecordRef } from '../api/types'
-import { chatIssueStatus, currentQuestion, itemWaitId } from './chatIssueState'
-import { liveQuestionId } from '../lib/intervention'
+import { chatIssueStatus, currentQuestionText, itemWaitId } from './chatIssueState'
+import { liveQuestionId, replyWaitId } from '../lib/intervention'
 import AttachmentEditor, { type AttachmentSet } from './AttachmentEditor'
 import { safeHttpUrl, safePRUrl } from '../lib/url'
 import { TicketNote } from './team/TicketNote'
@@ -270,16 +270,18 @@ function DetailBody({
 }) {
   const item = discussion?.item
   const issueBody = item?.issue
-  const question = currentQuestion(item)
+  const messages = discussion?.messages ?? []
+  const question = currentQuestionText(item, messages)
+  const replyTarget = item ? replyWaitId(item) : ''
   const prUrl = safePRUrl(item?.pr)
   const issueUrl = safeHttpUrl(item?.issue.url)
-  const leadQuestions = (discussion?.messages ?? []).filter(
+  const leadQuestions = messages.filter(
     (message) => message.role === 'lead' && (message.question_id || message.options?.length),
   )
   // #953: the note thread reads back into the detail — a plain Lead reply
   // (no question identity) lands in the comments next to the user's notes;
   // questions keep their own section.
-  const comments = (discussion?.messages ?? []).filter(
+  const comments = messages.filter(
     (message) =>
       message.role === 'user' ||
       message.role === 'server' ||
@@ -366,17 +368,21 @@ function DetailBody({
                 {/* #953: the explicit answer lives here too — one reply to
                     exactly this question, verified by question/expected_wait
                     identity; asking the assistant back in the conversation
-                    stays a separate gesture. */}
-                <div className="mt-2">
-                  <TodoReply
-                    project={project}
-                    issue={issue}
-                    questionId={item.question_id || ''}
-                    waitId={itemWaitId(item)}
-                    expectedStatus={item.status}
-                    onSent={() => void refresh()}
-                  />
-                </div>
+                    stays a separate gesture. A real handback has no top-level
+                    question_id, so the reply renders whenever the shared
+                    classification confirms a reply wait identity. */}
+                {replyTarget && (
+                  <div className="mt-2">
+                    <TodoReply
+                      project={project}
+                      issue={issue}
+                      questionId={item.question_id || ''}
+                      waitId={replyTarget}
+                      expectedStatus={item.status}
+                      onSent={() => void refresh()}
+                    />
+                  </div>
+                )}
               </section>
             )}
 
