@@ -674,6 +674,10 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 	// membership alone is injected: a participant's round carries only their
 	// own associations.
 	q.Issues = c.issueIDs()
+	// 已结算交付版本快照（#958）：只投本会话已结算且命中本轮关联工单的
+	// 组快照；Intake 到达后还会按自身授权重过滤。持有 e.mu，直接走锁内
+	// 读取。
+	q.DeliverySnapshots = e.deliverySnapshotsLocked(c, q.Issues)
 	// Shared group-topic session boundary (#999): every member's round in a
 	// bound Feishu group topic rides the topic's one shared native session,
 	// bootstrapped only from the disclosable shared transcript below. P2p

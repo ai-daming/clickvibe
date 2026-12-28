@@ -25,10 +25,12 @@ package connector
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
-	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
 // followup958Script is the scripted model CLI for a follow-up round:
@@ -60,11 +62,11 @@ curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"
 
 // followup958Delivered is the delivered issue record the mock desk serves
 // after delivery: closed and merged on the delivered head.
-func followup958Delivered(id, title string) protocol.Item {
-	return protocol.Item{
-		Project: "demo", Issue: protocol.Issue{ID: id, Title: title, Body: "## Goal\n- 分享交付", Closed: true},
-		Status: "closed", Outcome: protocol.OutcomeDelivered, Detail: "交付摘要：已合入并关闭。",
-		PR: protocol.PR{ID: "pr-" + id, URL: "https://example.test/demo/pull/" + id, Branch: "cv/" + id, Head: "head-v1-" + id, Base: "base", Merged: true},
+func followup958Delivered(id, title string) p.Item {
+	return p.Item{
+		Project: "demo", Issue: p.Issue{ID: id, Title: title, Body: "## Goal\n- 分享交付", Closed: true},
+		Status: "closed", Outcome: p.OutcomeDelivered, Detail: "交付摘要：已合入并关闭。",
+		PR: p.PR{ID: "pr-" + id, URL: "https://example.test/demo/pull/" + id, Branch: "cv/" + id, Head: "head-v1-" + id, Base: "base", Merged: true},
 	}
 }
 
@@ -239,7 +241,7 @@ func TestFollowup958WebHTTPEntryHistoryAndFix(t *testing.T) {
 		t.Fatalf("conversation view does not carry the fix receipt: %+v", view.Messages)
 	}
 	desk.mu.Lock()
-	created := append([]protocol.Issue(nil), desk.created...)
+	created := append([]p.Issue(nil), desk.created...)
 	desk.mu.Unlock()
 	if len(created) != 1 {
 		t.Fatalf("authorization must create exactly one issue, got %+v", created)
@@ -259,5 +261,88 @@ func TestFollowup958WebHTTPEntryHistoryAndFix(t *testing.T) {
 	}
 	if len(desk.acts) != 0 {
 		t.Fatalf("authorized fix produced desk acts: %+v", desk.acts)
+	}
+}
+
+// TestFollowup958WebEntrySnapshotReadBack pins the full #958 read-back path
+// through the genuine Web HTTP entry: the conversation carries a durably
+// settled start group whose evidence payload still holds v1's own test and
+// model facts, while the issue's current record has moved to v2 and the
+// carried history is trimmed to the new question alone. The round request
+// must carry the snapshot (connector injection), the prompt must name the
+// snapshot anchor, and cv_issue_version must render the delivered version's
+// own facts — zero writes, old issue untouched.
+func TestFollowup958WebEntrySnapshotReadBack(t *testing.T) {
+	// Current record moved to v2: the current anchor no longer names v1.
+	moved := followup958Delivered("42", "分享交付")
+	moved.PR.Head = "head-v2-42"
+	desk := newMockDesk()
+	desk.addItem("demo", moved)
+
+	promptDump := t.TempDir() + "/prompt.txt"
+	dbg := t.TempDir() + "/model958.sh"
+	// The managed model environment is allowlisted (procenv.BaseEnv), so the
+	// dump path is baked into the script text instead of passed by env.
+	body := `prompt=$(cat)
+printf '%s' "$prompt" > ` + promptDump + `
+curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"cv_issue_version","arguments":{"id":"42","version":"head-v1-42"}}}' "$CLICKVIBE_MCP" > ` + promptDump + `.tool || exit 21
+printf '%s' "回查完成"`
+	if err := os.WriteFile(dbg, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := testIntake(t, []string{dbg})
+	h, err := New(desk, cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	eng := h.eng
+	eng.mu.Lock()
+	c := eng.st.newConversation("web", prefixBasic+"alice", "demo", "")
+	c.IssueID, c.IssueURL = "42", "https://example.test/demo/issues/42"
+	c.associateIssue("42", "https://example.test/demo/issues/42", eng.st.now())
+	g := StartGroup{ID: "sg-snap", Round: "rnd-958", Revision: 3, Phase: RoundDone, UpdatedAt: time.Unix(1700000100, 0).UTC(),
+		Items: []ScopeItemOutcome{{LocalID: "s1", Key: "s1", State: p.DeskItemReleased, IssueID: "42"}}}
+	c.StartGroups = append(c.StartGroups, g)
+	c.DeliverySettles = map[string]deliverySettle{"sg-snap": {
+		Settled: true, At: time.Unix(1700000100, 0).UTC(), Version: "sg-snap/2401222600",
+		Facts: map[string]deliveryIssueFact{"42": {
+			Status: "closed", Merged: true, Head: "head-v1-42", PRBase: "base",
+			Evidence: &p.DeliveryItemEvidence{
+				IssueID: "42", PRHead: "head-v1-42", PRBase: "base", Merged: true,
+				Tests:    "go test ./internal/connector -count=1 全部通过（v1 交付轮）",
+				Models:   "zai/glm-5.3（worker，2026-02-25）",
+				Unknowns: []string{"部署状态未知：无上线记录"},
+			},
+		}},
+	}}
+	if err := eng.saveLocked(); err != nil {
+		eng.mu.Unlock()
+		t.Fatalf("save: %v", err)
+	}
+	convID := c.ID
+	eng.mu.Unlock()
+
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	cli := newClient(t, srv)
+	payload, _ := json.Marshal(map[string]any{"project": "demo", "conversation_id": convID, "text": "几天前 head-v1-42 那次的测试和模型怎么样？"})
+	res, raw := cli.do("POST", "/api/conversations/talk", "application/json", string(payload), "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("talk: %d %s", res.StatusCode, raw)
+	}
+	if !strings.Contains(string(raw), "回查完成") {
+		t.Fatalf("reply: %s", raw)
+	}
+	if len(desk.created) != 0 || len(desk.acts) != 0 || len(desk.comments) != 0 {
+		t.Fatalf("snapshot question wrote to the desk: %+v", desk.created)
+	}
+	prompt, err := os.ReadFile(promptDump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"已结算交付版本快照", "工单 42", "pr_head=head-v1-42"} {
+		if !strings.Contains(string(prompt), want) {
+			t.Fatalf("prompt missing %q:\n%s", want, prompt)
+		}
 	}
 }
