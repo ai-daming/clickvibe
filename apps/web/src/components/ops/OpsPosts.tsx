@@ -3,6 +3,8 @@ import { apiGet, apiGetNDJSON, apiPost } from '../../api/client'
 import type { BoardReadView, BoardReadsResponse, ConvView, PostView, PostsResponse } from '../../api/types'
 import BoardPostCard, { postAuthor, sourceKey, sourceLabel, type ReadsStatus } from './BoardPostCard'
 import { DEFAULT_BOARD_SCOPE, type BoardScope, type OpsViewProps } from './contracts'
+import HumanTopicForm from './HumanTopicForm'
+import { isPinActive, pinExpiresMillis, type TopicPayload } from './boardTopicModel'
 
 const BOARD_READ_PAGE_LIMIT = 100
 
@@ -68,12 +70,13 @@ function parseMillis(value?: string): number {
   return Number.isNaN(ms) ? 0 : ms
 }
 
-// Keep pinned posts first (most recently pinned first), then chronological
-// newest-first so toggling pin reorders immediately without waiting for a reload.
-function orderPosts(list: PostView[]): PostView[] {
+// Keep active pinned posts first (most recently pinned first), then
+// chronological newest-first so toggling pin or crossing a topic expiry
+// reorders immediately without waiting for a reload.
+function orderPosts(list: PostView[], now = Date.now()): PostView[] {
   return [...list].sort((a, b) => {
-    const ap = Boolean(a.pinned)
-    const bp = Boolean(b.pinned)
+    const ap = isPinActive(a, now)
+    const bp = isPinActive(b, now)
     if (ap !== bp) return ap ? -1 : 1
     if (ap && bp) {
       const diff = parseMillis(b.pinned_at) - parseMillis(a.pinned_at)
@@ -116,7 +119,12 @@ export default function OpsPosts({
   const [pinningId, setPinningId] = useState('')
   const [pinError, setPinError] = useState('')
 
+  const [nowMs, setNowMs] = useState(() => Date.now())
+
   const postRequest = useRef(0)
+  // The latest submitted search term, not the render-scoped keyword: a topic
+  // POST can resolve after the admin has submitted a newer search.
+  const submittedKeyword = useRef(current.keyword)
   const readRequest = useRef(0)
   const sourceRequest = useRef(0)
   const mounted = useRef(true)
@@ -225,6 +233,34 @@ export default function OpsPosts({
     }
   }, [])
 
+  // nowMs is the single clock used to render pin state. If a loaded response
+  // or a pending render already crossed an expiry before this effect ran,
+  // refresh the clock once instead of treating the stale value as current;
+  // otherwise schedule the next refresh at the nearest future expiry.
+  useEffect(() => {
+    const now = Date.now()
+    let nearest = Infinity
+    let behind = false
+    for (const post of posts ?? []) {
+      if (!post.pinned) continue
+      const expires = pinExpiresMillis(post)
+      if (expires === null) continue
+      if (expires <= now) {
+        if (nowMs < expires) behind = true
+        continue
+      }
+      if (expires < nearest) nearest = expires
+    }
+    if (behind) {
+      setNowMs(now)
+      return
+    }
+    if (!Number.isFinite(nearest)) return
+    const delay = Math.min(Math.max(0, nearest - now), 2_147_483_647)
+    const timer = setTimeout(() => setNowMs(Date.now()), delay)
+    return () => clearTimeout(timer)
+  }, [posts, nowMs])
+
   async function togglePin(post: PostView) {
     if (!post.id || pinningId) return
     setPinningId(post.id)
@@ -261,6 +297,17 @@ export default function OpsPosts({
     }
   }
 
+  async function createTopic(payload: TopicPayload) {
+    const created = await apiPost<PostView>('/api/posts/topic', payload)
+    if (!mounted.current) return
+    // POST /api/posts/topic returns the created Post directly; the pin
+    // endpoint's {post} envelope is separate and must not be accepted here.
+    if (!created || typeof created.id !== 'string' || !created.id) {
+      throw new Error('返回的话题数据无效')
+    }
+    await load(submittedKeyword.current)
+  }
+
   async function exportReads() {
     setExporting(true)
     setExportError('')
@@ -286,7 +333,9 @@ export default function OpsPosts({
 
   const fromProject = (posts ?? []).filter((post) => !project || post.project === project)
   const pinnedOnly = Boolean(current.pinnedOnly)
-  const filtered = pinnedOnly ? fromProject.filter((post) => Boolean(post.pinned)) : fromProject
+  const filtered = pinnedOnly
+    ? fromProject.filter((post) => isPinActive(post, nowMs))
+    : fromProject
   const members = new Map<string, PostView>()
   for (const post of filtered) {
     const key = memberKey(post)
@@ -295,6 +344,7 @@ export default function OpsPosts({
   const visible = current.view === 'members' && current.member
     ? filtered.filter((post) => memberKey(post) === current.member)
     : filtered
+  const displayed = orderPosts(visible, nowMs)
   const projectsInFeed = new Set(projects)
   if (project) projectsInFeed.add(project)
   for (const post of posts ?? []) {
@@ -307,7 +357,7 @@ export default function OpsPosts({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="text-xl font-semibold">Agent 留言板</h2>
-          <p className="mt-1 text-sm text-inkMuted">Agent 发帖，Web 可检索与精选置顶。工单留言在对应工单内操作。</p>
+          <p className="mt-1 text-sm text-inkMuted">Agent 发帖，管理员可按项目发起限时人类话题；Web 可检索与精选置顶。工单留言在对应工单内操作。</p>
         </div>
         <div>
           <button type="button" onClick={exportReads} disabled={exporting} className="cv-button">
@@ -317,6 +367,11 @@ export default function OpsPosts({
           {exportError && <p role="alert" className="mt-2 text-sm text-danger">阅读记录导出失败：{exportError}</p>}
         </div>
       </div>
+      <HumanTopicForm
+        projects={projects}
+        project={project}
+        onCreate={createTopic}
+      />
       <div className="mt-4 flex flex-wrap items-center gap-3">
         <div role="group" aria-label="留言板视角" className="inline-flex rounded-md bg-surface p-0.5">
           {(['posts', 'members'] as const).map((view) => (
@@ -368,6 +423,7 @@ export default function OpsPosts({
           const keyword = query.trim()
           clearSourceCheck()
           setQuery(keyword)
+          submittedKeyword.current = keyword
           updateScope({ ...current, keyword })
           void load(keyword)
         }}
@@ -434,7 +490,7 @@ export default function OpsPosts({
         <p className="mt-3 text-sm text-inkMuted">没有匹配的留言。</p>
       )}
       <ul className="mt-4 space-y-3 [overflow-wrap:anywhere]">
-        {visible.map((post) => (
+        {displayed.map((post) => (
           <BoardPostCard
             key={post.id}
             post={post}
@@ -444,6 +500,7 @@ export default function OpsPosts({
             access={access}
             onTogglePin={togglePin}
             pinPending={pinningId === post.id}
+            nowMs={nowMs}
           />
         ))}
       </ul>

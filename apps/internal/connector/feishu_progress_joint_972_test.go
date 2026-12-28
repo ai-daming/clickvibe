@@ -146,15 +146,57 @@ func joint972Setup(t *testing.T) (*server.Server, *jointBodyHost, protocol.Proje
 	return s, h, pr
 }
 
+// joint972Announcements is the number of Server issue notifications this
+// flow emits: the started notice and one announcement for each of the two
+// body proposals. The Server delivers each announcement on an independent
+// deferred chain per registered sink; returning from the API entry does not
+// mean those callbacks have returned.
+const joint972Announcements = 3
+
+// joint972NotifyDesk wraps the real Server only to observe the callbacks
+// the connector registers through OnIssueMessageDeferred. All other methods
+// and optional capabilities are promoted from the embedded Server, so the
+// connector still talks to the real implementation.
+type joint972NotifyDesk struct {
+	*server.Server
+	mu                       sync.Mutex
+	sinks, active, completed int
+}
+
+func (d *joint972NotifyDesk) OnIssueMessageDeferred(fn func(protocol.Item, protocol.Comment)) {
+	d.mu.Lock()
+	d.sinks++
+	d.mu.Unlock()
+	d.Server.OnIssueMessageDeferred(func(it protocol.Item, c protocol.Comment) {
+		d.mu.Lock()
+		d.active++
+		d.mu.Unlock()
+		defer func() {
+			d.mu.Lock()
+			d.active--
+			d.completed++
+			d.mu.Unlock()
+		}()
+		fn(it, c)
+	})
+}
+
+func (d *joint972NotifyDesk) noticeState() (sinks, active, completed int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.sinks, d.active, d.completed
+}
+
 // joint972Wire attaches the real connector to the Server through
 // connector.New — exactly like jointWire, but over the PATCH-enabled fake
 // provider — and binds the original group topic "root1" to issue #7.
-func joint972Wire(t *testing.T, s *server.Server, ef *progressE2EFeishu) *Handler {
+func joint972Wire(t *testing.T, s *server.Server, ef *progressE2EFeishu) (*Handler, *joint972NotifyDesk) {
 	t.Helper()
 	cfg := Config{DataDir: t.TempDir(), Feishu: FeishuConfig{
 		AppID: "app", AppSecret: ef.f.secret, VerificationToken: "token", BaseURL: ef.server.URL,
 		Project: "demo", AllowedUsers: []string{"uid"}}}
-	h, err := New(s, cfg)
+	desk := &joint972NotifyDesk{Server: s}
+	h, err := New(desk, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +208,7 @@ func joint972Wire(t *testing.T, s *server.Server, ef *progressE2EFeishu) *Handle
 		t.Fatal(err)
 	}
 	e.mu.Unlock()
-	return h
+	return h, desk
 }
 
 // waitCardContent drains delivered cards until one matches want.
@@ -323,7 +365,7 @@ func TestProgressProposalDecisionJoint972OverRealServer(t *testing.T) {
 	t.Parallel()
 	s, host, _ := joint972Setup(t)
 	ef := newProgressE2EFeishu(t)
-	h := joint972Wire(t, s, ef)
+	h, notices := joint972Wire(t, s, ef)
 	apiSrv := httptest.NewServer(h)
 	defer apiSrv.Close()
 	web := httptest.NewServer(s.Handler("key", "admin", "pw", nil))
@@ -431,17 +473,18 @@ func TestProgressProposalDecisionJoint972OverRealServer(t *testing.T) {
 	// processing card or a version for it. Both decisions answered by toast
 	// only, so both facts carry the toast effect and no version.
 	// joint972Settle then converges every trailing asynchronous write (the
-	// runCardAction goroutines' receipt audits and the sendProgress ticks'
-	// patch audits) before the test's temp directories are cleaned up.
-	joint972Settle(t, s, h, "demo", "7", func(events []protocol.Event) bool {
-		notices, patchConfirmed, toastResponses := 0, false, 0
+	// runCardAction goroutines' receipt audits, the sendProgress ticks'
+	// patch audits and the deferred issue-message callbacks that persist the
+	// connector store) before the test's temp directories are cleaned up.
+	joint972Settle(t, s, h, notices, "demo", "7", func(events []protocol.Event) bool {
+		cardNotices, patchConfirmed, toastResponses := 0, false, 0
 		for _, ev := range events {
 			if ev.Audit == nil {
 				continue
 			}
 			switch {
 			case ev.Audit.Entry == auditEntryCardNotice && ev.Audit.Outcome != auditAttemptOutcome:
-				notices++
+				cardNotices++
 			case ev.Audit.Entry == auditEntryProgressEdit && ev.Audit.Outcome == auditConfirmed:
 				patchConfirmed = true
 			case ev.Audit.Entry == auditEntryCardResponse && ev.Audit.Outcome == auditReturned:
@@ -451,7 +494,7 @@ func TestProgressProposalDecisionJoint972OverRealServer(t *testing.T) {
 				toastResponses++
 			}
 		}
-		return notices >= 2 && patchConfirmed && toastResponses >= 2
+		return cardNotices >= 2 && patchConfirmed && toastResponses >= 2
 	}, "both decisions' receipts, the final refresh patch and the two toast-only response audits")
 }
 
@@ -467,7 +510,7 @@ func TestProgressJoint972AppliedButAnswerLostRecoversInPlace(t *testing.T) {
 	t.Parallel()
 	s, host, _ := joint972Setup(t)
 	ef := newProgressE2EFeishu(t)
-	h := joint972Wire(t, s, ef)
+	h, notices := joint972Wire(t, s, ef)
 	apiSrv := httptest.NewServer(h)
 	defer apiSrv.Close()
 	web := httptest.NewServer(s.Handler("key", "admin", "pw", nil))
@@ -534,9 +577,10 @@ func TestProgressJoint972AppliedButAnswerLostRecoversInPlace(t *testing.T) {
 	// The update audit records the lost answer as unconfirmed and the
 	// recovery as confirmed, both in place on the same card message. The
 	// read is bounded-polled, and joint972Settle additionally converges the
-	// trailing finishAttempt ledger writes of the observed patches before
-	// the test's temp directories are cleaned up.
-	joint972Settle(t, s, h, "demo", "7", func(events []protocol.Event) bool {
+	// trailing finishAttempt ledger writes of the observed patches and the
+	// deferred issue-message callbacks before the test's temp directories
+	// are cleaned up.
+	joint972Settle(t, s, h, notices, "demo", "7", func(events []protocol.Event) bool {
 		unconfirmed, confirmed := false, false
 		for _, ev := range events {
 			if ev.Audit == nil || ev.Audit.Entry != auditEntryProgressEdit || ev.Audit.MessageID == "" {
@@ -558,13 +602,15 @@ func TestProgressJoint972AppliedButAnswerLostRecoversInPlace(t *testing.T) {
 // `go sendProgress` tick and the connector's `go runCardAction` both persist
 // their audit facts after their provider call is already observed, and each
 // one's final local-ledger write lands after its Server archive write. The
-// completion boundary is therefore twofold: the expected terminal audit
-// facts are readable back from the Server archive, and the connector's
-// local audit ledger holds neither pending facts nor open attempts — every
-// in-flight writer keeps a ledger record from before its Server write, so
-// once both hold, no goroutine of this flow can write into the test
-// directories again (a later writer whose records are absent is a no-op).
-func joint972Settle(t *testing.T, s *server.Server, h *Handler, project, issue string, want func([]protocol.Event) bool, why string) {
+// completion boundary is therefore threefold: the expected terminal audit
+// facts are readable back from the Server archive, the connector's local
+// audit ledger holds neither pending facts nor open attempts, and every
+// deferred issue-message callback registered on the connector has actually
+// returned. Those deferred callbacks are an independent Server chain that
+// writes the connector store (references and attention) after the Server
+// action returned, so archive and ledger state alone cannot prove their
+// trailing writes have ended.
+func joint972Settle(t *testing.T, s *server.Server, h *Handler, notices *joint972NotifyDesk, project, issue string, want func([]protocol.Event) bool, why string) {
 	t.Helper()
 	deadline := time.After(15 * time.Second)
 	for {
@@ -573,13 +619,15 @@ func joint972Settle(t *testing.T, s *server.Server, h *Handler, project, issue s
 			t.Fatal(err)
 		}
 		pending, attempts := len(h.eng.auditLedger.pendingSnapshot("", 0)), len(h.eng.auditLedger.attemptSnapshot())
-		if want(events) && pending == 0 && attempts == 0 {
+		sinks, active, completed := notices.noticeState()
+		noticesSettled := sinks > 0 && active == 0 && completed == joint972Announcements*sinks
+		if want(events) && pending == 0 && attempts == 0 && noticesSettled {
 			return
 		}
 		select {
 		case <-deadline:
-			t.Fatalf("trailing audit writes never settled (%s): ledger pending=%d attempts=%d: %v",
-				why, pending, attempts, auditFacts(events))
+			t.Fatalf("trailing audit writes never settled (%s): ledger pending=%d attempts=%d notices sinks=%d active=%d completed=%d want=%d: %v",
+				why, pending, attempts, sinks, active, completed, joint972Announcements*sinks, auditFacts(events))
 		case <-time.After(20 * time.Millisecond):
 		}
 	}

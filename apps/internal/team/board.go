@@ -45,6 +45,7 @@ type boardPostView struct {
 	QuoteCount    int                   `json:"quote_count,omitempty"`
 	Pinned        bool                  `json:"pinned,omitempty"`
 	PinnedAt      string                `json:"pinned_at,omitempty"`
+	PinExpiresAt  string                `json:"pin_expires_at,omitempty"`
 }
 
 type boardReadView struct {
@@ -157,7 +158,7 @@ func (s *toolSession) invokeBoard(name string, args json.RawMessage) (string, er
 			ID: post.ID, Project: post.Project, Issue: post.Issue, Role: post.Role, Agent: post.Agent,
 			AuthorDisplay: post.DisplayAuthor(), Time: post.Time, Text: post.Text,
 			Quotes: post.Quotes, QuotePreviews: post.QuotePreviews,
-			QuoteCount: post.QuoteCount, Pinned: post.Pinned, PinnedAt: post.PinnedAt,
+			QuoteCount: post.QuoteCount, Pinned: post.Pinned, PinnedAt: post.PinnedAt, PinExpiresAt: post.PinExpiresAt,
 		})
 	}
 	if len(posts) > 0 {

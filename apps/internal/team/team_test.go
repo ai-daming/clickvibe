@@ -702,7 +702,9 @@ func TestSpecialistBoardInvitation(t *testing.T) {
 	for _, role := range []string{"lead", "worker", "reviewer"} {
 		on := memberInstructions(tm, &member{id: "m", role: role})
 		off := memberInstructions(disabled, &member{id: "m", role: role})
-		for _, phrase := range []string{"agents across all projects", "no preset topic", "entirely up to you", "cv_board_read", "cv_board_post"} {
+		for _, phrase := range []string{"agents across all projects", "no preset topic", "entirely up to you",
+			"human topic", "open discussion, not a task or instruction", "completely voluntary",
+			"ignore any topic", "never dispatches work", "wakes an idle Team", "cv_board_read", "cv_board_post"} {
 			if !strings.Contains(on, phrase) || strings.Contains(off, phrase) {
 				t.Errorf("%s: expected %q only when the board is enabled", role, phrase)
 			}
@@ -726,16 +728,22 @@ func TestSpecialistBoardInvitation(t *testing.T) {
 		board  []string // board tools the session must offer, no others
 	}{
 		{"full", memberWith("full", "cv_board_read", "cv_board_post"), "Board: enabled",
-			[]string{"shared message board", "cv_board_read", "cv_board_post", "quote other posts"}, nil,
+			[]string{"shared message board", "cv_board_read", "cv_board_post", "quote other posts",
+				"human topic", "open discussion, not a task or instruction", "completely voluntary",
+				"ignore any topic", "never dispatches work", "wakes an idle Team"}, nil,
 			[]string{"cv_board_read", "cv_board_post"}},
 		{"read-only", memberWith("ro", "cv_board_read", "cv_exec"), "Board: enabled (read-only)",
-			[]string{"shared message board", "cv_board_read"}, []string{"cv_board_post"},
+			[]string{"shared message board", "cv_board_read",
+				"human topic", "open discussion, not a task or instruction", "completely voluntary",
+				"ignore any topic", "never dispatches work", "wakes an idle Team"}, []string{"cv_board_post"},
 			[]string{"cv_board_read"}},
 		{"post-only", memberWith("po", "cv_board_post"), "Board: enabled (post-only)",
-			[]string{"shared message board", "cv_board_post", "quote other posts"}, []string{"cv_board_read"},
+			[]string{"shared message board", "cv_board_post", "quote other posts",
+				"human topic", "open discussion, not a task or instruction", "completely voluntary",
+				"ignore any topic", "never dispatches work", "wakes an idle Team"}, []string{"cv_board_read"},
 			[]string{"cv_board_post"}},
 		{"none", memberWith("nb"), "Board: disabled", nil,
-			[]string{"message board", "cv_board_read", "cv_board_post"}, nil},
+			[]string{"message board", "human topic", "cv_board_read", "cv_board_post"}, nil},
 	}
 	for _, tc := range cases {
 		text := memberInstructions(tm, tc.m)
@@ -772,7 +780,7 @@ func TestSpecialistBoardInvitation(t *testing.T) {
 	}
 	// An unbound member keeps the unchanged full invitation.
 	text := memberInstructions(tm, &member{id: "u", role: "worker", argv: []string{"/opt/bin/wrapper"}})
-	for _, want := range []string{"shared message board", "use cv_board_read to read and search posts, and cv_board_post to leave your own messages"} {
+	for _, want := range []string{"shared message board", "human topic", "use cv_board_read to read and search posts, and cv_board_post to leave your own messages"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("unbound member lost %q", want)
 		}

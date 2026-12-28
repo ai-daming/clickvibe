@@ -18,6 +18,9 @@ import (
 // historical post entries.
 type boardPinRecord struct {
 	PinnedAt string `json:"pinned_at"`
+	// ExpiresAt is optional: absent records keep the legacy permanent pin
+	// behavior, while human topics persist a bounded expiry here.
+	ExpiresAt string `json:"expires_at,omitempty"`
 }
 
 func (s *Server) boardPinsPath() string {
@@ -44,8 +47,10 @@ func (s *Server) loadBoardPins() (map[string]boardPinRecord, error) {
 
 // PinPost sets or clears the admin pin on one currently visible board post.
 // Nonexistent and unhosted-project IDs return os.ErrNotExist identically so
-// visibility never becomes an existence oracle. Persistence uses atomicWrite
-// on board_pins.json; a failed write leaves prior pin state and board posts
+// visibility never becomes an existence oracle. A human topic is created
+// with its bounded pin already set: it can only be unpinned, never renewed
+// or promoted to a permanent pin. Persistence uses atomicWrite on
+// board_pins.json; a failed write leaves prior pin state and board posts
 // untouched.
 func (s *Server) PinPost(_ context.Context, id string, pinned bool) (p.Post, error) {
 	if !p.ValidBoardPostID(id) {
@@ -55,14 +60,20 @@ func (s *Server) PinPost(_ context.Context, id string, pinned bool) (p.Post, err
 	defer s.archive.Unlock()
 	b, err := s.loadBoard()
 	if err != nil {
-		return p.Post{}, err
+		return p.Post{}, fmt.Errorf("load board: %s", Safe(err))
 	}
 	idx, ok := b.visible[id]
 	if !ok {
 		return p.Post{}, os.ErrNotExist
 	}
-	_, alreadyPinned := b.pins[id]
-	if alreadyPinned == pinned {
+	if pinned && b.rows[idx].Role == "human" {
+		return p.Post{}, fmt.Errorf("%w: human topics cannot be pinned or renewed", os.ErrPermission)
+	}
+	_, hasRecord := b.pins[id]
+	if !pinned && !hasRecord {
+		return b.rendered(&b.rows[idx]), nil
+	}
+	if pinned && hasRecord && b.pinActive(b.pins[id]) {
 		return b.rendered(&b.rows[idx]), nil
 	}
 	next := maps.Clone(b.pins)
@@ -72,7 +83,7 @@ func (s *Server) PinPost(_ context.Context, id string, pinned bool) (p.Post, err
 		delete(next, id)
 	}
 	if err := s.atomicWrite(s.boardPinsPath(), next); err != nil {
-		return p.Post{}, fmt.Errorf("persist board pins: %w", err)
+		return p.Post{}, fmt.Errorf("persist board pins: %s", Safe(err))
 	}
 	b.pins = next
 	return b.rendered(&b.rows[idx]), nil
