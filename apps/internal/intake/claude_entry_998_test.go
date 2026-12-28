@@ -680,3 +680,117 @@ exit "${FAKE_EXIT:-0}"
 		})
 	}
 }
+
+// An established structured Claude session whose resume process exits
+// nonzero with empty stdout and a corruption diagnostic only on stderr must
+// not let the empty-output parse error swallow the stderr cause. The round
+// reports the bounded redacted stderr diagnostic, records a pending rebuild,
+// does not replay automatically, and the next user round rebuilds from
+// archived history with a fresh generation and session id.
+func TestClaudeEntry998EmptyStructuredStdoutCorruptStderrRebuilds(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("scripted CLI fake requires a POSIX shell")
+	}
+	const body = `cat >/dev/null
+echo "ARGV $*" >> "$FAKE_LOG"
+echo "STATE $CLAUDE_CONFIG_DIR" >> "$FAKE_LOG"
+mode=""; id=""; prev=""
+for a in "$@"; do
+  case "$prev" in
+    --session-id) id="$a"; mode="start" ;;
+    --resume) id="$a"; mode="resume" ;;
+  esac
+  prev="$a"
+done
+proj="$CLAUDE_CONFIG_DIR/projects/private"
+mkdir -p "$proj"
+if [ "$mode" = "resume" ] && [ -f "$FAKE_CORRUPT_MARK" ]; then
+  printf 'not-json corrupt session\n' > "$proj/$id.jsonl"
+  printf '%s' "$FAKE_ERR" >&2
+  exit 1
+fi
+printf '{"type":"user","sessionId":"%s"}\n' "$id" >> "$proj/$id.jsonl"
+if [ "$FAKE_FORMAT" = "stream-json" ]; then
+  printf '{"type":"system","session_id":"%s"}\n' "$id"
+  printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s","result":"ok-%s"}\n' "$id" "$mode"
+else
+  printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s","result":"ok-%s"}' "$id" "$mode"
+fi
+exit 0
+`
+	for _, format := range []string{"json", "stream-json"} {
+		t.Run(format, func(t *testing.T) {
+			script := issueTestWriteScript(t, "claude", body)
+			f := newClaudeEntryFixture(t, []string{script, "-p", "--output-format", format})
+			mark := filepath.Join(t.TempDir(), "corrupt")
+			t.Setenv("FAKE_CORRUPT_MARK", mark)
+			t.Setenv("FAKE_FORMAT", format)
+			t.Setenv("FAKE_ERR", "Error: failed to parse session file: corrupt record token=intake-token "+strings.Repeat("x", 500))
+
+			code, resp := f.post(t, 1, "m-1", "第一轮建立会话")
+			if code != 200 || resp.Question != "ok-start" {
+				t.Fatalf("round 1: status=%d reply=%q", code, resp.Question)
+			}
+			meta := f.meta(t)
+			firstID := meta.SessionID
+			if !uuidPattern.MatchString(firstID) || !meta.Established || meta.Generation != 0 {
+				t.Fatalf("round 1 meta = %+v", meta)
+			}
+			stateDir1 := logValue(t, f.log, "STATE", 1)
+			if err := os.WriteFile(mark, []byte("1"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			code, _ = f.post(t, 2, "m-2", "第二轮遇到损坏")
+			if code != 502 {
+				t.Fatalf("corrupt resume status = %d, want 502", code)
+			}
+			if n := recoveryArgvCount(t, f.log); n != 2 {
+				t.Fatalf("CLI runs after failed resume = %d, want 2 (no automatic replay)", n)
+			}
+			calls := f.callRecords(t)
+			if len(calls) != 2 {
+				t.Fatalf("call records = %d, want 2", len(calls))
+			}
+			cause := calls[1].Cause
+			if strings.ContainsAny(cause, "\r\n") || len([]rune(cause)) > 420 {
+				t.Fatalf("diagnostic must be bounded single-line: %q", cause)
+			}
+			if strings.Contains(cause, "intake-token") {
+				t.Fatalf("secret leaked in cause: %q", cause)
+			}
+			for _, want := range []string{"failed to parse session file", "corrupt", "[已脱敏]"} {
+				if !strings.Contains(cause, want) {
+					t.Fatalf("cause = %q, missing stderr diagnostic %q", cause, want)
+				}
+			}
+			if !strings.Contains(calls[1].Input, "第二轮遇到损坏") {
+				t.Fatalf("failed round input not preserved: %q", calls[1].Input)
+			}
+			meta = f.meta(t)
+			if meta.SessionID != firstID || meta.Generation != 0 || meta.LastSeenSeq != 1 {
+				t.Fatalf("failed resume must keep identity/cursor: %+v", meta)
+			}
+			if meta.PendingRebuild == "" {
+				t.Fatalf("corrupt stderr must record a pending rebuild: %+v", meta)
+			}
+
+			code, resp = f.post(t, 3, "m-3", "第三轮重建继续")
+			if code != 200 || resp.Question != "ok-start" {
+				t.Fatalf("rebuild round: status=%d reply=%q", code, resp.Question)
+			}
+			argv3 := logValue(t, f.log, "ARGV", 3)
+			newID := claudeArgvFlag(argv3, "--session-id")
+			if !uuidPattern.MatchString(newID) || newID == firstID || strings.Contains(argv3, "--resume") {
+				t.Fatalf("rebuild argv = %q, want fresh --session-id, old %s", argv3, firstID)
+			}
+			if got := logValue(t, f.log, "STATE", 3); got == stateDir1 {
+				t.Fatalf("rebuild reused old state dir %q", got)
+			}
+			meta = f.meta(t)
+			if meta.SessionID != newID || meta.Generation != 1 || meta.PendingRebuild != "" || meta.LastSeenSeq != 3 {
+				t.Fatalf("recovered meta = %+v", meta)
+			}
+		})
+	}
+}

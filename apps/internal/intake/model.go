@@ -755,22 +755,52 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	if structuredClaude && out.Len() <= modelOutputLimit {
 		claudeOut = parseClaudeOutput(claudeFormat, rawOut)
 	}
+	structuredDetail := func() string {
+		if !structuredClaude {
+			return ""
+		}
+		switch {
+		case claudeOut.Malformed != nil:
+			return "Claude 输出无效: " + claudeOut.Malformed.Error()
+		case claudeOut.Failure != "":
+			return "Claude 返回错误结果: " + claudeOut.Failure
+		}
+		return ""
+	}
+	stderrCause := func() string {
+		return strings.ReplaceAll(strings.TrimSpace(errBuf.String()), ep.URL, "[tool endpoint]")
+	}
+	// failedRunDetail keeps the original stderr diagnostic when a structured
+	// parse error came only from empty stdout (e.g. an established session's
+	// resume exits nonzero reporting corrupt native state only on stderr), so
+	// lifecycle classification never loses the stage cause. Non-empty
+	// structured protocol errors stay primary and retain stderr alongside.
+	failedRunDetail := func() string {
+		detail := structuredDetail()
+		stderr := stderrCause()
+		if stderr != "" {
+			switch {
+			case detail == "" || strings.TrimSpace(rawOut) == "":
+				detail = stderr
+			default:
+				detail = detail + "; stderr: " + stderr
+			}
+		}
+		return detail
+	}
 	// redactedRunCause composes the bounded, single-line, redacted diagnostic
 	// lifecycle classification sees: a structured Claude error/malformed
 	// envelope is the actual cause even when stderr is empty; otherwise stderr
 	// (or the launch error) is used.
 	redactedRunCause := func() string {
 		detail := ""
-		if structuredClaude {
-			switch {
-			case claudeOut.Malformed != nil:
-				detail = "Claude 输出无效: " + claudeOut.Malformed.Error()
-			case claudeOut.Failure != "":
-				detail = "Claude 返回错误结果: " + claudeOut.Failure
-			}
+		if runErr != nil {
+			detail = failedRunDetail()
+		} else {
+			detail = structuredDetail()
 		}
 		if detail == "" {
-			detail = strings.ReplaceAll(strings.TrimSpace(errBuf.String()), ep.URL, "[tool endpoint]")
+			detail = stderrCause()
 			if detail == "" && runErr != nil {
 				detail = runErr.Error()
 			}
@@ -791,23 +821,11 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 			// Surface the actual diagnostic (bounded and redacted), never just
 			// the bare exit code. For structured Claude output a protocol error
 			// envelope or malformed stdout is the actual diagnostic even when
-			// stderr is empty.
-			detail := ""
-			if structuredClaude {
-				switch {
-				case claudeOut.Malformed != nil:
-					detail = "Claude 输出无效: " + claudeOut.Malformed.Error()
-				case claudeOut.Failure != "":
-					detail = "Claude 返回错误结果: " + claudeOut.Failure
-				}
-			}
+			// stderr is empty; a real stderr stage cause is preserved when
+			// stdout is empty or alongside a non-empty protocol error.
+			detail := failedRunDetail()
 			if detail == "" {
-				detail = strings.ReplaceAll(strings.TrimSpace(errBuf.String()), ep.URL, "[tool endpoint]")
-				if detail == "" {
-					detail = runErr.Error()
-				} else {
-					detail = detail + " (" + runErr.Error() + ")"
-				}
+				detail = runErr.Error()
 			} else {
 				detail = detail + " (" + runErr.Error() + ")"
 			}
