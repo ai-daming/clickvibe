@@ -159,6 +159,9 @@ func (t *team) recordReset(ctx context.Context, out operation) error {
 	for _, m := range t.members {
 		m.hist = []string{designResetSessionNote}
 		m.histGen++
+		if m.role == "worker" {
+			m.invalidateNativeSession()
+		}
 		rotated = append(rotated, m)
 	}
 	t.mu.Unlock()

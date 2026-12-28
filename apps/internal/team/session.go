@@ -71,12 +71,22 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 				"legacy persistence-disable flag(s) "+strings.Join(removed, " ")+" removed from the launch argv; native session capture is mandatory")
 		}
 	}
-	if note := prepareCodexOAuth(s.ctx, ep.Args, lockDir); note != "" && s.team.sink != nil {
-		_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "note", "", note)
+	var key, state string
+	if s.native != nil {
+		key, state = s.native.envKey, s.native.dir
+	} else {
+		if note := prepareCodexOAuth(s.ctx, ep.Args, lockDir); note != "" && s.team.sink != nil {
+			_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "note", "", note)
+		}
+		key, state, err = privateCLI(s.team.dir, ep.Args)
+		if err != nil {
+			return operation{}, "", fmt.Errorf("CLI state: %s", redactSecrets(oneLine(err.Error())))
+		}
 	}
-	key, state, err := privateCLI(s.team.dir, ep.Args)
-	if err != nil {
-		return operation{}, "", fmt.Errorf("CLI state: %s", redactSecrets(oneLine(err.Error())))
+	if s.native != nil && s.native.cli == nativeCLICodex {
+		if err := s.native.refreshCodexAuth(); err != nil {
+			return operation{}, "", fmt.Errorf("CLI state: %s", s.team.modelCallCause(err))
+		}
 	}
 	// Rotation baseline: the digest of the state auth.json as installed,
 	// captured after the state is created and before the model runs. The
@@ -86,8 +96,15 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	// Unix keeps its symlink-based non-rotation signal (capture is a no-op
 	// there).
 	stateAuthBaseline := captureStateAuthDigest(ep.Args, state)
-	args := writableArgv(ep.Args, env)
+	args := writableArgv(isolatedMemberArgs(ep.Args), env)
 	explicitStream := claudeExplicitFormat(args)
+	if s.native == nil && nativeCLIFor(args) == nativeCLIPi {
+		// An ambient Pi setting can redirect even a fresh session. This
+		// per-launch path keeps board and review traffic private.
+		args = piMemberSessionArgs(args, filepath.Join(state, "sessions"), "")
+	} else if !isCodexCLI(args) {
+		args = s.native.args(args)
+	}
 	args, streamClaude := claudeStreamArgv(args)
 	var extractor *claudeStreamExtractor
 	var explicitTee *claudeStreamTee
@@ -128,7 +145,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 			// Harvest runs before any removal, so cleanup can never beat
 			// the native-session spool; removal happens only when the
 			// spool confirmed the handoff of what it could preserve.
-			if s.team.harvestLaunch(span, state) && !keepState {
+			if s.team.harvestLaunch(span, state) && !keepState && s.native == nil {
 				os.RemoveAll(state)
 			}
 		}()
@@ -159,6 +176,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 		started(pid)
 		received()
 	}
+	var threadID string
 	stdout, err := func() (string, error) {
 		if dpx != nil {
 			_, err := runModelIsolatedMode(s.ctx, args, argv, dir, "", env, ep.Env, extractor, spanCapture(span), notify, nil, dpx.send, s.readOnlyDir)
@@ -166,8 +184,9 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 			return "", dpx.complete(argv, err)
 		}
 		if launch, ok := mapCodexAppArgs(args); ok {
-			out, err := s.runCodexApp(launch, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), started)
+			out, id, err := s.runCodexApp(launch, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), started)
 			if !errors.Is(err, errCodexAppProtocol) {
+				threadID = id
 				if err == nil {
 					received()
 				}
@@ -183,6 +202,15 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 			}
 			span = s.team.startLaunch(s.me, argv, s.attempt, input, state, sw)
 			s.launch = span
+		}
+		if s.native != nil && s.native.cli == nativeCLICodex {
+			args = s.native.args(args)
+			if s.native.id == "" {
+				s.codexBeforeExec = make(map[string]bool)
+				for _, file := range s.native.codexRollouts() {
+					s.codexBeforeExec[file.Name] = true
+				}
+			}
 		}
 		return runModelIsolatedMode(s.ctx, args, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), notify, func() {
 			// Streaming stdout/stderr is progress: the member watchdog observes
@@ -203,6 +231,16 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	} else if extractor != nil && (dpx == nil || err == nil) {
 		stdout = extractor.Text()
 	}
+	if err == nil && s.native != nil && extractor != nil && dpx == nil {
+		if evidence, found := extractor.failureEvidence(); found {
+			err = classifyCommandFailureWithEvidence(argv, argv, errors.New("Claude result reported an error"), nil, evidence, true, input)
+		}
+	}
+	memberErr := err
+	if err != nil {
+		memberErr = &redactedSessionError{msg: strings.ReplaceAll(err.Error(), ep.URL, "[tool endpoint]"), err: err}
+	}
+	s.completeMemberSession(threadID, stdout, memberErr)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true
@@ -210,10 +248,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 		// The endpoint URL is bounded out of the message, but the typed
 		// cause underneath stays reachable: the auto-wait decision keys on
 		// the type, not on re-matched text.
-		return operation{}, stdout, &redactedSessionError{
-			msg: strings.ReplaceAll(err.Error(), ep.URL, "[tool endpoint]"),
-			err: err,
-		}
+		return operation{}, stdout, memberErr
 	}
 	if !s.used && !s.reply {
 		s.team.note(s.me.id, "Your comment was logged. Use the team tools for any work, delivery or formal review.")

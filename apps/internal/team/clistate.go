@@ -8,17 +8,19 @@ import (
 )
 
 // State for tool locks, sessions and databases lives outside TMPDIR (required
-// for Codex helpers) and is removed as soon as the invocation returns. Each
+// for Codex helpers). Each
 // existing manifest entry is installed into that directory by
 // installCLIState, which is where the platforms differ: links on Unix, an
 // independent copy on Windows.
 func privateCLI(parent string, argv []string) (string, string, error) {
-	if len(argv) == 0 {
-		return "", "", nil
-	}
+	return provisionCLI(nativeCLIFor(argv), func() (string, error) {
+		return os.MkdirTemp(parent, "cli-")
+	})
+}
+
+func provisionCLI(name string, create func() (string, error)) (string, string, error) {
 	var key, defaultDir string
 	var files []string
-	name := nativeCLIFor(argv)
 	switch name {
 	case nativeCLICodex:
 		key, defaultDir = "CODEX_HOME", ".codex"
@@ -32,18 +34,11 @@ func privateCLI(parent string, argv []string) (string, string, error) {
 	default:
 		return "", "", nil
 	}
-	src := os.Getenv(key)
-	if src == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", "", err
-		}
-		src = filepath.Join(home, defaultDir)
+	src, err := cliStateSource(key, defaultDir)
+	if err != nil {
+		return "", "", err
 	}
-	if !filepath.IsAbs(src) {
-		return "", "", fmt.Errorf("%s must be absolute", key)
-	}
-	state, err := os.MkdirTemp(parent, "cli-")
+	state, err := create()
 	if err != nil {
 		return "", "", err
 	}
@@ -62,6 +57,21 @@ func privateCLI(parent string, argv []string) (string, string, error) {
 		}
 	}
 	return key, state, nil
+}
+
+func cliStateSource(key, defaultDir string) (string, error) {
+	src := os.Getenv(key)
+	if src == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		src = filepath.Join(home, defaultDir)
+	}
+	if !filepath.IsAbs(src) {
+		return "", fmt.Errorf("%s must be absolute", key)
+	}
+	return src, nil
 }
 
 // The explicit Runner-only value is invalid as a standalone Codex option.

@@ -25,8 +25,14 @@ func TestFixtureBinInsideRunCacheRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !containsPath(runRoot, realBin) {
-		t.Fatalf("fixture bin %s lies outside the run cache root %s: the run sandbox would make it read-only", realBin, runRoot)
+	// The sandbox resolves both paths. On macOS a temporary cache may
+	// be spelled /var/... or /private/var/... for the same directory.
+	realRoot, err := filepath.EvalSymlinks(runRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsPath(realRoot, realBin) {
+		t.Fatalf("fixture bin %s lies outside the run cache root %s: the run sandbox would make it read-only", realBin, realRoot)
 	}
 	cache := os.Getenv("GOCACHE")
 	if cache == "" || !filepath.IsAbs(cache) {
