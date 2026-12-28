@@ -145,7 +145,9 @@ func deskTopoOrder(records map[string]deskItemRecord, ids map[string]string) [][
 		var wave []string
 		for key := range remaining {
 			ready := true
-			for _, dep := range records[key].Intent.DependsOn {
+			// The effective persisted edges (deskItemRecord.DependsOn — old
+			// edges survive newer requests that omit them) order the waves.
+			for _, dep := range records[key].DependsOn {
 				if !done[dep] {
 					ready = false
 					break
@@ -195,21 +197,33 @@ func deskFlightKey(project, series, key string) string {
 	return deskSeriesID(project, series) + "/" + key
 }
 
+// deskFlightBegin registers the attempt under the registry lock. The lazy
+// initialization of the map happens inside the same critical section: two
+// series admitting their first concurrent items must never both observe a
+// nil map outside the lock and silently reset each other's registrations.
+// It is called from the admission transaction, while the series lock is
+// held and BEFORE the durable save lands, so the persisted Unknown state
+// can never become visible to another goroutine before the attempt is
+// registered here (the registry lock itself nests safely under the
+// series lock — they are distinct mutexes).
 func (s *Server) deskFlightBegin(project, series, key string, attempt int) {
-	if s.deskFlight == nil {
-		s.deskFlightMu.Lock()
-		s.deskFlight = map[string]int{}
-		s.deskFlightMu.Unlock()
-	}
 	s.deskFlightMu.Lock()
 	defer s.deskFlightMu.Unlock()
+	if s.deskFlight == nil {
+		s.deskFlight = map[string]int{}
+	}
 	s.deskFlight[deskFlightKey(project, series, key)] = attempt
 }
 
-func (s *Server) deskFlightEnd(project, series, key string) {
+// deskFlightEnd removes the registration of exactly the named attempt: a
+// finished attempt can never delete the registration of a newer attempt
+// that admitted the same item while the older write was still running.
+func (s *Server) deskFlightEnd(project, series, key string, attempt int) {
 	s.deskFlightMu.Lock()
 	defer s.deskFlightMu.Unlock()
-	delete(s.deskFlight, deskFlightKey(project, series, key))
+	if s.deskFlight[deskFlightKey(project, series, key)] == attempt {
+		delete(s.deskFlight, deskFlightKey(project, series, key))
+	}
 }
 
 // deskFlightActive returns the attempt ordinal currently dispatched for
@@ -551,7 +565,10 @@ func deskFindCycle(st *deskSeriesState) string {
 			return ""
 		}
 		color[key] = grey
-		for _, dep := range rec.Intent.DependsOn {
+		// Cycle detection runs on the effective persisted edges, not the
+		// request intent: an old edge kept by deskItemRecord.DependsOn is a
+		// real dependency and must keep the graph acyclic.
+		for _, dep := range rec.DependsOn {
 			if c := visit(dep); c != "" {
 				return c
 			}
@@ -596,7 +613,10 @@ func (s *Server) deskPrepareItem(ctx context.Context, scope p.DeskScope, revisio
 			return
 		}
 		ids := deskConfirmedIDs(st)
-		for _, dep := range rec.Intent.DependsOn {
+		// Admission gates on the effective persisted edges (same source as
+		// the topology, cycle and conflict passes), so a prerequisite kept
+		// from an older authorization still blocks the write.
+		for _, dep := range rec.DependsOn {
 			if ids[dep] == "" {
 				return
 			}
@@ -623,8 +643,20 @@ func (s *Server) deskPrepareItem(ctx context.Context, scope p.DeskScope, revisio
 		rec.Warnings = nil
 		attemptOrdinal = rec.Attempt
 		st.Items[key] = rec
+		// Register the in-flight attempt inside the admission transaction's
+		// synchronous interval, BEFORE the durable save lands: once the
+		// persisted Unknown state is visible, this attempt is necessarily
+		// registered, so a concurrent prepare (or a recovery) can never
+		// mistake a backend search miss for the fact that nothing landed.
+		s.deskFlightBegin(scope.Project, scope.SeriesKey, key, attemptOrdinal)
 	})
 	if err != nil {
+		if attemptOrdinal > 0 {
+			// The admission did not persist: unregister this attempt by its
+			// identity so a failed save cannot leave a phantom registration
+			// blocking the item forever.
+			s.deskFlightEnd(scope.Project, scope.SeriesKey, key, attemptOrdinal)
+		}
 		return false, "the attempt could not be persisted: " + deskBounded(err)
 	}
 	if !admitted {
@@ -632,9 +664,10 @@ func (s *Server) deskPrepareItem(ctx context.Context, scope p.DeskScope, revisio
 		return false, ""
 	}
 	// The dispatched write is in flight: while it runs, no other operation
-	// may settle this item from a search miss.
-	s.deskFlightBegin(scope.Project, scope.SeriesKey, key, attemptOrdinal)
-	defer s.deskFlightEnd(scope.Project, scope.SeriesKey, key)
+	// may settle this item from a search miss. The deferred cleanup names
+	// this attempt's identity, so it can never unregister a newer attempt
+	// that admitted the same item while this write was running.
+	defer s.deskFlightEnd(scope.Project, scope.SeriesKey, key, attemptOrdinal)
 
 	// 2. The dispatched write, outside every lock. It replays the exact
 	// attempted content persisted in step 1. The write gate travels in the

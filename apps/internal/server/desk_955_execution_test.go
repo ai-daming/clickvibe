@@ -8,7 +8,9 @@ package server
 // written anywhere in this file.
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1814,5 +1816,295 @@ func TestDeskReleaseConfirmedRemovalDeletedDependencyRefuses(t *testing.T) {
 	}
 	if h.removeCount() != removes {
 		t.Fatalf("the recovery must not write a second removal (removes=%d want %d)", h.removeCount(), removes)
+	}
+}
+
+// TestDeskFlightFirstConcurrentRegistrationRace proves the registry's
+// first-ever concurrent registration cannot lose one: several series
+// register their first in-flight attempts at the same moment, so the lazy
+// map initialization races the registrations themselves. With the
+// initialization outside the registry lock, two goroutines both observed
+// the nil map and each installed a fresh map, silently discarding the
+// other's registration (and, under -race, the unsynchronized read is a
+// DATA RACE). Every registration issued here must survive its round.
+func TestDeskFlightFirstConcurrentRegistrationRace(t *testing.T) {
+	t.Parallel()
+	s, _, _ := withTempIgnoreServer(t, "ready")
+	for round := 0; round < 50; round++ {
+		s.deskFlightMu.Lock()
+		s.deskFlight = nil
+		s.deskFlightMu.Unlock()
+		const n = 8
+		start := make(chan struct{})
+		done := make(chan struct{}, n)
+		for i := range n {
+			go func(i int) {
+				<-start
+				s.deskFlightBegin(deskProject, fmt.Sprintf("series-%d", i), "K", 1)
+				done <- struct{}{}
+			}(i)
+		}
+		close(start)
+		for range n {
+			<-done
+		}
+		s.deskFlightMu.Lock()
+		lost := n - len(s.deskFlight)
+		s.deskFlightMu.Unlock()
+		if lost != 0 {
+			t.Fatalf("round %d: %d of %d first-time concurrent registrations were lost", round, lost, n)
+		}
+	}
+}
+
+// TestDeskFlightEndAttemptIdentity proves a finishing attempt can never
+// unregister a newer attempt that admitted the same item while the older
+// write was still running: only the attempt whose ordinal is registered is
+// removed, and removing an unregistered identity is a no-op.
+func TestDeskFlightEndAttemptIdentity(t *testing.T) {
+	t.Parallel()
+	s, _, _ := withTempIgnoreServer(t, "ready")
+	const project, series, key = deskProject, "series-1", "A"
+	s.deskFlightBegin(project, series, key, 1)
+	s.deskFlightBegin(project, series, key, 2) // a newer attempt took over
+	s.deskFlightEnd(project, series, key, 1)   // the older write finished
+	if a := s.deskFlightActive(project, series, key); a != 2 {
+		t.Fatalf("the older attempt deleted the newer registration (active=%d, want 2)", a)
+	}
+	s.deskFlightEnd(project, series, key, 2)
+	if a := s.deskFlightActive(project, series, key); a != 0 {
+		t.Fatalf("the registered attempt survived its own cleanup (active=%d)", a)
+	}
+	s.deskFlightEnd(project, series, key, 2) // already gone: a no-op
+}
+
+// TestDeskPrepareSaveFailureUnregistersAttempt proves the failed admission
+// save cannot leave a phantom in-flight registration behind: the attempt
+// registered inside the admission transaction is removed by its exact
+// identity when the durable save fails, so the item stays re-admittable
+// and no second attempt is blocked by a registration nobody owns.
+func TestDeskPrepareSaveFailureUnregistersAttempt(t *testing.T) {
+	s, h, _ := withTempIgnoreServer(t, "ready")
+	h.fixture.issues = nil
+	ctx := t.Context()
+	scope := deskSeedSeries(t, s, "cl-1", 1, []p.DeskItemIntent{deskItem("A", "first", "do A", "rA")}, nil)
+
+	// The admission transaction registers the attempt, then the durable
+	// save fails (the state directory is unwritable): the warning is
+	// reported and the registration is cleaned by identity.
+	deskDir := s.deskDir(scope.Project, scope.SeriesKey)
+	if err := os.Chmod(deskDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.DeskPrepare(ctx, scope, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(deskDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got := deskFindResult(res.Items, "A")
+	if got.State != p.DeskItemPending {
+		t.Fatalf("A = %+v, want the failed admission to leave it pending", got)
+	}
+	persistFailed := false
+	for _, c := range res.Conflicts {
+		if c.Key == "A" && strings.Contains(c.Detail, "could not be persisted") {
+			persistFailed = true
+		}
+	}
+	if !persistFailed {
+		t.Fatalf("A = %+v conflicts %+v, want the persist-failure diagnostic for A", got, res.Conflicts)
+	}
+	if a := s.deskFlightActive(scope.Project, scope.SeriesKey, "A"); a != 0 {
+		t.Fatalf("a failed admission save left a phantom registration (active=%d)", a)
+	}
+
+	// With persistence working again, the very same item re-admits and
+	// creates exactly once — nothing was blocked by the phantom.
+	if _, err := s.DeskPrepare(ctx, scope, 1); err != nil {
+		t.Fatal(err)
+	}
+	if n := h.count(); n != 1 {
+		t.Fatalf("remote creates = %d, want exactly one after the retry", n)
+	}
+	st := deskState(t, s, scope)
+	if st.Items["A"].State != p.DeskItemCreated || st.Items["A"].IssueID == "" {
+		t.Fatalf("A = %+v, want created by the retried attempt", st.Items["A"])
+	}
+	if a := s.deskFlightActive(scope.Project, scope.SeriesKey, "A"); a != 0 {
+		t.Fatalf("the successful attempt's registration survived completion (active=%d)", a)
+	}
+}
+
+// hookHost wraps the test remote with a per-request hook that runs before
+// each CreateWithTemporaryIgnore dispatch.
+type hookHost struct {
+	*tempIgnoreRemote
+	hook func(request string)
+}
+
+func (w hookHost) CreateWithTemporaryIgnore(ctx context.Context, title, body, requestID string) (p.Issue, error) {
+	w.hook(requestID)
+	return w.tempIgnoreRemote.CreateWithTemporaryIgnore(ctx, title, body, requestID)
+}
+
+// TestDeskPrepareOrderFollowsPersistedEdges proves the wave topology reads
+// the effective persisted edges (deskItemRecord.DependsOn), not the
+// request intent: A's intent no longer names B, but the persisted edge
+// survives — B must be fully created before A's create is even
+// dispatched.
+func TestDeskPrepareOrderFollowsPersistedEdges(t *testing.T) {
+	s, h, _ := withTempIgnoreServer(t, "ready")
+	h.fixture.issues = nil
+	ctx := t.Context()
+
+	items := []p.DeskItemIntent{
+		deskItem("B", "prereq", "do B", "rB"),
+		deskItem("A", "first", "do A", "rA"), // the new intent omits B
+	}
+	scope := deskSeedSeries(t, s, "cl-1", 1, items, func(recs map[string]deskItemRecord) {
+		recs["A"] = deskItemRecord{Intent: recs["A"].Intent, State: p.DeskItemPending, DependsOn: []string{"B"}}
+	})
+
+	// A request-aware wrapper host: A's create must find B already landed
+	// on the backend when it is dispatched; B's own hook parks until A's
+	// hook has sampled (or a bounded timeout), so a concurrent same-wave
+	// dispatch — the intent-based order — fails the sample deterministically
+	// instead of racing it.
+	var (
+		mu       sync.Mutex
+		aSampled = false
+	)
+	s.hosts[scope.Project] = hookHost{h, func(request string) {
+		if request != "rA" {
+			// B's create: wait until A's hook has sampled, bounded so a
+			// correct run (where A never dispatches early) proceeds.
+			deadline := time.Now().Add(300 * time.Millisecond)
+			for time.Now().Before(deadline) {
+				mu.Lock()
+				done := aSampled
+				mu.Unlock()
+				if done {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			return
+		}
+		_, ok, _ := h.FindCreate(context.Background(), "rB")
+		mu.Lock()
+		aSampled = true
+		mu.Unlock()
+		if !ok {
+			t.Errorf("A's create was dispatched before its persisted prerequisite B was created")
+		}
+	}}
+	if _, err := s.DeskPrepare(ctx, scope, 1); err != nil {
+		t.Fatal(err)
+	}
+	st := deskState(t, s, scope)
+	if st.Items["A"].State != p.DeskItemCreated || st.Items["B"].State != p.DeskItemCreated {
+		t.Fatalf("A = %+v, B = %+v, want both created in persisted-edge order", st.Items["A"], st.Items["B"])
+	}
+	// The rendering contract is untouched: A's body still follows the new
+	// intent, so it carries no Depends-on line for the omitted edge.
+	aIssue, err := h.Get(ctx, st.Items["A"].IssueID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(aIssue.Body, "Depends-on:") {
+		t.Fatalf("A's body must render by the new intent (no B reference), got %q", aIssue.Body)
+	}
+}
+
+// TestDeskPrepareAdmissionGatesOnPersistedEdges proves the admission gate
+// reads the effective persisted edges: B's create fails with an unknown
+// result (no exact ID), so A — whose persisted edge names B but whose
+// intent omits it — must not be admitted and no second create may be
+// dispatched for it.
+func TestDeskPrepareAdmissionGatesOnPersistedEdges(t *testing.T) {
+	s, h, _ := withTempIgnoreServer(t, "ready")
+	h.fixture.issues = nil
+	ctx := t.Context()
+
+	items := []p.DeskItemIntent{
+		deskItem("B", "prereq", "do B", "rB"),
+		deskItem("A", "first", "do A", "rA"), // the new intent omits B
+	}
+	scope := deskSeedSeries(t, s, "cl-1", 1, items, func(recs map[string]deskItemRecord) {
+		recs["A"] = deskItemRecord{Intent: recs["A"].Intent, State: p.DeskItemPending, DependsOn: []string{"B"}}
+	})
+
+	// B's same-write create fails without landing; the failure is sticky,
+	// so a wrongly admitted A would also fail and become unknown — the
+	// assertions below discriminate both ways.
+	var dispatched = map[string]int{}
+	var mu sync.Mutex
+	h.failCreateTI = errors.New("the create failed without landing")
+	s.hosts[scope.Project] = hookHost{h, func(request string) {
+		mu.Lock()
+		dispatched[request]++
+		mu.Unlock()
+	}}
+	if _, err := s.DeskPrepare(ctx, scope, 1); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	total := 0
+	for _, n := range dispatched {
+		total += n
+	}
+	mu.Unlock()
+	if total != 1 {
+		mu.Lock()
+		defer mu.Unlock()
+		t.Fatalf("create dispatches %+v, want exactly B's single failed attempt and none for A", dispatched)
+	}
+	st := deskState(t, s, scope)
+	if st.Items["A"].State != p.DeskItemPending {
+		t.Fatalf("A = %+v, want pending: the persisted prerequisite had no exact ID, so admission must refuse it", st.Items["A"])
+	}
+	if st.Items["B"].State != p.DeskItemUnknown {
+		t.Fatalf("B = %+v, want unknown after the unconfirmed failure", st.Items["B"])
+	}
+}
+
+// TestDeskPrepareCycleThroughPersistedEdges proves cycle detection reads
+// the effective persisted edges: B's intent names no dependency, but its
+// persisted record keeps an old edge back to A — together with A's edge
+// to B this forms a cycle the intent graph alone would not show, and no
+// item of the cycle may write.
+func TestDeskPrepareCycleThroughPersistedEdges(t *testing.T) {
+	s, h, _ := withTempIgnoreServer(t, "ready")
+	h.fixture.issues = nil
+	ctx := t.Context()
+
+	items := []p.DeskItemIntent{
+		deskItem("B", "second", "do B", "rB"),
+		deskItem("A", "first", "do A", "rA", "B"),
+	}
+	scope := deskSeedSeries(t, s, "cl-1", 1, items, func(recs map[string]deskItemRecord) {
+		recs["B"] = deskItemRecord{Intent: recs["B"].Intent, State: p.DeskItemPending, DependsOn: []string{"A"}}
+	})
+	res, err := s.DeskPrepare(ctx, scope, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cyc := false
+	for _, c := range res.Conflicts {
+		if c.Reason == p.DeskConflictDependencyCycle {
+			cyc = true
+		}
+	}
+	if !cyc {
+		t.Fatalf("conflicts %+v, want a dependency-cycle conflict through the persisted edges", res.Conflicts)
+	}
+	if n := h.count(); n != 0 {
+		t.Fatalf("remote creates = %d, want no item of a dependency cycle to write", n)
+	}
+	st := deskState(t, s, scope)
+	if st.Items["A"].State == p.DeskItemCreated || st.Items["B"].State == p.DeskItemCreated {
+		t.Fatalf("A = %+v B = %+v, a cycle must leave both unwritten", st.Items["A"], st.Items["B"])
 	}
 }
