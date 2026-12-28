@@ -215,7 +215,7 @@ func TestFeishuArchivedKeepsRoutingAndIdentity(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "讨论未启用") {
 		t.Fatalf("期望讨论未启用错误，得到 %v", err)
 	}
-	if c := convState(e, c.ID); c.Archived != nil || c.ID == "" || len(c.Messages) != 1 {
+	if c := convState(e, c.ID); c.Archived != nil || c.ID == "" || len(c.Messages) != 2 {
 		t.Fatal("按需恢复应回到原会话，消息保留")
 	}
 }

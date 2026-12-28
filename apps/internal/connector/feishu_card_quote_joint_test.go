@@ -30,7 +30,6 @@ import (
 func TestFSCardQuoteStartCardJointWebhook(t *testing.T) {
 	var createCalls int
 	ft := newFeishuTest(t, testDraftJSON, func(d *mockDesk) { d.createHook = func() { createCalls++ } })
-	ft.eng.cfg.FeishuDiscussion = true
 	cap := &captureStub{}
 	// A opens the topic; the scripted model prepares a draft only.
 	if res, _ := ft.postEvent(fsMsgBody("evt-s1", "om_a", "om_a", "oc_s", "group", "user", fsOIDA, "登录超时需要修复")); res != 200 {
@@ -267,7 +266,7 @@ func TestFSCardQuoteTwoWaitCardsJointSend(t *testing.T) {
 func TestFSCardQuoteApprovalWaitFactPreserved(t *testing.T) {
 	it := newIntakeTest(t, "", nil)
 	c := it.bindConv("oc_w", "om_rw", "ou_a")
-	it.hub.recordCardFSRef(c.ID, "demo", "952", "om_wait1", "wait:ap-9")
+	it.hub.recordCardFSRef(c.ID, "demo", "952", "om_wait1", "wait:ap-9", true)
 	it.eng.mu.Lock()
 	var ref *fsRef
 	for i := range it.eng.st.st.Refs {
@@ -332,7 +331,6 @@ func TestFSStartCardQuoteAttributionLifecycle(t *testing.T) {
 	cap := &captureStub{}
 	h, desk := newCardHub(t, fake, t.TempDir())
 	h.eng.cfg.discussFn = cap.discuss
-	h.eng.cfg.FeishuDiscussion = true
 	h.eng.cfg.setModel(t, startReadyScript("范围已经清楚了。"))
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "", false)
 	// The topic already holds an old association: the pre-issue start card
@@ -381,8 +379,16 @@ func TestFSStartCardQuoteAttributionLifecycle(t *testing.T) {
 	if !strings.Contains(got, "开工入口卡片") || !strings.Contains(got, "位置 start") {
 		t.Fatalf("pre-issue quote must carry the bounded start locator: %q", got)
 	}
-	if strings.Contains(got, "#d0") || strings.Contains(got, b1.Round) || strings.Contains(got, p1.msgID) || strings.Contains(got, "ou_a") {
-		t.Fatalf("pre-issue quote must not guess the old issue, leak the token or identity: %q", got)
+	if strings.Contains(got, "#d0") || strings.Contains(got, b1.Round) || strings.Contains(got, p1.msgID) {
+		t.Fatalf("pre-issue quote must not guess the old issue or leak the token: %q", got)
+	}
+	// The shared-topic speaker label (#999) carries only the stable tail
+	// (here the whole short test id); the quoted locator lines themselves
+	// must not name the sender's identity.
+	for _, line := range strings.Split(got, "\n") {
+		if !strings.HasPrefix(line, "[本条发言人") && strings.Contains(line, "ou_a") {
+			t.Fatalf("quote locator must not leak the sender identity: %q", line)
+		}
 	}
 	// The quote round consumed the round token; card1 is stale and its ref
 	// stays pre-issue no matter what.

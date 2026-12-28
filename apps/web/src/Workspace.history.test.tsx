@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import Workspace from './components/Workspace'
-import { jsonResponse, makeConv, makeItem } from './test/helpers'
+import { flushInitialLoad, openFixtureButton, jsonResponse, makeConv, makeItem } from './test/helpers'
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -50,9 +50,10 @@ it('finds unbound, bound and archived conversations through the current project�
   vi.stubGlobal('fetch', fetchMock)
   const user = userEvent.setup()
   render(<Workspace />)
-
-  const sidebar = await screen.findByRole('complementary', { name: '会话列表' })
-  await within(sidebar).findByRole('button', { name: /近期讨论 0/ })
+  // Deterministic initial-load sync (act flush) + fixture-ready barrier;
+  // see openFixtureButton in test/helpers.
+  await openFixtureButton(/近期讨论 0/)
+  const sidebar = screen.getByRole('complementary', { name: '会话列表' })
   expect(within(sidebar).queryByRole('button', { name: /便捷导出/ })).not.toBeInTheDocument()
   const openAll = () => user.click(within(sidebar).getByRole('button', { name: '全部会话' }))
   await openAll()
@@ -115,7 +116,8 @@ it('keeps the last readable history and identifies the affected project when ref
   }))
   const user = userEvent.setup()
   render(<Workspace />)
-  await user.click(await screen.findByRole('button', { name: '全部会话' }))
+  await flushInitialLoad()
+  await user.click(screen.getByRole('button', { name: '全部会话' }))
   const main = within(screen.getByTestId('workspace'))
   await main.findByRole('button', { name: /已载入的讨论/ })
   const refresh = main.getByRole('button', { name: '刷新' })

@@ -3,7 +3,7 @@ import { cleanup, render, screen, waitFor, within } from '@testing-library/react
 import userEvent from '@testing-library/user-event'
 import App from './App'
 import { resetPendingWritesForTest } from './components/intakeOperation'
-import { jsonResponse, makeConv, makeItem } from './test/helpers'
+import { openFixtureButton, jsonResponse, makeConv, makeItem } from './test/helpers'
 
 // Issue #848 outer navigation: project observation keeps logs/usage in the
 // current project (locked project, source issue/member locates stay in the
@@ -148,7 +148,7 @@ describe('V4 project observation and system center navigation', () => {
     )
     const user = userEvent.setup()
     render(<App />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     await screen.findByLabelText('需求讨论输入框')
     await user.click(screen.getByRole('tab', { name: '协作记录' }))
     await screen.findByTestId('collab-members')

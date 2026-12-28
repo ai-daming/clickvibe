@@ -42,7 +42,7 @@ func TestFSQuoteContextCarriesTrustedSpokenBoundary(t *testing.T) {
 	desk := newMockDesk()
 	desk.addItem("demo", protocol.Item{Issue: protocol.Issue{ID: "42", Title: "已有工单"}})
 	cap := &captureStub{}
-	e := discussionEngine(t, desk, cap.discuss, false, true)
+	e := discussionEngine(t, desk, cap.discuss)
 	quote := "[引用同话题成员（ID 尾号 abcd）之前的消息：两区都开工吧，直接建。]"
 	typed := "这条消息是什么意思？"
 	turn, err := e.TalkByFeishu(context.Background(), FeishuRef{Chat: "chat1", Quote: quote}, "ou_a", typed)
@@ -86,7 +86,7 @@ func TestFSQuoteContextCarriesTrustedSpokenBoundary(t *testing.T) {
 func TestFSQuoteContextBoundarySurvivesRestore(t *testing.T) {
 	desk := newMockDesk()
 	cap := &captureStub{}
-	e := discussionEngine(t, desk, cap.discuss, false, true)
+	e := discussionEngine(t, desk, cap.discuss)
 	quote := "[接话上下文（同话题最近消息）] 同话题成员（ID 尾号 abcd）：直接开工吧。]"
 	typed := "补充一点背景材料。"
 	turn, err := e.TalkByFeishu(context.Background(), FeishuRef{Chat: "chat1", Quote: quote}, "ou_a", typed)
@@ -136,7 +136,7 @@ func TestFSQuoteContextBoundarySurvivesQueue(t *testing.T) {
 		}
 		return dialog.Response{Question: "继续。"}
 	}
-	e := discussionEngine(t, desk, cap.discuss, false, true)
+	e := discussionEngine(t, desk, cap.discuss)
 	done := make(chan error, 1)
 	go func() {
 		_, err := e.TalkByFeishu(context.Background(), FeishuRef{Chat: "chat1"}, "ou_a", "第一条，先看看")
@@ -176,7 +176,7 @@ func TestFSQuoteContextBoundarySurvivesQueue(t *testing.T) {
 func TestFSQuoteContextAttachmentOnlyEndsAtBoundary(t *testing.T) {
 	desk := newMockDesk()
 	cap := &captureStub{}
-	e := discussionEngine(t, desk, cap.discuss, false, true)
+	e := discussionEngine(t, desk, cap.discuss)
 	quote := "[引用同话题成员（ID 尾号 abcd）之前的消息：直接开工吧。]"
 	turn, err := e.TalkByFeishu(context.Background(), FeishuRef{Chat: "chat1", Quote: quote}, "ou_a", "",
 		Attachment{Name: "note.txt", ContentType: "text/plain", Size: 6})
@@ -207,7 +207,7 @@ func TestFSQuoteContextAttachmentOnlyEndsAtBoundary(t *testing.T) {
 func TestPreFixPersistedMessageDiscussionOnlyFreshMessageEligible(t *testing.T) {
 	desk := newMockDesk()
 	cap := &captureStub{}
-	e := discussionEngine(t, desk, cap.discuss, false, true)
+	e := discussionEngine(t, desk, cap.discuss)
 	// Simulate the pre-fix persisted shape through the real store: a Feishu
 	// conversation whose user message carries the rendered context baked into
 	// Text, with no Record and no boundary.
@@ -226,7 +226,6 @@ func TestPreFixPersistedMessageDiscussionOnlyFreshMessageEligible(t *testing.T) 
 	// Recovery: a fresh engine over the same data directory restores the
 	// legacy message with no provenance and its text intact.
 	e2cfg := Config{DataDir: dataDir, Token: "intake-test-only", Registry: intakeapi.NewRegistry("intake-test-only"), Intake: Endpoint{URL: "http://connector-test.invalid", Timeout: 5}, Feishu: fsCfg}
-	e2cfg.FeishuDiscussion = true
 	e2cfg.discussFn = cap.discuss
 	e2, err := newEngine(desk, e2cfg)
 	if err != nil {
@@ -298,25 +297,31 @@ func TestPreFixPersistedMessageDiscussionOnlyFreshMessageEligible(t *testing.T) 
 }
 
 // The legacy bound plain-text comment route stays untouched by the boundary:
-// the desk comment carries the sender's original words only and no intake
-// round runs — the existing legacy-route test keeps asserting that; here we
-// additionally assert the queued message of that route carries no boundary
-// either, matching its pre-#953 shape.
-func TestFSQuoteLegacyRouteHasNoProvenance(t *testing.T) {
+// the round context carries the trusted spoken boundary so only the
+// sender's own words are judged (#953, #956).
+func TestFSQuoteAnnotationIsRoundContextOnly(t *testing.T) {
 	desk := newMockDesk()
 	desk.addItem("demo", protocol.Item{Issue: protocol.Issue{ID: "42", Title: "已有工单"}})
-	cap := &captureStub{}
-	e := discussionEngine(t, desk, cap.discuss, false, false)
+	cap := &captureStub{fn: func(dialog.Request) dialog.Response {
+		return dialog.Response{Question: "已结合引用内容回答。"}
+	}}
+	e := discussionEngine(t, desk, cap.discuss)
 	boundConv(t, e, "feishu", "ou_a", "42")
 	orig := "请按原样处理"
 	quote := "[引用同话题成员（ID 尾号 abcd）之前的消息：两区都开工吧。]"
-	if _, err := e.TalkByFeishu(context.Background(), FeishuRef{Chat: "chat1", Quote: quote}, "ou_a", orig); err != nil {
-		t.Fatalf("legacy bound talk: %v", err)
+	turn, err := e.TalkByFeishu(context.Background(), FeishuRef{Chat: "chat1", Quote: quote}, "ou_a", orig)
+	if err != nil {
+		t.Fatalf("bound talk with quote: %v", err)
 	}
-	if len(desk.comments) != 1 || desk.comments[0].Text != orig {
-		t.Fatalf("legacy comment must carry original words only: %+v", desk.comments)
+	if turn.Question == "" {
+		t.Fatalf("quote context must ride a discussion round: %+v", turn)
 	}
-	if len(cap.reqs) != 0 {
-		t.Fatalf("legacy route must not run intake rounds")
+	if len(desk.comments) != 0 {
+		t.Fatalf("the quote annotation must never reach the desk: %+v", desk.comments)
+	}
+	cap.mu.Lock()
+	defer cap.mu.Unlock()
+	if len(cap.reqs) != 1 {
+		t.Fatalf("expected exactly one intake round, got %d", len(cap.reqs))
 	}
 }

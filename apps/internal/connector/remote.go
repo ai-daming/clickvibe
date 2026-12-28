@@ -18,10 +18,13 @@ import (
 )
 
 var unavailable = failStatus(503, "Intake", "需求讨论服务暂时不可用，请稍后再试")
+
+// disabled is the discussion-disabled answer for explicit actions (confirm,
+// start): nothing to keep, the action simply cannot run yet.
 var disabled = failStatus(503, "Intake", "需求讨论未启用（讨论服务或模型未配置），暂时无法讨论；已有工单仍可查看和讨论")
 
 // disabledKept is the discussion-disabled answer after the input was
-// accepted and journalled (#952): the client must treat the message as
+// accepted and journalled: the client must treat the message as
 // accepted history, never replay it as unsent input.
 var disabledKept = failStatus(503, "discuss", "需求讨论未启用（讨论服务或模型未配置），暂时无法讨论；本条消息已保留在会话中，恢复后可继续。已有工单仍可查看和讨论")
 var busy = failStatus(409, "talk", "会话正在处理上一条消息，请稍后再试")
@@ -42,7 +45,7 @@ func current(c *conversation) *draft {
 // its attachments) before the in-flight round closes, which invalidates every
 // derived result that round has not published yet. The caller then waits for
 // that round and continues as its own round over the latest messages.
-func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, files []Attachment, ride *recordRide) (Turn, error) {
+func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, files []Attachment, ride *recordRide, extMsgID string) (Turn, error) {
 	defer e.mu.Unlock()
 	if c.Pending != nil {
 		// Only resume the already authorized, journalled operation (also after
@@ -79,16 +82,12 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 			}
 		}
 		if c.Pending != nil {
-			if !e.discussionEnabled(c.Kind) {
-				return e.resumeReplyLocked(ctx, c)
-			}
-			// Opted-in channel (#952): the resume keeps c.Pending's original
-			// request id — the create is never replayed under a fresh one and
-			// never becomes a comment — and after the verified resolution the
-			// journalled message continues as its own Intake round while it is
-			// still the latest accepted event (startRoundLocked refuses a
-			// superseded trigger). A failed resume reports the truthful 建单
-			// phase with the input kept durable.
+			// The resume keeps c.Pending's original request id — the create is
+			// never replayed under a fresh one and never becomes a comment —
+			// and after the verified resolution the journalled message continues
+			// as its own Intake round while it is still the latest accepted
+			// event (startRoundLocked refuses a superseded trigger). A failed
+			// resume reports the truthful 建单 phase with the input kept durable.
 			resume, err := e.resumeLocked(ctx, c)
 			if err != nil {
 				return Turn{}, err
@@ -98,11 +97,6 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 		// The authorized create bound the conversation (Pending is only ever
 		// cleared together with a verified binding); the journalled follow-up
 		// did not reach the desk and continues in the issue.
-		if !e.discussionEnabled(c.Kind) {
-			return Turn{ConversationID: c.ID, Reply: "工单已创建，本条消息没有发到工单，请在工单中继续。"}, nil
-		}
-		// Already resolved while an in-flight round owned the create: the
-		// journalled question continues in the newly bound issue's context.
 		return e.continueJournalledLocked(ctx, c, Turn{}, id)
 	}
 	if c.busy {
@@ -116,9 +110,6 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 		// reconciled by its original request id, then the journalled message
 		// continues as its own round on an opted-in channel (#952).
 		if c.Pending != nil {
-			if !e.discussionEnabled(c.Kind) {
-				return e.resumeReplyLocked(ctx, c)
-			}
 			resume, err := e.resumeLocked(ctx, c)
 			if err != nil {
 				return Turn{}, err
@@ -126,9 +117,9 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 			return e.continueJournalledLocked(ctx, c, resume, journalled)
 		}
 		text, files = "", nil
-		return e.startRoundLocked(ctx, c, text, files, journalled, ride)
+		return e.startRoundLocked(ctx, c, text, files, journalled, ride, extMsgID)
 	}
-	return e.startRoundLocked(ctx, c, text, files, "", ride)
+	return e.startRoundLocked(ctx, c, text, files, "", ride, extMsgID)
 }
 
 // journalAcceptedEventLocked registers the round's materials and journals
@@ -204,7 +195,7 @@ func (e *Engine) continueJournalledLocked(ctx context.Context, c *conversation, 
 	if e.cfg.Intake.URL == "" {
 		return Turn{}, disabledKept
 	}
-	turn, err := e.startRoundLocked(ctx, c, "", nil, id, nil)
+	turn, err := e.startRoundLocked(ctx, c, "", nil, id, nil, "")
 	if err != nil {
 		return Turn{}, err
 	}
@@ -214,29 +205,15 @@ func (e *Engine) continueJournalledLocked(ctx context.Context, c *conversation, 
 	return turn, nil
 }
 
-// resumeReplyLocked reruns the journalled create and reports that the current
-// message itself did not go to the desk. Entered and returned with e.mu held.
-func (e *Engine) resumeReplyLocked(ctx context.Context, c *conversation) (Turn, error) {
-	c.busy = true
-	defer func() { c.busy = false }()
-	turn, err := e.resumeLocked(ctx, c)
-	if err == nil {
-		turn.Reply += " 本条消息没有发到工单，请在工单中继续。"
-	}
-	return turn, err
-}
-
 // queueDuringRoundLocked persists one message that arrived while an analysis
 // round is running: materials, event id and text all enter the same session
 // before the round closes, so no derived readback can publish over it.
 // Entered and returned with e.mu held; returns with the round closed.
 func (e *Engine) queueDuringRoundLocked(ctx context.Context, c *conversation, text string, files []Attachment, ride *recordRide) (string, error) {
 	if e.cfg.Intake.URL == "" {
-		// 讨论服务停用时保留输入（仅已切换渠道，#952），再如实报告。
-		if e.discussionEnabled(c.Kind) {
-			if _, err := e.journalAcceptedEventLocked(ctx, c, text, files, ride); err != nil {
-				return "", err
-			}
+		// 讨论服务停用时保留输入：消息先登记落盘，之后恢复讨论时它就在历史里。
+		if _, err := e.journalAcceptedEventLocked(ctx, c, text, files, ride); err != nil {
+			return "", err
 		}
 		return "", busy
 	}
@@ -308,20 +285,16 @@ func roundMessageWindow(c *conversation, triggerID string) []message {
 // startRoundLocked journals one user event (unless it was already journalled
 // while queued behind a running round, id non-empty) and runs its round.
 // Entered and returned with e.mu held; owns the busy flag.
-func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text string, files []Attachment, id string, ride *recordRide) (Turn, error) {
+func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text string, files []Attachment, id string, ride *recordRide, extMsgID string) (Turn, error) {
 	if e.cfg.Intake.URL == "" {
-		// 讨论服务停用时保留输入（仅已切换渠道，#952）：消息先登记落盘，
-		// 之后恢复讨论时它就在历史里，绝不丢失；旧路由保持原语义。已在
-		// 排队时落过盘的消息（id 非空）不再重复追加。
-		if e.discussionEnabled(c.Kind) {
-			if id == "" {
-				if _, err := e.journalAcceptedEventLocked(ctx, c, text, files, ride); err != nil {
-					return Turn{}, err
-				}
+		// 讨论服务停用时保留输入：消息先登记落盘，之后恢复讨论时它就在
+		// 历史里，绝不丢失。已在排队时落过盘的消息（id 非空）不再重复追加。
+		if id == "" {
+			if _, err := e.journalAcceptedEventLocked(ctx, c, text, files, ride); err != nil {
+				return Turn{}, err
 			}
-			return Turn{}, disabledKept
 		}
-		return Turn{}, disabled
+		return Turn{}, disabledKept
 	}
 	if id == "" {
 		if err := e.registerMaterialsLocked(c.ID, files); err != nil {
@@ -337,9 +310,6 @@ func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text str
 		// no model call, authorization or derived output from its old words.
 		// Only the newest accepted event continues; the superseded caller gets
 		// the same expired result as any stale round.
-		if c.IssueID != "" && !e.discussionEnabled(c.Kind) {
-			return Turn{}, failStatus(409, "talk", "会话已绑定 Issue #%s，请在工单中继续讨论开发", c.IssueID)
-		}
 		idx := -1
 		for i := range c.Messages {
 			if c.Messages[i].RequestID == id {
@@ -372,7 +342,14 @@ func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text str
 		for _, a := range files {
 			e.enqueueAttachmentFactLocked(c, a, c.UpdatedAt)
 		}
-		appended := e.appendMessageLocked(c, message{At: c.UpdatedAt, Role: "user", Text: text, Attachments: files, Record: rideRef(ride), SpokenFrom: ride.spokenFrom()})
+		msg := message{At: c.UpdatedAt, Role: "user", Text: text, Attachments: files, Record: rideRef(ride), SpokenFrom: ride.spokenFrom()}
+		if extMsgID != "" {
+			// A channel-delivered event identity (Feishu MsgID) is stable
+			// across re-deliveries: adopt it instead of a fresh local id so
+			// the trigger — and a relay's send identity — stays one event.
+			msg.ID = extMsgID
+		}
+		appended := e.appendMessageLocked(c, msg)
 		triggerID, triggerSeq = appended.ID, appended.Seq
 		trimMessages(c)
 	} else {
@@ -436,12 +413,6 @@ func (e *Engine) Confirm(ctx context.Context, user, id string, version int, ack 
 		return protocol.Issue{}, err
 	}
 	d := current(c)
-	if c.IssueID != "" && !e.discussionEnabled(c.Kind) {
-		err := failStatus(409, "confirm", "草稿版本不存在或已过期")
-		e.recordRefusalLocked(c, "confirm", version, "", "rejected", err)
-		_ = e.saveLocked()
-		return protocol.Issue{}, err
-	}
 	if d == nil || d.Version != version {
 		err := failStatus(409, "confirm", "草稿版本不存在或已过期")
 		reqID := ""
@@ -535,7 +506,7 @@ func (e *Engine) create(ctx context.Context, c *conversation, q dialog.Request, 
 func (e *Engine) createGuarded(ctx context.Context, c *conversation, q dialog.Request, title, body, key string, fresh func() bool) (protocol.Issue, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if key == "" || validateIssueDraft(title, body) != nil || (c.IssueID != "" && !e.discussionEnabled(c.Kind)) {
+	if key == "" || validateIssueDraft(title, body) != nil {
 		return protocol.Issue{}, unavailable
 	}
 	if fresh != nil && !fresh() {
@@ -681,8 +652,29 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 	// engine never duplicates desk reads under the lock. Nothing from topic
 	// membership alone is injected: a participant's round carries only their
 	// own associations.
-	if e.discussionEnabled(c.Kind) {
-		q.Issues = c.issueIDs()
+	q.Issues = c.issueIDs()
+	// Shared group-topic session boundary (#999): every member's round in a
+	// bound Feishu group topic rides the topic's one shared native session,
+	// bootstrapped only from the disclosable shared transcript below. P2p
+	// and Web rounds keep their own per-conversation session scope.
+	if key := feishuSessionKeyLocked(c); key != "" {
+		q.SessionKey = key
+		q.SharedMemory = e.feishuSharedMemoryLocked(c.Bot, c.Project, c.Chat, c.Root)
+		// Structured disclosed-binding facts (#999 review fix): the issue IDs
+		// the Connector itself confirmed delivered to this topic via bound
+		// cards. Chat text is never scanned for bindings.
+		q.SharedIssues = e.feishuSharedIssueIDsLocked(c.Bot, c.Project, c.Chat, c.Root)
+		// A prior round's model output was not provably disclosed to the
+		// topic: this round asks Intake to rebuild the shared session
+		// generation from the ledger-only transcript (#999). The flag is
+		// topic-scoped — any member's next round consumes it — and is
+		// re-persisted for this round before the Intake call below and only
+		// dropped after the round's reply is confirmed delivered: a timeout,
+		// a lost response or a restart keeps it durable, and the idempotent
+		// rebuild then simply runs again.
+		if e.pendingSharedRebuildLocked(key) {
+			q.SharedRebuild = true
+		}
 	}
 	if e.archiveEnabledFor(c) {
 		e.ensureArchiveBindingLocked(c)
@@ -755,7 +747,33 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		return Turn{}, unavailable
 	}
 	q.Scope = scope
+	topicKey := q.SessionKey
 	e.mu.Unlock()
+	if topicKey != "" {
+		// Persist the pending-disclosure fact BEFORE the Intake call that
+		// can advance the shared native session (#999): from the moment
+		// Intake runs, the session generation carries this round's model
+		// output, which is not provably disclosed to the topic until the
+		// reply's confirmed delivery. A restart anywhere between Intake
+		// success and Feishu confirmation must keep the flag durable so the
+		// next member's round rebuilds instead of resuming undisclosed
+		// content. Clearing happens only on a fully confirmed raw
+		// model-output reply (feishu process path, quiescent topic).
+		// Crucially, a persist failure must not let the round advance the
+		// shared session at all: the durable fact is the only thing a
+		// restarted engine obeys, so the round fails here instead — the
+		// trigger message is already journalled (its own save committed
+		// before this point) and the bounded notice keeps the user's input
+		// intact for a retry.
+		if err := e.markSharedTopicRebuild(c.ID, "共享话题本轮模型输出尚未确认公开送达"); err != nil {
+			// This round's one-turn desk callback capability was already
+			// registered above; the shared call never runs, so the capability
+			// must be revoked now instead of surviving the failed round (#999).
+			release()
+			e.mu.Lock() // roundLocked returns with the engine lock held
+			return Turn{}, failStatus(503, "store", "共享话题状态未能落盘，本条消息已保留，请稍后重试")
+		}
+	}
 	start := time.Now()
 	// Real action events from the negotiated NDJSON stream feed this round's
 	// live action stream in arrival order; an Intake answering plain JSON
@@ -845,11 +863,28 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		}
 		turn.Draft = &DraftView{Version: d.Version, Title: d.Title, Body: d.Body, Duplicates: d.Duplicates}
 		turn.Reply = dialog.DraftReplyText(turn.Draft)
+	} else if result.Note != nil && issue.ID == "" {
+		// 受控自然语言转交（#999）：结果处理区里的唯一一次受控评论写入。
+		// 上方的新事件过期检查已把晚于新用户事件的派生结果整轮作废，
+		// 这里只处理仍然新鲜的转交请求；回执不明先对账，不盲目重发。
+		reply, noteErr := e.relayNote(ctx, c, relayTriggerID(q), result.Note)
+		if noteErr != nil {
+			return Turn{}, noteErr
+		}
+		turn.Reply = reply
+		turn.NoteRelay = true
 	} else if issue.ID == "" {
 		if q.Confirm || result.Question == "" && len(result.Files) == 0 {
 			return Turn{}, unavailable
 		}
 		turn.Question, turn.Reply = result.Question, result.Question
+		// Only Intake's explicit provenance marker proves this text is the
+		// round's complete raw model output (#999). A nonempty Question
+		// alone is not proof: replacement/guard/scope/relay notices and an
+		// older Intake that omits the marker leave the shared-topic flag
+		// pending so the next round conservatively rebuilds from the
+		// confirmed-public ledger. Result-hint branches above never set it.
+		turn.ModelReply = result.ModelReply && result.Question != ""
 	}
 	if len(result.Files) != len(result.Content) || len(result.Files) > maxAttachments {
 		return Turn{}, unavailable

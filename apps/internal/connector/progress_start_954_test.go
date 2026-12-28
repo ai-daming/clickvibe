@@ -27,7 +27,7 @@ func progressSlotOf(t *testing.T, h *feishuHub, root, issue string) string {
 // the delivered start card together with its live round binding.
 func startCardFor954(t *testing.T, h *feishuHub, fake *cardFake, root, msgID, text string) (cardPost, cardBind) {
 	t.Helper()
-	h.process(fsJob{Kind: fsChatGrp, Chat: "oc_g", Root: root,
+	h.process(fsJob{Kind: fsChatGrp, AppID: h.cfg.AppID, Chat: "oc_g", Root: root,
 		Who:  fsIdentity(fsChatGrp, "oc_g", root, "ou_a"),
 		User: "ou_a", MsgID: msgID, Text: text, Project: "demo"})
 	if got := waitChan(t, fake.replies); got == "" {
@@ -134,7 +134,6 @@ func TestProgressContinuesOnClickedStartCard954(t *testing.T) {
 func TestProgressTwoStartCardsKeepOwnProgress954(t *testing.T) {
 	fake := newCardFake()
 	h, _ := newCardHub(t, fake, t.TempDir())
-	h.eng.cfg.FeishuDiscussion = true // opted-in channel: a bound topic may start again
 	h.eng.cfg.setModel(t, startReadyScript("范围已经清楚了。"))
 	p1, b1 := startCardFor954(t, h, fake, "om_root1", "m1", "修复登录超时")
 	h.eng.cfg.setModel(t, startCreateScript(startDraftBody))

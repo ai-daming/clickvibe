@@ -315,7 +315,7 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		}
 		// The shared fsRef ledger entry records outside eng.mu: recordFSRef
 		// takes the lock itself (the hub's standing lock convention).
-		h.recordCardFSRef(cid, project, issue, id, "progress")
+		h.recordCardFSRef(cid, project, issue, id, "progress", true)
 		return
 	}
 	card := h.progressCard(issue, s, root)
@@ -352,7 +352,7 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	// start ref (yielded display, restart recovery, lost display confirm)
 	// so quoting never keeps the stale pre-issue locator. A failed or
 	// unknown PATCH above records nothing.
-	h.bindStartCardFSRef(cid, project, issue, cardID)
+	h.bindStartCardFSRef(cid, project, issue, cardID, true)
 }
 
 // markProgress records one successfully rendered summary on the issue's

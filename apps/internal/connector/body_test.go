@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 	larkcallback "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
 )
@@ -289,14 +290,16 @@ refused:
 	assertActCount(t, desk, 2)
 }
 
-// The proposal item reaches a bound topic's words round untouched: ordinary
-// words stay an ordinary comment and never act, while the item the channel
-// renders carries the proposal for the decision entry.
-func TestFeishuProposalWordsStayComments(t *testing.T) {
+// Ordinary words in a bound topic run an Intake round on the sender's own
+// conversation: they never become a desk comment and never act, so a
+// proposal item's decision path is unreachable by plain text.
+func TestFeishuProposalWordsStayPrivate(t *testing.T) {
 	d := newMockDesk()
 	d.addItem("demo", proposalItem("dg1"))
-	e := mustEngine(t, d, nil, t.TempDir())
-	e.cfg.setModel(t, []string{"/bin/sh", "-c", "echo unexpected-model-round >&2; exit 3"})
+	cap := &captureStub{fn: func(dialog.Request) dialog.Response {
+		return dialog.Response{Question: "圆角是哪一处的默认值？"}
+	}}
+	e := discussionEngine(t, d, cap.discuss)
 	e.mu.Lock()
 	c := fsOwnedConv(e, "sender", "demo", "chat")
 	c.IssueID = "541"
@@ -305,11 +308,11 @@ func TestFeishuProposalWordsStayComments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if turn.Item == nil || turn.Item.Proposal == nil || turn.Item.Proposal.ID != "dg1" {
-		t.Fatalf("the item must carry the proposal: %+v", turn.Item)
+	if turn.Question == "" {
+		t.Fatalf("ordinary words must run an intake round: %+v", turn)
 	}
-	if len(d.comments) != 1 || d.comments[0].Text != "提案里圆角改成 8px" || d.comments[0].RequestID == "" {
-		t.Fatalf("ordinary words stay an ordinary comment: %+v", d.comments)
+	if len(d.comments) != 0 {
+		t.Fatalf("ordinary words must never become a desk comment: %+v", d.comments)
 	}
 	if len(d.acts) != 0 {
 		t.Fatalf("words must never act: %+v", d.acts)
