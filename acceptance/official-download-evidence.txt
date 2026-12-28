@@ -1,0 +1,6 @@
+acquired go 1.27.4 in 6.620159019s at /home/daming/.local/clickvibe/runtime/870139830ea90c9fa1d690e30cd36e07cd40001e2bb6c95e/tmp/tool-supply/cv-provision-6065-TestOfficialDistributionsNetwork/tools/toolchain/go/linux-amd64/1.27.4
+go 1.27.4 reported: go version go1.27.4 linux/amd64
+acquired node 22.14.0 in 10.237746097s at /home/daming/.local/clickvibe/runtime/870139830ea90c9fa1d690e30cd36e07cd40001e2bb6c95e/tmp/tool-supply/cv-provision-6065-TestOfficialDistributionsNetwork/tools/toolchain/node/linux-amd64/22.14.0
+node 22.14.0 reported: v22.14.0
+go run output: tool-supply-go-ok (err <nil>)
+node script output: tool-supply-node-ok v22.14.0 linux x64 (err <nil>)
