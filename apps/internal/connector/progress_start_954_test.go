@@ -27,7 +27,7 @@ func progressSlotOf(t *testing.T, h *feishuHub, root, issue string) string {
 // the delivered start card together with its live round binding.
 func startCardFor954(t *testing.T, h *feishuHub, fake *cardFake, root, msgID, text string) (cardPost, cardBind) {
 	t.Helper()
-	h.process(fsJob{Kind: fsChatGrp, Chat: "oc_g", Root: root,
+	h.process(fsJob{Kind: fsChatGrp, AppID: h.cfg.AppID, Chat: "oc_g", Root: root,
 		Who:  fsIdentity(fsChatGrp, "oc_g", root, "ou_a"),
 		User: "ou_a", MsgID: msgID, Text: text, Project: "demo"})
 	if got := waitChan(t, fake.replies); got == "" {

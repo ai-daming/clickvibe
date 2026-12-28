@@ -162,13 +162,13 @@ func (h *feishuHub) onRoundUpdate(convID string, rs RoundState) {
 		h.finishAttempt(att, f)
 		// #954 shared fsRef ledger: the echoed intake card joins the topic's
 		// reference scope with a bounded round locator, so a later message
-		// can quote this exact pre-issue card. The card carries no issue
-		// identity: intakeCard renders only fixed stage labels, never the
-		// issue number, so the ledger ref must not attribute the internally
-		// known binding to it — a quoted reference is not a disclosed
-		// binding fact (#999). Best effort: a ledger failure never fails
-		// the delivered card.
-		h.recordCardFSRef(cid, auditProject, "", id, "round:"+strconv.FormatInt(rs.Seq, 10), false)
+		// can quote this exact pre-issue card. The Issue field keeps the
+		// #954 round attribution (the persistent slot is the evidence); the
+		// card itself renders only fixed stage labels, never the issue
+		// number, so the entry stays undisclosed — a quoted reference is
+		// not a disclosed binding fact (#999). Best effort: a ledger
+		// failure never fails the delivered card.
+		h.recordCardFSRef(cid, auditProject, auditIssue, id, "round:"+strconv.FormatInt(rs.Seq, 10), false)
 		h.eng.mu.Lock()
 		defer h.eng.mu.Unlock()
 		if c := h.eng.st.st.Convs[cid]; c != nil {

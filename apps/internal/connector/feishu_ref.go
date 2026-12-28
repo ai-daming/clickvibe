@@ -203,11 +203,27 @@ func (h *feishuHub) quoteByID(job fsJob) string {
 		if ref.Fact != "" {
 			fact = "，位置 " + ref.Fact
 		}
-		// An unbound card is rendered by its confirmed type alone: only the
-		// "start" fact is the start-work entry; a pre-issue draft card keeps
-		// its accurate round locator; anything else stays generic. The
-		// locator is bounded either way — never a token, identity or old
-		// issue guess.
+		// The annotation renders only what the topic actually saw: a card
+		// whose issue number the connector confirmed displayed quotes the
+		// issue by number; an internally attributed but undisclosed card
+		// (the stage-only intake card, evidence never confirmed) quotes by
+		// its displayed content alone — the annotation enters the shared
+		// Intake transcript, so an unproven number never leaks through it
+		// (#999). An unbound card is rendered by its confirmed type alone:
+		// only the "start" fact is the start-work entry; a pre-issue draft
+		// card keeps its accurate round locator; anything else stays
+		// generic. The locator is bounded either way — never a token,
+		// identity or old issue guess.
+		if ref.Issue != "" && !ref.Disclosed {
+			label := "话题内卡片"
+			switch {
+			case ref.Fact == "start":
+				label = "开工入口卡片"
+			case fsRoundFact(ref.Fact):
+				label = "建单前草稿卡片"
+			}
+			return "[引用" + label + fact + "（编号未在话题展示）]"
+		}
 		if ref.Issue == "" {
 			switch {
 			case ref.Fact == "start":

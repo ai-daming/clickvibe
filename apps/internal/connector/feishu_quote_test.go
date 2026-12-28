@@ -98,7 +98,11 @@ func TestFSQuoteContextP2PSwitch(t *testing.T) {
 }
 
 // Quoting a card surfaces only the issue and bounded fact location, never
-// card internals, and quoting an assistant reply surfaces its text.
+// card internals, and quoting an assistant reply surfaces its text. A
+// disclosed card (the connector confirmed showing the number) quotes by
+// number; an internally attributed but undisclosed card quotes by its
+// displayed content alone — the annotation enters the shared Intake, so
+// the unproven number never leaks (#999).
 func TestFSQuoteContextCardAndAssistant(t *testing.T) {
 	hub, _ := newFSRefHub(t, "")
 	job := fsRefGroupJob("cli_a", "demo", "oc_g", "om_root", "ou_a", "om_q")
@@ -106,16 +110,32 @@ func TestFSQuoteContextCardAndAssistant(t *testing.T) {
 	if err := hub.recordFSRef(card); err != nil {
 		t.Fatalf("record card ref: %v", err)
 	}
+	// Undisclosed attribution first: same-topic quote keeps the fact and
+	// the card label but never the number.
+	q := job
+	q.ParentID = "om_card"
+	got := hub.quoteContext(q)
+	if strings.Contains(got, "#952") || strings.Contains(got, "952") {
+		t.Fatalf("an undisclosed card quote must never carry the number: %q", got)
+	}
+	if !strings.Contains(got, "review:3") || !strings.Contains(got, "卡片") {
+		t.Fatalf("an undisclosed card quote must still carry its displayed fact: %q", got)
+	}
+	card.Disclosed = true
+	if err := hub.recordFSRef(card); err != nil {
+		t.Fatalf("re-record card ref: %v", err)
+	}
+	got = hub.quoteContext(q)
+	if !strings.Contains(got, "#952") || !strings.Contains(got, "review:3") || !strings.Contains(got, "卡片") {
+		t.Fatalf("card quote must name issue and fact: %q", got)
+	}
+	if !strings.Contains(got, "#952") || !strings.Contains(got, "review:3") || !strings.Contains(got, "卡片") {
+		t.Fatalf("disclosed card quote must name issue and fact: %q", got)
+	}
 	reply := fsAssistantRef(job, "om_reply")
 	reply.Text = "目标分支是什么？"
 	if err := hub.recordFSRef(reply); err != nil {
 		t.Fatalf("record reply ref: %v", err)
-	}
-	q := job
-	q.ParentID = "om_card"
-	got := hub.quoteContext(q)
-	if !strings.Contains(got, "#952") || !strings.Contains(got, "review:3") || !strings.Contains(got, "卡片") {
-		t.Fatalf("card quote must name issue and fact: %q", got)
 	}
 	q.ParentID = "om_reply"
 	if got := hub.quoteContext(q); !strings.Contains(got, "助手的回复") || !strings.Contains(got, "目标分支") {

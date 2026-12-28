@@ -164,16 +164,23 @@ func isIDByte(b byte) bool {
 }
 
 // roundCardRefsIssueFree asserts that every intake progress card ledger
-// entry (fact "round:N") carries no issue identity: the intake card shows
-// only fixed stage labels, so it is a quotable reference but never a
-// disclosed binding fact (#999).
+// entry (fact "round:N") keeps the #954 round attribution (the persistent
+// slot is the evidence) but never the disclosure mark: the intake card
+// shows only fixed stage labels, so it is a quotable, internally
+// attributed reference and never a disclosed binding fact (#999).
 func roundCardRefsIssueFree(t *testing.T, h *feishuHub) {
 	t.Helper()
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
 	for _, r := range h.eng.st.st.Refs {
-		if r.Kind == fsRefCard && strings.HasPrefix(r.Fact, "round:") && r.Issue != "" {
-			t.Fatalf("intake progress card ref must not carry an issue identity: %+v", r)
+		if r.Kind != fsRefCard || !strings.HasPrefix(r.Fact, "round:") {
+			continue
+		}
+		if r.Issue == "" {
+			t.Fatalf("intake progress card ref must keep its round attribution: %+v", r)
+		}
+		if r.Disclosed {
+			t.Fatalf("intake progress card ref must never be a disclosed fact: %+v", r)
 		}
 	}
 }
@@ -529,16 +536,18 @@ func TestFeishuGroupRelayEntryReverify999(t *testing.T) {
 	}
 }
 
-// 开工展示让位路径（#954 既有失败/并发 fixture）的披露语义：known-item
-// 回执只经由话题通知（cardNotice）向话题展示「已建单 #ID」——通知确认送
-// 达后开工卡片的台账引用才重绑到该工单（正例）；通知丢失或未确认时，
-// 内部已知绑定绝不能成为披露事实（负例）。全部走真实卡片点击入口。
+// 开工展示让位路径（#954 既有失败/并发 fixture）的引用与披露语义：
+// known-item 回执只经由话题通知（cardNotice）向话题展示「已建单 #ID」。
+// 引用归属（#954）来自持久 slot 与已确认送达的原开工卡片，与通知无关；
+// 通知是披露依据（#999）：确认送达后台账条目才 Disclosed（正例）；通知
+// 丢失或未确认时引用保持归属但披露零值，SharedIssues 为空（负例）。
+// 全部走真实卡片点击入口。
 func TestStartYieldNoticeDisclosure999(t *testing.T) {
 	old := fsProgressHoldWait
 	fsProgressHoldWait = 150 * time.Millisecond
 	defer func() { fsProgressHoldWait = old }()
 
-	run := func(noticeFails bool) (refIssue string, sharedIDs []string) {
+	run := func(noticeFails bool) (refIssue string, sharedIDs []string, refs []fsRef) {
 		fake := newCardFake()
 		h, desk := newCardHub(t, fake, t.TempDir())
 		h.eng.cfg.setModel(t, startReadyScript("范围已经清楚了。"))
@@ -644,22 +653,40 @@ func TestStartYieldNoticeDisclosure999(t *testing.T) {
 				refIssue = r.Issue
 			}
 		}
-		return refIssue, h.eng.feishuSharedIssueIDsLocked(c.Bot, c.Project, c.Chat, c.Root)
+		return refIssue, h.eng.feishuSharedIssueIDsLocked(c.Bot, c.Project, c.Chat, c.Root), append([]fsRef(nil), h.eng.st.st.Refs...)
 	}
 
-	// 正例：确认送达的「已建单 #demo-1」通知是披露事实，开工卡片引用重绑。
-	refIssue, ids := run(false)
+	// 正例：确认送达的「已建单 #demo-1」通知是披露事实，开工卡片引用重
+	// 绑（归属本就由 slot 与已确认原卡给出）且披露恰为 [demo-1]。fixture
+	// 补齐 AppID 后，本轮入站消息与助手回执也按真实入口入账。
+	refIssue, ids, refs := run(false)
 	if refIssue != "demo-1" {
-		t.Fatalf("confirmed notice must re-bind the start-card ref, got %q", refIssue)
+		t.Fatalf("confirmed notice must leave the start-card ref bound to demo-1, got %q", refIssue)
 	}
 	if len(ids) != 1 || ids[0] != "demo-1" {
 		t.Fatalf("confirmed notice must make exactly demo-1 disclosed, got %v", ids)
 	}
-	// 负例：同一让位路径，话题通知未确认送达——台账引用保持无归属，
-	// SharedIssues 为空：内部已知绑定不是披露事实。
-	refIssue, ids = run(true)
-	if refIssue != "" {
-		t.Fatalf("an unconfirmed notice must never re-bind the start-card ref, got %q", refIssue)
+	var sawUser, sawAssistant bool
+	for _, r := range refs {
+		if r.AppID != "cli_card" || r.Chat != "oc_g" {
+			t.Fatalf("every recorded ref must carry the entry's bot/chat scope: %+v", r)
+		}
+		switch r.Kind {
+		case fsRefUser:
+			sawUser = true
+		case fsRefAssistant:
+			sawAssistant = true
+		}
+	}
+	if !sawUser || !sawAssistant {
+		t.Fatalf("the real entry's user message and assistant reply must be recorded: %+v", refs)
+	}
+	// 负例：同一让位路径，话题通知未确认送达，同卡进展 PATCH 结果未明（503
+	// unknown，不重绑不披露）——台账引用保持归属（#954 slot 证据）但披露零
+	// 值，SharedIssues 为空：内部已知绑定不是披露事实。
+	refIssue, ids, _ = run(true)
+	if refIssue != "demo-1" {
+		t.Fatalf("the slot evidence must keep the start-card ref attributed, got %q", refIssue)
 	}
 	if len(ids) != 0 {
 		t.Fatalf("an unconfirmed notice must not create disclosed facts, got %v", ids)

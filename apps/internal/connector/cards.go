@@ -1170,16 +1170,18 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 			// overwrite) a same-card progress write. No compensation write
 			// exists.
 			if !h.claimStartCardWrite(id, turn.Item.Issue.ID) {
-				// Yielded display: the persistent slot claim is the evidence
-				// for the slot, not for the disclosure — the ledger re-bind
-				// waits for the topic notice that actually names the issue
-				// and is confirmed delivered (#999); a lost or unconfirmed
-				// notice leaves the ref unbound.
+				// Yielded display: the persistent slot claim and the confirmed
+				// pre-issue card send are the evidence for the re-bind itself
+				// (#954 attribution) — the ledger ref is re-bound to the known
+				// issue regardless of the notice. The topic notice that names
+				// the issue is only the disclosure evidence (#999): the entry
+				// counts as disclosed only when that notice is confirmed
+				// delivered; a lost or unconfirmed notice keeps the ref
+				// attributed but undisclosed.
 				h.settleProgressHold(id, turn.Item.Issue.ID)
-				if nid, nerr := h.cardNotice(b.Root, eventID, "已建单 #"+turn.Item.Issue.ID+"，开工展示让位于进展卡片："+
-					clipRunes(errMessage(err, h.secrets), 200)+" 进度将继续更新在本卡片。"); nerr == nil && validFsID(nid) {
-					h.bindStartCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID, true)
-				}
+				_, nerr := h.cardNotice(b.Root, eventID, "已建单 #"+turn.Item.Issue.ID+"，开工展示让位于进展卡片："+
+					clipRunes(errMessage(err, h.secrets), 200)+" 进度将继续更新在本卡片。")
+				h.bindStartCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID, nerr == nil)
 				return
 			}
 			if outcome := h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开工展示未完成",
@@ -1243,12 +1245,12 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 			// send, and this exact message's persistent slot claim — never a
 			// display PATCH (none went out) and never the progress write's
 			// own outcome, which may still fail or stay unknown (#954). The
-			// ledger re-bind itself waits for the confirmed notice that
-			// names the issue to the topic (#999).
+			// re-bind carries only the slot evidence (#954 attribution); the
+			// notice is the disclosure evidence (#999) — Disclosed waits for
+			// its confirmed delivery, a lost notice stays undisclosed.
 			h.settleProgressHold(id, turn.Item.Issue.ID)
-			if nid, nerr := h.cardNotice(b.Root, eventID, "已建单 #"+turn.Item.Issue.ID+"，开始开发；开工展示让位于进展卡片，进度将继续更新在本卡片。"); nerr == nil && validFsID(nid) {
-				h.bindStartCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID, true)
-			}
+			_, nerr := h.cardNotice(b.Root, eventID, "已建单 #"+turn.Item.Issue.ID+"，开始开发；开工展示让位于进展卡片，进度将继续更新在本卡片。")
+			h.bindStartCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID, nerr == nil)
 			return
 		}
 		outcome := h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开始开发",
