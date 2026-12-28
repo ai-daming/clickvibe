@@ -95,7 +95,7 @@ function resultReason(item: Item): string {
 }
 
 export function canResumeItem(item?: Item): boolean {
-  return !!item && !item.issue.closed && ['paused', 'needs_input'].includes(item.status)
+  return !!item && !item.outcome && !item.issue.closed && ['paused', 'needs_input'].includes(item.status)
 }
 
 export function issueNotice(item?: Item, messages: Message[] = []) {
@@ -103,14 +103,14 @@ export function issueNotice(item?: Item, messages: Message[] = []) {
   const { status } = item
   const question = currentQuestionText(item, messages)
   const reason = resultReason(item)
-  const resume = canResumeItem(item) ? '可在工单操作中选择恢复。' : ''
+  const resume = canResumeItem(item)
   if (question) {
     return {
       question,
       title: status === 'needs_input' ? '团队已交回工单' : 'Lead 有问题需要答复',
       detail: reason === question ? '' : reason,
       next: status === 'needs_input'
-        ? `答复后等待领取。${resume}`
+        ? '答复后等待领取。'
         : '答复将写入工单评论，并交给当前 Lead。',
     }
   }
@@ -137,7 +137,7 @@ export function issueNotice(item?: Item, messages: Message[] = []) {
     return {
       title: result || '待人工确认',
       detail: reason || '当前记录缺少具体说明。',
-      next: resume ? '可在工单操作中恢复，或提交说明并等待团队重新领取。' : '',
+      next: resume ? '恢复后，工单将重新进入执行流程。' : '',
     }
   }
   if (status === 'running' && interventionKinds(item).includes('ask')) {
