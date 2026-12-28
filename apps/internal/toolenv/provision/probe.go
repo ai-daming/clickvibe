@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
@@ -86,7 +87,11 @@ func runProbe(ctx context.Context, bin string, args ...string) (string, error) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("probe %s %s: %w (stderr: %s)", bin, strings.Join(args, " "), err, truncate(stderr.String(), 200))
+		// Keep the concrete host reason: the underlying exec error (e.g.
+		// ENOENT, EACCES or "exec format error" for a binary of another
+		// architecture) plus the launcher's own stderr survive in the
+		// message, with this host's platform for context.
+		return "", fmt.Errorf("probe %s %s on %s/%s: %w (stderr: %s)", bin, strings.Join(args, " "), runtime.GOOS, runtime.GOARCH, err, truncate(stderr.String(), 200))
 	}
 	return stdout.String(), nil
 }

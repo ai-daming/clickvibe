@@ -231,3 +231,91 @@ func TestNodeArtifactAndURLNaming(t *testing.T) {
 		t.Fatal("unsupported architectures must name no artifact")
 	}
 }
+
+func TestExtractRequiresSingleWrapperDirectory(t *testing.T) {
+	cases := []struct {
+		name    string
+		headers []*tar.Header
+		want    string
+	}{
+		{
+			name:    "second wrapper directory",
+			headers: []*tar.Header{{Name: "go/ok", Typeflag: tar.TypeReg, Mode: 0o644}, {Name: "node-v22/bad", Typeflag: tar.TypeReg, Mode: 0o644}},
+			want:    `is outside the distribution directory "go"`,
+		},
+		{
+			name:    "root-level entry after the wrapper",
+			headers: []*tar.Header{{Name: "go/ok", Typeflag: tar.TypeReg, Mode: 0o644}, {Name: "loose.txt", Typeflag: tar.TypeReg, Mode: 0o644}},
+			want:    `is outside the distribution directory "go"`,
+		},
+		{
+			name:    "textual prefix sibling",
+			headers: []*tar.Header{{Name: "go/ok", Typeflag: tar.TypeReg, Mode: 0o644}, {Name: "good/bad", Typeflag: tar.TypeReg, Mode: 0o644}},
+			want:    `is outside the distribution directory "go"`,
+		},
+		{
+			name:    "first entry without any directory",
+			headers: []*tar.Header{{Name: "loose", Typeflag: tar.TypeReg, Mode: 0o644}},
+			want:    "no distribution directory prefix",
+		},
+		{
+			name:    "wrapper itself is a traversal",
+			headers: []*tar.Header{{Name: "../evil/x", Typeflag: tar.TypeReg, Mode: 0o644}},
+			want:    "no distribution directory prefix",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			archive := filepath.Join(t.TempDir(), "a.tar.gz")
+			if err := os.WriteFile(archive, archiveOf(t, append(toAny(tc.headers), "")...), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			dst := t.TempDir()
+			err := extractArchive(archive, dst)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("extract must refuse with %q, got %v", tc.want, err)
+			}
+			// The offending entry itself must never land in the staged
+			// tree; earlier entries may exist because prepare discards the
+			// whole staged tree on any extraction failure.
+			if _, err := os.Lstat(filepath.Join(dst, "bad")); err == nil {
+				t.Fatal("the refused entry must not be written into the staged tree")
+			}
+			if _, err := os.Lstat(filepath.Join(dst, "loose.txt")); err == nil {
+				t.Fatal("a refused root-level entry must not be written into the staged tree")
+			}
+		})
+	}
+}
+
+func TestExtractStripsWrapperAndKeepsInnerLayout(t *testing.T) {
+	archive := filepath.Join(t.TempDir(), "a.tar.gz")
+	body := archiveOf(t,
+		&tar.Header{Name: "go/", Typeflag: tar.TypeDir},
+		&tar.Header{Name: "go/bin", Typeflag: tar.TypeDir},
+		&tar.Header{Name: "go/bin/go", Typeflag: tar.TypeReg, Mode: 0o755, Size: 4},
+		"#!/x",
+		&tar.Header{Name: "go/VERSION", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2},
+		"go",
+		&tar.Header{Name: "go/bin/gofmt", Typeflag: tar.TypeSymlink, Linkname: "go"},
+		"",
+	)
+	if err := os.WriteFile(archive, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dst := t.TempDir()
+	if err := extractArchive(archive, dst); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"bin/go", "VERSION", "bin/gofmt"} {
+		if _, err := os.Lstat(filepath.Join(dst, p)); err != nil {
+			t.Fatalf("entry %s must be extracted at the stripped path: %v", p, err)
+		}
+	}
+	if fi, err := os.Lstat(filepath.Join(dst, "bin/gofmt")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("legal internal symlink must be preserved as a link: %v %v", fi, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dst, "go")); err == nil {
+		t.Fatal("the wrapper directory itself must not be recreated inside dst")
+	}
+}

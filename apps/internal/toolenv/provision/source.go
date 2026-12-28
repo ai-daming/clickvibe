@@ -17,7 +17,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -165,48 +164,13 @@ func isHex64(s string) bool {
 	return err == nil
 }
 
-// fetchHTTP downloads url into dest over the pinned official HTTPS
-// source, bounded by limit bytes.
+// fetchHTTP streams the artifact archive from the pinned official HTTPS
+// source into dest with bounded memory and a finite number of attempts
+// for transient failures (see fetch.go).
 func (s distSource) fetchHTTP(ctx context.Context, urlStr, dest string, limit int64) error {
-	dctx, cancel := context.WithTimeout(ctx, downloadTimeout)
-	defer cancel()
-	data, err := fetchLimited(dctx, urlStr, s.hosts, limit)
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(dest, data, 0o644); err != nil {
-		return fmt.Errorf("stage downloaded archive %s: %w", urlStr, err)
-	}
-	return nil
-}
-
-// fetchLimited downloads url over HTTPS with controlled redirects (only
-// hosts in allowed, https only) and a hard byte limit.
-func fetchLimited(ctx context.Context, urlStr string, allowed map[string]bool, limit int64) ([]byte, error) {
-	u, err := url.Parse(urlStr)
-	if err != nil || u.Scheme != "https" || !allowed[u.Hostname()] {
-		return nil, fmt.Errorf("refusing non-official source %q", urlStr)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
-	if err != nil {
-		return nil, fmt.Errorf("build request for %s: %w", urlStr, err)
-	}
-	resp, err := restrictedClient(allowed).Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("download %s: %w", urlStr, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("download %s: unexpected status %s", urlStr, resp.Status)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil {
-		return nil, fmt.Errorf("download %s: %w", urlStr, err)
-	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("download %s: exceeds %d byte limit, refusing", urlStr, limit)
-	}
-	return data, nil
+	return retryOfficialGet(ctx, urlStr, s.hosts, func(ctx context.Context, client *http.Client) error {
+		return fetchOnceToFile(ctx, client, urlStr, dest, limit)
+	})
 }
 
 // verifySum checks a downloaded archive against the official checksum.
@@ -235,6 +199,15 @@ func verifySum(path, wantSum, checksumSource string) error {
 // symlinks only as relative links that resolve inside dst. Files land
 // with their tar mode (executable bits preserved), directories 0o755;
 // tightenModes finishes the hardening after verification.
+//
+// Contract: the official distributions wrap everything in one top-level
+// directory (go/, node-v<version>/). The wrapper is determined from the
+// first entry and every subsequent entry must carry exactly that prefix —
+// a root-level entry, a differently wrapped entry, or a textual-prefix
+// sibling ("good/x" under wrapper "go/") is refused, and a failed
+// extraction never publishes (prepare discards the whole staged tree).
+// Every file operation runs through os.Root anchored at dst, so a missed
+// check can never land content outside the staged tree.
 func extractArchive(archivePath, dst string) error {
 	f, err := os.Open(archivePath)
 	if err != nil {
@@ -245,11 +218,12 @@ func extractArchive(archivePath, dst string) error {
 	if err != nil {
 		return fmt.Errorf("decompress downloaded archive: %w (the official distributions are gzipped tar archives)", err)
 	}
+	root, err := os.OpenRoot(dst)
+	if err != nil {
+		return fmt.Errorf("anchor extraction root at %s: %w", dst, err)
+	}
+	defer root.Close()
 	tr := tar.NewReader(gz)
-	// Official distributions wrap everything in one top-level directory
-	// (go/, node-v<version>/). The release directory plays that role, so
-	// the wrapper prefix is stripped after every entry is verified to
-	// carry it — a foreign layout without the wrapper is refused.
 	prefix := ""
 	for {
 		hdr, err := tr.Next()
@@ -259,19 +233,33 @@ func extractArchive(archivePath, dst string) error {
 		if err != nil {
 			return fmt.Errorf("read archive entry: %w", err)
 		}
+		name := filepath.ToSlash(filepath.Clean(hdr.Name))
+		// filepath.Clean strips a trailing slash, but the wrapper directory
+		// entry itself arrives as "go/" in real archives and must still be
+		// recognised as carrying (and being) the prefix.
+		if hdr.Typeflag == tar.TypeDir && strings.HasSuffix(hdr.Name, "/") {
+			name += "/"
+		}
 		if prefix == "" {
-			top := strings.SplitN(filepath.ToSlash(filepath.Clean(hdr.Name)), "/", 2)[0]
-			if top == "" || top == "." || top == ".." {
+			slash := strings.Index(name, "/")
+			if slash <= 0 || name[:slash] == ".." {
 				return fmt.Errorf("archive entry %q has no distribution directory prefix, refusing", hdr.Name)
 			}
-			prefix = top + "/"
+			prefix = name[:slash+1]
+		} else if !strings.HasPrefix(name, prefix) {
+			// Root-level entries, entries of another wrapper directory and
+			// textual-prefix siblings all land here: none of them belongs to
+			// the single top-level distribution directory, and stripping a
+			// prefix that is not there would scatter content at the staged
+			// root where the launcher probe would not find it either.
+			return fmt.Errorf("archive entry %q is outside the distribution directory %q, refusing", hdr.Name, strings.TrimSuffix(prefix, "/"))
 		}
-		name := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(hdr.Name)), prefix)
+		name = strings.TrimPrefix(name, prefix)
 		if name == "" {
 			continue // the wrapper directory itself
 		}
 		hdr.Name = name
-		if err := extractEntry(tr, hdr, dst); err != nil {
+		if err := extractEntry(root, tr, hdr); err != nil {
 			return err
 		}
 	}
@@ -281,22 +269,23 @@ func extractArchive(archivePath, dst string) error {
 	return nil
 }
 
-// extractEntry writes one archive entry safely. Symlinks are re-checked
-// by resolution, so a link whose target leaves dst fails the extraction.
-func extractEntry(r io.Reader, hdr *tar.Header, dst string) error {
+// extractEntry writes one archive entry safely through root. Symlinks are
+// re-checked by resolution, so a link whose target leaves dst fails the
+// extraction; legal internal links are preserved as links.
+func extractEntry(root *os.Root, r io.Reader, hdr *tar.Header) error {
 	name := hdr.Name
 	clean := filepath.Clean(name)
 	if filepath.IsAbs(name) || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || clean == ".." {
 		return fmt.Errorf("archive entry %q escapes the distribution directory, refusing", name)
 	}
-	target := filepath.Join(dst, clean)
+	target := clean
 	switch hdr.Typeflag {
 	case tar.TypeDir:
-		if err := os.MkdirAll(target, 0o755); err != nil {
+		if err := root.MkdirAll(target, 0o755); err != nil {
 			return fmt.Errorf("extract directory %q: %w", name, err)
 		}
 	case tar.TypeReg:
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		if err := root.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return fmt.Errorf("prepare parent of %q: %w", name, err)
 		}
 		mode := os.FileMode(hdr.Mode) & 0o777
@@ -305,7 +294,7 @@ func extractEntry(r io.Reader, hdr *tar.Header, dst string) error {
 		} else {
 			mode = 0o755
 		}
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+		out, err := root.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
 		if err != nil {
 			return fmt.Errorf("extract file %q: %w", name, err)
 		}
@@ -321,25 +310,26 @@ func extractEntry(r io.Reader, hdr *tar.Header, dst string) error {
 		if filepath.IsAbs(link) {
 			return fmt.Errorf("archive entry %q is an absolute symlink to %q, refusing", name, link)
 		}
-		resolved := filepath.Join(filepath.Dir(target), link)
-		if resolved != dst && !strings.HasPrefix(resolved, dst+string(filepath.Separator)) {
+		resolved := filepath.Join(filepath.Dir(filepath.Join(root.Name(), target)), link)
+		inside := root.Name()
+		if resolved != inside && !strings.HasPrefix(resolved, inside+string(filepath.Separator)) {
 			return fmt.Errorf("archive entry %q is a symlink leaving the distribution directory (%q), refusing", name, link)
 		}
-		if err := os.Symlink(link, target); err != nil {
+		if err := root.Symlink(link, target); err != nil {
 			return fmt.Errorf("extract symlink %q: %w", name, err)
 		}
 	case tar.TypeLink:
 		// Hard links inside official archives point at a sibling file;
 		// materialise them as a copy so the published tree stays plain.
-		src := filepath.Join(dst, filepath.Clean(hdr.Linkname))
-		if src != dst && !strings.HasPrefix(src, dst+string(filepath.Separator)) {
-			return fmt.Errorf("archive entry %q hard-links outside the distribution directory, refusing", name)
+		src := filepath.Clean(hdr.Linkname)
+		if filepath.IsAbs(src) || strings.HasPrefix(src, ".."+string(filepath.Separator)) || src == ".." {
+			return fmt.Errorf("archive entry %q hard-links outside the distribution directory (%q), refusing", name, hdr.Linkname)
 		}
-		data, err := os.ReadFile(src)
+		data, err := root.ReadFile(src)
 		if err != nil {
 			return fmt.Errorf("extract hard link %q: %w", name, err)
 		}
-		if err := os.WriteFile(target, data, 0o755); err != nil {
+		if err := root.WriteFile(target, data, 0o755); err != nil {
 			return fmt.Errorf("extract hard link %q: %w", name, err)
 		}
 	default:

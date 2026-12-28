@@ -33,14 +33,20 @@ func restrictedClient(allowed map[string]bool) *http.Client {
 			MaxIdleConns:          2,
 			IdleConnTimeout:       time.Minute,
 		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if req.URL.Scheme != "https" || !allowed[req.URL.Hostname()] {
-				return fmt.Errorf("%w: https://%s%s", redirectHostError, req.URL.Hostname(), req.URL.Path)
-			}
-			if len(via) >= 4 {
-				return errors.New("stopped after 4 redirects")
-			}
-			return nil
-		},
+		CheckRedirect: redirectChecker(allowed),
+	}
+}
+
+// redirectChecker is the per-hop redirect policy: https only, official
+// hosts only, at most 4 hops.
+func redirectChecker(allowed map[string]bool) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if req.URL.Scheme != "https" || !allowed[req.URL.Hostname()] {
+			return fmt.Errorf("%w: https://%s%s", redirectHostError, req.URL.Hostname(), req.URL.Path)
+		}
+		if len(via) >= 4 {
+			return errors.New("stopped after 4 redirects")
+		}
+		return nil
 	}
 }
