@@ -868,3 +868,140 @@ func TestNotifyScopeCardsInvalidatesOlderGroupRetryAfterRoundReplaced(t *testing
 	fake.assertNoCard(t)
 	fake.assertNoPatch957(t)
 }
+
+// progressAttemptAge rewinds one issue's throttle clock so the next
+// identical tick runs past fsProgressThrottle without sleeping.
+func progressAttemptAge957(t *testing.T, h *feishuHub, convID, issue string) {
+	t.Helper()
+	h.eng.mu.Lock()
+	if c := h.eng.st.st.Convs[convID]; c != nil {
+		c.progressAttemptFor(issue).at = time.Now().Add(-fsProgressThrottle - time.Second)
+	}
+	h.eng.mu.Unlock()
+}
+
+// Acceptance (lifecycle fact vs delivery acknowledgment): when the
+// per-issue progress card's first POST fails, the authoritative Server tick
+// is still recorded as the durable fact and the start group card still
+// progresses on that same tick — no group line is ever held hostage by the
+// separate issue card's delivery. The per-issue card is never re-POSTed,
+// and the fact plus the reserved sentinel slot survive a process reopen.
+func TestScopeGroupCardProgressesWhenIssueCardFirstSendFails(t *testing.T) {
+	dir := t.TempDir()
+	fake := newCardFake()
+	base := fake.server(t).URL
+	desk := newMockDesk()
+	desk.projects = []string{"demo"}
+	h := newCardHubShared(t, fake, desk, dir, base)
+	id, gp := scope957Conv(t, h, fake, "chat957f1")
+
+	// The issue card's first POST fails outright (definite 500): the group
+	// card still transitions to the authoritative stage on this tick.
+	fake.setFail(true)
+	h.onProgress("demo", "101", protocol.ProgressSummary{Stage: "方案与开发验证"}, true)
+	patch := waitChan(t, fake.patches)
+	if patch.root != gp.msgID {
+		t.Fatalf("the group card must progress despite the issue card's failed first send: %+v", patch)
+	}
+	if !strings.Contains(patch.cardRaw, "#101 方案与开发验证") || strings.Contains(patch.cardRaw, "待领取") {
+		t.Fatalf("the group line must show the accepted tick, not the queue state: %s", patch.cardRaw)
+	}
+
+	// The per-issue card stays dead: no later trigger ever re-POSTs it.
+	fake.setFail(false)
+	h.onProgress("demo", "101", protocol.ProgressSummary{Stage: "方案与开发验证"}, true)
+	fake.assertNoCard(t)
+	fake.assertNoPatch957(t)
+
+	// The accepted fact and the reserved slot are durable business state.
+	h.eng.mu.Lock()
+	c := h.eng.st.st.Convs[id]
+	fact := c.ProgFacts["101"]
+	sentinel := c.progressCardIDFor("101")
+	h.eng.mu.Unlock()
+	if fact.Stage != "方案与开发验证" || sentinel != fsProgressSentinel {
+		t.Fatalf("the accepted fact and the reserved slot must be recorded: fact=%+v slot=%q", fact, sentinel)
+	}
+
+	// Reopen: the fact and slot survive, and a later tick with a new stage
+	// still progresses the group card while the issue card's send fails.
+	h2 := newCardHubShared(t, fake, desk, dir, base)
+	h2.eng.mu.Lock()
+	c2 := h2.eng.st.st.Convs[id]
+	fact2, slot2 := c2.ProgFacts["101"], c2.progressCardIDFor("101")
+	h2.eng.mu.Unlock()
+	if fact2.Stage != "方案与开发验证" || slot2 != fsProgressSentinel {
+		t.Fatalf("the reopened process must keep the fact and the sentinel slot: fact=%+v slot=%q", fact2, slot2)
+	}
+	fake.setFail(true)
+	h2.onProgress("demo", "101", protocol.ProgressSummary{Stage: "评审"}, false)
+	patch = waitChan(t, fake.patches)
+	if patch.root != gp.msgID || !strings.Contains(patch.cardRaw, "#101 评审") {
+		t.Fatalf("the reopened group card must progress on the new tick: %+v %s", patch, patch.cardRaw)
+	}
+	fake.setFail(false)
+	h2.eng.mu.Lock()
+	fact3 := h2.eng.st.st.Convs[id].ProgFacts["101"]
+	h2.eng.mu.Unlock()
+	if fact3.Stage != "评审" {
+		t.Fatalf("the reopened fact must hold the new accepted tick: %+v", fact3)
+	}
+	fake.assertNoCard(t)
+}
+
+// Acceptance (independent delivery outcomes): the issue card's PATCH
+// succeeds while the group card's own update fails. The accepted fact is
+// still recorded durably, an identical tick inside the throttle window
+// performs no write, and the same identical tick after the throttle spacing
+// recovers the group card in place on this existing trigger — version-gated,
+// never a second card, and never a rewrite of the already-settled issue card.
+func TestScopeGroupCardRecoversAfterOwnPatchFailureOnIdenticalTick(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	id, gp := scope957Conv(t, h, fake, "chat957f2")
+
+	// First confirmed tick: the issue card is POSTed and the group card
+	// patched to the same stage.
+	h.onProgress("demo", "101", protocol.ProgressSummary{Stage: "方案与开发验证"}, true)
+	waitChan(t, fake.cards) // the issue's own progress card
+	waitChan(t, fake.patches)
+
+	// Second tick: the issue card's patch succeeds, but the group card's
+	// own update fails outright.
+	fake.setPatchFailID(gp.msgID, true)
+	h.onProgress("demo", "101", protocol.ProgressSummary{Stage: "联调"}, false)
+	waitChan(t, fake.patches) // the issue card's patch (succeeded)
+	failed := waitChan(t, fake.patches)
+	if failed.root != gp.msgID {
+		t.Fatalf("the failed write must be the group card's own update: %+v", failed)
+	}
+
+	// The failed group write never blocks the accepted fact.
+	h.eng.mu.Lock()
+	fact := h.eng.st.st.Convs[id].ProgFacts["101"]
+	h.eng.mu.Unlock()
+	if fact.Stage != "联调" {
+		t.Fatalf("the accepted tick must be recorded despite the group patch failure: %+v", fact)
+	}
+
+	// An identical tick inside the throttle window performs no write at all.
+	h.onProgress("demo", "101", protocol.ProgressSummary{Stage: "联调"}, false)
+	fake.assertNoPatch957(t)
+
+	// The identical tick after the throttle spacing retries the group card
+	// on this existing trigger: the version gate sees the stale slot and
+	// patches it in place once the failure clears — the settled issue card
+	// is never rewritten, and no second card is ever posted.
+	fake.setPatchFailID(gp.msgID, false)
+	progressAttemptAge957(t, h, id, "101")
+	h.onProgress("demo", "101", protocol.ProgressSummary{Stage: "联调"}, false)
+	recovered := waitChan(t, fake.patches)
+	if recovered.root != gp.msgID {
+		t.Fatalf("the identical tick must recover the group card in place: %+v", recovered)
+	}
+	if !strings.Contains(recovered.cardRaw, "#101 联调") {
+		t.Fatalf("the recovered group card must show the accepted stage: %s", recovered.cardRaw)
+	}
+	fake.assertNoCard(t)
+	fake.assertNoPatch957(t)
+}
