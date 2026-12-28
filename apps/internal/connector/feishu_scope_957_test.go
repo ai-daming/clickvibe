@@ -113,7 +113,7 @@ func group957() StartGroup {
 // with a working recovery entry bound to the still-valid round token.
 func TestScopeGroupCardPartialWithRetry(t *testing.T) {
 	h, _ := newCardHub(t, newCardFake(), t.TempDir())
-	raw := cardText957(t, h.scopeGroupCard("om_root957", group957(), "rnd957"))
+	raw := cardText957(t, h.scopeGroupCard("om_root957", group957(), "rnd957", nil))
 	for _, want := range []string{
 		"共 5 项：已建 3，已放行 1，待开工 1，撤回 1",
 		"#101", "#102", "#42（沿用）", "已放行", "已创建", "已沿用", "已撤回（不放行）", "待开工",
@@ -136,7 +136,7 @@ func TestScopeGroupCardPartialWithRetry(t *testing.T) {
 // text but carries no executable button; a done group never renders one.
 func TestScopeGroupCardNoStaleRetry(t *testing.T) {
 	h, _ := newCardHub(t, newCardFake(), t.TempDir())
-	raw := cardText957(t, h.scopeGroupCard("om_root957", group957(), ""))
+	raw := cardText957(t, h.scopeGroupCard("om_root957", group957(), "", nil))
 	if strings.Contains(raw, `"start"`) {
 		t.Fatalf("no valid token, no recovery button: %s", raw)
 	}
@@ -146,7 +146,7 @@ func TestScopeGroupCardNoStaleRetry(t *testing.T) {
 	done := group957()
 	done.Phase = RoundDone
 	done.Reason = ""
-	raw = cardText957(t, h.scopeGroupCard("om_root957", done, "rnd957"))
+	raw = cardText957(t, h.scopeGroupCard("om_root957", done, "rnd957", nil))
 	if strings.Contains(raw, `"start"`) || strings.Contains(raw, "继续开工") {
 		t.Fatalf("done group must not offer a retry: %s", raw)
 	}
@@ -158,7 +158,7 @@ func TestScopeGroupCardWithdrawnOnlyNoRetry(t *testing.T) {
 	h, _ := newCardHub(t, newCardFake(), t.TempDir())
 	g := StartGroup{ID: "sg-w", Round: "rnd957", Phase: RoundRunning,
 		Items: []ScopeItemOutcome{{LocalID: "extra", State: protocol.DeskItemPending, Withdrawn: true}}}
-	raw := cardText957(t, h.scopeGroupCard("om_root957", g, "rnd957"))
+	raw := cardText957(t, h.scopeGroupCard("om_root957", g, "rnd957", nil))
 	if strings.Contains(raw, `"start"`) {
 		t.Fatalf("withdrawn-only group must not offer a retry: %s", raw)
 	}
@@ -345,6 +345,20 @@ func TestRunStartActionReceiptFreeFailureKeepsLegacyCard(t *testing.T) {
 	fake.assertNoCard(t)
 }
 
+// scopeRuntimeNoTicks returns the runtime label map the product derives for
+// a group whose issues have no confirmed progress tick yet (#957): every
+// item with an actual issue shows the queue state 待领取. Tests use it to
+// record delivered-card versions exactly as the renderer computes them.
+func scopeRuntimeNoTicks(g StartGroup) map[string]string {
+	rt := map[string]string{}
+	for _, it := range g.Items {
+		if it.IssueID != "" {
+			rt[it.IssueID] = "待领取"
+		}
+	}
+	return rt
+}
+
 // groupWithRound clones the shared fixture with a concrete round identity.
 func groupWithRound(id, round string, phase string) StartGroup {
 	g := group957()
@@ -373,7 +387,7 @@ func TestRunStartActionOldCallbackAfterTwoStartsBindsOwnGroup(t *testing.T) {
 	c.StartGroups = []StartGroup{gA, gB}
 	// Group A's card was already delivered and renders its current receipt:
 	// record the exact content digest so the unchanged receipt skips writes.
-	verA := cardVersion(h.scopeGroupCard("om_root957", gA, ""))
+	verA := cardVersion(h.scopeGroupCard("om_root957", gA, "", scopeRuntimeNoTicks(gA)))
 	c.setScopeGroupCardFor("sg-A", scopeCardSlot{ID: "om_sgcard_a", Version: verA})
 	h.eng.mu.Unlock()
 
@@ -543,7 +557,7 @@ func TestNotifyScopeCardsPatchesResumedGroupReceipt(t *testing.T) {
 	c.DevRound = "rnd957" // the failed round's token is still valid for retry
 	c.StartGroups = []StartGroup{g}
 	// The card was already delivered for the group's earlier receipt.
-	verOld := cardVersion(h.scopeGroupCard("om_root957", g, ""))
+	verOld := cardVersion(h.scopeGroupCard("om_root957", g, "", scopeRuntimeNoTicks(g)))
 	c.setScopeGroupCardFor("sg-957", scopeCardSlot{ID: "om_sgcard_k", Version: verOld})
 	h.eng.mu.Unlock()
 
@@ -682,4 +696,312 @@ func (f *cardFake) assertNoPatch957(t *testing.T) {
 		t.Fatalf("unexpected card patch: %+v", p)
 	default:
 	}
+}
+
+// scope957Conv builds a conversation fixture with one delivered group card
+// slot: group957 released under DevRound rnd957, issue 101 associated so
+// topic routing reaches the conversation, and the group card already out.
+func scope957Conv(t *testing.T, h *feishuHub, fake *cardFake, chat string) (string, cardPost) {
+	t.Helper()
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, chat, "om_root957", "ou_a"), h.cfg.Project, chat)
+	c.Root = "om_root957"
+	c.DevRound = "rnd957"
+	c.StartGroups = []StartGroup{group957()}
+	c.associateIssue("101", "https://issue/101", time.Unix(1700000000, 0))
+	id := c.ID
+	h.eng.mu.Unlock()
+	h.sendScopeGroupCard(id, "om_root957", "sg-957", "ev-"+chat)
+	p := waitChan(t, fake.cards)
+	if !strings.Contains(p.cardRaw, "#101 待领取") {
+		t.Fatalf("before the first confirmed tick a released item must show the queue state: %s", p.cardRaw)
+	}
+	return id, p
+}
+
+// Acceptance: before the first progress tick the group card names each
+// released item's actual issue as 待领取; the first confirmed tick
+// transitions the line to the authoritative stage by patching the group
+// card in place, while the issue's own progress card is POSTed separately
+// and stays the only writer of its own display.
+func TestScopeGroupCardWaitingBeforeFirstTickThenProgress(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	id, gp := scope957Conv(t, h, fake, "chat957w")
+
+	h.onProgress("demo", "101", protocol.ProgressSummary{Stage: "方案与开发验证"}, true)
+	post := waitChan(t, fake.cards)
+	if post.uuid != replyUUID(fsProgressSendKey("om_root957", "101")) {
+		t.Fatalf("the issue's own progress card is a distinct message: %+v", post)
+	}
+	patch := waitChan(t, fake.patches)
+	if patch.root != gp.msgID {
+		t.Fatalf("the group card must be patched in place, got target %q want %q", patch.root, gp.msgID)
+	}
+	if !strings.Contains(patch.cardRaw, "#101 方案与开发验证") || strings.Contains(patch.cardRaw, "待领取") {
+		t.Fatalf("the released item must transition to the authoritative stage: %s", patch.cardRaw)
+	}
+	// The confirmed render is one write: no card repost, no extra patch.
+	fake.assertNoCard(t)
+	fake.assertNoPatch957(t)
+	h.eng.mu.Lock()
+	c := h.eng.st.st.Convs[id]
+	slot := c.scopeGroupCardFor("sg-957")
+	fact := c.ProgFacts["101"]
+	h.eng.mu.Unlock()
+	if slot.Version == "" || slot.Version == gp.uuid {
+		t.Fatalf("the confirmed render must record the new content digest: %+v", slot)
+	}
+	if fact.Stage != "方案与开发验证" {
+		t.Fatalf("the durable per-issue projection must hold the confirmed tick: %+v", fact)
+	}
+	// An unchanged group after the tick performs no write: the ordinary
+	// throttle-skipped ticks never re-deliver the group card.
+	h.onProgress("demo", "101", protocol.ProgressSummary{Stage: "方案与开发验证"}, true)
+	fake.assertNoCard(t)
+	fake.assertNoPatch957(t)
+}
+
+// Acceptance: a per-issue pending approval shows as 待拍板 on the group
+// card line, the decision buttons stay on the issue's own progress card,
+// and the group card never grows a second decision entry.
+func TestScopeGroupCardPendingApprovalShowsLabelOnly(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	id, gp := scope957Conv(t, h, fake, "chat957a")
+
+	h.onProgress("demo", "101", protocol.ProgressSummary{Stage: "等待批准", NeedsAction: true}, true)
+	waitChan(t, fake.cards) // the issue's own progress card (with its buttons)
+	patch := waitChan(t, fake.patches)
+	if patch.root != gp.msgID {
+		t.Fatalf("the group card must be patched in place: %+v", patch)
+	}
+	if !strings.Contains(patch.cardRaw, "#101 待拍板") {
+		t.Fatalf("a pending approval must show on the group line: %s", patch.cardRaw)
+	}
+	buttons := requireTopLevelButtons(t, patch.cardRaw)
+	if len(buttons) != 1 {
+		t.Fatalf("the group card keeps exactly its one recovery action, never a decision entry: %s", patch.cardRaw)
+	}
+	_ = id
+}
+
+// Two starts may reference the same actual issue (reuse): one confirmed
+// tick on that issue patches every group card that names it in place —
+// both cards stay truthful, and neither start receives the other's card
+// as a new POST.
+func TestScopeGroupCardTwoStartsSharedIssuePatchBoth(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	gA := groupWithRound("sg-A", "rndA", RoundDone)
+	gB := groupWithRound("sg-B", "rndB", RoundRunning)
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat957s", "om_root957", "ou_a"), h.cfg.Project, "chat957s")
+	c.Root = "om_root957"
+	c.DevRound = "rndB"
+	c.StartGroups = []StartGroup{gA, gB}
+	c.associateIssue("101", "https://issue/101", time.Unix(1700000000, 0))
+	id := c.ID
+	h.eng.mu.Unlock()
+	h.sendScopeGroupCard(id, "om_root957", "sg-A", "ev-A")
+	pa := waitChan(t, fake.cards)
+	h.sendScopeGroupCard(id, "om_root957", "sg-B", "ev-B")
+	pb := waitChan(t, fake.cards)
+
+	h.onProgress("demo", "101", protocol.ProgressSummary{Stage: "方案与开发验证"}, true)
+	post := waitChan(t, fake.cards) // the issue's own progress card
+	if post.uuid != replyUUID(fsProgressSendKey("om_root957", "101")) {
+		t.Fatalf("the shared issue's own card is one distinct message: %+v", post)
+	}
+	seen := map[string]bool{}
+	for i := 0; i < 2; i++ {
+		patch := waitChan(t, fake.patches)
+		if patch.root != pa.msgID && patch.root != pb.msgID {
+			t.Fatalf("only the two group cards naming #101 may be patched: %+v", patch)
+		}
+		if seen[patch.root] {
+			t.Fatalf("each group card is patched exactly once: %q", patch.root)
+		}
+		seen[patch.root] = true
+		if !strings.Contains(patch.cardRaw, "#101 方案与开发验证") {
+			t.Fatalf("both starts must show the shared issue's stage: %s", patch.cardRaw)
+		}
+	}
+	fake.assertNoCard(t)
+	fake.assertNoPatch957(t)
+}
+
+// Acceptance (replacement/pause coordination): after the conversation
+// moved on (DevRound replaced or cleared), an OLDER group whose retry
+// validity changed — a newest/still-active lookup would miss it — is
+// still patched: the durable all-groups diff re-renders every group and
+// the version gate catches the changed retry rendering.
+func TestNotifyScopeCardsInvalidatesOlderGroupRetryAfterRoundReplaced(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	gA := groupWithRound("sg-A", "rndA", RoundFailed)
+	rtA := scopeRuntimeNoTicks(gA)
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat957r", "om_root957", "ou_a"), h.cfg.Project, "chat957r")
+	c.Root = "om_root957"
+	// Group A's card was delivered while rndA was still the valid token.
+	c.StartGroups = []StartGroup{gA}
+	c.DevRound = "rndA"
+	verOld := cardVersion(h.scopeGroupCard("om_root957", gA, "rndA", rtA))
+	c.setScopeGroupCardFor("sg-A", scopeCardSlot{ID: "om_sgcard_old", Version: verOld})
+	// The conversation then converged to a newer round: rndA is no longer
+	// valid, and no group exists for the new token yet — the old group is
+	// neither the newest nor the DevRound-bound one.
+	c.DevRound = "rndB"
+	h.eng.mu.Unlock()
+
+	h.notifyScopeCardsAfterRound("chat957r", "om_root957", fsIdentity(fsChatGrp, "chat957r", "om_root957", "ou_a"))
+	patch := waitChan(t, fake.patches)
+	if patch.root != "om_sgcard_old" {
+		t.Fatalf("the older group's card must be patched in place: %+v", patch)
+	}
+	if strings.Contains(patch.cardRaw, `"start"`) || strings.Contains(patch.cardRaw, "继续开工") {
+		t.Fatalf("a superseded round's retry entry must be gone: %s", patch.cardRaw)
+	}
+	// The next unchanged round performs no write.
+	h.notifyScopeCardsAfterRound("chat957r", "om_root957", fsIdentity(fsChatGrp, "chat957r", "om_root957", "ou_a"))
+	fake.assertNoCard(t)
+	fake.assertNoPatch957(t)
+}
+
+// progressAttemptAge rewinds one issue's throttle clock so the next
+// identical tick runs past fsProgressThrottle without sleeping.
+func progressAttemptAge957(t *testing.T, h *feishuHub, convID, issue string) {
+	t.Helper()
+	h.eng.mu.Lock()
+	if c := h.eng.st.st.Convs[convID]; c != nil {
+		c.progressAttemptFor(issue).at = time.Now().Add(-fsProgressThrottle - time.Second)
+	}
+	h.eng.mu.Unlock()
+}
+
+// Acceptance (lifecycle fact vs delivery acknowledgment): when the
+// per-issue progress card's first POST fails, the authoritative Server tick
+// is still recorded as the durable fact and the start group card still
+// progresses on that same tick — no group line is ever held hostage by the
+// separate issue card's delivery. The per-issue card is never re-POSTed,
+// and the fact plus the reserved sentinel slot survive a process reopen.
+func TestScopeGroupCardProgressesWhenIssueCardFirstSendFails(t *testing.T) {
+	dir := t.TempDir()
+	fake := newCardFake()
+	base := fake.server(t).URL
+	desk := newMockDesk()
+	desk.projects = []string{"demo"}
+	h := newCardHubShared(t, fake, desk, dir, base)
+	id, gp := scope957Conv(t, h, fake, "chat957f1")
+
+	// The issue card's first POST fails outright (definite 500): the group
+	// card still transitions to the authoritative stage on this tick.
+	fake.setFail(true)
+	h.onProgress("demo", "101", protocol.ProgressSummary{Stage: "方案与开发验证"}, true)
+	patch := waitChan(t, fake.patches)
+	if patch.root != gp.msgID {
+		t.Fatalf("the group card must progress despite the issue card's failed first send: %+v", patch)
+	}
+	if !strings.Contains(patch.cardRaw, "#101 方案与开发验证") || strings.Contains(patch.cardRaw, "待领取") {
+		t.Fatalf("the group line must show the accepted tick, not the queue state: %s", patch.cardRaw)
+	}
+
+	// The per-issue card stays dead: no later trigger ever re-POSTs it.
+	fake.setFail(false)
+	h.onProgress("demo", "101", protocol.ProgressSummary{Stage: "方案与开发验证"}, true)
+	fake.assertNoCard(t)
+	fake.assertNoPatch957(t)
+
+	// The accepted fact and the reserved slot are durable business state.
+	h.eng.mu.Lock()
+	c := h.eng.st.st.Convs[id]
+	fact := c.ProgFacts["101"]
+	sentinel := c.progressCardIDFor("101")
+	h.eng.mu.Unlock()
+	if fact.Stage != "方案与开发验证" || sentinel != fsProgressSentinel {
+		t.Fatalf("the accepted fact and the reserved slot must be recorded: fact=%+v slot=%q", fact, sentinel)
+	}
+
+	// Reopen: the fact and slot survive, and a later tick with a new stage
+	// still progresses the group card while the issue card's send fails.
+	h2 := newCardHubShared(t, fake, desk, dir, base)
+	h2.eng.mu.Lock()
+	c2 := h2.eng.st.st.Convs[id]
+	fact2, slot2 := c2.ProgFacts["101"], c2.progressCardIDFor("101")
+	h2.eng.mu.Unlock()
+	if fact2.Stage != "方案与开发验证" || slot2 != fsProgressSentinel {
+		t.Fatalf("the reopened process must keep the fact and the sentinel slot: fact=%+v slot=%q", fact2, slot2)
+	}
+	fake.setFail(true)
+	h2.onProgress("demo", "101", protocol.ProgressSummary{Stage: "评审"}, false)
+	patch = waitChan(t, fake.patches)
+	if patch.root != gp.msgID || !strings.Contains(patch.cardRaw, "#101 评审") {
+		t.Fatalf("the reopened group card must progress on the new tick: %+v %s", patch, patch.cardRaw)
+	}
+	fake.setFail(false)
+	h2.eng.mu.Lock()
+	fact3 := h2.eng.st.st.Convs[id].ProgFacts["101"]
+	h2.eng.mu.Unlock()
+	if fact3.Stage != "评审" {
+		t.Fatalf("the reopened fact must hold the new accepted tick: %+v", fact3)
+	}
+	fake.assertNoCard(t)
+}
+
+// Acceptance (independent delivery outcomes): the issue card's PATCH
+// succeeds while the group card's own update fails. The accepted fact is
+// still recorded durably, an identical tick inside the throttle window
+// performs no write, and the same identical tick after the throttle spacing
+// recovers the group card in place on this existing trigger — version-gated,
+// never a second card, and never a rewrite of the already-settled issue card.
+func TestScopeGroupCardRecoversAfterOwnPatchFailureOnIdenticalTick(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	id, gp := scope957Conv(t, h, fake, "chat957f2")
+
+	// First confirmed tick: the issue card is POSTed and the group card
+	// patched to the same stage.
+	h.onProgress("demo", "101", protocol.ProgressSummary{Stage: "方案与开发验证"}, true)
+	waitChan(t, fake.cards) // the issue's own progress card
+	waitChan(t, fake.patches)
+
+	// Second tick: the issue card's patch succeeds, but the group card's
+	// own update fails outright.
+	fake.setPatchFailID(gp.msgID, true)
+	h.onProgress("demo", "101", protocol.ProgressSummary{Stage: "联调"}, false)
+	waitChan(t, fake.patches) // the issue card's patch (succeeded)
+	failed := waitChan(t, fake.patches)
+	if failed.root != gp.msgID {
+		t.Fatalf("the failed write must be the group card's own update: %+v", failed)
+	}
+
+	// The failed group write never blocks the accepted fact.
+	h.eng.mu.Lock()
+	fact := h.eng.st.st.Convs[id].ProgFacts["101"]
+	h.eng.mu.Unlock()
+	if fact.Stage != "联调" {
+		t.Fatalf("the accepted tick must be recorded despite the group patch failure: %+v", fact)
+	}
+
+	// An identical tick inside the throttle window performs no write at all.
+	h.onProgress("demo", "101", protocol.ProgressSummary{Stage: "联调"}, false)
+	fake.assertNoPatch957(t)
+
+	// The identical tick after the throttle spacing retries the group card
+	// on this existing trigger: the version gate sees the stale slot and
+	// patches it in place once the failure clears — the settled issue card
+	// is never rewritten, and no second card is ever posted.
+	fake.setPatchFailID(gp.msgID, false)
+	progressAttemptAge957(t, h, id, "101")
+	h.onProgress("demo", "101", protocol.ProgressSummary{Stage: "联调"}, false)
+	recovered := waitChan(t, fake.patches)
+	if recovered.root != gp.msgID {
+		t.Fatalf("the identical tick must recover the group card in place: %+v", recovered)
+	}
+	if !strings.Contains(recovered.cardRaw, "#101 联调") {
+		t.Fatalf("the recovered group card must show the accepted stage: %s", recovered.cardRaw)
+	}
+	fake.assertNoCard(t)
+	fake.assertNoPatch957(t)
 }

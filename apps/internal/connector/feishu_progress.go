@@ -146,12 +146,12 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	}
 	h.eng.mu.Lock()
 	c := h.topicTargetLocked(project, issue)
-	if c == nil || (c.progressCardIDFor(issue) == "" && !started) || c.progressCardIDFor(issue) == fsProgressSentinel {
-		// No reachable original topic, nothing may create the card yet, or
-		// a first send already happened (badly or well): never POST again.
-		// The card slot is per issue, so a second started issue in the same
-		// topic gets its own card instead of being blocked by (or patching
-		// over) the first issue's card.
+	if c == nil || (c.progressCardIDFor(issue) == "" && !started) {
+		// No reachable original topic, or nothing may create the card yet:
+		// never POST before the issue's own started tick. The card slot is
+		// per issue, so a second started issue in the same topic gets its
+		// own card instead of being blocked by (or patching over) the first
+		// issue's card.
 		h.eng.mu.Unlock()
 		return
 	}
@@ -170,6 +170,13 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	now := h.eng.st.now()
 	keyShown := s.Stage == shown.Stage && s.NeedsAction == shown.NeedsAction &&
 		s.Terminal == shown.Terminal && protocol.EqualProposal(s.Proposal, shown.Proposal)
+	// A reserved sentinel slot means the per-issue card's first send already
+	// happened badly: that card is never written again. The tick itself is
+	// still an accepted Server lifecycle fact (#957) — delivery of the
+	// per-issue card is an independent acknowledgment — so the sentinel path
+	// below records the durable fact and reconciles the group card instead
+	// of dropping the tick here.
+	sentinel := cardID == fsProgressSentinel
 	// An unconfirmed patch outcome (fsOutcomeUnknown) leaves the card's real
 	// content unknown: Feishu may have applied the attempted summary while
 	// progShown still names the older one, so neither progShown nor the
@@ -186,12 +193,25 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		h.eng.mu.Unlock()
 		return
 	}
-	if !uncertain && (s.Equal(shown) || (now.Sub(at) < fsProgressThrottle && (s.Equal(last) || keyShown))) {
-		// The card already shows this content, this exact content was just
-		// attempted, or it is a same-stage pulse inside the throttle window:
-		// nothing to render. A definitely failed patch never updates
-		// progShown, so the next tick still sees the difference and recovers
-		// the card in place after the throttle spacing.
+	if !uncertain && s.Equal(shown) {
+		// The per-issue card already shows this content: no issue-card write.
+		// The group card is an independent delivery with its own outcome: at
+		// the throttle spacing an identical authoritative tick still
+		// reconciles it, so a failed group patch recovers on this existing
+		// trigger — version-gated inside sendScopeGroupCard, an unchanged
+		// group performs no write at all.
+		h.eng.mu.Unlock()
+		if now.Sub(at) >= fsProgressThrottle {
+			h.refreshScopeGroupsForIssue(cid, issue)
+		}
+		return
+	}
+	if !uncertain && now.Sub(at) < fsProgressThrottle && (s.Equal(last) || keyShown) {
+		// This exact content was just attempted, or it is a same-stage pulse
+		// inside the throttle window: nothing to render. A definitely failed
+		// patch never updates progShown, so the next tick still sees the
+		// difference and recovers the card in place after the throttle
+		// spacing.
 		h.eng.mu.Unlock()
 		return
 	}
@@ -208,6 +228,21 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		}
 	}
 	h.eng.mu.Unlock()
+
+	// A reserved sentinel slot: the per-issue card's first send already
+	// failed and that card is never written again. The tick itself stays an
+	// accepted Server lifecycle fact (#957) — the per-issue card's delivery
+	// is an independent acknowledgment — so record the durable fact and
+	// reconcile the group card on this same authoritative tick. The throttle
+	// spacing still applies: acceptProgressFact moves pt.at and pt.last, so
+	// identical sentinel ticks inside the window were already swallowed
+	// above, and an identical tick after the spacing retries the group
+	// reconciliation on an existing trigger, never a new writer.
+	if sentinel {
+		h.acceptProgressFact(cid, issue, s, now)
+		h.refreshScopeGroupsForIssue(cid, issue)
+		return
+	}
 
 	// The clicked「开始开发」callback patches this same card after the claim
 	// (see createGuarded / claimStartProgressLocked and settleProgressHold).
@@ -295,6 +330,12 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 			f.Reason = errMessage(err, h.secrets)
 			h.finishAttempt(att, f)
 			h.logf("intake: feishu 进展卡片首发未确认: %s", errMessage(err, h.secrets))
+			// The failed first send never blocks the accepted Server fact:
+			// the group card derives its display from the tick itself, not
+			// from the per-issue card's delivery, so the fact is recorded and
+			// the group reconciles on this same authoritative tick.
+			h.acceptProgressFact(cid, issue, s, now)
+			h.refreshScopeGroupsForIssue(cid, issue)
 			return
 		}
 		h.finishAttempt(att, f)
@@ -304,6 +345,7 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 			pt := c.progressAttemptFor(issue)
 			pt.last, pt.shown, pt.at = copyProgress(s), copyProgress(s), now
 			pt.uncertain = false
+			c.setProgFact(issue, s)
 		}
 		saveErr := h.eng.st.save()
 		h.eng.mu.Unlock()
@@ -316,6 +358,9 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		// The shared fsRef ledger entry records outside eng.mu: recordFSRef
 		// takes the lock itself (the hub's standing lock convention).
 		h.recordCardFSRef(cid, project, issue, id, "progress", true)
+		// The first confirmed tick transitions the start group card's item
+		// line from 待领取 to this stage (#957), version-gated and in place.
+		h.refreshScopeGroupsForIssue(cid, issue)
 		return
 	}
 	card := h.progressCard(issue, s, root)
@@ -343,6 +388,12 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 		// card in place. State is per issue, so two issues' ticks in one
 		// topic stay independent.
 		h.markProgressAttempt(cid, issue, s, now, fsOutcomeUnknown(err))
+		// The per-issue card keeps its own recovery path (shown stays the
+		// last rendered summary), but the tick is still an accepted fact
+		// for the group card: record it and reconcile the group on this
+		// same authoritative tick.
+		h.acceptProgressFact(cid, issue, s, now)
+		h.refreshScopeGroupsForIssue(cid, issue)
 		return
 	}
 	h.finishAttempt(att, f)
@@ -353,6 +404,11 @@ func (h *feishuHub) onProgress(project, issue string, s protocol.ProgressSummary
 	// so quoting never keeps the stale pre-issue locator. A failed or
 	// unknown PATCH above records nothing.
 	h.bindStartCardFSRef(cid, project, issue, cardID, true)
+	// The confirmed stage transition patches the start group card's item
+	// line in place (#957): 待领取 → stage → 待拍板/已完成, version-gated,
+	// never a second card, and the per-issue card above stays the only
+	// writer of its own display.
+	h.refreshScopeGroupsForIssue(cid, issue)
 }
 
 // markProgress records one successfully rendered summary on the issue's
@@ -366,6 +422,38 @@ func (h *feishuHub) markProgress(convID, issue string, s protocol.ProgressSummar
 		pt := c.progressAttemptFor(issue)
 		pt.last, pt.shown, pt.at = copyProgress(s), copyProgress(s), at
 		pt.uncertain = false
+		// The durable per-issue projection (#957) the start group card
+		// derives its runtime display from — one fact, one writer.
+		c.setProgFact(issue, s)
+		// The durable per-issue projection the group card derives from must
+		// survive a reopen (#957): one bounded save alongside the acknowledged
+		// render.
+		if err := h.eng.st.save(); err != nil {
+			h.logf("intake: feishu 进展事实未持久化: %s", errMessage(err, h.secrets))
+		}
+	}
+}
+
+// acceptProgressFact records one authoritative Server tick as an accepted
+// lifecycle fact (#957), independent of the per-issue card's delivery
+// acknowledgment: the group card's runtime labels derive from this fact
+// alone, so it is recorded and persisted even when the per-issue card's
+// POST or PATCH failed or stayed unconfirmed, and even when that card's
+// slot is already the reserved sentinel. pt.last and pt.at move with the
+// attempt so the existing throttle spacing also bounds identical sentinel
+// ticks; shown and uncertain stay untouched — the per-issue card's own
+// recovery logic is exactly as before. Called outside every lock, after the
+// tick's own bounded network step returned.
+func (h *feishuHub) acceptProgressFact(convID, issue string, s protocol.ProgressSummary, at time.Time) {
+	h.eng.mu.Lock()
+	defer h.eng.mu.Unlock()
+	if c := h.eng.st.st.Convs[convID]; c != nil {
+		c.setProgFact(issue, s)
+		pt := c.progressAttemptFor(issue)
+		pt.last, pt.at = copyProgress(s), at
+		if err := h.eng.st.save(); err != nil {
+			h.logf("intake: feishu 进展事实未持久化: %s", errMessage(err, h.secrets))
+		}
 	}
 }
 
