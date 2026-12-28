@@ -338,6 +338,7 @@ describe('#1006 待我处理 entry and recovery', () => {
     expect(alert).toHaveTextContent('服务暂时不可用')
     expect(alert).toHaveTextContent('结果未确认')
     expect(alert).not.toHaveTextContent('secret runner diagnostics')
+    expect(screen.getByRole('button', { name: '恢复工单' })).toBeDisabled()
     await waitFor(() => expect(todoBadge()).toBe('1'))
     await user.click(sidebar().getByRole('button', { name: /^待我处理/ }))
     expect(await screen.findByTestId('todo-row-demo-42')).toBeVisible()
@@ -346,8 +347,7 @@ describe('#1006 待我处理 entry and recovery', () => {
     await user.click(screen.getByTestId('todo-row-demo-42'))
     await user.click(await screen.findByRole('button', { name: '已核对，允许新操作' }))
     resumeFails = false
-    await user.click(await screen.findByRole('button', { name: '更多操作' }))
-    await user.click(screen.getByRole('menuitem', { name: '恢复' }))
+    await user.click(await screen.findByRole('button', { name: '恢复工单' }))
     await waitFor(() => expect(actions).toHaveLength(2))
     // Success refreshes the ticket; the execution-failure todo disappears
     // and the sidebar count follows.
@@ -897,4 +897,18 @@ describe('#1006 remaining acceptance gaps', () => {
     await waitFor(() => expect(bodies).toHaveLength(1))
     expect(bodies[0]).toMatchObject({ project: 'demo', issue: '60', accept: true, digest: 'p-claim' })
   })
+})
+
+it('uses verified questions and recovery facts even when their text is identical', () => {
+  for (const detail of ['需要答复，继续执行吗？', '网络超时', 'A 或 B']) {
+    const failed = makeItem({ status: 'needs_input', detail, result: { kind: 'failed', detail } })
+    const asked = makeItem({ status: 'needs_input', detail, result: { kind: 'needs_input', detail, question: detail, wait_id: 'q' } })
+    const checking = makeItem({ status: 'blocked', detail, wait_kind: 'publish' })
+    expect(todoKinds(failed)).toEqual(['failed'])
+    expect(replyWaitId(failed)).toBe('')
+    expect(todoKinds(asked)).toEqual(['ask'])
+    expect(replyWaitId(asked)).toBe('q')
+    expect(todoKinds(checking)).toEqual([])
+    expect(replyWaitId(checking)).toBe('')
+  }
 })

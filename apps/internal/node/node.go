@@ -521,6 +521,13 @@ func execute(ctx context.Context, c Config, token string, j p.Job, run RunTeam, 
 	if err != nil {
 		result.Status = "failed"
 		result.Summary = executionFailureSummary(err, c.Runtime, c.Server, j.Claim, token)
+		// Carry a typed project read outage across the Runner boundary.
+		// Never infer retryability from a model or test transcript.
+		var failure *serverFailure
+		if errors.As(err, &failure) && failure.Transient() {
+			result = p.Result{Status: "wait", Summary: result.Summary, Wait: &p.WaitFailure{Stage: p.WaitStageProjectStateRead, Reason: result.Summary}}
+			err = nil
+		}
 	}
 	if e = client.archiveResult(work, session, result); e != nil {
 		return e

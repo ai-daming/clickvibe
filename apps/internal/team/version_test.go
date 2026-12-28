@@ -275,7 +275,7 @@ func TestNoChangesSuspendedByChange(t *testing.T) {
 		`{"name":"cv_no_changes","arguments":{"summary":"nothing to do against the current body"}}`,
 	})
 	r, err := Run(t.Context(), j, p.Models{Lead: lead, TimeoutSeconds: 30}, dir, sink)
-	if err != nil || r.Status != "no_changes" || r.Summary != "nothing to do against the current body" {
+	if err != nil || r.Status != "no_changes" || r.Summary != "nothing to do against the current body" || r.IssueTitle != edited.Title || r.IssueBody != edited.Body {
 		t.Fatalf("Run: %v %+v", err, r)
 	}
 	in3, err := os.ReadFile(lead[0] + ".lines.in-3.md")

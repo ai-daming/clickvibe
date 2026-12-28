@@ -105,7 +105,8 @@ func (t *team) approvalBasis(ctx context.Context, cand string, concl EvidenceIde
 		feedback = t.job.FeedbackHuman
 	}
 	claim := t.job.Claim
-	checks := protocol.CheckSet(t.job.Project.Checks)
+	checks := t.job.Project.CheckFingerprint()
+	checkTestScopes := append([]string(nil), t.checkTestScopes...)
 	launches := append([]LaunchIdent(nil), t.reviewLaunches...)
 	issueID := t.job.Issue.ID
 	t.mu.Unlock()
@@ -165,6 +166,8 @@ func (t *team) approvalBasis(ctx context.Context, cand string, concl EvidenceIde
 		Checks:         checks,
 		WorkerEvidence: evidence,
 		Pending:        pending,
+
+		CheckTestScopes: checkTestScopes,
 	}
 	if spec != "" {
 		basis.Spec = spec
@@ -189,7 +192,7 @@ func (t *team) recoveryBasisMismatch(rec protocol.Review) string {
 	t.mu.Lock()
 	spec := t.spec
 	digest := t.job.Digest
-	checks := protocol.CheckSet(t.job.Project.Checks)
+	checks := t.job.Project.CheckFingerprint()
 	t.mu.Unlock()
 	b := rec.Basis
 	if b.Checks != checks {

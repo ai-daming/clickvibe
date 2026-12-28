@@ -61,6 +61,7 @@ func fakeBin(t *testing.T, rules ...fakeRule) {
 	}
 	var b strings.Builder
 	keys := map[string]int{}
+	rules = append(rules, fakeRule{"ls-tree --name-only * -- .github/required-checks", "0", "", ""})
 	for _, r := range rules {
 		pat := r[0]
 		if strings.HasPrefix(pat, "@") {

@@ -28,6 +28,8 @@ import (
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
+const interruptedChecks p.WaitStage = "ci_interrupted"
+
 const (
 	maxWaitCount          = 6
 	maxCIWaitCount        = 30
@@ -48,7 +50,7 @@ const (
 // what a query about "why is this waiting" needs.
 type extWait struct {
 	Kind          string      `json:"kind"`            // checks, merge, publish, review, remote, claim, queue, model
-	Stage         p.WaitStage `json:"stage,omitempty"` // Runner failure stage, independent of the Server's schedule kind
+	Stage         p.WaitStage `json:"stage,omitempty"` // Failure stage, independent of the retry schedule
 	Reason        string      `json:"reason,omitempty"`
 	Count         int         `json:"count"`
 	First         time.Time   `json:"first"`
@@ -157,9 +159,16 @@ func renderWaitLine(w *extWait, showNext bool) string {
 	}
 	if !w.isCI() {
 		head := fmt.Sprintf("外部服务暂时不可用，正在自动退避重试，暂无需人工介入（第 %d 次）：", w.Count)
+		if w.Stage == interruptedChecks {
+			head = fmt.Sprintf("托管 CI 未完成，系统会自动查询新的检查结果（第 %d 次）：", w.Count)
+		}
 		line := composeWaitLine(w, head, waitCause(w), "")
 		if next != "" {
-			line += "\n将于 " + next + " 自动重试。"
+			if w.Stage == interruptedChecks {
+				line += "\n将于 " + next + " 再次查询，无需点击恢复。"
+			} else {
+				line += "\n将于 " + next + " 自动重试。"
+			}
 		}
 		return line
 	}
@@ -181,7 +190,7 @@ func waitStageLabel(stage p.WaitStage) string {
 		return "模型调用阶段"
 	case p.WaitStageProjectStateRead:
 		return "项目状态读取阶段"
-	case "":
+	case "", interruptedChecks:
 		return ""
 	default:
 		return "执行中断阶段"

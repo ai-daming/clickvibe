@@ -545,14 +545,21 @@ func mergeRules(state, mergeState, mergeable string, draft bool, rollup string) 
 }
 
 func mergeRulesFull(state, mergeState, mergeable string, draft bool, rollup, baseOid string, cross bool) []fakeRule {
-	return []fakeRule{
+	rules := []fakeRule{
 		{"ls-remote origin refs/heads/main*", "0", "bbb000\\trefs/heads/main\\n", ""},
 		{"ls-remote origin refs/heads/fix-1*", "0", "aaa111\\trefs/heads/fix-1\\n", ""},
 		{"pr view 12 --repo acme/demo --json number,headRefName,baseRefName,headRefOid,state,mergeStateStatus,mergeable,isDraft,statusCheckRollup,baseRefOid,isCrossRepository*", "0",
 			fmt.Sprintf(`{"number":12,"headRefName":"fix-1","baseRefName":"main","headRefOid":"aaa111","state":"%s","mergeStateStatus":"%s","mergeable":"%s","isDraft":%t,"statusCheckRollup":%s,"baseRefOid":"%s","isCrossRepository":%t}`, state, mergeState, mergeable, draft, rollup, baseOid, cross) + "\\n", ""},
 		{"pr merge 12 --repo acme/demo --merge --match-head-commit aaa111*", "0", "", ""},
 		{"pr view 12 --repo acme/demo --json state*", "0", `{"state":"MERGED"}` + "\\n", ""},
+		{"api repos/acme/demo/branches/main", "0", `{"protected":false}`, ""},
+		{"api repos/acme/demo/rules/branches/main?per_page=100&page=1", "0", `[]`, ""},
 	}
+	if mergeState == "BLOCKED" {
+		nodes := strings.ReplaceAll(strings.Trim(rollup, "[]"), "}", `,"isRequired":false}`)
+		rules = append(rules, civGraphQLRule(nodes)...)
+	}
+	return rules
 }
 
 func okRollup() string {
