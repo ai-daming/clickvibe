@@ -204,6 +204,7 @@ type Server struct {
 
 	progressSinks   []func(string, string, p.ProgressSummary, bool)
 	pendingProgress map[[2]string]*progressWake
+	decisionSinks   []func(project, issue string) // committed-decision wakes (#958)
 
 	// #644 segment tiering: destination, explicit release enablement and
 	// the last operation record. tierMu guards the catalog, destination

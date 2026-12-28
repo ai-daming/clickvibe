@@ -42,8 +42,12 @@ import (
 // confirmed desk.Item read (never from a progress tick, which Web
 // conversations never produce and which depends on channel send success).
 type deliverySettle struct {
-	Settled bool                         `json:"settled"`
-	At      time.Time                    `json:"at,omitempty"`
+	Settled bool      `json:"settled"`
+	At      time.Time `json:"at,omitempty"`
+	// Version binds the settle to the exact summary version
+	// (DeliverySummary.Version) it settled — the stable evidence anchor a
+	// later audit, follow-up or channel consumer verifies against.
+	Version string                       `json:"version,omitempty"`
 	Facts   map[string]deliveryIssueFact `json:"facts,omitempty"`
 }
 
@@ -58,6 +62,16 @@ type deliveryIssueFact struct {
 	Merged    bool      `json:"merged,omitempty"`
 	NoChanges bool      `json:"no_changes,omitempty"`
 	At        time.Time `json:"at,omitempty"`
+	// Head, PRBase and PRURL repeat the candidate anchor of the confirmed
+	// read (merged PR head/base/URL when the item delivered changes).
+	Head   string `json:"head,omitempty"`
+	PRBase string `json:"pr_base,omitempty"`
+	PRURL  string `json:"pr_url,omitempty"`
+	// Evidence is the checkable evidence payload the settlement read and
+	// persisted in the same transaction as the settle fact (#958): exact
+	// issue binding, candidate anchors, evidence-owned Tests/Models/Gaps.
+	// nil means no confirmed evidence — an explicit gap, never a guess.
+	Evidence *protocol.DeliveryItemEvidence `json:"evidence,omitempty"`
 }
 
 // fsDeliverySendKey derives the per-group stable send key for the one
@@ -129,7 +143,11 @@ func deliveryDigestLocked(c *conversation, g StartGroup) protocol.DeliverySummar
 		Round:    g.Round,
 		Revision: g.Revision,
 		At:       g.UpdatedAt,
-		Settled:  deliveryGroupSettledLocked(c, g),
+		// Settled is the durable settle flag — the authority the settlement
+		// persists transactionally with the facts. The predicate alone would
+		// lie after a rolled-back save: only the persisted flag reports the
+		// group as settled.
+		Settled: c.DeliverySettles[g.ID].Settled,
 	}
 	for _, it := range g.Items {
 		f := protocol.DeliveryItemFact{
@@ -141,8 +159,11 @@ func deliveryDigestLocked(c *conversation, g StartGroup) protocol.DeliverySummar
 			Withdrawn: it.Withdrawn,
 		}
 		if !it.Withdrawn && it.IssueID != "" {
-			if p, ok := rec.Facts[it.IssueID]; ok {
-				f.Stage, f.Terminal = p.Status, deliveryFactTerminal(p)
+			if pf, ok := rec.Facts[it.IssueID]; ok {
+				f.Stage, f.Terminal = pf.Status, deliveryFactTerminal(pf)
+				// The three final facts are the authoritative judgement basis:
+				// readers never infer "已完成" from Terminal alone.
+				f.Status, f.Merged, f.NoChanges = pf.Status, pf.Merged, pf.NoChanges
 			}
 		}
 		s.Items = append(s.Items, f)
@@ -177,6 +198,40 @@ func (e *Engine) DeliveryDigest(convID, groupID string) (protocol.DeliverySummar
 		}
 	}
 	return protocol.DeliverySummary{}, false
+}
+
+// DeliveryEvidence is the structured read entry for a settled group's
+// durably persisted evidence (#958): the bound summary version plus one
+// payload per non-withdrawn item that holds confirmed evidence. It is a
+// pure projection of the settlement snapshot — no channel message, no
+// model call, no inference; an item without persisted evidence is simply
+// absent. A follow-up question, the Intake narration or an audit reads
+// this; the authorized-conversation boundary of the reading channel
+// governs disclosure (#999).
+func (e *Engine) DeliveryEvidence(convID, groupID string) (string, []protocol.DeliveryItemEvidence, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	c := e.st.st.Convs[convID]
+	if c == nil {
+		return "", nil, false
+	}
+	for _, g := range c.StartGroups {
+		if g.ID != groupID {
+			continue
+		}
+		rec := c.DeliverySettles[g.ID]
+		var out []protocol.DeliveryItemEvidence
+		for _, it := range g.Items {
+			if it.Withdrawn || it.IssueID == "" {
+				continue
+			}
+			if ev := rec.Facts[it.IssueID].Evidence; ev != nil {
+				out = append(out, *ev)
+			}
+		}
+		return rec.Version, out, true
+	}
+	return "", nil, false
 }
 
 // deliveryNotifier is the channel consumption boundary for the one

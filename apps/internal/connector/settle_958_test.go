@@ -10,6 +10,7 @@ package connector
 
 import (
 	"context"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -160,12 +161,16 @@ func TestSettle958RealStartAssociationAndTrigger(t *testing.T) {
 	}
 }
 
-// settleForIssueSync is the synchronous form of the desk-event trigger
-// used by tests (the production hook only schedules the goroutine).
+// settleForIssueSync is the synchronous form of the shared wake used by
+// tests (the production hooks only schedule their own goroutine). It
+// proves the real callback path: exact (project, issue) matching, then
+// the same SettleDeliveries pass the hooks run.
 func (e *Engine) settleForIssueSync(convID, issue string) []string {
 	e.mu.Lock()
+	var project string
 	var hit bool
 	if c := e.st.st.Convs[convID]; c != nil {
+		project = c.Project
 		for _, g := range c.StartGroups {
 			if g.Phase != RoundDone {
 				continue
@@ -188,7 +193,35 @@ func (e *Engine) settleForIssueSync(convID, issue string) []string {
 	if !hit {
 		return nil
 	}
-	return e.SettleDeliveries(context.Background(), convID)
+	// The exact (project, issue) match the shared wake performs, then the
+	// same pass.
+	return e.settleForIssue(project, issue)
+}
+
+// settleFactsOf reads one group's durable settle record (test helper).
+func settleFactsOf(t *testing.T, e *Engine, convID, groupID string) deliverySettle {
+	t.Helper()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	c := e.st.st.Convs[convID]
+	if c == nil {
+		t.Fatal("conversation missing")
+	}
+	return c.DeliverySettles[groupID]
+}
+
+// waitFor polls until cond holds or the bounded window expires — the
+// assertion window for settle passes that run on their own goroutine.
+func waitFor(t *testing.T, cond func() bool, what string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("condition not met in time: %s", what)
 }
 
 // TestSettle958TwoInterleavedStartsSettleIndependently: two multi-item
@@ -396,5 +429,276 @@ func TestMarkWithdrawn958Scopes(t *testing.T) {
 	}
 	if live.Items[2].Withdrawn {
 		t.Fatal("item the new revision still contains must not be withdrawn")
+	}
+}
+
+// stubEvidence is a conditional DeliveryEvidenceReader for tests: it
+// answers only the issues it holds confirmed evidence for.
+type stubEvidence struct {
+	evs map[string]protocol.DeliveryItemEvidence
+}
+
+func (s *stubEvidence) DeliveryItemEvidence(_ context.Context, _, issue string) (protocol.DeliveryItemEvidence, bool) {
+	ev, ok := s.evs[issue]
+	return ev, ok
+}
+
+// wrongIssueEvidence answers with a payload bound to a different issue —
+// the settlement must refuse to persist a mismatched payload.
+type wrongIssueEvidence struct{}
+
+func (wrongIssueEvidence) DeliveryItemEvidence(_ context.Context, _, _ string) (protocol.DeliveryItemEvidence, bool) {
+	return protocol.DeliveryItemEvidence{IssueID: "other-9", Tests: "t1"}, true
+}
+
+// wakeDesk is a scopeHost that reports the committed-decision-event
+// capability, so newEngine wires the shared wake onto it exactly as onto
+// the in-process Server.
+type wakeDesk struct {
+	*scopeHost
+	sink func(project, issue string)
+}
+
+func (d *wakeDesk) OnDecisionEvent(fn func(project, issue string)) { d.sink = fn }
+
+// TestSettle958SaveFailureRollsBack: a settlement whose durable save
+// fails marks nothing settled, dispatches nothing, and keeps the
+// confirmed 工单 facts; the next trigger after the store recovers settles
+// and dispatches exactly once.
+func TestSettle958SaveFailureRollsBack(t *testing.T) {
+	dir := t.TempDir()
+	h := newScopeHost()
+	e := stubEngineDesk(t, h, readyStub(false, ""), dir)
+	deskSetItem(h, "demo-1", "closed", true)
+	g := StartGroup{ID: "sg-F", Round: "rnd-f", Revision: 1, Phase: RoundDone, UpdatedAt: time.Unix(1700000010, 0).UTC(),
+		Items: []ScopeItemOutcome{{LocalID: "f1", Key: "f1", State: p.DeskItemReleased, IssueID: "demo-1"}}}
+	c := settleConv(t, e, []StartGroup{g})
+	rec := &recordingNotifier{}
+	e.AddDeliveryNotifier(rec)
+
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	if got := e.SettleDeliveries(context.Background(), c.ID); len(got) != 0 {
+		t.Fatalf("settled despite failed save: %v", got)
+	}
+	if rec.count() != 0 {
+		t.Fatal("failed save must not dispatch")
+	}
+	if s, ok := e.DeliveryDigest(c.ID, "sg-F"); !ok || s.Settled {
+		t.Fatalf("digest after failed save must stay unsettled: %+v ok=%v", s, ok)
+	}
+	if facts := settleFactsOf(t, e, c.ID, "sg-F"); facts.Settled || facts.Facts["demo-1"].Status != "closed" {
+		t.Fatalf("confirmed partial fact lost on failed save: %+v", facts)
+	}
+
+	// Store recovers: the same pass re-derives the settle, persists it and
+	// dispatches the one summary.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatalf("chmod back: %v", err)
+	}
+	if got := e.SettleDeliveries(context.Background(), c.ID); len(got) != 1 || got[0] != "sg-F" {
+		t.Fatalf("recovered settle = %v, want [sg-F]", got)
+	}
+	if rec.count() != 1 {
+		t.Fatalf("dispatches after recovery = %d, want 1", rec.count())
+	}
+}
+
+// TestSettle958FactsScopedPerGroupAndReconfirm: one pass reading several
+// groups of one conversation writes each issue's fact only into the group
+// that holds it; a previously terminal fact is re-confirmed against the
+// desk at settle time, so a reopen keeps the group unsettled and the
+// confirmed truth (running) replaces the stale fact.
+func TestSettle958FactsScopedPerGroupAndReconfirm(t *testing.T) {
+	h := newScopeHost()
+	ctx := context.Background()
+	e := stubEngineDesk(t, h, readyStub(false, ""), "")
+	deskSetItem(h, "demo-1", "closed", false) // group A: terminal
+	deskSetItem(h, "demo-2", "running", false)
+	deskSetItem(h, "demo-3", "running", false) // group B, stale closed fact below
+	gA := StartGroup{ID: "sg-A", Round: "rnd-a", Revision: 1, Phase: RoundDone, UpdatedAt: time.Unix(1700000011, 0).UTC(),
+		Items: []ScopeItemOutcome{{LocalID: "a1", Key: "a1", State: p.DeskItemReleased, IssueID: "demo-1"}}}
+	gB := StartGroup{ID: "sg-B", Round: "rnd-b", Revision: 2, Phase: RoundDone, UpdatedAt: time.Unix(1700000012, 0).UTC(),
+		Items: []ScopeItemOutcome{{LocalID: "b1", Key: "b1", State: p.DeskItemReleased, IssueID: "demo-3"}}}
+	c := settleConv(t, e, []StartGroup{gA, gB})
+	e.mu.Lock()
+	if c.DeliverySettles == nil {
+		c.DeliverySettles = map[string]deliverySettle{}
+	}
+	c.DeliverySettles["sg-B"] = deliverySettle{Facts: map[string]deliveryIssueFact{
+		"demo-3": {Status: "closed", At: time.Unix(1700000000, 0).UTC()},
+	}}
+	e.mu.Unlock()
+	_ = e.saveLocked()
+
+	if got := e.SettleDeliveries(ctx, c.ID); len(got) != 1 || got[0] != "sg-A" {
+		t.Fatalf("settled = %v, want only sg-A", got)
+	}
+	factsA := settleFactsOf(t, e, c.ID, "sg-A")
+	if len(factsA.Facts) != 1 || factsA.Facts["demo-1"].Status == "" {
+		t.Fatalf("group A absorbed foreign facts: %+v", factsA.Facts)
+	}
+	if _, foreign := factsA.Facts["demo-2"]; foreign {
+		t.Fatal("group A must never borrow another group's issue fact")
+	}
+	// sg-B's stale terminal fact was re-confirmed: the desk says running,
+	// so the group stays unsettled and the confirmed truth overwrites.
+	factsB := settleFactsOf(t, e, c.ID, "sg-B")
+	if factsB.Settled || factsB.Facts["demo-3"].Status != "running" {
+		t.Fatalf("stale terminal fact not re-confirmed: %+v", factsB)
+	}
+	if s, ok := e.DeliveryDigest(c.ID, "sg-B"); !ok || s.Settled || s.Items[0].Stage != "running" {
+		t.Fatalf("reopened digest: %+v ok=%v", s, ok)
+	}
+
+	// The real end arrives: the next pass settles on the fresh reads.
+	deskSetItem(h, "demo-3", "cancelled", false)
+	if got := e.SettleDeliveries(ctx, c.ID); len(got) != 1 || got[0] != "sg-B" {
+		t.Fatalf("post-reopen settle = %v, want [sg-B]", got)
+	}
+}
+
+// TestSettle958DecisionEventWake: the real shared wake — a committed
+// decision event on exactly (project, issue) — settles and dispatches
+// with no manual pass; an unrelated issue or project wakes nothing.
+func TestSettle958DecisionEventWake(t *testing.T) {
+	w := &wakeDesk{scopeHost: newScopeHost()}
+	e := stubEngineDesk(t, w, readyStub(false, ""), "")
+	if w.sink == nil {
+		t.Fatal("decision-event capability not wired by newEngine")
+	}
+	deskSetItem(w.scopeHost, "demo-1", "closed", false)
+	deskSetItem(w.scopeHost, "demo-2", "closed", true)
+	g := StartGroup{ID: "sg-W", Round: "rnd-w", Revision: 1, Phase: RoundDone, UpdatedAt: time.Unix(1700000013, 0).UTC(),
+		Items: []ScopeItemOutcome{
+			{LocalID: "w1", Key: "w1", State: p.DeskItemReleased, IssueID: "demo-1"},
+			{LocalID: "w2", Key: "w2", State: p.DeskItemReleased, IssueID: "demo-2"},
+		}}
+	c := settleConv(t, e, []StartGroup{g})
+	rec := &recordingNotifier{}
+	e.AddDeliveryNotifier(rec)
+
+	// Exact-match guards: a foreign project and an unrelated issue of the
+	// same project wake no pass and no dispatch.
+	w.sink("other-project", "demo-1")
+	w.sink("demo", "demo-999")
+	if rec.count() != 0 {
+		t.Fatalf("foreign wake dispatched: %d", rec.count())
+	}
+	// The real event wakes the settle — no settleForIssueSync anywhere.
+	w.sink("demo", "demo-1")
+	waitFor(t, func() bool { return rec.count() == 1 }, "decision-event settle dispatch")
+	s, ok := e.DeliveryDigest(c.ID, "sg-W")
+	if !ok || !s.Settled {
+		t.Fatalf("digest after wake: %+v ok=%v", s, ok)
+	}
+}
+
+// TestSettle958GroupDoneTriggersSettle: the durable RoundDone transition
+// of a real start — reached through the explicit「开始开发」entry — is
+// itself the settle trigger, so issues already closed before the group
+// finished settle in the same pass, not at the next restart or desk event.
+func TestSettle958GroupDoneTriggersSettle(t *testing.T) {
+	h := newScopeHost()
+	ctx := context.Background()
+	e := stubEngineDesk(t, h, readyStub(false, ""), "")
+	deskSetItem(h, "i-alpha", "closed", false)
+	deskSetItem(h, "i-beta", "closed", true)
+	c, token := scopeConv(t, e, h)
+	rec := &recordingNotifier{}
+	e.AddDeliveryNotifier(rec)
+	if _, err := e.StartDevelopment(ctx, c.User, c.ID, token, ""); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	g := groupState(t, e, c.ID)
+	if g.Phase != RoundDone {
+		t.Fatalf("group phase: %+v", g)
+	}
+	waitFor(t, func() bool { return rec.count() == 1 }, "group-done settle dispatch")
+	s, ok := e.DeliveryDigest(c.ID, g.ID)
+	if !ok || !s.Settled {
+		t.Fatalf("digest after group-done settle: %+v ok=%v", s, ok)
+	}
+}
+
+// TestSettle958EvidencePersisted: the settlement reads the conditional
+// evidence (outside the lock, timeout-bounded, exactly bound), persists
+// the full payload with the group version + issue + candidate anchors in
+// the same transaction as the settle fact, dispatches only after that
+// save, and the payload survives a restart without consulting the reader
+// again. A mismatched payload is never persisted — it stays an explicit
+// gap; a missing reader leaves the gap too.
+func TestSettle958EvidencePersisted(t *testing.T) {
+	dir := t.TempDir()
+	newEng := func() (*scopeHost, *Engine) {
+		h := newScopeHost()
+		e := stubEngineDesk(t, h, readyStub(false, ""), dir)
+		return h, e
+	}
+	h, e := newEng()
+	ctx := context.Background()
+	e.SetDeliveryEvidenceSource(&stubEvidence{evs: map[string]protocol.DeliveryItemEvidence{
+		"demo-1": {IssueID: "demo-1", Tests: "go test ./...", Models: "m1", Unknowns: []string{"flaky 网络用例"}, HowTo: "如何验证：跑包内测试"},
+	}})
+	deskSetItem(h, "demo-1", "closed", true)
+	deskSetItem(h, "demo-2", "closed", false)
+	g := StartGroup{ID: "sg-E", Round: "rnd-e", Revision: 1, Phase: RoundDone, UpdatedAt: time.Unix(1700000014, 0).UTC(),
+		Items: []ScopeItemOutcome{
+			{LocalID: "e1", Key: "e1", State: p.DeskItemReleased, IssueID: "demo-1"},
+			{LocalID: "e2", Key: "e2", State: p.DeskItemReleased, IssueID: "demo-2"},
+		}}
+	c := settleConv(t, e, []StartGroup{g})
+	if got := e.SettleDeliveries(ctx, c.ID); len(got) != 1 {
+		t.Fatalf("settle: %v", got)
+	}
+	s, ok := e.DeliveryDigest(c.ID, "sg-E")
+	if !ok || !s.Settled {
+		t.Fatalf("digest: %+v ok=%v", s, ok)
+	}
+	// The summary keeps its wave-1 gap contract: only unconfirmed facts
+	// produce gaps; evidence absence is read through DeliveryEvidence,
+	// not invented as a summary gap.
+	if len(s.Gaps) != 0 {
+		t.Fatalf("gaps = %v, want none", s.Gaps)
+	}
+	version, evs, ok := e.DeliveryEvidence(c.ID, "sg-E")
+	if !ok || len(evs) != 1 || evs[0].IssueID != "demo-1" {
+		t.Fatalf("evidence read: ok=%v evs=%+v", ok, evs)
+	}
+	if evs[0].GroupID != "sg-E" || evs[0].Version == "" || evs[0].Version != version || evs[0].Project != "demo" {
+		t.Fatalf("evidence binding incomplete: %+v version=%q", evs[0], version)
+	}
+	if len(evs[0].Tests) == 0 || evs[0].Tests != "go test ./..." || evs[0].Models != "m1" || len(evs[0].Unknowns) != 1 || evs[0].HowTo == "" {
+		t.Fatalf("evidence-owned fields not persisted verbatim: %+v", evs[0])
+	}
+	if evs[0].PRHead != "" || evs[0].Status != "closed" || !evs[0].Merged {
+		t.Fatalf("candidate binding incomplete: %+v", evs[0])
+	}
+
+	// Restart: the persisted payload reads back without the reader.
+	_, e2 := newEng()
+	version2, evs2, ok := e2.DeliveryEvidence(c.ID, "sg-E")
+	if !ok || len(evs2) != 1 || evs2[0].Version != version || version2 != version || evs2[0].GroupID != "sg-E" {
+		t.Fatalf("persisted evidence lost across restart: ok=%v evs=%+v v=%q/%q", ok, evs2, version2, version)
+	}
+
+	// A mismatched payload is refused: the fact keeps no evidence and the
+	// gap names it.
+	h3, e3 := newEng()
+	e3.SetDeliveryEvidenceSource(wrongIssueEvidence{})
+	deskSetItem(h3, "demo-9", "closed", false)
+	g3 := StartGroup{ID: "sg-E2", Round: "rnd-e2", Revision: 1, Phase: RoundDone, UpdatedAt: time.Unix(1700000015, 0).UTC(),
+		Items: []ScopeItemOutcome{{LocalID: "x1", Key: "x1", State: p.DeskItemReleased, IssueID: "demo-9"}}}
+	c3 := settleConv(t, e3, []StartGroup{g3})
+	if got := e3.SettleDeliveries(ctx, c3.ID); len(got) != 1 {
+		t.Fatalf("settle without valid evidence: %v", got)
+	}
+	s3, ok := e3.DeliveryDigest(c3.ID, "sg-E2")
+	if !ok || !s3.Settled {
+		t.Fatalf("mismatched payload must not block the settle: %+v ok=%v", s3, ok)
+	}
+	if _, evs3, _ := e3.DeliveryEvidence(c3.ID, "sg-E2"); len(evs3) != 0 {
+		t.Fatalf("mismatched payload persisted: %+v", evs3)
 	}
 }
