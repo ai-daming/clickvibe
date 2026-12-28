@@ -283,6 +283,51 @@ func TestRelayUnknownOutcomeKeepsInputAndFails503(t *testing.T) {
 	}
 }
 
+// 多条同内容未核对转交记录：同一发送尝试已竞态两次，拒绝猜测，不新增
+// 写入也不武装第三条待核对记录，提示先在工单上核对。
+func TestRelayAmbiguousPendingCandidatesRefuseWithoutWrite(t *testing.T) {
+	desk := newMockDesk()
+	desk.addItem("demo", protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "i1", Title: "t"}})
+	resp := &dialog.Response{}
+	e, convID, ld, issueID := relayEngine(t, desk, resp)
+	fp := sendFingerprint(relayText, nil)
+	// Two unresolved pending records of the same content to the same issue
+	// from this conversation: the raced send attempt.
+	e.mu.Lock()
+	_, r1 := noteRound("alice", "demo", issueID, "race-a")
+	_, r2 := noteRound("alice", "demo", issueID, "race-b")
+	e.st.st.Sends["k-a"] = sendRecord{Fingerprint: fp, Status: sendPending, ConvID: convID, Round: r1, Issue: issueID}
+	e.st.st.Sends["k-b"] = sendRecord{Fingerprint: fp, Status: sendPending, ConvID: convID, Round: r2, Issue: issueID}
+	e.mu.Unlock()
+	resp.Note = &dialog.RelayNote{Issue: issueID, Text: relayText}
+	_, err := relayNoteCall(t, e, convID, "msg-fresh", resp.Note)
+	var pe *dialog.PhaseError
+	if err == nil || !errors.As(err, &pe) || pe.Status != 409 {
+		t.Fatalf("expected 409 ambiguity refusal, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "核对") || !strings.Contains(err.Error(), "未新增写入") {
+		t.Fatalf("refusal must tell the user to verify first: %v", err)
+	}
+	if ld.writes != 0 {
+		t.Fatalf("ambiguous candidates must not write, got %d comment writes", ld.writes)
+	}
+	e.mu.Lock()
+	count := 0
+	for _, r := range e.st.st.Sends {
+		if r.Status == sendPending && strings.HasPrefix(r.Round, noteRequestIDPrefix) {
+			count++
+		}
+	}
+	e.mu.Unlock()
+	if count != 2 {
+		t.Fatalf("refusal must not arm a third pending record, got %d", count)
+	}
+	cs := ld.userComments("demo", issueID)
+	if len(cs) != 0 {
+		t.Fatalf("refusal must leave the desk untouched, got %+v", cs)
+	}
+}
+
 // 目标不在会话关联内：拒绝且零写入（权限拒绝路径）。
 func TestRelayTargetOutsideAssociationRefused(t *testing.T) {
 	desk := newMockDesk()

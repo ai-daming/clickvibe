@@ -81,8 +81,10 @@ func relayTodoSeed(t *testing.T, desk *mockDesk, project, issueID string) protoc
 }
 
 // 同一工单「询价 → 自然语言转交 HEIC → 明确答复选方案 B」三连，全部走真实
-// HTTP /talk 入口与真实 Intake 服务（脚本化模型），待办前后状态真断言：
-// 询价与答复零新增评论、转交只发指定内容，待办问题与选项评论全程不变。
+// HTTP 入口与真实 Intake 服务（脚本化模型），待办前后状态真断言：询价零评论
+// 零操作、转交只发指定内容（评论写入，无操作）、明确答复走 Web 待办选项
+// 的真实答复入口（POST /api/actions，绑定问题凭据），只结束该问题，
+// 另一工单的未决待办全程不变。
 func TestRelayEntrySequenceWebHTTP(t *testing.T) {
 		desk := newMockDesk()
 	desk.addItem("demo", protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "d1", Title: "已有相似工单"}})
@@ -121,8 +123,36 @@ func TestRelayEntrySequenceWebHTTP(t *testing.T) {
 	issueID := created.Issue.ID
 	convID := turn.ConversationID
 
-	// 现有明确待办：工单上等待方案 A/B 的问题与选项评论。
+	// 现有明确待办：工单上等待方案 A/B 的问题与选项评论；另一工单上的
+	// 未决问题（其他待办）作为不变量对照。
 	todo := relayTodoSeed(t, desk, "demo", issueID)
+	other := protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "d1", Title: "已有相似工单"}, Status: "needs_input", QuestionID: "q-cd"}
+	desk.mu.Lock()
+	desk.items["demo"] = append(desk.items["demo"], other)
+	desk.mu.Unlock()
+	if err := desk.Comment(context.Background(), "demo", "d1", protocol.Comment{Role: "lead", RequestID: "lead-q2", QuestionID: "q-cd", Options: []string{"丙", "丁"}, Text: "相似工单选丙还是丁？"}); err != nil {
+		t.Fatalf("seed other todo: %v", err)
+	}
+	otherTodo := func() {
+		t.Helper()
+		items, err := desk.Items(context.Background(), "demo")
+		if err != nil {
+			t.Fatalf("Items: %v", err)
+		}
+		for _, it := range items {
+			if it.Issue.ID == "d1" && it.QuestionID == "q-cd" && it.Status != "needs_input" {
+				t.Fatalf("other todo changed: %+v", it)
+			}
+		}
+		desk.mu.Lock()
+		n := len(desk.acts)
+		desk.mu.Unlock()
+		for _, a := range desk.acts[:n] {
+			if a.Issue == "d1" {
+				t.Fatalf("other todo received an action: %+v", a)
+			}
+		}
+	}
 
 	talk := func(text string) Turn {
 		t.Helper()
@@ -138,13 +168,20 @@ func TestRelayEntrySequenceWebHTTP(t *testing.T) {
 		return turn
 	}
 
-	// 1) 询价：零新增评论，待办不变。
+	// 1) 询价：零新增评论、零工单操作，待办不变。
 	setModel(draftScript("该工单进行中，等你确认选方案 A 还是方案 B。"))
 	turn = talk("这个工单现在什么状态？")
 	if !strings.Contains(turn.Reply, "方案 A") {
 		t.Fatalf("inquiry reply: %q", turn.Reply)
 	}
 	relayTodo(t, desk, "demo", issueID, todo, 1)
+	desk.mu.Lock()
+	actsAfterInquiry := len(desk.acts)
+	desk.mu.Unlock()
+	if actsAfterInquiry != 0 {
+		t.Fatalf("inquiry produced %d desk acts, want 0", actsAfterInquiry)
+	}
+	otherTodo()
 
 	// 2) 自然语言转交 HEIC：只发送指定内容，待办不变。
 	setModel(relayRoundScript(issueID))
@@ -161,14 +198,40 @@ func TestRelayEntrySequenceWebHTTP(t *testing.T) {
 		t.Fatalf("relay comment carries todo credentials: %+v", relay)
 	}
 	relayTodo(t, desk, "demo", issueID, todo, 2)
+	desk.mu.Lock()
+	actsAfterRelay := len(desk.acts)
+	desk.mu.Unlock()
+	if actsAfterRelay != 0 {
+		t.Fatalf("relay must stay a comment write, got %d desk acts", actsAfterRelay)
+	}
+	otherTodo()
 
-	// 3) 明确答复选方案 B：普通讨论轮零评论，待办问题原样保留。
-	setModel(draftScript("好的，已按方案 B 记录。"))
-	turn = talk("选方案 B")
-	if !strings.Contains(turn.Reply, "方案 B") {
-		t.Fatalf("answer reply: %q", turn.Reply)
+	// 3) 明确答复选方案 B：Web 待办选项的真实答复入口（POST /api/actions）
+	// 绑定问题凭据（question_id + expected_wait_id + expected_status），
+	// 只结束该问题对应的待办；转交评论与选项评论原样保留，其他待办不变。
+	ans, _ := json.Marshal(map[string]any{
+		"project": "demo", "issue": issueID, "action": "reply", "text": "方案 B",
+		"question_id": "q-ab", "expected_wait_id": "q-ab", "expected_status": "needs_input",
+		"request_id": "web-ans-b",
+	})
+	res, raw = c.do("POST", "/api/actions", "application/json", string(ans), "alice")
+	if res.StatusCode != 200 {
+		t.Fatalf("answer action: %d %s", res.StatusCode, raw)
+	}
+	desk.mu.Lock()
+	acts := append([]protocol.Action(nil), desk.acts...)
+	desk.mu.Unlock()
+	if len(acts) != 1 {
+		t.Fatalf("answer must be exactly one desk act, got %+v", acts)
+	}
+	a := acts[0]
+	if a.Action != "reply" || a.Text != "方案 B" || a.QuestionID != "q-ab" ||
+		a.ExpectedWaitID == nil || *a.ExpectedWaitID != "q-ab" ||
+		a.ExpectedStatus != "needs_input" || a.Source != "web" || a.Actor != "web:basic:alice" {
+		t.Fatalf("answer act bindings wrong: %+v", a)
 	}
 	relayTodo(t, desk, "demo", issueID, todo, 2)
+	otherTodo()
 }
 
 // 同一三连场景走真实飞书 webhook 事件入口；转交那次先经历「写入已落、
@@ -199,6 +262,12 @@ func TestRelayEntrySequenceFeishuHTTP(t *testing.T) {
 		t.Fatalf("no bound conversation after confirm")
 	}
 	todo := relayTodoSeed(t, ft.desk, "demo", issueID)
+
+	// Bind the conversation to a topic root, the way a topic-rooted p2p
+	// conversation carries one; the answer card below binds that same root.
+	ft.eng.mu.Lock()
+	ft.eng.st.st.Convs[convID].Root = "oc-e"
+	ft.eng.mu.Unlock()
 
 	// waitIdle blocks until the conversation's round goroutine fully wound
 	// down, so the desk swap below never races the hub's finishing reads.
@@ -244,11 +313,39 @@ func TestRelayEntrySequenceFeishuHTTP(t *testing.T) {
 	}
 	relayTodo(t, ft.desk, "demo", issueID, todo, 2)
 
-	// 3) 明确答复选方案 B：普通讨论轮零评论，待办保留。
-	ft.eng.cfg.setModel(t, draftScript("好的，已按方案 B 记录。"))
-	post("evt-e6", "om-e6", "选方案 B")
-	if r := ft.feishu.waitReply(t); !strings.Contains(r.text, "方案 B") {
-		t.Fatalf("answer reply: %q", r.text)
+	// 3) 明确答复选方案 B：飞书签名卡片的真实回调入口（同一 webhook，
+	// card.action.trigger）。卡片按钮绑定它展示时的待办凭据（状态与
+	// wait_id，即活跃问题），点击后只产生一条绑定该问题的答复操作；
+	// 该操作在 Server 写入时只结束对应待办（见 server 包 #950 状态机线：
+	// TestCommentQuestionIDAnswersExactLiveQuestion 等），转交评论与选项
+	// 评论原样保留，不产生任何新的转交写入。
+	bind := cardBind{App: "cli_x", Project: "demo", Issue: issueID,
+		Root: "oc-e", Status: "needs_input", WaitID: "q-ab", Action: "reply"}.signed(ft.feishu.secret)
+	value, _ := json.Marshal(bind)
+	var bindMapAny map[string]any
+	json.Unmarshal(value, &bindMapAny)
+	cardBody, _ := json.Marshal(map[string]any{
+		"schema": "2.0",
+		"header": map[string]any{"event_id": "evt-e6", "event_type": fsCardEvent, "token": "vtok-1", "app_id": "cli_x"},
+		"event": map[string]any{
+			"operator": map[string]any{"open_id": "ou_a"},
+			"action":   map[string]any{"value": bindMapAny, "form_value": map[string]any{"feedback": "方案 B"}},
+			"context":  map[string]any{"open_chat_id": "oc-e", "open_message_id": "om-e6"},
+		},
+	})
+	if res, raw := ft.postEvent(string(cardBody)); res != 200 {
+		t.Fatalf("card callback: %d %s", res, raw)
+	}
+	acts := waitActs(t, ft.desk, 1)
+	if len(acts) != 1 {
+		t.Fatalf("answer must be exactly one desk act, got %+v", acts)
+	}
+	a := acts[0]
+	if a.Action != "reply" || a.Text != "方案 B" || a.QuestionID != "" ||
+		a.ExpectedWaitID == nil || *a.ExpectedWaitID != "q-ab" ||
+		a.ExpectedStatus != "needs_input" || a.Source != "feishu" || a.Actor != "feishu:ou_a" ||
+		a.RequestID != "card-evt-e6" {
+		t.Fatalf("answer card act bindings wrong: %+v", a)
 	}
 	relayTodo(t, ft.desk, "demo", issueID, todo, 2)
 }

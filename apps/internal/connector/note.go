@@ -86,7 +86,15 @@ func (e *Engine) relayNote(ctx context.Context, c *conversation, triggerID strin
 		// adopted and reconciled instead of arming a second comment. A
 		// committed record is never adopted: an independent later request of
 		// the same words is a new event and sends normally.
-		if a, ok := e.adoptPendingNoteLocked(c, issueID, fp); ok {
+		a, n, ok := e.adoptPendingNoteLocked(c, issueID, fp)
+		if n > 1 {
+			// Several unresolved candidates mean this send attempt already
+			// raced twice; guessing between them could arm yet another
+			// comment. The user is told to check the desk first and nothing
+			// is written or armed here.
+			return "", failStatus(409, "转交", "发现多条同内容的未核对转交记录，为避免重复发送未新增写入；请先在工单上核对是否已送达，再重试")
+		}
+		if ok {
 			key, round, rec, hasRec = a.key, a.round, a.rec, true
 		}
 	}
@@ -104,7 +112,7 @@ func (e *Engine) relayNote(ctx context.Context, c *conversation, triggerID strin
 			// a successful read without it permits the retry write under
 			// the SAME request id, so the desk can still dedup and a
 			// later replay reconciles to the same identity.
-			item, err := e.verifySend(ctx, project, issueID, round, text)
+			item, err := e.verifyRelaySend(ctx, project, issueID, round, text)
 			if err != nil {
 				return "", err
 			}
@@ -124,7 +132,7 @@ func (e *Engine) relayNote(ctx context.Context, c *conversation, triggerID strin
 			return "", failStatus(409, "转交", "工单等待状态已变化，未写入转交，请稍后重试")
 		}
 		// Unknown outcome: the desk read decides — never a blind rewrite.
-		item, verr := e.verifySend(ctx, project, issueID, round, text)
+		item, verr := e.verifyRelaySend(ctx, project, issueID, round, text)
 		if verr != nil {
 			return "", verr
 		}
@@ -144,8 +152,9 @@ type noteAdoption struct {
 // adoptPendingNoteLocked finds this conversation's still-unresolved relay
 // of the same content to the same issue, entered with e.mu held. Exactly
 // one match is adopted; several would mean the same send attempt already
-// raced twice, which is refused rather than guessed between.
-func (e *Engine) adoptPendingNoteLocked(c *conversation, issueID, fp string) (noteAdoption, bool) {
+// raced twice, which is refused rather than guessed between — the caller
+// reports the ambiguity instead of arming yet another candidate.
+func (e *Engine) adoptPendingNoteLocked(c *conversation, issueID, fp string) (a noteAdoption, n int, ok bool) {
 	var found []noteAdoption
 	for k, r := range e.st.st.Sends {
 		if r.ConvID == c.ID && r.Status == sendPending && r.Fingerprint == fp &&
@@ -154,9 +163,9 @@ func (e *Engine) adoptPendingNoteLocked(c *conversation, issueID, fp string) (no
 		}
 	}
 	if len(found) != 1 {
-		return noteAdoption{}, false
+		return noteAdoption{}, len(found), false
 	}
-	return found[0], true
+	return found[0], 1, true
 }
 
 // commitRelayNote records the relay outcome's local facts under the lock:
@@ -189,4 +198,17 @@ func relayTriggerID(q dialog.Request) string {
 		return id
 	}
 	return ""
+}
+
+// verifyRelaySend reads the desk with the shared send reconciliation and
+// rewords its failure for the relay's channels: the derived request id is
+// an internal identity the user never sees, so the actionable recovery in
+// the original conversation or Feishu is resending the same content — the
+// event adoption converges it onto the same request id automatically.
+func (e *Engine) verifyRelaySend(ctx context.Context, project, issue, round, text string) (*protocol.Item, error) {
+	item, err := e.verifySend(ctx, project, issue, round, text)
+	if err != nil {
+		return nil, failStatus(503, "转交", "转交结果未知且暂时无法核对，转交内容已保留，请在原对话重发同一内容以核对，未重复发送")
+	}
+	return item, nil
 }
