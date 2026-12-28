@@ -129,6 +129,8 @@ func TestArgvValidationFailures(t *testing.T) {
 		{"root dir", Spec{Dir: "/"}, "filesystem root"},
 		{"symlink dir", Spec{Dir: link}, "resolves through symlink"},
 		{"home as dir", Spec{Dir: homeDir()}, "home directory"},
+		{"home ancestor as dir", Spec{Dir: filepath.Dir(homeDir())}, "covers the home directory"},
+		{"writable worktree covering system runtime", Spec{Dir: "/etc", SystemRuntime: true}, "overridden"},
 		{"home as writable", Spec{Dir: dir, Writable: []string{homeDir()}}, "covers the home directory"},
 		{"home ancestor as read-only", Spec{Dir: dir, ReadOnly: []string{filepath.Dir(homeDir())}}, "covers the home directory"},
 		{"writable inside read-only worktree", Spec{Dir: dir, ReadOnlyDir: true, Writable: []string{dir}}, "read-only dir"},
@@ -151,6 +153,64 @@ func TestArgvValidationFailures(t *testing.T) {
 		if argv != nil {
 			t.Errorf("%s: argv returned on failure: %v", tc.name, argv)
 		}
+	}
+}
+
+// TestArgvSystemRuntimeFalseAddsNoRuntimeEntries pins the contract that
+// SystemRuntime=false contributes no implicit /usr, /etc or /run entry and
+// no internal mask: the caller owns every granted path.
+func TestArgvSystemRuntimeFalseAddsNoRuntimeEntries(t *testing.T) {
+	argv, err := Argv([]string{"sh"}, Spec{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Argv: %v", err)
+	}
+	for i, a := range argv {
+		if (a == "--ro-bind" || a == "--tmpfs" || a == "--bind") && i+1 < len(argv) {
+			p := argv[i+1]
+			for _, banned := range []string{"/usr", "/etc/", "/run/"} {
+				if strings.HasPrefix(p, banned) {
+					t.Fatalf("implicit system entry %q in argv without SystemRuntime: %v", p, argv)
+				}
+			}
+		}
+	}
+}
+
+// TestArgvSystemRuntimeMinimized checks that the system runtime binds the
+// existing merged-/usr layout, skips absent distribution entries, and masks
+// /usr/local and /etc/ssl/private without any caller hide entry.
+func TestArgvSystemRuntimeMinimized(t *testing.T) {
+	argv, err := Argv([]string{"sh"}, Spec{Dir: t.TempDir(), SystemRuntime: true})
+	if err != nil {
+		t.Fatalf("Argv: %v", err)
+	}
+	joined := strings.Join(argv, "\n")
+	if !strings.Contains(joined, "--ro-bind\n/usr\n/usr") {
+		t.Fatalf("system runtime missing /usr bind: %v", argv)
+	}
+	if strings.Contains(joined, "/lib32") {
+		t.Fatalf("absent distribution entry /lib32 must be skipped: %v", argv)
+	}
+	for _, want := range []string{"--tmpfs\n/usr/local", "--tmpfs\n/etc/ssl/private"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing internal mask %q: %v", want, argv)
+		}
+	}
+}
+
+// TestSystemBindSkipsAbsentEntries: an entry of the closed superset list
+// that does not exist on the current distribution is skipped instead of
+// failing the launch; every other error still fails closed.
+func TestSystemBindSkipsAbsentEntries(t *testing.T) {
+	old := systemRuntimeFiles
+	systemRuntimeFiles = []string{"/etc/fsbox-definitely-absent"}
+	defer func() { systemRuntimeFiles = old }()
+	argv, err := Argv([]string{"sh"}, Spec{Dir: t.TempDir(), SystemRuntime: true})
+	if err != nil {
+		t.Fatalf("absent optional entry must be skipped, got: %v", err)
+	}
+	if strings.Contains(strings.Join(argv, "\n"), "fsbox-definitely-absent") {
+		t.Fatalf("absent entry bound anyway: %v", argv)
 	}
 }
 
@@ -224,5 +284,330 @@ func TestArgvNonExecutableToolFailsClosed(t *testing.T) {
 	defer func() { toolPath = old }()
 	if _, err := Argv([]string{"sh"}, Spec{Dir: dir}); err == nil || !strings.Contains(err.Error(), "not executable") {
 		t.Fatalf("non-executable tool: got %v", err)
+	}
+}
+
+func TestArgvAliases(t *testing.T) {
+	real := filepath.Join(t.TempDir(), "opt", "node-v1")
+	if err := os.MkdirAll(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(real, "node")
+	if err := os.WriteFile(exe, []byte("x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	argv, err := Argv([]string{"sh"}, Spec{
+		Dir:     t.TempDir(),
+		Aliases: []Alias{{Host: real, Box: "/home/u/.local/opt/node"}},
+	})
+	if err != nil {
+		t.Fatalf("alias bind: %v", err)
+	}
+	if !strings.Contains(strings.Join(argv, "\n"), "--ro-bind\n"+real+"\n/home/u/.local/opt/node") {
+		t.Fatalf("alias not bound at its sandbox path: %v", argv)
+	}
+
+	link := filepath.Join(t.TempDir(), "pi")
+	if err := os.Symlink(exe, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Argv([]string{"sh"}, Spec{Dir: t.TempDir(), Aliases: []Alias{{Host: link, Box: "/x/pi"}}}); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("symlink alias host must be rejected: %v", err)
+	}
+	if _, err := Argv([]string{"sh"}, Spec{Dir: t.TempDir(), Aliases: []Alias{{Host: real, Box: "relative"}}}); err == nil || !strings.Contains(err.Error(), "not absolute") {
+		t.Fatalf("relative alias box must be rejected: %v", err)
+	}
+	if _, err := Argv([]string{"sh"}, Spec{Dir: t.TempDir(), Aliases: []Alias{{Host: real, Box: "/"}}}); err == nil || !strings.Contains(err.Error(), "sandbox root") {
+		t.Fatalf("root alias box must be rejected: %v", err)
+	}
+	if _, err := Argv([]string{"sh"}, Spec{Dir: t.TempDir(), ReadOnly: []string{real}, Aliases: []Alias{{Host: real, Box: real}}}); err == nil || !strings.Contains(err.Error(), "collides") {
+		t.Fatalf("alias box colliding with a bind must be rejected: %v", err)
+	}
+	// A writable grant inside the alias box composes (read-only parent).
+	cache := filepath.Join(real, "cache")
+	if err := os.Mkdir(cache, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	argv, err = Argv([]string{"sh"}, Spec{
+		Dir:      t.TempDir(),
+		Aliases:  []Alias{{Host: real, Box: "/opt/node"}},
+		Writable: []string{cache},
+	})
+	if err != nil {
+		t.Fatalf("writable subtree inside alias: %v", err)
+	}
+	if findArgvIndex(argv, "--bind") < findArgvIndex(argv, "--ro-bind") {
+		t.Fatalf("alias bind must precede writable binds: %v", argv)
+	}
+	// An alias box covered by a writable grant would be overridden.
+	wdir := t.TempDir()
+	wpath := filepath.Join(wdir, "w")
+	if err := os.Mkdir(wpath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Argv([]string{"sh"}, Spec{
+		Dir:      t.TempDir(),
+		Writable: []string{wpath},
+		Aliases:  []Alias{{Host: real, Box: wpath}},
+	}); err == nil || !strings.Contains(err.Error(), "overridden") {
+		t.Fatalf("alias box inside writable must be rejected: %v", err)
+	}
+}
+
+func TestMountMasksSubmounts(t *testing.T) {
+	binds := []bind{{"/h/work", "/h/work"}}
+	tmpfs := map[string]bool{}
+	hidden := map[string]bool{}
+	masks, rebinds := mountMasks([]string{
+		"/", "/proc", "/h/work", // bind root itself: no mask
+		"/h/work/alias",    // recursive alias: masked
+		"/h/work/mnt/deep", // nested mount: masked
+		"/h/other",         // outside the bind: ignored
+	}, binds, tmpfs, hidden)
+	want := []string{"/h/work/alias", "/h/work/mnt/deep"}
+	if strings.Join(masks, ",") != strings.Join(want, ",") || len(rebinds) != 0 {
+		t.Fatalf("mountMasks = %v, %v, want %v, none", masks, rebinds, want)
+	}
+
+	// Only an exact bind of the mount root authorizes the whole mounted
+	// tree: nothing is masked and nothing is re-applied.
+	withRoot := append(append([]bind{}, binds...), bind{"/h/work/alias", "/h/work/alias"})
+	masks, rebinds = mountMasks([]string{"/h/work/alias"}, withRoot, tmpfs, hidden)
+	if len(masks) != 0 || len(rebinds) != 0 {
+		t.Fatalf("exact mount-root bind must keep the tree: %v, %v", masks, rebinds)
+	}
+
+	// A grant strictly inside a mounted tree must not unmask its mounted
+	// parent: the parent destination is masked and the child bind is
+	// re-applied after the mask (Issue #1017 boundary fix).
+	withChild := append(append([]bind{}, binds...), bind{"/h/work/alias/data", "/h/work/alias/data"})
+	masks, rebinds = mountMasks([]string{"/h/work/alias"}, withChild, tmpfs, hidden)
+	if strings.Join(masks, ",") != "/h/work/alias" {
+		t.Fatalf("mounted parent not masked despite nested child grant: %v", masks)
+	}
+	if len(rebinds) != 1 || rebinds[0].host != "/h/work/alias/data" || rebinds[0].box != "/h/work/alias/data" {
+		t.Fatalf("authorized child not re-applied after the mask: %v", rebinds)
+	}
+
+	// Cover is computed against the projected sandbox destination: an
+	// aliased bind masks the mount at the aliased path, and a child grant
+	// whose destination the mask does not cover is not re-applied (its own
+	// bind already scoped it to the authorized subtree).
+	masks, rebinds = mountMasks([]string{"/h/work/mnt"}, []bind{{"/h/work", "/opt/work"}}, tmpfs, hidden)
+	if strings.Join(masks, ",") != "/opt/work/mnt" || len(rebinds) != 0 {
+		t.Fatalf("alias projection mask wrong: %v, %v", masks, rebinds)
+	}
+	masks, rebinds = mountMasks([]string{"/h/work/mnt"}, []bind{{"/h/work", "/opt/work"}, {"/h/work/mnt/child", "/h/work/mnt/child"}}, tmpfs, hidden)
+	if strings.Join(masks, ",") != "/opt/work/mnt" || len(rebinds) != 0 {
+		t.Fatalf("child outside the masked destination must not be re-applied: %v, %v", masks, rebinds)
+	}
+}
+
+func TestMountinfoTruncatedTableFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mountinfo")
+	old := mountinfoPath
+	mountinfoPath = path
+	defer func() { mountinfoPath = old }()
+
+	line := "36 60 8:1 / / rw - ext4 /dev/sda1 rw\n"
+	// A table whose truncation lands exactly on a newline boundary: the
+	// padded first line (leading spaces are valid field separators) makes
+	// the total exactly maxMountinfoBytes+1 bytes of complete lines.
+	pad := maxMountinfoBytes + 1 - 2*len(line)
+	if pad < 0 {
+		pad = 0
+	}
+	table := strings.Repeat(" ", pad) + line + line
+	if len(table) != maxMountinfoBytes+1 {
+		t.Fatalf("fixture misbuilt: %d bytes", len(table))
+	}
+	if err := os.WriteFile(path, []byte(table), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mountPoints(); err == nil || !strings.Contains(err.Error(), "truncated") {
+		t.Fatalf("newline-boundary truncation not detected: %v", err)
+	}
+
+	// A cut inside a line (no trailing newline) is detected too, even when
+	// the partial line still parses: few enough lines to stay under the
+	// entry bound, with the byte total exactly at the read bound.
+	padded := strings.Repeat(" ", 263) + line // 300 bytes, still a valid line
+	full := strings.Repeat(padded, 3495)      // 1048500 bytes
+	partial := strings.Repeat(" ", 43) + line[:34] // 77 bytes, parses as a mount point
+	if len(full)+len(partial) != maxMountinfoBytes+1 {
+		t.Fatalf("fixture misbuilt: %d bytes", len(full)+len(partial))
+	}
+	if err := os.WriteFile(path, []byte(full+partial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mountPoints(); err == nil || !strings.Contains(err.Error(), "truncated") {
+		t.Fatalf("mid-line truncation not detected: %v", err)
+	}
+}
+
+func TestMountinfoMalformedDiagnosticBounded(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mountinfo")
+	long := "x" + strings.Repeat("y", 4000) + " garbage line without separator\n"
+	if err := os.WriteFile(path, []byte(long), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := mountinfoPath
+	mountinfoPath = path
+	defer func() { mountinfoPath = old }()
+	_, err := mountPoints()
+	if err == nil || !strings.Contains(err.Error(), "malformed mountinfo") {
+		t.Fatalf("malformed table must fail closed: %v", err)
+	}
+	if len(err.Error()) > 300 || strings.Contains(err.Error(), strings.Repeat("y", 300)) {
+		t.Fatalf("diagnostic not bounded/redacted (%d bytes): %.120q", len(err.Error()), err.Error())
+	}
+}
+
+func TestMountinfoParsing(t *testing.T) {
+	dir := t.TempDir()
+	table := "36 60 8:1 / / rw - ext4 /dev/sda1 rw\n" +
+		"40 36 8:1 /x " + dir + "/mnt\\040x rw - ext4 /dev/sda1 rw\n"
+	path := filepath.Join(dir, "mountinfo")
+	if err := os.WriteFile(path, []byte(table), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := mountinfoPath
+	mountinfoPath = path
+	defer func() { mountinfoPath = old }()
+	mps, err := mountPoints()
+	if err != nil {
+		t.Fatalf("mountPoints: %v", err)
+	}
+	if len(mps) != 2 || mps[1] != dir+"/mnt x" {
+		t.Fatalf("mount points = %q, want escaped space decoded", mps)
+	}
+	// A malformed table fails closed.
+	if err := os.WriteFile(path, []byte("garbage line without separator\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mountPoints(); err == nil {
+		t.Fatal("malformed mountinfo must fail closed")
+	}
+}
+
+func TestArgvAutoMasksDiscoveredMounts(t *testing.T) {
+	if err := os.MkdirAll("/proc/self", 0o500); err != nil { // /proc/self exists; probe mount table sanity
+		t.Fatal(err)
+	}
+	// The host /run/systemd/resolve is bound by the system runtime; inject a
+	// synthetic mount table placing a tree under a granted writable dir and
+	// verify the argv masks it without any caller Hide entry.
+	work := t.TempDir()
+	sub := filepath.Join(work, "mounted")
+	if err := os.Mkdir(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	table := "1 0 8:1 / / rw - ext4 - rw\n" +
+		"2 1 8:1 /x " + sub + " rw - ext4 - rw\n"
+	path := filepath.Join(work, "mountinfo")
+	if err := os.WriteFile(path, []byte(table), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := mountinfoPath
+	mountinfoPath = path
+	defer func() { mountinfoPath = old }()
+	argv, err := Argv([]string{"sh"}, Spec{Dir: t.TempDir(), Writable: []string{work}})
+	if err != nil {
+		t.Fatalf("Argv: %v", err)
+	}
+	if !strings.Contains(strings.Join(argv, "\n"), "--tmpfs\n"+sub) {
+		t.Fatalf("submount under a writable grant not masked: %v", argv)
+	}
+}
+
+// TestArgvNestedChildGrantMaskedThenReapplied: a read-only grant strictly
+// inside a mounted tree must not expose the mounted parent or its other
+// content; the argv masks the projected parent destination and re-applies
+// the child bind after the mask.
+func TestArgvNestedChildGrantMaskedThenReapplied(t *testing.T) {
+	work := t.TempDir()
+	mnt := filepath.Join(work, "mnt")
+	child := filepath.Join(mnt, "child")
+	if err := os.MkdirAll(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	table := "1 0 8:1 / / rw - ext4 - rw\n" +
+		"2 1 8:1 /x " + mnt + " rw - ext4 - rw\n"
+	path := filepath.Join(work, "mountinfo")
+	if err := os.WriteFile(path, []byte(table), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := mountinfoPath
+	mountinfoPath = path
+	defer func() { mountinfoPath = old }()
+	argv, err := Argv([]string{"sh"}, Spec{Dir: t.TempDir(), ReadOnly: []string{work, child}})
+	if err != nil {
+		t.Fatalf("Argv: %v", err)
+	}
+	maskIdx := findArgvIndex(argv, mnt)
+	rebindIdx := -1
+	for i, a := range argv {
+		if a == child && argv[i-1] == "--ro-bind" {
+			rebindIdx = i
+		}
+	}
+	workBindIdx := findArgvIndex(argv, work)
+	if maskIdx < 0 || rebindIdx < 0 {
+		t.Fatalf("missing mask or child re-bind: %v", argv)
+	}
+	if argv[maskIdx-1] != "--tmpfs" {
+		t.Fatalf("mounted parent not masked: %v", argv)
+	}
+	if !(maskIdx < rebindIdx && workBindIdx < maskIdx) {
+		t.Fatalf("child re-bind must follow the mask, mask after the parent bind: %v", argv)
+	}
+}
+
+// TestArgvSystemRuntimeMaskProjectedOverAliases: an aliased /usr is masked
+// at its aliased destination too, so /usr/local leaks nowhere; an explicit
+// grant strictly inside /usr/local keeps the mask and is re-applied after
+// it, while the unauthorized sibling stays masked.
+func TestArgvSystemRuntimeMaskProjectedOverAliases(t *testing.T) {
+	tool := filepath.Join(t.TempDir(), "tool")
+	if err := os.WriteFile(tool, []byte("x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	argv, err := Argv([]string{"sh"}, Spec{
+		Dir:     t.TempDir(),
+		SystemRuntime: true,
+		Aliases: []Alias{{Host: "/usr", Box: "/opt/sysusr"}},
+	})
+	if err != nil {
+		t.Fatalf("Argv: %v", err)
+	}
+	joined := strings.Join(argv, "\n")
+	for _, want := range []string{"--tmpfs\n/usr/local", "--tmpfs\n/opt/sysusr/local", "--tmpfs\n/etc/ssl/private"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing projected mask %q: %v", want, argv)
+		}
+	}
+
+	// An authorized /usr/local-equivalent tool path (here through an alias
+	// into the masked tree): mask stays, grant re-applied after it.
+	argv, err = Argv([]string{"sh"}, Spec{
+		Dir:           t.TempDir(),
+		SystemRuntime: true,
+		Aliases:       []Alias{{Host: tool, Box: "/usr/local/bin/tool"}},
+	})
+	if err != nil {
+		t.Fatalf("Argv with authorized /usr/local tool: %v", err)
+	}
+	joined = strings.Join(argv, "\n")
+	maskIdx := findArgvIndex(argv, "/usr/local")
+	rebindIdx := -1
+	for i := 1; i < len(argv); i++ {
+		if argv[i] == tool && argv[i-1] == "--ro-bind" {
+			rebindIdx = i
+		}
+	}
+	if argv[maskIdx-1] != "--tmpfs" || rebindIdx < 0 || rebindIdx < maskIdx {
+		t.Fatalf("/usr/local mask or tool re-bind wrong: %v", argv)
 	}
 }
