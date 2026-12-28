@@ -230,14 +230,27 @@ export default function OpsPosts({
     }
   }, [])
 
-  // An open board page must stop showing a time-limited pin as active once
-  // the clock crosses its expiry, without waiting for a manual refresh.
+  // nowMs is the single clock used to render pin state. If a loaded response
+  // or a pending render already crossed an expiry before this effect ran,
+  // refresh the clock once instead of treating the stale value as current;
+  // otherwise schedule the next refresh at the nearest future expiry.
   useEffect(() => {
     const now = Date.now()
     let nearest = Infinity
+    let behind = false
     for (const post of posts ?? []) {
+      if (!post.pinned) continue
       const expires = pinExpiresMillis(post)
-      if (expires !== null && expires > now && expires < nearest) nearest = expires
+      if (expires === null) continue
+      if (expires <= now) {
+        if (nowMs < expires) behind = true
+        continue
+      }
+      if (expires < nearest) nearest = expires
+    }
+    if (behind) {
+      setNowMs(now)
+      return
     }
     if (!Number.isFinite(nearest)) return
     const delay = Math.min(Math.max(0, nearest - now), 2_147_483_647)

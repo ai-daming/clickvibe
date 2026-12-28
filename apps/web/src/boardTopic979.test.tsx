@@ -64,6 +64,7 @@ async function flushPromises() {
 
 afterEach(() => {
   vi.useRealTimers()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
 
@@ -411,5 +412,97 @@ describe('#979 human topic card and expiry', () => {
     const afterExpiry = screen.getAllByRole('article').map((a) => a.textContent)
     expect(afterExpiry[0]).toContain('永久精选')
     expect(afterExpiry.some((text) => text?.includes('跨过到期时间的话题'))).toBe(true)
+  })
+
+  it('retires a timed pin when a delayed response arrives after expiry', async () => {
+    vi.useFakeTimers()
+    const start = new Date('2026-01-01T00:00:00Z')
+    vi.setSystemTime(start)
+    const expires = new Date(start.getTime() + 60_000).toISOString()
+    const late = makeHumanPost({
+      id: 'h-late',
+      text: '延迟越过到期的话题',
+      time: start.toISOString(),
+      pinned: true,
+      pinned_at: start.toISOString(),
+      pin_expires_at: expires,
+    })
+    let release!: (response: Response) => void
+    const pending = new Promise<Response>((resolve) => {
+      release = resolve
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        if (path === '/api/posts') return pending
+        if (path.startsWith('/api/board-reads')) return jsonResponse({ reads: [] })
+        throw new Error('unexpected fetch: ' + path)
+      }),
+    )
+    render(<OpsPosts {...props()} />)
+    expect(screen.getByText('留言加载中…')).toBeVisible()
+
+    // The page opened before expiry, but the response only arrives after it.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000)
+    })
+    await act(async () => {
+      release(jsonResponse({ posts: [late] } satisfies PostsResponse))
+      for (let i = 0; i < 16; i++) await Promise.resolve()
+    })
+    await flushPromises()
+
+    const card = screen.getByText('延迟越过到期的话题').closest('li')!
+    expect(within(card).getByText('人类话题')).toBeVisible()
+    expect(within(card).queryByText('限时置顶')).toBeNull()
+    expect(within(card).queryByText(/^到期时间：/)).toBeNull()
+    expect(within(card).queryByRole('button', { name: /置顶|精选/ })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '仅精选' }))
+    expect(screen.getByText('没有匹配的留言。')).toBeVisible()
+  })
+
+  it('retires a timed pin when the clock crosses expiry before the effect runs', async () => {
+    vi.useFakeTimers()
+    const start = new Date('2026-01-01T00:00:00Z')
+    vi.setSystemTime(start)
+    const expiresMs = start.getTime() + 60_000
+    const timed = makeHumanPost({
+      id: 'h-race',
+      text: '边界竞态话题',
+      time: start.toISOString(),
+      pinned: true,
+      pinned_at: start.toISOString(),
+      pin_expires_at: new Date(expiresMs).toISOString(),
+    })
+    let release!: (response: Response) => void
+    const pending = new Promise<Response>((resolve) => {
+      release = resolve
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (path: string) => {
+        if (path === '/api/posts') return pending
+        if (path.startsWith('/api/board-reads')) return jsonResponse({ reads: [] })
+        throw new Error('unexpected fetch: ' + path)
+      }),
+    )
+    let clock = expiresMs - 1_000
+    vi.spyOn(Date, 'now').mockImplementation(() => clock)
+    render(<OpsPosts {...props()} />)
+
+    await act(async () => {
+      // The response renders with the page clock just before expiry, then the
+      // clock crosses the boundary before the passive effect reads it.
+      release(jsonResponse({ posts: [timed] } satisfies PostsResponse))
+      for (let i = 0; i < 16; i++) await Promise.resolve()
+      clock = expiresMs + 1_000
+    })
+    await flushPromises()
+
+    const card = screen.getByText('边界竞态话题').closest('li')!
+    expect(within(card).getByText('人类话题')).toBeVisible()
+    expect(within(card).queryByText('限时置顶')).toBeNull()
+    expect(within(card).queryByText(/^到期时间：/)).toBeNull()
+    expect(within(card).queryByRole('button', { name: /置顶|精选/ })).toBeNull()
   })
 })
