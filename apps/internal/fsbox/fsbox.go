@@ -251,6 +251,13 @@ func Argv(argv []string, spec Spec) ([]string, error) {
 	for _, s := range l.symlinks {
 		out = append(out, "--symlink", s.Target, s.Link)
 	}
+	// Read-only finalization comes after every mount and after the symlink
+	// assembly (symlinks are created on the still-writable synthetic root
+	// and masks): the synthetic root and the empty masks must stay
+	// default-mode while bubblewrap creates bind destination directories
+	// and links inside them, and are remounted read-only once the mount
+	// tree is complete (see finalize.go).
+	out = finalizeReadOnly(out, l)
 	out = append(out, "--")
 	return append(out, argv...), nil
 }

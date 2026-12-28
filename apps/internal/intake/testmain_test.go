@@ -7,11 +7,6 @@ import (
 	"testing"
 )
 
-// realUserHome keeps the host home the test process was started with, so
-// env-gated live login tests can point the ambient CLI configuration back
-// at it.
-var realUserHome string
-
 // TestMain gives every Intake test an isolated home/config directory so the
 // default durable call spool never touches the developer's real state.
 func TestMain(m *testing.M) {
@@ -19,14 +14,12 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		os.Exit(1)
 	}
-	originalHome := os.Getenv("HOME")
 	home := filepath.Join(root, "home")
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		os.RemoveAll(root)
 		os.Exit(1)
 	}
 	os.Setenv("HOME", home)
-	realUserHome = originalHome
 	os.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	os.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
 	// The sandboxed production model entry (#1017) writes only inside its
