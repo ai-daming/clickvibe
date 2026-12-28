@@ -134,14 +134,25 @@ func scopeMatch(submitted, prior *dialog.ProposalScope, covers func(cur, prior d
 }
 
 // scopeSameItems reports whether two scopes agree item by item under the
-// same order-independent bijective coverage the guard uses: an identical
-// whole-scope resubmission is a kept round, never a replacement.
+// same order-independent bijective coverage the guard uses, with every
+// matched pair recording the same durable duplicate decision (#957 joint
+// contract). An identical whole-scope resubmission is a kept round, never
+// a replacement; a submission that fills an undecided duplicate decision
+// is a replacement carrying the new exact scope.
 func scopeSameItems(a, b *dialog.ProposalScope) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
 	matched, extra := scopeDelta(a, b)
-	return !containsInt(matched, -1) && !containsBool(extra, true)
+	if containsInt(matched, -1) || containsBool(extra, true) {
+		return false
+	}
+	for i, j := range matched {
+		if !scopeItemExact(a.Items[j], b.Items[i]) {
+			return false
+		}
+	}
+	return true
 }
 
 // scopeItemIdentity reports whether a submitted item carries a prior item's
@@ -178,6 +189,20 @@ func scopeItemCovers(cur, prior dialog.Proposal) bool {
 		return false
 	}
 	return true
+}
+
+// scopeItemExact reports whether a submitted item records the same durable
+// duplicate decision as the stored prior item (#957 joint contract). Full
+// coverage already pins body, dependencies and an already recorded
+// decision; what coverage still allows is exactly the decision-fill on a
+// previously undecided item — and that fill changes what would be written,
+// so it is never exact: the handoff of such a submission is a replacement
+// carrying the new exact scope, because the Connector accepts a kept
+// payload only byte-exact or nil. A synonymous rename through the local ID
+// stays exact: it changes display only, and the kept round hands the exact
+// stored scope.
+func scopeItemExact(cur, prior dialog.Proposal) bool {
+	return cur.Decision == prior.Decision && cur.Reuse == prior.Reuse
 }
 
 // sameDependencySet compares dependency references order-independently.
@@ -400,9 +425,17 @@ func (m *modelRunner) scopeTurn(ctx context.Context, desk *intakeapi.Client, q d
 		// handed off for group execution. This is a typed authorization
 		// handoff, never a creation receipt — the Connector records actual
 		// outcomes in its own durable start groups, and no per-item write
-		// happens on the Intake side.
+		// happens on the Intake side. A kept handoff carries the exact stored
+		// scope byte for byte (the Connector accepts a kept payload only
+		// byte-exact or nil); a replacement — for example a duplicate
+		// decision just filled in on a previously undecided item — carries
+		// the freshly materialized new scope instead.
 		result.ProposalScope = mat
-		result.Scope = authorizedOutcome(scopeDispositionOf(scope, actions.pendingScope), mat)
+		if disposition := scopeDispositionOf(scope, actions.pendingScope); disposition == dialog.ScopeKept {
+			result.Scope = authorizedOutcome(disposition, actions.pendingScope)
+		} else {
+			result.Scope = authorizedOutcome(disposition, mat)
+		}
 		return nil
 	}
 	// Single-item authorized create: the existing one-issue path unchanged.
