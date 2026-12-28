@@ -126,6 +126,12 @@ func (h *Host) RemoveTemporaryIgnoreWithProof(ctx context.Context, issueID, requ
 			fmt.Sprintf("the label history shows %d attach event(s) of this label where the create write accounts for exactly one, so it is preserved", labeled))
 	}
 
+	// Desk write-time authorization checkpoint (#955): every history
+	// verification above has passed, so the single removeLabels mutation
+	// is the very next external step; a refusal is a zero-write outcome.
+	if err := protocol.DeskWriteRefusal(ctx, protocol.DeskWriteRelease, requestID); err != nil {
+		return issue, err
+	}
 	// Proven: one guarded, single write by label id, bound to the proven
 	// issue node.
 	mutation := fmt.Sprintf(

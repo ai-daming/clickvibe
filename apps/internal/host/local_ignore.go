@@ -77,6 +77,13 @@ func (h *localHost) CreateWithTemporaryIgnore(ctx context.Context, title, body, 
 		}
 		return back.Issue, nil
 	}
+	// Desk write-time authorization checkpoint (#955): the write content
+	// is fully prepared and the single atomic creation write (commit + pm
+	// branch ref update inside gspm.CreateIssue) is the very next external
+	// step. A gate refusal here is a zero-write outcome.
+	if err := protocol.DeskWriteRefusal(ctx, protocol.DeskWriteCreate, requestID); err != nil {
+		return protocol.Issue{}, err
+	}
 	opts := gspm.CreateIssueOptions{}
 	opts.Labels = append(opts.Labels, gspm.Label{Scope: issueLabelScope, Value: marker})
 	if h.project.RequiredLabel != "" {
@@ -215,6 +222,12 @@ func (h *localHost) RemoveTemporaryIgnore(ctx context.Context, issueID, requestI
 		remaining = append(remaining, label)
 	}
 	// The decision settled on the pinned tip; build the removal against it.
+	// Desk write-time authorization checkpoint (#955): after the whole
+	// read/decision preparation and immediately before the compare-and-
+	// swap commit + ref update; a refusal writes nothing.
+	if err := protocol.DeskWriteRefusal(ctx, protocol.DeskWriteRelease, requestID); err != nil {
+		return protocol.Issue{ID: issueID}, err
+	}
 	newTip, casErr := h.casRemoveWrite(remaining, prevLatest, pinnedTip, gsprotocol.ParseRef(issueID).Value)
 	if casErr != nil {
 		return protocol.Issue{ID: issueID}, errCause("temporary ignore remove", fmt.Sprintf("project %q: issue %s: %v", h.project.Name, issueID, casErr))
