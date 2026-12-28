@@ -265,8 +265,12 @@ func TestNativeSessionRestartSwitchBackStartsFresh(t *testing.T) {
 	if err != nil {
 		t.Fatalf("roundArgv: %v", err)
 	}
-	if strings.Contains(strings.Join(ra, " "), "resume") {
-		t.Fatalf("a switch-backed session must start plain, argv = %v", ra)
+	// Compare argv tokens, never the executable path: a checkout/temp path
+	// may itself contain the word "resume".
+	for _, arg := range ra {
+		if arg == "resume" || strings.HasPrefix(arg, "--resume") {
+			t.Fatalf("a switch-backed session must start plain, argv = %v", ra)
+		}
 	}
 }
 
