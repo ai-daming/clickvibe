@@ -929,6 +929,7 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 			}
 		})
 	}
+	codexCommitPending := false
 	if stateDir != "" {
 		if rideSession {
 			// Durable conversation state (#998): the per-call capture contract
@@ -951,18 +952,14 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 			var serr error
 			switch {
 			case cli == intakeNativeCodex:
-				// Codex identity comes from the validated `--json` stream. A
-				// failed round (malformed/error output, timeout, capture or
-				// record failure) never publishes a new active identity; the raw
-				// stream stays in call evidence. On success, a round may
-				// establish an empty identity once, but never switch an
-				// existing one to a different reported thread id.
-				if retErr == nil {
-					id := codexOut.SessionID
-					if current := m.session.SessionID(); current != "" && id != current {
-						id = ""
-					}
-					serr = m.session.recordSessionIdentity(id)
+				// Codex identity comes from the validated `--json` stream. Its
+				// publication is deferred until the round's call evidence and
+				// native capture have succeeded (see commitCodexRound below),
+				// so a failed round never publishes a new active identity or
+				// switches an existing one; the raw stream stays in call
+				// evidence.
+				if retErr == nil && runErr == nil {
+					codexCommitPending = true
 				}
 			case cli == intakeNativeClaude && structuredClaude:
 				// Structured stdout is the validated identity source; malformed
@@ -986,7 +983,7 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 				if retErr == nil {
 					retErr = &modelFailure{lf, "session lifecycle record"}
 				}
-			} else if runErr == nil && retErr == nil {
+			} else if cli != intakeNativeCodex && runErr == nil && retErr == nil {
 				// A failed round (malformed/error output, failed capture or
 				// output limit) never confirms the preassigned identity against
 				// its native file: the next round must not treat it as a
@@ -1051,6 +1048,33 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	}
 	if persistFailed && retErr == nil {
 		retErr = &modelFailure{failf("model", "无法保存调用留证"), "call evidence persistence failed"}
+	}
+	if codexCommitPending && retErr == nil && rideSession && cli == intakeNativeCodex {
+		// Publish the Codex round's identity, establishment and model
+		// metadata in one atomic write only after call evidence persisted.
+		// A validation or metadata write failure keeps the older cached and
+		// durable identity/cursor/model and surfaces a record-phase failure;
+		// the already written call record is updated to the truthful error.
+		effectiveModel := model
+		if call != nil {
+			call.mu.Lock()
+			if rec := call.env.Record.Call; rec != nil && rec.Model != "" {
+				effectiveModel = rec.Model
+			}
+			call.mu.Unlock()
+		}
+		if cerr := m.session.commitCodexRound(codexOut.SessionID, model, effectiveModel); cerr != nil {
+			lf := &lifecycleFailure{Phase: "record", Kind: lifecycleResumeFailed,
+				cause: boundedOneLine(redact(cerr.Error(), m.secrets))}
+			retErr = &modelFailure{lf, "session lifecycle record"}
+			outcome = "error"
+			if call != nil {
+				call.setOutcome(outcome, redact(retErr.Error(), m.secrets))
+				if perr := persistCallRetry(call); perr != nil {
+					slog.Warn("intake call archive pending", "reason", "cannot persist failure record")
+				}
+			}
+		}
 	}
 	return reply, retErr
 }

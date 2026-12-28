@@ -608,6 +608,158 @@ echo '{"type":"turn.completed"}'
 	}
 }
 
+// A final call-output persistence failure must not publish the round's new
+// Codex thread id (memory or durable meta), and the parsed raw stream stays
+// in the call evidence captured for the round.
+func TestCodexEntry998CallPersistFailureKeepsInitialIdentityUnpublished(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("filesystem failure fixture requires non-root POSIX modes")
+	}
+	script := issueTestWriteScript(t, "codex", `cat >/dev/null
+mkdir -p "$CODEX_HOME/sessions"
+echo '{"type":"session_meta","payload":{"id":"T-PERSIST"}}' > "$CODEX_HOME/sessions/rollout-1-T-PERSIST.jsonl"
+rm -f "$FAKE_CALL_DIR/record.json"
+mkdir -p "$FAKE_CALL_DIR/record.json"
+mkdir -p "$FAKE_PENDING_DIR"
+echo '{"type":"thread.started","thread_id":"T-PERSIST"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"persisted reply"}}'
+echo '{"type":"turn.completed"}'
+`)
+	mgr := newNativeSessionManager(filepath.Join(t.TempDir(), "sessions"))
+	conv, err := mgr.Conversation("conv-persist", intakeNativeCodex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := protocol.IntakeScope{Channel: protocol.IntakeChannelWeb, Conversation: "conv-persist", User: "u", Project: "demo"}
+	q := dialog.Request{Scope: "scope-persist", Project: "demo", NextVersion: 1, IntakeScope: &scope,
+		Messages: []dialog.Message{{ID: "m-1", Seq: 1, Role: "user", Text: "persist input"}}}
+	rc := newRoundCapture(Config{DataDir: t.TempDir()}, "", q, nil)
+	callDir := spoolDirFor(rc.spool.root, rc.scope, rc.prefix()+":call:01:discussion")
+	t.Setenv("FAKE_CALL_DIR", callDir)
+	t.Setenv("FAKE_PENDING_DIR", pendingEnvelopePath(rc.spool.root, callDir))
+	m := &modelRunner{argv: []string{script, "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"}, timeout: 10 * time.Second, session: conv, capture: rc, requireEvidence: true}
+	_, rerr := m.run(context.Background(), "persist input")
+	if rerr == nil || !strings.Contains(rerr.Error(), "调用留证") {
+		t.Fatalf("want call evidence persistence failure, got %v", rerr)
+	}
+	if got := conv.SessionID(); got != "" {
+		t.Fatalf("call persistence failure published cached identity %q", got)
+	}
+	if meta := metaOnDisk(t, mgr.base, "conv-persist"); meta.SessionID != "" || meta.LastSeenSeq != 0 {
+		t.Fatalf("call persistence failure published durable identity/cursor: %+v", meta)
+	}
+	rc.mu.Lock()
+	if len(rc.calls) != 1 {
+		rc.mu.Unlock()
+		t.Fatalf("calls = %d, want 1", len(rc.calls))
+	}
+	call := rc.calls[0]
+	rc.mu.Unlock()
+	call.mu.Lock()
+	out := call.env.Record.Call.Output
+	call.mu.Unlock()
+	if !strings.Contains(out, `"thread_id":"T-PERSIST"`) || !strings.Contains(out, `"text":"persisted reply"`) {
+		t.Fatalf("raw round evidence was not preserved for the failed persistence: %q", out)
+	}
+}
+
+// A metadata publication failure (state-file verification or the single
+// atomic identity/model write) leaves the cached and durable identity, cursor
+// and model metadata untouched, preserves raw call evidence, and reports a
+// record-phase failure instead of advancing the session.
+func TestCodexEntry998MetadataFailurePreservesIdentityAndRollback(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("permission failure fixture requires non-root POSIX modes")
+	}
+	cases := []struct {
+		name, scope, id, seedID, seedSelector, seedModel string
+		seedSeen                                         int64
+	}{
+		{name: "initial identity unpublished", scope: "conv-meta-initial", id: "T-META"},
+		{name: "older identity and model preserved", scope: "conv-meta-old", id: "T-OLD", seedID: "T-OLD", seedSelector: "new-selector", seedModel: "old-model", seedSeen: 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			script := issueTestWriteScript(t, "codex", `cat >/dev/null
+mkdir -p "$CODEX_HOME/sessions"
+printf '{"type":"session_meta","payload":{"id":"%s","model":"observed-x"}}\n' "$FAKE_THREAD" > "$CODEX_HOME/sessions/rollout-1-$FAKE_THREAD.jsonl"
+printf '{"type":"thread.started","thread_id":"%s"}\n' "$FAKE_THREAD"
+printf '{"type":"item.completed","item":{"type":"agent_message","text":"meta reply"}}\n'
+printf '{"type":"turn.completed"}\n'
+`)
+			t.Setenv("FAKE_THREAD", tc.id)
+			mgr := newNativeSessionManager(filepath.Join(t.TempDir(), "sessions"))
+			conv, err := mgr.Conversation(tc.scope, intakeNativeCodex)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.seedID != "" {
+				stateDir := conv.StateDir()
+				if err := os.MkdirAll(filepath.Join(stateDir, "sessions"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(stateDir, "sessions", "rollout-1-"+tc.seedID+".jsonl"), []byte(`{"type":"session_meta"}`+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				conv.mu.Lock()
+				conv.sessionID = tc.seedID
+				conv.modelSelector = tc.seedSelector
+				conv.model = tc.seedModel
+				conv.seen = tc.seedSeen
+				conv.established = true
+				if err := conv.saveMetaLocked(); err != nil {
+					conv.mu.Unlock()
+					t.Fatal(err)
+				}
+				conv.mu.Unlock()
+			}
+			before := metaOnDisk(t, mgr.base, tc.scope)
+			convRoot := filepath.Dir(conv.StateDir())
+			if err := os.Chmod(convRoot, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			defer os.Chmod(convRoot, 0o700) //nolint:errcheck
+			scope := protocol.IntakeScope{Channel: protocol.IntakeChannelWeb, Conversation: tc.scope, User: "u", Project: "demo"}
+			q := dialog.Request{Scope: "scope-" + tc.scope, Project: "demo", NextVersion: 1, IntakeScope: &scope,
+				Messages: []dialog.Message{{ID: "m-1", Seq: 1, Role: "user", Text: "meta input"}}}
+			rc := newRoundCapture(Config{DataDir: t.TempDir()}, "", q, nil)
+			m := &modelRunner{argv: []string{script, "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-m", "new-selector", "-"}, timeout: 10 * time.Second, session: conv, capture: rc}
+			raw, rerr := m.run(context.Background(), "meta input")
+			if rerr == nil {
+				_ = raw
+				t.Fatal("metadata write failure must surface as a record-phase error")
+			}
+			if !strings.Contains(rerr.Error(), "会话元数据持久化失败") {
+				t.Fatalf("error = %v, want metadata persistence failure", rerr)
+			}
+			if got := conv.SessionID(); got != tc.seedID {
+				t.Fatalf("cached identity = %q, want preserved %q", got, tc.seedID)
+			}
+			if meta := metaOnDisk(t, mgr.base, tc.scope); meta != before {
+				t.Fatalf("durable meta changed on failed publication: got %+v want %+v", meta, before)
+			}
+			conv.mu.Lock()
+			gotSel, gotModel, gotPending := conv.modelSelector, conv.model, conv.pendingRebuild
+			conv.mu.Unlock()
+			if gotSel != before.ModelSelector || gotModel != before.Model || gotPending != before.PendingRebuild {
+				t.Fatalf("cached metadata changed on failed publication: selector=%q model=%q pending=%q", gotSel, gotModel, gotPending)
+			}
+			rc.mu.Lock()
+			call := rc.calls[0]
+			rc.mu.Unlock()
+			call.mu.Lock()
+			out, outcome, cause := call.env.Record.Call.Output, call.env.Record.Call.Outcome, call.env.Record.Call.Cause
+			call.mu.Unlock()
+			if !strings.Contains(out, `"text":"meta reply"`) {
+				t.Fatalf("call evidence lost raw output: %q", out)
+			}
+			if outcome != "error" || !strings.Contains(cause, "会话元数据持久化失败") {
+				t.Fatalf("call evidence outcome=%q cause=%q, want truthful record failure", outcome, cause)
+			}
+		})
+	}
+}
+
 // Direct model-run diagnostics for Codex failures stay bounded, redacted and
 // truthful for malformed output, error events, and stderr with empty stdout.
 // A real Codex warning item (e.g. missing model metadata) before a

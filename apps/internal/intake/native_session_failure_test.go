@@ -343,6 +343,12 @@ func TestNativeSessionMetaPersistFailureSurfaces(t *testing.T) {
 	if err := conv.recordOutput(`{"type":"thread.started","thread_id":"T1"}`); err == nil {
 		t.Fatal("meta persistence failure must surface from recordOutput")
 	}
+	if err := conv.recordSessionIdentity("T2"); err == nil {
+		t.Fatal("meta persistence failure must surface from recordSessionIdentity")
+	}
+	if got := conv.SessionID(); got != "T1" {
+		t.Fatalf("failed identity write must preserve the cached id, got %q", got)
+	}
 }
 
 // A capture failure must not be reported as a clean round: the round fails

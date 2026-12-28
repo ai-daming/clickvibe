@@ -705,9 +705,12 @@ func (c *nativeConversation) recordOutput(rawOut string) error {
 
 // recordSessionIdentity persists the session identity decided by the round's
 // own structured output or preassigned upfront ("" keeps the current one).
+// A persistence failure rolls the cached identity back so memory and the
+// durable record never disagree about the active session.
 func (c *nativeConversation) recordSessionIdentity(id string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	prev := c.sessionID
 	if id != "" {
 		c.sessionID = id
 	}
@@ -715,7 +718,62 @@ func (c *nativeConversation) recordSessionIdentity(id string) error {
 		return nil
 	}
 	if err := c.saveMetaLocked(); err != nil {
+		c.sessionID = prev
 		return fmt.Errorf("会话标识持久化失败: %w", err)
+	}
+	return nil
+}
+
+// commitCodexRound validates and publishes one successful Codex round's
+// identity, establishment and model metadata in a single atomic metadata
+// write. It is called only after the round's call evidence has persisted and
+// its native state has been captured. A state/file validation or metadata
+// write failure leaves the cached and durable identity, cursor, establishment,
+// configured selector, observed model and pending-rebuild mark untouched.
+func (c *nativeConversation) commitCodexRound(identity, selector, observed string) error {
+	if c.cli != intakeNativeCodex {
+		return fmt.Errorf("commitCodexRound only applies to codex")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	nextID := c.sessionID
+	if identity != "" {
+		if nextID != "" && nextID != identity {
+			return fmt.Errorf("Codex 输出会话标识与会话不一致")
+		}
+		nextID = identity
+	}
+	if nextID != "" {
+		file, proven := provenStateFile(c.cli, c.stateDir, nextID)
+		if !proven {
+			return fmt.Errorf("会话状态核对不确定，本轮不确认为已建立")
+		}
+		if file == "" {
+			return fmt.Errorf("会话 %s… 的本地状态文件未出现，本轮不确认为已建立", shortID(nextID))
+		}
+	}
+	prevID, prevEstablished := c.sessionID, c.established
+	prevSelector, prevModel, prevPending := c.modelSelector, c.model, c.pendingRebuild
+	nextSelector := prevSelector
+	if selector != "" {
+		nextSelector = selector
+	}
+	nextModel := prevModel
+	if observed != "" {
+		nextModel = observed
+	}
+	changed := prevModel != "" && observed != "" && prevModel != observed
+	nextPending := prevPending
+	if changed && nextPending == "" {
+		nextPending = "会话模型发生变更，需从对话历史重建"
+	}
+	c.sessionID = nextID
+	c.established = prevEstablished || nextID != ""
+	c.modelSelector, c.model, c.pendingRebuild = nextSelector, nextModel, nextPending
+	if err := c.saveMetaLocked(); err != nil {
+		c.sessionID, c.established = prevID, prevEstablished
+		c.modelSelector, c.model, c.pendingRebuild = prevSelector, prevModel, prevPending
+		return fmt.Errorf("会话元数据持久化失败: %w", err)
 	}
 	return nil
 }
