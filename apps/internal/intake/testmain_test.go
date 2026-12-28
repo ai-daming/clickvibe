@@ -40,14 +40,15 @@ func TestMain(m *testing.M) {
 // fixtureEnvKeys names the fixture channels the fake CLIs read from the
 // model environment; every FAKE_-prefixed name is admitted by prefix.
 var fixtureEnvKeys = map[string]bool{
-	"PROMPT_DUMP": true,
-	"FAKE_LOG":    true,
-	"CALL_LOG":    true,
-	"ARGV_OUT":    true,
-	"JUDGE_DUMP":  true,
-	"TOOLS_DUMP":  true,
-	"REFUSE_FLAG": true,
-	"PI_ENV_OUT":  true,
+	"PROMPT_DUMP":  true,
+	"FAKE_LOG":     true,
+	"CALL_LOG":     true,
+	"ARGV_OUT":     true,
+	"JUDGE_DUMP":   true,
+	"TOOLS_DUMP":   true,
+	"REFUSE_FLAG":  true,
+	"PI_ENV_OUT":   true,
+	"PI_AUTH_DUMP": true,
 }
 
 // fixtureEnvAdmit decides one host variable name for the test fixture

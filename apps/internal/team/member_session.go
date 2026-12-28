@@ -119,7 +119,7 @@ func (s *toolSession) prepareMemberSession(argv []string, cwd string) (*memberSe
 		g.number = m.nativeGeneration
 		t.mu.Unlock()
 		dir := filepath.Join(root, "g"+strconv.Itoa(g.number))
-		envKey, state, err := provisionCLI(cli, func() (string, error) {
+		envKey, state, loginNote, err := provisionCLI(cli, argv, func() (string, error) {
 			if err := os.Mkdir(dir, 0700); os.IsExist(err) {
 				return "", errMemberGenerationExists
 			} else if err != nil {
@@ -134,6 +134,9 @@ func (s *toolSession) prepareMemberSession(argv []string, cwd string) (*memberSe
 			return nil, err
 		}
 		g.envKey, g.dir = envKey, state
+		if loginNote != "" {
+			s.memberSessionNote(g, "env-backed CLI login not mapped: "+loginNote)
+		}
 		break
 	}
 	t.mu.Lock()

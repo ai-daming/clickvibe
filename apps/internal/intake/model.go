@@ -775,8 +775,11 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 		// Env-backed CLI logins stay compatible (#1015): a documented
 		// provider credential variable is mapped into the private state
 		// through the CLI's own file/helper login instead of the process
-		// environment. An existing provisioned file login always governs.
-		if err := procenv.ProvisionEnvLogin(cli, stateDir); err != nil {
+		// environment. An existing provisioned file login always governs;
+		// Pi maps only the provider this call's own argv names. An
+		// unmapped-login diagnostic is a team-path note; the mapping itself
+		// is asserted by the env-login tests.
+		if _, err := procenv.ProvisionEnvLogin(cli, stateDir, ep.Args); err != nil {
 			return fail("error", causef("model", m.secrets, err))
 		}
 	}

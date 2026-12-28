@@ -13,7 +13,7 @@ import (
 func TestProvisionEnvLoginCodexWritesPrivateAuth(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "synthetic-key-1015")
 	state := t.TempDir()
-	if err := ProvisionEnvLogin("codex", state); err != nil {
+	if _, err := ProvisionEnvLogin("codex", state, nil); err != nil {
 		t.Fatalf("ProvisionEnvLogin: %v", err)
 	}
 	data, err := os.ReadFile(filepath.Join(state, "auth.json"))
@@ -36,7 +36,7 @@ func TestProvisionEnvLoginCodexKeepsExistingFileLogin(t *testing.T) {
 	if err := os.WriteFile(existing, []byte(`{"OPENAI_API_KEY":"file-login"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := ProvisionEnvLogin("codex", state); err != nil {
+	if _, err := ProvisionEnvLogin("codex", state, nil); err != nil {
 		t.Fatalf("ProvisionEnvLogin: %v", err)
 	}
 	data, _ := os.ReadFile(existing)
@@ -45,10 +45,17 @@ func TestProvisionEnvLoginCodexKeepsExistingFileLogin(t *testing.T) {
 	}
 }
 
+// TestProvisionEnvLoginClaudeHelperProducesTheKey: the settings.json
+// apiKeyHelper value is a shell command; executed the way the CLI runs it
+// (through a shell), it yields the key — including a state path containing
+// spaces, which proves the command quoting.
 func TestProvisionEnvLoginClaudeHelperProducesTheKey(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-1015")
-	state := t.TempDir()
-	if err := ProvisionEnvLogin("claude", state); err != nil {
+	state := filepath.Join(t.TempDir(), "state dir with spaces")
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProvisionEnvLogin("claude", state, nil); err != nil {
 		t.Fatalf("ProvisionEnvLogin: %v", err)
 	}
 	var settings struct {
@@ -58,28 +65,29 @@ func TestProvisionEnvLoginClaudeHelperProducesTheKey(t *testing.T) {
 	if err != nil || json.Unmarshal(data, &settings) != nil || settings.APIKeyHelper == "" {
 		t.Fatalf("settings.json: %q %v", data, err)
 	}
-	if !filepath.IsAbs(settings.APIKeyHelper) {
-		t.Fatalf("apiKeyHelper is not absolute: %q", settings.APIKeyHelper)
+	if runtime.GOOS != "windows" && !strings.HasPrefix(settings.APIKeyHelper, "'") {
+		t.Fatalf("apiKeyHelper command is not shell-quoted: %q", settings.APIKeyHelper)
 	}
-	// The helper executes as a real process and prints the key from the
-	// private file — the exact mechanism the CLI uses at request time.
-	out, err := runHelper(t, settings.APIKeyHelper, state)
-	if err != nil || strings.TrimSpace(out) != "synthetic-anthropic-1015" {
-		t.Fatalf("helper output: %q %v", out, err)
+	// One authoritative helper: the installed file is exactly what the
+	// command names once unquoted.
+	unquoted := strings.Trim(settings.APIKeyHelper, `"'`)
+	if unquoted != claudeHelperFile(state) {
+		t.Fatalf("settings command %q does not name the installed helper %q", settings.APIKeyHelper, claudeHelperFile(state))
 	}
-}
-
-func runHelper(t *testing.T, helper, state string) (string, error) {
-	t.Helper()
-	cmd := exec.Command("/bin/sh", helper)
+	if _, err := os.Stat(unquoted); err != nil {
+		t.Fatalf("installed helper: %v", err)
+	}
 	if runtime.GOOS == "windows" {
-		cmd = exec.Command("cmd", "/c", helper)
+		t.Skip("POSIX helper execution")
 	}
-	// No CLAUDE_CONFIG_DIR in the child environment on purpose: the helper
-	// must locate its key file through the invoked script path.
-	cmd.Env = nil
-	out, err := cmd.Output()
-	return string(out), err
+	helper := exec.Command("sh", "-c", settings.APIKeyHelper)
+	out, err := helper.Output()
+	if err != nil || !strings.Contains(string(out), "synthetic-anthropic-1015") {
+		t.Fatalf("apiKeyHelper output: %q %v", out, err)
+	}
+	if info, err := os.Stat(filepath.Join(state, "api-key")); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("api-key mode: %v %v", info, err)
+	}
 }
 
 func TestProvisionEnvLoginClaudeKeepsExistingFileLogin(t *testing.T) {
@@ -89,7 +97,7 @@ func TestProvisionEnvLoginClaudeKeepsExistingFileLogin(t *testing.T) {
 	if err := os.WriteFile(existing, []byte(`{"apiKeyHelper":"host-helper.sh"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := ProvisionEnvLogin("claude", state); err != nil {
+	if _, err := ProvisionEnvLogin("claude", state, nil); err != nil {
 		t.Fatalf("ProvisionEnvLogin: %v", err)
 	}
 	data, _ := os.ReadFile(existing)
@@ -115,7 +123,7 @@ func TestProvisionEnvLoginClaudeAugmentsSettingsWithoutLogin(t *testing.T) {
 	if err := os.Symlink(hostSettings, settings); err != nil {
 		t.Skipf("symlink unavailable: %v", err)
 	}
-	if err := ProvisionEnvLogin("claude", state); err != nil {
+	if _, err := ProvisionEnvLogin("claude", state, nil); err != nil {
 		t.Fatalf("ProvisionEnvLogin: %v", err)
 	}
 	var doc map[string]json.RawMessage
@@ -135,13 +143,34 @@ func TestProvisionEnvLoginClaudeAugmentsSettingsWithoutLogin(t *testing.T) {
 	}
 }
 
+// A literal `null` settings file parses into a nil map without an error;
+// augmentation must treat it as empty configuration, never panic.
+func TestProvisionEnvLoginClaudeNullSettingsDoesNotPanic(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-1015")
+	state := t.TempDir()
+	if err := os.WriteFile(filepath.Join(state, "settings.json"), []byte(`null`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProvisionEnvLogin("claude", state, nil); err != nil {
+		t.Fatalf("ProvisionEnvLogin: %v", err)
+	}
+	var doc map[string]json.RawMessage
+	data, err := os.ReadFile(filepath.Join(state, "settings.json"))
+	if err != nil || json.Unmarshal(data, &doc) != nil {
+		t.Fatalf("augmented settings.json: %q %v", data, err)
+	}
+	if string(doc["apiKeyHelper"]) == "" {
+		t.Fatalf("null settings was not augmented: %q", data)
+	}
+}
+
 func TestProvisionEnvLoginClaudeCredentialsFileGoverns(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-1015")
 	state := t.TempDir()
 	if err := os.WriteFile(filepath.Join(state, ".credentials.json"), []byte(`{"claudeAiOauth":"file"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := ProvisionEnvLogin("claude", state); err != nil {
+	if _, err := ProvisionEnvLogin("claude", state, nil); err != nil {
 		t.Fatalf("ProvisionEnvLogin: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(state, "settings.json")); err == nil {
@@ -149,33 +178,93 @@ func TestProvisionEnvLoginClaudeCredentialsFileGoverns(t *testing.T) {
 	}
 }
 
-func TestProvisionEnvLoginPiWritesProviderAuth(t *testing.T) {
+func TestProvisionEnvLoginPiWritesNamedProviderOnly(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-1015")
 	t.Setenv("OPENAI_API_KEY", "synthetic-openai-1015")
 	t.Setenv("DEEPSEEK_API_KEY", "synthetic-deepseek-1015")
+	// The provider the launch argv itself names governs: the other host
+	// keys are dormant credentials for this identity and never enter it.
+	for _, argv := range [][]string{
+		{"pi", "-p", "--provider", "anthropic", "--model", "claude-x"},
+		{"pi", "-p", "--model", "anthropic/claude-sonnet-4:high"},
+	} {
+		t.Run(strings.Join(argv, " "), func(t *testing.T) {
+			state := t.TempDir()
+			note, err := ProvisionEnvLogin("pi", state, argv)
+			if err != nil || note != "" {
+				t.Fatalf("ProvisionEnvLogin: note %q error %v", note, err)
+			}
+			data, err := os.ReadFile(filepath.Join(state, "auth.json"))
+			if err != nil {
+				t.Fatalf("auth.json: %v", err)
+			}
+			var doc map[string]struct {
+				Type string `json:"type"`
+				Key  string `json:"key"`
+			}
+			if err := json.Unmarshal(data, &doc); err != nil {
+				t.Fatalf("auth.json parse: %v", err)
+			}
+			if doc["anthropic"].Type != "api_key" || doc["anthropic"].Key != "synthetic-anthropic-1015" {
+				t.Fatalf("anthropic credential: %+v", doc["anthropic"])
+			}
+			if _, ok := doc["openai"]; ok {
+				t.Fatalf("dormant host OPENAI_API_KEY entered the identity: %+v", doc)
+			}
+			if _, ok := doc["deepseek"]; ok {
+				t.Fatalf("dormant host DEEPSEEK_API_KEY entered the identity: %+v", doc)
+			}
+		})
+	}
+}
+
+func TestProvisionEnvLoginPiWithoutNamedProviderNotesAndSkips(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-1015")
 	state := t.TempDir()
-	if err := ProvisionEnvLogin("pi", state); err != nil {
+	note, err := ProvisionEnvLogin("pi", state, []string{"pi", "-p"})
+	if err != nil {
 		t.Fatalf("ProvisionEnvLogin: %v", err)
 	}
-	data, err := os.ReadFile(filepath.Join(state, "auth.json"))
+	if note == "" {
+		t.Fatal("an unmapped pending env login produced no diagnostic note")
+	}
+	if strings.Contains(note, "synthetic-anthropic-1015") {
+		t.Fatalf("the diagnostic note quotes a credential value: %q", note)
+	}
+	if _, err := os.Stat(filepath.Join(state, "auth.json")); !os.IsNotExist(err) {
+		t.Fatalf("auth.json written without a named provider: %v", err)
+	}
+}
+
+func TestProvisionEnvLoginPiUnknownProviderNotesAndSkips(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-1015")
+	state := t.TempDir()
+	note, err := ProvisionEnvLogin("pi", state, []string{"pi", "-p", "--provider", "google-vertex", "--model", "x"})
 	if err != nil {
-		t.Fatalf("auth.json: %v", err)
+		t.Fatalf("ProvisionEnvLogin: %v", err)
 	}
-	var doc map[string]struct {
-		Type string `json:"type"`
-		Key  string `json:"key"`
+	if note == "" || !strings.Contains(note, "google-vertex") {
+		t.Fatalf("an unknown provider produced no evidence-bearing note: %q", note)
 	}
-	if err := json.Unmarshal(data, &doc); err != nil {
-		t.Fatalf("auth.json parse: %v", err)
+	if _, err := os.Stat(filepath.Join(state, "auth.json")); !os.IsNotExist(err) {
+		t.Fatalf("auth.json written for an undocumented provider: %v", err)
 	}
-	if doc["anthropic"].Type != "api_key" || doc["anthropic"].Key != "synthetic-anthropic-1015" {
-		t.Fatalf("anthropic credential: %+v", doc["anthropic"])
+}
+
+func TestProvisionEnvLoginPiNamedProviderWithoutEnvKeyDoesNothing(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	state := t.TempDir()
+	note, err := ProvisionEnvLogin("pi", state, []string{"pi", "-p", "--provider", "openai"})
+	if err != nil || note != "" {
+		t.Fatalf("ProvisionEnvLogin: note %q error %v", note, err)
 	}
-	if doc["openai"].Key != "synthetic-openai-1015" || doc["deepseek"].Key != "synthetic-deepseek-1015" {
-		t.Fatalf("provider credentials: %+v", doc)
+	entries, err := os.ReadDir(state)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := doc["azure"]; ok {
-		t.Fatalf("provider needing extra configuration was mapped: %+v", doc)
+	if len(entries) != 0 {
+		t.Fatalf("state written without a matching env credential: %v", entries)
 	}
 }
 
@@ -186,7 +275,7 @@ func TestProvisionEnvLoginPiKeepsExistingAuth(t *testing.T) {
 	if err := os.WriteFile(existing, []byte(`{"zai":{"type":"api_key","key":"file-login"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := ProvisionEnvLogin("pi", state); err != nil {
+	if _, err := ProvisionEnvLogin("pi", state, []string{"pi", "-p", "--provider", "anthropic"}); err != nil {
 		t.Fatalf("ProvisionEnvLogin: %v", err)
 	}
 	data, _ := os.ReadFile(existing)
@@ -200,8 +289,8 @@ func TestProvisionEnvLoginWithoutAmbientCredentialDoesNothing(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	state := t.TempDir()
 	for _, cli := range []string{"codex", "claude", "pi", "unknown"} {
-		if err := ProvisionEnvLogin(cli, state); err != nil {
-			t.Fatalf("%s: %v", cli, err)
+		if note, err := ProvisionEnvLogin(cli, state, nil); err != nil || note != "" {
+			t.Fatalf("%s: note %q error %v", cli, note, err)
 		}
 	}
 	entries, err := os.ReadDir(state)

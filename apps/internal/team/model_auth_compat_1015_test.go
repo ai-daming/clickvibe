@@ -17,11 +17,14 @@ package team
 //     passing them in the model environment would hand the credentials to
 //     the CLI's own shell tool and hooks, which the invariant "model auth
 //     material stays with its identity" forbids. The supported per-identity
-//     mechanism is procenv.ProvisionEnvLogin, which maps a documented
-//     environment login into the private state directory through the CLI's
-//     own native file/helper login (Codex auth.json, Claude settings.json
-//     apiKeyHelper, Pi auth.json) whenever the provisioned state carries
-//     no file login of its own;
+//     mechanism is procenv.ProvisionEnvLogin, called inside provisionCLI —
+//     the one authoritative fresh-state boundary shared by ephemeral
+//     launches and member native-session generations — which maps a
+//     documented environment login into the private state directory
+//     through the CLI's own native file/helper login (Codex auth.json,
+//     Claude settings.json apiKeyHelper, Pi auth.json for the provider the
+//     launch argv names) whenever the provisioned state carries no file
+//     login of its own;
 //   - the fixture subprocess shell (a stand-in: it is not the CLI-native
 //     Bash tool, it only proves what a native shell child would inherit)
 //     inherits the same filtered environment: no provider credential, no
@@ -40,7 +43,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	"github.com/ai-daming/clickvibe/apps/internal/sandboxtest"
 )
 
@@ -160,14 +162,12 @@ func TestMemberModelLaunchCodexEnvKeyLogin(t *testing.T) {
 
 	cli := fakeModelCLI(t)
 	tm := &team{dir: t.TempDir()}
-	key, state, err := privateCLI(tm.dir, []string{"codex", "exec"})
+	key, state, _, err := privateCLI(tm.dir, []string{"codex", "exec"})
 	if err != nil {
 		t.Fatalf("privateCLI: %v", err)
 	}
-	// The same mapping call the launch path performs (session.go).
-	if err := procenv.ProvisionEnvLogin("codex", state); err != nil {
-		t.Fatalf("ProvisionEnvLogin: %v", err)
-	}
+	// The mapping happened inside privateCLI at the shared state boundary;
+	// the fresh state already carries the provisioned file login.
 	if _, err := os.Stat(filepath.Join(state, "auth.json")); err != nil {
 		t.Fatalf("provisioned env-login auth.json: %v", err)
 	}
@@ -202,12 +202,9 @@ func TestMemberModelLaunchClaudeEnvKeyLogin(t *testing.T) {
 
 	cli := fakeModelCLI(t)
 	tm := &team{dir: t.TempDir()}
-	key, state, err := privateCLI(tm.dir, []string{"claude", "-p"})
+	key, state, _, err := privateCLI(tm.dir, []string{"claude", "-p"})
 	if err != nil {
 		t.Fatalf("privateCLI: %v", err)
-	}
-	if err := procenv.ProvisionEnvLogin("claude", state); err != nil {
-		t.Fatalf("ProvisionEnvLogin: %v", err)
 	}
 	var settings struct {
 		APIKeyHelper string `json:"apiKeyHelper"`
@@ -219,9 +216,10 @@ func TestMemberModelLaunchClaudeEnvKeyLogin(t *testing.T) {
 	modelDump, childDump, launchDir := launchFakeMemberModel(t, cli, key, state)
 	assertCompatEnv(t, modelDump, "model process", key, state, launchDir)
 	assertCompatEnv(t, childDump, "fixture subprocess shell", key, state, launchDir)
-	// The helper mechanism the CLI itself uses: executed as a real
-	// subprocess with the launch environment, it yields the key.
-	helper := exec.Command(settings.APIKeyHelper)
+	// The helper mechanism the CLI itself uses: executed as a real shell
+	// command with the launch environment, it yields the key — the settings
+	// value is a quoted shell command, so a state path with spaces works.
+	helper := exec.Command("sh", "-c", settings.APIKeyHelper)
 	helper.Env = append(os.Environ(), key+"="+state)
 	out, err := helper.Output()
 	if err != nil || !strings.Contains(string(out), "synthetic-anthropic-envlogin-1015") {
@@ -251,16 +249,18 @@ func TestMemberModelLaunchPiEnvKeyLogin(t *testing.T) {
 
 	cli := fakeModelCLI(t)
 	tm := &team{dir: t.TempDir()}
-	key, state, err := privateCLI(tm.dir, []string{"pi", "-p"})
+	// Pi maps only the provider this launch argv itself names; the ambient
+	// OPENAI_API_KEY is a dormant credential for this identity.
+	key, state, _, err := privateCLI(tm.dir, []string{"pi", "-p", "--provider", "anthropic", "--model", "anthropic/claude-sonnet-4"})
 	if err != nil {
 		t.Fatalf("privateCLI: %v", err)
-	}
-	if err := procenv.ProvisionEnvLogin("pi", state); err != nil {
-		t.Fatalf("ProvisionEnvLogin: %v", err)
 	}
 	data, err := os.ReadFile(filepath.Join(state, "auth.json"))
 	if err != nil || !strings.Contains(string(data), "synthetic-pi-envlogin-1015") {
 		t.Fatalf("provisioned pi auth.json: %q %v", data, err)
+	}
+	if strings.Contains(string(data), "ambient-openai") {
+		t.Fatalf("a dormant host credential entered the Pi identity: %q", data)
 	}
 	modelDump, childDump, launchDir := launchFakeMemberModel(t, cli, key, state)
 	assertCompatEnv(t, modelDump, "model process", key, state, launchDir)
@@ -293,13 +293,13 @@ func TestMemberModelLaunchCodexFileLogin(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "ambient-openai")
 	t.Setenv("HOST_UNRELATED", "unrelated")
 
-	if _, _, err := provisionCLI(nativeCLICodex, func() (string, error) {
+	if _, _, _, err := provisionCLI(nativeCLICodex, nil, func() (string, error) {
 		return "", os.ErrNotExist
 	}); !os.IsNotExist(err) {
 		t.Fatalf("provisionCLI probe: %v", err)
 	}
 	tm := &team{dir: t.TempDir()}
-	key, state, err := privateCLI(tm.dir, []string{"codex", "exec"})
+	key, state, _, err := privateCLI(tm.dir, []string{"codex", "exec"})
 	if err != nil {
 		t.Fatalf("privateCLI: %v", err)
 	}
@@ -352,7 +352,7 @@ func TestMemberModelLaunchClaudeConfigDirLogin(t *testing.T) {
 	t.Setenv("HOST_UNRELATED", "unrelated")
 
 	tm := &team{dir: t.TempDir()}
-	key, state, err := privateCLI(tm.dir, []string{"claude", "-p"})
+	key, state, _, err := privateCLI(tm.dir, []string{"claude", "-p"})
 	if err != nil {
 		t.Fatalf("privateCLI: %v", err)
 	}
@@ -430,7 +430,7 @@ func TestMemberModelLaunchInsideRealSandbox(t *testing.T) {
 	if err != nil {
 		t.Fatalf("memberEnv: %v", err)
 	}
-	key, state, err := privateCLI(tm.dir, []string{"codex", "exec"})
+	key, state, _, err := privateCLI(tm.dir, []string{"codex", "exec"})
 	if err != nil {
 		t.Fatalf("privateCLI: %v", err)
 	}

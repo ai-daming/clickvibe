@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
-	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 )
 
 func (s *toolSession) handler() modeltools.Handler {
@@ -79,25 +78,21 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 				"legacy persistence-disable flag(s) "+strings.Join(removed, " ")+" removed from the launch argv; native session capture is mandatory")
 		}
 	}
-	var key, state string
+	var key, state, loginNote string
 	if s.native != nil {
 		key, state = s.native.envKey, s.native.dir
 	} else {
 		if note := prepareCodexOAuth(s.ctx, ep.Args, lockDir); note != "" && s.team.sink != nil {
 			_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "note", "", note)
 		}
-		key, state, err = privateCLI(s.team.dir, ep.Args)
+		key, state, loginNote, err = privateCLI(s.team.dir, ep.Args)
 		if err != nil {
 			return operation{}, "", fmt.Errorf("CLI state: %s", redactSecrets(oneLine(err.Error())))
 		}
-		// Env-backed CLI logins stay compatible (#1015): a documented
-		// provider credential variable is mapped into the fresh private
-		// state through the CLI's own file/helper login instead of the
-		// process environment, so project scripts never inherit it.
-		if state != "" {
-			if err := procenv.ProvisionEnvLogin(nativeCLIFor(ep.Args), state); err != nil {
-				return operation{}, "", fmt.Errorf("CLI state: %s", redactSecrets(oneLine(err.Error())))
-			}
+		// Provisioning happens inside privateCLI at the shared state
+		// boundary (#1015); surface its bounded unmapped-login diagnostic.
+		if loginNote != "" && s.team.sink != nil {
+			_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "note", "", loginNote)
 		}
 	}
 	if s.native != nil && s.handoff == nil {

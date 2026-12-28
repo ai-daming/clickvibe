@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 )
 
 // Environment-variable CLI logins under the closed base environment
@@ -22,8 +23,15 @@ import (
 //     variable would be). When the provisioned settings.json carries other
 //     configuration but no login of its own, a private augmented copy
 //     gains the apiKeyHelper and the host file is never touched.
-//   - pi:     the provider's primary API-key variable -> auth.json
-//     {"<provider>": {"type": "api_key", "key": ...}}
+//   - pi:     the provider the launch argv actually names (--provider, or
+//     a provider/id --model/--models pattern) -> that provider's primary
+//     API-key variable -> auth.json {"<provider>": {"type": "api_key",
+//     "key": ...}}. Only the named provider's key is mapped: keys of other
+//     providers present in the host environment are dormant credentials
+//     for this identity and never enter its state (Pi's own credential
+//     precedence — runtime --api-key, stored auth.json, models.json
+//     apiKey, then the provider's environment variables — is keyed on the
+//     selected model's provider).
 //
 // ProvisionEnvLogin runs only when the private state directory carries no
 // file-based login of its own: an existing provisioned auth.json or
@@ -33,16 +41,23 @@ import (
 // ANTHROPIC_AUTH_TOKEN or CLAUDE_CODE_OAUTH_TOKEN) have no native
 // file/helper equivalent that stays out of child-process environments and
 // are intentionally left out.
-func ProvisionEnvLogin(cli, state string) error {
+//
+// The returned note is a bounded, secret-safe diagnostic for a Pi env
+// login that could not be mapped despite provider credentials being
+// present in the host environment (the launch argv names no provider, or
+// names one without a documented API-key variable). It explains why an
+// otherwise expected login stays unmapped; an empty note means either
+// nothing was pending or the mapping succeeded.
+func ProvisionEnvLogin(cli, state string, argv []string) (string, error) {
 	switch cli {
 	case "codex":
-		return provisionCodexEnvLogin(state)
+		return "", provisionCodexEnvLogin(state)
 	case "claude":
-		return provisionClaudeEnvLogin(state)
+		return "", provisionClaudeEnvLogin(state)
 	case "pi":
-		return provisionPiEnvLogin(state)
+		return provisionPiEnvLogin(state, argv)
 	}
-	return nil
+	return "", nil
 }
 
 func stateHas(state, name string) bool {
@@ -98,6 +113,11 @@ func provisionClaudeEnvLogin(state string) error {
 		if err := json.Unmarshal(host, &doc); err != nil {
 			return fmt.Errorf("parse settings.json: %w", err)
 		}
+		if doc == nil {
+			// A literal `null` settings file parses into a nil map without an
+			// error; treat it as an empty configuration, never panic on it.
+			doc = map[string]json.RawMessage{}
+		}
 		if raw, ok := doc["apiKeyHelper"]; ok && string(raw) != "" && string(raw) != "null" && string(raw) != `""` {
 			return nil // the settings file configures its own login
 		}
@@ -107,7 +127,7 @@ func provisionClaudeEnvLogin(state string) error {
 		if err := writeClaudeHelperFiles(state, key); err != nil {
 			return err
 		}
-		doc["apiKeyHelper"], _ = json.Marshal(claudeHelperPath(state))
+		doc["apiKeyHelper"], _ = json.Marshal(claudeHelperCommand(state))
 		body, err := json.Marshal(doc)
 		if err != nil {
 			return err
@@ -120,12 +140,35 @@ func provisionClaudeEnvLogin(state string) error {
 	if err := writeClaudeHelperFiles(state, key); err != nil {
 		return err
 	}
-	helper := claudeHelperPath(state)
-	body, err := json.Marshal(map[string]string{"apiKeyHelper": helper})
+	body, err := json.Marshal(map[string]string{"apiKeyHelper": claudeHelperCommand(state)})
 	if err != nil {
 		return err
 	}
 	return writePrivateFile(settingsPath, string(body), 0o600)
+}
+
+// claudeHelperFile names the helper script installed in the private state
+// directory — the one authoritative per-OS helper name, so the installed
+// file and the settings.json command can never disagree. The helper reads
+// the api-key file sitting next to itself through the invoked script path,
+// whether or not CLAUDE_CONFIG_DIR is in the helper's environment.
+func claudeHelperFile(state string) string {
+	if runtime.GOOS == "windows" {
+		return filepath.Join(state, "api-key-helper.cmd")
+	}
+	return filepath.Join(state, "api-key-helper.sh")
+}
+
+// claudeHelperCommand renders the apiKeyHelper settings value. The CLI
+// executes that value as a shell command, so a state path containing
+// spaces must arrive quoted: single-quoted for the POSIX shell, double-quoted
+// for the Windows command interpreter.
+func claudeHelperCommand(state string) string {
+	path := claudeHelperFile(state)
+	if runtime.GOOS == "windows" {
+		return `"` + path + `"`
+	}
+	return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'"
 }
 
 // writeClaudeHelperFiles installs the private api-key file and the
@@ -134,25 +177,13 @@ func writeClaudeHelperFiles(state, key string) error {
 	if err := writePrivateFile(filepath.Join(state, "api-key"), key, 0o600); err != nil {
 		return err
 	}
-	helper := claudeHelperPath(state)
-	// Self-locating through the invoked script path: the key file sits next
-	// to the helper, whether or not CLAUDE_CONFIG_DIR is in the helper's
-	// environment.
 	helperBody := "#!/bin/sh\ncat \"$(dirname \"$0\")/api-key\"\n"
 	helperMode := os.FileMode(0o700)
 	if runtime.GOOS == "windows" {
-		helper = filepath.Join(state, "api-key-helper.cmd")
 		helperBody = "@type \"%~dp0api-key\"\r\n"
 		helperMode = 0o644
 	}
-	return writePrivateFile(helper, helperBody, helperMode)
-}
-
-// claudeHelperPath names the apiKeyHelper command inside the private state
-// directory (the Unix form). The helper reads the api-key file sitting next
-// to itself through the invoked script path.
-func claudeHelperPath(state string) string {
-	return filepath.Join(state, "api-key-helper.sh")
+	return writePrivateFile(claudeHelperFile(state), helperBody, helperMode)
 }
 
 // piEnvKeyLogins maps the documented Pi environment API-key logins to the
@@ -196,22 +227,86 @@ var piEnvKeyLogins = map[string]string{
 	"qwen-token-plan-cn":    "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY",
 }
 
-func provisionPiEnvLogin(state string) error {
+// provisionPiEnvLogin maps only the launch argv's own provider key. The
+// returned note explains a pending-but-unmapped env login; it never names
+// or quotes a credential value.
+func provisionPiEnvLogin(state string, argv []string) (string, error) {
 	if stateHas(state, "auth.json") {
-		return nil
+		return "", nil
 	}
-	doc := map[string]map[string]string{}
-	for provider, envKey := range piEnvKeyLogins {
-		if key := os.Getenv(envKey); key != "" {
-			doc[provider] = map[string]string{"type": "api_key", "key": key}
+	provider := piArgvProvider(argv)
+	if provider == "" {
+		if piAnyEnvKeySet() {
+			return "Pi launch argv names no provider (--provider or a provider/id model pattern); provider API-key environment logins stay unmapped for this identity", nil
 		}
+		return "", nil
 	}
-	if len(doc) == 0 {
-		return nil
+	envKey, ok := piEnvKeyLogins[provider]
+	if !ok {
+		if piAnyEnvKeySet() {
+			return fmt.Sprintf("Pi provider %.64q has no documented API-key environment login; not mapped for this identity", provider), nil
+		}
+		return "", nil
+	}
+	key := os.Getenv(envKey)
+	if key == "" {
+		return "", nil
+	}
+	doc := map[string]map[string]string{
+		provider: {"type": "api_key", "key": key},
 	}
 	body, err := json.Marshal(doc)
 	if err != nil {
-		return err
+		return "", err
 	}
-	return writePrivateFile(filepath.Join(state, "auth.json"), string(body), 0o600)
+	return "", writePrivateFile(filepath.Join(state, "auth.json"), string(body), 0o600)
+}
+
+// piArgvProvider resolves the provider a Pi launch argv itself names,
+// following the installed Pi CLI contract: `--provider <name>` restricts
+// the model lookup to one provider, and `--model`/`--models` patterns
+// accept a `provider/id` form (with an optional `:<thinking>` suffix after
+// the id). An argv that names no provider resolves to "" — Pi then runs on
+// its configured default model, whose provider is a configuration fact
+// this mapping never guesses.
+func piArgvProvider(argv []string) string {
+	for i := 0; i < len(argv); i++ {
+		if i > 0 && argv[i] == "--" {
+			break
+		}
+		switch {
+		case argv[i] == "--provider" && i+1 < len(argv):
+			return piBoundProvider(argv[i+1])
+		case strings.HasPrefix(argv[i], "--provider="):
+			return piBoundProvider(strings.TrimPrefix(argv[i], "--provider="))
+		case (argv[i] == "--model" || argv[i] == "--models") && i+1 < len(argv):
+			pattern := strings.SplitN(argv[i+1], ",", 2)[0]
+			if provider, _, ok := strings.Cut(pattern, "/"); ok {
+				return piBoundProvider(provider)
+			}
+		}
+	}
+	return ""
+}
+
+// piBoundProvider keeps a resolved provider name bounded and secret-safe
+// for diagnostics.
+func piBoundProvider(value string) string {
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r < 0x20 {
+			return -1
+		}
+		return r
+	}, value))
+}
+
+// piAnyEnvKeySet reports whether any documented provider API-key variable
+// carries a value in this process.
+func piAnyEnvKeySet() bool {
+	for _, envKey := range piEnvKeyLogins {
+		if os.Getenv(envKey) != "" {
+			return true
+		}
+	}
+	return false
 }
