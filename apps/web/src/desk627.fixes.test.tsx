@@ -5,7 +5,7 @@ import { useState } from 'react'
 import Workspace from './components/Workspace'
 import { resetPendingWritesForTest } from './components/intakeOperation'
 import ChatPane from './components/ChatPane'
-import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { openFixtureButton, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import { convTitle } from './lib/derive'
 import { newClientRef } from './lib/attachments'
 import { apiGet } from './api/client'
@@ -69,7 +69,7 @@ describe('#727 waiting reply attachment scope', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '答复：选 A 方案')
     expect(screen.queryByRole('button', { name: '添加引用' })).not.toBeInTheDocument()
@@ -108,7 +108,7 @@ describe('#727 waiting reply attachment scope', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const input = await screen.findByLabelText('需求讨论输入框')
     expect(await screen.findByRole('link', { name: 'https://example.com/historical.txt' }))
       .toHaveAttribute('href', 'https://example.com/historical.txt')
@@ -167,7 +167,7 @@ describe('#730/#729 approve scoping and conflicts', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     await screen.findByTestId('delivery-approval-card')
     const buttons = await screen.findAllByRole('button', { name: '批准交付' })
     await user.click(buttons[0])
@@ -216,7 +216,7 @@ describe('#730/#729 approve scoping and conflicts', () => {
     )
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const buttons = await screen.findAllByRole('button', { name: '批准交付' })
     await user.click(buttons[0]) // held in flight
     // Switch to B while A's approve is still pending.
@@ -253,7 +253,7 @@ describe('#730/#729 approve scoping and conflicts', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const buttons = await screen.findAllByRole('button', { name: '批准交付' })
     await user.click(buttons[0]) // left entry: response lost
     expect(await screen.findByRole('alert')).toHaveTextContent('网络异常')
@@ -291,7 +291,7 @@ describe('#730/#729 approve scoping and conflicts', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const canvasCard = await screen.findByTestId('canvas-delivery')
     const buttons = await screen.findAllByRole('button', { name: '批准交付' })
     const itemsBefore = fetchMock.mock.calls.filter(([p]) => String(p).includes('/api/items')).length
@@ -340,7 +340,7 @@ describe('#730/#729 approve scoping and conflicts', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     await user.click((await screen.findAllByRole('button', { name: '批准交付' }))[0])
     expect(await screen.findByRole('alert')).toHaveTextContent('没有执行此操作的权限')
     // The candidate advances server-side; the next poll delivers the new
@@ -389,7 +389,7 @@ describe('#730/#729 approve scoping and conflicts', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '答复：选 A 方案')
     // #953: the waiting reply is the explicit 「答复问题」 gesture.
@@ -421,7 +421,7 @@ describe('#729 request identity across unknown outcomes', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '补充边界情况')
     await user.click(screen.getByRole('button', { name: '发送' }))
@@ -473,7 +473,7 @@ describe('#729 request identity across unknown outcomes', () => {
     const user = userEvent.setup()
     try {
       render(<Workspace />)
-      await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+      await user.click(await openFixtureButton(/#42 登录页记住我/))
       const input = await screen.findByLabelText('需求讨论输入框')
       await user.type(input, '答复：选 A 方案')
       // The waiting reply is the explicit gesture; the public write keeps
@@ -543,7 +543,7 @@ describe('#729 request identity across unknown outcomes', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '按截图改')
     await user.upload(within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'), new File(['png'], 'shot.png', { type: 'image/png' }))
@@ -595,7 +595,7 @@ describe('#729 request identity across unknown outcomes', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '答复：按截图改')
     const picker = within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件')
@@ -624,7 +624,7 @@ describe('#729 request identity across unknown outcomes', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '按截图改')
     await user.upload(within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'), new File(['png'], 'shot.png', { type: 'image/png' }))

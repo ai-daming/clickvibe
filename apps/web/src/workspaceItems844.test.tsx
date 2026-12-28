@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import Workspace from './components/Workspace'
 import type { Item } from './api/types'
-import { jsonResponse, makeItem } from './test/helpers'
+import { flushInitialLoad, jsonResponse, makeItem } from './test/helpers'
 
 // Workspace regressions for #844: a missing/invalid items array is never
 // accepted as an empty refresh (the previous same-scope result stays behind
@@ -46,7 +46,8 @@ async function openGraph(itemsState: { list: Item[]; malformed: boolean }) {
   })
   vi.stubGlobal('fetch', fetchMock)
   render(<Workspace />)
-  fireEvent.click(await screen.findByRole('button', { name: '工单列表' }))
+  await flushInitialLoad()
+  fireEvent.click(screen.getByRole('button', { name: '工单列表' }))
   await waitFor(() => expect(screen.getByTestId('project-toggle-graph')).toBeTruthy())
   fireEvent.click(screen.getByTestId('project-toggle-graph'))
   await waitFor(() => expect(screen.getByTestId('dependency-graph')).toBeTruthy())
