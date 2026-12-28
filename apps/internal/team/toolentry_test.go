@@ -768,6 +768,158 @@ func TestToolchainPrivateEnvOverridesAmbientConfig(t *testing.T) {
 	}
 }
 
+// fakeHostFamily writes a silent executable beside a fakeHostBin probe
+// binary, as a complete host distribution ships gofmt/npm next to go/node.
+func fakeHostFamily(t *testing.T, dir, probe, req string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, req), []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = probe
+}
+
+// releaseWithEntry adds an extra executable entry to a fake release bin.
+func releaseWithEntry(t *testing.T, release, req string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(toolenv.BinDir(release), req), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestToolchainEntryMatchesRequestedCommand pins the regression: the
+// launched entry must be the executable the command actually requested.
+// gofmt must not become go, npm/npx/corepack must not become node, and
+// nodejs launches as the release's node.
+func TestToolchainEntryMatchesRequestedCommand(t *testing.T) {
+	t.Run("host-compatible-sibling-entry", func(t *testing.T) {
+		clearToolchainTestEnv(t)
+		binDir := filepath.Join(t.TempDir(), "bin")
+		fakeHostBin(t, binDir, "go", "go version go1.27.5 linux/amd64")
+		fakeHostFamily(t, binDir, "go", "gofmt")
+		t.Setenv("PATH", binDir)
+		stubProvision(t, func(context.Context, gocache.Layout, toolenv.Spec) (*provision.Installation, error) {
+			return nil, errors.New("must not provision when a compatible host exists")
+		})
+		tk, wt, tmp := unitToolchainTeam(t, "")
+		launch, _, closeFn, err := tk.toolchainEnv(context.Background(), []string{"gofmt", "-l", "."}, wt, tmp, []string{"TMPDIR=" + tmp}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeFn()
+		if want, _ := filepath.Abs(filepath.Join(binDir, "gofmt")); launch[0] != want {
+			t.Fatalf("gofmt must launch gofmt, got %q", launch[0])
+		}
+	})
+	t.Run("host-compatible-npm-entry", func(t *testing.T) {
+		clearToolchainTestEnv(t)
+		binDir := filepath.Join(t.TempDir(), "bin")
+		fakeHostBin(t, binDir, "node", "v26.13.1")
+		fakeHostFamily(t, binDir, "node", "npm")
+		t.Setenv("PATH", binDir)
+		stubProvision(t, func(context.Context, gocache.Layout, toolenv.Spec) (*provision.Installation, error) {
+			return nil, errors.New("must not provision when a compatible host exists")
+		})
+		tk, wt, tmp := unitToolchainTeam(t, "")
+		launch, _, closeFn, err := tk.toolchainEnv(context.Background(), []string{"npm", "install"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeFn()
+		if want, _ := filepath.Abs(filepath.Join(binDir, "npm")); launch[0] != want {
+			t.Fatalf("npm must launch npm, got %q", launch[0])
+		}
+	})
+	t.Run("host-missing-sibling-states-prerequisite", func(t *testing.T) {
+		clearToolchainTestEnv(t)
+		binDir := filepath.Join(t.TempDir(), "bin")
+		fakeHostBin(t, binDir, "go", "go version go1.27.5 linux/amd64")
+		t.Setenv("PATH", binDir)
+		stubProvision(t, func(context.Context, gocache.Layout, toolenv.Spec) (*provision.Installation, error) {
+			return nil, errors.New("must not provision around a host missing gofmt")
+		})
+		tk, wt, tmp := unitToolchainTeam(t, "")
+		_, _, closeFn, err := tk.toolchainEnv(context.Background(), []string{"gofmt", "-l", "."}, wt, tmp, []string{"TMPDIR=" + tmp}, nil)
+		closeFn()
+		if err == nil {
+			t.Fatal("expected an error when the compatible host has no gofmt beside it")
+		}
+		if !strings.Contains(err.Error(), "gofmt") || !strings.Contains(err.Error(), "complete host toolchain distribution") {
+			t.Fatalf("error must state the concrete prerequisite, got %v", err)
+		}
+	})
+	t.Run("provisioned-entry-is-requested-command", func(t *testing.T) {
+		clearToolchainTestEnv(t)
+		t.Setenv("PATH", emptyHostPath(t))
+		base := t.TempDir()
+		cachePath := filepath.Join(base, "go-build")
+		root := ensureToolsLayout(t, cachePath)
+		release := fakeRelease(t, root, toolenv.Spec{Tool: toolenv.Go, Version: defaultGoVersion})
+		releaseWithEntry(t, release, "gofmt")
+		stubProvision(t, func(context.Context, gocache.Layout, toolenv.Spec) (*provision.Installation, error) {
+			return &provision.Installation{Dir: release}, nil
+		})
+		tk, wt, tmp := unitToolchainTeam(t, cachePath)
+		defer tk.releaseCacheLease()
+		launch, _, closeFn, err := tk.toolchainEnv(context.Background(), []string{"gofmt", "-l", "."}, wt, tmp, []string{"TMPDIR=" + tmp}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeFn()
+		if want := filepath.Join(release, "bin", "gofmt"); launch[0] != want {
+			t.Fatalf("gofmt must launch the release gofmt, got %q", launch[0])
+		}
+	})
+	t.Run("provisioned-nodejs-launches-node", func(t *testing.T) {
+		clearToolchainTestEnv(t)
+		t.Setenv("PATH", emptyHostPath(t))
+		base := t.TempDir()
+		cachePath := filepath.Join(base, "go-build")
+		root := ensureToolsLayout(t, cachePath)
+		release := fakeRelease(t, root, toolenv.Spec{Tool: toolenv.Node, Version: defaultNodeVersion})
+		stubProvision(t, func(context.Context, gocache.Layout, toolenv.Spec) (*provision.Installation, error) {
+			return &provision.Installation{Dir: release}, nil
+		})
+		tk, wt, tmp := unitToolchainTeam(t, cachePath)
+		defer tk.releaseCacheLease()
+		launch, _, closeFn, err := tk.toolchainEnv(context.Background(), []string{"nodejs", "script.js"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeFn()
+		if want := filepath.Join(release, "bin", "node"); launch[0] != want {
+			t.Fatalf("nodejs must launch the release node, got %q", launch[0])
+		}
+	})
+	t.Run("provisioned-missing-entry-states-prerequisite", func(t *testing.T) {
+		clearToolchainTestEnv(t)
+		t.Setenv("PATH", emptyHostPath(t))
+		base := t.TempDir()
+		cachePath := filepath.Join(base, "go-build")
+		root := ensureToolsLayout(t, cachePath)
+		// A Node release without npm (a split distribution): no silent
+		// fallback to the host, a concrete prerequisite instead.
+		release := fakeRelease(t, root, toolenv.Spec{Tool: toolenv.Node, Version: defaultNodeVersion})
+		acquired := 0
+		stubProvision(t, func(context.Context, gocache.Layout, toolenv.Spec) (*provision.Installation, error) {
+			acquired++
+			return &provision.Installation{Dir: release}, nil
+		})
+		tk, wt, tmp := unitToolchainTeam(t, cachePath)
+		defer tk.releaseCacheLease()
+		_, _, closeFn, err := tk.toolchainEnv(context.Background(), []string{"npm", "install"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil)
+		closeFn()
+		if err == nil {
+			t.Fatal("expected an error when the release has no npm entry")
+		}
+		if acquired != 1 {
+			t.Fatalf("Acquire called %d times, want 1", acquired)
+		}
+		if !strings.Contains(err.Error(), "no executable npm") || !strings.Contains(err.Error(), "requested command") {
+			t.Fatalf("error must state the concrete prerequisite, got %v", err)
+		}
+	})
+}
+
 func TestToolchainUnrelatedAndPathQualifiedUntouched(t *testing.T) {
 	clearToolchainTestEnv(t)
 	acquired := false

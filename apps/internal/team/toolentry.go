@@ -76,12 +76,9 @@ func toolchainFamilies(argv []string) []toolenv.Tool {
 	if len(argv) == 0 {
 		return nil
 	}
-	name := argv[0]
+	name := toolchainCommandName(argv[0])
 	if name == "" || strings.ContainsAny(name, `:/\`) {
 		return nil
-	}
-	if runtime.GOOS == "windows" {
-		name = strings.TrimSuffix(strings.ToLower(name), ".exe")
 	}
 	var out []toolenv.Tool
 	seen := map[toolenv.Tool]bool{}
@@ -98,6 +95,49 @@ func toolchainFamilies(argv []string) []toolenv.Tool {
 		add(toolenv.Node)
 	}
 	return out
+}
+
+// toolchainCommandName normalizes an argv[0] command name for family
+// matching: on Windows the trailing .exe is dropped case-insensitively;
+// elsewhere the name is used as written.
+func toolchainCommandName(argv0 string) string {
+	if runtime.GOOS == "windows" {
+		return strings.TrimSuffix(strings.ToLower(argv0), ".exe")
+	}
+	return argv0
+}
+
+// toolchainEntryName maps the requested command name to the executable
+// the command must actually launch. nodejs is the same program as node;
+// every other family entry (go, gofmt, npm, npx, corepack) launches under
+// its own name: gofmt must never become go and npm must never become node.
+func toolchainEntryName(tool toolenv.Tool, cmd string) string {
+	if tool == toolenv.Node && cmd == "nodejs" {
+		return "node"
+	}
+	return cmd
+}
+
+// hostFamilyEntry resolves the requested sibling binary of a compatible
+// host family binary (for example gofmt beside the probed go). Only the
+// sibling in the same distribution's bin directory is accepted: another
+// binary found on PATH could be a different, incompatible build, and the
+// task must never silently run it.
+func hostFamilyEntry(host, req string) (string, error) {
+	sibling := filepath.Join(filepath.Dir(host), req+exeSuffix())
+	fi, err := os.Stat(sibling)
+	if err == nil && !fi.IsDir() && fi.Mode().Perm()&0o111 != 0 {
+		return sibling, nil
+	}
+	return "", fmt.Errorf("host %s at %s has no executable %s beside it; install a complete host toolchain distribution or configure the Runner's go_build_cache", filepath.Base(host), host, req)
+}
+
+// exeSuffix is the executable filename suffix of the host platform.
+func exeSuffix() string {
+	if runtime.GOOS == "windows" {
+		return ".exe"
+	}
+	return ""
 }
 
 // toolchainBinary is the probe entry binary of a family.
@@ -215,7 +255,12 @@ func (t *team) toolCacheIssueText() string {
 // incompatible. The returned entry is always the exact file that must
 // launch: the probed host binary or the release binary.
 func (t *team) resolveToolchain(ctx context.Context, argv []string, wt string, tool toolenv.Tool, tmp string, env, extraWritable []string) (string, []string, string, func() error, error) {
+	// bin is the family binary whose version is probed; req is the
+	// executable the requested command must actually launch (gofmt, npm,
+	// ...). They differ exactly for the family entries that are not the
+	// probe entry, and req always replaces argv[0].
 	bin := toolchainBinary(tool)
+	req := toolchainEntryName(tool, toolchainCommandName(argv[0]))
 	target := toolEnvDefaultVersion(tool)
 	spec := toolenv.Spec{Tool: tool, Version: target}
 	if !spec.Valid() {
@@ -230,12 +275,22 @@ func (t *team) resolveToolchain(ctx context.Context, argv []string, wt string, t
 		}
 		hostVersion := toolchainProbeVersion(ctx, host, bin, tool)
 		if toolEnvDefaultCompatible(hostVersion, target) {
-			// The probed host binary is the entry. Go still may not download
-			// a different toolchain past the selected one.
-			if tool == toolenv.Go {
-				return host, []string{"GOTOOLCHAIN=local"}, "", nil, nil
+			// The host binary matching the requested command is the entry,
+			// not the probed family binary: gofmt must not become go.
+			entry := host
+			if req != bin {
+				resolved, entryErr := hostFamilyEntry(host, req)
+				if entryErr != nil {
+					return "", nil, "", nil, entryErr
+				}
+				entry = resolved
 			}
-			return host, nil, "", nil, nil
+			// Go still may not download a different toolchain past the
+			// selected one.
+			if tool == toolenv.Go {
+				return entry, []string{"GOTOOLCHAIN=local"}, "", nil, nil
+			}
+			return entry, nil, "", nil, nil
 		}
 	}
 	// No usable host binary (or a clearly incompatible one): provision.
@@ -276,9 +331,13 @@ func (t *team) resolveToolchain(ctx context.Context, argv []string, wt string, t
 	if err := toolenv.Validate(dir, spec, runtime.GOOS, runtime.GOARCH); err != nil {
 		return fail(fmt.Errorf("%s %s: %w", tool, spec.Version, err))
 	}
-	binPath := filepath.Join(toolenv.BinDir(dir), bin)
+	// The release entry must be the executable the command actually
+	// requested (npm, gofmt, ...). When the release has no such entry,
+	// state the concrete prerequisite instead of silently running the
+	// host's own, possibly incompatible binary.
+	binPath := filepath.Join(toolenv.BinDir(dir), req+exeSuffix())
 	if fi, err := os.Stat(binPath); err != nil || fi.IsDir() || fi.Mode().Perm()&0o111 == 0 {
-		return fail(fmt.Errorf("%s %s: provisioned release has no executable %s (%s)", tool, spec.Version, bin, binPath))
+		return fail(fmt.Errorf("%s %s: provisioned release has no executable %s (%s) for the requested command %q; acquire a distribution shipping %s or use a compatible host toolchain", tool, spec.Version, req+exeSuffix(), binPath, argv[0], req))
 	}
 	_, private := toolchainPrivateEnv(tool, tmp)
 	add := []string{
