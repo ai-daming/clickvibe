@@ -35,9 +35,11 @@ func runIsolatedModelWithStdout(ctx context.Context, argv, rawArgv []string, dir
 // derived once, and the platform boundary constructs the isolated command
 // from the authorized argv, working directory and the complete filtered
 // environment — the tool endpoint travels in that environment but never
-// joins the writable set, and a duplex launch is exactly send != nil. A
-// construction failure is reported as the boundary built it and the command
-// is never run unwrapped.
+// joins the writable set, and a duplex launch is exactly send != nil. The
+// trusted model dispatch is the only identity source: this call site marks
+// the launch as a native model CLI launch, the single path that may carry
+// identity configuration read grants (#1016). A construction failure is
+// reported as the boundary built it and the command is never run unwrapped.
 func runModelIsolated(ctx context.Context, argv, rawArgv []string, dir, input string, env, endpoint []string, stdoutW io.Writer, capture *launchCapture, notify func(pid int), onOutput func(), send func(context.Context, io.Writer) error) (string, error) {
 	return runModelIsolatedMode(ctx, argv, rawArgv, dir, input, env, endpoint, stdoutW, capture, notify, onOutput, send, false)
 }
@@ -55,7 +57,7 @@ func runModelIsolatedMode(ctx context.Context, argv, rawArgv []string, dir, inpu
 	}
 	dctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd, waitStarted, err := sandboxCommandReadOnly(dctx, argv, dir, writable, append(append(procBaseEnv(), endpoint...), env...), send != nil, readOnlyDir)
+	cmd, waitStarted, err := sandboxCommandReadOnly(dctx, argv, dir, writable, append(append(procBaseEnv(), endpoint...), env...), send != nil, readOnlyDir, true)
 	if err != nil {
 		return "", err
 	}

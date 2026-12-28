@@ -64,7 +64,7 @@ func TestLaunchGrantExecutableResolution(t *testing.T) {
 	}
 }
 
-func TestCliIdentityReadGrantsExactFilesOnly(t *testing.T) {
+func TestCliIdentityReadGrantsLinkedOnly(t *testing.T) {
 	t.Setenv("CODEX_HOME", "")
 	base := t.TempDir()
 	t.Setenv("HOME", base)
@@ -90,35 +90,48 @@ func TestCliIdentityReadGrantsExactFilesOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The grants come from the host source, not from the state's links:
-	// exactly the real auth file, never the state dir, the skills dir or
-	// the home.
+	// Only the state's existing matching links yield grants: exactly the
+	// real auth file and the real skills directory resource, never the
+	// state dir, the source dir or the home.
 	grants, err := cliIdentityReadGrants(nativeCLICodex, state)
 	if err != nil {
 		t.Fatalf("identity grants: %v", err)
 	}
-	want := []string{auth}
+	want := []string{auth, skills}
 	if !slices.Equal(grants, want) {
 		t.Fatalf("identity grants = %v, want exactly %v", grants, want)
 	}
 	for _, g := range grants {
-		if g != auth && (strings.HasPrefix(g, state) || strings.HasPrefix(g, base)) {
+		if g != auth && g != skills && (strings.HasPrefix(g, state) || g == base) {
 			t.Fatalf("identity grant %q reaches the state dir or the home", g)
 		}
 	}
 
-	// A state entry that is only narrowed (source entry not installed)
-	// keeps the grant from the host source.
+	// A host entry absent from the state (no link) narrows the grant:
+	// nothing is granted for it.
 	cfg := filepath.Join(src, "config.toml")
 	if err := os.WriteFile(cfg, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	grants, err = cliIdentityReadGrants(nativeCLICodex, state)
 	if err != nil {
-		t.Fatalf("identity grants with a narrowed state: %v", err)
+		t.Fatalf("identity grants with an unlinked host entry: %v", err)
 	}
-	if !slices.Equal(grants, append(slices.Clone(want), cfg)) {
-		t.Fatalf("identity grants with a narrowed state = %v, want %v", grants, append(slices.Clone(want), cfg))
+	if !slices.Equal(grants, want) {
+		t.Fatalf("identity grants with an unlinked host entry = %v, want %v", grants, want)
+	}
+
+	// A copied state entry (the Pi/Windows provisioning form) yields no
+	// grant: its content travels inside the readable private state.
+	if err := os.WriteFile(filepath.Join(state, "config.toml"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	grants, err = cliIdentityReadGrants(nativeCLICodex, state)
+	if err != nil {
+		t.Fatalf("identity grants with a copied state entry: %v", err)
+	}
+	if !slices.Equal(grants, want) {
+		t.Fatalf("identity grants with a copied state entry = %v, want %v", grants, want)
 	}
 
 	// A state link that resolves to anything other than its expected host
@@ -138,8 +151,8 @@ func TestCliIdentityReadGrantsExactFilesOnly(t *testing.T) {
 		t.Fatalf("a substituted state link did not refuse")
 	}
 
-	// Without a private state there is nothing to grant and nothing to
-	// verify against; ordinary tasks never reach here.
+	// Without a private state there is nothing to link and nothing to
+	// grant.
 	if got, err := cliIdentityReadGrants(nativeCLICodex, ""); got != nil || err != nil {
 		t.Fatalf("identity grants without a private state = %v, err %v", got, err)
 	}
@@ -169,7 +182,7 @@ func TestSandboxLaunchReadGrantsModelVsPlain(t *testing.T) {
 	env := []string{"CODEX_HOME=" + state, "PATH=" + base}
 
 	// A model launch gets its exact executable and its identity files.
-	grants, err := sandboxLaunchReadGrants([]string{"codex", "exec", "-"}, base, env)
+	grants, err := sandboxLaunchReadGrants([]string{"codex", "exec", "-"}, base, env, true)
 	if err != nil {
 		t.Fatalf("model launch grants: %v", err)
 	}
@@ -185,7 +198,7 @@ func TestSandboxLaunchReadGrantsModelVsPlain(t *testing.T) {
 	if err := os.Symlink(tool, filepath.Join(state, "auth.json")); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := sandboxCommandReadOnly(t.Context(), []string{"codex", "exec", "-"}, base, []string{base}, env, false, false); err == nil {
+	if _, _, err := sandboxCommandReadOnly(t.Context(), []string{"codex", "exec", "-"}, base, []string{base}, env, false, false, true); err == nil {
 		t.Fatalf("model launch with a substituted state link did not refuse")
 	}
 
@@ -193,7 +206,7 @@ func TestSandboxLaunchReadGrantsModelVsPlain(t *testing.T) {
 	// own executable — never the model identity, whatever environment
 	// values it carries.
 	writeExecutableFile(t, filepath.Join(base, "sh-real"))
-	grants, err = sandboxLaunchReadGrants([]string{"sh-real", "-c", "true"}, base, env)
+	grants, err = sandboxLaunchReadGrants([]string{"sh-real", "-c", "true"}, base, env, false)
 	if err != nil {
 		t.Fatalf("plain task grants: %v", err)
 	}
@@ -202,8 +215,37 @@ func TestSandboxLaunchReadGrantsModelVsPlain(t *testing.T) {
 		t.Fatalf("plain task grants = %v, want %v", grants, want)
 	}
 
+	// An ordinary entry whose argv names a model CLI gets only the
+	// executable even under model identity environment values: identity
+	// context comes from the trusted dispatch, never from argv or env.
+	writeExecutableFile(t, filepath.Join(base, "codex-real"))
+	if err := os.Remove(filepath.Join(base, "codex")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(base, "codex-real"), filepath.Join(base, "codex")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(state, "auth.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(auth, filepath.Join(state, "auth.json")); err != nil {
+		t.Fatal(err)
+	}
+	grants, err = sandboxLaunchReadGrants([]string{"codex", "exec", "-"}, base, env, false)
+	if err != nil {
+		t.Fatalf("ordinary launch with a CLI argv: %v", err)
+	}
+	want = []string{filepath.Join(base, "codex-real")}
+	if !slices.Equal(grants, want) {
+		t.Fatalf("ordinary launch with a CLI argv = %v, want only the executable %v", grants, want)
+	}
+	cmd, _, err := sandboxCommandReadOnly(t.Context(), []string{"codex", "exec", "-"}, base, []string{base}, env, false, false, false)
+	if err != nil || cmd == nil {
+		t.Fatalf("ordinary entry with a CLI argv: cmd=%v err=%v", cmd, err)
+	}
+
 	// An unresolvable program refuses the whole launch.
-	if _, _, err := sandboxCommandReadOnly(t.Context(), []string{"definitely-missing-tool"}, base, []string{base}, env, false, false); err == nil {
+	if _, _, err := sandboxCommandReadOnly(t.Context(), []string{"definitely-missing-tool"}, base, []string{base}, env, false, false, false); err == nil {
 		t.Fatalf("launch with an unresolvable program did not refuse")
 	}
 }

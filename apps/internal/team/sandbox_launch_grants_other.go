@@ -4,7 +4,7 @@ package team
 
 // Outside macOS the boundary does not deny reads, so no explicit read
 // grants are derived and the launch behavior is unchanged (#1016).
-func sandboxLaunchReadGrants(argv []string, dir string, env []string) ([]string, error) {
+func sandboxLaunchReadGrants(argv []string, dir string, env []string, identity bool) ([]string, error) {
 	return nil, nil
 }
 

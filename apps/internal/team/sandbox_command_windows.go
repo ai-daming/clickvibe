@@ -70,11 +70,12 @@ func init() {
 // policy — no ambient credential and no temporary override reaches it. On
 // failure nothing has started and no command is returned.
 func sandboxCommand(ctx context.Context, argv []string, dir string, writable, env []string, duplex bool) (*exec.Cmd, func() error, error) {
-	return sandboxCommandReadOnly(ctx, argv, dir, writable, env, duplex, false)
+	return sandboxCommandReadOnly(ctx, argv, dir, writable, env, duplex, false, false)
 }
 
-func sandboxCommandReadOnly(ctx context.Context, argv []string, dir string, writable, env []string, duplex, readOnlyDir bool) (*exec.Cmd, func() error, error) {
-	_ = duplex // the container always isolates; no separate duplex gate exists here
+func sandboxCommandReadOnly(ctx context.Context, argv []string, dir string, writable, env []string, duplex, readOnlyDir, identity bool) (*exec.Cmd, func() error, error) {
+	_ = duplex       // the container always isolates; no separate duplex gate exists here
+	_ = identity     // outside macOS the boundary does not deny reads; identity grants never apply here
 	for _, raw := range append([]string{dir}, writable...) {
 		if err := checkWritableRootComponents(ctx, raw); err != nil {
 			return nil, nil, fmt.Errorf("filesystem isolation: %w", err)

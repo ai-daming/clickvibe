@@ -13,9 +13,14 @@ import (
 // denies every read by default, so each launch passes in the exact real
 // files it legitimately needs: the selected program's actual executable
 // file — resolved by the shared team.SandboxExecutable contract, the same
-// resolution the kernel performs at exec — and, for native model CLI
-// launches only, the exact real configuration files of the host identity
-// source the private CLI state was provisioned from. The managed CLI state
+// resolution the kernel performs at exec — and, only when the trusted model
+// dispatch marks the launch as a native model CLI one (one-shot, duplex,
+// Codex App), the exact real configuration entries of the host identity
+// source that the private CLI state actually links. Ordinary entries (shell
+// exec, project checks, queue re-verification, platform verification) pass
+// no identity context, so a check or shell that happens to run a model CLI
+// argv under model-carrying environment values still receives only its own
+// executable's exact file. The managed CLI state
 // is writable to the model, so the grants are derived only from the
 // selected host source and the shared manifest — never from the state
 // directory's own contents; the state's actual links may only narrow that
@@ -34,7 +39,7 @@ import (
 // legitimately needs. An error means the selected program could not be
 // resolved to an exact executable file — the launch must not start
 // unprotected, and nothing has started when it is returned.
-func sandboxLaunchReadGrants(argv []string, dir string, env []string) ([]string, error) {
+func sandboxLaunchReadGrants(argv []string, dir string, env []string, identity bool) ([]string, error) {
 	if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
 		return nil, nil
 	}
@@ -43,12 +48,14 @@ func sandboxLaunchReadGrants(argv []string, dir string, env []string) ([]string,
 		return nil, err
 	}
 	grants := []string{exe}
-	if name := nativeCLIFor(argv); name != "" {
-		identity, err := cliIdentityReadGrants(name, envEntryValue(env, keyForCLI(name)))
-		if err != nil {
-			return nil, err
+	if identity {
+		if name := nativeCLIFor(argv); name != "" {
+			idGrants, err := cliIdentityReadGrants(name, envEntryValue(env, keyForCLI(name)))
+			if err != nil {
+				return nil, err
+			}
+			grants = append(grants, idGrants...)
 		}
-		grants = append(grants, identity...)
 	}
 	return dedupeReadGrants(grants), nil
 }
@@ -71,24 +78,28 @@ func launchGrantExecutable(program, dir string, env []string) (string, error) {
 	return SandboxExecutable(name, env)
 }
 
-// cliIdentityReadGrants returns the exact real configuration files of the
+// cliIdentityReadGrants returns the exact real configuration entries of the
 // host identity source selected for one CLI (#1015, #1016). The source is
 // the authoritative one cliStateSource resolves for the same manifest key —
 // the Runner process's own environment and home, never the launch
 // environment a project script could influence — so ordinary tasks cannot
-// enable model configuration reads through an environment value. Only
-// manifest entries that exist there as regular files are granted, each as
-// its exact real file — never the source directory, the state directory or
-// the home; a directory-type entry is refused.
+// enable model configuration reads through an environment value.
 //
 // state is the launch's private CLI state directory. It is model-writable,
-// so it never authorizes anything: a missing state entry only narrows the
-// grant, but a state link that resolves to anything other than its
-// expected host entry means the identity boundary cannot be verified and
-// refuses the launch.
+// so it never authorizes anything by itself: the trusted manifest source is
+// narrowed by the state's own actual links, and only an existing state
+// link that resolves exactly to its expected host entry yields a grant —
+// the exact real file for file entries, the exact real directory for the
+// manifest's directory resources (the same resources an Intake state
+// links). A copied or missing state entry yields no grant — its content is
+// either inside the readable private state or absent — and a link that
+// resolves to anything other than its expected host entry means the
+// identity boundary cannot be verified and refuses the launch. File entries
+// are exact file types only: a host entry that is neither a regular file
+// nor a directory is never granted.
 func cliIdentityReadGrants(name, state string) ([]string, error) {
 	key, defaultDir, files := cliStateManifest(name)
-	if key == "" {
+	if key == "" || state == "" {
 		return nil, nil
 	}
 	src, err := cliStateSource(key, defaultDir)
@@ -97,25 +108,26 @@ func cliIdentityReadGrants(name, state string) ([]string, error) {
 	}
 	var grants []string
 	for _, file := range files {
-		real, err := filepath.EvalSymlinks(filepath.Join(src, file))
+		host, err := filepath.EvalSymlinks(filepath.Join(src, file))
 		if err != nil {
+			// Narrowed: the host source has no such entry.
 			continue
 		}
-		if fi, err := os.Stat(real); err != nil || !fi.Mode().IsRegular() {
-			// Directory-type manifest entries are refused: directory
-			// grants come only from the independently authorized
-			// resource directories and caches (#1015).
+		if fi, err := os.Stat(host); err != nil || !(fi.Mode().IsRegular() || fi.IsDir()) {
+			// Exact file types only; a special file is never granted.
 			continue
 		}
-		if state != "" {
-			if fi, err := os.Lstat(filepath.Join(state, file)); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-				linked, err := filepath.EvalSymlinks(filepath.Join(state, file))
-				if err != nil || linked != real {
-					return nil, fmt.Errorf("CLI state: %s entry %s does not match the expected host entry %s", state, file, real)
-				}
-			}
+		link := filepath.Join(state, file)
+		if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			// Copied or missing: nothing reads through to the host
+			// entry, so the host entry is not granted.
+			continue
 		}
-		grants = append(grants, filepath.Clean(real))
+		linked, err := filepath.EvalSymlinks(link)
+		if err != nil || linked != host {
+			return nil, fmt.Errorf("CLI state: %s entry %s does not match the expected host entry %s", state, file, host)
+		}
+		grants = append(grants, filepath.Clean(host))
 	}
 	return grants, nil
 }

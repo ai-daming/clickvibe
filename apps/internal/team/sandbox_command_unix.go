@@ -22,15 +22,18 @@ import (
 // this run and is the only environment the command receives. On failure
 // nothing has started and no command is returned.
 func sandboxCommand(ctx context.Context, argv []string, dir string, writable, env []string, duplex bool) (*exec.Cmd, func() error, error) {
-	return sandboxCommandReadOnly(ctx, argv, dir, writable, env, duplex, false)
+	return sandboxCommandReadOnly(ctx, argv, dir, writable, env, duplex, false, false)
 }
 
-func sandboxCommandReadOnly(ctx context.Context, argv []string, dir string, writable, env []string, duplex, readOnlyDir bool) (*exec.Cmd, func() error, error) {
+func sandboxCommandReadOnly(ctx context.Context, argv []string, dir string, writable, env []string, duplex, readOnlyDir, identity bool) (*exec.Cmd, func() error, error) {
 	// The explicit read grants (#1016) are derived from the same argv and
 	// filtered environment the launch was built from, so the granted
 	// program is exactly the program the exec resolves. An unresolvable
-	// program refuses the launch before anything starts.
-	readable, err := sandboxLaunchReadGrants(argv, dir, env)
+	// program refuses the launch before anything starts. Identity
+	// configuration grants exist only when the trusted model dispatch says
+	// this launch is a native model CLI one; ordinary entries never gain
+	// them, whatever their argv or environment carries.
+	readable, err := sandboxLaunchReadGrants(argv, dir, env, identity)
 	if err != nil {
 		return nil, nil, fmt.Errorf("filesystem isolation: %w", err)
 	}

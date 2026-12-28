@@ -20,7 +20,7 @@ func TestSandboxLaunchEntryRefusalAndRecovery(t *testing.T) {
 	defer func() { fsboxToolPath = old }()
 
 	fsboxToolPath = filepath.Join(work, "missing-sandbox-tool")
-	cmd, waitStarted, err := sandboxCommandReadOnly(t.Context(), []string{"/bin/sh", "-c", "true"}, work, []string{work}, nil, false, false)
+	cmd, waitStarted, err := sandboxCommandReadOnly(t.Context(), []string{"/bin/sh", "-c", "true"}, work, []string{work}, nil, false, false, false)
 	if err == nil || cmd != nil || waitStarted != nil {
 		t.Fatalf("missing sandbox tool: cmd=%v err=%v, want refusal before start", cmd, err)
 	}
@@ -33,7 +33,7 @@ func TestSandboxLaunchEntryRefusalAndRecovery(t *testing.T) {
 	fake := filepath.Join(work, "fake-sandbox-tool")
 	writeExecutableFile(t, fake)
 	fsboxToolPath = fake
-	cmd, waitStarted, err = sandboxCommandReadOnly(t.Context(), []string{"/bin/sh", "-c", "true"}, work, []string{work}, nil, false, false)
+	cmd, waitStarted, err = sandboxCommandReadOnly(t.Context(), []string{"/bin/sh", "-c", "true"}, work, []string{work}, nil, false, false, false)
 	if err != nil || cmd == nil {
 		t.Fatalf("recovery with the sandbox tool present: cmd=%v err=%v", cmd, err)
 	}
