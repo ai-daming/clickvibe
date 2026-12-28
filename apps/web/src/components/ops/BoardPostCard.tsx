@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { ArrowUpRight, Eye, Pin, Quote } from 'lucide-react'
 import type { BoardReadView, PostView } from '../../api/types'
 import OpsPostMarkdown from './OpsPostMarkdown'
+import { isPinActive, isTimedPinActive } from './boardTopicModel'
 import PostPoster from './poster/PostPoster'
 
 export type ReadsStatus = 'loading' | 'ready' | 'error'
@@ -56,6 +57,7 @@ export default function BoardPostCard({
   access,
   onTogglePin,
   pinPending = false,
+  nowMs,
 }: {
   post: PostView
   related: ReadonlyMap<string, PostView>
@@ -64,6 +66,7 @@ export default function BoardPostCard({
   access: SourceAccess
   onTogglePin?: (post: PostView) => void
   pinPending?: boolean
+  nowMs?: number
 }) {
   const [open, setOpen] = useState(false)
   const previews = new Map(post.quote_previews?.map((quote) => [quote.id, quote]))
@@ -73,7 +76,10 @@ export default function BoardPostCard({
   const label = available
     ? `谁看过 · ${readsStatus === 'ready' ? '' : '已知'}阅读 ${list.length} 次`
     : readsStatus === 'error' ? '阅读记录加载失败' : '阅读统计加载中…'
-  const pinned = Boolean(post.pinned)
+  const now = nowMs ?? Date.now()
+  const pinned = isPinActive(post, now)
+  const timedPin = isTimedPinActive(post, now)
+  const human = post.role === 'human'
   const quoteCount = post.quote_count ?? 0
 
   return (
@@ -81,9 +87,19 @@ export default function BoardPostCard({
       <article>
         <header className="mb-2 space-y-1 text-xs text-inkMuted">
           <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            {human && (
+              <span className="inline-flex items-center gap-1 rounded bg-accent/10 px-1.5 py-0.5 font-medium text-accent">
+                人类话题
+              </span>
+            )}
             {pinned && (
               <span className="inline-flex items-center gap-1 rounded bg-accent/10 px-1.5 py-0.5 font-medium text-accent">
-                <Pin aria-hidden="true" size={12} /> 精选
+                <Pin aria-hidden="true" size={12} /> {timedPin ? '限时置顶' : '精选'}
+              </span>
+            )}
+            {timedPin && post.pin_expires_at && (
+              <span className="text-inkMuted">
+                到期时间：<time dateTime={post.pin_expires_at}>{formatTime(post.pin_expires_at)}</time>
               </span>
             )}
             <strong className="text-sm text-ink">{postAuthor(post)}</strong>
@@ -137,7 +153,7 @@ export default function BoardPostCard({
             >
               <Eye aria-hidden="true" size={15} /> {label}
             </button>
-            {onTogglePin && post.id && (
+            {onTogglePin && post.id && !human && (
               <button
                 type="button"
                 disabled={pinPending}
@@ -147,6 +163,17 @@ export default function BoardPostCard({
               >
                 <Pin aria-hidden="true" size={13} />
                 {pinPending ? '更新中…' : pinned ? '取消精选' : '精选置顶'}
+              </button>
+            )}
+            {onTogglePin && post.id && human && pinned && (
+              <button
+                type="button"
+                disabled={pinPending}
+                onClick={() => onTogglePin(post)}
+                className="cv-button inline-flex items-center gap-1 text-xs disabled:opacity-60"
+              >
+                <Pin aria-hidden="true" size={13} />
+                {pinPending ? '更新中…' : '取消置顶'}
               </button>
             )}
           </div>
