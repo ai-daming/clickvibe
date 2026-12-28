@@ -15,7 +15,9 @@ var fsboxToolPath = "/usr/bin/sandbox-exec"
 // sandboxed process needs to start and run. Directories are granted as
 // recursive subpaths, standalone files as exact literals. The set covers the
 // dynamic linker and system libraries, frameworks, share data, the synthetic
-// /bin and /sbin trees with their /private targets, the individual BSD config
+// /bin and /sbin trees with their /private targets, the Apple-shipped
+// /usr/bin command-line tools (env, git, the POSIX utilities — Homebrew and
+// other package managers never install there), the individual BSD config
 // files and shell startup files the CLI tools read, their resolution targets
 // (/etc/resolv.conf and /etc/localtime are symlinks into /private/var/run and
 // /var/db/timezone), the timezone database, and the device files the runtime
@@ -37,6 +39,7 @@ var sandboxSystemReads = []sandboxSystemRead{
 	{"/sbin", false},
 	{"/private/bin", false},
 	{"/private/sbin", false},
+	{"/usr/bin", false},
 	{"/private/etc/paths.d", false},
 	{"/var/db/timezone", false},
 	{"/dev/fd", false},

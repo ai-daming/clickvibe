@@ -38,9 +38,13 @@ func sandboxPathsReadOnly(argv []string, dir string, writable []string, readOnly
 
 // sandboxPathsReadGrant matches sandboxPathsReadOnly and additionally
 // validates the read-grant entries: each must be an existing absolute path
-// resolving without an unexpected symlink — a directory grants a recursive
-// subpath, a regular file an exact literal — and the filesystem root is
-// refused. Read grants are deduplicated and never duplicated as writable.
+// resolving each entry to its real file — a directory grants a recursive
+// subpath, a regular file an exact literal, and a symbolic link resolves to
+// its exact real target (the sandbox matches resolved paths, so the
+// containing directory stays closed; selected tools and configs may live in
+// symlinked installs, and location such as outside the personal home never
+// filters an entry) — and the filesystem root is refused. Read grants are
+// deduplicated and never duplicated as writable.
 // Platform wrappers may impose extra constraints via validateSandboxWriteRoots.
 func sandboxPathsReadGrant(argv []string, dir string, writable, readable []string, readOnlyDir bool) (sandboxLayout, error) {
 	if len(argv) == 0 || argv[0] == "" {
@@ -76,7 +80,7 @@ func sandboxPathsReadGrant(argv []string, dir string, writable, readable []strin
 	}
 	var reads, readFiles []string
 	for _, r := range readable {
-		clean, fi, real, err := normalizeSandboxPath(r)
+		clean, fi, real, err := normalizeSandboxReadPath(r)
 		if err != nil {
 			return sandboxLayout{}, fmt.Errorf("sandbox readable: %w", err)
 		}
@@ -137,6 +141,40 @@ func normalizeSandboxPath(p string) (string, os.FileInfo, string, error) {
 	return clean, fi, real, nil
 }
 
+// normalizeSandboxReadPath matches normalizeSandboxPath but resolves a
+// symbolic link to its exact real target instead of refusing it: the sandbox
+// profiles match resolved paths, so granting the real file or directory keeps
+// the containing directories closed while allowing selected tools and
+// configurations that live in symlinked installs. The filesystem root is
+// still refused and the result carries the real path.
+func normalizeSandboxReadPath(p string) (string, os.FileInfo, string, error) {
+	if p == "" || !filepath.IsAbs(p) {
+		return "", nil, "", fmt.Errorf("path %q is not absolute", p)
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x20 || p[i] == 0x7f {
+			return "", nil, "", fmt.Errorf("path %q contains a control character", p)
+		}
+	}
+	clean := filepath.Clean(p)
+	if clean == string(filepath.Separator) {
+		return "", nil, "", errors.New("refusing to grant filesystem root")
+	}
+	real, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		return "", nil, "", err
+	}
+	real = filepath.Clean(real)
+	if real == string(filepath.Separator) {
+		return "", nil, "", errors.New("refusing to grant filesystem root")
+	}
+	fi, err := os.Stat(real)
+	if err != nil {
+		return "", nil, "", err
+	}
+	return clean, fi, real, nil
+}
+
 func normalizeSandboxDir(p string) (string, error) {
 	clean, fi, real, err := normalizeSandboxPath(p)
 	if err != nil {
@@ -157,6 +195,51 @@ func checkSandboxExecutable(path string) error {
 		return fmt.Errorf("sandbox unavailable: %s is not executable", path)
 	}
 	return nil
+}
+
+// SandboxExecutable is the shared transformation contract for the selected
+// tool of a managed launch (#1016 F1): given the program argv the caller
+// selected and that run's final environment, it returns the exact file the
+// kernel will execute, for use as an entry in the same readable []string
+// slice the read-grant entry points take. The program name is resolved only
+// against the run's own PATH — never the ambient one — and nothing else is
+// derived from it: no parent directory, no prefix, no extra grant for
+// shebang interpreters or PATH neighbors (each of those needs its own
+// authorization from #1015). The result may live anywhere, including under
+// the personal home; it is never filtered by location. The entry points
+// normalize the path and grant it as an exact literal file, so a symlinked
+// installation resolves to its real file and the containing directory stays
+// closed. An error means the launch must not start unprotected.
+func SandboxExecutable(program string, env []string) (string, error) {
+	if program == "" {
+		return "", errors.New("sandbox executable: empty program")
+	}
+	if strings.ContainsRune(program, '/') {
+		if _, err := os.Stat(program); err != nil {
+			return "", fmt.Errorf("sandbox executable: %w", err)
+		}
+		return program, nil
+	}
+	var search string
+	found := false
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok && k == "PATH" {
+			search, found = v, true
+		}
+	}
+	if !found {
+		return "", errors.New("sandbox executable: run environment has no PATH")
+	}
+	for _, d := range filepath.SplitList(search) {
+		if d == "" {
+			continue
+		}
+		c := filepath.Join(d, program)
+		if fi, err := os.Stat(c); err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0 {
+			return c, nil
+		}
+	}
+	return "", fmt.Errorf("sandbox executable: %q not found in run PATH", program)
 }
 
 // SandboxArgv wraps argv in the same filesystem write boundary the team's

@@ -227,8 +227,8 @@ func TestFSBoxDarwinWriteRootOverlap(t *testing.T) {
 
 // TestFSBoxDarwinFileReadGrant proves exact-file grants through the real
 // sandbox: the granted file is readable, its ungranted sibling and a sibling
-// created after the call are not, and a symlinked file grant is rejected up
-// front by validation.
+// created after the call are not, and a symlinked file grant resolves to its
+// exact real target.
 func TestFSBoxDarwinFileReadGrant(t *testing.T) {
 	requireFSBoxTool(t)
 	base := t.TempDir()
@@ -270,13 +270,19 @@ func TestFSBoxDarwinFileReadGrant(t *testing.T) {
 		t.Fatalf("granted file read failed: out=%q err=%v", out, err)
 	}
 
-	// A symlinked file grant is rejected before the process runs.
+	// A symlinked file grant resolves to its exact real target: the link is
+	// readable because the real file is, and the sibling stays denied.
 	link := filepath.Join(base, "cfg-link")
 	if err := os.Symlink(cfg, link); err != nil {
 		t.Fatal(err)
 	}
-	if argv, err := SandboxArgvRead(fsboxSh("true"), work, nil, []string{link}); err == nil || argv != nil {
-		t.Fatalf("symlinked file grant accepted: argv=%v err=%v", argv, err)
+	wrapped, err = SandboxArgvRead(fsboxSh(`cat "$1"`, link), work, nil, []string{link})
+	if err != nil {
+		t.Fatalf("SandboxArgvRead rejected symlinked file grant: %v", err)
+	}
+	out, _, err = runWrappedFSBox(t, work, wrapped, "")
+	if err != nil || out != "cfg" {
+		t.Fatalf("symlinked file grant read failed: out=%q err=%v", out, err)
 	}
 }
 
