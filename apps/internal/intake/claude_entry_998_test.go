@@ -101,7 +101,7 @@ func newClaudeEntryFixture(t *testing.T, model []string) *claudeEntryFixture {
 	t.Setenv("FAKE_OUT_FILE", "")
 	t.Setenv("FAKE_REJECT_DUPLICATE", "")
 	// Isolate any ambient host Claude config for the per-call private state.
-	t.Setenv("HOME", t.TempDir())
+	t.Setenv("HOME", ambientHome(t))
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	h := Handler(Config{Server: srvURL, DataDir: dataDir, Model: model, ModelTimeout: 20}, "intake-token")
 	return &claudeEntryFixture{h: h, fake: fake, srvURL: srvURL, scope: scope, data: dataDir, log: log, prompt: prompt, token: "intake-token"}
@@ -537,7 +537,7 @@ func TestClaudeEntry998LegacyJSONCapturedUUIDResumes(t *testing.T) {
 	t.Setenv("PROMPT_DUMP", prompt)
 	t.Setenv("FAKE_OUT_FILE", out)
 	t.Setenv("FAKE_REPLACE_ID", "")
-	t.Setenv("HOME", t.TempDir())
+	t.Setenv("HOME", ambientHome(t))
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	script := issueTestWriteScript(t, "claude", claudeEntryFakeBody)
 	h := Handler(Config{Server: srvURL, DataDir: dataDir, Model: []string{script, "-p", "--output-format", "json"}, ModelTimeout: 20}, "intake-token")
@@ -578,7 +578,7 @@ echo "ARGV $*" >> "`+log+`"
 printf '%s' "$CLAUDE_CONFIG_DIR" > "`+stateLog+`"
 cat "`+out+`"
 `)
-	t.Setenv("HOME", t.TempDir())
+	t.Setenv("HOME", ambientHome(t))
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	mgr := newNativeSessionManager(t.TempDir())
 	conv, err := mgr.Conversation("conv-isolated", intakeNativeClaude)

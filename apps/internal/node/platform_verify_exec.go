@@ -21,7 +21,6 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
-	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
 const (
@@ -143,12 +142,9 @@ func verifyEnvWithout(env []string, key string) []string {
 	return slices.DeleteFunc(env, func(kv string) bool { return strings.HasPrefix(kv, prefix) })
 }
 
-// verifySandboxArgv wraps one acceptance command in the same filesystem
-// write boundary the project checks run under (team.SandboxArgv). The
-// sandbox grants the working directory itself; no extra writable directory
-// is ever added, so the ambient TMPDIR — which on a managed worker hosts
-// every sibling attempt's workspace — stays out of reach.
-var verifySandboxArgv = team.SandboxArgv
+// verifySandboxArgv is the per-platform acceptance-command filesystem
+// boundary; see platform_verify_exec_sandbox_linux.go (fsbox) and
+// platform_verify_exec_sandbox_other.go (team sandbox).
 
 // verifyCommandLauncher starts the already-isolated argv through the
 // platform process-group launcher. It is a variable so a failure-path test
@@ -174,7 +170,7 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 	// attempt's own managed scratch root (carrying its HOME and TMPDIR);
 	// the ambient TMPDIR — which on a managed worker hosts every sibling
 	// attempt's workspace — stays out of reach.
-	boxed, err := verifySandboxArgv(argv, work, []string{scratch})
+	boxed, err := verifySandboxArgv(argv, work, []string{scratch}, toolPath)
 	if err != nil {
 		return failedBeforeStartVerifyCommand(cmd, "filesystem isolation unavailable: "+p.DiagnosticTail(err.Error()))
 	}
