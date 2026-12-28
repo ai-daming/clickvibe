@@ -9,7 +9,9 @@ import (
 )
 
 // A repository path without whitespace stays representable under the Maven
-// launcher's whitespace tokenization and keeps the shared redirect.
+// launcher's whitespace tokenization and keeps the managed MAVEN_OPTS
+// redirect (always task-private; the shared root is never used for the
+// local repository).
 func TestMavenRepoEnvCleanPathKeepsRedirect(t *testing.T) {
 	repo := filepath.Join("/shared/tools", gocache.MavenRepoSubdir)
 	if got, want := mavenRepoEnv(repo), "MAVEN_OPTS=-Dmaven.repo.local="+repo; got != want {

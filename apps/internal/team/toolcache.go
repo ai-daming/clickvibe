@@ -42,11 +42,12 @@ func (t *team) toolCacheEnv(tmp string) []string {
 	if !fallback {
 		created = map[string]bool{}
 	}
-	// Identity-scoped tool homes (Gradle, Maven user homes) mix init
-	// scripts, tool configuration, credentials and session state into the
-	// same tree as their downloads: they never enter the shared root, so
-	// one member's writes can never change another member's execution or
-	// review result (#1015). Only regenerable downloads are shared.
+	// Identity-scoped tool homes (Gradle, Maven user homes) and the Maven
+	// local repository mix init scripts, tool configuration, credentials,
+	// session state or project-built artifacts into the same tree as their
+	// downloads: they never enter the shared root, so one member's writes
+	// can never change another member's execution or review result
+	// (#1015). Only regenerable downloads are shared.
 	for _, spec := range gocache.SharedToolCacheSpecs() {
 		target := filepath.Join(root, spec.Subdir)
 		if !fallback && !created[spec.Subdir] {
@@ -66,20 +67,21 @@ func (t *team) toolCacheEnv(tmp string) []string {
 		}
 		env = append(env, spec.Env+"="+filepath.Join(tmp, spec.Subdir))
 	}
-	repoDir := filepath.Join(root, gocache.MavenRepoSubdir)
-	if !fallback {
-		if err := ensureToolSubdir(root, gocache.MavenRepoSubdir); err != nil {
-			t.failToolCache(root, err)
-			return privateToolCacheEnv(tmp)
-		}
-	}
-	if mvn := mavenRepoEnv(repoDir); mvn != "" {
+	// The Maven local repository is never shared, shared root or not: the
+	// install phase writes project-built JAR/POM artifacts into it next to
+	// the downloads, so a shared repository would let one member's build
+	// satisfy another member's resolution and change its execution or
+	// review result (#1015). Every entry keeps the fallback task-private
+	// composition: MAVEN_OPTS points inside this member's TMPDIR (or is
+	// omitted for whitespace-bearing roots, see mavenRepoEnv), where the
+	// pinned JVM user.home and MAVEN_USER_HOME already live.
+	if mvn := mavenRepoEnv(filepath.Join(tmp, gocache.MavenRepoSubdir)); mvn != "" {
 		env = append(env, mvn)
 	}
 	return env
 }
 
-// mavenRepoEnv renders the managed shared-repository redirect for MAVEN_OPTS
+// mavenRepoEnv renders the managed task-private-repository redirect for MAVEN_OPTS
 // and "" when the repository path cannot survive the Maven launcher: the
 // bin/mvn shell script expands $MAVEN_OPTS unquoted, so the shell splits on
 // whitespace and does not re-parse embedded quotes or backslashes — a
@@ -99,8 +101,9 @@ func mavenRepoEnv(repoDir string) string {
 }
 
 // privateToolCacheEnv builds task-private cache variables under tmp for
-// every managed tool cache entry; like toolCacheEnv it never carries the
-// ambient MAVEN_OPTS value over (#1015).
+// every managed tool cache entry, including the Maven local repository;
+// like toolCacheEnv it never carries the ambient MAVEN_OPTS value over
+// (#1015).
 func privateToolCacheEnv(tmp string) []string {
 	var env []string
 	for _, spec := range gocache.ToolCacheSpecs {
