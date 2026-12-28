@@ -133,8 +133,8 @@ func TestPlatformVerifyAPIKeyExcluded(t *testing.T) {
 		if strings.Contains(string(b), marker) || strings.Contains(string(b), "OPENAI_API_KEY") {
 			t.Fatalf("child process environment leaked the API key")
 		}
-		if !strings.Contains(string(b), "VERIFY_SAFE_BUILD_FLAG=kept") {
-			t.Fatalf("child environment dropped ordinary build variable")
+		if strings.Contains(string(b), "VERIFY_SAFE_BUILD_FLAG=kept") {
+			t.Fatalf("an unlisted host variable entered the child environment")
 		}
 	})
 	for _, leak := range []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY"} {
@@ -144,8 +144,8 @@ func TestPlatformVerifyAPIKeyExcluded(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(strings.Join(joined, "\n"), "VERIFY_SAFE_BUILD_FLAG=kept") {
-		t.Fatalf("acceptance environment dropped ordinary build variable")
+	if strings.Contains(strings.Join(joined, "\n"), "VERIFY_SAFE_BUILD_FLAG=kept") {
+		t.Fatalf("an unlisted host variable entered the acceptance environment")
 	}
 	if strings.Contains(strings.Join(joined, "\n"), marker) {
 		t.Fatalf("API key marker reached the acceptance environment")

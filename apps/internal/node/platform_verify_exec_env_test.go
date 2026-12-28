@@ -55,8 +55,10 @@ func TestVerifyAttemptEnvManagedAndScrubbed(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(joined, "VERIFY_SAFE_BUILD_FLAG=kept") {
-		t.Fatalf("attempt environment dropped an ordinary build variable")
+	// The base environment is a closed allowlist: an unlisted ordinary
+	// build variable does not enter the attempt environment either.
+	if strings.Contains(joined, "VERIFY_SAFE_BUILD_FLAG=kept") {
+		t.Fatalf("an unlisted host variable entered the attempt environment")
 	}
 
 	// The controlled PATH keeps only absolute host directories: relative

@@ -40,8 +40,8 @@ func TestVerifyCommandEnvScrubsCredentials(t *testing.T) {
 			t.Fatalf("verify attempt environment leaked %s: %v", leak, env)
 		}
 	}
-	if !strings.Contains(joined, "SAFE_VARIABLE=kept") {
-		t.Fatalf("verify attempt environment dropped a safe variable: %v", env)
+	if strings.Contains(joined, "SAFE_VARIABLE=kept") {
+		t.Fatalf("an unlisted host variable entered the verify attempt environment: %v", env)
 	}
 }
 

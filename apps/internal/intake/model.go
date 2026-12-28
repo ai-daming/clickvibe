@@ -1217,6 +1217,14 @@ func ClearCredentials() {
 	}
 }
 
+// modelEnvFixture is a test-only extension point: when non-nil it decides,
+// per host variable name, whether that variable may additionally enter the
+// managed model environment (the Intake fake-CLI fixture channels such as
+// FAKE_LOG or PROMPT_DUMP). Production code leaves it nil and the base
+// allowlist stays closed; the test hook itself still refuses credential and
+// host identity names.
+var modelEnvFixture func(key string) bool
+
 // modelEnv builds the managed environment one model call starts from
 // (#1015): an allowlisted base environment from the host — the intake
 // credential boundary stays on top of it — a controlled PATH of absolute
@@ -1235,7 +1243,21 @@ func modelEnv(work string) (env, toolPath []string, err error) {
 		"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"} {
 		env = envWithout(env, key)
 	}
-	return append(env, entries...), toolPath, nil
+	env = append(env, entries...)
+	if modelEnvFixture != nil {
+		present := map[string]bool{}
+		for _, kv := range env {
+			k, _, _ := strings.Cut(kv, "=")
+			present[k] = true
+		}
+		for _, kv := range os.Environ() {
+			k, _, ok := strings.Cut(kv, "=")
+			if ok && k != "" && !present[k] && modelEnvFixture(k) {
+				env = append(env, kv)
+			}
+		}
+	}
+	return env, toolPath, nil
 }
 
 // limitedWriter keeps at most n bytes and silently drops the excess;

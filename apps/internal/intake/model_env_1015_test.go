@@ -51,8 +51,10 @@ func TestModelEnvManagedAndScrubbed(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(joined, "SAFE_VARIABLE=kept") {
-		t.Fatalf("model environment dropped an ordinary variable")
+	// The base environment is a closed allowlist: an ordinary unlisted
+	// host variable does not enter the managed environment either.
+	if strings.Contains(joined, "SAFE_VARIABLE=kept") {
+		t.Fatalf("an unlisted host variable entered the model environment")
 	}
 	for _, dir := range toolPath {
 		if !filepath.IsAbs(dir) {
