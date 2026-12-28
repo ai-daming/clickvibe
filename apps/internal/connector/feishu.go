@@ -522,21 +522,15 @@ func (h *feishuHub) process(job fsJob) {
 		h.processArchiveCommand(ctx, job)
 		return
 	}
-	// #957: snapshot the newest durable start group before the round; a
-	// natural-language authorized start appends its own group and gets its
-	// own per-start progress card afterwards, even when no previous card
-	// ever existed to patch. A button-click start patches its clicked card
-	// through runStartAction instead, whose stable group key dedups.
-	beforeGroup := ""
-	if c := h.feishuConvForJob(job.Chat, job.Root, job.Who); c != nil {
-		h.eng.mu.Lock()
-		if len(c.StartGroups) > 0 {
-			beforeGroup = c.StartGroups[len(c.StartGroups)-1].ID
-		}
-		h.eng.mu.Unlock()
-	}
 	turn, attFailed, err := h.handle(ctx, job)
-	h.notifyNewScopeGroupCard(job.Chat, job.Root, job.Who, beforeGroup)
+	// #957: after the round, reconcile the #957 cards against the durable
+	// facts: a natural-language authorized start appends its own group and
+	// gets its own per-start progress card (even with no previous card to
+	// patch), a resume or withdrawal of a previously sent group patches it
+	// in place, and a superseded「开始开发」card is invalidated. A
+	// button-click start patches its clicked card through runStartAction
+	// instead, whose stable group key dedups.
+	h.notifyScopeCardsAfterRound(job.Chat, job.Root, job.Who)
 	h.delivery.Lock()
 	defer h.delivery.Unlock()
 	routeProject, routeIssue, routeCandidate := job.Project, "", ""
@@ -734,7 +728,11 @@ func (h *feishuHub) process(job fsJob) {
 			as = c.ActiveScope
 		}
 		h.eng.mu.Unlock()
-		key := "feishu-" + job.MsgID + "-start"
+		// The stable round-bound key: the provider's uuid dedup collapses any
+		// replayed delivery of this same round onto the already delivered
+		// card, so an ordinary follow-up or a recovered round can never
+		// produce a second active entry for one round (#957).
+		key := "feishu-start-" + turn.DevRound
 		card := h.scopeStartCard(root, turn.DevRound, as)
 		f := auditFact{Project: routeProject, Entry: auditEntryStartCard, RequestID: key,
 			Version: cardVersion(card), Outcome: auditSent,
@@ -752,6 +750,20 @@ func (h *feishuHub) process(job fsJob) {
 			h.logf("intake: feishu 开始开发卡片发送失败：%s", errMessage(sendErr, h.secrets))
 		} else {
 			h.finishAttempt(att, f)
+			// Record the confirmed card slot (#957): reconcileScopeCards uses
+			// it to invalidate this exact card in place exactly once when a
+			// later round replaces or clears its round token.
+			h.eng.mu.Lock()
+			if c := h.eng.st.st.Convs[turn.ConversationID]; c != nil {
+				c.StartCard = &startCardSlot{Round: turn.DevRound, ID: id, Version: cardVersion(card)}
+				if err := h.eng.st.save(); err != nil {
+					// Best effort: the in-memory slot keeps the invalidate-once
+					// bookkeeping for this process; the audit fact above stays
+					// the delivery evidence.
+					h.logf("intake: feishu 开始开发卡片槽位未持久化: %s", errMessage(err, h.secrets))
+				}
+			}
+			h.eng.mu.Unlock()
 			// #954 shared fsRef ledger: the echoed start card joins the
 			// topic's reference scope. The card is pre-issue — its click
 			// creates the round's issue, so any existing association is

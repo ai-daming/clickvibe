@@ -126,12 +126,21 @@ logged:
 		t.Fatalf("failure log must stay redacted: %s", line)
 	}
 	// A 4xx is a definite refusal: the exact failed outcome and cause.
+	// The stable round-bound request key (not the triggering message id).
 	failed := waitAudit(t, desk, func(e protocol.Event) bool {
 		return e.Audit.Entry == "start_card" && e.Audit.Outcome == "failed"
 	})
-	if failed.Audit.Reason != "feishu card: http 400" ||
-		failed.Audit.RequestID != "feishu-m1-start" {
-		t.Fatalf("failed start_card audit must record the exact cause and request key: %+v", failed.Audit)
+	h.eng.mu.Lock()
+	var round string
+	for _, cc := range h.eng.st.st.Convs {
+		if cc.Root == "om_root4" {
+			round = cc.DevRound
+		}
+	}
+	h.eng.mu.Unlock()
+	if failed.Audit.Reason != "feishu card: http 400" || round == "" ||
+		failed.Audit.RequestID != "feishu-start-"+round {
+		t.Fatalf("failed start_card audit must record the exact cause and round key: %+v round=%q", failed.Audit, round)
 	}
 	// No card reached the platform.
 	select {
@@ -170,8 +179,16 @@ logged:
 	failed := waitAudit(t, desk, func(e protocol.Event) bool {
 		return e.Audit.Entry == "start_card" && e.Audit.Outcome == "unconfirmed"
 	})
-	if failed.Audit.Reason != "feishu card: http 500" ||
-		failed.Audit.RequestID != "feishu-m1-start" {
-		t.Fatalf("unconfirmed start_card audit must record the exact cause and request key: %+v", failed.Audit)
+	h.eng.mu.Lock()
+	var round string
+	for _, cc := range h.eng.st.st.Convs {
+		if cc.Root == "om_root4" {
+			round = cc.DevRound
+		}
+	}
+	h.eng.mu.Unlock()
+	if failed.Audit.Reason != "feishu card: http 500" || round == "" ||
+		failed.Audit.RequestID != "feishu-start-"+round {
+		t.Fatalf("unconfirmed start_card audit must record the exact cause and round key: %+v round=%q", failed.Audit, round)
 	}
 }

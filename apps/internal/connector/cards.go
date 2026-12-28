@@ -614,6 +614,26 @@ func (h *feishuHub) scopeStartCard(root, round string, as *ActiveScope) map[stri
 	}
 }
 
+// scopeStartCardExpired renders the read-only replacement for an expired
+// previous round's「开始开发」card (#957): the round token it carried is no
+// longer the conversation's valid one (replaced, cleared by a newer
+// message, or consumed elsewhere), so the card must not keep offering a
+// dead button. The bounded copy names the real recovery path — the next
+// converged entry in the topic or the Web Console.
+func (h *feishuHub) scopeStartCardExpired() map[string]any {
+	return map[string]any{
+		"schema": "2.0",
+		"config": map[string]any{"update_multi": true},
+		"header": map[string]any{
+			"title":    map[string]any{"tag": "plain_text", "content": "开始开发（入口已失效）"},
+			"template": "grey",
+		},
+		"body": map[string]any{"elements": []any{map[string]any{"tag": "markdown",
+			"content": "此开工入口已失效：本次范围已被新的讨论取代、暂缓或已执行。请在本话题继续发送消息，讨论收敛后会收到新的「开始开发」入口；也可到 Web Console 该会话操作。"}},
+		},
+	}
+}
+
 // cardButton renders one button; a form submit button sets form_action_type.
 func cardButton(name, label string, v cardBind, formSubmit bool) map[string]any {
 	b := map[string]any{
@@ -1186,6 +1206,18 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 	long, cancel := context.WithTimeout(context.Background(), h.eng.cfg.timeout()+2*time.Minute)
 	defer cancel()
 	turn, err := h.eng.StartDevelopment(long, owner, id, b.Round, msgID)
+	// The clicked card was this round's recorded「开始开发」slot card; the
+	// round is now consumed and the card itself is patched to its result
+	// below, so the slot must not later trigger a second (expired) patch
+	// over that result (#957).
+	h.eng.mu.Lock()
+	if c := h.eng.st.st.Convs[id]; c != nil && c.StartCard != nil && c.StartCard.Round == b.Round {
+		c.StartCard = nil
+		if serr := h.eng.st.save(); serr != nil {
+			h.logf("intake: feishu 开工入口槽位清除未持久化: %s", errMessage(serr, h.secrets))
+		}
+	}
+	h.eng.mu.Unlock()
 	// #957: the stable per-start progress card for the durable group this
 	// exact round authorized goes out regardless of the round's outcome:
 	// a partial or interrupted group reports its actual created/released

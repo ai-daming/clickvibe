@@ -277,6 +277,13 @@ type conversation struct {
 	// the delivery-recovery fact for the per-start progress card — see
 	// sendScopeGroupCard. Absent in older state files reads as none.
 	ScopeGroupCards map[string]scopeCardSlot `json:"scope_group_cards,omitempty"`
+	// StartCard (#957) is the newest confirmed「开始开发」card slot: the
+	// round token it was delivered for, its provider message id and the
+	// content digest it provably renders. reconcileScopeCards uses it to
+	// invalidate the old entry in place exactly once when its token is no
+	// longer the conversation's valid one; absent in older state files
+	// reads as none.
+	StartCard *startCardSlot `json:"start_card,omitempty"`
 	// Private intake archive (#641): every message, draft version,
 	// confirmation/refusal, Issue binding and original attachment of this
 	// conversation is queued in ArchiveOutbox and confirmed into the
@@ -303,6 +310,17 @@ type conversation struct {
 // receipt never rewrites the card.
 type scopeCardSlot struct {
 	ID      string `json:"id,omitempty"`
+	Version string `json:"version,omitempty"`
+}
+
+// startCardSlot is the conversation's newest confirmed「开始开发」card
+// (#957): Round is the round token the card was delivered for, ID the
+// confirmed provider message id and Version the rendered content digest.
+// Written only after a confirmed send; cleared when the entry is
+// invalidated in place or consumed by its own start round.
+type startCardSlot struct {
+	Round   string `json:"round"`
+	ID      string `json:"id"`
 	Version string `json:"version,omitempty"`
 }
 

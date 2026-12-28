@@ -263,7 +263,7 @@ func TestNotifyNewScopeGroupCardFirstNaturalLanguageStart(t *testing.T) {
 	h.eng.mu.Unlock()
 
 	// No group yet: a plain follow-up message sends nothing.
-	h.notifyNewScopeGroupCard("chat957d", "om_root957", fsIdentity(fsChatGrp, "chat957d", "om_root957", "ou_a"), "")
+	h.notifyScopeCardsAfterRound("chat957d", "om_root957", fsIdentity(fsChatGrp, "chat957d", "om_root957", "ou_a"))
 	fake.assertNoCard(t)
 
 	// The natural-language start appends the conversation's first durable
@@ -271,7 +271,7 @@ func TestNotifyNewScopeGroupCardFirstNaturalLanguageStart(t *testing.T) {
 	h.eng.mu.Lock()
 	c.StartGroups = []StartGroup{group957()}
 	h.eng.mu.Unlock()
-	h.notifyNewScopeGroupCard("chat957d", "om_root957", fsIdentity(fsChatGrp, "chat957d", "om_root957", "ou_a"), "")
+	h.notifyScopeCardsAfterRound("chat957d", "om_root957", fsIdentity(fsChatGrp, "chat957d", "om_root957", "ou_a"))
 	p := waitChan(t, fake.cards)
 	if p.uuid != replyUUID(fsScopeGroupSendKey("om_root957", "sg-957")) {
 		t.Fatalf("first NL start must send its own card under the stable key: %q", p.uuid)
@@ -282,7 +282,7 @@ func TestNotifyNewScopeGroupCardFirstNaturalLanguageStart(t *testing.T) {
 
 	// A later follow-up on the same group must not re-deliver the card —
 	// an ordinary unrelated query never creates a duplicate active card.
-	h.notifyNewScopeGroupCard("chat957d", "om_root957", fsIdentity(fsChatGrp, "chat957d", "om_root957", "ou_a"), "sg-957")
+	h.notifyScopeCardsAfterRound("chat957d", "om_root957", fsIdentity(fsChatGrp, "chat957d", "om_root957", "ou_a"))
 	fake.assertNoCard(t)
 	_ = id
 }
@@ -517,13 +517,169 @@ func TestNotifyNewScopeGroupCardRebuildsUnresolvedFirstSend(t *testing.T) {
 	h.eng.mu.Unlock()
 
 	who := fsIdentity(fsChatGrp, "chat957j", "om_root957", "ou_a")
-	h.notifyNewScopeGroupCard("chat957j", "om_root957", who, "sg-957")
+	h.notifyScopeCardsAfterRound("chat957j", "om_root957", who)
 	p := waitChan(t, fake.cards)
 	if p.uuid != replyUUID(fsScopeGroupSendKey("om_root957", "sg-957")) {
 		t.Fatalf("rebuild must ride the same stable key: %q", p.uuid)
 	}
 	// Once confirmed, an ordinary unrelated query on the same newest group
 	// writes nothing at all.
-	h.notifyNewScopeGroupCard("chat957j", "om_root957", who, "sg-957")
+	h.notifyScopeCardsAfterRound("chat957j", "om_root957", who)
 	fake.assertNoCard(t)
+}
+
+// A natural-language resume or withdrawal of a previously sent start group
+// changes that group's durable receipt while the group identity — and its
+// already delivered card — stay the same: the change must patch the exact
+// delivered card in place (never a second card), and a follow-up on the
+// unchanged receipt writes nothing at all.
+func TestNotifyScopeCardsPatchesResumedGroupReceipt(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	g := group957()
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat957k", "om_root957", "ou_a"), h.cfg.Project, "chat957k")
+	c.Root = "om_root957"
+	c.DevRound = "rnd957" // the failed round's token is still valid for retry
+	c.StartGroups = []StartGroup{g}
+	// The card was already delivered for the group's earlier receipt.
+	verOld := cardVersion(h.scopeGroupCard("om_root957", g, ""))
+	c.setScopeGroupCardFor("sg-957", scopeCardSlot{ID: "om_sgcard_k", Version: verOld})
+	h.eng.mu.Unlock()
+
+	// The resume advances the same group's receipt: the second item reached
+	// released. The card slot is untouched by the resume itself.
+	h.eng.mu.Lock()
+	c.StartGroups[0].Items[1].State = protocol.DeskItemReleased
+	h.eng.mu.Unlock()
+	who := fsIdentity(fsChatGrp, "chat957k", "om_root957", "ou_a")
+	h.notifyScopeCardsAfterRound("chat957k", "om_root957", who)
+	patch := waitChan(t, fake.patches)
+	if patch.root != "om_sgcard_k" {
+		t.Fatalf("changed receipt must patch the delivered card in place: %+v", patch)
+	}
+	if !strings.Contains(patch.cardRaw, "已放行 2") {
+		t.Fatalf("patch must show the advanced receipt: %s", patch.cardRaw)
+	}
+	// No second card was created for the same group.
+	fake.assertNoCard(t)
+	// A follow-up on the now-unchanged receipt performs no write at all.
+	h.notifyScopeCardsAfterRound("chat957k", "om_root957", who)
+	fake.assertNoCard(t)
+	fake.assertNoPatch957(t)
+}
+
+// The production P2P process must target the conversation's durable root —
+// the first topic anchor, never the incoming message's own root — and this
+// is exercised through the real process() path, not the send helper alone.
+func TestScopeCardsP2PUsesDurableRootThroughProcess(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatP2P, "oc_p957", "om_first", "ou_a"), h.cfg.Project, "oc_p957")
+	c.Root = "om_first" // the durable first-topic anchor
+	c.DevRound = "rnd957"
+	c.StartGroups = []StartGroup{group957()}
+	// The group's first send never confirmed: this round's follow-up must
+	// rebuild it into the durable topic, not the message's own root.
+	c.setScopeGroupCardFor("sg-957", scopeCardSlot{ID: fsScopeGroupSentinel})
+	h.eng.mu.Unlock()
+	h.eng.cfg.Intake.URL = "stub"
+	h.eng.cfg.Token = "intake-test-only"
+	h.eng.cfg.Registry = intakeapi.NewRegistry("intake-test-only")
+	h.eng.cfg.discussFn = func(ctx context.Context, q dialog.Request) (dialog.Response, error) {
+		return dialog.Response{Question: "还差一点"}, nil
+	}
+	h.process(fsJob{Kind: fsChatP2P, Chat: "oc_p957", Root: "om_later",
+		Who:  fsIdentity(fsChatP2P, "oc_p957", "om_later", "ou_a"),
+		User: "ou_a", MsgID: "om_p957", Text: "补充一点", Project: "demo"})
+	p := waitChan(t, fake.cards)
+	if p.root != "om_first" {
+		t.Fatalf("group card rebuild must target the durable P2P root: %+v", p)
+	}
+	if p.uuid != replyUUID(fsScopeGroupSendKey("om_first", "sg-957")) {
+		t.Fatalf("rebuild must ride the stable per-group key: %q", p.uuid)
+	}
+}
+
+// A recorded「开始开发」card whose round token is no longer the conversation's
+// valid one is invalidated in place exactly once: an ordinary follow-up
+// that clears the token must not leave a dead entry next to a live one.
+func TestNotifyScopeCardsInvalidatesClearedStartCard(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat957l", "om_root957", "ou_a"), h.cfg.Project, "chat957l")
+	c.Root = "om_root957"
+	// The previous round's converged entry was delivered and confirmed.
+	c.StartCard = &startCardSlot{Round: "rnd-old", ID: "om_start_old", Version: "v"}
+	h.eng.mu.Unlock()
+	who := fsIdentity(fsChatGrp, "chat957l", "om_root957", "ou_a")
+
+	h.notifyScopeCardsAfterRound("chat957l", "om_root957", who)
+	patch := waitChan(t, fake.patches)
+	if patch.root != "om_start_old" || !strings.Contains(patch.cardRaw, "已失效") {
+		t.Fatalf("the superseded entry must be invalidated in place: %+v %s", patch, patch.cardRaw)
+	}
+	if strings.Contains(patch.cardRaw, `"button"`) {
+		t.Fatalf("the expired entry must be read-only: %s", patch.cardRaw)
+	}
+	fake.assertNoCard(t)
+	h.eng.mu.Lock()
+	if c.StartCard != nil {
+		t.Fatalf("the invalidated slot must be cleared: %+v", c.StartCard)
+	}
+	h.eng.mu.Unlock()
+	// Exactly once: the next reconcile has nothing left to invalidate.
+	h.notifyScopeCardsAfterRound("chat957l", "om_root957", who)
+	fake.assertNoCard(t)
+	fake.assertNoPatch957(t)
+}
+
+// A newer converged round replaces the old entry through the real process
+// path: the recorded old card is patched to its expired rendering first,
+// then the fresh entry is delivered under its own round-bound key, and the
+// confirmed slot records the new card.
+func TestScopeCardsProcessReplacesStartCard(t *testing.T) {
+	fake := newCardFake()
+	h, _ := newCardHub(t, fake, t.TempDir())
+	h.eng.mu.Lock()
+	c := fsOwnedConv(h.eng, fsIdentity(fsChatGrp, "chat957m", "om_root1", "ou_a"), h.cfg.Project, "chat957m")
+	c.Root = "om_root1"
+	c.StartCard = &startCardSlot{Round: "rnd-old", ID: "om_start_old", Version: "v"}
+	h.eng.mu.Unlock()
+	h.eng.cfg.setModel(t, startReadyScript("范围已经清楚了。"))
+	h.process(fsJob{Kind: fsChatGrp, Chat: "chat957m", Root: "om_root1",
+		Who:  fsIdentity(fsChatGrp, "chat957m", "om_root1", "ou_a"),
+		User: "ou_a", MsgID: "m957", Text: "修复登录超时", Project: "demo"})
+	// The old entry is invalidated in place...
+	patch := waitChan(t, fake.patches)
+	if patch.root != "om_start_old" || !strings.Contains(patch.cardRaw, "已失效") {
+		t.Fatalf("the replaced entry must be invalidated first: %+v %s", patch, patch.cardRaw)
+	}
+	// ...then the fresh entry is delivered under its own round key and the
+	// confirmed slot records it.
+	card := waitChan(t, fake.cards)
+	b := startCardButtons(t, card.cardRaw)["start"]
+	if b.Round == "" || card.uuid != replyUUID("feishu-start-"+b.Round) {
+		t.Fatalf("fresh entry must ride its own round-bound key: %+v", card)
+	}
+	h.eng.mu.Lock()
+	slot := c.StartCard
+	round := c.DevRound
+	h.eng.mu.Unlock()
+	if slot == nil || slot.Round != round || slot.Round != b.Round || slot.ID != card.msgID {
+		t.Fatalf("confirmed slot must record the new card: slot=%+v round=%q card=%q", slot, round, card.msgID)
+	}
+}
+
+// assertNoPatch957 fails when any card PATCH arrives shortly after.
+func (f *cardFake) assertNoPatch957(t *testing.T) {
+	t.Helper()
+	time.Sleep(120 * time.Millisecond)
+	select {
+	case p := <-f.patches:
+		t.Fatalf("unexpected card patch: %+v", p)
+	default:
+	}
 }

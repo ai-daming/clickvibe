@@ -255,34 +255,134 @@ func (h *feishuHub) feishuConvForJob(chat, root, user string) *conversation {
 	return h.eng.lockedConversation("", h.cfg.Project, user, chat, root)
 }
 
-// notifyNewScopeGroupCard sends the per-start progress card when this round
-// produced a durable start group the conversation did not have before —
-// including the first natural-language authorized start, which has no
-// previous card to patch at all (#957). An unchanged newest group sends
-// nothing — an ordinary unrelated follow-up never re-delivers an old
-// start's card and never creates a duplicate active card — except when the
-// newest group's own first send never confirmed: that rebuild rides the
-// same stable uuid key (sendScopeGroupCard).
-func (h *feishuHub) notifyNewScopeGroupCard(chat, root, user, before string) {
+// notifyScopeCardsAfterRound reconciles every #957 card this round may
+// have durably changed, against the conversation's durable facts:
+//
+//   - the start group card of the newest group (a natural-language
+//     authorized start appends its own group) and, distinct from it, the
+//     group bound to the conversation's still-valid DevRound (a
+//     natural-language resume or withdrawal changed that group's receipt
+//     in place). Each send is version-gated inside sendScopeGroupCard — a
+//     confirmed, unchanged receipt performs no write, so an ordinary
+//     unrelated follow-up never re-delivers a card, while a changed
+//     receipt patches the already delivered card in place.
+//   - the「开始开发」card slot: when the recorded card's round token is no
+//     longer the conversation's valid one (replaced by a newer converged
+//     round, cleared by a follow-up, or paused), the old card is patched
+//     once to its read-only expired rendering, so a superseded entry never
+//     keeps offering a dead button next to a live one.
+//
+// The send target is the conversation's durable root (a P2P conversation's
+// first topic anchor), never this job's message root: every card of the
+// conversation lives in the original topic.
+func (h *feishuHub) notifyScopeCardsAfterRound(chat, root, user string) {
 	c := h.feishuConvForJob(chat, root, user)
 	if c == nil {
 		return
 	}
+	if c.Root != "" {
+		root = c.Root
+	}
+	convID := c.ID
 	h.eng.mu.Lock()
-	var gid string
-	unresolved := false
+	var gids []string
 	if len(c.StartGroups) > 0 {
-		last := c.StartGroups[len(c.StartGroups)-1]
-		gid = last.ID
-		if slot := c.scopeGroupCardFor(gid); slot.ID == "" || slot.ID == fsScopeGroupSentinel {
-			unresolved = true
+		gids = append(gids, c.StartGroups[len(c.StartGroups)-1].ID)
+	}
+	if c.DevRound != "" {
+		for _, g := range c.StartGroups {
+			if g.Round == c.DevRound && (len(gids) == 0 || gids[0] != g.ID) {
+				gids = append(gids, g.ID)
+				break
+			}
+		}
+	}
+	var old *startCardSlot
+	if c.StartCard != nil && validFsID(c.StartCard.ID) && c.StartCard.ID != fsScopeGroupSentinel && c.StartCard.Round != c.DevRound {
+		if startCardRetiredLocked(c, *c.StartCard) {
+			// The card left the start-entry role entirely (it was re-claimed
+			// as an issue's progress card or journalled as the pending
+			// start's recovery card, #954): retire the slot without ever
+			// patching the now-authoritative progress display.
+			c.StartCard = nil
+			if err := h.eng.st.save(); err != nil {
+				h.logf("intake: feishu 开工入口槽位退役未持久化: %s", errMessage(err, h.secrets))
+			}
+		} else {
+			old = c.StartCard
+			c.StartCard = nil
+			if err := h.eng.st.save(); err != nil {
+				// Nothing was patched yet: keep the recorded entry so the next
+				// round still sees and invalidates the dead entry.
+				c.StartCard = old
+				old = nil
+				h.logf("intake: feishu 旧开工入口失效记录未持久化: %s", errMessage(err, h.secrets))
+			}
 		}
 	}
 	h.eng.mu.Unlock()
-	if gid == "" || (gid == before && !unresolved) {
-		return
+	for _, gid := range gids {
+		h.sendScopeGroupCard(convID, root, gid, "")
 	}
-	h.sendScopeGroupCard(c.ID, root, gid, "")
+	if old != nil {
+		if err := h.expireStartCard(convID, *old); err != nil {
+			// The old card may still be live: restore the entry so the next
+			// round retries the invalidation instead of forgetting it.
+			h.eng.mu.Lock()
+			if c := h.eng.st.st.Convs[convID]; c != nil && c.StartCard == nil {
+				c.StartCard = old
+				_ = h.eng.st.save()
+			}
+			h.eng.mu.Unlock()
+		}
+	}
+}
+
+// startCardRetiredLocked reports that the recorded「开始开发」card has left
+// the start-entry role entirely: it was re-claimed as an issue's progress
+// card — the start display's own promise — or journalled as the pending
+// start's recovery card (#954). Such a card is never patched to the expired
+// rendering; the start-entry slot just retires. Caller holds eng.mu.
+func startCardRetiredLocked(c *conversation, slot startCardSlot) bool {
+	if slot.ID == "" {
+		return false
+	}
+	if slot.ID == c.ProgressCardID || slot.ID == c.PendingStartCard {
+		return true
+	}
+	for _, id := range c.ProgressCards {
+		if id == slot.ID {
+			return true
+		}
+	}
+	return false
+}
+
+// expireStartCard patches one recorded「开始开发」card to its read-only
+// expired rendering and records the write through the existing audit
+// attempt helpers. A failed or unconfirmed patch never blocks the caller;
+// the restored slot makes the next round retry the invalidation.
+func (h *feishuHub) expireStartCard(convID string, slot startCardSlot) error {
+	card := h.scopeStartCardExpired()
+	key := "feishu-start-expired-" + slot.Round
+	ctx, cancel := context.WithTimeout(context.Background(), fsNoticeTimeout)
+	defer cancel()
+	f := auditFact{Project: h.cfg.Project, Entry: auditEntryStartCard, RequestID: key,
+		MessageID: slot.ID, Version: cardVersion(card), Outcome: auditConfirmed,
+		Effect: "expired round=" + slot.Round}
+	att := h.beginAttempt(auditAttemptMeta{Kind: "start_card_expire", ConvID: convID,
+		Target: slot.ID, RequestID: key}, f)
+	err := h.cli.patchCard(ctx, slot.ID, card)
+	if err != nil {
+		f.Outcome = auditFailed
+		if fsOutcomeUnknown(err) {
+			f.Outcome = auditUnconfirmed
+		}
+		f.Reason = errMessage(err, h.secrets)
+		h.logf("intake: feishu 旧开工入口失效未确认: %s", errMessage(err, h.secrets))
+	}
+	h.finishAttempt(att, f)
+	return err
 }
 
 // sendScopeGroupCard delivers the exact named start group's progress card —

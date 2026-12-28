@@ -402,6 +402,11 @@ func TestFSStartCardQuoteAttributionLifecycle(t *testing.T) {
 	ready()
 	send("m3", "", "那就开始吧")
 	cap.fn = nil
+	// The post-round reconcile invalidated the superseded card1 in place
+	// (#957) before the fresh entry was delivered.
+	if res := fake.waitPatch(t, p1.msgID); !strings.Contains(res, "已失效") {
+		t.Fatalf("superseded card must be invalidated in place: %s", res)
+	}
 	p2 := waitChan(t, fake.cards)
 	b2 := startCardButtons(t, p2.cardRaw)["start"]
 	h.eng.cfg.discussFn = nil
