@@ -27,7 +27,6 @@ func TestWebFoldTargetsOwnerIssueCard954(t *testing.T) {
 	h, desk, c := newWebFoldHub(t, fake)
 	bindConv(t, h.feishu, "oc_g", "om_root1", "ou_a", "d1", false)
 	h.feishu.eng.mu.Lock()
-	h.feishu.eng.cfg.FeishuDiscussion = true
 	h.feishu.cardConvLocked("", "om_root1", "demo", "d1").associateIssue("d2", "", time.Time{})
 	h.feishu.eng.mu.Unlock()
 	cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "paused"})
@@ -122,7 +121,6 @@ func TestWebFoldLegacySharedSlotNeverFoldsOtherIssue954(t *testing.T) {
 	bindConv(t, h.feishu, "oc_g", "om_root1", "ou_a", "d1", false)
 	h.feishu.eng.mu.Lock()
 	conv := h.feishu.cardConvLocked("", "om_root1", "demo", "d1")
-	h.feishu.eng.cfg.FeishuDiscussion = true
 	conv.associateIssue("d2", "", time.Time{})
 	// Old-code shared slot: one card id, owner unknown, no per-issue map.
 	conv.ActionCardID = "om_card_old"

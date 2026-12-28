@@ -28,6 +28,15 @@ type fsRef struct {
 	Text    string `json:"text,omitempty"`    // disclosable plain text only (no attachments)
 	Issue   string `json:"issue,omitempty"`   // issue number when the fact belongs to an issue
 	Fact    string `json:"fact,omitempty"`    // precise issue or review fact location
+	// Disclosed marks entries whose issue identity the Connector itself
+	// confirmed displayed to this exact topic (a success receipt reply or a
+	// confirmed card render showing the issue number). The ledger's Issue
+	// field keeps the #954 quoting semantics for every issue-bound entry,
+	// but only Disclosed entries are shared-topic disclosure facts (#999):
+	// an internally known binding (failed round, unconfirmed PATCH or
+	// notice, intake progress card) is quotable context, never proof that
+	// the topic saw the number.
+	Disclosed bool `json:"disclosed,omitempty"`
 }
 
 // Reference kinds shared by ordinary messages, assistant replies and cards.
@@ -149,43 +158,14 @@ func (h *feishuHub) quoteContext(job fsJob) string {
 	if job.ParentID != "" {
 		return h.quoteByID(job)
 	}
-	// No explicit quote: a same-topic follow-up continues the recent shared
-	// context when one exists in the ledger. Only a bounded excerpt of the
-	// last few same-topic messages travels with the turn — never the whole
-	// conversation, never another topic's content and never attachments.
-	refs := h.recentFSRefs(job, fsQuoteRecentMax)
-	if len(refs) == 0 {
-		return ""
-	}
-	parts := make([]string, 0, len(refs))
-	for _, ref := range refs {
-		author := ""
-		switch ref.Kind {
-		case fsRefUser:
-			author = "同话题成员（ID 尾号 " + fsIDTail(ref.Author) + "）"
-			if ref.Author == job.User {
-				author = "你自己"
-			}
-		case fsRefAssistant:
-			author = "助手"
-		default:
-			continue
-		}
-		if ref.Text == "" {
-			parts = append(parts, author+"：（无文字内容）")
-			continue
-		}
-		parts = append(parts, author+"："+clipRunes(oneLine(ref.Text), fsQuoteRunes))
-	}
-	if len(parts) == 0 {
-		return ""
-	}
-	return "[接话上下文（同话题最近消息）] " + strings.Join(parts, "；")
+	// No explicit quote: a group-topic round carries its same-topic history
+	// as the SharedMemory transcript (feishu_shared_999.go) instead of a
+	// per-request window annotation (#999) — the transcript covers the
+	// whole ledger with the same speaker tails and strict scope, so a
+	// bounded window would only duplicate it. A follow-up without an
+	// explicit quote therefore carries no extra annotation.
+	return ""
 }
-
-// fsQuoteRecentMax bounds how many recent same-topic messages a follow-up
-// without an explicit quote carries as context.
-const fsQuoteRecentMax = 2
 
 // quoteByID resolves one explicit parent_id quote into a single bounded,
 // author-named annotation line. Resolution stays inside the strict fsRef
@@ -217,17 +197,33 @@ func (h *feishuHub) quoteByID(job fsJob) string {
 		if ref.Text == "" {
 			return "[引用助手的回复]"
 		}
-		return "[引用助手的回复：" + clipRunes(oneLine(ref.Text), fsQuoteRunes) + "]"
+		return "[引用助手的回复：" + clipRunes(oneLine(fsAssistantPublicText(ref.Text)), fsQuoteRunes) + "]"
 	case fsRefCard:
 		fact := ""
 		if ref.Fact != "" {
 			fact = "，位置 " + ref.Fact
 		}
-		// An unbound card is rendered by its confirmed type alone: only the
-		// "start" fact is the start-work entry; a pre-issue draft card keeps
-		// its accurate round locator; anything else stays generic. The
-		// locator is bounded either way — never a token, identity or old
-		// issue guess.
+		// The annotation renders only what the topic actually saw: a card
+		// whose issue number the connector confirmed displayed quotes the
+		// issue by number; an internally attributed but undisclosed card
+		// (the stage-only intake card, evidence never confirmed) quotes by
+		// its displayed content alone — the annotation enters the shared
+		// Intake transcript, so an unproven number never leaks through it
+		// (#999). An unbound card is rendered by its confirmed type alone:
+		// only the "start" fact is the start-work entry; a pre-issue draft
+		// card keeps its accurate round locator; anything else stays
+		// generic. The locator is bounded either way — never a token,
+		// identity or old issue guess.
+		if ref.Issue != "" && !ref.Disclosed {
+			label := "话题内卡片"
+			switch {
+			case ref.Fact == "start":
+				label = "开工入口卡片"
+			case fsRoundFact(ref.Fact):
+				label = "建单前草稿卡片"
+			}
+			return "[引用" + label + fact + "（编号未在话题展示）]"
+		}
 		if ref.Issue == "" {
 			switch {
 			case ref.Fact == "start":
@@ -273,45 +269,6 @@ func fsIDTail(id string) string {
 	return string(r)
 }
 
-// recentFSRefs returns up to limit recent refs of the job's strict scope in
-// ledger order (oldest first among the returned window), excluding the
-// incoming message itself. Only quotable conversation kinds (user and
-// assistant messages) count toward the window: issue cards are filtered
-// before truncation, so newly recorded cards can never squeeze the last
-// visible conversation out of a bounded follow-up context. The same isolation rules as resolveFSRef apply:
-// group refs need the same non-empty topic root, p2p refs the same sender
-// identity under any later root of the same chat. Unknown scope never
-// matches.
-func (h *feishuHub) recentFSRefs(job fsJob, limit int) []fsRef {
-	if job.AppID == "" || job.Chat == "" {
-		return nil
-	}
-	h.eng.mu.Lock()
-	defer h.eng.mu.Unlock()
-	var out []fsRef
-	for _, ref := range h.eng.st.st.Refs {
-		if ref.MsgID == "" || ref.MsgID == job.MsgID || ref.AppID != job.AppID ||
-			ref.Chat != job.Chat || ref.Project != job.Project {
-			continue
-		}
-		if ref.Kind != fsRefUser && ref.Kind != fsRefAssistant {
-			continue
-		}
-		if job.Kind == fsChatP2P {
-			if job.Who == "" || ref.Who != job.Who {
-				continue
-			}
-		} else if ref.Root == "" || ref.Root != job.Root {
-			continue
-		}
-		out = append(out, ref)
-	}
-	if len(out) > limit {
-		out = out[len(out)-limit:]
-	}
-	return out
-}
-
 // recordUserRef persists the reference of one accepted incoming message so
 // later turns can quote it. The round never fails on ledger trouble: the
 // save failure is logged with its bounded cause and the discussion continues;
@@ -323,17 +280,34 @@ func (h *feishuHub) recordUserRef(job fsJob) {
 }
 
 // recordReplyRef persists the reference of one reply the bot actually sent
-// (provider confirmed the message id). Same best-effort convention as
-// recordUserRef.
-func (h *feishuHub) recordReplyRef(job fsJob, msgID, text string) {
+// (provider confirmed the message id). text must be the exact payload the
+// transport sent; it is defensively bounded to the reply transport budget so
+// a caller can never store an unsent tail in the durable ledger. issue
+// carries the structured issue id when this exact reply is the topic's
+// system receipt for that issue (a create or bind receipt the connector
+// itself sent); it is empty for ordinary replies. Returns a persistence
+// failure so the shared-topic disclosure gate can conservatively keep its
+// rebuild flag; a lost ledger entry is not proof the public text is durable.
+func (h *feishuHub) recordReplyRef(job fsJob, msgID, text, issue string) error {
 	if msgID == "" {
-		return
+		return failf("feishu", "回复回执缺少消息号，未记录引用")
 	}
 	ref := fsAssistantRef(job, msgID)
-	ref.Text = clipRunes(text, fsMaxContentRunes)
-	if err := h.recordFSRef(ref); err != nil {
-		h.logf("intake: feishu 引用记录保存失败（回复已送达，后续引用该回复可能不可见）：%s", errMessage(err, h.secrets))
-	}
+	ref.Text = clipRunes(text, fsMaxReply)
+	ref.Issue = issue
+	// A structured receipt reply is itself the topic's confirmed view of the
+	// issue identity (#999); ordinary replies stay quotable but never
+	// disclosed-binding facts.
+	ref.Disclosed = issue != ""
+	return h.recordFSRef(ref)
+}
+
+// fsAssistantPublicText reduces a stored assistant reply to the maximum text
+// the reply transport could actually deliver. Older state files may hold a
+// longer pre-truncation source string; only the confirmed payload prefix was
+// ever public, so only that prefix may re-enter a quote or shared transcript.
+func fsAssistantPublicText(text string) string {
+	return clipRunes(text, fsMaxReply)
 }
 
 // resolveFSRef resolves one exact referenced message id inside the job's

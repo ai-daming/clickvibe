@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ChatPane from './components/ChatPane'
 import Workspace from './components/Workspace'
 import { resetPendingWritesForTest } from './components/intakeOperation'
-import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { openFixtureButton, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { ConvView, Item, Message } from './api/types'
 
 // #837: option answers stay bound to the exact live Lead question, preserve
@@ -71,7 +71,7 @@ describe('#837 direct option answer safety', () => {
     const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '不能丢的草稿')
     await user.upload(
-      screen.getByLabelText('选择要上传的文件'),
+      within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'),
       new File(['png'], 'pending-draft.png', { type: 'image/png' }),
     )
 
@@ -118,7 +118,7 @@ describe('#837 direct option answer safety', () => {
     const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '已答后保留的草稿')
     await user.upload(
-      screen.getByLabelText('选择要上传的文件'),
+      within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'),
       new File(['png'], 'answered-draft.png', { type: 'image/png' }),
     )
     expect(screen.queryByTestId('option-stale-notice')).not.toBeInTheDocument()
@@ -207,7 +207,7 @@ describe('#837 direct option answer safety', () => {
     const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '超时后的草稿')
     await user.upload(
-      screen.getByLabelText('选择要上传的文件'),
+      within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'),
       new File(['png'], 'timeout-draft.png', { type: 'image/png' }),
     )
 
@@ -392,13 +392,13 @@ describe('#837 workspace stale options after refresh', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     expect(await screen.findByRole('button', { name: '旧答案' })).toBeInTheDocument()
 
     const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '冲突后保留草稿')
     await user.upload(
-      screen.getByLabelText('选择要上传的文件'),
+      within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'),
       new File(['png'], 'conflict-draft.png', { type: 'image/png' }),
     )
     const actionsBefore = fetchMock.mock.calls.filter(([path]) => path === '/api/actions').length
@@ -445,11 +445,11 @@ describe('#837 workspace stale options after refresh', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const input = screen.getByLabelText('需求讨论输入框')
     await user.type(input, '已答后保留的草稿')
     await user.upload(
-      screen.getByLabelText('选择要上传的文件'),
+      within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'),
       new File(['png'], 'answered-draft.png', { type: 'image/png' }),
     )
 
@@ -498,7 +498,7 @@ describe('#837 workspace stale options after refresh', () => {
     )
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const e2e = screen.getByRole('button', { name: '方案 A' })
     expect(e2e).toBeVisible()
     const input = screen.getByLabelText('需求讨论输入框')

@@ -5,7 +5,7 @@ import ProjectPage from './components/ProjectPage'
 import Workspace from './components/Workspace'
 import type { Item } from './api/types'
 import type { ProjectScope } from './components/ProjectNav'
-import { jsonResponse, makeItem } from './test/helpers'
+import { flushInitialLoad, jsonResponse, makeItem } from './test/helpers'
 
 // Issue #842: the project 工单列表 — searchable, status-filterable open list
 // with aligned desktop columns and two-layer narrow summaries, issue vs
@@ -281,7 +281,7 @@ describe('issue vs team clicks through the workspace (#842)', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /工单列表/ }))
+    await user.click((await flushInitialLoad(), screen.getByRole('button', { name: /工单列表/ })))
 
     // Same number across projects: the current project scope keeps beta out.
     const row = await screen.findByTestId('ops-item-demo-842')

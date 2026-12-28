@@ -3,7 +3,7 @@ import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ConversationList from './components/ConversationList'
 import Workspace from './components/Workspace'
-import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { openFixtureButton, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { ConvView, Item, Message } from './api/types'
 
 // Regression tests for the two blockers found on recovered candidate
@@ -72,7 +72,7 @@ describe('F2: bound timeline shows the issue discussion', () => {
     const user = userEvent.setup()
     vi.stubGlobal('fetch', stub(discussion))
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     expect(await screen.findByText(/Lead 提问：部署到哪个环境？/)).toBeInTheDocument()
     expect(screen.getByText(/最初的需求描述（Issue 评论）/)).toBeInTheDocument()
     // The badge in the header reads the question as waiting on the user
@@ -86,7 +86,7 @@ describe('F2: bound timeline shows the issue discussion', () => {
     const user = userEvent.setup()
     vi.stubGlobal('fetch', stub(new Response('{"error":"boom"}', { status: 500 })))
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     expect(await screen.findByText('本地快照消息')).toBeInTheDocument()
     expect(screen.queryByText(/Lead 提问/)).not.toBeInTheDocument()
   })
@@ -111,7 +111,7 @@ describe('F2: bound timeline shows the issue discussion', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     await user.click(await screen.findByRole('button', { name: /#43 工单B/ }))
     // Release the discussion of the abandoned conversation #42 after the
     // switch: it must not overwrite the current timeline.

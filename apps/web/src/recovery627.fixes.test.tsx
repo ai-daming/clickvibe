@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import Workspace from './components/Workspace'
 import { resetPendingWritesForTest } from './components/intakeOperation'
-import { jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
+import { openFixtureButton, jsonResponse, makeConv, makeItem, projectsResponse } from './test/helpers'
 import type { Item } from './api/types'
 
 // Regression tests for the real-server recovery findings on candidate
@@ -51,7 +51,7 @@ describe('real reply from the waiting decision card', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '答复：选 A 方案，请继续')
     expect(screen.getByTestId('decision-waiting')).toBeInTheDocument()
@@ -86,7 +86,7 @@ describe('real reply from the waiting decision card', () => {
     )
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '答复内容不能丢')
     await user.click(screen.getByRole('button', { name: '发送' }))
@@ -111,10 +111,10 @@ describe('real reply from the waiting decision card', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '按截图改')
-    await user.upload(screen.getByLabelText('选择要上传的文件'), new File(['png'], 'shot.png', { type: 'image/png' }))
+    await user.upload(within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'), new File(['png'], 'shot.png', { type: 'image/png' }))
     // First send: the material write succeeds; the composer clears.
     await user.click(screen.getByRole('button', { name: '发送' }))
     await vi.waitFor(() => expect(input).toHaveValue(''))
@@ -166,10 +166,10 @@ describe('real reply from the waiting decision card', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '按仓库截图改')
-    await user.upload(screen.getByLabelText('选择要上传的文件'), new File(['png'], 'repo-shot.png', { type: 'image/png' }))
+    await user.upload(within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'), new File(['png'], 'repo-shot.png', { type: 'image/png' }))
     await user.click(screen.getByRole('button', { name: '发送' }))
     // Unknown outcome: the draft and its attachment stay locked, nothing
     // is resent automatically.
@@ -209,10 +209,10 @@ describe('real reply from the waiting decision card', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '看附件')
-    await user.upload(screen.getByLabelText('选择要上传的文件'), new File(['png'], 'shot.png', { type: 'image/png' }))
+    await user.upload(within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'), new File(['png'], 'shot.png', { type: 'image/png' }))
     await user.click(screen.getByRole('button', { name: '发送' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('结果未确认')
     // Nothing was delivered: no reply went out, the typed text and pending
@@ -242,12 +242,12 @@ describe('real reply from the waiting decision card', () => {
     vi.stubGlobal('fetch', fetchMock)
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     const input = await screen.findByLabelText('需求讨论输入框')
     await user.type(input, '看附件里的截图')
     // Attach a file through the picker.
     const file = new File(['png'], 'shot.png', { type: 'image/png' })
-    await user.upload(screen.getByLabelText('选择要上传的文件'), file)
+    await user.upload(within(screen.getByRole('region', { name: '对话' })).getByLabelText('选择要上传的文件'), file)
     await user.click(screen.getByRole('button', { name: '发送' }))
     await vi.waitFor(() => {
       const talk = fetchMock.mock.calls.find(([p]) => p === '/api/conversations/talk')
@@ -291,7 +291,7 @@ describe('the single approve entry shares one in-flight state', () => {
     )
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     await screen.findByTestId('delivery-approval-card')
     // Exactly one approve entry exists, and it lives in the execution
     // timeline card — the canvas delivery card stays read-only.
@@ -333,7 +333,7 @@ describe('canvas approve refreshes immediately', () => {
     )
     const user = userEvent.setup()
     render(<Workspace />)
-    await user.click(await screen.findByRole('button', { name: /#42 登录页记住我/ }))
+    await user.click(await openFixtureButton(/#42 登录页记住我/))
     await screen.findByTestId('delivery-approval-card')
     const approveButtons = await screen.findAllByRole('button', { name: '批准交付' })
     // Approve from the execution-timeline entry.

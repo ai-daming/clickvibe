@@ -43,10 +43,30 @@ type config struct {
 	// an unset switch keeps the console open exactly as before. Enabling
 	// requires an explicit admin username and the console password.
 	ConsoleLogin bool `json:"console_login"`
-	// Post-association Intake discussion opt-ins (#952), one per channel;
-	// both default to false, keeping the legacy routing unchanged.
-	WebDiscussion    bool `json:"web_discussion"`
-	FeishuDiscussion bool `json:"feishu_discussion"`
+	// Deprecated #952 opt-ins, removed in #999: an old server.json with
+	// either field present (true or false) still decodes; both are ignored
+	// with a warning keyed on field presence — continuous discussion is now
+	// the only route on every channel. Absent fields stay silent.
+	WebDiscussion    deprecatedFlag `json:"web_discussion"`
+	FeishuDiscussion deprecatedFlag `json:"feishu_discussion"`
+}
+
+// deprecatedFlag records whether a deprecated boolean field appeared in the
+// JSON document (regardless of its value, which is discarded) so the
+// deprecation warning can be raised on presence alone.
+type deprecatedFlag struct{ present bool }
+
+func (f *deprecatedFlag) UnmarshalJSON(data []byte) error {
+	var v bool
+	if err := json.Unmarshal(data, &v); err != nil {
+		return fmt.Errorf("deprecated boolean field: %w", err)
+	}
+	f.present = true
+	return nil
+}
+
+func (f deprecatedFlag) MarshalJSON() ([]byte, error) {
+	return []byte("false"), nil // round-trip only; the value is never read
 }
 
 func main() {
@@ -76,6 +96,9 @@ func serve(file string) (serveErr error) {
 	f.Close()
 	if e != nil {
 		return e
+	}
+	if cfg.WebDiscussion.present || cfg.FeishuDiscussion.present {
+		slog.Warn("web_discussion / feishu_discussion 已废弃并忽略：持续讨论现在是所有渠道的唯一路由")
 	}
 	if cfg.Listen == "" {
 		cfg.Listen = "127.0.0.1:8787"
@@ -113,7 +136,7 @@ func serve(file string) (serveErr error) {
 		return fmt.Errorf("data directory: %w", e)
 	}
 	defer guard.Close()
-	channels := connector.Config{DataDir: filepath.Join(cfg.DataDir, "connector"), Feishu: cfg.Feishu, Intake: cfg.Intake, WebDiscussion: cfg.WebDiscussion, FeishuDiscussion: cfg.FeishuDiscussion}
+	channels := connector.Config{DataDir: filepath.Join(cfg.DataDir, "connector"), Feishu: cfg.Feishu, Intake: cfg.Intake}
 	if cfg.Intake.URL != "" && os.Getenv("CV_INTAKE_TOKEN") == "" {
 		slog.Warn("Intake disabled: CV_INTAKE_TOKEN is unset")
 		channels.Intake = connector.Endpoint{}

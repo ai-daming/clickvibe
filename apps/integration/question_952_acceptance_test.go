@@ -157,11 +157,10 @@ func q952Start(t *testing.T, pr p.Project, hostRoot, archive, dataDir, modelDir 
 	callbacks := httptest.NewServer(registry)
 	discussion := httptest.NewServer(intake.Handler(intake.Config{DataDir: t.TempDir(), Server: callbacks.URL, Model: q952Model(t, modelDir)}, handoffToken))
 	ui, err := connector.New(desk, connector.Config{
-		DataDir:       dataDir,
-		Registry:      registry,
-		Token:         handoffToken,
-		WebDiscussion: true, // server.json 顶层 web_discussion → connector.Config
-		Intake:        connector.Endpoint{URL: discussion.URL, Timeout: 120},
+		DataDir:  dataDir,
+		Registry: registry,
+		Token:    handoffToken,
+		Intake:   connector.Endpoint{URL: discussion.URL, Timeout: 120},
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useCallback, useState } from 'react'
 import Workspace from './components/Workspace'
@@ -73,9 +73,9 @@ describe('issueTarget refresh after focus consumed', () => {
     expect(screen.getByTestId('ticket-detail-title')).toHaveTextContent('demo #99')
 
     // The explicit note goes out on the issue-comment branch...
-    fireEvent.change(screen.getByLabelText('留言内容'), { target: { value: '请补充验收标准' } })
+    fireEvent.change(within(screen.getByTestId('ticket-detail')).getByLabelText('留言内容'), { target: { value: '请补充验收标准' } })
     const before = discussionCalls.length
-    fireEvent.click(screen.getByRole('button', { name: '发送留言' }))
+    fireEvent.click(within(screen.getByTestId('ticket-detail')).getByRole('button', { name: '发送留言' }))
     await advance()
     expect(screen.getByTestId('ticket-detail-comments')).toHaveTextContent('请补充验收标准')
 

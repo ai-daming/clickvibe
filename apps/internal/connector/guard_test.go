@@ -135,25 +135,21 @@ func TestBoundIssueTalkReturnsBeforeModelWithoutMutation(t *testing.T) {
 	}
 	e.mu.Lock()
 	conv := e.st.st.Convs[turn.ConversationID]
-	msgs, confirmable := len(conv.Messages), conv.Confirmable
+	msgs := len(conv.Messages)
 	e.mu.Unlock()
-	turn2, err := e.Talk(context.Background(), TalkInput{ConversationID: turn.ConversationID, Project: "demo", User: "alice", Text: "再改一版"})
-	if turn2.Draft != nil {
-		t.Fatalf("unexpected draft: %+v", turn2.Draft)
-	}
-	if err == nil || !strings.Contains(err.Error(), "已绑定") {
-		t.Fatalf("expected bound-issue refusal, got %v", err)
+	// 绑定后的普通消息是讨论轮次（#999）：模型可继续迭代，但绝不重复建单。
+	_, err = e.Talk(context.Background(), TalkInput{ConversationID: turn.ConversationID, Project: "demo", User: "alice", Text: "再改一版"})
+	if err != nil {
+		t.Fatalf("bound talk: %v", err)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if len(conv.Messages) != msgs {
-		t.Fatalf("bound refusal must not append messages: %d -> %d", msgs, len(conv.Messages))
-	}
-	if conv.Confirmable != confirmable {
-		t.Fatalf("bound refusal must not clear Confirmable: %d -> %d", confirmable, conv.Confirmable)
+	conv = e.st.st.Convs[turn.ConversationID]
+	if len(conv.Messages) <= msgs {
+		t.Fatalf("bound round must append history: %d -> %d", msgs, len(conv.Messages))
 	}
 	if len(desk.created) != 1 {
-		t.Fatalf("model round must not run again, created: %d", len(desk.created))
+		t.Fatalf("bound round must not create again: %d", len(desk.created))
 	}
 }
 
@@ -262,8 +258,17 @@ func TestReuseBindsClaimedCandidate(t *testing.T) {
 	if !cv.Reused || cv.IssueID != "d1" {
 		t.Fatalf("expected reused binding, got %+v", cv)
 	}
-	if _, err := e.Reuse(ctx, "alice", turn.ConversationID, 1, "d1"); err == nil || !strings.Contains(err.Error(), "已绑定") {
-		t.Fatalf("expected already-bound refusal, got %v", err)
+	// 重复沿用同一工单不产生第二条关联，也不新建。
+	iss, err = e.Reuse(ctx, "alice", turn.ConversationID, 1, "d1")
+	if err != nil || iss.ID != "d1" {
+		t.Fatalf("repeat reuse: %v %v", iss, err)
+	}
+	cv, err = e.Conversation("alice", turn.ConversationID)
+	if err != nil || len(cv.Issues) != 1 {
+		t.Fatalf("repeat reuse must not duplicate the association: %+v %v", cv.Issues, err)
+	}
+	if len(desk.created) != 0 {
+		t.Fatalf("repeat reuse must not create: %+v", desk.created)
 	}
 }
 

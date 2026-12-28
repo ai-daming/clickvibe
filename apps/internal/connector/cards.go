@@ -170,7 +170,7 @@ func (h *feishuHub) sendActions(ctx context.Context, root, key string, item prot
 		if w := waitID(item); w != "" {
 			fact = "wait:" + w
 		}
-		h.recordCardFSRef(conv.ID, item.Project, item.Issue.ID, id, fact)
+		h.recordCardFSRef(conv.ID, item.Project, item.Issue.ID, id, fact, true)
 	}
 	if err != nil && marked && !fsOutcomeUnknown(err) {
 		// Definite non-send: the message never left the process, so restore
@@ -184,10 +184,13 @@ func (h *feishuHub) sendActions(ctx context.Context, root, key string, item prot
 
 // recordCardFSRef appends one sent card to the shared fsRef ledger with
 // the bound conversation's exact scope (bot, project, chat, topic root,
-// proposer identity). Best effort: a ledger failure never fails the card
-// send — the card itself is already delivered and audited; the skip stays
-// in the bounded log. Safe on a vanished conversation.
-func (h *feishuHub) recordCardFSRef(convID, project, issue, msgID, fact string) {
+// proposer identity). disclosed marks cards whose confirmed render shows
+// the issue number (status/action cards, progress cards, the confirmed
+// start display) — only those are shared-topic disclosure facts (#999).
+// Best effort: a ledger failure never fails the card send — the card
+// itself is already delivered and audited; the skip stays in the bounded
+// log. Safe on a vanished conversation.
+func (h *feishuHub) recordCardFSRef(convID, project, issue, msgID, fact string, disclosed bool) {
 	h.eng.mu.Lock()
 	var job fsJob
 	if c := h.eng.st.st.Convs[convID]; c != nil {
@@ -198,13 +201,20 @@ func (h *feishuHub) recordCardFSRef(convID, project, issue, msgID, fact string) 
 	if job.Chat == "" {
 		return
 	}
-	if err := h.recordFSRef(fsCardRef(job, msgID, issue, fact)); err != nil {
+	ref := fsCardRef(job, msgID, issue, fact)
+	ref.Disclosed = disclosed
+	if err := h.recordFSRef(ref); err != nil {
 		h.logf("intake: feishu 卡片引用未记账: %s", errMessage(err, h.secrets))
 	}
 }
 
 // bindStartCardFSRef re-binds the pre-issue「开始开发」card's ledger ref to
-// the confirmed created issue (#954). Evidence used — never a display PATCH
+// the confirmed created issue (#954). disclosed marks whether the issue
+// identity was confirmed displayed to the topic by the very evidence this
+// call carries (a confirmed display PATCH or the confirmed topic notice
+// naming the issue, or a confirmed same-card progress render with the
+// issue's own card title) — only then does the entry count as a shared
+// disclosure fact (#999); quoting semantics are unaffected. Evidence used — never a display PATCH
 // alone: the card itself was confirmed sent before the issue existed (its
 // send recorded a card ref with fact "start" and no issue), and the
 // engine's own claim (claimStartProgressLocked, persisted with the binding)
@@ -220,7 +230,7 @@ func (h *feishuHub) recordCardFSRef(convID, project, issue, msgID, fact string) 
 // unknown display PATCH never records anything here — binding speaks about
 // the confirmed pre-issue card, not about any unconfirmed write. Best
 // effort like every ledger write.
-func (h *feishuHub) bindStartCardFSRef(convID, project, issue, msgID string) {
+func (h *feishuHub) bindStartCardFSRef(convID, project, issue, msgID string, disclosed bool) {
 	h.eng.mu.Lock()
 	defer h.eng.mu.Unlock()
 	c := h.eng.st.st.Convs[convID]
@@ -243,6 +253,7 @@ func (h *feishuHub) bindStartCardFSRef(convID, project, issue, msgID string) {
 	}
 	ref := fsCardRef(fsJob{AppID: c.Bot, Project: project, Chat: c.Chat, Root: c.Root,
 		User: c.User, Who: c.User, Kind: fsChatGrp}, msgID, issue, "start")
+	ref.Disclosed = disclosed
 	prev := h.eng.st.st.Refs
 	refs := append([]fsRef(nil), prev...)
 	refs[idx] = ref
@@ -280,7 +291,6 @@ func (h *feishuHub) saveActionCard(convID, issue, msgID, key string) {
 // second associated issue reach the same original topic with that exact
 // issue bound in the card; the legacy filters stay in force otherwise.
 func (h *feishuHub) cardConvLocked(chat, root, project, issue string) *conversation {
-	multi := h.eng.discussionEnabled("feishu")
 	for _, c := range h.eng.st.st.Convs {
 		// An empty issue matches only an unbound conversation (start cards).
 		boundTo := c.IssueID == "" && issue == ""
@@ -289,8 +299,7 @@ func (h *feishuHub) cardConvLocked(chat, root, project, issue string) *conversat
 		}
 		if c.Kind == "feishu" && (chat == "" || c.Chat == chat) && c.Root == root &&
 			c.Project == project && h.eng.fsBotMatch(c) &&
-			(h.cfg.socketChat == "" || h.cfg.socketChat == c.Chat) && boundTo &&
-			(multi || (!c.Reused && c.IssueID == issue)) {
+			(h.cfg.socketChat == "" || h.cfg.socketChat == c.Chat) && boundTo {
 			return c
 		}
 	}
@@ -301,15 +310,12 @@ func (h *feishuHub) cardConvLocked(chat, root, project, issue string) *conversat
 // topic; the caller holds h.eng.mu.
 func (h *feishuHub) startConvLocked(chat, root, openID string) *conversation {
 	user := fsIdentity(fsChatGrp, chat, root, openID)
-	multi := h.eng.discussionEnabled("feishu")
 	for _, c := range h.eng.st.st.Convs {
 		if c.Kind != "feishu" || c.Root != root || c.Project != h.cfg.Project || !h.eng.fsBotMatch(c) ||
 			(c.User != user && c.User != fsIdentity(fsChatP2P, chat, root, openID)) {
 			continue
 		}
-		if multi || (!c.Reused && c.IssueID == "") {
-			return c
-		}
+		return c
 	}
 	return nil
 }
@@ -1117,7 +1123,6 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 			color: "red"})
 	}
 	user := fsIdentity(fsChatGrp, chat, b.Root, openID)
-	multi := h.eng.discussionEnabled("feishu")
 	h.eng.mu.Lock()
 	id, owner := "", ""
 	for _, c := range h.eng.st.st.Convs {
@@ -1126,13 +1131,7 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 			(c.User != user && c.User != fsIdentity(fsChatP2P, chat, b.Root, openID)) {
 			continue
 		}
-		if !multi && (c.Reused || c.IssueID != "") {
-			continue
-		}
-		// Opted-in channel: a bound conversation may start again; prefer the
-		// conversation whose live round token matches the card, and let the
-		// engine re-check the token as the final authority.
-		if multi && c.DevRound != "" && c.DevRound == b.Round {
+		if c.DevRound != "" && c.DevRound == b.Round {
 			id, owner = c.ID, c.User
 			break
 		}
@@ -1171,12 +1170,18 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 			// overwrite) a same-card progress write. No compensation write
 			// exists.
 			if !h.claimStartCardWrite(id, turn.Item.Issue.ID) {
-				// Yielded display: the persistent slot claim is the evidence,
-				// not a display PATCH (#954).
+				// Yielded display: the persistent slot claim and the confirmed
+				// pre-issue card send are the evidence for the re-bind itself
+				// (#954 attribution) — the ledger ref is re-bound to the known
+				// issue regardless of the notice. The topic notice that names
+				// the issue is only the disclosure evidence (#999): the entry
+				// counts as disclosed only when that notice is confirmed
+				// delivered; a lost or unconfirmed notice keeps the ref
+				// attributed but undisclosed.
 				h.settleProgressHold(id, turn.Item.Issue.ID)
-				h.bindStartCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID)
-				h.cardNotice(b.Root, eventID, "已建单 #"+turn.Item.Issue.ID+"，开工展示让位于进展卡片："+
+				_, nerr := h.cardNotice(b.Root, eventID, "已建单 #"+turn.Item.Issue.ID+"，开工展示让位于进展卡片："+
 					clipRunes(errMessage(err, h.secrets), 200)+" 进度将继续更新在本卡片。")
+				h.bindStartCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID, nerr == nil)
 				return
 			}
 			if outcome := h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开工展示未完成",
@@ -1185,7 +1190,7 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 				// The confirmed known-issue display re-binds the pre-issue
 				// card ref to the real issue (#954); a failed or unknown
 				// PATCH records nothing here.
-				h.bindStartCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID)
+				h.bindStartCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID, true)
 			}
 			h.settleProgressHold(id, turn.Item.Issue.ID)
 			return
@@ -1239,16 +1244,19 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 			// (turn.Item), the pre-issue card ref recorded at the confirmed
 			// send, and this exact message's persistent slot claim — never a
 			// display PATCH (none went out) and never the progress write's
-			// own outcome, which may still fail or stay unknown (#954).
+			// own outcome, which may still fail or stay unknown (#954). The
+			// re-bind carries only the slot evidence (#954 attribution); the
+			// notice is the disclosure evidence (#999) — Disclosed waits for
+			// its confirmed delivery, a lost notice stays undisclosed.
 			h.settleProgressHold(id, turn.Item.Issue.ID)
-			h.bindStartCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID)
-			h.cardNotice(b.Root, eventID, "已建单 #"+turn.Item.Issue.ID+"，开始开发；开工展示让位于进展卡片，进度将继续更新在本卡片。")
+			_, nerr := h.cardNotice(b.Root, eventID, "已建单 #"+turn.Item.Issue.ID+"，开始开发；开工展示让位于进展卡片，进度将继续更新在本卡片。")
+			h.bindStartCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID, nerr == nil)
 			return
 		}
 		outcome := h.updateCard(b, msgID, eventID, cardResult{title: "已建单 #" + turn.Item.Issue.ID + "，开始开发",
 			body: clipRunes(turn.Reply, 600), color: "green"})
 		if outcome == auditConfirmed {
-			h.recordCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID, "start")
+			h.recordCardFSRef(id, b.Project, turn.Item.Issue.ID, msgID, "start", true)
 		}
 		h.settleProgressHold(id, turn.Item.Issue.ID)
 		return
