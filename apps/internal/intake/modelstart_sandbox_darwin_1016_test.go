@@ -47,8 +47,24 @@ func profileParams(t *testing.T, boxed []string) (map[string]string, string) {
 	return params, profile
 }
 
-// Same-dir shape: the per-call temp dir IS the cwd, so it is the only
-// writable D0 and its write grant carries the read — no extra scope.
+// realPath resolves a temp path the way the shared boundary does: the
+// profile parameters carry the real, symlink-resolved path (on macOS the
+// per-app TMPDIR lives under /var/folders/... which resolves through the
+// /var → /private/var alias), so assertions must compare resolved paths,
+// not the raw t.TempDir() string.
+func realPath(t *testing.T, p string) string {
+	t.Helper()
+	real, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", p, err)
+	}
+	return filepath.Clean(real)
+}
+
+// Same-dir shape: the per-call temp dir IS the cwd, so it is the writable
+// work root (W0) and every explicit extra writable grant follows as W1, W2,
+// ...; a read grant identical to a write root is deduplicated, never added
+// as a separate Ri.
 func TestSandboxModelArgvDarwinShape1016(t *testing.T) {
 	dir := t.TempDir()
 	grant := t.TempDir()
@@ -60,14 +76,20 @@ func TestSandboxModelArgvDarwinShape1016(t *testing.T) {
 	if !strings.Contains(profile, `(deny file-read* (subpath (param "PH")))`) {
 		t.Fatalf("profile lacks the personal-home read deny: %q", profile)
 	}
-	if params["D0"] != dir {
-		t.Fatalf("D0 = %q, want work dir %q", params["D0"], dir)
+	if params["D0"] != realPath(t, dir) {
+		t.Fatalf("D0 = %q, want the normalized work dir %q", params["D0"], realPath(t, dir))
 	}
-	if params["W0"] != grant {
-		t.Fatalf("W0 = %q, want writable grant %q", params["W0"], grant)
+	if params["W0"] != realPath(t, dir) {
+		t.Fatalf("W0 = %q, want the writable work root %q", params["W0"], realPath(t, dir))
+	}
+	if params["W1"] != realPath(t, grant) {
+		t.Fatalf("W1 = %q, want the normalized extra writable grant %q", params["W1"], realPath(t, grant))
+	}
+	if _, ok := params["W2"]; ok {
+		t.Fatalf("unexpected extra write grant: %v", params)
 	}
 	if _, ok := params["R0"]; ok {
-		t.Fatalf("the same-dir shape must not add a separate read grant: %v", params)
+		t.Fatalf("the write root must not be duplicated as a read grant: %v", params)
 	}
 	if _, ok := params["PH"]; !ok {
 		t.Fatalf("the personal-home parameter PH is missing: %v", params)
@@ -88,14 +110,17 @@ func TestSandboxModelArgvDarwinReadOnlyWorkDir1016(t *testing.T) {
 		t.Fatalf("sandboxModelArgvDarwin: %v", err)
 	}
 	params, _ := profileParams(t, boxed)
-	if params["D0"] != workDir {
-		t.Fatalf("D0 = %q, want the read-only conversation cwd %q", params["D0"], workDir)
+	if params["D0"] != realPath(t, workDir) {
+		t.Fatalf("D0 = %q, want the normalized read-only conversation cwd %q", params["D0"], realPath(t, workDir))
 	}
-	if params["W0"] != tempDir {
-		t.Fatalf("W0 = %q, want the writable temp dir %q", params["W0"], tempDir)
+	if params["W0"] != realPath(t, tempDir) {
+		t.Fatalf("W0 = %q, want the normalized writable temp dir %q", params["W0"], realPath(t, tempDir))
 	}
-	if params["R0"] != toolDir {
-		t.Fatalf("R0 = %q, want the read grant %q", params["R0"], toolDir)
+	if params["R0"] != realPath(t, toolDir) {
+		t.Fatalf("R0 = %q, want the normalized read grant %q", params["R0"], realPath(t, toolDir))
+	}
+	if _, ok := params["R1"]; ok {
+		t.Fatalf("unexpected extra read grant: %v", params)
 	}
 }
 
