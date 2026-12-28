@@ -54,12 +54,10 @@ const (
 // card wins so an issue keeps exactly one status card — the slot is per
 // issue, so another issue's card never blocks or claims this one's. The caller holds eng.mu.
 func (h *feishuHub) topicTargetLocked(project, issue string) *conversation {
-	multi := h.eng.discussionEnabled("feishu")
 	var plain *conversation
 	for _, conv := range h.eng.st.st.Convs {
 		if conv.Kind != "feishu" || conv.Root == "" || conv.Project != project || !h.eng.fsBotMatch(conv) ||
-			(!multi && (conv.Reused || conv.IssueID != issue)) ||
-			(multi && !conv.hasIssue(issue)) {
+			!conv.hasIssue(issue) {
 			continue
 		}
 		if h.cfg.socketChat != "" && h.cfg.socketChat != conv.Chat {
@@ -140,7 +138,6 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 		}
 	}
 	bound, orig := false, false
-	multi := h.eng.discussionEnabled("feishu")
 	if conv := h.topicTargetLocked(project, issue); conv != nil {
 		root, bound = conv.Root, true
 	}
@@ -149,10 +146,7 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 		// even when the filters above rejected it (foreign chat, proposer not
 		// allowed): the issue must never get a second, auto-opened topic.
 		for _, c := range h.eng.st.st.Convs {
-			boundTo := c.IssueID == issue && !c.Reused
-			if multi {
-				boundTo = c.hasIssue(issue)
-			}
+			boundTo := c.hasIssue(issue)
 			if c.Kind == "feishu" && !c.Auto && !c.Reused && c.Root != "" && c.Project == project && boundTo {
 				orig = true
 				break
@@ -815,17 +809,20 @@ func (e *Engine) notifyWeb(it protocol.Item, c protocol.Comment) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	webMulti := e.discussionEnabled("web")
 	for _, conv := range e.st.st.Convs {
-		if conv.Kind != "web" || conv.Project != it.Project || !conv.hasIssue(it.Issue.ID) ||
-			(!webMulti && conv.Reused) {
+		if conv.Kind != "web" || conv.Project != it.Project || !conv.hasIssue(it.Issue.ID) {
 			continue
 		}
 		if c.RequestID != "" {
+			dup := false
 			for _, m := range conv.Messages {
 				if m.Role == "server" && m.RequestID == c.RequestID {
-					return
+					dup = true
+					break
 				}
+			}
+			if dup {
+				continue
 			}
 		}
 		e.appendMessageLocked(conv, message{Role: "server", Text: c.Text, At: c.At, RequestID: c.RequestID})
@@ -833,6 +830,5 @@ func (e *Engine) notifyWeb(it protocol.Item, c protocol.Comment) {
 		if err := e.saveLocked(); err != nil {
 			e.logf("Web 工单通知保存失败 %s", errMessage(err, e.secrets))
 		}
-		return
 	}
 }

@@ -288,8 +288,11 @@ describe('#668 Web Console approval evidence', () => {
     // only the named material to the ticket (issue branch, its own
     // request id, never a conversation id) and reads the ticket back.
     const beforeNote = discussionCalls()
-    await user.type(screen.getByLabelText('留言内容'), '触发审批刷新')
-    fireEvent.click(screen.getByRole('button', { name: '发送留言' }))
+    // #999: the original conversation's own note composer now also exists;
+    // this test's note belongs to the standalone detail.
+    const detailNote = () => within(screen.getByTestId('ticket-detail')).getByLabelText('留言内容')
+    await user.type(detailNote(), '触发审批刷新')
+    fireEvent.click(within(screen.getByTestId('ticket-detail')).getByRole('button', { name: '发送留言' }))
     await vi.waitFor(() => expect(notes).toHaveLength(1))
     const { request_id: noteRequestId, ...notePayload } = notes[0]
     expect(noteRequestId).toMatch(/^[A-Za-z0-9_-]+$/)
@@ -359,7 +362,7 @@ describe('#668 Web Console approval evidence', () => {
     await settle(50)
 
     expect(screen.getByTestId('ticket-detail-title')).toHaveTextContent('demo #668')
-    const noteInput = () => screen.getByLabelText('留言内容') as HTMLTextAreaElement
+    const noteInput = () => within(screen.getByTestId('ticket-detail')).getByLabelText('留言内容') as HTMLTextAreaElement
     fireEvent.change(noteInput(), { target: { value: '父级重渲染草稿保留' } })
     expect(noteInput().value).toBe('父级重渲染草稿保留')
 
@@ -385,7 +388,7 @@ describe('#668 Web Console approval evidence', () => {
 
     // The explicit note's re-read is likewise bounded: exactly one read, and
     // the read-back's own parent re-render adds none.
-    fireEvent.click(screen.getByRole('button', { name: '发送留言' }))
+    fireEvent.click(within(screen.getByTestId('ticket-detail')).getByRole('button', { name: '发送留言' }))
     await settle(50)
     expect(discussionCalls()).toBe(afterPoll + 2)
     expect(noteInput().value).toBe('')

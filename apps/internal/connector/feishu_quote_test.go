@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -151,7 +152,6 @@ func TestFSQuoteRecordUserAndReply(t *testing.T) {
 func TestFSQuoteWebhookEndToEnd(t *testing.T) {
 	cap := &captureStub{}
 	ft := newFeishuTest(t, `目标分支？`, nil)
-	ft.eng.cfg.FeishuDiscussion = true
 	ft.eng.cfg.discussFn = cap.discuss
 	// Long senders prove the entry never leaks a raw open_id in annotations;
 	// the fixture allowlist includes ou_aaaa1234 / ou_bbbb5678 / ou_c.
@@ -192,15 +192,41 @@ func TestFSQuoteWebhookEndToEnd(t *testing.T) {
 	if !strings.Contains(got, "尾号 1234") || strings.Contains(got, "aaaa") || strings.Contains(got, "ou_") {
 		t.Fatalf("annotation must label the sender by tail only, never the raw open_id: %q", got)
 	}
-	// B plainly continues the same topic (no parent_id); the bounded
-	// follow-up context reaches the discussion entry.
+	// B plainly continues the same topic (no parent_id); the same-topic
+	// history now rides the SharedMemory transcript instead of a window
+	// annotation (#999), and the round carries the speaker tail label
+	// ahead of the spoken boundary.
 	b2 := fsMsgBody("evt-3", "om_b2", "om_a", "oc_g", "group", "user", fsOIDB, "移动端也有第二处")
 	if res, _ := ft.postEvent(b2); res != 200 {
 		t.Fatalf("follow-up event: %d", res)
 	}
 	_ = ft.feishu.waitReply(t)
-	if got := lastUserText(); !strings.Contains(got, "接话上下文") || !strings.Contains(got, "尾号 5678") || !strings.Contains(got, "也出现在移动端") || !strings.Contains(got, "第二处") {
-		t.Fatalf("plain follow-up must carry the recent context in the request: %q", got)
+	last := lastFSRequest(cap)
+	var um *dialog.Message
+	for i := range last.Messages {
+		if last.Messages[i].Role == "user" {
+			um = &last.Messages[i]
+		}
+	}
+	if um == nil || !strings.Contains(um.Text, "移动端也有第二处") {
+		t.Fatalf("plain follow-up must carry the sender's words: %+v", um)
+	}
+	if !strings.Contains(um.Text, "接话上下文") && !strings.Contains(um.Text, "本条发言人") {
+		t.Fatalf("shared round must label the speaker: %q", um.Text)
+	}
+	if len(last.SharedMemory) == 0 {
+		t.Fatalf("group-topic round must carry the shared transcript")
+	}
+	transcript := ""
+	for _, m := range last.SharedMemory {
+		transcript += m.Text + "\n"
+	}
+	if !strings.Contains(transcript, "尾号 1234") || !strings.Contains(transcript, "修复登录超时") || !strings.Contains(transcript, "继续说说") {
+		t.Fatalf("shared transcript must carry the topic history with speaker tails: %q", transcript)
+	}
+	// Long raw open ids never appear; a 4-rune test id is its own tail.
+	if strings.Contains(transcript, "aaaa") {
+		t.Fatalf("shared transcript must never carry raw open ids: %q", transcript)
 	}
 	// Both accepted messages and the reply are quotable refs.
 	ft.eng.mu.Lock()
@@ -258,11 +284,12 @@ func TestFSQuoteInvalidRefLogsAndContinues(t *testing.T) {
 	}
 }
 
-// A same-topic follow-up without an explicit quote continues the recent
-// shared context: distinguishable stable speaker labels, bounded excerpt,
-// no content from another topic and nothing from the sender's own message.
+// A same-topic follow-up without an explicit quote carries no per-request
+// window annotation (#999): the same-topic history travels as the
+// SharedMemory transcript with stable speaker tails, so the annotation
+// would only duplicate it. Cross-topic follow-ups equally carry nothing.
 func TestFSQuoteFollowUpRecentContext(t *testing.T) {
-	hub, _ := newFSRefHub(t, "")
+	hub, eng := newFSRefHub(t, "")
 	a := fsRefGroupJob("cli_a", "demo", "oc_g", "om_root", "ou_aaaa1234", "om_a")
 	a.Text = "需求：登录超时"
 	if err := hub.recordFSRef(a.ref()); err != nil {
@@ -273,26 +300,36 @@ func TestFSQuoteFollowUpRecentContext(t *testing.T) {
 	if err := hub.recordFSRef(reply); err != nil {
 		t.Fatalf("record reply: %v", err)
 	}
-	// Speaker B plainly continues the topic (no parent_id).
+	// Speaker B plainly continues the topic (no parent_id): the history
+	// rides the SharedMemory transcript, labelled by stable tails.
 	b := fsRefGroupJob("cli_a", "demo", "oc_g", "om_root", "ou_bbbb5678", "om_b")
 	b.Text = "移动端也有"
-	got := hub.quoteContext(b)
-	if !strings.Contains(got, "接话上下文") {
-		t.Fatalf("plain follow-up must carry recent context: %q", got)
+	if got := hub.quoteContext(b); got != "" {
+		t.Fatalf("plain follow-up must ride the SharedMemory transcript, no annotation: %q", got)
 	}
-	if !strings.Contains(got, "尾号 1234") || strings.Contains(got, "ou_aaaa") {
-		t.Fatalf("speaker labels must be stable tails, never raw ids: %q", got)
+	eng.mu.Lock()
+	msgs := eng.feishuSharedMemoryLocked("cli_a", "demo", "oc_g", "om_root")
+	eng.mu.Unlock()
+	joined := ""
+	for _, m := range msgs {
+		joined += m.Text + "\n"
 	}
-	if !strings.Contains(got, "助手：已收到，先复现") {
-		t.Fatalf("assistant entries must be labelled: %q", got)
+	if !strings.Contains(joined, "尾号 1234") || strings.Contains(joined, "ou_aaaa") {
+		t.Fatalf("speaker labels must be stable tails, never raw ids: %q", joined)
 	}
-	if !strings.Contains(got, "登录超时") || !strings.Contains(got, "复现") {
-		t.Fatalf("recent context must carry the bounded excerpt: %q", got)
+	if !strings.Contains(joined, "已收到，先复现") || !strings.Contains(joined, "登录超时") {
+		t.Fatalf("shared transcript must carry user and assistant entries: %q", joined)
 	}
 	// Another topic's plain follow-up sees none of it.
 	other := fsRefGroupJob("cli_a", "demo", "oc_g", "om_root2", "ou_cccc", "om_c")
 	if got := hub.quoteContext(other); got != "" {
 		t.Fatalf("cross-topic follow-up must carry no context: %q", got)
+	}
+	eng.mu.Lock()
+	otherMsgs := eng.feishuSharedMemoryLocked("cli_a", "demo", "oc_g", "om_root2")
+	eng.mu.Unlock()
+	if len(otherMsgs) != 0 {
+		t.Fatalf("cross-topic transcript must be empty: %+v", otherMsgs)
 	}
 }
 
@@ -304,7 +341,6 @@ func TestFSQuoteFollowUpRecentContext(t *testing.T) {
 func TestFSQuoteJointWebhookCreationClosureDiscussion(t *testing.T) {
 	var createCalls int
 	ft := newFeishuTest(t, testDraftJSON, func(d *mockDesk) { d.createHook = func() { createCalls++ } })
-	ft.eng.cfg.FeishuDiscussion = true
 
 	// Speaker A opens the topic; the scripted model prepares a draft only.
 	if res, _ := ft.postEvent(fsMsgBody("evt-j1", "om_a", "om_a", "oc_j", "group", "user", fsOIDA, "登录超时需要修复")); res != 200 {
@@ -362,11 +398,11 @@ func TestFSQuoteJointWebhookCreationClosureDiscussion(t *testing.T) {
 	}
 }
 
-// Regression: cards are filtered before the recent-window truncation, so
-// newly recorded issue cards never squeeze the last visible conversation
-// messages out of a bounded follow-up context.
+// Regression: cards recorded on the card delivery path never enter the
+// SharedMemory transcript — only user and assistant conversation entries do
+// (#999; the former per-request window is retired).
 func TestFSQuoteFollowUpCardsDoNotSqueezeWindow(t *testing.T) {
-	hub, _ := newFSRefHub(t, "")
+	hub, eng := newFSRefHub(t, "")
 	a := fsRefGroupJob("cli_a", "demo", "oc_g", "om_root", "ou_aaa11", "om_a")
 	a.Text = "需求：登录超时"
 	if err := hub.recordFSRef(a.ref()); err != nil {
@@ -387,45 +423,47 @@ func TestFSQuoteFollowUpCardsDoNotSqueezeWindow(t *testing.T) {
 			t.Fatalf("record card %d: %v", i, err)
 		}
 	}
-	b := fsRefGroupJob("cli_a", "demo", "oc_g", "om_root", "ou_b", "om_b")
-	b.Text = "移动端也有"
-	got := hub.quoteContext(b)
-	if !strings.Contains(got, "登录超时") || !strings.Contains(got, "复现") {
-		t.Fatalf("visible messages must survive two new cards: %q", got)
+	eng.mu.Lock()
+	msgs := eng.feishuSharedMemoryLocked("cli_a", "demo", "oc_g", "om_root")
+	eng.mu.Unlock()
+	joined := ""
+	for _, m := range msgs {
+		joined += m.Text + "\n"
 	}
-	if strings.Contains(got, "卡片") || strings.Contains(got, "954") || strings.Contains(got, "tpl") {
-		t.Fatalf("cards must not enter the follow-up window: %q", got)
+	if !strings.Contains(joined, "登录超时") || !strings.Contains(joined, "复现") {
+		t.Fatalf("visible messages must survive two new cards: %q", joined)
+	}
+	if strings.Contains(joined, "卡片") || strings.Contains(joined, "954") || strings.Contains(joined, "tpl") {
+		t.Fatalf("cards must not enter the shared transcript: %q", joined)
 	}
 }
 
-// The legacy bound route keeps its semantics: the desk comment carries the
-// sender's original words only — never the quote annotation — and a
-// near-limit original message still passes validation.
-func TestFSQuoteLegacyRouteKeepsOriginalTextOnly(t *testing.T) {
+// The quote annotation is context of the discussion round only — never
+// desk content — and a near-limit original message still passes validation.
+func TestFSQuoteNearLimitOriginalStillRounds(t *testing.T) {
 	desk := newMockDesk()
 	desk.addItem("demo", protocol.Item{Issue: protocol.Issue{ID: "42", Title: "已有工单"}})
-	cap := &captureStub{}
-	e := discussionEngine(t, desk, cap.discuss, false, false)
+	cap := &captureStub{fn: func(dialog.Request) dialog.Response {
+		return dialog.Response{Question: "已结合引用内容回答。"}
+	}}
+	e := discussionEngine(t, desk, cap.discuss)
 	boundConv(t, e, "feishu", "ou_a", "42")
 	orig := strings.Repeat("字", maxMessageRunes) // exactly at the limit
 	quote := "[引用同话题成员（ID 尾号 abcd）之前的消息：早先的需求]"
 	turn, err := e.TalkByFeishu(context.Background(), FeishuRef{Chat: "chat1", Quote: quote}, "ou_a", orig)
 	if err != nil {
-		t.Fatalf("legacy bound talk with quote: %v", err)
+		t.Fatalf("bound talk with near-limit quote: %v", err)
 	}
-	if turn.Item == nil {
-		t.Fatalf("legacy path returns the desk status, got %+v", turn)
+	if turn.Question == "" {
+		t.Fatalf("expected a discussion round, got %+v", turn)
 	}
-	if len(desk.comments) != 1 {
-		t.Fatalf("legacy must comment once, got %+v", desk.comments)
-	}
-	if got := desk.comments[0].Text; got != orig {
-		t.Fatalf("desk comment must carry original words only: %q", got)
+	if len(desk.comments) != 0 {
+		t.Fatalf("the quote annotation must never reach the desk: %+v", desk.comments)
 	}
 	cap.mu.Lock()
 	defer cap.mu.Unlock()
-	if len(cap.reqs) != 0 {
-		t.Fatal("legacy must not run intake rounds")
+	if len(cap.reqs) != 1 {
+		t.Fatal("expected exactly one intake round")
 	}
 }
 
@@ -436,7 +474,6 @@ func TestFSQuoteLegacyRouteKeepsOriginalTextOnly(t *testing.T) {
 func TestFSQuoteP2PSwitchWebhookEntry(t *testing.T) {
 	cap := &captureStub{}
 	ft := newFeishuTest(t, `目标分支？`, nil)
-	ft.eng.cfg.FeishuDiscussion = true
 	ft.eng.cfg.discussFn = cap.discuss
 	lastUser := func() (string, []Attachment) {
 		t.Helper()

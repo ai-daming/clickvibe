@@ -152,6 +152,10 @@ func (h *feishuHub) onRoundUpdate(convID string, rs RoundState) {
 			h.finishAttempt(att, f)
 			// Unknown outcome: the persisted sentinel forbids a repost. The
 			// round itself is untouched; its final reply arrives reliably.
+			// The card's step record was never (provably) disclosed to the
+			// topic, so a shared topic's next round rebuilds the session
+			// generation (#999); no-op for non-shared conversations.
+			h.eng.markSharedTopicRebuild(cid, "共享话题进展卡片未确认送达")
 			h.logf("intake: feishu 进展卡片首发未确认: %s", errMessage(err, h.secrets))
 			return
 		}
@@ -236,6 +240,14 @@ func (h *feishuHub) foldIntake(ctx context.Context, cid, root, cardID string, rs
 		f.Reason = errMessage(err, h.secrets)
 		h.finishAttempt(att, f)
 	}
+	// The terminal fold never confirmed, so the round's step record —
+	// including everything the in-round patches may have missed — was not
+	// provably disclosed to the topic. The shared session generation still
+	// carries the round; the degrade ladder below tries to recall or close
+	// the card, but the undisclosed fact stands and the next round of any
+	// member rebuilds the shared session (#999). No-op for non-shared
+	// conversations.
+	h.eng.markSharedTopicRebuild(cid, "共享话题进展卡片终态未确认送达")
 	actx, cancel := context.WithTimeout(ctx, fsNoticeTimeout)
 	defer cancel()
 	recall := auditFact{Project: base.Project, Issue: base.Issue, Actor: base.Actor,

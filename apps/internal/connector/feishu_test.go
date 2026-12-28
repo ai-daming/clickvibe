@@ -82,6 +82,10 @@ type fakeFeishu struct {
 	failMedia   map[string]bool // keys that answer HTTP 500
 	uploads     []fsUploadRec
 	mediaNoAuth bool // reject resource downloads without a bearer token
+	// #999 display-name lookup: official member list per chat id, plus an
+	// independent failure switch so tests can prove the tail-only degrade.
+	memberNames map[string]map[string]string
+	failMembers bool
 }
 
 // fsHistItem is one top-level message as served by the fake history API.
@@ -117,7 +121,17 @@ type fsUploadRec struct {
 
 func newFakeFeishu(secret string) *fakeFeishu {
 	return &fakeFeishu{replies: make(chan fsReplyReq, 32), cards: make(chan fsCardReq, 32), roots: make(chan fsRootReq, 32), reacts: make(chan string, 32), secret: secret,
-		histBase: time.Now().Add(-89 * time.Minute), media: map[string]fsMediaFile{}, failMedia: map[string]bool{}}
+		histBase: time.Now().Add(-89 * time.Minute), media: map[string]fsMediaFile{}, failMedia: map[string]bool{},
+		memberNames: map[string]map[string]string{}}
+}
+
+// mustJSON marshals or panics test-side; fixtures are compile-time data.
+func mustJSONRaw(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
 }
 
 func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
@@ -409,6 +423,23 @@ func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
 	})
 	mux.HandleFunc("POST /open-apis/im/v1/images", f.handleUpload("image", "image_key", t))
 	mux.HandleFunc("POST /open-apis/im/v1/files", f.handleUpload("file", "file_key", t))
+	mux.HandleFunc("GET /open-apis/im/v1/chats/{chatID}/members", func(w http.ResponseWriter, r *http.Request) {
+		chatID := r.PathValue("chatID")
+		f.mu.Lock()
+		fail := f.failMembers
+		var items []map[string]string
+		for id, name := range f.memberNames[chatID] {
+			items = append(items, map[string]string{"member_id": id, "name": name})
+		}
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if fail {
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"code":99991672,"msg":"permission denied from fake feishu"}`)
+			return
+		}
+		fmt.Fprint(w, `{"code":0,"data":{"items":`+mustJSONRaw(items)+`,"has_more":false}}`)
+	})
 	mux.HandleFunc("GET /open-apis/im/v1/messages/{messageID}/resources/{key}", func(w http.ResponseWriter, r *http.Request) {
 		if f.mediaNoAuth && r.Header.Get("Authorization") == "" {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -577,6 +608,7 @@ type feishuTest struct {
 	srv    *httptest.Server // intake handler under test
 	feishu *fakeFeishu
 	eng    *Engine
+	hub    *feishuHub
 }
 
 func newFeishuTest(t *testing.T, modelJSON string, mutate func(*mockDesk)) *feishuTest {
@@ -604,6 +636,7 @@ func newFeishuTest(t *testing.T, modelJSON string, mutate func(*mockDesk)) *feis
 	}
 	ft.eng = eng
 	hub := newFeishuHub(eng, cfg.Feishu)
+	ft.hub = hub
 	mux := http.NewServeMux()
 	mux.Handle("/feishu/webhook", hub)
 	ft.srv = httptest.NewServer(mux)
@@ -800,31 +833,19 @@ func TestFeishuDraftConfirmHTTP(t *testing.T) {
 	if createCalls != 1 || len(ft.desk.created) != 1 || ft.desk.created[0].Title != "修复登录超时" {
 		t.Fatalf("create calls %d, created %+v", createCalls, ft.desk.created)
 	}
-	// After binding, the next message becomes an issue comment and gets no
-	// chat reply while the Team is running: no model round, no new draft,
-	// no desk action.
+	// After binding (#999), the next message is a private Intake round: it
+	// replies in the chat, writes no desk comment and performs no action.
 	ft.desk.addItem("demo", protocol.Item{Issue: ft.desk.created[0], Status: "running"})
-	ft.eng.cfg.setModel(t, []string{"/bin/sh", "-c", "echo unexpected-model-round >&2; exit 42"})
-	ft.postEvent(fsMsgBody("evt-c3", "om-c3", "", "oc-c", "p2p", "user", fsOIDA, "就按刚才这个做吧"))
-	for start := time.Now(); ; {
-		ft.desk.mu.Lock()
-		n := len(ft.desk.comments)
-		ft.desk.mu.Unlock()
-		if n == 1 || time.Since(start) > 3*time.Second {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	ft.eng.cfg.setModel(t, draftScript("已作为讨论记录。"))
+	if res, _ := ft.postEvent(fsMsgBody("evt-c3", "om-c3", "", "oc-c", "p2p", "user", fsOIDA, "就按刚才这个做吧")); res != 200 {
+		t.Fatalf("bound round message: %d", res)
 	}
-	select {
-	case got := <-ft.feishu.replies:
-		t.Fatalf("a running issue must not reply in the chat, got %q", got.text)
-	case <-time.After(300 * time.Millisecond):
+	req = ft.feishu.waitReply(t)
+	if !strings.Contains(req.text, "已作为讨论记录") {
+		t.Fatalf("bound round must reply in the chat, got %q", req.text)
 	}
-	if createCalls != 1 || len(ft.desk.acts) != 0 {
-		t.Fatal(createCalls, ft.desk.acts)
-	}
-	if n := len(ft.desk.comments); n != 1 || ft.desk.comments[0].Role != "user" || ft.desk.comments[0].Text != "就按刚才这个做吧" || ft.desk.comments[0].RequestID == "" {
-		t.Fatalf("bound message must be exactly one user comment: %+v", ft.desk.comments)
+	if createCalls != 1 || len(ft.desk.acts) != 0 || len(ft.desk.comments) != 0 {
+		t.Fatal(createCalls, ft.desk.acts, ft.desk.comments)
 	}
 }
 
@@ -1002,21 +1023,18 @@ func TestFeishuReuseBlocksControl(t *testing.T) {
 	if !ok || !conv.Reused || conv.IssueID != "d1" {
 		t.Fatalf("reused conversation state: ok=%v reused=%v issue=%q", ok, conv.Reused, conv.IssueID)
 	}
-	// A reused issue is still bound: the next message is delivered as a
-	// comment, no chat message can act on someone else's issue, and the
-	// reply is the fixed status template.
-	ft.eng.cfg.setModel(t, []string{"/bin/sh", "-c", "echo unexpected-model-round >&2; exit 42"})
-	ft.postEvent(fsMsgBody("evt-r3", "om-r3", "", "oc-r", "p2p", "user", fsOIDA, "取消"))
+	// A reused issue is still bound (#999): the next message is a private
+	// Intake round — no chat message can act on someone else's issue.
+	ft.eng.cfg.setModel(t, draftScript("已作为讨论记录。"))
+	if res, _ := ft.postEvent(fsMsgBody("evt-r3", "om-r3", "", "oc-r", "p2p", "user", fsOIDA, "取消")); res != 200 {
+		t.Fatalf("reused round message: %d", res)
+	}
 	req = ft.feishu.waitReply(t)
 	if strings.Contains(req.text, "已取消") || len(ft.desk.acts) != 0 {
 		t.Fatalf("control on a reused issue must be blocked: %q %+v", req.text, ft.desk.acts)
 	}
-	if !strings.Contains(req.text, "#d1") {
-		t.Fatalf("expected the fixed status template, got %q", req.text)
-	}
-	n := len(ft.desk.comments)
-	if n == 0 || ft.desk.comments[n-1].Role != "user" || ft.desk.comments[n-1].Text != "取消" {
-		t.Fatalf("the cancel request must reach the issue as a comment: %+v", ft.desk.comments)
+	if len(ft.desk.comments) != 0 {
+		t.Fatalf("a reused issue's rounds must stay private: %+v", ft.desk.comments)
 	}
 }
 
@@ -1036,49 +1054,25 @@ func TestFeishuP2PStaysInDevelopmentAfterBind(t *testing.T) {
 	if got := send("n2", "可以开工了"); !strings.Contains(got, "已创建 Issue") {
 		t.Fatal(got)
 	}
-	// The topic is now bound: every further message is a comment on the
-	// issue, the model never runs, and while the Team is running there is
-	// no assistant reply in the chat.
+	// The topic is now bound (#999): every further message is a private
+	// Intake round that answers in the chat and never touches the desk.
 	ft.desk.addItem("demo", protocol.Item{Issue: ft.desk.created[0], Status: "running"})
-	ft.eng.cfg.setModel(t, []string{"/bin/sh", "-c", "echo unexpected-model-round >&2; exit 42"})
+	ft.eng.cfg.setModel(t, draftScript("已作为讨论记录。"))
 	for n, text := range []string{"确认 v1", "再想想有没有别的办法", "确认新建 v1"} {
 		id := fmt.Sprint("n", n+3)
 		if status, _ := ft.postEvent(fsMsgBody("ev"+id, id, "", "oc-n", "p2p", "user", fsOIDA, text)); status != 200 {
 			t.Fatal(status)
 		}
-	}
-	for start := time.Now(); ; {
-		ft.desk.mu.Lock()
-		n := len(ft.desk.comments)
-		ft.desk.mu.Unlock()
-		if n == 3 || time.Since(start) > 3*time.Second {
-			break
+		got := ft.feishu.waitReply(t).text
+		if !strings.Contains(got, "已作为讨论记录") {
+			t.Fatalf("bound round must answer in the chat: %q", got)
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	select {
-	case got := <-ft.feishu.replies:
-		t.Fatalf("a running issue must not produce chat replies, got %q", got.text)
-	case <-time.After(300 * time.Millisecond):
 	}
 	c, ok := ft.eng.ConversationByFeishu("oc-n", fsIdentity("p2p", "oc-n", "n1", "ou_a"))
-	// The 4 pre-binding private messages stay local; the 3 development
-	// rounds live as user comments on the issue, each with its own request ID.
-	if !ok || len(c.Messages) != 4 || len(c.Drafts) != 1 || c.IssueID != "demo-1" || len(ft.desk.created) != 1 || len(ft.desk.acts) != 0 {
-		t.Fatal(c, ft.desk.created, ft.desk.acts)
-	}
-	if len(ft.desk.comments) != 3 {
-		t.Fatalf("development rounds must be three user comments: %+v", ft.desk.comments)
-	}
-	for i, cm := range ft.desk.comments {
-		if cm.Role != "user" || cm.RequestID == "" || cm.Text == "" {
-			t.Fatalf("comment %d must be a user comment with its round request ID: %+v", i, cm)
-		}
-		for j, other := range ft.desk.comments {
-			if j != i && other.RequestID == cm.RequestID {
-				t.Fatalf("comment %d request ID duplicates %d: %+v", i, j, cm)
-			}
-		}
+	// The pre-binding private messages and the bound rounds all stay local
+	// to the sender's own conversation; the desk is never touched.
+	if !ok || len(c.Messages) != 10 || len(c.Drafts) != 1 || c.IssueID != "demo-1" || len(ft.desk.created) != 1 || len(ft.desk.acts) != 0 || len(ft.desk.comments) != 0 {
+		t.Fatal(c, ft.desk.created, ft.desk.acts, ft.desk.comments)
 	}
 }
 

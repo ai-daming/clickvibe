@@ -57,14 +57,18 @@ func TestSocketOnlyRoutesMentionedGroup(t *testing.T) {
 	h.eng.mu.Unlock()
 	desk.addItem("second", protocol.Item{Issue: protocol.Issue{ID: "2"}, Status: "approval", PR: protocol.PR{Head: "abc"}})
 	job.Text = "同意合入这一版"
-	if _, err := h.eng.TalkByFeishu(t.Context(), FeishuRef{OpenID: job.User, Chat: job.Chat, Root: job.Root}, job.Who, job.Text); err != nil {
-		t.Fatal("another group rejected plain text", err)
+	// Plain text is a private Intake round (#999): without an Intake here it
+	// fails with the kept-input error and never acts on or comments on the
+	// foreign issue.
+	_, err := h.eng.TalkByFeishu(t.Context(), FeishuRef{OpenID: job.User, Chat: job.Chat, Root: job.Root}, job.Who, job.Text)
+	if err == nil || !strings.Contains(err.Error(), "讨论未启用") {
+		t.Fatal("plain text must stay private", err)
 	}
 	if len(desk.acts) != 0 {
 		t.Fatal("another group approved", desk.acts)
 	}
-	if len(desk.comments) != 1 || desk.comments[0].Role != "user" || desk.comments[0].Text != job.Text {
-		t.Fatal("plain text must stay a user comment", desk.comments)
+	if len(desk.comments) != 0 {
+		t.Fatal("plain text must never comment", desk.comments)
 	}
 	send("followup", "B", "else", "m")
 	if len(h.queue) != 1 {

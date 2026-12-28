@@ -188,8 +188,8 @@ describe('Workspace focus entry point', () => {
     )
     render(<Workspace focusIssue={focus('99')} />)
     expect(await screen.findByTestId('ticket-detail')).toBeInTheDocument()
-    await user.type(screen.getByLabelText('留言内容'), '请补充验收标准')
-    await user.click(screen.getByRole('button', { name: '发送留言' }))
+    await user.type(within(screen.getByTestId('ticket-detail')).getByLabelText('留言内容'), '请补充验收标准')
+    await user.click(within(screen.getByTestId('ticket-detail')).getByRole('button', { name: '发送留言' }))
 
     expect(await screen.findByTestId('ticket-detail-comments')).toHaveTextContent('请补充验收标准')
     expect(posts).toHaveLength(1)

@@ -136,31 +136,28 @@ func TestStartDevelopmentAuthorizedCreateOnce(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+	// Racing clicks: exactly one lands; the others' round tokens were
+	// consumed and expire with a clear refusal.
+	landed := 0
 	for i, err := range errs {
-		if err != nil {
+		if err == nil {
+			landed++
+		} else if !strings.Contains(err.Error(), "已过期") {
 			t.Fatalf("click %d: %v", i, err)
 		}
 	}
-	withItem := 0
-	for i := range replies {
-		if replies[i].Item != nil && replies[i].Item.Issue.ID != "" {
-			withItem++
-			continue
-		}
-		if !strings.Contains(replies[i].Reply, "已创建 Issue") {
-			t.Fatalf("replay click %d must point at the bound issue, got %q", i, replies[i].Reply)
-		}
-	}
-	if withItem != 1 {
-		t.Fatalf("expected exactly one click to carry the issue, got %d: %+v", withItem, replies)
+	if landed != 1 {
+		t.Fatalf("expected exactly one landed click, got %d: %+v", landed, errs)
 	}
 	v, err := e.Conversation("alice", turn.ConversationID)
 	if err != nil || v.IssueID == "" || v.DevRound != "" {
 		t.Fatalf("bound conversation view: %+v %v", v, err)
 	}
-	// Talking on a bound conversation never reaches the model again.
-	if _, err := e.Talk(ctx, TalkInput{ConversationID: turn.ConversationID, Project: "demo", User: "alice", Text: "再聊一句"}); err == nil {
-		t.Fatal("bound conversation must refuse further talk")
+	// Talking on a bound conversation is a discussion round (#999) that
+	// never creates again.
+	e.cfg.setModel(t, draftScript("继续讨论。"))
+	if _, err := e.Talk(ctx, TalkInput{ConversationID: turn.ConversationID, Project: "demo", User: "alice", Text: "再聊一句"}); err != nil {
+		t.Fatal(err)
 	}
 	if len(desk.created) != 1 {
 		t.Fatalf("bound talk must not create: %+v", desk.created)

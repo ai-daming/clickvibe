@@ -78,7 +78,7 @@ func (m *nativeSessionManager) lockScope(scope string) func() {
 // intent-qualification call. These never ride the conversation's native
 // session: they run once, with their own single-purpose prompt and tool.
 func isolatedIntentKind(kind string) bool {
-	return kind == "work_intent" || kind == "draft_authorize"
+	return kind == "work_intent" || kind == "draft_authorize" || kind == "relay_intent"
 }
 
 // sessionScopeKey is the stable conversation identity the durable session
@@ -86,10 +86,66 @@ func isolatedIntentKind(kind string) bool {
 // conversation + project). The per-round registered scope is random and
 // never keys anything durable.
 func sessionScopeKey(q dialog.Request) string {
+	// A shared group-topic boundary (#999) keys the durable session and the
+	// per-scope round lock by the Connector-derived topic identity, not by
+	// any single member's conversation scope. The prefix keeps the shared
+	// keyspace disjoint from per-conversation keys so a topic and a member
+	// conversation can never collide onto one session.
+	if q.SessionKey != "" {
+		return "topic\x00" + q.SessionKey
+	}
 	if q.IntakeScope == nil {
 		return ""
 	}
 	return q.IntakeScope.Channel + "\x00" + q.IntakeScope.Conversation + "\x00" + q.IntakeScope.Project
+}
+
+// sharedSessionRound reports whether this round rides a shared group-topic
+// session (#999). On such rounds the caller's private archive never feeds
+// the session: a bootstrap takes the Connector-rendered SharedMemory
+// transcript, and a resumed session skips the per-member catch-up read
+// entirely, because archive records are private per member.
+func sharedSessionRound(q dialog.Request) bool { return q.SessionKey != "" }
+
+// Defensive bounds for the shared bootstrap transcript (#999): the
+// Connector already bounds what it renders, but the intake never trusts
+// wire input — only conversation kinds are kept, entries are text-clipped,
+// and an oversized transcript keeps only its newest entries.
+const (
+	sharedMemoryMaxEntries = 200
+	sharedMemoryEntryRunes = 2000
+)
+
+// sharedSessionRecovery prepares one round's history for a shared
+// group-topic session (#999). A bootstrap round carries the Connector-
+// rendered SharedMemory transcript — the provably disclosable same-topic
+// speech — and never reads any member's private archive. A resumed round
+// needs nothing: the shared session itself carries the topic memory, and
+// the per-member catch-up read is skipped because archive records are
+// private to each member and must never enter the shared session. Both
+// report Complete unconditionally: an empty transcript is a valid empty
+// topic history, and there is deliberately no private-archive fallback.
+func sharedSessionRecovery(q dialog.Request, bootstrap bool) recoveredContext {
+	if !bootstrap {
+		return recoveredContext{Complete: true}
+	}
+	hist := make([]message, 0, len(q.SharedMemory))
+	for _, m := range q.SharedMemory {
+		if m.Role != "user" && m.Role != "assistant" {
+			continue
+		}
+		if m.Text == "" || len(m.Attachments) > 0 || m.Record != nil || m.SpokenFrom != nil {
+			continue
+		}
+		c := m
+		c.Attachments = nil
+		c.Text = clipRunes(m.Text, sharedMemoryEntryRunes)
+		hist = append(hist, c)
+	}
+	if len(hist) > sharedMemoryMaxEntries {
+		hist = hist[len(hist)-sharedMemoryMaxEntries:]
+	}
+	return recoveredContext{Hist: hist, Complete: true}
 }
 
 // bootstrapRound reports whether this round must carry the full archived
@@ -142,6 +198,15 @@ func (m *modelRunner) beginDiscussionSession(ctx context.Context, q dialog.Reque
 	id := c.SessionID()
 	seen := c.Seen()
 	pending := c.PendingRebuild()
+	// A one-shot shared-topic invalidation (#999): the Connector recorded
+	// that a prior shared round's reply was never (provably) delivered, so
+	// the current session generation carries undisclosed model output. A
+	// committed shared session rebuilds before this round and re-bootstraps
+	// from the ledger-only SharedMemory transcript; an uncommitted session
+	// has no proven memory to discard.
+	if pending == "" && q.SharedRebuild && sharedSessionRound(q) && seen > 0 {
+		pending = "共享话题上一轮回复未确认送达，按台账重建"
+	}
 	if id != "" && (seen > 0 || pending != "") {
 		// Proven-state inspection only: an inconclusive walk (unreadable
 		// state root) proves nothing about the identity or input. Stop

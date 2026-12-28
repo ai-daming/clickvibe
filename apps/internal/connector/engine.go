@@ -124,6 +124,15 @@ type Engine struct {
 	// freshMats 是本轮 registerMaterialsLocked 新登记的附件 ID：写盘冲突
 	// 时据此撤销本轮失败登记，绝不触碰更早的有效材料引用。仅在 e.mu 内使用。
 	freshMats map[string]bool
+
+	// fsDisplayNames resolves trusted group display names (open_id → name)
+	// for one bot's chat, sourced from the official member-list API by the
+	// Feishu hub (bounded cache, same-chat only). Display input for speaker
+	// labels ONLY: it never feeds authorization, speaker attribution or any
+	// judgable text — the stable fsIDTail remains the only identity
+	// representation that boundary logic reads. nil (p2p hub setups, tests)
+	// keeps tail-only labels.
+	fsDisplayNames func(appID, chat string) map[string]string
 }
 
 func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
@@ -263,14 +272,7 @@ func (e *Engine) Talk(ctx context.Context, in TalkInput) (Turn, error) {
 		e.mu.Unlock()
 		return Turn{}, err
 	}
-	if conv.IssueID != "" && !e.discussionEnabled(conv.Kind) {
-		// An old Web private conversation never turns later words into a
-		// public comment: the issue page address is the only Web route that
-		// delivers them to the desk.
-		e.mu.Unlock()
-		return Turn{}, failStatus(409, "talk", "会话已绑定 Issue #%s，请在工单中继续讨论开发", conv.IssueID)
-	}
-	return e.talkLocked(ctx, conv, text, in.Attachments, ride)
+	return e.talkLocked(ctx, conv, text, in.Attachments, ride, "")
 }
 
 // Caller holds e.mu. Membership in an Issue topic does not grant access
@@ -301,16 +303,6 @@ func (e *Engine) fsBotMatch(c *conversation) bool {
 	return c.Kind == "feishu" && c.Bot == e.cfg.Feishu.AppID
 }
 
-// discussionEnabled reports whether the conversation's channel is opted in
-// to post-association Intake discussion (#952). The legacy default keeps
-// every previous routing decision unchanged.
-func (e *Engine) discussionEnabled(kind string) bool {
-	if kind == "feishu" {
-		return e.cfg.FeishuDiscussion
-	}
-	return e.cfg.WebDiscussion
-}
-
 // TalkByFeishu routes a Feishu message into the conversation bound to
 // (chat, sender); the topic root follows the first message of the chat.
 func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text string, atts ...Attachment) (Turn, error) {
@@ -329,18 +321,13 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 		e.mu.Unlock()
 		return Turn{}, err
 	}
-	if conv.IssueID == "" {
-		if owner := e.topicBinding(ref.Chat, ref.Root, user); owner != nil && !e.discussionEnabled("feishu") {
-			conv.IssueID, conv.IssueURL, conv.Reused = owner.IssueID, owner.IssueURL, true
-		}
-		// Opted-in channel (#952): a participant's ordinary message never
-		// inherits the topic owner's association, private materials or
-		// authority; it runs a plain round on their own conversation, whose
-		// evidence comes from their own associations or explicit reference.
-	}
-	// Quote context belongs to discussion rounds only: a legacy bound
-	// route posts the sender's original words to the public desk comment,
-	// so the annotation must never travel with it there.
+	// A participant's ordinary message never inherits the topic owner's
+	// association, private materials or authority; it runs a plain round
+	// on their own conversation, whose evidence comes from their own
+	// associations or explicit reference. Every ordinary Feishu message is
+	// a discussion round that always enters Intake — before issue creation,
+	// while bound, and after close — and never becomes a public desk
+	// comment, even when Intake is unavailable.
 	//
 	// The rendered Feishu context (an explicit quote annotation or the
 	// same-topic recent-message follow-up window) travels ahead of the
@@ -353,39 +340,47 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 	// and can never authorize a write. No Record identity is fabricated:
 	// the Feishu annotation is not a validated ticket-record reference, so
 	// the message carries the boundary alone and the intake reads it
-	// through the same spokenWords logic.
-	// same spokenWords logic. A plain discussion round carries the explicit
-	// zero boundary — its whole text is the sender's own words — so a legacy
-	// persisted Feishu message (no boundary at all) stays distinguishable
-	// and keeps its discussion-only treatment after the upgrade (#956).
-	// The legacy bound route below ignores the ride entirely: its desk
-	// comment carries the sender's original words only, as before.
-	talk, ride := text, &recordRide{spoken: 0}
-	if ref.Quote != "" && e.discussionEnabled("feishu") {
-		talk = ref.Quote + "\n" + text
-		ride = &recordRide{spoken: len(ref.Quote) + 1}
+	// through the same spokenWords logic. A plain discussion round carries
+	// the explicit zero boundary — its whole text is the sender's own
+	// words — so a legacy persisted Feishu message (no boundary at all)
+	// stays distinguishable and keeps its discussion-only treatment after
+	// the upgrade (#956).
+	// A shared group-topic round (#999) names the sender by the same
+	// stable tail the SharedMemory transcript uses, so the model can tell
+	// members apart across resumed shared rounds. The label is
+	// Connector-rendered context ahead of the spoken boundary: it never
+	// counts as the sender's typed words and can never authorize a write.
+	prefix := ""
+	if ref.Quote != "" {
+		prefix = ref.Quote + "\n"
 	}
-	if conv.IssueID != "" {
-		if !e.discussionEnabled(conv.Kind) {
-			return e.boundTurnLocked(ctx, conv, "", text, atts, nil, nil)
-		}
-		// Opted-in channel: ordinary text in a bound topic is a discussion
-		// round, never a desk comment — including when Intake is down.
-		return e.talkLocked(ctx, conv, talk, atts, ride)
+	if feishuSessionKeyLocked(conv) != "" {
+		prefix = "[本条发言人：" + e.fsSpeakerLabel(conv.Bot, conv.Chat, user) + "]\n" + prefix
 	}
-	return e.talkLocked(ctx, conv, talk, atts, ride)
+	talk, ride := prefix+text, &recordRide{spoken: len(prefix)}
+	// Ordinary text in a bound topic is a discussion round, never a desk
+	// comment — including when Intake is down.
+	// The Feishu message id is the event's stable identity: the appended
+	// message carries it so the round's trigger — and a controlled relay's
+	// derived send identity (#999) — stays the same event across retries
+	// and re-deliveries of the same Feishu message.
+	return e.talkLocked(ctx, conv, talk, atts, ride, ref.MsgID)
 }
 
 // FeishuRef locates a Feishu topic for replies. Quote is the bounded
 // quote-annotation resolved by the connector: it is context for a
 // discussion round only — never part of the message text, so validation
-// and the legacy bound-route desk comment see the sender's original
-// words alone.
+// sees the sender's original words alone; the boundary downstream keeps
+// the annotation out of every judgable and desk-visible surface.
 type FeishuRef struct {
 	OpenID string // authenticated sender from Feishu
 	Chat   string
 	Root   string // root message id; empty on the very first message
 	Quote  string // bounded quote annotation; empty when no resolvable quote
+	// MsgID is the delivered im.message id: the accepted message carries it
+	// as its stable identity so a retry of the same send event keeps one
+	// relay request identity (#999). Empty keeps engine-generated ids.
+	MsgID string
 }
 
 // After binding only the original words are posted. Keep attachment
@@ -465,7 +460,7 @@ func (e *Engine) boundTurnLocked(ctx context.Context, conv *conversation, reqID,
 		round = rand.Text()
 	}
 	if key != "" {
-		if err := e.armPendingSend(key, fp, id, atts); err != nil {
+		if err := e.armPendingSend(key, fp, id, atts, key, issue); err != nil {
 			return Turn{}, err
 		}
 	}
@@ -654,12 +649,12 @@ func convView(e *Engine, c *conversation) *ConvView {
 		UpdatedAt:    c.UpdatedAt,
 		Confirms:     map[int]confirmRecord{},
 	}
-	// continued_discussion is reported when the Web channel is opted in
-	// (#952), for unbound conversations too: their ordinary messages may
-	// still create an issue and then continue discussing, and after an
-	// outage the client must know the history is the reconciliation
-	// surface. Off-channel and non-owner views keep omitting it.
-	v.ContinuedDiscussion = e.cfg.WebDiscussion
+	// continued_discussion is always reported (#999 made continuous
+	// discussion the only route), for unbound conversations too: their
+	// ordinary messages may still create an issue and then continue
+	// discussing, and after an outage the client must know the history is
+	// the reconciliation surface. Non-owner views keep omitting it.
+	v.ContinuedDiscussion = true
 	for _, l := range c.issueLinks() {
 		v.Issues = append(v.Issues, IssueLinkView{ID: l.ID, URL: l.URL, At: l.At})
 	}
@@ -1175,9 +1170,6 @@ func (e *Engine) reuseLocked(ctx context.Context, user, convID string, version i
 	}
 	if name := undeliveredMaterial(conv, version); name != "" {
 		return protocol.Item{}, failStatus(409, "reuse", "关键附件 %s 尚未确认送达原话题，暂不能视为同意；请核对附件后再选择", name)
-	}
-	if conv.IssueID != "" && !e.discussionEnabled(conv.Kind) {
-		return protocol.Item{}, failStatus(409, "reuse", "会话已绑定 Issue #%s", conv.IssueID)
 	}
 	candidate := false
 	for _, dup := range d.Duplicates {

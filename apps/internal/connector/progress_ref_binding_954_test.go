@@ -127,7 +127,6 @@ func TestStartCardRefBoundWhenDisplayMissed954(t *testing.T) {
 		h, desk := newCardHub(t, fake, dir)
 		// Opted-in discussion so the restarted process routes the quoting
 		// follow-up below into the captured dialog stub.
-		h.eng.cfg.FeishuDiscussion = true
 		h.eng.cfg.setModel(t, startReadyScript("范围已经清楚了。"))
 		p, b := startCardFor954(t, h, fake, "om_root1", "m1", "修复登录超时")
 		h.eng.cfg.setModel(t, startCreateScript(startDraftBody))
@@ -186,7 +185,6 @@ func TestStartCardRefBoundWhenDisplayMissed954(t *testing.T) {
 		// original card, resolved by the production quote path.
 		cap := &captureStub{}
 		cap.fn = func(dialog.Request) dialog.Response { return dialog.Response{Question: "好的。"} }
-		h2.eng.cfg.FeishuDiscussion = true
 		// The round gate checks the discussion endpoint itself before the
 		// call; discussFn replaces the HTTP round once past the gate.
 		h2.eng.cfg.setModel(t, startReadyScript("好的。"))
@@ -277,7 +275,6 @@ func TestStartCardRefBoundWhenDisplayMissed954(t *testing.T) {
 func TestStartRefAttributionStaysPerCard954(t *testing.T) {
 	fake := newCardFake()
 	h, _ := newCardHub(t, fake, t.TempDir())
-	h.eng.cfg.FeishuDiscussion = true
 	h.eng.cfg.setModel(t, startReadyScript("范围已经清楚了。"))
 	p1, b1 := startCardFor954(t, h, fake, "om_root1", "m1", "修复登录超时")
 	h.eng.cfg.setModel(t, startCreateScript(startDraftBody))
@@ -389,7 +386,6 @@ func TestStartYieldBindsRefWhenProgressWriteFails954(t *testing.T) {
 	h, desk := newCardHub(t, fake, t.TempDir())
 	// The discussion channel carries the rounds here, so the captured
 	// dialog stub sees the real quoting follow-up request below.
-	h.eng.cfg.FeishuDiscussion = true
 	h.eng.cfg.setModel(t, startReadyScript("范围已经清楚了。"))
 	p, b := startCardFor954(t, h, fake, "om_root1", "m1", "修复登录超时")
 	h.eng.cfg.setModel(t, startCreateScript(startDraftBody))

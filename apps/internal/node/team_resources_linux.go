@@ -49,6 +49,10 @@ func (c Config) prepareTeamPool(parent context.Context) error {
 	return nil
 }
 
+// enterTeamScopeFn is the seam tests replace so Serve/Execute stay
+// deterministic: production always uses the real enterTeamScope.
+var enterTeamScopeFn = Config.enterTeamScope
+
 // Move only this team's process, before starting git, agents or checks.
 // A transient scope outlives a poller restart and disappears with its last
 // descendant. CPUWeight is relative to siblings, never a CPU quota.
