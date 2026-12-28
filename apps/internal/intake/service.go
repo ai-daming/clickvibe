@@ -503,12 +503,20 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 		// leftover draft alongside the preserved scope.
 		if actions.pendingScope != nil {
 			sub := &dialog.ProposalScope{Items: []dialog.Proposal{{LocalID: "submitted", Title: d.Title, Body: d.Body}}}
-			ok, gerr := m.guardScopeWrite(ctx, text, sub, actions.pendingScope, actions, &result)
+			ok, narrowed, gerr := m.guardScopeWrite(ctx, text, sub, actions.pendingScope, actions, &result)
 			if gerr != nil {
 				return result, gerr
 			}
 			if !ok {
 				return result, nil
+			}
+			if narrowed && actions.scopeCapable {
+				// The verifier granted an explicit legacy narrowing (#957):
+				// the old multi-item scope and its start entry retire, so the
+				// executed single item can never leave the old entry
+				// executable. Ordinary full-coverage writes and refused or
+				// unverified attempts keep the outcomes set above.
+				result.Scope = invalidatedOutcome()
 			}
 		}
 		result.Draft = d
