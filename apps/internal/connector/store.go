@@ -793,6 +793,7 @@ func newStoreMode(dataDir string, archiveRequired bool) (*store, error) {
 			if !archiveRequired {
 				c.ArchiveReconciled = true
 			}
+			sanitizeLoadedScopeEntry(c)
 		}
 		if s.st.Materials == nil {
 			// Old format: admit only the real materials the old messages

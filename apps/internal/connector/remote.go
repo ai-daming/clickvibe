@@ -851,16 +851,22 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		return Turn{}, failStatus(409, "Intake", "同一轮不能同时提交草稿和工单操作")
 	}
 	if result.Conflict == "changed" {
-		// Scoped digest drift (#957): Intake verified nothing against the
-		// live open set and wrote nothing. When the round carries scope
-		// recovery data (a typed disposition or the attempted-scope context),
-		// the user gets the actual cause, the fact that nothing was created
-		// or reused, and an actionable retry; an existing confirmed scope and
-		// its entry stay through the byte-exact kept echo. The Version-0
-		// context scope itself is never exposed or installed. A legacy
-		// unscoped conflict keeps its plain 409.
-		if result.Scope == nil && result.ProposalScope == nil {
-			return Turn{}, failStatus(409, "confirm", "复核期间工单列表再次变化，请稍后重试")
+		// Only a genuine scoped recovery shape is accepted: the attempted
+		// scope travels only as the Version-0 context copy, the user-facing
+		// cause is present, and the disposition is a nil or byte-exact,
+		// unauthorized kept echo. Anything else (an authorized payload, a
+		// materialized scope, a missing cause, a kept echo with no stored
+		// scope to preserve) is an inconsistent recovery and is rejected
+		// without installing or rebinding any scope; the legacy unscoped
+		// conflict keeps its plain 409.
+		legacy := failStatus(409, "confirm", "复核期间工单列表再次变化，请稍后重试")
+		if result.Question == "" || result.ProposalScope == nil || result.ProposalScope.Version != 0 {
+			return Turn{}, legacy
+		}
+		if out := result.Scope; out != nil {
+			if out.Authorized || out.Disposition != dialog.ScopeKept || (out.Scope != nil && c.ActiveScope == nil) {
+				return Turn{}, legacy
+			}
 		}
 		if err := applyScopeOutcomeLocked(c, &turn, result.Scope); err != nil {
 			return Turn{}, err
@@ -888,11 +894,12 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		// so an adapter binds its card patch to this group's receipt —
 		// including the partial and interrupted ones.
 		turn.StartGroupID = st.StartGroupID
-		// A fully executed start consumes the authorization exactly as the
-		// explicit「开始开发」entry does; a partial or interrupted one keeps
-		// the token so the retry click resumes the running group (#957).
-		if g := latestStartGroup(c.StartGroups); g != nil && g.Phase == RoundDone {
-			c.DevRound = ""
+		// The authorization is consumed at the shared completion transition in
+		// finalizeScopeGroupLocked (before Done's first persistence) exactly as
+		// the explicit「开始开发」entry does; a partial or interrupted one keeps
+		// the token so the retry click resumes the running group (#957). The
+		// turn never exposes a consumed token.
+		if c.DevRound == "" {
 			turn.DevRound = ""
 		}
 		return turn, nil

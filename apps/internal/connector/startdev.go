@@ -65,11 +65,9 @@ func (e *Engine) StartDevelopment(ctx context.Context, user, id, round, card str
 			_ = e.saveLocked()
 			return turn, err
 		}
-		if g := latestStartGroup(c.StartGroups); g != nil && g.Phase == RoundDone {
-			// A fully executed start consumes the authorization; a partially
-			// interrupted one keeps the token for the resume click.
-			c.DevRound = ""
-		}
+		// The authorization is consumed at the shared completion transition in
+		// finalizeScopeGroupLocked (before Done's first persistence); a partial
+		// or interrupted one keeps the token for the resume click.
 		c.UpdatedAt = e.st.now()
 		e.appendMessageLocked(c, message{Role: "assistant", At: c.UpdatedAt, Text: turn.Reply})
 		trimMessages(c)

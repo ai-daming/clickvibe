@@ -341,6 +341,15 @@ func (e *Engine) finalizeScopeGroupLocked(c *conversation, groupID string) {
 	if done && allReleased {
 		g.Phase = RoundDone
 		g.Reason = ""
+		// #957: the authorization is consumed at the shared completion
+		// transition, before the caller's first persistence of Done — a
+		// restart can then never reload a Done group with a still-live start
+		// token that a retry click would execute as a new group. Only this
+		// group's own round is consumed; a partial or interrupted group
+		// keeps the token for the resume click.
+		if c.ActiveScope != nil && g.Round == c.ActiveScope.Round && c.DevRound == g.Round {
+			c.DevRound = ""
+		}
 	}
 	g.UpdatedAt = e.st.now()
 }

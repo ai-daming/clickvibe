@@ -163,3 +163,19 @@ func scopeExecutableLocked(c *conversation) bool {
 		c.DevRound != "" && c.DevRound == c.ActiveScope.Round &&
 		c.ActiveScope.Scope.Validate() == nil
 }
+
+// sanitizeLoadedScopeEntry repairs the legacy persisted combination of a
+// completed start group and a still-live start token for the same round
+// (writable only by a restart between the old separate saves). Loading is
+// the last point where the combination is readable, so the entry is
+// consumed here exactly as the shared completion transition would have:
+// a retry click must never re-execute a finished group as a new one.
+func sanitizeLoadedScopeEntry(c *conversation) {
+	g := latestStartGroup(c.StartGroups)
+	if g == nil || g.Phase != RoundDone {
+		return
+	}
+	if c.ActiveScope != nil && g.Round == c.ActiveScope.Round && c.DevRound == g.Round {
+		c.DevRound = ""
+	}
+}
