@@ -76,6 +76,12 @@ func (s modelSandbox) argv(launchArgs []string, env []string) ([]string, error) 
 		}
 		aliases = append(aliases, fsbox.Alias{Host: m.Host, Box: m.Box})
 	}
+	// Sandbox-visible symlinks keep the trusted PATH spellings of symlinked
+	// launchers resolvable without widening any bind (Node realpath and
+	// package context stay intact).
+	for _, l := range tool.Links {
+		spec.Symlinks = append(spec.Symlinks, fsbox.Symlink{Link: l.Link, Target: l.Target})
+	}
 	// The private state directory links the selected identity's allowlisted
 	// config entries into the ambient configuration; inside the sandbox the
 	// link targets are visible only when granted, so each real target
