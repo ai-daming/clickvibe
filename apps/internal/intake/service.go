@@ -178,6 +178,10 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	// An explicit start trigger is the click operation itself; the legacy
 	// Start flag remains the compatibility equivalent through Event().
 	actions := &chatActions{pending: q.Pending, pendingScope: q.ProposalScope, scopeCapable: q.SupportsProposalScope(), authorized: q.Event() == dialog.TriggerStart, issues: newIssueAccess(ctx, q.Project, desk, q.AssociatedIssues())}
+	// 受控自然语言转交（#999）：仅带关联工单的轮次注入 cv_ticket_note。
+	if assoc := q.AssociatedIssues(); len(assoc) > 0 {
+		actions.note = newRelayAccess(assoc)
+	}
 	// The current event is resolved explicitly (#949): a start round has no
 	// fresh user speech, so its last message — even the assistant's own
 	// suggestion — never renders as the user's current utterance. An
@@ -294,6 +298,13 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 			}
 		}
 	}
+	// 受控转交的授权只能来自当前发言（#999）：引用块、历史消息或无验证
+	// 边界的旧消息不能代替本轮发言授权，不可判定的当前发言禁用转交工具。
+	if actions.note != nil && res.Current != nil {
+		if _, judgable := spokenWords(res.Current, q.Feishu); !judgable {
+			actions.note = nil
+		}
+	}
 	out, err := m.discuss(sctx, prompt, text, open, media, actions, emit, guard)
 	if err != nil {
 		return result, err
@@ -318,6 +329,20 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 			}
 		} else {
 			slog.Warn("session boundary not advanced", "phase", "session", "project", q.Project, "reason", "本轮所需上下文未完整恢复，会话进度保持原边界")
+		}
+	}
+	// 受控自然语言转交（#999）：本轮记录的转交请求原样带出，只含用户
+	// 指定的内容；与草稿、沿用或范围提交并存视为同一轮混合提交，拒绝
+	// 而不落任何写入。普通提问轮次没有记录，Note 保持空（零评论）。
+	if actions.note != nil {
+		if n := actions.note.note(); n != nil {
+			if out.Title != "" || out.Scope != nil || actions.request.Action != "" {
+				return result, errConflict
+			}
+			result.Note = n
+			if strings.TrimSpace(out.Question) == "" {
+				result.Question = "已登记转交请求，等待系统校验权限与发送结果。"
+			}
 		}
 	}
 	result.Files = media.result()

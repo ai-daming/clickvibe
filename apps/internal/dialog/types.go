@@ -349,6 +349,23 @@ type Response struct {
 	// or an execution-handoff authorization. The legacy single-item
 	// Draft/Reuse fields stay intact.
 	ProposalScope *ProposalScope `json:"proposal_scope,omitempty"`
+	// Note is the round's controlled handoff request (#999). Nonempty only
+	// when the user explicitly asked to relay specified content to one
+	// associated issue; the Connector performs the single guarded comment
+	// write and reports its verified result.
+	Note *RelayNote `json:"note,omitempty"`
+}
+
+// RelayNote is one controlled natural-language handoff (#999): the user
+// explicitly asked to relay specified content to the team, the target issue
+// is one of the round's own associations and both target and content were
+// clear, so Intake recorded exactly that content for the Connector to write
+// as one desk comment. It carries no identity, credential or draft: the
+// Connector re-verifies the association and the content bounds at write
+// time, and ordinary questions never produce one.
+type RelayNote struct {
+	Issue string `json:"issue"`
+	Text  string `json:"text"`
 }
 
 func ValidURL(raw string) bool {

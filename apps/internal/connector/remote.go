@@ -807,6 +807,15 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		}
 		turn.Draft = &DraftView{Version: d.Version, Title: d.Title, Body: d.Body, Duplicates: d.Duplicates}
 		turn.Reply = dialog.DraftReplyText(turn.Draft)
+	} else if result.Note != nil && issue.ID == "" {
+		// 受控自然语言转交（#999）：结果处理区里的唯一一次受控评论写入。
+		// 上方的新事件过期检查已把晚于新用户事件的派生结果整轮作废，
+		// 这里只处理仍然新鲜的转交请求；回执不明先对账，不盲目重发。
+		reply, noteErr := e.relayNote(ctx, c, relayTriggerID(q), result.Note)
+		if noteErr != nil {
+			return Turn{}, noteErr
+		}
+		turn.Reply = reply
 	} else if issue.ID == "" {
 		if q.Confirm || result.Question == "" && len(result.Files) == 0 {
 			return Turn{}, unavailable
