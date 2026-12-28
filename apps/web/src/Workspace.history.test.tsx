@@ -37,8 +37,8 @@ it('finds unbound, bound and archived conversations through the current projectâ
     if (path === '/api/conversations') {
       return jsonResponse({ conversations: [...newer, draft, bound, legacySummary, beta] })
     }
-    if (path === '/api/items?project=demo') return jsonResponse({ items: [demoItem] })
-    if (path === '/api/items?project=beta') return jsonResponse({ items: [betaItem] })
+    if (path.startsWith('/api/items?project=demo')) return jsonResponse({ items: [demoItem] })
+    if (path.startsWith('/api/items?project=beta')) return jsonResponse({ items: [betaItem] })
     if (path === '/api/conversations/draft') return jsonResponse(draft)
     if (path === '/api/conversations/bound') return jsonResponse(bound)
     if (path === '/api/conversations/beta-bound') return jsonResponse(beta)
@@ -104,7 +104,7 @@ it('keeps the last readable history and identifies the affected project when ref
   vi.stubGlobal('fetch', vi.fn(async (path: string) => {
     if (path === '/api/projects') return jsonResponse({ projects: ['demo'] })
     if (path === '/api/status') return jsonResponse({ projects: [] })
-    if (path === '/api/items?project=demo') return jsonResponse({ items: [] })
+    if (path.startsWith('/api/items?project=demo')) return jsonResponse({ items: [] })
     if (path === '/api/conversations/saved') return jsonResponse(saved)
     if (path === '/api/conversations') {
       conversationsRead++
