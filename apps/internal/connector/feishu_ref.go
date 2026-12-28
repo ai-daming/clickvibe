@@ -184,8 +184,14 @@ func (h *feishuHub) quoteContext(job fsJob) string {
 }
 
 // fsQuoteRecentMax bounds how many recent same-topic messages a follow-up
-// without an explicit quote carries as context.
-const fsQuoteRecentMax = 2
+// without an explicit quote carries as context. It must comfortably exceed
+// a burst of several members interjecting in turn: with a two-entry window
+// a member who says "按李四刚才的建议继续" after three or more people spoke
+// loses the referenced message, so the discussion continues without its
+// context basis (#999). The window stays bounded: each entry is a clipped,
+// tail-labelled excerpt, and anything older resolves only through an
+// explicit quote while its ref is still in the ledger window.
+const fsQuoteRecentMax = 20
 
 // quoteByID resolves one explicit parent_id quote into a single bounded,
 // author-named annotation line. Resolution stays inside the strict fsRef

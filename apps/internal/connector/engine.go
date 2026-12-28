@@ -315,10 +315,10 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 	// A participant's ordinary message never inherits the topic owner's
 	// association, private materials or authority; it runs a plain round
 	// on their own conversation, whose evidence comes from their own
-	// associations or explicit reference.
-	// Quote context belongs to discussion rounds only: a legacy bound
-	// route posts the sender's original words to the public desk comment,
-	// so the annotation must never travel with it there.
+	// associations or explicit reference. Every ordinary Feishu message is
+	// a discussion round that always enters Intake — before issue creation,
+	// while bound, and after close — and never becomes a public desk
+	// comment, even when Intake is unavailable.
 	//
 	// The rendered Feishu context (an explicit quote annotation or the
 	// same-topic recent-message follow-up window) travels ahead of the
@@ -331,13 +331,11 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 	// and can never authorize a write. No Record identity is fabricated:
 	// the Feishu annotation is not a validated ticket-record reference, so
 	// the message carries the boundary alone and the intake reads it
-	// through the same spokenWords logic.
-	// same spokenWords logic. A plain discussion round carries the explicit
-	// zero boundary — its whole text is the sender's own words — so a legacy
-	// persisted Feishu message (no boundary at all) stays distinguishable
-	// and keeps its discussion-only treatment after the upgrade (#956).
-	// The legacy bound route below ignores the ride entirely: its desk
-	// comment carries the sender's original words only, as before.
+	// through the same spokenWords logic. A plain discussion round carries
+	// the explicit zero boundary — its whole text is the sender's own
+	// words — so a legacy persisted Feishu message (no boundary at all)
+	// stays distinguishable and keeps its discussion-only treatment after
+	// the upgrade (#956).
 	talk, ride := text, &recordRide{spoken: 0}
 	if ref.Quote != "" {
 		talk = ref.Quote + "\n" + text
@@ -351,8 +349,8 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 // FeishuRef locates a Feishu topic for replies. Quote is the bounded
 // quote-annotation resolved by the connector: it is context for a
 // discussion round only — never part of the message text, so validation
-// and the legacy bound-route desk comment see the sender's original
-// words alone.
+// sees the sender's original words alone; the boundary downstream keeps
+// the annotation out of every judgable and desk-visible surface.
 type FeishuRef struct {
 	OpenID string // authenticated sender from Feishu
 	Chat   string
