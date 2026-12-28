@@ -214,3 +214,41 @@ func trustedCLIStateReadOnly(env []string) []string {
 	}
 	return out
 }
+
+// endpointArgGrants returns the trusted ephemeral endpoint files modeltools
+// created under teamDir for one model launch (a Claude --mcp-config JSON or
+// a Pi extension module). Only an absolute regular clickvibe-* file inside
+// teamDir named by those launcher flags is granted; no other argument path
+// ever becomes a read grant.
+func endpointArgGrants(teamDir string, argv []string) []string {
+	if teamDir == "" {
+		return nil
+	}
+	root := filepath.Clean(teamDir) + string(filepath.Separator)
+	var out []string
+	seen := map[string]bool{}
+	for i := 0; i+1 < len(argv); i++ {
+		if argv[i] != "--mcp-config" && argv[i] != "-e" {
+			continue
+		}
+		p := argv[i+1]
+		if !filepath.IsAbs(p) {
+			continue
+		}
+		clean := filepath.Clean(p)
+		if !strings.HasPrefix(clean, root) {
+			continue
+		}
+		base := filepath.Base(clean)
+		if !strings.HasPrefix(base, "clickvibe-") || (!strings.HasSuffix(base, ".json") && !strings.HasSuffix(base, ".mjs")) {
+			continue
+		}
+		fi, err := os.Lstat(clean)
+		if err != nil || !fi.Mode().IsRegular() || seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+	return out
+}

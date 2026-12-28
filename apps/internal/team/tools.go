@@ -635,7 +635,7 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 		// spool while the command is live and writes the structured exit
 		// facts; the sandbox, watchdog tap, whole-stdout return and error
 		// wording are exactly the old runIsolatedNotify path's.
-		out, execBodies, execGaps, err := s.team.runExecEvidence(s.ctx, []string{"sh", "-c", cmd}, s.me.wt, env,
+		out, execBodies, execGaps, err := s.team.runExecEvidence(s.withWorkspaceHistory(s.ctx), []string{"sh", "-c", cmd}, s.me.wt, env,
 			s.team.evidenceJournalOf(), execIdent, cmd, s.team.recordSession, s.prog.touch)
 		s.execBodies = execBodies
 		s.execGaps = execGaps

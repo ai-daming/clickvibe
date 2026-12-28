@@ -27,19 +27,18 @@ import (
 func fakeClaudeCLI(t *testing.T, stdoutLines []string, stderr string, code int) string {
 	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "stdout.jsonl"), []byte(strings.Join(stdoutLines, "\n")+"\n"), 0o644); err != nil {
-		t.Fatal(err)
+	var b strings.Builder
+	b.WriteString("#!/bin/sh\ncat <<'CV_STDOUT_EOF'\n")
+	b.WriteString(strings.Join(stdoutLines, "\n"))
+	b.WriteString("\nCV_STDOUT_EOF\n")
+	if stderr != "" {
+		b.WriteString("cat <<'CV_STDERR_EOF' >&2\n")
+		b.WriteString(stderr)
+		b.WriteString("\nCV_STDERR_EOF\n")
 	}
-	if err := os.WriteFile(filepath.Join(dir, "stderr.txt"), []byte(stderr), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	fmt.Fprintf(&b, "exit %d\n", code)
 	script := filepath.Join(dir, "claude")
-	sh := fmt.Sprintf(`#!/bin/sh
-cat "$(dirname "$0")/stdout.jsonl"
-cat "$(dirname "$0")/stderr.txt" >&2
-exit %d
-`, code)
-	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
+	if err := os.WriteFile(script, []byte(b.String()), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return script

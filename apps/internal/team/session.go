@@ -1,6 +1,7 @@
 package team
 
 import (
+	"context"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -11,6 +12,29 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 )
+
+// withWorkspaceHistory attaches the trusted read-only grants every managed
+// command of this member may need beyond its current worktree: preserved
+// earlier workspaces (the Lead's previous investigation copies) and their
+// recorded private-clone object directories. They were created by the Team
+// itself, never derived from repository input or a worktree symlink.
+func (s *toolSession) withWorkspaceHistory(ctx context.Context) context.Context {
+	if s.me == nil {
+		return ctx
+	}
+	s.team.mu.Lock()
+	prev := append([]string(nil), s.me.readOnlyWorktrees...)
+	s.team.mu.Unlock()
+	var grants []string
+	for _, p := range prev {
+		if p == "" {
+			continue
+		}
+		grants = append(grants, p)
+		grants = append(grants, trustedCloneObjectDirs(p)...)
+	}
+	return withSandboxReadOnly(ctx, grants...)
+}
 
 func (s *toolSession) handler() modeltools.Handler {
 	if s.handoff != nil {
@@ -59,6 +83,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 		return operation{}, "", err
 	}
 	defer ep.Close()
+	launchCtx := withSandboxReadOnly(s.withWorkspaceHistory(s.ctx), endpointArgGrants(s.team.dir, ep.Args)...)
 	lockDir := filepath.Dir(s.team.dir)
 	// Capture has no switch (#705): a legacy configuration that still
 	// carries a persistence-disable flag gets it dropped from the launch
@@ -198,12 +223,12 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	var threadID string
 	stdout, err := func() (string, error) {
 		if dpx != nil {
-			_, err := runModelIsolatedMode(s.ctx, args, argv, dir, "", env, ep.Env, extractor, spanCapture(span), notify, nil, dpx.send, s.readOnlyDir)
+			_, err := runModelIsolatedMode(launchCtx, args, argv, dir, "", env, ep.Env, extractor, spanCapture(span), notify, nil, dpx.send, s.readOnlyDir)
 			extractor.flushLine()
 			return "", dpx.complete(argv, err)
 		}
 		if launch, ok := mapCodexAppArgs(args); ok {
-			out, id, err := s.runCodexApp(launch, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), started)
+			out, id, err := s.runCodexApp(launchCtx, launch, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), started)
 			if !errors.Is(err, errCodexAppProtocol) {
 				threadID = id
 				if err == nil {
@@ -234,7 +259,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 				}
 			}
 		}
-		return runModelIsolatedMode(s.ctx, args, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), notify, func() {
+		return runModelIsolatedMode(launchCtx, args, argv, dir, input, env, ep.Env, stdoutW, spanCapture(span), notify, func() {
 			// Streaming stdout/stderr is progress: the member watchdog observes
 			// the process itself, not only its tool calls, so a chatty CLI that
 			// is still working is never killed.

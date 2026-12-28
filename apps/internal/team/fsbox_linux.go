@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"github.com/ai-daming/clickvibe/apps/internal/fsbox"
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
@@ -84,15 +85,27 @@ func linuxCheckSandboxToolPath() error {
 	return nil
 }
 
-// linuxSandboxPreflight proves the real isolation primitive can run on this
-// host before a top-level entry starts work, producing the actionable
+// linuxPreflightOK caches only a successful real probe for the production
+// tool path; a failure is never cached, so restoring the host condition makes
+// the next attempt re-probe and run normally.
+var linuxPreflightOK atomic.Bool
+
+// sandboxPreflight proves the real isolation primitive can run on this host
+// before a top-level entry starts work, producing the actionable
 // component/permission/re-check diagnostic instead of a mid-run failure. The
 // injected test stand-in skips the real probe.
 func sandboxPreflight() error {
 	if fsboxToolPath != "/usr/bin/bwrap" {
 		return linuxCheckSandboxToolPath()
 	}
-	return fsbox.Available()
+	if linuxPreflightOK.Load() {
+		return nil
+	}
+	if err := fsbox.Available(); err != nil {
+		return err
+	}
+	linuxPreflightOK.Store(true)
+	return nil
 }
 
 // linuxSystemRuntimePath reports whether p is already part of the closed
@@ -172,6 +185,11 @@ func linuxSandboxSpec(ctx context.Context, argv []string, paths sandboxLayout, e
 	// skipped individually; every other exact grant must resolve.
 	exact := make([]string, 0, len(sandboxReadOnlyFromContext(ctx))+4)
 	exact = append(exact, sandboxReadOnlyFromContext(ctx)...)
+	// A private clone's trusted repository objects stay readable from the
+	// clone itself, so Git inside the worktree (direct privateGit calls,
+	// member shell commands and project checks) resolves shared objects.
+	// Only provenance recorded from the trusted clone source contributes.
+	exact = append(exact, trustedCloneObjectDirs(paths.dir)...)
 	for _, src := range trustedCLIStateReadOnly(env) {
 		if _, serr := os.Lstat(src); serr == nil {
 			exact = append(exact, src)
@@ -299,4 +317,10 @@ func linuxMergeMounts(mounts []linuxMount, coveredByWritable func(string) bool) 
 		byBox[m.box] = m
 	}
 	return out, nil
+}
+
+// expectedSandboxPath keeps the Linux normalizer identity: the standard
+// Linux root has no /tmp or /var alias to resolve.
+func expectedSandboxPath(clean string) (string, error) {
+	return filepath.Clean(clean), nil
 }
