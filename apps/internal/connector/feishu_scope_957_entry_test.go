@@ -320,8 +320,15 @@ func TestScope957GroupNaturalStartRetiresPriorStartCard(t *testing.T) {
 		t.Fatalf("stale callback acceptance: %+v", resp)
 	}
 	stale := waitChan(t, fake.patches)
-	if stale.root != start.msgID || !strings.Contains(stale.cardRaw, "开工部分完成") {
+	if stale.root != start.msgID || !strings.Contains(stale.cardRaw, "开工完成") {
 		t.Fatalf("stale click must patch the clicked card only: %+v %s", stale, stale.cardRaw)
+	}
+	// The completed round's terminal fact wins: the receipt shows the actual
+	// counts and no resume hint — never a partial-failure card telling the
+	// user to resume work that is already complete.
+	if !strings.Contains(stale.cardRaw, "已建 2") || !strings.Contains(stale.cardRaw, "已放行 2") ||
+		strings.Contains(stale.cardRaw, "开工部分完成") || strings.Contains(stale.cardRaw, "继续发送消息") {
+		t.Fatalf("stale click must show the truthful completed receipt without a retry hint: %s", stale.cardRaw)
 	}
 	fake.assertNoCard(t)
 	if n := len(h.eng.startGroupsOf(cid)); n != 1 {
