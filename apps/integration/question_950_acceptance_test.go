@@ -567,17 +567,25 @@ echo 'Completed the tool request'
 		t.Fatalf("Web pending indicator missing: %v %s", err, itemsData)
 	}
 
-	// ---- Ordinary HEIC feedback arrives through the Feishu webhook. It is
-	// only a comment: it must not wake the Team or clear the question. ----
-	sendFeishu("m_heic", heicFeedback)
-	heicComment := waitRawUserComment("Feishu HEIC comment", heicFeedback)
+	// ---- Ordinary HEIC feedback reaches the desk only through the explicit
+	// Web supplement entry (#999): plain Feishu text is a private Intake
+	// round and never a comment. It must not wake the Team or clear the
+	// question. ----
+	code, data := web(http.MethodPost, "/api/conversations/talk", map[string]any{
+		"project": pr.Name, "issue": issueID, "text": heicFeedback,
+		"expected_wait_id": q1, "request_id": "web-heic-1",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("HEIC supplement HTTP %d: %s", code, data)
+	}
+	heicComment := waitRawUserComment("HEIC supplement comment", heicFeedback)
 	if heicComment.QuestionID != "" || len(heicComment.Options) != 0 {
-		t.Fatalf("ordinary Feishu HEIC comment was bound as an answer: %+v", heicComment)
+		t.Fatalf("ordinary HEIC comment was bound as an answer: %+v", heicComment)
 	}
 	// A second ordinary supplement through the Web talk entry carries the
 	// wait identity the console saw (expected_wait_id), but no question_id,
 	// so it is still a supplement rather than an answer.
-	code, data := web(http.MethodPost, "/api/conversations/talk", map[string]any{
+	code, data = web(http.MethodPost, "/api/conversations/talk", map[string]any{
 		"project": pr.Name, "issue": issueID, "text": webFeedback,
 		"expected_wait_id": q1, "request_id": "web-feedback-1",
 	})

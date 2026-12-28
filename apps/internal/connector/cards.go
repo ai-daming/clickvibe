@@ -280,7 +280,6 @@ func (h *feishuHub) saveActionCard(convID, issue, msgID, key string) {
 // second associated issue reach the same original topic with that exact
 // issue bound in the card; the legacy filters stay in force otherwise.
 func (h *feishuHub) cardConvLocked(chat, root, project, issue string) *conversation {
-	multi := h.eng.discussionEnabled("feishu")
 	for _, c := range h.eng.st.st.Convs {
 		// An empty issue matches only an unbound conversation (start cards).
 		boundTo := c.IssueID == "" && issue == ""
@@ -289,8 +288,7 @@ func (h *feishuHub) cardConvLocked(chat, root, project, issue string) *conversat
 		}
 		if c.Kind == "feishu" && (chat == "" || c.Chat == chat) && c.Root == root &&
 			c.Project == project && h.eng.fsBotMatch(c) &&
-			(h.cfg.socketChat == "" || h.cfg.socketChat == c.Chat) && boundTo &&
-			(multi || (!c.Reused && c.IssueID == issue)) {
+			(h.cfg.socketChat == "" || h.cfg.socketChat == c.Chat) && boundTo {
 			return c
 		}
 	}
@@ -301,15 +299,12 @@ func (h *feishuHub) cardConvLocked(chat, root, project, issue string) *conversat
 // topic; the caller holds h.eng.mu.
 func (h *feishuHub) startConvLocked(chat, root, openID string) *conversation {
 	user := fsIdentity(fsChatGrp, chat, root, openID)
-	multi := h.eng.discussionEnabled("feishu")
 	for _, c := range h.eng.st.st.Convs {
 		if c.Kind != "feishu" || c.Root != root || c.Project != h.cfg.Project || !h.eng.fsBotMatch(c) ||
 			(c.User != user && c.User != fsIdentity(fsChatP2P, chat, root, openID)) {
 			continue
 		}
-		if multi || (!c.Reused && c.IssueID == "") {
-			return c
-		}
+		return c
 	}
 	return nil
 }
@@ -1117,7 +1112,6 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 			color: "red"})
 	}
 	user := fsIdentity(fsChatGrp, chat, b.Root, openID)
-	multi := h.eng.discussionEnabled("feishu")
 	h.eng.mu.Lock()
 	id, owner := "", ""
 	for _, c := range h.eng.st.st.Convs {
@@ -1126,13 +1120,7 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 			(c.User != user && c.User != fsIdentity(fsChatP2P, chat, b.Root, openID)) {
 			continue
 		}
-		if !multi && (c.Reused || c.IssueID != "") {
-			continue
-		}
-		// Opted-in channel: a bound conversation may start again; prefer the
-		// conversation whose live round token matches the card, and let the
-		// engine re-check the token as the final authority.
-		if multi && c.DevRound != "" && c.DevRound == b.Round {
+		if c.DevRound != "" && c.DevRound == b.Round {
 			id, owner = c.ID, c.User
 			break
 		}

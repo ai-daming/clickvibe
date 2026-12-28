@@ -33,12 +33,14 @@ func assertLegacyProvider870(t *testing.T, item p.Item, notice, stage, cause, st
 	if !scheduled {
 		absent = append(absent, "将于", "无需人工介入")
 	}
-	for source, text := range map[string]string{"Console": item.Detail, "Feishu": notice} {
-		assertWaitText870(t, source, text, []string{stage, cause, legacyProgress870, "[redacted]", state}, absent)
+	assertWaitText870(t, "Console", item.Detail, []string{stage, cause, legacyProgress870, "[redacted]", state}, absent)
+	if notice != "" {
+		// The stored wait notice keeps rendering the same fields on Feishu.
+		assertWaitText870(t, "Feishu", notice, []string{stage, cause, legacyProgress870, "[redacted]", state}, absent)
 	}
 	if scheduled {
 		next := item.WaitNext.In(p.DisplayZone).Format("2006-01-02 15:04:05 -07:00")
-		if strings.Contains(item.Detail, next) || strings.Count(notice, next) != 1 {
+		if strings.Contains(item.Detail, next) || (notice != "" && strings.Count(notice, next) != 1) {
 			t.Errorf("schedule must come from the Server once: %+v %q", item, notice)
 		}
 	}
@@ -144,12 +146,14 @@ func TestWaitStoredLegacyProviderPause870(t *testing.T) {
 				}
 			}
 			queryFeishuWait870(t, web)
-			item, notice := webWait870(t, web), feishuWait870(t, replies)
-			waitForFeishuStatusAudit870(t, restarted)
+			item, kept := webWait870(t, web), feishuWait870(t, replies)
 			if item.Status != "paused" {
 				t.Fatalf("expected human hold: %+v", item)
 			}
-			assertLegacyProvider870(t, item, notice, legacyReadStage870, legacyReadCause870, state, false)
+			assertLegacyProvider870(t, item, "", legacyReadStage870, legacyReadCause870, state, false)
+			// #999: the plain chat query is a private Intake round; with
+			// Intake unconfigured the input is kept without any template.
+			assertWaitText870(t, "Feishu kept input", kept, []string{"讨论未启用", "已保留"}, []string{legacyReadCause870})
 		})
 	}
 }

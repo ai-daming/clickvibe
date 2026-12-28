@@ -197,8 +197,22 @@ func TestFeishuWaitNoticeReachesChat(t *testing.T) {
 			item := tc.item
 			item.Issue = issue
 			ft.desk.addItem("demo", item)
-			ft.eng.cfg.setModel(t, []string{"/bin/sh", "-c", "echo unexpected-model-round >&2; exit 42"})
-			got := send("n3", "现在什么情况？")
+			// The status answer is the fixed template on the development
+			// route (the issue page's explicit send); a topic's plain text
+			// is a private Intake round since #999 and never renders it.
+			ft.eng.mu.Lock()
+			var convUser string
+			for _, cv := range ft.eng.st.st.Convs {
+				if cv.IssueID == issue.ID {
+					convUser = cv.User
+				}
+			}
+			ft.eng.mu.Unlock()
+			dt, derr := ft.eng.Talk(t.Context(), TalkInput{Project: "demo", User: convUser, Issue: issue.ID, Text: "现在什么情况？"})
+			if derr != nil {
+				t.Fatal(derr)
+			}
+			got := dt.Reply
 			for _, w := range tc.want {
 				w = strings.Replace(w, "#d1", "#"+issue.ID, 1)
 				if !strings.Contains(got, w) {
@@ -307,10 +321,19 @@ func TestFeishuWebhookLegacy503WaitLineKeepsHeadAndCount(t *testing.T) {
 	c.Bot = ft.eng.cfg.Feishu.AppID
 	c.IssueID = "d1"
 	ft.eng.mu.Unlock()
-	if res, _ := ft.postEvent(fsMsgBody("evt-672", "om-672", "", "oc-d", "p2p", "user", fsOIDA, "怎么样了？")); res != 200 {
-		t.Fatalf("webhook status: got %d", res)
+	var convUser string
+	ft.eng.mu.Lock()
+	for _, cv := range ft.eng.st.st.Convs {
+		if cv.IssueID == "d1" {
+			convUser = cv.User
+		}
 	}
-	req := ft.feishu.waitReply(t)
+	ft.eng.mu.Unlock()
+	dt, err := ft.eng.Talk(t.Context(), TalkInput{Project: "demo", User: convUser, Issue: "d1", Text: "怎么样了？"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := struct{ text string }{text: dt.Reply}
 	for _, want := range []string{
 		"#d1",
 		"自动退避等待（第 2 次",

@@ -17,14 +17,12 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/server"
 )
 
-// webDiscussion opts the Web channel into continued discussion (#952):
-// the workbench fixture needs the bound conversation's composer to keep
-// reaching the assistant after the issue binding; the plain proposal test
-// passes false and keeps the legacy view. An optional seeded dataDir hands
-// the connector a persisted data directory that was prepared before the
-// handler assembly (the archive-recovery fixture); without it the connector
-// runs in memory, as before.
-func draftConsole(t *testing.T, desk *server.Server, webDiscussion bool, seededDataDir ...string) http.Handler {
+// draftConsole assembles the console with continued discussion, the only
+// route since #999. An optional seeded dataDir hands the connector a
+// persisted data directory that was prepared before the handler assembly
+// (the archive-recovery fixture); without it the connector runs in memory,
+// as before.
+func draftConsole(t *testing.T, desk *server.Server, _ bool, seededDataDir ...string) http.Handler {
 	t.Helper()
 	// A real requirement session backs the discussion: the model hands the
 	// draft to the user, and only the user's explicit confirmation creates
@@ -44,7 +42,7 @@ echo 草稿已交给你确认。`, "draft", draftJSON}
 	if len(seededDataDir) > 0 && seededDataDir[0] != "" {
 		dataDir = seededDataDir[0]
 	}
-	ui, err := connector.New(desk, connector.Config{DataDir: dataDir, Intake: connector.Endpoint{URL: discuss.URL, Timeout: 20}, Token: token, Registry: registry, WebDiscussion: webDiscussion})
+	ui, err := connector.New(desk, connector.Config{DataDir: dataDir, Intake: connector.Endpoint{URL: discuss.URL, Timeout: 20}, Token: token, Registry: registry})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -357,26 +357,32 @@ func TestWaitChannels870Pause(t *testing.T) {
 					setTime(d.Wait.Next)
 				}
 			}
+			var receipt string
 			if name == "human" {
 				webRework761(t, web, http.MethodPost, "/api/actions", p.Action{
 					Project: "demo", Issue: "opaque", Action: "pause", Text: "等我确认配额",
 				})
-				receipt := feishuWait870(t, replies)
+				receipt = feishuWait870(t, replies)
 				assertWaitText870(t, "Feishu action receipt", receipt, []string{"Web Console", "暂停"}, nil)
-				queryFeishuWait870(t, web)
-				notice = feishuWait870(t, replies)
-				waitForFeishuStatusAudit870(t, s)
-				assertWaitText870(t, "Feishu", notice, []string{"等我确认配额"}, nil)
+				// An on-demand chat re-render is gone since #999: a plain
+				// query is a private Intake round now, so the paused Feishu
+				// surface is the action receipt; the cause template stays on
+				// the Console and on the pre-pause wait notice.
+				notice = receipt
 			}
 			item := webWait870(t, web)
 			if item.Status != "paused" || item.WaitNext != nil || item.WaitKind != "" {
 				t.Errorf("paused Console item still offers automatic continuation: %+v", item)
 			}
-			for source, shown := range map[string]string{"Console": item.Detail, "Feishu": notice} {
-				assertWaitText870(t, source, shown, []string{"模型", waitCause870},
+			assertWaitText870(t, "Console", item.Detail, []string{"模型", waitCause870},
+				[]string{"无需人工介入", "自动继续", "将于", waitSecret870})
+			if name == "human" {
+				assertWaitText870(t, "Feishu receipt", notice, []string{"暂停"},
+					[]string{waitSecret870, "将于", "无需人工介入"})
+			} else {
+				assertWaitText870(t, "Feishu", notice, []string{"模型", waitCause870, "暂停"},
 					[]string{"无需人工介入", "自动继续", "将于", waitSecret870})
 			}
-			assertWaitText870(t, "Feishu", notice, []string{"暂停"}, nil)
 			setTime(s.now().Add(time.Hour))
 			if job, err := s.Claim(t.Context()); err != nil || job.Claim != "" {
 				t.Fatalf("paused issue reclaimed without a human action: %+v %v", job, err)

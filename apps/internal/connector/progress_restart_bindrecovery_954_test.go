@@ -158,22 +158,24 @@ func TestRestartAfterBindSaveFailureReconcilesOriginalRequest954(t *testing.T) {
 	// The product-supported follow-up entry — a real topic message —
 	// converges by the original request: the resume reconciles under the
 	// same key, never a fresh create round and never a fresh key.
-	h2.eng.cfg.setModel(t, startReadyScript("绑定已恢复，继续开发。"))
+	// The follow-up is a plain discussion round (#999): it reports the
+	// binding in its own words and never opens a fresh create key.
+	h2.eng.cfg.setModel(t, draftScript("绑定已恢复，继续开发。"))
 	h2.process(fsJob{Kind: fsChatGrp, Chat: "oc_g", Root: "om_root1",
 		Who:  fsIdentity(fsChatGrp, "oc_g", "om_root1", "ou_a"),
 		User: "ou_a", MsgID: "m2", Text: "绑定恢复了吗？", Project: "demo"})
 	reply := waitChan(t, fake.replies)
-	if !strings.Contains(reply, "#demo-1") {
-		t.Fatalf("the resumed round must report the reconciled issue: %q", reply)
+	if !strings.Contains(reply, "绑定已恢复") {
+		t.Fatalf("the follow-up round must answer: %q", reply)
 	}
 	desk.mu.Lock()
 	created, attempts, keys, comments := len(desk.created), len(desk.createAttempts), append([]string(nil), desk.createAttempts...), len(desk.comments)
 	desk.mu.Unlock()
 	if created != 1 {
-		t.Fatalf("the follow-up entry must converge on the existing issue, created=%d (%v)", created, keys)
+		t.Fatalf("the follow-up must not create, created=%d (%v)", created, keys)
 	}
 	if attempts != 2 {
-		t.Fatalf("exactly two request attempts expected (original + reconcile), got %d: %v", attempts, keys)
+		t.Fatalf("exactly two attempts expected (original + reconcile under the same key), got %d: %v", attempts, keys)
 	}
 	for _, k := range keys {
 		if k != firstKey {
@@ -181,7 +183,7 @@ func TestRestartAfterBindSaveFailureReconcilesOriginalRequest954(t *testing.T) {
 		}
 	}
 	if comments != 0 {
-		t.Fatalf("the reconcile must not write comments: %d", comments)
+		t.Fatalf("the round must not write comments: %d", comments)
 	}
 	fake.assertNoCard(t)
 

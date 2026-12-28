@@ -67,8 +67,11 @@ func TestDiscussionUntilAuthorized(t *testing.T) {
 	if err != nil || v.IssueID != desk.created[0].ID || len(v.Messages) != 6 || v.Messages[5].Text != turn.Reply {
 		t.Fatalf("persisted %+v %v", v, err)
 	}
-	if _, err = e.Talk(ctx, in); err == nil || len(desk.created) != 1 {
-		t.Fatal("repeat created again")
+	// 绑定后再次发送普通消息是讨论轮次，不再走创建链，也不会重复建单。
+	e.cfg.setModel(t, draftScript("继续在既有工单讨论。"))
+	turn, err = e.Talk(ctx, in)
+	if err != nil || !strings.Contains(turn.Reply, "继续在既有工单讨论") || len(desk.created) != 1 {
+		t.Fatalf("repeat bound talk %+v %v %+v", turn, err, desk.created)
 	}
 }
 

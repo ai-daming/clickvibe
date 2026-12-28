@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -91,5 +93,26 @@ func TestProjectGuardrailsValidatedAtLoad(t *testing.T) {
 	}
 	if data, err := json.Marshal(p.Project{Name: "demo"}); err != nil || strings.Contains(string(data), "guardrails") {
 		t.Fatalf("unset guardrails must stay out of the projection (policy stability): %s %v", data, err)
+	}
+}
+
+// 旧 server.json 中残留的 web_discussion / feishu_discussion 只被忽略并告
+// 警，不阻断启动；持续讨论自 #999 起是所有渠道的唯一路由。
+func TestLegacyDiscussionFieldsIgnoredWithWarning(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "server.json")
+	if err := os.WriteFile(path, []byte(`{"web_discussion":true,"feishu_discussion":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer slog.SetDefault(prev)
+	// 配置解析必须成功：启动继续走到凭据检查（测试环境未设置令牌）。
+	err := serve(path)
+	if err == nil || !strings.Contains(err.Error(), "CV_SERVER_TOKEN") {
+		t.Fatalf("legacy config must parse and proceed to credential check, got %v", err)
+	}
+	if !strings.Contains(buf.String(), "已废弃") {
+		t.Fatalf("missing deprecation warning, log: %s", buf.String())
 	}
 }

@@ -39,8 +39,9 @@ type config struct {
 	Board    bool                    `json:"board"`
 	Socket   *connector.SocketConfig `json:"feishu_socket"`
 	Intake   connector.Endpoint      `json:"intake"`
-	// Post-association Intake discussion opt-ins (#952), one per channel;
-	// both default to false, keeping the legacy routing unchanged.
+	// Deprecated #952 opt-ins, removed in #999: an old server.json with
+	// either field still decodes; both are ignored with a warning —
+	// continuous discussion is now the only route on every channel.
 	WebDiscussion    bool `json:"web_discussion"`
 	FeishuDiscussion bool `json:"feishu_discussion"`
 }
@@ -73,6 +74,9 @@ func serve(file string) (serveErr error) {
 	if e != nil {
 		return e
 	}
+	if cfg.WebDiscussion || cfg.FeishuDiscussion {
+		slog.Warn("web_discussion / feishu_discussion 已废弃并忽略：持续讨论现在是所有渠道的唯一路由")
+	}
 	if cfg.Listen == "" {
 		cfg.Listen = "127.0.0.1:8787"
 	}
@@ -94,7 +98,7 @@ func serve(file string) (serveErr error) {
 		return fmt.Errorf("data directory: %w", e)
 	}
 	defer guard.Close()
-	channels := connector.Config{DataDir: filepath.Join(cfg.DataDir, "connector"), Feishu: cfg.Feishu, Intake: cfg.Intake, WebDiscussion: cfg.WebDiscussion, FeishuDiscussion: cfg.FeishuDiscussion}
+	channels := connector.Config{DataDir: filepath.Join(cfg.DataDir, "connector"), Feishu: cfg.Feishu, Intake: cfg.Intake}
 	if cfg.Intake.URL != "" && os.Getenv("CV_INTAKE_TOKEN") == "" {
 		slog.Warn("Intake disabled: CV_INTAKE_TOKEN is unset")
 		channels.Intake = connector.Endpoint{}
