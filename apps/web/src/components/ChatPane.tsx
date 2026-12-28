@@ -452,15 +452,17 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
   // Issue #957: the exact executable capability is the Connector's own
   // fact — a non-paused active scope whose round is still the
   // conversation's live DevRound token. Start and retry use that one
-  // authorized round. The Connector resumes only the running group of that
-  // authorized round by facts; a failed (conflict) group stays read-only
-  // until the scope is adjusted. Only that exact group offers the retry
-  // action, so a round always has exactly one action entry.
+  // authorized round. The retryable group is the latest group of that round
+  // while it is not done: Connector StartDevelopment resumes a running
+  // group by facts without resubmitting, and re-authorizes a failed group
+  // (pre-write conflict) as a fresh revision/group under the same token.
+  // Paused, consumed or superseded groups stay read-only. Only that exact
+  // group offers the retry action, so a round has exactly one action entry.
   const authorizedRound = authorizedStartRound(conv)
   const currentRoundGroup = authorizedRound
     ? [...(conv.start_groups ?? [])].reverse().find((g) => g.round === authorizedRound)
     : undefined
-  const recoverGroup = currentRoundGroup && currentRoundGroup.phase === 'running' ? currentRoundGroup : undefined
+  const recoverGroup = currentRoundGroup && currentRoundGroup.phase !== 'done' ? currentRoundGroup : undefined
 
   const actionsDisabled = actionBusy || !!pendingAction || bodyDecision.busy
 

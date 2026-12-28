@@ -440,16 +440,26 @@ describe('ChatPane: persisted start-group receipts (#957)', () => {
     expect(groups[1]).toHaveTextContent('执行中')
   })
 
-  it('renders a failed group with its reason as read-only: retry applies only to a resumable running group', () => {
+  it('offers the same retry action for a failed current-round group under its still-valid token, with no second start entry', async () => {
+    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+      expect(path).toBe('/api/conversations/start')
+      expect(JSON.parse(String(init?.body))).toEqual({ conversation_id: 'c1', round: 'r-scope-2' })
+      return jsonResponse({ conversation_id: 'c1', reply: '' })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
     const active: ActiveScopeView = { round: 'r-scope-2', scope: { items: scope.scope.items } }
     renderChat(makeConv({ active_scope: active, dev_round: 'r-scope-2', start_groups: [failedGroup] }))
     const group = screen.getByTestId('start-group')
     expect(group).toHaveTextContent('已中断')
     expect(screen.getByTestId('start-group-reason')).toHaveTextContent('第 2 项受阻：依赖未满足')
-    expect(screen.queryByTestId('start-group-resume')).not.toBeInTheDocument()
-    // No duplicate resume/start entry: the still-authorized round has one
-    // start action on the scope panel and the failed receipt stays read-only.
-    expect(screen.getByTestId('start-scope-development')).toBeInTheDocument()
+    // Connector StartDevelopment accepts the retry click under the same
+    // token: running resumes by facts, failed re-authorizes a fresh group.
+    expect(screen.getByTestId('start-group-resume')).toBeInTheDocument()
+    expect(screen.getByTestId('scope-resuming')).toBeInTheDocument()
+    expect(screen.queryByTestId('start-scope-development')).not.toBeInTheDocument()
+    await user.click(screen.getByTestId('start-group-resume'))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled())
   })
 })
 
