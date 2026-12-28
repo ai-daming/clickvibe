@@ -821,6 +821,121 @@ if (command === "package") {
 	noFactTool(t, s, "platform")
 }
 
+// Lead counterexamples (ceb0dca5 lead verification, TestLead1020HardEvidence):
+// four shapes whose platform condition cannot be proven from the entry must
+// not produce hard platform facts. Each subtest failed against the pre-fix
+// resolver (see artifacts/1020-f1-narrow-before-ea1eb7b7.log) and passes
+// after narrowing to provable recognition. The positive — the real MamaMate
+// runtime-control.mjs package guard (|| of both comparisons, next-line
+// throw, argv-bound selector) — stays hard, install/typecheck stay free of
+// platform facts, and a top-level guard after unmatched branches still
+// applies (scope restored).
+func TestResolveJSUnprovenPlatformGuards(t *testing.T) {
+	entry := func(script string) Snapshot {
+		files := map[string]string{
+			".node-version":     "26.13.0\n",
+			"tools/control.mjs": script,
+		}
+		return Resolve(context.Background(), &mapReader{files: files}, []Entry{
+			{Index: 0, Argv: []string{"node", "tools/control.mjs", "package"}, Dir: "."},
+		})
+	}
+
+	t.Run("arbitrary-selector-not-argv", func(t *testing.T) {
+		// The guard variable is not bound to process.argv, so no argv token
+		// can prove the branch selected — the guard is not an entry condition.
+		s := entry(`const mode = detectMode();
+if (mode === "package") {
+  if (process.platform !== "linux") throw Error("linux only");
+}
+`)
+		noFactTool(t, s, "platform")
+	})
+
+	t.Run("unrelated-next-throw", func(t *testing.T) {
+		// The guard's consequence is the same-line console.warn; the throw on
+		// the next line is a separate top-level statement of the selected
+		// branch, not the guard's mismatch termination.
+		s := entry(`const command = process.argv[2];
+if (command === "package") {
+  if (process.platform !== "linux") console.warn("unverified host platform, continuing");
+  throw Error("package requires an explicit archive path");
+}
+`)
+		noFactTool(t, s, "platform")
+	})
+
+	t.Run("guard-conjunction", func(t *testing.T) {
+		// With && the mismatch termination fires only when both comparisons
+		// fail; neither os nor cpu alone is provably hard. Only an || guard
+		// (the real MamaMate package shape) proves each dimension.
+		s := entry(`const command = process.argv[2];
+if (command === "package") {
+  if (process.platform !== "linux" && process.arch !== "x64") throw Error("unsupported host");
+}
+`)
+		noFactTool(t, s, "platform")
+	})
+
+	t.Run("uninvoked-function", func(t *testing.T) {
+		// The guard lives inside a function the entry never provably calls;
+		// static tracing must not treat its body as entry control flow.
+		s := entry(`function buildArchive() {
+  if (process.platform !== "linux") throw Error("linux only");
+}
+const command = process.argv[2];
+if (command === "package") {
+  console.log("packaging");
+}
+`)
+		noFactTool(t, s, "platform")
+	})
+
+	t.Run("positive-real-shape-and-scope-restore", func(t *testing.T) {
+		// The real MamaMate package branch (|| guard, next-line throw) is
+		// hard on both dimensions; an unmatched earlier branch does not leak,
+		// and a top-level guard after the chain still applies (scope restored
+		// on branch exit).
+		s := entry(`const command = process.argv[2];
+if (command === "install") {
+  await checkWorkspace(runtimeRoot);
+} else if (command === "package") {
+  if (process.platform !== "linux" || process.arch !== "x64")
+    throw Error("Production DSH archive must be built on Linux x64");
+  await exec("python3", ["deploy/pack_runtime.py"]);
+}
+if (process.platform !== "linux") throw Error("all commands need linux");
+`)
+		wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "os=linux",
+			Origin: Origin{File: "tools/control.mjs", Entry: 0}})
+		wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "cpu=x64",
+			Origin: Origin{File: "tools/control.mjs", Entry: 0}})
+		// install argv on the same script: no package-branch platform facts,
+		// but the top-level guard still applies — branch exit restored scope.
+		files := map[string]string{
+			".node-version": "26.13.0\n",
+			"tools/control.mjs": `const command = process.argv[2];
+if (command === "install") {
+  if (process.platform !== "win32") console.warn("unverified host, continuing");
+} else if (command === "package") {
+  if (process.platform !== "linux") throw Error("linux only");
+}
+if (process.platform !== "linux") throw Error("all commands need linux");
+`,
+		}
+		s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
+			{Index: 0, Argv: []string{"node", "tools/control.mjs", "install"}, Dir: "."},
+		})
+		for _, f := range s.Facts {
+			if f.Tool == "platform" && f.Constraint != "os=linux" {
+				t.Fatalf("unselected package branch leaked or warn became hard: %+v", s.Facts)
+			}
+		}
+		wantFact(t, s, Fact{Kind: FactHard, Tool: "platform", Constraint: "os=linux",
+			Origin: Origin{File: "tools/control.mjs", Entry: 0}})
+	})
+}
+
 // Lead counterexample 3 (46f8e9a3, version): .node-version 26.13.0 and
 // engines.node >=27 on the same step are a provably empty intersection
 // (26.13.0 does not satisfy >=27) and must conflict with both sources

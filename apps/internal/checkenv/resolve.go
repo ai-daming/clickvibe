@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -33,14 +34,20 @@ import (
 //     outer directory is restored, so a subshell's cd never leaks into
 //     later commands. Anything dynamic leaves the cwd unknown. A .mjs/.js
 //     script named by a node entry is branch-aware: a simple `identifier
-//     === "literal"` guard matched by the entry's first extra argv token
-//     selects that branch's own declarations; a process.platform /
-//     process.arch guard there is a hard platform constraint only when a
-//     mismatch provably terminates (throw / process.exit) — a
-//     non-terminating comparison stays an explicit unknown; unmatched or
-//     absent selections stay unknown. The resolver never
-//     executes repository code and never interprets beyond these
-//     conservative patterns.
+//     === "literal"` guard selects a branch only when the identifier is
+//     provably argv-bound (a top-level `const/let/var ident =
+//     process.argv[N]`) and the entry's token at that argv position equals
+//     the literal; guards on other variables, and bodies of functions the
+//     entry does not provably call, are never treated as entry control
+//     flow. A process.platform / process.arch guard on that proven path is
+//     a hard platform constraint only when a mismatch provably terminates
+//     — the guard's own consequence statement (same-line remainder, or a
+//     braceless guard's next significant line) throws or exits — and only
+//     when the comparisons are joined by `||` (an `&&` guard proves no
+//     single dimension hard); a non-terminating comparison stays an
+//     explicit unknown; unmatched or absent selections stay unknown. The
+//     resolver never executes repository code and never interprets beyond
+//     these conservative patterns.
 //
 // Conflict detection compares only same-dimension constraints (a version,
 // an os or a cpu pin) and only when it can prove the intersection empty
@@ -557,12 +564,13 @@ func isScriptDirIdiom(tok string) bool {
 }
 
 // traceJS derives facts from a bounded .mjs/.js listing. Branch selection
-// is conservative: a guard line of the exact form `identifier ===
-// "literal"` (either order) opens a branch; the branch applies only when
-// its literal equals the entry's first extra argv token. Declarations
-// under an unmatched branch are skipped, not negated. A script with
-// guards whose argv selection is absent or matches no guard leaves the
-// branch dimension explicitly unknown for Team review.
+// is provable, not heuristic: a guard selects a branch only when its
+// identifier is argv-bound (`ident = process.argv[N]`) and the entry's
+// token at that position equals the literal; function bodies are never
+// treated as entry control flow. Declarations under an unmatched or
+// unprovable branch are skipped, not negated. A script with selector
+// guards none of which is argv-bound and matched leaves the branch
+// dimension explicitly unknown for Team review.
 func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 	// Brace depth before each line, and after it, for branch containment
 	// only. Comment lines contribute no braces.
@@ -577,68 +585,110 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 		}
 		after[i] = d
 	}
-	type guard struct {
-		line, inner int
-		lit         string
-	}
-	var guards []guard
-	for i, line := range lines {
-		if lit, ok := jsGuardLiteral(line); ok {
-			guards = append(guards, guard{i, after[i], lit})
+	// Provable argv bindings: only a top-level `const/let/var ident =
+	// process.argv[N]` proves that a guard on ident is selected by the
+	// entry's argv. Guards on any other variable are not provably tied to
+	// the entry and can never select a branch.
+	bind := map[string]int{}
+	for _, line := range lines {
+		if id, n, ok := jsArgvBinding(line); ok {
+			bind[id] = n
 		}
 	}
-	// innermostGuard returns the most recently opened guard that can
-	// contain line i: the latest guard whose block depth is at or below
-	// the line's. A zero result means the line is treated as top-level.
-	innermostGuard := func(i int) (guard, bool) {
-		var best guard
-		found := false
-		for _, g := range guards {
-			if g.line >= i || g.inner > depth[i] {
-				continue
-			}
-			if !found || g.line > best.line {
-				best = g
-				found = true
-			}
-		}
-		return best, found
+	// Control-flow regions: each selector guard or function body opens a
+	// region at its line's pre-depth; the region ends on the first later
+	// line whose after-depth returns to that pre-depth (the closing `}` or
+	// an `} else if` chain member). A line is provably on the entry's path
+	// only when every open region is (a) a selector region whose guard is
+	// argv-bound and matched by the entry's argv, and (b) not a function
+	// body — reachability of function calls is not proven statically.
+	type region struct {
+		pre     int
+		lit     string
+		matched bool
+		fn      bool
 	}
-	selected, haveSelection := "", false
-	if len(args) > 0 && simpleLiteral(args[0]) {
-		selected, haveSelection = args[0], true
-	}
-	if len(guards) > 0 {
-		matched := false
-		for _, g := range guards {
-			if haveSelection && g.lit == selected {
-				matched = true
+	var stack []region
+	onPath := func(i int) bool {
+		for _, f := range stack {
+			if f.fn {
+				return false // inside a function body: not entry control flow
+			}
+			if !f.matched {
+				return false // inside an unselected or unprovable branch
 			}
 		}
-		if !haveSelection || !matched {
-			// Uncertain branch: leave unknown, never assert a hard fact
-			// the entry may not reach.
-			r.addUnknown(e, selected, UnknownUnparsed, p)
-		}
+		return true
 	}
+	type guardRecord struct {
+		ident          string
+		bound, matched bool
+	}
+	var guards []guardRecord
 	for i, line := range lines {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "//") {
 			continue
 		}
-		if len(guards) > 0 {
-			if g, ok := innermostGuard(i); ok && (!haveSelection || g.lit != selected) {
-				continue // inside an unmatched branch: not selected here
-			}
+		// Close regions ended by this line. A selector guard line of an
+		// `} else if` chain carries the closing braces of the previous
+		// branch, so its chain level is the line's depth minus the leading
+		// close braces; every region at or outside that level ends here.
+		// Any other line ends the regions whose depth returns to (or
+		// below) the region's pre-depth after the line.
+		chainPre := -1
+		if _, _, ok := jsGuardIdent(lines[i]); ok {
+			chainPre = depth[i] - strings.Count(line[:len(line)-len(strings.TrimLeft(line, "} "))], "}")
 		}
-		// A direct runtime platform comparison on a selected line is a
-		// hard platform constraint with the script as origin only when a
-		// mismatch provably terminates: the same line or the statement's
-		// next line throws or exits. A non-terminating comparison
-		// (console.warn, logging) never becomes a hard condition — it
+		for len(stack) > 0 {
+			top := stack[len(stack)-1]
+			if chainPre >= 0 {
+				if top.pre >= chainPre {
+					stack = stack[:len(stack)-1]
+					continue
+				}
+				break
+			}
+			if top.pre >= after[i] {
+				stack = stack[:len(stack)-1]
+				continue
+			}
+			break
+		}
+		// A selector guard line opens a region (and closes the previous
+		// member of its chain above).
+		if ident, lit, ok := jsGuardIdent(lines[i]); ok {
+			if chainPre < 0 {
+				chainPre = depth[i]
+			}
+			n, bound := bind[ident]
+			matched := false
+			if bound && n-2 >= 0 && n-2 < len(args) {
+				matched = args[n-2] == lit
+			}
+			guards = append(guards, guardRecord{ident, bound, matched})
+			stack = append(stack, region{pre: chainPre, lit: lit, matched: matched})
+			continue
+		}
+		// A function declaration opens an unprovable region: whether the
+		// entry ever reaches its body is not a static fact.
+		if jsOpensFunction(line) {
+			stack = append(stack, region{pre: depth[i], fn: true})
+			continue
+		}
+		if !onPath(i) {
+			continue
+		}
+		// A direct runtime platform comparison on a selected, provably
+		// reachable line is a hard platform constraint with the script as
+		// origin only when a mismatch provably terminates: the guard's own
+		// consequence statement (same-line remainder, or for a braceless
+		// guard the next significant line) throws or exits. An `&&` chain
+		// of comparisons does not prove each dimension individually hard —
+		// only an `||` (or single) guard does. A non-terminating comparison
 		// stays an explicit unknown for Team review.
-		if pfs := jsPlatformChecks(line); len(pfs) > 0 {
-			if jsTerminates(line, nextSignificantLine(lines, i)) {
+		if pfs, conj := jsPlatformGuard(line); len(pfs) > 0 {
+			if conj != "&&" && jsGuardTerminates(lines, i) {
 				for _, pf := range pfs {
 					r.addFact(e, p, Fact{Kind: FactHard, Tool: "platform", Constraint: pf})
 				}
@@ -662,44 +712,102 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 			r.pythonEntry(e, programName(fields[0]), path.Dir(p))
 		}
 	}
-}
-
-// jsTerminates reports whether a mismatch of the platform comparison on
-// line provably terminates: the line itself or the statement's next
-// significant line throws or calls process.exit.
-func jsTerminates(line, next string) bool {
-	for _, s := range []string{line, next} {
-		t := strings.TrimSpace(s)
-		if strings.Contains(t, "throw ") || strings.Contains(t, "process.exit(") {
-			return true
+	// Branch selection: if the script has selector guards but none is
+	// argv-bound and matched by this entry, the branch dimension is
+	// explicitly unknown — never a hard fact the entry may not reach.
+	if len(guards) > 0 {
+		matched := false
+		for _, g := range guards {
+			if g.bound && g.matched {
+				matched = true
+			}
+		}
+		if !matched {
+			tool := ""
+			for _, g := range guards {
+				if !g.bound {
+					tool = g.ident // an unprovably bound selector variable
+					break
+				}
+			}
+			if tool == "" && len(args) > 0 {
+				tool = args[0]
+			}
+			r.addUnknown(e, tool, UnknownUnparsed, p)
 		}
 	}
-	return false
 }
 
-// nextSignificantLine returns the next non-empty, non-comment line after
-// index i — the continuation line of an if statement whose guard ends the
-// line — or "".
-func nextSignificantLine(lines []string, i int) string {
-	for j := i + 1; j < len(lines); j++ {
-		t := strings.TrimSpace(lines[j])
-		if t == "" || strings.HasPrefix(t, "//") {
+// jsArgvBinding reports whether a top-level line has the exact shape
+// `const|let|var IDENT = process.argv[N]` (optionally `;`-terminated) and
+// returns the identifier and N. Anything else (destructuring, computed
+// indices, expressions) is not a provable argv binding.
+func jsArgvBinding(line string) (string, int, bool) {
+	s := strings.TrimSpace(line)
+	for _, kw := range []string{"const ", "let ", "var "} {
+		if !strings.HasPrefix(s, kw) {
 			continue
 		}
-		return t
+		rest := strings.TrimSpace(s[len(kw):])
+		id, rhs, ok := strings.Cut(rest, "=")
+		if !ok || strings.Contains(id, ",") {
+			continue
+		}
+		id = strings.TrimSpace(id)
+		rhs = strings.TrimSuffix(strings.TrimSpace(rhs), ";")
+		if !isIdentifier(id) {
+			continue
+		}
+		if strings.HasPrefix(rhs, "process.argv[") && strings.HasSuffix(rhs, "]") {
+			n := rhs[len("process.argv[") : len(rhs)-1]
+			if v, err := strconv.Atoi(n); err == nil && strings.TrimSpace(n) == strconv.Itoa(v) {
+				return id, v, true
+			}
+		}
 	}
-	return ""
+	return "", 0, false
 }
 
-// jsGuardLiteral reports whether a line opens a branch with the simple
+// jsOpensFunction reports whether a line starts a function declaration or
+// expression whose body is a brace block: `function name(...) {`,
+// `async function ... {`, `name = function (...) {` or an arrow
+// `(...) => {` / `x => {`. Reachability of such a body is not proven.
+func jsOpensFunction(line string) bool {
+	t := strings.TrimPrefix(line, "export ")
+	t = strings.TrimPrefix(t, "default ")
+	if strings.HasPrefix(t, "function ") || strings.HasPrefix(t, "async function ") {
+		return true
+	}
+	if strings.Contains(t, "= function") {
+		return true
+	}
+	return strings.Contains(t, "=> {")
+}
+
+// jsGuardIdent reports whether a line opens a branch with the simple
 // guard `identifier === "literal"` (either operand order) and returns the
-// literal. Quotes, operators or extra comparisons beyond this exact shape
-// yield no match — the branch then stays unknown.
-func jsGuardLiteral(line string) (string, bool) {
+// identifier and literal. Quotes, operators or extra comparisons beyond
+// this exact shape yield no match — the branch then stays unknown.
+func jsGuardIdent(line string) (string, string, bool) {
 	s := strings.TrimSpace(line)
-	s = strings.TrimPrefix(s, "} ")
-	s = strings.TrimPrefix(s, "else ")
-	s = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), "if "))
+	// Strip the `}` / `else` / `if` chain prefixes one trimmed token at a
+	// time, so any `} else if (...)` leading shape reduces to the bare
+	// condition.
+	for {
+		t := strings.TrimSpace(s)
+		switch {
+		case strings.HasPrefix(t, "}"):
+			s = strings.TrimSpace(strings.TrimPrefix(t, "}"))
+		case strings.HasPrefix(t, "else "):
+			s = strings.TrimSpace(strings.TrimPrefix(t, "else"))
+		case strings.HasPrefix(t, "if "), strings.HasPrefix(t, "if("):
+			s = strings.TrimSpace(strings.TrimPrefix(t, "if"))
+		default:
+			s = t
+			goto stripped
+		}
+	}
+stripped:
 	s = strings.TrimPrefix(s, "(")
 	if i := strings.Index(s, ")"); i >= 0 && !strings.Contains(strings.TrimPrefix(s, "("), "(") {
 		s = s[:i]
@@ -717,13 +825,126 @@ func jsGuardLiteral(line string) (string, bool) {
 		rhs := rest
 		lhs, rhs = strings.TrimSpace(lhs), strings.TrimSpace(rhs)
 		if isIdentifier(lhs) && isQuotedLiteral(rhs) {
-			return unquote(rhs), true
+			return lhs, unquote(rhs), true
 		}
 		if isIdentifier(rhs) && isQuotedLiteral(lhs) {
-			return unquote(lhs), true
+			return rhs, unquote(lhs), true
 		}
 	}
-	return "", false
+	return "", "", false
+}
+
+// nextSignificantLine returns the next non-empty, non-comment line after
+// index i — the continuation line of an if statement whose guard ends the
+// line — or "".
+func nextSignificantLine(lines []string, i int) string {
+	for j := i + 1; j < len(lines); j++ {
+		t := strings.TrimSpace(lines[j])
+		if t == "" || strings.HasPrefix(t, "//") {
+			continue
+		}
+		return t
+	}
+	return ""
+}
+
+// jsTerminates and jsPlatformChecks were replaced by jsGuardTerminates and
+// jsPlatformGuard (provable ownership of the terminating statement and
+// conjunction semantics).
+
+// jsGuardTerminates reports whether the platform guard opening on line i
+// provably terminates on mismatch: the guard's own consequence statement —
+// the same-line remainder after the condition's closing parenthesis (for a
+// block, the block's first significant statement; for a braceless guard
+// with no same-line consequence, the next significant line) — is exactly a
+// `throw ...` or `process.exit(...)` statement. Unrelated statements later
+// in the enclosing block never count.
+func jsGuardTerminates(lines []string, i int) bool {
+	line := lines[i]
+	open := strings.Index(line, "(")
+	if open < 0 {
+		return false
+	}
+	// Find the closing parenthesis that matches the guard's condition.
+	closeIdx := -1
+	for j, n := open+1, 1; j < len(line); j++ {
+		switch line[j] {
+		case '(':
+			n++
+		case ')':
+			n--
+			if n == 0 {
+				closeIdx = j
+			}
+		}
+		if closeIdx >= 0 {
+			break
+		}
+	}
+	if closeIdx < 0 {
+		return false
+	}
+	rest := strings.TrimSpace(line[closeIdx+1:])
+	rest = strings.TrimPrefix(rest, "{") // block form: first statement decides
+	if rest != "" {
+		return jsIsTerminating(rest)
+	}
+	return jsIsTerminating(nextSignificantLine(lines, i))
+}
+
+// jsIsTerminating reports whether s is exactly a terminating statement: a
+// `throw ...` or `process.exit(...)` expression. A statement starting with
+// anything else (console.warn, awaits, assignments) is not provable.
+func jsIsTerminating(s string) bool {
+	t := strings.TrimSpace(s)
+	return strings.HasPrefix(t, "throw ") || strings.HasPrefix(t, "throw(") ||
+		strings.HasPrefix(t, "process.exit(")
+}
+
+// jsPlatformGuard extracts the platform comparisons from an `if`
+// condition line and reports how they are joined: "" for a single
+// comparison, "||" when every join is a disjunction (each comparison alone
+// triggers the consequence — each dimension is provably hard on
+// termination), or "&&" when a conjunction appears (the consequence fires
+// only when all comparisons fail — no single dimension is provably hard).
+func jsPlatformGuard(line string) ([]string, string) {
+	open := strings.Index(line, "(")
+	if open < 0 {
+		return nil, ""
+	}
+	closeIdx := -1
+	for j, n := open+1, 1; j < len(line); j++ {
+		switch line[j] {
+		case '(':
+			n++
+		case ')':
+			n--
+			if n == 0 {
+				closeIdx = j
+			}
+		}
+		if closeIdx >= 0 {
+			break
+		}
+	}
+	if closeIdx < 0 {
+		return nil, ""
+	}
+	cond := line[open+1 : closeIdx]
+	conj := ""
+	if strings.Contains(cond, "&&") {
+		conj = "&&"
+	} else if strings.Contains(cond, "||") {
+		conj = "||"
+	}
+	if conj == "&&" {
+		// A conjunction proves nothing about any single dimension.
+		if jsPlatformChecks(cond) != nil {
+			return []string{}, "&&"
+		}
+		return nil, ""
+	}
+	return jsPlatformChecks(cond), conj
 }
 
 func isIdentifier(s string) bool {
@@ -749,7 +970,7 @@ func unquote(s string) string { return strings.Trim(s, "\"") }
 
 // simpleLiteral reports whether s is a plain subcommand token usable for
 // guard matching.
-func simpleLiteral(s string) bool { return simplePath(s) }
+func simpleLiteral(s string) bool { return simplePath(s) } // retained for shell argv tokens
 
 // jsPlatformChecks extracts hard platform constraints from a line that
 // directly compares process.platform or process.arch with !== or !=.
