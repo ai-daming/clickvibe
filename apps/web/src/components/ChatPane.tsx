@@ -12,6 +12,7 @@ import { canResumeItem, currentQuestionText, issueNotice, itemWaitId, scopedChat
 import { createBodyDecisionStore, type BodyDecisionStore } from './bodyDecisionStore'
 import { useBodyDecision } from './useBodyDecision'
 import { draftKey, pendingDraft, pendingTalk, useIntakeOperation } from './intakeOperation'
+import { ActiveScopeCard, StartGroupCard } from './ScopeCards957'
 import type { OpsLocateTarget } from './ops/contracts'
 
 export { devDividerApplies, devDividerIndex } from './ChatTimeline'
@@ -476,7 +477,26 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
             })}
           />
         )}
-        {conv.dev_round && !draft && (
+        {conv.start_groups && conv.start_groups.length > 0 && (
+          <div className="space-y-2" data-testid="start-groups">
+            {conv.start_groups.map((group) => (
+              <StartGroupCard
+                key={group.id}
+                group={group}
+                resumable={!!conv.active_scope && !conv.active_scope.paused && conv.active_scope.round === group.round}
+                onResume={() => void intake.decide({ kind: 'start', round: group.round })}
+              />
+            ))}
+          </div>
+        )}
+        {conv.active_scope && !draft && (
+          <ActiveScopeCard
+            active={conv.active_scope}
+            disabled={!modelEnabled || intake.running || !!intake.pending}
+            onStart={() => void intake.decide({ kind: 'start', round: conv.active_scope!.round })}
+          />
+        )}
+        {!conv.active_scope && conv.dev_round && !draft && (
           <div className="flex flex-wrap items-center gap-2 rounded-xl bg-accentSoft px-3 py-2 text-sm">
             <span>需求看起来已经清楚了。</span>
             <button type="button" data-testid="start-development" disabled={!modelEnabled || intake.running || !!intake.pending} onClick={() => void intake.decide({ kind: 'start', round: conv.dev_round! })} className="rounded-lg bg-accent px-3 py-1 text-sm text-white disabled:opacity-50">

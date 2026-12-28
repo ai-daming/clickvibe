@@ -352,6 +352,67 @@ export interface RoundEvent {
   at?: string
 }
 
+// Issue #957: one complete issue contract inside the conversation's active
+// multi-item ProposalScope. Mirrors dialog.Proposal's JSON; local_id is the
+// scope-local identity and depends_on references other items of the same
+// scope, never guessed issue numbers.
+export interface ProposalItemView {
+  local_id: string
+  request_id?: string
+  title: string
+  body: string
+  depends_on?: string[]
+  duplicates?: Duplicate[]
+  decision?: string
+  reuse?: string
+}
+
+// Issue #957: the complete exact scope agreed for the current start round.
+export interface ProposalScopeView {
+  version?: number
+  issue_digest?: string
+  items: ProposalItemView[]
+}
+
+// Issue #957: the Connector-owned durable scope bound to the current
+// start-round token. Absent means the conversation has no active multi-item
+// scope and keeps the legacy single-item behaviour. Paused records an
+// explicit user deferral: the scope stays visible but its start entry is
+// invalidated until the user resumes.
+export interface ActiveScopeView {
+  round: string
+  scope: ProposalScopeView
+  paused?: boolean
+}
+
+// One item's durable outcome inside a start group (#957). Mirrors
+// protocol.DeskItemState; `unknown` is a write whose result could not be
+// determined and is never rendered as success.
+export type DeskItemStateView = 'pending' | 'created' | 'reused' | 'released' | 'partially-released' | 'blocked' | 'unknown'
+
+export interface ScopeItemOutcomeView {
+  local_id: string
+  key?: string
+  state: DeskItemStateView
+  issue_id?: string
+  reused?: boolean
+  depends_on?: string[]
+  withdrawn?: boolean
+}
+
+// One durable receipt of a single start of the active scope (#957). Each
+// start appends its own group; a later start never replaces an earlier
+// group's recorded facts.
+export interface StartGroupView {
+  id: string
+  round: string
+  revision?: string
+  items: ScopeItemOutcomeView[]
+  phase: 'running' | 'done' | 'failed'
+  reason?: string
+  updated_at: string
+}
+
 export interface RoundState {
   state: 'running' | 'done' | 'failed'
   seq?: number
@@ -392,6 +453,11 @@ export interface ConvView {
   drafts: DraftRecord[]
   confirms: Record<string, ConfirmRecord>
   dev_round?: string
+  // Issue #957: the active multi-item scope and its appended per-start
+  // receipts. Absent in older servers reads as none — the client never
+  // infers a group or a scope, and renders only these server facts.
+  active_scope?: ActiveScopeView
+  start_groups?: StartGroupView[]
   round?: RoundState
   updated_at: string
   // Present on /api/issues/discussion responses: the desk's current item

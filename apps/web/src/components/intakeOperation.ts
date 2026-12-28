@@ -85,7 +85,9 @@ export function draftKey(draft: DraftView) {
 }
 
 function stillCurrent(operation: Decision, conv: ConvView) {
-  if (operation.kind === 'start') return operation.round === conv.dev_round
+  // #957: a multi-item scope start binds to the active scope's round token;
+  // the legacy single-item start keeps the dev_round comparison.
+  if (operation.kind === 'start') return operation.round === conv.dev_round || operation.round === conv.active_scope?.round
   const current = pendingDraft(conv)
   return !!current && operation.draftKey === draftKey(current.view)
 }
