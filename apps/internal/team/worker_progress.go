@@ -21,6 +21,10 @@ import (
 //
 // Locking and ordering:
 //   - member.sync and the canonical progressWorkers list are guarded by t.mu.
+//   - workerProgressMu serializes Worker progress ancestry validation and
+//     progressWorkers/progressWithdrawn mutations (observation apply, cv_done
+//     handback, withdrawal, adoption sync); it is acquired before t.mu and
+//     never while holding t.mu.
 //   - Git inspection/import and uploads never run under t.mu.
 //   - Every snapshot is built under t.mu and handed to devProgress while
 //     t.progressMu is held; devProgress serializes uploads and coalesces to
@@ -60,9 +64,11 @@ func (t *team) queueV2Progress(ctx context.Context) {
 // requestV2ProgressLocked builds and queues the latest complete snapshot.
 // The caller holds t.progressMu and t.mu is not held.
 func (t *team) requestV2ProgressLocked(ctx context.Context) {
+	t.workerProgressMu.Lock()
 	t.mu.Lock()
 	if !t.progressV2EnabledLocked() || t.progressSaver == nil || t.job.Queue != nil {
 		t.mu.Unlock()
+		t.workerProgressMu.Unlock()
 		return
 	}
 	t.syncAdoptedProgressWorkersLocked()
@@ -72,6 +78,7 @@ func (t *team) requestV2ProgressLocked(ctx context.Context) {
 		guards = t.workerProgressGuardsLocked(meta.Workers)
 	}
 	t.mu.Unlock()
+	t.workerProgressMu.Unlock()
 	if !ok || protocol.ProgressCommitMetaValid(meta) != nil {
 		return
 	}
