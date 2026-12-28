@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -231,6 +232,13 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any, su
 	req.Header.Set("X-ClickVibe-Claim", c.key)
 	if supportsParallelProgress && (op == p.ClaimAny || op == p.ClaimWork) {
 		req.Header.Set(p.ProgressCapabilityHeader, p.ProgressFormatV2)
+	}
+	// #1022: every claim poll declares the Runner process's actual runtime
+	// platform so the Server can skip machines that cannot run the work.
+	// Older Servers ignore the unknown header; the standalone platform-verify
+	// protocol keeps its own host_os/host_arch body declaration.
+	if claim {
+		req.Header.Set(p.ClaimPlatformHeader, p.RunnerPlatform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}.String())
 	}
 	if c.runnerID != "" && (claim || opName(op) == "tick" || op == "diagnostic") {
 		req.Header.Set("X-ClickVibe-Runner-ID", c.runnerID)
