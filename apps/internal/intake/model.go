@@ -852,21 +852,14 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 						}
 						call.mu.Unlock()
 					}
-					changed, merr := m.session.NoteModel(effectiveModel)
-					if merr != nil {
+					// The selector (configured argv) and observed model are
+					// persisted together; an observed change also carries
+					// its pending-rebuild mark in that same single write so a
+					// save failure leaves memory and disk consistent.
+					if _, merr := m.session.NoteRoundModel(model, effectiveModel); merr != nil {
 						lf := &lifecycleFailure{Phase: "record", Kind: lifecycleResumeFailed,
 							cause: boundedOneLine(redact(merr.Error(), m.secrets))}
 						retErr = &modelFailure{lf, "session lifecycle record"}
-					} else if changed {
-						// A different effective model was observed only after
-						// this round: the result stands, and the next safe
-						// round rebuilds from archived history instead of
-						// resuming the old-model session state.
-						if perr := m.session.NotePendingRebuild("会话模型发生变更，需从对话历史重建"); perr != nil {
-							lf := &lifecycleFailure{Phase: "record", Kind: lifecycleResumeFailed,
-								cause: boundedOneLine(redact(perr.Error(), m.secrets))}
-							retErr = &modelFailure{lf, "session lifecycle record"}
-						}
 					}
 				}
 			}

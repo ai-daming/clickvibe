@@ -562,7 +562,7 @@ func TestRecovery998ModelChangeAfterRestartRebuildsBeforeSpawn(t *testing.T) {
 		t.Fatalf("old session was resumed across model change: err=%v log=%q", err, string(raw))
 	}
 	meta := metaOnDisk(t, base, scopeID)
-	if meta.Model != "model-two" || meta.Generation != 1 || meta.SessionID != "" || meta.Rebuilt == "" || meta.LastSeenSeq != 0 {
+	if meta.ModelSelector != "model-two" || meta.Model != "" || meta.Generation != 1 || meta.SessionID != "" || meta.Rebuilt == "" || meta.LastSeenSeq != 0 {
 		t.Fatalf("model-change rebuild meta = %+v", meta)
 	}
 	if filepath.Base(conv2.StateDir()) == nativeSessionDirPrefix+"codex" {
@@ -578,7 +578,7 @@ func TestRecovery998ModelChangeAfterRestartRebuildsBeforeSpawn(t *testing.T) {
 	if _, err := lifecycleRunner(t, []string{codex, "exec", "--json", "-m", "model-two"}, conv2).run(context.Background(), "bootstrap new model"); err != nil {
 		t.Fatalf("post-change bootstrap round: %v", err)
 	}
-	if conv2.SessionID() != "T2" || metaOnDisk(t, base, scopeID).Model != "model-two" {
+	if conv2.SessionID() != "T2" || metaOnDisk(t, base, scopeID).Model != "model-two" || metaOnDisk(t, base, scopeID).ModelSelector != "model-two" {
 		t.Fatalf("new session under new model = id %q meta %+v", conv2.SessionID(), metaOnDisk(t, base, scopeID))
 	}
 	if err := conv2.NoteSeen(4); err != nil {
@@ -668,7 +668,208 @@ func TestRecovery998ModelPersistenceAndRebuildFailurePreserveState(t *testing.T)
 		t.Fatalf("successful model-change rebuild identity = id=%q seen=%d dir=%q", c.SessionID(), c.Seen(), c.StateDir())
 	}
 	meta := metaOnDisk(t, mgr.base, scope)
-	if meta.Model != "model-two" || meta.Generation != 1 || meta.LastSeenSeq != 0 || meta.Rebuilt == "" {
+	if meta.ModelSelector != "model-two" || meta.Model != "" || meta.Generation != 1 || meta.LastSeenSeq != 0 || meta.Rebuilt == "" {
 		t.Fatalf("successful model-change rebuild meta = %+v", meta)
+	}
+}
+
+func codexObservedModelScript(t *testing.T) string {
+	t.Helper()
+	old := `echo '{"type":"session_meta","payload":{"id":"'$FAKE_THREAD'"}}' > "$CODEX_HOME/sessions/rollout-1-$FAKE_THREAD.jsonl"`
+	next := `echo '{"type":"session_meta","payload":{"id":"'$FAKE_THREAD'","model":"'$FAKE_MODEL_OBSERVED'"}}' > "$CODEX_HOME/sessions/rollout-1-$FAKE_THREAD.jsonl"`
+	if !strings.Contains(codexFakeBody, old) {
+		t.Fatal("fake codex fixture changed: observed-model replacement missing")
+	}
+	return lifecycleScript(t, "codex", strings.Replace(codexFakeBody, old, next, 1))
+}
+
+// A stable configured selector alias (e.g. provider-qualified name) while
+// call evidence reports a distinct observed model name must keep resuming
+// across rounds and restarts without rebuilding every second round; a real
+// selector change or observed-model change still rebuilds.
+func TestRecovery998StableSelectorDistinctObservedModelResumesAcrossRestart(t *testing.T) {
+	codexRecoverySource(t)
+	log := filepath.Join(t.TempDir(), "fake.log")
+	t.Setenv("FAKE_LOG", log)
+	t.Setenv("FAKE_THREAD", "T1")
+	t.Setenv("FAKE_MODEL_OBSERVED", "glm-5.2")
+	codex := codexObservedModelScript(t)
+	base := filepath.Join(t.TempDir(), "sessions")
+	const scopeID = "conv-998-alias"
+	const selector = "zai/glm-5.2-highspeed"
+
+	runCaptured := func(t *testing.T, conv *nativeConversation, selector string) error {
+		t.Helper()
+		m := &modelRunner{
+			argv:    []string{codex, "exec", "--json", "-m", selector},
+			timeout: 15 * time.Second,
+			session: conv,
+			capture: newRoundCapture(Config{DataDir: t.TempDir()}, "", dialogRequestForCapture("scope-"+scopeID+"-"+selector), nil),
+		}
+		_, err := m.run(context.Background(), "round")
+		return err
+	}
+
+	mgr := newNativeSessionManager(base)
+	conv, err := mgr.Conversation(scopeID, "codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runCaptured(t, conv, selector); err != nil {
+		t.Fatalf("round 1: %v", err)
+	}
+	meta := metaOnDisk(t, base, scopeID)
+	if meta.Model != "glm-5.2" || meta.ModelSelector != selector || meta.SessionID != "T1" || meta.Generation != 0 {
+		t.Fatalf("first round must persist observed model and selector separately: %+v", meta)
+	}
+	if err := conv.NoteSeen(2); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted := newNativeSessionManager(base)
+	conv2, err := restarted.Conversation(scopeID, "codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runCaptured(t, conv2, selector); err != nil {
+		t.Fatalf("round 2 same selector after restart: %v", err)
+	}
+	if n := recoveryArgvCount(t, log); n != 2 {
+		t.Fatalf("round 2 must run once, ARGV entries=%d", n)
+	}
+	if argv2 := logValue(t, log, "ARGV", 2); !strings.Contains(argv2, "resume T1") {
+		t.Fatalf("stable selector after restart must resume T1, argv=%q", argv2)
+	}
+	meta = metaOnDisk(t, base, scopeID)
+	if meta.Generation != 0 || meta.Model != "glm-5.2" || meta.ModelSelector != selector || meta.PendingRebuild != "" || meta.SessionID != "T1" {
+		t.Fatalf("stable alias must not rebuild or mark pending: %+v", meta)
+	}
+
+	// A real selector change still rebuilds before using the old session.
+	restarted2 := newNativeSessionManager(base)
+	conv3, err := restarted2.Conversation(scopeID, "codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rerr := lifecycleRunner(t, []string{codex, "exec", "--json", "-m", "zai/glm-5.2-latest"}, conv3).run(context.Background(), "selector change")
+	var lf *lifecycleFailure
+	if rerr == nil || !errors.As(rerr, &lf) || lf.Kind != lifecycleModelChanged {
+		t.Fatalf("real selector change must rebuild before spawn, got %v", rerr)
+	}
+	if n := recoveryArgvCount(t, log); n != 2 {
+		t.Fatalf("selector change must not spawn on old session, ARGV entries=%d", n)
+	}
+	meta = metaOnDisk(t, base, scopeID)
+	if meta.Generation != 1 || meta.ModelSelector != "zai/glm-5.2-latest" || meta.Model != "" || meta.SessionID != "" {
+		t.Fatalf("selector change rebuild meta = %+v", meta)
+	}
+
+	// The next round bootstraps under the new selector and records its own
+	// distinct observed name; a further restart resumes it.
+	t.Setenv("FAKE_THREAD", "T2")
+	t.Setenv("FAKE_MODEL_OBSERVED", "glm-5.2-latest-observed")
+	if err := runCaptured(t, conv3, "zai/glm-5.2-latest"); err != nil {
+		t.Fatalf("bootstrap after selector change: %v", err)
+	}
+	meta = metaOnDisk(t, base, scopeID)
+	if meta.Model != "glm-5.2-latest-observed" || meta.ModelSelector != "zai/glm-5.2-latest" || meta.SessionID != "T2" || meta.Generation != 1 || meta.PendingRebuild != "" {
+		t.Fatalf("bootstrap after selector change meta = %+v", meta)
+	}
+	if err := conv3.NoteSeen(3); err != nil {
+		t.Fatal(err)
+	}
+	restarted3 := newNativeSessionManager(base)
+	conv4, err := restarted3.Conversation(scopeID, "codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runCaptured(t, conv4, "zai/glm-5.2-latest"); err != nil {
+		t.Fatalf("round after selector bootstrap restart: %v", err)
+	}
+	if argv := logValue(t, log, "ARGV", recoveryArgvCount(t, log)); !strings.Contains(argv, "resume T2") {
+		t.Fatalf("new selector round must resume T2, argv=%q", argv)
+	}
+}
+
+// An observed-model change (same selector) is recorded together with its
+// pending rebuild in one metadata publish: a save failure rolls both memory
+// and disk back to the previous observed model with no pending mark, and a
+// later successful publish advances both consistently so the next round
+// rebuilds from archived history.
+func TestRecovery998ObservedModelChangeSingleWriteAndSaveFailure(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("permission-based failure fixture requires non-root POSIX modes")
+	}
+	codexRecoverySource(t)
+	m, mgr := newTestManager(t)
+	m.argv = []string{"codex", "exec", "--json"}
+	q := nativeTestRequest(true)
+	scope := sessionScopeKey(q)
+	c, err := mgr.Conversation(scope, "codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	changed, err := c.NoteRoundModel("sonnet", "claude-sonnet-4-20260101")
+	if err != nil || changed {
+		t.Fatalf("first observed model must persist without change mark: changed=%v err=%v", changed, err)
+	}
+	meta := metaOnDisk(t, mgr.base, scope)
+	if meta.ModelSelector != "sonnet" || meta.Model != "claude-sonnet-4-20260101" || meta.PendingRebuild != "" {
+		t.Fatalf("initial selector/observed meta = %+v", meta)
+	}
+	prior := meta
+
+	convDir := filepath.Dir(c.StateDir())
+	if err := os.Chmod(convDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(convDir, 0o700) })
+	changed, err = c.NoteRoundModel("sonnet", "claude-sonnet-4-20260202")
+	if err == nil {
+		t.Fatal("observed-model save failure must surface")
+	}
+	recoveryAssertBounded(t, err)
+	if !changed {
+		t.Fatal("observed-model change must report changed")
+	}
+	c.mu.Lock()
+	cachedModel, cachedSelector, cachedPending := c.model, c.modelSelector, c.pendingRebuild
+	c.mu.Unlock()
+	if cachedModel != prior.Model || cachedSelector != prior.ModelSelector || cachedPending != "" {
+		t.Fatalf("failed observed-model save must roll back memory: model=%q selector=%q pending=%q", cachedModel, cachedSelector, cachedPending)
+	}
+	if got := metaOnDisk(t, mgr.base, scope); got != prior {
+		t.Fatalf("failed observed-model save must keep the previous durable model without pending: got %+v want %+v", got, prior)
+	}
+
+	if err := os.Chmod(convDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	changed, err = c.NoteRoundModel("sonnet", "claude-sonnet-4-20260202")
+	if err != nil || !changed {
+		t.Fatalf("retry observed-model save: changed=%v err=%v", changed, err)
+	}
+	meta = metaOnDisk(t, mgr.base, scope)
+	if meta.ModelSelector != "sonnet" || meta.Model != "claude-sonnet-4-20260202" || meta.PendingRebuild == "" {
+		t.Fatalf("observed-model change must publish model and pending together: %+v", meta)
+	}
+	if err := c.recordOutput(`{"type":"thread.started","thread_id":"T1"}`); err != nil {
+		t.Fatal(err)
+	}
+	mkStateFile(t, c, "T1")
+	if err := c.NoteSeen(5); err != nil {
+		t.Fatal(err)
+	}
+	_, plan, release, err := m.beginDiscussionSession(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if plan.Transport != dialog.HistoryTransportPrompt {
+		t.Fatalf("observed-model pending rebuild must bootstrap: %+v", plan)
+	}
+	meta = metaOnDisk(t, mgr.base, scope)
+	if meta.Generation != 1 || meta.PendingRebuild != "" || meta.Model != "claude-sonnet-4-20260202" || meta.ModelSelector != "sonnet" || meta.LastSeenSeq != 0 {
+		t.Fatalf("observed-model rebuild meta = %+v", meta)
 	}
 }

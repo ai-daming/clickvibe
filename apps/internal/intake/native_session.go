@@ -203,6 +203,7 @@ func (m *nativeSessionManager) Conversation(scope, cli string) (*nativeConversat
 			c.sessionID = meta.SessionID
 			c.rebuilt = meta.Rebuilt
 			c.model = meta.Model
+			c.modelSelector = meta.ModelSelector
 			c.gen = meta.Generation
 			// A restart restores the exact generation the last rebuild
 			// allocated; re-derive its directory and make it usable.
@@ -270,10 +271,17 @@ func ensureStateDir(cli, stateDir, root string) error {
 
 // sessionMeta is the durable identity record of one conversation.
 type sessionMeta struct {
-	CLI       string `json:"cli"`
-	Model     string `json:"model,omitempty"`
-	SessionID string `json:"session_id,omitempty"`
-	Rebuilt   string `json:"rebuilt,omitempty"`
+	CLI   string `json:"cli"`
+	Model string `json:"model,omitempty"`
+	// ModelSelector is the configured CLI model selector (e.g. an alias
+	// such as "sonnet" or a provider-qualified name) used for pre-spawn
+	// change decisions; Model is the independently observed effective model
+	// reported by call evidence. Keeping them separate prevents a stable
+	// alias whose observed name differs from rebuilding every second round,
+	// while a real selector or observed-model change still triggers rebuild.
+	ModelSelector string `json:"model_selector,omitempty"`
+	SessionID     string `json:"session_id,omitempty"`
+	Rebuilt       string `json:"rebuilt,omitempty"`
 	// Generation counts rebuilds and CLI switches; the active state
 	// directory and (for Pi) the prefilled session id derive from it, so a
 	// restart restores the exact fresh generation a rebuild allocated
@@ -318,6 +326,7 @@ type nativeConversation struct {
 	mu             sync.Mutex
 	lockMu         sync.Mutex
 	model          string
+	modelSelector  string
 	rebuilt        string
 	gen            int
 	established    bool
@@ -353,7 +362,7 @@ func (c *nativeConversation) metaPath() string {
 }
 
 func (c *nativeConversation) saveMetaLocked() error {
-	return writeSessionMeta(c.metaPath(), sessionMeta{CLI: c.cli, Model: c.model, SessionID: c.sessionID, Rebuilt: c.rebuilt, Generation: c.gen, LastSeenSeq: c.seen, PendingRebuild: c.pendingRebuild, Established: c.established})
+	return writeSessionMeta(c.metaPath(), sessionMeta{CLI: c.cli, Model: c.model, ModelSelector: c.modelSelector, SessionID: c.sessionID, Rebuilt: c.rebuilt, Generation: c.gen, LastSeenSeq: c.seen, PendingRebuild: c.pendingRebuild, Established: c.established})
 }
 
 // writeSessionMeta atomically publishes one meta file. Shared by
@@ -378,26 +387,33 @@ func writeSessionMeta(path string, meta sessionMeta) error {
 // rebuilt session never reuses or reopens the prior state (which stays on
 // disk untouched as archived evidence).
 func (c *nativeConversation) rebuild(reason string) error {
-	return c.rebuildCLIModel(c.cli, c.model, reason)
+	return c.rebuildState(c.cli, c.modelSelector, c.model, reason)
 }
 
 // rebuildCLI is rebuild with an explicit target CLI (a CLI switch rebuilds
-// into the new CLI's generation).
+// into the new CLI's generation). The configured selector is preserved; an
+// observed model from the previous CLI is cleared because the new CLI has
+// not observed its effective model yet.
 func (c *nativeConversation) rebuildCLI(cli, reason string) error {
-	return c.rebuildCLIModel(cli, c.model, reason)
+	observed := c.model
+	if cli != c.cli {
+		observed = ""
+	}
+	return c.rebuildState(cli, c.modelSelector, observed, reason)
 }
 
-// rebuildCLIModel publishes one fresh generation. Every I/O step — full
+// rebuildState publishes one fresh generation. Every I/O step — full
 // provisioning of the fresh generation's private config/state directory and
 // the single metadata publish — happens BEFORE the cached record is mutated,
 // so a provisioning or publication failure leaves memory and the durable
-// meta file consistent on the old identity, cursor and model. On success the
-// new identity, reason, generation and model are published together with a
-// zero last-seen cursor; the in-memory cursor is reset in the same step so a
-// subsequent restart observes the same position as the live process. The
-// cursor only advances again after the new generation's full-history
-// bootstrap succeeds (NoteSeen by the round caller).
-func (c *nativeConversation) rebuildCLIModel(cli, model, reason string) error {
+// meta file consistent on the old identity, cursor and model identity. On
+// success the new identity, reason, generation, configured selector and
+// observed model are published together with a zero last-seen cursor; the
+// in-memory cursor is reset in the same step so a subsequent restart
+// observes the same position as the live process. The cursor only advances
+// again after the new generation's full-history bootstrap succeeds (NoteSeen
+// by the round caller).
+func (c *nativeConversation) rebuildState(cli, selector, observed, reason string) error {
 	if len(reason) > 200 {
 		reason = reason[:200]
 	}
@@ -413,12 +429,13 @@ func (c *nativeConversation) rebuildCLIModel(cli, model, reason string) error {
 	// The fresh identity and zero position are durable immediately: a crash
 	// after the rebuild must not bring back the pre-rebuild session id or
 	// cursor from the meta file.
-	meta := sessionMeta{CLI: cli, Model: model, SessionID: newID, Rebuilt: reason, Generation: newGen, LastSeenSeq: 0}
+	meta := sessionMeta{CLI: cli, Model: observed, ModelSelector: selector, SessionID: newID, Rebuilt: reason, Generation: newGen, LastSeenSeq: 0}
 	if err := writeSessionMeta(c.metaPath(), meta); err != nil {
 		return fmt.Errorf("重建会话元数据持久化失败: %w", err)
 	}
 	c.cli = cli
-	c.model = model
+	c.model = observed
+	c.modelSelector = selector
 	c.stateDir = newStateDir
 	c.sessionID = newID
 	c.rebuilt = reason
@@ -479,6 +496,46 @@ func (c *nativeConversation) NoteModel(model string) (changed bool, err error) {
 		return prev != "" && prev != model, fmt.Errorf("会话元数据持久化失败: %w", serr)
 	}
 	return prev != "" && prev != model, nil
+}
+
+// NoteRoundModel records one successful round's configured model selector
+// and independently observed effective model in a single metadata publish.
+// It separates the stable selector (pre-spawn change decision) from the
+// observed name (which may be unqualified/versioned), so a stable alias with
+// a distinct observed name never rebuilds every second round. A changed
+// observed model for the same selector is published together with its
+// pending-rebuild mark in the same write: either memory and the durable
+// record both advance, or both roll back, so no save failure can leave an
+// observed model without its required rebuild decision (or vice versa).
+func (c *nativeConversation) NoteRoundModel(selector, observed string) (observedChanged bool, err error) {
+	if selector == "" && observed == "" {
+		return false, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prevSelector, prevModel, prevPending := c.modelSelector, c.model, c.pendingRebuild
+	nextSelector := prevSelector
+	if selector != "" {
+		nextSelector = selector
+	}
+	changed := prevModel != "" && observed != "" && prevModel != observed
+	nextPending := prevPending
+	if changed && nextPending == "" {
+		nextPending = "会话模型发生变更，需从对话历史重建"
+	}
+	if nextSelector == prevSelector && (observed == "" || observed == prevModel) && nextPending == prevPending {
+		return false, nil
+	}
+	c.modelSelector = nextSelector
+	if observed != "" {
+		c.model = observed
+	}
+	c.pendingRebuild = nextPending
+	if serr := c.saveMetaLocked(); serr != nil {
+		c.modelSelector, c.model, c.pendingRebuild = prevSelector, prevModel, prevPending
+		return changed, fmt.Errorf("会话元数据持久化失败: %w", serr)
+	}
+	return changed, nil
 }
 
 // PendingRebuild reports the recorded proven-corruption rebuild reason, if

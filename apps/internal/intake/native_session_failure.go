@@ -251,10 +251,19 @@ func (c *nativeConversation) ModelMismatch(model string) (bool, error) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.model == "" || c.model == model {
+	// Compare the configured selector against the previously configured
+	// selector; an observed model name reported by call evidence may be an
+	// unqualified/versioned form of the same alias and must not trigger a
+	// rebuild on every round. Legacy records without a selector fall back
+	// to the previously recorded model identity.
+	selector := c.modelSelector
+	if selector == "" {
+		selector = c.model
+	}
+	if selector == "" || selector == model {
 		return false, nil
 	}
-	if err := c.rebuildCLIModel(c.cli, model, "模型从 "+c.model+" 变为 "+model); err != nil {
+	if err := c.rebuildState(c.cli, model, "", "模型从 "+selector+" 变为 "+model); err != nil {
 		return false, err
 	}
 	return true, nil
