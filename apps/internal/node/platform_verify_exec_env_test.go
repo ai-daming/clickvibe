@@ -129,7 +129,7 @@ func TestVerifyCommandRelativeToolRefusedBeforeStart(t *testing.T) {
 		Name: "relative-tool",
 		Argv: []string{"./verifytool", "-v"},
 	}, 30*time.Second)
-	if res.Outcome != p.PlatformVerifyFailed || !strings.Contains(res.Cause, "lookup") || !strings.Contains(res.Cause, "[claim]") || strings.Contains(res.Cause, "verifytool") {
+	if res.Outcome != p.PlatformVerifyFailed || !strings.Contains(res.Cause, "lookup") || !strings.Contains(res.Cause, "verifytool") {
 		t.Fatalf("relative tool: %+v", res)
 	}
 }

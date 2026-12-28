@@ -169,7 +169,11 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 	}
 	exe0, err := lookupVerifyExecutable(cmd.Argv[0], work, toolPath)
 	if err != nil {
-		return failedBeforeStartVerifyCommand(cmd, "tool lookup: "+err.Error())
+		// The diagnostic names the requested tool exactly as it was asked
+		// for (a checkout-relative ./tool keeps its relative form) and
+		// goes through the same sanitization as the phase, so the lookup
+		// failure stays attributable without leaking the failing path.
+		return failedBeforeStartVerifyCommand(cmd, "tool lookup "+cmd.Argv[0]+": "+err.Error())
 	}
 	argv := append([]string{exe0}, cmd.Argv[1:]...)
 	// The only writable locations beyond the workspace itself are the
