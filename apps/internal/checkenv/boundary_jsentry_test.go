@@ -25,16 +25,6 @@ func assertNoHardPlatform(t *testing.T, s Snapshot, why string) {
 	}
 }
 
-func assertUnknownPlatform(t *testing.T, s Snapshot, why string) {
-	t.Helper()
-	for _, u := range s.Unknowns {
-		if u.Tool == "platform" && u.Cause == UnknownUnparsed {
-			return
-		}
-	}
-	t.Fatalf("%s: platform guard must stay an explicit unknown, got %+v", why, s.Unknowns)
-}
-
 // A matched branch that terminates (process.exit) makes every later line
 // unreachable on the selected path: a guard after it can never constrain
 // the entry and must not be reported hard.
@@ -64,8 +54,20 @@ if (command === "install") {
 }
 `, "other", "install")
 	assertNoHardPlatform(t, s, "shadowed binding must not match foreign argv")
-	// The mismatched branch stays a conservative unknown, never negated.
-	assertUnknownPlatform(t, s, "shadowed guard")
+	// The branch is provably not selected (top-level command binds
+	// argv[2]="other"), so its platform guard is unreachable and no
+	// platform unknown is owed — but the entry's selection dimension
+	// stays an explicit unknown (tool = the unmatched subcommand), never
+	// a silent clean bill.
+	hasUnknown := false
+	for _, u := range s.Unknowns {
+		if u.Tool == "other" {
+			hasUnknown = true
+		}
+	}
+	if !hasUnknown {
+		t.Fatalf("unmatched selection dimension must stay an explicit unknown, got %+v", s.Unknowns)
+	}
 }
 
 // A bare block does not change the evidence: a guard inside a bare block
@@ -134,5 +136,72 @@ main().catch(() => {});
 	}
 	if !found {
 		t.Fatalf("function-scoped proven guard must stay hard, got %+v / %+v", s.Facts, s.Unknowns)
+	}
+}
+
+// A multi-line `if (...)` condition (verbatim shape from the MamaMate
+// aa4ea37 runtime-control.mjs pinned-contract check) opens no classified
+// region: the consequence `throw` on its own line is guarded, never an
+// unconditional early exit of the entry. The selected branch's platform
+// guard later in the file must therefore still be reported hard, and the
+// unclassifiable condition itself stays an explicit branch unknown.
+func TestBoundaryMultilineConditionGuardedThrow(t *testing.T) {
+	// Faithful minimal excerpt of the real script: multi-line pinned
+	// contract check, entry function with destructured argv binding, the
+	// package branch's || platform guard with next-line throw, and the
+	// run-as-main idiom behind its own multi-line condition.
+	verbatim := `const contract = { schemaVersion: 1 };
+if (
+  contract.schemaVersion !== 1 ||
+  !/^\d+\.\d+\.\d+$/.test("1.0.0")
+)
+  throw Error("Invalid pinned DSH contract");
+async function main() {
+  const [command] = process.argv.slice(2);
+  if (command === "package") {
+    if (process.platform !== "linux" || process.arch !== "x64")
+      throw Error("Production DSH archive must be built on Linux x64");
+  } else
+    throw Error("Usage: runtime-control.mjs package <archive>");
+}
+if (
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+)
+  main().catch((error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+`
+	files := map[string]string{"entry.mjs": verbatim}
+	s := Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"node", "entry.mjs", "package", "a.tar.gz"}, Dir: "."},
+	})
+	for _, want := range []string{"os=linux", "cpu=x64"} {
+		found := false
+		for _, f := range s.Facts {
+			if f.Kind == FactHard && f.Tool == "platform" && f.Constraint == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("guarded throw must not terminate the trace: missing hard %s, got %+v / %+v", want, s.Facts, s.Unknowns)
+		}
+	}
+	// install: the other entry carries no platform constraint; the
+	// mismatch must not leak the package branch's guard either way.
+	s = Resolve(context.Background(), &mapReader{files: files}, []Entry{
+		{Index: 0, Argv: []string{"node", "entry.mjs", "install"}, Dir: "."},
+	})
+	assertNoHardPlatform(t, s, "install entry")
+	// The unclassifiable multi-line condition keeps an explicit unknown.
+	hasBranchUnknown := false
+	for _, u := range s.Unknowns {
+		if u.Tool == "branch" {
+			hasBranchUnknown = true
+		}
+	}
+	if !hasBranchUnknown {
+		t.Fatalf("unclassifiable multi-line condition must stay an explicit branch unknown, got %+v", s.Unknowns)
 	}
 }

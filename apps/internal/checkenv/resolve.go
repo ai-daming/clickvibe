@@ -761,6 +761,17 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 		tryOpen   bool
 		caught    bool
 	}
+	// A multi-line `if`/`else if` condition: while it is open its
+	// continuation lines are condition text, not statements, and the
+	// eventual consequence is guarded by a condition this tracer cannot
+	// classify. On the closing parenthesis the consequence opens as an
+	// unproven branch region (matched:false) with one explicit branch
+	// unknown — exactly the treatment a single-line unclassifiable
+	// condition already gets — so a guarded `throw` is never taken as an
+	// unconditional early exit of the entry.
+	var condOpen bool
+	var condPre, condBal int
+	var condQuote byte
 	// chainMatch records, per chain level, whether a member of the active
 	// if/else-if chain at that level has been provably matched. It is reset
 	// when the chain's closing depth pops its region.
@@ -796,6 +807,24 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 		// Once the selected path has provably terminated, nothing later can
 		// constrain the entry: skip all recognition and reporting.
 		if terminated {
+			continue
+		}
+		// Advance an open multi-line condition. On its closing
+		// parenthesis the rest of the line is the guarded consequence;
+		// open its unproven branch region and continue after it.
+		if condOpen {
+			var closeIdx int
+			condBal, condQuote, closeIdx = jsParenBalance(code[i], condBal, condQuote)
+			if condBal <= 0 {
+				condOpen = false
+				rest := ""
+				if closeIdx >= 0 {
+					rest = strings.TrimSpace(code[i][closeIdx+1:])
+				}
+				braceless := rest == "" || !strings.Contains(rest, "{")
+				stack = append(stack, region{pre: condPre, matched: false, braceless: braceless})
+				r.addUnknown(e, "branch", UnknownUnparsed, p)
+			}
 			continue
 		}
 		chainPre := -1
@@ -882,6 +911,14 @@ func (r *resolver) traceJS(e Entry, p string, lines []string, args []string) {
 				terminated = true
 				continue
 			}
+		}
+		// A multi-line `if`/`else if` condition opens here: its own line
+		// and the condition continuation lines are handled by the pending
+		// state above. Balanced conditions fall through to the normal
+		// guard handling below.
+		if bal, quote, opens := jsConditionOpens(code[i]); opens {
+			condOpen, condPre, condBal, condQuote = true, depth[i], bal, quote
+			continue
 		}
 		// A selector guard line opens a region (and closes the previous
 		// member of its chain above).

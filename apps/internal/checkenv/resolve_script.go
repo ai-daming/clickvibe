@@ -134,3 +134,73 @@ func jsTerminatingStatement(line string) bool {
 		strings.HasPrefix(t, "process.exit(") ||
 		strings.HasPrefix(t, "return ") || t == "return;" || t == "return"
 }
+
+// jsConditionOpens reports whether a live code line begins an `if` or
+// `} else if` condition whose parentheses do not close on the same line:
+// a multi-line condition. It returns the running parenthesis balance and
+// the open quote character (0 when none) to carry into the continuation
+// lines. Balanced (single-line) conditions and non-if statements yield
+// ok=false. A statement beginning inside such a condition is not itself
+// a statement — the condition's eventual consequence is guarded by a
+// condition this tracer cannot classify.
+func jsConditionOpens(line string) (bal int, quote byte, ok bool) {
+	s := strings.TrimSpace(line)
+	sawIf := false
+	for {
+		t := strings.TrimSpace(s)
+		switch {
+		case strings.HasPrefix(t, "}"):
+			s = strings.TrimSpace(strings.TrimPrefix(t, "}"))
+		case strings.HasPrefix(t, "else "):
+			s = strings.TrimSpace(strings.TrimPrefix(t, "else"))
+		case strings.HasPrefix(t, "if "), strings.HasPrefix(t, "if("):
+			s = strings.TrimSpace(strings.TrimPrefix(t, "if"))
+			sawIf = true
+		default:
+			if !sawIf {
+				return 0, 0, false
+			}
+			goto found
+		}
+	}
+found:
+	open := strings.IndexByte(s, '(')
+	if open < 0 {
+		return 0, 0, false
+	}
+	bal, quote, _ = jsParenBalance(s[open+1:], 1, 0)
+	return bal, quote, bal > 0
+}
+
+// jsParenBalance scans one line of code text, carrying a parenthesis
+// balance and quote state across calls. It returns the updated balance,
+// the still-open quote (0 when none), and the index within s of the
+// closing parenthesis that brought the balance to zero (-1 unless it
+// closes exactly on this line). Parens inside quoted strings (contents
+// are code operands kept by jsStripComments) do not count.
+func jsParenBalance(s string, bal int, quote byte) (int, byte, int) {
+	closeIdx := -1
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == '\\' {
+				i++
+			} else if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case '(':
+			bal++
+		case ')':
+			bal--
+			if bal == 0 {
+				closeIdx = i
+			}
+		}
+	}
+	return bal, quote, closeIdx
+}
