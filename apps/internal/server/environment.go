@@ -88,13 +88,16 @@ func claimEnvEntries(checks [][]string) []checkenv.Entry {
 }
 
 // claimEnvironment resolves the declared environment facts of the project's
-// checks against the exact baseline commit the claim already selected.
+// checks against the exact commit or tree object the caller already judged
+// as the tree the checks will run on — the selected baseline for fresh
+// work, a resumed candidate's actual head, or a queue synthesis's merged
+// tree.
 // Recognition is advisory: a snapshot or resolve failure is a bounded
 // redacted diagnostic, never a claim error, and an empty check list reads
 // nothing at all. The snapshot is returned for the caller's dispatch-time
 // platform matching (#1022); only its proved hard platform facts ever
 // block a dispatch.
-func (s *Server) claimEnvironment(ctx context.Context, pr p.Project, issue string, base string) checkenv.Snapshot {
+func (s *Server) claimEnvironment(ctx context.Context, pr p.Project, issue string, tree string) checkenv.Snapshot {
 	entries := claimEnvEntries(pr.Checks)
 	if len(entries) == 0 {
 		return checkenv.Snapshot{}
@@ -103,10 +106,10 @@ func (s *Server) claimEnvironment(ctx context.Context, pr p.Project, issue strin
 	// stays as the tighter inner bound but no longer stacks per read.
 	ctx, cancel := context.WithTimeout(ctx, claimEnvBudget)
 	defer cancel()
-	snap, err := s.fixedCommitSnapshot(ctx, pr, base)
+	snap, err := s.fixedCommitSnapshot(ctx, pr, tree)
 	if err != nil {
 		slog.Warn("claim environment recognition skipped",
-			"project", pr.Name, "issue", issue, "base", base,
+			"project", pr.Name, "issue", issue, "tree", tree,
 			"cause", p.Diagnostic(Safe(err)))
 		return checkenv.Snapshot{}
 	}
@@ -115,14 +118,14 @@ func (s *Server) claimEnvironment(ctx context.Context, pr p.Project, issue strin
 	// fail-open. The bounded redacted diagnostic is the only consumption.
 	snapshot := checkenv.Resolve(ctx, claimEnvReader{snap}, entries)
 	slog.Info("claim environment facts",
-		"project", pr.Name, "issue", issue, "base", base,
+		"project", pr.Name, "issue", issue, "tree", tree,
 		"diagnostic", p.Diagnostic(renderEnvSnapshot(snapshot)))
 	// Each conflict travels as its own bounded redacted line, independent
 	// of the facts output: a long facts line can never truncate away the
 	// file and entry a conflict needs in order to be located.
 	for _, c := range snapshot.Conflicts {
 		slog.Warn("claim environment conflict",
-			"project", pr.Name, "issue", issue, "base", base,
+			"project", pr.Name, "issue", issue, "tree", tree,
 			"diagnostic", p.Diagnostic(renderEnvConflict(c)))
 	}
 	return snapshot

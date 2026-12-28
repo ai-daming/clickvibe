@@ -1274,12 +1274,11 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	if e != nil {
 		return p.Job{}, e
 	}
-	// Claim-time environment recognition (#1020): read the declared facts
-	// of the actual check argv from this exact selected baseline — no base
-	// re-selection, no worktree reads. Advisory and fail-open: a failure
-	// only logs a bounded diagnostic and the claim continues unchanged.
-	// The snapshot feeds the dispatch-time platform match (#1022) below.
-	env := s.claimEnvironment(ctx, pr, i.ID, base)
+	// The dispatch-time platform match (#1022) below derives its facts
+	// here, at the gate itself, against the exact tree the checks will run
+	// on — the selected baseline for fresh work, the resumed candidate's
+	// actual head when one exists. Advisory and fail-open: a failure only
+	// logs a bounded diagnostic and the claim continues unchanged.
 	b := d.Branch
 	if b == "" {
 		b = branch(i.ID)
@@ -1403,13 +1402,14 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 		s.offerRecovery(ctx, &job, jp, d)
 	}
 	// The last gate before the new lease (#1022): only the proved hard
-	// platform conditions of this exact baseline match the request's
-	// declaration, after authorization, receipts and recovery all had
-	// their say. A refused dispatch counts no failure and arms no backoff
-	// — the scan moves on and the next request re-judges against whatever
-	// machines and baseline stand then.
+	// platform conditions of the exact tree the checks will run on — the
+	// actual starting head of a resumed round, the selected baseline for
+	// fresh work — match the request's declaration, after authorization,
+	// receipts and recovery all had their say. A refused dispatch counts
+	// no failure and arms no backoff — the scan moves on and the next
+	// request re-judges against whatever machines and baseline stand then.
 	plat, declared := claimPlatformOf(ctx)
-	if reason := platformDispatchBlock(env, plat, declared); reason != "" {
+	if reason := platformDispatchBlock(s.claimEnvironment(ctx, pr, i.ID, claimFactsTree(ctx, pr.Path, base, head, false)), plat, declared); reason != "" {
 		return p.Job{}, errPlatformBlocked(reason)
 	}
 	return job, nil

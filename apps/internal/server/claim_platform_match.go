@@ -84,15 +84,24 @@ func factCondition(f checkenv.Fact) string {
 
 // platformDispatchBlock matches one baseline's proved hard platform facts
 // against the request's declared platform and returns a bounded redacted
-// blocked-issue reason, or "" when the dispatch may proceed. An undeclared
-// request blocks only when a proved condition exists, and its reason says
-// so — 机器未声明, not 不匹配. At most three conditions are named so the
-// reason stays one bounded line.
+// blocked-issue reason, or "" when the dispatch may proceed. Every proved
+// condition — inclusion or exclusion — requires the corresponding platform
+// declaration: an undeclared request blocks whenever any proved condition
+// exists, and its reason says so — 机器未声明, not 不匹配. At most three
+// conditions are named so the reason stays one bounded line.
 func platformDispatchBlock(snap checkenv.Snapshot, plat p.RunnerPlatform, declared bool) string {
 	var conds []string
 	for _, f := range snap.Facts {
 		dim, excl, set, ok := platformDims(f)
 		if !ok {
+			continue
+		}
+		if !declared {
+			// No declaration can prove inclusion or exclusion satisfied.
+			conds = append(conds, factCondition(f))
+			if len(conds) == 3 {
+				break
+			}
 			continue
 		}
 		aliases := osAliases(plat.GOOS)
@@ -112,14 +121,13 @@ func platformDispatchBlock(snap checkenv.Snapshot, plat p.RunnerPlatform, declar
 		if hit == excl {
 			conds = append(conds, factCondition(f))
 			if len(conds) == 3 {
-				goto decided
+				break
 			}
 		}
 	}
 	if len(conds) == 0 {
 		return ""
 	}
-decided:
 	head := fmt.Sprintf("机器平台 %s/%s 不满足", plat.GOOS, plat.GOARCH)
 	if !declared {
 		head = "机器未声明平台，无法确认满足"
