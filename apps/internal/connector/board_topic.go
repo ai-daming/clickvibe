@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -28,12 +29,31 @@ func (h *Handler) postTopic(w http.ResponseWriter, r *http.Request, _ string) {
 		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "此部署不支持发起人类话题"})
 		return
 	}
-	var req protocol.BoardTopicRequest
+	// Keep the wire field raw so an explicit null is distinguished from an
+	// omitted ttl_hours; only omission selects the Server-side 24-hour default.
+	var wire struct {
+		Project  string          `json:"project"`
+		Text     string          `json:"text"`
+		TTLHours json.RawMessage `json:"ttl_hours"`
+	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil || dec.Decode(new(any)) != io.EOF {
+	if err := dec.Decode(&wire); err != nil || dec.Decode(new(any)) != io.EOF {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求参数无效"})
 		return
+	}
+	req := protocol.BoardTopicRequest{Project: wire.Project, Text: wire.Text}
+	if ttl := bytes.TrimSpace(wire.TTLHours); len(ttl) != 0 {
+		if bytes.Equal(ttl, []byte("null")) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求参数无效"})
+			return
+		}
+		var hours float64
+		if err := json.Unmarshal(ttl, &hours); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求参数无效"})
+			return
+		}
+		req.TTLHours = &hours
 	}
 	post, err := creator.CreateBoardTopic(r.Context(), req)
 	switch {

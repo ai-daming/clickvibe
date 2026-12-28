@@ -87,6 +87,7 @@ func TestBoardTopicConsoleContract(t *testing.T) {
 		`{"project":"demo","text":"x"} trailing`,
 		`{"project":"demo","text":"x","extra":1}`,
 		`{"project":"demo","text":"x","ttl_hours":"24"}`,
+		`{"project":"demo","text":"x","ttl_hours":null}`,
 	} {
 		if res, raw := c.do("POST", "/api/posts/topic", "application/json", body, "alice"); res.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), `"error"`) {
 			t.Fatalf("expected 400 for %s, got %d %s", body, res.StatusCode, raw)

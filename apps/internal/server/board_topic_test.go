@@ -631,6 +631,7 @@ func TestBoardTopicHTTPAuthContractAndRollback(t *testing.T) {
 		`{"project":"demo","text":"x","ttl_hours":-1}`,
 		`{"project":"demo","text":"x","ttl_hours":48.0001}`,
 		`{"project":"demo","text":"x","ttl_hours":"24"}`,
+		`{"project":"demo","text":"x","ttl_hours":null}`,
 		fmt.Sprintf(`{"project":"demo","text":%q}`, strings.Repeat("x", boardTopicMaxText+1)),
 	}
 	for _, body := range badBodies {
