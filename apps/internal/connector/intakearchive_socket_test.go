@@ -2,6 +2,7 @@ package connector
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http/httptest"
 	"strings"
@@ -93,7 +94,13 @@ func TestIntakeArchiveWebNativeDrainWithSocket(t *testing.T) {
 			writeScript(t, "pi", `set -eu
 cat >/dev/null
 mkdir -p "$PI_CODING_AGENT_DIR/sessions"
-echo '{"type":"session","id":"native-web"}' > "$PI_CODING_AGENT_DIR/sessions/s.jsonl"
+id=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--session-id" ] && [ $# -ge 2 ]; then id="$2"; fi
+  shift
+done
+[ -n "$id" ]
+printf '{"type":"session","id":"%s"}\n' "$id" > "$PI_CODING_AGENT_DIR/sessions/$id.jsonl"
 echo received`), "-p",
 		}}
 		svc := httptest.NewServer(intake.Handler(ic, cfg.Token))
@@ -129,7 +136,11 @@ echo received`), "-p",
 		t.Fatalf("missing call or native session: %+v %v", rows, err)
 	}
 	b, err := desk.IntakeAttachment(t.Context(), scope, rows[0].Call.Native[0].Digest)
-	if err != nil || string(b) != "{\"type\":\"session\",\"id\":\"native-web\"}\n" {
-		t.Fatalf("native original %q: %v", b, err)
+	if err != nil {
+		t.Fatalf("native original: %v", err)
+	}
+	var native map[string]any
+	if json.Unmarshal(b, &native) != nil || native["type"] != "session" || native["id"] == "" {
+		t.Fatalf("native original %q", b)
 	}
 }

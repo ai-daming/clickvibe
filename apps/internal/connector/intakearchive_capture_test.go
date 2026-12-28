@@ -30,13 +30,14 @@ import (
 // restart-resend scenarios.
 type archiveMockDesk struct {
 	*mockDesk
-	amu      sync.Mutex
-	records  map[string]map[string]protocol.IntakeRecord
-	blobs    map[string][]byte
-	fail     bool
-	failErr  error
-	uploads  int
-	attReads int
+	amu       sync.Mutex
+	records   map[string]map[string]protocol.IntakeRecord
+	blobs     map[string][]byte
+	fail      bool
+	failReads bool
+	failErr   error
+	uploads   int
+	attReads  int
 }
 
 func newArchiveMockDesk() *archiveMockDesk {
@@ -69,6 +70,16 @@ func (m *archiveMockDesk) setFail(v bool) {
 	m.amu.Lock()
 	defer m.amu.Unlock()
 	m.fail = v
+}
+
+// setFailReads fails only the archive record read-back (intake recovery).
+// Archive writes keep their own flag so a test can model "reads healthy,
+// delivery deferred" — the durable Intake queue's exact scenario (#998: a
+// new native session's bootstrap must read the archive to spawn at all).
+func (m *archiveMockDesk) setFailReads(v bool) {
+	m.amu.Lock()
+	defer m.amu.Unlock()
+	m.failReads = v
 }
 
 func (m *archiveMockDesk) ArchiveIntake(_ context.Context, rec protocol.IntakeRecord) error {
@@ -189,7 +200,7 @@ func (m *archiveMockDesk) IntakeRecords(_ context.Context, f protocol.IntakeArch
 	}
 	m.amu.Lock()
 	defer m.amu.Unlock()
-	if m.fail {
+	if m.failReads {
 		return nil, errors.New("archive temporarily unavailable")
 	}
 	var rows []protocol.IntakeRecord

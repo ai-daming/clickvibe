@@ -1,17 +1,22 @@
 package intake
 
-// Cross-turn recovery (#949). The request window keeps only recent turns,
-// so the original agreements, corrections and code provenance of a long
-// conversation can fall out of it. Recovery reads them back, on demand,
-// from this conversation's own private archive through the existing
-// trusted callback channel (the same credential the round already holds),
-// and checks archived repository tool evidence against the current project
-// snapshot. The read never crosses conversations, never widens with an
-// Issue binding, and reaches records older than this round's ArchiveSeq
-// because the read is bounded per kind instead of per turn. Recovery only
-// adds background: nothing writes on recovered content alone, an assistant
-// assertion archived as a message is not evidence, and a failed or partial
-// read keeps the usable data while reporting a bounded, redacted gap.
+// Cross-turn recovery (#949, #998). The request window keeps only recent
+// turns, so the original agreements, corrections and code provenance of a
+// long conversation can fall out of it. On a prompt-transport round (a new
+// or rebuilt native session, or a caller without the native-session
+// capability) recovery reads back the FULL main-discussion history of this
+// conversation's own private archive through the existing trusted callback
+// channel (the same credential the round already holds) — there is no
+// 20/60-message stitched window and no middle-omission bound. On a native
+// transport round the resumed CLI session already carries the conversation
+// memory, so no message backfill read runs at all. Archived repository
+// tool evidence is still checked against the current project snapshot for
+// operation rounds. The read never crosses conversations, never widens
+// with an Issue binding, and is authenticated by the conversation's own
+// scope. Recovery only adds background: nothing writes on recovered
+// content alone, an assistant assertion archived as a message is not
+// evidence, and a failed or partial read keeps the usable data while
+// reporting a bounded, redacted gap.
 
 import (
 	"context"
@@ -27,19 +32,16 @@ import (
 )
 
 const (
-	// recentWindow is the number of immediately preceding messages always
-	// rendered from the request window.
+	// recentWindow is the number of immediately preceding messages the
+	// Connector's request window carries. It stays the transport shape of
+	// the request; it is no longer a recovery bound: a truncated window is
+	// fully backfilled from the archive (#998).
 	recentWindow = 20
-	// recoverMaxMessages bounds how many messages before the recent window
-	// one round may render (recovered older turns plus messages the request
-	// itself already carried just outside the window).
-	recoverMaxMessages = 60
-	// recoverEarlyQuota is the part of recoverMaxMessages reserved for the
-	// earliest archived agreement when the recovered span must be trimmed.
-	recoverEarlyQuota = 20
-	// recoverMaxPages bounds archive paging per recovery read so a huge
-	// conversation cannot stall the round.
-	recoverMaxPages = 5
+	// bootstrapMaxPages bounds archive paging per recovery read so a
+	// pathological archive cannot stall the round. Unlike the removed
+	// per-message caps, exceeding it is reported as a gap instead of
+	// silently omitting the middle of the conversation.
+	bootstrapMaxPages = 200
 	// recoverPageSize asks for a bounded page; the Server caps it anyway.
 	recoverPageSize = 200
 )
@@ -131,13 +133,26 @@ func resolveRoundMessages(q dialog.Request) roundResolution {
 // recoveredContext is the bounded context recovered for one round: the
 // ordered history to render, honest non-blocking notes (intentional bounds,
 // version changes, recovery summaries), archived repository evidence with
-// its verification outcome, and blocking gaps that must keep a write at
-// zero when the usable inputs cannot establish the confirmed scope.
+// its verification outcome. Archived evidence gaps stay notes and never
+// block: the write gate lives with the current round's own declared reads
+// (roundGuard) and the message-archive integrity (#995).
 type recoveredContext struct {
 	Hist     []message
 	Notes    []string
 	Evidence []evidenceItem
-	Blocking []string
+	// Complete reports whether the round's required message coverage was
+	// fully recovered: no backfill or catch-up was needed, or the read
+	// succeeded to the end of the archive. A bootstrap round (a new or
+	// rebuilt native session) must not spawn the CLI with incomplete
+	// bootstrap (#998): the caller fails the round before spawn instead.
+	Complete bool
+	// CatchUp carries accepted main-discussion messages a live native
+	// session has never seen (archived after the session's last seen
+	// sequence). They ride this round's prompt once so the session's
+	// context stays complete; MaxSeq is the highest archived sequence
+	// accounted, advanced on the session only after a successful round.
+	CatchUp []message
+	MaxSeq  int64
 }
 
 // note lines are single-line, bounded and already redacted (archive
@@ -167,220 +182,249 @@ func failureReason(err error) string {
 	return "读取失败（原因未明）"
 }
 
-// recoverConversation backfills the messages the recent window did not
-// carry from this conversation's own archive, and recovers prior
-// repository tool evidence with its provenance checked against the current
-// project snapshot. On a partial or failed read it keeps everything
-// already usable and reports a bounded, redacted gap; the returned
-// Blocking list tells the round guard which gaps prevent a confident write.
-func recoverConversation(ctx context.Context, reader archiveReader, open func(context.Context) (protocol.Source, error), q dialog.Request, hist []message) recoveredContext {
+// recoverConversation prepares one round's discussion history. native
+// marks a resumed native-CLI round (explicit session identity): the session
+// already carries the conversation memory, so no archive message read runs
+// and the carried window suffices. bootstrap marks a round that starts or
+// rebuilds a native session: its prompt must carry the FULL trigger-bounded
+// main-discussion archive even when the request window looks short — the
+// Connector window is a transport shape, never a completeness proof (#998).
+// Otherwise (a caller without the native-session capability) the FULL
+// main-discussion archive is backfilled when the window was truncated, with
+// no per-message cap — the original agreement and every mid-conversation
+// correction stay in the prompt (#998). Prior repository tool evidence is recovered with its
+// provenance checked against the current project snapshot on operation
+// rounds, and on truncated-window rounds as before. On a partial or failed
+// read it keeps everything already usable and reports a bounded, redacted
+// gap; the returned Blocking list tells the round guard which gaps prevent
+// a confident write.
+func recoverConversation(ctx context.Context, reader archiveReader, open func(context.Context) (protocol.Source, error), q dialog.Request, hist []message, native, bootstrap bool, seen int64, currentID string) recoveredContext {
 	out := recoveredContext{Hist: hist}
 	if reader == nil {
+		out.Complete = true
 		return out
 	}
-	// Message backfill runs only when the request carried more history
-	// than the recent window and the archive is authenticated: a full
-	// connector window (21 carried messages) means earlier turns were
-	// dropped, while a shorter window proves nothing was lost.
-	archiveAvailable := q.ArchiveToken != "" || q.IntakeScope != nil
+	startRound := q.Event() == dialog.TriggerStart || q.Start
 	// Without archive credentials nothing can be recovered: the carried
 	// history is already usable as-is, so the round makes zero archive
 	// requests (#949 compatibility — an archive-disabled Start must never
 	// invoke ArchiveRecords on a request it cannot authenticate).
+	archiveAvailable := q.ArchiveToken != "" || q.IntakeScope != nil
 	if !archiveAvailable {
+		out.Complete = true
 		return out
 	}
-	// Short history: the recent window was not truncated, so no message
-	// backfill read is needed. Prior repository tool evidence is still
-	// recovered on demand for a Start round (independently of the message
-	// window, so a Start after a short investigation keeps its verified
-	// code provenance) and for a full non-Start window as before; shorter
-	// ordinary message rounds stay read-free.
-	if len(hist) <= recentWindow {
-		if q.Event() == dialog.TriggerStart || q.Start || len(hist) == recentWindow {
-			evidence, evNotes, evBlocking := recoverRepositoryEvidence(ctx, reader, open, q, out.Hist)
+	// Trigger boundary (#998): ArchiveSeq is the sequence base of the exact
+	// message or decision that triggered this round. Records at or above it
+	// are the current trigger itself and any later queued successors — newer
+	// user speech that a subsequent round must own. They never ride this
+	// round's bootstrap or catch-up; the cursor advances only through what
+	// this round actually consumed.
+	upto := q.ArchiveSeq
+	// A resumed native session carries the full conversation memory across
+	// processes; the current event is all this round's prompt needs. The
+	// operation round still recovers archived tool evidence: the write gate
+	// needs the verified provenance even when the session remembers the
+	// discussion.
+	if native {
+		if startRound {
+			evidence, evNotes := recoverRepositoryEvidence(ctx, reader, open, q, out.Hist)
 			out.Evidence = evidence
 			out.Notes = evNotes
-			out.Blocking = evBlocking
+		}
+		out.Complete = true
+		// Catch-up (#998): accepted main-discussion messages archived after
+		// the session's last seen sequence never entered the native session
+		// (e.g. a round that failed after acceptance, or a rebuild gap). They
+		// ride this round's prompt once; an incomplete catch-up read fails
+		// the round before spawn instead of advancing the session on partial
+		// memory. The current trigger is excluded — it is rendered as the
+		// current event, never as bootstrap.
+		budget := bootstrapMaxPages
+		// ArchiveRecords is Seq>=fromSeq inclusive, so the first unseen
+		// record starts at seen+1: an already-seen record must never ride
+		// again (it is consumed context, and re-carrying it would duplicate
+		// input the session already holds).
+		recs, complete, err := readMessagePages(ctx, reader, &budget, seen+1)
+		if err != nil {
+			out.Complete = false
+			return out
+		}
+		atts := map[string]Attachment{}
+		needed := map[string]bool{}
+		for _, rec := range recs {
+			if rec.Message == nil {
+				continue
+			}
+			for _, key := range rec.Message.Attachments {
+				if key != "" {
+					needed[key] = true
+				}
+			}
+		}
+		if len(needed) > 0 {
+			got, aerr := readArchiveAttachments(ctx, reader, recoverMaxAttachmentPages)
+			atts = got
+			if aerr != nil {
+				out.Complete = false
+				return out
+			}
+		}
+		for _, rec := range dedupeRecords(recs) {
+			if rec.Message == nil {
+				continue
+			}
+			if upto > 0 && rec.Seq >= upto {
+				continue
+			}
+			if rec.Seq > out.MaxSeq {
+				out.MaxSeq = rec.Seq
+			}
+			m, ok := archiveMessage(rec, atts)
+			if !ok || !m.MainDiscussion() || m.ID == currentID || m.ID == "" {
+				continue
+			}
+			// Delivered replies stay out: an assistant message in this range
+			// was produced by this very session in an earlier round, so it is
+			// already in the session's memory; only genuinely unseen user
+			// input rides the catch-up, exactly once.
+			if m.Role != "user" {
+				continue
+			}
+			out.CatchUp = append(out.CatchUp, m)
+		}
+		if !complete {
+			out.Complete = false
 		}
 		return out
 	}
 
-	windowStart := len(hist) - recentWindow
-	window := hist[windowStart:]
-	dropped := hist[:windowStart]
-	known := map[string]bool{}
-	oldest := int64(0)
-	for _, m := range hist {
-		if m.ID != "" {
-			known[m.ID] = true
+	// The window was not truncated and this is not an operation round:
+	// the carried history is the complete conversation, so the round stays
+	// read-free as before. A window exactly at the recent-window size is
+	// the Connector's truncation boundary: no message backfill is needed,
+	// but prior tool evidence is still recovered as before.
+	// A short window is never proof of completeness: the Connector window is
+	// a transport shape, so a native bootstrap round (new or rebuilt session)
+	// always reads the full trigger-bounded archive even below the old
+	// recentWindow cutoff (#998). A window exactly at the recent-window size
+	// is the Connector's truncation boundary: no message backfill is needed,
+	// but prior tool evidence is still recovered as before.
+	truncated := len(hist) > recentWindow
+	if !truncated && !startRound && !bootstrap {
+		if len(hist) < recentWindow {
+			out.Complete = true
+			return out
 		}
-		if m.Seq > 0 && (oldest == 0 || m.Seq < oldest) {
-			oldest = m.Seq
-		}
+		evidence, evNotes := recoverRepositoryEvidence(ctx, reader, open, q, out.Hist)
+		out.Evidence, out.Notes = evidence, evNotes
+		out.Complete = true
+		return out
 	}
 
 	var notes []string
-	var blocking []string
 	note := func(s string) {
 		if s = boundedNote(s); s != "" {
 			notes = append(notes, s)
 		}
 	}
-	block := func(s string) {
-		if s = boundedNote(s); s != "" {
-			blocking = append(blocking, s)
-		}
-	}
-
-	// A shared page budget bounds all message paging for one recovery
-	// read; exhausting it is reported as a gap instead of silently
-	// stopping at an arbitrary page count.
-	pageBudget := recoverMaxPages
-
-	// 1) Early original agreement: the oldest archived messages, read from
-	// the beginning in one bounded page block. This keeps the original
-	// agreement even when the conversation is far longer than the paging
-	// budget would reach in a single forward scan.
-	var olderRecs []protocol.IntakeRecord
-	earlySeen := map[string]bool{}
-	earlyResp, _, earlyErr := readMessagePages(ctx, reader, 0, oldest, 1, &pageBudget)
-	if earlyErr != nil {
-		note("更早的归档消息回读失败：" + failureReason(earlyErr) + "；已保留可用内容，缺失部分按未知处理。")
-		block("归档回查失败：" + failureReason(earlyErr))
-	}
-	for _, rec := range earlyResp {
-		if rec.Message == nil || rec.Key == "" || known[rec.Key] || earlySeen[rec.Key] {
-			continue
-		}
-		if oldest > 0 && rec.Seq > 0 && rec.Seq >= oldest {
-			continue
-		}
-		earlySeen[rec.Key] = true
-		olderRecs = append(olderRecs, rec)
-		if len(olderRecs) >= recoverEarlyQuota {
-			break
-		}
-	}
-	// The first record of an oldest-first archive page proves whether any
-	// older message exists at all, avoiding pointless range probing on a
-	// conversation that has not dropped older messages.
-	hasOlder := len(earlyResp) > 0 && earlyResp[0].Seq > 0 && (oldest == 0 || earlyResp[0].Seq < oldest)
-
-	// 2) Recently archived corrections just outside the window: probe a
-	// bounded seq range below the oldest known message, adapting the range
-	// to the observed sequence step so both sparse and dense histories
-	// reach the window boundary within the paging budget.
-	if oldest > 0 && hasOlder {
-		recentRecs, recentNotes, recentBlocking := readRecentOlderMessages(ctx, reader, oldest, known, hist, &pageBudget)
-		notes = append(notes, recentNotes...)
-		blocking = append(blocking, recentBlocking...)
-		for _, rec := range recentRecs {
-			if rec.Key == "" || known[rec.Key] || earlySeen[rec.Key] {
-				continue
+	if truncated || bootstrap {
+		known := map[string]bool{}
+		for _, m := range hist {
+			if m.ID != "" {
+				known[m.ID] = true
 			}
-			earlySeen[rec.Key] = true
-			olderRecs = append(olderRecs, rec)
 		}
-	} else if oldest == 0 && earlyErr == nil {
-		// Legacy records without client sequence numbers: read the shared
-		// page budget from the beginning and keep whatever is not already
-		// in the request history.
-		earlyRecs, complete, err := readAllMessagePages(ctx, reader, &pageBudget)
-		for _, rec := range earlyRecs {
-			if rec.Message == nil || rec.Key == "" || known[rec.Key] || earlySeen[rec.Key] {
-				continue
-			}
-			earlySeen[rec.Key] = true
-			olderRecs = append(olderRecs, rec)
-		}
+		// Full scoped main-discussion bootstrap: every archived message of
+		// this conversation, oldest first, with no omission bound. Exhausting
+		// the paging bound is reported as a gap, never silently trimmed.
+		pageBudget := bootstrapMaxPages
+		recs, complete, err := readAllMessagePages(ctx, reader, &pageBudget)
+		// Missing discussion memory is a non-blocking gap: it degrades the
+		// prompt but never pauses a write by itself (write-evidence gate
+		// boundary). It stays a visible, bounded note.
 		if err != nil {
-			note("更早的归档消息回读失败：" + failureReason(err) + "；已保留可用内容，缺失部分按未知处理。")
-			block("归档回查失败：" + failureReason(err))
+			note("归档消息回读失败：" + failureReason(err) + "；已保留可用内容，缺失部分按未知处理。")
 		} else if !complete {
-			note("归档消息分页达到上限，窗口前的部分历史可能未回读；未回读部分按未知处理。")
-			block("归档回查不完整：分页达到上限")
+			note("归档消息分页达到上限，部分历史未回读；未回读部分按未知处理。")
+		} else {
+			out.Complete = true
 		}
-	}
-
-	// Collection and metadata for the archived older messages. Attachment
-	// metadata is best-effort enrichment; a failed metadata read keeps the
-	// archived keys (and derived material IDs where possible) and notes the
-	// gap without discarding usable messages.
-	sort.SliceStable(olderRecs, func(i, j int) bool {
-		if olderRecs[i].Seq != olderRecs[j].Seq {
-			return olderRecs[i].Seq < olderRecs[j].Seq
-		}
-		return olderRecs[i].Key < olderRecs[j].Key
-	})
-	neededAtts := map[string]bool{}
-	for _, rec := range olderRecs {
-		if rec.Message == nil {
-			continue
-		}
-		for _, key := range rec.Message.Attachments {
-			if key != "" {
-				neededAtts[key] = true
+		// Attachment metadata is best-effort enrichment; a failed metadata
+		// read keeps the archived references and notes the gap.
+		neededAtts := map[string]bool{}
+		for _, rec := range recs {
+			if rec.Message == nil {
+				continue
+			}
+			for _, key := range rec.Message.Attachments {
+				if key != "" {
+					neededAtts[key] = true
+				}
 			}
 		}
-	}
-	atts := map[string]Attachment{}
-	if len(neededAtts) > 0 {
-		got, err := readArchiveAttachments(ctx, reader, recoverMaxAttachmentPages)
-		for k, v := range got {
-			atts[k] = v
+		atts := map[string]Attachment{}
+		if len(neededAtts) > 0 {
+			got, aerr := readArchiveAttachments(ctx, reader, recoverMaxAttachmentPages)
+			for k, v := range got {
+				atts[k] = v
+			}
+			if aerr != nil {
+				note("归档附件元数据回读失败：" + failureReason(aerr) + "；已保留可用引用，材料明细按未知处理。")
+			}
 		}
-		if err != nil {
-			note("归档附件元数据回读失败：" + failureReason(err) + "；已保留可用引用，材料明细按未知处理。")
+		var older []message
+		for _, rec := range dedupeRecords(recs) {
+			if rec.Message == nil || known[rec.Key] {
+				continue
+			}
+			if upto > 0 && rec.Seq >= upto {
+				continue
+			}
+			if rec.Key == currentID {
+				continue
+			}
+			m, ok := archiveMessage(rec, atts)
+			if !ok {
+				continue
+			}
+			// Only the main discussion feeds the session bootstrap; private
+			// Server notifications and other non-discussion roles stay in the
+			// archive but never enter the conversation memory.
+			if !m.MainDiscussion() {
+				continue
+			}
+			older = append(older, m)
+		}
+		if len(older) > 0 {
+			merged := make([]message, 0, len(older)+len(hist))
+			merged = append(merged, older...)
+			merged = append(merged, hist...)
+			if allSequenced(merged) {
+				sort.SliceStable(merged, func(i, j int) bool { return merged[i].Seq < merged[j].Seq })
+			}
+			merged = dedupeMessages(merged)
+			note(fmt.Sprintf("（已回查 %d 条请求窗口之外的归档消息，按原会话顺序排列。）", len(older)))
+			hist = merged
+		}
+		out.Hist = hist
+	}
+	// Bootstrap advancement basis (#998): the highest archived sequence the
+	// rendered context covers; the caller advances the session only after a
+	// successful round.
+	for _, m := range hist {
+		if m.Seq > out.MaxSeq {
+			out.MaxSeq = m.Seq
 		}
 	}
 
-	var older []message
-	for _, rec := range olderRecs {
-		m, ok := archiveMessage(rec, atts)
-		if !ok {
-			continue
-		}
-		older = append(older, m)
-	}
-
-	// Keep both ends when the combined pre-window history exceeds the
-	// bound: the earliest original agreement and the most recent dropped
-	// turns/corrections, reporting the omitted middle honestly.
-	nonWindow := make([]message, 0, len(older)+len(dropped))
-	nonWindow = append(nonWindow, older...)
-	nonWindow = append(nonWindow, dropped...)
-	if allSequenced(nonWindow) {
-		sort.SliceStable(nonWindow, func(i, j int) bool { return nonWindow[i].Seq < nonWindow[j].Seq })
-	}
-	nonWindow = dedupeMessages(nonWindow)
-	omitted := 0
-	if len(nonWindow) > recoverMaxMessages {
-		omitted = len(nonWindow) - recoverMaxMessages
-		early := recoverMaxMessages - (recoverMaxMessages - recoverEarlyQuota)
-		keepEarly := nonWindow[:early]
-		keepLate := nonWindow[len(nonWindow)-(recoverMaxMessages-early):]
-		nonWindow = append(append([]message(nil), keepEarly...), keepLate...)
-		note(fmt.Sprintf("（已省略历史中段 %d 条消息：保留最早 %d 条与最近 %d 条，其余未展开，不作为已核实依据。）", omitted, len(keepEarly), len(keepLate)))
-	}
-	if len(older) > 0 {
-		note(fmt.Sprintf("（已回查 %d 条近期窗口之外的归档消息，按原会话顺序排列。）", len(older)))
-	}
-	histOut := make([]message, 0, len(nonWindow)+len(window))
-	histOut = append(histOut, nonWindow...)
-	histOut = append(histOut, window...)
-	out.Hist = histOut
-	out.Notes = notes
-	out.Blocking = blocking
-
-	// 3) Prior repository/tool evidence from archived model calls. Assistant
+	// Prior repository/tool evidence from archived model calls. Assistant
 	// assertions stored as messages are conversation text, never verified
 	// evidence; only real archived tool calls are recovered, and each is
 	// checked against the current project snapshot.
-	evidence, evNotes, evBlocking := recoverRepositoryEvidence(ctx, reader, open, q, out.Hist)
+	evidence, evNotes := recoverRepositoryEvidence(ctx, reader, open, q, out.Hist)
 	out.Evidence = evidence
-	out.Notes = append(out.Notes, evNotes...)
-	out.Blocking = append(out.Blocking, evBlocking...)
+	out.Notes = append(notes, evNotes...)
 	return out
 }
 

@@ -669,6 +669,12 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		return Turn{}, unavailable
 	}
 	q.Project, q.NextVersion, q.Feishu = c.Project, c.NextVersion, c.Kind == "feishu"
+	// Native session reuse (#998): the Connector participates in the
+	// additive transport capability for every discussion round — ordinary
+	// messages and the Start click alike (both enter through roundLocked).
+	// Intake keeps failing closed for callers without the capability, so
+	// declaring it changes nothing against an old Intake.
+	q.Capabilities = append(q.Capabilities, dialog.CapabilityNativeSession)
 	// The request carries the conversation's own persisted, authorized
 	// association scope (#952); Intake does its own authenticated reads and
 	// distinguishes missing, unreachable and no-association cases, so the

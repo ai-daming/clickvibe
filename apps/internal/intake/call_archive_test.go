@@ -26,19 +26,24 @@ type fakeArchiveServer struct {
 	mu           sync.Mutex
 	token        string
 	archiveToken map[string]protocol.IntakeScope
-	records      map[string]protocol.IntakeRecord
-	recordOrder  []protocol.IntakeRecord
-	attachment   map[string][]byte
-	attachments  map[string]protocol.IntakeAttachment
-	attMeta      map[string]protocol.IntakeAttachmentMeta
-	failArchive  bool
-	items        []protocol.Item
-	materials    map[string][]byte
-	creates      int
-	createTitles []string
-	createCalls  []createCall
-	itemsCalls   int
-	itemsHook    func(n int)
+	// scopeSessions maps an X-Intake-Scope session key to its scope, the
+	// same way the real Server resolves a callback session for archive
+	// reads (BindArchive resolvers). Optional: archive-token auth is
+	// checked first and stays unchanged.
+	scopeSessions map[string]protocol.IntakeScope
+	records       map[string]protocol.IntakeRecord
+	recordOrder   []protocol.IntakeRecord
+	attachment    map[string][]byte
+	attachments   map[string]protocol.IntakeAttachment
+	attMeta       map[string]protocol.IntakeAttachmentMeta
+	failArchive   bool
+	items         []protocol.Item
+	materials     map[string][]byte
+	creates       int
+	createTitles  []string
+	createCalls   []createCall
+	itemsCalls    int
+	itemsHook     func(n int)
 }
 
 // createCall records one actual create request payload received by the desk,
@@ -58,13 +63,14 @@ func (f *fakeArchiveServer) setItems(items []protocol.Item) {
 func newFakeArchiveServer(t *testing.T, scopes map[string]protocol.IntakeScope) (*fakeArchiveServer, string) {
 	t.Helper()
 	f := &fakeArchiveServer{
-		token:        "intake-token",
-		archiveToken: scopes,
-		records:      map[string]protocol.IntakeRecord{},
-		attachment:   map[string][]byte{},
-		attachments:  map[string]protocol.IntakeAttachment{},
-		attMeta:      map[string]protocol.IntakeAttachmentMeta{},
-		materials:    map[string][]byte{},
+		token:         "intake-token",
+		archiveToken:  scopes,
+		scopeSessions: map[string]protocol.IntakeScope{},
+		records:       map[string]protocol.IntakeRecord{},
+		attachment:    map[string][]byte{},
+		attachments:   map[string]protocol.IntakeAttachment{},
+		attMeta:       map[string]protocol.IntakeAttachmentMeta{},
+		materials:     map[string][]byte{},
 	}
 	srv := httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(srv.Close)
@@ -88,12 +94,19 @@ func (f *fakeArchiveServer) auth(r *http.Request) bool {
 
 func (f *fakeArchiveServer) archiveScope(r *http.Request) (protocol.IntakeScope, bool) {
 	tok := r.Header.Get("X-Intake-Archive")
-	if tok == "" {
+	if tok != "" {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		sc, ok := f.archiveToken[tok]
+		return sc, ok
+	}
+	scope := r.Header.Get("X-Intake-Scope")
+	if scope == "" {
 		return protocol.IntakeScope{}, false
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	sc, ok := f.archiveToken[tok]
+	sc, ok := f.scopeSessions[scope]
 	return sc, ok
 }
 
@@ -279,6 +292,11 @@ func (f *fakeArchiveServer) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		f.mu.Unlock()
+		// The real Server always returns a JSON array, even when empty; a
+		// nil slice would encode as null and look like a malformed response.
+		if rows == nil {
+			rows = []protocol.IntakeRecord{}
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"records": rows})
 	default:
 		http.Error(w, "not found: "+path, http.StatusNotFound)
@@ -835,12 +853,19 @@ JSON`, ""},
 			fake, srvURL := newFakeArchiveServer(t, map[string]protocol.IntakeScope{"archive-token-1": scope})
 			argvOut := filepath.Join(t.TempDir(), "argv.txt")
 			t.Setenv("ARGV_OUT", argvOut)
+			replyScript := `printf '已处理。'`
+			if tc.cli == intakeNativeCodex {
+				// Codex always runs under the normalized --json contract.
+				replyScript = `echo '{"type":"thread.started","thread_id":"codex-legacy"}'
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"已处理。"}}'
+echo '{"type":"turn.completed"}'`
+			}
 			script := writeFakeCLI(t, tc.cli, `
 printf '%s' "$*" > "$ARGV_OUT"
 case " $* " in *" `+tc.oldFlag+` "*) exit 23 ;; esac
 cat >/dev/null
 `+tc.sessionScript+`
-printf '已处理。'`)
+`+replyScript)
 			// No data_dir: an old intake.json without the new optional field
 			// must work unchanged and still archive every call.
 			cfg := Config{Server: srvURL, Model: []string{script, tc.oldFlag, "-p"}, ModelTimeout: 10}
