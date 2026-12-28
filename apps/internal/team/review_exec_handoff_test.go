@@ -437,3 +437,62 @@ func TestReviewerBriefCarriesLeadDeclarationOnly(t *testing.T) {
 		t.Errorf("observed record must show the archived command:\n%s", observed)
 	}
 }
+
+func TestReviewerProjectTestEvidenceNamesSelectionAndGaps(t *testing.T) {
+	clean := false
+	current := ExecObservation{
+		Member: "@checks", Entry: "review", Commit: "candidate", Baseline: "base", Dirty: &clean, Seq: 3,
+		TestEvidence: &p.CheckTestEvidence{
+			Plan: &p.CheckTestPlan{
+				Reason:  "shared protocol changed",
+				Items:   []p.CheckTestPlanItem{{ID: "caller-a/sync", Reason: "shared protocol consumer"}},
+				Unknown: []string{"migration consumers"},
+			},
+			Results: &p.CheckTestResults{Items: []p.CheckTestResultItem{{ID: "caller-a/sync", Status: "passed", Source: "a-report.json"}}},
+			Gaps:    []string{"no execution evidence for required-probe"},
+		},
+	}
+	stale := current
+	stale.Baseline = "stale-base"
+	stale.Seq = 2
+	stale.TestEvidence = &p.CheckTestEvidence{Plan: &p.CheckTestPlan{Reason: "obsolete basis"}}
+	oldRun := current
+	oldRun.Seq = 1
+	oldRun.TestEvidence = &p.CheckTestEvidence{Plan: &p.CheckTestPlan{Reason: "superseded run"}}
+	tool := current
+	tool.Member = "worker"
+	tool.TestEvidence = &p.CheckTestEvidence{Plan: &p.CheckTestPlan{Reason: "outside the project check"}}
+	got := projectTestHandoffNotes([]ExecObservation{oldRun, stale, current, tool}, "candidate", "base")
+	for _, want := range []string{"local Runner", "shared protocol changed", "shared protocol consumer", "caller-a/sync", "passed", "a-report.json", "migration consumers", "no execution evidence for required-probe", "affected callers", "cv_wait", "Reuse"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("current test evidence handoff lacks %q:\n%s", want, got)
+		}
+	}
+	for _, invalid := range []string{"obsolete basis", "superseded run", "outside the project check"} {
+		if strings.Contains(got, invalid) {
+			t.Errorf("stale or unrelated test evidence %q shown:\n%s", invalid, got)
+		}
+	}
+}
+
+func TestReviewerKeepsProjectChecksAcrossUnrelatedCommands(t *testing.T) {
+	clean := false
+	tm := &team{}
+	obs := ExecObservation{Member: "@checks", Entry: "review", Commit: "candidate", Baseline: "base", Dirty: &clean,
+		TestEvidence: &p.CheckTestEvidence{Plan: &p.CheckTestPlan{Reason: "the selected caller"}}}
+	tm.recordExecObservation(obs)
+	for range execObservationKeep + 1 {
+		tm.recordExecObservation(ExecObservation{Member: "worker", Entry: "tool", Outcome: "passed"})
+	}
+	if len(tm.execObservations()) != execObservationKeep {
+		t.Fatal("fixture must fill the generic execution observation window")
+	}
+	if got := projectTestHandoffNotes(tm.projectCheckObservations(), "candidate", "base"); !strings.Contains(got, "the selected caller") {
+		t.Fatalf("unchanged review lost its valid check report after unrelated commands: %s", got)
+	}
+	obs.Commit = "other-candidate"
+	tm.recordExecObservation(obs)
+	if got := projectTestHandoffNotes(tm.projectCheckObservations(), "candidate", "base"); got != "" {
+		t.Fatalf("next candidate's batch must replace the old project check reports: %s", got)
+	}
+}

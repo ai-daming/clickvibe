@@ -252,6 +252,8 @@ type team struct {
 	checksDesc string
 	oldRef     string // expected task branch tip before publication
 
+	checkTestScopes []string
+
 	approval    *roundBinding    // the reviewer's standing approve of one exact round
 	approvalMsg string           // the approval message that approval carries
 	approvalRec *protocol.Review // the approving round's full record
@@ -289,6 +291,7 @@ type team struct {
 	evdSeq         map[string]int    // per-kind per-member evidence record sequences (#642, tools.go); guarded by mu
 	execObsMu      sync.Mutex        // guards the bounded recent execution facts (#824)
 	execObs        []ExecObservation // recent execution facts, oldest first, kept for reviewer handoff (#824)
+	checkObs       []ExecObservation // current review's project test evidence, retained across unrelated commands
 	pvEvidenceMu   sync.Mutex
 	pvEvidence     []platformVerifyRecord // recent cv_platform_verify outcomes, oldest first, kept for reviewer handoff (#828)
 	logErr         error
@@ -2046,7 +2049,7 @@ func (t *team) invalidateApproval() {
 		return
 	}
 	cur := roundBinding{cand: t.approval.cand, base: t.job.Base, digest: t.job.Digest,
-		spec: t.spec, checks: checkSet(t.job.Project.Checks), adopted: len(t.adopted)}
+		spec: t.spec, checks: t.job.Project.CheckFingerprint(), adopted: len(t.adopted)}
 	if *t.approval != cur {
 		t.approval, t.approvalMsg, t.approvalRec = nil, "", nil
 	}
@@ -2057,7 +2060,7 @@ func (t *team) binding(cand string) roundBinding {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return roundBinding{cand: cand, base: t.job.Base, digest: t.job.Digest, spec: t.spec,
-		checks: checkSet(t.job.Project.Checks), adopted: len(t.adopted)}
+		checks: t.job.Project.CheckFingerprint(), adopted: len(t.adopted)}
 }
 
 // ensureNetChange refuses to publish a candidate whose tree is identical to

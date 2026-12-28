@@ -181,9 +181,12 @@ type ReviewBasis struct {
 	// conducted under (HumanFeedbackDigest), matching the Server's persisted
 	// FeedbackHuman. Empty string means unknown, never "no human feedback".
 	FeedbackHuman string `json:"feedback_human,omitempty"`
-	// Checks is the fingerprint (CheckSet) of the complete configured check
+	// Checks is the fingerprint (Project.CheckFingerprint) of the complete configured check
 	// list the round ran under.
 	Checks string `json:"checks,omitempty"`
+	// CheckTestScopes reports the evidence scope shown for checks with a
+	// configured plan or result. It carries across delivery recovery.
+	CheckTestScopes []string `json:"check_test_scopes,omitempty"`
 	// WorkerEvidence names the verified Worker contributions the delivery
 	// result publishes.
 	WorkerEvidence []string `json:"worker_evidence,omitempty"`

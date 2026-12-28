@@ -1017,10 +1017,33 @@ describe('#876 execution results and wait identity', () => {
     expect(card).toHaveTextContent(title)
     expect(card).toHaveTextContent(detail)
     if (reason) expect(card).toHaveTextContent(reason)
+    expect(within(card).getByRole('button', { name: '恢复工单' })).toBeEnabled()
     expect(screen.queryByPlaceholderText('输入答复…')).not.toBeInTheDocument()
     expect(screen.queryByText('等待你答复')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '更多操作' }))
     expect(screen.getByRole('menuitem', { name: '恢复' })).toBeEnabled()
+  })
+
+  it('resumes a no-changes result directly from the card for the displayed wait', async () => {
+    const fetchMock = vi.fn(async (_path: string, _init?: RequestInit) => jsonResponse({ ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+    const view = renderChat(conv, makeItem({ status: 'needs_input', result: { kind: 'no_changes', wait_id: 'hold-a' } }))
+    await userEvent.setup().click(within(screen.getByTestId('decision-result')).getByRole('button', { name: '恢复工单' }))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/actions')
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({
+      project: 'demo', issue: '42', action: 'resume', expected_status: 'needs_input', expected_wait_id: 'hold-a',
+    })
+    expect(view.onRefresh).toHaveBeenCalled()
+    view.update(conv, makeItem({ status: 'running' }))
+    expect(screen.queryByRole('button', { name: '恢复工单' })).not.toBeInTheDocument()
+  })
+
+  it('hides recovery for a delivered item with a stale wait', () => {
+    renderChat(conv, makeItem({ status: 'needs_input', outcome: 'delivered' }))
+    expect(screen.queryByRole('button', { name: '恢复工单' })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '更多操作' }))
+    expect(screen.queryByRole('menuitem', { name: '恢复' })).not.toBeInTheDocument()
   })
 
   it.each(['failed', 'no_changes'])('never invents a question for a %s result with stray question text', (kind) => {
@@ -1201,9 +1224,11 @@ describe('#876 execution results and wait identity', () => {
     fireEvent.click(screen.getByRole('button', { name: '更多操作' }))
     const resume = screen.queryByRole('menuitem', { name: '恢复' })
     if (status === 'blocked') {
+      expect(screen.queryByRole('button', { name: '恢复工单' })).not.toBeInTheDocument()
       expect(resume).not.toBeInTheDocument()
       return
     }
+    expect(screen.getByRole('button', { name: '恢复工单' })).toBeEnabled()
     await act(async () => { fireEvent.click(resume!) })
     expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toMatchObject({
       action: 'resume', expected_status: 'paused', expected_wait_id: 'manual-hold',

@@ -338,6 +338,7 @@ describe('#1006 待我处理 entry and recovery', () => {
     expect(alert).toHaveTextContent('服务暂时不可用')
     expect(alert).toHaveTextContent('结果未确认')
     expect(alert).not.toHaveTextContent('secret runner diagnostics')
+    expect(screen.getByRole('button', { name: '恢复工单' })).toBeDisabled()
     await waitFor(() => expect(todoBadge()).toBe('1'))
     await user.click(sidebar().getByRole('button', { name: /^待我处理/ }))
     expect(await screen.findByTestId('todo-row-demo-42')).toBeVisible()
@@ -346,8 +347,7 @@ describe('#1006 待我处理 entry and recovery', () => {
     await user.click(screen.getByTestId('todo-row-demo-42'))
     await user.click(await screen.findByRole('button', { name: '已核对，允许新操作' }))
     resumeFails = false
-    await user.click(await screen.findByRole('button', { name: '更多操作' }))
-    await user.click(screen.getByRole('menuitem', { name: '恢复' }))
+    await user.click(await screen.findByRole('button', { name: '恢复工单' }))
     await waitFor(() => expect(actions).toHaveLength(2))
     // Success refreshes the ticket; the execution-failure todo disappears
     // and the sidebar count follows.
