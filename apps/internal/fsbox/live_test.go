@@ -4,10 +4,12 @@ package fsbox
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -46,6 +48,7 @@ func runIn(t *testing.T, spec Spec, argv []string) (string, error) {
 	}
 	return out.String(), nil
 }
+
 // liveFixture builds a host tree: a work tree, an unrelated private
 // directory with a secret sample, a read-only tool directory with a readable
 // helper and a mount-alias style subdirectory to hide.
@@ -266,8 +269,145 @@ func TestAvailableDiagnostics(t *testing.T) {
 	}
 }
 
-func TestAvailableProbeSucceeds(t *testing.T) {
-	// On a host that supports the primitive the probe itself must pass;
+// TestLiveMountedAliasesDoNotEnter builds real kernel mounts in a private
+// user+mount namespace (unshare -m -r, ordinary user) — a recursive bind
+// alias and an unauthorized tree mounted inside the writable worktree —
+// and verifies neither enters the sandbox: bubblewrap binds are
+// non-recursive, so an alias mountpoint appears empty and its content is
+// unreadable (Issue #1017 acceptance; no caller hide list involved).
+func TestLiveMountedAliasesDoNotEnter(t *testing.T) {
+	if os.Getenv("FSBOX_ALIAS_CHILD") == "1" {
+		os.Exit(runAliasChild())
+	}
+	requireLive(t)
+	// Probe that an unprivileged user+mount namespace with bind support
+	// exists at all; otherwise record the unverified scope in the skip.
+	if out, err := exec.Command("unshare", "-m", "-r", "--", "true").CombinedOutput(); err != nil {
+		t.Skipf("unprivileged mount namespace with bind support unavailable, mount-alias isolation unverified: %v: %s", err, out)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatalf("resolve test binary: %v", err)
+	}
+	root := t.TempDir()
+	cmd := exec.Command("unshare", "-m", "-r", "--", self,
+		"-test.run=TestLiveMountedAliasesDoNotEnter", "-test.v")
+	cmd.Env = append(os.Environ(), "FSBOX_ALIAS_CHILD=1", "FSBOX_ALIAS_ROOT="+root)
+	out, err := cmd.CombinedOutput()
+	text := string(out)
+	if err != nil {
+		t.Fatalf("mount-alias child failed: %v\n%s", err, text)
+	}
+	for _, want := range []string{
+		"child-alias-mounted", "child-submount-mounted", "child-parent-mounted",
+		"ok-recursive-alias-empty", "ok-recursive-alias-content-unreadable",
+		"ok-unauthorized-submount-empty", "ok-unauthorized-submount-unreadable",
+		"ok-authorized-child-readable", "ok-mounted-sibling-hidden", "ok-mounted-parent-only-child",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in child output:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "FAIL-") {
+		t.Fatalf("mount-alias isolation violated:\n%s", text)
+	}
+}
+
+// runAliasChild runs inside unshare -m -r (mapped root): it creates a
+// recursive bind alias and an unauthorized submount and checks the fsbox
+// view. Mounts live only in this namespace and die with the process.
+func runAliasChild() int {
+	root := os.Getenv("FSBOX_ALIAS_ROOT")
+	if root == "" {
+		fmt.Println("FAIL-missing-alias-root")
+		return 1
+	}
+	work := filepath.Join(root, "work")
+	hidden := filepath.Join(root, "hidden")
+	alias := filepath.Join(work, "alias") // becomes a recursive bind alias of itself
+	mnt := filepath.Join(work, "mnt")     // receives an unauthorized bind of hidden
+	parent := filepath.Join(root, "mounted-parent")
+	mntParent := filepath.Join(work, "mntparent") // receives the bind of parent
+	pchild := filepath.Join(mntParent, "child")   // the only authorized part of the mounted tree
+	for _, d := range []string{work, hidden, alias, mnt, mntParent, pchild, parent, filepath.Join(parent, "child")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			fmt.Println("FAIL-child-setup:", err)
+			return 1
+		}
+	}
+	if err := os.WriteFile(filepath.Join(alias, "a.txt"), []byte("alias-secret"), 0o600); err != nil {
+		fmt.Println("FAIL-child-setup:", err)
+		return 1
+	}
+	if err := os.WriteFile(filepath.Join(hidden, "h.txt"), []byte("hidden-secret"), 0o600); err != nil {
+		fmt.Println("FAIL-child-setup:", err)
+		return 1
+	}
+	if err := os.WriteFile(filepath.Join(parent, "sibling.txt"), []byte("sibling-secret"), 0o600); err != nil {
+		fmt.Println("FAIL-child-setup:", err)
+		return 1
+	}
+	if err := os.WriteFile(filepath.Join(parent, "child", "ok.txt"), []byte("authorized"), 0o600); err != nil {
+		fmt.Println("FAIL-child-setup:", err)
+		return 1
+	}
+	// Recursive alias: bind a directory onto a directory inside itself.
+	if err := syscall.Mount(alias, alias, "", syscall.MS_BIND, ""); err != nil {
+		fmt.Println("FAIL-child-mount-alias:", err)
+		return 1
+	}
+	// Unauthorized tree mounted inside the writable worktree.
+	if err := syscall.Mount(hidden, mnt, "", syscall.MS_BIND, ""); err != nil {
+		fmt.Println("FAIL-child-mount-submount:", err)
+		return 1
+	}
+	// A mounted tree under the bound worktree with exactly one authorized
+	// child grant: the mounted parent must be masked and the child
+	// re-exposed, its sibling never visible (Issue #1017 boundary fix).
+	if err := syscall.Mount(parent, mntParent, "", syscall.MS_BIND, ""); err != nil {
+		fmt.Println("FAIL-child-mount-parent:", err)
+		return 1
+	}
+	fmt.Println("child-alias-mounted")
+	fmt.Println("child-submount-mounted")
+	fmt.Println("child-parent-mounted")
+
+	argv, err := Argv([]string{"/bin/sh", "-c", childScript(alias, mnt, mntParent, pchild)}, Spec{Dir: work, ReadOnlyDir: true, ReadOnly: []string{pchild}, SystemRuntime: true})
+	if err != nil {
+		fmt.Println("FAIL-child-argv:", err)
+		return 1
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	var out strings.Builder
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=" + work}
+	if err := cmd.Run(); err != nil {
+		fmt.Println("FAIL-child-run:", err, out.String())
+		return 1
+	}
+	fmt.Print(out.String())
+	if strings.Contains(out.String(), "FAIL-") {
+		return 1
+	}
+	return 0
+}
+
+func childScript(alias, mnt, mntParent, pchild string) string {
+	return `
+if ls ` + alias + ` >/dev/null 2>&1 && [ -n "$(ls ` + alias + ` 2>/dev/null)" ]; then echo FAIL-recursive-alias; else echo ok-recursive-alias-empty; fi
+if cat ` + alias + `/a.txt >/dev/null 2>&1; then echo FAIL-recursive-alias-content; else echo ok-recursive-alias-content-unreadable; fi
+if ls ` + mnt + ` >/dev/null 2>&1 && [ -n "$(ls ` + mnt + ` 2>/dev/null)" ]; then echo FAIL-unauthorized-submount; else echo ok-unauthorized-submount-empty; fi
+if cat ` + mnt + `/h.txt >/dev/null 2>&1; then echo FAIL-unauthorized-submount-content; else echo ok-unauthorized-submount-unreadable; fi
+echo child-read:$(cat ` + pchild + `/ok.txt)
+[ "$(cat ` + pchild + `/ok.txt)" = "authorized" ] && echo ok-authorized-child-readable
+if cat ` + mntParent + `/sibling.txt >/dev/null 2>&1; then echo FAIL-mounted-sibling; else echo ok-mounted-sibling-hidden; fi
+listing=$(ls -A ` + mntParent + `)
+if [ "$listing" = "child" ]; then echo ok-mounted-parent-only-child; else echo FAIL-mounted-parent-listing:"$listing"; fi
+`
+}
+
+func TestAvailableProbeSucceeds(t *testing.T) { // On a host that supports the primitive the probe itself must pass;
 	// the failure text is asserted in TestAvailableDiagnostics.
 	old := toolPath
 	defer func() { toolPath = old }()
@@ -277,5 +417,43 @@ func TestAvailableProbeSucceeds(t *testing.T) {
 	toolPath = "/usr/bin/bwrap"
 	if err := Available(); err != nil {
 		t.Fatalf("Available probe failed on a bubblewrap host: %v", err)
+	}
+}
+
+// TestLiveAuthorizedUsrLocalToolPath exercises the /usr/local runtime
+// boundary live: an authorized tool is exposed through an alias strictly
+// inside the masked /usr/local tree and stays readable, while the rest of
+// /usr/local — the mask and every unauthorized sibling, including the
+// host's real /usr/local content — stays hidden (Issue #1017 runtime
+// boundary alignment).
+func TestLiveAuthorizedUsrLocalToolPath(t *testing.T) {
+	requireLive(t)
+	_, work, _, _, _ := liveFixture(t)
+	tooldir := filepath.Join(t.TempDir(), "tool")
+	if err := os.Mkdir(tooldir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tooldir, "runner"), []byte("authorized"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runIn(t, Spec{
+		Dir: work,
+		Aliases: []Alias{{Host: tooldir, Box: "/usr/local/bin/fsbox-live-tool"}},
+	}, []string{"sh", "-c", `
+echo tool-read:$(cat /usr/local/bin/fsbox-live-tool/runner)
+if [ "$(ls -A /usr/local)" = "bin" ]; then echo ok-usrlocal-only-bin; else echo FAIL-usrlocal-listing:"$(ls -A /usr/local)"; fi
+if [ -n "$(ls -A /usr/local/bin | grep -v fsbox-live-tool)" ]; then echo FAIL-usrlocal-bin-siblings; else echo ok-usrlocal-bin-only-tool; fi
+if [ -e /usr/local/etc ] || [ -e /usr/local/share ] || [ -e /usr/local/lib ]; then echo FAIL-usrlocal-siblings; else echo ok-usrlocal-siblings-hidden; fi
+`})
+	if err != nil {
+		t.Fatalf("sandbox run failed: %v", err)
+	}
+	for _, want := range []string{"tool-read:authorized", "ok-usrlocal-only-bin", "ok-usrlocal-bin-only-tool", "ok-usrlocal-siblings-hidden"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in output:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "FAIL-") {
+		t.Fatalf("/usr/local boundary violated:\n%s", out)
 	}
 }

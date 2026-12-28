@@ -4,11 +4,13 @@ package fsbox
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // checkTool verifies the isolation executable exists and is runnable. The
@@ -49,19 +51,27 @@ func Available() error {
 		return fmt.Errorf("fsbox unavailable: %v; the launch must not proceed unprotected", err)
 	}
 	var stderr bytes.Buffer
-	cmd := exec.Command(argv[0], argv[1:]...)
+	// Time-bound the probe: a host that accepts the launch but hangs in the
+	// namespace setup must fail the probe, not block the caller forever.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Stderr = &stderr
 	cmd.Env = []string{"PATH=/usr/bin:/bin"}
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return errors.New("fsbox unavailable: bubblewrap probe did not finish within 10s; check for hung namespace setup (user namespace or mount hooks), then re-run the launch. Do not start the command without isolation.")
+		}
 		return probeFailure(err, stderr.String())
 	}
 	return nil
 }
 
-// probeFailure turns a failed probe into an actionable, bounded diagnostic
-// matching the production host's failure wording.
+// probeFailure turns a failed probe into an actionable, bounded, single-line
+// diagnostic matching the production host's failure wording, consumable by
+// every caller's log pipeline.
 func probeFailure(err error, stderr string) error {
-	detail := strings.TrimSpace(stderr)
+	detail := strings.Join(strings.Fields(strings.TrimSpace(stderr)), " ")
 	if len(detail) > 400 {
 		detail = detail[:400]
 	}
