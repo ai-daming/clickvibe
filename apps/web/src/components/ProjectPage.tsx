@@ -227,6 +227,7 @@ export default function ProjectPage({
           loading={loading}
           now={now}
           scopeProjects={graphScope}
+          hidePreEnrollmentRefs
           onOpenIssue={openIssue}
           onOpenTeam={onGraphOpenTeam}
         />
@@ -310,7 +311,7 @@ export default function ProjectPage({
           )}
           {scopeKind !== 'open' && history.moreError && (
             <p role="alert" data-testid="history-more-error" className="cv-error">
-              下一页历史读取失败，已保留已加载的 {history.items.length} 条：{history.moreError}
+              下一页历史读取失败，已保留已加载的 {eligibleHistory.length} 条：{history.moreError}
               <button type="button" className="ml-2 underline" onClick={history.retry}>
                 继续读取
               </button>

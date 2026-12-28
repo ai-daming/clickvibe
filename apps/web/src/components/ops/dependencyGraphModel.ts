@@ -123,8 +123,23 @@ const MAX_LAYERS = 64
  * a configured project whose open list happens to be empty keeps its
  * inbound references in scope.
  */
-export function buildGraphModel(items: Item[], scope?: Iterable<string>): GraphModel {
-  const open = openItems(items)
+export function buildGraphModel(
+  items: Item[],
+  scope?: Iterable<string>,
+  /** Issue #1042: project-workbench boundary option. Flagged rows stay out
+   *  of the graph: never nodes, and references to them are excluded from
+   *  dependency counts and entries. A live wait on a flagged target keeps
+   *  surfacing through the existing unconfirmed entry, so the detail's
+   *  正在等待 still shows the real dependency wait. */
+  options?: { hidePreEnrollmentRefs?: boolean },
+): GraphModel {
+  const hidePre = options?.hidePreEnrollmentRefs ?? false
+  const flagged = new Set(
+    hidePre ? items.filter((it) => it.pre_enrollment).map(itemKeyOf) : [],
+  )
+  const open = hidePre
+    ? openItems(items).filter((it) => !it.pre_enrollment)
+    : openItems(items)
   const local = new Map(open.map((it) => [itemKeyOf(it), it]))
   // Explicit scope: configured projects plus the active filter. Never
   // derived from the open list alone (a configured project with zero open
@@ -178,6 +193,20 @@ export function buildGraphModel(items: Item[], scope?: Iterable<string>): GraphM
       }
       if (scopeProjects.has(parsed.project)) {
         if (knownRows.has(key)) {
+          if (flagged.has(key)) {
+            // Issue #1042: the row is real but sits at or before the
+            // enrollment boundary, so the project workbench hides it. A
+            // known dependency on it is excluded from counts and entries;
+            // a live wait keeps its 正在等待 entry via the unconfirmed
+            // bucket (the target's current state is intentionally not
+            // rendered as an open node).
+            if (waiting) {
+              const un: GraphExternal = { key, ref: parsed, waiting: true }
+              const prev = slot.unconfirmed.get(key)
+              if (!prev || !prev.waiting) slot.unconfirmed.set(key, { ...un, waiting: true })
+            }
+            continue
+          }
           // The list itself carries the row with a closed/delivered status:
           // verified closed, suppressed — never an open node or an edge.
           continue
