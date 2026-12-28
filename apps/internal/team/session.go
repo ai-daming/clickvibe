@@ -164,6 +164,7 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 			// the native-session spool; removal happens only when the
 			// spool confirmed the handoff of what it could preserve.
 			if s.team.harvestLaunch(span, state) && !keepState && s.native == nil {
+				forgetCLIStateSources(state)
 				os.RemoveAll(state)
 			}
 		}()

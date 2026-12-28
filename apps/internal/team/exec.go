@@ -945,6 +945,8 @@ func (t *team) cleanup(ctx context.Context) {
 			continue
 		}
 		_ = os.RemoveAll(wt)
+		forgetTrustedClone(wt)
+		forgetCLIStateSources(wt)
 	}
 }
 

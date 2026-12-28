@@ -393,6 +393,9 @@ func attachLaunchJournal(t *team) {
 // parent retains the process across hot upgrades, so Run leaves its candidate
 // and sink log in the Runner's claim-local storage.
 func Run(parent context.Context, job protocol.Job, models protocol.Models, dir string, sink protocol.Sink, opts ...RunOption) (res protocol.Result, err error) {
+	if err := sandboxPreflight(); err != nil {
+		return protocol.Result{}, err
+	}
 	if sink == nil {
 		return protocol.Result{}, fmt.Errorf("team: nil sink")
 	}

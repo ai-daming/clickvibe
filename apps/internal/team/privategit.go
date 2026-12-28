@@ -16,6 +16,7 @@ type isolatedCommand func(ctx context.Context, argv []string, dir string, writab
 // the pinned safety overrides and the scrubbed host environment.
 func (build isolatedCommand) gitCommand(ctx context.Context, args []string, wt string) (*exec.Cmd, func() error, error) {
 	argv := append(append([]string{"git"}, privateGitOverrides...), args...)
+	ctx = withSandboxReadOnly(ctx, trustedCloneObjectDirs(wt)...)
 	return build(ctx, argv, wt, nil, scrubEnv(), false)
 }
 
@@ -62,6 +63,7 @@ func fullGitSHA(s string) bool {
 // and verifyPrivateCheckout; they carry the platform's own semantics
 // (privategit_checkout_*.go) and nothing else.
 func preparePrivateRepo(ctx context.Context, repo, wt, at string) error {
+	recordTrustedClone(repo, wt)
 	if err := preservePrivateIdentity(ctx, repo, wt); err != nil {
 		return err
 	}

@@ -3,6 +3,7 @@
 package team
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -13,8 +14,26 @@ var fsboxToolPath = "/usr/bin/sandbox-exec"
 // sandboxArgv wraps argv in a macOS sandbox profile that allows normal
 // engineering activity but denies all file writes except the working
 // directory, the extra writable directories and the basic device nodes.
+// sandboxPreflight is a no-op on macOS: the sandbox prefix is applied
+// synchronously and its failure is already reported at launch.
+func sandboxPreflight() error { return nil }
+
 func sandboxArgv(argv []string, dir string, writable []string) ([]string, error) {
 	return sandboxArgvReadOnly(argv, dir, writable, false)
+}
+
+func sandboxArgvEnvReadOnly(_ context.Context, argv []string, dir string, writable, _ []string, readOnlyDir bool) ([]string, error) {
+	return sandboxArgvReadOnly(argv, dir, writable, readOnlyDir)
+}
+
+// sandboxArgvCommandReadOnly builds the macOS sandbox prefix and returns the
+// exact inner argv it wraps; macOS keeps the original argv spelling.
+func sandboxArgvCommandReadOnly(_ context.Context, argv []string, dir string, writable, env []string, readOnlyDir bool) ([]string, []string, error) {
+	boxed, err := sandboxArgvEnvReadOnly(context.Background(), argv, dir, writable, env, readOnlyDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	return boxed, append([]string(nil), argv...), nil
 }
 
 func sandboxArgvReadOnly(argv []string, dir string, writable []string, readOnlyDir bool) ([]string, error) {

@@ -2,43 +2,301 @@
 
 package team
 
-import "path/filepath"
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 
+	"github.com/ai-daming/clickvibe/apps/internal/fsbox"
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
+)
+
+// fsboxToolPath is the isolation executable the Team wrapper checks and
+// names. Production uses bubblewrap; tests replace it with a transparent
+// stand-in or a missing path to exercise the fail-closed/recovery contract.
 var fsboxToolPath = "/usr/bin/bwrap"
 
-// sandboxArgv wraps argv in a bubblewrap sandbox with a read-only root, its
-// own PID/proc/dev namespaces and a writable /dev/shm, while keeping network
-// access. Only the working directory and extra writable directories are
-// writable; /tmp is left as part of the read-only root and TMPDIR is not set.
+// sandboxArgv wraps argv in the shared Linux filesystem isolation primitive
+// (fsbox) under a synthetic root. Every host path the command or its
+// descendants may see is an explicit grant composed from trusted #1015
+// inputs: the working copy and its existing writable directories, the
+// selected tool and verified companion roots from the controlled PATH,
+// recorded #1015 profile-link sources, trusted private-clone provenance, the
+// selected TLS trust files and the system runtime. Unrelated host paths stay
+// invisible.
 func sandboxArgv(argv []string, dir string, writable []string) ([]string, error) {
-	return sandboxArgvReadOnly(argv, dir, writable, false)
+	return sandboxArgvEnvReadOnly(context.Background(), argv, dir, writable, procBaseEnv(), false)
 }
 
 func sandboxArgvReadOnly(argv []string, dir string, writable []string, readOnlyDir bool) ([]string, error) {
-	paths, err := sandboxPathsReadOnly(argv, dir, writable, readOnlyDir)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkSandboxExecutable(fsboxToolPath); err != nil {
-		return nil, err
-	}
-	out := []string{
-		fsboxToolPath,
-		"--die-with-parent",
-		"--unshare-pid",
-		"--ro-bind", "/", "/",
-		"--proc", "/proc",
-		"--dev", "/dev",
-		"--tmpfs", "/dev/shm",
-		"--chdir", paths.dir,
-	}
-	for _, d := range paths.writable {
-		out = append(out, "--bind", d, d)
-	}
-	out = append(out, "--")
-	return append(out, argv...), nil
+	return sandboxArgvEnvReadOnly(context.Background(), argv, dir, writable, procBaseEnv(), readOnlyDir)
 }
 
-func expectedSandboxPath(clean string) (string, error) {
-	return filepath.Clean(clean), nil
+func sandboxArgvEnvReadOnly(ctx context.Context, argv []string, dir string, writable, env []string, readOnlyDir bool) ([]string, error) {
+	boxed, _, err := sandboxArgvCommandReadOnly(ctx, argv, dir, writable, env, readOnlyDir)
+	return boxed, err
+}
+
+// sandboxArgvCommandReadOnly builds the bubblewrap prefix and returns the
+// effective inner argv. A resolved absolute symlink executable whose alias
+// path is not itself visible is invoked by its real target inside the
+// sandbox; bare and checkout-relative spellings stay unchanged, so PATH
+// lookup and existing argv[0] conventions keep working.
+func sandboxArgvCommandReadOnly(ctx context.Context, argv []string, dir string, writable, env []string, readOnlyDir bool) ([]string, []string, error) {
+	if err := linuxCheckSandboxToolPath(); err != nil {
+		return nil, nil, err
+	}
+	paths, err := sandboxPathsReadOnly(argv, dir, writable, readOnlyDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	if env == nil {
+		env = procBaseEnv()
+	}
+	spec, runArgv, err := linuxSandboxSpec(ctx, argv, paths, env, readOnlyDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	boxed, err := fsbox.Argv(runArgv, spec)
+	if err != nil {
+		return nil, nil, err
+	}
+	if fsboxToolPath != "/usr/bin/bwrap" {
+		boxed[0] = fsboxToolPath
+	}
+	return boxed, runArgv, nil
+}
+
+// linuxCheckSandboxToolPath keeps the Team test stand-in/refusal contract:
+// the production path is validated by fsbox.Argv (with its full actionable
+// diagnostics), while an injected path (stand-in or missing tool) is
+// validated here before any command is built.
+func linuxCheckSandboxToolPath() error {
+	if fsboxToolPath == "/usr/bin/bwrap" {
+		return nil
+	}
+	if err := checkSandboxExecutable(fsboxToolPath); err != nil {
+		return fmt.Errorf("%w; install bubblewrap (the bwrap binary, e.g. /usr/bin/bwrap), check /proc/sys/user/max_user_namespaces, kernel.unprivileged_userns_clone and any AppArmor restriction on unprivileged user namespaces, then re-run the launch; the command must not run without isolation", err)
+	}
+	return nil
+}
+
+// linuxSandboxPreflight proves the real isolation primitive can run on this
+// host before a top-level entry starts work, producing the actionable
+// component/permission/re-check diagnostic instead of a mid-run failure. The
+// injected test stand-in skips the real probe.
+func sandboxPreflight() error {
+	if fsboxToolPath != "/usr/bin/bwrap" {
+		return linuxCheckSandboxToolPath()
+	}
+	return fsbox.Available()
+}
+
+// linuxSystemRuntimePath reports whether p is already part of the closed
+// system runtime the sandbox binds automatically.
+func linuxSystemRuntimePath(p string) bool {
+	for _, root := range []string{"/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64"} {
+		if p == root || containsPath(root, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func linuxEnvToolPath(env []string) []string {
+	raw := ""
+	found := false
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && envKey(k) == "PATH" {
+			raw, found = v, true
+		}
+	}
+	if !found || raw == "" {
+		return procControlledPath()
+	}
+	return filepath.SplitList(raw)
+}
+
+// linuxResolveSelection resolves argv[0] without trusting an unverified
+// relative name: a bare command is looked up in the trusted controlled PATH
+// only, a checkout-relative path is joined to the authorized worktree, and
+// an absolute path stays as spelled (LinuxToolMounts decides whether that
+// absolute selection is authorized).
+func linuxResolveSelection(name, work string, toolPath []string) (string, error) {
+	if name == "" {
+		return "", errors.New("empty executable")
+	}
+	if filepath.IsAbs(name) {
+		return filepath.Clean(name), nil
+	}
+	if strings.ContainsRune(name, '/') {
+		return filepath.Clean(filepath.Join(work, name)), nil
+	}
+	p, err := procenv.ExecutableLookup(name, toolPath)
+	if err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
+type linuxMount struct {
+	host string
+	box  string
+	dir  bool
+}
+
+// linuxSandboxSpec composes the complete fsbox Spec from the trusted launch
+// inputs and returns the effective inner argv (possibly rewritten to the
+// real target when an absolute alias spelling cannot be materialized).
+func linuxSandboxSpec(ctx context.Context, argv []string, paths sandboxLayout, env []string, readOnlyDir bool) (fsbox.Spec, []string, error) {
+	if len(argv) == 0 {
+		return fsbox.Spec{}, nil, errors.New("sandbox: empty argv")
+	}
+	toolPath := linuxEnvToolPath(env)
+	selected, err := linuxResolveSelection(argv[0], paths.dir, toolPath)
+	if err != nil {
+		return fsbox.Spec{}, nil, fmt.Errorf("filesystem isolation: resolve selected executable: %w", err)
+	}
+	tool, err := procenv.LinuxToolMounts(selected, paths.dir, toolPath, nil, sandboxTrustedSelectionFromContext(ctx))
+	if err != nil {
+		return fsbox.Spec{}, nil, fmt.Errorf("filesystem isolation: %w", err)
+	}
+
+	// Exact trusted grants: the trusted private-clone object directories
+	// attached by the git boundary and the profile-link sources recorded by
+	// the #1015 CLI provisioning step. Absent optional profile sources are
+	// skipped individually; every other exact grant must resolve.
+	exact := make([]string, 0, len(sandboxReadOnlyFromContext(ctx))+4)
+	exact = append(exact, sandboxReadOnlyFromContext(ctx)...)
+	for _, src := range trustedCLIStateReadOnly(env) {
+		if _, serr := os.Lstat(src); serr == nil {
+			exact = append(exact, src)
+		}
+	}
+	var mounts []linuxMount
+	if len(exact) > 0 {
+		ms, merr := procenv.LinuxExactMounts(exact)
+		if merr != nil {
+			return fsbox.Spec{}, nil, fmt.Errorf("filesystem isolation: %w", merr)
+		}
+		for _, m := range ms {
+			mounts = append(mounts, linuxMount{host: m.Host, box: m.Box, dir: linuxIsDir(m.Host)})
+		}
+	}
+	tlsMounts, err := procenv.LinuxTLSMounts(env)
+	if err != nil {
+		return fsbox.Spec{}, nil, fmt.Errorf("filesystem isolation: %w", err)
+	}
+	for _, m := range tlsMounts {
+		mounts = append(mounts, linuxMount{host: m.Host, box: m.Box, dir: linuxIsDir(m.Host)})
+	}
+	for _, m := range tool.Mounts {
+		mounts = append(mounts, linuxMount{host: m.Host, box: m.Box, dir: linuxIsDir(m.Host)})
+	}
+
+	writable := paths.writable
+	var extras []string
+	if !readOnlyDir && len(writable) > 0 && writable[0] == paths.dir {
+		extras = append(extras, writable[1:]...)
+	} else {
+		extras = append(extras, writable...)
+	}
+	coveredByWritable := func(box string) bool {
+		if containsPath(paths.dir, box) {
+			return true // the worktree itself is already bound (rw or ro)
+		}
+		for _, w := range extras {
+			if containsPath(w, box) {
+				return true
+			}
+		}
+		return false
+	}
+	merged, err := linuxMergeMounts(mounts, coveredByWritable)
+	if err != nil {
+		return fsbox.Spec{}, nil, fmt.Errorf("filesystem isolation: %w", err)
+	}
+	spec := fsbox.Spec{
+		Dir:           paths.dir,
+		ReadOnlyDir:   readOnlyDir,
+		Writable:      extras,
+		SystemRuntime: true,
+	}
+	for _, m := range merged {
+		if m.host == m.box {
+			spec.ReadOnly = append(spec.ReadOnly, m.host)
+		} else {
+			spec.Aliases = append(spec.Aliases, fsbox.Alias{Host: m.host, Box: m.box})
+		}
+	}
+	runArgv := append([]string(nil), argv...)
+	if filepath.IsAbs(argv[0]) && tool.Executable != "" && tool.Executable != argv[0] {
+		runArgv[0] = tool.Executable
+	}
+	return spec, runArgv, nil
+}
+
+func linuxIsDir(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.IsDir()
+}
+
+// linuxMergeMounts deduplicates trusted read-only mounts, omits entries the
+// worktree or a writable grant already exposes (including their writable
+// nested shadows), and skips paths covered by the system runtime. A
+// directory mount supersedes narrower mounts that share its host/box
+// relative layout so no mountpoint is created on a read-only bind; a real
+// conflict on the same box path fails closed.
+func linuxMergeMounts(mounts []linuxMount, coveredByWritable func(string) bool) ([]linuxMount, error) {
+	var out []linuxMount
+	byBox := map[string]linuxMount{}
+	for _, m := range mounts {
+		if m.host == "" || m.box == "" {
+			continue
+		}
+		if coveredByWritable(m.box) {
+			continue
+		}
+		if m.host == m.box && linuxSystemRuntimePath(m.box) {
+			continue
+		}
+		if existing, ok := byBox[m.box]; ok {
+			if existing.host == m.host {
+				continue
+			}
+			return nil, fmt.Errorf("sandbox box path %q is bound from two hosts (%q and %q)", m.box, existing.host, m.host)
+		}
+		// Skip a child already visible through a bound directory with the
+		// same relative layout; never mount inside a read-only directory bind.
+		covered, removed := false, false
+		kept := out[:0]
+		for _, e := range out {
+			if e.dir && containsPath(e.box, m.box) && containsPath(e.host, m.host) {
+				if strings.TrimPrefix(m.box, e.box) == strings.TrimPrefix(m.host, e.host) {
+					covered = true
+					break
+				}
+			}
+			if m.dir && containsPath(m.box, e.box) && containsPath(m.host, e.host) &&
+				strings.TrimPrefix(e.box, m.box) == strings.TrimPrefix(e.host, m.host) {
+				delete(byBox, e.box)
+				removed = true
+				continue
+			}
+			kept = append(kept, e)
+		}
+		if covered {
+			continue
+		}
+		if removed {
+			out = kept
+		}
+		out = append(out, m)
+		byBox[m.box] = m
+	}
+	return out, nil
 }

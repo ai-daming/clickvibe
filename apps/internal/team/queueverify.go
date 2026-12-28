@@ -42,6 +42,9 @@ import (
 // QueueVerify executes one merge-queue re-verification job. dir is the
 // claim's private runtime directory, including its local repository.
 func QueueVerify(ctx context.Context, job protocol.Job, models protocol.Models, dir string, sink protocol.Sink) (protocol.Result, error) {
+	if err := sandboxPreflight(); err != nil {
+		return protocol.Result{}, err
+	}
 	if sink == nil {
 		return protocol.Result{}, fmt.Errorf("queue verify: nil sink")
 	}
@@ -95,6 +98,8 @@ func QueueVerify(ctx context.Context, job protocol.Job, models protocol.Models, 
 	}
 	defer func() {
 		_ = os.RemoveAll(wt)
+		forgetTrustedClone(wt)
+		forgetCLIStateSources(wt)
 	}()
 
 	// A composite re-verification carries an earlier accepted synthesis of
