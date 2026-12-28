@@ -837,21 +837,24 @@ func (s *Server) afterReview(ctx context.Context, pr p.Project, i p.Issue, d *de
 func (d *decision) gatePR() p.PR {
 	x, w := d.Delivery, d.Wait
 	pr := x.PR
+	// An interrupted check cannot establish an empty successful rollup.
+	if w != nil && w.Stage == interruptedChecks {
+		pr.CIRecheck = false
+		return pr
+	}
 	pr.CIRecheck = (w != nil && !w.Progress && (w.isCI() || w.CIPolls > 0)) || (x.Manual && x.Authorized && x.GatePassed)
 	return pr
 }
 
-// A cancelled or timed-out run needs attention, not a code repair.
-// Release the queue position and resume through the same gate.
-func (s *Server) pauseInterruptedCI(ctx context.Context, pr p.Project, i p.Issue, d *decision, err error) error {
+// An interruption never authorizes rerunning a workflow. Release the lane
+// and observe the same candidate for a replacement result under the normal
+// external-failure budget. The original gate still decides what may follow.
+func (s *Server) observeInterruptedCI(ctx context.Context, pr p.Project, i p.Issue, d *decision, err error) error {
 	laneClear(d)
-	d.Wait = nil
-	d.Hold = "paused"
+	d.Hold = "blocked"
 	d.clearResult()
-	d.Detail = p.Diagnostic("托管 CI 未完成，请在 GitHub 核对并重跑后恢复：" + Safe(err))
-	s.auditDelivery(pr, i, d, "checks", attemptPaused, d.Detail)
-	s.applyLeaseRunToDecision(d, s.issueLeaseKey(pr.Name, i.ID), s.now())
-	return d.save(ctx, pr, i.ID)
+	failure := p.WaitFailure{Stage: interruptedChecks, Reason: Safe(err)}
+	return s.armWaitUntil(ctx, pr, i, d, "checks", failure, proofPreWrite, time.Time{}, true, d.Delivery.Pending == "gate")
 }
 
 // approvalGate reads the hosted-CI verdict of the exact candidate before
@@ -893,7 +896,7 @@ func (s *Server) approvalGate(ctx context.Context, pr p.Project, i p.Issue, d *d
 	}
 	if ci.CIState() == "interrupted" {
 		x.Pending = "gate"
-		return s.pauseInterruptedCI(ctx, pr, i, d, err)
+		return s.observeInterruptedCI(ctx, pr, i, d, err)
 	}
 	if ci.CIState() == "pending" {
 		x.Pending = "gate"
@@ -1293,7 +1296,8 @@ func (s *Server) landLocked(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	if errors.As(writeErr, &ci) {
 		x.Pending = ""
 		if ci.CIState() == "interrupted" {
-			return false, s.pauseInterruptedCI(ctx, pr, i, d, writeErr)
+			x.Pending = "checks"
+			return false, s.observeInterruptedCI(ctx, pr, i, d, writeErr)
 		}
 		if ci.CIState() == "pending" {
 			x.Pending = "checks"

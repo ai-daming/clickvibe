@@ -85,7 +85,15 @@ func TestAutomaticDeliveryDifferentMerges(t *testing.T) {
 	local := merge(tree, seed.head, j.Base)
 	ref := "refs/heads/" + j.Branch
 	gitTest(t, pr.Path, "update-ref", ref, local)
-	for _, remote := range []string{merge(tree, j.Base, seed.head), merge(gitTest(t, pr.Path, "rev-parse", j.Base+"^{tree}"), seed.head, j.Base)} {
+	// Both seed commits have the same empty tree. Put a real entry in
+	// the other tree so the test never depends on commit timestamps.
+	blob := gitTest(t, pr.Path, "hash-object", "-w", "--stdin")
+	gitTest(t, pr.Path, "update-index", "--add", "--cacheinfo", "100644,"+blob+",other.txt")
+	other := gitTest(t, pr.Path, "write-tree")
+	if other == tree {
+		t.Fatal("fixture did not change the tree")
+	}
+	for _, remote := range []string{merge(tree, j.Base, seed.head), merge(other, seed.head, j.Base)} {
 		got, err := alignMerge(t.Context(), pr, f, j.Branch, local, p.PR{ID: "pr", Branch: j.Branch, Head: remote})
 		if err != nil || got != local || gitTest(t, pr.Path, "rev-parse", ref) != local {
 			t.Fatalf("changed merge must stay separate: %s %v", got, err)

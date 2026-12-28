@@ -110,8 +110,12 @@ func TestFailedStartAndStaleAction(t *testing.T) {
 		t.Fatal(e)
 	}
 	note := nextNotice(t, ch)
-	if strings.Contains(note.Text, "开始干活") || !strings.Contains(note.Text, "workspace not ready") || !strings.Contains(note.Text, "答复") {
+	if strings.Contains(note.Text, "开始干活") || !strings.Contains(note.Text, "workspace not ready") || !strings.Contains(note.Text, "执行失败") || strings.Contains(note.Text, "答复") {
 		t.Fatal(note)
+	}
+	it, err := s.Item(ctx, pr.Name, j.Issue.ID)
+	if err != nil || it.Progress.Stage != "执行失败" || strings.Contains(it.Progress.Pulse, "答复") || !strings.Contains(it.Progress.Pulse, "workspace not ready") {
+		t.Fatal(it, err)
 	}
 	a := p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "resume", ExpectedStatus: "needs_input"}
 	if e := s.Act(ctx, a); e != nil {

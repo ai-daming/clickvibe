@@ -790,8 +790,6 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 			x.Detail = p.Diagnostic(x.Detail)
 		}
 	}
-	summary := progress(view, l.snapshot, l.observed, d.Rounds)
-	x.Progress = &summary
 	// The structured result fact (#876) rides only on the current hold it
 	// describes: the stored result on a needs_input hold, or the active Lead
 	// question while running. Only a verified no-change closure
@@ -804,6 +802,9 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 	case view.Status == "running" && x.QuestionID != "":
 		x.Result = &p.ResultFact{Kind: p.ResultNeedsInput, WaitID: x.QuestionID}
 	}
+	view.Result = x.Result
+	summary := progress(view, l.snapshot, l.observed, d.Rounds)
+	x.Progress = &summary
 	// Run timing (issue #677): the settled total is authoritative even
 	// outside the running view (a closed or parked card keeps its total);
 	// the current round's closed segments ride on the live lease and the

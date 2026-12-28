@@ -79,7 +79,7 @@ func TestHostedChecksEmptyObservationSurvivesRestart(t *testing.T) {
 	}
 }
 
-func TestHostedChecksInterruptionPausesWithoutRepair(t *testing.T) {
+func TestHostedChecksInterruptionRecoversWithoutResume(t *testing.T) {
 	t.Parallel()
 	for _, manual := range []bool{false, true} {
 		s, f, pr, _ := setup(t, manual)
@@ -91,24 +91,30 @@ func TestHostedChecksInterruptionPausesWithoutRepair(t *testing.T) {
 			t.Fatal(err)
 		}
 		d := readDecisionOr(t, ctx, pr, j.Issue.ID)
-		if d.Hold != "paused" || d.Lane != nil || d.Wait != nil || d.CIFixes != 0 || f.merges != 0 || !strings.Contains(d.Detail, "interrupted") {
-			t.Fatalf("manual %v: %+v", manual, d)
-		}
-		h.interrupted = false
-		if err := s.Act(ctx, p.Action{Action: "resume", Project: pr.Name, Issue: j.Issue.ID}); err != nil {
-			t.Fatal(err)
-		}
 		wantStage := "gate"
 		if !manual {
 			wantStage = "checks"
-			if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
-				t.Fatal(job, err)
-			}
+		}
+		if d.Hold != "blocked" || d.Delivery.Pending != wantStage || d.Lane != nil || d.Wait == nil || d.CIFixes != 0 || f.merges != 0 || !strings.Contains(d.Detail, "interrupted") {
+			t.Fatalf("manual %v: %+v", manual, d)
+		}
+		if it := s.item(pr.Name, j.Issue, d); it.Progress.NeedsAction || strings.Contains(it.Reply(), "等待你的答复") {
+			t.Fatal(it)
+		}
+		if _, err := s.Claim(ctx); err != nil || len(h.reads) != 1 {
+			t.Fatalf("read before backoff: %v %v", h.reads, err)
+		}
+		h.interrupted = false
+		h.verdict = "pending"
+		s.now = func() time.Time { return d.Wait.Next.Add(time.Second) }
+		if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
+			t.Fatal(job, err)
 		}
 		d = readDecisionOr(t, ctx, pr, j.Issue.ID)
-		if d.Hold != "blocked" || d.Delivery.Pending != wantStage || d.Wait == nil || f.merges != 0 {
-			t.Fatal("resume must recheck CI", d)
+		if d.Hold != "blocked" || d.Delivery.Pending != wantStage || d.Wait == nil || !d.Wait.isCI() || f.merges != 0 || d.CIFixes != 0 {
+			t.Fatalf("a rerun must still pass CI: %+v", d)
 		}
+		h.verdict = ""
 		s.now = func() time.Time { return d.Wait.Next.Add(time.Second) }
 		if job, err := s.Claim(ctx); err != nil || job.Claim != "" {
 			t.Fatal(job, err)
@@ -121,5 +127,30 @@ func TestHostedChecksInterruptionPausesWithoutRepair(t *testing.T) {
 		if f.merges != 1 || !f.issues[0].Closed {
 			t.Fatal("delivery did not recover", h.reads)
 		}
+	}
+}
+
+func TestHostedChecksInterruptionBounded(t *testing.T) {
+	s, f, pr, _ := setup(t, false)
+	h := &observingHost{fixture: f, interrupted: true}
+	s.hosts[pr.Name] = h
+	ctx := t.Context()
+	j, r := ready(t, s)
+	if err := s.Finish(ctx, j.Claim, r); err != nil {
+		t.Fatal(err)
+	}
+	for range maxWaitCount {
+		d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+		if d.Wait == nil || d.Hold != "blocked" || d.Lane != nil {
+			t.Fatal(d)
+		}
+		s.now = func() time.Time { return d.Wait.Next }
+		if _, err := s.Claim(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+	if d.Hold != "paused" || d.CIFixes != 0 || f.merges != 0 || len(h.reads) != maxWaitCount+1 || !strings.Contains(d.Detail, "interrupted") {
+		t.Fatalf("unresolved interruption must stop: %+v %v", d, h.reads)
 	}
 }
