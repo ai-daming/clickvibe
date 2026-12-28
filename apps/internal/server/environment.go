@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/checkenv"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -33,6 +34,13 @@ import (
 // the partial bytes with Complete=false, and any other failure keeps its
 // wrapped error.
 type claimEnvReader struct{ snap *intakeSnapshot }
+
+// claimEnvBudget bounds the whole advisory recognition pass — snapshot and
+// every declared-file read together — instead of letting each git read's
+// own cap accumulate against the claim. Exhausting the budget is the same
+// fail-open skip as any other snapshot failure: a bounded diagnostic, never
+// a claim error, and the real checks are untouched.
+const claimEnvBudget = 15 * time.Second
 
 func (r claimEnvReader) Read(ctx context.Context, path string) (checkenv.File, error) {
 	if err := ctx.Err(); err != nil {
@@ -89,6 +97,10 @@ func (s *Server) claimEnvironment(ctx context.Context, pr p.Project, issue strin
 	if len(entries) == 0 {
 		return
 	}
+	// One overall deadline for all advisory reads below; the per-git cap
+	// stays as the tighter inner bound but no longer stacks per read.
+	ctx, cancel := context.WithTimeout(ctx, claimEnvBudget)
+	defer cancel()
 	snap, err := s.fixedCommitSnapshot(ctx, pr, base)
 	if err != nil {
 		slog.Warn("claim environment recognition skipped",
@@ -103,13 +115,21 @@ func (s *Server) claimEnvironment(ctx context.Context, pr p.Project, issue strin
 	slog.Info("claim environment facts",
 		"project", pr.Name, "issue", issue, "base", base,
 		"diagnostic", p.Diagnostic(renderEnvSnapshot(snapshot)))
+	// Each conflict travels as its own bounded redacted line, independent
+	// of the facts output: a long facts line can never truncate away the
+	// file and entry a conflict needs in order to be located.
+	for _, c := range snapshot.Conflicts {
+		slog.Warn("claim environment conflict",
+			"project", pr.Name, "issue", issue, "base", base,
+			"diagnostic", p.Diagnostic(renderEnvConflict(c)))
+	}
 }
 
-// renderEnvSnapshot folds one snapshot into a single bounded diagnostic
-// line. Facts keep tool, constraint, file and entry; conflicts keep the
-// disagreeing facts' origins; unknowns keep their cause — so a conflict
-// names the file and entry it belongs to and "not yet known" is never
-// worded as a missing requirement.
+// renderEnvSnapshot folds a snapshot's facts and unknowns into a single
+// bounded diagnostic line. Facts keep tool, constraint, file and entry;
+// unknowns keep their cause — so "not yet known" is never worded as a
+// missing requirement. Conflicts render separately per conflict
+// (renderEnvConflict) so their origins survive any truncation.
 func renderEnvSnapshot(snapshot checkenv.Snapshot) string {
 	var b strings.Builder
 	for _, f := range snapshot.Facts {
@@ -125,17 +145,6 @@ func renderEnvSnapshot(snapshot checkenv.Snapshot) string {
 		}
 		b.WriteString("; ")
 	}
-	for _, c := range snapshot.Conflicts {
-		b.WriteString("conflict")
-		for _, f := range c.Facts {
-			fmt.Fprintf(&b, " [%s@%s entry %d: %s]",
-				f.Tool, f.Origin.File, f.Origin.Entry, f.Constraint)
-		}
-		if c.Note != "" {
-			fmt.Fprintf(&b, " (%s)", c.Note)
-		}
-		b.WriteString("; ")
-	}
 	for _, u := range snapshot.Unknowns {
 		fmt.Fprintf(&b, "unknown %s cause=%s", u.Tool, u.Cause)
 		if u.Origin.File != "" {
@@ -147,4 +156,20 @@ func renderEnvSnapshot(snapshot checkenv.Snapshot) string {
 		b.WriteString("; ")
 	}
 	return strings.TrimSpace(strings.TrimSuffix(b.String(), "; "))
+}
+
+// renderEnvConflict renders one conflict as a single bounded line that
+// names every disagreeing fact's file and entry, plus the resolver's note.
+// The caller redacts and bounds it with p.Diagnostic per line.
+func renderEnvConflict(c checkenv.Conflict) string {
+	var b strings.Builder
+	b.WriteString("conflict")
+	for _, f := range c.Facts {
+		fmt.Fprintf(&b, " [%s@%s entry %d: %s]",
+			f.Tool, f.Origin.File, f.Origin.Entry, f.Constraint)
+	}
+	if c.Note != "" {
+		fmt.Fprintf(&b, " (%s)", c.Note)
+	}
+	return b.String()
 }

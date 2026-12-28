@@ -107,11 +107,13 @@ func TestRenderEnvSnapshotKeepsOrigins(t *testing.T) {
 	for _, want := range []string{
 		"node kind=hard constraint=20.11.0 file=.node-version entry=0",
 		"unknown node cause=missing file=missing/.node-version entry=1",
-		"conflict [node@a/.node-version entry 0: 18] [node@b/.node-version entry 1: 20]",
 	} {
 		if !strings.Contains(line, want) {
 			t.Fatalf("diagnostic %q lacks %q", line, want)
 		}
+	}
+	if strings.Contains(line, "conflict") {
+		t.Fatalf("facts line must not fold conflicts: %q", line)
 	}
 	if strings.Contains(line, "\n") {
 		t.Fatalf("diagnostic must stay single-line: %q", line)
@@ -119,6 +121,51 @@ func TestRenderEnvSnapshotKeepsOrigins(t *testing.T) {
 	// Empty snapshot renders empty, not a fabricated fact.
 	if got := strings.TrimSpace(renderEnvSnapshot(checkenv.Snapshot{})); got != "" {
 		t.Fatalf("empty snapshot renders %q", got)
+	}
+}
+
+func TestRenderEnvConflictKeepsOriginsIndependently(t *testing.T) {
+	t.Parallel()
+	// Many long facts: even if the facts line were truncated to its 400-rune
+	// bound, each conflict line must still carry the file and entry needed to
+	// locate the disagreement, and stay within the bound itself.
+	snapshot := checkenv.Snapshot{
+		Facts: []checkenv.Fact{},
+		Conflicts: []checkenv.Conflict{
+			{
+				Facts: []checkenv.Fact{
+					{Kind: checkenv.FactHard, Tool: "node", Constraint: "18", Origin: checkenv.Origin{File: "web/.node-version", Entry: 0}},
+					{Kind: checkenv.FactHard, Tool: "node", Constraint: "20", Origin: checkenv.Origin{File: ".node-version", Entry: 1}},
+				},
+				Note: "version disagrees",
+			},
+			{
+				Facts: []checkenv.Fact{
+					{Kind: checkenv.FactHard, Tool: "python", Constraint: "3.11", Origin: checkenv.Origin{File: "scripts/.python-version", Entry: 2}},
+					{Kind: checkenv.FactHard, Tool: "python", Constraint: "3.9", Origin: checkenv.Origin{File: "scripts/requirements.txt", Entry: 2}},
+				},
+			},
+		},
+	}
+	for i, c := range snapshot.Conflicts {
+		line := p.Diagnostic(renderEnvConflict(c))
+		if strings.Contains(line, "\n") {
+			t.Fatalf("conflict %d must stay single-line: %q", i, line)
+		}
+		if r := []rune(line); len(r) > 401 {
+			t.Fatalf("conflict %d exceeds the diagnostic bound: %d runes", i, len(r))
+		}
+		for _, f := range c.Facts {
+			want := f.Origin.File
+			if !strings.Contains(line, want) || !strings.Contains(line, f.Constraint) {
+				t.Fatalf("conflict %d %q lacks origin %s/%s", i, line, want, f.Constraint)
+			}
+		}
+	}
+	// The facts line never truncates away the conflict's sources: they are
+	// separate lines by construction, and an empty conflict renders safely.
+	if got := renderEnvConflict(checkenv.Conflict{}); got != "conflict" {
+		t.Fatalf("empty conflict renders %q", got)
 	}
 }
 
@@ -137,6 +184,16 @@ func TestClaimEnvironmentFailOpen(t *testing.T) {
 	write(t, pr.Path, ".node-version", "20\n")
 	base := commitAll(t, pr)
 	s.claimEnvironment(ctx, p.Project{
+		Name:   pr.Name,
+		Checks: [][]string{{"npm", "ci"}},
+	}, "1020", base)
+
+	// An already-exhausted advisory budget (here an expired parent context,
+	// the same deadline mechanism the claim pass applies) skips recognition
+	// fail-open: bounded diagnostic, the claim itself is never blocked.
+	expired, cancel := context.WithCancel(ctx)
+	cancel()
+	s.claimEnvironment(expired, p.Project{
 		Name:   pr.Name,
 		Checks: [][]string{{"npm", "ci"}},
 	}, "1020", base)
