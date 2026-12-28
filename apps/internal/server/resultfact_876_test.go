@@ -381,14 +381,14 @@ func TestLaterNeedsInputHoldsDoNotExposeStaleResultFact(t *testing.T) {
 		}
 		return s, f, pr, j, d
 	}
-	assertCleared := func(t *testing.T, s *Server, pr p.Project, id string) {
+	assertCleared := func(t *testing.T, s *Server, pr p.Project, id, status string) {
 		t.Helper()
 		d, err := readDecision(ctx, pr, id)
 		if err != nil || d.Result != nil {
 			t.Fatalf("stored result must be cleared: %+v %v", d.Result, err)
 		}
 		it, err := s.Item(ctx, pr.Name, id)
-		if err != nil || it.Status != "needs_input" || it.Result != nil {
+		if err != nil || it.Status != status || it.Result != nil {
 			t.Fatalf("stale fact exposed on current hold: %+v %v", it.Result, err)
 		}
 	}
@@ -398,14 +398,14 @@ func TestLaterNeedsInputHoldsDoNotExposeStaleResultFact(t *testing.T) {
 		if err := s.uncertain(pr, j.Issue, &d, errors.New("publish response lost")); err == nil {
 			t.Fatal("uncertain must report the unconfirmed write")
 		}
-		assertCleared(t, s, pr, j.Issue.ID)
+		assertCleared(t, s, pr, j.Issue.ID, "blocked")
 	})
 	t.Run("rest gate read refusal", func(t *testing.T) {
 		s, _, pr, j, d := seedFailed(t)
 		if err := s.restGateRead(ctx, pr, j.Issue, &d, errors.New("gate read refused")); err == nil {
 			t.Fatal("restGateRead must report the refusal")
 		}
-		assertCleared(t, s, pr, j.Issue.ID)
+		assertCleared(t, s, pr, j.Issue.ID, "needs_input")
 	})
 	t.Run("prepare closed prior PR", func(t *testing.T) {
 		s, f, pr, j, d := seedFailed(t)
@@ -415,14 +415,14 @@ func TestLaterNeedsInputHoldsDoNotExposeStaleResultFact(t *testing.T) {
 		if _, err := s.prepare(ctx, pr, j.Issue, d); err != nil {
 			t.Fatal(err)
 		}
-		assertCleared(t, s, pr, j.Issue.ID)
+		assertCleared(t, s, pr, j.Issue.ID, "needs_input")
 	})
 	t.Run("lane resolves externally merged", func(t *testing.T) {
 		s, _, pr, j, d := seedFailed(t)
 		if err := s.laneResolveDelivered(ctx, pr, j.Issue, &d, p.PR{Merged: true}); err != nil {
 			t.Fatal(err)
 		}
-		assertCleared(t, s, pr, j.Issue.ID)
+		assertCleared(t, s, pr, j.Issue.ID, "needs_input")
 	})
 	t.Run("historical later detail rewrite", func(t *testing.T) {
 		s, _, pr, j, d := seedFailed(t)

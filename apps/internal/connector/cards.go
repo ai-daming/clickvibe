@@ -364,21 +364,20 @@ func resultView(item protocol.Item) (color, title, fact, ph, sub string) {
 		color, title, ph, sub = "orange", "需要你的答复", "输入答复", "提交答复并继续"
 		fact = item.Detail
 	case item.Result == nil || item.Result.Kind == "":
-		// Unclassified: keep the legacy wording, facts and existing legal ops
-		// exactly as before — the legacy Detail is never echoed.
-		color, title, ph, sub = "orange", "等待你的输入", "补充答复，让开发继续", "提交补充并继续"
+		// Legacy items keep their optional feedback control. Detail alone
+		// cannot establish a question.
+		color, title, ph, sub = "orange", "待核实", "补充说明", "补充说明并恢复"
 		if item.Status == "paused" {
 			title, color = "已暂停", "grey"
 		}
-	case item.Result.Kind == protocol.ResultNeedsInput && item.Result.Question != "":
+	case item.Result.HasQuestion():
 		// A real question: show it and what answering does.
 		color, title = "orange", "需要你的答复"
 		fact = "问题：" + item.Result.Question
 		ph, sub = "输入答复", "提交答复并继续"
 	case item.Result.Kind == protocol.ResultNeedsInput:
-		// needs_input without a verified question: show the verified detail,
-		// never an invented question; the existing ops stay.
-		color, title, ph, sub = "orange", "等待你的输入", "补充答复，让开发继续", "提交补充并继续"
+		title, _ = item.HandbackText()
+		color = "orange"
 		if item.Status == "paused" {
 			title, color = "已暂停", "grey"
 		}
@@ -390,12 +389,10 @@ func resultView(item protocol.Item) (color, title, fact, ph, sub string) {
 		// A technical failure: verifiable stage/cause, recovery ops only.
 		color, title = "red", "执行失败"
 		fact = item.Result.Detail
-		ph, sub = "补充处理说明", "补充说明并重试"
 	case item.Result.Kind == protocol.ResultNoChanges:
 		// No change needed: the conclusion and its basis.
 		color, title = "grey", "无需改动"
 		fact = item.Result.Detail
-		ph, sub = "补充说明", "补充说明并恢复"
 	}
 	return
 }
@@ -469,14 +466,15 @@ func (h *feishuHub) cardPayload(item protocol.Item, root string, mentions ...[]s
 		elements = append(elements, map[string]any{"tag": "markdown",
 			"content": "[工单页面](" + u + ")"})
 	}
-	elements = append(elements,
-		map[string]any{"tag": "form", "name": fsCardForm, "elements": []any{
-			map[string]any{"tag": "input", "name": "feedback",
-				"placeholder": map[string]any{"tag": "plain_text", "content": ph}},
-			cardButton("submit_feedback", sub, h.sign(item, root, "reply"), true),
-		}},
-		map[string]any{"tag": "markdown", "content": guide},
-	)
+	if sub != "" {
+		elements = append(elements,
+			map[string]any{"tag": "form", "name": fsCardForm, "elements": []any{
+				map[string]any{"tag": "input", "name": "feedback",
+					"placeholder": map[string]any{"tag": "plain_text", "content": ph}},
+				cardButton("submit_feedback", sub, h.sign(item, root, "reply"), true),
+			}})
+	}
+	elements = append(elements, map[string]any{"tag": "markdown", "content": guide})
 	m := mentionMarkup(ids)
 	if m != "" {
 		elements = append(elements, map[string]any{"tag": "markdown", "content": m})

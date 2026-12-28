@@ -178,7 +178,7 @@ func TestBoundTalkStatusTemplates(t *testing.T) {
 	}{
 		{"running", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "running"}, nil, true},
 		{"available", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "available"}, []string{"#d1", "等待 Team 领取"}, false},
-		{"needs_input", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "needs_input", Detail: "缺少测试账号"}, []string{"#d1", "正在等待你的答复", "缺少测试账号"}, false},
+		{"needs_input", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "needs_input", Detail: "缺少测试账号", Result: &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "q", Question: "缺少测试账号"}}, []string{"#d1", "正在等待你的答复", "缺少测试账号"}, false},
 		{"approval", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "approval", PR: protocol.PR{URL: "https://pr"}}, []string{"#d1", "等待批准合并", "https://pr"}, false},
 		{"paused", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "paused"}, []string{"#d1", "已暂停"}, false},
 		{"closed", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "closed"}, []string{"#d1", "已关闭"}, false},

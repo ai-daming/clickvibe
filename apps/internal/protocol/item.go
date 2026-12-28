@@ -45,7 +45,7 @@ func (it Item) description() string {
 	case "approval":
 		msg = "开发已完成，等待批准合并。"
 	case "needs_input":
-		msg = "正在等待你的答复。"
+		_, msg = it.HandbackText()
 	case "paused":
 		msg = "已暂停。"
 		if it.PR.Merged {
@@ -81,6 +81,8 @@ func (it Item) description() string {
 		msg = "已关闭。"
 		if it.PR.Merged {
 			msg = "已完成。"
+		} else if it.Result != nil && it.Result.Kind == ResultNoChanges {
+			msg = "无需改动，工单已关闭。" + Diagnostic(it.Result.Detail)
 		}
 	default:
 		msg = "状态暂时无法确认。"
@@ -111,4 +113,23 @@ func (it Item) withPRLink(msg string) string {
 		msg += "\n" + it.PR.URL
 	}
 	return msg
+}
+
+// HandbackText derives the progress label and notice from verified facts.
+// The human-readable detail may itself quote a question or an error.
+func (it Item) HandbackText() (stage, notice string) {
+	switch {
+	case it.Proposal != nil:
+		return "提案待确认", "请确认正文修改提案。"
+	case it.Result == nil:
+		return "待核实", "工单已交回，请核实情况。"
+	case it.Result.Kind == ResultFailed:
+		return "执行失败", "执行失败，请核对原因。"
+	case it.Result.Kind == ResultNoChanges:
+		return "无需改动", "团队报告无需改动，尚未确认结单。"
+	case it.Result.HasQuestion():
+		return "等待答复", "正在等待你的答复。"
+	default:
+		return "执行已停止", "执行已停止，请查看原因。"
+	}
 }
