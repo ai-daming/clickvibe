@@ -110,23 +110,33 @@ func (e *Engine) fsSpeakerLabel(appID, chat, openID string) string {
 // p2p, Web, legacy non-attributed and rootless conversations — those keep
 // their own per-conversation session scope unchanged. Caller holds e.mu.
 func feishuSessionKeyLocked(c *conversation) string {
-	if c == nil || c.Kind != "feishu" || c.Bot == "" || c.Chat == "" || c.Root == "" {
+	// Only GROUP-attributed conversations ride the shared topic session: a
+	// P2P conversation also persists a Root (its first message id), but its
+	// identity is fsIDPre+fsChatP2P and the session there stays private to
+	// its single owner — deriving a shared key from Kind/Bot/Chat/Root alone
+	// would leak a private session across a group boundary (#999).
+	if c == nil || c.Kind != "feishu" || c.Bot == "" || c.Chat == "" || c.Root == "" ||
+		!strings.HasPrefix(c.User, fsIDPre+fsChatGrp+":") {
 		return ""
 	}
 	return strings.Join([]string{c.Bot, c.Chat, c.Root}, "\x00")
 }
 
-// markSharedTopicRebuild records that one shared-topic round's model
-// output was not provably disclosed to the topic (reply send failed or
-// stayed unconfirmed, the whole round failed, or no segment was sent at
-// all): the shared native session generation still carries it, so the
-// next round of ANY member of this topic must invalidate that generation
-// (Request.SharedRebuild) instead of resuming a session with undisclosed
-// content. The flag is stored per TOPIC boundary, not per conversation —
-// the next speaker usually writes through a different conversation but
-// resumes the same shared session. P2p, Web and legacy conversations
-// without a shared boundary are a no-op. Safe to call from reply and card
-// paths.
+// markSharedTopicRebuild records that one shared-topic round's session
+// generation may carry content not provably disclosed to the topic. It is
+// persisted BEFORE every shared-topic round's Intake call (the session only
+// starts carrying that round's output once Intake runs), and again on the
+// delivery failure paths (reply send failed or stayed unconfirmed, the
+// whole round failed, no segment was sent at all, intake card/fold not
+// confirmed): the next round of ANY member of this topic must invalidate
+// that generation (Request.SharedRebuild) instead of resuming a session
+// with undisclosed content. The flag is cleared only after a round's full
+// model-output reply is confirmed delivered to the topic (feishu process
+// path; a note-relay receipt never clears it). The flag is stored per TOPIC
+// boundary, not per conversation — the next speaker usually writes through
+// a different conversation but resumes the same shared session. P2p, Web
+// and legacy conversations without a shared boundary are a no-op. Safe to
+// call from reply and card paths.
 func (e *Engine) markSharedTopicRebuild(convID, reason string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -144,6 +154,15 @@ func (e *Engine) markSharedTopicRebuild(convID, reason string) {
 	if err := e.st.save(); err != nil {
 		log.Printf("intake: feishu 共享话题重建标记持久化失败（已保留内存标记）：%v", err)
 	}
+}
+
+// sharedTopicKeyOf resolves one conversation's shared-topic session
+// boundary outside a lock (delivery confirmation runs after the round).
+// Empty for non-shared conversations.
+func (e *Engine) sharedTopicKeyOf(convID string) string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return feishuSessionKeyLocked(e.st.st.Convs[convID])
 }
 
 // pendingSharedRebuildLocked reports a pending shared-session invalidation

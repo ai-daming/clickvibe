@@ -59,6 +59,11 @@ type Turn struct {
 	// no valid「开始开发」button right now.
 	ReadyToDevelop bool   `json:"ready_to_develop,omitempty"`
 	DevRound       string `json:"dev_round,omitempty"`
+	// NoteRelay marks a controlled natural-language handoff round (#999):
+	// the model's output became an issue comment, while the topic reply is
+	// only a system receipt. Confirming that receipt does not disclose the
+	// model output, so the shared-topic pending-disclosure flag stays set.
+	NoteRelay bool `json:"note_relay,omitempty"`
 }
 
 // ConvView is an owner-readable snapshot of a conversation.

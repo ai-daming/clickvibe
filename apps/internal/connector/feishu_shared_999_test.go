@@ -3,6 +3,7 @@ package connector
 import (
 	"encoding/json"
 	"runtime"
+	"time"
 
 	"strings"
 	"testing"
@@ -212,9 +213,18 @@ func TestSharedTopicReplyFailureFlagsRebuild(t *testing.T) {
 		t.Fatalf("second event: %d", res)
 	}
 	_ = ft.feishu.waitReply(t)
-	ft.eng.mu.Lock()
-	cleared := ft.eng.st.st.SharedRebuilds[key] == ""
-	ft.eng.mu.Unlock()
+	// The rebuild flag is dropped only after the reply is confirmed sent,
+	// which is a step after the fake has received that reply; poll briefly
+	// instead of racing the confirmation.
+	cleared := false
+	for i := 0; i < 100 && !cleared; i++ {
+		ft.eng.mu.Lock()
+		cleared = ft.eng.st.st.SharedRebuilds[key] == ""
+		ft.eng.mu.Unlock()
+		if !cleared {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
 	if !cleared {
 		t.Fatalf("member B's round must consume the topic-wide rebuild flag")
 	}

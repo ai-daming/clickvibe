@@ -566,6 +566,12 @@ func (h *feishuHub) process(job fsJob) {
 		reply = []string{"处理失败：" + errMessage(err, h.secrets)}
 	}
 	confirmed := 0
+	segs := 0
+	for _, part := range reply {
+		if part != "" {
+			segs++
+		}
+	}
 	for i, part := range reply {
 		if part == "" {
 			continue
@@ -592,7 +598,7 @@ func (h *feishuHub) process(job fsJob) {
 			// disclosed to the topic, so a shared-topic native session
 			// must not carry this round's output to the next member's
 			// resume: flag the shared generation for rebuild (#999).
-		h.eng.markSharedTopicRebuild(turn.ConversationID, "共享话题回复未确认送达")
+			h.eng.markSharedTopicRebuild(turn.ConversationID, "共享话题回复未确认送达")
 			h.logf("intake: feishu 分段 %d 发送失败，后续分段不再发送：%s", i+1, errMessage(sendErr, h.secrets))
 			break
 		}
@@ -607,6 +613,19 @@ func (h *feishuHub) process(job fsJob) {
 		// model output of this shared round was never disclosed anywhere,
 		// so the session generation must not keep it (#999).
 		h.eng.markSharedTopicRebuild(turn.ConversationID, "共享话题回复没有任何分段确认送达")
+	} else if err == nil && confirmed == segs && !turn.NoteRelay {
+		// Every segment confirmed delivered and the reply carries the
+		// round's actual model output: the shared native session's content
+		// is now fully public to the topic, so the pending-disclosure flag
+		// persisted before the Intake call is dropped (#999). A note-relay
+		// round never clears here: its reply is only a system receipt — the
+		// model output became an issue comment the topic never saw, so the
+		// next round rebuilds the generation. A persist failure restores the
+		// flag (one redundant rebuild) instead of losing the fact; a restart
+		// between this confirmation and the clear is the same safe direction.
+		if key := h.eng.sharedTopicKeyOf(turn.ConversationID); key != "" {
+			h.eng.clearSharedRebuild(key)
+		}
 	}
 	// Per-item download failures never silence the round: every failed
 	// attachment is named (redacted) with its stage so the user can resend

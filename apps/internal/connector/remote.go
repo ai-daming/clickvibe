@@ -653,7 +653,6 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 	// membership alone is injected: a participant's round carries only their
 	// own associations.
 	q.Issues = c.issueIDs()
-	rebuildPending := false
 	// Shared group-topic session boundary (#999): every member's round in a
 	// bound Feishu group topic rides the topic's one shared native session,
 	// bootstrapped only from the disclosable shared transcript below. P2p
@@ -664,13 +663,13 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		// A prior round's model output was not provably disclosed to the
 		// topic: this round asks Intake to rebuild the shared session
 		// generation from the ledger-only transcript (#999). The flag is
-		// topic-scoped — any member's next round consumes it — and is only
-		// dropped after the Intake call below completes: a timeout, a lost
-		// response or a restart keeps it durable, and the idempotent rebuild
-		// then simply runs again.
+		// topic-scoped — any member's next round consumes it — and is
+		// re-persisted for this round before the Intake call below and only
+		// dropped after the round's reply is confirmed delivered: a timeout,
+		// a lost response or a restart keeps it durable, and the idempotent
+		// rebuild then simply runs again.
 		if e.pendingSharedRebuildLocked(key) {
 			q.SharedRebuild = true
-			rebuildPending = true
 		}
 	}
 	if e.archiveEnabledFor(c) {
@@ -744,23 +743,27 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 		return Turn{}, unavailable
 	}
 	q.Scope = scope
+	topicKey := q.SessionKey
 	e.mu.Unlock()
+	if topicKey != "" {
+		// Persist the pending-disclosure fact BEFORE the Intake call that can
+		// advance the shared native session (#999): from the moment Intake
+		// runs, the session generation carries this round's model output,
+		// which is not provably disclosed to the topic until the reply's
+		// confirmed delivery. A restart anywhere between Intake success and
+		// Feishu confirmation must keep the flag durable so the next member's
+		// round rebuilds instead of resuming undisclosed content. Clearing
+		// happens only on confirmed public delivery (feishu process path);
+		// markSharedTopicRebuild keeps the earliest cause when a flag is
+		// already pending, and no-ops for p2p, Web and legacy conversations.
+		e.markSharedTopicRebuild(c.ID, "共享话题本轮模型输出尚未确认公开送达")
+	}
 	start := time.Now()
 	// Real action events from the negotiated NDJSON stream feed this round's
 	// live action stream in arrival order; an Intake answering plain JSON
 	// simply emits nothing.
 	onAction := func(ev dialog.Event) { e.roundEvent(c, ev.Phase, ev.Summary) }
-	// The conversation variable is captured before the engine lock is
-	// released below; a round snapshot is not re-read after the call.
-	topicKey := q.SessionKey
-	sentRebuild := rebuildPending
 	result, err := cfg.discussStream(ctx, q, onAction)
-	if sentRebuild && err == nil {
-		// Intake processed the round (transport-level success), so the
-		// rebuild it was asked for has happened; only now is the flag
-		// dropped. An error keeps it for the next round of any member.
-		e.clearSharedRebuild(topicKey)
-	}
 	release()
 	gate.Lock()
 	closed = true
@@ -853,6 +856,7 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 			return Turn{}, noteErr
 		}
 		turn.Reply = reply
+		turn.NoteRelay = true
 	} else if issue.ID == "" {
 		if q.Confirm || result.Question == "" && len(result.Files) == 0 {
 			return Turn{}, unavailable
