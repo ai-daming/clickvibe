@@ -26,7 +26,7 @@ Create a fresh `cv-demo` directory on each machine. Put executables in its `bin`
 
 ### Build from source
 
-Skip this section if you have the binaries. On a Linux or Mac build host, install [Git](https://git-scm.com/downloads), [Go](https://go.dev/dl/) (see [go.mod](../apps/go.mod) for the version) and [Node.js](https://nodejs.org/) with npm (CI uses Node 22). In a new working directory, run the following commands.
+Skip this section if you have the binaries. On a Linux or Mac build host, install [Git](https://git-scm.com/downloads), [Go](https://go.dev/dl/) (see [go.mod](../apps/go.mod) for the version) and [Node.js](https://nodejs.org/) with npm (see [.node-version](../.node-version) for the CI version). In a new working directory, run the following commands.
 
 ```bash
 git clone --branch dev https://github.com/ai-daming/clickvibe.git
