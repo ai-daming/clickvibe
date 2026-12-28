@@ -1256,6 +1256,11 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	if e != nil {
 		return p.Job{}, e
 	}
+	// Claim-time environment recognition (#1020): read the declared facts
+	// of the actual check argv from this exact selected baseline — no base
+	// re-selection, no worktree reads. Advisory and fail-open: a failure
+	// only logs a bounded diagnostic and the claim continues unchanged.
+	s.claimEnvironment(ctx, pr, i.ID, base)
 	b := d.Branch
 	if b == "" {
 		b = branch(i.ID)
