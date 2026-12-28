@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strings"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -111,9 +112,9 @@ func deskValidateSubmit(req p.DeskSubmitRequest) []p.DeskConflict {
 		}
 		switch it.Kind {
 		case p.DeskItemNew:
-			if it.Title == "" {
+			if strings.TrimSpace(it.Title) == "" {
 				conflicts = append(conflicts, deskConflictf(it.Key, p.DeskConflictInvalidReference,
-					"new item needs a title"))
+					"new item needs a non-blank title"))
 			}
 			if it.ReuseIssueID != "" {
 				conflicts = append(conflicts, deskConflictf(it.Key, p.DeskConflictInvalidReference,
@@ -137,11 +138,35 @@ func deskValidateSubmit(req p.DeskSubmitRequest) []p.DeskConflict {
 			}
 		}
 	}
+	// Create request identities must be unique within one authorization:
+	// a duplicate would make the second create alias the first issue
+	// (or fail after the first one already exists). The identity is the
+	// per-item RequestID scoped to the stable series/item key; execution
+	// re-verifies uniqueness against backend facts before writes.
+	seenReq := map[string]string{}
+	for _, it := range req.Items {
+		if prior, dup := seenReq[it.RequestID]; dup {
+			conflicts = append(conflicts, deskConflictf(it.Key, p.DeskConflictInvalidReference,
+				"request_id duplicates item %q within this authorization", prior))
+			continue
+		}
+		seenReq[it.RequestID] = it.Key
+	}
 	for _, key := range deskCycleKeys(req.Items) {
 		conflicts = append(conflicts, deskConflictf(key, p.DeskConflictDependencyCycle,
 			"item participates in a dependency cycle"))
 	}
 	return conflicts
+}
+
+// deskDepends reports whether deps already names key.
+func deskDepends(deps []string, key string) bool {
+	for _, d := range deps {
+		if d == key {
+			return true
+		}
+	}
+	return false
 }
 
 // deskCycleKeys returns every item key that sits on a dependency cycle
@@ -269,10 +294,12 @@ func (s *Server) DeskSubmit(ctx context.Context, req p.DeskSubmitRequest) (p.Des
 	}
 
 	// Merge the new authorization into the durable per-item records.
-	// Items absent from the new revision are withdrawn: their already
-	// created facts stay untouched and ignored; never-attempted
-	// withdrawn items are dropped (their intent stays in History) and
-	// can never be created later.
+	// Items absent from the new revision are withdrawn: their durable
+	// record stays (Withdrawn=true) so a removed prerequisite is always
+	// resolvable from facts — an attempted one keeps its created facts
+	// and ignore-label protection, a never-attempted one keeps only the
+	// withdrawal marker and can never be created later. The withdrawn
+	// intents also stay in History.
 	inNew := map[string]bool{}
 	for _, it := range req.Items {
 		inNew[it.Key] = true
@@ -282,37 +309,55 @@ func (s *Server) DeskSubmit(ctx context.Context, req p.DeskSubmitRequest) (p.Des
 		if inNew[key] {
 			continue
 		}
-		switch rec.State {
-		case p.DeskItemPending:
-			// never attempted: drop, the withdrawn work is not created
-		default:
-			rec.Withdrawn = true
-			items[key] = rec
-		}
+		rec.Withdrawn = true
+		items[key] = rec
 	}
 	for _, it := range req.Items {
 		rec := deskItemRecord{Intent: it, State: p.DeskItemPending, DependsOn: append([]string(nil), it.DependsOn...)}
-		if prior, ok := st.Items[it.Key]; ok && !prior.Withdrawn && prior.IssueID != "" {
-			// The issue already exists: its number is reused whatever
-			// the new revision says. A changed intent cannot rewrite the
-			// original write content; the warning makes that explicit
-			// and DeskPrepare decides the item's fate from facts.
+		prior, hadPrior := st.Items[it.Key]
+		if hadPrior && (prior.IssueID != "" || prior.State == p.DeskItemUnknown) {
+			// The write already happened or was dispatched with an unknown
+			// outcome (including one created before an earlier withdrawal):
+			// the known number is reused whatever the new revision says, so
+			// no duplicate is ever created, and an admitted unknown attempt
+			// survives re-authorization — even with a changed RequestID or
+			// content, or after withdrawal and re-add — so a lost response
+			// can never trigger a second create. The original attempted
+			// intent stays immutable on the record; a changed new payload
+			// cannot rewrite the original write content and only warns —
+			// DeskPrepare decides the item's fate from facts.
 			rec.State = prior.State
 			rec.IssueID = prior.IssueID
-			rec.Warnings = append(rec.Warnings, prior.Warnings...)
+			rec.Intent = prior.Intent
+			if prior.State == p.DeskItemUnknown {
+				rec.Warnings = append(rec.Warnings,
+					fmt.Sprintf("item %s has an admitted attempt with unknown outcome; facts must be checked before any retry", it.Key))
+			}
 			if !deskIntentEqual(prior.Intent, it) {
 				rec.Warnings = append(rec.Warnings,
 					fmt.Sprintf("created item re-authorized with changed content in revision %d; original write stays authoritative", req.Revision))
 			}
 		}
+		if hadPrior {
+			rec.Warnings = append(rec.Warnings, prior.Warnings...)
+			if prior.Withdrawn {
+				rec.Warnings = append(rec.Warnings,
+					fmt.Sprintf("item %s was withdrawn and is re-authorized in revision %d", it.Key, req.Revision))
+			}
+		}
 		items[it.Key] = rec
 	}
-	// A surviving item that still depends on a key outside the revision
-	// may only name a preserved withdrawn record (the removed-prerequisite
-	// case); anything else is an invalid reference, visible before any
-	// write. A preserved prerequisite keeps the edge and warns;
-	// DeskPrepare reports the formal conflict and blocks the dependent.
+	// Effective dependencies of a surviving item: the new revision's
+	// payload is authoritative, EXCEPT that a removed prerequisite stays
+	// a necessary prerequisite. Any edge a surviving item previously held
+	// to a key withdrawn by this revision is preserved — whether the new
+	// payload still names it or not — with a warning; DeskPrepare reports
+	// the formal conflict and blocks the dependent. A withdrawn
+	// never-attempted prerequisite never rejects the revision and never
+	// lets the old write through: the edge is preserved and the dependent
+	// is blocked until the scope is resolved.
 	for _, it := range req.Items {
+		rec := items[it.Key]
 		for _, dep := range it.DependsOn {
 			if inNew[dep] {
 				continue
@@ -324,11 +369,63 @@ func (s *Server) DeskSubmit(ctx context.Context, req p.DeskSubmitRequest) (p.Des
 						"depends on %q outside the revision", dep),
 				}}
 			}
-			rec := items[it.Key]
 			rec.Warnings = append(rec.Warnings,
 				fmt.Sprintf("prerequisite %s was withdrawn; dependency preserved", dep))
-			items[it.Key] = rec
 		}
+		if prior, hadPrior := st.Items[it.Key]; hadPrior && !rec.Withdrawn {
+			for _, dep := range prior.DependsOn {
+				if inNew[dep] || deskDepends(rec.DependsOn, dep) {
+					continue
+				}
+				wd, ok := items[dep]
+				if !ok || !wd.Withdrawn {
+					continue
+				}
+				rec.DependsOn = append(rec.DependsOn, dep)
+				rec.Warnings = append(rec.Warnings,
+					fmt.Sprintf("prerequisite %s was withdrawn and remains necessary; dependency preserved despite the new revision omitting it", dep))
+			}
+		}
+		items[it.Key] = rec
+	}
+	// Preserved edges can form cycles the new payload alone would not
+	// show — including through the frozen edges of withdrawn records that
+	// a surviving item now depends on. The effective dependency graph,
+	// restricted to what surviving items can reach, is validated before
+	// any write.
+	graph := map[string][]string{}
+	for key, rec := range items {
+		deps := make([]string, 0, len(rec.DependsOn))
+		for _, dep := range rec.DependsOn {
+			if _, ok := items[dep]; ok {
+				deps = append(deps, dep)
+			}
+		}
+		graph[key] = deps
+	}
+	reach := map[string]bool{}
+	queue := make([]string, 0, len(req.Items))
+	for _, it := range req.Items {
+		queue = append(queue, it.Key)
+	}
+	for len(queue) > 0 {
+		key := queue[len(queue)-1]
+		queue = queue[:len(queue)-1]
+		if reach[key] {
+			continue
+		}
+		reach[key] = true
+		queue = append(queue, graph[key]...)
+	}
+	var effective []p.DeskItemIntent
+	for key := range reach {
+		effective = append(effective, p.DeskItemIntent{Key: key, DependsOn: graph[key]})
+	}
+	for _, key := range deskCycleKeys(effective) {
+		return p.DeskSubmitResult{}, &deskValidationError{Conflicts: []p.DeskConflict{
+			deskConflictf(key, p.DeskConflictDependencyCycle,
+				"item participates in a dependency cycle after preserved prerequisite edges"),
+		}}
 	}
 
 	if st.Auth != nil {
