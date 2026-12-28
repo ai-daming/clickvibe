@@ -902,10 +902,13 @@ func TestFeishuProgressIsolation(t *testing.T) {
 	pf := newProgressFeishu(t)
 	pt := newProgressTest(t, "", pf)
 
-	// Reused bindings never host a progress card.
+	// Continuation chat (#999): a reused binding still hosts the progress
+	// card of an associated issue in its own topic.
 	pt.bindConv("demo", "demo-1", "oc1", "om_r1", "ou_a", true)
 	pt.emit("demo", "demo-1", protocol.ProgressSummary{Stage: "development", Pulse: "x"}, true)
-	pt.assertNoReq()
+	if r := pt.waitReq(); r.kind != "post" || r.id != "om_r1" {
+		t.Fatalf("reused binding must host its progress card, got %s %s", r.kind, r.id)
+	}
 
 	// A foreign project never renders in this hub.
 	pt.emit("other", "demo-1", protocol.ProgressSummary{Stage: "development", Pulse: "x"}, true)
@@ -931,11 +934,11 @@ func TestFeishuProgressIsolation(t *testing.T) {
 	}
 	pt.clock.Add(time.Hour)
 	pt.emit("demo", "demo-2", protocol.ProgressSummary{Stage: "review", Pulse: "y"}, false)
-	if r := pt.waitReq(); r.kind != "patch" || r.id != "om_prog_1" {
+	if r := pt.waitReq(); r.kind != "patch" || r.id != "om_prog_2" {
 		t.Fatalf("the card-hosting conversation must win, got %s %s", r.kind, r.id)
 	}
 	pt.assertNoReq()
-	if n := pf.posts.Load(); n != 1 {
+	if n := pf.posts.Load(); n != 2 {
 		t.Fatalf("one issue maps to one card, posts=%d", n)
 	}
 
@@ -1781,7 +1784,6 @@ func TestFeishuProgressTerminalCardIsGreenAndUnthrottled(t *testing.T) {
 func TestFeishuProgressPerIssueCardsDoNotOverlap(t *testing.T) {
 	pf := newProgressFeishu(t)
 	pt := newProgressTest(t, "", pf)
-	pt.eng.cfg.FeishuDiscussion = true
 	c := pt.bindConv("demo", "demo-1", "oc1", "om_r1", "ou_a", false)
 	pt.eng.mu.Lock()
 	c.associateIssue("demo-2", "", time.Time{})

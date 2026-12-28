@@ -32,9 +32,6 @@ func (e *Engine) StartDevelopment(ctx context.Context, user, id, round, card str
 		}
 		e.mu.Lock()
 	}
-	if c.IssueID != "" && !e.discussionEnabled(c.Kind) {
-		return Turn{ConversationID: c.ID, Reply: "本会话已创建 Issue #" + c.IssueID + "，请在工单中继续，无需重复开工。"}, nil
-	}
 	if round == "" || round != c.DevRound {
 		err := failStatus(409, "start", "「开始开发」入口已过期，请继续发送消息后重新获取")
 		e.recordRefusalLocked(c, "start", c.Confirmable, round, "expired", err)

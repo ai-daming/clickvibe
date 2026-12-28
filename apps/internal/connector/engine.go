@@ -263,13 +263,6 @@ func (e *Engine) Talk(ctx context.Context, in TalkInput) (Turn, error) {
 		e.mu.Unlock()
 		return Turn{}, err
 	}
-	if conv.IssueID != "" && !e.discussionEnabled(conv.Kind) {
-		// An old Web private conversation never turns later words into a
-		// public comment: the issue page address is the only Web route that
-		// delivers them to the desk.
-		e.mu.Unlock()
-		return Turn{}, failStatus(409, "talk", "会话已绑定 Issue #%s，请在工单中继续讨论开发", conv.IssueID)
-	}
 	return e.talkLocked(ctx, conv, text, in.Attachments, ride)
 }
 
@@ -301,16 +294,6 @@ func (e *Engine) fsBotMatch(c *conversation) bool {
 	return c.Kind == "feishu" && c.Bot == e.cfg.Feishu.AppID
 }
 
-// discussionEnabled reports whether the conversation's channel is opted in
-// to post-association Intake discussion (#952). The legacy default keeps
-// every previous routing decision unchanged.
-func (e *Engine) discussionEnabled(kind string) bool {
-	if kind == "feishu" {
-		return e.cfg.FeishuDiscussion
-	}
-	return e.cfg.WebDiscussion
-}
-
 // TalkByFeishu routes a Feishu message into the conversation bound to
 // (chat, sender); the topic root follows the first message of the chat.
 func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text string, atts ...Attachment) (Turn, error) {
@@ -329,15 +312,10 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 		e.mu.Unlock()
 		return Turn{}, err
 	}
-	if conv.IssueID == "" {
-		if owner := e.topicBinding(ref.Chat, ref.Root, user); owner != nil && !e.discussionEnabled("feishu") {
-			conv.IssueID, conv.IssueURL, conv.Reused = owner.IssueID, owner.IssueURL, true
-		}
-		// Opted-in channel (#952): a participant's ordinary message never
-		// inherits the topic owner's association, private materials or
-		// authority; it runs a plain round on their own conversation, whose
-		// evidence comes from their own associations or explicit reference.
-	}
+	// A participant's ordinary message never inherits the topic owner's
+	// association, private materials or authority; it runs a plain round
+	// on their own conversation, whose evidence comes from their own
+	// associations or explicit reference.
 	// Quote context belongs to discussion rounds only: a legacy bound
 	// route posts the sender's original words to the public desk comment,
 	// so the annotation must never travel with it there.
@@ -361,18 +339,12 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 	// The legacy bound route below ignores the ride entirely: its desk
 	// comment carries the sender's original words only, as before.
 	talk, ride := text, &recordRide{spoken: 0}
-	if ref.Quote != "" && e.discussionEnabled("feishu") {
+	if ref.Quote != "" {
 		talk = ref.Quote + "\n" + text
 		ride = &recordRide{spoken: len(ref.Quote) + 1}
 	}
-	if conv.IssueID != "" {
-		if !e.discussionEnabled(conv.Kind) {
-			return e.boundTurnLocked(ctx, conv, "", text, atts, nil, nil)
-		}
-		// Opted-in channel: ordinary text in a bound topic is a discussion
-		// round, never a desk comment — including when Intake is down.
-		return e.talkLocked(ctx, conv, talk, atts, ride)
-	}
+	// Ordinary text in a bound topic is a discussion round, never a desk
+	// comment — including when Intake is down.
 	return e.talkLocked(ctx, conv, talk, atts, ride)
 }
 
@@ -654,12 +626,12 @@ func convView(e *Engine, c *conversation) *ConvView {
 		UpdatedAt:    c.UpdatedAt,
 		Confirms:     map[int]confirmRecord{},
 	}
-	// continued_discussion is reported when the Web channel is opted in
-	// (#952), for unbound conversations too: their ordinary messages may
-	// still create an issue and then continue discussing, and after an
-	// outage the client must know the history is the reconciliation
-	// surface. Off-channel and non-owner views keep omitting it.
-	v.ContinuedDiscussion = e.cfg.WebDiscussion
+	// continued_discussion is always reported (#999 made continuous
+	// discussion the only route), for unbound conversations too: their
+	// ordinary messages may still create an issue and then continue
+	// discussing, and after an outage the client must know the history is
+	// the reconciliation surface. Non-owner views keep omitting it.
+	v.ContinuedDiscussion = true
 	for _, l := range c.issueLinks() {
 		v.Issues = append(v.Issues, IssueLinkView{ID: l.ID, URL: l.URL, At: l.At})
 	}
@@ -1175,9 +1147,6 @@ func (e *Engine) reuseLocked(ctx context.Context, user, convID string, version i
 	}
 	if name := undeliveredMaterial(conv, version); name != "" {
 		return protocol.Item{}, failStatus(409, "reuse", "关键附件 %s 尚未确认送达原话题，暂不能视为同意；请核对附件后再选择", name)
-	}
-	if conv.IssueID != "" && !e.discussionEnabled(conv.Kind) {
-		return protocol.Item{}, failStatus(409, "reuse", "会话已绑定 Issue #%s", conv.IssueID)
 	}
 	candidate := false
 	for _, dup := range d.Duplicates {

@@ -41,48 +41,26 @@ func TestBoundTopicCommentAndStatus(t *testing.T) {
 			t.Fatal(s)
 		}
 		msg := ft.feishu.waitReply(t)
-		if id != "m1" {
-			if card := ft.feishu.waitReply(t); card.kind != "interactive" || card.rootID != "topic" {
-				t.Fatal(card)
-			}
-		}
 		return msg.text
 	}
 	if got := send("m1", "按这个方案开始吧"); len(ft.desk.created) != 1 || !strings.Contains(got, "demo-1") {
 		t.Fatal(got)
 	}
 	ft.desk.addItem("demo", p.Item{Issue: ft.desk.created[0], Status: "needs_input", Detail: "等待 dev 同步 private-history"})
-	ft.eng.cfg.setModel(t, []string{"/bin/sh", "-c", "echo unexpected-model-round >&2; exit 42"})
+	// 绑定后的普通消息是私有讨论轮次（#999）：绝不写工单评论，也绝不
+	// 执行工单操作；工单状态查询与操作一律走工单页或明确卡片。
+	ft.eng.cfg.setModel(t, draftScript("这条消息只作为讨论记录。"))
 	messages := []string{"状态", "恢复", "批准后有什么变化？", "回复 帮我解释这个词", "取消", "确认", "部分交付 需要怎么做？"}
 	for n, msg := range messages {
-		if got := send(fmt.Sprint("q", n), msg); !strings.Contains(got, "#demo-1") || !strings.Contains(got, "正在等待你的答复") || len(ft.desk.acts) != 0 {
+		if got := send(fmt.Sprint("q", n), msg); !strings.Contains(got, "只作为讨论记录") || len(ft.desk.acts) != 0 {
 			t.Fatal(msg, got, ft.desk.acts)
 		}
 	}
-	// Every bound round delivered the user's original words as its own
-	// comment, each under a unique request ID.
-	if len(ft.desk.comments) != len(messages) {
-		t.Fatalf("expected %d user comments, got %+v", len(messages), ft.desk.comments)
+	if len(ft.desk.comments) != 0 {
+		t.Fatalf("绑定后的普通消息不得写工单评论: %+v", ft.desk.comments)
 	}
-	for i, cm := range ft.desk.comments {
-		if cm.Role != "user" || cm.Text != messages[i] || cm.RequestID == "" {
-			t.Fatalf("comment %d must carry the original words: %+v", i, cm)
-		}
-		for j, other := range ft.desk.comments {
-			if j != i && other.RequestID == cm.RequestID {
-				t.Fatalf("comment %d request ID duplicates %d: %+v", i, j, cm)
-			}
-		}
-	}
-	// Even a scripted tool call must never run: the bound path bypasses the
-	// model entirely, so "继续" cannot become a resume.
-	ft.eng.cfg.setModel(t, toolCLI(t, "cv_issue_action", `{"action":"resume"}`, true))
-	if got := send("m3", "继续"); !strings.Contains(got, "#demo-1") || len(ft.desk.acts) != 0 || len(ft.desk.created) != 1 {
-		t.Fatal(got, ft.desk.acts)
-	}
-	last := ft.desk.comments[len(ft.desk.comments)-1]
-	if len(ft.desk.comments) != len(messages)+1 || last.Role != "user" || last.Text != "继续" || last.RequestID == "" {
-		t.Fatalf("the scripted round must still deliver its comment: %+v", ft.desk.comments)
+	if len(ft.desk.created) != 1 {
+		t.Fatalf("讨论轮次不得再建工单: %+v", ft.desk.created)
 	}
 }
 

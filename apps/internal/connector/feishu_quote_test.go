@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -151,7 +152,6 @@ func TestFSQuoteRecordUserAndReply(t *testing.T) {
 func TestFSQuoteWebhookEndToEnd(t *testing.T) {
 	cap := &captureStub{}
 	ft := newFeishuTest(t, `目标分支？`, nil)
-	ft.eng.cfg.FeishuDiscussion = true
 	ft.eng.cfg.discussFn = cap.discuss
 	// Long senders prove the entry never leaks a raw open_id in annotations;
 	// the fixture allowlist includes ou_aaaa1234 / ou_bbbb5678 / ou_c.
@@ -304,7 +304,6 @@ func TestFSQuoteFollowUpRecentContext(t *testing.T) {
 func TestFSQuoteJointWebhookCreationClosureDiscussion(t *testing.T) {
 	var createCalls int
 	ft := newFeishuTest(t, testDraftJSON, func(d *mockDesk) { d.createHook = func() { createCalls++ } })
-	ft.eng.cfg.FeishuDiscussion = true
 
 	// Speaker A opens the topic; the scripted model prepares a draft only.
 	if res, _ := ft.postEvent(fsMsgBody("evt-j1", "om_a", "om_a", "oc_j", "group", "user", fsOIDA, "登录超时需要修复")); res != 200 {
@@ -398,34 +397,32 @@ func TestFSQuoteFollowUpCardsDoNotSqueezeWindow(t *testing.T) {
 	}
 }
 
-// The legacy bound route keeps its semantics: the desk comment carries the
-// sender's original words only — never the quote annotation — and a
-// near-limit original message still passes validation.
-func TestFSQuoteLegacyRouteKeepsOriginalTextOnly(t *testing.T) {
+// The quote annotation is context of the discussion round only — never
+// desk content — and a near-limit original message still passes validation.
+func TestFSQuoteNearLimitOriginalStillRounds(t *testing.T) {
 	desk := newMockDesk()
 	desk.addItem("demo", protocol.Item{Issue: protocol.Issue{ID: "42", Title: "已有工单"}})
-	cap := &captureStub{}
-	e := discussionEngine(t, desk, cap.discuss, false, false)
+	cap := &captureStub{fn: func(dialog.Request) dialog.Response {
+		return dialog.Response{Question: "已结合引用内容回答。"}
+	}}
+	e := discussionEngine(t, desk, cap.discuss)
 	boundConv(t, e, "feishu", "ou_a", "42")
 	orig := strings.Repeat("字", maxMessageRunes) // exactly at the limit
 	quote := "[引用同话题成员（ID 尾号 abcd）之前的消息：早先的需求]"
 	turn, err := e.TalkByFeishu(context.Background(), FeishuRef{Chat: "chat1", Quote: quote}, "ou_a", orig)
 	if err != nil {
-		t.Fatalf("legacy bound talk with quote: %v", err)
+		t.Fatalf("bound talk with near-limit quote: %v", err)
 	}
-	if turn.Item == nil {
-		t.Fatalf("legacy path returns the desk status, got %+v", turn)
+	if turn.Question == "" {
+		t.Fatalf("expected a discussion round, got %+v", turn)
 	}
-	if len(desk.comments) != 1 {
-		t.Fatalf("legacy must comment once, got %+v", desk.comments)
-	}
-	if got := desk.comments[0].Text; got != orig {
-		t.Fatalf("desk comment must carry original words only: %q", got)
+	if len(desk.comments) != 0 {
+		t.Fatalf("the quote annotation must never reach the desk: %+v", desk.comments)
 	}
 	cap.mu.Lock()
 	defer cap.mu.Unlock()
-	if len(cap.reqs) != 0 {
-		t.Fatal("legacy must not run intake rounds")
+	if len(cap.reqs) != 1 {
+		t.Fatal("expected exactly one intake round")
 	}
 }
 
@@ -436,7 +433,6 @@ func TestFSQuoteLegacyRouteKeepsOriginalTextOnly(t *testing.T) {
 func TestFSQuoteP2PSwitchWebhookEntry(t *testing.T) {
 	cap := &captureStub{}
 	ft := newFeishuTest(t, `目标分支？`, nil)
-	ft.eng.cfg.FeishuDiscussion = true
 	ft.eng.cfg.discussFn = cap.discuss
 	lastUser := func() (string, []Attachment) {
 		t.Helper()

@@ -139,13 +139,16 @@ func TestStartCardFeishuLifecycle(t *testing.T) {
 		t.Fatalf("re-bound ref must keep the start fact: %+v", ref)
 	}
 	// A replayed callback (same event id and card message) never executes twice.
-	if resp := click("ev-y1", p.msgID, "ou_a", b); !wantToast(resp, "error", "仅原提出人") {
-		t.Fatalf("platform replay must be refused: %+v", resp)
-	}
+	click("ev-y1", p.msgID, "ou_a", b)
 	// A second click on the stale card (fresh event id) is refused because
-	// the conversation is already bound to the issue.
-	if resp := click("ev-y2", p.msgID, "ou_a", b); !wantToast(resp, "error", "仅原提出人") {
+	// the round token was consumed by the create.
+	if resp := click("ev-y2", p.msgID, "ou_a", b); resp.Toast == nil {
 		t.Fatalf("stale card click must be refused: %+v", resp)
+	}
+	select {
+	case p := <-fake.patches:
+		t.Fatalf("stale card click must not patch: %+v", p)
+	case <-time.After(120 * time.Millisecond):
 	}
 	if len(desk.created) != 1 {
 		t.Fatalf("stale click must not create a second issue: %+v", desk.created)
@@ -256,9 +259,10 @@ func TestStartViaWebConsole(t *testing.T) {
 	if len(desk.created) != 1 {
 		t.Fatalf("exactly one create expected: %+v", desk.created)
 	}
-	// A duplicate click never writes again; the reply points at the issue.
-	if res, raw = c.do("POST", "/api/conversations/start", "application/json", startBody(turn.DevRound, turn.ConversationID), "alice"); res.StatusCode != 200 || !strings.Contains(string(raw), "Issue #") {
-		t.Fatalf("duplicate click must point at the issue: %d %s", res.StatusCode, raw)
+	// A duplicate click on the consumed entry is refused as expired and
+	// never writes again.
+	if res, raw = c.do("POST", "/api/conversations/start", "application/json", startBody(turn.DevRound, turn.ConversationID), "alice"); res.StatusCode != 409 || !strings.Contains(string(raw), "已过期") {
+		t.Fatalf("duplicate click must be refused as expired: %d %s", res.StatusCode, raw)
 	}
 	if len(desk.created) != 1 {
 		t.Fatalf("duplicate click must not create: %+v", desk.created)

@@ -29,7 +29,6 @@ func TestWebFoldFoldsReusedBindingCard954(t *testing.T) {
 	// is pending here.
 	bindConv(t, h.feishu, "oc_g", "om_root1", "ou_a", "d1", true)
 	h.feishu.eng.mu.Lock()
-	h.feishu.eng.cfg.FeishuDiscussion = true
 	conv := h.feishu.cardConvLocked("", "om_root1", "demo", "d1")
 	conv.associateIssue("d2", "", time.Time{})
 	h.feishu.eng.mu.Unlock()
@@ -72,57 +71,6 @@ func TestWebFoldFoldsReusedBindingCard954(t *testing.T) {
 	}
 }
 
-// With continuation chat off, a reused binding keeps the legacy rule: no
-// fold, no receipt, and the desk action itself still succeeds.
-func TestWebFoldReusedBindingSkippedWhenDiscussionOff954(t *testing.T) {
-	fake := newCardFake()
-	h, desk, c := newWebFoldHub(t, fake)
-	bindConv(t, h.feishu, "oc_g", "om_root1", "ou_a", "d1", true)
-	h.feishu.eng.mu.Lock()
-	h.feishu.eng.cfg.FeishuDiscussion = true
-	conv := h.feishu.cardConvLocked("", "om_root1", "demo", "d1")
-	conv.associateIssue("d2", "", time.Time{})
-	h.feishu.eng.mu.Unlock()
-
-	cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d2"}, Status: "paused"})
-	it, err := desk.Item(t.Context(), "demo", "d2")
-	if err != nil {
-		t.Fatalf("item d2: %v", err)
-	}
-	if _, err := h.feishu.sendActions(t.Context(), "om_root1", "key-reuse-off", it); err != nil {
-		t.Fatalf("sendActions d2: %v", err)
-	}
-	msg := waitChan(t, fake.cards)
-
-	// The capability turns off after the card was sent: the old rule stays
-	// in force — no fold, no receipt.
-	h.feishu.eng.mu.Lock()
-	h.feishu.eng.cfg.FeishuDiscussion = false
-	h.feishu.eng.mu.Unlock()
-
-	body, _ := json.Marshal(map[string]any{"project": "demo", "issue": "d2", "action": "resume", "request_id": "r-reuse-off"})
-	if res, raw := c.do("POST", "/api/actions", "application/json", string(body), "alice"); res.StatusCode != http.StatusOK {
-		t.Fatalf("web resume d2: %d %s", res.StatusCode, raw)
-	}
-	time.Sleep(150 * time.Millisecond)
-	select {
-	case p := <-fake.patches:
-		t.Fatalf("reused binding must not fold with discussion off: %+v", p)
-	default:
-	}
-	select {
-	case r := <-fake.replies:
-		t.Fatalf("reused binding must not receipt with discussion off: %+v", r)
-	default:
-	}
-	h.feishu.eng.mu.Lock()
-	slot, _ := conv.actionCardFor("d2")
-	h.feishu.eng.mu.Unlock()
-	if slot.ID != msg.msgID {
-		t.Fatalf("d2 slot must stay untouched, got %+v", slot)
-	}
-}
-
 // An original and a reused binding both carry proven pending cards for the
 // same issue: the fold targets the original binding's card only — one patch,
 // one receipt in the original topic, nothing sent to the reused topic.
@@ -131,7 +79,6 @@ func TestWebFoldPrefersOriginalOverReusedBinding954(t *testing.T) {
 	h, desk, c := newWebFoldHub(t, fake)
 	bindConv(t, h.feishu, "oc_g", "om_root1", "ou_a", "d1", false)
 	h.feishu.eng.mu.Lock()
-	h.feishu.eng.cfg.FeishuDiscussion = true
 	reused := fsOwnedConv(h.feishu.eng, fsIdentity(fsChatGrp, "oc_g", "om_root2", "ou_a"), h.feishu.cfg.Project, "oc_g")
 	reused.Root, reused.IssueID, reused.Reused = "om_root2", "d2", true
 	reused.associateIssue("d1", "", time.Time{})
@@ -186,7 +133,6 @@ func TestWebFoldReplayNeverDeliversOnOtherBinding954(t *testing.T) {
 	h, desk, c := newWebFoldHub(t, fake)
 	bindConv(t, h.feishu, "oc_g", "om_root1", "ou_a", "d1", false)
 	h.feishu.eng.mu.Lock()
-	h.feishu.eng.cfg.FeishuDiscussion = true
 	reused := fsOwnedConv(h.feishu.eng, fsIdentity(fsChatGrp, "oc_g", "om_root2", "ou_a"), h.feishu.cfg.Project, "oc_g")
 	reused.Root, reused.IssueID, reused.Reused = "om_root2", "d1", true
 	h.feishu.eng.mu.Unlock()
@@ -258,7 +204,6 @@ func TestWebFoldStaleRefCannotDeliverOnOtherBinding954(t *testing.T) {
 	h, desk, _ := newWebFoldHub(t, fake)
 	bindConv(t, h.feishu, "oc_g", "om_root1", "ou_a", "d1", false)
 	h.feishu.eng.mu.Lock()
-	h.feishu.eng.cfg.FeishuDiscussion = true
 	reused := fsOwnedConv(h.feishu.eng, fsIdentity(fsChatGrp, "oc_g", "om_root2", "ou_a"), h.feishu.cfg.Project, "oc_g")
 	reused.Root, reused.IssueID, reused.Reused = "om_root2", "d1", true
 	h.feishu.eng.mu.Unlock()
@@ -337,7 +282,6 @@ func TestWebFoldCaptureSilentWhenReusedRecordedRequest954(t *testing.T) {
 	h, desk, _ := newWebFoldHub(t, fake)
 	bindConv(t, h.feishu, "oc_g", "om_root1", "ou_a", "d1", false)
 	h.feishu.eng.mu.Lock()
-	h.feishu.eng.cfg.FeishuDiscussion = true
 	reused := fsOwnedConv(h.feishu.eng, fsIdentity(fsChatGrp, "oc_g", "om_root2", "ou_a"), h.feishu.cfg.Project, "oc_g")
 	reused.Root, reused.IssueID, reused.Reused = "om_root2", "d1", true
 	h.feishu.eng.mu.Unlock()

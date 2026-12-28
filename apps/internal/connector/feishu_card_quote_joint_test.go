@@ -30,7 +30,6 @@ import (
 func TestFSCardQuoteStartCardJointWebhook(t *testing.T) {
 	var createCalls int
 	ft := newFeishuTest(t, testDraftJSON, func(d *mockDesk) { d.createHook = func() { createCalls++ } })
-	ft.eng.cfg.FeishuDiscussion = true
 	cap := &captureStub{}
 	// A opens the topic; the scripted model prepares a draft only.
 	if res, _ := ft.postEvent(fsMsgBody("evt-s1", "om_a", "om_a", "oc_s", "group", "user", fsOIDA, "登录超时需要修复")); res != 200 {
@@ -332,7 +331,6 @@ func TestFSStartCardQuoteAttributionLifecycle(t *testing.T) {
 	cap := &captureStub{}
 	h, desk := newCardHub(t, fake, t.TempDir())
 	h.eng.cfg.discussFn = cap.discuss
-	h.eng.cfg.FeishuDiscussion = true
 	h.eng.cfg.setModel(t, startReadyScript("范围已经清楚了。"))
 	bindConv(t, h, "oc_g", "om_root1", "ou_a", "", false)
 	// The topic already holds an old association: the pre-issue start card
