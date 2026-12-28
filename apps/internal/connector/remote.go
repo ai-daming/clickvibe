@@ -140,7 +140,9 @@ func (e *Engine) journalAcceptedEventLocked(ctx context.Context, c *conversation
 	id := "q-" + rand.Text()
 	now := e.st.now()
 	c.Confirmable = 0
-	c.DevRound = ""
+	// (#957) an ordinary follow-up under an active scope keeps the start
+	// entry; anything else expires the token as before.
+	expireStartTokenLocked(c)
 	c.ArchivedAt = time.Time{}
 	c.UpdatedAt = now
 	for _, a := range files {
@@ -230,7 +232,8 @@ func (e *Engine) queueDuringRoundLocked(ctx context.Context, c *conversation, te
 	// button immediately, even while the round it was queued behind is still
 	// running (for example a failing Start round whose token would otherwise
 	// survive next to the newer correction).
-	c.DevRound = ""
+	// (#957) an ordinary follow-up under an active scope keeps the entry.
+	expireStartTokenLocked(c)
 	c.ArchivedAt = time.Time{}
 	c.UpdatedAt = now
 	for _, a := range files {
@@ -327,7 +330,8 @@ func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text str
 	c.Confirmable = 0
 	// Any new user message invalidates a previous round's「开始开发」
 	// button before the round runs.
-	c.DevRound = ""
+	// (#957) an ordinary follow-up under an active scope keeps the entry.
+	expireStartTokenLocked(c)
 	c.UpdatedAt = e.st.now()
 	// 追加消息是真正的重新激活，归档标记随之清除；仅查看不清。
 	c.ArchivedAt = time.Time{}
@@ -375,8 +379,11 @@ func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text str
 	}
 	if turn.ReadyToDevelop {
 		// Bind the button to exactly this round; the next user message
-		// clears it again.
-		c.DevRound = rand.Text()
+		// clears it again. A #957 scope round already minted and stored its
+		// own token (ActiveScope.Round) inside roundLocked — it is kept.
+		if c.DevRound == "" {
+			c.DevRound = rand.Text()
+		}
 		turn.DevRound = c.DevRound
 	}
 	c.UpdatedAt = e.st.now()
@@ -646,6 +653,16 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 	// Intake keeps failing closed for callers without the capability, so
 	// declaring it changes nothing against an old Intake.
 	q.Capabilities = append(q.Capabilities, dialog.CapabilityNativeSession)
+	// The multi-item scope capability (#957): every round declares it, and
+	// the conversation's durable exact scope travels back to Intake as
+	// context. Intake's typed disposition (Response.Scope) decides keep vs
+	// replace vs pause vs invalidate; the Connector stores exactly the
+	// scope named there and never re-derives it from text.
+	q.Capabilities = append(q.Capabilities, dialog.CapabilityProposalScope)
+	if c.ActiveScope != nil {
+		ctxScope := c.ActiveScope.Scope
+		q.ProposalScope = &ctxScope
+	}
 	// The request carries the conversation's own persisted, authorized
 	// association scope (#952); Intake does its own authenticated reads and
 	// distinguishes missing, unreachable and no-association cases, so the
@@ -831,6 +848,23 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 	}
 	if result.Conflict == "changed" {
 		return Turn{}, failStatus(409, "confirm", "复核期间工单列表再次变化，请稍后重试")
+	}
+	// The typed scope disposition (#957): the stored exact scope is the
+	// single fact cards, authorization and execution use; the round's
+	// payload is accepted only when it matches what is stored.
+	if err := applyScopeOutcomeLocked(c, &turn, result.Scope); err != nil {
+		return Turn{}, err
+	}
+	// An explicitly authorized round (clear natural-language start, no
+	// second confirmation step) executes the durable scope directly.
+	if result.Scope != nil && result.Scope.Authorized && scopeExecutableLocked(c) {
+		st, serr := e.startScope(ctx, c, c.User)
+		if serr != nil {
+			return Turn{}, serr
+		}
+		turn.Reply = st.Reply
+		turn.Item = st.Item
+		return turn, nil
 	}
 	if result.Reuse != "" && q.Pending != nil && !q.Confirm && issue.ID == "" {
 		c.Confirmable = q.Pending.Version

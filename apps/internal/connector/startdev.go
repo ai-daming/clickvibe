@@ -50,6 +50,31 @@ func (e *Engine) StartDevelopment(ctx context.Context, user, id, round, card str
 		_ = e.saveLocked()
 		return Turn{}, busy
 	}
+	// #957: an active, non-paused multi-item scope bound to this token
+	// executes through the shared durable Desk chain (one appended start
+	// group per start) instead of the single-item create round. The token
+	// is verified above, so the scope here is exactly the authorized one.
+	if scopeExecutableLocked(c) && round == c.ActiveScope.Round {
+		c.busy = true
+		turn, err := e.startScope(ctx, c, user)
+		c.busy = false
+		if err != nil {
+			// The token stays valid so a failed or interrupted start can be
+			// retried; the retry resumes the running group by facts.
+			e.recordRefusalLocked(c, "start", c.Confirmable, round, "failed", err)
+			_ = e.saveLocked()
+			return turn, err
+		}
+		if g := latestStartGroup(c.StartGroups); g != nil && g.Phase == RoundDone {
+			// A fully executed start consumes the authorization; a partially
+			// interrupted one keeps the token for the resume click.
+			c.DevRound = ""
+		}
+		c.UpdatedAt = e.st.now()
+		e.appendMessageLocked(c, message{Role: "assistant", At: c.UpdatedAt, Text: turn.Reply})
+		trimMessages(c)
+		return turn, e.saveLocked()
+	}
 	if e.cfg.Intake.URL == "" {
 		e.recordRefusalLocked(c, "start", c.Confirmable, round, "disabled", disabled)
 		_ = e.saveLocked()
