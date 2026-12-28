@@ -14,7 +14,7 @@ const STALL_PLACEHOLDER: Record<string, string> = {
   blocked: '等待依赖或项目条件满足，暂不领取',
   paused: '已暂停，等待人工恢复',
   approval: '等待批准合并 PR',
-  needs_input: '等待你答复，请点开工单处理',
+  needs_input: '交回工单待人工判断，请点开工单处理',
   waiting: 'Lead 正在等待你的答复，请点开工单处理',
 }
 
@@ -101,10 +101,23 @@ export function dependencyReason(it: Item): string {
   return `等待 ${short.join('、')}`
 }
 
-/** One-line stall summary shown on a card; empty for non-stalled items. */
+/** One-line stall summary shown on a card; empty for non-stalled items.
+ *  A needs_input handoff is named by its structured result (#1006): a
+ *  failed result shows the failure cause, a verified question shows as a
+ *  reply request, anything else stays the human-decision placeholder. */
 export function stallLine(it: Item): string {
   const s = it.question_id ? 'waiting' : it.status
   if (!STALLED.has(s)) return ''
+  if (s === 'needs_input') {
+    const kind = it.result?.kind
+    const reason = String(it.result?.detail ?? '').replace(/\s+/g, ' ').trim()
+    if (kind === 'failed') {
+      return reason
+        ? '执行失败：' + (reason.length > STALL_MAX ? reason.slice(0, STALL_MAX) + '…' : reason)
+        : '执行失败，原因未随工单返回，请点开工单处理'
+    }
+    if (kind === 'needs_input' && it.result?.question?.trim()) return STALL_PLACEHOLDER.waiting
+  }
   if (blockedKind(it) === 'dependency') {
     const dep = dependencyReason(it)
     if (dep) return dep
@@ -122,11 +135,19 @@ export function stallLine(it: Item): string {
   return STALL_PLACEHOLDER[s] ?? ''
 }
 
-/** Badge wording for one card: blocked subclass, waiting-on-user or status. */
+/** Badge wording for one card: blocked subclass, waiting-on-user or status.
+ *  A needs_input handoff follows the structured result (#1006) so the list
+ *  matches the todo page and detail: failure shows 执行失败, a verified
+ *  question 等待你答复, anything else a human decision to confirm. */
 export function itemStatusLabel(it: Item): string {
   const kind = blockedKind(it)
   if (kind) return BLOCKED_BADGE[kind]
   if (it.question_id) return '等待你答复'
+  if (it.status === 'needs_input') {
+    if (it.result?.kind === 'failed') return '执行失败'
+    if (it.result?.kind === 'needs_input' && it.result.question?.trim()) return '等待你答复'
+    return '待确认'
+  }
   return statusText(it.status)
 }
 
