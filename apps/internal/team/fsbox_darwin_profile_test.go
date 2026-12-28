@@ -3,6 +3,7 @@
 package team
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,7 +12,7 @@ import (
 
 // Pure profile-construction tests (#1016): the read-grant contract is
 // verified as code without needing sandbox-exec or a macOS host at runtime.
-func TestFSBoxDarwinProfileHomeParams(t *testing.T) {
+func TestFSBoxDarwinProfileDefaultDenyReads(t *testing.T) {
 	home := "/Users/op"
 	params, profile := sandboxProfileHomeParams(home, "/tmp/work", []string{"/tmp/out"}, []string{home + "/Library/Caches/cv"})
 	for _, p := range []string{"PH=" + home, "D0=/tmp/work", "W0=/tmp/out", "R0=" + home + "/Library/Caches/cv"} {
@@ -20,19 +21,36 @@ func TestFSBoxDarwinProfileHomeParams(t *testing.T) {
 		}
 	}
 	for _, rule := range []string{
-		`(deny file-read* (subpath (param "PH")))`,
+		`(allow default) (deny file-read*)`,
 		`(subpath (param "D0"))`,
 		`(subpath (param "W0"))`,
 		`(subpath (param "R0"))`,
+		`(deny file-read* (subpath (param "PH")))`,
 		`(deny file-write*)`,
 	} {
 		if !strings.Contains(profile, rule) {
 			t.Fatalf("profile %q missing rule %s", profile, rule)
 		}
 	}
-	// The PH deny must precede the read re-allows so grants override it.
-	if strings.Index(profile, `(deny file-read*`) > strings.Index(profile, `(allow file-read*`) {
-		t.Fatalf("read re-allow does not override the home deny: %q", profile)
+	// SBPL last-match-wins: the system allow must precede, and the grants
+	// follow, the personal-home deny, so PH overrides the system set and the
+	// grants override PH.
+	sysAllow := strings.Index(profile, `(allow file-read*`)
+	phDeny := strings.Index(profile, `(deny file-read* (subpath (param "PH")))`)
+	grantAllow := strings.LastIndex(profile, `(allow file-read*`)
+	if sysAllow == -1 || phDeny == -1 || grantAllow == -1 || !(sysAllow < phDeny && phDeny < grantAllow) {
+		t.Fatalf("read rule order wrong (sys=%d ph=%d grant=%d): %q", sysAllow, phDeny, grantAllow, profile)
+	}
+	// No broad recursive system grant may appear.
+	for _, broad := range []string{"/Users", `/subpath "/private"`, `/subpath "/Library"`, "/usr/local", "/opt", "/Volumes", `/subpath "/System"`} {
+		if strings.Contains(profile, broad) {
+			t.Fatalf("profile grants broad path %q: %q", broad, profile)
+		}
+	}
+	for _, s := range sandboxSystemReads {
+		if !strings.Contains(profile, fmt.Sprintf("(subpath %q)", s)) {
+			t.Fatalf("profile missing system resource %q: %q", s, profile)
+		}
 	}
 }
 
@@ -43,6 +61,9 @@ func TestFSBoxDarwinProfileNoHome(t *testing.T) {
 	}
 	if strings.Contains(profile, `"PH"`) {
 		t.Fatalf("profile %q references PH without a personal home", profile)
+	}
+	if !strings.Contains(profile, `(allow default) (deny file-read*)`) {
+		t.Fatalf("profile is not default-deny for reads: %q", profile)
 	}
 	if !strings.Contains(profile, `(allow file-read* (subpath (param "D0")))`) {
 		t.Fatalf("profile lost the work-dir read allow: %q", profile)
@@ -55,7 +76,7 @@ func TestFSBoxDarwinProfileOnlyWorkReadable(t *testing.T) {
 	home := "/Users/op"
 	_, profile := sandboxProfileHomeParams(home, home+"/runs/r1", nil, nil)
 	homeDeny := strings.Index(profile, `(deny file-read* (subpath (param "PH")))`)
-	workAllow := strings.Index(profile, `(subpath (param "D0"))`)
+	workAllow := strings.LastIndex(profile, `(subpath (param "D0"))`)
 	if homeDeny == -1 || workAllow == -1 || homeDeny > workAllow {
 		t.Fatalf("work dir inside home not re-allowed after home deny: %q", profile)
 	}
@@ -85,8 +106,8 @@ func TestFSBoxDarwinSandboxArgvReadShape(t *testing.T) {
 	if profile == "" {
 		t.Fatalf("wrapped argv has no profile: %v", wrapped)
 	}
-	if !strings.Contains(profile, `(deny file-read*`) {
-		t.Fatalf("profile lacks the personal-home read deny: %q", profile)
+	if !strings.Contains(profile, `(deny file-read*)`) {
+		t.Fatalf("profile lacks the default read deny: %q", profile)
 	}
 }
 

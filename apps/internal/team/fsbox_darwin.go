@@ -11,12 +11,33 @@ import (
 
 var fsboxToolPath = "/usr/bin/sandbox-exec"
 
-// sandboxArgv wraps argv in a macOS sandbox profile that allows normal
-// engineering activity but denies all file writes except the working
-// directory, the extra writable directories and the basic device nodes, and
-// denies every read under the operator's personal home directory. Paths the
-// identity legitimately needs inside that home must arrive as explicit read
-// grants; no per-tool authorization exists here (#1016).
+// sandboxSystemReads is the minimal set of macOS system resources every
+// sandboxed process needs to start and run: the dynamic linker and system
+// libraries, frameworks, share data, the synthetic /bin and /sbin trees with
+// their /private targets, the BSD config files and the device nodes. Nothing
+// here reaches operator or application data: it deliberately excludes broad
+// /System, /Users, /private, /Library, /usr/local, /opt and /Volumes, and the
+// later personal-home deny re-closes any overlap such as
+// /System/Volumes/Data/Users (#1016).
+var sandboxSystemReads = []string{
+	"/usr/lib",
+	"/usr/share",
+	"/System/Library",
+	"/bin",
+	"/sbin",
+	"/private/bin",
+	"/private/sbin",
+	"/private/etc",
+	"/dev",
+}
+
+// sandboxArgv wraps argv in a macOS sandbox profile that denies all file
+// reads except the platform runtime resources, the working directory, the
+// extra writable directories and explicit read grants, regardless of where
+// the host HOME points. It also denies all file writes except the working
+// directory, the extra writable directories and the basic device nodes.
+// Paths the identity legitimately needs elsewhere must arrive as explicit
+// read grants; no per-tool authorization exists here (#1016).
 func sandboxArgv(argv []string, dir string, writable []string) ([]string, error) {
 	return sandboxArgvRead(argv, dir, writable, nil, false)
 }
@@ -30,6 +51,13 @@ func sandboxArgvReadOnly(argv []string, dir string, writable []string, readOnlyD
 // boundary could not be established and the command must not run.
 func SandboxArgvRead(argv []string, dir string, writable, readable []string) ([]string, error) {
 	return sandboxArgvRead(argv, dir, writable, readable, false)
+}
+
+// SandboxArgvReadOnly is the read-only work-dir form of SandboxArgvRead: dir
+// stays readable but receives no write grant. An error means the boundary
+// could not be established and the command must not run.
+func SandboxArgvReadOnly(argv []string, dir string, writable, readable []string) ([]string, error) {
+	return sandboxArgvRead(argv, dir, writable, readable, true)
 }
 
 func sandboxArgvRead(argv []string, dir string, writable, readable []string, readOnlyDir bool) ([]string, error) {
@@ -50,19 +78,16 @@ func sandboxArgvRead(argv []string, dir string, writable, readable []string, rea
 	return append(out, argv...), nil
 }
 
-// sandboxProfileParams is pure: it pairs the sandbox parameters with the
-// profile that consumes them. The profile denies reads of the personal home
-// (param PH) and then re-allows reads of the work directory (D0), every
-// writable directory (Wi) and every explicit read grant (Ri), so a grant or
-// work dir inside the home still works. Later SBPL rules override earlier
-// ones. Writes stay limited to the writable subpaths and the device nodes.
-func sandboxProfileParams(dir string, writable, readable []string) ([]string, string) {
-	home, _ := personalHomePath()
-	return sandboxProfileHomeParams(home, dir, writable, readable)
-}
-
 // sandboxProfileHomeParams is pure and injectable for tests: home may be
 // empty, in which case the profile imposes no home-specific read deny.
+//
+// The profile denies every file read by default, then re-allows the platform
+// runtime resources, then denies reads of the personal home (param PH, which
+// re-closes system-path overlap such as /System/Volumes/Data/Users), then
+// re-allows reads of the work directory (D0), every writable directory (Wi)
+// and every explicit read grant (Ri), so a grant or work dir inside the home
+// still works. Later SBPL rules override earlier ones. Writes stay limited
+// to the writable subpaths and the device nodes.
 func sandboxProfileHomeParams(home string, dir string, writable, readable []string) ([]string, string) {
 	var params []string
 	hasHome := home != ""
@@ -78,7 +103,11 @@ func sandboxProfileHomeParams(home string, dir string, writable, readable []stri
 	}
 
 	var b strings.Builder
-	b.WriteString(`(version 1) (allow default)`)
+	b.WriteString(`(version 1) (allow default) (deny file-read*) (allow file-read*`)
+	for _, s := range sandboxSystemReads {
+		fmt.Fprintf(&b, ` (subpath %q)`, s)
+	}
+	b.WriteString(`)`)
 	if hasHome {
 		b.WriteString(` (deny file-read* (subpath (param "PH")))`)
 	}
