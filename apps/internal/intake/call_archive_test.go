@@ -442,7 +442,7 @@ func TestMultiCallCreateLinksDraftAndIssue(t *testing.T) {
 			if tc.refuse {
 				refuse = "REFUSE"
 			}
-			t.Setenv("REFUSE_AUTH", refuse)
+			t.Setenv("REFUSE_FLAG", refuse)
 			script := writeFakeCLI(t, "pi", `
 echo call >> "$CALL_LOG"
 prompt=$(cat)
@@ -453,7 +453,7 @@ cat > "$PI_CODING_AGENT_DIR/sessions/s.jsonl" <<'JSON'
 JSON
 case "$prompt" in
   *"Call cv_authorize_issue"*)
-    if [ "$REFUSE_AUTH" = "REFUSE" ]; then printf '不授权。'; exit 0; fi
+    if [ "$REFUSE_FLAG" = "REFUSE" ]; then printf '不授权。'; exit 0; fi
     curl -fsS --noproxy '*' -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cv_authorize_issue","arguments":{}}}' "$CLICKVIBE_MCP" >/dev/null || exit 25
     printf '允许开工。'
     ;;

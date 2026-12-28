@@ -149,7 +149,7 @@ func TestMemberSessionPiAndIsolation(t *testing.T) {
 		if g, err := s.prepareMemberSession(argv, dir); g != nil || err != nil || visitor.nativeSession != m.nativeSession {
 			t.Fatalf("isolation %+v selected state %v: %v", sc, g, err)
 		}
-		_, state, err := privateCLI(dir, argv)
+		_, state, _, err := privateCLI(dir, argv)
 		if err != nil || filepath.Dir(state) != dir || state == first.native.dir {
 			t.Fatalf("ephemeral CLI state %q: %v", state, err)
 		}

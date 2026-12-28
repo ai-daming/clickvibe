@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -67,16 +68,19 @@ func newChainFixture(t *testing.T) *chainFixture {
 		t.Skip("scripted CLI fake requires a POSIX shell")
 	}
 	dir := t.TempDir()
-	script := filepath.Join(dir, "claude")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\n"+chainClaudeBody), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	logPath := filepath.Join(t.TempDir(), "fake.log")
 	promptPath := filepath.Join(t.TempDir(), "prompt.txt")
 	respPath := filepath.Join(t.TempDir(), "response.txt")
-	t.Setenv("FAKE_LOG", logPath)
-	t.Setenv("PROMPT_DUMP", promptPath)
-	t.Setenv("CHAIN_RESPONSE_FILE", respPath)
+	// The fixture channels are explicit file paths baked into the generated
+	// script, not parent environment variables: the managed model
+	// environment (#1015) is a closed allowlist and never inherits arbitrary
+	// parent test variables.
+	script := filepath.Join(dir, "claude")
+	header := fmt.Sprintf("#!/bin/sh\nFAKE_LOG=%q\nPROMPT_DUMP=%q\nCHAIN_RESPONSE_FILE=%q\n",
+		logPath, promptPath, respPath)
+	if err := os.WriteFile(script, []byte(header+chainClaudeBody), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 

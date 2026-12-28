@@ -20,6 +20,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 	tw "github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
@@ -789,7 +790,10 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 			return fail("error", causef("model", m.secrets, err))
 		}
 	}
-	env := modelEnv()
+	env, toolPath, merr := modelEnv(dir)
+	if merr != nil {
+		return fail("error", failf("model", "受管模型环境不可用: %v", merr))
+	}
 	env = append(env, ep.Env...)
 	if stateDir != "" {
 		env = envWithout(env, stateKey)
@@ -799,6 +803,16 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 			env = envWithout(env, "PI_CODING_AGENT_SESSION_DIR")
 		}
 		env = append(env, stateKey+"="+stateDir)
+		// Env-backed CLI logins stay compatible (#1015): a documented
+		// provider credential variable is mapped into the private state
+		// through the CLI's own file/helper login instead of the process
+		// environment. An existing provisioned file login always governs;
+		// Pi maps only the provider this call's own argv names. An
+		// unmapped-login diagnostic is a team-path note; the mapping itself
+		// is asserted by the env-login tests.
+		if _, err := procenv.ProvisionEnvLogin(cli, stateDir, ep.Args); err != nil {
+			return fail("error", causef("model", m.secrets, err))
+		}
 	}
 	launchArgs := ep.Args
 	if stateDir != "" && cli == intakeNativePi {
@@ -806,6 +820,25 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 		// pre-existing agent/project sessionDir settings and ambient env.
 		launchArgs = injectPrivatePiSessionDir(launchArgs, stateDir)
 	}
+	// Real lookup of the model CLI against the controlled PATH: an
+	// absolute configured executable stays as configured, a bare name is
+	// resolved in the authorized directories only, and an unresolvable
+	// configuration fails before anything starts with its own cause.
+	exe, lerr := procenv.ExecutableLookup(launchArgs[0], toolPath)
+	if lerr != nil {
+		if m.session != nil && sessionCLI == m.session.cli {
+			// A configured CLI that cannot be resolved never starts: for a
+			// session round this is a launch-phase lifecycle failure — the
+			// session, its durable state and the input are kept, never
+			// rebuilt from a refused launch.
+			cause := causef("model", m.secrets, lerr).Error()
+			return fail("error", &modelFailure{
+				&lifecycleFailure{Phase: "launch", Kind: lifecycleResumeFailed, cause: boundedOneLine(cause)},
+				"session lifecycle launch"})
+		}
+		return fail("error", causef("model", m.secrets, lerr))
+	}
+	launchArgs = append([]string{exe}, launchArgs[1:]...)
 	cmd := exec.CommandContext(ctx, launchArgs[0], launchArgs[1:]...)
 	cmd.Env = env
 	cmd.Dir = workDir
@@ -1225,8 +1258,47 @@ func ClearCredentials() {
 	}
 }
 
-func modelEnv() []string {
-	return slices.DeleteFunc(os.Environ(), credential)
+// modelEnvFixture is a test-only extension point: when non-nil it decides,
+// per host variable name, whether that variable may additionally enter the
+// managed model environment (the Intake fake-CLI fixture channels such as
+// FAKE_LOG or PROMPT_DUMP). Production code leaves it nil and the base
+// allowlist stays closed; the test hook itself still refuses credential and
+// host identity names.
+var modelEnvFixture func(key string) bool
+
+// modelEnv builds the managed environment one model call starts from
+// (#1015): an allowlisted base environment from the host — the intake
+// credential boundary stays on top of it — a controlled PATH of absolute
+// authorized tool directories, and the managed HOME/TMPDIR/XDG entries
+// inside the call's own work directory. The selected CLI's private state
+// directory is the only identity material layered on afterwards, so an
+// unselected identity's state never enters the environment at all.
+func modelEnv(work string) (env, toolPath []string, err error) {
+	entries, err := procenv.Prepare(filepath.Join(work, "home"), filepath.Join(work, "tmp"))
+	if err != nil {
+		return nil, nil, fmt.Errorf("managed model environment: %w", err)
+	}
+	toolPath = procenv.ControlledPath(work, nil, filepath.SplitList(os.Getenv("PATH")))
+	env = procenv.BaseEnv(os.Environ(), toolPath)
+	for _, key := range []string{"HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP",
+		"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"} {
+		env = envWithout(env, key)
+	}
+	env = append(env, entries...)
+	if modelEnvFixture != nil {
+		present := map[string]bool{}
+		for _, kv := range env {
+			k, _, _ := strings.Cut(kv, "=")
+			present[k] = true
+		}
+		for _, kv := range os.Environ() {
+			k, _, ok := strings.Cut(kv, "=")
+			if ok && k != "" && !present[k] && modelEnvFixture(k) {
+				env = append(env, kv)
+			}
+		}
+	}
+	return env, toolPath, nil
 }
 
 // limitedWriter keeps at most n bytes and silently drops the excess;

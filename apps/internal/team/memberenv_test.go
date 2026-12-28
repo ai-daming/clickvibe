@@ -27,7 +27,13 @@ var toolCacheKeys = []string{
 }
 
 func isAllowedMemberEnvKey(k string) bool {
-	if k == "TMPDIR" || k == "CV_ARTIFACT_DIR" || k == "GOCACHE" || k == "MAVEN_OPTS" {
+	if k == "TMPDIR" || k == "CV_ARTIFACT_DIR" || k == "GOCACHE" || k == "MAVEN_OPTS" || k == "JAVA_TOOL_OPTIONS" {
+		return true
+	}
+	// Managed identity home entries prepared by procenv.Prepare (#1015).
+	switch k {
+	case "HOME", "USERPROFILE", "TEMP", "TMP",
+		"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME":
 		return true
 	}
 	return isToolCacheEnvKey(k)
@@ -109,13 +115,20 @@ func TestMemberEnvPerMemberWritable(t *testing.T) {
 			if got := envValue(env, "MAVEN_OPTS"); got != "-Dmaven.repo.local="+filepath.Join(tmp, gocache.MavenRepoSubdir) {
 				t.Fatalf("%s: MAVEN_OPTS = %q", id, got)
 			}
-			// writableDirs skips fallback tool caches already inside TMPDIR.
-			if w := writableDirs(env); !slices.Equal(w, []string{tmp, art, cache}) {
-				t.Fatalf("%s: writableDirs = %v, want only TMPDIR/ART/GOCACHE", id, w)
+			// writableDirs skips fallback tool caches already inside TMPDIR;
+			// the managed identity home joins the task-private writable set.
+			// The JVM user.home pin targets the same managed home, so no
+			// extra writable directory is needed.
+			home := filepath.Join(tt.dir, "home", id)
+			if got := envValue(env, "JAVA_TOOL_OPTIONS"); got != `-Duser.home="`+home+`"` {
+				t.Fatalf("%s: JAVA_TOOL_OPTIONS = %q, want managed user.home", id, got)
+			}
+			if w := writableDirs(env); !slices.Equal(w, []string{home, tmp, art, cache}) {
+				t.Fatalf("%s: writableDirs = %v, want only HOME/TMPDIR/ART/GOCACHE", id, w)
 			}
 			for _, kv := range env {
 				k, _, _ := strings.Cut(kv, "=")
-				if !isAllowedMemberEnvKey(k) || !slices.Contains(toolCacheKeys, k) && k != "TMPDIR" && k != "CV_ARTIFACT_DIR" && k != "GOCACHE" {
+				if !isAllowedMemberEnvKey(k) || !slices.Contains(toolCacheKeys, k) && k != "TMPDIR" && k != "CV_ARTIFACT_DIR" && k != "GOCACHE" && k != "HOME" && k != "USERPROFILE" && k != "TEMP" && k != "TMP" && k != "JAVA_TOOL_OPTIONS" && !strings.HasPrefix(k, "XDG_") {
 					t.Fatalf("%s: unexpected env entry %q", id, kv)
 				}
 			}
@@ -129,13 +142,18 @@ func TestMemberEnvPerMemberWritable(t *testing.T) {
 	}
 }
 
-func TestMemberEnvSharedToolCacheAndInheritedSkip(t *testing.T) {
+// Ambient host cache variables present but not forwarded to the managed
+// child: every managed entry must still be emitted explicitly so the child
+// uses the managed directory instead of tool defaults derived from its
+// managed home (#1015). The host paths themselves are never adopted.
+func TestMemberEnvSharedToolCacheAndAmbientHostCache(t *testing.T) {
 	t.Setenv("GOCACHE", "")
 	for _, spec := range gocache.ToolCacheSpecs {
 		t.Setenv(spec.Env, "")
 	}
 	t.Setenv("MAVEN_OPTS", "")
-	// Protect user-owned GOMODCACHE and PLAYWRIGHT_BROWSERS_PATH.
+	// Host-owned GOMODCACHE and PLAYWRIGHT_BROWSERS_PATH stay untouched:
+	// the managed child env points elsewhere and never adopts them.
 	userGoMod := filepath.Join(t.TempDir(), "user-gomod")
 	userPW := filepath.Join(t.TempDir(), "user-pw")
 	t.Setenv("GOMODCACHE", userGoMod)
@@ -155,14 +173,15 @@ func TestMemberEnvSharedToolCacheAndInheritedSkip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Inherited vars must NOT be emitted/overwritten or added to writableDirs.
+	// Ambient entries present on the host must not leak into the managed
+	// child env, and must never be granted writable in the sandbox.
 	for _, k := range []string{"GOMODCACHE", "PLAYWRIGHT_BROWSERS_PATH"} {
-		if v := envValue(env1, k); v != "" {
-			t.Fatalf("inherited %s must not be overwritten, got %q", k, v)
+		if v := envValue(env1, k); v == userGoMod || v == userPW || !strings.HasPrefix(v, toolsRoot+string(filepath.Separator)) {
+			t.Fatalf("%s must resolve to the managed cache %s, got %q", k, toolsRoot, v)
 		}
 	}
-	// Non-inherited tool caches share the managed sibling tools root across members.
-	for _, k := range []string{"npm_config_cache", "PIP_CACHE_DIR", "npm_config_cache_dir", "PNPM_CONFIG_CACHE_DIR", "YARN_GLOBAL_FOLDER", "GRADLE_USER_HOME", "MAVEN_USER_HOME"} {
+	// Every regenerable download shares the managed sibling tools root across members.
+	for _, k := range []string{"GOMODCACHE", "PLAYWRIGHT_BROWSERS_PATH", "npm_config_cache", "PIP_CACHE_DIR", "npm_config_cache_dir", "PNPM_CONFIG_CACHE_DIR", "YARN_GLOBAL_FOLDER"} {
 		v1, v2 := envValue(env1, k), envValue(env2, k)
 		if v1 == "" || v1 != v2 || !strings.HasPrefix(v1, toolsRoot+string(filepath.Separator)) {
 			t.Fatalf("%s not shared under %s: v1=%q v2=%q", k, toolsRoot, v1, v2)
@@ -171,14 +190,46 @@ func TestMemberEnvSharedToolCacheAndInheritedSkip(t *testing.T) {
 			t.Fatalf("%s dir missing: %v", k, err)
 		}
 	}
-	// writableDirs includes the shared tool cache dirs (deduplicated) and Maven repo,
-	// and never includes the inherited user paths.
+	// Identity-scoped tool homes (Gradle, Maven user homes) never share:
+	// each member resolves its own task-private path under its TMPDIR, so
+	// one member's init scripts, tool config or credentials can never
+	// change another member's execution (#1015).
+	tmp1 := envValue(env1, "TMPDIR")
+	tmp2 := envValue(env2, "TMPDIR")
+	for _, k := range []string{"GRADLE_USER_HOME", "MAVEN_USER_HOME"} {
+		v1, v2 := envValue(env1, k), envValue(env2, k)
+		if v1 == "" || v2 == "" || v1 == v2 {
+			t.Fatalf("%s must stay identity-scoped: v1=%q v2=%q", k, v1, v2)
+		}
+		for i, v := range [][]string{{v1, tmp1}, {v2, tmp2}} {
+			v, tmp := v[0], v[1]
+			if !strings.HasPrefix(v, tmp+string(filepath.Separator)) {
+				t.Fatalf("%s member %d path %q not under its TMPDIR %q", k, i+1, v, tmp)
+			}
+			if strings.HasPrefix(v, toolsRoot+string(filepath.Separator)) {
+				t.Fatalf("%s member %d path %q leaked into the shared root", k, i+1, v)
+			}
+		}
+	}
 	w := writableDirs(env1)
+	// The Maven local repository never shares: the install phase writes
+	// project-built JAR/POM artifacts into it next to the downloads, so
+	// each member keeps its own task-private repository under its TMPDIR
+	// even with the shared root active (#1015).
+	repo1 := envValue(env1, "MAVEN_OPTS")
+	repo2 := envValue(env2, "MAVEN_OPTS")
+	wantRepo1 := "-Dmaven.repo.local=" + filepath.Join(tmp1, gocache.MavenRepoSubdir)
+	wantRepo2 := "-Dmaven.repo.local=" + filepath.Join(tmp2, gocache.MavenRepoSubdir)
+	if repo1 != wantRepo1 || repo2 != wantRepo2 {
+		t.Fatalf("MAVEN_OPTS = %q / %q, want %q / %q", repo1, repo2, wantRepo1, wantRepo2)
+	}
+	if strings.Contains(repo1, toolsRoot) || strings.Contains(repo2, toolsRoot) {
+		t.Fatalf("MAVEN_OPTS leaked into the shared root: %q %q", repo1, repo2)
+	}
 	for _, want := range []string{
 		filepath.Join(toolsRoot, "npm"),
 		filepath.Join(toolsRoot, "pip"),
 		filepath.Join(toolsRoot, "pnpm-cache"),
-		filepath.Join(toolsRoot, gocache.MavenRepoSubdir),
 	} {
 		if !slices.Contains(w, want) {
 			t.Fatalf("writableDirs missing %s: %v", want, w)
@@ -186,7 +237,7 @@ func TestMemberEnvSharedToolCacheAndInheritedSkip(t *testing.T) {
 	}
 	for _, forbidden := range []string{userGoMod, userPW} {
 		if slices.Contains(w, forbidden) {
-			t.Fatalf("writableDirs must not grant inherited path %s", forbidden)
+			t.Fatalf("writableDirs must not grant the ambient host path %s", forbidden)
 		}
 	}
 	// Ensure pnpm-cache is deduplicated.
@@ -199,23 +250,30 @@ func TestMemberEnvSharedToolCacheAndInheritedSkip(t *testing.T) {
 	if count != 1 {
 		t.Fatalf("pnpm-cache appeared %d times in writableDirs, want 1", count)
 	}
-	// Inherited MAVEN_OPTS without -Dmaven.repo.local= keeps its flags and redirects repo (#805).
+	// Ambient MAVEN_OPTS is never reintroduced into the managed child env:
+	// arbitrary JVM options such as -Duser.home would direct builds to host
+	// configuration; the managed repo redirect is always explicit (#1015).
 	t.Setenv("MAVEN_OPTS", "-Duser.home=/opt/maven-user")
 	envMaven, err := tt.memberEnv(&member{id: "worker-2"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := envValue(envMaven, "MAVEN_OPTS"); got != "-Duser.home=/opt/maven-user -Dmaven.repo.local="+filepath.Join(toolsRoot, gocache.MavenRepoSubdir) {
-		t.Fatalf("MAVEN_OPTS lost ambient flags or repo redirect: %q", got)
+	if got := envValue(envMaven, "MAVEN_OPTS"); got != "-Dmaven.repo.local="+filepath.Join(envValue(envMaven, "TMPDIR"), gocache.MavenRepoSubdir) {
+		t.Fatalf("MAVEN_OPTS must be purely managed and task-private, got %q", got)
 	}
-	// Inherited MAVEN_OPTS with -Dmaven.repo.local= is user property and left untouched.
+	// An ambient -Dmaven.repo.local= is overridden by the managed repo too:
+	// the child never receives it, so leaving it in place would strand
+	// Maven on tool defaults instead of a managed directory.
 	t.Setenv("MAVEN_OPTS", "-Dmaven.repo.local=/custom/m2-repo")
 	envMavenUser, err := tt.memberEnv(&member{id: "worker-3"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := envValue(envMavenUser, "MAVEN_OPTS"); got != "" {
-		t.Fatalf("inherited -Dmaven.repo.local must not be overwritten, got %q", got)
+	if got := envValue(envMavenUser, "MAVEN_OPTS"); got != "-Dmaven.repo.local="+filepath.Join(envValue(envMavenUser, "TMPDIR"), gocache.MavenRepoSubdir) {
+		t.Fatalf("MAVEN_OPTS must override the ambient repo with the task-private one, got %q", got)
+	}
+	if w := writableDirs(envMavenUser); slices.Contains(w, "/custom/m2-repo") {
+		t.Fatal("writableDirs must not grant the ambient repo path /custom/m2-repo")
 	}
 	t.Setenv("MAVEN_OPTS", "")
 
@@ -374,7 +432,7 @@ func TestMemberEnvFailureDiagnosis(t *testing.T) {
 	if !strings.Contains(err.Error(), "member worker-7") {
 		t.Fatalf("error missing member id: %v", err)
 	}
-	if !strings.Contains(err.Error(), filepath.Join(blocker, "tmp", "worker-7")) {
+	if !strings.Contains(err.Error(), filepath.Join(blocker, "home", "worker-7")) {
 		t.Fatalf("error missing failing path: %v", err)
 	}
 	t.Setenv("GOCACHE", filepath.Join(blocker, "token=abcd12345\nhello"))
@@ -394,5 +452,38 @@ func TestMemberEnvFailureDiagnosis(t *testing.T) {
 	}
 	if err := os.WriteFile(filepath.Join(envValue(env, "GOCACHE"), "probe"), nil, 0600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Ambient host JVM option strings are never adopted, carried over or
+// extended: the managed JAVA_TOOL_OPTIONS user.home pin is purely managed,
+// and ambient JAVA_TOOL_OPTIONS/_JAVA_OPTIONS never reach the composed
+// managed child environment (procBaseEnv allowlist), because either could
+// override or extend the managed -Duser.home with host configuration
+// (#1015).
+func TestMemberEnvAmbientJVMOptionsNeverCarried(t *testing.T) {
+	t.Setenv("GOCACHE", "")
+	for _, spec := range gocache.ToolCacheSpecs {
+		t.Setenv(spec.Env, "")
+	}
+	t.Setenv("MAVEN_OPTS", "")
+	t.Setenv("JAVA_TOOL_OPTIONS", "-Duser.home=/host/jvm -Xmx64m")
+	t.Setenv("_JAVA_OPTIONS", "-Duser.home=/host/jvm-opts")
+	cfgCache := filepath.Join(t.TempDir(), "go-build")
+	tt := &team{dir: t.TempDir(), cachePath: cfgCache}
+	defer tt.releaseCacheLease()
+	env, err := tt.memberEnv(&member{id: "lead"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(tt.dir, "home", "lead")
+	if got := envValue(env, "JAVA_TOOL_OPTIONS"); got != `-Duser.home="`+home+`"` {
+		t.Fatalf("JAVA_TOOL_OPTIONS must be purely managed, got %q", got)
+	}
+	composed := append(procBaseEnv(), env...)
+	for _, kv := range composed {
+		if k, _, _ := strings.Cut(kv, "="); k == "_JAVA_OPTIONS" {
+			t.Fatalf("ambient _JAVA_OPTIONS reached the managed child: %q", kv)
+		}
 	}
 }
