@@ -191,6 +191,11 @@ type toolSession struct {
 	conclIdent    EvidenceIdent     // the formal conclusion record's preallocated identity; Seq 0 otherwise
 	execBodies    map[string]string // cv_exec's run bodies (exit report, full stdout); nil otherwise
 	execGaps      []string          // cv_exec's capture gaps (version, start, interruption, drain); nil otherwise
+
+	native          *memberSession
+	nativeEpoch     int
+	nativeFacts     memberSessionFacts
+	codexBeforeExec map[string]bool
 }
 type receipt struct {
 	key    string
@@ -385,7 +390,7 @@ func newSession(ctx context.Context, t *team, m *member, reply bool) *toolSessio
 	// queued from here on reach this claim window, and a queued non-system
 	// inbox already waiting is pinged immediately (#735).
 	t.mu.Lock()
-	gen := m.histGen
+	gen, nativeEpoch := m.histGen, m.nativeEpoch
 	mb := newSessionMailbox()
 	m.mbActive = mb
 	waiting := hasDirectInput(t.inbox[m.id], m.id)
@@ -393,7 +398,7 @@ func newSession(ctx context.Context, t *team, m *member, reply bool) *toolSessio
 	if waiting {
 		mb.ping()
 	}
-	return &toolSession{ctx: ctx, team: t, me: m, gen: gen, reply: reply, defs: memberTools(t, m, reply), prog: newProgressTracker(), receipts: map[string]receipt{}, mb: mb}
+	return &toolSession{ctx: ctx, team: t, me: m, gen: gen, nativeEpoch: nativeEpoch, reply: reply, defs: memberTools(t, m, reply), prog: newProgressTracker(), receipts: map[string]receipt{}, mb: mb}
 }
 
 func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Result {
