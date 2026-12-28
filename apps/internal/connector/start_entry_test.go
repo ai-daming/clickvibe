@@ -76,13 +76,15 @@ func TestStartCardFeishuLifecycle(t *testing.T) {
 		t.Fatal("expected the discussion reply text")
 	}
 	p := waitChan(t, fake.cards)
-	if p.root != "om_root1" || p.uuid != replyUUID("feishu-m1-start") {
-		t.Fatalf("start card must go to the original topic with a stable key: %+v", p)
-	}
 	buttons := startCardButtons(t, p.cardRaw)
 	b, ok := buttons["start"]
 	if !ok || b.Sig == "" || b.Issue != "" || b.Status != "" || b.Round == "" || b.Root != "om_root1" || b.Project != "demo" {
 		t.Fatalf("start button must bind the round token only: %+v", b)
+	}
+	// The stable round-bound send key: the provider's uuid dedup collapses
+	// any replayed delivery of this same round onto this exact card.
+	if p.root != "om_root1" || p.uuid != replyUUID("feishu-start-"+b.Round) {
+		t.Fatalf("start card must go to the original topic under the round key: %+v", p)
 	}
 	if !b.verify("card-secret") {
 		t.Fatal("start button signature must verify")
@@ -179,6 +181,11 @@ fi`, "counter", t.TempDir() + "/calls"})
 	}
 	h.process(fsJob{Kind: fsChatGrp, Chat: "oc_g", Root: "om_root2", Who: who, User: "ou_a", MsgID: "m2", Text: "补充：失败时返回什么", Project: "demo"})
 	<-fake.replies
+	// The post-round reconcile invalidated the recorded entry in place
+	// (#957): the token it carried is no longer the valid one.
+	if res := fake.waitPatch(t, p.msgID); !strings.Contains(res, "已失效") {
+		t.Fatalf("old entry must be invalidated in place: %s", res)
+	}
 	select {
 	case extra := <-fake.cards:
 		t.Fatalf("unconverged round must not send a start card: %+v", extra)
@@ -340,12 +347,14 @@ func TestStartCardCreateFailureThenRetry(t *testing.T) {
 		User: "ou_a", MsgID: "m2", Text: "补充一个细节", Project: "demo"})
 	<-fake.replies
 	p2 := waitChan(t, fake.cards)
-	if p2.uuid == replyUUID("feishu-m1-start") {
-		t.Fatalf("the new entry must be a freshly delivered card, not a replay: %+v", p2)
-	}
 	b2 := startCardButtons(t, p2.cardRaw)["start"]
 	if b2.Round == "" || b2.Round == b.Round {
 		t.Fatalf("the fresh card must carry a new round token: old=%q new=%+v", b.Round, b2)
+	}
+	// The fresh entry rides its own round-bound key — never the previous
+	// round's key, so it can never be deduped onto the old card.
+	if p2.uuid == replyUUID("feishu-start-"+b.Round) || p2.uuid != replyUUID("feishu-start-"+b2.Round) {
+		t.Fatalf("the new entry must be a freshly delivered card under its own round key: %+v", p2)
 	}
 	h.eng.cfg.setModel(t, startCreateScript(startDraftBody))
 	if resp := click("ev-f2", p2.msgID, b2); !wantToast(resp, "success", "已受理") {
