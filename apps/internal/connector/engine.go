@@ -263,7 +263,7 @@ func (e *Engine) Talk(ctx context.Context, in TalkInput) (Turn, error) {
 		e.mu.Unlock()
 		return Turn{}, err
 	}
-	return e.talkLocked(ctx, conv, text, in.Attachments, ride)
+	return e.talkLocked(ctx, conv, text, in.Attachments, ride, "")
 }
 
 // Caller holds e.mu. Membership in an Issue topic does not grant access
@@ -345,7 +345,11 @@ func (e *Engine) TalkByFeishu(ctx context.Context, ref FeishuRef, user, text str
 	}
 	// Ordinary text in a bound topic is a discussion round, never a desk
 	// comment — including when Intake is down.
-	return e.talkLocked(ctx, conv, talk, atts, ride)
+	// The Feishu message id is the event's stable identity: the appended
+	// message carries it so the round's trigger — and a controlled relay's
+	// derived send identity (#999) — stays the same event across retries
+	// and re-deliveries of the same Feishu message.
+	return e.talkLocked(ctx, conv, talk, atts, ride, ref.MsgID)
 }
 
 // FeishuRef locates a Feishu topic for replies. Quote is the bounded
@@ -358,6 +362,10 @@ type FeishuRef struct {
 	Chat   string
 	Root   string // root message id; empty on the very first message
 	Quote  string // bounded quote annotation; empty when no resolvable quote
+	// MsgID is the delivered im.message id: the accepted message carries it
+	// as its stable identity so a retry of the same send event keeps one
+	// relay request identity (#999). Empty keeps engine-generated ids.
+	MsgID string
 }
 
 // After binding only the original words are posted. Keep attachment
@@ -437,7 +445,7 @@ func (e *Engine) boundTurnLocked(ctx context.Context, conv *conversation, reqID,
 		round = rand.Text()
 	}
 	if key != "" {
-		if err := e.armPendingSend(key, fp, id, atts); err != nil {
+		if err := e.armPendingSend(key, fp, id, atts, key, issue); err != nil {
 			return Turn{}, err
 		}
 	}

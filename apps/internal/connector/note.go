@@ -77,6 +77,19 @@ func (e *Engine) relayNote(ctx context.Context, c *conversation, triggerID strin
 	// == round) may conclude the outcome; the same words from another
 	// author or another event never do.
 	rec, hasRec := e.st.st.Sends[key]
+	if !hasRec {
+		// Real recovery entries (#999): a Web retry re-journals the retained
+		// input under a fresh message id and a Feishu retry arrives as a new
+		// message — a new trigger identity each time. A still-unresolved
+		// pending relay of the same content to the same issue from this
+		// conversation is the SAME send attempt, so its request identity is
+		// adopted and reconciled instead of arming a second comment. A
+		// committed record is never adopted: an independent later request of
+		// the same words is a new event and sends normally.
+		if a, ok := e.adoptPendingNoteLocked(c, issueID, fp); ok {
+			key, round, rec, hasRec = a.key, a.round, a.rec, true
+		}
+	}
 	e.mu.Unlock()
 	defer e.mu.Lock()
 	if hasRec {
@@ -100,7 +113,7 @@ func (e *Engine) relayNote(ctx context.Context, c *conversation, triggerID strin
 			}
 		}
 	}
-	if err := e.armPendingSend(key, fp, c.ID, nil); err != nil {
+	if err := e.armPendingSend(key, fp, c.ID, nil, round, issueID); err != nil {
 		return "", err
 	}
 	commentErr := e.desk.Comment(ctx, project, issueID, protocol.Comment{Role: "user", Text: text, RequestID: round})
@@ -120,6 +133,30 @@ func (e *Engine) relayNote(ctx context.Context, c *conversation, triggerID strin
 		}
 	}
 	return e.commitRelayNote(c, key, "已按你的要求把指定内容转交到工单 #"+issueID+"（仅发送了你指定的内容）。")
+}
+
+// noteAdoption is one pending relay send found for recovery adoption.
+type noteAdoption struct {
+	key, round string
+	rec        sendRecord
+}
+
+// adoptPendingNoteLocked finds this conversation's still-unresolved relay
+// of the same content to the same issue, entered with e.mu held. Exactly
+// one match is adopted; several would mean the same send attempt already
+// raced twice, which is refused rather than guessed between.
+func (e *Engine) adoptPendingNoteLocked(c *conversation, issueID, fp string) (noteAdoption, bool) {
+	var found []noteAdoption
+	for k, r := range e.st.st.Sends {
+		if r.ConvID == c.ID && r.Status == sendPending && r.Fingerprint == fp &&
+			r.Issue == issueID && strings.HasPrefix(r.Round, noteRequestIDPrefix) {
+			found = append(found, noteAdoption{k, r.Round, r})
+		}
+	}
+	if len(found) != 1 {
+		return noteAdoption{}, false
+	}
+	return found[0], true
 }
 
 // commitRelayNote records the relay outcome's local facts under the lock:

@@ -45,7 +45,7 @@ func current(c *conversation) *draft {
 // its attachments) before the in-flight round closes, which invalidates every
 // derived result that round has not published yet. The caller then waits for
 // that round and continues as its own round over the latest messages.
-func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, files []Attachment, ride *recordRide) (Turn, error) {
+func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, files []Attachment, ride *recordRide, extMsgID string) (Turn, error) {
 	defer e.mu.Unlock()
 	if c.Pending != nil {
 		// Only resume the already authorized, journalled operation (also after
@@ -117,9 +117,9 @@ func (e *Engine) talkLocked(ctx context.Context, c *conversation, text string, f
 			return e.continueJournalledLocked(ctx, c, resume, journalled)
 		}
 		text, files = "", nil
-		return e.startRoundLocked(ctx, c, text, files, journalled, ride)
+		return e.startRoundLocked(ctx, c, text, files, journalled, ride, extMsgID)
 	}
-	return e.startRoundLocked(ctx, c, text, files, "", ride)
+	return e.startRoundLocked(ctx, c, text, files, "", ride, extMsgID)
 }
 
 // journalAcceptedEventLocked registers the round's materials and journals
@@ -195,7 +195,7 @@ func (e *Engine) continueJournalledLocked(ctx context.Context, c *conversation, 
 	if e.cfg.Intake.URL == "" {
 		return Turn{}, disabledKept
 	}
-	turn, err := e.startRoundLocked(ctx, c, "", nil, id, nil)
+	turn, err := e.startRoundLocked(ctx, c, "", nil, id, nil, "")
 	if err != nil {
 		return Turn{}, err
 	}
@@ -285,7 +285,7 @@ func roundMessageWindow(c *conversation, triggerID string) []message {
 // startRoundLocked journals one user event (unless it was already journalled
 // while queued behind a running round, id non-empty) and runs its round.
 // Entered and returned with e.mu held; owns the busy flag.
-func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text string, files []Attachment, id string, ride *recordRide) (Turn, error) {
+func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text string, files []Attachment, id string, ride *recordRide, extMsgID string) (Turn, error) {
 	if e.cfg.Intake.URL == "" {
 		// 讨论服务停用时保留输入：消息先登记落盘，之后恢复讨论时它就在
 		// 历史里，绝不丢失。已在排队时落过盘的消息（id 非空）不再重复追加。
@@ -342,7 +342,14 @@ func (e *Engine) startRoundLocked(ctx context.Context, c *conversation, text str
 		for _, a := range files {
 			e.enqueueAttachmentFactLocked(c, a, c.UpdatedAt)
 		}
-		appended := e.appendMessageLocked(c, message{At: c.UpdatedAt, Role: "user", Text: text, Attachments: files, Record: rideRef(ride), SpokenFrom: ride.spokenFrom()})
+		msg := message{At: c.UpdatedAt, Role: "user", Text: text, Attachments: files, Record: rideRef(ride), SpokenFrom: ride.spokenFrom()}
+		if extMsgID != "" {
+			// A channel-delivered event identity (Feishu MsgID) is stable
+			// across re-deliveries: adopt it instead of a fresh local id so
+			// the trigger — and a relay's send identity — stays one event.
+			msg.ID = extMsgID
+		}
+		appended := e.appendMessageLocked(c, msg)
 		triggerID, triggerSeq = appended.ID, appended.Seq
 		trimMessages(c)
 	} else {

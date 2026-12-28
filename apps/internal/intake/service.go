@@ -299,9 +299,18 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 		}
 	}
 	// 受控转交的授权只能来自当前发言（#999）：引用块、历史消息或无验证
-	// 边界的旧消息不能代替本轮发言授权，不可判定的当前发言禁用转交工具。
-	if actions.note != nil && res.Current != nil {
-		if _, judgable := spokenWords(res.Current, q.Feishu); !judgable {
+	// 边界的旧消息不能代替本轮发言授权。可判定且非空的原话是必需条件：
+	// 开始轮次（res.Current==nil）、不可判定发言或仅有引用的空发言一律
+	// 禁用转交工具；工具收到的内容也必须逐字取自这段可信原话。
+	if actions.note != nil {
+		spoken := ""
+		if res.Current != nil {
+			if s, judgable := spokenWords(res.Current, q.Feishu); judgable {
+				spoken = s
+			}
+		}
+		actions.note.setSpoken(spoken)
+		if !actions.note.enabled() {
 			actions.note = nil
 		}
 	}
@@ -339,9 +348,22 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 			if out.Title != "" || out.Scope != nil || actions.request.Action != "" {
 				return result, errConflict
 			}
-			result.Note = n
-			if strings.TrimSpace(out.Question) == "" {
-				result.Question = "已登记转交请求，等待系统校验权限与发送结果。"
+			// 独立隔离意图核验（#999）：即使工具已按逐字约束登记，发送前仍用
+			// 与开工/草稿授权同一套隔离意图核验判定本轮原话是否明确要求向该
+			// 工单转交该内容作为公开评论；目标、内容或可见范围有歧义时不发送，
+			// 给出可操作的澄清请求，零写入。
+			granted, gerr := m.relayAuthorized(ctx, actions.note.spoken, n)
+			if gerr != nil {
+				return result, gerr
+			}
+			if !granted {
+				// 歧义：不发送，把可操作的澄清请求作为本轮答复（零写入）。
+				out.Question = relayClarification(n.Issue)
+			} else {
+				result.Note = n
+				if strings.TrimSpace(out.Question) == "" {
+					out.Question = "已登记转交请求，等待系统校验权限与发送结果。"
+				}
 			}
 		}
 	}
