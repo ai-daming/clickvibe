@@ -3,6 +3,7 @@ package procenv
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,13 +21,27 @@ import (
 //   - claude: ANTHROPIC_API_KEY -> settings.json apiKeyHelper reading a
 //     private api-key file (the helper output stays in the CLI process;
 //     it is never exported to project scripts the way an environment
-//     variable would be). When the provisioned settings.json carries other
-//     configuration but no login of its own, a private augmented copy
-//     gains the apiKeyHelper and the host file is never touched.
+//     variable would be). The installed CLI (verified against an isolated
+//     loopback endpoint) sends the helper output BOTH as X-Api-Key and as
+//     Authorization: Bearer, so an ANTHROPIC_AUTH_TOKEN gateway login is
+//     the same native helper — but only when its routing is preserved:
+//     a token is mapped only together with the non-secret ANTHROPIC_BASE_URL,
+//     which is carried in the settings.json env block (also verified
+//     against the loopback), never into the process environment. A token
+//     without usable routing stays unmapped and is reported (fail closed:
+//     sending it to the vendor default endpoint would disclose a gateway
+//     credential). A bearer token without a configured gateway route
+//     (CLAUDE_CODE_OAUTH_TOKEN) is left out: its OAuth semantics were not
+//     verified and it must not be assumed to behave like the token above.
+//     When the provisioned settings.json carries other configuration but
+//     no login of its own, a private augmented copy gains the apiKeyHelper
+//     and the host file is never touched.
 //   - pi:     the provider the launch argv actually names (--provider, or
 //     a provider/id --model/--models pattern) -> that provider's primary
 //     API-key variable -> auth.json {"<provider>": {"type": "api_key",
-//     "key": ...}}. Only the named provider's key is mapped: keys of other
+//     "key": ...}}. When the argv names no provider, the provisioned
+//     settings.json's documented defaultProvider resolves the identity
+//     the same way. Only that provider's key is mapped: keys of other
 //     providers present in the host environment are dormant credentials
 //     for this identity and never enter its state (Pi's own credential
 //     precedence — runtime --api-key, stored auth.json, models.json
@@ -42,18 +57,20 @@ import (
 // file/helper equivalent that stays out of child-process environments and
 // are intentionally left out.
 //
-// The returned note is a bounded, secret-safe diagnostic for a Pi env
-// login that could not be mapped despite provider credentials being
-// present in the host environment (the launch argv names no provider, or
-// names one without a documented API-key variable). It explains why an
-// otherwise expected login stays unmapped; an empty note means either
-// nothing was pending or the mapping succeeded.
+// The returned note is a bounded, secret-safe diagnostic for an env login
+// that could not be mapped despite credentials being present in the host
+// environment: a Pi launch argv that names no provider or names one
+// without a documented API-key variable, a Claude ANTHROPIC_AUTH_TOKEN
+// without usable ANTHROPIC_BASE_URL routing, or a configured-but-unusable
+// routing value. It explains why an otherwise expected login stays
+// unmapped; an empty note means either nothing was pending or the mapping
+// succeeded.
 func ProvisionEnvLogin(cli, state string, argv []string) (string, error) {
 	switch cli {
 	case "codex":
 		return "", provisionCodexEnvLogin(state)
 	case "claude":
-		return "", provisionClaudeEnvLogin(state)
+		return provisionClaudeEnvLogin(state)
 	case "pi":
 		return provisionPiEnvLogin(state, argv)
 	}
@@ -90,13 +107,15 @@ func provisionCodexEnvLogin(state string) error {
 	return writePrivateFile(filepath.Join(state, "auth.json"), string(body), 0o600)
 }
 
-func provisionClaudeEnvLogin(state string) error {
-	key := os.Getenv("ANTHROPIC_API_KEY")
-	if key == "" {
-		return nil
-	}
+func provisionClaudeEnvLogin(state string) (string, error) {
+	// A file login in the provisioned state always governs, whatever the
+	// host environment carries — including a token whose routing rule would
+	// otherwise fail the mapping.
 	settingsPath := filepath.Join(state, "settings.json")
+	var doc map[string]json.RawMessage
+	hasSettings := false
 	if stateHas(state, "settings.json") {
+		hasSettings = true
 		// A settings.json that already configures its own apiKeyHelper is a
 		// file login: it governs. Otherwise the host settings.json may carry
 		// other configuration without any login of its own — augment it with
@@ -107,11 +126,10 @@ func provisionClaudeEnvLogin(state string) error {
 		// the host configuration unchanged.
 		host, err := os.ReadFile(settingsPath)
 		if err != nil {
-			return err
+			return "", err
 		}
-		var doc map[string]json.RawMessage
 		if err := json.Unmarshal(host, &doc); err != nil {
-			return fmt.Errorf("parse settings.json: %w", err)
+			return "", fmt.Errorf("parse settings.json: %w", err)
 		}
 		if doc == nil {
 			// A literal `null` settings file parses into a nil map without an
@@ -119,32 +137,113 @@ func provisionClaudeEnvLogin(state string) error {
 			doc = map[string]json.RawMessage{}
 		}
 		if raw, ok := doc["apiKeyHelper"]; ok && string(raw) != "" && string(raw) != "null" && string(raw) != `""` {
-			return nil // the settings file configures its own login
+			return "", nil // the settings file configures its own login
 		}
-		if err := os.Remove(settingsPath); err != nil {
-			return err
-		}
-		if err := writeClaudeHelperFiles(state, key); err != nil {
-			return err
-		}
-		doc["apiKeyHelper"], _ = json.Marshal(claudeHelperCommand(state))
-		body, err := json.Marshal(doc)
-		if err != nil {
-			return err
-		}
-		return writePrivateFile(settingsPath, string(body), 0o600)
 	}
 	if stateHas(state, ".credentials.json") {
-		return nil // OAuth file login governs
+		return "", nil // OAuth file login governs
 	}
-	if err := writeClaudeHelperFiles(state, key); err != nil {
-		return err
+	key := os.Getenv("ANTHROPIC_API_KEY")
+	token := os.Getenv("ANTHROPIC_AUTH_TOKEN")
+	if key == "" && token == "" {
+		return "", nil
 	}
-	body, err := json.Marshal(map[string]string{"apiKeyHelper": claudeHelperCommand(state)})
+	base, configured, usable := claudeRoutingBaseURL()
+	if configured && !usable {
+		return "Claude env login stays unmapped: ANTHROPIC_BASE_URL is configured but is not a usable http(s) endpoint, so the credential would not keep its routing", nil
+	}
+	if token != "" && !configured {
+		// Fail closed: the helper output reaches the vendor default endpoint
+		// without its gateway route, which would disclose the gateway token
+		// to the wrong party. Recoverable by configuring ANTHROPIC_BASE_URL.
+		return "Claude ANTHROPIC_AUTH_TOKEN gateway login stays unmapped: no ANTHROPIC_BASE_URL routing is configured and the token would be sent to the vendor default endpoint", nil
+	}
+	// With routing configured the gateway credential is the token; an
+	// ANTHROPIC_API_KEY without routing is the vendor-default login. One
+	// helper value represents either: the installed CLI sends it as both
+	// X-Api-Key and Authorization: Bearer (verified on the loopback).
+	credential := key
+	if configured && token != "" {
+		credential = token
+	}
+	if hasSettings {
+		if err := os.Remove(settingsPath); err != nil {
+			return "", err
+		}
+		if err := writeClaudeHelperFiles(state, credential); err != nil {
+			return "", err
+		}
+		doc["apiKeyHelper"], _ = json.Marshal(claudeHelperCommand(state))
+		if base != "" {
+			if err := claudeSettingsEnv(doc, base); err != nil {
+				return "", err
+			}
+		}
+		body, err := json.Marshal(doc)
+		if err != nil {
+			return "", err
+		}
+		return "", writePrivateFile(settingsPath, string(body), 0o600)
+	}
+	if err := writeClaudeHelperFiles(state, credential); err != nil {
+		return "", err
+	}
+	settings := map[string]json.RawMessage{"apiKeyHelper": []byte(marshalString(claudeHelperCommand(state)))}
+	if base != "" {
+		if err := claudeSettingsEnv(settings, base); err != nil {
+			return "", err
+		}
+	}
+	body, err := json.Marshal(settings)
+	if err != nil {
+		return "", err
+	}
+	return "", writePrivateFile(settingsPath, string(body), 0o600)
+}
+
+// claudeRoutingBaseURL inspects the host routing environment. ANTHROPIC_BASE_URL
+// is non-secret endpoint configuration the closed base environment scrubs, so a
+// gateway-backed env login mapped without it would silently send the credential
+// to the vendor default endpoint. The value is carried in the settings.json env
+// block instead (the CLI applies it to its API client without exporting it to
+// child processes — verified against an isolated loopback endpoint).
+func claudeRoutingBaseURL() (base string, configured, usable bool) {
+	base = strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL"))
+	if base == "" {
+		return "", false, false
+	}
+	configured = true
+	if len(base) > 2048 || strings.ContainsFunc(base, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		return base, true, false
+	}
+	u, err := url.Parse(base)
+	usable = err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+	return base, configured, usable
+}
+
+// claudeSettingsEnv merges the routing entry into a settings document's
+// env block, preserving entries the document already carries; a block that
+// is not a string map is replaced by one.
+func claudeSettingsEnv(doc map[string]json.RawMessage, base string) error {
+	env := map[string]string{}
+	if raw, ok := doc["env"]; ok {
+		if json.Unmarshal(raw, &env) != nil {
+			env = map[string]string{}
+		}
+	}
+	env["ANTHROPIC_BASE_URL"] = base
+	body, err := json.Marshal(env)
 	if err != nil {
 		return err
 	}
-	return writePrivateFile(settingsPath, string(body), 0o600)
+	doc["env"] = body
+	return nil
+}
+
+// marshalString renders a Go string as a JSON string value.
+func marshalString(v string) string {
+	body, _ := json.Marshal(v)
+	return string(body)
 }
 
 // claudeHelperFile names the helper script installed in the private state
@@ -236,6 +335,14 @@ func provisionPiEnvLogin(state string, argv []string) (string, error) {
 	}
 	provider := piArgvProvider(argv)
 	if provider == "" {
+		// No provider in the argv: the provisioned settings.json's documented
+		// defaultProvider is the identity this state actually runs under
+		// (Pi settings reference, "Model and thinking"). Resolving that
+		// documented identity is not guessing; absent or ambiguous values
+		// still keep the note below.
+		provider = piSettingsProvider(state)
+	}
+	if provider == "" {
 		if piAnyEnvKeySet() {
 			return "Pi launch argv names no provider (--provider or a provider/id model pattern); provider API-key environment logins stay unmapped for this identity", nil
 		}
@@ -260,6 +367,25 @@ func provisionPiEnvLogin(state string, argv []string) (string, error) {
 		return "", err
 	}
 	return "", writePrivateFile(filepath.Join(state, "auth.json"), string(body), 0o600)
+}
+
+// piSettingsProvider reads the documented defaultProvider from the
+// provisioned state's settings.json. A missing, empty or non-string value
+// resolves to "" — genuine ambiguity is reported by the caller's note, not
+// guessed away. Project-level settings are outside the provisioned state
+// and are never read here.
+func piSettingsProvider(state string) string {
+	raw, err := os.ReadFile(filepath.Join(state, "settings.json"))
+	if err != nil {
+		return ""
+	}
+	var doc struct {
+		DefaultProvider string `json:"defaultProvider"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return ""
+	}
+	return piBoundProvider(doc.DefaultProvider)
 }
 
 // piArgvProvider resolves the provider a Pi launch argv itself names,

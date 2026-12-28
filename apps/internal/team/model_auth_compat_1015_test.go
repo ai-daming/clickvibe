@@ -196,7 +196,9 @@ func TestMemberModelLaunchClaudeEnvKeyLogin(t *testing.T) {
 	}
 	t.Setenv("HOME", home)
 	t.Setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-envlogin-1015")
-	t.Setenv("ANTHROPIC_AUTH_TOKEN", "ambient-auth-token")
+	// ANTHROPIC_AUTH_TOKEN is deliberately not set: it now governs the login
+	// kind and, without ANTHROPIC_BASE_URL routing, fails closed instead of
+	// mapping the API key (procenv routing tests cover that rule).
 	t.Setenv("CLAUDE_CODE_OAUTH_TOKEN", "ambient-oauth")
 	t.Setenv("HOST_UNRELATED", "unrelated")
 

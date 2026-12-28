@@ -301,3 +301,206 @@ func TestProvisionEnvLoginWithoutAmbientCredentialDoesNothing(t *testing.T) {
 		t.Fatalf("state written without an ambient credential: %v", entries)
 	}
 }
+
+// ANTHROPIC_AUTH_TOKEN gateway logins map through the same apiKeyHelper
+// (the installed CLI sends its output as Authorization: Bearer as well as
+// X-Api-Key), but only together with their non-secret ANTHROPIC_BASE_URL
+// routing. Without routing the token would reach the vendor default
+// endpoint: fail closed with a recoverable note, write nothing.
+func TestProvisionEnvLoginClaudeAuthTokenWithoutRoutingFailsClosed(t *testing.T) {
+	t.Setenv("ANTHROPIC_BASE_URL", "")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "synthetic-gateway-token-1015")
+	state := t.TempDir()
+	note, err := ProvisionEnvLogin("claude", state, nil)
+	if err != nil {
+		t.Fatalf("ProvisionEnvLogin: %v", err)
+	}
+	if note == "" || !strings.Contains(note, "ANTHROPIC_BASE_URL") {
+		t.Fatalf("no fail-closed note for an unrouteable token: %q", note)
+	}
+	if strings.Contains(note, "synthetic-gateway-token-1015") {
+		t.Fatalf("the note quotes a credential value: %q", note)
+	}
+	if entries, _ := os.ReadDir(state); len(entries) != 0 {
+		t.Fatalf("state written for a token without routing: %v", entries)
+	}
+}
+
+// With routing configured the token maps through the helper and the
+// non-secret endpoint rides in the settings.json env block, never in a
+// process environment.
+func TestProvisionEnvLoginClaudeAuthTokenWithRoutingMapsHelperAndEnv(t *testing.T) {
+	t.Setenv("ANTHROPIC_BASE_URL", "https://gateway.example.internal/api")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "synthetic-gateway-token-1015")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	state := filepath.Join(t.TempDir(), "state dir with spaces")
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProvisionEnvLogin("claude", state, nil); err != nil {
+		t.Fatalf("ProvisionEnvLogin: %v", err)
+	}
+	var settings struct {
+		APIKeyHelper string            `json:"apiKeyHelper"`
+		Env          map[string]string `json:"env"`
+	}
+	data, err := os.ReadFile(filepath.Join(state, "settings.json"))
+	if err != nil || json.Unmarshal(data, &settings) != nil {
+		t.Fatalf("settings.json: %q %v", data, err)
+	}
+	if settings.APIKeyHelper == "" {
+		t.Fatalf("no apiKeyHelper: %q", data)
+	}
+	if settings.Env["ANTHROPIC_BASE_URL"] != "https://gateway.example.internal/api" {
+		t.Fatalf("routing not preserved: %q", data)
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX helper execution")
+	}
+	out, err := exec.Command("sh", "-c", settings.APIKeyHelper).Output()
+	if err != nil || !strings.Contains(string(out), "synthetic-gateway-token-1015") {
+		t.Fatalf("apiKeyHelper output: %q %v", out, err)
+	}
+}
+
+// An API-key login keeps its routing too when one is configured, and an
+// existing env block is merged, not clobbered.
+func TestProvisionEnvLoginClaudeApiKeyAugmentationMergesRoutingEnv(t *testing.T) {
+	t.Setenv("ANTHROPIC_BASE_URL", "https://gateway.example.internal/api")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+	t.Setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-1015")
+	state := t.TempDir()
+	if err := os.WriteFile(filepath.Join(state, "settings.json"), []byte(`{"model":"claude-x","env":{"OTHER":"keep"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProvisionEnvLogin("claude", state, nil); err != nil {
+		t.Fatalf("ProvisionEnvLogin: %v", err)
+	}
+	var settings struct {
+		Model string            `json:"model"`
+		Env   map[string]string `json:"env"`
+	}
+	data, err := os.ReadFile(filepath.Join(state, "settings.json"))
+	if err != nil || json.Unmarshal(data, &settings) != nil {
+		t.Fatalf("settings.json: %q %v", data, err)
+	}
+	if settings.Model != "claude-x" || settings.Env["OTHER"] != "keep" {
+		t.Fatalf("existing configuration lost: %q", data)
+	}
+	if settings.Env["ANTHROPIC_BASE_URL"] != "https://gateway.example.internal/api" {
+		t.Fatalf("routing not merged: %q", data)
+	}
+}
+
+// A configured-but-unusable routing value fails closed for key logins as
+// well: the credential would not keep the endpoint its host login used.
+func TestProvisionEnvLoginClaudeUnusableRoutingFailsClosed(t *testing.T) {
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+	t.Setenv("ANTHROPIC_BASE_URL", "not a url")
+	t.Setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-1015")
+	state := t.TempDir()
+	note, err := ProvisionEnvLogin("claude", state, nil)
+	if err != nil {
+		t.Fatalf("ProvisionEnvLogin: %v", err)
+	}
+	if note == "" {
+		t.Fatal("no fail-closed note for an unusable routing value")
+	}
+	if entries, _ := os.ReadDir(state); len(entries) != 0 {
+		t.Fatalf("state written despite unusable routing: %v", entries)
+	}
+}
+
+// With no routing configured an ANTHROPIC_API_KEY login maps as before:
+// the vendor default endpoint is that login's own endpoint.
+func TestProvisionEnvLoginClaudeApiKeyWithoutRoutingKeepsVendorDefault(t *testing.T) {
+	t.Setenv("ANTHROPIC_BASE_URL", "")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+	t.Setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-1015")
+	state := t.TempDir()
+	note, err := ProvisionEnvLogin("claude", state, nil)
+	if err != nil || note != "" {
+		t.Fatalf("ProvisionEnvLogin: note %q error %v", note, err)
+	}
+	var settings struct {
+		Env map[string]string `json:"env"`
+	}
+	data, err := os.ReadFile(filepath.Join(state, "settings.json"))
+	if err != nil || json.Unmarshal(data, &settings) != nil {
+		t.Fatalf("settings.json: %q %v", data, err)
+	}
+	if _, ok := settings.Env["ANTHROPIC_BASE_URL"]; ok {
+		t.Fatalf("routing env written without a configured route: %q", data)
+	}
+}
+
+// When the argv names no provider, the provisioned settings.json's
+// documented defaultProvider resolves the identity the state runs under,
+// and only that provider's key is mapped.
+func TestProvisionEnvLoginPiDefaultProviderFromSettings(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-1015")
+	t.Setenv("DEEPSEEK_API_KEY", "synthetic-deepseek-1015")
+	state := t.TempDir()
+	if err := os.WriteFile(filepath.Join(state, "settings.json"), []byte(`{"defaultProvider":"deepseek"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	note, err := ProvisionEnvLogin("pi", state, []string{"pi", "-p"})
+	if err != nil || note != "" {
+		t.Fatalf("ProvisionEnvLogin: note %q error %v", note, err)
+	}
+	data, err := os.ReadFile(filepath.Join(state, "auth.json"))
+	if err != nil {
+		t.Fatalf("auth.json: %v", err)
+	}
+	var doc map[string]struct {
+		Type string `json:"type"`
+		Key  string `json:"key"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("auth.json parse: %v", err)
+	}
+	if doc["deepseek"].Key != "synthetic-deepseek-1015" {
+		t.Fatalf("deepseek credential: %+v", doc["deepseek"])
+	}
+	if _, ok := doc["anthropic"]; ok {
+		t.Fatalf("dormant host ANTHROPIC_API_KEY entered the identity: %+v", doc)
+	}
+}
+
+// A defaultProvider without a matching env credential maps nothing and is
+// not an ambiguity worth a note: the state simply has its provider.
+func TestProvisionEnvLoginPiSettingsProviderWithoutEnvKeyDoesNothing(t *testing.T) {
+	t.Setenv("DEEPSEEK_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	state := t.TempDir()
+	if err := os.WriteFile(filepath.Join(state, "settings.json"), []byte(`{"defaultProvider":"deepseek"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	note, err := ProvisionEnvLogin("pi", state, nil)
+	if err != nil || note != "" {
+		t.Fatalf("ProvisionEnvLogin: note %q error %v", note, err)
+	}
+	if _, err := os.Stat(filepath.Join(state, "auth.json")); !os.IsNotExist(err) {
+		t.Fatalf("auth.json written without a matching env credential: %v", err)
+	}
+}
+
+// A documented defaultProvider that has no API-key env login still reports
+// genuine ambiguity through the note.
+func TestProvisionEnvLoginPiSettingsProviderWithoutEnvLoginNotes(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "synthetic-anthropic-1015")
+	state := t.TempDir()
+	if err := os.WriteFile(filepath.Join(state, "settings.json"), []byte(`{"defaultProvider":"google-vertex"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	note, err := ProvisionEnvLogin("pi", state, nil)
+	if err != nil {
+		t.Fatalf("ProvisionEnvLogin: %v", err)
+	}
+	if note == "" || !strings.Contains(note, "google-vertex") {
+		t.Fatalf("no evidence-bearing note for an unmappable default provider: %q", note)
+	}
+	if strings.Contains(note, "synthetic-anthropic-1015") {
+		t.Fatalf("the note quotes a credential value: %q", note)
+	}
+}
