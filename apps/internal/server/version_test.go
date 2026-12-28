@@ -232,6 +232,9 @@ func TestRecoveredMergeWithVersionChangeReportsHonestly(t *testing.T) {
 	if err != nil || d.Hold != "needs_input" || !strings.Contains(d.Detail, "issue changed after merge") {
 		t.Fatalf("the change must be reported honestly: %+v %v", d, err)
 	}
+	if it := s.item(pr.Name, f.issues[0], d); it.Status != "needs_input" || !it.Progress.NeedsAction || it.WaitKind != "" {
+		t.Fatalf("a changed issue needs a decision: %+v", it)
+	}
 	// A recovery attempt re-checks the actual state without merging again.
 	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "resume"}); err == nil {
 		t.Fatal("the changed version must keep refusing the closure")

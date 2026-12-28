@@ -174,6 +174,9 @@ func progressStage(it p.Item, snap *p.TeamSnapshot, live liveFacts, rounds []p.R
 		}
 		return "方案与开发验证", "团队正在执行任务"
 	case "blocked":
+		if it.WaitKind != "" && it.WaitNext == nil && it.WaitText != "" {
+			return "核对交付结果", "系统正在自动核对交付结果"
+		}
 		return "受阻", "任务暂时受阻"
 	case "queue":
 		return "等待合入", withCount("正在排队等待合入", rounds)
@@ -184,10 +187,11 @@ func progressStage(it p.Item, snap *p.TeamSnapshot, live liveFacts, rounds []p.R
 		// ask or the Server's stop diagnostic). It surfaces here, redacted
 		// and bounded to one line, so the top card names what waits; a
 		// Detail-less hold falls back to the fixed phrase, never to a blank.
+		stage, notice := it.HandbackText()
 		if reason := strings.TrimSpace(p.Diagnostic(it.Detail)); reason != "" {
-			return "等待答复", "等待答复：" + clipRunes(reason, needsReasonRunes)
+			return stage, stage + "：" + clipRunes(reason, needsReasonRunes)
 		}
-		return "等待答复", "有事项正在等待答复"
+		return stage, strings.TrimSuffix(notice, "。")
 	case "paused":
 		if it.PR.Merged {
 			return "已暂停", "候选已合入，本次为部分交付，任务已暂停，等待确认下一步"

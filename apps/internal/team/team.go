@@ -921,7 +921,10 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			} else if changed {
 				continue
 			}
-			return protocol.Result{Status: "no_changes", Summary: out.Summary, Spec: t.spec}, t.logf(ctx, "lead", "lead", "decision", "", "no_changes: "+out.Summary)
+			t.mu.Lock()
+			issue := t.job.Issue
+			t.mu.Unlock()
+			return protocol.Result{Status: "no_changes", Summary: out.Summary, Spec: t.spec, IssueTitle: issue.Title, IssueBody: issue.Body}, t.logf(ctx, "lead", "lead", "decision", "", "no_changes: "+out.Summary)
 
 		}
 	}
