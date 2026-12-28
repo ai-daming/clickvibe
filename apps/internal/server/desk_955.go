@@ -89,6 +89,26 @@ type deskItemRecord struct {
 	// left the unknown state.
 	Attempt         int            `json:"attempt,omitempty"`
 	AttemptRevision p.DeskRevision `json:"attempt_revision,omitempty"`
+	// AttemptFacts is the immutable dispatch record persisted together
+	// with Attempt/AttemptRevision BEFORE the host write: the exact item
+	// request identity and the rendered body (title, body with the real
+	// Depends-on references) the write dispatches. Recovery reconciles an
+	// interrupted attempt from these facts; a recording transaction merges
+	// a completed outcome only when the attempt identity still matches the
+	// current record, so a concurrent operation or a newer authorization
+	// can never overwrite an attempt record.
+	AttemptFacts *deskAttempt `json:"attempt_facts,omitempty"`
+}
+
+// deskAttempt is the immutable dispatch record of one create attempt,
+// kept in deskItemRecord.AttemptFacts. The attempt's revision travels in
+// deskItemRecord.AttemptRevision — the single source of the pair the
+// write gate checks.
+type deskAttempt struct {
+	RequestID string     `json:"request_id"`
+	Title     string     `json:"title"`
+	Body      string     `json:"body"`
+	StartedAt time.Time  `json:"started_at"`
 }
 
 // deskEscrow snapshots the phase results of one revision, separately from
@@ -167,26 +187,27 @@ func (s *Server) saveDeskState(st *deskSeriesState) error {
 	return s.atomicWrite(s.deskStatePath(st.Project, st.Series), st)
 }
 
-// appendDeskReceipt appends one confirmed receipt to the receipts log.
-// Callers must hold the item's lease; wave 2 implements the bounded,
-// torn-append-tolerant append.
-func (s *Server) appendDeskReceipt(project, series string, r p.DeskReceipt) error {
-	return errDeskPending
-}
+// appendDeskReceipt and the append-only receipts log are implemented in
+// desk_955_execution.go, as part of the series transactions of the
+// execution worker.
 
-// deskFence is the revision fence boundary, kept as small as possible.
-// There is deliberately no lock that serializes independent creates:
+// deskFence is the revision fence boundary. There is deliberately no
+// finer-grained state lock:
 //
-//   - leaseItem keys on (project, series, item key): the same item
-//     serializes across retries, different items proceed in parallel.
-//   - lockSeries keys on (project, series): it is held only by a
-//     submit/authorize that reads and advances the current revision
-//     (CAS). Item mutations never take it; they fence against a newer
-//     accepted revision by re-checking the revision inside their own
-//     item lease instead, so an already dispatched operation may finish
-//     and be reconciled while later old operations are refused.
+//   - lockSeries keys on (project, series) and is held by EVERY durable
+//     desk state transaction — DeskSubmit's authorization CAS and every
+//     execution load-modify-save (admission, result recording, receipt
+//     append) — as one short transition with no host I/O held across it.
+//     This makes an old operation structurally unable to interleave its
+//     save with a newer authorization's save.
+//   - Independent host creates of different items run concurrently
+//     outside the lock; they fence against a newer accepted revision by
+//     re-checking the current revision and matching the immutable attempt
+//     identity inside their own recording transaction, so an already
+//     dispatched operation may finish and be reconciled while later old
+//     operations are refused.
 //
-// Lock order: lockSeries, then leaseItem; never reverse.
+// Lock order: lockSeries only; a transaction never nests another lock.
 type deskFence interface {
 	leaseItem(ctx context.Context, project, series, key string) (func(), error)
 	lockSeries(ctx context.Context, project, series string) (func(), error)
@@ -205,20 +226,4 @@ func (s *Server) lockSeries(ctx context.Context, project, series string) (func()
 // DeskSubmit is implemented in desk_955_authorization.go; the signature
 // here is the agreed final contract.
 
-// DeskPrepare validates and reconciles the named revision: pre-write
-// conflicts (missing/removed prerequisite, invalid reference, dependency
-// cycle), per-item states and bounded warnings, resolving unknown write
-// results from backend facts. Wave 2 implements it; the signature is
-// final.
-func (s *Server) DeskPrepare(ctx context.Context, scope p.DeskScope, revision p.DeskRevision) (p.DeskPrepareResult, error) {
-	return p.DeskPrepareResult{}, errDeskPending
-}
-
-// DeskRelease removes the temporary-ignore label of the named items of the
-// given revision, each only after the Connector's durable current
-// associations match that revision and backend facts are verified from
-// readback, and records the exact create/release receipts. Wave 2
-// implements it; the signature is final.
-func (s *Server) DeskRelease(ctx context.Context, req p.DeskReleaseRequest) (p.DeskReleaseResult, error) {
-	return p.DeskReleaseResult{}, errDeskPending
-}
+// DeskPrepare and DeskRelease are implemented in desk_955_execution.go.

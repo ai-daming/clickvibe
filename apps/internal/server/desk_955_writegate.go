@@ -124,15 +124,21 @@ func (st *deskSeriesState) deskItemKeyOfRequest(requestID string) string {
 	if requestID == "" {
 		return ""
 	}
+	// Hosts see the request identity through the ordinary create path,
+	// which binds the digested request ID (hash(project, id)); the desk
+	// records carry the raw per-item identity. Accept both spellings.
+	matches := func(itemID string) bool {
+		return itemID != "" && (itemID == requestID || hash(st.Project, itemID) == requestID)
+	}
 	if st.Auth != nil {
 		for _, it := range st.Auth.Items {
-			if it.RequestID == requestID {
+			if matches(it.RequestID) {
 				return it.Key
 			}
 		}
 	}
 	for key, rec := range st.Items {
-		if rec.Intent.RequestID == requestID {
+		if matches(rec.Intent.RequestID) {
 			return key
 		}
 	}
