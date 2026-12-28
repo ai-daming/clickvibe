@@ -443,8 +443,8 @@ func TestMountinfoTruncatedTableFailsClosed(t *testing.T) {
 	// A cut inside a line (no trailing newline) is detected too, even when
 	// the partial line still parses: few enough lines to stay under the
 	// entry bound, with the byte total exactly at the read bound.
-	padded := strings.Repeat(" ", 263) + line // 300 bytes, still a valid line
-	full := strings.Repeat(padded, 3495)      // 1048500 bytes
+	padded := strings.Repeat(" ", 263) + line      // 300 bytes, still a valid line
+	full := strings.Repeat(padded, 3495)           // 1048500 bytes
 	partial := strings.Repeat(" ", 43) + line[:34] // 77 bytes, parses as a mount point
 	if len(full)+len(partial) != maxMountinfoBytes+1 {
 		t.Fatalf("fixture misbuilt: %d bytes", len(full)+len(partial))
@@ -586,9 +586,9 @@ func TestArgvSystemRuntimeMaskProjectedOverAliases(t *testing.T) {
 		t.Fatal(err)
 	}
 	argv, err := Argv([]string{"sh"}, Spec{
-		Dir:     t.TempDir(),
+		Dir:           t.TempDir(),
 		SystemRuntime: true,
-		Aliases: []Alias{{Host: "/usr", Box: "/opt/sysusr"}},
+		Aliases:       []Alias{{Host: "/usr", Box: "/opt/sysusr"}},
 	})
 	if err != nil {
 		t.Fatalf("Argv: %v", err)
@@ -620,5 +620,95 @@ func TestArgvSystemRuntimeMaskProjectedOverAliases(t *testing.T) {
 	}
 	if argv[maskIdx-1] != "--tmpfs" || rebindIdx < 0 || rebindIdx < maskIdx {
 		t.Fatalf("/usr/local mask or tool re-bind wrong: %v", argv)
+	}
+}
+
+// TestArgvSymlinks pins the sandbox-visible symlink contract: the link is
+// emitted after every bind, mask and re-application; its target must be
+// covered by the bind set, its path must not collide with a bind, tmpfs,
+// writable grant or the work dir, and every invalid form fails closed.
+func TestArgvSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "pkg", "cli.js")
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := t.TempDir()
+
+	argv, err := Argv([]string{"sh"}, Spec{
+		Dir:      t.TempDir(),
+		ReadOnly: []string{filepath.Join(dir, "pkg")},
+		Symlinks: []Symlink{{Link: linkDir + "/pi", Target: target}},
+	})
+	if err != nil {
+		t.Fatalf("symlink spec: %v", err)
+	}
+	joined := strings.Join(argv, "\n")
+	if !strings.Contains(joined, "--symlink\n"+target+"\n"+linkDir+"/pi") {
+		t.Fatalf("symlink not emitted: %v", argv)
+	}
+	// Links come after the re-application block: a link whose target lies
+	// in a re-applied child grant still points at an existing path.
+	if findArgvIndex(argv, "--symlink") < findArgvIndex(argv, "--ro-bind") {
+		t.Fatalf("symlink must follow every bind: %v", argv)
+	}
+
+	other := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(other, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	masked := filepath.Join(dir, "pkg", "masked-tool")
+	if err := os.WriteFile(masked, []byte("x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wdir := t.TempDir()
+	wsub := filepath.Join(wdir, "w")
+	if err := os.Mkdir(wsub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		spec Spec
+		want string
+	}{
+		{"relative link", Spec{Dir: dir, Symlinks: []Symlink{{Link: "pi", Target: target}}}, "not absolute"},
+		{"root link", Spec{Dir: dir, Symlinks: []Symlink{{Link: "/", Target: target}}}, "sandbox root"},
+		{"relative target", Spec{Dir: dir, Symlinks: []Symlink{{Link: linkDir + "/pi", Target: "cli.js"}}}, "not a usable absolute path"},
+		{"uncovered target", Spec{Dir: dir, Symlinks: []Symlink{{Link: linkDir + "/pi", Target: other}}}, "not covered by any bind"},
+		{"link collides with bind", Spec{Dir: dir, ReadOnlyDir: true, ReadOnly: []string{filepath.Join(dir, "pkg")}, Symlinks: []Symlink{{Link: filepath.Join(dir, "pkg"), Target: target}}}, "collides with a bind"},
+		{"link collides with tmpfs", Spec{Dir: dir, Tmpfs: []string{linkDir + "/t"}, Symlinks: []Symlink{{Link: linkDir + "/t", Target: target}}}, "collides with a tmpfs"},
+		{"link inside work dir", Spec{Dir: dir, Symlinks: []Symlink{{Link: filepath.Join(dir, "pi"), Target: target}}, ReadOnlyDir: true}, "inside the work dir"},
+		{"link inside writable", Spec{Dir: dir, Writable: []string{wsub}, Symlinks: []Symlink{{Link: filepath.Join(wsub, "pi"), Target: target}}}, "inside writable"},
+		{"duplicate link", Spec{Dir: dir, ReadOnlyDir: true, ReadOnly: []string{filepath.Join(dir, "pkg")}, Symlinks: []Symlink{{Link: linkDir + "/pi", Target: target}, {Link: linkDir + "/pi", Target: masked}}}, "already linked"},
+	}
+	for _, tc := range cases {
+		argv, err := Argv([]string{"sh"}, tc.spec)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: got err %v, want substring %q", tc.name, err, tc.want)
+		}
+		if argv != nil {
+			t.Errorf("%s: argv returned on failure: %v", tc.name, argv)
+		}
+	}
+	// A link inside a masked internal tree (SystemRuntime masks
+	// /usr/local-style projections) still validates when its target is a
+	// re-applied child grant.
+	usrTool := filepath.Join(dir, "usr-local", "bin", "tool")
+	if err := os.MkdirAll(filepath.Dir(usrTool), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(usrTool, []byte("x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Argv([]string{"sh"}, Spec{
+		Dir:           t.TempDir(),
+		SystemRuntime: true,
+		ReadOnly:      []string{usrTool},
+		Symlinks:      []Symlink{{Link: linkDir + "/tool", Target: usrTool}},
+	}); err != nil {
+		t.Fatalf("symlink with re-applied child grant target: %v", err)
 	}
 }

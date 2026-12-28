@@ -7,6 +7,11 @@ import (
 	"testing"
 )
 
+// realUserHome keeps the host home the test process was started with, so
+// env-gated live login tests can point the ambient CLI configuration back
+// at it.
+var realUserHome string
+
 // TestMain gives every Intake test an isolated home/config directory so the
 // default durable call spool never touches the developer's real state.
 func TestMain(m *testing.M) {
@@ -14,14 +19,29 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		os.Exit(1)
 	}
+	originalHome := os.Getenv("HOME")
 	home := filepath.Join(root, "home")
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		os.RemoveAll(root)
 		os.Exit(1)
 	}
 	os.Setenv("HOME", home)
+	realUserHome = originalHome
 	os.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	os.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	// The sandboxed production model entry (#1017) writes only inside its
+	// per-call work directory, so every fake-CLI fixture artifact must live
+	// there too. Pinning TMPDIR puts t.TempDir(), the per-call cv-model
+	// directory and every fixture path inside one test root that the test
+	// fixture hook (modelTempRootFixture) makes a writable grant; production
+	// keeps the narrow per-call grant only.
+	tmp := filepath.Join(root, "tmp")
+	if err := os.MkdirAll(tmp, 0o700); err != nil {
+		os.RemoveAll(root)
+		os.Exit(1)
+	}
+	os.Setenv("TMPDIR", tmp)
+	modelTempRootFixture = func() string { return os.TempDir() }
 	// Never read the developer/host CLI configuration during tests.
 	os.Unsetenv("PI_CODING_AGENT_DIR")
 	os.Unsetenv("CODEX_HOME")
@@ -64,3 +84,14 @@ func fixtureEnvAdmit(key string) bool {
 	}
 	return true
 }
+
+func ambientHome(t *testing.T) string {
+	return filepath.Join(filepath.Dir(os.TempDir()), "home")
+}
+
+// ambientHome returns the test ambient home directory (test-main's root
+// home), which lies outside every writable grant of the sandboxed model
+// entry. Fixtures that fake an ambient CLI configuration set HOME here
+// instead of a temp directory: a home under the writable temp root would
+// make the fsbox grant cover the home directory, which the isolation
+// refuses by design.

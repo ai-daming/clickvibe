@@ -36,6 +36,17 @@ func mountFor(mounts []SandboxMount, host, box string) bool {
 	return false
 }
 
+// linkFor reports whether links contain a sandbox link at box pointing to
+// target.
+func linkFor(links []SandboxLink, box, target string) bool {
+	for _, l := range links {
+		if l.Link == box && l.Target == target {
+			return true
+		}
+	}
+	return false
+}
+
 func hasMountBox(mounts []SandboxMount, box string) bool {
 	for _, m := range mounts {
 		if m.Box == box {
@@ -190,8 +201,8 @@ func TestLinuxToolMountsGoAliasAndDescendantDiscovery(t *testing.T) {
 	if !mountFor(tool.Mounts, goRoot, goRoot) || !mountFor(tool.Mounts, goRoot, aliasDir) {
 		t.Fatalf("Go root real/alias mounts missing: %+v", tool.Mounts)
 	}
-	if !mountFor(tool.Mounts, filepath.Join(goRoot, "bin", "go"), goLink) {
-		t.Fatalf("exact PATH-spelled entry mount missing: %+v", tool.Mounts)
+	if !linkFor(tool.Links, goLink, filepath.Join(goRoot, "bin", "go")) {
+		t.Fatalf("exact PATH-spelled entry link missing: mounts %+v links %+v", tool.Mounts, tool.Links)
 	}
 	if hasMountBox(tool.Mounts, toolDir) {
 		t.Fatalf("ordinary PATH directory granted wholesale: %+v", tool.Mounts)
@@ -290,8 +301,8 @@ func TestLinuxToolMountsJSPackageAndReleaseTree(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LinuxToolMounts package: %v", err)
 	}
-	if !mountFor(cli.Mounts, filepath.Join(pkg, "bin", "cli.exe"), cliLink) {
-		t.Fatalf("exact PATH-spelled entry mount missing: %+v", cli.Mounts)
+	if !linkFor(cli.Links, cliLink, filepath.Join(pkg, "bin", "cli.exe")) {
+		t.Fatalf("exact PATH-spelled entry link missing: mounts %+v links %+v", cli.Mounts, cli.Links)
 	}
 	if hasMountBox(cli.Mounts, toolDir) {
 		t.Fatalf("ordinary PATH directory granted wholesale: %+v", cli.Mounts)

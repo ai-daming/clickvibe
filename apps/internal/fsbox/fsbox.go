@@ -115,6 +115,25 @@ type Spec struct {
 	// a writable grant nested inside an alias box composes like the
 	// read-only-parent case of Writable.
 	Aliases []Alias
+	// Symlinks creates sandbox-visible symlinks (not binds) for authorized
+	// canonical files: Link is the new sandbox path and Target the sandbox
+	// path of a file that another grant already binds, so the target must be
+	// covered by the validated bind set or validation fails closed. A link
+	// grants nothing by itself — only an alias spelling of an already
+	// authorized file — but unlike a flat bind it preserves the resolution
+	// semantics of a launcher reached through a symlink: a process that
+	// resolves its executable path (Node, python) sees the real path and
+	// keeps its package/module context. Links are validated before the
+	// final remount sequence and created after every bind, mask and
+	// re-application, so a link inside a masked tree lands on the mask.
+	Symlinks []Symlink
+}
+
+// Symlink pairs the sandbox path of one created link with the already
+// covered sandbox path it points to. Neither path touches the host.
+type Symlink struct {
+	Link   string
+	Target string
 }
 
 // Alias pairs the authorized host path of one grant with the sandbox path
@@ -127,12 +146,13 @@ type Alias struct {
 // layout is the validated canonical path set of one Spec.
 type layout struct {
 	dir          string
-	readOnly     []bind   // system, spec read-only, then dir when ReadOnlyDir
-	nSystemRO    int      // readOnly[:nSystemRO] are the system runtime binds
-	writable     []bind   // dir first when writable, then spec writable
-	hide         []string // user Hide and mount masks, applied after all binds
-	hideInternal []string // /usr/local-style masks, applied right after the system binds so grants inside them can be created
-	rebindRO     []bind   // authorized child grants re-applied after the masks
+	readOnly     []bind    // system, spec read-only, then dir when ReadOnlyDir
+	nSystemRO    int       // readOnly[:nSystemRO] are the system runtime binds
+	writable     []bind    // dir first when writable, then spec writable
+	symlinks     []Symlink // sandbox-visible links to already bound files
+	hide         []string  // user Hide and mount masks, applied after all binds
+	hideInternal []string  // /usr/local-style masks, applied right after the system binds so grants inside them can be created
+	rebindRO     []bind    // authorized child grants re-applied after the masks
 	rebindRW     []bind
 	tmpfs        []string
 }
@@ -225,10 +245,18 @@ func Argv(argv []string, spec Spec) ([]string, error) {
 	for _, b := range l.rebindRW {
 		out = append(out, "--bind", b.host, b.box)
 	}
-	// Read-only finalization comes after every mount: the synthetic root
-	// and the empty masks must stay default-mode while bubblewrap creates
-	// bind destination directories inside them, and are remounted
-	// read-only once the mount tree is complete (see finalize.go).
+	// Symlinks are created last, after every bind, mask and re-application,
+	// so a link inside a masked tree lands on the mask and every target
+	// path already exists in the sandbox.
+	for _, s := range l.symlinks {
+		out = append(out, "--symlink", s.Target, s.Link)
+	}
+	// Read-only finalization comes after every mount and after the symlink
+	// assembly (symlinks are created on the still-writable synthetic root
+	// and masks): the synthetic root and the empty masks must stay
+	// default-mode while bubblewrap creates bind destination directories
+	// and links inside them, and are remounted read-only once the mount
+	// tree is complete (see finalize.go).
 	out = finalizeReadOnly(out, l)
 	out = append(out, "--")
 	return append(out, argv...), nil
@@ -296,6 +324,12 @@ func validate(spec Spec) (layout, error) {
 	}
 	l.nSystemRO = len(l.readOnly)
 
+	boxTaken := map[string]bool{} // sandbox paths already used by a bind
+	dirBox := map[string]bool{}   // bind boxes that are directories (target cover checks)
+	isDirPath := func(p string) bool {
+		fi, err := os.Stat(p)
+		return err == nil && fi.IsDir()
+	}
 	seen := map[string]bool{}
 	for i, w := range spec.Writable {
 		p, err := normalizeDir(w)
@@ -311,6 +345,7 @@ func validate(spec Spec) (layout, error) {
 		seen[p] = true
 		l.writable = append(l.writable, bind{p, p})
 		cover(l.writable[len(l.writable)-1])
+		dirBox[p] = true
 	}
 	for i, r := range spec.ReadOnly {
 		p, err := normalizePath(r)
@@ -327,9 +362,9 @@ func validate(spec Spec) (layout, error) {
 		l.readOnly = append(l.readOnly, bind{p, p})
 		cover(l.readOnly[len(l.readOnly)-1])
 	}
-	boxTaken := map[string]bool{} // sandbox paths already used by a bind
 	for _, b := range l.readOnly {
 		boxTaken[b.box] = true
+		dirBox[b.box] = isDirPath(b.host)
 	}
 	for i, a := range spec.Aliases {
 		host, err := normalizePath(a.Host)
@@ -360,6 +395,7 @@ func validate(spec Spec) (layout, error) {
 			}
 		}
 		boxTaken[box] = true
+		dirBox[box] = isDirPath(host)
 		l.readOnly = append(l.readOnly, bind{host, box})
 		cover(l.readOnly[len(l.readOnly)-1])
 	}
@@ -537,6 +573,63 @@ func validate(spec Spec) (layout, error) {
 		} else {
 			l.rebindRO = append(l.rebindRO, c)
 		}
+	}
+
+	// Sandbox-visible symlinks: the link path is a new sandbox-only name
+	// and the target must be covered by the validated bind set (including
+	// re-applied child grants), otherwise the link would dangle and the
+	// launcher it aliases would fail at exec or module resolution time.
+	allBinds = append(append([]bind{}, l.readOnly...), l.writable...)
+	allBinds = append(allBinds, append(append([]bind{}, l.rebindRO...), l.rebindRW...)...)
+	for i, s := range spec.Symlinks {
+		if s.Link == "" || !filepath.IsAbs(s.Link) {
+			return layout{}, fmt.Errorf("fsbox symlink[%d]: link path %q is not absolute", i, s.Link)
+		}
+		link := filepath.Clean(s.Link)
+		if link == "/" {
+			return layout{}, errors.New("fsbox symlink: refusing the sandbox root")
+		}
+		for j, prev := range l.symlinks {
+			if prev.Link == link {
+				return layout{}, fmt.Errorf("fsbox symlink[%d]: link path %q already linked (symlink[%d])", i, link, j)
+			}
+		}
+		if boxTaken[link] {
+			return layout{}, fmt.Errorf("fsbox symlink[%d]: link path %q collides with a bind", i, link)
+		}
+		if containsPath(work, link) {
+			return layout{}, fmt.Errorf("fsbox symlink[%d]: link path %q lies inside the work dir %q", i, link, work)
+		}
+		for _, w := range l.writable {
+			if containsPath(w.box, link) {
+				return layout{}, fmt.Errorf("fsbox symlink[%d]: link path %q lies inside writable %q", i, link, w.box)
+			}
+		}
+		for _, t := range l.tmpfs {
+			if t == link {
+				return layout{}, fmt.Errorf("fsbox symlink[%d]: link path %q collides with a tmpfs", i, link)
+			}
+		}
+		for j, prev := range l.symlinks {
+			if prev.Link == link {
+				return layout{}, fmt.Errorf("fsbox symlink[%d]: link path %q already linked (symlink[%d])", i, link, j)
+			}
+		}
+		target := filepath.Clean(s.Target)
+		if target == "/" || target == "" || !filepath.IsAbs(target) {
+			return layout{}, fmt.Errorf("fsbox symlink[%d]: target path %q is not a usable absolute path", i, s.Target)
+		}
+		covered := false
+		for _, b := range allBinds {
+			if b.box == target || (dirBox[b.box] && containsPath(b.box, target)) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return layout{}, fmt.Errorf("fsbox symlink[%d]: target %q is not covered by any bind", i, target)
+		}
+		l.symlinks = append(l.symlinks, Symlink{Link: link, Target: target})
 	}
 	return l, nil
 }

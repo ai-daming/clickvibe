@@ -437,7 +437,7 @@ func TestLiveAuthorizedUsrLocalToolPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, err := runIn(t, Spec{
-		Dir: work,
+		Dir:     work,
 		Aliases: []Alias{{Host: tooldir, Box: "/usr/local/bin/fsbox-live-tool"}},
 	}, []string{"sh", "-c", `
 echo tool-read:$(cat /usr/local/bin/fsbox-live-tool/runner)
@@ -455,5 +455,58 @@ if [ -e /usr/local/etc ] || [ -e /usr/local/share ] || [ -e /usr/local/lib ]; th
 	}
 	if strings.Contains(out, "FAIL-") {
 		t.Fatalf("/usr/local boundary violated:\n%s", out)
+	}
+}
+
+// TestLiveSymlinkAliasLauncherShape is the live regression for the
+// symlinked-launcher defect: the exact entry grant of a launcher reached
+// through a host symlink chain is a sandbox-visible symlink to the
+// canonical file inside a bound package root, not a flat file bind. The
+// sandbox resolves the link (real launcher semantics: Node keeps its
+// package/module context), the canonical file's own tree stays granted,
+// and a sibling of the link outside every grant stays invisible.
+func TestLiveSymlinkAliasLauncherShape(t *testing.T) {
+	requireLive(t)
+	root, work, _, _, _ := liveFixture(t)
+	pkg := filepath.Join(root, "releases", "1.0", "node_modules", "pkg")
+	if err := os.MkdirAll(pkg, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cli := filepath.Join(pkg, "cli.js")
+	if err := os.WriteFile(cli, []byte("canonical"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runtime := filepath.Join(pkg, "cli-runtime.js")
+	if err := os.WriteFile(runtime, []byte("package-context"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "releases", "1.0", "ambient.txt"), []byte("ambient"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkParent := filepath.Join(root, "bin")
+	if err := os.Mkdir(linkParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	aliasLink := filepath.Join(linkParent, "pi")
+	spec := Spec{
+		Dir:      work,
+		ReadOnly: []string{pkg},
+		Symlinks: []Symlink{{Link: aliasLink, Target: cli}},
+	}
+	out, err := runIn(t, spec, []string{"/bin/sh", "-c",
+		"test -L " + aliasLink + " && echo LINKED; " +
+			"[ \"$(readlink -f " + aliasLink + ")\" = " + cli + " ] && echo REALPATH; " +
+			"cat " + runtime + " >/dev/null && echo CONTEXT; " +
+			"cat " + filepath.Join(root, "releases", "1.0", "ambient.txt") + " 2>/dev/null && echo AMBIENT-LEAK; true"})
+	if err != nil {
+		t.Fatalf("live symlink entry: %v", err)
+	}
+	for _, want := range []string{"LINKED", "REALPATH", "CONTEXT"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %s in live output: %q", want, out)
+		}
+	}
+	if strings.Contains(out, "AMBIENT-LEAK") {
+		t.Fatalf("ungranted sibling of the package root leaked: %q", out)
 	}
 }
