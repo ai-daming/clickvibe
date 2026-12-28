@@ -6,10 +6,13 @@ import (
 )
 
 // sandboxModelArgv wraps the fully resolved model launch argv in the
-// platform filesystem boundary before exec. The default is the historical
-// passthrough; darwin replaces it with the shared team sandbox profile
-// (#1016, modelstart_sandbox_darwin.go). Other platforms are unchanged.
-var sandboxModelArgv = func(argv []string, dir string, writable, readable []string) ([]string, error) {
+// platform filesystem boundary before exec. dir is the per-call temp work
+// directory the call already writes; workDir is the directory the model
+// process actually runs in (the temp dir itself, or a conversation cwd).
+// The default is the historical passthrough; darwin replaces it with the
+// shared team sandbox profile (#1016, modelstart_sandbox_darwin.go).
+// Other platforms are unchanged.
+var sandboxModelArgv = func(argv []string, dir, workDir string, writable, readable []string) ([]string, error) {
 	return argv, nil
 }
 
@@ -35,19 +38,22 @@ func modelSandboxWritable(dir, stateDir string, call *captureCall) []string {
 }
 
 // modelSandboxReadable collects the explicit read grants of one model call:
-// the real directory of the resolved model executable, the controlled tool
-// directories of the managed environment (#1015) that actually exist, and
-// the conversation working directory as a read-only grant (the CLI reads
-// its cwd but must not write it). A candidate that does not exist grants
-// nothing; a symlinked candidate grants its resolved real location, never
-// the link. No host-home, cache or other identity directory is added here:
-// grants follow the selections the managed environment already made.
-func modelSandboxReadable(toolPath []string, exe, workDir string) []string {
+// the real directory of the resolved model executable and the conversation
+// working directory as a read-only grant (the CLI reads its cwd but must
+// not write it). It deliberately does NOT grant the controlled PATH's
+// ambient host entries: sanitizing their syntax does not authorize their
+// content, and a recursive read of such an entry (or of an executable's
+// parent reached through it) can expose the operator's personal home or
+// another data folder. Only the exact resolved executable location is
+// granted; additional installation roots would need explicit authorization
+// they do not have today. A candidate that does not exist grants nothing;
+// a symlinked candidate grants its resolved real location, never the link.
+// No host-home, cache or other identity directory is added here.
+func modelSandboxReadable(exe, workDir string) []string {
 	var out []string
 	if exe != "" {
 		out = append(out, filepath.Dir(exe))
 	}
-	out = append(out, toolPath...)
 	if workDir != "" {
 		out = append(out, workDir)
 	}

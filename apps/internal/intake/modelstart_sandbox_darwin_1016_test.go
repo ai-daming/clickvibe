@@ -3,50 +3,62 @@
 package intake
 
 // Native darwin tests (#1016): the intake model launch wrapper produces the
-// shared team sandbox argv shape and refuses (fail closed) when the
+// shared team sandbox argv shape, checks the disjointness of the model cwd
+// against the call's writable grants, and refuses (fail closed) when the
 // boundary cannot be established. These run only on macOS — cross
 // compilation proves shape/compile, not sandbox behaviour.
 
 import (
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 )
 
-func TestSandboxModelArgvDarwinShape1016(t *testing.T) {
-	dir := t.TempDir()
-	grant := t.TempDir()
-	extra := t.TempDir()
-	boxed, err := sandboxModelArgvDarwin([]string{"/bin/echo", "hi"}, dir, []string{grant}, []string{extra})
-	if err != nil {
-		t.Fatalf("sandboxModelArgvDarwin: %v", err)
-	}
-	if boxed[0] != "/usr/bin/sandbox-exec" {
-		t.Fatalf("wrapper head = %q, want sandbox-exec", boxed[0])
-	}
-	sep := 0
+// profileParams parses a wrapped argv into its -D params and profile.
+func profileParams(t *testing.T, boxed []string) (map[string]string, string) {
+	t.Helper()
 	params := map[string]string{}
+	profile := ""
 	for i := 1; i < len(boxed); i++ {
 		if boxed[i] == "--" {
-			sep = i
 			break
 		}
-		if boxed[i] == "-D" && i+1 < len(boxed) {
+		switch boxed[i] {
+		case "-D":
+			if i+1 >= len(boxed) {
+				t.Fatalf("dangling -D in %v", boxed)
+			}
 			kv := strings.SplitN(boxed[i+1], "=", 2)
 			params[kv[0]] = kv[1]
 			i++
-			continue
-		}
-		if boxed[i] == "-p" && i+1 < len(boxed) {
-			if !strings.Contains(boxed[i+1], `(deny file-read* (subpath (param "PH")))`) {
-				t.Fatalf("profile lacks the personal-home read deny: %q", boxed[i+1])
+		case "-p":
+			if i+1 >= len(boxed) {
+				t.Fatalf("dangling -p in %v", boxed)
 			}
+			profile = boxed[i+1]
 			i++
 		}
 	}
-	if sep == 0 {
-		t.Fatalf("wrapper has no -- separator: %v", boxed)
+	if profile == "" {
+		t.Fatalf("wrapper has no profile: %v", boxed)
+	}
+	return params, profile
+}
+
+// Same-dir shape: the per-call temp dir IS the cwd, so it is the only
+// writable D0 and its write grant carries the read — no extra scope.
+func TestSandboxModelArgvDarwinShape1016(t *testing.T) {
+	dir := t.TempDir()
+	grant := t.TempDir()
+	boxed, err := sandboxModelArgvDarwin([]string{"/bin/echo", "hi"}, dir, dir, []string{grant}, []string{grant})
+	if err != nil {
+		t.Fatalf("sandboxModelArgvDarwin: %v", err)
+	}
+	params, profile := profileParams(t, boxed)
+	if !strings.Contains(profile, `(deny file-read* (subpath (param "PH")))`) {
+		t.Fatalf("profile lacks the personal-home read deny: %q", profile)
 	}
 	if params["D0"] != dir {
 		t.Fatalf("D0 = %q, want work dir %q", params["D0"], dir)
@@ -54,14 +66,53 @@ func TestSandboxModelArgvDarwinShape1016(t *testing.T) {
 	if params["W0"] != grant {
 		t.Fatalf("W0 = %q, want writable grant %q", params["W0"], grant)
 	}
-	if params["R0"] != extra {
-		t.Fatalf("R0 = %q, want read grant %q", params["R0"], extra)
+	if _, ok := params["R0"]; ok {
+		t.Fatalf("the same-dir shape must not add a separate read grant: %v", params)
 	}
 	if _, ok := params["PH"]; !ok {
 		t.Fatalf("the personal-home parameter PH is missing: %v", params)
 	}
-	if tail := boxed[sep+1:]; !reflect.DeepEqual(tail, []string{"/bin/echo", "hi"}) {
+	if tail := boxed[len(boxed)-2:]; !reflect.DeepEqual(tail, []string{"/bin/echo", "hi"}) {
 		t.Fatalf("wrapped argv tail = %v, want the original argv verbatim", tail)
+	}
+}
+
+// Disjoint-cwd shape: the conversation cwd is established read-only (D0
+// with no write grant) while the per-call temp dir stays writable.
+func TestSandboxModelArgvDarwinReadOnlyWorkDir1016(t *testing.T) {
+	tempDir := t.TempDir()
+	workDir := t.TempDir()
+	toolDir := t.TempDir()
+	boxed, err := sandboxModelArgvDarwin([]string{"/bin/echo"}, tempDir, workDir, []string{tempDir}, []string{toolDir})
+	if err != nil {
+		t.Fatalf("sandboxModelArgvDarwin: %v", err)
+	}
+	params, _ := profileParams(t, boxed)
+	if params["D0"] != workDir {
+		t.Fatalf("D0 = %q, want the read-only conversation cwd %q", params["D0"], workDir)
+	}
+	if params["W0"] != tempDir {
+		t.Fatalf("W0 = %q, want the writable temp dir %q", params["W0"], tempDir)
+	}
+	if params["R0"] != toolDir {
+		t.Fatalf("R0 = %q, want the read grant %q", params["R0"], toolDir)
+	}
+}
+
+// Checked disjointness: a writable grant inside a read-only conversation
+// cwd is refused — the boundary fails closed instead of broadening writes.
+func TestSandboxModelArgvDarwinDisjointness1016(t *testing.T) {
+	workDir := t.TempDir()
+	inside := filepath.Join(workDir, "state")
+	if err := os.MkdirAll(inside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	boxed, err := sandboxModelArgvDarwin([]string{"/bin/echo"}, t.TempDir(), workDir, []string{inside}, nil)
+	if err == nil || boxed != nil {
+		t.Fatalf("writable grant inside the read-only cwd: boxed=%v err=%v, want refusal", boxed, err)
+	}
+	if !strings.Contains(err.Error(), "文件系统隔离不可用") {
+		t.Fatalf("refusal does not name the isolation: %v", err)
 	}
 }
 
@@ -69,7 +120,7 @@ func TestSandboxModelArgvDarwinShape1016(t *testing.T) {
 // isolation failure and its recovery path; no argv is produced, so the
 // caller cannot start an unprotected model.
 func TestSandboxModelArgvDarwinFailClosed1016(t *testing.T) {
-	boxed, err := sandboxModelArgvDarwin([]string{"/bin/echo"}, t.TempDir(), []string{filepath.Join(t.TempDir(), "missing")}, nil)
+	boxed, err := sandboxModelArgvDarwin([]string{"/bin/echo"}, t.TempDir(), "", []string{filepath.Join(t.TempDir(), "missing")}, nil)
 	if err == nil || boxed != nil {
 		t.Fatalf("missing writable grant: boxed=%v err=%v, want refusal", boxed, err)
 	}

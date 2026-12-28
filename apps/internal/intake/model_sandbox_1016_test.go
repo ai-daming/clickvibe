@@ -31,21 +31,25 @@ func TestModelSandboxGrantCollections1016(t *testing.T) {
 		t.Fatalf("writable grants without state/call = %v, want only the temp dir", got)
 	}
 
-	// Read grants: the resolved executable's real directory, existing
-	// controlled tool directories and the work dir — nothing else.
+	// Read grants: ONLY the resolved executable's real directory and the
+	// work dir — ambient controlled-PATH entries are never granted, because
+	// sanitizing their syntax does not authorize their content.
 	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	ambient := filepath.Join(dir, "ambient-tool-dir")
+	if err := os.MkdirAll(ambient, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	exe := filepath.Join(dir, "bin", "codex")
-	missing := filepath.Join(dir, "no-such-path")
-	grants := modelSandboxReadable([]string{dir, missing}, exe, dir)
+	grants := modelSandboxReadable(exe, dir)
 	want := map[string]bool{
 		filepath.Join(dir, "bin"): false,
 		dir:                       false,
 	}
 	for _, g := range grants {
 		if _, ok := want[g]; !ok {
-			t.Fatalf("unexpected read grant %q (grants=%v)", g, grants)
+			t.Fatalf("unexpected read grant %q (grants=%v) — ambient dir %q must not be granted", g, grants, ambient)
 		}
 		want[g] = true
 	}
@@ -58,8 +62,9 @@ func TestModelSandboxGrantCollections1016(t *testing.T) {
 		t.Fatalf("read grants not deduplicated: %v", grants)
 	}
 
-	// A symlinked candidate grants its resolved real location, never the
-	// link name; the filesystem root and non-directories grant nothing.
+	// Grant candidates resolve through the shared helper: a symlinked
+	// candidate resolves to its real location, never the link; the
+	// filesystem root and non-directories grant nothing.
 	link := filepath.Join(dir, "link")
 	target := filepath.Join(dir, "real-target")
 	if err := os.MkdirAll(target, 0o700); err != nil {
@@ -68,15 +73,14 @@ func TestModelSandboxGrantCollections1016(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Skip("symlinks unavailable: ", err)
 	}
-	grants = modelSandboxReadable([]string{link}, exe, "")
-	if len(grants) != 2 || grants[1] != target {
-		t.Fatalf("symlinked read grant resolved to %v, want %q", grants, target)
+	if real, ok := sandboxReadCandidate(link); !ok || real != target {
+		t.Fatalf("symlinked candidate resolved to %q (%v), want %q", real, ok, target)
 	}
-	grants = modelSandboxReadable([]string{string(filepath.Separator)}, exe, "")
-	for _, g := range grants {
-		if g == string(filepath.Separator) {
-			t.Fatalf("filesystem root was granted read: %v", grants)
-		}
+	if _, ok := sandboxReadCandidate(exe); ok {
+		t.Fatalf("non-directory %q was accepted as a grant candidate", exe)
+	}
+	if _, ok := sandboxReadCandidate(string(filepath.Separator)); ok {
+		t.Fatal("filesystem root was accepted as a grant candidate")
 	}
 }
 
@@ -92,7 +96,7 @@ echo '{"type":"turn.completed"}'`)
 	t.Setenv("CODEX_HOME", "")
 
 	orig := sandboxModelArgv
-	sandboxModelArgv = func(argv []string, dir string, writable, readable []string) ([]string, error) {
+	sandboxModelArgv = func(argv []string, dir, workDir string, writable, readable []string) ([]string, error) {
 		return nil, errors.New("simulated sandbox-exec unavailable")
 	}
 	defer func() { sandboxModelArgv = orig }()
@@ -118,11 +122,11 @@ echo '{"type":"turn.completed"}'`)
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("CODEX_HOME", "")
 
-	var capturedDir string
+	var capturedDir, capturedWorkDir string
 	var capturedWritable, capturedReadable []string
 	orig := sandboxModelArgv
-	sandboxModelArgv = func(argv []string, dir string, writable, readable []string) ([]string, error) {
-		capturedDir, capturedWritable, capturedReadable = dir, writable, readable
+	sandboxModelArgv = func(argv []string, dir, workDir string, writable, readable []string) ([]string, error) {
+		capturedDir, capturedWorkDir, capturedWritable, capturedReadable = dir, workDir, writable, readable
 		return argv, nil
 	}
 	defer func() { sandboxModelArgv = orig }()
@@ -150,9 +154,67 @@ echo '{"type":"turn.completed"}'`)
 	if !foundTemp {
 		t.Fatalf("the per-call temp dir is missing from writable grants: %v", capturedWritable)
 	}
+	// Non-session shape: the model cwd IS the per-call temp dir, and the
+	// only read grants are the resolved executable directory and that cwd.
+	if capturedWorkDir != capturedDir {
+		t.Fatalf("work dir = %q, want the per-call temp dir %q", capturedWorkDir, capturedDir)
+	}
 	for _, r := range capturedReadable {
-		if !filepath.IsAbs(r) {
-			t.Fatalf("non-absolute read grant %q", r)
+		if r != capturedDir && r != capturedReadable[0] {
+			t.Fatalf("unexpected read grant %q (all=%v) — only the exe dir and the cwd may be granted", r, capturedReadable)
 		}
+	}
+}
+
+// Recovery re-uses the same normal entry: after one boundary failure the
+// very next launch through the same hook succeeds — nothing is rebuilt and
+// no other entry is created.
+func TestModelSandboxLaunchSameEntryRecovery1016(t *testing.T) {
+	script := issueTestWriteScript(t, "codex", `cat >/dev/null
+ echo '{"type":"item.completed","item":{"id":"i","type":"agent_message","text":"recovered reply"}}'
+ echo '{"type":"turn.completed"}'`)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CODEX_HOME", "")
+
+	calls := 0
+	orig := sandboxModelArgv
+	sandboxModelArgv = func(argv []string, dir, workDir string, writable, readable []string) ([]string, error) {
+		calls++
+		if calls == 1 {
+			return nil, errors.New("simulated sandbox-exec unavailable")
+		}
+		return argv, nil
+	}
+	defer func() { sandboxModelArgv = orig }()
+
+	m := &modelRunner{argv: []string{script, "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"}, timeout: 10 * time.Second}
+	if _, err := m.invoke(context.Background(), "work_intent", "first probe", modeltools.Handler{}); err == nil {
+		t.Fatal("the first launch through a failed boundary must fail")
+	}
+	reply, err := m.invoke(context.Background(), "work_intent", "second probe", modeltools.Handler{})
+	if err != nil || reply != "recovered reply" {
+		t.Fatalf("recovery through the same entry failed: reply=%q err=%v", reply, err)
+	}
+	if calls != 2 {
+		t.Fatalf("hook was consulted %d times, want exactly the two normal launches", calls)
+	}
+}
+
+// A wrapper sandbox_apply failure at exec time is reported as an isolation
+// failure naming the non-start and the same-entry recovery — not as a
+// generic CLI crash.
+func TestModelSandboxApplyFailureDiagnostic1016(t *testing.T) {
+	script := issueTestWriteScript(t, "codex", `echo 'sandbox_apply: Operation not permitted' >&2
+exit 1`)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CODEX_HOME", "")
+
+	m := &modelRunner{argv: []string{script, "exec", "--skip-git-repo-check", "--sandbox", "read-only", "-"}, timeout: 10 * time.Second}
+	_, err := m.invoke(context.Background(), "work_intent", "apply probe", modeltools.Handler{})
+	if err == nil {
+		t.Fatal("a sandbox_apply failure must fail the launch")
+	}
+	if !strings.Contains(err.Error(), "文件系统隔离应用失败") || !strings.Contains(err.Error(), "未启动") {
+		t.Fatalf("sandbox_apply failure does not name the isolation and non-start: %v", err)
 	}
 }
