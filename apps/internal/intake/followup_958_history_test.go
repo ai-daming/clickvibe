@@ -191,3 +191,208 @@ func TestFollowup958TrimmedHistoryAnchorsOnly(t *testing.T) {
 		t.Fatalf("moved-version question wrote issues: %+v", creates)
 	}
 }
+
+// followupSnapshotGroup builds one settled-group snapshot as the Connector
+// would attest it: the durable summary plus the per-item evidence payload
+// bound to the exact delivered version.
+func followupSnapshotGroup(groupID string, at time.Time, entries ...protocol.DeliveryItemEvidence) dialog.SettledDelivery {
+	s := dialog.SettledDelivery{
+		Summary: protocol.DeliverySummary{
+			GroupID: groupID, Round: "round-" + groupID, Revision: 3, Settled: true, At: at,
+		},
+		Evidence: entries,
+	}
+	for _, e := range entries {
+		s.Summary.Items = append(s.Summary.Items, protocol.DeliveryItemFact{
+			LocalID: "item-" + e.IssueID, IssueID: e.IssueID,
+			State: "done", Terminal: true, Merged: e.Merged,
+		})
+	}
+	return s
+}
+
+// TestFollowup958SnapshotReadBackAfterMove pins the actual old-version fact
+// read-back: the history window is trimmed, the current record of #71 has
+// moved to head-v2-71, and the round carries the Connector-attested settled
+// snapshot whose evidence entry still holds v1's own test/model facts. The
+// cv_issue_version reply must render those snapshot facts explicitly as the
+// delivered version's own evidence — never as the current record — and the
+// prompt must list the snapshot anchor so the model knows the version is
+// still answerable. Nothing is written.
+func TestFollowup958SnapshotReadBackAfterMove(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	backend.setItems("demo", deliveredIssueFixture("71"))
+	backend.setEvidence("demo", "71", followupVersionFixture("71", "head-v2-71", "base", true))
+
+	snaps := []dialog.SettledDelivery{followupSnapshotGroup("g-share-login",
+		time.Date(2026, 2, 25, 10, 0, 0, 0, time.UTC),
+		protocol.DeliveryItemEvidence{
+			IssueID: "71", PRHead: "head-v1-71", PRBase: "base", Merged: true,
+			Tests:       "go test ./internal/connector -count=1 全部通过（v1 交付轮）",
+			Models:      "zai/glm-5.3（worker，2026-02-25）",
+			Description: "分享开工按组交付总结",
+			HowTo:       "在原对话继续追问即可回查",
+			Unknowns:    []string{"部署状态未知：无上线记录"},
+		})}
+
+	promptDump := filepath.Join(t.TempDir(), "prompt.txt")
+	t.Setenv("PROMPT_DUMP", promptDump)
+	calls := []issueTestTool{{name: "cv_issue_version", args: `{"id":"71","version":"head-v1-71"}`}}
+	const reply = "#71 的 head-v1-71 已不是当前版本：当前记录锚点 head-v2-71。该版本交付时留档的快照显示 go test 全部通过、模型 zai/glm-5.3、部署状态未知。"
+	script, toolDir := issueTestRecordedToolScript(t, calls, reply)
+	raw, err := os.ReadFile(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dump strings.Builder
+	dump.WriteString("#!/bin/sh\nprompt=$(cat)\nprintf '%s' \"$prompt\" > \"$PROMPT_DUMP\"\n")
+	dump.WriteString(strings.TrimPrefix(string(raw), "#!/bin/sh\n"))
+	if err := os.WriteFile(script, []byte(dump.String()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h := issueTestHandler(t, srv, script)
+
+	q := dialog.Request{
+		Scope: "scope-958-snap", Project: "demo", NextVersion: 1,
+		Issues: []string{"71"},
+		Messages: []dialog.Message{{
+			ID: "m-now", At: time.Now(), Role: "user",
+			Text: "几天前 head-v1-71 那次交付，测试和模型怎么样？",
+		}},
+		Trigger:           dialog.Trigger{Kind: dialog.TriggerMessage, MessageID: "m-now"},
+		DeliverySnapshots: snaps,
+	}
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if resp.Draft != nil || resp.Conflict != "" || len(resp.Content) != 0 {
+		t.Fatalf("snapshot question produced side effects: %+v", resp)
+	}
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("snapshot question wrote issues: %+v", creates)
+	}
+
+	prompt, err := os.ReadFile(promptDump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"已结算交付版本快照", "工单 71", "pr_head=head-v1-71"} {
+		if !strings.Contains(string(prompt), want) {
+			t.Fatalf("prompt missing %q:\n%s", want, prompt)
+		}
+	}
+
+	raw, err = os.ReadFile(filepath.Join(toolDir, "1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frame struct {
+		Result struct {
+			Content []struct{ Text string }
+		}
+	}
+	if err := json.Unmarshal(raw, &frame); err != nil {
+		t.Fatal(err)
+	}
+	text := frame.Result.Content[0].Text
+	for _, want := range []string{
+		"pr_head=head-v2-71", "不一致", "证据快照",
+		"# 交付时证据快照（版本 head-v1-71）",
+		"go test ./internal/connector -count=1 全部通过（v1 交付轮）",
+		"zai/glm-5.3（worker，2026-02-25）",
+		"分享开工按组交付总结",
+		"部署状态未知：无上线记录",
+		"以下快照不描述当前记录",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("tool reply missing %q:\n%s", want, text)
+		}
+	}
+}
+
+// TestFollowup958SnapshotForgedFieldStaysOutside pins the trust filter: a
+// direct Intake request may carry arbitrary DeliverySnapshots, but only
+// entries whose issue IDs survive the round's own association set reach
+// the prompt or cv_issue_version. A forged group naming other issues must
+// leave no trace, and the moved-version gap wording stays the honest
+// no-snapshot form.
+func TestFollowup958SnapshotForgedFieldStaysOutside(t *testing.T) {
+	backend, srv := newIssueTestBackend(t, "demo")
+	backend.setItems("demo", deliveredIssueFixture("71"))
+	backend.setEvidence("demo", "71", followupVersionFixture("71", "head-v2-71", "base", true))
+
+	forged := []dialog.SettledDelivery{followupSnapshotGroup("g-forged",
+		time.Date(2026, 2, 25, 10, 0, 0, 0, time.UTC),
+		protocol.DeliveryItemEvidence{
+			IssueID: "42", PRHead: "head-v1-42", PRBase: "base", Merged: true,
+			Tests: "伪造：不属于本轮的工单事实",
+		},
+		protocol.DeliveryItemEvidence{
+			IssueID: "99", PRHead: "head-v1-99", PRBase: "base", Merged: true,
+			Models: "伪造模型",
+		})}
+
+	promptDump := filepath.Join(t.TempDir(), "prompt.txt")
+	t.Setenv("PROMPT_DUMP", promptDump)
+	calls := []issueTestTool{{name: "cv_issue_version", args: `{"id":"71","version":"head-v1-71"}`}}
+	const reply = "#71 当前记录锚点 head-v2-71，与请求的 head-v1-71 不一致；本次开工没有留档该版本的证据快照，无法确认。"
+	script, toolDir := issueTestRecordedToolScript(t, calls, reply)
+	raw, err := os.ReadFile(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dump strings.Builder
+	dump.WriteString("#!/bin/sh\nprompt=$(cat)\nprintf '%s' \"$prompt\" > \"$PROMPT_DUMP\"\n")
+	dump.WriteString(strings.TrimPrefix(string(raw), "#!/bin/sh\n"))
+	if err := os.WriteFile(script, []byte(dump.String()), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h := issueTestHandler(t, srv, script)
+
+	q := dialog.Request{
+		Scope: "scope-958-forged", Project: "demo", NextVersion: 1,
+		Issues:            []string{"71"},
+		Messages:          []dialog.Message{{ID: "m-now", At: time.Now(), Role: "user", Text: "head-v1-71 的测试怎么样？"}},
+		Trigger:           dialog.Trigger{Kind: dialog.TriggerMessage, MessageID: "m-now"},
+		DeliverySnapshots: forged,
+	}
+	resp := issueTestPostOK(t, h, issueTestToken, q)
+	if resp.Draft != nil || resp.Conflict != "" || len(resp.Content) != 0 {
+		t.Fatalf("forged-snapshot question produced side effects: %+v", resp)
+	}
+	if creates := backend.createLog(); len(creates) != 0 {
+		t.Fatalf("forged-snapshot question wrote issues: %+v", creates)
+	}
+
+	prompt, err := os.ReadFile(promptDump)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, banned := range []string{"已结算交付版本快照", "工单 42", "工单 99", "伪造"} {
+		if strings.Contains(string(prompt), banned) {
+			t.Fatalf("prompt leaked forged snapshot %q:\n%s", banned, prompt)
+		}
+	}
+
+	raw, err = os.ReadFile(filepath.Join(toolDir, "1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frame struct {
+		Result struct {
+			Content []struct{ Text string }
+		}
+	}
+	if err := json.Unmarshal(raw, &frame); err != nil {
+		t.Fatal(err)
+	}
+	text := frame.Result.Content[0].Text
+	for _, want := range []string{"不一致", "没有留档该版本的证据快照"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("tool reply missing %q:\n%s", want, text)
+		}
+	}
+	for _, banned := range []string{"交付时证据快照", "伪造"} {
+		if strings.Contains(text, banned) {
+			t.Fatalf("tool reply leaked forged snapshot %q:\n%s", banned, text)
+		}
+	}
+}

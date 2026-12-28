@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/ai-daming/clickvibe/apps/internal/dialog"
 	"github.com/ai-daming/clickvibe/apps/internal/intakeapi"
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
@@ -57,6 +58,12 @@ type issueAccess struct {
 	// cv_issues by ID, including closed and merged ones that the open list
 	// never shows.
 	associated []string
+	// deliverySnapshots carries this round's settled-group delivery
+	// snapshots (#958), already filtered to the authorized association set
+	// by the caller. They back cv_issue_version's read-back of an earlier
+	// delivered version after the history window was trimmed. Nil on
+	// rounds without snapshots: every rendering keeps its exact old shape.
+	deliverySnapshots []dialog.SettledDelivery
 }
 
 // preparedSnapshot is the full contract plus the duplicate-check snapshot

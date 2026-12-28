@@ -193,6 +193,9 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	if len(roundTargets) > 0 {
 		actions.note = newRelayAccess(roundTargets, disclosed)
 	}
+	// 已结算交付版本快照（#958）：只按本轮可见关联集重过滤（防伪造字段
+	// 越权），过滤后的锚点与事实才进入上下文与 cv_issue_version 回查。
+	actions.issues.deliverySnapshots = filterDeliverySnapshots(q.DeliverySnapshots, roundTargets)
 	// The current event is resolved explicitly (#949): a start round has no
 	// fresh user speech, so its last message — even the assistant's own
 	// suggestion — never renders as the user's current utterance. An
@@ -280,7 +283,7 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	shared := sharedSessionRound(q)
 	prompt := buildDiscussPromptWithContext(q.Project, promptHist, res.Current, recovered)
 	if !shared {
-		prompt += actions.issues.associatedContext(actions.issues.roundIDs()) + followupContext(actions.issues.roundIDs()) + actions.context()
+		prompt += actions.issues.associatedContext(actions.issues.roundIDs()) + followupContext(actions.issues.roundIDs()) + snapshotAnchorsContext(actions.issues.deliverySnapshots) + actions.context()
 	} else {
 		// Shared group-topic round (#999 review fix): the association section
 		// narrows to the binding facts the Connector itself confirmed
@@ -294,7 +297,7 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 		// stays out entirely; authorization still judges exactly this
 		// sender's own words.
 		disclosed := intersectIDs(q.AssociatedIssues(), q.SharedIssues)
-		prompt += actions.issues.topicDisclosedContext(disclosed) + followupContext(disclosed)
+		prompt += actions.issues.topicDisclosedContext(disclosed) + followupContext(disclosed) + snapshotAnchorsContext(actions.issues.deliverySnapshots)
 	}
 	media := &materialTurn{inputs: map[string]Attachment{}, limit: dialog.WebMaterialBytes, readFile: func(a Attachment) ([]byte, error) { return desk.Material(ctx, a.ID) }, transcriber: m.transcriber}
 	media.observe = func(a Attachment, b []byte) {
