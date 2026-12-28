@@ -24,6 +24,19 @@ import (
 // no deployment records, so the renderer always states deployment as
 // unknown and never lets a merged PR pass as deployed.
 type DeliveryItemEvidence struct {
+	// Binding block: which start group and fact version this entry
+	// belongs to. The evidence reader fills Project and IssueID/IssueURL;
+	// the settling side stamps GroupID/Version/Status/At from its own
+	// settled group before persisting, so a consumer can match an entry
+	// to the exact DeliverySummary.Version() it renders — never to the
+	// issue ID alone (an issue can hold several rounds' evidence).
+	GroupID string `json:"group_id,omitempty"`
+	Version string `json:"version,omitempty"`
+	Project string `json:"project,omitempty"`
+	// Status is the item's confirmed Desk state word at settlement; At is
+	// the settlement time. Both are set by the settling side.
+	Status   string `json:"status,omitempty"`
+	At       string `json:"at,omitempty"`
 	IssueID  string `json:"issue_id,omitempty"`
 	IssueURL string `json:"issue_url,omitempty"`
 	PRURL    string `json:"pr_url,omitempty"`

@@ -59,6 +59,13 @@ func New(desk protocol.Desk, cfg Config) (*Handler, error) {
 	if cfg.Feishu.enabled() {
 		h.feishu = newFeishuHub(eng, cfg.Feishu)
 	}
+	// #958 startup recovery — the single recovery entry, started only
+	// after every delivery notifier is registered (the Web adapter inside
+	// newEngine, the Feishu hub inside newFeishuHub): unsettled groups
+	// settle through the same facts (an issue closed before the restart
+	// settles at first read); settled groups' summaries re-dispatch once
+	// for the channel's own slot/version gating to deduplicate.
+	go eng.RecoverDeliveries(context.Background())
 	mux := http.NewServeMux()
 	// API and Feishu webhook routes keep their own mux so ServeMux owns
 	// their dispatch: path-specific routes keep precedence, GET matches HEAD,

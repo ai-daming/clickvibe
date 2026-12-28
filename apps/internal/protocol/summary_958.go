@@ -1,6 +1,9 @@
 package protocol
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // Shared delivery-summary contract declarations for issue #958 (wave 1:
 // declarations and pure derivations only). No channel sends, no model
@@ -45,9 +48,10 @@ type DeliverySummary struct {
 }
 
 // DeliveryItemFact is one item's delivery fact inside a summary. State is
-// the shared Desk vocabulary (#957); Stage and Terminal repeat the last
-// confirmed progress tick of the actual issue (empty/false before the
-// first tick). Withdrawn items are kept explicitly so a withdrawn item is
+// the shared Desk vocabulary (#957); Stage is the item's last confirmed
+// authoritative 工单 status word (desk status vocabulary, empty before the
+// first confirmed read) and Terminal reports that this status is a real
+// end (closed — merged or no-changes — or cancelled). Withdrawn items are kept explicitly so a withdrawn item is
 // never counted as delivered; the issue ID anchors every checkable
 // reference (issue record, per-issue progress card, later follow-up).
 type DeliveryItemFact struct {
@@ -99,4 +103,21 @@ func (s DeliverySummary) Equal(o DeliverySummary) bool {
 		}
 	}
 	return true
+}
+
+// DeliveryEvidenceReader is the stable read boundary the settlement calls
+// (#958). It adapts the production Server projection's unique batch
+// signature — DeliveryItemEvidence(ctx, project, issueIDs)
+// []DeliveryItemEvidence (apps/internal/server/intakeevidence_958.go) —
+// one call per project with the exact issue identities the group owns.
+// Entries are matched back to their items by IssueID: an absent entry,
+// an unknown issue or a payload whose PR anchors do not match the
+// expected head/base of the delivered candidate stays absent — the
+// settle fact persists without a payload plus an explicit gap. The read
+// is bounded by the settlement's read timeout and always called outside
+// the engine state lock; the connector owns the durable persistence (the
+// settle record carries the group/version/project binding, the payload
+// is never widened here), and the reader never writes.
+type DeliveryEvidenceReader interface {
+	DeliveryItemEvidence(ctx context.Context, project string, issueIDs []string) []DeliveryItemEvidence
 }

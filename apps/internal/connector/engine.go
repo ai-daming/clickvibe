@@ -155,6 +155,13 @@ type Engine struct {
 	// representation that boundary logic reads. nil (p2p hub setups, tests)
 	// keeps tail-only labels.
 	fsDisplayNames func(appID, chat string) map[string]string
+
+	// delivery (#958) holds the registered delivery-summary consumers;
+	// dispatch happens strictly outside e.mu (see summary_958.go).
+	delivery deliveryNotifiers
+	// evidence (#958) is the optional conditional evidence read boundary;
+	// set once at wiring time, called only outside the state lock.
+	evidence protocol.DeliveryEvidenceReader
 }
 
 func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
@@ -197,6 +204,19 @@ func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
 	}
 	if archiveEnabled {
 		e.reconcileArchiveLocked()
+	}
+	// #958 shared wake: the engine owns the settlement triggers. A desk
+	// that reports committed decision transitions per (project, issue) —
+	// the in-process Server fires from progressChanged, covering Web-only
+	// and Feishu alike, including the Act cancel path that releases
+	// without an active lease and never emits an issue message — is the
+	// preferred wake; a desk without the capability falls back to its own
+	// issue-message events. Both hooks only schedule their own goroutine:
+	// the desk's event chain never waits on settlement network reads.
+	if d, ok := desk.(decisionEventSource); ok {
+		d.OnDecisionEvent(e.settleOnDecisionEvent)
+	} else {
+		desk.OnIssueMessage(e.settleOnIssueEvent)
 	}
 	e.recoverAuditOnStartup()
 	return e, nil
