@@ -1304,6 +1304,22 @@ func (h *feishuHub) runStartAction(b cardBind, openID, chat string, ctx context.
 		// claiming that nothing was created; the full per-item receipt is
 		// the「开工进度」card sent above.
 		g, hasGroup := h.scopeGroupForRound(id, b.Round)
+		// #957: the exact round's durable terminal fact is read before any
+		// partial handling. A stale click on a completed round's retired card
+		// lands here with an expiry error, but the group is RoundDone with
+		// confirmed creates: the truthful receipt is「开工完成」with the
+		// actual counts and no resume hint — never a partial-failure card
+		// that tells the user to resume work that is already complete. The
+		// refusal itself is audited with the error cause.
+		if hasGroup && g.Phase == RoundDone {
+			report(auditFailed, errMessage(err, h.secrets),
+				"start entry refused; round already completed created="+strconv.Itoa(g.CountCreated())+" released="+strconv.Itoa(g.CountReleased()))
+			h.updateCard(b, msgID, eventID, cardResult{title: "开工完成",
+				body: "本次开工共 " + strconv.Itoa(len(g.Items)) + " 项：实际已建 " + strconv.Itoa(g.CountCreated()) +
+					" 项、已放行 " + strconv.Itoa(g.CountReleased()) + " 项，逐项回执见「开工进度」卡片；各工单的后续进展在各自的进展卡片中更新。本卡片按钮已失效。",
+				color: "green"})
+			return
+		}
 		if hasGroup && g.HasConfirmedCreates() {
 			report(auditFailed, errMessage(err, h.secrets),
 				"start development failed; partial receipts preserved created="+strconv.Itoa(g.CountCreated())+" released="+strconv.Itoa(g.CountReleased()))
