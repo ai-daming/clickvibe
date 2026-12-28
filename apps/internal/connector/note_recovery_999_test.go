@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ai-daming/clickvibe/apps/internal/dialog"
@@ -18,9 +19,11 @@ type flakyRelayDesk struct {
 	*mockDesk
 	commentReceiptLost bool
 	failReads          int
+	writes             atomic.Int64 // 引擎 goroutine 写、测试 goroutine 读
 }
 
 func (d *flakyRelayDesk) Comment(ctx context.Context, project, issue string, c protocol.Comment) error {
+	d.writes.Add(1)
 	err := d.mockDesk.Comment(ctx, project, issue, c)
 	if err == nil && d.commentReceiptLost {
 		return errors.New("connection reset while awaiting comment receipt")

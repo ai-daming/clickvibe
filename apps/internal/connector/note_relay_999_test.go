@@ -18,7 +18,7 @@ import (
 type lostCommentDesk struct {
 	*mockDesk
 	commentReceiptLost bool
-	writes          int
+	writes             int
 }
 
 func (d *lostCommentDesk) Comment(ctx context.Context, project, issue string, c protocol.Comment) error {
@@ -280,6 +280,38 @@ func TestRelayUnknownOutcomeKeepsInputAndFails503(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("user input not retained in conversation")
+	}
+}
+
+// 同一请求标识在工单上已对应不同内容：明确冲突的回执必须保留 409 判定
+// 并给出可理解提示，不得降级为「暂时无法核对」的 503，且零新增写入。
+func TestRelayConflictReceiptRefusedWithoutWrite(t *testing.T) {
+	desk := newMockDesk()
+	desk.addItem("demo", protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "i1", Title: "t"}})
+	resp := &dialog.Response{}
+	e, convID, ld, issueID := relayEngine(t, desk, resp)
+	resp.Note = &dialog.RelayNote{Issue: issueID, Text: relayText}
+	_, round := noteRound("alice", "demo", issueID, "msg-1")
+	// 工单上已有同 request id、不同内容的用户评论：明确冲突。
+	if err := desk.Comment(context.Background(), "demo", issueID, protocol.Comment{Role: "user", RequestID: round, Text: "早已写下的另一段内容"}); err != nil {
+		t.Fatalf("seed conflicting comment: %v", err)
+	}
+	desk.commentErr = errors.New("post refused: token s3cret leaked")
+	before := len(ld.userComments("demo", issueID))
+
+	_, err := relayNoteCall(t, e, convID, "msg-1", resp.Note)
+	if err == nil {
+		t.Fatalf("expected conflict refusal")
+	}
+	var pe *dialog.PhaseError
+	if !errors.As(err, &pe) || pe.Status != 409 || pe.Phase() != "转交" {
+		t.Fatalf("expected 409 relay conflict, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "明确冲突") {
+		t.Fatalf("conflict message must be explicit: %q", err.Error())
+	}
+	if got := len(ld.userComments("demo", issueID)); got != before {
+		t.Fatalf("conflict refusal must not write, before=%d after=%d", before, got)
 	}
 }
 

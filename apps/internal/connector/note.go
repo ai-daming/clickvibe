@@ -201,13 +201,20 @@ func relayTriggerID(q dialog.Request) string {
 }
 
 // verifyRelaySend reads the desk with the shared send reconciliation and
-// rewords its failure for the relay's channels: the derived request id is
-// an internal identity the user never sees, so the actionable recovery in
-// the original conversation or Feishu is resending the same content — the
-// event adoption converges it onto the same request id automatically.
+// rewords its failure for the relay's channels. A 409 from verifySend is a
+// decidable conflict — the same request id is already bound to different
+// role or content on the desk — and must stay a 409 with an actionable
+// message; only an unreadable desk (503) is reported as an unknown outcome
+// whose recovery is resending the same content, since the derived request
+// id is an internal identity the user never sees and the event adoption
+// converges a resend onto the same request id automatically.
 func (e *Engine) verifyRelaySend(ctx context.Context, project, issue, round, text string) (*protocol.Item, error) {
 	item, err := e.verifySend(ctx, project, issue, round, text)
 	if err != nil {
+		var pe *dialog.PhaseError
+		if errors.As(err, &pe) && pe.Status == 409 {
+			return nil, failStatus(409, "转交", "同一转交记录在工单上已对应不同的角色或内容，属于明确冲突，未新增写入；请先在工单上核对后再重试")
+		}
 		return nil, failStatus(503, "转交", "转交结果未知且暂时无法核对，转交内容已保留，请在原对话重发同一内容以核对，未重复发送")
 	}
 	return item, nil

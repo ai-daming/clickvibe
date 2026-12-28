@@ -86,8 +86,10 @@ func relayTodoSeed(t *testing.T, desk *mockDesk, project, issueID string) protoc
 // 的真实答复入口（POST /api/actions，绑定问题凭据），只结束该问题，
 // 另一工单的未决待办全程不变。
 func TestRelayEntrySequenceWebHTTP(t *testing.T) {
-		desk := newMockDesk()
-	desk.addItem("demo", protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "d1", Title: "已有相似工单"}})
+	// 已有相似工单：同一工单携带另一条未决问题（q-cd），作为不变量对照
+	// （单一 item，otherTodo 断言它存在且状态不变）。
+	desk := newMockDesk()
+	desk.addItem("demo", protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "d1", Title: "已有相似工单"}, Status: "needs_input", QuestionID: "q-cd"})
 	cfg := testConfig(t, "")
 	cfg.setModel(t, draftScript(duplicateDraftJSON("d1")))
 	h, err := New(desk, cfg)
@@ -123,13 +125,8 @@ func TestRelayEntrySequenceWebHTTP(t *testing.T) {
 	issueID := created.Issue.ID
 	convID := turn.ConversationID
 
-	// 现有明确待办：工单上等待方案 A/B 的问题与选项评论；另一工单上的
-	// 未决问题（其他待办）作为不变量对照。
+	// 现有明确待办：工单上等待方案 A/B 的问题与选项评论。
 	todo := relayTodoSeed(t, desk, "demo", issueID)
-	other := protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "d1", Title: "已有相似工单"}, Status: "needs_input", QuestionID: "q-cd"}
-	desk.mu.Lock()
-	desk.items["demo"] = append(desk.items["demo"], other)
-	desk.mu.Unlock()
 	if err := desk.Comment(context.Background(), "demo", "d1", protocol.Comment{Role: "lead", RequestID: "lead-q2", QuestionID: "q-cd", Options: []string{"丙", "丁"}, Text: "相似工单选丙还是丁？"}); err != nil {
 		t.Fatalf("seed other todo: %v", err)
 	}
@@ -139,15 +136,19 @@ func TestRelayEntrySequenceWebHTTP(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Items: %v", err)
 		}
-		for _, it := range items {
-			if it.Issue.ID == "d1" && it.QuestionID == "q-cd" && it.Status != "needs_input" {
-				t.Fatalf("other todo changed: %+v", it)
+		var cur *protocol.Item
+		for i := range items {
+			if items[i].Issue.ID == "d1" && items[i].QuestionID == "q-cd" {
+				cur = &items[i]
 			}
 		}
-		desk.mu.Lock()
-		n := len(desk.acts)
-		desk.mu.Unlock()
-		for _, a := range desk.acts[:n] {
+		if cur == nil {
+			t.Fatalf("other todo disappeared")
+		}
+		if cur.Status != "needs_input" {
+			t.Fatalf("other todo status changed: %+v", *cur)
+		}
+		for _, a := range desk.acts {
 			if a.Issue == "d1" {
 				t.Fatalf("other todo received an action: %+v", a)
 			}
@@ -238,6 +239,12 @@ func TestRelayEntrySequenceWebHTTP(t *testing.T) {
 // 回读暂失败」的结果不明，再以新消息从飞书正常恢复入口重试，仍只有一条。
 func TestRelayEntrySequenceFeishuHTTP(t *testing.T) {
 	ft := newFeishuTest(t, `{"title":"修复登录超时","body":"## Goal\n- 修复"}`, nil)
+	// flaky 全程包住 desk（初始关闭）：只在轮次间切换开关，不在 hub
+	// goroutine 可能仍在读 e.desk 时换指针，避免与审计读竞态。
+	flaky := &flakyRelayDesk{mockDesk: ft.desk}
+	ft.eng.mu.Lock()
+	ft.eng.desk = flaky
+	ft.eng.mu.Unlock()
 	if res, _ := ft.postEvent(fsMsgBody("evt-e1", "om-e1", "", "oc-e", "p2p", "user", fsOIDA, "登录超时需要修复")); res != 200 {
 		t.Fatalf("draft message: %d", res)
 	}
@@ -290,22 +297,26 @@ func TestRelayEntrySequenceFeishuHTTP(t *testing.T) {
 	// 2) 转交 HEIC：写入已落但回读暂失败 → 结果不明（不盲目重发）。
 	ft.eng.cfg.setModel(t, relayRoundScript(issueID))
 	waitIdle(t, ft.eng, convID)
-	flaky := &flakyRelayDesk{mockDesk: ft.desk, commentReceiptLost: true, failReads: 1}
-	ft.eng.mu.Lock()
-	ft.eng.desk = flaky
-	ft.eng.mu.Unlock()
+	flaky.commentReceiptLost, flaky.failReads = true, 1
 	post("evt-e4", "om-e4", "顺便告诉团队，上传还要支持 HEIC")
 	ft.feishu.waitReply(t) // 结果不明的有界提示
 	cs, _ := ft.desk.Comments(context.Background(), "demo", issueID)
 	if len(cs) != 2 {
 		t.Fatalf("first relay attempt comments = %d, want the landed write only: %+v", len(cs), cs)
 	}
+	if n := flaky.writes.Load(); n != 1 {
+		t.Fatalf("first relay attempt desk writes = %d, want 1", n)
+	}
 
-	// 飞书正常恢复入口：新消息同文重试，先查该次写入结果，仍只有一条。
+	// 飞书正常恢复入口：同一 webhook 的新事件（evt-e5/om-e5）同文重试，
+	// 先查该次写入结果并发现回执，不再写入，仍只有一条。
 	flaky.commentReceiptLost, flaky.failReads = false, 0
 	post("evt-e5", "om-e5", "顺便告诉团队，上传还要支持 HEIC")
 	if r := ft.feishu.waitReply(t); !strings.Contains(r.text, "转交") {
 		t.Fatalf("recovery reply missing relay receipt: %q", r.text)
+	}
+	if n := flaky.writes.Load(); n != 1 {
+		t.Fatalf("recovery retry must reconcile before any write, desk writes = %d", n)
 	}
 	cs, _ = ft.desk.Comments(context.Background(), "demo", issueID)
 	if len(cs) != 2 {
