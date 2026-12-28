@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	"testing"
@@ -31,10 +30,9 @@ func TestModelSandboxGrantCollections1016(t *testing.T) {
 		t.Fatalf("writable grants without state = %v, want only the temp dir", got)
 	}
 
-	// Read grants: ONLY the resolved executable itself as an exact file —
-	// never its parent directory (that would recursively expose the private
-	// sibling), an ambient PATH entry, or the work dir (already carried by
-	// the sandbox's own dir argument).
+	// Read grants: the resolved executable plus the effective symlink
+	// targets of the state manifest — never a parent directory, an ambient
+	// PATH entry, the work dir, or a private copy's host source.
 	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -46,48 +44,139 @@ func TestModelSandboxGrantCollections1016(t *testing.T) {
 	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	grants := modelSandboxReadable(exe)
+	grants := modelSandboxReadable(exe, "", "")
 	if len(grants) != 1 || grants[0] != exe {
 		t.Fatalf("read grants = %v, want exactly the resolved executable %q — its parent dir must not be granted", grants, exe)
 	}
-	if got := modelSandboxReadable(""); got != nil {
+	if got := modelSandboxReadable("", "", ""); got != nil {
 		t.Fatalf("empty executable granted %v", got)
 	}
-	if got := modelSandboxReadable(filepath.Join(dir, "bin", "missing")); got != nil {
-		t.Fatalf("missing executable granted %v", got)
+	if got := modelSandboxReadable("", "nobody", state); len(got) != 0 {
+		t.Fatalf("unsupported CLI granted %v", got)
 	}
 
-	// A symlinked candidate resolves to its real location as a file, never
-	// the link's directory and never the link; the filesystem root and a
-	// special file grant nothing.
-	target := filepath.Join(dir, "outside", "real-codex")
-	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+	// A symlinked manifest file item grants exactly its resolved real file;
+	// a type mismatch (file item pointing at a directory) authorizes
+	// nothing, and a directory item keeps only that single directory's
+	// original scope.
+	host := filepath.Join(dir, "host-codex")
+	if err := os.MkdirAll(host, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(target, []byte("#!/bin/sh\n"), 0o755); err != nil {
+	write := func(rel string, dirItem bool) string {
+		p := filepath.Join(host, rel)
+		if dirItem {
+			if err := os.MkdirAll(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	auth := write("auth.json", false)
+	skills := write("skills", true)
+	deep := filepath.Join(skills, "nested", "secret.txt")
+	if err := os.MkdirAll(filepath.Dir(deep), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	link := filepath.Join(dir, "bin", "linked-codex")
-	if err := os.Symlink(target, link); err != nil {
+	if err := os.WriteFile(deep, []byte("s"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(auth, filepath.Join(state, "auth.json")); err != nil {
 		t.Skip("symlinks unavailable: ", err)
 	}
-	if got := modelSandboxReadable(link); len(got) != 1 || got[0] != target {
-		t.Fatalf("symlinked executable granted %v, want the resolved real file %q only", got, target)
+	if err := os.Symlink(skills, filepath.Join(state, "skills")); err != nil {
+		t.Fatal(err)
 	}
-	if _, ok := sandboxReadCandidate(string(filepath.Separator)); ok {
-		t.Fatal("filesystem root was accepted as a grant candidate")
+	grants = modelSandboxReadable(exe, intakeNativeCodex, state)
+	if len(grants) != 3 || grants[0] != exe || grants[1] != auth || grants[2] != skills {
+		t.Fatalf("read grants = %v, want exe + resolved auth.json file + skills dir only", grants)
 	}
-	fifo := filepath.Join(dir, "pipe")
-	if err := syscall.Mkfifo(fifo, 0o600); err == nil {
-		if _, ok := sandboxReadCandidate(fifo); ok {
-			t.Fatal("a FIFO was accepted as a grant candidate")
-		}
+	// A file manifest item whose target is a directory is never promoted.
+	if err := os.Remove(filepath.Join(state, "auth.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(skills, filepath.Join(state, "auth.json")); err != nil {
+		t.Fatal(err)
+	}
+	if got := cliStateLinkGrants(intakeNativeCodex, state); len(got) != 1 || got[0] != skills {
+		t.Fatalf("file-item→directory mismatch granted %v, want only the skills dir", got)
+	}
+	// A broken symlink grants nothing.
+	if err := os.Remove(filepath.Join(state, "auth.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(host, "gone.json"), filepath.Join(state, "auth.json")); err != nil {
+		t.Fatal(err)
+	}
+	if got := cliStateLinkGrants(intakeNativeCodex, state); len(got) != 1 {
+		t.Fatalf("broken symlink produced grants %v", got)
 	}
 }
 
 // The hook sits on the normal launch path: when the platform boundary
 // cannot be established the model never starts and the diagnostic names
 // the isolation cause; recovery re-uses the same entry.
+// Private copies and env-login replacements grant nothing: Pi's copied
+// auth.json/settings.json live inside the writable stateDir already, and a
+// Claude settings.json replaced by an env-login private copy must not pull
+// its host source back into the read boundary. Only genuinely linked
+// manifest entries (here Pi's models.json) produce host grants.
+func TestModelSandboxPrivateCopiesNotGranted1016(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "cli-pi")
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"auth.json", "settings.json"} {
+		if err := os.WriteFile(filepath.Join(state, name), []byte("private"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	models := filepath.Join(t.TempDir(), "models.json")
+	if err := os.WriteFile(models, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(models, filepath.Join(state, "models.json")); err != nil {
+		t.Skip("symlinks unavailable: ", err)
+	}
+	if got := cliStateLinkGrants(intakeNativePi, state); len(got) != 1 || got[0] != models {
+		t.Fatalf("Pi private copies granted %v, want only the linked models.json %q", got, models)
+	}
+
+	claudeState := filepath.Join(t.TempDir(), "cli-claude")
+	if err := os.MkdirAll(claudeState, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	replaced := filepath.Join(t.TempDir(), "env-login-settings.json")
+	if err := os.WriteFile(replaced, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(replaced, filepath.Join(claudeState, "settings.json")); err != nil {
+		t.Fatal(err)
+	}
+	// env-login replacement turns the link into a private copy:
+	if err := os.Remove(filepath.Join(claudeState, "settings.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(claudeState, "settings.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	creds := filepath.Join(t.TempDir(), ".credentials.json")
+	if err := os.WriteFile(creds, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(creds, filepath.Join(claudeState, ".credentials.json")); err != nil {
+		t.Fatal(err)
+	}
+	if got := cliStateLinkGrants(intakeNativeClaude, claudeState); len(got) != 1 || got[0] != creds {
+		t.Fatalf("env-login-replaced settings granted %v, want only .credentials.json %q", got, creds)
+	}
+}
+
 func TestModelSandboxLaunchFailClosed1016(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "argv.log") // proves the script never ran
 	script := issueTestWriteScript(t, "codex", `echo ran >> "`+log+`"

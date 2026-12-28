@@ -22,6 +22,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/team"
 	tw "github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
@@ -780,12 +781,13 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	// Create the private CLI state directory where the CLI writes native
 	// sessions. Inside the call spool when capture exists so a crash leaves
 	// both the provisional input and native state recoverable together.
-	var stateKey, stateDir string
+	var stateKey, stateDir, stateCLI string
 	if rideSession {
 		// Durable conversation state (#998): reuse the conversation's own
 		// private CLI state directory instead of a per-call ephemeral one.
 		stateKey = nativeStateEnvKey(sessionCLI)
 		stateDir = m.session.stateDir
+		stateCLI = sessionCLI
 	} else if cli != "" {
 		parent := filepath.Join(dir, "cli-state")
 		if call != nil {
@@ -796,7 +798,7 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 			return fail("error", causef("model", m.secrets, err))
 		}
 	}
-	env, toolPath, merr := modelEnv(dir)
+	env, merr := modelEnv(dir)
 	if merr != nil {
 		return fail("error", failf("model", "受管模型环境不可用: %v", merr))
 	}
@@ -826,11 +828,11 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 		// pre-existing agent/project sessionDir settings and ambient env.
 		launchArgs = injectPrivatePiSessionDir(launchArgs, stateDir)
 	}
-	// Real lookup of the model CLI against the controlled PATH: an
-	// absolute configured executable stays as configured, a bare name is
-	// resolved in the authorized directories only, and an unresolvable
-	// configuration fails before anything starts with its own cause.
-	exe, lerr := procenv.ExecutableLookup(launchArgs[0], toolPath)
+	// Real lookup of the model CLI against the run environment's controlled
+	// PATH via the shared contract: the returned value is the exact regular
+	// executable file the kernel will execute, resolved to its real absolute
+	// path, ready both to launch and to serve as the exact-file read grant.
+	exe, lerr := team.SandboxExecutable(launchArgs[0], env)
 	if lerr != nil {
 		if m.session != nil && sessionCLI == m.session.cli {
 			// A configured CLI that cannot be resolved never starts: for a
@@ -847,15 +849,15 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	launchArgs = append([]string{exe}, launchArgs[1:]...)
 	// #1016: on macOS the launch runs inside the shared team sandbox — the
 	// role's existing writes (temp work directory, private CLI state) stay
-	// writable, the resolved executable itself is the only explicit read
-	// grant (never its parent directory, ambient PATH entries, or a duplicate
-	// of the sandbox's own dir argument), and everything else under the
-	// personal home is system-denied. A boundary error refuses the launch;
-	// it never degrades to an unprotected start, and recovery re-uses this
-	// same entry.
+	// writable, and the read grants are the resolved executable plus the
+	// private state manifest's effective symlink targets (never parent
+	// directories, ambient PATH entries, or a duplicate of the sandbox's own
+	// dir argument), while everything else under the personal home is
+	// system-denied. A boundary error refuses the launch; it never degrades
+	// to an unprotected start, and recovery re-uses this same entry.
 	boxed, serr := sandboxModelArgv(launchArgs, dir, workDir,
 		modelSandboxWritable(dir, stateDir),
-		modelSandboxReadable(exe))
+		modelSandboxReadable(exe, stateCLI, stateDir))
 	if serr != nil {
 		return fail("error", causef("model", m.secrets, serr))
 	}
@@ -1304,12 +1306,12 @@ var modelEnvFixture func(key string) bool
 // inside the call's own work directory. The selected CLI's private state
 // directory is the only identity material layered on afterwards, so an
 // unselected identity's state never enters the environment at all.
-func modelEnv(work string) (env, toolPath []string, err error) {
+func modelEnv(work string) (env []string, err error) {
 	entries, err := procenv.Prepare(filepath.Join(work, "home"), filepath.Join(work, "tmp"))
 	if err != nil {
-		return nil, nil, fmt.Errorf("managed model environment: %w", err)
+		return nil, fmt.Errorf("managed model environment: %w", err)
 	}
-	toolPath = procenv.ControlledPath(work, nil, filepath.SplitList(os.Getenv("PATH")))
+	toolPath := procenv.ControlledPath(work, nil, filepath.SplitList(os.Getenv("PATH")))
 	env = procenv.BaseEnv(os.Environ(), toolPath)
 	for _, key := range []string{"HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP",
 		"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"} {
@@ -1329,7 +1331,7 @@ func modelEnv(work string) (env, toolPath []string, err error) {
 			}
 		}
 	}
-	return env, toolPath, nil
+	return env, nil
 }
 
 // limitedWriter keeps at most n bytes and silently drops the excess;

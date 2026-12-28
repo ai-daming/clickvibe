@@ -37,45 +37,67 @@ func modelSandboxWritable(dir, stateDir string) []string {
 }
 
 // modelSandboxReadable collects the explicit read grants of one model call:
-// the fully resolved model executable as an exact regular file and nothing
-// else. It deliberately does NOT grant the controlled PATH's ambient host
-// entries, the executable's parent directory (that would recursively grant
-// e.g. the operator's home or Downloads just because a CLI lives there), or
-// the conversation working directory (the sandbox already reads its own dir
-// argument, so a separate grant would duplicate it). A candidate that does
-// not exist grants nothing; a symlinked candidate grants its resolved real
-// location as a file, never the link's directory and never the link.
-func modelSandboxReadable(exe string) []string {
-	if exe == "" {
-		return nil
+// the real resolved model executable (from team.SandboxExecutable) and the
+// actual effective symlink targets of the selected CLI's private state
+// directory (#1016). The state manifest (privateCLIStateNamesFor, the same
+// single source installPrivateCLIState installs from) classifies each entry
+// as file or directory: a symlinked file entry grants exactly its resolved
+// real file, a symlinked directory entry grants only that one directory in
+// its original scope. Absent entries grant nothing; entries that are plain
+// private copies inside stateDir — Pi's auth.json/settings.json and any
+// env-login-replaced settings.json — grant nothing (the copy is already
+// inside the writable state), a type mismatch between the manifest entry
+// and its target authorizes nothing, and no parent directory, the identity
+// source directory, HOME, PATH entries, or shebang interpreter trees are
+// ever derived from these grants. The same collection covers the per-call
+// ephemeral state and a durable conversation state: both read whatever is
+// actually linked in the state directory at launch time, so a first round
+// and a resumed round authorize the same effective targets.
+func modelSandboxReadable(exe, cli, stateDir string) []string {
+	var out []string
+	if exe != "" {
+		out = append(out, exe)
 	}
-	real, ok := sandboxReadCandidate(exe)
-	if !ok {
-		return nil
-	}
-	return []string{real}
+	return append(out, cliStateLinkGrants(cli, stateDir)...)
 }
 
-// sandboxReadCandidate resolves one read-grant candidate to an existing,
-// non-root, absolute regular file or directory. Everything else is skipped:
-// the filesystem root is never granted, and neither is a special file.
-func sandboxReadCandidate(p string) (string, bool) {
-	if p == "" || !filepath.IsAbs(p) {
-		return "", false
+// cliStateLinkGrants resolves the effective host targets behind one private
+// CLI state directory. Only manifest entries that are actually symlinks
+// produce grants — a symlink points back at the host identity source, so
+// its resolved target is the real file the CLI must be able to read. A
+// missing or broken link, a private copy, or a target whose type does not
+// match the manifest entry grants nothing: nothing is guessed about a
+// target the CLI cannot effectively use anyway.
+func cliStateLinkGrants(cli, stateDir string) []string {
+	names, ok := privateCLIStateNamesFor(cli)
+	if !ok || stateDir == "" {
+		return nil
 	}
-	real, err := filepath.EvalSymlinks(p)
-	if err != nil {
-		return "", false
+	var out []string
+	for _, entry := range names.files {
+		p := filepath.Join(stateDir, entry.name)
+		fi, err := os.Lstat(p)
+		if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		real, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			continue
+		}
+		real = filepath.Clean(real)
+		if real == string(filepath.Separator) {
+			continue
+		}
+		fi, err = os.Stat(real)
+		if err != nil {
+			continue
+		}
+		if entry.dir != fi.IsDir() {
+			continue
+		}
+		out = append(out, real)
 	}
-	real = filepath.Clean(real)
-	if real == string(filepath.Separator) {
-		return "", false
-	}
-	fi, err := os.Stat(real)
-	if err != nil || (!fi.IsDir() && !fi.Mode().IsRegular()) {
-		return "", false
-	}
-	return real, true
+	return out
 }
 
 // sandboxApplyIsolationFailure reports whether a launch failure is the
