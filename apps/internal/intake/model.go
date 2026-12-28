@@ -845,6 +845,20 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 		return fail("error", causef("model", m.secrets, lerr))
 	}
 	launchArgs = append([]string{exe}, launchArgs[1:]...)
+	// #1016: on macOS the launch runs inside the shared team sandbox — the
+	// role's existing writes (temp work directory, private CLI state, call
+	// spool) stay writable, the resolved executable directory and the
+	// conversation work directory are the only explicit read grants (ambient
+	// PATH entries are never granted), and everything else under the personal
+	// home is system-denied. A boundary error refuses the launch; it never
+	// degrades to an unprotected start, and recovery re-uses this same entry.
+	boxed, serr := sandboxModelArgv(launchArgs, dir, workDir,
+		modelSandboxWritable(dir, stateDir, call),
+		modelSandboxReadable(exe, workDir))
+	if serr != nil {
+		return fail("error", causef("model", m.secrets, serr))
+	}
+	launchArgs = boxed
 	cmd := exec.CommandContext(ctx, launchArgs[0], launchArgs[1:]...)
 	cmd.Env = env
 	cmd.Dir = workDir
@@ -971,6 +985,13 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 				detail = runErr.Error()
 			} else {
 				detail = detail + " (" + runErr.Error() + ")"
+			}
+			// A wrapper sandbox_apply failure is an isolation failure, not a
+			// model failure: the CLI never ran and nothing unprotected happened.
+			// Name the isolation and the recovery so the diagnostic matches the
+			// construction-time refusal instead of reading as a CLI crash.
+			if strings.Contains(stderrCause(), "sandbox_apply") {
+				detail = "macOS 文件系统隔离应用失败，模型未启动（恢复后用同一入口重试）: " + detail
 			}
 			reason := "model launch failed"
 			var exit *exec.ExitError
