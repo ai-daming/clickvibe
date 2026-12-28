@@ -63,32 +63,44 @@ function page(items: Item[], next?: string, extra: Partial<HistoryPageResponse> 
   return { items, next_cursor: next, ...extra }
 }
 
-// Issue #1042: the graph follows the list's enrollment boundary — a mixed
-// scope hides the flagged row entirely (no node, no edge, no dependency
-// count or entry), while a live wait on it still shows via the detail's
-// 正在等待 entry.
+// Issue #1042: the graph follows the list's enrollment boundary — hidden
+// rows are not nodes and known refs to them stay out of the counts and
+// entries, while a live wait on a hidden target still shows via the detail's
+// 正在等待 entry (routed to the validated waitingTargets, no 状态未确认).
+// The mixed scope below has one real visible edge (base → new) plus
+// hidden-only connectivity (old is new's hidden live-wait target).
 it('the dependency graph hides flagged rows and their known refs; the live wait stays visible', async () => {
   const user = userEvent.setup()
-  const visible = {
-    ...openItem('new'),
-    blocked_by: ['demo#old'],
-    waiting_for: ['demo#old'],
-  }
-  renderList([openItem('old', true), visible])
+  const base = { ...openItem('base'), blocked_by: ['demo#old'], waiting_for: ['demo#old'] }
+  const downstream = { ...openItem('new'), blocked_by: ['demo#base'] }
+  renderList([openItem('old', true), base, downstream])
   await user.click(screen.getByTestId('project-toggle-graph'))
   expect(screen.getByTestId('dependency-graph')).toBeInTheDocument()
-  // The flagged issue is not a node and the boundary is a graph rule here.
+  // The flagged issue is not a node, and no edge names it.
   expect(screen.queryByTestId('graph-node-demo#old')).not.toBeInTheDocument()
+  expect(screen.getByTestId('graph-node-demo#base')).toBeInTheDocument()
   expect(screen.getByTestId('graph-node-demo#new')).toBeInTheDocument()
-  await user.click(screen.getByTestId('graph-node-demo#new'))
-  // The known ref to the flagged row is excluded from entries; only the
-  // live wait on the hidden target remains, via the existing unconfirmed
-  // entry with its 实际等待 label.
-  expect(screen.getByTestId('detail-upstream').textContent).toContain('上游（1）')
-  const un = screen.getByTestId('detail-unconfirmed-demo#old')
-  expect(un.textContent).toContain('实际等待')
-  // The live dependency wait on the hidden target stays queryable.
+  // One real visible edge plus hidden-only connectivity: exactly one edge.
+  const summary = screen.getByTestId('graph-summary')
+  expect(summary.textContent).toContain('2 个关联工单')
+  expect(summary.textContent).toContain('1 条依赖边')
+  expect(summary.textContent).not.toContain('独立工单')
+  expect(screen.getByTestId('node-degrees-demo#new').textContent).toContain('↑1')
+  expect(screen.getByTestId('node-degrees-demo#base').textContent).toContain('↓1')
+  // Select the node whose only upstream is hidden: the count stays 0 with
+  // no dependency entry or edge for the hidden target, and the real wait
+  // remains visible through 正在等待.
+  await user.click(screen.getByTestId('graph-node-demo#base'))
+  expect(screen.getByTestId('detail-upstream').textContent).toContain('上游（0）')
+  expect(screen.getByTestId('detail-upstream').textContent).toContain('无已知依赖')
+  expect(screen.queryByTestId('detail-unconfirmed-demo#old')).not.toBeInTheDocument()
+  expect(screen.queryByTestId('detail-external-demo#old')).not.toBeInTheDocument()
   expect(screen.getByTestId('detail-waiting').textContent).toContain('demo#old')
+  // The visible edge is classified on both of its nodes.
+  await user.click(screen.getByTestId('graph-node-demo#new'))
+  expect(screen.getByTestId('detail-upstream').textContent).toContain('demo#base')
+  await user.click(screen.getByTestId('graph-node-demo#base'))
+  expect(screen.getByTestId('detail-downstream').textContent).toContain('demo#new')
 })
 
 it('the dependency graph is empty when only flagged open rows exist', async () => {
@@ -168,64 +180,73 @@ it('the dependency graph keeps unflagged rows and their edges intact', async () 
   expect(screen.getByTestId('node-degrees-demo#new').textContent).toContain('↑1')
 })
 
-it('history next-page failure counts only eligible loaded rows (历史 scope)', async () => {
-  const paths: string[] = []
-  let fail = true
-  const fetchMock = vi.fn(async (path: string) => {
-    paths.push(path)
-    if (path === '/api/items/history?project=demo&cursor=') {
-      // Two flagged and one eligible record on the loaded page: the
-      // failure notice must claim one kept record, not three.
-      return jsonResponse(page([historyRow('h1', true), historyRow('h2', true), historyRow('h3')], 'tok-2'))
-    }
-    if (path === '/api/items/history?project=demo&cursor=tok-2') {
-      if (fail) throw new Error('网络异常')
-      return jsonResponse(page([historyRow('h4')]))
-    }
-    throw new Error('unexpected: ' + path)
-  })
-  vi.stubGlobal('fetch', fetchMock)
-  const user = userEvent.setup()
-  renderList([])
-  await user.click(screen.getByTestId('scope-history'))
-  expect(await screen.findByTestId('ops-item-demo-h3')).toBeInTheDocument()
-  await user.click(screen.getByTestId('history-more'))
-  const alert = await screen.findByTestId('history-more-error')
-  expect(alert.textContent).toContain('已保留已加载的 1 条')
-  expect(alert.textContent).toContain('网络异常')
-  // Recovery continues from the preserved cursor: no re-fetch of page 1,
-  // and the recovered record appears exactly once.
-  fail = false
-  await user.click(alert.querySelector('button')!)
-  expect(await screen.findByTestId('ops-item-demo-h4')).toBeInTheDocument()
-  expect(screen.getAllByTestId('ops-item-demo-h3')).toHaveLength(1)
-  expect(paths).toEqual([
-    '/api/items/history?project=demo&cursor=',
-    '/api/items/history?project=demo&cursor=tok-2',
-    '/api/items/history?project=demo&cursor=tok-2',
-  ])
-})
+// Issue #1042: the failure notice counts only eligible loaded records —
+// the matrix covers History/All × kept 1/0. The kept-1 retries reuse the
+// exact failed cursor and the success page repeats the already-kept record,
+// so the dedupe over the preserved rows is actually exercised.
+const failureMatrix = [
+  { scope: 'history', kept: 1 },
+  { scope: 'history', kept: 0 },
+  { scope: 'all', kept: 1 },
+  { scope: 'all', kept: 0 },
+] as const
 
-it('history next-page failure keeps zero records when the loaded page is all flagged (全部 scope)', async () => {
-  const fetchMock = vi.fn(async (path: string) => {
-    if (path === '/api/items/history?project=demo&cursor=') {
-      return jsonResponse(page([historyRow('h1', true), historyRow('h2', true)], 'tok-2'))
+it.each(failureMatrix)(
+  'history next-page failure keeps only eligible rows: $kept kept ($scope scope)',
+  async ({ scope, kept }) => {
+    const paths: string[] = []
+    let fail = true
+    const fetchMock = vi.fn(async (path: string) => {
+      paths.push(path)
+      if (path === '/api/items/history?project=demo&cursor=') {
+        // kept 1: two flagged and one eligible record — the notice must
+        // claim one kept record, not three. kept 0: the loaded page is all
+        // flagged, so nothing is preserved.
+        return jsonResponse(
+          page(
+            kept === 1
+              ? [historyRow('h1', true), historyRow('h2', true), historyRow('h3')]
+              : [historyRow('h1', true), historyRow('h2', true)],
+            'tok-2',
+          ),
+        )
+      }
+      if (path === '/api/items/history?project=demo&cursor=tok-2') {
+        if (fail) throw new Error('网络异常')
+        // kept 1: the success page repeats the already-preserved h3, so the
+        // merged list must deduplicate it; kept 0 preserved nothing.
+        return jsonResponse(page(kept === 1 ? [historyRow('h3'), historyRow('h4')] : [historyRow('h4')]))
+      }
+      throw new Error('unexpected: ' + path)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+    renderList([])
+    await user.click(screen.getByTestId(`scope-${scope}`))
+    if (kept === 1) {
+      expect(await screen.findByTestId('ops-item-demo-h3')).toBeInTheDocument()
+    } else {
+      expect(await screen.findByTestId('history-more')).toBeInTheDocument()
     }
-    if (path === '/api/items/history?project=demo&cursor=tok-2') {
-      throw new Error('网络异常')
-    }
-    throw new Error('unexpected: ' + path)
-  })
-  vi.stubGlobal('fetch', fetchMock)
-  const user = userEvent.setup()
-  renderList([openItem('new')])
-  await user.click(screen.getByTestId('scope-all'))
-  expect(await screen.findByTestId('history-more')).toBeInTheDocument()
-  await user.click(screen.getByTestId('history-more'))
-  const alert = await screen.findByTestId('history-more-error')
-  expect(alert.textContent).toContain('已保留已加载的 0 条')
-  expect(alert.textContent).toContain('网络异常')
-})
+    await user.click(screen.getByTestId('history-more'))
+    const alert = await screen.findByTestId('history-more-error')
+    expect(alert.textContent).toContain(`已保留已加载的 ${kept} 条`)
+    expect(alert.textContent).toContain('网络异常')
+    // Recovery continues from the preserved cursor: no re-fetch of page 1,
+    // and no record appears twice.
+    fail = false
+    await user.click(alert.querySelector('button')!)
+    expect(await screen.findByTestId('ops-item-demo-h4')).toBeInTheDocument()
+    // Nothing duplicated: the preserved record (kept 1) still renders once,
+    // and the kept-0 scopes carry no h3 at all.
+    expect(document.querySelectorAll('[data-testid="ops-item-demo-h3"]')).toHaveLength(kept)
+    expect(paths).toEqual([
+      '/api/items/history?project=demo&cursor=',
+      '/api/items/history?project=demo&cursor=tok-2',
+      '/api/items/history?project=demo&cursor=tok-2',
+    ])
+  },
+)
 
 it('TodoPage over the shared items keeps the flagged row visible', async () => {
   render(

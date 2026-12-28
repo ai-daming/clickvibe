@@ -126,20 +126,19 @@ const MAX_LAYERS = 64
 export function buildGraphModel(
   items: Item[],
   scope?: Iterable<string>,
-  /** Issue #1042: project-workbench boundary option. Flagged rows stay out
-   *  of the graph: never nodes, and references to them are excluded from
-   *  dependency counts and entries. A live wait on a flagged target keeps
-   *  surfacing through the existing unconfirmed entry, so the detail's
-   *  正在等待 still shows the real dependency wait. */
-  options?: { hidePreEnrollmentRefs?: boolean },
+  options?: {
+    /** Issue #1042: keys of rows the project workbench hides (pre_enrollment).
+     *  They are known data but stay out of the graph: never nodes, and
+     *  references to them are excluded from dependency counts and entries;
+     *  a live wait on a hidden target keeps surfacing through the detail's
+     *  正在等待 (waitingTargets), without any 状态未确认 entry. */
+    excludedItemKeys?: string[]
+  },
 ): GraphModel {
-  const hidePre = options?.hidePreEnrollmentRefs ?? false
-  const flagged = new Set(
-    hidePre ? items.filter((it) => it.pre_enrollment).map(itemKeyOf) : [],
-  )
-  const open = hidePre
-    ? openItems(items).filter((it) => !it.pre_enrollment)
-    : openItems(items)
+  // Known hidden rows from the full source read (the caller passes the
+  // eligible items as `items`, so the hidden keys cannot be derived here).
+  const hidden = new Set(options?.excludedItemKeys ?? [])
+  const open = openItems(items)
   const local = new Map(open.map((it) => [itemKeyOf(it), it]))
   // Explicit scope: configured projects plus the active filter. Never
   // derived from the open list alone (a configured project with zero open
@@ -148,8 +147,9 @@ export function buildGraphModel(
   const scopeProjects = new Set(scope ?? [])
   for (const it of open) scopeProjects.add(it.project)
   // Every row the current list carried — open or explicitly closed — is
-  // known data. Only rows absent from the list are unconfirmed.
-  const knownRows = new Set(items.map((it) => itemKeyOf(it)))
+  // known data. Only rows absent from the list are unconfirmed — a hidden
+  // pre-enrollment row is also known data (Issue #1042).
+  const knownRows = new Set([...items.map((it) => itemKeyOf(it)), ...hidden])
   const raw = new Map<string, { known: Set<string>; waiting: Set<string>; external: Map<string, GraphExternal>; unconfirmed: Map<string, GraphExternal>; unknown: boolean }>()
   const externals = new Map<string, GraphExternal>()
   const unparsed: string[] = []
@@ -193,18 +193,15 @@ export function buildGraphModel(
       }
       if (scopeProjects.has(parsed.project)) {
         if (knownRows.has(key)) {
-          if (flagged.has(key)) {
+          if (hidden.has(key)) {
             // Issue #1042: the row is real but sits at or before the
             // enrollment boundary, so the project workbench hides it. A
-            // known dependency on it is excluded from counts and entries;
-            // a live wait keeps its 正在等待 entry via the unconfirmed
-            // bucket (the target's current state is intentionally not
-            // rendered as an open node).
-            if (waiting) {
-              const un: GraphExternal = { key, ref: parsed, waiting: true }
-              const prev = slot.unconfirmed.get(key)
-              if (!prev || !prev.waiting) slot.unconfirmed.set(key, { ...un, waiting: true })
-            }
+            // known dependency on it is excluded from counts and entries.
+            // A live wait routes the target into the validated waiting set
+            // only, so the detail's 正在等待 keeps the real wait visible
+            // with no 状态未确认 misclassification; the edge step already
+            // filters sources to confirmed open nodes, so no edge arises.
+            if (waiting) slot.waiting.add(key)
             continue
           }
           // The list itself carries the row with a closed/delivered status:

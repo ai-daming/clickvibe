@@ -18,6 +18,7 @@ import OpsRuntime from './ops/OpsRuntime'
 import OpsStorage from './ops/OpsStorage'
 import ProjectIssueRow from './ops/ProjectIssueRow'
 import DependencyGraph from './ops/DependencyGraph'
+import { itemKeyOf } from './ops/dependencyGraphModel'
 import { itemKey } from './ops/overviewModel'
 import { matchesStatus, statusOptions } from './ops/projectListModel'
 import { sortOpenItems } from './ops/overviewModel'
@@ -114,10 +115,19 @@ export default function ProjectPage({
   // Issue #974: the project list (开放/历史/全部 and search) keeps only rows
   // created strictly after the project's verified enrollment time, via the
   // server-computed pre_enrollment annotation on the shared /api/items
-  // payload. TodoPage, the dependency graph and every other consumer of the
-  // same read keep the original facts.
+  // payload. TodoPage keeps the original facts. Issue #1042: the dependency
+  // graph joins the boundary — it renders these eligible rows as nodes and
+  // receives the hidden rows' keys so references to them leave the counts,
+  // entries and edges, while a live wait keeps its 正在等待 entry.
   const eligible = useMemo(() => items.filter((it) => !it.pre_enrollment), [items])
   const eligibleHistory = useMemo(() => history.items.filter((it) => !it.pre_enrollment), [history.items])
+  // Issue #1042: keys of the hidden pre_enrollment rows from the full source
+  // read, so the graph can classify references to them without re-filtering
+  // eligibility itself (it receives the eligible rows as its items).
+  const graphExcludedKeys = useMemo(
+    () => items.filter((it) => it.pre_enrollment).map(itemKeyOf),
+    [items],
+  )
   const options = useMemo(() => statusOptions(eligible), [eligible])
   // Scope base (#843): 开放 keeps the untouched default /api/items list; 历史
   // is exactly the loaded history pages; 全部 merges both deduplicated by
@@ -221,13 +231,13 @@ export default function ProjectPage({
         />
       ) : view === 'graph' ? (
         <DependencyGraph
-          items={items}
+          items={eligible}
           error={error}
           stale={stale}
           loading={loading}
           now={now}
           scopeProjects={graphScope}
-          hidePreEnrollmentRefs
+          excludedItemKeys={graphExcludedKeys}
           onOpenIssue={openIssue}
           onOpenTeam={onGraphOpenTeam}
         />
