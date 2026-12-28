@@ -100,8 +100,77 @@ func TestVerifyCommandRelativeToolRefusedBeforeStart(t *testing.T) {
 		Name: "relative-tool",
 		Argv: []string{"./verifytool", "-v"},
 	}, 30*time.Second)
-	if res.Outcome != p.PlatformVerifyFailed || !strings.Contains(res.Cause, "tool lookup") {
+	if res.Outcome != p.PlatformVerifyFailed || !strings.Contains(res.Cause, "lookup") || !strings.Contains(res.Cause, "verifytool") {
 		t.Fatalf("relative tool: %+v", res)
+	}
+}
+
+// TestVerifyCommandRunsCheckoutRelativeTool proves an explicitly relative
+// checkout-local tool (./gradlew-style argv the protocol accepts) actually
+// runs from the candidate working directory under the real sandbox, while a
+// bare name for the same checkout-local file is still refused — bare names
+// search the controlled PATH only, never the working directory.
+func TestVerifyCommandRunsCheckoutRelativeTool(t *testing.T) {
+	requireRealVerifySandbox(t)
+	work := t.TempDir()
+	scratch, env, toolPath := verifyTestEnv(t, work)
+	script := filepath.Join(work, "verifytool")
+	marker := filepath.Join(work, "relative-ran.txt")
+	writeExecutable(t, script, "#!/bin/sh\necho cwd=$PWD >> " + marker + "\n")
+
+	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
+		Name: "checkout-relative-tool",
+		Argv: []string{"./verifytool"},
+	}, 30*time.Second)
+	if res.Outcome != p.PlatformVerifyPassed {
+		t.Fatalf("checkout-relative tool: %+v", res)
+	}
+	b, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("the checkout-local tool never ran: %v", err)
+	}
+	if got := strings.TrimSpace(string(b)); got != "cwd="+work {
+		t.Fatalf("tool ran in %q, want the candidate checkout %q", got, work)
+	}
+
+	// A bare name for the same checkout-local file must not be found
+	// implicitly: only the controlled PATH is searched, and the checkout
+	// working directory is deliberately kept out of it.
+	bare := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
+		Name: "bare-checkout-local-name",
+		Argv: []string{"verifytool"},
+	}, 30*time.Second)
+	if bare.Outcome != p.PlatformVerifyFailed || !strings.Contains(bare.Cause, "lookup") || !strings.Contains(bare.Cause, "controlled PATH") {
+		t.Fatalf("bare name found a checkout-local tool: %+v", bare)
+	}
+	if _, err := os.Stat(marker + ".bare"); err == nil {
+		t.Fatalf("the bare name still executed the checkout-local tool")
+	}
+}
+
+// TestVerifyCommandRelativeSubdirectoryTool proves a relative argv pointing
+// into a checkout subdirectory resolves against the candidate checkout too.
+func TestVerifyCommandRelativeSubdirectoryTool(t *testing.T) {
+	requireRealVerifySandbox(t)
+	work := t.TempDir()
+	scratch, env, toolPath := verifyTestEnv(t, work)
+	if err := os.MkdirAll(filepath.Join(work, "scripts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeExecutable(t, filepath.Join(work, "scripts", "gen"), "#!/bin/sh\necho ok\n")
+	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
+		Name: "subdir-tool",
+		Argv: []string{"scripts/gen"},
+	}, 30*time.Second)
+	if res.Outcome != p.PlatformVerifyPassed {
+		t.Fatalf("subdirectory-relative tool: %+v", res)
+	}
+}
+
+func writeExecutable(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
 	}
 }
 

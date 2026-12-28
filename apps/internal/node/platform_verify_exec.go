@@ -165,11 +165,7 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 	if len(cmd.Argv) == 0 || cmd.Argv[0] == "" {
 		return failedBeforeStartVerifyCommand(cmd, "empty acceptance command argv")
 	}
-	// Real lookup against the controlled PATH: an absolute tool stays as
-	// configured, a bare name is resolved in the authorized directories
-	// only — never the working directory — and the refusal names the
-	// lookup it came from before anything starts.
-	exe0, err := procenv.ExecutableLookup(cmd.Argv[0], toolPath)
+	exe0, err := lookupVerifyExecutable(cmd.Argv[0], work, toolPath)
 	if err != nil {
 		return failedBeforeStartVerifyCommand(cmd, "tool lookup: "+p.DiagnosticTail(err.Error()))
 	}
@@ -221,6 +217,26 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 		res.ExitCode = &code
 	}
 	return res
+}
+
+// lookupVerifyExecutable resolves one acceptance-command argv[0] before
+// anything starts. A bare name is resolved in the controlled PATH only —
+// never the working directory — so an unlisted tool keeps the same refusal
+// as before. An explicitly checkout-relative name (./gradlew-style argv the
+// protocol accepts) is resolved against the candidate working directory and
+// handed to the same executable lookup as an absolute path: the checkout is
+// already inside the sandbox boundary, and the lookup still refuses
+// anything that is not an actually executable file there. An absolute tool
+// stays as configured.
+func lookupVerifyExecutable(name, work string, toolPath []string) (string, error) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return "", errors.New("executable lookup: empty name")
+	}
+	if strings.ContainsAny(trimmed, "/\\") && !filepath.IsAbs(trimmed) {
+		return procenv.ExecutableLookup(filepath.Clean(filepath.Join(work, trimmed)), nil)
+	}
+	return procenv.ExecutableLookup(trimmed, toolPath)
 }
 
 // boundedBuffer keeps only the first verifyMaxOutput bytes of command output.
