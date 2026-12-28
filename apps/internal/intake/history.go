@@ -185,17 +185,20 @@ func failureReason(err error) string {
 // recoverConversation prepares one round's discussion history. native
 // marks a resumed native-CLI round (explicit session identity): the session
 // already carries the conversation memory, so no archive message read runs
-// and the carried window suffices. Otherwise (new or rebuilt native
-// session, or a caller without the native-session capability) the FULL
-// main-discussion archive is backfilled with no per-message cap — the
-// original agreement and every mid-conversation correction stay in the
-// prompt (#998). Prior repository tool evidence is recovered with its
+// and the carried window suffices. bootstrap marks a round that starts or
+// rebuilds a native session: its prompt must carry the FULL trigger-bounded
+// main-discussion archive even when the request window looks short — the
+// Connector window is a transport shape, never a completeness proof (#998).
+// Otherwise (a caller without the native-session capability) the FULL
+// main-discussion archive is backfilled when the window was truncated, with
+// no per-message cap — the original agreement and every mid-conversation
+// correction stay in the prompt (#998). Prior repository tool evidence is recovered with its
 // provenance checked against the current project snapshot on operation
 // rounds, and on truncated-window rounds as before. On a partial or failed
 // read it keeps everything already usable and reports a bounded, redacted
 // gap; the returned Blocking list tells the round guard which gaps prevent
 // a confident write.
-func recoverConversation(ctx context.Context, reader archiveReader, open func(context.Context) (protocol.Source, error), q dialog.Request, hist []message, native bool, seen int64, currentID string) recoveredContext {
+func recoverConversation(ctx context.Context, reader archiveReader, open func(context.Context) (protocol.Source, error), q dialog.Request, hist []message, native, bootstrap bool, seen int64, currentID string) recoveredContext {
 	out := recoveredContext{Hist: hist}
 	if reader == nil {
 		out.Complete = true
@@ -211,6 +214,13 @@ func recoverConversation(ctx context.Context, reader archiveReader, open func(co
 		out.Complete = true
 		return out
 	}
+	// Trigger boundary (#998): ArchiveSeq is the sequence base of the exact
+	// message or decision that triggered this round. Records at or above it
+	// are the current trigger itself and any later queued successors — newer
+	// user speech that a subsequent round must own. They never ride this
+	// round's bootstrap or catch-up; the cursor advances only through what
+	// this round actually consumed.
+	upto := q.ArchiveSeq
 	// A resumed native session carries the full conversation memory across
 	// processes; the current event is all this round's prompt needs. The
 	// operation round still recovers archived tool evidence: the write gate
@@ -231,7 +241,11 @@ func recoverConversation(ctx context.Context, reader archiveReader, open func(co
 		// memory. The current trigger is excluded — it is rendered as the
 		// current event, never as bootstrap.
 		budget := bootstrapMaxPages
-		recs, complete, err := readMessagePages(ctx, reader, &budget, seen)
+		// ArchiveRecords is Seq>=fromSeq inclusive, so the first unseen
+		// record starts at seen+1: an already-seen record must never ride
+		// again (it is consumed context, and re-carrying it would duplicate
+		// input the session already holds).
+		recs, complete, err := readMessagePages(ctx, reader, &budget, seen+1)
 		if err != nil {
 			out.Complete = false
 			return out
@@ -260,11 +274,21 @@ func recoverConversation(ctx context.Context, reader archiveReader, open func(co
 			if rec.Message == nil {
 				continue
 			}
+			if upto > 0 && rec.Seq >= upto {
+				continue
+			}
 			if rec.Seq > out.MaxSeq {
 				out.MaxSeq = rec.Seq
 			}
 			m, ok := archiveMessage(rec, atts)
 			if !ok || !m.MainDiscussion() || m.ID == currentID || m.ID == "" {
+				continue
+			}
+			// Delivered replies stay out: an assistant message in this range
+			// was produced by this very session in an earlier round, so it is
+			// already in the session's memory; only genuinely unseen user
+			// input rides the catch-up, exactly once.
+			if m.Role != "user" {
 				continue
 			}
 			out.CatchUp = append(out.CatchUp, m)
@@ -280,8 +304,14 @@ func recoverConversation(ctx context.Context, reader archiveReader, open func(co
 	// read-free as before. A window exactly at the recent-window size is
 	// the Connector's truncation boundary: no message backfill is needed,
 	// but prior tool evidence is still recovered as before.
+	// A short window is never proof of completeness: the Connector window is
+	// a transport shape, so a native bootstrap round (new or rebuilt session)
+	// always reads the full trigger-bounded archive even below the old
+	// recentWindow cutoff (#998). A window exactly at the recent-window size
+	// is the Connector's truncation boundary: no message backfill is needed,
+	// but prior tool evidence is still recovered as before.
 	truncated := len(hist) > recentWindow
-	if !truncated && !startRound {
+	if !truncated && !startRound && !bootstrap {
 		if len(hist) < recentWindow {
 			out.Complete = true
 			return out
@@ -298,7 +328,7 @@ func recoverConversation(ctx context.Context, reader archiveReader, open func(co
 			notes = append(notes, s)
 		}
 	}
-	if truncated {
+	if truncated || bootstrap {
 		known := map[string]bool{}
 		for _, m := range hist {
 			if m.ID != "" {
@@ -346,6 +376,12 @@ func recoverConversation(ctx context.Context, reader archiveReader, open func(co
 		var older []message
 		for _, rec := range dedupeRecords(recs) {
 			if rec.Message == nil || known[rec.Key] {
+				continue
+			}
+			if upto > 0 && rec.Seq >= upto {
+				continue
+			}
+			if rec.Key == currentID {
 				continue
 			}
 			m, ok := archiveMessage(rec, atts)

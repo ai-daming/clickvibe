@@ -35,7 +35,11 @@ func readMessagePages(ctx context.Context, reader archiveReader, budget *int, fr
 		}
 		next := batch[len(batch)-1].Key
 		if next == "" || next == after {
-			return recs, true, nil
+			// A full page must carry a forward cursor. A missing or repeated
+			// marker cannot prove coverage: report the read incomplete so the
+			// round fails closed before spawning the CLI instead of treating a
+			// truncated page sequence as the whole archive (#998).
+			return recs, false, nil
 		}
 		after = next
 	}

@@ -433,7 +433,7 @@ func TestRecoveryPreservesBothEndsAndAppliesBounds(t *testing.T) {
 		Messages: nil,
 	}
 	reader := &fakeArchiveReader{records: records}
-	rec := recoverConversation(context.Background(), reader, nil, q, hist, false, 0, "")
+	rec := recoverConversation(context.Background(), reader, nil, q, hist, false, false, 0, "")
 	joinedNotes := strings.Join(rec.Notes, " ")
 	if !strings.Contains(joinedNotes, "已回查") || !strings.Contains(joinedNotes, "1275 条") {
 		t.Fatalf("recovery must report the full backfill honestly: %v", rec.Notes)
@@ -479,7 +479,7 @@ func TestRecoveryPreservesBothEndsAndAppliesBounds(t *testing.T) {
 	// truncated, so only on-demand call-evidence recovery may run.
 	short := hist[len(hist)-5:]
 	reader2 := &fakeArchiveReader{records: records}
-	rec2 := recoverConversation(context.Background(), reader2, nil, q, short, false, 0, "")
+	rec2 := recoverConversation(context.Background(), reader2, nil, q, short, false, false, 0, "")
 	for _, query := range reader2.queries {
 		if strings.Contains(query, "kind="+protocol.IntakeKindMessage) {
 			t.Fatalf("short history must not read archived messages: %v", reader2.queries)
@@ -494,7 +494,7 @@ func TestRecoveryPreservesBothEndsAndAppliesBounds(t *testing.T) {
 	unauthQ := q
 	unauthQ.ArchiveToken = ""
 	unauthQ.IntakeScope = nil
-	rec3 := recoverConversation(context.Background(), reader3, nil, unauthQ, short, false, 0, "")
+	rec3 := recoverConversation(context.Background(), reader3, nil, unauthQ, short, false, false, 0, "")
 	if reader3.calls != 0 {
 		t.Fatalf("unauthenticated short history must make zero archive requests: %d", reader3.calls)
 	}
@@ -510,7 +510,7 @@ func TestRecoveryPreservesBothEndsAndAppliesBounds(t *testing.T) {
 	if len(full) != 21 {
 		t.Fatalf("fixture must carry 21 messages: %d", len(full))
 	}
-	rec4 := recoverConversation(context.Background(), reader4, nil, unauthQ, full, false, 0, "")
+	rec4 := recoverConversation(context.Background(), reader4, nil, unauthQ, full, false, false, 0, "")
 	if reader4.calls != 0 {
 		t.Fatalf("unauthenticated full window must make zero archive requests: %d", reader4.calls)
 	}
@@ -537,7 +537,7 @@ func TestRecoveryFailureKeepsUsableDataAndReportsGaps(t *testing.T) {
 	hist := append(append([]message(nil), dropped...), window...)
 	q := dialog.Request{Scope: "s", Project: "demo", ArchiveToken: "at-test", IntakeScope: testArchiveScope()}
 	reader := &fakeArchiveReader{err: &intakeapi.Failure{Operation: "archive/records", Reason: "upstream HTTP 502"}}
-	rec := recoverConversation(context.Background(), reader, nil, q, hist, false, 0, "")
+	rec := recoverConversation(context.Background(), reader, nil, q, hist, false, false, 0, "")
 	noteText := strings.Join(rec.Notes, " ")
 	if !strings.Contains(noteText, "回读失败") || !strings.Contains(noteText, "upstream HTTP 502") {
 		t.Fatalf("gap must be reported with bounded redacted cause: %v", rec.Notes)
@@ -554,7 +554,7 @@ func TestRecoveryFailureKeepsUsableDataAndReportsGaps(t *testing.T) {
 	}
 	// A reader failure without a Failure envelope must not leak raw text.
 	reader2 := &fakeArchiveReader{err: errors.New("connection refused secret-token")}
-	rec2 := recoverConversation(context.Background(), reader2, nil, q, hist, false, 0, "")
+	rec2 := recoverConversation(context.Background(), reader2, nil, q, hist, false, false, 0, "")
 	allNotes := strings.Join(rec2.Notes, " ")
 	if strings.Contains(allNotes, "secret-token") {
 		t.Fatalf("raw error leaked into gap note: %q", allNotes)
@@ -570,7 +570,7 @@ func TestRecoveryFailureKeepsUsableDataAndReportsGaps(t *testing.T) {
 		partial = append(partial, msgRecord(fmt.Sprintf("old-%d", i), int64(i), "in", "user", fmt.Sprintf("旧消息%d", i)))
 	}
 	reader3 := &fakeArchiveReader{records: partial, err: &intakeapi.Failure{Operation: "archive/records", Reason: "upstream HTTP 503"}, failAfter: 1}
-	rec3 := recoverConversation(context.Background(), reader3, nil, q, hist, false, 0, "")
+	rec3 := recoverConversation(context.Background(), reader3, nil, q, hist, false, false, 0, "")
 	joined3 := ""
 	for _, m := range rec3.Hist {
 		joined3 += m.Text + "\n"
@@ -604,7 +604,7 @@ func TestRecoverRepositoryEvidenceVerifiesCurrentSnapshot(t *testing.T) {
 	t.Run("verified identical", func(t *testing.T) {
 		reader := &fakeArchiveReader{records: []protocol.IntakeRecord{call}}
 		src := &fakeEvidenceSource{files: map[string]string{appPath: current}}
-		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, 0, "")
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, false, 0, "")
 		if len(rec.Evidence) != 1 || rec.Evidence[0].Status != "verified" || rec.Evidence[0].Tool != "cv_read" || rec.Evidence[0].Path != appPath {
 			t.Fatalf("unexpected evidence: %+v", rec.Evidence)
 		}
@@ -638,7 +638,7 @@ func TestRecoverRepositoryEvidenceVerifiesCurrentSnapshot(t *testing.T) {
 		changed := "export default function App() { return <Routes><NewShareRoute/></Routes> } // CURRENT"
 		reader := &fakeArchiveReader{records: []protocol.IntakeRecord{call}}
 		src := &fakeEvidenceSource{files: map[string]string{appPath: changed}}
-		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, 0, "")
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, false, 0, "")
 		if len(rec.Evidence) != 1 || rec.Evidence[0].Status != "changed" || rec.Evidence[0].Current != changed {
 			t.Fatalf("expected changed evidence with current result: %+v", rec.Evidence)
 		}
@@ -658,7 +658,7 @@ func TestRecoverRepositoryEvidenceVerifiesCurrentSnapshot(t *testing.T) {
 	t.Run("source verification failure is unverified: notes on ordinary rounds", func(t *testing.T) {
 		reader := &fakeArchiveReader{records: []protocol.IntakeRecord{call}}
 		src := &fakeEvidenceSource{files: map[string]string{appPath: current}, fail: map[string]bool{appPath: true}}
-		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, 0, "")
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, false, 0, "")
 		if len(rec.Evidence) != 1 || rec.Evidence[0].Status != "unverified" {
 			t.Fatalf("failed current verification must be unverified: %+v", rec.Evidence)
 		}
@@ -682,7 +682,7 @@ func TestRecoverRepositoryEvidenceVerifiesCurrentSnapshot(t *testing.T) {
 			protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"` + appPath + `","start":1,"operations":["create"]}`, Output: toolOutput(archived, false)})
 		reader := &fakeArchiveReader{records: []protocol.IntakeRecord{declared}}
 		src := &fakeEvidenceSource{files: map[string]string{appPath: current}, fail: map[string]bool{appPath: true}}
-		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, startQ, hist, false, 0, "")
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, startQ, hist, false, false, 0, "")
 		if len(rec.Evidence) != 1 || rec.Evidence[0].Status != "unverified" {
 			t.Fatalf("previously declared evidence must stay honest unverified: %+v", rec.Evidence)
 		}
@@ -703,7 +703,7 @@ func TestRecoverRepositoryEvidenceVerifiesCurrentSnapshot(t *testing.T) {
 		// visible note and never pauses the write by itself.
 		reader := &fakeArchiveReader{records: []protocol.IntakeRecord{call}}
 		src := &fakeEvidenceSource{files: map[string]string{appPath: current}, fail: map[string]bool{appPath: true}}
-		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, startQ, hist, false, 0, "")
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, startQ, hist, false, false, 0, "")
 		if len(rec.Evidence) != 1 || rec.Evidence[0].Status != "unverified" {
 			t.Fatalf("undeclared unverified evidence must stay honest: %+v", rec.Evidence)
 		}
@@ -722,7 +722,7 @@ func TestRecoverRepositoryEvidenceVerifiesCurrentSnapshot(t *testing.T) {
 			protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"` + appPath + `","start":40}`, Output: toolOutput(archived, false)})
 		reader := &fakeArchiveReader{records: []protocol.IntakeRecord{lines, wide}}
 		src := &fakeEvidenceSource{files: map[string]string{appPath: current}}
-		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, 0, "")
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, false, 0, "")
 		if len(rec.Evidence) != 2 {
 			t.Fatalf("both ranges must stay separate evidence: %+v", rec.Evidence)
 		}
@@ -748,7 +748,7 @@ func TestRecoverRepositoryEvidenceVerifiesCurrentSnapshot(t *testing.T) {
 			protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"` + longPath + `","start":276}`, Output: toolOutput(archived, false)})
 		reader := &fakeArchiveReader{records: []protocol.IntakeRecord{longCall}}
 		src := &fakeEvidenceSource{files: map[string]string{longPath: current}}
-		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, 0, "")
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, false, 0, "")
 		if len(rec.Evidence) != 1 || rec.Evidence[0].Status != "verified" || rec.Evidence[0].Start != 276 {
 			t.Fatalf("start must be parsed from the full Input and drive verification: %+v", rec.Evidence)
 		}
@@ -775,7 +775,7 @@ func TestRecoverRepositoryEvidenceVerifiesCurrentSnapshot(t *testing.T) {
 			protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"` + authPath + `","start":1}`, Output: toolOutput(current, false)}))
 		reader := &fakeArchiveReader{records: records}
 		src := &fakeEvidenceSource{files: map[string]string{authPath: current}}
-		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, 0, "")
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, false, 0, "")
 		foundAuth := false
 		for _, it := range rec.Evidence {
 			if it.Path == authPath && it.Status == "verified" {
@@ -800,7 +800,7 @@ func TestRecoverRepositoryEvidenceVerifiesCurrentSnapshot(t *testing.T) {
 				histWithClaim[i].Seq = int64(101 + i)
 			}
 		}
-		rec := recoverConversation(context.Background(), reader, nil, q, histWithClaim, false, 0, "")
+		rec := recoverConversation(context.Background(), reader, nil, q, histWithClaim, false, false, 0, "")
 		if len(rec.Evidence) != 0 {
 			t.Fatalf("archived assistant text must not become tool evidence: %+v", rec.Evidence)
 		}
@@ -821,7 +821,7 @@ func TestRecoverRepositoryEvidenceVerifiesCurrentSnapshot(t *testing.T) {
 			protocol.IntakeToolCall{Name: "cv_read", Input: `{"path":"missing.ts"}`, Output: toolOutput("failed read", true)})
 		reader := &fakeArchiveReader{records: []protocol.IntakeRecord{longCall}}
 		src := &fakeEvidenceSource{files: map[string]string{appPath: long}}
-		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, 0, "")
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, false, 0, "")
 		if len(rec.Evidence) != 1 || rec.Evidence[0].Tool != "cv_read" {
 			t.Fatalf("only successful repository evidence should be kept: %+v", rec.Evidence)
 		}
@@ -1813,7 +1813,7 @@ func TestCallEvidenceProbeCoversLatestWhenEarlyScanCaps(t *testing.T) {
 	t.Run("full scan recovers the latest call", func(t *testing.T) {
 		reader := &cappedCallReader{records: records, pageSize: recoverPageSize}
 		src := &fakeEvidenceSource{files: map[string]string{appPath: appTSX}}
-		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, 0, "")
+		rec := recoverConversation(context.Background(), reader, func(context.Context) (protocol.Source, error) { return src, nil }, q, hist, false, false, 0, "")
 		found := false
 		for _, it := range rec.Evidence {
 			if it.CallKey == "recent-call" && it.Status == "verified" && it.Path == appPath {
@@ -1835,13 +1835,13 @@ func TestCallEvidenceProbeCoversLatestWhenEarlyScanCaps(t *testing.T) {
 		// operation round; the current round's own declared reads gate the
 		// write through the round guard.
 		reader := &fakeArchiveReader{err: &intakeapi.Failure{Operation: "archive/records", Reason: "upstream HTTP 503"}}
-		rec := recoverConversation(context.Background(), reader, nil, q, hist, false, 0, "")
+		rec := recoverConversation(context.Background(), reader, nil, q, hist, false, false, 0, "")
 		if !strings.Contains(strings.Join(rec.Notes, " "), "503") {
 			t.Fatalf("gap must carry a bounded redacted cause: %v", rec.Notes)
 		}
 		startQ := q
 		startQ.Start = true
-		rec2 := recoverConversation(context.Background(), reader, nil, startQ, hist, false, 0, "")
+		rec2 := recoverConversation(context.Background(), reader, nil, startQ, hist, false, false, 0, "")
 		if !strings.Contains(strings.Join(rec2.Notes, " "), "503") {
 			t.Fatalf("the operation round must still report the gap: %v", rec2.Notes)
 		}
@@ -1903,8 +1903,8 @@ func TestNativeRoundSkipsMessageBackfillKeepsEvidence(t *testing.T) {
 	// with committed memory always has seen > 0; a preassigned Pi id alone
 	// never counts), so the old zero-read assertion becomes a bounded-read one.
 	reader := &fakeArchiveReader{records: records}
-	rec := recoverConversation(context.Background(), reader, nil, q, hist, true, 44, "")
-	if reader.calls != 1 || !strings.Contains(strings.Join(reader.queries, ";"), "from=44") {
+	rec := recoverConversation(context.Background(), reader, nil, q, hist, true, false, 44, "")
+	if reader.calls != 1 || !strings.Contains(strings.Join(reader.queries, ";"), "from=45") {
 		t.Fatalf("native ordinary round must make exactly one bounded catch-up read: %v", reader.queries)
 	}
 	if len(rec.CatchUp) != 0 || !rec.Complete {
@@ -1917,7 +1917,7 @@ func TestNativeRoundSkipsMessageBackfillKeepsEvidence(t *testing.T) {
 	// Accepted messages archived after the session's seen boundary ride the
 	// next native round once as catch-up (#998 unseen-message contract).
 	readerSeen := &fakeArchiveReader{records: records}
-	recSeen := recoverConversation(context.Background(), readerSeen, nil, q, hist, true, 10, "")
+	recSeen := recoverConversation(context.Background(), readerSeen, nil, q, hist, true, false, 10, "")
 	if !recSeen.Complete || len(recSeen.CatchUp) == 0 {
 		t.Fatalf("native round must catch up accepted unseen messages: %+v", recSeen)
 	}
@@ -1926,10 +1926,10 @@ func TestNativeRoundSkipsMessageBackfillKeepsEvidence(t *testing.T) {
 	startQ.Start = true
 	reader2 := &fakeArchiveReader{records: records}
 	src := &fakeEvidenceSource{files: map[string]string{appPath: archived}}
-	rec2 := recoverConversation(context.Background(), reader2, func(context.Context) (protocol.Source, error) { return src, nil }, startQ, hist, true, 44, "")
+	rec2 := recoverConversation(context.Background(), reader2, func(context.Context) (protocol.Source, error) { return src, nil }, startQ, hist, true, false, 44, "")
 	found := false
 	for _, k := range reader2.queries {
-		if strings.Contains(k, "kind="+protocol.IntakeKindMessage) && !strings.Contains(k, "from=44") {
+		if strings.Contains(k, "kind="+protocol.IntakeKindMessage) && !strings.Contains(k, "from=45") {
 			t.Fatalf("native round must not backfill messages even on Start: %v", reader2.queries)
 		}
 		if strings.Contains(k, "kind="+protocol.IntakeKindCall) {

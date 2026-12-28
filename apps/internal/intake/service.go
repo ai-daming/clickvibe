@@ -215,7 +215,8 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	}
 	defer release()
 	native := plan.Transport == dialog.HistoryTransportNative
-	recovered := recoverConversation(ctx, desk, open, q, res.Hist, native, m.sessionSeen(), currentID)
+	bootstrap := bootstrapRound(plan, m.session)
+	recovered := recoverConversation(ctx, desk, open, q, res.Hist, native, bootstrap, m.sessionSeen(), currentID)
 	// Bootstrap completeness (#998): a round that starts or rebuilds a
 	// native session must not spawn the CLI with an incomplete archive
 	// bootstrap, and a resumed session must not advance past a catch-up it
@@ -262,6 +263,9 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	}
 	addInputs(q.Messages)
 	addInputs(recovered.Hist)
+	// Catch-up messages ride this round's prompt, so their attachments must
+	// be readable through the round's cv_material tool like any other input.
+	addInputs(recovered.CatchUp)
 	if res.Current != nil {
 		addInputs([]message{*res.Current})
 	}
