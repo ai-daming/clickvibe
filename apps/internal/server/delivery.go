@@ -223,7 +223,20 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	// progress report may still pass. The proposer's confirm and reject
 	// entries always decide an open proposal, so the pause is never permanent.
 	fresh := i
-	if r.Status == "ready" || r.Status == "failed" {
+	finishUnchanged := canFinishUnchanged(j, r, &d)
+	if finishUnchanged {
+		current, err := s.unchangedBasis(ctx, pr, j)
+		if err != nil {
+			if p.IsTransient(err) {
+				return waitResult(err)
+			}
+			return err
+		}
+		if !current {
+			return s.release(ctx, key, i, &d)
+		}
+	}
+	if r.Status == "ready" || r.Status == "failed" || finishUnchanged {
 		var e error
 		if fresh, e = h.Get(ctx, i.ID); e != nil {
 			// A typed transient failure of the chain's own reads waits out
@@ -308,6 +321,13 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 			return s.returnToLead(ctx, pr, i, &d, commentArrived)
 		}
 		return s.release(ctx, key, i, &d)
+	}
+	if finishUnchanged {
+		defer s.release(ctx, key, fresh, &d)
+		if fresh.ID != i.ID || fresh.Title != r.IssueTitle || fresh.Body != r.IssueBody || !admits(pr, fresh) {
+			return nil
+		}
+		return s.closeUnchanged(ctx, pr, fresh, &d, r.Summary)
 	}
 	if r.Status != "ready" {
 		switch r.Status {
@@ -516,6 +536,10 @@ func (s *Server) publishCandidate(ctx context.Context, pr p.Project, fresh, i p.
 			x.Pending = "publish"
 			s.auditWriteUnconfirmed(pr, i, d, "publish", Safe(readErr))
 			return s.armWait(ctx, pr, i, d, "publish", Safe(readErr), proofWritten)
+		}
+		if readErr == nil && actual.ID != "" && actual.Head != "" && actual.Head != x.PR.Head && !actual.Closed && !actual.Merged {
+			s.auditWriteUnconfirmed(pr, i, d, "publish", Safe(e))
+			return s.changedCandidate(ctx, pr, i, d, actual)
 		}
 		if readErr != nil || actual.ID == "" || actual.Head != x.PR.Head || actual.Merged {
 			return s.uncertain(pr, i, d, e)
@@ -1161,21 +1185,7 @@ func (s *Server) landLocked(ctx context.Context, pr p.Project, i p.Issue, d *dec
 	x := d.Delivery
 	h := s.hosts[pr.Name]
 	if x.Policy != policy(pr) {
-		x.Pending = ""
-		x.Authorized = false
-		x.Approval = nil
-		x.PreMerge = false
-		d.Hold = "needs_input"
-		d.Detail = deliveryRulesChanged
-		d.clearResult()
-		// A deterministic refusal is visible as what it is: the spent wait
-		// goes with the interrupted step, never masking this stop as an
-		// automatic wait or passing its window to a later failure.
-		d.Wait = nil
-		// The refused round leaves the queue: its position must not block
-		// the candidates behind it while it waits for its human.
-		laneClear(d)
-		return false, d.save(ctx, pr, i.ID)
+		return false, s.returnToLead(ctx, pr, i, d, deliveryRulesChanged)
 	}
 	if !x.Authorized || x.Review.Decision != "approve" {
 		return false, errors.New("missing approval")
@@ -1732,6 +1742,9 @@ func preMergeHold(d *decision) bool {
 // dead PR can never hold the queue forever or provoke a repeated write.
 func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decision) error {
 	x := d.Delivery
+	if x.Pending == "close" && x.PR.ID == "" && x.PR.Head == "" && !x.PR.Merged {
+		return s.confirmUnchanged(ctx, pr, i, d)
+	}
 	if preMergeHold(d) {
 		// The pre-merge breakpoint holds for its human (#688): no merge was
 		// issued, so there is no receipt to reconcile and the pass never
@@ -1802,8 +1815,7 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 		return s.uncertain(pr, i, d, errors.New("publish receipt unconfirmed: lookup found no PR"))
 	}
 	if actual.ID == "" || actual.Head != x.PR.Head || (x.PR.ID != "" && x.PR.ID != actual.ID) {
-		cause := p.Diagnostic(fmt.Sprintf("pending write unconfirmed: PR id %s head %s", actual.ID, actual.Head))
-		return s.returnToLead(ctx, pr, i, d, "候选 PR 在交付确认期间被外部改动（"+cause+"），退回独立核对。")
+		return s.changedCandidate(ctx, pr, i, d, actual)
 	}
 	if actual.Closed && !actual.Merged && x.Pending != "close" {
 		return s.returnToLead(ctx, pr, i, d, "候选 PR 在交付确认期间被外部关闭，退回独立核对。")

@@ -31,7 +31,7 @@ func TestPolicyRefreshWhileWaiting(t *testing.T) {
 		t.Fatal(e, got, f.merges)
 	}
 	items, e := changed.Items(t.Context(), "demo")
-	if e != nil || items[0].Status != "needs_input" {
+	if e != nil || items[0].Status != "available" || items[0].Progress.NeedsAction || items[0].Detail != deliveryRulesChanged {
 		t.Fatal(e, items)
 	}
 }

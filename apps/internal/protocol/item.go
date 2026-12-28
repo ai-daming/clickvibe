@@ -45,7 +45,16 @@ func (it Item) description() string {
 	case "approval":
 		msg = "开发已完成，等待批准合并。"
 	case "needs_input":
-		msg = "正在等待你的答复。"
+		switch {
+		case it.Result != nil && it.Result.Kind == ResultFailed:
+			msg = "执行失败，请核对原因。"
+		case it.Result != nil && it.Result.Kind == ResultNoChanges:
+			msg = "团队报告无需改动，尚未确认结单。"
+		case it.Result != nil && it.Result.Kind == ResultNeedsInput && it.Result.WaitID == "":
+			msg = "执行已停止，请查看原因。"
+		default:
+			msg = "正在等待你的答复。"
+		}
 	case "paused":
 		msg = "已暂停。"
 		if it.PR.Merged {
@@ -81,6 +90,8 @@ func (it Item) description() string {
 		msg = "已关闭。"
 		if it.PR.Merged {
 			msg = "已完成。"
+		} else if it.Result != nil && it.Result.Kind == ResultNoChanges {
+			msg = "无需改动，工单已关闭。" + Diagnostic(it.Result.Detail)
 		}
 	default:
 		msg = "状态暂时无法确认。"
