@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 )
 
 // memberEnv builds the environment additions for one member's model
@@ -16,7 +18,15 @@ import (
 // (Go modules, npm, pip, Playwright browsers, pnpm, Yarn, Gradle and
 // Maven) share the Runner's managed sibling tool cache when configured and
 // healthy, fall back to task-private paths under TMPDIR on failure, and
-// leave explicitly inherited host cache variables untouched.
+// always resolve explicitly to a managed directory: ambient host cache
+// variables never reach a managed child (procBaseEnv), so none is adopted
+// or carried over — the host cache stays untouched in its own right, and
+// GOCACHE keeps its explicit authorization rule in buildCache (#1015).
+// The managed home and the JVM user.home pin come from procenv.Prepare,
+// the shared preparation every managed process uses (#1015): the JVM
+// derives user.home from the account database, never from HOME, so the
+// pin keeps a Maven, Gradle or plain java child inside the managed
+// identity home.
 func (t *team) memberEnv(m *member) ([]string, error) {
 	tmp := filepath.Join(t.dir, "tmp", m.id)
 	art := filepath.Join(t.dir, "artifacts", m.id)
@@ -24,12 +34,20 @@ func (t *team) memberEnv(m *member) ([]string, error) {
 }
 
 func (t *team) envDirs(id, tmp, art string) ([]string, error) {
-	for _, d := range []string{tmp, art} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			return nil, fmt.Errorf("member %s env: %s", id, redactSecrets(oneLine(fmt.Sprintf("create %s: %v", d, err))))
-		}
+	// Managed identity home: the model CLI, the check and the queue
+	// re-verification never see or write the personal home (#1015). A
+	// preparation failure names the entry point and the cause and never
+	// falls back to the personal HOME.
+	home := filepath.Join(t.dir, "home", id)
+	managed, err := procenv.Prepare(home, tmp)
+	if err != nil {
+		return nil, fmt.Errorf("member %s env: %s", id, redactSecrets(oneLine(err.Error())))
 	}
-	env := []string{"TMPDIR=" + tmp, "CV_ARTIFACT_DIR=" + art}
+	env := managed
+	if err := os.MkdirAll(art, 0o700); err != nil {
+		return nil, fmt.Errorf("member %s env: %s", id, redactSecrets(oneLine(fmt.Sprintf("create %s: %v", art, err))))
+	}
+	env = append(env, "CV_ARTIFACT_DIR="+art)
 	cache, err := t.buildCache()
 	if err != nil {
 		return nil, fmt.Errorf("member %s env: %s", id, redactSecrets(oneLine(err.Error())))
@@ -103,7 +121,7 @@ func writableDirs(env []string) []string {
 			continue
 		}
 		switch {
-		case k == "TMPDIR" || k == "CV_ARTIFACT_DIR" || k == "GOCACHE" || k == "PI_CODING_AGENT_DIR" || k == "CODEX_HOME" || k == "CLAUDE_CONFIG_DIR":
+		case k == "TMPDIR" || k == "CV_ARTIFACT_DIR" || k == "GOCACHE" || k == "HOME" || k == "PI_CODING_AGENT_DIR" || k == "CODEX_HOME" || k == "CLAUDE_CONFIG_DIR":
 			add(v)
 		case isToolCacheEnvKey(k):
 			add(v)

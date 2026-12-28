@@ -78,16 +78,21 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 				"legacy persistence-disable flag(s) "+strings.Join(removed, " ")+" removed from the launch argv; native session capture is mandatory")
 		}
 	}
-	var key, state string
+	var key, state, loginNote string
 	if s.native != nil {
 		key, state = s.native.envKey, s.native.dir
 	} else {
 		if note := prepareCodexOAuth(s.ctx, ep.Args, lockDir); note != "" && s.team.sink != nil {
 			_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "note", "", note)
 		}
-		key, state, err = privateCLI(s.team.dir, ep.Args)
+		key, state, loginNote, err = privateCLI(s.team.dir, ep.Args)
 		if err != nil {
 			return operation{}, "", fmt.Errorf("CLI state: %s", redactSecrets(oneLine(err.Error())))
+		}
+		// Provisioning happens inside privateCLI at the shared state
+		// boundary (#1015); surface its bounded unmapped-login diagnostic.
+		if loginNote != "" && s.team.sink != nil {
+			_ = s.team.logf(s.logContext(), s.me.id, s.me.role, "note", "", loginNote)
 		}
 	}
 	if s.native != nil && s.handoff == nil {

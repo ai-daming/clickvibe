@@ -176,7 +176,7 @@ func (t *team) runExecEvidence(ctx context.Context, argv []string, wt string, en
 	// authorized argv, workspace and filtered environment — one-shot, no
 	// endpoint, no duplex input. A construction failure is reported as the
 	// boundary built it, and the command is never run unwrapped.
-	cmd, waitStarted, err := sandboxCommand(ctx, argv, wt, writableDirs(env), append(scrubEnv(), env...), false)
+	cmd, waitStarted, err := sandboxCommand(ctx, argv, wt, writableDirs(env), append(procBaseEnv(), env...), false)
 	if err != nil {
 		startFailure(err)
 		return "", final(), gaps.snapshot(), err

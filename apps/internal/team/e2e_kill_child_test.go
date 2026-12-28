@@ -108,8 +108,18 @@ func TestE2EJournalChild(t *testing.T) {
 // always stops even if the driver dies before touching the stop file.
 func e2eCodexFixture(t *testing.T, bin string) []string {
 	t.Helper()
+	// The managed model-launch environment is an explicit allowlist (#1015):
+	// the fixture bakes its coordination paths in as literals instead of
+	// relying on ambient host variables reaching the CLI process.
+	fixlog, gate, stop := os.Getenv("E2E_FIXLOG"), os.Getenv("E2E_GATE"), os.Getenv("E2E_STOP")
+	if fixlog == "" || gate == "" || stop == "" {
+		t.Fatal("E2E_FIXLOG, E2E_GATE and E2E_STOP are required")
+	}
 	sh := `#!/bin/sh
-echo "codex-invoked argv:$*" >> "$E2E_FIXLOG"
+fixlog="@FIXLOG@"
+gate="@GATE@"
+stop="@STOP@"
+echo "codex-invoked argv:$*" >> "$fixlog"
 prompt=$(mktemp)
 cat > "$prompt"
 if [ -n "$CODEX_HOME" ]; then
@@ -125,14 +135,15 @@ if [ -n "$CODEX_HOME" ]; then
   printf '%s\n' '{"session_id":"e2e-rollout-1","ts":"2026-12-22T00:00:00Z"}' > "$CODEX_HOME/history.jsonl"
 fi
 printf 'partial stream from the fixture codex\n'
-: > "$E2E_GATE"
+: > "$gate"
 i=0
-while [ ! -f "$E2E_STOP" ] && [ "$i" -lt 12000 ]; do
+while [ ! -f "$stop" ] && [ "$i" -lt 12000 ]; do
   sleep 0.05
   i=$((i+1))
 done
 printf 'FINAL codex turn\n'
 `
+	sh = strings.NewReplacer("@FIXLOG@", fixlog, "@GATE@", gate, "@STOP@", stop).Replace(sh)
 	script := filepath.Join(bin, "codex")
 	if err := os.WriteFile(script, []byte(sh), 0o755); err != nil {
 		t.Fatal(err)

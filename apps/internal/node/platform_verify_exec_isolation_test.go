@@ -111,14 +111,15 @@ func TestPlatformVerifyAPIKeyExcluded(t *testing.T) {
 	t.Setenv("VERIFY_SAFE_BUILD_FLAG", "kept")
 	// The product builds the child environment itself; that is what the
 	// subprocess receives.
-	joined := verifyCommandEnv()
+	_, joined, _ := verifyTestEnv(t, t.TempDir())
 	// Extra: the key also stays out of the real child process environment on
 	// a host where the boundary is enforced.
 	t.Run("child env", func(t *testing.T) {
 		requireRealVerifySandbox(t)
 		work := t.TempDir()
+		scratch, env, toolPath := verifyTestEnv(t, work)
 		out := filepath.Join(work, "env.txt")
-		res := runVerifyCommand(t.Context(), work, p.PlatformVerifyCommand{
+		res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 			Name: "dump-env",
 			Argv: []string{"sh", "-c", "env > " + out + " || true"},
 		}, 30*time.Second)
@@ -132,8 +133,8 @@ func TestPlatformVerifyAPIKeyExcluded(t *testing.T) {
 		if strings.Contains(string(b), marker) || strings.Contains(string(b), "OPENAI_API_KEY") {
 			t.Fatalf("child process environment leaked the API key")
 		}
-		if !strings.Contains(string(b), "VERIFY_SAFE_BUILD_FLAG=kept") {
-			t.Fatalf("child environment dropped ordinary build variable")
+		if strings.Contains(string(b), "VERIFY_SAFE_BUILD_FLAG=kept") {
+			t.Fatalf("an unlisted host variable entered the child environment")
 		}
 	})
 	for _, leak := range []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY"} {
@@ -143,8 +144,8 @@ func TestPlatformVerifyAPIKeyExcluded(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(strings.Join(joined, "\n"), "VERIFY_SAFE_BUILD_FLAG=kept") {
-		t.Fatalf("acceptance environment dropped ordinary build variable")
+	if strings.Contains(strings.Join(joined, "\n"), "VERIFY_SAFE_BUILD_FLAG=kept") {
+		t.Fatalf("an unlisted host variable entered the acceptance environment")
 	}
 	if strings.Contains(strings.Join(joined, "\n"), marker) {
 		t.Fatalf("API key marker reached the acceptance environment")
@@ -219,8 +220,9 @@ func TestPlatformVerifyCommandOutsideWriteFails(t *testing.T) {
 	}
 	requireRealVerifySandbox(t)
 	work := t.TempDir()
+	scratch, env, toolPath := verifyTestEnv(t, work)
 	outside := filepath.Join(t.TempDir(), "escape")
-	res := runVerifyCommand(t.Context(), work, p.PlatformVerifyCommand{
+	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name: "escape",
 		Argv: []string{"sh", "-c", "echo x > " + outside},
 	}, 30*time.Second)

@@ -3,6 +3,7 @@ package intake
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -25,7 +26,41 @@ func TestMain(m *testing.M) {
 	os.Unsetenv("PI_CODING_AGENT_DIR")
 	os.Unsetenv("CODEX_HOME")
 	os.Unsetenv("CLAUDE_CONFIG_DIR")
+	// Test-only fixture channel (#1015): the managed model environment is
+	// built from a closed host allowlist in production; under test the
+	// fake-CLI fixture channels below are explicitly admitted so the
+	// fixtures keep working, while credentials, host identity and injection
+	// names stay refused exactly as in production.
+	modelEnvFixture = fixtureEnvAdmit
 	code := m.Run()
 	os.RemoveAll(root)
 	os.Exit(code)
+}
+
+// fixtureEnvKeys names the fixture channels the fake CLIs read from the
+// model environment; every FAKE_-prefixed name is admitted by prefix.
+var fixtureEnvKeys = map[string]bool{
+	"PROMPT_DUMP":  true,
+	"FAKE_LOG":     true,
+	"CALL_LOG":     true,
+	"ARGV_OUT":     true,
+	"JUDGE_DUMP":   true,
+	"TOOLS_DUMP":   true,
+	"REFUSE_FLAG":  true,
+	"PI_ENV_OUT":   true,
+	"PI_AUTH_DUMP": true,
+}
+
+// fixtureEnvAdmit decides one host variable name for the test fixture
+// channel. Credentials, host identity and program-injection names are
+// always refused even when a test registers them.
+func fixtureEnvAdmit(key string) bool {
+	if !fixtureEnvKeys[key] && !strings.HasPrefix(key, "FAKE_") {
+		return false
+	}
+	switch key {
+	case "FAKE_TOKEN", "FAKE_SECRET", "FAKE_API_KEY":
+		return false
+	}
+	return true
 }

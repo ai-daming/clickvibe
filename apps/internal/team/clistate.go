@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 )
 
 // State for tool locks, sessions and databases lives outside TMPDIR (required
@@ -12,13 +14,22 @@ import (
 // existing manifest entry is installed into that directory by
 // installCLIState, which is where the platforms differ: links on Unix, an
 // independent copy on Windows.
-func privateCLI(parent string, argv []string) (string, string, error) {
-	return provisionCLI(nativeCLIFor(argv), func() (string, error) {
+func privateCLI(parent string, argv []string) (string, string, string, error) {
+	return provisionCLI(nativeCLIFor(argv), argv, func() (string, error) {
 		return os.MkdirTemp(parent, "cli-")
 	})
 }
 
-func provisionCLI(name string, create func() (string, error)) (string, string, error) {
+// provisionCLI prepares one private state generation: the host manifest
+// entries are installed, and — at this one authoritative lifecycle boundary
+// shared by every fresh state directory (#1015) — a documented environment
+// login is mapped into the fresh state through the CLI's own native
+// file/helper login, so an env-backed login works the same whether the
+// state is an ephemeral launch directory or a member's native session
+// generation. An existing provisioned file login always governs. The
+// returned note is a bounded, secret-safe diagnostic for a pending env
+// login that could not be mapped; it never carries a credential value.
+func provisionCLI(name string, argv []string, create func() (string, error)) (string, string, string, error) {
 	var key, defaultDir string
 	var files []string
 	switch name {
@@ -32,15 +43,15 @@ func provisionCLI(name string, create func() (string, error)) (string, string, e
 		key, defaultDir = "PI_CODING_AGENT_DIR", ".pi/agent"
 		files = []string{"auth.json", "models.json", "settings.json", "skills", "extensions", "prompts", "AGENTS.md", "themes"}
 	default:
-		return "", "", nil
+		return "", "", "", nil
 	}
 	src, err := cliStateSource(key, defaultDir)
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	state, err := create()
 	if err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	for _, file := range files {
 		path := filepath.Join(src, file)
@@ -53,10 +64,15 @@ func provisionCLI(name string, create func() (string, error)) (string, string, e
 		}
 		if err != nil {
 			os.RemoveAll(state)
-			return "", "", err
+			return "", "", "", err
 		}
 	}
-	return key, state, nil
+	note, err := procenv.ProvisionEnvLogin(name, state, argv)
+	if err != nil {
+		os.RemoveAll(state)
+		return "", "", "", err
+	}
+	return key, state, note, nil
 }
 
 func cliStateSource(key, defaultDir string) (string, error) {

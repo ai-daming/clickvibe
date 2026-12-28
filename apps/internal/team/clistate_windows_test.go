@@ -48,7 +48,7 @@ func TestPrivateCLIWindowsIndependentCopies(t *testing.T) {
 	}
 
 	t.Setenv("CODEX_HOME", host)
-	key, state, err := privateCLI(t.TempDir(), []string{`C:\npm\codex.cmd`, "exec"})
+	key, state, _, err := privateCLI(t.TempDir(), []string{`C:\npm\codex.cmd`, "exec"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func TestPrivateCLIWindowsReparseEntryFailsPreparation(t *testing.T) {
 
 	t.Setenv("CODEX_HOME", host)
 	parent := t.TempDir()
-	_, _, err := privateCLI(parent, []string{`C:\npm\codex.cmd`, "exec"})
+	_, _, _, err := privateCLI(parent, []string{`C:\npm\codex.cmd`, "exec"})
 	if err == nil {
 		t.Fatal("junction manifest entry must fail preparation, not be omitted")
 	}
@@ -155,7 +155,7 @@ func TestPrivateCLIWindowsReparseInsideDirFailsPreparation(t *testing.T) {
 
 	t.Setenv("CODEX_HOME", host)
 	parent := t.TempDir()
-	_, _, err := privateCLI(parent, []string{`CODEX.EXE`, "exec"})
+	_, _, _, err := privateCLI(parent, []string{`CODEX.EXE`, "exec"})
 	if err == nil {
 		t.Fatal("reparse point inside skills must fail preparation, not be omitted")
 	}
@@ -191,7 +191,7 @@ func TestPrivateCLIWindowsConcurrentStates(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, states[i], errs[i] = privateCLI(parent, []string{`CODEX.EXE`, "exec"})
+			_, states[i], _, errs[i] = privateCLI(parent, []string{`CODEX.EXE`, "exec"})
 		}(i)
 	}
 	wg.Wait()
@@ -227,11 +227,11 @@ func TestPrivateCLIPiWindowsAuthIndependent(t *testing.T) {
 	}
 	t.Setenv("PI_CODING_AGENT_DIR", host)
 	parent := t.TempDir()
-	_, s1, err := privateCLI(parent, []string{`pi.cmd`, "-p"})
+	_, s1, _, err := privateCLI(parent, []string{`pi.cmd`, "-p"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, s2, err := privateCLI(parent, []string{`PI.EXE`, "-p"})
+	_, s2, _, err := privateCLI(parent, []string{`PI.EXE`, "-p"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +257,7 @@ func TestPrivateCLIWindowsClaudeState(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("CLAUDE_CONFIG_DIR", host)
-	key, state, err := privateCLI(t.TempDir(), []string{`claude.EXE`, "-p"})
+	key, state, _, err := privateCLI(t.TempDir(), []string{`claude.EXE`, "-p"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +296,7 @@ func TestSyncBackCodexOAuthWindowsCopy(t *testing.T) {
 	// creation digest is the rotation baseline the session captures after
 	// the state exists and before the model runs.
 	stateDir := t.TempDir()
-	if _, state, err := privateCLI(stateDir, []string{`codex.cmd`, "exec"}); err != nil || state == "" {
+	if _, state, _, err := privateCLI(stateDir, []string{`codex.cmd`, "exec"}); err != nil || state == "" {
 		t.Fatalf("privateCLI: %q %v", state, err)
 	} else {
 		stateDir = state
@@ -388,7 +388,7 @@ func TestSyncBackCodexOAuthWindowsBaselineKeepsHost(t *testing.T) {
 	})
 
 	parent := t.TempDir()
-	_, state, err := privateCLI(parent, []string{`C:\npm\codex.cmd`, "exec"})
+	_, state, _, err := privateCLI(parent, []string{`C:\npm\codex.cmd`, "exec"})
 	if err != nil || state == "" {
 		t.Fatalf("privateCLI: %q %v", state, err)
 	}
