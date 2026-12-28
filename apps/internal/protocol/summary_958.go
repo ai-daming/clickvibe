@@ -1,0 +1,92 @@
+package protocol
+
+import "time"
+
+// Shared delivery-summary contract declarations for issue #958 (wave 1:
+// declarations and pure derivations only). No channel sends, no model
+// calls, no wiring: the Feishu/Web delivery and the Intake narration
+// belong to later waves. The types below give every consumer one durable
+// per-start fact group and its versioned summary, built strictly on the
+// existing vocabularies — StartGroup identities and Desk item states
+// (#957), the confirmed progress tick (ProgressSummary stage/terminal)
+// and the actual issue IDs — instead of new parallel status names.
+
+// DeliverySummary is one start group's versioned, user-facing delivery
+// fact snapshot (#958). It is a pure projection of Connector-owned
+// durable facts (StartGroup receipt plus ProgFacts ticks): no model
+// output, no raw diagnostics beyond the bounded Gap lines, no private
+// conversation material. Server never calls a model over it; when
+// natural-language explanation is needed, Intake reads this DTO through
+// the Server evidence boundary and narrates it itself.
+type DeliverySummary struct {
+	// GroupID is the durable StartGroup identity this summary belongs to.
+	// One start = one summary, never a conversation-wide aggregate: two
+	// interleaved starts settle and summarize independently.
+	GroupID string `json:"group_id"`
+	// Round and Revision repeat the group's authorization identity so a
+	// later follow-up can trace a summary back to the exact authorization.
+	Round    string             `json:"round"`
+	Revision DeskRevision       `json:"revision"`
+	Items    []DeliveryItemFact `json:"items"`
+	// Settled reports that every non-withdrawn item of the group has
+	// reached a confirmed terminal delivery fact — the trigger condition
+	// for the one per-start summary. It is derived, never assumed: a
+	// group whose RoundDone only marks the submission end (items still
+	// running) stays unsettled, and a partially handled scope never
+	// reports the whole start finished.
+	Settled bool `json:"settled"`
+	// At is the group's durable UpdatedAt — the facts version anchor.
+	At time.Time `json:"at"`
+	// Gaps are bounded, redacted one-line diagnostics for facts the
+	// summary could not confirm (lost notice, unavailable service,
+	// missing evidence). Confirmed results are always kept in Items;
+	// a gap never silently upgrades or downgrades them.
+	Gaps []string `json:"gaps,omitempty"`
+}
+
+// DeliveryItemFact is one item's delivery fact inside a summary. State is
+// the shared Desk vocabulary (#957); Stage and Terminal repeat the last
+// confirmed progress tick of the actual issue (empty/false before the
+// first tick). Withdrawn items are kept explicitly so a withdrawn item is
+// never counted as delivered; the issue ID anchors every checkable
+// reference (issue record, per-issue progress card, later follow-up).
+type DeliveryItemFact struct {
+	LocalID   string        `json:"local_id"`
+	Title     string        `json:"title,omitempty"`
+	IssueID   string        `json:"issue_id,omitempty"`
+	Reused    bool          `json:"reused,omitempty"`
+	State     DeskItemState `json:"state"`
+	Withdrawn bool          `json:"withdrawn,omitempty"`
+	Stage     string        `json:"stage,omitempty"`
+	Terminal  bool          `json:"terminal,omitempty"`
+}
+
+// Version is the summary's facts version: the stable group identity plus
+// the group's last confirmed change. Two summaries of the same group with
+// the same version are the same facts — channel consumers use it to gate
+// re-delivery exactly like the per-group card version digest (#957), so a
+// recovery after a lost notice never floods the original conversation.
+func (s DeliverySummary) Version() string {
+	return s.GroupID + "/" + s.At.UTC().Format("060102150405")
+}
+
+// Equal is the deterministic content equivalence for summaries; an absent
+// and an empty Items/Gaps slice are the same content.
+func (s DeliverySummary) Equal(o DeliverySummary) bool {
+	if s.GroupID != o.GroupID || s.Round != o.Round || s.Revision != o.Revision ||
+		s.Settled != o.Settled || !s.At.Equal(o.At) ||
+		len(s.Items) != len(o.Items) || len(s.Gaps) != len(o.Gaps) {
+		return false
+	}
+	for i := range s.Items {
+		if s.Items[i] != o.Items[i] {
+			return false
+		}
+	}
+	for i := range s.Gaps {
+		if s.Gaps[i] != o.Gaps[i] {
+			return false
+		}
+	}
+	return true
+}
