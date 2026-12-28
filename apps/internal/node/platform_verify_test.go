@@ -33,16 +33,33 @@ func TestVerifyCommandEnvScrubsCredentials(t *testing.T) {
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "leaky")
 	t.Setenv("DB_PASSWORD", "leaky")
 	t.Setenv("SAFE_VARIABLE", "kept")
-	env := verifyCommandEnv()
+	_, env, _ := verifyTestEnv(t, t.TempDir())
 	joined := strings.Join(env, "\n")
 	for _, leak := range []string{"CV_SERVER_TOKEN", "CLICKVIBE_ADMIN_PASSWORD", "MY_SERVICE_TOKEN", "AWS_SECRET_ACCESS_KEY", "DB_PASSWORD"} {
 		if strings.Contains(joined, leak) {
-			t.Fatalf("verifyCommandEnv leaked %s: %v", leak, env)
+			t.Fatalf("verify attempt environment leaked %s: %v", leak, env)
 		}
 	}
 	if !strings.Contains(joined, "SAFE_VARIABLE=kept") {
-		t.Fatalf("verifyCommandEnv dropped a safe variable: %v", env)
+		t.Fatalf("verify attempt environment dropped a safe variable: %v", env)
 	}
+}
+
+// verifyTestEnv builds the attempt-scoped managed scratch and environment a
+// direct runVerifyCommand call runs under, exactly the way
+// executePlatformVerify composes it for a real attempt.
+func verifyTestEnv(t testing.TB, work string) (string, []string, []string) {
+	t.Helper()
+	scratch, err := os.MkdirTemp("", "cv-verify-test-")
+	if err != nil {
+		t.Fatalf("attempt scratch: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(scratch) })
+	env, toolPath, err := verifyAttemptEnv(work, scratch)
+	if err != nil {
+		t.Fatalf("verify attempt environment: %v", err)
+	}
+	return scratch, env, toolPath
 }
 
 // verifyFixture builds a two-commit bare repository under tmp and serves it

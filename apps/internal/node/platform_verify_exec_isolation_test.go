@@ -111,14 +111,15 @@ func TestPlatformVerifyAPIKeyExcluded(t *testing.T) {
 	t.Setenv("VERIFY_SAFE_BUILD_FLAG", "kept")
 	// The product builds the child environment itself; that is what the
 	// subprocess receives.
-	joined := verifyCommandEnv()
+	_, joined, _ := verifyTestEnv(t, t.TempDir())
 	// Extra: the key also stays out of the real child process environment on
 	// a host where the boundary is enforced.
 	t.Run("child env", func(t *testing.T) {
 		requireRealVerifySandbox(t)
 		work := t.TempDir()
+		scratch, env, toolPath := verifyTestEnv(t, work)
 		out := filepath.Join(work, "env.txt")
-		res := runVerifyCommand(t.Context(), work, p.PlatformVerifyCommand{
+		res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 			Name: "dump-env",
 			Argv: []string{"sh", "-c", "env > " + out + " || true"},
 		}, 30*time.Second)
@@ -219,8 +220,9 @@ func TestPlatformVerifyCommandOutsideWriteFails(t *testing.T) {
 	}
 	requireRealVerifySandbox(t)
 	work := t.TempDir()
+	scratch, env, toolPath := verifyTestEnv(t, work)
 	outside := filepath.Join(t.TempDir(), "escape")
-	res := runVerifyCommand(t.Context(), work, p.PlatformVerifyCommand{
+	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name: "escape",
 		Argv: []string{"sh", "-c", "echo x > " + outside},
 	}, 30*time.Second)

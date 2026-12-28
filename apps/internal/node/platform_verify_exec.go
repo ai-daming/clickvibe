@@ -15,9 +15,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
@@ -47,6 +49,21 @@ func (c *Client) executePlatformVerify(ctx context.Context, dir string, claim *p
 		return untestedVerifyReceipt(req, claim,
 			"candidate fetch failed: "+p.DiagnosticTail(err.Error()), nil)
 	}
+	// One attempt-scoped managed scratch root outside the checkout carries
+	// the managed HOME and TMPDIR of every command of this attempt; it is
+	// granted writable to the sandbox explicitly and removed when the
+	// attempt ends, so the ambient managed TMPDIR and prior attempts are
+	// never written and never read.
+	scratch, err := os.MkdirTemp("", "cv-verify-")
+	if err != nil {
+		return untestedVerifyReceipt(req, claim,
+			"attempt scratch: "+p.DiagnosticTail(err.Error()), nil)
+	}
+	defer os.RemoveAll(scratch)
+	env, toolPath, err := verifyAttemptEnv(work, scratch)
+	if err != nil {
+		return untestedVerifyReceipt(req, claim, p.DiagnosticTail(err.Error()), nil)
+	}
 	results := make([]p.PlatformVerifyCommandResult, 0, len(req.Commands))
 	var gaps []string
 	ranAny := false
@@ -65,7 +82,7 @@ func (c *Client) executePlatformVerify(ctx context.Context, dir string, claim *p
 			gaps = append(gaps, "not started on this platform: "+cmd.Name)
 			continue
 		}
-		res := runVerifyCommand(ctx, work, cmd, min(left, verifyCommandTimeout))
+		res := runVerifyCommand(ctx, work, scratch, env, toolPath, cmd, min(left, verifyCommandTimeout))
 		if res.Outcome != p.PlatformVerifyUntested {
 			if !ranAny {
 				startedAt = res.StartedAt
@@ -99,30 +116,31 @@ func (c *Client) executePlatformVerify(ctx context.Context, dir string, claim *p
 	return receipt
 }
 
-// verifyCommandEnv is the acceptance command's whole environment: the
-// host environment minus every credential-shaped name, using the project
-// check's own credential boundary (team.CredentialEnv) so an acceptance
-// command never inherits provider API keys, tokens, secrets, passwords or
-// ClickVibe/Feishu/GitHub/SSH entry points.
-func verifyCommandEnv() []string {
-	var env []string
-	for _, kv := range os.Environ() {
-		name, _, ok := strings.Cut(kv, "=")
-		if !ok || name == "" {
-			continue
-		}
-		upper := strings.ToUpper(name)
-		if team.CredentialEnv(upper) ||
-			strings.HasPrefix(upper, "CLICKVIBE") || strings.HasPrefix(upper, "CV_") ||
-			strings.Contains(upper, "TOKEN") || strings.Contains(upper, "SECRET") ||
-			strings.Contains(upper, "PASSWORD") || strings.Contains(upper, "APIKEY") ||
-			strings.Contains(upper, "API_KEY") ||
-			upper == "TMPDIR" || upper == "TEMP" || upper == "TMP" {
-			continue
-		}
-		env = append(env, kv)
+// verifyAttemptEnv composes the acceptance environment through the shared
+// procenv foundation (#1015): an allowlisted base environment built from the
+// host (credentials and shell/config injection vectors dropped), a controlled
+// PATH of absolute authorized tool directories with real executable lookup,
+// and the managed HOME/TMPDIR/XDG entries pointing into the attempt's own
+// scratch root. The host environment itself is never handed to the command.
+func verifyAttemptEnv(work, scratch string) (env, toolPath []string, err error) {
+	entries, err := procenv.Prepare(filepath.Join(scratch, "home"), filepath.Join(scratch, "tmp"))
+	if err != nil {
+		return nil, nil, fmt.Errorf("managed verification environment: %w", err)
 	}
-	return append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "LC_ALL=C")
+	toolPath = procenv.ControlledPath(work, nil, filepath.SplitList(os.Getenv("PATH")))
+	env = procenv.BaseEnv(os.Environ(), toolPath)
+	for _, key := range []string{"HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP",
+		"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"} {
+		env = verifyEnvWithout(env, key)
+	}
+	env = append(env, entries...)
+	return append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "LC_ALL=C"), toolPath, nil
+}
+
+// verifyEnvWithout removes one variable from a composed environment.
+func verifyEnvWithout(env []string, key string) []string {
+	prefix := key + "="
+	return slices.DeleteFunc(env, func(kv string) bool { return strings.HasPrefix(kv, prefix) })
 }
 
 // verifySandboxArgv wraps one acceptance command in the same filesystem
@@ -143,17 +161,24 @@ var verifyCommandLauncher = func(ctx context.Context, argv ...string) *exec.Cmd 
 // under one bound. A command that starts records its real window and exit
 // code; a kill by the bound is failed with the bounded output as cause — an
 // executed command is never downgraded to untested.
-func runVerifyCommand(ctx context.Context, work string, cmd p.PlatformVerifyCommand, bound time.Duration) p.PlatformVerifyCommandResult {
+func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath []string, cmd p.PlatformVerifyCommand, bound time.Duration) p.PlatformVerifyCommandResult {
 	if len(cmd.Argv) == 0 || cmd.Argv[0] == "" {
 		return failedBeforeStartVerifyCommand(cmd, "empty acceptance command argv")
 	}
-	// The only writable location beyond the workspace itself is a private
-	// temporary directory inside it; the ambient TMPDIR is never granted.
-	tmp := filepath.Join(work, ".verifytmp")
-	if err := os.MkdirAll(tmp, 0o755); err != nil {
-		return failedBeforeStartVerifyCommand(cmd, "private temp dir unavailable: "+p.DiagnosticTail(err.Error()))
+	// Real lookup against the controlled PATH: an absolute tool stays as
+	// configured, a bare name is resolved in the authorized directories
+	// only — never the working directory — and the refusal names the
+	// lookup it came from before anything starts.
+	exe0, err := procenv.ExecutableLookup(cmd.Argv[0], toolPath)
+	if err != nil {
+		return failedBeforeStartVerifyCommand(cmd, "tool lookup: "+p.DiagnosticTail(err.Error()))
 	}
-	boxed, err := verifySandboxArgv(cmd.Argv, work, nil)
+	argv := append([]string{exe0}, cmd.Argv[1:]...)
+	// The only writable locations beyond the workspace itself are the
+	// attempt's own managed scratch root (carrying its HOME and TMPDIR);
+	// the ambient TMPDIR — which on a managed worker hosts every sibling
+	// attempt's workspace — stays out of reach.
+	boxed, err := verifySandboxArgv(argv, work, []string{scratch})
 	if err != nil {
 		return failedBeforeStartVerifyCommand(cmd, "filesystem isolation unavailable: "+p.DiagnosticTail(err.Error()))
 	}
@@ -161,7 +186,7 @@ func runVerifyCommand(ctx context.Context, work string, cmd p.PlatformVerifyComm
 	defer cancel()
 	exe := verifyCommandLauncher(cctx, boxed...)
 	exe.Dir = work
-	exe.Env = append(verifyCommandEnv(), "TMPDIR="+tmp)
+	exe.Env = env
 	var out boundedBuffer
 	exe.Stdout, exe.Stderr = &out, &out
 	started := time.Now()

@@ -122,7 +122,8 @@ func TestPlatformVerifyCommandBoundKillsProcessTree(t *testing.T) {
 	t.Helper()
 	useTeamSandboxStandin(t)
 	work := t.TempDir()
-	res := runVerifyCommand(t.Context(), work, p.PlatformVerifyCommand{
+	scratch, env, toolPath := verifyTestEnv(t, work)
+	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name: "stall",
 		// The marker in the argv makes the child identifiable from outside
 		// any pid namespace the sandbox creates: a namespaced pid written to
