@@ -878,13 +878,13 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 			return Turn{}, unavailable
 		}
 		turn.Question, turn.Reply = result.Question, result.Question
-		// The question is this round's raw model output: the feishu reply
-		// delivers it verbatim, so a fully confirmed delivery genuinely
-		// discloses the session content and may drop the pending flag
-		// (#999). Every other branch above replaces the model output with a
-		// result hint (created/reused issue receipt, draft view, note-relay
-		// receipt) and never sets this marker.
-		turn.ModelReply = result.Question != ""
+		// Only Intake's explicit provenance marker proves this text is the
+		// round's complete raw model output (#999). A nonempty Question
+		// alone is not proof: replacement/guard/scope/relay notices and an
+		// older Intake that omits the marker leave the shared-topic flag
+		// pending so the next round conservatively rebuilds from the
+		// confirmed-public ledger. Result-hint branches above never set it.
+		turn.ModelReply = result.ModelReply && result.Question != ""
 	}
 	if len(result.Files) != len(result.Content) || len(result.Files) > maxAttachments {
 		return Turn{}, unavailable

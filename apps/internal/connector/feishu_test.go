@@ -54,6 +54,11 @@ type fakeFeishu struct {
 	failReply   bool
 	dropReply   bool // response lost after the reply landed on the platform
 	replyLanded int
+	// emptyReplyID answers a landed reply with code 0 but no echoed message
+	// id (an incomplete receipt), and onReply runs at reply receipt time so
+	// a test can inject a post-send store failure before the ledger write.
+	emptyReplyID bool
+	onReply      func()
 	// uniqueReplyIDs makes the reply endpoint echo a distinct message id
 	// per reply (om_reply-1, om_reply-2, …), like the real platform. The
 	// default constant "om_reply" stays for existing tests; with unique ids
@@ -61,13 +66,13 @@ type fakeFeishu struct {
 	// latest one over the previous (#999 shared-transcript scenarios).
 	uniqueReplyIDs bool
 	uniqueReplySeq int
-	failToken   bool
-	failRoot    bool // definite failure: HTTP 500 on a top-level send
-	dropRoot    bool // unknown outcome: connection closed without a response
-	failReact   bool // HTTP 500 on a reaction POST
-	rootID      string
-	rootIDSet   bool
-	secret      string
+	failToken      bool
+	failRoot       bool // definite failure: HTTP 500 on a top-level send
+	dropRoot       bool // unknown outcome: connection closed without a response
+	failReact      bool // HTTP 500 on a reaction POST
+	rootID         string
+	rootIDSet      bool
+	secret         string
 	// history records every top-level message the server received, even
 	// when the receipt never reached the client (drop or HTTP 500), so
 	// reconciliation can find a message whose outcome was unknown.
@@ -402,10 +407,16 @@ func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
 			// a test can fail only the card while the text reply succeeds.
 			fail, drop = f.failCard, f.dropCard
 		}
+		emptyID := f.emptyReplyID && req.Kind != "interactive"
+		hook := f.onReply
+		f.onReply = nil
 		if !fail {
 			f.replyLanded++
 		}
 		f.mu.Unlock()
+		if !fail && hook != nil {
+			hook()
+		}
 		if !fail {
 			f.replies <- fsReplyReq{kind: req.Kind, rootID: parts[4], auth: auth, text: obj.Text}
 			if req.Kind == "interactive" {
@@ -432,6 +443,10 @@ func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
 			f.uniqueReplySeq++
 			id = fmt.Sprintf("om_reply-%d", f.uniqueReplySeq)
 			f.mu.Unlock()
+		}
+		if emptyID {
+			fmt.Fprint(w, `{"code":0,"data":{}}`)
+			return
 		}
 		fmt.Fprintf(w, `{"code":0,"data":{"message_id":%q}}`, id)
 	})
@@ -482,6 +497,23 @@ func (f *fakeFeishu) server(t *testing.T) *httptest.Server {
 func (f *fakeFeishu) setFailReply(v bool) {
 	f.mu.Lock()
 	f.failReply = v
+	f.mu.Unlock()
+}
+
+// setEmptyReplyID makes landed text replies answer code 0 without an echoed
+// message id, simulating an incomplete provider receipt.
+func (f *fakeFeishu) setEmptyReplyID(v bool) {
+	f.mu.Lock()
+	f.emptyReplyID = v
+	f.mu.Unlock()
+}
+
+// setOnReply runs fn once at the next accepted reply before the response
+// reaches the connector, so tests can change persistent-store health in the
+// post-send window.
+func (f *fakeFeishu) setOnReply(fn func()) {
+	f.mu.Lock()
+	f.onReply = fn
 	f.mu.Unlock()
 }
 

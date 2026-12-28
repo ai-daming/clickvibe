@@ -197,7 +197,7 @@ func (h *feishuHub) quoteByID(job fsJob) string {
 		if ref.Text == "" {
 			return "[引用助手的回复]"
 		}
-		return "[引用助手的回复：" + clipRunes(oneLine(ref.Text), fsQuoteRunes) + "]"
+		return "[引用助手的回复：" + clipRunes(oneLine(fsAssistantPublicText(ref.Text)), fsQuoteRunes) + "]"
 	case fsRefCard:
 		fact := ""
 		if ref.Fact != "" {
@@ -280,24 +280,34 @@ func (h *feishuHub) recordUserRef(job fsJob) {
 }
 
 // recordReplyRef persists the reference of one reply the bot actually sent
-// (provider confirmed the message id). issue carries the structured issue
-// id when this exact reply is the topic's system receipt for that issue
-// (a create or bind receipt the connector itself sent); it is empty for
-// ordinary replies. Same best-effort convention as recordUserRef.
-func (h *feishuHub) recordReplyRef(job fsJob, msgID, text, issue string) {
+// (provider confirmed the message id). text must be the exact payload the
+// transport sent; it is defensively bounded to the reply transport budget so
+// a caller can never store an unsent tail in the durable ledger. issue
+// carries the structured issue id when this exact reply is the topic's
+// system receipt for that issue (a create or bind receipt the connector
+// itself sent); it is empty for ordinary replies. Returns a persistence
+// failure so the shared-topic disclosure gate can conservatively keep its
+// rebuild flag; a lost ledger entry is not proof the public text is durable.
+func (h *feishuHub) recordReplyRef(job fsJob, msgID, text, issue string) error {
 	if msgID == "" {
-		return
+		return failf("feishu", "回复回执缺少消息号，未记录引用")
 	}
 	ref := fsAssistantRef(job, msgID)
-	ref.Text = clipRunes(text, fsMaxContentRunes)
+	ref.Text = clipRunes(text, fsMaxReply)
 	ref.Issue = issue
 	// A structured receipt reply is itself the topic's confirmed view of the
 	// issue identity (#999); ordinary replies stay quotable but never
 	// disclosed-binding facts.
 	ref.Disclosed = issue != ""
-	if err := h.recordFSRef(ref); err != nil {
-		h.logf("intake: feishu 引用记录保存失败（回复已送达，后续引用该回复可能不可见）：%s", errMessage(err, h.secrets))
-	}
+	return h.recordFSRef(ref)
+}
+
+// fsAssistantPublicText reduces a stored assistant reply to the maximum text
+// the reply transport could actually deliver. Older state files may hold a
+// longer pre-truncation source string; only the confirmed payload prefix was
+// ever public, so only that prefix may re-enter a quote or shared transcript.
+func fsAssistantPublicText(text string) string {
+	return clipRunes(text, fsMaxReply)
 }
 
 // resolveFSRef resolves one exact referenced message id inside the job's

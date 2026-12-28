@@ -190,7 +190,7 @@ func TestSharedTopicHintReplyKeepsFlagRawReplyClears999(t *testing.T) {
 				Title: "扩展上传格式", Body: "上传链路支持 HEIC，入库转码并保留原图。",
 			}}
 		}
-		return dialog.Response{Question: "按草稿范围继续，确认转码保留原图吗？"}
+		return dialog.Response{Question: "按草稿范围继续，确认转码保留原图吗？", ModelReply: true}
 	})
 	// Seed the pending fact the way a restart would have left it.
 	key := gateKey("om_root")
@@ -268,7 +268,7 @@ func TestSharedTopicRestartReopenHidesUndisclosedText999(t *testing.T) {
 	// Engine one is abandoned entirely; a fresh engine reopens the same
 	// durable state and member B speaks.
 	h2 := newGateHarness(t, dir, func() dialog.Response {
-		return dialog.Response{Question: "收到，按公开历史继续。"}
+		return dialog.Response{Question: "收到，按公开历史继续。", ModelReply: true}
 	})
 	h2.post(t, "evt-r1", "om_b", "om_a", "ou_b", "按刚才的公开讨论继续")
 	_ = h2.fake.waitReply(t)

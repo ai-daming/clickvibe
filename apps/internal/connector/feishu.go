@@ -572,6 +572,16 @@ func (h *feishuHub) process(job fsJob) {
 			segs++
 		}
 	}
+	// Only a round whose complete raw model output is exactly the payload
+	// the provider confirmed sent may drop the shared-topic rebuild flag.
+	// fullModelSent requires no transport truncation: the reply transport
+	// clips at fsMaxReply, so a longer raw model reply leaves its tail
+	// undisclosed in the native session and must keep the flag. ledgerOK
+	// requires the confirmed public text to be durably recorded: if the
+	// ledger save fails, the next round cannot safely rebuild from it and
+	// must conservatively invalidate the generation instead of resuming.
+	fullModelSent := false
+	ledgerOK := true
 	for i, part := range reply {
 		if part == "" {
 			continue
@@ -580,11 +590,12 @@ func (h *feishuHub) process(job fsJob) {
 		if i > 0 {
 			key += "-" + strconv.Itoa(i)
 		}
+		sent := fsReplyText(part)
 		f := auditFact{Project: routeProject, Issue: routeIssue, Entry: auditEntryReply,
 			RequestID: key, Candidate: routeCandidate, Outcome: auditSent,
 			Effect: "segment " + strconv.Itoa(i+1) + "/" + strconv.Itoa(len(reply))}
 		att := h.beginAttempt(auditAttemptMeta{Kind: "reply", Target: job.Root, RequestID: key}, f)
-		id, sendErr := h.cli.replyReceipt(ctx, job.Root, key, part)
+		id, sendErr := h.cli.replyReceipt(ctx, job.Root, key, sent)
 		f.MessageID = id
 		if sendErr != nil {
 			f.Outcome = auditFailed
@@ -604,6 +615,10 @@ func (h *feishuHub) process(job fsJob) {
 		}
 		h.finishAttempt(att, f)
 		confirmed++
+		if err == nil && turn.ModelReply && len(reply) == 1 && i == 0 &&
+			part == turn.Question && sent == part && len(turn.Attachments) == 0 {
+			fullModelSent = true
+		}
 		// A provider-confirmed reply is quotable context for later turns.
 		// When this round created or bound an issue (turn.Item) and the
 		// round itself succeeded, the reply is the topic's system receipt
@@ -614,12 +629,16 @@ func (h *feishuHub) process(job fsJob) {
 		// still be set (a known created issue whose binding persist failed,
 		// #954) — so it never joins the ledger with an issue: the topic has
 		// not been shown the identity, and an internally known binding is
-		// not a disclosed fact (#999).
+		// not a disclosed fact (#999). The ledger stores only the exact
+		// payload actually sent, never an unsent truncated tail.
 		receipt := routeIssue
 		if err != nil {
 			receipt = ""
 		}
-		h.recordReplyRef(job, id, part, receipt)
+		if lerr := h.recordReplyRef(job, id, sent, receipt); lerr != nil {
+			ledgerOK = false
+			h.logf("intake: feishu 引用记录保存失败（回复已送达，后续引用该回复可能不可见）：%s", errMessage(lerr, h.secrets))
+		}
 	}
 	if confirmed == 0 {
 		// Not a single reply segment was confirmed sent (empty reply,
@@ -627,21 +646,23 @@ func (h *feishuHub) process(job fsJob) {
 		// model output of this shared round was never disclosed anywhere,
 		// so the session generation must not keep it (#999).
 		_ = h.eng.markSharedTopicRebuild(turn.ConversationID, "共享话题回复没有任何分段确认送达")
-	} else if err == nil && confirmed == segs && turn.ModelReply && len(turn.Attachments) == 0 {
-		// Every segment confirmed delivered and the reply is the round's
-		// raw model output with no attachment outstanding: the shared
-		// native session's content is now fully public to the topic, so
-		// the pending-disclosure flag persisted before the Intake call is
-		// dropped (#999). Rounds whose reply is only a result hint — a
-		// created/reused issue receipt, a draft view, a note-relay receipt
-		// — or that still owe attachment deliveries never clear here: the
-		// hint's delivery does not disclose the model output, and the next
-		// round rebuilds the generation instead of resuming it. The clear
-		// is also skipped while another same-topic round is in flight, so
-		// one member's confirmed reply can never drop another member's
-		// still-undisclosed fact. A persist failure restores the flag (one
-		// redundant rebuild) instead of losing the fact; a restart between
-		// this confirmation and the clear is the same safe direction.
+	} else if err == nil && fullModelSent && confirmed == segs && segs == 1 && ledgerOK && len(turn.Attachments) == 0 {
+		// Every segment confirmed delivered, the exact raw model output was
+		// sent without truncation, the durable ledger recorded that exact
+		// public text, and no attachment is outstanding: the shared native
+		// session's content is now fully public to the topic, so the
+		// pending-disclosure flag persisted before the Intake call is
+		// dropped (#999). Rounds whose reply is replaced (system guard,
+		// clarification, draft/created/reused/note receipt), truncated by
+		// the transport, unconfirmed or missing a ledger entry never clear
+		// here: the next round rebuilds the generation from confirmed
+		// public ledger content instead of resuming undisclosed output.
+		// The clear is also skipped while another same-topic round is in
+		// flight, so one member's confirmed reply can never drop another
+		// member's still-undisclosed fact. A persist failure restores the
+		// flag (one redundant rebuild) instead of losing the fact; a
+		// restart between this confirmation and the clear is the same safe
+		// direction.
 		h.eng.clearSharedRebuildIfQuiescent(turn.ConversationID)
 	}
 	// Per-item download failures never silence the round: every failed

@@ -423,10 +423,12 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 			if !granted {
 				// 歧义：不发送，把可操作的澄清请求作为本轮答复（零写入）。
 				out.Question = relayClarification(n.Issue)
+				out.ModelReply = false
 			} else {
 				result.Note = n
 				if strings.TrimSpace(out.Question) == "" {
 					out.Question = "已登记转交请求，等待系统校验权限与发送结果。"
+					out.ModelReply = false
 				}
 			}
 		}
@@ -444,6 +446,12 @@ func (m *modelRunner) turn(ctx context.Context, desk *intakeapi.Client, q dialog
 	case strings.TrimSpace(out.Question) != "":
 		result.Question = strings.TrimSpace(out.Question)
 		result.Ready = out.Ready
+		// Native shared-session output provenance (#999): carry the raw
+		// model-output marker only when this response still returns exactly
+		// that text (no relay/draft/scope substitution or extra file
+		// result). Old Intake responses omit the field and stay false.
+		result.ModelReply = out.ModelReply && result.Note == nil && len(result.Files) == 0 &&
+			result.Question == out.Question
 	case actions.request.Action == "reuse":
 		result.Reuse = actions.request.Issue
 	case actions.request.Action == "confirm":

@@ -56,7 +56,14 @@ func (e *Engine) feishuSharedMemoryLocked(appID, project, chat, root string) []d
 		if ref.Text == "" {
 			continue
 		}
-		text := clipRunes(oneLine(ref.Text), fsQuoteRunes)
+		body := ref.Text
+		if ref.Kind == fsRefAssistant {
+			// Only the actually deliverable reply payload could have been
+			// publicly confirmed; older ledger entries may carry a longer
+			// original string whose tail never reached the topic (#999).
+			body = fsAssistantPublicText(body)
+		}
+		text := clipRunes(oneLine(body), fsQuoteRunes)
 		if ref.Kind == fsRefUser {
 			text = e.fsSpeakerLabel(appID, chat, ref.Author) + "：" + text
 		}

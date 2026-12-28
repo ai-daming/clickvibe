@@ -307,10 +307,12 @@ type Request struct {
 	SharedMemory []Message `json:"shared_memory,omitempty"`
 	// SharedRebuild (#999) asks Intake to discard the shared session's
 	// current generation and re-bootstrap from SharedMemory on this round:
-	// the Connector sets it only when a shared topic round's reply failed
-	// or stayed unconfirmed on the platform, so the model's own output of
-	// that round is not provably disclosed to the topic and must not
-	// linger in the shared native session for the next member's resume.
+	// the Connector keeps its pending-disclosure flag until a round's
+	// explicit raw model output is confirmed delivered exactly, durably
+	// recorded as that same public text, and free of truncation/replacement.
+	// Any failed, unconfirmed, replaced, truncated or old/ambiguous-source
+	// round therefore asks the next member's round to discard the generated
+	// native memory instead of resuming undisclosed output.
 	// It is a one-shot flag: the Connector clears it after attaching it to
 	// exactly one request. Per-conversation rounds never set it.
 	SharedRebuild bool `json:"shared_rebuild,omitempty"`
@@ -366,11 +368,22 @@ func (q Request) TriggerMessageID() string {
 
 type Response struct {
 	Question string
-	Draft    *Draft
-	Reuse    string
-	Files    []Attachment
-	Content  [][]byte
-	Conflict string
+	// ModelReply reports that Question is the complete raw output of this
+	// round's model invocation, returned verbatim with no system
+	// replacement (guard message, scope refusal, relay clarification, stale
+	// or gap notice, draft receipt, etc.). It is the native shared-session
+	// output provenance (#999): only a round carrying this explicit marker
+	// may prove that confirming the delivered reply disclosed the model
+	// output. Absent or false — including an older Intake that does not
+	// know the field — is ambiguous and never clears the shared-topic
+	// pending-disclosure flag; Intake must rebuild the generation from
+	// confirmed public ledger content instead.
+	ModelReply bool `json:"model_reply,omitempty"`
+	Draft      *Draft
+	Reuse      string
+	Files      []Attachment
+	Content    [][]byte
+	Conflict   string
 	// Ready marks a converged discussion only: the scope is clear with no
 	// blocking ambiguity and no draft was produced, so the channel may
 	// offer the current round's "开始开发" button. It does not mean the

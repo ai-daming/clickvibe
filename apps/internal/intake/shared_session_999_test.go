@@ -110,7 +110,6 @@ func TestSharedSessionBootstrapUsesTranscriptOnly(t *testing.T) {
 	}
 }
 
-
 // ---- Handler-level acceptance (#999): two real members resume one shared
 // ---- native session; private per-sender context never enters it; a
 // ---- one-shot invalidation rebuilds the generation from the ledger-only
@@ -203,8 +202,8 @@ func TestSharedSessionTwoMemberResumeAndRebuild999(t *testing.T) {
 		boundary := 0
 		q.Messages[1].SpokenFrom = &boundary
 	})
-	if code, resp := postSharedRound(t, h, "intake-token", qa); code != 200 || resp.Question == "" {
-		t.Fatalf("round A: %d %+v", code, resp)
+	if code, resp := postSharedRound(t, h, "intake-token", qa); code != 200 || resp.Question == "" || !resp.ModelReply {
+		t.Fatalf("round A must return explicit raw model reply provenance: %d %+v", code, resp)
 	}
 	dump := readFile(t, prompt)
 	if !strings.Contains(dump, "成员 ID 尾号 1111：登录超时") || !strings.Contains(dump, "先复现") {

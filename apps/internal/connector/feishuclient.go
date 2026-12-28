@@ -531,12 +531,28 @@ func (c *fsClient) chatMembers(ctx context.Context, chatID string) (map[string]s
 	return members, nil
 }
 
+// fsReplyText is the exact plain-text payload the reply transport can send
+// (and therefore the only text a provider confirmation can prove was shown).
+func fsReplyText(text string) string {
+	return clipRunes(text, fsMaxReply)
+}
+
 // replyReceipt posts one in-thread text reply and returns Feishu's echoed
 // platform message id (the receipt #638 preserves for a segment) alongside
-// the bounded, redacted failure that may leave the outcome unknown.
+// the bounded, redacted failure that may leave the outcome unknown. A code-0
+// response with a missing or unusable echoed message id is an incomplete
+// receipt: the message may have landed, so it is reported as outcome-unknown
+// rather than confirmed.
 func (c *fsClient) replyReceipt(ctx context.Context, rootID, key, text string) (string, error) {
-	content, _ := json.Marshal(map[string]string{"text": clipRunes(text, fsMaxReply)})
-	return c.post(ctx, "feishu reply", rootID, key, "text", string(content))
+	content, _ := json.Marshal(map[string]string{"text": fsReplyText(text)})
+	id, err := c.post(ctx, "feishu reply", rootID, key, "text", string(content))
+	if err != nil {
+		return "", err
+	}
+	if !validFsID(id) || id == rootID {
+		return "", unknownFailf("feishu reply", "服务返回缺失或非法的 message_id")
+	}
+	return id, nil
 }
 
 // reply posts one in-thread text reply.

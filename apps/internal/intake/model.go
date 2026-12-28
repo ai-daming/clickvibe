@@ -32,9 +32,14 @@ const (
 // Only a tool call can produce a draft. The CLI's text is conversation.
 type modelOutput struct {
 	Question, Title, Body string
-	Create                bool
-	Duplicates            []string
-	Ready                 bool
+	// ModelReply is true only when Question is the complete raw model
+	// output returned verbatim. Any system substitution (guard, refusal,
+	// stale/gap notice, draft/relay result, etc.) leaves it false so a
+	// shared-topic round cannot erase undisclosed native-session output.
+	ModelReply bool
+	Create     bool
+	Duplicates []string
+	Ready      bool
 	// Scope is an accepted complete proposal (one or more items) submitted
 	// through the additive items field of cv_draft/cv_create_issue (#956).
 	// Legacy single-issue submissions keep using Title/Body only.
@@ -381,6 +386,11 @@ func (m *modelRunner) discuss(ctx context.Context, prompt, text string, open fun
 			return modelOutput{Question: preparedNoSubmitReply}, nil
 		}
 		out.Question = reply
+		// The raw reply is returned verbatim (no system replacement), so it
+		// is the round's complete model output. Every other return path
+		// above/below either returns a system message or emits structured
+		// draft/scope/relay results and leaves this marker false.
+		out.ModelReply = strings.TrimSpace(reply) != ""
 		// A converged round offers the start button only when nothing else
 		// is on the table this turn: no draft awaiting confirmation and no
 		// proposed draft action.

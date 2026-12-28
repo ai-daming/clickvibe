@@ -199,13 +199,35 @@ func (m *modelRunner) beginDiscussionSession(ctx context.Context, q dialog.Reque
 	seen := c.Seen()
 	pending := c.PendingRebuild()
 	// A one-shot shared-topic invalidation (#999): the Connector recorded
-	// that a prior shared round's reply was never (provably) delivered, so
-	// the current session generation carries undisclosed model output. A
-	// committed shared session rebuilds before this round and re-bootstraps
-	// from the ledger-only SharedMemory transcript; an uncommitted session
-	// has no proven memory to discard.
-	if pending == "" && q.SharedRebuild && sharedSessionRound(q) && seen > 0 {
+	// that a prior shared round's model output was never provably disclosed
+	// (failed, unconfirmed, replaced, truncated, or recorded by an older /
+	// ambiguous source), so the current generation may carry withheld
+	// output. Rebuild before this round and re-bootstrap from the
+	// ledger-only SharedMemory transcript; this applies even before the
+	// seen cursor advanced, because a failed/replaced first round may
+	// already have written raw model output into the CLI-owned state file.
+	if pending == "" && q.SharedRebuild && sharedSessionRound(q) {
+		// The Connector flags a shared round unless its model output was
+		// provably disclosed. Invalidate the current generation even when
+		// the seen cursor never advanced: a failed or replaced first round
+		// may already have written raw model output into the CLI-owned
+		// native state file before failing (or before the response was
+		// replaced), and the next member must never resume it. The fresh
+		// generation is bootstrapped only from confirmed public SharedMemory.
 		pending = "共享话题上一轮回复未确认送达，按台账重建"
+	}
+	if pending != "" && id == "" {
+		// No recorded identity yet (for example an uncommitted Codex first
+		// round), but a shared invalidation still requires a fresh
+		// generation directory: provision and publish it before the round.
+		if err := c.rebuild(pending); err != nil {
+			release()
+			return ctx, promptPlan, noop, &lifecycleFailure{
+				Phase: "resume",
+				Kind:  lifecycleResumeFailed,
+				cause: boundedOneLine(redact(err.Error(), m.secrets)),
+			}
+		}
 	}
 	if id != "" && (seen > 0 || pending != "") {
 		// Proven-state inspection only: an inconclusive walk (unreadable
