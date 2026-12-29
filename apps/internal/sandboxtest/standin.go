@@ -35,5 +35,6 @@ func UseIfNestedDenied(t *testing.T, toolPath *string) bool {
 	}
 	t.Log("using sandbox stand-in: macOS denied the nested sandbox probe")
 	SetStandin(t, toolPath)
+	ProvideProvableGit(t)
 	return true
 }
