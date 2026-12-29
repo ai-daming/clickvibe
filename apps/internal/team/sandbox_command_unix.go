@@ -18,6 +18,8 @@ import (
 	"slices"
 )
 
+func sandboxToolUsable() error { return checkSandboxExecutable(fsboxToolPath) }
+
 // sandboxCommand builds the isolated command for one launch. argv, dir,
 // writable and env are final: env is the complete filtered environment of
 // this run and is the only environment the command receives. On failure

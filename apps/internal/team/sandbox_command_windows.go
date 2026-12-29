@@ -69,6 +69,23 @@ func init() {
 // wrapper itself receives only the base environment it needs plus the
 // policy — no ambient credential and no temporary override reaches it. On
 // failure nothing has started and no command is returned.
+func resolveWindowsSandboxExecutor() (string, error) {
+	executor, err := exec.LookPath("wxc-exec.exe")
+	if err != nil {
+		return "", fmt.Errorf("sandbox unavailable: %w", err)
+	}
+	resolved, err := filepath.EvalSymlinks(executor)
+	if err != nil {
+		return "", fmt.Errorf("sandbox unavailable: resolve the wxc executor: %w", err)
+	}
+	return resolved, nil
+}
+
+func sandboxToolUsable() error {
+	_, err := resolveWindowsSandboxExecutor()
+	return err
+}
+
 func sandboxCommand(ctx context.Context, argv []string, dir string, writable, env []string, duplex bool) (*exec.Cmd, func() error, error) {
 	return sandboxCommandReadOnly(ctx, argv, dir, writable, env, duplex, false, false)
 }
@@ -93,15 +110,10 @@ func sandboxCommandReadOnly(ctx context.Context, argv []string, dir string, writ
 	if err := verifyWritableTrees(ctx, paths.writable); err != nil {
 		return nil, nil, fmt.Errorf("filesystem isolation: %w", err)
 	}
-	executor, err := exec.LookPath("wxc-exec.exe")
+	executor, err := resolveWindowsSandboxExecutor()
 	if err != nil {
-		return nil, nil, fmt.Errorf("sandbox unavailable: %w", err)
+		return nil, nil, err
 	}
-	resolved, err := filepath.EvalSymlinks(executor)
-	if err != nil {
-		return nil, nil, fmt.Errorf("sandbox unavailable: resolve the wxc executor: %w", err)
-	}
-	executor = resolved
 	for _, d := range paths.writable { // paths.writable already contains paths.dir first
 		if mxcInsideDir(executor, d) {
 			return nil, nil, fmt.Errorf("sandbox unavailable: refusing the wxc executor inside the authorized directory %s", d)
