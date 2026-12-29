@@ -235,10 +235,12 @@ func TestRealDefaultsCalledWithResolvedPaths(t *testing.T) {
 			},
 		}
 	}
-	// Blank answers throughout: mode default (new), services defaults
-	// (server+runner, intake off), hosting default (local), model CLI default
-	// (first entry), install dir default, prepare default (yes).
-	input := "\n\n\n\n\n\n\n\n"
+	// Blank answers throughout the choice steps: mode default (new),
+	// services defaults (server+runner, intake off), hosting default (local),
+	// model CLI default (first entry), install dir default. Prepare requires
+	// an explicit yes: the final answer is "y", since a blank must never
+	// authorize the installation.
+	input := "\n\n\n\n\n\n\ny\n"
 	code, out, errOut := runIn(t, root, input, hooks)
 	if code != ExitReady {
 		t.Fatalf("code = %d, want %d. err=%q\n%s", code, ExitReady, errOut, out)

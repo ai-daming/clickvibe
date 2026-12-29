@@ -14,6 +14,11 @@
 // Re-run the same entry from the install root to re-check or resume; an
 // interrupted run keeps its recorded choices and re-verifies every component
 // from the filesystem.
+//
+// On Windows the entry is launched from an open terminal (PowerShell or
+// Command Prompt: clickvibe-init.exe), not by double-clicking the file: the
+// interactive prompts, the check report and the recovery hints must stay
+// visible while they are answered and after the run ends.
 package main
 
 import (
