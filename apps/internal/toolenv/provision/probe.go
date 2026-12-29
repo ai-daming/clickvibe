@@ -27,6 +27,10 @@ func probeRelease(ctx context.Context, staged string, spec toolenv.Spec, goos, g
 		return probeGo(pctx, staged, spec, goos, goarch)
 	case toolenv.Node:
 		return probeNode(pctx, staged, spec, goos, goarch)
+	case toolenv.Git:
+		return probeGit(pctx, staged, spec, goos, goarch)
+	case toolenv.GH:
+		return probeGH(pctx, staged, spec, goos, goarch)
 	case toolenv.JDK:
 		return probeJDK(pctx, staged, spec, goos, goarch)
 	case toolenv.Python:
@@ -55,10 +59,10 @@ func probeGo(ctx context.Context, staged string, spec toolenv.Spec, goos, goarch
 	return nil
 }
 
-// probeNode runs <staged>/bin/node twice: --version and a platform
+// probeNode runs the staged node twice: --version and a platform
 // expression, since the two facts come from separate flags.
 func probeNode(ctx context.Context, staged string, spec toolenv.Spec, goos, goarch string) error {
-	bin := filepath.Join(toolenv.BinDir(staged), "node")
+	bin := filepath.Join(toolenv.BinDir(staged), nodeExecutable(goos))
 	version := strings.TrimPrefix(spec.Version, "v")
 	out, err := runProbe(ctx, bin, "--version")
 	if err != nil {
@@ -69,7 +73,7 @@ func probeNode(ctx context.Context, staged string, spec toolenv.Spec, goos, goar
 	if got := strings.TrimSpace(out); got != "v"+version {
 		return fmt.Errorf("staged node reports version %q, expected exactly v%s, refusing to publish", got, version)
 	}
-	wantPlatform := nodeOS(goos) + ":" + nodeArch(goarch)
+	wantPlatform := nodePlatformOS(goos) + ":" + nodeArch(goarch)
 	out, err = runProbe(ctx, bin, "-p", "process.platform+':'+process.arch")
 	if err != nil {
 		return err
@@ -78,6 +82,47 @@ func probeNode(ctx context.Context, staged string, spec toolenv.Spec, goos, goar
 		return fmt.Errorf("staged node reports platform %q, expected %q for this host, refusing to publish", strings.TrimSpace(out), wantPlatform)
 	}
 	return nil
+}
+
+// probeGit verifies the staged MinGit launcher answers with exactly the
+// pinned Git for Windows version.
+func probeGit(ctx context.Context, staged string, spec toolenv.Spec, goos, goarch string) error {
+	bin := filepath.Join(staged, "cmd", "git.exe")
+	out, err := runProbe(ctx, bin, "--version")
+	if err != nil {
+		return err
+	}
+	want := "git version " + spec.Version
+	if got := strings.TrimSpace(out); got != want {
+		return fmt.Errorf("staged git reports %q, expected exactly %q, refusing to publish", got, want)
+	}
+	return nil
+}
+
+// probeGH verifies the staged gh binary answers with the pinned version.
+func probeGH(ctx context.Context, staged string, spec toolenv.Spec, goos, goarch string) error {
+	name := "gh"
+	if goos == "windows" {
+		name = "gh.exe"
+	}
+	bin := filepath.Join(toolenv.BinDir(staged), name)
+	out, err := runProbe(ctx, bin, "--version")
+	if err != nil {
+		return err
+	}
+	got := strings.TrimSpace(out)
+	want := "gh version " + strings.TrimPrefix(spec.Version, "v")
+	if !strings.HasPrefix(got, want) {
+		return fmt.Errorf("staged gh reports %q, expected it to start with %q, refusing to publish", got, want)
+	}
+	return nil
+}
+
+func nodeExecutable(goos string) string {
+	if goos == "windows" {
+		return "node.exe"
+	}
+	return "node"
 }
 
 // runProbe executes one probe command with a clean environment (no
@@ -108,7 +153,41 @@ func runProbeExec(ctx context.Context, bin, dir string, env []string, combined b
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = dir
-	cmd.Env = env
+	// The caller-provided environment steers PATH and tool-specific
+	// variables; the probe still runs with a neutral temporary HOME/TMP
+	// appended last (last entry wins in cmd.Env): a launcher that writes
+	// version/state files on --version can never mutate the release tree
+	// that is about to be published read-only or touch the customer's
+	// home. The neutral tree is removed afterwards.
+	probeRoot, err := os.MkdirTemp("", "cv-tool-probe-")
+	if err != nil {
+		return "", fmt.Errorf("prepare neutral probe directory: %w", err)
+	}
+	defer os.RemoveAll(probeRoot)
+	home := filepath.Join(probeRoot, "home")
+	tmp := filepath.Join(probeRoot, "tmp")
+	for _, d := range []string{home, tmp} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return "", fmt.Errorf("prepare neutral probe directory %s: %w", d, err)
+		}
+	}
+	neutral := []string{
+		"HOME=" + home,
+		"USERPROFILE=" + home,
+		"TMPDIR=" + tmp,
+		"TEMP=" + tmp,
+		"TMP=" + tmp,
+		"XDG_CONFIG_HOME=" + filepath.Join(home, ".config"),
+		"XDG_CACHE_HOME=" + filepath.Join(home, ".cache"),
+		"XDG_STATE_HOME=" + filepath.Join(home, ".local", "state"),
+		"XDG_DATA_HOME=" + filepath.Join(home, ".local", "share"),
+	}
+	if runtime.GOOS == "windows" {
+		if root := os.Getenv("SystemRoot"); root != "" {
+			neutral = append(neutral, "SystemRoot="+root)
+		}
+	}
+	cmd.Env = append(append([]string{}, env...), neutral...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
