@@ -251,7 +251,7 @@ func (h *feishuHub) scopeGroupForRound(convID, round string) (StartGroup, bool) 
 		return StartGroup{}, false
 	}
 	for _, g := range c.StartGroups {
-		if g.Round == round {
+		if g.Round == round && !g.Single {
 			return g, true
 		}
 	}
@@ -305,6 +305,9 @@ func (h *feishuHub) notifyScopeCardsAfterRound(chat, root, user string) {
 	// would miss after the DevRound was cleared.
 	var gids []string
 	for _, g := range c.StartGroups {
+		if g.Single {
+			continue // a classic single-item start owns no #957 start card (#958)
+		}
 		gids = append(gids, g.ID)
 	}
 	var old *startCardSlot
@@ -551,6 +554,9 @@ func (h *feishuHub) refreshScopeGroupsForIssue(convID, issue string) {
 	if c := h.eng.st.st.Convs[convID]; c != nil && issue != "" {
 		root = c.Root
 		for _, g := range c.StartGroups {
+			if g.Single {
+				continue // a classic single-item start owns no #957 start card (#958)
+			}
 			for _, it := range g.Items {
 				if it.IssueID == issue {
 					gids = append(gids, g.ID)

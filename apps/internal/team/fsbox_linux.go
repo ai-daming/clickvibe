@@ -41,6 +41,22 @@ func sandboxArgvEnvReadOnly(ctx context.Context, argv []string, dir string, writ
 	return boxed, err
 }
 
+// sandboxArgvCommandReadGrantReadOnly matches sandboxArgvCommandReadOnly and
+// additionally grants the launch's explicit read grants (#1016: the exact
+// selected executable and, only for the trusted native-model entry, the
+// identity configuration entries). readable is validated by
+// sandboxPathsReadGrant like any other grant entry.
+func sandboxArgvCommandReadGrantReadOnly(ctx context.Context, argv []string, dir string, writable, readable, env []string, readOnlyDir bool) ([]string, []string, []string, error) {
+	if err := linuxCheckSandboxToolPath(); err != nil {
+		return nil, nil, nil, err
+	}
+	paths, err := sandboxPathsReadGrant(argv, dir, writable, readable, readOnlyDir)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return sandboxArgvCommandSpec(ctx, argv, env, readOnlyDir, paths)
+}
+
 // sandboxArgvCommandReadOnly builds the bubblewrap prefix and returns the
 // effective inner argv and the sandbox environment. A resolved absolute
 // symlink executable whose alias path is not itself visible is invoked by
@@ -57,6 +73,12 @@ func sandboxArgvCommandReadOnly(ctx context.Context, argv []string, dir string, 
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	return sandboxArgvCommandSpec(ctx, argv, env, readOnlyDir, paths)
+}
+
+// sandboxArgvCommandSpec boxes the validated layout into a bwrap prefix and
+// returns the effective inner argv and the sandbox environment.
+func sandboxArgvCommandSpec(ctx context.Context, argv []string, env []string, readOnlyDir bool, paths sandboxLayout) ([]string, []string, []string, error) {
 	if env == nil {
 		env = procBaseEnv()
 	}
@@ -467,6 +489,11 @@ func linuxMergeMounts(mounts []linuxMount, coveredByWritable func(string) bool) 
 	}
 	return out, nil
 }
+
+// validateSandboxWriteRoots: bubblewrap re-binds each writable path over the
+// read-only root, and the platform contract keeps ancestor grants allowed,
+// so no extra layout constraint applies beyond the shared validation.
+func validateSandboxWriteRoots(sandboxLayout) error { return nil }
 
 // expectedSandboxPath keeps the Linux normalizer identity: the standard
 // Linux root has no /tmp or /var alias to resolve.

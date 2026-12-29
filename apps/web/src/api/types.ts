@@ -418,6 +418,16 @@ export interface StartGroupView {
   updated_at: string
 }
 
+// One settled start group's rendered delivery summary (#958): the exact
+// group identity, the facts version and the Server-rendered deterministic
+// text. Display-only: the client shows the text verbatim and never
+// recomputes a count, a completion or a deployment fact.
+export interface DeliverySummaryView {
+  group_id: string
+  version: string
+  text: string
+}
+
 export interface RoundState {
   state: 'running' | 'done' | 'failed'
   seq?: number
@@ -463,6 +473,9 @@ export interface ConvView {
   // infers a group or a scope, and renders only these server facts.
   active_scope?: ActiveScopeView
   start_groups?: StartGroupView[]
+  // #958: settled start groups' rendered delivery summaries, one per group.
+  // Absent in older servers reads as none — the client never infers one.
+  delivery_summaries?: DeliverySummaryView[]
   round?: RoundState
   updated_at: string
   // Present on /api/issues/discussion responses: the desk's current item

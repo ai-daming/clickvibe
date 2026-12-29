@@ -823,7 +823,7 @@ func TestIdleBoardVisitFailurePaths(t *testing.T) {
 			t.Fatal("expected sandboxPathsReadOnly to reject writable dir equal to read-only dir")
 		}
 		// Running inside read-only sandbox allows reading origWT and writing scratch, denies writing origWT.
-		cmd, _, err := sandboxCommandReadOnly(t.Context(), []string{"/bin/sh", "-c", "cat hello.txt && echo ok > \"$SCRATCH/ok.txt\" && (echo bad > bad.txt 2>/dev/null && exit 9 || exit 0)"}, origWT, []string{scratch}, []string{"SCRATCH=" + scratch}, false, true)
+		cmd, _, err := sandboxCommandReadOnly(t.Context(), []string{"/bin/sh", "-c", "cat hello.txt && echo ok > \"$SCRATCH/ok.txt\" && (echo bad > bad.txt 2>/dev/null && exit 9 || exit 0)"}, origWT, []string{scratch}, []string{"SCRATCH=" + scratch}, false, true, false)
 		if err != nil {
 			t.Fatalf("sandboxCommandReadOnly: %v", err)
 		}

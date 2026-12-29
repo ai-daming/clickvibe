@@ -78,6 +78,35 @@ func TestVerifyAttemptEnvManagedAndScrubbed(t *testing.T) {
 	}
 }
 
+// TestFailedBeforeStartVerifyCommandBoundedRedacted proves the
+// before-start failure record itself bounds, collapses and redacts its
+// raw cause: the callers pass "phase: " + err.Error() untruncated, so the
+// phase stays at the head, the trailing cause stays at the tail, and a
+// credential-looking detail or 48-hex claim path never reaches the wire.
+func TestFailedBeforeStartVerifyCommandBoundedRedacted(t *testing.T) {
+	claim := "/tmp/x/" + strings.Repeat("a", 48) + "/sub"
+	tail := strings.Repeat("err line ", 80) + " token=sk-secretvalue123 exit 1"
+	res := failedBeforeStartVerifyCommand(p.PlatformVerifyCommand{Name: "c", Argv: []string{"t"}}, "tool lookup: "+claim+": "+tail)
+	if res.Outcome != p.PlatformVerifyFailed {
+		t.Fatalf("refused start: outcome %s, want failed", res.Outcome)
+	}
+	if !strings.Contains(res.Cause, "tool lookup") || !strings.Contains(res.Cause, "exit 1") {
+		t.Fatalf("cause lost phase head or cause tail: %q", res.Cause)
+	}
+	if r := len([]rune(res.Cause)); r > 400 {
+		t.Fatalf("cause is unbounded: %d runes", r)
+	}
+	if strings.Contains(res.Cause, "sk-secretvalue123") {
+		t.Fatalf("cause leaks the credential: %q", res.Cause)
+	}
+	if !strings.Contains(res.Cause, "[redacted]") || strings.Contains(res.Cause, strings.Repeat("a", 48)) {
+		t.Fatalf("cause did not redact the credential or claim path: %q", res.Cause)
+	}
+	if strings.ContainsAny(res.Cause, "\n\r\t") {
+		t.Fatalf("cause is not single-line: %q", res.Cause)
+	}
+}
+
 func TestVerifyCommandToolLookupRefusedBeforeStart(t *testing.T) {
 	work := t.TempDir()
 	scratch, env, toolPath := verifyTestEnv(t, work)
@@ -167,10 +196,72 @@ func TestVerifyCommandRelativeSubdirectoryTool(t *testing.T) {
 	}
 }
 
-func writeExecutable(t *testing.T, path, body string) {
+func writeExecutable(t testing.TB, path, body string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// longTestWorkspace builds a candidate working directory whose absolute
+// path alone exceeds one bounded diagnostic window, so a refusal cause that
+// quotes the failing program path cannot keep both its phase and its
+// trailing cause through naive tail truncation (#1016).
+func longTestWorkspace(t testing.TB) string {
+	t.Helper()
+	work := t.TempDir()
+	component := strings.Repeat("d", 200)
+	for i := 0; i < 3; i++ {
+		work = filepath.Join(work, component)
+		if err := os.MkdirAll(work, 0o755); err != nil {
+			t.Skipf("long-path workspace unavailable on this host: %v", err)
+		}
+	}
+	return work
+}
+
+// TestVerifyCommandLongPathRefusalKeepsPhaseAndCause proves a missing
+// checkout-relative tool under a very long workspace path is still refused
+// before start with a diagnostic that keeps both the lookup phase and the
+// trailing cause, and that after the tool appears the same entry through
+// the same command really runs and recovers (#1016).
+func TestVerifyCommandLongPathRefusalKeepsPhaseAndCause(t *testing.T) {
+	work := longTestWorkspace(t)
+	scratch, env, toolPath := verifyTestEnv(t, work)
+	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
+		Name: "long-path-relative-tool",
+		Argv: []string{"./verifytool", "-v"},
+	}, 30*time.Second)
+	if res.Outcome != p.PlatformVerifyFailed {
+		t.Fatalf("missing relative tool: outcome %s, want failed: %+v", res.Outcome, res)
+	}
+	if !strings.Contains(res.Cause, "tool lookup") || !strings.Contains(res.Cause, "verifytool") || !strings.Contains(res.Cause, "no such file or directory") {
+		t.Fatalf("long-path refusal lost its phase or trailing cause: %q", res.Cause)
+	}
+	if r := len([]rune(res.Cause)); r > 400 {
+		t.Fatalf("long-path refusal cause is unbounded: %d runes: %q", r, res.Cause)
+	}
+	if strings.ContainsAny(res.Cause, "\n\r\t") || strings.Contains(res.Cause, "  ") {
+		t.Fatalf("long-path refusal cause is not a collapsed single line: %q", res.Cause)
+	}
+	if strings.Contains(res.Cause, work) {
+		t.Fatalf("long-path refusal cause leaks the unbounded failing path: %q", res.Cause)
+	}
+
+	// Recovery: once the tool exists, the same entry through the same
+	// command starts and runs it from the candidate working directory.
+	requireRealVerifySandbox(t)
+	marker := filepath.Join(work, "long-ran.txt")
+	writeExecutable(t, filepath.Join(work, "verifytool"), "#!/bin/sh\necho cwd=$PWD >> "+marker+"\n")
+	recovered := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
+		Name: "long-path-relative-tool",
+		Argv: []string{"./verifytool"},
+	}, 30*time.Second)
+	if recovered.Outcome != p.PlatformVerifyPassed {
+		t.Fatalf("recovery after the tool appeared: %+v", recovered)
+	}
+	if b, err := os.ReadFile(marker); err != nil || strings.TrimSpace(string(b)) != "cwd="+work {
+		t.Fatalf("the recovered run never executed the tool: %v", err)
 	}
 }
 

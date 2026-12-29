@@ -605,8 +605,23 @@ func (e *Engine) createGuarded(ctx context.Context, c *conversation, q dialog.Re
 		Action: "create", Actor: c.User, DraftVersion: d.Version,
 		Issue: issue.ID, RequestID: key, Outcome: "created",
 	}, c.UpdatedAt)
+	// #958: the durable single-item start group joins the same critical
+	// section and the same persist as the confirmed binding, keyed by the
+	// request ID — an already-created receipt recovered through this very
+	// function (resumeLocked) finds its group instead of appending a twin.
+	appended := appendSingleStartGroupLocked(c, key, d.Title, issue.ID, false, c.DevRound, c.UpdatedAt)
 	if err := e.saveLocked(); err != nil {
+		if appended {
+			dropSingleStartGroupLocked(c, key)
+		}
 		return issue, failStatus(503, "建单", "工单已创建，绑定保存失败，请核对工单")
+	}
+	// #958: the persisted group is itself a settle trigger — the classic
+	// single-item round has no later decision event, so an already
+	// desk-closed issue must settle in this pass, not only at the next
+	// restart. The shared wake short-circuits and de-duplicates.
+	if appended {
+		e.settleOnGroupDone(c.ID)
 	}
 	return issue, nil
 }
@@ -697,6 +712,17 @@ func (e *Engine) roundLocked(ctx context.Context, c *conversation, q dialog.Requ
 			q.SharedRebuild = true
 		}
 	}
+	// 已结算交付版本快照（#958）：在授权范围确定之后注入。普通轮按本轮
+	// 关联工单；共享话题轮先与本话题已确认披露的 SharedIssues 取交集——
+	// 未披露的关联工单的快照事实绝不进共享会话。快照 payload 只含命中
+	// 工单的证据条目与最小组绑定，不含其他成员的标题/诊断；Intake 到达
+	// 后还会按自身授权重过滤。持有 e.mu，直接走锁内读取。
+	snapshotScope := q.Issues
+	shared := q.SessionKey != ""
+	if shared {
+		snapshotScope = snapshotScopeIntersect(q.Issues, q.SharedIssues)
+	}
+	q.DeliverySnapshots = e.deliverySnapshotsLocked(c, snapshotScope, shared)
 	if e.archiveEnabledFor(c) {
 		e.ensureArchiveBindingLocked(c)
 		scope := c.archiveScope()

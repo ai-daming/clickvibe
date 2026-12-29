@@ -154,6 +154,14 @@ func trimToolCacheFacts(c Config, o gocache.Options, now time.Time, checkInUse f
 	reclaimed, trimFailed, lastErr := gocache.TrimTools(layout, o, now, protectedToolSubdirs(), func(msg string) {
 		note(toolCacheNote(layout, "%s", fmt.Errorf("%s", msg)))
 	})
+	rec, tcFail, tcLast := trimToolchainReleases(layout, o, now, note)
+	reclaimed += rec.Bytes
+	if tcFail {
+		trimFailed = true
+		if tcLast != "" {
+			lastErr = errors.New(tcLast)
+		}
+	}
 	if trimFailed {
 		fail := toolCacheNote(layout, "tool cache trim failed: %s", lastErr)
 		if reclaimed > 0 {
@@ -163,6 +171,24 @@ func trimToolCacheFacts(c Config, o gocache.Options, now time.Time, checkInUse f
 	}
 	if reclaimed > 0 {
 		rec = roundReclaim{Happened: true, Bytes: reclaimed, Known: true}
+	}
+	return rec, false, ""
+}
+
+// trimToolchainReleases reclaims published toolchain releases under the
+// same round options after the regular tool-cache trim. The toolchain
+// reclaim takes its own exclusive lease, so a round held up by an active
+// user is a protective skip, never a failure.
+func trimToolchainReleases(layout gocache.Layout, o gocache.Options, now time.Time, note func(string)) (roundReclaim, bool, string) {
+	reclaimed, failed, lastErr := gocache.TrimToolchains(layout, o, now, func(msg string) {
+		note(toolCacheNote(layout, "%s", fmt.Errorf("%s", msg)))
+	})
+	rec := roundReclaim{}
+	if reclaimed > 0 {
+		rec = roundReclaim{Happened: true, Bytes: reclaimed, Known: true}
+	}
+	if failed {
+		return rec, true, toolCacheNote(layout, "toolchain reclaim failed: %s", lastErr)
 	}
 	return rec, false, ""
 }

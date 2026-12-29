@@ -21,6 +21,13 @@ func sandboxArgvEnvReadOnly(_ context.Context, argv []string, dir string, writab
 }
 
 func sandboxArgvCommandReadOnly(_ context.Context, argv []string, dir string, writable, env []string, readOnlyDir bool) ([]string, []string, []string, error) {
+	return sandboxArgvCommandReadGrantReadOnly(context.Background(), argv, dir, writable, nil, env, readOnlyDir)
+}
+
+// sandboxArgvCommandReadGrantReadOnly matches sandboxArgvCommandReadOnly;
+// this platform has no read-grant form, so readable is validated but the
+// launch still fails closed.
+func sandboxArgvCommandReadGrantReadOnly(_ context.Context, argv []string, dir string, writable, readable, env []string, readOnlyDir bool) ([]string, []string, []string, error) {
 	boxed, err := sandboxArgvEnvReadOnly(context.Background(), argv, dir, writable, env, readOnlyDir)
 	if err != nil {
 		return nil, nil, nil, err
@@ -34,6 +41,9 @@ func sandboxArgvReadOnly(argv []string, dir string, writable []string, readOnlyD
 	}
 	return nil, fmt.Errorf("sandbox unsupported on %s", runtime.GOOS)
 }
+
+// validateSandboxWriteRoots: no sandbox is enforced on this platform.
+func validateSandboxWriteRoots(sandboxLayout) error { return nil }
 
 func expectedSandboxPath(clean string) (string, error) {
 	return clean, nil

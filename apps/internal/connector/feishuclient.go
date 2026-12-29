@@ -240,17 +240,21 @@ func (c *fsClient) send(ctx context.Context, phase, method, apiPath string, body
 	return ack.Data.MessageID, nil
 }
 
-// findChatMessage scans the bound chat's history for a top-level text
-// message sent by this very bot whose body content matches want — the exact
-// saved JSON body — created no earlier than since. It paginates the whole
-// relevant time range (newest first) instead of trusting only the latest
-// page, and verifies each candidate's sender is this bot (sender_type app
-// and the configured app id) so a group member's message with a copied body
-// can never be bound as the topic root; it returns "" without error when
-// nothing qualifies. The scan is bounded to fsHistoryMaxPages pages so a
-// reconciliation never walks an unbounded history.
-func (c *fsClient) findChatMessage(ctx context.Context, phase, chatID, want string, since time.Time) (string, error) {
-	if !validFsID(chatID) || want == "" {
+// fsHistMsg is one bounded history entry a reconciliation may match: the
+// platform-assigned id, the thread root, the message type, the exact body
+// content and the sender identity the history entry reports.
+type fsHistMsg struct {
+	MessageID, RootID, MsgType, Content, SenderType, SenderID string
+}
+
+// scanChatMessages paginates the chat's history newest-first from since,
+// bounded to fsHistoryMaxPages, and returns the first entry the matcher
+// accepts. A completed scan without a match returns ("", nil): within the
+// scanned window the absence is proven. The page cap returns a distinct
+// error instead — the target may exist but was not proven, so the caller
+// logs the cap and keeps the request pending rather than resenting.
+func (c *fsClient) scanChatMessages(ctx context.Context, phase, chatID string, since time.Time, match func(fsHistMsg) bool) (string, error) {
+	if !validFsID(chatID) {
 		return "", failf(phase, "非法的会话 ID")
 	}
 	tok, err := c.accessToken(ctx)
@@ -263,7 +267,8 @@ func (c *fsClient) findChatMessage(ctx context.Context, phase, chatID, want stri
 		q.Set("container_id", chatID)
 		q.Set("start_time", strconv.FormatInt(since.Unix(), 10))
 		q.Set("end_time", strconv.FormatInt(time.Now().Unix()+60, 10))
-		q.Set("sort", "ByCreateTimeDesc")
+		q.Set("sort_type", "ByCreateTimeDesc")
+		// Official contract: the listing parameter is sort_type, not sort.
 		q.Set("page_size", "50")
 		if pageToken != "" {
 			q.Set("page_token", pageToken)
@@ -313,22 +318,14 @@ func (c *fsClient) findChatMessage(ctx context.Context, phase, chatID, want stri
 			return "", err
 		}
 		for _, it := range ack.Data.Items {
-			if it.MsgType != "text" || it.RootID != "" || !validFsID(it.MessageID) {
+			if !validFsID(it.MessageID) {
 				continue
 			}
-			// Only a message the bot itself sent may be bound: the original
-			// auto-root POST carried this app's credentials, so its history
-			// entry reports sender_type app and this app id. A group member
-			// forwarding the same text stays a user and is skipped.
-			if it.Sender.SenderType != "app" || it.Sender.ID != c.appID {
-				continue
+			m := fsHistMsg{MessageID: it.MessageID, RootID: it.RootID, MsgType: it.MsgType,
+				Content: it.Body.Content, SenderType: it.Sender.SenderType, SenderID: it.Sender.ID}
+			if match(m) {
+				return m.MessageID, nil
 			}
-			// body.content is the JSON string exactly as the send carried it; the
-			// saved body is byte-identical, so compare it directly.
-			if it.Body.Content != want {
-				continue
-			}
-			return it.MessageID, nil
 		}
 		if !ack.Data.HasMore || ack.Data.PageToken == "" {
 			return "", nil
@@ -341,6 +338,33 @@ func (c *fsClient) findChatMessage(ctx context.Context, phase, chatID, want stri
 	// keeps the request pending — the next notification re-enters
 	// reconciliation and nothing is ever resent.
 	return "", failf(phase, "核对翻页达到上限(%d)", fsHistoryMaxPages)
+}
+
+// fsSenderIsBot reports whether a history entry was sent by this very bot:
+// the original POST carried this app's credentials, so its history entry
+// reports sender_type app and this app id. A group member forwarding the
+// same content stays a user and never matches.
+func (c *fsClient) fsSenderIsBot(senderType, senderID string) bool {
+	return senderType == "app" && senderID == c.appID
+}
+
+// findChatMessage scans the bound chat's history for a top-level text
+// message sent by this very bot whose body content matches want — the exact
+// saved JSON body — created no earlier than since. It paginates the whole
+// relevant time range (newest first) instead of trusting only the latest
+// page, so a group member's message with a copied body can never be bound
+// as the topic root; it returns "" without error when nothing qualifies.
+func (c *fsClient) findChatMessage(ctx context.Context, phase, chatID, want string, since time.Time) (string, error) {
+	if want == "" {
+		return "", failf(phase, "非法的会话 ID")
+	}
+	return c.scanChatMessages(ctx, phase, chatID, since, func(m fsHistMsg) bool {
+		return m.MsgType == "text" && m.RootID == "" &&
+			c.fsSenderIsBot(m.SenderType, m.SenderID) &&
+			// body.content is the JSON string exactly as the send carried it;
+			// the saved body is byte-identical, so compare it directly.
+			m.Content == want
+	})
 }
 
 // post is the single in-thread reply transport shared by text replies and

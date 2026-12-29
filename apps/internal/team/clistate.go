@@ -30,19 +30,8 @@ func privateCLI(parent string, argv []string) (string, string, string, error) {
 // returned note is a bounded, secret-safe diagnostic for a pending env
 // login that could not be mapped; it never carries a credential value.
 func provisionCLI(name string, argv []string, create func() (string, error)) (string, string, string, error) {
-	var key, defaultDir string
-	var files []string
-	switch name {
-	case nativeCLICodex:
-		key, defaultDir = "CODEX_HOME", ".codex"
-		files = []string{"auth.json", "config.toml", "skills", "AGENTS.md", "hooks.json", "rules", "prompts"}
-	case nativeCLIClaude:
-		key, defaultDir = "CLAUDE_CONFIG_DIR", ".claude"
-		files = []string{"settings.json", ".credentials.json", "skills", "hooks", "commands", "CLAUDE.md", "agents", "plugins", "rules"}
-	case nativeCLIPi:
-		key, defaultDir = "PI_CODING_AGENT_DIR", ".pi/agent"
-		files = []string{"auth.json", "models.json", "settings.json", "skills", "extensions", "prompts", "AGENTS.md", "themes"}
-	default:
+	key, defaultDir, files := cliStateManifest(name)
+	if key == "" {
 		return "", "", "", nil
 	}
 	src, err := cliStateSource(key, defaultDir)
@@ -73,6 +62,23 @@ func provisionCLI(name string, argv []string, create func() (string, error)) (st
 		return "", "", "", err
 	}
 	return key, state, note, nil
+}
+
+// cliStateManifest is the single mapping from one supported private CLI to
+// its identity environment key, default host state directory and manifest
+// entries. Both provisioning (installCLIState links) and the launch read
+// grants (#1016) derive from it, so the granted identity configuration is
+// exactly what the private state actually links.
+func cliStateManifest(name string) (key, defaultDir string, files []string) {
+	switch name {
+	case nativeCLICodex:
+		return "CODEX_HOME", ".codex", []string{"auth.json", "config.toml", "skills", "AGENTS.md", "hooks.json", "rules", "prompts"}
+	case nativeCLIClaude:
+		return "CLAUDE_CONFIG_DIR", ".claude", []string{"settings.json", ".credentials.json", "skills", "hooks", "commands", "CLAUDE.md", "agents", "plugins", "rules"}
+	case nativeCLIPi:
+		return "PI_CODING_AGENT_DIR", ".pi/agent", []string{"auth.json", "models.json", "settings.json", "skills", "extensions", "prompts", "AGENTS.md", "themes"}
+	}
+	return "", "", nil
 }
 
 func cliStateSource(key, defaultDir string) (string, error) {

@@ -619,11 +619,30 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 		startFailure(err)
 		return "", err
 	}
+	// Explicit Go/Node toolchain entry (#1019): resolve only when the
+	// command names a managed family; every other command runs untouched.
+	// The stage dir is part of the final writable set, so the release
+	// guard sees it too; the launch argv pins the resolved entry binary.
+	var stageWritable []string
+	if stageDir != "" {
+		stageWritable = []string{stageDir}
+	}
+	launchArgv, toolEnv, closeTools, terr := t.toolchainEnv(ctx, argv, wt, filepath.Join(t.dir, "tmp", "@checks"), env, stageWritable)
+	if terr != nil {
+		startFailure(terr)
+		return "", terr
+	}
+	defer closeTools()
+	// The additions override ambient keys (PATH, HOME, config, TMPDIR): the
+	// base environment and memberEnv may already carry them, and the command
+	// must see exactly one value. The writable set stays the member/task
+	// additions' — the ambient base never narrows or widens it.
+	env = append(overrideEnv(env, toolEnv), toolEnv...)
 	writable := writableDirs(env)
 	if stageDir != "" {
 		writable = append(writable, stageDir)
 	}
-	cmd, waitStarted, err := build(ctx, argv, wt, writable, append(append(checkBaseEnv(), env...), stageEnv...), false)
+	cmd, waitStarted, err := build(ctx, launchArgv, wt, writable, append(overrideEnv(checkBaseEnv(), toolEnv), append(env, stageEnv...)...), false)
 	if err != nil {
 		startFailure(err)
 		return "", err
@@ -634,7 +653,7 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 	startedProc := false
 	var waitErr error
 	var drain drainResult
-	toolName := filepath.Base(diagArgvOf(cmd, argv)[0])
+	toolName := filepath.Base(diagArgvOf(cmd, launchArgv)[0])
 	if testRun != nil {
 		testRun.started = time.Now().Truncate(time.Second)
 	}

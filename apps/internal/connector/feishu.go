@@ -144,6 +144,14 @@ type feishuHub struct {
 	// authorization input.
 	namesMu sync.Mutex
 	names   map[string]fsNameCache
+
+	// #958 delivery-summary send serialization: one mutex per stable send
+	// key so two concurrent dispatches of the same settled group take
+	// turns locally — the late entrant re-reads the confirmed slot under
+	// the engine lock and exits without a second POST. The provider's
+	// uuid dedup stays the fallback for restart-time unknown outcomes.
+	deliverySerialMu sync.Mutex
+	deliverySerials  map[string]*sync.Mutex
 }
 
 func newFeishuHub(eng *Engine, cfg FeishuConfig) *feishuHub {
@@ -191,6 +199,9 @@ func newFeishuHub(eng *Engine, cfg FeishuConfig) *feishuHub {
 	}); ok {
 		p.OnProgress(h.onProgress)
 	}
+	// #958: the Feishu hub is the delivery-summary consumer for every
+	// original topic its settlement engine settles.
+	eng.AddDeliveryNotifier(h)
 	h.recoverAuditAttempts()
 	if cfg.socketChat == "" {
 		h.restore()
