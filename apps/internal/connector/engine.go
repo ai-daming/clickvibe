@@ -110,6 +110,12 @@ type ConvView struct {
 	// recent 8), so adapters render per-start progress without overwriting.
 	ActiveScope *ActiveScope `json:"active_scope,omitempty"`
 	StartGroups []StartGroup `json:"start_groups,omitempty"`
+	// DeliverySummaries (#958) carries each settled start group's rendered
+	// delivery summary for the Web requirement dialog, keyed by the exact
+	// group identity and facts version. Server-rendered deterministic text:
+	// the client only displays it and never recomputes a count or a
+	// deployment fact. Absent when no group has a delivered summary.
+	DeliverySummaries []RenderedDelivery `json:"delivery_summaries,omitempty"`
 	// Round is the last intake round's live action stream, including its
 	// terminal state; nil when no round ran in this process. Runtime-only:
 	// a restart mid-round leaves nothing running, so no channel can stay
@@ -138,6 +144,11 @@ type Engine struct {
 	// e.mu → roundMu order.
 	roundMu sync.Mutex
 
+	// settleWg tracks in-flight settleOnGroupDone passes so a caller can
+	// wait for the scheduled passes to finish (a deterministic test quiesce,
+	// not a behavior switch). Add/Done happen only in settleOnGroupDone.
+	settleWg sync.WaitGroup
+
 	secrets  []string
 	logf     func(string, ...any) // per-engine log sink; the global logger stays untouched for parallel tests
 	mu       sync.Mutex
@@ -155,6 +166,13 @@ type Engine struct {
 	// representation that boundary logic reads. nil (p2p hub setups, tests)
 	// keeps tail-only labels.
 	fsDisplayNames func(appID, chat string) map[string]string
+
+	// delivery (#958) holds the registered delivery-summary consumers;
+	// dispatch happens strictly outside e.mu (see summary_958.go).
+	delivery deliveryNotifiers
+	// evidence (#958) is the optional conditional evidence read boundary;
+	// set once at wiring time, called only outside the state lock.
+	evidence protocol.DeliveryEvidenceReader
 }
 
 func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
@@ -198,6 +216,33 @@ func newEngine(desk protocol.Desk, cfg Config) (*Engine, error) {
 	if archiveEnabled {
 		e.reconcileArchiveLocked()
 	}
+	// #958: the conditional evidence read boundary is installed here from
+	// the one production implementation — the Desk is the in-process
+	// Server, whose projection answers the batch read directly — so every
+	// default-constructed engine settles with real evidence without any
+	// manual registration. Assigned strictly before any recovery or wake
+	// hook can fire below; a Desk without the capability (tests, fakes)
+	// keeps the explicit-gap behaviour instead.
+	if r, ok := desk.(protocol.DeliveryEvidenceReader); ok {
+		e.evidence = r
+	}
+	// #958 shared wake: the engine owns the settlement triggers. A desk
+	// that reports committed decision transitions per (project, issue) —
+	// the in-process Server fires from progressChanged, covering Web-only
+	// and Feishu alike, including the Act cancel path that releases
+	// without an active lease and never emits an issue message — is the
+	// preferred wake; a desk without the capability falls back to its own
+	// issue-message events. Both hooks only schedule their own goroutine:
+	// the desk's event chain never waits on settlement network reads.
+	if d, ok := desk.(decisionEventSource); ok {
+		d.OnDecisionEvent(e.settleOnDecisionEvent)
+	} else {
+		desk.OnIssueMessage(e.settleOnIssueEvent)
+	}
+	// #958: the Web requirement dialog is a delivery-summary consumer from
+	// the start, exactly like the Feishu hub registers itself in
+	// newFeishuHub (eng.AddDeliveryNotifier).
+	e.registerWebDelivery()
 	e.recoverAuditOnStartup()
 	return e, nil
 }
@@ -712,6 +757,10 @@ func convView(e *Engine, c *conversation) *ConvView {
 	if n := len(c.StartGroups); n > 0 {
 		v.StartGroups = append([]StartGroup(nil), c.StartGroups[max(0, n-8):]...)
 	}
+	// #958: the Web dialog reads the settled start groups' rendered
+	// delivery summaries straight off the conversation view (existing
+	// refresh), never a new page or a second endpoint.
+	v.DeliverySummaries = e.DeliverySummariesForView(c)
 	return v
 }
 
@@ -1230,8 +1279,20 @@ func (e *Engine) reuseLocked(ctx context.Context, user, convID string, version i
 		Action: "reuse", Actor: user, DraftVersion: version,
 		Issue: item.Issue.ID, RequestID: d.RequestID, Outcome: "reused",
 	}, conv.UpdatedAt)
+	// #958: an adopted issue is a real delivery the settle pass must see;
+	// its durable single-item group rides the same persist as the reuse.
+	appended := appendSingleStartGroupLocked(conv, d.RequestID, item.Issue.Title, item.Issue.ID, true, conv.DevRound, conv.UpdatedAt)
 	if err := e.saveLocked(); err != nil {
+		if appended {
+			dropSingleStartGroupLocked(conv, d.RequestID)
+		}
 		return protocol.Item{}, err
+	}
+	// #958: same trigger as the create path — the reuse of an already
+	// desk-closed issue has no later decision event, so the settle pass
+	// must run now, through the shared idempotent wake.
+	if appended {
+		e.settleOnGroupDone(conv.ID)
 	}
 	return item, nil
 }

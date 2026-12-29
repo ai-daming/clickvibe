@@ -65,6 +65,7 @@ type webDesk957 struct {
 	server  *server.Server
 	archive string
 	api     *httptest.Server
+	eng     *Engine // the Connector engine behind api, for durable-fact reads
 }
 
 func newWebDesk957(t *testing.T, h any, fn discussFunc) *webDesk957 {
@@ -108,7 +109,8 @@ func newWebDesk957(t *testing.T, h any, fn discussFunc) *webDesk957 {
 	}
 	api := httptest.NewServer(handler)
 	t.Cleanup(api.Close)
-	return &webDesk957{t: t, host: real, server: srv, archive: archive, api: api}
+	eng := handler.eng
+	return &webDesk957{t: t, host: real, server: srv, archive: archive, api: api, eng: eng}
 }
 
 // webTalk957 drives one production talk round over the real HTTP API and

@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -20,13 +22,55 @@ import (
 // cardFake is a fake Feishu endpoint capturing interactive cards and notices.
 type cardPost struct {
 	uuid, root, cardRaw string
-	msgID               string // the platform-assigned message id of this delivered card
+	msgID               string    // the platform-assigned message id of this delivered card
+	at                  time.Time // the platform create time of this delivered message
 }
 
 type cardFake struct {
-	mu          sync.Mutex
-	fail        bool
-	failStatus  int // HTTP status used when fail is set (0 means 500)
+	mu         sync.Mutex
+	fail       bool
+	failStatus int // HTTP status used when fail is set (0 means 500)
+	// deliverThenFail makes the POST handler record the card into the chat
+	// history (the platform processed the request) and then answer 503, so
+	// the client's receipt is lost while the card was actually delivered.
+	deliverThenFail bool
+	// histDenied makes the GET history/detail endpoints answer 403: the
+	// bounded fact-check has no read capability and nothing about the
+	// receipt is provable.
+	histDenied bool
+	// corruptCreateTime makes the thread listing emit an unparsable create
+	// time, so no entry's window membership can be proven.
+	corruptCreateTime bool
+	// forceHasMore makes the thread listing always report another page, so
+	// the bounded scan runs into its page cap.
+	forceHasMore bool
+	// rootWithoutThread makes the message detail answer thread_id "" for
+	// every root: the thread cannot be addressed.
+	rootWithoutThread bool
+	// rootChatID, when set, is the chat_id the message detail reports for
+	// the root (the real interface field the fact-check validates the
+	// root's conversation against). Empty: the field is omitted.
+	rootChatID string
+	// forcePageSize, when > 0, caps the listing's server-side page size
+	// below the client's request, so one listing turns into several real
+	// pages the client must follow through page_token.
+	forcePageSize int
+	// hasMoreNoToken makes the listing report has_more=true without a
+	// page_token: an answer that proves nothing about completeness.
+	hasMoreNoToken bool
+	// stripSender makes the thread listing omit the sender identity on
+	// every entry: a suspect entry no send-side proof can rest on.
+	stripSender bool
+	// blankMessageID makes the thread listing report an empty message_id
+	// on every entry.
+	blankMessageID bool
+	// threadQ and chatQ record the query of every history listing request
+	// in order: "thread" entries from thread-container reads, "chat"
+	// entries from chat-container reads.
+	threadQ, chatQ []url.Values
+	// history records the interactive cards the platform actually holds,
+	// serving the GET /open-apis/im/v1/messages fact-check endpoint.
+	history     []cardPost
 	patchFail   bool
 	patchStatus int // HTTP status used when patchFail is set (0 means 503, i.e. outcome unknown)
 	// patchFailIDs fails PATCHes to exactly these message ids, so a fixture
@@ -37,6 +81,12 @@ type cardFake struct {
 	replyRoots   chan string
 	cards        chan cardPost
 	replies      chan string
+	// reacts records completion reactions as "<messageID>\x00<emoji>":
+	// the Reactions API is a distinct endpoint the messages prefix pattern
+	// would otherwise swallow as an empty notice, so the fixture must
+	// register it explicitly to let tests tell a DONE reaction from a
+	// delivered card.
+	reacts chan string
 	// patchGate, when set, holds every PATCH response open until the gate is
 	// closed (the handler also bails out if the request context dies), so a
 	// test can deliver traffic while a patch is provably still in flight.
@@ -44,7 +94,7 @@ type cardFake struct {
 }
 
 func newCardFake() *cardFake {
-	return &cardFake{patches: make(chan cardPost, 16), replyRoots: make(chan string, 16), cards: make(chan cardPost, 16), replies: make(chan string, 16)}
+	return &cardFake{patches: make(chan cardPost, 16), replyRoots: make(chan string, 16), cards: make(chan cardPost, 16), replies: make(chan string, 16), reacts: make(chan string, 16)}
 }
 
 func (f *cardFake) server(t *testing.T) *httptest.Server {
@@ -66,23 +116,34 @@ func (f *cardFake) server(t *testing.T) *httptest.Server {
 		}
 		f.mu.Lock()
 		fail := f.fail
+		deliverThenFail := f.deliverThenFail
 		f.sent++
 		// The platform assigns a fresh message id to every delivered message;
 		// a retry after a failure must ride on a card that was really sent.
 		msgID := fmt.Sprintf("om_card%d", f.sent)
+		root := strings.Split(strings.Trim(r.URL.Path, "/"), "/")[4]
+		if req.MsgType == "interactive" && (deliverThenFail || !fail) {
+			// The platform processed the request: the card is in the thread
+			// history whether or not the client ever learns the receipt.
+			f.history = append(f.history, cardPost{uuid: req.UUID, root: root, cardRaw: req.Content, msgID: msgID, at: time.Now()})
+		}
 		f.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		if fail {
 			status := f.failStatus
 			if status == 0 {
-				status = http.StatusInternalServerError
+				if deliverThenFail {
+					status = http.StatusServiceUnavailable
+				} else {
+					status = http.StatusInternalServerError
+				}
 			}
 			w.WriteHeader(status)
 			fmt.Fprint(w, `{"code":1,"msg":"boom from fake"}`)
 			return
 		}
 		if req.MsgType == "interactive" {
-			f.cards <- cardPost{uuid: req.UUID, root: strings.Split(strings.Trim(r.URL.Path, "/"), "/")[4], cardRaw: req.Content, msgID: msgID}
+			f.cards <- cardPost{uuid: req.UUID, root: root, cardRaw: req.Content, msgID: msgID}
 		} else {
 			var obj struct {
 				Text string `json:"text"`
@@ -94,6 +155,185 @@ func (f *cardFake) server(t *testing.T) *httptest.Server {
 			f.replies <- obj.Text
 		}
 		fmt.Fprintf(w, `{"code":0,"data":{"message_id":%q}}`, msgID)
+	})
+	mux.HandleFunc("GET /open-apis/im/v1/messages/{id}", func(w http.ResponseWriter, r *http.Request) {
+		// Message detail: the verified root read the thread id is resolved
+		// from (the message id is not the thread id).
+		f.mu.Lock()
+		denied, noThread := f.histDenied, f.rootWithoutThread
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if denied {
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"code":99991679,"msg":"no detail permission"}`)
+			return
+		}
+		threadID := ""
+		if !noThread {
+			// A thread id is a distinct platform id, never the message id.
+			threadID = "ot_" + r.PathValue("id")
+		}
+		f.mu.Lock()
+		chatID := f.rootChatID
+		f.mu.Unlock()
+		if chatID == "" {
+			fmt.Fprintf(w, `{"code":0,"data":{"items":[{"message_id":%q,"thread_id":%q}]}}`, r.PathValue("id"), threadID)
+			return
+		}
+		fmt.Fprintf(w, `{"code":0,"data":{"items":[{"message_id":%q,"thread_id":%q,"chat_id":%q}]}}`,
+			r.PathValue("id"), threadID, chatID)
+	})
+	mux.HandleFunc("GET /open-apis/im/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		f.mu.Lock()
+		denied, corrupt, more := f.histDenied, f.corruptCreateTime, f.forceHasMore
+		hasMoreNoToken, stripSender, blankID := f.hasMoreNoToken, f.stripSender, f.blankMessageID
+		forceCap := f.forcePageSize
+		switch q.Get("container_id_type") {
+		case "thread":
+			f.threadQ = append(f.threadQ, q)
+		case "chat":
+			f.chatQ = append(f.chatQ, q)
+		}
+		hist := append([]cardPost(nil), f.history...)
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if denied {
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"code":99991679,"msg":"no history permission"}`)
+			return
+		}
+		type sender struct {
+			ID         string `json:"id"`
+			SenderType string `json:"sender_type"`
+		}
+		type item struct {
+			MessageID  string `json:"message_id"`
+			RootID     string `json:"root_id"`
+			ThreadID   string `json:"thread_id"`
+			MsgType    string `json:"msg_type"`
+			CreateTime string `json:"create_time"`
+			Body       struct {
+				Content string `json:"content"`
+			} `json:"body"`
+			Sender sender `json:"sender"`
+		}
+		type resp struct {
+			Code int `json:"code"`
+			Data struct {
+				Items     []item `json:"items"`
+				HasMore   bool   `json:"has_more"`
+				PageToken string `json:"page_token"`
+			} `json:"data"`
+		}
+		out := resp{}
+		out.Data.Items = []item{} // the real listing always carries an items array
+		// Real contract: the listing returns the platform's CONVERTED content
+		// unless the caller explicitly requests the original card body via
+		// card_msg_content_type=user_card_content — the default answer can
+		// never semantically match the card the send carried.
+		origCard := q.Get("card_msg_content_type") == "user_card_content"
+		content := func(raw string) string {
+			if origCard {
+				return raw
+			}
+			b, _ := json.Marshal(map[string]string{"text_plaintext": "【卡片】" + raw})
+			return string(b)
+		}
+		switch q.Get("container_id_type") {
+		case "chat":
+			// Real contract: the chat history of a normal group returns ONLY
+			// thread roots — never the replies inside a thread.
+			for _, hp := range hist {
+				if hp.root != "" {
+					continue
+				}
+				it := item{MessageID: hp.msgID, MsgType: "interactive", Sender: sender{ID: "cli_card", SenderType: "app"}}
+				it.Body.Content = content(hp.cardRaw)
+				out.Data.Items = append(out.Data.Items, it)
+			}
+		case "thread":
+			// The thread container does not support server-side time filters.
+			if q.Has("start_time") || q.Has("end_time") {
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, `{"code":1,"msg":"time filter unsupported"}`)
+				return
+			}
+			for _, hp := range hist {
+				if "ot_"+hp.root != q.Get("container_id") {
+					continue
+				}
+				var it item
+				it.RootID, it.ThreadID, it.MsgType = hp.root, "ot_"+hp.root, "interactive"
+				if !blankID {
+					it.MessageID = hp.msgID
+				}
+				it.Body.Content = content(hp.cardRaw)
+				if !stripSender {
+					it.Sender = sender{ID: "cli_card", SenderType: "app"}
+				}
+				it.CreateTime = "bogus"
+				if !corrupt {
+					it.CreateTime = strconv.FormatInt(hp.at.UnixMilli(), 10)
+				}
+				out.Data.Items = append(out.Data.Items, it)
+			}
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"code":1,"msg":"bad container"}`)
+			return
+		}
+		// Real paging: serve at most the effective page size per page and
+		// hand out a page_token for the rest, so the client must follow the
+		// pagination through to reach later entries.
+		pageSize := 50
+		if n, err := strconv.Atoi(q.Get("page_size")); err == nil && n > 0 && n < pageSize {
+			pageSize = n
+		}
+		if forceCap > 0 && forceCap < pageSize {
+			pageSize = forceCap
+		}
+		start := 0
+		if pt := q.Get("page_token"); pt != "" {
+			if n, err := strconv.Atoi(strings.TrimPrefix(pt, "off_")); err == nil && n >= 0 {
+				start = n
+			}
+		}
+		total := len(out.Data.Items)
+		if start+pageSize < total || (start > 0 && start < total) {
+			end := start + pageSize
+			if end > total {
+				end = total
+			}
+			out.Data.Items = out.Data.Items[start:end]
+			if end < total {
+				out.Data.HasMore = true
+				out.Data.PageToken = "off_" + strconv.Itoa(end)
+			}
+		}
+		if more {
+			out.Data.HasMore = true
+			out.Data.PageToken = "p2"
+		}
+		if hasMoreNoToken {
+			out.Data.HasMore = true
+			out.Data.PageToken = ""
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	})
+	mux.HandleFunc("POST /open-apis/im/v1/messages/{id}/reactions", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ReactionType struct {
+				EmojiType string `json:"emoji_type"`
+			} `json:"reaction_type"`
+		}
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 8<<10))
+		if err := json.Unmarshal(raw, &req); err != nil || req.ReactionType.EmojiType == "" {
+			t.Errorf("bad reaction envelope: %v", err)
+		}
+		f.reacts <- r.PathValue("id") + "\x00" + req.ReactionType.EmojiType
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"code":0,"data":{"reaction_id":"re_1"}}`)
 	})
 	mux.HandleFunc("PATCH /open-apis/im/v1/messages/{id}", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -162,7 +402,64 @@ func checkReadOnlyCard(t *testing.T, raw string) {
 	}
 }
 
-func (f *cardFake) setFail(v bool) { f.mu.Lock(); f.fail = v; f.mu.Unlock() }
+func (f *cardFake) setFail(v bool) { f.mu.Lock(); f.deliverThenFail, f.fail = false, v; f.mu.Unlock() }
+
+// setDeliverThenFail records every interactive POST into the chat history
+// (the platform processed it) and answers 503: the receipt is unknown while
+// the card may have been delivered.
+func (f *cardFake) setDeliverThenFail(v bool) {
+	f.mu.Lock()
+	f.fail, f.deliverThenFail = v, v
+	f.mu.Unlock()
+}
+
+// setHistDenied makes the bounded history/detail fact-check fail with 403.
+func (f *cardFake) setHistDenied(v bool) { f.mu.Lock(); f.histDenied = v; f.mu.Unlock() }
+
+// setCorruptCreateTime makes the thread listing emit unparsable create
+// times: no entry's window membership is provable.
+func (f *cardFake) setCorruptCreateTime(v bool) { f.mu.Lock(); f.corruptCreateTime = v; f.mu.Unlock() }
+
+// setForceHasMore makes the thread listing always report another page, so
+// the bounded scan runs into its page cap.
+func (f *cardFake) setForceHasMore(v bool) { f.mu.Lock(); f.forceHasMore = v; f.mu.Unlock() }
+
+// setRootWithoutThread makes the message detail answer an empty thread id:
+// the topic's thread cannot be addressed.
+func (f *cardFake) setRootWithoutThread(v bool) { f.mu.Lock(); f.rootWithoutThread = v; f.mu.Unlock() }
+
+// setRootChatID sets the chat_id the message detail reports for the root.
+func (f *cardFake) setRootChatID(id string) { f.mu.Lock(); f.rootChatID = id; f.mu.Unlock() }
+
+// setForcePageSize caps the listing's server-side page size.
+func (f *cardFake) setForcePageSize(n int) { f.mu.Lock(); f.forcePageSize = n; f.mu.Unlock() }
+
+// setHasMoreNoToken makes the listing report has_more=true with no
+// page_token: an answer proving nothing about completeness.
+func (f *cardFake) setHasMoreNoToken(v bool) { f.mu.Lock(); f.hasMoreNoToken = v; f.mu.Unlock() }
+
+// setStripSender makes the thread listing omit sender identities.
+func (f *cardFake) setStripSender(v bool) { f.mu.Lock(); f.stripSender = v; f.mu.Unlock() }
+
+// setBlankMessageID makes the thread listing report empty message ids.
+func (f *cardFake) setBlankMessageID(v bool) { f.mu.Lock(); f.blankMessageID = v; f.mu.Unlock() }
+
+// ageHistory shifts every recorded history create time by d (negative
+// backdates), modeling entries delivered before the reservation window.
+func (f *cardFake) ageHistory(d time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.history {
+		f.history[i].at = f.history[i].at.Add(d)
+	}
+}
+
+// historyQueries snapshots the recorded thread/chat listing queries.
+func (f *cardFake) historyQueries() (threadQ, chatQ []url.Values) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]url.Values(nil), f.threadQ...), append([]url.Values(nil), f.chatQ...)
+}
 
 // setPatchFailID fails every PATCH to exactly this message id while set.
 func (f *cardFake) setPatchFailID(id string, fail bool) {
