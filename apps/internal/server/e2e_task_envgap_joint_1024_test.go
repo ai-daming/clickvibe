@@ -187,11 +187,11 @@ func gapJointLease(t *testing.T, s *Server, key string) *lease {
 // and reports the typed wire result (controlled producer, declared, in
 // the real producer's own echo shape for this run: an unfinished
 // snapshot has no confirmed candidate, so the head stays empty). The
-// Server settles the typed unconfirmed handoff, pins the scene to the
-// reporting machine, blocks every other machine while the record is
-// fresh — across a Server restart — and hands the issue back to the
-// named machine with the exact saved progress once its environment
-// backoff runs out: same issue, same ref, a fresh lease.
+// Server settles the typed unconfirmed handoff paused: the scene stays
+// pinned to the reporting machine, no machine — not the named one after
+// any backoff window, not another one, not across a Server restart —
+// receives the issue automatically, and only the human resume entry
+// hands it back out, with the exact saved progress on a fresh lease.
 func TestJointTaskEnvGap1024NodeExecuteUnconfirmedHandoff(t *testing.T) {
 	s, _, pr, _ := setup(t, false)
 	pr = taskChecks(t, s, pr)
@@ -360,6 +360,9 @@ fi
 	if d.EnvGap == nil || d.EnvGap.RunnerID != machineA || !d.EnvGap.Unconfirmed {
 		t.Fatalf("the record must pin the scene to machine %q as unconfirmed: %+v", machineA, d.EnvGap)
 	}
+	if d.Hold != "paused" {
+		t.Fatalf("the unconfirmed handoff must settle paused for the human resume entry, got hold %q", d.Hold)
+	}
 	if key := s.issueLeaseKey(pr.Name, jobA.Issue.ID); key != "" {
 		t.Fatalf("the claim must be released, got %q", key)
 	}
@@ -373,27 +376,32 @@ fi
 	url2 := gapE2ERun(t, restart(t, s, pr))
 	gapE2EExpectNoWork(t, url2, "4444444444444444", nil)
 	gapE2EExpectNoWork(t, url2, machineA, nil)
-	// After the backoff the named machine re-judges first: it is freed
-	// ahead of every other machine and the saved progress travels with
-	// the dispatch — same issue, same ref, a fresh lease. The clock
-	// advance applies to the restarted Server instance the claims poll.
+	// The pause has no schedule: after any backoff window — on the
+	// restarted Server instance the claims poll — neither the named
+	// machine nor any other receives the issue automatically.
 	sRestarted := restart(t, s, pr)
-	advanceClock(t, sRestarted, d.Wait.Next.Sub(sRestarted.now())+time.Second)
+	advanceClock(t, sRestarted, 2*time.Minute)
 	url2 = gapE2ERun(t, sRestarted)
+	gapE2EExpectNoWork(t, url2, machineA, nil)
+	gapE2EExpectNoWork(t, url2, "4444444444444444", nil)
+
+	// The human resume entry is the only way back: normal claiming
+	// resumes and the saved progress travels with the dispatch — same
+	// issue, same ref, a fresh lease.
+	if err := sRestarted.Act(ctx, p.Action{Action: "resume", Project: pr.Name, Issue: jobA.Issue.ID}); err != nil {
+		t.Fatalf("human resume: %v", err)
+	}
 	jobB := gapJointClaim(t, url2, machineA)
 	if jobB.Claim == "" {
-		t.Fatalf("the named machine received no dispatch after its backoff")
+		t.Fatalf("the resumed issue received no dispatch")
 	}
 	if jobB.Issue.ID != jobA.Issue.ID || jobB.Claim == jobA2.Claim {
-		t.Fatalf("the re-judged dispatch = issue %+v claim %q, want the same issue on a fresh lease", jobB.Issue, jobB.Claim)
+		t.Fatalf("the resumed dispatch = issue %+v claim %q, want the same issue on a fresh lease", jobB.Issue, jobB.Claim)
 	}
 	if jobB.Progress == nil || jobB.Progress.Version != version ||
 		jobB.Progress.Base != jobA2.Progress.Base || jobB.Progress.Digest != jobA2.Progress.Digest {
-		t.Fatalf("the re-judged dispatch must carry the same saved progress %+v, want version %s", jobB.Progress, version)
+		t.Fatalf("the resumed dispatch must carry the same saved progress %+v, want version %s", jobB.Progress, version)
 	}
-	// Another machine stays pinned out until the scene holder's round
-	// actually moves the record.
-	gapE2EExpectNoWork(t, url2, "4444444444444444", nil)
 	if n := tr.writes(); n != 1 {
 		t.Fatalf("the gap round performed %d result writes, want exactly the one settlement", n)
 	}

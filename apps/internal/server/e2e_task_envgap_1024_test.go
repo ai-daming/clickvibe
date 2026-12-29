@@ -238,10 +238,10 @@ func TestE2ETaskEnvGapConfirmedHandoffHTTP(t *testing.T) {
 // TestE2ETaskEnvGapUnconfirmedTypedEnvWaitHTTP proves the typed
 // unconfirmed-handoff settlement over the real transport: a check-stage
 // gap with an unreported live workspace (empty head) settles as a typed
-// environment wait — never a model failure — the scene is pinned to the
-// reporting machine, no other machine receives the issue while the
-// record is fresh, and the named machine re-judges after its own
-// environment backoff.
+// environment wait held paused — never a model failure — the scene is
+// pinned to the reporting machine, no machine receives the issue
+// automatically (no backoff schedule, no restart, no changed clock),
+// and only the human resume entry hands it back out.
 func TestE2ETaskEnvGapUnconfirmedTypedEnvWaitHTTP(t *testing.T) {
 	t.Parallel()
 	s, _, pr, _ := setup(t, false)
@@ -263,21 +263,29 @@ func TestE2ETaskEnvGapUnconfirmedTypedEnvWaitHTTP(t *testing.T) {
 	if d.EnvGap == nil || d.EnvGap.RunnerID != "1111111111111111" || !d.EnvGap.Unconfirmed {
 		t.Fatalf("the record must pin the scene to the reporting machine: %+v", d.EnvGap)
 	}
-	if key := s.issueLeaseKey(pr.Name, j.Issue.ID); key != "" {
-		t.Fatalf("the settlement must release the claim for its own pacing, got %q", key)
+	if d.Hold != "paused" {
+		t.Fatalf("the unconfirmed handoff must settle paused, got hold %q", d.Hold)
 	}
-	// While the record is fresh no machine receives the work: the scene
-	// stays with the reporting Runner, nothing re-dispatches, and no
-	// lossless recovery is claimed anywhere on the wire.
+	if key := s.issueLeaseKey(pr.Name, j.Issue.ID); key != "" {
+		t.Fatalf("the settlement must release the claim, got %q", key)
+	}
+	// No machine receives the work automatically — no backoff schedule,
+	// no restart, no changed clock re-dispatches a paused issue.
 	gapE2EExpectNoWork(t, url, "2222222222222222", nil)
 	gapE2EExpectNoWork(t, url, "1111111111111111", gapE2EObservation())
-	// After the environment backoff the named machine re-judges first.
-	advanceClock(t, s, d.Wait.Next.Sub(s.now())+time.Second)
+	url = gapE2ERun(t, restart(t, s, pr))
+	advanceClock(t, s, 2*time.Minute)
+	gapE2EExpectNoWork(t, url, "2222222222222222", nil)
+	gapE2EExpectNoWork(t, url, "1111111111111111", gapE2EObservation())
+	// The human resume entry is the only way back; normal claiming
+	// resumes from there.
+	if err := s.Act(ctx, p.Action{Action: "resume", Project: pr.Name, Issue: j.Issue.ID}); err != nil {
+		t.Fatalf("human resume: %v", err)
+	}
 	j2 := gapE2EExpectWork(t, url, "1111111111111111", gapE2EObservation())
 	if j2.Issue.ID != j.Issue.ID || j2.Claim == j.Claim {
-		t.Fatalf("the re-judged dispatch = %+v, want the same issue on a fresh lease", j2.Issue)
+		t.Fatalf("the resumed dispatch = %+v, want the same issue on a fresh lease", j2.Issue)
 	}
-	gapE2EExpectNoWork(t, url, "2222222222222222", nil)
 }
 
 // TestE2ETaskEnvGapLateRunnerHTTP proves acceptance item 4: after the
