@@ -62,6 +62,19 @@ func PlatformHooks() Hooks {
 	}
 }
 
+// EntryHooks composes every hook this build ships for the standalone
+// initialization entry: the platform, root, space and isolation components
+// plus the tool components (Git, CLI runtime, model CLI, hosting client).
+// The production entry registers exactly this map; tests compare against
+// its parts so readiness is never claimed without the real probes.
+func EntryHooks() Hooks {
+	hooks := PlatformHooks()
+	for comp, hook := range ToolHooks() {
+		hooks[comp] = hook
+	}
+	return hooks
+}
+
 // checkPlatform reports the host's operating system and architecture. The
 // component is ready whenever the report succeeds: platform is a fact the
 // customer matches their downloaded artifact set against, not a deficiency.

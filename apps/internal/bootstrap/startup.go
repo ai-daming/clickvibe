@@ -202,6 +202,21 @@ func psQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
+// StartupPathRejections returns the verified tool directories the startup
+// PATH had to reject for one run's results: non-empty only when the run is
+// verified ready but a ready component's verified directory carries the
+// target shell's path-list separator, so no startup command can be emitted.
+// The caller reports the recovery note and treats the outcome as
+// needs-action instead of silently presenting a command that would fall
+// back to an unverified ambient binary.
+func StartupPathRejections(results []CheckResult) []RejectedToolDir {
+	if Summarize(results) != RecoveryReady {
+		return nil
+	}
+	_, rejected := VerifiedToolDirs(results)
+	return rejected
+}
+
 // WriteStartupCommands prints the ready-to-copy startup commands for the
 // selected services when the run is verified ready. It writes nothing for an
 // incomplete or needs-action run, and it never starts a service or changes

@@ -402,9 +402,25 @@ func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool, priorAdd
 				npmVersion = setNPMEvidence(ctx, req, tool, filepath.Dir(host))
 			}
 		}
+		// A compatible binary resolved from inside the caller's managed cache
+		// layout is the entry's own verified release, not an arbitrary host
+		// install (#1023): carry the release directory so the macOS default-deny
+		// boundary grants the exact validated payload recursively instead of
+		// only the entry file. Prepare normalizes the release the same way it
+		// normalizes a provisioned one.
+		release := ""
+		source := SourceHost
+		if req.Cache != nil && req.Normalize != nil {
+			if _, root, _ := req.Cache(); root != "" {
+				if dir := cacheReleaseDir(hostEntry, root, tool); dir != "" {
+					release = dir
+					source = SourceManaged
+				}
+			}
+		}
 		return Selection{
 			Tool: tool, Version: target, ActualVersion: hostVersion, NPMVersion: npmVersion,
-			Source: SourceHost, Entry: hostEntry, Env: add,
+			Source: source, Entry: hostEntry, Release: release, Env: add,
 		}, nil, nil
 	}
 	if hostNPMRejected {

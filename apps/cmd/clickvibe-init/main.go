@@ -39,7 +39,7 @@ func main() {
 		return
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	code := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr, bootstrap.Hooks{})
+	code := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr, bootstrap.EntryHooks())
 	stop()
 	os.Exit(code)
 }
@@ -51,7 +51,7 @@ const (
 	ExitError       = 1 // an error stopped the entry (reported on stderr; re-run to resume)
 	ExitUsage       = 2 // unexpected arguments
 	ExitInterrupted = 3 // the customer exited or the run was cancelled (re-run to resume)
-	ExitNeedsAction = 4 // one or more required components need an action (see their recovery hints)
+	ExitNeedsAction = 4 // a component needs an action, or a verified tool directory cannot be placed on the service PATH (see its recovery hint)
 	ExitUnknown     = 5 // one or more checks are not implemented in this build (readiness unknown)
 )
 
@@ -86,6 +86,10 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 	}
 	switch bootstrap.Summarize(results) {
 	case bootstrap.RecoveryReady:
+		if rejected := bootstrap.StartupPathRejections(results); len(rejected) > 0 {
+			fmt.Fprintf(errOut, "%s: startup commands are withheld: %s's verified directory cannot be placed on the service PATH (see the note in the report); fix the named directory's location, then re-run this entry to re-check\n", bootstrap.EntryName(), rejected[0].Component)
+			return ExitNeedsAction
+		}
 		return ExitReady
 	case bootstrap.RecoveryNeedsAction:
 		return ExitNeedsAction

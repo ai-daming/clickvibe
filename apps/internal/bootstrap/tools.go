@@ -37,7 +37,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
@@ -51,9 +50,6 @@ var (
 	hostGOOS   = runtime.GOOS
 	hostGOARCH = runtime.GOARCH
 )
-
-// probeTimeout bounds one operational version probe of a found tool.
-const probeTimeout = 30 * time.Second
 
 // detailLimit bounds one Detail or RecoveryHint line.
 const detailLimit = 300
