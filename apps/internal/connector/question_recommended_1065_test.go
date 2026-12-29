@@ -643,15 +643,6 @@ func TestPersistedNeedsInputWebReplyRefreshesChoices1065(t *testing.T) {
 	}
 }
 
-type discussionFailDesk struct {
-	*mockDesk
-	err error
-}
-
-func (d *discussionFailDesk) Discussion(ctx context.Context, project, issue string) (protocol.Item, []protocol.Comment, error) {
-	return protocol.Item{}, nil, d.err
-}
-
 type discussionItemDesk struct {
 	*mockDesk
 	item protocol.Item
