@@ -44,6 +44,8 @@ export default function OpsArea({
   boardScope,
   onBoardScopeChange,
   onNavigate,
+  pages,
+  entryLabel = '系统与管理',
 }: {
   onOpenIssue: (project: string, issue: string) => void
   /**
@@ -63,6 +65,13 @@ export default function OpsArea({
   boardScope?: BoardScope
   onBoardScopeChange?: (scope: BoardScope) => void
   onNavigate?: () => void
+  /**
+   * Issue #1081: the subviews the current top-bar entry surfaces. When
+   * absent (direct component use, tests) every subview stays listed.
+   */
+  pages?: readonly OpsSubview[]
+  /** The top-bar entry owning this mounted ops shell (issue #1081). */
+  entryLabel?: string
 }) {
   // The first entry is folded into the initial state so the target subview
   // is the first thing ever mounted — no placeholder subview flashes or
@@ -191,12 +200,16 @@ export default function OpsArea({
     storage: Database,
     usage: ChartNoAxesColumn,
   }
+  // The top-bar entry owns the sidebar: only the subviews its entry
+  // surfaces are listed (issue #1081); without an entry every subview is
+  // listed exactly as before.
+  const tabs = pages ? OPS_SUBVIEWS.filter((t) => pages.includes(t.id)) : OPS_SUBVIEWS
   return (
     <>
       <aside className="cv-side" aria-label="系统导航">
         <div className="cv-group">系统观察</div>
         <div role="tablist" aria-label="运维子视图" aria-orientation="vertical">
-          {OPS_SUBVIEWS.map((t) => {
+          {tabs.map((t) => {
             const Icon = icons[t.id]
             return (
               <button
@@ -219,7 +232,7 @@ export default function OpsArea({
       </aside>
       <main aria-label="运维与观察" className="cv-main">
         <div className="cv-bar">
-          <Server size={17} /> 系统中心 <span>/</span>
+          <Server size={17} /> {entryLabel} <span>/</span>
           <b>{OPS_SUBVIEWS.find((t) => t.id === subview)?.label}</b>
         </div>
         <div className="cv-page">

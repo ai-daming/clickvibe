@@ -349,7 +349,7 @@ export default function OpsLogs({
         <span className="text-xs text-inkMuted" data-testid="logs-scope">
           {lockedProject
             ? `项目观察 · 当前项目：${project || '未选择'}`
-            : `系统中心 · 来源：${project || '全部项目'}`}
+            : `系统与管理 · 来源：${project || '全部项目'}`}
         </span>
       </div>
 

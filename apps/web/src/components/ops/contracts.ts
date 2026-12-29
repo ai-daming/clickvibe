@@ -28,6 +28,47 @@ export const OPS_SUBVIEWS: { id: OpsSubview; label: string }[] = [
   { id: 'usage', label: '模型用量' },
 ]
 
+// Issue #1081: the five-entry top bar. The three daily entries and the two
+// configuration entries each own a subset of the existing ops subviews —
+// the subviews themselves are unchanged, only the entry that surfaces them.
+// The workbench (工作台) hosts the Workspace and 团队与规范 is a shell, so
+// only the three ops entries appear here.
+export type OpsEntry = 'runners' | 'board' | 'system'
+
+export const OPS_ENTRY_LABELS: Record<OpsEntry, string> = {
+  runners: 'Runner 与 Team',
+  board: '留言板',
+  system: '系统与管理',
+}
+
+export const RUNNERS_PAGES: readonly OpsSubview[] = ['runtime', 'runner-team', 'project-runtime']
+export const BOARD_PAGES: readonly OpsSubview[] = ['posts']
+export const SYSTEM_PAGES: readonly OpsSubview[] = ['overview', 'channels', 'audit', 'logs', 'storage', 'usage']
+
+/** The ops subviews surfaced by one top-bar entry. */
+export function entryPages(entry: OpsEntry): readonly OpsSubview[] {
+  return entry === 'runners' ? RUNNERS_PAGES : entry === 'board' ? BOARD_PAGES : SYSTEM_PAGES
+}
+
+const ENTRY_DEFAULT_PAGE: Record<OpsEntry, OpsSubview> = {
+  runners: 'runtime',
+  board: 'posts',
+  system: 'overview',
+}
+
+/** A page the entry cannot show falls back to the entry's default view. */
+export function normalizeEntryPage(entry: OpsEntry, page: OpsSubview): OpsSubview {
+  return entryPages(entry).includes(page) ? page : ENTRY_DEFAULT_PAGE[entry]
+}
+
+/** Which entry owns a subview — App maps locate targets to entries with it. */
+export function entryForPage(page: OpsSubview): OpsEntry {
+  for (const entry of ['runners', 'board', 'system'] as const) {
+    if (entryPages(entry).includes(page)) return entry
+  }
+  return 'system'
+}
+
 export interface BoardScope {
   view: 'posts' | 'members'
   member: string
