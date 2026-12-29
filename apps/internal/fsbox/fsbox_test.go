@@ -236,6 +236,68 @@ func TestArgvReadOnlyFileEntry(t *testing.T) {
 	}
 }
 
+func TestArgvOptionalReadOnlySkipsVanishedEntry(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "bin")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	present := filepath.Join(dir, "present.new")
+	if err := os.WriteFile(present, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "vanished.new")
+	missingLink := filepath.Join(dir, "link.new")
+	if err := os.Symlink(missing, missingLink); err != nil {
+		t.Fatal(err)
+	}
+	argv, err := Argv([]string{"sh"}, Spec{
+		Dir:              t.TempDir(),
+		OptionalReadOnly: []string{present, missing},
+		Symlinks:         []Symlink{{Link: missingLink, Target: missing, Optional: true}},
+	})
+	if err != nil {
+		t.Fatalf("optional grants must skip vanished entry: %v", err)
+	}
+	joined := strings.Join(argv, "\n")
+	if !strings.Contains(joined, "--ro-bind-try\n"+present+"\n"+present) {
+		t.Fatalf("present optional grant must use --ro-bind-try: %v", argv)
+	}
+	if strings.Contains(joined, missing) {
+		t.Fatalf("vanished optional grant or link entered argv: %v", argv)
+	}
+	// Explicit grants remain fail-closed even when a missing path looks
+	// like an opportunistic PATH entry.
+	if _, err := Argv([]string{"sh"}, Spec{Dir: t.TempDir(), ReadOnly: []string{missing}}); err == nil {
+		t.Fatal("explicit read-only grant with missing path must fail closed")
+	}
+	// Optional entries still cannot grant the home directory or an ancestor.
+	if _, err := Argv([]string{"sh"}, Spec{Dir: t.TempDir(), OptionalReadOnly: []string{filepath.Dir(homeDir())}}); err == nil || !strings.Contains(err.Error(), "covers the home directory") {
+		t.Fatalf("optional home ancestor not refused: %v", err)
+	}
+}
+
+func TestArgvOptionalAliasSkipsVanishedHost(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "root")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	aliasDir := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(dir, aliasDir); err != nil {
+		t.Fatal(err)
+	}
+	missingHost := filepath.Join(t.TempDir(), "gone-root")
+	argv, err := Argv([]string{"sh"}, Spec{
+		Dir:     t.TempDir(),
+		Aliases: []Alias{{Host: missingHost, Box: aliasDir, Optional: true}},
+	})
+	if err != nil {
+		t.Fatalf("optional alias with vanished host must be skipped: %v", err)
+	}
+	if strings.Contains(strings.Join(argv, "\n"), aliasDir) {
+		t.Fatalf("vanished optional alias entered argv: %v", argv)
+	}
+}
+
 func TestArgvHideCoversLast(t *testing.T) {
 	parent := t.TempDir()
 	secret := filepath.Join(parent, "secret")
@@ -430,7 +492,7 @@ func TestArgvWritableAlias(t *testing.T) {
 }
 
 func TestMountMasksSubmounts(t *testing.T) {
-	binds := []bind{{"/h/work", "/h/work"}}
+	binds := []bind{{host: "/h/work", box: "/h/work"}}
 	tmpfs := map[string]bool{}
 	hidden := map[string]bool{}
 	masks, rebinds := mountMasks([]string{
@@ -446,7 +508,7 @@ func TestMountMasksSubmounts(t *testing.T) {
 
 	// Only an exact bind of the mount root authorizes the whole mounted
 	// tree: nothing is masked and nothing is re-applied.
-	withRoot := append(append([]bind{}, binds...), bind{"/h/work/alias", "/h/work/alias"})
+	withRoot := append(append([]bind{}, binds...), bind{host: "/h/work/alias", box: "/h/work/alias"})
 	masks, rebinds = mountMasks([]string{"/h/work/alias"}, withRoot, tmpfs, hidden)
 	if len(masks) != 0 || len(rebinds) != 0 {
 		t.Fatalf("exact mount-root bind must keep the tree: %v, %v", masks, rebinds)
@@ -455,7 +517,7 @@ func TestMountMasksSubmounts(t *testing.T) {
 	// A grant strictly inside a mounted tree must not unmask its mounted
 	// parent: the parent destination is masked and the child bind is
 	// re-applied after the mask (Issue #1017 boundary fix).
-	withChild := append(append([]bind{}, binds...), bind{"/h/work/alias/data", "/h/work/alias/data"})
+	withChild := append(append([]bind{}, binds...), bind{host: "/h/work/alias/data", box: "/h/work/alias/data"})
 	masks, rebinds = mountMasks([]string{"/h/work/alias"}, withChild, tmpfs, hidden)
 	if strings.Join(masks, ",") != "/h/work/alias" {
 		t.Fatalf("mounted parent not masked despite nested child grant: %v", masks)
@@ -468,11 +530,11 @@ func TestMountMasksSubmounts(t *testing.T) {
 	// aliased bind masks the mount at the aliased path, and a child grant
 	// whose destination the mask does not cover is not re-applied (its own
 	// bind already scoped it to the authorized subtree).
-	masks, rebinds = mountMasks([]string{"/h/work/mnt"}, []bind{{"/h/work", "/opt/work"}}, tmpfs, hidden)
+	masks, rebinds = mountMasks([]string{"/h/work/mnt"}, []bind{{host: "/h/work", box: "/opt/work"}}, tmpfs, hidden)
 	if strings.Join(masks, ",") != "/opt/work/mnt" || len(rebinds) != 0 {
 		t.Fatalf("alias projection mask wrong: %v, %v", masks, rebinds)
 	}
-	masks, rebinds = mountMasks([]string{"/h/work/mnt"}, []bind{{"/h/work", "/opt/work"}, {"/h/work/mnt/child", "/h/work/mnt/child"}}, tmpfs, hidden)
+	masks, rebinds = mountMasks([]string{"/h/work/mnt"}, []bind{{host: "/h/work", box: "/opt/work"}, {host: "/h/work/mnt/child", box: "/h/work/mnt/child"}}, tmpfs, hidden)
 	if strings.Join(masks, ",") != "/opt/work/mnt" || len(rebinds) != 0 {
 		t.Fatalf("child outside the masked destination must not be re-applied: %v, %v", masks, rebinds)
 	}

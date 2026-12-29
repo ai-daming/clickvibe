@@ -185,9 +185,10 @@ func linuxResolveSelection(name, work string, toolPath []string) (string, error)
 }
 
 type linuxMount struct {
-	host string
-	box  string
-	dir  bool
+	host     string
+	box      string
+	dir      bool
+	optional bool
 }
 
 // linuxSandboxSpec composes the complete fsbox Spec from the trusted launch
@@ -230,7 +231,7 @@ func linuxSandboxSpec(ctx context.Context, argv []string, paths sandboxLayout, e
 			return fsbox.Spec{}, nil, nil, fmt.Errorf("filesystem isolation: %w", merr)
 		}
 		for _, m := range ms {
-			mounts = append(mounts, linuxMount{host: m.Host, box: m.Box, dir: linuxIsDir(m.Host)})
+			mounts = append(mounts, linuxMount{host: m.Host, box: m.Box, dir: linuxIsDir(m.Host), optional: m.Optional})
 		}
 	}
 	tlsMounts, err := procenv.LinuxTLSMounts(env)
@@ -238,10 +239,10 @@ func linuxSandboxSpec(ctx context.Context, argv []string, paths sandboxLayout, e
 		return fsbox.Spec{}, nil, nil, fmt.Errorf("filesystem isolation: %w", err)
 	}
 	for _, m := range tlsMounts {
-		mounts = append(mounts, linuxMount{host: m.Host, box: m.Box, dir: linuxIsDir(m.Host)})
+		mounts = append(mounts, linuxMount{host: m.Host, box: m.Box, dir: linuxIsDir(m.Host), optional: m.Optional})
 	}
 	for _, m := range tool.Mounts {
-		mounts = append(mounts, linuxMount{host: m.Host, box: m.Box, dir: linuxIsDir(m.Host)})
+		mounts = append(mounts, linuxMount{host: m.Host, box: m.Box, dir: linuxIsDir(m.Host), optional: m.Optional})
 	}
 
 	writable := paths.writable
@@ -275,9 +276,13 @@ func linuxSandboxSpec(ctx context.Context, argv []string, paths sandboxLayout, e
 	exactBoxes := map[string]string{}
 	for _, m := range merged {
 		if m.host == m.box {
-			spec.ReadOnly = append(spec.ReadOnly, m.host)
+			if m.optional {
+				spec.OptionalReadOnly = append(spec.OptionalReadOnly, m.host)
+			} else {
+				spec.ReadOnly = append(spec.ReadOnly, m.host)
+			}
 		} else {
-			spec.Aliases = append(spec.Aliases, fsbox.Alias{Host: m.host, Box: m.box})
+			spec.Aliases = append(spec.Aliases, fsbox.Alias{Host: m.host, Box: m.box, Optional: m.optional})
 		}
 		exactBoxes[m.box] = m.host
 	}
@@ -328,11 +333,21 @@ func linuxSandboxSpec(ctx context.Context, argv []string, paths sandboxLayout, e
 			// instead of silently overriding it with a link.
 			return fsbox.Spec{}, nil, nil, fmt.Errorf("filesystem isolation: sandbox link %q collides with an existing grant", link)
 		}
+		optional := false
+		for _, m := range merged {
+			if m.box == target && m.optional {
+				optional = true
+				break
+			}
+		}
 		if !visible(target) {
+			if optional {
+				continue
+			}
 			return fsbox.Spec{}, nil, nil, fmt.Errorf("filesystem isolation: sandbox link %q target %q is not covered by the approved grants", link, target)
 		}
 		seenLinks[link] = target
-		spec.Symlinks = append(spec.Symlinks, fsbox.Symlink{Link: link, Target: target})
+		spec.Symlinks = append(spec.Symlinks, fsbox.Symlink{Link: link, Target: target, Optional: l.Optional || optional})
 	}
 	runArgv := append([]string(nil), argv...)
 	if filepath.IsAbs(argv[0]) && tool.Executable != "" && tool.Executable != argv[0] {
@@ -455,6 +470,16 @@ func linuxMergeMounts(mounts []linuxMount, coveredByWritable func(string) bool) 
 		}
 		if existing, ok := byBox[m.box]; ok {
 			if existing.host == m.host {
+				if existing.optional && !m.optional {
+					for i := range out {
+						if out[i].box == m.box && out[i].host == m.host {
+							out[i].optional = false
+							break
+						}
+					}
+					existing.optional = false
+					byBox[m.box] = existing
+				}
 				continue
 			}
 			return nil, fmt.Errorf("sandbox box path %q is bound from two hosts (%q and %q)", m.box, existing.host, m.host)
@@ -462,16 +487,30 @@ func linuxMergeMounts(mounts []linuxMount, coveredByWritable func(string) bool) 
 		// Skip a child already visible through a bound directory with the
 		// same relative layout; never mount inside a read-only directory bind.
 		covered, removed := false, false
+		removedRequired := false
 		kept := out[:0]
 		for _, e := range out {
 			if e.dir && containsPath(e.box, m.box) && containsPath(e.host, m.host) {
 				if strings.TrimPrefix(m.box, e.box) == strings.TrimPrefix(m.host, e.host) {
+					if !m.optional {
+						for i := range out {
+							if out[i].box == e.box && out[i].host == e.host {
+								out[i].optional = false
+								break
+							}
+						}
+						e.optional = false
+						byBox[e.box] = e
+					}
 					covered = true
 					break
 				}
 			}
 			if m.dir && containsPath(m.box, e.box) && containsPath(m.host, e.host) &&
 				strings.TrimPrefix(e.box, m.box) == strings.TrimPrefix(e.host, m.host) {
+				if !e.optional {
+					removedRequired = true
+				}
 				delete(byBox, e.box)
 				removed = true
 				continue
@@ -483,6 +522,9 @@ func linuxMergeMounts(mounts []linuxMount, coveredByWritable func(string) bool) 
 		}
 		if removed {
 			out = kept
+		}
+		if removedRequired {
+			m.optional = false
 		}
 		out = append(out, m)
 		byBox[m.box] = m

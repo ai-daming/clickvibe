@@ -47,6 +47,15 @@ func linkFor(links []SandboxLink, box, target string) bool {
 	return false
 }
 
+func findLink(links []SandboxLink, box, target string) (SandboxLink, bool) {
+	for _, l := range links {
+		if l.Link == box && l.Target == target {
+			return l, true
+		}
+	}
+	return SandboxLink{}, false
+}
+
 func hasMountBox(mounts []SandboxMount, box string) bool {
 	for _, m := range mounts {
 		if m.Box == box {
@@ -482,6 +491,87 @@ func TestLinuxToolMountsOrdinaryPathEntryExactOnly(t *testing.T) {
 	}
 	if hasMountBox(desc.Mounts, localBin) {
 		t.Fatalf("descendant grant widened to the PATH directory: %+v", desc.Mounts)
+	}
+}
+
+// TestLinuxToolMountsPathScanEntriesStayOptional proves grants discovered
+// from the trusted PATH are opportunistic (skipped safely if the entry
+// vanishes during an atomic tool update), while the selected executable and
+// the grants it needs stay required.
+func TestLinuxToolMountsPathScanEntriesStayOptional(t *testing.T) {
+	base := t.TempDir()
+	work := filepath.Join(base, "work")
+	mkdirTest(t, work)
+	toolDir := filepath.Join(base, "bin")
+	mkdirTest(t, toolDir)
+	plain := filepath.Join(toolDir, "deploy")
+	writeTestFile(t, plain, "#!/bin/sh\n", 0o755)
+	transient := filepath.Join(toolDir, "clickvibe-server.new")
+	writeTestFile(t, transient, "#!/bin/sh\n", 0o755)
+	goRoot := filepath.Join(base, "opt", "go-1.99")
+	syntheticGo(t, goRoot)
+	if err := os.Symlink(filepath.Join(goRoot, "bin", "go"), filepath.Join(toolDir, "go")); err != nil {
+		t.Fatal(err)
+	}
+	findMount := func(mounts []SandboxMount, host, box string) (SandboxMount, bool) {
+		for _, m := range mounts {
+			if m.Host == host && m.Box == box {
+				return m, true
+			}
+		}
+		return SandboxMount{}, false
+	}
+
+	shell, err := ExecutableLookup("sh", []string{"/usr/bin", "/bin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc, err := LinuxToolMounts(shell, work, []string{toolDir, "/usr/bin", "/bin"}, nil, false)
+	if err != nil {
+		t.Fatalf("descendant PATH grants: %v", err)
+	}
+	for _, p := range []string{plain, transient} {
+		m, ok := findMount(desc.Mounts, p, p)
+		if !ok || !m.Optional {
+			t.Fatalf("PATH-scanned entry %s must be optional: %+v", p, desc.Mounts)
+		}
+	}
+	if m, ok := findMount(desc.Mounts, goRoot, goRoot); !ok || !m.Optional {
+		t.Fatalf("unrelated PATH companion root %s must be optional: %+v", goRoot, desc.Mounts)
+	}
+	link := filepath.Join(toolDir, "go")
+	if l, ok := findLink(desc.Links, link, filepath.Join(goRoot, "bin", "go")); !ok {
+		t.Fatalf("go alias link missing: %+v", desc.Links)
+	} else if !l.Optional {
+		t.Fatalf("unrelated PATH alias link must be optional: %+v", l)
+	}
+
+	// Selecting an entry grants it as required.
+	selected, err := ExecutableLookup("deploy", []string{toolDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool, err := LinuxToolMounts(selected, work, []string{toolDir}, nil, false)
+	if err != nil {
+		t.Fatalf("selected PATH entry: %v", err)
+	}
+	if m, ok := findMount(tool.Mounts, plain, plain); !ok || m.Optional {
+		t.Fatalf("selected entry must be required: %+v", tool.Mounts)
+	}
+	// Selecting a companion-root tool promotes its verified root and alias.
+	selectedGo, err := ExecutableLookup("go", []string{toolDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	goTool, err := LinuxToolMounts(selectedGo, work, []string{toolDir}, nil, false)
+	if err != nil {
+		t.Fatalf("selected go: %v", err)
+	}
+	if m, ok := findMount(goTool.Mounts, goRoot, goRoot); !ok || m.Optional {
+		t.Fatalf("selected companion root must be required: %+v", goTool.Mounts)
+	}
+	if l, ok := findLink(goTool.Links, link, filepath.Join(goRoot, "bin", "go")); !ok || l.Optional {
+		t.Fatalf("selected alias link must be required: %+v", goTool.Links)
 	}
 }
 

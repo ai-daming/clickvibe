@@ -55,13 +55,17 @@ var verifySandboxArgv = func(argv []string, work string, writable, toolPath, rea
 	}
 	for _, m := range tool.Mounts {
 		if m.Host == m.Box {
-			spec.ReadOnly = append(spec.ReadOnly, m.Host)
+			if m.Optional {
+				spec.OptionalReadOnly = append(spec.OptionalReadOnly, m.Host)
+			} else {
+				spec.ReadOnly = append(spec.ReadOnly, m.Host)
+			}
 			continue
 		}
-		spec.Aliases = append(spec.Aliases, fsbox.Alias{Host: m.Host, Box: m.Box})
+		spec.Aliases = append(spec.Aliases, fsbox.Alias{Host: m.Host, Box: m.Box, Optional: m.Optional})
 	}
 	for _, l := range tool.Links {
-		spec.Symlinks = append(spec.Symlinks, fsbox.Symlink{Link: l.Link, Target: l.Target})
+		spec.Symlinks = append(spec.Symlinks, fsbox.Symlink{Link: l.Link, Target: l.Target, Optional: l.Optional})
 	}
 	boxed := append([]string{tool.Executable}, argv[1:]...)
 	return fsbox.Argv(boxed, spec)

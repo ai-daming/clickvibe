@@ -27,6 +27,10 @@ import (
 type SandboxMount struct {
 	Host string
 	Box  string
+	// Optional marks a grant discovered opportunistically from a trusted
+	// PATH directory. It is skipped if the entry vanishes during launch;
+	// explicit grants and the selected executable stay required.
+	Optional bool
 }
 
 // LinuxTool is the resolved result for one trusted-selected executable and
@@ -53,6 +57,9 @@ type LinuxTool struct {
 type SandboxLink struct {
 	Link   string
 	Target string
+	// Optional marks a link derived from an opportunistic PATH entry: if
+	// its target grant vanished, the link is omitted.
+	Optional bool
 }
 
 // LinuxExactMounts validates explicitly trusted exact host paths (an
@@ -85,7 +92,7 @@ func LinuxExactMounts(paths []string) ([]SandboxMount, error) {
 			return nil, fmt.Errorf("linux exact mount[%d] %q: %w", i, clean, err)
 		}
 	}
-	return mb.list, nil
+	return mb.mounts(), nil
 }
 
 // LinuxTLSMounts returns exact read-only mounts for the TLS trust variables
@@ -133,7 +140,7 @@ func LinuxTLSMounts(env []string) ([]SandboxMount, error) {
 			}
 		}
 	}
-	return mb.list, nil
+	return mb.mounts(), nil
 }
 
 // mountBuilder keeps the deduplicated read-only mount set and refuses a
@@ -141,12 +148,14 @@ func LinuxTLSMounts(env []string) ([]SandboxMount, error) {
 // would have to create a mountpoint on a read-only bind) unless the new
 // directory mount supersedes a narrower previous entry.
 type mountBuilder struct {
-	list   []SandboxMount
-	dir    map[string]bool
-	shape  map[string]bool // key -> host is dir
-	byBox  map[string]string
-	links  []SandboxLink
-	byLink map[string]string
+	list         []SandboxMount
+	dir          map[string]bool
+	shape        map[string]bool // key -> host is dir
+	byBox        map[string]string
+	optional     map[string]bool // mountKey -> optional grant
+	links        []SandboxLink
+	byLink       map[string]string
+	linkOptional map[string]bool // link -> optional link
 	// broken records alias spellings whose sandbox path is already exposed
 	// by a directory bind but does not resolve to the granted file inside
 	// the bound tree: the entry is skipped independently in the PATH scan
@@ -156,18 +165,27 @@ type mountBuilder struct {
 }
 
 func newMountBuilder() *mountBuilder {
-	return &mountBuilder{dir: map[string]bool{}, shape: map[string]bool{}, byBox: map[string]string{}, byLink: map[string]string{}, broken: map[string]string{}}
+	return &mountBuilder{dir: map[string]bool{}, shape: map[string]bool{}, byBox: map[string]string{}, optional: map[string]bool{}, byLink: map[string]string{}, linkOptional: map[string]bool{}, broken: map[string]string{}}
 }
 
 func mountKey(host, box string) string { return host + "\x00" + box }
 
 func (m *mountBuilder) add(host, box string, isDir bool) error {
+	return m.addMode(host, box, isDir, false)
+}
+
+func (m *mountBuilder) addMode(host, box string, isDir, optional bool) error {
 	if host == "" || box == "" {
 		return fmt.Errorf("empty mount path")
 	}
 	key := mountKey(host, box)
 	if _, ok := m.byBox[box]; ok {
 		if m.byBox[box] == host {
+			if !optional {
+				delete(m.optional, key)
+			} else if _, wasOptional := m.optional[key]; wasOptional {
+				m.optional[key] = true
+			}
 			return nil
 		}
 		return fmt.Errorf("sandbox path %q is already bound from %q", box, m.byBox[box])
@@ -176,7 +194,13 @@ func (m *mountBuilder) add(host, box string, isDir bool) error {
 	// inside a read-only host bind. The parent already exposes the same
 	// host tree, so an identical-path child is simply omitted.
 	for _, existing := range m.list {
-		if m.shape[mountKey(existing.Host, existing.Box)] && linuxPathContains(existing.Box, box) && existing.Box != box {
+		ekey := mountKey(existing.Host, existing.Box)
+		if m.shape[ekey] && linuxPathContains(existing.Box, box) && existing.Box != box {
+			if !optional {
+				// A required grant covered by an opportunistic directory
+				// makes that directory required too.
+				delete(m.optional, ekey)
+			}
 			return nil
 		}
 	}
@@ -189,9 +213,11 @@ func (m *mountBuilder) add(host, box string, isDir bool) error {
 			if linuxPathContains(box, existing.Box) && existing.Box != box &&
 				linuxPathContains(host, existing.Host) &&
 				strings.TrimPrefix(existing.Box, box) == strings.TrimPrefix(existing.Host, host) {
+				ekey := mountKey(existing.Host, existing.Box)
 				delete(m.byBox, existing.Box)
-				delete(m.shape, mountKey(existing.Host, existing.Box))
-				delete(m.dir, mountKey(existing.Host, existing.Box))
+				delete(m.shape, ekey)
+				delete(m.dir, ekey)
+				delete(m.optional, ekey)
 				continue
 			}
 			kept = append(kept, existing)
@@ -204,7 +230,47 @@ func (m *mountBuilder) add(host, box string, isDir bool) error {
 	if isDir {
 		m.dir[key] = true
 	}
+	if optional {
+		m.optional[key] = true
+	}
 	return nil
+}
+
+// mounts returns the final mount list with its current optional state.
+func (m *mountBuilder) mounts() []SandboxMount {
+	out := make([]SandboxMount, len(m.list))
+	copy(out, m.list)
+	for i := range out {
+		if m.optional[mountKey(out[i].Host, out[i].Box)] {
+			out[i].Optional = true
+		}
+	}
+	return out
+}
+
+// linksList returns the final sandbox link list with optional state.
+func (m *mountBuilder) linksList() []SandboxLink {
+	out := make([]SandboxLink, len(m.links))
+	copy(out, m.links)
+	for i := range out {
+		if m.linkOptional[out[i].Link] {
+			out[i].Optional = true
+		}
+	}
+	return out
+}
+
+// require clears the optional mark from every grant covering box and from
+// the sandbox link at box: the selected executable and anything it needs
+// must stay fail-closed.
+func (m *mountBuilder) require(box string) {
+	for _, existing := range m.list {
+		ekey := mountKey(existing.Host, existing.Box)
+		if existing.Box == box || (m.shape[ekey] && linuxPathContains(existing.Box, box)) {
+			delete(m.optional, ekey)
+		}
+	}
+	delete(m.linkOptional, box)
 }
 
 func (m *mountBuilder) covers(p string) bool {
@@ -229,10 +295,14 @@ func (m *mountBuilder) hasRoot(root string) bool {
 // canonical file is granted exactly at its real path when no verified root
 // already covers it; siblings stay invisible either way.
 func (m *mountBuilder) addFile(host, box string) error {
+	return m.addFileMode(host, box, false)
+}
+
+func (m *mountBuilder) addFileMode(host, box string, optional bool) error {
 	if host == box {
-		return m.add(host, box, false)
+		return m.addMode(host, box, false, optional)
 	}
-	if err := m.add(host, host, false); err != nil {
+	if err := m.addMode(host, host, false, optional); err != nil {
 		return err
 	}
 	// A directory bind that already covers the alias spelling exposes the
@@ -255,7 +325,7 @@ func (m *mountBuilder) addFile(host, box string) error {
 		}
 		return nil
 	}
-	return m.link(box, host)
+	return m.linkMode(box, host, optional)
 }
 
 // coveringDir returns the directory bind that already exposes p's sandbox
@@ -278,6 +348,10 @@ func (m *mountBuilder) coveringDir(box string) (SandboxMount, bool) {
 // closed when the sandbox path is already bound from a different file or
 // already links elsewhere; a duplicate identical link is kept once.
 func (m *mountBuilder) link(link, target string) error {
+	return m.linkMode(link, target, false)
+}
+
+func (m *mountBuilder) linkMode(link, target string, optional bool) error {
 	if link == "" || target == "" {
 		return fmt.Errorf("empty sandbox link path")
 	}
@@ -286,12 +360,18 @@ func (m *mountBuilder) link(link, target string) error {
 	}
 	if cur, ok := m.byLink[link]; ok {
 		if cur == target {
+			if !optional {
+				delete(m.linkOptional, link)
+			}
 			return nil
 		}
 		return fmt.Errorf("sandbox path %q already links to %q", link, cur)
 	}
 	m.byLink[link] = target
 	m.links = append(m.links, SandboxLink{Link: link, Target: target})
+	if optional {
+		m.linkOptional[link] = true
+	}
 	return nil
 }
 

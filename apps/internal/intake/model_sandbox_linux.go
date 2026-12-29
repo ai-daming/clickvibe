@@ -53,7 +53,7 @@ func (s modelSandbox) argv(launchArgs []string, env []string) ([]string, error) 
 		writable = append(writable, s.tempRoot)
 	}
 	writable = dedupePaths(writable)
-	var readOnly []string
+	var readOnly, optionalReadOnly []string
 	var aliases []fsbox.Alias
 	// A mount whose host already lies inside one of the writable grants is
 	// carried by that writable bind; fsbox refuses a read-only entry inside
@@ -71,16 +71,20 @@ func (s modelSandbox) argv(launchArgs []string, env []string) ([]string, error) 
 			continue
 		}
 		if m.Host == m.Box {
-			readOnly = append(readOnly, m.Host)
+			if m.Optional {
+				optionalReadOnly = append(optionalReadOnly, m.Host)
+			} else {
+				readOnly = append(readOnly, m.Host)
+			}
 			continue
 		}
-		aliases = append(aliases, fsbox.Alias{Host: m.Host, Box: m.Box})
+		aliases = append(aliases, fsbox.Alias{Host: m.Host, Box: m.Box, Optional: m.Optional})
 	}
 	// Sandbox-visible symlinks keep the trusted PATH spellings of symlinked
 	// launchers resolvable without widening any bind (Node realpath and
 	// package context stay intact).
 	for _, l := range tool.Links {
-		spec.Symlinks = append(spec.Symlinks, fsbox.Symlink{Link: l.Link, Target: l.Target})
+		spec.Symlinks = append(spec.Symlinks, fsbox.Symlink{Link: l.Link, Target: l.Target, Optional: l.Optional})
 	}
 	// The private state directory links the selected identity's allowlisted
 	// config entries into the ambient configuration; inside the sandbox the
@@ -95,6 +99,7 @@ func (s modelSandbox) argv(launchArgs []string, env []string) ([]string, error) 
 		}
 	}
 	spec.ReadOnly = readOnly
+	spec.OptionalReadOnly = dedupePaths(optionalReadOnly)
 	spec.Aliases = aliases
 	// The shared resolver keeps the trusted alias spelling usable when it
 	// stays resolvable inside the sandbox; otherwise the launch uses the

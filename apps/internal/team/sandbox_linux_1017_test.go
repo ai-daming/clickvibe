@@ -234,6 +234,54 @@ echo ok
 	}
 }
 
+// A trusted PATH directory is updated in place by atomic build installs
+// (build.sh writes <name>.new then renames). The transient staging entry
+// must never make an unrelated launch fail if it disappears between grant
+// discovery and bubblewrap startup.
+func TestTeamLinuxTransientToolDirectoryUpdateDoesNotFailLaunch(t *testing.T) {
+	requireFSBoxTool(t)
+	base := t.TempDir()
+	work := mustMkdir(t, filepath.Join(base, "work"))
+	toolDir := mustMkdir(t, filepath.Join(base, "bin"))
+	transient := filepath.Join(toolDir, "clickvibe-server.new")
+	if err := os.WriteFile(transient, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"PATH=" + toolDir + ":/usr/bin:/bin"}
+	boxed, _, _, err := sandboxArgvCommandReadOnly(t.Context(), []string{"/bin/sh", "-ec", "printf ok"}, work, nil, env, false)
+	if err != nil {
+		t.Fatalf("compose sandbox during tool directory update: %v", err)
+	}
+	// Simulate the install finishing after argv composition: the staging
+	// path named by the grant no longer exists when bubblewrap starts.
+	if err := os.Remove(transient); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(boxed[0], boxed[1:]...)
+	cmd.Dir = work
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil || string(out) != "ok" {
+		t.Fatalf("unrelated transient PATH entry failed launch: out=%q err=%v argv=%v", out, err, boxed)
+	}
+	// The selected executable itself still fails closed when it vanishes:
+	// required grants are not turned into optional ones.
+	missingSelected := filepath.Join(toolDir, "selected-gone")
+	if err := os.WriteFile(missingSelected, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	selectedArgs, _, _, err := sandboxArgvCommandReadOnly(t.Context(), []string{missingSelected}, work, nil, env, false)
+	if err != nil {
+		t.Fatalf("compose selected tool launch: %v", err)
+	}
+	if err := os.Remove(missingSelected); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.Command(selectedArgs[0], selectedArgs[1:]...).Run(); err == nil {
+		t.Fatal("launch with vanished selected executable unexpectedly succeeded")
+	}
+}
+
 func TestTeamLinuxTrustedProfileLinksOnly(t *testing.T) {
 	hostState := t.TempDir()
 	auth := filepath.Join(hostState, "auth.json")

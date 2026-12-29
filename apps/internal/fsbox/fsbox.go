@@ -74,8 +74,15 @@ type Spec struct {
 	Writable []string
 	// ReadOnly lists additional read-only host directories or files (for
 	// example authorized tools, dependency caches and identity
-	// configuration files of #1015).
+	// configuration files of #1015). Every entry must resolve or the launch
+	// fails closed.
 	ReadOnly []string
+	// OptionalReadOnly lists read-only host entries discovered from a
+	// trusted tool PATH. They compose like ReadOnly, but an entry that has
+	// vanished (for example a build staging file removed by an atomic tool
+	// update) is skipped instead of failing the launch. Explicit grants and
+	// the selected executable stay in ReadOnly and fail closed.
+	OptionalReadOnly []string
 	// SystemRuntime adds the discovered default system runtime: the
 	// existing directories among /usr, /bin, /sbin, /lib, /lib32, /lib64
 	// and the necessary /etc runtime entries (dynamic loader cache and
@@ -141,6 +148,9 @@ type Spec struct {
 type Symlink struct {
 	Link   string
 	Target string
+	// Optional marks a link derived from an opportunistic PATH grant; it is
+	// omitted when its target grant is absent.
+	Optional bool
 }
 
 // Alias pairs the authorized host path of one grant with the sandbox path
@@ -151,6 +161,9 @@ type Alias struct {
 	Host     string
 	Box      string
 	Writable bool
+	// Optional marks a PATH-discovered alias grant: a host entry that has
+	// vanished is skipped instead of failing the launch.
+	Optional bool
 }
 
 // layout is the validated canonical path set of one Spec.
@@ -170,8 +183,9 @@ type layout struct {
 // bind pairs a host path with its sandbox path (they differ when a system
 // entry is reached through a host symlink such as merged-/usr /lib64).
 type bind struct {
-	host string
-	box  string
+	host     string
+	box      string
+	optional bool
 }
 
 // toolPath is the isolation executable; it is a variable so tests can prove
@@ -235,7 +249,7 @@ func Argv(argv []string, spec Spec) ([]string, error) {
 		out = append(out, "--tmpfs", h)
 	}
 	for _, b := range l.readOnly[l.nSystemRO:] {
-		out = append(out, "--ro-bind", b.host, b.box)
+		out = append(out, roBindFlag(b), b.host, b.box)
 	}
 	for _, b := range l.writable {
 		out = append(out, "--bind", b.host, b.box)
@@ -250,7 +264,7 @@ func Argv(argv []string, spec Spec) ([]string, error) {
 	// survives the mask of the mounted tree around it while the mount's
 	// other content stays hidden (Issue #1017).
 	for _, b := range l.rebindRO {
-		out = append(out, "--ro-bind", b.host, b.box)
+		out = append(out, roBindFlag(b), b.host, b.box)
 	}
 	for _, b := range l.rebindRW {
 		out = append(out, "--bind", b.host, b.box)
@@ -270,6 +284,13 @@ func Argv(argv []string, spec Spec) ([]string, error) {
 	out = finalizeReadOnly(out, l)
 	out = append(out, "--")
 	return append(out, argv...), nil
+}
+
+func roBindFlag(b bind) string {
+	if b.optional {
+		return "--ro-bind-try"
+	}
+	return "--ro-bind"
 }
 
 func (s Spec) hasTmpfs(path string) bool {
@@ -353,7 +374,7 @@ func validate(spec Spec) (layout, error) {
 			return layout{}, fmt.Errorf("fsbox writable: %q listed twice", p)
 		}
 		seen[p] = true
-		l.writable = append(l.writable, bind{p, p})
+		l.writable = append(l.writable, bind{host: p, box: p})
 		cover(l.writable[len(l.writable)-1])
 		dirBox[p] = true
 	}
@@ -369,7 +390,32 @@ func validate(spec Spec) (layout, error) {
 			return layout{}, fmt.Errorf("fsbox read-only: %q listed twice", p)
 		}
 		seen[p] = true
-		l.readOnly = append(l.readOnly, bind{p, p})
+		l.readOnly = append(l.readOnly, bind{host: p, box: p})
+		cover(l.readOnly[len(l.readOnly)-1])
+	}
+	for i, r := range spec.OptionalReadOnly {
+		clean, ok, err := optionalPathLexical(r)
+		if err != nil {
+			return layout{}, fmt.Errorf("fsbox optional read-only[%d]: %w", i, err)
+		}
+		if err := rejectHomeAncestor(home, clean, "fsbox optional read-only"); err != nil {
+			return layout{}, err
+		}
+		if !ok {
+			continue
+		}
+		p, err := normalizePath(clean)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return layout{}, fmt.Errorf("fsbox optional read-only[%d]: %w", i, err)
+		}
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		l.readOnly = append(l.readOnly, bind{host: p, box: p, optional: true})
 		cover(l.readOnly[len(l.readOnly)-1])
 	}
 	for _, b := range l.readOnly {
@@ -381,6 +427,21 @@ func validate(spec Spec) (layout, error) {
 		var herr error
 		if a.Writable {
 			host, herr = normalizeDir(a.Host)
+		} else if a.Optional {
+			clean, ok, lerr := optionalPathLexical(a.Host)
+			if lerr != nil {
+				return layout{}, fmt.Errorf("fsbox alias[%d] host: %w", i, lerr)
+			}
+			if err := rejectHomeAncestor(home, clean, "fsbox alias host"); err != nil {
+				return layout{}, err
+			}
+			if !ok {
+				continue
+			}
+			host, herr = normalizePath(clean)
+			if errors.Is(herr, fs.ErrNotExist) {
+				continue
+			}
 		} else {
 			host, herr = normalizePath(a.Host)
 		}
@@ -431,7 +492,7 @@ func validate(spec Spec) (layout, error) {
 		}
 		boxTaken[box] = true
 		dirBox[box] = isDirPath(host)
-		b := bind{host, box}
+		b := bind{host: host, box: box, optional: a.Optional && !a.Writable}
 		if a.Writable {
 			l.writable = append(l.writable, b)
 		} else {
@@ -441,10 +502,10 @@ func validate(spec Spec) (layout, error) {
 	}
 
 	if spec.ReadOnlyDir {
-		l.readOnly = append(l.readOnly, bind{work, work})
+		l.readOnly = append(l.readOnly, bind{host: work, box: work})
 		cover(l.readOnly[len(l.readOnly)-1])
 	} else {
-		l.writable = append([]bind{{work, work}}, l.writable...)
+		l.writable = append([]bind{{host: work, box: work}}, l.writable...)
 		cover(l.writable[0])
 	}
 
@@ -667,6 +728,9 @@ func validate(spec Spec) (layout, error) {
 			}
 		}
 		if !covered {
+			if s.Optional {
+				continue
+			}
 			return layout{}, fmt.Errorf("fsbox symlink[%d]: target %q is not covered by any bind", i, target)
 		}
 		// A link path inside a bound directory already carries the host's
@@ -703,7 +767,7 @@ func validate(spec Spec) (layout, error) {
 				continue
 			}
 		}
-		l.symlinks = append(l.symlinks, Symlink{Link: link, Target: target})
+		l.symlinks = append(l.symlinks, Symlink{Link: link, Target: target, Optional: s.Optional})
 	}
 	return l, nil
 }
@@ -789,7 +853,7 @@ func systemBind(p string) (bind, bool, error) {
 	if real == "/" {
 		return bind{}, false, fmt.Errorf("fsbox system runtime: %q resolves to the host root", p)
 	}
-	return bind{real, p}, true, nil
+	return bind{host: real, box: p}, true, nil
 }
 
 // normalizeDir validates one directory grant: absolute, existing, a real
@@ -808,6 +872,31 @@ func normalizeDir(p string) (string, error) {
 		return "", fmt.Errorf("%q is not a directory", clean)
 	}
 	return clean, nil
+}
+
+// optionalPathLexical validates the path shape of an opportunistic grant.
+// ok is false when the entry itself is absent (or a symlink to an absent
+// target), which the caller skips; invalid shapes still fail closed.
+func optionalPathLexical(p string) (string, bool, error) {
+	if p == "" || !filepath.IsAbs(p) {
+		return "", false, fmt.Errorf("path %q is not absolute", p)
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x20 || p[i] == 0x7f {
+			return "", false, fmt.Errorf("path %q contains a control character", p)
+		}
+	}
+	clean := filepath.Clean(p)
+	if clean == "/" {
+		return "", false, errors.New("refusing to expose the filesystem root")
+	}
+	if _, err := os.Lstat(clean); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return clean, false, nil
+		}
+		return "", false, err
+	}
+	return clean, true, nil
 }
 
 // normalizePath validates one grant of either kind: absolute, existing, not
