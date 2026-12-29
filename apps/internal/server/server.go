@@ -1571,6 +1571,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			d.Hold = ""
 			d.clearResult()
 			d.Wait = nil
+			d.EnvGap = nil
 			if err := d.save(ctx, pr, i.ID); err != nil {
 				return err
 			}
@@ -1692,6 +1693,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		if a.Action == "cancel" {
 			d.Hold = "cancelled"
 			d.Wait = nil
+			d.EnvGap = nil
 		} else if d.Wait != nil {
 			d.Detail = manualWaitPauseLine(d.Wait, a.Text)
 		}
@@ -1802,6 +1804,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			// An explicit human reply clears any model-service wait.
 			if d.Wait != nil {
 				d.Wait = nil
+				d.EnvGap = nil
 				if err := d.save(ctx, pr, i.ID); err != nil {
 					return err
 				}
@@ -1818,6 +1821,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			// schedule, and the next failure arms a fresh chain.
 			d.resetQueueFailures()
 			d.Wait = nil
+			d.EnvGap = nil
 			if d.Delivery.Pending == "gate" {
 				// A pause of the pre-approval CI gate resumes through the gate
 				// itself, never straight into approval: the recovery re-reads
@@ -1875,6 +1879,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		d.resetQueueFailures()
 		d.CIFixes = 0
 		d.Wait = nil
+		d.EnvGap = nil
 		laneClear(&d)
 	default:
 		return fmt.Errorf("unknown action %q", a.Action)

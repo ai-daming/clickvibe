@@ -374,8 +374,9 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 	// chain pacing that machine's repetitions — and every other machine,
 	// every stale record and every changed configuration dispatches
 	// immediately, the live environment wait notwithstanding. An
-	// unconfirmed handoff inverts the gate: only the machine holding the
-	// scene may take the issue while the record is fresh.
+	// unconfirmed handoff is settled paused and reaches the gate only
+	// defensively: while a record is live, only the machine holding the
+	// scene may take the issue.
 	gapLive := d.Wait != nil && d.Wait.Kind == "env"
 	if s.taskEnvGapSkip(ctx, pr, i.ID, &d, base) {
 		unlock()
