@@ -19,8 +19,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ai-daming/clickvibe/apps/internal/execprep"
+	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
 const (
@@ -63,6 +66,10 @@ func (c *Client) executePlatformVerify(ctx context.Context, dir string, claim *p
 	if err != nil {
 		return untestedVerifyReceipt(req, claim, p.DiagnosticTail(err.Error()), nil)
 	}
+	// The runner's managed shared tool cache is validated, owned and leased
+	// once per attempt; a refused or unconfigured cache never downloads.
+	cache, closeCache := verifyToolCache(gocache.FromContext(ctx), work, scratch)
+	defer closeCache()
 	results := make([]p.PlatformVerifyCommandResult, 0, len(req.Commands))
 	var gaps []string
 	ranAny := false
@@ -81,13 +88,19 @@ func (c *Client) executePlatformVerify(ctx context.Context, dir string, claim *p
 			gaps = append(gaps, "not started on this platform: "+cmd.Name)
 			continue
 		}
-		res := runVerifyCommand(ctx, work, scratch, env, toolPath, cmd, min(left, verifyCommandTimeout))
+		res := runVerifyCommand(ctx, work, scratch, env, toolPath, cmd, cache, min(left, verifyCommandTimeout))
 		if res.Outcome != p.PlatformVerifyUntested {
 			if !ranAny {
 				startedAt = res.StartedAt
 				ranAny = true
 			}
 			endedAt = res.EndedAt
+		} else if strings.HasPrefix(res.Cause, verifyMissingPrefix) {
+			// A typed pre-start gap: the platform was available, the
+			// command never started because a named prerequisite is
+			// missing. It stays distinct from a lease-closed skip and
+			// from any real command exit in the gaps.
+			gaps = append(gaps, "missing prerequisite before start: "+cmd.Name)
 		}
 		results = append(results, res)
 	}
@@ -159,23 +172,62 @@ var verifyCommandLauncher = func(ctx context.Context, argv ...string) *exec.Cmd 
 	return verifyCommandContext(ctx, argv...)
 }
 
+// verifyMissingPrefix marks a typed pre-start missing-prerequisite cause:
+// the platform was available and nothing started because a named tool,
+// cache or sandbox prerequisite is missing (a *execprep.MissingError).
+const verifyMissingPrefix = "pre-start missing prerequisite: "
+
 // runVerifyCommand executes one requested command in the candidate checkout
-// under one bound. A command that starts records its real window and exit
-// code; a kill by the bound is failed with the bounded output as cause — an
+// under one bound. The command's managed toolchain is prepared through the
+// shared execprep contract first: preparation probes and selects but never
+// starts anything, so a typed *MissingError is reported as an explicit
+// pre-start untested result (verifyMissingPrefix) — never as a real command
+// exit and never as passed. A command that starts records its real window
+// and exit code, with StartedAt taken only at the actual launch after every
+// probe; a kill by the bound is failed with the bounded output as cause — an
 // executed command is never downgraded to untested.
-func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath []string, cmd p.PlatformVerifyCommand, bound time.Duration) p.PlatformVerifyCommandResult {
+func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath []string, cmd p.PlatformVerifyCommand, cache execprep.CacheSource, bound time.Duration) p.PlatformVerifyCommandResult {
 	if len(cmd.Argv) == 0 || cmd.Argv[0] == "" {
 		return failedBeforeStartVerifyCommand(cmd, "empty acceptance command argv")
 	}
-	exe0, err := lookupVerifyExecutable(cmd.Argv[0], work, toolPath)
+	result, err := execprep.Prepare(ctx, execprep.Request{
+		Argv:          append([]string(nil), cmd.Argv...),
+		Worktree:      work,
+		Tmp:           scratch,
+		Env:           env,
+		ExtraWritable: []string{scratch},
+		Cache:         cache,
+		Normalize:     team.NormalizeSandboxDir,
+		Guard: func(additions []string, release string) error {
+			return team.CheckReleaseWritable(cmd.Argv, work, []string{scratch}, release)
+		},
+	})
 	if err != nil {
-		// The diagnostic names the requested tool exactly as it was asked
-		// for (a checkout-relative ./tool keeps its relative form) and
-		// goes through the same sanitization as the phase, so the lookup
-		// failure stays attributable without leaking the failing path.
-		return failedBeforeStartVerifyCommand(cmd, "tool lookup "+cmd.Argv[0]+": "+err.Error())
+		var missing *execprep.MissingError
+		if errors.As(err, &missing) {
+			return untestedVerifyCommand(cmd, verifyMissingPrefix+err.Error())
+		}
+		return failedBeforeStartVerifyCommand(cmd, "execution preparation: "+err.Error())
 	}
-	argv := append([]string{exe0}, cmd.Argv[1:]...)
+	defer result.Close()
+	// A managed family rewrote argv[0] to the exact resolved binary; a
+	// path-qualified or non-family command keeps the original argv and is
+	// resolved against the controlled PATH as before.
+	argv := result.Launch
+	cmdEnv := append(slices.Clone(env), result.Additions...)
+	if len(result.Selections) == 0 {
+		exe0, lookupErr := lookupVerifyExecutable(argv[0], work, toolPath)
+		if lookupErr != nil {
+			// The diagnostic names the requested tool exactly as it was
+			// asked for (a checkout-relative ./tool keeps its relative
+			// form) and goes through the same sanitization as the phase,
+			// so the lookup failure stays attributable without leaking
+			// the failing path.
+			return failedBeforeStartVerifyCommand(cmd, "tool lookup "+cmd.Argv[0]+": "+lookupErr.Error())
+		}
+		argv = append([]string{exe0}, argv[1:]...)
+	}
+	env = cmdEnv
 	// The only writable locations beyond the workspace itself are the
 	// attempt's own managed scratch root (carrying its HOME and TMPDIR);
 	// the ambient TMPDIR — which on a managed worker hosts every sibling

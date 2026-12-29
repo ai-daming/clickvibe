@@ -122,7 +122,7 @@ func TestPlatformVerifyAPIKeyExcluded(t *testing.T) {
 		res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 			Name: "dump-env",
 			Argv: []string{"sh", "-c", "env > " + out + " || true"},
-		}, 30*time.Second)
+		}, nil, 30*time.Second)
 		if res.Outcome != p.PlatformVerifyPassed {
 			t.Fatalf("dump-env failed: %+v", res)
 		}
@@ -225,7 +225,7 @@ func TestPlatformVerifyCommandOutsideWriteFails(t *testing.T) {
 	res := runVerifyCommand(t.Context(), work, scratch, env, toolPath, p.PlatformVerifyCommand{
 		Name: "escape",
 		Argv: []string{"sh", "-c", "echo x > " + outside},
-	}, 30*time.Second)
+	}, nil, 30*time.Second)
 	if _, err := os.Stat(outside); !os.IsNotExist(err) {
 		t.Fatalf("command wrote outside its boundary: %v", err)
 	}
