@@ -3,10 +3,12 @@ package team
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -220,6 +222,61 @@ type checkRunResult struct {
 	err error
 }
 
+// checkDeadlineContext keeps sandbox startup outside the check's timeout
+// window. Before arm it reports no deadline and never cancels, so the launch
+// snapshot and bwrap startup cannot exhaust the check budget; arm then closes
+// Done with context.DeadlineExceeded so runCheckEvidence still exercises its
+// real deadline path.
+type checkDeadlineContext struct {
+	context.Context
+	mu    sync.Mutex
+	done  chan struct{}
+	err   error
+	timer *time.Timer
+}
+
+func newCheckDeadlineContext() *checkDeadlineContext {
+	return &checkDeadlineContext{Context: context.Background(), done: make(chan struct{})}
+}
+
+func (c *checkDeadlineContext) Deadline() (time.Time, bool) { return time.Time{}, false }
+func (c *checkDeadlineContext) Done() <-chan struct{}       { return c.done }
+
+func (c *checkDeadlineContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+func (c *checkDeadlineContext) arm(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.timer != nil {
+		c.timer.Stop()
+	}
+	c.timer = time.AfterFunc(d, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.err == nil {
+			c.err = context.DeadlineExceeded
+			close(c.done)
+		}
+	})
+}
+
+func (c *checkDeadlineContext) cancel() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
+	if c.err == nil {
+		c.err = context.Canceled
+		close(c.done)
+	}
+}
+
 func TestCheckEvidenceTimeoutStreamsLiveAndNeverReruns(t *testing.T) {
 	t.Parallel()
 	tm, sink, journal, repo := checkEvidenceFixture(t)
@@ -230,8 +287,8 @@ printf 'LIVE-OUT\n'
 printf 'LIVE-ERR\n' >&2
 : > ready
 sleep 30`
-	ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
-	defer cancel()
+	ctx := newCheckDeadlineContext()
+	defer ctx.cancel()
 	done := make(chan checkRunResult, 1)
 	go func() {
 		out, err := tm.runCheckEvidence(ctx, []string{"sh", "-c", script}, repo, journal, ident, checkEvidenceMeta(1, "review", base))
@@ -241,6 +298,11 @@ sleep 30`
 	for {
 		if _, err := os.Stat(filepath.Join(repo, "ready")); err == nil {
 			break
+		}
+		select {
+		case res := <-done:
+			t.Fatalf("check returned before starting the script: out=%q err=%v", res.out, res.err)
+		default:
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("check never started writing")
@@ -255,16 +317,27 @@ sleep 30`
 		if strings.Contains(string(outRaw), "LIVE-OUT") && strings.Contains(string(errRaw), "LIVE-ERR") {
 			break
 		}
+		select {
+		case res := <-done:
+			t.Fatalf("check returned before live fragments were spooled: out=%q err=%v stdout=%q stderr=%q", res.out, res.err, outRaw, errRaw)
+		default:
+		}
 		if time.Now().After(liveDeadline) {
 			t.Fatalf("live fragments not spooled while the check was still running: stdout=%q stderr=%q", outRaw, errRaw)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	// The script is running and its live output is already spooled; only now
+	// start the real timeout window and require genuine DeadlineExceeded.
+	ctx.arm(900 * time.Millisecond)
 	var res checkRunResult
 	select {
 	case res = <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed-out check did not return promptly")
+	}
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("timeout context must end in DeadlineExceeded, got %v", ctx.Err())
 	}
 	if res.err == nil {
 		t.Fatal("a timed-out check must fail")
@@ -280,7 +353,7 @@ sleep 30`
 	if js.Outcome != CheckTimeout || js.Cause == "" || len(js.Gaps) == 0 {
 		t.Fatalf("timeout summary must name the interruption and gap: %+v", js)
 	}
-	if !strings.Contains(js.Cause, "deadline") && !strings.Contains(js.Cause, "timeout") {
+	if !strings.Contains(js.Cause, "context deadline exceeded") {
 		t.Fatalf("timeout cause lost: %q", js.Cause)
 	}
 	if got := string(checkEvidenceBody(t, tm, js, "bodies/stdout.raw")); got != "LIVE-OUT\n" {
@@ -292,6 +365,9 @@ sleep 30`
 	report := checkEvidenceReport(t, checkEvidenceBody(t, tm, js, "bodies/report.json"))
 	if report.Outcome != CheckTimeout || report.Status != "complete" || report.Started == nil || !*report.Started {
 		t.Fatalf("timeout report wrong: %+v", report)
+	}
+	if !strings.Contains(report.Cause, "context deadline exceeded") {
+		t.Fatalf("timeout report cause lost: %q", report.Cause)
 	}
 	if report.ExitCode != nil || report.Signal == "" || report.SignalNumber == nil || *report.SignalNumber != 9 {
 		t.Fatalf("timed-out process signal not recorded: %+v", report)
