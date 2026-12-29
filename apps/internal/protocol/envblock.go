@@ -80,6 +80,9 @@ type EnvCommand struct {
 // ExpectedWaitID bind the click to the exact waiting instance the user saw,
 // so a stale page or a double click cannot disturb a newer lease
 // (acceptance: 页面过期及重复操作不会重复派发、误报成功或改动新租约).
+// For the verify stage ExpectedWaitID is the record's opaque wait
+// generation: a reopen starts a new generation, so a page from the earlier
+// one can only learn the newer state, never start another attempt.
 type EnvReverifyOffer struct {
 	Action         string `json:"action"` // always ActionEnvReverify
 	ExpectedStatus string `json:"expected_status,omitempty"`
@@ -99,13 +102,28 @@ type EnvVerifyBlock struct {
 	Candidates     []string     `json:"candidates,omitempty"`
 	Commands       []EnvCommand `json:"commands,omitempty"`
 	UntestedReason string       `json:"untested_reason,omitempty"`
-	// Outcome is the latest re-verify judgement for this record:
-	// "pending", "unavailable" (no matching Runner / deadline passed) or
-	// "available". An old candidate's outcome never overwrites the
-	// current record's state; the projection derives it only from the
-	// authoritative record.
+	// Outcome is the latest re-verify judgement for this record — one of
+	// the EnvVerifyOutcome values: "pending" (a re-verify wait is running),
+	// "unavailable" (no matching Runner / the deadline passed without a
+	// result) or "available" (the record may be re-verified in place).
+	// An old candidate's outcome never overwrites the current record's
+	// state; the projection derives it only from the authoritative record.
 	Outcome string `json:"outcome,omitempty"`
 }
+
+// EnvVerifyOutcome names the re-verify judgement the Verify sub-block
+// reports.
+const (
+	// EnvVerifyOutcomePending: a re-verify attempt's bounded wait is
+	// running; no new attempt may start.
+	EnvVerifyOutcomePending = "pending"
+	// EnvVerifyOutcomeUnavailable: the wait ended without a result — no
+	// matching Runner or a claimed run that never answered.
+	EnvVerifyOutcomeUnavailable = "unavailable"
+	// EnvVerifyOutcomeAvailable: the record is a proven absence and may be
+	// re-verified in place.
+	EnvVerifyOutcomeAvailable = "available"
+)
 
 // EnvBlock is the additive status projection on p.Item: why the issue is
 // environment-blocked, what it affects, and whether the user can re-verify

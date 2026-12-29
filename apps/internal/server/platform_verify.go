@@ -53,6 +53,11 @@ type verifyRecord struct {
 	// delivered an accepted result.
 	Reason    string    `json:"reason,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
+	// Generation counts the record's waiting instances: 1 for the original
+	// request, +1 on every reopen (verifyReopenLocked). It travels to the
+	// page only as the opaque EnvReverifyOffer.ExpectedWaitID, so a click
+	// rendered for one waiting instance can never settle a later one.
+	Generation int `json:"generation,omitempty"`
 }
 
 // platformVerifyNeverLaunched reports whether an accepted receipt verifiably
@@ -277,6 +282,7 @@ func (s *Server) verifyReopenLocked(rec *verifyRecord, prior string) error {
 	before := verifySnapshot(rec)
 	now := s.now()
 	verifyReopenNote(rec, prior)
+	rec.Generation++
 	rec.State = p.PlatformVerifyPending
 	rec.Attempt = 0
 	rec.Reason = ""
@@ -376,6 +382,7 @@ func (s *Server) platformVerifyRequest(ctx context.Context, key string, req p.Pl
 		Deadline:     req.Deadline(s.now()).UTC(),
 		OriginRunner: l.RunnerID,
 		UpdatedAt:    s.now().UTC(),
+		Generation:   1,
 	}
 	if err := s.verifySave(rec); err != nil {
 		return p.PlatformVerifyStatus{}, err
