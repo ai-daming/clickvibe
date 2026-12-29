@@ -263,9 +263,10 @@ func TestRunTaskEnvMissingWaitsAtReviewCheck(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("this fixture drives the Unix sandbox boundary helpers")
 	}
-	// parallelFixture marks the test parallel, so no t.Setenv may follow;
-	// the stub seams below are variable-level and safe.
-	repo, bin, dir := parallelFixture(t)
+	// The stub seams below replace package-level functions that every Run
+	// path reads during check preparation and requirement derivation, so
+	// this test stays in the serial phase and must not overlap parallel runs.
+	repo, bin, dir := serialFixture(t)
 	base := headSHA(t, repo)
 	lead := fakeModelIn(t, bin, "lead", "", []string{
 		`{"name":"cv_assign","arguments":{"assignments":[{"id":"dev","task":"implement"}],"spec":"feature"}}`,
