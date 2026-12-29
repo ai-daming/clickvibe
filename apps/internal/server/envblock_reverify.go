@@ -67,7 +67,7 @@ func (s *Server) envReverifyAction(ctx context.Context, a p.Action) (p.EnvReveri
 	req := p.EnvReverifyRequest{
 		Project: a.Project, Issue: a.Issue,
 		ExpectedStatus: a.ExpectedStatus, RequestID: a.RequestID,
-		VerifyRequestID: a.VerifyRequestID,
+		VerifyRequestID: a.VerifyRequestID, Condition: a.Condition,
 	}
 	if a.ExpectedWaitID != nil {
 		req.ExpectedWaitID = *a.ExpectedWaitID
@@ -130,25 +130,50 @@ func (s *Server) envReverifyLocked(ctx context.Context, pr p.Project, i p.Issue,
 			s.envReverifyActionRef(req), "工单已在新租约下执行，不能就地复查", "live lease")
 	}
 	if d.Wait != nil && d.Wait.Kind == "env" {
+		if err := s.envReverifyCondition(req, envGapConditionText(d.EnvGap)); err != nil {
+			return p.EnvReverifyResult{}, err
+		}
 		return s.envReverifyClaimLocked(ctx, pr, i, d)
 	}
 	if d.Hold == "queue" && d.Lane != nil {
+		if err := s.envReverifyCondition(req, queueEnvReason(s, pr.Name, d)); err != nil {
+			return p.EnvReverifyResult{}, err
+		}
 		return s.envReverifyQueueLocked(ctx, pr, i, d, req)
 	}
-	// The unclaimed refusal note: clearing it only resets the display —
-	// the next claim request re-derives the judgement itself.
+	// The unclaimed refusal note: the click must carry the reason the page
+	// saw, so a replaced refusal (ABA) never clears a different block; and
+	// the live machine facts re-judge it before anything is cleared.
 	note := s.waitNote(pr.Name, i.ID)
+	pass := s.envNoteFactsPass(ctx, pr, i)
 	if envConditionNote(note.text) {
-		s.clearWait(pr.Name, i.ID)
+		if err := s.envReverifyCondition(req, note.text); err != nil {
+			return p.EnvReverifyResult{}, err
+		}
+		if pass {
+			s.clearWait(pr.Name, i.ID)
+			return p.EnvReverifyResult{
+				Accepted: true, State: p.EnvReverifyDispatched,
+				Detail: "当前已有机器可满足环境条件，旧拒绝原因已清除；下一次领取轮询将自动派发。",
+			}, nil
+		}
+		facts := s.claimEnvFacts()
+		if len(facts) == 0 {
+			return p.EnvReverifyResult{
+				Accepted: true, State: p.EnvReverifyUnchanged,
+				Detail: "拒绝该次派发的机器已不在线，当前也没有机器在线；机器上线轮询后将用当前环境重新判断。",
+			}, nil
+		}
 		return p.EnvReverifyResult{
-			Accepted: true, State: p.EnvReverifyDispatched,
-			Detail: "已清除过期的环境原因；下一次领取请求将用当前机器与环境重新判断，不重放任何项目脚本。",
+			Accepted: true, State: p.EnvReverifyUnchanged,
+			Detail: "当前在线机器仍不满足环境条件，未清除原因、未重新派发；下一次领取请求将重新判断。",
 		}, nil
 	}
-	// The temporary-offline display: the re-verify re-reads the live
+	// A stale page whose note the fact re-judgement already dropped, or
+	// the temporary-offline display: the re-verify re-reads the live
 	// inventory and never fabricates a clearance — an online machine gets
 	// the work through its own claim poll, not through this action.
-	if status := s.item(pr.Name, i, *d).Status; status == "available" {
+	if status := s.item(pr.Name, i, *d).Status; status == "available" || (status == "blocked" && pass) {
 		if len(s.onlinePlatforms()) == 0 {
 			return p.EnvReverifyResult{
 				Accepted: true, State: p.EnvReverifyUnchanged,
@@ -162,6 +187,52 @@ func (s *Server) envReverifyLocked(ctx context.Context, pr p.Project, i p.Issue,
 	}
 	return p.EnvReverifyResult{}, s.refuseEffect(
 		s.envReverifyActionRef(req), "当前没有可复查的环境阻塞，请刷新后重试", "no env block")
+}
+
+// envGapConditionText is the live condition a claim-gap offer binds to.
+func envGapConditionText(g *taskEnvGap) string {
+	if g == nil {
+		return ""
+	}
+	return g.Cause
+}
+
+// envNoteFactsPass re-judges the refused dispatch against the live machine
+// facts: true when at least one live machine may proceed on the proved
+// conditions of the fresh-work baseline. A failed read never grants.
+func (s *Server) envNoteFactsPass(ctx context.Context, pr p.Project, i p.Issue) bool {
+	facts := s.claimEnvFacts()
+	if len(facts) == 0 {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(ctx, claimEnvBudget)
+	defer cancel()
+	base, err := s.projectBase(ctx, pr)
+	if err != nil {
+		return false
+	}
+	snap := s.claimEnvironment(ctx, pr, i.ID, base, "", false)
+	for _, f := range facts {
+		plat, _ := p.ParseRunnerPlatform(f.platform)
+		if platformDispatchBlock(snap, plat, f.declared) == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// envReverifyCondition binds the click to the exact bounded reason the
+// offer projected: a replaced reason — a new gap, a rewritten queue note —
+// refuses the stale click instead of clearing the wrong block (ABA).
+func (s *Server) envReverifyCondition(req p.EnvReverifyRequest, live string) error {
+	if live == "" {
+		return nil
+	}
+	if req.Condition != live {
+		return s.refuseEffect(s.envReverifyActionRef(req),
+			"环境原因已变化，请刷新后以最新原因为准", "condition mismatch")
+	}
+	return nil
 }
 
 // envReverifyActionRef rebuilds the minimal action identity the refusal
@@ -205,10 +276,34 @@ func (s *Server) envReverifyClaimLocked(ctx context.Context, pr p.Project, i p.I
 			Accepted: true, State: p.EnvReverifyDispatched, Detail: d.Detail,
 		}, nil
 	}
+	// The same candidate but a changed machine environment: the reporting
+	// machine's latest authenticated poll observation positively judging a
+	// changed family ends the record's hold, exactly like the dispatch
+	// gate's own poll-time judgement (taskEnvGapFrees).
+	if g := d.EnvGap; g != nil && s.envRunnerGapChanged(g) {
+		d.EnvGap = nil
+		d.Wait = nil
+		d.Detail = "机器的最新环境观察显示相关环境已变化，旧缺项已清除；下一次领取请求将按当前环境重新判断。"
+		if err := d.save(ctx, pr, i.ID); err != nil {
+			return p.EnvReverifyResult{}, err
+		}
+		return p.EnvReverifyResult{
+			Accepted: true, State: p.EnvReverifyDispatched, Detail: d.Detail,
+		}, nil
+	}
 	return p.EnvReverifyResult{
 		Accepted: true, State: p.EnvReverifyUnchanged,
 		Detail: "机器相关环境与缺项记录一致，未重新派发、未重新下载；领取轮询会携带最新环境观察，环境变化时自动重判。",
 	}, nil
+}
+
+// envRunnerGapChanged compares the gap machine's latest authenticated
+// poll observation against the admitted reference the record carries.
+func (s *Server) envRunnerGapChanged(g *taskEnvGap) bool {
+	s.envMu.Lock()
+	f := s.envRunners[g.RunnerID]
+	s.envMu.Unlock()
+	return envRunnerGapMatch(f.obs, g.Observation, g.Tool, g.Stage)
 }
 
 // envReverifyQueueLocked re-judges the queue's environment facts (#1025).
@@ -221,6 +316,18 @@ func (s *Server) envReverifyQueueLocked(ctx context.Context, pr p.Project, i p.I
 	for id, g := range d.Lane.EnvGaps {
 		if g.Head != d.Lane.Head || g.CheckIndex >= len(pr.Checks) ||
 			p.EnvMissingArgvDigest(pr.Checks[g.CheckIndex]) != g.ArgvDigest {
+			delete(d.Lane.EnvGaps, id)
+			pruned = true
+			continue
+		}
+		// The same candidate but a changed machine environment: the
+		// reporting machine's latest poll observation positively judging a
+		// changed family releases the record, exactly like the dispatch
+		// gate's own poll-time judgement (envGapDispatchBlock).
+		s.envMu.Lock()
+		f := s.envRunners[g.RunnerID]
+		s.envMu.Unlock()
+		if envFamilyChanged(f.obs, g.Observation, g.Tool, g.Stage) {
 			delete(d.Lane.EnvGaps, id)
 			pruned = true
 		}
@@ -250,18 +357,3 @@ func (s *Server) envReverifyQueueLocked(ctx context.Context, pr p.Project, i p.I
 	return p.EnvReverifyResult{}, s.refuseEffect(
 		s.envReverifyActionRef(req), "当前没有可复查的环境阻塞，请刷新后重试", "no env block")
 }
-
-// —— temporary stubs for workstream B (apps/internal/server/envblock_verify.go).
-// TEMPORARY STUBS, DELETED AT INTEGRATION: they exist only so this branch
-// compiles standalone before verifyenv's file lands. The signatures are
-// the agreed seam and never change.
-
-func (s *Server) verifyEnvBlock(ctx context.Context, project, issue string) *p.EnvBlock {
-	return nil // workstream B: verify-scope projection
-}
-
-func (s *Server) envReverifyVerify(ctx context.Context, req p.EnvReverifyRequest) (p.EnvReverifyResult, bool, error) {
-	return p.EnvReverifyResult{}, false, nil // workstream B: not this scope
-}
-
-// —— end temporary stubs

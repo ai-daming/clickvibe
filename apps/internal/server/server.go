@@ -127,6 +127,8 @@ type Server struct {
 	laneTurn  bool // the last handed-out job was a queue verification
 	waitsMu   sync.Mutex
 	waits     map[string]waitNote // most recent admission failure, display only
+	envMu     sync.Mutex
+	envRunners map[string]envRunnerFact // latest authenticated poll environment per runner, #1027
 	leases    sync.Mutex
 	active    map[string]*lease
 	archive   sync.Mutex
@@ -236,7 +238,7 @@ type Server struct {
 func (s *Server) EnableConsoleLogin() { s.consoleLogin = true }
 
 func New(root string, projects []p.Project, hosts map[string]p.Host, board bool) (*Server, error) {
-	s := &Server{waits: map[string]waitNote{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}, subs: map[[2]string][]*eventStream{}, segMaxOriginal: segMaxOriginalDef, verify: verifyTable{records: map[string]map[string]*verifyRecord{}}}
+	s := &Server{waits: map[string]waitNote{}, envRunners: map[string]envRunnerFact{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}, subs: map[[2]string][]*eventStream{}, segMaxOriginal: segMaxOriginalDef, verify: verifyTable{records: map[string]map[string]*verifyRecord{}}}
 	// #644: register for the on-demand segment retrieval hook so readers
 	// can fetch an offloaded copy by original identity.
 	tierServers.Store(filepath.Clean(root), s)

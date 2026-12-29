@@ -1166,6 +1166,11 @@ type Action struct {
 	// platform-verify record the offer showed (issue #1027, verify scope
 	// only). Every other action ignores it.
 	VerifyRequestID string `json:"verify_request_id,omitempty"`
+	// Condition echoes the env_reverify offer's bounded reason; the
+	// Server refuses when it no longer matches the live reason, so a
+	// stale page can never clear a different block. Every other action
+	// ignores it.
+	Condition string `json:"condition,omitempty"`
 	// Optional channel-supplied provenance for the persistent audit record.
 	// Only an authenticated entry sets these; empty means unknown and is
 	// never inferred from the action body.

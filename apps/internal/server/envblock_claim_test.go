@@ -10,6 +10,7 @@ package server
 // settlement here is judged against the dispatch behavior the scan shows.
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -53,6 +54,9 @@ func envClaimAction(t *testing.T, h http.Handler, a p.Action, user, pass string)
 	resp := httptest.NewRecorder()
 	h.ServeHTTP(resp, req)
 	var out p.EnvReverifyResult
+	if resp.Code != http.StatusOK {
+		t.Logf("env reverify refused: HTTP %d %s", resp.Code, resp.Body)
+	}
 	if resp.Code == http.StatusOK {
 		if err := json.Unmarshal(resp.Body.Bytes(), &out); err != nil {
 			t.Fatalf("decode env reverify result: %v (%s)", err, resp.Body)
@@ -141,7 +145,7 @@ func TestEnvClaimGapProjectionAndReverify(t *testing.T) {
 	it = envClaimItem(t, h)
 	code, res := envClaimAction(t, h, p.Action{
 		Project: pr.Name, Issue: j.Issue.ID, Action: p.ActionEnvReverify,
-		ExpectedStatus: it.Status, RequestID: "env-3",
+		ExpectedStatus: it.Status, Condition: it.EnvBlock.Reverify.Condition, RequestID: "env-3",
 	}, "admin", "pass")
 	if code != http.StatusOK || !res.Accepted || res.State != p.EnvReverifyUnchanged {
 		t.Fatalf("the bound re-verify must settle unchanged: HTTP %d %+v", code, res)
@@ -156,7 +160,7 @@ func TestEnvClaimGapProjectionAndReverify(t *testing.T) {
 	// verdict, no re-dispatch, no second state change.
 	code, res = envClaimAction(t, h, p.Action{
 		Project: pr.Name, Issue: j.Issue.ID, Action: p.ActionEnvReverify,
-		ExpectedStatus: it.Status, RequestID: "env-3",
+		ExpectedStatus: it.Status, Condition: it.EnvBlock.Reverify.Condition, RequestID: "env-3",
 	}, "admin", "pass")
 	if code != http.StatusOK || !res.Accepted || res.State != p.EnvReverifyUnchanged {
 		t.Fatalf("a repeated identical click must repeat the unchanged verdict without re-dispatch, got HTTP %d %+v", code, res)
@@ -169,7 +173,7 @@ func TestEnvClaimGapProjectionAndReverify(t *testing.T) {
 	advance(t, f, pr, "feature.txt", "changed\n")
 	code, res = envClaimAction(t, h, p.Action{
 		Project: pr.Name, Issue: j.Issue.ID, Action: p.ActionEnvReverify,
-		ExpectedStatus: it.Status, RequestID: "env-4",
+		ExpectedStatus: it.Status, Condition: it.EnvBlock.Reverify.Condition, RequestID: "env-4",
 	}, "admin", "pass")
 	if code != http.StatusOK || !res.Accepted || res.State != p.EnvReverifyDispatched {
 		t.Fatalf("a stale record must settle dispatched: HTTP %d %+v", code, res)
@@ -237,14 +241,44 @@ func TestEnvClaimUnclaimedNote(t *testing.T) {
 	if it[0].EnvBlock != nil {
 		t.Fatalf("a dependency note is not an environment block, got %+v", it[0].EnvBlock)
 	}
-	// The re-verify of the unknown note clears the display only.
-	s.setWait(pr.Name, "opaque",
-		p.Diagnostic("本次派发被环境条件阻止（机器未声明平台，无法确认满足 os=windows）；候选保留原位，下次领取请求将重新判断。"))
+	// The re-verify of the unknown note binds the exact reason the page saw.
+	note1 := "本次派发被环境条件阻止（机器未声明平台，无法确认满足 os=windows）；候选保留原位，下次领取请求将重新判断。"
+	s.setWait(pr.Name, "opaque", p.Diagnostic(note1))
+	// A stale Condition — the page saw a different reason — refuses.
 	code, res := envClaimAction(t, h, p.Action{
-		Project: pr.Name, Issue: "opaque", Action: p.ActionEnvReverify, RequestID: "env-note",
+		Project: pr.Name, Issue: "opaque", Action: p.ActionEnvReverify,
+		Condition: "a different reason the page saw", RequestID: "env-aba",
+	}, "admin", "pass")
+	if code == http.StatusOK || res.Accepted {
+		t.Fatalf("a mismatched condition must refuse stale, got HTTP %d %+v", code, res)
+	}
+	// No live machine has polled: the refusing machine is gone and the
+	// fleet is empty — the honest verdict is unchanged with the offline
+	// fact, never a fabricated recovery.
+	code, res = envClaimAction(t, h, p.Action{
+		Project: pr.Name, Issue: "opaque", Action: p.ActionEnvReverify,
+		Condition: note1, RequestID: "env-note",
+	}, "admin", "pass")
+	if code != http.StatusOK || !res.Accepted || res.State != p.EnvReverifyUnchanged {
+		t.Fatalf("the offline note re-verify must settle unchanged: HTTP %d %+v", code, res)
+	}
+	if note := s.waitNote(pr.Name, "opaque"); !envConditionNote(note.text) {
+		t.Fatalf("an unchanged re-verify must keep the recorded refusal, got %q", note.text)
+	}
+	// A live poll from a machine that can proceed re-judges the refusal:
+	// the projection drops the stale note and the re-verify clears it.
+	// (The facts are recorded through the production poll recorder with
+	// the same request-local context the claim entry attaches.)
+	s.observeClaimEnv(claimContext(context.Background(), "linux/amd64"), "1111111111111111")
+	if it := envClaimItem(t, h); it.EnvBlock != nil {
+		t.Fatalf("a live capable machine must drop the stale refusal, got %+v", it.EnvBlock)
+	}
+	code, res = envClaimAction(t, h, p.Action{
+		Project: pr.Name, Issue: "opaque", Action: p.ActionEnvReverify,
+		Condition: note1, RequestID: "env-note-live",
 	}, "admin", "pass")
 	if code != http.StatusOK || !res.Accepted || res.State != p.EnvReverifyDispatched {
-		t.Fatalf("the note re-verify must settle dispatched: HTTP %d %+v", code, res)
+		t.Fatalf("the live-facts re-verify must settle dispatched: HTTP %d %+v", code, res)
 	}
 	if note := s.waitNote(pr.Name, "opaque"); note.text != "" {
 		t.Fatalf("the stale note must be cleared, got %q", note.text)
@@ -302,7 +336,7 @@ func TestEnvClaimQueueProjection(t *testing.T) {
 	// keeps the record; the head keeps its position.
 	code, res := envClaimAction(t, h, p.Action{
 		Project: pr.Name, Issue: "opaque", Action: p.ActionEnvReverify,
-		ExpectedStatus: items[0].Status, RequestID: "env-q1",
+		ExpectedStatus: items[0].Status, Condition: items[0].EnvBlock.Reverify.Condition, RequestID: "env-q1",
 	}, "admin", "pass")
 	if code != http.StatusOK || !res.Accepted || res.State != p.EnvReverifyUnchanged {
 		t.Fatalf("an in-scope queue record must settle unchanged: HTTP %d %+v", code, res)
@@ -319,7 +353,7 @@ func TestEnvClaimQueueProjection(t *testing.T) {
 	}
 	code, res = envClaimAction(t, h, p.Action{
 		Project: pr.Name, Issue: "opaque", Action: p.ActionEnvReverify,
-		ExpectedStatus: "queue", RequestID: "env-q2",
+		ExpectedStatus: "queue", Condition: items[0].EnvBlock.Reverify.Condition, RequestID: "env-q2",
 	}, "admin", "pass")
 	if code != http.StatusOK || !res.Accepted || res.State != p.EnvReverifyDispatched {
 		t.Fatalf("a stale queue record must settle dispatched: HTTP %d %+v", code, res)
@@ -363,9 +397,60 @@ func TestEnvClaimAuthGate(t *testing.T) {
 	h, _ := envClaimWeb(t, s, false)
 	code, res := envClaimAction(t, h, p.Action{
 		Project: pr.Name, Issue: j.Issue.ID, Action: p.ActionEnvReverify,
-		ExpectedStatus: envClaimItem(t, h).Status, RequestID: "env-auth",
+		ExpectedStatus: envClaimItem(t, h).Status,
+		Condition:      envClaimItem(t, h).EnvBlock.Reverify.Condition, RequestID: "env-auth",
 	}, "admin", "pass")
 	if code != http.StatusOK || !res.Accepted {
 		t.Fatalf("the authorized re-verify must settle, got HTTP %d %+v", code, res)
 	}
+}
+
+// TestEnvClaimImprovedMachine proves the same-candidate recovery: the
+// gap machine's latest authenticated poll observation positively judging
+// a changed managed family ends the record's hold in place — the record
+// is cleared and the ordinary scan re-dispatches on its next poll, never
+// through the re-verify itself.
+func TestEnvClaimImprovedMachine(t *testing.T) {
+	t.Parallel()
+	s, _, pr, _ := setup(t, false)
+	pr = taskChecks(t, s, pr)
+	_, url := envClaimWeb(t, s, false)
+	ctx := t.Context()
+	_, j := gapE2EClaim(t, url, "1111111111111111", gapE2EObservation())
+	if j.Claim == "" {
+		t.Fatal("the first claim must dispatch work")
+	}
+	cand, r := taskConfirmedGap(t, ctx, pr, j)
+	if code := gapE2EFinish(t, url, "1111111111111111", j.Claim, r); code != http.StatusOK {
+		t.Fatalf("finish confirmed gap: status %d, want 200", code)
+	}
+	d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+	if d.EnvGap == nil || d.EnvGap.Observation == nil {
+		t.Fatalf("the settled gap must carry the admitted observation: %+v", d.EnvGap)
+	}
+	condition := d.EnvGap.Cause
+	// A poll-time observation change frees the machine at the gate
+	// already (#1024); the stored fact also lets the in-place re-verify
+	// end the hold for a machine that stopped polling.
+	s.observeClaimEnv(claimContext(context.WithValue(ctx, claimObservationKey{}, taskGoObservation("1.23.0", "beef")), "linux/amd64"), "1111111111111111")
+	res, err := s.envReverify(ctx, p.EnvReverifyRequest{
+		Project: pr.Name, Issue: j.Issue.ID, Condition: condition, RequestID: "env-fixed",
+	})
+	if err != nil || !res.Accepted || res.State != p.EnvReverifyDispatched {
+		t.Fatalf("an improved machine must settle dispatched: %+v %v", res, err)
+	}
+	d = readDecisionOr(t, ctx, pr, j.Issue.ID)
+	if d.EnvGap != nil || d.Wait != nil {
+		t.Fatalf("the recovered record must be cleared: %+v %+v", d.EnvGap, d.Wait)
+	}
+	// After the clearance a further click finds no block: with no live
+	// inventory the honest verdict is the unchanged offline fact.
+	s.observeClaimEnv(claimContext(context.WithValue(ctx, claimObservationKey{}, gapE2EObservation()), "linux/amd64"), "1111111111111111")
+	res2, err := s.envReverify(ctx, p.EnvReverifyRequest{
+		Project: pr.Name, Issue: j.Issue.ID, Condition: condition, RequestID: "env-gone",
+	})
+	if err != nil || !res2.Accepted || res2.State != p.EnvReverifyUnchanged {
+		t.Fatalf("a re-verify with nothing left must settle unchanged offline: %+v %v", res2, err)
+	}
+	_ = cand
 }

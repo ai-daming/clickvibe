@@ -16,6 +16,7 @@ import (
 	"context"
 	"strconv"
 	"strings"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
@@ -45,17 +46,21 @@ func (s *Server) envBlockForItem(ctx context.Context, project string, i p.Issue,
 	// refused (#1022): the refusal survives only as the display note —
 	// it counts no failure and arms no backoff — so the note is the
 	// authoritative record that the issue has no suitable machine right
-	// now.
+	// now. Live machine facts re-judge it: a machine that can satisfy the
+	// proved conditions now yields no block at all.
+	facts := s.claimEnvFacts()
 	if it.Status == "blocked" && it.WaitKind == "" {
 		if note := s.waitNote(project, i.ID); envConditionNote(note.text) {
+			if len(facts) > 0 {
+				return s.envNoteFactBlock(ctx, project, i, it, d, note.text, facts)
+			}
 			return s.envNoteBlock(project, i, it, d, note.text)
 		}
 	}
-	// An unclaimed, dispatchable issue while no machine is online: the
-	// honest fact is the absent fleet — a temporary offline state, never a
-	// run failure. The first poll claims the work automatically; the
-	// in-place re-verify only re-checks the live inventory.
-	if it.Status == "available" && len(s.onlinePlatforms()) == 0 {
+	// An unclaimed, dispatchable issue: judge from the live machine facts,
+	// never from a stale refusal alone. No live poll at all is the honest
+	// temporary-offline state — never a run failure.
+	if it.Status == "available" && len(facts) == 0 {
 		return &p.EnvBlock{
 			Stage: p.EnvBlockStageClaim, Kind: p.EnvBlockOffline,
 			Detail:      "当前没有在线的执行机器，机器上线并轮询后自动领取。",
@@ -73,6 +78,57 @@ func envConditionNote(text string) bool {
 	return strings.HasPrefix(text, envConditionNotePrefix)
 }
 
+// envRunnerFact is one authenticated claim poll's environment facts: the
+// declared platform (empty when the poll declared none) and the poll's own
+// admitted observation. Recorded only — it never gates a dispatch; the
+// liveness window bounds it exactly like the heartbeat inventory.
+type envRunnerFact struct {
+	platform string
+	declared bool
+	obs      *p.EnvObservation
+	seen     time.Time
+}
+
+// observeClaimEnv records the authenticated poll's environment facts under
+// the request-local context values the claim entry attached.
+func (s *Server) observeClaimEnv(ctx context.Context, runnerID string) {
+	if runnerID == "" {
+		return
+	}
+	plat, declared := claimPlatformOf(ctx)
+	f := envRunnerFact{declared: declared, seen: s.now()}
+	if declared {
+		f.platform = plat.String()
+	}
+	if obs := claimObservationOf(ctx); obs != nil {
+		c := *obs
+		f.obs = &c
+	}
+	s.envMu.Lock()
+	s.envRunners[runnerID] = f
+	s.envMu.Unlock()
+}
+
+// claimEnvFacts returns the live poll facts, oldest last.
+func (s *Server) claimEnvFacts() []envRunnerFact {
+	now := s.now()
+	s.envMu.Lock()
+	defer s.envMu.Unlock()
+	var out []envRunnerFact
+	for _, f := range s.envRunners {
+		if now.Before(f.seen.Add(runnerOfflineAfter)) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// envRunnerGapMatch re-judges one proved gap against a machine's latest
+// poll observation: true when the family positively changed.
+func envRunnerGapMatch(cur, ref *p.EnvObservation, tool, stage string) bool {
+	return envFamilyChanged(cur, ref, tool, stage)
+}
+
 // envNoteBlock projects a dispatch-gate refusal (#1022). The reason text
 // already distinguishes a proved platform mismatch from a machine that
 // declared no platform at all — the latter is an unknown condition, not a
@@ -82,14 +138,54 @@ func (s *Server) envNoteBlock(project string, i p.Issue, it *p.Item, d *decision
 	if strings.Contains(note, "机器未声明平台") {
 		kind = p.EnvBlockUnknown
 	}
-	return &p.EnvBlock{
+	b := &p.EnvBlock{
 		Stage:       p.EnvBlockStageClaim,
 		Kind:        kind,
 		Detail:      note,
 		Recoverable: true,
-		Reverify:    s.envReverifyOffer(project, i, d, it),
 		UpdatedAt:   s.now().UTC(),
 	}
+	b.Reverify = s.envReverifyOffer(project, i, d, it)
+	b.Reverify.Condition = note
+	return b
+}
+
+// envNoteFactBlock re-judges a refused dispatch against the live machine
+// facts: every live machine is matched against the proved conditions of
+// the fresh-work baseline — the exact tree the next dispatch would run
+// on. Any machine that may proceed yields no block at all; a fleet that
+// all fails keeps the mismatch, and any undeclared machine keeps it an
+// unknown condition. A failed derivation or baseline read never grants a
+// clearance: it falls back to the recorded refusal.
+func (s *Server) envNoteFactBlock(ctx context.Context, project string, i p.Issue, it *p.Item, d *decision, note string, facts []envRunnerFact) *p.EnvBlock {
+	pr := s.projects[project]
+	ctx, cancel := context.WithTimeout(ctx, claimEnvBudget)
+	defer cancel()
+	base, err := s.projectBase(ctx, pr)
+	if err != nil {
+		return s.envNoteBlock(project, i, it, d, note)
+	}
+	snap := s.claimEnvironment(ctx, pr, i.ID, base, "", false)
+	unknown, anyPass := false, false
+	for _, f := range facts {
+		plat, _ := p.ParseRunnerPlatform(f.platform)
+		if platformDispatchBlock(snap, plat, f.declared) == "" {
+			anyPass = true
+			break
+		}
+		if !f.declared {
+			unknown = true
+		}
+	}
+	if anyPass {
+		// A machine that can take the work exists: the refusal is stale.
+		return nil
+	}
+	b := s.envNoteBlock(project, i, it, d, note)
+	if unknown {
+		b.Kind = p.EnvBlockUnknown
+	}
+	return b
 }
 
 // envGapBlock projects a settled ordinary-claim environment gap (#1024).
@@ -122,6 +218,9 @@ func (s *Server) envGapBlock(project string, i p.Issue, it *p.Item, d *decision)
 	}
 	b.Recoverable = true
 	b.Reverify = s.envReverifyOffer(project, i, d, it)
+	if g != nil {
+		b.Reverify.Condition = g.Cause
+	}
 	return b
 }
 
@@ -130,7 +229,6 @@ func (s *Server) envGapBlock(project string, i p.Issue, it *p.Item, d *decision)
 // dispatch the platform match refused — the head keeps its position in
 // both cases, so the block never reads as a run failure.
 func (s *Server) queueEnvBlock(project string, i p.Issue, it *p.Item, d *decision) *p.EnvBlock {
-	note := s.waitNote(project, i.ID)
 	var conds []p.EnvCondition
 	var cmds []p.EnvCommand
 	pr := s.projects[project]
@@ -141,11 +239,11 @@ func (s *Server) queueEnvBlock(project string, i p.Issue, it *p.Item, d *decisio
 			break
 		}
 	}
-	detail := note.text
+	detail := queueEnvReason(s, project, d)
 	kind := p.EnvBlockMissing
 	switch {
 	case len(conds) != 0:
-		if detail == "" && len(d.Lane.EnvGaps) > 0 {
+		if detail == "" {
 			detail = "队列重验环境缺项尚未恢复：等待环境恢复、其他机器领取或配置变化。"
 		}
 	case envConditionNote(detail):
@@ -168,7 +266,31 @@ func (s *Server) queueEnvBlock(project string, i p.Issue, it *p.Item, d *decisio
 	}
 	b.Recoverable = true
 	b.Reverify = s.envReverifyOffer(project, i, d, it)
+	if detail != "" {
+		// Bind the offer to the exact queue reason the page saw: a changed
+		// note or a new gap generation refuses the stale click.
+		b.Reverify.Condition = detail
+	}
 	return b
+}
+
+// queueEnvReason is the bounded queue reason the projection and the
+// re-verify binding share: the display note when one stands, else the
+// bounded summary of the gap causes, else empty (no environment facts).
+func queueEnvReason(s *Server, project string, d *decision) string {
+	if note := s.waitNote(project, d.Lane.Issue); envConditionNote(note.text) {
+		return note.text
+	}
+	var causes []string
+	for _, g := range d.Lane.EnvGaps {
+		if g.Cause != "" {
+			causes = append(causes, g.Cause)
+		}
+		if len(causes) == 2 {
+			break
+		}
+	}
+	return strings.Join(causes, "; ")
 }
 
 // envReverifyOffer builds the in-place re-verify affordance bound to the
