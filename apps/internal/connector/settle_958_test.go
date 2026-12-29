@@ -79,8 +79,11 @@ func settleConv(t *testing.T, e *Engine, groups []StartGroup) *conversation {
 
 // deskSetItem writes/updates one desk item status the settlement reads.
 func deskSetItem(h *scopeHost, issue, status string, merged bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	// The settle pass re-reads the item through (*mockDesk).Item on its own
+	// goroutine, so the mutation must take the mock's own lock — h.mu guards
+	// the scopeHost revision fields, not the embedded mockDesk's items map.
+	h.mockDesk.mu.Lock()
+	defer h.mockDesk.mu.Unlock()
 	for i := range h.items["demo"] {
 		if h.items["demo"][i].Issue.ID == issue {
 			h.items["demo"][i].Status = status
@@ -120,6 +123,9 @@ func TestSettle958RealStartAssociationAndTrigger(t *testing.T) {
 	if groups := e.startGroupsOf(c.ID); len(groups) != 1 {
 		t.Fatalf("duplicate click appended a group: %d", len(groups))
 	}
+	// Quiesce the settle pass the start scheduled, so the desk-event settle
+	// below is the pass that settles the group, deterministically.
+	e.waitSettlePasses()
 
 	rec := &recordingNotifier{}
 	e.AddDeliveryNotifier(rec)

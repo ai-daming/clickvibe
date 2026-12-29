@@ -499,7 +499,16 @@ func (e *Engine) settleForIssue(project, issue string) []string {
 // only at the next restart or channel event. The pass runs on its own
 // goroutine and short-circuits when nothing is unsettled.
 func (e *Engine) settleOnGroupDone(convID string) {
+	e.settleWg.Add(1)
 	go func() {
+		defer e.settleWg.Done()
 		e.SettleDeliveries(context.Background(), convID)
 	}()
+}
+
+// waitSettlePasses waits for every settleOnGroupDone pass scheduled so far
+// to finish. Tests use it to quiesce the scheduled passes before asserting
+// which trigger settles a group; production behavior is unchanged.
+func (e *Engine) waitSettlePasses() {
+	e.settleWg.Wait()
 }

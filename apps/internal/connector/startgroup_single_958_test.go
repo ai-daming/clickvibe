@@ -93,6 +93,7 @@ func TestSingleStartGroup958StartButtonRecoveryAndSettle(t *testing.T) {
 	if err != nil || got.Item == nil {
 		t.Fatalf("recovery click: %v %+v", err, got)
 	}
+	e.waitSettlePasses()
 	issueID := desk.created[0].ID
 	g := singleGroupOf958(t, e, turn.ConversationID)
 	if g.Items[0].IssueID != issueID || g.Items[0].Reused {
@@ -111,6 +112,9 @@ func TestSingleStartGroup958StartButtonRecoveryAndSettle(t *testing.T) {
 	if groups := e.startGroupsOf(turn.ConversationID); len(groups) != 1 {
 		t.Fatalf("replay duplicated the group: %+v", groups)
 	}
+	// Quiesce the settle pass the start scheduled so the desk-event settle
+	// below is deterministic.
+	e.waitSettlePasses()
 	// Still running: no settle, no dispatch.
 	rec := &recordingNotifier{}
 	e.AddDeliveryNotifier(rec)
@@ -165,6 +169,7 @@ func TestSingleStartGroup958ReuseEntryAndSettle(t *testing.T) {
 	if g.Items[0].IssueID != "d1" || !g.Items[0].Reused {
 		t.Fatalf("reuse group item: %+v", g.Items[0])
 	}
+	e.waitSettlePasses()
 	deskItemClose958(t, desk, "d1", true)
 	if got := e.settleForIssueSync(turn.ConversationID, "d1"); len(got) != 1 || got[0] != g.ID {
 		t.Fatalf("settle = %v, want [%s]", got, g.ID)

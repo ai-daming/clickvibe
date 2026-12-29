@@ -144,6 +144,11 @@ type Engine struct {
 	// e.mu → roundMu order.
 	roundMu sync.Mutex
 
+	// settleWg tracks in-flight settleOnGroupDone passes so a caller can
+	// wait for the scheduled passes to finish (a deterministic test quiesce,
+	// not a behavior switch). Add/Done happen only in settleOnGroupDone.
+	settleWg sync.WaitGroup
+
 	secrets  []string
 	logf     func(string, ...any) // per-engine log sink; the global logger stays untouched for parallel tests
 	mu       sync.Mutex
