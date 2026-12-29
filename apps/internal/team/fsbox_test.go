@@ -7,7 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -168,6 +170,69 @@ func TestFSBoxValidationRejectsUnsafeInputs(t *testing.T) {
 	}
 }
 
+func TestFSBoxReadGrantValidation(t *testing.T) {
+	base := t.TempDir()
+	dir := mustMkdir(t, filepath.Join(base, "work"))
+	cache := mustMkdir(t, filepath.Join(base, "cache"))
+	file := filepath.Join(base, "file")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symlink := filepath.Join(base, "link")
+	grant := mustMkdir(t, filepath.Join(base, "grant"))
+	if err := os.Symlink(grant, symlink); err != nil {
+		t.Fatal(err)
+	}
+	symlinkFile := filepath.Join(base, "filelink")
+	if err := os.Symlink(file, symlinkFile); err != nil {
+		t.Fatal(err)
+	}
+	fifo := filepath.Join(base, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writable := []string{mustMkdir(t, filepath.Join(base, "out"))}
+
+	if _, err := sandboxPathsReadGrant([]string{"/usr/bin/true"}, dir, writable, []string{"relative", "/", fifo, filepath.Join(base, "missing")}, false); err == nil {
+		t.Fatalf("sandboxPathsReadGrant accepted invalid read grants")
+	} else if !strings.Contains(err.Error(), "sandbox readable") {
+		t.Fatalf("error %v does not name the read-grant entry", err)
+	}
+
+	// Read grants resolve symbolic links to their exact real target: the
+	// symlinked directory grants the real directory, the symlinked file the
+	// real file, and the containing directories stay out of the layout.
+	layout, err := sandboxPathsReadGrant([]string{"/usr/bin/true"}, dir, writable, []string{symlink, symlinkFile}, false)
+	if err != nil {
+		t.Fatalf("sandboxPathsReadGrant: %v", err)
+	}
+	if len(layout.readable) != 1 || layout.readable[0] != grant {
+		t.Fatalf("readable = %v, want resolved %q", layout.readable, grant)
+	}
+	if len(layout.readFiles) != 1 || layout.readFiles[0] != file {
+		t.Fatalf("readFiles = %v, want resolved %q", layout.readFiles, file)
+	}
+	if len(layout.writable) != 2 || layout.writable[0] != dir || layout.writable[1] != writable[0] {
+		t.Fatalf("writable = %v, want [%q %q]", layout.writable, dir, writable[0])
+	}
+
+	// Exact files are accepted as read grants and stay distinct from
+	// directory grants; duplicates and paths already writable are dropped.
+	layout, err = sandboxPathsReadGrant([]string{"/usr/bin/true"}, dir, writable, []string{cache, file, file, cache, dir, writable[0]}, false)
+	if err != nil {
+		t.Fatalf("sandboxPathsReadGrant: %v", err)
+	}
+	if len(layout.readable) != 1 || layout.readable[0] != cache {
+		t.Fatalf("readable = %v, want only %q", layout.readable, cache)
+	}
+	if len(layout.readFiles) != 1 || layout.readFiles[0] != file {
+		t.Fatalf("readFiles = %v, want only %q", layout.readFiles, file)
+	}
+	if len(layout.writable) != 2 || layout.writable[0] != dir || layout.writable[1] != writable[0] {
+		t.Fatalf("writable = %v, want [%q %q]", layout.writable, dir, writable[0])
+	}
+}
+
 func TestFSBoxWritesOnlyAuthorizedDirectories(t *testing.T) {
 	requireFSBoxTool(t)
 	base := t.TempDir()
@@ -179,10 +244,15 @@ func TestFSBoxWritesOnlyAuthorizedDirectories(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Read-only control: files outside the granted directories stay readable.
+	// Read-only control: on Linux, where the sandbox keeps a read-only view
+	// of the whole filesystem, files outside the granted directories stay
+	// readable. On macOS reads outside the granted paths are denied by
+	// default, so this expectation is Linux-only (#1016).
 	out, errOut, err := runFSBox(t, work, []string{extra}, shRead(outsideFile), "")
-	if err != nil || out != "original" {
-		t.Fatalf("read outside: out=%q stderr=%q err=%v", out, errOut, err)
+	if runtime.GOOS == "linux" {
+		if err != nil || out != "original" {
+			t.Fatalf("read outside: out=%q stderr=%q err=%v", out, errOut, err)
+		}
 	}
 
 	// The working directory and the extra directory are writable.
@@ -276,5 +346,110 @@ func TestFSBoxArgumentLiteralSafety(t *testing.T) {
 	out, errOut, err = runFSBox(t, work, nil, shDevices(), "")
 	if err != nil {
 		t.Fatalf("device writes failed: out=%q stderr=%q err=%v", out, errOut, err)
+	}
+}
+
+// TestSandboxExecutableContract covers the shared transformation contract for
+// the selected tool (#1016 F1): resolution happens only against the run's own
+// PATH, nothing but the exact program file is produced — no parent directory,
+// no prefix, no PATH neighbor — and a program outside the personal home is
+// never filtered by location.
+func TestSandboxExecutableContract(t *testing.T) {
+	base := t.TempDir()
+	bin := mustMkdir(t, filepath.Join(base, "bin"))
+	other := mustMkdir(t, filepath.Join(base, "other"))
+	tool := filepath.Join(bin, "tool")
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A non-executable regular file in an earlier PATH entry must not shadow
+	// the real tool.
+	if err := os.WriteFile(filepath.Join(other, "tool"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"PATH=" + other + ":" + bin, "HOME=" + base}
+
+	got, err := SandboxExecutable("tool", env)
+	if err != nil {
+		t.Fatalf("SandboxExecutable: %v", err)
+	}
+	if got != tool {
+		t.Fatalf("SandboxExecutable = %q, want %q (first executable in run PATH)", got, tool)
+	}
+
+	// A program given with a path is validated the same way: it must be a
+	// regular executable file, never a directory or a non-executable file.
+	got, err = SandboxExecutable(tool, nil)
+	if err != nil || got != tool {
+		t.Fatalf("SandboxExecutable(%q) = %q, %v", tool, got, err)
+	}
+	if _, err = SandboxExecutable(bin, nil); err == nil {
+		t.Fatalf("SandboxExecutable accepted absolute directory")
+	}
+	plain := filepath.Join(base, "plain")
+	if err := os.WriteFile(plain, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = SandboxExecutable(plain, nil); err == nil {
+		t.Fatalf("SandboxExecutable accepted absolute non-executable file")
+	}
+	if _, err = SandboxExecutable(filepath.Join(base, "relative", "tool"), nil); err == nil {
+		t.Fatalf("SandboxExecutable accepted relative program")
+	}
+
+	// A symlinked program resolves to its real target file: a symlink to a
+	// directory is rejected, a symlink to a regular executable yields the
+	// real target path.
+	if err := os.Symlink(bin, filepath.Join(base, "dirlink")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = SandboxExecutable(filepath.Join(base, "dirlink"), nil); err == nil {
+		t.Fatalf("SandboxExecutable accepted symlink to directory")
+	}
+	link := filepath.Join(base, "toollink")
+	if err := os.Symlink(tool, link); err != nil {
+		t.Fatal(err)
+	}
+	if g, e := SandboxExecutable(link, nil); e != nil || g != tool {
+		t.Fatalf("SandboxExecutable(symlink) = %q, %v, want real file %q", g, e, tool)
+	}
+
+	// Outside the personal home is not a reason to drop the entry.
+	outside := filepath.Join(base, "opt", "tool")
+	if err := os.MkdirAll(filepath.Dir(outside), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outside, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env = []string{"PATH=" + filepath.Dir(outside)}
+	if g, e := SandboxExecutable("tool", env); e != nil || g != outside {
+		t.Fatalf("SandboxExecutable outside home = %q, %v", g, e)
+	}
+
+	// Failures: no PATH in the run environment, a missing program, and an
+	// empty program name.
+	if _, err := SandboxExecutable("tool", nil); err == nil {
+		t.Fatalf("SandboxExecutable without run PATH succeeded")
+	}
+	env = []string{"PATH=" + bin}
+	if _, err := SandboxExecutable("missing", env); err == nil {
+		t.Fatalf("SandboxExecutable accepted missing program")
+	}
+	if _, err := SandboxExecutable("", env); err == nil {
+		t.Fatalf("SandboxExecutable accepted empty program")
+	}
+
+	// The resolved program is accepted as an exact read grant and lands in
+	// readFiles as its real file; no directory grant appears for it.
+	layout, err := sandboxPathsReadGrant([]string{"/usr/bin/true"}, mustMkdir(t, filepath.Join(base, "work")), nil, []string{outside}, false)
+	if err != nil {
+		t.Fatalf("sandboxPathsReadGrant: %v", err)
+	}
+	if len(layout.readFiles) != 1 || layout.readFiles[0] != outside {
+		t.Fatalf("readFiles = %v, want exact file %q", layout.readFiles, outside)
+	}
+	if len(layout.readable) != 0 {
+		t.Fatalf("readable = %v, want no derived directory grants", layout.readable)
 	}
 }

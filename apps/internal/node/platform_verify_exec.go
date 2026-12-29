@@ -21,7 +21,6 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
-	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
 const (
@@ -144,11 +143,14 @@ func verifyEnvWithout(env []string, key string) []string {
 }
 
 // verifySandboxArgv wraps one acceptance command in the same filesystem
-// write boundary the project checks run under (team.SandboxArgv). The
-// sandbox grants the working directory itself; no extra writable directory
-// is ever added, so the ambient TMPDIR — which on a managed worker hosts
-// every sibling attempt's workspace — stays out of reach.
-var verifySandboxArgv = team.SandboxArgv
+// write boundary the project checks run under, with the command's exact
+// selected executable granted as an explicit read grant (#1016): the
+// granted program is team.SandboxExecutable's resolution of the already
+// selected argv[0] against the same environment the command receives, so
+// the granted file is the file the exec runs. The sandbox grants the
+// working directory itself; no extra writable directory is ever added, so
+// the ambient TMPDIR — which on a managed worker hosts every sibling
+// attempt's workspace — stays out of reach.
 
 // verifyCommandLauncher starts the already-isolated argv through the
 // platform process-group launcher. It is a variable so a failure-path test
@@ -167,16 +169,20 @@ func runVerifyCommand(ctx context.Context, work, scratch string, env, toolPath [
 	}
 	exe0, err := lookupVerifyExecutable(cmd.Argv[0], work, toolPath)
 	if err != nil {
-		return failedBeforeStartVerifyCommand(cmd, "tool lookup: "+p.DiagnosticTail(err.Error()))
+		// The diagnostic names the requested tool exactly as it was asked
+		// for (a checkout-relative ./tool keeps its relative form) and
+		// goes through the same sanitization as the phase, so the lookup
+		// failure stays attributable without leaking the failing path.
+		return failedBeforeStartVerifyCommand(cmd, "tool lookup "+cmd.Argv[0]+": "+err.Error())
 	}
 	argv := append([]string{exe0}, cmd.Argv[1:]...)
 	// The only writable locations beyond the workspace itself are the
 	// attempt's own managed scratch root (carrying its HOME and TMPDIR);
 	// the ambient TMPDIR — which on a managed worker hosts every sibling
 	// attempt's workspace — stays out of reach.
-	boxed, err := verifySandboxArgv(argv, work, []string{scratch})
+	boxed, err := verifySandboxArgv(argv, work, []string{scratch}, env)
 	if err != nil {
-		return failedBeforeStartVerifyCommand(cmd, "filesystem isolation unavailable: "+p.DiagnosticTail(err.Error()))
+		return failedBeforeStartVerifyCommand(cmd, "filesystem isolation unavailable: "+err.Error())
 	}
 	cctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
@@ -270,13 +276,18 @@ func failedBeforeStartVerifyCommand(cmd p.PlatformVerifyCommand, cause string) p
 	// The wire contract requires an executed failed command to carry an
 	// ordered window; a refused start has zero duration at the refusal.
 	now := time.Now().UTC()
+	// The callers pass the raw refusal detail ("phase: " + err.Error());
+	// this is the single place it is sanitized, collapsed to one line and
+	// bounded so the phase that names the refusal stays at the head and the
+	// trailing cause stays at the tail even when the failing path alone
+	// exceeds one window (#1016).
 	return p.PlatformVerifyCommandResult{
 		Name:      cmd.Name,
 		Argv:      cmd.Argv,
 		Outcome:   p.PlatformVerifyFailed,
 		StartedAt: now,
 		EndedAt:   now,
-		Cause:     p.DiagnosticTail(cause),
+		Cause:     p.ExecutionDiagnosticSummary(cause, 400),
 	}
 }
 

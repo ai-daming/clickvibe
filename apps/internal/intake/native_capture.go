@@ -62,20 +62,37 @@ type archivedNative struct {
 // and the durable conversation generations (provisionNativeStateDir) install
 // exactly these entries and nothing else, so ambient session roots and any
 // unlisted file never cross the isolation boundary.
+type privateCLIStateEntry struct {
+	name string
+	// dir marks the manifest entries the CLIs treat as directories
+	// (skills, commands, plugins, …). File entries must stay exact files:
+	// a type mismatch is never promoted into a directory grant.
+	dir bool
+}
+
 type privateCLIStateNames struct {
 	envKey     string
 	defaultDir string
-	files      []string
+	files      []privateCLIStateEntry
 }
 
 func privateCLIStateNamesFor(cli string) (privateCLIStateNames, bool) {
 	switch cli {
 	case intakeNativeCodex:
-		return privateCLIStateNames{"CODEX_HOME", ".codex", []string{"auth.json", "config.toml", "skills", "AGENTS.md", "hooks.json", "rules", "prompts"}}, true
+		return privateCLIStateNames{"CODEX_HOME", ".codex", []privateCLIStateEntry{
+			{"auth.json", false}, {"config.toml", false}, {"skills", true}, {"AGENTS.md", false},
+			{"hooks.json", false}, {"rules", true}, {"prompts", true},
+		}}, true
 	case intakeNativeClaude:
-		return privateCLIStateNames{"CLAUDE_CONFIG_DIR", ".claude", []string{"settings.json", ".credentials.json", "skills", "hooks", "commands", "CLAUDE.md", "agents", "plugins", "rules"}}, true
+		return privateCLIStateNames{"CLAUDE_CONFIG_DIR", ".claude", []privateCLIStateEntry{
+			{"settings.json", false}, {".credentials.json", false}, {"skills", true}, {"hooks", true},
+			{"commands", true}, {"CLAUDE.md", false}, {"agents", true}, {"plugins", true}, {"rules", true},
+		}}, true
 	case intakeNativePi:
-		return privateCLIStateNames{"PI_CODING_AGENT_DIR", ".pi/agent", []string{"auth.json", "models.json", "settings.json", "skills", "extensions", "prompts", "AGENTS.md", "themes"}}, true
+		return privateCLIStateNames{"PI_CODING_AGENT_DIR", ".pi/agent", []privateCLIStateEntry{
+			{"auth.json", false}, {"models.json", false}, {"settings.json", false}, {"skills", true},
+			{"extensions", true}, {"prompts", true}, {"AGENTS.md", false}, {"themes", true},
+		}}, true
 	}
 	return privateCLIStateNames{}, false
 }
@@ -104,20 +121,20 @@ func privateCLISourceDir(cli string, names privateCLIStateNames) (string, error)
 // skipped; any install failure aborts so the caller can discard the whole
 // destination instead of publishing a half-provisioned state directory.
 func installPrivateCLIState(cli string, names privateCLIStateNames, src, dest string) error {
-	for _, file := range names.files {
-		path := filepath.Join(src, file)
+	for _, entry := range names.files {
+		path := filepath.Join(src, entry.name)
 		if _, err := os.Stat(path); os.IsNotExist(err) {
 			continue
 		} else if err != nil {
 			return err
 		}
-		if cli == intakeNativePi && file == "settings.json" {
-			if err := installPISettings(path, filepath.Join(dest, file)); err != nil {
+		if cli == intakeNativePi && entry.name == "settings.json" {
+			if err := installPISettings(path, filepath.Join(dest, entry.name)); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := installCLIState(cli, file, path, filepath.Join(dest, file)); err != nil {
+		if err := installCLIState(cli, entry.name, path, filepath.Join(dest, entry.name)); err != nil {
 			return err
 		}
 	}
