@@ -19,7 +19,7 @@ func alignMerge(ctx context.Context, pr p.Project, host p.Host, branch, head str
 		return git(ctx, pr.Path, nil, "show", "-s", "--format=%T %P", sha, "--")
 	}
 	local, err := identity(head)
-	if err != nil || len(strings.Fields(local)) != 3 {
+	if err != nil {
 		return head, err
 	}
 	if reader, ok := host.(interface {
@@ -30,13 +30,37 @@ func alignMerge(ctx context.Context, pr p.Project, host p.Host, branch, head str
 		}
 	}
 	other, err := identity(remote.Head)
-	if err != nil || other != local {
+	if err != nil || len(strings.Fields(other)) != 3 {
 		return head, err
 	}
-	if _, err := git(ctx, pr.Path, nil, "update-ref", "refs/heads/"+branch, remote.Head, head); err != nil {
+	next := remote.Head
+	if other != local {
+		// The PR can still point at a parallel merge from an earlier
+		// round. Only bridge it when that one commit is missing and
+		// its exact tree and ordered parents already occur locally.
+		missing, err := git(ctx, pr.Path, nil, "rev-list", "--count", "--max-count=2", head+".."+remote.Head)
+		if err != nil || missing != "1" {
+			return head, err
+		}
+		first := strings.Fields(other)[1]
+		merges, err := git(ctx, pr.Path, nil, "log", "--merges", "--ancestry-path", "--format=%T %P", first+".."+head, "--")
+		if err != nil || !strings.Contains("\n"+merges+"\n", "\n"+other+"\n") {
+			return head, err
+		}
+		// Keep all later work, make the next normal push a fast-forward
+		// and send this new commit through fresh review and checks.
+		next, err = git(ctx, pr.Path, nil, "-c", "user.name=ClickVibe Server", "-c", "user.email=server@clickvibe", "-c", "commit.gpgsign=false", "commit-tree", strings.Fields(local)[0], "-p", head, "-p", remote.Head, "-m", "Reconcile equivalent PR merge with later candidate")
+		if err != nil {
+			return head, err
+		}
+	}
+	if !p.GitOID(next) {
+		return head, fmt.Errorf("invalid reconciliation commit")
+	}
+	if _, err := git(ctx, pr.Path, nil, "update-ref", "refs/heads/"+branch, next, head); err != nil {
 		return head, err
 	}
-	return remote.Head, nil
+	return next, nil
 }
 
 func (s *Server) changedCandidate(ctx context.Context, pr p.Project, i p.Issue, d *decision, actual p.PR) error {

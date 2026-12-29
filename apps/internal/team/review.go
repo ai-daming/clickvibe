@@ -816,7 +816,7 @@ func renderObject(r protocol.Review) string {
 		return ""
 	}
 	if r.ObjectDigest != "" {
-		return fmt.Sprintf("%s (digest %s)", r.Object, short(r.ObjectDigest))
+		return fmt.Sprintf("%s (digest %s)", r.Object, r.ObjectDigest)
 	}
 	return r.Object
 }

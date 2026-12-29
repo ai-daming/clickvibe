@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // Explicit read grants for isolated launches (#1016). The macOS boundary
@@ -23,17 +24,9 @@ import (
 // executable's exact file. The managed CLI state
 // is writable to the model, so the grants are derived only from the
 // selected host source and the shared manifest — never from the state
-// directory's own contents; the state's actual links may only narrow that
-// authorization (an entry absent from the state), and a state link that
-// resolves to anything other than its expected host entry refuses the
-// launch. Config entries are granted as exact real files only: a manifest
-// entry that resolves to a directory is refused, because directory grants
-// come solely from the independently authorized resource directories and
-// caches (#1015) that already travel in the writable set. Nothing else is
-// granted: no tool installation directory or prefix, no ambient PATH
-// directory, no shebang-interpreter or runtime-library grant (each of
-// those stays an open gap recorded for #1016 acceptance), no host-home,
-// root or sibling-directory grant, and no scan of personal folders.
+// directory's own contents. Native CLI package dependencies and the
+// trusted clone's object store are independent of those identity grants.
+// No PATH directory or personal home is granted wholesale.
 
 // sandboxLaunchReadGrants returns the read grants one isolated launch
 // legitimately needs. An error means the selected program could not be
@@ -48,6 +41,22 @@ func sandboxLaunchReadGrants(argv []string, dir string, env []string, identity b
 		return nil, err
 	}
 	grants := []string{exe}
+	if objects, ok := gitReadRoots.Load(dir); ok {
+		grants = append(grants, objects.(string))
+	}
+	if identity && nativeCLIFor(argv) == nativeCLIPi {
+		grants = append(grants, piRuntimeReads(exe, env)...)
+	}
+	if identity && isCodexCLI(argv) {
+		// Standalone Codex starts its own tool and execution helpers.
+		// Grant only regular package files, never a sibling link or directory.
+		bin := filepath.Dir(exe)
+		for _, file := range []string{filepath.Join(bin, "codex-code-mode-host"), filepath.Join(bin, "codex-exec-server"), filepath.Join(filepath.Dir(bin), "codex-package.json")} {
+			if fi, err := os.Lstat(file); err == nil && fi.Mode().IsRegular() {
+				grants = append(grants, file)
+			}
+		}
+	}
 	if identity {
 		if name := nativeCLIFor(argv); name != "" {
 			idGrants, err := cliIdentityReadGrants(name, envEntryValue(env, keyForCLI(name)))
@@ -166,4 +175,35 @@ func dedupeReadGrants(paths []string) []string {
 // explicit read grants.
 func sandboxArgvReadGrants(argv []string, dir string, writable, readable []string, readOnlyDir bool) ([]string, error) {
 	return sandboxArgvRead(argv, dir, writable, readable, readOnlyDir)
+}
+
+// Bind the trusted source when preparing a shared clone. Its writable
+// objects/info/alternates must never determine sandbox grants.
+var gitReadRoots sync.Map
+
+func sourceGitDir(repo string) string {
+	if info, err := os.Stat(filepath.Join(repo, ".git")); err == nil && info.IsDir() {
+		repo = filepath.Join(repo, ".git")
+	}
+	return repo
+}
+
+func rememberIntegration(repo, wt string) func() {
+	gitReadRoots.Store(wt, sourceGitDir(repo))
+	return func() { forgetClone(wt) }
+}
+
+func rememberClone(repo, wt string) func() {
+	_, loaded := gitReadRoots.LoadOrStore(wt, filepath.Join(sourceGitDir(repo), "objects"))
+	return func() {
+		if !loaded {
+			forgetClone(wt)
+		}
+	}
+}
+
+func forgetClone(wt string) { gitReadRoots.Delete(wt) }
+
+func privateGitEnv(wt string) []string {
+	return append(scrubEnv(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "HOME="+wt)
 }

@@ -157,3 +157,29 @@ func (h *lostClose) Close(context.Context, string) error {
 	h.closes++
 	return errors.New("receipt lost")
 }
+
+// A second baseline advance after the competing merge must keep the
+// newer local work while making an ordinary PR push a fast-forward.
+func TestAutomaticDeliveryOlderEquivalentMerge(t *testing.T) {
+	s, f, pr, _ := setup(t, false)
+	j, _ := ready(t, s)
+	git := func(args ...string) string { return gitTest(t, pr.Path, args...) }
+	tree := git("rev-parse", seed.head+"^{tree}")
+	merge := func(msg string) string { return git("commit-tree", tree, "-p", seed.head, "-p", j.Base, "-m", msg) }
+	older, remote := merge("local"), merge("remote")
+	blob := git("hash-object", "-w", "--stdin")
+	git("update-index", "--add", "--cacheinfo", "100644,"+blob+",later.txt")
+	newerTree := git("write-tree")
+	local := git("commit-tree", newerTree, "-p", older, "-m", "later work")
+	ref := "refs/heads/" + j.Branch
+	git("update-ref", ref, local)
+	tip := p.PR{ID: "pr", Branch: j.Branch, Head: remote}
+	got, err := alignMerge(t.Context(), pr, f, j.Branch, local, tip)
+	if err != nil || git("show", "-s", "--format=%T %P", got) != newerTree+" "+local+" "+remote || git("rev-parse", ref) != got {
+		t.Fatalf("lost later work or remote ancestry: %s %v", got, err)
+	}
+	again, err := alignMerge(t.Context(), pr, f, j.Branch, got, tip)
+	if err != nil || again != got {
+		t.Fatalf("already integrated: %s %v", again, err)
+	}
+}

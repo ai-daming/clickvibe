@@ -945,12 +945,14 @@ func (t *team) cleanup(ctx context.Context) {
 		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			continue
 		}
+		forgetClone(wt)
 		_ = os.RemoveAll(wt)
 	}
 }
 
 // A worker tip includes all its commits, including any conflict resolution.
 func captureCommits(ctx context.Context, repo, wt, base, id string) ([]string, error) {
+	defer rememberClone(repo, wt)()
 	if !fullGitSHA(base) {
 		return nil, fmt.Errorf("phase base: invalid full commit SHA")
 	}
@@ -1017,6 +1019,8 @@ func integrate(ctx context.Context, repo, dir, base string, commits []string) (s
 			return "", fmt.Errorf("phase integrate: merge %s: %w %s", short(c), err, redactSecrets(oneLine(out)))
 		}
 	}
+	// Linked scratch worktrees keep HEAD under the source Git directory.
+	defer rememberIntegration(repo, wt)()
 	out, err := privateGit(ctx, wt, "", "rev-parse", "HEAD")
 	if err != nil {
 		return "", fmt.Errorf("phase integrate-head: %v", err)

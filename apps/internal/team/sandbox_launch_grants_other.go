@@ -12,3 +12,9 @@ func sandboxLaunchReadGrants(argv []string, dir string, env []string, identity b
 func sandboxArgvReadGrants(argv []string, dir string, writable, readable []string, readOnlyDir bool) ([]string, error) {
 	return sandboxArgvReadOnly(argv, dir, writable, readOnlyDir)
 }
+
+func rememberClone(repo, wt string) func() { return func() {} }
+func forgetClone(wt string)                {}
+func privateGitEnv(wt string) []string     { return scrubEnv() }
+
+func rememberIntegration(repo, wt string) func() { return func() {} }
