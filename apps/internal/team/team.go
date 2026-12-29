@@ -891,6 +891,9 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 				if t.idleWaits >= maxIdleWaits {
 					return protocol.Result{}, t.failf(ctx, "lead", "lead returned plain text or called cv_wait %d consecutive times with no active workers and no new input; aborting idle loop", t.idleWaits)
 				}
+				if t.idleWaits == maxIdleWaits-1 {
+					t.rebuildIdleLeadSession(ctx, lead)
+				}
 				t.note("lead", "No workers are currently running. Plain status summaries and cv_wait cannot advance this run. Use the team tools for remaining work or report the outcome. Ask only if a new human decision can unblock progress.")
 				continue
 			}
