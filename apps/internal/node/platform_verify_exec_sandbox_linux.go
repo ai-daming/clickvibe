@@ -25,6 +25,13 @@ var verifySandboxArgv = func(argv []string, work string, writable, toolPath, rea
 	if len(argv) == 0 || argv[0] == "" {
 		return nil, fmt.Errorf("verify sandbox: empty argv")
 	}
+	// One shared enforcement decision with the Team preflight and the Intake
+	// entry: fsbox.Available refuses the launch when bubblewrap accepts the
+	// argv but the kernel leaves the read-only mounts inert (Issue #1017);
+	// an ineffective boundary never starts the acceptance command.
+	if err := fsbox.Available(); err != nil {
+		return nil, fmt.Errorf("verify sandbox filesystem isolation unavailable: %w; the command must not run unprotected", err)
+	}
 	// The command's selected managed tools (#1021) carry their validated
 	// release directories as explicit read grants; on Linux they enter the
 	// boundary as independently authorized roots — validated and mounted

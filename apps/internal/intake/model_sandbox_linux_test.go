@@ -10,13 +10,34 @@ package intake
 // launch instead of starting unprotected.
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ai-daming/clickvibe/apps/internal/fsbox"
 )
 
+// requireModelSandboxHost skips only when the host cannot run the isolation
+// primitive at all; a host where bubblewrap launches but the kernel ignores
+// the mount flags (fsbox.ErrNotEnforced, seen on a restricted CI runner,
+// Issue #1017) fails, not skips: the entry refuses launches there, so that
+// fact must surface as a failure, never as a quiet green.
+func requireModelSandboxHost(t *testing.T) {
+	t.Helper()
+	err := fsbox.Available()
+	if err == nil {
+		return
+	}
+	if errors.Is(err, fsbox.ErrNotEnforced) {
+		t.Fatalf("host accepts the sandbox but does not enforce read-only mounts; live isolation fails, not skips: %v", err)
+	}
+	t.Skipf("fsbox unavailable on this host, live isolation unverified: %v", err)
+}
+
 func TestModelSandboxArgvComposesExplicitGrants(t *testing.T) {
+	requireModelSandboxHost(t)
 	root := t.TempDir()
 	dir := filepath.Join(root, "work")
 	call := filepath.Join(root, "spool", "call-1")
@@ -91,6 +112,7 @@ func TestModelSandboxArgvComposesExplicitGrants(t *testing.T) {
 }
 
 func TestModelSandboxRefusesUnusableGrants(t *testing.T) {
+	requireModelSandboxHost(t)
 	// A writable path that does not exist must fail the launch closed.
 	sb := modelSandbox{dir: t.TempDir(), workDir: t.TempDir(), callDir: "/absent/spool", exe: "/bin/true"}
 	if _, err := sb.argv([]string{"/bin/true"}, nil); err == nil {

@@ -99,6 +99,15 @@ func (s modelSandbox) argv(launchArgs []string, env []string) ([]string, error) 
 	// The shared resolver keeps the trusted alias spelling usable when it
 	// stays resolvable inside the sandbox; otherwise the launch uses the
 	// granted real target.
+	// The launch shares the one enforcement decision of the Team preflight:
+	// fsbox.Available proves on this host that bubblewrap launches the
+	// payload and the kernel actually enforces the read-only boundary. A
+	// runtime that accepts the argv but leaves the mounts inert must refuse
+	// the launch here, not start with a silently absent boundary (Issue
+	// #1017).
+	if err := fsbox.Available(); err != nil {
+		return nil, fmt.Errorf("intake filesystem isolation unavailable: %w; the launch must not proceed unprotected", err)
+	}
 	boxed := append([]string{tool.Executable}, launchArgs[1:]...)
 	return fsbox.Argv(boxed, spec)
 }

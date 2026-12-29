@@ -76,21 +76,23 @@ func Available() error {
 		}
 		return probeFailure(err, stderr.String())
 	}
-	return enforcementProbe(probe)
+	// The launch and enforcement checks share one probe launch: the probe
+	// payload itself proves the sandbox launches (a failed launch is a probe
+	// failure, never a silent pass) and that every read-only location refuses
+	// writes. One bubblewrap run keeps the probe bounded and cheap.
+	return enforcementProbe(probe, work)
 }
 
-// enforcementProbe verifies that the kernel actually enforces the read-only
-// boundary the argv builds: a write through a read-only bind, a write into
-// the synthetic root (the mountpoint ancestors of every bind destination)
-// and a write into the internal /usr/local mask must all be refused.
-// A runtime that accepts the sandbox argv but leaves the mount flags inert
-// (observed live on a restricted CI runner, Issue #1017) would otherwise
-// launch with a silently absent boundary — exactly the silent degradation
-// the failure contract forbids. A marker in the probe output is the only
-// failure signal: every denied write stays silent and the probe exits 0.
-// The canary sits outside the writable work dir so the read-only bind is
-// not shadowed by the writable parent bind (bind order is argv order).
-func enforcementProbe(probe string) error {
+// enforcementProbe runs one sandboxed shell that (1) announces begin and end
+// markers, (2) attempts a write into each read-only location the probe spec
+// grants — the ro-bound canary file, the internal /usr/local mask and the
+// synthetic read-only /tmp, all existing inside the sandbox — and (3) exits
+// 0. Every successful write would print a violation marker; denied writes
+// stay silent, and the end marker proves the payload ran to completion, so
+// a marker-free output is a positive proof of denial, not a failed or
+// truncated command. The canary path travels as positional argv data
+// (referenced as "$1"), never interpolated into the shell source.
+func enforcementProbe(probe, work string) error {
 	canary := filepath.Join(probe, "ro", "canary")
 	if err := os.MkdirAll(filepath.Dir(canary), 0o700); err != nil {
 		return fmt.Errorf("fsbox unavailable: probe canary: %w", err)
@@ -99,48 +101,66 @@ func enforcementProbe(probe string) error {
 		return fmt.Errorf("fsbox unavailable: probe canary: %w", err)
 	}
 	script := "" +
-		"if echo x >> '" + canary + "' 2>/dev/null; then echo fsbox-probe: ro-bind write permitted; fi; " +
-		"if touch /fsbox-probe-root 2>/dev/null; then echo fsbox-probe: synthetic root write permitted; fi; " +
-		"if touch /usr/local/fsbox-probe 2>/dev/null; then echo fsbox-probe: mask write permitted; fi\nexit 0"
-	argv, err := Argv([]string{"/bin/sh", "-c", script}, Spec{
-		Dir:           filepath.Join(probe, "work"),
+		"echo fsbox-probe-begin; " +
+		"if echo x >> \"$1\" 2>/dev/null; then echo fsbox-probe: ro-bind write permitted; fi; " +
+		"if touch /usr/local/fsbox-probe 2>/dev/null; then echo fsbox-probe: mask write permitted; fi; " +
+		"if touch /tmp/fsbox-probe 2>/dev/null; then echo fsbox-probe: tmp write permitted; fi; " +
+		"echo fsbox-probe-end"
+	argv, err := Argv([]string{"/bin/sh", "-c", script, "fsbox-probe", canary}, Spec{
+		Dir:           work,
 		ReadOnly:      []string{canary},
 		SystemRuntime: true,
 	})
 	if err != nil {
 		return fmt.Errorf("fsbox unavailable: %v; the launch must not proceed unprotected", err)
 	}
-	var out bytes.Buffer
+	var out, stderr bytes.Buffer
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Stdout = &out
-	cmd.Stderr = &out
+	cmd.Stderr = &stderr
 	cmd.Env = []string{"PATH=/usr/bin:/bin"}
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return errors.New("fsbox unavailable: bubblewrap enforcement probe did not finish within 10s; check for hung namespace setup (user namespace or mount hooks), then re-run the launch. Do not start the command without isolation.")
-		}
-		return probeFailure(err, out.String())
+	runErr := cmd.Run()
+	if ctx.Err() != nil {
+		return errors.New("fsbox unavailable: bubblewrap enforcement probe did not finish within 10s; check for hung namespace setup (user namespace or mount hooks), then re-run the launch. Do not start the command without isolation.")
 	}
-	if strings.Contains(out.String(), "fsbox-probe:") {
-		detail := strings.Join(strings.Fields(strings.TrimSpace(out.String())), " ")
+	if runErr != nil {
+		// A failed launch or payload must fail the probe: it is never evidence
+		// that writes were denied (the silent-success contract forbids reading
+		// an absent marker from a command that never completed).
+		return probeFailure(runErr, stderr.String())
+	}
+	// Markers travel on stdout only, so bwrap diagnostics on stderr can never
+	// masquerade as probe records.
+	outStr := out.String()
+	if strings.Contains(outStr, "fsbox-probe:") {
+		detail := strings.Join(strings.Fields(strings.TrimSpace(outStr)), " ")
 		if len(detail) > 400 {
 			detail = detail[:400]
 		}
 		return fmt.Errorf("fsbox unavailable: %w is inert on this runtime: %s; the isolation boundary would be silently absent. Check the bubblewrap setuid state, AppArmor restrictions on unprivileged user namespaces and mounts (sysctl kernel.apparmor_restrict_unprivileged_userns), and the runner/kernel mount support, then re-run the launch. Do not start the command without isolation.", ErrNotEnforced, detail)
 	}
+	if !strings.Contains(outStr, "fsbox-probe-begin") || !strings.Contains(outStr, "fsbox-probe-end") {
+		return fmt.Errorf("fsbox unavailable: enforcement probe payload did not reach completion (missing begin/end marker): %s; the isolation state is unverified and the launch must not proceed. Check the runner/kernel mount support, then re-run the launch. Do not start the command without isolation.", boundedDetail(outStr))
+	}
 	return nil
+}
+
+// boundedDetail flattens and bounds one diagnostic line.
+func boundedDetail(s string) string {
+	detail := strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
+	if len(detail) > 400 {
+		detail = detail[:400]
+	}
+	return detail
 }
 
 // probeFailure turns a failed probe into an actionable, bounded, single-line
 // diagnostic matching the production host's failure wording, consumable by
 // every caller's log pipeline.
 func probeFailure(err error, stderr string) error {
-	detail := strings.Join(strings.Fields(strings.TrimSpace(stderr)), " ")
-	if len(detail) > 400 {
-		detail = detail[:400]
-	}
+	detail := boundedDetail(stderr)
 	var exitErr *exec.ExitError
 	hints := "check /proc/sys/user/max_user_namespaces and kernel.unprivileged_userns_clone, any AppArmor restriction on unprivileged user namespaces, and that /usr/bin/bwrap is the setuid-less bubblewrap binary; then re-run the launch. Do not start the command without isolation."
 	if errors.As(err, &exitErr) {

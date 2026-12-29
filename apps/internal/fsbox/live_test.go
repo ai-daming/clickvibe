@@ -310,6 +310,67 @@ func TestAvailableDetectsInertEnforcement(t *testing.T) {
 	}
 }
 
+// TestAvailableDetectsTruncatedProbe covers the no-silent-success contract:
+// a probe payload that exits 0 without reaching its end marker (a failed or
+// truncated command) must fail Available, never be read as evidence of
+// denied writes.
+func TestAvailableDetectsTruncatedProbe(t *testing.T) {
+	fake := filepath.Join(t.TempDir(), "bwrap-trunc")
+	script := "#!/bin/sh\n" +
+		"while [ \"$#\" -gt 0 ] && [ \"$1\" != \"--\" ]; do shift; done\n" +
+		"shift\nexec \"$@\"\n"
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The payload exits 0 after printing only the begin marker: no end
+	// marker, no violation — exactly the truncated-record shape.
+	shell := filepath.Join(t.TempDir(), "sh-trunc")
+	if err := os.WriteFile(shell, []byte("#!/bin/sh\necho fsbox-probe-begin\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run := "#!/bin/sh\nexec " + shell + " \"$@\"\n"
+	if err := os.WriteFile(fake, []byte(run), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := toolPath
+	toolPath = fake
+	defer func() { toolPath = old }()
+	err := Available()
+	if err == nil {
+		t.Fatal("a probe payload that never reached completion must fail Available")
+	}
+	if errors.Is(err, ErrNotEnforced) {
+		t.Fatalf("truncation is not an enforcement verdict: %v", err)
+	}
+	for _, want := range []string{"did not reach completion", "unverified", "Do not start the command without isolation"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("truncated-probe diagnostic missing %q: %v", want, err)
+		}
+	}
+}
+
+// TestAvailableFailsWhenProbeLaunchFails: a payload that exits non-zero is
+// a launch failure with the actionable probe diagnostic — never a pass.
+func TestAvailableFailsWhenProbeLaunchFails(t *testing.T) {
+	fake := filepath.Join(t.TempDir(), "bwrap-fail")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\necho bwrap: namespace setup failed >&2\nexit 126\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := toolPath
+	toolPath = fake
+	defer func() { toolPath = old }()
+	err := Available()
+	if err == nil {
+		t.Fatal("a failed probe launch must fail Available")
+	}
+	msg := err.Error()
+	for _, want := range []string{"exited with", "namespace setup failed", "Do not start the command without isolation"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("failed-launch diagnostic missing %q: %v", want, msg)
+		}
+	}
+}
+
 // TestLiveMountedAliasesDoNotEnter builds real kernel mounts in a private
 // user+mount namespace (unshare -m -r, ordinary user) — a recursive bind
 // alias and an unauthorized tree mounted inside the writable worktree —
