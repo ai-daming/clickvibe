@@ -1161,6 +1161,10 @@ type Action struct {
 	// question that offered the options: Text carries the chosen option
 	// verbatim. Empty keeps the ordinary free-form reply semantics.
 	QuestionID string `json:"question_id,omitempty"`
+	// VerifyRequestID is the env_reverify binding to the exact
+	// platform-verify record the offer showed (issue #1027, verify scope
+	// only). Every other action ignores it.
+	VerifyRequestID string `json:"verify_request_id,omitempty"`
 	// Optional channel-supplied provenance for the persistent audit record.
 	// Only an authenticated entry sets these; empty means unknown and is
 	// never inferred from the action body.

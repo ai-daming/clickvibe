@@ -26,33 +26,12 @@ package server
 //     POST /api/actions; Feishu channel rendering reads the same Item field
 //     in apps/internal/connector (own file) without a new route.
 
-import (
-	"context"
-	"errors"
+import ()
 
-	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
-)
-
-// errEnvReverifyUnavailable is what the unimplemented seam returns. A
-// downstream implementation replaces it; until then no route exposes it.
-var errEnvReverifyUnavailable = errors.New("env reverify: not implemented")
-
-// envBlockForItem is the projection hook the status list calls for every
-// visible issue. It returns nil — the exact pre-#1027 rendering — until a
-// downstream implementation fills the ordinary/queue or platform-verify
-// projection. The signature carries everything those projections need so
-// the call site below never changes again: the issue's current decision and
-// lease, the already-built item, and the project key.
-func (s *Server) envBlockForItem(project string, i p.Issue, it *p.Item, d *decision, l *lease) *p.EnvBlock {
-	return nil // downstream A: ordinary/unclaimed/queue; downstream B: verify
-}
-
-// envReverify is the settlement hook behind ActionEnvReverify. Downstreams
-// A and B implement the stage-specific judgement inside the existing desk
-// action pipeline: the connector validates the action and its
-// ExpectedStatus/ExpectedWaitID binding exactly like approve, then calls
-// here under the same authorization the original page already has. Until
-// implemented it always fails without touching any state.
-func (s *Server) envReverify(ctx context.Context, req p.EnvReverifyRequest) (p.EnvReverifyResult, error) {
-	return p.EnvReverifyResult{}, errEnvReverifyUnavailable
-}
+// The two seams are implemented in envblock_claim.go / envblock_reverify.go
+// (workstream A) and extended by envblock_verify.go (workstream B):
+//
+//	envBlockForItem(ctx, project, i, it, d, l) *p.EnvBlock
+//	envReverify(ctx, req p.EnvReverifyRequest) (p.EnvReverifyResult, error)
+//
+// The signatures never change again; downstream work fills the bodies.

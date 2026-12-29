@@ -900,7 +900,7 @@ func (s *Server) itemStatusRows(ctx context.Context, name string) ([]p.Item, []i
 			// #1027 binding point: the additive environment-block projection.
 			// A nil result keeps the item exactly as before; the projections
 			// live in envblock_claim.go / envblock_verify.go (downstream).
-			it.EnvBlock = s.envBlockForItem(n, i, &it, &d, &l)
+			it.EnvBlock = s.envBlockForItem(ctx, n, i, &it, &d, &l)
 			items = append(items, it)
 			rows = append(rows, itemRuntimeRow{project: n, issue: i.ID, d: d, l: l})
 		}
@@ -1617,6 +1617,11 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		return s.recover(ctx, pr, i, &d)
 	}
 	switch a.Action {
+	case p.ActionEnvReverify:
+		// The settled state rides the result-returning entry; the ordinary
+		// switch only needs the error.
+		_, err := s.envReverifyAction(ctx, a)
+		return err
 	case "adopt_body", "reject_body":
 		if d.Proposal == nil {
 			return s.refuseBodyConflict(a, "没有待确认的正文修改提案", "当前没有待确认提案")

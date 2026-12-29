@@ -1,0 +1,252 @@
+package server
+
+// Issue #1027, workstream A: the in-place environment re-verification for
+// the ordinary claim, the unclaimed issue and the merge-queue wait. The
+// settlement reuses the existing desk action pipeline end to end — the
+// same authentication, the ExpectedStatus/ExpectedWaitID binding, the
+// request-ID idempotency and the audit record — and never dispatches by
+// itself: the native recovery path (the claim scan, the queue turn) stays
+// the only dispatcher. A re-verify re-judges the recorded facts against
+// the current scope, clears a stale reason so the recovered issue loses
+// it, and returns "unchanged" without any re-dispatch or re-download when
+// the observed conditions did not move. A live lease, a moved candidate,
+// a new queue generation or any newer round refuses the action: the
+// re-verify never disturbs a lease it did not project.
+
+import (
+	"context"
+	"errors"
+
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+)
+
+// ActEnvReverify is the desk-side entry the connector's result-returning
+// action path calls (issue #1027): the same guards and settlement as the
+// ordinary Act switch, but with the settled result the page renders.
+func (s *Server) ActEnvReverify(ctx context.Context, a p.Action) (p.EnvReverifyResult, error) {
+	return s.envReverifyAction(ctx, a)
+}
+
+// envReverifyAction is the Server entry the action surface calls. It runs
+// the guards the ordinary actions run, then settles the re-verify under
+// the issue's keyed lock and returns the settled result.
+func (s *Server) envReverifyAction(ctx context.Context, a p.Action) (p.EnvReverifyResult, error) {
+	pr, ok := s.projects[a.Project]
+	if !ok {
+		return p.EnvReverifyResult{}, errors.New("unknown project")
+	}
+	unlock, e := s.lockIssue(ctx, a.Project, a.Issue)
+	if e != nil {
+		return p.EnvReverifyResult{}, e
+	}
+	defer unlock()
+	i, e := s.hosts[pr.Name].Get(ctx, a.Issue)
+	if e != nil {
+		return p.EnvReverifyResult{}, e
+	}
+	if i.Closed {
+		return p.EnvReverifyResult{}, s.refuse(a, "issue already closed")
+	}
+	d, e := readDecision(ctx, pr, i.ID)
+	if e != nil {
+		return p.EnvReverifyResult{}, e
+	}
+	defer s.progressOnSave(pr.Name, i, &d, d.revision)
+	// The exact binding the page saw (#876): a replaced wait identity or a
+	// changed status refuses before any judgement or write.
+	if a.ExpectedWaitID != nil {
+		if e := s.checkWaitIdentity(a, pr, i.ID, &d); e != nil {
+			return p.EnvReverifyResult{}, e
+		}
+	}
+	if a.ExpectedStatus != "" {
+		if status := s.item(pr.Name, i, d).Status; a.ExpectedStatus != status {
+			return p.EnvReverifyResult{}, s.refuseEffect(a, "工单状态已变化，请核对最新状态", "当前状态 "+status)
+		}
+	}
+	req := p.EnvReverifyRequest{
+		Project: a.Project, Issue: a.Issue,
+		ExpectedStatus: a.ExpectedStatus, RequestID: a.RequestID,
+		VerifyRequestID: a.VerifyRequestID,
+	}
+	if a.ExpectedWaitID != nil {
+		req.ExpectedWaitID = *a.ExpectedWaitID
+	}
+	res, err := s.envReverifyLocked(ctx, pr, i, &d, req)
+	if err != nil {
+		return p.EnvReverifyResult{}, err
+	}
+	effect := "复查结果 " + res.State
+	if res.Detail != "" {
+		effect = res.Detail
+	}
+	if e := s.auditAction(a, "accepted", "", effect); e != nil {
+		return p.EnvReverifyResult{}, e
+	}
+	return res, nil
+}
+
+// envReverify is the settlement seam behind ActionEnvReverify: it locks
+// the issue, reads the current facts and hands the scoped judgement to
+// the stage implementations.
+func (s *Server) envReverify(ctx context.Context, req p.EnvReverifyRequest) (p.EnvReverifyResult, error) {
+	pr, ok := s.projects[req.Project]
+	if !ok {
+		return p.EnvReverifyResult{}, errors.New("unknown project")
+	}
+	unlock, e := s.lockIssue(ctx, req.Project, req.Issue)
+	if e != nil {
+		return p.EnvReverifyResult{}, e
+	}
+	defer unlock()
+	i, e := s.hosts[pr.Name].Get(ctx, req.Issue)
+	if e != nil {
+		return p.EnvReverifyResult{}, e
+	}
+	if i.Closed {
+		return p.EnvReverifyResult{}, s.refuseEffect(
+			p.Action{Project: req.Project, Issue: req.Issue, Action: p.ActionEnvReverify},
+			"工单已关闭", "closed")
+	}
+	d, e := readDecision(ctx, pr, i.ID)
+	if e != nil {
+		return p.EnvReverifyResult{}, e
+	}
+	defer s.progressOnSave(pr.Name, i, &d, d.revision)
+	return s.envReverifyLocked(ctx, pr, i, &d, req)
+}
+
+// envReverifyLocked settles one re-verify with the issue lock held. The
+// verify stage (workstream B) is consulted first; the claim/queue stages
+// below then judge their own records.
+func (s *Server) envReverifyLocked(ctx context.Context, pr p.Project, i p.Issue, d *decision, req p.EnvReverifyRequest) (p.EnvReverifyResult, error) {
+	if res, handled, err := s.envReverifyVerify(ctx, req); handled || err != nil {
+		return res, err
+	}
+	// A live lease is a newer round: whatever the page showed, the work
+	// moved on and a re-verify must not touch it.
+	if key, _, _ := s.ownership(pr.Name, i.ID); key != "" {
+		return p.EnvReverifyResult{}, s.refuseEffect(
+			s.envReverifyActionRef(req), "工单已在新租约下执行，不能就地复查", "live lease")
+	}
+	if d.Wait != nil && d.Wait.Kind == "env" {
+		return s.envReverifyClaimLocked(ctx, pr, i, d)
+	}
+	if d.Hold == "queue" && d.Lane != nil {
+		return s.envReverifyQueueLocked(ctx, pr, i, d, req)
+	}
+	// The unclaimed refusal note: clearing it only resets the display —
+	// the next claim request re-derives the judgement itself.
+	note := s.waitNote(pr.Name, i.ID)
+	if envConditionNote(note.text) {
+		s.clearWait(pr.Name, i.ID)
+		return p.EnvReverifyResult{
+			Accepted: true, State: p.EnvReverifyDispatched,
+			Detail: "已清除过期的环境原因；下一次领取请求将用当前机器与环境重新判断，不重放任何项目脚本。",
+		}, nil
+	}
+	return p.EnvReverifyResult{}, s.refuseEffect(
+		s.envReverifyActionRef(req), "当前没有可复查的环境阻塞，请刷新后重试", "no env block")
+}
+
+// envReverifyActionRef rebuilds the minimal action identity the refusal
+// audit helpers need when the settlement is entered without a wire action.
+func (s *Server) envReverifyActionRef(req p.EnvReverifyRequest) p.Action {
+	return p.Action{Project: req.Project, Issue: req.Issue, Action: p.ActionEnvReverify, RequestID: req.RequestID}
+}
+
+// envReverifyClaimLocked re-judges the settled ordinary-claim gap (#1024).
+// A human breakpoint — the unconfirmed handoff or the budget-exhausted
+// pause — is invariant: only the existing resume entry reopens it. A
+// record whose scope moved on is stale and cleared; a record still bound
+// to the live round is reported unchanged with nothing re-dispatched.
+func (s *Server) envReverifyClaimLocked(ctx context.Context, pr p.Project, i p.Issue, d *decision) (p.EnvReverifyResult, error) {
+	if d.Hold == "paused" || (d.EnvGap != nil && d.EnvGap.Unconfirmed) {
+		return p.EnvReverifyResult{
+			Accepted: true, State: p.EnvReverifyInvariant,
+			Detail: "该阻塞需通过恢复入口人工处理，就地复查不会自动清除或重新派发。",
+		}, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, claimEnvBudget)
+	defer cancel()
+	base, err := s.projectBase(ctx, pr)
+	if err != nil {
+		// A failed baseline read cannot prove anything in either direction:
+		// report it honestly instead of granting a clearance.
+		return p.EnvReverifyResult{}, err
+	}
+	if !s.taskEnvGapFresh(ctx, pr, i.ID, d, base) {
+		// The record no longer binds the live round (moved base, moved
+		// candidate, changed check): the old reason is cleared and the
+		// ordinary flow re-judges on the next claim request. Nothing was
+		// dispatched here.
+		d.EnvGap = nil
+		d.Wait = nil
+		d.Detail = "环境缺项记录的范围已变化，旧原因已清除；下一次领取请求将按当前环境重新判断。"
+		if err := d.save(ctx, pr, i.ID); err != nil {
+			return p.EnvReverifyResult{}, err
+		}
+		return p.EnvReverifyResult{
+			Accepted: true, State: p.EnvReverifyDispatched, Detail: d.Detail,
+		}, nil
+	}
+	return p.EnvReverifyResult{
+		Accepted: true, State: p.EnvReverifyUnchanged,
+		Detail: "机器相关环境与缺项记录一致，未重新派发、未重新下载；领取轮询会携带最新环境观察，环境变化时自动重判。",
+	}, nil
+}
+
+// envReverifyQueueLocked re-judges the queue's environment facts (#1025).
+// Records whose scope moved on are pruned exactly like the settlement
+// prunes them; surviving records bind the current candidate, so the
+// result is unchanged — the next queue turn re-derives the gate with the
+// polling machine's own observation.
+func (s *Server) envReverifyQueueLocked(ctx context.Context, pr p.Project, i p.Issue, d *decision, req p.EnvReverifyRequest) (p.EnvReverifyResult, error) {
+	pruned := false
+	for id, g := range d.Lane.EnvGaps {
+		if g.Head != d.Lane.Head || g.CheckIndex >= len(pr.Checks) ||
+			p.EnvMissingArgvDigest(pr.Checks[g.CheckIndex]) != g.ArgvDigest {
+			delete(d.Lane.EnvGaps, id)
+			pruned = true
+		}
+	}
+	note := s.waitNote(pr.Name, i.ID)
+	staleNote := envConditionNote(note.text) && len(d.Lane.EnvGaps) == 0
+	if pruned || staleNote {
+		if staleNote {
+			s.clearWait(pr.Name, i.ID)
+		}
+		if pruned {
+			if err := d.save(ctx, pr, i.ID); err != nil {
+				return p.EnvReverifyResult{}, err
+			}
+		}
+		return p.EnvReverifyResult{
+			Accepted: true, State: p.EnvReverifyDispatched,
+			Detail: "队列缺项记录的范围已变化，旧原因已清除；下一次队列派发尝试将用当前环境重新判断。",
+		}, nil
+	}
+	if len(d.Lane.EnvGaps) != 0 || envConditionNote(note.text) {
+		return p.EnvReverifyResult{
+			Accepted: true, State: p.EnvReverifyUnchanged,
+			Detail: "队列缺项记录仍绑定当前候选范围，未重新派发；下一次队列重验会携带最新环境观察自动重判。",
+		}, nil
+	}
+	return p.EnvReverifyResult{}, s.refuseEffect(
+		s.envReverifyActionRef(req), "当前没有可复查的环境阻塞，请刷新后重试", "no env block")
+}
+
+// —— temporary stubs for workstream B (apps/internal/server/envblock_verify.go).
+// TEMPORARY STUBS, DELETED AT INTEGRATION: they exist only so this branch
+// compiles standalone before verifyenv's file lands. The signatures are
+// the agreed seam and never change.
+
+func (s *Server) verifyEnvBlock(ctx context.Context, project, issue string) *p.EnvBlock {
+	return nil // workstream B: verify-scope projection
+}
+
+func (s *Server) envReverifyVerify(ctx context.Context, req p.EnvReverifyRequest) (p.EnvReverifyResult, bool, error) {
+	return p.EnvReverifyResult{}, false, nil // workstream B: not this scope
+}
+
+// —— end temporary stubs
