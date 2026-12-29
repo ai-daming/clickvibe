@@ -8,8 +8,9 @@
 // The contract is caller-supplied at the three places that genuinely
 // differ per entry point:
 //
-//   - Requirements: the caller may name the version a worktree-derived
-//     checkenv requirement demands for a family (Requirement); absent a
+//   - Requirements: the caller derives one command entry's hard Go/Node
+//     version facts from the current copy's checkenv snapshot with
+//     Resolve and passes the result as Requirement; absent a
 //     requirement the built-in default release applies. The caller derives
 //     it from the current copy's checkenv snapshot for this exact command;
 //     nothing is persisted or reused across candidates. Version choice is
@@ -86,13 +87,15 @@ type CacheSource func() (path, root, issue string)
 // nearest existing ancestor through Normalize first).
 type WriteGuard func(additions []string, release string) error
 
-// Requirement reports the version a worktree-derived checkenv requirement
-// demands for one managed family. ok=false keeps the built-in default
-// release. The caller derives it from the current copy's checkenv
-// snapshot for this exact command; preparation never reinterprets or
-// relaxes it. The supply layer canonicalizes a Node leading "v" to its
-// release spelling.
-type Requirement func(tool toolenv.Tool) (version string, ok bool)
+// Requirement reports the constraint a worktree-derived checkenv
+// requirement demands for one managed family. actual is the probed host
+// actual version ("" when no usable host binary was probed), so a range
+// constraint can keep a satisfying host exactly as it is. ok=false (or a
+// nil Requirement) keeps the built-in default release. The caller derives
+// it per command via Resolve from the current copy's checkenv snapshot;
+// preparation never reinterprets or relaxes it. The supply layer
+// canonicalizes a Node leading "v" to its release spelling.
+type Requirement func(tool toolenv.Tool, actual string) (Constraint, bool)
 
 // Request is one command's execution preparation.
 type Request struct {
@@ -125,7 +128,7 @@ type Request struct {
 	// whenever Cache may resolve; a nil Guard with a resolving cache is a
 	// refusal.
 	Guard WriteGuard
-	// Requirement names the version a worktree-derived checkenv
+	// Requirement names the constraint a worktree-derived checkenv
 	// requirement demands for a family; ok=false (or a nil Requirement)
 	// keeps the built-in default release for that family.
 	Requirement Requirement
@@ -251,10 +254,24 @@ func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool) (Selecti
 	bin := familyBinary(tool)
 	command := firstArg(req.Argv)
 	exe := entryName(tool, commandName(command))
-	target := DefaultVersion(tool)
+	// Probe the host first: a worktree-derived range constraint decides
+	// host reuse against the actual probed version, not against the
+	// default release.
+	host, hostVersion := "", ""
+	if found, hostErr := exec.LookPath(bin); hostErr == nil {
+		// Pin the probe to an absolute path: a relative PATH entry resolves
+		// against the caller's own working directory, which the sandboxed
+		// launch does not share.
+		host = found
+		if abs, absErr := filepath.Abs(host); absErr == nil {
+			host = abs
+		}
+		hostVersion = ProbeVersion(ctx, host, bin, tool)
+	}
+	target, exact := DefaultVersion(tool), false
 	if req.Requirement != nil {
-		if v, ok := req.Requirement(tool); ok && v != "" {
-			target = v
+		if c, ok := req.Requirement(tool, hostVersion); ok && c.Version != "" {
+			target, exact = c.Version, c.Exact
 		}
 	}
 	target = canonicalVersion(tool, target)
@@ -265,15 +282,14 @@ func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool) (Selecti
 	if !spec.Valid() {
 		return fail(StageSpec, fmt.Errorf("%s: release version %q is not usable", tool, target))
 	}
-	if host, hostErr := exec.LookPath(bin); hostErr == nil {
-		// Pin the probe to an absolute path: a relative PATH entry resolves
-		// against the caller's own working directory, which the sandboxed
-		// launch does not share.
-		if abs, absErr := filepath.Abs(host); absErr == nil {
-			host = abs
-		}
-		hostVersion := ProbeVersion(ctx, host, bin, tool)
-		if DefaultCompatible(hostVersion, target) {
+	if host != "" {
+		// An exact constraint keeps the host only when its probed actual is
+		// the requested release itself; otherwise the shared compatibility
+		// rule applies (same major, not lower than the target).
+		hostCompatible := (exact && hostVersion != "" &&
+			normalizeVersion(tool, hostVersion) == target) ||
+			(!exact && DefaultCompatible(hostVersion, target))
+		if hostCompatible {
 			// The host binary matching the requested command is the entry,
 			// not the probed family binary: gofmt must not become go.
 			hostEntry := host
