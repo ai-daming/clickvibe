@@ -61,6 +61,11 @@ func TestSpecValidRejectsUnsafeVersions(t *testing.T) {
 	if (Spec{Tool: "npm", Version: "10.0.0"}).Valid() {
 		t.Error("npm is not a managed tool family; it ships with Node.js")
 	}
+	for _, tool := range []Tool{Git, GH} {
+		if !(Spec{Tool: tool, Version: "1.2.3"}).Valid() {
+			t.Errorf("managed client tool %q must be valid", tool)
+		}
+	}
 }
 
 func TestDirLayout(t *testing.T) {
