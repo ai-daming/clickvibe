@@ -434,20 +434,23 @@ func resolveFamily(ctx context.Context, req Request, tool toolenv.Tool, priorAdd
 	if req.Cache != nil {
 		cachePath, root, issue = req.Cache()
 	}
-	cacheGap := func(err error) (Selection, func() error, error) {
+	cacheGap := func(err error, unconfigured bool) (Selection, func() error, error) {
 		if hostNPMMismatch != "" {
 			err = fmt.Errorf("%w; %s", err, hostNPMMismatch)
+			// A host family binary that exists but failed its own npm
+			// verification is not a deterministic "tool absent" fact.
+			unconfigured = false
 		}
-		return fail(StageCache, err)
+		return Selection{}, nil, &MissingError{Tool: tool, Version: target, Stage: StageCache, Command: command, Err: err, cacheUnconfigured: unconfigured}
 	}
 	if cachePath == "" {
-		return cacheGap(fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, bin))
+		return cacheGap(fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, bin), true)
 	}
 	if root == "" {
 		if issue != "" {
-			return cacheGap(fmt.Errorf("%s: managed tool cache unavailable: %s", tool, issue))
+			return cacheGap(fmt.Errorf("%s: managed tool cache unavailable: %s", tool, issue), false)
 		}
-		return cacheGap(fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, bin))
+		return cacheGap(fmt.Errorf("%s: no managed tool cache configured; install a compatible host %s or configure the Runner's go_build_cache", tool, bin), true)
 	}
 	layout := gocache.ToolsLayout(cachePath)
 	if layout.Path != root {
