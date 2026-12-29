@@ -536,16 +536,18 @@ func TestStopQueuedMemberTakesEffectImmediately(t *testing.T) {
 	j.Base = headSHA(t, repo)
 	j.Branch = "clickvibe/queued-stop"
 	mark := filepath.Join(bin, "queued-marks")
-	wtDir := filepath.Join(dir, "wt")
 	// w1 holds the only slot and drives the Lead through its rounds: round 1
-	// asks the Lead to staff another member, round 2 waits for w2's
-	// registration worktree, reports the roster and asks for the stop, and
+	// asks the Lead to staff another member, round 2 waits for the roster to
+	// show w2 as queued and asks for the stop, and
 	// round 3 hands off once the Lead's final assignment round begins.
 	w1 := stagedScript(t, bin, filepath.Join(mark, "w1"), `1) echo one > w1.txt
    call cv_talk '{"to":"lead","message":"w1 phase one done; staff the next member"}' ;;
-2) i=0; until ls -d '`+wtDir+`'/w2-* >/dev/null 2>&1 || [ $i -gt 1200 ]; do sleep 0.05; i=$((i+1)); done
-   [ -n "$(ls -d '`+wtDir+`'/w2-* 2>/dev/null)" ] || exit 24
-   call cv_team '{}'
+2) i=0; while :; do
+       call cv_team '{}'
+       case "$resp" in *'w2 (worker, queued, specialist s2)'*) break ;; esac
+       i=$((i+1)); [ "$i" -lt 100 ] || exit 24
+       sleep 0.1
+   done
    call cv_talk '{"to":"lead","message":"w2 registered and queued; stop it now"}' ;;
 3) i=0; until [ -f "$d/go" ] || [ $i -gt 1200 ]; do sleep 0.05; i=$((i+1)); done
    [ -f "$d/go" ] || exit 25
@@ -605,8 +607,17 @@ func TestStopQueuedMemberTakesEffectImmediately(t *testing.T) {
 	}
 	// While w1 held the only slot, the roster told the working and the queued
 	// member apart; after the stop the member query shows stopped.
-	roster := teamResult(t, sink, "w1", 1)
-	for _, want := range []string{"workers active: 2, capacity: 1", "w1 (worker, working, specialist s1)", "w2 (worker, queued, specialist s2)"} {
+	var roster string
+	for _, e := range sink.events {
+		if e.Agent == "w1" && e.Kind == "tool_result" && e.To == "cv_team" {
+			roster = e.Text
+		}
+	}
+	for _, want := range []string{
+		"workers active: 2, capacity: 1",
+		"w1 (worker, working, specialist s1) — activity: cv_team, round elapsed:",
+		"w2 (worker, queued, specialist s2)\n",
+	} {
 		if !strings.Contains(roster, want) {
 			t.Fatalf("roster misses %q:\n%s", want, roster)
 		}

@@ -2979,6 +2979,10 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 		if session.native != nil {
 			session.nativeFacts = t.memberSessionFacts(cctx, m, session.native)
 			in = session.memberSessionInput(in, inbox, cleanInput)
+		} else if m.role == "worker" {
+			if lines := t.integratedRevisions(base); len(lines) > 0 {
+				in += "\n# Integrated work\n\n- " + sanitizeUTF8(strings.Join(lines, "\n- ")) + "\n"
+			}
 		}
 		// Log the actual prompt before starting the CLI, including failed launches.
 		if logErr := t.logModel(ctx, m.id, m.role, "model_in", in); logErr != nil {
