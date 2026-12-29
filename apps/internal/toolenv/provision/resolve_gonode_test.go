@@ -34,12 +34,12 @@ func goMetadataBody() string {
 
 func nodeMetadataBody() string {
 	return `[
-  {"version": "v26.13.0", "lts": false, "files": ["linux-x64.tar.gz", "darwin-arm64.tar.gz"]},
-  {"version": "v22.14.0", "lts": "Jod", "files": ["linux-x64.tar.gz"]},
+  {"version": "v26.13.0", "lts": false, "files": ["linux-x64", "osx-arm64-tar"]},
+  {"version": "v22.14.0", "lts": "Jod", "files": ["linux-x64"]},
   {"version": "v22.13.1", "lts": "Jod", "files": []},
-  {"version": "v22.12.0", "lts": "Jod", "files": ["darwin-arm64.tar.gz"]},
-  {"version": "v22.0.0-rc.1", "lts": false, "files": ["linux-x64.tar.gz"]},
-  {"version": "v24.4.0", "lts": false, "files": ["linux-x64.tar.gz"]}
+  {"version": "v22.12.0", "lts": "Jod", "files": ["osx-arm64-tar"]},
+  {"version": "v22.0.0-rc.1", "lts": false, "files": ["linux-x64"]},
+  {"version": "v24.4.0", "lts": false, "files": ["linux-x64"]}
 ]`
 }
 
@@ -195,6 +195,38 @@ func TestResolveNodeMetadataRequiresPublishedPlatformArtifact(t *testing.T) {
 	// still publishes it is v22.12.0.
 	if got != "22.12.0" {
 		t.Fatalf("Node line 22 on darwin/arm64 resolved to %q, want 22.12.0 (only release still publishing darwin-arm64)", got)
+	}
+}
+
+// nodejs.org's real dist index spells macOS as "osx" with a "-tar"
+// suffix and Linux as a bare "<os>-<arch>" label. A listing style that
+// instead spells the full archive name must still count as published.
+func TestResolveNodeIndexDarwinArm64LabelAndFullNameTolerance(t *testing.T) {
+	body := `[
+  {"version": "v22.24.0", "lts": "Jod", "files": ["linux-x64", "osx-x64-tar"]},
+  {"version": "v22.23.0", "lts": "Jod", "files": ["darwin-arm64.tar.gz"]}
+]`
+	tr := &stubTransport{mode: "ok", body: body}
+	stubClient(t, tr)
+	got, err := resolveNodeVersion(context.Background(), toolenv.Spec{Tool: toolenv.Node, Version: "22"}, "darwin", "arm64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "22.23.0" {
+		t.Fatalf("full archive name tolerance = %q, %v, want 22.23.0", got, err)
+	}
+	got, err = resolveNodeVersion(context.Background(), toolenv.Spec{Tool: toolenv.Node, Version: "22"}, "linux", "amd64")
+	if err != nil || got != "22.24.0" {
+		t.Fatalf("Node line 22 on linux/amd64 resolved to %q, %v, want 22.24.0", got, err)
+	}
+	body = `[
+  {"version": "v22.24.0", "lts": "Jod", "files": ["linux-x64", "osx-arm64-tar"]}
+]`
+	tr = &stubTransport{mode: "ok", body: body}
+	stubClient(t, tr)
+	got, err = resolveNodeVersion(context.Background(), toolenv.Spec{Tool: toolenv.Node, Version: "22"}, "darwin", "arm64")
+	if err != nil || got != "22.24.0" {
+		t.Fatalf("Node 22 on darwin/arm64 = %q, %v, want 22.24.0 via official osx-arm64-tar label", got, err)
 	}
 }
 

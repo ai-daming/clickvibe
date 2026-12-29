@@ -528,4 +528,16 @@ func TestOfficialLineResolutionNetwork(t *testing.T) {
 			write(fmt.Sprintf("tool=node request=%s resolved=%s platform=%s\n", line, got, runtime.GOOS+"/"+runtime.GOARCH))
 		}
 	})
+	t.Run("node-darwin-arm64", func(t *testing.T) {
+		// Metadata only: the official dist index must prove darwin/arm64
+		// support for line 22 via its real platform labels.
+		got, err := resolveNodeVersion(context.Background(), toolenv.Spec{Tool: toolenv.Node, Version: "22"}, "darwin", "arm64")
+		if err != nil {
+			t.Fatalf("resolve Node line 22 on darwin/arm64: %v", err)
+		}
+		if !toolenv.Satisfies("22", got) {
+			t.Fatalf("resolved token %q is not on line 22", got)
+		}
+		write(fmt.Sprintf("tool=node request=22 resolved=%s platform=darwin/arm64\n", got))
+	})
 }

@@ -97,17 +97,21 @@ func resolveNodeVersion(ctx context.Context, spec toolenv.Spec, goos, goarch str
 			continue
 		}
 		// The dist index lists the platform artifacts each release actually
-		// publishes (entries like "linux-x64.tar.gz"): a newer release may
-		// have dropped this platform while older releases on the same line
-		// still publish it. Only a release whose listing contains the
-		// platform archive is a candidate; the full archive name is accepted
-		// too so a renamed listing style cannot hide a published artifact.
+		// publishes using bare platform labels ("linux-x64") or macOS tar
+		// labels ("osx-arm64-tar"): a newer release may have dropped this
+		// platform while older releases on the same line still publish it.
+		// Only a release whose listing contains the platform is a candidate;
+		// the full archive name is accepted too so a renamed listing style
+		// cannot hide a published artifact.
 		published := false
 		platformFile := strings.TrimPrefix(artifact, "node-v"+token+"-")
+		wanted := nodeIndexFileEntries(platformFile)
 		for _, f := range rel.Files {
-			if f == platformFile || f == artifact {
-				published = true
-				break
+			for _, w := range wanted {
+				if f == w {
+					published = true
+					break
+				}
 			}
 		}
 		if !published {
@@ -160,6 +164,29 @@ func goArtifactName(version, goos, goarch string) string {
 		return ""
 	}
 	return fmt.Sprintf("go%s.%s-%s.tar.gz", version, goos, goarch)
+}
+
+// nodeIndexFileEntries returns the labels nodejs.org's dist index uses
+// for an archive's platform: a bare "<os>-<arch>" label on Linux and an
+// "osx-<arch>-tar" label on macOS (the index says "osx" and only marks
+// the archive kind), plus the full archive name so a listing style that
+// spells it out still counts.
+func nodeIndexFileEntries(platformFile string) []string {
+	base, ok := strings.CutSuffix(platformFile, ".tar.gz")
+	if !ok {
+		return []string{platformFile}
+	}
+	osName, arch, ok := strings.Cut(base, "-")
+	if !ok {
+		return []string{platformFile}
+	}
+	switch osName {
+	case "linux":
+		return []string{base, platformFile}
+	case "darwin":
+		return []string{"osx-" + arch + "-tar", platformFile}
+	}
+	return []string{platformFile}
 }
 
 // nodeArtifactName builds the archive file name nodejs.org publishes for
