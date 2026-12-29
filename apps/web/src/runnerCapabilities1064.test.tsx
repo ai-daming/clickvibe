@@ -90,7 +90,7 @@ describe('Runner capability display on the console route (#1064)', () => {
           intake: { state: 'ready' },
         },
       }),
-      runner('runner-old', { capabilities: null }),
+      runner('runner-old'),
       runner('runner-partial', {
         capabilities: { platform: { goos: 'linux', goarch: 'arm64' } },
       }),
