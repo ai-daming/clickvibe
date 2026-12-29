@@ -19,7 +19,8 @@ func TestRunnerCapabilitiesValidate(t *testing.T) {
 		Platform: mustParsePlatform(t, "linux/amd64"),
 		ModelLogins: []ModelLoginCapability{
 			{ID: "zhipu", State: CapabilityReady},
-			{ID: "anthropic", State: CapabilityUnavailable, Reason: CapabilityReasonProbeFailed},
+			{ID: "anthropic", State: CapabilityUnavailable}, // confirmed unavailable allows an empty reason
+			{ID: "openai", State: CapabilityUnknown, Reason: CapabilityReasonProbeFailed},
 		},
 		Intake: &IntakeCapability{State: CapabilityReady},
 	}
@@ -30,6 +31,7 @@ func TestRunnerCapabilitiesValidate(t *testing.T) {
 	cases := map[string]RunnerCapabilities{
 		"bad platform":         {Platform: &RunnerPlatform{GOOS: "Linux", GOARCH: "amd64"}},
 		"empty model login id": {ModelLogins: []ModelLoginCapability{{ID: "", State: CapabilityReady}}},
+		"untrusted model id":   {ModelLogins: []ModelLoginCapability{{ID: "glm", State: CapabilityReady}}},
 		"uppercase model id":   {ModelLogins: []ModelLoginCapability{{ID: "Zhipu", State: CapabilityReady}}},
 		"duplicate model id": {ModelLogins: []ModelLoginCapability{
 			{ID: "zhipu", State: CapabilityReady},
@@ -37,17 +39,34 @@ func TestRunnerCapabilitiesValidate(t *testing.T) {
 		}},
 		"bad state":         {Intake: &IntakeCapability{State: "maybe"}},
 		"ready with reason": {Intake: &IntakeCapability{State: CapabilityReady, Reason: CapabilityReasonProbeFailed}},
-		"unavailable without reason": {Intake: &IntakeCapability{
-			State: CapabilityUnavailable,
+		"unavailable with reason": {Intake: &IntakeCapability{
+			State:  CapabilityUnavailable,
+			Reason: CapabilityReasonProbeUnsupported,
 		}},
 		"unavailable free-text reason": {Intake: &IntakeCapability{
 			State:  CapabilityUnavailable,
 			Reason: "config at /home/user/.zhipu missing",
 		}},
+		"unknown without reason": {Intake: &IntakeCapability{
+			State: CapabilityUnknown,
+		}},
+		"unknown free-text reason": {Intake: &IntakeCapability{
+			State:  CapabilityUnknown,
+			Reason: "probe timed out after 2s on host db1",
+		}},
 	}
 	for name, c := range cases {
 		if err := c.Validate(); err == nil {
 			t.Errorf("%s: expected error, got nil", name)
+		}
+	}
+
+	// The two fixed reasons are the only diagnostics an unknown state may
+	// carry, and both are accepted.
+	for _, reason := range []string{CapabilityReasonProbeFailed, CapabilityReasonProbeUnsupported} {
+		c := RunnerCapabilities{Intake: &IntakeCapability{State: CapabilityUnknown, Reason: reason}}
+		if err := c.Validate(); err != nil {
+			t.Errorf("unknown with reason %q rejected: %v", reason, err)
 		}
 	}
 }
@@ -130,10 +149,13 @@ func TestCapabilityRequirementValidate(t *testing.T) {
 		}
 	}
 	bad := []CapabilityRequirement{
-		{Kind: "platform", ID: "linux/amd64"}, // not a capability kind
-		{Kind: CapabilityKindEntry, ID: ""},   // missing id
+		{Kind: "platform", ID: "linux/amd64"},          // not a capability kind
+		{Kind: CapabilityKindModelLogin, ID: ""},       // missing id
+		{Kind: CapabilityKindModelLogin, ID: "intake"}, // provider slot, entry value
+		{Kind: CapabilityKindEntry, ID: ""},            // missing id
 		{Kind: CapabilityKindEntry, ID: "Intake"},
 		{Kind: CapabilityKindEntry, ID: "a/b"},
+		{Kind: CapabilityKindEntry, ID: "zhipu"}, // entry slot, provider value
 	}
 	for _, r := range bad {
 		if err := r.Validate(); err == nil {
@@ -172,9 +194,9 @@ func TestCapabilityWireRoundTrip(t *testing.T) {
 		Platform: mustParsePlatform(t, "linux/arm64"),
 		ModelLogins: []ModelLoginCapability{
 			{ID: "zhipu", State: CapabilityReady},
-			{ID: "openai", State: CapabilityUnavailable, Reason: CapabilityReasonProbeUnsupported},
+			{ID: "openai", State: CapabilityUnknown, Reason: CapabilityReasonProbeUnsupported},
 		},
-		Intake: &IntakeCapability{State: CapabilityUnavailable, Reason: CapabilityReasonProbeFailed},
+		Intake: &IntakeCapability{State: CapabilityUnavailable},
 	}
 	if err := c.Validate(); err != nil {
 		t.Fatalf("validate: %v", err)
@@ -201,5 +223,68 @@ func TestCapabilityWireRoundTrip(t *testing.T) {
 		if !json.Valid([]byte(s)) {
 			t.Fatalf("invalid json: %s", s)
 		}
+	}
+}
+
+func TestEntryCapabilityValidate(t *testing.T) {
+	ok := RunnerCapabilities{Entries: []EntryCapability{{ID: "platform-verify", State: CapabilityUnknown, Reason: CapabilityReasonProbeFailed}}}
+	if err := ok.Validate(); err != nil {
+		t.Fatalf("valid entry rejected: %v", err)
+	}
+	bad := []RunnerCapabilities{
+		{Entries: []EntryCapability{{ID: "intake", State: CapabilityReady}}}, // intake has its dedicated field
+		{Entries: []EntryCapability{{ID: "cvexec", State: CapabilityReady}}}, // untrusted entry id
+		{Entries: []EntryCapability{{ID: "", State: CapabilityReady}}},       // missing id
+		{Entries: []EntryCapability{{ID: "platform-verify", State: CapabilityReady, Reason: CapabilityReasonProbeFailed}}},
+		{Entries: []EntryCapability{
+			{ID: "platform-verify", State: CapabilityReady},
+			{ID: "platform-verify", State: CapabilityUnavailable},
+		}}, // duplicate id
+	}
+	for i, c := range bad {
+		if err := c.Validate(); err == nil {
+			t.Errorf("case %d accepted", i)
+		}
+	}
+}
+
+func TestCapabilityStateSharedMatcher(t *testing.T) {
+	req := func(kind, id string) *CapabilityRequirement { return &CapabilityRequirement{Kind: kind, ID: id} }
+	entry := &RunnerCapabilities{
+		ModelLogins: []ModelLoginCapability{
+			{ID: "openai", State: CapabilityReady},
+			{ID: "anthropic", State: CapabilityUnavailable},
+			{ID: "zhipu", State: CapabilityUnknown, Reason: CapabilityReasonProbeFailed},
+		},
+		Intake:  &IntakeCapability{State: CapabilityUnknown, Reason: CapabilityReasonProbeUnsupported},
+		Entries: []EntryCapability{{ID: "platform-verify", State: CapabilityReady}},
+	}
+	cases := []struct {
+		cap  *RunnerCapabilities
+		req  *CapabilityRequirement
+		want string
+	}{
+		{entry, req(CapabilityKindModelLogin, "openai"), CapabilityReady},
+		{entry, req(CapabilityKindModelLogin, "anthropic"), CapabilityUnavailable},
+		{entry, req(CapabilityKindModelLogin, "zhipu"), CapabilityUnknown},
+		{entry, req(CapabilityKindModelLogin, "openai"), CapabilityReady}, // exact id match only
+		{entry, req(CapabilityKindEntry, "intake"), CapabilityUnknown},
+		{entry, req(CapabilityKindEntry, "platform-verify"), CapabilityReady},
+		{entry, req(CapabilityKindEntry, "nonexistent"), CapabilityUnknown},
+		{nil, req(CapabilityKindModelLogin, "openai"), CapabilityUnknown}, // old Runner
+		{entry, nil, CapabilityUnknown},                                   // no requirement
+		{entry, req(CapabilityKindModelLogin, "nope"), CapabilityUnknown}, // untrusted id
+		{entry, req("other", "openai"), CapabilityUnknown},                // invalid kind
+		{&RunnerCapabilities{}, req(CapabilityKindModelLogin, "openai"), CapabilityUnknown},
+		{&RunnerCapabilities{}, req(CapabilityKindEntry, "intake"), CapabilityUnknown},
+	}
+	for i, tc := range cases {
+		if got := CapabilityState(tc.cap, tc.req); got != tc.want {
+			t.Fatalf("case %d: got %q, want %q", i, got, tc.want)
+		}
+	}
+	// A nil Intake on an otherwise present block stays unknown.
+	if got := CapabilityState(&RunnerCapabilities{}, req(CapabilityKindEntry, "intake")); got != CapabilityUnknown {
+		t.Fatalf("nil intake: %q", got)
 	}
 }

@@ -1,5 +1,7 @@
 package protocol
 
+import "slices"
+
 // Issue #1064 wave 1: the shared, non-sensitive capability skeleton for
 // online Runners. This wave pins only the data shapes and their validation;
 // probing, heartbeat/reporting wiring, Server persistence, dispatch and
@@ -29,21 +31,25 @@ package protocol
 
 // CapabilityState values name an observed capability's availability.
 // Absence of the field itself stays unknown: unknown is never a satisfied
-// mandatory condition and never a failure.
+// mandatory condition and never a failure. An explicit CapabilityUnknown
+// entry exists so a probe that ran and could not conclude can say so with
+// its fixed reason, instead of being silently conflated with absence.
 const (
 	CapabilityReady       = "ready"       // observed available on this Runner now
 	CapabilityUnavailable = "unavailable" // observed absent or refusing on this Runner now
+	CapabilityUnknown     = "unknown"     // the probe ran but could not conclude
 )
 
 // CapabilityReason values are the only diagnostics a capability report may
-// carry, and only with CapabilityUnavailable. They are a fixed enum of
+// carry, and only with CapabilityUnknown. They are a fixed enum of
 // verifiable, non-sensitive causes: a probe that could not complete, and a
 // Runner build that cannot observe this capability at all. No error text,
-// no paths, no host facts.
+// no paths, no host facts. A ready or unavailable state carries no reason:
+// a concluded observation needs no diagnostic, and an unavailable one is
+// allowed an empty reason by contract.
 const (
 	// CapabilityReasonProbeFailed: the real-time probe or query did not
-	// complete, so availability is unknown; the Runner reports
-	// unavailable only as a conservative, non-assertive fact.
+	// complete cleanly, so availability stays unknown.
 	CapabilityReasonProbeFailed = "probe-failed"
 	// CapabilityReasonProbeUnsupported: this Runner build has no observer
 	// for the capability, so it can never report it as ready.
@@ -58,25 +64,25 @@ const (
 	CapabilityKindEntry = "entry"
 )
 
-// validCapabilityID reports whether s is a restricted capability
-// identifier: lowercase letters, digits and interior hyphens, bounded.
-// Provider names ("zhipu", "anthropic") and entry identifiers ("intake")
-// both follow this shape.
-func validCapabilityID(s string) bool {
-	if len(s) < 1 || len(s) > 24 || s[0] == '-' || s[len(s)-1] == '-' {
-		return false
-	}
-	for _, c := range s {
-		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
-			return false
-		}
-	}
-	return true
-}
+// Trusted fixed public identifiers. Provider and entry names are never
+// free strings on this wire: a report may only name the providers the
+// platform actually knows (the exact values DetectProvider emits) and the
+// entries it actually hosts. Anything else is refused before it can
+// impersonate a capability.
+var (
+	trustedProviderIDs = []string{"zhipu", "openai", "anthropic"}
+	trustedEntryIDs    = []string{"intake", "platform-verify"}
+)
+
+// ValidModelLoginID reports whether s is a trusted public provider ID.
+func ValidModelLoginID(s string) bool { return slices.Contains(trustedProviderIDs, s) }
+
+// ValidEntryID reports whether s is a trusted public entry ID.
+func ValidEntryID(s string) bool { return slices.Contains(trustedEntryIDs, s) }
 
 // ValidCapabilityState reports whether s is a wire-valid state value.
 func ValidCapabilityState(s string) bool {
-	return s == CapabilityReady || s == CapabilityUnavailable
+	return s == CapabilityReady || s == CapabilityUnavailable || s == CapabilityUnknown
 }
 
 // ValidCapabilityReason reports whether s is a wire-valid diagnostic
@@ -90,9 +96,21 @@ func ValidCapabilityKind(s string) bool {
 	return s == CapabilityKindModelLogin || s == CapabilityKindEntry
 }
 
+// ValidRequirementID reports whether s is a trusted identifier for kind.
+func ValidRequirementID(kind, id string) bool {
+	switch kind {
+	case CapabilityKindModelLogin:
+		return ValidModelLoginID(id)
+	case CapabilityKindEntry:
+		return ValidEntryID(id)
+	default:
+		return false
+	}
+}
+
 // ModelLoginCapability is one provider's observed login availability. ID
-// is the restricted provider identifier; it never carries account or
-// credential material.
+// is a trusted public provider identifier (ValidModelLoginID); it never
+// carries account or credential material.
 type ModelLoginCapability struct {
 	ID    string `json:"id"`
 	State string `json:"state"`
@@ -104,6 +122,20 @@ type ModelLoginCapability struct {
 // IntakeCapability is the Intake entry's observed availability on this
 // Runner. nil on RunnerCapabilities stays unknown.
 type IntakeCapability struct {
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// EntryCapability is one general entry point's observed availability on this
+// Runner, beyond the dedicated Intake field. ID is a trusted public entry
+// identifier (ValidEntryID: "intake" is reported through the dedicated
+// Intake field, "platform-verify" through this list); it never carries
+// account or credential material.
+type EntryCapability struct {
+	ID string `json:"id"`
+	// State and Reason follow the same observation contract as every other
+	// capability: concluded states carry no reason, unknown carries exactly
+	// one fixed reason.
 	State  string `json:"state"`
 	Reason string `json:"reason,omitempty"`
 }
@@ -122,6 +154,10 @@ type RunnerCapabilities struct {
 	// Intake is the Intake entry's observed availability; nil stays
 	// unknown.
 	Intake *IntakeCapability `json:"intake,omitempty"`
+	// Entries lists observed general entry points (e.g. platform-verify).
+	// Unknown entries are absent; an absent list means no entry state was
+	// reported at all.
+	Entries []EntryCapability `json:"entries,omitempty"`
 }
 
 // Validate checks one capability block's structure. It reports the first
@@ -135,8 +171,8 @@ func (c RunnerCapabilities) Validate() error {
 	}
 	seen := make(map[string]bool, len(c.ModelLogins))
 	for _, m := range c.ModelLogins {
-		if !validCapabilityID(m.ID) {
-			return errCapability("invalid model login id")
+		if !ValidModelLoginID(m.ID) {
+			return errCapability("untrusted model login id")
 		}
 		if seen[m.ID] {
 			return errCapability("duplicate model login id")
@@ -151,18 +187,39 @@ func (c RunnerCapabilities) Validate() error {
 			return err
 		}
 	}
+	seenEntries := make(map[string]bool, len(c.Entries))
+	for _, e := range c.Entries {
+		if !ValidEntryID(e.ID) || e.ID == "intake" {
+			return errCapability("untrusted entry id")
+		}
+		if seenEntries[e.ID] {
+			return errCapability("duplicate entry id")
+		}
+		seenEntries[e.ID] = true
+		if err := validateCapabilityObservation(e.State, e.Reason); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
+// validateCapabilityObservation enforces the state/reason contract:
+// a concluded observation (ready or unavailable) carries no reason —
+// unavailable is explicitly allowed an empty reason — and only an
+// explicitly unknown observation carries one of the fixed reasons.
 func validateCapabilityObservation(state, reason string) error {
 	if !ValidCapabilityState(state) {
 		return errCapability("invalid capability state")
 	}
-	if state == CapabilityReady && reason != "" {
-		return errCapability("ready capability must not carry a reason")
-	}
-	if state == CapabilityUnavailable && !ValidCapabilityReason(reason) {
-		return errCapability("unavailable capability requires a fixed reason")
+	switch state {
+	case CapabilityUnknown:
+		if !ValidCapabilityReason(reason) {
+			return errCapability("unknown capability requires a fixed reason")
+		}
+	default: // ready, unavailable
+		if reason != "" {
+			return errCapability("concluded capability must not carry a reason")
+		}
 	}
 	return nil
 }
@@ -172,6 +229,42 @@ type capabilityError string
 func (e capabilityError) Error() string { return "runner capabilities: " + string(e) }
 
 func errCapability(msg string) error { return capabilityError(msg) }
+
+// CapabilityState is the one shared matcher over a Runner's reported
+// capability block: it answers one CapabilityRequirement with exactly one
+// wire state — CapabilityReady, CapabilityUnavailable or
+// CapabilityUnknown. Any gap is unknown: a nil block, an invalid or
+// unsatisfied requirement, a provider or entry absent from the report, and
+// an explicitly unknown observation all read as CapabilityUnknown and are
+// never conflated with ready or unavailable. Server dispatch/handoff and
+// Team-side explanations must match through this function, so every
+// consumer shares one fact source and one ID/state rule.
+func CapabilityState(cap *RunnerCapabilities, req *CapabilityRequirement) string {
+	if cap == nil || req == nil || !ValidRequirementID(req.Kind, req.ID) {
+		return CapabilityUnknown
+	}
+	switch req.Kind {
+	case CapabilityKindModelLogin:
+		for _, m := range cap.ModelLogins {
+			if m.ID == req.ID {
+				return m.State
+			}
+		}
+	case CapabilityKindEntry:
+		if req.ID == "intake" {
+			if cap.Intake != nil {
+				return cap.Intake.State
+			}
+			return CapabilityUnknown
+		}
+		for _, e := range cap.Entries {
+			if e.ID == req.ID {
+				return e.State
+			}
+		}
+	}
+	return CapabilityUnknown
+}
 
 // OnlineRunnerCapabilities is one online Runner's entry in the Server's
 // claim/dispatch capability facts. ID is the Runner's existing
@@ -228,8 +321,8 @@ func (r CapabilityRequirement) Validate() error {
 	if !ValidCapabilityKind(r.Kind) {
 		return errCapability("invalid requirement kind")
 	}
-	if !validCapabilityID(r.ID) {
-		return errCapability("invalid requirement id")
+	if !ValidRequirementID(r.Kind, r.ID) {
+		return errCapability("untrusted requirement id")
 	}
 	return nil
 }
