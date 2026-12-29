@@ -55,6 +55,41 @@ export function conditionText(c: EnvCondition): string {
   return `${c.tool}：${required}${actual}`
 }
 
+// Issue #1027 acceptance: the copy states who handles the block and which
+// work can continue. Derived only from the projected fields (kind, stage,
+// conditions, recoverable) — the same facts the dispatch gate proved — never
+// from an invented status.
+export function guidanceText(block: EnvBlock): string {
+  const manual = (block.conditions ?? []).filter((c) => !c.auto_provisionable && !c.satisfied)
+  let who: string
+  switch (block.kind) {
+    case 'runner_offline':
+      who = '处理方：Runner 上线后由系统自动派发，无需人工操作。'
+      break
+    case 'platform_mismatch':
+      who = '处理方：需要一台声明目标平台的机器，机器侧声明后自动继续。'
+      break
+    case 'network_error':
+      who = '处理方：系统按既有退避自动重试，无需重复派发。'
+      break
+    case 'missing':
+      who = manual.length > 0
+        ? `处理方：具备 ${manual.map((c) => c.tool).join('、')} 的机器接手后自动继续。`
+        : '处理方：机器会自动准备所列工具，无需手动配置。'
+      break
+    default:
+      who = '处理方：待一次真实运行或补验判定后自动更新。'
+  }
+  const scope =
+    block.stage === 'queue' ? '此阻塞只影响合并队列补验'
+    : block.stage === 'verify' ? '此阻塞只影响跨平台补验'
+    : '此阻塞只影响本次开发派发'
+  const cont = block.recoverable
+    ? '条件恢复后此阻塞随之清除。'
+    : '该阻塞不随复查自动清除。'
+  return `${who} ${cont} 等待期间可继续在本工单留言或提问；${scope}，不依赖该环境的其他工作不受影响。`
+}
+
 interface Props {
   project: string
   issue: string
@@ -81,13 +116,19 @@ export default function EnvBlockCard({ project, issue, block, onRecheck }: Props
   } | null>(null)
 
   useEffect(() => {
-    // An explicit card switch re-issues the authorization: the kept identity
-    // belongs to the previous ticket.
+    // A fresh authoritative block is the only release for every kept
+    // receipt and guard: a confirmed re-read (unknown outcome released so
+    // the next click is informed, never blind), or a replaced offer /
+    // candidate on the same ticket (the old async receipt can never surface
+    // as the new state's result). Ticket switches deliver a new block too,
+    // so the kept identity of the previous ticket is re-issued here as well.
+    // If the re-read fails, the same block object stays mounted and the
+    // guard holds — release happens only after a real read confirmed.
     pinned.current = null
     setError('')
     setNotice('')
     setUnknown(false)
-  }, [project, issue])
+  }, [project, issue, block])
 
   const offer = block.reverify && block.reverify.action === 'env_reverify' ? block.reverify : undefined
 
@@ -230,6 +271,10 @@ export default function EnvBlockCard({ project, issue, block, onRecheck }: Props
         </div>
       )}
 
+      {/* Issue #1027 acceptance: the copy states who handles the block and
+          which work can continue, derived only from the projected fields. */}
+      <p className="mt-2 text-xs text-inkMuted" data-testid="env-block-guidance">{guidanceText(block)}</p>
+
       {error && <p role="alert" className="mt-2 text-xs text-danger" data-testid="env-block-error">{error}</p>}
       {notice && <p role="status" className="mt-2 text-xs text-inkMuted" data-testid="env-block-notice">{notice}</p>}
 
@@ -239,10 +284,14 @@ export default function EnvBlockCard({ project, issue, block, onRecheck }: Props
             type="button"
             className="cv-button"
             data-testid="env-block-reverify"
-            disabled={busy}
+            // An unknown outcome pins the card to the read-only recheck:
+            // the re-verify re-enables only when a fresh authoritative
+            // block (a confirmed read) arrives, so the next click is never
+            // a blind republish.
+            disabled={busy || unknown}
             onClick={() => void reverify()}
           >
-            {busy ? '复查中…' : '就地复查'}
+            {busy ? '复查中…' : unknown ? '等待只读核对' : '就地复查'}
           </button>
         )}
         {unknown && (

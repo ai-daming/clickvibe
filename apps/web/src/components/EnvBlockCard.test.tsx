@@ -218,6 +218,88 @@ describe('EnvBlockCard (#1027)', () => {
     expect(screen.queryByTestId('env-block-reverify')).toBeNull()
   })
 
+  it('states who handles the block and which work can continue, from the projected fields only', () => {
+    renderCard({ block: block({ kind: 'runner_offline', conditions: [], detail: '' }) })
+    expect(screen.getByTestId('env-block-guidance')).toHaveTextContent('处理方：Runner 上线后由系统自动派发')
+    expect(screen.getByTestId('env-block-guidance')).toHaveTextContent('可继续在本工单留言或提问')
+    expect(screen.getByTestId('env-block-guidance')).toHaveTextContent('不依赖该环境的其他工作不受影响')
+  })
+
+  it('names the machine as the handler for missing auto-provisionable tools and names manual tools otherwise', () => {
+    const { unmount } = render(<EnvBlockCard project="demo" issue="42" block={block()} />)
+    expect(screen.getByTestId('env-block-guidance')).toHaveTextContent('具备 go 的机器接手后自动继续')
+    unmount()
+    render(<EnvBlockCard
+      project="demo"
+      issue="42"
+      block={block({ conditions: [{ tool: 'node-cache', auto_provisionable: true }] })}
+    />)
+    expect(screen.getByTestId('env-block-guidance')).toHaveTextContent('机器会自动准备所列工具，无需手动配置')
+  })
+
+  it('pins the re-verify to the read-only recheck after an unknown outcome and releases it only on a confirmed re-read', async () => {
+    const user = userEvent.setup()
+    const onRecheck = vi.fn()
+    const post = vi.fn(() => Promise.reject(new ApiError(0, '请求超时，请检查网络后重试')))
+    vi.stubGlobal('fetch', post)
+    const view = render(<EnvBlockCard project="demo" issue="42" block={block()} onRecheck={onRecheck} />)
+    await user.click(screen.getByTestId('env-block-reverify'))
+    await waitFor(() => expect(screen.getByTestId('env-block-error')).toHaveTextContent('复查结果未知'), { timeout: 5000 })
+    // The re-verify stays pinned: only the read-only recheck is offered.
+    expect(screen.getByTestId('env-block-reverify')).toHaveAttribute('disabled')
+    await user.click(screen.getByTestId('env-block-reverify'))
+    expect(actionsCalls(post)).toHaveLength(1)
+    // A fresh authoritative block (the confirmed re-read's result) is the
+    // release: the next click is an informed one, never a blind republish.
+    view.rerender(<EnvBlockCard project="demo" issue="42" block={block({ updated_at: '2026-02-11T09:00:00Z' })} onRecheck={onRecheck} />)
+    expect(screen.getByTestId('env-block-reverify')).not.toHaveAttribute('disabled')
+    expect(screen.queryByTestId('env-block-error')).toBeNull()
+  })
+
+  it('a failed recheck keeps the unknown-outcome pin (release only after a real read)', async () => {
+    const user = userEvent.setup()
+    const onRecheck = vi.fn()
+    const post = vi.fn((_path: string) => Promise.reject(new ApiError(0, '请求超时，请检查网络后重试')))
+    vi.stubGlobal('fetch', post)
+    const view = render(<EnvBlockCard project="demo" issue="42" block={block()} onRecheck={onRecheck} />)
+    await user.click(screen.getByTestId('env-block-reverify'))
+    await waitFor(() => expect(screen.getByTestId('env-block-reverify')).toHaveAttribute('disabled'), { timeout: 5000 })
+    // The recheck is a no-op here (the parent's re-read failed, so no new
+    // block object ever arrives): the pin holds and only the read-only
+    // recheck remains.
+    await user.click(screen.getByTestId('env-block-recheck'))
+    expect(onRecheck).toHaveBeenCalledTimes(1)
+    expect(actionsCalls(post)).toHaveLength(1)
+    expect(view.getByTestId('env-block-reverify')).toHaveAttribute('disabled')
+    expect(screen.getByTestId('env-block-recheck')).toBeTruthy()
+  })
+
+  it('an old async receipt never surfaces as a replaced offer or candidate set result', async () => {
+    const user = userEvent.setup()
+    const onRecheck = vi.fn()
+    const post = vi.fn(() =>
+      Promise.resolve(new Response(JSON.stringify({ accepted: true, state: 'dispatched' }), { status: 200, headers: { 'Content-Type': 'application/json' } })),
+    )
+    vi.stubGlobal('fetch', post)
+    const view = render(<EnvBlockCard project="demo" issue="42" block={block()} onRecheck={onRecheck} />)
+    await user.click(screen.getByTestId('env-block-reverify'))
+    await waitFor(() => expect(screen.getByTestId('env-block-notice')).toHaveTextContent('已重新判定'), { timeout: 5000 })
+    // The same ticket gets a replaced offer (new candidate / new wait
+    // identity): the previous receipt and its pinned identity are gone.
+    view.rerender(<EnvBlockCard
+      project="demo"
+      issue="42"
+      block={block({ reverify: { action: 'env_reverify', expected_status: 'dev', expected_wait_id: 'wait-2' } })}
+      onRecheck={onRecheck}
+    />)
+    expect(screen.queryByTestId('env-block-notice')).toBeNull()
+    expect(screen.queryByTestId('env-block-error')).toBeNull()
+    await user.click(screen.getByTestId('env-block-reverify'))
+    await waitFor(() => expect(actionsCalls(post)).toHaveLength(2), { timeout: 5000 })
+    // The new click pins the NEW offer's identity, not the replaced one.
+    expect(actionsCalls(post)[1].body.expected_wait_id).toBe('wait-2')
+  })
+
   it('ignores a reverify offer with a foreign action name', () => {
     renderCard({ block: block({ reverify: { action: 'mystery' } }) })
     expect(screen.queryByTestId('env-block-reverify')).toBeNull()
