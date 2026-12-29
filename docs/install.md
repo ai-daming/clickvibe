@@ -20,7 +20,11 @@ For a first trial, use one computer and a new directory. If you already have a S
 | Each machine that executes work | Runner needs Git, a working model CLI, filesystem write isolation and the tools used by the project's checks. |
 | Machine that handles discussions before issue creation | Install Intake and a model CLI. This guide runs Intake on the Server host, listening on loopback. Omit it if you already have issues ready to claim. |
 
-**Use matching versions.** The [v1.33.0 release](https://github.com/ai-daming/clickvibe/releases/tag/v1.33.0) contains all four Linux x86_64 binaries and a Runner for Apple silicon Macs. For a complete Mac installation or any deployment involving Windows, build each target from the same `dev` commit. The v1.33.0 Windows pilot only tested a Runner against an empty queue. For other versions, check the [release assets](https://github.com/ai-daming/clickvibe/releases) and use configuration examples from the matching version.
+**Use matching versions.** The [v1.37.0 release](https://github.com/ai-daming/clickvibe/releases/tag/v1.37.0) ships all four binaries for each supported platform: Linux x86_64, Apple silicon Macs (`darwin-arm64`) and Windows x64 (`-windows-amd64.exe`), with per-platform checksum files (`SHA256SUMS`, `SHA256SUMS-darwin-arm64`, `SHA256SUMS-windows-amd64`) plus `CONSOLE` and `REVISION`. For other versions, check the [release assets](https://github.com/ai-daming/clickvibe/releases) and use configuration examples from the matching version.
+
+**The standalone init entry is not published in any release yet.** As of v1.37.0 the release assets contain only server, runner, intake and backup. Build `clickvibe-init` from the same `dev` source with the [build script](#build-from-source), which produces all five programs, and put it next to them in the run host's `bin` directory. Mixed versions are fine: the entry probes the actual binaries it finds.
+
+**A blank machine that already has the binaries can start from the init entry.** Put the four matching-platform binaries plus `clickvibe-init` in one directory and run it with no arguments (the current directory is the default install root; you can also name another directory when prompted). It first recognizes programs already in this directory or `bin/` and any earlier choice record, then verifies, per chosen service, Git, writable space, system architecture, the model CLI and the isolation facility (bubblewrap on Linux, sandbox-exec on macOS, MXC on Windows), reporting each missing component with its recovery step. After an interruption or a failed download, re-run the entry from the same directory to resume: completed steps are re-verified, and tools you installed yourself are never overwritten. Exit codes: `0` all required components ready; `4` some components need action (see the hints); `3` exited early (re-run to resume); `1` and `5` are a runtime error and checks not yet implemented in this build.
 
 Create a fresh `cv-demo` directory on each machine. Put executables in its `bin` subdirectory and configuration files directly in `cv-demo`. Run the startup commands from `cv-demo`. Use a separate test account and repository for your first trial. Model tools and checks can execute local code, and model calls consume quota.
 
@@ -38,7 +42,7 @@ npm --version
 ./build.sh
 ```
 
-The [build script](../apps/build.sh) installs frontend dependencies, builds and embeds the web console, and creates `dist/clickvibe-{server,runner,intake,backup}`. No separate web service is required. For additional targets, run only the commands you need from the same `apps` directory. Record the commit printed above and check out that commit on any other build hosts.
+The [build script](../apps/build.sh) installs frontend dependencies, builds and embeds the web console, and creates `dist/clickvibe-{server,runner,intake,backup,init}`. No separate web service is required. For additional targets, run only the commands you need from the same `apps` directory. Record the commit printed above and check out that commit on any other build hosts.
 
 ```bash
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 ./build.sh ./dist/linux-amd64
