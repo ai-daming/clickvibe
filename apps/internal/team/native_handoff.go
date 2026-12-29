@@ -44,44 +44,8 @@ func (t *team) nativeWait(ctx context.Context, op operation, platforms []string,
 	if !valid || len(platforms) == 0 || (!available && !refreshed) || plat.String() == runtime.GOOS+"/"+runtime.GOARCH || strings.TrimSpace(op.Summary) == "" {
 		return p.Result{}, "Use a different goos/goarch and summarize the required check. Native handoff requires platform discovery. " + nativeOptions(platforms)
 	}
-	head, base := t.platformVerifyCandidate()
-	t.mu.Lock()
-	candidate := t.base
-	active := t.active != 0
-	for id := range t.res {
-		if r := t.resultLocked(id); r != nil && len(r.commits) > 0 && !r.adopted {
-			active = true
-		}
-	}
-	wt := t.members["lead"].wt
-	t.mu.Unlock()
-	if active {
-		return p.Result{}, "Finish or integrate pending work before handing off."
-	}
-	if wt != "" {
-		sha, dirty, _, _ := t.checkVersionSnapshot(ctx, wt)
-		if sha != candidate || dirty == nil || *dirty {
-			return p.Result{}, "The Lead checkout must be clean and match the integrated candidate before handing off."
-		}
-	}
-	// Queuing a save updates pvHead before upload. Only confirmed progress
-	// can travel to a different machine.
-	if candidate != t.job.Base && candidate != t.job.Head && candidate != t.progressInitial.ResumeHead() {
-		if t.platformVerify == nil || head != candidate {
-			return p.Result{}, "Integrate and save the candidate before handing off."
-		}
-		wait, cancel := context.WithTimeout(ctx, platformVerifyBindWait)
-		defer cancel()
-		binding, err := t.platformVerify.PlatformVerifyBinding(wait, t.job, head, base)
-		if err != nil || binding.Head != head || binding.Base != base {
-			return p.Result{}, "The Server has not confirmed this candidate. Keep this session and verify the upload."
-		}
-	}
-
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.active != 0 || leadInboxPending(t.inbox["lead"]) || t.base != candidate {
-		return p.Result{}, "Finish active work, process pending messages and confirm the integrated candidate is saved before handoff."
+	if note := t.handoffGate(ctx); note != "" {
+		return p.Result{}, note
 	}
 	reason := p.DiagnosticTail(t.failureCauseText(op.Summary))
 	return p.Result{Status: "wait", Summary: reason, Wait: &p.WaitFailure{Stage: p.WaitStagePlatform, Platform: op.Platform, Reason: reason}}, ""

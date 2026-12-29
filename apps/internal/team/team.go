@@ -74,15 +74,19 @@ type reviewInvite struct {
 }
 
 type operation struct {
-	Platform     string       `json:"platform,omitempty"`
-	workerDigest string       // issue version actually shown in the worker prompt
-	read         []msg        // Inputs seen during an unfinished worker delegation.
-	Action       string       `json:"-"`
-	Assignments  []assignment `json:"assignments"`
-	Spec         string       `json:"spec"`
-	Summary      string       `json:"summary"`
-	Message      string       `json:"message"`
-	To           string       `json:"to"`
+	Platform string `json:"platform,omitempty"`
+	// Capability is cv_wait's optional single capability requirement
+	// (#1064): one model login or entry whose absence blocked the run.
+	// It travels on the wait result only; it never grants an exemption.
+	Capability   *protocol.CapabilityRequirement `json:"capability,omitempty"`
+	workerDigest string                          // issue version actually shown in the worker prompt
+	read         []msg                           // Inputs seen during an unfinished worker delegation.
+	Action       string                          `json:"-"`
+	Assignments  []assignment                    `json:"assignments"`
+	Spec         string                          `json:"spec"`
+	Summary      string                          `json:"summary"`
+	Message      string                          `json:"message"`
+	To           string                          `json:"to"`
 	// Mentions at-marks members in a group post (to "all"); private talk
 	// must leave it empty.
 	Mentions  []string `json:"mentions"`
@@ -807,6 +811,18 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			}
 			fallthrough
 		case "wait":
+			if out.Capability != nil {
+				result, note := t.capabilityWait(ctx, out)
+				if note == "" {
+					return result, nil
+				}
+				t.idleWaits++
+				if t.idleWaits >= maxIdleWaits {
+					return protocol.Result{}, t.failf(ctx, "lead", "capability handoff could not proceed: %s", note)
+				}
+				t.note("lead", note)
+				continue
+			}
 			if out.Platform != "" {
 				if !checkedEnvironment && !slices.Contains(platforms, out.Platform) {
 					platforms = t.refreshPlatforms(ctx, platforms)
