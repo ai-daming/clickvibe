@@ -429,11 +429,239 @@ func TestProbeCLIPathUnknownNameGrantsNoIdentity(t *testing.T) {
 	}
 }
 
+// A directory cli_paths declaration resolves to the concrete executable
+// inside it, never the directory itself: the executable must be a regular
+// executable file after symlink resolution. A file declaration resolves to
+// the file itself; a known CLI name that is not executable is path-invalid.
+func TestPlanCLIPathsResolvesExecutables(t *testing.T) {
+	dir := t.TempDir()
+	scriptFixture(t, filepath.Join(dir, "codex"), `echo codex`)
+	// A symlinked CLI resolves to its real executable file and qualifies.
+	scriptFixture(t, filepath.Join(dir, "claude.real"), `echo claude`)
+	if err := os.Symlink(filepath.Join(dir, "claude.real"), filepath.Join(dir, "claude")); err != nil {
+		t.Fatal(err)
+	}
+	// A non-executable entry with a known CLI name does not qualify.
+	if err := os.WriteFile(filepath.Join(dir, "pi"), []byte("#!/bin/sh\necho pi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A known CLI name pointing at a non-executable target does not qualify.
+	notExec := filepath.Join(dir, "not-exec")
+	if err := os.WriteFile(notExec, []byte("plain"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dyDir := t.TempDir()
+	if err := os.Symlink(notExec, filepath.Join(dyDir, "claude")); err != nil {
+		t.Fatal(err)
+	}
+	badFile := filepath.Join(t.TempDir(), "codex")
+	if err := os.WriteFile(badFile, []byte("plain"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{CLIPaths: []string{dir, dyDir, badFile}}
+	plans := planCLIPaths(cfg, t.TempDir())
+	if len(plans) != 3 {
+		t.Fatalf("plans = %+v, want three", plans)
+	}
+	// dir: codex and claude (symlinked) in protocol order, not pi.
+	if len(plans[0].execs) != 2 || plans[0].execs[0].cli != p.CLIToolClaude || plans[0].execs[0].exe != filepath.Join(dir, "claude") ||
+		plans[0].execs[1].cli != p.CLIToolCodex || plans[0].execs[1].exe != filepath.Join(dir, "codex") {
+		t.Fatalf("dir plan = %+v, want claude+codex concrete executables inside the directory", plans[0].execs)
+	}
+	if plans[0].obs.State != "" || plans[0].obs.Reason != "" {
+		t.Fatalf("valid dir plan carried a concluded state: %+v", plans[0].obs)
+	}
+	// dyDir: symlink to a non-executable target is not an executable CLI;
+	// the directory itself is still a valid declaration with no tools.
+	if len(plans[1].execs) != 0 || plans[1].obs.State != "" {
+		t.Fatalf("dyDir plan = %+v, want no execs and a valid directory", plans[1])
+	}
+	// badFile: a known CLI name that is not executable is path-invalid.
+	if plans[2].obs.State != p.ObservationUnavailable || plans[2].obs.Reason != p.CLIReasonPathInvalid {
+		t.Fatalf("badFile plan = %+v, want unavailable/path-invalid", plans[2].obs)
+	}
+}
+
+// Per-declaration PathTool.Version comes from that declaration's OWN
+// executable probe result; two declarations for the same CLI carry their own
+// versions, and a timed-out executable makes its declaration unavailable/
+// timeout.
+func TestCLIPathObservationsOwnVersions(t *testing.T) {
+	one := filepath.Join("/opt/one", "codex")
+	two := filepath.Join("/opt/two", "codex")
+	three := filepath.Join("/opt/three", "codex")
+	plans := []cliPathPlan{
+		{obs: p.PathObservation{Kind: p.PathKindCLI, Index: 0}, execs: []cliExecutable{{cli: p.CLIToolCodex, exe: one}}},
+		{obs: p.PathObservation{Kind: p.PathKindCLI, Index: 1}, execs: []cliExecutable{{cli: p.CLIToolCodex, exe: two}}},
+		{obs: p.PathObservation{Kind: p.PathKindCLI, Index: 2}, execs: []cliExecutable{{cli: p.CLIToolCodex, exe: three}}},
+		{obs: p.PathObservation{Kind: p.PathKindCLI, Index: 3, State: p.ObservationUnavailable, Reason: p.CLIReasonPathInvalid}},
+	}
+	probes := map[string]*sandboxVersionProbe{
+		one:   {state: p.ObservationAvailable, version: "codex one 1.0", sandbox: &p.SandboxObservation{State: p.ObservationAvailable}},
+		two:   {state: p.ObservationAvailable, version: "codex two 2.0", sandbox: &p.SandboxObservation{State: p.ObservationAvailable}},
+		three: {state: p.ObservationUnavailable, reason: p.CLIReasonTimeout},
+	}
+	got := cliPathObservations(plans, probes)
+	if len(got) != 4 {
+		t.Fatalf("observations = %+v, want four", got)
+	}
+	if got[0].State != p.ObservationAvailable || got[0].Tools[0].Version != "codex one 1.0" {
+		t.Fatalf("declaration 0 = %+v, want its own exe's version", got[0])
+	}
+	if got[1].State != p.ObservationAvailable || got[1].Tools[0].Version != "codex two 2.0" {
+		t.Fatalf("declaration 1 = %+v, want its own (different) exe's version", got[1])
+	}
+	if got[2].State != p.ObservationUnavailable || got[2].Reason != p.CLIReasonTimeout {
+		t.Fatalf("declaration 2 = %+v, want unavailable/timeout when its executable probe timed out", got[2])
+	}
+	if got[3].State != p.ObservationUnavailable || got[3].Reason != p.CLIReasonPathInvalid {
+		t.Fatalf("declaration 3 = %+v, want the planned path-invalid to pass through", got[3])
+	}
+}
+
+// The toolchain probe checks known tool names at their concrete paths,
+// follows a symlinked tool (a JDK's java/javac links), uses each tool's own
+// version argv, reads stderr version output (`java -version`), and never
+// reports a non-tool entry such as a codex binary as a toolchain tool.
+func TestToolchainPathsConcreteToolsAndVersions(t *testing.T) {
+	dir := t.TempDir()
+	// go: version argv is `version`, stdout.
+	scriptFixture(t, filepath.Join(dir, "go"), `[ "$1" = "version" ] || exit 2
+echo "go version go1.99 fixture"`)
+	// java: version argv is `-version`, output on stderr.
+	scriptFixture(t, filepath.Join(dir, "java"), `[ "$1" = "-version" ] || exit 2
+echo 'openjdk version "21.0.1" fixture' >&2`)
+	// javac: symlinked into the dir from a JDK-style install, -version.
+	realJavac := filepath.Join(t.TempDir(), "javac-bin")
+	scriptFixture(t, realJavac, `[ "$1" = "-version" ] || exit 2
+echo "javac 21.0.1"`)
+	if err := os.Symlink(realJavac, filepath.Join(dir, "javac")); err != nil {
+		t.Fatal(err)
+	}
+	// codex in a toolchain dir is never reported as a tool.
+	scriptFixture(t, filepath.Join(dir, "codex"), `echo "codex 9.9"`)
+	// An unsupported entry is never reported.
+	scriptFixture(t, filepath.Join(dir, "my-tool"), `echo "my-tool 1.0"`)
+
+	res := probeToolchainPaths(context.Background(), probeConfig(t, []string{dir}, nil), t.TempDir())
+	if len(res) != 1 {
+		t.Fatalf("toolchain observations = %+v, want one", res)
+	}
+	obs := res[0]
+	if obs.State != p.ObservationAvailable || obs.Kind != p.PathKindToolchain || obs.Index != 0 {
+		t.Fatalf("toolchain[0] = %+v, want available", obs)
+	}
+	got := map[string]string{}
+	for _, tool := range obs.Tools {
+		got[tool.Name] = tool.Version
+	}
+	if len(got) != 3 || got["go"] != "go version go1.99 fixture" || got["java"] != `openjdk version "21.0.1" fixture` || got["javac"] != "javac 21.0.1" {
+		t.Fatalf("toolchain tools = %+v, want go/java(stderr)/javac(symlink) with their own versions and nothing else", obs.Tools)
+	}
+	// The tool layout itself must satisfy the wire contract.
+	caps := p.RunnerCapabilities{CustomPaths: res}
+	if err := caps.Validate(); err != nil {
+		t.Fatalf("invalid observation: %v (%+v)", err, obs)
+	}
+}
+
+// A non-tool file in a toolchain directory does not make the directory
+// invalid; a tool whose version output is path-shaped reports the name with
+// no version; a tool that ignores the version argv reports the name only.
+func TestToolchainPathToolEdgeCases(t *testing.T) {
+	dir := t.TempDir()
+	// A tool that prints a path as its version: the version is dropped.
+	scriptFixture(t, filepath.Join(dir, "git"), `echo "/usr/bin/git"`)
+	// A tool that refuses its version argv: name only.
+	scriptFixture(t, filepath.Join(dir, "make"), `exit 3`)
+	res := probeToolchainPaths(context.Background(), probeConfig(t, []string{dir}, nil), t.TempDir())
+	if len(res) != 1 || res[0].State != p.ObservationAvailable || len(res[0].Tools) != 2 {
+		t.Fatalf("toolchain = %+v, want available with git and make", res)
+	}
+	for _, tool := range res[0].Tools {
+		if tool.Version != "" {
+			t.Fatalf("tool %s version = %q, want none (path-shaped or refused)", tool.Name, tool.Version)
+		}
+	}
+}
+
+// A toolchain tool whose version run hangs past the probe bound makes the
+// declaration report unavailable/timeout in bounded time.
+func TestToolchainPathTimeout(t *testing.T) {
+	old := cliCommandBound
+	cliCommandBound = 300 * time.Millisecond
+	defer func() { cliCommandBound = old }()
+	dir := t.TempDir()
+	scriptFixture(t, filepath.Join(dir, "go"), `sleep 30`)
+	scriptFixture(t, filepath.Join(dir, "git"), `echo "git version 2.40"`)
+	start := time.Now()
+	res := probeToolchainPaths(context.Background(), probeConfig(t, []string{dir}, nil), t.TempDir())
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("the toolchain probe waited %v for a hung tool", elapsed)
+	}
+	if len(res) != 1 || res[0].State != p.ObservationUnavailable || res[0].Reason != p.CLIReasonTimeout || len(res[0].Tools) != 0 {
+		t.Fatalf("toolchain = %+v, want unavailable/timeout with no tools", res)
+	}
+	caps := p.RunnerCapabilities{CustomPaths: res}
+	if err := caps.Validate(); err != nil {
+		t.Fatalf("invalid observation: %v", err)
+	}
+}
+
+// A directory cli path declaration chooses the executable inside it and the
+// CLI probe's version comes from that executable, not from PATH: the CLI
+// observation (when the sandbox boundary works) reports the declared file's
+// version; when the boundary is unusable the resolution is still proved by
+// the plan's concrete executable.
+func TestProbeCLIPathDirectoryResolvesToExecutable(t *testing.T) {
+	cliDir := t.TempDir()
+	scriptFixture(t, filepath.Join(cliDir, "pi"), `echo "pi 4.5 from-dir"`)
+	// A different pi sits on PATH with a different version; the declaration
+	// must win over it.
+	pathDir := t.TempDir()
+	scriptFixture(t, filepath.Join(pathDir, "pi"), `echo "pi 0.0 from-path"`)
+	t.Setenv("PATH", pathDir)
+	t.Setenv("PI_CODING_AGENT_DIR", t.TempDir())
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	t.Setenv("CODEX_HOME", t.TempDir())
+	cfg := probeConfig(t, nil, []string{cliDir})
+	plans := planCLIPaths(cfg, t.TempDir())
+	if len(plans) != 1 || len(plans[0].execs) != 1 || plans[0].execs[0].exe != filepath.Join(cliDir, "pi") {
+		t.Fatalf("plan = %+v, want the executable inside the declared directory, not the directory", plans)
+	}
+	res := probeCLICapabilities(context.Background(), cfg)
+	validateResult(t, res)
+	usable := team.SandboxToolUsable() == nil && sandboxBoundaryUsable()
+	for _, o := range res.tools {
+		if o.Name != p.CLIToolPi {
+			continue
+		}
+		if usable {
+			if o.State != p.ObservationAvailable || o.Version != "pi 4.5 from-dir" {
+				t.Fatalf("pi = %+v, want available with the declared directory executable's version (not PATH's)", o)
+			}
+		} else if o.State != p.ObservationUnavailable || o.Reason != p.CLIReasonSandboxRefused || o.Version != "" {
+			t.Fatalf("pi = %+v, want unavailable/sandbox-refused without a version on an unusable boundary", o)
+		}
+	}
+	for _, o := range res.paths {
+		if o.Kind == p.PathKindCLI && o.Index == 0 {
+			if o.State != p.ObservationAvailable || len(o.Tools) != 1 || o.Tools[0].Name != p.CLIToolPi {
+				t.Fatalf("cli[0] = %+v, want available with pi", o)
+			}
+			if usable && o.Tools[0].Version != "pi 4.5 from-dir" {
+				t.Fatalf("cli[0] = %+v, want the declaration's own executable version", o)
+			}
+		}
+	}
+}
+
 // Raw external output never travels: the sanitizers keep only a first,
 // bounded, path-free, control-free line.
 func TestVersionSanitization(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"1.2.3\nmore\n", "1.2.3"},
+		{"\n\n  openjdk version \"21.0.1\"\nOpenJDK Runtime\n", `openjdk version "21.0.1"`},
 		{"  spaced out\t\n", "spaced out"},
 		{"trailing\x00ctrl\x07\n", "trailingctrl"},
 		{"/usr/local/bin/x\n", ""},

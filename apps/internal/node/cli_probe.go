@@ -34,7 +34,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -43,15 +42,43 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/team"
 )
 
-// supportedDevTools are the development tools a declared toolchain path is
-// probed for. A toolchain path is never mistaken for an AI CLI identity:
-// this set deliberately excludes claude / codex / pi.
-var supportedDevTools = map[string]bool{
-	"bazel": true, "cargo": true, "clang": true, "cmake": true,
-	"docker": true, "gcc": true, "git": true, "go": true,
-	"gradle": true, "java": true, "javac": true, "kubectl": true,
-	"make": true, "mvn": true, "node": true, "npm": true,
-	"python3": true, "rustc": true, "terraform": true,
+// devToolSpec is one supported development tool a declared toolchain path
+// is probed for: the concrete executable name inside the declared directory
+// and the argv its own version output uses. A toolchain path is never
+// mistaken for an AI CLI identity: this table deliberately excludes
+// claude / codex / pi.
+type devToolSpec struct {
+	name string
+	args []string
+}
+
+// supportedDevTools is the fixed, ordered list of development tools a
+// declared toolchain directory is probed for. Order is the report order.
+// Each entry is matched against the concrete `<dir>/<name>` path (os.Stat
+// follows a symlink such as a JDK's `java` link), never against an arbitrary
+// directory listing, and the tool's own version argv is used: `go version`,
+// `java -version` (stderr), `javac -version`, `kubectl version --client`,
+// and `--version` for the rest.
+var supportedDevTools = []devToolSpec{
+	{name: "bazel", args: []string{"--version"}},
+	{name: "cargo", args: []string{"--version"}},
+	{name: "clang", args: []string{"--version"}},
+	{name: "cmake", args: []string{"--version"}},
+	{name: "docker", args: []string{"--version"}},
+	{name: "gcc", args: []string{"--version"}},
+	{name: "git", args: []string{"--version"}},
+	{name: "go", args: []string{"version"}},
+	{name: "gradle", args: []string{"--version"}},
+	{name: "java", args: []string{"-version"}},
+	{name: "javac", args: []string{"-version"}},
+	{name: "kubectl", args: []string{"version", "--client"}},
+	{name: "make", args: []string{"--version"}},
+	{name: "mvn", args: []string{"--version"}},
+	{name: "node", args: []string{"--version"}},
+	{name: "npm", args: []string{"--version"}},
+	{name: "python3", args: []string{"--version"}},
+	{name: "rustc", args: []string{"--version"}},
+	{name: "terraform", args: []string{"--version"}},
 }
 
 const (
@@ -60,9 +87,6 @@ const (
 	cliProbeInterval = time.Minute
 	// cliProbeParallel bounds how many CLI/path commands run at once.
 	cliProbeParallel = 4
-	// maxPathEntries bounds how many directory entries one declared path
-	// scan inspects; anything past it is ignored, never reported.
-	maxPathEntries = 64
 	// maxModelsPerCLI bounds one CLI's reported model list.
 	maxModelsPerCLI = 32
 	// versionMaxBytes mirrors the protocol's version token limit.
@@ -116,13 +140,60 @@ func cliProbeLoop(ctx context.Context, c *Client, cfg Config) {
 // availability, version, auth and sandbox launchability, plus every
 // declared custom path. It never returns nil; individual observations
 // degrade to their fixed reasons instead of failing the pass.
+//
+// Order of work: resolve the declared custom paths into concrete
+// executables without running anything, probe each distinct CLI executable
+// once inside the real sandbox (the single `--version` self-check), build
+// both the per-declaration path observations and the per-CLI tool
+// observations from those same results, then run the metadata hook.
 func probeCLICapabilities(ctx context.Context, cfg Config) *cliProbeResult {
 	home, _ := os.UserHomeDir()
-	targets := map[string]string{} // trusted CLI name -> executable to probe
-	var paths []p.PathObservation
-	paths = append(paths, probeToolchainPaths(ctx, cfg, home)...)
-	paths = append(paths, probeCLIPaths(ctx, cfg, home, targets)...)
+	toolchainObs := probeToolchainPaths(ctx, cfg, home)
+	plans := planCLIPaths(cfg, home)
 
+	// Distinct executable paths to self-check: every declaration's resolved
+	// CLI executable plus, for a CLI with no custom declaration, the PATH
+	// lookup. One sandboxed `--version` per distinct executable feeds both
+	// the declaration's PathTool.Version and the CLI tool observation, so a
+	// declaration's version is always its own executable's, never another
+	// binary's.
+	execs := map[string]bool{}
+	for _, pl := range plans {
+		for _, c := range pl.execs {
+			execs[c.exe] = true
+		}
+	}
+	// targets is the executable each trusted CLI name is probed through:
+	// the first declaration naming it wins (declaration order is the
+	// correlation key), else the PATH lookup below. A directory declaration
+	// contributes the concrete executable inside it, never the directory
+	// itself.
+	targets := map[string]string{}
+	for _, pl := range plans {
+		for _, c := range pl.execs {
+			if _, set := targets[c.cli]; !set {
+				targets[c.cli] = c.exe
+			}
+		}
+	}
+	for _, name := range []string{p.CLIToolClaude, p.CLIToolCodex, p.CLIToolPi} {
+		if _, ok := targets[name]; ok {
+			continue
+		}
+		if found, err := exec.LookPath(name); err == nil {
+			targets[name] = found
+			execs[found] = true
+		}
+	}
+
+	versionProbes := probeExecutables(ctx, execs)
+
+	// Per-declaration path observations, correlated by kind and index.
+	paths := make([]p.PathObservation, 0, len(toolchainObs)+len(plans))
+	paths = append(paths, toolchainObs...)
+	paths = append(paths, cliPathObservations(plans, versionProbes)...)
+
+	// Per-CLI tool observations and metadata, one goroutine per CLI.
 	sem := make(chan struct{}, cliProbeParallel)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -139,141 +210,290 @@ func probeCLICapabilities(ctx context.Context, cfg Config) *cliProbeResult {
 	for _, name := range []string{p.CLIToolClaude, p.CLIToolCodex, p.CLIToolPi} {
 		exe, ok := targets[name]
 		if !ok {
-			if found, err := exec.LookPath(name); err == nil {
-				exe, ok = found, true
-			}
-		}
-		if !ok {
 			// The pass only writes the shared result maps through record,
 			// under mu, so a missing CLI and a running probe never race.
 			record(name, p.CLIToolObservation{Name: name, State: p.ObservationUnavailable, Reason: p.CLIReasonNotFound}, nil)
 			continue
 		}
+		vp := versionProbes[exe]
 		wg.Add(1)
-		go func(name, exe string) {
+		go func(name, exe string, vp *sandboxVersionProbe) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			obs, models := probeOneCLI(ctx, name, exe)
-			record(name, obs, models)
-		}(name, exe)
+			obs := p.CLIToolObservation{Name: name}
+			if vp == nil {
+				obs.State, obs.Reason = p.ObservationUnknown, p.CapabilityReasonProbeFailed
+			} else {
+				obs.State, obs.Reason, obs.Version, obs.Sandbox = vp.state, vp.reason, vp.version, vp.sandbox
+			}
+			// The metadata hook gets its own derived bound inside the pass
+			// budget, so a slow CLI's auth/model discovery cannot consume
+			// the whole pass or starve another CLI's probe.
+			metaCtx, cancelMeta := context.WithTimeout(ctx, cliMetadataBound)
+			auth, models := probeCLIModelMetadata(metaCtx, name, exe)
+			cancelMeta()
+			obs.Auth = auth
+			record(name, obs, sanitizeModelNames(models))
+		}(name, exe, vp)
 	}
 	wg.Wait()
-	res := &cliProbeResult{}
+	res := &cliProbeResult{paths: paths}
 	for _, name := range []string{p.CLIToolClaude, p.CLIToolCodex, p.CLIToolPi} {
 		res.tools = append(res.tools, probed[name])
 		if models, ok := catalogs[name]; ok {
 			res.models = append(res.models, p.CLIModels{CLI: name, Models: models})
 		}
 	}
-	res.paths = paths
 	return res
 }
 
-// probeOneCLI probes one resolved CLI executable: one bounded `--version`
-// run inside the Runner's real platform sandbox (#1024) for launchability
-// and the version, plus the composed auth/model metadata hook. The sandbox
-// is the only judge of availability: an available CLI is one the sandbox
-// actually launched, the version comes from that same sandboxed run, and a
-// host-side direct run never substitutes for the sandbox self-check (it
-// would both contradict the sandbox verdict and execute the binary
-// unconfined).
-func probeOneCLI(ctx context.Context, name, exe string) (p.CLIToolObservation, []string) {
-	obs := p.CLIToolObservation{Name: name}
-	scratch, err := os.MkdirTemp("", "cvcliprobe-")
-	if err != nil {
-		return p.CLIToolObservation{Name: name, State: p.ObservationUnknown, Reason: p.CapabilityReasonProbeFailed}, nil
-	}
-	defer os.RemoveAll(scratch)
-	env := probeEnv(scratch, exe)
-
-	boxed, boxErr := team.SandboxArgvRead([]string{exe, "--version"}, scratch, []string{scratch}, []string{exe})
-	switch {
-	case boxErr != nil:
-		// The boundary itself refused construction, or the platform tool is
-		// unusable: the probe cannot conclude either way, and a host-side
-		// direct run never substitutes for the sandbox self-check.
-		obs.State, obs.Reason = p.ObservationUnknown, p.CapabilityReasonProbeFailed
-	default:
-		sandboxOut, sandboxErrText, sandboxErr := boundedCommand(ctx, boxed, scratch, env)
-		switch {
-		case sandboxErr == nil:
-			obs.State = p.ObservationAvailable
-			obs.Sandbox = &p.SandboxObservation{State: p.ObservationAvailable}
-			// The version is reported only for a CLI the sandbox actually
-			// launched, and only from that sandboxed run's own output.
-			obs.Version = sanitizeVersion(sandboxOut)
-		case isDeadline(sandboxErr):
-			obs.State, obs.Reason = p.ObservationUnavailable, p.CLIReasonTimeout
-			obs.Sandbox = &p.SandboxObservation{State: p.ObservationUnavailable, Reason: p.CLIReasonTimeout}
-		case sandboxApplyRefused(sandboxErrText):
-			// The platform denied applying the isolation boundary itself
-			// (e.g. a nested sandbox_apply denial): on this Runner the CLI
-			// cannot be launched under the boundary, which is exactly the
-			// #1024 conclusion — unavailable with the fixed sandbox reason,
-			// never a host-side direct run standing in for the self-check.
-			obs.State, obs.Reason = p.ObservationUnavailable, p.CLIReasonSandboxRefused
-			obs.Sandbox = &p.SandboxObservation{State: p.ObservationUnavailable, Reason: p.CLIReasonSandboxRefused}
-		default:
-			// Exec-start failure or nonzero exit inside the working
-			// boundary: the sandbox could not launch this CLI (#1024).
-			obs.State, obs.Reason = p.ObservationUnavailable, p.CLIReasonSandboxRefused
-			obs.Sandbox = &p.SandboxObservation{State: p.ObservationUnavailable, Reason: p.CLIReasonSandboxRefused}
-		}
-	}
-	// The metadata hook gets its own derived bound inside the pass budget,
-	// so a slow CLI's auth/model discovery cannot consume the whole pass or
-	// starve another CLI's probe.
-	metaCtx, cancelMeta := context.WithTimeout(ctx, cliMetadataBound)
-	auth, models := probeCLIModelMetadata(metaCtx, name, exe)
-	cancelMeta()
-	obs.Auth = auth
-	return obs, sanitizeModelNames(models)
-}
-
-// cliMetadataBound bounds one CLI's auth/model metadata call (the hook
-// carries its own, tighter, internal bound too).
-const cliMetadataBound = 2500 * time.Millisecond
-
-// probeCLIPaths walks the declared cli_paths in configuration order: each
-// declaration resolves through ResolveDeclaredPath, an existing binary or
-// directory resolves into the actual known CLI probe it names (custom
-// declarations override PATH), and every observation reports by kind and
-// zero-based index. The declared path itself never travels.
-func probeCLIPaths(ctx context.Context, cfg Config, home string, targets map[string]string) []p.PathObservation {
-	var out []p.PathObservation
-	for i, decl := range cfg.declaredProbePaths(p.PathKindCLI) {
-		obs := p.PathObservation{Kind: p.PathKindCLI, Index: i}
-		resolved, err := ResolveDeclaredPath(decl, home)
-		if err != nil {
-			obs.State, obs.Reason = p.ObservationUnavailable, p.CLIReasonPathInvalid
-			out = append(out, obs)
+// cliPathObservations turns the planned cli_paths declarations and the
+// per-executable sandbox version probes into the path observations: each
+// declaration reports the tools it resolved to, and every PathTool.Version
+// comes from that declaration's OWN executable's probe result — never a
+// different declaration's or the PATH binary's version. A declaration whose
+// executable probe timed out reports unavailable/timeout.
+func cliPathObservations(plans []cliPathPlan, versionProbes map[string]*sandboxVersionProbe) []p.PathObservation {
+	out := make([]p.PathObservation, 0, len(plans))
+	for _, pl := range plans {
+		if pl.obs.State != "" {
+			// Already concluded invalid at plan time (path-invalid).
+			out = append(out, pl.obs)
 			continue
 		}
-		info, statErr := os.Stat(resolved)
-		if statErr != nil || !info.Mode().IsRegular() && !info.IsDir() {
-			obs.State, obs.Reason = p.ObservationUnavailable, p.CLIReasonPathInvalid
-			out = append(out, obs)
-			continue
-		}
-		names := knownCLIsAt(resolved, info.IsDir())
-		for _, name := range names {
-			targets[name] = resolved
-		}
+		obs := pl.obs
 		obs.State = p.ObservationAvailable
-		for _, name := range names {
-			obs.Tools = append(obs.Tools, p.PathTool{Name: name})
+		timedOut := false
+		for _, c := range pl.execs {
+			tool := p.PathTool{Name: c.cli}
+			if vp := versionProbes[c.exe]; vp != nil {
+				if vp.state == p.ObservationUnavailable && vp.reason == p.CLIReasonTimeout {
+					timedOut = true
+				}
+				if vp.state == p.ObservationAvailable {
+					tool.Version = vp.version
+				}
+			}
+			obs.Tools = append(obs.Tools, tool)
+		}
+		if timedOut {
+			obs.State, obs.Reason = p.ObservationUnavailable, p.CLIReasonTimeout
+			obs.Tools = nil
 		}
 		out = append(out, obs)
 	}
 	return out
 }
 
+// sandboxVersionProbe is the outcome of one CLI executable's sandboxed
+// `--version` self-check: the CLI availability verdict, the version from
+// that same sandboxed run, and the sandbox sub-observation. It is the only
+// probe of an AI CLI executable: never a host-side direct run.
+type sandboxVersionProbe struct {
+	state, reason string
+	version       string
+	sandbox       *p.SandboxObservation
+}
+
+// probeExecutables runs the sandboxed `--version` self-check once per
+// distinct executable path, concurrently and bounded by the pass context.
+func probeExecutables(ctx context.Context, execs map[string]bool) map[string]*sandboxVersionProbe {
+	out := make(map[string]*sandboxVersionProbe, len(execs))
+	var mu sync.Mutex
+	sem := make(chan struct{}, cliProbeParallel)
+	var wg sync.WaitGroup
+	for exe := range execs {
+		wg.Add(1)
+		go func(exe string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			vp := probeSandboxVersion(ctx, exe)
+			mu.Lock()
+			out[exe] = vp
+			mu.Unlock()
+		}(exe)
+	}
+	wg.Wait()
+	return out
+}
+
+// probeSandboxVersion probes one resolved CLI executable: one bounded
+// `--version` run inside the Runner's real platform sandbox (#1024) for
+// launchability and the version. The sandbox is the only judge of
+// availability: an available CLI is one the sandbox actually launched, the
+// version comes from that same sandboxed run, and a host-side direct run
+// never substitutes for the sandbox self-check (it would both contradict the
+// sandbox verdict and execute the binary unconfined).
+func probeSandboxVersion(ctx context.Context, exe string) *sandboxVersionProbe {
+	unknown := &sandboxVersionProbe{state: p.ObservationUnknown, reason: p.CapabilityReasonProbeFailed}
+	scratch, err := os.MkdirTemp("", "cvcliprobe-")
+	if err != nil {
+		return unknown
+	}
+	defer os.RemoveAll(scratch)
+	env := probeEnv(scratch, exe)
+
+	boxed, boxErr := team.SandboxArgvRead([]string{exe, "--version"}, scratch, []string{scratch}, []string{exe})
+	if boxErr != nil {
+		// The boundary itself refused construction, or the platform tool is
+		// unusable: the probe cannot conclude either way, and a host-side
+		// direct run never substitutes for the sandbox self-check.
+		return unknown
+	}
+	sandboxOut, _, sandboxErr := boundedCommand(ctx, boxed, scratch, env)
+	switch {
+	case sandboxErr == nil:
+		// The version is reported only for a CLI the sandbox actually
+		// launched, and only from that sandboxed run's own output.
+		return &sandboxVersionProbe{
+			state:   p.ObservationAvailable,
+			version: sanitizeVersion(sandboxOut),
+			sandbox: &p.SandboxObservation{State: p.ObservationAvailable},
+		}
+	case isDeadline(sandboxErr):
+		return &sandboxVersionProbe{
+			state: p.ObservationUnavailable, reason: p.CLIReasonTimeout,
+			sandbox: &p.SandboxObservation{State: p.ObservationUnavailable, Reason: p.CLIReasonTimeout},
+		}
+	default:
+		// Exec-start failure, a nonzero exit inside the working boundary, or
+		// the platform denying the isolation boundary itself (e.g. a nested
+		// sandbox_apply denial): on this Runner the CLI cannot be launched
+		// under the boundary, which is exactly the #1024 conclusion —
+		// unavailable with the fixed sandbox reason, never a host-side
+		// direct run standing in for the self-check.
+		return &sandboxVersionProbe{
+			state: p.ObservationUnavailable, reason: p.CLIReasonSandboxRefused,
+			sandbox: &p.SandboxObservation{State: p.ObservationUnavailable, Reason: p.CLIReasonSandboxRefused},
+		}
+	}
+}
+
+// cliMetadataBound bounds one CLI's auth/model metadata call (the hook
+// carries its own, tighter, internal bound too).
+const cliMetadataBound = 2500 * time.Millisecond
+
+// cliExecutable is one known AI CLI a cli path declaration resolved to.
+type cliExecutable struct {
+	cli string // trusted protocol CLI identifier
+	exe string // the concrete executable the declaration names
+}
+
+// cliPathPlan is one declared cli_paths entry resolved locally before any
+// command runs: the declaration's state when it cannot name a CLI (invalid,
+// missing, unusable) or the concrete executables it names.
+type cliPathPlan struct {
+	obs   p.PathObservation
+	execs []cliExecutable
+}
+
+// planCLIPaths walks the declared cli_paths in configuration order without
+// running anything: each declaration resolves through ResolveDeclaredPath,
+// an existing executable file or a directory holding known CLI executables
+// resolves into the concrete executable path(s) it names, and every plan
+// reports by kind and zero-based index. The declared path itself never
+// travels.
+func planCLIPaths(cfg Config, home string) []cliPathPlan {
+	var out []cliPathPlan
+	for i, decl := range cfg.declaredProbePaths(p.PathKindCLI) {
+		pl := cliPathPlan{obs: p.PathObservation{Kind: p.PathKindCLI, Index: i}}
+		invalid := func() cliPathPlan {
+			pl.obs.State, pl.obs.Reason = p.ObservationUnavailable, p.CLIReasonPathInvalid
+			return pl
+		}
+		resolved, err := ResolveDeclaredPath(decl, home)
+		if err != nil {
+			out = append(out, invalid())
+			continue
+		}
+		info, statErr := os.Stat(resolved)
+		if statErr != nil {
+			out = append(out, invalid())
+			continue
+		}
+		switch {
+		case info.IsDir():
+			pl.execs = cliExecutablesInDir(resolved)
+		case info.Mode().IsRegular():
+			if name, ok := knownCLIBasename(filepath.Base(resolved)); ok {
+				if isExecutableFile(resolved) {
+					pl.execs = []cliExecutable{{cli: name, exe: resolved}}
+				} else {
+					out = append(out, invalid())
+					continue
+				}
+			}
+		default:
+			out = append(out, invalid())
+			continue
+		}
+		out = append(out, pl)
+	}
+	return out
+}
+
+// knownCLIBasename maps a file basename to a trusted AI CLI identifier.
+func knownCLIBasename(base string) (string, bool) {
+	for _, name := range []string{p.CLIToolClaude, p.CLIToolCodex, p.CLIToolPi} {
+		if strings.EqualFold(base, name) {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// isExecutableFile reports whether path is a regular executable file after
+// following symlinks (os.Stat): a symlinked install resolves to its real
+// target and the target must be an executable regular file.
+func isExecutableFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0
+}
+
+// cliExecutablesInDir reports the trusted CLI executables directly inside a
+// declared directory: each `<dir>/<name>` (case-insensitive match on the
+// entry name, so a case-sensitive filesystem still finds `Codex`) must be an
+// executable regular file after symlink resolution. Order is the protocol's
+// fixed CLI order.
+func cliExecutablesInDir(dir string) []cliExecutable {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var out []cliExecutable
+	for _, name := range []string{p.CLIToolClaude, p.CLIToolCodex, p.CLIToolPi} {
+		for _, ent := range entries {
+			if !strings.EqualFold(ent.Name(), name) {
+				continue
+			}
+			exe := filepath.Join(dir, ent.Name())
+			if isExecutableFile(exe) {
+				out = append(out, cliExecutable{cli: name, exe: exe})
+			}
+			break
+		}
+	}
+	return out
+}
+
 // probeToolchainPaths walks the declared toolchain_paths in configuration
-// order. A toolchain path is a development-tool directory: it is probed
-// only for the supported development tools (never for an AI CLI identity),
-// and each found tool reports a sanitized version under a bounded,
-// concurrent schedule.
+// order. A toolchain path is a development-tool directory: only the fixed
+// supported development tools are probed, at their concrete `<dir>/<name>`
+// paths (os.Stat follows a symlink such as a JDK's `java` link; the
+// directory is never listed or truncated), never as an AI CLI identity. Each
+// found tool reports its sanitized version from its own version argv, look
+// at stdout first and stderr otherwise (`java -version` writes to stderr).
+//
+// The tool version runs are unconfined by design: these are development
+// tools outside the AI CLI sandbox self-check, and a JDK cannot run inside
+// the macOS boundary without granting its whole installation. They run with
+// the same minimal probe environment (a probe-local HOME/TMPDIR and the
+// tool's own directory), so no ambient credential reaches them.
+//
+// A tool version run that hits the probe bound makes the declaration report
+// unavailable/timeout: the path cannot be concluded within the bound.
 func probeToolchainPaths(ctx context.Context, cfg Config, home string) []p.PathObservation {
 	var out []p.PathObservation
 	for i, decl := range cfg.declaredProbePaths(p.PathKindToolchain) {
@@ -290,98 +510,77 @@ func probeToolchainPaths(ctx context.Context, cfg Config, home string) []p.PathO
 			out = append(out, obs)
 			continue
 		}
-		entries, readErr := os.ReadDir(resolved)
-		if readErr != nil {
+
+		var found []devToolSpec
+		for _, spec := range supportedDevTools {
+			if isExecutableFile(filepath.Join(resolved, spec.name)) {
+				found = append(found, spec)
+			}
+		}
+		obs.State = p.ObservationAvailable
+		if len(found) == 0 {
+			out = append(out, obs)
+			continue
+		}
+
+		scratch, err := os.MkdirTemp("", "cvcliprobe-")
+		if err != nil {
 			obs.State, obs.Reason = p.ObservationUnavailable, p.CLIReasonPathInvalid
 			out = append(out, obs)
 			continue
 		}
-		if len(entries) > maxPathEntries {
-			entries = entries[:maxPathEntries]
-		}
-		var found []string
-		for _, ent := range entries {
-			name := ent.Name()
-			if !supportedDevTools[name] || ent.IsDir() {
-				continue
-			}
-			if st, err := ent.Info(); err == nil && st.Mode()&0o111 != 0 {
-				found = append(found, name)
-			}
-		}
-		sort.Strings(found)
-		obs.State = p.ObservationAvailable
-		if len(found) > 0 {
-			scratch, err := os.MkdirTemp("", "cvcliprobe-")
-			if err != nil {
-				out = append(out, obs)
-				continue
-			}
-			env := probeEnv(scratch, filepath.Join(resolved, found[0]))
-			sem := make(chan struct{}, cliProbeParallel)
-			var wg sync.WaitGroup
-			var mu sync.Mutex
-			versions := map[string]string{}
-			for _, name := range found {
-				wg.Add(1)
-				go func(name string) {
-					defer wg.Done()
-					sem <- struct{}{}
-					defer func() { <-sem }()
-					outText, _, err := boundedCommand(ctx, []string{filepath.Join(resolved, name), "--version"}, scratch, env)
-					if err != nil {
-						return // a tool that refuses --version reports a name only
-					}
-					if v := sanitizeVersion(outText); v != "" {
+		env := probeEnv(scratch, filepath.Join(resolved, found[0].name))
+		sem := make(chan struct{}, cliProbeParallel)
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		versions := map[string]string{}
+		timedOut := false
+		for _, spec := range found {
+			wg.Add(1)
+			go func(spec devToolSpec) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				exe := filepath.Join(resolved, spec.name)
+				stdout, stderr, err := boundedCommand(ctx, append([]string{exe}, spec.args...), scratch, env)
+				if err != nil {
+					if isDeadline(err) {
 						mu.Lock()
-						versions[name] = v
+						timedOut = true
 						mu.Unlock()
 					}
-				}(name)
-			}
-			wg.Wait()
-			os.RemoveAll(scratch)
-			for _, name := range found {
-				obs.Tools = append(obs.Tools, p.PathTool{Name: name, Version: versions[name]})
-			}
+					return // a tool that refuses its version argv reports a name only
+				}
+				if v := versionFromOutput(stdout, stderr); v != "" {
+					mu.Lock()
+					versions[spec.name] = v
+					mu.Unlock()
+				}
+			}(spec)
+		}
+		wg.Wait()
+		os.RemoveAll(scratch)
+		if timedOut {
+			obs.State, obs.Reason = p.ObservationUnavailable, p.CLIReasonTimeout
+			out = append(out, obs)
+			continue
+		}
+		for _, spec := range found {
+			obs.Tools = append(obs.Tools, p.PathTool{Name: spec.name, Version: versions[spec.name]})
 		}
 		out = append(out, obs)
 	}
 	return out
 }
 
-// knownCLIsAt reports the trusted AI CLI identifiers one declared cli path
-// resolves to: a file names itself, a directory yields the trusted CLI
-// executables directly inside it, in the protocol's fixed CLI order.
-func knownCLIsAt(resolved string, dir bool) []string {
-	var names []string
-	if !dir {
-		base := strings.ToLower(filepath.Base(resolved))
-		for _, name := range []string{p.CLIToolClaude, p.CLIToolCodex, p.CLIToolPi} {
-			if base == name {
-				return []string{name}
-			}
-		}
-		return nil
+// versionFromOutput picks the logical version line from a command's output:
+// the first non-empty line of stdout, else the first non-empty line of
+// stderr (`java -version` writes there), sanitized.
+func versionFromOutput(stdout, stderr string) string {
+	if v := sanitizeVersion(stdout); v != "" {
+		return v
 	}
-	entries, err := os.ReadDir(resolved)
-	if err != nil {
-		return nil
-	}
-	if len(entries) > maxPathEntries {
-		entries = entries[:maxPathEntries]
-	}
-	for _, name := range []string{p.CLIToolClaude, p.CLIToolCodex, p.CLIToolPi} {
-		for _, ent := range entries {
-			if strings.EqualFold(ent.Name(), name) {
-				if st, err := ent.Info(); err == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0 {
-					names = append(names, name)
-				}
-				break
-			}
-		}
-	}
-	return names
+	return sanitizeVersion(stderr)
 }
 
 // probeEnv is the minimal probe environment: the probed CLI's own directory
@@ -398,8 +597,10 @@ func probeEnv(scratch, exe string) []string {
 
 // boundedCommand runs one probe command under its own tight bound, waiting
 // for WaitDelay after the bound so a child holding its pipes can never hang
-// the pass. Stdout is captured through a bounded writer; stderr is
-// discarded: nothing untrusted ever leaves the probe process.
+// the pass. Both streams are captured through bounded writers — the version
+// output of a tool may be on stdout or stderr — and nothing untrusted ever
+// leaves the probe process: the captured text is only ever reduced to a
+// sanitized version token.
 func boundedCommand(ctx context.Context, argv []string, dir string, env []string) (string, string, error) {
 	attempt, cancel := context.WithTimeout(ctx, cliCommandBound)
 	defer cancel()
@@ -416,30 +617,27 @@ func boundedCommand(ctx context.Context, argv []string, dir string, env []string
 	return stdout.buf.String(), stderr.buf.String(), err
 }
 
-// sandboxApplyRefused reports whether a failed sandboxed run failed because
-// the platform denied the isolation boundary itself (the isolation tool
-// could not apply its profile, e.g. nested isolation denied by the host) —
-// a probe that cannot conclude, not a CLI the sandbox refused. The check
-// matches a fixed substring of the isolation tool's own diagnostic; no raw
-// output is ever emitted.
-func sandboxApplyRefused(stderr string) bool {
-	return strings.Contains(stderr, "sandbox_apply")
-}
-
 // isDeadline reports whether err is the probe's own bound elapsing.
 func isDeadline(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
 }
 
 // sanitizeVersion reduces raw command output to a wire-safe single-line
-// version token: the first line only, control characters dropped, at most
-// versionMaxBytes, and never anything structurally shaped like a path.
-// Anything else becomes an omitted version — raw external output is never
-// emitted.
+// version token: the first non-empty line only (leading blank lines are
+// skipped), control characters dropped, at most versionMaxBytes, and never
+// anything structurally shaped like a path. Anything else becomes an
+// omitted version — raw external output is never emitted.
 func sanitizeVersion(raw string) string {
 	line := raw
-	if i := strings.IndexByte(line, '\n'); i >= 0 {
-		line = line[:i]
+	for {
+		if i := strings.IndexByte(line, '\n'); i >= 0 {
+			if strings.TrimSpace(line[:i]) == "" {
+				line = line[i+1:]
+				continue
+			}
+			line = line[:i]
+		}
+		break
 	}
 	line = strings.TrimPrefix(line, "\r")
 	line = strings.TrimSpace(line)
