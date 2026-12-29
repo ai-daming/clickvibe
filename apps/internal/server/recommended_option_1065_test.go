@@ -154,8 +154,19 @@ func TestPersistedHoldOptionReply(t *testing.T) {
 	// A second click on the answered question with a different choice
 	// conflicts; the delivered answer stays the outcome. The hold is
 	// re-armed to model the lost-response window: the answer already
-	// landed, the ask still waits.
-	if err := d.save(ctx, pr, id); err != nil {
+	// landed, the ask still waits. The successful reply advanced the same
+	// decision ref, so the stale copy's revision would fail update-ref's
+	// compare-and-swap; re-read the latest revision and facts, then reset
+	// the hold fields this scenario needs.
+	fresh, err := readDecision(ctx, pr, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh.Hold = "needs_input"
+	fresh.Detail = string(p.ResultNeedsInput) + ": 选哪个？"
+	fresh.Result = &p.ResultFact{Kind: p.ResultNeedsInput, Detail: "选哪个？", WaitID: "ask-p"}
+	fresh.ResultQuestionWait = true
+	if err := fresh.save(ctx, pr, id); err != nil {
 		t.Fatal(err)
 	}
 	before := append([]p.Comment(nil), f.comments[id]...)
