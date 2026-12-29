@@ -368,7 +368,12 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 	case proof == proofWritten:
 		w.Rewrite = false
 	}
+	// A proved environment gap (#1024) opens its own backoff chain: the
+	// env kind never inherits the ordinary failure count it interrupts,
+	// and a later ordinary failure never inherits the env chain's count —
+	// entering or leaving the env kind restarts the count at zero.
 	wasCI := w.isCI()
+	wasEnv := !wasCI && w.Kind == "env"
 	if approval {
 		w.Approval = true
 	}
@@ -392,6 +397,8 @@ func (s *Server) armWaitUntil(ctx context.Context, pr p.Project, i p.Issue, d *d
 		}
 	} else if wasCI {
 		w.CIPolls, w.Count = w.Count, 0
+	} else if !wasCI && wasEnv != (kind == "env") {
+		w.Count = 0
 	}
 	w.Count++
 	if w.Count > limit {

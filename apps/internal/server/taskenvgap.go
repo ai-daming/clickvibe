@@ -61,8 +61,17 @@ type taskEnvGap struct {
 //   - the result is exactly the dedicated disposition — status "wait"
 //     with no interruption payload and no ready payload mixed in;
 //   - the report is structurally valid on the task scope and binds to the
-//     lease's exact dispatch baseline; its head is the lease's carried
-//     head or a head the Server's own progress ref has already confirmed;
+//     lease's exact dispatch baseline; its head proves the round's exact
+//     state: it equals the lease's carried head (the report affirms that
+//     nothing exists beyond the dispatched state — the not-started proof;
+//     a lease that carried no head proves it through the pre-start stage
+//     alone), or it is a head the Server's own progress ref has already
+//     confirmed (the confirmed-handoff proof). An empty head on a lease
+//     that carried one, and any other unverifiable head, is the
+//     unconfirmed form: a run interrupted mid-check carried a live
+//     workspace, so only a named head proves the state — the settlement
+//     keeps the conservative path, the scene stays with the Runner, and
+//     no lossless recovery is claimed;
 //   - when it names a check, that check exists and its current argv
 //     digest matches;
 //   - the stage is one of the positively provable categories: the four
@@ -87,12 +96,17 @@ func (s *Server) provedTaskEnvGap(ctx context.Context, pr p.Project, j p.Job, r 
 		return nil
 	}
 	// The head binding accepts only heads the Server can verify from its
-	// own records: the lease's carried head, or a commit its own progress
-	// ref has already confirmed. A progress read failure is a failed
-	// proof, never a granted exemption. An empty head is the unconfirmed
-	// form: the report claims no lossless recovery and the settlement
-	// adopts nothing from it.
-	if m.Head != "" && m.Head != j.Head && !confirmedProgressHead(ctx, pr, j, m.Head) {
+	// own records: the lease's carried head — which may itself be empty
+	// when the dispatch carried nothing and the report names a pre-start
+	// stage — or a commit its own progress ref has already confirmed. A
+	// progress read failure is a failed proof, never a granted exemption.
+	if m.Head != j.Head && !confirmedProgressHead(ctx, pr, j, m.Head) {
+		return nil
+	}
+	// A running-check gap interrupted a live workspace: an empty head
+	// proves nothing about what the run already produced, so it never
+	// proves the not-started form even on a head-less lease.
+	if m.Head == "" && m.ArgvDigest != "" {
 		return nil
 	}
 	if m.ArgvDigest != "" {
@@ -126,11 +140,11 @@ func taskEnvGapReason(pr p.Project, m *p.EnvMissing) string {
 	var b strings.Builder
 	b.WriteString("已核实的执行环境缺项")
 	if m.ArgvDigest != "" && m.CheckIndex < len(pr.Checks) {
+		// The reason names the check by its position only: the configured
+		// argv never enters the user-facing line.
 		b.WriteString("，第 ")
 		b.WriteString(strconv.Itoa(m.CheckIndex + 1))
-		b.WriteString(" 项检查（")
-		b.WriteString(strings.Join(pr.Checks[m.CheckIndex], " "))
-		b.WriteString("）无法启动")
+		b.WriteString(" 项检查无法启动")
 	}
 	if m.Tool != "" {
 		b.WriteString("，涉及 ")
@@ -168,6 +182,56 @@ func (s *Server) taskEnvGapSettle(ctx context.Context, pr p.Project, key string,
 	return s.release(ctx, key, i, d)
 }
 
+// taskEnvGapSkip reports whether the proved environment gap (#1024)
+// skips this polling machine outright: it is the machine the fresh record
+// names, and its current poll observation affirms the unchanged
+// environment, or — without an affirming observation — its environment
+// backoff is still live and paces its repetitions. Any other machine, any
+// stale record and any changed configuration never skip.
+func (s *Server) taskEnvGapSkip(ctx context.Context, pr p.Project, d *decision) bool {
+	if d.EnvGap == nil || d.Wait == nil || d.Wait.Kind != "env" || !s.taskEnvGapFresh(ctx, pr, d) {
+		return false
+	}
+	runner := claimRunnerOf(ctx)
+	if taskEnvGapBlock(pr, d, runner, claimObservationOf(ctx)) != "" {
+		return true
+	}
+	return runner.id == d.EnvGap.RunnerID && waiting(d, s.now())
+}
+
+// taskEnvGapFrees reports whether the proved environment gap (#1024)
+// releases a prepared admission from the ordinary wait check: on a fresh
+// record the environment backoff never holds any machine other than the
+// one the record names, and that machine never reaches admission while
+// its pacing wait is live.
+func (s *Server) taskEnvGapFrees(ctx context.Context, pr p.Project, d *decision) bool {
+	if d.Wait == nil || d.Wait.Kind != "env" {
+		return false
+	}
+	if d.EnvGap == nil || !s.taskEnvGapFresh(ctx, pr, d) {
+		return true
+	}
+	return claimRunnerOf(ctx).id != d.EnvGap.RunnerID
+}
+
+// taskEnvGapFresh reports whether the recorded gap still binds the live
+// round (#1024): the configured check the record names still carries the
+// recorded argv digest, and the project base still sits on the recorded
+// one. A moved base, a changed check configuration, or a failed base read
+// all read as stale: the record is then inert and the issue re-judges
+// normally — a failed read is a stale gate, never a granted block.
+func (s *Server) taskEnvGapFresh(ctx context.Context, pr p.Project, d *decision) bool {
+	g := d.EnvGap
+	if g == nil {
+		return false
+	}
+	if g.ArgvDigest != "" && (g.CheckIndex >= len(pr.Checks) || p.EnvMissingArgvDigest(pr.Checks[g.CheckIndex]) != g.ArgvDigest) {
+		return false
+	}
+	base, err := s.projectBase(ctx, pr)
+	return err == nil && base == g.Base
+}
+
 // taskEnvGapBlock reports why the polling machine must not receive this
 // issue right now (#1024): it is the machine whose proved gap is still
 // the live environment backoff, and its current poll observation
@@ -176,7 +240,8 @@ func (s *Server) taskEnvGapSettle(ctx context.Context, pr p.Project, key string,
 // tool such as git names a Runner-local fact no observation carries), or
 // with any changed fact, the gate never blocks: another machine, a
 // recovered environment or a changed configuration is the only way
-// forward, and the persisted backoff alone keeps the repetition paced.
+// forward. The record's binding freshness is taskEnvGapFresh's own
+// judgment; the gate runs only on a fresh record.
 func taskEnvGapBlock(pr p.Project, d *decision, runner runnerIdentity, obs *p.EnvObservation) string {
 	g := d.EnvGap
 	if g == nil || runner.id == "" || g.RunnerID != runner.id {

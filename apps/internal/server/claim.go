@@ -355,14 +355,22 @@ func (s *Server) dispatchCandidate(ctx context.Context, pr p.Project, i p.Issue,
 		unlock()
 		return p.Job{}, nil
 	}
-	if !admits(pr, i) || s.issueLeaseKey(pr.Name, i.ID) != expiredKey || waiting(&d, s.now()) {
+	if !admits(pr, i) || s.issueLeaseKey(pr.Name, i.ID) != expiredKey {
 		unlock()
 		return p.Job{}, nil
 	}
-	// A proved environment gap (#1024) may hold this issue back from the
-	// one machine whose unchanged environment the record affirms; every
-	// other machine and every changed environment passes normally.
-	if taskEnvGapBlock(pr, &d, claimRunnerOf(ctx), claimObservationOf(ctx)) != "" {
+	// A proved environment gap (#1024) never holds the issue for every
+	// machine: on a fresh record it skips only the one machine the record
+	// names — by its own affirming observation, or by the environment
+	// chain pacing that machine's repetitions — and every other machine,
+	// every stale record and every changed configuration dispatches
+	// immediately, the live environment wait notwithstanding.
+	gapLive := d.Wait != nil && d.Wait.Kind == "env"
+	if s.taskEnvGapSkip(ctx, pr, &d) {
+		unlock()
+		return p.Job{}, nil
+	}
+	if waiting(&d, s.now()) && !gapLive {
 		unlock()
 		return p.Job{}, nil
 	}
@@ -518,7 +526,12 @@ func (s *Server) admitPrepared(ctx context.Context, j p.Job, rev, expiredKey str
 	if err != nil {
 		return err
 	}
-	if d.revision != rev || d.Hold != "" || (d.Delivery != nil && d.Delivery.Pending != "") || waiting(&d, s.now()) {
+	// A proved environment gap (#1024) never voids another machine's
+	// prepared admission: on a fresh record the environment backoff holds
+	// only the machine the record names, and that machine never reaches
+	// admission while its pacing wait is live. Any other waiting state
+	// loses the claim exactly as before.
+	if d.revision != rev || d.Hold != "" || (d.Delivery != nil && d.Delivery.Pending != "") || (waiting(&d, s.now()) && !s.taskEnvGapFrees(ctx, j.Project, &d)) {
 		return errClaimLost
 	}
 	if expiredKey == "" {
