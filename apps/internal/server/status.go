@@ -538,6 +538,15 @@ func (s *Server) availableIssueCount(ctx context.Context, name string, issues []
 		if it.Status != "available" {
 			continue
 		}
+		// The one-column rule of the shared snapshot: a lease still visible
+		// in this same capture renders as an active Team — including a lease
+		// released inside its window, which keeps the release-transition
+		// visibility — so its issue must not also count as available on the
+		// same refresh. An expired lease is dropped from the snapshot and so
+		// returns to available here exactly as the item view renders it.
+		if snapLease(snap, name, i.ID).Job.Claim != "" {
+			continue
+		}
 		// Issue #982 non-goal: an issue with a confirmed open dependency is
 		// already waiting on it, before any claim has ever evaluated it, so
 		// it never counts as 排队待领取. Claim's own read-only eligibility
