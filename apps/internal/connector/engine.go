@@ -75,11 +75,6 @@ type Turn struct {
 	// partial and interrupted ones, so an adapter binds its card patch to
 	// exactly that group's receipt instead of a conversation-wide latest.
 	StartGroupID string `json:"start_group_id,omitempty"`
-	// AnsweredQuestion (#1065) is the persisted needs_input question this
-	// turn's reply answered (its verified wait identity), so the answer card
-	// can offer the original question's explicit choices again while the
-	// same hold is still being waited on. Empty for every other turn.
-	AnsweredQuestion string `json:"answered_question,omitempty"`
 }
 
 // ConvView is an owner-readable snapshot of a conversation.
@@ -536,17 +531,6 @@ func (e *Engine) boundTurnLocked(ctx context.Context, conv *conversation, reqID,
 			return Turn{}, err
 		}
 	}
-	// #1065: remember the persisted question this reply answers, when the
-	// bound conversation's issue is still held on that exact wait, so the
-	// refreshed status card re-offers that question's choices.
-	answeredQuestion := ""
-	if waitID != nil {
-		if cur, rerr := e.desk.Item(ctx, project, issue); rerr == nil && cur.Status == "needs_input" &&
-			cur.Result != nil && cur.Result.Kind == protocol.ResultNeedsInput && cur.Result.WaitID != "" &&
-			cur.Result.WaitID == *waitID {
-			answeredQuestion = *waitID
-		}
-	}
 	commentErr := e.desk.Comment(ctx, project, issue, protocol.Comment{Role: "user", Text: text, RequestID: round, ExpectedWaitID: waitID})
 	if commentErr != nil {
 		// A locally decidable refusal from the desk (#876 reply guard, e.g. a
@@ -570,7 +554,6 @@ func (e *Engine) boundTurnLocked(ctx context.Context, conv *conversation, reqID,
 		known = item
 	}
 	turn, err := e.finishBoundTurn(ctx, conv, key, round, atts, known)
-	turn.AnsweredQuestion = answeredQuestion
 	return turn, err
 }
 

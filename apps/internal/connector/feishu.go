@@ -722,20 +722,11 @@ func (h *feishuHub) process(job fsJob) {
 			}
 			h.eng.mu.Unlock()
 		}
-		// #1065: the card rendered right after a reply to a persisted
-		// needs_input question re-offers that question's choices while the
-		// same wait is still current; every other card keeps its legacy path.
-		ch := questionChoices{}
-		if turn.AnsweredQuestion != "" && turn.Item != nil && turn.Item.Status == "needs_input" {
-			ch = h.persistedChoicesFor(ctx, *turn.Item, turn.AnsweredQuestion)
-		}
-		if ch.QuestionID != "" {
-			if _, err := h.sendCard(ctx, root, "feishu-"+job.MsgID, *turn.Item, ch); err != nil {
-				h.logf("飞书工单操作卡片未确认送达 %s", errMessage(err, h.secrets))
-			}
-		} else {
-			h.actions(ctx, root, "feishu-"+job.MsgID, *turn.Item)
-		}
+		// #1065: the refreshed card resolves the persisted question's choices
+		// itself (sendCard → resolveCardChoices): choices re-offer only while
+		// the same needs_input hold is still current — an answered hold reads
+		// back moved on and keeps the legacy free-input card.
+		h.actions(ctx, root, "feishu-"+job.MsgID, *turn.Item)
 	}
 	// A converged discussion round adds the round-bound「开始开发」card;
 	// the token on it is the only one the engine will still accept.

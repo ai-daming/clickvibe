@@ -163,7 +163,12 @@ func (h *feishuHub) persistedChoicesFor(ctx context.Context, item protocol.Item,
 		return questionChoices{}
 	}
 	for _, c := range cs {
-		if c.Role != "lead" || c.RequestID != qid || !c.NeedsInput {
+		// The persisted match is the verified wait identity plus the Lead
+		// comment's RequestID and its explicit options. The live needs_input
+		// flag (Comment.NeedsInput) is never part of the stored comment wire
+		// format, so it must not gate the match here; proposals, approvals
+		// and other waits are already excluded by the item guards above.
+		if c.Role != "lead" || c.RequestID != qid {
 			continue
 		}
 		opts := protocol.NormalizeOptions(c.Options)

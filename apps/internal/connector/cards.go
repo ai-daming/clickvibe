@@ -55,7 +55,11 @@ type cardBind struct {
 }
 
 func (b cardBind) signed(secret string) cardBind {
-	raw, _ := json.Marshal(b) // Sig is omitted while empty, so it signs the fields alone
+	// Signing always covers the fields alone: any previous Sig (e.g. a bind
+	// already signed once by h.sign before an extra field was set) is
+	// cleared first, so signer and verifier marshal the same bytes.
+	b.Sig = ""
+	raw, _ := json.Marshal(b)
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write(raw)
 	b.Sig = hex.EncodeToString(mac.Sum(nil))
@@ -1129,27 +1133,20 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 			// Follow Engine.Act's sentinel mapping. An unknown outcome is
 			// never a definite failure: tell the operator to verify on the
 			// Web ticket instead of resubmitting, and record it as
-			// unconfirmed. Every other reply error means the server refused
-			// or failed the write before it landed, so the reply was not
-			// sent and the operator may retry through a fresh entry point.
-			// unknown; 409 is the write-time conflict that never landed.
+			// Only an explicit refusal (409 reply conflict) may assert the
+			// reply was not written. A timeout, a network error or any other
+			// unknown outcome keeps the existing unconfirmed wording: the
+			// operator verifies on the Web ticket instead of resubmitting.
 			var pe *phaseErr
-			if errors.As(actErr, &pe) {
-				if pe.Status == 503 {
-					report(auditUnconfirmed, errMessage(actErr, h.secrets), "reply result unknown")
-					fail("#"+b.Issue+" 答复待核实", "答复写入结果未确认，请勿重复提交；请前往 Web Console 这张工单核对原问题。"+errMessage(actErr, h.secrets))
-					return
-				}
-				if pe.Status == 409 {
-					reply := errMessage(actErr, h.secrets)
-					report(auditFailed, reply, "reply refused, not sent")
-					fail("#"+b.Issue+" 答复未发送", replyFailureText(reply, b.Action == "reply" && strings.TrimSpace(b.Option) != ""))
-					return
-				}
+			if errors.As(actErr, &pe) && pe.Status == 409 {
+				reply := errMessage(actErr, h.secrets)
+				report(auditFailed, reply, "reply refused, not sent")
+				fail("#"+b.Issue+" 答复未发送", replyFailureText(reply, strings.TrimSpace(b.Option) != ""))
+				return
 			}
 			reply := errMessage(actErr, h.secrets)
-			report(auditFailed, reply, "reply not sent")
-			fail("#"+b.Issue+" 答复未发送", replyFailureText(reply, b.Action == "reply" && strings.TrimSpace(b.Option) != ""))
+			report(auditUnconfirmed, reply, "reply result unknown")
+			fail("#"+b.Issue+" 答复待核实", "答复写入结果未确认，请勿重复提交；请前往 Web Console 这张工单核对原问题。"+reply)
 			return
 		}
 		report(auditFailed, errMessage(actErr, h.secrets), "desk action failed")

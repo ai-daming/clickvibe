@@ -413,7 +413,7 @@ func TestPersistedNeedsInputQuestionChoices1065(t *testing.T) {
 	item := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "needs_input",
 		Result: &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "w-1065", Question: "选哪个方案？"}})
 	if err := desk.Comment(context.Background(), "demo", "d1", protocol.Comment{Role: "lead", RequestID: "w-1065",
-		Text: "选哪个方案？", NeedsInput: true, Options: []string{" 方案A ", "方案B", ""}, RecommendedOption: "方案B"}); err != nil {
+		Text: "选哪个方案？", Options: []string{" 方案A ", "方案B", ""}, RecommendedOption: "方案B"}); err != nil {
 		t.Fatal(err)
 	}
 	// The existing status/action card flow (sendActions) is the entry: the
@@ -472,12 +472,17 @@ func TestPersistedChoicesNotAppliedToOrdinaryHolds1065(t *testing.T) {
 	h, desk := newCardHub(t, fake, t.TempDir())
 	// A Lead comment with options exists on the issue; only items whose own
 	// persisted fact names that wait may use it.
+	// A Lead comment with options exists on the issue; only items whose own
+	// persisted fact names that wait may use it. The comments use the real
+	// stored shape: the persisted comment wire format never encodes the live
+	// needs_input flag, so the match must rely on the Lead RequestID and the
+	// explicit options alone.
 	if err := desk.Comment(context.Background(), "demo", "d1", protocol.Comment{Role: "lead", RequestID: "w-1",
-		Text: "选哪个？", NeedsInput: true, Options: []string{"A", "B"}, RecommendedOption: "A"}); err != nil {
+		Text: "选哪个？", Options: []string{"A", "B"}, RecommendedOption: "A"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := desk.Comment(context.Background(), "demo", "d1", protocol.Comment{Role: "lead", RequestID: "p-1",
-		Text: "选哪个？", NeedsInput: true, Options: []string{"A", "B"}, RecommendedOption: "A"}); err != nil {
+		Text: "选哪个？", Options: []string{"A", "B"}, RecommendedOption: "A"}); err != nil {
 		t.Fatal(err)
 	}
 	cases := []struct {
@@ -556,11 +561,11 @@ func TestPersistedChoicesReadbackMovedOn1065(t *testing.T) {
 	item := cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "needs_input",
 		Result: &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "w-old", Question: "旧问题？"}})
 	if err := desk.Comment(context.Background(), "demo", "d1", protocol.Comment{Role: "lead", RequestID: "w-old",
-		Text: "旧问题？", NeedsInput: true, Options: []string{"A", "B"}, RecommendedOption: "A"}); err != nil {
+		Text: "旧问题？", Options: []string{"A", "B"}, RecommendedOption: "A"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := desk.Comment(context.Background(), "demo", "d1", protocol.Comment{Role: "lead", RequestID: "w-new",
-		Text: "新问题？", NeedsInput: true, Options: []string{"X", "Y"}, RecommendedOption: "Y"}); err != nil {
+		Text: "新问题？", Options: []string{"X", "Y"}, RecommendedOption: "Y"}); err != nil {
 		t.Fatal(err)
 	}
 	hd := &discussionItemDesk{mockDesk: desk, item: protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "d1"},
@@ -579,11 +584,12 @@ func TestPersistedChoicesReadbackMovedOn1065(t *testing.T) {
 	}
 }
 
-// Web-side reply on a persisted needs_input question: the turn reports the
-// question it answered, and the refreshed Feishu status card (the existing
-// post-reply card send) re-offers the question's choices only while the same
-// hold is still waiting; once the hold was answered/replaced the card goes
-// back to the legacy shape.
+// Web-side reply on a persisted needs_input question: the refreshed Feishu
+// status card (the existing post-reply actions send) resolves the hold's
+// choices itself through sendCard → resolveCardChoices — the choices re-offer
+// only while the same hold is still waiting; once answered/replaced the card
+// keeps the legacy free-input shape. No answered-question bookkeeping exists
+// on the turn.
 func TestPersistedNeedsInputWebReplyRefreshesChoices1065(t *testing.T) {
 	fake := newCardFake()
 	h, desk := newCardHub(t, fake, t.TempDir())
@@ -591,7 +597,7 @@ func TestPersistedNeedsInputWebReplyRefreshesChoices1065(t *testing.T) {
 	cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "needs_input",
 		Result: &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "w-1065", Question: "选哪个方案？"}})
 	if err := desk.Comment(context.Background(), "demo", "d1", protocol.Comment{Role: "lead", RequestID: "w-1065",
-		Text: "选哪个方案？", NeedsInput: true, Options: []string{"方案A", "方案B"}, RecommendedOption: "方案B"}); err != nil {
+		Text: "选哪个方案？", Options: []string{"方案A", "方案B"}, RecommendedOption: "方案B"}); err != nil {
 		t.Fatal(err)
 	}
 	w := "w-1065"
@@ -600,33 +606,40 @@ func TestPersistedNeedsInputWebReplyRefreshesChoices1065(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if turn.AnsweredQuestion != "w-1065" {
-		t.Fatalf("turn must report the persisted question it answered: %+v", turn.AnsweredQuestion)
-	}
-	ch := h.persistedChoicesFor(context.Background(), *turn.Item, turn.AnsweredQuestion)
-	if ch.QuestionID != "w-1065" || len(ch.forQuestion(*turn.Item)) != 2 || ch.Recommend != "方案B" {
-		t.Fatalf("refreshed card choices = %+v", ch)
-	}
-	if _, err := h.sendCard(context.Background(), "om_root1", "feishu-m1", *turn.Item, ch); err != nil {
+	// The existing post-reply actions send (the same call feishu.go makes)
+	// is the entry: the card re-offers the hold's choices while it waits.
+	if _, err := h.sendActions(context.Background(), "om_root1", "feishu-m1", *turn.Item); err != nil {
 		t.Fatal(err)
 	}
 	sent := waitChan(t, fake.cards)
+	requireUniqueButtonNames(t, sent.cardRaw)
 	binds, _ := choiceCardBinds(t, sent.cardRaw)
 	if b, ok := binds["reply\x00方案B"]; !ok || !b.verify("card-secret") || b.Status != "needs_input" || b.WaitID != "w-1065" {
 		t.Fatalf("refreshed card must carry a verifiable signed option for the same hold: %s", sent.cardRaw)
 	}
-	requireUniqueButtonNames(t, sent.cardRaw)
 
-	// A turn that answers no persisted question never reports one.
-	plain, err := h.eng.Talk(context.Background(), TalkInput{Project: "demo", Issue: "d1", User: "alice", Text: "普通补充"})
+	// Once the hold is answered (read-back moved on) the same path renders
+	// the legacy free-input card: choices never re-show after an answer.
+	patchItem(t, desk, "demo", "d1", func(it *protocol.Item) {
+		it.Status = "running"
+		it.Result = nil
+	})
+	answered, err := desk.Item(context.Background(), "demo", "d1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if plain.AnsweredQuestion != "" {
-		t.Fatalf("an unbound reply must not report an answered question: %+v", plain.AnsweredQuestion)
+	if ch := h.resolveCardChoices(context.Background(), answered, questionChoices{}); ch.QuestionID != "" {
+		t.Fatalf("an answered hold must not re-offer its choices: %+v", ch)
 	}
-	if got := h.persistedChoicesFor(context.Background(), *turn.Item, "w-other"); got.QuestionID != "" {
-		t.Fatalf("a different wait must not read the hold's choices: %+v", got)
+	if _, err := h.sendActions(context.Background(), "om_root1", "feishu-m2", answered); err != nil {
+		t.Fatal(err)
+	}
+	sent = waitChan(t, fake.cards)
+	if names, _, _ := optionButtons(t, sent.cardRaw); len(names) != 0 {
+		t.Fatalf("answered hold's card must not show option buttons: %s", sent.cardRaw)
+	}
+	if got := h.persistedChoicesFor(context.Background(), answered, "w-1065"); got.QuestionID != "" {
+		t.Fatalf("a different/moved-on read must not read the hold's choices: %+v", got)
 	}
 }
 
@@ -707,5 +720,42 @@ func TestRecommendedOptionScoping1065(t *testing.T) {
 	}
 	if m[3].RecommendedOption != "" {
 		t.Fatalf("a user answer never carries a recommendation: %+v", m[3])
+	}
+}
+
+// An option click whose write outcome is unknown (timeout, network error)
+// keeps the existing unconfirmed wording — it never asserts the reply was
+// not written, and the audit stays unconfirmed. Only an explicit 409
+// refusal says 未写入.
+func TestOptionClickUnknownOutcomeAsksVerify1065(t *testing.T) {
+	fake := newCardFake()
+	h, desk := newCardHub(t, fake, t.TempDir())
+	bindConv(t, h, "oc_g", "om_root1", "ou_a", "d1", false)
+	cardItem(t, desk, "demo", protocol.Item{Issue: protocol.Issue{ID: "d1"}, Status: "running",
+		QuestionID: "q-unk",
+		Result:     &protocol.ResultFact{Kind: protocol.ResultNeedsInput, WaitID: "q-unk", Question: "选哪个方案？"}})
+	h.notifyIssue(protocol.Item{Project: "demo", Issue: protocol.Issue{ID: "d1"}, Status: "running", QuestionID: "q-unk"},
+		protocol.Comment{Role: "lead", RequestID: "q-unk", Text: "选哪个方案？",
+			Options: []string{"方案A", "方案B"}, RecommendedOption: "方案A"})
+	binds, _ := choiceCardBinds(t, waitChan(t, fake.cards).cardRaw)
+	opt := binds["reply\x00方案A"]
+	if opt.Option != "方案A" || !opt.verify("card-secret") {
+		t.Fatalf("option bind missing or unverifiable: %+v", opt)
+	}
+	desk.mu.Lock()
+	desk.actErr = errors.New("context deadline exceeded")
+	desk.mu.Unlock()
+	if resp := h.handleCardAction(cardEvent(t, "ev-unk", "cli_card", "oc_g", "om_unk", "ou_a",
+		bindMap(t, opt), nil)); !wantToast(resp, "success", "已受理") {
+		t.Fatalf("unknown outcome toast: %+v", resp)
+	}
+	patched := fake.waitPatch(t, "om_unk")
+	for _, want := range []string{"答复待核实", "请勿重复提交", "Web Console"} {
+		if !strings.Contains(patched, want) {
+			t.Fatalf("unknown outcome card missing %q: %s", want, patched)
+		}
+	}
+	if strings.Contains(patched, "未写入") || strings.Contains(patched, "答复未发送") || strings.Contains(patched, "已提交所选答复") {
+		t.Fatalf("unknown outcome must not assert written or submitted: %s", patched)
 	}
 }
