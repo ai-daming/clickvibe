@@ -268,6 +268,29 @@ func (s *Server) verifyBindingStale(ctx context.Context, j p.Job, binding p.Plat
 	return binding.StaleReason(j, current), nil
 }
 
+// verifyReopenLocked reopens one untested proven-absence record for a
+// fresh bounded attempt with the same wait bound as its original request.
+// The caller holds the verify table lock; on a persist failure the record
+// rolls back to its disk-bound state, so an exact retry re-derives the
+// same reopen from what the answer actually promised.
+func (s *Server) verifyReopenLocked(rec *verifyRecord, prior string) error {
+	before := verifySnapshot(rec)
+	now := s.now()
+	verifyReopenNote(rec, prior)
+	rec.State = p.PlatformVerifyPending
+	rec.Attempt = 0
+	rec.Reason = ""
+	rec.Receipt = nil
+	rec.Lease, rec.LeaseUntil, rec.RunnerID = "", time.Time{}, ""
+	rec.Deadline = rec.Request.Deadline(now).UTC()
+	rec.UpdatedAt = now.UTC()
+	if err := s.verifySave(rec); err != nil {
+		*rec = before
+		return err
+	}
+	return nil
+}
+
 // platformVerifyRequest records the original Team's bounded-wait request on
 // its own uploaded candidate. The claim must be live and the binding must
 // exactly describe the claim's issue and currently installed progress;
@@ -341,18 +364,7 @@ func (s *Server) platformVerifyRequest(ctx context.Context, key string, req p.Pl
 			if existing.Receipt != nil {
 				prior = existing.Receipt.Cause
 			}
-			verifyReopenNote(existing, prior)
-			before := verifySnapshot(existing)
-			now := s.now()
-			existing.State = p.PlatformVerifyPending
-			existing.Attempt = 0
-			existing.Reason = ""
-			existing.Receipt = nil
-			existing.Lease, existing.LeaseUntil, existing.RunnerID = "", time.Time{}, ""
-			existing.Deadline = req.Deadline(now).UTC()
-			existing.UpdatedAt = now.UTC()
-			if err := s.verifySave(existing); err != nil {
-				*existing = before
+			if err := s.verifyReopenLocked(existing, prior); err != nil {
 				return p.PlatformVerifyStatus{}, err
 			}
 		}
