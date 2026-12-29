@@ -1566,14 +1566,14 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	// returned, so a lost-response retry is never refused as stale.
 	if a.ExpectedWaitID != nil {
 		if e := s.checkWaitIdentity(a, pr, i.ID, &d); e != nil {
-			// A stale wait identity on a Web reply is a locally decidable
-			// conflict, never an unknown outcome: map it to the reply-guard
-			// sentinel so the transport layers answer 409 (refresh and
-			// re-decide) instead of a generic failure. A clicked option
+			// A stale wait identity on a Web reply or Web resume is a locally
+			// decidable conflict, never an unknown outcome: map it to the
+			// reply-guard sentinel so the transport layers answer 409 (refresh
+			// and re-decide) instead of a generic failure. A clicked option
 			// (#1065) is equally a decidable conflict whatever channel it
 			// arrives from — the card click must refresh, not retry — so it
 			// maps too. Other sources keep the plain refusal unchanged.
-			if (a.Source == "web" || a.QuestionID != "") && a.Action == "reply" {
+			if (a.Source == "web" || a.QuestionID != "") && (a.Action == "reply" || a.Action == "resume") {
 				return fmt.Errorf("%w（%s）", p.ErrReplyConflict, e)
 			}
 			return e
@@ -1582,7 +1582,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if a.ExpectedStatus != "" {
 		if status := s.item(pr.Name, i, d).Status; a.ExpectedStatus != status {
 			e := s.refuseEffect(a, "工单状态已变化，请核对最新状态", "当前状态 "+status)
-			if (a.Source == "web" || a.QuestionID != "") && a.Action == "reply" {
+			if (a.Source == "web" || a.QuestionID != "") && (a.Action == "reply" || a.Action == "resume") {
 				return fmt.Errorf("%w（%s）", p.ErrReplyConflict, e)
 			}
 			return e
@@ -1629,8 +1629,16 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			// chain instead of resuming an already spent one.
 			d.Hold = ""
 			d.clearResult()
-			d.Wait = nil
 			d.EnvGap = nil
+			// The spent wait and its exhausted budget go: the resume's own
+			// reconciliation reads the remote immediately, and a transient
+			// failure it observes opens a fresh bounded chain instead of
+			// inheriting the spent budget and re-pausing at once. A paused
+			// publish receipt's resume carries no write authorization (#1100)
+			// — an old click can never publish or overwrite a newer pause's
+			// candidate; it only reads the remote and follows the existing
+			// current-state reconciliation.
+			d.Wait = nil
 			if err := d.save(ctx, pr, i.ID); err != nil {
 				return err
 			}
