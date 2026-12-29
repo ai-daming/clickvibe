@@ -468,13 +468,24 @@ func (t *team) nextSceneSeq(member string, deleg int) int {
 // artifact store like any interrupted spool: only bytes already on disk
 // travel, the facts stay queryable after the workspace is gone, and a
 // claim without a recorded store keeps everything for a later sweep. note
-// receives one bounded line per preserved record and per named gap.
-func PreserveClaimScenes(claimDir string, note func(string)) {
+// receives one bounded line per preserved record and per named gap. The
+// returned bool reports whether every member worktree found now has a
+// complete scene record on disk: any read, capture, write or
+// coverage-marker failure makes it false, so the caller can keep the
+// original workspace instead of claiming a preservation it cannot prove.
+func PreserveClaimScenes(claimDir string, note func(string)) bool {
 	root := filepath.Join(claimDir, "wt")
 	entries, err := os.ReadDir(root)
 	if err != nil {
-		return // no worktrees: nothing of a member scene exists to preserve
+		if os.IsNotExist(err) {
+			return true // no worktrees: nothing of a member scene exists to preserve
+		}
+		if note != nil {
+			note("member worktrees not readable: " + protocol.Diagnostic(err.Error()))
+		}
+		return false
 	}
+	preserved := true
 	inst := "sweep" + time.Now().UTC().Format("20060102T150405")
 	session := protocol.RunSession(filepath.Base(claimDir))
 	// The sweep's note is an outbound line in the Runner's log: the same
@@ -492,6 +503,7 @@ func PreserveClaimScenes(claimDir string, note func(string)) {
 	// a named gap on that member's scene, never a guessed identity.
 	idents := readClaimIdentities(claimDir)
 	seqs := map[string]int{}
+	captured := map[string]bool{}
 	// A member whose scene an earlier sweep already preserved — settled
 	// spools are removed on the confirmed handoff, so the fact needs its
 	// own durable marker — is never captured twice: the store keeps exactly
@@ -527,50 +539,66 @@ func PreserveClaimScenes(claimDir string, note func(string)) {
 			Role: ident.getRole(), Deleg: ident.getDeleg(), Seq: seqs[member], Inst: inst,
 		}
 		ended := time.Now()
-		if err := writeClaimSceneSpool(claimDir, id, ended, filepath.Join(root, name), ident); err != nil {
-			safeNote("scene evidence of member " + member + " not written: " + err.Error())
+		complete, werr := writeClaimSceneSpool(claimDir, id, ended, filepath.Join(root, name), ident)
+		if werr != nil {
+			safeNote("scene evidence of member " + member + " not written: " + werr.Error())
+			preserved = false
+			continue
+		}
+		if !complete {
+			safeNote("scene evidence of member " + member + " incomplete: a captured body failed to write; its meta names the gap")
+			preserved = false
 			continue
 		}
 		if note != nil {
 			note("preserved " + member + " failure scene in " + evidenceDirName(id))
 		}
+		captured[member] = true
 		marked = true
 	}
 	if marked {
 		// Record who is covered before any claim of completeness: the list
 		// is rewritten from the full member set, so a replayed sweep stays
-		// idempotent.
+		// idempotent. Only members with a complete record on disk count as
+		// covered — a member whose capture failed or stayed incomplete must
+		// stay out, or a later sweep would accept the marker as proof the
+		// scene is preserved and skip the retry that recovers it.
 		var covered []string
 		for member := range done {
 			covered = append(covered, member)
 		}
-		for member := range seqs {
+		for member := range captured {
 			covered = append(covered, member)
 		}
 		sort.Strings(covered)
 		mpath := filepath.Join(claimDir, protocol.JournalRoot, sceneMarkerName)
 		if err := os.MkdirAll(filepath.Dir(mpath), 0o700); err != nil {
 			safeNote("scene coverage marker not written: " + err.Error())
-			return
+			return false
 		}
 		if err := os.WriteFile(mpath, []byte(strings.Join(covered, "\n")+"\n"), 0o600); err != nil {
 			safeNote("scene coverage marker not written: " + err.Error())
+			return false
 		}
 	}
+	return preserved
 }
 
 // writeClaimSceneSpool writes one complete scene record for a dead claim's
 // worktree: open marker first (attributable even to recovery), the
 // captured bodies, then the metadata and the open marker's removal — the
 // identical end state a live record closes with, so the recovery settles
-// it instead of salvaging.
-func writeClaimSceneSpool(claimDir string, id EvidenceIdent, ended time.Time, wt string, ident *sceneIdentity) (err error) {
+// it instead of salvaging. The returned bool reports whether every
+// captured body landed: a failed body is named as a gap in the metadata
+// but leaves the record incomplete, so the caller knows the worktree's
+// full scene is not on disk.
+func writeClaimSceneSpool(claimDir string, id EvidenceIdent, ended time.Time, wt string, ident *sceneIdentity) (complete bool, err error) {
 	spool := filepath.Join(claimDir, protocol.JournalRoot, evidenceDirName(id))
 	if err := os.MkdirAll(spool, 0o700); err != nil {
-		return err
+		return false, err
 	}
 	if err := os.WriteFile(filepath.Join(spool, protocol.JournalOpenName), nil, 0o600); err != nil {
-		return err
+		return false, err
 	}
 	defer func() {
 		if err == nil {
@@ -598,9 +626,11 @@ func writeClaimSceneSpool(claimDir string, id EvidenceIdent, ended time.Time, wt
 			bodies["bodies/sessions.txt"] = string(sessions)
 		}
 	}
+	complete = true
 	for rel, content := range bodies {
 		if _, werr := writeSpoolFile(spool, rel, []byte(content)); werr != nil {
 			gaps = append(gaps, "capture "+rel+": "+protocol.Diagnostic(werr.Error()))
+			complete = false
 		}
 	}
 	// The meta.json travels to the original store with the record and is
@@ -619,10 +649,10 @@ func writeClaimSceneSpool(claimDir string, id EvidenceIdent, ended time.Time, wt
 	}
 	mb, jerr := json.Marshal(meta)
 	if jerr != nil {
-		return jerr
+		return false, jerr
 	}
 	_, jerr = writeSpoolFile(spool, protocol.JournalMetaName, mb)
-	return jerr
+	return complete, jerr
 }
 
 // preserveUnconfirmedScene runs when a task-scoped environment report ends
@@ -637,10 +667,10 @@ func writeClaimSceneSpool(claimDir string, id EvidenceIdent, ended time.Time, wt
 // like any interrupted spool. A claim without a recorded store keeps
 // everything instead. The note lines are bounded and scrubbed by the same
 // claim-archive rules; a failed record keeps its named gap and the claim.
-func (t *team) preserveUnconfirmedScene() {
+func (t *team) preserveUnconfirmedScene() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	PreserveClaimScenes(t.dir, func(text string) {
+	return PreserveClaimScenes(t.dir, func(text string) {
 		t.logBestEffort(ctx, "team", "system", "note", "", text)
 	})
 }

@@ -564,8 +564,13 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		if cm, ok := errorsAsCheckMissing(err); ok && t.taskEnvMissingApplies(parent, cm) {
 			if tres, produced := t.taskEnvMissingResult(parent, cm); produced {
 				res, err = tres, nil
-				if res.EnvMissing != nil && res.EnvMissing.Head == "" {
-					t.preserveUnconfirmedScene()
+				if res.EnvMissing != nil && res.EnvMissing.Head == "" && !t.preserveUnconfirmedScene() {
+					// The scene could not be preserved completely: the private
+					// workspaces are the only remaining copy of the unsaved work,
+					// so they stay and the report never claims an evidence-backed
+					// preservation that did not happen.
+					res.Evidence += "\nscene preservation incomplete: the claim's private workspaces are kept in place for manual recovery"
+					return
 				}
 			}
 		}
