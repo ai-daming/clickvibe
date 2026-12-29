@@ -46,7 +46,7 @@ func (t *team) runReviewerRoster(ctx context.Context, roster []reviewerSlot, bri
 		// a conclusion over replaced content refuses instead of rebinding.
 		d, err := t.resolveArtifact(object)
 		if err != nil {
-			return nil, t.failf(ctx, "review", "%v", err)
+			return nil, &reviewObjectError{err: err}
 		}
 		objectDigest = d
 	}

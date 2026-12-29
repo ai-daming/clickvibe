@@ -902,6 +902,11 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 				return "", fmt.Errorf("all is a reserved team name and cannot be a reviewer ID")
 			}
 		}
+		if op.Object != "" {
+			if err := t.validateReviewObjectInput(s.ctx, m, op.Object); err != nil {
+				return "", err
+			}
+		}
 	}
 	s.sealInput() // sealed before the handoff lands: unread pending is not covered
 	// One lifecycle record per recorded handoff: the action and its full
