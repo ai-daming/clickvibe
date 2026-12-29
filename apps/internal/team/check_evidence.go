@@ -30,6 +30,7 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
 
 // checkEvidenceRun carries the check's own context for the record: which
@@ -52,6 +53,11 @@ type checkEvidenceRun struct {
 	// real command exit.
 	Requirement    execprep.Requirement
 	RequirementErr error
+
+	// Families are the managed families this entry provably invokes through
+	// a wrapper (the shared checkenv trace, issue #1021); they travel to
+	// the preparation as ExtraFamilies and never rewrite the argv.
+	Families []toolenv.Tool
 
 	// The human-facing event uses the same pre-exec commit as the report.
 	ObservedCommit *string
@@ -666,7 +672,7 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 	if stageDir != "" {
 		stageWritable = []string{stageDir}
 	}
-	toolResult, terr := t.prepareToolchain(ctx, argv, wt, filepath.Join(t.dir, "tmp", "@checks"), env, stageWritable, meta.Requirement)
+	toolResult, terr := t.prepareToolchain(ctx, argv, wt, filepath.Join(t.dir, "tmp", "@checks"), env, stageWritable, meta.Families, meta.Requirement)
 	if terr != nil {
 		startFailure(terr)
 		return "", terr

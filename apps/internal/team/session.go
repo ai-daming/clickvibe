@@ -180,14 +180,21 @@ func (s *toolSession) run(argv []string, dir, input string, sw launchSwitch) (op
 	if s.idleBoard {
 		launchTmp = filepath.Join(s.team.dir, "board", s.me.id)
 	}
-	launchArgv, toolAdd, closeTools, terr := s.team.toolchainEnv(s.ctx, args, dir, launchTmp, env, nil)
+	toolResult, terr := s.team.prepareToolchain(s.ctx, args, dir, launchTmp, env, nil,
+		modelLauncherFamilies(args, dir, env), nil)
 	if terr != nil {
 		cause := oneLine(redactSecrets(terr.Error()))
 		s.team.finishLaunch(span, LaunchError, cause, "", false)
 		return operation{}, "", fmt.Errorf("model toolchain: %s", cause)
 	}
-	defer closeTools()
-	args = launchArgv
+	defer toolResult.Close()
+	args = toolResult.Launch
+	toolAdd := toolResult.Additions
+	// The model identity keeps its own private auth HOME/config, temporary
+	// environment and tool endpoint: only the launch dispatch (PATH to the
+	// selected interpreter/runtime, GOTOOLCHAIN) travels from the additive
+	// tool environment (#1021).
+	toolAdd = modelToolAdditions(toolAdd)
 	env = append(overrideEnv(env, toolAdd), toolAdd...)
 	started := func(pid int) {
 		// Record the process group for crash recovery and let the member
