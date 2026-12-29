@@ -1451,6 +1451,7 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	if reason := platformDispatchBlock(s.claimEnvironment(ctx, pr, i.ID, base, head, false), plat, declared); reason != "" {
 		return p.Job{}, errPlatformBlocked(reason)
 	}
+	s.offerArchivedArtifacts(ctx, &job)
 	return job, nil
 }
 func (s *Server) Act(ctx context.Context, a p.Action) error {
