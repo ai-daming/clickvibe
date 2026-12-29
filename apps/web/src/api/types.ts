@@ -710,6 +710,52 @@ export interface ApprovalComparisonView {
   manual: ApprovalTrialView
 }
 
+// Issue #1064: observed capability states carried by RunnerSnapshot.
+// 'ready'/'unavailable' are confirmed observations and carry no reason;
+// 'unknown' always carries one fixed safe reason. Absent fields or an
+// absent capabilities block stay unknown (older Runner/Server), never
+// unavailable.
+export type CapabilityState = 'ready' | 'unavailable' | 'unknown'
+export type CapabilityReason = 'probe-failed' | 'probe-unsupported'
+
+// One provider's observed model-login availability (mirrors
+// protocol.ModelLoginCapability). Provider ids are the fixed public set
+// {zhipu, openai, anthropic}; unknown ids are rejected as malformed input.
+export interface ModelLoginCapabilityView {
+  id: string
+  state: CapabilityState
+  reason?: CapabilityReason
+}
+
+// The Intake entry's observed availability (mirrors
+// protocol.IntakeCapability). Its restricted entry id is "intake".
+export interface IntakeCapabilityView {
+  state: CapabilityState
+  reason?: CapabilityReason
+}
+
+// One additional entry's observed availability (mirrors the
+// protocol entries array). The trusted entry id set is fixed; the
+// "intake" entry is only ever carried by the dedicated intake field and
+// is rejected as malformed inside entries.
+export interface EntryCapabilityView {
+  id: string
+  state: CapabilityState
+  reason?: CapabilityReason
+}
+
+// The optional, non-sensitive capability block one online Runner reports
+// with its heartbeat (mirrors protocol.RunnerCapabilities). A missing
+// model_logins list means no login state was reported; an explicit empty
+// list means a successful observation with zero logins. Neither the
+// platform nor Intake is inferred from a missing field.
+export interface RunnerCapabilitiesView {
+  platform?: { goos: string; goarch: string }
+  model_logins?: ModelLoginCapabilityView[]
+  intake?: IntakeCapabilityView
+  entries?: EntryCapabilityView[]
+}
+
 export interface RunnerStatusView {
   id: string
   name?: string
@@ -719,6 +765,10 @@ export interface RunnerStatusView {
   started_at: string
   last_seen: string
   online: boolean
+  // Optional: older Runners and Servers omit it; absence stays unknown,
+  // and the Server omits it for offline Runners. Any value that somehow
+  // reaches an offline card is displayed only as last-reported history.
+  capabilities?: RunnerCapabilitiesView
 }
 
 export interface MemberSnapshotView {
