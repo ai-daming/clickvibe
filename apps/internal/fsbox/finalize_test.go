@@ -5,6 +5,7 @@ package fsbox
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -46,12 +47,11 @@ func TestArgvFinalRemountReadOnlyFinalization(t *testing.T) {
 		t.Fatalf("Argv: %v", err)
 	}
 	targets := finalRemountTargets(t, argv)
-	joined := strings.Join(targets, "\n")
-	if !strings.Contains(joined, "/") {
+	if !slices.Contains(targets, "/") {
 		t.Fatalf("synthetic root not remounted read-only: %v", argv)
 	}
 	for _, want := range []string{"/usr/local", "/etc/ssl/private"} {
-		if !strings.Contains(joined, want) {
+		if !slices.Contains(targets, want) {
 			t.Fatalf("mask %q not remounted read-only: %v", want, argv)
 		}
 	}
@@ -66,7 +66,7 @@ func TestArgvFinalRemountReadOnlyFinalization(t *testing.T) {
 	}
 	// Granted tmpfs mounts keep write authority.
 	for _, grantedPath := range []string{"/tmp", "/scratch", "/dev/shm"} {
-		if strings.Contains(joined, grantedPath) {
+		if slices.Contains(targets, grantedPath) {
 			t.Fatalf("granted tmpfs %q remounted read-only: %v", grantedPath, argv)
 		}
 	}

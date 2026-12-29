@@ -5,6 +5,7 @@ package fsbox
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -248,21 +249,23 @@ func TestArgvHideCoversLast(t *testing.T) {
 	// The hide tmpfs must come after the read-only bind of the parent and
 	// before the trailing read-only finalization (--remount-ro ... --).
 	secretIdx := findArgvIndex(argv, secret)
+	if secretIdx < 0 {
+		t.Fatalf("hide mask for %q missing from argv: %v", secret, argv)
+	}
 	if argv[secretIdx-1] != "--tmpfs" || secretIdx-2 <= findArgvIndex(argv, "--ro-bind") {
 		t.Fatalf("hide cover before bind: %v", argv)
 	}
 	sepIdx := findArgvIndex(argv, "--")
-	if !(secretIdx < sepIdx) {
-		t.Fatalf("hide cover not before the finalization: %v", argv)
+	if sepIdx < 0 {
+		t.Fatalf("argv missing -- terminator: %v", argv)
 	}
 	// The finalization starts after the hide mask, sits entirely before the
 	// terminator, and remounts both the synthetic root and the hide
 	// destination (an empty mask, not a granted tmpfs) read-only. /tmp is
 	// not granted here, so the internal default tmpfs is remounted too.
 	targets := finalRemountTargets(t, argv)
-	joined := strings.Join(targets, "\n")
 	for _, want := range []string{"/", secret, "/tmp"} {
-		if !strings.Contains(joined, want) {
+		if !slices.Contains(targets, want) {
 			t.Fatalf("finalization does not remount %q read-only: %v", want, argv)
 		}
 	}
