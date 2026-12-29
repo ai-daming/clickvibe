@@ -48,7 +48,7 @@ func TestNormalizeIdentityInputHappyPath(t *testing.T) {
 		Role:        IdentityRoleWorker,
 		Prompt:      "integrate carefully",
 		SnippetIDs:  []string{"go-test-discipline", "go-test-discipline", "web-browser-qa"},
-		Model:       &IdentityModel{CLI: IdentityCLIPi, Model: "m1", Effort: IdentityEffortHigh},
+		Model:       &IdentityModel{CLI: IdentityCLIPi, Model: "m1", Effort: "high"},
 		Tools:       []string{"cv_read", "cv_edit"},
 		Enabled:     boolPtr(false),
 	})
@@ -61,7 +61,7 @@ func TestNormalizeIdentityInputHappyPath(t *testing.T) {
 	if len(out.SnippetIDs) != 2 || out.SnippetIDs[0] != "go-test-discipline" || out.SnippetIDs[1] != "web-browser-qa" {
 		t.Errorf("snippet IDs not deduped in order: %v", out.SnippetIDs)
 	}
-	if out.Model == nil || out.Model.CLI != IdentityCLIPi || out.Model.Effort != IdentityEffortHigh {
+	if out.Model == nil || out.Model.CLI != IdentityCLIPi || out.Model.Effort != "high" {
 		t.Errorf("model preference lost: %+v", out.Model)
 	}
 	if out.EnabledOrTrue() {
@@ -80,8 +80,14 @@ func TestNormalizeIdentityInputRejections(t *testing.T) {
 		{"empty role", TeamIdentity{ID: "a", Name: "x"}},
 		{"bad snippet ref", TeamIdentity{ID: "a", Name: "x", Role: IdentityRoleWorker, SnippetIDs: []string{"bad id!"}}},
 		{"bad tool", TeamIdentity{ID: "a", Name: "x", Role: IdentityRoleWorker, Tools: []string{"read"}}},
-		{"bad cli", TeamIdentity{ID: "a", Name: "x", Role: IdentityRoleWorker, Model: &IdentityModel{CLI: "bash"}}},
-		{"bad effort", TeamIdentity{ID: "a", Name: "x", Role: IdentityRoleWorker, Model: &IdentityModel{Effort: "maximum"}}},
+		{"bad cli", TeamIdentity{ID: "a", Name: "x", Role: IdentityRoleWorker, Model: &IdentityModel{CLI: "/bin/bash"}}},
+		{"bad cli space", TeamIdentity{ID: "a", Name: "x", Role: IdentityRoleWorker, Model: &IdentityModel{CLI: "claude code"}}},
+		{"bad effort", TeamIdentity{ID: "a", Name: "x", Role: IdentityRoleWorker, Model: &IdentityModel{Effort: "Maximum!"}}},
+		{"bad effort space", TeamIdentity{ID: "a", Name: "x", Role: IdentityRoleWorker, Model: &IdentityModel{Effort: "max effort"}}},
+		{"bad model space", TeamIdentity{ID: "a", Name: "x", Role: IdentityRoleWorker, Model: &IdentityModel{Model: "gpt 5"}}},
+		{"bad model empty part", TeamIdentity{ID: "a", Name: "x", Role: IdentityRoleWorker, Model: &IdentityModel{Model: "provider/"}}},
+		{"bad model two slashes", TeamIdentity{ID: "a", Name: "x", Role: IdentityRoleWorker, Model: &IdentityModel{Model: "a/b/c"}}},
+		{"bad model leading hyphen", TeamIdentity{ID: "a", Name: "x", Role: IdentityRoleWorker, Model: &IdentityModel{Model: "-gpt"}}},
 	}
 	for _, c := range cases {
 		_, err := NormalizeIdentityInput(c.in)
@@ -126,6 +132,167 @@ func TestToolsNilVsExplicitEmptyOnWire(t *testing.T) {
 	}
 	if back.Tools == nil || len(back.Tools) != 0 {
 		t.Errorf("explicit empty whitelist did not survive the round trip: %v", back.Tools)
+	}
+}
+
+func TestNormalizePreservesExplicitEmptyToolsAcrossPersistence(t *testing.T) {
+	// The bug: NormalizeIdentityInput appended into a nil slice, so an
+	// explicit empty Tools whitelist ("narrow to no tools") collapsed to nil
+	// ("inherit the role's full set") the moment an identity was written.
+	// The distinction must survive normalization AND a persistence-style JSON
+	// round trip (store as a generic document, reload into the type).
+	for _, in := range []TeamIdentity{
+		{ID: "a", Name: "x", Role: IdentityRoleWorker, Tools: []string{}},
+		{ID: "a", Name: "x", Role: IdentityRoleWorker, Tools: []string{"cv_team", "cv_talk"}},
+		{ID: "a", Name: "x", Role: IdentityRoleWorker},
+	} {
+		out, err := NormalizeIdentityInput(in)
+		if err != nil {
+			t.Fatalf("normalize %#v: %v", in.Tools, err)
+		}
+		if in.Tools != nil && out.Tools == nil {
+			t.Fatalf("explicit tools %#v lost their non-nil-ness in normalization: got nil", in.Tools)
+		}
+		if in.Tools == nil && out.Tools != nil {
+			t.Fatalf("nil tools must stay nil (inherit), got %#v", out.Tools)
+		}
+		if len(out.Tools) != len(in.Tools) {
+			t.Fatalf("tools length changed: in %#v out %#v", in.Tools, out.Tools)
+		}
+		// Persistence-style round trip: marshal, decode into a generic
+		// document (what a JSON file store holds), re-marshal, decode back.
+		raw, err := json.Marshal(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		stored, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var back TeamIdentity
+		if err := json.Unmarshal(stored, &back); err != nil {
+			t.Fatal(err)
+		}
+		if in.Tools == nil {
+			if back.Tools != nil {
+				t.Errorf("nil tools did not survive persistence: %#v (json %s)", back.Tools, stored)
+			}
+			continue
+		}
+		if back.Tools == nil || len(back.Tools) != len(in.Tools) {
+			t.Errorf("explicit tools %#v did not survive persistence: %#v (json %s)", in.Tools, back.Tools, stored)
+		}
+	}
+}
+
+func TestNormalizeIdentityInputDoesNotAliasInput(t *testing.T) {
+	in := TeamIdentity{ID: "a", Name: "x", Role: IdentityRoleWorker, Tools: []string{"cv_team"}, Model: &IdentityModel{CLI: IdentityCLICodex}}
+	out, err := NormalizeIdentityInput(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Tools[0] = "cv_talk"
+	out.Model.CLI = IdentityCLIClaude
+	if in.Tools[0] != "cv_team" || in.Model.CLI != IdentityCLICodex {
+		t.Errorf("normalized output aliases the caller's input: %#v %+v", in.Tools, in.Model)
+	}
+}
+
+func TestIdentityModelGrammarAcceptsRepoEvidencedIdentifiers(t *testing.T) {
+	// Real identifiers seen in the repository: bare model names, dated names,
+	// provider/model (team/fallback.go modelLabel; Pi provider/id), and CLI
+	// names beyond the three canonical ones (a wrapper CLI). None of these may
+	// be refused by an invented enumeration.
+	for _, m := range []IdentityModel{
+		{CLI: IdentityCLICodex, Model: "gpt-5.4", Effort: "high"},
+		{CLI: IdentityCLIClaude, Model: "claude-sonnet-4-6", Effort: "low"},
+		{CLI: IdentityCLIClaude, Model: "claude-sonnet-4-5-20250929"},
+		{CLI: IdentityCLIClaude, Model: "glm-5.3"},
+		{CLI: IdentityCLIPi, Model: "zai-coding-cn/glm-5.3", Effort: "medium"},
+		{CLI: IdentityCLIPi, Model: "anthropic/claude-opus-4-6", Effort: "xhigh"},
+		{CLI: IdentityCLIPi, Model: "sonnet"},
+		{CLI: "claude-wrapper", Model: "m1", Effort: "minimal"},
+		{CLI: "codex.cmd", Model: "m1"},
+		{},
+	} {
+		if _, err := m.Normalize(); err != nil {
+			t.Errorf("well-formed model %+v refused: %v", m, err)
+		}
+	}
+	for _, m := range []IdentityModel{
+		{CLI: "Claude"}, // uppercase start
+		{CLI: "-claude"},
+		{CLI: "claude code"},
+		{CLI: "/bin/claude"},
+		{Model: "gpt 5"},
+		{Model: "provider/"},
+		{Model: "/model"},
+		{Model: "a/b/c"},
+		{Model: "-gpt"},
+		{Model: "gpt-5\n5"}, // interior control/whitespace is refused (outer trimming is fine)
+		{Model: strings.Repeat("a", 129)},
+		{Effort: "High"},
+		{Effort: "max effort"},
+		{Effort: "1high"},
+	} {
+		if _, err := m.Normalize(); err == nil {
+			t.Errorf("malformed model %+v accepted", m)
+		}
+	}
+}
+
+func TestIdentityPreviewRequestValidate(t *testing.T) {
+	ok := IdentityPreviewRequest{ID: "worker"}
+	if err := ok.Validate(); err != nil {
+		t.Errorf("absent preview role must be valid (defaults to the identity's own role): %v", err)
+	}
+	for _, r := range []IdentityRole{IdentityRoleLead, IdentityRoleWorker, IdentityRoleReviewer} {
+		req := IdentityPreviewRequest{ID: "integrator", PreviewRole: r}
+		if err := req.Validate(); err != nil {
+			t.Errorf("valid simulated role %q refused: %v", r, err)
+		}
+	}
+	bad := IdentityPreviewRequest{ID: "integrator", PreviewRole: "admin"}
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), ErrIdentityInvalid.Error()) {
+		t.Errorf("explicitly invalid preview role must be refused with ErrIdentityInvalid, got %v", err)
+	}
+	badID := IdentityPreviewRequest{ID: "review"}
+	if err := badID.Validate(); err == nil || !strings.Contains(err.Error(), ErrIdentityInvalid.Error()) {
+		t.Errorf("invalid identity id must be refused with ErrIdentityInvalid, got %v", err)
+	}
+}
+
+func TestNormalizeIdentityOverlay(t *testing.T) {
+	out, err := NormalizeIdentityOverlay(IdentityOverlay{SnippetIDsAppend: []string{"b", "a", "b"}})
+	if err != nil {
+		t.Fatalf("append overlay: %v", err)
+	}
+	if out.Mode != IdentityOverlayAppend {
+		t.Errorf("empty mode must canonicalize to append, got %q", out.Mode)
+	}
+	if len(out.SnippetIDsAppend) != 2 || out.SnippetIDsAppend[0] != "b" || out.SnippetIDsAppend[1] != "a" {
+		t.Errorf("append snippet refs not deduped first-seen: %v", out.SnippetIDsAppend)
+	}
+	out, err = NormalizeIdentityOverlay(IdentityOverlay{Mode: IdentityOverlayOverride, Prompt: "own", SnippetIDs: []string{"s1", "s1", "s2"}})
+	if err != nil {
+		t.Fatalf("override overlay: %v", err)
+	}
+	if len(out.SnippetIDs) != 2 || out.SnippetIDs[0] != "s1" || out.SnippetIDs[1] != "s2" {
+		t.Errorf("override snippet refs not deduped first-seen: %v", out.SnippetIDs)
+	}
+	// Mixing fields of the other mode is refused, never silently dropped.
+	if _, err := NormalizeIdentityOverlay(IdentityOverlay{PromptAppend: "a", Prompt: "b"}); err == nil {
+		t.Error("append overlay with override prompt must be refused")
+	}
+	if _, err := NormalizeIdentityOverlay(IdentityOverlay{Mode: "fork"}); err == nil {
+		t.Error("unknown mode must be refused")
+	}
+	if _, err := NormalizeIdentityOverlay(IdentityOverlay{SnippetIDsAppend: []string{"no good"}}); err == nil {
+		t.Error("invalid snippet ref must be refused")
 	}
 }
 

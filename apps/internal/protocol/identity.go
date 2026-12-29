@@ -7,14 +7,23 @@ import (
 	"strings"
 )
 
-// #1083 wave 1: the shared wire types for the unified team member identity
+// #1083: the shared wire contract for the unified team member identity
 // (TeamIdentity, §2–3 of docs/design/team-identities-and-capabilities.zh-CN.md).
-// This file holds only the wire contract: one scalar permission scope per
-// identity, stable IDs, the layer-2 prompt/snippet/model/tools fields with
-// nil-vs-empty preserved, the global→project append/override/local model and
-// the ordered segment preview request/response. Storage, CRUD, the preview
-// API and the Runner/Team consumption land in later waves; the legacy
-// Project.WorkerProfiles field stays exactly as it is.
+// This file holds the wire shape and the pure shape validation only: one
+// scalar permission scope per identity, stable IDs, the layer-2
+// prompt/snippet/model/tools fields with nil-vs-empty preserved, the
+// global→project append/override/local model and the ordered segment preview
+// request/response. Storage, CRUD, the preview API and the Runner/Team
+// consumption land in later waves; the legacy Project.WorkerProfiles field
+// stays exactly as it is.
+//
+// Model preferences (CLI, model, effort) are validated as well-formed tokens,
+// not enumerated vocabularies: the design fixes no effort list, model
+// identifiers include bare names, dated names and provider/model pairs, and a
+// custom CLI may be any executor. Whether a Runner actually offers a CLI,
+// model or effort level is capability matching (§4.3) and stays out of this
+// file. Whether a referenced snippet exists in the global library is the
+// Server store's check against its catalog.
 
 // IdentityRole is the single permission scope an identity is created with
 // (§2.1). Strictly one value — an identity never holds several scopes, and
@@ -59,36 +68,97 @@ func ValidIdentityID(id string) bool {
 	return ValidID(id)
 }
 
-// Identity effort and CLI are the optional model-preference scalars of the
-// three-step model selection (§4.2). CLI values mirror the AI executors the
-// Runner probes; effort values are the thinking-intensity steps the
-// underlying CLIs expose.
+// Identity CLI, effort and model are the optional model-preference scalars
+// of the three-step model selection (§4.2): which agent CLI, which model on
+// that CLI, and which thinking effort. They are validated as well-formed
+// tokens only — whether a given CLI actually offers a model or an effort
+// level is a Runner capability question (§4.3) and belongs to dispatch,
+// never to this wire shape.
 const (
 	IdentityCLICodex  = "codex"
 	IdentityCLIClaude = "claude"
 	IdentityCLIPi     = "pi"
 )
 
-// Identity effort values, in ascending intensity.
-const (
-	IdentityEffortMinimal = "minimal"
-	IdentityEffortLow     = "low"
-	IdentityEffortMedium  = "medium"
-	IdentityEffortHigh    = "high"
-)
-
-// ValidIdentityCLI reports whether s names a known agent CLI tool.
+// ValidIdentityCLI reports whether s is a well-formed agent CLI name: one
+// lowercase token ([a-z0-9][a-z0-9._-]*) within the same 64-byte identifier
+// bound ValidID uses everywhere else on the wire. The three constants above
+// are the canonical names; a wrapper or future CLI is not refused by an
+// enumeration the design never fixed. Whether the CLI exists on a Runner is
+// capability matching, which this package leaves out.
 func ValidIdentityCLI(s string) bool {
-	return s == IdentityCLICodex || s == IdentityCLIClaude || s == IdentityCLIPi
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for i, c := range s {
+		if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' {
+			continue
+		}
+		if i > 0 && (c == '.' || c == '_' || c == '-') {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
-// ValidIdentityEffort reports whether s is a known thinking-intensity step.
+// ValidIdentityEffort reports whether s is a well-formed thinking-effort
+// token: one lowercase word ([a-z][a-z0-9_-]*) within the same 64-byte
+// identifier bound ValidID uses everywhere else on the wire. The design
+// fixes no effort vocabulary and the CLIs already accept a `<thinking>`
+// suffix (Pi `provider/id:<thinking>`), so named levels such as "low",
+// "high", "xhigh" or "minimal" are carried, not enumerated; an empty effort
+// inherits. A malformed token is refused.
 func ValidIdentityEffort(s string) bool {
-	switch s {
-	case IdentityEffortMinimal, IdentityEffortLow, IdentityEffortMedium, IdentityEffortHigh:
-		return true
+	if s == "" || len(s) > 64 || s[0] < 'a' || s[0] > 'z' {
+		return false
 	}
-	return false
+	for _, c := range s[1:] {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidIdentityModel reports whether s is a well-formed model identifier:
+// a bare model name ("sonnet", "glm-5.3", "gpt-5.4", a dated
+// "claude-sonnet-4-5-20250929") or a provider/model pair
+// ("zai-coding-cn/glm-5.3", Pi's documented provider/id form). Each part is
+// [A-Za-z0-9][A-Za-z0-9._-]*; at most one slash; at most 128 bytes — the
+// same single-line identifier bound the protocol already uses for board and
+// platform IDs — and no whitespace or control characters. An empty model
+// inherits.
+func ValidIdentityModel(s string) bool {
+	if s == "" || len(s) > 128 {
+		return false
+	}
+	parts := strings.Split(s, "/")
+	if len(parts) > 2 {
+		return false
+	}
+	for _, part := range parts {
+		if !validIdentityModelPart(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func validIdentityModelPart(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, c := range s {
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
+			continue
+		}
+		if i > 0 && (c == '.' || c == '_' || c == '-') {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // IdentityModel is the optional per-identity model preference: which agent
@@ -100,19 +170,31 @@ type IdentityModel struct {
 	Effort string `json:"effort,omitempty"`
 }
 
-// Normalize validates one IdentityModel. Empty fields inherit; a set field
-// must be well-formed.
+// Normalize returns the trimmed preference and validates every set field.
+// Empty fields inherit; set fields must be well-formed (ValidIdentityCLI,
+// ValidIdentityModel, ValidIdentityEffort).
 func (m IdentityModel) Normalize() (IdentityModel, error) {
-	if m.CLI != "" && !ValidIdentityCLI(m.CLI) {
-		return m, fmt.Errorf("%w: unknown cli %q", ErrIdentityInvalid, m.CLI)
+	out := IdentityModel{CLI: strings.TrimSpace(m.CLI), Model: strings.TrimSpace(m.Model), Effort: strings.TrimSpace(m.Effort)}
+	if out.CLI != "" && !ValidIdentityCLI(out.CLI) {
+		return out, fmt.Errorf("%w: invalid cli %q", ErrIdentityInvalid, m.CLI)
 	}
-	if m.Model != "" && !ValidID(m.Model) {
-		return m, fmt.Errorf("%w: invalid model %q", ErrIdentityInvalid, m.Model)
+	if out.Model != "" && !ValidIdentityModel(out.Model) {
+		return out, fmt.Errorf("%w: invalid model %q", ErrIdentityInvalid, m.Model)
 	}
-	if m.Effort != "" && !ValidIdentityEffort(m.Effort) {
-		return m, fmt.Errorf("%w: unknown effort %q", ErrIdentityInvalid, m.Effort)
+	if out.Effort != "" && !ValidIdentityEffort(out.Effort) {
+		return out, fmt.Errorf("%w: invalid effort %q", ErrIdentityInvalid, m.Effort)
 	}
-	return m, nil
+	return out, nil
+}
+
+// Clone returns a copy whose pointer and slices never alias the original,
+// so callers can normalize or store a value without mutating the input.
+func (m *IdentityModel) Clone() *IdentityModel {
+	if m == nil {
+		return nil
+	}
+	c := *m
+	return &c
 }
 
 // ErrIdentityInvalid marks identity input the Server refuses before it
@@ -150,12 +232,15 @@ type TeamIdentity struct {
 // EnabledOrTrue reports the identity's enabled state; absent means enabled.
 func (t TeamIdentity) EnabledOrTrue() bool { return t.Enabled == nil || *t.Enabled }
 
-// LegacyProfileIdentity maps one legacy Project.WorkerProfiles entry to the
-// unified identity it continues after upgrade (§5): the same stable ID, name
-// and description, the 成果产出权 (worker) permission scope, enabled, and no
-// prompt, snippets, model preference or tool narrowing — the legacy Profile
-// never carried those fields. The stored WorkerProfiles field itself stays
-// untouched; this conversion is what the Server storage wave will apply.
+// LegacyProfileIdentity maps one legacy Project.WorkerProfiles value to the
+// unified identity it continues after upgrade (§5): the same stable ID,
+// name and description, the 成果产出权 (worker) permission scope, enabled,
+// and no prompt, snippets, model preference or tool narrowing — the legacy
+// Profile never carried those fields. The mapping is defined over the map
+// value's Profile.ID (never the alias key), and a Profile whose ID is one of
+// the base IDs still maps here with worker semantics — the caller reconciles
+// it with the existing base identity instead of creating a duplicate. The
+// stored WorkerProfiles field itself stays untouched.
 func LegacyProfileIdentity(p Profile) (TeamIdentity, error) {
 	enabled := true
 	id := TeamIdentity{
@@ -176,9 +261,16 @@ func LegacyProfileIdentity(p Profile) (TeamIdentity, error) {
 // ID must be a stable identity ID, the permission scope is mandatory and
 // single, snippet references are ordered and deduplicated in first-seen
 // order, tool names must be well-formed team tool names, and the optional
-// model preference must parse. Whether every referenced snippet exists in
-// the global library is the Server's reference check, not a wire-shape
-// question, so it is not repeated here.
+// model preference must parse.
+//
+// Tools keeps the nil-vs-empty distinction the wire carries: nil (and an
+// absent field) stays nil and inherits the role's full set, while an
+// explicit empty whitelist stays a non-nil empty slice (narrowing to no
+// tools) — and that distinction must survive a persistence JSON round trip.
+//
+// Whether every referenced snippet exists in the global library is the
+// Server's reference check against the library, not a wire-shape question,
+// so it is not repeated here.
 func NormalizeIdentityInput(in TeamIdentity) (TeamIdentity, error) {
 	out := TeamIdentity{
 		ID:          in.ID,
@@ -186,7 +278,8 @@ func NormalizeIdentityInput(in TeamIdentity) (TeamIdentity, error) {
 		Description: strings.TrimSpace(in.Description),
 		Role:        in.Role,
 		Prompt:      in.Prompt,
-		Model:       in.Model,
+		Model:       in.Model.Clone(),
+		Tools:       cloneIdentityTools(in.Tools),
 		Enabled:     in.Enabled,
 	}
 	if !ValidIdentityID(out.ID) {
@@ -209,11 +302,10 @@ func NormalizeIdentityInput(in TeamIdentity) (TeamIdentity, error) {
 		seen[id] = true
 		out.SnippetIDs = append(out.SnippetIDs, id)
 	}
-	for _, name := range in.Tools {
+	for _, name := range out.Tools {
 		if !ValidToolName(name) {
 			return out, fmt.Errorf("%w: invalid tool name %q", ErrIdentityInvalid, name)
 		}
-		out.Tools = append(out.Tools, name)
 	}
 	if out.Model != nil {
 		m, err := out.Model.Normalize()
@@ -223,6 +315,17 @@ func NormalizeIdentityInput(in TeamIdentity) (TeamIdentity, error) {
 		out.Model = &m
 	}
 	return out, nil
+}
+
+// cloneIdentityTools copies an optional tool whitelist while preserving nil
+// vs explicit empty: nil stays nil (inherit the role's full set) and a
+// non-nil slice — even empty — stays non-nil. The copy never aliases the
+// caller's backing array.
+func cloneIdentityTools(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	return append(make([]string, 0, len(in)), in...)
 }
 
 // IdentityOverlayMode values name how a project treats one global identity.
@@ -255,36 +358,72 @@ type IdentityOverlay struct {
 func (o IdentityOverlay) EnabledOrTrue() bool { return o.Enabled == nil || *o.Enabled }
 
 // ValidateIdentityOverlay checks one overlay's shape: the mode (when set)
-// is append or override, and only the fields of that mode are populated.
+// is append or override, only the fields of that mode are populated, and
+// every snippet reference is a well-formed ID in the mode's own field.
 func ValidateIdentityOverlay(o IdentityOverlay) error {
 	switch o.Mode {
 	case "", IdentityOverlayAppend:
 		if o.Prompt != "" || len(o.SnippetIDs) > 0 {
 			return fmt.Errorf("%w: append overlay must not set prompt/snippet_ids", ErrIdentityInvalid)
 		}
+		for _, id := range o.SnippetIDsAppend {
+			if !ValidID(id) {
+				return fmt.Errorf("%w: invalid snippet reference %q", ErrIdentityInvalid, id)
+			}
+		}
 	case IdentityOverlayOverride:
 		if o.PromptAppend != "" || len(o.SnippetIDsAppend) > 0 {
 			return fmt.Errorf("%w: override overlay must not set prompt_append/snippet_ids_append", ErrIdentityInvalid)
 		}
-		seen := map[string]bool{}
 		for _, id := range o.SnippetIDs {
 			if !ValidID(id) {
 				return fmt.Errorf("%w: invalid snippet reference %q", ErrIdentityInvalid, id)
 			}
-			if seen[id] {
-				continue
-			}
-			seen[id] = true
 		}
 	default:
 		return fmt.Errorf("%w: unknown overlay mode %q", ErrIdentityInvalid, o.Mode)
 	}
-	for _, id := range o.SnippetIDsAppend {
-		if !ValidID(id) {
-			return fmt.Errorf("%w: invalid snippet reference %q", ErrIdentityInvalid, id)
-		}
-	}
 	return nil
+}
+
+// NormalizeIdentityOverlay validates one overlay and returns the value to
+// store: the mode is canonicalized (empty → append), snippet references are
+// deduplicated in first-seen order in the mode's own field, and a field
+// belonging to the other mode is refused rather than silently dropped.
+func NormalizeIdentityOverlay(o IdentityOverlay) (IdentityOverlay, error) {
+	out := IdentityOverlay{Mode: o.Mode, PromptAppend: o.PromptAppend, SnippetIDsAppend: o.SnippetIDsAppend, Prompt: o.Prompt, SnippetIDs: o.SnippetIDs, Enabled: o.Enabled}
+	if out.Mode == "" {
+		out.Mode = IdentityOverlayAppend
+	}
+	if err := ValidateIdentityOverlay(out); err != nil {
+		return out, err
+	}
+	if out.Mode == IdentityOverlayOverride {
+		out.SnippetIDs = dedupeIdentityIDs(out.SnippetIDs)
+		out.SnippetIDsAppend = nil
+	} else {
+		out.SnippetIDsAppend = dedupeIdentityIDs(out.SnippetIDsAppend)
+		out.SnippetIDs = nil
+	}
+	return out, nil
+}
+
+// dedupeIdentityIDs keeps the first occurrence of each ID in order; a nil
+// or empty input yields nil.
+func dedupeIdentityIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
 }
 
 // ProjectIdentities is a project's whole local identity layer: overlays of
@@ -336,11 +475,28 @@ type IdentityPreviewRequest struct {
 	PreviewRole IdentityRole `json:"preview_role,omitempty"`
 }
 
+// Validate checks a preview request's own shape: the identity ID must be a
+// stable identity ID, and an explicit PreviewRole (non-empty) must be one of
+// the three permission scopes. An absent PreviewRole is valid and defaults
+// to the identity's own role; an explicitly invalid one is refused here so
+// the Server answers 4xx instead of silently rendering some other role.
+func (r IdentityPreviewRequest) Validate() error {
+	if !ValidIdentityID(r.ID) {
+		return fmt.Errorf("%w: invalid identity id %q", ErrIdentityInvalid, r.ID)
+	}
+	if r.PreviewRole != "" && !ValidIdentityRole(r.PreviewRole) {
+		return fmt.Errorf("%w: unknown preview role %q", ErrIdentityInvalid, string(r.PreviewRole))
+	}
+	return nil
+}
+
 // EffectiveRole reports which permission scope the preview renders the
-// layer-1 base for: the requested simulation when valid, else the
-// identity's own role.
+// layer-1 base for: the requested simulation when present, else the
+// identity's own role. Only an absent PreviewRole defaults; an explicitly
+// invalid one is refused by Validate (and returns the identity's own role
+// here so a caller that skipped Validate never invents a scope).
 func (r IdentityPreviewRequest) EffectiveRole(id TeamIdentity) IdentityRole {
-	if ValidIdentityRole(r.PreviewRole) {
+	if r.PreviewRole != "" && ValidIdentityRole(r.PreviewRole) {
 		return r.PreviewRole
 	}
 	return id.Role
