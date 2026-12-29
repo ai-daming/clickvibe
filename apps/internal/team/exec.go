@@ -325,8 +325,8 @@ func classifyCommandFailureWithEvidence(argv, rawArgv []string, err error, stder
 	// reconnect progress and the terminal error. The known stdin removes the
 	// echoed task block from the stderr tail only — the process error line
 	// is not part of the echo removal — and classification and the
-	// diagnostic then judge the same selected exit evidence. Every other
-	// CLI keeps the complete cause text and its existing behavior.
+	// diagnostic then judge the same selected exit evidence. Other CLIs
+	// classify the complete cause text.
 	judgeSource := causeSource
 	if isCodexCLI(rawArgv) {
 		judgeSource = err.Error()
@@ -355,6 +355,8 @@ func classifyCommandFailureWithEvidence(argv, rawArgv []string, err error, stder
 			display = err.Error() + "\n" + display
 		}
 		e = fmt.Errorf("%s: %s", label, tailLine(redactSecrets(display)))
+	} else if nativeCLIFor(rawArgv) == nativeCLIPi {
+		e = fmt.Errorf("%s: %s", label, redactSecrets(tailLine(piFailureText(err.Error(), string(stderrTail)))))
 	} else {
 		e = fmt.Errorf("%s: %s", label, redactSecrets(tailLine(judgeSource)))
 	}
