@@ -346,13 +346,28 @@ func TestRecognizeAndParseInstallDir(t *testing.T) {
 	if got := Recognize(root); got.Isolated() || len(got.Programs) != 0 {
 		t.Fatalf("bin-only layout must not be an isolated artifact dir: %+v", got)
 	}
-	// The isolated artifact set: every other program beside the entry.
+	// Programs in <root>/bin are the manual install layout: known, but
+	// never mistaken for a just-extracted download directory.
 	for _, name := range []string{"clickvibe-server", "clickvibe-runner", "clickvibe-intake"} {
-		if err := os.WriteFile(filepath.Join(root, exeName(name)), []byte("x"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(bin, exeName(name)), []byte("x"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if got := Recognize(root); !got.Known() || !got.Isolated() || len(got.Programs) != 3 {
+	if got := Recognize(root); !got.Known() || got.Isolated() || len(got.Programs) != 3 {
+		t.Fatalf("manual bin layout misclassified: %+v", got)
+	}
+	// A flat download directory with the programs beside the entry is an
+	// isolated artifact set until the customer confirms an install root.
+	artifact := t.TempDir()
+	if err := os.WriteFile(filepath.Join(artifact, EntryName()), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"clickvibe-server", "clickvibe-runner", "clickvibe-intake"} {
+		if err := os.WriteFile(filepath.Join(artifact, exeName(name)), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := Recognize(artifact); !got.Known() || !got.Isolated() || len(got.Programs) != 3 {
 		t.Fatalf("artifact dir not recognized: %+v", got)
 	}
 	// Once a choice record exists it is an install root, not an isolated dir.

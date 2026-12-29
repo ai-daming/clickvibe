@@ -1,0 +1,259 @@
+package bootstrap
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func allReadyWithResolved(t *testing.T, root string) []CheckResult {
+	t.Helper()
+	return []CheckResult{
+		{Component: CompPlatform, Status: StatusReady, Detail: HostOSArch()},
+		{Component: CompRoot, Status: StatusReady, Detail: root, Resolved: filepath.Join(root, "ignored-root-path")},
+		{Component: CompSpace, Status: StatusReady, Detail: "ok"},
+		{Component: CompModelCLI, Status: StatusReady, Detail: "cli", Resolved: filepath.Join(root, "tools", "model", "bin")},
+		{Component: CompCLIRuntime, Status: StatusReady, Detail: "node", Resolved: filepath.Join(root, "tools", "node", "bin")},
+		{Component: CompGit, Status: StatusReady, Detail: "git", Resolved: filepath.Join(root, "tools", "git", "bin")},
+		{Component: CompIsolation, Status: StatusReady, Detail: "isolation", Resolved: filepath.Join(root, "tools", "isolation", "bin")},
+		{Component: CompHostingTool, Status: StatusReady, Detail: "gh", Resolved: filepath.Join(root, "tools", "gh", "bin")},
+	}
+}
+
+func TestVerifiedToolDirsOrderedReadyOnlyAndDeduped(t *testing.T) {
+	root := t.TempDir()
+	results := []CheckResult{
+		{Component: CompHostingTool, Status: StatusReady, Resolved: filepath.Join(root, "gh", "bin")},
+		{Component: CompGit, Status: StatusReady, Resolved: filepath.Join(root, "git", "bin")},
+		{Component: CompModelCLI, Status: StatusReady, Resolved: filepath.Join(root, "model", "bin")},
+		{Component: CompCLIRuntime, Status: StatusReady, Resolved: filepath.Join(root, "node", "bin")},
+		{Component: CompIsolation, Status: StatusReady, Resolved: filepath.Join(root, "git", "bin")}, // duplicate, deduped
+		// These must never contribute a PATH directory:
+		{Component: CompPlatform, Status: StatusReady, Resolved: filepath.Join(root, "platform", "bin")},
+		{Component: CompRoot, Status: StatusReady, Resolved: filepath.Join(root, "root-bin")},
+		{Component: CompSpace, Status: StatusReady, Resolved: filepath.Join(root, "space-bin")},
+		// Unverified components contribute nothing:
+		{Component: CompModelCLI + "-missing", Status: StatusReady},
+	}
+	// Replace model-cli with a non-ready result in a second list below.
+	got := VerifiedToolDirs(results)
+	want := []string{
+		filepath.Join(root, "model", "bin"),
+		filepath.Join(root, "node", "bin"),
+		filepath.Join(root, "git", "bin"),
+		filepath.Join(root, "gh", "bin"),
+	}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("VerifiedToolDirs = %v, want %v (model launcher before its Node runtime)", got, want)
+	}
+
+	// A missing, failed, unimplemented or non-absolute Resolved is never used.
+	got = VerifiedToolDirs([]CheckResult{
+		{Component: CompModelCLI, Status: StatusMissing, Resolved: filepath.Join(root, "missing", "bin")},
+		{Component: CompCLIRuntime, Status: StatusReady, Resolved: "relative/node/bin"},
+		{Component: CompGit, Status: StatusFailed, Resolved: filepath.Join(root, "failed", "bin")},
+		{Component: CompIsolation, Status: StatusNotImplemented, Resolved: filepath.Join(root, "unimpl", "bin")},
+		{Component: CompHostingTool, Status: StatusNotApplicable, Resolved: filepath.Join(root, "na", "bin")},
+	})
+	if len(got) != 0 {
+		t.Fatalf("unverified paths leaked into startup PATH: %v", got)
+	}
+}
+
+func TestStartupCommandsSelectedServicesAndReadinessGate(t *testing.T) {
+	root := t.TempDir()
+	choices := Choices{Mode: ModeNew, Services: ServiceSet{Server: true, Runner: true, Intake: true}, Hosting: HostingLocal, ModelCLI: "codex"}
+	results := allReadyWithResolved(t, root)
+	cmds := startupCommands(root, choices, results)
+	if len(cmds) != 3 {
+		t.Fatalf("startup commands = %d, want 3", len(cmds))
+	}
+	for i, want := range []string{"server", "runner", "intake"} {
+		if cmds[i].Service != want {
+			t.Fatalf("cmds[%d] = %s, want %s", i, cmds[i].Service, want)
+		}
+	}
+	// Join mode selects only the Runner, even if the choices carry only Runner.
+	join := Choices{Mode: ModeJoin, Services: JoinServices, ModelCLI: "codex"}
+	cmds = startupCommands(root, join, results)
+	if len(cmds) != 1 || cmds[0].Service != "runner" {
+		t.Fatalf("join startup commands = %+v", cmds)
+	}
+	// A Server-only local install gets only the Server.
+	serverOnly := Choices{Mode: ModeNew, Services: ServiceSet{Server: true}, Hosting: HostingLocal}
+	cmds = startupCommands(root, serverOnly, results)
+	if len(cmds) != 1 || cmds[0].Service != "server" {
+		t.Fatalf("server-only startup commands = %+v", cmds)
+	}
+
+	// Incomplete or needs-action results never emit commands.
+	for _, state := range []Status{StatusMissing, StatusFailed, StatusNotImplemented} {
+		bad := append([]CheckResult(nil), results...)
+		bad[3].Status = state // model-cli
+		if cmds := startupCommands(root, choices, bad); cmds != nil {
+			t.Fatalf("state %s still emitted startup commands: %+v", state, cmds)
+		}
+	}
+	var buf bytes.Buffer
+	bad := append([]CheckResult(nil), results...)
+	bad[4].Status = StatusMissing // cli-runtime
+	Written := func() RecoveryState {
+		buf.Reset()
+		state := WriteReport(&buf, root, bad)
+		WriteStartupCommands(&buf, root, choices, bad)
+		return state
+	}()
+	if Written != RecoveryNeedsAction || strings.Contains(buf.String(), "Start the selected services") {
+		t.Fatalf("needs-action emitted startup commands (state=%s):\n%s", Written, buf.String())
+	}
+}
+
+func TestPOSIXStartupCommandQuotesPathsAndScopesPATH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell execution test")
+	}
+	base := t.TempDir()
+	root := filepath.Join(base, `cv demo 'quote' $var & ; `+"`echo no`")
+	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(root, "bin", "clickvibe-server")
+	body := "#!/bin/sh\nprintf 'PWD:%s\\n' \"$PWD\"\nprintf 'ARG:%s\\n' \"$@\"\nprintf 'PATH:%s\\n' \"$PATH\"\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dirs := []string{
+		filepath.Join(base, `tool 'one' $node; & bin`),
+		filepath.Join(base, "tool two bin"),
+	}
+	cmdline := posixServiceCommand(root, dirs, "clickvibe-server", "server.json")
+
+	// Execute the exact emitted command in a clean shell with a baseline PATH.
+	run := func(ambientPath string, wantPath string) {
+		t.Helper()
+		env := []string{"PATH=" + ambientPath}
+		if ambientPath == "" {
+			env = []string{} // truly unset/empty PATH: no trailing empty entry
+		}
+		c := exec.Command("sh", "-c", cmdline)
+		c.Env = env
+		out, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("emitted command failed: %v\ncmd: %s\n%s", err, cmdline, out)
+		}
+		text := string(out)
+		for _, want := range []string{
+			"PWD:" + root,
+			"ARG:-config\nARG:server.json",
+			"PATH:" + wantPath,
+		} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("output missing %q:\n%s\ncmd: %s", want, text, cmdline)
+			}
+		}
+	}
+	run("/usr/bin:/bin", strings.Join(dirs, ":")+":/usr/bin:/bin")
+	run("", strings.Join(dirs, ":"))
+	if !strings.Contains(cmdline, `exec ./bin/clickvibe-server -config server.json`) {
+		t.Fatalf("command does not keep the documented startup form: %s", cmdline)
+	}
+	// No verified directories: no PATH assignment at all.
+	plain := posixServiceCommand(root, nil, "clickvibe-server", "server.json")
+	if strings.Contains(plain, "PATH=") || !strings.Contains(plain, "exec ./bin/clickvibe-server -config server.json") {
+		t.Fatalf("no-dirs command = %s", plain)
+	}
+}
+
+func TestPowerShellStartupCommandQuotesPathsAndScopesPATH(t *testing.T) {
+	root := `C:\cv demo 'quote' $var & ; ` + "`echo no`"
+	dirs := []string{
+		`C:\tool 'one' $node; & bin`,
+		`D:\tool two\bin`,
+	}
+	cmd := powerShellServiceCommand(root, dirs, "clickvibe-runner.exe", "runner.json")
+	for _, want := range []string{
+		"Set-Location -LiteralPath 'C:\\cv demo ''quote'' $var & ; `echo no`'",
+		"$oldPath = $env:Path",
+		"$env:Path = 'C:\\tool ''one'' $node; & bin;D:\\tool two\\bin'",
+		"if ($oldPath) { $env:Path += [IO.Path]::PathSeparator + $oldPath }",
+		`try { & '.\bin\clickvibe-runner.exe' -config '.\runner.json' } finally { $env:Path = $oldPath }`,
+	} {
+		if !strings.Contains(cmd, want) {
+			t.Fatalf("PowerShell command missing %q:\n%s", want, cmd)
+		}
+	}
+	// The emitted single-quoted strings contain no unescaped single quote.
+	for _, line := range strings.Split(cmd, "\n") {
+		if !strings.HasPrefix(line, "Set-Location") && !strings.HasPrefix(line, "$env:Path = ") && !strings.Contains(line, "try {") {
+			continue
+		}
+		rest := line
+		if i := strings.Index(rest, "'"); i >= 0 {
+			rest = rest[i:]
+			if !strings.HasPrefix(rest, "'") || strings.Count(rest, "'")%2 != 0 {
+				t.Fatalf("unbalanced single quotes in line: %s", line)
+			}
+		}
+	}
+	if !strings.Contains(cmd, `'.\bin\clickvibe-runner.exe'`) || !strings.Contains(cmd, `'.\runner.json'`) {
+		t.Fatalf("PowerShell command lost documented layout:\n%s", cmd)
+	}
+	plain := powerShellServiceCommand(root, nil, "clickvibe-server.exe", "server.json")
+	if strings.Contains(plain, "$env:Path") || !strings.Contains(plain, `& '.\bin\clickvibe-server.exe' -config '.\server.json'`) {
+		t.Fatalf("no-dirs PowerShell command = %s", plain)
+	}
+}
+
+func TestFlowPrintsStartupCommandsOnlyWhenReadyAndWritesNoExtraFiles(t *testing.T) {
+	root := t.TempDir()
+	hooks := Hooks{}
+	results := allReadyWithResolved(t, root)
+	for _, r := range results {
+		r := r
+		hooks[r.Component] = Hook{Check: func(context.Context, Request) CheckResult { return r }}
+	}
+	if err := SaveChoices(root, Choices{Mode: ModeNew, Services: ServiceSet{Server: true, Runner: true}, Hosting: HostingLocal, ModelCLI: "codex"}); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	f := &Flow{Term: NewTerminal(strings.NewReader("\n\n"), &out), Hooks: hooks, CWD: root}
+	res, err := f.Run(context.Background())
+	if err != nil {
+		t.Fatalf("Run: %v\n%s", err, out.String())
+	}
+	if Summarize(res) != RecoveryReady {
+		t.Fatalf("summarize = %s", Summarize(res))
+	}
+	text := out.String()
+	for _, want := range []string{
+		"Start the selected services",
+		"Server:",
+		"Runner:",
+		"exec ./bin/clickvibe-server -config server.json",
+		"exec ./bin/clickvibe-runner -config runner.json",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("output missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "Intake:") {
+		t.Fatalf("unselected Intake got a startup command:\n%s", text)
+	}
+	// Only the choice record exists: no launcher, config or tool record is written.
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != StateFileName {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("ready run wrote extra files: %v", names)
+	}
+}
