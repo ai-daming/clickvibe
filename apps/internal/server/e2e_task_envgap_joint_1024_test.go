@@ -30,6 +30,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -140,6 +141,52 @@ func gapJointPostDrop(t *testing.T, url, op, id, claimKey string, body any, drop
 	}
 	defer resp.Body.Close()
 	return resp.StatusCode, nil
+}
+
+// gapJointProxyTransport passes every request to the real Server handler
+// except one: the progress bundle upload (POST /api/v1/exec/git/bundle) is
+// rejected with a real HTTP 500, the way a failing store presents itself
+// on the wire. Everything else — claim, git fetch, result, artifact upload
+// — travels unchanged. The proxy records every posted wire result body, so
+// the acceptance can read the exact EnvMissing the real producer emitted.
+type gapJointProxyTransport struct {
+	next    http.Handler
+	mu      sync.Mutex
+	results []p.Result
+}
+
+func (h *gapJointProxyTransport) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/"+p.ExecBundlePath) {
+		http.Error(w, "progress bundle write rejected (controlled proxy)", http.StatusInternalServerError)
+		return
+	}
+	if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/result") {
+		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err == nil {
+			var res p.Result
+			if json.Unmarshal(body, &res) == nil {
+				h.mu.Lock()
+				h.results = append(h.results, res)
+				h.mu.Unlock()
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
+	}
+	h.next.ServeHTTP(w, r)
+}
+
+func (h *gapJointProxyTransport) postedResults() []p.Result {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]p.Result(nil), h.results...)
+}
+
+func gapJointProxyServer(t *testing.T, s *Server) (*gapJointProxyTransport, string) {
+	t.Helper()
+	tr := &gapJointProxyTransport{next: s.Handler("exec", "admin", "pw", http.NotFoundHandler())}
+	srv := httptest.NewServer(tr)
+	t.Cleanup(srv.Close)
+	return tr, srv.URL
 }
 
 // gapJointClaim polls for work like a progress-capable production Runner:
@@ -976,4 +1023,187 @@ fi
 	if key := s.issueLeaseKey(pr.Name, job.Issue.ID); key != "" {
 		t.Fatalf("the failed round must release the claim, got %q", key)
 	}
+}
+
+// TestJointTaskEnvGap1024RealCheckGapUnconfirmedScenePreserved closes the
+// last jointly unverified gap: the real producer's unconfirmed path with
+// scene preservation. A real outer HTTP proxy in front of the real Server
+// handler rejects every progress bundle upload with a real 500, so the
+// worker's development snapshot is never accepted — exactly the forced
+// progress-save loss no in-process hook could produce. The team's formal
+// review check then hits a real host-entry missing tool (a staged host
+// `go` with no gofmt sibling, same as the confirmed variant), and the real
+// producer must report the typed unconfirmed handoff itself: Head="" over
+// the ordinary authenticated finish, never a claimed lossless recovery.
+// The run preserves the actual local scene before cleanup — the worker's
+// uncommitted bytes must reach the Server's artifact store through the
+// Runner's own exit reclaim (spool → publish → store) — and the issue
+// settles paused on the reporting machine, no machine receiving it back
+// automatically.
+func TestJointTaskEnvGap1024RealCheckGapUnconfirmedScenePreserved(t *testing.T) {
+	s, _, pr, _ := setup(t, false)
+	// One formal check; the staged host `go` answers the version probe with
+	// the host toolchain and ships no gofmt sibling, so the shared typed
+	// entry refuses the check for real during review.
+	pj := s.projects[pr.Name]
+	pj.Checks = [][]string{{"gofmt", "-l", "."}}
+	s.projects[pr.Name] = pj
+	pr.Checks = pj.Checks
+	tr, url := gapJointProxyServer(t, s)
+	ctx := t.Context()
+
+	fakeBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fakeBin, "go"), []byte("#!/bin/sh\necho \""+strings.TrimSpace(gitVersionLine())+"\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	runtime := filepath.Join(t.TempDir(), "runner-unconfirmed")
+	if err := os.MkdirAll(runtime, 0700); err != nil {
+		t.Fatal(err)
+	}
+	machineA := node.RunnerID(runtime)
+	jobA := gapJointClaim(t, url, machineA)
+	if jobA.Claim == "" {
+		t.Fatal("first ordinary claim received no dispatch")
+	}
+	call := func(name string, args map[string]any) string {
+		t.Helper()
+		b, err := json.Marshal(map[string]any{"name": name, "arguments": args})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	const sceneMarker = "scene-marker-1024-unsaved-bytes"
+	bin := progressTeamModelBin(t)
+	lead := writeProgressTeamModel(t, bin, "unc-lead", fmt.Sprintf(`
+if [ "$n" = 1 ]; then
+  call %s
+elif [ "$n" = 2 ]; then
+  call %s
+else
+  sleep 300
+fi
+`, shellSingleQuote(call("cv_assign", map[string]any{
+		"assignments": []map[string]any{{"id": "w", "task": "commit the checked marker"}},
+	})),
+		shellSingleQuote(call("cv_review", map[string]any{"spec": "commit the checked marker"}))))
+	// The worker commits real work, then leaves real uncommitted bytes
+	// behind: the scene the preservation must carry is not a clean tree.
+	worker := writeProgressTeamModel(t, bin, "unc-worker", fmt.Sprintf(`
+if [ "$n" = 1 ]; then
+  call %s
+elif [ "$n" = 2 ]; then
+  call %s
+elif [ "$n" = 3 ]; then
+  call %s
+else
+  sleep 300
+fi
+`, shellSingleQuote(call("cv_exec", map[string]any{"command": "printf 'checked\n' > checked.txt && git add checked.txt && git -c user.name=w -c user.email=w@example.org -c commit.gpgsign=false commit -qm work"})),
+		shellSingleQuote(call("cv_exec", map[string]any{"command": "printf '" + sceneMarker + "\n' > unsaved.txt"})),
+		shellSingleQuote(call("cv_done", map[string]any{"summary": "committed the marker"}))))
+	reviewer := writeProgressTeamModel(t, bin, "unc-review", `call '{"name":"cv_approve","arguments":{"summary":"ok"}}'`)
+	models := p.Models{
+		Lead: []string{lead}, Worker: []string{worker}, Reviewer: []string{reviewer},
+		MaxWorkers: 2, TimeoutSeconds: 90, ShellFallback: []string{worker},
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- node.Execute(ctx, node.Config{Server: url, Runtime: runtime, Models: models}, "exec", jobA, team.Dispatch)
+	}()
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("the Runner loop must post the typed unconfirmed handoff itself, got %v", err)
+		}
+	case <-time.After(180 * time.Second):
+		events, _ := s.Logs(ctx, pr.Name, jobA.Issue.ID)
+		t.Fatalf("the Runner loop did not settle its unconfirmed check gap (events: %s)", progressEventTail(events, 12))
+	}
+
+	// The real producer posted the exact unconfirmed wire shape: task
+	// scope, host-entry stage, the check's argv digest, and an empty head —
+	// the snapshot never reached the Server, so nothing may be claimed.
+	var gapReport *p.EnvMissing
+	for _, res := range tr.postedResults() {
+		if res.EnvMissing != nil {
+			gapReport = res.EnvMissing
+			break
+		}
+	}
+	if gapReport == nil {
+		t.Fatalf("the Runner never posted a typed env-missing result: %+v", tr.postedResults())
+	}
+	if gapReport.Scope != "task" || gapReport.Stage != p.EnvStageHostEntry || gapReport.Tool != "go" ||
+		gapReport.ArgvDigest != p.EnvMissingArgvDigest(pr.Checks[0]) || gapReport.Head != "" || gapReport.Base != jobA.Base {
+		t.Fatalf("the real producer's report is not the typed unconfirmed handoff: %+v", gapReport)
+	}
+
+	// The Server settled it paused on the reporting machine; the claim is
+	// released; the progress ref stays absent (the proxy rejected every
+	// bundle write, and the Server must not have invented one).
+	d := readDecisionOr(t, ctx, pr, jobA.Issue.ID)
+	if d.Wait == nil || d.Wait.Kind != "env" {
+		t.Fatalf("the unconfirmed handoff must settle as a typed environment wait: %+v", d.Wait)
+	}
+	if d.EnvGap == nil || d.EnvGap.RunnerID != machineA || !d.EnvGap.Unconfirmed {
+		t.Fatalf("the record must pin the scene to machine %q as unconfirmed: %+v", machineA, d.EnvGap)
+	}
+	if d.Hold != "paused" {
+		t.Fatalf("the unconfirmed handoff must settle paused, got hold %q", d.Hold)
+	}
+	if key := s.issueLeaseKey(pr.Name, jobA.Issue.ID); key != "" {
+		t.Fatalf("the claim must be released, got %q", key)
+	}
+	if progressRefVersion(t, ctx, pr, jobA.Issue.ID) != "" {
+		t.Fatal("no progress ref may exist: every bundle write was rejected")
+	}
+
+	// The preserved scene must reach the recorded artifact store: the
+	// worker's actual uncommitted bytes must be readable from the Server's
+	// artifact directory — the scene the report claims is the scene the
+	// store keeps. The claim directory itself ends either reclaimed or
+	// kept for the drain (unarchived pending spools own delivery), both
+	// contract-conformant; anything else with a live team's workspace
+	// still inside is a failure.
+	adir := s.artifactDir(pr.Name, jobA.Issue.ID)
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		found := false
+		_ = filepath.WalkDir(adir, func(path string, de os.DirEntry, werr error) error {
+			if werr != nil || de.IsDir() {
+				return nil
+			}
+			if b, rerr := os.ReadFile(path); rerr == nil && bytes.Contains(b, []byte(sceneMarker)) {
+				found = true
+			}
+			return nil
+		})
+		if found {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the preserved scene bytes never reached the artifact store at %s", adir)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	claimDirs, rerr := os.ReadDir(runtime)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	for _, e := range claimDirs {
+		if !e.IsDir() {
+			continue
+		}
+		kept := filepath.Join(runtime, e.Name())
+		wt := filepath.Join(kept, "wt")
+		if entries, werr := os.ReadDir(wt); werr == nil && len(entries) > 0 {
+			t.Fatalf("the kept claim %s still holds %d member worktrees; the scene was already archived, the workspace must not linger", e.Name(), len(entries))
+		}
+	}
+	// No machine receives the paused issue automatically.
+	gapE2EExpectNoWork(t, url, machineA, nil)
+	gapE2EExpectNoWork(t, url, "7777777777777777", nil)
 }
