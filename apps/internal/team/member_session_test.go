@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -375,6 +376,107 @@ func TestMemberSessionGenerationTransitions(t *testing.T) {
 	}
 	if !hasCorrupt || !hasMissing {
 		t.Fatalf("missing rotation diagnostics in %s: %v", dir, eventsOfKind(t, sink, "note"))
+	}
+}
+
+func TestMemberSessionRebuildAfterVerificationFailure(t *testing.T) {
+	for _, scenario := range []string{"completion", "preparation", "provisioning failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			const secret = "private-session-provisioning-test-key"
+			host := filepath.Join(t.TempDir(), strings.Repeat("a", 180), strings.Repeat("b", 180)+"\n"+secret)
+			if err := os.MkdirAll(host, 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PI_CODING_AGENT_DIR", host)
+			t.Setenv("OPENAI_API_KEY", secret)
+			tm, sink, _ := journalTeam(t)
+			m := tm.members["api"]
+			first := prepareMemberTest(t, tm, m, "pi")
+			old := first.native
+			original := memberTestTranscript(t, old, old.id)
+			first.completeMemberSession("", "", nil)
+			if !old.established || old.file != original || old.rebuild || old.pendingRotate != "" {
+				t.Fatalf("expected an established session with no rotation pending: %+v", old)
+			}
+			first.finishInput(false)
+			turn := prepareMemberTest(t, tm, m, "pi")
+			if turn.native != old {
+				t.Fatal("healthy session was not reused")
+			}
+
+			duplicate := filepath.Join(old.dir, old.id+".jsonl")
+			const duplicateBody = "{\"type\":\"session\"}\n"
+			writeMemberTestFile(t, duplicate, duplicateBody)
+			checkEvidence := func() {
+				t.Helper()
+				for path, want := range map[string]string{
+					original:  "{\"type\":\"model_change\",\"provider\":\"test\",\"modelId\":\"pi-test\"}\n",
+					duplicate: duplicateBody,
+				} {
+					data, err := os.ReadFile(path)
+					if err != nil || string(data) != want {
+						t.Fatalf("previous generation evidence at %s: %q, error %v", path, data, err)
+					}
+				}
+			}
+			if scenario == "completion" {
+				turn.completeMemberSession("", "", nil)
+				if !old.rebuild || old.file != original {
+					t.Fatalf("completion should mark the ambiguous generation for rebuild: %+v", old)
+				}
+			}
+			turn.finishInput(false)
+
+			wantNumber := old.number + 1
+			if scenario == "provisioning failure" {
+				// A looping host manifest entry fails provisioning after mkdir,
+				// independent of the permissions of the test process.
+				auth := filepath.Join(host, "auth.json")
+				if err := os.Symlink("auth.json", auth); err != nil {
+					t.Fatal(err)
+				}
+				failed := newSession(t.Context(), tm, m, false)
+				g, err := failed.prepareMemberSession([]string{"pi"}, tm.dir)
+				failed.finishInput(true)
+				if g != nil || err == nil || m.nativeSession != old {
+					t.Fatalf("failed provisioning returned %v, %v with active generation %+v", g, err, m.nativeSession)
+				}
+				msg := err.Error()
+				if !strings.Contains(msg, "provision member native session g2") ||
+					!strings.Contains(msg, syscall.ELOOP.Error()) || strings.Contains(msg, secret) ||
+					strings.ContainsAny(msg, "\n\r") || len([]rune(msg)) > 320 {
+					t.Fatalf("expected a bounded provisioning error with generation and root cause, got %q", msg)
+				}
+				checkEvidence()
+				if err := os.Remove(auth); err != nil {
+					t.Fatal(err)
+				}
+				wantNumber++
+			}
+
+			next := prepareMemberTest(t, tm, m, "pi")
+			g := next.native
+			if g != m.nativeSession || g.number != wantNumber || filepath.Base(g.dir) != fmt.Sprintf("g%d", wantNumber) ||
+				g.established || g.file != "" || g.id == old.id {
+				t.Fatalf("expected a fresh active generation g%d, got %+v", wantNumber, g)
+			}
+			const full = "# Role\n\nWorker\n# Issue\n\nRepair the member session"
+			if input := next.memberSessionInput(full, nil, full); !strings.HasPrefix(input, full+"\n") {
+				t.Fatalf("fresh launch did not get the full bootstrap prompt: %q", input)
+			}
+			notes := eventTail(t, sink, 20)
+			if !strings.Contains(notes, "Worker native session g1 (pi): native state verification failed") ||
+				!strings.Contains(notes, "multiple native files match the session identity") {
+				t.Fatalf("missing diagnostic for the ambiguous generation: %s", notes)
+			}
+			checkEvidence()
+			memberTestTranscript(t, g, g.id)
+			next.completeMemberSession("", "", nil)
+			next.finishInput(false)
+			if resumed := prepareMemberTest(t, tm, m, "pi"); resumed.native != g || !g.established {
+				t.Fatal("replacement session was not established and reused")
+			}
+		})
 	}
 }
 
