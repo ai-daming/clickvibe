@@ -897,6 +897,10 @@ func (s *Server) itemStatusRows(ctx context.Context, name string) ([]p.Item, []i
 		for _, i := range issues {
 			it, d, l := s.liveItemWithLease(ctx, n, i, records[decisionRef(i.ID)])
 			it.PreEnrollment = historical(i, at)
+			// #1027 binding point: the additive environment-block projection.
+			// A nil result keeps the item exactly as before; the projections
+			// live in envblock_claim.go / envblock_verify.go (downstream).
+			it.EnvBlock = s.envBlockForItem(n, i, &it, &d, &l)
 			items = append(items, it)
 			rows = append(rows, itemRuntimeRow{project: n, issue: i.ID, d: d, l: l})
 		}

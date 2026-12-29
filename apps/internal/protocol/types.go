@@ -1072,6 +1072,14 @@ type Item struct {
 	// human approval. Older items may omit it even when Status is "approval".
 	Approval *ApprovalContext `json:"approval,omitempty"`
 
+	// EnvBlock (#1027) is the additive environment-block projection on the
+	// original issue: stage, affected commands, required-vs-actual
+	// conditions and the in-place re-verify affordance. Nil keeps every
+	// existing rendering byte-identical; see protocol/envblock.go for the
+	// field contract. Populated only when the ordinary/queue or platform-
+	// verify projection finds a live, settled environment block.
+	EnvBlock *EnvBlock `json:"env_block,omitempty"`
+
 	Progress *ProgressSummary `json:"progress,omitempty"`
 
 	// RunSeconds is the issue's accumulated actually-executing time across
