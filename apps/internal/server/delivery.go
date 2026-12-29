@@ -1860,13 +1860,23 @@ func (s *Server) recover(ctx context.Context, pr p.Project, i p.Issue, d *decisi
 	if actual.ID == "" && x.Pending == "publish" {
 		// The publish marker predates the write, so the outcome is unknown
 		// and one empty lookup proves nothing — the host's list may omit
-		// items. The receipt is never replayed: the pass holds for the
-		// human's reconciliation with the bounded cause, and a later read
-		// that finds the PR completes the chain instead.
+		// items. The receipt is never replayed: the pass re-reads on the
+		// persisted backoff (#1100), and the budget spent it pauses for the
+		// human with the host's own manual-open entry. The resume of that
+		// pause is read-only — the recovery re-reads the remote, an appeared
+		// PR confirms the receipt, a still-absent PR re-enters this same
+		// bounded chain on a fresh budget. The system side never publishes
+		// from this pause: the issue-keyed lookup cannot prove remote
+		// absence, and a push could fast-forward a remote branch someone
+		// reset to an ancestor — the human opens the PR on the host instead,
+		// so the recovery never overwrites changed remote state and never
+		// creates a duplicate beside a PR the filtered lookup missed.
 		if waiting(d, s.now()) {
 			return nil
 		}
-		return s.uncertain(pr, i, d, errors.New("publish receipt unconfirmed: lookup found no PR"))
+		cause := publishReceiptUnconfirmed
+		s.auditWriteUnconfirmed(pr, i, d, "publish", cause)
+		return s.armWait(ctx, pr, i, d, "publish", cause, proofWritten)
 	}
 	if actual.ID == "" || actual.Head != x.PR.Head || (x.PR.ID != "" && x.PR.ID != actual.ID) {
 		return s.changedCandidate(ctx, pr, i, d, actual)

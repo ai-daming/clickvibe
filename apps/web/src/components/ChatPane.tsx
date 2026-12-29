@@ -5,6 +5,7 @@ import AttachmentEditor, { addPastedFiles, type AttachmentSet } from './Attachme
 import { newClientRef } from '../lib/attachments'
 
 import { conflictMessage, outcomeUnknown } from '../lib/writeintent'
+import { safeHttpUrl } from '../lib/url'
 import type { ApprovalProps } from './ApproveButton'
 import ChatHeader from './ChatHeader'
 import ChatTimeline, { type BodyTabHint } from './ChatTimeline'
@@ -70,6 +71,24 @@ interface Props extends ApprovalProps {
   // #953: the timeline's internal scroll container, for per-conversation
   // scroll position restore by the workspace.
   scrollContainerRef?: MutableRefObject<HTMLDivElement | null>
+}
+
+// DetailText renders one server notice line with any http(s) URL turned
+// into a direct link (the #1100 manual-open entry points at the host's PR
+// creation page). safeHttpUrl is the same boundary used for pr.url; every
+// other text stays verbatim.
+function DetailText({ text }: { text: string }) {
+  const parts = text.split(/(https?:\/\/[^\s，。；、）)>]+)/g)
+  return (
+    <p className="whitespace-pre-wrap break-words">
+      {parts.map((part, index) => {
+        const href = /^https?:\/\//i.test(part) ? safeHttpUrl(part) : null
+        return href
+          ? <a key={index} href={href} target="_blank" rel="noopener noreferrer" className="text-accent underline break-all">{part}</a>
+          : part
+      })}
+    </p>
+  )
 }
 
 export default function ChatPane(props: Props) {
@@ -567,7 +586,7 @@ function ConversationPane({ conv, issueMessages, item, bodyItem, modelEnabled, r
               )}
             </div>
             {resultNotice.question && <p className="whitespace-pre-wrap break-words">{resultNotice.question}</p>}
-            {resultNotice.detail && <p className="whitespace-pre-wrap break-words">{resultNotice.detail}</p>}
+            {resultNotice.detail && <DetailText text={resultNotice.detail} />}
             {resultNotice.next && <p className="text-inkMuted">{resultNotice.next}</p>}
           </div>
         )}
