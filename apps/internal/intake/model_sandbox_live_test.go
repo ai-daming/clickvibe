@@ -109,8 +109,6 @@ printf 'done'
 	checks := []struct{ name, want string }{
 		{"secret", "secret: cat: "},
 		{"listing", "listing: ls: cannot access"},
-		{"tmpwrite", "cannot create /tmp/cv-probe: Permission denied"},
-		{"fd3", "fd3: present"},
 		{"goalias", "go version go1."},
 		{"scratch", "scratch: "},
 	}
@@ -118,6 +116,31 @@ printf 'done'
 		if !strings.Contains(rec, c.want) {
 			t.Fatalf("boundary record missing %s (%q):\n%s", c.name, c.want, rec)
 		}
+	}
+	// The sandbox /tmp is a read-only filesystem: the probe write must fail
+	// (EROFS 'Read-only file system' on the finalization remount, EACCES
+	// 'Permission denied' on the underlying 0555 tmpfs — either denial is a
+	// boundary hold), the written content must never be readable back, and
+	// the intentional lock FD survives the isolation handoff.
+	var tmpWrite string
+	for _, line := range strings.Split(rec, "\n") {
+		if s, ok := strings.CutPrefix(line, "tmpwrite: "); ok {
+			tmpWrite = s
+		}
+	}
+	if tmpWrite == "" {
+		t.Fatalf("boundary record missing the tmpwrite line:\n%s", rec)
+	}
+	if !strings.Contains(tmpWrite, "Permission denied") && !strings.Contains(tmpWrite, "Read-only file system") {
+		t.Fatalf("sandbox /tmp probe write did not fail with a denial: %q:\n%s", tmpWrite, rec)
+	}
+	// cat appends the read-back on the same line: a trailing bare "probe"
+	// means the written content was readable back inside the sandbox.
+	if strings.HasSuffix(tmpWrite, "probe") {
+		t.Fatalf("sandbox /tmp probe write content readable back:\n%s", rec)
+	}
+	if !strings.Contains(rec, "fd3: present") {
+		t.Fatalf("boundary record missing fd3 present:\n%s", rec)
 	}
 	// The sandbox /usr/local is the automatic host-tool mask: an empty
 	// synthetic directory that shows exactly the authorized tool grants
