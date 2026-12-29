@@ -169,12 +169,19 @@ func mapKeys(set map[string]bool) []string {
 }
 
 // entryCapabilities returns the ids of the ready general entry
-// observations of one Runner's capability block. The final protocol
-// (#1064, Runner wave) will carry these as RunnerCapabilities.Entries
-// []EntryCapability with exact id matching ("platform-verify" today);
-// until that revision is integrated this stays empty — a missing report
-// is unknown and never ready, so the note can only understate, never
-// overstate, a capability.
+// observations of one Runner's capability block, matched by exact id from
+// the final protocol's Entries list ("platform-verify" today). The
+// dedicated Intake field is handled separately: this Runner never
+// verifies it, so intake stays unknown and never appears ready.
 func entryCapabilities(cap *p.RunnerCapabilities) []string {
-	return nil
+	if cap == nil {
+		return nil
+	}
+	var ids []string
+	for _, e := range cap.Entries {
+		if e.State == p.CapabilityReady {
+			ids = append(ids, e.ID)
+		}
+	}
+	return ids
 }

@@ -37,7 +37,7 @@ func TestCapabilityContextTextCategories(t *testing.T) {
 	facts := p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
 		ctxRunner("self", cur, []p.ModelLoginCapability{
 			{ID: "zhipu", State: p.CapabilityReady},
-			{ID: "openai", State: p.CapabilityUnavailable, Reason: p.CapabilityReasonProbeFailed},
+			{ID: "openai", State: p.CapabilityUnavailable},
 		}),
 		ctxRunner("alt-1", other, []p.ModelLoginCapability{{ID: "zhipu", State: p.CapabilityReady}}),
 		{ID: "quiet"}, // unreported: unknown, never absence
@@ -125,7 +125,7 @@ func TestCapabilityContextReachesFirstLeadPromptOnly(t *testing.T) {
 	j.Platforms = []string{curPlatform()}
 	sink := &capabilitySink{memSink: &memSink{repo: repo}, self: "cur",
 		facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
-			ctxRunner("cur", curPlatform(), []p.ModelLoginCapability{{ID: "zhipu", State: p.CapabilityUnavailable, Reason: p.CapabilityReasonProbeUnsupported}}),
+			ctxRunner("cur", curPlatform(), []p.ModelLoginCapability{{ID: "zhipu", State: p.CapabilityUnavailable}}),
 			ctxRunner("alt", "linux/amd64", []p.ModelLoginCapability{{ID: "zhipu", State: p.CapabilityReady}}),
 		}}}
 	lead := fakeModelIn(t, bin, "lead", "", []string{
@@ -146,7 +146,7 @@ func TestCapabilityContextReachesFirstLeadPromptOnly(t *testing.T) {
 	}
 	first, ok := leadModelIn(sink.memSink, 1)
 	if !ok || !strings.Contains(first, "Online capability context at work start") || !strings.Contains(first, "Model login(s) reported ready elsewhere: zhipu") {
-		t.Errorf("first Lead prompt lacks the capability note:\n%.400s", first)
+		t.Errorf("first Lead prompt lacks the capability note (len %d):\n%s", len(first), first)
 	}
 	if strings.Count(first, "Online capability context at work start") != 1 {
 		t.Errorf("note duplicated in the first prompt:\n%.400s", first)
@@ -188,5 +188,43 @@ func TestCapabilityWaitRealEntryPlatformVerify(t *testing.T) {
 	}
 	if !strings.Contains(got.Wait.Reason, "unknown") || strings.Contains(got.Wait.Reason, "cannot resolve") {
 		t.Errorf("unknown entry state must stay unknown, got: %s", got.Wait.Reason)
+	}
+}
+
+// Final protocol (#1064 runner wave): the note enumerates the real
+// platform-verify Entries observation — ready entries count as ready both
+// for this Runner and elsewhere, unknown ones stay unknown — and the
+// shared protocol matcher drives the wait classifier, so a Runner whose
+// entry block reports platform-verify ready flows through the existing
+// cv_wait as a measured match.
+func TestCapabilityContextFinalProtocolEntries(t *testing.T) {
+	cur := curPlatform()
+	entryCap := func(state, reason string) *p.RunnerCapabilities {
+		pp, _ := p.ParseRunnerPlatform(cur)
+		return &p.RunnerCapabilities{Platform: &pp,
+			Entries: []p.EntryCapability{{ID: "platform-verify", State: state, Reason: reason}}}
+	}
+	facts := p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
+		{ID: "self", Capabilities: entryCap(p.CapabilityReady, "")},
+		{ID: "alt", Capabilities: entryCap(p.CapabilityUnknown, p.CapabilityReasonProbeFailed)},
+	}}
+	got := capabilityContextText(facts, "self", cur)
+	if !strings.Contains(got, "ready entry(ies): platform-verify") {
+		t.Errorf("current Runner's ready entry missing:\n%s", got)
+	}
+	if strings.Contains(got, "Entry(ies) reported ready elsewhere") {
+		t.Errorf("unknown elsewhere must not appear ready:\n%s", got)
+	}
+	// The shared matcher matches the entry by exact id and keeps unknown
+	// unknown on both sides.
+	req := &p.CapabilityRequirement{Kind: p.CapabilityKindEntry, ID: "platform-verify"}
+	if got := runnerCapabilityState(facts.Runners[0].Capabilities, req); got != p.CapabilityReady {
+		t.Errorf("shared matcher: current entry %q", got)
+	}
+	if got := runnerCapabilityState(facts.Runners[1].Capabilities, req); got != p.CapabilityUnknown {
+		t.Errorf("shared matcher: probed-unknown entry %q", got)
+	}
+	if got := runnerCapabilityState(entryCap(p.CapabilityReady, ""), &p.CapabilityRequirement{Kind: p.CapabilityKindEntry, ID: "intake"}); got != p.CapabilityUnknown {
+		t.Errorf("intake must stay unknown via the shared matcher: %q", got)
 	}
 }

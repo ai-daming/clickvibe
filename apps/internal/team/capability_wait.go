@@ -240,24 +240,9 @@ const (
 )
 
 // runnerCapabilityState reads one requirement's observed state from one
-// Runner's capability block. An absent block or entry stays unknown: it is
-// never ready and never unavailable.
+// Runner's capability block through the shared protocol matcher: one
+// shared fact source for Server and Team. An absent block, provider or
+// entry stays unknown: it is never ready and never unavailable.
 func runnerCapabilityState(cap *p.RunnerCapabilities, req *p.CapabilityRequirement) string {
-	if cap == nil {
-		return ""
-	}
-	if req.Kind == p.CapabilityKindEntry {
-		// The Intake entry is the defined entry capability; any other
-		// entry identifier has no observer and stays unknown.
-		if req.ID == "intake" && cap.Intake != nil {
-			return cap.Intake.State
-		}
-		return ""
-	}
-	for _, m := range cap.ModelLogins {
-		if m.ID == req.ID {
-			return m.State
-		}
-	}
-	return ""
+	return p.CapabilityState(cap, req)
 }

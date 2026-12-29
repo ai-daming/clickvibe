@@ -57,7 +57,7 @@ func TestCapabilityWaitFlowsToReadySamePlatformRunner(t *testing.T) {
 	tm.job.Platforms = []string{cur}
 	sink := &capabilitySink{memSink: &memSink{}, self: "rqself",
 		facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
-			loginRunner("rqself", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeUnsupported),
+			loginRunner("rqself", "zhipu", p.CapabilityUnavailable, ""),
 			loginRunner("rqalt", "zhipu", p.CapabilityReady, ""),
 			{ID: "rqother"}, // capabilities unreported: unknown, but the match stands
 		}}}
@@ -132,8 +132,8 @@ func TestCapabilityWaitVerifiedAbsenceScoping(t *testing.T) {
 	tm.base = tm.pvHead
 	tm.sink = &capabilitySink{memSink: &memSink{}, self: "rqself",
 		facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
-			loginRunner("rqself", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeUnsupported),
-			loginRunner("rqone", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeUnsupported),
+			loginRunner("rqself", "zhipu", p.CapabilityUnavailable, ""),
+			loginRunner("rqone", "zhipu", p.CapabilityUnavailable, ""),
 		}}}
 	op := capabilityOperation(p.CapabilityKindModelLogin, "zhipu")
 	op.Platform = curPlatform()
@@ -166,7 +166,7 @@ func TestCapabilityWaitUnqualifiedNoMatchStaysUnverified(t *testing.T) {
 	tm.base = tm.pvHead
 	tm.sink = &capabilitySink{memSink: &memSink{}, self: "cur",
 		facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
-			loginRunner("a", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeFailed),
+			loginRunner("a", "zhipu", p.CapabilityUnavailable, ""),
 			{ID: "old"},
 		}}}
 	got, _ := tm.capabilityWait(t.Context(), capabilityOperation(p.CapabilityKindModelLogin, "zhipu"))
@@ -187,9 +187,9 @@ func TestCapabilityWaitStatesVerifiedNetworkWideAbsence(t *testing.T) {
 	tm.base = tm.pvHead
 	sink := &capabilitySink{memSink: &memSink{}, self: "rqself",
 		facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
-			loginRunner("rqself", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeUnsupported),
-			loginRunner("rqone", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeUnsupported),
-			loginRunner("rqtwo", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeFailed),
+			loginRunner("rqself", "zhipu", p.CapabilityUnavailable, ""),
+			loginRunner("rqone", "zhipu", p.CapabilityUnavailable, ""),
+			loginRunner("rqtwo", "zhipu", p.CapabilityUnavailable, ""),
 		}}}
 	tm.sink = sink
 	got, note := tm.capabilityWait(t.Context(), capabilityOperation(p.CapabilityKindModelLogin, "zhipu"))
@@ -281,7 +281,7 @@ func TestCapabilityWaitUnknownRunnerBlocksAbsenceClaim(t *testing.T) {
 	tm, _, _ := pvFixture(t)
 	tm.base = tm.pvHead
 	tm.sink = &capabilitySink{memSink: &memSink{}, facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
-		loginRunner("a", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeUnsupported),
+		loginRunner("a", "zhipu", p.CapabilityUnavailable, ""),
 		{ID: "old"}, // older Runner: capability unknown
 	}}}
 	got, _ := tm.capabilityWait(t.Context(), capabilityOperation(p.CapabilityKindModelLogin, "zhipu"))
@@ -300,7 +300,7 @@ func TestCapabilityWaitCurrentRunnerReadyRefusesUnqualifiedWait(t *testing.T) {
 	tm.sink = &capabilitySink{memSink: &memSink{}, self: "cur",
 		facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
 			loginRunner("cur", "zhipu", p.CapabilityReady, ""),
-			loginRunner("a", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeUnsupported),
+			loginRunner("a", "zhipu", p.CapabilityUnavailable, ""),
 		}}}
 	got, note := tm.capabilityWait(t.Context(), capabilityOperation(p.CapabilityKindModelLogin, "zhipu"))
 	if note == "" || !strings.Contains(note, "use this Runner") || !strings.Contains(note, "additional platform") {
@@ -351,7 +351,7 @@ func TestCapabilityWaitCurrentRunnerUnknownBlocksAbsence(t *testing.T) {
 	tm.base = tm.pvHead
 	tm.sink = &capabilitySink{memSink: &memSink{}, self: "cur",
 		facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
-			loginRunner("a", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeUnsupported),
+			loginRunner("a", "zhipu", p.CapabilityUnavailable, ""),
 			{ID: "cur"}, // current Runner reports no capability block: unknown
 		}}}
 	got, note := tm.capabilityWait(t.Context(), capabilityOperation(p.CapabilityKindModelLogin, "zhipu"))
@@ -364,7 +364,7 @@ func TestCapabilityWaitCurrentRunnerUnknownBlocksAbsence(t *testing.T) {
 	// Missing from the view altogether is equally unknown.
 	tm.sink = &capabilitySink{memSink: &memSink{}, self: "cur",
 		facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
-			loginRunner("a", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeUnsupported),
+			loginRunner("a", "zhipu", p.CapabilityUnavailable, ""),
 		}}}
 	got, _ = tm.capabilityWait(t.Context(), capabilityOperation(p.CapabilityKindModelLogin, "zhipu"))
 	if got.Wait == nil || !strings.Contains(got.Wait.Reason, "no verified matching Runner") || !strings.Contains(got.Wait.Reason, "1 unknown") || strings.Contains(got.Wait.Reason, "cannot resolve") {
@@ -427,7 +427,7 @@ func TestCapabilityWaitEndToEndThroughRun(t *testing.T) {
 	j.PriorPR.ID = "47"
 	sink := &capabilitySink{memSink: &memSink{repo: repo}, self: "cur",
 		facts: p.OnlineCapabilityFacts{Runners: []p.OnlineRunnerCapabilities{
-			loginRunner("cur", "zhipu", p.CapabilityUnavailable, p.CapabilityReasonProbeUnsupported),
+			loginRunner("cur", "zhipu", p.CapabilityUnavailable, ""),
 			loginRunner("alt", "zhipu", p.CapabilityReady, ""),
 		}}}
 	lead := fakeModelIn(t, bin, "lead", "", []string{
