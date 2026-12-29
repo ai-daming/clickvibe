@@ -286,10 +286,13 @@ func resolveIdentitySnippet(id string, snippets map[string]p.PromptSnippet) (p.P
 // Segment order is fixed: base → global → (project_append) → snippet* →
 // notice for an inherited global identity; base → project_override →
 // snippet* → notice for a project-exclusive identity or a clone-override
-// overlay. Empty segments are omitted. resp.Enabled is true only when both
-// the identity and its overlay (if any) are enabled; resp.Model and
-// resp.Tools are the identity's own declarations (an overlay carries no
-// model), with nil Tools preserved as nil.
+// overlay. Empty segments are omitted; every mounted snippet list (own,
+// appended, override, project-exclusive) is first-seen deduplicated in
+// mount order. resp.Enabled is true only when both the identity and its
+// overlay (if any) are enabled. resp.Model and resp.Tools resolve the
+// per-project narrowing of a non-nil overlay (its Model when set, else the
+// identity's; its Tools when set, else the identity's), with nil-vs-empty
+// preserved so an explicit empty tool list stays a deliberate narrowing.
 //
 // The tool ceiling of the effective role is stated by the layer-1 base; a
 // declared identity.Tools narrows it and can never lift it. The ceiling
@@ -307,7 +310,7 @@ func assembleIdentityPreview(identity p.TeamIdentity, overlay *p.IdentityOverlay
 	if base == "" {
 		return p.IdentityPreviewResponse{}, fmt.Errorf("%w: no permission base for role %q", p.ErrIdentityInvalid, string(role))
 	}
-	if role != identity.Role {
+	if role != identity.Role && p.ValidIdentityRole(identity.Role) {
 		base += identityToolsCaveat(role, identity.Role)
 	}
 	segs = append(segs, p.PreviewSegment{Kind: p.PreviewSegmentBase, Body: base})
@@ -322,7 +325,7 @@ func assembleIdentityPreview(identity p.TeamIdentity, overlay *p.IdentityOverlay
 		if body := identityDescriptionBlock(identity.Description, identity.Prompt); body != "" {
 			segs = append(segs, composeIdentitySegment(p.PreviewSegmentProjectOverride, "", body))
 		}
-		snippetIDs = identity.SnippetIDs
+		snippetIDs = identitySnippetRefs(identity.SnippetIDs, nil)
 		if overlay != nil {
 			enabled = enabled && overlay.EnabledOrTrue()
 		}
@@ -333,7 +336,7 @@ func assembleIdentityPreview(identity p.TeamIdentity, overlay *p.IdentityOverlay
 		if body := strings.TrimSpace(overlay.Prompt); body != "" {
 			segs = append(segs, composeIdentitySegment(p.PreviewSegmentProjectOverride, "", body))
 		}
-		snippetIDs = overlay.SnippetIDs
+		snippetIDs = identitySnippetRefs(overlay.SnippetIDs, nil)
 		enabled = enabled && overlay.EnabledOrTrue()
 	} else {
 		// Inherited global identity: global layer 2, then any project append.
@@ -366,11 +369,21 @@ func assembleIdentityPreview(identity p.TeamIdentity, overlay *p.IdentityOverlay
 	// The system's closing declaration — always last.
 	segs = append(segs, p.PreviewSegment{Kind: p.PreviewSegmentNotice, Body: identityPreviewNotice})
 
+	model, tools := identity.Model, identity.Tools
+	if overlay != nil {
+		if overlay.Model != nil {
+			model = overlay.Model
+		}
+		if overlay.Tools != nil {
+			tools = overlay.Tools
+		}
+	}
+
 	resp := p.IdentityPreviewResponse{
 		ID:       identity.ID,
 		Role:     role,
-		Model:    cloneIdentityModel(identity.Model),
-		Tools:    cloneStringSlice(identity.Tools),
+		Model:    cloneIdentityModel(model),
+		Tools:    cloneStringSlice(tools),
 		Enabled:  enabled,
 		Segments: segs,
 	}

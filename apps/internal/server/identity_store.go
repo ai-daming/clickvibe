@@ -514,7 +514,7 @@ func projectIdentitiesView(cat identityCatalog, name string) ProjectIdentitiesVi
 	global := sortedIdentities(cat.Global)
 	view.Identities = make([]p.TeamIdentity, 0, len(global))
 	for _, g := range global {
-		view.Identities = append(view.Identities, resolvedGlobalIdentity(g, pj.Overlays[g.ID], pj.Overlays))
+		view.Identities = append(view.Identities, resolvedGlobalIdentity(g, pj.Overlays[g.ID]))
 	}
 	view.Local = make([]p.TeamIdentity, len(pj.Local))
 	for i, v := range pj.Local {
@@ -539,8 +539,15 @@ func cloneOverlays(in map[string]p.IdentityOverlay) map[string]p.IdentityOverlay
 // identity with its overlay applied: append keeps global prompt/snippets
 // (the preview assembles the append separately through the overlay), override
 // replaces them with the project's own prompt/snippets, and enabled is the
-// AND of both layers. Tools may only be narrowed.
-func resolvedGlobalIdentity(g p.TeamIdentity, o p.IdentityOverlay, _ map[string]p.IdentityOverlay) p.TeamIdentity {
+// AND of both layers.
+//
+// Model: a non-nil overlay model wins per field (an empty sub-field inherits
+// the global one), matching the design's "specific beats general".
+// Tools: the project may only narrow the global whitelist. A non-nil overlay
+// tools list intersects the global list (nil global = the role's full set,
+// so the overlay list is the narrowing); it can never add a tool the global
+// allowlist excluded.
+func resolvedGlobalIdentity(g p.TeamIdentity, o p.IdentityOverlay) p.TeamIdentity {
 	out := cloneIdentity(g)
 	if o.Mode == p.IdentityOverlayOverride {
 		out.Prompt = o.Prompt
@@ -550,7 +557,28 @@ func resolvedGlobalIdentity(g p.TeamIdentity, o p.IdentityOverlay, _ map[string]
 		f := false
 		out.Enabled = &f
 	}
+	if o.Model != nil {
+		m := p.IdentityModel{}
+		base := p.IdentityModel{}
+		if g.Model != nil {
+			base = *g.Model
+		}
+		m.CLI = firstNonEmpty(o.Model.CLI, base.CLI)
+		m.Model = firstNonEmpty(o.Model.Model, base.Model)
+		m.Effort = firstNonEmpty(o.Model.Effort, base.Effort)
+		out.Model = &m
+	}
+	if o.Tools != nil {
+		out.Tools = narrowIdentityTools(g.Tools, o.Tools)
+	}
 	return out
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }
 
 // GetProjectIdentity resolves one identity in a project's view: a global
