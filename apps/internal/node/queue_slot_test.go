@@ -230,7 +230,7 @@ func TestQueueSlotReplacement(t *testing.T) {
 				w.WriteHeader(http.StatusConflict)
 				return
 			}
-		case "/api/v1/exec/heartbeat":
+		case "/api/v1/exec/heartbeat", "/api/v1/exec/heartbeat-capabilities":
 			var snap p.RunnerSnapshot
 			if err := json.NewDecoder(r.Body).Decode(&snap); err != nil {
 				t.Error(err)

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -104,7 +105,10 @@ func TestFullRunnerInConsole(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/exec/heartbeat" {
+		// This Server carries the #1064 capabilities route, so the full
+		// Runner must beat there; the legacy heartbeat is only a definitive
+		// old-Server 404 fallback and must not fire unprompted.
+		if r.URL.Path != "/api/v1/exec/heartbeat-capabilities" {
 			t.Errorf("full Runner sent %s", r.URL.Path)
 		}
 		h.ServeHTTP(w, r)
@@ -147,6 +151,32 @@ func TestFullRunnerInConsole(t *testing.T) {
 		t.Fatalf("missing Runner: %d %s", w.Code, w.Body)
 	}
 	r := data.Runners[0]
+	// The capability block the Runner reported must reach the console
+	// projection intact and non-sensitive: the platform matches this
+	// process, every probe in this configuration concluded unknown (no
+	// native model logins configured, Intake not observable), and no
+	// conclusion is ever fabricated as ready.
+	caps := r.Capabilities
+	if caps == nil || caps.Platform == nil || caps.Platform.GOOS != runtime.GOOS || caps.Platform.GOARCH != runtime.GOARCH ||
+		caps.Intake == nil || caps.Intake.State != p.CapabilityUnknown || caps.Intake.Reason != p.CapabilityReasonProbeUnsupported {
+		t.Fatalf("unexpected capabilities: %+v", caps)
+	}
+	if len(caps.ModelLogins) == 0 {
+		t.Fatal("no model login observations")
+	}
+	for _, m := range caps.ModelLogins {
+		if m.State != p.CapabilityUnknown || m.Reason != p.CapabilityReasonProbeUnsupported {
+			t.Fatalf("unexpected model login observation: %+v", m)
+		}
+	}
+	if len(caps.Entries) != 1 || caps.Entries[0].ID != "platform-verify" {
+		t.Fatalf("unexpected entries: %+v", caps.Entries)
+	}
+	for _, entry := range caps.Entries {
+		if !p.ValidCapabilityState(entry.State) || (entry.Reason != "" && !p.ValidCapabilityReason(entry.Reason)) {
+			t.Fatalf("invalid entry observation: %+v", entry)
+		}
+	}
 	if !r.Online || r.Active != 1 || r.Capacity != 1 || r.ID == "" || r.Version == "" || r.StartedAt.IsZero() ||
 		len(data.Teams) != 0 || data.Channels.Intake.State != "disabled" || data.Channels.Feishu.State != "disabled" {
 		t.Fatalf("unexpected overview: %+v", data)

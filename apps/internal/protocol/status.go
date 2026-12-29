@@ -16,6 +16,10 @@ type RunnerSnapshot struct {
 	Active    int       `json:"active"`
 	Version   string    `json:"version"`
 	StartedAt time.Time `json:"started_at"`
+	// Capabilities is the optional, non-sensitive capability block (#1064).
+	// Additive: older Runners omit it and every missing capability reads as
+	// unknown — never ready, never unavailable. See runner_capabilities.go.
+	Capabilities *RunnerCapabilities `json:"capabilities,omitempty"`
 }
 
 // ChannelStatus contains only observed outcomes, never the requests or errors.
