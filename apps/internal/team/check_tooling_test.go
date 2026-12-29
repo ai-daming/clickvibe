@@ -93,6 +93,39 @@ func (j *capturingJournal) EvidenceRecord(rec EvidenceRecord) {
 	}
 }
 
+// hermeticHostPath leads PATH with a controlled fake host bin dir whose
+// node reports the built-in default release, so the host-selection path is
+// deterministic: an incompatible or absent host node (as on a hosted CI
+// runner) must never turn these boundary fixtures into a provisioning
+// attempt. Existing system entries stay on PATH so the stub boundary's
+// placeholders (true/false) still resolve.
+func hermeticHostPath(t *testing.T) string {
+	t.Helper()
+	binDir := filepath.Join(t.TempDir(), "host-bin")
+	fakeHostBin(t, binDir, "node", "v"+execprep.DefaultNodeVersion)
+	if err := os.WriteFile(filepath.Join(binDir, "npm"), []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 11.20.0; fi\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return binDir
+}
+
+// hermeticHostRequirement pins each managed family to the host's probed
+// actual, so the real-run restore fixtures exercise the true planner and
+// the true npm restore with whatever compatible host node is present —
+// without depending on the host matching the built-in default release.
+func hermeticHostRequirement(t *testing.T) {
+	t.Helper()
+	stubCheckRequirement(t, func(ctx context.Context, wt string, entry checkenv.Entry) (execprep.Requirement, error) {
+		return func(tool toolenv.Tool, actual string) (execprep.Constraint, bool) {
+			if tool == toolenv.Node && actual != "" {
+				return execprep.Constraint{Version: actual, Exact: true}, true
+			}
+			return execprep.Constraint{}, false
+		}, nil
+	})
+}
+
 func wave2Team(base string) (*team, string) {
 	tk := &team{dir: filepath.Join(base, "claim"), cachePath: "", sink: &memSink{}}
 	tk.job.Project.Checks = [][]string{{"npm", "test"}}
@@ -232,6 +265,7 @@ func TestCheckMissingToolchainIsStartFailure(t *testing.T) {
 // itself runs.
 func TestCheckPreflightRunsRestoreFirst(t *testing.T) {
 	clearToolchainTestEnv(t)
+	hermeticHostPath(t)
 	base := t.TempDir()
 	tk, wt := wave2Team(base)
 	tk.cachePath = ""
@@ -281,6 +315,7 @@ func TestCheckPreflightRunsRestoreFirst(t *testing.T) {
 // construction happens.
 func TestCheckPreflightPlannedEntrySkipsRestore(t *testing.T) {
 	clearToolchainTestEnv(t)
+	hermeticHostPath(t)
 	base := t.TempDir()
 	tk, wt := wave2Team(base)
 	defer tk.releaseCacheLease()
@@ -304,6 +339,7 @@ func TestCheckPreflightPlannedEntrySkipsRestore(t *testing.T) {
 // and never masks into an environment success or a check pass.
 func TestCheckPreflightFailureFailsCheck(t *testing.T) {
 	clearToolchainTestEnv(t)
+	hermeticHostPath(t)
 	base := t.TempDir()
 	tk, wt := wave2Team(base)
 	defer tk.releaseCacheLease()
@@ -335,6 +371,7 @@ func TestCheckPreflightFailureFailsCheck(t *testing.T) {
 // bounded refusal before anything starts.
 func TestCheckPreflightUnexpectedCommandRefused(t *testing.T) {
 	clearToolchainTestEnv(t)
+	hermeticHostPath(t)
 	base := t.TempDir()
 	tk, wt := wave2Team(base)
 	defer tk.releaseCacheLease()
@@ -358,6 +395,7 @@ func TestCheckPreflightUnexpectedCommandRefused(t *testing.T) {
 // the copy never widens the sandbox boundary.
 func TestCheckPreflightDirOutsideCheckoutRefused(t *testing.T) {
 	clearToolchainTestEnv(t)
+	hermeticHostPath(t)
 	base := t.TempDir()
 	tk, wt := wave2Team(base)
 	defer tk.releaseCacheLease()
@@ -479,6 +517,12 @@ func TestChecksPhaseFreshCopyZeroDepRunsCheck(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("this fixture drives the Unix sandbox boundary helpers")
 	}
+	// Hermetic on an incompatible host (hosted CI): the real restore and
+	// check run with the host's own node/npm, pinned at the shared
+	// requirement seam to the probed actual — version selection itself is
+	// covered by the dedicated toolchain tests above.
+	clearToolchainTestEnv(t)
+	hermeticHostRequirement(t)
 	npm, err := exec.LookPath("npm")
 	if err != nil {
 		t.Skip("no host npm for the real restore run")
@@ -557,6 +601,12 @@ func TestChecksPhaseFreshCopyLockedRestoreRealRegistry(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("this fixture drives the Unix sandbox boundary helpers")
 	}
+	// The real planner, the controlled local registry and the real npm
+	// restore stay untouched; only the release requirement is pinned to the
+	// host's probed actual so an incompatible host node (hosted CI) cannot
+	// divert the fixture into managed provisioning before npm runs.
+	clearToolchainTestEnv(t)
+	hermeticHostRequirement(t)
 	if _, err := exec.LookPath("npm"); err != nil {
 		t.Skip("no host npm: real restore path unverified here")
 	}
