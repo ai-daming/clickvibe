@@ -648,7 +648,11 @@ func (s *Server) Item(ctx context.Context, name, id string) (p.Item, error) {
 	if err != nil {
 		return p.Item{}, err
 	}
-	it, _, _ := s.liveItemWithLease(ctx, name, issue, d)
+	it, d2, l := s.liveItemWithLease(ctx, name, issue, d)
+	// #1027 binding point: the additive environment-block projection, the
+	// same one itemStatusRows attaches for the list — the single-issue desk
+	// query behind GET discussion and the channel item reads carries it too.
+	it.EnvBlock = s.envBlockForItem(ctx, name, issue, &it, &d2, &l)
 	return it, nil
 }
 func (s *Server) item(n string, i p.Issue, d decision) p.Item {

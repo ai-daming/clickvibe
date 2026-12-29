@@ -52,13 +52,18 @@ func (s *Server) envReverifyAction(ctx context.Context, a p.Action) (p.EnvReveri
 		return p.EnvReverifyResult{}, e
 	}
 	defer s.progressOnSave(pr.Name, i, &d, d.revision)
-	// The status the page saw refuses a stale page before any judgement.
-	// The wait-identity binding for env_reverify is the opaque generation
-	// token checked per scope in envReverifyLocked (the generic #876 wait
-	// identity does not exist for these waiting forms); the verify scope
-	// keeps its own record binding.
-	if status := s.item(pr.Name, i, d).Status; a.ExpectedStatus != "" && a.ExpectedStatus != status {
-		return p.EnvReverifyResult{}, s.refuseEffect(a, "工单状态已变化，请核对最新状态", "当前状态 "+status)
+	// The status the page saw refuses a stale page before any judgement —
+	// but only for the claim/queue scopes whose offer binds the live item
+	// status. The verify scope binds ExpectedStatus to its own record's
+	// state (envReverifyVerify), which is never the origin item's live
+	// status, so the generic gate must not judge it here; the wait-identity
+	// binding for both is the opaque generation token checked per scope in
+	// envReverifyLocked (the generic #876 wait identity does not exist for
+	// these waiting forms).
+	if a.VerifyRequestID == "" {
+		if status := s.item(pr.Name, i, d).Status; a.ExpectedStatus != "" && a.ExpectedStatus != status {
+			return p.EnvReverifyResult{}, s.refuseEffect(a, "工单状态已变化，请核对最新状态", "当前状态 "+status)
+		}
 	}
 	req := p.EnvReverifyRequest{
 		Project: a.Project, Issue: a.Issue,
@@ -141,6 +146,15 @@ func (s *Server) envReverifyLocked(ctx context.Context, pr p.Project, i p.Issue,
 	// saw, so a replaced refusal (ABA) never clears a different block; and
 	// the live machine facts re-judge it before anything is cleared.
 	note := s.waitNote(pr.Name, i.ID)
+	// A page carrying a generation token that no live scope matches — the
+	// note branch below is the only remaining consumer — is a stale page:
+	// its own round proved nothing about the live facts, so it must refresh
+	// instead of receiving a clearance report (a replaced refusal, a
+	// finished wait or queue round must never read as dispatched).
+	if req.ExpectedWaitID != "" && !envConditionNote(note.text) {
+		return p.EnvReverifyResult{}, s.refuseEffect(
+			s.envReverifyActionRef(req), "工单环境状态已变化，请刷新后重试", "env generation mismatch")
+	}
 	pass := s.envNoteFactsPass(ctx, pr, i)
 	if envConditionNote(note.text) {
 		if err := s.envReverifyToken(req, s.envNoteToken(pr.Name, i.ID)); err != nil {
