@@ -74,6 +74,7 @@ type reviewInvite struct {
 }
 
 type operation struct {
+	Platform     string       `json:"platform,omitempty"`
 	workerDigest string       // issue version actually shown in the worker prompt
 	read         []msg        // Inputs seen during an unfinished worker delegation.
 	Action       string       `json:"-"`
@@ -696,6 +697,14 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		t.wg.Add(1)
 		go t.watchIdleBoard()
 	}
+	var checkedEnvironment bool
+	platforms := job.Platforms
+	if len(job.Platforms) > 0 {
+		t.note("lead", nativeOptions(platforms))
+	}
+	if job.NativeCheck != "" {
+		t.note("lead", "Previous Team requested this native check. Reconcile against current scope and candidate before execution: "+job.NativeCheck)
+	}
 	_ = t.logIdentity(ctx, lead) // a failed write is kept in t.logErr and ends the run
 	for {
 		// A fired hard breaker ends the run before any further model call:
@@ -740,7 +749,8 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		}
 		t.refreshProposal(ctx, lead)
 		in := t.drain("lead")
-		if fact := hostObservation(filepath.Dir(dir), t.job, t.feedbackHuman, time.Now()); fact != "" {
+		fact := hostObservation(filepath.Dir(dir), t.job, t.feedbackHuman, time.Now())
+		if fact != "" {
 			in = append(in, msg{From: "system", Text: fact})
 		}
 		out, err := t.call(ctx, lead, in, "", "", false)
@@ -801,6 +811,22 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			}
 			fallthrough
 		case "wait":
+			if out.Platform != "" {
+				if !checkedEnvironment && !slices.Contains(platforms, out.Platform) {
+					platforms = t.refreshPlatforms(ctx, platforms)
+					checkedEnvironment = true
+				}
+				result, note := t.nativeWait(ctx, out, platforms, checkedEnvironment)
+				if note == "" {
+					return result, nil
+				}
+				t.idleWaits++
+				if t.idleWaits >= maxIdleWaits {
+					return protocol.Result{}, t.failf(ctx, "lead", "native handoff could not proceed: %s", note)
+				}
+				t.note("lead", note)
+				continue
+			}
 			t.mu.Lock()
 			act := t.active
 			in := leadInboxPending(t.inbox["lead"])
@@ -852,6 +878,12 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 				return protocol.Result{}, err
 			}
 		case "needs_input":
+			if !checkedEnvironment && out.ProposedTitle == "" && out.ProposedBody == "" && (fact != "" || (len(t.job.Platforms) > 0 && (t.job.PriorPR.ID != "" || t.job.Progress != nil))) {
+				checkedEnvironment = true
+				platforms = t.refreshPlatforms(ctx, platforms)
+				t.note("lead", "Question not sent. Reconsider in light of these facts. If a human decision remains, identify the specific missing permission or choice and ask it directly. "+nativeOptions(platforms))
+				continue
+			}
 			// Ask the human on the comment channel and keep the whole team and
 			// workspace alive until a user comment arrives. A transient
 			// read failure while waiting does not end the claim.
