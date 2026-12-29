@@ -2,92 +2,99 @@
 // when the customer selected GitHub project hosting.
 //
 // The customer's own gh on the ambient PATH is reused after an operational
-// probe. Otherwise the pinned official GitHub CLI release is downloaded
-// from its official origin (github.com/cli/cli, redirects restricted to the
-// release asset host), verified against the release's published SHA-256
-// checksum document before anything is extracted, probed for its version,
-// and published atomically under <Root>/managed/gh/<version>/bin — the
-// same source-verification contract the managed toolchains use (#1019).
-// Nothing outside the install root is touched, no privilege is used, and
-// the bin directory is reported through CheckResult.Resolved only. An
-// interrupted download leaves only a staging directory, which the next
-// prepare run removes before starting again.
+// probe. Otherwise the pinned official GitHub CLI release is prepared
+// through Issue #1019's shared verified supply into the managed toolchain
+// cache: official origin only (github.com/cli/cli, redirects restricted to
+// the official release asset hosts), the published SHA-256 checksum
+// document verified before extraction, staged extraction and executable
+// probe before atomic publication, per-release locking and interrupted-run
+// cleanup. The Linux release is a tar.gz; macOS and Windows are official
+// ZIPs (the Windows archive is flat with bin/gh.exe). On Windows and macOS
+// the executable bit from the archive is preserved, so the published
+// bin/ holds a runnable gh/gh.exe. The resolved bin directory is reported
+// through CheckResult.Resolved only; nothing outside the install root is
+// touched and no privilege is used.
 
 package bootstrap
 
 import (
-	"archive/tar"
-	"compress/gzip"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
-	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
 
-// ghPinnedVersion is the pinned official GitHub CLI release prepared when
-// the host has no usable gh of its own.
-const ghPinnedVersion = "2.108.0"
+// ghSpec is the pinned official GitHub CLI release prepared when the host
+// has no usable gh of its own.
+var ghSpec = toolenv.Spec{Tool: toolenv.GH, Version: provision.GHPinnedVersion}
 
-// ghManagedRelPath is the managed gh install directory under the root.
-func ghManagedDir(root string) string {
-	return filepath.Join(root, "managed", "gh", ghPinnedVersion)
+// managedGHRelease returns the managed gh release directory under the
+// root's tool cache for the target platform.
+func managedGHRelease(root, goos, goarch string) string {
+	return toolenv.Dir(installToolCache(root).Path, ghSpec, goos, goarch)
 }
 
-// downloadTimeout bounds one artifact or checksum download.
-const downloadTimeout = 15 * time.Minute
+// managedGHBinDir returns the executable directory of a managed gh release.
+func managedGHBinDir(release string) string { return toolenv.BinDir(release) }
 
-// size limits for the gh artifact and its checksum document.
-const (
-	maxGHArtifactBytes  = 64 << 20
-	maxGHChecksumBytes  = 1 << 20
-	maxGHExtractedBytes = 64 << 20
-)
-
-// allowedHosts are the only hosts a gh download or its redirects may touch.
-var allowedHosts = map[string]bool{
-	"github.com": true,
-	"objects.githubusercontent.com": true,
-	"release-assets.githubusercontent.com": true, // current release asset host
-}
-
-// ghSourceURLs build the artifact and checksum document URLs for the pinned
-// release. Split out so tests can pin exactly what the seams receive.
-func ghSourceURLs() (artifactURL string, checksumURL string, artifact string) {
-	artifact = fmt.Sprintf("gh_%s_%s_%s.tar.gz", ghPinnedVersion, hostGOOS, runtime.GOARCH)
-	base := "https://github.com/cli/cli/releases/download/v" + ghPinnedVersion
-	return base + "/" + artifact, base + "/" + fmt.Sprintf("gh_%s_checksums.txt", ghPinnedVersion), artifact
-}
-
-// ghFetchArtifact and ghFetchChecksums are the download seams. Production
-// uses httpDownload; tests substitute controlled fetches.
-var (
-	ghFetchArtifact  = func(ctx context.Context, url, dest string, limit int64) error { return httpDownload(ctx, url, dest, limit, allowedHosts) }
-	ghFetchChecksums = func(ctx context.Context, url, dest string, limit int64) error { return httpDownload(ctx, url, dest, limit, allowedHosts) }
-)
-
-// checkHostingTool probes gh on the ambient PATH, then the managed install.
+// checkHostingTool probes gh on the ambient PATH, then the published
+// managed release under the root.
 func checkHostingTool(ctx context.Context, req Request) CheckResult {
 	const comp = CompHostingTool
-	if exe, ok := lookupOnPath("gh"); ok {
-		return probeGH(ctx, comp, exe)
+	hostExe, hostFound := lookupOnPath("gh")
+	var hostErr string
+	if hostFound {
+		r := probeGH(ctx, comp, hostExe)
+		if r.Status == StatusReady {
+			return r
+		}
+		hostErr = r.Detail
 	}
-	if req.Context != nil && req.Context.Root != "" && hostGOOS != "windows" {
-		exe := filepath.Join(ghManagedDir(req.Context.Root), "bin", "gh")
-		if fi, err := os.Stat(exe); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
-			return probeGH(ctx, comp, exe)
+	if req.Context != nil && req.Context.Root != "" {
+		if r, ok := managedGHResult(ctx, req.Context); ok {
+			return r
 		}
 	}
+	if hostFound {
+		return failedResult(comp, hostErr,
+			"remove or repair that gh install ("+ghRecoveryHint()+"), then re-run this entry to re-check")
+	}
 	return missingResult(comp,
-		fmt.Sprintf("the hosting client gh was not found on PATH and is not installed under the root's managed directory (required by GitHub project hosting)"),
-		fmt.Sprintf("re-run this entry to download the official GitHub CLI %s release from cli.github.com, verify its published SHA-256, and place gh under the install root; or install gh yourself and re-run", ghPinnedVersion))
+		"the hosting client gh was not found on PATH and no published managed release exists under the install root (required by GitHub project hosting)",
+		ghRecoveryHint())
+}
+
+// managedGHResult probes a published managed gh release under the root.
+// ok=false means no release directory exists; an invalid or broken managed
+// release is a failed result, never ready.
+func managedGHResult(ctx context.Context, bctx *Context) (CheckResult, bool) {
+	const comp = CompHostingTool
+	release := managedGHRelease(bctx.Root, hostGOOS, hostGOARCH)
+	if _, err := os.Stat(release); err != nil {
+		return CheckResult{}, false
+	}
+	if err := toolenv.Validate(release, ghSpec, hostGOOS, hostGOARCH); err != nil {
+		return failedResult(comp,
+			"managed gh release at "+release+" is not a valid published release: "+err.Error(),
+			"remove "+release+" and re-run this entry to prepare it again"), true
+	}
+	bin := managedGHBinDir(release)
+	exe, ok := lookupLauncher("gh", bin, hostGOOS)
+	if !ok {
+		return failedResult(comp,
+			"managed gh release at "+release+" has no gh executable in "+bin,
+			"remove "+release+" and re-run this entry to prepare it again"), true
+	}
+	return probeGH(ctx, comp, exe), true
+}
+
+// ghRecoveryHint names the official source/preparation and the recheck.
+func ghRecoveryHint() string {
+	return fmt.Sprintf("re-run this entry and accept preparation to download the official GitHub CLI %s release from github.com/cli/cli, verify its published SHA-256, and place gh in the managed cache under the install root; or install gh yourself from cli.github.com and re-run", provision.GHPinnedVersion)
 }
 
 // probeGH verifies exe actually answers "gh version".
@@ -98,7 +105,7 @@ func probeGH(ctx context.Context, comp Component, exe string) CheckResult {
 			"gh at "+exe+" is present but not usable: "+err.Error(),
 			"remove or repair that gh install and re-run this entry")
 	}
-	if !strings.Contains(line, "gh version") {
+	if !strings.HasPrefix(line, "gh version ") {
 		return failedResult(comp,
 			"gh at "+exe+" reported "+line+" instead of a gh version",
 			"remove or repair that gh install and re-run this entry")
@@ -107,251 +114,37 @@ func probeGH(ctx context.Context, comp Component, exe string) CheckResult {
 }
 
 // prepareHostingTool downloads, verifies, extracts, probes and publishes
-// the pinned gh release. Idempotent (an existing managed install is probed
-// and reused) and resumable (staging leftovers are removed first).
+// the pinned gh release through the shared #1019 supply. Idempotent (an
+// existing published release is validated and probed) and resumable
+// (provision cleans stale staging under the per-release lock).
 func prepareHostingTool(ctx context.Context, req Request) CheckResult {
 	const comp = CompHostingTool
-	if hostGOOS == "windows" {
-		return failedResult(comp,
-			fmt.Sprintf("managed gh preparation is not implemented for Windows in this build (requested release %s)", ghPinnedVersion),
-			"install the GitHub CLI from https://cli.github.com (the installer may ask for approval; this entry never installs it for you), then re-run this entry")
-	}
 	bctx := req.Context
 	if bctx == nil || bctx.Root == "" {
 		return failedResult(comp, "no confirmed install root", "re-run this entry and confirm the install directory first")
 	}
-	binDir := filepath.Join(ghManagedDir(bctx.Root), "bin")
-	exe := filepath.Join(binDir, "gh")
-	if fi, err := os.Stat(exe); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
-		return probeGH(ctx, comp, exe)
-	}
-	artifactURL, checksumURL, artifact := ghSourceURLs()
-	if err := prepareGHRelease(ctx, bctx.Root, artifactURL, checksumURL, artifact); err != nil {
+	inst, err := provisionGH(ctx, installToolCache(bctx.Root), ghSpec)
+	if err != nil {
 		return failedResult(comp,
-			"preparing the official GitHub CLI "+ghPinnedVersion+" release failed: "+err.Error(),
-			"check network access to github.com and free writable space under "+bctx.Root+", then re-run this entry; an interrupted preparation resumes without losing anything")
+			"preparing the official GitHub CLI "+provision.GHPinnedVersion+" release failed: "+err.Error(),
+			"check network access to github.com and free space under "+bctx.Root+", remove any damaged release named in the detail, then re-run to resume")
 	}
-	return probeGH(ctx, comp, exe)
-}
-
-// prepareGHRelease stages the verified gh binary into the managed install.
-func prepareGHRelease(ctx context.Context, root, artifactURL, checksumURL, artifact string) error {
-	final := ghManagedDir(root)
-	stagingParent := filepath.Dir(final)
-	if err := os.MkdirAll(stagingParent, 0o755); err != nil {
-		return fmt.Errorf("create %s: %w", stagingParent, err)
+	exe, ok := lookupLauncher("gh", managedGHBinDir(inst.Dir), hostGOOS)
+	if !ok {
+		_ = inst.Close()
+		return failedResult(comp,
+			"official gh release at "+inst.Dir+" has no gh executable in "+managedGHBinDir(inst.Dir),
+			"re-run this entry to re-check the release; if it still fails, remove "+inst.Dir+" and let the entry prepare it again")
 	}
-	// Remove leftover staging directories from an interrupted run before a
-	// new preparation, under the parent directory this entry owns.
-	entries, err := os.ReadDir(stagingParent)
-	if err != nil {
-		return fmt.Errorf("inspect %s: %w", stagingParent, err)
-	}
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".staging-gh-") {
-			if err := os.RemoveAll(filepath.Join(stagingParent, e.Name())); err != nil {
-				return fmt.Errorf("remove interrupted staging %s: %w", e.Name(), err)
-			}
-		}
-	}
-	staged, err := os.MkdirTemp(stagingParent, ".staging-gh-")
-	if err != nil {
-		return fmt.Errorf("create staging directory: %w", err)
-	}
-	defer os.RemoveAll(staged)
-
-	archive := filepath.Join(staged, artifact)
-	if err := ghFetchArtifact(ctx, artifactURL, archive, maxGHArtifactBytes); err != nil {
-		return fmt.Errorf("download %s: %w", artifact, err)
-	}
-	sums := filepath.Join(staged, "checksums.txt")
-	if err := ghFetchChecksums(ctx, checksumURL, sums, maxGHChecksumBytes); err != nil {
-		return fmt.Errorf("download the release checksum document: %w", err)
-	}
-	want, err := sha256For(sums, artifact)
-	if err != nil {
-		return err
-	}
-	got, err := sha256File(archive)
-	if err != nil {
-		return fmt.Errorf("hash the downloaded artifact: %w", err)
-	}
-	if got != want {
-		return fmt.Errorf("the downloaded %s does not match the published SHA-256 (expected %s, got %s); the download was discarded and nothing was installed", artifact, want, got)
-	}
-
-	binDir := filepath.Join(staged, "bin")
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		return fmt.Errorf("create staging bin: %w", err)
-	}
-	if err := extractTarEntry(archive, "/bin/gh", filepath.Join(binDir, "gh"), maxGHExtractedBytes); err != nil {
-		return err
-	}
-	if err := os.Chmod(filepath.Join(binDir, "gh"), 0o755); err != nil {
-		return fmt.Errorf("make the gh binary executable: %w", err)
-	}
-	if err := os.Rename(staged, final); err != nil {
-		if fi, serr := os.Lstat(final); serr == nil && fi.IsDir() {
-			// A concurrent run published the same release; its content is
-			// identical by construction (same pinned source and checksum).
-			return nil
-		}
-		return fmt.Errorf("publish %s: %w", final, err)
-	}
-	return nil
-}
-
-// sha256For returns the published SHA-256 of artifact from a checksum
-// document (each line: "<hex>  <file>").
-func sha256For(checksumsFile, artifact string) (string, error) {
-	data, err := os.ReadFile(checksumsFile)
-	if err != nil {
-		return "", fmt.Errorf("read the release checksum document: %w", err)
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) != 2 || fields[1] != artifact {
-			continue
-		}
-		if len(fields[0]) != 64 {
-			return "", fmt.Errorf("the checksum document entry for %s is not a SHA-256 digest", artifact)
-		}
-		if _, err := hex.DecodeString(fields[0]); err != nil {
-			return "", fmt.Errorf("the checksum document entry for %s is not hex: %v", artifact, err)
-		}
-		return fields[0], nil
-	}
-	return "", fmt.Errorf("the release checksum document has no entry for %s", artifact)
-}
-
-func sha256File(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-// extractTarEntry extracts the single regular file whose path ends with
-// suffix from a tar.gz archive into dest. It refuses anything that is not a
-// plain relative regular file entry and bounds the extracted size.
-func extractTarEntry(archive, suffix, dest string, limit int64) error {
-	f, err := os.Open(archive)
-	if err != nil {
-		return fmt.Errorf("open the downloaded artifact: %w", err)
-	}
-	defer f.Close()
-	gz, err := gzip.NewReader(f)
-	if err != nil {
-		return fmt.Errorf("the downloaded artifact is not a gzip archive: %w", err)
-	}
-	defer gz.Close()
-	tr := tar.NewReader(gz)
-	for {
-		hdr, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("read the downloaded archive: %w", err)
-		}
-		if hdr.Typeflag != tar.TypeReg || !strings.HasSuffix(hdr.Name, suffix) || strings.Contains(hdr.Name, "..") || filepath.IsAbs(hdr.Name) {
-			continue
-		}
-		if hdr.Size > limit {
-			return fmt.Errorf("archive entry %s is larger than the %d byte bound", hdr.Name, limit)
-		}
-		out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
-		if err != nil {
-			return fmt.Errorf("write %s: %w", dest, err)
-		}
-		if _, err := io.Copy(out, tr); err != nil {
-			out.Close()
-			return fmt.Errorf("extract %s: %w", hdr.Name, err)
-		}
-		if err := out.Close(); err != nil {
-			return fmt.Errorf("finish %s: %w", dest, err)
-		}
-		return nil
-	}
-	return fmt.Errorf("the downloaded archive has no %s entry; refusing to install an unverified layout", suffix)
-}
-
-// ghHTTPTransport is the HTTP transport used for official-source
-// downloads. It is a variable only so tests can substitute a transport for
-// the local TLS fixture server; the redirect policy is pinned in
-// httpDownload and never bypassed.
-var ghHTTPTransport = func() http.RoundTripper { return nil }
-
-// checkOfficialRedirect is the redirect policy: a redirect that leaves the
-// pinned official origin is refused, and the chain is bounded.
-func checkOfficialRedirect(rawURL string, allowed map[string]bool) func(*http.Request, []*http.Request) error {
-	return func(r *http.Request, via []*http.Request) error {
-		if len(via) >= 5 {
-			return fmt.Errorf("too many redirects for %s", redactURL(rawURL))
-		}
-		if r.URL.Scheme != "https" || !allowed[r.URL.Hostname()] {
-			return fmt.Errorf("a redirect left the official origin (to %s)", redactURL(r.URL.String()))
-		}
-		return nil
-	}
-}
-
-// httpDownload streams url into dest over HTTPS, following redirects only
-// within allowedHosts, and refuses bodies larger than limit.
-func httpDownload(ctx context.Context, rawURL, dest string, limit int64, allowed map[string]bool) error {
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Scheme != "https" || !allowed[u.Hostname()] {
-		return fmt.Errorf("refusing to download from %q: only HTTPS from the pinned official origin is allowed", redactURL(rawURL))
-	}
-	dctx, cancel := context.WithTimeout(ctx, downloadTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(dctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return err
-	}
-	client := &http.Client{
-		CheckRedirect: checkOfficialRedirect(rawURL, allowed),
-		Transport:     ghHTTPTransport(),
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s answered HTTP %d", redactURL(rawURL), resp.StatusCode)
-	}
-	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
-	if err != nil {
-		return fmt.Errorf("write %s: %w", dest, err)
-	}
-	n, err := io.Copy(out, io.LimitReader(resp.Body, limit+1))
-	closeErr := out.Close()
-	if err != nil {
-		return fmt.Errorf("download %s: %w", redactURL(rawURL), err)
+	r := probeGH(ctx, comp, exe)
+	closeErr := inst.Close()
+	if r.Status != StatusReady {
+		return r
 	}
 	if closeErr != nil {
-		return fmt.Errorf("finish %s: %w", dest, closeErr)
+		return failedResult(comp,
+			"gh release published but its cache lease could not be released: "+closeErr.Error(),
+			"re-run this entry to re-check the release")
 	}
-	if n > limit {
-		_ = os.Remove(dest)
-		return fmt.Errorf("%s is larger than the %d byte bound; the partial download was discarded", redactURL(rawURL), limit)
-	}
-	return nil
-}
-
-// redactURL keeps failure lines bounded and query-free.
-func redactURL(raw string) string {
-	if u, err := url.Parse(raw); err == nil {
-		u.RawQuery, u.Fragment = "", ""
-		raw = u.String()
-	}
-	return boundText(raw)
+	return r
 }

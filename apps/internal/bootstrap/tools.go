@@ -14,16 +14,19 @@
 //   - Preparation never grants a privilege and never touches the ambient
 //     PATH or any directory outside the chosen install root. Managed tools
 //     land under <Root>/tools (the gocache managed toolchain layout, so
-//     #1019's verified official-source supply applies unchanged) and
-//     <Root>/managed/<tool> (official-source downloads with published
-//     checksum verification). The resulting bin directory is delivered
-//     through CheckResult.Resolved only.
+//     #1019's verified official-source supply applies unchanged) and the
+//     model CLI prefix under <Root>/managed/model-cli. The resolved bin
+//     directory is delivered through CheckResult.Resolved only; it is
+//     always an existing absolute directory holding the executable, and
+//     Detail names the executable itself.
 //   - Every check and preparation is idempotent and re-enterable: nothing
 //     durable is written by a check, and an interrupted preparation leaves
 //     only staging directories that the next prepare run removes first.
-//   - A tool that needs a system package manager or an installer with
-//     admin rights (Git) is not auto-installed: the check reports exactly
-//     what is missing and the recovery action, per platform.
+//     Check never executes a prefix without its completion record.
+//   - A system component that needs administrator authorization (Git on
+//     macOS/Linux) is never auto-installed: the check reports the exact
+//     operating-system action and the re-run that re-checks it. On Windows
+//     the official portable MinGit release is prepared user-locally.
 
 package bootstrap
 
@@ -37,12 +40,17 @@ import (
 	"time"
 
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
 
-// hostGOOS is the runtime host's operating system. It is a variable only so
-// the per-platform recovery hints are testable; production code must not
-// reassign it.
-var hostGOOS = runtime.GOOS
+// hostGOOS and hostGOARCH are the running host's platform. They are
+// variables only so the per-platform paths, artifact naming and recovery
+// hints are testable; production code must not reassign them.
+var (
+	hostGOOS   = runtime.GOOS
+	hostGOARCH = runtime.GOARCH
+)
 
 // probeTimeout bounds one operational version probe of a found tool.
 const probeTimeout = 30 * time.Second
@@ -56,12 +64,21 @@ const detailLimit = 300
 // flow, never as ready.
 func ToolHooks() Hooks {
 	return Hooks{
-		CompGit:         Hook{Check: checkGit},
+		CompGit:         Hook{Check: checkGit, Prepare: prepareGit},
 		CompCLIRuntime:  Hook{Check: checkCLIRuntime, Prepare: prepareCLIRuntime},
 		CompModelCLI:    Hook{Check: checkModelCLI, Prepare: prepareModelCLI},
 		CompHostingTool: Hook{Check: checkHostingTool, Prepare: prepareHostingTool},
 	}
 }
+
+// provisionGit, provisionNode and provisionGH are the #1019 supply
+// entries. They are variables only so tests can replace them; production
+// always uses provision.Acquire.
+var (
+	provisionGit  = provision.Acquire
+	provisionNode = provision.Acquire
+	provisionGH   = provision.Acquire
+)
 
 // ambientPath returns the process's PATH entries. Hooks never change it.
 func ambientPath() []string { return filepath.SplitList(os.Getenv("PATH")) }
@@ -85,6 +102,35 @@ func lookupInDir(program, dir string) (string, bool) {
 		return "", false
 	}
 	return found, true
+}
+
+// lookupLauncher resolves a managed launcher inside dir for goos. On the
+// running host it uses the platform's real executable rules (including
+// PATHEXT on Windows). The cross-platform seam lets tests assert the
+// Windows .exe/.cmd launcher contract on another host; production always
+// has goos == runtime.GOOS.
+func lookupLauncher(name, dir, goos string) (string, bool) {
+	if goos == runtime.GOOS {
+		return lookupInDir(name, dir)
+	}
+	if goos == "windows" {
+		for _, ext := range []string{".exe", ".cmd", ".bat"} {
+			p := filepath.Join(dir, name+ext)
+			if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+				return p, true
+			}
+		}
+		return "", false
+	}
+	return lookupInDir(name, dir)
+}
+
+// toolExeName appends the platform executable suffix for a native binary.
+func toolExeName(base, goos string) string {
+	if goos == "windows" {
+		return base + ".exe"
+	}
+	return base
 }
 
 // probe runs exe with args and returns the first line of its combined
@@ -148,42 +194,164 @@ func failedResult(comp Component, detail, hint string) CheckResult {
 	return CheckResult{Component: comp, Status: StatusFailed, Detail: boundText(detail), RecoveryHint: boundText(hint)}
 }
 
+// gitSpec is the pinned official Git for Windows portable release prepared
+// on Windows through the shared #1019 supply layer.
+var gitSpec = toolenv.Spec{Tool: toolenv.Git, Version: provision.GitPinnedVersion}
+
+// managedGitRelease returns the managed MinGit release directory under the
+// root's tool cache for the target platform.
+func managedGitRelease(root, goos, goarch string) string {
+	return toolenv.Dir(installToolCache(root).Path, gitSpec, goos, goarch)
+}
+
+// managedGitBinDir returns the directory of the MinGit launcher (cmd/
+// holds git.exe in the official MinGit layout).
+func managedGitBinDir(release string) string { return filepath.Join(release, "cmd") }
+
 // checkGit verifies Git with an operational probe: the resolved binary must
-// actually answer "git version". Installing Git is a system-package or
-// installer action the entry never performs silently, so there is no
-// Prepare hook; the missing state names the per-platform recovery action.
+// actually answer "git version". The customer's own Git on PATH wins; then
+// a published managed MinGit release under the root is probed too. A
+// missing system Git on macOS/Linux names the exact OS action and recheck;
+// Windows names user-local MinGit preparation.
 func checkGit(ctx context.Context, req Request) CheckResult {
 	const comp = CompGit
-	exe, ok := lookupOnPath("git")
-	if !ok {
+	hostExe, hostFound := lookupOnPath("git")
+	var hostErr string
+	if hostFound {
+		line, err := probe(ctx, hostExe, "", "--version")
+		if err == nil && strings.HasPrefix(line, "git version") {
+			return readyResult(comp, line+" at "+hostExe, filepath.Dir(hostExe))
+		}
+		if err != nil {
+			hostErr = err.Error()
+		} else {
+			hostErr = "reported " + line + " instead of a git version"
+		}
+	}
+	if req.Context != nil && req.Context.Root != "" {
+		if r, ok := managedGitResult(ctx, req.Context); ok {
+			return r
+		}
+	}
+	if hostFound {
+		return failedResult(comp,
+			"git at "+hostExe+" is present but not usable: "+hostErr,
+			gitRecoveryHint(hostGOOS))
+	}
+	if hostGOOS == "windows" {
 		return missingResult(comp,
-			"git was not found on PATH",
-			gitInstallHint(hostGOOS))
+			"git was not found on PATH and no published managed MinGit release exists under the install root",
+			gitWindowsPrepareHint())
+	}
+	return missingResult(comp, "git was not found on PATH", gitSystemActionHint(hostGOOS))
+}
+
+// managedGitResult probes a published managed MinGit release under the
+// root. It returns ok=false only when no release directory exists at all;
+// an incomplete or broken managed release is a failed result, never ready.
+func managedGitResult(ctx context.Context, bctx *Context) (CheckResult, bool) {
+	const comp = CompGit
+	release := managedGitRelease(bctx.Root, hostGOOS, hostGOARCH)
+	if _, err := os.Stat(release); err != nil {
+		return CheckResult{}, false
+	}
+	if err := toolenv.Validate(release, gitSpec, hostGOOS, hostGOARCH); err != nil {
+		return failedResult(comp,
+			"managed Git release at "+release+" is not a valid published release: "+err.Error(),
+			"remove "+release+" and re-run this entry to prepare it again"), true
+	}
+	exe, ok := lookupLauncher("git", managedGitBinDir(release), hostGOOS)
+	if !ok {
+		return failedResult(comp,
+			"managed Git release at "+release+" has no git executable in "+managedGitBinDir(release),
+			"remove "+release+" and re-run this entry to prepare it again"), true
 	}
 	line, err := probe(ctx, exe, "", "--version")
 	if err != nil {
 		return failedResult(comp,
-			"git at "+exe+" is present but not usable: "+err.Error(),
-			"reinstall Git ("+gitInstallHint(hostGOOS)+") and re-run this entry to re-check")
+			"managed git at "+exe+" is present but not usable: "+err.Error(),
+			"remove "+release+" and re-run this entry to prepare it again"), true
 	}
-	if !strings.HasPrefix(line, "git version") {
+	if !strings.HasPrefix(line, "git version ") {
 		return failedResult(comp,
-			"git at "+exe+" reported "+line+" instead of a git version",
-			"reinstall Git ("+gitInstallHint(hostGOOS)+") and re-run this entry to re-check")
+			"managed git at "+exe+" reported "+line+" instead of a git version",
+			"remove "+release+" and re-run this entry to prepare it again"), true
 	}
-	return readyResult(comp, line+" at "+exe, exe)
+	return readyResult(comp, line+" at "+exe, filepath.Dir(exe)), true
 }
 
-// gitInstallHint names the recovery action per platform. Every hint leaves
-// the granting of system privileges to the customer: the entry never runs
-// an installer or package manager itself.
-func gitInstallHint(goos string) string {
+// prepareGit installs the official user-local MinGit release on Windows
+// through #1019's verified supply. On macOS/Linux system Git is installed
+// only by the customer through the operating system; preparation reports
+// the exact action and the re-run that re-checks it, without writing or
+// elevating anything.
+func prepareGit(ctx context.Context, req Request) CheckResult {
+	const comp = CompGit
+	if hostGOOS != "windows" {
+		return failedResult(comp,
+			"Git on "+hostGOOS+" is a system component installed through the operating system; this entry never installs it or elevates privileges",
+			gitSystemActionHint(hostGOOS))
+	}
+	bctx := req.Context
+	if bctx == nil || bctx.Root == "" {
+		return failedResult(comp, "no confirmed install root", "re-run this entry and confirm the install directory first")
+	}
+	inst, err := provisionGit(ctx, installToolCache(bctx.Root), gitSpec)
+	if err != nil {
+		return failedResult(comp,
+			"preparing the official Git for Windows MinGit "+provision.GitPinnedVersion+" release failed: "+err.Error(),
+			"check network access to github.com and free space under "+bctx.Root+", remove any damaged release named in the detail, then re-run to resume")
+	}
+	release := inst.Dir
+	exe, ok := lookupLauncher("git", managedGitBinDir(release), hostGOOS)
+	if !ok {
+		_ = inst.Close()
+		return failedResult(comp,
+			"managed Git release at "+release+" has no git executable in "+managedGitBinDir(release),
+			"check free writable space under "+bctx.Root+", then re-run this entry to prepare it again")
+	}
+	line, probeErr := probe(ctx, exe, "", "--version")
+	closeErr := inst.Close()
+	if probeErr != nil {
+		return failedResult(comp,
+			"prepared git at "+exe+" is present but not usable: "+probeErr.Error(),
+			"re-run this entry; an interrupted preparation resumes without losing anything")
+	}
+	if closeErr != nil {
+		return failedResult(comp,
+			"MinGit release published but its cache lease could not be released: "+closeErr.Error(),
+			"re-run this entry to re-check the release")
+	}
+	if !strings.HasPrefix(line, "git version "+gitSpec.Version) {
+		return failedResult(comp,
+			"prepared git at "+exe+" reported "+line+" instead of the pinned "+gitSpec.Version,
+			"re-run this entry to re-check the release")
+	}
+	return readyResult(comp, line+" at "+exe, filepath.Dir(exe))
+}
+
+// gitSystemActionHint names the exact operating-system action and the
+// re-run that re-checks it. The action asks the customer to authorize the
+// system package/installer themselves.
+func gitSystemActionHint(goos string) string {
 	switch goos {
 	case "darwin":
-		return "install Git with Homebrew (brew install git) or Apple's Command Line Tools (xcode-select --install), then re-run this entry"
-	case "windows":
-		return "install Git for Windows from https://git-scm.com/download/win (its installer asks for admin approval; this entry never installs it for you), then re-run this entry"
+		return "run `xcode-select --install` and approve the Command Line Tools prompt (or run `brew install git`), then re-run this entry to re-check the installed git (`git --version`)"
 	default:
-		return "install Git with your system package manager (for example: sudo apt install git), then re-run this entry"
+		return "run `sudo apt-get update && sudo apt-get install -y git` (Ubuntu/Debian; it asks for your administrator password), then re-run this entry to re-check the installed git (`git --version`)"
 	}
+}
+
+// gitWindowsPrepareHint names the user-local MinGit preparation or a
+// customer-installed Git, followed by the re-check.
+func gitWindowsPrepareHint() string {
+	return "re-run this entry and accept preparation to download the official Git for Windows MinGit " + provision.GitPinnedVersion + " portable ZIP (SHA-256 verified, user-local under the install root, no admin), or install Git for Windows yourself; then re-run this entry to re-check"
+}
+
+// gitRecoveryHint is the failed-host recovery text.
+func gitRecoveryHint(goos string) string {
+	if goos == "windows" {
+		return "repair or reinstall Git: " + gitWindowsPrepareHint()
+	}
+	return "repair or reinstall Git: " + gitSystemActionHint(goos)
 }
