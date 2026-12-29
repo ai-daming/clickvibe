@@ -29,10 +29,19 @@ import (
 // launch. Config entries are granted as exact real files only: a manifest
 // entry that resolves to a directory is refused, because directory grants
 // come solely from the independently authorized resource directories and
-// caches (#1015) that already travel in the writable set. Nothing else is
-// granted: no tool installation directory or prefix, no ambient PATH
-// directory, no shebang-interpreter or runtime-library grant (each of
-// those stays an open gap recorded for #1016 acceptance), no host-home,
+// caches (#1015) that already travel in the writable set. For a native
+// model CLI launch whose resolved entry provably lies inside the
+// initializer's published managed npm prefix layout, one further exact
+// grant applies: the entry's own package payload directory (verified by
+// the prefix completion record, see modelcli_payload.go) — without it a
+// Node launcher would start under the entry-file grant and fail on its
+// first require() of the package payload, and a vendored native sibling
+// binary could not exec. A host or user CLI install without that record
+// keeps the entry-file-only grant it had before. Nothing else is granted:
+// no tool installation directory or prefix, no ambient PATH
+// directory, no shebang-interpreter or runtime-library grant (the
+// selected interpreter's own grant comes from the tool selection,
+// #1021), no host-home,
 // root or sibling-directory grant, and no scan of personal folders.
 
 // sandboxLaunchReadGrants returns the read grants one isolated launch
@@ -50,6 +59,12 @@ func sandboxLaunchReadGrants(argv []string, dir string, env []string, identity b
 	grants := []string{exe}
 	if identity {
 		if name := nativeCLIFor(argv); name != "" {
+			// The entry's own verified managed npm payload (#1023): read-only,
+			// the exact package directory, only when the published-layout
+			// proof holds; anything else keeps the entry-file-only grant.
+			if payload := modelCLIPayloadDir(name, exe); payload != "" {
+				grants = append(grants, payload)
+			}
 			idGrants, err := cliIdentityReadGrants(name, envEntryValue(env, keyForCLI(name)))
 			if err != nil {
 				return nil, err
