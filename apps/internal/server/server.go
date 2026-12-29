@@ -728,6 +728,14 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		x.WaitText = "系统正在自动核对交付结果，无需人工介入。"
 		x.Detail = x.WaitText + " " + p.Diagnostic(d.Detail)
 	case d.Hold != "":
+		if d.Hold == "queue" && note.text != "" {
+			// A queue dispatch the platform match refused (#1022) keeps its
+			// position: the reason rides on the parked item's own detail so
+			// the original issue page shows the blocked entry, condition and
+			// cause while the head stays untouched. The note is request-local
+			// state — the next dispatch attempt rewrites or clears it.
+			x.Detail = strings.TrimSpace(d.Detail + " " + note.text)
+		}
 		if d.Hold == "paused" && isLegacyRunnerWait(d.Wait) {
 			x.Detail = legacyWaitDiagnostic(x.Detail)
 		}
@@ -1266,6 +1274,11 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	if e != nil {
 		return p.Job{}, e
 	}
+	// The dispatch-time platform match (#1022) below derives its facts
+	// here, at the gate itself, against the exact tree the checks will run
+	// on — the selected baseline for fresh work, the resumed candidate's
+	// actual head when one exists. Advisory and fail-open: a failure only
+	// logs a bounded diagnostic and the claim continues unchanged.
 	b := d.Branch
 	if b == "" {
 		b = branch(i.ID)
@@ -1387,6 +1400,17 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	// (#820).
 	if job.ResumeEvidence == "" {
 		s.offerRecovery(ctx, &job, jp, d)
+	}
+	// The last gate before the new lease (#1022): only the proved hard
+	// platform conditions of the exact tree the checks will run on — the
+	// actual starting head of a resumed round, the selected baseline for
+	// fresh work — match the request's declaration, after authorization,
+	// receipts and recovery all had their say. A refused dispatch counts
+	// no failure and arms no backoff — the scan moves on and the next
+	// request re-judges against whatever machines and baseline stand then.
+	plat, declared := claimPlatformOf(ctx)
+	if reason := platformDispatchBlock(s.claimEnvironment(ctx, pr, i.ID, base, head, false), plat, declared); reason != "" {
+		return p.Job{}, errPlatformBlocked(reason)
 	}
 	return job, nil
 }
