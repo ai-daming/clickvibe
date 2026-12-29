@@ -143,12 +143,17 @@ func TestQueueEnvGapKeepsHeadAndCounters(t *testing.T) {
 func TestQueueEnvGapGateSkipsOnlyUnchangedMachine(t *testing.T) {
 	t.Parallel()
 	s, f, pr, _ := gapSetup(t)
-	j := gapDispatch(t, s, pr, "m1", gapObservation("", ""))
+	// Same machine, unchanged observation: no dispatch. The family fact
+	// is present on both sides (park and gate) — an omitted family is no
+	// evidence of an unchanged environment and never suppresses. The
+	// host-entry stage never proved anything about the cache, so an
+	// unknown cache token on both sides still suppresses.
+	unchanged := gapFactObservation(gapNodeFact("", ""))
+	j := gapDispatch(t, s, pr, "m1", unchanged)
 	if err := s.Finish(t.Context(), j.Claim, gapResult(t, pr, j)); err != nil {
 		t.Fatal(err)
 	}
-	// Same machine, unchanged observation: no dispatch.
-	if again := gapDispatch(t, s, pr, "m1", gapObservation("", "")); again.Claim != "" {
+	if again := gapDispatch(t, s, pr, "m1", unchanged); again.Claim != "" {
 		t.Fatalf("unchanged incompatible machine must be skipped, got %+v", again)
 	}
 	if slot := laneOf(t, pr, "opaque"); slot == nil || slot.Stage != laneWait || slot.Claim != "" {
@@ -201,6 +206,70 @@ func TestQueueEnvGapGateSkipsOnlyUnchangedMachine(t *testing.T) {
 	}
 	if slot := laneOf(t, pr, "opaque"); slot != nil {
 		t.Fatalf("a delivery-rule change must return the round to a real review: %+v", slot)
+	}
+}
+
+// TestQueueEnvGapGateNeedsProvedFamilyEvidence pins the gate's fail-closed
+// family comparison: suppression needs positive evidence that the gap
+// family stayed unchanged. A family omitted from both observations is
+// never "unchanged" even though the other family rides along; a
+// host-entry gap suppresses with an unknown cache token on both sides
+// (the cache says nothing about the host entry); a release-entry gap
+// needs the release listing known and equal on both sides — an unreadable
+// or overflowed listing (the empty token) on either side proves nothing.
+func TestQueueEnvGapGateNeedsProvedFamilyEvidence(t *testing.T) {
+	t.Parallel()
+	finish := func(t *testing.T, s *Server, pr p.Project, j p.Job, stage string) {
+		t.Helper()
+		r := gapResult(t, pr, j)
+		r.EnvMissing.Stage = stage
+		if err := s.Finish(t.Context(), j.Claim, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The node family omitted on both sides (only go rides along) is no
+	// evidence of an unchanged environment: the machine re-runs.
+	s, _, pr, _ := gapSetup(t)
+	goOnly := gapFactObservation(p.EnvToolFact{Tool: "go"})
+	j := gapDispatch(t, s, pr, "m1", goOnly)
+	finish(t, s, pr, j, p.EnvStageHostEntry)
+	if again := gapDispatch(t, s, pr, "m1", goOnly); again.Claim == "" {
+		t.Fatal("a family omitted on both sides must never affirm an unchanged environment")
+	}
+
+	// Host-entry with an unknown cache token on both sides still
+	// suppresses: the stage proved nothing about the cache.
+	s2, _, pr2, _ := gapSetup(t)
+	host := gapFactObservation(gapNodeFact("", ""))
+	j2 := gapDispatch(t, s2, pr2, "m1", host)
+	finish(t, s2, pr2, j2, p.EnvStageHostEntry)
+	if again := gapDispatch(t, s2, pr2, "m1", host); again.Claim != "" {
+		t.Fatal("host-entry suppression must not require a known cache token")
+	}
+
+	// Release-entry with an unknown cache token on both sides never
+	// suppresses: an unproved listing cannot affirm the releases stayed
+	// the same.
+	s3, _, pr3, _ := gapSetup(t)
+	unknown := gapFactObservation(gapNodeFact("22.0.0", ""))
+	j3 := gapDispatch(t, s3, pr3, "m1", unknown)
+	finish(t, s3, pr3, j3, p.EnvStageReleaseEntry)
+	if again := gapDispatch(t, s3, pr3, "m1", unknown); again.Claim == "" {
+		t.Fatal("an unknown release listing on both sides must not affirm an unchanged environment")
+	}
+
+	// Release-entry with a known, equal listing on both sides suppresses;
+	// the listing going unknown re-runs.
+	s4, _, pr4, _ := gapSetup(t)
+	known := gapFactObservation(gapNodeFact("22.0.0", "c0ffee0011223344"))
+	j4 := gapDispatch(t, s4, pr4, "m1", known)
+	finish(t, s4, pr4, j4, p.EnvStageReleaseEntry)
+	if again := gapDispatch(t, s4, pr4, "m1", known); again.Claim != "" {
+		t.Fatal("a known, equal release listing on both sides must suppress")
+	}
+	if gone := gapDispatch(t, s4, pr4, "m1", unknown); gone.Claim == "" {
+		t.Fatal("a release listing gone unknown must re-run the normal verification")
 	}
 }
 
@@ -394,7 +463,7 @@ func TestQueueEnvGapUnprovedKeepsOldSettlement(t *testing.T) {
 func TestQueueEnvGapDuplicateReceiptAndRestart(t *testing.T) {
 	t.Parallel()
 	s, f, pr, root := gapSetup(t)
-	j := gapDispatch(t, s, pr, "m1", gapObservation("", ""))
+	j := gapDispatch(t, s, pr, "m1", gapFactObservation(gapNodeFact("", "")))
 	if err := s.Finish(t.Context(), j.Claim, gapResult(t, pr, j)); err != nil {
 		t.Fatal(err)
 	}
@@ -417,7 +486,7 @@ func TestQueueEnvGapDuplicateReceiptAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if again := gapDispatch(t, r2, pr, "m1", gapObservation("", "")); again.Claim != "" {
+	if again := gapDispatch(t, r2, pr, "m1", gapFactObservation(gapNodeFact("", ""))); again.Claim != "" {
 		t.Fatalf("after a restart the unchanged machine must still be gated, got %+v", again)
 	}
 	if fresh := gapDispatch(t, r2, pr, "m3", gapObservation("22.0.0", "")); fresh.Claim == "" {
@@ -477,9 +546,10 @@ func TestQueueEnvGapRepeatsWithoutChargeOrPause(t *testing.T) {
 		if i%2 == 1 {
 			id = "m2"
 		}
-		// A distinct cache token each round is a changed relevant
-		// observation, so the gate never masks a dispatch.
-		obs := gapObservation("", fmt.Sprintf("round%d", i))
+		// A distinct probed version each round is a changed relevant
+		// observation, so the gate never masks a dispatch; the cache
+		// token says nothing about a host entry and is not compared.
+		obs := gapObservation(fmt.Sprintf("v%d", i), "")
 		j := gapDispatch(t, s, pr, id, obs)
 		if j.Claim == "" {
 			t.Fatalf("round %d: a changed observation must be dispatched", i)

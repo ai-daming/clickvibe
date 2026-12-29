@@ -252,8 +252,12 @@ func (s *Server) queueEnvGapPark(ctx context.Context, pr p.Project, key string, 
 // check configuration whose argv still digests to the recorded value, and
 // a current observation that the machine's own admitted reference can
 // positively affirm as unchanged in the gap-named family and platform
-// (version, sibling and cache digest all equal — anything that appeared,
-// disappeared or moved re-runs the normal formal verification).
+// (version and sibling equal, plus the stage's own cache judgement: a
+// host-entry gap never proved anything about the cache, a release-entry
+// gap needs the release listing known on both sides, and the typed
+// unconfigured-cache gap is affirmed by the token staying equally
+// absent — anything that appeared, disappeared, moved or is unknown
+// where the stage proved facts re-runs the normal formal verification).
 // Anything else — no record, another machine, no observation on either
 // side, a changed or absent family fact — re-runs the normal formal
 // verification: another machine, a recovered environment or a changed
@@ -279,18 +283,27 @@ func envGapDispatchBlock(gaps map[string]*laneEnvGap, pr p.Project, base, tip, r
 	if obs.Platform.String() != g.Observation.Platform.String() {
 		return ""
 	}
-	if g.Tool == "" || !envFamilyEqual(obs, g.Observation, g.Tool) {
+	if g.Tool == "" || !envFamilyEqual(obs, g.Observation, g.Tool, g.Stage) {
 		return ""
 	}
 	return "队列重验环境缺项尚未恢复：机器 " + g.Platform + " 的相关环境与上次缺项一致，等待环境恢复、其他机器领取或配置变化。"
 }
 
-// envFamilyEqual compares one managed family's observed facts between the
-// current poll and the admitted reference: version, sibling, cache digest. A family absent on one side and
-// present on the other is never equal — a known family that went missing
-// is a change, not a match — and an unknown family is simply never
-// compared, so nothing is suppressed on it.
-func envFamilyEqual(cur, ref *p.EnvObservation, tool string) bool {
+// envFamilyEqual compares one managed family's observed facts between
+// the current poll and the admitted reference, per the gap's stage.
+// Version and sibling must be equal, and the family must be present on
+// both sides: a family absent on either side is never equal — a known
+// family that went missing is a change, and silence on both sides is
+// still no evidence that anything stayed unchanged — and an unknown
+// family is simply never compared, so nothing is suppressed on it.
+// The cache token is judged by what the stage actually proved: a
+// host-entry gap never proved anything about the cache, so its token is
+// not compared at all; a release-entry gap needs the release listing
+// known on both sides (the empty token — an unreadable or overflowed
+// listing — proves nothing and never affirms equality); the typed
+// unconfigured-cache gap is affirmed by the token staying equally
+// absent, its normal use.
+func envFamilyEqual(cur, ref *p.EnvObservation, tool, stage string) bool {
 	if tool == "" {
 		return false
 	}
@@ -304,8 +317,18 @@ func envFamilyEqual(cur, ref *p.EnvObservation, tool string) bool {
 	}
 	cf, cok := fact(cur)
 	rf, rok := fact(ref)
-	if cok != rok {
+	if !cok || !rok {
 		return false
 	}
-	return cf.Version == rf.Version && cf.Sibling == rf.Sibling && cf.Cache == rf.Cache
+	if cf.Version != rf.Version || cf.Sibling != rf.Sibling {
+		return false
+	}
+	switch stage {
+	case p.EnvStageCache:
+		return cf.Cache == rf.Cache
+	case p.EnvStageHostEntry:
+		return true
+	default:
+		return cf.Cache != "" && cf.Cache == rf.Cache
+	}
 }
