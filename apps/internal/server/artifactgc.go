@@ -714,7 +714,7 @@ func decompressArtifact(adir, digest string, w io.Writer) error {
 		err = gz.Close()
 	}
 	if err == nil && fmt.Sprintf("%x", h.Sum(nil)) != digest {
-		err = fmt.Errorf("content does not match its digest")
+		err = errArtifactDigest
 	}
 	return err
 }

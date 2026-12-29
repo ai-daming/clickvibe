@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -160,6 +161,18 @@ func TestItemsRuntimeFirstStartAndWaitResume(t *testing.T) {
 	}
 	if it.RunSeconds != 600 || it.RunStartedAt != nil {
 		t.Fatalf("settled run clock: seconds=%d started=%v, want 600/nil", it.RunSeconds, it.RunStartedAt)
+	}
+	w := collaborationGet(t, s, "admin", "pass", "demo", "opaque")
+	report := decodeCollaboration(t, w.Body.Bytes())
+	if report.Runtime == nil || len(report.Runtime.Runs) != 1 {
+		t.Fatalf("missing settled round: %+v", report.Runtime)
+	}
+	run := report.Runtime.Runs[0]
+	if run.Session != p.RunSession(j.Claim) || run.Seconds == nil || *run.Seconds != 600 {
+		t.Fatalf("settled round must exclude question wait: %+v", run)
+	}
+	if strings.Contains(w.Body.String(), j.Claim) {
+		t.Fatal("collaboration response exposed a claim credential")
 	}
 }
 

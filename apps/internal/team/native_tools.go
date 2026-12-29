@@ -285,15 +285,16 @@ func (s *toolSession) observeTool(report modeltools.ToolReport) bool {
 		return pending
 	}
 	if tool == "bash" || tool == "powershell" {
+		activityID := "native:" + report.CallID
 		command := headCut(nativeToolArgsCommand(report.Args), 2048)
 		if stage == "started" {
 			snap := nativeCheckoutObservation(s.ctx, m.wt)
-			pending := s.observeCommandSnap(command, stage, "", &snap)
+			pending := s.observeCommandSnap(activityID, command, stage, "", &snap)
 			s.nativeToolStartedReport(report, snap)
 			return pending
 		}
 		output := tailCut(nativeToolResultText(report.Result), 2048)
-		pending := s.observeCommandSnap(command, stage, output, nil)
+		pending := s.observeCommandSnap(activityID, command, stage, output, nil)
 		s.finishNativeToolReport(report)
 		return pending
 	}

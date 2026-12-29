@@ -219,6 +219,7 @@ export function parseRuntimeReport(v: unknown, notes: string[]): RuntimeReport |
       notes.push('开始缺失原因字段异常，已跳过')
     }
   }
+  if (v.run_history_incomplete === true) out.run_history_incomplete = true
   if (v.runs !== undefined && v.runs !== null) {
     if (!Array.isArray(v.runs)) {
       notes.push('运行轮次字段异常，已跳过')

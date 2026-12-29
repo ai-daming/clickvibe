@@ -1256,7 +1256,7 @@ func (t *team) publishWithWorkers(ctx context.Context, base, cand string, rec pr
 // Native observations describe the checkout at command start. A subsequent
 // commit cannot retroactively establish which files the command exercised.
 func (s *toolSession) observeCommand(command, stage, output string) bool {
-	return s.observeCommandSnap(command, stage, output, nil)
+	return s.observeCommandSnap("cv_exec:command", command, stage, output, nil)
 }
 
 // observeLegacyCommand is the modeltools.Handler Command callback for the
@@ -1272,7 +1272,7 @@ func (s *toolSession) observeLegacyCommand(command, stage, output string) bool {
 		taken := nativeCheckoutObservation(s.ctx, s.me.wt)
 		snap = &taken
 	}
-	pending := s.observeCommandSnap(command, stage, output, snap)
+	pending := s.observeCommandSnap("legacy:command", command, stage, output, snap)
 	if snap != nil {
 		s.observeWorkerToolReturn(snap)
 	}
@@ -1282,7 +1282,7 @@ func (s *toolSession) observeLegacyCommand(command, stage, output string) bool {
 // observeCommandSnap is observeCommand with an already-taken checkout
 // snapshot: the native tool path needs the same snapshot for its evidence
 // record, so it is taken once and shared instead of running git twice.
-func (s *toolSession) observeCommandSnap(command, stage, output string, snap *nativeCheckoutSnapshot) bool {
+func (s *toolSession) observeCommandSnap(id, command, stage, output string, snap *nativeCheckoutSnapshot) bool {
 	m, t := s.me, s.team
 	switch stage {
 	case "started", "completed", "failed":
@@ -1297,7 +1297,9 @@ func (s *toolSession) observeCommandSnap(command, stage, output string, snap *na
 	case "started":
 		// The tick snapshot names this command by its recognized head, for
 		// native commands and cv_exec alike; arguments never travel.
-		s.setActivity(protocol.CommandActivity(command))
+		label := protocol.CommandActivity(command)
+		s.prog.setActiveTool(id, label)
+		s.setActivity(label)
 		if snap == nil {
 			taken := nativeCheckoutObservation(s.ctx, m.wt)
 			snap = &taken
@@ -1315,6 +1317,7 @@ func (s *toolSession) observeCommandSnap(command, stage, output string, snap *na
 		// credential-bearing claim path never travels outbound.
 		line = fmt.Sprintf("started in %s at %s: %s", t.nativeToolWorktreeLabel(m.wt), head, command)
 	case "completed", "failed":
+		s.prog.setActiveTool(id, "")
 		line = fmt.Sprintf("%s %s — %s", stage, command, output)
 	default:
 		return false

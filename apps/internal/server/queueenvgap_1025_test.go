@@ -771,3 +771,33 @@ func TestQueueEnvGapDetailAndRecordBound(t *testing.T) {
 		t.Fatalf("the record map must stay bounded at the cap: %+v", slot)
 	}
 }
+
+// TestQueueEnvGapTaskScopeNeverQualifies (#1024): a task-scoped gap
+// report describes an ordinary claim, never a queue synthesis — even one
+// whose incidental fields collide with this lease's binding stays
+// unproved and keeps the conservative settlement.
+func TestQueueEnvGapTaskScopeNeverQualifies(t *testing.T) {
+	s, _, pr, _ := gapSetup(t)
+	j := gapDispatch(t, s, pr, "m1", gapObservation("", ""))
+	r := gapResult(t, pr, j)
+	// Task shape: no synthesis binding, only the lease baseline — the same
+	// Base this lease dispatched and the same check digest — yet bound as
+	// an ordinary claim. Only the scope must keep it unproved.
+	r.EnvMissing = &p.EnvMissing{
+		Scope: p.EnvScopeTask, Base: j.Queue.Base, CheckIndex: 0,
+		ArgvDigest: p.EnvMissingArgvDigest(pr.Checks[0]),
+		Tool:       "node", Stage: p.EnvStageHostEntry,
+		Cause:    "no node executable in controlled PATH",
+		Platform: p.RunnerPlatform{GOOS: "linux", GOARCH: "amd64"},
+	}
+	if !r.EnvMissing.Valid() {
+		t.Fatalf("the task shape itself must stay wire-valid")
+	}
+	if err := s.Finish(t.Context(), j.Claim, r); err != nil {
+		t.Fatalf("finish task-scoped report: %v", err)
+	}
+	expectWithdrawn(t, s, pr)
+	if slot := laneOf(t, pr, "opaque"); slot != nil {
+		t.Fatalf("a task-scoped report must never park the queue: %+v", slot)
+	}
+}

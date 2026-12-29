@@ -10,6 +10,7 @@ import {
   type ProjectNavPage as Page,
   type ProjectScope,
 } from './ProjectNav'
+import { itemRunClock, type IssueRunClock } from '../lib/issueRunClock'
 import ProjectPage from './ProjectPage'
 import { normalizeConvView } from '../lib/derive'
 import { todoTotal } from './todoModel'
@@ -24,7 +25,7 @@ import { itemWaitId } from './chatIssueState'
 import { associatedIssues } from './conversationGroups'
 import ConversationList, { ConversationHistory, recentConversationLimit } from './ConversationList'
 import StartPage, { type FirstSends } from './StartPage'
-import TicketDetail, { type TicketQuote } from './TicketDetail'
+import TicketDetail, { type DiscussionRead, type TicketQuote } from './TicketDetail'
 import ConversationTodos from './team/ConversationTodos'
 import { approvalCandidateKey, type ApprovalHost } from './ApproveButton'
 import { useApprovalHost } from './approvalRecovery'
@@ -388,17 +389,20 @@ function ProjectDesk({
   const [runtimeStats, setRuntimeStats] = useState<Record<string, Pick<Item, 'first_start' | 'start_missing' | 'usage'>>>({})
   const [runtimeError, setRuntimeError] = useState<string | null>(null)
   const [runtimeHadResult, setRuntimeHadResult] = useState(false)
-  // The rows every consumer sees: the lightweight list with the statistics
-  // projection filled in. The list alone owns every other field.
+  const [itemsOrder, setItemsOrder] = useState(0)
+  // The discussion and list endpoints read the same clock. Keep newer
+  // discussion clocks even when their conversation is no longer selected.
+  const [discussionClocks, setDiscussionClocks] = useState<Record<string, { order: number; clock: IssueRunClock }>>({})
   const items = useMemo(
     () =>
       itemsRaw.map((it) => {
         const stats = runtimeStats[it.issue.id]
-        return stats ? { ...it, first_start: stats.first_start, start_missing: stats.start_missing, usage: stats.usage } : it
+        const timing = discussionClocks[it.issue.id]
+        const clock = timing && timing.order > itemsOrder ? timing.clock : undefined
+        return stats || clock ? { ...it, ...stats, ...clock } : it
       }),
-    [itemsRaw, runtimeStats],
+    [itemsRaw, runtimeStats, discussionClocks, itemsOrder],
   )
-  const [itemsOrder, setItemsOrder] = useState(0)
   // #953: the standalone ticket detail dialog. Keyed by exact project+issue
   // and optionally the originating conversation; closing it never unmounts
   // the conversation underneath, so the composer draft and position stay.
@@ -463,11 +467,12 @@ function ProjectDesk({
   } | null>(null)
   const detailAppliedSeq = useRef(0)
   const applyDetail = useCallback((project: string, issue: string, read: { seq: number; order: number }, item?: Item) => {
-    if (!item) return
+    if (!item || item.project !== project || item.issue.id !== issue) return
     // An older-started read that arrives late never replaces a newer detail.
     if (read.seq < detailAppliedSeq.current) return
     detailAppliedSeq.current = read.seq
     setBodyDetail({ project, issue, seq: read.seq, order: read.order, item })
+    setDiscussionClocks((clocks) => ({ ...clocks, [issue]: { order: read.order, clock: itemRunClock(item) } }))
     setDetailFailure((failed) =>
       failed && failed.project === project && failed.issue === issue && failed.order < read.order ? null : failed,
     )
@@ -479,35 +484,19 @@ function ProjectDesk({
     seq: startDetailRead(),
     order: ++snapshotReadSeq.current,
   }), [startDetailRead])
-  // The standalone ticket detail's own discussion read is the single
-  // approval readback: after an explicit note (or its read-only recheck)
-  // the same read result also updates the shared item facts behind the
-  // conversation view's approval card — no second discussion read.
-  const applyTicketDetailRead = useCallback((project: string, issue: string, item?: Item) => {
-    if (!item) return
-    applyDetail(project, issue, startProjectDetailRead(), item)
-  }, [applyDetail, startProjectDetailRead])
-  // The detail's discussion read-back handler stays identity-stable across
-  // parent re-renders: its own successful bodyDetail write and every polling
-  // tick re-render this component, and a rebuilt handler handed to
-  // TicketDetail would let a refresh that depends on it reset and re-read
-  // in a loop. The open ticket is read through a ref, so the handler still
-  // verifies each read-back against the ticket that is open right now.
+  // The standalone detail reuses its own discussion read for approval and
+  // clock facts. Record its order when the request starts, including when
+  // a slow logs read delays publishing the discussion result.
   const ticketDetailRef = useRef(ticketDetail)
   ticketDetailRef.current = ticketDetail
-  const onTicketDetailDiscussionRead = useCallback(
-    (d: { item?: Item }) => {
-      const current = ticketDetailRef.current
-      if (!current) return
-      const { project, issue } = current
-      // A remount by key keeps another ticket's in-flight note/refresh
-      // from borrowing this detail's state; an out-of-scope read-back
-      // never answers this ticket's facts.
-      if (!d.item || d.item.project !== project || d.item.issue.id !== issue) return
-      applyTicketDetailRead(project, issue, d.item)
-    },
-    [applyTicketDetailRead],
-  )
+  const onTicketDetailDiscussionReadStart = useCallback(() => {
+    const target = ticketDetailRef.current
+    const read = startProjectDetailRead()
+    return (d: DiscussionRead) => {
+      if (!target || ticketDetailRef.current !== target) return
+      applyDetail(target.project, target.issue, read, d.item)
+    }
+  }, [applyDetail, startProjectDetailRead])
   // Issue-side discussion of the bound conversation, keyed by conversation
   // and issue identity. The key makes stale data from a previously opened
   // conversation invisible during the in-flight discussion fetch: setConv(B)
@@ -721,6 +710,9 @@ function ProjectDesk({
       }
       setItemsRaw(d.items.filter((i) => i.project === current))
       setItemsOrder(order)
+      setDiscussionClocks((clocks) =>
+        Object.fromEntries(Object.entries(clocks).filter(([, timing]) => timing.order > order)),
+      )
       setItemsError(null)
       setItemsHadResult(true)
       return true
@@ -1245,6 +1237,7 @@ function ProjectDesk({
   // the rail receives no cross-issue data.
   const selectedTeamProject = conv?.issue_id ? conv.project : ''
   const selectedTeamIssue = conv?.issue_id ?? ''
+  const selectedTeamItem = items.find((it) => it.project === selectedTeamProject && it.issue.id === selectedTeamIssue) ?? selectedTurn
   const dialogOnSelectedIssue =
     !!teamDialog &&
     teamDialog.project === selectedTeamProject &&
@@ -1270,10 +1263,10 @@ function ProjectDesk({
   const activeDialog = active ? teamDialog : null
   const teamScope = activeDialog
     ? dialogOnSelectedIssue
-      ? { project: selectedTeamProject, issue: selectedTeamIssue, item: selectedTurn }
+      ? { project: selectedTeamProject, issue: selectedTeamIssue, item: selectedTeamItem }
       : { project: activeDialog.project, issue: activeDialog.issue, item: dialogItem }
     : railVisible
-      ? { project: selectedTeamProject, issue: selectedTeamIssue, item: selectedTurn }
+      ? { project: selectedTeamProject, issue: selectedTeamIssue, item: selectedTeamItem }
       : { project: '', issue: '' }
   const team = useTeamDetail(teamScope)
   const teamForRail: CanvasTeamProps | undefined =
@@ -1741,7 +1734,7 @@ function ProjectDesk({
           conversationId={ticketDetail.conversationId}
           onClose={() => setTicketDetail(null)}
           onAsk={askWithQuote}
-          onDiscussionRead={onTicketDetailDiscussionRead}
+          onDiscussionReadStart={onTicketDetailDiscussionReadStart}
         />
       )}
     </>

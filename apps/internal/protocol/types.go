@@ -337,6 +337,8 @@ type Job struct {
 	// ordinary execution; complete ready receipts keep travelling in
 	// ResumeEvidence.
 	Recovery *DeliveryRecovery `json:"recovery,omitempty"`
+	// ArchivedArtifacts previews shared publications separately from Git progress.
+	ArchivedArtifacts *ArchivedArtifactRecovery `json:"archived_artifacts,omitempty"`
 	// ResumeUnavailableReason is a short, safe Server explanation of why
 	// this claim did not use archived delivery recovery. It is display-only
 	// and must never affect recovery or delivery decisions. Empty means no
@@ -656,12 +658,14 @@ type Result struct {
 	// Summary carries execution facts and recorded progress. RetryAt is a
 	// suggested retry time, with the actual schedule determined by the Server.
 	Wait *WaitFailure `json:"wait,omitempty"`
-	// EnvMissing carries one proved pre-start missing-prerequisite fact
-	// from a merge-queue re-verification (#1025). It is additive: older
+	// EnvMissing carries one proved pre-start missing-prerequisite fact,
+	// from a merge-queue re-verification (#1025) or, since #1024, from an
+	// ordinary claim bound to its lease instead of a queue synthesis.
+	// It is additive: older
 	// results omit it. It rides status "wait" and is a dedicated
 	// disposition: it is never a real task failure, never a substitute for
 	// the formal checks, and never inferred from an exit status or error
-	// text — only a typed execprep.MissingError may produce it. A nil
+	// text — only a typed preparation failure may produce it. A nil
 	// EnvMissing on a wait result stays an interruption, exactly as before.
 	EnvMissing *EnvMissing `json:"env_missing,omitempty"`
 	// IssueTitle and IssueBody carry the exact issue version this run's
@@ -1074,11 +1078,10 @@ type Item struct {
 
 	// RunSeconds is the issue's accumulated actually-executing time across
 	// all runs (running and merge-queue verification), excluding waits,
-	// pauses, approvals and unanswered questions, in settled whole seconds.
-	// Optional and additive: records persisted before the field existed
-	// deserialize as 0, which readers render as no accumulated time. The
-	// decision record's atomic state transitions — never heartbeats — are
-	// the only writers.
+	// pauses, approvals and unanswered questions. It includes settled
+	// seconds and any closed lease segments. The current open segment is
+	// represented separately by RunStartedAt and RunUntil. Records persisted
+	// before the field existed deserialize as 0.
 	RunSeconds int `json:"run_seconds,omitempty"`
 	// RunStartedAt is the current execution round's start instant (RFC3339
 	// in JSON). Set only while the issue is actively executing; nil (or
@@ -1086,6 +1089,8 @@ type Item struct {
 	// existed — so readers fall back to RunSeconds alone and never
 	// extrapolate a running clock without an authoritative start.
 	RunStartedAt *time.Time `json:"run_started_at,omitempty"`
+	// RunUntil caps extrapolation of the current segment at lease expiry.
+	RunUntil *time.Time `json:"run_until,omitempty"`
 
 	// FirstStart and StartMissing are the optional shared runtime display
 	// facts (#832): the issue's first execution start, proven only by a

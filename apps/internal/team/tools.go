@@ -48,11 +48,11 @@ func toolsForBound(role string, board, reply bool, mustObject string) []modeltoo
 				props[key] = map[string]any{"type": "array", "minItems": 1, "items": map[string]any{
 					"type": "object", "additionalProperties": false, "required": []string{"id", "task"},
 					"properties": map[string]any{"id": map[string]string{"type": "string"}, "task": map[string]string{"type": "string"}, "specialist": map[string]string{"type": "string"}}}}
-			case "offset":
+			case "offset", "delegation":
 				props[key] = map[string]any{"type": "integer"}
 			case "limit":
 				props[key] = map[string]any{"type": "integer", "minimum": 1, "maximum": protocol.BoardMaxLimit, "default": protocol.BoardDefaultLimit}
-			case "mine", "pinned":
+			case "mine", "pinned", "archive":
 				props[key] = map[string]any{"type": "boolean"}
 			case "sort":
 				props[key] = map[string]any{
@@ -102,7 +102,7 @@ func toolsForBound(role string, board, reply bool, mustObject string) []modeltoo
 		schema, _ := json.Marshal(map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false})
 		defs = append(defs, modeltools.Definition{Name: "cv_" + name, Description: description, Schema: schema})
 	}
-	add("team", "See the team, roles, availability and worker capacity. Pass member to see a teammate's task, status, latest completed result and shared files. Recovered Workers are listed with a selector you can pass as member to inspect prior work. Pass member and artifact with an optional byte offset to read a page of a file from a member's shared artifacts directory; repeated calls with the returned offset page through large or UTF-8 text, and binary files come back as base64. Pass artifact and digest to read the exact archived version, including files published by a previous Team.", "member?", "artifact?", "offset?", "digest?")
+	add("team", "See the team, roles, availability and worker capacity. Pass member to see a teammate's task, status, latest completed result and shared files. Recovered Workers are listed with a selector you can pass as member to inspect prior work. Pass member and artifact with an optional byte offset to read a page of a file from a member's shared artifacts directory; repeated calls with the returned offset page through large or UTF-8 text, and binary files come back as base64. Pass artifact and digest to read the exact archived version, including files published by a previous Team. Pass archive:true to list shared archive publications, including historical members. Filter by member, exact artifact path, session or delegation, and pass next_before as before for more. Each item identifies its publication and any historical review of that version. Pass ref and optional offset to read the referenced bytes.", "member?", "artifact?", "offset?", "digest?", "archive?", "ref?", "session?", "delegation?", "before?")
 	add("talk", "Send a message to a teammate by ID (including lead and review), or to the whole team with to: \"all\". A to:\"all\" post is a group message every non-stopped member sees in its inbox; pass mentions (array of member IDs, e.g. [\"lead\"]) to @ specific members: only mentioned members are woken for a discussion-only reply, and the Lead wakes from cv_wait only when at-marked as \"lead\". A plain group post wakes nobody. A Lead private message can resume a worker's checkout; a group @ never resumes work or delivers changes. mentions only apply to to:\"all\". A message alone never delivers changes.", "to", "message", "mentions?")
 	add("inbox", "Read your new messages.")
 	if board {
@@ -427,7 +427,10 @@ func (s *toolSession) call(id, name string, args json.RawMessage) modeltools.Res
 	t, m := s.team, s.me
 	// The snapshot carries only a recognized fixed tool label; the raw
 	// arguments — and an unrecognized name — never leave the team.
-	s.setActivity(protocol.SafeActivity(name))
+	label := protocol.SafeActivity(name)
+	s.setActivity(label)
+	s.prog.setActiveTool("team:call", label)
+	defer s.prog.setActiveTool("team:call", "")
 	// cv_exec streams its dual output into the record's spool while the
 	// command is live, so its attributable identity and sequence are
 	// allocated before the run and pair the record afterwards.
@@ -662,15 +665,36 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 	}
 	if name == "cv_team" {
 		var req struct {
-			Member   string `json:"member"`
-			Artifact string `json:"artifact"`
-			Digest   string `json:"digest"`
-			Offset   *int64 `json:"offset"`
+			Member     string `json:"member"`
+			Artifact   string `json:"artifact"`
+			Digest     string `json:"digest"`
+			Offset     *int64 `json:"offset"`
+			Archive    bool   `json:"archive"`
+			Ref        string `json:"ref"`
+			Session    string `json:"session"`
+			Delegation *int   `json:"delegation"`
+			Before     string `json:"before"`
 		}
 		decoder := json.NewDecoder(bytes.NewReader(args))
 		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(&req); err != nil {
 			return "", fmt.Errorf("tool arguments: %w", err)
+		}
+		if req.Archive {
+			if req.Ref != "" || req.Digest != "" || req.Offset != nil {
+				return "", errors.New("archive listing takes only member, artifact path, session, delegation and before filters")
+			}
+			return s.team.listArchivedArtifacts(s.ctx, protocol.ArchivedArtifactQuery{Member: req.Member, Path: req.Artifact,
+				Session: req.Session, Delegation: req.Delegation, Before: req.Before})
+		}
+		if req.Session != "" || req.Delegation != nil || req.Before != "" {
+			return "", errors.New("session, delegation and before filters require archive:true")
+		}
+		if req.Ref != "" {
+			if req.Member != "" || req.Artifact != "" || req.Digest != "" {
+				return "", errors.New("an archive reference takes only an optional byte offset")
+			}
+			return s.team.readArchiveReference(s.ctx, req.Ref, req.Offset)
 		}
 		if req.Digest != "" || (req.Artifact != "" && req.Artifact == s.me.mustObject) {
 			digest := req.Digest
@@ -929,14 +953,28 @@ func (s *toolSession) invoke(name string, args json.RawMessage) (string, error) 
 
 func (t *team) roster() string {
 	t.mu.Lock()
+	now := time.Now()
 	lines := []string{fmt.Sprintf("lead (lead), review (reviewer), workers active: %d, capacity: %d", t.active, t.models.MaxWorkers)}
+	for _, id := range []string{"lead", "review"} {
+		if m := t.members[id]; m != nil {
+			state := t.memberStatusLocked(id)
+			if activity := liveActivitySuffix(m, state, now); activity != "" {
+				lines = append(lines, fmt.Sprintf("%s (%s, %s)%s", id, m.role, state, activity))
+			}
+		}
+	}
 	for _, id := range t.order {
 		m := t.members[id]
 		spec := ""
-		if m != nil && m.prof != nil {
-			spec = ", specialist " + m.prof.def.ID
+		state := t.memberStatusLocked(id)
+		activity := ""
+		if m != nil {
+			if m.prof != nil {
+				spec = ", specialist " + m.prof.def.ID
+			}
+			activity = liveActivitySuffix(m, state, now)
 		}
-		lines = append(lines, fmt.Sprintf("%s (worker, %s%s)", id, t.memberStatusLocked(id), spec))
+		lines = append(lines, fmt.Sprintf("%s (worker, %s%s)%s", id, state, spec, activity))
 	}
 	for _, id := range t.revOrder {
 		if id == "review" {
@@ -946,14 +984,15 @@ func (t *team) roster() string {
 		if m == nil {
 			continue
 		}
-		desc := memberState(m, t.busy[id])
+		state := t.memberStatusLocked(id)
+		desc := state
 		if m.prof != nil {
 			desc += ", specialist " + m.prof.def.ID
 		}
 		if m.kind != "" {
 			desc += ", " + m.kind + " review"
 		}
-		lines = append(lines, fmt.Sprintf("%s (reviewer, %s)", id, desc))
+		lines = append(lines, fmt.Sprintf("%s (reviewer, %s)%s", id, desc, liveActivitySuffix(m, state, now)))
 	}
 	lines = append(lines, t.recoveredRosterLocked(false)...)
 	t.mu.Unlock()

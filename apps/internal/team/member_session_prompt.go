@@ -108,7 +108,11 @@ func (t *team) memberSessionFacts(ctx context.Context, m *member, g *memberSessi
 		facts.targetChange = memberBaselineChange(ctx, t.repo, g.facts.target, facts.target)
 	}
 	facts.findings = t.workerFindings()
-	facts.integrated = t.workerEvidence(facts.base)
+	if m.role == "worker" {
+		facts.integrated = t.integratedRevisions(facts.base)
+	} else {
+		facts.integrated = t.workerEvidence(facts.base)
+	}
 	if isLead {
 		owned := toolNames(memberTools(t, m, false))
 		facts.resetStatus = t.resetStatus(facts.base, owned["cv_reset"])
