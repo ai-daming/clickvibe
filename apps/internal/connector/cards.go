@@ -1130,21 +1130,36 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 	}
 	if actErr != nil {
 		if b.Action == "reply" {
-			// Follow Engine.Act's sentinel mapping. An unknown outcome is
+			// Follow Engine.Act's sentinel mapping. A 503 unknown outcome is
 			// never a definite failure: tell the operator to verify on the
 			// Web ticket instead of resubmitting, and record it as
-			// Only an explicit refusal (409 reply conflict) may assert the
-			// reply was not written. A timeout, a network error or any other
-			// unknown outcome keeps the existing unconfirmed wording: the
-			// operator verifies on the Web ticket instead of resubmitting.
+			// unconfirmed. Only an explicit refusal (409 reply conflict) may
+			// assert the reply was not written. A free-input reply's other
+			// failures are plain write failures: the reply was not sent and
+			// the operator may retry. An option click (#1065) reports 未写入
+			// only on that explicit refusal; any other failure of a signed
+			// choice stays unconfirmed (待核实) — never a definite claim.
+			option := strings.TrimSpace(b.Option) != ""
 			var pe *phaseErr
-			if errors.As(actErr, &pe) && pe.Status == 409 {
-				reply := errMessage(actErr, h.secrets)
-				report(auditFailed, reply, "reply refused, not sent")
-				fail("#"+b.Issue+" 答复未发送", replyFailureText(reply, strings.TrimSpace(b.Option) != ""))
-				return
+			if errors.As(actErr, &pe) {
+				if pe.Status == 503 {
+					report(auditUnconfirmed, errMessage(actErr, h.secrets), "reply result unknown")
+					fail("#"+b.Issue+" 答复待核实", "答复写入结果未确认，请勿重复提交；请前往 Web Console 这张工单核对原问题。"+errMessage(actErr, h.secrets))
+					return
+				}
+				if pe.Status == 409 {
+					reply := errMessage(actErr, h.secrets)
+					report(auditFailed, reply, "reply refused, not sent")
+					fail("#"+b.Issue+" 答复未发送", replyFailureText(reply, option))
+					return
+				}
 			}
 			reply := errMessage(actErr, h.secrets)
+			if !option {
+				report(auditFailed, reply, "reply not sent")
+				fail("#"+b.Issue+" 答复未发送", replyFailureText(reply, false))
+				return
+			}
 			report(auditUnconfirmed, reply, "reply result unknown")
 			fail("#"+b.Issue+" 答复待核实", "答复写入结果未确认，请勿重复提交；请前往 Web Console 这张工单核对原问题。"+reply)
 			return

@@ -250,12 +250,19 @@ func TestRecommendedOptionClickBindsSignedChoice1065(t *testing.T) {
 	binds, _ := choiceCardBinds(t, waitChan(t, fake.cards).cardRaw)
 	rec := binds["reply\x00方案B"]
 
-	// A bystander may never answer through the choice buttons.
-	if resp := h.handleCardAction(cardEvent(t, "ev-x", "cli_card", "oc_g", "om_x", "ou_z",
-		bindMap(t, rec), map[string]any{"feedback": "方案B"})); !wantToast(resp, "error", "仅原提出人") {
-		t.Fatalf("bystander choice click: %s", toastDesc(resp))
+	// A bystander may never answer through the choice buttons: an authorized
+	// non-proposer is refused at the proposer gate, an unauthorized user at
+	// the allowlist gate — neither path reaches the desk.
+	for _, tt := range []struct{ evID, openID, want string }{
+		{"ev-x", "ou_b", "仅原提出人"},
+		{"ev-xu", "ou_z", "未授权用户，禁止操作"},
+	} {
+		if resp := h.handleCardAction(cardEvent(t, tt.evID, "cli_card", "oc_g", "om_"+tt.evID, tt.openID,
+			bindMap(t, rec), map[string]any{"feedback": "方案B"})); !wantToast(resp, "error", tt.want) {
+			t.Fatalf("bystander choice click (%s): %s", tt.openID, toastDesc(resp))
+		}
+		assertActCount(t, desk, 0)
 	}
-	assertActCount(t, desk, 0)
 	// A tampered choice never passes the signed credential check.
 	tampered := bindMap(t, rec)
 	tampered["option"] = "方案A"
