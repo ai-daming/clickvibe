@@ -121,14 +121,11 @@ func capabilityContextText(facts p.OnlineCapabilityFacts, currentID, currentPlat
 				readyLogins[m.ID] = true
 			}
 		}
-		for _, e := range r.Capabilities.Entries {
-			if e.State != p.CapabilityReady {
-				continue
-			}
+		for _, e := range entryCapabilities(r.Capabilities) {
 			if isCurrent {
-				currentEntries[e.ID] = true
+				currentEntries[e] = true
 			} else {
-				readyEntries[e.ID] = true
+				readyEntries[e] = true
 			}
 		}
 	}
@@ -169,4 +166,15 @@ func mapKeys(set map[string]bool) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// entryCapabilities returns the ids of the ready general entry
+// observations of one Runner's capability block. The final protocol
+// (#1064, Runner wave) will carry these as RunnerCapabilities.Entries
+// []EntryCapability with exact id matching ("platform-verify" today);
+// until that revision is integrated this stays empty — a missing report
+// is unknown and never ready, so the note can only understate, never
+// overstate, a capability.
+func entryCapabilities(cap *p.RunnerCapabilities) []string {
+	return nil
 }
