@@ -21,33 +21,39 @@ func serverOnlyContext(root string) *Context {
 	return NewContext(root, Choices{Mode: ModeNew, Services: ServiceSet{Server: true}, Hosting: HostingLocal})
 }
 
-func TestSpaceBudgetFollowsSelectedMode(t *testing.T) {
-	budget, reason := spaceBudget(Choices{Mode: ModeJoin})
-	if budget != JoinMinFreeSpaceBytes || budget >= MinFreeSpaceBytes {
-		t.Fatalf("join budget = %d (%q), want the smaller join budget %d", budget, reason, JoinMinFreeSpaceBytes)
+func TestSpaceEstimateFollowsSelectedMode(t *testing.T) {
+	estimate, scope := spaceEstimate(Choices{Mode: ModeJoin})
+	if estimate != JoinPlanSpaceEstimateBytes || estimate >= PlanSpaceEstimateBytes {
+		t.Fatalf("join estimate = %d (%q), want the smaller join estimate %d", estimate, scope, JoinPlanSpaceEstimateBytes)
 	}
-	if reason == "" {
-		t.Fatal("join budget must name what it covers")
+	if !strings.Contains(scope, "managed tooling") || strings.Contains(scope, "installs no managed tooling") {
+		t.Fatalf("join estimate must cover managed tooling fetched where absent, not deny it: %q", scope)
 	}
-	budget, reason = spaceBudget(Choices{Mode: ModeNew, Services: ServiceSet{Runner: true}})
-	if budget != MinFreeSpaceBytes || reason == "" {
-		t.Fatalf("new-install budget = %d (%q), want the full budget %d with its stated scope", budget, reason, MinFreeSpaceBytes)
+	if !strings.Contains(scope, "model CLI") || !strings.Contains(scope, "no local Server") {
+		t.Fatalf("join estimate must name the managed tools and the absence of a local Server: %q", scope)
 	}
-	if !strings.Contains(reason, "reused") {
-		t.Fatalf("new-install budget must state that PATH-reused tools are not counted: %q", reason)
+	estimate, scope = spaceEstimate(Choices{Mode: ModeNew, Services: ServiceSet{Runner: true}})
+	if estimate != PlanSpaceEstimateBytes || scope == "" {
+		t.Fatalf("new-install estimate = %d (%q), want the full estimate %d with its stated scope", estimate, scope, PlanSpaceEstimateBytes)
+	}
+	if !strings.Contains(scope, "reused") {
+		t.Fatalf("new-install estimate must state that PATH-reused tools are not counted: %q", scope)
 	}
 }
 
-func TestSpaceReadyDetailStatesBudgetScope(t *testing.T) {
+func TestSpaceReadyDetailStatesEstimateScope(t *testing.T) {
 	root := t.TempDir()
-	withOverride(t, &freeSpaceProbe, func(string) (int64, error) { return JoinMinFreeSpaceBytes + 1, nil })
+	withOverride(t, &freeSpaceProbe, func(string) (int64, error) { return JoinPlanSpaceEstimateBytes + 1, nil })
 	ctx := NewContext(root, Choices{Mode: ModeJoin})
 	res := checkSpace(context.Background(), Request{Component: CompSpace, Context: ctx})
 	if res.Status != StatusReady {
-		t.Fatalf("join mode with join-budget free space = %+v, want ready", res)
+		t.Fatalf("join mode with join-estimate free space = %+v, want ready", res)
 	}
-	if !strings.Contains(res.Detail, "Runner") {
-		t.Fatalf("join ready detail must state the join budget covers only the Runner programs: %q", res.Detail)
+	if !strings.Contains(res.Detail, "Runner") || !strings.Contains(res.Detail, "advisory") {
+		t.Fatalf("join ready detail must state the estimate scope and its advisory nature: %q", res.Detail)
+	}
+	if strings.Contains(res.Detail, "below this estimate") {
+		t.Fatalf("join ready detail at estimate space must not warn below-estimate: %q", res.Detail)
 	}
 }
 
@@ -207,37 +213,46 @@ func TestProbeWritePreservesExistingUserFile(t *testing.T) {
 	}
 }
 
-func TestSpaceSufficientReportsActualFree(t *testing.T) {
+func TestSpacePositiveFreeIsReadyWithAdvisoryEstimate(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "install-root")
 	const free = int64(5) << 30
 	withOverride(t, &freeSpaceProbe, func(string) (int64, error) { return free, nil })
 	res := checkSpace(context.Background(), Request{Component: CompSpace, Context: serverOnlyContext(root)})
 	if res.Status != StatusReady || res.RecoveryHint != "" {
-		t.Fatalf("sufficient space = %+v, want ready", res)
+		t.Fatalf("positive free space = %+v, want ready without hint", res)
 	}
-	for _, want := range []string{"5.0 GiB", root, "2.0 GiB"} {
+	for _, want := range []string{"5.0 GiB", root, "2.0 GiB", "advisory"} {
 		if !strings.Contains(res.Detail, want) {
 			t.Fatalf("space detail missing %q: %q", want, res.Detail)
 		}
 	}
 }
 
-func TestSpaceBelowRequirementNamesVolumeAndAction(t *testing.T) {
+func TestSpaceBelowEstimateIsAdvisoryNotGate(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "install-root")
-	const free = int64(1) << 29 // 0.5 GiB
+	const free = int64(1) << 29 // 0.5 GiB, positive but below the estimate
 	withOverride(t, &freeSpaceProbe, func(string) (int64, error) { return free, nil })
 	res := checkSpace(context.Background(), Request{Component: CompSpace, Context: serverOnlyContext(root)})
-	if res.Status != StatusFailed || res.RecoveryHint == "" {
-		t.Fatalf("low space = %+v, want failed with hint", res)
+	if res.Status != StatusReady || res.RecoveryHint != "" {
+		t.Fatalf("positive low space = %+v, want ready without hint", res)
 	}
-	for _, want := range []string{"0.5 GiB", "2.0 GiB", base, root} {
+	for _, want := range []string{"0.5 GiB", "2.0 GiB", base, root, "below this estimate"} {
 		if !strings.Contains(res.Detail, want) {
-			t.Fatalf("low-space detail missing %q: %q", want, res.Detail)
+			t.Fatalf("below-estimate detail missing %q: %q", want, res.Detail)
 		}
 	}
-	if !strings.Contains(res.RecoveryHint, base) || !strings.Contains(res.RecoveryHint, "free") || !strings.Contains(res.RecoveryHint, "another") {
-		t.Fatalf("low-space hint must name the volume and the two actions: %q", res.RecoveryHint)
+}
+
+func TestSpaceZeroFreeFailsWithRecovery(t *testing.T) {
+	root := t.TempDir()
+	withOverride(t, &freeSpaceProbe, func(string) (int64, error) { return 0, nil })
+	res := checkSpace(context.Background(), Request{Component: CompSpace, Context: serverOnlyContext(root)})
+	if res.Status != StatusFailed || res.RecoveryHint == "" {
+		t.Fatalf("zero free space = %+v, want failed with hint", res)
+	}
+	if !strings.Contains(res.Detail, root) || !strings.Contains(res.RecoveryHint, "free") {
+		t.Fatalf("zero-space result must name the volume and recovery: %+v", res)
 	}
 }
 
@@ -283,26 +298,23 @@ func TestSpaceRealVolumeMatchesDirectFreeSpace(t *testing.T) {
 	if !strings.Contains(res.Detail, "GiB free on the volume of") {
 		t.Fatalf("space check detail must report the concrete free space: %q", res.Detail)
 	}
-	if free >= MinFreeSpaceBytes {
-		if res.Status != StatusReady || res.RecoveryHint != "" {
-			t.Fatalf("free space %d >= %d but check = %+v, want ready", free, MinFreeSpaceBytes, res)
-		}
-		if !strings.Contains(res.Detail, "at least the required") {
-			t.Fatalf("ready space detail must name the requirement: %q", res.Detail)
+	if free <= 0 {
+		if res.Status != StatusFailed || res.RecoveryHint == "" {
+			t.Fatalf("free space %d but check = %+v, want failed with hint", free, res)
 		}
 		return
 	}
-	if res.Status != StatusFailed || res.RecoveryHint == "" {
-		t.Fatalf("free space %d < %d but check = %+v, want failed with hint", free, MinFreeSpaceBytes, res)
+	if res.Status != StatusReady || res.RecoveryHint != "" {
+		t.Fatalf("positive free space %d but check = %+v, want ready", free, res)
 	}
-	if !strings.Contains(res.Detail, "below the required") || !strings.Contains(res.RecoveryHint, "free") {
-		t.Fatalf("low-space result must name actual, required and recovery: %+v", res)
+	if !strings.Contains(res.Detail, "planning estimate") {
+		t.Fatalf("ready space detail must carry the advisory planning estimate: %q", res.Detail)
 	}
 }
 
 func TestPlatformHooksRunWithInjectedSpaceForServerOnly(t *testing.T) {
 	root := t.TempDir()
-	withOverride(t, &freeSpaceProbe, func(string) (int64, error) { return MinFreeSpaceBytes + 1, nil })
+	withOverride(t, &freeSpaceProbe, func(string) (int64, error) { return PlanSpaceEstimateBytes + 1, nil })
 	ctx := serverOnlyContext(root)
 	results := PlatformHooks().Run(context.Background(), RunRequest{Context: ctx, Stage: StageCheck})
 	byComp := map[Component]CheckResult{}

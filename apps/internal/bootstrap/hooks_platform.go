@@ -19,22 +19,23 @@ import (
 	"time"
 )
 
-// MinFreeSpaceBytes is the free writable space a new installation requires
-// at the working root: the prebuilt programs plus the managed tooling the
-// selected services download there (runtime, model CLI releases and caches)
-// fit within this budget. Tools the customer already has installed and that
-// the entry reuses from PATH are not counted against this budget, so a
-// machine reusing its existing tooling is not blocked by an unconfirmed
-// floor. Joining an existing Server installs only the local Runner's
-// prebuilt programs and needs the smaller JoinMinFreeSpaceBytes budget.
-// The check always reports the actual free space either way, so a customer
-// below the budget still sees the real number and decides.
-const MinFreeSpaceBytes = int64(2) << 30
+// PlanSpaceEstimateBytes is the advisory planning estimate of what a new
+// installation may download at the working root: the prebuilt programs plus
+// the managed tooling the selected services fetch there (runtime, model CLI
+// releases and caches). Tools the customer already has installed and that
+// the entry reuses from PATH are not counted. Joining an existing Server
+// installs no local Server or repository but still prepares managed Git,
+// the CLI runtime and the selected model CLI where absent, so it carries
+// the smaller JoinPlanSpaceEstimateBytes estimate. Estimates are advisory
+// only: the space check gates on positive actual free space, and each
+// verified download reports a real insufficient-space failure with recovery
+// when it actually writes.
+const PlanSpaceEstimateBytes = int64(2) << 30
 
-// JoinMinFreeSpaceBytes is the space budget of join mode: only the local
-// Runner's prebuilt programs, no managed tooling downloads and no local
-// Server.
-const JoinMinFreeSpaceBytes = int64(512) << 20
+// JoinPlanSpaceEstimateBytes is the advisory planning estimate of join mode:
+// the local Runner's prebuilt programs plus managed tooling fetched only
+// where absent, and no local Server.
+const JoinPlanSpaceEstimateBytes = int64(512) << 20
 
 // probeTimeout bounds one real probe run (isolation, and any later real
 // execution probe) so an interrupted or wedged run cannot hang the entry.
@@ -169,13 +170,17 @@ func prepareRoot(ctx context.Context, req Request) CheckResult {
 	return probeRoot(root)
 }
 
-// checkSpace reports the free writable space on the volume holding the
-// root. The root itself need not exist yet: the nearest existing directory
-// identifies the volume, and the detail names it so the customer knows
-// which volume to free.
+// checkSpace verifies that the volume holding the root has positive free
+// writable space and reports the actual number together with an advisory
+// planning estimate. The root itself need not exist yet: the nearest
+// existing directory identifies the volume, and the detail names it so the
+// customer knows which volume to free. No threshold gate is applied to the
+// estimate: selected verified downloads report real insufficient-space
+// failures with recovery as they write, and the check never speculatively
+// fetches anything.
 func checkSpace(ctx context.Context, req Request) CheckResult {
 	root := req.Context.Root
-	budget, reason := spaceBudget(req.Context.Choices)
+	estimate, scope := spaceEstimate(req.Context.Choices)
 	volumeDir := nearestExistingDir(root)
 	free, err := freeSpaceProbe(volumeDir)
 	if err != nil {
@@ -184,27 +189,31 @@ func checkSpace(ctx context.Context, req Request) CheckResult {
 			fmt.Sprintf("check that the current user can read the volume of %s, or re-run this entry and choose another install root, then re-check", volumeDir),
 		)
 	}
-	if free < budget {
+	if free <= 0 {
 		return failed(
-			fmt.Sprintf("%.1f GiB free on the volume of %s (root %s), below the required %.1f GiB for %s", gib(free), volumeDir, root, gib(budget), reason),
-			fmt.Sprintf("free at least %.1f GiB on the volume of %s (currently %.1f GiB free), or re-run this entry and choose a root on another volume, then re-check", gib(budget-free), volumeDir, gib(free)),
+			fmt.Sprintf("%.1f GiB free on the volume of %s (root %s): no free writable space for the installation", gib(free), volumeDir, root),
+			fmt.Sprintf("free space on the volume of %s, or re-run this entry and choose a root on another volume, then re-check", volumeDir),
 		)
 	}
-	return CheckResult{
-		Status: StatusReady,
-		Detail: fmt.Sprintf("%.1f GiB free on the volume of %s (root %s), at least the required %.1f GiB for %s", gib(free), volumeDir, root, gib(budget), reason),
+	detail := fmt.Sprintf("%.1f GiB free on the volume of %s (root %s); planning estimate about %.1f GiB for %s (advisory only; actual downloads verify space as they write and report a real failure with recovery if the volume fills)", gib(free), volumeDir, root, gib(estimate), scope)
+	if free < estimate {
+		detail += "; current free space is below this estimate, so managed downloads may need the volume freed first"
 	}
+	return CheckResult{Status: StatusReady, Detail: detail}
 }
 
-// spaceBudget names the required free space and what it is required for,
+// spaceEstimate names the advisory planning estimate and what it covers,
 // from the customer's selections. It is a named assumption, not a hidden
-// constant: the ready detail states what the budget covers so the customer
-// can judge a value near the floor against their actual plan.
-func spaceBudget(choices Choices) (int64, string) {
+// constant: the ready detail states what the estimate covers so the
+// customer can judge it against their actual plan. Join mode prepares the
+// same managed tools as a new installation (Git, the CLI runtime and the
+// selected model CLI) wherever absent; it only skips the local Server,
+// the primary repository and the irrelevant hosting client.
+func spaceEstimate(choices Choices) (int64, string) {
 	if choices.Mode == ModeJoin {
-		return JoinMinFreeSpaceBytes, "the local Runner's prebuilt programs (join mode installs no managed tooling and no local Server)"
+		return JoinPlanSpaceEstimateBytes, "the local Runner's prebuilt programs plus managed tooling fetched only where absent (Git, the CLI runtime, the selected model CLI); no local Server or repository is installed"
 	}
-	return MinFreeSpaceBytes, "the prebuilt programs and the managed tooling the selected services download at the root (tools reused from the customer's existing PATH installation are not counted)"
+	return PlanSpaceEstimateBytes, "the prebuilt programs and the managed tooling the selected services download at the root (tools reused from the customer's existing PATH installation are not counted)"
 }
 
 // nearestExistingDir walks up from root to the nearest directory that
