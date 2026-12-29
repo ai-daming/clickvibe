@@ -251,19 +251,27 @@ func TestArgvHideCoversLast(t *testing.T) {
 	if argv[secretIdx-1] != "--tmpfs" || secretIdx-2 <= findArgvIndex(argv, "--ro-bind") {
 		t.Fatalf("hide cover before bind: %v", argv)
 	}
-	finalIdx := -1
-	for i, a := range argv {
-		if a == "--remount-ro" {
-			finalIdx = i
-			break
-		}
-	}
-	if !(secretIdx < finalIdx) {
+	sepIdx := findArgvIndex(argv, "--")
+	if !(secretIdx < sepIdx) {
 		t.Fatalf("hide cover not before the finalization: %v", argv)
 	}
-	// The hide destination itself is remounted read-only with the mask.
-	if argv[finalIdx+1] != "/" || argv[finalIdx+3] != secret {
-		t.Fatalf("finalization does not cover root and hide mask: %v", argv)
+	// The finalization starts after the hide mask, sits entirely before the
+	// terminator, and remounts both the synthetic root and the hide
+	// destination (an empty mask, not a granted tmpfs) read-only. /tmp is
+	// not granted here, so the internal default tmpfs is remounted too.
+	targets := finalRemountTargets(t, argv)
+	joined := strings.Join(targets, "\n")
+	for _, want := range []string{"/", secret, "/tmp"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("finalization does not remount %q read-only: %v", want, argv)
+		}
+	}
+	for i, a := range argv {
+		if a == "--remount-ro" {
+			if i <= secretIdx || i+1 >= sepIdx {
+				t.Fatalf("finalization remount outside the post-mask pre-terminator window: %v", argv)
+			}
+		}
 	}
 }
 
