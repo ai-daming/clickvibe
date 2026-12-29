@@ -112,7 +112,11 @@ func applyCommitIdentity(ctx context.Context, req AuthRequest, projects []p.Proj
 				RecoveryHint: "check that " + roleSafe(pr.Path) + " is a repository the current account can read, then re-run this entry; repositories already updated keep their identity",
 			}
 		}
-		if root != filepath.Clean(pr.Path) {
+		// Git reports the physical root (symlinks resolved), so the
+		// comparison is directory-aware: a symlinked alias of the root
+		// itself is accepted; a descendant still resolves to a strict
+		// ancestor and stays refused.
+		if !sameDirPath(root, pr.Path) {
 			return &AuthResult{
 				Status:       AuthNeedsAction,
 				Detail:       roleBound("the selected path " + roleSafe(pr.Path) + " resolves inside the repository rooted at " + roleSafe(root) + "; the identity is written only to the repository root itself, and nothing was written"),

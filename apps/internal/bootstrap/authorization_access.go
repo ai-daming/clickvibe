@@ -375,10 +375,12 @@ var errNotRepositoryRoot = errors.New("the given path is not the repository root
 // root, not merely a descendant of one: a work-tree checkout must resolve
 // its own top level, a bare repository must say so. Without this check a
 // subdirectory would silently inherit the enclosing repository's origin
-// and the proof would verify the wrong repository.
+// and the proof would verify the wrong repository. Git reports the
+// physical root (symlinks resolved), so the comparison is directory-aware:
+// a symlinked alias of the root itself is accepted.
 func verifyRepoRoot(ctx context.Context, gitBinDir, dir string) error {
 	if top, e := accessCommand(ctx, gitBinDir, "git", "-C", dir, "rev-parse", "--show-toplevel"); e == nil {
-		if filepath.Clean(strings.TrimSpace(top)) != dir {
+		if !sameDirPath(strings.TrimSpace(top), dir) {
 			return errNotRepositoryRoot
 		}
 		return nil

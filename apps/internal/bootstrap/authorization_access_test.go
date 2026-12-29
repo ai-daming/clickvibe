@@ -326,7 +326,62 @@ func TestVerifyInitAccessNewGitHubWithoutCheckoutRefused(t *testing.T) {
 	}
 }
 
-// A first repository given as a descendant of a repository is refused: a
+// A first repository reached through a symlink alias — at the final or an
+// intermediate path component — is the repository root itself: git reports
+// the physical top level, and the check must compare directories, not path
+// strings (Darwin /var → /private/var makes this systematic).
+func TestVerifyInitAccessNewSymlinkedRepoRootAccepted(t *testing.T) {
+	if err := os.Symlink(".", filepath.Join(t.TempDir(), "unused")); err != nil {
+		t.Skipf("symlinks unavailable on this platform/account: %v", err)
+	}
+	gitBin := gitResults(t)
+	repo := localRepo(t)
+	root := filepath.Dir(repo)
+	final := filepath.Join(root, "alias")
+	if err := os.Symlink(repo, final); err != nil {
+		t.Fatal(err)
+	}
+	mid := filepath.Join(root, "via", "repo")
+	if err := os.MkdirAll(filepath.Dir(mid), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(repo, mid); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{final, mid} {
+		req := newRequest(t, HostingLocal, gitBin)
+		req.FirstRepoPath = path
+		res := verifyInitAccess(context.Background(), req)
+		if res.Status != AuthReady {
+			t.Fatalf("alias %s must verify as the repository root, got %+v", path, res)
+		}
+	}
+}
+
+// A descendant reached through a symlink alias stays refused: only an alias
+// of the root itself may stand in for it.
+func TestVerifyInitAccessNewSymlinkedDescendantRefused(t *testing.T) {
+	if err := os.Symlink(".", filepath.Join(t.TempDir(), "unused")); err != nil {
+		t.Skipf("symlinks unavailable on this platform/account: %v", err)
+	}
+	repo := localRepo(t)
+	sub := filepath.Join(repo, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(filepath.Dir(repo), "alias")
+	if err := os.Symlink(sub, alias); err != nil {
+		t.Fatal(err)
+	}
+	req := newRequest(t, HostingLocal, gitResults(t))
+	req.FirstRepoPath = alias
+	res := verifyInitAccess(context.Background(), req)
+	if res.Status != AuthNeedsAction || !strings.Contains(res.Detail, "not the repository root") {
+		t.Fatalf("want needs-action for a symlinked descendant, got %+v", res)
+	}
+}
+
+// A descendant of a repository is refused: a
 // subdirectory must never inherit the enclosing repository's origin.
 func TestVerifyInitAccessNewDescendantPathRefused(t *testing.T) {
 	repo := localRepo(t)

@@ -558,6 +558,48 @@ func TestPrepareConfigCommitIdentityRefusesDescendantPath(t *testing.T) {
 	}
 }
 
+// A repository root reached through a symlink alias — final or intermediate
+// component — receives the identity: git reports the physical root, and the
+// check must compare directories, not path strings (Darwin /var →
+// /private/var makes this systematic). A symlinked descendant stays refused.
+func TestPrepareConfigCommitIdentitySymlinkedRepoPathAccepted(t *testing.T) {
+	if err := os.Symlink(".", filepath.Join(t.TempDir(), "unused")); err != nil {
+		t.Skipf("symlinks unavailable on this platform/account: %v", err)
+	}
+	root := t.TempDir()
+	repo := initIdentityRepo(t, root)
+	final := filepath.Join(root, "alias")
+	if err := os.Symlink(repo, final); err != nil {
+		t.Fatal(err)
+	}
+	mid := filepath.Join(root, "via", "repo")
+	if err := os.MkdirAll(filepath.Dir(mid), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(repo, mid); err != nil {
+		t.Fatal(err)
+	}
+	subAlias := filepath.Join(root, "subalias")
+	if err := os.Symlink(filepath.Join(repo, "sub"), subAlias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{final, mid} {
+		res := prepareInitServiceConfigInputs(context.Background(), commitIdentityRequest(t, root, true), identityInputs(path))
+		mustReady(t, res)
+		name, err := exec.Command("git", "-C", repo, "config", "--local", "user.name").Output()
+		if err != nil || strings.TrimSpace(string(name)) != "ClickVibe Init" {
+			t.Fatalf("alias %s: repo-local user.name = %q err=%v", path, string(name), err)
+		}
+	}
+	res := mustNeedsAction(t, prepareInitServiceConfigInputs(context.Background(), commitIdentityRequest(t, root, true), identityInputs(subAlias)))
+	if !strings.Contains(res.Detail, "repository root") {
+		t.Fatalf("symlinked descendant must stay refused: %+v", res)
+	}
+}
+
 func TestPrepareConfigCommitIdentityIgnoresInjectedGitEnv(t *testing.T) {
 	root := t.TempDir()
 	repo := initIdentityRepo(t, root)

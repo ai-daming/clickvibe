@@ -167,6 +167,45 @@ func TestExitCodesForReadyNeedsActionAndInterrupt(t *testing.T) {
 	}
 }
 
+// The default CLI entry accepts the first repository through a symlinked
+// path alias (final or intermediate component): the ready proof and the
+// repo-local commit identity must recognize the physical repository root.
+func TestDefaultEntryAcceptsSymlinkedRepoAlias(t *testing.T) {
+	if err := os.Symlink(".", filepath.Join(t.TempDir(), "unused")); err != nil {
+		t.Skipf("symlinks unavailable on this platform/account: %v", err)
+	}
+	root := t.TempDir()
+	repo, gitDir := localGitRepo(t)
+	mid := filepath.Join(filepath.Dir(repo), "via", "repo")
+	if err := os.MkdirAll(filepath.Dir(mid), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(repo, mid); err != nil {
+		t.Fatal(err)
+	}
+	if err := bootstrap.SaveChoices(root, bootstrap.Choices{Mode: bootstrap.ModeNew, Services: bootstrap.ServiceSet{Server: true}, Hosting: bootstrap.HostingLocal}); err != nil {
+		t.Fatal(err)
+	}
+	hooks := bootstrap.Hooks{
+		bootstrap.CompPlatform: {Check: func(context.Context, bootstrap.Request) bootstrap.CheckResult {
+			return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: "test"}
+		}},
+		bootstrap.CompRoot: {Check: func(context.Context, bootstrap.Request) bootstrap.CheckResult {
+			return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: root}
+		}},
+		bootstrap.CompSpace: {Check: func(context.Context, bootstrap.Request) bootstrap.CheckResult {
+			return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: "ok"}
+		}},
+		bootstrap.CompGit: {Check: func(context.Context, bootstrap.Request) bootstrap.CheckResult {
+			return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: "git", Resolved: gitDir}
+		}},
+	}
+	code, out, _ := runIn(t, root, "\n\n"+mid+"\n\n", hooks)
+	if code != ExitReady {
+		t.Fatalf("ready code = %d for the symlinked alias\n%s", code, out)
+	}
+}
+
 func TestCoreBuildNeverReportsReadyWithoutHooks(t *testing.T) {
 	dir := t.TempDir()
 	input := "\n" + "2\n" + "1\n" + "\n"
