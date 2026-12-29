@@ -104,8 +104,9 @@ type RunFacts struct {
 	Start *FirstStart `json:"start,omitempty"`
 	// StartMissing is a StartMissing* reason when no start fact exists.
 	StartMissing string `json:"start_missing,omitempty"`
-	// Seconds is the round's settled actually-executing time in whole
-	// seconds. Nil means not provable; a non-nil zero is a measured zero.
+	// Seconds is the round's actually-executing time in whole seconds,
+	// measured at settlement or as of this response for an unsettled lease.
+	// Nil means not provable; a non-nil zero is a measured zero.
 	// The decision record and the live lease stay the only timing facts.
 	Seconds *int `json:"seconds,omitempty"`
 }
@@ -169,6 +170,9 @@ type RuntimeReport struct {
 	// Runs are the run rounds in recorded order. Empty means no run round
 	// is provable — absence, never a fabricated round.
 	Runs []RunFacts `json:"runs,omitempty"`
+	// RunHistoryIncomplete marks settled time whose session breakdown cannot
+	// be fully recovered, including legacy time without an archived session.
+	RunHistoryIncomplete bool `json:"run_history_incomplete,omitempty"`
 	// Members are the actual member instances' cumulative facts. Empty
 	// means none is provable.
 	Members []MemberFacts `json:"members,omitempty"`

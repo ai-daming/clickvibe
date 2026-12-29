@@ -102,9 +102,9 @@ type Server struct {
 	// never see each other's attempts.
 	deskFlightMu sync.Mutex
 	deskFlight   map[string]int
-	projects          map[string]p.Project // read-only after New
-	hosts             map[string]p.Host
-	board             bool
+	projects     map[string]p.Project // read-only after New
+	hosts        map[string]p.Host
+	board        bool
 	// consoleLogin is the Web Console's optional in-site login gate (#995).
 	// It defaults to false; cmd enables it only when the configuration
 	// explicitly opts in with both admin credentials present.
@@ -452,15 +452,28 @@ func (s *Server) ownership(name, id string) (string, bool, string) {
 }
 
 func (s *Server) ownedLease(name, id string) (string, lease) {
+	return s.issueLease(name, id, false)
+}
+
+// issueLease can retain an expired or released lease for its unsettled
+// timing. Its empty key still indicates that there is no live owner.
+func (s *Server) issueLease(name, id string, includeStopped bool) (string, lease) {
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	now := s.now()
+	var stopped lease
 	for k, l := range s.active {
-		if l.matchesIssue(name, id) && !l.Released && now.Before(l.Until) {
+		if !l.matchesIssue(name, id) {
+			continue
+		}
+		if !l.Released && now.Before(l.Until) {
 			return k, *l
 		}
+		if includeStopped && leaseHasTiming(l) && l.Until.After(stopped.Until) {
+			stopped = *l
+		}
 	}
-	return "", lease{}
+	return "", stopped
 }
 func (s *Server) current(key string, renew bool) (p.Job, error) {
 	l, err := s.currentLease(key, renew)
@@ -643,7 +656,7 @@ func (s *Server) item(n string, i p.Issue, d decision) p.Item {
 // the single lease snapshot it rendered, so a list's runtime projection agrees
 // with the run clock shown on the same item instead of reading the lease twice.
 func (s *Server) itemWithLease(n string, i p.Issue, d decision) (p.Item, decision, lease) {
-	_, l := s.ownedLease(n, i.ID)
+	_, l := s.issueLease(n, i.ID, true)
 	return s.displayItemFor(n, i, d, l), d, l
 }
 
@@ -657,6 +670,11 @@ func (s *Server) displayItemFor(n string, i p.Issue, d decision, l lease) p.Item
 		d.Hold = "paused"
 		d.clearResult()
 		d.Detail = "接入前已存在的工单，确认交办后可恢复执行。"
+	}
+	if l.Released || (l.Job.Claim != "" && !s.now().Before(l.Until)) {
+		it := s.displayItem(n, i, d, lease{})
+		projectItemRun(&it, d, &l, s.now(), false)
+		return it
 	}
 	return s.displayItem(n, i, d, l)
 }
@@ -676,7 +694,7 @@ func (s *Server) liveItemWithLease(ctx context.Context, n string, i p.Issue, d d
 		it.WaitKind, it.WaitNext, it.WaitText = "", nil, ""
 	} else if len(refs) != 0 {
 		i.OpenBlockers = refs
-		it = s.displayItem(n, i, d, l)
+		it = s.displayItemFor(n, i, d, l)
 	}
 	s.resolveItemQuestion(ctx, n, &it)
 	return it, d, l
@@ -849,30 +867,10 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 	view.Result = x.Result
 	summary := progress(view, l.snapshot, l.observed, d.Rounds)
 	x.Progress = &summary
-	// Run timing (issue #677): the settled total is authoritative even
-	// outside the running view (a closed or parked card keeps its total);
-	// the current round's closed segments ride on the live lease and the
-	// open segment's start only exists while execution is real — never in
-	// the starting phase, never while a Lead question holds the clock. A
-	// corrupt negative total clamps to 0 and a missing start leaves
-	// RunStartedAt unset — readers fall back to RunSeconds alone.
-	x.RunSeconds = d.RunSeconds
-	if x.RunSeconds < 0 {
-		x.RunSeconds = 0
-	}
-	if l.Job.Claim != "" && !l.Released && s.now().Before(l.Until) && d.RunSettled != l.runToken() {
-		if l.RunSeconds > 0 {
-			x.RunSeconds += l.RunSeconds
-		}
-		if (view.Status == "running" || view.Status == "queue") && leaseExecuting(&l) {
-			if start := runOpenStart(&l); !start.IsZero() {
-				start = start.UTC()
-				x.RunStartedAt = &start
-			}
-		}
-	}
+	projectItemRun(&x, d, &l, s.now(), view.Status == "running" || view.Status == "queue")
 	return x
 }
+
 // itemStatusRows is the shared status projection behind both Items and
 // ItemStatuses: host list, decision and lease facts per visible issue, plus
 // the already-read runtime inputs the statistics wiring consumes. It never

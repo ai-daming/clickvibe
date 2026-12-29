@@ -72,14 +72,7 @@ export function firstStartCellText(it: Item): string {
 /** 累计运行 cell: the live run clock while executing, otherwise the
  *  accumulated seconds; without any run facts it reads 未记录. */
 export function runCellText(it: Item, now: number): string {
-  if (it.status === 'running' && hasRunClock(it)) {
-    return formatRunSeconds(runSecondsAt(it, now))
-  }
-  const seconds = it.run_seconds
-  if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0) {
-    return formatRunSeconds(seconds)
-  }
-  return '未记录'
+  return hasRunClock(it) ? formatRunSeconds(runSecondsAt(it, now)) : '未记录'
 }
 
 /** 已报 Tokens cell: the item's usage summary; absent usage reads 未记录. */

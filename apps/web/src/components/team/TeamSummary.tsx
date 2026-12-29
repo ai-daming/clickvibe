@@ -1,3 +1,5 @@
+import { hasOpenRun, hasRunClock, runSecondsAt } from '../../lib/issueRunClock'
+import { useRunClock } from '../../lib/useRunClock'
 import type { TeamDetailData, TeamSurfaceScope } from './contracts'
 import {
   firstStartKindLabel,
@@ -28,8 +30,15 @@ export default function TeamIssueSummary({
   const runner = data ? runnerLabel(data.runner) : placeholder
   const firstStart = data ? firstStartLabel(data.firstStart, data.startMissing) : placeholder
   const firstStartKind = firstStartKindLabel(data?.firstStart)
-  let run = data ? runSecondsLabel(data.runSeconds) : placeholder
-  if (data?.snapshot?.paused === true && run !== '未记录') run = `${run} · 计时已暂停`
+  const clock = {
+    run_seconds: data?.runSeconds,
+    run_started_at: data?.runStartedAt,
+    run_until: data?.runUntil,
+  }
+  const open = hasOpenRun(clock)
+  const now = useRunClock(open)
+  let run = hasRunClock(clock) ? runSecondsLabel(runSecondsAt(clock, now)) : placeholder
+  if (!open && data?.snapshot?.paused === true && run !== '未记录') run = `${run} · 计时已暂停`
   const runTitle =
     data?.runStartedAt && formatInstant(data.runStartedAt) !== '时间未记录'
       ? `当前执行段自 ${formatInstant(data.runStartedAt)} 起`
@@ -52,6 +61,10 @@ export default function TeamIssueSummary({
           { label: '累计运行', value: run, title: runTitle },
           { label: '已报 Tokens', value: usage },
         ]
+
+  if (data && (data.runHistoryIncomplete || (!data.groups.length && (data.runSeconds ?? 0) > 0))) {
+    rows.push({ label: '旧轮次耗时', value: '未记录' })
+  }
 
   return (
     <dl

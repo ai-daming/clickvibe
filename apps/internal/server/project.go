@@ -166,6 +166,8 @@ type decision struct {
 	// the decision save and lease removal idempotent, so a round is counted
 	// at most once.
 	RunSettled string `json:"run_settled,omitempty"`
+	// RunRounds preserves each recorded session's contribution to RunSeconds.
+	RunRounds []settledRun `json:"run_rounds,omitempty"`
 	// LeaseSettled is the opaque digest of the ordinary task lease whose
 	// round an ended decision transition already committed (#1024 F2). It
 	// is set on the decision transition itself, not on a timing-only fold,

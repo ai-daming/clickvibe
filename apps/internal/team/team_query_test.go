@@ -10,6 +10,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 )
 
 func mustMkdir(t *testing.T, p string) string {
@@ -78,6 +81,77 @@ func TestTeamQueryMemberStatus(t *testing.T) {
 	if _, err := sess.invoke("cv_team", []byte(`{"member":"ghost"}`)); err == nil {
 		t.Fatal("unknown member accepted")
 	}
+}
+
+func TestTeamQueryLiveActivity(t *testing.T) {
+	tm, m, caller := newQuerySession(t)
+	tm.order = []string{m.id}
+	tm.busy = map[string]bool{m.id: true}
+	tm.sink = &memSink{}
+	m.running = true
+	m.sessStart = time.Now().Add(-62 * time.Second)
+	s := &toolSession{ctx: t.Context(), team: tm, me: m, prog: newProgressTracker()}
+	m.prog = s.prog
+	check := func(label string) {
+		t.Helper()
+		for _, args := range []string{`{}`, `{"member":"dev"}`} {
+			out, err := caller.invoke("cv_team", []byte(args))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if label == "" {
+				if strings.Contains(out, "elapsed") || strings.Contains(out, "activity:") {
+					t.Errorf("%s reported stale activity: %s", args, out)
+				}
+			} else if !strings.Contains(out, "activity: "+label) || !strings.Contains(out, "round elapsed: 1m") {
+				t.Errorf("%s missing live %s activity or elapsed time: %s", args, label, out)
+			}
+			if strings.Contains(out, "supersecret") || len(out) > textBound+len("…[truncated]") {
+				t.Errorf("%s leaked a credential or returned an oversized response", args)
+			}
+		}
+	}
+	check("")
+	cmd := "go test --token=ghp_supersecret " + strings.Repeat("flags ", textBound)
+	s.observeCommand(cmd, "started", "")
+	check("go test")
+	s.observeCommand(cmd, "completed", "ok")
+	check("")
+	s.prog.setActiveTool("team:call", "cv_exec")
+	check("cv_exec")
+	s.prog.setActiveTool("team:call", "cv_exec --token=ghp_supersecret "+strings.Repeat("flags ", textBound))
+	check("")
+	s.prog.setActiveTool("team:call", "cv_exec")
+	m.stopped = true
+	check("")
+	m.stopped, m.running, tm.busy[m.id] = false, false, false
+	m.sessStart = time.Time{}
+	check("")
+}
+
+func TestTeamQueryOverlappingNativeActivity(t *testing.T) {
+	tm, _, caller := newQuerySession(t)
+	tm.sink = &memSink{}
+	review := &member{id: "review", role: "reviewer", sessStart: time.Now(), prog: newProgressTracker()}
+	tm.members[review.id] = review
+	s := &toolSession{ctx: t.Context(), team: tm, me: review, prog: review.prog}
+	first := modeltools.ToolReport{Stage: "started", Tool: "bash", CallID: "1", Args: []byte(`{"command":"go test ./internal/team"}`)}
+	second := modeltools.ToolReport{Stage: "started", Tool: "bash", CallID: "2", Args: []byte(`{"command":"git diff"}`)}
+	check := func(want string) {
+		t.Helper()
+		for _, args := range []string{`{}`, `{"member":"review"}`} {
+			out, err := caller.invoke("cv_team", []byte(args))
+			if err != nil || !strings.Contains(out, "review (reviewer, working) — activity: "+want+", round elapsed: ") {
+				t.Errorf("%s missing %s: %s (%v)", args, want, out, err)
+			}
+		}
+	}
+	s.observeTool(first)
+	s.observeTool(second)
+	check("git diff")
+	second.Stage = "failed"
+	s.observeTool(second)
+	check("go test")
 }
 
 func TestTeamQueryArtifactPagination(t *testing.T) {

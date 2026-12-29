@@ -124,6 +124,7 @@ export interface RuntimeReport {
   first_start?: FirstStart
   start_missing?: StartMissingReason
   runs?: RunFacts[]
+  run_history_incomplete?: boolean
   members?: MemberFacts[]
   usage?: RuntimeUsageReport
   gaps?: LogGapView[]
@@ -195,6 +196,8 @@ export interface Item {
   // is no running clock — fall back to run_seconds alone, never extrapolate
   // without it.
   run_started_at?: string
+  // Optional lease expiry caps the open execution segment.
+  run_until?: string
   // Optional shared runtime facts (#832): the issue's first provable start
   // or why no start is shown (unstarted/unproven/archive-unreadable), and
   // the compact deduplicated issue usage summary. Absent on older servers.
