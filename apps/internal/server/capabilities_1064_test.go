@@ -910,3 +910,26 @@ func TestCapabilityFactsCarryEffectiveClaimPlatform1064(t *testing.T) {
 		t.Fatalf("facts platform fill mutated the stored snapshot: %+v", again.Runners[0].Capabilities)
 	}
 }
+
+// When no target-platform Runner is online but a platform-unknown Runner
+// is, the wait status names that Runner's concrete unknown reason (e.g.
+// probe-failed) — never the target-platform reason list, which is empty
+// here and would degrade the wording to a bare "能力状态未知".
+func TestCapabilityWaitStatusPlatformUnknownOnlyNamesConcreteReason1064(t *testing.T) {
+	t.Parallel()
+	req := p.CapabilityRequirement{Kind: p.CapabilityKindModelLogin, ID: "zhipu"}
+	entries := []onlineCapabilityEntry{
+		{ID: "unknown-plat", Platform: "", Capabilities: capModelCaps(t, "", p.ModelLoginCapability{
+			ID: "zhipu", State: p.CapabilityUnknown, Reason: p.CapabilityReasonProbeFailed,
+		})},
+	}
+	status := capabilityWaitStatus(entries, req, "linux/amd64")
+	if !strings.Contains(status, "存在平台未知的在线 Runner") ||
+		!strings.Contains(status, "平台未知且探测失败(probe-failed)") ||
+		!strings.Contains(status, "不判定为缺失") {
+		t.Fatalf("platform-unknown-only wording lost the concrete reason: %q", status)
+	}
+	if strings.Contains(status, "能力状态未知（") {
+		t.Fatalf("platform-unknown-only wording must not fall back to the bare unknown text: %q", status)
+	}
+}

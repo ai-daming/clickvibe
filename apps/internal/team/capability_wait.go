@@ -227,15 +227,21 @@ func (t *team) capabilityView(ctx context.Context, req *p.CapabilityRequirement,
 		elsewhere++
 	case p.CapabilityUnavailable:
 		// Its own unavailability counts toward the target only when the
-		// filter matches this Runner's platform (or there is no filter);
-		// otherwise it is about another platform and stays unknown there.
+		// filter matches this Runner's platform (or there is no filter).
+		// A known platform that differs from the filter is excluded under
+		// the same rule as any other Runner whose known platform is not
+		// the filtered one — it is never absence evidence, but it is also
+		// not a reason to keep the conclusion unknown.
 		if platform == "" || platform == currentPlatform {
 			unavailable++
-		} else {
-			unknown++
 		}
 	default:
-		unknown++
+		// Same rule: when the filter names another known platform, this
+		// Runner's state — even unknown — says nothing about the filtered
+		// platform and is excluded like any other known foreign Runner.
+		if platform == "" || platform == currentPlatform {
+			unknown++
+		}
 	}
 	switch {
 	case ready > 0:

@@ -303,7 +303,7 @@ func capabilityWaitStatus(entries []onlineCapabilityEntry, req p.CapabilityRequi
 		return "目标平台 " + platform + " 的在线 Runner 均明确不具备所需能力，当前限定平台内流转无法解决；等待目标平台在线 Runner 能力变化"
 	}
 	if unknownPlatform > 0 {
-		return "存在平台未知的在线 Runner（" + capabilityReasonsText(unknownReasons) + "），无法确认目标平台 " + platform + " 是否在线或具备所需能力；不判定为缺失，等待在线事实变化"
+		return "存在平台未知的在线 Runner（" + capabilityReasonsText(platformUnknownReasons) + "），无法确认目标平台 " + platform + " 是否在线或具备所需能力；不判定为缺失，等待在线事实变化"
 	}
 	return "目标平台 " + platform + " 当前没有在线 Runner；等待该平台具备所需能力的 Runner 上线"
 }

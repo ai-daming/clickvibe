@@ -578,6 +578,15 @@ func TestCapabilityWaitEndToEndNoMatchThroughRun(t *testing.T) {
 			wantOut:  []string{"cannot resolve", "no Runner for platform " + cur},
 		},
 		{
+			name: "fleet-wide-unavailable-no-match",
+			runners: []p.OnlineRunnerCapabilities{
+				loginRunnerOn("cur", "zhipu", p.CapabilityUnavailable, "", cur),
+				loginRunnerOn("alt", "zhipu", p.CapabilityUnavailable, "", cur),
+			},
+			wantIn:  []string{"all 2 online Runner(s) (including this one) report this capability unavailable", "reassignment cannot resolve this gap"},
+			wantOut: []string{"currently report this capability ready", "unknown"},
+		},
+		{
 			name: "unknown-field-boundary-stays-unknown",
 			runners: []p.OnlineRunnerCapabilities{
 				loginRunnerOn("cur", "zhipu", p.CapabilityUnavailable, "", cur),
