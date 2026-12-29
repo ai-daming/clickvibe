@@ -55,8 +55,13 @@ const (
 	ExitUnknown     = 5 // one or more checks are not implemented in this build (readiness unknown)
 )
 
-// run is the testable entry.
+// run is the testable entry with the default authorization composition.
 func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer, hooks bootstrap.Hooks) int {
+	return runWithAuth(ctx, args, in, out, errOut, hooks, bootstrap.EntryAuthorization())
+}
+
+// runWithAuth is the testable entry with explicit authorization hooks.
+func runWithAuth(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer, hooks bootstrap.Hooks, auth bootstrap.Authorization) int {
 	switch {
 	case len(args) == 0:
 	case len(args) == 1 && (args[0] == "-h" || args[0] == "-help" || args[0] == "--help"):
@@ -66,7 +71,7 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		fmt.Fprintf(errOut, "%s: unexpected arguments %q; run without arguments (or -version)\n", bootstrap.EntryName(), args)
 		return ExitUsage
 	}
-	flow := &bootstrap.Flow{Term: bootstrap.NewTerminal(in, out), Hooks: hooks}
+	flow := &bootstrap.Flow{Term: bootstrap.NewTerminal(in, out), Hooks: hooks, Auth: auth}
 	results, err := flow.Run(ctx)
 	if err != nil {
 		if errors.Is(err, bootstrap.ErrCancelled) || ctx.Err() != nil {
@@ -89,6 +94,12 @@ func run(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer
 		if rejected := bootstrap.StartupPathRejections(results); len(rejected) > 0 {
 			fmt.Fprintf(errOut, "%s: startup commands are withheld: %s's verified directory cannot be placed on the service PATH (see the note in the report); fix the named directory's location, then re-run this entry to re-check\n", bootstrap.EntryName(), rejected[0].Component)
 			return ExitNeedsAction
+		}
+		switch bootstrap.SummarizeAuth(flow.AuthResults) {
+		case bootstrap.RecoveryNeedsAction:
+			return ExitNeedsAction
+		case bootstrap.RecoveryIncomplete:
+			return ExitUnknown
 		}
 		return ExitReady
 	case bootstrap.RecoveryNeedsAction:

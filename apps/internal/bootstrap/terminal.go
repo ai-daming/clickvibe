@@ -111,8 +111,13 @@ func (t *Terminal) choose(ctx context.Context, title string, options []string, d
 type Flow struct {
 	Term      *Terminal
 	Hooks     Hooks
-	CWD       string // working directory the entry was started in (default root)
-	CheckOnly bool   // show live checks and options only, without saving or preparing
+	Auth      Authorization // optional post-readiness authorization phase; zero value keeps the current behavior
+	CWD       string        // working directory the entry was started in (default root)
+	CheckOnly bool          // show live checks and options only, without saving or preparing
+
+	// AuthResults is the last run's authorization results (nil when the
+	// phase did not run). It is run-scoped and never persisted.
+	AuthResults []AuthResult
 }
 
 // Run walks the entry: root -> choices -> live checks -> optional prepare.
@@ -120,6 +125,7 @@ type Flow struct {
 // customer exits early). ErrCancelled is returned as a value, not an error
 // message: the caller decides the exit code and prints the resume note.
 func (f *Flow) Run(ctx context.Context) ([]CheckResult, error) {
+	f.AuthResults = nil
 	t := f.Term
 	fmt.Fprintln(t.Out, "ClickVibe initialization (runs before any service starts)")
 	fmt.Fprintf(t.Out, "This machine: %s\n", HostOSArch())
@@ -148,7 +154,9 @@ func (f *Flow) Run(ctx context.Context) ([]CheckResult, error) {
 	fmt.Fprintln(t.Out, "\nChecks:")
 	state := WriteReport(t.Out, fctx.Root, results)
 	if state == RecoveryReady {
-		WriteStartupCommands(t.Out, fctx.Root, choices, results)
+		if err := f.componentsReady(ctx, fctx, results, false); err != nil {
+			return results, err
+		}
 	}
 	if f.CheckOnly || state != RecoveryNeedsAction || ctx.Err() != nil {
 		return results, nil
@@ -168,7 +176,9 @@ func (f *Flow) Run(ctx context.Context) ([]CheckResult, error) {
 	fmt.Fprintln(t.Out, "\nAfter prepare:")
 	state = WriteReport(t.Out, fctx.Root, prepared)
 	if state == RecoveryReady {
-		WriteStartupCommands(t.Out, fctx.Root, choices, prepared)
+		if err := f.componentsReady(ctx, fctx, prepared, true); err != nil {
+			return prepared, err
+		}
 	}
 	return prepared, nil
 }
