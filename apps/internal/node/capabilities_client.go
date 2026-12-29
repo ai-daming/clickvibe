@@ -3,24 +3,40 @@ package node
 // Issue #1064: the heartbeat's capability route and the Team's lightweight
 // online-capability query. The capability heartbeat posts the probed block
 // on its own route; an older Server's definitive "no such route" answer
-// (HTTP 404 — nothing was stored) switches this Runner to the legacy
-// heartbeat for its lifetime, stripped of the capabilities block, exactly
-// as before. A failure whose outcome is unknown — transport errors, 5xx,
-// timeouts — is never rewritten: the next beat simply tries again.
+// (HTTP 404 — nothing was stored) puts this Runner on the legacy heartbeat,
+// stripped of the capabilities block, until a short backoff elapses and the
+// new route is retried — a Server upgraded mid-lifecycle is picked up
+// without a restart. A failure whose outcome is unknown — transport errors,
+// 5xx, timeouts — is never rewritten: the next beat simply tries again.
 
 import (
 	"context"
 	"net/http"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
-// sendHeartbeat beats once: capabilities route first, legacy heartbeat only
-// after a definitive unsupported-route answer. The capabilities block is
-// never sent on the legacy route — an older Server's strict decode must see
-// the exact legacy shape, and a newer Server keeps the two routes' meanings
-// separate.
+// capsRouteRetryBackoff is how long a definitive old-Server 404 keeps the
+// capability heartbeat on the legacy route before the new route is tried
+// again. Short against a Runner's lifetime, long against upgrade churn.
+const capsRouteRetryBackoff = 2 * time.Minute
+
+// sendHeartbeat beats once: capabilities route first, legacy heartbeat
+// only while an older Server's definitive "no such route" answer (HTTP
+// 404 — nothing was stored) is fresh. The fallback is not permanent: after
+// capsRouteRetryBackoff the capabilities route is retried, so a Server
+// upgraded mid-lifecycle starts receiving the capabilities block again
+// without a Runner restart. A failure whose outcome is unknown — transport
+// errors, 5xx, timeouts — is never rewritten and never touches the route
+// state: the next beat simply tries again.
 func (c *Client) sendHeartbeat(ctx context.Context, snap p.RunnerSnapshot) error {
+	if c.capsRouteUnsupported.Load() && time.Now().UnixNano() >= c.capsRouteRetryAt.Load() {
+		// Backoff elapsed: optimistically return to the capabilities
+		// route. A still-old Server answers with the same definitive 404
+		// and the fallback re-arms below with a fresh backoff.
+		c.capsRouteUnsupported.Store(false)
+	}
 	if c.capsRouteUnsupported.Load() {
 		return c.send(ctx, "heartbeat", legacySnapshot(snap), nil, false)
 	}
@@ -28,8 +44,11 @@ func (c *Client) sendHeartbeat(ctx context.Context, snap p.RunnerSnapshot) error
 	if failure, ok := err.(*serverFailure); ok && failure.status == http.StatusNotFound {
 		// The Server answered and explicitly refused the route before
 		// storing anything, so repeating the beat on the legacy route is
-		// a bounded, definite rewrite — the only kind there is.
+		// a bounded, definite rewrite — the only kind there is. The
+		// refusal re-arms the short backoff instead of closing the new
+		// route for the Runner's lifetime.
 		c.capsRouteUnsupported.Store(true)
+		c.capsRouteRetryAt.Store(time.Now().Add(capsRouteRetryBackoff).UnixNano())
 		return c.send(ctx, "heartbeat", legacySnapshot(snap), nil, false)
 	}
 	return err

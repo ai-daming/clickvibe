@@ -202,7 +202,7 @@ func TestHeartbeatFollowsTheContractUnderVirtualTime(t *testing.T) {
 		go func() { defer close(done); reportLoop(ctx, c, base, &active) }()
 		synctest.Wait() // the immediate first beat is out
 		active.Store(3)
-		for i := 0; i < 2; i++ {
+		for i := 0; i < 13; i++ { // past the 404, its backoff and the retry
 			time.Sleep(11 * time.Second) // just past each 10s boundary
 			synctest.Wait()
 		}
@@ -222,7 +222,23 @@ func TestHeartbeatFollowsTheContractUnderVirtualTime(t *testing.T) {
 			{"/api/v1/exec/heartbeat-capabilities", true, 1},
 			{"/api/v1/exec/heartbeat-capabilities", true, 3}, // the 404 beat
 			{"/api/v1/exec/heartbeat", false, 3},             // its legacy fallback
-			{"/api/v1/exec/heartbeat", false, 3},             // sticky: next beat skips the caps route
+		}
+		for i := 0; i < 11; i++ { // the backoff window: every beat stays legacy
+			want = append(want, struct {
+				path   string
+				caps   bool
+				active int
+			}{"/api/v1/exec/heartbeat", false, 3})
+		}
+		// Backoff elapsed: the capabilities route is retried and, answered,
+		// carries the block again — the fallback is not for the Runner's
+		// whole lifetime.
+		for i := 0; i < 2; i++ { // the retried capabilities route, answered
+			want = append(want, struct {
+				path   string
+				caps   bool
+				active int
+			}{"/api/v1/exec/heartbeat-capabilities", true, 3})
 		}
 		if len(beats) != len(want) || held != heartbeatTimeout {
 			t.Fatalf("requests=%d held=%v, want %d and held %v", len(beats), held, len(want), heartbeatTimeout)
@@ -235,11 +251,17 @@ func TestHeartbeatFollowsTheContractUnderVirtualTime(t *testing.T) {
 			}
 		}
 		// Beat spacing: the two primary beats are 10s apart, the fallback
-		// lands immediately after its 404 beat, and the sticky legacy beat
-		// follows its interval exactly.
+		// lands immediately after its 404 beat, every backoff-window beat
+		// follows its interval exactly, and the retry lands one interval
+		// after the last legacy beat of the window.
 		if ats[1].Sub(ats[0]) != heartbeatInterval || ats[2].Sub(ats[1]) < 0 ||
 			ats[2].Sub(ats[1]) > time.Second || ats[3].Sub(ats[1]) != heartbeatInterval {
 			t.Fatalf("spacing broken: %v", ats)
+		}
+		for i := 4; i < len(ats); i++ {
+			if ats[i].Sub(ats[i-1]) != heartbeatInterval {
+				t.Fatalf("beat %d drifted: %v", i, ats)
+			}
 		}
 	})
 }

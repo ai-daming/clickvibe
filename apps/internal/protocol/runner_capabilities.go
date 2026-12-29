@@ -230,6 +230,42 @@ func (e capabilityError) Error() string { return "runner capabilities: " + strin
 
 func errCapability(msg string) error { return capabilityError(msg) }
 
+// CapabilityState is the one shared matcher over a Runner's reported
+// capability block: it answers one CapabilityRequirement with exactly one
+// wire state — CapabilityReady, CapabilityUnavailable or
+// CapabilityUnknown. Any gap is unknown: a nil block, an invalid or
+// unsatisfied requirement, a provider or entry absent from the report, and
+// an explicitly unknown observation all read as CapabilityUnknown and are
+// never conflated with ready or unavailable. Server dispatch/handoff and
+// Team-side explanations must match through this function, so every
+// consumer shares one fact source and one ID/state rule.
+func CapabilityState(cap *RunnerCapabilities, req *CapabilityRequirement) string {
+	if cap == nil || req == nil || !ValidRequirementID(req.Kind, req.ID) {
+		return CapabilityUnknown
+	}
+	switch req.Kind {
+	case CapabilityKindModelLogin:
+		for _, m := range cap.ModelLogins {
+			if m.ID == req.ID {
+				return m.State
+			}
+		}
+	case CapabilityKindEntry:
+		if req.ID == "intake" {
+			if cap.Intake != nil {
+				return cap.Intake.State
+			}
+			return CapabilityUnknown
+		}
+		for _, e := range cap.Entries {
+			if e.ID == req.ID {
+				return e.State
+			}
+		}
+	}
+	return CapabilityUnknown
+}
+
 // OnlineRunnerCapabilities is one online Runner's entry in the Server's
 // claim/dispatch capability facts. ID is the Runner's existing
 // RunnerSnapshot ID; Capabilities nil reads as unknown (the Runner has not

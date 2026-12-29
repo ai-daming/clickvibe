@@ -69,17 +69,27 @@ type Client struct {
 	envObsAt        time.Time
 	observeOverride func() p.EnvObservation // test hook; nil in production
 	storageAt       time.Time               // advanced only by the serial storage reporter
-	// capsRouteUnsupported is sticky once an older Server definitively
-	// refuses the capability heartbeat route (#1064); a transport-level
-	// unknown outcome never sets it.
+	// capsRouteUnsupported marks an older Server's definitive refusal of
+	// the capability heartbeat route (#1064); a transport-level unknown
+	// outcome never sets it. It is no longer sticky for the Runner's whole
+	// lifetime: after a short backoff the capabilities route is retried, so
+	// a Server upgraded mid-lifecycle is picked up without a restart.
 	capsRouteUnsupported atomic.Bool
+	// capsRouteRetryAt is the unix-nano instant when the capabilities
+	// route may be retried after a definitive 404; zero while the route is
+	// trusted. Written only next to capsRouteUnsupported.
+	capsRouteRetryAt atomic.Int64
 	// capProbe memoizes the platform-verify entry observation (#1064),
 	// re-probed at most once per TTL so the heartbeat loop never launches
 	// a probe process every beat.
-	capProbeMu              sync.Mutex
-	capProbeState           string
-	capProbeReason          string
-	capProbeAt              time.Time
+	capProbeMu     sync.Mutex
+	capProbeState  string
+	capProbeReason string
+	capProbeAt     time.Time
+	// models is this Runner's configured model command selection, the
+	// exact argv source the Team launch uses; the capability probe reads
+	// it to find the real native CLI it may observe (#1064).
+	models                  p.Models
 	server, token, key, dir string
 	http                    *http.Client
 	git                     *claimGit
@@ -227,6 +237,7 @@ func (c *Client) setRunner(cfg Config) {
 	c.runnerID = RunnerID(cfg.Runtime)
 	c.runnerName = p.RunnerName(cfg.Name, c.token, c.key)
 	c.goBuildCache = cfg.GoBuildCache
+	c.models = cfg.Models
 }
 
 func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any, supportsParallelProgress bool) error {

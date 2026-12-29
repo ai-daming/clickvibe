@@ -247,3 +247,44 @@ func TestEntryCapabilityValidate(t *testing.T) {
 		}
 	}
 }
+
+func TestCapabilityStateSharedMatcher(t *testing.T) {
+	req := func(kind, id string) *CapabilityRequirement { return &CapabilityRequirement{Kind: kind, ID: id} }
+	entry := &RunnerCapabilities{
+		ModelLogins: []ModelLoginCapability{
+			{ID: "openai", State: CapabilityReady},
+			{ID: "anthropic", State: CapabilityUnavailable},
+			{ID: "zhipu", State: CapabilityUnknown, Reason: CapabilityReasonProbeFailed},
+		},
+		Intake:  &IntakeCapability{State: CapabilityUnknown, Reason: CapabilityReasonProbeUnsupported},
+		Entries: []EntryCapability{{ID: "platform-verify", State: CapabilityReady}},
+	}
+	cases := []struct {
+		cap  *RunnerCapabilities
+		req  *CapabilityRequirement
+		want string
+	}{
+		{entry, req(CapabilityKindModelLogin, "openai"), CapabilityReady},
+		{entry, req(CapabilityKindModelLogin, "anthropic"), CapabilityUnavailable},
+		{entry, req(CapabilityKindModelLogin, "zhipu"), CapabilityUnknown},
+		{entry, req(CapabilityKindModelLogin, "openai"), CapabilityReady}, // exact id match only
+		{entry, req(CapabilityKindEntry, "intake"), CapabilityUnknown},
+		{entry, req(CapabilityKindEntry, "platform-verify"), CapabilityReady},
+		{entry, req(CapabilityKindEntry, "nonexistent"), CapabilityUnknown},
+		{nil, req(CapabilityKindModelLogin, "openai"), CapabilityUnknown}, // old Runner
+		{entry, nil, CapabilityUnknown},                                   // no requirement
+		{entry, req(CapabilityKindModelLogin, "nope"), CapabilityUnknown}, // untrusted id
+		{entry, req("other", "openai"), CapabilityUnknown},                // invalid kind
+		{&RunnerCapabilities{}, req(CapabilityKindModelLogin, "openai"), CapabilityUnknown},
+		{&RunnerCapabilities{}, req(CapabilityKindEntry, "intake"), CapabilityUnknown},
+	}
+	for i, tc := range cases {
+		if got := CapabilityState(tc.cap, tc.req); got != tc.want {
+			t.Fatalf("case %d: got %q, want %q", i, got, tc.want)
+		}
+	}
+	// A nil Intake on an otherwise present block stays unknown.
+	if got := CapabilityState(&RunnerCapabilities{}, req(CapabilityKindEntry, "intake")); got != CapabilityUnknown {
+		t.Fatalf("nil intake: %q", got)
+	}
+}
