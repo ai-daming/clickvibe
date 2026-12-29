@@ -300,6 +300,103 @@ describe('EnvBlockCard (#1027)', () => {
     expect(actionsCalls(post)[1].body.expected_wait_id).toBe('wait-2')
   })
 
+  it('a settled or rejected old request never writes onto a replaced offer', async () => {
+    const user = userEvent.setup()
+    const onRecheck = vi.fn()
+    // The first POST stays unresolved while the offer is replaced; only
+    // then does it settle (success for the first, timeout for the second).
+    const gates: ((r: Response) => void)[] = []
+    const rejects: (() => void)[] = []
+    let n = 0
+    const post = vi.fn((_path: string, _init?: RequestInit) => {
+      const i = n++
+      return new Promise<Response>((resolve, reject) => {
+        gates[i] = resolve
+        rejects[i] = () => reject(new ApiError(0, '请求超时，请检查网络后重试'))
+      })
+    })
+    vi.stubGlobal('fetch', post)
+    const view = render(<EnvBlockCard project="demo" issue="42" block={block()} onRecheck={onRecheck} />)
+    await user.click(screen.getByTestId('env-block-reverify'))
+    expect(actionsCalls(post)).toHaveLength(1)
+    // The offer is replaced while the first request is still in flight.
+    view.rerender(<EnvBlockCard
+      project="demo"
+      issue="42"
+      block={block({ reverify: { action: 'env_reverify', expected_status: 'dev', expected_wait_id: 'wait-2' } })}
+      onRecheck={onRecheck}
+    />)
+    // Still busy: the old request is in flight, so the button stays disabled
+    // until it settles — but the old scope's receipt must not land here.
+    gates[0]?.(new Response(JSON.stringify({ accepted: true, state: 'dispatched' }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    await waitFor(() => expect(screen.getByTestId('env-block-reverify')).not.toHaveAttribute('disabled'), { timeout: 5000 })
+    expect(screen.queryByTestId('env-block-notice')).toBeNull()
+    expect(screen.queryByTestId('env-block-error')).toBeNull()
+    expect(onRecheck).not.toHaveBeenCalled()
+    // And the old request rejects with an unknown outcome: likewise nothing.
+    view.rerender(<EnvBlockCard
+      project="demo"
+      issue="42"
+      block={block({ reverify: { action: 'env_reverify', expected_status: 'dev', expected_wait_id: 'wait-3' } })}
+      onRecheck={onRecheck}
+    />)
+    await user.click(screen.getByTestId('env-block-reverify'))
+    await waitFor(() => expect(actionsCalls(post)).toHaveLength(2), { timeout: 5000 })
+    // Replace the scope while the second request is in flight, then let it
+    // reject with an unknown outcome: likewise nothing may be written.
+    view.rerender(<EnvBlockCard
+      project="demo"
+      issue="42"
+      block={block({ reverify: { action: 'env_reverify', expected_status: 'dev', expected_wait_id: 'wait-4' } })}
+      onRecheck={onRecheck}
+    />)
+    rejects[1]?.()
+    await waitFor(() => expect(screen.getByTestId('env-block-reverify')).not.toHaveAttribute('disabled'), { timeout: 5000 })
+    expect(screen.queryByTestId('env-block-error')).toBeNull()
+    expect(screen.queryByTestId('env-block-recheck')).toBeNull()
+    expect(onRecheck).not.toHaveBeenCalled()
+    // The second click pinned the new offer, not the old request's binding.
+    expect(actionsCalls(post)[1].body.expected_wait_id).toBe('wait-3')
+  })
+
+  it('a refresh reading the same scope keeps the timeout request id and reuses it on resubmit', async () => {
+    const user = userEvent.setup()
+    const onRecheck = vi.fn()
+    const post = vi.fn(() => Promise.reject(new ApiError(0, '请求超时，请检查网络后重试')))
+    vi.stubGlobal('fetch', post)
+    const view = render(<EnvBlockCard project="demo" issue="42" block={block()} onRecheck={onRecheck} />)
+    await user.click(screen.getByTestId('env-block-reverify'))
+    await waitFor(() => expect(screen.getByTestId('env-block-error')).toHaveTextContent('复查结果未知'), { timeout: 5000 })
+    // A confirmed re-read delivers a fresh block of the SAME backend scope
+    // (same status/wait bindings): the pin releases, the receipt clears,
+    // and the request identity is kept for the resubmit.
+    view.rerender(<EnvBlockCard project="demo" issue="42" block={block({ updated_at: '2026-02-11T09:00:00Z' })} onRecheck={onRecheck} />)
+    expect(screen.getByTestId('env-block-reverify')).not.toHaveAttribute('disabled')
+    expect(screen.queryByTestId('env-block-error')).toBeNull()
+    await user.click(screen.getByTestId('env-block-reverify'))
+    await waitFor(() => expect(actionsCalls(post)).toHaveLength(2), { timeout: 5000 })
+    const first = actionsCalls(post)[0].body
+    const second = actionsCalls(post)[1].body
+    // Same idempotency key and the same binding: a re-use, not a new write.
+    expect(second.request_id).toBe(first.request_id)
+    expect(second).toMatchObject({ expected_status: 'dev', expected_wait_id: 'wait-1' })
+  })
+
+  it('a refresh reading the same scope keeps the settled receipt', async () => {
+    const user = userEvent.setup()
+    const onRecheck = vi.fn()
+    const post = vi.fn(() =>
+      Promise.resolve(new Response(JSON.stringify({ accepted: true, state: 'unchanged' }), { status: 200, headers: { 'Content-Type': 'application/json' } })),
+    )
+    vi.stubGlobal('fetch', post)
+    const view = render(<EnvBlockCard project="demo" issue="42" block={block()} onRecheck={onRecheck} />)
+    await user.click(screen.getByTestId('env-block-reverify'))
+    await waitFor(() => expect(screen.getByTestId('env-block-notice')).toHaveTextContent('条件未变化'), { timeout: 5000 })
+    // A same-scope refresh must not wipe the just-confirmed feedback.
+    view.rerender(<EnvBlockCard project="demo" issue="42" block={block({ updated_at: '2026-02-11T09:00:00Z' })} onRecheck={onRecheck} />)
+    expect(screen.getByTestId('env-block-notice')).toHaveTextContent('条件未变化')
+  })
+
   it('ignores a reverify offer with a foreign action name', () => {
     renderCard({ block: block({ reverify: { action: 'mystery' } }) })
     expect(screen.queryByTestId('env-block-reverify')).toBeNull()

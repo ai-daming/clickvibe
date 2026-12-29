@@ -90,6 +90,19 @@ export function guidanceText(block: EnvBlock): string {
   return `${who} ${cont} 等待期间可继续在本工单留言或提问；${scope}，不依赖该环境的其他工作不受影响。`
 }
 
+// The logical identity of the re-verify scope, taken from the backend-bound
+// bindings (not from object references): the same expected status/wait id and
+// verify record on the same ticket is the same scope across refreshes; a
+// replaced offer is a different scope. An absent offer is its own scope.
+function offerScopeKey(
+  project: string,
+  issue: string,
+  offer?: { action: string; expected_status?: string; expected_wait_id?: string; verify_request_id?: string },
+): string {
+  if (!offer || offer.action !== 'env_reverify') return `${project}/${issue}/none`
+  return [project, issue, offer.expected_status ?? '', offer.expected_wait_id ?? '', offer.verify_request_id ?? ''].join('/')
+}
+
 interface Props {
   project: string
   issue: string
@@ -115,22 +128,42 @@ export default function EnvBlockCard({ project, issue, block, onRecheck }: Props
     verifyRequestID: string
   } | null>(null)
 
+  const offer = block.reverify && block.reverify.action === 'env_reverify' ? block.reverify : undefined
+  const scope = offerScopeKey(project, issue, offer)
+  // The scope this mounted card currently renders, and the scope the last
+  // commit rendered. Both are backend-derived identities, so a refresh that
+  // re-reads the same offer never counts as a scope change.
+  const scopeRef = useRef(scope)
+  const lastScopeRef = useRef(scope)
+  scopeRef.current = scope
+
   useEffect(() => {
-    // A fresh authoritative block is the only release for every kept
-    // receipt and guard: a confirmed re-read (unknown outcome released so
-    // the next click is informed, never blind), or a replaced offer /
-    // candidate on the same ticket (the old async receipt can never surface
-    // as the new state's result). Ticket switches deliver a new block too,
-    // so the kept identity of the previous ticket is re-issued here as well.
-    // If the re-read fails, the same block object stays mounted and the
-    // guard holds — release happens only after a real read confirmed.
+    const prev = lastScopeRef.current
+    lastScopeRef.current = scope
+    if (prev === scope) {
+      // Same backend scope: a fresh authoritative read of the very offer
+      // the user acted on. It releases the unknown-outcome pin (the next
+      // click is informed, never blind) and clears the unknown error, but
+      // keeps the settled receipt and the pinned request identity — a
+      // re-submit reuses the old idempotency key and binding instead of
+      // issuing a new write. If the re-read fails, the same block stays
+      // mounted and the pin holds — release happens only after a real read
+      // confirmed.
+      setUnknown(false)
+      setError('')
+      return
+    }
+    // A different scope (replaced offer / candidate, or another ticket):
+    // every kept receipt and guard of the old scope is dropped, so no old
+    // async receipt can surface as the new state's result.
     pinned.current = null
     setError('')
     setNotice('')
     setUnknown(false)
+    // A fresh authoritative block (any confirmed parent read) triggers this
+    // release; the scope refs decide whether it is the same offer or a
+    // replaced one.
   }, [project, issue, block])
-
-  const offer = block.reverify && block.reverify.action === 'env_reverify' ? block.reverify : undefined
 
   async function reverify() {
     if (!offer || busy) return
@@ -145,6 +178,11 @@ export default function EnvBlockCard({ project, issue, block, onRecheck }: Props
     const expectedWaitID = keep?.expectedWaitID ?? offer.expected_wait_id ?? ''
     const verifyRequestID = keep?.verifyRequestID ?? offer.verify_request_id ?? ''
     pinned.current = { requestId, expectedStatus, expectedWaitID, verifyRequestID }
+    // Identity of the scope this request was bound to. If the card moved to
+    // another scope while the request was in flight, the settled result
+    // belongs to the old scope and must never be written onto the new one.
+    const sentScope = scope
+    const stale = () => scopeRef.current !== sentScope
     try {
       // Bindings travel only when present: an absent expected_status/wait_id
       // is omitted instead of degrading into an empty expectation, and the
@@ -160,6 +198,7 @@ export default function EnvBlockCard({ project, issue, block, onRecheck }: Props
       if (expectedWaitID !== '') body.expected_wait_id = expectedWaitID
       if (verifyRequestID !== '') body.verify_request_id = verifyRequestID
       const result = await apiPost<EnvReverifyResult>(POST_PATH, body)
+      if (stale()) return
       pinned.current = null
       if (result.accepted) {
         // Settled: name the outcome and re-read the real status so a
@@ -174,6 +213,7 @@ export default function EnvBlockCard({ project, issue, block, onRecheck }: Props
         onRecheck?.()
       }
     } catch (err) {
+      if (stale()) return
       const conflict = conflictMessage(err)
       if (conflict) {
         // A definite refusal: the pinned binding is dead (page expired or a
