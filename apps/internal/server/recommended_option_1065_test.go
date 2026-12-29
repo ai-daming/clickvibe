@@ -2,11 +2,21 @@ package server
 
 import (
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
+
+// teamExited models the Team that asked and then exited: the claim's lease
+// has expired, so only the persisted hold and its verified wait identity
+// remain. A live (unexpired) claim would route option replies through the
+// running-Team branch instead of the persisted fact branch (#1065).
+func teamExited(s *Server) {
+	s.now = func() time.Time { return time.Now().Add(ttl + time.Minute) }
+}
 
 // Issue #1065: the Lead's recommendation travels with the question only
 // when it names a real choice, and a user reply never carries ask metadata.
@@ -79,6 +89,7 @@ func TestPersistedHoldOptionReply(t *testing.T) {
 	ctx := t.Context()
 	j, _ := ready(t, s)
 	id := j.Issue.ID
+	teamExited(s)
 	if f.comments == nil {
 		f.comments = map[string][]p.Comment{}
 	}
@@ -124,8 +135,8 @@ func TestPersistedHoldOptionReply(t *testing.T) {
 	for _, c := range f.comments[id] {
 		if c.Role == "user" && c.RequestID == "click-3" {
 			answers++
-			if c.QuestionID != "ask-p" {
-				t.Fatalf("answer must bind its question: %+v", c)
+			if c.QuestionID != "ask-p" || c.Text != "方案 B" {
+				t.Fatalf("answer must bind its question and choice: %+v", c)
 			}
 		}
 	}
@@ -147,12 +158,16 @@ func TestPersistedHoldOptionReply(t *testing.T) {
 	if err := d.save(ctx, pr, id); err != nil {
 		t.Fatal(err)
 	}
+	before := append([]p.Comment(nil), f.comments[id]...)
 	err = reply("方案 A", "click-4", "ask-p")
 	if !errors.Is(err, p.ErrReplyConflict) {
 		t.Fatalf("answered question must conflict, got %v", err)
 	}
-	if len(f.comments[id]) != 1 {
-		t.Fatalf("conflict must not write: %+v", f.comments[id])
+	// The thread the conflict leaves behind is exactly the delivered one:
+	// the ask and the one bound answer from the successful click. The
+	// conflicting second choice must not write, dedupe or alter anything.
+	if !reflect.DeepEqual(before, f.comments[id]) {
+		t.Fatalf("conflict must not write: before %+v after %+v", before, f.comments[id])
 	}
 }
 
@@ -165,6 +180,7 @@ func TestPersistedHoldOptionReplyRequiresExpectedWaitID(t *testing.T) {
 	ctx := t.Context()
 	j, _ := ready(t, s)
 	id := j.Issue.ID
+	teamExited(s)
 	if f.comments == nil {
 		f.comments = map[string][]p.Comment{}
 	}
@@ -198,6 +214,11 @@ func TestProposalAskForgedOptionReplyZeroWrite(t *testing.T) {
 	ctx := t.Context()
 	j, _ := ready(t, s)
 	id := j.Issue.ID
+	// The proposal's Team is running: the claim is started, and the
+	// proposal's auto-wait ask never becomes the lease's live question.
+	if err := s.started(j.Claim); err != nil {
+		t.Fatal(err)
+	}
 	if f.comments == nil {
 		f.comments = map[string][]p.Comment{}
 	}
