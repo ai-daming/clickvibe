@@ -334,3 +334,114 @@ func TestRunTaskEnvMissingWaitsAtReviewCheck(t *testing.T) {
 		t.Fatalf("a missing-tool wait must not run a review round: %v", sink.reviewRounds)
 	}
 }
+
+// A read-back that fails (timeout, transport) proves nothing about the
+// ref: the reconciler must never treat "unknown" as "different" and
+// never re-send the snapshot on it. The head stays empty and the scene
+// is preserved.
+func TestTaskEnvMissingUnknownReadNeverRewrites(t *testing.T) {
+	repo := initRepo(t)
+	base := gitOut2(t, repo, "rev-parse", "main")
+	newCandidateBranch(t, repo, "clickvibe/tk")
+	head := commitFile(t, repo, "clickvibe/tk", "w.txt", "work\n", "work")
+	j := taskGapJob(t, repo, base)
+	tw := &team{job: j, repo: repo, branch: "clickvibe/tk", base: head, session: "s",
+		dir: t.TempDir(), progressParent: context.Background()}
+	sink := &progressSink{memSink: &memSink{}}
+	calls := 0
+	sink.onSave = func(context.Context, string, protocol.ProgressCommitMeta, string) error {
+		calls++
+		return errors.New("receipt lost in transit")
+	}
+	sink.onLoad = func(context.Context, string) (protocol.ProgressCommitMeta, string, error) {
+		return protocol.ProgressCommitMeta{}, "", errors.New("git channel timed out")
+	}
+	tw.sink, tw.progressSaver = sink, sink
+	tw.progressMu.Lock()
+	p := tw.ensureProgressLocked()
+	tw.progressMu.Unlock()
+	meta := protocol.ProgressCommitMeta{Candidate: head, Base: base, Digest: "d1", Sources: []string{base}}
+	p.request(meta)
+	tw.finishProgress(true)
+	res, ok := tw.taskEnvMissingResult(context.Background(), provedNodeGap(0, []string{"node", "--version"}))
+	if !ok || res.EnvMissing.Head != "" {
+		t.Fatalf("an unknown read-back must keep the head empty: ok=%v head=%q", ok, res.EnvMissing.Head)
+	}
+	if calls != 1 {
+		t.Fatalf("an unknown read-back must never re-send the snapshot: saves=%d", calls)
+	}
+	if !strings.Contains(res.Evidence, "progress not confirmed") {
+		t.Fatalf("the report must keep the unconfirmed wording: %q", res.Evidence)
+	}
+}
+
+// A ref snapshot that shares candidate, digest and resume head but
+// differs in sources (or workers) is a different snapshot: a partial
+// match can never confirm the attempted one, and a re-send that still
+// reads back different keeps the head empty.
+func TestTaskEnvMissingPartialMatchRefNeverConfirms(t *testing.T) {
+	repo := initRepo(t)
+	base := gitOut2(t, repo, "rev-parse", "main")
+	newCandidateBranch(t, repo, "clickvibe/tk")
+	head := commitFile(t, repo, "clickvibe/tk", "w.txt", "work\n", "work")
+	j := taskGapJob(t, repo, base)
+	tw := &team{job: j, repo: repo, branch: "clickvibe/tk", base: head, session: "s",
+		dir: t.TempDir(), progressParent: context.Background()}
+	sink := &progressSink{memSink: &memSink{}}
+	divergent := protocol.ProgressCommitMeta{Candidate: head, Base: base, Digest: "d1",
+		Sources: []string{base, head}} // same candidate/digest, wider sources
+	sink.onLoad = func(context.Context, string) (protocol.ProgressCommitMeta, string, error) {
+		return divergent, "v-other", nil
+	}
+	sink.onSave = func(context.Context, string, protocol.ProgressCommitMeta, string) error {
+		return errors.New("receipt lost in transit")
+	}
+	tw.sink, tw.progressSaver = sink, sink
+	tw.progressMu.Lock()
+	p := tw.ensureProgressLocked()
+	tw.progressMu.Unlock()
+	meta := protocol.ProgressCommitMeta{Candidate: head, Base: base, Digest: "d1", Sources: []string{base}}
+	p.request(meta)
+	tw.finishProgress(true)
+	res, ok := tw.taskEnvMissingResult(context.Background(), provedNodeGap(0, []string{"node", "--version"}))
+	if !ok || res.EnvMissing.Head != "" {
+		t.Fatalf("a partial-match ref must never confirm the head: ok=%v head=%q", ok, res.EnvMissing.Head)
+	}
+}
+
+// A newer snapshot still pending or a timed-out finalization keeps the
+// older attempted snapshot from speaking for the ref: the conservative
+// path keeps the scene and the head stays empty.
+func TestTaskEnvMissingNewerPendingKeepsScene(t *testing.T) {
+	repo := initRepo(t)
+	base := gitOut2(t, repo, "rev-parse", "main")
+	newCandidateBranch(t, repo, "clickvibe/tk")
+	head := commitFile(t, repo, "clickvibe/tk", "w.txt", "work\n", "work")
+	j := taskGapJob(t, repo, base)
+	tw := &team{job: j, repo: repo, branch: "clickvibe/tk", base: head, session: "s",
+		dir: t.TempDir(), progressParent: context.Background()}
+	sink := &progressSink{memSink: &memSink{}}
+	confirmed := protocol.ProgressCommitMeta{Candidate: head, Base: base, Digest: "d1", Sources: []string{base}}
+	sink.onLoad = func(context.Context, string) (protocol.ProgressCommitMeta, string, error) {
+		return confirmed, "v2", nil
+	}
+	sink.onSave = func(context.Context, string, protocol.ProgressCommitMeta, string) error {
+		return errors.New("receipt lost in transit")
+	}
+	tw.sink, tw.progressSaver = sink, sink
+	tw.progressMu.Lock()
+	p := tw.ensureProgressLocked()
+	tw.progressMu.Unlock()
+	meta := protocol.ProgressCommitMeta{Candidate: head, Base: base, Digest: "d1", Sources: []string{base}}
+	p.mu.Lock()
+	p.lastAttempt = meta
+	newer := meta
+	newer.Digest = "d2"
+	p.pending = &newer // a newer snapshot is queued behind the failed attempt
+	p.mu.Unlock()
+	tw.finishProgress(true)
+	res, ok := tw.taskEnvMissingResult(context.Background(), provedNodeGap(0, []string{"node", "--version"}))
+	if !ok || res.EnvMissing.Head != "" {
+		t.Fatalf("a queued newer snapshot must keep the head empty: ok=%v head=%q", ok, res.EnvMissing.Head)
+	}
+}

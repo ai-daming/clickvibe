@@ -521,3 +521,147 @@ func TestPreserveClaimSceneSkipsToolWorktrees(t *testing.T) {
 		t.Fatalf("one member scene and two skipped tool workdirs expected: entries=%v notes=%v", entries, notes)
 	}
 }
+
+// A preservation that cannot write its record must not report success:
+// a journal root that is not a directory makes every spool write fail,
+// PreserveClaimScenes reports false, and each member's failure is named
+// so the caller can keep the original workspace instead of claiming the
+// scene is preserved.
+func TestPreserveClaimScenesFailedWriteReportsFalse(t *testing.T) {
+	root := t.TempDir()
+	repo := initRepoIn(t, root)
+	claim := filepath.Join(root, "claim")
+	if err := os.MkdirAll(filepath.Join(claim, "wt"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+	}
+	wt := filepath.Join(claim, "wt", "api-1")
+	run(filepath.Join(claim, "wt"), "clone", "-q", "--shared", "--", repo, wt)
+	run(wt, "config", "--local", "user.name", "t")
+	run(wt, "config", "--local", "user.email", "t@t")
+	if err := os.WriteFile(filepath.Join(wt, "wip.txt"), []byte("crashed mid-edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// The journal root as a regular file: no scene record can be written.
+	if err := os.WriteFile(filepath.Join(claim, protocol.JournalRoot), []byte("not a directory\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var notes []string
+	if PreserveClaimScenes(claim, func(text string) { notes = append(notes, text) }) {
+		t.Fatal("a claim whose scene records cannot be written must report failure")
+	}
+	joined := strings.Join(notes, "\n")
+	if !strings.Contains(joined, "api") || !strings.Contains(joined, "not written") {
+		t.Fatalf("the failed member must be named: %q", joined)
+	}
+}
+
+// A team whose unconfirmed scene cannot be preserved reports the failure:
+// preserveUnconfirmedScene returns false so the caller keeps the private
+// workspaces as the minimal safe retention.
+func TestPreserveUnconfirmedSceneFailureReportsFalse(t *testing.T) {
+	root := t.TempDir()
+	repo := initRepoIn(t, root)
+	claim := filepath.Join(root, "claim")
+	if err := os.MkdirAll(filepath.Join(claim, "wt"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+	}
+	wt := filepath.Join(claim, "wt", "api-1")
+	run(filepath.Join(claim, "wt"), "clone", "-q", "--shared", "--", repo, wt)
+	run(wt, "config", "--local", "user.name", "t")
+	run(wt, "config", "--local", "user.email", "t@t")
+	if err := os.WriteFile(filepath.Join(wt, "wip.txt"), []byte("unsaved work\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(claim, protocol.JournalRoot), []byte("not a directory\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tw := &team{dir: claim, sink: &memSink{}, progressParent: context.Background()}
+	if tw.preserveUnconfirmedScene() {
+		t.Fatal("a failed preservation must report false so the workspace is kept")
+	}
+	// The worktree — the only copy of the unsaved work — is untouched.
+	if _, err := os.Stat(filepath.Join(wt, "wip.txt")); err != nil {
+		t.Fatalf("the unsaved work must stay in place: %v", err)
+	}
+}
+
+// A member whose scene capture fails must never enter the coverage
+// marker: the marker is rewritten from the members with complete records
+// only, so a replayed sweep retries the failed capture instead of
+// accepting the marker as proof that every scene is preserved.
+func TestPreserveClaimSceneMarkerExcludesFailedMember(t *testing.T) {
+	root := t.TempDir()
+	repo := initRepoIn(t, root)
+	claim := filepath.Join(root, "claim")
+	if err := os.MkdirAll(filepath.Join(claim, "wt"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	run := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s", args, out)
+		}
+	}
+	wt := filepath.Join(claim, "wt", "api-1")
+	run(filepath.Join(claim, "wt"), "clone", "-q", "--shared", "--", repo, wt)
+	run(wt, "config", "--local", "user.name", "t")
+	run(wt, "config", "--local", "user.email", "t@t")
+	if err := os.WriteFile(filepath.Join(wt, "wip.txt"), []byte("crashed mid-edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A second member whose evidence directory name cannot exist: the
+	// record write fails for this member alone, while api-1's record
+	// completes and the marker is written.
+	long := strings.Repeat("m", 240)
+	bwt := filepath.Join(claim, "wt", long+"-123")
+	if err := os.MkdirAll(bwt, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bwt, "wip.txt"), []byte("also crashed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(claim, protocol.JournalRoot, sceneMarkerName)
+	markerMembers := func() string {
+		t.Helper()
+		b, err := os.ReadFile(marker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	if PreserveClaimScenes(claim, func(string) {}) {
+		t.Fatal("a claim with a member whose scene record cannot be written must report failure")
+	}
+	if m := markerMembers(); !strings.Contains(m, "api\n") || strings.Contains(m, long) {
+		t.Fatalf("the marker must cover only the captured member: %q", m)
+	}
+	// A replayed sweep retries the failed member and must not accept the
+	// marker as proof the scene is preserved.
+	if PreserveClaimScenes(claim, func(string) {}) {
+		t.Fatal("the repeated capture must still report the failed member")
+	}
+	if m := markerMembers(); strings.Contains(m, long) {
+		t.Fatalf("the replayed capture must not mark the failed member: %q", m)
+	}
+}

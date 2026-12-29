@@ -141,9 +141,9 @@ func TestSweepPreservesCrashSceneBeforeReclaim(t *testing.T) {
 
 	// The drain delivers the spooled recovery events; with every event
 	// delivered and every journal archived, the next sweep reclaims.
-	pendings, _ := filepath.Glob(filepath.Join(dir, "pending-*.json"))
+	pendings, _ := filepath.Glob(filepath.Join(dir, "pending-*"))
 	for _, pf := range pendings {
-		if err := os.Remove(pf); err != nil {
+		if err := os.RemoveAll(pf); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -253,5 +253,71 @@ func TestSweepCrashSceneAttributionFromRetainedRecords(t *testing.T) {
 	}
 	if meta.Role != "worker" || meta.Delegation != 3 || meta.Member != "api" {
 		t.Fatalf("the scene must carry the retained identity: %+v", meta)
+	}
+}
+
+// A scene capture that cannot prove itself complete must stop the
+// reclaim: the same sweep keeps the raw workspace bytes and its
+// diagnostic, a repeated sweep retries the capture instead of accepting
+// any incomplete marker as complete, and once the capture succeeds the
+// normal reclaim path frees the workspace as before.
+func TestSweepKeepsClaimWhileSceneCaptureIncomplete(t *testing.T) {
+	runtime := t.TempDir()
+	dir := sceneClaimFixture(t, runtime)
+	wip := filepath.Join(dir, "wt", "api-1", "wip.txt")
+	// The journal root is not writable, so no scene record and no
+	// coverage marker can land: the capture cannot prove itself.
+	jr := filepath.Join(dir, p.JournalRoot)
+	if err := os.MkdirAll(jr, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(jr, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(jr, 0o700) })
+	c := Config{Runtime: runtime, SweepAfterSeconds: 3600}
+
+	var notes []string
+	sweepRuntime(c, time.Now().Add(time.Hour), func(n string) { notes = append(notes, n) })
+	kept := func(when string) {
+		t.Helper()
+		b, err := os.ReadFile(wip)
+		if err != nil || string(b) != "crashed mid-edit\n" {
+			t.Fatalf("%s: the raw workspace bytes must survive an incomplete capture: %v", when, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "spool.lock")); err != nil {
+			t.Fatalf("%s: the claim directory must survive an incomplete capture: %v", when, err)
+		}
+	}
+	kept("first sweep")
+	failed := false
+	for _, n := range notes {
+		if strings.Contains(n, "scene preservation") && strings.Contains(n, "incomplete") {
+			failed = true
+		}
+	}
+	if !failed {
+		t.Fatalf("the incomplete capture must be named as the reclaim's failure: %v", notes)
+	}
+	// A repeated sweep must retry the capture, not accept an incomplete
+	// marker as proof of coverage.
+	sweepRuntime(c, time.Now().Add(2*time.Hour), func(string) {})
+	kept("repeated sweep")
+
+	// Recovery: the capture succeeds, the journal handoff settles the
+	// scene, and the normal reclaim path then frees the workspace.
+	if err := os.Chmod(jr, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sweepRuntime(c, time.Now().Add(3*time.Hour), func(string) {})
+	pendings, _ := filepath.Glob(filepath.Join(dir, "pending-*"))
+	for _, pf := range pendings {
+		if err := os.RemoveAll(pf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sweepRuntime(c, time.Now().Add(4*time.Hour), func(string) {})
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("after a complete capture the reclaim must proceed as before: %v", err)
 	}
 }
