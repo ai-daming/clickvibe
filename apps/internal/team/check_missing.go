@@ -112,6 +112,101 @@ func (t *team) queueEnvMissingResult(ctx context.Context, wt string, job protoco
 	return res, true
 }
 
+// taskEnvMissingApplies decides, before the run's bounded progress save
+// finalizes, whether a checks-phase failure is a proved pre-start
+// missing-tool fact that the ordinary claim may report as a task-scoped
+// environment wait. The guards are the conservative set; on any doubt the
+// caller keeps its original failure path:
+//
+//   - the parent context must still be live (a cancellation is an
+//     interruption, never an environment fact);
+//   - the typed gap must deterministically mean the tool is currently
+//     absent — and the cache stage is never carried on the task scope:
+//     its positive proof belongs to the queue's cache-unconfigured
+//     binding, so an ordinary run's cache refusal keeps the ordinary
+//     failure path and the model backoff.
+//
+// The head decision is deliberately not made here: it needs the
+// finalized progress save (see taskEnvMissingResult), which only runs
+// after this check, before cleanup.
+func (t *team) taskEnvMissingApplies(parent context.Context, cm *checkMissingError) bool {
+	if parent.Err() != nil || t.job.Queue != nil || !cm.missing.CurrentlyMissingTool() {
+		return false
+	}
+	return cm.missing.Stage != protocol.EnvStageCache
+}
+
+// taskEnvMissingResult is the ordinary claim's counterpart of
+// queueEnvMissingResult (#1024): a formal project check on a normal team
+// run was interrupted by a typed, proved missing-tool fact, and the run's
+// lease carries the same wait result with a task-scoped EnvMissing. It is
+// called only after the run's bounded progress save has finalized, so the
+// handoff head is decided by the Server's own confirmation, never by a
+// local worktree fact. The typed rule a mid-run report follows is
+// deliberately two-valued:
+//
+//   - Head non-empty ⇔ confirmed handoff: the head is exactly the
+//     candidate the Server's compare-and-swap confirmed (receipt, or a
+//     receipt reconciled by read-back), or — when this run requested no
+//     new snapshot — the lease's own head, and only while the worktree is
+//     still clean and pinned to it, so the confirmed candidate provably
+//     covers every pending result of this run;
+//   - Head empty on a mid-run report ⇔ unconfirmed handoff: a receipt
+//     that never came back (re-read and re-sent once, still unconfirmed)
+//     confirms nothing. The caller preserves the actual local scene for
+//     the Node's handoff chain, and the report claims no automatic
+//     recovery — the preserved scene is queryable evidence and the
+//     existing reset/handoff path is the human way in.
+//
+// A dirty worktree, an unsaved worker change, or anything else that lets
+// a confirmed candidate collide with pending work keeps the head empty.
+func (t *team) taskEnvMissingResult(parent context.Context, cm *checkMissingError) (protocol.Result, bool) {
+	if !t.taskEnvMissingApplies(parent, cm) {
+		return protocol.Result{}, false
+	}
+	head, confirmed := t.reconcileProgressHandoff()
+	if confirmed && head == t.job.Head && t.progress != nil {
+		// The lease head only covers the run when nothing new was requested
+		// and the worktree still sits exactly on it, clean.
+		if err := t.verifyCandidate(t.repo, head); err != nil {
+			head, confirmed = "", false
+		}
+	}
+	m := &protocol.EnvMissing{
+		Scope:      protocol.EnvScopeTask,
+		Base:       t.job.Base,
+		Head:       head,
+		CheckIndex: cm.index,
+		ArgvDigest: protocol.EnvMissingArgvDigest(cm.argv),
+		Tool:       string(cm.missing.Tool),
+		Version:    cm.missing.Version,
+		Stage:      cm.missing.Stage,
+		Cause:      oneLine(redactSecrets(cm.missing.Error())),
+		Platform:   protocol.RunnerPlatform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH},
+	}
+	if !m.Valid() {
+		return protocol.Result{}, false
+	}
+	cause := oneLine(cm.missing.Error())
+	handoff := "progress not confirmed after reconciliation; unsaved work remains on this Runner, its local scene is preserved for query, and recovery is manual through the existing reset/handoff path — no automatic resume is claimed"
+	switch {
+	case confirmed && head != "":
+		handoff = "progress confirmed by the server at " + short(head)
+	case confirmed:
+		handoff = "the lease carried no code head; nothing to hand off"
+	}
+	res := protocol.Result{
+		Status: "wait",
+		Summary: protocol.ExecutionDiagnosticSummary(
+			"等待环境恢复：check "+fmt.Sprint(cm.index)+" "+cause, 200),
+		EnvMissing: m,
+		Evidence: "task paused before check " + fmt.Sprint(cm.index) +
+			" could start (" + cm.missing.Stage + " stage): " + cause +
+			"\n" + handoff,
+	}
+	return res, true
+}
+
 // errorsAsCheckMissing unwraps a checks-phase failure into its typed
 // pre-start missing-tool fact, when the phase recorded one.
 func errorsAsCheckMissing(err error) (*checkMissingError, bool) {

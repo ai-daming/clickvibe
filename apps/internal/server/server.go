@@ -509,9 +509,31 @@ func (s *Server) locked(ctx context.Context, key string) (p.Job, func(), error) 
 	if err != nil {
 		return p.Job{}, nil, err
 	}
-	if _, err := s.current(key, false); err != nil {
+	cur, err := s.currentLease(key, false)
+	if err != nil {
 		unlock()
 		return p.Job{}, nil, err
+	}
+	// A claim-bound write (progress, review round, spec, proposal, lead
+	// comment) shares the same settled-round gate as Finish (#1024 F2): a
+	// lease residue whose decision already ended the round must not write
+	// business state just because its leftover lease file still looks live.
+	// Queue leases keep their own lane path and are not judged here.
+	if cur.Job.Queue == nil {
+		pr, ok := s.projects[cur.Job.Project.Name]
+		if !ok || pr.Path != cur.Job.Project.Path {
+			unlock()
+			return p.Job{}, nil, ErrStale
+		}
+		d, derr := readDecision(ctx, pr, cur.Job.Issue.ID)
+		if derr != nil {
+			unlock()
+			return p.Job{}, nil, derr
+		}
+		if leaseRoundEnded(d, cur) {
+			unlock()
+			return p.Job{}, nil, ErrStale
+		}
 	}
 	return j, unlock, nil
 }
@@ -1282,13 +1304,11 @@ func (s *Server) projectBase(ctx context.Context, pr p.Project) (string, error) 
 	return tip, nil
 }
 
-func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decision) (p.Job, error) {
+func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decision, base string) (p.Job, error) {
 	i.CreatedAt = i.CreatedAt.UTC()
 	h := s.hosts[pr.Name]
-	base, e := s.projectBase(ctx, pr)
-	if e != nil {
-		return p.Job{}, e
-	}
+	// base arrives from the claim gate's single per-candidate read; the
+	// caller owns the transient-failure handling.
 	// The dispatch-time platform match (#1022) below derives its facts
 	// here, at the gate itself, against the exact tree the checks will run
 	// on — the selected baseline for fresh work, the resumed candidate's
@@ -1579,6 +1599,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			d.Hold = ""
 			d.clearResult()
 			d.Wait = nil
+			d.EnvGap = nil
 			if err := d.save(ctx, pr, i.ID); err != nil {
 				return err
 			}
@@ -1700,6 +1721,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		if a.Action == "cancel" {
 			d.Hold = "cancelled"
 			d.Wait = nil
+			d.EnvGap = nil
 		} else if d.Wait != nil {
 			d.Detail = manualWaitPauseLine(d.Wait, a.Text)
 		}
@@ -1810,6 +1832,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			// An explicit human reply clears any model-service wait.
 			if d.Wait != nil {
 				d.Wait = nil
+				d.EnvGap = nil
 				if err := d.save(ctx, pr, i.ID); err != nil {
 					return err
 				}
@@ -1826,6 +1849,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			// schedule, and the next failure arms a fresh chain.
 			d.resetQueueFailures()
 			d.Wait = nil
+			d.EnvGap = nil
 			if d.Delivery.Pending == "gate" {
 				// A pause of the pre-approval CI gate resumes through the gate
 				// itself, never straight into approval: the recovery re-reads
@@ -1884,6 +1908,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		d.CIFixes = 0
 		d.PublicationMismatch = nil
 		d.Wait = nil
+		d.EnvGap = nil
 		laneClear(&d)
 	default:
 		return fmt.Errorf("unknown action %q", a.Action)
