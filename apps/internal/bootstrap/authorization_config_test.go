@@ -558,45 +558,58 @@ func TestPrepareConfigCommitIdentityRefusesDescendantPath(t *testing.T) {
 	}
 }
 
-// A repository root reached through a symlink alias — final or intermediate
-// component — receives the identity: git reports the physical root, and the
-// check must compare directories, not path strings (Darwin /var →
-// /private/var makes this systematic). A symlinked descendant stays refused.
+// A repository root reached through a symlink alias — a final component
+// or a symlinked intermediate ancestor with the real repository directory
+// behind it — receives the identity: git reports the physical root, and
+// the check must compare directories, not path strings (Darwin /var →
+// /private/var makes this systematic). Each alias performs a real write
+// with its own distinct identity; a symlinked descendant stays refused and
+// leaves the already-written identity untouched.
 func TestPrepareConfigCommitIdentitySymlinkedRepoPathAccepted(t *testing.T) {
-	if err := os.Symlink(".", filepath.Join(t.TempDir(), "unused")); err != nil {
-		t.Skipf("symlinks unavailable on this platform/account: %v", err)
-	}
 	root := t.TempDir()
 	repo := initIdentityRepo(t, root)
+	// Final component: the alias itself names the repository root.
 	final := filepath.Join(root, "alias")
-	if err := os.Symlink(repo, final); err != nil {
-		t.Fatal(err)
+	symlinkFixture(t, repo, final)
+	// Intermediate component: an ancestor is the symlink; the repository
+	// directory behind it is a real directory.
+	via := filepath.Join(root, "link")
+	symlinkFixture(t, root, via)
+	mid := filepath.Join(via, "demo")
+	for _, tc := range []struct {
+		label, path string
+	}{{"final-component alias", final}, {"intermediate-component alias", mid}} {
+		in := identityInputs(tc.path)
+		in.CommitName = "Alias " + tc.label
+		in.CommitEmail = "alias@example.invalid"
+		res := prepareInitServiceConfigInputs(context.Background(), commitIdentityRequest(t, root, true), in)
+		mustReady(t, res)
+		name, err := exec.Command("git", "-C", repo, "config", "--local", "user.name").Output()
+		if err != nil || strings.TrimSpace(string(name)) != in.CommitName {
+			t.Fatalf("%s: repo-local user.name = %q err=%v", tc.label, string(name), err)
+		}
+		email, err := exec.Command("git", "-C", repo, "config", "--local", "user.email").Output()
+		if err != nil || strings.TrimSpace(string(email)) != in.CommitEmail {
+			t.Fatalf("%s: repo-local user.email = %q err=%v", tc.label, string(email), err)
+		}
 	}
-	mid := filepath.Join(root, "via", "repo")
-	if err := os.MkdirAll(filepath.Dir(mid), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(repo, mid); err != nil {
-		t.Fatal(err)
-	}
-	subAlias := filepath.Join(root, "subalias")
-	if err := os.Symlink(filepath.Join(repo, "sub"), subAlias); err != nil {
-		t.Fatal(err)
-	}
+	// The descendant directory must exist before it is linked (Windows
+	// cannot create a symlink to a missing target without privilege).
 	if err := os.MkdirAll(filepath.Join(repo, "sub"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, path := range []string{final, mid} {
-		res := prepareInitServiceConfigInputs(context.Background(), commitIdentityRequest(t, root, true), identityInputs(path))
-		mustReady(t, res)
-		name, err := exec.Command("git", "-C", repo, "config", "--local", "user.name").Output()
-		if err != nil || strings.TrimSpace(string(name)) != "ClickVibe Init" {
-			t.Fatalf("alias %s: repo-local user.name = %q err=%v", path, string(name), err)
-		}
-	}
-	res := mustNeedsAction(t, prepareInitServiceConfigInputs(context.Background(), commitIdentityRequest(t, root, true), identityInputs(subAlias)))
+	subAlias := filepath.Join(root, "subalias")
+	symlinkFixture(t, filepath.Join(repo, "sub"), subAlias)
+	refused := identityInputs(subAlias)
+	refused.CommitName = "Must Not Land"
+	refused.CommitEmail = "refused@example.invalid"
+	res := mustNeedsAction(t, prepareInitServiceConfigInputs(context.Background(), commitIdentityRequest(t, root, true), refused))
 	if !strings.Contains(res.Detail, "repository root") {
 		t.Fatalf("symlinked descendant must stay refused: %+v", res)
+	}
+	name, err := exec.Command("git", "-C", repo, "config", "--local", "user.name").Output()
+	if err != nil || strings.TrimSpace(string(name)) != "Alias intermediate-component alias" {
+		t.Fatalf("the refused descendant must not mutate the written identity: user.name = %q err=%v", string(name), err)
 	}
 }
 

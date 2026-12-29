@@ -330,24 +330,32 @@ func TestVerifyInitAccessNewGitHubWithoutCheckoutRefused(t *testing.T) {
 // intermediate path component — is the repository root itself: git reports
 // the physical top level, and the check must compare directories, not path
 // strings (Darwin /var → /private/var makes this systematic).
-func TestVerifyInitAccessNewSymlinkedRepoRootAccepted(t *testing.T) {
-	if err := os.Symlink(".", filepath.Join(t.TempDir(), "unused")); err != nil {
-		t.Skipf("symlinks unavailable on this platform/account: %v", err)
+// symlinkFixture creates one fixture symlink. On Linux and macOS the
+// creation is required for the fixture and must not be skipped: a failure
+// is a test defect. On Windows the account may lack the privilege, which
+// is a genuine platform limitation and skips the test.
+func symlinkFixture(t *testing.T, oldname, newname string) {
+	t.Helper()
+	if err := os.Symlink(oldname, newname); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unavailable on this Windows account: %v", err)
+		}
+		t.Fatalf("fixture symlink %s -> %s failed: %v", newname, oldname, err)
 	}
+}
+
+func TestVerifyInitAccessNewSymlinkedRepoRootAccepted(t *testing.T) {
 	gitBin := gitResults(t)
 	repo := localRepo(t)
 	root := filepath.Dir(repo)
+	// Final component: the alias itself names the repository root.
 	final := filepath.Join(root, "alias")
-	if err := os.Symlink(repo, final); err != nil {
-		t.Fatal(err)
-	}
-	mid := filepath.Join(root, "via", "repo")
-	if err := os.MkdirAll(filepath.Dir(mid), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(repo, mid); err != nil {
-		t.Fatal(err)
-	}
+	symlinkFixture(t, repo, final)
+	// Intermediate component: an ancestor is the symlink; the repository
+	// directory behind it is a real directory.
+	via := filepath.Join(root, "via")
+	symlinkFixture(t, root, via)
+	mid := filepath.Join(via, "repo")
 	for _, path := range []string{final, mid} {
 		req := newRequest(t, HostingLocal, gitBin)
 		req.FirstRepoPath = path
@@ -361,18 +369,14 @@ func TestVerifyInitAccessNewSymlinkedRepoRootAccepted(t *testing.T) {
 // A descendant reached through a symlink alias stays refused: only an alias
 // of the root itself may stand in for it.
 func TestVerifyInitAccessNewSymlinkedDescendantRefused(t *testing.T) {
-	if err := os.Symlink(".", filepath.Join(t.TempDir(), "unused")); err != nil {
-		t.Skipf("symlinks unavailable on this platform/account: %v", err)
-	}
 	repo := localRepo(t)
 	sub := filepath.Join(repo, "sub")
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// Link only after the descendant exists (Windows portability).
 	alias := filepath.Join(filepath.Dir(repo), "alias")
-	if err := os.Symlink(sub, alias); err != nil {
-		t.Fatal(err)
-	}
+	symlinkFixture(t, sub, alias)
 	req := newRequest(t, HostingLocal, gitResults(t))
 	req.FirstRepoPath = alias
 	res := verifyInitAccess(context.Background(), req)

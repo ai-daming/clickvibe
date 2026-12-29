@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -167,22 +168,24 @@ func TestExitCodesForReadyNeedsActionAndInterrupt(t *testing.T) {
 	}
 }
 
-// The default CLI entry accepts the first repository through a symlinked
-// path alias (final or intermediate component): the ready proof and the
-// repo-local commit identity must recognize the physical repository root.
+// An in-process run of the default entry (run + component hooks) accepts
+// the first repository through a symlinked path alias — a symlinked final
+// component and a symlinked intermediate ancestor with the real repository
+// directory behind it: the ready proof and the repo-local commit identity
+// must recognize the physical repository root.
 func TestDefaultEntryAcceptsSymlinkedRepoAlias(t *testing.T) {
-	if err := os.Symlink(".", filepath.Join(t.TempDir(), "unused")); err != nil {
-		t.Skipf("symlinks unavailable on this platform/account: %v", err)
-	}
 	root := t.TempDir()
 	repo, gitDir := localGitRepo(t)
-	mid := filepath.Join(filepath.Dir(repo), "via", "repo")
-	if err := os.MkdirAll(filepath.Dir(mid), 0o755); err != nil {
-		t.Fatal(err)
+	// Intermediate component: an ancestor is the symlink; the repository
+	// directory behind it is a real directory.
+	via := filepath.Join(filepath.Dir(repo), "via")
+	if err := os.Symlink(filepath.Dir(repo), via); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unavailable on this Windows account: %v", err)
+		}
+		t.Fatalf("fixture symlink failed: %v", err)
 	}
-	if err := os.Symlink(repo, mid); err != nil {
-		t.Fatal(err)
-	}
+	mid := filepath.Join(via, "repo")
 	if err := bootstrap.SaveChoices(root, bootstrap.Choices{Mode: bootstrap.ModeNew, Services: bootstrap.ServiceSet{Server: true}, Hosting: bootstrap.HostingLocal}); err != nil {
 		t.Fatal(err)
 	}
