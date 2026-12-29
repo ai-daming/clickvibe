@@ -184,6 +184,76 @@ describe('Runner capability display on the console route (#1064)', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
+  it('shows the optional entries block with platform-verify as local isolated-command startup only', async () => {
+    const fetchMock = await renderRunnerRoute(statusWith([
+      runner('runner-entries', {
+        capabilities: {
+          platform: { goos: 'linux', goarch: 'amd64' },
+          entries: [
+            { id: 'platform-verify', state: 'ready' },
+          ],
+        },
+      }),
+      runner('runner-entries-probe-failed', {
+        capabilities: {
+          entries: [
+            { id: 'platform-verify', state: 'unknown', reason: 'probe-failed' },
+          ],
+        },
+      }),
+      runner('runner-entries-empty', {
+        capabilities: { entries: [] },
+      }),
+      runner('runner-entries-malformed', {
+        capabilities: {
+          entries: [
+            { id: 'intake', state: 'ready' },
+            { id: 'platform-verify', state: 'ready' },
+            { id: 'platform-verify', state: 'unavailable' },
+            { id: 'evil', state: 'ready' },
+            { id: 'platform-verify', state: 'unknown' },
+          ],
+        },
+      }),
+    ]))
+
+    expect(fetchMock).toHaveBeenCalled()
+
+    const ok = runnerCard('runner-entries')
+    expect(ok).toHaveTextContent('附加入口：平台核验命令启动：可用')
+
+    const probeFailed = runnerCard('runner-entries-probe-failed')
+    expect(probeFailed).toHaveTextContent('附加入口：平台核验命令启动：未知（探测失败）')
+
+    const empty = runnerCard('runner-entries-empty')
+    expect(empty).toHaveTextContent('附加入口：无（已观测）')
+
+    // intake never travels inside entries; duplicates, unknown ids and
+    // state/reason violations are all rejected, keeping only the valid
+    // first platform-verify observation.
+    const malformed = runnerCard('runner-entries-malformed')
+    expect(malformed).toHaveTextContent('附加入口：平台核验命令启动：可用')
+    expect(malformed).not.toHaveTextContent('evil')
+    const alert = screen.getByRole('alert')
+    expect(alert).toHaveTextContent('runner-entries-malformed')
+    expect(alert).toHaveTextContent('入口能力')
+  })
+
+  it('labels offline entry history as last-reported, not live availability', async () => {
+    await renderRunnerRoute(statusWith([
+      runner('runner-offline-entries', {
+        online: false,
+        capabilities: {
+          entries: [{ id: 'platform-verify', state: 'ready' }],
+        },
+      }),
+    ]))
+
+    const card = runnerCard('runner-offline-entries')
+    expect(card).toHaveTextContent('附加入口：平台核验命令启动：最近上报可用')
+    expect(card).not.toHaveTextContent('能力状态（本次在线上报）')
+  })
+
   it('degrades malformed capability payloads to unknown with bounded local warnings and no leaked fields', async () => {
     await renderRunnerRoute(statusWith([
       runner('runner-mixed', {

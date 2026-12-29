@@ -734,6 +734,16 @@ export interface IntakeCapabilityView {
   reason?: CapabilityReason
 }
 
+// One additional entry's observed availability (mirrors the
+// protocol entries array). The trusted entry id set is fixed; the
+// "intake" entry is only ever carried by the dedicated intake field and
+// is rejected as malformed inside entries.
+export interface EntryCapabilityView {
+  id: string
+  state: CapabilityState
+  reason?: CapabilityReason
+}
+
 // The optional, non-sensitive capability block one online Runner reports
 // with its heartbeat (mirrors protocol.RunnerCapabilities). A missing
 // model_logins list means no login state was reported; an explicit empty
@@ -743,6 +753,7 @@ export interface RunnerCapabilitiesView {
   platform?: { goos: string; goarch: string }
   model_logins?: ModelLoginCapabilityView[]
   intake?: IntakeCapabilityView
+  entries?: EntryCapabilityView[]
 }
 
 export interface RunnerStatusView {

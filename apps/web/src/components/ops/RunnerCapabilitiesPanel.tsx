@@ -1,6 +1,7 @@
 import type { RunnerCapabilitiesView } from '../../api/types'
 import { Kv } from './RuntimePresentation'
 import {
+  formatEntries,
   formatIntake,
   formatModelLogins,
   formatPlatform,
@@ -34,6 +35,10 @@ export default function RunnerCapabilitiesPanel({
         <Kv label="平台" value={formatPlatform(capabilities?.platform)} />
         <Kv label="模型登录" value={formatModelLogins(capabilities?.model_logins)} />
         <Kv label="Intake" value={formatIntake(capabilities?.intake)} />
+        <Kv
+          label="附加入口"
+          value={formatEntries(capabilities?.entries)}
+        />
       </div>
     )
   }
@@ -59,6 +64,10 @@ export default function RunnerCapabilitiesPanel({
           <Kv label="平台" value={formatPlatform(capabilities.platform)} />
           <Kv label="模型登录" value={formatModelLogins(capabilities.model_logins, true)} />
           <Kv label="Intake" value={formatIntake(capabilities.intake, true)} />
+          <Kv
+            label="附加入口"
+            value={formatEntries(capabilities.entries, true)}
+          />
         </>
       )}
     </div>

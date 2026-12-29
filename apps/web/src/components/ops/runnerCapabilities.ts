@@ -1,6 +1,7 @@
 import type {
   CapabilityReason,
   CapabilityState,
+  EntryCapabilityView,
   IntakeCapabilityView,
   ModelLoginCapabilityView,
   RunnerCapabilitiesView,
@@ -14,6 +15,13 @@ import type {
 
 export const MODEL_LOGIN_IDS = ['zhipu', 'openai', 'anthropic'] as const
 export const INTAKE_ENTRY_ID = 'intake' as const
+// Trusted additional entry ids (mirrors the Runner wire contract). The
+// dedicated Intake field is the only carrier of the "intake" id.
+export const ENTRY_IDS = ['platform-verify'] as const
+
+export const ENTRY_LABELS: Record<(typeof ENTRY_IDS)[number], string> = {
+  'platform-verify': '平台核验命令启动',
+}
 
 export type CapabilityObservation =
   | { state: 'ready' | 'unavailable' }
@@ -116,6 +124,40 @@ export function normalizeRunnerCapabilities(raw: unknown): NormalizedRunnerCapab
     else capabilities.intake = observation
   }
 
+  if (raw.entries !== undefined && raw.entries !== null) {
+    if (!Array.isArray(raw.entries)) {
+      invalidFields.push('入口能力')
+    } else {
+      const seen = new Set<string>()
+      const list: EntryCapabilityView[] = []
+      let dropped = false
+      for (const item of raw.entries) {
+        if (!isRecord(item) || typeof item.id !== 'string') {
+          dropped = true
+          continue
+        }
+        const id = item.id
+        if (
+          !(ENTRY_IDS as readonly string[]).includes(id) ||
+          id === INTAKE_ENTRY_ID ||
+          seen.has(id)
+        ) {
+          dropped = true
+          continue
+        }
+        const observation = parseObservation(item)
+        if (!observation) {
+          dropped = true
+          continue
+        }
+        seen.add(id)
+        list.push({ id, ...observation })
+      }
+      if (dropped) invalidFields.push('入口能力')
+      if (list.length > 0 || !dropped) capabilities.entries = list
+    }
+  }
+
   return { capabilities, invalidFields }
 }
 
@@ -151,4 +193,21 @@ export function formatIntake(
   historical = false,
 ): string {
   return capabilityObservationText(intake, historical)
+}
+
+export function formatEntries(
+  entries: EntryCapabilityView[] | undefined,
+  historical = false,
+): string {
+  if (entries === undefined) return '未知'
+  if (entries.length === 0) {
+    return historical ? '最近上报未观测到附加入口' : '无（已观测）'
+  }
+  return entries
+    .map(entry => {
+      const label =
+        ENTRY_LABELS[entry.id as (typeof ENTRY_IDS)[number]] ?? entry.id
+      return `${label}：${capabilityObservationText(entry, historical)}`
+    })
+    .join(' · ')
 }
