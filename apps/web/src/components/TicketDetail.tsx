@@ -4,6 +4,7 @@ import { apiGet } from '../api/client'
 import type { ConvView, Item, LogEventView, Message, TicketRecordRef } from '../api/types'
 import { chatIssueStatus, currentQuestionText, itemWaitId } from './chatIssueState'
 import { liveQuestionId, replyWaitId } from '../lib/intervention'
+import { recommendedLabel, recommendedOf } from '../lib/recommended'
 import AttachmentEditor, { type AttachmentSet } from './AttachmentEditor'
 import { safeHttpUrl, safePRUrl } from '../lib/url'
 import { TicketNote } from './team/TicketNote'
@@ -273,6 +274,18 @@ function DetailBody({
   const messages = discussion?.messages ?? []
   const question = currentQuestionText(item, messages)
   const replyTarget = item ? replyWaitId(item) : ''
+  // #1065: the one-click choices shown beside the reply box are the options
+  // of the Lead message bound to the item's live question identity. The
+  // needs_input handback's question_id is a hold identity, not a replyable
+  // question — its reply binds to the verified result's wait identity and
+  // keeps the free-input path only. A stale or unbound message never lends
+  // its options to the live question.
+  const liveId = item ? liveQuestionId(item) : ''
+  const boundQuestion = liveId
+    ? messages.find((message) => message.role === 'lead' && message.request_id === liveId)
+    : undefined
+  const boundOptions = (boundQuestion?.options ?? []).filter((o) => typeof o === 'string' && o.trim() !== '')
+  const boundRecommended = boundQuestion && boundOptions.length > 0 ? recommendedOf(boundQuestion, boundOptions) : ''
   const prUrl = safePRUrl(item?.pr)
   const issueUrl = safeHttpUrl(item?.issue.url)
   const leadQuestions = messages.filter(
@@ -379,6 +392,8 @@ function DetailBody({
                       questionId={item.question_id || ''}
                       waitId={replyTarget}
                       expectedStatus={item.status}
+                      options={liveId ? boundOptions : undefined}
+                      recommendedOption={liveId ? boundRecommended : undefined}
                       onSent={() => void refresh()}
                     />
                   </div>
@@ -394,7 +409,18 @@ function DetailBody({
                     <li key={message.id || `${message.at}:${index}`}>
                       <p>{message.text}</p>
                       {message.options && message.options.length > 0 && (
-                        <p className="mt-1 text-xs text-inkMuted">选项：{message.options.join(' / ')}</p>
+                        <p className="mt-1 text-xs text-inkMuted">
+                          选项：
+                          {message.options.map((option, optionIndex) => {
+                            const recommended = recommendedOf(message, message.options ?? [])
+                            return (
+                              <span key={optionIndex}>
+                                {optionIndex > 0 ? ' / ' : ''}
+                                {option === recommended ? `${recommendedLabel} · ${option}` : option}
+                              </span>
+                            )
+                          })}
+                        </p>
                       )}
                     </li>
                   ))}
