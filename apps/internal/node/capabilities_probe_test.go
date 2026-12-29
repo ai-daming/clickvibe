@@ -57,6 +57,33 @@ func stubCLI(t *testing.T, dir, name, body string, code int, slow bool) string {
 	return path
 }
 
+// stubCLIErr is stubCLI with the answer on stderr instead of stdout —
+// the shape observed in the wild: exit 0, empty stdout, the status line
+// on stderr.
+func stubCLIErr(t *testing.T, dir, name, body string, code int) string {
+	t.Helper()
+	var script string
+	if runtime.GOOS == "windows" {
+		script = "@echo off\r\n"
+		if body != "" {
+			script += "echo " + body + " 1>&2\r\n"
+		}
+		script += "exit /b " + itoa(code) + "\r\n"
+		name += ".cmd"
+	} else {
+		script = "#!/bin/sh\n"
+		if body != "" {
+			script += "printf '%s\\n' '" + body + "' 1>&2\n"
+		}
+		script += "exit " + itoa(code) + "\n"
+	}
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func itoa(i int) string { return strconv.Itoa(i) }
 
 // probeClient returns a Client whose configured models point every role at
@@ -82,23 +109,35 @@ func TestProbeCodexLoginConcludesOnlyOnExplicitAnswers(t *testing.T) {
 		name       string
 		body       string
 		code       int
+		onStderr   bool
 		wantState  string
 		wantReason string
 	}{
-		{"explicit login", "Logged in using ChatGPT", 0, p.CapabilityReady, ""},
-		{"login answer is case/prefix tolerant", "logged in using chatgpt", 0, p.CapabilityReady, ""},
-		{"explicit logout", "Not logged in", 1, p.CapabilityUnavailable, ""},
+		{"explicit login", "Logged in using ChatGPT", 0, false, p.CapabilityReady, ""},
+		{"login answer is case/prefix tolerant", "logged in using chatgpt", 0, false, p.CapabilityReady, ""},
+		{"explicit logout", "Not logged in", 1, false, p.CapabilityUnavailable, ""},
+		// The status answer travels on stderr in the wild: exit 0, empty
+		// stdout, the status line on stderr.
+		{"login answer on stderr", "Logged in using ChatGPT", 0, true, p.CapabilityReady, ""},
+		{"logout answer on stderr", "Not logged in", 1, true, p.CapabilityUnavailable, ""},
 		// Unrecognized output, abnormal exits and contradictory answers
 		// are all unknown/probe-failed — never a guess in either direction.
-		{"unrecognized success output", "something unfamiliar", 0, p.CapabilityUnknown, p.CapabilityReasonProbeFailed},
-		{"empty success output", "", 0, p.CapabilityUnknown, p.CapabilityReasonProbeFailed},
-		{"negated word inside success output", "not logged in", 0, p.CapabilityUnknown, p.CapabilityReasonProbeFailed},
-		{"abnormal exit code", "Not logged in", 2, p.CapabilityUnknown, p.CapabilityReasonProbeFailed},
-		{"abnormal exit without the answer", "", 1, p.CapabilityUnknown, p.CapabilityReasonProbeFailed},
+		{"unrecognized success output", "something unfamiliar", 0, false, p.CapabilityUnknown, p.CapabilityReasonProbeFailed},
+		{"empty success output", "", 0, false, p.CapabilityUnknown, p.CapabilityReasonProbeFailed},
+		{"negated word inside success output", "not logged in", 0, false, p.CapabilityUnknown, p.CapabilityReasonProbeFailed},
+		{"negative answer under successful exit", "Not logged in", 0, true, p.CapabilityUnknown, p.CapabilityReasonProbeFailed},
+		{"positive answer under failing exit", "Logged in using ChatGPT", 1, true, p.CapabilityUnknown, p.CapabilityReasonProbeFailed},
+		{"abnormal exit code", "Not logged in", 2, false, p.CapabilityUnknown, p.CapabilityReasonProbeFailed},
+		{"abnormal exit without the answer", "", 1, false, p.CapabilityUnknown, p.CapabilityReasonProbeFailed},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			argv0 := stubCLI(t, t.TempDir(), "codex", tc.body, tc.code, false)
+			var argv0 string
+			if tc.onStderr {
+				argv0 = stubCLIErr(t, t.TempDir(), "codex", tc.body, tc.code)
+			} else {
+				argv0 = stubCLI(t, t.TempDir(), "codex", tc.body, tc.code, false)
+			}
 			got := probeCodexLogin(context.Background(), argv0)
 			if got.ID != "openai" || got.State != tc.wantState || got.Reason != tc.wantReason {
 				t.Fatalf("got %+v, want state=%q reason=%q", got, tc.wantState, tc.wantReason)
@@ -107,6 +146,65 @@ func TestProbeCodexLoginConcludesOnlyOnExplicitAnswers(t *testing.T) {
 				t.Fatalf("observation must be wire-valid: %v", err)
 			}
 		})
+	}
+}
+
+func TestProbeCodexLoginStreamCrossChecks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("cross-stream script shapes differ; the portable line-level rules are covered directly below")
+	}
+	t.Run("positive on stdout and negative on stderr contradict", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "codex")
+		script := "#!/bin/sh\necho 'Logged in using ChatGPT'\necho 'Not logged in' 1>&2\nexit 0\n"
+		if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if got := probeCodexLogin(context.Background(), path); got.State != p.CapabilityUnknown || got.Reason != p.CapabilityReasonProbeFailed {
+			t.Fatalf("contradictory streams must stay unknown/probe-failed, got %+v", got)
+		}
+	})
+	t.Run("negative on stderr with noise and exit 1 concludes unavailable", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "codex")
+		script := "#!/bin/sh\necho 'some unrelated noise'\necho 'Not logged in' 1>&2\nexit 1\n"
+		if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if got := probeCodexLogin(context.Background(), path); got.State != p.CapabilityUnavailable {
+			t.Fatalf("noise-prefixed negative answer must conclude unavailable, got %+v", got)
+		}
+	})
+}
+
+// The bounded, line-level judging rules are portable and tested directly:
+// overflow and contradiction are untrusted, noise lines are tolerated,
+// and neither stream is ever echoed.
+func TestStatusVerdictAndBoundedWriter(t *testing.T) {
+	cases := []struct {
+		name     string
+		text     string
+		overflow bool
+		want     int
+	}{
+		{"empty", "", false, statusNone},
+		{"noise only", "hello world\n\n", false, statusNone},
+		{"noise around positive", "noise\nLogged in using ChatGPT\nnoise", false, statusLoggedIn},
+		{"negated form", "Not logged in", false, statusNotLoggedIn},
+		{"contradiction in one stream", "Not logged in\nLogged in", false, statusUntrusted},
+		{"overflow", "Logged in", true, statusUntrusted},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := statusVerdict(tc.text, tc.overflow); got != tc.want {
+				t.Fatalf("got %d, want %d", got, tc.want)
+			}
+		})
+	}
+	w := &boundedWriter{max: 8}
+	if n, err := w.Write([]byte("0123456789")); n != 10 || err != nil {
+		t.Fatalf("writer must accept the full write: %d %v", n, err)
+	}
+	if !w.overflow || w.buf.String() != "01234567" {
+		t.Fatalf("overflow must be marked and content capped: %q %v", w.buf.String(), w.overflow)
 	}
 }
 
@@ -179,6 +277,30 @@ func TestProbeModelLoginsSelectionRules(t *testing.T) {
 		states := loginStates(c.probeBaseCapabilities(context.Background()))
 		if states["openai"].State != p.CapabilityUnavailable {
 			t.Fatalf("a configured fallback codex must be observed, got %+v", states["openai"])
+		}
+	})
+	t.Run("a profile override cannot be attributed and stays unobserved", func(t *testing.T) {
+		argv0 := stubCLI(t, t.TempDir(), "codex", "Logged in using ChatGPT", 0, false)
+		states := loginStates(probeClient(t, []string{argv0, "--profile", "work"}).probeBaseCapabilities(context.Background()))
+		if states["openai"].State != p.CapabilityUnknown || states["openai"].Reason != p.CapabilityReasonProbeUnsupported {
+			t.Fatalf("a profile override must stay unobserved, got %+v", states["openai"])
+		}
+	})
+	t.Run("two distinct codex identities cannot be attributed by one probe", func(t *testing.T) {
+		a := stubCLI(t, t.TempDir(), "codex-a", "Logged in using ChatGPT", 0, false)
+		b := stubCLI(t, t.TempDir(), "codex-b", "Logged in using ChatGPT", 0, false)
+		c := NewClient("http://unused.invalid", "token", "", t.TempDir())
+		c.setRunner(Config{Runtime: t.TempDir(), Models: p.Models{Lead: []string{a}, Worker: []string{b}, Reviewer: []string{a}}})
+		states := loginStates(c.probeBaseCapabilities(context.Background()))
+		if states["openai"].State != p.CapabilityUnknown || states["openai"].Reason != p.CapabilityReasonProbeUnsupported {
+			t.Fatalf("two distinct codex commands must stay unobserved, got %+v", states["openai"])
+		}
+	})
+	t.Run("the same codex command shared by every role is attributable", func(t *testing.T) {
+		argv0 := stubCLI(t, t.TempDir(), "codex", "Logged in using ChatGPT", 0, false)
+		states := loginStates(probeClient(t, []string{argv0, "--model", "gpt-5"}).probeBaseCapabilities(context.Background()))
+		if states["openai"].State != p.CapabilityReady {
+			t.Fatalf("one shared codex command must be observed, got %+v", states["openai"])
 		}
 	})
 	t.Run("claude has no reliably parseable native status query", func(t *testing.T) {
