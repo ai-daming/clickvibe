@@ -80,7 +80,7 @@ func TestAuthorizationOutcomeMapsToExitCodes(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			code, out, errOut := runAuthIn(t, root, "\n\n", hooks, tc.auth)
+			code, out, errOut := runAuthIn(t, root, "\n\n\n", hooks, tc.auth)
 			if code != tc.want {
 				t.Fatalf("code = %d, want %d\nout:\n%s\nerr:\n%s", code, tc.want, out, errOut)
 			}
@@ -105,7 +105,7 @@ func TestDefaultEntryAuthorizationPreservesExistingReadyBehavior(t *testing.T) {
 			return bootstrap.CheckResult{Status: bootstrap.StatusReady, Detail: string(comp)}
 		}}
 	}
-	code, out, errOut := runAuthIn(t, root, "\n\n", hooks, bootstrap.EntryAuthorization())
+	code, out, errOut := runAuthIn(t, root, "\n\n\n", hooks, bootstrap.EntryAuthorization())
 	if code != ExitReady {
 		t.Fatalf("code = %d, want %d\nout:\n%s\nerr:\n%s", code, ExitReady, out, errOut)
 	}

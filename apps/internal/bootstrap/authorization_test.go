@@ -58,7 +58,7 @@ func TestAuthorizationRunsOnceOnExistingReadyPath(t *testing.T) {
 
 	var out bytes.Buffer
 	f := &Flow{
-		Term:  NewTerminal(strings.NewReader("\n\n"), &out),
+		Term:  NewTerminal(strings.NewReader("\n\n\n"), &out),
 		Hooks: readyComponentHooks(),
 		Auth:  auth,
 		CWD:   root,
@@ -124,7 +124,10 @@ func TestAuthorizationRunsOnceAfterPreparePath(t *testing.T) {
 
 	var out bytes.Buffer
 	f := &Flow{
-		Term:  NewTerminal(strings.NewReader("\n\ny\n"), &out),
+		// Input: existing flow answers, then the join Server address, the
+		// documented codex role defaults confirm, and a blank first-repository
+		// answer (none).
+		Term:  NewTerminal(strings.NewReader("\n\ny\nhttp://127.0.0.1:8787\n\n\n"), &out),
 		Hooks: hooks,
 		Auth:  auth,
 		CWD:   root,
@@ -169,7 +172,7 @@ func TestAuthorizationSkippedInCheckOnly(t *testing.T) {
 	}
 	var out bytes.Buffer
 	f := &Flow{
-		Term:      NewTerminal(strings.NewReader("\n\n"), &out),
+		Term:      NewTerminal(strings.NewReader("\n\n\n"), &out),
 		Hooks:     readyComponentHooks(),
 		Auth:      auth,
 		CWD:       root,
@@ -215,7 +218,7 @@ func TestAuthorizationCancellationStopsBeforeRemainingStepsAndKeepsConfig(t *tes
 	}
 	var out bytes.Buffer
 	f := &Flow{
-		Term:  NewTerminal(strings.NewReader("\n\n"), &out),
+		Term:  NewTerminal(strings.NewReader("\n\n\n"), &out),
 		Hooks: readyComponentHooks(),
 		Auth:  auth,
 		CWD:   root,
@@ -263,7 +266,7 @@ func TestAuthorizationStepReportedCancelledIsReturnedAsCancelled(t *testing.T) {
 		},
 	}
 	var out bytes.Buffer
-	f := &Flow{Term: NewTerminal(strings.NewReader("\n\n"), &out), Hooks: readyComponentHooks(), Auth: auth, CWD: root}
+	f := &Flow{Term: NewTerminal(strings.NewReader("\n\n\n"), &out), Hooks: readyComponentHooks(), Auth: auth, CWD: root}
 	if _, err := f.Run(context.Background()); !errors.Is(err, ErrCancelled) {
 		t.Fatalf("err = %v, want ErrCancelled\n%s", err, out.String())
 	}
@@ -365,7 +368,7 @@ func TestAuthorizationMissingStepIsIncompleteAndWithholdsStartup(t *testing.T) {
 		},
 	}
 	var out bytes.Buffer
-	f := &Flow{Term: NewTerminal(strings.NewReader("\n\n"), &out), Hooks: readyComponentHooks(), Auth: auth, CWD: root}
+	f := &Flow{Term: NewTerminal(strings.NewReader("\n\n\n"), &out), Hooks: readyComponentHooks(), Auth: auth, CWD: root}
 	if _, err := f.Run(context.Background()); err != nil {
 		t.Fatalf("Run: %v\n%s", err, out.String())
 	}

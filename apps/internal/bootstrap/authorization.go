@@ -290,11 +290,16 @@ func (f *Flow) componentsReady(ctx context.Context, fctx *Context, results []Che
 		WriteStartupCommands(f.Term.Out, fctx.Root, fctx.Choices, results)
 		return nil
 	}
+	inputs, err := f.collectInitInputs(ctx, fctx)
+	if err != nil {
+		return err
+	}
 	authResults := f.Auth.Run(ctx, AuthRequest{
-		Context:      fctx,
-		Results:      results,
-		AfterPrepare: afterPrepare,
-		Term:         f.Term,
+		Context:          fctx,
+		Results:          results,
+		AfterPrepare:     afterPrepare,
+		Term:             f.Term,
+		InitConfigInputs: inputs,
 	})
 	f.AuthResults = authResults
 	fmt.Fprintln(f.Term.Out, "\nAuthorization:")
