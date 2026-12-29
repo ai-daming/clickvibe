@@ -102,9 +102,9 @@ type Server struct {
 	// never see each other's attempts.
 	deskFlightMu sync.Mutex
 	deskFlight   map[string]int
-	projects          map[string]p.Project // read-only after New
-	hosts             map[string]p.Host
-	board             bool
+	projects     map[string]p.Project // read-only after New
+	hosts        map[string]p.Host
+	board        bool
 	// consoleLogin is the Web Console's optional in-site login gate (#995).
 	// It defaults to false; cmd enables it only when the configuration
 	// explicitly opts in with both admin credentials present.
@@ -119,17 +119,19 @@ type Server struct {
 	// of the per-project decision lock and the keyed issue locks. Lock
 	// order is keyed issue lock, then project compatibility gate, then
 	// repository refresh lock, then leases — never reverse.
-	locks     map[string]*projectLock
-	keyLocks  keyedLocks
-	repoLocks sync.Map // repository path -> *sync.Mutex
-	cursorMu  sync.Mutex
-	cursor    int
-	laneTurn  bool // the last handed-out job was a queue verification
-	waitsMu   sync.Mutex
-	waits     map[string]waitNote // most recent admission failure, display only
-	leases    sync.Mutex
-	active    map[string]*lease
-	archive   sync.Mutex
+	locks      map[string]*projectLock
+	keyLocks   keyedLocks
+	repoLocks  sync.Map // repository path -> *sync.Mutex
+	cursorMu   sync.Mutex
+	cursor     int
+	laneTurn   bool // the last handed-out job was a queue verification
+	waitsMu    sync.Mutex
+	waits      map[string]waitNote // most recent admission failure, display only
+	envMu      sync.Mutex
+	envRunners map[string]envRunnerFact // latest authenticated poll environment per runner, #1027
+	leases     sync.Mutex
+	active     map[string]*lease
+	archive    sync.Mutex
 	// auditMu serializes the durable audit preservation spool and its
 	// recovery; lock order is auditMu -> archive, never the reverse.
 	auditMu sync.Mutex
@@ -236,7 +238,7 @@ type Server struct {
 func (s *Server) EnableConsoleLogin() { s.consoleLogin = true }
 
 func New(root string, projects []p.Project, hosts map[string]p.Host, board bool) (*Server, error) {
-	s := &Server{waits: map[string]waitNote{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}, subs: map[[2]string][]*eventStream{}, segMaxOriginal: segMaxOriginalDef, verify: verifyTable{records: map[string]map[string]*verifyRecord{}}}
+	s := &Server{waits: map[string]waitNote{}, envRunners: map[string]envRunnerFact{}, root: root, hosts: hosts, projects: map[string]p.Project{}, board: board, now: time.Now, active: map[string]*lease{}, locks: map[string]*projectLock{}, runners: map[string]runnerRecord{}, subs: map[[2]string][]*eventStream{}, segMaxOriginal: segMaxOriginalDef, verify: verifyTable{records: map[string]map[string]*verifyRecord{}}}
 	// #644: register for the on-demand segment retrieval hook so readers
 	// can fetch an offloaded copy by original identity.
 	tierServers.Store(filepath.Clean(root), s)
@@ -402,10 +404,12 @@ func (s *Server) owner(name, id string) string {
 // waitNote is the display-only note a failed claim admission left behind:
 // the redacted one-line reason and, when the failure was a real dependency
 // wait, the raw references the item is actually waiting on (normalized to
-// the blocked_by format once, at write time).
+// the blocked_by format once, at write time). at stamps the write for the
+// env-block generation binding (#1027); it is memory-only like the note.
 type waitNote struct {
 	text       string
 	waitingFor []string
+	at         time.Time
 }
 
 // waitNote returns the whole display note under one lock, so the reason
@@ -419,7 +423,7 @@ func (s *Server) waitNote(name, id string) waitNote {
 
 func (s *Server) setWait(name, id, text string) {
 	s.waitsMu.Lock()
-	s.waits[hash(name, id)] = waitNote{text: text}
+	s.waits[hash(name, id)] = waitNote{text: text, at: s.now()}
 	s.waitsMu.Unlock()
 }
 
@@ -430,7 +434,7 @@ func (s *Server) setWait(name, id, text string) {
 func (s *Server) setBlockedWait(pr p.Project, id, text string, refs []string) {
 	normalized := s.normRefs(pr, refs, id)
 	s.waitsMu.Lock()
-	s.waits[hash(pr.Name, id)] = waitNote{text: text, waitingFor: normalized}
+	s.waits[hash(pr.Name, id)] = waitNote{text: text, waitingFor: normalized, at: s.now()}
 	s.waitsMu.Unlock()
 }
 
@@ -452,15 +456,28 @@ func (s *Server) ownership(name, id string) (string, bool, string) {
 }
 
 func (s *Server) ownedLease(name, id string) (string, lease) {
+	return s.issueLease(name, id, false)
+}
+
+// issueLease can retain an expired or released lease for its unsettled
+// timing. Its empty key still indicates that there is no live owner.
+func (s *Server) issueLease(name, id string, includeStopped bool) (string, lease) {
 	s.leases.Lock()
 	defer s.leases.Unlock()
 	now := s.now()
+	var stopped lease
 	for k, l := range s.active {
-		if l.matchesIssue(name, id) && !l.Released && now.Before(l.Until) {
+		if !l.matchesIssue(name, id) {
+			continue
+		}
+		if !l.Released && now.Before(l.Until) {
 			return k, *l
 		}
+		if includeStopped && leaseHasTiming(l) && l.Until.After(stopped.Until) {
+			stopped = *l
+		}
 	}
-	return "", lease{}
+	return "", stopped
 }
 func (s *Server) current(key string, renew bool) (p.Job, error) {
 	l, err := s.currentLease(key, renew)
@@ -509,9 +526,31 @@ func (s *Server) locked(ctx context.Context, key string) (p.Job, func(), error) 
 	if err != nil {
 		return p.Job{}, nil, err
 	}
-	if _, err := s.current(key, false); err != nil {
+	cur, err := s.currentLease(key, false)
+	if err != nil {
 		unlock()
 		return p.Job{}, nil, err
+	}
+	// A claim-bound write (progress, review round, spec, proposal, lead
+	// comment) shares the same settled-round gate as Finish (#1024 F2): a
+	// lease residue whose decision already ended the round must not write
+	// business state just because its leftover lease file still looks live.
+	// Queue leases keep their own lane path and are not judged here.
+	if cur.Job.Queue == nil {
+		pr, ok := s.projects[cur.Job.Project.Name]
+		if !ok || pr.Path != cur.Job.Project.Path {
+			unlock()
+			return p.Job{}, nil, ErrStale
+		}
+		d, derr := readDecision(ctx, pr, cur.Job.Issue.ID)
+		if derr != nil {
+			unlock()
+			return p.Job{}, nil, derr
+		}
+		if leaseRoundEnded(d, cur) {
+			unlock()
+			return p.Job{}, nil, ErrStale
+		}
 	}
 	return j, unlock, nil
 }
@@ -609,7 +648,11 @@ func (s *Server) Item(ctx context.Context, name, id string) (p.Item, error) {
 	if err != nil {
 		return p.Item{}, err
 	}
-	it, _, _ := s.liveItemWithLease(ctx, name, issue, d)
+	it, d2, l := s.liveItemWithLease(ctx, name, issue, d)
+	// #1027 binding point: the additive environment-block projection, the
+	// same one itemStatusRows attaches for the list — the single-issue desk
+	// query behind GET discussion and the channel item reads carries it too.
+	it.EnvBlock = s.envBlockForItem(ctx, name, issue, &it, &d2, &l)
 	return it, nil
 }
 func (s *Server) item(n string, i p.Issue, d decision) p.Item {
@@ -621,7 +664,7 @@ func (s *Server) item(n string, i p.Issue, d decision) p.Item {
 // the single lease snapshot it rendered, so a list's runtime projection agrees
 // with the run clock shown on the same item instead of reading the lease twice.
 func (s *Server) itemWithLease(n string, i p.Issue, d decision) (p.Item, decision, lease) {
-	_, l := s.ownedLease(n, i.ID)
+	_, l := s.issueLease(n, i.ID, true)
 	return s.displayItemFor(n, i, d, l), d, l
 }
 
@@ -635,6 +678,21 @@ func (s *Server) displayItemFor(n string, i p.Issue, d decision, l lease) p.Item
 		d.Hold = "paused"
 		d.clearResult()
 		d.Detail = "接入前已存在的工单，确认交办后可恢复执行。"
+	}
+	if l.Released {
+		// A release inside its visibility window keeps the release-transition
+		// rendering — the Team stays, running stays — while the settled round
+		// timing still lands on the item (#1070). Only an expired claim loses
+		// its lease render: the lease has left the Teams, so the issue is
+		// claimable again and must not stay in the running column (#982).
+		it := s.displayItem(n, i, d, l)
+		projectItemRun(&it, d, &l, s.now(), false)
+		return it
+	}
+	if l.Job.Claim != "" && !s.now().Before(l.Until) {
+		it := s.displayItem(n, i, d, lease{})
+		projectItemRun(&it, d, &l, s.now(), false)
+		return it
 	}
 	return s.displayItem(n, i, d, l)
 }
@@ -650,11 +708,11 @@ func (s *Server) liveItemWithLease(ctx context.Context, n string, i p.Issue, d d
 	}
 	refs, err := s.openBlockers(ctx, s.projects[n], i)
 	if err != nil {
-		it.Detail = waitUnknownEligibilityLine(d.Wait)
+		it.Detail = s.waitUnknownEligibilityLine(d.Wait)
 		it.WaitKind, it.WaitNext, it.WaitText = "", nil, ""
 	} else if len(refs) != 0 {
 		i.OpenBlockers = refs
-		it = s.displayItem(n, i, d, l)
+		it = s.displayItemFor(n, i, d, l)
 	}
 	s.resolveItemQuestion(ctx, n, &it)
 	return it, d, l
@@ -706,7 +764,7 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 		// The schedule is stored, while the explanation reflects findings
 		// from the current admission read.
 		x.Status = "blocked"
-		x.Detail = waitEligibilityDetail(s.projects[n], i, d.Wait, nil)
+		x.Detail = s.waitEligibilityDetail(s.projects[n], i, d.Wait, nil)
 	case autoWaiting(&d):
 		// A persisted auto-wait — running, or already due but not yet
 		// re-scheduled — reads as an automatic wait with its absolute next
@@ -727,8 +785,13 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 			next := d.Wait.Next.UTC()
 			x.WaitNext = &next
 		}
-		x.Detail = waitLine(d.Wait)
-		x.WaitText = renderWaitLine(d.Wait, true)
+		if d.Wait.Capability != nil {
+			x.Detail = s.capabilityWaitDetail(d.Wait)
+			x.WaitText = s.capabilityWaitText(d.Wait)
+		} else {
+			x.Detail = waitLine(d.Wait)
+			x.WaitText = renderWaitLine(d.Wait, true)
+		}
 	case reconcilingDelivery(&d, i):
 		// The receipt scan still owns the next action, even between a
 		// failed write and its first read-back after a restart.
@@ -822,30 +885,10 @@ func (s *Server) displayItem(n string, i p.Issue, d decision, l lease) p.Item {
 	view.Result = x.Result
 	summary := progress(view, l.snapshot, l.observed, d.Rounds)
 	x.Progress = &summary
-	// Run timing (issue #677): the settled total is authoritative even
-	// outside the running view (a closed or parked card keeps its total);
-	// the current round's closed segments ride on the live lease and the
-	// open segment's start only exists while execution is real — never in
-	// the starting phase, never while a Lead question holds the clock. A
-	// corrupt negative total clamps to 0 and a missing start leaves
-	// RunStartedAt unset — readers fall back to RunSeconds alone.
-	x.RunSeconds = d.RunSeconds
-	if x.RunSeconds < 0 {
-		x.RunSeconds = 0
-	}
-	if l.Job.Claim != "" && !l.Released && s.now().Before(l.Until) && d.RunSettled != l.runToken() {
-		if l.RunSeconds > 0 {
-			x.RunSeconds += l.RunSeconds
-		}
-		if (view.Status == "running" || view.Status == "queue") && leaseExecuting(&l) {
-			if start := runOpenStart(&l); !start.IsZero() {
-				start = start.UTC()
-				x.RunStartedAt = &start
-			}
-		}
-	}
+	projectItemRun(&x, d, &l, s.now(), view.Status == "running" || view.Status == "queue")
 	return x
 }
+
 // itemStatusRows is the shared status projection behind both Items and
 // ItemStatuses: host list, decision and lease facts per visible issue, plus
 // the already-read runtime inputs the statistics wiring consumes. It never
@@ -875,6 +918,10 @@ func (s *Server) itemStatusRows(ctx context.Context, name string) ([]p.Item, []i
 		for _, i := range issues {
 			it, d, l := s.liveItemWithLease(ctx, n, i, records[decisionRef(i.ID)])
 			it.PreEnrollment = historical(i, at)
+			// #1027 binding point: the additive environment-block projection.
+			// A nil result keeps the item exactly as before; the projections
+			// live in envblock_claim.go / envblock_verify.go (downstream).
+			it.EnvBlock = s.envBlockForItem(ctx, n, i, &it, &d, &l)
 			items = append(items, it)
 			rows = append(rows, itemRuntimeRow{project: n, issue: i.ID, d: d, l: l})
 		}
@@ -1282,13 +1329,11 @@ func (s *Server) projectBase(ctx context.Context, pr p.Project) (string, error) 
 	return tip, nil
 }
 
-func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decision) (p.Job, error) {
+func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decision, base string) (p.Job, error) {
 	i.CreatedAt = i.CreatedAt.UTC()
 	h := s.hosts[pr.Name]
-	base, e := s.projectBase(ctx, pr)
-	if e != nil {
-		return p.Job{}, e
-	}
+	// base arrives from the claim gate's single per-candidate read; the
+	// caller owns the transient-failure handling.
 	// The dispatch-time platform match (#1022) below derives its facts
 	// here, at the gate itself, against the exact tree the checks will run
 	// on — the selected baseline for fresh work, the resumed candidate's
@@ -1381,7 +1426,10 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	// travel with it, and so does the issue's full review history, so the
 	// new Lead and Reviewer can judge what a change invalidated, what
 	// previous reviewers found, and what is still unresolved.
-	job := p.Job{PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, BranchMissing: branchMissing, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Rounds: d.Rounds, Board: s.board}
+	job := p.Job{Platforms: s.onlinePlatforms(), PriorPR: old, Claim: token(), Project: pr, Issue: i, Digest: digest(i), Branch: b, Base: base, Head: head, BranchMissing: branchMissing, Spec: d.Spec, SpecDigest: d.SpecDigest, Handoff: d.Handoff, Rounds: d.Rounds, Board: s.board}
+	if d.Wait != nil && d.Wait.Stage == p.WaitStagePlatform {
+		job.NativeCheck = d.Wait.Reason
+	}
 	job.ProgressFormat, _ = ctx.Value(claimProgressFormatKey{}).(string)
 	// Read and reconcile the saved ref while dispatch still holds issue
 	// authority, before an incompatible Runner could replace a retained lease.
@@ -1402,7 +1450,10 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	job.FeedbackHuman = humanFeedbackDigest(i.ID, comments)
 	// Archived-approval resume is only offered when no new development
 	// progress exists: saved progress is work the old approval never judged.
-	if jp == nil {
+	// A publication mismatch needs the Lead to inspect the divergence.
+	// Replaying archived approval would simply retry the same write.
+	repair := d.PublicationMismatch != nil && *d.PublicationMismatch == publicationKey(b, head, base, old)
+	if jp == nil && !repair {
 		s.offerResume(ctx, &job, d)
 	}
 	// The complete receipt keeps its precedence: while it resumes, the job
@@ -1413,7 +1464,7 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	// against the actual recovery candidate and names it only when that
 	// basis still verifies; an unverifiable basis takes the ordinary flow
 	// (#820).
-	if job.ResumeEvidence == "" {
+	if job.ResumeEvidence == "" && !repair {
 		s.offerRecovery(ctx, &job, jp, d)
 	}
 	// The last gate before the new lease (#1022): only the proved hard
@@ -1427,6 +1478,7 @@ func (s *Server) prepare(ctx context.Context, pr p.Project, i p.Issue, d decisio
 	if reason := platformDispatchBlock(s.claimEnvironment(ctx, pr, i.ID, base, head, false), plat, declared); reason != "" {
 		return p.Job{}, errPlatformBlocked(reason)
 	}
+	s.offerArchivedArtifacts(ctx, &job)
 	return job, nil
 }
 func (s *Server) Act(ctx context.Context, a p.Action) error {
@@ -1498,7 +1550,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			return e
 		}
 		if a.QuestionID != "" {
-			optionReuse, e = s.verifyOptionReply(pr.Name, i.ID, a, cs)
+			optionReuse, e = s.verifyOptionReply(pr.Name, i.ID, a, cs, &d)
 			if e != nil {
 				return e
 			}
@@ -1514,9 +1566,11 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			// A stale wait identity on a Web reply is a locally decidable
 			// conflict, never an unknown outcome: map it to the reply-guard
 			// sentinel so the transport layers answer 409 (refresh and
-			// re-decide) instead of a generic failure. Other sources keep
-			// the plain refusal unchanged.
-			if a.Source == "web" && a.Action == "reply" {
+			// re-decide) instead of a generic failure. A clicked option
+			// (#1065) is equally a decidable conflict whatever channel it
+			// arrives from — the card click must refresh, not retry — so it
+			// maps too. Other sources keep the plain refusal unchanged.
+			if (a.Source == "web" || a.QuestionID != "") && a.Action == "reply" {
 				return fmt.Errorf("%w（%s）", p.ErrReplyConflict, e)
 			}
 			return e
@@ -1525,7 +1579,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 	if a.ExpectedStatus != "" {
 		if status := s.item(pr.Name, i, d).Status; a.ExpectedStatus != status {
 			e := s.refuseEffect(a, "工单状态已变化，请核对最新状态", "当前状态 "+status)
-			if a.Source == "web" && a.Action == "reply" {
+			if (a.Source == "web" || a.QuestionID != "") && a.Action == "reply" {
 				return fmt.Errorf("%w（%s）", p.ErrReplyConflict, e)
 			}
 			return e
@@ -1573,6 +1627,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			d.Hold = ""
 			d.clearResult()
 			d.Wait = nil
+			d.EnvGap = nil
 			if err := d.save(ctx, pr, i.ID); err != nil {
 				return err
 			}
@@ -1586,6 +1641,11 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		return s.recover(ctx, pr, i, &d)
 	}
 	switch a.Action {
+	case p.ActionEnvReverify:
+		// The settled state rides the result-returning entry; the ordinary
+		// switch only needs the error.
+		_, err := s.envReverifyAction(ctx, a)
+		return err
 	case "adopt_body", "reject_body":
 		if d.Proposal == nil {
 			return s.refuseBodyConflict(a, "没有待确认的正文修改提案", "当前没有待确认提案")
@@ -1694,8 +1754,9 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		if a.Action == "cancel" {
 			d.Hold = "cancelled"
 			d.Wait = nil
+			d.EnvGap = nil
 		} else if d.Wait != nil {
-			d.Detail = manualWaitPauseLine(d.Wait, a.Text)
+			d.Detail = s.manualWaitPauseLine(d.Wait, a.Text)
 		}
 		d.resetQueueFailures()
 		d.CIFixes = 0
@@ -1804,6 +1865,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			// An explicit human reply clears any model-service wait.
 			if d.Wait != nil {
 				d.Wait = nil
+				d.EnvGap = nil
 				if err := d.save(ctx, pr, i.ID); err != nil {
 					return err
 				}
@@ -1820,6 +1882,7 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 			// schedule, and the next failure arms a fresh chain.
 			d.resetQueueFailures()
 			d.Wait = nil
+			d.EnvGap = nil
 			if d.Delivery.Pending == "gate" {
 				// A pause of the pre-approval CI gate resumes through the gate
 				// itself, never straight into approval: the recovery re-reads
@@ -1876,7 +1939,9 @@ func (s *Server) Act(ctx context.Context, a p.Action) error {
 		d.Delivery = nil
 		d.resetQueueFailures()
 		d.CIFixes = 0
+		d.PublicationMismatch = nil
 		d.Wait = nil
+		d.EnvGap = nil
 		laneClear(&d)
 	default:
 		return fmt.Errorf("unknown action %q", a.Action)

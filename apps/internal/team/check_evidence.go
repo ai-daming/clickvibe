@@ -709,6 +709,10 @@ func (t *team) runCheckEvidenceWith(build isolatedCommand, ctx context.Context, 
 		finish(CheckFailed, t.checkDiagnostic("locked dependency preflight failed before the check started: "+err.Error()), false, nil, "", nil)
 		return "", errors.New(t.checkDiagnostic("locked dependency preflight failed: " + err.Error()))
 	}
+	if testRun != nil && testRun.planFile != "" {
+		// The validated plan is a read-only input outside the check's writable roots.
+		checkCtx = withToolReadGrants(ctx, toolResult.Selections, testRun.planFile)
+	}
 	cmd, waitStarted, err := build(checkCtx, launchArgv, wt, writable, append(overrideEnv(checkBaseEnv(), toolEnv), append(env, stageEnv...)...), false)
 	if err != nil {
 		startFailure(err)

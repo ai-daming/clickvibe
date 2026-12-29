@@ -157,3 +157,100 @@ func (h *lostClose) Close(context.Context, string) error {
 	h.closes++
 	return errors.New("receipt lost")
 }
+
+// A second baseline advance after the competing merge must keep the
+// newer local work while making an ordinary PR push a fast-forward.
+func TestAutomaticDeliveryOlderEquivalentMerge(t *testing.T) {
+	s, f, pr, _ := setup(t, false)
+	j, _ := ready(t, s)
+	git := func(args ...string) string { return gitTest(t, pr.Path, args...) }
+	tree := git("rev-parse", seed.head+"^{tree}")
+	merge := func(msg string) string { return git("commit-tree", tree, "-p", seed.head, "-p", j.Base, "-m", msg) }
+	older, remote := merge("local"), merge("remote")
+	blob := git("hash-object", "-w", "--stdin")
+	git("update-index", "--add", "--cacheinfo", "100644,"+blob+",later.txt")
+	newerTree := git("write-tree")
+	local := git("commit-tree", newerTree, "-p", older, "-m", "later work")
+	ref := "refs/heads/" + j.Branch
+	git("update-ref", ref, local)
+	tip := p.PR{ID: "pr", Branch: j.Branch, Head: remote}
+	got, err := alignMerge(t.Context(), pr, f, j.Branch, local, tip)
+	if err != nil || git("show", "-s", "--format=%T %P", got) != newerTree+" "+local+" "+remote || git("rev-parse", ref) != got {
+		t.Fatalf("lost later work or remote ancestry: %s %v", got, err)
+	}
+	again, err := alignMerge(t.Context(), pr, f, j.Branch, got, tip)
+	if err != nil || again != got {
+		t.Fatalf("already integrated: %s %v", again, err)
+	}
+}
+
+func TestAutomaticDeliveryAdvancedBaseline(t *testing.T) {
+	s, f, pr, _ := setup(t, false)
+	j, _ := ready(t, s)
+	g := func(args ...string) string { return gitTest(t, pr.Path, args...) }
+	tree := g("rev-parse", seed.head+"^{tree}")
+	old := g("commit-tree", tree, "-p", j.Base, "-m", "old base")
+	remote := g("commit-tree", tree, "-p", seed.head, "-p", old, "-m", "PR")
+	blob := g("hash-object", "-w", "--stdin")
+	g("update-index", "--add", "--cacheinfo", "100644,"+blob+",later")
+	newer := g("write-tree")
+	base := g("commit-tree", newer, "-p", old, "-m", "base moved")
+	local := g("commit-tree", newer, "-p", seed.head, "-p", base, "-m", "local")
+	ref := "refs/heads/" + j.Branch
+	g("update-ref", ref, local)
+	tip := p.PR{ID: "pr", Branch: j.Branch, Head: remote, Base: base}
+	// Same parents with a manual addition must not pass the clean-merge proof,
+	// even if the later candidate already contains the added file.
+	edited := tip
+	edited.Head = g("commit-tree", newer, "-p", seed.head, "-p", old, "-m", "manual edit")
+	if got, err := alignMerge(t.Context(), pr, f, j.Branch, local, edited); err != nil || got != local || g("rev-parse", ref) != local {
+		t.Fatalf("accepted edited merge: %s %v", got, err)
+	}
+	got, err := alignMerge(t.Context(), pr, f, j.Branch, local, tip)
+	if err != nil || g("show", "-s", "--format=%T %P", got) != newer+" "+local+" "+remote || g("rev-parse", ref) != got {
+		t.Fatalf("missing alignment: %s %v", got, err)
+	}
+	// A normal push must advance the old remote without force.
+	origin := t.TempDir()
+	gitTest(t, origin, "init", "--bare")
+	g("push", origin, remote+":"+ref)
+	g("push", origin, got+":"+ref)
+	if gitTest(t, origin, "rev-parse", ref) != got {
+		t.Fatal("remote did not advance")
+	}
+}
+
+func TestAutomaticDeliveryRepeatedPublication(t *testing.T) {
+	s, f, pr, _ := setup(t, false)
+	ctx := t.Context()
+	j, r := ready(t, s)
+	remote := gitTest(t, pr.Path, "commit-tree", "HEAD^{tree}", "-p", j.Base, "-m", "remote edit")
+	s.hosts[pr.Name] = &concurrentMergeHost{f, remote}
+	if err := s.Finish(ctx, j.Claim, r); err != nil {
+		t.Fatal(err)
+	}
+	next := waitClaim(t, s)
+	if next.Handoff == nil || next.Recovery != nil || next.ResumeEvidence != "" {
+		t.Fatal("expected independent repair")
+	}
+	if err := s.Finish(ctx, next.Claim, r); err != nil {
+		t.Fatal(err)
+	}
+	d := readDecisionOr(t, ctx, pr, j.Issue.ID)
+	if d.Hold != "paused" || d.Delivery != nil || d.Handoff == nil || !strings.Contains(d.Detail, remote[:8]) || f.merges != 0 {
+		t.Fatalf("loop: %s %s", d.Hold, d.Detail)
+	}
+	if blocked, err := s.Claim(ctx); err != nil || blocked.Claim != "" {
+		t.Fatal("paused issue reclaimed", err)
+	}
+	if err := s.Act(ctx, p.Action{Project: pr.Name, Issue: j.Issue.ID, Action: "resume", RequestID: "resume-publication"}); err != nil {
+		t.Fatal(err)
+	}
+	resumed := waitClaim(t, s)
+	if err := s.Finish(ctx, resumed.Claim, r); err != nil {
+		t.Fatal(err)
+	}
+	if d := readDecisionOr(t, ctx, pr, j.Issue.ID); d.Hold != "" || d.PublicationMismatch == nil {
+		t.Fatal("manual recovery did not reset the streak")
+	}
+}

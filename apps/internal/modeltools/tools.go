@@ -76,6 +76,7 @@ type Handler struct {
 
 type Endpoint struct {
 	Args, Env []string
+	ReadFile  string // Temporary config or extension owned by this endpoint until Close.
 	URL       string
 	Close     func()
 }
@@ -98,7 +99,7 @@ func (s Handler) Start(dir string, argv []string) (*Endpoint, error) {
 
 	path := "/mcp/" + rand.Text()
 	url := "http://" + ln.Addr().String() + path
-	args, env, cleanup, err := s.advertise(argv, dir, url)
+	args, env, file, cleanup, err := s.advertise(argv, dir, url)
 	if err != nil {
 		cleanup()
 		ln.Close()
@@ -109,7 +110,7 @@ func (s Handler) Start(dir string, argv []string) (*Endpoint, error) {
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 15 * time.Second}
 	go server.Serve(ln)
 
-	return &Endpoint{Args: args, Env: env, URL: url, Close: func() { _ = server.Close(); _ = ln.Close(); cleanup() }}, nil
+	return &Endpoint{Args: args, Env: env, ReadFile: file, URL: url, Close: func() { _ = server.Close(); _ = ln.Close(); cleanup() }}, nil
 }
 
 type rpcRequest struct {
@@ -202,15 +203,16 @@ func (s Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // advertise configures native tools for the CLI. Wrapper CLIs may use the
 // same ephemeral MCP transport through the two environment variables.
-func (s Handler) advertise(argv []string, dir, url string) ([]string, []string, func(), error) {
+func (s Handler) advertise(argv []string, dir, url string) ([]string, []string, string, func(), error) {
+	var path string
 	cleanup := func() {}
 	if len(argv) == 0 {
-		return nil, nil, cleanup, fmt.Errorf("missing model command")
+		return nil, nil, "", cleanup, fmt.Errorf("missing model command")
 	}
 	args := append([]string(nil), argv...)
 	raw, e := json.Marshal(s.Definitions)
 	if e != nil {
-		return nil, nil, cleanup, e
+		return nil, nil, "", cleanup, e
 	}
 	env := []string{"CLICKVIBE_MCP=" + url, "CLICKVIBE_TOOLS=" + string(raw)}
 	// The per-CLI injection keys on the same shared recognition as the
@@ -220,21 +222,21 @@ func (s Handler) advertise(argv []string, dir, url string) ([]string, []string, 
 	case "claude":
 		for _, d := range s.Definitions {
 			if !protocol.ValidToolName(d.Name) {
-				return nil, nil, cleanup, fmt.Errorf("invalid tool name %q", d.Name)
+				return nil, nil, "", cleanup, fmt.Errorf("invalid tool name %q", d.Name)
 			}
 		}
 		f, e := os.CreateTemp(dir, "clickvibe-*.json")
 		if e != nil {
-			return nil, nil, cleanup, e
+			return nil, nil, "", cleanup, e
 		}
-		path := f.Name()
+		path = f.Name()
 		cleanup = func() { os.Remove(path) }
 		if e = json.NewEncoder(f).Encode(map[string]any{"mcpServers": map[string]any{"clickvibe": map[string]string{"type": "http", "url": url}}}); e != nil {
 			f.Close()
-			return nil, nil, cleanup, e
+			return nil, nil, "", cleanup, e
 		}
 		if e = f.Close(); e != nil {
-			return nil, nil, cleanup, e
+			return nil, nil, "", cleanup, e
 		}
 		prefix := []string{args[0], "--mcp-config", path}
 		if len(s.Definitions) > 0 {
@@ -257,16 +259,16 @@ func (s Handler) advertise(argv []string, dir, url string) ([]string, []string, 
 	case "pi":
 		f, e := os.CreateTemp(dir, "clickvibe-*.mjs")
 		if e != nil {
-			return nil, nil, cleanup, e
+			return nil, nil, "", cleanup, e
 		}
-		path := f.Name()
+		path = f.Name()
 		cleanup = func() { _ = os.Remove(path) }
 		_, e = f.Write(extension)
 		if closeErr := f.Close(); e == nil {
 			e = closeErr
 		}
 		if e != nil {
-			return nil, nil, cleanup, e
+			return nil, nil, "", cleanup, e
 		}
 		var names []string
 		for _, tool := range s.Definitions {
@@ -285,5 +287,5 @@ func (s Handler) advertise(argv []string, dir, url string) ([]string, []string, 
 			env = append(env, "CLICKVIBE_STEER=1")
 		}
 	}
-	return args, env, cleanup, nil
+	return args, env, path, cleanup, nil
 }

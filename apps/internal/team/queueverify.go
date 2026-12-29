@@ -94,6 +94,7 @@ func QueueVerify(ctx context.Context, job protocol.Job, models protocol.Models, 
 		return protocol.Result{}, err
 	}
 	defer func() {
+		forgetClone(wt)
 		_ = os.RemoveAll(wt)
 	}()
 

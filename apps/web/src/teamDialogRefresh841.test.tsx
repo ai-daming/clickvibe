@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import Workspace from './components/Workspace'
 import type { Item } from './api/types'
@@ -58,6 +58,52 @@ function collaboration(issue: string) {
 }
 
 describe('#841 team dialog lifecycle on same-selection refresh', () => {
+  it('keeps a paused discussion clock when an older running list response arrives', async () => {
+    stubWide()
+    const start = new Date(Date.now() - 120_000).toISOString()
+    const running = makeItem({
+      project: 'demo', issue: { id: '42', title: 'Review target', body: '' },
+      status: 'running', run_seconds: 600, run_started_at: start,
+    })
+    const waiting: Item = {
+      ...running, question_id: 'q1', run_seconds: 660, run_started_at: undefined,
+    }
+    const conv = makeConv({ id: 'c42', project: 'demo', issue_id: '42' })
+    let sendOldList!: (response: Response) => void
+    const oldList = new Promise<Response>((resolve) => { sendOldList = resolve })
+    let listRequests = 0
+    vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+      const url = new URL(path, 'http://localhost')
+      switch (url.pathname) {
+        case '/api/projects': return jsonResponse({ projects: ['demo'], model_enabled: true })
+        case '/api/conversations': return jsonResponse({ conversations: [conv] })
+        case '/api/conversations/c42': return jsonResponse(conv)
+        case '/api/items/runtime': return jsonResponse({ items: [] })
+        case '/api/items':
+          listRequests++
+          return oldList
+        case '/api/issues/discussion': return jsonResponse({ item: waiting, messages: [] })
+        case '/api/logs/collaboration': return jsonResponse(collaboration('42'))
+        case '/api/status': return jsonResponse({ projects: [] })
+        default: throw new Error(`unexpected fetch: ${path}`)
+      }
+    }))
+    render(<Workspace />)
+    const button = await openFixtureButton(/#42 已绑定工单/)
+    expect(listRequests).toBeGreaterThan(0)
+    fireEvent.click(button)
+    const rail = await screen.findByTestId('team-rail-summary')
+    await waitFor(() => expect(rail).toHaveTextContent('11 分钟'))
+    await act(async () => sendOldList(jsonResponse({ items: [running] })))
+    expect(rail).toHaveTextContent('11 分钟')
+    fireEvent.click(screen.getByRole('button', { name: '查看团队详情' }))
+    expect(await screen.findByTestId('team-dialog-summary')).toHaveTextContent('11 分钟')
+    fireEvent.mouseDown(screen.getByTestId('team-dialog-backdrop'))
+    fireEvent.click(screen.getByRole('button', { name: '工单列表' }))
+    const row = await screen.findByTestId('ops-item-demo-42')
+    expect(within(row).getByTestId('run-cell')).toHaveTextContent('11m')
+  })
+
   it('keeps the open member detail when an answered question refreshes with a failed discussion read, and closes on a real switch', async () => {
     stubWide()
     const item42 = makeItem({
@@ -140,7 +186,10 @@ describe('#841 team dialog lifecycle on same-selection refresh', () => {
     const user = userEvent.setup()
     render(<Workspace />)
     await user.click(await openFixtureButton(/#42 Review target/))
-    await user.click(await screen.findByRole('button', { name: 'Answer' }))
+    // Both the chat timeline and the ticket detail pane legally render an
+    // option button; scope to the chat intent like questionOptions833/837.
+    const chat = within(screen.getByRole('region', { name: '对话' }))
+    await user.click(await chat.findByRole('button', { name: 'Answer' }))
     await posted
 
     // While the answer response waits, open the team dialog of this ticket
@@ -156,7 +205,7 @@ describe('#841 team dialog lifecycle on same-selection refresh', () => {
     // The accepted answer refreshes the same conversation: the discussion
     // read fails locally and the list clears question_id. The open member
     // detail survives because the real selection did not change.
-    await waitFor(() => expect(screen.queryByRole('button', { name: 'Answer' })).not.toBeInTheDocument())
+    await waitFor(() => expect(chat.queryByRole('button', { name: 'Answer' })).not.toBeInTheDocument())
     expect(await screen.findByTestId('option-stale-notice')).toHaveTextContent('原问题已刷新')
     expect(screen.getByText(/读取工单讨论失败（demo #42）/)).toBeInTheDocument()
     expect(screen.getByRole('dialog', { name: /成员详情/ })).toHaveTextContent('worker-7')

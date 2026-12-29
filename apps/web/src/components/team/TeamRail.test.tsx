@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { render, screen, within } from '@testing-library/react'
+import { act, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import TeamRail from './TeamRail'
 import { makeGroup, makeMember, makeTeamData } from './testFixtures'
@@ -140,6 +140,34 @@ function busyData() {
 }
 
 describe('TeamRail', () => {
+  it('advances the shared issue clock and stops when a refreshed item has no open segment', () => {
+    vi.useFakeTimers()
+    try {
+      const start = '2026-03-01T02:00:00Z'
+      vi.setSystemTime(new Date(start))
+      const rail = (runStartedAt?: string) => (
+        <TeamRail
+          project="demo"
+          issue="42"
+          data={{ ...busyData(), runSeconds: 600, runStartedAt, runUntil: '2026-03-01T02:01:05Z' }}
+          onOpenTeam={() => {}}
+        />
+      )
+      const { rerender } = render(rail(start))
+      const summary = screen.getByTestId('team-rail-summary')
+      expect(summary).toHaveTextContent('10 分钟')
+      act(() => vi.advanceTimersByTime(60_000))
+      expect(summary).toHaveTextContent('11 分钟')
+      act(() => vi.advanceTimersByTime(60_000))
+      expect(summary).toHaveTextContent('11 分钟')
+      rerender(rail())
+      act(() => vi.advanceTimersByTime(60_000))
+      expect(summary).toHaveTextContent('10 分钟')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('shows issue summary, re-claim groups and every member fact with only the latest action', async () => {
     const user = userEvent.setup()
     const onOpenTeam = vi.fn()

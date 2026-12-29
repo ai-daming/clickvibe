@@ -124,6 +124,7 @@ export interface RuntimeReport {
   first_start?: FirstStart
   start_missing?: StartMissingReason
   runs?: RunFacts[]
+  run_history_incomplete?: boolean
   members?: MemberFacts[]
   usage?: RuntimeUsageReport
   gaps?: LogGapView[]
@@ -173,6 +174,72 @@ export interface ResultFact {
   wait_id?: string
 }
 
+// ---- Issue #1027: environment block facts on the original issue page ----
+// Mirrors protocol.EnvBlock. Optional everywhere: a record without these
+// facts (historical or unaffected) keeps its exact existing rendering.
+// kind distinguishes a real network error from a proved missing tool, an
+// unknown condition, a temporarily offline runner and a hard platform
+// mismatch; a not-yet-claimed issue with no suitable machine is never
+// rendered as a run failure.
+export type EnvBlockKind = 'missing' | 'platform_mismatch' | 'unknown_condition' | 'runner_offline' | 'network_error'
+
+export interface EnvCondition {
+  tool: string
+  required?: string
+  actual?: string
+  satisfied?: boolean
+  // The Runner can prepare this itself: the page says so instead of asking
+  // the user to configure anything by hand.
+  auto_provisionable?: boolean
+  origin?: string
+}
+
+export interface EnvCommand {
+  stage?: string
+  argv?: string[]
+  note?: string
+}
+
+// The in-place re-verify affordance the Server attaches when a re-verify may
+// proceed. Sent back through the existing POST /api/actions with action
+// 'env_reverify'; expected_status/expected_wait_id bind the click to the
+// waiting instance the user saw.
+export interface EnvReverifyOffer {
+  action: string
+  expected_status?: string
+  expected_wait_id?: string
+  // Verify-scope binding: ties the re-verify to the platform-verify record
+  // the user saw. Sent only when present.
+  verify_request_id?: string
+}
+
+export interface EnvVerifyBlock {
+  platform?: string
+  candidates?: string[]
+  commands?: EnvCommand[]
+  untested_reason?: string
+  outcome?: string
+}
+
+export interface EnvBlock {
+  stage: string
+  kind: EnvBlockKind
+  detail?: string
+  commands?: EnvCommand[]
+  conditions?: EnvCondition[]
+  recoverable?: boolean
+  reverify?: EnvReverifyOffer
+  verify?: EnvVerifyBlock
+  updated_at?: string
+}
+
+// Server-side settlement result of an env_reverify action.
+export interface EnvReverifyResult {
+  accepted: boolean
+  state?: string
+  detail?: string
+}
+
 export interface Item {
   question_id?: string
   result?: ResultFact
@@ -195,6 +262,8 @@ export interface Item {
   // is no running clock — fall back to run_seconds alone, never extrapolate
   // without it.
   run_started_at?: string
+  // Optional lease expiry caps the open execution segment.
+  run_until?: string
   // Optional shared runtime facts (#832): the issue's first provable start
   // or why no start is shown (unstarted/unproven/archive-unreadable), and
   // the compact deduplicated issue usage summary. Absent on older servers.
@@ -231,6 +300,7 @@ export interface Item {
   // facts. Open records and older servers omit it — absence is never read
   // as a terminal state.
   outcome?: HistoryOutcome
+  env_block?: EnvBlock
 }
 
 export type HistoryOutcome = 'delivered' | 'closed' | 'cancelled'
@@ -312,6 +382,11 @@ export interface Message {
   // ordinary comments and old servers; never inferred from the question
   // text.
   options?: string[]
+  // #1065: the one option this question recommends, as written in the same
+  // options list. Absent on legacy questions and ordinary comments; the
+  // console never invents a recommendation and renders none when the value
+  // does not match an offered option.
+  recommended_option?: string
   // The question a direct option reply answered. Ordinary handwritten
   // replies omit it.
   question_id?: string
@@ -710,6 +785,52 @@ export interface ApprovalComparisonView {
   manual: ApprovalTrialView
 }
 
+// Issue #1064: observed capability states carried by RunnerSnapshot.
+// 'ready'/'unavailable' are confirmed observations and carry no reason;
+// 'unknown' always carries one fixed safe reason. Absent fields or an
+// absent capabilities block stay unknown (older Runner/Server), never
+// unavailable.
+export type CapabilityState = 'ready' | 'unavailable' | 'unknown'
+export type CapabilityReason = 'probe-failed' | 'probe-unsupported'
+
+// One provider's observed model-login availability (mirrors
+// protocol.ModelLoginCapability). Provider ids are the fixed public set
+// {zhipu, openai, anthropic}; unknown ids are rejected as malformed input.
+export interface ModelLoginCapabilityView {
+  id: string
+  state: CapabilityState
+  reason?: CapabilityReason
+}
+
+// The Intake entry's observed availability (mirrors
+// protocol.IntakeCapability). Its restricted entry id is "intake".
+export interface IntakeCapabilityView {
+  state: CapabilityState
+  reason?: CapabilityReason
+}
+
+// One additional entry's observed availability (mirrors the
+// protocol entries array). The trusted entry id set is fixed; the
+// "intake" entry is only ever carried by the dedicated intake field and
+// is rejected as malformed inside entries.
+export interface EntryCapabilityView {
+  id: string
+  state: CapabilityState
+  reason?: CapabilityReason
+}
+
+// The optional, non-sensitive capability block one online Runner reports
+// with its heartbeat (mirrors protocol.RunnerCapabilities). A missing
+// model_logins list means no login state was reported; an explicit empty
+// list means a successful observation with zero logins. Neither the
+// platform nor Intake is inferred from a missing field.
+export interface RunnerCapabilitiesView {
+  platform?: { goos: string; goarch: string }
+  model_logins?: ModelLoginCapabilityView[]
+  intake?: IntakeCapabilityView
+  entries?: EntryCapabilityView[]
+}
+
 export interface RunnerStatusView {
   id: string
   name?: string
@@ -719,6 +840,10 @@ export interface RunnerStatusView {
   started_at: string
   last_seen: string
   online: boolean
+  // Optional: older Runners and Servers omit it; absence stays unknown,
+  // and the Server omits it for offline Runners. Any value that somehow
+  // reaches an offline card is displayed only as last-reported history.
+  capabilities?: RunnerCapabilitiesView
 }
 
 export interface MemberSnapshotView {

@@ -2,6 +2,7 @@ package team
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -114,6 +115,13 @@ func (t *team) reviewCandidate(ctx context.Context, cand, brief string, carry bo
 	if t.passed != nil && t.passed.sameWork(b) {
 		t.note("lead", fmt.Sprintf("Checks already passed on candidate %s for the same baseline and issue version; reusing their results.", short(cand)))
 	} else if err := t.checks(ctx, wt, "review"); err != nil {
+		// A proved pre-start missing-tool fact cannot be repaired by another
+		// lead turn: the environment wait must reach the lease now, so the
+		// typed error propagates to the run's exit conversion. Every ordinary
+		// check failure keeps the repair loop.
+		if cm, ok := errorsAsCheckMissing(err); ok && t.taskEnvMissingApplies(ctx, cm) {
+			return protocol.Result{}, false, err
+		}
 		t.note("lead", fmt.Sprintf("checks failed on candidate %s: %v", short(cand), err))
 		return protocol.Result{}, false, nil
 	} else {
@@ -168,6 +176,11 @@ func (t *team) reviewObject(ctx context.Context, out operation) (protocol.Result
 	// invitation event and every conclusion.
 	recs, err := t.runReviewerRoster(ctx, roster, out.Summary, "", out.Object)
 	if err != nil {
+		var objectErr *reviewObjectError
+		if errors.As(err, &objectErr) {
+			t.note("lead", fmt.Sprintf("Object review of %s was not started: %v. No invitation or review record was written; correct the archive reference and request the review again.", out.Object, protocol.Diagnostic(err.Error())))
+			return protocol.Result{}, false, nil
+		}
 		return protocol.Result{}, false, err
 	}
 	gap := t.reconcileReviewGap(ctx)

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
 )
@@ -31,7 +32,9 @@ import (
 // launch. Config entries are granted as exact real files only: a manifest
 // entry that resolves to a directory is refused, because directory grants
 // come solely from the independently authorized resource directories and
-// caches (#1015) that already travel in the writable set. For a native
+// caches (#1015) that already travel in the writable set. Native CLI
+// package dependencies and the trusted clone's object store are independent
+// of those identity grants. For a native
 // model CLI launch whose resolved entry provably lies inside the
 // initializer's published managed npm prefix layout, one further exact
 // grant applies: the entry's own verified dependency payload — the
@@ -65,6 +68,22 @@ func sandboxLaunchReadGrants(argv []string, dir string, env []string, identity b
 		return nil, err
 	}
 	grants := []string{exe}
+	if objects, ok := gitReadRoots.Load(dir); ok {
+		grants = append(grants, objects.(string))
+	}
+	if identity && nativeCLIFor(argv) == nativeCLIPi {
+		grants = append(grants, piRuntimeReads(exe, env)...)
+	}
+	if identity && isCodexCLI(argv) {
+		// Standalone Codex starts its own tool and execution helpers.
+		// Grant only regular package files, never a sibling link or directory.
+		bin := filepath.Dir(exe)
+		for _, file := range []string{filepath.Join(bin, "codex-code-mode-host"), filepath.Join(bin, "codex-exec-server"), filepath.Join(filepath.Dir(bin), "codex-package.json")} {
+			if fi, err := os.Lstat(file); err == nil && fi.Mode().IsRegular() {
+				grants = append(grants, file)
+			}
+		}
+	}
 	if identity {
 		if name := nativeCLIFor(argv); name != "" {
 			// The entry's own verified managed npm payload (#1023): read-only,
@@ -189,4 +208,35 @@ func dedupeReadGrants(paths []string) []string {
 // explicit read grants.
 func sandboxArgvReadGrants(argv []string, dir string, writable, readable []string, readOnlyDir bool) ([]string, error) {
 	return sandboxArgvRead(argv, dir, writable, readable, readOnlyDir)
+}
+
+// Bind the trusted source when preparing a shared clone. Its writable
+// objects/info/alternates must never determine sandbox grants.
+var gitReadRoots sync.Map
+
+func sourceGitDir(repo string) string {
+	if info, err := os.Stat(filepath.Join(repo, ".git")); err == nil && info.IsDir() {
+		repo = filepath.Join(repo, ".git")
+	}
+	return repo
+}
+
+func rememberIntegration(repo, wt string) func() {
+	gitReadRoots.Store(wt, sourceGitDir(repo))
+	return func() { forgetClone(wt) }
+}
+
+func rememberClone(repo, wt string) func() {
+	_, loaded := gitReadRoots.LoadOrStore(wt, filepath.Join(sourceGitDir(repo), "objects"))
+	return func() {
+		if !loaded {
+			forgetClone(wt)
+		}
+	}
+}
+
+func forgetClone(wt string) { gitReadRoots.Delete(wt) }
+
+func privateGitEnv(wt string) []string {
+	return append(scrubEnv(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "HOME="+wt)
 }

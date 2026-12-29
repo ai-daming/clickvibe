@@ -32,6 +32,11 @@ type sandboxSystemRead struct {
 }
 
 var sandboxSystemReads = []sandboxSystemRead{
+	{"/private/var/select/developer_dir", true},
+	{"/private/var/select/sh", true},
+	{"/Library/Developer/CommandLineTools", true},
+	{"/Library/Developer/CommandLineTools/usr", false},
+	{"/Library/Developer/CommandLineTools/SDKs", false},
 	{"/usr/lib", false},
 	{"/usr/share", false},
 	{"/System/Library", false},
@@ -41,9 +46,11 @@ var sandboxSystemReads = []sandboxSystemRead{
 	{"/private/sbin", false},
 	{"/usr/bin", false},
 	{"/private/etc/paths.d", false},
-	{"/var/db/timezone", false},
+	{"/private/var/db/timezone", false},
 	{"/dev/fd", false},
 	{"/private/etc/hosts", true},
+	{"/private/etc/ssl/openssl.cnf", true},
+	{"/private/etc/ssl/cert.pem", true},
 	{"/private/etc/resolv.conf", true},
 	{"/private/etc/localtime", true},
 	{"/private/etc/services", true},
@@ -102,6 +109,19 @@ func sandboxArgvRead(argv []string, dir string, writable, readable []string, rea
 	}
 	ph, _ := personalHomePath()
 	params, profile := sandboxProfileHomeParams(ph, paths.dir, paths.writable, paths.readable, paths.readFiles)
+	// Exact link metadata permits traversal, while only the validated
+	// canonical target above is readable.
+	for i, path := range readable {
+		if real, err := filepath.EvalSymlinks(path); err == nil && real != path {
+			key := fmt.Sprintf("L%d", i)
+			parent, err := expectedSandboxPath(filepath.Dir(path))
+			if err != nil {
+				return nil, err
+			}
+			params = append(params, key+"="+filepath.Join(parent, filepath.Base(path)))
+			profile += fmt.Sprintf(` (allow file-read-metadata (literal (param "%s")) (path-ancestors (param "%s")))`, key, key)
+		}
+	}
 	out := []string{fsboxToolPath}
 	for _, kv := range params {
 		out = append(out, "-D", kv)
@@ -160,9 +180,19 @@ func sandboxProfileHomeParams(home string, dir string, writable, readable, readF
 			fmt.Fprintf(&b, ` (subpath %q)`, s.path)
 		}
 	}
-	b.WriteString(`)`)
+	// dyld opens / at startup. Match only that directory inode, never
+	// grant reads of its descendants.
+	b.WriteString(`) (allow file-read-data (literal "/")) (allow file-read-metadata (literal "/") (literal "/var") (literal "/tmp") (literal "/etc"))`)
 	if hasHome {
 		b.WriteString(` (deny file-read* (subpath (param "PH")))`)
+	}
+	// realpath and Git stat each component, without reading the
+	// parent directories' contents or any sibling.
+	for _, kv := range params {
+		name, _, _ := strings.Cut(kv, "=")
+		if name != "PH" {
+			fmt.Fprintf(&b, ` (allow file-read-metadata (path-ancestors (param "%s")))`, name)
+		}
 	}
 	b.WriteString(` (allow file-read* (subpath (param "D0"))`)
 	for i := range writable {

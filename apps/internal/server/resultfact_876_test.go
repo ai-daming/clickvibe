@@ -412,7 +412,7 @@ func TestLaterNeedsInputHoldsDoNotExposeStaleResultFact(t *testing.T) {
 		f.mu.Lock()
 		f.pr = p.PR{ID: "pr", Closed: true}
 		f.mu.Unlock()
-		if _, err := s.prepare(ctx, pr, j.Issue, d); err != nil {
+		if _, err := s.prepare(ctx, pr, j.Issue, d, ""); err != nil {
 			t.Fatal(err)
 		}
 		assertCleared(t, s, pr, j.Issue.ID, "needs_input")

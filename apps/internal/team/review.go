@@ -84,7 +84,11 @@ func (t *team) validateReviewHandoff(m *member, op *operation) error {
 		return fmt.Errorf("this review is bound to object %q, not %q: a bound review cannot be restated as another object or as the whole candidate", m.mustObject, op.Object)
 	}
 	if op.Object != "" {
-		archived, err := t.resolveArtifact(op.Object)
+		resolve := t.resolveArtifact
+		if m.mustObjectDigest != "" {
+			resolve = t.resolveBoundArtifact
+		}
+		archived, err := resolve(op.Object)
 		if err != nil {
 			return err
 		}
@@ -161,45 +165,6 @@ func (t *team) validateReviewHandoff(m *member, op *operation) error {
 	return nil
 }
 
-// resolveArtifact resolves a shared artifact name to its archived content
-// digest, so a non-code review object binds the bytes actually published
-// instead of the model's transcription. The name must match exactly one
-// archived content across members: an unknown name and a name published
-// with conflicting contents are both refused — the program binds the
-// object, never the model's word.
-func (t *team) resolveArtifact(name string) (string, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	digest := ""
-	conflict := false
-	for _, m := range t.members {
-		if m.archived == nil {
-			continue
-		}
-		if d, ok := m.archived[name]; ok {
-			if digest != "" && digest != d {
-				conflict = true
-			}
-			digest = d
-		}
-	}
-	switch {
-	case digest == "":
-		// A redispatched Team can re-review the last recorded version of
-		// an object even though the publishing member's workspace is gone.
-		for i := len(t.rounds) - 1; i >= 0; i-- {
-			r := t.rounds[i]
-			if r.Object == name && protocol.ArtifactDigest(r.ObjectDigest) {
-				return r.ObjectDigest, nil
-			}
-		}
-		return "", fmt.Errorf("object %q is not in the shared archive; name a file a member published through CV_ARTIFACT_DIR", name)
-	case conflict:
-		return "", fmt.Errorf("object %q matches several archived contents; name the exact file", name)
-	}
-	return digest, nil
-}
-
 // buildReviewRecord assembles one formal conclusion's record: the
 // reviewer's judgment plus the facts only the program can bind — including
 // the invitation round and the assigned formal scope when the reviewer was
@@ -240,7 +205,11 @@ func (t *team) buildReviewRecord(rev *member, op operation, cand, decision strin
 		return protocol.Review{}, fmt.Errorf("this review is bound to object %q, not %q: a record never binds another object or the whole candidate", rev.mustObject, op.Object)
 	}
 	if op.Object != "" {
-		archived, err := t.resolveArtifact(op.Object)
+		resolve := t.resolveArtifact
+		if rev.mustObjectDigest != "" {
+			resolve = t.resolveBoundArtifact
+		}
+		archived, err := resolve(op.Object)
 		if err != nil {
 			return protocol.Review{}, err
 		}
@@ -816,7 +785,7 @@ func renderObject(r protocol.Review) string {
 		return ""
 	}
 	if r.ObjectDigest != "" {
-		return fmt.Sprintf("%s (digest %s)", r.Object, short(r.ObjectDigest))
+		return fmt.Sprintf("%s (digest %s)", r.Object, r.ObjectDigest)
 	}
 	return r.Object
 }

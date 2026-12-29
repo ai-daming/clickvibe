@@ -74,14 +74,19 @@ type reviewInvite struct {
 }
 
 type operation struct {
-	workerDigest string       // issue version actually shown in the worker prompt
-	read         []msg        // Inputs seen during an unfinished worker delegation.
-	Action       string       `json:"-"`
-	Assignments  []assignment `json:"assignments"`
-	Spec         string       `json:"spec"`
-	Summary      string       `json:"summary"`
-	Message      string       `json:"message"`
-	To           string       `json:"to"`
+	Platform string `json:"platform,omitempty"`
+	// Capability is cv_wait's optional single capability requirement
+	// (#1064): one model login or entry whose absence blocked the run.
+	// It travels on the wait result only; it never grants an exemption.
+	Capability   *protocol.CapabilityRequirement `json:"capability,omitempty"`
+	workerDigest string                          // issue version actually shown in the worker prompt
+	read         []msg                           // Inputs seen during an unfinished worker delegation.
+	Action       string                          `json:"-"`
+	Assignments  []assignment                    `json:"assignments"`
+	Spec         string                          `json:"spec"`
+	Summary      string                          `json:"summary"`
+	Message      string                          `json:"message"`
+	To           string                          `json:"to"`
 	// Mentions at-marks members in a group post (to "all"); private talk
 	// must leave it empty.
 	Mentions  []string `json:"mentions"`
@@ -89,6 +94,10 @@ type operation struct {
 	// Options are cv_needs_input's explicit answer choices, when the asker
 	// supplied real ones. Empty keeps an ordinary free-form question.
 	Options []string `json:"options"`
+	// RecommendedOption names the one choice among Options the Lead
+	// recommends (#1065). It must exactly match one normalized member of
+	// Options; anything else refuses the ask before it is posted.
+	RecommendedOption string `json:"recommended_option,omitempty"`
 	// ProposedTitle/ProposedBody extend cv_needs_input with a concrete Issue
 	// body correction. The Team records the proposal with the Server, bound
 	// to the claimed issue version, before asking the human.
@@ -262,7 +271,8 @@ type team struct {
 	mu             sync.Mutex
 	recMu          sync.Mutex // serializes one conclusion's build→persist→track across reviewer sessions
 	members        map[string]*member
-	revOrder       []string // reviewer member ids in invitation order
+	archiveErrs    map[string]string // member\x00slash-name -> real artifact publication failure; guarded by mu
+	revOrder       []string          // reviewer member ids in invitation order
 	inbox          map[string][]msg
 	groupLog       []msg           // bounded team-wide talk history, newest last; newcomers read it in their first prompt
 	groupSeq       uint64          // last assigned group post order; guarded by mu
@@ -278,6 +288,9 @@ type team struct {
 	toolCacheLease *gocache.Lease // shared lease on the managed shared tool cache, held for the team's lifetime
 	toolCacheIssue string         // redacted reason the managed tool cache was refused, "" while it serves
 	order          []string
+	promptFeedback string
+	capabilityContextDone bool              // the work-start capability note fired once (#1064)
+	replyQuestions map[string]int    // user comment ID -> original question position, for model context only
 	seen           map[string]string // digested user comment ID -> text (Lead goroutine only)
 	feedbackHuman  string            // digest of the human feedback the Lead actually processed on this claim
 	adopted        []workResult      // integrated worker contributions, provenance kept
@@ -329,7 +342,7 @@ type team struct {
 	commentRetryWindow   time.Duration
 
 	cooldowns *modelCooldownStore // shared per-model cooldown across runs
-	idleWaits int                 // consecutive Lead cv_wait calls with no active workers (Lead goroutine only)
+	idleWaits int                 // consecutive idle Lead waits or text-only turns (Lead goroutine only)
 
 	sessMu   sync.Mutex     // serializes the claim directory's session record file
 	sceneMu  sync.Mutex     // serializes exception-scene evidence capture (sequence allocation and spool open)
@@ -525,23 +538,55 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 				res, err = hres, nil
 			}
 		} else if err != nil && parent.Err() == nil {
-			// A real model command failed with a typed transient cause, or a
-			// project read did: the same conversion turns the failed run into
-			// the auto-wait result. The hard stop above always wins — a fired
-			// breaker is a human decision, never overwritten by an outage —
-			// and an externally cancelled parent keeps its own revoke
-			// semantics, never converted into a wait.
-			if wres, stop, werr := t.extWaitStop(parent); werr != nil {
-				res, err = protocol.Result{}, werr
-			} else if stop {
-				res, err = wres, nil
+			// A proved pre-start missing-tool fact at a formal project check
+			// (#1024) pauses the ordinary claim as a task-scoped environment
+			// wait instead of a code failure. The typed decision happens here,
+			// before the bounded progress save finalizes; the head decision
+			// needs the save's receipt, so the conversion runs after
+			// finishProgress below. Every unproved refusal keeps the paths
+			// below unchanged.
+			var envGap *checkMissingError
+			if cm, ok := errorsAsCheckMissing(err); ok && t.taskEnvMissingApplies(parent, cm) {
+				envGap = cm
+			}
+			if envGap == nil {
+				// A real model command failed with a typed transient cause, or a
+				// project read did: the same conversion turns the failed run into
+				// the auto-wait result. The hard stop above always wins — a fired
+				// breaker is a human decision, never overwritten by an outage —
+				// and an externally cancelled parent keeps its own revoke
+				// semantics, never converted into a wait.
+				if wres, stop, werr := t.extWaitStop(parent); werr != nil {
+					res, err = protocol.Result{}, werr
+				} else if stop {
+					res, err = wres, nil
+				}
 			}
 		}
 		// Finalize the async progress saver before private workspaces are
 		// removed: only a still-valid claim waits (bounded) for its latest
 		// initiated save; a revoked or queued run cancels it. The original
-		// result and error stay exactly as decided above.
+		// result and error stay exactly as decided above. A detected
+		// environment gap decides its handoff head from the save's receipt
+		// now that finalization is done; an unconfirmed handoff preserves
+		// the actual local scene before cleanup, so the Node's spool and
+		// reclaim chain keeps and hands off what the Server never received —
+		// the report never only claims it in evidence text. Cleanup itself
+		// stays unconditional.
 		t.finishProgress(job.Queue == nil && parent.Err() == nil)
+		if cm, ok := errorsAsCheckMissing(err); ok && t.taskEnvMissingApplies(parent, cm) {
+			if tres, produced := t.taskEnvMissingResult(parent, cm); produced {
+				res, err = tres, nil
+				if res.EnvMissing != nil && res.EnvMissing.Head == "" && !t.preserveUnconfirmedScene() {
+					// The scene could not be preserved completely: the private
+					// workspaces are the only remaining copy of the unsaved work,
+					// so they stay and the report never claims an evidence-backed
+					// preservation that did not happen.
+					res.Evidence += "\nscene preservation incomplete: the claim's private workspaces are kept in place for manual recovery"
+					return
+				}
+			}
+		}
 		t.cleanup(context.Background())
 	}()
 	// Register the tick snapshot sampler with the Node client when its sink
@@ -690,6 +735,14 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		t.wg.Add(1)
 		go t.watchIdleBoard()
 	}
+	var checkedEnvironment bool
+	platforms := job.Platforms
+	if len(job.Platforms) > 0 {
+		t.note("lead", nativeOptions(platforms))
+	}
+	if job.NativeCheck != "" {
+		t.note("lead", "Previous Team requested this native check. Reconcile against current scope and candidate before execution: "+job.NativeCheck)
+	}
 	_ = t.logIdentity(ctx, lead) // a failed write is kept in t.logErr and ends the run
 	for {
 		// A fired hard breaker ends the run before any further model call:
@@ -734,6 +787,15 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 		}
 		t.refreshProposal(ctx, lead)
 		in := t.drain("lead")
+		fact := hostObservation(filepath.Dir(dir), t.job, t.feedbackHuman, time.Now())
+		if fact != "" {
+			in = append(in, msg{From: "system", Text: fact})
+		}
+		// One bounded live capability view at work start (#1064); the
+		// fresh facts at handoff time remain cv_wait's live query.
+		if note := t.capabilityContextNote(ctx); note != "" {
+			in = append(in, msg{From: "system", Text: note})
+		}
 		out, err := t.call(ctx, lead, in, "", "", false)
 		if err != nil {
 			if protocol.IsTransient(err) {
@@ -784,7 +846,42 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			}
 		case "stop":
 			t.stopWorker(ctx, out)
+		case "":
+			// A plain status message has no handoff. With active work, wait
+			// for a real event. Otherwise apply the same idle bound as cv_wait.
+			if !out.quiet {
+				continue
+			}
+			fallthrough
 		case "wait":
+			if out.Capability != nil {
+				result, note := t.capabilityWait(ctx, out)
+				if note == "" {
+					return result, nil
+				}
+				t.idleWaits++
+				if t.idleWaits >= maxIdleWaits {
+					return protocol.Result{}, t.failf(ctx, "lead", "capability handoff could not proceed: %s", note)
+				}
+				t.note("lead", note)
+				continue
+			}
+			if out.Platform != "" {
+				if !checkedEnvironment && !slices.Contains(platforms, out.Platform) {
+					platforms = t.refreshPlatforms(ctx, platforms)
+					checkedEnvironment = true
+				}
+				result, note := t.nativeWait(ctx, out, platforms, checkedEnvironment)
+				if note == "" {
+					return result, nil
+				}
+				t.idleWaits++
+				if t.idleWaits >= maxIdleWaits {
+					return protocol.Result{}, t.failf(ctx, "lead", "native handoff could not proceed: %s", note)
+				}
+				t.note("lead", note)
+				continue
+			}
 			t.mu.Lock()
 			act := t.active
 			in := leadInboxPending(t.inbox["lead"])
@@ -792,9 +889,12 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 			if act == 0 && !in {
 				t.idleWaits++
 				if t.idleWaits >= maxIdleWaits {
-					return protocol.Result{}, t.failf(ctx, "lead", "lead called cv_wait %d consecutive times with no active workers and no new input; aborting idle loop", t.idleWaits)
+					return protocol.Result{}, t.failf(ctx, "lead", "lead returned plain text or called cv_wait %d consecutive times with no active workers and no new input; aborting idle loop", t.idleWaits)
 				}
-				t.note("lead", "No workers are currently running, so cv_wait cannot wait for work. Assign a worker with cv_assign, ask the human with cv_needs_input, or finish this run.")
+				if t.idleWaits == maxIdleWaits-1 {
+					t.rebuildIdleLeadSession(ctx, lead)
+				}
+				t.note("lead", "No workers are currently running. Plain status summaries and cv_wait cannot advance this run. Use the team tools for remaining work or report the outcome. Ask only if a new human decision can unblock progress.")
 				continue
 			}
 			t.idleWaits = 0
@@ -836,6 +936,12 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 				return protocol.Result{}, err
 			}
 		case "needs_input":
+			if !checkedEnvironment && out.ProposedTitle == "" && out.ProposedBody == "" && (fact != "" || (len(t.job.Platforms) > 0 && (t.job.PriorPR.ID != "" || t.job.Progress != nil))) {
+				checkedEnvironment = true
+				platforms = t.refreshPlatforms(ctx, platforms)
+				t.note("lead", "Question not sent. Reconsider in light of these facts. If a human decision remains, identify the specific missing permission or choice and ask it directly. "+nativeOptions(platforms))
+				continue
+			}
 			// Ask the human on the comment channel and keep the whole team and
 			// workspace alive until a user comment arrives. A transient
 			// read failure while waiting does not end the claim.
@@ -854,7 +960,12 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 				t.pendingProposal = &prop
 				text += "\n\n" + proposalText(prop)
 			}
-			q := protocol.Comment{RequestID: questionID, Role: "lead", Text: text, NeedsInput: true, Options: questionOptions(out.Options)}
+			opts, rec, err := questionRecommendation(out.Options, out.RecommendedOption)
+			if err != nil {
+				t.note("lead", "Question not sent. recommended_option must name exactly one of options; resend with a valid recommendation or omit it.")
+				continue
+			}
+			q := protocol.Comment{RequestID: questionID, Role: "lead", Text: text, NeedsInput: true, Options: opts, RecommendedOption: rec}
 			if err := t.sink.Comment(ctx, q); err != nil {
 				return protocol.Result{}, t.failf(ctx, "lead", "post comment: %s", protocol.Diagnostic(err.Error()))
 			}
@@ -930,18 +1041,19 @@ func Run(parent context.Context, job protocol.Job, models protocol.Models, dir s
 	}
 }
 
-// questionOptions keeps only the real answer choices supplied to
-// cv_needs_input: surrounding whitespace is removed and blank entries are
-// dropped. With no real choice the question stays free-form and the Comment
-// carries no options field at all.
-func questionOptions(raw []string) []string {
-	var out []string
-	for _, opt := range raw {
-		if opt = strings.TrimSpace(opt); opt != "" {
-			out = append(out, opt)
-		}
+// questionRecommendation normalizes cv_needs_input's answer choices and
+// validates its recommendation against them. Both delegate to the shared
+// protocol rules, so the Team, the Server and every channel agree on the
+// exact stored option text a clicked reply must match. A recommendation on
+// a free-form question, or one that names no real choice, is a Lead tool
+// misuse: the ask is refused unsent instead of publishing a broken marker.
+func questionRecommendation(rawOptions []string, rawRecommendation string) ([]string, string, error) {
+	opts := protocol.NormalizeOptions(rawOptions)
+	rec, err := protocol.NormalizeRecommendedOption(opts, rawRecommendation)
+	if err != nil {
+		return nil, "", err
 	}
-	return out
+	return opts, rec, nil
 }
 
 // discussionNotice opens a reply-only round: no formal decisions or edits,
@@ -993,8 +1105,10 @@ func (t *team) absorbComments(ctx context.Context) error {
 	}
 	t.mu.Lock()
 	t.seen = seen
+	t.replyQuestions = feedbackQuestions(cs)
 	t.reviewAnswered = nil
 	t.job.Feedback = protocol.Transcript(cs)
+	t.promptFeedback = linkedFeedback(cs, t.replyQuestions)
 	t.feedbackHuman = protocol.HumanFeedbackDigest(t.job.Issue.ID, cs)
 	if len(unread) > 0 {
 		t.idleWaits = 0
@@ -2398,6 +2512,9 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 		}()
 	}
 	base, target, spec, superseded, fb := t.base, t.job.Base, t.spec, t.priorSpec, t.job.Feedback
+	if m.role == "lead" && t.promptFeedback != "" {
+		fb = t.promptFeedback
+	}
 	digest := t.job.Digest
 	iss := t.job.Issue
 	hand := t.job.Handoff
@@ -2410,6 +2527,9 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 		recoveredWork = strings.Join(t.recoveredRosterLocked(true), "\n")
 		if !reply {
 			reclaim = reclaimHandoff(t.job, t.progressInitial, base)
+			if m.launchSeq == 0 {
+				reclaim += archivedArtifactHandoff(t.job.ArchivedArtifacts)
+			}
 		}
 		returnedWork = t.returnedWorkerLinesLocked()
 	} else if m.recovered != nil {
@@ -2898,6 +3018,10 @@ func (t *team) callTurn(ctx context.Context, m *member, inbox []msg, task, cand 
 		if session.native != nil {
 			session.nativeFacts = t.memberSessionFacts(cctx, m, session.native)
 			in = session.memberSessionInput(in, inbox, cleanInput)
+		} else if m.role == "worker" {
+			if lines := t.integratedRevisions(base); len(lines) > 0 {
+				in += "\n# Integrated work\n\n- " + sanitizeUTF8(strings.Join(lines, "\n- ")) + "\n"
+			}
 		}
 		// Log the actual prompt before starting the CLI, including failed launches.
 		if logErr := t.logModel(ctx, m.id, m.role, "model_in", in); logErr != nil {

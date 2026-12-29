@@ -19,6 +19,11 @@ type Comment struct {
 	// Options lists the explicit answer choices attached to the question,
 	// when the asker provided them. Empty means a free-form question.
 	Options []string `json:"options,omitempty"`
+	// RecommendedOption, when non-empty, marks the one option the asker
+	// recommends; its value equals one member of Options after the shared
+	// normalization. Empty means no recommendation and keeps historical
+	// comments and free-form questions unchanged.
+	RecommendedOption string `json:"recommended_option,omitempty"`
 	// QuestionID binds a user's option reply to the exact question the
 	// options belong to; empty for ordinary free-form comments.
 	QuestionID string `json:"question_id,omitempty"`

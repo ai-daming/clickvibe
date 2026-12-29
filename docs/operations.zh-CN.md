@@ -164,3 +164,27 @@ autossh -M 0 -N -o BatchMode=yes -o ServerAliveInterval=15 \
 用设置了 `KeepAlive` 的 `launchd` 用户 LaunchAgent 前台托管 `autossh`，并使用可执行文件的绝对路径。把 Mac 的 Runner 配置中的 `server` 设为 `http://127.0.0.1:18787`，设置本地 `runtime` 与易识别的 `name`，给 Runner 进程注入共享的 `CV_SERVER_TOKEN`。如果 Runner 要随登录启动，用单独的 LaunchAgent 托管。完整配置见[迁移指南](migration-remote-runners.zh-CN.md)。
 
 Mac 失联时，先在 Mac 执行 `curl -fsS http://127.0.0.1:18787/healthz` 核对隧道，再从控制台或认证后的 `GET /api/status` 获取 Runner ID。用控制台凭据查询 `GET /api/diagnostics?runner_id=<id>` 查看近期 Runner 故障。单个 Team 的诊断通过 `GET /api/logs?project=<project>&issue=<issue>&kind=team_diagnostic` 查询。断线期间暂存的诊断在成功上传后可见。
+
+## 9. 在宿主预检已授权的 Windows 设备
+
+`cv_platform_verify` 由符合平台条件的空闲 Runner 领取。出现 `no-matching-runner` 只能说明在本次窗口内没有匹配的 Runner 领取。设备名或宿主 SSH 别名不能充当补验路由。沙箱保持对个人 SSH 配置、密钥和代理的隔离。
+
+对于已经获准只读检查的设备，运维人员可在持有连接的 Mac 上使用可信版本的脚本。请使用已验证主机密钥的现有 SSH 别名和可向该工单展示的设备名称。不要在受管任务里运行脚本。
+
+```sh
+python3 scripts/observe-windows-host.py ~/.local/clickvibe/etc/runner.json SSH_ALIAS PUBLIC_LABEL < scope.json
+```
+
+仅从受信任的当前领取记录抽取以下字段生成 `scope.json`，不要复制完整租约、凭据或聊天记录。
+
+| 字段 | 取值 |
+|---|---|
+| project | Job.project.name |
+| repo | Job.project.repo |
+| issue | Job.issue.id（字符串） |
+| digest | Job.digest |
+| feedback | Job.feedback_human |
+
+脚本只执行固定的 PowerShell 预检，查询 Hyper-V、常用虚拟机管理工具、标准目录中的虚拟磁盘和 Runner 进程。发现磁盘不代表可以使用，未发现也不排除其他位置。刷新失败将清除本次预检对应的旧回执。
+
+同一台 Runner 上，GitHub 工单的 Lead 每轮读取匹配的本地回执。回执在 24 小时内有效，项目、仓库、工单、需求版本和人工反馈摘要必须一致。已有待答不会被预检自动清除。恢复前请先确认该问题确实由预检覆盖，并核实已保存的进度。预检不授予新的设备操作权限，也不计入候选验收。

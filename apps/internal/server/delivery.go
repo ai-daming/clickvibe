@@ -32,7 +32,10 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		return err
 	}
 	finishedAt := s.now()
-	l, err := s.currentLease(key, true)
+	// Read the live lease without renewing yet: a replayed result on a
+	// lease whose round already settled must be refused before any lease
+	// or candidate write.
+	l, err := s.currentLease(key, false)
 	if err != nil {
 		return err
 	}
@@ -53,9 +56,11 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		return err
 	}
 	defer unlock()
-	if _, err = s.current(key, true); err != nil {
+	cur, err := s.currentLease(key, false)
+	if err != nil {
 		return err
 	}
+	l = cur
 	// The lease retains the claimed policy. Only the currently configured
 	// checkout may receive objects or refs.
 	pr, ok := s.projects[j.Project.Name]
@@ -64,6 +69,25 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	}
 	if incoming != nil && pr.Path != j.Project.Path {
 		return ErrStale
+	}
+	// The settled-round gate (#1024 F2): under the issue lock and before
+	// any candidate stage or external write, an ordinary task lease whose
+	// decision already settled this round cannot replay its finish. The
+	// decision is the settlement authority; the leftover lease file from an
+	// interrupted removal is not. Queue verification keeps its own lane
+	// path and only renews through queueFinish as before.
+	if j.Queue == nil {
+		d, derr := readDecision(ctx, pr, j.Issue.ID)
+		if derr != nil {
+			return derr
+		}
+		if taskLeaseSettled(d, l) {
+			return ErrStale
+		}
+	}
+	// Extend the confirmed live lease only after the settled-round gate.
+	if _, err = s.current(key, true); err != nil {
+		return err
 	}
 	candidate := pr
 	if incoming != nil {
@@ -144,13 +168,33 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 	// the non-ready branch below stores its own verified outcome.
 	d.clearResult()
 	if r.Status == "wait" {
+		// A proved task-scope environment gap (#1024) settles on its own
+		// path: it never counts as a failure of the work and never enters
+		// the model-failure backoff below.
+		if m := s.provedTaskEnvGap(ctx, pr, key, j, r); m != nil {
+			return s.taskEnvGapSettle(ctx, pr, key, i, &d, j, m, false, true)
+		}
+		// The typed unconfirmed handoff (#1024): every typed fact binds but
+		// the head proves nothing about the round's state. The settlement
+		// pauses the issue for a human through the existing pause entry —
+		// no machine, schedule, restart or candidate change re-dispatches
+		// it — and names the recovery path; it never counts a model
+		// failure and never claims lossless recovery.
+		if m, envExempt := s.unconfirmedTaskHandoff(ctx, pr, key, j, r); m != nil {
+			return s.taskEnvGapSettle(ctx, pr, key, i, &d, j, m, true, envExempt)
+		}
 		// A stable resumed run ends the previous failure streak. A lease
 		// written before ClaimedAt existed cannot prove a stable run.
 		if !l.ClaimedAt.IsZero() && finishedAt.Sub(l.ClaimedAt) >= stableRunResetWindow {
 			d.Wait = nil
+			d.EnvGap = nil
 		}
 		// Both Runner failure stages use the same re-claim schedule.
-		if e := s.armWaitUntil(ctx, pr, i, &d, "model", resultWaitFailure(r), proofUnknown, r.RetryAt, false, false); e != nil {
+		failure, ferr := resultWaitFailure(r)
+		if ferr != nil {
+			return ferr
+		}
+		if e := s.armWaitUntil(ctx, pr, i, &d, "model", failure, proofUnknown, r.RetryAt, false, false); e != nil {
 			return e
 		}
 		// The handoff describes current admission. Labels and native
@@ -179,7 +223,11 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		if !l.ClaimedAt.IsZero() && finishedAt.Sub(l.ClaimedAt) >= stableRunResetWindow {
 			d.Wait = nil
 		}
-		if e := s.armWaitUntil(ctx, pr, i, &d, "model", resultWaitFailure(r), proofUnknown, r.RetryAt, false, false); e != nil {
+		failure, ferr := resultWaitFailure(r)
+		if ferr != nil {
+			return ferr
+		}
+		if e := s.armWaitUntil(ctx, pr, i, &d, "model", failure, proofUnknown, r.RetryAt, false, false); e != nil {
 			return e
 		}
 		return s.release(ctx, key, i, &d)
@@ -212,6 +260,7 @@ func (s *Server) finish(ctx context.Context, key string, r p.Result, incoming *c
 		// counting to the same bound instead of restarting at one forever.
 		if d.Wait != nil && d.Wait.Cand != cand(r) {
 			d.Wait = nil
+			d.EnvGap = nil
 			if e := d.save(ctx, pr, i.ID); e != nil {
 				return e
 			}
@@ -737,6 +786,7 @@ func (s *Server) review(ctx context.Context, pr p.Project, i p.Issue, d *decisio
 	if actual.ID == "" || actual.Head != x.PR.Head || actual.Merged || actual.Closed || actual.Branch != x.PR.Branch {
 		return s.uncertain(pr, i, d, errors.New("unexpected published candidate"))
 	}
+	d.PublicationMismatch = nil
 	x.PR.ID, x.PR.URL = actual.ID, actual.URL
 	x.PriorPR = nil
 	// A recovered publish receipt can carry a stale PR base. Only the

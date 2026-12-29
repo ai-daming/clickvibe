@@ -236,3 +236,17 @@ func TestIdleWaitsStillCountAfterGenuineWork(t *testing.T) {
 		t.Fatalf("expected 2 guidance notes before the abort, got %d", notes)
 	}
 }
+
+func TestIdleLeadStatusOnlyDoesNotSpin(t *testing.T) {
+	repo, bin, dir := teamBehaviorFixture(t)
+	j := baseJob(repo)
+	j.Base = headSHA(t, repo)
+	j.Branch = "clickvibe/status-only"
+	j.Digest = "status-only"
+	lead := fakeModelIn(t, bin, "lead", "", []string{"", "", "", `{"name":"cv_no_changes","arguments":{"summary":"must not reach"}}`})
+	sink := &memSink{repo: repo}
+	_, err := Run(t.Context(), j, protocol.Models{Lead: lead, Worker: []string{"true"}, Reviewer: []string{"true"}, TimeoutSeconds: 30}, dir, sink)
+	if err == nil || !strings.Contains(err.Error(), "idle loop") || invocations(t, bin, "lead") != maxIdleWaits || sink.hasEvent("asked", "") {
+		t.Fatalf("unbounded status turns or a human question: %v %v", err, sink.kinds())
+	}
+}

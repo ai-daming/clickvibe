@@ -243,6 +243,14 @@ func SandboxArgv(argv []string, dir string, writable []string) ([]string, error)
 	return sandboxArgv(argv, dir, writable)
 }
 
+// SandboxToolUsable reports whether the platform's filesystem isolation
+// tool itself is present and executable — a proved pre-start isolation
+// fact (#1024): the Runner's own preparation probes it before a Team
+// starts, and a refusal here means no member session can ever launch
+// under the boundary. It is a probe of the platform tool only; every
+// per-command boundary construction keeps its own checks.
+func SandboxToolUsable() error { return sandboxToolUsable() }
+
 // CredentialEnv reports whether a host environment variable carries a
 // credential that an isolated project command must not inherit.
 func CredentialEnv(key string) bool { return checkCredentialEnv(key) }

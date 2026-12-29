@@ -49,6 +49,12 @@ func (s *Server) provedQueueEnvGap(ctx context.Context, pr p.Project, key string
 	if m == nil || r.Status != "wait" || r.Wait != nil || r.Head != "" || !m.Valid() {
 		return nil, false
 	}
+	// A task-scoped report (#1024) describes an ordinary claim, never a
+	// queue synthesis: it can never prove a queue gap even when its
+	// incidental fields collide with this lease's.
+	if m.Scope == p.EnvScopeTask {
+		return nil, false
+	}
 	qv := j.Queue
 	if qv == nil || m.Base != qv.Base || m.Head != j.Head || m.CandidateBase != qv.CandidateBase {
 		return nil, false

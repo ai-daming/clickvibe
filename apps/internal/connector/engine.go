@@ -553,7 +553,8 @@ func (e *Engine) boundTurnLocked(ctx context.Context, conv *conversation, reqID,
 		}
 		known = item
 	}
-	return e.finishBoundTurn(ctx, conv, key, round, atts, known)
+	turn, err := e.finishBoundTurn(ctx, conv, key, round, atts, known)
+	return turn, err
 }
 
 // Commit the attachment carrier, its evidence and the status receipt together.
@@ -1003,6 +1004,41 @@ func (e *Engine) acceptLockedAudit(job *fsJob, inbox []protocol.Event, eventIDs 
 	return true, nil
 }
 
+// ActEnvReverify performs the in-place environment re-verification and
+// returns the settled result (issue #1027): the same desk action pipeline,
+// but with the state the page needs to render without a second guess. A
+// desk that does not implement the result still executes through the
+// ordinary Act path.
+func (e *Engine) ActEnvReverify(ctx context.Context, a protocol.Action) (protocol.EnvReverifyResult, error) {
+	if err := validAction(a); err != nil {
+		return protocol.EnvReverifyResult{}, failStatus(400, "action", "%v", err)
+	}
+	if d, ok := e.desk.(interface {
+		ActEnvReverify(context.Context, protocol.Action) (protocol.EnvReverifyResult, error)
+	}); ok {
+		res, err := d.ActEnvReverify(ctx, a)
+		if err != nil {
+			return protocol.EnvReverifyResult{}, mapDeskErr(err, e.secrets)
+		}
+		return res, nil
+	}
+	return protocol.EnvReverifyResult{Accepted: true}, e.desk.Act(ctx, a)
+}
+
+// mapDeskErr maps the reply-guard sentinels to their own statuses with the
+// redacted cause; every other desk failure keeps its usual operation error.
+func mapDeskErr(err error, secrets []string) error {
+	switch {
+	case errors.Is(err, protocol.ErrReplyConflict):
+		return failStatus(409, "答复", "%s", redact(err.Error(), secrets))
+	case errors.Is(err, protocol.ErrReplyUnknown):
+		return failStatus(503, "答复", "%s", redact(err.Error(), secrets))
+	case errors.Is(err, protocol.ErrBodyConflict):
+		return failStatus(409, "正文", "%s", redact(err.Error(), secrets))
+	}
+	return causef("操作", secrets, err)
+}
+
 // Act performs one desk action on behalf of an identified user.
 func (e *Engine) Act(ctx context.Context, a protocol.Action) error {
 	if err := validAction(a); err != nil {
@@ -1011,22 +1047,14 @@ func (e *Engine) Act(ctx context.Context, a protocol.Action) error {
 	if err := e.desk.Act(ctx, a); err != nil {
 		// Reply-guard sentinels map to their own statuses with the redacted
 		// cause; every other desk failure keeps its usual operation error.
-		switch {
-		case errors.Is(err, protocol.ErrReplyConflict):
-			return failStatus(409, "答复", "%s", redact(err.Error(), e.secrets))
-		case errors.Is(err, protocol.ErrReplyUnknown):
-			return failStatus(503, "答复", "%s", redact(err.Error(), e.secrets))
-		case errors.Is(err, protocol.ErrBodyConflict):
-			return failStatus(409, "正文", "%s", redact(err.Error(), e.secrets))
-		}
-		return causef("操作", e.secrets, err)
+		return mapDeskErr(err, e.secrets)
 	}
 	return nil
 }
 
 func validAction(a protocol.Action) error {
 	switch a.Action {
-	case "reply", "approve", "pause", "resume", "cancel", "partial":
+	case "reply", "approve", "pause", "resume", "cancel", "partial", protocol.ActionEnvReverify:
 	case "adopt_body", "reject_body":
 		return fmt.Errorf("正文修改须由原提出人通过工单确认入口处理")
 	default:
@@ -1181,8 +1209,13 @@ func commentMessages(cs []protocol.Comment, local []message) []message {
 		switch c.Role {
 		case "lead":
 			m.RequestID = c.RequestID
-			if len(c.Options) > 0 {
-				m.Options = append([]string(nil), c.Options...)
+			if opts := protocol.NormalizeOptions(c.Options); len(opts) > 0 {
+				m.Options = opts
+				// #1065: the recommendation travels with the options it names;
+				// a value outside them is dropped, never surfaced.
+				if rec, err := protocol.NormalizeRecommendedOption(opts, c.RecommendedOption); err == nil {
+					m.RecommendedOption = rec
+				}
 			}
 		case "user":
 			if c.QuestionID != "" {

@@ -105,7 +105,7 @@ export default function OpsItemCard({
           <span className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs ${badgeClass(item, phase)}`} data-testid="status-badge">
             <TurnIcon phase={phase} />{itemStatusLabel(item)}
           </span>
-          {running && hasRunClock(item) && (
+          {hasRunClock(item) && (
             <span className="text-inkMuted" data-testid="run-time">
               累计运行 {formatRunSeconds(runSecondsAt(item, now))}
             </span>

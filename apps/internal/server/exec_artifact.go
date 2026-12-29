@@ -1,6 +1,8 @@
 package server
 
 import (
+	"compress/flate"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -45,9 +47,11 @@ func (s *Server) execArtifact(w http.ResponseWriter, r *http.Request, claim stri
 		return
 	}
 	q := r.URL.Query()
-	kind, digest := q.Get("kind"), q.Get("digest")
-	if !p.ArtifactDigest(digest) || (kind != "artifact" && kind != p.OriginalKind) {
-		http.Error(w, "invalid artifact kind or digest", http.StatusBadRequest)
+	kind, digest, ref := q.Get("kind"), q.Get("digest"), q.Get("ref")
+	byRef := r.Method == http.MethodGet && kind == "artifact" && p.ArtifactDigest(ref)
+	if (!p.ArtifactDigest(digest) && !(byRef && digest == "")) ||
+		(kind != "artifact" && kind != p.OriginalKind) || (ref != "" && !byRef) {
+		http.Error(w, "invalid artifact kind, digest or reference", http.StatusBadRequest)
 		return
 	}
 	rc := http.NewResponseController(w)
@@ -61,6 +65,26 @@ func (s *Server) execArtifact(w http.ResponseWriter, r *http.Request, claim stri
 	r = r.WithContext(ctx)
 	adir := s.artifactDir(j.Project.Name, j.Issue.ID)
 	if r.Method == http.MethodGet {
+		if q.Get("project") != "" || q.Get("issue") != "" || q.Get("path") != "" {
+			http.Error(w, "artifact downloads use the current claim and an exact reference or digest", http.StatusBadRequest)
+			return
+		}
+		if kind == "artifact" {
+			e, err := s.findSharedArtifact(ctx, j, ref, digest)
+			if err != nil {
+				http.Error(w, "could not read issue artifact history", http.StatusInternalServerError)
+				return
+			}
+			if e.ID == "" {
+				if ref != "" {
+					http.Error(w, "shared archive reference not found in this claim", http.StatusNotFound)
+				} else {
+					http.Error(w, "digest has no shared publication in this claim", http.StatusForbidden)
+				}
+				return
+			}
+			digest = e.To
+		}
 		s.downloadExecArtifact(w, r, claim, adir, kind, digest)
 		return
 	}
@@ -267,7 +291,14 @@ func (s *Server) downloadExecArtifact(w http.ResponseWriter, r *http.Request, cl
 		return
 	}
 	if fi, err := os.Lstat(adir); err != nil || !fi.IsDir() {
-		http.NotFound(w, r)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			http.Error(w, "archived artifact file missing", http.StatusNotFound)
+		case err == nil:
+			http.Error(w, "artifact archive is corrupt", http.StatusUnprocessableEntity)
+		default:
+			execArtifactError(w, err)
+		}
 		return
 	}
 	var f *os.File
@@ -313,10 +344,24 @@ func (s *Server) downloadExecArtifact(w http.ResponseWriter, r *http.Request, cl
 		defer f.Close()
 	}
 	if errors.Is(err, fs.ErrNotExist) {
-		http.NotFound(w, r)
+		switch status := artifactContentStatus(adir, digest); {
+		case kind == "artifact" && status == "expired":
+			http.Error(w, "archived artifact expired", http.StatusGone)
+		case kind == "artifact" && status == "corrupt":
+			http.Error(w, "artifact archive is corrupt", http.StatusUnprocessableEntity)
+		default:
+			http.Error(w, "archived artifact file missing", http.StatusNotFound)
+		}
 		return
 	}
 	if err != nil {
+		var corrupt flate.CorruptInputError
+		if errors.Is(err, gzip.ErrHeader) || errors.Is(err, gzip.ErrChecksum) || errors.Is(err, io.ErrUnexpectedEOF) ||
+			errors.Is(err, io.EOF) || errors.As(err, &corrupt) ||
+			(kind == "artifact" && artifactContentStatus(adir, digest) == "corrupt") {
+			http.Error(w, "artifact archive is corrupt", http.StatusUnprocessableEntity)
+			return
+		}
 		execArtifactError(w, err)
 		return
 	}
@@ -326,8 +371,13 @@ func (s *Server) downloadExecArtifact(w http.ResponseWriter, r *http.Request, cl
 	}
 	if kind == "artifact" {
 		h := sha256.New()
-		if n, err := io.Copy(h, io.LimitReader(f, size+1)); err != nil || n != size || fmt.Sprintf("%x", h.Sum(nil)) != digest {
-			http.Error(w, "artifact archive failed digest verification", http.StatusInternalServerError)
+		n, err := io.Copy(h, io.LimitReader(f, size+1))
+		if err != nil {
+			execArtifactError(w, err)
+			return
+		}
+		if n != size || fmt.Sprintf("%x", h.Sum(nil)) != digest {
+			execArtifactError(w, errArtifactDigest)
 			return
 		}
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
@@ -340,6 +390,7 @@ func (s *Server) downloadExecArtifact(w http.ResponseWriter, r *http.Request, cl
 		return
 	}
 	s.artifactHeaders(w)
+	w.Header().Set(p.ArtifactDigestHeader, digest)
 	w.Header().Set("Content-Length", fmt.Sprint(size))
 	_, _ = io.CopyN(w, f, size)
 }

@@ -842,6 +842,9 @@ type actionRequest struct {
 	// RequestID is the console-generated correlation id for this one
 	// manual operation; absent means the connector assigns a fresh one.
 	RequestID string `json:"request_id"`
+	// VerifyRequestID is the env_reverify binding to the exact verify
+	// record the offer showed (#1027); every other action ignores it.
+	VerifyRequestID string `json:"verify_request_id,omitempty"`
 	// QuestionID binds a direct option answer to the exact Lead question
 	// whose options the user saw. Absent keeps the ordinary free-form reply.
 	QuestionID optionalString `json:"question_id"`
@@ -917,6 +920,7 @@ func (h *Handler) actions(w http.ResponseWriter, r *http.Request, user string) {
 		waitID := strings.TrimSpace(req.ExpectedWaitID.Value)
 		a.ExpectedWaitID = &waitID
 	}
+	a.VerifyRequestID = strings.TrimSpace(req.VerifyRequestID)
 	if req.QuestionID.Set {
 		questionID := strings.TrimSpace(req.QuestionID.Value)
 		if questionID == "" {
@@ -975,6 +979,15 @@ func (h *Handler) actions(w http.ResponseWriter, r *http.Request, user string) {
 		}
 	} else {
 		a.Head = strings.TrimSpace(req.Head)
+	}
+	if a.Action == protocol.ActionEnvReverify {
+		res, err := h.eng.ActEnvReverify(r.Context(), a)
+		if err != nil {
+			writeErr(w, err)
+			return
+		}
+		writeJSON(w, 200, res)
+		return
 	}
 	if err := h.eng.Act(r.Context(), a); err != nil {
 		writeErr(w, err)

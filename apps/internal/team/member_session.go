@@ -68,10 +68,8 @@ func (s *toolSession) prepareMemberSession(argv []string, cwd string) (*memberSe
 		file, err := current.findFile(current.id)
 		switch {
 		case err != nil:
-			if current.pendingRotate == "" {
-				return nil, fmt.Errorf("verify member native session: %w", err)
-			}
-			s.memberSessionNote(current, "verify native state for pointer handoff: "+err.Error())
+			current.rebuild = true
+			s.memberSessionNote(current, "native state verification failed; rebuilding: "+err.Error())
 		case file != "" && (current.file == "" || current.file == file):
 			current.file = file
 			if current.pendingRotate == "" {
@@ -103,7 +101,7 @@ func (s *toolSession) prepareMemberSession(argv []string, cwd string) (*memberSe
 	}
 	t.sessMu.Unlock()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("prepare member native session root: %s", t.modelCallCause(err))
 	}
 	g := &memberSession{cli: cli, key: key, cwd: cwd, hostConfig: hostConfig}
 	if cli != nativeCLICodex {
@@ -131,7 +129,7 @@ func (s *toolSession) prepareMemberSession(argv []string, cwd string) (*memberSe
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("provision member native session g%d (%s): %s", g.number, cli, t.modelCallCause(err))
 		}
 		g.envKey, g.dir = envKey, state
 		if loginNote != "" {
@@ -151,14 +149,33 @@ func (s *toolSession) prepareMemberSession(argv []string, cwd string) (*memberSe
 }
 
 func (s *toolSession) memberSessionNote(g *memberSession, cause string) {
-	if s.team.sink != nil {
+	s.team.memberSessionNote(s.logContext(), s.me, g, cause)
+}
+
+func (t *team) memberSessionNote(ctx context.Context, m *member, g *memberSession, cause string) {
+	if t.sink != nil {
 		label := "Worker"
-		if s.me.role == "lead" {
+		if m.role == "lead" {
 			label = "Lead"
 		}
-		s.team.logBestEffort(s.logContext(), s.me.id, s.me.role, "note", "",
+		t.logBestEffort(ctx, m.id, m.role, "note", "",
 			fmt.Sprintf("%s native session g%d (%s): %s", label, g.number, g.cli,
-				s.team.modelCallCause(errors.New(cause))))
+				t.modelCallCause(errors.New(cause))))
+	}
+}
+
+func (t *team) rebuildIdleLeadSession(ctx context.Context, lead *member) {
+	t.mu.Lock()
+	g := lead.nativeSession
+	if g != nil {
+		g.rebuild = true
+		// The bootstrap prompt would otherwise replay the same idle output.
+		lead.hist = nil
+		lead.histGen++
+	}
+	t.mu.Unlock()
+	if g != nil {
+		t.memberSessionNote(ctx, lead, g, "two consecutive idle turns; rebuilding on the next turn")
 	}
 }
 
@@ -191,7 +208,8 @@ func (s *toolSession) completeMemberSession(id, stdout string, runErr error) mem
 	}
 	file, err := g.findFile(id)
 	if err != nil {
-		s.memberSessionNote(g, "native state verification failed: "+err.Error())
+		g.rebuild = true
+		s.memberSessionNote(g, "native state verification failed; rebuilding: "+err.Error())
 		return memberContext{}
 	}
 	if file == "" {

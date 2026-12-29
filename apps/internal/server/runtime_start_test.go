@@ -54,6 +54,23 @@ func TestProjectStartTeamStartAndSettledClock(t *testing.T) {
 	}
 }
 
+func TestRunSecondsLegacyDecisionKeepsUnknownRoundAlongsideMeasuredZero(t *testing.T) {
+	var d decision
+	if err := json.Unmarshal([]byte(`{"run_seconds":600,"run_settled":"legacy-token"}`), &d); err != nil {
+		t.Fatal(err)
+	}
+	l := &lease{Started: true, RunTracked: true, RunAt: t0(20), Until: t0(25), Job: p.Job{Claim: "new-claim"}}
+	if !applyLeaseRun(&d, l, t0(20).Add(500*time.Millisecond)) {
+		t.Fatal("new session did not settle")
+	}
+	events := []p.Event{startFact("legacy", "legacy-session", t0(0).Format(time.RFC3339Nano))}
+	report := projectRuntimeStarts(events, &d, l, nil, t0(22))
+	if d.RunSeconds != 600 || !report.RunHistoryIncomplete || len(report.Runs) != 2 || report.Runs[0].Seconds != nil ||
+		report.Runs[1].Seconds == nil || *report.Runs[1].Seconds != 0 {
+		t.Fatalf("legacy and measured zero must stay distinct: total=%d, rounds=%+v", d.RunSeconds, report.Runs)
+	}
+}
+
 // A live lease contributes the round's per-round seconds (closed segments
 // plus the open segment) while the start time still comes only from the
 // archived Team start event.

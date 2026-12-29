@@ -280,6 +280,9 @@ const (
 )
 
 type Job struct {
+	NativeCheck string   `json:"native_check,omitempty"` // Previous Team request, never verification or permission.
+	Platforms   []string `json:"platforms,omitempty"`    // Observed execution platforms, never proof of access.
+
 	PriorPR PR      `json:"prior_pr"` // read at claim, independent of the local candidate branch
 	Claim   string  `json:"claim"`
 	Project Project `json:"project"`
@@ -334,6 +337,8 @@ type Job struct {
 	// ordinary execution; complete ready receipts keep travelling in
 	// ResumeEvidence.
 	Recovery *DeliveryRecovery `json:"recovery,omitempty"`
+	// ArchivedArtifacts previews shared publications separately from Git progress.
+	ArchivedArtifacts *ArchivedArtifactRecovery `json:"archived_artifacts,omitempty"`
 	// ResumeUnavailableReason is a short, safe Server explanation of why
 	// this claim did not use archived delivery recovery. It is display-only
 	// and must never affect recovery or delivery decisions. Empty means no
@@ -653,12 +658,14 @@ type Result struct {
 	// Summary carries execution facts and recorded progress. RetryAt is a
 	// suggested retry time, with the actual schedule determined by the Server.
 	Wait *WaitFailure `json:"wait,omitempty"`
-	// EnvMissing carries one proved pre-start missing-prerequisite fact
-	// from a merge-queue re-verification (#1025). It is additive: older
+	// EnvMissing carries one proved pre-start missing-prerequisite fact,
+	// from a merge-queue re-verification (#1025) or, since #1024, from an
+	// ordinary claim bound to its lease instead of a queue synthesis.
+	// It is additive: older
 	// results omit it. It rides status "wait" and is a dedicated
 	// disposition: it is never a real task failure, never a substitute for
 	// the formal checks, and never inferred from an exit status or error
-	// text — only a typed execprep.MissingError may produce it. A nil
+	// text — only a typed preparation failure may produce it. A nil
 	// EnvMissing on a wait result stays an interruption, exactly as before.
 	EnvMissing *EnvMissing `json:"env_missing,omitempty"`
 	// IssueTitle and IssueBody carry the exact issue version this run's
@@ -673,14 +680,21 @@ type Result struct {
 type WaitStage string
 
 const (
+	WaitStagePlatform         WaitStage = "platform"
 	WaitStageModelService     WaitStage = "model_service"
 	WaitStageProjectStateRead WaitStage = "project_state_read"
 )
 
 // WaitFailure describes the external failure that interrupted the run.
 type WaitFailure struct {
-	Stage  WaitStage `json:"stage"`
-	Reason string    `json:"reason"` // bounded, redacted cause, prepared with DiagnosticTail
+	Platform string    `json:"platform,omitempty"`
+	Stage    WaitStage `json:"stage"`
+	Reason   string    `json:"reason"` // bounded, redacted cause, prepared with DiagnosticTail
+	// Capability is the optional single capability whose absence blocked
+	// the run (#1064). Additive: legacy results omit it and keep their
+	// current meaning. It names the gap only — it never carries
+	// credentials and never grants an exemption.
+	Capability *CapabilityRequirement `json:"capability,omitempty"`
 }
 
 const (
@@ -1065,15 +1079,22 @@ type Item struct {
 	// human approval. Older items may omit it even when Status is "approval".
 	Approval *ApprovalContext `json:"approval,omitempty"`
 
+	// EnvBlock (#1027) is the additive environment-block projection on the
+	// original issue: stage, affected commands, required-vs-actual
+	// conditions and the in-place re-verify affordance. Nil keeps every
+	// existing rendering byte-identical; see protocol/envblock.go for the
+	// field contract. Populated only when the ordinary/queue or platform-
+	// verify projection finds a live, settled environment block.
+	EnvBlock *EnvBlock `json:"env_block,omitempty"`
+
 	Progress *ProgressSummary `json:"progress,omitempty"`
 
 	// RunSeconds is the issue's accumulated actually-executing time across
 	// all runs (running and merge-queue verification), excluding waits,
-	// pauses, approvals and unanswered questions, in settled whole seconds.
-	// Optional and additive: records persisted before the field existed
-	// deserialize as 0, which readers render as no accumulated time. The
-	// decision record's atomic state transitions — never heartbeats — are
-	// the only writers.
+	// pauses, approvals and unanswered questions. It includes settled
+	// seconds and any closed lease segments. The current open segment is
+	// represented separately by RunStartedAt and RunUntil. Records persisted
+	// before the field existed deserialize as 0.
 	RunSeconds int `json:"run_seconds,omitempty"`
 	// RunStartedAt is the current execution round's start instant (RFC3339
 	// in JSON). Set only while the issue is actively executing; nil (or
@@ -1081,6 +1102,8 @@ type Item struct {
 	// existed — so readers fall back to RunSeconds alone and never
 	// extrapolate a running clock without an authoritative start.
 	RunStartedAt *time.Time `json:"run_started_at,omitempty"`
+	// RunUntil caps extrapolation of the current segment at lease expiry.
+	RunUntil *time.Time `json:"run_until,omitempty"`
 
 	// FirstStart and StartMissing are the optional shared runtime display
 	// facts (#832): the issue's first execution start, proven only by a
@@ -1146,6 +1169,10 @@ type Action struct {
 	// question that offered the options: Text carries the chosen option
 	// verbatim. Empty keeps the ordinary free-form reply semantics.
 	QuestionID string `json:"question_id,omitempty"`
+	// VerifyRequestID is the env_reverify binding to the exact
+	// platform-verify record the offer showed (issue #1027, verify scope
+	// only). Every other action ignores it.
+	VerifyRequestID string `json:"verify_request_id,omitempty"`
 	// Optional channel-supplied provenance for the persistent audit record.
 	// Only an authenticated entry sets these; empty means unknown and is
 	// never inferred from the action body.

@@ -414,6 +414,25 @@ func TestWindowsMXCSandboxCommandFailsClosedWithoutTool(t *testing.T) {
 	}
 }
 
+// SandboxToolUsable probes wxc-exec.exe through the same resolution path
+// sandboxCommand uses, reporting "sandbox unavailable" when it is missing.
+func TestWindowsSandboxToolUsable(t *testing.T) {
+	if _, err := exec.LookPath("wxc-exec.exe"); err != nil {
+		t.Fatalf("wxc-exec.exe must be installed for the container tests: %v", err)
+	}
+	if err := SandboxToolUsable(); err != nil {
+		t.Fatalf("a healthy Windows sandbox tool must pass: %v", err)
+	}
+	t.Setenv("PATH", "")
+	err := SandboxToolUsable()
+	if err == nil {
+		t.Fatal("an unusable Windows sandbox tool must fail the probe")
+	}
+	if !strings.Contains(err.Error(), "sandbox unavailable") {
+		t.Errorf("missing-tool failure must name the stage, got %v", err)
+	}
+}
+
 // The full positive path through the real wrapper chain: waitStarted
 // confirms the inner start through the status file, the duplex stream
 // round-trips two batches byte for byte while it is live, stderr stays

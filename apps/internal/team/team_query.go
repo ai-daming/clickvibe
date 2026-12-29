@@ -6,15 +6,16 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
 const queryChunk = 8192
@@ -32,6 +33,9 @@ func memberState(m *member, busy bool) string {
 		return "working"
 	case busy:
 		return "queued"
+	case !m.sessStart.IsZero():
+		// Lead turns and member discussion turns can run outside capacity.
+		return "working"
 	}
 	return "idle"
 }
@@ -46,8 +50,9 @@ func (t *team) memberStatusLocked(id string) string {
 	if m == nil {
 		return "idle"
 	}
-	if m.stopped || t.busy[id] || m.role != "worker" {
-		return memberState(m, t.busy[id])
+	state := memberState(m, t.busy[id])
+	if state != "idle" || m.role != "worker" {
+		return state
 	}
 	if r := t.resultLocked(id); r != nil {
 		if r.adopted {
@@ -55,7 +60,21 @@ func (t *team) memberStatusLocked(id string) string {
 		}
 		return "returned, awaiting integration"
 	}
-	return "idle"
+	return state
+}
+
+// liveActivitySuffix uses only the current round's in-flight observations.
+// The caller holds t.mu to keep the state, start time and tracker consistent.
+func liveActivitySuffix(m *member, state string, now time.Time) string {
+	if state != "working" || m.sessStart.IsZero() || m.prog == nil {
+		return ""
+	}
+	label := protocol.SafeActivity(m.prog.activeTool())
+	if label == "" {
+		return ""
+	}
+	elapsed := max(0, now.Sub(m.sessStart)).Truncate(time.Second)
+	return fmt.Sprintf(" — activity: %s, round elapsed: %s", label, elapsed)
 }
 
 // returnedWorkerLinesLocked lists the current completed results the Lead has
@@ -87,12 +106,82 @@ func (t *team) returnedWorkerLinesLocked() []string {
 	return lines
 }
 
+// artifactIneligibleError marks a path that exists but is not an archivable
+// regular file, including any symlink in its path components.
+type artifactIneligibleError struct {
+	name   string
+	reason string
+}
+
+func (e *artifactIneligibleError) Error() string {
+	if e.reason == "" {
+		return fmt.Sprintf("artifact %q is not a regular file", e.name)
+	}
+	return fmt.Sprintf("artifact %q is not a regular file (%s)", e.name, e.reason)
+}
+
+// openRegularArtifact opens name under mroot only when every parent path
+// component is an actual directory and the final entry is a regular file.
+// The archive walk (filepath.WalkDir) never descends through a symbolic link
+// directory, so a path reached through an interior symlink is not eligible.
+// Each parent is checked through its own Root so the lookup itself never
+// follows an interior link.
+func openRegularArtifact(mroot *os.Root, name string) (*os.File, error) {
+	parts := strings.Split(name, "/")
+	cur := mroot
+	owned := false
+	defer func() {
+		if owned {
+			cur.Close()
+		}
+	}()
+	for i := 0; i < len(parts)-1; i++ {
+		st, err := cur.Lstat(parts[i])
+		if err != nil {
+			return nil, fmt.Errorf("stat artifact path: %s", protocol.Diagnostic(err.Error()))
+		}
+		if !st.IsDir() {
+			return nil, &artifactIneligibleError{name: name, reason: fmt.Sprintf("path component %q is not a directory", strings.Join(parts[:i+1], "/"))}
+		}
+		next, err := cur.OpenRoot(parts[i])
+		if err != nil {
+			return nil, fmt.Errorf("open artifact directory: %s", protocol.Diagnostic(err.Error()))
+		}
+		if owned {
+			cur.Close()
+		}
+		cur, owned = next, true
+	}
+	last := parts[len(parts)-1]
+	st, err := cur.Lstat(last)
+	if err != nil {
+		return nil, fmt.Errorf("stat artifact: %s", protocol.Diagnostic(err.Error()))
+	}
+	if !st.Mode().IsRegular() {
+		return nil, &artifactIneligibleError{name: name}
+	}
+	f, err := cur.OpenFile(last, os.O_RDONLY|nonblockFlag, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open artifact: %s", protocol.Diagnostic(err.Error()))
+	}
+	fst, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, fmt.Errorf("stat artifact: %s", protocol.Diagnostic(err.Error()))
+	}
+	if !fst.Mode().IsRegular() || !os.SameFile(st, fst) {
+		f.Close()
+		return nil, &artifactIneligibleError{name: name}
+	}
+	return f, nil
+}
+
 // openArtifact opens a regular file under dir/artifacts/<member>/<name>.
 // member must be a single path element and name a valid slash-relative
 // path. The artifacts directory and the member directory are resolved
-// with Lstat to reject symlinked members; the per-member os.Root then
-// rejects any file symlink escaping the member directory, including
-// relative ones. O_NONBLOCK keeps named pipes from blocking on open;
+// with Lstat to reject symlinked members; every path component under the
+// member is checked without following symlinks, matching archiveOutputs'
+// WalkDir eligibility. O_NONBLOCK keeps named pipes from blocking on open;
 // they are rejected by the regular-file check afterwards.
 func openArtifact(dir, member, name string) (*os.File, error) {
 	if member == "" || name == "" || name == "." {
@@ -109,20 +198,7 @@ func openArtifact(dir, member, name string) (*os.File, error) {
 		return nil, err
 	}
 	defer mroot.Close()
-	f, err := mroot.OpenFile(name, os.O_RDONLY|nonblockFlag, 0)
-	if err != nil {
-		return nil, fmt.Errorf("open artifact: %s", protocol.Diagnostic(err.Error()))
-	}
-	st, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return nil, fmt.Errorf("stat artifact: %s", protocol.Diagnostic(err.Error()))
-	}
-	if !st.Mode().IsRegular() {
-		f.Close()
-		return nil, fmt.Errorf("artifact %q is not a regular file", name)
-	}
-	return f, nil
+	return openRegularArtifact(mroot, name)
 }
 
 // queryTeam answers a cv_team call with member and/or artifact set. Memory
@@ -154,6 +230,7 @@ func (t *team) queryTeam(id, artifact string, offset *int64) (string, error) {
 	// result, which the worker goroutines and handlers mutate under t.mu:
 	// keep it inside the critical section.
 	task, state := mem.task, t.memberStatusLocked(id)
+	activity := liveActivitySuffix(mem, state, time.Now())
 	item, round := mem.item, mem.deleg
 	desc := mem.role
 	if mem.prof != nil {
@@ -179,7 +256,7 @@ func (t *team) queryTeam(id, artifact string, offset *int64) (string, error) {
 		return t.readArtifactPage(id, artifact, offset)
 	}
 	var lines []string
-	lines = append(lines, fmt.Sprintf("%s (%s, %s)", id, desc, state))
+	lines = append(lines, fmt.Sprintf("%s (%s, %s)%s", id, desc, state, activity))
 	if task != "" {
 		lines = append(lines, "task: "+task)
 	}

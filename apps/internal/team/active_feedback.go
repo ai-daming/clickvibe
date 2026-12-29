@@ -56,6 +56,7 @@ func (w *activeFeedback) stop() {
 
 func (w *activeFeedback) observe(t *team, cs []protocol.Comment) {
 	var updates []msg
+	questions := feedbackQuestions(cs)
 	for i, c := range cs {
 		if c.Role != "user" {
 			continue
@@ -66,7 +67,7 @@ func (w *activeFeedback) observe(t *team, cs []protocol.Comment) {
 		w.seen[c.ID] = c.Text
 		w.revision++
 		updates = append(updates, msg{feedbackRevision: w.revision, From: "user",
-			Text: fmt.Sprintf("Feedback entry %d (new or edited): %s", i+1, c.Text)})
+			Text: fmt.Sprintf("Feedback entry %d (new or edited): %s", i+1, linkedAnswer(questions[c.ID], c.Text))})
 	}
 	w.transcript = protocol.Transcript(cs)
 	t.mu.Lock()

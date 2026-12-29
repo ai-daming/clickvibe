@@ -841,6 +841,7 @@ echo 'Completed the tool request'
 		t.Fatal(err)
 	}
 	var bind json.RawMessage
+	var optionBind json.RawMessage
 	var walk func(els []cardElement)
 	walk = func(els []cardElement) {
 		for _, el := range els {
@@ -849,11 +850,21 @@ echo 'Completed the tool request'
 				continue
 			}
 			for _, b := range el.Behaviors {
-				var v struct{ Action string }
+				var v struct{ Action, Option string }
 				if err := json.Unmarshal(b.Value, &v); err != nil {
 					t.Fatal(err, string(b.Value))
 				}
-				if v.Action == "reply" && bind == nil {
+				// #1065: a question card carries both one-click option buttons
+				// (reply binds naming their Option) and the free-input form's
+				// reply bind without an Option. The free-input answer below
+				// must use the latter; the option bind stays asserted as the
+				// card's own one-click credential.
+				if v.Action != "reply" {
+					continue
+				}
+				if v.Option != "" {
+					optionBind = b.Value
+				} else if bind == nil {
 					bind = b.Value
 				}
 			}
@@ -861,7 +872,10 @@ echo 'Completed the tool request'
 	}
 	walk(doc.Body.Elements)
 	if bind == nil {
-		t.Fatalf("no signed reply button on the question card: %s", questionCard)
+		t.Fatalf("no signed free-input reply button on the question card: %s", questionCard)
+	}
+	if optionBind == nil {
+		t.Fatalf("question card carries no signed one-click option buttons: %s", questionCard)
 	}
 	callback := map[string]any{
 		"schema": "2.0",

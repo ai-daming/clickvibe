@@ -353,10 +353,14 @@ func TestSandboxCommandCarriesToolReadGrants(t *testing.T) {
 		if a != "-D" || i+1 >= len(cmd.Args) {
 			continue
 		}
-		if v, ok := strings.CutPrefix(cmd.Args[i+1], "R"); ok {
+		key, v, ok := strings.Cut(cmd.Args[i+1], "=")
+		if !ok {
+			t.Fatalf("invalid sandbox parameter %q", cmd.Args[i+1])
+		}
+		if strings.HasPrefix(key, "R") {
 			reads = append(reads, v)
 		}
-		if v, ok := strings.CutPrefix(cmd.Args[i+1], "F"); ok {
+		if strings.HasPrefix(key, "F") {
 			files = append(files, v)
 		}
 	}

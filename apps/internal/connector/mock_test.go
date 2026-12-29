@@ -25,6 +25,11 @@ type mockDesk struct {
 	// distinguish request attempts from actual issue creations.
 	createAttempts []string
 	acts           []protocol.Action
+	// actAttempts records EVERY Act call, including ones refused by actErr
+	// or desk validation — a refused reply still reached the desk with its
+	// credential, so tests can assert the refused payload and that zero
+	// successful writes happened.
+	actAttempts []protocol.Action
 	events         []protocol.Event
 	posts          []protocol.Post
 	comments       []protocol.Comment // keyed by project/issue prefix
@@ -104,6 +109,7 @@ func (m *mockDesk) PinArtifact(project, issue, digest string) error {
 func (m *mockDesk) Act(_ context.Context, a protocol.Action) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.actAttempts = append(m.actAttempts, a)
 	if m.actErr != nil {
 		return m.actErr
 	}
