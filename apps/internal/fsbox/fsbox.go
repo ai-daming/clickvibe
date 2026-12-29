@@ -77,7 +77,7 @@ type Spec struct {
 	// configuration files of #1015). Every entry must resolve or the launch
 	// fails closed.
 	ReadOnly []string
-	// OptionalReadOnly lists read-only host entries discovered from a
+	// OptionalReadOnly lists exact executable files discovered from a
 	// trusted tool PATH. They compose like ReadOnly, but an entry that has
 	// vanished (for example a build staging file removed by an atomic tool
 	// update) is skipped instead of failing the launch. Explicit grants and
@@ -161,9 +161,6 @@ type Alias struct {
 	Host     string
 	Box      string
 	Writable bool
-	// Optional marks a PATH-discovered alias grant: a host entry that has
-	// vanished is skipped instead of failing the launch.
-	Optional bool
 }
 
 // layout is the validated canonical path set of one Spec.
@@ -394,24 +391,18 @@ func validate(spec Spec) (layout, error) {
 		cover(l.readOnly[len(l.readOnly)-1])
 	}
 	for i, r := range spec.OptionalReadOnly {
-		clean, ok, err := optionalPathLexical(r)
+		clean, err := cleanPathShape(r)
 		if err != nil {
 			return layout{}, fmt.Errorf("fsbox optional read-only[%d]: %w", i, err)
 		}
 		if err := rejectHomeAncestor(home, clean, "fsbox optional read-only"); err != nil {
 			return layout{}, err
 		}
-		if !ok {
-			continue
-		}
-		p, err := normalizePath(clean)
+		p, ok, err := normalizeOptionalPath(clean)
 		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
-			}
 			return layout{}, fmt.Errorf("fsbox optional read-only[%d]: %w", i, err)
 		}
-		if seen[p] {
+		if !ok || seen[p] {
 			continue
 		}
 		seen[p] = true
@@ -427,21 +418,6 @@ func validate(spec Spec) (layout, error) {
 		var herr error
 		if a.Writable {
 			host, herr = normalizeDir(a.Host)
-		} else if a.Optional {
-			clean, ok, lerr := optionalPathLexical(a.Host)
-			if lerr != nil {
-				return layout{}, fmt.Errorf("fsbox alias[%d] host: %w", i, lerr)
-			}
-			if err := rejectHomeAncestor(home, clean, "fsbox alias host"); err != nil {
-				return layout{}, err
-			}
-			if !ok {
-				continue
-			}
-			host, herr = normalizePath(clean)
-			if errors.Is(herr, fs.ErrNotExist) {
-				continue
-			}
 		} else {
 			host, herr = normalizePath(a.Host)
 		}
@@ -492,7 +468,7 @@ func validate(spec Spec) (layout, error) {
 		}
 		boxTaken[box] = true
 		dirBox[box] = isDirPath(host)
-		b := bind{host: host, box: box, optional: a.Optional && !a.Writable}
+		b := bind{host: host, box: box}
 		if a.Writable {
 			l.writable = append(l.writable, b)
 		} else {
@@ -874,34 +850,9 @@ func normalizeDir(p string) (string, error) {
 	return clean, nil
 }
 
-// optionalPathLexical validates the path shape of an opportunistic grant.
-// ok is false when the entry itself is absent (or a symlink to an absent
-// target), which the caller skips; invalid shapes still fail closed.
-func optionalPathLexical(p string) (string, bool, error) {
-	if p == "" || !filepath.IsAbs(p) {
-		return "", false, fmt.Errorf("path %q is not absolute", p)
-	}
-	for i := 0; i < len(p); i++ {
-		if p[i] < 0x20 || p[i] == 0x7f {
-			return "", false, fmt.Errorf("path %q contains a control character", p)
-		}
-	}
-	clean := filepath.Clean(p)
-	if clean == "/" {
-		return "", false, errors.New("refusing to expose the filesystem root")
-	}
-	if _, err := os.Lstat(clean); err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return clean, false, nil
-		}
-		return "", false, err
-	}
-	return clean, true, nil
-}
-
-// normalizePath validates one grant of either kind: absolute, existing, not
-// the filesystem root, and reached without crossing a symlink.
-func normalizePath(p string) (string, error) {
+// cleanPathShape validates the lexical shape shared by required and
+// opportunistic grants: absolute, control-character-free, not the root.
+func cleanPathShape(p string) (string, error) {
 	if p == "" || !filepath.IsAbs(p) {
 		return "", fmt.Errorf("path %q is not absolute", p)
 	}
@@ -914,6 +865,13 @@ func normalizePath(p string) (string, error) {
 	if clean == "/" {
 		return "", errors.New("refusing to expose the filesystem root")
 	}
+	return clean, nil
+}
+
+// resolveNormalizedPath validates one lexically cleaned grant: existing,
+// reaching the filesystem root only after a final check, and reached without
+// crossing a symlink.
+func resolveNormalizedPath(clean string) (string, error) {
 	if _, err := os.Lstat(clean); err != nil {
 		return "", err
 	}
@@ -929,6 +887,30 @@ func normalizePath(p string) (string, error) {
 		return "", fmt.Errorf("path %q resolves through symlink to %q", clean, real)
 	}
 	return real, nil
+}
+
+// normalizePath validates one required grant.
+func normalizePath(p string) (string, error) {
+	clean, err := cleanPathShape(p)
+	if err != nil {
+		return "", err
+	}
+	return resolveNormalizedPath(clean)
+}
+
+// normalizeOptionalPath validates one opportunistic grant whose lexical
+// shape was already checked. ok is false when the entry itself is absent (or
+// a symlink to an absent target), which the caller skips; invalid shapes and
+// other filesystem errors still fail closed.
+func normalizeOptionalPath(clean string) (string, bool, error) {
+	p, err := resolveNormalizedPath(clean)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return clean, false, nil
+		}
+		return "", false, err
+	}
+	return p, true, nil
 }
 
 func homeDir() string {

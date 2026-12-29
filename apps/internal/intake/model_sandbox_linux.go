@@ -78,7 +78,7 @@ func (s modelSandbox) argv(launchArgs []string, env []string) ([]string, error) 
 			}
 			continue
 		}
-		aliases = append(aliases, fsbox.Alias{Host: m.Host, Box: m.Box, Optional: m.Optional})
+		aliases = append(aliases, fsbox.Alias{Host: m.Host, Box: m.Box})
 	}
 	// Sandbox-visible symlinks keep the trusted PATH spellings of symlinked
 	// launchers resolvable without widening any bind (Node realpath and

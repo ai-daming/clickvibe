@@ -28,12 +28,17 @@ func mkdirTest(t *testing.T, path string) {
 }
 
 func mountFor(mounts []SandboxMount, host, box string) bool {
+	_, ok := findMount(mounts, host, box)
+	return ok
+}
+
+func findMount(mounts []SandboxMount, host, box string) (SandboxMount, bool) {
 	for _, m := range mounts {
 		if m.Host == host && m.Box == box {
-			return true
+			return m, true
 		}
 	}
-	return false
+	return SandboxMount{}, false
 }
 
 // linkFor reports whether links contain a sandbox link at box pointing to
@@ -536,14 +541,14 @@ func TestLinuxToolMountsPathScanEntriesStayOptional(t *testing.T) {
 			t.Fatalf("PATH-scanned entry %s must be optional: %+v", p, desc.Mounts)
 		}
 	}
-	if m, ok := findMount(desc.Mounts, goRoot, goRoot); !ok || !m.Optional {
-		t.Fatalf("unrelated PATH companion root %s must be optional: %+v", goRoot, desc.Mounts)
+	if m, ok := findMount(desc.Mounts, goRoot, goRoot); !ok || m.Optional {
+		t.Fatalf("verified PATH companion root must stay required: %+v", desc.Mounts)
 	}
 	link := filepath.Join(toolDir, "go")
 	if l, ok := findLink(desc.Links, link, filepath.Join(goRoot, "bin", "go")); !ok {
 		t.Fatalf("go alias link missing: %+v", desc.Links)
-	} else if !l.Optional {
-		t.Fatalf("unrelated PATH alias link must be optional: %+v", l)
+	} else if l.Optional {
+		t.Fatalf("alias link to a required target must stay required: %+v", l)
 	}
 
 	// Selecting an entry grants it as required.
@@ -605,4 +610,216 @@ func TestLinuxToolMountsRejectsWorktreeSymlinkEscape(t *testing.T) {
 	if !strings.Contains(err.Error(), "resolves outside the worktree") {
 		t.Fatalf("unexpected escape error: %v", err)
 	}
+}
+
+// TestLinuxToolMountsSelectedSymlinkAliasStaysRequired proves the selected
+// executable promotes both the exact file grant first discovered by the PATH
+// scan and its PATH alias link to required.
+func TestLinuxToolMountsSelectedSymlinkAliasStaysRequired(t *testing.T) {
+	base := t.TempDir()
+	work := filepath.Join(base, "work")
+	mkdirTest(t, work)
+	plainDir := filepath.Join(base, "plain")
+	mkdirTest(t, plainDir)
+	target := filepath.Join(plainDir, "tool")
+	writeTestFile(t, target, "#!/bin/sh\n", 0o755)
+	toolDir := filepath.Join(base, "bin")
+	mkdirTest(t, toolDir)
+	alias := filepath.Join(toolDir, "tool")
+	if err := os.Symlink(target, alias); err != nil {
+		t.Fatal(err)
+	}
+	selected, err := ExecutableLookup("tool", []string{toolDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool, err := LinuxToolMounts(selected, work, []string{toolDir}, nil, false)
+	if err != nil {
+		t.Fatalf("LinuxToolMounts selected alias: %v", err)
+	}
+	if tool.Executable != alias {
+		t.Fatalf("executable spelling = %q, want %q", tool.Executable, alias)
+	}
+	if m, ok := findMount(tool.Mounts, target, target); !ok || m.Optional {
+		t.Fatalf("selected exact target must be required: %+v", tool.Mounts)
+	}
+	if l, ok := findLink(tool.Links, alias, target); !ok || l.Optional {
+		t.Fatalf("selected alias link must be required: %+v", tool.Links)
+	}
+}
+
+// TestLinuxToolMountsAuthorizedRootKeepsALinkRequired proves an explicit
+// authorized root keeps a PATH-derived alias link required even though the
+// PATH scan discovered it as an opportunistic entry.
+func TestLinuxToolMountsAuthorizedRootKeepsALinkRequired(t *testing.T) {
+	base := t.TempDir()
+	work := filepath.Join(base, "work")
+	mkdirTest(t, work)
+	root := filepath.Join(base, "authorized")
+	target := filepath.Join(root, "tool")
+	writeTestFile(t, target, "#!/bin/sh\n", 0o755)
+	toolDir := filepath.Join(base, "bin")
+	mkdirTest(t, toolDir)
+	alias := filepath.Join(toolDir, "tool")
+	if err := os.Symlink(target, alias); err != nil {
+		t.Fatal(err)
+	}
+	shell, err := ExecutableLookup("sh", []string{"/usr/bin", "/bin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool, err := LinuxToolMounts(shell, work, []string{toolDir, "/usr/bin", "/bin"}, []string{root}, false)
+	if err != nil {
+		t.Fatalf("LinuxToolMounts authorized root: %v", err)
+	}
+	if m, ok := findMount(tool.Mounts, root, root); !ok || m.Optional {
+		t.Fatalf("authorized root must stay required: %+v", tool.Mounts)
+	}
+	if hasMountBox(tool.Mounts, target) {
+		t.Fatalf("authorized root should cover the exact file without a child mount: %+v", tool.Mounts)
+	}
+	if l, ok := findLink(tool.Links, alias, target); !ok || l.Optional {
+		t.Fatalf("alias link into a required root must be required: %+v", tool.Links)
+	}
+}
+
+// TestMountBuilderRequiredOrdering pins both insertion orders of the
+// optional/required merge: an opportunistic directory must never downgrade
+// a required child or a required covering directory.
+func TestMountBuilderRequiredOrdering(t *testing.T) {
+	const (
+		parent     = "/opt/tool"
+		child      = "/opt/tool/bin/tool"
+		parentHost = "/opt/tool-real"
+		childHost  = "/opt/tool-real/bin/tool"
+	)
+	mountOf := func(mb *mountBuilder, host, box string) (SandboxMount, bool) {
+		for _, m := range mb.mounts() {
+			if m.Host == host && m.Box == box {
+				return m, true
+			}
+		}
+		return SandboxMount{}, false
+	}
+	t.Run("required child then optional parent supersedes", func(t *testing.T) {
+		mb := newMountBuilder()
+		if err := mb.addMode(childHost, child, false, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := mb.addMode(parentHost, parent, true, true); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := mountOf(mb, childHost, child); ok {
+			t.Fatalf("child mount was not superseded by its parent: %+v", mb.mounts())
+		}
+		m, ok := mountOf(mb, parentHost, parent)
+		if !ok || m.Optional {
+			t.Fatalf("parent folding a required child must be required: %+v", mb.mounts())
+		}
+	})
+	t.Run("optional parent then required child promotes parent", func(t *testing.T) {
+		mb := newMountBuilder()
+		if err := mb.addMode(parentHost, parent, true, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := mb.addMode(childHost, child, false, false); err != nil {
+			t.Fatal(err)
+		}
+		m, ok := mountOf(mb, parentHost, parent)
+		if !ok || m.Optional {
+			t.Fatalf("optional parent covering a required child must be promoted: %+v", mb.mounts())
+		}
+	})
+	t.Run("required child then optional child stays required", func(t *testing.T) {
+		mb := newMountBuilder()
+		if err := mb.addMode(childHost, child, false, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := mb.addMode(childHost, child, false, true); err != nil {
+			t.Fatal(err)
+		}
+		if m, ok := mountOf(mb, childHost, child); !ok || m.Optional {
+			t.Fatalf("optional duplicate must not downgrade required mount: %+v", mb.mounts())
+		}
+	})
+	t.Run("optional child then required child is required", func(t *testing.T) {
+		mb := newMountBuilder()
+		if err := mb.addMode(childHost, child, false, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := mb.addMode(childHost, child, false, false); err != nil {
+			t.Fatal(err)
+		}
+		if m, ok := mountOf(mb, childHost, child); !ok || m.Optional {
+			t.Fatalf("required duplicate must promote optional mount: %+v", mb.mounts())
+		}
+	})
+}
+
+// TestMountBuilderRequiredLinkPropagation pins link/alias promotion through
+// duplicate links and require().
+func TestMountBuilderRequiredLinkPropagation(t *testing.T) {
+	const (
+		root  = "/opt/tool"
+		file  = "/opt/tool/bin/tool"
+		alias = "/opt/bin/tool"
+	)
+	linkOf := func(mb *mountBuilder, link, target string) (SandboxLink, bool) {
+		for _, l := range mb.linksList() {
+			if l.Link == link && l.Target == target {
+				return l, true
+			}
+		}
+		return SandboxLink{}, false
+	}
+	t.Run("required link then optional duplicate stays required", func(t *testing.T) {
+		mb := newMountBuilder()
+		if err := mb.linkMode(alias, file, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := mb.linkMode(alias, file, true); err != nil {
+			t.Fatal(err)
+		}
+		if l, ok := linkOf(mb, alias, file); !ok || l.Optional {
+			t.Fatalf("optional duplicate must not downgrade required link: %+v", mb.linksList())
+		}
+	})
+	t.Run("optional link then required duplicate is required", func(t *testing.T) {
+		mb := newMountBuilder()
+		if err := mb.linkMode(alias, file, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := mb.linkMode(alias, file, false); err != nil {
+			t.Fatal(err)
+		}
+		if l, ok := linkOf(mb, alias, file); !ok || l.Optional {
+			t.Fatalf("required duplicate must promote optional link: %+v", mb.linksList())
+		}
+	})
+	t.Run("require promotes covering root and selected link", func(t *testing.T) {
+		mb := newMountBuilder()
+		if err := mb.addMode(root, root, true, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := mb.addFileMode(file, alias, true); err != nil {
+			t.Fatal(err)
+		}
+		mb.require(file)
+		mb.require(alias)
+		found := false
+		for _, m := range mb.mounts() {
+			if m.Host == root && m.Box == root {
+				found = true
+				if m.Optional {
+					t.Fatalf("covering root must be promoted by require: %+v", mb.mounts())
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("covering root missing: %+v", mb.mounts())
+		}
+		if l, ok := linkOf(mb, alias, file); !ok || l.Optional {
+			t.Fatalf("selected alias link must be required: %+v", mb.linksList())
+		}
+	})
 }

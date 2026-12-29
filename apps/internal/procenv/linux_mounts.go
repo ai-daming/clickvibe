@@ -27,9 +27,10 @@ import (
 type SandboxMount struct {
 	Host string
 	Box  string
-	// Optional marks a grant discovered opportunistically from a trusted
-	// PATH directory. It is skipped if the entry vanishes during launch;
-	// explicit grants and the selected executable stay required.
+	// Optional marks an exact executable file grant discovered
+	// opportunistically from a trusted PATH directory. It is skipped if the
+	// entry vanishes during launch; explicit grants, verified companion
+	// roots and the selected executable stay required.
 	Optional bool
 }
 
@@ -57,8 +58,8 @@ type LinuxTool struct {
 type SandboxLink struct {
 	Link   string
 	Target string
-	// Optional marks a link derived from an opportunistic PATH entry: if
-	// its target grant vanished, the link is omitted.
+	// Optional marks a link derived from an opportunistic PATH exact entry:
+	// if its target grant is also optional and vanished, the link is omitted.
 	Optional bool
 }
 
@@ -148,14 +149,12 @@ func LinuxTLSMounts(env []string) ([]SandboxMount, error) {
 // would have to create a mountpoint on a read-only bind) unless the new
 // directory mount supersedes a narrower previous entry.
 type mountBuilder struct {
-	list         []SandboxMount
-	dir          map[string]bool
-	shape        map[string]bool // key -> host is dir
-	byBox        map[string]string
-	optional     map[string]bool // mountKey -> optional grant
-	links        []SandboxLink
-	byLink       map[string]string
-	linkOptional map[string]bool // link -> optional link
+	list   []SandboxMount
+	dir    map[string]bool
+	shape  map[string]bool // key -> host is dir
+	byBox  map[string]string
+	links  []SandboxLink
+	byLink map[string]string
 	// broken records alias spellings whose sandbox path is already exposed
 	// by a directory bind but does not resolve to the granted file inside
 	// the bound tree: the entry is skipped independently in the PATH scan
@@ -165,7 +164,7 @@ type mountBuilder struct {
 }
 
 func newMountBuilder() *mountBuilder {
-	return &mountBuilder{dir: map[string]bool{}, shape: map[string]bool{}, byBox: map[string]string{}, optional: map[string]bool{}, byLink: map[string]string{}, linkOptional: map[string]bool{}, broken: map[string]string{}}
+	return &mountBuilder{dir: map[string]bool{}, shape: map[string]bool{}, byBox: map[string]string{}, byLink: map[string]string{}, broken: map[string]string{}}
 }
 
 func mountKey(host, box string) string { return host + "\x00" + box }
@@ -179,98 +178,82 @@ func (m *mountBuilder) addMode(host, box string, isDir, optional bool) error {
 		return fmt.Errorf("empty mount path")
 	}
 	key := mountKey(host, box)
-	if _, ok := m.byBox[box]; ok {
-		if m.byBox[box] == host {
+	if existing, ok := m.byBox[box]; ok {
+		if existing == host {
 			if !optional {
-				delete(m.optional, key)
-			} else if _, wasOptional := m.optional[key]; wasOptional {
-				m.optional[key] = true
+				for i := range m.list {
+					if m.list[i].Host == host && m.list[i].Box == box {
+						m.list[i].Optional = false
+						break
+					}
+				}
 			}
 			return nil
 		}
-		return fmt.Errorf("sandbox path %q is already bound from %q", box, m.byBox[box])
+		return fmt.Errorf("sandbox path %q is already bound from %q", box, existing)
 	}
 	// A mount below a directory mount would require creating a mountpoint
 	// inside a read-only host bind. The parent already exposes the same
-	// host tree, so an identical-path child is simply omitted.
-	for _, existing := range m.list {
+	// host tree, so an identical-path child is simply omitted; a required
+	// child still makes the covering directory required.
+	for i, existing := range m.list {
 		ekey := mountKey(existing.Host, existing.Box)
 		if m.shape[ekey] && linuxPathContains(existing.Box, box) && existing.Box != box {
 			if !optional {
-				// A required grant covered by an opportunistic directory
-				// makes that directory required too.
-				delete(m.optional, ekey)
+				m.list[i].Optional = false
 			}
 			return nil
 		}
 	}
 	// A wider directory mount supersedes earlier mounts that fall strictly
 	// inside its box and host tree (only when both mappings share the same
-	// relative paths, so an unrelated alias is never hidden).
+	// relative paths, so an unrelated alias is never hidden). An
+	// opportunistic directory never downgrades a required child: the
+	// merged parent is required when it removed any required grant.
 	if isDir {
 		kept := m.list[:0]
 		for _, existing := range m.list {
 			if linuxPathContains(box, existing.Box) && existing.Box != box &&
 				linuxPathContains(host, existing.Host) &&
 				strings.TrimPrefix(existing.Box, box) == strings.TrimPrefix(existing.Host, host) {
+				if !existing.Optional {
+					optional = false
+				}
 				ekey := mountKey(existing.Host, existing.Box)
 				delete(m.byBox, existing.Box)
 				delete(m.shape, ekey)
 				delete(m.dir, ekey)
-				delete(m.optional, ekey)
 				continue
 			}
 			kept = append(kept, existing)
 		}
 		m.list = kept
 	}
-	m.list = append(m.list, SandboxMount{Host: host, Box: box})
+	m.list = append(m.list, SandboxMount{Host: host, Box: box, Optional: optional})
 	m.byBox[box] = host
 	m.shape[key] = isDir
 	if isDir {
 		m.dir[key] = true
 	}
-	if optional {
-		m.optional[key] = true
-	}
 	return nil
-}
-
-// mounts returns the final mount list with its current optional state.
-func (m *mountBuilder) mounts() []SandboxMount {
-	out := make([]SandboxMount, len(m.list))
-	copy(out, m.list)
-	for i := range out {
-		if m.optional[mountKey(out[i].Host, out[i].Box)] {
-			out[i].Optional = true
-		}
-	}
-	return out
-}
-
-// linksList returns the final sandbox link list with optional state.
-func (m *mountBuilder) linksList() []SandboxLink {
-	out := make([]SandboxLink, len(m.links))
-	copy(out, m.links)
-	for i := range out {
-		if m.linkOptional[out[i].Link] {
-			out[i].Optional = true
-		}
-	}
-	return out
 }
 
 // require clears the optional mark from every grant covering box and from
 // the sandbox link at box: the selected executable and anything it needs
 // must stay fail-closed.
 func (m *mountBuilder) require(box string) {
-	for _, existing := range m.list {
-		ekey := mountKey(existing.Host, existing.Box)
-		if existing.Box == box || (m.shape[ekey] && linuxPathContains(existing.Box, box)) {
-			delete(m.optional, ekey)
+	for i := range m.list {
+		existing := &m.list[i]
+		key := mountKey(existing.Host, existing.Box)
+		if existing.Box == box || (m.shape[key] && linuxPathContains(existing.Box, box)) {
+			existing.Optional = false
 		}
 	}
-	delete(m.linkOptional, box)
+	for i := range m.links {
+		if m.links[i].Link == box {
+			m.links[i].Optional = false
+		}
+	}
 }
 
 func (m *mountBuilder) covers(p string) bool {
@@ -283,9 +266,27 @@ func (m *mountBuilder) covers(p string) bool {
 	return false
 }
 
+// coveredByRequired reports whether p is exposed by a required grant.
+func (m *mountBuilder) coveredByRequired(p string) bool {
+	for _, existing := range m.list {
+		if existing.Optional {
+			continue
+		}
+		key := mountKey(existing.Host, existing.Box)
+		if p == existing.Box || (m.shape[key] && linuxPathContains(existing.Box, p)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *mountBuilder) hasRoot(root string) bool {
 	return m.dir[mountKey(root, root)]
 }
+
+func (m *mountBuilder) mounts() []SandboxMount { return m.list }
+
+func (m *mountBuilder) linksList() []SandboxLink { return m.links }
 
 // addFile grants one exact executable entry. A file at a different sandbox
 // spelling (a trusted PATH alias or resolved launcher name) becomes a
@@ -325,7 +326,11 @@ func (m *mountBuilder) addFileMode(host, box string, optional bool) error {
 		}
 		return nil
 	}
-	return m.linkMode(box, host, optional)
+	// The link is only opportunistic when its canonical target is also
+	// opportunistic; a target already backed by a required grant keeps a
+	// required link.
+	linkOptional := optional && !m.coveredByRequired(host)
+	return m.linkMode(box, host, linkOptional)
 }
 
 // coveringDir returns the directory bind that already exposes p's sandbox
@@ -361,17 +366,19 @@ func (m *mountBuilder) linkMode(link, target string, optional bool) error {
 	if cur, ok := m.byLink[link]; ok {
 		if cur == target {
 			if !optional {
-				delete(m.linkOptional, link)
+				for i := range m.links {
+					if m.links[i].Link == link && m.links[i].Target == target {
+						m.links[i].Optional = false
+						break
+					}
+				}
 			}
 			return nil
 		}
 		return fmt.Errorf("sandbox path %q already links to %q", link, cur)
 	}
 	m.byLink[link] = target
-	m.links = append(m.links, SandboxLink{Link: link, Target: target})
-	if optional {
-		m.linkOptional[link] = true
-	}
+	m.links = append(m.links, SandboxLink{Link: link, Target: target, Optional: optional})
 	return nil
 }
 

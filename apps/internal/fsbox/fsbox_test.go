@@ -276,7 +276,7 @@ func TestArgvOptionalReadOnlySkipsVanishedEntry(t *testing.T) {
 	}
 }
 
-func TestArgvOptionalAliasSkipsVanishedHost(t *testing.T) {
+func TestArgvAliasVanishedHostFailsClosed(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "root")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
@@ -286,15 +286,11 @@ func TestArgvOptionalAliasSkipsVanishedHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	missingHost := filepath.Join(t.TempDir(), "gone-root")
-	argv, err := Argv([]string{"sh"}, Spec{
+	if _, err := Argv([]string{"sh"}, Spec{
 		Dir:     t.TempDir(),
-		Aliases: []Alias{{Host: missingHost, Box: aliasDir, Optional: true}},
-	})
-	if err != nil {
-		t.Fatalf("optional alias with vanished host must be skipped: %v", err)
-	}
-	if strings.Contains(strings.Join(argv, "\n"), aliasDir) {
-		t.Fatalf("vanished optional alias entered argv: %v", argv)
+		Aliases: []Alias{{Host: missingHost, Box: aliasDir}},
+	}); err == nil {
+		t.Fatal("explicit alias with vanished host must fail closed")
 	}
 }
 

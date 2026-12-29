@@ -9,10 +9,11 @@ package procenv
 // versioned Go/Node/JS/Codex/JDK tree); each alias is examined at most once
 // and only its verified dedicated install/package root is granted. An
 // absent, broken or unrecognized alias is skipped independently so an
-// ordinary launch is never failed by an unrelated PATH entry; grants
-// discovered from the PATH stay optional through launch so an entry that
-// vanishes during an atomic tool update is skipped instead of failing the
-// selected command, while the selected tool and explicit roots fail closed.
+// ordinary launch is never failed by an unrelated PATH entry. Only an exact
+// executable entry discovered in a trusted PATH directory stays optional
+// through launch, so a staging file removed by an atomic tool update is
+// skipped instead of failing the selected command; verified companion roots
+// and aliases, the selected tool and explicit roots fail closed.
 
 import (
 	"encoding/json"
@@ -71,10 +72,10 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 			roots = append(roots, root)
 		}
 	}
-	addRootMount := func(root string, box string, optional bool) {
+	addRootMount := func(root string, box string) {
 		if box == "" || box == root {
 			if !linuxSystemRuntime(root) {
-				_ = mb.addMode(root, root, true, optional)
+				_ = mb.add(root, root, true)
 			}
 			return
 		}
@@ -86,11 +87,11 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 		if err := linuxRejectBroad(box, "linux tool alias"); err != nil {
 			return
 		}
-		_ = mb.addMode(root, box, true, optional)
+		_ = mb.add(root, box, true)
 	}
-	addRootWithLinks := func(root string, links []linuxLinkStep, optional bool) {
+	addRootWithLinks := func(root string, links []linuxLinkStep) {
 		recordRoot(root)
-		addRootMount(root, root, optional)
+		addRootMount(root, root)
 		for _, step := range links {
 			if step.Link == "" || step.Link == root {
 				continue
@@ -103,7 +104,7 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 				continue
 			}
 			if filepath.Clean(realLink) == root {
-				addRootMount(root, step.Link, optional)
+				addRootMount(root, step.Link)
 			}
 		}
 	}
@@ -128,9 +129,9 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 			return LinuxTool{}, err
 		}
 		recordRoot(real)
-		addRootMount(real, real, false)
+		addRootMount(real, real)
 		if clean != real {
-			addRootMount(real, clean, false)
+			addRootMount(real, clean)
 		}
 	}
 
@@ -182,8 +183,8 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 		if real != clean {
 			if root := firstUsableRoot(findRootCandidatesForDir(real), work); root != "" {
 				recordRoot(root)
-				addRootMount(root, root, true)
-				addRootMount(root, aliasRootFor(root, real, clean), true)
+				addRootMount(root, root)
+				addRootMount(root, aliasRootFor(root, real, clean))
 				continue
 			}
 		}
@@ -230,7 +231,7 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 				if linuxVerifyRootBoundary(root, work) != nil {
 					continue
 				}
-				addRootWithLinks(root, links, true)
+				addRootWithLinks(root, links)
 				break
 			}
 			// The PATH spelling itself stays resolvable for descendants:
@@ -276,7 +277,7 @@ func LinuxToolMounts(selected, workDir string, toolPath, authorizedRoots []strin
 			if linuxVerifyRootBoundary(root, work) != nil {
 				continue
 			}
-			addRootWithLinks(root, selLinks, false)
+			addRootWithLinks(root, selLinks)
 			pickedRoot = root
 			break
 		}

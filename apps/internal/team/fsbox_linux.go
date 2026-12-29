@@ -267,6 +267,10 @@ func linuxSandboxSpec(ctx context.Context, argv []string, paths sandboxLayout, e
 	if err != nil {
 		return fsbox.Spec{}, nil, nil, fmt.Errorf("filesystem isolation: %w", err)
 	}
+	// A required link (the selected executable's alias spelling) must not
+	// depend on an opportunistic target grant: promote any covering grant so
+	// a vanished target fails closed instead of skipping the launch entry.
+	linuxPromoteRequiredLinkTargets(paths.dir, extras, merged, tool.Links)
 	spec := fsbox.Spec{
 		Dir:           paths.dir,
 		ReadOnlyDir:   readOnlyDir,
@@ -282,7 +286,7 @@ func linuxSandboxSpec(ctx context.Context, argv []string, paths sandboxLayout, e
 				spec.ReadOnly = append(spec.ReadOnly, m.host)
 			}
 		} else {
-			spec.Aliases = append(spec.Aliases, fsbox.Alias{Host: m.host, Box: m.box, Optional: m.optional})
+			spec.Aliases = append(spec.Aliases, fsbox.Alias{Host: m.host, Box: m.box})
 		}
 		exactBoxes[m.box] = m.host
 	}
@@ -333,21 +337,14 @@ func linuxSandboxSpec(ctx context.Context, argv []string, paths sandboxLayout, e
 			// instead of silently overriding it with a link.
 			return fsbox.Spec{}, nil, nil, fmt.Errorf("filesystem isolation: sandbox link %q collides with an existing grant", link)
 		}
-		optional := false
-		for _, m := range merged {
-			if m.box == target && m.optional {
-				optional = true
-				break
-			}
-		}
 		if !visible(target) {
-			if optional {
+			if l.Optional {
 				continue
 			}
 			return fsbox.Spec{}, nil, nil, fmt.Errorf("filesystem isolation: sandbox link %q target %q is not covered by the approved grants", link, target)
 		}
 		seenLinks[link] = target
-		spec.Symlinks = append(spec.Symlinks, fsbox.Symlink{Link: link, Target: target, Optional: l.Optional || optional})
+		spec.Symlinks = append(spec.Symlinks, fsbox.Symlink{Link: link, Target: target, Optional: linuxSymlinkOptional(l, paths.dir, extras, merged, target)})
 	}
 	runArgv := append([]string(nil), argv...)
 	if filepath.IsAbs(argv[0]) && tool.Executable != "" && tool.Executable != argv[0] {
@@ -449,15 +446,72 @@ func linuxIsDir(p string) bool {
 	return err == nil && fi.IsDir()
 }
 
+// linuxLinkTargetRequired reports whether target is already exposed by a
+// required grant: the worktree, a writable extra, the system runtime or a
+// non-optional merged mount (exact or directory).
+func linuxLinkTargetRequired(dir string, extras []string, merged []linuxMount, target string) bool {
+	if containsPath(dir, target) || linuxSystemRuntimePath(target) {
+		return true
+	}
+	for _, w := range extras {
+		if containsPath(w, target) {
+			return true
+		}
+	}
+	for _, m := range merged {
+		if m.optional {
+			continue
+		}
+		if m.box == target || (m.dir && containsPath(m.box, target)) {
+			return true
+		}
+	}
+	return false
+}
+
+// linuxPromoteRequiredLinkTargets promotes every merged mount covering the
+// target of a required link to required, so a required entry never becomes
+// skippable through opportunistic grant propagation.
+func linuxPromoteRequiredLinkTargets(dir string, extras []string, merged []linuxMount, links []procenv.SandboxLink) {
+	for _, l := range links {
+		if l.Optional || l.Link == "" || l.Target == "" {
+			continue
+		}
+		target := filepath.Clean(l.Target)
+		if linuxLinkTargetRequired(dir, extras, merged, target) {
+			continue
+		}
+		for i := range merged {
+			if merged[i].box == target || (merged[i].dir && containsPath(merged[i].box, target)) {
+				merged[i].optional = false
+			}
+		}
+	}
+}
+
+// linuxSymlinkOptional marks a link optional only when the link itself is an
+// opportunistic PATH-derived link and its target has no required grant.
+func linuxSymlinkOptional(l procenv.SandboxLink, dir string, extras []string, merged []linuxMount, target string) bool {
+	return l.Optional && !linuxLinkTargetRequired(dir, extras, merged, target)
+}
+
 // linuxMergeMounts deduplicates trusted read-only mounts, omits entries the
 // worktree or a writable grant already exposes (including their writable
 // nested shadows), and skips paths covered by the system runtime. A
 // directory mount supersedes narrower mounts that share its host/box
-// relative layout so no mountpoint is created on a read-only bind; a real
-// conflict on the same box path fails closed.
+// relative layout so no mountpoint is created on a read-only bind; a
+// required grant always keeps the merged mount required in either order; a
+// real conflict on the same box path fails closed.
 func linuxMergeMounts(mounts []linuxMount, coveredByWritable func(string) bool) ([]linuxMount, error) {
 	var out []linuxMount
-	byBox := map[string]linuxMount{}
+	findBox := func(box string) int {
+		for i := range out {
+			if out[i].box == box {
+				return i
+			}
+		}
+		return -1
+	}
 	for _, m := range mounts {
 		if m.host == "" || m.box == "" {
 			continue
@@ -468,66 +522,50 @@ func linuxMergeMounts(mounts []linuxMount, coveredByWritable func(string) bool) 
 		if m.host == m.box && linuxSystemRuntimePath(m.box) {
 			continue
 		}
-		if existing, ok := byBox[m.box]; ok {
-			if existing.host == m.host {
-				if existing.optional && !m.optional {
-					for i := range out {
-						if out[i].box == m.box && out[i].host == m.host {
-							out[i].optional = false
-							break
-						}
-					}
-					existing.optional = false
-					byBox[m.box] = existing
-				}
-				continue
+		if i := findBox(m.box); i >= 0 {
+			if out[i].host != m.host {
+				return nil, fmt.Errorf("sandbox box path %q is bound from two hosts (%q and %q)", m.box, out[i].host, m.host)
 			}
-			return nil, fmt.Errorf("sandbox box path %q is bound from two hosts (%q and %q)", m.box, existing.host, m.host)
+			if !m.optional {
+				out[i].optional = false
+			}
+			continue
 		}
 		// Skip a child already visible through a bound directory with the
 		// same relative layout; never mount inside a read-only directory bind.
-		covered, removed := false, false
-		removedRequired := false
-		kept := out[:0]
-		for _, e := range out {
-			if e.dir && containsPath(e.box, m.box) && containsPath(e.host, m.host) {
-				if strings.TrimPrefix(m.box, e.box) == strings.TrimPrefix(m.host, e.host) {
-					if !m.optional {
-						for i := range out {
-							if out[i].box == e.box && out[i].host == e.host {
-								out[i].optional = false
-								break
-							}
-						}
-						e.optional = false
-						byBox[e.box] = e
-					}
-					covered = true
-					break
+		covered := false
+		for i := range out {
+			e := &out[i]
+			if e.dir && containsPath(e.box, m.box) && containsPath(e.host, m.host) &&
+				strings.TrimPrefix(m.box, e.box) == strings.TrimPrefix(m.host, e.host) {
+				if !m.optional {
+					e.optional = false
 				}
+				covered = true
+				break
 			}
-			if m.dir && containsPath(m.box, e.box) && containsPath(m.host, e.host) &&
-				strings.TrimPrefix(e.box, m.box) == strings.TrimPrefix(e.host, m.host) {
-				if !e.optional {
-					removedRequired = true
-				}
-				delete(byBox, e.box)
-				removed = true
-				continue
-			}
-			kept = append(kept, e)
 		}
 		if covered {
 			continue
 		}
-		if removed {
+		// A wider directory mount supersedes earlier mounts that fall
+		// strictly inside its box and host tree. Removing any required
+		// child makes the merged parent required too.
+		if m.dir {
+			kept := out[:0]
+			for _, e := range out {
+				if containsPath(m.box, e.box) && containsPath(m.host, e.host) &&
+					strings.TrimPrefix(e.box, m.box) == strings.TrimPrefix(e.host, m.host) {
+					if !e.optional {
+						m.optional = false
+					}
+					continue
+				}
+				kept = append(kept, e)
+			}
 			out = kept
 		}
-		if removedRequired {
-			m.optional = false
-		}
 		out = append(out, m)
-		byBox[m.box] = m
 	}
 	return out, nil
 }
