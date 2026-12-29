@@ -35,10 +35,8 @@ package bootstrap
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -46,8 +44,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ai-daming/clickvibe/apps/internal/node"
 	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/servercfg"
 )
 
 // accessCommandTimeout bounds one local probe command; the run-scoped
@@ -240,27 +238,24 @@ func categoryText(f accessFailure, what string) string {
 
 // bytesBuffer abstracts the probe's two output pipes (a *bytes.Buffer in
 // production; tests may substitute recorder types).
-type byteBuffer = bytes.Buffer
-
 // firstRepoSource is the single reader of the first-repository locator.
-// The configured source wins; otherwise the flow terminal asks once and
-// nothing is ever written back into server.json.
+// The configured source wins; otherwise the collection wave's confirmed
+// AuthRequest.FirstRepoPath applies. Nothing is ever written back into
+// server.json.
 type firstRepoSource struct {
 	project  p.Project // empty when the locator came from input
-	asked    bool      // the locator came from an in-round answer
+	input    bool      // the locator came from the collected FirstRepoPath
 	supplied bool      // a locator exists at all
 }
 
 // firstRepository resolves the first-repository locator from exactly one
-// place: the existing server.json projects when configured, otherwise one
-// terminal question. An empty answer or an unavailable terminal leaves
-// supplied false; the caller reports per-repository checks as unverified.
-// An existing but invalid or unsupported configured entry is refused with a
-// safe diagnostic instead of falling back to the question. The collected-
-// input carrier (the config wave's AuthRequest.FirstRepoPath) replaces the
-// in-round question once integrated: the same question is then answered by
-// the collection step, never twice.
-func firstRepository(ctx context.Context, req AuthRequest) (firstRepoSource, error) {
+// place: the existing server.json projects when configured, otherwise the
+// collection wave's confirmed AuthRequest.FirstRepoPath. The access step
+// never asks its own question; an absent locator leaves supplied false and
+// the caller reports per-repository checks as unverified. An existing but
+// invalid configured entry is refused with a safe diagnostic instead of
+// falling back to the collected input.
+func firstRepository(req AuthRequest) (firstRepoSource, error) {
 	proj, e := configuredFirstRepo(req.Context.Root)
 	if e != nil {
 		return firstRepoSource{}, e
@@ -268,56 +263,35 @@ func firstRepository(ctx context.Context, req AuthRequest) (firstRepoSource, err
 	if proj != nil {
 		return firstRepoSource{project: *proj, supplied: true}, nil
 	}
-	if req.Term == nil {
+	loc := strings.TrimSpace(req.FirstRepoPath)
+	if loc == "" {
 		return firstRepoSource{}, nil
 	}
-	ans, e := req.Term.ask(firstRepoQuestion(req.Context.Choices.Hosting))
-	if e != nil {
-		return firstRepoSource{}, e // terminal EOF/exit is the flow's own cancellation
-	}
-	if ans == "" {
-		return firstRepoSource{}, nil
-	}
-	if req.Context.Choices.Hosting == HostingGitHub {
-		owner, name, e := githubLocator(ctx, req, ans)
-		if e != nil {
-			return firstRepoSource{}, e
-		}
-		return firstRepoSource{asked: true, supplied: true,
+	if req.Context.Choices.Hosting == HostingGitHub && ownerNamePattern.MatchString(loc) {
+		owner, name, _ := strings.Cut(loc, "/")
+		return firstRepoSource{input: true, supplied: true,
 			project: p.Project{Name: "first-repository", Kind: "github", Repo: owner + "/" + name}}, nil
 	}
-	if strings.Contains(ans, "://") || !filepath.IsAbs(ans) {
+	if strings.Contains(loc, "://") || !filepath.IsAbs(loc) {
 		return firstRepoSource{}, errors.New("the repository input must be an absolute local path without a URL scheme")
 	}
-	return firstRepoSource{asked: true, supplied: true,
-		project: p.Project{Name: "first-repository", Kind: "local", Path: ans}}, nil
-}
-
-func firstRepoQuestion(h Hosting) string {
-	if h == HostingGitHub {
-		return "First GitHub repository for the read-only access check: owner/name, or the local checkout path whose origin names it (empty to skip): "
-	}
-	return "First repository for the read-only access check: local path (empty to skip): "
+	return firstRepoSource{input: true, supplied: true,
+		project: p.Project{Name: "first-repository", Kind: "local", Path: loc}}, nil
 }
 
 // configuredFirstRepo reads the first project from the existing server.json
-// under the install root. No projects (or no file) yields (nil, nil): the
-// in-round question then applies. An existing entry that is unusable for the
-// access proof yields a bounded error without echoing the configured
-// values: an unknown kind, a non-absolute local path, a GitHub entry
-// without a local checkout to replay its fetch origin from, or a malformed
-// owner/name.
+// under the install root through the Server entry's own loader
+// (servercfg.Load) — no second JSON contract. No projects (or no usable
+// file) yields (nil, nil): the collected input then applies. An existing
+// entry that is unusable for the access proof yields a bounded error
+// without echoing the configured values: an unknown kind, a non-absolute
+// local path, or a malformed owner/name. A GitHub entry without a local
+// checkout stays usable: the hosted API read runs and the Git fetch is
+// reported unverified.
 func configuredFirstRepo(root string) (*p.Project, error) {
-	f, e := os.Open(filepath.Join(root, "server.json"))
-	if e != nil {
-		return nil, nil
-	}
-	defer f.Close()
-	var cfg struct {
-		Projects []p.Project `json:"projects"`
-	}
-	if e := json.NewDecoder(io.LimitReader(f, 4<<20)).Decode(&cfg); e != nil || len(cfg.Projects) == 0 {
-		return nil, nil
+	cfg, e := servercfg.Load(filepath.Join(root, "server.json"))
+	if e != nil || len(cfg.Projects) == 0 {
+		return nil, nil // no usable server.json means no configured locator, not a failure
 	}
 	proj := cfg.Projects[0]
 	switch proj.Kind {
@@ -329,9 +303,6 @@ func configuredFirstRepo(root string) (*p.Project, error) {
 		if proj.Repo != "" && !ownerNamePattern.MatchString(proj.Repo) {
 			return nil, errors.New("the first repository entry in server.json is not usable: the GitHub repository is not owner/name")
 		}
-		if !filepath.IsAbs(strings.TrimSpace(proj.Path)) {
-			return nil, errors.New("the first repository entry in server.json is not usable: a GitHub project needs its local checkout to replay the fetch origin from")
-		}
 	default:
 		return nil, errors.New("the first repository entry in server.json is not usable: unknown hosting kind")
 	}
@@ -339,34 +310,6 @@ func configuredFirstRepo(root string) (*p.Project, error) {
 }
 
 var ownerNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]*/[A-Za-z0-9][A-Za-z0-9._-]*$`)
-
-// githubLocator turns one answer into an owner/name pair. A direct
-// owner/name is taken as-is; anything else must be an absolute local
-// checkout path (drives, UNC and @ included — filesystem paths are handled
-// with filepath APIs only) whose origin remote must name a hosted
-// repository over a credential-free URL.
-func githubLocator(ctx context.Context, req AuthRequest, input string) (string, string, error) {
-	if ownerNamePattern.MatchString(input) {
-		owner, name, _ := strings.Cut(input, "/")
-		return owner, name, nil
-	}
-	if strings.Contains(input, "://") || !filepath.IsAbs(input) {
-		return "", "", errors.New("give owner/name or an absolute local checkout path")
-	}
-	gitDir := verifiedBinDir(req.Results, CompGit)
-	return checkoutOwnerName(ctx, gitDir, input)
-}
-
-// checkoutOwnerName reads the given checkout's origin remote and derives the
-// hosted owner/name it names. Any explicitly supported host is accepted —
-// the hosted API read stays independent of this derivation.
-func checkoutOwnerName(ctx context.Context, gitBinDir, checkout string) (string, string, error) {
-	raw, e := accessCommand(ctx, gitBinDir, "git", "-C", checkout, "remote", "get-url", "origin")
-	if e != nil {
-		return "", "", errors.New("could not read the origin of the given checkout")
-	}
-	return hostedOriginOwnerName(raw)
-}
 
 // normalizeOrigin rewrites the two credential-free SSH spellings into a
 // parseable URL and returns it. A URL that carries a userinfo part outside
@@ -430,32 +373,52 @@ func fetchSource(checkout, raw string) (string, error) {
 	return raw, nil
 }
 
-// gitFetchProof replays the selected checkout's own configured fetch under
-// the actual service Git: it verifies the checkout is a real Git
-// repository, reads its configured origin remote, and fetches one ref from
-// that actual origin — or from the checkout itself when it has no origin —
-// into disposable temporary storage, then verifies the fetched head
-// locally. Git resolves credentials itself exactly as a delivery fetch
-// would; no helper is injected and none is cleared, so SSH and explicitly
-// supported configured hosts are preserved. Nothing is written outside the
-// temporary directory and nothing is pushed anywhere.
-func gitFetchProof(ctx context.Context, gitBinDir, checkout, ref string) error {
-	checkout = filepath.Clean(checkout)
-	if !filepath.IsAbs(checkout) || strings.HasPrefix(checkout, "-") {
-		return errors.New("the repository locator must be an absolute local path")
+// errNotRepositoryRoot marks a locator refusal (not a probe failure): the
+// named path exists but is not itself a repository root.
+var errNotRepositoryRoot = errors.New("the given path is not the repository root; give the repository root itself")
+
+// verifyRepoRoot confirms the given directory is itself a Git repository
+// root, not merely a descendant of one: a work-tree checkout must resolve
+// its own top level, a bare repository must say so. Without this check a
+// subdirectory would silently inherit the enclosing repository's origin
+// and the proof would verify the wrong repository.
+func verifyRepoRoot(ctx context.Context, gitBinDir, dir string) error {
+	if top, e := accessCommand(ctx, gitBinDir, "git", "-C", dir, "rev-parse", "--show-toplevel"); e == nil {
+		if filepath.Clean(strings.TrimSpace(top)) != dir {
+			return errNotRepositoryRoot
+		}
+		return nil
 	}
-	if _, e := accessCommand(ctx, gitBinDir, "git", "-C", checkout, "rev-parse", "--git-dir"); e != nil {
+	bare, e := accessCommand(ctx, gitBinDir, "git", "-C", dir, "rev-parse", "--is-bare-repository")
+	if e != nil {
 		return e // carries errMissingTool and the raw git refusal for bounded classification only
 	}
-	from := checkout
-	if raw, e := accessCommand(ctx, gitBinDir, "git", "-C", checkout, "remote", "get-url", "origin"); e == nil {
-		resolved, e := fetchSource(checkout, raw)
-		if e != nil {
-			return e
-		}
-		from = resolved
+	if strings.TrimSpace(bare) != "true" {
+		return errNotRepositoryRoot
 	}
+	return nil
+}
+
+// gitFetchProof fetches one ref from the given source under the actual
+// service Git into disposable temporary storage and verifies the fetched
+// head locally. Git resolves credentials itself from the ambient
+// environment exactly as a delivery fetch would; no helper is injected and
+// none is cleared, so SSH and explicitly supported configured hosts are
+// preserved. Exactly what is proven: a real fetch from the named source
+// under those ambient credentials. What is not proven: checkout-local Git
+// configuration (per-repository credential helpers, insteadOf rewrites,
+// other repo-local overrides) — the disposable store is a fresh repository
+// and deliberately does not reproduce them, so this is never claimed.
+// Nothing is written outside the temporary directory and nothing is pushed
+// anywhere.
+func gitFetchProof(ctx context.Context, gitBinDir, from, ref string) error {
 	if strings.HasPrefix(from, "-") {
+		return errors.New("the fetch source is refused: it does not name a repository")
+	}
+	if !strings.Contains(from, "://") && !strings.HasPrefix(from, "git@") {
+		from = filepath.Clean(from)
+	}
+	if !filepath.IsAbs(from) && !strings.Contains(from, "://") && !strings.HasPrefix(from, "git@") {
 		return errors.New("the fetch source is refused: it does not name a repository")
 	}
 	tmp, e := os.MkdirTemp("", "clickvibe-init-access-*")
@@ -492,7 +455,7 @@ func verifyNewAccess(ctx context.Context, req AuthRequest) AuthResult {
 			"the repository access check was interrupted before an answer; read and pull stay unverified",
 			"re-run clickvibe-init to complete the access check")
 	}
-	src, e := firstRepository(ctx, req)
+	src, e := firstRepository(req)
 	if e != nil {
 		if errors.Is(e, ErrCancelled) || ctx.Err() != nil {
 			return accessResult(AuthCancelled,
@@ -505,64 +468,129 @@ func verifyNewAccess(ctx context.Context, req AuthRequest) AuthResult {
 	if !src.supplied {
 		return accessResult(AuthNeedsAction,
 			"no first repository was supplied, so repository read and pull are unverified for the selected hosting",
-			"configure the first repository in server.json or answer the repository question, then re-run clickvibe-init")
+			"configure the first repository in server.json or name it in this run's repository input, then re-run clickvibe-init")
 	}
 	writeFact := "write permission is intentionally not probed and stays unknown (no push, merge or close probe)"
 	proj := src.project
 	switch proj.Kind {
 	case "local":
 		what := "the local repository read"
-		if e := gitFetchProof(ctx, gitDir, proj.Path, refOf(proj)); e != nil {
+		checkout := filepath.Clean(proj.Path)
+		if !filepath.IsAbs(checkout) || strings.HasPrefix(checkout, "-") {
+			return accessResult(AuthNeedsAction,
+				"the repository locator must be an absolute local path", "")
+		}
+		if e := verifyRepoRoot(ctx, gitDir, checkout); e != nil {
+			if errors.Is(e, errNotRepositoryRoot) {
+				return accessResult(AuthNeedsAction,
+					"repository read and pull are unverified: the first repository must be the repository root itself — "+e.Error(),
+					"give the repository root itself as the repository input, then re-run clickvibe-init")
+			}
+			f := classifyAccessFailure(ctx, e)
+			return accessResult(AuthNeedsAction,
+				"repository read and pull are unverified: "+categoryText(f, what),
+				recoveryFor(f, "give the repository root itself as the repository input, then re-run clickvibe-init"))
+		}
+		// The local proof fetches the named repository itself — never its
+		// configured origin — so a checkout pointing anywhere else cannot
+		// stand in for the actual repository's readability.
+		if e := gitFetchProof(ctx, gitDir, checkout, refOf(proj)); e != nil {
 			f := classifyAccessFailure(ctx, e)
 			return accessResult(AuthNeedsAction,
 				"repository read and pull are unverified: "+categoryText(f, what),
 				recoveryFor(f, "check the repository path and its readability as the refusal says, then re-run clickvibe-init"))
 		}
 		return accessResult(AuthReady,
-			"repository read and pull verified with the actual service Git: a real fetch of the first repository from its configured fetch source into disposable temporary storage succeeded; "+writeFact, "")
+			"repository read and pull verified with the actual service Git: a real fetch of the first repository itself (its configured origin is never contacted) into disposable temporary storage succeeded; "+writeFact, "")
 	case "github":
-		ghDir := verifiedBinDir(req.Results, CompHostingTool)
-		if ghDir == "" {
-			return accessResult(AuthNeedsAction,
-				"repository read and pull are unverified: no verified hosting client (gh) exists in this run for the GitHub API read",
-				"prepare and verify the hosting client for GitHub hosting, then re-run clickvibe-init")
+		{
+			ghDir := verifiedBinDir(req.Results, CompHostingTool)
+			if ghDir == "" {
+				return accessResult(AuthNeedsAction,
+					"repository read and pull are unverified: no verified hosting client (gh) exists in this run for the GitHub API read",
+					"prepare and verify the hosting client for GitHub hosting, then re-run clickvibe-init")
+			}
+			repo := proj.Repo
+			checkout := strings.TrimSpace(proj.Path)
+			if checkout == "" {
+				// Owner/name only: the authenticated hosted API read still runs,
+				// but there is no checkout whose configured origin the Git fetch
+				// could replay, so the Git read stays honestly unverified.
+				if _, e := accessCommand(ctx, ghDir, "gh", "api", "repos/"+repo); e != nil {
+					f := classifyAccessFailure(ctx, e)
+					return accessResult(AuthNeedsAction,
+						"repository read and pull are unverified: the hosted API read failed — "+categoryText(f, "the hosted API read"),
+						recoveryFor(f, "sign in the hosting client or check its access as the refusal says, then re-run clickvibe-init"))
+				}
+				return accessResult(AuthNeedsAction,
+					"the hosted API read for "+repo+" succeeded under the hosting client's identity, but the actual Git fetch is unverified: no local checkout with a configured origin was supplied",
+					"name this run's first repository as the local checkout whose origin points at "+repo+" (or set the checkout path on the server.json github entry), then re-run clickvibe-init")
+			}
+			// The configured checkout must be the intended repository: its origin
+			// must name the owner/name the entry configures, when it names one.
+			checkout = filepath.Clean(checkout)
+			if !filepath.IsAbs(checkout) || strings.HasPrefix(checkout, "-") {
+				return accessResult(AuthNeedsAction,
+					"the repository locator must be an absolute local path", "")
+			}
+			if e := verifyRepoRoot(ctx, gitDir, checkout); e != nil {
+				if errors.Is(e, errNotRepositoryRoot) {
+					return accessResult(AuthNeedsAction,
+						"repository read and pull are unverified: the configured checkout must be the repository root itself — "+e.Error(),
+						"give the checkout's repository root itself, then re-run clickvibe-init")
+				}
+				f := classifyAccessFailure(ctx, e)
+				return accessResult(AuthNeedsAction,
+					"repository read and pull are unverified: the configured checkout could not be used — "+categoryText(f, "the configured checkout"),
+					recoveryFor(f, "give the checkout's repository root itself, then re-run clickvibe-init"))
+			}
+			raw, e := accessCommand(ctx, gitDir, "git", "-C", checkout, "remote", "get-url", "origin")
+			if e != nil {
+				return accessResult(AuthNeedsAction,
+					"repository read and pull are unverified: the configured checkout could not be used — could not read the origin of the given checkout",
+					"check the checkout's origin remote, then re-run clickvibe-init")
+			}
+			owner, name, e := hostedOriginOwnerName(raw)
+			if e != nil {
+				return accessResult(AuthNeedsAction,
+					"repository read and pull are unverified: the configured checkout could not be used — "+e.Error(),
+					"check the checkout's origin remote, then re-run clickvibe-init")
+			}
+			if repo == "" {
+				repo = owner + "/" + name
+			} else if !strings.EqualFold(repo, owner+"/"+name) {
+				return accessResult(AuthNeedsAction,
+					"repository read and pull are unverified: the checkout's origin does not name the configured GitHub repository",
+					"point the checkout's origin at the configured repository, then re-run clickvibe-init")
+			}
+			// Proof one, the hosted API read under the hosting client's identity —
+			// independent of Git's own credential resolution below.
+			if _, e := accessCommand(ctx, ghDir, "gh", "api", "repos/"+repo); e != nil {
+				f := classifyAccessFailure(ctx, e)
+				return accessResult(AuthNeedsAction,
+					"repository read and pull are unverified: the hosted API read failed — "+categoryText(f, "the hosted API read"),
+					recoveryFor(f, "sign in the hosting client or check its access as the refusal says, then re-run clickvibe-init"))
+			}
+			// Proof two, the Git read/fetch under its own Git identity; never
+			// inferred from the API read. Only the GitHub hosted path replays the
+			// checkout's configured fetch origin — validated credential-free,
+			// preserving SSH and the explicitly supported host — with Git's own
+			// ambient credential resolution and no injected helper.
+			from, e := fetchSource(checkout, raw)
+			if e != nil {
+				return accessResult(AuthNeedsAction,
+					"repository read and pull are unverified: the configured checkout could not be used — "+e.Error(),
+					"check the checkout's origin remote, then re-run clickvibe-init")
+			}
+			if e := gitFetchProof(ctx, gitDir, from, refOf(proj)); e != nil {
+				f := classifyAccessFailure(ctx, e)
+				return accessResult(AuthNeedsAction,
+					"the hosted API read succeeded but the Git read is unverified: "+categoryText(f, "the Git fetch of "+repo),
+					recoveryFor(f, "check the repository's Git readability as the refusal says, then re-run clickvibe-init"))
+			}
+			return accessResult(AuthReady,
+				"repository read and pull verified for "+repo+" under the actual service identity: the hosted API read and an independent Git fetch replaying the checkout's configured fetch origin both succeeded; "+writeFact, "")
 		}
-		// The configured checkout must be the intended repository: its origin
-		// must name the owner/name the entry configures, when it names one.
-		owner, name, e := checkoutOwnerName(ctx, gitDir, proj.Path)
-		if e != nil {
-			return accessResult(AuthNeedsAction,
-				"repository read and pull are unverified: the configured checkout could not be used — "+e.Error(),
-				"check the checkout's origin remote, then re-run clickvibe-init")
-		}
-		repo := proj.Repo
-		if repo == "" {
-			repo = owner + "/" + name
-		} else if !strings.EqualFold(repo, owner+"/"+name) {
-			return accessResult(AuthNeedsAction,
-				"repository read and pull are unverified: the checkout's origin does not name the configured GitHub repository",
-				"point the checkout's origin at the configured repository, then re-run clickvibe-init")
-		}
-		// Proof one, the hosted API read under the hosting client's identity —
-		// independent of Git's own credential resolution below.
-		if _, e := accessCommand(ctx, ghDir, "gh", "api", "repos/"+repo); e != nil {
-			f := classifyAccessFailure(ctx, e)
-			return accessResult(AuthNeedsAction,
-				"repository read and pull are unverified: the hosted API read failed — "+categoryText(f, "the hosted API read"),
-				recoveryFor(f, "sign in the hosting client or check its access as the refusal says, then re-run clickvibe-init"))
-		}
-		// Proof two, the Git read/fetch under its own Git identity; never
-		// inferred from the API read. It replays the checkout's configured
-		// fetch origin — preserving SSH and the explicitly supported host —
-		// with Git's own credential resolution and no injected helper.
-		if e := gitFetchProof(ctx, gitDir, proj.Path, refOf(proj)); e != nil {
-			f := classifyAccessFailure(ctx, e)
-			return accessResult(AuthNeedsAction,
-				"the hosted API read succeeded but the Git read is unverified: "+categoryText(f, "the Git fetch of "+repo),
-				recoveryFor(f, "check the repository's Git readability as the refusal says, then re-run clickvibe-init"))
-		}
-		return accessResult(AuthReady,
-			"repository read and pull verified for "+repo+" under the actual service identity: the hosted API read and an independent Git fetch replaying the checkout's configured fetch origin both succeeded; "+writeFact, "")
 	default:
 		return accessResult(AuthNeedsAction,
 			"the first repository entry names an unknown hosting kind, so repository read and pull are unverified",
@@ -589,75 +617,5 @@ func recoveryFor(f accessFailure, fallback string) string {
 		return "renew the service sign-in named by the refusal, then re-run clickvibe-init"
 	default:
 		return fallback
-	}
-}
-
-// joinConfig is runner.json: the real Runner configuration the join path
-// must reuse, validated by node's own rules — no duplicate JSON contract.
-type joinConfig = node.Config
-
-// readJoinConfig reads and validates runner.json under the install root.
-// Failures reduce to two bounded categories; validation values are never
-// echoed.
-func readJoinConfig(root string) (joinConfig, error) {
-	var cfg joinConfig
-	f, e := os.Open(filepath.Join(root, "runner.json"))
-	if e != nil {
-		return cfg, errors.New("runner.json is missing under the install root")
-	}
-	defer f.Close()
-	dec := json.NewDecoder(io.LimitReader(f, 4<<20))
-	dec.DisallowUnknownFields()
-	if e := dec.Decode(&cfg); e != nil {
-		return cfg, errors.New("runner.json is not valid")
-	}
-	if e := cfg.Validate(); e != nil {
-		return cfg, errors.New("runner.json is not valid")
-	}
-	return cfg, nil
-}
-
-// verifyJoinAccess verifies the existing Server path: connection, execution
-// token identity and authorization scope, reusing runner.json and the
-// environment's CV_SERVER_TOKEN. It never claims work, registers, or
-// changes the existing projects or scope.
-func verifyJoinAccess(ctx context.Context, req AuthRequest) AuthResult {
-	cfg, e := readJoinConfig(req.Context.Root)
-	if e != nil {
-		return accessResult(AuthNeedsAction, e.Error(),
-			"re-run clickvibe-init; the configuration step prepares or keeps runner.json and the access step resumes from it")
-	}
-	token := os.Getenv("CV_SERVER_TOKEN")
-	if strings.TrimSpace(token) == "" {
-		return accessResult(AuthNeedsAction, "CV_SERVER_TOKEN is not set in this environment",
-			"set the shared CV_SERVER_TOKEN of the existing installation, then re-run clickvibe-init")
-	}
-	view, e := node.VerifyServer(ctx, cfg.Server, token)
-	switch {
-	case e == nil:
-		scope := fmt.Sprintf("%d project(s)", view.Projects)
-		if view.Issues != nil {
-			scope += fmt.Sprintf(" and %d issue(s)", *view.Issues)
-		} else {
-			scope += "; issue count unknown right now"
-		}
-		return accessResult(AuthReady,
-			"existing Server verified: reachable, CV_SERVER_TOKEN identity accepted, execution scope covers "+scope+
-				"; the Runner keeps the existing projects and scope (no claim, no registration, no scope change)", "")
-	case errors.Is(e, node.ErrVerifyInterrupted):
-		return accessResult(AuthNeedsAction, "the existing Server check was interrupted before an answer; identity and authorization stay unverified",
-			"re-run clickvibe-init to complete the check")
-	case errors.Is(e, node.ErrVerifyUnreachable):
-		return accessResult(AuthNeedsAction, "existing Server is not reachable",
-			"start the existing Server or correct runner.json's server address, then re-run clickvibe-init")
-	case errors.Is(e, node.ErrVerifyUnauthorized):
-		return accessResult(AuthNeedsAction, "existing Server rejected the CV_SERVER_TOKEN identity",
-			"set the same CV_SERVER_TOKEN on the Server and this Runner, then re-run clickvibe-init")
-	case errors.Is(e, node.ErrVerifyUnsupported):
-		return accessResult(AuthNeedsAction, "existing Server is reachable but answered without the read-only verification answer; identity and authorization stay unknown",
-			"verify the identity and authorization with the Server operator or upgrade the Server, then re-run clickvibe-init")
-	default:
-		return accessResult(AuthNeedsAction, "existing Server verification failed",
-			"check the Server address and its health, then re-run clickvibe-init")
 	}
 }
