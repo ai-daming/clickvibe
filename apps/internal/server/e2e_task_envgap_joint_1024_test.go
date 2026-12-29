@@ -1,0 +1,533 @@
+package server
+
+// Issue #1024 joint acceptance facility: the production node.Execute
+// Runner loop coupled to the real Server behind s.Handler over a live
+// httptest listener, with the recording transport wrapper that can drop
+// one result receipt. Everything business-side here is the real
+// implementation — Git, the artifact/progress store, the HTTP transport,
+// the progress 续作 contract and the settlement chain run for real.
+//
+// Declared substitutions, kept out of the production chain on purpose:
+//
+//  1. the external model is replaced by controlled shell scripts through
+//     team.Dispatch (the worker_progress_real_team_test.go fixture);
+//  2. the Runner-side typed EnvMissing producer (runner wave, still in
+//     revision) is replaced by posting the exact wire result that typed
+//     producer will emit, over the same authenticated finish endpoint a
+//     real Runner calls — the Server never knows the producer is
+//     controlled;
+//  3. the receipt-loss Runner retry order is driven explicitly by the
+//     test, because the runner wave's own retry policy is exactly what is
+//     being revised; the ordering asserted here is the contract that
+//     policy must satisfy: facts are read before any further write.
+//
+// The simulated-producer results from the earlier Server-side wave are
+// not reused here: every scenario below runs the real claim loop.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ai-daming/clickvibe/apps/internal/node"
+	p "github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/team"
+)
+
+// gapJointTransport records every exec operation in order, so the
+// acceptance reads the request ordering and the external write count
+// straight off the production handler.
+type gapJointTransport struct {
+	next http.Handler
+	mu   sync.Mutex
+	ops  []string
+}
+
+func (h *gapJointTransport) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	op := strings.TrimPrefix(r.URL.Path, "/api/v1/exec/")
+	h.mu.Lock()
+	h.ops = append(h.ops, op)
+	h.mu.Unlock()
+	h.next.ServeHTTP(w, r)
+}
+
+func (h *gapJointTransport) recorded() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]string(nil), h.ops...)
+}
+
+func (h *gapJointTransport) writes() int {
+	n := 0
+	for _, op := range h.recorded() {
+		if op == "result" {
+			n++
+		}
+	}
+	return n
+}
+
+// gapJointServer serves the real handler behind the recording transport
+// and returns the listener URL.
+func gapJointServer(t *testing.T, s *Server) (*gapJointTransport, string) {
+	t.Helper()
+	tr := &gapJointTransport{next: s.Handler("exec", "admin", "pw", http.NotFoundHandler())}
+	srv := httptest.NewServer(tr)
+	t.Cleanup(srv.Close)
+	return tr, srv.URL
+}
+
+// gapJointPostRaw posts one authenticated execution request without
+// decoding: the caller inspects the transport outcome itself.
+func gapJointPostRaw(t *testing.T, url, op, id, claimKey string, body any) (int, error) {
+	t.Helper()
+	return gapJointPostDrop(t, url, op, id, claimKey, body, false)
+}
+
+// gapJointDropTransport loses one result receipt at the Runner side: the
+// request travels, the Server answers, and the answer is discarded —
+// exactly the receipt loss a real Runner's retry policy must survive.
+type gapJointDropTransport struct{ base http.RoundTripper }
+
+func (h *gapJointDropTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := h.base.RoundTrip(req)
+	if err != nil {
+		return resp, err
+	}
+	if strings.HasSuffix(req.URL.Path, "/result") {
+		_ = resp.Body.Close()
+		return nil, errors.New("receipt lost in transit (controlled)")
+	}
+	return resp, nil
+}
+
+// gapJointPostDrop posts like gapJointPostRaw; a non-nil drop uses a
+// transport that loses every result receipt.
+func gapJointPostDrop(t *testing.T, url, op, id, claimKey string, body any, drop bool) (int, error) {
+	t.Helper()
+	data, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal %s: %v", op, err)
+	}
+	req, err := http.NewRequest(http.MethodPost, url+"/api/v1/exec/"+op, strings.NewReader(string(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer exec")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-ClickVibe-Runner-ID", id)
+	if claimKey != "" {
+		req.Header.Set("X-ClickVibe-Claim", claimKey)
+	}
+	client := http.DefaultClient
+	if drop {
+		client = &http.Client{Transport: &gapJointDropTransport{base: http.DefaultTransport}}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode, nil
+}
+
+// gapJointClaim polls for work like a progress-capable production Runner:
+// the capability header plus the machine identity travel on the ordinary
+// authenticated claim endpoint.
+func gapJointClaim(t *testing.T, url, id string) p.Job {
+	t.Helper()
+	data, err := json.Marshal(p.ClaimPoll{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, url+"/api/v1/exec/"+p.ClaimWork, bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer exec")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-ClickVibe-Runner-ID", id)
+	req.Header.Set(p.ProgressCapabilityHeader, p.ProgressFormatV2)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("claim %s: %v", id, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return p.Job{}
+	}
+	var j p.Job
+	if err := json.NewDecoder(resp.Body).Decode(&j); err != nil {
+		t.Fatalf("decode job: %v", err)
+	}
+	return j
+}
+
+func gapJointLease(t *testing.T, s *Server, key string) *lease {
+	t.Helper()
+	s.leases.Lock()
+	defer s.leases.Unlock()
+	return s.active[key]
+}
+
+// TestJointTaskEnvGap1024NodeExecuteConfirmedHandoff is the coupled
+// production chain: a real Runner loop (node.Execute) saves development
+// progress through the real Git/artifact/progress store over HTTP, the
+// same machine then hits a proved environment gap and reports the typed
+// wire result (controlled producer, declared), the Server proves the
+// confirmed handoff from its own progress ref, releases the lease, arms
+// the machine gate, and dispatches the next machine with the exact saved
+// progress — same issue, same candidate, same ref, a fresh lease.
+func TestJointTaskEnvGap1024NodeExecuteConfirmedHandoff(t *testing.T) {
+	s, _, pr, _ := setup(t, false)
+	pr = taskChecks(t, s, pr)
+	tr, url := gapJointServer(t, s)
+	ctx := t.Context()
+
+	const (
+		member    = "w"
+		task      = "commit the joint slice"
+		sliceFile = "joint-slice.txt"
+		sliceBody = "joint-slice-content"
+	)
+
+	// ---- Runner loop 1: real progress commit through real Git + HTTP ----
+	clientA := node.NewClient(url, "exec", "", filepath.Join(t.TempDir(), "claimer-a"))
+	jobA, err := clientA.Claim(ctx, p.ClaimWork, true)
+	if err != nil || jobA.Claim == "" {
+		t.Fatalf("first ordinary claim: %+v %v", jobA, err)
+	}
+	call := func(name string, args map[string]any) string {
+		t.Helper()
+		b, err := json.Marshal(map[string]any{"name": name, "arguments": args})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	commitCommand := fmt.Sprintf("printf %s > %s && git add %s && git -c user.name=w -c user.email=w@example.org -c commit.gpgsign=false commit -qm joint-slice",
+		sliceBody, sliceFile, sliceFile)
+	bin := progressTeamModelBin(t)
+	leadA := writeProgressTeamModel(t, bin, "joint-lead-a", fmt.Sprintf(`
+if [ "$n" = 1 ]; then
+  call %s
+elif [ "$n" = 2 ]; then
+  call %s
+else
+  sleep 300
+fi
+`, shellSingleQuote(call("cv_assign", map[string]any{
+		"assignments": []map[string]any{{"id": member, "task": task}},
+	})),
+		shellSingleQuote(call("cv_no_changes", map[string]any{"summary": "worker did not finish"}))))
+	workerA := writeProgressTeamModel(t, bin, "joint-worker-a", fmt.Sprintf(`
+if [ "$n" = 1 ]; then
+  call %s
+else
+  sleep 300
+fi
+`, shellSingleQuote(call("cv_exec", map[string]any{"command": commitCommand}))))
+	modelsA := p.Models{
+		Lead: []string{leadA}, Worker: []string{workerA}, Reviewer: []string{"/bin/true"},
+		MaxWorkers: 2, TimeoutSeconds: 90, ShellFallback: []string{workerA},
+	}
+	runtimeA := filepath.Join(t.TempDir(), "runner-a")
+	if err := os.MkdirAll(runtimeA, 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctxA, cancelA := context.WithCancel(ctx)
+	var (
+		errA   error
+		errChA = make(chan error, 1)
+		doneA  = make(chan struct{})
+		onceA  sync.Once
+	)
+	go func() {
+		errChA <- node.Execute(ctxA, node.Config{Server: url, Runtime: runtimeA, Models: modelsA}, "exec", jobA, team.Dispatch)
+		close(doneA)
+	}()
+	stopA := func() error {
+		onceA.Do(func() {
+			cancelA()
+			select {
+			case errA = <-errChA:
+			case <-time.After(30 * time.Second):
+				errA = errors.New("timed out waiting for Runner A teardown")
+			}
+		})
+		return errA
+	}
+	defer func() { _ = stopA(); cancelA() }()
+
+	// The real Server accepted the unfinished Worker progress: the
+	// progress ref carries one Worker whose head holds the committed file.
+	progressRef, err := p.ProgressRef(jobA.Issue.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		version string
+		meta    p.ProgressCommitMeta
+	)
+	deadline := time.Now().Add(90 * time.Second)
+	for {
+		select {
+		case <-doneA:
+			t.Fatalf("Runner A ended before its unfinished progress was accepted: %v", stopA())
+		default:
+		}
+		v, readErr := readProgressRef(ctx, pr.Path, progressRef)
+		if readErr == nil && v != "" {
+			m, parseErr := parseProgressCommit(ctx, pr.Path, v)
+			if parseErr == nil && len(m.Workers) == 1 && m.Workers[0].Member == member &&
+				m.Workers[0].Head != "" && m.Workers[0].Head != jobA.Base {
+				version, meta = v, m
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			events, _ := s.Logs(ctx, pr.Name, jobA.Issue.ID)
+			t.Fatalf("timed out waiting for real progress acceptance (ref=%q, events=%d)", version, len(events))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if got := gitTest(t, pr.Path, "show", meta.Workers[0].Head+":"+sliceFile); got != sliceBody {
+		t.Fatalf("the real progress commit lost the committed file: %q", got)
+	}
+	if err := stopA(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Runner A after cancellation = %v, want context.Canceled", err)
+	}
+
+	// The cancelled Runner leaves its lease behind; the Server reclaims
+	// it past expiry for the same machine's next round.
+	s.leases.Lock()
+	if l := s.active[jobA.Claim]; l == nil || l.Released {
+		s.leases.Unlock()
+		t.Fatal("the cancelled round must leave a reclaimable lease")
+	}
+	s.active[jobA.Claim].Until = s.now().Add(-time.Second)
+	s.leases.Unlock()
+
+	// ---- the same machine re-claims and hits the proved gap ----
+	// The machine identity is the production Runner identity scheme
+	// (node.RunnerID over its runtime root), carried on the ordinary
+	// authenticated claim endpoint.
+	runtimeA2 := filepath.Join(t.TempDir(), "runner-a2")
+	machineA := node.RunnerID(runtimeA2)
+	jobA2 := gapJointClaim(t, url, machineA)
+	if jobA2.Claim == "" {
+		t.Fatalf("machine A re-claim received no dispatch")
+	}
+	if jobA2.Issue.ID != jobA.Issue.ID {
+		t.Fatalf("re-claim moved to issue %+v, want the same issue", jobA2.Issue)
+	}
+	if jobA2.Progress == nil || jobA2.Progress.Version != version || jobA2.Progress.Base != jobA.Base {
+		t.Fatalf("re-claim must carry the saved progress %s, got %+v", version, jobA2.Progress)
+	}
+	code, postErr := gapJointPostDrop(t, url, "result", machineA, jobA2.Claim, taskCheckGap(t, pr, jobA2, version), true)
+	if postErr == nil {
+		t.Fatalf("the dropped receipt must not reach the Runner, got status %d", code)
+	}
+	// The Server settled the confirmed handoff despite the lost receipt:
+	// lease released, environment backoff armed, the reporting machine
+	// gated under its authenticated identity.
+	d := readDecisionOr(t, ctx, pr, jobA.Issue.ID)
+	if d.Wait == nil || d.Wait.Kind != "env" {
+		t.Fatalf("the confirmed gap must settle as an environment gap: %+v", d.Wait)
+	}
+	if d.EnvGap == nil || d.EnvGap.RunnerID != machineA {
+		t.Fatalf("the machine gate must name the reporting machine %q: %+v", machineA, d.EnvGap)
+	}
+	if key := s.issueLeaseKey(pr.Name, jobA.Issue.ID); key != "" {
+		t.Fatalf("the claim must be released, got %q", key)
+	}
+	if progressRefVersion(t, ctx, pr, jobA.Issue.ID) != version {
+		t.Fatal("the confirmed progress ref must survive the gap untouched")
+	}
+
+	// The gated machine receives nothing; the next machine's dispatch
+	// carries the exact same saved progress — same issue, same candidate
+	// baseline, same ref, a fresh lease.
+	gapE2EExpectNoWork(t, url, machineA, nil)
+	jobB := gapJointClaim(t, url, "4444444444444444")
+	if jobB.Claim == "" {
+		t.Fatalf("the next machine received no dispatch")
+	}
+	if jobB.Issue.ID != jobA.Issue.ID {
+		t.Fatalf("the next machine resumed issue %+v, want %s", jobB.Issue, jobA.Issue.ID)
+	}
+	if jobB.Claim == jobA2.Claim {
+		t.Fatal("the resumed dispatch must be a fresh lease")
+	}
+	if jobB.Progress == nil || jobB.Progress.Version != version ||
+		jobB.Progress.Base != jobA2.Progress.Base || jobB.Progress.Digest != jobA2.Progress.Digest {
+		t.Fatalf("the resumed dispatch must carry the same saved progress %+v, want version %s", jobB.Progress, version)
+	}
+	if n := tr.writes(); n != 1 {
+		t.Fatalf("the gap round performed %d result writes, want exactly the one settlement", n)
+	}
+}
+
+// TestJointTaskEnvGap1024ReceiptLossFactsFirst pins the receipt-loss
+// contract for a settled delivery: the Server settles exactly once, the
+// Runner reads the facts before any further write, and the identical
+// result retry changes nothing — no double write, no second settlement,
+// the same backoff count, the same event stream.
+func TestJointTaskEnvGap1024ReceiptLossFactsFirst(t *testing.T) {
+	t.Parallel()
+	s, _, pr, _ := setup(t, false)
+	pr = taskChecks(t, s, pr)
+	tr, url := gapJointServer(t, s)
+	ctx := t.Context()
+
+	const id = "5555555555555555"
+	_, j := gapE2EClaim(t, url, id, nil)
+	if j.Claim == "" {
+		t.Fatal("the first claim must dispatch work")
+	}
+	// The Runner settles a model wait — a real result write that carries
+	// no candidate payload — and the receipt is lost after the Server
+	// applied it.
+	result := p.Result{Status: "wait", Summary: "模型超时"}
+	if code, err := gapJointPostDrop(t, url, "result", id, j.Claim, result, true); err == nil {
+		t.Fatalf("the dropped receipt must not reach the Runner, got status %d", code)
+	}
+	if key := s.issueLeaseKey(pr.Name, j.Issue.ID); key != "" {
+		t.Fatal("the settled round must have released the lease")
+	}
+	eventsSettled, err := s.Logs(ctx, pr.Name, j.Issue.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := readDecisionOr(t, ctx, pr, j.Issue.ID); d.Wait == nil || d.Wait.Kind != "model" || d.Wait.Count != 1 {
+		t.Fatalf("the settlement must arm the model backoff once: %+v", d.Wait)
+	}
+	// The Runner reads the facts before writing again: the ordinary
+	// authenticated issue read with its claim key is answered definitively
+	// — the settled claim is revoked, never left ambiguous.
+	factsClient := node.NewClient(url, "exec", j.Claim, filepath.Join(t.TempDir(), "claimer-c"))
+	_, factsErr := factsClient.Issue(ctx)
+	if !errors.Is(factsErr, node.ErrRevoked) {
+		t.Fatalf("facts read after the lost receipt = %v, want the definitive revoked answer", factsErr)
+	}
+	// The identical result retry is answered from the facts, not applied
+	// again: the backoff count never doubles.
+	code, retryErr := gapJointPostRaw(t, url, "result", id, j.Claim, result)
+	if retryErr != nil || code >= 500 {
+		t.Fatalf("retry receipt must be answered definitively (4xx/200), got status %d err %v", code, retryErr)
+	}
+	eventsAfter, err := s.Logs(ctx, pr.Name, j.Issue.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(eventsAfter) != len(eventsSettled) {
+		t.Fatalf("the retry wrote %d extra events (%v), want none", len(eventsAfter)-len(eventsSettled), progressEventTail(eventsAfter, 8))
+	}
+	if d := readDecisionOr(t, ctx, pr, j.Issue.ID); d.Wait == nil || d.Wait.Kind != "model" || d.Wait.Count != 1 {
+		t.Fatalf("the retry must not double the settled backoff: %+v, want count 1", d.Wait)
+	}
+	// Request order: one settlement, then facts before the retry — no
+	// further result write happened anywhere in between.
+	ops := tr.recorded()
+	want := []string{p.ClaimWork, "result", "issue", "result"}
+	if len(ops) < len(want) {
+		t.Fatalf("recorded request order %v, want at least %v", ops, want)
+	}
+	for i, w := range want {
+		if ops[i] != w {
+			t.Fatalf("request order at %d is %q, want %q (full order %v)", i, ops[i], w, ops)
+		}
+	}
+	if n := tr.writes(); n != 2 {
+		t.Fatalf("the receipt-loss round performed %d result posts, want exactly the settlement and its refused retry", n)
+	}
+}
+
+// TestJointTaskEnvGap1024ControlledAssertionFailure runs the production
+// node.Execute loop with a controlled worker model whose one job is a
+// failing assertion (exit 42, declared substitution): the ordinary
+// failure settles on the model channel — never the environment channel —
+// and no machine gate is recorded anywhere on the wire. Not parallel:
+// the controlled-model fixture sets process env.
+func TestJointTaskEnvGap1024ControlledAssertionFailure(t *testing.T) {
+	s, _, pr, _ := setup(t, false)
+	pr = taskChecks(t, s, pr)
+	_, url := gapJointServer(t, s)
+	ctx := t.Context()
+
+	clientA := node.NewClient(url, "exec", "", filepath.Join(t.TempDir(), "claimer-f"))
+	jobA, err := clientA.Claim(ctx, p.ClaimWork, true)
+	if err != nil || jobA.Claim == "" {
+		t.Fatalf("first ordinary claim: %+v %v", jobA, err)
+	}
+	bin := progressTeamModelBin(t)
+	leadF := writeProgressTeamModel(t, bin, "joint-lead-f", `
+if [ "$n" = 1 ]; then
+  call '{"name":"cv_assign","arguments":{"assignments":[{"id":"w","task":"verify"}]}}'
+else
+  sleep 300
+fi
+`)
+	workerF := writeProgressTeamModel(t, bin, "joint-worker-f", `
+exit 42
+`)
+	modelsF := p.Models{
+		Lead: []string{leadF}, Worker: []string{workerF}, Reviewer: []string{"/bin/true"},
+		MaxWorkers: 2, TimeoutSeconds: 30, ShellFallback: []string{workerF},
+	}
+	runtimeF := filepath.Join(t.TempDir(), "runner-f")
+	if err := os.MkdirAll(runtimeF, 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctxF, cancelF := context.WithCancel(ctx)
+	defer cancelF()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- node.Execute(ctxF, node.Config{Server: url, Runtime: runtimeF, Models: modelsF}, "exec", jobA, team.Dispatch)
+	}()
+	select {
+	case err := <-errCh:
+		t.Logf("Runner loop exited: %v (the failed result is posted either way)", err)
+	case <-time.After(90 * time.Second):
+		t.Fatal("the Runner loop did not settle its controlled assertion failure")
+	}
+	// The real failure settlement: the hold becomes needs_input with the
+	// failed detail, the environment channel stays untouched and no
+	// machine gate exists anywhere.
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		d := readDecisionOr(t, ctx, pr, jobA.Issue.ID)
+		if d.Detail != "" {
+			if !strings.HasPrefix(d.Detail, "failed:") {
+				t.Fatalf("the controlled assertion failure must settle as failed, got detail %q", d.Detail)
+			}
+			if d.EnvGap != nil {
+				t.Fatalf("an ordinary failure must record no machine gate: %+v", d.EnvGap)
+			}
+			if d.Wait != nil && d.Wait.Kind == "env" {
+				t.Fatalf("an ordinary failure must never arm the environment backoff: %+v", d.Wait)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the controlled failure never settled (events: %s)", func() string {
+				events, _ := s.Logs(ctx, pr.Name, jobA.Issue.ID)
+				return progressEventTail(events, 12)
+			}())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if key := s.issueLeaseKey(pr.Name, jobA.Issue.ID); key != "" {
+		t.Fatalf("the failed round must release the claim, got %q", key)
+	}
+}
