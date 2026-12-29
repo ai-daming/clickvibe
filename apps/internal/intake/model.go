@@ -22,6 +22,7 @@ import (
 	"github.com/ai-daming/clickvibe/apps/internal/modeltools"
 	"github.com/ai-daming/clickvibe/apps/internal/procenv"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
+	"github.com/ai-daming/clickvibe/apps/internal/team"
 	tw "github.com/ai-daming/clickvibe/apps/internal/tempwrite"
 )
 
@@ -89,6 +90,17 @@ type modelRunner struct {
 	// explicit resume identity and same-scope serialization. Nil keeps the
 	// legacy per-call ephemeral state behaviour unchanged.
 	session *nativeConversation
+	// pathDirs are verified service PATH directories prepended to the
+	// controlled PATH for the initialization role probe (#1026); nil keeps
+	// the production model environment unchanged.
+	pathDirs []string
+	// restrictReadOnly narrows the configured argv to read-only built-in
+	// tools and sandbox policy for the initialization probe (#1026); false
+	// keeps the production model argv unchanged.
+	restrictReadOnly bool
+	// tempRoot optionally places the per-call work directory under a
+	// caller-controlled root (the init role probe); empty keeps os.TempDir.
+	tempRoot string
 }
 
 func (m *modelRunner) decideLast(decision string) {
@@ -647,6 +659,9 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	if len(removed) > 0 {
 		noteSessionless(removed)
 	}
+	if m.restrictReadOnly {
+		argv = team.ReadOnlyModelArgv(argv)
+	}
 	cli := nativeCLIForArgv(argv)
 	// Codex explicit session identity is carried by the `--json` JSONL
 	// stream (`thread.started`). Normalize the configured launch argv to
@@ -752,7 +767,11 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 	// handle handoff, so a parent crash cannot make a live run look
 	// abandoned; a failed call cleans up, a killed one leaves a marked,
 	// reclaimable directory.
-	lock, dir, err := tw.Create(os.TempDir(), modelTempPrefix)
+	tempRoot := os.TempDir()
+	if m.tempRoot != "" {
+		tempRoot = m.tempRoot
+	}
+	lock, dir, err := tw.Create(tempRoot, modelTempPrefix)
 	if err != nil {
 		return fail("error", failf("model", "无法创建临时工作目录: %v", err))
 	}
@@ -804,7 +823,7 @@ func (m *modelRunner) invoke(ctx context.Context, kind, prompt string, tools mod
 		// readable on macOS instead of being silently dropped.
 		stateCLI = cli
 	}
-	env, toolPath, merr := modelEnv(dir)
+	env, toolPath, merr := modelEnvWithPath(dir, m.pathDirs)
 	if merr != nil {
 		return fail("error", failf("model", "受管模型环境不可用: %v", merr))
 	}
@@ -1328,11 +1347,19 @@ var modelEnvFixture func(key string) bool
 // directory is the only identity material layered on afterwards, so an
 // unselected identity's state never enters the environment at all.
 func modelEnv(work string) (env, toolPath []string, err error) {
+	return modelEnvWithPath(work, nil)
+}
+
+// modelEnvWithPath matches modelEnv and prepends extra verified service PATH
+// directories (used by the initialization role probe so it runs in the same
+// verified PATH the service startup command receives). Production calls
+// modelEnv with no extra directory, leaving its environment unchanged.
+func modelEnvWithPath(work string, extraPath []string) (env, toolPath []string, err error) {
 	entries, err := procenv.Prepare(filepath.Join(work, "home"), filepath.Join(work, "tmp"))
 	if err != nil {
 		return nil, nil, fmt.Errorf("managed model environment: %w", err)
 	}
-	toolPath = procenv.ControlledPath(work, nil, filepath.SplitList(os.Getenv("PATH")))
+	toolPath = procenv.ControlledPath(work, extraPath, filepath.SplitList(os.Getenv("PATH")))
 	env = procenv.BaseEnv(os.Environ(), toolPath)
 	for _, key := range []string{"HOME", "USERPROFILE", "TMPDIR", "TEMP", "TMP",
 		"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"} {
