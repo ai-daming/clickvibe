@@ -1183,6 +1183,8 @@ func commentMessages(cs []protocol.Comment, local []message) []message {
 			m.RequestID = c.RequestID
 			if len(c.Options) > 0 {
 				m.Options = append([]string(nil), c.Options...)
+				// #1065: the recommendation travels with the options it names.
+				m.RecommendedOption = c.RecommendedOption
 			}
 		case "user":
 			if c.QuestionID != "" {

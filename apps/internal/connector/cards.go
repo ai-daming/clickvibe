@@ -45,6 +45,11 @@ type cardBind struct {
 	// question_id, possibly empty). It is returned as the action's
 	// expected_wait_id so a replaced question never consumes an old reply.
 	WaitID string `json:"wait_id,omitempty"`
+	// Option is the exact answer choice the card showed (#1065). It is
+	// part of the signed payload, so the clicked credential — never the
+	// editable form value — is the answer text. Non-empty only on reply
+	// buttons of an active Lead question's option card.
+	Option string `json:"option,omitempty"`
 	Action string `json:"action"`
 	Sig    string `json:"sig,omitempty"`
 }
@@ -96,6 +101,12 @@ func cardAllowed(status, action string) bool {
 // so a receipt-bearing caller (#783) treats the part as not sent and a
 // later reconciliation may safely retry.
 func (h *feishuHub) sendActions(ctx context.Context, root, key string, item protocol.Item, at ...time.Time) (bool, error) {
+	return h.sendCard(ctx, root, key, item, questionChoices{}, at...)
+}
+
+// sendCard posts one status/action card; ch carries the active Lead
+// question's answer choices (#1065) and is zero for every other card.
+func (h *feishuHub) sendCard(ctx context.Context, root, key string, item protocol.Item, ch questionChoices, at ...time.Time) (bool, error) {
 	auditProject, auditIssue := "", ""
 	if item.Project == h.cfg.Project {
 		auditProject, auditIssue = item.Project, item.Issue.ID
@@ -129,7 +140,7 @@ func (h *feishuHub) sendActions(ctx context.Context, root, key string, item prot
 			Reason: reason})
 		return false, nil
 	}
-	card, ok := h.cardPayload(item, root, mentions)
+	card, ok := h.cardQuestionPayload(item, root, ch, mentions)
 	if !ok {
 		if marked {
 			h.rollbackAttentionSnapshot(conv.ID, rolled)
@@ -400,6 +411,12 @@ func resultView(item protocol.Item) (color, title, fact, ph, sub string) {
 }
 
 func (h *feishuHub) cardPayload(item protocol.Item, root string, mentions ...[]string) (map[string]any, bool) {
+	return h.cardQuestionPayload(item, root, questionChoices{}, mentions...)
+}
+
+// cardQuestionPayload renders the card JSON with the question's answer
+// choices bound in (#1065); a zero questionChoices keeps the legacy shape.
+func (h *feishuHub) cardQuestionPayload(item protocol.Item, root string, ch questionChoices, mentions ...[]string) (map[string]any, bool) {
 	var ids []string
 	if len(mentions) > 0 {
 		ids = mentions[0]
@@ -453,6 +470,19 @@ func (h *feishuHub) cardPayload(item protocol.Item, root string, mentions ...[]s
 	}
 	if item.Status != "running" {
 		elements = append(elements, cardButton("primary_btn", primaryLabel, primary, false))
+	}
+	// #1065: an active Lead question with explicit choices renders each
+	// choice as one signed one-click button bound to the exact shown
+	// question (wait_id = question_id); the recommended choice is marked.
+	// The free-input form below stays — clicking never removes the fallback.
+	for _, o := range ch.forQuestion(item) {
+		bind := h.sign(item, root, "reply")
+		bind.Option = o
+		label, name := clipRunes(o, 48), "option_btn"
+		if o == ch.Recommend {
+			label, name = "★推荐 · "+clipRunes(o, 42), "option_recommended_btn"
+		}
+		elements = append(elements, cardButton(name, label, bind, false))
 	}
 	// Web destinations: the Web Console note stays plain text — the
 	// connector holds no configured Console URL, so no Console link is
@@ -661,7 +691,7 @@ func parseCardAction(v, form map[string]interface{}) (cardBind, string) {
 	}
 	b := cardBind{App: str(v, "app"), Project: str(v, "project"), Issue: str(v, "issue"), Root: str(v, "root"),
 		Status: str(v, "status"), Head: str(v, "head"), Digest: str(v, "digest"), Round: str(v, "round"),
-		WaitID: str(v, "wait_id"), Action: str(v, "action"), Sig: str(v, "sig")}
+		WaitID: str(v, "wait_id"), Option: str(v, "option"), Action: str(v, "action"), Sig: str(v, "sig")}
 	text := ""
 	if b.Action == "reply" {
 		text = str(form, "feedback")
@@ -690,6 +720,11 @@ func (h *feishuHub) reject(openID, chat string, b cardBind, text string) string 
 		}
 	} else if b.Issue == "" || !cardAllowed(b.Status, b.Action) ||
 		b.Action == "reply" && b.Status == "approval" && b.Head == "" {
+		return "卡片数据校验失败，请使用最新卡片"
+	}
+	// An option bind is the question card's own credential: it must name the
+	// exact active Lead question it was rendered for and nothing else (#1065).
+	if b.Option != "" && (b.Action != "reply" || b.Status != "running" || b.WaitID == "") {
 		return "卡片数据校验失败，请使用最新卡片"
 	}
 	if !h.allowedUser(openID) {
@@ -787,6 +822,11 @@ func (h *feishuHub) handleCardAction(ev *larkcallback.CardActionTriggerEvent) *l
 	}
 	defer h.eng.mu.Unlock()
 	b, text := parseCardAction(ev.Event.Action.Value, ev.Event.Action.FormValue)
+	// An option click (#1065) answers with the exact signed choice, never
+	// the editable form value; the same content guards still apply.
+	if b.Action == "reply" && strings.TrimSpace(b.Option) != "" {
+		text = strings.TrimSpace(b.Option)
+	}
 	if msg := h.reject(openID, chat, b, text); msg != "" {
 		f := auditFact{Entry: auditEntryCardCallback, Outcome: auditRejected,
 			Actor: feishuActor(openID), RequestID: hd.EventID, MessageID: msgID,
@@ -1023,6 +1063,13 @@ func (h *feishuHub) runCardAction(b cardBind, text, eventID, msgID, openID, chat
 	if (b.Action == "resume" || b.Action == "reply") && b.Status != "approval" {
 		w := b.WaitID
 		a.ExpectedWaitID = &w
+	}
+	// An option click carries its signed question credential (#1065): the
+	// answer binds to the exact question the card showed, so the Server's
+	// option guard verifies membership against that question — and rejects
+	// an expired or already-answered one with a clear refusal.
+	if b.Action == "reply" && strings.TrimSpace(b.Option) != "" {
+		a.QuestionID = b.WaitID
 	}
 	// An approval candidate is acted on only at the exact signed head, for
 	// both the approve and the rework reply; older candidates carry no head.

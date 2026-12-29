@@ -226,6 +226,21 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 	var askPrev attentionSnapshot
 	if c.Role == "lead" && it.QuestionID != "" && it.QuestionID == c.RequestID {
 		body = "🟠 等待你答复 · #" + issue + " · Lead\n" + body + "\n\n请使用下方答复卡片提交；普通话题留言仅记为补充，不视为答复。若卡片未启用或未显示，请前往 Web Console 这张工单答复，原 Team 会继续。"
+		// #1065: the real-time ask text also lists the explicit choices and
+		// marks the recommendation, so the entry stays readable even when
+		// the interactive card cannot render; the card's signed buttons
+		// remain the one-click entry.
+		if opts := protocol.NormalizeOptions(c.Options); len(opts) > 0 {
+			parts := make([]string, 0, len(opts))
+			for _, o := range opts {
+				p := clipRunes(o, 40)
+				if o == c.RecommendedOption {
+					p = "★推荐 " + p
+				}
+				parts = append(parts, p)
+			}
+			body += "\n可选：" + strings.Join(parts, " ／ ") + "（点选答复卡片或自由输入均可）"
+		}
 		plainAsk = body
 		// An unseen Lead question carries no producer stamp. Confirm against
 		// the connector's existing issue read that this exact question is
@@ -392,7 +407,11 @@ func (h *feishuHub) notifyIssueTracked(it protocol.Item, c protocol.Comment, tr 
 			}
 		}
 		cardItem.Result = &rf
-		h.actions(ctx, root, c.RequestID, cardItem, c.At)
+		// #1065: the verified question's explicit choices travel with the
+		// card, so the topic offers one-click answers bound to the exact
+		// shown question; the recommendation is a display marker only.
+		ch := questionChoices{QuestionID: it.QuestionID, Options: append([]string(nil), c.Options...), Recommend: c.RecommendedOption}
+		h.questionActions(ctx, root, c.RequestID, cardItem, ch, c.At)
 		return
 	}
 	if c.Role == "server" {
@@ -807,6 +826,14 @@ func (h *feishuHub) autoRootRequest(project, issue, content string) (*conversati
 func (h *feishuHub) actions(ctx context.Context, root, key string, it protocol.Item, at ...time.Time) {
 	if _, err := h.sendActions(ctx, root, key, it, at...); err != nil {
 		h.logf("飞书工单操作卡片未确认送达 %s", errMessage(err, h.secrets))
+	}
+}
+
+// questionActions sends one answer card carrying the active Lead question's
+// explicit choices (#1065); the recommendation marker renders on its button.
+func (h *feishuHub) questionActions(ctx context.Context, root, key string, it protocol.Item, ch questionChoices, at ...time.Time) {
+	if _, err := h.sendCard(ctx, root, key, it, ch, at...); err != nil {
+		h.logf("飞书提问答复卡片未确认送达 %s", errMessage(err, h.secrets))
 	}
 }
 
