@@ -18,7 +18,13 @@ import (
 
 	"github.com/ai-daming/clickvibe/apps/internal/gocache"
 	"github.com/ai-daming/clickvibe/apps/internal/toolenv"
+	"github.com/ai-daming/clickvibe/apps/internal/toolenv/provision"
 )
+
+// withPnpmNodeRuntime is provision.WithNodeRuntime; a variable only so
+// entry tests can observe the exact selected Node path handed to the pnpm
+// supply pairing. Production always uses provision.WithNodeRuntime.
+var withPnpmNodeRuntime = provision.WithNodeRuntime
 
 type resolvedTool struct {
 	tool       toolenv.Tool
@@ -99,7 +105,19 @@ func (t *team) resolveCommandTool(ctx context.Context, argv []string, req *toolR
 	if err := t.guardPlannedRelease(root, argv, tool, req.request, wt, tmp, env, extraWritable); err != nil {
 		return nil, err
 	}
-	inst, err := provisionAcquire(ctx, layout, spec)
+	acquireCtx := ctx
+	if tool == toolenv.Pnpm {
+		// The pnpm functional probe and the task launcher must use the same
+		// already-selected Node.js runtime: pass that exact absolute Node
+		// executable (host probed path or managed release bin/node), never
+		// a bare name or an incidental PATH lookup.
+		node := resolved[toolenv.Node]
+		if node == nil || node.entry == "" {
+			return nil, fmt.Errorf("pnpm %s: the selected Node.js runtime is unavailable for the pnpm supply pairing", req.request)
+		}
+		acquireCtx = withPnpmNodeRuntime(ctx, node.entry)
+	}
+	inst, err := provisionAcquire(acquireCtx, layout, spec)
 	if err != nil {
 		return nil, fmt.Errorf("%s %s: %w", tool, req.request, err)
 	}

@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -337,6 +338,13 @@ func TestEntryPnpmSelectedNodeAndHostOrManaged(t *testing.T) {
 	writeTextFile(t, filepath.Join(wt2, ".node-version"), "26.13.0\n", 0o644)
 	writeTextFile(t, filepath.Join(wt2, "package.json"), `{"packageManager":"pnpm@10.34.10"}`, 0o644)
 	writeTextFile(t, filepath.Join(wt2, "pnpm-lock.yaml"), "lockfileVersion: 9\n", 0o644)
+	var pnpmNodeArg string
+	restoreNodeRuntime := withPnpmNodeRuntime
+	withPnpmNodeRuntime = func(ctx context.Context, nodeExe string) context.Context {
+		pnpmNodeArg = nodeExe
+		return restoreNodeRuntime(ctx, nodeExe)
+	}
+	t.Cleanup(func() { withPnpmNodeRuntime = restoreNodeRuntime })
 	launch, add, close2, err := tk2.toolchainEnv(context.Background(), []string{"pnpm", "typecheck"}, wt2, tmp2, []string{"TMPDIR=" + tmp2}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -344,6 +352,9 @@ func TestEntryPnpmSelectedNodeAndHostOrManaged(t *testing.T) {
 	defer close2()
 	if len(specs) != 1 {
 		t.Fatalf("Acquire specs = %+v, want only pnpm (host Node reused)", specs)
+	}
+	if want := filepath.Join(hostBin, "node"); pnpmNodeArg != want {
+		t.Fatalf("pnpm supply selected Node = %q, want the actual host Node entry %q", pnpmNodeArg, want)
 	}
 	if want := filepath.Join(toolenv.BinDir(pnpmRelease), "pnpm"); launch[0] != want {
 		t.Fatalf("managed pnpm launch = %q, want %q", launch[0], want)
@@ -389,6 +400,13 @@ func TestEntryPnpmAcquiresNodeBeforePnpm(t *testing.T) {
 	writeTextFile(t, filepath.Join(wt, ".node-version"), "26.13.0\n", 0o644)
 	writeTextFile(t, filepath.Join(wt, "package.json"), `{"packageManager":"pnpm@10.34.10"}`, 0o644)
 	writeTextFile(t, filepath.Join(wt, "pnpm-lock.yaml"), "lockfileVersion: 9\n", 0o644)
+	var pnpmNodeArg string
+	restoreNodeRuntime := withPnpmNodeRuntime
+	withPnpmNodeRuntime = func(ctx context.Context, nodeExe string) context.Context {
+		pnpmNodeArg = nodeExe
+		return restoreNodeRuntime(ctx, nodeExe)
+	}
+	t.Cleanup(func() { withPnpmNodeRuntime = restoreNodeRuntime })
 	launch, add, closeFn, err := tk.toolchainEnv(context.Background(), []string{"pnpm", "typecheck"}, wt, tmp, []string{"TMPDIR=" + tmp}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -396,6 +414,12 @@ func TestEntryPnpmAcquiresNodeBeforePnpm(t *testing.T) {
 	defer closeFn()
 	if len(specs) != 2 || specs[0] != (toolenv.Spec{Tool: toolenv.Node, Version: "26.13.0"}) || specs[1] != (toolenv.Spec{Tool: toolenv.Pnpm, Version: "10.34.10"}) {
 		t.Fatalf("Acquire order/specs = %+v, want Node 26.13.0 then pnpm 10.34.10", specs)
+	}
+	if want := filepath.Join(toolenv.BinDir(nodeRelease), "node"); pnpmNodeArg != want {
+		t.Fatalf("pnpm supply selected Node = %q, want the actual selected managed Node entry %q", pnpmNodeArg, want)
+	}
+	if path, _ := toolEnvLookup(add, "PATH"); !strings.Contains(path, toolenv.BinDir(nodeRelease)) {
+		t.Fatalf("pnpm task PATH must carry the same selected Node bin %q: %q", toolenv.BinDir(nodeRelease), path)
 	}
 	if want := filepath.Join(toolenv.BinDir(pnpmRelease), "pnpm"); launch[0] != want {
 		t.Fatalf("launch = %q, want %q", launch[0], want)
@@ -874,5 +898,150 @@ func TestEntryHostNodeCompatibilityTracksDeclaredVersion(t *testing.T) {
 	}
 	if want := filepath.Join(toolenv.BinDir(release), "node"); launch[0] != want {
 		t.Fatalf("managed node launch = %q, want %q", launch[0], want)
+	}
+}
+
+// TestEntryRealProvisionFamilies drives the production configured-check
+// entry against the real official-source provision.Acquire for JDK 21,
+// Python 3.12 + pnpm 10.34.10 + Node.js 26.13.0, with project inputs shaped
+// like the MamaMate and ClickVibe samples. It is gated like the existing
+// #1019 real provision tests because it downloads official distributions:
+//
+//	CV_TOOLENTRY_REAL_PROVISION=1 go test ./internal/team -run '^TestEntryRealProvisionFamilies$' -v -count=1
+//
+// Actual execution: real javac compile + java run, real Python script
+// execution, real Node/npm for apps/web, real pnpm 10.34.10 under the
+// selected managed Node, and a Gradle Wrapper fixture (not a full Gradle
+// build) that runs the real selected java and python3 under its preserved
+// wrapper argv.
+func TestEntryRealProvisionFamilies(t *testing.T) {
+	base, cachePath := realProvisionTestBase(t)
+	clearToolchainTestEnv(t)
+	t.Setenv("PATH", "/usr/bin:/bin")
+	wt := filepath.Join(base, "work")
+	writeTextFile(t, filepath.Join(wt, ".node-version"), "26.13.0\n", 0o644)
+	writeTextFile(t, filepath.Join(wt, ".python-version"), "3.12\n", 0o644)
+	writeTextFile(t, filepath.Join(wt, "package.json"), `{"private":true,"packageManager":"pnpm@10.34.10"}`, 0o644)
+	writeTextFile(t, filepath.Join(wt, "pnpm-lock.yaml"), "lockfileVersion: 9\n", 0o644)
+	writeTextFile(t, filepath.Join(wt, "apps", "server", "build.gradle"), testGradleBuild, 0o644)
+	writeTextFile(t, filepath.Join(wt, "apps", "server", "Main.java"), `public class Main {
+    public static void main(String[] args) {
+        System.out.println("entry-jdk-ok " + System.getProperty("java.version"));
+    }
+}
+`, 0o644)
+	writeTextFile(t, filepath.Join(wt, "scripts", "prepare-poster-fonts.py"), "import sys\nprint('entry-python-ok %d.%d.%d' % sys.version_info[:3])\n", 0o644)
+	writeTextFile(t, filepath.Join(wt, "apps", "web", "package.json"), `{"name":"web","private":true}`, 0o644)
+	writeTextFile(t, filepath.Join(wt, "apps", "web", "package-lock.json"), `{"lockfileVersion":3}`, 0o644)
+	writeTextFile(t, filepath.Join(wt, "apps", "web-admin-dashboard", "package.json"), `{"name":"dashboard","private":true,"scripts":{"probe":"node probe.js"}}`, 0o644)
+	writeTextFile(t, filepath.Join(wt, "apps", "web-admin-dashboard", "probe.js"), "console.log('entry-pnpm-node=' + process.version)\n", 0o644)
+	writeTextFile(t, filepath.Join(wt, "apps", "server", "gradlew"), `#!/bin/sh
+echo "gradlew-args=$*"
+echo "java_home=$JAVA_HOME"
+java -version 2>&1
+python3 --version
+`, 0o755)
+
+	tk := &team{dir: filepath.Join(base, "claim"), cachePath: cachePath, sink: &memSink{}}
+	defer tk.releaseCacheLease()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	run := func(name string, argv []string) string {
+		t.Helper()
+		out, err := tk.runCheckEvidence(ctx, argv, wt, nil, EvidenceIdent{}, checkEvidenceRun{})
+		if err != nil {
+			t.Fatalf("%s failed: %v\n%s", name, err, out)
+		}
+		t.Logf("%s output:\n%s", name, out)
+		return out
+	}
+
+	// Real JDK: compile and run via bare javac/java in the declared project
+	// directory (effective cwd apps/server reads build.gradle JDK 21).
+	run("real javac", []string{"sh", "-c", "cd apps/server && javac -d out Main.java"})
+	javaOut := run("real java", []string{"sh", "-c", "cd apps/server && java -cp out Main"})
+	if !strings.Contains(javaOut, "entry-jdk-ok 21.") {
+		t.Fatalf("real java output missing entry-jdk-ok 21.x: %s", javaOut)
+	}
+
+	// Real Python script execution.
+	pyOut := run("real python", []string{"python3", "scripts/prepare-poster-fonts.py"})
+	if !strings.Contains(pyOut, "entry-python-ok 3.12.") {
+		t.Fatalf("real python output missing entry-python-ok 3.12.x: %s", pyOut)
+	}
+
+	// ClickVibe apps/web npm uses the root Node declaration and its own
+	// directory entry, never the root pnpm declaration.
+	npmOut := run("real web npm", []string{"sh", "-c", "cd apps/web && npm --version"})
+	if strings.TrimSpace(npmOut) == "" {
+		t.Fatal("real web npm --version returned nothing")
+	}
+
+	// MamaMate pnpm 10.34.10 runs under the selected Node 26.13.0.
+	pnpmOut := run("real pnpm version", []string{"sh", "-c", "cd apps/web-admin-dashboard && pnpm --version"})
+	if got := strings.TrimSpace(pnpmOut); got != "10.34.10" {
+		t.Fatalf("real pnpm --version = %q, want 10.34.10", got)
+	}
+	scriptOut := run("real pnpm script", []string{"sh", "-c", "cd apps/web-admin-dashboard && pnpm run probe"})
+	if !strings.Contains(scriptOut, "entry-pnpm-node=v26.13.0") {
+		t.Fatalf("real pnpm package script did not run under selected Node 26.13.0:\n%s", scriptOut)
+	}
+
+	// Gradle Wrapper fixture: preserved argv + real selected JDK/Python on
+	// PATH/JAVA_HOME. This is a lightweight wrapper fixture, not a full
+	// Gradle build.
+	gradleOut := run("gradle wrapper fixture", []string{"sh", "-c", "cd apps/server && ./gradlew test"})
+	for _, want := range []string{"gradlew-args=test", "openjdk version \"21.", "Python 3.12."} {
+		if !strings.Contains(gradleOut, want) {
+			t.Fatalf("wrapper fixture output missing %q:\n%s", want, gradleOut)
+		}
+	}
+
+	// Inspect the exact published releases and prove reuse: one release per
+	// family, exact manifests, and the same JDK release on a second java run.
+	root := gocache.ToolsLayout(cachePath).Path
+	releaseDirs := func(tool toolenv.Tool) []string {
+		t.Helper()
+		family := filepath.Join(root, gocache.ToolchainTopDir, string(tool), runtime.GOOS+"-"+runtime.GOARCH)
+		entries, err := os.ReadDir(family)
+		if err != nil {
+			t.Fatalf("list %s releases: %v", tool, err)
+		}
+		var out []string
+		for _, e := range entries {
+			if e.IsDir() && !strings.HasPrefix(e.Name(), ".staging-") {
+				out = append(out, e.Name())
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+	for _, tool := range []toolenv.Tool{toolenv.JDK, toolenv.Python, toolenv.Node, toolenv.Pnpm} {
+		versions := releaseDirs(tool)
+		if len(versions) != 1 {
+			t.Fatalf("%s releases = %v, want one exact published release", tool, versions)
+		}
+		spec := toolenv.Spec{Tool: tool, Version: versions[0]}
+		dir := toolenv.HostDir(root, spec)
+		if err := toolenv.Validate(dir, spec, runtime.GOOS, runtime.GOARCH); err != nil {
+			t.Fatalf("%s release %s invalid: %v", tool, versions[0], err)
+		}
+		m, err := toolenv.ReadManifest(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("published %s=%s dir=%s", tool, m.Version, dir)
+	}
+	jdkBefore := releaseDirs(toolenv.JDK)
+	run("real java reuse", []string{"sh", "-c", "cd apps/server && java -cp out Main"})
+	if jdkAfter := releaseDirs(toolenv.JDK); strings.Join(jdkAfter, ",") != strings.Join(jdkBefore, ",") {
+		t.Fatalf("second java run changed published JDK releases: before=%v after=%v", jdkBefore, jdkAfter)
+	}
+	// The pnpm release is exactly the declared 10.34.10; Python satisfies 3.12.
+	if got := releaseDirs(toolenv.Pnpm); len(got) != 1 || got[0] != "10.34.10" {
+		t.Fatalf("pnpm releases = %v, want exact 10.34.10", got)
+	}
+	if name := releaseDirs(toolenv.Node); len(name) != 1 || name[0] != "26.13.0" {
+		t.Fatalf("node releases = %v, want exact 26.13.0", name)
 	}
 }
