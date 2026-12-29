@@ -62,7 +62,12 @@ func (e *serverFailure) LogValue() slog.Value {
 type Client struct {
 	runnerID                string
 	runnerName              string
-	storageAt               time.Time // advanced only by the serial storage reporter
+	goBuildCache            string     // this installation's managed Go build cache path; feeds the claim-poll environment observation
+	envObsMu                sync.Mutex // serializes the claim-poll environment observation memo
+	envObs                  p.EnvObservation
+	envObsAt                time.Time
+	observeOverride         func() p.EnvObservation // test hook; nil in production
+	storageAt               time.Time               // advanced only by the serial storage reporter
 	server, token, key, dir string
 	http                    *http.Client
 	git                     *claimGit
@@ -209,6 +214,7 @@ func (c *Client) sendWithCapability(ctx context.Context, op string, in, out any,
 func (c *Client) setRunner(cfg Config) {
 	c.runnerID = RunnerID(cfg.Runtime)
 	c.runnerName = p.RunnerName(cfg.Name, c.token, c.key)
+	c.goBuildCache = cfg.GoBuildCache
 }
 
 func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any, supportsParallelProgress bool) error {
@@ -304,7 +310,12 @@ func (c *Client) doOnce(ctx context.Context, op string, data []byte, out any, su
 func (c *Client) Claim(ctx context.Context, op string, supportsParallelProgress bool) (job p.Job, err error) {
 	switch op {
 	case p.ClaimAny, p.ClaimWork, p.ClaimQueue:
-		err = c.sendWithCapability(ctx, op, nil, &job, true, supportsParallelProgress)
+		// #1025: every claim poll optionally carries the Runner's bounded
+		// local environment observation (real probed host tool versions and
+		// a digest token of the managed cache's published releases). An older
+		// Server ignores the unknown JSON body; poll semantics are unchanged.
+		body := c.claimPollBody()
+		err = c.sendWithCapability(ctx, op, body, &job, true, supportsParallelProgress)
 	default:
 		err = errors.New("invalid claim operation")
 	}

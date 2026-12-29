@@ -120,21 +120,40 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 				response, e = s.platformVerifyReceipt(ctx, r.Header.Get(p.PlatformVerifyLeaseHeader), v)
 			}
 		case p.ClaimAny, p.ClaimQueue, p.ClaimWork:
-			var j p.Job
-			ctx = context.WithValue(ctx, claimRunnerKey{}, requestRunner(r, log.secrets))
-			ctx = claimContext(ctx, r.Header.Get(p.ClaimPlatformHeader))
-			if op != p.ClaimQueue && r.Header.Get(p.ProgressCapabilityHeader) == p.ProgressFormatV2 {
-				ctx = context.WithValue(ctx, claimProgressFormatKey{}, p.ProgressFormatV2)
+			// The optional poll body (#1025): an empty body or JSON null is a
+			// poll without observations — the exact form older Runners send —
+			// and any other body must be exactly one ClaimPoll value.
+			var poll p.ClaimPoll
+			if err := dec.Decode(&poll); err != nil && !errors.Is(err, io.EOF) {
+				e = errors.New("invalid claim poll")
+			} else if dec.Decode(new(any)) != io.EOF {
+				e = errors.New("trailing payload")
 			}
-			j, e = s.claim(ctx, op)
-			if e == nil && j.Claim == "" {
-				w.WriteHeader(204)
-				return
-			}
-			j.Project.Path = "" // The checkout belongs exclusively to the Server.
-			response = j
-			if j.Claim != "" {
-				log.job(j)
+			if e == nil {
+				var j p.Job
+				ctx = context.WithValue(ctx, claimRunnerKey{}, requestRunner(r, log.secrets))
+				ctx = claimContext(ctx, r.Header.Get(p.ClaimPlatformHeader))
+				// The optional poll body's environment observation (#1025):
+				// an absent body decodes as null and stays absent; an invalid
+				// observation is ignored entirely — it never fails a claim,
+				// degrades the machine identity or invents a fact.
+				if poll.EnvObservation.Valid() {
+					obs := *poll.EnvObservation
+					ctx = context.WithValue(ctx, claimObservationKey{}, &obs)
+				}
+				if op != p.ClaimQueue && r.Header.Get(p.ProgressCapabilityHeader) == p.ProgressFormatV2 {
+					ctx = context.WithValue(ctx, claimProgressFormatKey{}, p.ProgressFormatV2)
+				}
+				j, e = s.claim(ctx, op)
+				if e == nil && j.Claim == "" {
+					w.WriteHeader(204)
+					return
+				}
+				j.Project.Path = "" // The checkout belongs exclusively to the Server.
+				response = j
+				if j.Claim != "" {
+					log.job(j)
+				}
 			}
 		case "base":
 			response, e = s.base(ctx, key)

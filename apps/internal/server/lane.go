@@ -42,6 +42,12 @@ import (
 // review rounds and hosted CI fixes.
 const maxQueueDrifts = 3
 
+// maxLaneEnvGaps bounds the per-machine environment-gap records one lane
+// slot carries (#1025): one record per machine, pruned when its scope
+// moves on, and never grown past this cap — a further machine simply
+// re-judges its environment on the next dispatch.
+const maxLaneEnvGaps = 8
+
 // Lane stages of one position.
 const (
 	laneWait    = "wait"    // parked: an older candidate or a drift holds it back
@@ -103,6 +109,49 @@ type laneSlot struct {
 	// hand the round's facts to the next Lead.
 	Title string `json:"title,omitempty"`
 	Body  string `json:"body,omitempty"`
+	// EnvGaps records, per machine, the latest proved pre-start environment
+	// gap a queue re-verification reported for this exact candidate/base
+	// scope (#1025 wave 2). Keyed by the authenticated lease RunnerID, each
+	// record names its own scope (dispatch base, candidate head, check
+	// argv digest), so a moved target, a changed candidate or a changed
+	// check configuration leaves a stale record inert — nothing here is
+	// cleared by another machine's settlement, and two incompatible
+	// machines cannot clear each other's record by alternating claims.
+	// A record never changes approval or ordering; it only lets the
+	// dispatch gate skip one unchanged incompatible machine.
+	EnvGaps map[string]*laneEnvGap `json:"env_gaps,omitempty"`
+}
+
+// laneEnvGap is one machine's proved, settled environment gap bound to one
+// dispatch scope. Every identity field is re-checked against the current
+// lane and configuration before the record gates a dispatch; a record can
+// only ever postpone one machine's re-claim, never exempt a result.
+type laneEnvGap struct {
+	RunnerID   string `json:"runner_id"`
+	CheckIndex int    `json:"check_index"`
+	ArgvDigest string `json:"argv_digest"`
+	// Scope: the exact dispatch baseline and carried candidate head the
+	// failed lease synthesized on. A different current scope never matches.
+	// (The configured check set is not recorded here: any check or delivery
+	// rule change already changes the parked policy hash, which returns the
+	// candidate to a real team round before any dispatch.)
+	Base string `json:"base"`
+	Head string `json:"head"`
+	// SynthTree is the independently reproduced synthesis tree the failed
+	// run reported; kept as scope evidence, re-derived at settlement.
+	SynthTree string `json:"synth_tree,omitempty"`
+	// Tool/Version/Stage/Platform/Cause are the bounded diagnostic facts
+	// the proved gap carried; they never exempt or identify by themselves.
+	Tool     string `json:"tool,omitempty"`
+	Version  string `json:"version,omitempty"`
+	Stage    string `json:"stage"`
+	Platform string `json:"platform"`
+	Cause    string `json:"cause,omitempty"`
+	// Observation is the environment observation the machine's own claim
+	// poll carried when the failed lease was admitted. It is the reference
+	// the dispatch gate compares the current poll against; without it the
+	// gate can never affirm an unchanged environment.
+	Observation *p.EnvObservation `json:"observation,omitempty"`
 }
 
 // laneRef is one scanned lane position.

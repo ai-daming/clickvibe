@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/ai-daming/clickvibe/apps/internal/execprep"
 	"github.com/ai-daming/clickvibe/apps/internal/protocol"
 )
 
@@ -1137,6 +1138,14 @@ func (t *team) checks(ctx context.Context, wt, phase string) error {
 			}
 			failure := oneLine(fmt.Sprintf("%s failed: %v%s%s", desc+location, err, scope, detail))
 			t.logf(ctx, "team", "system", "check", "", failure)
+			// A typed pre-start missing-prerequisite error keeps its typed
+			// fact alongside the unchanged failure line, bound to this
+			// check's zero-based index and exact configured argv; the
+			// message and the archived start-failed record stay identical.
+			var missing *execprep.MissingError
+			if errors.As(err, &missing) {
+				return &checkMissingError{missing: missing, failure: failure, index: i, argv: append([]string(nil), argv...)}
+			}
 			return errors.New(failure)
 		}
 		line := oneLine(desc + " passed" + location + " — " + checkTestScope(meta.Tests) + detail)
