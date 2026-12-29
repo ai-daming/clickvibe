@@ -130,7 +130,7 @@ func canRetry(op string, err error) bool {
 		return true // connection never established: nothing was written
 	}
 	switch opName(op) {
-	case "base", "feedback", "comments", "issue", "proposal", "reviews", "tick", "event", "board",
+	case "base", "feedback", "comments", "platforms", "issue", "proposal", "reviews", "tick", "event", "board",
 		"platform-verify/receipt":
 		return true // reads, claim renewal, and dedup-ID-guarded writes
 	}
@@ -420,6 +420,14 @@ func (c *Client) Issue(ctx context.Context) (iss p.Issue, err error) {
 	}
 	return iss, nil
 }
+
+// RunnerPlatforms refreshes the dispatch snapshot before escalation.
+func (c *Client) RunnerPlatforms(ctx context.Context) ([]string, error) {
+	var values []string
+	err := c.post(ctx, "platforms", nil, &values)
+	return values, err
+}
+
 func (c *Client) Comment(ctx context.Context, cm p.Comment) error {
 	// Older Servers strictly decode the body. During a rolling upgrade they
 	// can ignore the optional signal and still deliver the question.

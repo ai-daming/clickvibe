@@ -157,6 +157,10 @@ func (s *Server) Handler(secret, user, password string, desk http.Handler, extra
 			}
 		case "base":
 			response, e = s.base(ctx, key)
+		case "platforms":
+			if _, e = s.current(key, false); e == nil {
+				response = s.onlinePlatforms()
+			}
 		case "comments":
 			response, e = s.comments(ctx, key)
 		case "issue":
