@@ -6,6 +6,25 @@ package protocol
 // queue execution, the Server's persistence/settlement/dispatch wiring and
 // the acceptance runs belong to later waves.
 //
+// Issue #1024 wave 1 extends the same contract to ordinary claims: the
+// same EnvMissing fact may describe a proved gap on a normal task, bound
+// to the ordinary lease instead of a queue synthesis. Scope names which
+// dispatch a report belongs to. Scope emptiness keeps the #1025 queue
+// wire byte-for-byte, so older producers and readers never change, and
+// every queue rule stays on the queue scope alone. The transport and the
+// receipt stay exactly the existing ones: a task-scoped gap rides the
+// ordinary authenticated finish with status "wait" exactly as a queue
+// gap does, and nothing here creates a state, a flow or a switch.
+//
+// Handoff evidence stays where it already lives: saved development
+// progress travels through the existing Result.Head / progress contract
+// (Job.Progress), so a task gap found after work started never claims a
+// lossless recovery by itself — the report names only the gap, and the
+// confirmed commits and evidence remain the existing progress facts the
+// Server already verifies. Nothing here exempts a result: a task-scoped
+// report is a bounded diagnostic fact for the Server's later settlement
+// waves, and unproved shapes keep the conservative handling.
+//
 // Two facts travel, on two different transports:
 //
 //   - EnvMissing rides an authenticated queue result (Result.EnvMissing,
@@ -56,6 +75,14 @@ const (
 	EnvStageValidate     = "validate"      // the acquired release failed validation
 	EnvStageReleaseEntry = "release-entry" // the release ships no executable for the requested command
 	EnvStageNPM          = "npm"           // the selected Node distribution's bundled npm cannot satisfy/verify hard npm constraints
+
+	// Task-only pre-start stages (#1024): the Runner's own preparation
+	// before a Team starts, on an ordinary claim. A queue producer never
+	// emits them and the queue settlement never admits them.
+	EnvStageGit     = "git"     // local Git is unusable for this claim
+	EnvStageCLI     = "cli"     // a required external CLI could not start
+	EnvStageSandbox = "sandbox" // the Runner's isolation is unusable
+	EnvStageTmpDir  = "tmpdir"  // the worktree temp directory is not writable
 )
 
 // ValidEnvStage reports whether s is a wire stage value. An unknown stage
@@ -64,11 +91,31 @@ func ValidEnvStage(s string) bool {
 	switch s {
 	case EnvStageSpec, EnvStageHostEntry, EnvStageCache, EnvStageReleasePath,
 		EnvStageWriteGuard, EnvStageProvision, EnvStageValidate,
-		EnvStageReleaseEntry, EnvStageNPM:
+		EnvStageReleaseEntry, EnvStageNPM,
+		EnvStageGit, EnvStageCLI, EnvStageSandbox, EnvStageTmpDir:
 		return true
 	}
 	return false
 }
+
+// envStageTaskOnly reports whether s is one of the #1024 task-only
+// pre-start stages. They exist only on the task scope; a queue-scope
+// report carrying one is malformed and stays unproved.
+func envStageTaskOnly(s string) bool {
+	switch s {
+	case EnvStageGit, EnvStageCLI, EnvStageSandbox, EnvStageTmpDir:
+		return true
+	}
+	return false
+}
+
+// Scope values name the dispatch a report belongs to. The empty value is
+// the #1025 queue scope and stays the default: existing producers omit
+// the field and existing readers see exactly the old wire.
+const (
+	EnvScopeQueue = "queue"
+	EnvScopeTask  = "task"
+)
 
 // EnvMissingArgvDigest is the shared digest of one formal check's exact
 // argv. Runner and Server compute it identically over the configured
@@ -85,12 +132,21 @@ func EnvMissingArgvDigest(argv []string) string {
 }
 
 // EnvMissing is one proved pre-start missing-prerequisite fact from a
-// merge-queue re-verification. Every field is evidence the Server can
+// merge-queue re-verification or, since #1024, from an ordinary claim.
+// Every field is evidence the Server can
 // check against its own records; the zero value is never sent. The
 // machine identity is the lease's authenticated RunnerID on the transport;
 // the Job.Claim is deliberately not duplicated here, because the result is
 // archived as JSON.
+//
+// Scope (#1024) names the dispatch this report belongs to: empty or
+// "queue" is the merge-queue re-verification with the full synthesis
+// binding below; "task" is an ordinary claim bound to its lease only.
 type EnvMissing struct {
+	// Scope is the dispatch the report belongs to. Empty keeps the old
+	// queue wire byte-for-byte; an unknown value makes the whole report
+	// unproved.
+	Scope string `json:"scope,omitempty"`
 	// Base is the dispatch baseline and Head the carried candidate head
 	// exactly as the lease stated them. CandidateBase echoes the
 	// directive's reviewed candidate baseline. All three let the Server
@@ -146,21 +202,29 @@ const envMissingFieldLimit = 128
 
 // Valid reports whether the report is structurally sound enough for the
 // Server to treat the gap as proved. Anything invalid — including an
-// unknown stage, a malformed OID or an unknown platform — stays unproved
-// and keeps the conservative handling; it is never repaired by inference.
+// unknown stage, a malformed OID, an unknown scope or an unknown platform
+// — stays unproved and keeps the conservative handling; it is never
+// repaired by inference. The binding rules are per scope: the queue scope
+// requires the full synthesis and check binding, the task scope binds to
+// the ordinary lease (Base always, Head when the claim carried one) and
+// names a check only when the gap interrupted one.
 func (m *EnvMissing) Valid() bool {
 	if m == nil {
 		return false
 	}
-	for _, oid := range []string{m.Base, m.Head, m.CandidateBase, m.Synth, m.SynthTree} {
-		if !GitOID(oid) {
-			return false
-		}
+	switch m.Scope {
+	case "", EnvScopeQueue:
+		return m.validQueue()
+	case EnvScopeTask:
+		return m.validTask()
 	}
-	if m.CheckIndex < 0 || len(m.ArgvDigest) != 64 || !isLowerHex(m.ArgvDigest) {
-		return false
-	}
-	if !ValidEnvStage(m.Stage) || !validEnvTool(m.Tool) {
+	return false
+}
+
+// validEnvGapCommon checks the facts every scope shares: a valid stage,
+// the bounded, redacted cause line and the observed platform.
+func (m *EnvMissing) validEnvGapCommon() bool {
+	if !ValidEnvStage(m.Stage) {
 		return false
 	}
 	if m.CacheUnconfigured && m.Stage != EnvStageCache {
@@ -176,6 +240,67 @@ func (m *EnvMissing) Valid() bool {
 		return false
 	}
 	return !m.Platform.Unknown()
+}
+
+// validQueue is the #1025 rule, unchanged: every binding field is a full
+// OID, the check identity is mandatory, and the tool vocabulary stays the
+// fixed managed-family list. Task-only stages are malformed here: a queue
+// producer never emits them and the queue settlement must never see them.
+func (m *EnvMissing) validQueue() bool {
+	for _, oid := range []string{m.Base, m.Head, m.CandidateBase, m.Synth, m.SynthTree} {
+		if !GitOID(oid) {
+			return false
+		}
+	}
+	if m.CheckIndex < 0 || len(m.ArgvDigest) != 64 || !isLowerHex(m.ArgvDigest) {
+		return false
+	}
+	if envStageTaskOnly(m.Stage) || !validEnvTool(m.Tool) {
+		return false
+	}
+	return m.validEnvGapCommon()
+}
+
+// validTask is the #1024 ordinary-claim rule. The lease's Base is always
+// known and always present; Head is the claim's last saved SHA and stays
+// empty on a first claim or before anything started. The queue-only
+// synthesis binding must be absent. A report names a configured check
+// only when the gap interrupted one: that is exactly a non-empty argv
+// digest, with any non-negative check index. An empty digest always means
+// no named check, so index 0 without a digest is a pre-start gap, never
+// check 0. The tool names the managed family or, for the task-only
+// stages, the one external command that could not start — a single
+// bounded token, never a path or argv.
+func (m *EnvMissing) validTask() bool {
+	if !GitOID(m.Base) {
+		return false
+	}
+	if m.Head != "" && !GitOID(m.Head) {
+		return false
+	}
+	for _, oid := range []string{m.CandidateBase, m.Synth, m.SynthTree} {
+		if oid != "" {
+			return false
+		}
+	}
+	if m.CheckIndex < 0 {
+		return false
+	}
+	if m.ArgvDigest == "" {
+		if m.CheckIndex != 0 {
+			return false
+		}
+	} else if len(m.ArgvDigest) != 64 || !isLowerHex(m.ArgvDigest) {
+		return false
+	}
+	if m.Tool != "" && !validEnvTool(m.Tool) {
+		// A task-only tool names the one external command that could not
+		// start: a single bounded token, never a path or argv.
+		if strings.ContainsAny(m.Tool, "/\\") || !validEnvObservationToken(m.Tool) {
+			return false
+		}
+	}
+	return m.validEnvGapCommon()
 }
 
 func isLowerHex(s string) bool {
